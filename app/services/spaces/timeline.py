@@ -37,6 +37,7 @@ from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, RunInterrupt
 from app.models.space import CollabFile, CollabMessage, CollabSpace, CollabSpaceAgent, CollabSpaceMember
 from app.schemas.blackboard import HUMAN_WAIT_INTERRUPT_KINDS
+from app.schemas.run import compute_run_elapsed_ms
 from app.schemas.space import (
     SpaceMentionItemOut,
     SpaceMessageCreateIn,
@@ -797,6 +798,13 @@ async def _serialize_space_runs(
             children=children,
             created_at=run.create_time,
             updated_at=run.update_time,
+            started_at=run.started_at,
+            finished_at=run.finished_at,
+            elapsed_ms=compute_run_elapsed_ms(
+                create_time=run.create_time,
+                started_at=run.started_at,
+                finished_at=run.finished_at,
+            ),
         )
 
     children_by_parent: dict[str, list[SpaceRunSummaryOut]] = {}

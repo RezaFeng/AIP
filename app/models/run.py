@@ -161,6 +161,7 @@ class AgentRun(CustomBaseModel):
     heartbeat_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="执行器最近心跳时间")
     checkpoint_id: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="最近持久化检查点 ID")
     failure_code: Mapped[str | None] = mapped_column(String(32), nullable=True, comment="脱敏运行故障类别")
+    started_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="运行首次进入执行态（running）的时间")
     finished_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="运行进入终态的时间")
     automation_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="触发本次运行的自动化规则 ID；空值表示交互式运行")
     automation_approval_policy: Mapped[str | None] = mapped_column(

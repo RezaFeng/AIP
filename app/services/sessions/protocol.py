@@ -34,7 +34,7 @@ from app.schemas.agent_session import (
     SubagentThreadSummaryOut,
     SubagentThreadTurnOut,
 )
-from app.schemas.run import RunOut
+from app.schemas.run import RunOut, compute_run_elapsed_ms
 from app.services.agents.service import can_access_run_agent
 from app.services.artifacts.context import load_message_artifacts, load_message_attachments
 from app.services.artifacts.store import list_session_files_overview
@@ -185,7 +185,13 @@ async def _load_subagents_by_parent(
             reasoning_content=latest_reasoning,
             artifacts=merged_artifacts,
             create_time=first.create_time,
+            started_at=latest.started_at,
             finished_at=latest.finished_at,
+            elapsed_ms=compute_run_elapsed_ms(
+                create_time=latest.create_time,
+                started_at=latest.started_at,
+                finished_at=latest.finished_at,
+            ),
         )
         grouped.setdefault(parent_id, []).append(summary.model_dump(mode="json"))
     return grouped
@@ -423,7 +429,13 @@ async def load_subagent_thread_detail(
                 frames=frames,
                 event_seq=seqs.get(run.id, 0),
                 created_at=run.create_time,
+                started_at=run.started_at,
                 finished_at=run.finished_at,
+                elapsed_ms=compute_run_elapsed_ms(
+                    create_time=run.create_time,
+                    started_at=run.started_at,
+                    finished_at=run.finished_at,
+                ),
             )
         )
 
@@ -504,6 +516,9 @@ async def load_session_message_details(
                 AgentRun.model_id,
                 AgentRun.task_list,
                 AgentRun.mentioned_agent_ids,
+                AgentRun.create_time,
+                AgentRun.started_at,
+                AgentRun.finished_at,
                 ModelCatalog.display_name,
                 ProviderConnection.name.label("provider_name"),
             )
@@ -540,14 +555,25 @@ async def load_session_message_details(
         }
     result = {}
     for item in messages:
+        label = model_labels.get(item.run_id)
         data = SessionMessageOut(
             id=str(item.id),
             run_id=item.run_id,
             role=MessageRole(item.role),
             content=item.content,
             created_at=item.create_time,
+            run_started_at=label.started_at if label else None,
+            run_finished_at=label.finished_at if label else None,
+            elapsed_ms=(
+                compute_run_elapsed_ms(
+                    create_time=label.create_time,
+                    started_at=label.started_at,
+                    finished_at=label.finished_at,
+                )
+                if label
+                else None
+            ),
         ).model_dump(mode="json")
-        label = model_labels.get(item.run_id)
         data["agent_id"] = label.agent_id if label else None
         data["agent_name"] = agent_names.get(label.agent_id) if (label and label.agent_id is not None) else None
         data["handoff_from_run_id"] = label.handoff_from_run_id if label else None

@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """运行生命周期、中断处置与 AG-UI 能力契约（v2）。"""
 
+from datetime import datetime
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -9,8 +10,25 @@ from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.model import ModelThinkingMode
 from app.core.enums.run import InterruptKind, InterruptState, RunExecutionMode, RunExecutionPhase, RunState, RunTriggerSource
 from app.core.enums.tool import SessionApprovalScope
-from app.core.http import UtcDatetime
+from app.core.http import SHANGHAI_TZ, UtcDatetime
 from app.schemas.task_list import TaskListSnapshotOut
+
+
+def compute_run_elapsed_ms(
+    *,
+    create_time: datetime | None,
+    started_at: datetime | None,
+    finished_at: datetime | None,
+) -> int | None:
+    """统一计算运行进入终态后的总耗时（毫秒）；未结束返回 None，历史数据无 started_at 时回退 create_time。"""
+    if finished_at is None:
+        return None
+    origin = started_at or create_time
+    if origin is None:
+        return None
+    start_dt = origin.replace(tzinfo=SHANGHAI_TZ) if origin.tzinfo is None else origin
+    end_dt = finished_at.replace(tzinfo=SHANGHAI_TZ) if finished_at.tzinfo is None else finished_at
+    return max(0, int(round((end_dt - start_dt).total_seconds() * 1000)))
 
 
 class RunOut(BaseModel):
@@ -88,6 +106,22 @@ class RunOut(BaseModel):
     failure_code: str | None = Field(description="脱敏故障类别", examples=["model_error"])
     created_at: UtcDatetime = Field(validation_alias="create_time", description="创建时间（UTC）", examples=["2026-10-22T14:00:00Z"])
     updated_at: UtcDatetime = Field(validation_alias="update_time", description="更新时间（UTC）", examples=["2026-10-22T14:00:00Z"])
+    started_at: UtcDatetime | None = Field(
+        default=None,
+        description="运行首次进入执行态的时间（UTC）；尚未开始执行或历史数据为空",
+        examples=["2026-12-16T12:00:01Z", None],
+    )
+    finished_at: UtcDatetime | None = Field(
+        default=None,
+        description="运行进入终态的时间（UTC）；运行中为空",
+        examples=["2026-12-16T12:01:25Z", None],
+    )
+    elapsed_ms: int | None = Field(
+        default=None,
+        ge=0,
+        description="运行进入终态后的总耗时（毫秒）；进行中为空",
+        examples=[84000, None],
+    )
 
     @classmethod
     def from_run(
@@ -107,6 +141,9 @@ class RunOut(BaseModel):
             "handoff_from_agent_name",
             "created_at",
             "updated_at",
+            "started_at",
+            "finished_at",
+            "elapsed_ms",
             "reported_input_tokens",
             "reported_cached_input_tokens",
             "reported_output_tokens",
@@ -122,13 +159,23 @@ class RunOut(BaseModel):
             payload[token_field] = max(0, int(getattr(run, token_field, 0) or 0))
         if not payload.get("execution_phase"):
             payload["execution_phase"] = RunExecutionPhase.QUEUED.value
+        create_time = getattr(run, "create_time")
+        started_at = getattr(run, "started_at", None)
+        finished_at = getattr(run, "finished_at", None)
         payload["event_seq"] = event_seq
         payload["run_kind"] = "subagent" if getattr(run, "parent_run_id", None) else "main"
         payload["interrupt_kind"] = interrupt_kind
         payload["pending_interrupt_id"] = pending_interrupt_id
         payload["handoff_from_agent_name"] = handoff_from_agent_name
-        payload["create_time"] = getattr(run, "create_time")
+        payload["create_time"] = create_time
         payload["update_time"] = getattr(run, "update_time")
+        payload["started_at"] = started_at
+        payload["finished_at"] = finished_at
+        payload["elapsed_ms"] = compute_run_elapsed_ms(
+            create_time=create_time,
+            started_at=started_at,
+            finished_at=finished_at,
+        )
         return cls.model_validate(payload)
 
 

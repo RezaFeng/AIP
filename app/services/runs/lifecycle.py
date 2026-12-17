@@ -619,6 +619,7 @@ async def transition_run_state(
         "checkpoint_id": checkpoint_id if checkpoint_id is not None else run.checkpoint_id,
         "failure_code": failure_code,
         "active_thread_id": None if state in TERMINAL_STATES else (run.active_thread_id or run.thread_id),
+        "started_at": (run.started_at or now) if state == RunState.RUNNING else run.started_at,
         "finished_at": (run.finished_at or now) if state in TERMINAL_STATES else run.finished_at,
     }
     if not isinstance(queue_expires_at, EllipsisType):

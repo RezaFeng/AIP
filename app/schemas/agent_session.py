@@ -201,7 +201,18 @@ class SubagentRunSummaryOut(BaseModel):
     reasoning_content: str = Field(default="", description="子代理公开思考过程", examples=[""])
     artifacts: list[GeneratedArtifactReferenceOut] = Field(default_factory=list, description="子代理发布的生成产物", examples=[[]])
     created_at: UtcDatetime = Field(validation_alias="create_time", description="创建时间（UTC）", examples=["2026-10-26T14:00:00Z"])
+    started_at: UtcDatetime | None = Field(
+        default=None,
+        description="最近一轮首次进入执行态的时间（UTC）；尚未开始执行或历史数据为空",
+        examples=["2026-10-26T14:00:01Z", None],
+    )
     finished_at: UtcDatetime | None = Field(default=None, description="终态时间（UTC）", examples=["2026-10-26T14:00:12Z"])
+    elapsed_ms: int | None = Field(
+        default=None,
+        ge=0,
+        description="最近一轮进入终态后的总耗时（毫秒）；进行中为空",
+        examples=[11000, None],
+    )
 
 
 class SubagentThreadSummaryOut(BaseModel):
@@ -266,7 +277,18 @@ class SubagentThreadTurnOut(BaseModel):
     frames: list[dict[str, Any]] = Field(default_factory=list, description="按 AG-UI 协议投影的完整执行过程事件帧", examples=[[]])
     event_seq: int = Field(default=0, ge=0, description="本轮最新源事件序号", examples=[12])
     created_at: UtcDatetime = Field(description="本轮创建时间（UTC）", examples=["2026-10-26T14:00:00Z"])
+    started_at: UtcDatetime | None = Field(
+        default=None,
+        description="本轮首次进入执行态的时间（UTC）；尚未开始执行或历史数据为空",
+        examples=["2026-10-26T14:00:01Z", None],
+    )
     finished_at: UtcDatetime | None = Field(default=None, description="本轮终态时间（UTC）", examples=["2026-10-26T14:00:12Z"])
+    elapsed_ms: int | None = Field(
+        default=None,
+        ge=0,
+        description="本轮进入终态后的总耗时（毫秒）；进行中为空",
+        examples=[11000, None],
+    )
 
 
 class SubagentThreadDetailOut(BaseModel):
@@ -339,6 +361,22 @@ class SessionMessageOut(BaseModel):
     subagents: list[SubagentRunSummaryOut] = Field(default_factory=list, description="本轮委派的子代理运行摘要列表", examples=[[]])
     mentioned_agents: list[MentionedAgentOut] = Field(default_factory=list, description="用户本轮显式 @ 指定的专职智能体列表", examples=[[]])
     created_at: UtcDatetime | None = Field(default=None, validation_alias="create_time", description="消息创建时间（UTC）", examples=["2026-10-26T14:00:00Z"])
+    run_started_at: UtcDatetime | None = Field(
+        default=None,
+        description="消息所属运行首次进入执行态的时间（UTC）",
+        examples=["2026-12-16T12:00:01Z", None],
+    )
+    run_finished_at: UtcDatetime | None = Field(
+        default=None,
+        description="消息所属运行进入终态的时间（UTC）",
+        examples=["2026-12-16T12:01:25Z", None],
+    )
+    elapsed_ms: int | None = Field(
+        default=None,
+        ge=0,
+        description="消息所属运行进入终态后的总耗时（毫秒）",
+        examples=[84000, None],
+    )
     attachments: list[ArtifactReferenceOut] = Field(default_factory=list, description="用户消息引用的上传文件", examples=[[]])
     artifacts: list[GeneratedArtifactReferenceOut] = Field(default_factory=list, description="助手消息关联的生成产物", examples=[[]])
 

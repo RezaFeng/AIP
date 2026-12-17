@@ -554,6 +554,22 @@ class SpaceRunSummaryOut(BaseModel):
     )
     created_at: UtcDatetime = Field(description="创建时间（UTC）", examples=["2026-12-13T00:00:00Z"])
     updated_at: UtcDatetime = Field(description="更新时间（UTC）", examples=["2026-12-13T00:00:00Z"])
+    started_at: UtcDatetime | None = Field(
+        default=None,
+        description="运行首次进入执行态的时间（UTC）；尚未开始执行或历史数据为空",
+        examples=["2026-12-16T12:00:01Z", None],
+    )
+    finished_at: UtcDatetime | None = Field(
+        default=None,
+        description="运行进入终态的时间（UTC）；运行中为空",
+        examples=["2026-12-16T12:01:25Z", None],
+    )
+    elapsed_ms: int | None = Field(
+        default=None,
+        ge=0,
+        description="运行进入终态后的总耗时（毫秒）；进行中为空",
+        examples=[84000, None],
+    )
 
 
 SpaceRunSummaryOut.model_rebuild()
