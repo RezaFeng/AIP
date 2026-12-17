@@ -1,5 +1,5 @@
 import { useMutation, useQuery } from '@tanstack/react-query';
-import { Clock3, ExternalLink, ShieldCheck } from 'lucide-react';
+import { AlertTriangle, Clock3, ShieldCheck } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import {
@@ -121,7 +121,7 @@ function ModelGrantLoader({ model, onClose }: { model: Model; onClose: () => voi
 
   return (
     <>
-      <SheetHeader className="border-b border-border px-6 py-4 pr-12">
+      <SheetHeader className="shrink-0 border-b border-border px-6 py-4 pr-12">
         <div className="flex flex-wrap items-center gap-2">
           <SheetTitle className="truncate">模型授权</SheetTitle>
           <ModelOwnerScopeBadge scope={model.owner_scope} />
@@ -142,7 +142,7 @@ function ModelGrantLoader({ model, onClose }: { model: Model; onClose: () => voi
       </SheetHeader>
 
       {loading ? (
-        <div className="flex flex-1 flex-col gap-4 px-6 py-6">
+        <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-6 py-6">
           <Skeleton className="h-20 w-full" />
           <Skeleton className="h-10 w-full" />
           <Skeleton className="h-48 w-full" />
@@ -367,15 +367,32 @@ function ModelGrantBody({
     });
   };
 
+  const grantedCount = useMemo(
+    () => targets.filter((t) => activeScopedGrants.has(t.id)).length,
+    [targets, activeScopedGrants],
+  );
+  const ungrantedCount = targets.length - grantedCount;
+
+  const pendingRevokeCount = useMemo(() => {
+    if (mode !== 'selected') return 0;
+    let count = 0;
+    for (const id of activeScopedGrants.keys()) {
+      if (!selectedIds.has(id)) count += 1;
+    }
+    return count;
+  }, [mode, activeScopedGrants, selectedIds]);
+
+  const allSelected = targets.length > 0 && targets.every((t) => selectedIds.has(t.id));
+
   const filteredTargets = useMemo(() => {
     return targets.filter((item) => {
       if (!matchesKeyword(keyword, item.name, item.code)) return false;
-      const isGranted = selectedIds.has(item.id);
-      if (statusFilter === 'granted') return isGranted;
-      if (statusFilter === 'ungranted') return !isGranted;
+      const isActiveGranted = activeScopedGrants.has(item.id);
+      if (statusFilter === 'granted') return isActiveGranted;
+      if (statusFilter === 'ungranted') return !isActiveGranted;
       return true;
     });
-  }, [targets, keyword, statusFilter, selectedIds]);
+  }, [targets, keyword, statusFilter, activeScopedGrants]);
 
   const busy = saveMutation.isPending || revokeMutation.isPending || unpublishMutation.isPending;
   const hasAnyActiveGrant = layerGrants.length > 0 || model.publish_status !== 'draft';
@@ -383,7 +400,7 @@ function ModelGrantBody({
 
   return (
     <>
-      <div className="flex flex-1 flex-col gap-5 overflow-y-auto px-6 py-6">
+      <div className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto px-6 py-6">
         {model.pending_ticket_id && (
           <Alert className="border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] text-foreground">
             <Clock3 className="text-primary" />
@@ -402,7 +419,6 @@ function ModelGrantBody({
                 }}
               >
                 查看审批单
-                <ExternalLink className="size-3" />
               </Button>
             </div>
           </Alert>
@@ -524,41 +540,66 @@ function ModelGrantBody({
           <div className="flex flex-col gap-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-sm font-medium text-foreground">
-                选择授权{entityLabel}（已选 {selectedIds.size} / {targets.length}）
+                授权{entityLabel}（已选 {selectedIds.size} / {targets.length}）
               </span>
+              {canOperate && targets.length > 0 && (
+                <Button
+                  type="button"
+                  variant="link"
+                  size="sm"
+                  disabled={busy}
+                  className="h-auto px-0 py-0 text-xs font-normal"
+                  onClick={() =>
+                    setSelectedIds(allSelected ? new Set() : new Set(targets.map((t) => t.id)))
+                  }
+                >
+                  {allSelected ? '取消全选' : '全选'}
+                </Button>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <SearchInput
+                value={keyword}
+                onChange={setKeyword}
+                placeholder={isPlatformLayer ? '搜索单位名称或标识' : '搜索组织名称或编码'}
+                className="min-w-[180px] flex-1"
+              />
               <SegmentedControl<GrantFilter>
                 size="sm"
                 value={statusFilter}
                 onChange={setStatusFilter}
                 aria-label="按授权状态筛选"
                 options={[
-                  { value: 'all', label: '全部' },
-                  { value: 'granted', label: '已授权' },
-                  { value: 'ungranted', label: '未授权' },
+                  { value: 'all', label: `全部 ${targets.length}` },
+                  { value: 'granted', label: `已授权 ${grantedCount}` },
+                  { value: 'ungranted', label: `未授权 ${ungrantedCount}` },
                 ]}
               />
             </div>
-
-            <SearchInput
-              value={keyword}
-              onChange={setKeyword}
-              placeholder={isPlatformLayer ? '搜索单位名称或标识' : '搜索组织名称或编码'}
-              className="w-full"
-            />
 
             {targetLoadError ? (
               <EmptyState compact description={`暂无权限读取${entityLabel}列表`} />
             ) : filteredTargets.length === 0 ? (
               <EmptyState compact description={`没有符合条件的${entityLabel}`} />
             ) : (
-              <ul className="divide-y divide-border rounded-lg border border-border bg-card">
+              <ul className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-card">
                 {filteredTargets.map((target) => {
                   const checked = selectedIds.has(target.id);
                   const activeGrant = activeScopedGrants.get(target.id);
+                  const isPendingRevoke = Boolean(activeGrant && !checked);
+                  const isPendingAdd = Boolean(!activeGrant && checked);
                   return (
                     <li
                       key={target.id}
-                      className="flex items-center justify-between gap-3 px-4 py-3"
+                      className={cn(
+                        'flex items-center justify-between gap-3 px-4 py-3 transition-colors',
+                        isPendingRevoke
+                          ? 'bg-[var(--nw-warning-bg)]'
+                          : isPendingAdd
+                            ? 'bg-[var(--nw-primary-subtle)]'
+                            : 'bg-card',
+                      )}
                     >
                       <Label
                         htmlFor={`grant-target-${target.id}`}
@@ -591,19 +632,26 @@ function ModelGrantBody({
                       </Label>
 
                       <div className="flex shrink-0 items-center gap-2">
-                        {activeGrant ? (
+                        {isPendingRevoke ? (
+                          <Badge
+                            variant="outline"
+                            className="border-[var(--nw-warning-border)] bg-background font-normal text-[var(--nw-warning-strong)]"
+                          >
+                            拟取消授权
+                          </Badge>
+                        ) : activeGrant ? (
                           <Badge
                             variant="outline"
                             className="border-[var(--nw-success-border)] bg-[var(--nw-success-bg)] font-normal text-[var(--nw-success)]"
                           >
-                            已授权
+                            已生效
                           </Badge>
-                        ) : checked ? (
+                        ) : isPendingAdd ? (
                           <Badge
                             variant="outline"
-                            className="border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] font-normal text-[var(--nw-type-accent)]"
+                            className="border-[var(--nw-primary-border)] bg-background font-normal text-[var(--nw-type-accent)]"
                           >
-                            待授权
+                            本次新增
                           </Badge>
                         ) : (
                           <Badge
@@ -612,18 +660,6 @@ function ModelGrantBody({
                           >
                             未授权
                           </Badge>
-                        )}
-                        {canOperate && activeGrant && (
-                          <Button
-                            type="button"
-                            variant="link"
-                            size="sm"
-                            disabled={busy}
-                            className="h-auto px-1 py-0.5 text-xs font-normal text-destructive"
-                            onClick={() => handleRevoke(activeGrant, target.name)}
-                          >
-                            撤销
-                          </Button>
                         )}
                       </div>
                     </li>
@@ -635,7 +671,19 @@ function ModelGrantBody({
         )}
       </div>
 
-      <SheetFooter className="flex-row items-center justify-between gap-3 border-t border-border px-6 py-4">
+      {pendingRevokeCount > 0 && (
+        <div className="shrink-0 border-t border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] px-6 py-2.5 text-xs text-[var(--nw-warning-strong)]">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="size-3.5 shrink-0 text-[var(--nw-warning)]" />
+            <span>
+              拟取消 {pendingRevokeCount} {isPlatformLayer ? '家单位' : '个组织'}
+              的授权，保存后将立即生效
+            </span>
+          </div>
+        </div>
+      )}
+
+      <SheetFooter className="shrink-0 flex-row items-center justify-between gap-3 border-t border-border px-6 py-4">
         <div>
           {canOperate && hasAnyActiveGrant && (
             <Button
@@ -661,7 +709,7 @@ function ModelGrantBody({
               loading={saveMutation.isPending}
               onClick={() => saveMutation.mutate()}
             >
-              保存授权
+              保存
             </Button>
           )}
         </div>

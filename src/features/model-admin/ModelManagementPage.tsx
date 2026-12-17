@@ -4,7 +4,6 @@ import { useSearchParams } from 'react-router';
 import type { Model, Provider } from '@/api/models';
 import { EmptyState } from '@/components/EmptyState';
 import { PageHeader, PageShell } from '@/components/PageShell';
-import { SegmentedControl } from '@/components/SegmentedControl';
 import { Button } from '@/components/ui/button';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { usePermissions } from '@/features/auth/permissions';
@@ -17,7 +16,6 @@ import { ProviderTable } from './ProviderTable';
 import { useModels, useProviders } from './queries';
 
 type Tab = 'models' | 'providers';
-type ScopeView = 'all' | 'platform' | 'tenant';
 
 type Overlay =
   | { type: 'provider'; provider?: Provider }
@@ -29,9 +27,8 @@ const guideSteps = ['添加供应商', '多选接入模型', '配置单位授权
 
 export function ModelManagementPage() {
   const [params, setParams] = useSearchParams();
-  const { isPlatformAdmin, canManageProvider } = usePermissions();
+  const { canManageProvider } = usePermissions();
   const tab: Tab = params.get('tab') === 'providers' ? 'providers' : 'models';
-  const [scopeView, setScopeView] = useState<ScopeView>('all');
   const [overlay, setOverlay] = useState<Overlay>();
   const [overlayOpen, setOverlayOpen] = useState(false);
   const [sessionKey, setSessionKey] = useState(0);
@@ -48,15 +45,6 @@ export function ModelManagementPage() {
   const allModels = models.data ?? [];
   const isEmpty = providers.data?.length === 0 && models.data?.length === 0;
 
-  const visibleModels =
-    isPlatformAdmin && scopeView !== 'all'
-      ? allModels.filter((m) => m.owner_scope === scopeView)
-      : allModels;
-  const visibleProviders =
-    isPlatformAdmin && scopeView !== 'all'
-      ? allProviders.filter((p) => p.owner_scope === scopeView)
-      : allProviders;
-
   const grantTarget =
     overlay?.type === 'grant' ? allModels.find((m) => m.id === overlay.modelId) : undefined;
 
@@ -72,25 +60,7 @@ export function ModelManagementPage() {
     )
   ) : null;
 
-  const headerActions =
-    !isEmpty && (isPlatformAdmin || primaryAction) ? (
-      <>
-        {isPlatformAdmin && (
-          <SegmentedControl<ScopeView>
-            size="sm"
-            value={scopeView}
-            onChange={setScopeView}
-            aria-label="归属视角切换"
-            options={[
-              { value: 'all', label: '全部' },
-              { value: 'platform', label: '平台共享' },
-              { value: 'tenant', label: '本单位' },
-            ]}
-          />
-        )}
-        {primaryAction}
-      </>
-    ) : undefined;
+  const headerActions = !isEmpty && primaryAction ? primaryAction : undefined;
 
   return (
     <PageShell>
@@ -115,7 +85,7 @@ export function ModelManagementPage() {
           <>
             <TabsContent value="models">
               <ModelTable
-                models={visibleModels}
+                models={allModels}
                 allModels={allModels}
                 providers={allProviders}
                 loading={models.isPending}
@@ -125,7 +95,7 @@ export function ModelManagementPage() {
             </TabsContent>
             <TabsContent value="providers">
               <ProviderTable
-                providers={visibleProviders}
+                providers={allProviders}
                 models={allModels}
                 loading={providers.isPending}
                 onEdit={(provider) => openOverlay({ type: 'provider', provider })}

@@ -5,6 +5,7 @@ import { Controller, useForm } from 'react-hook-form';
 import { z } from 'zod';
 import type { AssetOwnerScope } from '@/api/governance';
 import type { Capability, ModelKind, ModelParams, StandardModel } from '@/api/models';
+import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -356,41 +357,50 @@ export function CapabilityPicker({
         )}
       </div>
 
-      <ul className="divide-y divide-border rounded-lg border border-border bg-card">
+      <ul className="flex flex-col gap-2">
         {capabilityOrder.map((capability) => {
           const override = overrides[capability];
           const isNative = nativeSet.has(capability);
           const effectiveEnabled = override !== undefined ? override : isNative;
           const isOverridden = override !== undefined;
 
-          const statusText = isOverridden
-            ? override
-              ? '已手动开启'
-              : '已手动关闭'
-            : hasNativeInfo
-              ? isNative
-                ? '默认支持'
-                : '默认不支持'
-              : '默认自动识别';
+          const statusText = hasNativeInfo
+            ? isNative
+              ? '默认支持'
+              : '默认不支持'
+            : '默认自动识别';
 
           return (
-            <li key={capability} className="flex items-center justify-between gap-3 px-4 py-2.5">
-              <div className="flex min-w-0 items-center gap-2.5">
+            <li
+              key={capability}
+              className={cn(
+                'flex items-center justify-between gap-3 rounded-lg border px-4 py-2.5 transition-colors',
+                isOverridden
+                  ? override
+                    ? 'border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)]'
+                    : 'border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)]'
+                  : 'border-border bg-card',
+              )}
+            >
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
                 <span className="text-sm font-medium text-foreground">
                   {capabilityLabels[capability]}
                 </span>
-                <span
-                  className={cn(
-                    'text-xs',
-                    isOverridden
-                      ? override
-                        ? 'text-primary'
-                        : 'text-[var(--nw-warning-strong)]'
-                      : 'text-muted-foreground',
-                  )}
-                >
-                  {statusText}
-                </span>
+                {isOverridden ? (
+                  <Badge
+                    variant="outline"
+                    className={cn(
+                      'rounded-full bg-background font-normal',
+                      override
+                        ? 'border-[var(--nw-primary-border)] text-[var(--nw-type-accent)]'
+                        : 'border-[var(--nw-warning-border)] text-[var(--nw-warning-strong)]',
+                    )}
+                  >
+                    {override ? '已手动开启' : '已手动关闭'}
+                  </Badge>
+                ) : (
+                  <span className="text-xs text-muted-foreground">{statusText}</span>
+                )}
               </div>
 
               <div className="flex shrink-0 items-center gap-2">

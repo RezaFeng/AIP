@@ -1,5 +1,5 @@
 import { useMutation, useQuery } from '@tanstack/react-query';
-import { AlertTriangle, ChevronDown, ChevronRight } from 'lucide-react';
+import { AlertTriangle, ChevronDown, ChevronUp } from 'lucide-react';
 import { useState } from 'react';
 import { toast } from 'sonner';
 import { modelApi, type Model, type ModelMigrationInput, type ModelReferences } from '@/api/models';
@@ -7,7 +7,6 @@ import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import {
   Dialog,
   DialogContent,
@@ -76,13 +75,13 @@ export function ModelMigrationDialog({
   );
 }
 
-function hasAnyReferences(refs: ModelReferences): boolean {
+function totalReferenceCount(refs: ModelReferences): number {
   return (
-    refs.total_agents > 0 ||
-    (refs.default_slots?.length ?? 0) > 0 ||
-    refs.project_count > 0 ||
-    refs.space_count > 0 ||
-    refs.automation_count > 0
+    refs.total_agents +
+    (refs.default_slots?.length ?? 0) +
+    refs.project_count +
+    refs.space_count +
+    refs.automation_count
   );
 }
 
@@ -120,14 +119,24 @@ function ModelMigrationBody({
   const [inheritTenantGrants, setInheritTenantGrants] = useState(
     () => isPlatformAdmin && model.owner_scope === 'platform',
   );
-  const [overridesOpen, setOverridesOpen] = useState(false);
+  const [showAllAgents, setShowAllAgents] = useState(false);
   const [agentOverrides, setAgentOverrides] = useState<Record<number, string>>({});
 
   const refs = refsQuery.data;
-  const hasRefs = Boolean(refs && hasAnyReferences(refs));
+  const totalRefs = refs ? totalReferenceCount(refs) : 0;
+  const hasRefs = totalRefs > 0;
   const agents = refs?.agents ?? [];
   const slots = refs?.default_slots ?? [];
   const selectedTarget = candidates.find((c) => String(c.id) === targetModelId);
+  const followGlobalLabel = selectedTarget
+    ? `跟随全局（${selectedTarget.display_name}）`
+    : '跟随全局';
+  const overriddenAgentCount = agents.filter((agent) => {
+    const val = agentOverrides[agent.agent_id];
+    return Boolean(val && val !== DEFAULT_STRATEGY);
+  }).length;
+  const visibleAgents = showAllAgents ? agents : agents.slice(0, 3);
+  const remainingAgentCount = Math.max(0, agents.length - visibleAgents.length);
   const showInheritGrants =
     isPlatformAdmin &&
     mode === 'replace' &&
@@ -145,9 +154,11 @@ function ModelMigrationBody({
       let migration: ModelMigrationInput | null = null;
       if (hasRefs) {
         const overridesPayload: Record<string, number | null> = {};
-        for (const [agentId, val] of Object.entries(agentOverrides)) {
-          if (val === DEFAULT_STRATEGY || !val) continue;
-          overridesPayload[agentId] = val === FOLLOW_CONVERSATION ? null : Number(val);
+        if (mode === 'replace') {
+          for (const [agentId, val] of Object.entries(agentOverrides)) {
+            if (val === DEFAULT_STRATEGY || !val) continue;
+            overridesPayload[agentId] = val === FOLLOW_CONVERSATION ? null : Number(val);
+          }
         }
         migration = {
           mode,
@@ -189,7 +200,13 @@ function ModelMigrationBody({
     <>
       <DialogHeader>
         <DialogTitle>
-          {isDelete ? `删除模型「${model.display_name}」？` : `停用模型「${model.display_name}」？`}
+          {hasRefs
+            ? isDelete
+              ? `删除「${model.display_name}」前请处理 ${totalRefs} 处关联`
+              : `停用「${model.display_name}」前请处理 ${totalRefs} 处关联`
+            : isDelete
+              ? `删除模型「${model.display_name}」？`
+              : `停用模型「${model.display_name}」？`}
         </DialogTitle>
         <DialogDescription>
           {isDelete
@@ -219,55 +236,69 @@ function ModelMigrationBody({
           </p>
         ) : (
           <>
-            <Alert className="border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-foreground">
-              <AlertTriangle className="text-[var(--nw-warning)]" />
-              <AlertTitle className="line-clamp-none">检测到以下引用范围</AlertTitle>
-              <AlertDescription className="text-foreground">
-                <div className="mt-1.5 flex flex-wrap gap-1.5">
-                  {refs!.total_agents > 0 && (
-                    <Badge
-                      variant="outline"
-                      className="rounded-full border-[var(--nw-warning-border)] bg-card font-normal text-foreground"
-                    >
-                      AI员工 {refs!.total_agents} 个
-                    </Badge>
-                  )}
-                  {slots.length > 0 && (
-                    <Badge
-                      variant="outline"
-                      className="rounded-full border-[var(--nw-warning-border)] bg-card font-normal text-foreground"
-                    >
-                      默认模型配置 {slots.length} 项（
-                      {slots.map((slot) => defaultSlotLabels[slot]).join('、')}）
-                    </Badge>
-                  )}
-                  {refs!.project_count > 0 && (
-                    <Badge
-                      variant="outline"
-                      className="rounded-full border-[var(--nw-warning-border)] bg-card font-normal text-foreground"
-                    >
-                      项目工作区 {refs!.project_count} 个
-                    </Badge>
-                  )}
-                  {refs!.space_count > 0 && (
-                    <Badge
-                      variant="outline"
-                      className="rounded-full border-[var(--nw-warning-border)] bg-card font-normal text-foreground"
-                    >
-                      协作空间 {refs!.space_count} 个
-                    </Badge>
-                  )}
-                  {refs!.automation_count > 0 && (
-                    <Badge
-                      variant="outline"
-                      className="rounded-full border-[var(--nw-warning-border)] bg-card font-normal text-foreground"
-                    >
-                      自动化任务 {refs!.automation_count} 个
-                    </Badge>
-                  )}
-                </div>
-              </AlertDescription>
-            </Alert>
+            <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+              {[
+                {
+                  key: 'agents',
+                  label: 'AI员工',
+                  count: refs!.total_agents,
+                  unit: '个',
+                },
+                {
+                  key: 'defaults',
+                  label: '系统默认模型',
+                  count: slots.length,
+                  unit: '项',
+                  detail:
+                    slots.length > 0
+                      ? slots.map((slot) => defaultSlotLabels[slot]).join('、')
+                      : undefined,
+                },
+                {
+                  key: 'spaces_projects',
+                  label: '协作群与项目',
+                  count: refs!.space_count + refs!.project_count,
+                  unit: '个',
+                },
+                {
+                  key: 'automations',
+                  label: '自动任务',
+                  count: refs!.automation_count,
+                  unit: '个',
+                },
+              ].map((stat) => {
+                const active = stat.count > 0;
+                return (
+                  <div
+                    key={stat.key}
+                    className={cn(
+                      'flex flex-col gap-1 rounded-lg border px-3 py-2.5',
+                      active
+                        ? 'border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)]'
+                        : 'border-border bg-[var(--nw-surface-muted)] opacity-60',
+                    )}
+                  >
+                    <span className="text-xs text-muted-foreground">{stat.label}</span>
+                    <div className="flex items-baseline gap-1">
+                      <span
+                        className={cn(
+                          'text-lg leading-none font-semibold tabular-nums',
+                          active ? 'text-[var(--nw-warning-strong)]' : 'text-muted-foreground',
+                        )}
+                      >
+                        {stat.count}
+                      </span>
+                      <span className="text-xs text-muted-foreground">{stat.unit}</span>
+                    </div>
+                    {stat.detail && (
+                      <span title={stat.detail} className="truncate text-xs text-muted-foreground">
+                        {stat.detail}
+                      </span>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
 
             <div className="flex flex-col gap-3">
               <Label>迁移策略</Label>
@@ -380,90 +411,105 @@ function ModelMigrationBody({
               </div>
             )}
 
-            {agents.length > 0 && (
-              <Collapsible open={overridesOpen} onOpenChange={setOverridesOpen}>
-                <CollapsibleTrigger
-                  render={
-                    <button
-                      type="button"
-                      className="flex w-full cursor-pointer items-center justify-between rounded-lg border border-border bg-card px-3 py-2 text-left text-xs font-medium text-foreground hover:bg-accent"
-                    />
-                  }
-                >
-                  <span>按单个 AI员工指定目标模型（{agents.length}）</span>
-                  {overridesOpen ? (
-                    <ChevronDown className="size-4 text-muted-foreground" />
-                  ) : (
-                    <ChevronRight className="size-4 text-muted-foreground" />
-                  )}
-                </CollapsibleTrigger>
-                <CollapsibleContent className="mt-2">
-                  <ul className="flex flex-col gap-2 rounded-lg border border-border bg-[var(--nw-surface-muted)] p-2.5">
-                    {agents.map((agent) => {
-                      const overrideVal = agentOverrides[agent.agent_id] ?? DEFAULT_STRATEGY;
-                      return (
-                        <li
-                          key={agent.agent_id}
-                          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-card px-3 py-2"
-                        >
-                          <div className="min-w-0 flex-1">
-                            <div className="flex flex-wrap items-center gap-1.5 text-xs font-medium text-foreground">
-                              <span className="truncate">{agent.name}</span>
-                              {agent.tenant_name && (
-                                <span className="text-muted-foreground">
-                                  （{agent.tenant_name}）
-                                </span>
-                              )}
-                            </div>
-                            <div className="mt-1 flex flex-wrap gap-1">
-                              {agent.usage_fields.map((field) => (
-                                <Badge
-                                  key={field}
-                                  variant="outline"
-                                  className="rounded-full border-border bg-secondary px-1.5 py-0 text-xs font-normal text-muted-foreground"
-                                >
-                                  {usageFieldLabels[field]}
-                                </Badge>
-                              ))}
-                            </div>
+            {mode === 'replace' && agents.length > 0 && (
+              <div className="flex flex-col gap-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-foreground">
+                    按 AI员工单独指定（{agents.length} 项）
+                  </span>
+                  <span
+                    className={cn(
+                      'text-xs',
+                      overriddenAgentCount > 0 ? 'text-primary' : 'text-muted-foreground',
+                    )}
+                  >
+                    {overriddenAgentCount} 项已单独指定
+                  </span>
+                </div>
+                <ul className="flex flex-col gap-2 rounded-lg border border-border bg-[var(--nw-surface-muted)] p-2.5">
+                  {visibleAgents.map((agent) => {
+                    const overrideVal = agentOverrides[agent.agent_id] ?? DEFAULT_STRATEGY;
+                    return (
+                      <li
+                        key={agent.agent_id}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-card px-3 py-2"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5 text-xs font-medium text-foreground">
+                            <span className="truncate">{agent.name}</span>
+                            {agent.tenant_name && (
+                              <span className="text-muted-foreground">（{agent.tenant_name}）</span>
+                            )}
                           </div>
-                          <Select
-                            value={overrideVal}
-                            items={[
-                              { value: DEFAULT_STRATEGY, label: '沿用统一策略' },
-                              { value: FOLLOW_CONVERSATION, label: '转为跟随对话模型' },
-                              ...candidates.map((m) => ({
-                                value: String(m.id),
-                                label: m.display_name,
-                              })),
-                            ]}
-                            onValueChange={(v) =>
-                              v &&
-                              setAgentOverrides((prev) => ({
-                                ...prev,
-                                [agent.agent_id]: v,
-                              }))
-                            }
-                          >
-                            <SelectTrigger size="sm" className="h-8 w-44 bg-background text-xs">
-                              <SelectValue />
-                            </SelectTrigger>
-                            <SelectContent align="end">
-                              <SelectItem value={DEFAULT_STRATEGY}>沿用统一策略</SelectItem>
-                              <SelectItem value={FOLLOW_CONVERSATION}>转为跟随对话模型</SelectItem>
-                              {candidates.map((m) => (
-                                <SelectItem key={m.id} value={String(m.id)}>
-                                  {m.display_name}
-                                </SelectItem>
-                              ))}
-                            </SelectContent>
-                          </Select>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                </CollapsibleContent>
-              </Collapsible>
+                          <div className="mt-1 flex flex-wrap gap-1">
+                            {agent.usage_fields.map((field) => (
+                              <Badge
+                                key={field}
+                                variant="outline"
+                                className="rounded-full border-border bg-secondary px-1.5 py-0 text-xs font-normal text-muted-foreground"
+                              >
+                                {usageFieldLabels[field]}
+                              </Badge>
+                            ))}
+                          </div>
+                        </div>
+                        <Select
+                          value={overrideVal}
+                          items={[
+                            { value: DEFAULT_STRATEGY, label: followGlobalLabel },
+                            { value: FOLLOW_CONVERSATION, label: '转为跟随对话模型' },
+                            ...candidates.map((m) => ({
+                              value: String(m.id),
+                              label: m.display_name,
+                            })),
+                          ]}
+                          onValueChange={(v) =>
+                            v &&
+                            setAgentOverrides((prev) => ({
+                              ...prev,
+                              [agent.agent_id]: v,
+                            }))
+                          }
+                        >
+                          <SelectTrigger size="sm" className="h-8 w-48 bg-background text-xs">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent align="end">
+                            <SelectItem value={DEFAULT_STRATEGY}>{followGlobalLabel}</SelectItem>
+                            <SelectItem value={FOLLOW_CONVERSATION}>转为跟随对话模型</SelectItem>
+                            {candidates.map((m) => (
+                              <SelectItem key={m.id} value={String(m.id)}>
+                                {m.display_name}
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      </li>
+                    );
+                  })}
+                </ul>
+                {agents.length > 3 && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => setShowAllAgents((prev) => !prev)}
+                    className="w-full text-xs text-muted-foreground hover:text-foreground"
+                  >
+                    {showAllAgents ? (
+                      <>
+                        收起部分 AI员工
+                        <ChevronUp className="size-3.5" />
+                      </>
+                    ) : (
+                      <>
+                        展开剩余 {remainingAgentCount} 个 AI员工
+                        <ChevronDown className="size-3.5" />
+                      </>
+                    )}
+                  </Button>
+                )}
+              </div>
             )}
           </>
         )}

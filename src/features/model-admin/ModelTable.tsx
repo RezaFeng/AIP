@@ -29,6 +29,7 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+import { usePermissions } from '@/features/auth/permissions';
 import { useAction } from '@/hooks/useAction';
 import { matchesKeyword } from '@/utils/search';
 import { ModelCapabilityBadges, ModelOwnerScopeBadge } from './ModelBadges';
@@ -54,9 +55,11 @@ interface Props {
   onGrant: (model: Model) => void;
 }
 
+type ScopeFilter = 'all' | 'platform' | 'tenant';
 type StatusFilter = 'all' | 'enabled' | 'disabled';
 
 interface Filters {
+  scope: ScopeFilter;
   keyword: string;
   providerId?: number;
   status: StatusFilter;
@@ -66,8 +69,9 @@ interface Filters {
 const ALL = '__all__';
 
 export function ModelTable({ models, allModels, providers, loading, onEdit, onGrant }: Props) {
+  const { isPlatformAdmin } = usePermissions();
   const cache = useModelAdminCache();
-  const [filters, setFilters] = useState<Filters>({ keyword: '', status: 'all' });
+  const [filters, setFilters] = useState<Filters>({ scope: 'all', keyword: '', status: 'all' });
   const [migrationState, setMigrationState] = useState<{
     action: ModelLifecycleAction;
     model: Model;
@@ -79,6 +83,7 @@ export function ModelTable({ models, allModels, providers, loading, onEdit, onGr
 
   const rows = models.filter(
     (m) =>
+      (!isPlatformAdmin || filters.scope === 'all' || m.owner_scope === filters.scope) &&
       matchesKeyword(filters.keyword, m.display_name, m.external_id, m.standard_model ?? '') &&
       (filters.providerId === undefined || m.provider_id === filters.providerId) &&
       (filters.status === 'all' ||
@@ -294,6 +299,7 @@ export function ModelTable({ models, allModels, providers, loading, onEdit, onGr
 
   const enabled = models.filter((m) => m.status === 1).length;
   const hasFilters =
+    (isPlatformAdmin && filters.scope !== 'all') ||
     Boolean(filters.keyword) ||
     filters.providerId !== undefined ||
     filters.status !== 'all' ||
@@ -302,17 +308,19 @@ export function ModelTable({ models, allModels, providers, loading, onEdit, onGr
   return (
     <div className="flex flex-col gap-4">
       <PageFilters>
-        <SegmentedControl<StatusFilter>
-          size="sm"
-          value={filters.status}
-          onChange={(status) => setFilters((prev) => ({ ...prev, status }))}
-          aria-label="按启停状态筛选"
-          options={[
-            { value: 'all', label: '全部' },
-            { value: 'enabled', label: '已启用' },
-            { value: 'disabled', label: '已停用' },
-          ]}
-        />
+        {isPlatformAdmin && (
+          <SegmentedControl<ScopeFilter>
+            size="sm"
+            value={filters.scope}
+            onChange={(scope) => setFilters((prev) => ({ ...prev, scope }))}
+            aria-label="按来源筛选"
+            options={[
+              { value: 'all', label: '全部来源' },
+              { value: 'platform', label: '平台共享' },
+              { value: 'tenant', label: '本单位自建' },
+            ]}
+          />
+        )}
         <SearchInput
           value={filters.keyword}
           onChange={(keyword) => setFilters((prev) => ({ ...prev, keyword }))}
@@ -345,6 +353,29 @@ export function ModelTable({ models, allModels, providers, loading, onEdit, onGr
           </SelectContent>
         </Select>
         <Select
+          value={filters.status}
+          items={[
+            { value: 'all', label: '全部状态' },
+            { value: 'enabled', label: '已启用' },
+            { value: 'disabled', label: '已停用' },
+          ]}
+          onValueChange={(value) =>
+            setFilters((prev) => ({
+              ...prev,
+              status: (value as StatusFilter) || 'all',
+            }))
+          }
+        >
+          <SelectTrigger className="w-full sm:w-[130px]" aria-label="按状态筛选">
+            <SelectValue placeholder="全部状态" />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">全部状态</SelectItem>
+            <SelectItem value="enabled">已启用</SelectItem>
+            <SelectItem value="disabled">已停用</SelectItem>
+          </SelectContent>
+        </Select>
+        <Select
           value={filters.capability ?? ALL}
           items={[
             { value: ALL, label: '全部能力' },
@@ -373,7 +404,7 @@ export function ModelTable({ models, allModels, providers, loading, onEdit, onGr
           <Button
             type="button"
             variant="outline"
-            onClick={() => setFilters({ keyword: '', status: 'all' })}
+            onClick={() => setFilters({ scope: 'all', keyword: '', status: 'all' })}
           >
             重置
           </Button>

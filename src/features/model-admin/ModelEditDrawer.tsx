@@ -110,7 +110,7 @@ function ModelEditBody({ model, onClose }: { model: Model; onClose: () => void }
 
   return (
     <>
-      <SheetHeader className="border-b border-border px-6 py-4 pr-12">
+      <SheetHeader className="shrink-0 border-b border-border px-6 py-4 pr-12">
         <div className="flex flex-wrap items-center gap-2">
           <SheetTitle className="truncate">{model.display_name}</SheetTitle>
           <ModelOwnerScopeBadge scope={model.owner_scope} />
@@ -129,7 +129,7 @@ function ModelEditBody({ model, onClose }: { model: Model; onClose: () => void }
         </SheetDescription>
       </SheetHeader>
 
-      <div className="flex flex-1 flex-col gap-6 overflow-y-auto px-6 py-6">
+      <div className="flex min-h-0 flex-1 flex-col gap-6 overflow-y-auto px-6 py-6">
         <ModelParamsForm
           id={FORM_ID}
           externalId={model.external_id}
@@ -142,7 +142,7 @@ function ModelEditBody({ model, onClose }: { model: Model; onClose: () => void }
         />
       </div>
 
-      <SheetFooter className="flex-row flex-wrap items-center justify-between gap-3 border-t border-border px-6 py-4">
+      <SheetFooter className="shrink-0 flex-row flex-wrap items-center justify-between gap-3 border-t border-border px-6 py-4">
         <div className="flex flex-wrap items-center gap-2">
           {!readOnly && (
             <Button
