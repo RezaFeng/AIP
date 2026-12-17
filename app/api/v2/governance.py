@@ -23,24 +23,38 @@ from app.schemas.governance import (
     ApprovalTicketDecisionIn,
     ApprovalTicketOut,
     ApprovalTicketPageOut,
+    PublicationPreviewIn,
+    PublicationPreviewOut,
+    PublicationSubmitIn,
+    PublicationSubmitOut,
     ResourceGrantOut,
     ResourceGrantUpsertIn,
+    UnpublishIn,
+    UnpublishOut,
 )
 from app.services.auth.approvals import (
     approve_ticket,
     cancel_ticket,
     create_approval_ticket,
+    enrich_approval_tickets,
     get_approval_ticket,
     list_approval_tickets,
     reject_ticket,
 )
 from app.services.auth.grants import (
+    enrich_grants_display,
     get_resource_grant,
     has_resource_grant,
     list_resource_grants,
     principal_context_from_actor,
     revoke_resource_grant,
     upsert_resource_grant,
+)
+from app.services.auth.hooks import get_asset_publication_adapter
+from app.services.auth.publications import (
+    preview_publication,
+    submit_publication,
+    unpublish_asset,
 )
 
 router = APIRouter(prefix="/governance", tags=["governance"])
@@ -63,15 +77,21 @@ def _require_grant_permission(actor: RequestActorContext, resource_type: Resourc
         )
 
 
-def _require_any_grant_permission(actor: RequestActorContext) -> None:
-    if actor.is_platform_admin or actor.has_permission(PermissionCode.TENANT_MANAGE):
-        return
-    if any(actor.has_permission(perm) for perm in _RESOURCE_GRANT_PERMISSION.values()):
-        return
-    raise CustomException(
-        status_code=403,
-        error_code="PERMISSION_DENIED",
-        detail="缺少资产授权管理权限",
+async def _is_tenant_asset_owner(
+    db: AsyncSession,
+    actor: RequestActorContext,
+    resource_type: ResourceType,
+    resource_id: int,
+) -> bool:
+    adapter = get_asset_publication_adapter(resource_type.value)
+    if adapter is None:
+        return False
+    meta = await adapter.inspect_asset(db, resource_id)
+    return (
+        meta is not None
+        and meta.tenant_id == actor.tenant_id
+        and meta.owner_id is not None
+        and meta.owner_id == actor.user_id
     )
 
 
@@ -100,6 +120,7 @@ async def get_governance_grants(
             resource_id,
             min_access_level=GrantAccessLevel.MANAGE,
         )
+        or await _is_tenant_asset_owner(db, actor, resource_type, resource_id)
     ):
         raise CustomException(status_code=403, error_code="PERMISSION_DENIED", detail="无权查看该资产的授权记录")
 
@@ -109,7 +130,7 @@ async def get_governance_grants(
         resource_id=resource_id,
         grantee_type=grantee_type,
     )
-    return [ResourceGrantOut.model_validate(row) for row in rows]
+    return await enrich_grants_display(db, rows)
 
 
 @router.post("/grants/upsert", response_model=ResourceGrantOut, summary="新增或更新资产授权记录")
@@ -120,10 +141,24 @@ async def upsert_governance_grant(
     actor: RequestActorContext = Depends(get_current_actor),
     db: AsyncSession = Depends(get_db_session),
 ) -> ResourceGrantOut:
+    adapter = get_asset_publication_adapter(body.resource_type.value)
+    asset_meta = await adapter.inspect_asset(db, body.resource_id) if adapter is not None else None
+    is_platform_asset = (
+        asset_meta.tenant_id is None
+        if asset_meta is not None
+        else (adapter is None and body.grantee_type == GranteeType.PLATFORM_ALL)
+    )
+
     if body.grantee_type == GranteeType.PLATFORM_ALL:
         if not actor.is_platform_admin:
             raise CustomException(status_code=403, error_code="FORBIDDEN", detail="仅平台管理员可授予 platform_all 公共资产权限")
         target_tenant_id: int | None = None
+    elif (
+        is_platform_asset
+        and actor.is_platform_admin
+        and body.grantee_type == GranteeType.TENANT
+    ):
+        target_tenant_id = None
     else:
         _require_grant_permission(actor, body.resource_type)
         target_tenant_id = actor.tenant_id
@@ -143,7 +178,7 @@ async def upsert_governance_grant(
     )
     await db.commit()
     await db.refresh(grant)
-    out = ResourceGrantOut.model_validate(grant)
+    [out] = await enrich_grants_display(db, [grant])
     set_etag(response, out.version)
     return out
 
@@ -155,7 +190,6 @@ async def revoke_governance_grant(
     actor: RequestActorContext = Depends(get_current_actor),
     db: AsyncSession = Depends(get_db_session),
 ) -> Response:
-    _require_any_grant_permission(actor)
     grant = await get_resource_grant(db, grant_id)
     if grant is None:
         raise CustomException(status_code=404, error_code="GRANT_NOT_FOUND", detail="授权记录不存在")
@@ -163,7 +197,28 @@ async def revoke_governance_grant(
         if not actor.is_platform_admin:
             raise CustomException(status_code=403, error_code="FORBIDDEN", detail="仅平台管理员可撤销平台级公共授权")
     else:
-        _require_grant_permission(actor, ResourceType(grant.resource_type))
+        rtype = ResourceType(grant.resource_type)
+        can_revoke = (
+            actor.is_platform_admin
+            or actor.has_permission(_RESOURCE_GRANT_PERMISSION[rtype])
+            or await has_resource_grant(
+                db,
+                principal_context_from_actor(actor),
+                rtype,
+                grant.resource_id,
+                min_access_level=GrantAccessLevel.MANAGE,
+            )
+            or (
+                grant.tenant_id == actor.tenant_id
+                and await _is_tenant_asset_owner(db, actor, rtype, grant.resource_id)
+            )
+        )
+        if not can_revoke:
+            raise CustomException(
+                status_code=403,
+                error_code="PERMISSION_DENIED",
+                detail=f"缺少所需授权权限：{_RESOURCE_GRANT_PERMISSION[rtype].value}",
+            )
     revoked = await revoke_resource_grant(
         db,
         grant_id=grant_id,
@@ -175,6 +230,38 @@ async def revoke_governance_grant(
         raise CustomException(status_code=404, error_code="GRANT_NOT_FOUND", detail="授权记录不存在")
     await db.commit()
     return Response(status_code=204)
+
+
+# ---------------------------------------------------------------------------
+# 统一资产发布、双层分发与下架路由
+# ---------------------------------------------------------------------------
+
+
+@router.post("/publications/preview", response_model=PublicationPreviewOut, summary="预演资产发布策略、审批链与依赖风险")
+async def preview_governance_publication(
+    body: PublicationPreviewIn,
+    actor: RequestActorContext = Depends(get_current_actor),
+    db: AsyncSession = Depends(get_db_session),
+) -> PublicationPreviewOut:
+    return await preview_publication(db, actor=actor, body=body)
+
+
+@router.post("/publications/submit", response_model=PublicationSubmitOut, summary="提交资产发布（免审直发或发起审批工单）")
+async def submit_governance_publication(
+    body: PublicationSubmitIn,
+    actor: RequestActorContext = Depends(get_current_actor),
+    db: AsyncSession = Depends(get_db_session),
+) -> PublicationSubmitOut:
+    return await submit_publication(db, actor=actor, body=body)
+
+
+@router.post("/publications/unpublish", response_model=UnpublishOut, summary="下架资产并撤销对应层全部授权与待审工单")
+async def unpublish_governance_asset(
+    body: UnpublishIn,
+    actor: RequestActorContext = Depends(get_current_actor),
+    db: AsyncSession = Depends(get_db_session),
+) -> UnpublishOut:
+    return await unpublish_asset(db, actor=actor, body=body)
 
 
 # ---------------------------------------------------------------------------
@@ -201,7 +288,7 @@ async def create_governance_approval_ticket(
         reason=body.reason,
         external_oa_ref=body.external_oa_ref,
     )
-    out = ApprovalTicketOut.model_validate(ticket)
+    [out] = await enrich_approval_tickets(db, [ticket])
     set_etag(response, out.version)
     return out
 
@@ -225,8 +312,9 @@ async def list_governance_approval_tickets(
         page=page,
         page_size=page_size,
     )
+    enriched = await enrich_approval_tickets(db, items)
     return ApprovalTicketPageOut(
-        items=[ApprovalTicketOut.model_validate(item) for item in items],
+        items=enriched,
         total=total,
         page=page,
         page_size=page_size,
@@ -241,7 +329,7 @@ async def read_governance_approval_ticket(
     db: AsyncSession = Depends(get_db_session),
 ) -> ApprovalTicketOut:
     ticket = await get_approval_ticket(db, actor=actor, ticket_id=ticket_id)
-    out = ApprovalTicketOut.model_validate(ticket)
+    [out] = await enrich_approval_tickets(db, [ticket])
     set_etag(response, out.version)
     return out
 
@@ -262,7 +350,7 @@ async def approve_governance_ticket(
         expected_version=expected_version,
         comment=body.comment,
     )
-    out = ApprovalTicketOut.model_validate(ticket)
+    [out] = await enrich_approval_tickets(db, [ticket])
     set_etag(response, out.version)
     return out
 
@@ -283,7 +371,7 @@ async def reject_governance_ticket(
         expected_version=expected_version,
         comment=body.comment,
     )
-    out = ApprovalTicketOut.model_validate(ticket)
+    [out] = await enrich_approval_tickets(db, [ticket])
     set_etag(response, out.version)
     return out
 
@@ -302,6 +390,6 @@ async def cancel_governance_ticket(
         ticket_id=ticket_id,
         expected_version=expected_version,
     )
-    out = ApprovalTicketOut.model_validate(ticket)
+    [out] = await enrich_approval_tickets(db, [ticket])
     set_etag(response, out.version)
     return out

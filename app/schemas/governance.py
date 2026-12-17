@@ -2,7 +2,7 @@
 """企业治理统一资产授权（ResourceGrant）与多级审批工单（ApprovalTicket）接口契约。"""
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -49,6 +49,8 @@ class ResourceGrantOut(BaseModel):
     resource_id: int = Field(description="被授权资产主键 ID", examples=[101])
     grantee_type: GranteeType = Field(description="授权接收方主体类型", examples=["org_subtree"])
     grantee_id: str = Field(description="授权接收方主体标识", examples=["14"])
+    grantee_name: str | None = Field(default=None, description="授权接收方展示名称（批量反查填充）", examples=["研发平台部"])
+    grantee_detail: str | None = Field(default=None, description="授权接收方补充标识信息（如编码、用户名或租户 Slug）", examples=["rd-platform"])
     access_level: GrantAccessLevel = Field(description="授权访问级别", examples=["use"])
     policy_payload: dict[str, Any] = Field(
         default_factory=dict,
@@ -154,10 +156,12 @@ class ApprovalTicketOut(BaseModel):
     tenant_id: int = Field(description="所属租户 ID", examples=[1])
     ticket_kind: ApprovalTicketKind = Field(description="审批工单类型", examples=["skill_publish"])
     requester_user_id: int = Field(description="申请人用户 ID", examples=[5])
+    requester_name: str | None = Field(default=None, description="申请人展示名称（批量反查填充）", examples=["爱丽丝"])
     requester_org_id: int = Field(description="申请人主归属组织 ID", examples=[89])
     target_org_id: int | None = Field(default=None, description="目标组织 ID", examples=[1])
     resource_type: ResourceType = Field(description="目标资产类型", examples=["skill"])
     resource_id: int = Field(description="目标资产主键 ID", examples=[101])
+    resource_name: str | None = Field(default=None, description="目标资产名称（批量反查填充）", examples=["代码审查技能"])
     resource_version: int | None = Field(default=None, description="目标资产锁定版本号", examples=[2])
     requested_grant_payload: dict[str, Any] = Field(
         default_factory=dict,
@@ -192,3 +196,131 @@ class ApprovalTicketPageOut(BaseModel):
     total: int = Field(ge=0, description="符合条件的工单总数", examples=[3])
     page: int = Field(ge=1, description="当前页码", examples=[1])
     page_size: int = Field(ge=1, description="每页数量", examples=[20])
+
+
+class PublicationGrantItemIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    grantee_type: GranteeType = Field(description="发布授权接收方主体类型", examples=["org_subtree"])
+    grantee_id: str = Field(min_length=1, max_length=36, description="发布授权接收方主体标识", examples=["14"])
+    access_level: GrantAccessLevel = Field(
+        default=GrantAccessLevel.USE,
+        description="授权访问级别（use 使用 / manage 管理）",
+        examples=["use"],
+    )
+    policy_payload: dict[str, Any] = Field(
+        default_factory=dict,
+        description="资产细粒度授权策略载荷（如 MCP 工具子集白名单、Skill 版本锁等）",
+        examples=[{}],
+    )
+    expires_at: datetime | None = Field(
+        default=None,
+        description="授权过期时间（为空表示永不过期）",
+        examples=["2027-01-01T00:00:00Z"],
+    )
+
+
+class PublicationPreviewIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    resource_type: ResourceType = Field(description="待发布资产类型", examples=["skill"])
+    resource_id: int = Field(ge=1, description="待发布资产主键 ID", examples=[101])
+    publish_layer: Literal["platform", "tenant"] = Field(
+        default="tenant",
+        description="发布层级：platform 平台统发层 / tenant 租户发布或二次分发层",
+        examples=["tenant"],
+    )
+    grants: list[PublicationGrantItemIn] = Field(
+        default_factory=list,
+        description="目标授权接收方列表",
+        examples=[[{"grantee_type": "tenant", "grantee_id": "1", "access_level": "use", "policy_payload": {}}]],
+    )
+    keep_existing_grants: bool = Field(
+        default=False,
+        description="是否保留当前层已有活跃授权对象（用于仅发布新版本并沿用存量范围）",
+        examples=[False],
+    )
+
+
+class PublicationDependencyWarningOut(BaseModel):
+    resource_type: str = Field(description="依赖资产类型", examples=["skill"])
+    resource_id: int = Field(description="依赖资产主键 ID", examples=[201])
+    name: str = Field(description="依赖资产名称", examples=["财务审计技能"])
+    code: str = Field(description="依赖风险告警编码", examples=["DEPENDENCY_SCOPE_NARROWER"])
+    message: str = Field(description="依赖风险说明信息", examples=["所依赖技能的授权范围窄于本次发布目标范围"])
+
+
+class PublicationPreviewOut(BaseModel):
+    mode: Literal["direct", "approval_required"] = Field(
+        description="本次发布的生效模式：direct 免审直发 / approval_required 需走多级审批",
+        examples=["approval_required"],
+    )
+    reason: str = Field(description="发布模式判定原因说明", examples=["当前租户治理策略要求普通成员发布资产须先通过审批"])
+    approval_chain: list[ApprovalChainStepOut] = Field(
+        default_factory=list,
+        description="需审批时的预演组织冒泡审批链（直发模式为空列表）",
+        examples=[[]],
+    )
+    dependency_warnings: list[PublicationDependencyWarningOut] = Field(
+        default_factory=list,
+        description="发布前依赖资产授权范围与可用性检查告警列表",
+        examples=[[]],
+    )
+
+
+class PublicationSubmitIn(PublicationPreviewIn):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_version: int | None = Field(
+        default=None,
+        ge=1,
+        description="可选的资产乐观锁版本号校验值",
+        examples=[2],
+    )
+    reason: str = Field(default="", max_length=1024, description="发布说明或审批申请理由", examples=["发布 V2 版本供研发中心使用"])
+    external_oa_ref: str | None = Field(
+        default=None,
+        max_length=128,
+        description="可选的外部 OA 审批关联单号",
+        examples=["OA-2026-0099"],
+    )
+
+
+class PublicationSubmitOut(BaseModel):
+    status: Literal["published", "pending_approval"] = Field(
+        description="提交结果状态：published 已直接发布生效 / pending_approval 已生成待审工单",
+        examples=["published"],
+    )
+    published_version: int | None = Field(
+        default=None,
+        description="直发成功后的生效版本号（审批中为空）",
+        examples=[2],
+    )
+    grants: list[ResourceGrantOut] = Field(
+        default_factory=list,
+        description="直发成功后该层当前生效的授权记录列表",
+        examples=[[]],
+    )
+    ticket: ApprovalTicketOut | None = Field(
+        default=None,
+        description="需审批模式下创建的审批工单详情（直发模式为空）",
+        examples=[None],
+    )
+
+
+class UnpublishIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    resource_type: ResourceType = Field(description="待下架资产类型", examples=["skill"])
+    resource_id: int = Field(ge=1, description="待下架资产主键 ID", examples=[101])
+    publish_layer: Literal["platform", "tenant"] = Field(
+        default="tenant",
+        description="下架层级：platform 平台统发层 / tenant 租户发布或二次分发层",
+        examples=["tenant"],
+    )
+
+
+class UnpublishOut(BaseModel):
+    revoked_grants: int = Field(ge=0, description="本次下架撤销的活跃授权记录数量", examples=[2])
+    cancelled_tickets: int = Field(ge=0, description="本次下架自动撤回的待审发布工单数量", examples=[1])
+    cleared_publication: bool = Field(description="是否已清空资产对外发布态快照与版本号", examples=[True])

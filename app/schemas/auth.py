@@ -60,6 +60,14 @@ class UserOut(BaseModel):
     version: int = Field(default=1, description="并发乐观锁版本号", examples=[1])
     last_login_at: UtcDatetime | None = Field(default=None, description="最近登录时间（UTC）", examples=["2026-10-22T02:00:00Z"])
     created_at: UtcDatetime = Field(validation_alias="create_time", description="创建时间（UTC）", examples=["2026-10-21T08:46:46Z"])
+    is_platform_admin: bool = Field(default=False, description="是否为平台级超级管理员", examples=[False])
+    tenant_id: int | None = Field(default=None, description="当前会话活动租户 ID", examples=[1])
+    tenant_slug: str | None = Field(default=None, description="当前会话活动租户唯一标识（Slug）", examples=["default"])
+    permissions: list[str] = Field(
+        default_factory=list,
+        description="当前活动租户下生效的 RBAC 权限编码列表",
+        examples=[["agent:create", "skill:create"]],
+    )
 
 
 class BrowserSessionOut(BaseModel):

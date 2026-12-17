@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.common import UserRole
+from app.core.enums.governance import PermissionCode
 from app.core.http import require_if_match, set_etag
 from app.core.security import RequestActorContext, get_current_actor, get_current_user, require_admin_user
 from app.db.session import get_db_session
@@ -36,8 +37,20 @@ router = APIRouter(prefix="/users", tags=["users"])
 
 
 @router.get("/me", response_model=UserOut, summary="获取当前登录用户资料")
-async def get_me(response: Response, actor: Admin = Depends(get_current_user)) -> UserOut:
-    out = UserOut.model_validate(actor)
+async def get_me(response: Response, actor: RequestActorContext = Depends(get_current_actor)) -> UserOut:
+    permissions = (
+        sorted(p.value for p in PermissionCode)
+        if actor.is_platform_admin
+        else sorted(actor.permissions)
+    )
+    out = UserOut.model_validate(actor.user).model_copy(
+        update={
+            "is_platform_admin": actor.is_platform_admin,
+            "tenant_id": actor.tenant_id,
+            "tenant_slug": actor.tenant_slug,
+            "permissions": permissions,
+        }
+    )
     set_etag(response, out.version)
     return out
 

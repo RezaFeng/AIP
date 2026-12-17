@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """企业治理双轨组织冒泡审批状态机（LCA 计算、空心组织上浮、SoD 反自审、终审原子授信与 OA Webhook）。"""
 
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 from uuid import uuid4
@@ -20,12 +21,20 @@ from app.core.enums.governance import (
     TenantMemberStatus,
 )
 from app.core.security import RequestActorContext, parse_org_path_ids
-from app.models.auth import AuditEvent
-from app.models.base import shanghai_datetime, shanghai_now
-from app.models.governance import ApprovalTicket, Role, RoleBinding
+from app.models.auth import Admin, AuditEvent
+from app.models.base import shanghai_now
+from app.models.governance import ApprovalTicket, ResourceGrant, Role, RoleBinding
 from app.models.tenant import MemberOrgAffiliation, OrgUnit, TenantMember
-from app.services.auth.grants import upsert_resource_grant, validate_grantee_in_tenant
+from app.schemas.governance import ApprovalTicketOut
+from app.services.auth.grants import (
+    list_layer_resource_grants,
+    parse_optional_expires_at,
+    sync_layer_grants,
+    upsert_resource_grant,
+    validate_grantee_in_tenant,
+)
 from app.services.auth.hooks import (
+    get_asset_publication_adapter,
     notify_approval_webhook,
     register_approval_webhook_listener,
     unregister_approval_webhook_listener,
@@ -37,8 +46,10 @@ __all__ = [
     "cancel_ticket",
     "compute_lca_org_path",
     "create_approval_ticket",
+    "enrich_approval_tickets",
     "get_approval_ticket",
     "list_approval_tickets",
+    "preview_approval_chain",
     "register_approval_webhook_listener",
     "reject_ticket",
     "unregister_approval_webhook_listener",
@@ -49,6 +60,7 @@ _OUTBOUND_KINDS: frozenset[str] = frozenset(
         ApprovalTicketKind.SKILL_PUBLISH.value,
         ApprovalTicketKind.MCP_PUBLISH.value,
         ApprovalTicketKind.AGENT_PUBLISH.value,
+        ApprovalTicketKind.MODEL_PUBLISH.value,
     }
 )
 
@@ -321,24 +333,229 @@ def _build_resolved_approval_chain(
     return chain
 
 
-def _parse_optional_expires_at(raw: Any) -> datetime | None:
-    if raw is None or raw == "":
+def _is_batch_grant_payload(payload: dict[str, Any]) -> bool:
+    return "grants" in payload or bool(payload.get("keep_existing_grants"))
+
+
+def _serialize_expires_at(raw: Any) -> str | None:
+    parsed = parse_optional_expires_at(raw)
+    if parsed is None:
         return None
-    if isinstance(raw, datetime):
-        return shanghai_datetime(raw, naive=True)
     if isinstance(raw, str):
-        cleaned = raw.strip()
-        if cleaned.endswith("Z"):
-            cleaned = cleaned[:-1] + "+00:00"
-        try:
-            return shanghai_datetime(datetime.fromisoformat(cleaned), naive=True)
-        except ValueError:
+        return raw.strip()
+    if isinstance(raw, datetime):
+        return raw.isoformat()
+    return parsed.isoformat()
+
+
+async def _normalize_single_grant_item(
+    db: AsyncSession,
+    *,
+    tenant_id: int,
+    raw_item: dict[str, Any],
+) -> dict[str, Any]:
+    raw_gtype = raw_item.get("grantee_type")
+    if not raw_gtype:
+        raise CustomException(status_code=400, error_code="INVALID_GRANT_PAYLOAD", detail="申请载荷缺少 grantee_type")
+    try:
+        gtype_val = GranteeType(str(raw_gtype)).value
+    except ValueError:
+        raise CustomException(
+            status_code=400,
+            error_code="INVALID_GRANTEE_TYPE",
+            detail=f"不支持的授权主体类型：{raw_gtype}",
+        ) from None
+
+    if gtype_val == GranteeType.PLATFORM_ALL.value:
+        raise CustomException(
+            status_code=403,
+            error_code="FORBIDDEN",
+            detail="租户审批工单禁止申请 platform_all 平台级公共授权",
+        )
+
+    gid = str(raw_item.get("grantee_id") or "").strip()
+    if gtype_val == GranteeType.TENANT.value and not gid:
+        gid = str(tenant_id)
+    if not gid:
+        raise CustomException(status_code=400, error_code="INVALID_GRANT_PAYLOAD", detail="申请载荷缺少 grantee_id")
+
+    raw_level = raw_item.get("access_level") or GrantAccessLevel.USE.value
+    try:
+        access_level_val = GrantAccessLevel(str(raw_level)).value
+    except ValueError:
+        raise CustomException(
+            status_code=400,
+            error_code="INVALID_ACCESS_LEVEL",
+            detail=f"不支持的授权访问级别：{raw_level}",
+        ) from None
+
+    await validate_grantee_in_tenant(db, tenant_id=tenant_id, grantee_type=gtype_val, grantee_id=gid)
+    expires_at_str = _serialize_expires_at(raw_item.get("expires_at"))
+    policy_payload = dict(raw_item.get("policy_payload") or {})
+
+    return {
+        "grantee_type": gtype_val,
+        "grantee_id": gid,
+        "access_level": access_level_val,
+        "policy_payload": policy_payload,
+        "expires_at": expires_at_str,
+    }
+
+
+async def _normalize_ticket_grant_payload(
+    db: AsyncSession,
+    *,
+    tenant_id: int,
+    resource_type: str,
+    resource_id: int,
+    requested_grant_payload: dict[str, Any],
+) -> tuple[dict[str, Any], list[tuple[str, str]]]:
+    payload = dict(requested_grant_payload or {})
+    if _is_batch_grant_payload(payload):
+        keep_existing = bool(payload.get("keep_existing_grants", False))
+        raw_grants = payload.get("grants")
+        if raw_grants is None:
+            raw_grants = []
+        if not isinstance(raw_grants, list):
+            raise CustomException(status_code=400, error_code="INVALID_GRANT_PAYLOAD", detail="grants 必须为列表格式")
+
+        normalized_grants: list[dict[str, Any]] = []
+        seen_grant_keys: set[tuple[str, str]] = set()
+        for raw_item in raw_grants:
+            if not isinstance(raw_item, dict):
+                raise CustomException(status_code=400, error_code="INVALID_GRANT_PAYLOAD", detail="grants 元素必须为对象")
+            item = await _normalize_single_grant_item(db, tenant_id=tenant_id, raw_item=raw_item)
+            key = (item["grantee_type"], item["grantee_id"])
+            if key in seen_grant_keys:
+                normalized_grants = [g for g in normalized_grants if (g["grantee_type"], g["grantee_id"]) != key]
+            seen_grant_keys.add(key)
+            normalized_grants.append(item)
+
+        chain_targets: list[tuple[str, str]] = []
+        if keep_existing:
+            existing_grants = await list_layer_resource_grants(
+                db,
+                tenant_id=tenant_id,
+                resource_type=resource_type,
+                resource_id=resource_id,
+                active_only=True,
+            )
+            for existing in existing_grants:
+                chain_targets.append((existing.grantee_type, existing.grantee_id))
+            if not normalized_grants and not chain_targets:
+                raise CustomException(
+                    status_code=400,
+                    error_code="NO_EXISTING_GRANTS",
+                    detail="当前资产在租户下尚无存量有效授权，无法保留现有授权发起审批，请至少指定一个授权目标",
+                )
+        elif not normalized_grants:
             raise CustomException(
                 status_code=400,
-                error_code="INVALID_EXPIRES_AT",
-                detail="授权过期时间格式无效",
-            ) from None
-    raise CustomException(status_code=400, error_code="INVALID_EXPIRES_AT", detail="授权过期时间格式无效")
+                error_code="INVALID_GRANT_PAYLOAD",
+                detail="申请载荷至少需要指定一个授权目标",
+            )
+
+        for item in normalized_grants:
+            chain_targets.append((item["grantee_type"], item["grantee_id"]))
+
+        dedup_targets = list(dict.fromkeys(chain_targets))
+        payload["grants"] = normalized_grants
+        payload["keep_existing_grants"] = keep_existing
+        return payload, dedup_targets
+
+    # 兼容旧单条授权载荷格式
+    normalized_single = await _normalize_single_grant_item(db, tenant_id=tenant_id, raw_item=payload)
+    payload["grantee_type"] = normalized_single["grantee_type"]
+    payload["grantee_id"] = normalized_single["grantee_id"]
+    payload["access_level"] = normalized_single["access_level"]
+    payload.setdefault("policy_payload", normalized_single["policy_payload"])
+    if "expires_at" in payload:
+        payload["expires_at"] = normalized_single["expires_at"]
+    return payload, [(normalized_single["grantee_type"], normalized_single["grantee_id"])]
+
+
+async def preview_approval_chain(
+    db: AsyncSession,
+    *,
+    actor: RequestActorContext,
+    ticket_kind: ApprovalTicketKind | str,
+    grant_targets: Sequence[tuple[str, str]],
+    target_org_id: int | None = None,
+) -> tuple[list[dict[str, Any]], int, int | None]:
+    """计算单目标或多目标接收方的组织冒泡审批链，返回 `(chain, requester_org_id, resolved_target_org_id)`。"""
+    kind_val = (
+        ticket_kind.value
+        if isinstance(ticket_kind, ApprovalTicketKind)
+        else ApprovalTicketKind(str(ticket_kind)).value
+    )
+    tenant_id = actor.tenant_id
+
+    orgs_by_id, root_org = await _load_tenant_orgs(db, tenant_id)
+    requester_org_id = (
+        actor.primary_org_id
+        if actor.primary_org_id in orgs_by_id
+        else await _resolve_user_primary_org_id(db, tenant_id, actor.user_id, root_org.id)
+    )
+    requester_org = orgs_by_id[requester_org_id]
+
+    resolved_target_org_id: int | None = target_org_id
+    raw_chain: list[int] = []
+    seen_org_ids: set[int] = set()
+
+    if kind_val in _OUTBOUND_KINDS:
+        if not grant_targets:
+            raise CustomException(
+                status_code=400,
+                error_code="INVALID_GRANT_PAYLOAD",
+                detail="计算发布审批链至少需要一个授权目标",
+            )
+        resolved_targets: list[int] = []
+        for raw_gtype, raw_gid in grant_targets:
+            gtype_val = GranteeType(str(raw_gtype)).value
+            gid = str(raw_gid).strip()
+            if gtype_val == GranteeType.USER.value:
+                if not gid.isdecimal():
+                    raise CustomException(status_code=400, error_code="INVALID_GRANTEE", detail="用户型 grantee_id 必须为正整数")
+                target_uid = int(gid)
+                tgt_oid = await _resolve_user_primary_org_id(db, tenant_id, target_uid, root_org.id)
+                target_org = orgs_by_id[tgt_oid]
+                _, part_chain = compute_lca_org_path(requester_org.path, target_org.path)
+            elif gtype_val in (GranteeType.ORG_UNIT.value, GranteeType.ORG_SUBTREE.value):
+                if not gid.isdecimal() or int(gid) not in orgs_by_id:
+                    raise CustomException(status_code=404, error_code="ORG_UNIT_NOT_FOUND", detail="目标组织单元不存在")
+                tgt_oid = int(gid)
+                target_org = orgs_by_id[tgt_oid]
+                _, part_chain = compute_lca_org_path(requester_org.path, target_org.path)
+            else:
+                # collab_space / role / tenant -> 冒泡至租户根组织
+                tgt_oid = root_org.id
+                part_chain = list(reversed(_ordered_path_ids(requester_org.path)))
+
+            resolved_targets.append(tgt_oid)
+            for oid in part_chain:
+                if oid not in seen_org_ids:
+                    seen_org_ids.add(oid)
+                    raw_chain.append(oid)
+
+        resolved_target_org_id = min(resolved_targets, key=lambda oid: (orgs_by_id[oid].depth, oid))
+    else:
+        # inbound_access (mcp_access_request): 2-step chain [requester_org, target_org or root]
+        if resolved_target_org_id is not None and resolved_target_org_id not in orgs_by_id:
+            raise CustomException(status_code=404, error_code="ORG_UNIT_NOT_FOUND", detail="目标组织单元不存在")
+        dest_org_id = resolved_target_org_id if resolved_target_org_id is not None else root_org.id
+        resolved_target_org_id = dest_org_id
+        raw_chain = [requester_org_id] if dest_org_id == requester_org_id else [requester_org_id, dest_org_id]
+
+    org_approvers, tenant_fallback_approvers = await _collect_approver_maps(db, tenant_id, orgs_by_id)
+    chain = _build_resolved_approval_chain(
+        raw_org_ids=raw_chain,
+        orgs_by_id=orgs_by_id,
+        root_org=root_org,
+        org_approvers=org_approvers,
+        tenant_fallback_approvers=tenant_fallback_approvers,
+        requester_user_id=actor.user_id,
+    )
+    return chain, requester_org_id, resolved_target_org_id
 
 
 async def create_approval_ticket(
@@ -365,72 +582,20 @@ async def create_approval_ticket(
         if not ok:
             raise CustomException(status_code=404, error_code="RESOURCE_NOT_FOUND", detail="目标资产不存在或不属于当前租户")
 
-    payload = dict(requested_grant_payload or {})
-    raw_gtype = payload.get("grantee_type")
-    if not raw_gtype:
-        raise CustomException(status_code=400, error_code="INVALID_GRANT_PAYLOAD", detail="申请载荷缺少 grantee_type")
-    try:
-        gtype_val = GranteeType(str(raw_gtype)).value
-    except ValueError:
-        raise CustomException(status_code=400, error_code="INVALID_GRANTEE_TYPE", detail=f"不支持的授权主体类型：{raw_gtype}") from None
-
-    gid = str(payload.get("grantee_id") or "").strip()
-    if gtype_val == GranteeType.PLATFORM_ALL.value:
-        raise CustomException(
-            status_code=403,
-            error_code="FORBIDDEN",
-            detail="租户审批工单禁止申请 platform_all 平台级公共授权",
-        )
-    if gtype_val == GranteeType.TENANT.value and not gid:
-        gid = str(tenant_id)
-    if not gid:
-        raise CustomException(status_code=400, error_code="INVALID_GRANT_PAYLOAD", detail="申请载荷缺少 grantee_id")
-    await validate_grantee_in_tenant(db, tenant_id=tenant_id, grantee_type=gtype_val, grantee_id=gid)
-    payload["grantee_type"] = gtype_val
-    payload["grantee_id"] = gid
-    payload.setdefault("access_level", GrantAccessLevel.USE.value)
-
-    orgs_by_id, root_org = await _load_tenant_orgs(db, tenant_id)
-    requester_org_id = actor.primary_org_id if actor.primary_org_id in orgs_by_id else await _resolve_user_primary_org_id(
-        db, tenant_id, actor.user_id, root_org.id
+    payload, grant_targets = await _normalize_ticket_grant_payload(
+        db,
+        tenant_id=tenant_id,
+        resource_type=rtype_val,
+        resource_id=int(resource_id),
+        requested_grant_payload=requested_grant_payload,
     )
-    requester_org = orgs_by_id[requester_org_id]
 
-    resolved_target_org_id: int | None = target_org_id
-    if kind_val in _OUTBOUND_KINDS:
-        if gtype_val == GranteeType.USER.value:
-            if not gid.isdecimal():
-                raise CustomException(status_code=400, error_code="INVALID_GRANTEE", detail="用户型 grantee_id 必须为正整数")
-            target_uid = int(gid)
-            resolved_target_org_id = await _resolve_user_primary_org_id(db, tenant_id, target_uid, root_org.id)
-            target_org = orgs_by_id[resolved_target_org_id]
-            _, raw_chain = compute_lca_org_path(requester_org.path, target_org.path)
-        elif gtype_val in (GranteeType.ORG_UNIT.value, GranteeType.ORG_SUBTREE.value):
-            if not gid.isdecimal() or int(gid) not in orgs_by_id:
-                raise CustomException(status_code=404, error_code="ORG_UNIT_NOT_FOUND", detail="目标组织单元不存在")
-            resolved_target_org_id = int(gid)
-            target_org = orgs_by_id[resolved_target_org_id]
-            _, raw_chain = compute_lca_org_path(requester_org.path, target_org.path)
-        else:
-            # collab_space / role / tenant / platform_all -> 冒泡至租户根组织
-            resolved_target_org_id = root_org.id
-            raw_chain = list(reversed(_ordered_path_ids(requester_org.path)))
-    else:
-        # inbound_access (mcp_access_request): 2-step chain [requester_org, target_org or root]
-        if resolved_target_org_id is not None and resolved_target_org_id not in orgs_by_id:
-            raise CustomException(status_code=404, error_code="ORG_UNIT_NOT_FOUND", detail="目标组织单元不存在")
-        dest_org_id = resolved_target_org_id if resolved_target_org_id is not None else root_org.id
-        resolved_target_org_id = dest_org_id
-        raw_chain = [requester_org_id] if dest_org_id == requester_org_id else [requester_org_id, dest_org_id]
-
-    org_approvers, tenant_fallback_approvers = await _collect_approver_maps(db, tenant_id, orgs_by_id)
-    chain = _build_resolved_approval_chain(
-        raw_org_ids=raw_chain,
-        orgs_by_id=orgs_by_id,
-        root_org=root_org,
-        org_approvers=org_approvers,
-        tenant_fallback_approvers=tenant_fallback_approvers,
-        requester_user_id=actor.user_id,
+    chain, requester_org_id, resolved_target_org_id = await preview_approval_chain(
+        db,
+        actor=actor,
+        ticket_kind=kind_val,
+        grant_targets=grant_targets,
+        target_org_id=target_org_id,
     )
 
     first_pending_idx = next(idx for idx, step in enumerate(chain) if step["status"] == "pending")
@@ -696,40 +861,85 @@ async def approve_ticket(
         await db.refresh(ticket)
         return ticket
 
-    # 终审通过：原子落盘 ResourceGrant（严禁通过审批工单签发 platform_all 并复核 grantee 归属当前租户）
+    # 终审通过：同一事务内固化发布快照（防 TOCTOU）并原子落盘 ResourceGrant
     req_payload = dict(ticket.requested_grant_payload or {})
-    if str(req_payload.get("grantee_type") or "") == GranteeType.PLATFORM_ALL.value:
-        raise CustomException(
-            status_code=403,
-            error_code="FORBIDDEN",
-            detail="租户审批工单禁止签发 platform_all 平台级公共授权",
+    published_version: int | None = ticket.resource_version
+    adapter = get_asset_publication_adapter(ticket.resource_type)
+    if (
+        adapter is not None
+        and ticket.ticket_kind in _OUTBOUND_KINDS
+        and not req_payload.get("skip_commit_publication")
+    ):
+        asset_meta = await adapter.inspect_asset(db, ticket.resource_id)
+        if asset_meta is None or asset_meta.tenant_id is not None:
+            published_version = await adapter.commit_publication(
+                db,
+                ticket.resource_id,
+                target_version=int(ticket.resource_version or 1),
+                snapshot=req_payload.get("submitted_snapshot"),
+                snapshot_sha256=req_payload.get("snapshot_sha256"),
+            )
+
+    effective_version = published_version if published_version is not None else ticket.resource_version
+    synced_grants: list[ResourceGrant] = []
+    if _is_batch_grant_payload(req_payload):
+        keep_existing = bool(req_payload.get("keep_existing_grants", False))
+        raw_grants = list(req_payload.get("grants") or [])
+        validated_specs: list[dict[str, Any]] = []
+        for raw_item in raw_grants:
+            if not isinstance(raw_item, dict):
+                raise CustomException(status_code=400, error_code="INVALID_GRANT_PAYLOAD", detail="授权载荷格式无效")
+            validated_specs.append(
+                await _normalize_single_grant_item(db, tenant_id=ticket.tenant_id, raw_item=raw_item)
+            )
+        synced_grants = await sync_layer_grants(
+            db,
+            tenant_id=ticket.tenant_id,
+            resource_type=ticket.resource_type,
+            resource_id=ticket.resource_id,
+            grants_spec=validated_specs,
+            keep_existing_grants=keep_existing,
+            granted_by_user_id=actor.user_id,
+            source_ticket_id=ticket.id,
+            skill_published_version=effective_version,
+            actor=actor,
+            skip_validators=True,
         )
-    await validate_grantee_in_tenant(
-        db,
-        tenant_id=ticket.tenant_id,
-        grantee_type=str(req_payload["grantee_type"]),
-        grantee_id=str(req_payload["grantee_id"]),
-    )
-    policy_payload = dict(req_payload.get("policy_payload") or {})
-    if ticket.resource_type == ResourceType.SKILL.value and ticket.resource_version is not None:
-        policy_payload["max_approved_version"] = int(ticket.resource_version)
+    else:
+        if str(req_payload.get("grantee_type") or "") == GranteeType.PLATFORM_ALL.value:
+            raise CustomException(
+                status_code=403,
+                error_code="FORBIDDEN",
+                detail="租户审批工单禁止签发 platform_all 平台级公共授权",
+            )
+        await validate_grantee_in_tenant(
+            db,
+            tenant_id=ticket.tenant_id,
+            grantee_type=str(req_payload["grantee_type"]),
+            grantee_id=str(req_payload["grantee_id"]),
+        )
+        policy_payload = dict(req_payload.get("policy_payload") or {})
+        if ticket.resource_type == ResourceType.SKILL.value and effective_version is not None:
+            policy_payload["max_approved_version"] = int(effective_version)
 
-    expires_at = _parse_optional_expires_at(req_payload.get("expires_at"))
-    grant = await upsert_resource_grant(
-        db,
-        tenant_id=ticket.tenant_id,
-        resource_type=ticket.resource_type,
-        resource_id=ticket.resource_id,
-        grantee_type=req_payload["grantee_type"],
-        grantee_id=req_payload["grantee_id"],
-        access_level=req_payload.get("access_level") or GrantAccessLevel.USE.value,
-        policy_payload=policy_payload,
-        granted_by_user_id=actor.user_id,
-        source_ticket_id=ticket.id,
-        expires_at=expires_at,
-        skip_validators=True,
-    )
+        expires_at = parse_optional_expires_at(req_payload.get("expires_at"))
+        grant = await upsert_resource_grant(
+            db,
+            tenant_id=ticket.tenant_id,
+            resource_type=ticket.resource_type,
+            resource_id=ticket.resource_id,
+            grantee_type=req_payload["grantee_type"],
+            grantee_id=req_payload["grantee_id"],
+            access_level=req_payload.get("access_level") or GrantAccessLevel.USE.value,
+            policy_payload=policy_payload,
+            granted_by_user_id=actor.user_id,
+            source_ticket_id=ticket.id,
+            expires_at=expires_at,
+            skip_validators=True,
+        )
+        synced_grants = [grant]
 
+    first_grant = synced_grants[0] if synced_grants else None
     ticket.approval_chain = chain
     ticket.state = ApprovalTicketState.APPROVED.value
     ticket.current_approver_org_id = None
@@ -743,12 +953,14 @@ async def approve_ticket(
         action="approval_ticket.approved",
         ticket_id=ticket.id,
         details={
-            "grant_id": grant.id,
+            "grant_id": first_grant.id if first_grant is not None else None,
+            "grant_ids": [g.id for g in synced_grants],
             "resource_type": ticket.resource_type,
             "resource_id": ticket.resource_id,
             "resource_version": ticket.resource_version,
-            "grantee_type": grant.grantee_type,
-            "grantee_id": grant.grantee_id,
+            "published_version": published_version,
+            "grantee_type": first_grant.grantee_type if first_grant is not None else None,
+            "grantee_id": first_grant.grantee_id if first_grant is not None else None,
         },
     )
     await db.commit()
@@ -764,7 +976,9 @@ async def approve_ticket(
             "resource_type": ticket.resource_type,
             "resource_id": ticket.resource_id,
             "resource_version": ticket.resource_version,
-            "grant_id": grant.id,
+            "published_version": published_version,
+            "grant_id": first_grant.id if first_grant is not None else None,
+            "grant_ids": [g.id for g in synced_grants],
             "external_oa_ref": ticket.external_oa_ref,
         },
     )
@@ -909,3 +1123,57 @@ async def cancel_ticket(
         },
     )
     return ticket
+
+
+async def enrich_approval_tickets(
+    db: AsyncSession,
+    tickets: Sequence[ApprovalTicket],
+) -> list[ApprovalTicketOut]:
+    """批量补齐审批工单的申请人展示名称（requester_name）与资产名称（resource_name），消除 N+1。"""
+    if not tickets:
+        return []
+
+    requester_ids = sorted({int(t.requester_user_id) for t in tickets})
+    user_rows = (
+        await db.execute(
+            select(Admin.id, Admin.nickname, Admin.username).where(Admin.id.in_(requester_ids))
+        )
+    ).all()
+    requester_map: dict[int, str | None] = {
+        int(uid): (nick or uname) for uid, nick, uname in user_rows
+    }
+
+    resource_keys = list(dict.fromkeys((str(t.resource_type), int(t.resource_id)) for t in tickets))
+    resource_name_map: dict[tuple[str, int], str | None] = {}
+    for rtype, rid in resource_keys:
+        adapter = get_asset_publication_adapter(rtype)
+        if adapter is not None:
+            meta = await adapter.inspect_asset(db, rid)
+            if meta is not None:
+                resource_name_map[(rtype, rid)] = meta.name
+
+    outputs: list[ApprovalTicketOut] = []
+    for ticket in tickets:
+        key = (str(ticket.resource_type), int(ticket.resource_id))
+        res_name = resource_name_map.get(key)
+        if not res_name:
+            payload = ticket.requested_grant_payload or {}
+            raw_name = payload.get("resource_name")
+            if isinstance(raw_name, str) and raw_name.strip():
+                res_name = raw_name.strip()
+            else:
+                snap = payload.get("submitted_snapshot")
+                if isinstance(snap, dict):
+                    snap_name = snap.get("name") or snap.get("display_name") or snap.get("title")
+                    if isinstance(snap_name, str) and snap_name.strip():
+                        res_name = snap_name.strip()
+
+        outputs.append(
+            ApprovalTicketOut.model_validate(ticket).model_copy(
+                update={
+                    "requester_name": requester_map.get(int(ticket.requester_user_id)),
+                    "resource_name": res_name,
+                }
+            )
+        )
+    return outputs

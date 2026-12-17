@@ -6,9 +6,10 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Select, or_, select, tuple_
+from sqlalchemy import Select, and_, exists, or_, select, tuple_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.core.custom_exception import CustomException
 from app.core.enums.common import Visibility
@@ -23,10 +24,11 @@ from app.core.enums.governance import (
 )
 from app.core.security import RequestActorContext, parse_org_path_ids
 from app.core.tenant import system_cross_tenant_scope
-from app.models.auth import AuditEvent
+from app.models.auth import Admin, AuditEvent
 from app.models.base import shanghai_datetime, shanghai_now
 from app.models.governance import ResourceGrant, Role, RoleBinding
 from app.models.tenant import MemberOrgAffiliation, OrgUnit, Tenant, TenantMember
+from app.schemas.governance import ResourceGrantOut
 from app.services.auth.hooks import notify_grant_revoked, validate_grant_target, validate_grantee
 
 _ACCESS_LEVEL_RANK: dict[str, int] = {
@@ -202,6 +204,14 @@ async def resolve_principal_context(
     )
 
 
+def build_platform_principal_tuples(tenant_id: int) -> list[tuple[str, str]]:
+    """构造租户匹配平台层授权（tenant_id IS NULL）的 (grantee_type, grantee_id) 列表。"""
+    return [
+        (GranteeType.PLATFORM_ALL.value, "*"),
+        (GranteeType.TENANT.value, str(tenant_id)),
+    ]
+
+
 def build_principal_tuples(ctx: GrantPrincipalContext) -> list[tuple[str, str]]:
     """将 GrantPrincipalContext 展开为可匹配 ResourceGrant 的 (grantee_type, grantee_id) 列表。"""
     tuples: list[tuple[str, str]] = [
@@ -218,6 +228,29 @@ def build_principal_tuples(ctx: GrantPrincipalContext) -> list[tuple[str, str]]:
     if ctx.space_id:
         tuples.append((GranteeType.COLLAB_SPACE.value, str(ctx.space_id)))
     return tuples
+
+
+def parse_optional_expires_at(raw: Any) -> datetime | None:
+    """解析授权过期时间（兼容 None、空串、datetime 与 ISO 字符串）。"""
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, datetime):
+        return shanghai_datetime(raw, naive=True)
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if not cleaned:
+            return None
+        if cleaned.endswith("Z"):
+            cleaned = cleaned[:-1] + "+00:00"
+        try:
+            return shanghai_datetime(datetime.fromisoformat(cleaned), naive=True)
+        except ValueError:
+            raise CustomException(
+                status_code=400,
+                error_code="INVALID_EXPIRES_AT",
+                detail="授权过期时间格式无效",
+            ) from None
+    raise CustomException(status_code=400, error_code="INVALID_EXPIRES_AT", detail="授权过期时间格式无效")
 
 
 def authorized_resource_ids_subquery(
@@ -241,6 +274,265 @@ def authorized_resource_ids_subquery(
             tuple_(ResourceGrant.grantee_type, ResourceGrant.grantee_id).in_(principals),
         )
     )
+
+
+def tenant_authorized_resource_ids_subquery(
+    ctx: GrantPrincipalContext,
+    resource_type: ResourceType | str,
+    *,
+    now: datetime | None = None,
+) -> Select[Any]:
+    """构造当前租户自建资产的有权访问 ID 子查询（仅匹配当前租户层有效授权）。"""
+    rtype = _norm_resource_type(resource_type)
+    effective_now = shanghai_datetime(now, naive=True) if now is not None else shanghai_now(naive=True)
+    principals = build_principal_tuples(ctx)
+    return (
+        select(ResourceGrant.resource_id)
+        .distinct()
+        .where(
+            ResourceGrant.resource_type == rtype,
+            ResourceGrant.is_deleted == 0,
+            ResourceGrant.tenant_id == ctx.tenant_id,
+            or_(ResourceGrant.expires_at.is_(None), ResourceGrant.expires_at > effective_now),
+            tuple_(ResourceGrant.grantee_type, ResourceGrant.grantee_id).in_(principals),
+        )
+    )
+
+
+def platform_authorized_resource_ids_subquery(
+    ctx: GrantPrincipalContext,
+    resource_type: ResourceType | str,
+    *,
+    now: datetime | None = None,
+) -> Select[Any]:
+    """构造平台统发资产的两层授权判定 ID 子查询（平台层授权 + 租户层可选二级白名单收敛）。"""
+    rtype = _norm_resource_type(resource_type)
+    effective_now = shanghai_datetime(now, naive=True) if now is not None else shanghai_now(naive=True)
+    platform_principals = build_platform_principal_tuples(ctx.tenant_id)
+    principals = build_principal_tuples(ctx)
+
+    g_any_t = aliased(ResourceGrant)
+    g_match_t = aliased(ResourceGrant)
+    has_any_tenant_grant = exists(
+        select(1).where(
+            g_any_t.resource_type == rtype,
+            g_any_t.resource_id == ResourceGrant.resource_id,
+            g_any_t.tenant_id == ctx.tenant_id,
+            g_any_t.is_deleted == 0,
+            or_(g_any_t.expires_at.is_(None), g_any_t.expires_at > effective_now),
+        )
+    )
+    has_matching_tenant_grant = exists(
+        select(1).where(
+            g_match_t.resource_type == rtype,
+            g_match_t.resource_id == ResourceGrant.resource_id,
+            g_match_t.tenant_id == ctx.tenant_id,
+            g_match_t.is_deleted == 0,
+            or_(g_match_t.expires_at.is_(None), g_match_t.expires_at > effective_now),
+            tuple_(g_match_t.grantee_type, g_match_t.grantee_id).in_(principals),
+        )
+    )
+    return (
+        select(ResourceGrant.resource_id)
+        .distinct()
+        .where(
+            ResourceGrant.resource_type == rtype,
+            ResourceGrant.is_deleted == 0,
+            ResourceGrant.tenant_id.is_(None),
+            or_(ResourceGrant.expires_at.is_(None), ResourceGrant.expires_at > effective_now),
+            tuple_(ResourceGrant.grantee_type, ResourceGrant.grantee_id).in_(platform_principals),
+            or_(~has_any_tenant_grant, has_matching_tenant_grant),
+        )
+    )
+
+
+def layered_authorized_resource_ids_subquery(
+    ctx: GrantPrincipalContext,
+    resource_type: ResourceType | str,
+    *,
+    now: datetime | None = None,
+) -> Select[Any]:
+    """构造融合租户自建与平台统发两层授权语义的资产 ID 子查询。"""
+    rtype = _norm_resource_type(resource_type)
+    effective_now = shanghai_datetime(now, naive=True) if now is not None else shanghai_now(naive=True)
+    platform_principals = build_platform_principal_tuples(ctx.tenant_id)
+    principals = build_principal_tuples(ctx)
+
+    g_any_t = aliased(ResourceGrant)
+    g_match_t = aliased(ResourceGrant)
+    g_any_plat = aliased(ResourceGrant)
+
+    has_any_tenant_grant = exists(
+        select(1).where(
+            g_any_t.resource_type == rtype,
+            g_any_t.resource_id == ResourceGrant.resource_id,
+            g_any_t.tenant_id == ctx.tenant_id,
+            g_any_t.is_deleted == 0,
+            or_(g_any_t.expires_at.is_(None), g_any_t.expires_at > effective_now),
+        )
+    )
+    has_matching_tenant_grant = exists(
+        select(1).where(
+            g_match_t.resource_type == rtype,
+            g_match_t.resource_id == ResourceGrant.resource_id,
+            g_match_t.tenant_id == ctx.tenant_id,
+            g_match_t.is_deleted == 0,
+            or_(g_match_t.expires_at.is_(None), g_match_t.expires_at > effective_now),
+            tuple_(g_match_t.grantee_type, g_match_t.grantee_id).in_(principals),
+        )
+    )
+    has_any_platform_grant = exists(
+        select(1).where(
+            g_any_plat.resource_type == rtype,
+            g_any_plat.resource_id == ResourceGrant.resource_id,
+            g_any_plat.tenant_id.is_(None),
+            g_any_plat.is_deleted == 0,
+            or_(g_any_plat.expires_at.is_(None), g_any_plat.expires_at > effective_now),
+        )
+    )
+
+    platform_branch = and_(
+        ResourceGrant.tenant_id.is_(None),
+        tuple_(ResourceGrant.grantee_type, ResourceGrant.grantee_id).in_(platform_principals),
+        or_(~has_any_tenant_grant, has_matching_tenant_grant),
+    )
+    tenant_branch = and_(
+        ResourceGrant.tenant_id == ctx.tenant_id,
+        tuple_(ResourceGrant.grantee_type, ResourceGrant.grantee_id).in_(principals),
+        ~has_any_platform_grant,
+    )
+    return (
+        select(ResourceGrant.resource_id)
+        .distinct()
+        .where(
+            ResourceGrant.resource_type == rtype,
+            ResourceGrant.is_deleted == 0,
+            or_(ResourceGrant.expires_at.is_(None), ResourceGrant.expires_at > effective_now),
+            or_(platform_branch, tenant_branch),
+        )
+    )
+
+
+def layered_resource_access_filter(
+    ctx: GrantPrincipalContext,
+    resource_type: ResourceType | str,
+    id_col: Any,
+    tenant_id_col: Any,
+    *,
+    now: datetime | None = None,
+) -> Any:
+    """构造结合资产表 `id` 与 `tenant_id` 列的两层授权 SQLAlchemy 过滤条件。"""
+    return or_(
+        and_(
+            tenant_id_col == ctx.tenant_id,
+            id_col.in_(tenant_authorized_resource_ids_subquery(ctx, resource_type, now=now)),
+        ),
+        and_(
+            tenant_id_col.is_(None),
+            id_col.in_(platform_authorized_resource_ids_subquery(ctx, resource_type, now=now)),
+        ),
+    )
+
+
+async def has_platform_grant_for_tenant(
+    db: AsyncSession,
+    tenant_id: int,
+    resource_type: ResourceType | str,
+    resource_id: int,
+    *,
+    min_access_level: GrantAccessLevel = GrantAccessLevel.USE,
+    now: datetime | None = None,
+) -> bool:
+    """判定指定租户是否已获得平台资产的平台层有效授权（platform_all 或指定 tenant）。"""
+    rtype = _norm_resource_type(resource_type)
+    min_rank = _ACCESS_LEVEL_RANK[_norm_access_level(min_access_level)]
+    effective_now = shanghai_datetime(now, naive=True) if now is not None else shanghai_now(naive=True)
+    platform_principals = build_platform_principal_tuples(tenant_id)
+    rows = (
+        await db.scalars(
+            select(ResourceGrant).where(
+                ResourceGrant.tenant_id.is_(None),
+                ResourceGrant.resource_type == rtype,
+                ResourceGrant.resource_id == int(resource_id),
+                ResourceGrant.is_deleted == 0,
+                or_(ResourceGrant.expires_at.is_(None), ResourceGrant.expires_at > effective_now),
+                tuple_(ResourceGrant.grantee_type, ResourceGrant.grantee_id).in_(platform_principals),
+            )
+        )
+    ).all()
+    return any(_ACCESS_LEVEL_RANK.get(g.access_level, 0) >= min_rank for g in rows)
+
+
+async def has_layered_resource_access(
+    db: AsyncSession,
+    ctx: GrantPrincipalContext,
+    resource_type: ResourceType | str,
+    resource_id: int,
+    resource_tenant_id: int | None,
+    *,
+    min_access_level: GrantAccessLevel = GrantAccessLevel.USE,
+    now: datetime | None = None,
+) -> bool:
+    """两层资产访问判定公共 Helper（租户自建按租户层匹配；平台统发按平台层 + 可选租户二级白名单收敛）。"""
+    rtype = _norm_resource_type(resource_type)
+    min_rank = _ACCESS_LEVEL_RANK[_norm_access_level(min_access_level)]
+    effective_now = shanghai_datetime(now, naive=True) if now is not None else shanghai_now(naive=True)
+    principals = build_principal_tuples(ctx)
+    principal_set = set(principals)
+
+    if resource_tenant_id is not None:
+        if int(resource_tenant_id) != ctx.tenant_id:
+            return False
+        tenant_grants = (
+            await db.scalars(
+                select(ResourceGrant).where(
+                    ResourceGrant.tenant_id == ctx.tenant_id,
+                    ResourceGrant.resource_type == rtype,
+                    ResourceGrant.resource_id == int(resource_id),
+                    ResourceGrant.is_deleted == 0,
+                    or_(ResourceGrant.expires_at.is_(None), ResourceGrant.expires_at > effective_now),
+                    tuple_(ResourceGrant.grantee_type, ResourceGrant.grantee_id).in_(principals),
+                )
+            )
+        ).all()
+        return any(_ACCESS_LEVEL_RANK.get(g.access_level, 0) >= min_rank for g in tenant_grants)
+
+    # 平台统发资产：① 必须具备平台层有效授权
+    platform_principals = build_platform_principal_tuples(ctx.tenant_id)
+    platform_grants = (
+        await db.scalars(
+            select(ResourceGrant).where(
+                ResourceGrant.tenant_id.is_(None),
+                ResourceGrant.resource_type == rtype,
+                ResourceGrant.resource_id == int(resource_id),
+                ResourceGrant.is_deleted == 0,
+                or_(ResourceGrant.expires_at.is_(None), ResourceGrant.expires_at > effective_now),
+                tuple_(ResourceGrant.grantee_type, ResourceGrant.grantee_id).in_(platform_principals),
+            )
+        )
+    ).all()
+    if not platform_grants:
+        return False
+
+    # ② 检查当前租户是否配置了任意活跃的租户层授权（二级白名单收敛）
+    tenant_layer_grants = (
+        await db.scalars(
+            select(ResourceGrant).where(
+                ResourceGrant.tenant_id == ctx.tenant_id,
+                ResourceGrant.resource_type == rtype,
+                ResourceGrant.resource_id == int(resource_id),
+                ResourceGrant.is_deleted == 0,
+                or_(ResourceGrant.expires_at.is_(None), ResourceGrant.expires_at > effective_now),
+            )
+        )
+    ).all()
+    if tenant_layer_grants:
+        return any(
+            (g.grantee_type, g.grantee_id) in principal_set
+            and _ACCESS_LEVEL_RANK.get(g.access_level, 0) >= min_rank
+            for g in tenant_layer_grants
+        )
+    return any(_ACCESS_LEVEL_RANK.get(g.access_level, 0) >= min_rank for g in platform_grants)
 
 
 async def load_effective_grants(
@@ -324,6 +616,16 @@ async def validate_grantee_in_tenant(
     if grantee_type == GranteeType.TENANT.value and tenant_id is None:
         if not grantee_id.isdecimal() or int(grantee_id) <= 0:
             raise CustomException(status_code=400, error_code="INVALID_GRANTEE", detail="租户型 grantee_id 必须为正整数")
+        target_tid = int(grantee_id)
+        found = await db.scalar(
+            select(Tenant.id).where(
+                Tenant.id == target_tid,
+                Tenant.is_deleted == 0,
+                Tenant.status == 1,
+            )
+        )
+        if found is None:
+            raise CustomException(status_code=404, error_code="GRANTEE_NOT_FOUND", detail="目标租户不存在或已停用")
         return
 
     if tenant_id is None:
@@ -693,7 +995,250 @@ async def compute_share_scopes(
     return result
 
 
-async def _is_tenant_governance_admin(db: AsyncSession, actor: RequestActorContext) -> bool:
+async def list_layer_resource_grants(
+    db: AsyncSession,
+    *,
+    tenant_id: int | None,
+    resource_type: ResourceType | str,
+    resource_id: int,
+    active_only: bool = False,
+    now: datetime | None = None,
+) -> list[ResourceGrant]:
+    """查询指定资产在单个授权层（平台层 tenant_id IS NULL 或租户层 tenant_id == X）的授权记录。"""
+    rtype = _norm_resource_type(resource_type)
+    layer_cond = ResourceGrant.tenant_id.is_(None) if tenant_id is None else ResourceGrant.tenant_id == int(tenant_id)
+    conds = [
+        layer_cond,
+        ResourceGrant.resource_type == rtype,
+        ResourceGrant.resource_id == int(resource_id),
+        ResourceGrant.is_deleted == 0,
+    ]
+    if active_only:
+        effective_now = shanghai_datetime(now, naive=True) if now is not None else shanghai_now(naive=True)
+        conds.append(or_(ResourceGrant.expires_at.is_(None), ResourceGrant.expires_at > effective_now))
+    stmt = select(ResourceGrant).where(*conds).order_by(ResourceGrant.id.asc())
+    if tenant_id is None:
+        with system_cross_tenant_scope("list_platform_layer_resource_grants"):
+            return list((await db.scalars(stmt)).all())
+    return list((await db.scalars(stmt)).all())
+
+
+async def sync_layer_grants(
+    db: AsyncSession,
+    *,
+    tenant_id: int | None,
+    resource_type: ResourceType | str,
+    resource_id: int,
+    grants_spec: Sequence[dict[str, Any]],
+    keep_existing_grants: bool,
+    granted_by_user_id: int,
+    source_ticket_id: str | None = None,
+    skill_published_version: int | None = None,
+    actor: RequestActorContext | None = None,
+    skip_validators: bool = False,
+) -> list[ResourceGrant]:
+    """在单事务内按目标层同步 ResourceGrant（支持全量对齐与保留存量并刷新 Skill 版本锚定）。"""
+    rtype = _norm_resource_type(resource_type)
+    rid = int(resource_id)
+    existing_grants = await list_layer_resource_grants(
+        db,
+        tenant_id=tenant_id,
+        resource_type=rtype,
+        resource_id=rid,
+    )
+
+    if keep_existing_grants:
+        existing_map: dict[tuple[str, str], ResourceGrant] = {
+            (g.grantee_type, g.grantee_id): g for g in existing_grants
+        }
+        if rtype == ResourceType.SKILL.value and skill_published_version is not None and existing_grants:
+            for g in existing_grants:
+                payload = dict(g.policy_payload or {})
+                payload["max_approved_version"] = int(skill_published_version)
+                g.policy_payload = payload
+                g.granted_by_user_id = int(granted_by_user_id)
+                if source_ticket_id is not None:
+                    g.source_ticket_id = source_ticket_id
+                g.version += 1
+            if tenant_id is None:
+                with system_cross_tenant_scope("refresh_platform_layer_skill_grants"):
+                    await db.flush()
+            else:
+                await db.flush()
+
+        for item in grants_spec:
+            gtype = _norm_grantee_type(item["grantee_type"])
+            gid = str(item.get("grantee_id") or "").strip()
+            if gtype == GranteeType.PLATFORM_ALL.value and not gid:
+                gid = "*"
+            elif gtype == GranteeType.TENANT.value and not gid and tenant_id is not None:
+                gid = str(tenant_id)
+            payload = dict(item.get("policy_payload") or {})
+            if rtype == ResourceType.SKILL.value and skill_published_version is not None:
+                payload["max_approved_version"] = int(skill_published_version)
+            expires_at = parse_optional_expires_at(item.get("expires_at"))
+            grant = await upsert_resource_grant(
+                db,
+                tenant_id=tenant_id,
+                resource_type=rtype,
+                resource_id=rid,
+                grantee_type=gtype,
+                grantee_id=gid,
+                access_level=item.get("access_level") or GrantAccessLevel.USE.value,
+                policy_payload=payload,
+                granted_by_user_id=granted_by_user_id,
+                source_ticket_id=source_ticket_id,
+                expires_at=expires_at,
+                skip_validators=skip_validators,
+            )
+            existing_map[(grant.grantee_type, grant.grantee_id)] = grant
+        return sorted(existing_map.values(), key=lambda g: g.id)
+
+    desired_keys: set[tuple[str, str]] = set()
+    synced_by_key: dict[tuple[str, str], ResourceGrant] = {}
+    for item in grants_spec:
+        gtype = _norm_grantee_type(item["grantee_type"])
+        gid = str(item.get("grantee_id") or "").strip()
+        if gtype == GranteeType.PLATFORM_ALL.value and not gid:
+            gid = "*"
+        elif gtype == GranteeType.TENANT.value and not gid and tenant_id is not None:
+            gid = str(tenant_id)
+        payload = dict(item.get("policy_payload") or {})
+        if rtype == ResourceType.SKILL.value and skill_published_version is not None:
+            payload["max_approved_version"] = int(skill_published_version)
+        expires_at = parse_optional_expires_at(item.get("expires_at"))
+        grant = await upsert_resource_grant(
+            db,
+            tenant_id=tenant_id,
+            resource_type=rtype,
+            resource_id=rid,
+            grantee_type=gtype,
+            grantee_id=gid,
+            access_level=item.get("access_level") or GrantAccessLevel.USE.value,
+            policy_payload=payload,
+            granted_by_user_id=granted_by_user_id,
+            source_ticket_id=source_ticket_id,
+            expires_at=expires_at,
+            skip_validators=skip_validators,
+        )
+        key = (grant.grantee_type, grant.grantee_id)
+        desired_keys.add(key)
+        synced_by_key[key] = grant
+
+    for old_grant in existing_grants:
+        if (old_grant.grantee_type, old_grant.grantee_id) not in desired_keys:
+            await revoke_resource_grant(
+                db,
+                grant_id=old_grant.id,
+                actor_id=granted_by_user_id,
+                actor=actor,
+            )
+    return sorted(synced_by_key.values(), key=lambda g: g.id)
+
+
+async def enrich_grants_display(
+    db: AsyncSession,
+    grants: Sequence[ResourceGrant],
+) -> list[ResourceGrantOut]:
+    """按 grantee_type 批量反查展示名称与补充标识（消除 N+1，零上层业务域依赖）。"""
+    if not grants:
+        return []
+
+    tenant_ids: set[int] = set()
+    org_ids: set[int] = set()
+    role_ids: set[int] = set()
+    user_ids: set[int] = set()
+
+    for grant in grants:
+        gid = str(grant.grantee_id or "").strip()
+        if not gid.isdecimal():
+            continue
+        numeric_id = int(gid)
+        if grant.grantee_type == GranteeType.TENANT.value:
+            tenant_ids.add(numeric_id)
+        elif grant.grantee_type in (GranteeType.ORG_UNIT.value, GranteeType.ORG_SUBTREE.value):
+            org_ids.add(numeric_id)
+        elif grant.grantee_type == GranteeType.ROLE.value:
+            role_ids.add(numeric_id)
+        elif grant.grantee_type == GranteeType.USER.value:
+            user_ids.add(numeric_id)
+
+    tenant_map: dict[int, tuple[str, str | None]] = {}
+    if tenant_ids:
+        rows = (
+            await db.execute(select(Tenant.id, Tenant.name, Tenant.slug).where(Tenant.id.in_(tenant_ids)))
+        ).all()
+        tenant_map = {int(tid): (str(name), str(slug) if slug is not None else None) for tid, name, slug in rows}
+
+    org_map: dict[int, tuple[str, str | None]] = {}
+    if org_ids:
+        rows = (
+            await db.execute(select(OrgUnit.id, OrgUnit.name, OrgUnit.code).where(OrgUnit.id.in_(org_ids)))
+        ).all()
+        org_map = {int(oid): (str(name), str(code) if code is not None else None) for oid, name, code in rows}
+
+    role_map: dict[int, tuple[str, str | None]] = {}
+    if role_ids:
+        rows = (
+            await db.execute(select(Role.id, Role.name, Role.code).where(Role.id.in_(role_ids)))
+        ).all()
+        role_map = {int(rid): (str(name), str(code) if code is not None else None) for rid, name, code in rows}
+
+    user_map: dict[int, tuple[str | None, str | None]] = {}
+    if user_ids:
+        rows = (
+            await db.execute(select(Admin.id, Admin.nickname, Admin.username, Admin.mail).where(Admin.id.in_(user_ids)))
+        ).all()
+        user_map = {
+            int(uid): (nick or uname, uname or mail)
+            for uid, nick, uname, mail in rows
+        }
+
+    result: list[ResourceGrantOut] = []
+    for grant in grants:
+        gid = str(grant.grantee_id or "").strip()
+        gname: str | None = None
+        gdetail: str | None = None
+        if grant.grantee_type == GranteeType.PLATFORM_ALL.value:
+            gname = "全平台所有租户"
+            gdetail = "*"
+        elif grant.grantee_type == GranteeType.TENANT.value:
+            if gid.isdecimal() and int(gid) in tenant_map:
+                gname, gdetail = tenant_map[int(gid)]
+            else:
+                gname = f"租户 #{gid}"
+        elif grant.grantee_type in (GranteeType.ORG_UNIT.value, GranteeType.ORG_SUBTREE.value):
+            if gid.isdecimal() and int(gid) in org_map:
+                gname, gdetail = org_map[int(gid)]
+            else:
+                gname = f"组织 #{gid}"
+        elif grant.grantee_type == GranteeType.ROLE.value:
+            if gid.isdecimal() and int(gid) in role_map:
+                gname, gdetail = role_map[int(gid)]
+            else:
+                gname = f"角色 #{gid}"
+        elif grant.grantee_type == GranteeType.USER.value:
+            if gid.isdecimal() and int(gid) in user_map:
+                gname, gdetail = user_map[int(gid)]
+            else:
+                gname = f"用户 #{gid}"
+        elif grant.grantee_type == GranteeType.COLLAB_SPACE.value:
+            gname = f"协作空间 #{gid}"
+            gdetail = gid
+
+        result.append(
+            ResourceGrantOut.model_validate(grant).model_copy(
+                update={
+                    "grantee_name": gname,
+                    "grantee_detail": gdetail,
+                }
+            )
+        )
+    return result
+
+
+async def is_tenant_governance_admin(db: AsyncSession, actor: RequestActorContext) -> bool:
+    """判定当前主体是否为平台超管或当前租户治理管理员（tenant_admin / tenant_sec_admin）。"""
     if actor.is_platform_admin:
         return True
     if not actor.role_ids:
@@ -708,6 +1253,10 @@ async def _is_tenant_governance_admin(db: AsyncSession, actor: RequestActorConte
         .limit(1)
     )
     return code is not None
+
+
+async def _is_tenant_governance_admin(db: AsyncSession, actor: RequestActorContext) -> bool:
+    return await is_tenant_governance_admin(db, actor)
 
 
 async def sync_tenant_visibility_grant(

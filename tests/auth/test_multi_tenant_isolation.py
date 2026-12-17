@@ -688,6 +688,7 @@ async def test_unauthenticated_inbound_webhook_cross_tenant_with_tenant_scope(tm
                     provider_name="t2-provider",
                     external_id="qwen3-t2",
                     display_name="T2 Qwen3",
+                    capability_overrides={"text": True, "tools": True},
                     creator_id=1,
                 )
                 t2_agent = await ensure_system_default_agent(db, owner_id=1)
