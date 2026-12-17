@@ -28,7 +28,12 @@ import { matchesKeyword } from '@/utils/search';
 import { CardGridSkeleton, ResourceCard, ResourceGrid } from '../ExtensionsLayout';
 import { AddConnectorDrawer } from './AddConnectorDrawer';
 import { ConnectorDrawer, type ConnectorDrawerTab } from './ConnectorDrawer';
-import { bindingModeOf, hasPersonalBinding, USER_BINDING_MODE_LABELS } from './connector';
+import {
+  bindingModeOf,
+  connectionApprovalModeOf,
+  hasPersonalBinding,
+  USER_BINDING_MODE_LABELS,
+} from './connector';
 import { useConnectors, useRefreshConnectors } from './queries';
 
 type Overlay =
@@ -62,6 +67,9 @@ function toPublishableConnection(connection: McpConnection): PublishableAsset {
     mcpTools: connection.tools ?? [],
     mcpHasStaticCredentials: Boolean(connection.has_credentials),
     mcpPerUserMode: Boolean(connection.propagate_user_identity) || bindingMode !== 'none',
+    mcpApprovalMode: connectionApprovalModeOf(connection.approval_mode),
+    mcpUserBindingMode: bindingMode,
+    mcpPropagateUserIdentity: Boolean(connection.propagate_user_identity),
   };
 }
 
