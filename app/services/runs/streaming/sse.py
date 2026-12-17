@@ -10,7 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
-from app.core.enums.run import InterruptKind, InterruptState, RunState
+from app.core.enums.run import InterruptKind, InterruptState, RunExecutionMode, RunState
 from app.core.security import is_active_tenant_member, utc_now
 from app.core.tenant import TenantScopeMode, get_tenant_scope
 from app.models.auth import Admin, AuthSession
@@ -190,6 +190,7 @@ class RunStreamTracker:
     last_blackboard_revision: int | None = None
     seen_resource_seq: int = 0
     terminal_drained: bool = False
+    execution_mode: str = RunExecutionMode.SYNC.value
 
 
 def _task_list_revision(run: AgentRun) -> int | None:
@@ -520,13 +521,29 @@ async def build_run_stream(
                                 completed_child_ids.add(cid)
                                 continue
                             ctracker = child_trackers.get(cid)
+                            parent_terminal_drained = (
+                                current_run.parent_run_id is None
+                                and current_run.state in TERMINAL_STATES
+                                and tracker.terminal_drained
+                            )
+                            is_detached_bg_child = (
+                                parent_terminal_drained
+                                and child.execution_mode == RunExecutionMode.BACKGROUND.value
+                                and child.state not in TERMINAL_STATES
+                            )
                             if ctracker is None:
-                                ctracker = RunStreamTracker(run_id=cid, cursor=0)
+                                ctracker = RunStreamTracker(
+                                    run_id=cid,
+                                    cursor=0,
+                                    execution_mode=child.execution_mode,
+                                )
                                 child_trackers[cid] = ctracker
-                                if child.state not in TERMINAL_STATES:
+                                if child.state not in TERMINAL_STATES and not is_detached_bg_child:
                                     c_key = run_stream_key(cid)
                                     c_tail = await current_stream_tail(c_key, redis_enabled=redis_enabled)
                                     await subscription.add_stream(c_key, last_id=c_tail)
+                            else:
+                                ctracker.execution_mode = child.execution_mode
                             c_iid, c_kind = interrupt_meta.get(cid, (None, None))
                             c_task_rev = _task_list_revision(child)
                             if (
@@ -573,7 +590,7 @@ async def build_run_stream(
                             had_activity = had_activity or c_activity
                             outgoing.extend(("y-point.subagent-frame", {"runId": cid, "sequence": f["sequence"], "event": f["event"]}) for f in c_frames)
                             outgoing.extend(("y-point.subagent-resource", {"runId": cid, "artifactId": aid}) for aid in c_artifacts)
-                            if child.state in TERMINAL_STATES and ctracker.terminal_drained:
+                            if (child.state in TERMINAL_STATES and ctracker.terminal_drained) or is_detached_bg_child:
                                 child_trackers.pop(cid, None)
                                 child_live_frames.pop(cid, None)
                                 subscription.remove_stream(run_stream_key(cid))
@@ -626,6 +643,13 @@ async def build_run_stream(
                             yield f"event: {name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
                     if current_state in TERMINAL_STATES:
+                        if current_run.parent_run_id is None and tracker.terminal_drained and child_trackers:
+                            for cid, ctracker in list(child_trackers.items()):
+                                if ctracker.execution_mode == RunExecutionMode.BACKGROUND.value:
+                                    child_trackers.pop(cid, None)
+                                    child_live_frames.pop(cid, None)
+                                    subscription.remove_stream(run_stream_key(cid))
+                                    completed_child_ids.add(cid)
                         if tracker.terminal_drained and not child_trackers:
                             break
                         if not tracker.terminal_drained:

@@ -12,9 +12,10 @@ from app.core.enums.run import InterruptKind, InterruptState, RunState, SessionM
 from app.core.settings import ArtifactStorageSettings, McpSettings, RunRuntimeSettings
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
+from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, AgentRunMessage, RunInterrupt
-from app.models.session import AgentSession
+from app.models.session import AgentSession, SessionInboxEvent
 from app.schemas.agent_session import SessionRunCreateIn
 from app.services.agents.service import (
     agent_requires_tools,
@@ -45,6 +46,7 @@ from app.services.runs.lifecycle import TERMINAL_STATES, RunConflictError, creat
 from app.services.runs.queries import load_run_user_message_and_attachments
 from app.services.runs.streaming.bus import notify_run_event, notify_worker_wakeup
 from app.services.sessions.delegation import detach_delegation_for_new_main_run
+from app.services.sessions.inbox import INBOX_STATE_CLAIMED, INBOX_STATE_EXPIRED, INBOX_STATE_PENDING
 from app.services.sessions.service import (
     effective_session_model,
     get_visible_session,
@@ -385,6 +387,25 @@ async def create_session_run(
         )
         if claim.rowcount != 1:
             raise RunConflictError("会话已变化")
+
+        if session.cancelled_at is not None:
+            # 用户开启新对话轮次时清理早于上次取消墓碑的残余收件箱事件，防止旧取消批次干扰新轮次
+            await db.execute(
+                update(SessionInboxEvent)
+                .where(
+                    SessionInboxEvent.session_id == session_id,
+                    SessionInboxEvent.state.in_((INBOX_STATE_PENDING, INBOX_STATE_CLAIMED)),
+                    SessionInboxEvent.is_deleted == 0,
+                    SessionInboxEvent.create_time <= session.cancelled_at,
+                )
+                .values(
+                    state=INBOX_STATE_EXPIRED,
+                    lease_token=None,
+                    lease_expires_at=None,
+                    update_time=shanghai_now(naive=True),
+                )
+                .execution_options(synchronize_session=False)
+            )
 
         has_active_shared_child = (
             await db.scalar(

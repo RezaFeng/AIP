@@ -53,7 +53,7 @@ from app.services.runs.queries import (
     list_user_runs,
     read_run_detail,
 )
-from app.services.runs.streaming.sse import build_run_stream, get_authorized_run
+from app.services.runs.streaming.sse import build_run_stream, bump_blackboard_revision, get_authorized_run
 from app.services.sessions.service import fork_run_step_from_snapshot
 
 router = APIRouter(prefix="/runs", tags=["runs"])
@@ -157,6 +157,12 @@ async def cancel_run_route(
         await db.rollback()
         raise CustomException(status_code=409, detail=str(exc)) from None
     redis_enabled = get_config().REDIS_ENABLED
+    if run.session_id is not None or run.project_id is not None:
+        await bump_blackboard_revision(
+            session_id=run.session_id,
+            project_id=run.project_id,
+            redis_enabled=redis_enabled,
+        )
     queue_run_notification(db, run.id, terminal=(run.state in TERMINAL_STATES))
     await drain_run_notifications(db, redis_enabled=redis_enabled)
     out = await read_run_detail(db, run)

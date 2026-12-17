@@ -36,6 +36,18 @@ class AgentSession(CustomBaseModel):
     branch_messages: Mapped[list | None] = mapped_column(JSON(none_as_null=True), deferred=True, comment="分支继承的公开纯文本轮次")
     archived: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, comment="是否已归档")
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, comment="会话并发更新版本号")
+    cancel_epoch: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+        comment="会话级监督树单调取消墓碑世代号（每次触发会话级停止原子 +1）",
+    )
+    cancelled_at: Mapped[datetime | None] = mapped_column(
+        ShanghaiDateTime(),
+        nullable=True,
+        comment="最近一次触发会话级监督树取消的时间戳（拦截早于该时刻派生的异步唤醒）",
+    )
     approval_policy: Mapped[dict | None] = mapped_column(JSON, nullable=True, comment="会话批准的 MCP 工具身份与版本集合；空值表示逐次询问")
     approval_policy_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", comment="会话审批放行策略并发版本")
     automation_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="创建该会话的自动化规则 ID；空值表示普通对话会话")

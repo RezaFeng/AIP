@@ -24,6 +24,7 @@ from app.core.custom_exception import CustomException
 from app.core.enums.model import ModelCapability, ModelDefaultSlot, ModelThinkingMode
 from app.core.enums.run import RunState
 from app.core.enums.space import SpaceAutoRespondMode, SpaceSenderType
+from app.core.settings import WorkerSettings
 from app.core.tenant import TenantScopeMode, get_tenant_scope, system_cross_tenant_scope, tenant_scope
 from app.db.session import AsyncSessionLocal
 from app.models.agent import AgentConfig
@@ -119,9 +120,17 @@ SPACE_ROUTING_STATE_SKIPPED = "skipped"
 SPACE_ROUTING_MODE_EXPLICIT = "explicit"
 SPACE_ROUTING_MODE_AMBIENT = "ambient"
 SPACE_ROUTING_WAKEUP_REASON = "space_routing_due"
-SPACE_ROUTING_LEASE_SECONDS = 30
+SPACE_ROUTING_LEASE_SECONDS = int(getattr(WorkerSettings(), "job_lease_seconds", 120))
 SPACE_ROUTING_MAX_ATTEMPTS = 3
 SPACE_ROUTING_RETRY_DELAY_SECONDS = 2.0
+
+
+def _build_routing_lease_token(worker_id: str) -> str:
+    """生成携带 Worker 归属前缀的 36 字符内路由认领租约令牌。"""
+    cleaned = (worker_id or "").strip()
+    if cleaned:
+        return f"{cleaned[:18]}:{uuid4().hex[:16]}"
+    return str(uuid4())
 
 
 class SpaceRoutingTransientError(RuntimeError):
@@ -1297,7 +1306,6 @@ async def claim_due_space_routing_job(
     include_not_due: bool = False,
 ) -> SpaceRoutingClaim | None:
     """在跨租户短事务内原子认领一条到期 pending 或租约过期 claimed 的空间异步路由作业（PG SKIP LOCKED / SQLite CAS）。"""
-    del worker_id
     current_time = now or shanghai_now(naive=True)
     pending_cond = (
         CollabMessage.routing_state == SPACE_ROUTING_STATE_PENDING
@@ -1378,8 +1386,8 @@ async def claim_due_space_routing_job(
                             progressed = True
                         continue
 
-                    lease_token = str(uuid4())
-                    lease_expires_at = current_time + timedelta(seconds=lease_seconds)
+                    lease_token = _build_routing_lease_token(worker_id)
+                    lease_expires_at = current_time + timedelta(seconds=max(1, int(lease_seconds)))
                     next_attempts = attempts + 1
                     claim_res = await db.execute(
                         update(CollabMessage)

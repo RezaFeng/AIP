@@ -109,6 +109,30 @@ class SessionPageOut(BaseModel):
     page_size: int = Field(ge=1, description="每页数量", examples=[20])
 
 
+class SessionCancelOut(BaseModel):
+    """会话级结构化并发取消墓碑与批量止血结果。"""
+
+    session_id: str = Field(description="被取消的会话 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    cancel_epoch: int = Field(ge=0, description="更新后的会话取消墓碑世代号", examples=[1])
+    cancelled_at: UtcDatetime = Field(description="本次会话取消生效时间（UTC）", examples=["2026-12-17T15:00:00Z"])
+    cancelled_main_run_ids: list[str] = Field(
+        default_factory=list,
+        description="本次被取消或请求取消的顶层主运行 ID 列表",
+        examples=[["550e8400-e29b-41d4-a716-446655440001"]],
+    )
+    cancelled_subagent_run_ids: list[str] = Field(
+        default_factory=list,
+        description="本次被级联取消或请求取消的全部同步/后台/排队子代理运行 ID 列表",
+        examples=[["550e8400-e29b-41d4-a716-446655440002"]],
+    )
+    expired_inbox_count: int = Field(ge=0, description="本次批量作废的未消费会话收件箱事件条数", examples=[4])
+    active_cancelling_count: int = Field(
+        ge=0,
+        description="已发送实时取消信号、正处于有界优雅收尾（cancel_requested）的运行数量",
+        examples=[2],
+    )
+
+
 class SessionRewindIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

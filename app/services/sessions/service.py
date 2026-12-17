@@ -1,7 +1,7 @@
 from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
@@ -15,13 +15,14 @@ from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.artifact import ArtifactVisibility
 from app.core.enums.common import MessageRole
 from app.core.enums.run import InterruptKind, InterruptState, RunExecutionMode, RunState, SessionModelReason
-from app.core.settings import AppSettings, ArtifactStorageSettings, RunRuntimeSettings
+from app.core.settings import AppSettings, ArtifactStorageSettings, RunRuntimeSettings, WorkerSettings
 from app.models.agent import AgentConfig
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, AgentRunMessage, RunInterrupt, RunStepSnapshot
 from app.models.session import AgentSession, SessionInboxEvent
 from app.schemas.agent_session import (
+    SessionCancelOut,
     SessionCreateIn,
     SessionOut,
     SessionPageOut,
@@ -50,8 +51,20 @@ from app.services.projects.service import (
     touch_project_activity,
 )
 from app.services.providers.availability import check_model_eligibility, list_eligible_text_models
-from app.services.runs.hooks import register_checkpoint_pointer_store, register_run_completion_hook
-from app.services.runs.lifecycle import TERMINAL_STATES, list_child_runs
+from app.services.runs.hooks import (
+    evaluate_run_access,
+    register_checkpoint_pointer_store,
+    register_run_completion_hook,
+)
+from app.services.runs.lifecycle import (
+    TERMINAL_STATES,
+    RunConflictError,
+    drain_run_notifications,
+    list_child_runs,
+    queue_run_cancel_signal,
+    queue_run_notification,
+    transition_run_state,
+)
 from app.services.runs.streaming.sse import bump_blackboard_revision
 from app.services.sandbox.sessions import destroy_scope_sandbox
 from app.services.tools.approval import (
@@ -62,6 +75,7 @@ from app.services.tools.approval import (
 
 MAX_HANDOFF_TURNS = 100
 SESSION_PLUGIN_NAME = "sessions"
+DEFAULT_CANCEL_GRACE_SECONDS = 30
 
 
 @dataclass(frozen=True, slots=True)
@@ -1129,6 +1143,271 @@ async def revoke_agent_session_grants(
         raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="会话放行策略版本已变化，请刷新后重试")
     audit(db, "session.approval_revoked", actor_id=session.owner_id, target_id=session.agent_id, subject=session.id)
     await db.refresh(session)
+
+
+async def cancel_session_supervision_tree(
+    db: AsyncSession,
+    session: AgentSession,
+    *,
+    actor_id: int,
+    trigger_run_id: str | None = None,
+    worker_settings: WorkerSettings | None = None,
+    now: datetime | None = None,
+) -> SessionCancelOut:
+    """单事务原子写入会话取消墓碑、取消全部主运行与 sync/background/排队子代理并批量作废收件箱事件（不自动提交）。
+
+    并发边界：通过 SELECT ... FOR UPDATE 串行化同一会话的监督树取消，批量作废 PENDING 中断后再按子代理->主运行
+    顺序执行 CAS 状态迁移，避免父 Run 终态监听器与本事务循环重复竞争取消，并彻底阻断旧后台子代理唤醒主会话。
+    """
+    locked_session = await db.scalar(
+        select(AgentSession)
+        .where(AgentSession.id == session.id, AgentSession.is_deleted == 0)
+        .with_for_update()
+    )
+    if locked_session is None:
+        raise CustomException(status_code=404, custom_code=10002, detail="会话不存在")
+
+    current_time = now or shanghai_now(naive=True)
+    grace_seconds = max(
+        1,
+        int(getattr(worker_settings or WorkerSettings(), "cancel_grace_seconds", DEFAULT_CANCEL_GRACE_SECONDS)),
+    )
+    cancel_deadline = current_time + timedelta(seconds=grace_seconds)
+
+    locked_session.cancel_epoch = int(locked_session.cancel_epoch or 0) + 1
+    locked_session.cancelled_at = current_time
+    locked_session.version = int(locked_session.version or 1) + 1
+    await db.flush()
+
+    active_runs = list(
+        (
+            await db.scalars(
+                select(AgentRun)
+                .where(
+                    AgentRun.session_id == locked_session.id,
+                    AgentRun.is_deleted == 0,
+                    AgentRun.state.not_in(TERMINAL_STATES),
+                )
+                .order_by(AgentRun.parent_run_id.is_(None).desc(), AgentRun.create_time.asc(), AgentRun.id.asc())
+            )
+        ).all()
+    )
+    if active_runs:
+        await db.execute(
+            update(RunInterrupt)
+            .where(
+                RunInterrupt.run_id.in_([item.id for item in active_runs]),
+                RunInterrupt.state == InterruptState.PENDING,
+                RunInterrupt.is_deleted == 0,
+            )
+            .values(state=InterruptState.CANCELLED, resolved_by=actor_id, resolved_at=current_time)
+            .execution_options(synchronize_session=False)
+        )
+
+    main_runs = [item for item in active_runs if item.parent_run_id is None]
+    subagent_runs = [item for item in active_runs if item.parent_run_id is not None]
+    cancelled_main_run_ids: list[str] = []
+    cancelled_subagent_run_ids: list[str] = []
+    active_cancelling_count = 0
+    has_cancel_deadline_col = hasattr(AgentRun, "cancel_deadline_at")
+
+    for target_run in (*subagent_runs, *main_runs):
+        is_main = target_run.parent_run_id is None
+        bucket = cancelled_main_run_ids if is_main else cancelled_subagent_run_ids
+        for _ in range(5):
+            if target_run.state in TERMINAL_STATES:
+                break
+            if target_run.state == RunState.CANCEL_REQUESTED:
+                if has_cancel_deadline_col and getattr(target_run, "cancel_deadline_at", None) is None:
+                    setattr(target_run, "cancel_deadline_at", cancel_deadline)
+                    await db.flush()
+                queue_run_cancel_signal(db, target_run.id)
+                queue_run_notification(db, target_run.id, terminal=False)
+                bucket.append(target_run.id)
+                active_cancelling_count += 1
+                break
+            if target_run.state == RunState.RUNNING:
+                try:
+                    updated = await transition_run_state(db, target_run, RunState.CANCEL_REQUESTED, now=current_time)
+                except RunConflictError:
+                    await db.refresh(target_run)
+                    continue
+                if has_cancel_deadline_col and getattr(updated, "cancel_deadline_at", None) is None:
+                    setattr(updated, "cancel_deadline_at", cancel_deadline)
+                    await db.flush()
+                queue_run_cancel_signal(db, updated.id)
+                queue_run_notification(db, updated.id, terminal=False)
+                bucket.append(updated.id)
+                active_cancelling_count += 1
+                break
+            # QUEUED / INTERRUPTED 直接落入 CANCELLED 终态
+            await db.execute(
+                update(RunInterrupt)
+                .where(
+                    RunInterrupt.run_id == target_run.id,
+                    RunInterrupt.state == InterruptState.PENDING,
+                    RunInterrupt.is_deleted == 0,
+                )
+                .values(state=InterruptState.CANCELLED, resolved_by=actor_id, resolved_at=current_time)
+                .execution_options(synchronize_session=False)
+            )
+            try:
+                updated = await transition_run_state(
+                    db,
+                    target_run,
+                    RunState.CANCELLED,
+                    now=current_time,
+                    failure_code="user_cancelled",
+                )
+            except RunConflictError:
+                await db.refresh(target_run)
+                continue
+            queue_run_notification(db, updated.id, terminal=True)
+            bucket.append(updated.id)
+            break
+
+    inbox_res = await db.execute(
+        update(SessionInboxEvent)
+        .where(
+            SessionInboxEvent.session_id == locked_session.id,
+            SessionInboxEvent.state.in_(("pending", "claimed")),
+            SessionInboxEvent.is_deleted == 0,
+        )
+        .values(
+            state="expired",
+            lease_token=None,
+            lease_expires_at=None,
+            update_time=current_time,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    expired_inbox_count = int(inbox_res.rowcount or 0)
+
+    audit(
+        db,
+        "session.cancelled",
+        actor_id=actor_id,
+        target_id=locked_session.agent_id,
+        subject=locked_session.id,
+        details={
+            "cancel_epoch": int(locked_session.cancel_epoch),
+            "trigger_run_id": trigger_run_id,
+            "cancelled_main_count": len(cancelled_main_run_ids),
+            "cancelled_subagent_count": len(cancelled_subagent_run_ids),
+            "expired_inbox_count": expired_inbox_count,
+            "active_cancelling_count": active_cancelling_count,
+        },
+    )
+    return SessionCancelOut(
+        session_id=locked_session.id,
+        cancel_epoch=int(locked_session.cancel_epoch),
+        cancelled_at=current_time,
+        cancelled_main_run_ids=cancelled_main_run_ids,
+        cancelled_subagent_run_ids=cancelled_subagent_run_ids,
+        expired_inbox_count=expired_inbox_count,
+        active_cancelling_count=active_cancelling_count,
+    )
+
+
+async def cancel_session_supervision_tree_by_id(
+    db: AsyncSession,
+    session_id: str,
+    *,
+    actor_id: int,
+    trigger_run_id: str | None = None,
+) -> None:
+    """按 session_id 在调用方事务内执行会话级监督树原子取消（供 SessionSupervisionCancelHook 回调使用）。"""
+    cleaned_sid = (session_id or "").strip()
+    if not cleaned_sid:
+        return
+    session = await db.scalar(
+        select(AgentSession)
+        .where(AgentSession.id == cleaned_sid, AgentSession.is_deleted == 0)
+        .with_for_update()
+    )
+    if session is None:
+        return
+    await cancel_session_supervision_tree(
+        db,
+        session,
+        actor_id=actor_id,
+        trigger_run_id=trigger_run_id,
+    )
+    await bump_blackboard_revision(session_id=session.id, project_id=session.project_id)
+
+
+async def cancel_agent_session_runs(
+    db: AsyncSession,
+    session_id: str,
+    actor_id: int,
+    *,
+    worker_settings: WorkerSettings | None = None,
+    redis_enabled: bool = False,
+) -> SessionCancelOut:
+    """校验个人或协作空间会话取消权限，单事务原子止血整棵会话监督树并清空待唤醒收件箱。"""
+    session = await db.scalar(
+        select(AgentSession)
+        .where(AgentSession.id == session_id, AgentSession.is_deleted == 0)
+        .with_for_update()
+    )
+    if session is None:
+        raise CustomException(status_code=404, custom_code=10002, detail="会话不存在")
+    if session.space_id is None:
+        session = await get_visible_session(db, session_id, actor_id)
+    else:
+        probe_run = await db.scalar(
+            select(AgentRun)
+            .where(
+                AgentRun.session_id == session.id,
+                AgentRun.is_deleted == 0,
+            )
+            .order_by(
+                AgentRun.state.not_in(TERMINAL_STATES).desc(),
+                AgentRun.parent_run_id.is_(None).desc(),
+                AgentRun.create_time.desc(),
+                AgentRun.id.desc(),
+            )
+            .limit(1)
+        )
+        if probe_run is None:
+            probe_run = AgentRun(
+                id="",
+                tenant_id=session.tenant_id,
+                owner_id=session.owner_id,
+                triggered_by_user_id=session.owner_id,
+                session_id=session.id,
+                space_id=session.space_id,
+                agent_id=session.agent_id,
+                thread_id=session.thread_id,
+                state=RunState.QUEUED,
+            )
+        decision = await evaluate_run_access(db, probe_run, actor_id)
+        if decision is None:
+            if session.owner_id != actor_id:
+                raise CustomException(status_code=404, custom_code=10002, detail="会话不存在")
+        elif not decision.can_read:
+            raise CustomException(status_code=404, custom_code=10002, detail="会话不存在")
+        elif not decision.can_cancel:
+            raise CustomException(
+                status_code=403,
+                custom_code=10003,
+                detail=decision.denial_reason or "当前用户无权取消该会话运行",
+            )
+
+    result = await cancel_session_supervision_tree(
+        db,
+        session,
+        actor_id=actor_id,
+        worker_settings=worker_settings,
+    )
+    await db.commit()
+    await bump_blackboard_revision(
+        session_id=session.id,
+        project_id=session.project_id,
+        redis_enabled=redis_enabled,
+    )
+    await drain_run_notifications(db, redis_enabled=redis_enabled)
+    return result
 
 
 async def delete_agent_session(

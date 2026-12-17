@@ -12,6 +12,7 @@ from app.db.session import get_db_session
 from app.models.auth import Admin
 from app.schemas.agent_session import (
     SessionApprovalPolicyOut,
+    SessionCancelOut,
     SessionCreateIn,
     SessionFileOut,
     SessionMessagesPageOut,
@@ -37,6 +38,7 @@ from app.services.sessions.protocol import (
     submit_subagent_run,
 )
 from app.services.sessions.service import (
+    cancel_agent_session_runs,
     create_agent_session,
     delete_agent_session,
     get_visible_session,
@@ -121,6 +123,22 @@ async def update_session_route(
     )
     set_etag(response, out.version)
     return out
+
+
+@router.post("/{session_id}/cancel", response_model=SessionCancelOut, summary="一键取消会话主运行、全部在途/排队子代理并清空待唤醒收件箱")
+async def cancel_session_route(
+    session_id: str,
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> SessionCancelOut:
+    cfg = get_config()
+    return await cancel_agent_session_runs(
+        db,
+        session_id,
+        actor.id,
+        worker_settings=cfg.to_worker_settings(),
+        redis_enabled=cfg.REDIS_ENABLED,
+    )
 
 
 @router.post("/{session_id}/delete", status_code=204, response_class=Response, summary="软删除对话会话并清理沙箱")

@@ -21,7 +21,7 @@ from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.model import ModelThinkingMode
 from app.core.enums.run import RunExecutionMode, RunState, RunTriggerSource
 from app.core.enums.tool import BuiltinCapability
-from app.core.settings import McpSettings, RunRuntimeSettings
+from app.core.settings import McpSettings, RunRuntimeSettings, WorkerSettings
 from app.core.tenant import system_cross_tenant_scope, tenant_scope
 from app.db.session import AsyncSessionLocal
 from app.models.agent import AgentConfig
@@ -69,9 +69,17 @@ INBOX_SOURCE_WORKSPACE_TASK_TERMINAL = "workspace_task_terminal"
 INBOX_SOURCE_EXTERNAL_SIGNAL = "external_signal"
 
 INBOX_DEFAULT_COALESCE_SECONDS = 2.5
-INBOX_CLAIM_LEASE_SECONDS = 30
+INBOX_CLAIM_LEASE_SECONDS = int(getattr(WorkerSettings(), "job_lease_seconds", 120))
 INBOX_MAX_BATCH_SIZE = 50
 _MAX_ENVELOPE_CHARS = 28_000
+
+
+def _build_inbox_lease_token(worker_id: str) -> str:
+    """生成携带 Worker 归属前缀的 36 字符内收件箱认领租约令牌。"""
+    cleaned = (worker_id or "").strip()
+    if cleaned:
+        return f"{cleaned[:18]}:{uuid4().hex[:16]}"
+    return str(uuid4())
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,6 +115,25 @@ async def enqueue_session_inbox_event(
     cleaned_src_run = (source_run_id or "").strip() or None
     if not cleaned_sid or not cleaned_tid or not cleaned_kind or owner_id <= 0:
         return None
+    if cleaned_kind == INBOX_SOURCE_SUBAGENT_TERMINAL and str(payload.get("state") or "").strip().lower() == RunState.CANCELLED.value:
+        return None
+
+    current_time = now or shanghai_now(naive=True)
+    if cleaned_kind in (INBOX_SOURCE_SUBAGENT_TERMINAL, INBOX_SOURCE_SUBAGENT_BLOCKED):
+        session_cancelled_at = await db.scalar(
+            select(AgentSession.cancelled_at).where(
+                AgentSession.id == cleaned_sid,
+                AgentSession.is_deleted == 0,
+            )
+        )
+        if session_cancelled_at is not None:
+            origin_time: datetime | None = None
+            if cleaned_src_run is not None:
+                origin_time = await db.scalar(
+                    select(AgentRun.create_time).where(AgentRun.id == cleaned_src_run)
+                )
+            if (origin_time or current_time) <= session_cancelled_at:
+                return None
 
     if cleaned_src_run is not None:
         existing = await db.scalar(
@@ -120,7 +147,6 @@ async def enqueue_session_inbox_event(
         if existing is not None:
             return existing
 
-    current_time = now or shanghai_now(naive=True)
     target_due = current_time + timedelta(seconds=max(0.0, float(coalesce_seconds)))
     event = SessionInboxEvent(
         id=str(uuid4()),
@@ -245,6 +271,38 @@ async def consume_running_inbox_events(db: AsyncSession, run: AgentRun) -> list[
     )
     if not pending_rows:
         return []
+    session_cancelled_at = await db.scalar(
+        select(AgentSession.cancelled_at).where(
+            AgentSession.id == run.session_id,
+            AgentSession.is_deleted == 0,
+        )
+    )
+    if session_cancelled_at is not None:
+        stale_ids = [
+            ev.id
+            for ev in pending_rows
+            if ev.create_time is not None and ev.create_time <= session_cancelled_at
+        ]
+        if stale_ids:
+            await db.execute(
+                update(SessionInboxEvent)
+                .where(
+                    SessionInboxEvent.id.in_(stale_ids),
+                    SessionInboxEvent.state == INBOX_STATE_PENDING,
+                    SessionInboxEvent.is_deleted == 0,
+                )
+                .values(
+                    state=INBOX_STATE_EXPIRED,
+                    lease_token=None,
+                    lease_expires_at=None,
+                    update_time=now,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            stale_set = set(stale_ids)
+            pending_rows = [ev for ev in pending_rows if ev.id not in stale_set]
+            if not pending_rows:
+                return []
     candidate_ids = [ev.id for ev in pending_rows]
     consumed_ids = set(
         (
@@ -297,8 +355,7 @@ async def claim_due_session_inbox_batch(
     lease_seconds: int = INBOX_CLAIM_LEASE_SECONDS,
     include_not_due: bool = False,
 ) -> SessionInboxBatchClaim | None:
-    """在 system_cross_tenant_scope 短事务内认领目标 thread_id 空闲且到期的整批收件箱事件（PG SKIP LOCKED / SQLite CAS）。"""
-    del worker_id
+    """在 system_cross_tenant_scope 短事务内认领目标 thread_id 空闲且满足 Barrier Drain 条件的整批收件箱事件。"""
     current_time = now or shanghai_now(naive=True)
 
     active_thread_run = exists(
@@ -315,6 +372,24 @@ async def claim_due_session_inbox_batch(
             future_sib.c.state == INBOX_STATE_PENDING,
             future_sib.c.is_deleted == 0,
             future_sib.c.due_at > current_time,
+        )
+    )
+    has_inflight_bg_subagents = exists(
+        select(AgentRun.id).where(
+            AgentRun.session_id == SessionInboxEvent.session_id,
+            AgentRun.parent_run_id.is_not(None),
+            AgentRun.execution_mode == RunExecutionMode.BACKGROUND.value,
+            AgentRun.is_deleted == 0,
+            AgentRun.state.in_((RunState.QUEUED, RunState.RUNNING, RunState.CANCEL_REQUESTED)),
+        )
+    )
+    urgent_sib = SessionInboxEvent.__table__.alias("urgent_pending_inbox")
+    has_immediate_wakeup_event = exists(
+        select(urgent_sib.c.id).where(
+            urgent_sib.c.thread_id == SessionInboxEvent.thread_id,
+            urgent_sib.c.state == INBOX_STATE_PENDING,
+            urgent_sib.c.is_deleted == 0,
+            urgent_sib.c.source_kind != INBOX_SOURCE_SUBAGENT_TERMINAL,
         )
     )
 
@@ -337,6 +412,11 @@ async def claim_due_session_inbox_batch(
     due_predicate = and_(
         SessionInboxEvent.is_deleted == 0,
         not_(active_thread_run),
+        or_(
+            not_(has_inflight_bg_subagents),
+            has_immediate_wakeup_event,
+            SessionInboxEvent.source_kind != INBOX_SOURCE_SUBAGENT_TERMINAL,
+        ),
         or_(pending_cond, expired_claimed_cond),
     )
 
@@ -383,7 +463,7 @@ async def claim_due_session_inbox_batch(
                 if not target_ids:
                     return None
 
-                lease_token = str(uuid4())
+                lease_token = _build_inbox_lease_token(worker_id)
                 lease_expires_at = current_time + timedelta(seconds=max(1, int(lease_seconds)))
                 claimed_ids = list(
                     (
@@ -461,10 +541,10 @@ async def execute_session_inbox_wakeup(
     redis_enabled: bool = False,
 ) -> AgentRun | None:
     """在 tenant_scope 下将同批收件箱事件打包成信封并派生 trigger_source='reactive_wakeup' 续接主运行。"""
-    del worker_id
     active_run_settings = run_settings or RunRuntimeSettings()
     signals = PostCommitSignals()
     created_run: AgentRun | None = None
+    project_id: str | None = None
 
     with tenant_scope(batch.tenant_id):
         async with sessions.begin() as db:
@@ -494,6 +574,49 @@ async def execute_session_inbox_wakeup(
             )
             if session is None or session.archived:
                 await _mark_claimed_batch(db, batch, state=INBOX_STATE_EXPIRED, now=now)
+                return None
+
+            stale_ids: list[str] = []
+            valid_events: list[SessionInboxEvent] = []
+            for ev in events:
+                is_cancelled_subagent = (
+                    ev.source_kind == INBOX_SOURCE_SUBAGENT_TERMINAL
+                    and str((ev.payload or {}).get("state") or "").strip().lower() == RunState.CANCELLED.value
+                )
+                is_before_tombstone = (
+                    session.cancelled_at is not None
+                    and ev.create_time is not None
+                    and ev.create_time <= session.cancelled_at
+                )
+                if is_cancelled_subagent or is_before_tombstone:
+                    stale_ids.append(ev.id)
+                else:
+                    valid_events.append(ev)
+            if stale_ids:
+                await db.execute(
+                    update(SessionInboxEvent)
+                    .where(
+                        SessionInboxEvent.id.in_(stale_ids),
+                        SessionInboxEvent.state == INBOX_STATE_CLAIMED,
+                        SessionInboxEvent.lease_token == batch.lease_token,
+                        SessionInboxEvent.is_deleted == 0,
+                    )
+                    .values(
+                        state=INBOX_STATE_EXPIRED,
+                        lease_token=None,
+                        lease_expires_at=None,
+                        update_time=now,
+                    )
+                    .execution_options(synchronize_session=False)
+                )
+            events = valid_events
+            if not events:
+                logger.info(
+                    "收件箱批次事件均被取消墓碑或 CANCELLED 终态静默 worker_id={} session_id={} cancelled_at={}",
+                    worker_id,
+                    session.id,
+                    session.cancelled_at,
+                )
                 return None
 
             busy_run = await db.scalar(
@@ -529,11 +652,10 @@ async def execute_session_inbox_wakeup(
                 model_id = await effective_session_model(db, session, agent, run_settings=active_run_settings)
                 model = await validate_session_model(db, agent, model_id, run_settings=active_run_settings)
             except CustomException as exc:
-                logger.warning("收件箱唤醒模型不可用 session_id={} detail={}", session.id, exc.detail)
+                logger.warning("收件箱唤醒模型不可用 worker_id={} session_id={} detail={}", worker_id, session.id, exc.detail)
                 await _mark_claimed_batch(db, batch, state=INBOX_STATE_EXPIRED, now=now)
                 return None
 
-            project_id: str | None = None
             project_instructions: str | None = None
             if session.project_id is not None and session.space_id is None:
                 try:
@@ -654,9 +776,9 @@ async def execute_session_inbox_wakeup(
             queue_worker_wakeup(db, "reactive_wakeup_created")
             signals = pop_post_commit_signals(db)
 
-    await bump_blackboard_revision(session_id=batch.session_id, project_id=project_id)
-    if signals:
-        await flush_post_commit_signals(sessions, signals, redis_enabled=redis_enabled)
+        await bump_blackboard_revision(session_id=batch.session_id, project_id=project_id)
+        if signals:
+            await flush_post_commit_signals(sessions, signals, redis_enabled=redis_enabled)
     return created_run
 
 
