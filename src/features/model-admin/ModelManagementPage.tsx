@@ -25,11 +25,6 @@ type Overlay =
   | { type: 'model'; model: Model }
   | { type: 'grant'; modelId: number };
 
-const descriptions: Record<Tab, string> = {
-  models: '统一管理模型接入、能力配置、归属范围与单位授权。',
-  providers: '集中维护供应商地址、接入凭据及连接状态。',
-};
-
 const guideSteps = ['添加供应商', '多选接入模型', '配置单位授权'];
 
 export function ModelManagementPage() {
@@ -99,7 +94,7 @@ export function ModelManagementPage() {
 
   return (
     <PageShell>
-      <PageHeader title="模型管理" description={descriptions[tab]} actions={headerActions} />
+      <PageHeader title="模型管理" actions={headerActions} />
 
       <Tabs
         value={tab}

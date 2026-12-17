@@ -269,7 +269,7 @@ function PublishGrantBody({
 
   return (
     <>
-      <SheetHeader className="border-b border-border px-6 py-4 pr-12">
+      <SheetHeader className="shrink-0 border-b border-border px-6 py-4 pr-12">
         <div className="flex flex-col gap-2">
           <SheetTitle className="truncate">{asset.name}</SheetTitle>
           <div className="flex flex-wrap items-center gap-2">
@@ -288,141 +288,143 @@ function PublishGrantBody({
         </SheetDescription>
       </SheetHeader>
 
-      <div className="flex flex-1 flex-col gap-6 overflow-y-auto px-6 py-6">
-        <InfoPanel items={statusItems} />
+      <div className="min-h-0 flex-1 overflow-y-auto px-6 py-6">
+        <div className="flex flex-col gap-6">
+          <InfoPanel items={statusItems} />
 
-        {asset.hasUnpublishedChanges && (
-          <Alert className="border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-foreground">
-            <AlertTriangle className="text-[var(--nw-warning)]" />
-            <AlertTitle className="line-clamp-none text-[var(--nw-warning-strong)]">
-              当前有未发布的草稿更新
-            </AlertTitle>
-            <AlertDescription className="text-foreground">
-              私有更新不影响他人，点击发布更新同步共享
-            </AlertDescription>
-          </Alert>
-        )}
+          {asset.hasUnpublishedChanges && (
+            <Alert className="border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-foreground">
+              <AlertTriangle className="text-[var(--nw-warning)]" />
+              <AlertTitle className="line-clamp-none text-[var(--nw-warning-strong)]">
+                当前有未发布的草稿更新
+              </AlertTitle>
+              <AlertDescription className="text-foreground">
+                私有更新不影响他人，点击发布更新同步共享
+              </AlertDescription>
+            </Alert>
+          )}
 
-        {asset.pendingTicketId && (
-          <Alert className="border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] text-foreground">
-            <Clock3 className="text-primary" />
-            <div className="col-start-2 flex flex-wrap items-center justify-between gap-2">
-              <AlertTitle className="col-start-auto">存在审批中的发布申请</AlertTitle>
-              <Button
-                type="button"
-                variant="outline"
-                size="xs"
-                onClick={() => {
-                  onClose();
-                  openMessageCenter({
-                    tab: 'approvals',
-                    ticketId: asset.pendingTicketId ?? null,
-                  });
-                }}
-              >
-                查看审批单
-                <ExternalLink className="size-3" />
-              </Button>
-            </div>
-          </Alert>
-        )}
-
-        {allowLayerSwitch && (
-          <div className="flex flex-col gap-2">
-            <Label>发布层级</Label>
-            <SegmentedControl<PublishLayer>
-              value={publishLayer}
-              onChange={handleLayerChange}
-              aria-label="发布层级"
-              options={[
-                { value: 'platform', label: '平台级统发' },
-                { value: 'tenant', label: '当前单位二次分发' },
-              ]}
-            />
-          </div>
-        )}
-
-        {asset.ownerScope === 'platform' && !isPlatformAdmin && (
-          <Alert className="border-border bg-muted/60 text-foreground">
-            <ShieldCheck className="text-primary" />
-            <AlertTitle className="line-clamp-none">
-              该资产归属平台，当前可在本单位内执行二次分发授权
-            </AlertTitle>
-          </Alert>
-        )}
-
-        <ActiveGrantsSection
-          resourceType={asset.resourceType}
-          grants={layerGrants}
-          loading={grantsQuery.isPending}
-          canOperate={canOperate}
-          busy={busy}
-          onRevoke={handleRevoke}
-        />
-
-        {canOperate && (
-          <>
-            <GrantBuilderSection
-              asset={asset}
-              publishLayer={publishLayer}
-              layerGrantsCount={layerGrants.length}
-              keepExistingGrants={keepExistingGrants}
-              onKeepExistingChange={(checked) => {
-                setKeepExistingGrants(checked);
-                setPreview(undefined);
-              }}
-              stagedGrants={stagedGrants}
-              onAddGrant={handleAddGrant}
-              onRemoveGrant={handleRemoveGrant}
-            />
-
-            <section className="flex flex-col gap-3">
-              <div className="flex flex-col gap-2">
-                <Label htmlFor="pub-reason">发布说明</Label>
-                <Textarea
-                  id="pub-reason"
-                  rows={2}
-                  maxLength={512}
-                  value={reason}
-                  onChange={(e) => setReason(e.target.value)}
-                  placeholder="可选，简要说明更新内容或适用业务场景"
-                />
-              </div>
-
-              <div className="flex flex-col gap-2">
-                <Label htmlFor="pub-oa-ref">外部 OA 审批单号</Label>
-                <Input
-                  id="pub-oa-ref"
-                  maxLength={128}
-                  value={externalOaRef}
-                  onChange={(e) => setExternalOaRef(e.target.value)}
-                  placeholder="可选，例如 OA-2026-0001"
-                />
-              </div>
-            </section>
-
-            <section className="flex flex-col gap-3">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-sm font-semibold text-foreground">发布预检</span>
+          {asset.pendingTicketId && (
+            <Alert className="border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] text-foreground">
+              <Clock3 className="text-primary" />
+              <div className="col-start-2 flex flex-wrap items-center justify-between gap-2">
+                <AlertTitle className="col-start-auto">存在审批中的发布申请</AlertTitle>
                 <Button
                   type="button"
                   variant="outline"
-                  size="sm"
-                  disabled={!canPreviewOrSubmit}
-                  loading={previewMutation.isPending}
-                  onClick={() => previewMutation.mutate()}
+                  size="xs"
+                  onClick={() => {
+                    onClose();
+                    openMessageCenter({
+                      tab: 'approvals',
+                      ticketId: asset.pendingTicketId ?? null,
+                    });
+                  }}
                 >
-                  预检发布影响
+                  查看审批单
+                  <ExternalLink className="size-3" />
                 </Button>
               </div>
+            </Alert>
+          )}
 
-              {preview && <PreviewResultPanel preview={preview} />}
-            </section>
-          </>
-        )}
+          {allowLayerSwitch && (
+            <div className="flex flex-col gap-2">
+              <Label>发布层级</Label>
+              <SegmentedControl<PublishLayer>
+                value={publishLayer}
+                onChange={handleLayerChange}
+                aria-label="发布层级"
+                options={[
+                  { value: 'platform', label: '平台级统发' },
+                  { value: 'tenant', label: '当前单位二次分发' },
+                ]}
+              />
+            </div>
+          )}
+
+          {asset.ownerScope === 'platform' && !isPlatformAdmin && (
+            <Alert className="border-border bg-muted/60 text-foreground">
+              <ShieldCheck className="text-primary" />
+              <AlertTitle className="line-clamp-none">
+                该资产归属平台，当前可在本单位内执行二次分发授权
+              </AlertTitle>
+            </Alert>
+          )}
+
+          <ActiveGrantsSection
+            resourceType={asset.resourceType}
+            grants={layerGrants}
+            loading={grantsQuery.isPending}
+            canOperate={canOperate}
+            busy={busy}
+            onRevoke={handleRevoke}
+          />
+
+          {canOperate && (
+            <>
+              <GrantBuilderSection
+                asset={asset}
+                publishLayer={publishLayer}
+                layerGrantsCount={layerGrants.length}
+                keepExistingGrants={keepExistingGrants}
+                onKeepExistingChange={(checked) => {
+                  setKeepExistingGrants(checked);
+                  setPreview(undefined);
+                }}
+                stagedGrants={stagedGrants}
+                onAddGrant={handleAddGrant}
+                onRemoveGrant={handleRemoveGrant}
+              />
+
+              <section className="flex flex-col gap-3">
+                <div className="flex flex-col gap-2">
+                  <Label htmlFor="pub-reason">发布说明</Label>
+                  <Textarea
+                    id="pub-reason"
+                    rows={2}
+                    maxLength={512}
+                    value={reason}
+                    onChange={(e) => setReason(e.target.value)}
+                    placeholder="可选，简要说明更新内容或适用业务场景"
+                  />
+                </div>
+
+                <div className="flex flex-col gap-2">
+                  <Label htmlFor="pub-oa-ref">外部 OA 审批单号</Label>
+                  <Input
+                    id="pub-oa-ref"
+                    maxLength={128}
+                    value={externalOaRef}
+                    onChange={(e) => setExternalOaRef(e.target.value)}
+                    placeholder="可选，例如 OA-2026-0001"
+                  />
+                </div>
+              </section>
+
+              <section className="flex flex-col gap-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-sm font-semibold text-foreground">发布预检</span>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={!canPreviewOrSubmit}
+                    loading={previewMutation.isPending}
+                    onClick={() => previewMutation.mutate()}
+                  >
+                    预检发布影响
+                  </Button>
+                </div>
+
+                {preview && <PreviewResultPanel preview={preview} />}
+              </section>
+            </>
+          )}
+        </div>
       </div>
 
-      <SheetFooter className="flex-row items-center justify-between gap-3 border-t border-border px-6 py-4">
+      <SheetFooter className="shrink-0 flex-row items-center justify-between gap-3 border-t border-border px-6 py-4">
         <div>
           {canUnpublish && (
             <Button
