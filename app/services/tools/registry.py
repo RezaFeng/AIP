@@ -20,7 +20,6 @@ from app.core.enums.skill import SkillActivityPhase
 from app.core.enums.tool import RecoveryPolicy, ToolApprovalMode, ToolEffect, ToolKind, narrow_access_tier
 from app.core.settings import AppSettings, McpSettings
 from app.models.auth import Admin
-from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun
 from app.services.agents.service import can_execute_run_agent
@@ -144,15 +143,12 @@ class ToolContext:
     ) -> AgentRun | None:
         resolved = run if run is not None else await db.get(AgentRun, self.run_id)
         owner = await db.get(Admin, self.owner_id)
-        now = shanghai_now(naive=True)
         if (
             resolved is None
             or resolved.owner_id != self.owner_id
             or resolved.state != RunState.RUNNING
             or not self.lease_token
             or resolved.lease_token != self.lease_token
-            or resolved.lease_expires_at is None
-            or resolved.lease_expires_at <= now
             or not enabled(resolved)
             or owner is None
             or owner.status != 1

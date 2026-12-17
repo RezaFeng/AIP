@@ -39,7 +39,7 @@ from app.services.sandbox.contract import SandboxExecResult
 from app.services.sandbox.workspace import SandboxWorkspaceBackend, SandboxWorkspaceCapability, wrap_run_workspace
 from app.services.sessions.protocol import load_session_message_details, load_session_messages_page
 from app.services.tools.assembly import finalize_resolved_toolset
-from app.services.worker.lease import make_single_run_lease_watcher
+from app.services.worker.lease import make_single_run_cancel_watcher
 from tests.support.artifacts import StaticCodeSandbox
 from tests.support.models import (
     ScriptedChatModel,
@@ -417,7 +417,7 @@ async def test_mid_stream_multi_beat_error_and_timeout_flush_partial_text(tmp_pa
             )
         r_to = await execute_text_run(
             sessions, run_to.id, ScriptedChatModel(stream_factory=_hanging_stream),
-            timeout_seconds=0.35, lease_seconds=2, poll_seconds=0.05, lease_watcher=make_single_run_lease_watcher, settings=settings,
+            timeout_seconds=0.35, cancel_poll_seconds=0.05, cancel_watcher=make_single_run_cancel_watcher, settings=settings,
         )
         assert r_to.state == RunState.TIMED_OUT
 
@@ -491,9 +491,8 @@ async def test_cancelled_or_failed_stream_persists_closed_snapshot_and_continues
                 sessions,
                 run.id,
                 streaming_model,
-                lease_seconds=2,
-                poll_seconds=0.05,
-                lease_watcher=make_single_run_lease_watcher,
+                cancel_poll_seconds=0.05,
+                cancel_watcher=make_single_run_cancel_watcher,
             ),
         )
         await asyncio.wait_for(started.wait(), timeout=5)
@@ -569,9 +568,8 @@ async def test_cancelled_mid_tool_closes_dangling_call_without_replay(tmp_path: 
                     ],
                 ),
                 resolve_tools=resolve_tools,
-                lease_seconds=2,
-                poll_seconds=0.05,
-                lease_watcher=make_single_run_lease_watcher,
+                cancel_poll_seconds=0.05,
+                cancel_watcher=make_single_run_cancel_watcher,
             ),
         )
         await asyncio.wait_for(started.wait(), timeout=5)

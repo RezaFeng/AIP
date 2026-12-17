@@ -176,6 +176,17 @@ class RunExecutionPolicy(Protocol):
     async def __call__(self, db: AsyncSession, run: AgentRun) -> bool | None: ...
 
 
+class SessionSupervisionCancelHook(Protocol):
+    async def __call__(
+        self,
+        db: AsyncSession,
+        session_id: str,
+        *,
+        actor_id: int,
+        trigger_run_id: str | None = None,
+    ) -> None: ...
+
+
 class CheckpointPointerStore(Protocol):
     async def read(self, db: AsyncSession, run: AgentRun) -> str | None: ...
 
@@ -214,6 +225,7 @@ _RUN_BLACKBOARD_PROVIDERS: dict[str, RunBlackboardProvider] = {}
 _CHECKPOINT_POINTER_STORES: dict[str, CheckpointPointerStore] = {}
 _RUN_ACCESS_POLICIES: dict[str, RunAccessPolicy] = {}
 _RUN_EXECUTION_POLICIES: dict[str, RunExecutionPolicy] = {}
+_SESSION_SUPERVISION_CANCEL_HOOKS: dict[str, SessionSupervisionCancelHook] = {}
 
 
 def register_run_access_policy(name: str, policy: RunAccessPolicy) -> None:
@@ -239,6 +251,32 @@ def register_run_execution_policy(name: str, policy: RunExecutionPolicy) -> None
 
 def unregister_run_execution_policy(name: str) -> None:
     _RUN_EXECUTION_POLICIES.pop(name, None)
+
+
+def register_session_supervision_cancel_hook(name: str, hook: SessionSupervisionCancelHook) -> None:
+    _SESSION_SUPERVISION_CANCEL_HOOKS[name] = hook
+
+
+def unregister_session_supervision_cancel_hook(name: str) -> None:
+    _SESSION_SUPERVISION_CANCEL_HOOKS.pop(name, None)
+
+
+def iter_session_supervision_cancel_hooks() -> tuple[SessionSupervisionCancelHook, ...]:
+    return tuple(_SESSION_SUPERVISION_CANCEL_HOOKS.values())
+
+
+async def invoke_session_supervision_cancel_hooks(
+    db: AsyncSession,
+    session_id: str,
+    *,
+    actor_id: int,
+    trigger_run_id: str | None = None,
+) -> int:
+    """调用已注册的会话级监督树取消回调（runs 域与 sessions 域解耦）。"""
+    hooks = iter_session_supervision_cancel_hooks()
+    for hook in hooks:
+        await hook(db, session_id, actor_id=actor_id, trigger_run_id=trigger_run_id)
+    return len(hooks)
 
 
 async def evaluate_run_execution_allowed(db: AsyncSession, run: AgentRun) -> bool | None:

@@ -7,7 +7,6 @@ from sqlalchemy import case, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.run import RunEventType, RunState
-from app.models.base import shanghai_now
 from app.models.run import AgentRun, AgentRunEvent
 from app.services.runs.lifecycle import RunConflictError, allocate_event_sequences
 
@@ -426,14 +425,12 @@ async def append_running_events(
 ) -> list[AgentRunEvent]:
     if not items:
         return []
-    now = shanghai_now(naive=True)
     states = (RunState.RUNNING, RunState.CANCEL_REQUESTED) if allow_cancel_requested else (RunState.RUNNING,)
     active_run_id = await db.scalar(
         select(AgentRun.id).where(
             AgentRun.id == run_id,
             AgentRun.state.in_(states),
             AgentRun.lease_token == lease_token,
-            AgentRun.lease_expires_at > now,
         ),
     )
     if active_run_id is None:
@@ -583,14 +580,12 @@ async def persist_run_task_list(
     *,
     tool_call_id: str | None = None,
 ) -> AgentRunEvent:
-    now = shanghai_now(naive=True)
     result = await db.execute(
         update(AgentRun)
         .where(
             AgentRun.id == run_id,
             AgentRun.state == RunState.RUNNING,
             AgentRun.lease_token == lease_token,
-            AgentRun.lease_expires_at > now,
         )
         .values(task_list=snapshot)
         .execution_options(synchronize_session=False)

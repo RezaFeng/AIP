@@ -8,7 +8,7 @@ from typing import Any
 
 from loguru import logger
 from sqlalchemy import event, inspect, or_, text
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import ORMExecuteState, Session, with_loader_criteria
 from sqlalchemy.sql import visitors
 from sqlalchemy.sql.schema import Table
@@ -241,10 +241,38 @@ _engine_kwargs: dict = {
 if (project_config.DB_BACKEND or "").lower() != "sqlite":
     _engine_kwargs["pool_size"] = project_config.DB_POOL_SIZE
     _engine_kwargs["max_overflow"] = project_config.DB_MAX_OVERFLOW
+    _engine_kwargs["pool_timeout"] = 15.0
 
 engine = create_async_engine(project_config.database_url, **_engine_kwargs)
 
 AsyncSessionLocal = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
+
+
+def create_control_plane_sessionmaker(
+    *,
+    pool_timeout: float = 5.0,
+    database_url: str | None = None,
+) -> tuple[AsyncEngine, async_sessionmaker[AsyncSession]] | None:
+    """为独立控制面线程创建与业务 AsyncSessionLocal 完全物理隔离的 1+1 微型异步连接池；
+    SQLite :memory: 模式下返回 None 以回退复用测试会话工厂，避免内存库跨连接不可见。"""
+    resolved_url = database_url or project_config.database_url
+    lower_url = resolved_url.lower()
+    is_sqlite = lower_url.startswith("sqlite")
+    if is_sqlite and (":memory:" in lower_url or lower_url.rstrip("/") in {"sqlite+aiosqlite:", "sqlite:"}):
+        return None
+    ctrl_kwargs: dict[str, Any] = {
+        "pool_pre_ping": True,
+        "pool_recycle": 3600,
+        "echo": False,
+        "hide_parameters": True,
+    }
+    if not is_sqlite:
+        ctrl_kwargs["pool_size"] = 1
+        ctrl_kwargs["max_overflow"] = 1
+        ctrl_kwargs["pool_timeout"] = float(pool_timeout)
+    ctrl_engine = create_async_engine(resolved_url, **ctrl_kwargs)
+    ctrl_sessions = async_sessionmaker(ctrl_engine, expire_on_commit=False, class_=AsyncSession)
+    return ctrl_engine, ctrl_sessions
 
 
 async def get_db_session() -> AsyncGenerator[AsyncSession, None]:

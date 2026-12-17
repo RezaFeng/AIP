@@ -5,6 +5,7 @@ from dataclasses import dataclass, field, replace
 import hashlib
 import json
 import random
+import re
 import time
 from typing import Any
 
@@ -62,11 +63,12 @@ from pydantic_ai_harness.compaction import (
 )
 from pydantic_ai_harness.detect_loops import DetectedLoop, LoopDetectedError
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.automation import AutomationApprovalPolicy
 from app.core.enums.model import ModelOutputLimitReason
-from app.core.enums.run import InterruptKind, RunExecutionPhase
+from app.core.enums.run import InterruptKind, RunExecutionPhase, RunState
 from app.core.enums.tool import ToolApprovalMode, ToolKind
 from app.core.settings import AppSettings
 from app.core.telemetry import run_trace_context
@@ -80,6 +82,7 @@ from app.services.harness.context import (
     fork_checkpoint_state as fork_checkpoint_state,
     load_latest_thread_snapshot as load_latest_thread_snapshot,
     load_snapshot_messages as load_snapshot_messages,
+    prepare_serialized_messages,
     sanitize_messages_for_model,
     save_step_snapshot as save_step_snapshot,
     serialize_messages as serialize_messages,
@@ -95,6 +98,7 @@ from app.services.runs.hooks import (
 )
 from app.services.runs.interrupts import build_native_ask_user_result
 from app.services.runs.lifecycle import (
+    RunConflictError,
     ack_run_steering,
     flush_post_commit_signals,
     peek_run_steering,
@@ -321,6 +325,16 @@ class StagnationAlertPause(Exception):
         self.payload = payload
 
 
+_VOLATILE_ID_RE = re.compile(
+    r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+    r"|\b(?:sub|map|inbox):[0-9a-fA-F:-]{12,}\b"
+)
+
+
+def _strip_volatile_ids(text: str) -> str:
+    return _VOLATILE_ID_RE.sub("<id>", text)
+
+
 def _stable_digest(value: Any) -> str:
     if isinstance(value, str):
         raw = value
@@ -329,13 +343,39 @@ def _stable_digest(value: Any) -> str:
             raw = json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
         except Exception:
             raw = str(value)
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+    normalized = _strip_volatile_ids(raw)
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:24]
 
 
 def _normalize_error_signature(tool_name: str | None, content: Any) -> str:
     text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False, sort_keys=True, default=str)
-    compact = " ".join(text.strip().split())[:240]
+    compact = " ".join(_strip_volatile_ids(text).strip().split())[:240]
     return f"{tool_name or 'tool'}:{_stable_digest(compact)}"
+
+
+def _is_failed_delegation_results(items: list[Any]) -> bool:
+    """判定委派结果列表是否非空且没有任何一条进入 completed（全员 failed/cancelled/timed_out 等）。"""
+    if not items:
+        return False
+    state_items = [item for item in items if isinstance(item, Mapping) and isinstance(item.get("state"), str)]
+    if not state_items or len(state_items) != len(items):
+        return False
+    return not any(str(item.get("state")).strip().lower() == "completed" for item in state_items)
+
+
+def _is_error_payload(parsed: Any) -> bool:
+    if isinstance(parsed, Mapping):
+        if parsed.get("ok") is False or parsed.get("is_error") is True or parsed.get("circuit_open") is True:
+            return True
+        if isinstance(parsed.get("error"), str) and parsed["error"].strip():
+            return True
+        results = parsed.get("results")
+        if isinstance(results, list) and _is_failed_delegation_results(results):
+            return True
+    elif isinstance(parsed, list):
+        if _is_failed_delegation_results(parsed):
+            return True
+    return False
 
 
 def _is_error_tool_return(part: ToolReturnPart) -> bool:
@@ -344,15 +384,18 @@ def _is_error_tool_return(part: ToolReturnPart) -> bool:
     if isinstance(part.metadata, Mapping) and part.metadata.get("is_error"):
         return True
     content = part.content
-    if isinstance(content, Mapping):
-        if content.get("ok") is False or content.get("is_error") is True:
-            return True
-        if isinstance(content.get("error"), str) and content["error"].strip():
+    if isinstance(content, (Mapping, list)):
+        if _is_error_payload(content):
             return True
     elif isinstance(content, str):
         stripped = content.strip()
         if stripped.startswith(("Error:", "ERROR:", "工具执行失败", "[工具执行失败")):
             return True
+        if len(stripped) <= 65536 and stripped[:1] in ("{", "["):
+            with suppress(ValueError, TypeError):
+                parsed = json.loads(stripped)
+                if _is_error_payload(parsed):
+                    return True
     return False
 
 
@@ -1243,6 +1286,9 @@ async def run_harness_loop(
     async def _flush_usage(db: AsyncSession, usage: Any) -> None:
         if usage is None:
             return
+    def _compute_usage_deltas(usage: Any) -> tuple[int, int, int, int, int, int, int]:
+        if usage is None or not deps.lease_token:
+            return (0, 0, 0, 0, 0, 0, 0)
         req_total = int(getattr(usage, "requests", 0) or 0)
         tool_total = int(getattr(usage, "tool_calls", 0) or 0)
         tok_total = int(getattr(usage, "total_tokens", 0) or 0)
@@ -1258,13 +1304,18 @@ async def run_harness_loop(
             "output_reasoning_tokens",
             ("reasoning_tokens", "output_reasoning_tokens"),
         )
-        d_req = max(0, req_total - recorded_usage[0])
-        d_tool = max(0, tool_total - recorded_usage[1])
-        d_tok = max(0, tok_total - recorded_usage[2])
-        d_in = max(0, in_total - recorded_usage[3])
-        d_cached = max(0, cached_total - recorded_usage[4])
-        d_out = max(0, out_total - recorded_usage[5])
-        d_reason = max(0, reason_total - recorded_usage[6])
+        return (
+            max(0, req_total - recorded_usage[0]),
+            max(0, tool_total - recorded_usage[1]),
+            max(0, tok_total - recorded_usage[2]),
+            max(0, in_total - recorded_usage[3]),
+            max(0, cached_total - recorded_usage[4]),
+            max(0, out_total - recorded_usage[5]),
+            max(0, reason_total - recorded_usage[6]),
+        )
+
+    async def _flush_usage(db: AsyncSession, usage: Any) -> None:
+        d_req, d_tool, d_tok, d_in, d_cached, d_out, d_reason = _compute_usage_deltas(usage)
         if d_req or d_tool or d_tok or d_in or d_cached or d_out or d_reason:
             await record_run_usage(
                 db,
@@ -1294,10 +1345,30 @@ async def run_harness_loop(
         acked_steer_items: Sequence[Mapping[str, Any]] = (),
     ) -> str:
         nonlocal last_cp_id, run_checkpoint_id, step_index
-        step_index += 1
+        next_step = step_index + 1
+        # 1. 事务外通过工作线程完成未缓存消息序列化与 SHA-256 哈希，不阻塞主事件循环与数据库行锁
+        pre_items = await prepare_serialized_messages(state)
+        d_req, d_tool, d_tok, d_in, d_cached, d_out, d_reason = _compute_usage_deltas(usage)
+        effective_token = deps.lease_token or cfg.lease_token
+
         async with deps.sessions.begin() as db:
-            if ack_steer_ids and cfg.lease_token:
-                await ack_run_steering(db, cfg.run_id, cfg.lease_token, ack_steer_ids)
+            # 2. 事务前半段先落盘分块与步骤快照（不触碰 yp_agent_run 行锁）
+            snap = await save_step_snapshot(
+                db,
+                thread_id=cfg.thread_id,
+                run_id=cfg.run_id,
+                owner_id=cfg.owner_id,
+                node_name=node_name,
+                step_index=next_step,
+                state=state,
+                lease_token=None,
+                pre_serialized_items=pre_items,
+                parent_checkpoint_id=last_cp_id,
+                metadata=snapshot_meta,
+            )
+            # 3. 事务最末尾紧贴 COMMIT 统一获取 yp_agent_run 行锁：确认引导 + 累加用量 + 更新 checkpoint_id/heartbeat_at + 单调世代围栏 CAS
+            if ack_steer_ids and effective_token:
+                await ack_run_steering(db, cfg.run_id, effective_token, ack_steer_ids)
                 if acked_steer_items and (source_listeners := iter_run_source_extraction_listeners()):
                     current_run = await db.get(AgentRun, cfg.run_id)
                     sources = [
@@ -1322,20 +1393,47 @@ async def run_harness_loop(
                                 await listener(db, current_run, sources)
                             except Exception as exc:
                                 logger.warning("引导来源提炼监听回调失败 run_id={} error_type={}", cfg.run_id, type(exc).__name__)
-            await _flush_usage(db, usage)
-            snap = await save_step_snapshot(
-                db,
-                thread_id=cfg.thread_id,
-                run_id=cfg.run_id,
-                owner_id=cfg.owner_id,
-                node_name=node_name,
-                step_index=step_index,
-                state=state,
-                parent_checkpoint_id=last_cp_id,
-                metadata=snapshot_meta,
-            )
-            last_cp_id = snap.id
-            run_checkpoint_id = snap.id
+            if effective_token:
+                run_values: dict[str, Any] = {
+                    "checkpoint_id": snap.id,
+                    "heartbeat_at": shanghai_now(naive=True),
+                }
+                if d_req > 0:
+                    run_values["model_call_count"] = AgentRun.model_call_count + d_req
+                if d_tool > 0:
+                    run_values["tool_call_count"] = AgentRun.tool_call_count + d_tool
+                if d_tok > 0:
+                    run_values["reported_total_tokens"] = AgentRun.reported_total_tokens + d_tok
+                if d_in > 0:
+                    run_values["reported_input_tokens"] = AgentRun.reported_input_tokens + d_in
+                if d_cached > 0:
+                    run_values["reported_cached_input_tokens"] = AgentRun.reported_cached_input_tokens + d_cached
+                if d_out > 0:
+                    run_values["reported_output_tokens"] = AgentRun.reported_output_tokens + d_out
+                if d_reason > 0:
+                    run_values["reported_reasoning_tokens"] = AgentRun.reported_reasoning_tokens + d_reason
+                fenced_update = await db.execute(
+                    update(AgentRun)
+                    .where(
+                        AgentRun.id == cfg.run_id,
+                        AgentRun.lease_token == effective_token,
+                        AgentRun.state.in_((RunState.RUNNING, RunState.CANCEL_REQUESTED)),
+                    )
+                    .values(**run_values)
+                    .execution_options(synchronize_session=False)
+                )
+                if fenced_update.rowcount != 1:
+                    raise RunConflictError("运行执行世代围栏已失效，拒绝提交过期快照")
+        step_index = next_step
+        recorded_usage[0] += d_req
+        recorded_usage[1] += d_tool
+        recorded_usage[2] += d_tok
+        recorded_usage[3] += d_in
+        recorded_usage[4] += d_cached
+        recorded_usage[5] += d_out
+        recorded_usage[6] += d_reason
+        last_cp_id = snap.id
+        run_checkpoint_id = snap.id
         if deps.on_checkpoint is not None:
             deps.on_checkpoint(last_cp_id, step_index)
         return last_cp_id

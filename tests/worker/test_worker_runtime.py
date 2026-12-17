@@ -270,7 +270,7 @@ async def test_worker_wakeup_subscription_single_redis_reader_loop(monkeypatch) 
 
 @pytest.mark.anyio
 async def test_batch_lease_manager_renews_without_version_bump_and_cancels_realtime(tmp_path: Path) -> None:
-    """验证 BatchLeaseManager 单 SQL 批量续租不推进 version，且控制流取消信号亚秒级中断任务。"""
+    """验证 BatchLeaseManager 纯只读轮询不推进 version，且控制流取消信号亚秒级单次中断任务。"""
     import asyncio
     import time
     from sqlalchemy.ext.asyncio import async_sessionmaker
@@ -292,8 +292,8 @@ async def test_batch_lease_manager_renews_without_version_bump_and_cancels_realt
             await enroll_tenant_member(db, tenant_id=tenant.id, user_id=1, primary_org_unit_id=root_org.id)
             r1 = await create_run(db, 1, input_text="run-1")
             r2 = await create_run(db, 1, input_text="run-2")
-            c1 = await claim_run(db, r1.id, lease_seconds=30)
-            c2 = await claim_run(db, r2.id, lease_seconds=30)
+            c1 = await claim_run(db, r1.id, worker_id="w-1")
+            c2 = await claim_run(db, r2.id, worker_id="w-1")
             v1_before, v2_before = c1.version, c2.version
 
         cancelled_1 = asyncio.Event()
@@ -308,14 +308,14 @@ async def test_batch_lease_manager_renews_without_version_bump_and_cancels_realt
 
         t1 = asyncio.create_task(sleeper(cancelled_1))
         t2 = asyncio.create_task(sleeper())
-        mgr = BatchLeaseManager(sessions, lease_seconds=30, renew_seconds=10.0, access_check_seconds=10.0)
-        mgr.register(run_id=c1.id, lease_token=c1.lease_token, owner_id=1, model_id=None, agent_id=None, task=t1)
-        mgr.register(run_id=c2.id, lease_token=c2.lease_token, owner_id=1, model_id=None, agent_id=None, task=t2)
+        mgr = BatchLeaseManager(sessions, cancel_poll_seconds=10.0)
+        mgr.register(run_id=c1.id, lease_token=c1.lease_token, owner_id=1, model_id=None, agent_id=None, task=t1, lease_epoch=c1.lease_epoch)
+        mgr.register(run_id=c2.id, lease_token=c2.lease_token, owner_id=1, model_id=None, agent_id=None, task=t2, lease_epoch=c2.lease_epoch)
         try:
-            renewed, cancelled = await mgr.tick(force_access_check=True)
-            assert renewed == {c1.id, c2.id}
+            alive, cancelled = await mgr.tick()
+            assert alive == {c1.id, c2.id}
             assert cancelled == set()
-            # 确认续租未递增业务 version
+            # 确认纯只读监督未递增业务 version
             async with sessions() as db:
                 assert (await db.get(AgentRun, c1.id)).version == v1_before
                 assert (await db.get(AgentRun, c2.id)).version == v2_before

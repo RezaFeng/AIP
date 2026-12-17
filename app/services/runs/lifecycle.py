@@ -6,9 +6,9 @@ from types import EllipsisType
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import and_, exists, or_, select, update
+from sqlalchemy import and_, case, exists, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from sqlalchemy.sql import ColumnElement
+from sqlalchemy.sql import ColumnElement, Select
 
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.common import MessageRole
@@ -26,13 +26,23 @@ from app.core.enums.run import (
     RunTriggerSource,
 )
 from app.core.enums.tool import BuiltinCapability
-from app.core.settings import ArtifactStorageSettings, RunRuntimeSettings
+from app.core.settings import ArtifactStorageSettings, RunRuntimeSettings, WorkerSettings
+from app.core.tenant import TenantScopeMode, get_tenant_scope, system_cross_tenant_scope
 from app.models.base import shanghai_datetime, shanghai_now
-from app.models.run import AgentRun, AgentRunEvent, AgentRunEventSequence, AgentRunMessage, RunInterrupt
+from app.models.run import (
+    AgentRun,
+    AgentRunEvent,
+    AgentRunEventSequence,
+    AgentRunMessage,
+    RunInterrupt,
+    RunStepSnapshot,
+    RunWorkerHeartbeat,
+)
 from app.schemas.task_list import reconcile_task_list_for_terminal_state
 from app.services.runs.hooks import (
     RunAccessDecision,
     evaluate_run_access,
+    invoke_session_supervision_cancel_hooks,
     iter_queued_run_updated_listeners,
     iter_run_claim_guards,
     iter_run_completion_hooks,
@@ -91,6 +101,66 @@ async def allocate_event_sequences(db: AsyncSession, run_id: str, count: int = 1
 TERMINAL_STATES = frozenset({RunState.COMPLETED, RunState.FAILED, RunState.CANCELLED, RunState.TIMED_OUT})
 MAX_DRAIN_REQUEUE_COUNT = 3
 DRAIN_REQUEUE_REASON = "worker_drain"
+FAILOVER_REQUEUE_REASON = "worker_failover"
+
+
+def mint_lease_token(lease_epoch: int) -> str:
+    """生成内嵌单调 lease_epoch 前缀的 36 字符以内执行令牌，作为统一 CAS 写围栏。"""
+    prefix = f"{max(0, int(lease_epoch))}:"
+    hex_len = min(28, max(1, 36 - len(prefix)))
+    return f"{prefix}{uuid4().hex[:hex_len]}"
+
+
+async def db_shanghai_now(db: AsyncSession) -> datetime:
+    """PostgreSQL 方言下读取服务端事务时钟并按 ShanghaiDateTime 归一化，消除多容器宿主机 NTP 墙钟漂移。"""
+    bind = db.get_bind()
+    if bind is not None and bind.dialect.name == "postgresql":
+        server_ts = await db.scalar(select(func.now()))
+        if isinstance(server_ts, datetime):
+            normalized = shanghai_datetime(server_ts, naive=True)
+            if normalized is not None:
+                return normalized
+    return shanghai_now(naive=True)
+
+
+def build_orphaned_run_candidates_query(
+    *,
+    now: datetime,
+    stale_seconds: int,
+    limit: int,
+    states: Sequence[str] = (RunState.RUNNING, RunState.CANCEL_REQUESTED),
+) -> Select[Any]:
+    """构造失联/超限运行候选查询（条件 A Worker 失联或退出 / 条件 B 取消宽限超期 / 条件 C 无 worker_id 兜底租约超期）。"""
+    stale_cutoff = now - timedelta(seconds=max(1, int(stale_seconds)))
+    cond_worker_lost = and_(
+        AgentRun.worker_id.is_not(None),
+        or_(
+            RunWorkerHeartbeat.id.is_(None),
+            RunWorkerHeartbeat.stopped_at.is_not(None),
+            RunWorkerHeartbeat.last_seen_at <= stale_cutoff,
+        ),
+    )
+    cond_cancel_grace_expired = and_(
+        AgentRun.state == RunState.CANCEL_REQUESTED,
+        AgentRun.cancel_deadline_at.is_not(None),
+        AgentRun.cancel_deadline_at <= now,
+    )
+    cond_fallback_lease_expired = and_(
+        AgentRun.worker_id.is_(None),
+        AgentRun.lease_expires_at.is_not(None),
+        AgentRun.lease_expires_at <= now,
+    )
+    return (
+        select(AgentRun)
+        .outerjoin(RunWorkerHeartbeat, RunWorkerHeartbeat.id == AgentRun.worker_id)
+        .where(
+            AgentRun.is_deleted == 0,
+            AgentRun.state.in_(tuple(states)),
+            or_(cond_worker_lost, cond_cancel_grace_expired, cond_fallback_lease_expired),
+        )
+        .order_by(AgentRun.heartbeat_at.asc(), AgentRun.id.asc())
+        .limit(limit)
+    )
 ALLOWED_TRANSITIONS = {
     RunState.QUEUED: frozenset({RunState.RUNNING, RunState.CANCELLED, RunState.TIMED_OUT, RunState.FAILED}),
     RunState.RUNNING: frozenset({RunState.QUEUED, RunState.INTERRUPTED, RunState.COMPLETED, RunState.FAILED, RunState.CANCEL_REQUESTED, RunState.TIMED_OUT}),
@@ -466,7 +536,6 @@ async def record_run_usage(
         and reasoning_tokens_delta <= 0
     ):
         return
-    now = shanghai_now(naive=True)
     values: dict[str, Any] = {}
     if model_calls_delta > 0:
         values["model_call_count"] = AgentRun.model_call_count + model_calls_delta
@@ -487,7 +556,7 @@ async def record_run_usage(
         .where(
             AgentRun.id == run_id,
             AgentRun.lease_token == lease_token,
-            AgentRun.lease_expires_at > now,
+            AgentRun.state.in_((RunState.RUNNING, RunState.CANCEL_REQUESTED)),
         )
         .values(**values)
         .execution_options(synchronize_session=False)
@@ -502,7 +571,6 @@ async def set_run_execution_phase(
 ) -> bool:
     """在持有有效执行租约时原子更新运行细粒度执行阶段（不递增业务 version，避免与 /steer、/cancel 冲突）。"""
     normalized_phase = RunExecutionPhase(phase).value
-    now = shanghai_now(naive=True)
     allowed_states = (
         (RunState.RUNNING, RunState.CANCEL_REQUESTED)
         if normalized_phase == RunExecutionPhase.FINISHING.value
@@ -514,7 +582,6 @@ async def set_run_execution_phase(
             AgentRun.id == run_id,
             AgentRun.state.in_(allowed_states),
             AgentRun.lease_token == lease_token,
-            AgentRun.lease_expires_at > now,
         )
         .values(execution_phase=normalized_phase)
         .execution_options(synchronize_session=False)
@@ -559,12 +626,16 @@ async def transition_run_state(
     state: str,
     *,
     now: datetime,
+    worker_id: str | None = None,
     lease_token: str | None = None,
     lease_seconds: int | None = None,
+    cancel_grace_seconds: int | None = None,
     checkpoint_id: str | None = None,
     failure_code: str | None = None,
     require_lease: bool = False,
     require_expired_lease: bool = False,
+    bump_lease_epoch: bool = False,
+    increment_recovery_attempt: bool = False,
     notify_listeners: bool = True,
     queue_expires_at: datetime | None | EllipsisType = ...,
     event_details: dict[str, Any] | None = None,
@@ -573,12 +644,14 @@ async def transition_run_state(
 ) -> AgentRun:
     if state not in ALLOWED_TRANSITIONS.get(run.state, ()):
         raise RunConflictError("不允许的运行状态转换")
-    if require_lease and (not lease_token or run.lease_token != lease_token or run.lease_expires_at is None or run.lease_expires_at <= now):
+    if require_lease and (not lease_token or run.lease_token != lease_token):
         raise RunConflictError("执行器租约已失效")
     if require_expired_lease and (run.state != RunState.RUNNING or run.lease_expires_at is None or run.lease_expires_at > now):
         raise RunConflictError("运行租约尚未过期")
     if lease_seconds is not None and lease_seconds <= 0:
         raise ValueError("租约时长必须大于零")
+    if cancel_grace_seconds is not None and cancel_grace_seconds <= 0:
+        raise ValueError("取消清理宽限时长必须大于零")
     if state == RunState.INTERRUPTED:
         resolved_interrupt_kind: str | None = (
             (str(active_interrupt_kind) if active_interrupt_kind is not None else None)
@@ -602,19 +675,39 @@ async def transition_run_state(
     else:
         resolved_interrupt_kind = None
         resolved_phase = RunExecutionPhase(execution_phase).value if execution_phase is not None else RunExecutionPhase.TERMINAL.value
-    values = {
+
+    current_epoch = int(run.lease_epoch or 0)
+    if state == RunState.RUNNING:
+        next_epoch = current_epoch + 1
+        next_worker_id = worker_id
+        next_lease_token: str | None = lease_token or mint_lease_token(next_epoch)
+        effective_fallback = lease_seconds if lease_seconds is not None else WorkerSettings().fallback_lease_seconds
+        next_lease_expires_at: datetime | None = (now + timedelta(seconds=effective_fallback)) if worker_id is None else None
+        next_cancel_deadline_at: datetime | None = None
+    elif state == RunState.CANCEL_REQUESTED:
+        next_epoch = current_epoch
+        next_worker_id = run.worker_id
+        next_lease_token = run.lease_token
+        next_lease_expires_at = run.lease_expires_at
+        effective_grace = cancel_grace_seconds if cancel_grace_seconds is not None else WorkerSettings().cancel_grace_seconds
+        next_cancel_deadline_at = now + timedelta(seconds=effective_grace)
+    else:
+        next_epoch = current_epoch + 1 if bump_lease_epoch else current_epoch
+        next_worker_id = None
+        next_lease_token = None
+        next_lease_expires_at = None
+        next_cancel_deadline_at = None
+
+    values: dict[str, Any] = {
         "state": state,
         "execution_phase": resolved_phase,
         "active_interrupt_kind": resolved_interrupt_kind,
         "version": run.version + 1,
-        "lease_token": lease_token if state == RunState.RUNNING else run.lease_token if state == RunState.CANCEL_REQUESTED else None,
-        "lease_expires_at": (
-            now + timedelta(seconds=lease_seconds)
-            if state == RunState.RUNNING and lease_seconds
-            else run.lease_expires_at
-            if state == RunState.CANCEL_REQUESTED
-            else None
-        ),
+        "worker_id": next_worker_id,
+        "lease_epoch": next_epoch,
+        "lease_token": next_lease_token,
+        "lease_expires_at": next_lease_expires_at,
+        "cancel_deadline_at": next_cancel_deadline_at,
         "heartbeat_at": now if state == RunState.RUNNING else run.heartbeat_at,
         "checkpoint_id": checkpoint_id if checkpoint_id is not None else run.checkpoint_id,
         "failure_code": failure_code,
@@ -622,6 +715,8 @@ async def transition_run_state(
         "started_at": (run.started_at or now) if state == RunState.RUNNING else run.started_at,
         "finished_at": (run.finished_at or now) if state in TERMINAL_STATES else run.finished_at,
     }
+    if increment_recovery_attempt:
+        values["recovery_attempt"] = int(run.recovery_attempt or 0) + 1
     if not isinstance(queue_expires_at, EllipsisType):
         values["queue_expires_at"] = queue_expires_at
     if state in TERMINAL_STATES and run.task_list is not None:
@@ -630,7 +725,7 @@ async def transition_run_state(
             values["task_list"] = reconciled
     statement = update(AgentRun).where(AgentRun.id == run.id, AgentRun.version == run.version, AgentRun.state == run.state)
     if require_lease:
-        statement = statement.where(AgentRun.lease_token == lease_token, AgentRun.lease_expires_at > now)
+        statement = statement.where(AgentRun.lease_token == lease_token)
     if require_expired_lease:
         statement = statement.where(AgentRun.lease_expires_at <= now)
     if run.state == RunState.QUEUED and state == RunState.RUNNING:
@@ -689,7 +784,13 @@ async def cancel_queued_run(db: AsyncSession, run: AgentRun, *, now: datetime, f
     return await transition_run_state(db, run, RunState.CANCELLED, now=now, failure_code=failure_code)
 
 
-async def claim_run(db: AsyncSession, run_id: str, *, lease_seconds: int = 30) -> AgentRun:
+async def claim_run(
+    db: AsyncSession,
+    run_id: str,
+    *,
+    worker_id: str | None = None,
+    lease_seconds: int | None = None,
+) -> AgentRun:
     run = await db.get(AgentRun, run_id)
     if run is None:
         raise RunNotFoundError("运行不存在")
@@ -699,7 +800,15 @@ async def claim_run(db: AsyncSession, run_id: str, *, lease_seconds: int = 30) -
             raise RunConflictError("同一检查点线程已有运行中的任务")
     for guard in iter_run_claim_guards():
         await guard(db, run)
-    return await transition_run_state(db, run, RunState.RUNNING, now=shanghai_now(naive=True), lease_token=str(uuid4()), lease_seconds=lease_seconds)
+    now = await db_shanghai_now(db)
+    return await transition_run_state(
+        db,
+        run,
+        RunState.RUNNING,
+        now=now,
+        worker_id=worker_id,
+        lease_seconds=lease_seconds,
+    )
 
 
 async def count_drain_requeues(db: AsyncSession, run_id: str) -> int:
@@ -752,6 +861,48 @@ async def requeue_run_for_drain(
         event_details={"requeue_reason": DRAIN_REQUEUE_REASON},
     )
     queue_worker_wakeup(db, "drain_requeue")
+    return updated
+
+
+async def requeue_orphaned_run_for_failover(
+    db: AsyncSession,
+    run: AgentRun,
+    *,
+    checkpoint_id: str | None = None,
+    max_recovery_attempts: int | None = None,
+    now: datetime | None = None,
+) -> AgentRun | None:
+    """持有者 Worker 失联时原子递增 lease_epoch 与 recovery_attempt 并将运行回退 QUEUED，保留 active_thread_id 供健康节点无感续跑。"""
+    limit_attempts = WorkerSettings().max_recovery_attempts if max_recovery_attempts is None else int(max_recovery_attempts)
+    if int(run.recovery_attempt or 0) >= limit_attempts:
+        return None
+    ts = now or await db_shanghai_now(db)
+    next_epoch = int(run.lease_epoch or 0) + 1
+    next_attempt = int(run.recovery_attempt or 0) + 1
+    refreshed_queue_expires_at = (
+        ts + timedelta(seconds=max(300, int(run.max_queue_wait_seconds)))
+        if run.max_queue_wait_seconds
+        else None
+    )
+    updated = await transition_run_state(
+        db,
+        run,
+        RunState.QUEUED,
+        now=ts,
+        checkpoint_id=checkpoint_id,
+        failure_code=None,
+        bump_lease_epoch=True,
+        increment_recovery_attempt=True,
+        queue_expires_at=refreshed_queue_expires_at,
+        execution_phase=RunExecutionPhase.QUEUED,
+        event_details={
+            "requeue_reason": FAILOVER_REQUEUE_REASON,
+            "recovery_attempt": next_attempt,
+            "lease_epoch": next_epoch,
+        },
+    )
+    queue_worker_wakeup(db, "worker_failover_requeue")
+    queue_run_notification(db, updated.id)
     return updated
 
 
@@ -827,8 +978,13 @@ async def flush_post_commit_signals(
     if not signals:
         return
     if signals.notifications:
-        async with sessions() as db:
-            seqs = await get_event_seqs(db, list(signals.notifications))
+        if get_tenant_scope().mode == TenantScopeMode.UNSET:
+            with system_cross_tenant_scope("flush_post_commit_signals"):
+                async with sessions() as db:
+                    seqs = await get_event_seqs(db, list(signals.notifications))
+        else:
+            async with sessions() as db:
+                seqs = await get_event_seqs(db, list(signals.notifications))
         for rid, is_terminal in signals.notifications.items():
             await notify_run_event(rid, seqs.get(rid, 0), terminal=is_terminal, redis_enabled=redis_enabled)
     await _dispatch_control_signals(signals, redis_enabled=redis_enabled)
@@ -865,7 +1021,13 @@ async def expire_queued_runs(db: AsyncSession, *, limit: int = 100) -> int:
     return count
 
 
-async def heartbeat_run(db: AsyncSession, run_id: str, lease_token: str, *, lease_seconds: int = 30) -> AgentRun:
+async def heartbeat_run(
+    db: AsyncSession,
+    run_id: str,
+    lease_token: str,
+    *,
+    lease_seconds: int | None = None,
+) -> AgentRun:
     renewed = await heartbeat_runs_batch(db, {run_id: lease_token}, lease_seconds=lease_seconds)
     if run_id not in renewed:
         raise RunConflictError("执行器租约已失效")
@@ -880,15 +1042,16 @@ async def heartbeat_runs_batch(
     db: AsyncSession,
     leases: Mapping[str, str],
     *,
-    lease_seconds: int = 30,
+    lease_seconds: int | None = None,
 ) -> set[str]:
-    """单条 SQL 批量续租当前 Worker 持有的全部活跃 Run（不递增业务 version，避免与 /steer、/cancel 冲突）。"""
-    if lease_seconds <= 0:
+    """按单调 lease_token 写围栏轻量刷新运行心跳时间戳（不再以墙钟自裁，不递增业务 version）。"""
+    effective_seconds = WorkerSettings().fallback_lease_seconds if lease_seconds is None else lease_seconds
+    if effective_seconds <= 0:
         raise ValueError("租约时长必须大于零")
     if not leases:
         return set()
-    now = shanghai_now(naive=True)
-    new_expires = now + timedelta(seconds=lease_seconds)
+    now = await db_shanghai_now(db)
+    new_expires = now + timedelta(seconds=effective_seconds)
     lease_pairs = [and_(AgentRun.id == rid, AgentRun.lease_token == tok) for rid, tok in leases.items() if rid and tok]
     if not lease_pairs:
         return set()
@@ -896,10 +1059,12 @@ async def heartbeat_runs_batch(
         update(AgentRun)
         .where(
             AgentRun.state == RunState.RUNNING,
-            AgentRun.lease_expires_at > now,
             or_(*lease_pairs),
         )
-        .values(heartbeat_at=now, lease_expires_at=new_expires)
+        .values(
+            heartbeat_at=now,
+            lease_expires_at=case((AgentRun.worker_id.is_(None), new_expires), else_=None),
+        )
         .returning(AgentRun.id)
         .execution_options(synchronize_session=False)
     )
@@ -1019,20 +1184,31 @@ async def complete_expired_run(
     checkpoint_id: str,
     final_text: str,
     artifact_settings: ArtifactStorageSettings | None = None,
+    stale_seconds: int | None = None,
 ) -> AgentRun:
     if not checkpoint_id or not final_text.strip() or len(final_text) > 262144:
         raise ValueError("无效的补偿检查点或最终回答")
     run = await db.get(AgentRun, run_id)
     if run is None:
         raise RunNotFoundError("运行不存在")
-    completed_at = shanghai_now(naive=True)
+    completed_at = await db_shanghai_now(db)
+    if run.worker_id is not None:
+        effective_stale = WorkerSettings().stale_seconds if stale_seconds is None else int(stale_seconds)
+        hb = await db.get(RunWorkerHeartbeat, run.worker_id)
+        stale_cutoff = completed_at - timedelta(seconds=max(1, effective_stale))
+        if hb is not None and hb.stopped_at is None and hb.last_seen_at > stale_cutoff:
+            raise RunConflictError("持有执行权的 Worker 仍处于存活状态")
+        require_expired_lease = False
+    else:
+        require_expired_lease = True
     completed = await transition_run_state(
         db,
         run,
         RunState.COMPLETED,
         now=completed_at,
         checkpoint_id=checkpoint_id,
-        require_expired_lease=True,
+        require_expired_lease=require_expired_lease,
+        bump_lease_epoch=True,
         notify_listeners=False,
     )
     db.add(AgentRunMessage(run_id=run_id, owner_id=run.owner_id, role=MessageRole.ASSISTANT, content=final_text))
@@ -1255,7 +1431,13 @@ async def expire_interrupts(db: AsyncSession, *, limit: int = 100) -> int:
     return count
 
 
-async def resume_interrupted_run(db: AsyncSession, run_id: str, *, lease_seconds: int = 30) -> AgentRun:
+async def resume_interrupted_run(
+    db: AsyncSession,
+    run_id: str,
+    *,
+    worker_id: str | None = None,
+    lease_seconds: int | None = None,
+) -> AgentRun:
     run = await db.get(AgentRun, run_id)
     if run is None:
         raise RunNotFoundError("运行不存在")
@@ -1264,7 +1446,15 @@ async def resume_interrupted_run(db: AsyncSession, run_id: str, *, lease_seconds
         raise RunConflictError("中断尚未处置")
     for guard in iter_run_claim_guards():
         await guard(db, run)
-    resumed = await transition_run_state(db, run, RunState.RUNNING, now=shanghai_now(naive=True), lease_token=str(uuid4()), lease_seconds=lease_seconds)
+    now = await db_shanghai_now(db)
+    resumed = await transition_run_state(
+        db,
+        run,
+        RunState.RUNNING,
+        now=now,
+        worker_id=worker_id,
+        lease_seconds=lease_seconds,
+    )
     if interrupt.ag_ui_run_id:
         latest_seq = await get_event_seq(db, run_id)
         state_event = await db.scalar(select(AgentRunEvent).where(AgentRunEvent.run_id == run_id, AgentRunEvent.sequence == latest_seq))
@@ -1276,13 +1466,31 @@ async def resume_interrupted_run(db: AsyncSession, run_id: str, *, lease_seconds
     return resumed
 
 
-async def request_cancel_by_system(db: AsyncSession, run_id: str) -> AgentRun:
+async def request_cancel_by_system(
+    db: AsyncSession,
+    run_id: str,
+    *,
+    cancel_grace_seconds: int | None = None,
+) -> AgentRun:
     """系统级强制取消入口（用于撤权/退群/解散空间等后台级联取消，不受交互角色门禁限制）。"""
     run = await db.get(AgentRun, run_id)
     if run is None:
         raise RunNotFoundError("运行不存在")
     for _ in range(5):
-        if run.state in TERMINAL_STATES or run.state == RunState.CANCEL_REQUESTED:
+        if run.state in TERMINAL_STATES:
+            return run
+        if run.state == RunState.CANCEL_REQUESTED:
+            if run.cancel_deadline_at is None:
+                effective_grace = cancel_grace_seconds if cancel_grace_seconds is not None else WorkerSettings().cancel_grace_seconds
+                now = await db_shanghai_now(db)
+                await db.execute(
+                    update(AgentRun)
+                    .where(AgentRun.id == run.id, AgentRun.state == RunState.CANCEL_REQUESTED)
+                    .values(cancel_deadline_at=now + timedelta(seconds=effective_grace))
+                    .execution_options(synchronize_session=False)
+                )
+                await db.refresh(run)
+            queue_run_cancel_signal(db, run.id)
             return run
         if run.state == RunState.INTERRUPTED:
             await db.execute(
@@ -1292,9 +1500,15 @@ async def request_cancel_by_system(db: AsyncSession, run_id: str) -> AgentRun:
                 .execution_options(synchronize_session=False),
             )
         state = RunState.CANCEL_REQUESTED if run.state == RunState.RUNNING else RunState.CANCELLED
-        now = shanghai_now(naive=True)
+        now = await db_shanghai_now(db)
         try:
-            updated = await transition_run_state(db, run, state, now=now)
+            updated = await transition_run_state(
+                db,
+                run,
+                state,
+                now=now,
+                cancel_grace_seconds=cancel_grace_seconds,
+            )
             if updated.state == RunState.CANCEL_REQUESTED:
                 queue_run_cancel_signal(db, updated.id)
             return updated
@@ -1307,6 +1521,16 @@ async def request_cancel(db: AsyncSession, run_id: str, owner_id: int) -> AgentR
     run, decision = await get_accessible_run(db, run_id, owner_id)
     if not decision.can_cancel:
         raise PermissionError(decision.denial_reason or "当前用户无权取消该运行")
+    if run.parent_run_id is None and run.session_id is not None:
+        invoked = await invoke_session_supervision_cancel_hooks(
+            db,
+            run.session_id,
+            actor_id=owner_id,
+            trigger_run_id=run.id,
+        )
+        if invoked > 0:
+            await db.refresh(run)
+            return run
     return await request_cancel_by_system(db, run.id)
 
 
@@ -1314,24 +1538,73 @@ async def acknowledge_cancel(db: AsyncSession, run_id: str, lease_token: str) ->
     run = await db.get(AgentRun, run_id)
     if run is None:
         raise RunNotFoundError("运行不存在")
-    return await transition_run_state(db, run, RunState.CANCELLED, now=shanghai_now(naive=True), lease_token=lease_token, require_lease=True)
+    return await transition_run_state(db, run, RunState.CANCELLED, now=await db_shanghai_now(db), lease_token=lease_token, require_lease=True)
 
 
-async def recover_expired_runs(db: AsyncSession, *, limit: int = 100) -> int:
+async def recover_expired_runs(
+    db: AsyncSession,
+    *,
+    limit: int = 100,
+    stale_seconds: int | None = None,
+    max_recovery_attempts: int | None = None,
+) -> int:
+    """基于 Worker 失联核验与取消宽限超期处置孤儿运行：优先从闭合 RunStepSnapshot 断点续跑，超限才落终态。"""
     if not 1 <= limit <= 1000:
         raise ValueError("无效的回收数量")
-    now = shanghai_now(naive=True)
-    statement = (
-        select(AgentRun)
-        .where(AgentRun.state.in_((RunState.RUNNING, RunState.CANCEL_REQUESTED)), AgentRun.lease_expires_at <= now)
-        .order_by(AgentRun.lease_expires_at, AgentRun.id)
-        .limit(limit)
+    effective_stale = WorkerSettings().stale_seconds if stale_seconds is None else int(stale_seconds)
+    effective_max_attempts = WorkerSettings().max_recovery_attempts if max_recovery_attempts is None else int(max_recovery_attempts)
+    now = await db_shanghai_now(db)
+    statement = build_orphaned_run_candidates_query(
+        now=now,
+        stale_seconds=effective_stale,
+        limit=limit,
     )
     count = 0
     for run in (await db.scalars(statement)).all():
         try:
-            state = RunState.CANCELLED if run.state == RunState.CANCEL_REQUESTED else RunState.FAILED
-            await transition_run_state(db, run, state, now=now, failure_code="lease_expired")
+            if run.state == RunState.CANCEL_REQUESTED:
+                await transition_run_state(
+                    db,
+                    run,
+                    RunState.CANCELLED,
+                    now=now,
+                    failure_code="cancel_timeout",
+                    bump_lease_epoch=True,
+                )
+                queue_run_notification(db, run.id, terminal=True)
+                count += 1
+                continue
+            if int(run.recovery_attempt or 0) < effective_max_attempts:
+                latest_snap = await db.scalar(
+                    select(RunStepSnapshot)
+                    .where(
+                        RunStepSnapshot.run_id == run.id,
+                        RunStepSnapshot.is_deleted == 0,
+                        RunStepSnapshot.pending_interrupt_json.is_(None),
+                    )
+                    .order_by(RunStepSnapshot.step_index.desc(), RunStepSnapshot.create_time.desc(), RunStepSnapshot.id.desc())
+                    .limit(1)
+                )
+                if latest_snap is not None or int(run.tool_call_count or 0) == 0:
+                    requeued = await requeue_orphaned_run_for_failover(
+                        db,
+                        run,
+                        checkpoint_id=latest_snap.id if latest_snap is not None else None,
+                        max_recovery_attempts=effective_max_attempts,
+                        now=now,
+                    )
+                    if requeued is not None:
+                        count += 1
+                        continue
+            await transition_run_state(
+                db,
+                run,
+                RunState.FAILED,
+                now=now,
+                failure_code="lease_expired",
+                bump_lease_epoch=True,
+            )
+            queue_run_notification(db, run.id, terminal=True)
             count += 1
         except RunConflictError:
             continue
@@ -1407,13 +1680,11 @@ async def enqueue_run_steering(
 
 async def peek_run_steering(db: AsyncSession, run_id: str, lease_token: str) -> list[dict]:
     """只读查询当前持租约运行上的待注入引导消息（无待办时不触发写事务）。"""
-    now = shanghai_now(naive=True)
     raw = await db.scalar(
         select(AgentRun.pending_steering_messages).where(
             AgentRun.id == run_id,
             AgentRun.state == RunState.RUNNING,
             AgentRun.lease_token == lease_token,
-            AgentRun.lease_expires_at > now,
         )
     )
     if not raw:

@@ -24,6 +24,7 @@ class AgentRun(CustomBaseModel):
         Index("ix_yp_agent_run_created_id", "create_time", "id"),
         Index("ix_yp_agent_run_state_created_id", "state", "create_time", "id"),
         Index("ix_yp_agent_run_state_lease_expires", "state", "lease_expires_at"),
+        Index("ix_yp_agent_run_state_worker_id", "state", "worker_id"),
         Index("ix_yp_agent_run_state_queue_expires", "state", "queue_expires_at"),
         Index("ix_yp_agent_run_space_state_created", "space_id", "parent_run_id", "state", "create_time"),
         Index(
@@ -156,6 +157,31 @@ class AgentRun(CustomBaseModel):
         comment="当前活跃中断类型投影；非中断态为空",
     )
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=0, comment="并发更新版本号")
+    worker_id: Mapped[str | None] = mapped_column(
+        String(36),
+        nullable=True,
+        index=True,
+        comment="当前持有执行权的 Worker 实例 ID（关联 yp_run_worker_heartbeat.id）",
+    )
+    lease_epoch: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+        comment="单调递增的运行执行世代号（每次认领、恢复或故障转移接管原子 +1，作为统一 CAS 写围栏）",
+    )
+    recovery_attempt: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+        comment="因持有者 Worker 失联触发的断点续跑故障转移累计次数",
+    )
+    cancel_deadline_at: Mapped[datetime | None] = mapped_column(
+        ShanghaiDateTime(),
+        nullable=True,
+        comment="进入 cancel_requested 后的受控清理宽限截止时间",
+    )
     lease_token: Mapped[str | None] = mapped_column(String(36), nullable=True, comment="执行器租约令牌")
     lease_expires_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="执行器租约到期时间")
     heartbeat_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="执行器最近心跳时间")

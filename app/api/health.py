@@ -6,6 +6,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_config
 from app.db.session import get_db_session
 from app.schemas.runtime_limits import HealthLiveOut, HealthReadyOut
 from app.services.worker.monitor import worker_available
@@ -27,7 +28,7 @@ async def health_ready(db: AsyncSession = Depends(get_db_session)):
     try:
         await db.execute(text("SELECT 1"))
         db_ok = True
-        worker_ok = await worker_available(db)
+        worker_ok = await worker_available(db, stale_after_seconds=get_config().WORKER_STALE_SECONDS)
     except Exception:
         db_ok = False
         worker_ok = False

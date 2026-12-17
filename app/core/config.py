@@ -151,13 +151,32 @@ class BaseConfig(BaseSettings):
     WORKER_LOG_STDOUT: bool = Field(default=False, description="容器部署直接输出标准流，由容器日志驱动控制容量", examples=[True])
     WORKER_HEALTH_FILE: str = Field(default="", description="当前 worker 心跳标识文件，留空不写入，容器探针逐进程核对", examples=["/tmp/y-point-worker-id"])
     WORKER_RUN_CONCURRENCY: int = Field(default=10, ge=1, description="单个 Worker 同时执行的对话运行上限", examples=[4, 1])
-    WORKER_DRAIN_SECONDS: int = Field(default=60, ge=1, le=600, description="Worker 收到停机信号后等待存量任务自然排空的秒数", examples=[60])
-    WORKER_LEASE_SECONDS: int = Field(default=30, ge=10, le=300, description="单个运行租约有效期（秒）", examples=[30])
-    WORKER_LEASE_RENEW_SECONDS: float = Field(default=10.0, gt=0, description="Worker 集中批量续租周期（秒）", examples=[10.0])
-    WORKER_MAINTENANCE_LEASE_SECONDS: int = Field(default=30, ge=10, le=300, description="集群运维选主分布式租约 TTL（秒）", examples=[30])
+    WORKER_DRAIN_SECONDS: int = Field(default=75, ge=1, le=600, description="Worker 收到停机信号后等待存量任务自然排空的秒数", examples=[75])
+    WORKER_HEARTBEAT_SECONDS: float = Field(
+        default=5.0, gt=0.0, le=60.0, description="独立控制面心跳线程刷新 yp_run_worker_heartbeat 的固定节拍秒数", examples=[5.0]
+    )
+    WORKER_STALE_SECONDS: int = Field(default=45, ge=15, le=600, description="判定 Worker 实例失联的唯一阈值秒数", examples=[45])
+    WORKER_MAX_LOOP_LAG_SECONDS: float = Field(
+        default=180.0, ge=15.0, le=600.0, description="主事件循环自检探针判定彻底死锁并停止代发存活心跳的兜底阈值秒数", examples=[180.0]
+    )
+    WORKER_CONTROL_POOL_TIMEOUT_SECONDS: float = Field(default=5.0, gt=0.0, le=30.0, description="控制面独立微型数据库连接池获取连接超时秒数", examples=[5.0])
+    WORKER_CANCEL_GRACE_SECONDS: int = Field(default=30, ge=5, le=300, description="进入 cancel_requested 后的有界优雅清理宽限秒数", examples=[30])
+    WORKER_CANCEL_POLL_SECONDS: float = Field(default=10.0, gt=0.0, le=60.0, description="Redis 控制流丢包兜底的本地在跑任务只读状态轮询秒数", examples=[10.0])
+    WORKER_MAX_RECOVERY_ATTEMPTS: int = Field(
+        default=3, ge=0, le=10, description="单个 Run 因 Worker 失联允许从最新闭合步骤快照自动回退 QUEUED 续跑的最大次数", examples=[3]
+    )
+    WORKER_FALLBACK_LEASE_SECONDS: int = Field(default=300, ge=30, le=3600, description="仅在 worker_id 为空的直调模式下生效的兜底租约秒数", examples=[300])
+    WORKER_JOB_LEASE_SECONDS: int = Field(default=120, ge=15, le=1800, description="兄弟后台短作业统一认领租约秒数", examples=[120])
+    WORKER_LEASE_SECONDS: int = Field(default=30, ge=10, le=300, description="向后兼容保留的旧版运行租约参数（秒）", examples=[30])
+    WORKER_LEASE_RENEW_SECONDS: float = Field(default=10.0, gt=0, description="向后兼容保留的旧版续租周期参数（秒）", examples=[10.0])
+    WORKER_MAINTENANCE_LEASE_SECONDS: int = Field(default=45, ge=10, le=300, description="集群运维选主分布式租约 TTL（秒）", examples=[45])
     WORKER_SNAPSHOT_RETENTION_DAYS: int = Field(default=7, ge=0, le=3650, description="终态运行中间步骤快照与孤儿消息分块保留天数", examples=[7])
     WORKER_SNAPSHOT_ARCHIVE_TO_S3: bool = Field(default=False, description="清理中间步骤快照前是否将轨迹 gzip 归档至 S3", examples=[False])
     MAX_PARALLEL_SUBAGENTS: int = Field(default=4, ge=1, le=32, description="单轮多 Agent 委派允许并发执行的子运行上限", examples=[4, 8])
+    MAX_SUBAGENTS_PER_WAVE: int = Field(default=4, ge=1, le=16, description="delegate_to_agent 单次调用允许扇出的子任务硬上限", examples=[4])
+    MAX_MAP_ITEMS_PER_CALL: int = Field(default=8, ge=1, le=32, description="map_subagents 单次批处理条目硬上限", examples=[8])
+    MAX_SUBAGENTS_PER_TURN: int = Field(default=16, ge=1, le=64, description="单个顶层主 Run 跨波次累计允许派生的子代理总数上限", examples=[16])
+    MAX_SUBAGENTS_PER_SESSION_WINDOW: int = Field(default=32, ge=1, le=128, description="单次人类用户轮次窗口同会话累计子代理配额上限", examples=[32])
     STAGNATION_WINDOW_STEPS: int = Field(default=4, ge=2, le=50, description="语义停滞检测首次滑窗步数阈值", examples=[4])
     STAGNATION_STRIKE2_WINDOW_STEPS: int = Field(default=3, ge=2, le=50, description="语义停滞二次触发滑窗步数阈值", examples=[3])
     STAGNATION_ERROR_COLLISION_THRESHOLD: int = Field(default=3, ge=2, le=20, description="语义停滞同类错误连续碰撞次数阈值", examples=[3])
@@ -247,6 +266,27 @@ class BaseConfig(BaseSettings):
         ge=0,
         le=256,
         description="全局允许同时处于活跃态的会话沙箱上限，超限时优先回收最久空闲实例（0 表示不限制）",
+    )
+    CODE_SANDBOX_MAX_CONCURRENT_CREATES: int = Field(
+        default=2,
+        ge=1,
+        le=32,
+        description="单进程对 OpenSandbox 控制面并发 Sandbox.create 冷启动硬信号量上限",
+        examples=[2],
+    )
+    CODE_SANDBOX_ADMISSION_WAIT_SECONDS: float = Field(
+        default=30.0,
+        ge=0.0,
+        le=300.0,
+        description="全局容器达 max_active_containers 硬上限且无可驱逐空闲沙箱时的排队背压等待秒数",
+        examples=[30.0],
+    )
+    CODE_SANDBOX_PROVISIONING_STALE_SECONDS: int = Field(
+        default=120,
+        ge=30,
+        le=600,
+        description="PROVISIONING 预写租约判定超时孤儿并触发控制面对账强杀的阈值秒数",
+        examples=[120],
     )
     CODE_SANDBOX_MAX_INPUT_BYTES: int = Field(default=50 * 1024 * 1024, ge=1024 * 1024, le=200 * 1024 * 1024, description="单次挂载到 /input 的文件总字节上限")
 
@@ -346,6 +386,12 @@ class BaseConfig(BaseSettings):
                 raise ValueError(f"AGENT_DEFAULT_{name} 不能超过 {maximum}")
         if self.WORKER_LEASE_RENEW_SECONDS >= self.WORKER_LEASE_SECONDS / 2:
             raise ValueError("WORKER_LEASE_RENEW_SECONDS 必须小于 WORKER_LEASE_SECONDS 的一半")
+        if not (self.WORKER_CONTROL_POOL_TIMEOUT_SECONDS < self.WORKER_HEARTBEAT_SECONDS * 3 <= self.WORKER_STALE_SECONDS):
+            raise ValueError("必须满足 WORKER_CONTROL_POOL_TIMEOUT_SECONDS < WORKER_HEARTBEAT_SECONDS * 3 <= WORKER_STALE_SECONDS")
+        if self.WORKER_MAINTENANCE_LEASE_SECONDS <= 30:
+            raise ValueError("WORKER_MAINTENANCE_LEASE_SECONDS 必须严格大于 30 秒以避免双 Leader 重叠执行")
+        if not (self.MAX_SUBAGENTS_PER_WAVE <= self.MAX_SUBAGENTS_PER_TURN <= self.MAX_SUBAGENTS_PER_SESSION_WINDOW):
+            raise ValueError("必须满足 MAX_SUBAGENTS_PER_WAVE <= MAX_SUBAGENTS_PER_TURN <= MAX_SUBAGENTS_PER_SESSION_WINDOW")
         return self
 
     @property
@@ -459,6 +505,9 @@ class BaseConfig(BaseSettings):
             heavy_cpus=self.CODE_SANDBOX_HEAVY_CPUS,
             heavy_input_threshold_bytes=self.CODE_SANDBOX_HEAVY_INPUT_THRESHOLD_BYTES,
             max_active_containers=self.CODE_SANDBOX_MAX_ACTIVE_CONTAINERS,
+            max_concurrent_creates=self.CODE_SANDBOX_MAX_CONCURRENT_CREATES,
+            admission_wait_seconds=self.CODE_SANDBOX_ADMISSION_WAIT_SECONDS,
+            provisioning_stale_seconds=self.CODE_SANDBOX_PROVISIONING_STALE_SECONDS,
             max_input_bytes=self.CODE_SANDBOX_MAX_INPUT_BYTES,
             idle_ttl_seconds=self.SANDBOX_IDLE_TTL_SECONDS,
             warm_pool_max_idle=self.SANDBOX_WARM_POOL_MAX_IDLE,
@@ -513,6 +562,10 @@ class BaseConfig(BaseSettings):
             session_allow_all=self.MCP_SESSION_ALLOW_ALL,
             force_tool_approval=self.MCP_FORCE_APPROVAL,
             max_parallel_subagents=self.MAX_PARALLEL_SUBAGENTS,
+            max_subagents_per_wave=self.MAX_SUBAGENTS_PER_WAVE,
+            max_map_items_per_call=self.MAX_MAP_ITEMS_PER_CALL,
+            max_subagents_per_turn=self.MAX_SUBAGENTS_PER_TURN,
+            max_subagents_per_session_window=self.MAX_SUBAGENTS_PER_SESSION_WINDOW,
             stagnation_window_steps=self.STAGNATION_WINDOW_STEPS,
             stagnation_strike2_window_steps=self.STAGNATION_STRIKE2_WINDOW_STEPS,
             stagnation_error_collision_threshold=self.STAGNATION_ERROR_COLLISION_THRESHOLD,
@@ -523,6 +576,15 @@ class BaseConfig(BaseSettings):
         return WorkerSettings(
             run_concurrency=self.WORKER_RUN_CONCURRENCY,
             drain_seconds=self.WORKER_DRAIN_SECONDS,
+            heartbeat_seconds=self.WORKER_HEARTBEAT_SECONDS,
+            stale_seconds=self.WORKER_STALE_SECONDS,
+            max_loop_lag_seconds=self.WORKER_MAX_LOOP_LAG_SECONDS,
+            control_pool_timeout_seconds=self.WORKER_CONTROL_POOL_TIMEOUT_SECONDS,
+            cancel_grace_seconds=self.WORKER_CANCEL_GRACE_SECONDS,
+            cancel_poll_seconds=self.WORKER_CANCEL_POLL_SECONDS,
+            max_recovery_attempts=self.WORKER_MAX_RECOVERY_ATTEMPTS,
+            fallback_lease_seconds=self.WORKER_FALLBACK_LEASE_SECONDS,
+            job_lease_seconds=self.WORKER_JOB_LEASE_SECONDS,
             lease_seconds=self.WORKER_LEASE_SECONDS,
             lease_renew_seconds=self.WORKER_LEASE_RENEW_SECONDS,
             maintenance_lease_seconds=self.WORKER_MAINTENANCE_LEASE_SECONDS,

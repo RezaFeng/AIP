@@ -1,6 +1,8 @@
 """Worker 侧单次 Run 执行装配：模型/回退链解析与批量租约接入。"""
 
 import asyncio
+import inspect
+from typing import Any
 
 
 from pydantic_ai.models import Model
@@ -22,7 +24,7 @@ from app.services.providers.availability import check_model_eligibility
 from app.services.providers.gateway import RequestContext, build_chat_model, resolve_model_targets
 from app.services.runs.lifecycle import RunConflictError
 from app.services.tools.registry import ToolResolver
-from app.services.worker.lease import BatchLeaseManager, make_single_run_lease_watcher
+from app.services.worker.lease import BatchLeaseManager, make_single_run_cancel_watcher
 from app.services.worker.queue import ClaimedRun, claim_next_run
 
 
@@ -186,12 +188,11 @@ async def execute_claimed_run(
     resolve_model: ModelResolver = resolve_stored_model,
     resolve_tools: ToolResolver | None = None,
     timeout_seconds: float | None = None,
-    lease_seconds: int = 30,
-    poll_seconds: float = 5,
     settings: AppSettings | None = None,
     drain_event: asyncio.Event | None = None,
 ) -> AgentRun | None:
-    redis_enabled = settings.run.redis_enabled if settings is not None else False
+    active_settings = settings if settings is not None else AppSettings()
+    redis_enabled = active_settings.run.redis_enabled
     effective_model_resolver: ModelResolver = resolve_model
     if resolve_model is resolve_stored_model and redis_enabled:
 
@@ -212,6 +213,7 @@ async def execute_claimed_run(
             agent_id=run.agent_id,
             space_id=run.space_id,
             tenant_id=run.tenant_id,
+            lease_epoch=int(run.lease_epoch or 0),
             task=current_task,
         )
         registered = True
@@ -226,10 +228,9 @@ async def execute_claimed_run(
                 resume=claimed.resumed,
                 claimed_run=run,
                 timeout_seconds=timeout_seconds,
-                lease_seconds=lease_seconds,
-                poll_seconds=poll_seconds,
-                lease_watcher=None if registered else make_single_run_lease_watcher,
-                settings=settings,
+                cancel_poll_seconds=active_settings.worker.cancel_poll_seconds,
+                cancel_watcher=None if registered else make_single_run_cancel_watcher,
+                settings=active_settings,
                 drain_event=drain_event,
             )
     except RunConflictError:
@@ -246,20 +247,22 @@ async def dispatch_next_run(
     resolve_model: ModelResolver = resolve_stored_model,
     resolve_tools: ToolResolver | None = None,
     timeout_seconds: float | None = None,
-    lease_seconds: int = 30,
-    poll_seconds: float = 5,
+    worker_id: str | None = None,
     settings: AppSettings | None = None,
     drain_event: asyncio.Event | None = None,
 ) -> AgentRun | None:
-    max_parallel = settings.run.max_parallel_subagents if settings is not None else 4
-    redis_enabled = settings.run.redis_enabled if settings is not None else False
-    claimed = await claim_next_run(
-        sessions,
-        include_approved=resolve_tools is not None,
-        max_parallel_subagents=max_parallel,
-        lease_seconds=lease_seconds,
-        redis_enabled=redis_enabled,
-    )
+    active_settings = settings if settings is not None else AppSettings()
+    max_parallel = active_settings.run.max_parallel_subagents
+    redis_enabled = active_settings.run.redis_enabled
+    claim_kwargs: dict[str, Any] = {
+        "include_approved": resolve_tools is not None,
+        "max_parallel_subagents": max_parallel,
+        "lease_seconds": active_settings.worker.fallback_lease_seconds,
+        "redis_enabled": redis_enabled,
+    }
+    if worker_id is not None and "worker_id" in inspect.signature(claim_next_run).parameters:
+        claim_kwargs["worker_id"] = worker_id
+    claimed = await claim_next_run(sessions, **claim_kwargs)
     if claimed is None:
         return None
     return await execute_claimed_run(
@@ -269,8 +272,6 @@ async def dispatch_next_run(
         resolve_model=resolve_model,
         resolve_tools=resolve_tools,
         timeout_seconds=timeout_seconds,
-        lease_seconds=lease_seconds,
-        poll_seconds=poll_seconds,
-        settings=settings,
+        settings=active_settings,
         drain_event=drain_event,
     )

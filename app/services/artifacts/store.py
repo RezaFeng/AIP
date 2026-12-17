@@ -1118,8 +1118,6 @@ async def _stage_generated_artifact_core(
                 or run.owner_id != owner_id
                 or run.state != RunState.RUNNING
                 or run.lease_token != lease_token
-                or run.lease_expires_at is None
-                or run.lease_expires_at <= now
             ):
                 raise ArtifactValidationError("运行授权已失效")
             current_existing = (
@@ -1181,7 +1179,6 @@ async def _stage_generated_artifact_core(
                         AgentRun.state == RunState.RUNNING,
                         AgentRun.lease_token == lease_token,
                         AgentRun.version == run.version,
-                        AgentRun.lease_expires_at > shanghai_now(naive=True),
                     )
                     .values(version=run.version + 1)
                     .execution_options(synchronize_session=False)

@@ -15,7 +15,7 @@ from pydantic_ai.exceptions import (
     OutputTokenLimitExceeded,
     UsageLimitExceeded,
 )
-from pydantic_ai.messages import BinaryContent, ImageUrl, ModelRequest, ModelResponse, UserPromptPart
+from pydantic_ai.messages import BinaryContent, ImageUrl, ModelRequest, ModelResponse, ToolReturnPart, UserPromptPart
 from pydantic_ai.models import Model
 from pydantic_ai_harness import Planning
 from pydantic_ai_harness.detect_loops import LoopDetectedError
@@ -32,6 +32,7 @@ from app.core.enums.run import (
     RunState,
     RunTimeoutReason,
 )
+from app.core.enums.tool import RecoveryPolicy, ToolEffect
 from app.core.settings import AppSettings
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
@@ -55,6 +56,7 @@ from app.services.harness.context import (
     load_step_snapshot,
     persist_closed_interrupted_snapshot,
     save_step_snapshot,
+    strip_unclosed_trailing_tool_calls,
 )
 from app.services.harness.loop import (
     HarnessDeps,
@@ -134,7 +136,7 @@ ModelResolver = Callable[[AsyncSession, AgentRun], Awaitable[Model]]
 SummaryModelResolver = Callable[[AsyncSession, AgentRun], Awaitable[Model | None]]
 
 
-class LeaseWatcher(Protocol):
+class CancelWatcher(Protocol):
     async def __call__(
         self,
         sessions: async_sessionmaker[AsyncSession],
@@ -143,9 +145,14 @@ class LeaseWatcher(Protocol):
         task: asyncio.Task,
         *,
         poll_seconds: float,
-        lease_seconds: int,
         stop_event: asyncio.Event | None = None,
     ) -> None: ...
+
+
+_FAILOVER_WRITE_TOOL_NOTE = (
+    "[系统故障转移恢复回执] 前一执行节点在执行该工具期间异常失联，平台已从步骤检查点自动接管续跑。"
+    "由于该操作可能已产生部分副作用，请先使用只读工具（如 list_directory / read_file）核实当前状态后再决定后续操作。"
+)
 
 
 @dataclass(slots=True)
@@ -163,8 +170,7 @@ class RunExecutionContext:
     resume: bool
     resolve_tools: ToolResolver | None
     settings: AppSettings
-    lease_seconds: int = 30
-    poll_seconds: float = 5.0
+    cancel_poll_seconds: float | None = None
     timeout_seconds: float | None = None
     summary_model: Model | None = None
     context_messages: list[ModelRequest] = field(default_factory=list)
@@ -354,14 +360,15 @@ async def prepare_run_context(
     resume: bool = False,
     claimed_run: AgentRun | None = None,
     timeout_seconds: float | None = None,
-    lease_seconds: int = 30,
-    poll_seconds: float = 5,
+    cancel_poll_seconds: float | None = None,
     settings: AppSettings | None = None,
     drain_event: asyncio.Event | None = None,
 ) -> RunExecutionContext | AgentRun:
     active_settings = settings if settings is not None else AppSettings()
-    if timeout_seconds is not None and timeout_seconds <= 0 or lease_seconds <= 0 or not 0 < poll_seconds < lease_seconds / 2:
-        raise ValueError("无效的执行超时或租约参数")
+    if timeout_seconds is not None and timeout_seconds <= 0:
+        raise ValueError("无效的执行超时参数")
+    if cancel_poll_seconds is not None and cancel_poll_seconds <= 0:
+        raise ValueError("无效的取消监听轮询参数")
     if (model is None) == (resolve_model is None):
         raise ValueError("必须且只能指定一种模型来源")
     if resume and resolve_tools is None:
@@ -377,7 +384,11 @@ async def prepare_run_context(
                     if run is None or run.state != RunState.RUNNING or not claimed_run.lease_token or run.lease_token != claimed_run.lease_token:
                         raise RunConflictError("预认领的执行器租约已失效")
                 else:
-                    run = await (resume_interrupted_run if resume else claim_run)(db, run_id, lease_seconds=lease_seconds)
+                    run = await (resume_interrupted_run if resume else claim_run)(
+                        db,
+                        run_id,
+                        lease_seconds=active_settings.worker.fallback_lease_seconds,
+                    )
                 claimed = True
                 if not run.trace_id:
                     run.trace_id = new_trace_id()
@@ -568,8 +579,7 @@ async def prepare_run_context(
         resume=resume,
         resolve_tools=resolve_tools,
         settings=active_settings,
-        lease_seconds=lease_seconds,
-        poll_seconds=poll_seconds,
+        cancel_poll_seconds=cancel_poll_seconds,
         timeout_seconds=timeout_seconds,
         summary_model=summary_model,
         context_messages=context_messages,
@@ -675,6 +685,34 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
             if drain_snap is not None:
                 drain_state = await load_harness_state(db, drain_snap)
         if drain_snap is not None and drain_state is not None:
+            if drain_state.messages and isinstance(drain_state.messages[-1], ModelResponse) and drain_state.messages[-1].tool_calls:
+                last_resp = drain_state.messages[-1]
+                tool_specs = ctx.tool_specs
+                tool_aliases = ctx.resolved_toolset.aliases
+                has_unsafe_write = False
+                for tc in last_resp.tool_calls:
+                    resolved_name = tool_aliases.get(tc.tool_name, tc.tool_name)
+                    spec = tool_specs.get(resolved_name) or tool_specs.get(tc.tool_name)
+                    if spec is not None and (spec.effect == ToolEffect.WRITE or spec.recovery == RecoveryPolicy.MANUAL):
+                        has_unsafe_write = True
+                        break
+                if has_unsafe_write:
+                    drain_state.messages.append(
+                        ModelRequest(
+                            parts=[
+                                ToolReturnPart(
+                                    tool_name=tc.tool_name or "unknown",
+                                    content=_FAILOVER_WRITE_TOOL_NOTE,
+                                    tool_call_id=tc.tool_call_id,
+                                    outcome="failed",
+                                    metadata={"is_error": True, "failover_recovery": True},
+                                )
+                                for tc in last_resp.tool_calls
+                            ]
+                        )
+                    )
+                else:
+                    drain_state.messages = strip_unclosed_trailing_tool_calls(drain_state.messages)
             if isinstance(ctx.run.task_list, dict):
                 for cap in ctx.resolved_toolset.capabilities:
                     if isinstance(cap, Planning) and isinstance(cap.store, RunPlanStore):
@@ -782,18 +820,26 @@ async def handle_execution_exception(ctx: RunExecutionContext, exc: BaseExceptio
         "metadata": ctx.runtime_config.snapshot_metadata(),
     }
     if isinstance(exc, asyncio.CancelledError):
-        async with ctx.sessions() as db:
-            run = await db.get(AgentRun, ctx.run_id)
-            cancel_requested = run is not None and run.state == RunState.CANCEL_REQUESTED
+        async def _load_current_run() -> AgentRun | None:
+            async with ctx.sessions() as db:
+                return await db.get(AgentRun, ctx.run_id)
+
+        run = await asyncio.wait_for(asyncio.shield(_load_current_run()), timeout=5.0)
+        cancel_requested = run is not None and run.state == RunState.CANCEL_REQUESTED
         if cancel_requested:
-            return await finish_interrupted(
-                ctx.sessions,
-                ctx.run_id,
-                ctx.lease_token,
-                "runtime_error",
-                catalog_model=ctx.catalog_model,
-                redis_enabled=ctx.settings.run.redis_enabled,
-                **snapshot_kwargs,
+            return await asyncio.wait_for(
+                asyncio.shield(
+                    finish_interrupted(
+                        ctx.sessions,
+                        ctx.run_id,
+                        ctx.lease_token,
+                        "runtime_error",
+                        catalog_model=ctx.catalog_model,
+                        redis_enabled=ctx.settings.run.redis_enabled,
+                        **snapshot_kwargs,
+                    )
+                ),
+                timeout=15.0,
             )
         if run is not None and (run.state != RunState.RUNNING or run.lease_token != ctx.lease_token):
             return run
@@ -865,25 +911,25 @@ async def handle_execution_exception(ctx: RunExecutionContext, exc: BaseExceptio
     )
 
 
-async def _await_with_lease_watcher(
+async def _await_with_cancel_watcher(
     ctx: RunExecutionContext,
     coro: Coroutine[Any, Any, LoopOutcome],
     *,
-    lease_watcher: LeaseWatcher | None = None,
+    cancel_watcher: CancelWatcher | None = None,
 ) -> LoopOutcome:
     task = asyncio.create_task(coro)
     timeout = max(0.0, ctx.deadline - time.monotonic()) if ctx.deadline is not None else None
-    if lease_watcher is None:
+    if cancel_watcher is None:
         return await asyncio.wait_for(task, timeout=timeout)
     stop_watcher = asyncio.Event()
+    poll_s = ctx.cancel_poll_seconds if ctx.cancel_poll_seconds is not None else ctx.settings.worker.cancel_poll_seconds
     watcher = asyncio.create_task(
-        lease_watcher(
+        cancel_watcher(
             ctx.sessions,
             ctx.run_id,
             ctx.lease_token,
             task,
-            poll_seconds=ctx.poll_seconds,
-            lease_seconds=ctx.lease_seconds,
+            poll_seconds=poll_s,
             stop_event=stop_watcher,
         )
     )
@@ -909,7 +955,7 @@ async def run_loop(
     prepared: PreparedExecution,
     *,
     completion_guard: Callable[[], Awaitable[str | None]] | None = None,
-    lease_watcher: LeaseWatcher | None = None,
+    cancel_watcher: CancelWatcher | None = None,
 ) -> LoopOutcome | AgentRun:
     ctx.deadline = time.monotonic() + ctx.timeout_seconds if ctx.timeout_seconds is not None else None
 
@@ -948,7 +994,7 @@ async def run_loop(
         return not has_ephemeral_workspace_acquired(ctx.resolved_toolset.capabilities)
 
     remaining_timeout = max(1.0, ctx.deadline - time.monotonic()) if ctx.deadline is not None else None
-    outcome = await _await_with_lease_watcher(
+    outcome = await _await_with_cancel_watcher(
         ctx,
         run_harness_loop(
             deps=deps,
@@ -965,7 +1011,7 @@ async def run_loop(
             suppress_run_started=prepared.resumed_from_drain,
             initial_run_checkpoint_id=prepared.parent_checkpoint_id if prepared.resumed_from_drain else None,
         ),
-        lease_watcher=lease_watcher,
+        cancel_watcher=cancel_watcher,
     )
 
     if outcome.yielded_for_drain:
@@ -1012,6 +1058,7 @@ async def run_loop(
                 node_name="stagnation" if pending_kind == InterruptKind.STAGNATION_ALERT else "action",
                 step_index=outcome.step_index,
                 state=outcome.state,
+                lease_token=ctx.lease_token,
                 parent_checkpoint_id=outcome.checkpoint_id,
                 pending_interrupt=pending,
                 metadata=ctx.runtime_config.snapshot_metadata(),
@@ -1129,9 +1176,8 @@ async def execute_text_run(
     resume: bool = False,
     claimed_run: AgentRun | None = None,
     timeout_seconds: float | None = None,
-    lease_seconds: int = 30,
-    poll_seconds: float = 5,
-    lease_watcher: LeaseWatcher | None = None,
+    cancel_poll_seconds: float | None = None,
+    cancel_watcher: CancelWatcher | None = None,
     settings: AppSettings | None = None,
     drain_event: asyncio.Event | None = None,
 ) -> AgentRun:
@@ -1145,8 +1191,7 @@ async def execute_text_run(
         resume=resume,
         claimed_run=claimed_run,
         timeout_seconds=timeout_seconds,
-        lease_seconds=lease_seconds,
-        poll_seconds=poll_seconds,
+        cancel_poll_seconds=cancel_poll_seconds,
         settings=settings,
         drain_event=drain_event,
     )
@@ -1172,7 +1217,7 @@ async def execute_text_run(
             ctx,
             prepared,
             completion_guard=check_completion_guards if completion_guards else None,
-            lease_watcher=lease_watcher,
+            cancel_watcher=cancel_watcher,
         )
         if isinstance(outcome, AgentRun):
             return outcome

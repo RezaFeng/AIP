@@ -145,8 +145,10 @@ def call_failure_message(code: str | None) -> str:
 RUN_FAILURE_MESSAGES: dict[str, str] = {
     "runtime_error": "任务执行环境或工具初始化异常，请稍后重试",
     "agent_access_revoked": "目标智能体当前不可用或已失去在当前空间的执行权限",
-    "lease_expired": "运行被中断（执行进程未能按时续约），请重新发送",
+    "lease_expired": "运行被中断（执行进程失联且超过自动恢复上限），请重新发送",
     "lease_monitor_error": "执行租约监护异常，请稍后重试",
+    "cancel_timeout": "任务取消清理超时，已由系统安全终止",
+    "user_cancelled": "任务已由用户主动取消",
     "queue_timeout": "任务排队等待超时，请稍后重试",
     "interrupt_expired": "等待人工确认超时已过期，请重新发起请求",
     "interrupt_cancelled": "人工确认已取消，本轮运行已结束",

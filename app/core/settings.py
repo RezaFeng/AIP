@@ -45,6 +45,9 @@ class CodeSandboxSettings:
     heavy_cpus: float = 4.0
     heavy_input_threshold_bytes: int = 5 * 1024 * 1024
     max_active_containers: int = 8
+    max_concurrent_creates: int = 2
+    admission_wait_seconds: float = 30.0
+    provisioning_stale_seconds: int = 120
     max_input_bytes: int = 50 * 1024 * 1024
     idle_ttl_seconds: int = 1200
     warm_pool_max_idle: int = 1
@@ -102,6 +105,10 @@ class RunRuntimeSettings:
     session_allow_all: bool = True
     force_tool_approval: bool = False
     max_parallel_subagents: int = 4
+    max_subagents_per_wave: int = 4
+    max_map_items_per_call: int = 8
+    max_subagents_per_turn: int = 16
+    max_subagents_per_session_window: int = 32
     stagnation_window_steps: int = 4
     stagnation_strike2_window_steps: int = 3
     stagnation_error_collision_threshold: int = 3
@@ -116,10 +123,19 @@ class RunRuntimeSettings:
 class WorkerSettings:
 
     run_concurrency: int = 10
-    drain_seconds: int = 60
+    drain_seconds: int = 75
+    heartbeat_seconds: float = 5.0
+    stale_seconds: int = 45
+    max_loop_lag_seconds: float = 180.0
+    control_pool_timeout_seconds: float = 5.0
+    cancel_grace_seconds: int = 30
+    cancel_poll_seconds: float = 10.0
+    max_recovery_attempts: int = 3
+    fallback_lease_seconds: int = 300
+    job_lease_seconds: int = 120
     lease_seconds: int = 30
     lease_renew_seconds: float = 10.0
-    maintenance_lease_seconds: int = 30
+    maintenance_lease_seconds: int = 45
     snapshot_retention_days: int = 7
     snapshot_archive_to_s3: bool = False
 

@@ -4,16 +4,18 @@ import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
+import inspect
 from pathlib import Path
 import time
 from typing import Any
 from uuid import uuid4
 
 from loguru import logger
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.core.settings import AppSettings
 from app.core.tenant import unset_tenant_scope
+from app.db.session import create_control_plane_sessionmaker
 from app.models.run import AgentRun
 from app.services.runs.streaming.bus import WakeupChannel, WorkerWakeupSubscription
 from app.services.tools.registry import ToolResolver
@@ -21,7 +23,7 @@ from app.services.worker.executor import dispatch_next_run, execute_claimed_run
 from app.services.worker.lease import BatchLeaseManager
 from app.services.worker.maintenance import MaintenanceScheduler, MaintenanceTask
 from app.services.worker.monitor import (
-    WORKER_STALE_SECONDS,
+    WorkerHeartbeatThread,
     register_worker,
     stop_worker,
     touch_worker,
@@ -155,21 +157,23 @@ class WorkerRuntime:
         settings: AppSettings,
         resolve_tools: ToolResolver,
         idle_seconds: float = 2.0,
-        heartbeat_seconds: float = 5.0,
+        heartbeat_seconds: float | None = None,
         health_file: Path | None = None,
         run_queue: RunQueue | None = None,
         job_specs: Sequence[JobSpec] = (),
         maintenance_tasks: Sequence[MaintenanceTask] = (),
         on_shutdown: Sequence[Callable[[], Awaitable[None]]] = (),
         worker_id: str | None = None,
+        control_sessionmaker_factory: Callable[[], tuple[AsyncEngine, async_sessionmaker[AsyncSession]] | None] | None = None,
     ) -> None:
-        if idle_seconds <= 0 or not 0 < heartbeat_seconds < WORKER_STALE_SECONDS / 2:
+        resolved_heartbeat = settings.worker.heartbeat_seconds if heartbeat_seconds is None else float(heartbeat_seconds)
+        if idle_seconds <= 0 or not 0 < resolved_heartbeat < settings.worker.stale_seconds / 2:
             raise ValueError("空闲轮询间隔或执行器心跳间隔无效")
         self._sessions = sessions
         self._settings = settings
         self._resolve_tools = resolve_tools
         self._idle_seconds = idle_seconds
-        self._heartbeat_seconds = heartbeat_seconds
+        self._heartbeat_seconds = resolved_heartbeat
         self._health_file = health_file
         self._run_queue = run_queue or DatabaseRunQueue(
             sessions,
@@ -179,36 +183,33 @@ class WorkerRuntime:
         self._maintenance_tasks = tuple(maintenance_tasks)
         self._on_shutdown = tuple(on_shutdown)
         self.worker_id = worker_id or str(uuid4())
+        self._control_sessionmaker_factory = control_sessionmaker_factory or self._default_control_sessionmaker_factory
 
         self._drain_event = asyncio.Event()
         self._running_runs: dict[asyncio.Task[AgentRun | None], str] = {}
 
+    def _default_control_sessionmaker_factory(
+        self,
+    ) -> tuple[AsyncEngine, async_sessionmaker[AsyncSession]] | None:
+        bind = self._sessions.kw.get("bind")
+        database_url: str | None = None
+        if isinstance(bind, AsyncEngine):
+            database_url = bind.url.render_as_string(hide_password=False)
+        return create_control_plane_sessionmaker(
+            pool_timeout=self._settings.worker.control_pool_timeout_seconds,
+            database_url=database_url,
+        )
+
+    def _workload_state_snapshot(self) -> tuple[int, bool]:
+        return len(self._running_runs), self._drain_event.is_set()
+
     def request_drain(self) -> None:
-        """触发两阶段优雅停机（Phase 1：停止接新、保持续租等待存量完成）。"""
+        """触发两阶段优雅停机（Phase 1：停止接新、保持存活心跳等待存量完成）。"""
         self._drain_event.set()
 
     @property
     def active_run_count(self) -> int:
         return len(self._running_runs)
-
-    async def _heartbeat_loop(self, stop_event: asyncio.Event) -> None:
-        while not stop_event.is_set():
-            with suppress(TimeoutError):
-                await asyncio.wait_for(stop_event.wait(), timeout=self._heartbeat_seconds)
-            if stop_event.is_set():
-                return
-            try:
-                async with self._sessions.begin() as db:
-                    await touch_worker(
-                        db,
-                        self.worker_id,
-                        active_runs=self.active_run_count,
-                        draining=self._drain_event.is_set(),
-                    )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.error("执行器心跳写入失败：{}", type(exc).__name__)
 
     async def _dispatch_runs_loop(
         self,
@@ -217,21 +218,24 @@ class WorkerRuntime:
     ) -> None:
         with unset_tenant_scope():
             concurrency = self._settings.worker.run_concurrency
-            lease_seconds = self._settings.worker.lease_seconds
+            fallback_lease_seconds = self._settings.worker.fallback_lease_seconds
             redis_enabled = self._settings.run.redis_enabled
+            queue_accepts_worker_id = "worker_id" in inspect.signature(self._run_queue.claim_batch).parameters
             drain_wait_task = asyncio.create_task(self._drain_event.wait(), name="worker-drain-watch")
             try:
                 while not self._drain_event.is_set():
                     slots = concurrency - len(self._running_runs)
                     if slots > 0:
                         try:
-                            claimed_batch: list[ClaimedRun] = await self._run_queue.claim_batch(
-                                slots,
-                                include_approved=True,
-                                exclude_ids=self._running_runs.values(),
-                                lease_seconds=lease_seconds,
-                                redis_enabled=redis_enabled,
-                            )
+                            claim_kwargs: dict[str, Any] = {
+                                "include_approved": True,
+                                "exclude_ids": self._running_runs.values(),
+                                "lease_seconds": fallback_lease_seconds,
+                                "redis_enabled": redis_enabled,
+                            }
+                            if queue_accepts_worker_id:
+                                claim_kwargs["worker_id"] = self.worker_id
+                            claimed_batch: list[ClaimedRun] = await self._run_queue.claim_batch(slots, **claim_kwargs)
                             for claimed in claimed_batch:
                                 run_id = claimed.run.id
                                 task = asyncio.create_task(
@@ -240,7 +244,6 @@ class WorkerRuntime:
                                         claimed,
                                         lease_manager=lease_manager,
                                         resolve_tools=self._resolve_tools,
-                                        lease_seconds=lease_seconds,
                                         settings=self._settings,
                                         drain_event=self._drain_event,
                                     ),
@@ -330,9 +333,8 @@ class WorkerRuntime:
             await pool.force_stop()
 
     async def run(self) -> None:
-        """启动控制总线、批量租约管理器、多工作负载池与分频运维调度器。"""
-        heartbeat_stop = asyncio.Event()
-        heartbeat_task: asyncio.Task[None] | None = None
+        """启动独立控制面心跳线程、控制总线、轻量取消监督表、多工作负载池与分频运维调度器。"""
+        heartbeat_thread: WorkerHeartbeatThread | None = None
         scheduler: MaintenanceScheduler | None = None
         job_pools: list[BackgroundJobPool] = []
 
@@ -345,11 +347,19 @@ class WorkerRuntime:
         if self._health_file is not None:
             self._health_file.write_text(self.worker_id, encoding="utf-8")
 
-        heartbeat_task = asyncio.create_task(self._heartbeat_loop(heartbeat_stop), name="worker-heartbeat")
+        heartbeat_thread = WorkerHeartbeatThread(
+            worker_id=self.worker_id,
+            main_loop=asyncio.get_running_loop(),
+            control_sessionmaker_factory=self._control_sessionmaker_factory,
+            fallback_sessions=self._sessions,
+            heartbeat_seconds=self._heartbeat_seconds,
+            max_loop_lag_seconds=self._settings.worker.max_loop_lag_seconds,
+            get_workload_state=self._workload_state_snapshot,
+        )
+        heartbeat_thread.start()
         lease_manager = BatchLeaseManager(
             self._sessions,
-            lease_seconds=self._settings.worker.lease_seconds,
-            renew_seconds=self._settings.worker.lease_renew_seconds,
+            cancel_poll_seconds=self._settings.worker.cancel_poll_seconds,
             redis_enabled=self._settings.run.redis_enabled,
         )
 
@@ -395,11 +405,8 @@ class WorkerRuntime:
                     await hook()
             if self._health_file is not None:
                 self._health_file.unlink(missing_ok=True)
-            heartbeat_stop.set()
-            if heartbeat_task is not None:
-                heartbeat_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await heartbeat_task
+            if heartbeat_thread is not None:
+                await asyncio.to_thread(heartbeat_thread.stop, timeout=5.0)
             try:
                 async with self._sessions.begin() as db:
                     await stop_worker(db, self.worker_id)
@@ -421,8 +428,7 @@ async def run_worker_once(
     with unset_tenant_scope():
         lease_manager = BatchLeaseManager(
             sessions,
-            lease_seconds=settings.worker.lease_seconds,
-            renew_seconds=settings.worker.lease_renew_seconds,
+            cancel_poll_seconds=settings.worker.cancel_poll_seconds,
             redis_enabled=settings.run.redis_enabled,
         )
         try:
@@ -435,7 +441,7 @@ async def run_worker_once(
                     sessions,
                     lease_manager=lease_manager,
                     resolve_tools=resolve_tools,
-                    lease_seconds=settings.worker.lease_seconds,
+                    worker_id=worker_id,
                     settings=settings,
                 )
             finally:

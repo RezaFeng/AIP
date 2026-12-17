@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -28,6 +29,7 @@ from app.core.settings import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS
 from app.core.tenant import TenantScopeMode, get_tenant_scope
 from app.models.run import AgentRun, AgentRunMessage, RunStepSnapshot, ThreadMessageChunk
 from app.services.runs.hooks import read_committed_checkpoint, register_run_state_listener, write_committed_checkpoint
+from app.services.runs.lifecycle import RunConflictError
 from app.services.tools.registry import ToolSpec
 
 DEFAULT_COMPACTION_INPUT_BUDGET = 64_000
@@ -321,6 +323,52 @@ async def _resolve_snapshot_tenant_id(db: AsyncSession, *, run_id: str, tenant_i
     raise RuntimeError(f"无法解析步骤快照租户上下文：未提供 tenant_id、当前无租户作用域且运行 {run_id!r} 不存在")
 
 
+def _serialize_uncached_batch_sync(
+    uncached: list[tuple[int, ModelMessage]],
+) -> list[tuple[int, str, str]]:
+    """纯 CPU 同步消息归一化、Pydantic JSON 序列化与 SHA-256 计算（供 asyncio.to_thread 卸载出主事件循环）。"""
+    results: list[tuple[int, str, str]] = []
+    for idx, msg in uncached:
+        normalized_msg = (
+            replace(msg, instructions=None)
+            if isinstance(msg, ModelRequest) and msg.instructions is not None
+            else msg
+        )
+        raw_msg = serialize_single_message(normalized_msg)
+        sha = _chunk_sha256(raw_msg)
+        results.append((idx, raw_msg, sha))
+    return results
+
+
+async def prepare_serialized_messages(state: HarnessState) -> list[tuple[str, str]]:
+    """在事务外预先完成未命中缓存的消息序列化与哈希计算，避免在主事件循环与数据库事务内阻塞 CPU。"""
+    prev_cache = state._serialization_cache
+    total = len(state.messages)
+    serialized_slots: list[tuple[str, str] | None] = [None] * total
+    uncached: list[tuple[int, ModelMessage]] = []
+    next_cache: dict[int, tuple[ModelMessage, str, str]] = {}
+
+    for idx, msg in enumerate(state.messages):
+        msg_id = id(msg)
+        cached = prev_cache.get(msg_id)
+        if cached is not None and cached[0] is msg:
+            raw_msg, sha = cached[1], cached[2]
+            serialized_slots[idx] = (raw_msg, sha)
+            next_cache[msg_id] = (msg, raw_msg, sha)
+        else:
+            uncached.append((idx, msg))
+
+    if uncached:
+        computed = await asyncio.to_thread(_serialize_uncached_batch_sync, uncached)
+        for idx, raw_msg, sha in computed:
+            msg = state.messages[idx]
+            serialized_slots[idx] = (raw_msg, sha)
+            next_cache[id(msg)] = (msg, raw_msg, sha)
+
+    state._serialization_cache = next_cache
+    return [slot for slot in serialized_slots if slot is not None]
+
+
 async def save_step_snapshot(
     db: AsyncSession,
     *,
@@ -330,6 +378,8 @@ async def save_step_snapshot(
     node_name: str,
     step_index: int,
     state: HarnessState,
+    lease_token: str | None = None,
+    pre_serialized_items: list[tuple[str, str]] | None = None,
     parent_checkpoint_id: str | None = None,
     pending_interrupt: dict[str, Any] | None = None,
     metadata: dict[str, Any] | None = None,
@@ -337,25 +387,11 @@ async def save_step_snapshot(
     tenant_id: int | None = None,
 ) -> RunStepSnapshot:
     resolved_tenant_id = await _resolve_snapshot_tenant_id(db, run_id=run_id, tenant_id=tenant_id)
-    prev_cache = state._serialization_cache
-    next_cache: dict[int, tuple[ModelMessage, str, str]] = {}
-    serialized_items: list[tuple[str, str]] = []
-    for msg in state.messages:
-        msg_id = id(msg)
-        cached = prev_cache.get(msg_id)
-        if cached is not None and cached[0] is msg:
-            raw_msg, sha = cached[1], cached[2]
-        else:
-            normalized_msg = (
-                replace(msg, instructions=None)
-                if isinstance(msg, ModelRequest) and msg.instructions is not None
-                else msg
-            )
-            raw_msg = serialize_single_message(normalized_msg)
-            sha = _chunk_sha256(raw_msg)
-        next_cache[msg_id] = (msg, raw_msg, sha)
-        serialized_items.append((raw_msg, sha))
-    state._serialization_cache = next_cache
+    serialized_items = (
+        list(pre_serialized_items)
+        if pre_serialized_items is not None
+        else await prepare_serialized_messages(state)
+    )
 
     message_refs: list[int] = []
     if serialized_items:
@@ -487,6 +523,16 @@ async def save_step_snapshot(
     )
     db.add(snap)
     await db.flush()
+    if lease_token is not None:
+        fenced_run_id = await db.scalar(
+            select(AgentRun.id).where(
+                AgentRun.id == run_id,
+                AgentRun.lease_token == lease_token,
+                AgentRun.state.in_((RunState.RUNNING, RunState.CANCEL_REQUESTED)),
+            )
+        )
+        if fenced_run_id is None:
+            raise RunConflictError("运行执行世代围栏已失效，拒绝写入过期快照")
     return snap
 
 
@@ -510,6 +556,10 @@ def _is_user_request(message: ModelMessage) -> bool:
 
 def _has_tool_returns(message: ModelMessage) -> bool:
     return isinstance(message, ModelRequest) and any(isinstance(p, ToolReturnPart) for p in message.parts)
+
+
+def strip_unclosed_trailing_tool_calls(messages: list[ModelMessage]) -> list[ModelMessage]:
+    return _strip_unclosed_trailing_tool_calls(messages)
 
 
 def _strip_unclosed_trailing_tool_calls(messages: list[ModelMessage]) -> list[ModelMessage]:

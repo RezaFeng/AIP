@@ -21,7 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.common import MessageRole
 from app.core.enums.run import RunState
-from app.core.settings import ArtifactStorageSettings
+from app.core.settings import ArtifactStorageSettings, WorkerSettings
 from app.core.tenant import system_cross_tenant_scope, tenant_scope
 from app.models.auth import Admin
 from app.models.base import Base, shanghai_now
@@ -31,7 +31,9 @@ from app.services.runs.lifecycle import (
     TERMINAL_STATES,
     PostCommitSignals,
     RunConflictError,
+    build_orphaned_run_candidates_query,
     complete_expired_run,
+    db_shanghai_now,
     flush_post_commit_signals,
     pop_post_commit_signals,
     recover_expired_runs,
@@ -46,7 +48,7 @@ async def try_acquire_or_renew_lease(
     lease_key: str,
     holder_id: str,
     *,
-    ttl_seconds: int = 30,
+    ttl_seconds: int = WorkerSettings().maintenance_lease_seconds,
 ) -> bool:
     """全方言兼容的数据库 CAS 分布式租约获取/续期原语（支持 PostgreSQL/SQLite）。"""
     if not lease_key or not holder_id or ttl_seconds <= 0:
@@ -96,19 +98,28 @@ async def reconcile_and_recover_expired_runs(
     limit: int = 100,
     artifact_settings: ArtifactStorageSettings | None = None,
     redis_enabled: bool = False,
+    stale_seconds: int | None = None,
+    max_recovery_attempts: int | None = None,
 ) -> tuple[int, int]:
-    """有序执行“单库步骤快照终态补偿 -> 过期租约回收”流水线，消除多 Worker 竞态。"""
+    """有序执行“失联 Worker 校验 -> 步骤快照终态补偿 -> 断点续跑故障转移/终态回收”流水线，绝不误杀存活 Worker 任务。"""
     if not 1 <= limit <= 1000:
         raise ValueError("无效的检查点补偿数量")
+    effective_stale = WorkerSettings().stale_seconds if stale_seconds is None else int(stale_seconds)
+    effective_max_attempts = WorkerSettings().max_recovery_attempts if max_recovery_attempts is None else int(max_recovery_attempts)
     with system_cross_tenant_scope("worker_reconcile_expired_runs"):
         async with sessions() as db:
-            statement = (
-                select(AgentRun.id, AgentRun.owner_id, AgentRun.thread_id)
-                .where(AgentRun.state == RunState.RUNNING, AgentRun.lease_expires_at <= shanghai_now(naive=True))
-                .order_by(AgentRun.lease_expires_at, AgentRun.id)
-                .limit(limit)
-            )
-            candidates = (await db.execute(statement)).all()
+            now = await db_shanghai_now(db)
+            orphaned_runs = (
+                await db.scalars(
+                    build_orphaned_run_candidates_query(
+                        now=now,
+                        stale_seconds=effective_stale,
+                        limit=limit,
+                        states=(RunState.RUNNING,),
+                    )
+                )
+            ).all()
+            candidates = [(r.id, r.owner_id, r.thread_id) for r in orphaned_runs]
 
         completed = 0
         for run_id, owner_id, thread_id in candidates:
@@ -169,6 +180,7 @@ async def reconcile_and_recover_expired_runs(
                         checkpoint_id=snapshot.id,
                         final_text=final_text,
                         artifact_settings=artifact_settings,
+                        stale_seconds=effective_stale,
                     )
                     signals = pop_post_commit_signals(db)
                 completed += 1
@@ -179,7 +191,12 @@ async def reconcile_and_recover_expired_runs(
 
         signals = PostCommitSignals()
         async with sessions.begin() as db:
-            recovered = await recover_expired_runs(db, limit=limit)
+            recovered = await recover_expired_runs(
+                db,
+                limit=limit,
+                stale_seconds=effective_stale,
+                max_recovery_attempts=effective_max_attempts,
+            )
             signals = pop_post_commit_signals(db)
         if signals:
             await flush_post_commit_signals(sessions, signals, redis_enabled=redis_enabled)
@@ -237,6 +254,14 @@ def _put_run_archive_object_sync(
     )
 
 
+def _compress_archive_payload_sync(payload: dict[str, Any]) -> bytes:
+    return gzip.compress(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
+
+def _serialize_archive_messages_sync(msgs: Sequence[Any]) -> list[Any]:
+    return json.loads(serialize_messages(msgs)) if msgs else []
+
+
 async def _archive_prunable_snapshots_to_s3(
     artifact_settings: ArtifactStorageSettings | None,
     *,
@@ -255,7 +280,7 @@ async def _archive_prunable_snapshots_to_s3(
         "archived_at": shanghai_now().isoformat(),
         "snapshots": list(entries),
     }
-    compressed = gzip.compress(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+    compressed = await asyncio.to_thread(_compress_archive_payload_sync, payload)
     await asyncio.to_thread(_put_run_archive_object_sync, active, object_key=object_key, body=compressed)
     return object_key
 
@@ -380,13 +405,14 @@ async def prune_terminal_step_snapshots(
                     if archive_to_s3:
                         for snap in prunable:
                             msgs = await load_snapshot_messages(db, snap)
+                            serialized_msgs = await asyncio.to_thread(_serialize_archive_messages_sync, msgs)
                             archive_entries.append(
                                 {
                                     "id": snap.id,
                                     "step_index": int(snap.step_index),
                                     "node_name": snap.node_name,
                                     "parent_checkpoint_id": snap.parent_checkpoint_id,
-                                    "messages": json.loads(serialize_messages(msgs)) if msgs else [],
+                                    "messages": serialized_msgs,
                                     "state_json": snap.state_json,
                                     "metadata_json": snap.metadata_json,
                                 }
@@ -483,7 +509,7 @@ class MaintenanceScheduler:
         *,
         worker_id: str,
         tasks: Sequence[MaintenanceTask],
-        lease_ttl_seconds: int = 30,
+        lease_ttl_seconds: int = WorkerSettings().maintenance_lease_seconds,
         leader_lease_key: str = CLUSTER_LEADER_LEASE_KEY,
         leader_renew_seconds: float | None = None,
     ) -> None:

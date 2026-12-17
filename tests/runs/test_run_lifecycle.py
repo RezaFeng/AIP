@@ -209,7 +209,7 @@ async def test_run_cancel_and_expired_lease(tmp_path: Path) -> None:
         async with sessions.begin() as db:
             await db.execute(update(AgentRun).where(AgentRun.id == lost.id).values(lease_expires_at=shanghai_now(naive=True) - timedelta(seconds=1)))
         async with sessions.begin() as db:
-            assert await recover_expired_runs(db) == 1
+            assert await recover_expired_runs(db, max_recovery_attempts=0) == 1
             assert (await get_owned_run(db, lost.id, 1)).failure_code == "lease_expired"
             with pytest.raises(RunConflictError):
                 await complete_run(db, lost.id, lost_token)
@@ -220,7 +220,7 @@ async def test_run_cancel_and_expired_lease(tmp_path: Path) -> None:
             validated = validate_frames(frames)
             assert validated[-1]["type"] == "RUN_ERROR"
             assert validated[-1]["code"] == "lease_expired"
-            assert await recover_expired_runs(db) == 0
+            assert await recover_expired_runs(db, max_recovery_attempts=0) == 0
     finally:
         await engine.dispose()
 

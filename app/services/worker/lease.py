@@ -1,30 +1,18 @@
-"""Worker 级集中批量租约管理器、低频批量权限校验与亚秒级实时取消通道。"""
+"""轻量级本地运行监督注册表：亚秒级实时取消通道与只读取消/世代抢占兜底检测。"""
 
 import asyncio
 from contextlib import suppress
 from dataclasses import dataclass
-import time
 
 from loguru import logger
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.run import RunState
-from app.core.security import is_active_tenant_member
+from app.core.settings import WorkerSettings
 from app.core.tenant import system_cross_tenant_scope
-from app.models.auth import Admin
-from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun
-from app.services.agents.service import can_access_run_agent, can_execute_run_agent
-from app.services.runs.lifecycle import (
-    PostCommitSignals,
-    RunConflictError,
-    RunNotFoundError,
-    flush_post_commit_signals,
-    heartbeat_runs_batch,
-    pop_post_commit_signals,
-    request_cancel_by_system,
-)
+from app.services.runs.lifecycle import TERMINAL_STATES
 
 
 @dataclass(slots=True)
@@ -37,31 +25,29 @@ class TrackedRun:
     task: asyncio.Task
     space_id: str | None = None
     tenant_id: int = 1
+    lease_epoch: int = 0
+    cancel_signaled: bool = False
 
 
 class BatchLeaseManager:
-    """以单条 Worker 后台协程集中管理本进程所有在跑 Run 的租约续期、权限校验与实时取消。"""
+    """本进程活跃 Run 的轻量只读监督注册表：严禁墙钟自杀，仅在确认取消或世代被抢占时单次中断本地协程。"""
 
     def __init__(
         self,
         sessions: async_sessionmaker[AsyncSession],
         *,
-        lease_seconds: int = 30,
-        renew_seconds: float = 10.0,
-        access_check_seconds: float = 15.0,
+        cancel_poll_seconds: float | None = None,
         redis_enabled: bool = False,
     ) -> None:
-        if lease_seconds <= 0 or not 0 < renew_seconds < lease_seconds / 2:
-            raise ValueError("无效的批量租约时长或续租周期")
+        resolved_poll = WorkerSettings().cancel_poll_seconds if cancel_poll_seconds is None else float(cancel_poll_seconds)
+        if resolved_poll <= 0:
+            raise ValueError("无效的只读取消轮询周期")
         self._sessions = sessions
-        self._lease_seconds = lease_seconds
-        self._renew_seconds = renew_seconds
-        self._access_check_seconds = max(renew_seconds, access_check_seconds)
+        self._cancel_poll_seconds = resolved_poll
         self._redis_enabled = redis_enabled
         self._tracked: dict[str, TrackedRun] = {}
         self._stop_event = asyncio.Event()
         self._loop_task: asyncio.Task[None] | None = None
-        self._last_access_check = 0.0
 
     @property
     def active_count(self) -> int:
@@ -78,6 +64,7 @@ class BatchLeaseManager:
         task: asyncio.Task,
         space_id: str | None = None,
         tenant_id: int = 1,
+        lease_epoch: int = 0,
     ) -> None:
         self._tracked[run_id] = TrackedRun(
             run_id=run_id,
@@ -88,16 +75,19 @@ class BatchLeaseManager:
             task=task,
             space_id=space_id,
             tenant_id=tenant_id,
+            lease_epoch=lease_epoch,
+            cancel_signaled=False,
         )
 
     def unregister(self, run_id: str) -> None:
         self._tracked.pop(run_id, None)
 
     def cancel_run(self, run_id: str) -> bool:
-        """收到控制流取消信号时立即中断本地正在飞行的 Run 任务。"""
+        """收到控制流取消信号时单次中断本地正在飞行的 Run 任务（防二次 task.cancel 打断收尾）。"""
         entry = self._tracked.get(run_id)
-        if entry is None or entry.task.done():
+        if entry is None or entry.task.done() or entry.cancel_signaled:
             return False
+        entry.cancel_signaled = True
         entry.task.cancel()
         return True
 
@@ -117,161 +107,84 @@ class BatchLeaseManager:
     async def _run_loop(self) -> None:
         while not self._stop_event.is_set():
             with suppress(TimeoutError):
-                await asyncio.wait_for(self._stop_event.wait(), timeout=self._renew_seconds)
+                await asyncio.wait_for(self._stop_event.wait(), timeout=self._cancel_poll_seconds)
             if self._stop_event.is_set():
                 return
             await self.tick()
 
-    async def tick(self, *, force_access_check: bool = False) -> tuple[set[str], set[str]]:
-        """执行一轮批量续租及按需低频批量权限校验，返回 (已续租集合, 已触发取消集合)。"""
+    async def tick(self) -> tuple[set[str], set[str]]:
+        """纯只读无锁批量检测本进程在跑任务的取消状态与世代归属，返回 (仍合法集合, 已触发取消集合)。"""
         snapshot = [entry for entry in list(self._tracked.values()) if not entry.task.done()]
         if not snapshot:
             return set(), set()
 
-        leases = {entry.run_id: entry.lease_token for entry in snapshot}
-        try:
-            with system_cross_tenant_scope("worker_batch_lease"):
-                async with self._sessions.begin() as db:
-                    renewed = await heartbeat_runs_batch(db, leases, lease_seconds=self._lease_seconds)
-        except Exception as exc:
-            logger.error("批量续租失败 error_type={} active_runs={}", type(exc).__name__, len(snapshot))
-            return set(), set()
-
-        cancelled: set[str] = set()
-        for entry in snapshot:
-            if entry.run_id not in renewed:
-                if not entry.task.done():
-                    entry.task.cancel()
-                cancelled.add(entry.run_id)
-
-        now_mono = time.monotonic()
-        alive_entries = [entry for entry in snapshot if entry.run_id in renewed and not entry.task.done()]
-        if alive_entries and (force_access_check or now_mono - self._last_access_check >= self._access_check_seconds):
-            self._last_access_check = now_mono
-            revoked = await self._check_access_batch(alive_entries)
-            if revoked:
-                await self._cancel_revoked_runs(revoked)
-                for entry in revoked:
-                    if not entry.task.done():
-                        entry.task.cancel()
-                    cancelled.add(entry.run_id)
-        return renewed, cancelled
-
-    async def _check_access_batch(self, entries: list[TrackedRun]) -> list[TrackedRun]:
-        owner_ids = sorted({entry.owner_id for entry in entries})
-        model_ids = sorted({entry.model_id for entry in entries if entry.model_id is not None})
-        revoked: list[TrackedRun] = []
+        tracked_ids = [entry.run_id for entry in snapshot]
         try:
             with system_cross_tenant_scope("worker_batch_lease"):
                 async with self._sessions() as db:
-                    valid_owners = set(
-                        (
-                            await db.scalars(
-                                select(Admin.id).where(
-                                    Admin.id.in_(owner_ids),
-                                    Admin.status == 1,
-                                    Admin.is_deleted == 0,
-                                )
+                    rows = (
+                        await db.execute(
+                            select(AgentRun.id, AgentRun.state, AgentRun.lease_token).where(
+                                AgentRun.id.in_(tracked_ids)
                             )
-                        ).all()
-                    )
-                    valid_models: set[int] = set()
-                    if model_ids:
-                        valid_models = set(
-                            (
-                                await db.scalars(
-                                    select(ModelCatalog.id)
-                                    .join(ProviderConnection, ProviderConnection.id == ModelCatalog.provider_id)
-                                    .where(
-                                        ModelCatalog.id.in_(model_ids),
-                                        ModelCatalog.is_deleted == 0,
-                                        ModelCatalog.status == 1,
-                                        ProviderConnection.is_deleted == 0,
-                                        ProviderConnection.status == 1,
-                                    )
-                                )
-                            ).all()
                         )
-                    tenant_member_cache: dict[tuple[int, int], bool] = {}
-                    agent_cache: dict[tuple[int | None, int], bool] = {}
-                    space_run_ids = [entry.run_id for entry in entries if entry.space_id is not None]
-                    space_runs_by_id = (
-                        {item.id: item for item in (await db.scalars(select(AgentRun).where(AgentRun.id.in_(space_run_ids)))).all()}
-                        if space_run_ids
-                        else {}
-                    )
-
-                    for entry in entries:
-                        if entry.owner_id not in valid_owners:
-                            revoked.append(entry)
-                            continue
-                        tm_key = (entry.tenant_id, entry.owner_id)
-                        is_member = tenant_member_cache.get(tm_key)
-                        if is_member is None:
-                            is_member = await is_active_tenant_member(db, entry.tenant_id, entry.owner_id)
-                            tenant_member_cache[tm_key] = is_member
-                        if not is_member:
-                            revoked.append(entry)
-                            continue
-                        if entry.model_id is not None and entry.model_id not in valid_models:
-                            revoked.append(entry)
-                            continue
-                        if entry.space_id is not None:
-                            space_run = space_runs_by_id.get(entry.run_id)
-                            if space_run is None or not await can_execute_run_agent(db, space_run):
-                                revoked.append(entry)
-                            continue
-                        cache_key = (entry.agent_id, entry.owner_id)
-                        allowed_agent = agent_cache.get(cache_key)
-                        if allowed_agent is None:
-                            allowed_agent = await can_access_run_agent(db, entry.agent_id, entry.owner_id)
-                            agent_cache[cache_key] = allowed_agent
-                        if not allowed_agent:
-                            revoked.append(entry)
-                            continue
+                    ).all()
         except Exception as exc:
-            logger.warning("批量权限与模型状态核对失败 error_type={}", type(exc).__name__)
-        return revoked
+            logger.error("只读取消状态轮询失败 error_type={} active_runs={}", type(exc).__name__, len(snapshot))
+            return {entry.run_id for entry in snapshot}, set()
 
-    async def _cancel_revoked_runs(self, revoked: list[TrackedRun]) -> None:
-        signals = PostCommitSignals()
-        with system_cross_tenant_scope("worker_batch_lease"):
-            async with self._sessions.begin() as db:
-                for entry in revoked:
-                    with suppress(RunNotFoundError, RunConflictError):
-                        await request_cancel_by_system(db, entry.run_id)
-                signals = pop_post_commit_signals(db)
-            if signals:
-                await flush_post_commit_signals(
-                    self._sessions,
-                    signals,
-                    redis_enabled=self._redis_enabled,
-                )
+        by_id = {str(rid): (str(state), tok) for rid, state, tok in rows}
+        alive: set[str] = set()
+        cancelled: set[str] = set()
+        for entry in snapshot:
+            row = by_id.get(entry.run_id)
+            should_cancel = (
+                row is None
+                or row[0] in TERMINAL_STATES
+                or row[0] == RunState.CANCEL_REQUESTED
+                or row[1] != entry.lease_token
+            )
+            if should_cancel:
+                if not entry.cancel_signaled and not entry.task.done():
+                    entry.cancel_signaled = True
+                    entry.task.cancel()
+                cancelled.add(entry.run_id)
+            else:
+                alive.add(entry.run_id)
+        return alive, cancelled
 
 
-async def make_single_run_lease_watcher(
+async def make_single_run_cancel_watcher(
     sessions: async_sessionmaker[AsyncSession],
     run_id: str,
     lease_token: str,
     task: asyncio.Task,
     *,
-    poll_seconds: float,
-    lease_seconds: int,
+    poll_seconds: float | None = None,
     stop_event: asyncio.Event | None = None,
 ) -> None:
-    """基于 BatchLeaseManager 的单 Run 租约监护适配器（复用唯一续租与权限校验实现）。"""
+    """基于 BatchLeaseManager 的单 Run 只读取消与世代抢占监护器（绝不执行墙钟自杀）。"""
+    effective_poll = WorkerSettings().cancel_poll_seconds if poll_seconds is None else float(poll_seconds)
+    if effective_poll <= 0:
+        raise ValueError("无效的只读取消轮询周期")
     with system_cross_tenant_scope("worker_batch_lease"):
         async with sessions() as db:
             run = await db.get(AgentRun, run_id)
             if run is None or run.state != RunState.RUNNING or run.lease_token != lease_token:
-                task.cancel()
+                if not task.done():
+                    task.cancel()
                 return
-            owner_id, model_id, agent_id, space_id, tenant_id = run.owner_id, run.model_id, run.agent_id, run.space_id, run.tenant_id
+            owner_id, model_id, agent_id, space_id, tenant_id, lease_epoch = (
+                run.owner_id,
+                run.model_id,
+                run.agent_id,
+                run.space_id,
+                run.tenant_id,
+                int(run.lease_epoch or 0),
+            )
     manager = BatchLeaseManager(
         sessions,
-        lease_seconds=lease_seconds,
-        renew_seconds=poll_seconds,
-        access_check_seconds=poll_seconds,
+        cancel_poll_seconds=effective_poll,
     )
     manager.register(
         run_id=run_id,
@@ -281,16 +194,17 @@ async def make_single_run_lease_watcher(
         agent_id=agent_id,
         space_id=space_id,
         tenant_id=tenant_id,
+        lease_epoch=lease_epoch,
         task=task,
     )
     while not task.done() and (stop_event is None or not stop_event.is_set()):
         if stop_event is None:
-            await asyncio.sleep(poll_seconds)
+            await asyncio.sleep(effective_poll)
         else:
             with suppress(TimeoutError):
-                await asyncio.wait_for(stop_event.wait(), timeout=poll_seconds)
+                await asyncio.wait_for(stop_event.wait(), timeout=effective_poll)
         if task.done() or (stop_event is not None and stop_event.is_set()):
             return
-        _, cancelled = await manager.tick(force_access_check=True)
+        _, cancelled = await manager.tick()
         if run_id in cancelled:
             return
