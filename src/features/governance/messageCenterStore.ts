@@ -2,33 +2,43 @@ import { create } from 'zustand';
 
 export type MessageCenterTab = 'approvals' | 'tasks';
 
-interface MessageCenterState {
-  open: boolean;
-  /** 首次打开后置为 true，避免未打开时挂载弹窗内部查询。 */
-  mounted: boolean;
-  activeTab: MessageCenterTab;
-  selectedTicketId: string | null;
-  openCenter: (opts?: { tab?: MessageCenterTab; ticketId?: string | null }) => void;
-  closeCenter: () => void;
-  setOpen: (open: boolean) => void;
-  setActiveTab: (tab: MessageCenterTab) => void;
-  selectTicket: (ticketId: string | null) => void;
+export interface MessageCenterTarget {
+  tab: MessageCenterTab;
+  ticketId?: string | null;
 }
 
+export function buildMessageCenterPath(opts?: {
+  tab?: MessageCenterTab;
+  ticketId?: string | null;
+}): string {
+  const params = new URLSearchParams();
+  if (opts?.tab === 'tasks') {
+    params.set('tab', 'tasks');
+  } else if (opts?.tab === 'approvals') {
+    params.set('tab', 'approvals');
+  }
+  if (opts?.ticketId) {
+    params.set('ticket', opts.ticketId);
+  }
+  const qs = params.toString();
+  return qs ? `/messages?${qs}` : '/messages';
+}
+
+interface MessageCenterState {
+  pendingTarget: MessageCenterTarget | null;
+  openCenter: (opts?: { tab?: MessageCenterTab; ticketId?: string | null }) => void;
+  consumeTarget: () => void;
+}
+
+/** 跨模块跳转消息中心页面的轻量通道（如从发布抽屉直达指定审批单）。 */
 export const useMessageCenterStore = create<MessageCenterState>()((set) => ({
-  open: false,
-  mounted: false,
-  activeTab: 'approvals',
-  selectedTicketId: null,
+  pendingTarget: null,
   openCenter: (opts) =>
-    set((state) => ({
-      open: true,
-      mounted: true,
-      activeTab: opts?.tab ?? state.activeTab,
-      selectedTicketId: opts?.ticketId !== undefined ? opts.ticketId : state.selectedTicketId,
-    })),
-  closeCenter: () => set({ open: false }),
-  setOpen: (open) => set((state) => ({ open, mounted: state.mounted || open })),
-  setActiveTab: (activeTab) => set({ activeTab }),
-  selectTicket: (selectedTicketId) => set({ selectedTicketId }),
+    set({
+      pendingTarget: {
+        tab: opts?.tab ?? 'approvals',
+        ticketId: opts?.ticketId ?? null,
+      },
+    }),
+  consumeTarget: () => set({ pendingTarget: null }),
 }));

@@ -1,5 +1,5 @@
 import { useEffect, useRef, type CSSProperties } from 'react';
-import { Outlet, useLocation } from 'react-router';
+import { Outlet, useLocation, useNavigate } from 'react-router';
 import { BrandMark } from '@/components/BrandMark';
 import {
   Sidebar,
@@ -11,8 +11,10 @@ import {
 } from '@/components/ui/sidebar';
 import { useTenantContextSync } from '@/features/auth/useCurrentUser';
 import { MessageCenterButton } from '@/features/governance/MessageCenterButton';
-import { MessageCenterDialog } from '@/features/governance/MessageCenterDialog';
-import { useMessageCenterStore } from '@/features/governance/messageCenterStore';
+import {
+  buildMessageCenterPath,
+  useMessageCenterStore,
+} from '@/features/governance/messageCenterStore';
 import type { ShellSwitch } from './AccountMenu';
 import type { NavItem } from './navigation';
 import { SideNav } from './SideNav';
@@ -27,10 +29,18 @@ interface Props {
 /** 应用外壳：基于官方 Animate UI Base UI Sidebar 原语驱动桌面折叠与移动端抽屉导航。 */
 export function Shell(props: Props) {
   useTenantContextSync();
+  const navigate = useNavigate();
   const navCollapsed = useUiStore((s) => s.navCollapsed);
   const setNavCollapsed = useUiStore((s) => s.setNavCollapsed);
   const toggleNav = useUiStore((s) => s.toggleNav);
-  const messageCenterMounted = useMessageCenterStore((s) => s.mounted);
+  const pendingTarget = useMessageCenterStore((s) => s.pendingTarget);
+  const consumeTarget = useMessageCenterStore((s) => s.consumeTarget);
+
+  useEffect(() => {
+    if (!pendingTarget) return;
+    consumeTarget();
+    void navigate(buildMessageCenterPath(pendingTarget));
+  }, [pendingTarget, consumeTarget, navigate]);
 
   return (
     <SidebarProvider
@@ -46,7 +56,6 @@ export function Shell(props: Props) {
         <MobileHeader />
         <Outlet />
       </SidebarInset>
-      {messageCenterMounted && <MessageCenterDialog />}
     </SidebarProvider>
   );
 }

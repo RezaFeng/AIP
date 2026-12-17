@@ -72,7 +72,8 @@ export const CHAIN_STEP_STATUS_LABELS: Record<string, string> = {
   approved: '已通过',
   rejected: '已驳回',
   skipped: '已跳过',
-  escalated: '已上浮',
+  skipped_self: '已跳过',
+  escalated: '已转上级',
   cancelled: '已撤回',
 };
 

@@ -53,6 +53,12 @@ export const router = createBrowserRouter([
           Component: (await import('@/features/extensions/ExtensionsPage')).ExtensionsPage,
         }),
       },
+      {
+        path: 'messages',
+        lazy: async () => ({
+          Component: (await import('@/features/governance/MessageCenterPage')).MessageCenterPage,
+        }),
+      },
       { path: 'knowledge', element: <PendingPage title="知识空间" /> },
     ],
   },
