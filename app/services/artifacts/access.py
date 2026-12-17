@@ -13,6 +13,7 @@ from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisib
 from app.core.enums.governance import ResourceType
 from app.core.enums.run import RunState
 from app.core.settings import ArtifactStorageSettings
+from app.core.tenant import require_current_tenant_id
 from app.models.agent import AgentConfig
 from app.models.artifact import Artifact
 from app.models.base import shanghai_now
@@ -80,7 +81,8 @@ async def _can_read_run_agent(db: AsyncSession, agent_id: int | None, actor_id: 
         return False
     if agent.is_system_default:
         return True
-    ctx = await resolve_principal_context(db, tenant_id=agent.tenant_id, user_id=actor_id, space_id=space_id)
+    resolved_tid = agent.tenant_id if agent.tenant_id is not None else require_current_tenant_id()
+    ctx = await resolve_principal_context(db, tenant_id=resolved_tid, user_id=actor_id, space_id=space_id)
     return await has_resource_grant(db, ctx, ResourceType.AGENT, agent.id)
 
 

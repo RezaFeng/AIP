@@ -1231,13 +1231,14 @@ class SkillPublicationAdapter:
         if snapshot is not None and snapshot_sha256 is not None:
             if _canonical_snapshot_sha256(dict(snapshot)) != snapshot_sha256:
                 raise CustomException(status_code=409, error_code="SNAPSHOT_MISMATCH", detail="Skill 发布快照完整性校验失败")
-        skill.published_version = int(target_version)
+        published_ver = int(target_version)
+        skill.published_version = published_ver
         if skill.tenant_id is None:
             with system_cross_tenant_scope("commit_platform_skill_publication"):
                 await db.flush()
         else:
             await db.flush()
-        return int(skill.published_version)
+        return published_ver
 
     async def clear_publication(
         self,

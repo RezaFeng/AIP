@@ -1528,14 +1528,15 @@ class AgentPublicationAdapter:
         effective_snapshot = dict(snapshot) if snapshot is not None else await _build_agent_publish_snapshot(db, agent)
         if snapshot_sha256 is not None and _canonical_agent_snapshot_sha256(effective_snapshot) != snapshot_sha256:
             raise CustomException(status_code=409, error_code="SNAPSHOT_MISMATCH", detail="智能体发布快照完整性校验失败")
-        agent.published_version = int(target_version)
+        published_ver = int(target_version)
+        agent.published_version = published_ver
         agent.published_snapshot = effective_snapshot
         if agent.tenant_id is None:
             with system_cross_tenant_scope("commit_platform_agent_publication"):
                 await db.flush()
         else:
             await db.flush()
-        return int(agent.published_version)
+        return published_ver
 
     async def clear_publication(
         self,

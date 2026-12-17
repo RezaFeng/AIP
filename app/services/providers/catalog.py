@@ -2438,7 +2438,7 @@ class ModelPublicationAdapter:
                 await db.flush()
         else:
             await db.flush()
-        return int(model.published_version)
+        return effective_version
 
     async def clear_publication(
         self,

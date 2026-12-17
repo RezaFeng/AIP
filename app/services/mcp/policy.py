@@ -715,7 +715,8 @@ class McpPublicationAdapter:
         effective_snapshot = dict(snapshot) if snapshot is not None else _build_mcp_publish_snapshot(conn)
         if snapshot_sha256 is not None and _canonical_mcp_snapshot_sha256(effective_snapshot) != snapshot_sha256:
             raise CustomException(status_code=409, error_code="SNAPSHOT_MISMATCH", detail="MCP 发布快照完整性校验失败")
-        conn.published_version = int(target_version)
+        published_ver = int(target_version)
+        conn.published_version = published_ver
         conn.published_snapshot = effective_snapshot
         conn.published_encrypted_credentials = conn.encrypted_credentials
         if conn.tenant_id is None:
@@ -723,7 +724,7 @@ class McpPublicationAdapter:
                 await db.flush()
         else:
             await db.flush()
-        return int(conn.published_version)
+        return published_ver
 
     async def clear_publication(
         self,

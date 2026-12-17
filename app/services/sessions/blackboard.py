@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.enums.artifact import ArtifactOrigin
 from app.core.enums.governance import GrantAccessLevel, ResourceType
 from app.core.enums.run import InterruptState, RunExecutionPhase, RunState
+from app.core.tenant import require_current_tenant_id
 from app.models.agent import AgentConfig
 from app.models.base import shanghai_now
 from app.models.run import AgentRun, RunInterrupt
@@ -77,7 +78,8 @@ async def batch_accessible_run_agents(
         if agent.owner_id == actor_id:
             allowed_names[int(agent.id)] = str(agent.name)
         elif agent.is_deleted == 0:
-            need_grant_by_tenant.setdefault(int(agent.tenant_id), []).append(agent)
+            resolved_tid = int(agent.tenant_id) if agent.tenant_id is not None else require_current_tenant_id()
+            need_grant_by_tenant.setdefault(resolved_tid, []).append(agent)
 
     for tenant_id, group in need_grant_by_tenant.items():
         ctx = await resolve_principal_context(db, tenant_id=tenant_id, user_id=actor_id, space_id=space_id)
