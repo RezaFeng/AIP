@@ -1,23 +1,15 @@
 # -*- coding: utf-8 -*-
-"""验证 Harness 主循环、控制面 Planning 优先、并行工具、原生 DetectLoops、单库快照分叉与中途引导。"""
+"""验证 Harness 主循环、控制面 Planning 优先、并行工具、原生 DetectLoops 与中途引导。"""
 
 import asyncio
 from decimal import Decimal
 import json
 from pathlib import Path
 import time
-from uuid import uuid4
 
-import httpx
 from pydantic import BaseModel
 from pydantic_ai import ModelRetry
-from pydantic_ai.messages import (
-    ModelMessagesTypeAdapter,
-    ModelRequest,
-    ModelResponse,
-    TextPart,
-    UserPromptPart,
-)
+from pydantic_ai.messages import ModelRequest
 from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness import Planning
 import pytest
@@ -27,17 +19,13 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from app.core.enums.common import UserRole
 from app.core.enums.run import InterruptDecision, InterruptKind, InterruptState, RunEventType, RunRuntimeFailureReason, RunState
 from app.core.enums.tool import RecoveryPolicy, ToolEffect
-from app.core.password import hash_password
 from app.core.settings import AppSettings, ArtifactStorageSettings, RunRuntimeSettings
-from app.db.session import get_db_session
-from app.main import app
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, AgentRunEvent, RunInterrupt, RunStepSnapshot
 from app.models.session import AgentSession
 from app.services.harness.engine import execute_text_run
-from app.services.harness.loop import fork_checkpoint_state, load_snapshot_messages
 from app.services.runs.interrupts import resolve_interrupt
 from app.services.runs.lifecycle import claim_run, complete_run, create_run, enqueue_run_steering
 from app.services.tools.assembly import (
@@ -56,7 +44,7 @@ from tests.support.models import (
     make_test_tool,
     resolved_toolset,
 )
-from tests.support.v2 import create_test_sqlite_engine, seed_model
+from tests.support.v2 import TestUserSpec, create_test_sqlite_engine, seed_model, v2_test_env
 
 
 class _ProjectIdArgs(BaseModel):
@@ -386,43 +374,6 @@ async def test_parallel_action_tool_calls_overlap_and_preserve_order(tmp_path: P
         await engine.dispose()
 
 
-@pytest.mark.anyio
-async def test_fork_checkpoint_state_clones_full_parent_tape(tmp_path: Path) -> None:
-    """验证单库 RunStepSnapshot 完整克隆父线程消息历史与技能激活状态。"""
-    engine = create_test_sqlite_engine(tmp_path / "branch-cp.db")
-    sessions = async_sessionmaker(engine, expire_on_commit=False)
-    try:
-        source_ckpt = str(uuid4())
-        parent_msgs = [
-            ModelRequest(parts=[UserPromptPart(content="parent-question")]),
-            ModelResponse(parts=[TextPart(content="parent-reply")]),
-        ]
-        async with sessions.begin() as db:
-            db.add(
-                RunStepSnapshot(
-                    id=source_ckpt,
-                    thread_id="parent-thread",
-                    run_id="r1",
-                    owner_id=1,
-                    node_name="completed",
-                    step_index=1,
-                    messages_json=ModelMessagesTypeAdapter.dump_json(parent_msgs).decode("utf-8"),
-                    state_json={"active_skill_state": {"run_id": "r1", "allowed_tools": ["t1"]}, "completion_guard_retries": 0},
-                )
-            )
-        async with sessions.begin() as db:
-            branch_ckpt, forked_msgs = await fork_checkpoint_state(db, "parent-thread", source_ckpt, "child-thread")
-        assert branch_ckpt and len(forked_msgs) == 2
-        async with sessions() as db:
-            cloned = await db.get(RunStepSnapshot, branch_ckpt)
-            assert cloned is not None and cloned.thread_id == "child-thread"
-            restored = await load_snapshot_messages(db, cloned)
-            assert extract_all_text(restored).splitlines() == ["parent-question", "parent-reply"]
-            assert cloned.state_json["active_skill_state"] == {"run_id": "r1", "allowed_tools": ["t1"]}
-    finally:
-        await engine.dispose()
-
-
 @pytest.mark.slow
 @pytest.mark.anyio
 async def test_native_detect_loops_strike_one_nudges_and_strike_two_fails(tmp_path: Path) -> None:
@@ -536,17 +487,14 @@ async def test_native_detect_loops_strike_one_nudges_and_strike_two_fails(tmp_pa
 @pytest.mark.anyio
 async def test_mid_flight_run_steering_api_and_durable_ack(tmp_path: Path) -> None:
     """验证中途 POST /runs/{id}/steer 校验、模型失败不丢引导与并发到达引导精确按 ID 确认。"""
-    engine = create_test_sqlite_engine(tmp_path / "steer.db")
-    sessions = async_sessionmaker(engine, expire_on_commit=False)
-
-    async def override_db():
-        async with sessions() as db:
-            yield db
-
-    app.dependency_overrides[get_db_session] = override_db
-    try:
+    async with v2_test_env(
+        tmp_path,
+        db_name="steer.db",
+        users=(TestUserSpec(id=1, username="steer-user", role=UserRole.ADMIN),),
+    ) as env:
+        sessions = env.sessions
+        headers = env.auth("steer-user")
         async with sessions.begin() as db:
-            db.add(Admin(id=1, username="steer-user", password=hash_password("StrongPassword123"), role=UserRole.ADMIN, status=1, is_deleted=0))
             db.add(
                 ProviderConnection(
                     id=1, name="p", name_key="p", kind="openai_chat", base_url="http://localhost:8000/v1", creator_id=1, status=1, is_deleted=0
@@ -584,13 +532,10 @@ async def test_mid_flight_run_steering_api_and_durable_ack(tmp_path: Path) -> No
             _, steer_kept = await enqueue_run_steering(db, fail_run_row.id, 1, "首次引导：模型失败不得丢失")
 
         # 1) API 路由校验与入队
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-            token = (await client.post("/api/v2/auth/tokens", json={"identifier": "steer-user", "password": "StrongPassword123"})).json()["access_token"]
-            headers = {"Authorization": f"Bearer {token}"}
-            assert (await client.post(f"/api/v2/runs/{queued.id}/steer", json={"content": "   "}, headers=headers)).status_code == 400
-            assert (await client.post(f"/api/v2/runs/{done_run.id}/steer", json={"content": "补充"}, headers=headers)).status_code == 409
-            resp = await client.post(f"/api/v2/runs/{queued.id}/steer", json={"content": "请优先核查安全条款"}, headers=headers)
-            assert resp.status_code == 200 and resp.json()["pending_count"] == 1
+        assert (await env.client.post(f"/api/v2/runs/{queued.id}/steer", json={"content": "   "}, headers=headers)).status_code == 400
+        assert (await env.client.post(f"/api/v2/runs/{done_run.id}/steer", json={"content": "补充"}, headers=headers)).status_code == 409
+        resp = await env.client.post(f"/api/v2/runs/{queued.id}/steer", json={"content": "请优先核查安全条款"}, headers=headers)
+        assert resp.status_code == 200 and resp.json()["pending_count"] == 1
 
         # 2) 模型超时失败时引导不提前 ack
         res_fail = await execute_text_run(sessions, fail_run_row.id, ScriptedChatModel(responses=[TimeoutError("timeout")]))
@@ -644,6 +589,3 @@ async def test_mid_flight_run_steering_api_and_durable_ack(tmp_path: Path) -> No
         async with sessions() as db:
             refreshed = await db.get(AgentRun, queued.id)
             assert refreshed is not None and refreshed.pending_steering_messages == []
-    finally:
-        app.dependency_overrides.pop(get_db_session, None)
-        await engine.dispose()

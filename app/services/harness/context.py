@@ -276,6 +276,13 @@ class RuntimeRunConfig:
             raise ValueError("模型上下文窗口无法容纳输出上限和最低输入空间")
         return budget
 
+    def max_inline_attachment_tokens(self) -> int | None:
+        """单轮无工具回退时的附件内联 Token 上限；未知窗口返回 None。"""
+        base = self.input_budget()
+        if base is None:
+            return None
+        return max(MIN_CONTEXT_INPUT_TOKENS // 2, int(base * 0.50))
+
     def compaction_thresholds(self) -> tuple[int | None, int | None]:
         """返回原生 CompactionThreshold 与 TieredCompaction 的阈值；未知窗口返回 (None, None) 交由原生溢出自愈接管。"""
         base = self.input_budget()

@@ -26,7 +26,7 @@ from app.core.tenant import system_cross_tenant_scope, tenant_scope
 from app.models.auth import Admin
 from app.models.base import Base, shanghai_now
 from app.models.run import AgentRun, AgentRunMessage, DistributedLease, RunStepSnapshot, ThreadMessageChunk
-from app.services.harness.loop import load_latest_thread_snapshot, load_snapshot_messages, serialize_messages
+from app.services.harness.context import load_latest_thread_snapshot, load_snapshot_messages, serialize_messages
 from app.services.runs.lifecycle import (
     TERMINAL_STATES,
     PostCommitSignals,

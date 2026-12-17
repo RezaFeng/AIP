@@ -199,7 +199,6 @@ async def save_upload_payload(
     owner_id: int,
     *,
     max_bytes: int | None = None,
-    allow_csv: bool = True,
     settings: ArtifactStorageSettings | None = None,
 ) -> Artifact:
     active = settings if settings is not None else ArtifactStorageSettings()
@@ -216,7 +215,7 @@ async def save_upload_payload(
         staged_temp_path = staged.temp_path
         if staged.byte_size == 0:
             raise ArtifactValidationError("文件不能为空")
-        media_type = await asyncio.to_thread(validate_file, staged.temp_path, filename, allow_csv=allow_csv)
+        media_type = await asyncio.to_thread(validate_file, staged.temp_path, filename)
         if active.retention_days < 1:
             raise ArtifactValidationError("文件保留天数必须大于零")
         remote_attempted = True

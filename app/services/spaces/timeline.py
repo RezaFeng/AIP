@@ -1789,7 +1789,7 @@ async def filter_and_check_context_files(
                 image_count += 1
     if artifacts and agent_context_ids:
         try:
-            await check_context_files(
+            check_context_files(
                 list(artifacts),
                 agent_context_ids,
                 supports_vision=supports_vision,

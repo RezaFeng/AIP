@@ -282,7 +282,7 @@ async def create_session_run(
                     custom_code=10005,
                     detail=f"专职智能体「{run_agent.name}」有效模型不支持识图，无法直接处理图片附件",
                 )
-            await check_context_files(
+            check_context_files(
                 artifacts,
                 context_ids,
                 supports_vision=run_model_supports_vision,

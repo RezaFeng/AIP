@@ -257,8 +257,7 @@ def safe_input_filename(raw_name: str, used: set[str]) -> str:
         index += 1
 
 
-async def session_file_run_scope(db: AsyncSession, run: AgentRun):
-    del db
+def session_file_run_scope(run: AgentRun):
     if run.session_id is not None:
         return and_(AgentRun.session_id == run.session_id, AgentRun.is_deleted == 0)
     return and_(AgentRun.id == run.id, AgentRun.is_deleted == 0)
@@ -275,7 +274,7 @@ async def find_readable_session_file(
     scope=None,
     settings: ArtifactStorageSettings | None = None,
 ) -> Artifact | None:
-    active_scope = scope if scope is not None else await session_file_run_scope(db, run)
+    active_scope = scope if scope is not None else session_file_run_scope(run)
     now = shanghai_now(naive=True)
     limit = artifact_read_max_bytes(settings) if max_bytes is None else max_bytes
     scoped_ids = await load_scoped_artifact_ids(db, run)
@@ -349,6 +348,9 @@ async def find_readable_session_file(
     return upload_item
 
 
+_UNSET = object()
+
+
 async def _find_readable_session_files_batch(
     db: AsyncSession,
     run: AgentRun,
@@ -357,6 +359,7 @@ async def _find_readable_session_files_batch(
     *,
     max_bytes: int,
     scope,
+    scoped_ids: list[str] | None | object = _UNSET,
 ) -> dict[str, Artifact]:
     """零 N+1 批量解析会话可见文件，供 resolve_sandbox_input_artifacts 使用。"""
     unique_ids = list(dict.fromkeys(artifact_ids))
@@ -364,9 +367,9 @@ async def _find_readable_session_files_batch(
         return {}
     now = shanghai_now(naive=True)
     found: dict[str, Artifact] = {}
-    scoped_ids = await load_scoped_artifact_ids(db, run)
-    if scoped_ids is not None:
-        scoped_allowed = [aid for aid in unique_ids if aid in set(scoped_ids)]
+    resolved_scoped_ids = await load_scoped_artifact_ids(db, run) if scoped_ids is _UNSET else scoped_ids
+    if resolved_scoped_ids is not None:
+        scoped_allowed = [aid for aid in unique_ids if aid in set(resolved_scoped_ids)]
         if scoped_allowed:
             scoped_rows = (
                 await db.scalars(
@@ -452,10 +455,8 @@ async def resolve_sandbox_input_artifacts(
     *,
     max_input_bytes: int,
     extra_input_ids: Sequence[str] = (),
-    settings: ArtifactStorageSettings | None = None,
 ) -> list[tuple[str, Artifact]]:
     """零 N+1 批量解析并排序当前沙箱应挂载到 /input 的只读文件列表。"""
-    del settings
     requested_extra = normalize_extra_input_ids(extra_input_ids)
     now = shanghai_now(naive=True)
     ordered_artifacts: list[Artifact] = []
@@ -505,29 +506,38 @@ async def resolve_sandbox_input_artifacts(
                 seen_ids.add(item.id)
                 ordered_artifacts.append(item)
 
-        try:
-            scope = await session_file_run_scope(db, run)
-        except ValueError:
-            if requested_extra:
-                raise
-            scope = None
+        scope = session_file_run_scope(run)
+        scoped_ids = await load_scoped_artifact_ids(db, run)
 
         batch_lookup_ids = [aid for aid in requested_extra if aid not in seen_ids]
         readable_batch = (
-            await _find_readable_session_files_batch(db, run, run.owner_id, batch_lookup_ids, max_bytes=max_input_bytes, scope=scope)
-            if batch_lookup_ids and scope is not None
+            await _find_readable_session_files_batch(
+                db,
+                run,
+                run.owner_id,
+                batch_lookup_ids,
+                max_bytes=max_input_bytes,
+                scope=scope,
+                scoped_ids=scoped_ids,
+            )
+            if batch_lookup_ids
             else {}
         )
 
-        if requested_extra:
-            raw_by_id = {art.id: art for art in (await db.scalars(select(Artifact).where(Artifact.id.in_(requested_extra)))).all()}
-            for requested_id in requested_extra:
+        if batch_lookup_ids:
+            missing_ids = [rid for rid in batch_lookup_ids if rid not in readable_batch]
+            missing_by_id = (
+                {art.id: art for art in (await db.scalars(select(Artifact).where(Artifact.id.in_(missing_ids)))).all()}
+                if missing_ids
+                else {}
+            )
+            for requested_id in batch_lookup_ids:
                 if requested_id in seen_ids:
                     continue
-                raw_art = raw_by_id.get(requested_id)
-                if raw_art is not None and raw_art.run_id == run.id and raw_art.owner_id == run.owner_id and raw_art.source == ArtifactOrigin.GENERATED:
-                    raise ValueError(f"文件 {raw_art.filename} 是本轮工作区生成的产物，请直接在 /workspace 中读写，无需挂载到 /input")
                 found = readable_batch.get(requested_id)
+                candidate = found if found is not None else missing_by_id.get(requested_id)
+                if candidate is not None and candidate.run_id == run.id and candidate.owner_id == run.owner_id and candidate.source == ArtifactOrigin.GENERATED:
+                    raise ValueError(f"文件 {candidate.filename} 是本轮工作区生成的产物，请直接在 /workspace 中读写，无需挂载到 /input")
                 if found is None:
                     raise ValueError(f"文件 {requested_id} 不存在或无权挂载到本次代码沙箱，请核对当前会话可用文件 ID")
                 if found.state != ArtifactState.READY:
@@ -540,7 +550,6 @@ async def resolve_sandbox_input_artifacts(
             raise ValueError(f"挂载到 /input 的文件总大小超过 {max_input_bytes} 字节限制")
         running_bytes = mandatory_bytes
 
-        scoped_ids = await load_scoped_artifact_ids(db, run)
         if scoped_ids:
             scoped_candidates = [aid for aid in scoped_ids if aid not in seen_ids]
             if scoped_candidates:

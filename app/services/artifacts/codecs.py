@@ -66,7 +66,6 @@ CODEC_VERSION = 4
 VISION_CODEC_VERSION = 1
 
 MAX_FILES = 5
-MAX_GENERATED_FILE_BYTES = 100 * 1024 * 1024
 MAX_IMAGE_BYTES = 2 * 1024 * 1024
 MAX_UPLOAD_IMAGE_BYTES = 10 * 1024 * 1024
 MAX_VISION_IMAGE_DIMENSION = 2048
@@ -143,9 +142,6 @@ _FORMAT_SPECS: tuple[MediaFormatSpec, ...] = (
 MEDIA_FORMAT_REGISTRY: dict[str, MediaFormatSpec] = {spec.extension: spec for spec in _FORMAT_SPECS}
 MEDIA_TYPES: dict[str, str] = {spec.extension: spec.media_type for spec in _FORMAT_SPECS if spec.allow_upload}
 GENERATED_MEDIA_TYPES: dict[str, str] = {spec.extension: spec.media_type for spec in _FORMAT_SPECS if spec.allow_generated}
-GENERATED_TEXT_MEDIA_TYPES: dict[str, str] = {
-    spec.extension: spec.media_type for spec in _FORMAT_SPECS if spec.allow_generated and spec.validator_kind == "utf8_text"
-}
 UTF8_TEXT_MEDIA_TYPES: frozenset[str] = frozenset(
     spec.media_type for spec in _FORMAT_SPECS if spec.validator_kind == "utf8_text" and spec.media_type != "text/html"
 )
@@ -270,28 +266,42 @@ class ExtractedDocument:
 # ── 统一 Office ZIP 零解压结构校验（存储面）与宿主机解析单条目保护（消费面） ──
 
 
-def _validate_office_zip_structure(source: Path | bytes, *, required_entry: str | None = None) -> None:
-    """仅读取 ZIP 中央目录（零解压）：校验合法 ZIP、无重复路径、必需 OOXML 入口及安全卫生（无穿越/软链/宏/加密）。"""
+def _validate_office_zip_archive(archive: zipfile.ZipFile, *, required_entry: str | None = None) -> set[str]:
+    """仅读取已打开 ZIP 的中央目录（零解压）：校验无重复路径、必需 OOXML 入口及安全卫生，返回条目名集合。"""
+    infos = archive.infolist()
+    names = {info.filename for info in infos}
+    if len(names) != len(infos):
+        raise ArtifactValidationError("Office 文件结构无效")
+    if required_entry is not None and ("[Content_Types].xml" not in names or required_entry not in names):
+        raise ArtifactValidationError("Office 文件结构无效")
+    for info in infos:
+        parts = Path(info.filename).parts
+        if (
+            info.filename.startswith("/")
+            or ".." in parts
+            or "\\" in info.filename
+            or stat.S_ISLNK(info.external_attr >> 16)
+            or "vbaproject.bin" in info.filename.lower()
+            or info.flag_bits & 1
+        ):
+            raise ArtifactValidationError("Office 文件包含不允许的内容")
+    return names
+
+
+def _validate_office_zip_structure(
+    source: Path | bytes,
+    *,
+    required_entry: str | None = None,
+    guard_xml_entry: tuple[str, int, str] | None = None,
+) -> None:
+    """仅读取 ZIP 中央目录（零解压）：校验合法 ZIP 与 OOXML 结构卫生，并可选在同一次打开中保护单个宿主机 XML 条目。"""
     try:
         zip_input: Any = io.BytesIO(source) if isinstance(source, bytes) else source
         with zipfile.ZipFile(zip_input) as archive:
-            infos = archive.infolist()
-            names = {info.filename for info in infos}
-            if len(names) != len(infos):
-                raise ArtifactValidationError("Office 文件结构无效")
-            if required_entry is not None and ("[Content_Types].xml" not in names or required_entry not in names):
-                raise ArtifactValidationError("Office 文件结构无效")
-            for info in infos:
-                parts = Path(info.filename).parts
-                if (
-                    info.filename.startswith("/")
-                    or ".." in parts
-                    or "\\" in info.filename
-                    or stat.S_ISLNK(info.external_attr >> 16)
-                    or "vbaproject.bin" in info.filename.lower()
-                    or info.flag_bits & 1
-                ):
-                    raise ArtifactValidationError("Office 文件包含不允许的内容")
+            _validate_office_zip_archive(archive, required_entry=required_entry)
+            if guard_xml_entry is not None:
+                entry_name, max_bytes, label = guard_xml_entry
+                _guard_host_xml_entry(archive, entry_name, max_bytes=max_bytes, label=label)
     except ArtifactValidationError:
         raise
     except (zipfile.BadZipFile, RuntimeError, OSError, EOFError, zlib.error, NotImplementedError) as exc:
@@ -348,7 +358,7 @@ def _verify_png_chunks(path: Path) -> None:
             raise ArtifactValidationError("PNG 文件缺少结束块")
 
 
-def validate_file(path: Path, filename: str, *, generated: bool = False, allow_csv: bool = True) -> str:
+def validate_file(path: Path, filename: str, *, generated: bool = False) -> str:
     if not filename or len(filename) > 255 or filename in {".", ".."}:
         raise ArtifactValidationError("文件名无效")
     if Path(filename).name != filename or any(ord(char) < 32 for char in filename) or "\\" in filename:
@@ -357,7 +367,7 @@ def validate_file(path: Path, filename: str, *, generated: bool = False, allow_c
     spec = MEDIA_FORMAT_REGISTRY.get(suffix)
     if spec is None:
         raise ArtifactValidationError("不支持的文件格式")
-    allowed = spec.allow_generated if generated else (spec.allow_upload or (allow_csv and suffix == ".csv"))
+    allowed = spec.allow_generated if generated else spec.allow_upload
     if not allowed:
         raise ArtifactValidationError("不支持的文件格式")
 
@@ -599,10 +609,9 @@ def _collect_slide_units(root, builder: _SlideBuilder, page: int, title: str, *,
 def parse_pptx_slides(content: bytes) -> ParsedPptx:
     builder = _SlideBuilder()
     hidden = notes_count = unsupported = 0
-    _validate_office_zip_structure(content, required_entry="ppt/presentation.xml")
     try:
         with zipfile.ZipFile(io.BytesIO(content)) as archive:
-            namelist_set = set(archive.namelist())
+            namelist_set = _validate_office_zip_archive(archive, required_entry="ppt/presentation.xml")
             presentation = "ppt/presentation.xml"
             slides = _read_pptx_xml(archive, presentation).findall("./p:sldIdLst/p:sldId", PPTX_NS)
             if not slides:
@@ -638,7 +647,9 @@ def parse_pptx_slides(content: bytes) -> ParsedPptx:
                             raise ArtifactValidationError("PPTX 备注结构无效")
                         _collect_slide_units(notes_root, builder, page, title or "未命名幻灯片", notes=True)
                         notes_count += len(builder.blocks) - beginning
-    except (zipfile.BadZipFile, OSError, RuntimeError, EOFError):
+    except ArtifactValidationError:
+        raise
+    except (zipfile.BadZipFile, OSError, RuntimeError, EOFError, zlib.error, NotImplementedError):
         raise ArtifactValidationError("PPTX 文件损坏或无法解析") from None
     builder.metadata.update(
         {
@@ -680,9 +691,11 @@ class _HTMLText(HTMLParser):
 
 
 def _iter_docx_blocks(content: bytes) -> Iterator[Paragraph | Table]:
-    _validate_office_zip_structure(content, required_entry="word/document.xml")
-    with zipfile.ZipFile(io.BytesIO(content)) as archive:
-        _guard_host_xml_entry(archive, "word/document.xml", max_bytes=_HOST_DOM_XML_MAX_BYTES, label="DOCX 正文 XML")
+    _validate_office_zip_structure(
+        content,
+        required_entry="word/document.xml",
+        guard_xml_entry=("word/document.xml", _HOST_DOM_XML_MAX_BYTES, "DOCX 正文 XML"),
+    )
     document = Document(io.BytesIO(content))
     yield from document.iter_inner_content()
 
@@ -758,29 +771,6 @@ def _open_pdf_document(content: bytes) -> pymupdf.Document:
         doc.close()
         raise
     return doc
-
-
-def render_pdf_pages_to_png(
-    content: bytes,
-    *,
-    page_indices: Sequence[int] | None = None,
-    dpi: int = 150,
-    max_pages: int = 20,
-) -> list[tuple[int, bytes]]:
-    """将指定 PDF 页面（0-based 索引，默认前 max_pages 页）渲染为 PNG 字节，返回 (1-based 页码, png_bytes) 列表。"""
-    safe_dpi = max(72, min(int(dpi), 300))
-    safe_limit = max(1, int(max_pages))
-    with _open_pdf_document(content) as doc:
-        if page_indices is None:
-            targets = list(range(min(doc.page_count, safe_limit)))
-        else:
-            targets = [idx for idx in page_indices if 0 <= idx < doc.page_count][:safe_limit]
-        rendered: list[tuple[int, bytes]] = []
-        for idx in targets:
-            page = doc.load_page(idx)
-            pix = page.get_pixmap(dpi=safe_dpi, alpha=False)
-            rendered.append((idx + 1, pix.tobytes("png")))
-        return rendered
 
 
 def extract_document(
@@ -964,9 +954,11 @@ def extract_document(
         )
 
     if media_type == XLSX_MEDIA_TYPE:
-        _validate_office_zip_structure(content, required_entry="xl/workbook.xml")
-        with zipfile.ZipFile(io.BytesIO(content)) as archive:
-            _guard_host_xml_entry(archive, "xl/sharedStrings.xml", max_bytes=_HOST_DOM_XML_MAX_BYTES, label="XLSX 共享字符串表")
+        _validate_office_zip_structure(
+            content,
+            required_entry="xl/workbook.xml",
+            guard_xml_entry=("xl/sharedStrings.xml", _HOST_DOM_XML_MAX_BYTES, "XLSX 共享字符串表"),
+        )
         workbook = load_workbook(io.BytesIO(content), read_only=True, data_only=True, keep_links=False)
         try:
             total_sheets = len(workbook.worksheets)

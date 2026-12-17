@@ -104,7 +104,7 @@ def filter_vision_context_ids(
     }
 
 
-async def check_context_files(
+def check_context_files(
     artifacts: list[Artifact],
     context_ids: set[str],
     *,
@@ -135,16 +135,26 @@ def _truncate_text_to_token_budget(text: str, max_tokens: int) -> tuple[str, boo
         return "", False
     if max_tokens <= 0:
         return "", True
-    if estimate_tokens(text) <= max_tokens:
-        return text, False
-    lo, hi = 0, len(text)
-    while lo < hi:
-        mid = (lo + hi + 1) // 2
-        if estimate_tokens(text[:mid]) <= max_tokens:
-            lo = mid
+    cjk = 0
+    non_cjk = 0
+    for idx, ch in enumerate(text):
+        code = ord(ch)
+        if (
+            0x4E00 <= code <= 0x9FFF
+            or 0x3400 <= code <= 0x4DBF
+            or 0x3000 <= code <= 0x303F
+            or 0xFF00 <= code <= 0xFFEF
+        ):
+            next_cjk = cjk + 1
+            next_non_cjk = non_cjk
         else:
-            hi = mid - 1
-    return text[:lo], True
+            next_cjk = cjk
+            next_non_cjk = non_cjk + 1
+        if next_cjk + (next_non_cjk + 3) // 4 > max_tokens:
+            return text[:idx], True
+        cjk = next_cjk
+        non_cjk = next_non_cjk
+    return text, False
 
 
 def _format_non_inlined_manifest(
@@ -184,6 +194,19 @@ async def _build_attachment_chunks(
     remaining_tokens = max(0, max_inline_tokens) if max_inline_tokens is not None else None
     chunks: list[tuple[str, str]] = []
     for item in items:
+        sandbox_name = resolved_names.get(item.id) or safe_input_filename(item.filename, set())
+        if remaining_tokens == 0:
+            chunks.append(
+                (
+                    item.id,
+                    _format_non_inlined_manifest(
+                        item,
+                        sandbox_name=sandbox_name,
+                        notice="文档内容超出当前模型上下文安全预算，仅提供文件引用清单；完整内容请拆分文档或通过工作区工具读取 /input 对应文件。",
+                    ),
+                )
+            )
+            continue
         try:
             doc = await get_or_extract_document(
                 item.storage_key,
@@ -201,7 +224,6 @@ async def _build_attachment_chunks(
             raise AttachmentContextUnavailable(f"附件「{item.filename}」读取失败，请重新上传后重试") from None
         except Exception:  # noqa: BLE001 - 第三方解析器的损坏文件错误统一归类。
             raise AttachmentContextUnavailable(f"附件「{item.filename}」格式损坏或无法解析") from None
-        sandbox_name = resolved_names.get(item.id) or safe_input_filename(item.filename, set())
         sandbox_path = f"/input/{sandbox_name}"
         if is_no_text_layer_pdf(doc.metadata):
             payload: dict[str, Any] = {
@@ -246,18 +268,6 @@ async def _build_attachment_chunks(
     if chunks and sum(len(chunk.encode("utf-8")) for _, chunk in chunks) + len(chunks) - 1 > max_context:
         raise ArtifactTooLargeError(f"模型上下文附件提取文本超过 {max_context / (1024 * 1024):g} MiB 限制，请拆分文档或取消勾选「供模型读取」后重试")
     return chunks, max_context
-
-
-async def build_attachment_context(
-    items: list[Artifact],
-    *,
-    settings: ArtifactStorageSettings | None = None,
-) -> str | None:
-    """对已授权文件执行带完整性校验的派生缓存提取与总预算核对（零重复解析）。"""
-    if not items:
-        return None
-    chunks, _ = await _build_attachment_chunks(items, settings=settings)
-    return "\n".join(chunk for _, chunk in chunks)
 
 
 async def _load_run_referenced_artifacts(
@@ -329,7 +339,7 @@ async def load_model_attachment_context(
     if not references:
         return None
     inline_refs = [ref for ref in references if ref.included_in_context and ref.media_type in CONTEXT_MEDIA_TYPES]
-    if len(inline_refs) > 5:
+    if len(inline_refs) > MAX_FILES:
         raise AttachmentContextUnavailable("模型上下文附件超出限制")
     items = await _load_run_referenced_artifacts(
         db,

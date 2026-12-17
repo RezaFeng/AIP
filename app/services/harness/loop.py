@@ -77,13 +77,9 @@ from app.services.harness.context import (
     ModelExecutionTimeout,
     ModelProviderTimeout,
     RuntimeRunConfig as RuntimeRunConfig,
-    deserialize_messages as deserialize_messages,
     fork_checkpoint_state as fork_checkpoint_state,
-    load_harness_state as load_harness_state,
     load_latest_thread_snapshot as load_latest_thread_snapshot,
     load_snapshot_messages as load_snapshot_messages,
-    load_step_snapshot as load_step_snapshot,
-    resolve_snapshot_messages as resolve_snapshot_messages,
     sanitize_messages_for_model,
     save_step_snapshot as save_step_snapshot,
     serialize_messages as serialize_messages,
@@ -205,16 +201,25 @@ class _CollapseStaleAttachments(AbstractCapability[Any]):
         last_user_turn_idx: int | None = None
         for idx in range(len(messages) - 1, -1, -1):
             msg = messages[idx]
-            if isinstance(msg, ModelRequest) and any(isinstance(p, UserPromptPart) for p in msg.parts):
+            if not isinstance(msg, ModelRequest):
+                continue
+            meta = msg.metadata if isinstance(msg.metadata, Mapping) else {}
+            if meta.get("is_steering") or meta.get("is_inbox_event"):
+                continue
+            if any(isinstance(p, UserPromptPart) for p in msg.parts):
                 last_user_turn_idx = idx
                 break
         if last_user_turn_idx is None:
             return None
 
+        current_turn_start = last_user_turn_idx
+        while current_turn_start > 0 and isinstance(messages[current_turn_start - 1], ModelRequest):
+            current_turn_start -= 1
+
         start = 0 if latest is None else latest[0]
         rebuilt = list(messages)
         reclaimed_chars = 0
-        for idx in range(start, last_user_turn_idx):
+        for idx in range(start, current_turn_start):
             msg = rebuilt[idx]
             if not isinstance(msg, ModelRequest):
                 continue
@@ -605,10 +610,6 @@ class SemanticLivenessCapability(AbstractCapability["HarnessDeps"]):
 
 
 class ModelOutputLimitExceeded(Exception):
-    pass
-
-
-class StepLimitExceededError(Exception):
     pass
 
 
@@ -1164,26 +1165,16 @@ async def run_harness_loop(
         else [summarizer, sliding_fallback]
     )
     semantic_compactor = FallbackCompaction(fallback_chain=semantic_chain)
+    compaction_tiers: list[AbstractCapability[Any]] = [
+        _CollapseStaleAttachments(),
+        DeduplicateFileReads(file_key=_workspace_file_key),
+        ClearToolResults(keep_turns=0, min_clear_tokens=2_000),
+        semantic_compactor,
+    ]
     tiered_compaction = (
-        _AdaptiveTieredCompaction(
-            tiers=[
-                _CollapseStaleAttachments(),
-                DeduplicateFileReads(file_key=_workspace_file_key),
-                ClearToolResults(keep_turns=0, min_clear_tokens=2_000),
-                semantic_compactor,
-            ],
-            target_tokens=target_tokens,
-        )
+        _AdaptiveTieredCompaction(tiers=compaction_tiers, target_tokens=target_tokens)
         if target_tokens is not None
-        else _AdaptiveTieredCompaction(
-            tiers=[
-                _CollapseStaleAttachments(),
-                DeduplicateFileReads(file_key=_workspace_file_key),
-                ClearToolResults(keep_turns=0, min_clear_tokens=2_000),
-                semantic_compactor,
-            ],
-            target_fraction=0.55,
-        )
+        else _AdaptiveTieredCompaction(tiers=compaction_tiers, target_fraction=0.55)
     )
     threshold_cap = (
         CompactionThreshold(tokens=trigger_tokens)

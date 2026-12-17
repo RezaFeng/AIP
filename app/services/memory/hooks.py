@@ -57,7 +57,6 @@ from app.services.runs.hooks import (
     register_run_source_extraction_listener,
     register_run_state_listener,
     register_wire_request_enricher,
-    unregister_run_completion_hook,
     unregister_run_source_extraction_listener,
     unregister_run_state_listener,
     unregister_wire_request_enricher,
@@ -643,17 +642,24 @@ class MemoryWireRequestEnricher:
             self._pins.popitem(last=False)
         if not result.items:
             return out
+        rendered_cache: dict[int, str] = {}
+
+        def _render_memory_item(m: Any) -> str:
+            key = id(m)
+            line = rendered_cache.get(key)
+            if line is None:
+                line = f"- (memory_id={m.item_id}, r{m.revision}, {m.scope_kind}) {format_memory_line(m.kind, m.subject, m.content, m.applies_when)}"
+                rendered_cache[key] = line
+            return line
+
         packed_items, overflow = pack_items_within_budget(
             result.items,
             allocation.memory_tokens,
-            render_fn=lambda m: f"- (memory_id={m.item_id}, r{m.revision}, {m.scope_kind}) {format_memory_line(m.kind, m.subject, m.content, m.applies_when)}",
+            render_fn=_render_memory_item,
         )
         if not packed_items:
             return out
-        rendered_lines = [
-            f"- (memory_id={m.item_id}, r{m.revision}, {m.scope_kind}) {format_memory_line(m.kind, m.subject, m.content, m.applies_when)}"
-            for m in packed_items
-        ]
+        rendered_lines = [_render_memory_item(m) for m in packed_items]
         if overflow > 0:
             rendered_lines.append(f"… 另有 {overflow} 条已召回记忆受预算限制未展开")
         items_sig = "|".join(f"{m.item_id}:{m.revision}" for m in packed_items)
@@ -690,8 +696,6 @@ def register_memory_plugins(deps: MemoryDeps) -> None:
     """幂等装配记忆域全部运行态钩子、强类型来源解析器与跨域监听器；关闭时对称注销。"""
     configure_memory_runtime(deps)
     register_memory_index_backend(deps.index.name, deps.index)
-    # 彻底移除运行完成钩子，避免与运行期来源提炼监听重复入队
-    unregister_run_completion_hook(MEMORY_PLUGIN_NAME)
     if not deps.settings.enabled:
         unregister_tool_source(MEMORY_PLUGIN_NAME)
         unregister_run_state_listener(MEMORY_PLUGIN_NAME)

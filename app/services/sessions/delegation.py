@@ -1667,7 +1667,7 @@ async def create_user_subagent_run(
         loaded_arts = await uploaded_artifacts(db, owner_id, body.artifact_ids) if body.artifact_ids else []
         if loaded_arts:
             has_vis = ModelCapability.VISION in effective_capabilities(target_model)
-            await check_context_files(loaded_arts, context_ids, supports_vision=has_vis, settings=artifact_settings)
+            check_context_files(loaded_arts, context_ids, supports_vision=has_vis, settings=artifact_settings)
     except ArtifactError as exc:
         status, code = next(((s, c) for cls, s, c in _ARTIFACT_HTTP_ERRORS if isinstance(exc, cls)), (400, 10006))
         raise CustomException(status_code=status, custom_code=code, detail=str(exc)) from None

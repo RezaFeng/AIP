@@ -37,7 +37,7 @@ from app.services.agents.service import (
 )
 from app.services.artifacts.store import list_ready_deliverables_by_runs
 from app.services.auth.identity import audit
-from app.services.harness.loop import fork_checkpoint_state
+from app.services.harness.context import fork_checkpoint_state
 from app.services.projects.service import (
     ProjectSummary,
     get_owned_project_summary,

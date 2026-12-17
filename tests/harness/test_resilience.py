@@ -8,25 +8,32 @@ import json
 from pathlib import Path
 
 from pydantic import BaseModel
-from pydantic_ai.messages import ModelResponse
-from pydantic_ai.models.function import DeltaToolCall
+from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, ToolCallPart, UserPromptPart
+from pydantic_ai.models.function import DeltaThinkingPart, DeltaToolCall
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.enums.artifact import ArtifactOrigin
-from app.core.enums.common import UserRole
+from app.core.enums.common import MessageRole, UserRole
 from app.core.enums.run import RunState
 from app.core.enums.tool import BuiltinCapability, RecoveryPolicy, ToolEffect
 from app.core.settings import AppSettings, ArtifactStorageSettings, CodeSandboxSettings
 from app.models.agent import AgentConfig
 from app.models.artifact import Artifact
 from app.models.auth import Admin
-from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage
+from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage, RunStepSnapshot
 from app.models.session import AgentSession
 from app.services.artifacts.blob import write_bytes_blob
+from app.services.harness.context import (
+    CANCELLED_CONTEXT_NOTE,
+    HarnessState,
+    close_interrupted_messages,
+    load_snapshot_messages,
+    persist_closed_interrupted_snapshot,
+)
 from app.services.harness.engine import execute_text_run
-from app.services.runs.lifecycle import create_run, request_cancel
+from app.services.runs.lifecycle import create_run, get_owned_messages, request_cancel
 from app.services.runs.streaming.ag_ui import register_ag_ui_delivery_hook
 from app.services.sandbox.contract import SandboxExecResult
 from app.services.sandbox.workspace import SandboxWorkspaceBackend, SandboxWorkspaceCapability, wrap_run_workspace
@@ -44,7 +51,7 @@ from tests.support.models import (
     make_test_tool,
     resolved_toolset,
 )
-from tests.support.v2 import create_test_sqlite_engine, seed_model
+from tests.support.v2 import TestUserSpec, create_test_sqlite_engine, seed_model, v2_test_env
 
 pytestmark = pytest.mark.slow
 
@@ -142,6 +149,7 @@ async def test_incomplete_multi_step_runs_close_snapshot_and_preserve_tool_histo
                 ai_text("unused"),
             ],
             fail_on_call=3,
+            fail_exc=RuntimeError("upstream stream dropped"),
         )
         r2 = await execute_text_run(sessions, run2.id, model_fail, resolve_tools=resolve_tools, settings=settings)
         assert r2.state == RunState.FAILED
@@ -320,7 +328,10 @@ async def test_pre_stream_model_error_and_attachments_preserved_on_continue(tmp_
             )
 
         r_in = await execute_text_run(
-            sessions, run_in.id, ScriptedChatModel(responses=[ai_text("unused")], fail_on_call=1), settings=settings
+            sessions,
+            run_in.id,
+            ScriptedChatModel(responses=[ai_text("unused")], fail_on_call=1, fail_exc=RuntimeError("upstream stream dropped")),
+            settings=settings,
         )
         assert r_in.state == RunState.FAILED and r_in.tool_call_count == 0
 
@@ -346,8 +357,6 @@ async def test_pre_stream_model_error_and_attachments_preserved_on_continue(tmp_
 async def test_mid_stream_multi_beat_error_and_timeout_flush_partial_text(tmp_path: Path) -> None:
     """多拍流式中断与超时均把已流式输出的半段正文写入闭合快照供下一轮续写。"""
     settings = _make_settings(tmp_path)
-    engine = create_test_sqlite_engine(tmp_path / "mid-stream-resilience.db")
-    sessions = async_sessionmaker(engine, expire_on_commit=False)
     call_count = 0
 
     async def _multi_beat_stream(_messages, _info):
@@ -364,9 +373,14 @@ async def test_mid_stream_multi_beat_error_and_timeout_flush_partial_text(tmp_pa
         yield "已输出的前半段结论"
         await asyncio.Event().wait()
 
-    try:
+    async with v2_test_env(
+        tmp_path,
+        db_name="mid-stream-resilience.db",
+        users=(TestUserSpec(id=1, username="tester", role=UserRole.ADMIN),),
+        login_users=False,
+    ) as env:
+        sessions = env.sessions
         async with sessions.begin() as db:
-            db.add(Admin(id=1, username="tester", password="x", role=UserRole.ADMIN))
             db.add(AgentConfig(id=1, owner_id=1, name="agent", default_model_id=1))
             db.add(AgentSession(id="s-multi", owner_id=1, agent_id=1, thread_id="t-multi", title="multi"))
             db.add(AgentSession(id="s-to", owner_id=1, agent_id=1, thread_id="t-to", title="timeout"))
@@ -420,5 +434,202 @@ async def test_mid_stream_multi_beat_error_and_timeout_flush_partial_text(tmp_pa
         assert r_to2.state == RunState.COMPLETED
         seen_to = extract_all_text(model_ok2.seen_messages[0])
         assert "请分析季度营收波动" in seen_to and "已输出的前半段结论" in seen_to
+
+
+def test_close_interrupted_messages_closes_dangling_calls_and_appends_state_notes() -> None:
+    """close_interrupted_messages 闭合未完成工具调用并按终态写入取消/失败/转后台收尾说明。"""
+    base = [
+        ModelRequest(parts=[UserPromptPart(content="请分析报告")]),
+        ModelResponse(parts=[TextPart(content="先调用工具。"), ToolCallPart("lookup", {}, "tc-1")]),
+    ]
+
+    cancelled = close_interrupted_messages(base, state=RunState.CANCELLED, partial_text="部分已流式正文")
+    returns = extract_tool_returns(cancelled)
+    assert len(returns) == 1 and returns[0].tool_call_id == "tc-1" and returns[0].outcome == "failed"
+    assert isinstance(cancelled[-1], ModelResponse)
+    assert "部分已流式正文" in (cancelled[-1].text or "")
+    assert CANCELLED_CONTEXT_NOTE in (cancelled[-1].text or "")
+
+    failed = close_interrupted_messages(base, state=RunState.FAILED, failure_code="model_error")
+    assert isinstance(failed[-1], ModelResponse)
+    assert "model_error" in (failed[-1].text or "")
+
+    detached = close_interrupted_messages(base, state=RunState.COMPLETED, detached_text="已转为后台异步执行")
+    det_returns = extract_tool_returns(detached)
+    assert len(det_returns) == 1 and det_returns[0].outcome == "success"
+    assert isinstance(detached[-1], ModelResponse) and detached[-1].text == "已转为后台异步执行"
+
+
+@pytest.mark.parametrize("mode", ["cancel", "error"])
+@pytest.mark.anyio
+async def test_cancelled_or_failed_stream_persists_closed_snapshot_and_continues(tmp_path: Path, mode: str) -> None:
+    """流式输出中途取消或报错时，单库 ACID 闭合 RunStepSnapshot 保留已公开正文、剥离思考，下一轮无缝衔接。"""
+    started = asyncio.Event()
+    partial = "甲方案成本较低，但建设周期较长。乙方案"
+    reasoning = "独立思考内容不能作为历史回答"
+
+    async def _stream(_messages, _info):
+        yield {0: DeltaThinkingPart(content=reasoning)}
+        yield partial
+        started.set()
+        if mode == "error":
+            await asyncio.sleep(0.05)
+            raise RuntimeError("upstream stream interrupted")
+        await asyncio.Event().wait()
+
+    streaming_model = ScriptedChatModel(stream_factory=_stream)
+    followup_model = ScriptedChatModel(responses=[ai_text("接着比较乙方案")])
+
+    async with v2_test_env(
+        tmp_path,
+        db_name=f"stream-{mode}.db",
+        users=(TestUserSpec(id=1, username="cancelled-1", role=UserRole.USER),),
+        login_users=False,
+    ) as env:
+        sessions = env.sessions
+        async with sessions.begin() as db:
+            run = await create_run(db, 1, input_text="请比较甲乙两种方案")
+        task = asyncio.create_task(
+            execute_text_run(
+                sessions,
+                run.id,
+                streaming_model,
+                lease_seconds=2,
+                poll_seconds=0.05,
+                lease_watcher=make_single_run_lease_watcher,
+            ),
+        )
+        await asyncio.wait_for(started.wait(), timeout=5)
+        if mode == "cancel":
+            await asyncio.sleep(0.05)
+            async with sessions.begin() as db:
+                await request_cancel(db, run.id, 1)
+        result = await asyncio.wait_for(task, timeout=5)
+        assert result.state == (RunState.CANCELLED if mode == "cancel" else RunState.FAILED)
+        assert result.checkpoint_id is not None
+
+        async with sessions() as db:
+            assert [m.role for m in await get_owned_messages(db, run.id, 1)] == [MessageRole.USER]
+            snap = await db.get(RunStepSnapshot, result.checkpoint_id)
+            assert snap is not None and snap.node_name == "interrupted"
+            saved_msgs = await load_snapshot_messages(db, snap)
+            assert isinstance(saved_msgs[-1], ModelResponse)
+
+        async with sessions.begin() as db:
+            followup = await create_run(db, 1, thread_id=run.thread_id, input_text="继续")
+        resumed = await execute_text_run(sessions, followup.id, followup_model)
+        assert resumed.state == RunState.COMPLETED, resumed.failure_code
+        captured = followup_model.seen_messages[0]
+        context = extract_all_text(captured)
+        assert "请比较甲乙两种方案" in context
+        assert partial in context
+        assert reasoning not in context
+        if mode == "cancel":
+            assert CANCELLED_CONTEXT_NOTE in context
+        else:
+            assert "上一轮运行未正常结束" in context
+        assert not extract_tool_returns(captured)
+        assert not any(isinstance(m, ModelResponse) and m.tool_calls for m in captured)
+
+
+@pytest.mark.anyio
+async def test_cancelled_mid_tool_closes_dangling_call_without_replay(tmp_path: Path) -> None:
+    """工具执行中途取消时，闭合快照为悬空调用写入 failed ToolReturnPart，续跑绝不重放旧调用。"""
+    started = asyncio.Event()
+    executions: list[str] = []
+
+    async def interrupted_tool() -> str:
+        executions.append("external_write")
+        started.set()
+        await asyncio.Event().wait()
+        return "unreachable"
+
+    bound_tool = make_test_tool("external_write", interrupted_tool)
+
+    async def resolve_tools(_db, _run):
+        return resolved_toolset([bound_tool])
+
+    followup_model = ScriptedChatModel(responses=[ai_text("接着比较成本")])
+    async with v2_test_env(
+        tmp_path,
+        db_name="mid-tool-cancel.db",
+        users=(TestUserSpec(id=1, username="cancelled-1", role=UserRole.USER),),
+        login_users=False,
+    ) as env:
+        sessions = env.sessions
+        async with sessions.begin() as db:
+            run = await create_run(db, 1, input_text="请整理两种方案的比较")
+        task = asyncio.create_task(
+            execute_text_run(
+                sessions,
+                run.id,
+                ScriptedChatModel(
+                    responses=[
+                        ai_tool_calls(
+                            [{"name": "external_write", "args": {}, "id": "unclosed-tool-call"}],
+                            text="我先整理已有资料，再比较成本。",
+                        ),
+                    ],
+                ),
+                resolve_tools=resolve_tools,
+                lease_seconds=2,
+                poll_seconds=0.05,
+                lease_watcher=make_single_run_lease_watcher,
+            ),
+        )
+        await asyncio.wait_for(started.wait(), timeout=5)
+        async with sessions.begin() as db:
+            await request_cancel(db, run.id, 1)
+        cancelled_run = await asyncio.wait_for(task, timeout=5)
+        assert cancelled_run.state == RunState.CANCELLED
+        assert cancelled_run.checkpoint_id is not None
+
+        async with sessions.begin() as db:
+            followup = await create_run(db, 1, thread_id=run.thread_id, input_text="继续")
+        resumed = await execute_text_run(sessions, followup.id, followup_model, resolve_tools=resolve_tools)
+        assert executions == ["external_write"]
+        assert resumed.state == RunState.COMPLETED, resumed.failure_code
+        captured = followup_model.seen_messages[0]
+        assert "请整理两种方案的比较" in extract_user_texts(captured)
+        assert "我先整理已有资料，再比较成本。" in extract_all_text(captured)
+        healed = [p for p in extract_tool_returns(captured) if p.tool_call_id == "unclosed-tool-call"]
+        assert len(healed) == 1 and healed[0].outcome == "failed"
+
+
+@pytest.mark.parametrize("previous_success", [False, True])
+@pytest.mark.anyio
+async def test_queued_cancel_persists_closed_snapshot_and_preserves_question(tmp_path: Path, previous_success: bool) -> None:
+    """排队期间即被取消时，终态监听器自动持久化闭合 RunStepSnapshot，后续轮次继承原提问且幂等。"""
+    followup_model = ScriptedChatModel(responses=[ai_text("继续处理原问题")])
+    engine = create_test_sqlite_engine(tmp_path / f"queued-cancel-{previous_success}.db")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with sessions.begin() as db:
+            db.add(Admin(id=1, username="cancelled-1", password="unused", role=UserRole.USER))
+            first = await create_run(db, 1, input_text="已完成的问题" if previous_success else "排队时提出的问题")
+        if previous_success:
+            await execute_text_run(sessions, first.id, ScriptedChatModel(responses=[ai_text("已完成的回答")]))
+            async with sessions.begin() as db:
+                cancelled = await create_run(db, 1, thread_id=first.thread_id, input_text="排队时提出的问题")
+        else:
+            cancelled = first
+
+        async with sessions.begin() as db:
+            done_cancel = await request_cancel(db, cancelled.id, 1)
+            assert done_cancel.state == RunState.CANCELLED
+            assert done_cancel.checkpoint_id is not None
+            again = await persist_closed_interrupted_snapshot(db, done_cancel, state=HarnessState())
+            assert again is not None and again.id == done_cancel.checkpoint_id
+
+            snaps = list((await db.scalars(select(RunStepSnapshot).where(RunStepSnapshot.run_id == done_cancel.id))).all())
+            assert len(snaps) == 1 and snaps[0].node_name == "interrupted"
+
+            followup = await create_run(db, 1, thread_id=first.thread_id, input_text="继续")
+
+        result = await execute_text_run(sessions, followup.id, followup_model)
+        assert result.state == RunState.COMPLETED, result.failure_code
+        captured = followup_model.seen_messages[0]
+        assert "排队时提出的问题" in extract_user_texts(captured)
+        assert CANCELLED_CONTEXT_NOTE in extract_all_text(captured)
     finally:
         await engine.dispose()

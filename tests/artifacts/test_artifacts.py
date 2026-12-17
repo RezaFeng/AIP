@@ -52,20 +52,76 @@ async def test_artifact_upload_download_slices_isolation_and_delete(tmp_path: Pa
         assert dl.status_code == 200
         assert dl.content == payload.encode("utf-8")
         assert dl.headers["x-content-type-options"] == "nosniff"
+        etag = f'"{art["sha256"]}"'
+        assert dl.headers["etag"] == etag
+        assert dl.headers["accept-ranges"] == "bytes"
 
-        # 通用文本切片分页 + SHA-256 一致性校验
+        # ETag / If-None-Match -> 304 Not Modified
+        not_mod = await client.get(f"/api/v2/artifacts/{aid}/content", headers={**h1, "If-None-Match": etag})
+        assert not_mod.status_code == 304
+        assert not_mod.content == b""
+
+        # Range -> 206 Partial Content
+        raw_bytes = payload.encode("utf-8")
+        partial = await client.get(f"/api/v2/artifacts/{aid}/content", headers={**h1, "Range": "bytes=0-9"})
+        assert partial.status_code == 206
+        assert partial.content == raw_bytes[:10]
+        assert partial.headers["content-range"] == f"bytes 0-9/{len(raw_bytes)}"
+
+        # 通用文本切片分页 + SHA-256 一致性校验 + 越界保护
         s1 = await client.get(f"/api/v2/artifacts/{aid}/slices?offset=0&limit=10&expected_sha256={art['sha256']}", headers=h1)
         assert s1.status_code == 200
         assert s1.json()["text_fragment"] == payload[:10]
+        assert s1.json()["next_offset"] == 10
         assert s1.json()["complete"] is False
+
+        s2 = await client.get(f"/api/v2/artifacts/{aid}/slices?offset=10&limit=100", headers=h1)
+        assert s2.status_code == 200
+        assert s2.json()["text_fragment"] == payload[10:]
+        assert s2.json()["complete"] is True
+        assert s2.json()["next_offset"] is None
 
         bad_sha = await client.get(f"/api/v2/artifacts/{aid}/slices?offset=0&expected_sha256={'0' * 64}", headers=h1)
         assert bad_sha.status_code == 409
+
+        bad_off = await client.get(f"/api/v2/artifacts/{aid}/slices?offset=9999", headers=h1)
+        assert bad_off.status_code == 400
 
         # 删除后不可访问
         deleted = await client.post(f"/api/v2/artifacts/{aid}/delete", headers=h1)
         assert deleted.status_code == 204
         assert (await client.get(f"/api/v2/artifacts/{aid}", headers=h1)).status_code == 404
+
+
+@pytest.mark.anyio
+async def test_artifact_download_and_slices_detect_s3_tamper(tmp_path: Path, fake_s3) -> None:
+    """篡改对象存储中的字节后，下载与切片接口均检测 SHA-256 不一致并拒绝。"""
+    from app.core.config import get_config
+    from app.models.artifact import Artifact
+
+    async with v2_test_env(
+        tmp_path,
+        db_name="artifacts-tamper.db",
+        users=_ARTIFACT_USERS,
+    ) as env:
+        h1 = env.auth("art-u1")
+        payload = b"0123456789abcdef-streaming-body"
+        up = await env.client.post(
+            "/api/v2/artifacts",
+            headers=h1,
+            files=[("files", ("stream.txt", payload, "text/plain"))],
+        )
+        assert up.status_code == 201, up.text
+        art_id = up.json()[0]["id"]
+
+        cfg = get_config()
+        async with env.sessions() as db:
+            stored = await db.get(Artifact, art_id)
+            assert stored is not None
+            fake_s3.overwrite_bytes(cfg.ARTIFACT_S3_BUCKET, f"{cfg.ARTIFACT_S3_PREFIX}{stored.storage_key}", b"X" * len(payload))
+
+        assert (await env.client.get(f"/api/v2/artifacts/{art_id}/content", headers=h1)).status_code == 404
+        assert (await env.client.get(f"/api/v2/artifacts/{art_id}/slices", headers=h1)).status_code == 409
 
 
 @pytest.mark.anyio
