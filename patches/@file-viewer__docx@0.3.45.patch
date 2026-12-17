@@ -1,0 +1,28 @@
+diff --git a/dist/docx-preview.js b/dist/docx-preview.js
+index c90cbb7bedbd76f3e4767265c8c2052752f40047..1663f912a310b61306b5dc17328d5e64c80ea493 100644
+--- a/dist/docx-preview.js
++++ b/dist/docx-preview.js
+@@ -11751,7 +11751,8 @@ section.${c}>footer { z-index: 1; }
+                     selector = this.scopeDocumentStyleSelector(selector);
+                     if (defautStyles[style.target] == style)
+                         selector = `.${this.className} ${style.target}, ` + selector;
+-                    styleText += this.styleToString(selector, subStyle.values);
++                    const scopedSelector = selector.replace(/\bspan\b(?![.:#\[])/g, `span:where(:not(.${this.className}-font-eastasia))`);
++                    styleText += this.styleToString(scopedSelector, subStyle.values);
+                 }
+             }
+             return [
+diff --git a/dist/docx-preview.mjs b/dist/docx-preview.mjs
+index dda8c5fed79affed00b2db2f88668b9dad6356e6..57766a387a71b20d77b6cc6c7f26bfa1ab12aa30 100644
+--- a/dist/docx-preview.mjs
++++ b/dist/docx-preview.mjs
+@@ -11747,7 +11747,8 @@ section.${c}>footer { z-index: 1; }
+                 selector = this.scopeDocumentStyleSelector(selector);
+                 if (defautStyles[style.target] == style)
+                     selector = `.${this.className} ${style.target}, ` + selector;
+-                styleText += this.styleToString(selector, subStyle.values);
++                const scopedSelector = selector.replace(/\bspan\b(?![.:#\[])/g, `span:where(:not(.${this.className}-font-eastasia))`);
++                styleText += this.styleToString(scopedSelector, subStyle.values);
+             }
+         }
+         return [

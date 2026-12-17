@@ -1,0 +1,2 @@
+patchedDependencies:
+  '@file-viewer/docx@0.3.45': patches/@file-viewer__docx@0.3.45.patch

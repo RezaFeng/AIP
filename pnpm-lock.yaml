@@ -4,6 +4,11 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
+patchedDependencies:
+  '@file-viewer/docx@0.3.45':
+    hash: db5530341f44dc2ac0d96713e4ebe551fde870a72d1ca530fa38c5e4bbfc66c6
+    path: patches/@file-viewer__docx@0.3.45.patch
+
 importers:
 
   .:
@@ -3968,7 +3973,7 @@ snapshots:
     dependencies:
       dompurify: 3.5.1
 
-  '@file-viewer/docx@0.3.45':
+  '@file-viewer/docx@0.3.45(patch_hash=db5530341f44dc2ac0d96713e4ebe551fde870a72d1ca530fa38c5e4bbfc66c6)':
     dependencies:
       '@xmldom/xmldom': 0.9.12
       jszip: 3.10.2
@@ -4075,7 +4080,7 @@ snapshots:
     dependencies:
       '@file-viewer/core': 3.4.2
       '@file-viewer/doc': 3.4.2
-      '@file-viewer/docx': 0.3.45
+      '@file-viewer/docx': 0.3.45(patch_hash=db5530341f44dc2ac0d96713e4ebe551fde870a72d1ca530fa38c5e4bbfc66c6)
       jszip: 3.10.2
 
   '@file-viewer/renderer-wordperfect@3.4.2':
