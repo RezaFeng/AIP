@@ -85,6 +85,10 @@ const viewerOptions: ViewerOptions = {
   locale: 'zh-CN',
   toolbar: false,
   search: true,
+  docx: {
+    worker: false,
+    awaitLayout: false,
+  },
   pdf: { toolbar: false, zoomToolbar: false },
   image: { rotation: false },
 };

@@ -244,21 +244,8 @@ export function Workspace({
           label: resolvedFile.filename,
           icon: <FileTypeIcon name={resolvedFile.filename} size={14} />,
           closable: true,
-          content: (
-            <Suspense
-              fallback={
-                <div className="grid h-full place-items-center bg-[var(--nw-canvas-bg)]">
-                  <LoaderCircle className="size-6 animate-spin text-primary motion-reduce:animate-none" />
-                </div>
-              }
-            >
-              <FilePreview
-                key={resolvedFile.artifact_id}
-                file={resolvedFile}
-                onDownload={onDownload}
-              />
-            </Suspense>
-          ),
+          // 已打开的文件预览在主体容器中常驻保活，切换标签页时不卸载重解析
+          content: null,
         };
       }
       const liveInfo = subagentsByThreadId.get(tab.threadId);
@@ -276,8 +263,11 @@ export function Workspace({
       };
     });
 
+  const openFileTabs = tabs.dynamicTabs.filter((tab) => tab.kind === 'file');
   const visibleItems = [rootItem, ...sectionDynamicItems];
   const activeItem = visibleItems.find((item) => item.key === tabs.active) ?? rootItem;
+  const activeIsOpenFileTab =
+    tabs.section === 'files' && openFileTabs.some((tab) => tab.key === activeItem.key);
   const hasSubTabs = sectionDynamicItems.length > 0;
 
   const closeButton = (
@@ -429,7 +419,32 @@ export function Workspace({
         </div>
       </header>
 
-      <div className="relative min-h-0 flex-1 overflow-hidden">{activeItem.content}</div>
+      <div className="relative min-h-0 flex-1 overflow-hidden">
+        {openFileTabs.map((tab) => {
+          const resolvedFile = !uploadIds?.has(tab.file.artifact_id)
+            ? (latestGeneratedByName?.get(tab.file.filename) ?? tab.file)
+            : tab.file;
+          const isActive = tabs.section === 'files' && activeItem.key === tab.key;
+          return (
+            <div key={tab.key} className={cn('h-full min-h-0', !isActive && 'hidden')}>
+              <Suspense
+                fallback={
+                  <div className="grid h-full place-items-center bg-[var(--nw-canvas-bg)]">
+                    <LoaderCircle className="size-6 animate-spin text-primary motion-reduce:animate-none" />
+                  </div>
+                }
+              >
+                <FilePreview
+                  key={resolvedFile.artifact_id}
+                  file={resolvedFile}
+                  onDownload={onDownload}
+                />
+              </Suspense>
+            </div>
+          );
+        })}
+        {!activeIsOpenFileTab && activeItem.content}
+      </div>
     </aside>
   );
 }

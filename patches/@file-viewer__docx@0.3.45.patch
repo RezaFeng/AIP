@@ -1,7 +1,16 @@
 diff --git a/dist/docx-preview.js b/dist/docx-preview.js
-index c90cbb7bedbd76f3e4767265c8c2052752f40047..1663f912a310b61306b5dc17328d5e64c80ea493 100644
+index c90cbb7bedbd76f3e4767265c8c2052752f40047..8444849db702da53252c1accaf766ccc96b67fc0 100644
 --- a/dist/docx-preview.js
 +++ b/dist/docx-preview.js
+@@ -11584,7 +11584,7 @@ section.${c}>footer { z-index: 1; }
+ .${c} li[data-docx-note-label]::marker { content: attr(data-docx-note-label) " "; }
+ .${c} li[data-docx-note-custom="true"]::marker, .${c} li[data-docx-note-label=""]::marker,
+ .${c} li[data-docx-note-fragment]:not([data-docx-note-fragment="0"])::marker { content: ""; }
+-.${c} table { border-collapse: collapse; }
++.${c} table { border-collapse: collapse; max-width: 100%; box-sizing: border-box; }
+ .${c} table td, .${c} table th { vertical-align: top; overflow-wrap: anywhere; }
+ .${c} p { margin: 0pt; min-height: 1em; }
+ .${c} .${c}-paragraph-frame > p { margin: 0; }
 @@ -11751,7 +11751,8 @@ section.${c}>footer { z-index: 1; }
                      selector = this.scopeDocumentStyleSelector(selector);
                      if (defautStyles[style.target] == style)
@@ -12,10 +21,63 @@ index c90cbb7bedbd76f3e4767265c8c2052752f40047..1663f912a310b61306b5dc17328d5e64
                  }
              }
              return [
+@@ -14807,6 +14808,43 @@ section.${c}>footer { z-index: 1; }
+                 elem.cssStyle ?? (elem.cssStyle = {});
+                 elem.cssStyle["table-layout"] = "fixed";
+             }
++            if (this.tableCellPositions.length === 0) {
++                const parsePt = (v) => (typeof v === "string" && /^-?\d+(?:\.\d+)?pt$/i.test(v.trim()) ? parseFloat(v) : null);
++                const props = this.currentSectionProps;
++                let pageW = parsePt(props?.pageSize?.width);
++                const pageH = parsePt(props?.pageSize?.height);
++                if (props?.pageSize?.orientation === "landscape" && pageW != null && pageH != null && pageW < pageH)
++                    pageW = pageH;
++                const marginL = (parsePt(props?.pageMargins?.left) ?? 0) + (parsePt(props?.pageMargins?.gutter) ?? 0);
++                const marginR = parsePt(props?.pageMargins?.right) ?? 0;
++                const availablePt = pageW != null ? pageW - marginL - marginR : null;
++                if (availablePt != null && availablePt > 60) {
++                    const colWidths = (elem.columns ?? []).map((c) => parsePt(c.width));
++                    const allColsPt = colWidths.length > 0 && colWidths.every((w) => w != null && w > 0);
++                    const colSumPt = allColsPt ? colWidths.reduce((a, b) => a + b, 0) : 0;
++                    const tblW = parsePt(elem.cssStyle?.width) ?? 0;
++                    const effectivePt = Math.max(colSumPt, tblW);
++                    if (effectivePt > availablePt + 0.5) {
++                        const scale = availablePt / effectivePt;
++                        elem.cssStyle ?? (elem.cssStyle = {});
++                        elem.cssStyle.width = "100%";
++                        if (allColsPt) {
++                            elem.columns = elem.columns.map((c, idx) => ({
++                                ...c,
++                                width: `${((colWidths[idx] / colSumPt) * 100).toFixed(4)}%`,
++                            }));
++                        }
++                        for (const row of elem.children ?? []) {
++                            for (const cell of row.children ?? []) {
++                                const cw = parsePt(cell.cssStyle?.width);
++                                if (cw != null) {
++                                    cell.cssStyle = { ...cell.cssStyle, width: `${(cw * scale).toFixed(2)}pt` };
++                                }
++                            }
++                        }
++                    }
++                }
++            }
+             this.tableCellPositions.push(this.currentCellPosition);
+             this.tableVerticalMerges.push(this.currentVerticalMerge);
+             this.currentVerticalMerge = {};
 diff --git a/dist/docx-preview.mjs b/dist/docx-preview.mjs
-index dda8c5fed79affed00b2db2f88668b9dad6356e6..57766a387a71b20d77b6cc6c7f26bfa1ab12aa30 100644
+index dda8c5fed79affed00b2db2f88668b9dad6356e6..cb0eb561913d43e20c81a4a393fd5f01662b37a9 100644
 --- a/dist/docx-preview.mjs
 +++ b/dist/docx-preview.mjs
+@@ -11580,7 +11580,7 @@ section.${c}>footer { z-index: 1; }
+ .${c} li[data-docx-note-label]::marker { content: attr(data-docx-note-label) " "; }
+ .${c} li[data-docx-note-custom="true"]::marker, .${c} li[data-docx-note-label=""]::marker,
+ .${c} li[data-docx-note-fragment]:not([data-docx-note-fragment="0"])::marker { content: ""; }
+-.${c} table { border-collapse: collapse; }
++.${c} table { border-collapse: collapse; max-width: 100%; box-sizing: border-box; }
+ .${c} table td, .${c} table th { vertical-align: top; overflow-wrap: anywhere; }
+ .${c} p { margin: 0pt; min-height: 1em; }
+ .${c} .${c}-paragraph-frame > p { margin: 0; }
 @@ -11747,7 +11747,8 @@ section.${c}>footer { z-index: 1; }
                  selector = this.scopeDocumentStyleSelector(selector);
                  if (defautStyles[style.target] == style)
@@ -26,3 +88,47 @@ index dda8c5fed79affed00b2db2f88668b9dad6356e6..57766a387a71b20d77b6cc6c7f26bfa1
              }
          }
          return [
+@@ -14803,6 +14804,43 @@ section.${c}>footer { z-index: 1; }
+             elem.cssStyle ?? (elem.cssStyle = {});
+             elem.cssStyle["table-layout"] = "fixed";
+         }
++        if (this.tableCellPositions.length === 0) {
++            const parsePt = (v) => (typeof v === "string" && /^-?\d+(?:\.\d+)?pt$/i.test(v.trim()) ? parseFloat(v) : null);
++            const props = this.currentSectionProps;
++            let pageW = parsePt(props?.pageSize?.width);
++            const pageH = parsePt(props?.pageSize?.height);
++            if (props?.pageSize?.orientation === "landscape" && pageW != null && pageH != null && pageW < pageH)
++                pageW = pageH;
++            const marginL = (parsePt(props?.pageMargins?.left) ?? 0) + (parsePt(props?.pageMargins?.gutter) ?? 0);
++            const marginR = parsePt(props?.pageMargins?.right) ?? 0;
++            const availablePt = pageW != null ? pageW - marginL - marginR : null;
++            if (availablePt != null && availablePt > 60) {
++                const colWidths = (elem.columns ?? []).map((c) => parsePt(c.width));
++                const allColsPt = colWidths.length > 0 && colWidths.every((w) => w != null && w > 0);
++                const colSumPt = allColsPt ? colWidths.reduce((a, b) => a + b, 0) : 0;
++                const tblW = parsePt(elem.cssStyle?.width) ?? 0;
++                const effectivePt = Math.max(colSumPt, tblW);
++                if (effectivePt > availablePt + 0.5) {
++                    const scale = availablePt / effectivePt;
++                    elem.cssStyle ?? (elem.cssStyle = {});
++                    elem.cssStyle.width = "100%";
++                    if (allColsPt) {
++                        elem.columns = elem.columns.map((c, idx) => ({
++                            ...c,
++                            width: `${((colWidths[idx] / colSumPt) * 100).toFixed(4)}%`,
++                        }));
++                    }
++                    for (const row of elem.children ?? []) {
++                        for (const cell of row.children ?? []) {
++                            const cw = parsePt(cell.cssStyle?.width);
++                            if (cw != null) {
++                                cell.cssStyle = { ...cell.cssStyle, width: `${(cw * scale).toFixed(2)}pt` };
++                            }
++                        }
++                    }
++                }
++            }
++        }
+         this.tableCellPositions.push(this.currentCellPosition);
+         this.tableVerticalMerges.push(this.currentVerticalMerge);
+         this.currentVerticalMerge = {};
