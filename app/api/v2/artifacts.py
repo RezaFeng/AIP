@@ -13,6 +13,7 @@ from app.core.security import get_current_user
 from app.db.session import get_db_session
 from app.models.auth import Admin
 from app.schemas.artifact import ArtifactOut, ArtifactPageOut, ArtifactSliceOut, ArtifactUploadInitIn, ArtifactUploadInitOut
+from app.services.artifacts.codecs import SAFE_INLINE_MEDIA_TYPES
 from app.services.artifacts.store import (
     complete_artifact_upload,
     delete_user_artifact,
@@ -99,8 +100,11 @@ async def download_artifact_route(
         if_none_match=request.headers.get("if-none-match"),
         settings=get_config().to_artifact_settings(),
     )
+    effective_disposition = (
+        "inline" if (disposition == "inline" and result.artifact.media_type in SAFE_INLINE_MEDIA_TYPES) else "attachment"
+    )
     headers = {
-        "Content-Disposition": f"{disposition}; filename*=utf-8''{quote(result.artifact.filename)}",
+        "Content-Disposition": f"{effective_disposition}; filename*=utf-8''{quote(result.artifact.filename)}",
         "X-Content-Type-Options": "nosniff",
         "Cache-Control": "private, no-cache",
         "ETag": result.etag,

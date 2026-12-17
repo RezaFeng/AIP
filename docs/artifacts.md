@@ -16,7 +16,8 @@
 - **L1/L2 派生缓存**：[app/services/artifacts/derived.py](../app/services/artifacts/derived.py) 维护进程内字节预算 LRU（L1）与 S3 `derived/` 命名空间内容寻址缓存（L2 CAS），并在每次命中前基于 S3 `HeadObject` ETag 缓存快路径执行完整性防篡改核验。
 - **配额与过期回收（SSOT）**：单次附件/绑定文件数上限统一由 `MAX_UPLOAD_FILES = 20` 定义并通过 `GET /api/v2/platform/runtime-limits` 下发；按所有者强校验普通文档单文件上限（`ARTIFACT_UPLOAD_MAX_BYTES`，默认 100 MiB）、图片单文件上限（`ARTIFACT_IMAGE_UPLOAD_MAX_BYTES`，默认 20 MiB）、累计容量配额（`ARTIFACT_OWNER_MAX_BYTES`，默认 10 GiB）、文件数配额（`ARTIFACT_OWNER_MAX_FILES`，默认 5000）与保留期（`ARTIFACT_RETENTION_DAYS`，默认 30 天）。独立 Worker 定时运维任务 `prune_artifacts` 既回收到期正式文件与各命名空间孤儿对象，也自动清理超时未完成的 `UPLOAD/PENDING` 占位记录及其 S3 残留对象。
 - **授权流式读取与文本切片**：
-  - `GET /api/v2/artifacts/{artifact_id}/content` 逐次复核所有权、状态与有效期，支持 `Range`（`206 Partial Content`）、`ETag`（`304 Not Modified`）与 `disposition=attachment|inline`，响应设置 `X-Content-Type-Options: nosniff` 与 `Cache-Control: private, no-cache`。
+  - `GET /api/v2/artifacts/{artifact_id}/content` 逐次复核所有权、状态与有效期，支持 `Range`（`206 Partial Content`）、`ETag`（`304 Not Modified`）与 `disposition=attachment|inline`，响应设置 `X-Content-Type-Options: nosniff` 与 `Cache-Control: private, no-cache`；仅 `SAFE_INLINE_MEDIA_TYPES`（PDF/安全图片/纯文本/JSON/YAML/CSV）允许 `inline`，`.html`/`.svg`/压缩包与未知二进制一律强制降级为 `attachment` 防止存储型 XSS。
+  - **格式准入与分层校验**：上传采用“高危可执行黑名单（`BLOCKED_FILE_EXTENSIONS`）+ 分层校验”策略，放行 `.zip`、`.tar.gz`、`.7z`、老版 Office（`.doc`/`.xls`/`.ppt`/`.wps`）、代码（`.py`/`.sql`/`.html`/`.js`/`.ts`）与数据文件（`.parquet`/`.sqlite`/`.log`）；其中 `.zip` 执行零解压中央目录安全校验（防 Zip Bomb 与 `..` 路径穿越），非纯文本/压缩包文件自动跳过宿主机内联解析并只读挂载至沙箱 `/input/` 供工具按需处理。
   - `GET /api/v2/artifacts/{artifact_id}/slices` 提供 UTF-8 文本与 JSON 文件的分段切片读取（`Cache-Control: private, no-store`）。
   - 后端专注原始字节流分发与文本切片，办公文档等可视化预览由独立前端 `nashu-aip` 基于原始字节流在客户端渲染。
 

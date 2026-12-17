@@ -236,13 +236,21 @@ async def test_workspace_output_auto_publishes_deliverables_and_skips_readonly(t
             await workspace.write_bytes("/workspace/output/report.md", "# 报告\n结论".encode("utf-8"))
             await workspace.write_bytes("/workspace/output/sub/report.md", "# 附表\n明细".encode("utf-8"))
             await workspace.write_bytes("/workspace/output/nested/metrics.csv", b"k,v\nusers,120\n")
+            import io as _io
+            import zipfile as _zipfile
+
+            _zip_buf = _io.BytesIO()
+            with _zipfile.ZipFile(_zip_buf, "w") as _zf:
+                _zf.writestr("chart.txt", b"ok")
+            await workspace.write_bytes("/workspace/output/bundle.zip", _zip_buf.getvalue())
             await workspace.write_bytes("/workspace/output/.hidden.md", b"ignore")
             await workspace.write_bytes("/workspace/output/ignored.exe", b"binary")
+            await workspace.write_bytes("/workspace/output/scratch.tmp", b"temp")
             await workspace.write_bytes("/workspace/output/empty.md", b"")
 
             published = await publish_workspace_output_deliverables(env.sessions, run, lease, [cap], settings=settings)
             by_name = {item["filename"]: item for item in published}
-            assert set(by_name) == {"plan.md", "report.md", "sub-report.md", "metrics.csv"}
+            assert set(by_name) == {"plan.md", "report.md", "sub-report.md", "metrics.csv", "bundle.zip"}
             assert by_name["plan.md"]["source_path"] == "output/plan.md"
             assert by_name["report.md"]["source_path"] == "output/report.md"
             assert by_name["sub-report.md"]["source_path"] == "output/sub/report.md"

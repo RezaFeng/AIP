@@ -59,7 +59,6 @@ from app.services.artifacts.blob import (
     write_bytes_blob,
 )
 from app.services.artifacts.codecs import (
-    GENERATED_MEDIA_TYPES,
     UTF8_TEXT_MEDIA_TYPES,
     ArtifactConflictError,
     ArtifactError,
@@ -71,6 +70,7 @@ from app.services.artifacts.codecs import (
     artifact_read_max_bytes,
     generated_max_bytes,
     image_upload_max_bytes,
+    is_generated_filename_allowed,
     upload_limit_for_filename,
     validate_file,
     validate_upload_filename,
@@ -1055,8 +1055,7 @@ async def _stage_generated_artifact_core(
 ) -> Artifact:
     active = settings if settings is not None else ArtifactStorageSettings()
     limit = generated_max_bytes(active)
-    suffix = Path(filename).suffix.lower()
-    if suffix not in GENERATED_MEDIA_TYPES or len(filename) > 120:
+    if not is_generated_filename_allowed(filename) or len(filename) > 120:
         raise ArtifactValidationError("生成文件格式不支持或文件名超过 120 字符")
     if byte_size <= 0 or byte_size > limit:
         raise ArtifactValidationError(f"生成文件为空或超过 {limit // (1024 * 1024)} MiB")

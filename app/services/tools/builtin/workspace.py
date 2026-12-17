@@ -23,9 +23,9 @@ from app.core.enums.tool import BuiltinCapability, RecoveryPolicy, ToolEffect
 from app.core.settings import AppSettings
 from app.models.run import AgentRun
 from app.services.artifacts.codecs import (
-    GENERATED_MEDIA_TYPES,
     ArtifactValidationError,
     generated_max_bytes,
+    is_generated_filename_allowed,
 )
 from app.services.artifacts.store import (
     hash_local_file,
@@ -308,7 +308,7 @@ async def publish_workspace_output_deliverables(
             continue
         rel_under_output = entry.path[len(output_prefix) :]
         suffix = Path(entry.name).suffix.lower()
-        if suffix not in GENERATED_MEDIA_TYPES:
+        if not is_generated_filename_allowed(entry.name):
             logger.debug("跳过不支持自动发布的交付文件扩展名 run_id={} path={}", run.id, entry.path)
             _record_skipped(entry, entry.size, f"不支持自动发布的文件格式（{suffix or '无扩展名'}）")
             continue

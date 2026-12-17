@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from html.parser import HTMLParser
 import io
+import mimetypes
 import os
 from pathlib import Path
 import posixpath
@@ -123,21 +124,94 @@ _FORMAT_SPECS: tuple[MediaFormatSpec, ...] = (
     MediaFormatSpec(".yaml", "application/yaml", True, True, "utf8_text", "text"),
     MediaFormatSpec(".yml", "application/yaml", True, True, "utf8_text", "text"),
     MediaFormatSpec(".xml", "application/xml", True, True, "utf8_text", "text"),
-    MediaFormatSpec(".html", "text/html", False, True, "utf8_text", "text"),
-    MediaFormatSpec(".svg", "image/svg+xml", False, True, "utf8_text", "text"),
-    MediaFormatSpec(".sql", "application/sql", False, True, "utf8_text", "text"),
-    MediaFormatSpec(".py", "text/x-python", False, True, "utf8_text", "text"),
-    MediaFormatSpec(".js", "text/javascript", False, True, "utf8_text", "text"),
-    MediaFormatSpec(".ts", "text/typescript", False, True, "utf8_text", "text"),
+    MediaFormatSpec(".html", "text/html", True, True, "utf8_text", "text"),
+    MediaFormatSpec(".svg", "image/svg+xml", True, True, "utf8_text", "text"),
+    MediaFormatSpec(".sql", "application/sql", True, True, "utf8_text", "text"),
+    MediaFormatSpec(".py", "text/x-python", True, True, "utf8_text", "text"),
+    MediaFormatSpec(".js", "text/javascript", True, True, "utf8_text", "text"),
+    MediaFormatSpec(".ts", "text/typescript", True, True, "utf8_text", "text"),
     MediaFormatSpec(".pdf", "application/pdf", True, True, "pdf", "text"),
     MediaFormatSpec(".docx", DOCX_MEDIA_TYPE, True, True, "office_zip", "text", office_required_entry="word/document.xml"),
     MediaFormatSpec(".xlsx", XLSX_MEDIA_TYPE, True, True, "office_zip", "text", office_required_entry="xl/workbook.xml"),
     MediaFormatSpec(".pptx", PPTX_MEDIA_TYPE, True, True, "office_zip", "text", office_required_entry="ppt/presentation.xml"),
+    MediaFormatSpec(".zip", "application/zip", True, True, "zip", "none"),
     MediaFormatSpec(".png", "image/png", True, True, "image", "image", pillow_format="PNG"),
     MediaFormatSpec(".jpg", "image/jpeg", True, True, "image", "image", pillow_format="JPEG"),
     MediaFormatSpec(".jpeg", "image/jpeg", True, True, "image", "image", pillow_format="JPEG"),
     MediaFormatSpec(".webp", "image/webp", True, True, "image", "image", pillow_format="WEBP"),
 )
+
+# ── 高危可执行文件黑名单（上传与交付统一拦截） ──
+
+BLOCKED_FILE_EXTENSIONS: frozenset[str] = frozenset({
+    ".exe",
+    ".dll",
+    ".msi",
+    ".msp",
+    ".com",
+    ".scr",
+    ".cpl",
+    ".pif",
+    ".bat",
+    ".cmd",
+    ".vbs",
+    ".vbe",
+    ".jse",
+    ".wsf",
+    ".wsh",
+    ".hta",
+    ".lnk",
+    ".ps1",
+    ".psm1",
+    ".psd1",
+    ".reg",
+    ".inf",
+    ".app",
+    ".dmg",
+    ".pkg",
+    ".iso",
+    ".img",
+    ".so",
+    ".dylib",
+    ".sys",
+    ".drv",
+    ".elf",
+    ".deb",
+    ".rpm",
+    ".apk",
+    ".ipa",
+})
+
+GENERATED_SKIP_EXTENSIONS: frozenset[str] = BLOCKED_FILE_EXTENSIONS | frozenset({
+    ".tmp",
+    ".temp",
+    ".bak",
+    ".swp",
+    ".swo",
+    ".pyc",
+    ".pyo",
+    ".lock",
+    ".part",
+    ".crdownload",
+})
+
+ZIP_MAX_ENTRIES = 5000
+ZIP_MAX_UNCOMPRESSED_BYTES = 1024 * 1024 * 1024
+
+# 仅允许安全非脚本类型走 disposition=inline 浏览器内联渲染，其余一律强制 attachment 防止存储型 XSS
+SAFE_INLINE_MEDIA_TYPES: frozenset[str] = frozenset({
+    "application/pdf",
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/gif",
+    "text/plain",
+    "text/markdown",
+    "text/csv",
+    "text/tab-separated-values",
+    "application/json",
+    "application/yaml",
+})
 
 MEDIA_FORMAT_REGISTRY: dict[str, MediaFormatSpec] = {spec.extension: spec for spec in _FORMAT_SPECS}
 MEDIA_TYPES: dict[str, str] = {spec.extension: spec.media_type for spec in _FORMAT_SPECS if spec.allow_upload}
@@ -169,18 +243,32 @@ def upload_limit_for_filename(filename: str, settings: ArtifactStorageSettings |
     return upload_max_bytes(settings)
 
 
+def _guess_media_type(filename: str) -> str:
+    suffix = Path(filename).suffix.lower()
+    spec = MEDIA_FORMAT_REGISTRY.get(suffix)
+    if spec is not None:
+        return spec.media_type
+    guessed, _ = mimetypes.guess_type(filename)
+    return guessed or "application/octet-stream"
+
+
+def is_generated_filename_allowed(filename: str) -> bool:
+    """判断工作区输出文件名是否允许自动发布为交付物（拦截高危可执行文件、临时文件与无后缀二进制）。"""
+    suffix = Path(filename).suffix.lower()
+    return bool(suffix) and suffix not in GENERATED_SKIP_EXTENSIONS
+
+
 def validate_upload_filename(filename: str) -> tuple[str, str]:
-    """校验上传文件名安全性与扩展名白名单，返回规范化文件名及预期媒体类型。"""
+    """校验上传文件名安全性与高危可执行黑名单，返回规范化文件名及预期媒体类型。"""
     cleaned = filename.strip()
     if not cleaned or len(cleaned) > 255 or cleaned in {".", ".."}:
         raise ArtifactValidationError("文件名无效")
     if Path(cleaned).name != cleaned or any(ord(char) < 32 for char in cleaned) or "\\" in cleaned:
         raise ArtifactValidationError("文件名包含非法字符")
     suffix = Path(cleaned).suffix.lower()
-    media_type = MEDIA_TYPES.get(suffix)
-    if media_type is None:
+    if suffix in BLOCKED_FILE_EXTENSIONS:
         raise ArtifactValidationError("不支持的文件格式")
-    return cleaned, media_type
+    return cleaned, _guess_media_type(cleaned)
 
 
 def generated_max_bytes(settings: ArtifactStorageSettings | None = None) -> int:
@@ -385,6 +473,27 @@ def _verify_png_chunks(path: Path, *, max_bytes: int = MAX_UPLOAD_IMAGE_BYTES) -
             raise ArtifactValidationError("PNG 文件缺少结束块")
 
 
+def _validate_zip_archive(path: Path) -> None:
+    """仅读取 ZIP 中央目录（零解压）：校验合法 ZIP 魔数、防 Zip Bomb（条目数与总解压体积）及路径穿越。"""
+    try:
+        with zipfile.ZipFile(path) as archive:
+            infos = archive.infolist()
+            if len(infos) > ZIP_MAX_ENTRIES:
+                raise ArtifactValidationError(f"ZIP 条目数量超过上限（{ZIP_MAX_ENTRIES}）")
+            total_uncompressed = 0
+            for info in infos:
+                parts = Path(info.filename).parts
+                if info.filename.startswith("/") or ".." in parts or "\\" in info.filename:
+                    raise ArtifactValidationError("ZIP 文件包含非法路径")
+                total_uncompressed += max(0, int(info.file_size))
+                if total_uncompressed > ZIP_MAX_UNCOMPRESSED_BYTES:
+                    raise ArtifactValidationError("ZIP 解压后总大小超过安全上限")
+    except ArtifactValidationError:
+        raise
+    except (zipfile.BadZipFile, RuntimeError, OSError, EOFError, zlib.error, NotImplementedError) as exc:
+        raise ArtifactValidationError("ZIP 文件损坏或不可读取") from exc
+
+
 def validate_file(
     path: Path,
     filename: str,
@@ -397,12 +506,15 @@ def validate_file(
     if Path(filename).name != filename or any(ord(char) < 32 for char in filename) or "\\" in filename:
         raise ArtifactValidationError("文件名包含非法字符")
     suffix = Path(filename).suffix.lower()
+    if generated:
+        if not is_generated_filename_allowed(filename):
+            raise ArtifactValidationError("不支持的文件格式")
+    elif suffix in BLOCKED_FILE_EXTENSIONS:
+        raise ArtifactValidationError("不支持的文件格式")
+
     spec = MEDIA_FORMAT_REGISTRY.get(suffix)
     if spec is None:
-        raise ArtifactValidationError("不支持的文件格式")
-    allowed = spec.allow_generated if generated else spec.allow_upload
-    if not allowed:
-        raise ArtifactValidationError("不支持的文件格式")
+        return _guess_media_type(filename)
 
     if spec.validator_kind == "utf8_text":
         try:
@@ -438,6 +550,8 @@ def validate_file(
             raise ArtifactValidationError("图片损坏或不可读取") from exc
     elif spec.validator_kind == "office_zip":
         _validate_office_zip_structure(path, required_entry=spec.office_required_entry)
+    elif spec.validator_kind == "zip":
+        _validate_zip_archive(path)
     else:
         raise ArtifactValidationError("不支持的文件格式")
     return spec.media_type

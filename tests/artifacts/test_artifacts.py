@@ -308,3 +308,106 @@ async def test_presigned_upload_lifecycle_limits_abort_gc_and_runtime_limits(
             assert stale_after is not None
             assert stale_after.state == ArtifactState.DELETED
             assert stale_after.is_deleted == 1
+
+
+@pytest.mark.anyio
+async def test_denylist_zip_validation_safe_inline_and_non_text_sandbox_context(tmp_path: Path, fake_s3) -> None:
+    """验证高危黑名单拦截、ZIP 零解压安全校验、通用格式放行、HTML 防 XSS 强制 attachment，以及压缩包直通沙箱上下文。"""
+    import io
+    import zipfile
+    from uuid import uuid4
+
+    from app.services.artifacts.context import load_model_attachment_context
+
+    def _make_zip(entries: dict[str, bytes]) -> bytes:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for name, content in entries.items():
+                zf.writestr(name, content)
+        return buf.getvalue()
+
+    async with v2_test_env(
+        tmp_path,
+        db_name="artifacts-formats.db",
+        users=(TestUserSpec(id=1, username="fmt-owner", role=UserRole.USER),),
+        seed_default_model=True,
+        seed_default_agent=True,
+    ) as env:
+        client = env.client
+        h1 = env.auth("fmt-owner")
+
+        # 1. 高危可执行扩展名在 init 阶段直接拒绝（422）
+        for blocked_name in ("virus.exe", "run.bat", "lib.dll", "setup.msi"):
+            resp = await client.post(
+                "/api/v2/artifacts/uploads/init",
+                headers=h1,
+                json={"filename": blocked_name, "byte_size": 16},
+            )
+            assert resp.status_code == 422, f"{blocked_name} should be blocked: {resp.text}"
+
+        # 2. 合法 .zip 上传成功并转 READY
+        good_zip = _make_zip({"data/report.csv": b"k,v\na,1\n"})
+        zip_art = await presigned_upload_file(client, h1, "bundle.zip", good_zip, content_type="application/zip")
+        assert zip_art["state"] == "ready"
+        assert zip_art["media_type"] == "application/zip"
+
+        # 3. 损坏 ZIP 与含路径穿越（Zip Slip）的 ZIP 在 complete 阶段拒绝（422）并自动清理 S3 对象
+        for bad_name, bad_bytes in (
+            ("corrupt.zip", b"not-a-valid-zip"),
+            ("slip.zip", _make_zip({"../escape.txt": b"boom"})),
+        ):
+            init_resp = await client.post(
+                "/api/v2/artifacts/uploads/init",
+                headers=h1,
+                json={"filename": bad_name, "byte_size": len(bad_bytes)},
+            )
+            assert init_resp.status_code == 201, init_resp.text
+            init_data = init_resp.json()
+            bucket, key = put_presigned_upload(init_data["upload_url"], bad_bytes)
+            comp_resp = await client.post(f"/api/v2/artifacts/uploads/{init_data['artifact_id']}/complete", headers=h1)
+            assert comp_resp.status_code == 422, f"{bad_name} should fail complete: {comp_resp.text}"
+            assert not fake_s3.exists(bucket, key)
+
+        # 4. 通用办公/代码/数据格式（.xls / .py / .parquet / .html）可正常上传
+        for fname, payload in (
+            ("legacy.xls", b"\xd0\xcf\x11\xe0legacy-xls"),
+            ("script.py", b"print('ok')\n"),
+            ("table.parquet", b"PAR1dummy-parquet"),
+        ):
+            uploaded = await presigned_upload_file(client, h1, fname, payload)
+            assert uploaded["state"] == "ready"
+
+        html_art = await presigned_upload_file(client, h1, "page.html", b"<html><script>alert(1)</script></html>")
+        assert html_art["state"] == "ready"
+        # HTML 即使请求 disposition=inline 也必须强制降级为 attachment（防 XSS）
+        dl_html = await client.get(f"/api/v2/artifacts/{html_art['id']}/content?disposition=inline", headers=h1)
+        assert dl_html.status_code == 200
+        assert dl_html.headers["content-disposition"].startswith("attachment;")
+        assert dl_html.headers["x-content-type-options"] == "nosniff"
+
+        # 5. 会话提交携带 .zip 于 artifact_ids 与 context_artifact_ids 不再报 422，并输出 /input/*.zip 沙箱清单
+        sess = await client.post("/api/v2/sessions", headers=h1, json={"title": "ZIP 分析"})
+        assert sess.status_code == 201
+        sid = sess.json()["id"]
+        run_resp = await client.post(
+            f"/api/v2/sessions/{sid}/runs",
+            headers={**h1, "Idempotency-Key": str(uuid4())},
+            json={
+                "input_text": "请解压并分析 bundle.zip",
+                "artifact_ids": [zip_art["id"]],
+                "context_artifact_ids": [zip_art["id"]],
+            },
+        )
+        assert run_resp.status_code == 201, run_resp.text
+        run_id = run_resp.json()["id"]
+        async with env.sessions() as db:
+            ctx_text = await load_model_attachment_context(
+                db,
+                run_id,
+                1,
+                settings=get_config().to_artifact_settings(),
+                has_code_sandbox=True,
+            )
+        assert ctx_text is not None
+        assert "/input/bundle.zip" in ctx_text
+        assert "压缩包或非纯文本格式" in ctx_text

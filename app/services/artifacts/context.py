@@ -111,12 +111,10 @@ def check_context_files(
     supports_vision: bool,
     settings: ArtifactStorageSettings | None = None,
 ) -> int:
-    """控制面轻校验：仅校验附件格式白名单、视觉能力、图片/文档数量与纯文本元数据大小，零对象存储 I/O 与零同步文档提取。"""
+    """控制面轻校验：仅校验视觉能力、图片/文档数量与纯文本元数据大小（压缩包或非纯文本格式跳过内联，直通沙箱 /input/）。"""
     context = [item for item in artifacts if item.id in context_ids]
     images = [item for item in context if item.media_type in IMAGE_CONTEXT_MEDIA_TYPES]
     text_docs = [item for item in context if item.media_type in CONTEXT_MEDIA_TYPES]
-    if any(item.media_type not in CONTEXT_MEDIA_TYPES | IMAGE_CONTEXT_MEDIA_TYPES for item in context):
-        raise ArtifactValidationError("附件格式不能进入模型上下文")
     if images and not supports_vision:
         raise ArtifactConflictError("当前模型未验证视觉能力，请切换模型或取消图片上下文")
     if len(images) > 2:
@@ -386,6 +384,14 @@ async def load_model_attachment_context(
                         item,
                         sandbox_name=sandbox_names[reference.artifact_id],
                         notice="文件已挂载至只读目录 sandbox_path，请按需使用 read_file 或代码沙箱读取处理。",
+                    )
+                )
+            elif item.media_type not in CONTEXT_MEDIA_TYPES:
+                ordered_chunks.append(
+                    _format_non_inlined_manifest(
+                        item,
+                        sandbox_name=sandbox_names[reference.artifact_id],
+                        notice="该文件为压缩包或非纯文本格式，已挂载至只读目录 sandbox_path，请使用代码沙箱或工具按需读取处理。",
                     )
                 )
             else:
