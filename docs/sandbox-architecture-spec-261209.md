@@ -26,7 +26,7 @@
   - `Shell` 与 `execute_python`（[app/services/tools/builtin/code_execution.py](../app/services/tools/builtin/code_execution.py)）：在隔离工作区执行受控 Shell 命令（`run_command`，拦截危险系统命令）与 Python 数据分析/绘图/文档生成；
   - `Skills`（[app/services/skills/tool_source.py](../app/services/skills/tool_source.py)）：`load_capability`、`read_skill_file`；
   - `Planning`（`RunPlanStore`）、`AskUser`（`ask_user_question`）、`ToolOutputLimits`（超过 16,000 字符溢出至工作区或有界截断）与 `ToolSearch`（`search_tools` CJK 按需工具检索）。
-- **`/workspace/output/` 自动交付发布**：运行结束前（租约有效期内），[app/services/tools/builtin/workspace.py](../app/services/tools/builtin/workspace.py) 的 `publish_workspace_output_deliverables` 自动扫描 `/workspace/output/`，将合规交付文件持久化为 `READY` 正式产物并触发 `ARTIFACT_PUBLISHED` 与 SSE `y-point.resource` 通知；未实际冷启动沙箱或 `readonly` 模式下直接零开销跳过。
+- **`present_files` 显式发布与 `/workspace/output/` 自动交付发布**：[app/services/tools/builtin/workspace.py](../app/services/tools/builtin/workspace.py) 通过共享内核（`_publish_single_workspace_file`）同时支持运行中显式调用 `present_files` 即时发布 `/workspace/` 内指定文件，以及运行结束前（租约有效期内）由 `publish_workspace_output_deliverables` 自动扫描 `/workspace/output/` 兜底发布，统一持久化为 `READY` 正式产物并触发 `ARTIFACT_PUBLISHED` 与 SSE `y-point.resource` 通知（同轮自动幂等去重；未实际冷启动沙箱或 `readonly` 模式下自动跳过并剥离 `present_files` 工具）。
 
 ## 3. 会话级沙箱租约与休眠快照状态机
 

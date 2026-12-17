@@ -193,6 +193,16 @@ def summarize_tool_call_activity(
         src = _basename_label(args.get("source_path") or args.get("src"), 24)
         dst = _basename_label(args.get("destination_path") or args.get("target_path") or args.get("dst"), 24)
         summary = f"移动文件 {src} → {dst}" if src and dst else "移动工作区文件"
+    elif tool_name == "present_files":
+        raw_paths = args.get("paths")
+        valid_paths = [p for p in raw_paths if isinstance(p, str) and p.strip()] if isinstance(raw_paths, list) else []
+        first = _basename_label(valid_paths[0]) if valid_paths else ""
+        if first and len(valid_paths) > 1:
+            summary = f"发布交付文件 {first} 等 {len(valid_paths)} 个文件"
+        elif first:
+            summary = f"发布交付文件 {first}"
+        else:
+            summary = "发布交付文件"
     elif tool_name in ("list_files", "find_files", "glob_workspace_files"):
         pat = _short_label(args.get("glob") or args.get("pattern"), 40)
         summary = f"查找文件 {pat}" if pat else "查找工作区文件"

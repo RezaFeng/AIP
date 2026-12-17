@@ -124,6 +124,13 @@ _MOVE_WORKSPACE_ENTRY = ToolCatalogEntry(
     tier="system",
     prompt_group="sandbox",
 )
+_PRESENT_FILES_ENTRY = ToolCatalogEntry(
+    model_name="present_files",
+    display_name="发布交付文件",
+    description="将 /workspace 中指定的一个或多个最终成果文件立即发布为用户可下载的交付物（拒绝操作只读 /input 与 /skills）",
+    tier="system",
+    prompt_group="sandbox",
+)
 
 
 def _resolve_writable_relpath(raw_path: str) -> str:
@@ -138,10 +145,10 @@ def _resolve_writable_relpath(raw_path: str) -> str:
         raise ModelRetry(str(exc)) from None
 
 
-async def _acquire_run_workspace(
+async def _acquire_run_workspace_context(
     context: ToolContext,
     manager: SandboxSessionManager,
-) -> Workspace:
+) -> tuple[AgentRun, Workspace, SandboxWorkspaceCapability]:
     async with context.sessions() as db:
         run = await context.require_active(db, enabled=lambda current: current.id == context.run_id)
     backend = SandboxWorkspaceBackend(
@@ -150,7 +157,16 @@ async def _acquire_run_workspace(
         run=run,
         settings=context.settings,
     )
-    return wrap_run_workspace(backend, readonly=is_readonly_workspace_run(run))
+    workspace = wrap_run_workspace(backend, readonly=is_readonly_workspace_run(run))
+    return run, workspace, SandboxWorkspaceCapability(workspace, backend=backend)
+
+
+async def _acquire_run_workspace(
+    context: ToolContext,
+    manager: SandboxSessionManager,
+) -> Workspace:
+    _, workspace, _ = await _acquire_run_workspace_context(context, manager)
+    return workspace
 
 
 def _resolve_publishable_workspace(
@@ -247,6 +263,64 @@ async def _collect_output_files(workspace: Workspace, directory: str, found: lis
             found.append(entry)
 
 
+async def _publish_single_workspace_file(
+    sessions: async_sessionmaker[AsyncSession],
+    run: AgentRun,
+    lease_token: str,
+    workspace: Workspace,
+    capability: SandboxWorkspaceCapability | None,
+    *,
+    workspace_path: str,
+    source_path: str,
+    delivery_name: str,
+    known_size: int | None,
+    active: AppSettings,
+    prior_source_paths: set[str] | None = None,
+    prior_digests: set[tuple[str, str]] | None = None,
+) -> dict[str, Any] | None:
+    """将工作区内的单个文件校验、读取并发布为 READY 交付物（返回 None 表示命中跨轮去重跳过）。"""
+    filename = PurePosixPath(workspace_path).name
+    suffix = Path(filename).suffix.lower()
+    if not is_generated_filename_allowed(filename):
+        raise ArtifactValidationError(f"不支持发布的文件格式（{suffix or '无扩展名'}）")
+    max_bytes = generated_max_bytes(active.artifact)
+    max_mib = max(1, max_bytes // (1024 * 1024))
+    if known_size is not None:
+        if known_size <= 0:
+            raise ArtifactValidationError("文件为空")
+        if known_size > max_bytes:
+            raise ArtifactValidationError(f"超过单交付物大小上限（{max_mib} MiB）")
+
+    async with _open_publishable_file(workspace, capability, workspace_path, max_bytes=max_bytes) as readable_path:
+        precomputed_stat: tuple[int, str] | None = None
+        if prior_source_paths and prior_digests and source_path in prior_source_paths:
+            precomputed_stat = await asyncio.to_thread(hash_local_file, readable_path)
+            if (source_path, precomputed_stat[1]) in prior_digests:
+                return None
+        artifact = await stage_generated_artifact_from_path(
+            sessions,
+            run.id,
+            run.owner_id,
+            lease_token,
+            delivery_name,
+            readable_path,
+            publish_ready=True,
+            visibility=ArtifactVisibility.DELIVERABLE,
+            source_path=source_path,
+            precomputed_stat=precomputed_stat,
+            settings=active.artifact,
+            redis_enabled=active.run.redis_enabled,
+        )
+    return {
+        "artifact_id": artifact.id,
+        "filename": artifact.filename,
+        "media_type": artifact.media_type,
+        "byte_size": int(artifact.byte_size or 0),
+        "visibility": artifact.visibility or ArtifactVisibility.DELIVERABLE.value,
+        "source_path": artifact.source_path,
+    }
+
+
 async def publish_workspace_output_deliverables(
     sessions: async_sessionmaker[AsyncSession],
     run: AgentRun,
@@ -286,8 +360,6 @@ async def publish_workspace_output_deliverables(
     prior_source_paths = {sp for sp, _ in prior_digests}
 
     active = settings if settings is not None else AppSettings()
-    max_bytes = generated_max_bytes(active.artifact)
-    max_mib = max(1, max_bytes // (1024 * 1024))
     used_names: set[str] = set()
     published: list[dict[str, Any]] = []
     output_prefix = f"{WORKSPACE_OUTPUT_DIR}/"
@@ -307,43 +379,23 @@ async def publish_workspace_output_deliverables(
         if not entry.path.startswith(output_prefix):
             continue
         rel_under_output = entry.path[len(output_prefix) :]
-        suffix = Path(entry.name).suffix.lower()
-        if not is_generated_filename_allowed(entry.name):
-            logger.debug("跳过不支持自动发布的交付文件扩展名 run_id={} path={}", run.id, entry.path)
-            _record_skipped(entry, entry.size, f"不支持自动发布的文件格式（{suffix or '无扩展名'}）")
-            continue
-        if entry.size is not None and entry.size <= 0:
-            logger.warning("跳过空交付物 run_id={} path={} size={}", run.id, entry.path, entry.size)
-            _record_skipped(entry, entry.size, "文件为空")
-            continue
-        if entry.size is not None and entry.size > max_bytes:
-            logger.warning("跳过超限交付物 run_id={} path={} size={} limit={}", run.id, entry.path, entry.size, max_bytes)
-            _record_skipped(entry, entry.size, f"超过单交付物大小上限（{max_mib} MiB）")
-            continue
         source_path = f"output/{rel_under_output}"
+        delivery_name = _unique_delivery_filename(rel_under_output, used_names)
         try:
-            async with _open_publishable_file(workspace, capability, entry.path, max_bytes=max_bytes) as readable_path:
-                precomputed_stat: tuple[int, str] | None = None
-                if source_path in prior_source_paths:
-                    precomputed_stat = await asyncio.to_thread(hash_local_file, readable_path)
-                    if (source_path, precomputed_stat[1]) in prior_digests:
-                        logger.debug("跳过与历史已完成轮次内容一致的交付物 run_id={} path={}", run.id, entry.path)
-                        continue
-                delivery_name = _unique_delivery_filename(rel_under_output, used_names)
-                artifact = await stage_generated_artifact_from_path(
-                    sessions,
-                    run.id,
-                    run.owner_id,
-                    lease_token,
-                    delivery_name,
-                    readable_path,
-                    publish_ready=True,
-                    visibility=ArtifactVisibility.DELIVERABLE,
-                    source_path=source_path,
-                    precomputed_stat=precomputed_stat,
-                    settings=active.artifact,
-                    redis_enabled=active.run.redis_enabled,
-                )
+            item = await _publish_single_workspace_file(
+                sessions,
+                run,
+                lease_token,
+                workspace,
+                capability,
+                workspace_path=entry.path,
+                source_path=source_path,
+                delivery_name=delivery_name,
+                known_size=entry.size,
+                active=active,
+                prior_source_paths=prior_source_paths,
+                prior_digests=prior_digests,
+            )
         except ArtifactValidationError as exc:
             logger.warning("自动发布工作区交付物校验失败 run_id={} path={} reason={}", run.id, entry.path, exc)
             _record_skipped(entry, entry.size, str(exc))
@@ -360,16 +412,10 @@ async def publish_workspace_output_deliverables(
             logger.opt(exception=exc).error("自动发布交付物异常（已单文件隔离降级） run_id={} path={} err={}", run.id, entry.path, type(exc).__name__)
             _record_skipped(entry, entry.size, "交付物持久化异常，请稍后重试")
             continue
-        published.append(
-            {
-                "artifact_id": artifact.id,
-                "filename": artifact.filename,
-                "media_type": artifact.media_type,
-                "byte_size": int(artifact.byte_size or 0),
-                "visibility": artifact.visibility or ArtifactVisibility.DELIVERABLE.value,
-                "source_path": artifact.source_path,
-            }
-        )
+        if item is None:
+            logger.debug("跳过与历史已完成轮次内容一致的交付物 run_id={} path={}", run.id, entry.path)
+            continue
+        published.append(item)
     return published
 
 
@@ -381,6 +427,14 @@ class _MoveWorkspaceFileArgs(BaseModel):
     source_path: str = Field(description="相对于 /workspace 的源文件路径")
     destination_path: str = Field(description="相对于 /workspace 的目标文件路径（自动创建父目录）")
     overwrite: bool = Field(default=False, description="为 True 时允许覆盖已存在的目标文件；为 False（默认）时目标已存在则拒绝")
+
+
+class _PresentFilesArgs(BaseModel):
+    paths: list[str] = Field(
+        min_length=1,
+        max_length=MAX_AUTO_PUBLISH_DELIVERABLES,
+        description="待发布给用户下载的文件路径列表（相对于 /workspace 或以 /workspace/ 开头，每次最多 20 个，不支持目录以及只读 /input、/skills 路径）",
+    )
 
 
 def delete_workspace_file_tool(context: ToolContext) -> Tool[Any]:
@@ -465,6 +519,99 @@ def move_workspace_file_tool(context: ToolContext) -> Tool[Any]:
     )
 
 
+def present_files_tool(context: ToolContext) -> Tool[Any]:
+    manager = context.require_sandbox_manager()
+
+    async def present_files(ctx: ToolContext, args: dict[str, Any]) -> str:
+        active_manager = ctx.sandbox_manager if ctx.sandbox_manager is not None else manager
+        run, workspace, capability = await _acquire_run_workspace_context(ctx, active_manager)
+        if is_readonly_workspace_run(run):
+            raise ModelRetry("当前工作区为只读模式，无法发布交付文件")
+
+        raw_paths = args.get("paths") or []
+        seen_relpaths: set[str] = set()
+        used_names: set[str] = set()
+        published: list[dict[str, Any]] = []
+        failed: list[dict[str, str]] = []
+
+        for raw_path in raw_paths:
+            try:
+                rel_posix = _resolve_writable_relpath(raw_path)
+            except ModelRetry as exc:
+                failed.append({"path": str(raw_path), "reason": str(exc)})
+                continue
+            if rel_posix in seen_relpaths:
+                continue
+            seen_relpaths.add(rel_posix)
+
+            workspace_path = f"/workspace/{rel_posix}"
+            rel_for_name = rel_posix[len("output/") :] if rel_posix.startswith("output/") else rel_posix
+            delivery_name = _unique_delivery_filename(rel_for_name, used_names)
+
+            try:
+                entry = await workspace.stat(workspace_path)
+            except WorkspaceReadOnlyError as exc:
+                raise ModelRetry(str(exc)) from None
+            except FileNotFoundError:
+                failed.append({"path": workspace_path, "reason": f"工作区文件不存在：{rel_posix}"})
+                continue
+            except (PermissionError, OSError, SandboxExecutionError, ValueError) as exc:
+                failed.append({"path": workspace_path, "reason": f"读取文件元信息失败：{exc}"})
+                continue
+
+            if entry.is_dir:
+                failed.append({"path": workspace_path, "reason": f"不支持发布目录：{rel_posix}"})
+                continue
+
+            try:
+                item = await _publish_single_workspace_file(
+                    ctx.sessions,
+                    run,
+                    ctx.lease_token,
+                    workspace,
+                    capability,
+                    workspace_path=workspace_path,
+                    source_path=rel_posix,
+                    delivery_name=delivery_name,
+                    known_size=entry.size,
+                    active=ctx.settings,
+                )
+            except ArtifactValidationError as exc:
+                reason = str(exc)
+                if "同名生成文件内容冲突" in reason:
+                    reason = f"{reason}（本轮已发布过同名交付物，如需发布更新版本请另存为新文件名后重试）"
+                failed.append({"path": workspace_path, "reason": reason})
+                continue
+            except ValueError as exc:
+                failed.append({"path": workspace_path, "reason": str(exc)})
+                continue
+            except (FileNotFoundError, IsADirectoryError, PermissionError, OSError, SandboxExecutionError) as exc:
+                logger.opt(exception=exc).warning("present_files 读取工作区文件失败 run_id={} path={} err={}", run.id, workspace_path, type(exc).__name__)
+                failed.append({"path": workspace_path, "reason": f"读取工作区文件失败（{type(exc).__name__}）"})
+                continue
+
+            if item is not None:
+                published.append({**item, "workspace_path": workspace_path})
+
+        if not published and failed:
+            detail = "；".join(f"{item['path']}: {item['reason']}" for item in failed)
+            raise ModelRetry(f"交付文件发布失败：{detail}")
+
+        return json.dumps({"published": published, "failed": failed}, ensure_ascii=False)
+
+    return make_native_tool(
+        name=_PRESENT_FILES_ENTRY.model_name,
+        description=(
+            "将 /workspace 中指定的一个或多个最终成果文件立即发布为用户可下载的交付物"
+            "（写入 /workspace/output/ 的文件在运行结束时也会自动发布，同一轮重复发布自动幂等去重；"
+            "不支持目录与只读 /input、/skills 路径）。"
+        ),
+        handler=present_files,
+        args_model=_PresentFilesArgs,
+        base_context=context,
+    )
+
+
 class WorkspaceToolSource:
     """基于 pydantic_ai_harness.FileSystem + 原生 WorkspaceBackend 的沙箱工作区工具源。"""
 
@@ -473,6 +620,7 @@ class WorkspaceToolSource:
         *_NATIVE_FS_WRITE_ENTRIES,
         _DELETE_WORKSPACE_ENTRY,
         _MOVE_WORKSPACE_ENTRY,
+        _PRESENT_FILES_ENTRY,
     )
 
     async def capabilities(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[AbstractCapability[Any]]:
@@ -572,6 +720,18 @@ class WorkspaceToolSource:
                     staged=True,
                     display_name=_MOVE_WORKSPACE_ENTRY.display_name,
                     prompt_group=_MOVE_WORKSPACE_ENTRY.prompt_group,
+                    uses_execution_slot=False,
+                ),
+                ToolSpec(
+                    name=_PRESENT_FILES_ENTRY.model_name,
+                    factory=present_files_tool,
+                    enabled=lambda current: current.id == run.id,
+                    requires_approval=False,
+                    effect=ToolEffect.WRITE,
+                    recovery=RecoveryPolicy.IDEMPOTENT,
+                    staged=True,
+                    display_name=_PRESENT_FILES_ENTRY.display_name,
+                    prompt_group=_PRESENT_FILES_ENTRY.prompt_group,
                     uses_execution_slot=False,
                 ),
             )

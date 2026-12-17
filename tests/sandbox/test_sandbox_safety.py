@@ -202,7 +202,7 @@ async def test_readonly_workspace_mode_strips_writes_and_shell_but_keeps_execute
                 assert isinstance(rw_ws_caps[1], FileSystem) and rw_ws_caps[1].read_only is False
 
                 rw_ws_specs = {s.name for s in await ws_source.specs(db, loaded_rw, context=src_ctx)}
-                assert {"write_file", "edit_file", "create_directory", "delete_workspace_file", "move_workspace_file"} <= rw_ws_specs
+                assert {"write_file", "edit_file", "create_directory", "delete_workspace_file", "move_workspace_file", "present_files"} <= rw_ws_specs
 
                 rw_code_caps = await code_source.capabilities(db, loaded_rw, context=src_ctx)
                 assert len(rw_code_caps) == 1 and isinstance(rw_code_caps[0], Shell)

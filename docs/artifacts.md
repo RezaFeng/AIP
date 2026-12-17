@@ -29,6 +29,6 @@
 
 ## 3. 交付物自动发布与关联查询
 
-- **`/workspace/output/` 自动发布**：当启用了可写会话沙箱时，模型只需将最终报告、表格、图表或源码写入 `/workspace/output/`；运行完成前由 [app/services/tools/builtin/workspace.py](../app/services/tools/builtin/workspace.py) 的 `publish_workspace_output_deliverables` 自动扫描合规文件并提交为 `ArtifactState.READY` 正式交付物（写入 `ARTIFACT_PUBLISHED` 事件，触发 SSE `y-point.resource` / `y-point.subagent-resource` 通知前端刷新文件列表）。
+- **`present_files` 显式发布与 `/workspace/output/` 自动发布**：当启用了可写会话沙箱时，[app/services/tools/builtin/workspace.py](../app/services/tools/builtin/workspace.py) 提供同一套幂等发布内核（`_publish_single_workspace_file` -> `stage_generated_artifact_from_path`）的两种互补触发方式：模型可随时调用 `present_files` 立即发布 `/workspace/` 内任意路径的最终交付物（即时反馈校验错误供自愈），也可直接将报告、表格、图表或源码写入 `/workspace/output/`，由运行完成前的 `publish_workspace_output_deliverables` 兜底扫描发布为 `ArtifactState.READY` 正式交付物（写入 `ARTIFACT_PUBLISHED` 事件，触发 SSE `y-point.resource` / `y-point.subagent-resource` 通知前端刷新文件列表；同一轮内已发布文件按 `(run_id, publication_key, sha256)` 自动幂等去重）。
 - **子代理超长输出无损落盘**：委派子代理产出超过 16,000 字符的最终回答时，[app/services/sessions/delegation.py](../app/services/sessions/delegation.py) 通过 `save_deliverable_text` 自动将其无损持久化为 `READY` 正式交付物。
 - **消息关联与统一查询**：上传附件通过 `yp_agent_message_attachment` 关联用户消息并标记 `included_in_context`；交付物关联助手消息并附带同轮 `context_artifact_ids`，可通过 `GET /api/v2/runs/{run_id}/artifacts`（支持 `include_children=true`）与 `GET /api/v2/sessions/{session_id}/files` 统一查询。

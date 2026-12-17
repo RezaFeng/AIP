@@ -1,11 +1,13 @@
 # -*- coding: utf-8 -*-
 """Turn 级交付聚合、产物可见性分层、/workspace/output/ 自动发布与会话文件总览测试。"""
 
+import json
 from pathlib import Path
 from typing import Any, cast
 from uuid import uuid4
 
 from loguru import logger
+from pydantic_ai.exceptions import ModelRetry
 import pytest
 from sqlalchemy import select
 
@@ -23,9 +25,10 @@ from app.services.runs.lifecycle import claim_run, complete_run, create_run, fai
 from app.services.sandbox.sessions import SandboxSessionManager
 from app.services.sandbox.workspace import SandboxWorkspaceBackend, SandboxWorkspaceCapability, wrap_run_workspace
 import app.services.tools.builtin.workspace as workspace_tools_mod
-from app.services.tools.builtin.workspace import publish_workspace_output_deliverables
-from app.services.tools.registry import ResolvedToolset
+from app.services.tools.builtin.workspace import present_files_tool, publish_workspace_output_deliverables
+from app.services.tools.registry import ResolvedToolset, ToolContext
 from tests.sessions._helpers import session_test_env
+from tests.support.models import invoke_tool
 from tests.support.v2 import TestUserSpec
 
 _USERS = (
@@ -593,3 +596,125 @@ async def test_handle_execution_exception_logs_runtime_error_with_traceback(tmp_
         assert exc_info is not None
         assert exc_info.type is PermissionError
         assert exc_info.traceback is not None
+
+
+@pytest.mark.anyio
+async def test_present_files_tool_and_output_auto_publish_idempotency(tmp_path: Path) -> None:
+    """验证 present_files 即时发布、与 /workspace/output/ 自动发布同轮幂等去重、负向校验与只读拦截。"""
+    settings = AppSettings(
+        artifact=ArtifactStorageSettings(),
+        code_sandbox=CodeSandboxSettings(backend="bwrap", storage_dir=str(tmp_path / "sandbox-present-files")),
+    )
+    async with session_test_env(tmp_path, _USERS) as env:
+        client = env.client
+        owner_headers = env.auth("deliv-owner")
+
+        created = await client.post("/api/v2/sessions", headers=owner_headers, json={"title": "present_files 测试"})
+        assert created.status_code == 201
+        session_id = created.json()["id"]
+
+        run_resp = await client.post(
+            f"/api/v2/sessions/{session_id}/runs",
+            headers={**owner_headers, "Idempotency-Key": str(uuid4())},
+            json={"input_text": "生成报告并立即发布"},
+        )
+        assert run_resp.status_code == 201
+        async with env.sessions.begin() as db:
+            run = await claim_run(db, run_resp.json()["id"])
+            assert run.lease_token is not None
+            lease = run.lease_token
+
+        manager = SandboxSessionManager(settings=settings)
+        try:
+            backend = SandboxWorkspaceBackend(manager=manager, sessions=env.sessions, run=run, settings=settings)
+            ws = wrap_run_workspace(backend, readonly=False)
+            cap = SandboxWorkspaceCapability(ws, backend=backend)
+
+            await ws.write_bytes("/workspace/reports/final.md", b"# Final Report\n")
+            await ws.write_bytes("/workspace/output/summary.md", b"# Summary\n")
+            await ws.write_bytes("/workspace/empty.txt", b"")
+            await ws.write_bytes("/workspace/bad.exe", b"MZ")
+            await ws.write_bytes("/workspace/reports/extra.md", b"# Extra\n")
+
+            ctx = ToolContext(env.sessions, run.id, run.owner_id, lease, settings=settings, sandbox_manager=manager)
+            presenter = present_files_tool(ctx)
+
+            # 1. 一次发布 /workspace/reports/final.md（非 output 目录）和 /workspace/output/summary.md
+            raw_out = await invoke_tool(
+                presenter,
+                ctx,
+                {"paths": ["/workspace/reports/final.md", "/workspace/output/summary.md"]},
+            )
+            payload = json.loads(raw_out)
+            assert payload["failed"] == []
+            assert {item["filename"] for item in payload["published"]} == {"final.md", "summary.md"}
+            assert {item["workspace_path"] for item in payload["published"]} == {
+                "/workspace/reports/final.md",
+                "/workspace/output/summary.md",
+            }
+
+            async with env.sessions() as db:
+                artifacts = (await db.scalars(select(Artifact).where(Artifact.run_id == run.id))).all()
+                events = (
+                    await db.scalars(
+                        select(AgentRunEvent).where(
+                            AgentRunEvent.run_id == run.id,
+                            AgentRunEvent.event_type == RunEventType.ARTIFACT_PUBLISHED,
+                        )
+                    )
+                ).all()
+            assert len(artifacts) == 2
+            assert all(a.state == ArtifactState.READY and a.visibility == ArtifactVisibility.DELIVERABLE.value for a in artifacts)
+            assert len(events) == 2
+            by_name = {a.filename: a for a in artifacts}
+            assert await read_blob(by_name["final.md"].storage_key, max_bytes=1024, settings=settings.artifact) == b"# Final Report\n"
+            assert await read_blob(by_name["summary.md"].storage_key, max_bytes=1024, settings=settings.artifact) == b"# Summary\n"
+
+            # 2. 同一轮结束时调用 publish_workspace_output_deliverables 扫描 /workspace/output/ 应完全幂等
+            auto_pub = await publish_workspace_output_deliverables(env.sessions, run, lease, [cap], settings=settings)
+            assert [item["filename"] for item in auto_pub] == ["summary.md"]
+            assert auto_pub[0]["artifact_id"] == by_name["summary.md"].id
+            async with env.sessions() as db:
+                artifacts_after = (await db.scalars(select(Artifact).where(Artifact.run_id == run.id))).all()
+                events_after = (
+                    await db.scalars(
+                        select(AgentRunEvent).where(
+                            AgentRunEvent.run_id == run.id,
+                            AgentRunEvent.event_type == RunEventType.ARTIFACT_PUBLISHED,
+                        )
+                    )
+                ).all()
+            assert len(artifacts_after) == 2
+            assert len(events_after) == 2
+
+            # 3. 负向校验：/input、/skills、缺失文件、目录、空文件、黑名单后缀全部触发 ModelRetry
+            with pytest.raises(ModelRetry, match="/input"):
+                await invoke_tool(presenter, ctx, {"paths": ["/input/foo.txt"]})
+            with pytest.raises(ModelRetry, match="/skills"):
+                await invoke_tool(presenter, ctx, {"paths": ["/skills/demo/SKILL.md"]})
+            with pytest.raises(ModelRetry, match="不存在"):
+                await invoke_tool(presenter, ctx, {"paths": ["reports/missing.md"]})
+            with pytest.raises(ModelRetry, match="目录"):
+                await invoke_tool(presenter, ctx, {"paths": ["reports"]})
+            with pytest.raises(ModelRetry, match="为空"):
+                await invoke_tool(presenter, ctx, {"paths": ["empty.txt"]})
+            with pytest.raises(ModelRetry, match="不支持发布的文件格式"):
+                await invoke_tool(presenter, ctx, {"paths": ["bad.exe"]})
+
+            # 4. 部分成功 + 部分失败：单文件隔离，不抛异常
+            partial = json.loads(
+                await invoke_tool(presenter, ctx, {"paths": ["reports/extra.md", "reports/nope.md"]})
+            )
+            assert [item["filename"] for item in partial["published"]] == ["extra.md"]
+            assert len(partial["failed"]) == 1
+            assert partial["failed"][0]["path"] == "/workspace/reports/nope.md"
+
+            # 5. 只读模式运行调用 present_files_tool 拒绝发布
+            async with env.sessions.begin() as db:
+                db_run = await db.get(AgentRun, run.id)
+                assert db_run is not None
+                db_run.workspace_mode = AgentWorkspaceMode.READONLY.value
+            with pytest.raises(ModelRetry, match="只读"):
+                await invoke_tool(presenter, ctx, {"paths": ["reports/final.md"]})
+        finally:
+            await manager.aclose()
