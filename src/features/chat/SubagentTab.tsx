@@ -38,7 +38,7 @@ import { useUiStore } from '@/layouts/uiStore';
 import { cn } from '@/lib/utils';
 import { ApprovalCard } from './ApprovalCard';
 import { ChatActionsContext, useChatActions, type ChatActions } from './chatContext';
-import { ACCEPT, MAX_FILES } from './Composer';
+import { MAX_FILES } from './Composer';
 import { YPointAssistantMessage, YPointUserMessage } from './MessageList';
 import { useChatCache, useSubagentDetail } from './queries';
 import {
@@ -235,7 +235,7 @@ function SubagentComposerStart() {
 
   return (
     <>
-      <input ref={pickerRef} type="file" accept={ACCEPT} multiple hidden onChange={pick} />
+      <input ref={pickerRef} type="file" multiple hidden onChange={pick} />
       <TooltipIconButton
         tooltip={canSteer ? '运行中补充引导暂不支持附件' : '上传附件'}
         side="top"

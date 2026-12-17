@@ -18,7 +18,7 @@ import {
   type ThinkingMode,
 } from '@/api/chat';
 import { randomUuid } from '@/utils/id';
-import { ACCEPT, MAX_FILES } from './Composer';
+import { MAX_FILES } from './Composer';
 import { useLiveRuns } from './liveRuns';
 import { answerOf, processSteps, type Reply, type Turn } from './reply';
 import type { ChatInput } from './submit';
@@ -63,7 +63,7 @@ export function createYPointAttachmentAdapter(maxFiles = MAX_FILES): YPointAttac
   const activeIds = new Set<string>();
 
   return {
-    accept: ACCEPT,
+    accept: '*',
     reset() {
       activeIds.clear();
       uploaded.clear();

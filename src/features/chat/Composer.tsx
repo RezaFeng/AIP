@@ -44,7 +44,6 @@ import { useUiStore } from '@/layouts/uiStore';
 import { cn } from '@/lib/utils';
 import { toggleInlineToken, type MentionSpaceAssistant } from './MentionInput';
 
-export const ACCEPT = '.txt,.md,.pdf,.docx,.xlsx,.pptx,.png,.jpg,.jpeg';
 export const MAX_FILES = 5;
 const COMPACT_WORKSPACE_WIDTH = 480;
 
@@ -161,7 +160,7 @@ export function ComposerStartControls({
 
   return (
     <div ref={controlsRef} className="flex shrink-0 items-center gap-1.5">
-      <input ref={pickerRef} type="file" accept={ACCEPT} multiple hidden onChange={pick} />
+      <input ref={pickerRef} type="file" multiple hidden onChange={pick} />
       <ComposerPlusMenu
         spaceAssistant={spaceAssistant}
         mentionSpaceAssistant={mentionSpaceAssistant}

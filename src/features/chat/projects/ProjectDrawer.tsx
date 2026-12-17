@@ -45,7 +45,6 @@ import { Textarea } from '@/components/ui/textarea';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { useAction } from '@/hooks/useAction';
 import { formatBytes, formatTime } from '@/utils/format';
-import { ACCEPT } from '../Composer';
 import { saveBlob } from '../download';
 import { useChatAgents, useDefaultAgent, useSessionModels } from '../queries';
 import { useProject, useProjectCache, useProjectFiles, useProjectFileVersions } from './queries';
@@ -691,7 +690,6 @@ function ProjectFilesPane({
       <input
         ref={inputRef}
         type="file"
-        accept={ACCEPT}
         multiple
         hidden
         onChange={(e) => void handleUploadChange(e)}

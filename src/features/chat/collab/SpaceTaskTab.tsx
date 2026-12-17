@@ -51,7 +51,6 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { cn } from '@/lib/utils';
 import { formatTime } from '@/utils/format';
 import { ApprovalCard } from '../ApprovalCard';
-import { ACCEPT } from '../Composer';
 import { FileChips } from '../FileChip';
 import { failureDisplay } from '../labels';
 import { Markdown } from '../Markdown';
@@ -697,7 +696,6 @@ export function SpaceTaskTab({
             <input
               ref={fileInputRef}
               type="file"
-              accept={ACCEPT}
               multiple
               hidden
               onChange={(event) => void handleUploadSpaceFiles(event)}
