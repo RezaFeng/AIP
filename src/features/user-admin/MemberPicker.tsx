@@ -22,7 +22,9 @@ export function MemberPicker({ value, onChange, invalid, disabled }: Props) {
       (members.data?.items ?? []).map((member) => ({
         id: member.user_id,
         label: memberDisplayLabel(member),
-        detail: `@${member.username}${member.employee_no ? ` · ${member.employee_no}` : ''}`,
+        detail: member.employee_no
+          ? `@${member.username} (${member.employee_no})`
+          : `@${member.username}`,
       })),
     [members.data],
   );

@@ -36,7 +36,7 @@ interface Props {
   onJoinTenant: (user: ManagedUser) => void;
 }
 
-/** 平台账号：跨单位的全局账号目录（仅平台管理员）。 */
+/** 全局账号：跨单位的全局账号目录（仅平台管理员）。 */
 export function AccountsPanel({ onEdit, onResetPassword, onJoinTenant }: Props) {
   const currentUser = useCurrentUser().data;
   const [keyword, setKeyword] = useState('');

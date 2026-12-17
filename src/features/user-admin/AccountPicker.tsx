@@ -23,7 +23,7 @@ export function AccountPicker({ value, onChange, invalid, disabled }: Props) {
     return (accounts.data?.items ?? []).map((account) => ({
       id: account.id,
       label: userDisplayLabel(account),
-      detail: `@${account.username}${account.mail ? ` · ${account.mail}` : ''}`,
+      detail: account.mail ? `@${account.username} (${account.mail})` : `@${account.username}`,
       disabledReason: memberIds.has(account.id) ? '已在本单位' : undefined,
     }));
   }, [accounts.data, members.data]);
@@ -36,7 +36,7 @@ export function AccountPicker({ value, onChange, invalid, disabled }: Props) {
       onKeywordChange={setKeyword}
       value={value}
       onChange={onChange}
-      ariaLabel="平台账号"
+      ariaLabel="全局账号"
       invalid={invalid}
       disabled={disabled}
     />

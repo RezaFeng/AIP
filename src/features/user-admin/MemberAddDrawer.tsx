@@ -43,7 +43,7 @@ const MODE_OPTIONS: { value: AddMode; label: string }[] = [
 interface Props {
   open: boolean;
   sessionKey: number;
-  /** 从平台账号入口预选的账号。 */
+  /** 从全局账号入口预选的账号。 */
   presetUser?: ManagedUser;
   /** 默认的主归属组织（如左侧树当前选中的组织）。 */
   defaultOrgId?: number | null;
@@ -59,7 +59,7 @@ export function MemberAddDrawer({
 }: Props) {
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent side="right" className="w-full gap-0 p-0 sm:max-w-[480px]">
+      <SheetContent side="right" className="w-full gap-0 p-0 sm:max-w-[520px]">
         <MemberAddBody
           key={`${sessionKey}-${presetUser?.id ?? 'free'}`}
           presetUser={presetUser}
@@ -447,7 +447,7 @@ function ExistingAccountForm({
       >
         {account ??
           (isPlatformAdmin ? (
-            <FormField id="member-existing-account" label="平台账号" error={errors.userId?.message}>
+            <FormField id="member-existing-account" label="全局账号" error={errors.userId?.message}>
               <AccountPicker
                 value={userId}
                 invalid={Boolean(errors.userId)}
@@ -461,7 +461,7 @@ function ExistingAccountForm({
                 id="member-existing-user-id"
                 inputMode="numeric"
                 disabled={pending}
-                placeholder="输入要加入的平台账号 ID"
+                placeholder="输入要加入的全局账号 ID"
                 className="font-mono"
                 aria-invalid={Boolean(errors.userId)}
                 {...IDENTIFIER_INPUT_PROPS}

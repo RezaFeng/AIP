@@ -47,7 +47,7 @@ interface Props {
 export function UserFormDrawer({ open, user, currentUserId, sessionKey, onOpenChange }: Props) {
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent side="right" className="w-full gap-0 p-0 sm:max-w-[480px]">
+      <SheetContent side="right" className="w-full gap-0 p-0 sm:max-w-[520px]">
         {user ? (
           <EditUserBody
             key={`${sessionKey}-edit-${user.id}-${user.version}`}
@@ -124,9 +124,9 @@ function CreateUserBody({ onClose }: { onClose: () => void }) {
   return (
     <>
       <SheetHeader className="border-b border-border px-6 py-4 pr-12">
-        <SheetTitle>添加用户</SheetTitle>
+        <SheetTitle>新建账号</SheetTitle>
         <SheetDescription className="sr-only">
-          创建新的平台账号并设置角色与初始密码
+          创建新的全局账号并设置角色与初始密码
         </SheetDescription>
       </SheetHeader>
 
@@ -354,6 +354,9 @@ function EditUserBody({
       </div>
 
       <SheetFooter className="flex-row justify-end gap-3 border-t border-border px-6 py-4">
+        <Button type="button" variant="outline" disabled={pending} onClick={onClose}>
+          取消
+        </Button>
         <Button type="submit" form={EDIT_FORM_ID} disabled={!isDirty} loading={pending}>
           保存
         </Button>

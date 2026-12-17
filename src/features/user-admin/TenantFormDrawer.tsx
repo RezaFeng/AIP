@@ -51,7 +51,7 @@ interface Props {
 export function TenantFormDrawer({ open, sessionKey, tenant, onOpenChange }: Props) {
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent side="right" className="w-full gap-0 p-0 sm:max-w-[480px]">
+      <SheetContent side="right" className="w-full gap-0 p-0 sm:max-w-[520px]">
         {tenant ? (
           <EditTenantBody
             key={`${sessionKey}-${tenant.id}-${tenant.version}`}

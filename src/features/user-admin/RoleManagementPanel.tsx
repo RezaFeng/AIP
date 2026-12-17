@@ -98,6 +98,15 @@ export function RoleManagementPanel({ canManage, onEditRole, onAddBinding }: Pro
   }
 
   const custom = !selected.is_builtin;
+  const totalPermissions = PERMISSION_GROUPS.reduce(
+    (sum, group) => sum + group.permissions.length,
+    0,
+  );
+  const grantedSet = new Set(selected.permissions ?? []);
+  const grantedCount = PERMISSION_GROUPS.reduce(
+    (sum, group) => sum + group.permissions.filter((code) => grantedSet.has(code)).length,
+    0,
+  );
 
   return (
     <div className="flex flex-col gap-4 lg:flex-row lg:items-start">
@@ -164,15 +173,20 @@ export function RoleManagementPanel({ canManage, onEditRole, onAddBinding }: Pro
             )}
           </header>
 
-          <div className="flex flex-col gap-3">
+          <div className="flex flex-col gap-3 border-t border-border pt-4">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-sm font-medium text-foreground">
+                功能权限 ({grantedCount}/{totalPermissions})
+              </h3>
+            </div>
             {PERMISSION_GROUPS.map((group) => {
-              const granted = group.permissions.filter((code) =>
-                (selected.permissions ?? []).includes(code),
-              );
+              const granted = group.permissions.filter((code) => grantedSet.has(code));
               if (granted.length === 0) return null;
               return (
                 <div key={group.key} className="flex flex-col gap-1.5">
-                  <span className="text-xs text-muted-foreground">{group.label}</span>
+                  <span className="text-xs text-muted-foreground">
+                    {group.label} ({granted.length}/{group.permissions.length})
+                  </span>
                   <div className="flex flex-wrap gap-1.5">
                     {granted.map((code) => (
                       <Badge key={code} variant="secondary" className="font-normal">
@@ -183,7 +197,7 @@ export function RoleManagementPanel({ canManage, onEditRole, onAddBinding }: Pro
                 </div>
               );
             })}
-            {(selected.permissions ?? []).length === 0 && (
+            {grantedCount === 0 && (
               <p className="text-sm text-muted-foreground">该角色未包含任何权限</p>
             )}
           </div>
@@ -220,10 +234,12 @@ export function RoleManagementPanel({ canManage, onEditRole, onAddBinding }: Pro
                       <div className="truncate text-sm text-foreground">
                         {subjectLabel(binding)}
                       </div>
-                      <div className="text-xs text-muted-foreground">
-                        {ROLE_SUBJECT_TYPE_LABELS[binding.subject_type]} · 范围：
-                        {scopeName(binding.scope_org_unit_id, tree.byId)} ·{' '}
-                        {formatTime(binding.created_at)}
+                      <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                        <span>{ROLE_SUBJECT_TYPE_LABELS[binding.subject_type]}</span>
+                        <Badge variant="outline" className="font-normal text-muted-foreground">
+                          {scopeName(binding.scope_org_unit_id, tree.byId)}
+                        </Badge>
+                        <span>{formatTime(binding.created_at)}</span>
                       </div>
                     </div>
                   </div>

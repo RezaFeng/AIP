@@ -69,8 +69,11 @@ export function MemberRoleSection({ member, roles, bindings, orgs, tree, canMana
               className="flex flex-wrap items-center justify-between gap-2 text-sm"
             >
               <span className="text-foreground">{item.role.name}</span>
-              <span className="text-xs text-muted-foreground">
-                继承自「{item.viaOrgName}」 · 范围：{item.scopeName}
+              <span className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+                <span>继承自「{item.viaOrgName}」</span>
+                <Badge variant="outline" className="font-normal text-muted-foreground">
+                  {item.scopeName}
+                </Badge>
               </span>
             </li>
           ))}

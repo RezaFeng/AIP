@@ -131,23 +131,28 @@ export function TenantManagementPanel({ onEdit, onSwitched }: Props) {
       className: 'w-[220px] text-right',
       render: (_, tenant) => {
         const membership = memberOf.get(tenant.id);
-        const canSwitch = Boolean(membership) && !membership?.is_active && tenant.status === 1;
+        const canEnter = Boolean(membership) && tenant.status === 1;
         return (
           <div className="flex items-center justify-end gap-1">
-            {canSwitch && (
+            {canEnter && (
               <Button
                 type="button"
                 variant="ghost"
                 size="sm"
+                className="text-primary hover:text-primary"
                 disabled={switchTenant.isPending}
-                onClick={() =>
+                onClick={() => {
+                  if (membership?.is_active) {
+                    onSwitched();
+                    return;
+                  }
                   switchTenant.mutate(
                     { tenantId: tenant.id, tenantName: tenant.name },
                     { onSuccess: onSwitched },
-                  )
-                }
+                  );
+                }}
               >
-                切换并管理
+                进入管理
               </Button>
             )}
             <Button type="button" variant="ghost" size="sm" onClick={() => onEdit(tenant)}>

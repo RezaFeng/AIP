@@ -35,17 +35,10 @@ type Tab = 'members' | 'roles' | 'tenants' | 'accounts';
 const PLATFORM_TABS: Tab[] = ['tenants', 'accounts'];
 
 const TAB_LABELS: Record<Tab, string> = {
-  members: '成员与组织',
+  members: '组织与成员',
   roles: '角色与权限',
   tenants: '单位管理',
-  accounts: '平台账号',
-};
-
-const DESCRIPTIONS: Record<Tab, string> = {
-  members: '按组织架构管理本单位成员、归属组织与角色授权。',
-  roles: '维护本单位角色的权限范围，并将角色授予成员或组织。',
-  tenants: '维护平台内的全部单位及其组织维护方式与配额策略。',
-  accounts: '管理平台全局账号，同一账号可加入一个或多个单位。',
+  accounts: '全局账号',
 };
 
 type Overlay =
@@ -128,7 +121,7 @@ export function UserManagementPage() {
     accounts: (
       <Button type="button" onClick={() => openOverlay({ type: 'account-form' })}>
         <Plus className="size-4" />
-        添加用户
+        新建账号
       </Button>
     ),
   };
@@ -147,7 +140,6 @@ export function UserManagementPage() {
             <TenantSwitcher tenant={tenantQuery.data} />
           </span>
         }
-        description={DESCRIPTIONS[tab]}
         actions={actions[tab]}
       />
 
@@ -215,6 +207,8 @@ export function UserManagementPage() {
         member={overlay?.type === 'member-edit' ? overlay.member : undefined}
         currentUserId={currentUser?.id}
         canManageRole={permissions.canManageRole}
+        isPlatformAdmin={permissions.isPlatformAdmin}
+        onResetPassword={(member) => void openResetPassword(member)}
         onOpenChange={setOverlayOpen}
       />
       <OrgUnitDialog

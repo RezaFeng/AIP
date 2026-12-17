@@ -193,7 +193,7 @@ export function UserTable({
           {Array.from({ length: 3 }, (_, i) => (
             <div
               key={i}
-              className="flex flex-col gap-3 rounded-lg border border-border bg-card p-4"
+              className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4"
             >
               <Skeleton className="h-5 w-1/2" />
               <Skeleton className="h-20 w-full" />
@@ -226,7 +226,7 @@ export function UserTable({
           {users.map((user) => (
             <li
               key={user.id}
-              className="flex flex-col gap-3 rounded-lg border border-border bg-card p-4"
+              className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4"
             >
               <UserIdentityCell user={user} isSelf={user.id === currentUserId} />
               <InfoPanel
@@ -283,7 +283,7 @@ export function UserTable({
 
   return (
     <div className="flex flex-col gap-3">
-      <div className="overflow-hidden rounded-lg border border-border bg-card">
+      <div className="overflow-hidden rounded-xl border border-border bg-card">
         <Table>
           <TableHeader className="bg-muted">
             <TableRow className="hover:bg-muted">

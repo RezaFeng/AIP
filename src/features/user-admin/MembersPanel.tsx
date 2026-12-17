@@ -43,7 +43,7 @@ interface Props {
   onResetPassword: (member: TenantMember) => void;
 }
 
-/** 成员与组织：左侧组织架构树，右侧按所选组织（含下级）筛选的成员列表。 */
+/** 组织与成员：左侧组织架构树，右侧按所选组织（含下级）筛选的成员列表。 */
 export function MembersPanel({
   tenant,
   permissions,

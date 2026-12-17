@@ -1,4 +1,5 @@
 import { zodResolver } from '@hookform/resolvers/zod';
+import { useMemo } from 'react';
 import { Controller, useForm } from 'react-hook-form';
 import { tenantApi, type PermissionCode, type TenantRole } from '@/api/tenants';
 import { Button } from '@/components/ui/button';
@@ -12,6 +13,7 @@ import {
   SheetHeader,
   SheetTitle,
 } from '@/components/ui/sheet';
+import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
 import { useAction } from '@/hooks/useAction';
 import { PERMISSION_GROUPS, PERMISSION_LABELS } from './constants';
@@ -161,7 +163,12 @@ function PermissionPicker({
   disabled: boolean;
   onChange: (next: string[]) => void;
 }) {
-  const selected = new Set(value);
+  const selected = useMemo(() => new Set(value), [value]);
+  const totalSelected = useMemo(
+    () => ALL_PERMISSION_CODES.filter((code) => selected.has(code)).length,
+    [selected],
+  );
+
   const toggle = (codes: PermissionCode[], checked: boolean) => {
     const next = new Set(selected);
     for (const code of codes) {
@@ -173,30 +180,39 @@ function PermissionPicker({
 
   return (
     <div className="flex flex-col gap-3">
-      <span className="text-sm font-medium text-foreground">权限</span>
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-sm font-medium text-foreground">
+          功能权限 ({totalSelected}/{ALL_PERMISSION_CODES.length})
+        </span>
+      </div>
       {PERMISSION_GROUPS.map((group) => {
         const count = group.permissions.filter((code) => selected.has(code)).length;
+        const allSelected = count === group.permissions.length;
         const groupId = `role-perm-group-${group.key}`;
         return (
           <fieldset
             key={group.key}
-            className="flex flex-col gap-2 rounded-lg border border-border p-3"
+            className="flex flex-col gap-3 rounded-lg border border-border bg-card p-3"
           >
             <legend className="sr-only">{group.label}</legend>
-            <div className="flex items-center gap-2">
-              <Checkbox
-                id={groupId}
-                disabled={disabled}
-                checked={count === group.permissions.length}
-                indeterminate={count > 0 && count < group.permissions.length}
-                onCheckedChange={(checked) => toggle(group.permissions, Boolean(checked))}
-              />
-              <label htmlFor={groupId} className="cursor-pointer text-sm font-medium">
+            <div className="flex items-center justify-between gap-2 border-b border-border pb-2">
+              <label
+                htmlFor={groupId}
+                className="cursor-pointer text-sm font-medium text-foreground"
+              >
                 {group.label}
+                <span className="ml-1.5 text-xs font-normal text-muted-foreground">
+                  ({count}/{group.permissions.length})
+                </span>
               </label>
-              <span className="ml-auto text-xs text-muted-foreground">
-                {count}/{group.permissions.length}
-              </span>
+              <Switch
+                id={groupId}
+                size="sm"
+                disabled={disabled}
+                checked={allSelected}
+                aria-label={`全选${group.label}`}
+                onCheckedChange={(checked) => toggle(group.permissions, checked)}
+              />
             </div>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               {group.permissions.map((code) => {

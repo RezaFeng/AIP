@@ -192,7 +192,7 @@ export function TenantMemberTable({
           {Array.from({ length: 3 }, (_, i) => (
             <div
               key={i}
-              className="flex flex-col gap-3 rounded-lg border border-border bg-card p-4"
+              className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4"
             >
               <Skeleton className="h-5 w-1/2" />
               <Skeleton className="h-20 w-full" />
@@ -209,7 +209,7 @@ export function TenantMemberTable({
           {members.map((member) => (
             <li
               key={member.id}
-              className="flex flex-col gap-3 rounded-lg border border-border bg-card p-4"
+              className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4"
             >
               <MemberIdentity member={member} isSelf={member.user_id === currentUserId} />
               <InfoPanel
@@ -379,7 +379,7 @@ function MemberOrgCell({ member }: { member: TenantMember }) {
             {others.map((aff) => (
               <span key={aff.id}>
                 {aff.org_name}
-                {aff.position_title ? ` · ${aff.position_title}` : ''}
+                {aff.position_title ? `（${aff.position_title}）` : ''}
               </span>
             ))}
           </TooltipContent>
@@ -405,7 +405,7 @@ function MemberRoleBadges({ roles }: { roles?: ResolvedMemberRole[] }) {
             {item.role.name}
           </TooltipTrigger>
           <TooltipContent>
-            {item.source === 'direct' ? '直接授权' : `继承自「${item.viaOrgName}」`} · 范围：
+            {item.source === 'direct' ? '直接授权' : `继承自「${item.viaOrgName}」`}，范围：
             {item.scopeName}
           </TooltipContent>
         </Tooltip>
