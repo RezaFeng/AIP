@@ -1530,7 +1530,8 @@ async def request_cancel(db: AsyncSession, run_id: str, owner_id: int) -> AgentR
         )
         if invoked > 0:
             await db.refresh(run)
-            return run
+            if run.state in TERMINAL_STATES or run.state == RunState.CANCEL_REQUESTED:
+                return run
     return await request_cancel_by_system(db, run.id)
 
 

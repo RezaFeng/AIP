@@ -1283,9 +1283,6 @@ async def run_harness_loop(
                     break
         return max(primary, detail_val)
 
-    async def _flush_usage(db: AsyncSession, usage: Any) -> None:
-        if usage is None:
-            return
     def _compute_usage_deltas(usage: Any) -> tuple[int, int, int, int, int, int, int]:
         if usage is None or not deps.lease_token:
             return (0, 0, 0, 0, 0, 0, 0)

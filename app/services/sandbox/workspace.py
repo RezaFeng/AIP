@@ -161,7 +161,12 @@ class SandboxWorkspaceBackend(
 
     @property
     def was_acquired(self) -> bool:
-        return self._acquired or self._storage_touched or self._manager.has_active_run(self._run.id)
+        return (
+            self._acquired
+            or self._storage_touched
+            or self._manager.has_active_run(self._run.id)
+            or self._manager.has_storage_run(self._run.id)
+        )
 
     @property
     def is_persistent(self) -> bool:

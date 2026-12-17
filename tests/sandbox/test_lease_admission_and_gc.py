@@ -19,6 +19,7 @@ from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.run import RunCallFailure, RunState
 from app.core.enums.tool import BuiltinCapability, SandboxLeaseState
 from app.core.settings import AppSettings, ArtifactStorageSettings, CodeSandboxSettings
+from app.core.tenant import tenant_scope, unset_tenant_scope
 from app.models.auth import Admin
 from app.models.agent import AgentConfig
 from app.models.base import shanghai_now
@@ -34,6 +35,7 @@ from app.services.sandbox.contract import (
 from app.services.sandbox.opensandbox import OpenSandboxBackend
 from app.services.sandbox.sessions import (
     SandboxSessionManager,
+    destroy_scope_sandbox,
     reconcile_orphan_sandboxes,
     resolve_sandbox_scope,
 )
@@ -582,4 +584,108 @@ async def test_reconcile_orphan_sandboxes_recovers_stale_provisioning_and_kills_
             row_fresh = await db.get(SandboxLease, fresh_id)
             assert row_fresh is not None and row_fresh.state == SandboxLeaseState.PROVISIONING
     finally:
+        await engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_multi_tenant_sandbox_lease_preserves_tenant_id_across_full_lifecycle(tmp_path: Path) -> None:
+    """多租户 RLS 回归：tenant_id=2 下预写建租约、续期、存储态登记、isolated 回流与会话销毁全程保留 tenant_id=2。"""
+    engine, sessions = await _setup_db(tmp_path)
+    ws_root = tmp_path / "ws-mt"
+    backend = _LedgerFakeBackend(ws_root=ws_root)
+    settings = AppSettings(
+        artifact=ArtifactStorageSettings(),
+        code_sandbox=CodeSandboxSettings(
+            backend="opensandbox",
+            service_url="http://sandbox:8090",
+            workspace_volume="y-point-workspaces",
+            workspace_dir=str(ws_root),
+            max_active_containers=4,
+        ),
+    )
+    manager = SandboxSessionManager(backend=backend, settings=settings, owns_backend=False)
+    try:
+        with tenant_scope(2):
+            async with sessions.begin() as db:
+                db.add(Admin(id=20, username="t2-user", password="x", role="admin"))
+                db.add(AgentConfig(id=20, tenant_id=2, owner_id=20, name="t2-agent", default_model_id=1))
+                db.add(AgentSession(id="s-t2", tenant_id=2, owner_id=20, agent_id=20, thread_id="t-t2", title="t2"))
+                parent_run = await create_run(
+                    db,
+                    20,
+                    input_text="tenant 2 parent",
+                    agent_id=20,
+                    session_id="s-t2",
+                    thread_id="t-t2",
+                    agent_config_version=1,
+                    agent_system_prompt="",
+                    agent_temperature=Decimal("1"),
+                    agent_max_output_tokens=None,
+                    agent_builtin_capabilities=[BuiltinCapability.CODE_EXECUTION.value],
+                )
+                parent_run = await claim_run(db, parent_run.id)
+
+            parent_scope = resolve_sandbox_scope(parent_run)
+            assert parent_scope.tenant_id == 2
+
+            # 1) Write-Ahead 预写创建 -> ACTIVE，落库 tenant_id 必须为 2（严禁在 cross_tenant 下静默归 1）
+            handle = await manager.acquire_for_run(sessions, parent_run, settings)
+            async with sessions() as db:
+                lease = await db.get(SandboxLease, handle.lease_id)
+                assert lease is not None
+                assert lease.tenant_id == 2
+                assert lease.state == SandboxLeaseState.ACTIVE
+
+            # 2) 同租户二次获取、续期与纯存储态登记幂等不冲突且保留 tenant_id=2
+            await manager.save_synced_inputs(sessions, handle.lease_id, {"a.txt": {"size": 1}}, ttl_seconds=120)
+            storage_lease_id = await manager.ensure_storage_lease(sessions, parent_scope)
+            assert storage_lease_id == handle.lease_id
+
+            # 3) isolated 子代理在 tenant_id=2 下写入文件并完成后，在 UNSET 作用域下 close_run 也能正确回流并登记父租约
+            async with sessions.begin() as db:
+                child_run = await create_run(
+                    db,
+                    20,
+                    input_text="tenant 2 isolated child",
+                    agent_id=20,
+                    session_id="s-t2",
+                    parent_run_id=parent_run.id,
+                    workspace_mode=AgentWorkspaceMode.ISOLATED.value,
+                    agent_config_version=1,
+                    agent_system_prompt="",
+                    agent_temperature=Decimal("1"),
+                    agent_max_output_tokens=None,
+                    agent_builtin_capabilities=[BuiltinCapability.CODE_EXECUTION.value],
+                )
+                child_run = await claim_run(db, child_run.id)
+            child_scope = resolve_sandbox_scope(child_run)
+            assert child_scope.tenant_id == 2
+            child_dir = backend.resolve_workspace_host_dir(child_scope.scope_key)
+            assert child_dir is not None
+            child_dir.mkdir(parents=True, exist_ok=True)
+            (child_dir / "t2-note.md").write_text("from tenant 2 child", encoding="utf-8")
+            manager.register_storage_run(child_run, sessions=sessions, settings=settings, scope=child_scope)
+            async with sessions.begin() as db:
+                row = await db.get(AgentRun, child_run.id)
+                assert row is not None
+                row.state = RunState.COMPLETED
+
+        with unset_tenant_scope():
+            await manager.close_run(child_run.id)
+
+        parent_dir = backend.resolve_workspace_host_dir(parent_scope.scope_key)
+        assert parent_dir is not None
+        assert (parent_dir / "t2-note.md").read_text(encoding="utf-8") == "from tenant 2 child"
+
+        # 4) 在 tenant_scope(2) 下销毁会话沙箱可精确命中并清理该租约
+        await manager.close_run(parent_run.id)
+        with tenant_scope(2):
+            await destroy_scope_sandbox(sessions, session_id="s-t2", owner_id=20, backend=backend, settings=settings)
+            async with sessions() as db:
+                lease = await db.get(SandboxLease, handle.lease_id)
+                assert lease is not None
+                assert lease.tenant_id == 2
+                assert lease.state == SandboxLeaseState.DESTROYED
+    finally:
+        await manager.aclose()
         await engine.dispose()

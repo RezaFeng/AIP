@@ -29,7 +29,7 @@ from app.core.settings import (
     CodeSandboxSettings,
     resolve_sandbox_root,
 )
-from app.core.tenant import TenantScopeMode, get_tenant_scope, system_cross_tenant_scope
+from app.core.tenant import TenantScopeMode, get_tenant_scope, system_cross_tenant_scope, tenant_scope
 from app.db.redis_client import get_redis_pool
 from app.models.base import shanghai_now
 from app.models.run import AgentRun
@@ -384,6 +384,7 @@ class SandboxScope:
     owner_id: int
     session_id: str | None
     persistent: bool
+    tenant_id: int = 1
     parent_scope_key: str | None = None
     ephemeral_compute: bool = False
 
@@ -400,7 +401,8 @@ class ManagedSandboxHandle:
 
 
 def resolve_sandbox_scope(run: AgentRun) -> SandboxScope:
-    tid_prefix = f"t{run.tenant_id}"
+    tenant_id = int(run.tenant_id)
+    tid_prefix = f"t{tenant_id}"
     if run.space_id:
         if run.parent_run_id is not None and run.workspace_mode == AgentWorkspaceMode.ISOLATED.value:
             parent_key = (
@@ -413,6 +415,7 @@ def resolve_sandbox_scope(run: AgentRun) -> SandboxScope:
                 owner_id=run.owner_id,
                 session_id=run.session_id,
                 persistent=True,
+                tenant_id=tenant_id,
                 parent_scope_key=parent_key,
                 ephemeral_compute=True,
             )
@@ -422,6 +425,7 @@ def resolve_sandbox_scope(run: AgentRun) -> SandboxScope:
                 owner_id=run.owner_id,
                 session_id=run.session_id,
                 persistent=True,
+                tenant_id=tenant_id,
             )
         if run.parent_run_id is None and run.automation_id is None:
             return SandboxScope(
@@ -429,6 +433,7 @@ def resolve_sandbox_scope(run: AgentRun) -> SandboxScope:
                 owner_id=run.owner_id,
                 session_id=None,
                 persistent=True,
+                tenant_id=tenant_id,
             )
     if run.session_id:
         if run.parent_run_id is not None and run.workspace_mode == AgentWorkspaceMode.ISOLATED.value:
@@ -437,6 +442,7 @@ def resolve_sandbox_scope(run: AgentRun) -> SandboxScope:
                 owner_id=run.owner_id,
                 session_id=run.session_id,
                 persistent=True,
+                tenant_id=tenant_id,
                 parent_scope_key=_safe_scope_token(f"{tid_prefix}:u{run.owner_id}:session:{run.session_id}"),
                 ephemeral_compute=True,
             )
@@ -445,12 +451,14 @@ def resolve_sandbox_scope(run: AgentRun) -> SandboxScope:
             owner_id=run.owner_id,
             session_id=run.session_id,
             persistent=True,
+            tenant_id=tenant_id,
         )
     return SandboxScope(
         scope_key=_safe_scope_token(f"{tid_prefix}:u{run.owner_id}:run:{run.id}"),
         owner_id=run.owner_id,
         session_id=None,
         persistent=False,
+        tenant_id=tenant_id,
         ephemeral_compute=True,
     )
 
@@ -524,6 +532,10 @@ class SandboxSessionManager:
     def has_active_run(self, run_id: str) -> bool:
         return run_id in self._run_handles
 
+    def has_storage_run(self, run_id: str) -> bool:
+        """判断当前进程内该运行是否已通过本地存储平面写入或登记过工作区上下文。"""
+        return run_id in self._run_contexts
+
     def has_active_compute_sandbox(self, scope_key: str) -> bool:
         """判断当前进程内是否存在指向该 scope_key 的活跃计算沙箱实例。"""
         return any(handle.scope.scope_key == scope_key for handle in self._run_handles.values())
@@ -585,6 +597,7 @@ class SandboxSessionManager:
                     )
                     if lease is None:
                         lease = SandboxLease(
+                            tenant_id=scope.tenant_id,
                             scope_key=scope.scope_key,
                             owner_id=scope.owner_id,
                             session_id=scope.session_id,
@@ -671,9 +684,11 @@ class SandboxSessionManager:
                 owner_id=scope.owner_id,
                 session_id=scope.session_id,
                 persistent=True,
+                tenant_id=scope.tenant_id,
             )
             with suppress(Exception):
-                await self.ensure_storage_lease(sessions, parent_scope)
+                with tenant_scope(scope.tenant_id):
+                    await self.ensure_storage_lease(sessions, parent_scope)
         return result
 
     @asynccontextmanager
@@ -1137,6 +1152,7 @@ class SandboxSessionManager:
                                     )
                                     if lease is None:
                                         lease = SandboxLease(
+                                            tenant_id=scope.tenant_id,
                                             scope_key=scope.scope_key,
                                             owner_id=scope.owner_id,
                                             session_id=scope.session_id,
@@ -1151,6 +1167,7 @@ class SandboxSessionManager:
                                         db.add(lease)
                                         await db.flush()
                                     else:
+                                        lease.tenant_id = scope.tenant_id
                                         lease.provider = self._backend.backend_name
                                         lease.sandbox_id = None
                                         lease.state = SandboxLeaseState.PROVISIONING
@@ -1457,6 +1474,7 @@ class SandboxSessionManager:
                     lease = await db.scalar(select(SandboxLease).where(SandboxLease.scope_key == scope.scope_key).with_for_update())
                     if lease is None:
                         lease = SandboxLease(
+                            tenant_id=scope.tenant_id,
                             scope_key=scope.scope_key,
                             owner_id=scope.owner_id,
                             session_id=scope.session_id,
@@ -1520,11 +1538,12 @@ class SandboxSessionManager:
                         async with sessions_factory() as db:
                             latest = await db.get(AgentRun, run.id)
                     if latest is not None and latest.state == RunState.COMPLETED:
-                        await self.sync_isolated_run_to_parent(
-                            latest,
-                            sessions=sessions_factory,
-                            settings=active_settings,
-                        )
+                        with tenant_scope(int(latest.tenant_id)):
+                            await self.sync_isolated_run_to_parent(
+                                latest,
+                                sessions=sessions_factory,
+                                settings=active_settings,
+                            )
 
         if ephemeral is not None:
             destroyed_via_lease = False

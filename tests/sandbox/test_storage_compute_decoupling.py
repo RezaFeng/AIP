@@ -47,8 +47,10 @@ from app.services.sandbox.sessions import (
 )
 from app.services.sandbox.storage import FORK_MANIFEST_FILENAME, LocalPosixWorkspaceStorage, WorkspacePathLockRegistry
 from app.services.sandbox.workspace import SandboxWorkspaceBackend, SandboxWorkspaceCapability, wrap_run_workspace
-from app.services.tools.builtin.workspace import publish_workspace_output_deliverables
+from app.services.tools.builtin.workspace import move_workspace_file_tool, publish_workspace_output_deliverables
+from app.services.tools.registry import ToolContext
 from tests.support.artifacts import InMemorySandboxFiles
+from tests.support.models import invoke_tool
 from tests.support.v2 import create_test_sqlite_engine
 
 
@@ -565,3 +567,58 @@ async def test_bwrap_supports_persistent_workspace_volumes(tmp_path: Path) -> No
 
     assert not inst.root_dir.exists()
     assert (expected_dir / "notes.txt").read_bytes() == b"persist-me"
+
+
+@pytest.mark.anyio
+async def test_move_workspace_file_triggers_zero_container_output_auto_publish(tmp_path: Path) -> None:
+    """仅调用 move_workspace_file 将既有文件移入 /workspace/output/（未调 write_file/execute_python）亦可零容器自动发布交付物。"""
+    engine, sessions, settings, ws_root = await _setup_env(tmp_path)
+    backend = _CountingVolumeBackend(ws_root)
+    manager = SandboxSessionManager(backend=backend, settings=settings, owns_backend=False)
+    try:
+        with tenant_scope(1):
+            run = await _create_run_in_session(sessions, session_id="s-move-pub", thread_id="t-move-pub")
+            scope = resolve_sandbox_scope(run)
+            host_dir = ws_root / scope_workspace_subpath(scope.scope_key)
+            host_dir.mkdir(parents=True, exist_ok=True)
+            (host_dir / "draft.md").write_text("# Final Draft\nReady for delivery", encoding="utf-8")
+
+            # 挂在 run 上的主能力实例从未直接执行过 write_file / execute_python
+            ws_backend = SandboxWorkspaceBackend(manager=manager, sessions=sessions, run=run, settings=settings)
+            cap = SandboxWorkspaceCapability(wrap_run_workspace(ws_backend), backend=ws_backend)
+            assert cap.was_acquired is False
+
+            # 通过 move_workspace_file 工具（内部独立临时 SandboxWorkspaceBackend）移动文件到 /workspace/output/
+            assert run.lease_token is not None
+            tool_ctx = ToolContext(
+                sessions=sessions,
+                run_id=run.id,
+                owner_id=run.owner_id,
+                lease_token=run.lease_token,
+                settings=settings,
+                sandbox_manager=manager,
+            )
+            mover = move_workspace_file_tool(tool_ctx)
+            await invoke_tool(
+                mover,
+                tool_ctx,
+                {"source_path": "draft.md", "destination_path": "output/final.md", "overwrite": True},
+            )
+
+            assert backend.create_calls == []
+            assert manager.has_active_run(run.id) is False
+            assert manager.has_storage_run(run.id) is True
+            assert cap.was_acquired is True
+
+            published = await publish_workspace_output_deliverables(
+                sessions,
+                run,
+                run.lease_token,
+                cap,
+                settings=settings,
+            )
+            assert [art["filename"] for art in published] == ["final.md"]
+            assert backend.create_calls == []
+    finally:
+        await manager.aclose()
+        await engine.dispose()
