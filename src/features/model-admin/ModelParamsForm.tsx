@@ -1,8 +1,9 @@
 import { zodResolver } from '@hookform/resolvers/zod';
-import { RotateCcw, X } from 'lucide-react';
+import { RotateCcw } from 'lucide-react';
 import { useCallback, useState } from 'react';
 import { Controller, useForm } from 'react-hook-form';
 import { z } from 'zod';
+import type { AssetOwnerScope } from '@/api/governance';
 import type { Capability, ModelKind, ModelParams, StandardModel } from '@/api/models';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -14,10 +15,15 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+import { Switch } from '@/components/ui/switch';
 import { FieldHint } from '@/features/extensions/ExtensionsLayout';
 import { cn } from '@/lib/utils';
-import { capabilityLabels, capabilityOrder, modelKindLabels } from './labels';
+import {
+  capabilityLabels,
+  capabilityOrder,
+  modelKindLabels,
+  modelOwnerScopeLabels,
+} from './labels';
 import { StandardModelCombobox } from './StandardModelCombobox';
 
 interface Props {
@@ -25,9 +31,11 @@ interface Props {
   id: string;
   externalId: string;
   value: ModelParams;
-  /** Pydantic AI 原生推导能力（编辑态传入；导入态可省略，点击将按 默认→强制开启→强制关闭 循环）。 */
+  /** 模型默认支持的能力列表（编辑态传入；导入态可省略）。 */
   nativeCapabilities?: Capability[];
   effectiveContextWindow?: number | null;
+  /** 编辑态按后端契约只读展示归属范围。 */
+  ownerScope?: AssetOwnerScope;
   disabled?: boolean;
   onSubmit: (value: ModelParams) => void;
 }
@@ -41,7 +49,7 @@ const nullablePositiveInt = z
   .nullable();
 
 const modelParamsSchema = z.object({
-  display_name: z.string().trim().min(1, '请输入模型名称').max(128, '模型名称不超过 128 个字符'),
+  display_name: z.string().trim().min(1, '请输入显示名称').max(128, '显示名称不超过 128 个字符'),
   model_kind: z.enum(kindValues),
   capability_overrides: z.record(z.string(), z.boolean()),
   context_window: nullablePositiveInt,
@@ -59,6 +67,7 @@ function ModelParamsFormInner({
   value,
   nativeCapabilities,
   effectiveContextWindow,
+  ownerScope,
   disabled = false,
   onSubmit,
 }: Props) {
@@ -90,7 +99,7 @@ function ModelParamsFormInner({
 
   const contextPlaceholder =
     currentStandardModel && mappedContextWindow
-      ? `留空继承 ${mappedContextWindow.toLocaleString('en-US')}（标准映射）`
+      ? `留空继承 ${mappedContextWindow.toLocaleString('en-US')}`
       : !value.standard_model && !currentStandardModel && effectiveContextWindow
         ? `留空自动识别：${effectiveContextWindow.toLocaleString('en-US')}`
         : '如：128,000';
@@ -107,11 +116,11 @@ function ModelParamsFormInner({
     >
       <div className="flex flex-col gap-2">
         <Label htmlFor={`${id}-external-id`}>模型 ID</Label>
-        <Input id={`${id}-external-id`} value={externalId} disabled />
+        <Input id={`${id}-external-id`} value={externalId} disabled className="font-mono" />
       </div>
 
       <div className="flex flex-col gap-2">
-        <Label htmlFor={`${id}-display-name`}>模型名称</Label>
+        <Label htmlFor={`${id}-display-name`}>显示名称</Label>
         <Input
           id={`${id}-display-name`}
           maxLength={128}
@@ -125,7 +134,7 @@ function ModelParamsFormInner({
       </div>
 
       <div className="flex flex-col gap-2">
-        <Label htmlFor={`${id}-model-kind`}>模型模态</Label>
+        <Label htmlFor={`${id}-model-kind`}>模型类型</Label>
         <Controller
           control={form.control}
           name="model_kind"
@@ -137,7 +146,7 @@ function ModelParamsFormInner({
               onValueChange={(v) => v && field.onChange(v as ModelKind)}
             >
               <SelectTrigger id={`${id}-model-kind`} className="w-full">
-                <SelectValue placeholder="选择模型模态" />
+                <SelectValue placeholder="选择模型类型" />
               </SelectTrigger>
               <SelectContent>
                 {kindValues.map((k) => (
@@ -151,11 +160,22 @@ function ModelParamsFormInner({
         />
       </div>
 
-      <div className="flex flex-col gap-2">
+      {ownerScope && (
+        <div className="flex flex-col gap-2">
+          <Label htmlFor={`${id}-owner-scope`}>归属范围</Label>
+          <Input
+            id={`${id}-owner-scope`}
+            value={modelOwnerScopeLabels[ownerScope] ?? ownerScope}
+            disabled
+          />
+        </div>
+      )}
+
+      <div className={cn('flex flex-col gap-2', ownerScope && 'md:col-span-2')}>
         <FieldHint
           htmlFor={`${id}-standard-model`}
           label="标准模型映射"
-          hint="将自定义模型 ID 映射到标准模型目录，留空上下文窗口时自动继承其权威长度。"
+          hint="将自定义模型 ID 映射到标准模型目录，留空上下文窗口时自动继承其长度。"
         />
         <Controller
           control={form.control}
@@ -285,10 +305,6 @@ interface PickerProps {
   onChange?: (value: Record<string, boolean>) => void;
 }
 
-/**
- * 模型能力差量覆写选择器：
- * 清晰区分「Pydantic AI 原生默认」与「人工覆写（强制开启 / 强制关闭）」，支持单项或全部一键恢复原生。
- */
 export function CapabilityPicker({
   nativeCapabilities,
   overrides = {},
@@ -297,31 +313,15 @@ export function CapabilityPicker({
 }: PickerProps) {
   const hasNativeInfo = nativeCapabilities !== undefined;
   const nativeSet = new Set(nativeCapabilities ?? []);
-  const overrideCount = Object.keys(overrides).length;
+  const hasOverrides = Object.keys(overrides).length > 0;
 
-  const handleToggle = (capability: Capability) => {
+  const handleSwitch = (capability: Capability, checked: boolean) => {
     if (disabled || !onChange) return;
-    const current = overrides[capability];
     const next = { ...overrides };
-
-    if (hasNativeInfo) {
-      const isNative = nativeSet.has(capability);
-      if (current === undefined) {
-        // 原生支持 → 强制关闭；原生不支持 → 强制开启
-        next[capability] = !isNative;
-      } else {
-        // 已覆写 → 恢复原生默认
-        delete next[capability];
-      }
+    if (hasNativeInfo && checked === nativeSet.has(capability)) {
+      delete next[capability];
     } else {
-      // 导入前未知原生底座：默认 → 强制开启 → 强制关闭 → 默认
-      if (current === undefined) {
-        next[capability] = true;
-      } else if (current === true) {
-        next[capability] = false;
-      } else {
-        delete next[capability];
-      }
+      next[capability] = checked;
     }
     onChange(next);
   };
@@ -340,16 +340,9 @@ export function CapabilityPicker({
 
   return (
     <div className="flex flex-col gap-2.5">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <FieldHint
-          label="模型能力（原生底座 + 人工覆写）"
-          hint={
-            hasNativeInfo
-              ? '默认遵循 Pydantic AI 原生推导能力；点击单项可强制开启或强制关闭，再次点击或点 × 可恢复原生默认。'
-              : '默认遵循 Pydantic AI 原生推导；点击单项可在「遵循原生 → 强制开启 → 强制关闭」之间切换。'
-          }
-        />
-        {!disabled && overrideCount > 0 && (
+      <div className="flex items-center justify-between gap-2">
+        <Label>模型能力</Label>
+        {!disabled && hasOverrides && (
           <Button
             type="button"
             variant="ghost"
@@ -358,107 +351,73 @@ export function CapabilityPicker({
             className="h-6 px-2 text-xs text-muted-foreground hover:text-foreground"
           >
             <RotateCcw className="size-3" />
-            全部恢复原生（{overrideCount}）
+            恢复默认
           </Button>
         )}
       </div>
 
-      <div className="flex flex-wrap gap-2">
+      <ul className="divide-y divide-border rounded-lg border border-border bg-card">
         {capabilityOrder.map((capability) => {
           const override = overrides[capability];
           const isNative = nativeSet.has(capability);
-          const state: 'forced_on' | 'forced_off' | 'native_on' | 'native_off' =
-            override === true
-              ? 'forced_on'
-              : override === false
-                ? 'forced_off'
-                : isNative
-                  ? 'native_on'
-                  : 'native_off';
+          const effectiveEnabled = override !== undefined ? override : isNative;
+          const isOverridden = override !== undefined;
 
-          const tip =
-            state === 'forced_on'
-              ? '人工覆写：强制开启（点击恢复原生默认）'
-              : state === 'forced_off'
-                ? '人工覆写：强制关闭（点击恢复原生默认）'
-                : state === 'native_on'
-                  ? 'Pydantic AI 原生默认支持（点击强制关闭）'
-                  : hasNativeInfo
-                    ? 'Pydantic AI 原生不支持（点击强制开启）'
-                    : '遵循 Pydantic AI 原生推导（点击强制开启）';
+          const statusText = isOverridden
+            ? override
+              ? '已手动开启'
+              : '已手动关闭'
+            : hasNativeInfo
+              ? isNative
+                ? '默认支持'
+                : '默认不支持'
+              : '默认自动识别';
 
           return (
-            <Tooltip key={capability}>
-              <TooltipTrigger
-                render={
-                  <div
-                    className={cn(
-                      'inline-flex items-center rounded-md border text-xs font-medium transition-colors',
-                      state === 'forced_on' &&
-                        'border-primary bg-[var(--nw-primary-subtle)] text-primary',
-                      state === 'forced_off' &&
-                        'border-dashed border-[var(--nw-error-border)] bg-[var(--nw-error-bg)] text-[var(--nw-error)]',
-                      state === 'native_on' && 'border-border bg-secondary text-foreground',
-                      state === 'native_off' && 'border-border bg-background text-muted-foreground',
-                    )}
-                  />
-                }
-              >
-                <button
-                  type="button"
-                  disabled={disabled}
-                  aria-pressed={state === 'forced_on' || state === 'native_on'}
-                  onClick={() => handleToggle(capability)}
+            <li key={capability} className="flex items-center justify-between gap-3 px-4 py-2.5">
+              <div className="flex min-w-0 items-center gap-2.5">
+                <span className="text-sm font-medium text-foreground">
+                  {capabilityLabels[capability]}
+                </span>
+                <span
                   className={cn(
-                    'inline-flex cursor-pointer items-center gap-1 px-2.5 py-1 outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default',
-                    state === 'forced_off' && 'line-through',
+                    'text-xs',
+                    isOverridden
+                      ? override
+                        ? 'text-primary'
+                        : 'text-[var(--nw-warning-strong)]'
+                      : 'text-muted-foreground',
                   )}
                 >
-                  <span>{capabilityLabels[capability]}</span>
-                  {state === 'native_on' && (
-                    <span className="text-[11px] font-normal text-muted-foreground">原生</span>
-                  )}
-                  {state === 'forced_on' && (
-                    <span className="text-[11px] font-normal">强制开启</span>
-                  )}
-                  {state === 'forced_off' && (
-                    <span className="text-[11px] font-normal no-underline">强制关闭</span>
-                  )}
-                </button>
-                {!disabled && override !== undefined && (
-                  <button
+                  {statusText}
+                </span>
+              </div>
+
+              <div className="flex shrink-0 items-center gap-2">
+                {!disabled && isOverridden && (
+                  <Button
                     type="button"
-                    aria-label={`恢复 ${capabilityLabels[capability]} 为原生默认`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleResetOne(capability);
-                    }}
-                    className="inline-flex cursor-pointer items-center pr-1.5 pl-0.5 opacity-75 hover:opacity-100"
+                    variant="ghost"
+                    size="xs"
+                    aria-label={`恢复${capabilityLabels[capability]}默认设置`}
+                    onClick={() => handleResetOne(capability)}
+                    className="h-6 px-1.5 text-xs text-muted-foreground hover:text-foreground"
                   >
-                    <X className="size-3" />
-                  </button>
+                    <RotateCcw className="size-3" />
+                    恢复
+                  </Button>
                 )}
-              </TooltipTrigger>
-              <TooltipContent>{tip}</TooltipContent>
-            </Tooltip>
+                <Switch
+                  checked={effectiveEnabled}
+                  disabled={disabled}
+                  onCheckedChange={(checked) => handleSwitch(capability, checked)}
+                  aria-label={capabilityLabels[capability]}
+                />
+              </div>
+            </li>
           );
         })}
-      </div>
-
-      <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
-        <span className="inline-flex items-center gap-1.5">
-          <span className="inline-block size-2 rounded-full bg-secondary ring-1 ring-border" />
-          原生默认
-        </span>
-        <span className="inline-flex items-center gap-1.5">
-          <span className="inline-block size-2 rounded-full bg-primary" />
-          强制开启
-        </span>
-        <span className="inline-flex items-center gap-1.5">
-          <span className="inline-block size-2 rounded-full bg-[var(--nw-error)]" />
-          强制关闭
-        </span>
-      </div>
+      </ul>
     </div>
   );
 }

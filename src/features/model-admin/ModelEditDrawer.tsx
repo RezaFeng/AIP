@@ -1,4 +1,5 @@
 import { useMutation } from '@tanstack/react-query';
+import { useState } from 'react';
 import { toast } from 'sonner';
 import { modelApi, type Model, type ModelParams, type ModelUpdateInput } from '@/api/models';
 import { Badge } from '@/components/ui/badge';
@@ -11,14 +12,12 @@ import {
   SheetHeader,
   SheetTitle,
 } from '@/components/ui/sheet';
-import { OwnerScopeBadge, PublishStatusBadge } from '@/features/governance/labels';
-import {
-  buildCapabilityOverridesPatch,
-  capabilityLabels,
-  capabilityOverridesEqual,
-} from './labels';
+import { ModelOwnerScopeBadge } from './ModelBadges';
+import { buildCapabilityOverridesPatch, capabilityOverridesEqual } from './labels';
 import { ModelParamsForm } from './ModelParamsForm';
 import { useModelAdminCache } from './queries';
+import { describeError, testModel, type TestOutcome } from './testing';
+import { TestStatus } from './TestStatus';
 
 interface Props {
   open: boolean;
@@ -50,6 +49,7 @@ function ModelEditBody({ model, onClose }: { model: Model; onClose: () => void }
   const readOnly = !model.can_edit;
   const currentOverrides = model.capability_overrides ?? {};
   const nativeCapabilities = model.native_capabilities ?? [];
+  const [testOutcome, setTestOutcome] = useState<TestOutcome>();
 
   const save = useMutation({
     mutationFn: (params: ModelParams) => {
@@ -82,13 +82,20 @@ function ModelEditBody({ model, onClose }: { model: Model; onClose: () => void }
     },
     onSuccess: async () => {
       await cache.refreshModels();
-      toast.success('模型参数已保存');
+      toast.success('模型配置已保存');
       onClose();
     },
     onError: (error) => {
       toast.error(error.message);
     },
   });
+
+  const handleTest = async () => {
+    setTestOutcome({ status: 'testing' });
+    const outcome = await testModel(model).catch(describeError);
+    setTestOutcome(outcome);
+    await cache.refreshModels();
+  };
 
   const initialParams: ModelParams = {
     display_name: model.display_name,
@@ -99,18 +106,26 @@ function ModelEditBody({ model, onClose }: { model: Model; onClose: () => void }
     max_output_tokens: model.max_output_tokens ?? null,
   };
 
+  const testing = testOutcome?.status === 'testing';
+
   return (
     <>
       <SheetHeader className="border-b border-border px-6 py-4 pr-12">
         <div className="flex flex-wrap items-center gap-2">
-          <SheetTitle>
-            {readOnly ? '查看参数' : '编辑参数'} · {model.display_name}
-          </SheetTitle>
-          <OwnerScopeBadge scope={model.owner_scope} />
-          <PublishStatusBadge status={model.publish_status} version={model.published_version} />
+          <SheetTitle className="truncate">{model.display_name}</SheetTitle>
+          <ModelOwnerScopeBadge scope={model.owner_scope} />
+          {readOnly && (
+            <Badge
+              variant="outline"
+              className="border-border bg-muted font-normal text-muted-foreground"
+            >
+              只读
+            </Badge>
+          )}
         </div>
+        <div className="mt-1 font-mono text-xs text-muted-foreground">{model.external_id}</div>
         <SheetDescription className="sr-only">
-          查看或修改模型显示名称、模态、原生与覆写能力及上下文长度
+          查看或修改模型显示名称、上下文窗口及能力配置
         </SheetDescription>
       </SheetHeader>
 
@@ -121,43 +136,43 @@ function ModelEditBody({ model, onClose }: { model: Model; onClose: () => void }
           value={initialParams}
           nativeCapabilities={nativeCapabilities}
           effectiveContextWindow={model.effective_context_window ?? null}
+          ownerScope={model.owner_scope}
           disabled={readOnly}
           onSubmit={(params) => save.mutate(params)}
         />
-
-        <div className="flex flex-col gap-2 rounded-lg border border-border bg-[var(--nw-surface-muted)] p-4">
-          <span className="text-xs font-medium text-foreground">
-            Pydantic AI 原生推导能力（只读底座）
-          </span>
-          <div className="flex flex-wrap items-center gap-1.5 text-sm text-muted-foreground">
-            {nativeCapabilities.length ? (
-              nativeCapabilities.map((c) => (
-                <Badge
-                  key={c}
-                  variant="outline"
-                  className="border-border bg-card font-normal text-foreground"
-                >
-                  {capabilityLabels[c]}
-                </Badge>
-              ))
-            ) : (
-              <span className="text-xs text-[var(--nw-text-tertiary)]">
-                暂无原生推导能力，可通过上方人工覆写显式开启
-              </span>
-            )}
-          </div>
-        </div>
       </div>
 
-      <SheetFooter className="flex-row justify-end gap-3 px-6 py-4">
-        <Button type="button" variant="outline" onClick={onClose}>
-          {readOnly ? '关闭' : '取消'}
-        </Button>
-        {!readOnly && (
-          <Button type="submit" form={FORM_ID} loading={save.isPending}>
-            保存
+      <SheetFooter className="flex-row flex-wrap items-center justify-between gap-3 border-t border-border px-6 py-4">
+        <div className="flex flex-wrap items-center gap-2">
+          {!readOnly && (
+            <Button
+              type="button"
+              variant="outline"
+              disabled={model.status !== 1 || testing}
+              loading={testing}
+              onClick={() => void handleTest()}
+            >
+              连通性测试
+            </Button>
+          )}
+          {testOutcome && testOutcome.status === 'passed' && (
+            <TestStatus status="passed">{`连接正常 ${testOutcome.latency} ms`}</TestStatus>
+          )}
+          {testOutcome && testOutcome.status === 'failed' && (
+            <TestStatus status="failed">{testOutcome.reason}</TestStatus>
+          )}
+        </div>
+
+        <div className="flex items-center gap-3">
+          <Button type="button" variant="outline" onClick={onClose}>
+            {readOnly ? '关闭' : '取消'}
           </Button>
-        )}
+          {!readOnly && (
+            <Button type="submit" form={FORM_ID} loading={save.isPending}>
+              保存
+            </Button>
+          )}
+        </div>
       </SheetFooter>
     </>
   );

@@ -32,6 +32,8 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { Skeleton } from '@/components/ui/skeleton';
+import { usePermissions } from '@/features/auth/permissions';
+import { cn } from '@/lib/utils';
 import { useModelAdminCache } from './queries';
 
 interface Props {
@@ -54,7 +56,7 @@ export function ProviderDeactivateDialog({
 }: Props) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-xl">
+      <DialogContent className="sm:max-w-[640px]">
         {provider && (
           <ProviderDeactivateBody
             key={`${sessionKey}-${provider.id}`}
@@ -78,6 +80,7 @@ function ProviderDeactivateBody({
   onClose: () => void;
 }) {
   const cache = useModelAdminCache();
+  const { isPlatformAdmin } = usePermissions();
 
   const refsQuery = useQuery({
     queryKey: ['provider-references', provider.id],
@@ -96,7 +99,7 @@ function ProviderDeactivateBody({
     externalCandidates[0] ? String(externalCandidates[0].id) : '',
   );
   const [inheritTenantGrants, setInheritTenantGrants] = useState(
-    () => provider.owner_scope === 'platform',
+    () => isPlatformAdmin && provider.owner_scope === 'platform',
   );
   const [perModelOpen, setPerModelOpen] = useState(false);
   const [perModelChoice, setPerModelChoice] = useState<Record<number, string>>({});
@@ -110,9 +113,14 @@ function ProviderDeactivateBody({
       m.space_count > 0 ||
       m.automation_count > 0,
   );
+  const totalSlots = affectedModels.reduce((sum, m) => sum + (m.default_slots?.length ?? 0), 0);
+  const totalProjects = affectedModels.reduce((sum, m) => sum + m.project_count, 0);
+  const totalSpaces = affectedModels.reduce((sum, m) => sum + m.space_count, 0);
+  const totalAutomations = affectedModels.reduce((sum, m) => sum + m.automation_count, 0);
   const hasRefs = Boolean(refs && (refs.total_agents > 0 || affectedModels.length > 0));
   const selectedTarget = externalCandidates.find((c) => String(c.id) === targetModelId);
   const showInheritGrants =
+    isPlatformAdmin &&
     mode === 'replace' &&
     (provider.owner_scope === 'platform' || selectedTarget?.owner_scope === 'platform');
 
@@ -152,7 +160,7 @@ function ProviderDeactivateBody({
     onSuccess: async (result) => {
       await Promise.all([cache.refreshProviders(), cache.refreshModels()]);
       if (result.migrated_agents > 0) {
-        toast.success(`供应商已停用，已自动迁移 ${result.migrated_agents} 个 AI员工`);
+        toast.success(`供应商已停用，已迁移 ${result.migrated_agents} 个 AI员工`);
       } else {
         toast.success('供应商已停用');
       }
@@ -173,7 +181,7 @@ function ProviderDeactivateBody({
       <DialogHeader>
         <DialogTitle>停用供应商「{provider.name}」？</DialogTitle>
         <DialogDescription>
-          停用后该供应商下全部模型将不可调用，系统将按迁移策略原子处理所有受影响的引用。
+          停用后该供应商下全部模型将不可调用，系统将按迁移策略处理所有受影响的引用。
         </DialogDescription>
       </DialogHeader>
 
@@ -193,15 +201,59 @@ function ProviderDeactivateBody({
           </Alert>
         ) : !hasRefs ? (
           <p className="text-sm text-muted-foreground">
-            该供应商下的模型暂未被 AI员工、默认槽位或其他业务引用，可直接停用。
+            该供应商下的模型暂未被 AI员工、默认模型配置或其他业务引用，可直接停用。
           </p>
         ) : (
           <>
             <Alert className="border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-foreground">
               <AlertTriangle className="text-[var(--nw-warning)]" />
               <AlertTitle className="line-clamp-none">
-                共有 {affectedModels.length} 个模型存在业务引用，涉及 {refs!.total_agents} 个 AI员工
+                共有 {affectedModels.length} 个模型存在业务引用
               </AlertTitle>
+              <AlertDescription className="text-foreground">
+                <div className="mt-1.5 flex flex-wrap gap-1.5">
+                  {refs!.total_agents > 0 && (
+                    <Badge
+                      variant="outline"
+                      className="rounded-full border-[var(--nw-warning-border)] bg-card font-normal text-foreground"
+                    >
+                      AI员工 {refs!.total_agents} 个
+                    </Badge>
+                  )}
+                  {totalSlots > 0 && (
+                    <Badge
+                      variant="outline"
+                      className="rounded-full border-[var(--nw-warning-border)] bg-card font-normal text-foreground"
+                    >
+                      默认模型配置 {totalSlots} 项
+                    </Badge>
+                  )}
+                  {totalProjects > 0 && (
+                    <Badge
+                      variant="outline"
+                      className="rounded-full border-[var(--nw-warning-border)] bg-card font-normal text-foreground"
+                    >
+                      项目工作区 {totalProjects} 个
+                    </Badge>
+                  )}
+                  {totalSpaces > 0 && (
+                    <Badge
+                      variant="outline"
+                      className="rounded-full border-[var(--nw-warning-border)] bg-card font-normal text-foreground"
+                    >
+                      协作空间 {totalSpaces} 个
+                    </Badge>
+                  )}
+                  {totalAutomations > 0 && (
+                    <Badge
+                      variant="outline"
+                      className="rounded-full border-[var(--nw-warning-border)] bg-card font-normal text-foreground"
+                    >
+                      自动化任务 {totalAutomations} 个
+                    </Badge>
+                  )}
+                </div>
+              </AlertDescription>
             </Alert>
 
             <div className="flex flex-col gap-3">
@@ -213,7 +265,12 @@ function ProviderDeactivateBody({
               >
                 <Label
                   htmlFor="prov-mig-replace"
-                  className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-border p-3 font-normal"
+                  className={cn(
+                    'flex cursor-pointer items-start gap-2.5 rounded-lg border p-3.5 font-normal transition-colors',
+                    mode === 'replace'
+                      ? 'border-primary bg-[var(--nw-primary-subtle)]'
+                      : 'border-border bg-card hover:bg-accent/40',
+                  )}
                 >
                   <RadioGroupItem
                     id="prov-mig-replace"
@@ -222,7 +279,7 @@ function ProviderDeactivateBody({
                     className="mt-0.5"
                   />
                   <div className="flex flex-col gap-0.5">
-                    <span className="font-medium text-foreground">切换到其他供应商的替代模型</span>
+                    <span className="font-medium text-foreground">切换至其他模型</span>
                     <span className="text-xs text-muted-foreground">
                       统一将受影响 AI员工切换至其他已启用供应商的模型。
                     </span>
@@ -230,7 +287,12 @@ function ProviderDeactivateBody({
                 </Label>
                 <Label
                   htmlFor="prov-mig-follow"
-                  className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-border p-3 font-normal"
+                  className={cn(
+                    'flex cursor-pointer items-start gap-2.5 rounded-lg border p-3.5 font-normal transition-colors',
+                    mode === 'follow_conversation'
+                      ? 'border-primary bg-[var(--nw-primary-subtle)]'
+                      : 'border-border bg-card hover:bg-accent/40',
+                  )}
                 >
                   <RadioGroupItem
                     id="prov-mig-follow"
@@ -250,7 +312,7 @@ function ProviderDeactivateBody({
             {mode === 'replace' && (
               <div className="flex flex-col gap-3 rounded-lg border border-border bg-[var(--nw-surface-muted)] p-4">
                 <div className="flex flex-col gap-1.5">
-                  <Label htmlFor="prov-mig-target">默认替代模型</Label>
+                  <Label htmlFor="prov-mig-target">默认目标模型</Label>
                   <Select
                     value={targetModelId || null}
                     items={externalCandidates.map((m) => ({
@@ -260,7 +322,7 @@ function ProviderDeactivateBody({
                     onValueChange={(v) => v && setTargetModelId(v)}
                   >
                     <SelectTrigger id="prov-mig-target" className="w-full bg-background">
-                      <SelectValue placeholder="请选择替代模型" />
+                      <SelectValue placeholder="请选择目标模型" />
                     </SelectTrigger>
                     <SelectContent>
                       {externalCandidates.map((m) => (
@@ -294,7 +356,7 @@ function ProviderDeactivateBody({
                     />
                   }
                 >
-                  <span>按单个模型覆写迁移策略（{affectedModels.length}）</span>
+                  <span>按单个模型指定迁移策略（{affectedModels.length}）</span>
                   {perModelOpen ? (
                     <ChevronDown className="size-4 text-muted-foreground" />
                   ) : (
@@ -324,16 +386,16 @@ function ProviderDeactivateBody({
                             <div className="mt-0.5 flex flex-wrap gap-1.5 text-xs text-muted-foreground">
                               <Badge
                                 variant="outline"
-                                className="border-border bg-secondary px-1.5 py-0 text-[11px] font-normal"
+                                className="rounded-full border-border bg-secondary px-1.5 py-0 text-xs font-normal"
                               >
                                 AI员工 {ref.total_agents}
                               </Badge>
                               {(ref.default_slots?.length ?? 0) > 0 && (
                                 <Badge
                                   variant="outline"
-                                  className="border-border bg-secondary px-1.5 py-0 text-[11px] font-normal"
+                                  className="rounded-full border-border bg-secondary px-1.5 py-0 text-xs font-normal"
                                 >
-                                  槽位 {ref.default_slots!.length}
+                                  默认配置 {ref.default_slots!.length}
                                 </Badge>
                               )}
                             </div>
@@ -391,7 +453,7 @@ function ProviderDeactivateBody({
           loading={submit.isPending}
           onClick={() => submit.mutate()}
         >
-          确认停用
+          {hasRefs ? '确认迁移并停用' : '确认停用'}
         </Button>
       </DialogFooter>
     </>

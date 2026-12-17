@@ -5,6 +5,7 @@ import { confirmDialog } from '@/components/ConfirmDialog';
 import { PageFilters } from '@/components/PageShell';
 import { ResponsiveTable, type ResponsiveColumn } from '@/components/ResponsiveTable';
 import { SearchInput } from '@/components/SearchInput';
+import { SegmentedControl } from '@/components/SegmentedControl';
 import { Button } from '@/components/ui/button';
 import {
   DropdownMenu,
@@ -13,17 +14,10 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select';
-import { OwnerScopeBadge } from '@/features/governance/labels';
 import { useAction } from '@/hooks/useAction';
 import { formatTime } from '@/utils/format';
 import { matchesKeyword } from '@/utils/search';
+import { ModelOwnerScopeBadge } from './ModelBadges';
 import { failureLabel } from './labels';
 import { ProviderDeactivateDialog } from './ProviderDeactivateDialog';
 import { useModelAdminCache, useProviderKinds, useProviderTests } from './queries';
@@ -38,6 +32,7 @@ interface Props {
 }
 
 type Health = 'checking' | 'healthy' | 'failed' | 'disabled';
+type HealthFilter = 'all' | 'healthy' | 'failed' | 'disabled';
 
 interface Row extends Provider {
   health: Health;
@@ -45,20 +40,12 @@ interface Row extends Provider {
   checkedAt?: number;
 }
 
-const ALL = '__all__';
-
-const healthOptions = [
-  { value: 'healthy', label: '连接正常' },
-  { value: 'failed', label: '连接异常' },
-  { value: 'disabled', label: '已停用' },
-] as const;
-
 export function ProviderTable({ providers, models, loading, onEdit, onImport }: Props) {
   const cache = useModelAdminCache();
   const { data: kinds = [] } = useProviderKinds();
   const tests = useProviderTests(providers);
   const [keyword, setKeyword] = useState('');
-  const [health, setHealth] = useState<Health>();
+  const [health, setHealth] = useState<HealthFilter>('all');
   const [deactivating, setDeactivating] = useState<{ provider: Provider; key: number }>();
   const [deactivateOpen, setDeactivateOpen] = useState(false);
 
@@ -77,7 +64,7 @@ export function ProviderTable({ providers, models, loading, onEdit, onImport }: 
     return { ...base, health: data ? 'healthy' : 'checking' };
   });
   const visible = rows.filter(
-    (r) => matchesKeyword(keyword, r.name) && (health === undefined || r.health === health),
+    (r) => matchesKeyword(keyword, r.name) && (health === 'all' || r.health === health),
   );
 
   const { run } = useAction(cache.refreshProviders);
@@ -104,7 +91,7 @@ export function ProviderTable({ providers, models, loading, onEdit, onImport }: 
         <div>
           <div className="flex flex-wrap items-center gap-1.5 font-medium text-foreground">
             <span>{p.name}</span>
-            <OwnerScopeBadge scope={p.owner_scope} />
+            <ModelOwnerScopeBadge scope={p.owner_scope} />
           </div>
           <div className="text-xs break-all text-muted-foreground">{p.base_url}</div>
         </div>
@@ -202,42 +189,41 @@ export function ProviderTable({ providers, models, loading, onEdit, onImport }: 
     },
   ];
 
+  const hasFilters = Boolean(keyword) || health !== 'all';
+
   return (
     <div className="flex flex-col gap-4">
       <PageFilters>
+        <SegmentedControl<HealthFilter>
+          size="sm"
+          value={health}
+          onChange={setHealth}
+          aria-label="按连接状态筛选"
+          options={[
+            { value: 'all', label: '全部' },
+            { value: 'healthy', label: '连接正常' },
+            { value: 'failed', label: '连接异常' },
+            { value: 'disabled', label: '已停用' },
+          ]}
+        />
         <SearchInput
           value={keyword}
           onChange={setKeyword}
           placeholder="搜索供应商名称"
-          className="w-full md:w-[260px]"
+          className="w-full md:w-[240px]"
         />
-        <Select
-          value={health ?? ALL}
-          items={[{ value: ALL, label: '全部连接状态' }, ...healthOptions]}
-          onValueChange={(value) => setHealth(value === ALL ? undefined : (value as Health))}
-        >
-          <SelectTrigger className="w-full sm:w-[150px]" aria-label="按连接状态筛选">
-            <SelectValue placeholder="全部连接状态" />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value={ALL}>全部连接状态</SelectItem>
-            {healthOptions.map((item) => (
-              <SelectItem key={item.value} value={item.value}>
-                {item.label}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-        <Button
-          type="button"
-          variant="outline"
-          onClick={() => {
-            setKeyword('');
-            setHealth(undefined);
-          }}
-        >
-          重置
-        </Button>
+        {hasFilters && (
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => {
+              setKeyword('');
+              setHealth('all');
+            }}
+          >
+            重置
+          </Button>
+        )}
       </PageFilters>
 
       <ResponsiveTable

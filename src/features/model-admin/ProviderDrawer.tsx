@@ -638,7 +638,7 @@ function ProviderDrawerBody({ provider, onClose }: { provider?: Provider; onClos
               </Button>
               {test && test !== 'testing' && (
                 <TestStatus status={test.available ? 'passed' : 'failed'}>
-                  {test.available ? `连接成功 · ${test.latency_ms} ms` : failureLabel(test.failure)}
+                  {test.available ? `连接成功 ${test.latency_ms} ms` : failureLabel(test.failure)}
                 </TestStatus>
               )}
             </div>

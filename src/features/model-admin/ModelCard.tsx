@@ -42,21 +42,22 @@ export function ModelCard({
   const effectiveContext = params.effective_context_window ?? params.context_window;
   const overrideParts = params.capability_overrides
     ? Object.entries(params.capability_overrides).map(
-        ([cap, enabled]) => `${enabled ? '+' : '-'}${capabilityLabels[cap as Capability] ?? cap}`,
+        ([cap, enabled]) =>
+          `${enabled ? '开启' : '关闭'}${capabilityLabels[cap as Capability] ?? cap}`,
       )
     : [];
   const capSummary = params.capabilities
     ? params.capabilities.map((c) => capabilityLabels[c])
     : overrideParts.length > 0
-      ? [`能力覆写 ${overrideParts.join(' / ')}`]
-      : ['遵循原生能力'];
+      ? [overrideParts.join('、')]
+      : ['默认能力'];
 
   const summary = [
     ...(params.model_kind ? [modelKindLabels[params.model_kind]] : []),
     ...capSummary,
     ...(effectiveContext ? [`上下文 ${formatContextLength(effectiveContext)}`] : []),
     ...(params.standard_model ? [`映射 ${params.standard_model}`] : []),
-  ].join(' · ');
+  ].join(' / ');
 
   return (
     <div
@@ -111,7 +112,7 @@ function OutcomeText({ outcome, pending }: { outcome?: TestOutcome; pending: boo
     case 'testing':
       return <TestStatus status="testing">测试中</TestStatus>;
     case 'passed':
-      return <TestStatus status="passed">{`测试通过 · ${outcome.latency} ms`}</TestStatus>;
+      return <TestStatus status="passed">{`测试通过 ${outcome.latency} ms`}</TestStatus>;
     case 'failed':
       return <TestStatus status="failed">{outcome.reason}</TestStatus>;
   }

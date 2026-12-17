@@ -26,7 +26,15 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { Skeleton } from '@/components/ui/skeleton';
-import { defaultSlotLabels, usageFieldLabels } from './labels';
+import { usePermissions } from '@/features/auth/permissions';
+import { cn } from '@/lib/utils';
+import {
+  capabilityLabels,
+  capabilityOrder,
+  defaultSlotLabels,
+  effectiveCapabilitiesOf,
+  usageFieldLabels,
+} from './labels';
 import { useModelAdminCache } from './queries';
 
 export type ModelLifecycleAction = 'deactivate' | 'delete';
@@ -53,7 +61,7 @@ export function ModelMigrationDialog({
 }: Props) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-xl">
+      <DialogContent className="sm:max-w-[640px]">
         {model && (
           <ModelMigrationBody
             key={`${sessionKey}-${action}-${model.id}`}
@@ -90,6 +98,7 @@ function ModelMigrationBody({
   onClose: () => void;
 }) {
   const cache = useModelAdminCache();
+  const { isPlatformAdmin } = usePermissions();
   const isDelete = action === 'delete';
 
   const refsQuery = useQuery({
@@ -109,7 +118,7 @@ function ModelMigrationBody({
     candidates[0] ? String(candidates[0].id) : '',
   );
   const [inheritTenantGrants, setInheritTenantGrants] = useState(
-    () => model.owner_scope === 'platform',
+    () => isPlatformAdmin && model.owner_scope === 'platform',
   );
   const [overridesOpen, setOverridesOpen] = useState(false);
   const [agentOverrides, setAgentOverrides] = useState<Record<number, string>>({});
@@ -120,8 +129,16 @@ function ModelMigrationBody({
   const slots = refs?.default_slots ?? [];
   const selectedTarget = candidates.find((c) => String(c.id) === targetModelId);
   const showInheritGrants =
+    isPlatformAdmin &&
     mode === 'replace' &&
     (model.owner_scope === 'platform' || selectedTarget?.owner_scope === 'platform');
+
+  const sourceCaps = effectiveCapabilitiesOf(model);
+  const targetCapsSet = new Set(selectedTarget ? effectiveCapabilitiesOf(selectedTarget) : []);
+  const missingCapabilities =
+    mode === 'replace' && selectedTarget
+      ? capabilityOrder.filter((c) => sourceCaps.includes(c) && !targetCapsSet.has(c))
+      : [];
 
   const submit = useMutation({
     mutationFn: async () => {
@@ -152,7 +169,7 @@ function ModelMigrationBody({
       if (isDelete) {
         toast.success('模型已删除');
       } else if (result && result.migrated_agents > 0) {
-        toast.success(`模型已停用，已自动迁移 ${result.migrated_agents} 个 AI员工`);
+        toast.success(`模型已停用，已迁移 ${result.migrated_agents} 个 AI员工`);
       } else {
         toast.success('模型已停用');
       }
@@ -177,7 +194,7 @@ function ModelMigrationBody({
         <DialogDescription>
           {isDelete
             ? '删除后不可恢复，系统将先完成关联引用迁移再移除该模型。'
-            : '停用后该模型将从用户端模型选择器隐藏，系统将按所选策略原子迁移现有引用。'}
+            : '停用后该模型将从模型选择器中隐藏，系统将按所选策略迁移现有引用。'}
         </DialogDescription>
       </DialogHeader>
 
@@ -197,37 +214,37 @@ function ModelMigrationBody({
           </Alert>
         ) : !hasRefs ? (
           <p className="text-sm text-muted-foreground">
-            未检测到 AI员工、默认槽位、项目、协作群或自动任务引用，可直接
+            未检测到 AI员工、默认模型配置、项目工作区、协作空间或自动化任务引用，可直接
             {isDelete ? '删除' : '停用'}。
           </p>
         ) : (
           <>
             <Alert className="border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-foreground">
               <AlertTriangle className="text-[var(--nw-warning)]" />
-              <AlertTitle className="line-clamp-none">检测到以下业务引用</AlertTitle>
+              <AlertTitle className="line-clamp-none">检测到以下引用范围</AlertTitle>
               <AlertDescription className="text-foreground">
                 <div className="mt-1.5 flex flex-wrap gap-1.5">
                   {refs!.total_agents > 0 && (
                     <Badge
                       variant="outline"
-                      className="border-[var(--nw-warning-border)] bg-card font-normal text-foreground"
+                      className="rounded-full border-[var(--nw-warning-border)] bg-card font-normal text-foreground"
                     >
                       AI员工 {refs!.total_agents} 个
                     </Badge>
                   )}
-                  {slots.map((slot) => (
+                  {slots.length > 0 && (
                     <Badge
-                      key={slot}
                       variant="outline"
-                      className="border-[var(--nw-warning-border)] bg-card font-normal text-foreground"
+                      className="rounded-full border-[var(--nw-warning-border)] bg-card font-normal text-foreground"
                     >
-                      槽位：{defaultSlotLabels[slot]}
+                      默认模型配置 {slots.length} 项（
+                      {slots.map((slot) => defaultSlotLabels[slot]).join('、')}）
                     </Badge>
-                  ))}
+                  )}
                   {refs!.project_count > 0 && (
                     <Badge
                       variant="outline"
-                      className="border-[var(--nw-warning-border)] bg-card font-normal text-foreground"
+                      className="rounded-full border-[var(--nw-warning-border)] bg-card font-normal text-foreground"
                     >
                       项目工作区 {refs!.project_count} 个
                     </Badge>
@@ -235,17 +252,17 @@ function ModelMigrationBody({
                   {refs!.space_count > 0 && (
                     <Badge
                       variant="outline"
-                      className="border-[var(--nw-warning-border)] bg-card font-normal text-foreground"
+                      className="rounded-full border-[var(--nw-warning-border)] bg-card font-normal text-foreground"
                     >
-                      协作群 {refs!.space_count} 个
+                      协作空间 {refs!.space_count} 个
                     </Badge>
                   )}
                   {refs!.automation_count > 0 && (
                     <Badge
                       variant="outline"
-                      className="border-[var(--nw-warning-border)] bg-card font-normal text-foreground"
+                      className="rounded-full border-[var(--nw-warning-border)] bg-card font-normal text-foreground"
                     >
-                      自动任务 {refs!.automation_count} 个
+                      自动化任务 {refs!.automation_count} 个
                     </Badge>
                   )}
                 </div>
@@ -261,7 +278,12 @@ function ModelMigrationBody({
               >
                 <Label
                   htmlFor="mig-mode-replace"
-                  className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-border p-3 font-normal"
+                  className={cn(
+                    'flex cursor-pointer items-start gap-2.5 rounded-lg border p-3.5 font-normal transition-colors',
+                    mode === 'replace'
+                      ? 'border-primary bg-[var(--nw-primary-subtle)]'
+                      : 'border-border bg-card hover:bg-accent/40',
+                  )}
                 >
                   <RadioGroupItem
                     id="mig-mode-replace"
@@ -270,16 +292,21 @@ function ModelMigrationBody({
                     className="mt-0.5"
                   />
                   <div className="flex flex-col gap-0.5">
-                    <span className="font-medium text-foreground">切换到指定替代模型</span>
+                    <span className="font-medium text-foreground">切换至其他模型</span>
                     <span className="text-xs text-muted-foreground">
-                      将受影响的 AI员工与默认槽位统一切换至同模态的可用替代模型。
+                      将受影响的 AI员工与默认模型配置统一切换至同类型的可用模型。
                     </span>
                   </div>
                 </Label>
 
                 <Label
                   htmlFor="mig-mode-follow"
-                  className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-border p-3 font-normal"
+                  className={cn(
+                    'flex cursor-pointer items-start gap-2.5 rounded-lg border p-3.5 font-normal transition-colors',
+                    mode === 'follow_conversation'
+                      ? 'border-primary bg-[var(--nw-primary-subtle)]'
+                      : 'border-border bg-card hover:bg-accent/40',
+                  )}
                 >
                   <RadioGroupItem
                     id="mig-mode-follow"
@@ -299,7 +326,7 @@ function ModelMigrationBody({
             {mode === 'replace' && (
               <div className="flex flex-col gap-3 rounded-lg border border-border bg-[var(--nw-surface-muted)] p-4">
                 <div className="flex flex-col gap-1.5">
-                  <Label htmlFor="mig-target-model">替代模型</Label>
+                  <Label htmlFor="mig-target-model">目标模型</Label>
                   <Select
                     value={targetModelId || null}
                     items={candidates.map((m) => ({
@@ -309,7 +336,7 @@ function ModelMigrationBody({
                     onValueChange={(v) => v && setTargetModelId(v)}
                   >
                     <SelectTrigger id="mig-target-model" className="w-full bg-background">
-                      <SelectValue placeholder="请选择替代模型" />
+                      <SelectValue placeholder="请选择目标模型" />
                     </SelectTrigger>
                     <SelectContent>
                       {candidates.map((m) => (
@@ -320,6 +347,26 @@ function ModelMigrationBody({
                     </SelectContent>
                   </Select>
                 </div>
+
+                {missingCapabilities.length > 0 && (
+                  <Alert className="border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-foreground">
+                    <AlertTriangle className="text-[var(--nw-warning)]" />
+                    <AlertTitle className="line-clamp-none">目标模型缺少部分能力</AlertTitle>
+                    <AlertDescription className="text-foreground">
+                      <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                        {missingCapabilities.map((cap) => (
+                          <Badge
+                            key={cap}
+                            variant="outline"
+                            className="rounded-full border-[var(--nw-warning-border)] bg-card font-normal text-foreground"
+                          >
+                            {capabilityLabels[cap]}
+                          </Badge>
+                        ))}
+                      </div>
+                    </AlertDescription>
+                  </Alert>
+                )}
 
                 {showInheritGrants && (
                   <Label className="w-fit cursor-pointer gap-2 font-normal text-foreground">
@@ -343,7 +390,7 @@ function ModelMigrationBody({
                     />
                   }
                 >
-                  <span>受影响的 AI员工（{agents.length}）· 可按单个员工覆写目标模型</span>
+                  <span>按单个 AI员工指定目标模型（{agents.length}）</span>
                   {overridesOpen ? (
                     <ChevronDown className="size-4 text-muted-foreground" />
                   ) : (
@@ -373,7 +420,7 @@ function ModelMigrationBody({
                                 <Badge
                                   key={field}
                                   variant="outline"
-                                  className="border-border bg-secondary px-1.5 py-0 text-[11px] font-normal text-muted-foreground"
+                                  className="rounded-full border-border bg-secondary px-1.5 py-0 text-xs font-normal text-muted-foreground"
                                 >
                                   {usageFieldLabels[field]}
                                 </Badge>
@@ -433,7 +480,13 @@ function ModelMigrationBody({
           loading={submit.isPending}
           onClick={() => submit.mutate()}
         >
-          {isDelete ? '确认迁移并删除' : '确认迁移并停用'}
+          {hasRefs
+            ? isDelete
+              ? '确认迁移并删除'
+              : '确认迁移并停用'
+            : isDelete
+              ? '确认删除'
+              : '确认停用'}
         </Button>
       </DialogFooter>
     </>

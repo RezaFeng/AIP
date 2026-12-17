@@ -260,7 +260,7 @@ function ImportModelsBody({
                       }
                     />
                     <span>
-                      全选 · 已选择 {selected.length} / {selectable.length} 个模型
+                      全选（已选择 {selected.length} / {selectable.length} 个模型）
                     </span>
                   </Label>
 
@@ -305,7 +305,7 @@ function ImportModelsBody({
             >
               <header className="flex items-center justify-between gap-2">
                 <h3 className="truncate text-base font-medium text-foreground">
-                  编辑参数 · {paramsOf(editing).display_name}
+                  编辑参数：{paramsOf(editing).display_name}
                 </h3>
                 <Button
                   type="button"
@@ -371,7 +371,7 @@ function DiscoveryStatus({ discovery }: { discovery: UseQueryResult<ModelDiscove
   }
   return (
     <span className="text-sm text-[var(--nw-success)]">
-      已获取全部 {data.models?.length ?? 0} 个模型 · 刚刚更新
+      已获取全部 {data.models?.length ?? 0} 个模型（刚刚更新）
     </span>
   );
 }

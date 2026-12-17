@@ -1,3 +1,4 @@
+import type { AssetOwnerScope } from '@/api/governance';
 import type {
   Capability,
   Model,
@@ -7,6 +8,28 @@ import type {
   ProviderAuthType,
 } from '@/api/models';
 import { formatCompact } from '@/utils/format';
+
+export const modelOwnerScopeLabels: Record<AssetOwnerScope, string> = {
+  platform: '平台共享',
+  tenant: '本单位',
+};
+
+export function modelShareScopeLabel(
+  shareScope?: string | null,
+  ownerScope?: AssetOwnerScope,
+): string {
+  switch (shareScope) {
+    case 'platform':
+      return '全部单位可用';
+    case 'scoped':
+      return ownerScope === 'platform' ? '指定单位可用' : '指定范围可用';
+    case 'tenant':
+      return '本单位全员';
+    case 'private':
+    default:
+      return '暂未授权';
+  }
+}
 
 export const capabilityLabels: Record<Capability, string> = {
   text: '文本',

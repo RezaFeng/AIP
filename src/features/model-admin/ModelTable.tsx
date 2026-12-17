@@ -11,6 +11,7 @@ import {
 import { PageFilters } from '@/components/PageShell';
 import { ResponsiveTable, type ResponsiveColumn } from '@/components/ResponsiveTable';
 import { SearchInput } from '@/components/SearchInput';
+import { SegmentedControl } from '@/components/SegmentedControl';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
@@ -28,9 +29,9 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
-import { OwnerScopeBadge, PublishStatusBadge, shareScopeLabel } from '@/features/governance/labels';
 import { useAction } from '@/hooks/useAction';
 import { matchesKeyword } from '@/utils/search';
+import { ModelCapabilityBadges, ModelOwnerScopeBadge } from './ModelBadges';
 import {
   availabilityFailureLabel,
   capabilityLabels,
@@ -38,7 +39,7 @@ import {
   defaultSlotLabels,
   effectiveCapabilitiesOf,
   formatContextLength,
-  modelKindLabels,
+  modelShareScopeLabel,
 } from './labels';
 import { ModelMigrationDialog, type ModelLifecycleAction } from './ModelMigrationDialog';
 import { useModelAdminCache } from './queries';
@@ -46,24 +47,27 @@ import { describeError, testModel } from './testing';
 
 interface Props {
   models: Model[];
+  allModels: Model[];
   providers: Provider[];
   loading: boolean;
   onEdit: (model: Model) => void;
-  onPublish: (model: Model) => void;
+  onGrant: (model: Model) => void;
 }
+
+type StatusFilter = 'all' | 'enabled' | 'disabled';
 
 interface Filters {
   keyword: string;
   providerId?: number;
-  status?: 0 | 1;
+  status: StatusFilter;
   capability?: Capability;
 }
 
 const ALL = '__all__';
 
-export function ModelTable({ models, providers, loading, onEdit, onPublish }: Props) {
+export function ModelTable({ models, allModels, providers, loading, onEdit, onGrant }: Props) {
   const cache = useModelAdminCache();
-  const [filters, setFilters] = useState<Filters>({ keyword: '' });
+  const [filters, setFilters] = useState<Filters>({ keyword: '', status: 'all' });
   const [migrationState, setMigrationState] = useState<{
     action: ModelLifecycleAction;
     model: Model;
@@ -77,7 +81,8 @@ export function ModelTable({ models, providers, loading, onEdit, onPublish }: Pr
     (m) =>
       matchesKeyword(filters.keyword, m.display_name, m.external_id, m.standard_model ?? '') &&
       (filters.providerId === undefined || m.provider_id === filters.providerId) &&
-      (filters.status === undefined || m.status === filters.status) &&
+      (filters.status === 'all' ||
+        (filters.status === 'enabled' ? m.status === 1 : m.status !== 1)) &&
       (filters.capability === undefined || effectiveCapabilitiesOf(m).includes(filters.capability)),
   );
 
@@ -93,7 +98,7 @@ export function ModelTable({ models, providers, loading, onEdit, onPublish }: Pr
     const outcome = await testModel(model).catch(describeError);
     await cache.refreshModels();
     if (outcome.status === 'passed') {
-      toast.success(`${model.display_name} 测试通过 · ${outcome.latency} ms`, { id: toastId });
+      toast.success(`${model.display_name} 测试通过（${outcome.latency} ms）`, { id: toastId });
     } else if (outcome.status === 'failed') {
       toast.error(`${model.display_name}：${outcome.reason}`, { id: toastId });
     } else {
@@ -109,7 +114,7 @@ export function ModelTable({ models, providers, loading, onEdit, onPublish }: Pr
         <div>
           <div className="flex flex-wrap items-center gap-1.5 font-medium text-foreground">
             <span>{m.display_name}</span>
-            <OwnerScopeBadge scope={m.owner_scope} />
+            <ModelOwnerScopeBadge scope={m.owner_scope} />
             {(m.default_slots ?? []).map((slot) => (
               <Badge
                 key={slot}
@@ -120,7 +125,7 @@ export function ModelTable({ models, providers, loading, onEdit, onPublish }: Pr
               </Badge>
             ))}
           </div>
-          <div className="text-xs text-muted-foreground">{m.external_id}</div>
+          <div className="font-mono text-xs text-muted-foreground">{m.external_id}</div>
         </div>
       ),
     },
@@ -128,9 +133,28 @@ export function ModelTable({ models, providers, loading, onEdit, onPublish }: Pr
     {
       key: 'capabilities',
       title: '模型能力',
-      render: (_, m) => <ModelCapabilityTags model={m} />,
+      render: (_, m) => <ModelCapabilityBadges model={m} />,
     },
     { key: 'context', title: '上下文', render: (_, m) => <ModelContextCell model={m} /> },
+    {
+      key: 'share_scope',
+      title: '授权范围',
+      render: (_, m) => (
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="text-sm text-foreground">
+            {modelShareScopeLabel(m.share_scope, m.owner_scope)}
+          </span>
+          {m.publish_status === 'pending_approval' && (
+            <Badge
+              variant="outline"
+              className="border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] font-normal text-[var(--nw-warning-strong)]"
+            >
+              审批中
+            </Badge>
+          )}
+        </div>
+      ),
+    },
     {
       key: 'status',
       title: '状态',
@@ -175,22 +199,25 @@ export function ModelTable({ models, providers, loading, onEdit, onPublish }: Pr
       },
     },
     {
-      key: 'governance',
-      title: '发布与授权',
-      render: (_, m) => (
-        <div className="flex flex-col items-start gap-1">
-          <PublishStatusBadge status={m.publish_status} version={m.published_version} />
-          <span className="text-xs text-muted-foreground">{shareScopeLabel(m.share_scope)}</span>
-        </div>
-      ),
-    },
-    {
       key: 'actions',
       title: '操作',
       render: (_, m) => {
-        const canPublishOrGrant = m.can_publish || m.can_grant;
+        const canGrant = m.can_publish || m.can_grant;
+        const availableSlots = slotsForModel(m);
+        const hasMoreMenu = m.can_edit || availableSlots.length > 0;
         return (
           <div className="flex items-center gap-1">
+            {canGrant && (
+              <Button
+                type="button"
+                variant="link"
+                size="sm"
+                className="h-auto px-1.5 py-0.5 font-normal"
+                onClick={() => onGrant(m)}
+              >
+                授权
+              </Button>
+            )}
             <Button
               type="button"
               variant="link"
@@ -200,83 +227,65 @@ export function ModelTable({ models, providers, loading, onEdit, onPublish }: Pr
             >
               {m.can_edit ? '编辑' : '查看'}
             </Button>
-            {canPublishOrGrant && (
-              <Button
-                type="button"
-                variant="link"
-                size="sm"
-                className="h-auto px-1.5 py-0.5 font-normal"
-                onClick={() => onPublish(m)}
-              >
-                发布授权
-              </Button>
+            {hasMoreMenu && (
+              <DropdownMenu>
+                <DropdownMenuTrigger
+                  render={
+                    <Button type="button" variant="ghost" size="icon-xs" aria-label="更多操作" />
+                  }
+                >
+                  <Ellipsis className="size-4" />
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end">
+                  {m.can_edit && (
+                    <DropdownMenuItem disabled={m.status !== 1} onClick={() => void runTest(m)}>
+                      连通性测试
+                    </DropdownMenuItem>
+                  )}
+                  {availableSlots.map((slot) => {
+                    const active = (m.default_slots ?? []).includes(slot);
+                    return (
+                      <DropdownMenuItem
+                        key={slot}
+                        disabled={m.status !== 1 || active}
+                        onClick={() =>
+                          void run(
+                            () => modelApi.updateDefaults({ [slot]: m.id }),
+                            `已设为${defaultSlotLabels[slot]}`,
+                          )
+                        }
+                      >
+                        设为{defaultSlotLabels[slot]}
+                      </DropdownMenuItem>
+                    );
+                  })}
+                  {m.can_edit && (
+                    <>
+                      <DropdownMenuSeparator />
+                      {m.status === 1 ? (
+                        <DropdownMenuItem onClick={() => openMigration('deactivate', m)}>
+                          停用
+                        </DropdownMenuItem>
+                      ) : (
+                        <DropdownMenuItem
+                          onClick={() =>
+                            void run(() => modelApi.update(m, { status: 1 }), '模型已启用')
+                          }
+                        >
+                          启用
+                        </DropdownMenuItem>
+                      )}
+                      <DropdownMenuItem
+                        variant="destructive"
+                        onClick={() => openMigration('delete', m)}
+                      >
+                        删除
+                      </DropdownMenuItem>
+                    </>
+                  )}
+                </DropdownMenuContent>
+              </DropdownMenu>
             )}
-            {m.can_edit &&
-              (m.status === 1 ? (
-                <Button
-                  type="button"
-                  variant="link"
-                  size="sm"
-                  className="h-auto px-1.5 py-0.5 font-normal"
-                  onClick={() => openMigration('deactivate', m)}
-                >
-                  停用
-                </Button>
-              ) : (
-                <Button
-                  type="button"
-                  variant="link"
-                  size="sm"
-                  className="h-auto px-1.5 py-0.5 font-normal"
-                  onClick={() => void run(() => modelApi.update(m, { status: 1 }), '模型已启用')}
-                >
-                  启用
-                </Button>
-              ))}
-            <DropdownMenu>
-              <DropdownMenuTrigger
-                render={
-                  <Button type="button" variant="ghost" size="icon-xs" aria-label="更多操作" />
-                }
-              >
-                <Ellipsis className="size-4" />
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end">
-                {m.can_edit && (
-                  <DropdownMenuItem disabled={m.status !== 1} onClick={() => void runTest(m)}>
-                    一键测试
-                  </DropdownMenuItem>
-                )}
-                {slotsForModel(m).map((slot) => {
-                  const active = (m.default_slots ?? []).includes(slot);
-                  return (
-                    <DropdownMenuItem
-                      key={slot}
-                      disabled={m.status !== 1 || active}
-                      onClick={() =>
-                        void run(
-                          () => modelApi.updateDefaults({ [slot]: m.id }),
-                          `已设为${defaultSlotLabels[slot]}`,
-                        )
-                      }
-                    >
-                      设为{defaultSlotLabels[slot]}
-                    </DropdownMenuItem>
-                  );
-                })}
-                {m.can_edit && (
-                  <>
-                    <DropdownMenuSeparator />
-                    <DropdownMenuItem
-                      variant="destructive"
-                      onClick={() => openMigration('delete', m)}
-                    >
-                      删除
-                    </DropdownMenuItem>
-                  </>
-                )}
-              </DropdownMenuContent>
-            </DropdownMenu>
           </div>
         );
       },
@@ -284,15 +293,31 @@ export function ModelTable({ models, providers, loading, onEdit, onPublish }: Pr
   ];
 
   const enabled = models.filter((m) => m.status === 1).length;
+  const hasFilters =
+    Boolean(filters.keyword) ||
+    filters.providerId !== undefined ||
+    filters.status !== 'all' ||
+    filters.capability !== undefined;
 
   return (
     <div className="flex flex-col gap-4">
       <PageFilters>
+        <SegmentedControl<StatusFilter>
+          size="sm"
+          value={filters.status}
+          onChange={(status) => setFilters((prev) => ({ ...prev, status }))}
+          aria-label="按启停状态筛选"
+          options={[
+            { value: 'all', label: '全部' },
+            { value: 'enabled', label: '已启用' },
+            { value: 'disabled', label: '已停用' },
+          ]}
+        />
         <SearchInput
           value={filters.keyword}
           onChange={(keyword) => setFilters((prev) => ({ ...prev, keyword }))}
           placeholder="搜索模型名称或模型 ID"
-          className="w-full md:w-[260px]"
+          className="w-full md:w-[240px]"
         />
         <Select
           value={filters.providerId === undefined ? ALL : String(filters.providerId)}
@@ -320,29 +345,6 @@ export function ModelTable({ models, providers, loading, onEdit, onPublish }: Pr
           </SelectContent>
         </Select>
         <Select
-          value={filters.status === undefined ? ALL : String(filters.status)}
-          items={[
-            { value: ALL, label: '全部状态' },
-            { value: '1', label: '已启用' },
-            { value: '0', label: '已停用' },
-          ]}
-          onValueChange={(value) =>
-            setFilters((prev) => ({
-              ...prev,
-              status: value === ALL || !value ? undefined : (Number(value) as 0 | 1),
-            }))
-          }
-        >
-          <SelectTrigger className="w-full sm:w-[150px]" aria-label="按状态筛选">
-            <SelectValue placeholder="全部状态" />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value={ALL}>全部状态</SelectItem>
-            <SelectItem value="1">已启用</SelectItem>
-            <SelectItem value="0">已停用</SelectItem>
-          </SelectContent>
-        </Select>
-        <Select
           value={filters.capability ?? ALL}
           items={[
             { value: ALL, label: '全部能力' },
@@ -367,9 +369,15 @@ export function ModelTable({ models, providers, loading, onEdit, onPublish }: Pr
             ))}
           </SelectContent>
         </Select>
-        <Button type="button" variant="outline" onClick={() => setFilters({ keyword: '' })}>
-          重置
-        </Button>
+        {hasFilters && (
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => setFilters({ keyword: '', status: 'all' })}
+          >
+            重置
+          </Button>
+        )}
       </PageFilters>
 
       <ResponsiveTable
@@ -378,96 +386,17 @@ export function ModelTable({ models, providers, loading, onEdit, onPublish }: Pr
         rowKey="id"
         loading={loading}
         emptyText="没有符合条件的模型"
-        summary={`共 ${models.length} 个模型 · ${enabled} 个已启用`}
+        summary={`共 ${models.length} 个模型，已启用 ${enabled} 个`}
       />
 
       <ModelMigrationDialog
         open={migrationOpen}
         action={migrationState?.action ?? 'deactivate'}
         model={migrationState?.model}
-        allModels={models}
+        allModels={allModels}
         sessionKey={migrationState?.key ?? 0}
         onOpenChange={setMigrationOpen}
       />
-    </div>
-  );
-}
-
-function ModelCapabilityTags({ model }: { model: Model }) {
-  const capsSet = new Set(effectiveCapabilitiesOf(model));
-  const overrides = model.capability_overrides ?? {};
-  const nativeSet = new Set(model.native_capabilities ?? []);
-  const capabilities = capabilityOrder.filter((c) => capsSet.has(c));
-  const forcedOff = capabilityOrder.filter((c) => overrides[c] === false && nativeSet.has(c));
-
-  if (capabilities.length === 0 && forcedOff.length === 0) {
-    return (
-      <Badge
-        variant="outline"
-        className="border-border bg-secondary font-normal text-muted-foreground"
-      >
-        {modelKindLabels[model.model_kind]}
-      </Badge>
-    );
-  }
-
-  return (
-    <div
-      data-model-capabilities={model.id}
-      className="flex max-w-[260px] flex-wrap items-center gap-1.5"
-    >
-      {capabilities.map((cap) => {
-        const isForcedOn = overrides[cap] === true;
-        if (!isForcedOn) {
-          return (
-            <Badge
-              key={cap}
-              variant="outline"
-              data-capability={cap}
-              data-source="native"
-              className="border-border bg-secondary font-normal text-foreground"
-            >
-              {capabilityLabels[cap]}
-            </Badge>
-          );
-        }
-        return (
-          <Tooltip key={cap}>
-            <TooltipTrigger
-              render={
-                <Badge
-                  variant="outline"
-                  tabIndex={0}
-                  data-capability={cap}
-                  data-source="override-on"
-                  className="cursor-help border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] font-normal text-[var(--nw-type-accent)]"
-                />
-              }
-            >
-              +{capabilityLabels[cap]}
-            </TooltipTrigger>
-            <TooltipContent>人工覆写：强制开启</TooltipContent>
-          </Tooltip>
-        );
-      })}
-      {forcedOff.map((cap) => (
-        <Tooltip key={`off-${cap}`}>
-          <TooltipTrigger
-            render={
-              <Badge
-                variant="outline"
-                tabIndex={0}
-                data-capability={cap}
-                data-source="override-off"
-                className="cursor-help border-dashed border-[var(--nw-error-border)] bg-[var(--nw-error-bg)] font-normal text-[var(--nw-error)] line-through"
-              />
-            }
-          >
-            {capabilityLabels[cap]}
-          </TooltipTrigger>
-          <TooltipContent>人工覆写：已强制关闭原生能力</TooltipContent>
-        </Tooltip>
-      ))}
     </div>
   );
 }

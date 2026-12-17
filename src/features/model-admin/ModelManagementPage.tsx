@@ -4,57 +4,39 @@ import { useSearchParams } from 'react-router';
 import type { Model, Provider } from '@/api/models';
 import { EmptyState } from '@/components/EmptyState';
 import { PageHeader, PageShell } from '@/components/PageShell';
+import { SegmentedControl } from '@/components/SegmentedControl';
 import { Button } from '@/components/ui/button';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { usePermissions } from '@/features/auth/permissions';
-import {
-  PublishGrantDrawer,
-  type PublishableAsset,
-} from '@/features/governance/PublishGrantDrawer';
 import { ImportModelsDrawer } from './ImportModelsDrawer';
 import { ModelEditDrawer } from './ModelEditDrawer';
+import { ModelGrantDrawer } from './ModelGrantDrawer';
 import { ModelTable } from './ModelTable';
 import { ProviderDrawer } from './ProviderDrawer';
 import { ProviderTable } from './ProviderTable';
-import { useModelAdminCache, useModels, useProviders } from './queries';
+import { useModels, useProviders } from './queries';
 
 type Tab = 'models' | 'providers';
+type ScopeView = 'all' | 'platform' | 'tenant';
 
 type Overlay =
   | { type: 'provider'; provider?: Provider }
   | { type: 'import'; providerId?: number }
   | { type: 'model'; model: Model }
-  | { type: 'publish'; modelId: number };
+  | { type: 'grant'; modelId: number };
 
 const descriptions: Record<Tab, string> = {
-  models: '统一管理模型接入、能力覆写、归属层级与发布授权。',
+  models: '统一管理模型接入、能力配置、归属范围与单位授权。',
   providers: '集中维护供应商地址、接入凭据及连接状态。',
 };
 
-const guideSteps = ['添加供应商', '多选接入模型', '发布与单位授权'];
-
-function toPublishableModel(model: Model): PublishableAsset {
-  return {
-    resourceType: 'model',
-    id: model.id,
-    name: model.display_name,
-    version: model.version,
-    ownerScope: model.owner_scope,
-    publishStatus: model.publish_status,
-    publishedVersion: model.published_version,
-    hasUnpublishedChanges: model.has_unpublished_changes,
-    pendingTicketId: model.pending_ticket_id,
-    shareScope: model.share_scope,
-    canPublish: model.can_publish,
-    canGrant: model.can_grant,
-  };
-}
+const guideSteps = ['添加供应商', '多选接入模型', '配置单位授权'];
 
 export function ModelManagementPage() {
   const [params, setParams] = useSearchParams();
-  const { canManageProvider } = usePermissions();
-  const cache = useModelAdminCache();
+  const { isPlatformAdmin, canManageProvider } = usePermissions();
   const tab: Tab = params.get('tab') === 'providers' ? 'providers' : 'models';
+  const [scopeView, setScopeView] = useState<ScopeView>('all');
   const [overlay, setOverlay] = useState<Overlay>();
   const [overlayOpen, setOverlayOpen] = useState(false);
   const [sessionKey, setSessionKey] = useState(0);
@@ -67,13 +49,23 @@ export function ModelManagementPage() {
     setSessionKey((k) => k + 1);
   };
 
+  const allProviders = providers.data ?? [];
+  const allModels = models.data ?? [];
   const isEmpty = providers.data?.length === 0 && models.data?.length === 0;
-  const publishTarget =
-    overlay?.type === 'publish'
-      ? (models.data ?? []).find((m) => m.id === overlay.modelId)
-      : undefined;
 
-  const actions = canManageProvider ? (
+  const visibleModels =
+    isPlatformAdmin && scopeView !== 'all'
+      ? allModels.filter((m) => m.owner_scope === scopeView)
+      : allModels;
+  const visibleProviders =
+    isPlatformAdmin && scopeView !== 'all'
+      ? allProviders.filter((p) => p.owner_scope === scopeView)
+      : allProviders;
+
+  const grantTarget =
+    overlay?.type === 'grant' ? allModels.find((m) => m.id === overlay.modelId) : undefined;
+
+  const primaryAction = canManageProvider ? (
     tab === 'models' ? (
       <Button type="button" onClick={() => openOverlay({ type: 'import' })}>
         接入模型
@@ -83,11 +75,31 @@ export function ModelManagementPage() {
         添加供应商
       </Button>
     )
-  ) : undefined;
+  ) : null;
+
+  const headerActions =
+    !isEmpty && (isPlatformAdmin || primaryAction) ? (
+      <>
+        {isPlatformAdmin && (
+          <SegmentedControl<ScopeView>
+            size="sm"
+            value={scopeView}
+            onChange={setScopeView}
+            aria-label="归属视角切换"
+            options={[
+              { value: 'all', label: '全部' },
+              { value: 'platform', label: '平台共享' },
+              { value: 'tenant', label: '本单位' },
+            ]}
+          />
+        )}
+        {primaryAction}
+      </>
+    ) : undefined;
 
   return (
     <PageShell>
-      <PageHeader title="模型管理" description={descriptions[tab]} actions={!isEmpty && actions} />
+      <PageHeader title="模型管理" description={descriptions[tab]} actions={headerActions} />
 
       <Tabs
         value={tab}
@@ -108,17 +120,18 @@ export function ModelManagementPage() {
           <>
             <TabsContent value="models">
               <ModelTable
-                models={models.data ?? []}
-                providers={providers.data ?? []}
+                models={visibleModels}
+                allModels={allModels}
+                providers={allProviders}
                 loading={models.isPending}
                 onEdit={(model) => openOverlay({ type: 'model', model })}
-                onPublish={(model) => openOverlay({ type: 'publish', modelId: model.id })}
+                onGrant={(model) => openOverlay({ type: 'grant', modelId: model.id })}
               />
             </TabsContent>
             <TabsContent value="providers">
               <ProviderTable
-                providers={providers.data ?? []}
-                models={models.data ?? []}
+                providers={visibleProviders}
+                models={allModels}
                 loading={providers.isPending}
                 onEdit={(provider) => openOverlay({ type: 'provider', provider })}
                 onImport={(provider) => openOverlay({ type: 'import', providerId: provider.id })}
@@ -146,14 +159,11 @@ export function ModelManagementPage() {
         sessionKey={sessionKey}
         onOpenChange={setOverlayOpen}
       />
-      <PublishGrantDrawer
-        open={overlayOpen && overlay?.type === 'publish' && Boolean(publishTarget)}
-        asset={publishTarget ? toPublishableModel(publishTarget) : undefined}
+      <ModelGrantDrawer
+        open={overlayOpen && overlay?.type === 'grant' && Boolean(grantTarget)}
+        model={grantTarget}
         sessionKey={sessionKey}
         onOpenChange={setOverlayOpen}
-        onChanged={async () => {
-          await cache.refreshModels();
-        }}
       />
     </PageShell>
   );
@@ -169,7 +179,7 @@ function OnboardingEmptyState({ canCreate, onStart }: { canCreate: boolean; onSt
         </span>
       }
       title="还没有接入模型"
-      description="添加供应商后自动获取模型列表，多选接入并分别配置参数，再按单位或组织发布授权。"
+      description="添加供应商后自动获取模型列表，多选接入并配置参数，再按单位或组织开放授权。"
       action={
         <div className="mt-2 flex flex-col items-center gap-4">
           <ol className="flex flex-wrap justify-center gap-5 text-sm text-foreground">
