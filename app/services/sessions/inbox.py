@@ -32,6 +32,9 @@ from app.models.session import AgentSession, SessionInboxEvent
 from app.services.agents.service import (
     can_invoke_agent,
     ensure_user_default_agent,
+    extract_published_agent_mcp_connections,
+    extract_published_agent_skill_ids,
+    project_agent_for_consumer,
     render_agent_prompt,
     resolve_direct_agent_workspace_mode,
 )
@@ -518,7 +521,7 @@ async def execute_session_inbox_wakeup(
                 if session.agent_id is not None:
                     candidate = await db.get(AgentConfig, session.agent_id)
                     if candidate is not None and candidate.is_deleted == 0 and candidate.enabled and await can_invoke_agent(db, candidate.id, actor.id):
-                        agent = candidate
+                        agent = project_agent_for_consumer(candidate, is_owner=(candidate.owner_id == actor.id))
                 if agent is None:
                     agent = await ensure_user_default_agent(db, actor.id)
 
@@ -620,8 +623,25 @@ async def execute_session_inbox_wakeup(
                 return None
 
             if agent is not None:
-                await snapshot_run_skills(db, created_run.id, agent.id, actor.id, agent_owner_id=agent.owner_id)
-                await snapshot_run_tools(db, created_run.id, agent.id, actor.id, settings=mcp_settings)
+                is_shared_agent = agent.owner_id != actor.id
+                pub_skill_ids = extract_published_agent_skill_ids(agent) if is_shared_agent else None
+                pub_mcp_conns = extract_published_agent_mcp_connections(agent) if is_shared_agent else None
+                await snapshot_run_skills(
+                    db,
+                    created_run.id,
+                    agent.id,
+                    actor.id,
+                    agent_owner_id=agent.owner_id,
+                    override_skill_ids=pub_skill_ids,
+                )
+                await snapshot_run_tools(
+                    db,
+                    created_run.id,
+                    agent.id,
+                    actor.id,
+                    settings=mcp_settings,
+                    override_bindings=pub_mcp_conns,
+                )
 
             await _mark_claimed_batch(
                 db,

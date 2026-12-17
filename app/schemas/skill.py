@@ -6,6 +6,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.core.enums.common import Visibility
+from app.core.enums.governance import AssetOwnerScope, AssetPublishStatus
 from app.core.enums.skill import SkillFileKind
 from app.core.http import UtcDatetime
 
@@ -14,7 +15,6 @@ class SkillUpdateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     category: str | None = Field(default=None, max_length=64, description="Skill 分组名称（传空字符串可清除）", examples=["合同审查"])
-    visibility: Visibility | None = Field(default=None, description="可见性范围（private 或 public）", examples=["private"])
     enabled: bool | None = Field(default=None, strict=True, description="是否启用该 Skill", examples=[True])
     current_version: int | None = Field(default=None, ge=1, description="切换或回滚到的已发布不可变版本号", examples=[1])
 
@@ -66,6 +66,22 @@ class SkillOut(BaseModel):
         examples=["private", "scoped", "tenant"],
     )
     enabled: bool = Field(description="是否启用", examples=[True])
+    owner_scope: AssetOwnerScope = Field(
+        default=AssetOwnerScope.TENANT,
+        description="资产归属作用域：tenant 租户级，platform 平台级统发",
+        examples=["tenant"],
+    )
+    publish_status: AssetPublishStatus = Field(
+        default=AssetPublishStatus.DRAFT,
+        description="资产发布状态：draft 草稿，pending_approval 审批中，published 已发布，published_with_draft 已发布但有未发布改动",
+        examples=["draft"],
+    )
+    published_version: int | None = Field(default=None, ge=1, description="当前已发布对外生效的不可变版本号", examples=[1, None])
+    has_unpublished_changes: bool = Field(default=False, description="是否存在尚未对外发布的新版本或草稿改动", examples=[False])
+    pending_ticket_id: str | None = Field(default=None, description="当前待审批的发布工单 ID", examples=[None])
+    can_edit: bool = Field(default=False, description="当前用户是否可编辑该 Skill", examples=[True])
+    can_publish: bool = Field(default=False, description="当前用户是否可发起发布或变更共享范围", examples=[True])
+    can_grant: bool = Field(default=False, description="当前用户是否拥有该 Skill 的管理员授权权限", examples=[False])
     current_version: int = Field(ge=1, description="当前生效不可变版本号", examples=[1])
     version: int = Field(default=1, ge=1, description="元数据并发乐观锁版本号", examples=[1])
     readonly: bool = Field(default=False, description="当前用户对该 Skill 是否只读", examples=[False])

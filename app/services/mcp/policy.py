@@ -1,20 +1,30 @@
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
+import hashlib
+import json
 from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.custom_exception import CustomException
 from app.core.enums.common import Visibility
 from app.core.enums.governance import GranteeType, ResourceType
 from app.core.enums.mcp import McpApprovalConstraint, McpSelectionMode, McpTransport, McpUserBindingMode
-from app.core.enums.tool import ACCESS_TIER_RANK, ToolApprovalMode, ToolBlockReason, ToolCallability, ToolEffect
+from app.core.enums.tool import ACCESS_TIER_RANK, ToolApprovalMode, ToolBlockReason, ToolCallability, ToolEffect, narrow_access_tier
 from app.core.settings import McpSettings
+from app.core.tenant import system_cross_tenant_scope
+from app.models.base import shanghai_now
 from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionTool, McpUserCredential, RunMcpTool
 from app.models.run import AgentRun
-from app.services.auth.grants import evaluate_mcp_grant_access
-from app.services.auth.hooks import register_grant_revoked_listener, register_grant_target_validator
+from app.services.auth.grants import GrantPrincipalContext, evaluate_mcp_grant_access, list_resource_grants
+from app.services.auth.hooks import (
+    AssetPublicationMeta,
+    register_asset_publication_adapter,
+    register_grant_revoked_listener,
+    register_grant_target_validator,
+)
 from app.services.runs.lifecycle import TERMINAL_STATES, RunConflictError, RunNotFoundError, request_cancel_by_system
 
 
@@ -173,6 +183,81 @@ def filter_authorized_connection_tools(
     return result
 
 
+def is_mcp_connection_published(connection: McpConnection | None) -> bool:
+    """判定 MCP 连接是否已对外发布且具备有效配置快照。"""
+    return (
+        connection is not None
+        and connection.published_version is not None
+        and isinstance(connection.published_snapshot, Mapping)
+    )
+
+
+def project_mcp_connection_for_consumer(
+    connection: McpConnection,
+    *,
+    is_owner: bool,
+) -> McpConnection:
+    """草稿/发布分离投影（SSOT）：所有者返回主列草稿，非所有者返回基于 published_snapshot 与 published_encrypted_credentials 的离线投影。"""
+    if is_owner:
+        return connection
+    if not is_mcp_connection_published(connection):
+        raise CustomException(status_code=404, custom_code=10002, detail="MCP 连接不存在或尚未发布")
+    snap = connection.published_snapshot or {}
+    snap_config = snap.get("config")
+    projected_config = dict(snap_config) if isinstance(snap_config, Mapping) else {}
+    assert connection.published_version is not None
+    return McpConnection(
+        id=connection.id,
+        tenant_id=connection.tenant_id,
+        owner_id=connection.owner_id,
+        name=str(snap.get("name") or connection.name),
+        version=int(connection.published_version),
+        config=projected_config,
+        encrypted_credentials=connection.published_encrypted_credentials,
+        enabled=bool(connection.enabled) and bool(snap.get("enabled", True)),
+        share_credentials=bool(snap.get("share_credentials", False)),
+        approval_mode=str(snap.get("approval_mode") or connection.approval_mode),
+        published_version=connection.published_version,
+        published_snapshot=connection.published_snapshot,
+        published_encrypted_credentials=connection.published_encrypted_credentials,
+        status=connection.status,
+        is_deleted=connection.is_deleted,
+        create_time=connection.create_time,
+        update_time=connection.update_time,
+    )
+
+
+async def filter_layered_mcp_grants(
+    db: AsyncSession,
+    ctx: GrantPrincipalContext,
+    connection: McpConnection,
+    effective_grants: Sequence[Any],
+) -> list[Any]:
+    """按平台/租户两层授权规则收敛非所有者对 MCP 连接生效的授权列表。"""
+    if not effective_grants:
+        return []
+    if connection.tenant_id is not None:
+        return [g for g in effective_grants if getattr(g, "tenant_id", None) == ctx.tenant_id]
+
+    platform_eff = [g for g in effective_grants if getattr(g, "tenant_id", -1) is None]
+    if not platform_eff:
+        return []
+
+    now = shanghai_now(naive=True)
+    all_grants = await list_resource_grants(db, resource_type=ResourceType.MCP_CONNECTION, resource_id=connection.id)
+    has_tenant_layer_config = any(
+        g.tenant_id == ctx.tenant_id and (g.expires_at is None or g.expires_at > now)
+        for g in all_grants
+    )
+    if not has_tenant_layer_config:
+        return platform_eff
+
+    tenant_eff = [g for g in effective_grants if getattr(g, "tenant_id", None) == ctx.tenant_id]
+    if not tenant_eff:
+        return []
+    return [*platform_eff, *tenant_eff]
+
+
 def evaluate_connection_tool_grants(
     connection: McpConnection,
     *,
@@ -181,7 +266,7 @@ def evaluate_connection_tool_grants(
     grants: Sequence[Any],
     has_user_secret: bool = False,
 ) -> dict[str, Any]:
-    """基于统一 ResourceGrant 集合评估调用者对某 MCP 工具的访问、凭据借用与强制审批策略。"""
+    """基于统一 ResourceGrant 集合评估调用者对某 MCP 工具的访问、凭据借用与强制审批策略（支持平台/租户两层交集收敛）。"""
     if connection.owner_id == actor_id:
         return {
             "allowed": True,
@@ -189,6 +274,36 @@ def evaluate_connection_tool_grants(
             "grant_access_tier": ToolApprovalMode.INHERIT.value,
         }
     is_per_user = is_per_user_identity_connection(connection)
+    if connection.tenant_id is None:
+        platform_grants = [g for g in grants if getattr(g, "tenant_id", -1) is None]
+        tenant_grants = [g for g in grants if getattr(g, "tenant_id", -1) is not None]
+        if platform_grants and tenant_grants:
+            p_dec = evaluate_mcp_grant_access(
+                platform_grants,
+                tool_name=tool_name,
+                connection_share_credentials=bool(connection.share_credentials),
+                has_user_secret=has_user_secret or is_per_user,
+                connection_has_credentials=bool(connection.encrypted_credentials),
+            )
+            t_dec = evaluate_mcp_grant_access(
+                tenant_grants,
+                tool_name=tool_name,
+                connection_share_credentials=bool(connection.share_credentials),
+                has_user_secret=has_user_secret or is_per_user,
+                connection_has_credentials=bool(connection.encrypted_credentials),
+            )
+            allowed = bool(p_dec.get("allowed") and t_dec.get("allowed"))
+            allow_creds = bool(p_dec.get("allow_credentials") and t_dec.get("allow_credentials"))
+            if is_per_user and allowed:
+                allow_creds = True
+            return {
+                "allowed": allowed,
+                "allow_credentials": allow_creds,
+                "grant_access_tier": narrow_access_tier(
+                    str(p_dec.get("grant_access_tier") or ToolApprovalMode.INHERIT.value),
+                    str(t_dec.get("grant_access_tier") or ToolApprovalMode.INHERIT.value),
+                ),
+            }
     decision = evaluate_mcp_grant_access(
         grants,
         tool_name=tool_name,
@@ -443,24 +558,43 @@ async def cancel_affected_mcp_runs(
         cancelled.add(run.id)
 
 
+def _canonical_mcp_snapshot_sha256(snapshot: dict[str, Any]) -> str:
+    encoded = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _build_mcp_publish_snapshot(conn: McpConnection) -> dict[str, Any]:
+    return {
+        "name": conn.name,
+        "config": dict(conn.config or {}),
+        "enabled": bool(conn.enabled),
+        "share_credentials": bool(conn.share_credentials),
+        "approval_mode": conn.approval_mode,
+    }
+
+
 async def _validate_mcp_grant_target(
     db: AsyncSession,
     tenant_id: int | None,
     resource_id: str,
     policy_payload: dict[str, Any] | None = None,
 ) -> bool:
-    if tenant_id is None or not str(resource_id).isdecimal():
+    if not str(resource_id).isdecimal():
         return False
     conn_id = int(resource_id)
     conn = await db.scalar(
         select(McpConnection).where(
             McpConnection.id == conn_id,
-            McpConnection.tenant_id == tenant_id,
             McpConnection.is_deleted == 0,
             McpConnection.status == 1,
         )
     )
     if conn is None:
+        return False
+    if tenant_id is None:
+        if conn.tenant_id is not None:
+            return False
+    elif conn.tenant_id not in (tenant_id, None):
         return False
     if isinstance(policy_payload, dict):
         allowed_names = policy_payload.get("allowed_tool_names")
@@ -489,15 +623,17 @@ async def _on_mcp_grant_revoked(
     grantee_type: str,
     grantee_id: str,
 ) -> None:
-    if tenant_id is None or resource_type != ResourceType.MCP_CONNECTION.value or not str(resource_id).isdecimal():
+    if resource_type != ResourceType.MCP_CONNECTION.value or not str(resource_id).isdecimal():
         return
-    conn = await db.scalar(
-        select(McpConnection).where(
-            McpConnection.id == int(resource_id),
-            McpConnection.tenant_id == tenant_id,
-            McpConnection.is_deleted == 0,
-        )
-    )
+    conds = [
+        McpConnection.id == int(resource_id),
+        McpConnection.is_deleted == 0,
+    ]
+    if tenant_id is None:
+        conds.append(McpConnection.tenant_id.is_(None))
+    else:
+        conds.append(McpConnection.tenant_id.in_((tenant_id, None)) if False else (McpConnection.tenant_id == tenant_id) | McpConnection.tenant_id.is_(None))
+    conn = await db.scalar(select(McpConnection).where(*conds))
     if conn is None:
         return
     if grantee_type == GranteeType.USER.value and str(grantee_id).isdecimal():
@@ -506,7 +642,151 @@ async def _on_mcp_grant_revoked(
         await cancel_affected_mcp_runs(db, conn, others_only=True)
 
 
+class McpPublicationAdapter:
+    """MCP 连接资产发布生命周期适配器（快照不含凭据明文，commit 时独立固化 published_encrypted_credentials）。"""
+
+    async def inspect_asset(
+        self,
+        db: AsyncSession,
+        resource_id: int,
+    ) -> AssetPublicationMeta | None:
+        conn = await db.scalar(
+            select(McpConnection).where(
+                McpConnection.id == int(resource_id),
+                McpConnection.is_deleted == 0,
+                McpConnection.status == 1,
+            )
+        )
+        if conn is None:
+            return None
+        is_publishable = bool(conn.enabled)
+        reason = None if is_publishable else "MCP 连接已停用，请先启用后再发布"
+        has_unpublished = conn.published_version is not None and int(conn.version) != int(conn.published_version)
+        return AssetPublicationMeta(
+            resource_type=ResourceType.MCP_CONNECTION.value,
+            resource_id=conn.id,
+            tenant_id=conn.tenant_id,
+            owner_id=conn.owner_id,
+            name=conn.name,
+            current_version=int(conn.version),
+            published_version=int(conn.published_version) if conn.published_version is not None else None,
+            has_unpublished_changes=has_unpublished,
+            enabled=bool(conn.enabled),
+            has_scripts=False,
+            is_publishable=is_publishable,
+            non_publishable_reason=reason,
+        )
+
+    async def capture_publish_snapshot(
+        self,
+        db: AsyncSession,
+        resource_id: int,
+    ) -> tuple[int, dict[str, Any], str]:
+        conn = await db.scalar(
+            select(McpConnection).where(
+                McpConnection.id == int(resource_id),
+                McpConnection.is_deleted == 0,
+                McpConnection.status == 1,
+            )
+        )
+        if conn is None:
+            raise CustomException(status_code=404, custom_code=10002, detail="MCP 连接不存在")
+        snapshot = _build_mcp_publish_snapshot(conn)
+        return int(conn.version), snapshot, _canonical_mcp_snapshot_sha256(snapshot)
+
+    async def commit_publication(
+        self,
+        db: AsyncSession,
+        resource_id: int,
+        *,
+        target_version: int,
+        snapshot: dict[str, Any] | None,
+        snapshot_sha256: str | None,
+    ) -> int:
+        conn = await db.scalar(
+            select(McpConnection).where(
+                McpConnection.id == int(resource_id),
+                McpConnection.is_deleted == 0,
+                McpConnection.status == 1,
+            )
+        )
+        if conn is None:
+            raise CustomException(status_code=404, custom_code=10002, detail="MCP 连接不存在")
+        effective_snapshot = dict(snapshot) if snapshot is not None else _build_mcp_publish_snapshot(conn)
+        if snapshot_sha256 is not None and _canonical_mcp_snapshot_sha256(effective_snapshot) != snapshot_sha256:
+            raise CustomException(status_code=409, error_code="SNAPSHOT_MISMATCH", detail="MCP 发布快照完整性校验失败")
+        conn.published_version = int(target_version)
+        conn.published_snapshot = effective_snapshot
+        conn.published_encrypted_credentials = conn.encrypted_credentials
+        if conn.tenant_id is None:
+            with system_cross_tenant_scope("commit_platform_mcp_publication"):
+                await db.flush()
+        else:
+            await db.flush()
+        return int(conn.published_version)
+
+    async def clear_publication(
+        self,
+        db: AsyncSession,
+        resource_id: int,
+    ) -> None:
+        conn = await db.scalar(
+            select(McpConnection).where(
+                McpConnection.id == int(resource_id),
+                McpConnection.is_deleted == 0,
+            )
+        )
+        if conn is None:
+            return
+        conn.published_version = None
+        conn.published_snapshot = None
+        conn.published_encrypted_credentials = None
+        if conn.tenant_id is None:
+            with system_cross_tenant_scope("clear_platform_mcp_publication"):
+                await db.flush()
+        else:
+            await db.flush()
+        await cancel_affected_mcp_runs(db, conn, others_only=True)
+
+    async def inspect_publish_dependencies(
+        self,
+        db: AsyncSession,
+        resource_id: int,
+        *,
+        target_tenant_id: int | None,
+        grants: Sequence[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        del target_tenant_id
+        conn = await db.scalar(
+            select(McpConnection).where(
+                McpConnection.id == int(resource_id),
+                McpConnection.is_deleted == 0,
+                McpConnection.status == 1,
+            )
+        )
+        if conn is None:
+            return []
+        warnings: list[dict[str, Any]] = []
+        if (
+            conn.encrypted_credentials
+            and not conn.share_credentials
+            and not is_per_user_identity_connection(conn)
+            and not any(bool((g.get("policy_payload") or {}).get("allow_credentials", False)) for g in grants)
+        ):
+            warnings.append(
+                {
+                    "code": "MCP_CREDENTIALS_NOT_SHARED",
+                    "resource_type": ResourceType.MCP_CONNECTION.value,
+                    "resource_id": conn.id,
+                    "name": conn.name,
+                    "message": "该静态凭据连接未开启 share_credentials，且授权未显式允许借用凭据，共享成员可能无法直接调用工具",
+                }
+            )
+        return warnings
+
+
 def register_mcp_governance_plugins() -> None:
-    """注册 MCP 领域的统一资产授权校验器与撤销联动监听器。"""
+    """注册 MCP 领域的统一资产授权校验器、撤销联动监听器与发布生命周期适配器。"""
     register_grant_target_validator(ResourceType.MCP_CONNECTION.value, _validate_mcp_grant_target)
     register_grant_revoked_listener("mcp_connection_revoked", _on_mcp_grant_revoked)
+    register_asset_publication_adapter(ResourceType.MCP_CONNECTION.value, McpPublicationAdapter())

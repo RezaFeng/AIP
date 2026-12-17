@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_vali
 from app.core.config import get_config
 from app.core.enums.agent import AgentDelegationMode, AgentWorkspaceMode
 from app.core.enums.common import Visibility
+from app.core.enums.governance import AssetOwnerScope, AssetPublishStatus
 from app.core.enums.mcp import McpSelectionMode
 from app.core.enums.model import ModelThinkingMode
 from app.core.enums.tool import BuiltinCapability, ToolApprovalMode
@@ -103,7 +104,7 @@ class AgentCreateIn(BaseModel):
     tags: list[TagLabel] = Field(default_factory=list, max_length=16, description="智能体检索标签列表", examples=[["需求", "架构"]])
     system_prompt: str = Field(default="", max_length=32768, description="系统指令", examples=["请使用简洁语言回答"])
     welcome_message: str | None = Field(default=None, max_length=2048, description="欢迎语", examples=["你好，请描述需求"])
-    default_model_id: int = Field(gt=0, description="默认模型 ID", examples=[1])
+    default_model_id: int | None = Field(default=None, gt=0, description="默认模型 ID；留空表示跟随对话模型", examples=[1, None])
     summary_model_id: int | None = Field(default=None, gt=0, description="上下文摘要专用快模型 ID；留空回退平台默认", examples=[2])
     fallback_model_ids: list[int] = Field(default_factory=list, max_length=5, description="主模型不可用时的有序备选模型 ID 列表", examples=[[2]])
     temperature: Decimal = Field(default=Decimal("1"), ge=0, le=2, decimal_places=2, description="生成温度", examples=["0.70"])
@@ -124,10 +125,10 @@ class AgentCreateIn(BaseModel):
         examples=[30],
     )
     enabled: bool = Field(default=True, description="是否启用", examples=[True])
-    visibility: Visibility = Field(
-        default=Visibility.PRIVATE,
-        description="智能体可见范围：private 仅创建者私有，public 平台内公开可用",
-        examples=["private", "public"],
+    scope: AssetOwnerScope = Field(
+        default=AssetOwnerScope.TENANT,
+        description="创建归属作用域：tenant 租户级，platform 平台级统发（仅平台管理员可用）",
+        examples=["tenant"],
     )
     builtin_capabilities: list[BuiltinCapability] = Field(
         default_factory=lambda: [BuiltinCapability.CODE_EXECUTION, BuiltinCapability.SUBAGENT_DELEGATION],
@@ -176,7 +177,7 @@ class AgentUpdateIn(BaseModel):
     tags: list[TagLabel] | None = Field(default=None, max_length=16, description="智能体检索标签列表", examples=[["需求"]])
     system_prompt: str | None = Field(default=None, max_length=32768, description="系统指令", examples=["请使用简洁语言回答"])
     welcome_message: str | None = Field(default=None, max_length=2048, description="欢迎语", examples=["你好，请描述需求"])
-    default_model_id: int | None = Field(default=None, gt=0, description="默认模型 ID", examples=[1])
+    default_model_id: int | None = Field(default=None, gt=0, description="默认模型 ID；null 表示跟随对话模型", examples=[1, None])
     summary_model_id: int | None = Field(default=None, gt=0, description="上下文摘要专用快模型 ID；null 清除", examples=[2, None])
     fallback_model_ids: list[int] | None = Field(default=None, max_length=5, description="备选模型 ID 列表；空列表清除", examples=[[2]])
     temperature: Decimal | None = Field(default=None, ge=0, le=2, decimal_places=2, description="生成温度", examples=["0.70"])
@@ -185,11 +186,6 @@ class AgentUpdateIn(BaseModel):
     model_timeout_seconds: ModelTimeout | None = Field(default=None, description="单次模型生成超时秒数；null 清除", examples=[60, None])
     tool_timeout_seconds: ToolTimeout | None = Field(default=None, description="单次工具执行超时秒数", examples=[30])
     enabled: bool | None = Field(default=None, description="是否启用", examples=[True])
-    visibility: Visibility | None = Field(
-        default=None,
-        description="更新智能体可见范围：private 仅创建者私有，public 平台内公开可用",
-        examples=["public"],
-    )
     builtin_capabilities: list[BuiltinCapability] | None = Field(default=None, description="替换平台内置能力开关", examples=[["code_execution"]])
     delegation_card: DelegationCardIn | None = Field(default=None, description="替换多智能体协作委派契约", examples=[{"delegation_mode": "explicit_only"}])
     prompt_variables: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=32)]] | None = Field(
@@ -252,6 +248,22 @@ class AgentOut(BaseModel):
         description="共享授权范围（private 仅私有、scoped 指定主体共享、tenant 全租户共享、platform 平台共享）",
         examples=["private", "scoped", "tenant"],
     )
+    owner_scope: AssetOwnerScope = Field(
+        default=AssetOwnerScope.TENANT,
+        description="资产归属作用域：tenant 租户级，platform 平台级统发",
+        examples=["tenant"],
+    )
+    publish_status: AssetPublishStatus = Field(
+        default=AssetPublishStatus.DRAFT,
+        description="资产发布状态：draft 草稿，pending_approval 审批中，published 已发布，published_with_draft 已发布但有未发布改动",
+        examples=["draft"],
+    )
+    published_version: int | None = Field(default=None, ge=1, description="当前已发布对外生效的配置版本号", examples=[1, None])
+    has_unpublished_changes: bool = Field(default=False, description="是否存在尚未对外发布的草稿改动", examples=[False])
+    pending_ticket_id: str | None = Field(default=None, description="当前待审批的发布工单 ID", examples=[None])
+    can_edit: bool = Field(default=False, description="当前用户是否可编辑该智能体", examples=[True])
+    can_publish: bool = Field(default=False, description="当前用户是否可发起发布或变更共享范围", examples=[True])
+    can_grant: bool = Field(default=False, description="当前用户是否拥有该智能体的管理员授权权限", examples=[False])
     is_system_default: bool = Field(default=False, description="是否为用户个人专属默认主控智能体", examples=[False])
     builtin_capabilities: list[BuiltinCapability] = Field(default_factory=list, description="启用的平台内置能力列表", examples=[["code_execution"]])
     delegation_card: DelegationCardOut = Field(

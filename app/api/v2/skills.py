@@ -10,8 +10,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
 from app.core.enums.common import Visibility
+from app.core.enums.governance import AssetOwnerScope, PermissionCode
 from app.core.http import require_if_match, set_etag
-from app.core.security import RequestActorContext, get_current_actor
+from app.core.security import RequestActorContext, get_current_actor, require_permission
 from app.db.session import get_db_session
 from app.schemas.skill import (
     SkillBatchImportOut,
@@ -90,9 +91,9 @@ async def import_skill_route(
     response: Response,
     files: list[UploadFile] = File(description=f"1 至 {MAX_IMPORT_FILES} 个标准 Skill ZIP（单包最多 32 MiB，须含 SKILL.md）"),
     category: str | None = Form(default=None, max_length=64, description="可选分组名称"),
-    visibility: Visibility = Form(default=Visibility.PRIVATE, description="初始可见性（private 或 public）"),
+    scope: AssetOwnerScope = Form(default=AssetOwnerScope.TENANT, description="创建归属作用域：tenant 租户级，platform 平台级统发（仅平台管理员可用）"),
     enabled: str | None = Form(default=None, description="发布后是否立即启用（true/false，默认 true）"),
-    actor: RequestActorContext = Depends(get_current_actor),
+    actor: RequestActorContext = Depends(require_permission(PermissionCode.SKILL_CREATE)),
     db: AsyncSession = Depends(get_db_session),
 ) -> SkillBatchImportOut:
     try:
@@ -106,7 +107,7 @@ async def import_skill_route(
         actor.user_id,
         files,
         category=category,
-        visibility=visibility,
+        scope=scope,
         enabled=enabled_flag,
         artifact_settings=get_config().to_artifact_settings(),
         actor=actor,
@@ -156,6 +157,7 @@ async def delete_skill_route(
         actor.user_id,
         expected_version=expected_version,
         artifact_settings=get_config().to_artifact_settings(),
+        actor=actor,
     )
     return Response(status_code=204)
 
@@ -186,6 +188,7 @@ async def publish_skill_version_route(
         actor.user_id,
         file,
         artifact_settings=get_config().to_artifact_settings(),
+        actor=actor,
     )
     out = SkillOut.model_validate(raw)
     set_etag(response, out.version)

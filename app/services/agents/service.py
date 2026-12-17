@@ -4,23 +4,33 @@
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import date
 from decimal import Decimal
+import hashlib
+import json
 import re
 from typing import Any
 
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.enums.agent import AgentDelegationMode, AgentWorkspaceMode
 from app.core.enums.common import Visibility
-from app.core.enums.governance import GranteeType, ResourceType
+from app.core.enums.governance import (
+    ApprovalTicketKind,
+    ApprovalTicketState,
+    AssetOwnerScope,
+    AssetPublishStatus,
+    PermissionCode,
+    ResourceType,
+)
 from app.core.enums.model import ModelCapability, ModelThinkingMode
 from app.core.enums.tool import BuiltinCapability
 from app.core.security import RequestActorContext
-from app.core.tenant import require_current_tenant_id
+from app.core.tenant import require_current_tenant_id, system_cross_tenant_scope
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
+from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun
 from app.schemas.agent import (
@@ -33,24 +43,29 @@ from app.schemas.agent import (
     AgentUpdateIn,
     DefaultAgentSummaryOut,
 )
+from app.services.auth.approvals import list_approval_tickets
 from app.services.auth.grants import (
     GrantPrincipalContext,
     authorized_resource_ids_subquery,
     compute_share_scopes,
     has_resource_grant,
+    list_resource_grants,
+    load_effective_grants,
     principal_context_from_actor,
     resolve_principal_context,
     revoke_all_grants_for_resource,
-    revoke_resource_grant,
-    sync_tenant_visibility_grant,
-    upsert_resource_grant,
 )
-from app.services.auth.hooks import register_grant_target_validator
+from app.services.auth.hooks import (
+    AssetPublicationMeta,
+    register_asset_publication_adapter,
+    register_grant_target_validator,
+)
 from app.services.auth.identity import audit
 from app.services.mcp.bindings import (
     agent_mcp_connections,
     batch_agent_mcp_connection_outputs,
     has_active_agent_mcp_bindings,
+    inspect_mcp_connections_publish_state,
     replace_agent_mcp_connections,
     validate_agent_mcp_connections,
 )
@@ -61,6 +76,7 @@ from app.services.skills.bindings import (
     batch_agent_skill_bindings,
     has_active_agent_skills,
     inspect_agent_skill_upgrades,
+    inspect_skills_publish_state,
     replace_agent_skills,
     upgrade_agent_skill_bindings,
     validate_agent_skills,
@@ -214,6 +230,145 @@ async def _resolve_agent_ctx(
     )
 
 
+def is_agent_published(agent: AgentConfig | None) -> bool:
+    """判定智能体是否已对外发布且具备有效发布快照。"""
+    return (
+        agent is not None
+        and agent.published_version is not None
+        and isinstance(agent.published_snapshot, Mapping)
+    )
+
+
+def extract_published_agent_skill_ids(agent: AgentConfig) -> list[int] | None:
+    """从智能体 published_snapshot 提取已发布绑定的 Skill ID 列表；若快照未记录该字段返回 None。"""
+    snap = agent.published_snapshot
+    if not isinstance(snap, Mapping) or "skill_ids" not in snap:
+        return None
+    raw = snap.get("skill_ids")
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        return []
+    return [int(sid) for sid in raw if isinstance(sid, int) and not isinstance(sid, bool) and sid > 0]
+
+
+def extract_published_agent_mcp_connections(agent: AgentConfig) -> list[dict[str, Any]] | None:
+    """从智能体 published_snapshot 提取已发布绑定的 MCP 连接配置列表；若快照未记录该字段返回 None。"""
+    snap = agent.published_snapshot
+    if not isinstance(snap, Mapping) or "mcp_connections" not in snap:
+        return None
+    raw = snap.get("mcp_connections")
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        return []
+    result: list[dict[str, Any]] = []
+    for item in raw:
+        if isinstance(item, Mapping) and isinstance(item.get("connection_id"), int) and item["connection_id"] > 0:
+            result.append(
+                {
+                    "connection_id": int(item["connection_id"]),
+                    "selection_mode": str(item.get("selection_mode") or "all"),
+                    "allowed_tool_names": list(item.get("allowed_tool_names") or ()),
+                    "approval_mode": str(item.get("approval_mode") or "inherit"),
+                }
+            )
+    return result
+
+
+def project_agent_for_consumer(
+    agent: AgentConfig,
+    *,
+    is_owner: bool,
+) -> AgentConfig:
+    """草稿/发布分离投影（SSOT）：所有者返回主列草稿，非所有者返回基于 published_snapshot 的离线投影实体。"""
+    if is_owner:
+        return agent
+    if not is_agent_published(agent):
+        raise CustomException(status_code=404, custom_code=10002, detail="智能体不存在或尚未发布")
+    snap = agent.published_snapshot or {}
+    assert agent.published_version is not None
+    raw_temp = snap.get("temperature", agent.temperature)
+    try:
+        projected_temp = Decimal(str(raw_temp))
+    except Exception:
+        projected_temp = agent.temperature
+    raw_fallbacks = snap.get("fallback_model_ids")
+    fallbacks = (
+        [int(mid) for mid in raw_fallbacks if isinstance(mid, int) and not isinstance(mid, bool) and mid > 0]
+        if isinstance(raw_fallbacks, Sequence) and not isinstance(raw_fallbacks, (str, bytes))
+        else list(agent.fallback_model_ids or ())
+    )
+    raw_default_mid = snap.get("default_model_id") if "default_model_id" in snap else agent.default_model_id
+    raw_summary_mid = snap.get("summary_model_id") if "summary_model_id" in snap else agent.summary_model_id
+    return AgentConfig(
+        id=agent.id,
+        tenant_id=agent.tenant_id,
+        owner_id=agent.owner_id,
+        name=str(snap.get("name") or agent.name),
+        description=snap.get("description") if "description" in snap else agent.description,
+        icon=snap.get("icon") if "icon" in snap else agent.icon,
+        category=snap.get("category") if "category" in snap else agent.category,
+        tags=list(snap.get("tags") or ()) if "tags" in snap else list(agent.tags or ()),
+        system_prompt=str(snap.get("system_prompt") if "system_prompt" in snap else (agent.system_prompt or "")),
+        welcome_message=snap.get("welcome_message") if "welcome_message" in snap else agent.welcome_message,
+        default_model_id=int(raw_default_mid) if isinstance(raw_default_mid, int) and not isinstance(raw_default_mid, bool) else None,
+        summary_model_id=int(raw_summary_mid) if isinstance(raw_summary_mid, int) and not isinstance(raw_summary_mid, bool) else None,
+        fallback_model_ids=fallbacks,
+        temperature=projected_temp,
+        max_output_tokens=snap.get("max_output_tokens") if "max_output_tokens" in snap else agent.max_output_tokens,
+        thinking_mode=str(snap.get("thinking_mode") or agent.thinking_mode),
+        model_timeout_seconds=snap.get("model_timeout_seconds") if "model_timeout_seconds" in snap else agent.model_timeout_seconds,
+        tool_timeout_seconds=int(snap.get("tool_timeout_seconds") or agent.tool_timeout_seconds),
+        enabled=bool(agent.enabled) and bool(snap.get("enabled", True)),
+        is_system_default=agent.is_system_default,
+        space_id=agent.space_id,
+        builtin_capabilities=list(snap.get("builtin_capabilities") or ()) if "builtin_capabilities" in snap else list(agent.builtin_capabilities or ()),
+        delegation_card=(
+            normalize_delegation_card(snap.get("delegation_card"))
+            if "delegation_card" in snap
+            else normalize_delegation_card(agent.delegation_card)
+        ),
+        prompt_variables=list(snap.get("prompt_variables") or ()) if "prompt_variables" in snap else list(agent.prompt_variables or ()),
+        version=int(agent.published_version),
+        published_version=agent.published_version,
+        published_snapshot=agent.published_snapshot,
+        create_time=agent.create_time,
+        update_time=agent.update_time,
+        status=agent.status,
+        is_deleted=agent.is_deleted,
+    )
+
+
+async def has_layered_agent_access(
+    db: AsyncSession,
+    ctx: GrantPrincipalContext,
+    agent: AgentConfig,
+    *,
+    effective_grants: Sequence[Any] | None = None,
+) -> bool:
+    """按平台/租户两层授权规则判定非所有者主体是否获准消费指定智能体。"""
+    grants = (
+        list(effective_grants)
+        if effective_grants is not None
+        else await load_effective_grants(db, ctx, ResourceType.AGENT, [agent.id])
+    )
+    if not grants:
+        return False
+    if agent.tenant_id is not None:
+        return any(getattr(g, "tenant_id", None) == ctx.tenant_id for g in grants)
+
+    has_platform = any(getattr(g, "tenant_id", -1) is None for g in grants)
+    if not has_platform:
+        return False
+
+    now = shanghai_now(naive=True)
+    all_grants = await list_resource_grants(db, resource_type=ResourceType.AGENT, resource_id=agent.id)
+    has_tenant_layer_config = any(
+        g.tenant_id == ctx.tenant_id and (g.expires_at is None or g.expires_at > now)
+        for g in all_grants
+    )
+    if not has_tenant_layer_config:
+        return True
+    return any(getattr(g, "tenant_id", None) == ctx.tenant_id for g in grants)
+
+
 async def can_invoke_agent(
     db: AsyncSession,
     agent_id: int,
@@ -223,12 +378,17 @@ async def can_invoke_agent(
     principal_ctx: GrantPrincipalContext | None = None,
     space_id: str | None = None,
 ) -> bool:
-    """检查用户是否可发起调用：必须未删除且启用，非空间专属内置群助手，且为所有者或持有有效 ResourceGrant 授权。"""
+    """检查用户是否可发起调用：必须未删除且启用，非空间专属内置群助手；非所有者必须已发布且通过两层授权。"""
     agent = await db.get(AgentConfig, agent_id)
     if agent is None or agent.is_deleted != 0 or agent.space_id is not None or not bool(agent.enabled):
         return False
     if agent.owner_id == user_id:
         return True
+    if not is_agent_published(agent):
+        return False
+    projected = project_agent_for_consumer(agent, is_owner=False)
+    if not projected.enabled:
+        return False
     ctx = await _resolve_agent_ctx(
         db,
         user_id,
@@ -237,7 +397,7 @@ async def can_invoke_agent(
         principal_ctx=principal_ctx,
         space_id=space_id,
     )
-    return await has_resource_grant(db, ctx, ResourceType.AGENT, agent.id)
+    return await has_layered_agent_access(db, ctx, agent)
 
 
 async def load_invokable_agent(
@@ -251,11 +411,13 @@ async def load_invokable_agent(
     principal_ctx: GrantPrincipalContext | None = None,
     space_id: str | None = None,
 ) -> AgentConfig:
-    """单次主键查询加载当前用户可调用的智能体：不存在/已删除/未授权返 404，已停用返 409。"""
+    """单次主键查询加载当前用户可调用的智能体（非所有者自动投影为已发布快照）：不存在/未发布/未授权返 404，已停用返 409。"""
     agent = await db.get(AgentConfig, agent_id)
     if agent is None or agent.is_deleted != 0 or agent.space_id is not None:
         raise CustomException(status_code=404, custom_code=10002, detail=not_found_detail)
     if agent.owner_id != user_id:
+        if not is_agent_published(agent):
+            raise CustomException(status_code=404, custom_code=10002, detail=not_found_detail)
         ctx = await _resolve_agent_ctx(
             db,
             user_id,
@@ -264,15 +426,28 @@ async def load_invokable_agent(
             principal_ctx=principal_ctx,
             space_id=space_id,
         )
-        if not await has_resource_grant(db, ctx, ResourceType.AGENT, agent.id):
+        if not await has_layered_agent_access(db, ctx, agent):
             raise CustomException(status_code=404, custom_code=10002, detail=not_found_detail)
+        agent = project_agent_for_consumer(agent, is_owner=False)
     if not agent.enabled:
         raise CustomException(status_code=409, custom_code=10005, detail=unavailable_detail)
     return agent
 
 
-async def agent_requires_tools(db: AsyncSession, agent_id: int) -> bool:
-    """判断智能体是否绑定了 Skill 或活跃 MCP 连接，从而要求模型具备工具调用能力。"""
+async def agent_requires_tools(
+    db: AsyncSession,
+    agent_id: int,
+    *,
+    agent: AgentConfig | None = None,
+    actor_id: int | None = None,
+) -> bool:
+    """判断智能体是否绑定了 Skill 或活跃 MCP 连接，从而要求模型具备工具调用能力（共享非所有者优先读已发布快照）。"""
+    if agent is not None and actor_id is not None and agent.owner_id != actor_id and is_agent_published(agent):
+        pub_skills = extract_published_agent_skill_ids(agent)
+        pub_mcps = extract_published_agent_mcp_connections(agent)
+        has_skills = bool(pub_skills) if pub_skills is not None else await has_active_agent_skills(db, agent_id)
+        has_mcps = bool(pub_mcps) if pub_mcps is not None else await has_active_agent_mcp_bindings(db, agent_id)
+        return has_skills or has_mcps
     return await has_active_agent_skills(db, agent_id) or await has_active_agent_mcp_bindings(db, agent_id)
 
 
@@ -291,7 +466,7 @@ async def can_read_agent_history(
         return False
     if agent.owner_id == user_id:
         return True
-    if agent.is_deleted != 0:
+    if agent.is_deleted != 0 or not is_agent_published(agent):
         return False
     ctx = await _resolve_agent_ctx(
         db,
@@ -301,7 +476,7 @@ async def can_read_agent_history(
         principal_ctx=principal_ctx,
         space_id=space_id,
     )
-    return await has_resource_grant(db, ctx, ResourceType.AGENT, agent.id)
+    return await has_layered_agent_access(db, ctx, agent)
 
 
 def accessible_agent_filter(
@@ -309,7 +484,7 @@ def accessible_agent_filter(
     *,
     principal_ctx: GrantPrincipalContext | None = None,
 ):
-    """返回可拼入 SQLAlchemy WHERE 子句的布尔表达式，筛选当前用户有权调用的启用智能体。"""
+    """返回可拼入 SQLAlchemy WHERE 子句的布尔表达式，筛选当前用户有权调用的启用智能体（非所有者要求已发布）。"""
     ctx = principal_ctx or GrantPrincipalContext(
         tenant_id=require_current_tenant_id(),
         user_id=user_id,
@@ -321,7 +496,11 @@ def accessible_agent_filter(
         AgentConfig.enabled.is_(True),
         or_(
             AgentConfig.owner_id == user_id,
-            AgentConfig.id.in_(granted_subq),
+            and_(
+                AgentConfig.id.in_(granted_subq),
+                AgentConfig.published_version.is_not(None),
+                AgentConfig.published_snapshot.is_not(None),
+            ),
         ),
     )
 
@@ -349,18 +528,90 @@ def register_agent_deleted_listener(name: str, listener: AgentDeletedListener) -
     _AGENT_DELETED_LISTENERS[name] = listener
 
 
-async def serialize_agents_batch(db: AsyncSession, agents: Sequence[AgentConfig]) -> list[dict[str, Any]]:
-    """批量序列化 Agent 列表：固定 3 次批量查询（Skill/MCP/ResourceGrant）+ 单次 Pydantic 校验，彻底消除 N+1。"""
+async def _pending_agent_ticket_ids(
+    db: AsyncSession,
+    actor: RequestActorContext | None,
+) -> dict[int, str]:
+    if actor is None:
+        return {}
+    can_read_all = (
+        actor.is_platform_admin
+        or actor.has_permission(PermissionCode.AUDIT_READ)
+        or actor.has_permission(PermissionCode.TENANT_MANAGE)
+        or actor.has_permission(PermissionCode.APPROVAL_REVIEW)
+    )
+    tickets, _ = await list_approval_tickets(
+        db,
+        actor=actor,
+        scope="all" if can_read_all else "mine",
+        state=ApprovalTicketState.PENDING,
+        ticket_kind=ApprovalTicketKind.AGENT_PUBLISH,
+        page=1,
+        page_size=200,
+    )
+    mapping: dict[int, str] = {}
+    for ticket in tickets:
+        if ticket.resource_id is not None and int(ticket.resource_id) not in mapping:
+            mapping[int(ticket.resource_id)] = ticket.id
+    return mapping
+
+
+async def serialize_agents_batch(
+    db: AsyncSession,
+    agents: Sequence[AgentConfig],
+    *,
+    actor_id: int | None = None,
+    actor: RequestActorContext | None = None,
+) -> list[dict[str, Any]]:
+    """批量序列化 Agent 列表：非所有者自动投影为 published_snapshot，并统一附带发布治理字段，消除 N+1。"""
     agent_list = list(agents)
     if not agent_list:
         return []
+    eff_actor_id = actor.user_id if actor is not None else actor_id
     agent_ids = [agent.id for agent in agent_list]
     skills_by_agent = await batch_agent_skill_bindings(db, agent_ids)
     mcps_by_agent = await batch_agent_mcp_connection_outputs(db, agent_ids)
     scopes = await compute_share_scopes(db, resource_type=ResourceType.AGENT, resource_ids=agent_ids)
+    pending_map = await _pending_agent_ticket_ids(db, actor)
     serialized: list[dict[str, Any]] = []
-    for agent in agent_list:
-        vis, share_scope = scopes.get(agent.id, (Visibility.PRIVATE.value, "private"))
+    for raw_agent in agent_list:
+        is_owner = eff_actor_id is None or raw_agent.owner_id == eff_actor_id
+        if is_owner:
+            agent = raw_agent
+            skill_ids = [sid for sid, _ver in skills_by_agent.get(raw_agent.id, ())]
+            mcp_conns = mcps_by_agent.get(raw_agent.id, [])
+        else:
+            agent = project_agent_for_consumer(raw_agent, is_owner=False)
+            snap_skills = extract_published_agent_skill_ids(raw_agent)
+            snap_mcps = extract_published_agent_mcp_connections(raw_agent)
+            skill_ids = snap_skills if snap_skills is not None else [sid for sid, _ver in skills_by_agent.get(raw_agent.id, ())]
+            mcp_conns = snap_mcps if snap_mcps is not None else mcps_by_agent.get(raw_agent.id, [])
+
+        vis, share_scope = scopes.get(raw_agent.id, (Visibility.PRIVATE.value, "private"))
+        owner_scope = AssetOwnerScope.PLATFORM if raw_agent.tenant_id is None else AssetOwnerScope.TENANT
+        published_version = int(raw_agent.published_version) if raw_agent.published_version is not None else None
+        can_edit = (
+            bool(actor.is_platform_admin)
+            if (raw_agent.tenant_id is None and actor is not None)
+            else is_owner
+        )
+        can_grant = bool(actor is not None and (actor.is_platform_admin or actor.has_permission(PermissionCode.AGENT_GRANT)))
+        can_publish = (not raw_agent.is_system_default and raw_agent.space_id is None) and (can_edit or can_grant)
+        has_unpublished = (
+            bool(published_version is not None and int(raw_agent.version) != published_version)
+            if (is_owner or can_edit)
+            else False
+        )
+        visible_pending = pending_map.get(raw_agent.id) if (is_owner or can_publish) else None
+        if visible_pending is not None:
+            publish_status = AssetPublishStatus.PENDING_APPROVAL
+        elif published_version is None:
+            publish_status = AssetPublishStatus.DRAFT
+        elif has_unpublished:
+            publish_status = AssetPublishStatus.PUBLISHED_WITH_DRAFT
+        else:
+            publish_status = AssetPublishStatus.PUBLISHED
+
         item = AgentOut.model_validate(
             {
                 "id": agent.id,
@@ -383,13 +634,21 @@ async def serialize_agents_batch(db: AsyncSession, agents: Sequence[AgentConfig]
                 "enabled": agent.enabled,
                 "visibility": vis,
                 "share_scope": share_scope,
+                "owner_scope": owner_scope.value,
+                "publish_status": publish_status.value,
+                "published_version": published_version,
+                "has_unpublished_changes": has_unpublished,
+                "pending_ticket_id": visible_pending,
+                "can_edit": can_edit,
+                "can_publish": can_publish,
+                "can_grant": can_grant,
                 "is_system_default": agent.is_system_default,
                 "builtin_capabilities": list(agent.builtin_capabilities or ()),
                 "delegation_card": normalize_delegation_card(agent.delegation_card),
                 "prompt_variables": list(agent.prompt_variables or ()),
                 "version": agent.version,
-                "skill_ids": [sid for sid, _ver in skills_by_agent.get(agent.id, ())],
-                "mcp_connections": mcps_by_agent.get(agent.id, []),
+                "skill_ids": skill_ids,
+                "mcp_connections": mcp_conns,
                 "create_time": agent.create_time,
                 "update_time": agent.update_time,
             }
@@ -398,8 +657,14 @@ async def serialize_agents_batch(db: AsyncSession, agents: Sequence[AgentConfig]
     return serialized
 
 
-async def serialize_agent(db: AsyncSession, agent: AgentConfig) -> dict[str, Any]:
-    return (await serialize_agents_batch(db, [agent]))[0]
+async def serialize_agent(
+    db: AsyncSession,
+    agent: AgentConfig,
+    *,
+    actor_id: int | None = None,
+    actor: RequestActorContext | None = None,
+) -> dict[str, Any]:
+    return (await serialize_agents_batch(db, [agent], actor_id=actor_id, actor=actor))[0]
 
 
 async def require_available_text_model(
@@ -643,7 +908,13 @@ async def update_default_agent_config(
     )
 
 
-async def get_owned_agent(db: AsyncSession, agent_id: int, owner_id: int) -> AgentConfig:
+async def get_owned_agent(
+    db: AsyncSession,
+    agent_id: int,
+    owner_id: int,
+    *,
+    actor: RequestActorContext | None = None,
+) -> AgentConfig:
     """读取当前用户拥有完全所有权的 Agent（含其个人专属 Leader Agent，排除空间专属内置群助手）。"""
     agent = await db.scalar(
         select(AgentConfig).where(
@@ -653,6 +924,35 @@ async def get_owned_agent(db: AsyncSession, agent_id: int, owner_id: int) -> Age
         )
     )
     if agent is None or agent.owner_id != owner_id:
+        raise CustomException(status_code=404, custom_code=10002, detail="智能体不存在")
+    if agent.tenant_id is None and actor is not None and not actor.is_platform_admin:
+        raise CustomException(status_code=403, error_code="FORBIDDEN", detail="仅平台管理员可修改或删除平台级智能体")
+    return agent
+
+
+async def get_readable_agent(
+    db: AsyncSession,
+    agent_id: int,
+    actor_id: int,
+    *,
+    actor: RequestActorContext | None = None,
+) -> AgentConfig:
+    """读取当前用户可查看的智能体（所有者读草稿态；非所有者须满足已发布且命中平台/租户两层授权，排除他人个人默认主控）。"""
+    agent = await db.scalar(
+        select(AgentConfig).where(
+            AgentConfig.id == agent_id,
+            AgentConfig.space_id.is_(None),
+            AgentConfig.is_deleted == 0,
+        )
+    )
+    if agent is None:
+        raise CustomException(status_code=404, custom_code=10002, detail="智能体不存在")
+    if agent.owner_id == actor_id:
+        return agent
+    if agent.is_system_default or not is_agent_published(agent):
+        raise CustomException(status_code=404, custom_code=10002, detail="智能体不存在")
+    ctx = await _resolve_agent_ctx(db, actor_id, actor=actor)
+    if not await has_layered_agent_access(db, ctx, agent):
         raise CustomException(status_code=404, custom_code=10002, detail="智能体不存在")
     return agent
 
@@ -664,8 +964,21 @@ async def create_agent_config(
     *,
     actor: RequestActorContext | None = None,
 ) -> dict[str, Any]:
-    """验证模型与关联资源后创建智能体，并通过 ResourceGrant 同步可见性授权。"""
-    model = await require_available_text_model(db, body.default_model_id, body.max_output_tokens, body.thinking_mode, actor_id=actor_id, actor=actor)
+    """验证模型与关联资源后创建智能体（支持 default_model_id=None 跟随对话模型，支持 platform/tenant 双作用域）。"""
+    is_platform = body.scope == AssetOwnerScope.PLATFORM
+    if is_platform and (actor is None or not actor.is_platform_admin):
+        raise CustomException(status_code=403, error_code="FORBIDDEN", detail="仅平台管理员可创建平台级智能体")
+
+    model: ModelCatalog | None = None
+    if body.default_model_id is not None:
+        model = await require_available_text_model(
+            db,
+            body.default_model_id,
+            body.max_output_tokens,
+            body.thinking_mode,
+            actor_id=actor_id,
+            actor=actor,
+        )
     await _validate_auxiliary_models(
         db,
         default_model_id=body.default_model_id,
@@ -679,51 +992,43 @@ async def create_agent_config(
     ctx = await _resolve_agent_ctx(db, actor_id, actor=actor)
     skill_bindings = await validate_agent_skills(db, body.skill_ids, actor_id, lock=False, principal_ctx=ctx)
     mcp_bindings = await validate_agent_mcp_connections(db, [group.model_dump() for group in body.mcp_connections], actor_id, principal_ctx=ctx)
-    if mcp_bindings and ModelCapability.TOOLS not in effective_capabilities(model):
+    if model is not None and mcp_bindings and ModelCapability.TOOLS not in effective_capabilities(model):
         raise CustomException(status_code=409, custom_code=10005, detail="默认模型尚未通过工具调用能力验证")
 
-    payload = body.model_dump(exclude={"skill_ids", "mcp_connections", "visibility"})
+    current_tid = actor.tenant_id if actor is not None else require_current_tenant_id()
+    target_tenant_id: int | None = None if is_platform else current_tid
+
+    payload = body.model_dump(exclude={"skill_ids", "mcp_connections", "scope"})
     payload["builtin_capabilities"] = [item.value for item in body.builtin_capabilities]
     payload["delegation_card"] = normalize_delegation_card(body.delegation_card.model_dump())
     agent = AgentConfig(
+        tenant_id=target_tenant_id,
         owner_id=actor_id,
         **payload,
         version=1,
+        published_version=None,
+        published_snapshot=None,
         is_deleted=0,
         status=1,
     )
-    db.add(agent)
-    await db.flush()
-
-    if body.visibility == Visibility.PUBLIC:
-        tenant_id = actor.tenant_id if actor is not None else agent.tenant_id
-        if actor is not None:
-            await sync_tenant_visibility_grant(
-                db,
-                tenant_id=tenant_id,
-                resource_type=ResourceType.AGENT,
-                resource_id=agent.id,
-                visibility=Visibility.PUBLIC.value,
-                actor=actor,
-            )
-        else:
-            await upsert_resource_grant(
-                db,
-                tenant_id=tenant_id,
-                resource_type=ResourceType.AGENT,
-                resource_id=agent.id,
-                grantee_type=GranteeType.TENANT,
-                grantee_id=str(tenant_id),
-                granted_by_user_id=actor_id,
-                skip_validators=True,
-            )
-
-    await replace_agent_skills(db, agent.id, skill_bindings)
-    await replace_agent_mcp_connections(db, agent.id, mcp_bindings)
-    audit(db, "agent.created", actor_id=actor_id, target_id=agent.id)
-    await db.commit()
-    await db.refresh(agent)
-    return await serialize_agent(db, agent)
+    if is_platform:
+        with system_cross_tenant_scope("create_platform_agent"):
+            db.add(agent)
+            await db.flush()
+            await replace_agent_skills(db, agent.id, skill_bindings, tenant_id=None)
+            await replace_agent_mcp_connections(db, agent.id, mcp_bindings, tenant_id=None)
+            audit(db, "agent.created", actor_id=actor_id, target_id=agent.id, tenant_id=current_tid)
+            await db.commit()
+            await db.refresh(agent)
+    else:
+        db.add(agent)
+        await db.flush()
+        await replace_agent_skills(db, agent.id, skill_bindings, tenant_id=current_tid)
+        await replace_agent_mcp_connections(db, agent.id, mcp_bindings, tenant_id=current_tid)
+        audit(db, "agent.created", actor_id=actor_id, target_id=agent.id, tenant_id=current_tid)
+        await db.commit()
+        await db.refresh(agent)
+    return await serialize_agent(db, agent, actor_id=actor_id, actor=actor)
 
 
 async def list_owned_agents(
@@ -739,20 +1044,22 @@ async def list_owned_agents(
     scope: str = "mine",
     actor: RequestActorContext | None = None,
 ) -> AgentPageOut:
-    """分页返回专职 Agent 配置（默认 mine 仅本人创建；public 已授权共享可用；usable 本人或已授权可用）。"""
+    """分页返回专职 Agent 配置（mine 仅本人创建；public 已发布且获授权可用；usable 本人或已发布获授权可用）。"""
     ctx = await _resolve_agent_ctx(db, actor_id, actor=actor)
     granted_subq = authorized_resource_ids_subquery(ctx, ResourceType.AGENT)
+    published_granted = and_(
+        AgentConfig.id.in_(granted_subq),
+        AgentConfig.enabled.is_(True),
+        AgentConfig.published_version.is_not(None),
+        AgentConfig.published_snapshot.is_not(None),
+    )
     if scope == "public":
-        scope_cond = and_(AgentConfig.id.in_(granted_subq), AgentConfig.enabled.is_(True))
+        scope_cond = published_granted
     elif scope == "usable":
         await ensure_user_default_agent(db, actor_id)
         scope_cond = or_(
             AgentConfig.owner_id == actor_id,
-            and_(
-                AgentConfig.id.in_(granted_subq),
-                AgentConfig.enabled.is_(True),
-                AgentConfig.is_system_default.is_(False),
-            ),
+            and_(published_granted, AgentConfig.is_system_default.is_(False)),
         )
     else:
         scope_cond = AgentConfig.owner_id == actor_id
@@ -763,64 +1070,94 @@ async def list_owned_agents(
     ]
     if scope != "usable":
         conditions.append(AgentConfig.is_system_default.is_(False))
-    if q and q.strip():
-        pattern = f"%{q.strip().lower()}%"
-        conditions.append(
-            or_(
-                func.lower(AgentConfig.name).like(pattern),
-                func.lower(AgentConfig.description).like(pattern),
-            )
-        )
-    if category and category.strip():
-        conditions.append(AgentConfig.category == category.strip())
-    if enabled is not None:
-        conditions.append(AgentConfig.enabled.is_(enabled))
+
+    order_clauses = (
+        (AgentConfig.name, AgentConfig.id)
+        if delegatable is not None
+        else (AgentConfig.is_system_default.desc(), AgentConfig.id.desc())
+    )
+    raw_candidates = list((await db.scalars(select(AgentConfig).where(*conditions).order_by(*order_clauses))).all())
+    if not raw_candidates:
+        return AgentPageOut(items=[], total=0, page=page, page_size=page_size)
+
+    non_owned_ids = [a.id for a in raw_candidates if a.owner_id != actor_id]
+    grants_by_agent: dict[int, list[Any]] = {}
+    if non_owned_ids:
+        for grant in await load_effective_grants(db, ctx, ResourceType.AGENT, non_owned_ids):
+            grants_by_agent.setdefault(int(grant.resource_id), []).append(grant)
+
+    q_lower = q.strip().lower() if q and q.strip() else None
+    cat_filter = category.strip() if category and category.strip() else None
+
+    filtered_pairs: list[tuple[AgentConfig, AgentConfig]] = []
+    for raw_agent in raw_candidates:
+        is_owner = raw_agent.owner_id == actor_id
+        if is_owner:
+            eff_agent = raw_agent
+        else:
+            if not is_agent_published(raw_agent):
+                continue
+            if not await has_layered_agent_access(db, ctx, raw_agent, effective_grants=grants_by_agent.get(raw_agent.id, ())):
+                continue
+            eff_agent = project_agent_for_consumer(raw_agent, is_owner=False)
+            if not eff_agent.enabled:
+                continue
+
+        if q_lower is not None:
+            haystack_name = (eff_agent.name or "").lower()
+            haystack_desc = (eff_agent.description or "").lower()
+            if q_lower not in haystack_name and q_lower not in haystack_desc:
+                continue
+        if cat_filter is not None and eff_agent.category != cat_filter:
+            continue
+        if enabled is not None and bool(eff_agent.enabled) != enabled:
+            continue
+        if delegatable is not None:
+            mode = normalize_delegation_card(eff_agent.delegation_card)["delegation_mode"]
+            is_delegatable = bool(eff_agent.enabled) and mode != AgentDelegationMode.DISABLED.value
+            if is_delegatable != delegatable:
+                continue
+        filtered_pairs.append((raw_agent, eff_agent))
+
+    if delegatable is not None:
+        filtered_pairs.sort(key=lambda pair: (pair[1].name, pair[1].id))
+
+    total = len(filtered_pairs)
+    sliced_pairs = filtered_pairs[(page - 1) * page_size : page * page_size]
+    sliced_raw = [raw for raw, _eff in sliced_pairs]
+    serialized_dicts = await serialize_agents_batch(db, sliced_raw, actor_id=actor_id, actor=actor)
 
     if delegatable is None:
-        total = await db.scalar(select(func.count()).select_from(AgentConfig).where(*conditions))
-        items = list(
-            (
-                await db.scalars(
-                    select(AgentConfig)
-                    .where(*conditions)
-                    .order_by(AgentConfig.is_system_default.desc(), AgentConfig.id.desc())
-                    .offset((page - 1) * page_size)
-                    .limit(page_size)
-                )
-            ).all()
+        return AgentPageOut(
+            items=[AgentOut.model_validate(item) for item in serialized_dicts],
+            total=total,
+            page=page,
+            page_size=page_size,
         )
-        serialized = [AgentOut.model_validate(item) for item in await serialize_agents_batch(db, items)]
-        return AgentPageOut(items=serialized, total=int(total or 0), page=page, page_size=page_size)
 
-    all_items = list((await db.scalars(select(AgentConfig).where(*conditions).order_by(AgentConfig.name, AgentConfig.id))).all())
-    filtered: list[AgentConfig] = []
-    for agent in all_items:
-        mode = normalize_delegation_card(agent.delegation_card)["delegation_mode"]
-        is_delegatable = agent.enabled and mode != AgentDelegationMode.DISABLED.value
-        if is_delegatable == delegatable:
-            filtered.append(agent)
-    total = len(filtered)
-    sliced = filtered[(page - 1) * page_size : page * page_size]
-    serialized_dicts = await serialize_agents_batch(db, sliced)
-    model_ids = [a.default_model_id for a in sliced if a.default_model_id is not None]
+    model_ids = [eff.default_model_id for _raw, eff in sliced_pairs if eff.default_model_id is not None]
     models_map = {m.id: m for m in (await db.scalars(select(ModelCatalog).where(ModelCatalog.id.in_(model_ids)))).all()} if model_ids else {}
     provider_ids = sorted({m.provider_id for m in models_map.values() if m.provider_id})
     providers_map = (
         {p.id: p for p in (await db.scalars(select(ProviderConnection).where(ProviderConnection.id.in_(provider_ids)))).all()} if provider_ids else {}
     )
     out_items: list[AgentOut] = []
-    for agent, data in zip(sliced, serialized_dicts, strict=True):
-        model = models_map.get(agent.default_model_id) if agent.default_model_id is not None else None
-        provider = providers_map.get(model.provider_id) if model is not None else None
-        issue = check_model_eligibility(
-            model,
-            provider,
-            max_output_tokens=agent.max_output_tokens,
-            thinking_mode=agent.thinking_mode,
-            requires_tools=False,
-        )
-        data["selectable"] = issue is None
-        data["notice"] = issue[1] if issue is not None else None
+    for (_raw, eff_agent), data in zip(sliced_pairs, serialized_dicts, strict=True):
+        if eff_agent.default_model_id is None:
+            data["selectable"] = True
+            data["notice"] = None
+        else:
+            model = models_map.get(eff_agent.default_model_id)
+            provider = providers_map.get(model.provider_id) if model is not None else None
+            issue = check_model_eligibility(
+                model,
+                provider,
+                max_output_tokens=eff_agent.max_output_tokens,
+                thinking_mode=eff_agent.thinking_mode,
+                requires_tools=False,
+            )
+            data["selectable"] = issue is None
+            data["notice"] = issue[1] if issue is not None else None
         out_items.append(AgentOut.model_validate(data))
     return AgentPageOut(items=out_items, total=total, page=page, page_size=page_size)
 
@@ -834,15 +1171,10 @@ async def update_agent_config(
     expected_version: int,
     actor: RequestActorContext | None = None,
 ) -> dict[str, Any]:
-    """使用 If-Match 乐观锁原子更新智能体配置。"""
-    agent = await get_owned_agent(db, agent_id, actor_id)
+    """使用 If-Match 乐观锁原子更新智能体草稿配置（允许任何智能体将 default_model_id 设为 null 跟随对话模型）。"""
+    agent = await get_owned_agent(db, agent_id, actor_id, actor=actor)
     changes = body.model_dump(exclude_unset=True)
     ctx = await _resolve_agent_ctx(db, actor_id, actor=actor)
-
-    requested_visibility = changes.pop("visibility", None)
-    has_visibility_change = "visibility" in body.model_fields_set
-    if has_visibility_change and requested_visibility is None:
-        raise CustomException(status_code=400, custom_code=10005, detail="必填配置不能为空")
 
     requested_skill_ids = changes.pop("skill_ids", None)
     if requested_skill_ids is None and "skill_ids" in body.model_fields_set:
@@ -872,8 +1204,6 @@ async def update_agent_config(
         "prompt_variables",
         "fallback_model_ids",
     }
-    if not agent.is_system_default:
-        required.add("default_model_id")
     if any(changes.get(name) is None for name in required & changes.keys()):
         raise CustomException(status_code=400, custom_code=10005, detail="必填配置不能为空")
 
@@ -885,8 +1215,6 @@ async def update_agent_config(
     if agent.is_system_default:
         if changes.get("enabled") is False:
             raise CustomException(status_code=400, custom_code=10006, detail="个人默认主控智能体不可停用")
-        if has_visibility_change and str(requested_visibility) == Visibility.PUBLIC.value:
-            raise CustomException(status_code=400, custom_code=10006, detail="个人默认主控智能体不支持设为全员公开")
         if "builtin_capabilities" in changes and BuiltinCapability.SUBAGENT_DELEGATION.value not in changes["builtin_capabilities"]:
             raise CustomException(status_code=400, custom_code=10006, detail="个人默认主控智能体必须保留子代理委派能力")
 
@@ -914,7 +1242,7 @@ async def update_agent_config(
         if current_model is None or ModelCapability.TOOLS not in effective_capabilities(current_model):
             raise CustomException(status_code=409, custom_code=10005, detail="默认模型尚未通过工具调用能力验证")
 
-    has_mutation = bool(changes) or has_visibility_change or selected_skill_bindings is not None or grouped is not None
+    has_mutation = bool(changes) or selected_skill_bindings is not None or grouped is not None
     if has_mutation:
         where_clauses = [
             AgentConfig.id == agent_id,
@@ -922,58 +1250,31 @@ async def update_agent_config(
             AgentConfig.is_deleted == 0,
             AgentConfig.version == expected_version,
         ]
+        current_tid = actor.tenant_id if actor is not None else (agent.tenant_id or require_current_tenant_id())
 
-        result = await db.execute(
-            update(AgentConfig).where(*where_clauses).values(**changes, version=AgentConfig.version + 1).execution_options(synchronize_session=False)
-        )
-        if result.rowcount != 1:
-            await db.rollback()
-            raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="智能体配置版本已变化，请刷新后重试")
+        async def _do_update() -> None:
+            result = await db.execute(
+                update(AgentConfig).where(*where_clauses).values(**changes, version=AgentConfig.version + 1).execution_options(synchronize_session=False)
+            )
+            if result.rowcount != 1:
+                await db.rollback()
+                raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="智能体配置版本已变化，请刷新后重试")
+            if selected_skill_bindings is not None:
+                await replace_agent_skills(db, agent.id, selected_skill_bindings, tenant_id=agent.tenant_id)
+            if grouped is not None:
+                await replace_agent_mcp_connections(db, agent.id, grouped, tenant_id=agent.tenant_id)
+            audit(db, "agent.updated", actor_id=actor_id, target_id=agent_id, tenant_id=current_tid)
+            await db.commit()
+            await db.refresh(agent)
 
-        if has_visibility_change:
-            tenant_id = actor.tenant_id if actor is not None else agent.tenant_id
-            vis_str = str(requested_visibility)
-            if actor is not None:
-                await sync_tenant_visibility_grant(
-                    db,
-                    tenant_id=tenant_id,
-                    resource_type=ResourceType.AGENT,
-                    resource_id=agent.id,
-                    visibility=vis_str,
-                    actor=actor,
-                )
-            elif vis_str == Visibility.PUBLIC.value:
-                await upsert_resource_grant(
-                    db,
-                    tenant_id=tenant_id,
-                    resource_type=ResourceType.AGENT,
-                    resource_id=agent.id,
-                    grantee_type=GranteeType.TENANT,
-                    grantee_id=str(tenant_id),
-                    granted_by_user_id=actor_id,
-                    skip_validators=True,
-                )
-            else:
-                await revoke_resource_grant(
-                    db,
-                    resource_type=ResourceType.AGENT,
-                    resource_id=agent.id,
-                    grantee_type=GranteeType.TENANT,
-                    grantee_id=str(tenant_id),
-                    actor_id=actor_id,
-                )
-
-        if selected_skill_bindings is not None:
-            await replace_agent_skills(db, agent.id, selected_skill_bindings)
-        if grouped is not None:
-            await replace_agent_mcp_connections(db, agent.id, grouped)
-
-        audit(db, "agent.updated", actor_id=actor_id, target_id=agent_id)
-        await db.commit()
-        await db.refresh(agent)
+        if agent.tenant_id is None:
+            with system_cross_tenant_scope("update_platform_agent"):
+                await _do_update()
+        else:
+            await _do_update()
     elif agent.version != expected_version:
         raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="智能体配置版本已变化，请刷新后重试")
-    return await serialize_agent(db, agent)
+    return await serialize_agent(db, agent, actor_id=actor_id, actor=actor)
 
 
 async def delete_agent_config(
@@ -982,40 +1283,56 @@ async def delete_agent_config(
     actor_id: int,
     *,
     expected_version: int,
+    actor: RequestActorContext | None = None,
 ) -> None:
-    """逻辑删除当前用户的 Agent，回收全部 ResourceGrant 授权，并取消该智能体尚未结束的活动运行。"""
-    agent = await get_owned_agent(db, agent_id, actor_id)
+    """逻辑删除当前用户的 Agent，回收全部 ResourceGrant 授权，清空发布态并取消活动运行。"""
+    agent = await get_owned_agent(db, agent_id, actor_id, actor=actor)
     if agent.is_system_default:
         raise CustomException(status_code=400, error_code="SYSTEM_DEFAULT_PROTECTED", detail="个人默认主控智能体不可删除")
-    result = await db.execute(
-        update(AgentConfig)
-        .where(
-            AgentConfig.id == agent_id,
-            AgentConfig.owner_id == actor_id,
-            AgentConfig.is_deleted == 0,
-            AgentConfig.version == expected_version,
-        )
-        .values(is_deleted=1, enabled=False, version=AgentConfig.version + 1)
-        .execution_options(synchronize_session=False)
-    )
-    if result.rowcount != 1:
-        await db.rollback()
-        raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="智能体配置版本已变化，请刷新后重试")
-    await revoke_all_grants_for_resource(db, resource_type=ResourceType.AGENT, resource_id=agent_id)
-    active_runs = (
-        await db.execute(
-            select(AgentRun.id, AgentRun.owner_id).where(
-                AgentRun.agent_id == agent_id,
-                AgentRun.state.not_in(TERMINAL_STATES),
+    current_tid = actor.tenant_id if actor is not None else (agent.tenant_id or require_current_tenant_id())
+
+    async def _do_delete() -> None:
+        result = await db.execute(
+            update(AgentConfig)
+            .where(
+                AgentConfig.id == agent_id,
+                AgentConfig.owner_id == actor_id,
+                AgentConfig.is_deleted == 0,
+                AgentConfig.version == expected_version,
             )
+            .values(
+                is_deleted=1,
+                enabled=False,
+                published_version=None,
+                published_snapshot=None,
+                version=AgentConfig.version + 1,
+            )
+            .execution_options(synchronize_session=False)
         )
-    ).all()
-    for run_id, run_owner_id in active_runs:
-        await request_cancel(db, run_id, run_owner_id)
-    for listener in tuple(_AGENT_DELETED_LISTENERS.values()):
-        await listener(db, agent_id)
-    audit(db, "agent.deleted", actor_id=actor_id, target_id=agent_id)
-    await db.commit()
+        if result.rowcount != 1:
+            await db.rollback()
+            raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="智能体配置版本已变化，请刷新后重试")
+        await revoke_all_grants_for_resource(db, resource_type=ResourceType.AGENT, resource_id=agent_id)
+        active_runs = (
+            await db.execute(
+                select(AgentRun.id, AgentRun.owner_id).where(
+                    AgentRun.agent_id == agent_id,
+                    AgentRun.state.not_in(TERMINAL_STATES),
+                )
+            )
+        ).all()
+        for run_id, run_owner_id in active_runs:
+            await request_cancel(db, run_id, run_owner_id)
+        for listener in tuple(_AGENT_DELETED_LISTENERS.values()):
+            await listener(db, agent_id)
+        audit(db, "agent.deleted", actor_id=actor_id, target_id=agent_id, tenant_id=current_tid)
+        await db.commit()
+
+    if agent.tenant_id is None:
+        with system_cross_tenant_scope("delete_platform_agent"):
+            await _do_delete()
+    else:
+        await _do_delete()
 
 
 async def inspect_agent_bindings_health(
@@ -1050,29 +1367,70 @@ async def upgrade_agent_bindings(
     if upgraded_skills == 0:
         return {
             "upgraded_skills": 0,
-            "agent": await serialize_agent(db, agent),
+            "agent": await serialize_agent(db, agent, actor_id=actor_id, actor=actor),
         }
 
-    result = await db.execute(
-        update(AgentConfig)
-        .where(
-            AgentConfig.id == agent_id,
-            AgentConfig.is_deleted == 0,
-            AgentConfig.version == expected_version,
-        )
-        .values(version=AgentConfig.version + 1)
-        .execution_options(synchronize_session=False)
-    )
-    if result.rowcount != 1:
-        await db.rollback()
-        raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="智能体配置版本已变化，请刷新后重试")
+    current_tid = actor.tenant_id if actor is not None else (agent.tenant_id or require_current_tenant_id())
 
-    audit(db, "agent.bindings_upgraded", actor_id=actor_id, target_id=agent_id)
-    await db.commit()
-    await db.refresh(agent)
+    async def _do_upgrade() -> None:
+        result = await db.execute(
+            update(AgentConfig)
+            .where(
+                AgentConfig.id == agent_id,
+                AgentConfig.is_deleted == 0,
+                AgentConfig.version == expected_version,
+            )
+            .values(version=AgentConfig.version + 1)
+            .execution_options(synchronize_session=False)
+        )
+        if result.rowcount != 1:
+            await db.rollback()
+            raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="智能体配置版本已变化，请刷新后重试")
+        audit(db, "agent.bindings_upgraded", actor_id=actor_id, target_id=agent_id, tenant_id=current_tid)
+        await db.commit()
+        await db.refresh(agent)
+
+    if agent.tenant_id is None:
+        with system_cross_tenant_scope("upgrade_platform_agent_bindings"):
+            await _do_upgrade()
+    else:
+        await _do_upgrade()
     return {
         "upgraded_skills": upgraded_skills,
-        "agent": await serialize_agent(db, agent),
+        "agent": await serialize_agent(db, agent, actor_id=actor_id, actor=actor),
+    }
+
+
+def _canonical_agent_snapshot_sha256(snapshot: dict[str, Any]) -> str:
+    encoded = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+async def _build_agent_publish_snapshot(db: AsyncSession, agent: AgentConfig) -> dict[str, Any]:
+    skills_map = await batch_agent_skill_bindings(db, [agent.id])
+    mcps_map = await batch_agent_mcp_connection_outputs(db, [agent.id])
+    return {
+        "name": agent.name,
+        "description": agent.description,
+        "icon": agent.icon,
+        "category": agent.category,
+        "tags": list(agent.tags or ()),
+        "system_prompt": agent.system_prompt or "",
+        "welcome_message": agent.welcome_message,
+        "default_model_id": agent.default_model_id,
+        "summary_model_id": agent.summary_model_id,
+        "fallback_model_ids": list(agent.fallback_model_ids or ()),
+        "temperature": str(agent.temperature),
+        "max_output_tokens": agent.max_output_tokens,
+        "thinking_mode": agent.thinking_mode,
+        "model_timeout_seconds": agent.model_timeout_seconds,
+        "tool_timeout_seconds": agent.tool_timeout_seconds,
+        "enabled": bool(agent.enabled),
+        "builtin_capabilities": list(agent.builtin_capabilities or ()),
+        "delegation_card": normalize_delegation_card(agent.delegation_card),
+        "prompt_variables": list(agent.prompt_variables or ()),
+        "skill_ids": [sid for sid, _ver in skills_map.get(agent.id, ())],
+        "mcp_connections": mcps_map.get(agent.id, []),
     }
 
 
@@ -1095,11 +1453,255 @@ async def _validate_agent_grant_target(
     )
     if agent is None:
         return False
-    if tenant_id is not None and agent.tenant_id != tenant_id:
-        return False
-    return True
+    if tenant_id is None:
+        return agent.tenant_id is None
+    return agent.tenant_id in (tenant_id, None)
+
+
+class AgentPublicationAdapter:
+    """智能体资产发布生命周期适配器（快照固化、下架清空与模型/Skill/MCP 依赖预检告警）。"""
+
+    async def inspect_asset(
+        self,
+        db: AsyncSession,
+        resource_id: int,
+    ) -> AssetPublicationMeta | None:
+        agent = await db.scalar(
+            select(AgentConfig).where(AgentConfig.id == int(resource_id), AgentConfig.is_deleted == 0)
+        )
+        if agent is None:
+            return None
+        is_publishable = True
+        reason: str | None = None
+        if agent.is_system_default:
+            is_publishable = False
+            reason = "个人默认主控智能体不支持对外发布"
+        elif agent.space_id is not None:
+            is_publishable = False
+            reason = "协作空间内置群助手不支持对外发布"
+        elif not agent.enabled:
+            is_publishable = False
+            reason = "智能体已停用，请先启用后再发布"
+        has_unpublished = agent.published_version is not None and int(agent.version) != int(agent.published_version)
+        return AssetPublicationMeta(
+            resource_type=ResourceType.AGENT.value,
+            resource_id=agent.id,
+            tenant_id=agent.tenant_id,
+            owner_id=agent.owner_id,
+            name=agent.name,
+            current_version=int(agent.version),
+            published_version=int(agent.published_version) if agent.published_version is not None else None,
+            has_unpublished_changes=has_unpublished,
+            enabled=bool(agent.enabled),
+            has_scripts=False,
+            is_publishable=is_publishable,
+            non_publishable_reason=reason,
+        )
+
+    async def capture_publish_snapshot(
+        self,
+        db: AsyncSession,
+        resource_id: int,
+    ) -> tuple[int, dict[str, Any], str]:
+        agent = await db.scalar(
+            select(AgentConfig).where(AgentConfig.id == int(resource_id), AgentConfig.is_deleted == 0)
+        )
+        if agent is None:
+            raise CustomException(status_code=404, custom_code=10002, detail="智能体不存在")
+        snapshot = await _build_agent_publish_snapshot(db, agent)
+        return int(agent.version), snapshot, _canonical_agent_snapshot_sha256(snapshot)
+
+    async def commit_publication(
+        self,
+        db: AsyncSession,
+        resource_id: int,
+        *,
+        target_version: int,
+        snapshot: dict[str, Any] | None,
+        snapshot_sha256: str | None,
+    ) -> int:
+        agent = await db.scalar(
+            select(AgentConfig).where(AgentConfig.id == int(resource_id), AgentConfig.is_deleted == 0)
+        )
+        if agent is None:
+            raise CustomException(status_code=404, custom_code=10002, detail="智能体不存在")
+        effective_snapshot = dict(snapshot) if snapshot is not None else await _build_agent_publish_snapshot(db, agent)
+        if snapshot_sha256 is not None and _canonical_agent_snapshot_sha256(effective_snapshot) != snapshot_sha256:
+            raise CustomException(status_code=409, error_code="SNAPSHOT_MISMATCH", detail="智能体发布快照完整性校验失败")
+        agent.published_version = int(target_version)
+        agent.published_snapshot = effective_snapshot
+        if agent.tenant_id is None:
+            with system_cross_tenant_scope("commit_platform_agent_publication"):
+                await db.flush()
+        else:
+            await db.flush()
+        return int(agent.published_version)
+
+    async def clear_publication(
+        self,
+        db: AsyncSession,
+        resource_id: int,
+    ) -> None:
+        agent = await db.scalar(
+            select(AgentConfig).where(AgentConfig.id == int(resource_id), AgentConfig.is_deleted == 0)
+        )
+        if agent is None:
+            return
+        agent.published_version = None
+        agent.published_snapshot = None
+        if agent.tenant_id is None:
+            with system_cross_tenant_scope("clear_platform_agent_publication"):
+                await db.flush()
+        else:
+            await db.flush()
+
+    async def inspect_publish_dependencies(
+        self,
+        db: AsyncSession,
+        resource_id: int,
+        *,
+        target_tenant_id: int | None,
+        grants: Sequence[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        del grants
+        agent = await db.scalar(
+            select(AgentConfig).where(AgentConfig.id == int(resource_id), AgentConfig.is_deleted == 0)
+        )
+        if agent is None:
+            return []
+        warnings: list[dict[str, Any]] = []
+        is_platform_publish = target_tenant_id is None
+
+        if agent.default_model_id is not None:
+            model = await db.get(ModelCatalog, int(agent.default_model_id))
+            if model is None or model.is_deleted != 0 or model.status != 1:
+                warnings.append(
+                    {
+                        "code": "MODEL_UNAVAILABLE",
+                        "resource_type": ResourceType.MODEL.value,
+                        "resource_id": int(agent.default_model_id),
+                        "name": f"model#{agent.default_model_id}",
+                        "message": "绑定的默认模型不存在或已停用，共享成员调用可能失败",
+                    }
+                )
+            else:
+                model_scopes = await compute_share_scopes(db, resource_type=ResourceType.MODEL, resource_ids=[model.id])
+                _m_vis, m_scope = model_scopes.get(model.id, (Visibility.PRIVATE.value, "private"))
+                if model.published_version is None or m_scope == "private":
+                    warnings.append(
+                        {
+                            "code": "MODEL_UNPUBLISHED_OR_PRIVATE",
+                            "resource_type": ResourceType.MODEL.value,
+                            "resource_id": model.id,
+                            "name": model.display_name,
+                            "message": f"默认模型「{model.display_name}」尚未对外发布或无共享授权，建议同步发布或将智能体改为跟随对话模型",
+                        }
+                    )
+                elif is_platform_publish and model.tenant_id is not None:
+                    warnings.append(
+                        {
+                            "code": "MODEL_TENANT_SCOPED",
+                            "resource_type": ResourceType.MODEL.value,
+                            "resource_id": model.id,
+                            "name": model.display_name,
+                            "message": f"平台级智能体绑定了租户私有模型「{model.display_name}」，其他租户将无法使用该模型",
+                        }
+                    )
+
+        skill_bindings = (await batch_agent_skill_bindings(db, [agent.id])).get(agent.id, ())
+        skill_ids = [sid for sid, _ver in skill_bindings]
+        if skill_ids:
+            skill_states = await inspect_skills_publish_state(db, skill_ids)
+            skill_scopes = await compute_share_scopes(db, resource_type=ResourceType.SKILL, resource_ids=skill_ids)
+            for sid in skill_ids:
+                info = skill_states.get(sid)
+                if info is None or info["is_deleted"] != 0 or not info["enabled"]:
+                    warnings.append(
+                        {
+                            "code": "SKILL_UNAVAILABLE",
+                            "resource_type": ResourceType.SKILL.value,
+                            "resource_id": sid,
+                            "name": info["name"] if info else f"skill#{sid}",
+                            "message": f"绑定的技能「{info['name'] if info else sid}」不存在或已停用",
+                        }
+                    )
+                    continue
+                _s_vis, s_scope = skill_scopes.get(sid, (Visibility.PRIVATE.value, "private"))
+                if info["published_version"] is None or s_scope == "private":
+                    warnings.append(
+                        {
+                            "code": "SKILL_UNPUBLISHED_OR_PRIVATE",
+                            "resource_type": ResourceType.SKILL.value,
+                            "resource_id": sid,
+                            "name": info["name"],
+                            "message": f"绑定的技能「{info['name']}」处于未发布/私有状态，共享成员调用时将无法挂载该技能",
+                        }
+                    )
+                elif is_platform_publish and info["tenant_id"] is not None:
+                    warnings.append(
+                        {
+                            "code": "SKILL_TENANT_SCOPED",
+                            "resource_type": ResourceType.SKILL.value,
+                            "resource_id": sid,
+                            "name": info["name"],
+                            "message": f"平台级智能体绑定了租户级技能「{info['name']}」，其他租户将无法挂载该技能",
+                        }
+                    )
+
+        mcp_bindings = (await batch_agent_mcp_connection_outputs(db, [agent.id])).get(agent.id, [])
+        mcp_ids = [int(row["connection_id"]) for row in mcp_bindings if isinstance(row.get("connection_id"), int)]
+        if mcp_ids:
+            mcp_states = await inspect_mcp_connections_publish_state(db, mcp_ids)
+            mcp_scopes = await compute_share_scopes(db, resource_type=ResourceType.MCP_CONNECTION, resource_ids=mcp_ids)
+            for cid in mcp_ids:
+                info = mcp_states.get(cid)
+                if info is None or info["is_deleted"] != 0 or info["status"] != 1 or not info["enabled"]:
+                    warnings.append(
+                        {
+                            "code": "MCP_UNAVAILABLE",
+                            "resource_type": ResourceType.MCP_CONNECTION.value,
+                            "resource_id": cid,
+                            "name": info["name"] if info else f"mcp#{cid}",
+                            "message": f"绑定的 MCP 连接「{info['name'] if info else cid}」不存在或已停用",
+                        }
+                    )
+                    continue
+                _c_vis, c_scope = mcp_scopes.get(cid, (Visibility.PRIVATE.value, "private"))
+                if not info["has_published_snapshot"] or c_scope == "private":
+                    warnings.append(
+                        {
+                            "code": "MCP_UNPUBLISHED_OR_PRIVATE",
+                            "resource_type": ResourceType.MCP_CONNECTION.value,
+                            "resource_id": cid,
+                            "name": info["name"],
+                            "message": f"绑定的 MCP 连接「{info['name']}」处于未发布/私有状态，共享成员调用时将无法使用其工具",
+                        }
+                    )
+                elif is_platform_publish and info["tenant_id"] is not None:
+                    warnings.append(
+                        {
+                            "code": "MCP_TENANT_SCOPED",
+                            "resource_type": ResourceType.MCP_CONNECTION.value,
+                            "resource_id": cid,
+                            "name": info["name"],
+                            "message": f"平台级智能体绑定了租户级 MCP 连接「{info['name']}」，其他租户将无法调用该连接",
+                        }
+                    )
+                elif info["has_credentials"] and not info["share_credentials"] and not info["is_per_user"]:
+                    warnings.append(
+                        {
+                            "code": "MCP_CREDENTIALS_NOT_SHARED",
+                            "resource_type": ResourceType.MCP_CONNECTION.value,
+                            "resource_id": cid,
+                            "name": info["name"],
+                            "message": f"绑定的静态凭据 MCP 连接「{info['name']}」未开启凭据共享，共享成员可能无法借用凭据",
+                        }
+                    )
+
+        return warnings
 
 
 def register_agent_governance_plugins() -> None:
-    """注册智能体域的资源授权目标校验钩子（API 与 Worker 对称调用）。"""
+    """注册智能体域的资源授权目标校验钩子与发布生命周期适配器（API 与 Worker 对称调用）。"""
     register_grant_target_validator(ResourceType.AGENT.value, _validate_agent_grant_target)
+    register_asset_publication_adapter(ResourceType.AGENT.value, AgentPublicationAdapter())

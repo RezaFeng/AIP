@@ -28,6 +28,7 @@ from app.core.enums.run import (
 )
 from app.core.enums.tool import BuiltinCapability
 from app.core.settings import ArtifactStorageSettings, McpSettings, RunRuntimeSettings
+from app.core.tenant import require_current_tenant_id
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.base import shanghai_now
@@ -40,10 +41,16 @@ from app.services.agents.service import (
     accessible_agent_filter,
     can_access_run_agent,
     can_invoke_agent,
+    extract_published_agent_mcp_connections,
+    extract_published_agent_skill_ids,
     format_specialist_roster_line,
+    has_layered_agent_access,
+    is_agent_published,
     normalize_delegation_card,
+    project_agent_for_consumer,
     render_agent_prompt,
 )
+from app.services.auth.grants import resolve_principal_context
 from app.services.artifacts.access import load_accessible_artifacts_by_ids
 from app.services.artifacts.codecs import ArtifactConflictError, ArtifactError, ArtifactNotFoundError, ArtifactTooLargeError
 from app.services.artifacts.context import check_context_files, filter_vision_context_ids, save_run_attachments, uploaded_artifacts
@@ -404,24 +411,55 @@ async def load_delegatable_roster(
         if not (ids := [int(i) for i in allowed_agent_ids if isinstance(i, int) and i > 0]):
             return []
         conds.append(AgentConfig.id.in_(ids))
-    rows = (
-        await db.execute(
-            select(AgentConfig, ModelCatalog, ProviderConnection)
-            .outerjoin(ModelCatalog, ModelCatalog.id == AgentConfig.default_model_id)
-            .outerjoin(ProviderConnection, ProviderConnection.id == ModelCatalog.provider_id)
-            .where(*conds)
-            .order_by(AgentConfig.id)
-        )
-    ).all()
+    raw_agents = list(
+        (
+            await db.scalars(
+                select(AgentConfig)
+                .where(*conds)
+                .order_by(AgentConfig.id)
+            )
+        ).all()
+    )
     mentioned = {int(mid) for mid in mentioned_agent_ids if isinstance(mid, int) and mid > 0}
-    pairs: list[tuple[AgentConfig, dict]] = []
-    for agent, model, provider in rows:
+    ctx = await resolve_principal_context(db, tenant_id=require_current_tenant_id(), user_id=owner_id)
+    candidates: list[tuple[AgentConfig, dict]] = []
+    for raw_agent in raw_agents:
+        is_owner = raw_agent.owner_id == owner_id
+        if not is_owner:
+            if not is_agent_published(raw_agent) or not await has_layered_agent_access(db, ctx, raw_agent):
+                continue
+            agent = project_agent_for_consumer(raw_agent, is_owner=False)
+            if not agent.enabled:
+                continue
+        else:
+            agent = raw_agent
         card = normalize_delegation_card(agent.delegation_card)
         mode = card["delegation_mode"]
         if mode == AgentDelegationMode.DISABLED.value:
             continue
         if mode == AgentDelegationMode.EXPLICIT_ONLY.value and not include_explicit_only and agent.id not in mentioned:
             continue
+        candidates.append((agent, card))
+
+    model_ids = sorted({a.default_model_id for a, _c in candidates if a.default_model_id is not None})
+    models_map = (
+        {m.id: m for m in (await db.scalars(select(ModelCatalog).where(ModelCatalog.id.in_(model_ids)))).all()}
+        if model_ids
+        else {}
+    )
+    provider_ids = sorted({m.provider_id for m in models_map.values() if m.provider_id})
+    providers_map = (
+        {p.id: p for p in (await db.scalars(select(ProviderConnection).where(ProviderConnection.id.in_(provider_ids)))).all()}
+        if provider_ids
+        else {}
+    )
+    pairs: list[tuple[AgentConfig, dict]] = []
+    for agent, card in candidates:
+        if agent.default_model_id is None:
+            pairs.append((agent, card))
+            continue
+        model = models_map.get(agent.default_model_id)
+        provider = providers_map.get(model.provider_id) if model is not None else None
         if check_model_eligibility(model, provider, max_output_tokens=agent.max_output_tokens, thinking_mode=agent.thinking_mode) is None:
             pairs.append((agent, card))
     if not pairs:
@@ -605,10 +643,21 @@ async def _load_valid_specialist(
     as_http: bool = False,
     skip_invoke_check: bool = False,
 ) -> tuple[AgentConfig, dict]:
-    agent = await db.get(AgentConfig, agent_id)
-    if agent is None or agent.is_deleted != 0 or not agent.enabled or (not skip_invoke_check and not await can_invoke_agent(db, agent.id, actor_id)):
+    raw_agent = await db.get(AgentConfig, agent_id)
+    if (
+        raw_agent is None
+        or raw_agent.is_deleted != 0
+        or not raw_agent.enabled
+        or (not skip_invoke_check and not await can_invoke_agent(db, raw_agent.id, actor_id))
+    ):
         _fail_access(f"专职 Agent #{agent_id} 当前不可用或已失去权限", as_http=as_http)
-    assert agent is not None
+    assert raw_agent is not None
+    if raw_agent.owner_id != actor_id and is_agent_published(raw_agent):
+        agent = project_agent_for_consumer(raw_agent, is_owner=False)
+    else:
+        agent = raw_agent
+    if not agent.enabled:
+        _fail_access(f"专职 Agent #{agent_id} 当前不可用或已失去权限", as_http=as_http)
     card = normalize_delegation_card(agent.delegation_card)
     if card["delegation_mode"] == AgentDelegationMode.DISABLED.value:
         _fail_access(f"专职 Agent「{agent.name}」已禁止作为子代理委派", as_http=as_http)
@@ -954,7 +1003,17 @@ async def _spawn_child_run(
         **cfg,
     )
     if specialist is not None:
-        await snapshot_run_skills(db, run.id, specialist.id, cred_actor_id, agent_owner_id=specialist.owner_id)
+        is_shared_spec = specialist.owner_id != cred_actor_id
+        pub_skill_ids = extract_published_agent_skill_ids(specialist) if is_shared_spec else None
+        pub_mcp_conns = extract_published_agent_mcp_connections(specialist) if is_shared_spec else None
+        await snapshot_run_skills(
+            db,
+            run.id,
+            specialist.id,
+            cred_actor_id,
+            agent_owner_id=specialist.owner_id,
+            override_skill_ids=pub_skill_ids,
+        )
         await snapshot_run_tools(
             db,
             run.id,
@@ -962,6 +1021,7 @@ async def _spawn_child_run(
             cred_actor_id,
             settings=mcp_settings,
             access_tier=child_access_tier,
+            override_bindings=pub_mcp_conns,
         )
     else:
         await _inherit_run_bindings(
@@ -1656,7 +1716,7 @@ async def create_user_subagent_run(
     effective_thinking = body.thinking_mode.value if body.thinking_mode is not None else (sp.thinking_mode if sp else latest.agent_thinking_mode)
     target_model = await _require_eligible_model(
         db,
-        sp.default_model_id if sp else latest.model_id,
+        sp.default_model_id if (sp is not None and sp.default_model_id is not None) else latest.model_id,
         max_output_tokens=sp.max_output_tokens if sp else latest.agent_max_output_tokens,
         thinking_mode=effective_thinking,
         err_prefix="该专职智能体默认模型不可用" if sp else "子代理模型当前不可用",

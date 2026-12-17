@@ -47,7 +47,12 @@ from app.schemas.space import (
     SpaceRunSummaryOut,
 )
 from app.schemas.task_list import TaskListSnapshotOut
-from app.services.agents.service import render_agent_prompt, require_available_text_model
+from app.services.agents.service import (
+    extract_published_agent_mcp_connections,
+    extract_published_agent_skill_ids,
+    render_agent_prompt,
+    require_available_text_model,
+)
 from app.services.artifacts.access import load_accessible_artifacts_by_ids
 from app.services.artifacts.codecs import (
     CONTEXT_MEDIA_TYPES,
@@ -1093,6 +1098,9 @@ async def launch_space_task_run(
             allow_thread_queue=allow_thread_queue,
             run_settings=active_run_settings,
         )
+        is_shared_sp = ag.owner_id != cred_actor_id
+        pub_skill_ids = extract_published_agent_skill_ids(ag) if is_shared_sp else None
+        pub_mcp_conns = extract_published_agent_mcp_connections(ag) if is_shared_sp else None
         await snapshot_run_skills(
             db,
             run.id,
@@ -1101,6 +1109,7 @@ async def launch_space_task_run(
             extra_skill_ids=list(extra_skill_ids),
             extra_actor_id=actor_id,
             agent_owner_id=ag.owner_id,
+            override_skill_ids=pub_skill_ids,
         )
         agent_access_tier = resolve_space_access_tier(
             sa.access_tier,
@@ -1115,6 +1124,7 @@ async def launch_space_task_run(
             cred_actor_id,
             settings=mcp_settings,
             access_tier=agent_access_tier,
+            override_bindings=pub_mcp_conns,
         )
 
     if artifacts:

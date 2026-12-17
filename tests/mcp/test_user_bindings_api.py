@@ -8,7 +8,37 @@ import httpx
 import pytest
 
 from app.core.enums.common import UserRole
+from app.core.enums.governance import GranteeType, ResourceType
+from app.models.governance import ResourceGrant
+from app.services.auth.hooks import get_asset_publication_adapter
 from tests.support.v2 import TestUserSpec, v2_test_env
+
+
+async def _publish_and_grant(
+    sessions,
+    conn_id: int,
+    *,
+    actor_id: int,
+    grantee_type: GranteeType = GranteeType.TENANT,
+    grantee_id: str = "1",
+) -> int:
+    async with sessions.begin() as db:
+        adapter = get_asset_publication_adapter(ResourceType.MCP_CONNECTION)
+        assert adapter is not None
+        ver, snap, sha = await adapter.capture_publish_snapshot(db, conn_id)
+        await adapter.commit_publication(db, conn_id, target_version=ver, snapshot=snap, snapshot_sha256=sha)
+        grant = ResourceGrant(
+            tenant_id=1,
+            resource_type=ResourceType.MCP_CONNECTION.value,
+            resource_id=conn_id,
+            grantee_type=grantee_type.value,
+            grantee_id=grantee_id,
+            granted_by_user_id=actor_id,
+            policy_payload={"selection_mode": "all"},
+        )
+        db.add(grant)
+        await db.flush()
+        return grant.id
 
 
 @pytest.mark.anyio
@@ -27,7 +57,7 @@ async def test_public_mcp_admin_guardrails_validation_and_uniqueness(tmp_path: P
         h_admin2 = env.auth("admin2")
         h_member = env.auth("member1")
 
-        # 1. 普通用户禁止创建 public / propagate_user_identity / pairing_code / oauth_redirect
+        # 1. visibility 写字段已废弃（422）；普通用户禁止创建 propagate_user_identity / pairing_code / oauth_redirect（403）
         r_pub = await client.post(
             "/api/v2/mcp-connections",
             headers=h_member,
@@ -37,7 +67,7 @@ async def test_public_mcp_admin_guardrails_validation_and_uniqueness(tmp_path: P
                 "visibility": "public",
             },
         )
-        assert r_pub.status_code == 403, r_pub.text
+        assert r_pub.status_code == 422, r_pub.text
 
         r_prop = await client.post(
             "/api/v2/mcp-connections",
@@ -65,7 +95,7 @@ async def test_public_mcp_admin_guardrails_validation_and_uniqueness(tmp_path: P
         )
         assert r_pair.status_code == 403, r_pair.text
 
-        # 普通用户可创建私有连接，但更新为 public / propagate 也会被 403 拦截
+        # 普通用户可创建私有连接，但更新传入 visibility 会被 422 拦截，开启 propagate_user_identity 被 403 拦截
         priv = await client.post(
             "/api/v2/mcp-connections",
             headers=h_member,
@@ -83,24 +113,16 @@ async def test_public_mcp_admin_guardrails_validation_and_uniqueness(tmp_path: P
             headers={**h_member, "If-Match": priv_etag},
             json={"visibility": "public"},
         )
-        assert r_upd_pub.status_code == 403, r_upd_pub.text
+        assert r_upd_pub.status_code == 422, r_upd_pub.text
 
-        # 2. 参数组合校验错误（400）
-        # public + 静态凭据 + share_credentials=False
-        r_bad_static = await client.post(
-            "/api/v2/mcp-connections",
-            headers=h_admin1,
-            json={
-                "name": "pub-static-bad",
-                "url": "https://mcp.example.com/mcp",
-                "visibility": "public",
-                "auth_type": "bearer",
-                "secret": "static-tok",
-                "share_credentials": False,
-            },
+        r_upd_prop = await client.post(
+            f"/api/v2/mcp-connections/{priv_id}/update",
+            headers={**h_member, "If-Match": priv_etag},
+            json={"auth_type": "bearer", "secret": "k", "propagate_user_identity": True},
         )
-        assert r_bad_static.status_code == 400, r_bad_static.text
+        assert r_upd_prop.status_code == 403, r_upd_prop.text
 
+        # 2. 参数组合校验错误
         # 传入已移除的 binding_url 应被 extra="forbid" 拦截（422）
         r_extra_binding_url = await client.post(
             "/api/v2/mcp-connections",
@@ -108,7 +130,6 @@ async def test_public_mcp_admin_guardrails_validation_and_uniqueness(tmp_path: P
             json={
                 "name": "pub-pair-extra",
                 "url": "https://mcp.example.com",
-                "visibility": "public",
                 "auth_type": "bearer",
                 "secret": "sign-key",
                 "user_binding_mode": "pairing_code",
@@ -124,7 +145,6 @@ async def test_public_mcp_admin_guardrails_validation_and_uniqueness(tmp_path: P
             json={
                 "name": "pub-pair-no-key",
                 "url": "https://mcp.example.com",
-                "visibility": "public",
                 "auth_type": "none",
                 "user_binding_mode": "pairing_code",
             },
@@ -138,7 +158,6 @@ async def test_public_mcp_admin_guardrails_validation_and_uniqueness(tmp_path: P
             json={
                 "name": "pub-secret-prop",
                 "url": "https://mcp.example.com/mcp",
-                "visibility": "public",
                 "auth_type": "bearer",
                 "secret": "sign-key",
                 "propagate_user_identity": True,
@@ -154,30 +173,29 @@ async def test_public_mcp_admin_guardrails_validation_and_uniqueness(tmp_path: P
             json={
                 "name": "pub-prop-nokey",
                 "url": "https://mcp.example.com/mcp",
-                "visibility": "public",
                 "auth_type": "none",
                 "propagate_user_identity": True,
             },
         )
         assert r_prop_no_key.status_code == 400, r_prop_no_key.text
 
-        # 3. 管理员成功创建四种模式的公开连接（支持不带 /mcp 的 Base URL，pairing_code/oauth 自动隐含开启身份透传）
+        # 3. 管理员成功创建四种模式的连接并经发布+租户授权公开（pairing_code/oauth 自动隐含开启身份透传与 /mcp 归一化）
         c_none = await client.post(
             "/api/v2/mcp-connections",
             headers=h_admin1,
             json={
                 "name": "pub-static",
                 "url": "https://mcp.example.com",
-                "visibility": "public",
                 "auth_type": "bearer",
                 "secret": "shared-key",
                 "share_credentials": True,
             },
         )
         assert c_none.status_code == 201, c_none.text
-        assert c_none.json()["visibility"] == "public"
+        assert c_none.json()["visibility"] == "private"
         assert c_none.json()["share_credentials"] is True
         assert c_none.json()["url"] == "https://mcp.example.com/mcp"
+        await _publish_and_grant(env.sessions, c_none.json()["id"], actor_id=1)
 
         c_pair = await client.post(
             "/api/v2/mcp-connections",
@@ -185,7 +203,6 @@ async def test_public_mcp_admin_guardrails_validation_and_uniqueness(tmp_path: P
             json={
                 "name": "pub-pair",
                 "url": "https://mcp.example.com/pair",
-                "visibility": "public",
                 "auth_type": "bearer",
                 "secret": "signing-key-pair",
                 "user_binding_mode": "pairing_code",
@@ -198,6 +215,7 @@ async def test_public_mcp_admin_guardrails_validation_and_uniqueness(tmp_path: P
         assert pair_data["propagate_user_identity"] is True
         assert pair_data["url"] == "https://mcp.example.com/pair/mcp"
         assert "binding_url" not in pair_data
+        await _publish_and_grant(env.sessions, pair_data["id"], actor_id=1)
 
         c_oauth = await client.post(
             "/api/v2/mcp-connections",
@@ -205,7 +223,6 @@ async def test_public_mcp_admin_guardrails_validation_and_uniqueness(tmp_path: P
             json={
                 "name": "pub-oauth",
                 "url": "https://mcp.example.com/oauth",
-                "visibility": "public",
                 "auth_type": "api_key",
                 "api_key_header": "X-Gateway-Key",
                 "secret": "signing-key-oauth",
@@ -215,6 +232,7 @@ async def test_public_mcp_admin_guardrails_validation_and_uniqueness(tmp_path: P
         assert c_oauth.status_code == 201, c_oauth.text
         assert c_oauth.json()["propagate_user_identity"] is True
         assert c_oauth.json()["url"] == "https://mcp.example.com/oauth/mcp"
+        await _publish_and_grant(env.sessions, c_oauth.json()["id"], actor_id=1)
 
         c_secret = await client.post(
             "/api/v2/mcp-connections",
@@ -222,7 +240,6 @@ async def test_public_mcp_admin_guardrails_validation_and_uniqueness(tmp_path: P
             json={
                 "name": "pub-secret",
                 "url": "https://mcp.example.com/secret",
-                "visibility": "public",
                 "auth_type": "bearer",
                 "user_binding_mode": "user_secret",
                 "share_credentials": True,
@@ -231,20 +248,23 @@ async def test_public_mcp_admin_guardrails_validation_and_uniqueness(tmp_path: P
         assert c_secret.status_code == 201, c_secret.text
         assert c_secret.json()["share_credentials"] is False
         assert c_secret.json()["url"] == "https://mcp.example.com/secret"
+        await _publish_and_grant(env.sessions, c_secret.json()["id"], actor_id=1)
 
-        # 4. 公开连接名称全局唯一（跨管理员 409）
-        dup_pub = await client.post(
+        # 4. 同一所有者同名连接冲突（409），另一管理员可独立创建同名私有连接
+        dup_same = await client.post(
+            "/api/v2/mcp-connections",
+            headers=h_admin1,
+            json={"name": "pub-static", "url": "https://mcp2.example.com/static"},
+        )
+        assert dup_same.status_code == 409, dup_same.text
+        other_admin_conn = await client.post(
             "/api/v2/mcp-connections",
             headers=h_admin2,
-            json={
-                "name": "pub-static",
-                "url": "https://mcp2.example.com/static",
-                "visibility": "public",
-            },
+            json={"name": "pub-static", "url": "https://mcp2.example.com/static"},
         )
-        assert dup_pub.status_code == 409, dup_pub.text
+        assert other_admin_conn.status_code == 201, other_admin_conn.text
 
-        # 5. 非所有者查看公开连接详情：隐藏 url，can_edit=False
+        # 5. 非所有者查看已发布并授权的公开连接详情：隐藏 url，can_edit=False
         member_view = await client.get(f"/api/v2/mcp-connections/{pair_data['id']}", headers=h_member)
         assert member_view.status_code == 200, member_view.text
         mv = member_view.json()
@@ -255,18 +275,11 @@ async def test_public_mcp_admin_guardrails_validation_and_uniqueness(tmp_path: P
         assert mv["user_binding_mode"] == "pairing_code"
         assert mv["propagate_user_identity"] is True
 
-        # 6. 管理员更新：将 pairing_code 降级为 private + none
-        upd = await client.post(
-            f"/api/v2/mcp-connections/{pair_data['id']}/update",
-            headers={**h_admin1, "If-Match": c_pair.headers["etag"]},
-            json={
-                "visibility": "private",
-                "propagate_user_identity": False,
-                "user_binding_mode": "none",
-            },
-        )
-        assert upd.status_code == 200, upd.text
-        assert upd.json()["visibility"] == "private"
+        # 6. 撤销发布后非所有者立即不可见（404）
+        async with env.sessions.begin() as db:
+            adapter = get_asset_publication_adapter(ResourceType.MCP_CONNECTION)
+            assert adapter is not None
+            await adapter.clear_publication(db, pair_data["id"])
         assert (await client.get(f"/api/v2/mcp-connections/{pair_data['id']}", headers=h_member)).status_code == 404
 
 
@@ -294,22 +307,24 @@ async def test_scopes_and_user_secret_does_not_leak_into_shares(tmp_path: Path):
                 json={
                     "name": "pub-github",
                     "url": "https://mcp.example.com/github",
-                    "visibility": "public",
                     "auth_type": "bearer",
                     "user_binding_mode": "user_secret",
                 },
             )
         ).json()
+        await _publish_and_grant(env.sessions, pub_secret["id"], actor_id=1)
+
         pub_static_resp = await client.post(
             "/api/v2/mcp-connections",
             headers=h_admin,
             json={
                 "name": "pub-docs",
                 "url": "https://mcp.example.com/docs",
-                "visibility": "public",
             },
         )
         assert pub_static_resp.status_code == 201, pub_static_resp.text
+        await _publish_and_grant(env.sessions, pub_static_resp.json()["id"], actor_id=1)
+
         priv_shared = (
             await client.post(
                 "/api/v2/mcp-connections",
@@ -320,15 +335,16 @@ async def test_scopes_and_user_secret_does_not_leak_into_shares(tmp_path: Path):
                 },
             )
         ).json()
-        # 给 alice 显式共享 priv_shared
-        share_resp = await client.post(
-            f"/api/v2/mcp-connections/{priv_shared['id']}/shares/2/set",
-            headers={**h_admin, "If-Match": '"v0"'},
-            json={"selection_mode": "all", "allow_credentials": False},
+        # 给 alice 显式共享 priv_shared（发布 + 用户级 ResourceGrant）
+        await _publish_and_grant(
+            env.sessions,
+            priv_shared["id"],
+            actor_id=1,
+            grantee_type=GranteeType.USER,
+            grantee_id="2",
         )
-        assert share_resp.status_code == 200, share_resp.text
 
-        # alice 在 pub-github 上保存个人凭据（写入 is_shared=False 的 McpConnectionShare 行）
+        # alice 在 pub-github 上保存个人凭据（写入独立 McpUserCredential 表）
         sec_save = await client.post(
             f"/api/v2/mcp-connections/{pub_secret['id']}/binding/secret",
             headers=h_alice,
@@ -340,10 +356,9 @@ async def test_scopes_and_user_secret_does_not_leak_into_shares(tmp_path: Path):
         assert sec_body["has_user_credentials"] is True
         assert sec_body["sensitive_header_names"] == ["x-org"]
 
-        # 关键隔离验证 1：pub-github 的 /shares 列表不得出现 alice（因为 is_shared=False）
+        # 旧 /shares 列表路由已下线（404）
         shares_list = await client.get(f"/api/v2/mcp-connections/{pub_secret['id']}/shares", headers=h_admin)
-        assert shares_list.status_code == 200
-        assert shares_list.json() == []
+        assert shares_list.status_code == 404
 
         # 关键隔离验证 2：alice 的 scope=shared 只包含 priv-shared，不包含 pub-github
         alice_shared = await client.get("/api/v2/mcp-connections?scope=shared", headers=h_alice)
@@ -373,18 +388,19 @@ async def test_scopes_and_user_secret_does_not_leak_into_shares(tmp_path: Path):
         assert alice_all.status_code == 200
         assert {x["name"] for x in alice_all.json()["items"]} == {"pub-github", "pub-docs", "priv-shared"}
 
-        # 关键隔离验证 3：在已有 user_secret 行的公开连接上授予并撤销显式共享，个人凭据仍完整保留
-        grant_pub = await client.post(
-            f"/api/v2/mcp-connections/{pub_secret['id']}/shares/2/set",
-            headers={**h_admin, "If-Match": '"v0"'},
-            json={"selection_mode": "all", "allow_credentials": False},
+        # 关键隔离验证 3：在已有 user_secret 行的公开连接上授予并撤销用户级显式共享，个人凭据仍完整保留
+        user_grant_id = await _publish_and_grant(
+            env.sessions,
+            pub_secret["id"],
+            actor_id=1,
+            grantee_type=GranteeType.USER,
+            grantee_id="2",
         )
-        assert grant_pub.status_code == 200, grant_pub.text
-        revoke_pub = await client.post(
-            f"/api/v2/mcp-connections/{pub_secret['id']}/shares/2/delete",
-            headers={**h_admin, "If-Match": grant_pub.headers["etag"]},
-        )
-        assert revoke_pub.status_code == 204
+        async with env.sessions.begin() as db:
+            grant_row = await db.get(ResourceGrant, user_grant_id)
+            assert grant_row is not None
+            grant_row.is_deleted = 1
+            await db.flush()
         alice_status = await client.get(f"/api/v2/mcp-connections/{pub_secret['id']}/binding", headers=h_alice)
         assert alice_status.status_code == 200
         assert alice_status.json()["bound"] is True
@@ -441,7 +457,6 @@ async def test_remote_binding_flows_pairing_code_and_oauth_redirect(tmp_path: Pa
                 json={
                     "name": "local-bridge",
                     "url": "https://bridge.example.com",
-                    "visibility": "public",
                     "auth_type": "bearer",
                     "secret": "bridge-signing-secret",
                     "user_binding_mode": "pairing_code",
@@ -450,6 +465,7 @@ async def test_remote_binding_flows_pairing_code_and_oauth_redirect(tmp_path: Pa
         ).json()
         assert pair_conn["url"] == "https://bridge.example.com/mcp"
         assert pair_conn["propagate_user_identity"] is True
+        await _publish_and_grant(env.sessions, pair_conn["id"], actor_id=1)
 
         oauth_conn = (
             await client.post(
@@ -458,7 +474,6 @@ async def test_remote_binding_flows_pairing_code_and_oauth_redirect(tmp_path: Pa
                 json={
                     "name": "feishu-mcp",
                     "url": "https://feishu-mcp.example.com/gateway",
-                    "visibility": "public",
                     "auth_type": "bearer",
                     "secret": "feishu-signing-secret",
                     "user_binding_mode": "oauth_redirect",
@@ -467,6 +482,7 @@ async def test_remote_binding_flows_pairing_code_and_oauth_redirect(tmp_path: Pa
         ).json()
         assert oauth_conn["url"] == "https://feishu-mcp.example.com/gateway/mcp"
         assert oauth_conn["propagate_user_identity"] is True
+        await _publish_and_grant(env.sessions, oauth_conn["id"], actor_id=1)
 
         # 1. pairing_code: /binding, /binding/start, /binding/unbind（验证自动派生 {base}/bindings）
         captured_headers: list[dict[str, str]] = []

@@ -38,7 +38,7 @@ from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, AgentRunMessage, RunInterrupt, RunStepSnapshot
 from app.schemas.task_list import prepare_inherited_task_list
-from app.services.agents.service import can_execute_run_agent
+from app.services.agents.service import can_execute_run_agent, is_agent_published, project_agent_for_consumer
 from app.services.artifacts.context import (
     AttachmentContextUnavailable,
     load_model_attachment_context,
@@ -304,7 +304,12 @@ async def _resolve_default_summary_model(
     """单一真相源的摘要模型解析：AgentConfig.summary_model_id -> 平台 SUMMARY 默认槽位 -> None（回退主模型）。"""
     resolved: tuple[ModelCatalog, ProviderConnection] | None = None
     if run.agent_id is not None:
-        agent = await db.get(AgentConfig, run.agent_id)
+        raw_agent = await db.get(AgentConfig, run.agent_id)
+        agent = (
+            project_agent_for_consumer(raw_agent, is_owner=False)
+            if (raw_agent is not None and raw_agent.owner_id != run.owner_id and is_agent_published(raw_agent))
+            else raw_agent
+        )
         if agent is not None and agent.summary_model_id is not None:
             cand_model = await db.get(ModelCatalog, agent.summary_model_id)
             cand_provider = await db.get(ProviderConnection, cand_model.provider_id) if cand_model is not None else None

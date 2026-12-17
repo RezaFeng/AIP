@@ -5,15 +5,14 @@ from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_config
-from app.core.http import require_if_match, require_if_match_allow_zero, set_etag
-from app.core.security import RequestActorContext, get_current_actor
+from app.core.enums.governance import PermissionCode
+from app.core.http import require_if_match, set_etag
+from app.core.security import RequestActorContext, get_current_actor, require_permission
 from app.db.session import get_db_session
 from app.schemas.mcp_connection import (
     McpConnectionCreateIn,
     McpConnectionOut,
     McpConnectionPageOut,
-    McpConnectionShareIn,
-    McpConnectionShareOut,
     McpConnectionSyncIn,
     McpConnectionUpdateIn,
     McpSyncResultOut,
@@ -28,10 +27,7 @@ from app.services.mcp.connections import (
     delete_owned_connection,
     get_connection_user_binding_status,
     get_owned_connection_detail,
-    list_connection_shares,
     list_mcp_connections_page,
-    revoke_connection_share,
-    save_connection_share,
     save_connection_user_secret,
     start_connection_user_binding,
     sync_owned_connection,
@@ -73,7 +69,7 @@ async def list_mcp_connections_route(
 async def create_mcp_connection_route(
     body: McpConnectionCreateIn,
     response: Response,
-    actor: RequestActorContext = Depends(get_current_actor),
+    actor: RequestActorContext = Depends(require_permission(PermissionCode.MCP_CREATE)),
     db: AsyncSession = Depends(get_db_session),
 ) -> McpConnectionOut:
     raw = await create_owned_connection(db, actor.user_id, body, actor_role=actor.user.role, actor=actor)
@@ -134,7 +130,7 @@ async def delete_mcp_connection_route(
     actor: RequestActorContext = Depends(get_current_actor),
     db: AsyncSession = Depends(get_db_session),
 ) -> Response:
-    await delete_owned_connection(db, connection_id, actor.user_id, expected_version=expected_version)
+    await delete_owned_connection(db, connection_id, actor.user_id, expected_version=expected_version, actor=actor)
     await drain_run_notifications(db, redis_enabled=get_config().REDIS_ENABLED)
     return Response(status_code=204)
 
@@ -154,49 +150,10 @@ async def sync_mcp_connection_route(
         dry_run=body.dry_run if body is not None else False,
         mcp_settings=cfg.to_mcp_settings(),
         run_settings=cfg.to_run_runtime_settings(),
+        actor=actor,
     )
     await drain_run_notifications(db, redis_enabled=cfg.REDIS_ENABLED)
     return McpSyncResultOut.model_validate(raw)
-
-
-@router.get("/{connection_id}/shares", response_model=list[McpConnectionShareOut], summary="查看 MCP 连接的共享授权列表")
-async def list_mcp_connection_shares_route(
-    connection_id: int,
-    actor: RequestActorContext = Depends(get_current_actor),
-    db: AsyncSession = Depends(get_db_session),
-) -> list[McpConnectionShareOut]:
-    rows = await list_connection_shares(db, connection_id, actor.user_id)
-    return [McpConnectionShareOut.model_validate(item) for item in rows]
-
-
-@router.post("/{connection_id}/shares/{user_id}/set", response_model=McpConnectionShareOut, summary="设置或更新指定用户的 MCP 共享授权")
-async def set_mcp_connection_share_route(
-    connection_id: int,
-    user_id: int,
-    body: McpConnectionShareIn,
-    response: Response,
-    expected_version: int = Depends(require_if_match_allow_zero),
-    actor: RequestActorContext = Depends(get_current_actor),
-    db: AsyncSession = Depends(get_db_session),
-) -> McpConnectionShareOut:
-    raw = await save_connection_share(db, connection_id, user_id, actor.user_id, body, expected_version=expected_version)
-    await drain_run_notifications(db, redis_enabled=get_config().REDIS_ENABLED)
-    out = McpConnectionShareOut.model_validate(raw)
-    set_etag(response, out.version)
-    return out
-
-
-@router.post("/{connection_id}/shares/{user_id}/delete", status_code=204, response_class=Response, summary="撤销指定用户的 MCP 共享授权")
-async def delete_mcp_connection_share_route(
-    connection_id: int,
-    user_id: int,
-    expected_version: int = Depends(require_if_match),
-    actor: RequestActorContext = Depends(get_current_actor),
-    db: AsyncSession = Depends(get_db_session),
-) -> Response:
-    await revoke_connection_share(db, connection_id, user_id, actor.user_id, expected_version=expected_version)
-    await drain_run_notifications(db, redis_enabled=get_config().REDIS_ENABLED)
-    return Response(status_code=204)
 
 
 @router.get("/{connection_id}/binding", response_model=McpUserBindingStatusOut, summary="查询当前用户在 MCP 连接上的个人绑定状态")

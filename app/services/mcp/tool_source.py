@@ -22,6 +22,7 @@ from app.core.enums.model import ModelCapability
 from app.core.enums.run import RunCallFailure, RunCallKind, RunEventType
 from app.core.enums.tool import RecoveryPolicy, ToolApprovalMode, ToolEffect, ToolKind, ToolResultDelivery, narrow_access_tier
 from app.core.settings import AppSettings, McpSettings, RunRuntimeSettings
+from app.core.tenant import require_current_tenant_id
 from app.models.auth import Admin
 from app.models.mcp import McpConnection, RunMcpTool
 from app.models.run import AgentRun
@@ -47,9 +48,12 @@ from app.services.mcp.policy import (
     connection_user_binding_mode,
     effective_mcp_actor_for_connection,
     evaluate_connection_tool_grants,
+    filter_layered_mcp_grants,
+    is_mcp_connection_published,
     is_per_user_identity_connection,
     mcp_approval_policy,
     parse_stored_mcp_policy,
+    project_mcp_connection_for_consumer,
     register_mcp_governance_plugins,
     user_credential_record,
 )
@@ -132,11 +136,27 @@ async def _load_live_call_auth(
         if (run is not None and (run.credential_actor_id is not None or run.triggered_by_user_id is not None))
         else actor_id
     )
+    if live.owner_id != effective_actor:
+        if not is_mcp_connection_published(live):
+            raise PermissionError("MCP 连接尚未发布或已下架")
+        live = project_mcp_connection_for_consumer(live, is_owner=False)
+        if not live.enabled:
+            raise PermissionError("MCP 连接已停用")
+        effective_actor = (
+            effective_mcp_actor_for_connection(run, live)
+            if (run is not None and (run.credential_actor_id is not None or run.triggered_by_user_id is not None))
+            else actor_id
+        )
     caller = await db.get(Admin, effective_actor)
     if caller is None or caller.is_deleted != 0 or caller.status != 1:
         raise PermissionError("MCP 调用用户不可用")
+    effective_tenant_id = (
+        int(run.tenant_id)
+        if run is not None
+        else (int(live.tenant_id) if live.tenant_id is not None else require_current_tenant_id())
+    )
     caller_identity = (
-        await _build_caller_identity(db, caller=caller, connection_id=connection_id, tenant_id=live.tenant_id)
+        await _build_caller_identity(db, caller=caller, connection_id=connection_id, tenant_id=effective_tenant_id)
         if connection_propagates_user_identity(live)
         else None
     )
@@ -150,7 +170,7 @@ async def _load_live_call_auth(
         if not user_enc:
             missing_reason = "user_secret"
     elif binding_mode == McpUserBindingMode.UPSTREAM_4A_TOKEN.value:
-        upstream_4a_token = await get_valid_upstream_4a_token(db, tenant_id=live.tenant_id, user_id=effective_actor)
+        upstream_4a_token = await get_valid_upstream_4a_token(db, tenant_id=effective_tenant_id, user_id=effective_actor)
         if not upstream_4a_token:
             missing_reason = "upstream_4a_token"
     auth = resolve_auth_material(
@@ -795,7 +815,9 @@ async def _mcp_session_grant_candidates(
         return {}
     live_scope_tier = await resolve_run_access_tier(db, run)
     non_owned_by_actor: dict[int, set[int]] = {}
+    conn_by_id: dict[int, McpConnection] = {}
     for _row, connection in rows:
+        conn_by_id[connection.id] = connection
         conn_actor = effective_mcp_actor_for_connection(run, connection)
         if connection.owner_id != conn_actor:
             non_owned_by_actor.setdefault(conn_actor, set()).add(connection.id)
@@ -807,14 +829,24 @@ async def _mcp_session_grant_candidates(
             user_id=conn_actor,
             space_id=run.space_id,
         )
+        raw_by_conn: dict[int, list[Any]] = {}
         effective_grants = await load_effective_grants(db, ctx, ResourceType.MCP_CONNECTION, list(conn_id_set))
         for grant in effective_grants:
-            grants_by_pair.setdefault((int(grant.resource_id), conn_actor), []).append(grant)
+            raw_by_conn.setdefault(int(grant.resource_id), []).append(grant)
+        for cid, rlist in raw_by_conn.items():
+            conn_obj = conn_by_id.get(cid)
+            if conn_obj is not None:
+                layered = await filter_layered_mcp_grants(db, ctx, conn_obj, rlist)
+                if layered:
+                    grants_by_pair[(cid, conn_actor)] = layered
     result: dict[str, dict] = {}
-    for row, connection in rows:
-        conn_actor = effective_mcp_actor_for_connection(run, connection)
+    for row, raw_connection in rows:
+        conn_actor = effective_mcp_actor_for_connection(run, raw_connection)
         live_grant_tier: str | None = None
-        if connection.owner_id != conn_actor:
+        if raw_connection.owner_id != conn_actor:
+            if not is_mcp_connection_published(raw_connection):
+                continue
+            connection = project_mcp_connection_for_consumer(raw_connection, is_owner=False)
             decision = evaluate_connection_tool_grants(
                 connection,
                 tool_name=row.remote_name,
@@ -824,6 +856,8 @@ async def _mcp_session_grant_candidates(
             if not decision.get("allowed"):
                 continue
             live_grant_tier = decision.get("grant_access_tier")
+        else:
+            connection = raw_connection
         token = mcp_session_grant_token(
             run,
             row,

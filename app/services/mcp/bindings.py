@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
 import re
@@ -12,7 +12,7 @@ from app.core.enums.governance import GranteeType, ResourceType
 from app.core.enums.mcp import McpSelectionMode, McpUserBindingMode
 from app.core.enums.tool import ToolApprovalMode, ToolEffect, narrow_access_tier
 from app.core.settings import McpSettings
-from app.core.tenant import require_current_tenant_id
+from app.core.tenant import require_current_tenant_id, system_cross_tenant_scope
 from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionTool, McpUserCredential, RunMcpTool
 from app.models.run import AgentRun
 from app.services.auth.grants import GrantPrincipalContext, load_effective_grants, resolve_principal_context
@@ -21,15 +21,19 @@ from app.services.mcp.policy import (
     effective_mcp_actor_for_connection,
     evaluate_connection_tool_grants,
     filter_authorized_connection_tools_by_grants,
+    filter_layered_mcp_grants,
     inspect_connection_validity,
+    is_mcp_connection_published,
     is_per_user_identity_connection,
     is_personal_mcp_connection,
     mcp_approval_policy,
     parse_stored_mcp_policy,
+    project_mcp_connection_for_consumer,
     resolve_mcp_actors,
 )
 
 _UNSET = object()
+_AUTO_TENANT = object()
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,10 +139,58 @@ async def batch_agent_mcp_connection_outputs(db: AsyncSession, agent_ids: Sequen
     return result
 
 
-async def replace_agent_mcp_connections(db: AsyncSession, agent_id: int, bindings: Sequence[dict]) -> None:
-    await db.execute(delete(AgentMcpConnection).where(AgentMcpConnection.agent_id == agent_id))
-    if bindings:
-        db.add_all([AgentMcpConnection(agent_id=agent_id, **row, is_deleted=0, status=1) for row in bindings])
+async def inspect_mcp_connections_publish_state(
+    db: AsyncSession,
+    connection_ids: Sequence[int],
+) -> dict[int, dict[str, Any]]:
+    """供上层发布依赖检查读取 MCP 连接的启停、作用域、凭据共享与发布状态摘要（保持 app.models.mcp 封装边界）。"""
+    unique_ids = list(dict.fromkeys(int(cid) for cid in connection_ids if isinstance(cid, int) and cid > 0))
+    if not unique_ids:
+        return {}
+    rows = list((await db.scalars(select(McpConnection).where(McpConnection.id.in_(unique_ids)))).all())
+    return {
+        int(row.id): {
+            "id": int(row.id),
+            "name": row.name,
+            "tenant_id": row.tenant_id,
+            "enabled": bool(row.enabled),
+            "is_deleted": int(row.is_deleted),
+            "status": int(row.status),
+            "version": int(row.version),
+            "published_version": int(row.published_version) if row.published_version is not None else None,
+            "has_published_snapshot": is_mcp_connection_published(row),
+            "share_credentials": bool(row.share_credentials),
+            "has_credentials": bool(row.encrypted_credentials),
+            "is_per_user": is_per_user_identity_connection(row),
+        }
+        for row in rows
+    }
+
+
+async def replace_agent_mcp_connections(
+    db: AsyncSession,
+    agent_id: int,
+    bindings: Sequence[dict],
+    *,
+    tenant_id: int | None | object = _AUTO_TENANT,
+) -> None:
+    async def _do_replace(explicit_tenant_id: int | None | object) -> None:
+        await db.execute(delete(AgentMcpConnection).where(AgentMcpConnection.agent_id == agent_id))
+        if bindings:
+            rows = []
+            for row in bindings:
+                kwargs: dict[str, Any] = {"agent_id": agent_id, **row, "is_deleted": 0, "status": 1}
+                if explicit_tenant_id is not _AUTO_TENANT:
+                    kwargs["tenant_id"] = explicit_tenant_id
+                rows.append(AgentMcpConnection(**kwargs))
+            db.add_all(rows)
+
+    if tenant_id is None:
+        with system_cross_tenant_scope("replace_platform_agent_mcp_connections"):
+            await _do_replace(None)
+            await db.flush()
+    else:
+        await _do_replace(tenant_id)
 
 
 _SHARED_GRANTEE_TYPES: frozenset[str] = frozenset(
@@ -180,9 +232,17 @@ async def _load_connections_and_actor_grants(
                 user_id=aid,
                 space_id=space_id,
             )
+        raw_grants_by_conn: dict[int, list[Any]] = {}
         effective_grants = await load_effective_grants(db, ctx, ResourceType.MCP_CONNECTION, non_owned_ids)
         for grant in effective_grants:
-            grants_by_pair.setdefault((int(grant.resource_id), aid), []).append(grant)
+            raw_grants_by_conn.setdefault(int(grant.resource_id), []).append(grant)
+        for cid, raw_grants in raw_grants_by_conn.items():
+            conn_obj = connections_by_id.get(cid)
+            if conn_obj is None:
+                continue
+            layered = await filter_layered_mcp_grants(db, ctx, conn_obj, raw_grants)
+            if layered:
+                grants_by_pair[(cid, aid)] = layered
     user_secret_rows = (
         await db.execute(
             select(McpUserCredential.connection_id, McpUserCredential.user_id).where(
@@ -269,12 +329,24 @@ async def list_authorized_agent_mcp_summaries(
         catalog_by_conn.setdefault(tool.connection_id, []).append(tool)
     summaries_by_agent: dict[int, list[str]] = {}
     for binding in bindings:
-        connection = connections_by_id.get(binding.connection_id)
-        if inspect_connection_validity(connection) is not None:
+        raw_connection = connections_by_id.get(binding.connection_id)
+        if inspect_connection_validity(raw_connection) is not None:
             continue
-        assert connection is not None
-        conn_actor = eff_caller_id if is_per_user_identity_connection(connection) else actor_id
-        is_owner = connection.owner_id == conn_actor
+        assert raw_connection is not None
+        conn_actor = eff_caller_id if is_per_user_identity_connection(raw_connection) else actor_id
+        is_owner = raw_connection.owner_id == conn_actor
+        if not is_owner:
+            if not is_mcp_connection_published(raw_connection):
+                continue
+            connection = project_mcp_connection_for_consumer(raw_connection, is_owner=False)
+            if inspect_connection_validity(connection) is not None:
+                continue
+            conn_actor = eff_caller_id if is_per_user_identity_connection(connection) else actor_id
+            is_owner = connection.owner_id == conn_actor
+            if is_owner:
+                connection = raw_connection
+        else:
+            connection = raw_connection
         conn_grants = [] if is_owner else grants_by_pair.get((connection.id, conn_actor), [])
         if not is_owner and not conn_grants:
             continue
@@ -344,12 +416,21 @@ async def validate_agent_mcp_connections(
     validated: list[dict] = []
     for item in selections:
         connection_id = item["connection_id"]
-        connection = connections_by_id.get(connection_id)
-        invalidity = inspect_connection_validity(connection)
+        raw_connection = connections_by_id.get(connection_id)
+        invalidity = inspect_connection_validity(raw_connection)
         if invalidity is not None:
             raise CustomException(status_code=409, custom_code=10005, detail=f"MCP 连接 #{connection_id}：{invalidity.message}")
-        assert connection is not None
-        is_owner = connection.owner_id == actor_id
+        assert raw_connection is not None
+        is_owner = raw_connection.owner_id == actor_id
+        if not is_owner:
+            if not is_mcp_connection_published(raw_connection):
+                raise CustomException(status_code=404, custom_code=10002, detail=f"MCP 连接 #{connection_id} 尚未发布或未授权")
+            connection = project_mcp_connection_for_consumer(raw_connection, is_owner=False)
+            proj_invalidity = inspect_connection_validity(connection)
+            if proj_invalidity is not None:
+                raise CustomException(status_code=409, custom_code=10005, detail=f"MCP 连接 #{connection_id}：{proj_invalidity.message}")
+        else:
+            connection = raw_connection
         conn_grants = [] if is_owner else grants_by_conn.get(connection_id, [])
         if not is_owner and not conn_grants:
             raise CustomException(status_code=404, custom_code=10002, detail=f"MCP 连接 #{connection_id} 未授权")
@@ -412,8 +493,24 @@ async def snapshot_run_mcp_tools(
     access_tier: str | None = None,
     graceful_degrade: bool = False,
     public_shared_only: bool = False,
+    override_bindings: Sequence[Mapping[str, Any]] | None = None,
 ) -> list[RunMcpTool]:
-    bindings = await agent_mcp_connections(db, agent_id)
+    if override_bindings is not None:
+        bindings = [
+            AgentMcpConnection(
+                agent_id=agent_id,
+                connection_id=int(row["connection_id"]),
+                selection_mode=str(row.get("selection_mode") or McpSelectionMode.ALL),
+                allowed_tool_names=list(row.get("allowed_tool_names") or ()),
+                approval_mode=str(row.get("approval_mode") or ToolApprovalMode.INHERIT),
+                is_deleted=0,
+                status=1,
+            )
+            for row in override_bindings
+            if isinstance(row.get("connection_id"), int) and int(row["connection_id"]) > 0
+        ]
+    else:
+        bindings = await agent_mcp_connections(db, agent_id)
     if not bindings:
         return []
     run = await db.get(AgentRun, run_id)
@@ -439,9 +536,16 @@ async def snapshot_run_mcp_tools(
     shared_grants_by_conn: dict[int, list[Any]] = {}
     if public_shared_only and conn_ids:
         anon_ctx = GrantPrincipalContext(tenant_id=tenant_id, user_id=0, space_id=space_id)
+        raw_shared: dict[int, list[Any]] = {}
         for g in await load_effective_grants(db, anon_ctx, ResourceType.MCP_CONNECTION, conn_ids):
             if g.grantee_type in _SHARED_GRANTEE_TYPES:
-                shared_grants_by_conn.setdefault(int(g.resource_id), []).append(g)
+                raw_shared.setdefault(int(g.resource_id), []).append(g)
+        for cid, rlist in raw_shared.items():
+            conn_obj = connections_by_id.get(cid)
+            if conn_obj is not None:
+                layered = await filter_layered_mcp_grants(db, anon_ctx, conn_obj, rlist)
+                if layered:
+                    shared_grants_by_conn[cid] = layered
     all_catalog_rows = (
         await db.scalars(
             select(McpConnectionTool)
@@ -458,16 +562,33 @@ async def snapshot_run_mcp_tools(
         catalog_by_conn.setdefault(tool.connection_id, []).append(tool)
     created: list[RunMcpTool] = []
     for binding in bindings:
-        connection = connections_by_id.get(binding.connection_id)
-        invalidity = inspect_connection_validity(connection)
+        raw_connection = connections_by_id.get(binding.connection_id)
+        invalidity = inspect_connection_validity(raw_connection)
         if invalidity is not None:
             if graceful_degrade:
                 continue
             raise CustomException(status_code=409, custom_code=10005, detail=f"MCP 连接 #{binding.connection_id}：{invalidity.message}")
-        assert connection is not None
+        assert raw_connection is not None
+        initial_per_user = is_per_user_identity_connection(raw_connection)
+        initial_actor = eff_caller_id if initial_per_user else delegator_id
+        if raw_connection.owner_id != initial_actor:
+            if not is_mcp_connection_published(raw_connection):
+                if graceful_degrade:
+                    continue
+                raise CustomException(status_code=409, custom_code=10005, detail=f"MCP 连接 #{raw_connection.id} 尚未发布")
+            connection = project_mcp_connection_for_consumer(raw_connection, is_owner=False)
+            proj_invalidity = inspect_connection_validity(connection)
+            if proj_invalidity is not None:
+                if graceful_degrade:
+                    continue
+                raise CustomException(status_code=409, custom_code=10005, detail=f"MCP 连接 #{binding.connection_id}：{proj_invalidity.message}")
+        else:
+            connection = raw_connection
         per_user = is_per_user_identity_connection(connection)
         conn_actor = eff_caller_id if per_user else delegator_id
         is_owner = connection.owner_id == conn_actor
+        if is_owner and connection is not raw_connection:
+            connection = raw_connection
         conn_grants = [] if is_owner else grants_by_pair.get((connection.id, conn_actor), [])
         has_user_secret = (connection.id, conn_actor) in user_secret_pairs
         if public_shared_only:
@@ -610,11 +731,14 @@ async def inspect_space_assistant_mcp_health(
         if inspect_connection_validity(conn) is not None:
             return "群助手绑定的部分 MCP 连接已停用或失效，请管理员在群助手设置中更新"
         assert conn is not None
+        if not is_mcp_connection_published(conn):
+            return "原凭据授权管理员已离开空间或已停用，受限 MCP 连接器已自动暂停，请现任群主或管理员重新保存授权"
+        projected_conn = project_mcp_connection_for_consumer(conn, is_owner=False)
         if not (
             conn.id in shared_conn_ids
             and (
-                is_per_user_identity_connection(conn)
-                or (not is_personal_mcp_connection(conn) and (conn.share_credentials or not conn.encrypted_credentials))
+                is_per_user_identity_connection(projected_conn)
+                or (not is_personal_mcp_connection(projected_conn) and (projected_conn.share_credentials or not projected_conn.encrypted_credentials))
             )
         ):
             return "原凭据授权管理员已离开空间或已停用，受限 MCP 连接器已自动暂停，请现任群主或管理员重新保存授权"
@@ -669,28 +793,42 @@ async def _validate_run_mcp_tool(
     catalog_tool: McpConnectionTool | None | object = _UNSET,
     live_scope_tier: str | None | object = _UNSET,
 ) -> ResolvedRunMcpTool:
-    resolved_connection: McpConnection | None = (
+    raw_connection: McpConnection | None = (
         await db.get(McpConnection, row.connection_id) if connection is _UNSET else (connection if isinstance(connection, McpConnection) else None)
     )
-    invalidity = inspect_connection_validity(resolved_connection)
+    invalidity = inspect_connection_validity(raw_connection)
     if invalidity is not None:
         raise CustomException(status_code=409, custom_code=10005, detail=invalidity.message)
-    assert isinstance(resolved_connection, McpConnection)
+    assert isinstance(raw_connection, McpConnection)
     active_run = run if run is not None else await db.get(AgentRun, row.run_id)
-    conn_actor = _resolve_run_conn_actor(active_run, resolved_connection, actor_id)
-    is_owner = resolved_connection.owner_id == conn_actor
+    conn_actor = _resolve_run_conn_actor(active_run, raw_connection, actor_id)
+    is_owner = raw_connection.owner_id == conn_actor
     if is_owner:
+        resolved_connection = raw_connection
         resolved_grants: Sequence[Any] = ()
-    elif grants is _UNSET:
-        ctx = await resolve_principal_context(
-            db,
-            tenant_id=int(getattr(active_run, "tenant_id", None) or require_current_tenant_id()),
-            user_id=conn_actor,
-            space_id=active_run.space_id if active_run is not None else None,
-        )
-        resolved_grants = await load_effective_grants(db, ctx, ResourceType.MCP_CONNECTION, [resolved_connection.id])
     else:
-        resolved_grants = grants if isinstance(grants, Sequence) else ()
+        if not is_mcp_connection_published(raw_connection):
+            raise CustomException(status_code=409, custom_code=10005, detail="MCP 连接已取消发布")
+        resolved_connection = project_mcp_connection_for_consumer(raw_connection, is_owner=False)
+        proj_invalidity = inspect_connection_validity(resolved_connection)
+        if proj_invalidity is not None:
+            raise CustomException(status_code=409, custom_code=10005, detail=proj_invalidity.message)
+        conn_actor = _resolve_run_conn_actor(active_run, resolved_connection, actor_id)
+        if resolved_connection.owner_id == conn_actor:
+            is_owner = True
+            resolved_connection = raw_connection
+            resolved_grants = ()
+        elif grants is _UNSET:
+            ctx = await resolve_principal_context(
+                db,
+                tenant_id=int(getattr(active_run, "tenant_id", None) or require_current_tenant_id()),
+                user_id=conn_actor,
+                space_id=active_run.space_id if active_run is not None else None,
+            )
+            raw_grants = await load_effective_grants(db, ctx, ResourceType.MCP_CONNECTION, [resolved_connection.id])
+            resolved_grants = await filter_layered_mcp_grants(db, ctx, raw_connection, raw_grants)
+        else:
+            resolved_grants = grants if isinstance(grants, Sequence) else ()
     if has_user_secret is _UNSET:
         cred_id = await db.scalar(
             select(McpUserCredential.id).where(

@@ -17,7 +17,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.enums.agent import AgentDelegationMode
-from app.core.enums.governance import ResourceType
 from app.core.enums.model import ModelCapability, ModelThinkingMode
 from app.core.enums.run import InterruptKind, InterruptState, RunState, RunTriggerSource
 from app.core.enums.space import (
@@ -58,8 +57,15 @@ from app.schemas.space import (
     SpaceSessionOut,
     SpaceUpdateIn,
 )
-from app.services.agents.service import normalize_delegation_card, require_available_text_model
-from app.services.auth.grants import has_resource_grant, resolve_principal_context
+from app.services.agents.service import (
+    extract_published_agent_mcp_connections,
+    has_layered_agent_access,
+    is_agent_published,
+    normalize_delegation_card,
+    project_agent_for_consumer,
+    require_available_text_model,
+)
+from app.services.auth.grants import resolve_principal_context
 from app.services.auth.identity import audit
 from app.services.automations.service import (
     count_failed_space_automations,
@@ -202,7 +208,18 @@ async def load_runnable_space_specialists(
             .order_by(AgentConfig.name.asc(), AgentConfig.id.asc())
         )
     ).all()
-    return [(row[0], row[1]) for row in rows]
+    result: list[tuple[CollabSpaceAgent, AgentConfig]] = []
+    for sa, raw_ag in rows:
+        if raw_ag.owner_id != int(sa.delegated_by_user_id):
+            if not is_agent_published(raw_ag):
+                continue
+            projected = project_agent_for_consumer(raw_ag, is_owner=False)
+            if not projected.enabled:
+                continue
+            result.append((sa, projected))
+        else:
+            result.append((sa, raw_ag))
+    return result
 
 
 async def get_runnable_space_specialist(
@@ -615,14 +632,21 @@ async def _validate_agent_for_space(
         )
     ctx = await resolve_principal_context(
         db,
-        tenant_id=agent.tenant_id,
+        tenant_id=agent.tenant_id if agent.tenant_id is not None else require_current_tenant_id(),
         user_id=actor_id,
         space_id=space_id,
     )
-    can_pick = agent.owner_id == actor_id or await has_resource_grant(db, ctx, ResourceType.AGENT, agent.id)
+    can_pick = agent.owner_id == actor_id or (
+        is_agent_published(agent) and await has_layered_agent_access(db, ctx, agent)
+    )
     if not can_pick:
         raise CustomException(status_code=404, custom_code=10002, detail=f"智能体 #{agent_id} 未授权且不属于当前用户")
-    bindings = await agent_mcp_connection_output(db, agent.id)
+    if agent.owner_id != actor_id:
+        agent = project_agent_for_consumer(agent, is_owner=False)
+        snap_bindings = extract_published_agent_mcp_connections(agent)
+        bindings = snap_bindings if snap_bindings is not None else await agent_mcp_connection_output(db, agent.id)
+    else:
+        bindings = await agent_mcp_connection_output(db, agent.id)
     if bindings:
         await validate_agent_mcp_connections(db, bindings, actor_id, principal_ctx=ctx, space_id=space_id)
     return agent

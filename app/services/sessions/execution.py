@@ -20,7 +20,10 @@ from app.services.agents.service import (
     agent_requires_tools,
     can_invoke_agent,
     ensure_user_default_agent,
+    extract_published_agent_mcp_connections,
+    extract_published_agent_skill_ids,
     normalize_delegation_card,
+    project_agent_for_consumer,
     render_agent_prompt,
     resolve_direct_agent_workspace_mode,
 )
@@ -100,18 +103,19 @@ async def _resolve_direct_mentioned_specialist(
     thinking_mode_override: str | None = None,
 ) -> tuple[AgentConfig, ModelCatalog, str]:
     """校验个人通用会话中 @单一专职直答的目标智能体、有效模型与工作区隔离模式。"""
-    target_agent = await db.get(AgentConfig, target_id)
-    if target_agent is None or target_agent.is_deleted != 0 or not await can_invoke_agent(db, target_id, owner_id):
-        if target_agent is not None and target_agent.is_deleted == 0 and not target_agent.enabled and target_agent.owner_id == owner_id:
-            raise CustomException(status_code=409, custom_code=10005, detail=f"智能体「{target_agent.name}」已停用，无法直达调用")
+    raw_agent = await db.get(AgentConfig, target_id)
+    if raw_agent is None or raw_agent.is_deleted != 0 or not await can_invoke_agent(db, target_id, owner_id):
+        if raw_agent is not None and raw_agent.is_deleted == 0 and not raw_agent.enabled and raw_agent.owner_id == owner_id:
+            raise CustomException(status_code=409, custom_code=10005, detail=f"智能体「{raw_agent.name}」已停用，无法直达调用")
         raise CustomException(status_code=404, custom_code=10002, detail="指定的智能体不存在或无权访问")
+    target_agent = project_agent_for_consumer(raw_agent, is_owner=(raw_agent.owner_id == owner_id))
     if target_agent.is_system_default or target_agent.id == lead_agent_id:
         raise CustomException(status_code=400, custom_code=10006, detail="不能 @ 平台默认主控智能体本身")
     if not target_agent.enabled:
         raise CustomException(status_code=409, custom_code=10005, detail=f"智能体「{target_agent.name}」已停用，无法直达调用")
 
     effective_thinking = thinking_mode_override or target_agent.thinking_mode
-    needs_tools = await agent_requires_tools(db, target_agent.id)
+    needs_tools = await agent_requires_tools(db, target_agent.id, agent=target_agent, actor_id=owner_id)
     if target_agent.default_model_id is not None:
         target_model = await db.get(ModelCatalog, target_agent.default_model_id)
         target_provider = await db.get(ProviderConnection, target_model.provider_id) if target_model is not None else None
@@ -153,30 +157,48 @@ async def _validate_mentioned_agents(
             custom_code=10005,
             detail="当前对话模型未验证工具调用能力，无法调度 @ 指定的智能体，请切换支持工具调用的模型",
         )
-    rows = (
-        await db.execute(
-            select(AgentConfig, ModelCatalog, ProviderConnection)
-            .outerjoin(ModelCatalog, ModelCatalog.id == AgentConfig.default_model_id)
-            .outerjoin(ProviderConnection, ProviderConnection.id == ModelCatalog.provider_id)
-            .where(AgentConfig.id.in_(mentioned_agent_ids))
-        )
-    ).all()
-    by_id = {agent.id: (agent, model, provider) for agent, model, provider in rows}
+    raw_agents = list((await db.scalars(select(AgentConfig).where(AgentConfig.id.in_(mentioned_agent_ids)))).all())
+    by_id = {agent.id: agent for agent in raw_agents}
+    session_provider = await db.get(ProviderConnection, session_model.provider_id)
+
+    projected_agents: list[AgentConfig] = []
     for target_id in mentioned_agent_ids:
-        entry = by_id.get(target_id)
-        if entry is None:
+        raw_agent = by_id.get(target_id)
+        if raw_agent is None:
             raise CustomException(status_code=404, custom_code=10002, detail="指定的智能体不存在或无权访问")
-        target_agent, target_model, target_provider = entry
-        if target_agent.is_deleted != 0 or not await can_invoke_agent(db, target_id, owner_id):
-            if target_agent.is_deleted == 0 and not target_agent.enabled and target_agent.owner_id == owner_id:
-                raise CustomException(status_code=409, custom_code=10005, detail=f"智能体「{target_agent.name}」已停用，无法委派")
+        if raw_agent.is_deleted != 0 or not await can_invoke_agent(db, target_id, owner_id):
+            if raw_agent.is_deleted == 0 and not raw_agent.enabled and raw_agent.owner_id == owner_id:
+                raise CustomException(status_code=409, custom_code=10005, detail=f"智能体「{raw_agent.name}」已停用，无法委派")
             raise CustomException(status_code=404, custom_code=10002, detail="指定的智能体不存在或无权访问")
+        target_agent = project_agent_for_consumer(raw_agent, is_owner=(raw_agent.owner_id == owner_id))
         if target_agent.is_system_default or target_agent.id == lead_agent_id:
             raise CustomException(status_code=400, custom_code=10006, detail="不能 @ 平台默认主控智能体本身")
         if not target_agent.enabled:
             raise CustomException(status_code=409, custom_code=10005, detail=f"智能体「{target_agent.name}」已停用，无法委派")
         if normalize_delegation_card(target_agent.delegation_card)["delegation_mode"] == AgentDelegationMode.DISABLED.value:
             raise CustomException(status_code=409, custom_code=10005, detail=f"智能体「{target_agent.name}」已禁止作为子代理委派")
+        projected_agents.append(target_agent)
+
+    explicit_model_ids = sorted({a.default_model_id for a in projected_agents if a.default_model_id is not None})
+    models_map = (
+        {m.id: m for m in (await db.scalars(select(ModelCatalog).where(ModelCatalog.id.in_(explicit_model_ids)))).all()}
+        if explicit_model_ids
+        else {}
+    )
+    provider_ids = sorted({m.provider_id for m in models_map.values() if m.provider_id})
+    providers_map = (
+        {p.id: p for p in (await db.scalars(select(ProviderConnection).where(ProviderConnection.id.in_(provider_ids)))).all()}
+        if provider_ids
+        else {}
+    )
+
+    for target_agent in projected_agents:
+        if target_agent.default_model_id is None:
+            target_model: ModelCatalog | None = session_model
+            target_provider: ProviderConnection | None = session_provider
+        else:
+            target_model = models_map.get(target_agent.default_model_id)
+            target_provider = providers_map.get(target_model.provider_id) if target_model is not None else None
         issue = check_model_eligibility(
             target_model,
             target_provider,
@@ -226,6 +248,8 @@ async def create_session_run(
         if agent.owner_id == owner_id and not agent.enabled:
             raise CustomException(status_code=409, custom_code=10005, detail="智能体不可用")
         raise CustomException(status_code=404, custom_code=10002, detail="智能体不存在")
+    else:
+        agent = project_agent_for_consumer(agent, is_owner=(agent.owner_id == owner_id))
     if not agent.enabled:
         raise CustomException(status_code=409, custom_code=10005, detail="智能体不可用")
     if session.archived:
@@ -421,8 +445,26 @@ async def create_session_run(
             user_message = await db.scalar(select(AgentRunMessage).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == MessageRole.USER))
             if user_message is not None:
                 user_message.ag_ui_message_id = protocol_user_message_id
-        await snapshot_run_skills(db, run.id, run_agent.id, owner_id, extra_skill_ids=body.skill_ids, agent_owner_id=run_agent.owner_id)
-        await snapshot_run_tools(db, run.id, run_agent.id, owner_id, settings=mcp_settings)
+        is_shared_consumer = run_agent.owner_id != owner_id
+        pub_skill_ids = extract_published_agent_skill_ids(run_agent) if is_shared_consumer else None
+        pub_mcp_conns = extract_published_agent_mcp_connections(run_agent) if is_shared_consumer else None
+        await snapshot_run_skills(
+            db,
+            run.id,
+            run_agent.id,
+            owner_id,
+            extra_skill_ids=body.skill_ids,
+            agent_owner_id=run_agent.owner_id,
+            override_skill_ids=pub_skill_ids,
+        )
+        await snapshot_run_tools(
+            db,
+            run.id,
+            run_agent.id,
+            owner_id,
+            settings=mcp_settings,
+            override_bindings=pub_mcp_conns,
+        )
         if artifacts:
             await save_run_attachments(db, run.id, artifacts, context_ids)
         if project is not None:

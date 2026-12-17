@@ -10,11 +10,14 @@ from pydantic_ai_harness import Skills
 import pytest
 
 from app.core.enums.common import UserRole
+from app.core.enums.governance import GranteeType, ResourceType
 from app.core.enums.run import RunState
 from app.core.settings import AppSettings, ArtifactStorageSettings, CodeSandboxSettings
+from app.models.governance import ResourceGrant
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun
 from app.models.skill import RunSkill
+from app.services.auth.hooks import get_asset_publication_adapter
 from app.services.skills.package import pack_package_zip, unpack_package_zip
 from app.services.skills.registry import MAX_IMPORT_FILES
 from app.services.skills.tool_source import SkillToolSource, _MountedSkillPackagesBackend
@@ -134,7 +137,7 @@ async def test_skill_import_versions_rollback_export_visibility_and_delete(tmp_p
             "/api/v2/skills",
             headers=h1,
             files=[("files", ("contract-check.zip", z1, "application/zip"))],
-            data={"category": "法务", "visibility": "private", "enabled": "true"},
+            data={"category": "法务", "enabled": "true"},
         )
         assert imp.status_code == 201, imp.text
         imp_body = imp.json()
@@ -182,23 +185,53 @@ async def test_skill_import_versions_rollback_export_visibility_and_delete(tmp_p
         arch = await client.get(f"/api/v2/skills/{sid}/versions/1/archive", headers=h1)
         assert arch.status_code == 200 and arch.headers["content-type"] == "application/zip"
 
-        # If-Match 乐观锁更新可见性为 public 并 O(1) 回滚到 v1
+        # visibility 写字段已废弃，传入应返回 422
+        bad_vis = await client.post(
+            f"/api/v2/skills/{sid}/update",
+            headers={**h1, "If-Match": pub2.headers["etag"]},
+            json={"visibility": "public"},
+        )
+        assert bad_vis.status_code == 422
+
+        # If-Match 乐观锁 O(1) 回滚到 v1
         upd = await client.post(
             f"/api/v2/skills/{sid}/update",
             headers={**h1, "If-Match": pub2.headers["etag"]},
-            json={"visibility": "public", "current_version": 1},
+            json={"current_version": 1},
         )
         assert upd.status_code == 200
         assert upd.json()["current_version"] == 1
-        assert upd.json()["visibility"] == "public"
+        assert upd.json()["visibility"] == "private"
 
-        # 公开后其他用户可读（readonly=True）但不可修改
+        # 经统一发布适配器发布 v1 并授予全租户可用后，其他用户可读（readonly=True）但不可修改
+        async with env.sessions.begin() as db:
+            adapter = get_asset_publication_adapter(ResourceType.SKILL)
+            assert adapter is not None
+            ver, snap, sha = await adapter.capture_publish_snapshot(db, sid)
+            await adapter.commit_publication(db, sid, target_version=ver, snapshot=snap, snapshot_sha256=sha)
+            db.add(
+                ResourceGrant(
+                    tenant_id=1,
+                    resource_type=ResourceType.SKILL.value,
+                    resource_id=sid,
+                    grantee_type=GranteeType.TENANT.value,
+                    grantee_id="1",
+                    granted_by_user_id=1,
+                    policy_payload={"max_approved_version": 1},
+                )
+            )
+            await db.flush()
+
         other_view = await client.get(f"/api/v2/skills/{sid}", headers=h2)
         assert other_view.status_code == 200 and other_view.json()["readonly"] is True
+        assert other_view.json()["visibility"] == "public"
+        assert other_view.json()["published_version"] == 1
         assert (await client.post(f"/api/v2/skills/{sid}/delete", headers={**h2, "If-Match": upd.headers["etag"]})).status_code == 404
 
         # 所有者删除（If-Match）
-        deleted = await client.post(f"/api/v2/skills/{sid}/delete", headers={**h1, "If-Match": upd.headers["etag"]})
+        owner_refreshed = await client.get(f"/api/v2/skills/{sid}", headers=h1)
+        assert owner_refreshed.status_code == 200
+        deleted = await client.post(f"/api/v2/skills/{sid}/delete", headers={**h1, "If-Match": owner_refreshed.headers["etag"]})
         assert deleted.status_code == 204
         assert (await client.get(f"/api/v2/skills/{sid}", headers=h1)).status_code == 404
 
@@ -323,7 +356,7 @@ async def test_skill_batch_import_nested_and_partial_success(tmp_path: Path, mon
                 ("files", ("alpha.zip", z_alpha, "application/zip")),
                 ("files", ("beta.zip", z_beta, "application/zip")),
             ],
-            data={"category": "通用", "visibility": "private", "enabled": "true"},
+            data={"category": "通用", "enabled": "true"},
         )
         assert resp_ok.status_code == 201, resp_ok.text
         ok_body = resp_ok.json()

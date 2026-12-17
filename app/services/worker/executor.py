@@ -14,7 +14,7 @@ from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun
-from app.services.agents.service import can_execute_run_agent
+from app.services.agents.service import can_execute_run_agent, is_agent_published, project_agent_for_consumer
 from app.services.auth.grants import GrantPrincipalContext, has_resource_grant, resolve_principal_context
 from app.services.auth.tenants import get_tenant_caller_identity, get_tenant_max_model_concurrency
 from app.services.harness.engine import ModelResolver, execute_text_run
@@ -54,7 +54,12 @@ async def _pick_run_model_and_provider(
         if primary_model is not None
         else None
     )
-    agent = await db.get(AgentConfig, run.agent_id) if run.agent_id is not None else None
+    raw_agent = await db.get(AgentConfig, run.agent_id) if run.agent_id is not None else None
+    agent = (
+        project_agent_for_consumer(raw_agent, is_owner=False)
+        if (raw_agent is not None and raw_agent.owner_id != run.owner_id and is_agent_published(raw_agent))
+        else raw_agent
+    )
     fallback_ids = (
         [int(mid) for mid in (agent.fallback_model_ids or ()) if isinstance(mid, int) and mid > 0]
         if agent is not None

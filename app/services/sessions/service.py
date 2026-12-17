@@ -33,7 +33,9 @@ from app.services.agents.service import (
     can_invoke_agent,
     can_read_agent_history,
     ensure_user_default_agent,
+    is_agent_published,
     load_invokable_agent,
+    project_agent_for_consumer,
 )
 from app.services.artifacts.store import list_ready_deliverables_by_runs
 from app.services.auth.identity import audit
@@ -711,8 +713,14 @@ async def effective_session_model(
     return eligible[0][0].id if eligible else None
 
 
-async def requires_tools(db: AsyncSession, agent_id: int) -> bool:
-    return await agent_requires_tools(db, agent_id)
+async def requires_tools(
+    db: AsyncSession,
+    agent_id: int,
+    *,
+    agent: AgentConfig | None = None,
+    actor_id: int | None = None,
+) -> bool:
+    return await agent_requires_tools(db, agent_id, agent=agent, actor_id=actor_id)
 
 
 async def validate_session_model(
@@ -720,6 +728,7 @@ async def validate_session_model(
     agent: AgentConfig | None,
     model_id: int | None,
     *,
+    actor_id: int | None = None,
     run_settings: RunRuntimeSettings | None = None,
 ) -> ModelCatalog:
     """无排他锁校验模型与当前对话/Agent 配置的兼容性。"""
@@ -728,12 +737,19 @@ async def validate_session_model(
     model = await db.get(ModelCatalog, model_id)
     provider = await db.get(ProviderConnection, model.provider_id) if model is not None else None
     active_run = run_settings or RunRuntimeSettings()
+    effective_agent = agent
+    if effective_agent is not None and actor_id is not None and effective_agent.owner_id != actor_id and is_agent_published(effective_agent):
+        effective_agent = project_agent_for_consumer(effective_agent, is_owner=False)
     issue = check_model_eligibility(
         model,
         provider,
-        max_output_tokens=agent.max_output_tokens if agent is not None else active_run.agent_default_max_output_tokens,
-        thinking_mode=agent.thinking_mode if agent is not None else None,
-        requires_tools=(await requires_tools(db, agent.id)) if agent is not None else False,
+        max_output_tokens=effective_agent.max_output_tokens if effective_agent is not None else active_run.agent_default_max_output_tokens,
+        thinking_mode=effective_agent.thinking_mode if effective_agent is not None else None,
+        requires_tools=(
+            await requires_tools(db, effective_agent.id, agent=effective_agent, actor_id=actor_id)
+            if effective_agent is not None
+            else False
+        ),
     )
     if issue is not None:
         raise session_model_conflict(*issue)
@@ -768,12 +784,18 @@ async def serialize_session_out(
     data["topic_digest"] = dict(raw_digest) if isinstance(raw_digest, dict) else None
     data["approval_policy"] = session_policy_output(session, run_settings=run_settings)
     resolved_agent = agent
+    if resolved_agent is not None and resolved_agent.owner_id != session.owner_id and is_agent_published(resolved_agent):
+        resolved_agent = project_agent_for_consumer(resolved_agent, is_owner=False)
     if session.agent_id is not None:
         if agent_names is not None and session.agent_id in agent_names:
             data["agent_name"] = agent_names[session.agent_id]
         else:
             if resolved_agent is None:
-                resolved_agent = await db.get(AgentConfig, session.agent_id)
+                raw_agent = await db.get(AgentConfig, session.agent_id)
+                if raw_agent is not None and raw_agent.owner_id != session.owner_id and is_agent_published(raw_agent):
+                    resolved_agent = project_agent_for_consumer(raw_agent, is_owner=False)
+                else:
+                    resolved_agent = raw_agent
             data["agent_name"] = resolved_agent.name if resolved_agent is not None else None
     else:
         data["agent_name"] = None
@@ -788,7 +810,11 @@ async def serialize_session_out(
     result = SessionOut.model_validate(data)
     if result.model_id is None:
         if session.agent_id is not None and resolved_agent is None:
-            resolved_agent = await db.get(AgentConfig, session.agent_id)
+            raw_agent = await db.get(AgentConfig, session.agent_id)
+            if raw_agent is not None and raw_agent.owner_id != session.owner_id and is_agent_published(raw_agent):
+                resolved_agent = project_agent_for_consumer(raw_agent, is_owner=False)
+            else:
+                resolved_agent = raw_agent
         result.model_id = await effective_session_model(db, session, resolved_agent, run_settings=run_settings)
     return result
 
@@ -827,10 +853,10 @@ async def create_agent_session(
 
     target_model_id: int | None = body.model_id
     if target_model_id is not None:
-        await validate_session_model(db, target_agent, target_model_id, run_settings=run_settings)
+        await validate_session_model(db, target_agent, target_model_id, actor_id=owner_id, run_settings=run_settings)
     elif project is not None and project.default_model_id is not None:
         target_model_id = project.default_model_id
-        await validate_session_model(db, target_agent, target_model_id, run_settings=run_settings)
+        await validate_session_model(db, target_agent, target_model_id, actor_id=owner_id, run_settings=run_settings)
     elif target_agent.default_model_id is not None:
         target_model_id = target_agent.default_model_id
     else:
@@ -973,8 +999,12 @@ async def list_agent_sessions(
     needed_agent_ids = sorted({item.agent_id for item in items if item.agent_id is not None})
     agent_names: dict[int, str] = {}
     if needed_agent_ids:
-        rows = (await db.execute(select(AgentConfig.id, AgentConfig.name).where(AgentConfig.id.in_(needed_agent_ids)))).all()
-        agent_names = {row.id: row.name for row in rows}
+        agent_rows = list((await db.scalars(select(AgentConfig).where(AgentConfig.id.in_(needed_agent_ids)))).all())
+        for row in agent_rows:
+            if row.owner_id != owner_id and is_agent_published(row):
+                agent_names[row.id] = project_agent_for_consumer(row, is_owner=False).name
+            else:
+                agent_names[row.id] = row.name
     needed_project_ids = sorted({item.project_id for item in items if item.project_id is not None})
     project_names = await get_project_names_map(db, owner_id, needed_project_ids) if needed_project_ids else {}
     return SessionPageOut(
@@ -1009,6 +1039,8 @@ async def update_agent_session(
         agent = await db.get(AgentConfig, session.agent_id)
         if agent is None or not await can_read_agent_history(db, session.agent_id, owner_id):
             raise CustomException(status_code=404, error_code="NOT_FOUND", detail="智能体不存在")
+        if agent.owner_id != owner_id and is_agent_published(agent):
+            agent = project_agent_for_consumer(agent, is_owner=False)
     fields = body.model_fields_set
     changes = body.model_dump(exclude_unset=True)
     if any(key in fields and changes.get(key) is None for key in ("title", "archived", "model_id")):
@@ -1032,7 +1064,7 @@ async def update_agent_session(
         if session.archived or changes.get("archived") is True or (agent is not None and (agent.is_deleted != 0 or not agent.enabled)):
             raise session_model_conflict(SessionModelReason.ARCHIVED, "会话已归档或智能体不可用，不能切换模型")
         current_model_id = await effective_session_model(db, session, agent, run_settings=run_settings)
-        await validate_session_model(db, agent, body.model_id, run_settings=run_settings)
+        await validate_session_model(db, agent, body.model_id, actor_id=owner_id, run_settings=run_settings)
         if current_model_id != body.model_id:
             audit(db, "session.model_changed", actor_id=owner_id, target_id=session.agent_id, subject=session_id)
     if changes.get("archived") is True:
@@ -1150,9 +1182,11 @@ async def _validate_branch_target(
         agent = await db.get(AgentConfig, source.agent_id)
         if agent is None or agent.is_deleted != 0 or not agent.enabled or not await can_invoke_agent(db, source.agent_id, owner_id):
             raise branch_conflict("来源智能体已不可用")
+        if agent.owner_id != owner_id and is_agent_published(agent):
+            agent = project_agent_for_consumer(agent, is_owner=False)
         if run.agent_config_version != agent.version or run.model_id is None:
             raise branch_conflict("来源运行的智能体配置版本已失效")
-    await validate_session_model(db, agent, run.model_id, run_settings=run_settings)
+    await validate_session_model(db, agent, run.model_id, actor_id=owner_id, run_settings=run_settings)
     return agent
 
 

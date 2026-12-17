@@ -11,12 +11,15 @@ import pytest
 
 from app.core.custom_exception import CustomException
 from app.core.enums.common import UserRole
+from app.core.enums.governance import GranteeType, ResourceType
 from app.core.enums.run import RunCallFailure, RunState
 from app.core.settings import AppSettings
 from app.models.agent import AgentConfig
+from app.models.governance import ResourceGrant
 from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionTool, RunMcpTool
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun
+from app.services.auth.hooks import get_asset_publication_adapter
 from app.services.mcp.bindings import (
     compute_mcp_schema_hash,
     copy_run_mcp_tools,
@@ -99,14 +102,32 @@ async def test_mcp_connection_crud_sync_and_sharing(tmp_path: Path):
             synced = await client.post(f"/api/v2/mcp-connections/{cid}/sync", headers=h1, json={"dry_run": False})
             assert synced.status_code == 200 and synced.json()["added"] == 2 and synced.json()["total"] == 2
 
-        # 细粒度共享授权（初始 If-Match: "v0"）
-        shared = await client.post(
+        # 旧 /shares 路由已废弃下线（404）
+        legacy_share = await client.post(
             f"/api/v2/mcp-connections/{cid}/shares/2/set",
             headers={**h1, "If-Match": '"v0"'},
             json={"selection_mode": "selected", "allowed_tool_names": ["search_docs"], "allow_credentials": False},
         )
-        assert shared.status_code == 200, shared.text
-        share_etag = shared.headers["etag"]
+        assert legacy_share.status_code == 404
+
+        # 经统一发布适配器发布并授予用户 2 细粒度白名单工具授权
+        async with env.sessions.begin() as db:
+            adapter = get_asset_publication_adapter(ResourceType.MCP_CONNECTION)
+            assert adapter is not None
+            ver, snap, sha = await adapter.capture_publish_snapshot(db, cid)
+            await adapter.commit_publication(db, cid, target_version=ver, snapshot=snap, snapshot_sha256=sha)
+            grant = ResourceGrant(
+                tenant_id=1,
+                resource_type=ResourceType.MCP_CONNECTION.value,
+                resource_id=cid,
+                grantee_type=GranteeType.USER.value,
+                grantee_id="2",
+                granted_by_user_id=1,
+                policy_payload={"selection_mode": "selected", "allowed_tool_names": ["search_docs"]},
+            )
+            db.add(grant)
+            await db.flush()
+            grant_id = grant.id
 
         # 获共享用户通过 scope=shared 仅可见白名单工具，且不可见 URL 与密钥
         guest_list = await client.get("/api/v2/mcp-connections?scope=shared&include_tools=true", headers=h2)
@@ -116,17 +137,19 @@ async def test_mcp_connection_crud_sync_and_sharing(tmp_path: Path):
         assert guest_item["url"] is None
         assert [t["remote_name"] for t in guest_item["tools"]] == ["search_docs"]
 
-        # 撤销共享（If-Match）与删除连接（If-Match）
-        revoked = await client.post(
-            f"/api/v2/mcp-connections/{cid}/shares/2/delete",
-            headers={**h1, "If-Match": share_etag},
-        )
-        assert revoked.status_code == 204
+        # 撤销共享与删除连接（If-Match）
+        async with env.sessions.begin() as db:
+            grant_row = await db.get(ResourceGrant, grant_id)
+            assert grant_row is not None
+            grant_row.is_deleted = 1
+            await db.flush()
         assert (await client.get(f"/api/v2/mcp-connections/{cid}", headers=h2)).status_code == 404
 
+        owner_detail = await client.get(f"/api/v2/mcp-connections/{cid}", headers=h1)
+        assert owner_detail.status_code == 200
         deleted = await client.post(
             f"/api/v2/mcp-connections/{cid}/delete",
-            headers={**h1, "If-Match": upd2.headers["etag"]},
+            headers={**h1, "If-Match": owner_detail.headers["etag"]},
         )
         assert deleted.status_code == 204
 

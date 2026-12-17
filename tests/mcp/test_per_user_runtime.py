@@ -90,6 +90,19 @@ def _run_ctx() -> RunContext[None]:
     return RunContext(deps=None, model=TestModel(), usage=RunUsage())
 
 
+def _mark_published(conn: McpConnection) -> McpConnection:
+    conn.published_version = conn.version
+    conn.published_snapshot = {
+        "name": conn.name,
+        "config": dict(conn.config or {}),
+        "enabled": bool(conn.enabled),
+        "share_credentials": bool(conn.share_credentials),
+        "approval_mode": conn.approval_mode,
+    }
+    conn.published_encrypted_credentials = conn.encrypted_credentials
+    return conn
+
+
 @pytest.mark.anyio
 async def test_public_pairing_code_identity_propagation_runtime(tmp_path: Path) -> None:
     server = FastMCP("pairing-runtime", stateless_http=True, json_response=True)
@@ -102,25 +115,27 @@ async def test_public_pairing_code_identity_propagation_runtime(tmp_path: Path) 
     async with _serve_fastmcp_with_headers(server) as (url, captured):
         async with database(tmp_path / "pairing.db") as sessions:
             async with sessions.begin() as db:
-                conn = McpConnection(
-                    id=101,
-                    owner_id=1,
-                    name="CorpDesk",
-                    version=1,
-                    config={
-                        "transport": McpTransport.STREAMABLE_HTTP.value,
-                        "url": url,
-                        "auth_type": McpAuthType.BEARER.value,
-                        "headers": {},
-                        "user_binding_mode": McpUserBindingMode.PAIRING_CODE.value,
-                        "propagate_user_identity": True,
-                    },
-                    encrypted_credentials=encrypt_credentials(conn_secret, {}),
-                    enabled=True,
-                    approval_mode=ToolApprovalMode.AUTO_APPROVE.value,
-                    share_credentials=False,
-                    is_deleted=0,
-                    status=1,
+                conn = _mark_published(
+                    McpConnection(
+                        id=101,
+                        owner_id=1,
+                        name="CorpDesk",
+                        version=1,
+                        config={
+                            "transport": McpTransport.STREAMABLE_HTTP.value,
+                            "url": url,
+                            "auth_type": McpAuthType.BEARER.value,
+                            "headers": {},
+                            "user_binding_mode": McpUserBindingMode.PAIRING_CODE.value,
+                            "propagate_user_identity": True,
+                        },
+                        encrypted_credentials=encrypt_credentials(conn_secret, {}),
+                        enabled=True,
+                        approval_mode=ToolApprovalMode.AUTO_APPROVE.value,
+                        share_credentials=False,
+                        is_deleted=0,
+                        status=1,
+                    )
                 )
                 tool = McpConnectionTool(
                     id=201,
@@ -226,25 +241,27 @@ async def test_public_user_secret_runtime_binding_injection_and_redaction(tmp_pa
     async with _serve_fastmcp_with_headers(server) as (url, captured):
         async with database(tmp_path / "user_secret.db") as sessions:
             async with sessions.begin() as db:
-                conn = McpConnection(
-                    id=102,
-                    owner_id=1,
-                    name="GitLab",
-                    version=1,
-                    config={
-                        "transport": McpTransport.STREAMABLE_HTTP.value,
-                        "url": url,
-                        "auth_type": McpAuthType.BEARER.value,
-                        "headers": {},
-                        "user_binding_mode": McpUserBindingMode.USER_SECRET.value,
-                        "propagate_user_identity": False,
-                    },
-                    encrypted_credentials=None,
-                    enabled=True,
-                    approval_mode=ToolApprovalMode.AUTO_APPROVE.value,
-                    share_credentials=False,
-                    is_deleted=0,
-                    status=1,
+                conn = _mark_published(
+                    McpConnection(
+                        id=102,
+                        owner_id=1,
+                        name="GitLab",
+                        version=1,
+                        config={
+                            "transport": McpTransport.STREAMABLE_HTTP.value,
+                            "url": url,
+                            "auth_type": McpAuthType.BEARER.value,
+                            "headers": {},
+                            "user_binding_mode": McpUserBindingMode.USER_SECRET.value,
+                            "propagate_user_identity": False,
+                        },
+                        encrypted_credentials=None,
+                        enabled=True,
+                        approval_mode=ToolApprovalMode.AUTO_APPROVE.value,
+                        share_credentials=False,
+                        is_deleted=0,
+                        status=1,
+                    )
                 )
                 private_conn = McpConnection(
                     id=103,
@@ -387,43 +404,47 @@ async def test_public_user_secret_runtime_binding_injection_and_redaction(tmp_pa
 async def test_session_grants_and_space_privacy_for_public_per_user_connections(tmp_path: Path) -> None:
     async with database(tmp_path / "grants_privacy.db") as sessions:
         async with sessions.begin() as db:
-            per_user_conn = McpConnection(
-                id=104,
-                owner_id=1,
-                name="PerUserWrites",
-                version=2,
-                config={
-                    "transport": McpTransport.STREAMABLE_HTTP.value,
-                    "url": "https://mcp.example.invalid/mcp",
-                    "auth_type": McpAuthType.BEARER.value,
-                    "headers": {},
-                    "user_binding_mode": McpUserBindingMode.PAIRING_CODE.value,
-                    "propagate_user_identity": True,
-                },
-                encrypted_credentials=encrypt_credentials("conn-key-104", {}),
-                enabled=True,
-                approval_mode=ToolApprovalMode.CONTROLLED_WRITE.value,
-                share_credentials=True,
-                is_deleted=0,
-                status=1,
+            per_user_conn = _mark_published(
+                McpConnection(
+                    id=104,
+                    owner_id=1,
+                    name="PerUserWrites",
+                    version=2,
+                    config={
+                        "transport": McpTransport.STREAMABLE_HTTP.value,
+                        "url": "https://mcp.example.invalid/mcp",
+                        "auth_type": McpAuthType.BEARER.value,
+                        "headers": {},
+                        "user_binding_mode": McpUserBindingMode.PAIRING_CODE.value,
+                        "propagate_user_identity": True,
+                    },
+                    encrypted_credentials=encrypt_credentials("conn-key-104", {}),
+                    enabled=True,
+                    approval_mode=ToolApprovalMode.CONTROLLED_WRITE.value,
+                    share_credentials=True,
+                    is_deleted=0,
+                    status=1,
+                )
             )
-            static_shared_conn = McpConnection(
-                id=105,
-                owner_id=1,
-                name="PublicStaticDocs",
-                version=1,
-                config={
-                    "transport": McpTransport.STREAMABLE_HTTP.value,
-                    "url": "https://mcp.example.invalid/static",
-                    "auth_type": McpAuthType.BEARER.value,
-                    "headers": {},
-                },
-                encrypted_credentials=encrypt_credentials("static-key-105", {}),
-                enabled=True,
-                approval_mode=ToolApprovalMode.AUTO_APPROVE.value,
-                share_credentials=True,
-                is_deleted=0,
-                status=1,
+            static_shared_conn = _mark_published(
+                McpConnection(
+                    id=105,
+                    owner_id=1,
+                    name="PublicStaticDocs",
+                    version=1,
+                    config={
+                        "transport": McpTransport.STREAMABLE_HTTP.value,
+                        "url": "https://mcp.example.invalid/static",
+                        "auth_type": McpAuthType.BEARER.value,
+                        "headers": {},
+                    },
+                    encrypted_credentials=encrypt_credentials("static-key-105", {}),
+                    enabled=True,
+                    approval_mode=ToolApprovalMode.AUTO_APPROVE.value,
+                    share_credentials=True,
+                    is_deleted=0,
+                    status=1,
+                )
             )
             write_tool = McpConnectionTool(
                 id=204,

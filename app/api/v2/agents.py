@@ -7,8 +7,9 @@ from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_config
+from app.core.enums.governance import PermissionCode
 from app.core.http import require_if_match, set_etag
-from app.core.security import RequestActorContext, get_current_actor
+from app.core.security import RequestActorContext, get_current_actor, require_permission
 from app.db.session import get_db_session
 from app.schemas.agent import (
     AgentBindingsHealthOut,
@@ -22,7 +23,7 @@ from app.schemas.agent import (
 from app.services.agents.service import (
     create_agent_config,
     delete_agent_config,
-    get_owned_agent,
+    get_readable_agent,
     inspect_agent_bindings_health,
     list_owned_agents,
     serialize_agent,
@@ -38,7 +39,7 @@ router = APIRouter(prefix="/agents", tags=["agents"])
 async def create_agent_route(
     body: AgentCreateIn,
     response: Response,
-    actor: RequestActorContext = Depends(get_current_actor),
+    actor: RequestActorContext = Depends(require_permission(PermissionCode.AGENT_CREATE)),
     db: AsyncSession = Depends(get_db_session),
 ) -> AgentOut:
     raw = await create_agent_config(db, actor.user_id, body, actor=actor)
@@ -80,8 +81,8 @@ async def get_agent_route(
     actor: RequestActorContext = Depends(get_current_actor),
     db: AsyncSession = Depends(get_db_session),
 ) -> AgentOut:
-    agent = await get_owned_agent(db, agent_id, actor.user_id)
-    out = AgentOut.model_validate(await serialize_agent(db, agent))
+    agent = await get_readable_agent(db, agent_id, actor.user_id, actor=actor)
+    out = AgentOut.model_validate(await serialize_agent(db, agent, actor_id=actor.user_id, actor=actor))
     set_etag(response, out.version)
     return out
 
@@ -120,6 +121,7 @@ async def delete_agent_route(
         agent_id,
         actor.user_id,
         expected_version=expected_version,
+        actor=actor,
     )
     await drain_run_notifications(db, redis_enabled=get_config().REDIS_ENABLED)
     return Response(status_code=204)

@@ -1,13 +1,13 @@
 # -*- coding: utf-8 -*-
 """远端 MCP 连接、工具目录同步与细粒度共享授权接口契约（v2）。"""
 
-from typing import Annotated, Any
+from typing import Any
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from app.core.enums.common import Visibility
-from app.core.enums.mcp import McpAuthType, McpSelectionMode, McpTransport, McpUserBindingMode
+from app.core.enums.governance import AssetOwnerScope, AssetPublishStatus
+from app.core.enums.mcp import McpAuthType, McpTransport, McpUserBindingMode
 from app.core.enums.tool import ToolApprovalMode
 
 
@@ -56,10 +56,10 @@ class McpConnectionCreateIn(BaseModel):
         description="连接允许的最高工具权限档位：read_only / controlled_write / auto_approve",
         examples=["controlled_write"],
     )
-    visibility: Visibility = Field(
-        default=Visibility.PRIVATE,
-        description="连接可见范围：private 私有或按人共享，public 平台全员可用（仅管理员）",
-        examples=["private"],
+    scope: AssetOwnerScope = Field(
+        default=AssetOwnerScope.TENANT,
+        description="创建归属作用域：tenant 租户级，platform 平台级统发（仅平台管理员可用）",
+        examples=["tenant"],
     )
     propagate_user_identity: bool = Field(
         default=False,
@@ -127,11 +127,6 @@ class McpConnectionUpdateIn(BaseModel):
         description="连接允许的最高工具权限档位：read_only / controlled_write / auto_approve",
         examples=["controlled_write"],
     )
-    visibility: Visibility | None = Field(
-        default=None,
-        description="连接可见范围：private 私有或按人共享，public 平台全员可用（仅管理员）",
-        examples=["private"],
-    )
     propagate_user_identity: bool | None = Field(
         default=None,
         strict=True,
@@ -176,26 +171,6 @@ class McpConnectionSyncIn(BaseModel):
     dry_run: bool = Field(default=False, strict=True, description="是否仅探测远端工具清单而不写入目录", examples=[False])
 
 
-class McpConnectionShareIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    selection_mode: McpSelectionMode = Field(default=McpSelectionMode.ALL, description="共享给该用户的工具选择模式", examples=["all"])
-    allowed_tool_names: list[Annotated[str, Field(min_length=1, max_length=128)]] = Field(
-        default_factory=list,
-        max_length=128,
-        description="白名单模式下授权调用的工具名列表",
-        examples=[["search_docs"]],
-    )
-    allow_credentials: bool = Field(default=False, description="是否允许该共享用户使用连接凭据", examples=[False])
-
-    @model_validator(mode="after")
-    def normalize_selection(self):
-        self.allowed_tool_names = list(dict.fromkeys(self.allowed_tool_names))
-        if self.selection_mode == McpSelectionMode.ALL:
-            self.allowed_tool_names = []
-        return self
-
-
 class McpConnectionToolOut(BaseModel):
     id: int | None = Field(default=None, description="已同步工具记录 ID（dry_run 探测时为空）", examples=[1, None])
     connection_id: int | None = Field(default=None, description="所属连接 ID", examples=[1, None])
@@ -215,7 +190,22 @@ class McpConnectionOut(BaseModel):
     name: str = Field(description="连接名称", examples=["internal-docs"])
     version: int = Field(ge=1, description="并发乐观锁版本号", examples=[1])
     owner_id: int | None = Field(default=None, description="所有者用户 ID", examples=[1])
+    owner_scope: AssetOwnerScope = Field(
+        default=AssetOwnerScope.TENANT,
+        description="资产归属作用域：tenant 租户级，platform 平台级统发",
+        examples=["tenant"],
+    )
+    publish_status: AssetPublishStatus = Field(
+        default=AssetPublishStatus.DRAFT,
+        description="资产发布状态：draft 草稿，pending_approval 审批中，published 已发布，published_with_draft 已发布但有未发布改动",
+        examples=["draft"],
+    )
+    published_version: int | None = Field(default=None, ge=1, description="当前已发布对外生效的版本号", examples=[1, None])
+    has_unpublished_changes: bool = Field(default=False, description="是否存在尚未对外发布的草稿改动", examples=[False])
+    pending_ticket_id: str | None = Field(default=None, description="当前待审批的发布工单 ID", examples=[None])
     can_edit: bool = Field(default=True, description="当前用户是否可编辑", examples=[True])
+    can_publish: bool = Field(default=False, description="当前用户是否可发起发布或变更共享范围", examples=[True])
+    can_grant: bool = Field(default=False, description="当前用户是否拥有该 MCP 连接的管理员授权权限", examples=[False])
     transport: str | None = Field(default="streamable_http", description="传输协议", examples=["streamable_http"])
     url: str | None = Field(default=None, description="远端服务地址（仅所有者可见）", examples=["https://mcp.example.com/mcp"])
     auth_type: str | None = Field(default="none", description="鉴权方式", examples=["bearer"])
@@ -262,15 +252,6 @@ class McpSyncResultOut(BaseModel):
     updated: int = Field(default=0, ge=0, description="更新工具数", examples=[1])
     disabled: int = Field(default=0, ge=0, description="停用工具数", examples=[0])
     tools: list[McpConnectionToolOut] = Field(default_factory=list, description="工具目录列表", examples=[[]])
-
-
-class McpConnectionShareOut(BaseModel):
-    user_id: int = Field(description="获授权用户 ID", examples=[2])
-    username: str = Field(description="获授权用户名", examples=["bob"])
-    version: int = Field(ge=1, description="共享配置乐观锁版本号", examples=[1])
-    selection_mode: McpSelectionMode = Field(description="授权工具选择模式", examples=["all"])
-    allowed_tool_names: list[str] = Field(default_factory=list, description="白名单工具列表", examples=[[]])
-    allow_credentials: bool = Field(description="是否允许使用连接凭据", examples=[False])
 
 
 class McpUserBindingStatusOut(BaseModel):

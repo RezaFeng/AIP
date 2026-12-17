@@ -388,6 +388,7 @@ class RunToolSnapshotter(Protocol):
         access_tier: str | None = None,
         graceful_degrade: bool = False,
         public_shared_only: bool = False,
+        override_bindings: Sequence[Mapping[str, Any]] | None = None,
     ) -> Awaitable[Any]: ...
 
 _BUILTIN_TOOL_SOURCES: dict[str, ToolSource] = {}
@@ -436,6 +437,7 @@ async def snapshot_run_tools(
     access_tier: str | None = None,
     graceful_degrade: bool = False,
     public_shared_only: bool = False,
+    override_bindings: Sequence[Mapping[str, Any]] | None = None,
 ) -> None:
     for snapshotter in tuple(_RUN_TOOL_SNAPSHOTTERS.values()):
         await snapshotter(
@@ -447,6 +449,7 @@ async def snapshot_run_tools(
             access_tier=access_tier,
             graceful_degrade=graceful_degrade,
             public_shared_only=public_shared_only,
+            override_bindings=override_bindings,
         )
 
 

@@ -359,23 +359,32 @@ async def test_session_grant_token_respects_grant_access_tier_monotonic_narrowin
         seed_default_agent=True,
     ) as env:
         async with env.sessions.begin() as db:
+            conn_config = {
+                "transport": McpTransport.STREAMABLE_HTTP.value,
+                "url": "https://mcp.example.invalid/701",
+                "auth_type": "none",
+                "headers": {},
+                "user_binding_mode": McpUserBindingMode.UPSTREAM_4A_TOKEN.value,
+                "propagate_user_identity": True,
+            }
             conn = McpConnection(
                 id=701,
                 tenant_id=1,
                 owner_id=1,
                 name="PerUserAutoConn",
                 version=1,
-                config={
-                    "transport": McpTransport.STREAMABLE_HTTP.value,
-                    "url": "https://mcp.example.invalid/701",
-                    "auth_type": "none",
-                    "headers": {},
-                    "user_binding_mode": McpUserBindingMode.UPSTREAM_4A_TOKEN.value,
-                    "propagate_user_identity": True,
-                },
+                config=conn_config,
                 enabled=True,
                 share_credentials=False,
                 approval_mode=ToolApprovalMode.AUTO_APPROVE.value,
+                published_version=1,
+                published_snapshot={
+                    "name": "PerUserAutoConn",
+                    "config": conn_config,
+                    "enabled": True,
+                    "share_credentials": False,
+                    "approval_mode": ToolApprovalMode.AUTO_APPROVE.value,
+                },
                 is_deleted=0,
                 status=1,
             )

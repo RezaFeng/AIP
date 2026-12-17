@@ -37,6 +37,8 @@ from app.schemas.blackboard import (
 from app.schemas.task_list import summarize_task_list_progress
 from app.services.agents.service import (
     ensure_user_default_agent,
+    extract_published_agent_mcp_connections,
+    extract_published_agent_skill_ids,
     format_specialist_roster_line,
     load_invokable_agent,
     normalize_delegation_card,
@@ -569,13 +571,24 @@ def _make_dispatch_workspace_task_tool(context: ToolContext) -> Tool[Any]:
                 except (RunConflictError, ValueError) as exc:
                     raise ModelRetry(f"派发项目后台任务失败：{exc}") from None
 
-                await snapshot_run_skills(db, spawned.id, target_agent.id, owner_id, agent_owner_id=target_agent.owner_id)
+                is_shared_target = target_agent.owner_id != owner_id
+                pub_skill_ids = extract_published_agent_skill_ids(target_agent) if is_shared_target else None
+                pub_mcp_conns = extract_published_agent_mcp_connections(target_agent) if is_shared_target else None
+                await snapshot_run_skills(
+                    db,
+                    spawned.id,
+                    target_agent.id,
+                    owner_id,
+                    agent_owner_id=target_agent.owner_id,
+                    override_skill_ids=pub_skill_ids,
+                )
                 await snapshot_run_tools(
                     db,
                     spawned.id,
                     target_agent.id,
                     owner_id,
                     settings=ctx.settings.mcp if ctx.settings is not None else None,
+                    override_bindings=pub_mcp_conns,
                 )
                 await touch_project_activity(db, project.id, owner_id)
                 queue_run_notification(db, spawned.id)
@@ -1302,13 +1315,24 @@ def _make_handoff_to_agent_tool(context: ToolContext) -> Tool[Any]:
                 except (RunConflictError, ValueError) as exc:
                     raise ModelRetry(f"创建受控转交接棒运行失败：{exc}") from None
 
-                await snapshot_run_skills(db, spawned.id, target_agent.id, owner_id, agent_owner_id=target_agent.owner_id)
+                is_shared_target = target_agent.owner_id != owner_id
+                pub_skill_ids = extract_published_agent_skill_ids(target_agent) if is_shared_target else None
+                pub_mcp_conns = extract_published_agent_mcp_connections(target_agent) if is_shared_target else None
+                await snapshot_run_skills(
+                    db,
+                    spawned.id,
+                    target_agent.id,
+                    owner_id,
+                    agent_owner_id=target_agent.owner_id,
+                    override_skill_ids=pub_skill_ids,
+                )
                 await snapshot_run_tools(
                     db,
                     spawned.id,
                     target_agent.id,
                     owner_id,
                     settings=ctx.settings.mcp if ctx.settings is not None else None,
+                    override_bindings=pub_mcp_conns,
                 )
                 if loaded_arts:
                     filtered_ctx_ids = filter_vision_context_ids(
