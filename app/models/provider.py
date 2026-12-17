@@ -104,7 +104,6 @@ class ModelCatalog(CustomBaseModel):
         index=True,
         comment="模型模态类别：chat、embedding、rerank",
     )
-    verified_capabilities: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list, comment="实际探测通过的模型能力")
     capability_overrides: Mapped[dict] = mapped_column(
         JSON,
         nullable=False,
@@ -138,6 +137,8 @@ class ModelCatalog(CustomBaseModel):
     )
     creator_id: Mapped[int] = mapped_column(Integer, nullable=False, comment="创建人 ID")
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", comment="并发乐观锁版本号")
+    published_version: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="当前已发布对外生效的配置版本号")
+    published_snapshot: Mapped[dict | None] = mapped_column(JSON, nullable=True, comment="已发布对外生效的配置快照")
 
 
 class ModelDefaultSlotBinding(CustomBaseModel):

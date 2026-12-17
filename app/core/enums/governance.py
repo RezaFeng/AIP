@@ -116,6 +116,7 @@ class ApprovalTicketKind(StrEnum):
     MCP_PUBLISH = "mcp_publish"
     MCP_ACCESS_REQUEST = "mcp_access_request"
     AGENT_PUBLISH = "agent_publish"
+    MODEL_PUBLISH = "model_publish"
 
 
 class ApprovalTicketState(StrEnum):
@@ -125,3 +126,19 @@ class ApprovalTicketState(StrEnum):
     APPROVED = "approved"
     REJECTED = "rejected"
     CANCELLED = "cancelled"
+
+
+class AssetOwnerScope(StrEnum):
+    """治理资产归属作用域。"""
+
+    PLATFORM = "platform"
+    TENANT = "tenant"
+
+
+class AssetPublishStatus(StrEnum):
+    """治理资产发布状态。"""
+
+    DRAFT = "draft"
+    PENDING_APPROVAL = "pending_approval"
+    PUBLISHED = "published"
+    PUBLISHED_WITH_DRAFT = "published_with_draft"

@@ -20,16 +20,20 @@ from app.core.config import get_config
 from app.core.enums.common import UserRole
 from app.core.enums.governance import BuiltinRoleCode
 from app.core.password import hash_password
-from app.core.tenant import system_cross_tenant_scope, tenant_scope
+from app.core.tenant import TenantScopeMode, get_tenant_scope, system_cross_tenant_scope, tenant_scope
 from app.db.session import get_db_session
 from app import models as _app_models  # noqa: F401
 from app.main import app as fastapi_app
 from app.models.auth import Admin
 from app.models.base import Base
+from app.models.governance import ResourceGrant
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.services.agents.service import ensure_system_default_agent
 from app.services.auth.rbac import ensure_builtin_roles
 from app.services.auth.tenants import enroll_tenant_member, ensure_default_tenant
+
+
+_AUTO_TENANT_ID: object = object()
 
 
 def seed_model(
@@ -40,17 +44,31 @@ def seed_model(
     provider_name: str = "test-provider",
     external_id: str = "test-model",
     display_name: str = "测试模型",
-    verified_capabilities: Sequence[str] = ("text", "tools"),
+    verified_capabilities: Sequence[str] | None = None,
     capability_overrides: dict[str, bool] | None = None,
     context_window: int | None = 32768,
     creator_id: int = 1,
     add_provider: bool = True,
+    tenant_id: int | None = _AUTO_TENANT_ID,  # type: ignore[assignment]
+    published: bool = True,
+    grant_to_tenant: bool = True,
 ) -> ModelCatalog:
-    """在测试库中快速写入 ProviderConnection + ModelCatalog。"""
+    """在测试库中快速写入 ProviderConnection + ModelCatalog（可选同步写入租户级授权）。"""
+    if tenant_id is _AUTO_TENANT_ID:
+        scope = get_tenant_scope()
+        resolved_tenant_id: int | None = (
+            scope.tenant_id
+            if scope.mode == TenantScopeMode.TENANT and scope.tenant_id is not None
+            else 1
+        )
+    else:
+        resolved_tenant_id = tenant_id
+
     if add_provider:
         db.add(
             ProviderConnection(
                 id=provider_id,
+                tenant_id=resolved_tenant_id,
                 name=provider_name,
                 name_key=provider_name.lower(),
                 kind="openai_chat",
@@ -60,21 +78,51 @@ def seed_model(
                 is_deleted=0,
             )
         )
-    vcaps = list(verified_capabilities)
+
+    overrides: dict[str, bool] = {}
+    if verified_capabilities is not None:
+        vcaps = {str(cap) for cap in verified_capabilities if cap}
+        for cap in vcaps:
+            overrides[cap] = True
+        for cap_name in ("text", "tools", "vision", "reasoning"):
+            if cap_name not in vcaps:
+                overrides[cap_name] = False
+    if capability_overrides:
+        overrides.update(capability_overrides)
+
     model = ModelCatalog(
         id=model_id,
+        tenant_id=resolved_tenant_id,
         provider_id=provider_id,
         external_id=external_id,
         display_name=display_name,
-        verified_capabilities=vcaps,
-        capability_overrides=dict(capability_overrides or {}),
-        probe_status="verified" if vcaps else "idle",
+        capability_overrides=overrides,
+        probe_status="verified" if (verified_capabilities is None or len(verified_capabilities) > 0) else "idle",
         context_window=context_window,
         creator_id=creator_id,
+        published_version=1 if published else None,
         status=1,
         is_deleted=0,
     )
     db.add(model)
+
+    if grant_to_tenant and resolved_tenant_id is not None:
+        db.add(
+            ResourceGrant(
+                tenant_id=resolved_tenant_id,
+                resource_type="model",
+                resource_id=model_id,
+                grantee_type="tenant",
+                grantee_id=str(resolved_tenant_id),
+                access_level="use",
+                policy_payload={},
+                granted_by_user_id=creator_id,
+                version=1,
+                status=1,
+                is_deleted=0,
+            )
+        )
+
     return model
 
 _TEMPLATE_DB_PATH: Path | None = None

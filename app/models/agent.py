@@ -13,6 +13,7 @@ from app.models.base import CustomBaseModel
 
 class AgentConfig(CustomBaseModel):
     __table_name__ = "agent_config"
+    __tenant_scope__ = "dual"
     __table_args__ = (
         Index(
             "uq_yp_agent_config_system_default",
@@ -20,8 +21,8 @@ class AgentConfig(CustomBaseModel):
             "owner_id",
             "is_system_default",
             unique=True,
-            sqlite_where=text("is_system_default = 1 AND is_deleted = 0"),
-            postgresql_where=text("is_system_default IS TRUE AND is_deleted = 0"),
+            sqlite_where=text("tenant_id IS NOT NULL AND is_system_default = 1 AND is_deleted = 0"),
+            postgresql_where=text("tenant_id IS NOT NULL AND is_system_default IS TRUE AND is_deleted = 0"),
         ),
         Index(
             "uq_yp_agent_config_space_assistant",
@@ -35,7 +36,7 @@ class AgentConfig(CustomBaseModel):
         },
     )
 
-    tenant_id: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", index=True, comment="所属租户 ID")
+    tenant_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True, comment="所属租户 ID；空值表示平台级统发共享智能体")
     owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="智能体所属用户 ID")
     name: Mapped[str] = mapped_column(String(128), nullable=False, comment="智能体名称")
     description: Mapped[str | None] = mapped_column(String(1024), nullable=True, comment="智能体描述")
@@ -129,3 +130,5 @@ class AgentConfig(CustomBaseModel):
         comment="允许在系统指令中渲染的安全运行时模板变量名",
     )
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, comment="并发乐观锁配置版本号")
+    published_version: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="当前已发布对外生效的配置版本号")
+    published_snapshot: Mapped[dict | None] = mapped_column(JSON, nullable=True, comment="已发布对外生效的配置快照")

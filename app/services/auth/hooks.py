@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """认证与多租户治理向下插件钩子注册表（零上层业务域依赖）。"""
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 import inspect
 from typing import Any, Protocol
 
@@ -65,6 +66,65 @@ class ApprovalWebhookListener(Protocol):
     ) -> None: ...
 
 
+@dataclass(frozen=True, slots=True)
+class AssetPublicationMeta:
+    """治理资产发布态与可发布性只读元数据快照。"""
+
+    resource_type: str
+    resource_id: int
+    tenant_id: int | None
+    owner_id: int | None
+    name: str
+    current_version: int
+    published_version: int | None
+    has_unpublished_changes: bool
+    enabled: bool
+    has_scripts: bool = False
+    is_publishable: bool = True
+    non_publishable_reason: str | None = None
+
+
+class AssetPublicationAdapter(Protocol):
+    """业务资产域向下注册到治理层的发布快照与依赖校验适配器契约。"""
+
+    async def inspect_asset(
+        self,
+        db: AsyncSession,
+        resource_id: int,
+    ) -> AssetPublicationMeta | None: ...
+
+    async def capture_publish_snapshot(
+        self,
+        db: AsyncSession,
+        resource_id: int,
+    ) -> tuple[int, dict[str, Any], str]: ...
+
+    async def commit_publication(
+        self,
+        db: AsyncSession,
+        resource_id: int,
+        *,
+        target_version: int,
+        snapshot: dict[str, Any] | None,
+        snapshot_sha256: str | None,
+    ) -> int: ...
+
+    async def clear_publication(
+        self,
+        db: AsyncSession,
+        resource_id: int,
+    ) -> None: ...
+
+    async def inspect_publish_dependencies(
+        self,
+        db: AsyncSession,
+        resource_id: int,
+        *,
+        target_tenant_id: int | None,
+        grants: Sequence[dict[str, Any]],
+    ) -> list[dict[str, Any]]: ...
+
+
 MemberEventCallback = Callable[[AsyncSession, int, int], Awaitable[None]]
 
 _member_event_listeners: dict[str, Callable[..., Awaitable[None]]] = {}
@@ -74,6 +134,7 @@ _grant_target_validators: dict[str, GrantTargetValidator] = {}
 _grantee_validators: dict[str, GranteeValidator] = {}
 _grant_revoked_listeners: dict[str, GrantRevokedListener] = {}
 _approval_webhook_listeners: dict[str, ApprovalWebhookListener] = {}
+_asset_publication_adapters: dict[str, AssetPublicationAdapter] = {}
 
 
 def _accepts_event_arg(fn: Callable[..., Any]) -> bool:
@@ -164,6 +225,19 @@ def unregister_approval_webhook_listener(name: str) -> None:
     _approval_webhook_listeners.pop(name, None)
 
 
+def register_asset_publication_adapter(
+    resource_type: str,
+    adapter: AssetPublicationAdapter,
+) -> None:
+    """按资产类型注册发布生命周期适配器。"""
+    _asset_publication_adapters[str(resource_type)] = adapter
+
+
+def get_asset_publication_adapter(resource_type: str) -> AssetPublicationAdapter | None:
+    """按资产类型查询已注册的发布生命周期适配器。"""
+    return _asset_publication_adapters.get(str(resource_type))
+
+
 async def validate_grant_target(
     db: AsyncSession,
     tenant_id: int | None,
@@ -221,3 +295,4 @@ def clear_auth_hooks() -> None:
     _grantee_validators.clear()
     _grant_revoked_listeners.clear()
     _approval_webhook_listeners.clear()
+    _asset_publication_adapters.clear()

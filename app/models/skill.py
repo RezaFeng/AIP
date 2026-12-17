@@ -8,6 +8,7 @@ from app.models.base import CustomBaseModel
 
 class Skill(CustomBaseModel):
     __table_name__ = "skill"
+    __tenant_scope__ = "dual"
     __table_args__ = (
         Index(
             "uq_yp_skill_tenant_owner_name",
@@ -15,26 +16,36 @@ class Skill(CustomBaseModel):
             "owner_id",
             "name",
             unique=True,
-            sqlite_where=text("is_deleted = 0"),
-            postgresql_where=text("is_deleted = 0"),
+            sqlite_where=text("tenant_id IS NOT NULL AND is_deleted = 0"),
+            postgresql_where=text("tenant_id IS NOT NULL AND is_deleted = 0"),
+        ),
+        Index(
+            "uq_yp_skill_platform_owner_name",
+            "owner_id",
+            "name",
+            unique=True,
+            sqlite_where=text("tenant_id IS NULL AND is_deleted = 0"),
+            postgresql_where=text("tenant_id IS NULL AND is_deleted = 0"),
         ),
         {
             "comment": "用户 Skill 表",
         },
     )
 
-    tenant_id: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", index=True, comment="所属租户 ID")
+    tenant_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True, comment="所属租户 ID；空值表示平台级统发共享 Skill")
     owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="创建用户 ID")
     name: Mapped[str] = mapped_column(String(64), nullable=False, comment="Skill 唯一名称")
     description: Mapped[str] = mapped_column(String(1024), nullable=False, comment="Skill 简介")
     category: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="分组名称")
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, comment="是否启用")
     current_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, comment="当前生效版本号")
+    published_version: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="当前已发布核准的不可变 SkillVersion 版本号")
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", comment="并发乐观锁版本号")
 
 
 class SkillVersion(CustomBaseModel):
     __table_name__ = "skill_version"
+    __tenant_scope__ = "dual"
     __table_args__ = (
         UniqueConstraint("skill_id", "version", name="uq_yp_skill_version_number"),
         {
@@ -42,7 +53,7 @@ class SkillVersion(CustomBaseModel):
         },
     )
 
-    tenant_id: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", index=True, comment="所属租户 ID")
+    tenant_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True, comment="所属租户 ID；空值表示平台级统发共享 Skill 版本")
     skill_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="Skill ID")
     version: Mapped[int] = mapped_column(Integer, nullable=False, comment="不可变版本号")
     description: Mapped[str] = mapped_column(String(1024), nullable=False, default="", comment="该版本 SKILL.md 简介")
@@ -58,6 +69,7 @@ class SkillVersion(CustomBaseModel):
 
 class AgentSkill(CustomBaseModel):
     __table_name__ = "agent_skill"
+    __tenant_scope__ = "dual"
     __table_args__ = (
         UniqueConstraint("agent_id", "skill_id", name="uq_yp_agent_skill_pair"),
         {
@@ -65,10 +77,15 @@ class AgentSkill(CustomBaseModel):
         },
     )
 
-    tenant_id: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", index=True, comment="所属租户 ID")
+    tenant_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True, comment="所属租户 ID；空值表示平台级统发共享智能体 Skill 绑定")
     agent_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="智能体 ID")
     skill_id: Mapped[int] = mapped_column(Integer, nullable=False, comment="Skill ID")
-    skill_version: Mapped[int] = mapped_column(Integer, nullable=False, comment="固定 Skill 版本号")
+    skill_version: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+        default=None,
+        comment="显式锁定的 Skill 版本号；空值表示自动跟随当前主体可见的最高有效版本",
+    )
 
 
 class RunSkill(CustomBaseModel):
