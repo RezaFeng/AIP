@@ -8,12 +8,12 @@ from pathlib import Path
 import socket
 
 from mcp.server.fastmcp import FastMCP
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import async_sessionmaker
 import uvicorn
 
 from app.models.auth import Admin
-from app.models.base import Base
 from app.services.runs.lifecycle import claim_run, create_run
+from tests.support.v2 import create_test_sqlite_engine
 
 
 def free_port() -> int:
@@ -25,10 +25,8 @@ def free_port() -> int:
 @asynccontextmanager
 async def empty_db(path: Path):
     """创建不含预置用户的隔离 SQLite 业务库。"""
-    engine = create_async_engine(f"sqlite+aiosqlite:///{path}")
+    engine = create_test_sqlite_engine(path)
     try:
-        async with engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
         yield async_sessionmaker(engine, expire_on_commit=False)
     finally:
         await engine.dispose()
@@ -37,10 +35,8 @@ async def empty_db(path: Path):
 @asynccontextmanager
 async def database(path: Path):
     """创建含两名预置用户的隔离 SQLite 业务库。"""
-    engine = create_async_engine(f"sqlite+aiosqlite:///{path}")
+    engine = create_test_sqlite_engine(path)
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    async with engine.begin() as connection:
-        await connection.run_sync(Base.metadata.create_all)
     async with sessions.begin() as db:
         db.add_all([Admin(id=index, username=f"sessions-{index}", password="unused", status=1, is_deleted=0) for index in (1, 2)])
     try:

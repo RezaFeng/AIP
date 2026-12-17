@@ -1,8 +1,6 @@
 # -*- coding: utf-8 -*-
 """Wave 3 单元测试：可插拔 4A/OIDC SSO（Authlib+PKCE）、外部只读组织批量同步、MCP 4A 令牌透传防 SSRF 与自动化门控。"""
 
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 from datetime import timedelta
 from pathlib import Path
 import time
@@ -16,7 +14,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 import httpx
 import pytest
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.credentials import encrypt_credentials
 from app.core.custom_exception import CustomException
@@ -31,11 +29,9 @@ from app.core.enums.governance import (
 from app.core.enums.mcp import McpSelectionMode, McpUserBindingMode
 from app.core.security import build_actor_context
 from app.core.tenant import system_cross_tenant_scope, tenant_scope
-from app.db.session import get_db_session
-from app.main import app as fastapi_app
 from app.models.agent import AgentConfig
 from app.models.auth import Admin, ExternalIdentity
-from app.models.base import Base, shanghai_now
+from app.models.base import shanghai_now
 from app.models.mcp import AgentMcpConnection
 from app.models.tenant import OrgUnit, Tenant
 from app.schemas.auth import (
@@ -74,6 +70,7 @@ from app.services.automations.service import create_automation, update_automatio
 from app.services.mcp.client import is_host_in_allowlist
 from app.services.mcp.connections import create_owned_connection
 from app.services.mcp.tool_source import _load_live_call_auth
+from tests.support.v2 import create_test_sqlite_engine, v2_test_env
 
 
 def _generate_rsa_jwk(kid: str = "test-key-1") -> tuple[bytes, dict[str, Any]]:
@@ -95,34 +92,6 @@ def _sign_id_token(private_pem: bytes, *, kid: str, claims: dict[str, Any]) -> s
     codec = JsonWebToken(["RS256"])
     token_bytes = codec.encode({"alg": "RS256", "kid": kid}, claims, private_pem)
     return token_bytes.decode("utf-8")
-
-
-@asynccontextmanager
-async def _unit_db(tmp_path: Path, name: str = "sso-4a.db") -> AsyncIterator[async_sessionmaker[AsyncSession]]:
-    db_path = tmp_path / name
-    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    session_factory = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
-    try:
-        yield session_factory
-    finally:
-        await engine.dispose()
-
-
-@asynccontextmanager
-async def _unit_client(session_factory: async_sessionmaker[AsyncSession]) -> AsyncIterator[httpx.AsyncClient]:
-    async def _override_db() -> AsyncIterator[AsyncSession]:
-        async with session_factory() as session:
-            yield session
-
-    fastapi_app.dependency_overrides[get_db_session] = _override_db
-    try:
-        transport = httpx.ASGITransport(app=fastapi_app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-            yield client
-    finally:
-        fastapi_app.dependency_overrides.pop(get_db_session, None)
 
 
 def _mock_oidc_client(
@@ -174,8 +143,8 @@ def _mock_oidc_client(
 async def test_platform_4a_sso_multi_tenant_and_password_block(tmp_path: Path) -> None:
     """验证平台级 4A OIDC SSO（Authlib+PKCE）、多租户切换、纯 SSO 账号禁止密码登录及非平台管理员配置拦截。"""
     private_pem, jwks = _generate_rsa_jwk("plat-k1")
-    async with _unit_db(tmp_path, "platform-sso.db") as sf:
-        async with sf() as db:
+    async with v2_test_env(tmp_path, db_name="platform-sso.db", users=(), login_users=False) as env:
+        async with env.sessions() as db:
             admin = await bootstrap_first_admin(
                 db,
                 SetupAdminIn(username="platadmin", password="StrongPassword123!", mail="plat@corp.example.com", nickname="平台管理员"),
@@ -195,24 +164,23 @@ async def test_platform_4a_sso_multi_tenant_and_password_block(tmp_path: Path) -
             regular_tokens = await login_token_pair(db, identifier="normaluser", password="StrongPassword123!", client_ip="127.0.0.1")
 
         # 1. 非平台管理员调用 /api/v2/auth/sso/platform-idp 必须被 403 拒绝
-        async with _unit_client(sf) as client:
-            forbidden_resp = await client.post(
-                "/api/v2/auth/sso/platform-idp",
-                headers={"Authorization": f"Bearer {regular_tokens.access_token}"},
-                json={
-                    "enabled": True,
-                    "provider_key": "corp-4a",
-                    "issuer": "https://4a.corp.internal",
-                    "authorization_endpoint": "https://4a.corp.internal/oauth2/authorize",
-                    "token_endpoint": "https://4a.corp.internal/oauth2/token",
-                    "jwks_uri": "https://4a.corp.internal/.well-known/jwks.json",
-                    "client_id": "ypoint-app",
-                },
-            )
-            assert forbidden_resp.status_code == 403
+        forbidden_resp = await env.client.post(
+            "/api/v2/auth/sso/platform-idp",
+            headers={"Authorization": f"Bearer {regular_tokens.access_token}"},
+            json={
+                "enabled": True,
+                "provider_key": "corp-4a",
+                "issuer": "https://4a.corp.internal",
+                "authorization_endpoint": "https://4a.corp.internal/oauth2/authorize",
+                "token_endpoint": "https://4a.corp.internal/oauth2/token",
+                "jwks_uri": "https://4a.corp.internal/.well-known/jwks.json",
+                "client_id": "ypoint-app",
+            },
+        )
+        assert forbidden_resp.status_code == 403
 
         # 2. 平台管理员配置平台级 4A IdP 并完成 authorize + callback
-        async with sf() as db:
+        async with env.sessions() as db:
             await update_platform_idp_config(
                 db,
                 actor_id=admin.id,
@@ -290,24 +258,23 @@ async def test_platform_4a_sso_multi_tenant_and_password_block(tmp_path: Path) -
             assert token == "4a-token-alice-001"
 
         # 3. 平台级 4A 会话允许自由 switch-tenant 到 beta-corp
-        async with _unit_client(sf) as client:
-            sw = await client.post(
-                "/api/v2/auth/switch-tenant",
-                headers={"Authorization": f"Bearer {cb.access_token}"},
-                json={"tenant_id": t2.id},
-            )
-            assert sw.status_code == 200
-            assert sw.json()["tenant_id"] == t2.id
-            assert sw.json()["tenant_slug"] == "beta-corp"
-            assert regular.id != cb.user.id
+        sw = await env.client.post(
+            "/api/v2/auth/switch-tenant",
+            headers={"Authorization": f"Bearer {cb.access_token}"},
+            json={"tenant_id": t2.id},
+        )
+        assert sw.status_code == 200
+        assert sw.json()["tenant_id"] == t2.id
+        assert sw.json()["tenant_slug"] == "beta-corp"
+        assert regular.id != cb.user.id
 
 
 @pytest.mark.anyio
 async def test_tenant_private_idp_anti_takeover_and_locked_session(tmp_path: Path) -> None:
     """验证租户私有 IdP 的 P1-1 防跨租户账号接管（409 IDENTITY_CONFLICT）与 locked_tenant_id 禁止切租户。"""
     private_pem, jwks = _generate_rsa_jwk("tenant-k1")
-    async with _unit_db(tmp_path, "tenant-sso.db") as sf:
-        async with sf() as db:
+    async with v2_test_env(tmp_path, db_name="tenant-sso.db", users=(), login_users=False) as env:
+        async with env.sessions() as db:
             admin = await bootstrap_first_admin(
                 db,
                 SetupAdminIn(username="rootadm", password="StrongPassword123!", mail="root@corp.example.com"),
@@ -392,19 +359,20 @@ async def test_tenant_private_idp_anti_takeover_and_locked_session(tmp_path: Pat
                 await enroll_tenant_member(db, tenant_id=1, user_id=cb_ok.user.id, role_codes=(BuiltinRoleCode.MEMBER.value,))
                 await db.commit()
 
-        async with _unit_client(sf) as client:
-            blocked_sw = await client.post(
-                "/api/v2/auth/switch-tenant",
-                headers={"Authorization": f"Bearer {cb_ok.access_token}"},
-                json={"tenant_id": 1},
-            )
-            assert blocked_sw.status_code == 403
-            assert blocked_sw.json()["code"] == "TENANT_SWITCH_LOCKED"
+        blocked_sw = await env.client.post(
+            "/api/v2/auth/switch-tenant",
+            headers={"Authorization": f"Bearer {cb_ok.access_token}"},
+            json={"tenant_id": 1},
+        )
+        assert blocked_sw.status_code == 403
+        assert blocked_sw.json()["code"] == "TENANT_SWITCH_LOCKED"
 
 
 @pytest.mark.anyio
 async def test_external_readonly_org_sync_and_lifecycle_hooks(tmp_path: Path) -> None:
     """验证 EXTERNAL_READONLY 拦截手工修改，并通过 POST /org-sync 拓扑同步组织树、软删旧节点并触发停用/调岗钩子。"""
+    import app.services.auth.hooks as _auth_hooks
+
     deactivated_events: list[tuple[int, int]] = []
     org_changed_events: list[tuple[int, int]] = []
 
@@ -414,11 +382,14 @@ async def test_external_readonly_org_sync_and_lifecycle_hooks(tmp_path: Path) ->
     async def _on_org_changed(_db: AsyncSession, tid: int, uid: int) -> None:
         org_changed_events.append((tid, uid))
 
+    saved_events = dict(_auth_hooks._member_event_listeners)
+    saved_deact = dict(_auth_hooks._member_deactivated_callbacks)
+    saved_org = dict(_auth_hooks._member_org_changed_callbacks)
     clear_auth_hooks()
     register_member_lifecycle_listener("test_org_sync", on_deactivated=_on_deactivated, on_org_changed=_on_org_changed)
     try:
-        async with _unit_db(tmp_path, "org-sync.db") as sf:
-            async with sf() as db:
+        async with v2_test_env(tmp_path, db_name="org-sync.db", users=(), login_users=False) as env:
+            async with env.sessions() as db:
                 admin = await bootstrap_first_admin(
                     db,
                     SetupAdminIn(username="orgadmin", password="StrongPassword123!", mail="orgadmin@corp.example.com"),
@@ -455,118 +426,117 @@ async def test_external_readonly_org_sync_and_lifecycle_hooks(tmp_path: Path) ->
                 assert exc_ro.value.error_code == "ORG_EXTERNAL_READONLY"
 
             # 2. 通过 POST /api/v2/tenants/{t2.id}/org-sync 首次乱序推送组织树 + 成员
-            async with _unit_client(sf) as client:
-                sync1 = await client.post(
-                    f"/api/v2/tenants/{t2.id}/org-sync",
-                    headers={"Authorization": f"Bearer {admin_tokens.access_token}"},
-                    json=ExternalOrgSyncIn(
-                        org_units=[
-                            # 故意子节点在前、父节点在后，验证拓扑排序
-                            ExternalOrgSyncUnitIn(
-                                external_id="ext-team-1",
-                                parent_external_id="ext-dept-rd",
-                                code="rd-ai",
-                                name="AI 小组",
-                                unit_kind=OrgUnitKind.TEAM,
-                            ),
-                            ExternalOrgSyncUnitIn(
-                                external_id="ext-dept-rd",
-                                parent_external_id="ext-root",
-                                code="dept-rd",
-                                name="研发部",
-                                unit_kind=OrgUnitKind.DEPARTMENT,
-                            ),
-                            ExternalOrgSyncUnitIn(
-                                external_id="ext-dept-old",
-                                parent_external_id="ext-root",
-                                code="dept-old",
-                                name="旧部门",
-                                unit_kind=OrgUnitKind.DEPARTMENT,
-                            ),
-                            ExternalOrgSyncUnitIn(
-                                external_id="ext-root",
-                                parent_external_id=None,
-                                code="root",
-                                name="集团总部",
-                                unit_kind=OrgUnitKind.COMPANY,
-                            ),
-                        ],
-                        members=[
-                            ExternalOrgSyncMemberIn(
-                                user_id=u1.id,
-                                employee_no="E001",
-                                member_status=TenantMemberStatus.ACTIVE,
-                                primary_org_external_id="ext-dept-rd",
-                            ),
-                            ExternalOrgSyncMemberIn(
-                                user_id=u2.id,
-                                employee_no="E002",
-                                member_status=TenantMemberStatus.ACTIVE,
-                                primary_org_external_id="ext-dept-old",
-                            ),
-                        ],
-                    ).model_dump(),
-                )
-                assert sync1.status_code == 200, sync1.text
-                d1 = sync1.json()
-                assert d1["orgs_created"] == 3  # ext-root 接管现有根组织，新建 3 个子组织
-                assert d1["members_synced"] == 2
+            sync1 = await env.client.post(
+                f"/api/v2/tenants/{t2.id}/org-sync",
+                headers={"Authorization": f"Bearer {admin_tokens.access_token}"},
+                json=ExternalOrgSyncIn(
+                    org_units=[
+                        # 故意子节点在前、父节点在后，验证拓扑排序
+                        ExternalOrgSyncUnitIn(
+                            external_id="ext-team-1",
+                            parent_external_id="ext-dept-rd",
+                            code="rd-ai",
+                            name="AI 小组",
+                            unit_kind=OrgUnitKind.TEAM,
+                        ),
+                        ExternalOrgSyncUnitIn(
+                            external_id="ext-dept-rd",
+                            parent_external_id="ext-root",
+                            code="dept-rd",
+                            name="研发部",
+                            unit_kind=OrgUnitKind.DEPARTMENT,
+                        ),
+                        ExternalOrgSyncUnitIn(
+                            external_id="ext-dept-old",
+                            parent_external_id="ext-root",
+                            code="dept-old",
+                            name="旧部门",
+                            unit_kind=OrgUnitKind.DEPARTMENT,
+                        ),
+                        ExternalOrgSyncUnitIn(
+                            external_id="ext-root",
+                            parent_external_id=None,
+                            code="root",
+                            name="集团总部",
+                            unit_kind=OrgUnitKind.COMPANY,
+                        ),
+                    ],
+                    members=[
+                        ExternalOrgSyncMemberIn(
+                            user_id=u1.id,
+                            employee_no="E001",
+                            member_status=TenantMemberStatus.ACTIVE,
+                            primary_org_external_id="ext-dept-rd",
+                        ),
+                        ExternalOrgSyncMemberIn(
+                            user_id=u2.id,
+                            employee_no="E002",
+                            member_status=TenantMemberStatus.ACTIVE,
+                            primary_org_external_id="ext-dept-old",
+                        ),
+                    ],
+                ).model_dump(),
+            )
+            assert sync1.status_code == 200, sync1.text
+            d1 = sync1.json()
+            assert d1["orgs_created"] == 3  # ext-root 接管现有根组织，新建 3 个子组织
+            assert d1["members_synced"] == 2
 
-                # 3. 第二次同步：u1 调岗到 ext-team-1，u2 停用（离职），并移除 ext-dept-old
-                sync2 = await client.post(
-                    f"/api/v2/tenants/{t2.id}/org-sync",
-                    headers={"Authorization": f"Bearer {admin_tokens.access_token}"},
-                    json=ExternalOrgSyncIn(
-                        org_units=[
-                            ExternalOrgSyncUnitIn(
-                                external_id="ext-root",
-                                parent_external_id=None,
-                                code="root",
-                                name="集团总部",
-                                unit_kind=OrgUnitKind.COMPANY,
-                            ),
-                            ExternalOrgSyncUnitIn(
-                                external_id="ext-dept-rd",
-                                parent_external_id="ext-root",
-                                code="dept-rd",
-                                name="研发中心",
-                                unit_kind=OrgUnitKind.DEPARTMENT,
-                            ),
-                            ExternalOrgSyncUnitIn(
-                                external_id="ext-team-1",
-                                parent_external_id="ext-dept-rd",
-                                code="rd-ai",
-                                name="AI 平台组",
-                                unit_kind=OrgUnitKind.TEAM,
-                            ),
-                        ],
-                        members=[
-                            ExternalOrgSyncMemberIn(
-                                user_id=u1.id,
-                                employee_no="E001",
-                                member_status=TenantMemberStatus.ACTIVE,
-                                primary_org_external_id="ext-team-1",
-                            ),
-                            ExternalOrgSyncMemberIn(
-                                user_id=u2.id,
-                                employee_no="E002",
-                                member_status=TenantMemberStatus.SUSPENDED,
-                                primary_org_external_id="ext-dept-rd",
-                            ),
-                        ],
-                        prune_missing_orgs=True,
-                    ).model_dump(),
-                )
-                assert sync2.status_code == 200, sync2.text
-                d2 = sync2.json()
-                assert d2["orgs_deleted"] == 1
-                assert d2["members_deactivated"] == 1
-                assert d2["members_org_changed"] == 2
+            # 3. 第二次同步：u1 调岗到 ext-team-1，u2 停用（离职），并移除 ext-dept-old
+            sync2 = await env.client.post(
+                f"/api/v2/tenants/{t2.id}/org-sync",
+                headers={"Authorization": f"Bearer {admin_tokens.access_token}"},
+                json=ExternalOrgSyncIn(
+                    org_units=[
+                        ExternalOrgSyncUnitIn(
+                            external_id="ext-root",
+                            parent_external_id=None,
+                            code="root",
+                            name="集团总部",
+                            unit_kind=OrgUnitKind.COMPANY,
+                        ),
+                        ExternalOrgSyncUnitIn(
+                            external_id="ext-dept-rd",
+                            parent_external_id="ext-root",
+                            code="dept-rd",
+                            name="研发中心",
+                            unit_kind=OrgUnitKind.DEPARTMENT,
+                        ),
+                        ExternalOrgSyncUnitIn(
+                            external_id="ext-team-1",
+                            parent_external_id="ext-dept-rd",
+                            code="rd-ai",
+                            name="AI 平台组",
+                            unit_kind=OrgUnitKind.TEAM,
+                        ),
+                    ],
+                    members=[
+                        ExternalOrgSyncMemberIn(
+                            user_id=u1.id,
+                            employee_no="E001",
+                            member_status=TenantMemberStatus.ACTIVE,
+                            primary_org_external_id="ext-team-1",
+                        ),
+                        ExternalOrgSyncMemberIn(
+                            user_id=u2.id,
+                            employee_no="E002",
+                            member_status=TenantMemberStatus.SUSPENDED,
+                            primary_org_external_id="ext-dept-rd",
+                        ),
+                    ],
+                    prune_missing_orgs=True,
+                ).model_dump(),
+            )
+            assert sync2.status_code == 200, sync2.text
+            d2 = sync2.json()
+            assert d2["orgs_deleted"] == 1
+            assert d2["members_deactivated"] == 1
+            assert d2["members_org_changed"] == 2
 
             assert (t2.id, u2.id) in deactivated_events
             assert (t2.id, u1.id) in org_changed_events
 
-            async with sf() as db:
+            async with env.sessions() as db:
                 with tenant_scope(t2.id):
                     orgs = list((await db.scalars(select(OrgUnit).where(OrgUnit.tenant_id == t2.id, OrgUnit.is_deleted == 0))).all())
                     by_ext = {o.external_id: o for o in orgs}
@@ -577,6 +547,9 @@ async def test_external_readonly_org_sync_and_lifecycle_hooks(tmp_path: Path) ->
                     assert by_ext["ext-team-1"].path == f"/{by_ext['ext-root'].id}/{by_ext['ext-dept-rd'].id}/{by_ext['ext-team-1'].id}/"
     finally:
         clear_auth_hooks()
+        _auth_hooks._member_event_listeners.update(saved_events)
+        _auth_hooks._member_deactivated_callbacks.update(saved_deact)
+        _auth_hooks._member_org_changed_callbacks.update(saved_org)
 
 
 @pytest.mark.anyio
@@ -589,7 +562,9 @@ async def test_mcp_4a_passthrough_ssrf_runtime_isolation_and_automation_guard(tm
     assert is_host_in_allowlist("https://corp.internal/mcp", ["*.corp.internal"]) is False
     assert is_host_in_allowlist("https://evilcorp.internal/mcp", ["*.corp.internal"]) is False
 
-    async with _unit_db(tmp_path, "mcp-4a.db") as sf:
+    engine = create_test_sqlite_engine(tmp_path / "mcp-4a.db")
+    sf = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
+    try:
         async with sf() as db:
             admin = await bootstrap_first_admin(
                 db,
@@ -805,3 +780,5 @@ async def test_mcp_4a_passthrough_ssrf_runtime_isolation_and_automation_guard(tm
                 )
             assert exc_auto_update.value.status_code == 409
             assert exc_auto_update.value.error_code == "UPSTREAM_TOKEN_UNSUPPORTED_IN_AUTOMATION"
+    finally:
+        await engine.dispose()

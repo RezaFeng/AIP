@@ -229,11 +229,13 @@ async def test_multi_tenant_switch_header_mismatch_and_locked_session(tmp_path: 
     users = (
         TestUserSpec(id=1, username="padmin", role=UserRole.ADMIN),
         TestUserSpec(id=2, username="multi", role=UserRole.USER),
+        TestUserSpec(id=3, username="charlie", role=UserRole.USER),
     )
     async with v2_test_env(tmp_path, db_name="mt-switch.db", users=users) as env:
+        h_admin = env.auth("padmin")
         t2_resp = await env.client.post(
             "/api/v2/tenants",
-            headers=env.auth("padmin"),
+            headers=h_admin,
             json={"slug": "second-org", "name": "第二组织"},
         )
         assert t2_resp.status_code == 201
@@ -249,6 +251,13 @@ async def test_multi_tenant_switch_header_mismatch_and_locked_session(tmp_path: 
                 )
 
         h_t1 = env.auth("multi")
+        # 租户列表应准确标记当前活动租户与非活动租户
+        my_tenants = await env.client.get("/api/v2/auth/tenants", headers=h_t1)
+        assert my_tenants.status_code == 200
+        t_map = {item["tenant_id"]: item for item in my_tenants.json()}
+        assert t_map[1]["is_active"] is True
+        assert t_map[t2_id]["is_active"] is False
+
         # 多标签页 X-Tenant-Id 与活动租户不一致 -> 409 ACTIVE_TENANT_CHANGED
         tab_mismatch = await env.client.get(
             "/api/v2/auth/tenants",
@@ -278,6 +287,24 @@ async def test_multi_tenant_switch_header_mismatch_and_locked_session(tmp_path: 
         blocked_sw = await env.client.post("/api/v2/auth/switch-tenant", headers=h_t2, json={"tenant_id": 1})
         assert blocked_sw.status_code == 403
         assert blocked_sw.json()["code"] == "TENANT_SWITCH_LOCKED"
+
+        # 用户目录按租户隔离：租户 2 切入后不可见仅在租户 1 的 charlie，加入租户 2 后可见
+        sw_admin = await env.client.post("/api/v2/auth/switch-tenant", headers=h_admin, json={"tenant_id": t2_id})
+        assert sw_admin.status_code == 200
+        h_admin_t2 = {"Authorization": f"Bearer {sw_admin.json()['access_token']}"}
+        dir_t2 = await env.client.get("/api/v2/users/directory?q=charlie", headers=h_admin_t2)
+        assert dir_t2.status_code == 200
+        assert dir_t2.json() == []
+
+        add_m = await env.client.post(
+            "/api/v2/tenants/current/members",
+            headers=h_admin_t2,
+            json={"user_id": 3, "employee_no": "B-001"},
+        )
+        assert add_m.status_code == 201
+        dir_t2_after = await env.client.get("/api/v2/users/directory?q=charlie", headers=h_admin_t2)
+        assert dir_t2_after.status_code == 200
+        assert len(dir_t2_after.json()) == 1 and dir_t2_after.json()[0]["username"] == "charlie"
 
 
 @pytest.mark.anyio
@@ -405,6 +432,29 @@ async def test_org_unit_tree_crud_move_cycle_and_delete_prechecks(tmp_path: Path
             headers={**h, "If-Match": f'"{orgs[a1_id]["version"]}"'},
         )
         assert del_ok.status_code == 204
+
+        # 禁止手工传入 code / root_org_code（422 extra="forbid"）
+        reject_org_code = await env.client.post(
+            "/api/v2/tenants/current/orgs",
+            headers=h,
+            json={"parent_id": 1, "code": "manual-code", "name": "非法手工编码"},
+        )
+        assert reject_org_code.status_code == 422
+        reject_root_code = await env.client.post(
+            "/api/v2/tenants",
+            headers=h,
+            json={"slug": "bad-root-code", "name": "非法根编码租户", "root_org_code": "manual-root"},
+        )
+        assert reject_root_code.status_code == 422
+
+        # 非管理员缺少 org:manage 权限 -> 403 PERMISSION_DENIED
+        forbidden_org = await env.client.post(
+            "/api/v2/tenants/current/orgs",
+            headers=env.auth("staff"),
+            json={"parent_id": 1, "name": "越权部门"},
+        )
+        assert forbidden_org.status_code == 403
+        assert forbidden_org.json()["code"] == "PERMISSION_DENIED"
 
 
 @pytest.mark.anyio

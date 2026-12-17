@@ -10,7 +10,6 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import select
 
-from app.core.custom_exception import CustomException
 from app.core.enums.common import UserRole
 from app.core.enums.governance import (
     ApprovalTicketKind,
@@ -24,16 +23,13 @@ from app.core.enums.governance import (
 )
 from app.core.enums.run import RunState
 from app.core.enums.space import SpaceMemberRole
-from app.core.security import build_actor_context
 from app.core.tenant import system_cross_tenant_scope, tenant_scope
 from app.models.agent import AgentConfig
-from app.models.auth import Admin
 from app.models.governance import ResourceGrant, Role, RoleBinding
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun
 from app.models.skill import AgentSkill, RunSkill, Skill, SkillVersion
 from app.models.space import CollabSpace, CollabSpaceAgent, CollabSpaceMember
-from app.services.auth.approvals import approve_ticket, create_approval_ticket
 from app.services.auth.grants import (
     GrantPrincipalContext,
     authorized_resource_ids_subquery,
@@ -426,55 +422,132 @@ async def test_lca_approval_bubbling_hollow_org_escalation_and_sod(tmp_path: Pat
                 await db.flush()
                 skill_id = skill.id
 
-            async with env.sessions() as db:
-                req_actor = await build_actor_context(db, await db.get(Admin, 2), tenant_id=1, session_id="s-req")
-                da_actor = await build_actor_context(db, await db.get(Admin, 3), tenant_id=1, session_id="s-da")
-                root_actor = await build_actor_context(db, await db.get(Admin, 4), tenant_id=1, session_id="s-root")
+        h_req = env.auth("requester")
+        h_da = env.auth("dept_approver")
+        h_root = env.auth("root_approver")
 
-                # 从 team_a1 分享到兄弟部门 dept_b -> LCA 为 root(1)，空心 team_a1 上浮到 dept_a，审批链为 [dept_a, root]
-                ticket = await create_approval_ticket(
-                    db,
-                    actor=req_actor,
-                    ticket_kind=ApprovalTicketKind.SKILL_PUBLISH,
-                    resource_type=ResourceType.SKILL,
-                    resource_id=skill_id,
-                    resource_version=2,
-                    requested_grant_payload={
-                        "grantee_type": GranteeType.ORG_SUBTREE.value,
-                        "grantee_id": str(dept_b["id"]),
-                        "access_level": GrantAccessLevel.USE.value,
-                        "policy_payload": {},
-                    },
-                    reason="申请共享给 B 部",
-                    skip_target_validator=True,
-                )
-                assert ticket.state == ApprovalTicketState.PENDING.value
-                assert ticket.current_approver_org_id == dept_a["id"]
+        # 1) Governance v2 Grant HTTP CRUD + ETag/If-Match 校验
+        r_up = await env.client.post(
+            "/api/v2/governance/grants/upsert",
+            headers=h,
+            json={
+                "resource_type": "skill",
+                "resource_id": skill_id,
+                "grantee_type": "org_subtree",
+                "grantee_id": str(dept_a["id"]),
+                "access_level": "use",
+                "policy_payload": {"max_approved_version": 2},
+            },
+        )
+        assert r_up.status_code == 200, r_up.text
+        grant_data = r_up.json()
+        assert grant_data["resource_id"] == skill_id
+        assert r_up.headers.get("ETag") == '"v1"'
 
-                # SoD 防自审：requester 即使尝试调用 approve 也必须被 409/403 拦截
-                with pytest.raises(CustomException) as sod_exc:
-                    await approve_ticket(db, actor=req_actor, ticket_id=ticket.id, expected_version=ticket.version)
-                assert sod_exc.value.status_code in (403, 409)
+        r_list = await env.client.get(
+            "/api/v2/governance/grants",
+            headers=h,
+            params={"resource_type": "skill", "resource_id": skill_id},
+        )
+        assert r_list.status_code == 200
+        assert len(r_list.json()) == 1
 
-                # 第一步：dept_a 审批通过 -> 冒泡到 root(1)
-                step1 = await approve_ticket(db, actor=da_actor, ticket_id=ticket.id, expected_version=ticket.version, comment="A部同意")
-                assert step1.state == ApprovalTicketState.PENDING.value
-                assert step1.current_approver_org_id == 1
+        r_rev = await env.client.post(
+            f"/api/v2/governance/grants/{grant_data['id']}/revoke",
+            headers={**h, "If-Match": '"v1"'},
+        )
+        assert r_rev.status_code == 204
 
-                # 第二步：root 终审通过 -> 自动写入 ResourceGrant 并钉死 max_approved_version=2
-                step2 = await approve_ticket(db, actor=root_actor, ticket_id=ticket.id, expected_version=step1.version, comment="总部终审通过")
-                assert step2.state == ApprovalTicketState.APPROVED.value
+        # 2) 从空心 team_a1 通过 HTTP 申请分享给兄弟部门 dept_b -> LCA 为 root(1)，空心 team_a1 上浮到 dept_a，审批链为 [dept_a, root]
+        r_create = await env.client.post(
+            "/api/v2/governance/approval-tickets",
+            headers=h_req,
+            json={
+                "ticket_kind": ApprovalTicketKind.SKILL_PUBLISH.value,
+                "resource_type": ResourceType.SKILL.value,
+                "resource_id": skill_id,
+                "resource_version": 2,
+                "requested_grant_payload": {
+                    "grantee_type": GranteeType.ORG_SUBTREE.value,
+                    "grantee_id": str(dept_b["id"]),
+                    "access_level": GrantAccessLevel.USE.value,
+                    "policy_payload": {},
+                },
+                "reason": "申请共享给 B 部",
+            },
+        )
+        assert r_create.status_code == 201, r_create.text
+        ticket = r_create.json()
+        ticket_id = ticket["id"]
+        assert ticket["state"] == ApprovalTicketState.PENDING.value
+        assert ticket["current_approver_org_id"] == dept_a["id"]
+        assert r_create.headers.get("ETag") == '"v1"'
 
-                grant = await db.scalar(
-                    select(ResourceGrant).where(
-                        ResourceGrant.source_ticket_id == ticket.id,
-                        ResourceGrant.resource_type == ResourceType.SKILL.value,
-                        ResourceGrant.resource_id == skill_id,
-                        ResourceGrant.is_deleted == 0,
-                    )
-                )
-                assert grant is not None
-                assert grant.policy_payload.get("max_approved_version") == 2
+        # 列表过滤：申请人 scope=mine；审批人 scope=pending_my_review
+        r_mine = await env.client.get(
+            "/api/v2/governance/approval-tickets",
+            headers=h_req,
+            params={"scope": "mine"},
+        )
+        assert r_mine.status_code == 200
+        assert r_mine.json()["total"] == 1
+
+        r_da_pending = await env.client.get(
+            "/api/v2/governance/approval-tickets",
+            headers=h_da,
+            params={"scope": "pending_my_review"},
+        )
+        assert r_da_pending.status_code == 200
+        assert r_da_pending.json()["total"] == 1
+        assert r_da_pending.json()["items"][0]["id"] == ticket_id
+
+        # SoD 防自审：requester 尝试调用 approve 必须被 409/403 拦截
+        r_sod = await env.client.post(
+            f"/api/v2/governance/approval-tickets/{ticket_id}/approve",
+            headers={**h_req, "If-Match": '"v1"'},
+            json={"comment": "自审尝试"},
+        )
+        assert r_sod.status_code in (403, 409)
+
+        # 第一步：dept_a 审批通过 -> 冒泡到 root(1)
+        r_step1 = await env.client.post(
+            f"/api/v2/governance/approval-tickets/{ticket_id}/approve",
+            headers={**h_da, "If-Match": '"v1"'},
+            json={"comment": "A部同意"},
+        )
+        assert r_step1.status_code == 200, r_step1.text
+        assert r_step1.json()["state"] == ApprovalTicketState.PENDING.value
+        assert r_step1.json()["current_approver_org_id"] == 1
+        assert r_step1.headers.get("ETag") == '"v2"'
+
+        # 第二步：root 终审通过 -> 自动写入 ResourceGrant 并钉死 max_approved_version=2
+        r_step2 = await env.client.post(
+            f"/api/v2/governance/approval-tickets/{ticket_id}/approve",
+            headers={**h_root, "If-Match": '"v2"'},
+            json={"comment": "总部终审通过"},
+        )
+        assert r_step2.status_code == 200, r_step2.text
+        assert r_step2.json()["state"] == ApprovalTicketState.APPROVED.value
+
+        # 查询工单详情与自动落盘的授权
+        r_detail = await env.client.get(
+            f"/api/v2/governance/approval-tickets/{ticket_id}",
+            headers=h_req,
+        )
+        assert r_detail.status_code == 200
+        assert r_detail.json()["state"] == ApprovalTicketState.APPROVED.value
+
+        r_grants = await env.client.get(
+            "/api/v2/governance/grants",
+            headers=h,
+            params={"resource_type": "skill", "resource_id": skill_id},
+        )
+        assert r_grants.status_code == 200
+        items = r_grants.json()
+        assert len(items) == 1
+        assert items[0]["source_ticket_id"] == ticket_id
+        assert items[0]["policy_payload"]["max_approved_version"] == 2
+        assert items[0]["tenant_id"] == 1
 
 
 @pytest.mark.anyio

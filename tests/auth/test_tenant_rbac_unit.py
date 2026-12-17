@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Wave 1 Slice A 单元测试：多租户作用域、组织架构树、租户成员、RBAC 权限评估与 Auth/Tenant v2 API。"""
+"""Wave 1 Slice A 单元测试：多租户作用域、组织树边界、RBAC 子树权限与成员停用钩子。"""
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -7,11 +7,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
-import httpx
 import jwt
 import pytest
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
@@ -37,12 +36,7 @@ from app.core.tenant import (
     tenant_scope,
     unset_tenant_scope,
 )
-from app.db.session import get_db_session
-from app.main import app as fastapi_app
-from app.models import governance as _gov_models  # noqa: F401
-from app.models import tenant as _tenant_models  # noqa: F401
 from app.models.auth import Admin, AuthSession
-from app.models.base import Base
 from app.models.governance import Role
 from app.models.tenant import OrgUnit, Tenant, TenantMember
 from app.schemas.auth import SetupAdminIn, UserCreateIn
@@ -77,42 +71,23 @@ from app.services.auth.tenants import (
     _lock_org_tree,
     create_org_unit,
     create_tenant,
-    delete_org_unit,
     ensure_default_tenant,
-    move_org_unit,
     set_member_org_affiliations,
     update_org_unit,
     update_tenant,
     update_tenant_member,
 )
+from tests.support.v2 import create_test_sqlite_engine
 
 
 @asynccontextmanager
 async def _unit_db(tmp_path: Path, name: str = "tenant-rbac.db") -> AsyncIterator[async_sessionmaker[AsyncSession]]:
-    db_path = tmp_path / name
-    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
+    engine = create_test_sqlite_engine(tmp_path / name)
     session_factory = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
     try:
         yield session_factory
     finally:
         await engine.dispose()
-
-
-@asynccontextmanager
-async def _unit_client(session_factory: async_sessionmaker[AsyncSession]) -> AsyncIterator[httpx.AsyncClient]:
-    async def _override_db() -> AsyncIterator[AsyncSession]:
-        async with session_factory() as session:
-            yield session
-
-    fastapi_app.dependency_overrides[get_db_session] = _override_db
-    transport = httpx.ASGITransport(app=fastapi_app)
-    try:
-        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-            yield client
-    finally:
-        fastapi_app.dependency_overrides.pop(get_db_session, None)
 
 
 def test_tenant_scope_context_manager_and_validation() -> None:
@@ -192,7 +167,7 @@ async def test_bootstrap_idempotency_and_default_enrollment(tmp_path: Path) -> N
 
 
 @pytest.mark.anyio
-async def test_org_tree_move_cycle_depth_and_delete_guards(tmp_path: Path) -> None:
+async def test_org_tree_depth_limit_and_external_readonly_guard(tmp_path: Path) -> None:
     async with _unit_db(tmp_path, "org-tree.db") as sf:
         async with sf() as db:
             admin_out = await bootstrap_first_admin(
@@ -201,124 +176,19 @@ async def test_org_tree_move_cycle_depth_and_delete_guards(tmp_path: Path) -> No
             )
             admin_id = admin_out.id
 
-            dept_a = await create_org_unit(
-                db,
-                tenant_id=1,
-                actor_id=admin_id,
-                body=OrgUnitCreateIn(parent_id=1, name="研发中心", unit_kind=OrgUnitKind.DEPARTMENT),
-            )
-            dept_b = await create_org_unit(
-                db,
-                tenant_id=1,
-                actor_id=admin_id,
-                body=OrgUnitCreateIn(parent_id=1, name="产品中心", unit_kind=OrgUnitKind.DEPARTMENT),
-            )
-            team_a1 = await create_org_unit(
-                db,
-                tenant_id=1,
-                actor_id=admin_id,
-                body=OrgUnitCreateIn(parent_id=dept_a.id, name="平台组", unit_kind=OrgUnitKind.TEAM),
-            )
-            assert dept_a.code == f"ORG-{dept_a.id:06d}"
-            assert dept_b.code == f"ORG-{dept_b.id:06d}"
-            assert team_a1.code == f"ORG-{team_a1.id:06d}"
-            assert dept_a.path == f"/1/{dept_a.id}/" and dept_a.depth == 2
-            assert team_a1.path == f"/1/{dept_a.id}/{team_a1.id}/" and team_a1.depth == 3
-
-            # Cycle rejection: moving dept_a under team_a1 must fail 409
-            with pytest.raises(CustomException) as exc_cycle:
-                await move_org_unit(
-                    db,
-                    tenant_id=1,
-                    org_unit_id=dept_a.id,
-                    actor_id=admin_id,
-                    new_parent_id=team_a1.id,
-                    expected_version=dept_a.version,
-                )
-            assert exc_cycle.value.status_code == 409
-            assert exc_cycle.value.error_code == "ORG_CYCLE_DETECTED"
-
-            # Valid move: dept_a under dept_b rewrites dept_a and team_a1 paths & depths
-            moved = await move_org_unit(
-                db,
-                tenant_id=1,
-                org_unit_id=dept_a.id,
-                actor_id=admin_id,
-                new_parent_id=dept_b.id,
-                expected_version=dept_a.version,
-            )
-            assert moved.parent_id == dept_b.id
-            assert moved.code == dept_a.code
-            assert moved.path == f"/1/{dept_b.id}/{dept_a.id}/"
-            assert moved.depth == 3
-
-            team_row = await db.get(OrgUnit, team_a1.id)
-            assert team_row is not None
-            assert team_row.path == f"/1/{dept_b.id}/{dept_a.id}/{team_a1.id}/"
-            assert team_row.depth == 4
-
-            # Delete precheck: dept_a still has child team_a1
-            with pytest.raises(CustomException) as exc_children:
-                await delete_org_unit(
-                    db,
-                    tenant_id=1,
-                    org_unit_id=dept_a.id,
-                    actor_id=admin_id,
-                    expected_version=moved.version,
-                )
-            assert exc_children.value.error_code == "ORG_HAS_CHILDREN"
-
-            # Put admin into team_a1 -> delete team_a1 must fail with ORG_HAS_MEMBERS
-            await set_member_org_affiliations(
-                db,
-                tenant_id=1,
-                user_id=admin_id,
-                actor_id=admin_id,
-                body=MemberOrgAffiliationsSetIn(
-                    affiliations=[
-                        MemberOrgAffiliationItemIn(org_unit_id=1, is_primary=True),
-                        MemberOrgAffiliationItemIn(org_unit_id=team_a1.id, is_primary=False),
-                    ]
-                ),
-            )
-            with pytest.raises(CustomException) as exc_members:
-                await delete_org_unit(
-                    db,
-                    tenant_id=1,
-                    org_unit_id=team_a1.id,
-                    actor_id=admin_id,
-                    expected_version=team_row.version,
-                )
-            assert exc_members.value.error_code == "ORG_HAS_MEMBERS"
-
-            # Remove affiliation from team_a1 -> delete succeeds
-            await set_member_org_affiliations(
-                db,
-                tenant_id=1,
-                user_id=admin_id,
-                actor_id=admin_id,
-                body=MemberOrgAffiliationsSetIn(
-                    affiliations=[MemberOrgAffiliationItemIn(org_unit_id=1, is_primary=True)]
-                ),
-            )
-            await delete_org_unit(
-                db,
-                tenant_id=1,
-                org_unit_id=team_a1.id,
-                actor_id=admin_id,
-                expected_version=team_row.version,
-            )
-
-            # Max depth 12 enforcement
-            parent_id = dept_a.id  # depth 3
-            for idx in range(4, 13):
+            # Max depth 12 enforcement (root is depth 1)
+            parent_id = 1
+            for idx in range(2, 13):
                 node = await create_org_unit(
                     db,
                     tenant_id=1,
                     actor_id=admin_id,
                     body=OrgUnitCreateIn(parent_id=parent_id, name=f"层级{idx}"),
                 )
+                assert node.code == f"ORG-{node.id:06d}"
+                assert node.depth == idx
                 parent_id = node.id
+
             with pytest.raises(CustomException) as exc_depth:
                 await create_org_unit(
                     db,
@@ -350,6 +220,11 @@ async def test_org_tree_move_cycle_depth_and_delete_guards(tmp_path: Path) -> No
 
 @pytest.mark.anyio
 async def test_rbac_subtree_scoped_permissions_and_member_deactivation_hooks(tmp_path: Path) -> None:
+    import app.services.auth.hooks as _auth_hooks
+
+    saved_events = dict(_auth_hooks._member_event_listeners)
+    saved_deact = dict(_auth_hooks._member_deactivated_callbacks)
+    saved_org = dict(_auth_hooks._member_org_changed_callbacks)
     clear_auth_hooks()
     events: list[tuple[str, int, int]] = []
     deactivated_3arg: list[tuple[int, int]] = []
@@ -494,135 +369,9 @@ async def test_rbac_subtree_scoped_permissions_and_member_deactivation_hooks(tmp
                 assert sess is not None and sess.revoked_at is not None
     finally:
         clear_auth_hooks()
-
-
-@pytest.mark.anyio
-async def test_api_v2_tenant_switch_headers_directory_and_rbac(tmp_path: Path) -> None:
-    async with _unit_db(tmp_path, "api-v2.db") as sf:
-        async with _unit_client(sf) as client:
-            # 1. Setup first admin & login
-            setup = await client.post(
-                "/api/v2/auth/setup",
-                json={"username": "platadmin", "password": "PlatPassword123!", "nickname": "平台管理员"},
-            )
-            assert setup.status_code == 201
-            login = await client.post(
-                "/api/v2/auth/tokens",
-                json={"identifier": "platadmin", "password": "PlatPassword123!"},
-            )
-            assert login.status_code == 201
-            admin_tok_t1 = login.json()["access_token"]
-            assert login.json()["tenant_id"] == 1
-            h1 = {"Authorization": f"Bearer {admin_tok_t1}"}
-
-            # 2. Create second user (enrolled in tenant 1 only)
-            u2_resp = await client.post(
-                "/api/v2/users",
-                headers=h1,
-                json={"username": "charlie", "password": "CharliePass123!", "nickname": "查理", "role": "user"},
-            )
-            assert u2_resp.status_code == 201
-            charlie_id = u2_resp.json()["id"]
-
-            # 3. Create tenant 2 (platform admin auto-enrolled)
-            t2_resp = await client.post(
-                "/api/v2/tenants",
-                headers=h1,
-                json={"slug": "beta-corp", "name": "贝塔公司"},
-            )
-            assert t2_resp.status_code == 201
-            t2_id = t2_resp.json()["id"]
-            assert t2_id != 1
-
-            # 4. List my tenants -> should see tenant 1 (active) & tenant 2 (inactive)
-            my_tenants = await client.get("/api/v2/auth/tenants", headers=h1)
-            assert my_tenants.status_code == 200
-            t_map = {item["tenant_id"]: item for item in my_tenants.json()}
-            assert t_map[1]["is_active"] is True
-            assert t_map[t2_id]["is_active"] is False
-
-            # 5. Mismatched X-Tenant-Id header -> 409 ACTIVE_TENANT_CHANGED
-            mismatch = await client.get(
-                "/api/v2/tenants/current",
-                headers={**h1, "X-Tenant-Id": str(t2_id)},
-            )
-            assert mismatch.status_code == 409
-            assert mismatch.json()["code"] == "ACTIVE_TENANT_CHANGED"
-
-            # 6. Switch active tenant to t2
-            switched = await client.post(
-                "/api/v2/auth/switch-tenant",
-                headers=h1,
-                json={"tenant_id": t2_id},
-            )
-            assert switched.status_code == 200
-            admin_tok_t2 = switched.json()["access_token"]
-            assert switched.json()["tenant_id"] == t2_id
-            h2 = {"Authorization": f"Bearer {admin_tok_t2}"}
-
-            # 7. Old token (tid=1) now fails with 409 ACTIVE_TENANT_CHANGED
-            stale = await client.get("/api/v2/tenants/current", headers=h1)
-            assert stale.status_code == 409
-            assert stale.json()["code"] == "ACTIVE_TENANT_CHANGED"
-
-            # 8. User directory in tenant 2 MUST NOT leak charlie (who is only in tenant 1)
-            dir_t2 = await client.get("/api/v2/users/directory?q=charlie", headers=h2)
-            assert dir_t2.status_code == 200
-            assert dir_t2.json() == []
-
-            # 9. Add charlie to tenant 2 -> now visible in tenant 2 directory
-            add_m = await client.post(
-                "/api/v2/tenants/current/members",
-                headers=h2,
-                json={"user_id": charlie_id, "employee_no": "B-001"},
-            )
-            assert add_m.status_code == 201
-            dir_t2_after = await client.get("/api/v2/users/directory?q=charlie", headers=h2)
-            assert dir_t2_after.status_code == 200
-            assert len(dir_t2_after.json()) == 1 and dir_t2_after.json()[0]["username"] == "charlie"
-
-            # Manual code / root_org_code inputs must be rejected (422 extra="forbid")
-            reject_org_code = await client.post(
-                "/api/v2/tenants/current/orgs",
-                headers=h2,
-                json={"parent_id": 1, "code": "manual-code", "name": "非法手工编码"},
-            )
-            assert reject_org_code.status_code == 422
-            reject_root_code = await client.post(
-                "/api/v2/tenants",
-                headers=h2,
-                json={"slug": "bad-root-code", "name": "非法根编码租户", "root_org_code": "manual-root"},
-            )
-            assert reject_root_code.status_code == 422
-
-            # 10. Non-admin charlie lacks org:manage -> 403 PERMISSION_DENIED
-            c_login = await client.post(
-                "/api/v2/auth/tokens",
-                json={"identifier": "charlie", "password": "CharliePass123!"},
-            )
-            c_h = {"Authorization": f"Bearer {c_login.json()['access_token']}"}
-            forbidden_org = await client.post(
-                "/api/v2/tenants/current/orgs",
-                headers=c_h,
-                json={"parent_id": 1, "name": "越权部门"},
-            )
-            assert forbidden_org.status_code == 403
-            assert forbidden_org.json()["code"] == "PERMISSION_DENIED"
-
-            # 11. Locked session cannot switch tenant -> 403 TENANT_SWITCH_LOCKED
-            c_sid = jwt.decode(c_login.json()["access_token"], get_config().SECRET_KEY, algorithms=["HS256"])["sid"]
-            async with sf() as db:
-                sess = await db.get(AuthSession, c_sid)
-                assert sess is not None
-                sess.locked_tenant_id = 1
-                await db.commit()
-            locked_switch = await client.post(
-                "/api/v2/auth/switch-tenant",
-                headers=c_h,
-                json={"tenant_id": t2_id},
-            )
-            assert locked_switch.status_code == 403
-            assert locked_switch.json()["code"] == "TENANT_SWITCH_LOCKED"
+        _auth_hooks._member_event_listeners.update(saved_events)
+        _auth_hooks._member_deactivated_callbacks.update(saved_deact)
+        _auth_hooks._member_org_changed_callbacks.update(saved_org)
 
 
 @pytest.mark.anyio

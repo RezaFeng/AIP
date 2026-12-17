@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Wave 2 Slice A 单元测试：统一 ResourceGrant 引擎、LCA 组织冒泡审批状态机与 Governance v2 API。"""
+"""Wave 2 Slice A 单元测试：统一 ResourceGrant 引擎、策略门控与 LCA 组织冒泡审批状态机。"""
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -7,10 +7,9 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
-import httpx
 import pytest
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.custom_exception import CustomException
 from app.core.enums.common import Visibility
@@ -24,12 +23,8 @@ from app.core.enums.governance import (
 )
 from app.core.security import build_actor_context
 from app.core.tenant import system_cross_tenant_scope, tenant_scope
-from app.db.session import get_db_session
-from app.main import app as fastapi_app
-from app.models import governance as _gov_models  # noqa: F401
-from app.models import tenant as _tenant_models  # noqa: F401
 from app.models.auth import Admin, AuditEvent
-from app.models.base import Base, shanghai_now
+from app.models.base import shanghai_now
 from app.models.governance import ResourceGrant
 from app.schemas.auth import SetupAdminIn, UserCreateIn
 from app.schemas.tenant import (
@@ -70,7 +65,7 @@ from app.services.auth.hooks import (
     register_grant_target_validator,
     register_grantee_validator,
 )
-from app.services.auth.identity import bootstrap_first_admin, create_managed_user, login_token_pair
+from app.services.auth.identity import bootstrap_first_admin, create_managed_user
 from app.services.auth.rbac import ensure_builtin_roles
 from app.services.auth.tenants import (
     create_org_unit,
@@ -78,6 +73,7 @@ from app.services.auth.tenants import (
     set_member_org_affiliations,
     update_tenant,
 )
+from tests.support.v2 import create_test_sqlite_engine
 
 
 @asynccontextmanager
@@ -93,10 +89,7 @@ async def _unit_db(tmp_path: Path, name: str = "grants-approvals.db") -> AsyncIt
     saved_webhook = dict(_auth_hooks._approval_webhook_listeners)
     clear_auth_hooks()
 
-    db_path = tmp_path / name
-    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
+    engine = create_test_sqlite_engine(tmp_path / name)
     session_factory = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
     try:
         yield session_factory
@@ -110,21 +103,6 @@ async def _unit_db(tmp_path: Path, name: str = "grants-approvals.db") -> AsyncIt
         _auth_hooks._grant_revoked_listeners.update(saved_revoked)
         _auth_hooks._approval_webhook_listeners.update(saved_webhook)
         await engine.dispose()
-
-
-@asynccontextmanager
-async def _unit_client(session_factory: async_sessionmaker[AsyncSession]) -> AsyncIterator[httpx.AsyncClient]:
-    async def _override_db() -> AsyncIterator[AsyncSession]:
-        async with session_factory() as session:
-            yield session
-
-    fastapi_app.dependency_overrides[get_db_session] = _override_db
-    transport = httpx.ASGITransport(app=fastapi_app)
-    try:
-        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-            yield client
-    finally:
-        fastapi_app.dependency_overrides.pop(get_db_session, None)
 
 
 async def _seed_org_and_users(db: AsyncSession) -> dict[str, Any]:
@@ -904,140 +882,3 @@ async def test_approval_ticket_lca_bubbling_hollow_org_and_sod(tmp_path: Path) -
                     "approval_ticket.cancelled",
                 }
                 assert expected_actions.issubset(audit_actions)
-
-
-@pytest.mark.anyio
-async def test_governance_v2_api_end_to_end(tmp_path: Path) -> None:
-    async with _unit_db(tmp_path, "governance-api.db") as session_factory:
-        async with session_factory() as db:
-            env = await _seed_org_and_users(db)
-            tenant = env["tenant"]
-            team_a1 = env["team_a1"]
-            team_a2 = env["team_a2"]
-            dept_a = env["dept_a"]
-
-            with system_cross_tenant_scope("login_unit"):
-                admin_tok = (await login_token_pair(db, identifier="admin", password="AdminPassword123", client_ip="127.0.0.1")).access_token
-                alice_tok = (await login_token_pair(db, identifier="alice", password="AlicePassword123", client_ip="127.0.0.1")).access_token
-                bob_tok = (await login_token_pair(db, identifier="bob", password="BobPassword12345", client_ip="127.0.0.1")).access_token
-                carol_tok = (await login_token_pair(db, identifier="carol", password="CarolPassword123", client_ip="127.0.0.1")).access_token
-
-        admin_headers = {"Authorization": f"Bearer {admin_tok}"}
-        alice_headers = {"Authorization": f"Bearer {alice_tok}"}
-        bob_headers = {"Authorization": f"Bearer {bob_tok}"}
-        carol_headers = {"Authorization": f"Bearer {carol_tok}"}
-
-        async with _unit_client(session_factory) as client:
-            # 1. Admin upsert grant
-            r_up = await client.post(
-                "/api/v2/governance/grants/upsert",
-                headers=admin_headers,
-                json={
-                    "resource_type": "skill",
-                    "resource_id": 77,
-                    "grantee_type": "org_subtree",
-                    "grantee_id": str(dept_a.id),
-                    "access_level": "use",
-                    "policy_payload": {"max_approved_version": 2},
-                },
-            )
-            assert r_up.status_code == 200, r_up.text
-            grant_data = r_up.json()
-            assert grant_data["resource_id"] == 77
-            assert r_up.headers.get("ETag") == '"v1"'
-
-            # 2. List grants
-            r_list = await client.get(
-                "/api/v2/governance/grants",
-                headers=admin_headers,
-                params={"resource_type": "skill", "resource_id": 77},
-            )
-            assert r_list.status_code == 200
-            assert len(r_list.json()) == 1
-
-            # 3. Revoke grant
-            r_rev = await client.post(
-                f"/api/v2/governance/grants/{grant_data['id']}/revoke",
-                headers={**admin_headers, "If-Match": '"v1"'},
-            )
-            assert r_rev.status_code == 204
-
-            # 4. Alice creates approval ticket via HTTP API
-            r_create = await client.post(
-                "/api/v2/governance/approval-tickets",
-                headers=alice_headers,
-                json={
-                    "ticket_kind": "skill_publish",
-                    "resource_type": "skill",
-                    "resource_id": 88,
-                    "resource_version": 4,
-                    "requested_grant_payload": {
-                        "grantee_type": "org_unit",
-                        "grantee_id": str(team_a2.id),
-                        "access_level": "use",
-                    },
-                    "reason": "API 端到端测试发布",
-                },
-            )
-            assert r_create.status_code == 201, r_create.text
-            ticket = r_create.json()
-            ticket_id = ticket["id"]
-            assert ticket["current_approver_org_id"] == team_a1.id
-            assert r_create.headers.get("ETag") == '"v1"'
-
-            # 5. Alice queries scope=mine; Bob queries scope=pending_my_review
-            r_mine = await client.get(
-                "/api/v2/governance/approval-tickets",
-                headers=alice_headers,
-                params={"scope": "mine"},
-            )
-            assert r_mine.status_code == 200
-            assert r_mine.json()["total"] == 1
-
-            r_bob_pending = await client.get(
-                "/api/v2/governance/approval-tickets",
-                headers=bob_headers,
-                params={"scope": "pending_my_review"},
-            )
-            assert r_bob_pending.status_code == 200
-            assert r_bob_pending.json()["total"] == 1
-            assert r_bob_pending.json()["items"][0]["id"] == ticket_id
-
-            # 6. Bob approves step 0 -> Carol approves step 1 -> grant created
-            r_app1 = await client.post(
-                f"/api/v2/governance/approval-tickets/{ticket_id}/approve",
-                headers={**bob_headers, "If-Match": '"v1"'},
-                json={"comment": "Bob 同意"},
-            )
-            assert r_app1.status_code == 200, r_app1.text
-            assert r_app1.json()["state"] == "pending"
-            assert r_app1.headers.get("ETag") == '"v2"'
-
-            r_app2 = await client.post(
-                f"/api/v2/governance/approval-tickets/{ticket_id}/approve",
-                headers={**carol_headers, "If-Match": '"v2"'},
-                json={"comment": "Carol 终审同意"},
-            )
-            assert r_app2.status_code == 200, r_app2.text
-            assert r_app2.json()["state"] == "approved"
-
-            # 7. Get ticket detail
-            r_detail = await client.get(
-                f"/api/v2/governance/approval-tickets/{ticket_id}",
-                headers=alice_headers,
-            )
-            assert r_detail.status_code == 200
-            assert r_detail.json()["state"] == "approved"
-
-            # 8. Verify grant landed with max_approved_version=4 and source_ticket_id
-            r_grants_88 = await client.get(
-                "/api/v2/governance/grants",
-                headers=admin_headers,
-                params={"resource_type": "skill", "resource_id": 88},
-            )
-            assert r_grants_88.status_code == 200
-            items_88 = r_grants_88.json()
-            assert len(items_88) == 1
-            assert items_88[0]["source_ticket_id"] == ticket_id
-            assert items_88[0]["policy_payload"]["max_approved_version"] == 4
-            assert items_88[0]["tenant_id"] == tenant.id
