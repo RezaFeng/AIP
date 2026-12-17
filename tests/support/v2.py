@@ -2,8 +2,8 @@
 """共享 API v2 极速测试底座：会话级 SQLite 模板库拷贝、密码哈希缓存与统一 HTTP/DB 夹具。"""
 
 import atexit
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 import inspect
@@ -34,6 +34,31 @@ from app.services.auth.tenants import enroll_tenant_member, ensure_default_tenan
 
 
 _AUTO_TENANT_ID: object = object()
+
+
+@contextmanager
+def isolated_auth_hooks() -> Iterator[None]:
+    """快照全部 auth 钩子注册表，清空以隔离单测并在退出时完整还原。"""
+    import app.services.auth.hooks as _auth_hooks
+
+    registries = (
+        _auth_hooks._member_event_listeners,
+        _auth_hooks._member_deactivated_callbacks,
+        _auth_hooks._member_org_changed_callbacks,
+        _auth_hooks._grant_target_validators,
+        _auth_hooks._grantee_validators,
+        _auth_hooks._grant_revoked_listeners,
+        _auth_hooks._approval_webhook_listeners,
+        _auth_hooks._asset_publication_adapters,
+    )
+    snapshots = [dict(reg) for reg in registries]
+    _auth_hooks.clear_auth_hooks()
+    try:
+        yield
+    finally:
+        _auth_hooks.clear_auth_hooks()
+        for reg, snap in zip(registries, snapshots, strict=True):
+            reg.update(snap)
 
 
 def seed_model(

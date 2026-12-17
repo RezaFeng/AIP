@@ -169,7 +169,14 @@ async def test_native_planning_tool_source_uses_chinese_descriptions_without_eng
 
     source = _NativePlanningToolSource()
     run = AgentRun(id="run-plan-zh", owner_id=1, thread_id="t-plan-zh", model_id=1)
-    model = ModelCatalog(id=1, provider_id=1, display_name="Model", external_id="m", verified_capabilities=["tools"])
+    model = ModelCatalog(
+        id=1,
+        provider_id=1,
+        display_name="Model",
+        external_id="m",
+        capability_overrides={"tools": True},
+        published_version=1,
+    )
     ctx = ToolSourceContext(sessions=None, model=model, settings=AppSettings())  # type: ignore[arg-type]
     caps = await source.capabilities(None, run, context=ctx)  # type: ignore[arg-type]
     assert len(caps) == 1

@@ -86,10 +86,11 @@ async def environment(tmp_path: Path):
                     provider_id=1,
                     external_id="test",
                     display_name="测试模型",
-                    verified_capabilities=["text", "tools"],
+                    capability_overrides={"text": True, "tools": True},
                     probe_status="verified",
                     context_window=32768,
                     creator_id=1,
+                    published_version=1,
                     status=1,
                     is_deleted=0,
                 )

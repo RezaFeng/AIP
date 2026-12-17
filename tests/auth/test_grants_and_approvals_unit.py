@@ -60,7 +60,6 @@ from app.services.auth.grants import (
     upsert_resource_grant,
 )
 from app.services.auth.hooks import (
-    clear_auth_hooks,
     register_grant_revoked_listener,
     register_grant_target_validator,
     register_grantee_validator,
@@ -73,36 +72,18 @@ from app.services.auth.tenants import (
     set_member_org_affiliations,
     update_tenant,
 )
-from tests.support.v2 import create_test_sqlite_engine
+from tests.support.v2 import create_test_sqlite_engine, isolated_auth_hooks
 
 
 @asynccontextmanager
 async def _unit_db(tmp_path: Path, name: str = "grants-approvals.db") -> AsyncIterator[async_sessionmaker[AsyncSession]]:
-    import app.services.auth.hooks as _auth_hooks
-
-    saved_events = dict(_auth_hooks._member_event_listeners)
-    saved_deact = dict(_auth_hooks._member_deactivated_callbacks)
-    saved_org = dict(_auth_hooks._member_org_changed_callbacks)
-    saved_target = dict(_auth_hooks._grant_target_validators)
-    saved_grantee = dict(_auth_hooks._grantee_validators)
-    saved_revoked = dict(_auth_hooks._grant_revoked_listeners)
-    saved_webhook = dict(_auth_hooks._approval_webhook_listeners)
-    clear_auth_hooks()
-
-    engine = create_test_sqlite_engine(tmp_path / name)
-    session_factory = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
-    try:
-        yield session_factory
-    finally:
-        clear_auth_hooks()
-        _auth_hooks._member_event_listeners.update(saved_events)
-        _auth_hooks._member_deactivated_callbacks.update(saved_deact)
-        _auth_hooks._member_org_changed_callbacks.update(saved_org)
-        _auth_hooks._grant_target_validators.update(saved_target)
-        _auth_hooks._grantee_validators.update(saved_grantee)
-        _auth_hooks._grant_revoked_listeners.update(saved_revoked)
-        _auth_hooks._approval_webhook_listeners.update(saved_webhook)
-        await engine.dispose()
+    with isolated_auth_hooks():
+        engine = create_test_sqlite_engine(tmp_path / name)
+        session_factory = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
+        try:
+            yield session_factory
+        finally:
+            await engine.dispose()
 
 
 async def _seed_org_and_users(db: AsyncSession) -> dict[str, Any]:

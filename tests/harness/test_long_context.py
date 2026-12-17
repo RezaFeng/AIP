@@ -124,7 +124,8 @@ async def test_native_tiered_compaction_summarizes_and_preserves_visible_message
             db.add(
                 ModelCatalog(
                     id=1, provider_id=1, external_id="small-context", display_name="Small context",
-                    verified_capabilities=["text", "tools"], context_window=4096, creator_id=1, status=1, is_deleted=0,
+                    capability_overrides={"text": True, "tools": True}, context_window=4096,
+                    creator_id=1, published_version=1, status=1, is_deleted=0,
                 )
             )
             db.add(
@@ -226,7 +227,8 @@ async def test_clamp_oversized_messages_and_deduplicate_file_reads_in_loop(tmp_p
             db.add(
                 ModelCatalog(
                     id=1, provider_id=1, external_id="clamp-m", display_name="Clamp",
-                    verified_capabilities=["text", "tools"], context_window=65536, creator_id=1, status=1, is_deleted=0,
+                    capability_overrides={"text": True, "tools": True}, context_window=65536,
+                    creator_id=1, published_version=1, status=1, is_deleted=0,
                 )
             )
             run_clamp = await create_run(
@@ -273,7 +275,8 @@ async def test_clamp_oversized_messages_and_deduplicate_file_reads_in_loop(tmp_p
             db.add(
                 ModelCatalog(
                     id=2, provider_id=1, external_id="small-dedup", display_name="SmallDedup",
-                    verified_capabilities=["text", "tools"], context_window=4096, creator_id=1, status=1, is_deleted=0,
+                    capability_overrides={"text": True, "tools": True}, context_window=4096,
+                    creator_id=1, published_version=1, status=1, is_deleted=0,
                 )
             )
             run_dedup = await create_run(db, 1, model_id=2, input_text="读取两次同一文件")
@@ -341,7 +344,8 @@ async def test_live_ollama_long_session_summary(tmp_path: Path) -> None:
                     ),
                     ModelCatalog(
                         id=1, provider_id=1, external_id="gemma4", display_name="Gemma4",
-                        verified_capabilities=["text"], context_window=2048, creator_id=1, status=1, is_deleted=0,
+                        capability_overrides={"text": True}, context_window=2048,
+                        creator_id=1, published_version=1, status=1, is_deleted=0,
                     ),
                     AgentSession(id="e" * 36, owner_id=1, agent_id=1, thread_id="f" * 36, title="真实长会话", archived=False, version=1),
                 ],

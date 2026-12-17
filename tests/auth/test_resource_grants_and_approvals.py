@@ -248,7 +248,7 @@ async def test_skill_max_approved_version_lock_all_five_sites_and_confused_deput
     async with v2_test_env(tmp_path, db_name="w2-skill-vlock.db", users=users) as env:
         with tenant_scope(1):
             async with env.sessions.begin() as db:
-                skill = Skill(owner_id=1, name="audit-script-skill", description="脚本技能", current_version=2)
+                skill = Skill(owner_id=1, name="audit-script-skill", description="脚本技能", current_version=2, published_version=1)
                 db.add(skill)
                 await db.flush()
                 skill_id = skill.id
@@ -421,6 +421,17 @@ async def test_lca_approval_bubbling_hollow_org_escalation_and_sod(tmp_path: Pat
                 db.add(skill)
                 await db.flush()
                 skill_id = skill.id
+                db.add(
+                    SkillVersion(
+                        skill_id=skill_id,
+                        version=2,
+                        description="跨部门技能 v2",
+                        content_hash="2" * 64,
+                        manifest=[],
+                        has_scripts=False,
+                        package_artifact_id="art-cross-v2",
+                    )
+                )
 
         h_req = env.auth("requester")
         h_da = env.auth("dept_approver")
@@ -581,6 +592,7 @@ async def test_shared_platform_model_fallback_grant_gate_and_tenant_concurrency(
                     probe_status="verified",
                     context_window=32768,
                     creator_id=1,
+                    published_version=1,
                     status=1,
                     is_deleted=0,
                 )
@@ -594,6 +606,7 @@ async def test_shared_platform_model_fallback_grant_gate_and_tenant_concurrency(
                     probe_status="verified",
                     context_window=32768,
                     creator_id=1,
+                    published_version=1,
                     status=1,
                     is_deleted=0,
                 )

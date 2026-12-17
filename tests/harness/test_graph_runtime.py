@@ -503,9 +503,10 @@ async def test_mid_flight_run_steering_api_and_durable_ack(tmp_path: Path) -> No
                     provider_id=1,
                     external_id="m",
                     display_name="M",
-                    verified_capabilities=["text", "tools"],
+                    capability_overrides={"text": True, "tools": True},
                     probe_status="verified",
                     creator_id=1,
+                    published_version=1,
                     status=1,
                     is_deleted=0,
                 )

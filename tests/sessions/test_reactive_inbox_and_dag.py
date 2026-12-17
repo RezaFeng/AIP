@@ -394,9 +394,10 @@ async def test_delegation_no_hard_cap_artifact_passthrough_model_tier_and_escala
                 external_id="gpt-4o-mini",
                 display_name="GPT-4o Mini Fast",
                 model_kind=ModelKind.CHAT,
-                verified_capabilities=[ModelCapability.TEXT.value, ModelCapability.TOOLS.value],
+                capability_overrides={ModelCapability.TEXT.value: True, ModelCapability.TOOLS.value: True},
                 context_window=128_000,
                 creator_id=1,
+                published_version=1,
                 status=1,
                 is_deleted=0,
             )
@@ -405,9 +406,14 @@ async def test_delegation_no_hard_cap_artifact_passthrough_model_tier_and_escala
                 external_id="o3-reasoner-pro",
                 display_name="O3 Reasoner Pro",
                 model_kind=ModelKind.CHAT,
-                verified_capabilities=[ModelCapability.TEXT.value, ModelCapability.TOOLS.value, ModelCapability.REASONING.value],
+                capability_overrides={
+                    ModelCapability.TEXT.value: True,
+                    ModelCapability.TOOLS.value: True,
+                    ModelCapability.REASONING.value: True,
+                },
                 context_window=128_000,
                 creator_id=1,
+                published_version=1,
                 status=1,
                 is_deleted=0,
             )

@@ -51,10 +51,7 @@ from app.schemas.tenant import (
     TenantMemberUpdateIn,
     TenantUpdateIn,
 )
-from app.services.auth.hooks import (
-    clear_auth_hooks,
-    register_member_lifecycle_listener,
-)
+from app.services.auth.hooks import register_member_lifecycle_listener
 from app.services.auth.identity import (
     bootstrap_first_admin,
     create_managed_user,
@@ -77,7 +74,7 @@ from app.services.auth.tenants import (
     update_tenant,
     update_tenant_member,
 )
-from tests.support.v2 import create_test_sqlite_engine
+from tests.support.v2 import create_test_sqlite_engine, isolated_auth_hooks
 
 
 @asynccontextmanager
@@ -220,12 +217,6 @@ async def test_org_tree_depth_limit_and_external_readonly_guard(tmp_path: Path) 
 
 @pytest.mark.anyio
 async def test_rbac_subtree_scoped_permissions_and_member_deactivation_hooks(tmp_path: Path) -> None:
-    import app.services.auth.hooks as _auth_hooks
-
-    saved_events = dict(_auth_hooks._member_event_listeners)
-    saved_deact = dict(_auth_hooks._member_deactivated_callbacks)
-    saved_org = dict(_auth_hooks._member_org_changed_callbacks)
-    clear_auth_hooks()
     events: list[tuple[str, int, int]] = []
     deactivated_3arg: list[tuple[int, int]] = []
 
@@ -235,9 +226,9 @@ async def test_rbac_subtree_scoped_permissions_and_member_deactivation_hooks(tmp
     async def _on_deactivated_3arg(db: AsyncSession, tenant_id: int, user_id: int) -> None:
         deactivated_3arg.append((tenant_id, user_id))
 
-    register_member_lifecycle_listener("test_observer", _on_event)
-    register_member_lifecycle_listener("test_3arg", _on_deactivated_3arg)
-    try:
+    with isolated_auth_hooks():
+        register_member_lifecycle_listener("test_observer", _on_event)
+        register_member_lifecycle_listener("test_3arg", _on_deactivated_3arg)
         async with _unit_db(tmp_path, "rbac-hooks.db") as sf:
             async with sf() as db:
                 admin_out = await bootstrap_first_admin(
@@ -367,11 +358,6 @@ async def test_rbac_subtree_scoped_permissions_and_member_deactivation_hooks(tmp
 
                 sess = await db.get(AuthSession, sid)
                 assert sess is not None and sess.revoked_at is not None
-    finally:
-        clear_auth_hooks()
-        _auth_hooks._member_event_listeners.update(saved_events)
-        _auth_hooks._member_deactivated_callbacks.update(saved_deact)
-        _auth_hooks._member_org_changed_callbacks.update(saved_org)
 
 
 @pytest.mark.anyio

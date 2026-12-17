@@ -32,7 +32,7 @@ from app.core.tenant import system_cross_tenant_scope, tenant_scope
 from app.models.agent import AgentConfig
 from app.models.auth import Admin, ExternalIdentity
 from app.models.base import shanghai_now
-from app.models.mcp import AgentMcpConnection
+from app.models.mcp import AgentMcpConnection, McpConnection
 from app.models.tenant import OrgUnit, Tenant
 from app.schemas.auth import (
     SetupAdminIn,
@@ -51,7 +51,7 @@ from app.schemas.tenant import (
     TenantCreateIn,
     TenantUpdateIn,
 )
-from app.services.auth.hooks import clear_auth_hooks, register_member_lifecycle_listener
+from app.services.auth.hooks import register_member_lifecycle_listener
 from app.services.auth.identity import bootstrap_first_admin, create_managed_user, login_token_pair
 from app.services.auth.sso import (
     complete_sso_callback,
@@ -70,7 +70,7 @@ from app.services.automations.service import create_automation, update_automatio
 from app.services.mcp.client import is_host_in_allowlist
 from app.services.mcp.connections import create_owned_connection
 from app.services.mcp.tool_source import _load_live_call_auth
-from tests.support.v2 import create_test_sqlite_engine, v2_test_env
+from tests.support.v2 import create_test_sqlite_engine, isolated_auth_hooks, v2_test_env
 
 
 def _generate_rsa_jwk(kid: str = "test-key-1") -> tuple[bytes, dict[str, Any]]:
@@ -371,8 +371,6 @@ async def test_tenant_private_idp_anti_takeover_and_locked_session(tmp_path: Pat
 @pytest.mark.anyio
 async def test_external_readonly_org_sync_and_lifecycle_hooks(tmp_path: Path) -> None:
     """验证 EXTERNAL_READONLY 拦截手工修改，并通过 POST /org-sync 拓扑同步组织树、软删旧节点并触发停用/调岗钩子。"""
-    import app.services.auth.hooks as _auth_hooks
-
     deactivated_events: list[tuple[int, int]] = []
     org_changed_events: list[tuple[int, int]] = []
 
@@ -382,12 +380,8 @@ async def test_external_readonly_org_sync_and_lifecycle_hooks(tmp_path: Path) ->
     async def _on_org_changed(_db: AsyncSession, tid: int, uid: int) -> None:
         org_changed_events.append((tid, uid))
 
-    saved_events = dict(_auth_hooks._member_event_listeners)
-    saved_deact = dict(_auth_hooks._member_deactivated_callbacks)
-    saved_org = dict(_auth_hooks._member_org_changed_callbacks)
-    clear_auth_hooks()
-    register_member_lifecycle_listener("test_org_sync", on_deactivated=_on_deactivated, on_org_changed=_on_org_changed)
-    try:
+    with isolated_auth_hooks():
+        register_member_lifecycle_listener("test_org_sync", on_deactivated=_on_deactivated, on_org_changed=_on_org_changed)
         async with v2_test_env(tmp_path, db_name="org-sync.db", users=(), login_users=False) as env:
             async with env.sessions() as db:
                 admin = await bootstrap_first_admin(
@@ -545,11 +539,6 @@ async def test_external_readonly_org_sync_and_lifecycle_hooks(tmp_path: Path) ->
                     assert by_ext["ext-dept-rd"].depth == 2
                     assert by_ext["ext-team-1"].depth == 3
                     assert by_ext["ext-team-1"].path == f"/{by_ext['ext-root'].id}/{by_ext['ext-dept-rd'].id}/{by_ext['ext-team-1'].id}/"
-    finally:
-        clear_auth_hooks()
-        _auth_hooks._member_event_listeners.update(saved_events)
-        _auth_hooks._member_deactivated_callbacks.update(saved_deact)
-        _auth_hooks._member_org_changed_callbacks.update(saved_org)
 
 
 @pytest.mark.anyio
@@ -656,6 +645,17 @@ async def test_mcp_4a_passthrough_ssrf_runtime_isolation_and_automation_guard(tm
             )
             conn_id = conn_out["id"]
             assert conn_out["user_binding_mode"] == McpUserBindingMode.UPSTREAM_4A_TOKEN.value
+            conn_orm = await db.get(McpConnection, conn_id)
+            assert conn_orm is not None
+            conn_orm.published_version = 1
+            conn_orm.published_snapshot = {
+                "name": conn_orm.name,
+                "config": dict(conn_orm.config or {}),
+                "enabled": bool(conn_orm.enabled),
+                "share_credentials": bool(conn_orm.share_credentials),
+                "approval_mode": conn_orm.approval_mode,
+            }
+            conn_orm.published_encrypted_credentials = conn_orm.encrypted_credentials
 
             # 4. 为 user_a 和 user_b 写入各自的上游 4A 令牌，验证注入、脱敏与指纹隔离
             now = shanghai_now(naive=True)
