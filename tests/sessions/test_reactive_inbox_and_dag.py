@@ -4,13 +4,14 @@
 from datetime import timedelta
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 from pydantic_ai import ModelRetry
 from pydantic_ai.exceptions import CallDeferred
 from pydantic_ai_harness.planning import PlanItem, TaskStatus
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisibility
 from app.core.enums.common import UserRole
@@ -18,14 +19,19 @@ from app.core.enums.model import ModelCapability, ModelDefaultSlot, ModelKind, M
 from app.core.enums.run import (
     InterruptKind,
     InterruptState,
+    RunState,
     RunTriggerSource,
 )
+from app.core.settings import AppSettings
+from app.core.tenant import tenant_scope
 from app.models.artifact import Artifact
 from app.models.base import shanghai_now
 from app.models.project import Project
 from app.models.provider import ModelCatalog, ModelDefaultSlotBinding, ProviderConnection
 from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage, RunInterrupt
 from app.models.session import AgentSession, SessionInboxEvent
+from app.schemas.run import RunOut
+from app.schemas.task_list import TaskListSnapshotOut, prepare_inherited_task_list
 from app.services.runs.interrupts import (
     interrupt_output,
     persist_interrupt,
@@ -40,6 +46,8 @@ from app.services.sessions.delegation import (
     make_delegation_tool,
     make_map_subagents_tool,
     make_send_message_to_subagent_tool,
+    on_delegation_run_state_changed,
+    register_delegation_plugins,
 )
 from app.services.sessions.inbox import (
     INBOX_SOURCE_SUBAGENT_TERMINAL,
@@ -70,7 +78,7 @@ from app.services.tools.assembly import (
 from app.services.tools.registry import ToolContext, format_deferred_resume_result
 from tests.sessions._helpers import session_test_env
 from tests.support.models import invoke_tool
-from tests.support.v2 import TestUserSpec
+from tests.support.v2 import TestUserSpec, v2_test_env
 
 _USERS = (
     TestUserSpec(id=1, username="dag-admin", role=UserRole.ADMIN),
@@ -854,3 +862,197 @@ async def test_dag_plan_store_workspace_notify_and_session_digest_contract(tmp_p
             assert by_ids[s1.id].last_reply_preview == "第 10 条最新结论"
             assert by_ids[s1.id].topic_digest_json == {"goal": "核对预算", "latest_conclusion": "已核对完毕"}
             assert DELEGATE_TO_AGENT_TOOL == "delegate_to_agent"
+
+
+@pytest.mark.anyio
+async def test_task_list_dag_fields_inheritance_and_delegation_binding(tmp_path: Path) -> None:
+    """验证 TaskListItemOut DAG 字段透传、跨轮继承保留与 delegate_to_agent/子运行交付物回流绑定。"""
+    register_delegation_plugins()
+
+    # 1. 纯函数验证 DAG 字段校验与跨轮继承保留
+    raw_snapshot = {
+        "version": 1,
+        "revision": 3,
+        "items": [
+            {
+                "id": "1",
+                "title": "收集资料",
+                "status": "completed",
+                "parent_id": None,
+                "depends_on": [],
+                "assigned_run_ids": ["run-a"],
+                "deliverable_artifact_ids": ["art-a"],
+            },
+            {
+                "id": "2",
+                "title": "合同违约金审查",
+                "status": "in_progress",
+                "parent_id": "1",
+                "depends_on": ["1"],
+                "assigned_run_ids": ["run-b"],
+                "deliverable_artifact_ids": ["art-b"],
+            },
+        ],
+    }
+    dto = TaskListSnapshotOut.model_validate(raw_snapshot)
+    assert dto.items[1].parent_id == "1"
+    assert dto.items[1].depends_on == ["1"]
+    assert dto.items[1].assigned_run_ids == ["run-b"]
+    assert dto.items[1].deliverable_artifact_ids == ["art-b"]
+
+    inherited = prepare_inherited_task_list(raw_snapshot, RunState.FAILED)
+    assert inherited is not None
+    assert inherited["items"][1]["parent_id"] == "1"
+    assert inherited["items"][1]["depends_on"] == ["1"]
+    assert inherited["items"][1]["assigned_run_ids"] == ["run-b"]
+    assert inherited["items"][1]["deliverable_artifact_ids"] == ["art-b"]
+
+    # 2. 真实 delegate_to_agent 绑定 assigned_run_ids + 子运行终态回流绑定 deliverable_artifact_ids
+    async with v2_test_env(tmp_path, db_name="dag_bind.db", seed_default_model=True, seed_default_agent=True) as env:
+        sess = (await env.client.post("/api/v2/sessions", json={"title": "DAG 委派绑定"}, headers=env.auth("admin"))).json()
+        async with env.sessions.begin() as db:
+            with tenant_scope(1):
+                parent = await create_run(
+                    db,
+                    1,
+                    session_id=sess["id"],
+                    thread_id=sess["thread_id"],
+                    agent_id=1,
+                    agent_config_version=1,
+                    agent_system_prompt="",
+                    agent_temperature=0.3,
+                    agent_max_output_tokens=2048,
+                    model_id=1,
+                    input_text="请分步核查合同条款",
+                    request_key="dag-parent-1",
+                )
+                parent = await claim_run(db, parent.id)
+                parent_id = parent.id
+                parent_lease = parent.lease_token or ""
+                await db.execute(
+                    update(AgentRun)
+                    .where(AgentRun.id == parent_id)
+                    .values(
+                        task_list={
+                            "version": 1,
+                            "revision": 1,
+                            "items": [
+                                {"id": "1", "title": "合同违约金审查", "status": "in_progress", "parent_id": None, "depends_on": []},
+                                {"id": "2", "title": "汇总审查结论", "status": "pending", "parent_id": None, "depends_on": ["1"]},
+                            ],
+                        }
+                    )
+                )
+
+        tool_ctx = ToolContext(
+            sessions=env.sessions,
+            run_id=parent_id,
+            owner_id=1,
+            lease_token=parent_lease,
+            settings=AppSettings(),
+        )
+        deleg_tool = make_delegation_tool(tool_ctx, allowed_agent_ids=None, allow_ad_hoc=True)
+        with tenant_scope(1):
+            raw_result = await deleg_tool.function(
+                SimpleNamespace(deps=tool_ctx, tool_call_id="call-dag-1"),
+                tasks=[
+                    {
+                        "agent_id": None,
+                        "role": "法务助理",
+                        "task": "合同违约金审查",
+                        "instruction": "请核查合同第 8 条违约金比例上限。",
+                    }
+                ],
+                background=True,
+                wait="all",
+            )
+        parsed = json.loads(raw_result)
+        child_run_id = parsed["dispatched"][0]["run_id"]
+
+        # 检查父运行通过 HTTP 返回的 task_list 已写入 assigned_run_ids
+        parent_out = (await env.client.get(f"/api/v2/runs/{parent_id}", headers=env.auth("admin"))).json()
+        step1 = parent_out["task_list"]["items"][0]
+        assert child_run_id in step1["assigned_run_ids"]
+
+        # 子运行完成并产出交付物，触发 on_delegation_run_state_changed 回流 deliverable_artifact_ids
+        child_art_id = str(uuid4())
+        async with env.sessions.begin() as db:
+            with tenant_scope(1):
+                child = await claim_run(db, child_run_id)
+                db.add(
+                    Artifact(
+                        id=child_art_id,
+                        tenant_id=1,
+                        owner_id=1,
+                        run_id=child.id,
+                        publication_key="child-pub-1",
+                        filename="违约金核查报告.md",
+                        media_type="text/markdown",
+                        byte_size=1024,
+                        sha256="c" * 64,
+                        storage_key=f"gen/{child_art_id}",
+                        source=ArtifactOrigin.GENERATED.value,
+                        visibility=ArtifactVisibility.DELIVERABLE.value,
+                        state=ArtifactState.READY.value,
+                        status=1,
+                        is_deleted=0,
+                    )
+                )
+                await db.flush()
+                done_child = await complete_run(db, child.id, child.lease_token or "", final_text="违约金核查已完成。")
+                await on_delegation_run_state_changed(db, done_child, RunState.COMPLETED, shanghai_now(naive=True))
+
+        parent_out_after = (await env.client.get(f"/api/v2/runs/{parent_id}", headers=env.auth("admin"))).json()
+        step1_after = parent_out_after["task_list"]["items"][0]
+        assert child_run_id in step1_after["assigned_run_ids"]
+        assert child_art_id in step1_after["deliverable_artifact_ids"]
+
+        # RunOut.from_run 对缺少分项 Token 属性的对象安全回退 0
+        stub = type(
+            "StubRun",
+            (),
+            {
+                "id": "r-stub",
+                "model_id": 1,
+                "agent_id": 1,
+                "session_id": None,
+                "space_id": None,
+                "triggered_by_user_id": None,
+                "credential_actor_id": None,
+                "trigger_message_seq": None,
+                "handoff_from_run_id": None,
+                "handoff_reason": None,
+                "parent_run_id": None,
+                "display_name": None,
+                "trigger_source": "user",
+                "execution_mode": "sync",
+                "agent_config_version": 1,
+                "agent_thinking_mode": "auto",
+                "agent_builtin_capabilities": [],
+                "workspace_mode": "shared",
+                "model_timeout_seconds": 60,
+                "tool_timeout_seconds": 30,
+                "max_queue_wait_seconds": 300,
+                "queue_expires_at": None,
+                "model_call_count": 1,
+                "reported_total_tokens": 100,
+                "require_mcp_approval": False,
+                "tool_call_count": 0,
+                "thread_id": "t-stub",
+                "state": RunState.COMPLETED,
+                "execution_phase": "terminal",
+                "active_interrupt_kind": None,
+                "version": 1,
+                "task_list": None,
+                "failure_code": None,
+                "create_time": shanghai_now(naive=True),
+                "update_time": shanghai_now(naive=True),
+            },
+        )()
+        stub_out = RunOut.from_run(stub, 0)
+        assert (
+            stub_out.reported_input_tokens,
+            stub_out.reported_cached_input_tokens,
+            stub_out.reported_output_tokens,
+            stub_out.reported_reasoning_tokens,
+        ) == (0, 0, 0, 0)

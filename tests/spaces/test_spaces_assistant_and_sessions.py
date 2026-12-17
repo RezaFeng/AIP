@@ -3,17 +3,27 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
+import json
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from sqlalchemy import select, update
 
 from app.core.enums.common import UserRole
-from app.core.enums.run import RunState
+from app.core.enums.run import RunState, RunTriggerSource
 from app.core.settings import AppSettings
-from app.models.run import AgentRun
+from app.models.base import shanghai_now
+from app.models.provider import ModelCatalog
+from app.models.run import AgentRun, AgentRunMessage
+from app.models.space import CollabSpace
+from app.services.automations.tool_source import AutomationToolSource
 from app.services.harness.engine import execute_text_run
+from app.services.sessions.workspace_tasks import WorkspaceTaskToolSource
+from app.services.spaces.router import flush_pending_space_routing_tasks
 from app.services.tools.assembly import make_worker_tool_resolver
+from app.services.tools.registry import ToolSourceContext
 from app.services.worker.queue import DatabaseRunQueue
 from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls
 from tests.support.v2 import TestUserSpec, v2_test_env
@@ -585,3 +595,233 @@ async def test_space_assistant_entity_config_isolation_skills_mcp_ambient_and_gr
         assert recover.json()["credential_healthy"] is True
         assert recover.json()["credential_notice"] is None
         assert recover.json()["delegated_by_user_id"] == 1
+
+
+@pytest.mark.anyio
+async def test_space_task_tool_rbac_and_ambient_trigger_guards(tmp_path: Path):
+    """验证 SpaceTaskToolSource 成员 RBAC 越权拦截，以及 AMBIENT 触发源对任务写工具与自动化写工具的屏蔽。"""
+    async with v2_test_env(
+        tmp_path,
+        db_name="spaces-tool-rbac-ambient.db",
+        users=_USERS,
+        seed_default_model=True,
+        seed_default_agent=True,
+    ) as env:
+        client = env.client
+        alice_h = env.auth("alice")
+        bob_h = env.auth("bob")
+
+        spec_id = (
+            await client.post(
+                "/api/v2/agents",
+                headers=alice_h,
+                json={"name": "分析专员", "system_prompt": "你是分析专员", "default_model_id": 1, "visibility": "public"},
+            )
+        ).json()["id"]
+        space_id = (
+            await client.post(
+                "/api/v2/spaces",
+                headers=alice_h,
+                json={
+                    "title": "工具权限与AMBIENT测试群",
+                    "default_model_id": 1,
+                    "auto_respond_mode": "mention_only",
+                    "member_user_ids": [2],
+                    "agents": [{"agent_id": spec_id}],
+                },
+            )
+        ).json()["id"]
+
+        # Alice 发起两个同会话任务：r1 占位，r2 处于 queued 状态
+        m1 = await client.post(
+            f"/api/v2/spaces/{space_id}/messages",
+            headers={**alice_h, "Idempotency-Key": str(uuid4())},
+            json={"content": "Alice 第一项分析", "mention_agent_ids": [spec_id]},
+        )
+        assert m1.status_code == 201, m1.text
+        r1 = m1.json()["runs"][0]
+
+        m2 = await client.post(
+            f"/api/v2/spaces/{space_id}/messages",
+            headers={**alice_h, "Idempotency-Key": str(uuid4())},
+            json={"content": "Alice 排队任务原文", "mention_agent_ids": [spec_id], "session_id": r1["session_id"]},
+        )
+        assert m2.status_code == 201, m2.text
+        alice_queued_id = m2.json()["runs"][0]["run_id"]
+
+        # 普通成员 Bob @群助手 尝试修改并取消 Alice 的排队任务 -> 工具层必须拒绝，任务状态与正文不受影响
+        bob_msg = await client.post(
+            f"/api/v2/spaces/{space_id}/messages",
+            headers={**bob_h, "Idempotency-Key": str(uuid4())},
+            json={"content": "帮我改一下并取消刚才的排队任务", "mention_space_assistant": True},
+        )
+        assert bob_msg.status_code == 201, bob_msg.text
+        bob_assistant_run_id = bob_msg.json()["runs"][0]["run_id"]
+
+        resolver = make_worker_tool_resolver(env.sessions, settings=AppSettings())
+        bob_done = await execute_text_run(
+            env.sessions,
+            bob_assistant_run_id,
+            ScriptedChatModel(
+                responses=[
+                    ai_tool_calls(
+                        [
+                            {"name": "update_queued_workspace_task", "args": {"run_id": alice_queued_id, "input_text": "被越权篡改"}, "id": "b1"},
+                            {"name": "cancel_workspace_task", "args": {"run_id": alice_queued_id}, "id": "b2"},
+                        ]
+                    ),
+                    ai_text("无权操作他人任务"),
+                ]
+            ),
+            resolve_tools=resolver,
+        )
+        assert bob_done.state == RunState.COMPLETED, bob_done.failure_code
+
+        async with env.sessions() as db:
+            alice_run = await db.get(AgentRun, alice_queued_id)
+            assert alice_run is not None
+            assert alice_run.state == RunState.QUEUED
+            alice_input = await db.scalar(
+                select(AgentRunMessage.content).where(AgentRunMessage.run_id == alice_queued_id)
+            )
+            assert alice_input == "Alice 排队任务原文"
+
+        # Alice 本人 @群助手 可以修改并取消自己的排队任务
+        alice_ctl = await client.post(
+            f"/api/v2/spaces/{space_id}/messages",
+            headers={**alice_h, "Idempotency-Key": str(uuid4())},
+            json={"content": "修改并取消我自己的排队任务", "mention_space_assistant": True},
+        )
+        assert alice_ctl.status_code == 201, alice_ctl.text
+        await flush_pending_space_routing_tasks()
+        alice_ctl_seq = alice_ctl.json()["message"]["seq"]
+        alice_runs = (await client.get(f"/api/v2/spaces/{space_id}/runs", headers=alice_h)).json()
+        alice_ctl_run_id = next(r["run_id"] for r in alice_runs if r["trigger_message_seq"] == alice_ctl_seq)
+        alice_done = await execute_text_run(
+            env.sessions,
+            alice_ctl_run_id,
+            ScriptedChatModel(
+                responses=[
+                    ai_tool_calls(
+                        [{"name": "update_queued_workspace_task", "args": {"run_id": alice_queued_id, "input_text": "Alice 更新后的正文"}, "id": "a1"}]
+                    ),
+                    ai_tool_calls([{"name": "cancel_workspace_task", "args": {"run_id": alice_queued_id}, "id": "a2"}]),
+                    ai_text("已处理"),
+                ]
+            ),
+            resolve_tools=resolver,
+        )
+        assert alice_done.state == RunState.COMPLETED, alice_done.failure_code
+        async with env.sessions() as db:
+            alice_run_after = await db.get(AgentRun, alice_queued_id)
+            assert alice_run_after is not None
+            assert alice_run_after.state == RunState.CANCELLED
+
+        # Bob 自己发起的排队任务，Bob 自己 @群助手 可以修改并取消
+        b1 = await client.post(
+            f"/api/v2/spaces/{space_id}/messages",
+            headers={**bob_h, "Idempotency-Key": str(uuid4())},
+            json={"content": "Bob 自己的排队任务", "mention_agent_ids": [spec_id], "session_id": r1["session_id"]},
+        )
+        assert b1.status_code == 201, b1.text
+        bob_own_queued_id = b1.json()["runs"][0]["run_id"]
+
+        b_ctl = await client.post(
+            f"/api/v2/spaces/{space_id}/messages",
+            headers={**bob_h, "Idempotency-Key": str(uuid4())},
+            json={"content": "修改并取消我自己的任务", "mention_space_assistant": True},
+        )
+        assert b_ctl.status_code == 201, b_ctl.text
+        await flush_pending_space_routing_tasks()
+        b_ctl_seq = b_ctl.json()["message"]["seq"]
+        bob_runs = (await client.get(f"/api/v2/spaces/{space_id}/runs", headers=bob_h)).json()
+        b_ctl_run_id = next(r["run_id"] for r in bob_runs if r["trigger_message_seq"] == b_ctl_seq)
+        b_ctl_done = await execute_text_run(
+            env.sessions,
+            b_ctl_run_id,
+            ScriptedChatModel(
+                responses=[
+                    ai_tool_calls(
+                        [{"name": "update_queued_workspace_task", "args": {"run_id": bob_own_queued_id, "input_text": "Bob 新正文"}, "id": "bo1"}]
+                    ),
+                    ai_tool_calls([{"name": "cancel_workspace_task", "args": {"run_id": bob_own_queued_id}, "id": "bo2"}]),
+                    ai_text("已处理 Bob 任务"),
+                ]
+            ),
+            resolve_tools=resolver,
+        )
+        assert b_ctl_done.state == RunState.COMPLETED, b_ctl_done.failure_code
+        async with env.sessions() as db:
+            bob_own_after = await db.get(AgentRun, bob_own_queued_id)
+            assert bob_own_after is not None
+            assert bob_own_after.state == RunState.CANCELLED
+
+        # AMBIENT 触发源校验：默认 inherit 跟随群权限暴露全部工具；收紧为 read_only 时 V1 保留可见且写工具 write_blocked=True
+        async with env.sessions() as db:
+            await db.execute(
+                update(AgentRun)
+                .where(AgentRun.id == alice_ctl_run_id)
+                .values(trigger_source=RunTriggerSource.AMBIENT.value)
+            )
+            await db.commit()
+            ambient_run = await db.get(AgentRun, alice_ctl_run_id)
+            model = await db.get(ModelCatalog, ambient_run.model_id)
+            assert ambient_run is not None and model is not None
+
+            ctx_src = ToolSourceContext(sessions=env.sessions, model=model, settings=AppSettings())
+            space_specs = await WorkspaceTaskToolSource().specs(db, ambient_run, context=ctx_src)
+            assert [s.name for s in space_specs] == [
+                "list_workspace_tasks",
+                "dispatch_workspace_task",
+                "update_queued_workspace_task",
+                "cancel_workspace_task",
+            ]
+            assert all(not s.write_blocked for s in space_specs)
+
+            auto_specs = await AutomationToolSource().specs(db, ambient_run, context=ctx_src)
+            assert [s.name for s in auto_specs] == [
+                "list_automations",
+                "create_automation",
+                "update_automation",
+                "toggle_automation",
+                "delete_automation",
+            ]
+            assert all(s.requires_approval and not s.write_blocked for s in auto_specs if s.name != "list_automations")
+
+            # 将空间智能感知档位收紧为 read_only 后：V1 保留全部工具，写工具标记 write_blocked=True，直接调用返回拒绝 JSON
+            sp = await db.get(CollabSpace, space_id)
+            assert sp is not None
+            sp.ambient_access_tier = "read_only"
+            await db.commit()
+
+            ro_space_specs = await WorkspaceTaskToolSource().specs(db, ambient_run, context=ctx_src)
+            ro_space_by_name = {s.name: s for s in ro_space_specs}
+            assert ro_space_by_name["dispatch_workspace_task"].write_blocked is False
+            assert ro_space_by_name["update_queued_workspace_task"].write_blocked is True
+            assert ro_space_by_name["cancel_workspace_task"].write_blocked is True
+
+            ro_auto_specs = await AutomationToolSource().specs(db, ambient_run, context=ctx_src)
+            assert all(
+                s.write_blocked and not s.requires_approval for s in ro_auto_specs if s.name != "list_automations"
+            )
+
+            # 通过真实 WorkerToolResolver 装配后调用只读拦截写工具，返回 read_only_permission JSON
+            ambient_run.state = RunState.RUNNING
+            ambient_run.lease_token = "test-lease"
+            ambient_run.lease_expires_at = shanghai_now(naive=True) + timedelta(minutes=5)
+            await db.commit()
+
+            ro_resolver = make_worker_tool_resolver(
+                env.sessions,
+                sources=(WorkspaceTaskToolSource(),),
+                settings=AppSettings(),
+            )
+            ro_resolved = await ro_resolver(db, ambient_run)
+            ro_tools = {t.name: t for t in ro_resolved.tools}
+            upd_res = json.loads(
+                await ro_tools["update_queued_workspace_task"].function(None, run_id=r1["run_id"], input_text="不应生效")
+            )
+            assert upd_res["blocked"] is True and upd_res["reason"] == "read_only_permission"
+
+            cancel_res = json.loads(await ro_tools["cancel_workspace_task"].function(None, run_id=r1["run_id"]))
+            assert cancel_res["blocked"] is True and cancel_res["reason"] == "read_only_permission"

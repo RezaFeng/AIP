@@ -29,6 +29,7 @@ from app.services.runs.interrupts import persist_interrupt
 from app.services.runs.lifecycle import claim_run
 from app.services.sandbox.contract import SandboxExecResult
 from app.services.sandbox.sessions import hibernate_expired_sandboxes, resolve_sandbox_scope
+from app.services.spaces.hooks import _space_run_context_provider
 from app.services.worker.queue import DatabaseRunQueue
 from tests.support.models import ScriptedChatModel, ai_text
 from tests.support.artifacts import StaticCodeSandbox
@@ -391,3 +392,89 @@ async def test_space_context_newest_first_24k_trim_watermark_and_approval_all_bl
                 contribs2.extend(await provider(db, run_2_row, catalog_model=None, resume=False))
             ctx_doc2 = next(d for c in contribs2 for d in c.documents if d.source == "collab_space_timeline")
             assert "CONCURRENT_DISCUSSION_777" in ctx_doc2.content
+
+
+@pytest.mark.anyio
+async def test_hooks_watermark_seq_ignores_failed_and_cancelled_runs(tmp_path: Path):
+    """验证 hooks._space_run_context_provider 的 watermark_seq 仅锚定 COMPLETED 运行，FAILED/CANCELLED 不跳过群消息。"""
+    async with v2_test_env(
+        tmp_path,
+        db_name="spaces-watermark-safety.db",
+        users=_USERS,
+        seed_default_model=True,
+        seed_default_agent=True,
+    ) as env:
+        client = env.client
+        alice_h = env.auth("alice")
+
+        space_id = (
+            await client.post(
+                "/api/v2/spaces",
+                headers=alice_h,
+                json={"title": "水位线安全测试群", "default_model_id": 1, "auto_respond_mode": "mention_only"},
+            )
+        ).json()["id"]
+
+        # 1) 发起第一轮运行并成功完成（带 checkpoint_id）
+        m1 = await client.post(
+            f"/api/v2/spaces/{space_id}/messages",
+            headers={**alice_h, "Idempotency-Key": str(uuid4())},
+            json={"content": "第一轮需求说明", "mention_space_assistant": True},
+        )
+        assert m1.status_code == 201
+        r1 = m1.json()["runs"][0]
+        done1 = await execute_text_run(env.sessions, r1["run_id"], ScriptedChatModel(responses=[ai_text("第一轮完成")]))
+        assert done1.state == RunState.COMPLETED
+
+        # 2) 期间群内新增一条普通讨论消息
+        m_mid = await client.post(
+            f"/api/v2/spaces/{space_id}/messages",
+            headers={**alice_h, "Idempotency-Key": str(uuid4())},
+            json={"content": "关键补充条件：交付日期提前到周五"},
+        )
+        assert m_mid.status_code == 201
+
+        # 3) 同一会话发起第二轮运行，模拟其带有 checkpoint_id 但最终 FAILED（以及 CANCELLED）
+        m2 = await client.post(
+            f"/api/v2/spaces/{space_id}/messages",
+            headers={**alice_h, "Idempotency-Key": str(uuid4())},
+            json={"content": "第二轮触发", "mention_space_assistant": True, "session_id": r1["session_id"]},
+        )
+        assert m2.status_code == 201
+        r2_id = m2.json()["runs"][0]["run_id"]
+        async with env.sessions() as db:
+            await db.execute(
+                update(AgentRun)
+                .where(AgentRun.id == r2_id)
+                .values(state=RunState.FAILED, checkpoint_id="cp-failed-turn", active_thread_id=None)
+            )
+            await db.commit()
+
+        # 4) 同一会话发起第三轮运行，验证上下文窗口仍包含“关键补充条件：交付日期提前到周五”
+        m3 = await client.post(
+            f"/api/v2/spaces/{space_id}/messages",
+            headers={**alice_h, "Idempotency-Key": str(uuid4())},
+            json={"content": "第三轮重试", "mention_space_assistant": True, "session_id": r1["session_id"]},
+        )
+        assert m3.status_code == 201
+        r3_id = m3.json()["runs"][0]["run_id"]
+
+        async with env.sessions() as db:
+            r3 = await db.get(AgentRun, r3_id)
+            assert r3 is not None
+            contribs = await _space_run_context_provider(db, r3, catalog_model=None, resume=False)
+            assert contribs
+            timeline_doc = next(d for d in contribs[0].documents if d.source == "collab_space_timeline")
+            assert "关键补充条件：交付日期提前到周五" in timeline_doc.content
+            assert timeline_doc.title == "自你上一轮回复后群内新增的讨论记录"
+
+            # 再验证 CANCELLED 同样不会推进水位线
+            await db.execute(
+                update(AgentRun)
+                .where(AgentRun.id == r2_id)
+                .values(state=RunState.CANCELLED)
+            )
+            await db.commit()
+            contribs_cancel = await _space_run_context_provider(db, r3, catalog_model=None, resume=False)
+            timeline_cancel = next(d for d in contribs_cancel[0].documents if d.source == "collab_space_timeline")
+            assert "关键补充条件：交付日期提前到周五" in timeline_cancel.content

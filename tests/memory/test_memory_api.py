@@ -7,7 +7,14 @@ from pathlib import Path
 
 import pytest
 
+from app.core.enums.common import UserRole
+from app.core.enums.memory import MemoryItemOrigin, MemoryItemState, MemoryKind, MemorySourceType
+from app.core.tenant import tenant_scope
+from app.models.agent import AgentConfig
+from app.models.memory import MemoryItem
+from app.services.memory.service import EvidenceRef, MemoryWriteCommand, ScopeKey, get_or_create_scope, write_memory
 from tests.memory.support import PROJECT_1, SPACE_1, memory_api_client, memory_test_env
+from tests.support.v2 import TestUserSpec, v2_test_env
 
 
 @pytest.mark.anyio
@@ -119,3 +126,184 @@ async def test_memory_api_server_side_kind_and_q_filtering_pagination(tmp_path: 
         assert combined.json()["total"] == 1
         assert len(combined.json()["items"]) == 1
         assert combined.json()["items"][0]["subject"] == "华东验收"
+
+
+@pytest.mark.anyio
+async def test_memory_overview_four_dimensions_sorting_and_space_permissions(tmp_path: Path) -> None:
+    """验证 GET /api/v2/memories/overview 跨四维聚合、非零项排前、隐藏归档与空间非管理员不暴露待审计数。"""
+    users = (
+        TestUserSpec(id=1, username="owner", role=UserRole.ADMIN),
+        TestUserSpec(id=2, username="member", role=UserRole.USER),
+    )
+    async with v2_test_env(tmp_path, db_name="mem_overview.db", users=users, seed_default_model=True, seed_default_agent=True) as env:
+        # 创建两个未归档项目和一个归档项目
+        p_busy = (await env.client.post("/api/v2/projects", json={"name": "重点研发项目"}, headers=env.auth("owner"))).json()
+        p_empty = (await env.client.post("/api/v2/projects", json={"name": "AA空项目"}, headers=env.auth("owner"))).json()
+        p_arch = (await env.client.post("/api/v2/projects", json={"name": "已归档项目"}, headers=env.auth("owner"))).json()
+        arch_resp = await env.client.post(
+            f"/api/v2/projects/{p_arch['id']}/update",
+            json={"archived": True},
+            headers={**env.auth("owner"), "If-Match": str(p_arch["version"])},
+        )
+        assert arch_resp.status_code == 200
+
+        # 创建一个未归档空间并邀请 member，再创建一个归档空间
+        sp_active = (await env.client.post("/api/v2/spaces", json={"title": "跨部门协作群"}, headers=env.auth("owner"))).json()
+        add_m = await env.client.post(
+            f"/api/v2/spaces/{sp_active['id']}/members",
+            json={"user_ids": [2]},
+            headers=env.auth("owner"),
+        )
+        assert add_m.status_code == 201
+
+        sp_arch = (await env.client.post("/api/v2/spaces", json={"title": "历史归档群"}, headers=env.auth("owner"))).json()
+        sp_arch_upd = await env.client.post(
+            f"/api/v2/spaces/{sp_arch['id']}/update",
+            json={"archived": True},
+            headers={**env.auth("owner"), "If-Match": str(sp_arch["version"])},
+        )
+        assert sp_arch_upd.status_code == 200
+
+        # 建一个专职 Agent，并向四个维度写入 active / pending_review / pinned 记忆
+        async with env.sessions.begin() as db:
+            with tenant_scope(1):
+                specialist = AgentConfig(
+                    owner_id=1,
+                    name="法务专家",
+                    description="合同风控",
+                    default_model_id=1,
+                    enabled=True,
+                    is_system_default=False,
+                    status=1,
+                    is_deleted=0,
+                )
+                db.add(specialist)
+                await db.flush()
+                specialist_id = int(specialist.id)
+
+                personal_scope = await get_or_create_scope(db, 1, ScopeKey.personal(1), owner_user_id=1)
+                agent_scope = await get_or_create_scope(db, 1, ScopeKey.agent(1, specialist_id), owner_user_id=1)
+                proj_scope = await get_or_create_scope(db, 1, ScopeKey.project(p_busy["id"]), owner_user_id=1)
+                proj_agent_scope = await get_or_create_scope(db, 1, ScopeKey.project_agent(p_busy["id"], specialist_id), owner_user_id=1)
+                space_scope = await get_or_create_scope(db, 1, ScopeKey.space(sp_active["id"]), owner_user_id=None)
+
+                await write_memory(
+                    db,
+                    personal_scope,
+                    MemoryWriteCommand(kind=MemoryKind.PREFERENCE.value, subject="周报", content="先列风险再列进展", pinned=True),
+                    origin=MemoryItemOrigin.MANUAL,
+                    long_term=True,
+                    actor_user_id=1,
+                    agent_id=None,
+                    evidence=(EvidenceRef(MemorySourceType.MANUAL.value, "user:1"),),
+                    generation="g1",
+                    forced_state=MemoryItemState.ACTIVE,
+                )
+                await write_memory(
+                    db,
+                    agent_scope,
+                    MemoryWriteCommand(kind=MemoryKind.EXPERIENCE.value, subject="条款", content="优先核查违约金上限"),
+                    origin=MemoryItemOrigin.MANUAL,
+                    long_term=True,
+                    actor_user_id=1,
+                    agent_id=specialist_id,
+                    evidence=(EvidenceRef(MemorySourceType.MANUAL.value, "user:1"),),
+                    generation="g1",
+                    forced_state=MemoryItemState.ACTIVE,
+                )
+                await write_memory(
+                    db,
+                    proj_scope,
+                    MemoryWriteCommand(kind=MemoryKind.DECISION.value, subject="排期", content="Q4 锁定 12 月 20 日封板", pinned=True),
+                    origin=MemoryItemOrigin.MANUAL,
+                    long_term=True,
+                    actor_user_id=1,
+                    agent_id=None,
+                    evidence=(EvidenceRef(MemorySourceType.MANUAL.value, "user:1"),),
+                    generation="g1",
+                    forced_state=MemoryItemState.ACTIVE,
+                )
+                await write_memory(
+                    db,
+                    proj_agent_scope,
+                    MemoryWriteCommand(kind=MemoryKind.FACT.value, subject="法务联系人", content="华东法务对接人为陈律"),
+                    origin=MemoryItemOrigin.MANUAL,
+                    long_term=True,
+                    actor_user_id=1,
+                    agent_id=specialist_id,
+                    evidence=(EvidenceRef(MemorySourceType.MANUAL.value, "user:1"),),
+                    generation="g1",
+                    forced_state=MemoryItemState.ACTIVE,
+                )
+                await write_memory(
+                    db,
+                    space_scope,
+                    MemoryWriteCommand(kind=MemoryKind.FACT.value, subject="例会时间", content="每周三上午 10 点同步进展"),
+                    origin=MemoryItemOrigin.MANUAL,
+                    long_term=True,
+                    actor_user_id=1,
+                    agent_id=None,
+                    evidence=(EvidenceRef(MemorySourceType.MANUAL.value, "user:1"),),
+                    generation="g1",
+                    forced_state=MemoryItemState.ACTIVE,
+                )
+                # 在群里新增一条待审建议
+                db.add(
+                    MemoryItem(
+                        tenant_id=1,
+                        scope_id=space_scope.id,
+                        kind=MemoryKind.DECISION.value,
+                        subject="发布策略",
+                        content="采用灰度发布 10%",
+                        revision=1,
+                        state=MemoryItemState.PENDING_REVIEW.value,
+                        pinned=False,
+                        origin=MemoryItemOrigin.EXTRACTOR.value,
+                        created_by_user_id=2,
+                        status=1,
+                        is_deleted=0,
+                    )
+                )
+
+        # 1. 群主/项目所有者视角
+        owner_resp = await env.client.get("/api/v2/memories/overview", headers=env.auth("owner"))
+        assert owner_resp.status_code == 200
+        ov = owner_resp.json()
+        assert ov["total_active"] == 5
+        assert ov["total_pending_review"] == 1
+        assert ov["total_pinned"] == 2
+        assert ov["totals_by_kind"] == {"preference": 1, "fact": 2, "decision": 1, "experience": 1}
+
+        assert ov["personal"]["scope_kind"] == "personal"
+        assert ov["personal"]["active_count"] == 1
+        assert ov["personal"]["pinned_count"] == 1
+        assert len(ov["agents"]) == 1
+        assert ov["agents"][0]["label"] == "法务专家"
+        assert ov["agents"][0]["active_count"] == 1
+
+        # 项目列表仅含未归档项目，且非零项排在空项目之前（即使空项目按字母序靠前）
+        proj_ids = [item["project_id"] for item in ov["projects"]]
+        assert p_arch["id"] not in proj_ids
+        assert p_busy["id"] in proj_ids and p_empty["id"] in proj_ids
+        assert ov["projects"][0]["active_count"] > 0
+        assert ov["projects"][-1]["project_id"] == p_empty["id"]
+        assert ov["projects"][-1]["active_count"] == 0
+
+        # 空间列表仅含未归档空间，群主可见待审数
+        assert [s["space_id"] for s in ov["spaces"]] == [sp_active["id"]]
+        assert ov["spaces"][0]["can_manage"] is True
+        assert ov["spaces"][0]["active_count"] == 1
+        assert ov["spaces"][0]["pending_review_count"] == 1
+
+        # 2. 普通成员视角：不暴露空间 pending_review_count，也不计入 total_pending_review
+        member_resp = await env.client.get("/api/v2/memories/overview", headers=env.auth("member"))
+        assert member_resp.status_code == 200
+        mov = member_resp.json()
+        assert mov["personal"]["active_count"] == 0
+        assert mov["total_active"] == 1
+        assert mov["total_pending_review"] == 0
+        assert len(mov["spaces"]) == 1
+        assert mov["spaces"][0]["space_id"] == sp_active["id"]
+        assert mov["spaces"][0]["can_manage"] is False
+        assert mov["spaces"][0]["active_count"] == 1
+        assert mov["spaces"][0]["pending_review_count"] == 0

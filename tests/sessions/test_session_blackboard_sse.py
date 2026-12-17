@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""验证分类记忆总览、会话/项目/空间协作黑板、SSE y-point.blackboard 去重推送、DAG 任务清单与个人会话摘要契约。"""
+"""会话/项目协作黑板、SSE y-point.blackboard 去重推送、修订号短路与黑板 Schema SSOT 契约测试。"""
 
 from __future__ import annotations
 
@@ -7,15 +7,12 @@ import asyncio
 from datetime import timedelta
 import json
 from pathlib import Path
-from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 from sqlalchemy import update
 
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisibility, WorkspaceFileSource
-from app.core.enums.common import UserRole
-from app.core.enums.memory import MemoryItemOrigin, MemoryItemState, MemoryKind, MemorySourceType
 from app.core.enums.run import (
     InterruptKind,
     InterruptState,
@@ -24,17 +21,12 @@ from app.core.enums.run import (
     RunState,
     RunTriggerSource,
 )
-from app.core.enums.space import SpaceFileSource
-from app.core.settings import AppSettings
 from app.core.tenant import tenant_scope
-from app.models.agent import AgentConfig
 from app.models.artifact import Artifact
 from app.models.base import shanghai_now
-from app.models.memory import MemoryItem
 from app.models.project import ProjectFile
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun, RunInterrupt
-from app.models.space import CollabFile
 from app.schemas.blackboard import (
     BlackboardRelatedTopicOut,
     BlackboardSharedFileOut,
@@ -53,9 +45,6 @@ from app.schemas.blackboard import (
     render_blackboard_topics_markdown,
     safe_interrupt_kind,
 )
-from app.schemas.run import RunOut
-from app.schemas.task_list import TaskListSnapshotOut, prepare_inherited_task_list
-from app.services.memory.service import EvidenceRef, MemoryWriteCommand, ScopeKey, get_or_create_scope, write_memory
 from app.services.runs.events import append_ag_ui_events
 from app.services.runs.hooks import (
     iter_run_blackboard_providers,
@@ -78,21 +67,16 @@ from app.services.runs.streaming.sse import (
     unregister_blackboard_revision_hooks,
 )
 from app.services.sessions.blackboard import register_session_blackboard_plugin
-from app.services.sessions.delegation import (
-    make_delegation_tool,
-    on_delegation_run_state_changed,
-    register_delegation_plugins,
-)
+from app.services.sessions.delegation import register_delegation_plugins
 from app.services.sessions.inbox import (
     INBOX_SOURCE_SUBAGENT_TERMINAL,
     INBOX_STATE_CONSUMED,
     enqueue_session_inbox_event,
 )
-from app.services.sessions.service import create_space_topic_session, register_session_plugins, update_session_reply_digest
+from app.services.sessions.service import register_session_plugins, update_session_reply_digest
 from app.services.sessions.subagent_tools import extract_json_value, render_map_item_instruction, validate_against_schema
 from app.services.spaces.hooks import SPACE_PLUGIN_NAME, register_space_plugins
-from app.services.tools.registry import ToolContext
-from tests.support.v2 import TestUserSpec, v2_test_env
+from tests.support.v2 import v2_test_env
 
 
 def _parse_sse_blocks(raw_text: str) -> list[dict[str, object]]:
@@ -116,187 +100,6 @@ def _parse_sse_blocks(raw_text: str) -> list[dict[str, object]]:
         payload = json.loads("\n".join(data_lines))
         events.append({"id": event_id, "event": event_name, "data": payload})
     return events
-
-
-@pytest.mark.anyio
-async def test_memory_overview_four_dimensions_sorting_and_space_permissions(tmp_path: Path) -> None:
-    """验证 GET /api/v2/memories/overview 跨四维聚合、非零项排前、隐藏归档与空间非管理员不暴露待审计数。"""
-    users = (
-        TestUserSpec(id=1, username="owner", role=UserRole.ADMIN),
-        TestUserSpec(id=2, username="member", role=UserRole.USER),
-    )
-    async with v2_test_env(tmp_path, db_name="mem_overview.db", users=users, seed_default_model=True, seed_default_agent=True) as env:
-        # 创建两个未归档项目和一个归档项目
-        p_busy = (await env.client.post("/api/v2/projects", json={"name": "重点研发项目"}, headers=env.auth("owner"))).json()
-        p_empty = (await env.client.post("/api/v2/projects", json={"name": "AA空项目"}, headers=env.auth("owner"))).json()
-        p_arch = (await env.client.post("/api/v2/projects", json={"name": "已归档项目"}, headers=env.auth("owner"))).json()
-        arch_resp = await env.client.post(
-            f"/api/v2/projects/{p_arch['id']}/update",
-            json={"archived": True},
-            headers={**env.auth("owner"), "If-Match": str(p_arch["version"])},
-        )
-        assert arch_resp.status_code == 200
-
-        # 创建一个未归档空间并邀请 member，再创建一个归档空间
-        sp_active = (await env.client.post("/api/v2/spaces", json={"title": "跨部门协作群"}, headers=env.auth("owner"))).json()
-        add_m = await env.client.post(
-            f"/api/v2/spaces/{sp_active['id']}/members",
-            json={"user_ids": [2]},
-            headers=env.auth("owner"),
-        )
-        assert add_m.status_code == 201
-
-        sp_arch = (await env.client.post("/api/v2/spaces", json={"title": "历史归档群"}, headers=env.auth("owner"))).json()
-        sp_arch_upd = await env.client.post(
-            f"/api/v2/spaces/{sp_arch['id']}/update",
-            json={"archived": True},
-            headers={**env.auth("owner"), "If-Match": str(sp_arch["version"])},
-        )
-        assert sp_arch_upd.status_code == 200
-
-        # 建一个专职 Agent，并向四个维度写入 active / pending_review / pinned 记忆
-        async with env.sessions.begin() as db:
-            with tenant_scope(1):
-                specialist = AgentConfig(
-                    owner_id=1,
-                    name="法务专家",
-                    description="合同风控",
-                    default_model_id=1,
-                    enabled=True,
-                    is_system_default=False,
-                    status=1,
-                    is_deleted=0,
-                )
-                db.add(specialist)
-                await db.flush()
-                specialist_id = int(specialist.id)
-
-                personal_scope = await get_or_create_scope(db, 1, ScopeKey.personal(1), owner_user_id=1)
-                agent_scope = await get_or_create_scope(db, 1, ScopeKey.agent(1, specialist_id), owner_user_id=1)
-                proj_scope = await get_or_create_scope(db, 1, ScopeKey.project(p_busy["id"]), owner_user_id=1)
-                proj_agent_scope = await get_or_create_scope(db, 1, ScopeKey.project_agent(p_busy["id"], specialist_id), owner_user_id=1)
-                space_scope = await get_or_create_scope(db, 1, ScopeKey.space(sp_active["id"]), owner_user_id=None)
-
-                await write_memory(
-                    db,
-                    personal_scope,
-                    MemoryWriteCommand(kind=MemoryKind.PREFERENCE.value, subject="周报", content="先列风险再列进展", pinned=True),
-                    origin=MemoryItemOrigin.MANUAL,
-                    long_term=True,
-                    actor_user_id=1,
-                    agent_id=None,
-                    evidence=(EvidenceRef(MemorySourceType.MANUAL.value, "user:1"),),
-                    generation="g1",
-                    forced_state=MemoryItemState.ACTIVE,
-                )
-                await write_memory(
-                    db,
-                    agent_scope,
-                    MemoryWriteCommand(kind=MemoryKind.EXPERIENCE.value, subject="条款", content="优先核查违约金上限"),
-                    origin=MemoryItemOrigin.MANUAL,
-                    long_term=True,
-                    actor_user_id=1,
-                    agent_id=specialist_id,
-                    evidence=(EvidenceRef(MemorySourceType.MANUAL.value, "user:1"),),
-                    generation="g1",
-                    forced_state=MemoryItemState.ACTIVE,
-                )
-                await write_memory(
-                    db,
-                    proj_scope,
-                    MemoryWriteCommand(kind=MemoryKind.DECISION.value, subject="排期", content="Q4 锁定 12 月 20 日封板", pinned=True),
-                    origin=MemoryItemOrigin.MANUAL,
-                    long_term=True,
-                    actor_user_id=1,
-                    agent_id=None,
-                    evidence=(EvidenceRef(MemorySourceType.MANUAL.value, "user:1"),),
-                    generation="g1",
-                    forced_state=MemoryItemState.ACTIVE,
-                )
-                await write_memory(
-                    db,
-                    proj_agent_scope,
-                    MemoryWriteCommand(kind=MemoryKind.FACT.value, subject="法务联系人", content="华东法务对接人为陈律"),
-                    origin=MemoryItemOrigin.MANUAL,
-                    long_term=True,
-                    actor_user_id=1,
-                    agent_id=specialist_id,
-                    evidence=(EvidenceRef(MemorySourceType.MANUAL.value, "user:1"),),
-                    generation="g1",
-                    forced_state=MemoryItemState.ACTIVE,
-                )
-                await write_memory(
-                    db,
-                    space_scope,
-                    MemoryWriteCommand(kind=MemoryKind.FACT.value, subject="例会时间", content="每周三上午 10 点同步进展"),
-                    origin=MemoryItemOrigin.MANUAL,
-                    long_term=True,
-                    actor_user_id=1,
-                    agent_id=None,
-                    evidence=(EvidenceRef(MemorySourceType.MANUAL.value, "user:1"),),
-                    generation="g1",
-                    forced_state=MemoryItemState.ACTIVE,
-                )
-                # 在群里新增一条待审建议
-                db.add(
-                    MemoryItem(
-                        tenant_id=1,
-                        scope_id=space_scope.id,
-                        kind=MemoryKind.DECISION.value,
-                        subject="发布策略",
-                        content="采用灰度发布 10%",
-                        revision=1,
-                        state=MemoryItemState.PENDING_REVIEW.value,
-                        pinned=False,
-                        origin=MemoryItemOrigin.EXTRACTOR.value,
-                        created_by_user_id=2,
-                        status=1,
-                        is_deleted=0,
-                    )
-                )
-
-        # 1. 群主/项目所有者视角
-        owner_resp = await env.client.get("/api/v2/memories/overview", headers=env.auth("owner"))
-        assert owner_resp.status_code == 200
-        ov = owner_resp.json()
-        assert ov["total_active"] == 5
-        assert ov["total_pending_review"] == 1
-        assert ov["total_pinned"] == 2
-        assert ov["totals_by_kind"] == {"preference": 1, "fact": 2, "decision": 1, "experience": 1}
-
-        assert ov["personal"]["scope_kind"] == "personal"
-        assert ov["personal"]["active_count"] == 1
-        assert ov["personal"]["pinned_count"] == 1
-        assert len(ov["agents"]) == 1
-        assert ov["agents"][0]["label"] == "法务专家"
-        assert ov["agents"][0]["active_count"] == 1
-
-        # 项目列表仅含未归档项目，且非零项排在空项目之前（即使空项目按字母序靠前）
-        proj_ids = [item["project_id"] for item in ov["projects"]]
-        assert p_arch["id"] not in proj_ids
-        assert p_busy["id"] in proj_ids and p_empty["id"] in proj_ids
-        assert ov["projects"][0]["active_count"] > 0
-        assert ov["projects"][-1]["project_id"] == p_empty["id"]
-        assert ov["projects"][-1]["active_count"] == 0
-
-        # 空间列表仅含未归档空间，群主可见待审数
-        assert [s["space_id"] for s in ov["spaces"]] == [sp_active["id"]]
-        assert ov["spaces"][0]["can_manage"] is True
-        assert ov["spaces"][0]["active_count"] == 1
-        assert ov["spaces"][0]["pending_review_count"] == 1
-
-        # 2. 普通成员视角：不暴露空间 pending_review_count，也不计入 total_pending_review
-        member_resp = await env.client.get("/api/v2/memories/overview", headers=env.auth("member"))
-        assert member_resp.status_code == 200
-        mov = member_resp.json()
-        assert mov["personal"]["active_count"] == 0
-        assert mov["total_active"] == 1
-        assert mov["total_pending_review"] == 0
-        assert len(mov["spaces"]) == 1
-        assert mov["spaces"][0]["space_id"] == sp_active["id"]
-        assert mov["spaces"][0]["can_manage"] is False
-        assert mov["spaces"][0]["active_count"] == 1
-        assert mov["spaces"][0]["pending_review_count"] == 0
 
 
 @pytest.mark.anyio
@@ -678,249 +481,6 @@ async def test_personal_session_completion_digest_and_blackboard_session_and_pro
 
 
 @pytest.mark.anyio
-async def test_space_blackboard_endpoint_and_membership_boundary(tmp_path: Path) -> None:
-    """验证 GET /api/v2/spaces/{space_id}/blackboard 成员鉴权、开放话题、在途任务与群共享文件摘要。"""
-    register_space_plugins()
-    users = (
-        TestUserSpec(id=1, username="owner", role=UserRole.ADMIN),
-        TestUserSpec(id=2, username="outsider", role=UserRole.USER),
-    )
-    async with v2_test_env(tmp_path, db_name="space_bb.db", users=users, seed_default_model=True, seed_default_agent=True) as env:
-        sp = (await env.client.post("/api/v2/spaces", json={"title": "架构评审群"}, headers=env.auth("owner"))).json()
-        space_id = sp["id"]
-
-        async with env.sessions.begin() as db:
-            with tenant_scope(1):
-                topic = await create_space_topic_session(
-                    db,
-                    space_id=space_id,
-                    creator_id=1,
-                    agent_id=None,
-                    model_id=1,
-                    title="黑板方案讨论",
-                )
-                await update_session_reply_digest(
-                    db,
-                    topic.id,
-                    reply_seq=1,
-                    reply_preview="已确认采用统一结构化黑板快照",
-                    topic_digest={
-                        "goal": "确定黑板接口契约",
-                        "latest_conclusion": "已确认采用统一结构化黑板快照",
-                        "key_artifacts": ["blackboard-rfc.md"],
-                        "updated_at": shanghai_now(naive=True).isoformat(),
-                    },
-                )
-                sp_run = await create_run(
-                    db,
-                    1,
-                    session_id=topic.id,
-                    thread_id=topic.thread_id,
-                    space_id=space_id,
-                    triggered_by_user_id=1,
-                    agent_id=None,
-                    agent_system_prompt="",
-                    agent_max_output_tokens=2048,
-                    model_id=1,
-                    display_name="整理黑板评审纪要",
-                    input_text="请整理黑板评审纪要",
-                    request_key="space-run-1",
-                )
-                sp_run = await claim_run(db, sp_run.id)
-                await db.execute(
-                    update(AgentRun)
-                    .where(AgentRun.id == sp_run.id)
-                    .values(execution_phase=RunExecutionPhase.COMPACTING.value)
-                )
-                cf_art = str(uuid4())
-                pending_art = str(uuid4())
-                internal_art = str(uuid4())
-                db.add_all(
-                    [
-                        Artifact(
-                            id=cf_art,
-                            tenant_id=1,
-                            owner_id=1,
-                            run_id=sp_run.id,
-                            publication_key="pub-space-ready-1",
-                            filename="blackboard-rfc.md",
-                            media_type="text/markdown",
-                            byte_size=4096,
-                            sha256="e" * 64,
-                            storage_key=f"space/{cf_art}",
-                            source=ArtifactOrigin.GENERATED.value,
-                            visibility=ArtifactVisibility.DELIVERABLE.value,
-                            state=ArtifactState.READY.value,
-                            status=1,
-                            is_deleted=0,
-                        ),
-                        Artifact(
-                            id=pending_art,
-                            tenant_id=1,
-                            owner_id=1,
-                            run_id=sp_run.id,
-                            publication_key="pub-space-pending-1",
-                            filename="draft-not-ready.md",
-                            media_type="text/markdown",
-                            byte_size=128,
-                            sha256="f" * 64,
-                            storage_key=f"space/{pending_art}",
-                            source=ArtifactOrigin.GENERATED.value,
-                            visibility=ArtifactVisibility.DELIVERABLE.value,
-                            state=ArtifactState.PENDING.value,
-                            status=1,
-                            is_deleted=0,
-                        ),
-                        Artifact(
-                            id=internal_art,
-                            tenant_id=1,
-                            owner_id=1,
-                            run_id=sp_run.id,
-                            publication_key="pub-space-internal-1",
-                            filename="secret-internal-notes.md",
-                            media_type="text/markdown",
-                            byte_size=256,
-                            sha256="1" * 64,
-                            storage_key=f"space/{internal_art}",
-                            source=ArtifactOrigin.GENERATED.value,
-                            visibility=ArtifactVisibility.INTERNAL.value,
-                            state=ArtifactState.READY.value,
-                            status=1,
-                            is_deleted=0,
-                        ),
-                    ]
-                )
-                await db.flush()
-                db.add_all(
-                    [
-                        CollabFile(
-                            id=str(uuid4()),
-                            tenant_id=1,
-                            space_id=space_id,
-                            artifact_id=cf_art,
-                            filename="blackboard-rfc.md",
-                            media_type="text/markdown",
-                            byte_size=4096,
-                            version_no=1,
-                            is_latest=True,
-                            source_type=SpaceFileSource.AGENT_GENERATED.value,
-                            producer_user_id=1,
-                            producer_agent_id=None,
-                            run_id=sp_run.id,
-                            change_summary="汇总三类作用域黑板字段与 SSE 事件契约",
-                            status=1,
-                            is_deleted=0,
-                        ),
-                        CollabFile(
-                            id=str(uuid4()),
-                            tenant_id=1,
-                            space_id=space_id,
-                            artifact_id=pending_art,
-                            filename="draft-not-ready.md",
-                            media_type="text/markdown",
-                            byte_size=128,
-                            version_no=1,
-                            is_latest=True,
-                            source_type=SpaceFileSource.AGENT_GENERATED.value,
-                            producer_user_id=1,
-                            producer_agent_id=None,
-                            run_id=sp_run.id,
-                            change_summary="未就绪草稿不应泄露",
-                            status=1,
-                            is_deleted=0,
-                        ),
-                        CollabFile(
-                            id=str(uuid4()),
-                            tenant_id=1,
-                            space_id=space_id,
-                            artifact_id=internal_art,
-                            filename="secret-internal-notes.md",
-                            media_type="text/markdown",
-                            byte_size=256,
-                            version_no=1,
-                            is_latest=True,
-                            source_type=SpaceFileSource.AGENT_GENERATED.value,
-                            producer_user_id=1,
-                            producer_agent_id=None,
-                            run_id=sp_run.id,
-                            change_summary="受限内部文件不应泄露",
-                            status=1,
-                            is_deleted=0,
-                        ),
-                    ]
-                )
-
-        # 非成员不可访问
-        deny = await env.client.get(f"/api/v2/spaces/{space_id}/blackboard", headers=env.auth("outsider"))
-        assert deny.status_code == 404
-
-        ok = await env.client.get(f"/api/v2/spaces/{space_id}/blackboard", headers=env.auth("owner"))
-        assert ok.status_code == 200
-        data = ok.json()
-        assert data["scope_kind"] == "space"
-        assert data["space_id"] == space_id
-        assert data["space_title"] == "架构评审群"
-        assert data["fingerprint"]
-        assert data["topic_digest"] is None
-        assert len(data["active_tasks"]) == 1
-        assert data["active_tasks"][0]["relation"] == "space_task"
-        assert data["active_tasks"][0]["status_label"] == "整理上下文中"
-        assert len(data["related_topics"]) == 1
-        assert data["related_topics"][0]["title"] == "黑板方案讨论"
-        assert data["related_topics"][0]["busy_state"] == "running"
-        assert data["related_topics"][0]["goal"] == "确定黑板接口契约"
-        assert data["related_topics"][0]["latest_conclusion"] == "已确认采用统一结构化黑板快照"
-        assert len(data["shared_files"]) == 1
-        assert data["shared_files"][0]["filename"] == "blackboard-rfc.md"
-        assert data["shared_files"][0]["sandbox_path"] == "/input/blackboard-rfc.md"
-        assert data["shared_files"][0]["change_summary"] == "汇总三类作用域黑板字段与 SSE 事件契约"
-        assert data["rendered_prompt"]
-        # 验证未就绪（PENDING）与内部受限（INTERNAL）文件绝不泄露至空间黑板
-        leaked_names = {item["filename"] for item in data["shared_files"]}
-        assert "draft-not-ready.md" not in leaked_names
-        assert "secret-internal-notes.md" not in leaked_names
-
-        # 验证群执行态 RunContextProvider 注入的三块黑板文档（含新增 collab_space_blackboard_topics）与 rendered_prompt 严格逐字同源
-        async with env.sessions.begin() as db:
-            with tenant_scope(1):
-                observer_run = await create_run(
-                    db,
-                    1,
-                    session_id=topic.id,
-                    thread_id=topic.thread_id,
-                    space_id=space_id,
-                    triggered_by_user_id=1,
-                    agent_id=None,
-                    agent_system_prompt="",
-                    agent_max_output_tokens=2048,
-                    model_id=1,
-                    input_text="查看群内当前黑板态势",
-                    request_key="space-run-observer-1",
-                    allow_thread_queue=True,
-                )
-        async with env.sessions() as db:
-            obs_db = await db.get(AgentRun, observer_run.id)
-            model_db = await db.get(ModelCatalog, 1)
-            assert obs_db is not None and model_db is not None
-            space_docs = {
-                doc.source: doc.content
-                for provider in iter_run_context_providers()
-                for contrib in await provider(db, obs_db, catalog_model=model_db, resume=False)
-                for doc in contrib.documents
-            }
-            assert "collab_space_blackboard_tasks" in space_docs
-            assert "collab_space_blackboard_topics" in space_docs
-            assert "collab_space_files" in space_docs
-            assert space_docs["collab_space_blackboard_tasks"] in data["rendered_prompt"]
-            assert space_docs["collab_space_blackboard_topics"] in data["rendered_prompt"]
-            assert space_docs["collab_space_files"] in data["rendered_prompt"]
-            assert '目标="确定黑板接口契约"' in space_docs["collab_space_blackboard_topics"]
-            assert '进展="已确认采用统一结构化黑板快照"' in space_docs["collab_space_blackboard_topics"]
-            assert "/input/blackboard-rfc.md" in space_docs["collab_space_files"]
-            assert observer_run.id not in space_docs["collab_space_blackboard_tasks"]
-
-
-@pytest.mark.anyio
 async def test_sse_blackboard_push_dedupe_and_ag_ui_sequence_continuity(tmp_path: Path) -> None:
     """验证主运行 SSE 推送 y-point.blackboard、按 fingerprint 去重且严格不破坏 AG-UI 帧序号连续性。"""
     register_session_plugins()
@@ -1015,200 +575,6 @@ async def test_sse_blackboard_push_dedupe_and_ag_ui_sequence_continuity(tmp_path
         assert second_bb["pending_inbox_count"] == 1
         assert second_bb["topic_digest"] is None
         assert "黑板状态已刷新" in second_bb["rendered_prompt"]
-
-
-@pytest.mark.anyio
-async def test_task_list_dag_fields_inheritance_and_delegation_binding(tmp_path: Path) -> None:
-    """验证 TaskListItemOut DAG 字段透传、跨轮继承保留与 delegate_to_agent/子运行交付物回流绑定。"""
-    register_delegation_plugins()
-
-    # 1. 纯函数验证 DAG 字段校验与跨轮继承保留
-    raw_snapshot = {
-        "version": 1,
-        "revision": 3,
-        "items": [
-            {
-                "id": "1",
-                "title": "收集资料",
-                "status": "completed",
-                "parent_id": None,
-                "depends_on": [],
-                "assigned_run_ids": ["run-a"],
-                "deliverable_artifact_ids": ["art-a"],
-            },
-            {
-                "id": "2",
-                "title": "合同违约金审查",
-                "status": "in_progress",
-                "parent_id": "1",
-                "depends_on": ["1"],
-                "assigned_run_ids": ["run-b"],
-                "deliverable_artifact_ids": ["art-b"],
-            },
-        ],
-    }
-    dto = TaskListSnapshotOut.model_validate(raw_snapshot)
-    assert dto.items[1].parent_id == "1"
-    assert dto.items[1].depends_on == ["1"]
-    assert dto.items[1].assigned_run_ids == ["run-b"]
-    assert dto.items[1].deliverable_artifact_ids == ["art-b"]
-
-    inherited = prepare_inherited_task_list(raw_snapshot, RunState.FAILED)
-    assert inherited is not None
-    assert inherited["items"][1]["parent_id"] == "1"
-    assert inherited["items"][1]["depends_on"] == ["1"]
-    assert inherited["items"][1]["assigned_run_ids"] == ["run-b"]
-    assert inherited["items"][1]["deliverable_artifact_ids"] == ["art-b"]
-
-    # 2. 真实 delegate_to_agent 绑定 assigned_run_ids + 子运行终态回流绑定 deliverable_artifact_ids
-    async with v2_test_env(tmp_path, db_name="dag_bind.db", seed_default_model=True, seed_default_agent=True) as env:
-        sess = (await env.client.post("/api/v2/sessions", json={"title": "DAG 委派绑定"}, headers=env.auth("admin"))).json()
-        async with env.sessions.begin() as db:
-            with tenant_scope(1):
-                parent = await create_run(
-                    db,
-                    1,
-                    session_id=sess["id"],
-                    thread_id=sess["thread_id"],
-                    agent_id=1,
-                    agent_config_version=1,
-                    agent_system_prompt="",
-                    agent_temperature=0.3,
-                    agent_max_output_tokens=2048,
-                    model_id=1,
-                    input_text="请分步核查合同条款",
-                    request_key="dag-parent-1",
-                )
-                parent = await claim_run(db, parent.id)
-                parent_id = parent.id
-                parent_lease = parent.lease_token or ""
-                await db.execute(
-                    update(AgentRun)
-                    .where(AgentRun.id == parent_id)
-                    .values(
-                        task_list={
-                            "version": 1,
-                            "revision": 1,
-                            "items": [
-                                {"id": "1", "title": "合同违约金审查", "status": "in_progress", "parent_id": None, "depends_on": []},
-                                {"id": "2", "title": "汇总审查结论", "status": "pending", "parent_id": None, "depends_on": ["1"]},
-                            ],
-                        }
-                    )
-                )
-
-        tool_ctx = ToolContext(
-            sessions=env.sessions,
-            run_id=parent_id,
-            owner_id=1,
-            lease_token=parent_lease,
-            settings=AppSettings(),
-        )
-        deleg_tool = make_delegation_tool(tool_ctx, allowed_agent_ids=None, allow_ad_hoc=True)
-        with tenant_scope(1):
-            raw_result = await deleg_tool.function(
-                SimpleNamespace(deps=tool_ctx, tool_call_id="call-dag-1"),
-                tasks=[
-                    {
-                        "agent_id": None,
-                        "role": "法务助理",
-                        "task": "合同违约金审查",
-                        "instruction": "请核查合同第 8 条违约金比例上限。",
-                    }
-                ],
-                background=True,
-                wait="all",
-            )
-        parsed = json.loads(raw_result)
-        child_run_id = parsed["dispatched"][0]["run_id"]
-
-        # 检查父运行通过 HTTP 返回的 task_list 已写入 assigned_run_ids
-        parent_out = (await env.client.get(f"/api/v2/runs/{parent_id}", headers=env.auth("admin"))).json()
-        step1 = parent_out["task_list"]["items"][0]
-        assert child_run_id in step1["assigned_run_ids"]
-
-        # 子运行完成并产出交付物，触发 on_delegation_run_state_changed 回流 deliverable_artifact_ids
-        child_art_id = str(uuid4())
-        async with env.sessions.begin() as db:
-            with tenant_scope(1):
-                child = await claim_run(db, child_run_id)
-                db.add(
-                    Artifact(
-                        id=child_art_id,
-                        tenant_id=1,
-                        owner_id=1,
-                        run_id=child.id,
-                        publication_key="child-pub-1",
-                        filename="违约金核查报告.md",
-                        media_type="text/markdown",
-                        byte_size=1024,
-                        sha256="c" * 64,
-                        storage_key=f"gen/{child_art_id}",
-                        source=ArtifactOrigin.GENERATED.value,
-                        visibility=ArtifactVisibility.DELIVERABLE.value,
-                        state=ArtifactState.READY.value,
-                        status=1,
-                        is_deleted=0,
-                    )
-                )
-                await db.flush()
-                done_child = await complete_run(db, child.id, child.lease_token or "", final_text="违约金核查已完成。")
-                await on_delegation_run_state_changed(db, done_child, RunState.COMPLETED, shanghai_now(naive=True))
-
-        parent_out_after = (await env.client.get(f"/api/v2/runs/{parent_id}", headers=env.auth("admin"))).json()
-        step1_after = parent_out_after["task_list"]["items"][0]
-        assert child_run_id in step1_after["assigned_run_ids"]
-        assert child_art_id in step1_after["deliverable_artifact_ids"]
-
-        # RunOut.from_run 对缺少分项 Token 属性的对象安全回退 0
-        stub = type(
-            "StubRun",
-            (),
-            {
-                "id": "r-stub",
-                "model_id": 1,
-                "agent_id": 1,
-                "session_id": None,
-                "space_id": None,
-                "triggered_by_user_id": None,
-                "credential_actor_id": None,
-                "trigger_message_seq": None,
-                "handoff_from_run_id": None,
-                "handoff_reason": None,
-                "parent_run_id": None,
-                "display_name": None,
-                "trigger_source": "user",
-                "execution_mode": "sync",
-                "agent_config_version": 1,
-                "agent_thinking_mode": "auto",
-                "agent_builtin_capabilities": [],
-                "workspace_mode": "shared",
-                "model_timeout_seconds": 60,
-                "tool_timeout_seconds": 30,
-                "max_queue_wait_seconds": 300,
-                "queue_expires_at": None,
-                "model_call_count": 1,
-                "reported_total_tokens": 100,
-                "require_mcp_approval": False,
-                "tool_call_count": 0,
-                "thread_id": "t-stub",
-                "state": RunState.COMPLETED,
-                "execution_phase": "terminal",
-                "active_interrupt_kind": None,
-                "version": 1,
-                "task_list": None,
-                "failure_code": None,
-                "create_time": shanghai_now(naive=True),
-                "update_time": shanghai_now(naive=True),
-            },
-        )()
-        stub_out = RunOut.from_run(stub, 0)
-        assert (
-            stub_out.reported_input_tokens,
-            stub_out.reported_cached_input_tokens,
-            stub_out.reported_output_tokens,
-            stub_out.reported_reasoning_tokens,
-        ) == (0, 0, 0, 0)
 
 
 @pytest.mark.anyio

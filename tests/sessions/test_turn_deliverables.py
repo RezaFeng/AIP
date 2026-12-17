@@ -223,18 +223,23 @@ async def test_workspace_output_auto_publishes_deliverables_and_skips_readonly(t
             # 1. 未触发沙箱获取（was_acquired=False）时零冷启动直接返回空
             assert await publish_workspace_output_deliverables(env.sessions, run, lease, [cap], settings=settings) == []
 
-            # 2. 在 /workspace/output/ 写入合法交付物（含编辑覆写、嵌套目录），以及应被忽略的草稿/不支持后缀/空文件
+            # 2. 在 /workspace/output/ 写入合法交付物（含编辑覆写、嵌套目录与同名嵌套防重名），以及应被忽略的草稿/隐藏文件/不支持后缀/空文件
             await workspace.write_bytes("/workspace/scratch.md", b"internal scratch not in output")
             await workspace.write_bytes("/workspace/output/plan.md", b"# Plan v1")
             await workspace.write_bytes("/workspace/output/plan.md", b"# Plan v2\nFinal deliverable.")
+            await workspace.write_bytes("/workspace/output/report.md", "# 报告\n结论".encode("utf-8"))
+            await workspace.write_bytes("/workspace/output/sub/report.md", "# 附表\n明细".encode("utf-8"))
             await workspace.write_bytes("/workspace/output/nested/metrics.csv", b"k,v\nusers,120\n")
+            await workspace.write_bytes("/workspace/output/.hidden.md", b"ignore")
             await workspace.write_bytes("/workspace/output/ignored.exe", b"binary")
             await workspace.write_bytes("/workspace/output/empty.md", b"")
 
             published = await publish_workspace_output_deliverables(env.sessions, run, lease, [cap], settings=settings)
             by_name = {item["filename"]: item for item in published}
-            assert set(by_name) == {"plan.md", "metrics.csv"}
+            assert set(by_name) == {"plan.md", "report.md", "sub-report.md", "metrics.csv"}
             assert by_name["plan.md"]["source_path"] == "output/plan.md"
+            assert by_name["report.md"]["source_path"] == "output/report.md"
+            assert by_name["sub-report.md"]["source_path"] == "output/sub/report.md"
             assert by_name["metrics.csv"]["source_path"] == "output/nested/metrics.csv"
 
             async with env.sessions() as db:

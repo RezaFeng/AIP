@@ -7,15 +7,18 @@ from datetime import timedelta
 from pathlib import Path
 from uuid import uuid4
 
+from pydantic_ai.exceptions import ModelRetry
 import pytest
 from sqlalchemy import text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from app.core.custom_exception import CustomException
 from app.core.enums.artifact import ArtifactVisibility
 from app.core.enums.common import UserRole
 from app.core.enums.model import ModelDefaultSlot
 from app.core.enums.run import InterruptKind, RunState
 from app.core.settings import AppSettings, AutomationSettings
+from app.models.auth import Admin
 from app.models.automation import Automation
 from app.models.base import shanghai_now
 from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionTool
@@ -31,9 +34,12 @@ from app.services.harness.engine import execute_text_run
 from app.services.mcp.bindings import mcp_model_tool_name
 from app.services.runs.interrupts import persist_interrupt
 from app.services.runs.lifecycle import claim_run, fail_run
-from app.services.spaces.automations import launch_space_automation_run
+from app.services.sessions.service import create_space_topic_session
+from app.services.sessions.workspace_tasks import _make_dispatch_workspace_task_tool
+from app.services.spaces.automations import _validate_space_automation_agent, launch_space_automation_run
 from app.services.spaces.streaming import drain_space_events, queue_space_event
 from app.services.tools.assembly import make_worker_tool_resolver
+from app.services.tools.registry import ToolContext
 from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls
 from tests.support.v2 import TestUserSpec, v2_test_env
 
@@ -840,3 +846,97 @@ async def test_space_automation_interval_reuse_internal_error_advances_without_p
             assert await dispatch_due_automations(env.sessions, settings=AppSettings()) == 0
         finally:
             register_space_automation_launcher(launch_space_automation_run)
+
+
+@pytest.mark.anyio
+async def test_automation_session_isolation_and_disabled_delegator_validation(tmp_path: Path):
+    """验证自动任务专属会话禁止人工 POST /messages（409）与 dispatch_space_task（ModelRetry），以及委托人账号停用校验。"""
+    async with v2_test_env(
+        tmp_path,
+        db_name="spaces-automation-isolation.db",
+        users=_AUTO_USERS[:2],
+        seed_default_model=True,
+        seed_default_agent=True,
+    ) as env:
+        client = env.client
+        alice_h = env.auth("auto-alice")
+
+        spec_id = (
+            await client.post(
+                "/api/v2/agents",
+                headers=alice_h,
+                json={"name": "巡检专员", "system_prompt": "你是巡检专员", "default_model_id": 1, "visibility": "public"},
+            )
+        ).json()["id"]
+        space_id = (
+            await client.post(
+                "/api/v2/spaces",
+                headers=alice_h,
+                json={
+                    "title": "自动任务会话隔离测试群",
+                    "default_model_id": 1,
+                    "auto_respond_mode": "mention_only",
+                    "member_user_ids": [2],
+                    "agents": [{"agent_id": spec_id}],
+                },
+            )
+        ).json()["id"]
+
+        # 创建一个自动任务专属会话
+        async with env.sessions() as db:
+            auto_session = await create_space_topic_session(
+                db,
+                space_id=space_id,
+                creator_id=1,
+                agent_id=None,
+                model_id=1,
+                title="[自动任务] 每日巡检",
+                automation_id=str(uuid4()),
+            )
+            await db.commit()
+
+        # 1) POST /messages 显式指定自动任务专属会话 -> 409
+        bad_post = await client.post(
+            f"/api/v2/spaces/{space_id}/messages",
+            headers={**alice_h, "Idempotency-Key": str(uuid4())},
+            json={
+                "content": "试图混入自动任务会话",
+                "mention_space_assistant": True,
+                "session_id": auto_session.id,
+            },
+        )
+        assert bad_post.status_code == 409, bad_post.text
+
+        # 2) dispatch_space_task 显式指定自动任务专属会话 -> ModelRetry
+        m_ok = await client.post(
+            f"/api/v2/spaces/{space_id}/messages",
+            headers={**alice_h, "Idempotency-Key": str(uuid4())},
+            json={"content": "正常消息", "mention_space_assistant": True},
+        )
+        assert m_ok.status_code == 201
+        run_id = m_ok.json()["runs"][0]["run_id"]
+        tool_ctx = ToolContext(
+            run_id=run_id,
+            owner_id=1,
+            lease_token="test-lease",
+            sessions=env.sessions,
+            settings=AppSettings(),
+        )
+        dispatch_tool = _make_dispatch_workspace_task_tool(tool_ctx)
+        with pytest.raises(ModelRetry, match="自动任务专属会话"):
+            await dispatch_tool.function(
+                None,
+                prompt="不要派发到自动任务会话",
+                agent_id=None,
+                session_id=auto_session.id,
+                topic_title=None,
+            )
+
+        # 3) _validate_space_automation_agent：委托人账号停用 -> 409 SPACE_CREDENTIAL_DELEGATOR_DISABLED
+        async with env.sessions() as db:
+            await db.execute(update(Admin).where(Admin.id == 1).values(status=0))
+            await db.commit()
+            with pytest.raises(CustomException) as exc_info:
+                await _validate_space_automation_agent(db, space_id, spec_id)
+            assert exc_info.value.status_code == 409
+            assert exc_info.value.error_code == "SPACE_CREDENTIAL_DELEGATOR_DISABLED"

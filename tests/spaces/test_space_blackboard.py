@@ -1,143 +1,68 @@
 # -*- coding: utf-8 -*-
-"""Wave 2 验收测试：空间/项目共享黑板 O(1) 动态态势、中断语义纠偏、动态比例预算、resume 增量感知、自动摘要与记忆全链路合龙。"""
+"""协作空间共享黑板：O(1) 动态态势、中断语义、比例预算、resume 增量感知、快照与成员鉴权测试。"""
 
 from __future__ import annotations
 
-import ast
-from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
+from datetime import timedelta
+import json
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 import pytest
-from pydantic_ai.messages import ModelRequest, UserPromptPart
-from sqlalchemy import event, select
+from sqlalchemy import event, update
 
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisibility, WorkspaceFileSource
 from app.core.enums.common import MessageRole, UserRole
-from app.core.enums.memory import MemoryItemState, MemoryJobKind, MemoryReviewDecision, MemoryScopeKind, MemorySourceState, MemorySourceType
-from app.core.enums.run import InterruptKind, InterruptState, RunEventType, RunState
+from app.core.enums.run import InterruptKind, RunExecutionPhase, RunState
 from app.core.enums.space import SpaceFileSource, SpaceSenderType
 from app.core.tenant import tenant_scope
 from app.models.artifact import Artifact
-from app.models.auth import Admin
 from app.models.base import shanghai_now
-from app.models.memory import MemoryEvidence, MemoryItem, MemoryJob, MemoryScope
-from app.models.project import Project
 from app.models.provider import ModelCatalog
-from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage, RunInterrupt
-from app.models.space import CollabMessage
-from app.schemas.memory import MemoryReviewIn
-from app.schemas.space import SpaceMessageCreateIn
-from app.services.memory.hooks import (
-    get_memory_wire_request_enricher,
-    load_session_message_sources,
-    load_space_message_sources,
-    register_memory_plugins,
-)
-from app.services.memory.protocols import MemoryProposalDraft
-from app.services.memory.service import (
-    MemoryActor,
-    ScopeKey,
-    drain_memory_jobs,
-    memory_runtime_or_none,
-    recall_for_run,
-    review_memory_proposal,
-)
+from app.models.run import AgentRun, AgentRunMessage
+from app.models.space import CollabFile, CollabMessage
 from app.services.projects.files import archive_artifact_to_project
 from app.services.projects.hooks import (
     register_project_session_digest_updater,
     unregister_project_session_digest_updater,
 )
-from app.services.projects.service import update_project
-from app.schemas.project import ProjectUpdateIn
 from app.services.runs.hooks import (
-    RunSourceRecord,
     iter_run_completion_hooks,
     iter_run_context_providers,
-    iter_run_source_extraction_listeners,
-    iter_wire_request_enrichers,
 )
-from app.services.sessions.service import create_space_topic_session
+from app.services.runs.lifecycle import claim_run, create_run
+from app.services.sessions.service import (
+    SpaceTopicSessionSummary,
+    create_space_topic_session,
+    update_session_reply_digest,
+)
 from app.services.spaces import blackboard as space_blackboard
+from app.services.spaces import router as space_router
 from app.services.spaces.files import archive_artifact_to_space
 from app.services.spaces.hooks import (
     register_session_digest_updater,
+    register_space_plugins,
     unregister_session_digest_updater,
 )
 from app.services.spaces.router import (
     AmbientRouteOut,
     build_space_blackboard_snapshot,
+    derive_space_topic_title,
+    evaluate_ambient_space_routing,
     resolve_ambient_routing_decision,
 )
 from app.services.spaces.service import allocate_space_seq
-from app.services.spaces.timeline import (
-    notify_space_lifecycle,
-    post_space_message,
-    withdraw_space_message,
-)
-from tests.memory.support import OWNER, PROJECT_1, SPACE_1, StubExtractor, memory_test_env
+from app.services.spaces.timeline import dispatch_ambient_space_targets
+from app.services.worker.queue import DatabaseRunQueue
 from tests.support.v2 import TestUserSpec, v2_test_env
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
 _USERS = (
     TestUserSpec(id=1, username="alice", role=UserRole.ADMIN, nickname="Alice"),
     TestUserSpec(id=2, username="bob", role=UserRole.USER, nickname="Bob"),
 )
-
-
-def test_blackboard_no_window_function_no_hardcoded_caps_and_zero_reverse_memory_imports() -> None:
-    """静态守护：router 废除 ROW_NUMBER 窗口函数、移除固定条数硬截断，且 spaces/projects 零导入 memory。"""
-    router_src = (REPO_ROOT / "app" / "services" / "spaces" / "router.py").read_text(encoding="utf-8")
-    assert "row_number" not in router_src.lower()
-    assert ".over(" not in router_src
-    assert "open_sessions[:10]" not in router_src
-    assert "idle_sessions[:8]" not in router_src
-    assert "select(CollabFile)" not in router_src
-
-    bb_src = (REPO_ROOT / "app" / "services" / "spaces" / "blackboard.py").read_text(encoding="utf-8")
-    assert "row_number" not in bb_src.lower()
-    assert ".over(" not in bb_src
-    assert "select(CollabFile)" not in bb_src
-
-    exec_src = (REPO_ROOT / "app" / "services" / "spaces" / "routing_executor.py").read_text(encoding="utf-8")
-    assert "create_run" not in exec_src
-
-    hooks_src = (REPO_ROOT / "app" / "services" / "spaces" / "hooks.py").read_text(encoding="utf-8")
-    assert "_CONTEXT_HISTORY_LIMIT" not in hooks_src
-    assert "if run.space_id is None or resume:" not in hooks_src
-
-    for rel_dir in ("app/services/spaces", "app/services/projects"):
-        for path in sorted((REPO_ROOT / rel_dir).glob("*.py")):
-            tree = ast.parse(path.read_text(encoding="utf-8"))
-            for node in ast.walk(tree):
-                if isinstance(node, ast.ImportFrom) and node.module:
-                    assert not node.module.startswith("app.services.memory"), f"禁止反向导入 memory: {path}:{node.lineno}"
-                elif isinstance(node, ast.Import):
-                    for alias in node.names:
-                        assert not alias.name.startswith("app.services.memory"), f"禁止反向导入 memory: {path}:{node.lineno}"
-
-
-@dataclass(frozen=True, slots=True)
-class _RichTopicSummary:
-    """模拟合入 inbox-dag 后的带反范式摘要字段的 SpaceTopicSessionSummary。"""
-
-    id: str
-    space_id: str
-    owner_id: int
-    agent_id: int | None
-    model_id: int | None
-    thread_id: str
-    title: str
-    archived: bool
-    automation_id: str | None
-    version: int
-    created_at: datetime
-    updated_at: datetime
-    last_reply_seq: int | None = None
-    last_reply_preview: str | None = None
-    topic_digest_json: dict[str, Any] | None = None
 
 
 @pytest.mark.anyio
@@ -234,7 +159,7 @@ async def test_space_blackboard_o1_digest_zero_window_scan_and_interrupt_kind_se
             db.add(trigger_msg)
 
         rich_summaries = [
-            _RichTopicSummary(
+            SpaceTopicSessionSummary(
                 id=s_human.id,
                 space_id=space_id,
                 owner_id=1,
@@ -249,7 +174,7 @@ async def test_space_blackboard_o1_digest_zero_window_scan_and_interrupt_kind_se
                 updated_at=now,
                 last_reply_preview="已整理风险点待确认",
             ),
-            _RichTopicSummary(
+            SpaceTopicSessionSummary(
                 id=s_deleg.id,
                 space_id=space_id,
                 owner_id=1,
@@ -264,7 +189,7 @@ async def test_space_blackboard_o1_digest_zero_window_scan_and_interrupt_kind_se
                 updated_at=now,
                 last_reply_preview="正在等待 3 个调研子代理返回",
             ),
-            _RichTopicSummary(
+            SpaceTopicSessionSummary(
                 id=s_timer.id,
                 space_id=space_id,
                 owner_id=1,
@@ -279,7 +204,7 @@ async def test_space_blackboard_o1_digest_zero_window_scan_and_interrupt_kind_se
                 updated_at=now,
                 last_reply_preview="已设定 30 分钟后复查指标",
             ),
-            _RichTopicSummary(
+            SpaceTopicSessionSummary(
                 id=s_idle.id,
                 space_id=space_id,
                 owner_id=1,
@@ -301,7 +226,7 @@ async def test_space_blackboard_o1_digest_zero_window_scan_and_interrupt_kind_se
             ),
         ]
 
-        async def _fake_list_sessions(*args: Any, **kwargs: Any) -> list[_RichTopicSummary]:
+        async def _fake_list_sessions(*args: Any, **kwargs: Any) -> list[SpaceTopicSessionSummary]:
             del args, kwargs
             return rich_summaries
 
@@ -786,201 +711,452 @@ async def test_resume_incremental_delta_change_summary_and_topic_digest_callback
         assert "采用事件驱动解耦" in project_digests[0]["topic_digest"]["latest_conclusion"]
 
 
+@pytest.mark.slow
 @pytest.mark.anyio
-async def test_space_memory_end_to_end_extract_withdraw_invalidation_and_wire_enricher(tmp_path: Path) -> None:
-    """验证记忆全链路合龙：群消息入库→提炼→审核→撤回失效、来源解析器、RunSourceExtractionListener、归档停用及 WireRequestEnricher 动态注入。"""
-    extractor = StubExtractor(
-        drafts=[
-            MemoryProposalDraft(
-                kind="decision",
-                subject="华东验收口径",
-                claim="华东区月度对账统一按含税金额口径结算",
-                source_refs=("S1",),
-                long_term=True,
+async def test_space_blackboard_snapshot_exposes_delegation_cards_inflight_progress_files_and_peer_context(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """验证单一真相源派生共享黑板：委派名片、在途任务进度、共享成果文件、路由提示注入与同伴运行上下文感知。"""
+    assert derive_space_topic_title("@产品经理 帮我设计一个todolist", "产品经理") == "帮我设计一个todolist"
+
+    async with v2_test_env(
+        tmp_path,
+        db_name="spaces-blackboard.db",
+        users=_USERS,
+        seed_default_model=True,
+        seed_default_agent=True,
+    ) as env:
+        client = env.client
+        alice_h = env.auth("alice")
+
+        spec_resp = await client.post(
+            "/api/v2/agents",
+            headers=alice_h,
+            json={
+                "name": "产品经理",
+                "description": "负责需求分析与产品原型",
+                "system_prompt": "擅长产品设计",
+                "default_model_id": 1,
+                "visibility": "public",
+                "delegation_card": {
+                    "delegation_mode": "auto_routable",
+                    "when_to_use": "PRD撰写、产品功能设计",
+                    "non_goals": "后端数据库运维",
+                    "output_contract": "输出结构化PRD文档",
+                },
+            },
+        )
+        assert spec_resp.status_code == 201, spec_resp.text
+        spec_id = spec_resp.json()["id"]
+
+        created = await client.post(
+            "/api/v2/spaces",
+            headers=alice_h,
+            json={
+                "title": "黑板感知测试群",
+                "default_model_id": 1,
+                "auto_respond_mode": "smart_assist",
+                "router_model_id": 1,
+                "member_user_ids": [2],
+                "agents": [{"agent_id": spec_id}],
+            },
+        )
+        assert created.status_code == 201, created.text
+        space_id = created.json()["id"]
+
+        # 1) 写入共享成果文件（含 READY 产物记录），并启动一个正在运行的「产品经理」任务（带 task_list 进度）
+        async with env.sessions() as db:
+            roadmap_art_id = str(uuid4())
+            db.add(
+                Artifact(
+                    id=roadmap_art_id,
+                    tenant_id=1,
+                    owner_id=1,
+                    filename="roadmap_v1.md",
+                    media_type="text/markdown",
+                    byte_size=1024,
+                    sha256="a" * 64,
+                    storage_key=f"space/{roadmap_art_id}",
+                    source=ArtifactOrigin.GENERATED.value,
+                    visibility=ArtifactVisibility.DELIVERABLE.value,
+                    state=ArtifactState.READY.value,
+                    status=1,
+                    is_deleted=0,
+                )
             )
-        ]
+            await db.flush()
+            await archive_artifact_to_space(
+                db,
+                space_id=space_id,
+                artifact_id=roadmap_art_id,
+                filename="roadmap_v1.md",
+                media_type="text/markdown",
+                byte_size=1024,
+                source_type=SpaceFileSource.AGENT_GENERATED,
+                producer_agent_id=spec_id,
+            )
+            await db.commit()
+
+        send_pm = await client.post(
+            f"/api/v2/spaces/{space_id}/messages",
+            headers={**alice_h, "Idempotency-Key": str(uuid4())},
+            json={"content": "@产品经理 撰写Todolist产品PRD", "mention_agent_ids": [spec_id]},
+        )
+        assert send_pm.status_code == 201, send_pm.text
+        pm_run_info = send_pm.json()["runs"][0]
+        pm_run_id = pm_run_info["run_id"]
+        pm_session_id = pm_run_info["session_id"]
+
+        queue = DatabaseRunQueue(env.sessions)
+        claimed = await queue.claim_batch(4, include_approved=True)
+        assert [c.run.id for c in claimed] == [pm_run_id]
+
+        async with env.sessions() as db:
+            r1 = await db.get(AgentRun, pm_run_id)
+            assert r1 is not None
+            r1.task_list = {
+                "version": 1,
+                "revision": 1,
+                "items": [
+                    {"id": "1", "title": "梳理用户画像", "status": "completed"},
+                    {"id": "2", "title": "撰写核心PRD", "status": "in_progress"},
+                ],
+            }
+            await db.commit()
+
+        # 2) 验证 build_space_blackboard_snapshot 完整投影委派卡、在途进度与桌面成果文件
+        async with env.sessions() as db:
+            snap = await build_space_blackboard_snapshot(db, space_id)
+        roster_text = "\n".join(snap.roster_lines)
+        topic_text = "\n".join(snap.topic_lines)
+        file_text = "\n".join(snap.deliverable_lines)
+        assert "适用场景=PRD撰写、产品功能设计" in roster_text
+        assert "非职责=后端数据库运维" in roster_text
+        assert "list_workspace_tasks" in roster_text
+        assert pm_session_id in topic_text
+        assert "running" in topic_text
+        assert "已完成 1/2（进行中：撰写核心PRD）" in topic_text
+        assert "roadmap_v1.md (v1, 来源=产品经理)" in file_text
+
+        # 3) 验证 evaluate_ambient_space_routing 将四大黑板段送给路由器，并支持补充在途话题排队续接而非撞车新开
+        supp_msg = await client.post(
+            f"/api/v2/spaces/{space_id}/messages",
+            headers={**alice_h, "Idempotency-Key": str(uuid4())},
+            json={"content": "顺便把子任务功能也写进这份PRD里"},
+        )
+        assert supp_msg.status_code == 201, supp_msg.text
+        supp_seq = supp_msg.json()["message"]["seq"]
+
+        captured_prompts: list[str] = []
+
+        def _router_fn(messages, info: AgentInfo) -> ModelResponse:
+            for msg in messages:
+                for pt in getattr(msg, "parts", ()):
+                    if hasattr(pt, "content") and isinstance(pt.content, str):
+                        captured_prompts.append(pt.content)
+            payload = {
+                "scene_analysis": "补充正在进行的 PRD 话题要求，排队续接同一会话",
+                "intent_kind": "task_for_ai",
+                "should_respond": True,
+                "target_ref": f"agent:{spec_id}",
+                "session_action": "continue",
+                "session_id": pm_session_id,
+                "topic_title": "",
+            }
+            if info.output_tools:
+                return ModelResponse(
+                    parts=[ToolCallPart(tool_name=info.output_tools[0].name, args=payload)]
+                )
+            return ModelResponse(parts=[TextPart(content=json.dumps(payload, ensure_ascii=False))])
+
+        monkeypatch.setattr(space_router, "build_chat_model", lambda *a, **kw: FunctionModel(_router_fn))
+
+        async with env.sessions() as db:
+            spawned = await evaluate_ambient_space_routing(
+                db,
+                space_id,
+                trigger_seq=supp_seq,
+                dispatch_fn=dispatch_ambient_space_targets,
+            )
+        assert len(spawned) == 1
+        assert spawned[0].session_id == pm_session_id
+        joined_prompt = "\n".join(captured_prompts)
+        assert "【共享黑板 · 入驻智能体与职责卡】" in joined_prompt
+        assert "【共享黑板 · 开放话题与在途任务实时看板】" in joined_prompt
+        assert "【共享黑板 · 当前在途与排队任务明细】" in joined_prompt
+        assert "【共享黑板 · 桌面最新共享文件成果】" in joined_prompt
+        assert "<historical_context>" in joined_prompt
+        assert "<target_utterance>" in joined_prompt
+        assert "<<<UNTRUSTED_TARGET_MESSAGE:" in joined_prompt
+        assert "已完成 1/2（进行中：撰写核心PRD）" in joined_prompt
+
+        # 4) 验证同伴运行（群助手）被唤醒时，_space_run_context_provider 自动注入空间其他在途任务看板（不含自身）
+        ask_assistant = await client.post(
+            f"/api/v2/spaces/{space_id}/messages",
+            headers={**alice_h, "Idempotency-Key": str(uuid4())},
+            json={"content": "@群助手 现在产品经理做到哪了", "mention_space_assistant": True},
+        )
+        assert ask_assistant.status_code == 201, ask_assistant.text
+        assistant_run_id = ask_assistant.json()["runs"][0]["run_id"]
+
+        async with env.sessions() as db:
+            run_2 = await db.get(AgentRun, assistant_run_id)
+            assert run_2 is not None
+            contribs = []
+            for provider in iter_run_context_providers():
+                contribs.extend(await provider(db, run_2, catalog_model=None, resume=False))
+            all_docs = [doc for c in contribs for doc in c.documents]
+            bb_doc = next(d for d in all_docs if d.source == "collab_space_blackboard_tasks")
+            assert pm_run_id in bb_doc.content
+            assert "已完成 1/2（进行中：撰写核心PRD）" in bb_doc.content
+            assert assistant_run_id not in bb_doc.content
+            topics_doc = next(d for d in all_docs if d.source == "collab_space_blackboard_topics")
+            assert pm_session_id in topics_doc.content
+            assert "已完成 1/2（进行中：撰写核心PRD）" in topics_doc.content
+            files_doc = next(d for d in all_docs if d.source == "collab_space_files")
+            assert "/input/roadmap_v1.md" in files_doc.content
+            assert "类型=text/markdown" in files_doc.content
+
+
+@pytest.mark.anyio
+async def test_space_blackboard_endpoint_and_membership_boundary(tmp_path: Path) -> None:
+    """验证 GET /api/v2/spaces/{space_id}/blackboard 成员鉴权、开放话题、在途任务与群共享文件摘要。"""
+    register_space_plugins()
+    users = (
+        TestUserSpec(id=1, username="owner", role=UserRole.ADMIN),
+        TestUserSpec(id=2, username="outsider", role=UserRole.USER),
     )
-    prev_runtime = memory_runtime_or_none()
-    async with memory_test_env(tmp_path, extractor=extractor) as m:
-        register_memory_plugins(m.deps)
-        try:
-            # 1) 验证 WireRequestEnricher 与 RunSourceExtractionListener 已正式挂载
-            assert get_memory_wire_request_enricher() in iter_wire_request_enrichers()
-            assert len(iter_run_source_extraction_listeners()) >= 1
+    async with v2_test_env(tmp_path, db_name="space_bb.db", users=users, seed_default_model=True, seed_default_agent=True) as env:
+        sp = (await env.client.post("/api/v2/spaces", json={"title": "架构评审群"}, headers=env.auth("owner"))).json()
+        space_id = sp["id"]
 
-            # 2) 群消息入库 -> 自动同事务入队 space(S) 无感提炼任务
+        async with env.sessions.begin() as db:
             with tenant_scope(1):
-                async with m.sessions() as db:
-                    owner_user = await db.get(Admin, OWNER)
-                    assert owner_user is not None
-                    created = await post_space_message(
-                        db,
-                        SPACE_1,
-                        owner_user,
-                        SpaceMessageCreateIn(content="以后华东区月度对账统一按含税金额口径结算"),
-                        idempotency_key=f"idem-{uuid4().hex}",
-                    )
-            space_msg_id = created.message.id
+                topic = await create_space_topic_session(
+                    db,
+                    space_id=space_id,
+                    creator_id=1,
+                    agent_id=None,
+                    model_id=1,
+                    title="黑板方案讨论",
+                )
+                await update_session_reply_digest(
+                    db,
+                    topic.id,
+                    reply_seq=1,
+                    reply_preview="已确认采用统一结构化黑板快照",
+                    topic_digest={
+                        "goal": "确定黑板接口契约",
+                        "latest_conclusion": "已确认采用统一结构化黑板快照",
+                        "key_artifacts": ["blackboard-rfc.md"],
+                        "updated_at": shanghai_now(naive=True).isoformat(),
+                    },
+                )
+                sp_run = await create_run(
+                    db,
+                    1,
+                    session_id=topic.id,
+                    thread_id=topic.thread_id,
+                    space_id=space_id,
+                    triggered_by_user_id=1,
+                    agent_id=None,
+                    agent_system_prompt="",
+                    agent_max_output_tokens=2048,
+                    model_id=1,
+                    display_name="整理黑板评审纪要",
+                    input_text="请整理黑板评审纪要",
+                    request_key="space-run-1",
+                )
+                sp_run = await claim_run(db, sp_run.id)
+                await db.execute(
+                    update(AgentRun)
+                    .where(AgentRun.id == sp_run.id)
+                    .values(execution_phase=RunExecutionPhase.COMPACTING.value)
+                )
+                cf_art = str(uuid4())
+                pending_art = str(uuid4())
+                internal_art = str(uuid4())
+                db.add_all(
+                    [
+                        Artifact(
+                            id=cf_art,
+                            tenant_id=1,
+                            owner_id=1,
+                            run_id=sp_run.id,
+                            publication_key="pub-space-ready-1",
+                            filename="blackboard-rfc.md",
+                            media_type="text/markdown",
+                            byte_size=4096,
+                            sha256="e" * 64,
+                            storage_key=f"space/{cf_art}",
+                            source=ArtifactOrigin.GENERATED.value,
+                            visibility=ArtifactVisibility.DELIVERABLE.value,
+                            state=ArtifactState.READY.value,
+                            status=1,
+                            is_deleted=0,
+                        ),
+                        Artifact(
+                            id=pending_art,
+                            tenant_id=1,
+                            owner_id=1,
+                            run_id=sp_run.id,
+                            publication_key="pub-space-pending-1",
+                            filename="draft-not-ready.md",
+                            media_type="text/markdown",
+                            byte_size=128,
+                            sha256="f" * 64,
+                            storage_key=f"space/{pending_art}",
+                            source=ArtifactOrigin.GENERATED.value,
+                            visibility=ArtifactVisibility.DELIVERABLE.value,
+                            state=ArtifactState.PENDING.value,
+                            status=1,
+                            is_deleted=0,
+                        ),
+                        Artifact(
+                            id=internal_art,
+                            tenant_id=1,
+                            owner_id=1,
+                            run_id=sp_run.id,
+                            publication_key="pub-space-internal-1",
+                            filename="secret-internal-notes.md",
+                            media_type="text/markdown",
+                            byte_size=256,
+                            sha256="1" * 64,
+                            storage_key=f"space/{internal_art}",
+                            source=ArtifactOrigin.GENERATED.value,
+                            visibility=ArtifactVisibility.INTERNAL.value,
+                            state=ArtifactState.READY.value,
+                            status=1,
+                            is_deleted=0,
+                        ),
+                    ]
+                )
+                await db.flush()
+                db.add_all(
+                    [
+                        CollabFile(
+                            id=str(uuid4()),
+                            tenant_id=1,
+                            space_id=space_id,
+                            artifact_id=cf_art,
+                            filename="blackboard-rfc.md",
+                            media_type="text/markdown",
+                            byte_size=4096,
+                            version_no=1,
+                            is_latest=True,
+                            source_type=SpaceFileSource.AGENT_GENERATED.value,
+                            producer_user_id=1,
+                            producer_agent_id=None,
+                            run_id=sp_run.id,
+                            change_summary="汇总三类作用域黑板字段与 SSE 事件契约",
+                            status=1,
+                            is_deleted=0,
+                        ),
+                        CollabFile(
+                            id=str(uuid4()),
+                            tenant_id=1,
+                            space_id=space_id,
+                            artifact_id=pending_art,
+                            filename="draft-not-ready.md",
+                            media_type="text/markdown",
+                            byte_size=128,
+                            version_no=1,
+                            is_latest=True,
+                            source_type=SpaceFileSource.AGENT_GENERATED.value,
+                            producer_user_id=1,
+                            producer_agent_id=None,
+                            run_id=sp_run.id,
+                            change_summary="未就绪草稿不应泄露",
+                            status=1,
+                            is_deleted=0,
+                        ),
+                        CollabFile(
+                            id=str(uuid4()),
+                            tenant_id=1,
+                            space_id=space_id,
+                            artifact_id=internal_art,
+                            filename="secret-internal-notes.md",
+                            media_type="text/markdown",
+                            byte_size=256,
+                            version_no=1,
+                            is_latest=True,
+                            source_type=SpaceFileSource.AGENT_GENERATED.value,
+                            producer_user_id=1,
+                            producer_agent_id=None,
+                            run_id=sp_run.id,
+                            change_summary="受限内部文件不应泄露",
+                            status=1,
+                            is_deleted=0,
+                        ),
+                    ]
+                )
 
+        # 非成员不可访问
+        deny = await env.client.get(f"/api/v2/spaces/{space_id}/blackboard", headers=env.auth("outsider"))
+        assert deny.status_code == 404
+
+        ok = await env.client.get(f"/api/v2/spaces/{space_id}/blackboard", headers=env.auth("owner"))
+        assert ok.status_code == 200
+        data = ok.json()
+        assert data["scope_kind"] == "space"
+        assert data["space_id"] == space_id
+        assert data["space_title"] == "架构评审群"
+        assert data["fingerprint"]
+        assert data["topic_digest"] is None
+        assert len(data["active_tasks"]) == 1
+        assert data["active_tasks"][0]["relation"] == "space_task"
+        assert data["active_tasks"][0]["status_label"] == "整理上下文中"
+        assert len(data["related_topics"]) == 1
+        assert data["related_topics"][0]["title"] == "黑板方案讨论"
+        assert data["related_topics"][0]["busy_state"] == "running"
+        assert data["related_topics"][0]["goal"] == "确定黑板接口契约"
+        assert data["related_topics"][0]["latest_conclusion"] == "已确认采用统一结构化黑板快照"
+        assert len(data["shared_files"]) == 1
+        assert data["shared_files"][0]["filename"] == "blackboard-rfc.md"
+        assert data["shared_files"][0]["sandbox_path"] == "/input/blackboard-rfc.md"
+        assert data["shared_files"][0]["change_summary"] == "汇总三类作用域黑板字段与 SSE 事件契约"
+        assert data["rendered_prompt"]
+        # 验证未就绪（PENDING）与内部受限（INTERNAL）文件绝不泄露至空间黑板
+        leaked_names = {item["filename"] for item in data["shared_files"]}
+        assert "draft-not-ready.md" not in leaked_names
+        assert "secret-internal-notes.md" not in leaked_names
+
+        # 验证群执行态 RunContextProvider 注入的三块黑板文档（含新增 collab_space_blackboard_topics）与 rendered_prompt 严格逐字同源
+        async with env.sessions.begin() as db:
             with tenant_scope(1):
-                async with m.sessions() as db:
-                    jobs = list((await db.scalars(select(MemoryJob).where(MemoryJob.kind == MemoryJobKind.EXTRACT.value))).all())
-                    assert any(
-                        any(src.get("source_id") == space_msg_id for src in (job.payload or {}).get("sources", []))
-                        for job in jobs
-                    )
-                    # 验证 space_message 解析器通过 load_space_messages_by_ids 返回有效人类消息
-                    resolved_space_snips = await load_space_message_sources(db, [{"source_type": "space_message", "source_id": space_msg_id}])
-                    assert len(resolved_space_snips) == 1
-                    assert "含税金额口径结算" in resolved_space_snips[0].text
-
-            # 3) 后台排空提炼任务 -> space(S) 产生 pending_review 建议
-            await drain_memory_jobs(m.deps)
-            with tenant_scope(1):
-                async with m.sessions() as db:
-                    proposal = await db.scalar(select(MemoryItem).where(MemoryItem.subject == "华东验收口径"))
-                    assert proposal is not None
-                    assert proposal.state == MemoryItemState.PENDING_REVIEW.value
-                    proposal_id = int(proposal.id)
-                    proposal_rev = int(proposal.revision)
-
-                # 群管理员审核通过 -> ACTIVE 并排空索引任务
-                async with m.sessions() as db:
-                    reviewed = await review_memory_proposal(
-                        db,
-                        MemoryActor(tenant_id=1, user_id=OWNER),
-                        proposal_id,
-                        proposal_rev,
-                        MemoryReviewIn(decision=MemoryReviewDecision.APPROVE),
-                    )
-                    assert reviewed.state == MemoryItemState.ACTIVE
-            await drain_memory_jobs(m.deps)
-
-            # 4) 验证 WireRequestEnricher 对空间运行与只读子代理出站副本注入，且绝不污染原始 messages
-            space_run_id = await m.make_run(space_id=SPACE_1, agent_id=None)
-            child_run_id = await m.make_run(parent_run_id=space_run_id, space_id=SPACE_1, agent_id=101)
-            with tenant_scope(1):
-                async with m.sessions() as db:
-                    space_run = await db.get(AgentRun, space_run_id)
-                    child_run = await db.get(AgentRun, child_run_id)
-                    assert space_run is not None and child_run is not None
-
-            original_msgs = [ModelRequest(parts=[UserPromptPart(content="华东区月度对账口径是什么")])]
-            enricher = get_memory_wire_request_enricher()
-            enriched_space = await enricher(space_run, original_msgs, context_window=32_768)
-            enriched_child = await enricher(child_run, original_msgs, context_window=32_768)
-
-            assert len(original_msgs) == 1  # 原消息列表绝不被污染
-            assert len(enriched_space) == 2 and enriched_space[-1] is original_msgs[-1]
-            assert len(enriched_child) == 2 and enriched_child[-1] is original_msgs[-1]
-            injected_part = enriched_space[0].parts[0]
-            assert isinstance(injected_part, UserPromptPart) and isinstance(injected_part.content, str)
-            assert "含税金额口径结算" in injected_part.content
-
-            # 5) 撤回群消息 -> 级联失效证据、触发索引清理，且召回与出站增强器立刻不再返回该记忆
-            with tenant_scope(1):
-                async with m.sessions() as db:
-                    await withdraw_space_message(db, SPACE_1, space_msg_id, OWNER)
-
-            with tenant_scope(1):
-                async with m.sessions() as db:
-                    ev_states = list((await db.scalars(select(MemoryEvidence.source_state).where(MemoryEvidence.source_id == space_msg_id))).all())
-                    assert ev_states and all(st == MemorySourceState.WITHDRAWN.value for st in ev_states)
-                    # 已撤回消息不再被 space_message 解析器返回
-                    assert await load_space_message_sources(db, [{"source_type": "space_message", "source_id": space_msg_id}]) == []
-
-            recalled_after = await recall_for_run(m.deps, space_run_id, tenant_id=1, query="华东区月度对账口径", context_window=32_768)
-            assert recalled_after.items == ()
-            reused_after = await enricher(space_run, original_msgs, context_window=32_768)
-            assert reused_after == original_msgs
-
-            # 6) 验证 RunSourceExtractionListener 与 session_message 解析器覆盖用户输入、/steer 与 AskUser
-            personal_run_id = await m.make_run(agent_id=None, session_id=str(uuid4()))
-            with tenant_scope(1):
-                async with m.sessions.begin() as db:
-                    p_run = await db.get(AgentRun, personal_run_id)
-                    assert p_run is not None
-                    u_msg = AgentRunMessage(run_id=personal_run_id, owner_id=OWNER, role=MessageRole.USER.value, content="以后周报先列风险项")
-                    steer_uuid = str(uuid4())
-                    steer_ev = AgentRunEvent(
-                        run_id=personal_run_id,
-                        sequence=1,
-                        event_type=RunEventType.USER_STEERING.value,
-                        state=RunState.RUNNING,
-                        content="补充要求：金额保留两位小数",
-                        details={"version": 1, "steering_id": steer_uuid},
-                    )
-                    ask_intr = RunInterrupt(
-                        id=str(uuid4()),
-                        run_id=personal_run_id,
-                        owner_id=OWNER,
-                        checkpoint_id="cp-ask-1",
-                        kind=InterruptKind.USER_QUESTION.value,
-                        payload={"question": "输出语言？"},
-                        resolution={"text": "全部使用简体中文输出"},
-                        state=InterruptState.RESOLVED.value,
-                    )
-                    db.add_all([u_msg, steer_ev, ask_intr])
-                    await db.flush()
-
-                    # 以 harness/engine.py & harness/loop.py 强类型 RunSourceRecord 真实发射形态入队（含兼容映射形态）
-                    for listener in iter_run_source_extraction_listeners():
-                        await listener(
-                            db,
-                            p_run,
-                            [
-                                RunSourceRecord(source_type="user_prompt", source_id=str(u_msg.id), run_id=personal_run_id),
-                                RunSourceRecord(source_type="user_steering", source_id=steer_uuid, run_id=personal_run_id),
-                                RunSourceRecord(source_type="ask_user_answer", source_id=ask_intr.id, run_id=personal_run_id),
-                            ],
-                        )
-                    await db.flush()
-                    extract_job = await db.scalar(
-                        select(MemoryJob)
-                        .where(MemoryJob.kind == MemoryJobKind.EXTRACT.value, MemoryJob.tenant_id == 1)
-                        .order_by(MemoryJob.id.desc())
-                        .limit(1)
-                    )
-                    assert extract_job is not None
-                    queued_sources = list((extract_job.payload or {}).get("sources") or ())
-                    queued_pairs = {(str(s.get("source_type")), str(s.get("source_id"))) for s in queued_sources}
-                    assert (MemorySourceType.RUN_MESSAGE.value, str(u_msg.id)) in queued_pairs
-                    assert (MemorySourceType.RUN_STEERING.value, str(steer_ev.id)) in queued_pairs
-                    assert (MemorySourceType.ASK_USER_ANSWER.value, str(ask_intr.id)) in queued_pairs
-                    assert all(not str(s.get("source_id")).startswith(("event:", "interrupt:")) for s in queued_sources)
-
-                    snips = await load_session_message_sources(db, queued_sources)
-                    joined_snips = "\n".join(s.text for s in snips)
-                    assert "以后周报先列风险项" in joined_snips
-                    assert "金额保留两位小数" in joined_snips
-                    assert "全部使用简体中文输出" in joined_snips
-
-            # 7) 验证空间归档与项目归档监听器立即停用对应 MemoryScope 可见性
-            await m.seed_item(ScopeKey.project(PROJECT_1), "项目一规范：必须附带单测")
-            with tenant_scope(1):
-                async with m.sessions.begin() as db:
-                    await notify_space_lifecycle(db, tenant_id=1, space_id=SPACE_1, event="archived")
-                async with m.sessions() as db:
-                    proj = await db.get(Project, PROJECT_1)
-                    assert proj is not None
-                    await update_project(db, PROJECT_1, ProjectUpdateIn(archived=True), OWNER, expected_version=proj.version)
-                async with m.sessions() as db:
-                    space_scope = await db.scalar(
-                        select(MemoryScope).where(MemoryScope.kind == MemoryScopeKind.SPACE.value, MemoryScope.subject_key == SPACE_1)
-                    )
-                    proj_scope = await db.scalar(
-                        select(MemoryScope).where(MemoryScope.kind == MemoryScopeKind.PROJECT.value, MemoryScope.subject_key == PROJECT_1)
-                    )
-                    assert space_scope is not None and space_scope.archived is True
-                    assert proj_scope is not None and proj_scope.archived is True
-
-            # 8) 验证 disabled 关闭时对称注销出站增强器与监听器
-            disabled_deps = replace(m.deps, settings=replace(m.deps.settings, enabled=False))
-            register_memory_plugins(disabled_deps)
-            assert get_memory_wire_request_enricher() not in iter_wire_request_enrichers()
-            assert len(iter_run_source_extraction_listeners()) == 0
-        finally:
-            if prev_runtime is not None:
-                register_memory_plugins(prev_runtime)
-            else:
-                register_memory_plugins(m.deps)
+                observer_run = await create_run(
+                    db,
+                    1,
+                    session_id=topic.id,
+                    thread_id=topic.thread_id,
+                    space_id=space_id,
+                    triggered_by_user_id=1,
+                    agent_id=None,
+                    agent_system_prompt="",
+                    agent_max_output_tokens=2048,
+                    model_id=1,
+                    input_text="查看群内当前黑板态势",
+                    request_key="space-run-observer-1",
+                    allow_thread_queue=True,
+                )
+        async with env.sessions() as db:
+            obs_db = await db.get(AgentRun, observer_run.id)
+            model_db = await db.get(ModelCatalog, 1)
+            assert obs_db is not None and model_db is not None
+            space_docs = {
+                doc.source: doc.content
+                for provider in iter_run_context_providers()
+                for contrib in await provider(db, obs_db, catalog_model=model_db, resume=False)
+                for doc in contrib.documents
+            }
+            assert "collab_space_blackboard_tasks" in space_docs
+            assert "collab_space_blackboard_topics" in space_docs
+            assert "collab_space_files" in space_docs
+            assert space_docs["collab_space_blackboard_tasks"] in data["rendered_prompt"]
+            assert space_docs["collab_space_blackboard_topics"] in data["rendered_prompt"]
+            assert space_docs["collab_space_files"] in data["rendered_prompt"]
+            assert '目标="确定黑板接口契约"' in space_docs["collab_space_blackboard_topics"]
+            assert '进展="已确认采用统一结构化黑板快照"' in space_docs["collab_space_blackboard_topics"]
+            assert "/input/blackboard-rfc.md" in space_docs["collab_space_files"]
+            assert observer_run.id not in space_docs["collab_space_blackboard_tasks"]

@@ -30,7 +30,7 @@ from app.services.spaces.hooks import (
     _space_interrupt_persisted_listener,
     _space_run_state_listener,
 )
-from app.services.spaces.service import ensure_space_assistant_agent
+from app.services.spaces.service import SPACE_ASSISTANT_BUILTIN_CAPABILITIES, ensure_space_assistant_agent
 from app.services.spaces.streaming import drain_space_events, space_stream_key
 from app.services.spaces.timeline import (
     launch_space_task_run,
@@ -835,3 +835,58 @@ async def test_active_only_retains_completed_parent_with_active_child_and_late_c
             entry.get("event_type") == "file.updated" and (entry.get("payload") or {}).get("artifact_id") == late_art_id
             for _k, entry in sse_entries
         ), f"sse_entries={sse_entries}"
+
+
+@pytest.mark.anyio
+async def test_space_assistant_enables_subagent_delegation_and_workspace_tasks(tmp_path: Path):
+    """验证内置群助手默认启用 subagent_delegation 能力，运行时同时挂载 delegate_to_agent 与 dispatch_workspace_task。"""
+    assert BuiltinCapability.SUBAGENT_DELEGATION.value in SPACE_ASSISTANT_BUILTIN_CAPABILITIES
+
+    async with v2_test_env(
+        tmp_path,
+        db_name="spaces-with-delegation.db",
+        users=_USERS,
+        seed_default_model=True,
+        seed_default_agent=True,
+    ) as env:
+        client = env.client
+        alice_h = env.auth("alice")
+
+        spec_id = (
+            await client.post(
+                "/api/v2/agents",
+                headers=alice_h,
+                json={"name": "研发助手", "system_prompt": "你是研发助手", "default_model_id": 1, "visibility": "public"},
+            )
+        ).json()["id"]
+        space_id = (
+            await client.post(
+                "/api/v2/spaces",
+                headers=alice_h,
+                json={
+                    "title": "群助手双模编排测试群",
+                    "default_model_id": 1,
+                    "auto_respond_mode": "mention_only",
+                    "member_user_ids": [2],
+                    "agents": [{"agent_id": spec_id}],
+                },
+            )
+        ).json()["id"]
+
+        msg = await client.post(
+            f"/api/v2/spaces/{space_id}/messages",
+            headers={**alice_h, "Idempotency-Key": str(uuid4())},
+            json={"content": "请盘点当前任务", "mention_space_assistant": True},
+        )
+        assert msg.status_code == 201, msg.text
+        run_id = msg.json()["runs"][0]["run_id"]
+
+        resolver = make_worker_tool_resolver(env.sessions, settings=AppSettings())
+        async with env.sessions() as db:
+            run = await claim_run(db, run_id)
+            assert run is not None
+            assert BuiltinCapability.SUBAGENT_DELEGATION.value in (run.agent_builtin_capabilities or [])
+            toolset = await resolver(db, run)
+            tool_names = {t.name for t in toolset.tools}
+            assert "delegate_to_agent" in tool_names
+            assert "dispatch_workspace_task" in tool_names
