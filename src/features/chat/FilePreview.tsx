@@ -22,56 +22,22 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { artifactApi, type FileRef } from '@/api/chat';
+import type { FileRef } from '@/api/chat';
 import { EmptyState } from '@/components/EmptyState';
 import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
+import { artifactFileQueryOptions, isDocxFile, needsAllOfficeFonts } from './filePreviewPrefetch';
 import { Markdown } from './Markdown';
+import {
+  ensureAllOfficeFonts,
+  ensureOfficeFonts,
+  ensureOfficeFontsForDocxNames,
+} from './officeFonts';
 
 // Worker / WASM / 字体由 assets:viewer 安装在 public/file-viewer 下
 setDefaultFileViewerAssetBaseUrl(`${import.meta.env.BASE_URL}file-viewer/`);
 
-const OFFICE_FONTS_LINK_ID = 'nw-office-fonts';
-let officeFontsObserver: MutationObserver | null = null;
-
-/**
- * 按需在宿主页 Light DOM 注入自托管公文字体表（穿透 Shadow DOM 与 PDF Canvas），
- * 并确保其顺序始终位于 PDF 渲染器动态追加的 Noto Sans SC 回退样式之后，避免已托管公文字体被覆盖为黑体。
- */
-function ensureOfficeFontsStylesheet() {
-  const head = document.head;
-  if (!head) return;
-
-  let link = document.getElementById(OFFICE_FONTS_LINK_ID) as HTMLLinkElement | null;
-  if (!link) {
-    link = document.createElement('link');
-    link.id = OFFICE_FONTS_LINK_ID;
-    link.rel = 'stylesheet';
-    link.href = `${import.meta.env.BASE_URL}office-fonts/fonts.css`;
-    head.appendChild(link);
-  }
-
-  if (!officeFontsObserver) {
-    officeFontsObserver = new MutationObserver((mutations) => {
-      const current = document.getElementById(OFFICE_FONTS_LINK_ID);
-      if (!current || current === head.lastElementChild) return;
-      const hasPdfFallback = mutations.some((mutation) =>
-        Array.from(mutation.addedNodes).some(
-          (node) =>
-            node instanceof HTMLStyleElement &&
-            node.dataset.fileViewerPdfCjkFallbackFamily !== undefined,
-        ),
-      );
-      if (hasPdfFallback) {
-        head.appendChild(current);
-      }
-    });
-    officeFontsObserver.observe(head, { childList: true });
-  }
-}
-
-const isMarkdown = (name: string) => /\.(md|markdown)$/i.test(name);
 const extensionOf = (name: string) => name.split('.').pop()?.toUpperCase() ?? '';
 /** 表格底部有工作表标签栏，缩放控件需上移避让。 */
 const isSpreadsheet = (name: string) => /\.(xlsx?|xlsm|csv|tsv|ods)$/i.test(name);
@@ -88,6 +54,9 @@ const viewerOptions: ViewerOptions = {
   docx: {
     worker: false,
     awaitLayout: false,
+    reviewMode: 'final',
+    progressive: false,
+    renderYieldEveryMs: 0,
   },
   pdf: { toolbar: false, zoomToolbar: false },
   image: { rotation: false },
@@ -104,18 +73,15 @@ interface Props {
 export function FilePreview({ file, onDownload }: Props) {
   const stage = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    ensureOfficeFontsStylesheet();
-  }, []);
+    if (isDocxFile(file.filename)) {
+      ensureOfficeFonts(['times-new-roman']);
+    } else if (needsAllOfficeFonts(file.filename)) {
+      ensureAllOfficeFonts();
+    }
+  }, [file.filename]);
   // 每次重试都重新挂载预览器并生成新的 File，避免沿用已失效的数据
   const [attempt, setAttempt] = useState(0);
-  const source = useQuery({
-    queryKey: ['artifact-file', file.artifact_id],
-    queryFn: async () => {
-      const blob = await artifactApi.download(file.artifact_id);
-      return { blob, text: isMarkdown(file.filename) ? await blob.text() : undefined };
-    },
-    staleTime: Infinity,
-  });
+  const source = useQuery(artifactFileQueryOptions(file));
 
   const download = (
     <FloatButton title="下载" onClick={() => onDownload(file)}>
@@ -195,6 +161,19 @@ function DocumentView({ source, file: ref, stage, download, onRetry }: DocumentV
   const [searching, setSearching] = useState(false);
   const fullscreen = useFullscreen(stage);
   const zoom = state.zoom;
+
+  useEffect(() => {
+    const el = stage.current;
+    if (!el || !isDocxFile(ref.filename)) return;
+    const onDocxFonts = (event: Event) => {
+      const detail = (event as CustomEvent<{ fonts?: string[] }>).detail;
+      if (Array.isArray(detail?.fonts)) {
+        ensureOfficeFontsForDocxNames(detail.fonts);
+      }
+    };
+    el.addEventListener('nw-docx-fonts', onDocxFonts);
+    return () => el.removeEventListener('nw-docx-fonts', onDocxFonts);
+  }, [ref.filename, stage]);
 
   return (
     <>

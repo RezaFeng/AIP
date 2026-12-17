@@ -29,6 +29,7 @@ import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
 import { formatBytes, formatTime } from '@/utils/format';
+import { useFilePrefetcher } from '../filePreviewPrefetch';
 import { useSpaceCache, useSpaceFilesInfinite, useSpaceFileVersions } from './queries';
 
 type FileFilter = 'all' | SpaceFileSourceType;
@@ -76,6 +77,7 @@ export function SpaceFilesPanel({
   onOpenRun,
 }: Props) {
   const cache = useSpaceCache();
+  const prefetch = useFilePrefetcher();
   const [keyword, setKeyword] = useState('');
   const [debouncedKeyword, setDebouncedKeyword] = useState('');
   const [filter, setFilter] = useState<FileFilter>('all');
@@ -207,6 +209,10 @@ export function SpaceFilesPanel({
                     <button
                       type="button"
                       onClick={() => onPreview(spaceFileToRef(item))}
+                      onPointerEnter={() => prefetch.onEnter(spaceFileToRef(item))}
+                      onPointerLeave={prefetch.onLeave}
+                      onFocus={() => prefetch.onImmediate(spaceFileToRef(item))}
+                      onPointerDown={() => prefetch.onImmediate(spaceFileToRef(item))}
                       className="flex min-w-0 flex-1 cursor-pointer items-center gap-3 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     >
                       <span className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted">
@@ -379,6 +385,7 @@ function FileVersionList({
   file: SpaceFile;
   onPreviewVersion: (ver: SpaceFile) => void;
 }) {
+  const prefetch = useFilePrefetcher();
   const { data: versions = [], isPending } = useSpaceFileVersions(spaceId, file.id, true);
 
   const sortedVersions = useMemo(
@@ -446,6 +453,10 @@ function FileVersionList({
                     variant="ghost"
                     size="xs"
                     onClick={() => onPreviewVersion(ver)}
+                    onPointerEnter={() => prefetch.onEnter(spaceFileToRef(ver))}
+                    onPointerLeave={prefetch.onLeave}
+                    onFocus={() => prefetch.onImmediate(spaceFileToRef(ver))}
+                    onPointerDown={() => prefetch.onImmediate(spaceFileToRef(ver))}
                     className="h-6 shrink-0 px-2 text-xs text-muted-foreground hover:text-foreground"
                   >
                     查看

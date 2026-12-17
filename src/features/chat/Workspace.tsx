@@ -6,6 +6,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
+import { scheduleIdleWarmPreview } from './filePreviewPrefetch';
 import { subagentStateTone, TONE_DOT_CLASS, type SubagentThreadView } from './subagentStatus';
 
 /** 预览引擎体积大，不进入首屏包；工作区打开后空闲时预取，点击文件时无需再等待代码加载。 */
@@ -208,10 +209,7 @@ export function Workspace({
   uploadIds,
   onDownload,
 }: Props) {
-  useEffect(() => {
-    const idle = requestIdleCallback(() => void loadPreview());
-    return () => cancelIdleCallback(idle);
-  }, []);
+  useEffect(() => scheduleIdleWarmPreview(true), []);
 
   const rootItem: SidebarTabItem =
     tabs.section === 'subagents'

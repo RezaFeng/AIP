@@ -6,7 +6,7 @@ settings:
 
 patchedDependencies:
   '@file-viewer/docx@0.3.45':
-    hash: 7b6b54825b814612809f6723331c0b076de4ef8933912189a99e8fac92feccb8
+    hash: 3d0d4f9241335236d67222e20e6890dd2eb93c0bf617a74bccce712214e81158
     path: patches/@file-viewer__docx@0.3.45.patch
 
 importers:
@@ -31,6 +31,9 @@ importers:
       '@file-viewer/core':
         specifier: 3.4.2
         version: 3.4.2
+      '@file-viewer/docx':
+        specifier: 0.3.45
+        version: 0.3.45(patch_hash=3d0d4f9241335236d67222e20e6890dd2eb93c0bf617a74bccce712214e81158)
       '@file-viewer/preset-lite':
         specifier: 3.4.2
         version: 3.4.2
@@ -3973,7 +3976,7 @@ snapshots:
     dependencies:
       dompurify: 3.5.1
 
-  '@file-viewer/docx@0.3.45(patch_hash=7b6b54825b814612809f6723331c0b076de4ef8933912189a99e8fac92feccb8)':
+  '@file-viewer/docx@0.3.45(patch_hash=3d0d4f9241335236d67222e20e6890dd2eb93c0bf617a74bccce712214e81158)':
     dependencies:
       '@xmldom/xmldom': 0.9.12
       jszip: 3.10.2
@@ -4080,7 +4083,7 @@ snapshots:
     dependencies:
       '@file-viewer/core': 3.4.2
       '@file-viewer/doc': 3.4.2
-      '@file-viewer/docx': 0.3.45(patch_hash=7b6b54825b814612809f6723331c0b076de4ef8933912189a99e8fac92feccb8)
+      '@file-viewer/docx': 0.3.45(patch_hash=3d0d4f9241335236d67222e20e6890dd2eb93c0bf617a74bccce712214e81158)
       jszip: 3.10.2
 
   '@file-viewer/renderer-wordperfect@3.4.2':

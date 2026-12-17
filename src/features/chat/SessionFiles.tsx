@@ -23,6 +23,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { cn } from '@/lib/utils';
 import { formatBytes } from '@/utils/format';
 import { matchesKeyword } from '@/utils/search';
+import { useFilePrefetcher } from './filePreviewPrefetch';
 import type { SubagentTabTarget } from './Workspace';
 
 type SessionFileFilter = 'all' | 'generated' | 'uploads';
@@ -52,6 +53,7 @@ export function SessionFiles({
   onDownload,
   onOpenSubagent,
 }: Props) {
+  const prefetch = useFilePrefetcher();
   const [keyword, setKeyword] = useState('');
   const [filter, setFilter] = useState<SessionFileFilter>('all');
   const [batch, setBatch] = useState<{ key: string; limit: number }>({
@@ -177,6 +179,10 @@ export function SessionFiles({
                       disabled={!file.available}
                       title={file.filename}
                       onClick={() => file.available && onPreview(file)}
+                      onPointerEnter={() => prefetch.onEnter(file)}
+                      onPointerLeave={prefetch.onLeave}
+                      onFocus={() => prefetch.onImmediate(file)}
+                      onPointerDown={() => prefetch.onImmediate(file)}
                       className={cn(
                         'flex min-w-0 flex-1 items-center gap-3 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring',
                         file.available ? 'cursor-pointer' : 'cursor-not-allowed',

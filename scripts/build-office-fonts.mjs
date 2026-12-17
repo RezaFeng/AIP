@@ -211,7 +211,17 @@ async function main() {
     fs.rmSync(outRoot, { recursive: true, force: true });
     fs.mkdirSync(outRoot, { recursive: true });
 
-    const cssLines = [];
+    /** @type {Map<string, string[]>} */
+    const cssLinesBySlug = new Map();
+    const pushCssLine = (entrySlug, line) => {
+      const groupSlug = entrySlug.split('/')[0];
+      let list = cssLinesBySlug.get(groupSlug);
+      if (!list) {
+        list = [];
+        cssLinesBySlug.set(groupSlug, list);
+      }
+      list.push(line);
+    };
     let totalRawBytes = 0;
     let totalWoff2Bytes = 0;
     let totalSlices = 0;
@@ -237,7 +247,8 @@ async function main() {
 
         for (const family of entry.families) {
           const escapedFamily = family.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-          cssLines.push(
+          pushCssLine(
+            entry.slug,
             `@font-face{font-family:'${escapedFamily}';font-style:${entry.style};font-weight:${entry.weight};font-display:swap;src:url('./${relWoff2}') format('woff2');}`,
           );
         }
@@ -306,7 +317,8 @@ async function main() {
         const escapedFamily = family.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
         for (const slice of slices) {
           const rangeRule = slice.unicodeRange ? `unicode-range:${slice.unicodeRange};` : '';
-          cssLines.push(
+          pushCssLine(
+            entry.slug,
             `@font-face{font-family:'${escapedFamily}';font-style:${entry.style};font-weight:${entry.weight};font-display:swap;src:url('./${entry.slug}/${slice.file}') format('woff2');${rangeRule}}`,
           );
         }
@@ -318,16 +330,26 @@ async function main() {
       );
     }
 
-    const cssPath = path.join(outRoot, 'fonts.css');
-    const cssText = `${cssLines.join('\n')}\n`;
-    fs.writeFileSync(cssPath, cssText, 'utf-8');
-    const cssBytes = Buffer.byteLength(cssText, 'utf-8');
-    const cssGzipBytes = zlib.gzipSync(cssText).byteLength;
-    const totalRatio = ((1 - totalWoff2Bytes / totalRawBytes) * 100).toFixed(1);
+    let totalCssBytes = 0;
+    let totalCssGzipBytes = 0;
+    console.log('');
+    for (const [groupSlug, lines] of cssLinesBySlug) {
+      const cssPath = path.join(outRoot, `${groupSlug}.css`);
+      const cssText = `${lines.join('\n')}\n`;
+      fs.writeFileSync(cssPath, cssText, 'utf-8');
+      const cssBytes = Buffer.byteLength(cssText, 'utf-8');
+      const cssGzipBytes = zlib.gzipSync(cssText).byteLength;
+      totalCssBytes += cssBytes;
+      totalCssGzipBytes += cssGzipBytes;
+      console.log(
+        `[css] ${(groupSlug + '.css').padEnd(24)} ${(cssBytes / 1024).toFixed(1).padStart(6)} KB (gzip ${(cssGzipBytes / 1024).toFixed(1).padStart(5)} KB) | ${lines.length} rules`,
+      );
+    }
 
+    const totalRatio = ((1 - totalWoff2Bytes / totalRawBytes) * 100).toFixed(1);
     console.log('');
     console.log(
-      `总计：${FONT_ENTRIES.length} 个字面 | ${totalSlices} 个 woff2 文件 | ${formatMb(totalRawBytes)} -> ${formatMb(totalWoff2Bytes)} (-${totalRatio}%) | fonts.css ${(cssBytes / 1024).toFixed(1)} KB (gzip ${(cssGzipBytes / 1024).toFixed(1)} KB)`,
+      `总计：${FONT_ENTRIES.length} 个字面 | ${totalSlices} 个 woff2 文件 | ${formatMb(totalRawBytes)} -> ${formatMb(totalWoff2Bytes)} (-${totalRatio}%) | ${cssLinesBySlug.size} 个独立 CSS 共 ${(totalCssBytes / 1024).toFixed(1)} KB (gzip ${(totalCssGzipBytes / 1024).toFixed(1)} KB)`,
     );
   } finally {
     for (const file of tempFiles) {

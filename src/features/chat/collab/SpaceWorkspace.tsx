@@ -6,6 +6,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
+import { scheduleIdleWarmPreview } from '../filePreviewPrefetch';
 import { TONE_DOT_CLASS, type SubagentTone } from '../subagentStatus';
 
 const loadPreview = () => import('../FilePreview');
@@ -221,10 +222,7 @@ export function SpaceWorkspace({
   renderAutomationTab,
   onDownloadFile,
 }: Props) {
-  useEffect(() => {
-    const idle = requestIdleCallback(() => void loadPreview());
-    return () => cancelIdleCallback(idle);
-  }, []);
+  useEffect(() => scheduleIdleWarmPreview(true), []);
 
   const closeButton = (
     <Tooltip>

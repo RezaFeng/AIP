@@ -21,6 +21,7 @@
     "@assistant-ui/react-streamdown": "^0.3.23",
     "@base-ui/react": "^1.9.0",
     "@file-viewer/core": "3.4.2",
+    "@file-viewer/docx": "0.3.45",
     "@file-viewer/preset-lite": "3.4.2",
     "@file-viewer/preset-office": "3.4.2",
     "@file-viewer/react": "3.4.2",
