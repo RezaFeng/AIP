@@ -571,15 +571,16 @@ async def snapshot_run_mcp_tools(
         assert raw_connection is not None
         initial_per_user = is_per_user_identity_connection(raw_connection)
         initial_actor = eff_caller_id if initial_per_user else delegator_id
+        allow_skip_unpublished = graceful_degrade or public_shared_only or (initial_per_user and eff_caller_id != delegator_id)
         if raw_connection.owner_id != initial_actor:
             if not is_mcp_connection_published(raw_connection):
-                if graceful_degrade:
+                if allow_skip_unpublished:
                     continue
                 raise CustomException(status_code=409, custom_code=10005, detail=f"MCP 连接 #{raw_connection.id} 尚未发布")
             connection = project_mcp_connection_for_consumer(raw_connection, is_owner=False)
             proj_invalidity = inspect_connection_validity(connection)
             if proj_invalidity is not None:
-                if graceful_degrade:
+                if allow_skip_unpublished:
                     continue
                 raise CustomException(status_code=409, custom_code=10005, detail=f"MCP 连接 #{binding.connection_id}：{proj_invalidity.message}")
         else:
