@@ -65,9 +65,7 @@ function fallbackPath(pathname: string): string | null {
 }
 
 function invalidateTenantScopedQueries(queryClient: QueryClient) {
-  return queryClient.invalidateQueries({
-    predicate: (query) => query.queryKey[0] !== CURRENT_USER_KEY[0],
-  });
+  return queryClient.invalidateQueries();
 }
 
 /** 活动单位变化（本标签页、其他标签页或令牌被动换发）后刷新单位相关数据，并离开旧单位的资源详情页。 */

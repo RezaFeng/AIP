@@ -2,12 +2,10 @@ import { ReducedMotionConfig, useShouldReduceMotion } from '@animate-ui/react/ut
 import { CircleHelp } from 'lucide-react';
 import { motion } from 'motion/react';
 import type { KeyboardEvent, ReactNode } from 'react';
-import type { Visibility } from '@/api/extensions';
 import { PageFilters } from '@/components/PageShell';
 import { PaginationBar } from '@/components/PaginationBar';
 import { SearchInput } from '@/components/SearchInput';
 import { SegmentedControl } from '@/components/SegmentedControl';
-import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Label } from '@/components/ui/label';
 import { Select, SelectTrigger, SelectValue } from '@/components/ui/select';
@@ -15,7 +13,6 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { usePagination } from '@/hooks/usePagination';
-import { cn } from '@/lib/utils';
 
 export const extensionTabs = [
   { key: 'templates', label: '工作台模板', description: '按业务场景预置的工作台，一键创建。' },
@@ -93,26 +90,6 @@ export function FieldHint({
     </div>
   );
 }
-
-export const visibilityOptions: { value: Visibility; label: string }[] = [
-  { value: 'private', label: '仅自己' },
-  { value: 'public', label: '公开' },
-];
-
-/** 资源卡片上的可见范围标签。 */
-export const VisibilityTag = ({ visibility }: { visibility: Visibility }) => (
-  <Badge
-    variant="outline"
-    className={cn(
-      'font-normal',
-      visibility === 'public'
-        ? 'border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] text-[var(--nw-type-accent)]'
-        : 'border-border bg-muted text-muted-foreground',
-    )}
-  >
-    {visibilityOptions.find((o) => o.value === visibility)!.label}
-  </Badge>
-);
 
 export type Scope = 'mine' | 'shared';
 

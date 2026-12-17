@@ -16,21 +16,25 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
+import { usePermissions } from '@/features/auth/permissions';
 import { displayName, useCurrentUser } from '@/features/auth/useCurrentUser';
+import { OwnerScopeBadge, PublishStatusBadge, shareScopeLabel } from '@/features/governance/labels';
+import {
+  PublishGrantDrawer,
+  type PublishableAsset,
+} from '@/features/governance/PublishGrantDrawer';
 import { useAction } from '@/hooks/useAction';
 import { matchesKeyword } from '@/utils/search';
-import { CardGridSkeleton, ResourceCard, ResourceGrid, VisibilityTag } from '../ExtensionsLayout';
+import { CardGridSkeleton, ResourceCard, ResourceGrid } from '../ExtensionsLayout';
 import { AddConnectorDrawer } from './AddConnectorDrawer';
 import { ConnectorDrawer, type ConnectorDrawerTab } from './ConnectorDrawer';
-import {
-  bindingModeOf,
-  hasPersonalBinding,
-  USER_BINDING_MODE_LABELS,
-  visibilityOf,
-} from './connector';
+import { bindingModeOf, hasPersonalBinding, USER_BINDING_MODE_LABELS } from './connector';
 import { useConnectors, useRefreshConnectors } from './queries';
 
-type Overlay = { type: 'add' } | { type: 'detail'; id: number; tab?: ConnectorDrawerTab };
+type Overlay =
+  | { type: 'add' }
+  | { type: 'detail'; id: number; tab?: ConnectorDrawerTab }
+  | { type: 'publish'; id: number };
 
 const scopeOptions: SegmentedOption<McpConnectionScope>[] = [
   { value: 'all', label: '全部' },
@@ -40,14 +44,37 @@ const scopeOptions: SegmentedOption<McpConnectionScope>[] = [
   { value: 'bindable', label: '需绑定' },
 ];
 
-/** 连接器：支持全部 / 我的 / 公开 / 共享给我 / 需绑定筛选，以及所有者编辑与调用者个人绑定。 */
+function toPublishableConnection(connection: McpConnection): PublishableAsset {
+  const bindingMode = bindingModeOf(connection);
+  return {
+    resourceType: 'mcp_connection',
+    id: connection.id,
+    name: connection.name,
+    version: connection.version,
+    ownerScope: connection.owner_scope,
+    publishStatus: connection.publish_status,
+    publishedVersion: connection.published_version,
+    hasUnpublishedChanges: connection.has_unpublished_changes,
+    pendingTicketId: connection.pending_ticket_id,
+    shareScope: connection.share_scope,
+    canPublish: connection.can_publish,
+    canGrant: connection.can_grant,
+    mcpTools: connection.tools ?? [],
+    mcpHasStaticCredentials: Boolean(connection.has_credentials),
+    mcpPerUserMode: Boolean(connection.propagate_user_identity) || bindingMode !== 'none',
+  };
+}
+
+/** 连接器：支持全部 / 我的 / 公开 / 共享给我 / 需绑定筛选，所有者编辑、发布共享授权与调用者个人绑定。 */
 export function ConnectorsTab({ actionsHost }: { actionsHost: HTMLElement | null }) {
+  const { canCreateMcp } = usePermissions();
   const [scope, setScope] = useState<McpConnectionScope>('all');
   const [keyword, setKeyword] = useState('');
   const [overlay, setOverlay] = useState<Overlay>();
   const [overlayOpen, setOverlayOpen] = useState(false);
   const [sessionKey, setSessionKey] = useState(0);
   const { data: connectors = [], isPending } = useConnectors(scope);
+  const refresh = useRefreshConnectors();
 
   const openOverlay = (next: Overlay) => {
     setOverlay(next);
@@ -56,12 +83,13 @@ export function ConnectorsTab({ actionsHost }: { actionsHost: HTMLElement | null
   };
 
   const activeConnection =
-    overlay?.type === 'detail' ? connectors.find((c) => c.id === overlay.id) : undefined;
+    overlay && overlay.type !== 'add' ? connectors.find((c) => c.id === overlay.id) : undefined;
   const visible = connectors.filter((c) => matchesKeyword(keyword, c.name, c.url ?? ''));
 
   return (
     <>
       {actionsHost &&
+        canCreateMcp &&
         createPortal(
           <Button type="button" onClick={() => openOverlay({ type: 'add' })}>
             添加连接器
@@ -100,6 +128,7 @@ export function ConnectorsTab({ actionsHost }: { actionsHost: HTMLElement | null
         <ConnectorsEmpty
           scope={scope}
           filtered={keyword.trim() !== ''}
+          canCreate={canCreateMcp}
           onAdd={() => openOverlay({ type: 'add' })}
         />
       ) : (
@@ -112,6 +141,11 @@ export function ConnectorsTab({ actionsHost }: { actionsHost: HTMLElement | null
                 connection={connection}
                 onEdit={() => openOverlay({ type: 'detail', id: connection.id, tab: 'basic' })}
                 onBind={() => openOverlay({ type: 'detail', id: connection.id, tab: 'binding' })}
+                onPublish={
+                  connection.can_publish || connection.can_grant
+                    ? () => openOverlay({ type: 'publish', id: connection.id })
+                    : undefined
+                }
               />
             ) : (
               <ReadOnlyConnectorCard
@@ -125,6 +159,11 @@ export function ConnectorsTab({ actionsHost }: { actionsHost: HTMLElement | null
                   })
                 }
                 onBind={() => openOverlay({ type: 'detail', id: connection.id, tab: 'binding' })}
+                onPublish={
+                  connection.can_publish || connection.can_grant
+                    ? () => openOverlay({ type: 'publish', id: connection.id })
+                    : undefined
+                }
               />
             )
           }
@@ -138,10 +177,24 @@ export function ConnectorsTab({ actionsHost }: { actionsHost: HTMLElement | null
       />
       <ConnectorDrawer
         open={overlayOpen && overlay?.type === 'detail' && Boolean(activeConnection)}
-        connection={activeConnection}
+        connection={overlay?.type === 'detail' ? activeConnection : undefined}
         initialTab={overlay?.type === 'detail' ? overlay.tab : undefined}
         sessionKey={sessionKey}
         onOpenChange={setOverlayOpen}
+        onPublish={(conn) => openOverlay({ type: 'publish', id: conn.id })}
+      />
+      <PublishGrantDrawer
+        open={overlayOpen && overlay?.type === 'publish' && Boolean(activeConnection)}
+        asset={
+          overlay?.type === 'publish' && activeConnection
+            ? toPublishableConnection(activeConnection)
+            : undefined
+        }
+        sessionKey={sessionKey}
+        onOpenChange={setOverlayOpen}
+        onChanged={async () => {
+          await refresh();
+        }}
       />
     </>
   );
@@ -216,10 +269,12 @@ function MyConnectorCard({
   connection,
   onEdit,
   onBind,
+  onPublish,
 }: {
   connection: McpConnection;
   onEdit: () => void;
   onBind: () => void;
+  onPublish?: () => void;
 }) {
   const { data: me } = useCurrentUser();
   const refresh = useRefreshConnectors();
@@ -264,6 +319,7 @@ function MyConnectorCard({
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end">
             <DropdownMenuItem onClick={onEdit}>编辑</DropdownMenuItem>
+            {onPublish && <DropdownMenuItem onClick={onPublish}>发布与共享</DropdownMenuItem>}
             {bindable && <DropdownMenuItem onClick={onBind}>个人绑定</DropdownMenuItem>}
             <DropdownMenuSeparator />
             <DropdownMenuItem variant="destructive" onClick={() => void remove()}>
@@ -277,7 +333,13 @@ function MyConnectorCard({
       tag={
         <div className="flex shrink-0 items-center gap-1.5">
           <BindingTag connection={connection} />
-          <VisibilityTag visibility={visibilityOf(connection)} />
+          {connection.owner_scope === 'platform' && (
+            <OwnerScopeBadge scope={connection.owner_scope} />
+          )}
+          <PublishStatusBadge
+            status={connection.publish_status}
+            version={connection.published_version}
+          />
         </div>
       }
     />
@@ -288,13 +350,14 @@ function ReadOnlyConnectorCard({
   connection,
   onOpen,
   onBind,
+  onPublish,
 }: {
   connection: McpConnection;
   onOpen: () => void;
   onBind: () => void;
+  onPublish?: () => void;
 }) {
   const tools = connection.tools ?? [];
-  const visibility = visibilityOf(connection);
   const bindable = hasPersonalBinding(connection);
   const mode = bindingModeOf(connection);
 
@@ -308,9 +371,7 @@ function ReadOnlyConnectorCard({
         ? `${USER_BINDING_MODE_LABELS[mode]}绑定`
         : mode === 'oauth_redirect'
           ? USER_BINDING_MODE_LABELS[mode]
-          : visibility === 'public'
-            ? '平台公开连接器'
-            : '获共享连接器';
+          : shareScopeLabel(connection.share_scope);
 
   return (
     <ResourceCard
@@ -325,27 +386,25 @@ function ReadOnlyConnectorCard({
       }
       onOpen={onOpen}
       extra={
-        bindable ? (
-          <Button type="button" variant="outline" size="xs" onClick={onBind}>
-            个人绑定
-          </Button>
-        ) : undefined
+        <div className="flex items-center gap-1.5">
+          {onPublish && (
+            <Button type="button" variant="outline" size="xs" onClick={onPublish}>
+              分发授权
+            </Button>
+          )}
+          {bindable && (
+            <Button type="button" variant="outline" size="xs" onClick={onBind}>
+              个人绑定
+            </Button>
+          )}
+        </div>
       }
       description={formatToolsSummary(tools, '暂无可用工具')}
       meta={<StatusMeta enabled={connection.enabled} label={meta} />}
       tag={
         <div className="flex shrink-0 items-center gap-1.5">
           <BindingTag connection={connection} />
-          {visibility === 'public' ? (
-            <VisibilityTag visibility="public" />
-          ) : (
-            <Badge
-              variant="outline"
-              className="border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] font-normal text-[var(--nw-type-accent)]"
-            >
-              共享授权
-            </Badge>
-          )}
+          <OwnerScopeBadge scope={connection.owner_scope} />
         </div>
       }
     />
@@ -355,10 +414,12 @@ function ReadOnlyConnectorCard({
 function ConnectorsEmpty({
   scope,
   filtered,
+  canCreate,
   onAdd,
 }: {
   scope: McpConnectionScope;
   filtered: boolean;
+  canCreate: boolean;
   onAdd: () => void;
 }) {
   if (filtered) return <EmptyState description="没有匹配的连接器" />;
@@ -369,9 +430,11 @@ function ConnectorsEmpty({
     <EmptyState
       description="还没有连接器，接入业务系统的远端服务后，AI员工即可调用其中的工具"
       action={
-        <Button type="button" onClick={onAdd}>
-          添加连接器
-        </Button>
+        canCreate ? (
+          <Button type="button" onClick={onAdd}>
+            添加连接器
+          </Button>
+        ) : undefined
       }
     />
   );

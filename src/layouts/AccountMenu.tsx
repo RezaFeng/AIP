@@ -18,6 +18,7 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { SidebarMenu, SidebarMenuButton, SidebarMenuItem } from '@/components/ui/sidebar';
+import { isPlatformAdminUser } from '@/features/auth/permissions';
 import {
   displayName,
   useCurrentUser,
@@ -60,9 +61,8 @@ export function AccountMenu({ switchTo }: Props) {
   const name = displayName(user);
   const avatarName = (name || user.username || '我').trim();
   const activeTenant = tenants.find((tenant) => tenant.is_active) ?? tenants[0];
-  const subtitle = activeTenant
-    ? `${activeTenant.tenant_name} · ${roleLabel[user.role]}`
-    : roleLabel[user.role];
+  const userRoleText = isPlatformAdminUser(user) ? roleLabel.admin : roleLabel[user.role];
+  const subtitle = activeTenant ? `${activeTenant.tenant_name} · ${userRoleText}` : userRoleText;
 
   const handleSwitch = (tenantId: string) => {
     const target = tenants.find((tenant) => String(tenant.tenant_id) === tenantId);

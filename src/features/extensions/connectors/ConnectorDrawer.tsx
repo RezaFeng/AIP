@@ -1,5 +1,5 @@
 import { zodResolver } from '@hookform/resolvers/zod';
-import { AlertTriangle, RefreshCw } from 'lucide-react';
+import { AlertTriangle, RefreshCw, Share2 } from 'lucide-react';
 import { useState } from 'react';
 import { FormProvider, useForm } from 'react-hook-form';
 import { toast } from 'sonner';
@@ -19,11 +19,11 @@ import {
   SheetTitle,
 } from '@/components/ui/sheet';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { useCurrentUser } from '@/features/auth/useCurrentUser';
+import { usePermissions } from '@/features/auth/permissions';
+import { OwnerScopeBadge, PublishStatusBadge, shareScopeLabel } from '@/features/governance/labels';
 import { useAction } from '@/hooks/useAction';
 import { usePagination } from '@/hooks/usePagination';
 import { cn } from '@/lib/utils';
-import { VisibilityTag } from '../ExtensionsLayout';
 import { CallabilityTag } from './CallabilityTag';
 import { buildConnectionSchema, ConnectionFields } from './ConnectionFields';
 import { ConnectorBindingSection } from './ConnectorBindingSection';
@@ -36,8 +36,8 @@ import {
   hasPersonalBinding,
   TOOL_PAGE_SIZE,
   toolEffectOf,
-  visibilityOf,
   type ConnectionValues,
+  type ConnectorPrivilegeFlags,
 } from './connector';
 import { EffectTag } from './EffectTag';
 import { saveConnection, useRefreshConnectors } from './queries';
@@ -50,12 +50,20 @@ interface Props {
   initialTab?: ConnectorDrawerTab;
   sessionKey: number;
   onOpenChange: (open: boolean) => void;
+  onPublish?: (connection: McpConnection) => void;
 }
 
 const BASIC_FORM_ID = 'connector-basic-form';
 
 /** 连接器详情与编辑抽屉：所有者可编辑配置与同步工具；所有可见用户均可查看工具并在需要时完成个人绑定。 */
-export function ConnectorDrawer({ open, connection, initialTab, sessionKey, onOpenChange }: Props) {
+export function ConnectorDrawer({
+  open,
+  connection,
+  initialTab,
+  sessionKey,
+  onOpenChange,
+  onPublish,
+}: Props) {
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent side="right" className="w-full gap-0 p-0 sm:max-w-[640px]">
@@ -65,6 +73,7 @@ export function ConnectorDrawer({ open, connection, initialTab, sessionKey, onOp
             connection={connection}
             initialTab={initialTab}
             onClose={() => onOpenChange(false)}
+            onPublish={onPublish}
           />
         )}
       </SheetContent>
@@ -89,16 +98,23 @@ function ConnectorDrawerBody({
   connection,
   initialTab,
   onClose,
+  onPublish,
 }: {
   connection: McpConnection;
   initialTab?: ConnectorDrawerTab;
   onClose: () => void;
+  onPublish?: (connection: McpConnection) => void;
 }) {
-  const { data: me } = useCurrentUser();
-  const isAdmin = me?.role === 'admin';
+  const { isPlatformAdmin, canConfigureMcpIdentityPassthrough, canConfigureMcp4aPassthrough } =
+    usePermissions();
+  const privileges: ConnectorPrivilegeFlags = {
+    isPlatformAdmin,
+    canIdentityPassthrough: canConfigureMcpIdentityPassthrough,
+    can4aPassthrough: canConfigureMcp4aPassthrough,
+  };
   const canEdit = connection.can_edit !== false;
+  const canPublish = Boolean((connection.can_publish || connection.can_grant) && onPublish);
   const bindable = hasPersonalBinding(connection);
-  const visibility = visibilityOf(connection);
 
   const refresh = useRefreshConnectors();
   const { run, pending } = useAction(refresh);
@@ -133,21 +149,8 @@ function ConnectorDrawerBody({
   const approvalLabel = APPROVAL_MODE_LABELS[connectionApprovalModeOf(connection.approval_mode)];
 
   const summaryItems: InfoItem[] = [
-    {
-      key: 'visibility',
-      label: '可见范围',
-      value:
-        visibility === 'public' ? (
-          <VisibilityTag visibility="public" />
-        ) : (
-          <Badge
-            variant="outline"
-            className="border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] font-normal text-[var(--nw-type-accent)]"
-          >
-            共享授权
-          </Badge>
-        ),
-    },
+    { key: 'owner', label: '归属层级', value: <OwnerScopeBadge scope={connection.owner_scope} /> },
+    { key: 'scope', label: '共享范围', value: shareScopeLabel(connection.share_scope) },
     { key: 'approval', label: '权限上限', value: `${approvalLabel}（最高可用上限）` },
     { key: 'status', label: '状态', value: stopped ? '已停用' : '已启用' },
   ];
@@ -157,16 +160,11 @@ function ConnectorDrawerBody({
       <SheetHeader className="border-b border-border px-6 py-4 pr-12">
         <div className="flex flex-wrap items-center gap-2">
           <SheetTitle>{connection.name}</SheetTitle>
-          {visibility === 'public' || canEdit ? (
-            <VisibilityTag visibility={visibility} />
-          ) : (
-            <Badge
-              variant="outline"
-              className="border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] font-normal text-[var(--nw-type-accent)]"
-            >
-              共享授权
-            </Badge>
-          )}
+          <OwnerScopeBadge scope={connection.owner_scope} />
+          <PublishStatusBadge
+            status={connection.publish_status}
+            version={connection.published_version}
+          />
         </div>
         <SheetDescription className="sr-only">
           查看连接器详情、管理个人绑定或编辑连接器配置与工具目录
@@ -192,7 +190,7 @@ function ConnectorDrawerBody({
           <div className={cn(activeTab !== 'basic' && 'hidden')}>
             <ConnectorBasicForm
               connection={connection}
-              isAdmin={isAdmin}
+              privileges={privileges}
               pending={pending}
               run={run}
             />
@@ -252,21 +250,38 @@ function ConnectorDrawerBody({
         </section>
       </div>
 
-      <SheetFooter className="flex-row justify-end gap-3 px-6 py-4">
-        {canEdit && activeTab === 'basic' ? (
-          <>
+      <SheetFooter className="flex-row items-center justify-between gap-3 px-6 py-4">
+        <div>
+          {canPublish && (
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => {
+                onClose();
+                onPublish?.(connection);
+              }}
+            >
+              <Share2 className="size-3.5" />
+              发布与共享
+            </Button>
+          )}
+        </div>
+        <div className="flex items-center gap-3">
+          {canEdit && activeTab === 'basic' ? (
+            <>
+              <Button type="button" variant="outline" onClick={onClose}>
+                取消
+              </Button>
+              <Button type="submit" form={BASIC_FORM_ID} loading={pending}>
+                保存
+              </Button>
+            </>
+          ) : (
             <Button type="button" variant="outline" onClick={onClose}>
-              取消
+              关闭
             </Button>
-            <Button type="submit" form={BASIC_FORM_ID} loading={pending}>
-              保存
-            </Button>
-          </>
-        ) : (
-          <Button type="button" variant="outline" onClick={onClose}>
-            关闭
-          </Button>
-        )}
+          )}
+        </div>
       </SheetFooter>
     </>
   );
@@ -274,29 +289,29 @@ function ConnectorDrawerBody({
 
 function ConnectorBasicForm({
   connection,
-  isAdmin,
+  privileges,
   pending,
   run,
 }: {
   connection: McpConnection;
-  isAdmin: boolean;
+  privileges: ConnectorPrivilegeFlags;
   pending: boolean;
   run: ReturnType<typeof useAction>['run'];
 }) {
   const form = useForm<ConnectionValues>({
     defaultValues: connectionValuesOf(connection),
     resolver: (values, context, options) =>
-      zodResolver(buildConnectionSchema(connection, isAdmin))(values, context, options),
+      zodResolver(buildConnectionSchema(connection, privileges))(values, context, options),
   });
 
   const save = async (values: ConnectionValues) => {
-    if (!connectionChanged(values, connection, isAdmin)) {
+    if (!connectionChanged(values, connection, privileges)) {
       toast.info('没有需要保存的修改');
       return;
     }
     let updated: McpConnection | undefined;
     const ok = await run(async () => {
-      updated = await saveConnection(values, connection, isAdmin);
+      updated = await saveConnection(values, connection, privileges);
     }, '连接器已保存');
     if (ok) {
       form.reset(
@@ -314,7 +329,7 @@ function ConnectorBasicForm({
   return (
     <FormProvider {...form}>
       <form id={BASIC_FORM_ID} onSubmit={form.handleSubmit(save)}>
-        <ConnectionFields connection={connection} isAdmin={isAdmin} disabled={pending} />
+        <ConnectionFields connection={connection} privileges={privileges} disabled={pending} />
       </form>
     </FormProvider>
   );

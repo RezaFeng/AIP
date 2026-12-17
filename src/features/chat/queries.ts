@@ -45,11 +45,12 @@ export const useDefaultAgent = () =>
     staleTime: 5 * 60_000,
   });
 
-/** 当前用户可用于 @ 指定的专职 AI员工列表（仅已启用的）。 */
+/** 当前用户可用于 @ 指定的专职 AI员工列表（含我创建的与获共享的，仅已启用的）。 */
 export const useChatAgents = () =>
   useQuery({
     queryKey: chatKeys.agents,
-    queryFn: () => agentApi.listMine().then((items) => items.filter((a) => a.enabled)),
+    queryFn: () =>
+      agentApi.listUsable().then((items) => items.filter((a) => a.enabled && !a.is_system_default)),
     staleTime: 60_000,
   });
 

@@ -254,7 +254,7 @@ export const sessionApi = {
           provider_name: m.provider_name ?? '',
           selectable: m.selectable !== false,
           notice: m.notice ?? null,
-          effective_capabilities: m.effective_capabilities ?? m.verified_capabilities ?? [],
+          effective_capabilities: m.effective_capabilities ?? m.native_capabilities ?? [],
           supports_reasoning_effort: Boolean(m.supports_reasoning_effort),
           default_slots: m.default_slots ?? [],
         })),

@@ -9,8 +9,9 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
+import { OwnerScopeBadge, PublishStatusBadge, shareScopeLabel } from '@/features/governance/labels';
 import { useAction } from '@/hooks/useAction';
-import { ResourceCard, VisibilityTag } from '../ExtensionsLayout';
+import { ResourceCard } from '../ExtensionsLayout';
 import { useRefreshSkills } from './queries';
 
 const description = (skill: SkillSummary) => (
@@ -22,12 +23,14 @@ interface CardProps {
   owner: string;
   onEdit: () => void;
   onUploadVersion: () => void;
+  onPublish?: () => void;
 }
 
-/** 我的技能：点击编辑；“…”菜单为编辑、上传新版本、删除。 */
-export function MySkillCard({ skill, owner, onEdit, onUploadVersion }: CardProps) {
+/** 我的技能：点击编辑；“…”菜单为编辑、上传新版本、发布与共享、删除。 */
+export function MySkillCard({ skill, owner, onEdit, onUploadVersion, onPublish }: CardProps) {
   const refresh = useRefreshSkills();
   const { run } = useAction(refresh);
+  const canPublish = Boolean((skill.can_publish || skill.can_grant) && onPublish);
 
   const remove = () =>
     confirmDialog({
@@ -53,6 +56,7 @@ export function MySkillCard({ skill, owner, onEdit, onUploadVersion }: CardProps
           <DropdownMenuContent align="end">
             <DropdownMenuItem onClick={onEdit}>编辑</DropdownMenuItem>
             <DropdownMenuItem onClick={onUploadVersion}>上传新版本</DropdownMenuItem>
+            {canPublish && <DropdownMenuItem onClick={onPublish}>发布与共享</DropdownMenuItem>}
             <DropdownMenuSeparator />
             <DropdownMenuItem variant="destructive" onClick={() => void remove()}>
               删除
@@ -61,21 +65,43 @@ export function MySkillCard({ skill, owner, onEdit, onUploadVersion }: CardProps
         </DropdownMenu>
       }
       description={description(skill)}
-      meta={`${owner} · ${skill.enabled ? '已启用' : '已停用'}`}
-      tag={<VisibilityTag visibility={skill.visibility} />}
+      meta={`${owner} · v${skill.current_version} · ${skill.enabled ? '已启用' : '已停用'}`}
+      tag={
+        <div className="flex items-center gap-1.5">
+          {skill.owner_scope === 'platform' && <OwnerScopeBadge scope={skill.owner_scope} />}
+          <PublishStatusBadge status={skill.publish_status} version={skill.published_version} />
+        </div>
+      }
     />
   );
 }
 
-/** 他人公开的技能：可直接在 AI员工中选用，发布者信息暂未开放。 */
-export function SharedSkillCard({ skill }: { skill: SkillSummary }) {
+/** 他人发布并共享的技能：可直接在 AI员工中选用；持授权权限者可二次分发。 */
+export function SharedSkillCard({
+  skill,
+  onPublish,
+}: {
+  skill: SkillSummary;
+  onPublish?: () => void;
+}) {
+  const canGrant = Boolean((skill.can_publish || skill.can_grant) && onPublish);
   return (
     <ResourceCard
       icon={<Sparkles className="size-[18px]" />}
       title={skill.name}
+      extra={
+        canGrant ? (
+          <Button type="button" variant="outline" size="xs" onClick={onPublish}>
+            分发授权
+          </Button>
+        ) : undefined
+      }
       description={description(skill)}
-      meta="发布者 · 暂未开放"
-      tag={<VisibilityTag visibility={skill.visibility} />}
+      meta={[
+        `v${skill.published_version ?? skill.current_version}`,
+        shareScopeLabel(skill.share_scope),
+      ].join(' · ')}
+      tag={<OwnerScopeBadge scope={skill.owner_scope} />}
     />
   );
 }

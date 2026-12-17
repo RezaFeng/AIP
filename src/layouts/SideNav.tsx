@@ -19,7 +19,9 @@ import {
   useSidebar,
 } from '@/components/ui/sidebar';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+import { usePermissions } from '@/features/auth/permissions';
 import { useSpaces } from '@/features/chat/collab/queries';
+import { usePendingReviewCount } from '@/features/governance/queries';
 import { useMinWidth } from '@/hooks/useMediaQuery';
 import { AccountMenu, type ShellSwitch } from './AccountMenu';
 import { DesktopNotifyButton } from './DesktopNotifyControl';
@@ -43,6 +45,11 @@ export function SideNav({ items, collapsed, onToggle, switchTo }: Props) {
   const conversationsHidden = useUiStore((s) => s.conversationsHidden);
   const toggleConversations = useUiStore((s) => s.toggleConversations);
   const showConversationsToggle = Boolean(activeItem?.hasConversations && isLaptopUp && !isMobile);
+  const { canReviewApproval } = usePermissions();
+  const hasApprovalNav = items.some((item) => item.isApprovals);
+  const { data: pendingReviewCount = 0 } = usePendingReviewCount(
+    canReviewApproval && hasApprovalNav,
+  );
   const { data: spaces = [] } = useSpaces(false);
   const activeSpaceId = matchPath('/chat/spaces/:spaceId', pathname)?.params.spaceId;
   const totalSpaceUnread = spaces.reduce(
@@ -68,11 +75,13 @@ export function SideNav({ items, collapsed, onToggle, switchTo }: Props) {
         <SidebarGroup>
           <SidebarGroupContent>
             <SidebarMenu>
-              {items.map(({ path, label, icon: Icon, hasConversations }) => {
+              {items.map(({ path, label, icon: Icon, hasConversations, isApprovals }) => {
                 const isSelected = path === selected;
                 const showUnreadBadge = Boolean(
                   hasConversations && !isSelected && totalSpaceUnread > 0,
                 );
+                const showPendingBadge = Boolean(isApprovals && pendingReviewCount > 0);
+                const badgeCount = showUnreadBadge ? totalSpaceUnread : pendingReviewCount;
 
                 return (
                   <SidebarMenuItem key={path}>
@@ -83,12 +92,12 @@ export function SideNav({ items, collapsed, onToggle, switchTo }: Props) {
                     >
                       <Icon />
                       <span>{label}</span>
-                      {showUnreadBadge && (
+                      {(showUnreadBadge || showPendingBadge) && (
                         <span
                           data-nav-unread
                           className="ml-auto inline-flex h-4.5 min-w-4.5 shrink-0 items-center justify-center rounded-full bg-[var(--nw-error)] px-1.5 text-[11px] leading-none font-semibold text-primary-foreground tabular-nums group-data-[collapsible=icon]:hidden"
                         >
-                          {totalSpaceUnread >= 100 ? '99+' : totalSpaceUnread}
+                          {badgeCount >= 100 ? '99+' : badgeCount}
                         </span>
                       )}
                     </SidebarMenuButton>

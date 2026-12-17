@@ -12,7 +12,8 @@ interface Props {
   externalId: string;
   params: {
     model_kind?: ModelParams['model_kind'];
-    capabilities: Capability[];
+    capabilities?: Capability[];
+    capability_overrides?: Record<string, boolean>;
     context_window?: number | null;
     effective_context_window?: number | null;
     standard_model?: string | null;
@@ -39,9 +40,20 @@ export function ModelCard({
   outcome,
 }: Props) {
   const effectiveContext = params.effective_context_window ?? params.context_window;
+  const overrideParts = params.capability_overrides
+    ? Object.entries(params.capability_overrides).map(
+        ([cap, enabled]) => `${enabled ? '+' : '-'}${capabilityLabels[cap as Capability] ?? cap}`,
+      )
+    : [];
+  const capSummary = params.capabilities
+    ? params.capabilities.map((c) => capabilityLabels[c])
+    : overrideParts.length > 0
+      ? [`能力覆写 ${overrideParts.join(' / ')}`]
+      : ['遵循原生能力'];
+
   const summary = [
     ...(params.model_kind ? [modelKindLabels[params.model_kind]] : []),
-    ...params.capabilities.map((c) => capabilityLabels[c]),
+    ...capSummary,
     ...(effectiveContext ? [`上下文 ${formatContextLength(effectiveContext)}`] : []),
     ...(params.standard_model ? [`映射 ${params.standard_model}`] : []),
   ].join(' · ');

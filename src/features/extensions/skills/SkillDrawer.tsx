@@ -1,11 +1,12 @@
-import { Controller, useForm, useWatch } from 'react-hook-form';
+import { AlertTriangle, Share2 } from 'lucide-react';
+import { Controller, useForm } from 'react-hook-form';
 import { toast } from 'sonner';
 import type { SkillSettings, SkillSummary } from '@/api/extensions';
-import { MultiSelect } from '@/components/MultiSelect';
+import { InfoPanel } from '@/components/InfoPanel';
+import { Alert, AlertTitle } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
-import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 import {
   Sheet,
   SheetContent,
@@ -15,8 +16,9 @@ import {
   SheetTitle,
 } from '@/components/ui/sheet';
 import { Switch } from '@/components/ui/switch';
+import { OwnerScopeBadge, PublishStatusBadge, shareScopeLabel } from '@/features/governance/labels';
 import { useAction } from '@/hooks/useAction';
-import { FieldHint, PendingLabel, visibilityOptions } from '../ExtensionsLayout';
+import { FieldHint, PendingLabel } from '../ExtensionsLayout';
 import { changeSettings } from './publish';
 import { useRefreshSkills } from './queries';
 
@@ -25,10 +27,11 @@ interface Props {
   skill?: SkillSummary;
   sessionKey: number;
   onOpenChange: (open: boolean) => void;
+  onPublish?: (skill: SkillSummary) => void;
 }
 
-/** 编辑技能：技能标识与描述来自技能包（只读），可修改启用状态与可见范围。 */
-export function SkillDrawer({ open, skill, sessionKey, onOpenChange }: Props) {
+/** 编辑技能：技能标识与描述来自技能包（只读），可调整启用状态并跳转统一发布与共享抽屉。 */
+export function SkillDrawer({ open, skill, sessionKey, onOpenChange, onPublish }: Props) {
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent side="right" className="w-full gap-0 p-0 sm:max-w-[640px]">
@@ -37,6 +40,7 @@ export function SkillDrawer({ open, skill, sessionKey, onOpenChange }: Props) {
             key={`${sessionKey}-${skill.id}`}
             skill={skill}
             onClose={() => onOpenChange(false)}
+            onPublish={onPublish}
           />
         )}
       </SheetContent>
@@ -46,18 +50,25 @@ export function SkillDrawer({ open, skill, sessionKey, onOpenChange }: Props) {
 
 const FORM_ID = 'skill-settings-form';
 
-function SkillDrawerBody({ skill, onClose }: { skill: SkillSummary; onClose: () => void }) {
+function SkillDrawerBody({
+  skill,
+  onClose,
+  onPublish,
+}: {
+  skill: SkillSummary;
+  onClose: () => void;
+  onPublish?: (skill: SkillSummary) => void;
+}) {
   const refresh = useRefreshSkills();
   const { run, pending } = useAction(refresh);
+  const canPublish = Boolean((skill.can_publish || skill.can_grant) && onPublish);
   const form = useForm<SkillSettings>({
-    defaultValues: { enabled: skill.enabled, visibility: skill.visibility },
+    defaultValues: { enabled: skill.enabled },
   });
-  const visibility = useWatch({ control: form.control, name: 'visibility' });
 
   const save = async (values: SkillSettings) => {
     const changes: Partial<SkillSettings> = {};
     if (values.enabled !== skill.enabled) changes.enabled = values.enabled;
-    if (values.visibility !== skill.visibility) changes.visibility = values.visibility;
     if (!Object.keys(changes).length) {
       toast.info('没有需要保存的修改');
       return;
@@ -68,15 +79,40 @@ function SkillDrawerBody({ skill, onClose }: { skill: SkillSummary; onClose: () 
   return (
     <>
       <SheetHeader className="border-b border-border px-6 py-4 pr-12">
-        <SheetTitle>{skill.name}</SheetTitle>
+        <div className="flex flex-wrap items-center gap-2">
+          <SheetTitle>{skill.name}</SheetTitle>
+          <OwnerScopeBadge scope={skill.owner_scope} />
+          <PublishStatusBadge status={skill.publish_status} version={skill.published_version} />
+        </div>
         <SheetDescription className="sr-only">
-          查看技能详情并调整启用状态与可见范围
+          查看技能详情并调整启用状态与发布共享配置
         </SheetDescription>
       </SheetHeader>
 
-      <div className="flex-1 overflow-y-auto px-6 py-6">
+      <div className="flex flex-1 flex-col gap-5 overflow-y-auto px-6 py-6">
+        <InfoPanel
+          items={[
+            { key: 'ver', label: '当前最新版本', value: `v${skill.current_version}` },
+            {
+              key: 'pub',
+              label: '已发布版本',
+              value: skill.published_version != null ? `v${skill.published_version}` : '未发布',
+            },
+            { key: 'scope', label: '共享范围', value: shareScopeLabel(skill.share_scope) },
+          ]}
+        />
+
+        {skill.has_unpublished_changes && (
+          <Alert className="border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-foreground">
+            <AlertTriangle className="text-[var(--nw-warning)]" />
+            <AlertTitle className="line-clamp-none">
+              当前有未发布的新版本（v{skill.current_version}
+              ），私有更新不影响已获授权成员，点击「发布与共享」推送更新
+            </AlertTitle>
+          </Alert>
+        )}
+
         <form id={FORM_ID} onSubmit={form.handleSubmit(save)} className="flex flex-col gap-4">
-          {/* 显示名称默认与技能标识相同；后端暂不能单独保存，先只读占位 */}
           <div className="flex flex-col gap-2">
             <Label htmlFor="skill-display-name">
               <PendingLabel label="显示名称" />
@@ -95,7 +131,11 @@ function SkillDrawerBody({ skill, onClose }: { skill: SkillSummary; onClose: () 
           </div>
 
           <div className="flex flex-col gap-2">
-            <FieldHint htmlFor="skill-enabled" label="启用" hint="启用后，AI员工才能选用该技能。" />
+            <FieldHint
+              htmlFor="skill-enabled"
+              label="启用"
+              hint="启用后，AI员工才能选用该技能；AI员工默认自动跟随最新有效版本。"
+            />
             <Controller
               control={form.control}
               name="enabled"
@@ -103,7 +143,7 @@ function SkillDrawerBody({ skill, onClose }: { skill: SkillSummary; onClose: () 
                 <div>
                   <Switch
                     id="skill-enabled"
-                    disabled={pending}
+                    disabled={pending || !skill.can_edit}
                     checked={field.value}
                     onCheckedChange={field.onChange}
                   />
@@ -111,56 +151,35 @@ function SkillDrawerBody({ skill, onClose }: { skill: SkillSummary; onClose: () 
               )}
             />
           </div>
-
-          <div className="flex flex-col gap-2">
-            <Label>可见范围</Label>
-            <Controller
-              control={form.control}
-              name="visibility"
-              render={({ field }) => (
-                <RadioGroup
-                  disabled={pending}
-                  value={field.value}
-                  onValueChange={field.onChange}
-                  className="flex flex-wrap gap-4 pt-1"
-                >
-                  {visibilityOptions.map((option) => {
-                    const id = `skill-visibility-${option.value}`;
-                    return (
-                      <Label key={option.value} htmlFor={id} className="cursor-pointer font-normal">
-                        <RadioGroupItem id={id} value={option.value} />
-                        <span>{option.label}</span>
-                      </Label>
-                    );
-                  })}
-                </RadioGroup>
-              )}
-            />
-          </div>
-
-          {visibility === 'public' && (
-            <div className="flex flex-col gap-2">
-              <Label>
-                <PendingLabel label="单位授权" />
-              </Label>
-              <MultiSelect
-                value={[]}
-                onChange={() => {}}
-                disabled
-                placeholder="留空表示对全部单位公开"
-              />
-            </div>
-          )}
         </form>
       </div>
 
-      <SheetFooter className="flex-row justify-end gap-3 px-6 py-4">
-        <Button type="button" variant="outline" onClick={onClose}>
-          取消
-        </Button>
-        <Button type="submit" form={FORM_ID} loading={pending}>
-          保存
-        </Button>
+      <SheetFooter className="flex-row items-center justify-between gap-3 px-6 py-4">
+        <div>
+          {canPublish && (
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => {
+                onClose();
+                onPublish?.(skill);
+              }}
+            >
+              <Share2 className="size-3.5" />
+              发布与共享
+            </Button>
+          )}
+        </div>
+        <div className="flex items-center gap-3">
+          <Button type="button" variant="outline" onClick={onClose}>
+            {skill.can_edit ? '取消' : '关闭'}
+          </Button>
+          {skill.can_edit && (
+            <Button type="submit" form={FORM_ID} loading={pending}>
+              保存
+            </Button>
+          )}
+        </div>
       </SheetFooter>
     </>
   );

@@ -19,7 +19,10 @@ export const MAX_AGENT_SKILLS = 16;
 export type AvailableModel = Model;
 
 export const agentApi = {
-  listMine: () => request<Page<Agent>>('/agents?page=1&page_size=100').then((p) => p.items),
+  listMine: () =>
+    request<Page<Agent>>('/agents?scope=mine&page=1&page_size=100').then((p) => p.items),
+  listPublic: () =>
+    request<Page<Agent>>('/agents?scope=public&page=1&page_size=100').then((p) => p.items),
   listUsable: () =>
     request<Page<Agent>>('/agents?scope=usable&enabled=true&page=1&page_size=100').then(
       (p) => p.items,

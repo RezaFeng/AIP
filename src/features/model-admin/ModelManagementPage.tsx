@@ -1,35 +1,59 @@
 import { Boxes } from 'lucide-react';
 import { useState } from 'react';
 import { useSearchParams } from 'react-router';
-import { toast } from 'sonner';
 import type { Model, Provider } from '@/api/models';
 import { EmptyState } from '@/components/EmptyState';
 import { PageHeader, PageShell } from '@/components/PageShell';
 import { Button } from '@/components/ui/button';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { usePermissions } from '@/features/auth/permissions';
+import {
+  PublishGrantDrawer,
+  type PublishableAsset,
+} from '@/features/governance/PublishGrantDrawer';
 import { ImportModelsDrawer } from './ImportModelsDrawer';
 import { ModelEditDrawer } from './ModelEditDrawer';
 import { ModelTable } from './ModelTable';
 import { ProviderDrawer } from './ProviderDrawer';
 import { ProviderTable } from './ProviderTable';
-import { useModels, useProviders } from './queries';
+import { useModelAdminCache, useModels, useProviders } from './queries';
 
 type Tab = 'models' | 'providers';
 
 type Overlay =
   | { type: 'provider'; provider?: Provider }
   | { type: 'import'; providerId?: number }
-  | { type: 'model'; model: Model };
+  | { type: 'model'; model: Model }
+  | { type: 'publish'; modelId: number };
 
 const descriptions: Record<Tab, string> = {
-  models: '统一管理模型接入、能力配置及用户端可用范围。',
+  models: '统一管理模型接入、能力覆写、归属层级与发布授权。',
   providers: '集中维护供应商地址、接入凭据及连接状态。',
 };
 
-const guideSteps = ['添加供应商', '多选接入模型', '单位多模型授权'];
+const guideSteps = ['添加供应商', '多选接入模型', '发布与单位授权'];
+
+function toPublishableModel(model: Model): PublishableAsset {
+  return {
+    resourceType: 'model',
+    id: model.id,
+    name: model.display_name,
+    version: model.version,
+    ownerScope: model.owner_scope,
+    publishStatus: model.publish_status,
+    publishedVersion: model.published_version,
+    hasUnpublishedChanges: model.has_unpublished_changes,
+    pendingTicketId: model.pending_ticket_id,
+    shareScope: model.share_scope,
+    canPublish: model.can_publish,
+    canGrant: model.can_grant,
+  };
+}
 
 export function ModelManagementPage() {
   const [params, setParams] = useSearchParams();
+  const { canManageProvider } = usePermissions();
+  const cache = useModelAdminCache();
   const tab: Tab = params.get('tab') === 'providers' ? 'providers' : 'models';
   const [overlay, setOverlay] = useState<Overlay>();
   const [overlayOpen, setOverlayOpen] = useState(false);
@@ -44,26 +68,22 @@ export function ModelManagementPage() {
   };
 
   const isEmpty = providers.data?.length === 0 && models.data?.length === 0;
+  const publishTarget =
+    overlay?.type === 'publish'
+      ? (models.data ?? []).find((m) => m.id === overlay.modelId)
+      : undefined;
 
-  const actions =
+  const actions = canManageProvider ? (
     tab === 'models' ? (
-      <>
-        <Button
-          type="button"
-          variant="outline"
-          onClick={() => toast.info('单位模型授权暂未开放，启用的模型对全部组织可见')}
-        >
-          单位模型授权
-        </Button>
-        <Button type="button" onClick={() => openOverlay({ type: 'import' })}>
-          接入模型
-        </Button>
-      </>
+      <Button type="button" onClick={() => openOverlay({ type: 'import' })}>
+        接入模型
+      </Button>
     ) : (
       <Button type="button" onClick={() => openOverlay({ type: 'provider' })}>
         添加供应商
       </Button>
-    );
+    )
+  ) : undefined;
 
   return (
     <PageShell>
@@ -80,7 +100,10 @@ export function ModelManagementPage() {
         </TabsList>
 
         {isEmpty ? (
-          <OnboardingEmptyState onStart={() => openOverlay({ type: 'provider' })} />
+          <OnboardingEmptyState
+            canCreate={canManageProvider}
+            onStart={() => openOverlay({ type: 'provider' })}
+          />
         ) : (
           <>
             <TabsContent value="models">
@@ -89,6 +112,7 @@ export function ModelManagementPage() {
                 providers={providers.data ?? []}
                 loading={models.isPending}
                 onEdit={(model) => openOverlay({ type: 'model', model })}
+                onPublish={(model) => openOverlay({ type: 'publish', modelId: model.id })}
               />
             </TabsContent>
             <TabsContent value="providers">
@@ -122,11 +146,20 @@ export function ModelManagementPage() {
         sessionKey={sessionKey}
         onOpenChange={setOverlayOpen}
       />
+      <PublishGrantDrawer
+        open={overlayOpen && overlay?.type === 'publish' && Boolean(publishTarget)}
+        asset={publishTarget ? toPublishableModel(publishTarget) : undefined}
+        sessionKey={sessionKey}
+        onOpenChange={setOverlayOpen}
+        onChanged={async () => {
+          await cache.refreshModels();
+        }}
+      />
     </PageShell>
   );
 }
 
-function OnboardingEmptyState({ onStart }: { onStart: () => void }) {
+function OnboardingEmptyState({ canCreate, onStart }: { canCreate: boolean; onStart: () => void }) {
   return (
     <EmptyState
       className="py-24"
@@ -136,7 +169,7 @@ function OnboardingEmptyState({ onStart }: { onStart: () => void }) {
         </span>
       }
       title="还没有接入模型"
-      description="添加供应商后自动获取模型列表，多选接入并分别配置参数，再为单位开放所需模型。"
+      description="添加供应商后自动获取模型列表，多选接入并分别配置参数，再按单位或组织发布授权。"
       action={
         <div className="mt-2 flex flex-col items-center gap-4">
           <ol className="flex flex-wrap justify-center gap-5 text-sm text-foreground">
@@ -149,9 +182,11 @@ function OnboardingEmptyState({ onStart }: { onStart: () => void }) {
               </li>
             ))}
           </ol>
-          <Button type="button" onClick={onStart}>
-            添加供应商
-          </Button>
+          {canCreate && (
+            <Button type="button" onClick={onStart}>
+              添加供应商
+            </Button>
+          )}
         </div>
       }
     />

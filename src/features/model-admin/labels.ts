@@ -1,6 +1,7 @@
 import type {
   Capability,
   Model,
+  ModelAgentReference,
   ModelDefaultSlot,
   ModelKind,
   ProviderAuthType,
@@ -31,6 +32,12 @@ export const defaultSlotLabels: Record<ModelDefaultSlot, string> = {
   summary_default: '默认摘要',
   embedding_default: '默认嵌入',
   rerank_default: '默认重排',
+};
+
+export const usageFieldLabels: Record<ModelAgentReference['usage_fields'][number], string> = {
+  default: '默认模型',
+  summary: '摘要模型',
+  fallback: '备选模型',
 };
 
 export const authTypeLabels: Record<ProviderAuthType, string> = {
@@ -70,27 +77,44 @@ export const availabilityFailureLabel = (failure: string) =>
   `${availabilityFailures[failure] ?? '模型暂不可用'}，修复后重新测试即可恢复`;
 
 export const effectiveCapabilitiesOf = (
-  model: Pick<Model, 'effective_capabilities' | 'verified_capabilities'>,
-): Capability[] => model.effective_capabilities ?? model.verified_capabilities ?? [];
+  model: Pick<Model, 'effective_capabilities' | 'native_capabilities'>,
+): Capability[] => model.effective_capabilities ?? model.native_capabilities ?? [];
 
 /** 上下文长度：128000 → “128K”，未设置时为“—”。 */
 export const formatContextLength = (value: number | null | undefined) =>
   value ? formatCompact(value) : '—';
 
-/** 后端没有组织授权，启用的模型对全部用户可见。 */
-export const availabilityLabel = (model: Model) => (model.status === 1 ? '全部组织' : '尚未分配');
+/**
+ * 构造 ModelUpdateIn.capability_overrides 差量补丁：
+ * - 全部清空时传 `{}`（恢复全部遵循 Pydantic AI 原生能力）；
+ * - 删除单个已有覆写时对该键传 `null`；
+ * - 新增或变更覆写传 `true` / `false`。
+ */
+export function buildCapabilityOverridesPatch(
+  next: Record<string, boolean>,
+  prev: Record<string, boolean> = {},
+): Record<string, boolean | null> {
+  const nextKeys = Object.keys(next);
+  if (nextKeys.length === 0) return {};
 
-/** 将用户勾选的能力列表映射为 capability_overrides（对比已验证能力）。 */
-export function toCapabilityOverrides(
-  selected: Capability[],
-  verified: Capability[] = [],
-): Record<string, boolean> {
-  const overrides: Record<string, boolean> = {};
-  for (const cap of selected) {
-    if (!verified.includes(cap)) overrides[cap] = true;
+  const patch: Record<string, boolean | null> = {};
+  for (const key of nextKeys) {
+    patch[key] = Boolean(next[key]);
   }
-  for (const cap of verified) {
-    if (!selected.includes(cap)) overrides[cap] = false;
+  for (const key of Object.keys(prev)) {
+    if (!(key in next)) {
+      patch[key] = null;
+    }
   }
-  return overrides;
+  return patch;
+}
+
+export function capabilityOverridesEqual(
+  a: Record<string, boolean> = {},
+  b: Record<string, boolean> = {},
+): boolean {
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  return keysA.every((key) => a[key] === b[key]);
 }

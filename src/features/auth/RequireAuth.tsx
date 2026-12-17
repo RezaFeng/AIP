@@ -1,13 +1,17 @@
 import type { ReactNode } from 'react';
 import { Navigate, useLocation } from 'react-router';
+import type { PermissionCode } from '@/api/tenants';
+import { hasAnyPermission, isPlatformAdminUser } from './permissions';
 import { useAuthBootstrap, useCurrentUser } from './useCurrentUser';
 
 interface Props {
   adminOnly?: boolean;
+  /** 具备任一权限（或平台管理员）即可放行。 */
+  anyPermissions?: readonly PermissionCode[];
   children: ReactNode;
 }
 
-export function RequireAuth({ adminOnly = false, children }: Props) {
+export function RequireAuth({ adminOnly = false, anyPermissions, children }: Props) {
   const location = useLocation();
   const status = useAuthBootstrap();
   const { data: user, error } = useCurrentUser();
@@ -18,6 +22,9 @@ export function RequireAuth({ adminOnly = false, children }: Props) {
   if (error) throw error;
   // 当前用户信息通常在百毫秒内返回，保持空白比全屏加载圈闪一下更安静
   if (!user) return null;
-  if (adminOnly && user.role !== 'admin') return <Navigate to="/" replace />;
+  if (adminOnly && !isPlatformAdminUser(user)) return <Navigate to="/" replace />;
+  if (anyPermissions && !hasAnyPermission(user, anyPermissions)) {
+    return <Navigate to="/" replace />;
+  }
   return children;
 }

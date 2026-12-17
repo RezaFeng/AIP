@@ -12,6 +12,7 @@ import type {
   McpUserBindingMode,
   Visibility,
 } from '@/api/extensions';
+import type { AssetOwnerScope } from '@/api/governance';
 import { approvalModeOf } from '../connectors/connector';
 
 /** 编辑抽屉的表单值。工具以连接器为单位选择，支持为每个连接器设置权限档位。 */
@@ -23,6 +24,7 @@ export interface AgentValues {
   default_model_id: number | null;
   thinking_mode: ThinkingMode;
   enabled: boolean;
+  scope?: AssetOwnerScope;
   skill_ids: number[];
   mcp_connections: AgentConnection[];
 }
@@ -44,17 +46,14 @@ type InitialValues = Partial<AgentValues> & Pick<AgentValues, 'skill_ids' | 'mcp
 export const linkedConnectionIds = (agent: Pick<Agent, 'mcp_connections'>) =>
   new Set((agent.mcp_connections ?? []).map((c) => c.connection_id));
 
-/** 表单初始值：编辑时取当前配置，创建时为空白配置。 */
-export function agentValuesOf(
-  agent: Agent | undefined,
-  modelId: number | undefined,
-  connectors: ConnectorOption[],
-) {
+/** 表单初始值：编辑时取当前配置，创建时默认跟随对话模型（null）。 */
+export function agentValuesOf(agent: Agent | undefined, connectors: ConnectorOption[]) {
   if (!agent) {
     const values: InitialValues = {
-      default_model_id: modelId ?? null,
+      default_model_id: null,
       thinking_mode: 'auto',
       enabled: true,
+      scope: 'tenant',
       skill_ids: [],
       mcp_connections: [],
     };
@@ -75,11 +74,10 @@ export function agentValuesOf(
     description: agent.description ?? undefined,
     system_prompt: agent.system_prompt,
     welcome_message: agent.welcome_message ?? undefined,
-    default_model_id: agent.is_system_default
-      ? (agent.default_model_id ?? null)
-      : (agent.default_model_id ?? modelId ?? null),
+    default_model_id: agent.default_model_id ?? null,
     thinking_mode: agent.thinking_mode ?? 'auto',
     enabled: agent.enabled,
+    scope: agent.owner_scope,
     skill_ids: agent.skill_ids ?? [],
     mcp_connections: keptConnections,
   };
@@ -97,7 +95,7 @@ const normalizeConnections = (connections: AgentConnection[]): AgentConnection[]
 const text = (value?: string) => value?.trim() || null;
 
 /** 保存 AI员工（含系统默认主控助手）：没有时创建，否则提交局部更新（带 If-Match）。 */
-export function saveAgent(values: AgentValues, current?: Agent) {
+export function saveAgent(values: AgentValues, current?: Agent, isPlatformAdmin = false) {
   const common = {
     name: values.name.trim(),
     description: text(values.description),
@@ -119,10 +117,9 @@ export function saveAgent(values: AgentValues, current?: Agent) {
   }
   const draft: AgentCreateInput = {
     ...common,
-    default_model_id: values.default_model_id!,
     temperature: '1.00',
     tool_timeout_seconds: 30,
-    visibility: 'private',
+    scope: isPlatformAdmin && values.scope === 'platform' ? 'platform' : 'tenant',
   };
   return agentApi.create(draft);
 }

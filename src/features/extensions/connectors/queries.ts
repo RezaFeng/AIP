@@ -8,7 +8,12 @@ import {
   type McpUserSecretUpdateInput,
 } from '@/api/extensions';
 import { chatKeys } from '@/features/chat/queries';
-import { connectionCreateInput, connectionUpdateInput, type ConnectionValues } from './connector';
+import {
+  connectionCreateInput,
+  connectionUpdateInput,
+  type ConnectionValues,
+  type ConnectorPrivilegeFlags,
+} from './connector';
 
 export const connectorKeys = {
   all: ['connectors'] as const,
@@ -85,9 +90,9 @@ export function useUnbindConnector(connectionId: number) {
 export function saveConnection(
   values: ConnectionValues,
   existing?: McpConnection,
-  isAdmin = false,
+  privileges?: ConnectorPrivilegeFlags,
 ) {
   return existing
-    ? connectionApi.update(existing, connectionUpdateInput(values, existing, isAdmin))
-    : connectionApi.create(connectionCreateInput(values, isAdmin));
+    ? connectionApi.update(existing, connectionUpdateInput(values, existing, privileges))
+    : connectionApi.create(connectionCreateInput(values, privileges));
 }

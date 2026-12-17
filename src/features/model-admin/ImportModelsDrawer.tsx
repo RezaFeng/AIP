@@ -12,7 +12,6 @@ import {
 } from '@/api/models';
 import { breakpoints } from '@/app/breakpoints';
 import { EmptyState } from '@/components/EmptyState';
-import { MultiSelect } from '@/components/MultiSelect';
 import { SearchInput } from '@/components/SearchInput';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
@@ -35,7 +34,7 @@ import {
 import { useMinWidth } from '@/hooks/useMediaQuery';
 import { cn } from '@/lib/utils';
 import { matchesKeyword } from '@/utils/search';
-import { effectiveCapabilitiesOf, failureLabel, toCapabilityOverrides } from './labels';
+import { effectiveCapabilitiesOf, failureLabel } from './labels';
 import { ModelCard } from './ModelCard';
 import { ModelParamsForm } from './ModelParamsForm';
 import { useModelAdminCache, useProviders } from './queries';
@@ -88,6 +87,7 @@ function ImportModelsBody({
 }) {
   const cache = useModelAdminCache();
   const { data: providers = [] } = useProviders();
+  const editableProviders = providers.filter((p) => p.status === 1 && p.can_edit !== false);
   const [providerId, setProviderId] = useState(initialProviderId);
   const [keyword, setKeyword] = useState('');
   const [selected, setSelected] = useState<string[]>([]);
@@ -133,7 +133,6 @@ function ImportModelsBody({
     await cache.refreshModels();
   };
 
-  /** 导入勾选的模型，随后逐个测试（测试结果决定模型能否在用户端使用）。 */
   const save = useMutation({
     mutationFn: () =>
       modelApi.import(
@@ -146,7 +145,7 @@ function ImportModelsBody({
               external_id: m.external_id,
               display_name: p.display_name,
               model_kind: p.model_kind,
-              capability_overrides: toCapabilityOverrides(p.capabilities),
+              capability_overrides: p.capability_overrides,
               context_window: p.context_window,
               standard_model: p.standard_model,
               max_output_tokens: p.max_output_tokens,
@@ -215,22 +214,21 @@ function ImportModelsBody({
                     <span className="text-sm text-foreground">供应商</span>
                     <Select
                       value={providerId === undefined ? null : String(providerId)}
-                      items={providers
-                        .filter((p) => p.status === 1)
-                        .map((p) => ({ value: String(p.id), label: p.name }))}
+                      items={editableProviders.map((p) => ({
+                        value: String(p.id),
+                        label: p.name,
+                      }))}
                       onValueChange={(value) => value && switchProvider(Number(value))}
                     >
                       <SelectTrigger className="w-[220px]">
                         <SelectValue placeholder="选择供应商" />
                       </SelectTrigger>
                       <SelectContent>
-                        {providers
-                          .filter((p) => p.status === 1)
-                          .map((p) => (
-                            <SelectItem key={p.id} value={String(p.id)}>
-                              {p.name}
-                            </SelectItem>
-                          ))}
+                        {editableProviders.map((p) => (
+                          <SelectItem key={p.id} value={String(p.id)}>
+                            {p.name}
+                          </SelectItem>
+                        ))}
                       </SelectContent>
                     </Select>
                     <Button
@@ -292,21 +290,6 @@ function ImportModelsBody({
                         description={providerId ? '没有可接入的模型' : '请先选择供应商'}
                       />
                     )}
-                  </div>
-
-                  <div className="mt-2 flex flex-col gap-3 border-t border-border pt-4">
-                    <h3 className="text-base font-medium text-foreground">
-                      单位授权{' '}
-                      <span className="ml-1 text-sm font-normal text-[var(--nw-text-tertiary)]">
-                        暂未开放
-                      </span>
-                    </h3>
-                    <MultiSelect
-                      value={[]}
-                      onChange={() => {}}
-                      disabled
-                      placeholder="单位授权暂未开放，启用的模型对全部组织可见"
-                    />
                   </div>
                 </>
               )}
@@ -393,26 +376,15 @@ function DiscoveryStatus({ discovery }: { discovery: UseQueryResult<ModelDiscove
   );
 }
 
-/** 结合后端推断的模态与模型 ID 预填默认参数。 */
+/** 结合后端推断模态预填默认参数；能力默认留空覆写以遵循 Pydantic AI 原生推导。 */
 function defaultParams({ external_id, display_name, inferred_kind }: DiscoveredModel): ModelParams {
   const id = external_id.toLowerCase();
   const kind =
     inferred_kind ?? (/embed/.test(id) ? 'embedding' : /rerank/.test(id) ? 'rerank' : 'chat');
-  const capabilities: ModelParams['capabilities'] =
-    kind === 'embedding'
-      ? ['embedding']
-      : kind === 'rerank'
-        ? ['rerank']
-        : [
-            'text',
-            'streaming',
-            ...(/vl|vision/.test(id) ? (['vision'] as const) : []),
-            ...(/reason|r1|think/.test(id) ? (['reasoning'] as const) : []),
-          ];
   return {
     display_name,
     model_kind: kind,
-    capabilities,
+    capability_overrides: {},
     context_window: null,
     standard_model: null,
     max_output_tokens: null,

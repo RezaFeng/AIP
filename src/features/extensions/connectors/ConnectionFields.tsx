@@ -7,8 +7,8 @@ import type {
   McpAuthType,
   McpConnection,
   McpUserBindingMode,
-  Visibility,
 } from '@/api/extensions';
+import type { AssetOwnerScope } from '@/api/governance';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -21,7 +21,7 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
-import { FieldHint, visibilityOptions } from '../ExtensionsLayout';
+import { FieldHint } from '../ExtensionsLayout';
 import {
   APPROVAL_MODE_LABELS,
   hasStaticCredentials,
@@ -35,6 +35,7 @@ import {
   validateEndpointUrl,
   validateSecretValue,
   type ConnectionValues,
+  type ConnectorPrivilegeFlags,
 } from './connector';
 
 const authOptions: { value: McpAuthType; label: string }[] = [
@@ -49,7 +50,7 @@ const approvalOptions: { value: ConnectionApprovalMode; label: string }[] = [
   { value: 'auto_approve', label: APPROVAL_MODE_LABELS.auto_approve },
 ];
 
-const adminBindingOptions: { value: McpUserBindingMode; label: string }[] = [
+const allBindingOptions: { value: McpUserBindingMode; label: string }[] = [
   { value: 'none', label: USER_BINDING_MODE_LABELS.none },
   { value: 'pairing_code', label: USER_BINDING_MODE_LABELS.pairing_code },
   { value: 'oauth_redirect', label: USER_BINDING_MODE_LABELS.oauth_redirect },
@@ -57,14 +58,20 @@ const adminBindingOptions: { value: McpUserBindingMode; label: string }[] = [
   { value: 'upstream_4a_token', label: USER_BINDING_MODE_LABELS.upstream_4a_token },
 ];
 
-const userBindingOptions: { value: McpUserBindingMode; label: string }[] = [
-  { value: 'none', label: USER_BINDING_MODE_LABELS.none },
-  { value: 'user_secret', label: USER_BINDING_MODE_LABELS.user_secret },
-];
-
 const ASCII_PRINTABLE = /^[\x20-\x7E]*$/;
 
-export function buildConnectionSchema(connection?: McpConnection, isAdmin = false) {
+const DEFAULT_PRIVILEGES: ConnectorPrivilegeFlags = {
+  isPlatformAdmin: false,
+  canIdentityPassthrough: false,
+  can4aPassthrough: false,
+};
+
+export function buildConnectionSchema(
+  connection?: McpConnection,
+  privileges: ConnectorPrivilegeFlags = DEFAULT_PRIVILEGES,
+) {
+  const canIdentity = privileges.isPlatformAdmin || privileges.canIdentityPassthrough;
+
   return z
     .object({
       name: z.string().trim().min(1, '请输入名称').max(64, '最多 64 个字'),
@@ -81,7 +88,7 @@ export function buildConnectionSchema(connection?: McpConnection, isAdmin = fals
       ),
       approvalMode: z.enum(['read_only', 'controlled_write', 'auto_approve']),
       stateful: z.boolean(),
-      visibility: z.enum(['private', 'public']),
+      scope: z.enum(['tenant', 'platform']),
       propagateUserIdentity: z.boolean(),
       userBindingMode: z.enum([
         'none',
@@ -100,11 +107,11 @@ export function buildConnectionSchema(connection?: McpConnection, isAdmin = fals
       }
 
       const effectivePropagate =
-        isAdmin &&
+        canIdentity &&
         (isRemoteBindingMode(values.userBindingMode) ||
           (values.userBindingMode !== 'user_secret' && values.propagateUserIdentity));
 
-      if (isAdmin) {
+      if (canIdentity) {
         if (values.userBindingMode === 'user_secret' && values.propagateUserIdentity) {
           ctx.addIssue({
             code: 'custom',
@@ -118,22 +125,6 @@ export function buildConnectionSchema(connection?: McpConnection, isAdmin = fals
             code: 'custom',
             path: ['auth'],
             message: '开启调用者身份透传时须选择 Bearer Token 或 API Key',
-          });
-        }
-
-        if (
-          values.visibility === 'public' &&
-          !isPerUserMode({
-            propagateUserIdentity: effectivePropagate,
-            userBindingMode: values.userBindingMode,
-          }) &&
-          hasStaticCredentials(values, connection) &&
-          !values.shareCredentials
-        ) {
-          ctx.addIssue({
-            code: 'custom',
-            path: ['shareCredentials'],
-            message: '公开静态凭据连接器须开启共享连接凭据',
           });
         }
       }
@@ -196,12 +187,15 @@ interface Props {
   /** 编辑已有连接器时传入：已保存的密钥、Header 可留空保持不变，并可整体启停。 */
   connection?: McpConnection;
   disabled?: boolean;
-  /** 仅管理员可见公开范围、身份透传与远端个人绑定配置。 */
-  isAdmin?: boolean;
+  privileges?: ConnectorPrivilegeFlags;
 }
 
 /** 连接器的连接配置字段，添加与编辑共用（须放在 FormProvider 中）。 */
-export function ConnectionFields({ connection, disabled = false, isAdmin = false }: Props) {
+export function ConnectionFields({
+  connection,
+  disabled = false,
+  privileges = DEFAULT_PRIVILEGES,
+}: Props) {
   const {
     control,
     register,
@@ -212,12 +206,14 @@ export function ConnectionFields({ connection, disabled = false, isAdmin = false
   const auth = useWatch({ control, name: 'auth' });
   const secret = useWatch({ control, name: 'secret' });
   const headers = useWatch({ control, name: 'headers' }) ?? [];
-  const visibility = useWatch({ control, name: 'visibility' });
   const propagateUserIdentity = useWatch({ control, name: 'propagateUserIdentity' });
   const userBindingMode = useWatch({ control, name: 'userBindingMode' });
 
+  const canIdentity = privileges.isPlatformAdmin || privileges.canIdentityPassthrough;
+  const can4a = privileges.isPlatformAdmin || privileges.can4aPassthrough;
+
   const effectivePropagate =
-    isAdmin &&
+    canIdentity &&
     (isRemoteBindingMode(userBindingMode) ||
       (userBindingMode !== 'user_secret' && propagateUserIdentity));
   const perUser = isPerUserMode({
@@ -225,26 +221,18 @@ export function ConnectionFields({ connection, disabled = false, isAdmin = false
     userBindingMode,
   });
   const hasCreds = hasStaticCredentials({ auth, secret, headers }, connection);
-  const showShareCredentials = isAdmin && visibility === 'public' && !perUser && hasCreds;
+  const showShareCredentials = !perUser && hasCreds;
   const secretRequired = needsSecret(auth, connection, userBindingMode, effectivePropagate);
-  const bindingOptions = isAdmin ? adminBindingOptions : userBindingOptions;
+  const bindingOptions = allBindingOptions.filter((option) => {
+    if (isRemoteBindingMode(option.value)) return canIdentity;
+    if (option.value === 'upstream_4a_token') return can4a;
+    return true;
+  });
   const propagateLocked = isRemoteBindingMode(userBindingMode) || userBindingMode === 'user_secret';
 
   const handleAuthChange = (next: McpAuthType) => {
-    const prev = auth;
     setValue('auth', next, { shouldDirty: true });
     clearErrors(['auth', 'secret', 'apiKeyHeader']);
-    if (isAdmin && visibility === 'public' && !perUser && prev === 'none' && next !== 'none') {
-      setValue('shareCredentials', true, { shouldDirty: true });
-    }
-  };
-
-  const handleVisibilityChange = (next: Visibility) => {
-    setValue('visibility', next, { shouldDirty: true });
-    clearErrors('shareCredentials');
-    if (next === 'public' && !perUser) {
-      setValue('shareCredentials', true, { shouldDirty: true });
-    }
   };
 
   const handlePropagateChange = (checked: boolean) => {
@@ -258,8 +246,6 @@ export function ConnectionFields({ connection, disabled = false, isAdmin = false
         setValue('auth', 'bearer', { shouldDirty: true });
       }
       setValue('shareCredentials', false, { shouldDirty: true });
-    } else if (visibility === 'public' && userBindingMode === 'none') {
-      setValue('shareCredentials', true, { shouldDirty: true });
     }
   };
 
@@ -275,8 +261,6 @@ export function ConnectionFields({ connection, disabled = false, isAdmin = false
     } else if (next === 'user_secret') {
       setValue('propagateUserIdentity', false, { shouldDirty: true });
       setValue('shareCredentials', false, { shouldDirty: true });
-    } else if (isAdmin && visibility === 'public' && !propagateUserIdentity) {
-      setValue('shareCredentials', true, { shouldDirty: true });
     }
   };
 
@@ -290,6 +274,33 @@ export function ConnectionFields({ connection, disabled = false, isAdmin = false
 
   return (
     <div className="flex flex-col gap-4">
+      {!connection && privileges.isPlatformAdmin && (
+        <div className="flex flex-col gap-2">
+          <Label>归属层级</Label>
+          <Controller
+            control={control}
+            name="scope"
+            render={({ field }) => (
+              <RadioGroup
+                disabled={disabled}
+                value={field.value}
+                onValueChange={(v) => field.onChange(v as AssetOwnerScope)}
+                className="flex flex-wrap gap-4 pt-1"
+              >
+                <Label htmlFor="conn-scope-tenant" className="cursor-pointer font-normal">
+                  <RadioGroupItem id="conn-scope-tenant" value="tenant" />
+                  <span>当前单位</span>
+                </Label>
+                <Label htmlFor="conn-scope-platform" className="cursor-pointer font-normal">
+                  <RadioGroupItem id="conn-scope-platform" value="platform" />
+                  <span>平台级共享</span>
+                </Label>
+              </RadioGroup>
+            )}
+          />
+        </div>
+      )}
+
       <div className="flex flex-col gap-2">
         <Label htmlFor="conn-name">名称</Label>
         <Input
@@ -386,40 +397,12 @@ export function ConnectionFields({ connection, disabled = false, isAdmin = false
 
       <HeaderFields connection={connection} disabled={disabled} />
 
-      {isAdmin && (
-        <div className="flex flex-col gap-2">
-          <FieldHint label="可见范围" hint="公开连接器对平台全员可见可用，无需逐人共享。" />
-          <Controller
-            control={control}
-            name="visibility"
-            render={({ field }) => (
-              <RadioGroup
-                disabled={disabled}
-                value={field.value}
-                onValueChange={(v) => handleVisibilityChange(v as Visibility)}
-                className="flex flex-wrap gap-4 pt-1"
-              >
-                {visibilityOptions.map((option) => {
-                  const id = `conn-visibility-${option.value}`;
-                  return (
-                    <Label key={option.value} htmlFor={id} className="cursor-pointer font-normal">
-                      <RadioGroupItem id={id} value={option.value} />
-                      <span>{option.label}</span>
-                    </Label>
-                  );
-                })}
-              </RadioGroup>
-            )}
-          />
-        </div>
-      )}
-
       {showShareCredentials && (
         <div className="flex flex-col gap-2">
           <FieldHint
             htmlFor="conn-share-credentials"
-            label="共享连接凭据"
-            hint="公开连接器未启用身份透传或个人绑定时，全员调用将复用此处配置的静态凭据。"
+            label="允许共享连接凭据"
+            hint="发布共享该连接器且未启用身份透传或个人绑定时，允许获授对象借用此处配置的静态凭据。"
           />
           <Controller
             control={control}
@@ -444,7 +427,7 @@ export function ConnectionFields({ connection, disabled = false, isAdmin = false
         </div>
       )}
 
-      {isAdmin && (
+      {canIdentity && (
         <div className="flex flex-col gap-2">
           <FieldHint
             htmlFor="conn-propagate-identity"
@@ -470,7 +453,7 @@ export function ConnectionFields({ connection, disabled = false, isAdmin = false
           htmlFor="conn-binding-mode"
           label="个人绑定方式"
           hint={
-            isAdmin
+            canIdentity
               ? '免绑定直接可用；配对码或 OAuth 授权通过远端服务关联个人账号；个人密钥由每位调用者各自保管凭据。'
               : '免绑定直接可用；选择“个人密钥”时，每位调用者需各自配置个人凭据。'
           }
@@ -482,7 +465,7 @@ export function ConnectionFields({ connection, disabled = false, isAdmin = false
             <Select
               disabled={disabled}
               value={field.value}
-              items={adminBindingOptions}
+              items={allBindingOptions}
               onValueChange={(v) => v && handleBindingModeChange(v as McpUserBindingMode)}
             >
               <SelectTrigger

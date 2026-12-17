@@ -5,6 +5,7 @@ import { useState } from 'react';
 import { Controller, useForm, useWatch } from 'react-hook-form';
 import { toast } from 'sonner';
 import { z } from 'zod';
+import type { AssetOwnerScope } from '@/api/governance';
 import {
   providerApi,
   type ConnectionTest,
@@ -17,6 +18,7 @@ import {
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 import {
   Select,
   SelectContent,
@@ -33,6 +35,8 @@ import {
   SheetTitle,
 } from '@/components/ui/sheet';
 import { Textarea } from '@/components/ui/textarea';
+import { usePermissions } from '@/features/auth/permissions';
+import { OwnerScopeBadge } from '@/features/governance/labels';
 import { authTypeLabels, failureLabel } from './labels';
 import { useModelAdminCache, useProviderKinds } from './queries';
 import { TestStatus } from './TestStatus';
@@ -48,12 +52,13 @@ interface Props {
 interface ProviderFormValues {
   name: string;
   kind: ProviderKind;
+  owner_scope: AssetOwnerScope;
   base_url: string;
   auth_type: ProviderAuthType;
   api_key: string;
   api_key_header: string;
   token_url: string;
-  scope: string;
+  oauth_scope: string;
   client_id: string;
   client_secret: string;
   access_key: string;
@@ -97,12 +102,13 @@ function buildSchema(hasSavedKey: boolean) {
     .object({
       name: z.string().trim().min(1, '请输入供应商名称').max(128, '不超过 128 个字符'),
       kind: z.custom<ProviderKind>((v) => typeof v === 'string' && v.length > 0, '请选择接口协议'),
+      owner_scope: z.enum(['tenant', 'platform']),
       base_url: z.string().trim().min(1, '请输入接口地址').max(512, '不超过 512 个字符'),
       auth_type: z.enum(AUTH_TYPES as [ProviderAuthType, ...ProviderAuthType[]]),
       api_key: z.string(),
       api_key_header: z.string().max(64, '不超过 64 个字符'),
       token_url: z.string().max(512, '不超过 512 个字符'),
-      scope: z.string().max(256, '不超过 256 个字符'),
+      oauth_scope: z.string().max(256, '不超过 256 个字符'),
       client_id: z.string(),
       client_secret: z.string(),
       access_key: z.string(),
@@ -139,12 +145,13 @@ function toFormValues(provider?: Provider): ProviderFormValues {
   return {
     name: provider?.name ?? '',
     kind: provider?.kind ?? 'openai_chat',
+    owner_scope: provider?.owner_scope ?? 'tenant',
     base_url: provider?.base_url ?? '',
     auth_type: provider?.auth_type ?? 'bearer',
     api_key: '',
     api_key_header: readConfigStr(provider?.auth_config, 'header_name') || 'X-API-Key',
     token_url: readConfigStr(provider?.auth_config, 'token_url'),
-    scope: readConfigStr(provider?.auth_config, 'scope'),
+    oauth_scope: readConfigStr(provider?.auth_config, 'scope'),
     client_id: '',
     client_secret: '',
     access_key: '',
@@ -164,7 +171,7 @@ function buildAuthConfig(values: ProviderFormValues): Record<string, unknown> {
   if (values.auth_type === 'oauth2_client_credentials') {
     return {
       token_url: values.token_url.trim(),
-      ...(values.scope.trim() ? { scope: values.scope.trim() } : {}),
+      ...(values.oauth_scope.trim() ? { scope: values.oauth_scope.trim() } : {}),
     };
   }
   return {};
@@ -172,10 +179,13 @@ function buildAuthConfig(values: ProviderFormValues): Record<string, unknown> {
 
 function ProviderDrawerBody({ provider, onClose }: { provider?: Provider; onClose: () => void }) {
   const cache = useModelAdminCache();
+  const { isPlatformAdmin } = usePermissions();
   const { data: kinds = [] } = useProviderKinds();
   const [saved, setSaved] = useState(provider);
   const [test, setTest] = useState<ConnectionTest | 'testing'>();
   const [showKey, setShowKey] = useState(false);
+
+  const readOnly = Boolean(saved && !saved.can_edit);
 
   const form = useForm<ProviderFormValues>({
     defaultValues: toFormValues(provider),
@@ -219,6 +229,7 @@ function ProviderDrawerBody({ provider, onClose }: { provider?: Provider; onClos
       const draft: ProviderCreateInput = {
         name: values.name.trim(),
         kind: values.kind,
+        scope: isPlatformAdmin ? values.owner_scope : 'tenant',
         base_url: values.base_url.trim(),
         auth_type: values.auth_type,
         auth_config: authConfig,
@@ -294,7 +305,10 @@ function ProviderDrawerBody({ provider, onClose }: { provider?: Provider; onClos
   return (
     <>
       <SheetHeader className="border-b border-border px-6 py-4 pr-12">
-        <SheetTitle>{saved ? '编辑供应商' : '添加供应商'}</SheetTitle>
+        <div className="flex flex-wrap items-center gap-2">
+          <SheetTitle>{!saved ? '添加供应商' : readOnly ? '查看供应商' : '编辑供应商'}</SheetTitle>
+          {saved && <OwnerScopeBadge scope={saved.owner_scope} />}
+        </div>
         <SheetDescription className="sr-only">配置供应商接口协议、地址与连接凭据</SheetDescription>
       </SheetHeader>
 
@@ -302,15 +316,42 @@ function ProviderDrawerBody({ provider, onClose }: { provider?: Provider; onClos
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            void saveAndClose();
+            if (!readOnly) void saveAndClose();
           }}
           className="flex flex-col gap-4"
         >
+          {!saved && isPlatformAdmin && (
+            <div className="flex flex-col gap-2">
+              <Label>归属层级</Label>
+              <Controller
+                control={form.control}
+                name="owner_scope"
+                render={({ field }) => (
+                  <RadioGroup
+                    value={field.value}
+                    onValueChange={(v) => field.onChange(v as AssetOwnerScope)}
+                    className="flex flex-wrap gap-4 pt-1"
+                  >
+                    <Label htmlFor="provider-scope-tenant" className="cursor-pointer font-normal">
+                      <RadioGroupItem id="provider-scope-tenant" value="tenant" />
+                      <span>当前单位</span>
+                    </Label>
+                    <Label htmlFor="provider-scope-platform" className="cursor-pointer font-normal">
+                      <RadioGroupItem id="provider-scope-platform" value="platform" />
+                      <span>平台级共享</span>
+                    </Label>
+                  </RadioGroup>
+                )}
+              />
+            </div>
+          )}
+
           <div className="flex flex-col gap-2">
             <Label htmlFor="provider-name">供应商名称</Label>
             <Input
               id="provider-name"
               maxLength={128}
+              disabled={readOnly}
               placeholder="如：内网 OpenAI 推理通道"
               aria-invalid={Boolean(errors.name)}
               {...form.register('name')}
@@ -325,7 +366,7 @@ function ProviderDrawerBody({ provider, onClose }: { provider?: Provider; onClos
               name="kind"
               render={({ field }) => (
                 <Select
-                  disabled={Boolean(saved)}
+                  disabled={Boolean(saved) || readOnly}
                   value={field.value}
                   items={kinds.map((k) => ({ value: k.kind, label: k.display_name }))}
                   onValueChange={(value) => {
@@ -358,6 +399,7 @@ function ProviderDrawerBody({ provider, onClose }: { provider?: Provider; onClos
             <Label htmlFor="provider-base-url">Base URL</Label>
             <Input
               id="provider-base-url"
+              disabled={readOnly}
               placeholder="https://api.example.com/v1"
               aria-invalid={Boolean(errors.base_url)}
               {...form.register('base_url')}
@@ -374,6 +416,7 @@ function ProviderDrawerBody({ provider, onClose }: { provider?: Provider; onClos
               name="auth_type"
               render={({ field }) => (
                 <Select
+                  disabled={readOnly}
                   value={field.value}
                   items={AUTH_TYPES.map((t) => ({ value: t, label: authTypeLabels[t] }))}
                   onValueChange={(value) => value && field.onChange(value as ProviderAuthType)}
@@ -398,6 +441,7 @@ function ProviderDrawerBody({ provider, onClose }: { provider?: Provider; onClos
               <Label htmlFor="provider-api-key-header">请求头名称</Label>
               <Input
                 id="provider-api-key-header"
+                disabled={readOnly}
                 placeholder="X-API-Key"
                 aria-invalid={Boolean(errors.api_key_header)}
                 {...form.register('api_key_header')}
@@ -408,7 +452,7 @@ function ProviderDrawerBody({ provider, onClose }: { provider?: Provider; onClos
             </div>
           )}
 
-          {(authType === 'bearer' || authType === 'api_key_header') && (
+          {(authType === 'bearer' || authType === 'api_key_header') && !readOnly && (
             <div className="flex flex-col gap-2">
               <Label htmlFor="provider-api-key">API Key</Label>
               <div className="relative">
@@ -442,6 +486,7 @@ function ProviderDrawerBody({ provider, onClose }: { provider?: Provider; onClos
                 <Label htmlFor="provider-token-url">Token 地址</Label>
                 <Input
                   id="provider-token-url"
+                  disabled={readOnly}
                   placeholder="https://auth.example.com/oauth/token"
                   aria-invalid={Boolean(errors.token_url)}
                   {...form.register('token_url')}
@@ -450,38 +495,41 @@ function ProviderDrawerBody({ provider, onClose }: { provider?: Provider; onClos
                   <p className="text-xs text-destructive">{errors.token_url.message}</p>
                 )}
               </div>
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <div className="flex flex-col gap-2">
-                  <Label htmlFor="provider-client-id">Client ID</Label>
-                  <Input
-                    id="provider-client-id"
-                    placeholder={saved?.has_api_key ? '留空保持不变' : '请输入 Client ID'}
-                    {...form.register('client_id')}
-                  />
+              {!readOnly && (
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                  <div className="flex flex-col gap-2">
+                    <Label htmlFor="provider-client-id">Client ID</Label>
+                    <Input
+                      id="provider-client-id"
+                      placeholder={saved?.has_api_key ? '留空保持不变' : '请输入 Client ID'}
+                      {...form.register('client_id')}
+                    />
+                  </div>
+                  <div className="flex flex-col gap-2">
+                    <Label htmlFor="provider-client-secret">Client Secret</Label>
+                    <Input
+                      id="provider-client-secret"
+                      type="password"
+                      autoComplete="new-password"
+                      placeholder={saved?.has_api_key ? '留空保持不变' : '请输入 Client Secret'}
+                      {...form.register('client_secret')}
+                    />
+                  </div>
                 </div>
-                <div className="flex flex-col gap-2">
-                  <Label htmlFor="provider-client-secret">Client Secret</Label>
-                  <Input
-                    id="provider-client-secret"
-                    type="password"
-                    autoComplete="new-password"
-                    placeholder={saved?.has_api_key ? '留空保持不变' : '请输入 Client Secret'}
-                    {...form.register('client_secret')}
-                  />
-                </div>
-              </div>
+              )}
               <div className="flex flex-col gap-2">
                 <Label htmlFor="provider-scope">Scope（可选）</Label>
                 <Input
                   id="provider-scope"
+                  disabled={readOnly}
                   placeholder="如：model.invoke"
-                  {...form.register('scope')}
+                  {...form.register('oauth_scope')}
                 />
               </div>
             </>
           )}
 
-          {authType === 'hmac_ak_sk' && (
+          {authType === 'hmac_ak_sk' && !readOnly && (
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div className="flex flex-col gap-2">
                 <Label htmlFor="provider-ak">Access Key</Label>
@@ -510,6 +558,7 @@ function ProviderDrawerBody({ provider, onClose }: { provider?: Provider; onClos
               <Input
                 id="provider-connect-timeout"
                 inputMode="numeric"
+                disabled={readOnly}
                 aria-invalid={Boolean(errors.connect_timeout_seconds)}
                 {...form.register('connect_timeout_seconds')}
               />
@@ -522,6 +571,7 @@ function ProviderDrawerBody({ provider, onClose }: { provider?: Provider; onClos
               <Input
                 id="provider-first-token-timeout"
                 inputMode="numeric"
+                disabled={readOnly}
                 aria-invalid={Boolean(errors.first_token_timeout_seconds)}
                 {...form.register('first_token_timeout_seconds')}
               />
@@ -536,6 +586,7 @@ function ProviderDrawerBody({ provider, onClose }: { provider?: Provider; onClos
               <Input
                 id="provider-idle-timeout"
                 inputMode="numeric"
+                disabled={readOnly}
                 aria-invalid={Boolean(errors.stream_idle_timeout_seconds)}
                 {...form.register('stream_idle_timeout_seconds')}
               />
@@ -552,6 +603,7 @@ function ProviderDrawerBody({ provider, onClose }: { provider?: Provider; onClos
             <Input
               id="provider-concurrency"
               inputMode="numeric"
+              disabled={readOnly}
               placeholder="不限制"
               aria-invalid={Boolean(errors.max_concurrency)}
               {...form.register('max_concurrency')}
@@ -567,37 +619,42 @@ function ProviderDrawerBody({ provider, onClose }: { provider?: Provider; onClos
               id="provider-remark"
               maxLength={512}
               rows={3}
+              disabled={readOnly}
               aria-invalid={Boolean(errors.remark)}
               {...form.register('remark')}
             />
             {errors.remark && <p className="text-xs text-destructive">{errors.remark.message}</p>}
           </div>
 
-          <div className="flex flex-wrap items-center gap-3 pt-1">
-            <Button
-              type="button"
-              variant="outline"
-              loading={test === 'testing' || persist.isPending}
-              onClick={() => void saveAndTest()}
-            >
-              {testLabel}
-            </Button>
-            {test && test !== 'testing' && (
-              <TestStatus status={test.available ? 'passed' : 'failed'}>
-                {test.available ? `连接成功 · ${test.latency_ms} ms` : failureLabel(test.failure)}
-              </TestStatus>
-            )}
-          </div>
+          {!readOnly && (
+            <div className="flex flex-wrap items-center gap-3 pt-1">
+              <Button
+                type="button"
+                variant="outline"
+                loading={test === 'testing' || persist.isPending}
+                onClick={() => void saveAndTest()}
+              >
+                {testLabel}
+              </Button>
+              {test && test !== 'testing' && (
+                <TestStatus status={test.available ? 'passed' : 'failed'}>
+                  {test.available ? `连接成功 · ${test.latency_ms} ms` : failureLabel(test.failure)}
+                </TestStatus>
+              )}
+            </div>
+          )}
         </form>
       </div>
 
       <SheetFooter className="flex-row justify-end gap-3 px-6 py-4">
         <Button type="button" variant="outline" onClick={onClose}>
-          取消
+          {readOnly ? '关闭' : '取消'}
         </Button>
-        <Button type="button" loading={persist.isPending} onClick={() => void saveAndClose()}>
-          保存
-        </Button>
+        {!readOnly && (
+          <Button type="button" loading={persist.isPending} onClick={() => void saveAndClose()}>
+            保存
+          </Button>
+        )}
       </SheetFooter>
     </>
   );

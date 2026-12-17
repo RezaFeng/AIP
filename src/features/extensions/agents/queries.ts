@@ -11,6 +11,7 @@ import type { ConnectorOption } from './agent';
 
 const agentKeys = {
   mine: ['my-agents'],
+  shared: ['public-agents'],
   allHealth: ['agent-bindings-health'],
   health: (agentId: number) => ['agent-bindings-health', agentId],
 };
@@ -22,15 +23,26 @@ export const useMyAgents = () =>
     queryFn: agentApi.listMine,
   });
 
+/** 发布并共享给当前用户的 AI员工。 */
+export const usePublicAgents = () =>
+  useQuery({
+    queryKey: agentKeys.shared,
+    queryFn: agentApi.listPublic,
+  });
+
 /** AI员工变化后刷新本页与对话页（默认主控助手、AI员工列表、绑定健康度）。 */
 export function useRefreshAgents() {
   const client = useQueryClient();
   return useCallback(
     () =>
       Promise.all(
-        [agentKeys.mine, agentKeys.allHealth, chatKeys.agents, chatKeys.defaultAgent].map(
-          (queryKey) => client.invalidateQueries({ queryKey }),
-        ),
+        [
+          agentKeys.mine,
+          agentKeys.shared,
+          agentKeys.allHealth,
+          chatKeys.agents,
+          chatKeys.defaultAgent,
+        ].map((queryKey) => client.invalidateQueries({ queryKey })),
       ),
     [client],
   );

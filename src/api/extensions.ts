@@ -1,4 +1,5 @@
 import { ifMatch, request, type Page } from './client';
+import type { AssetOwnerScope } from './governance';
 import type { components } from './schema.generated';
 
 export type Visibility = components['schemas']['Visibility'];
@@ -23,9 +24,8 @@ export interface SkillBatchImportResult {
   failed: SkillImportFailure[];
 }
 
-/** 技能轻量更新设置（不生成新包版本）。 */
+/** 技能轻量更新设置（不生成新包版本；可见范围与共享改由统一治理发布接口管理）。 */
 export interface SkillSettings {
-  visibility: Visibility;
   enabled: boolean;
   category?: string | null;
   current_version?: number;
@@ -68,13 +68,13 @@ export const skillApi = {
   list: () => request<Page<SkillSummary>>('/skills?page=1&page_size=100').then((p) => p.items),
   import: (
     files: File[],
-    options: { visibility?: Visibility; enabled?: boolean; category?: string } = {},
+    options: { scope?: AssetOwnerScope; enabled?: boolean; category?: string } = {},
   ) => {
     const body = new FormData();
     for (const file of files) {
       body.append('files', file);
     }
-    if (options.visibility) body.append('visibility', options.visibility);
+    if (options.scope) body.append('scope', options.scope);
     if (options.enabled !== undefined) body.append('enabled', String(options.enabled));
     if (options.category) body.append('category', options.category);
     return request<SkillBatchImportResult>('/skills', { method: 'POST', body });

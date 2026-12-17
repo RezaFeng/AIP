@@ -1,6 +1,7 @@
 import { ChevronDown, MessageSquarePlus, Plus, Upload } from 'lucide-react';
 import { useState } from 'react';
 import { createPortal } from 'react-dom';
+import type { SkillSummary } from '@/api/extensions';
 import { EmptyState } from '@/components/EmptyState';
 import { Button } from '@/components/ui/button';
 import {
@@ -9,18 +10,40 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
+import { usePermissions } from '@/features/auth/permissions';
 import { displayName, useCurrentUser } from '@/features/auth/useCurrentUser';
+import {
+  PublishGrantDrawer,
+  type PublishableAsset,
+} from '@/features/governance/PublishGrantDrawer';
 import { matchesKeyword } from '@/utils/search';
 import { CardGridSkeleton, ResourceFilters, ResourceGrid, type Scope } from '../ExtensionsLayout';
 import { MySkillCard, SharedSkillCard } from './SkillCard';
 import { SkillDrawer } from './SkillDrawer';
 import { SkillUploadModal } from './SkillUploadModal';
-import { useSkills } from './queries';
+import { useRefreshSkills, useSkills } from './queries';
 
-/** 导入新技能，或编辑某个技能、为它上传新版本。目标技能以 ID 定位，始终读取列表中的最新数据。 */
-type Overlay = { type: 'import' } | { type: 'edit' | 'upload'; id: number };
+/** 导入新技能，或编辑某个技能、为它上传新版本、管理发布与共享。 */
+type Overlay = { type: 'import' } | { type: 'edit' | 'upload' | 'publish'; id: number };
 
-/** 技能：个人页为我导入的技能，共享资源为他人公开且启用的技能。 */
+function toPublishableSkill(skill: SkillSummary): PublishableAsset {
+  return {
+    resourceType: 'skill',
+    id: skill.id,
+    name: skill.name,
+    version: skill.version,
+    ownerScope: skill.owner_scope,
+    publishStatus: skill.publish_status,
+    publishedVersion: skill.published_version,
+    hasUnpublishedChanges: skill.has_unpublished_changes,
+    pendingTicketId: skill.pending_ticket_id,
+    shareScope: skill.share_scope,
+    canPublish: skill.can_publish,
+    canGrant: skill.can_grant,
+  };
+}
+
+/** 技能：个人页为我导入的技能，共享资源为他人发布共享且启用的技能。 */
 export function SkillsTab({ actionsHost }: { actionsHost: HTMLElement | null }) {
   const [scope, setScope] = useState<Scope>('mine');
   const [keyword, setKeyword] = useState('');
@@ -28,7 +51,9 @@ export function SkillsTab({ actionsHost }: { actionsHost: HTMLElement | null }) 
   const [overlayOpen, setOverlayOpen] = useState(false);
   const [sessionKey, setSessionKey] = useState(0);
   const { data: me } = useCurrentUser();
+  const { canCreateSkill } = usePermissions();
   const { data: skills = [], isPending } = useSkills();
+  const refresh = useRefreshSkills();
 
   const openOverlay = (next: Overlay) => {
     setOverlay(next);
@@ -48,6 +73,7 @@ export function SkillsTab({ actionsHost }: { actionsHost: HTMLElement | null }) 
   return (
     <>
       {actionsHost &&
+        canCreateSkill &&
         createPortal(
           <DropdownMenu>
             <DropdownMenuTrigger render={<Button type="button" />}>
@@ -79,7 +105,12 @@ export function SkillsTab({ actionsHost }: { actionsHost: HTMLElement | null }) 
       {isPending || !me ? (
         <CardGridSkeleton />
       ) : visible.length === 0 ? (
-        <SkillsEmpty scope={scope} filtered={keyword.trim() !== ''} onImport={openImport} />
+        <SkillsEmpty
+          scope={scope}
+          filtered={keyword.trim() !== ''}
+          canCreate={canCreateSkill}
+          onImport={openImport}
+        />
       ) : (
         <ResourceGrid
           items={visible}
@@ -91,9 +122,22 @@ export function SkillsTab({ actionsHost }: { actionsHost: HTMLElement | null }) 
                 owner={displayName(me)}
                 onEdit={() => openOverlay({ type: 'edit', id: skill.id })}
                 onUploadVersion={() => openOverlay({ type: 'upload', id: skill.id })}
+                onPublish={
+                  skill.can_publish || skill.can_grant
+                    ? () => openOverlay({ type: 'publish', id: skill.id })
+                    : undefined
+                }
               />
             ) : (
-              <SharedSkillCard key={skill.id} skill={skill} />
+              <SharedSkillCard
+                key={skill.id}
+                skill={skill}
+                onPublish={
+                  skill.can_publish || skill.can_grant
+                    ? () => openOverlay({ type: 'publish', id: skill.id })
+                    : undefined
+                }
+              />
             )
           }
         />
@@ -113,6 +157,16 @@ export function SkillsTab({ actionsHost }: { actionsHost: HTMLElement | null }) 
         skill={overlay?.type === 'edit' ? target : undefined}
         sessionKey={sessionKey}
         onOpenChange={setOverlayOpen}
+        onPublish={(skill) => openOverlay({ type: 'publish', id: skill.id })}
+      />
+      <PublishGrantDrawer
+        open={overlayOpen && overlay?.type === 'publish' && Boolean(target)}
+        asset={target ? toPublishableSkill(target) : undefined}
+        sessionKey={sessionKey}
+        onOpenChange={setOverlayOpen}
+        onChanged={async () => {
+          await refresh();
+        }}
       />
     </>
   );
@@ -121,19 +175,22 @@ export function SkillsTab({ actionsHost }: { actionsHost: HTMLElement | null }) 
 interface EmptyProps {
   scope: Scope;
   filtered: boolean;
+  canCreate: boolean;
   onImport: () => void;
 }
 
-function SkillsEmpty({ scope, filtered, onImport }: EmptyProps) {
+function SkillsEmpty({ scope, filtered, canCreate, onImport }: EmptyProps) {
   if (filtered) return <EmptyState description="没有匹配的技能" />;
-  if (scope === 'shared') return <EmptyState description="暂时还没有其他人公开的技能" />;
+  if (scope === 'shared') return <EmptyState description="暂时还没有其他人共享的技能" />;
   return (
     <EmptyState
       description="还没有技能，导入技能包后，AI员工即可调用"
       action={
-        <Button type="button" onClick={onImport}>
-          导入技能
-        </Button>
+        canCreate ? (
+          <Button type="button" onClick={onImport}>
+            导入技能
+          </Button>
+        ) : undefined
       }
     />
   );

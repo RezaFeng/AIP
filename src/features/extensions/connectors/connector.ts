@@ -11,6 +11,7 @@ import type {
   ToolEffect,
   Visibility,
 } from '@/api/extensions';
+import type { AssetOwnerScope } from '@/api/governance';
 
 /** 工具列表每页条数（远端工具可能多达上百个）。 */
 export const TOOL_PAGE_SIZE = 10;
@@ -38,6 +39,12 @@ export const AGENT_APPROVAL_MODE_LABELS: Record<ApprovalMode, string> = {
   inherit: '继承连接器',
   ...APPROVAL_MODE_LABELS,
 };
+
+export interface ConnectorPrivilegeFlags {
+  isPlatformAdmin: boolean;
+  canIdentityPassthrough: boolean;
+  can4aPassthrough: boolean;
+}
 
 const APPROVAL_TIER_RANK: Record<ConnectionApprovalMode, number> = {
   read_only: 0,
@@ -90,7 +97,7 @@ export interface HeaderValue {
   saved?: 'secret' | 'plain';
 }
 
-/** 连接配置表单（添加与编辑共用）。 */
+/** 连接配置表单（添加与编辑共用；共享发布已迁移至统一治理抽屉，不再写入 visibility）。 */
 export interface ConnectionValues {
   name: string;
   url: string;
@@ -101,7 +108,7 @@ export interface ConnectionValues {
   headers: HeaderValue[];
   approvalMode: ConnectionApprovalMode;
   stateful: boolean;
-  visibility: Visibility;
+  scope: AssetOwnerScope;
   propagateUserIdentity: boolean;
   userBindingMode: McpUserBindingMode;
   shareCredentials: boolean;
@@ -109,7 +116,7 @@ export interface ConnectionValues {
   enabled?: boolean;
 }
 
-/** 安全解析连接器可见范围。 */
+/** 安全解析连接器可见范围（只读展示用，后端已移除写入字段）。 */
 export const visibilityOf = (connection: Pick<McpConnection, 'visibility'>): Visibility =>
   connection.visibility === 'public' ? 'public' : 'private';
 
@@ -177,7 +184,7 @@ export const connectionValuesOf = (connection?: McpConnection): ConnectionValues
         ],
         approvalMode: connectionApprovalModeOf(connection.approval_mode),
         stateful: Boolean(connection.stateful),
-        visibility: visibilityOf(connection),
+        scope: connection.owner_scope,
         propagateUserIdentity: Boolean(connection.propagate_user_identity),
         userBindingMode: bindingModeOf(connection),
         shareCredentials: Boolean(connection.share_credentials),
@@ -192,7 +199,7 @@ export const connectionValuesOf = (connection?: McpConnection): ConnectionValues
         headers: [],
         approvalMode: 'controlled_write',
         stateful: false,
-        visibility: 'private',
+        scope: 'tenant',
         propagateUserIdentity: false,
         userBindingMode: 'none',
         shareCredentials: false,
@@ -315,24 +322,33 @@ function headerChanges(values: ConnectionValues, connection?: McpConnection) {
   };
 }
 
+const DEFAULT_PRIVILEGES: ConnectorPrivilegeFlags = {
+  isPlatformAdmin: false,
+  canIdentityPassthrough: false,
+  can4aPassthrough: false,
+};
+
 /** 构造新建连接请求体。 */
 export function connectionCreateInput(
   values: ConnectionValues,
-  isAdmin = false,
+  privileges: ConnectorPrivilegeFlags = DEFAULT_PRIVILEGES,
 ): McpConnectionCreateInput {
   const secret = values.secret?.trim() || undefined;
   const { sensitive_headers, headers } = headerChanges(values);
-  const visibility: Visibility = isAdmin ? values.visibility : 'private';
-  const userBindingMode: McpUserBindingMode =
-    !isAdmin && isRemoteBindingMode(values.userBindingMode) ? 'none' : values.userBindingMode;
+  const canIdentity = privileges.isPlatformAdmin || privileges.canIdentityPassthrough;
+  const can4a = privileges.isPlatformAdmin || privileges.can4aPassthrough;
+  let userBindingMode = values.userBindingMode;
+  if (!canIdentity && isRemoteBindingMode(userBindingMode)) userBindingMode = 'none';
+  if (!can4a && userBindingMode === 'upstream_4a_token') userBindingMode = 'none';
+
   const propagateUserIdentity =
-    isAdmin && userBindingMode !== 'user_secret'
+    canIdentity && userBindingMode !== 'user_secret'
       ? isRemoteBindingMode(userBindingMode) || values.propagateUserIdentity
       : false;
   const perUser = propagateUserIdentity || userBindingMode !== 'none';
   const shareCredentials = perUser
     ? false
-    : visibility === 'public' && hasStaticCredentials(values)
+    : hasStaticCredentials(values)
       ? values.shareCredentials
       : false;
 
@@ -350,7 +366,7 @@ export function connectionCreateInput(
     enabled: true,
     stateful: values.stateful,
     approval_mode: values.approvalMode,
-    visibility,
+    scope: privileges.isPlatformAdmin && values.scope === 'platform' ? 'platform' : 'tenant',
     propagate_user_identity: propagateUserIdentity,
     user_binding_mode: userBindingMode,
   };
@@ -360,16 +376,22 @@ export function connectionCreateInput(
 export function connectionUpdateInput(
   values: ConnectionValues,
   connection: McpConnection,
-  isAdmin = false,
+  privileges: ConnectorPrivilegeFlags = DEFAULT_PRIVILEGES,
 ): McpConnectionUpdateInput {
   const secret = values.secret?.trim() || undefined;
   const { sensitive_headers, headers } = headerChanges(values, connection);
-  const userBindingMode: McpUserBindingMode =
-    !isAdmin && isRemoteBindingMode(values.userBindingMode)
-      ? bindingModeOf(connection)
-      : values.userBindingMode;
-  const visibility: Visibility = isAdmin ? values.visibility : visibilityOf(connection);
-  const propagateUserIdentity = isAdmin
+  const canIdentity = privileges.isPlatformAdmin || privileges.canIdentityPassthrough;
+  const can4a = privileges.isPlatformAdmin || privileges.can4aPassthrough;
+
+  let userBindingMode = values.userBindingMode;
+  if (!canIdentity && isRemoteBindingMode(userBindingMode)) {
+    userBindingMode = bindingModeOf(connection);
+  }
+  if (!can4a && userBindingMode === 'upstream_4a_token') {
+    userBindingMode = bindingModeOf(connection);
+  }
+
+  const propagateUserIdentity = canIdentity
     ? userBindingMode === 'user_secret'
       ? false
       : isRemoteBindingMode(userBindingMode) || values.propagateUserIdentity
@@ -377,11 +399,9 @@ export function connectionUpdateInput(
   const perUser = propagateUserIdentity || userBindingMode !== 'none';
   const shareCredentials = perUser
     ? false
-    : isAdmin && visibility === 'public'
-      ? hasStaticCredentials(values, connection)
-        ? values.shareCredentials
-        : false
-      : connection.share_credentials;
+    : hasStaticCredentials(values, connection)
+      ? values.shareCredentials
+      : false;
 
   return {
     name: values.name.trim(),
@@ -397,12 +417,7 @@ export function connectionUpdateInput(
     approval_mode: values.approvalMode,
     share_credentials: shareCredentials,
     user_binding_mode: userBindingMode,
-    ...(isAdmin
-      ? {
-          visibility,
-          propagate_user_identity: propagateUserIdentity,
-        }
-      : {}),
+    ...(canIdentity ? { propagate_user_identity: propagateUserIdentity } : {}),
   };
 }
 
@@ -410,9 +425,10 @@ export function connectionUpdateInput(
 export function connectionChanged(
   values: ConnectionValues,
   connection: McpConnection,
-  isAdmin = false,
+  privileges: ConnectorPrivilegeFlags = DEFAULT_PRIVILEGES,
 ) {
-  const input = connectionUpdateInput(values, connection, isAdmin);
+  const input = connectionUpdateInput(values, connection, privileges);
+  const canIdentity = privileges.isPlatformAdmin || privileges.canIdentityPassthrough;
   return (
     Boolean(input.secret) ||
     Boolean(input.sensitive_headers && Object.keys(input.sensitive_headers).length > 0) ||
@@ -426,9 +442,7 @@ export function connectionChanged(
     input.approval_mode !== connection.approval_mode ||
     input.share_credentials !== Boolean(connection.share_credentials) ||
     input.user_binding_mode !== bindingModeOf(connection) ||
-    (isAdmin &&
-      (input.visibility !== visibilityOf(connection) ||
-        input.propagate_user_identity !== Boolean(connection.propagate_user_identity)))
+    (canIdentity && input.propagate_user_identity !== Boolean(connection.propagate_user_identity))
   );
 }
 

@@ -16,6 +16,7 @@ import {
   SheetHeader,
   SheetTitle,
 } from '@/components/ui/sheet';
+import { isPlatformAdminUser } from '@/features/auth/permissions';
 import { useCurrentUser } from '@/features/auth/useCurrentUser';
 import { useAction } from '@/hooks/useAction';
 import { AccountPicker } from './AccountPicker';
@@ -88,7 +89,7 @@ function MemberAddBody({
   onClose: () => void;
 }) {
   const { data: currentUser } = useCurrentUser();
-  const isPlatformAdmin = currentUser?.role === 'admin';
+  const isPlatformAdmin = isPlatformAdminUser(currentUser);
   const tenantId = useActiveTenantId();
   const { orgs, tree, isPending: orgsPending } = useOrgTree();
   const roles = useTenantRoles();

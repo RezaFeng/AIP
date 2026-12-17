@@ -7,6 +7,7 @@ import {
   type TenantListParams,
 } from '@/api/tenants';
 import { userApi, type UserListParams } from '@/api/users';
+import { isPlatformAdminUser } from '@/features/auth/permissions';
 import {
   CURRENT_USER_KEY,
   MY_TENANTS_KEY,
@@ -122,7 +123,7 @@ export function useManagedUsers(params: UserListParams, enabled = true) {
  */
 export function useActorPermissions(): EffectivePermissions & { isPlatformAdmin: boolean } {
   const { data: user } = useCurrentUser();
-  const isPlatformAdmin = user?.role === 'admin';
+  const isPlatformAdmin = isPlatformAdminUser(user);
   const needsLookup = Boolean(user) && !isPlatformAdmin;
   const { orgs } = useOrgTree();
   const roles = useTenantRoles(needsLookup);

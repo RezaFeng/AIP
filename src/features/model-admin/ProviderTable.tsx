@@ -20,10 +20,12 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
+import { OwnerScopeBadge } from '@/features/governance/labels';
 import { useAction } from '@/hooks/useAction';
 import { formatTime } from '@/utils/format';
 import { matchesKeyword } from '@/utils/search';
 import { failureLabel } from './labels';
+import { ProviderDeactivateDialog } from './ProviderDeactivateDialog';
 import { useModelAdminCache, useProviderKinds, useProviderTests } from './queries';
 import { TestStatus } from './TestStatus';
 
@@ -57,6 +59,8 @@ export function ProviderTable({ providers, models, loading, onEdit, onImport }: 
   const tests = useProviderTests(providers);
   const [keyword, setKeyword] = useState('');
   const [health, setHealth] = useState<Health>();
+  const [deactivating, setDeactivating] = useState<{ provider: Provider; key: number }>();
+  const [deactivateOpen, setDeactivateOpen] = useState(false);
 
   const rows: Row[] = providers.map((provider, i) => {
     const { data, error, isFetching, dataUpdatedAt, errorUpdatedAt } = tests[i];
@@ -78,6 +82,11 @@ export function ProviderTable({ providers, models, loading, onEdit, onImport }: 
 
   const { run } = useAction(cache.refreshProviders);
 
+  const openDeactivate = (provider: Provider) => {
+    setDeactivating((prev) => ({ provider, key: (prev?.key ?? 0) + 1 }));
+    setDeactivateOpen(true);
+  };
+
   const confirmDelete = (provider: Provider) =>
     confirmDialog({
       title: `删除供应商 ${provider.name}？`,
@@ -93,7 +102,10 @@ export function ProviderTable({ providers, models, loading, onEdit, onImport }: 
       title: '供应商',
       render: (_, p) => (
         <div>
-          <div className="font-medium text-foreground">{p.name}</div>
+          <div className="flex flex-wrap items-center gap-1.5 font-medium text-foreground">
+            <span>{p.name}</span>
+            <OwnerScopeBadge scope={p.owner_scope} />
+          </div>
           <div className="text-xs break-all text-muted-foreground">{p.base_url}</div>
         </div>
       ),
@@ -126,66 +138,65 @@ export function ProviderTable({ providers, models, loading, onEdit, onImport }: 
             className="h-auto px-1.5 py-0.5 font-normal"
             onClick={() => onEdit(p)}
           >
-            编辑
+            {p.can_edit ? '编辑' : '查看'}
           </Button>
-          {p.health === 'failed' ? (
-            <Button
-              type="button"
-              variant="link"
-              size="sm"
-              className="h-auto px-1.5 py-0.5 font-normal"
-              onClick={() => void cache.retestProvider(p.id)}
-            >
-              重试
-            </Button>
-          ) : (
-            <Button
-              type="button"
-              variant="link"
-              size="sm"
-              disabled={p.status !== 1}
-              className="h-auto px-1.5 py-0.5 font-normal"
-              onClick={() => onImport(p)}
-            >
-              获取模型
-            </Button>
-          )}
-          <DropdownMenu>
-            <DropdownMenuTrigger
-              render={<Button type="button" variant="ghost" size="icon-xs" aria-label="更多操作" />}
-            >
-              <Ellipsis className="size-4" />
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end">
-              <DropdownMenuItem
-                disabled={p.status !== 1}
+          {p.can_edit &&
+            (p.health === 'failed' ? (
+              <Button
+                type="button"
+                variant="link"
+                size="sm"
+                className="h-auto px-1.5 py-0.5 font-normal"
                 onClick={() => void cache.retestProvider(p.id)}
               >
-                检测
-              </DropdownMenuItem>
-              {p.status === 1 ? (
+                重试
+              </Button>
+            ) : (
+              <Button
+                type="button"
+                variant="link"
+                size="sm"
+                disabled={p.status !== 1}
+                className="h-auto px-1.5 py-0.5 font-normal"
+                onClick={() => onImport(p)}
+              >
+                获取模型
+              </Button>
+            ))}
+          {p.can_edit && (
+            <DropdownMenu>
+              <DropdownMenuTrigger
+                render={
+                  <Button type="button" variant="ghost" size="icon-xs" aria-label="更多操作" />
+                }
+              >
+                <Ellipsis className="size-4" />
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
                 <DropdownMenuItem
-                  onClick={() =>
-                    void run(() => providerApi.update(p, { status: 0 }), '供应商已停用')
-                  }
+                  disabled={p.status !== 1}
+                  onClick={() => void cache.retestProvider(p.id)}
                 >
-                  停用
+                  检测
                 </DropdownMenuItem>
-              ) : (
-                <DropdownMenuItem
-                  onClick={() =>
-                    void run(() => providerApi.update(p, { status: 1 }), '供应商已启用')
-                  }
-                >
-                  启用
+                {p.status === 1 ? (
+                  <DropdownMenuItem onClick={() => openDeactivate(p)}>停用</DropdownMenuItem>
+                ) : (
+                  <DropdownMenuItem
+                    onClick={() =>
+                      void run(() => providerApi.update(p, { status: 1 }), '供应商已启用')
+                    }
+                  >
+                    启用
+                  </DropdownMenuItem>
+                )}
+                <DropdownMenuSeparator />
+                <DropdownMenuItem variant="destructive" onClick={() => void confirmDelete(p)}>
+                  删除
                 </DropdownMenuItem>
-              )}
-              <DropdownMenuSeparator />
-              <DropdownMenuItem variant="destructive" onClick={() => void confirmDelete(p)}>
-                删除
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          )}
         </div>
       ),
     },
@@ -236,6 +247,14 @@ export function ProviderTable({ providers, models, loading, onEdit, onImport }: 
         loading={loading}
         emptyText="没有符合条件的供应商"
         summary={`共 ${providers.length} 家供应商`}
+      />
+
+      <ProviderDeactivateDialog
+        open={deactivateOpen}
+        provider={deactivating?.provider}
+        allModels={models}
+        sessionKey={deactivating?.key ?? 0}
+        onOpenChange={setDeactivateOpen}
       />
     </div>
   );

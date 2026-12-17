@@ -100,8 +100,8 @@ export function SpaceAgentDetailView({ space, agent, canManage, onBack, onRemove
   const detail = detailQuery.data;
   const modelName =
     detail?.default_model_id != null
-      ? (models.find((m) => m.id === detail.default_model_id)?.display_name ?? '平台默认模型')
-      : '平台默认模型';
+      ? (models.find((m) => m.id === detail.default_model_id)?.display_name ?? '跟随对话模型')
+      : '跟随对话模型';
 
   const boundSkills = (detail?.skill_ids ?? []).map((id) => {
     const found = allSkills.find((s) => s.id === id);

@@ -54,6 +54,12 @@ export const router = createBrowserRouter([
         }),
       },
       { path: 'knowledge', element: <PendingPage title="知识空间" /> },
+      {
+        path: 'approvals',
+        lazy: async () => ({
+          Component: (await import('@/features/governance/ApprovalsPage')).ApprovalsPage,
+        }),
+      },
     ],
   },
   {
@@ -70,7 +76,7 @@ export const router = createBrowserRouter([
       {
         path: 'models',
         element: (
-          <RequireAuth adminOnly>
+          <RequireAuth anyPermissions={['provider:manage', 'model:grant']}>
             <Outlet />
           </RequireAuth>
         ),
@@ -89,6 +95,22 @@ export const router = createBrowserRouter([
         lazy: async () => ({
           Component: (await import('@/features/user-admin/UserManagementPage')).UserManagementPage,
         }),
+      },
+      {
+        path: 'approvals',
+        element: (
+          <RequireAuth anyPermissions={['approval:review']}>
+            <Outlet />
+          </RequireAuth>
+        ),
+        children: [
+          {
+            index: true,
+            lazy: async () => ({
+              Component: (await import('@/features/governance/ApprovalsPage')).ApprovalsPage,
+            }),
+          },
+        ],
       },
     ],
   },

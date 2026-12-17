@@ -20,7 +20,7 @@ import {
   SheetHeader,
   SheetTitle,
 } from '@/components/ui/sheet';
-import { useCurrentUser } from '@/features/auth/useCurrentUser';
+import { usePermissions } from '@/features/auth/permissions';
 import { usePagination } from '@/hooks/usePagination';
 import { buildConnectionSchema, ConnectionFields } from './ConnectionFields';
 import {
@@ -28,6 +28,7 @@ import {
   TOOL_PAGE_SIZE,
   toolEffectOf,
   type ConnectionValues,
+  type ConnectorPrivilegeFlags,
 } from './connector';
 import { EffectTag } from './EffectTag';
 import { saveConnection, useRefreshConnectors } from './queries';
@@ -53,12 +54,17 @@ export function AddConnectorDrawer({ open, sessionKey, onOpenChange }: Props) {
 }
 
 function AddConnectorBody({ onClose }: { onClose: () => void }) {
-  const { data: me } = useCurrentUser();
-  const isAdmin = me?.role === 'admin';
+  const { isPlatformAdmin, canConfigureMcpIdentityPassthrough, canConfigureMcp4aPassthrough } =
+    usePermissions();
+  const privileges: ConnectorPrivilegeFlags = {
+    isPlatformAdmin,
+    canIdentityPassthrough: canConfigureMcpIdentityPassthrough,
+    can4aPassthrough: canConfigureMcp4aPassthrough,
+  };
   const refresh = useRefreshConnectors();
   const form = useForm<ConnectionValues>({
     resolver: (values, context, options) =>
-      zodResolver(buildConnectionSchema(undefined, isAdmin))(values, context, options),
+      zodResolver(buildConnectionSchema(undefined, privileges))(values, context, options),
     defaultValues: connectionValuesOf(),
   });
   const [preview, setPreview] = useState<McpSyncResult>();
@@ -86,9 +92,9 @@ function AddConnectorBody({ onClose }: { onClose: () => void }) {
   const { pageItems, pagination } = usePagination(tools, TOOL_PAGE_SIZE);
 
   const save = async (values: ConnectionValues) => {
-    const snapshot = JSON.stringify({ values, isAdmin });
+    const snapshot = JSON.stringify({ values, privileges });
     if (connection.current && snapshot === savedValues.current) return connection.current;
-    connection.current = await saveConnection(values, connection.current, isAdmin);
+    connection.current = await saveConnection(values, connection.current, privileges);
     savedValues.current = snapshot;
     return connection.current;
   };
@@ -129,7 +135,10 @@ function AddConnectorBody({ onClose }: { onClose: () => void }) {
             onSubmit={form.handleSubmit((values) => probe.mutate(values))}
             className="flex flex-col gap-4"
           >
-            <ConnectionFields isAdmin={isAdmin} disabled={probe.isPending || commit.isPending} />
+            <ConnectionFields
+              privileges={privileges}
+              disabled={probe.isPending || commit.isPending}
+            />
             <div>
               <Button type="submit" variant="outline" loading={probe.isPending}>
                 {preview ? '重新探测工具' : '连接并探测工具'}

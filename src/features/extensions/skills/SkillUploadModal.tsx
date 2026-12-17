@@ -7,6 +7,7 @@ import {
   type SkillBatchImportResult,
   type SkillSummary,
 } from '@/api/extensions';
+import type { AssetOwnerScope } from '@/api/governance';
 import { confirmDialog } from '@/components/ConfirmDialog';
 import { Button } from '@/components/ui/button';
 import {
@@ -17,6 +18,9 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
+import { Label } from '@/components/ui/label';
+import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
+import { usePermissions } from '@/features/auth/permissions';
 import { cn } from '@/lib/utils';
 import { formatBytes } from '@/utils/format';
 import { formatImportFailureDetail, importSkills, uploadVersion } from './publish';
@@ -55,9 +59,11 @@ export function SkillUploadModal({ open, skill, sessionKey, onOpenChange }: Prop
 
 function SkillUploadBody({ skill, onClose }: { skill?: SkillSummary; onClose: () => void }) {
   const isVersionUpload = Boolean(skill);
+  const { isPlatformAdmin } = usePermissions();
   const refresh = useRefreshSkills();
   const inputRef = useRef<HTMLInputElement>(null);
   const [files, setFiles] = useState<File[]>([]);
+  const [scope, setScope] = useState<AssetOwnerScope>('tenant');
   const [error, setError] = useState<string>();
   const [batchResult, setBatchResult] = useState<SkillBatchImportResult>();
   const [dragging, setDragging] = useState(false);
@@ -68,7 +74,7 @@ function SkillUploadBody({ skill, onClose }: { skill?: SkillSummary; onClose: ()
         await uploadVersion(skill, targetFiles[0]);
         return null;
       }
-      return importSkills(targetFiles);
+      return importSkills(targetFiles, isPlatformAdmin ? scope : 'tenant');
     },
     onSuccess: (result) => {
       if (isVersionUpload || !result) {
@@ -168,9 +174,10 @@ function SkillUploadBody({ skill, onClose }: { skill?: SkillSummary; onClose: ()
       return;
     }
     void confirmDialog({
-      title: `覆盖技能“${skill.name}”？`,
-      description: '上传后将替换当前内容，使用该技能的 AI员工重新保存后生效。',
-      confirmText: '覆盖',
+      title: `为技能“${skill.name}”上传新版本？`,
+      description:
+        '上传后将生成新版本：您本人关联的 AI员工会自动跟随最新有效版本；如已共享给他人，可在「发布与共享」中发布更新同步生效。',
+      confirmText: '确认上传',
       onConfirm: () => {
         upload.mutate(files);
       },
@@ -191,6 +198,25 @@ function SkillUploadBody({ skill, onClose }: { skill?: SkillSummary; onClose: ()
       </DialogHeader>
 
       <div className="flex min-w-0 flex-col gap-3">
+        {!isVersionUpload && isPlatformAdmin && (
+          <div className="flex flex-col gap-2">
+            <Label>归属层级</Label>
+            <RadioGroup
+              value={scope}
+              onValueChange={(v) => setScope(v as AssetOwnerScope)}
+              className="flex flex-wrap gap-4"
+            >
+              <Label htmlFor="skill-import-scope-tenant" className="cursor-pointer font-normal">
+                <RadioGroupItem id="skill-import-scope-tenant" value="tenant" />
+                <span>当前单位</span>
+              </Label>
+              <Label htmlFor="skill-import-scope-platform" className="cursor-pointer font-normal">
+                <RadioGroupItem id="skill-import-scope-platform" value="platform" />
+                <span>平台级共享</span>
+              </Label>
+            </RadioGroup>
+          </div>
+        )}
         <input
           ref={inputRef}
           type="file"

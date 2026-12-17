@@ -7,6 +7,9 @@ export type ProviderKindInfo = components['schemas']['ProviderKindOut'];
 export type Provider = components['schemas']['ProviderOut'];
 export type ProviderCreateInput = components['schemas']['ProviderCreateIn'];
 export type ProviderUpdateInput = components['schemas']['ProviderUpdateIn'];
+export type ProviderReferences = components['schemas']['ProviderReferencesOut'];
+export type ProviderDeactivateInput = components['schemas']['ProviderDeactivateIn'];
+export type ProviderDeactivateResult = components['schemas']['ProviderDeactivateOut'];
 export type ConnectionTest = components['schemas']['ConnectionTestOut'];
 export type DiscoveredModel = components['schemas']['DiscoveredModelOut'];
 export type ModelDiscovery = components['schemas']['ModelDiscoveryOut'];
@@ -25,13 +28,17 @@ export type ModelImportResult = components['schemas']['ModelImportOut'];
 export type ModelTestResult = components['schemas']['ModelTestOut'];
 export type ModelDefaults = components['schemas']['ModelDefaultsOut'];
 export type ModelDefaultsUpdate = components['schemas']['ModelDefaultsUpdateIn'];
+export type ModelReferences = components['schemas']['ModelReferencesOut'];
+export type ModelAgentReference = components['schemas']['ModelAgentReferenceOut'];
+export type ModelMigrationInput = components['schemas']['ModelMigrationIn'];
+export type ModelDeactivateResult = components['schemas']['ModelDeactivateOut'];
 export type Status = 0 | 1;
 
-/** 表单编辑与导入共用的模型参数结构。 */
+/** 表单编辑与导入共用的模型参数结构（仅保存差量人工覆写）。 */
 export interface ModelParams {
   display_name: string;
   model_kind: ModelKind;
-  capabilities: Capability[];
+  capability_overrides: Record<string, boolean>;
   context_window: number | null;
   standard_model: string | null;
   max_output_tokens: number | null;
@@ -47,6 +54,16 @@ export const providerApi = {
       method: 'POST',
       headers: ifMatch(provider.version ?? 1),
       json: input,
+    }),
+  references: (id: number) => request<ProviderReferences>(`/providers/${id}/references`),
+  deactivate: (
+    provider: Pick<Provider, 'id' | 'version'>,
+    input?: ProviderDeactivateInput | null,
+  ) =>
+    request<ProviderDeactivateResult>(`/providers/${provider.id}/deactivate`, {
+      method: 'POST',
+      headers: ifMatch(provider.version ?? 1),
+      ...(input ? { json: input } : {}),
     }),
   remove: (provider: Pick<Provider, 'id' | 'version'>) =>
     request<void>(`/providers/${provider.id}/delete`, {
@@ -83,10 +100,18 @@ export const modelApi = {
       headers: ifMatch(model.version ?? 1),
       json: input,
     }),
-  remove: (model: Pick<Model, 'id' | 'version'>) =>
+  references: (id: number) => request<ModelReferences>(`/models/${id}/references`),
+  deactivate: (model: Pick<Model, 'id' | 'version'>, migration?: ModelMigrationInput | null) =>
+    request<ModelDeactivateResult>(`/models/${model.id}/deactivate`, {
+      method: 'POST',
+      headers: ifMatch(model.version ?? 1),
+      ...(migration ? { json: migration } : {}),
+    }),
+  remove: (model: Pick<Model, 'id' | 'version'>, migration?: ModelMigrationInput | null) =>
     request<void>(`/models/${model.id}/delete`, {
       method: 'POST',
       headers: ifMatch(model.version ?? 1),
+      ...(migration ? { json: migration } : {}),
     }),
   defaults: () => request<ModelDefaults>('/models/defaults'),
   updateDefaults: (input: ModelDefaultsUpdate) =>

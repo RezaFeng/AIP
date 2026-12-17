@@ -868,6 +868,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v2/governance/publications/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 预演资产发布策略、审批链与依赖风险 */
+        post: operations["preview_governance_publication_api_v2_governance_publications_preview_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/governance/publications/submit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 提交资产发布（免审直发或发起审批工单） */
+        post: operations["submit_governance_publication_api_v2_governance_publications_submit_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/governance/publications/unpublish": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 下架资产并撤销对应层全部授权与待审工单 */
+        post: operations["unpublish_governance_asset_api_v2_governance_publications_unpublish_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v2/governance/approval-tickets": {
         parameters: {
             query?: never;
@@ -1023,6 +1074,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v2/providers/{provider_id}/references": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 盘点供应商连接下全部模型的业务引用 */
+        get: operations["get_provider_references_route_api_v2_providers__provider_id__references_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v2/providers/{provider_id}/update": {
         parameters: {
             query?: never;
@@ -1034,6 +1102,23 @@ export interface paths {
         put?: never;
         /** 局部更新模型供应商连接 */
         post: operations["update_provider_route_api_v2_providers__provider_id__update_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/providers/{provider_id}/deactivate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 原子迁移引用并停用模型供应商连接 */
+        post: operations["deactivate_provider_route_api_v2_providers__provider_id__deactivate_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1177,6 +1262,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v2/models/{model_id}/references": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 盘点逻辑模型的全量业务引用 */
+        get: operations["get_model_references_route_api_v2_models__model_id__references_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v2/models/{model_id}/update": {
         parameters: {
             query?: never;
@@ -1194,6 +1296,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v2/models/{model_id}/deactivate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 原子迁移引用并停用逻辑模型 */
+        post: operations["deactivate_model_route_api_v2_models__model_id__deactivate_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v2/models/{model_id}/delete": {
         parameters: {
             query?: never;
@@ -1203,7 +1322,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 删除逻辑模型 */
+        /** 原子迁移引用并删除逻辑模型 */
         post: operations["delete_model_route_api_v2_models__model_id__delete_post"];
         delete?: never;
         options?: never;
@@ -1667,6 +1786,23 @@ export interface paths {
         put?: never;
         /** 软删除对话会话并清理沙箱 */
         post: operations["delete_session_route_api_v2_sessions__session_id__delete_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/sessions/{session_id}/rewind": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 将个人会话原地回退至指定轮次之前 */
+        post: operations["rewind_session_route_api_v2_sessions__session_id__rewind_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3180,57 +3316,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v2/mcp-connections/{connection_id}/shares": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** 查看 MCP 连接的共享授权列表 */
-        get: operations["list_mcp_connection_shares_route_api_v2_mcp_connections__connection_id__shares_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v2/mcp-connections/{connection_id}/shares/{user_id}/set": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** 设置或更新指定用户的 MCP 共享授权 */
-        post: operations["set_mcp_connection_share_route_api_v2_mcp_connections__connection_id__shares__user_id__set_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v2/mcp-connections/{connection_id}/shares/{user_id}/delete": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** 撤销指定用户的 MCP 共享授权 */
-        post: operations["delete_mcp_connection_share_route_api_v2_mcp_connections__connection_id__shares__user_id__delete_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/v2/mcp-connections/{connection_id}/binding": {
         parameters: {
             query?: never;
@@ -3547,10 +3632,11 @@ export interface components {
             welcome_message?: string | null;
             /**
              * Default Model Id
-             * @description 默认模型 ID
+             * @description 默认模型 ID；留空表示跟随对话模型
              * @example 1
+             * @example null
              */
-            default_model_id: number;
+            default_model_id?: number | null;
             /**
              * Summary Model Id
              * @description 上下文摘要专用快模型 ID；留空回退平台默认
@@ -3606,12 +3692,11 @@ export interface components {
              */
             enabled: boolean;
             /**
-             * @description 智能体可见范围：private 仅创建者私有，public 平台内公开可用
-             * @default private
-             * @example private
-             * @example public
+             * @description 创建归属作用域：tenant 租户级，platform 平台级统发（仅平台管理员可用）
+             * @default tenant
+             * @example tenant
              */
-            visibility: components["schemas"]["Visibility"];
+            scope: components["schemas"]["AssetOwnerScope"];
             /**
              * Builtin Capabilities
              * @description Agent 启用的平台内置能力列表
@@ -3821,6 +3906,59 @@ export interface components {
              */
             share_scope: string;
             /**
+             * @description 资产归属作用域：tenant 租户级，platform 平台级统发
+             * @default tenant
+             * @example tenant
+             */
+            owner_scope: components["schemas"]["AssetOwnerScope"];
+            /**
+             * @description 资产发布状态：draft 草稿，pending_approval 审批中，published 已发布，published_with_draft 已发布但有未发布改动
+             * @default draft
+             * @example draft
+             */
+            publish_status: components["schemas"]["AssetPublishStatus"];
+            /**
+             * Published Version
+             * @description 当前已发布对外生效的配置版本号
+             * @example 1
+             * @example null
+             */
+            published_version?: number | null;
+            /**
+             * Has Unpublished Changes
+             * @description 是否存在尚未对外发布的草稿改动
+             * @default false
+             * @example false
+             */
+            has_unpublished_changes: boolean;
+            /**
+             * Pending Ticket Id
+             * @description 当前待审批的发布工单 ID
+             * @example null
+             */
+            pending_ticket_id?: string | null;
+            /**
+             * Can Edit
+             * @description 当前用户是否可编辑该智能体
+             * @default false
+             * @example true
+             */
+            can_edit: boolean;
+            /**
+             * Can Publish
+             * @description 当前用户是否可发起发布或变更共享范围
+             * @default false
+             * @example true
+             */
+            can_publish: boolean;
+            /**
+             * Can Grant
+             * @description 当前用户是否拥有该智能体的管理员授权权限
+             * @default false
+             * @example false
+             */
+            can_grant: boolean;
+            /**
              * Is System Default
              * @description 是否为用户个人专属默认主控智能体
              * @default false
@@ -4005,8 +4143,9 @@ export interface components {
             welcome_message?: string | null;
             /**
              * Default Model Id
-             * @description 默认模型 ID
+             * @description 默认模型 ID；null 表示跟随对话模型
              * @example 1
+             * @example null
              */
             default_model_id?: number | null;
             /**
@@ -4061,11 +4200,6 @@ export interface components {
              * @example true
              */
             enabled?: boolean | null;
-            /**
-             * @description 更新智能体可见范围：private 仅创建者私有，public 平台内公开可用
-             * @example public
-             */
-            visibility?: components["schemas"]["Visibility"] | null;
             /**
              * Builtin Capabilities
              * @description 替换平台内置能力开关
@@ -4250,7 +4384,7 @@ export interface components {
          * @description 审批工单类型。
          * @enum {string}
          */
-        ApprovalTicketKind: "skill_publish" | "mcp_publish" | "mcp_access_request" | "agent_publish";
+        ApprovalTicketKind: "skill_publish" | "mcp_publish" | "mcp_access_request" | "agent_publish" | "model_publish";
         /** ApprovalTicketOut */
         ApprovalTicketOut: {
             /**
@@ -4277,6 +4411,12 @@ export interface components {
              */
             requester_user_id: number;
             /**
+             * Requester Name
+             * @description 申请人展示名称（批量反查填充）
+             * @example 爱丽丝
+             */
+            requester_name?: string | null;
+            /**
              * Requester Org Id
              * @description 申请人主归属组织 ID
              * @example 89
@@ -4299,6 +4439,12 @@ export interface components {
              * @example 101
              */
             resource_id: number;
+            /**
+             * Resource Name
+             * @description 目标资产名称（批量反查填充）
+             * @example 代码审查技能
+             */
+            resource_name?: string | null;
             /**
              * Resource Version
              * @description 目标资产锁定版本号
@@ -4649,6 +4795,18 @@ export interface components {
          * @enum {string}
          */
         ArtifactVisibility: "deliverable" | "internal";
+        /**
+         * AssetOwnerScope
+         * @description 治理资产归属作用域。
+         * @enum {string}
+         */
+        AssetOwnerScope: "platform" | "tenant";
+        /**
+         * AssetPublishStatus
+         * @description 治理资产发布状态。
+         * @enum {string}
+         */
+        AssetPublishStatus: "draft" | "pending_approval" | "published" | "published_with_draft";
         /** AuditEventPageOut */
         AuditEventPageOut: {
             /**
@@ -6335,10 +6493,10 @@ export interface components {
              */
             category?: string | null;
             /**
-             * @description 初始可见性（private 或 public）
-             * @default private
+             * @description 创建归属作用域：tenant 租户级，platform 平台级统发（仅平台管理员可用）
+             * @default tenant
              */
-            visibility: components["schemas"]["Visibility"];
+            scope: components["schemas"]["AssetOwnerScope"];
             /**
              * Enabled
              * @description 发布后是否立即启用（true/false，默认 true）
@@ -7193,11 +7351,11 @@ export interface components {
              */
             approval_mode: components["schemas"]["ToolApprovalMode"];
             /**
-             * @description 连接可见范围：private 私有或按人共享，public 平台全员可用（仅管理员）
-             * @default private
-             * @example private
+             * @description 创建归属作用域：tenant 租户级，platform 平台级统发（仅平台管理员可用）
+             * @default tenant
+             * @example tenant
              */
-            visibility: components["schemas"]["Visibility"];
+            scope: components["schemas"]["AssetOwnerScope"];
             /**
              * Propagate User Identity
              * @description 是否向远端服务注入平台 HMAC 签名的调用者身份请求头（仅管理员）
@@ -7239,12 +7397,58 @@ export interface components {
              */
             owner_id?: number | null;
             /**
+             * @description 资产归属作用域：tenant 租户级，platform 平台级统发
+             * @default tenant
+             * @example tenant
+             */
+            owner_scope: components["schemas"]["AssetOwnerScope"];
+            /**
+             * @description 资产发布状态：draft 草稿，pending_approval 审批中，published 已发布，published_with_draft 已发布但有未发布改动
+             * @default draft
+             * @example draft
+             */
+            publish_status: components["schemas"]["AssetPublishStatus"];
+            /**
+             * Published Version
+             * @description 当前已发布对外生效的版本号
+             * @example 1
+             * @example null
+             */
+            published_version?: number | null;
+            /**
+             * Has Unpublished Changes
+             * @description 是否存在尚未对外发布的草稿改动
+             * @default false
+             * @example false
+             */
+            has_unpublished_changes: boolean;
+            /**
+             * Pending Ticket Id
+             * @description 当前待审批的发布工单 ID
+             * @example null
+             */
+            pending_ticket_id?: string | null;
+            /**
              * Can Edit
              * @description 当前用户是否可编辑
              * @default true
              * @example true
              */
             can_edit: boolean;
+            /**
+             * Can Publish
+             * @description 当前用户是否可发起发布或变更共享范围
+             * @default false
+             * @example true
+             */
+            can_publish: boolean;
+            /**
+             * Can Grant
+             * @description 当前用户是否拥有该 MCP 连接的管理员授权权限
+             * @default false
+             * @example false
+             */
+            can_grant: boolean;
             /**
              * Transport
              * @description 传输协议
@@ -7413,68 +7617,6 @@ export interface components {
              */
             page_size: number;
         };
-        /** McpConnectionShareIn */
-        McpConnectionShareIn: {
-            /**
-             * @description 共享给该用户的工具选择模式
-             * @default all
-             * @example all
-             */
-            selection_mode: components["schemas"]["McpSelectionMode"];
-            /**
-             * Allowed Tool Names
-             * @description 白名单模式下授权调用的工具名列表
-             * @example [
-             *       "search_docs"
-             *     ]
-             */
-            allowed_tool_names?: string[];
-            /**
-             * Allow Credentials
-             * @description 是否允许该共享用户使用连接凭据
-             * @default false
-             * @example false
-             */
-            allow_credentials: boolean;
-        };
-        /** McpConnectionShareOut */
-        McpConnectionShareOut: {
-            /**
-             * User Id
-             * @description 获授权用户 ID
-             * @example 2
-             */
-            user_id: number;
-            /**
-             * Username
-             * @description 获授权用户名
-             * @example bob
-             */
-            username: string;
-            /**
-             * Version
-             * @description 共享配置乐观锁版本号
-             * @example 1
-             */
-            version: number;
-            /**
-             * @description 授权工具选择模式
-             * @example all
-             */
-            selection_mode: components["schemas"]["McpSelectionMode"];
-            /**
-             * Allowed Tool Names
-             * @description 白名单工具列表
-             * @example []
-             */
-            allowed_tool_names?: string[];
-            /**
-             * Allow Credentials
-             * @description 是否允许使用连接凭据
-             * @example false
-             */
-            allow_credentials: boolean;
-        };
         /** McpConnectionSyncIn */
         McpConnectionSyncIn: {
             /**
@@ -7642,11 +7784,6 @@ export interface components {
              * @example controlled_write
              */
             approval_mode?: components["schemas"]["ToolApprovalMode"] | null;
-            /**
-             * @description 连接可见范围：private 私有或按人共享，public 平台全员可用（仅管理员）
-             * @example private
-             */
-            visibility?: components["schemas"]["Visibility"] | null;
             /**
              * Propagate User Identity
              * @description 是否向远端服务注入平台 HMAC 签名的调用者身份请求头（仅管理员）
@@ -8811,6 +8948,50 @@ export interface components {
          * @enum {string}
          */
         MessageRole: "user" | "assistant";
+        /** ModelAgentReferenceOut */
+        ModelAgentReferenceOut: {
+            /**
+             * Agent Id
+             * @description 引用该模型的智能体 ID
+             * @example 10
+             */
+            agent_id: number;
+            /**
+             * Name
+             * @description 智能体名称
+             * @example 财务分析助手
+             */
+            name: string;
+            /**
+             * Owner Id
+             * @description 智能体所属用户 ID
+             * @example 2
+             */
+            owner_id: number;
+            /**
+             * Tenant Id
+             * @description 智能体所属租户 ID；空值表示平台级智能体
+             * @example 1
+             * @example null
+             */
+            tenant_id?: number | null;
+            /**
+             * Tenant Name
+             * @description 智能体所属租户名称
+             * @example 默认租户
+             * @example null
+             */
+            tenant_name?: string | null;
+            /**
+             * Usage Fields
+             * @description 智能体引用该模型的字段位置集合
+             * @example [
+             *       "default",
+             *       "fallback"
+             *     ]
+             */
+            usage_fields: ("default" | "summary" | "fallback")[];
+        };
         /**
          * ModelCapability
          * @description 模型实际验证或人工覆写的能力标签。
@@ -8843,16 +9024,6 @@ export interface components {
              * @example chat
              */
             model_kind: components["schemas"]["ModelKind"];
-            /**
-             * Capabilities
-             * @description 模型声明能力列表；省略时按模型模态填充默认能力
-             * @example [
-             *       "text",
-             *       "streaming",
-             *       "tools"
-             *     ]
-             */
-            capabilities?: components["schemas"]["ModelCapability"][] | null;
             /**
              * Capability Overrides
              * @description 人工能力覆写（true 强制开启，false 强制关闭）
@@ -8904,6 +9075,57 @@ export interface components {
              * @enum {integer}
              */
             status: 0 | 1;
+            /**
+             * @description 逻辑模型归属作用域（tenant 租户级，platform 平台级统发）
+             * @default tenant
+             * @example tenant
+             */
+            scope: components["schemas"]["AssetOwnerScope"];
+        };
+        /** ModelDeactivateOut */
+        ModelDeactivateOut: {
+            /**
+             * Model Id
+             * @description 已停用或删除的逻辑模型 ID
+             * @example 1
+             */
+            model_id: number;
+            /**
+             * Status
+             * @description 操作后的模型状态（0 表示已停用）
+             * @example 0
+             */
+            status: number;
+            /**
+             * Migrated Agents
+             * @description 本次事务原子迁移的智能体数量
+             * @example 2
+             */
+            migrated_agents: number;
+            /**
+             * Cleared Slots
+             * @description 本次事务清理的默认模型槽位绑定数量
+             * @example 1
+             */
+            cleared_slots: number;
+            /**
+             * Updated Projects
+             * @description 本次事务迁移或清空默认模型的项目工作区数量
+             * @example 1
+             */
+            updated_projects: number;
+            /**
+             * Updated Spaces
+             * @description 本次事务迁移或清空模型的协作空间数量
+             * @example 1
+             */
+            updated_spaces: number;
+            /**
+             * Updated Automations
+             * @description 本次事务迁移或清空覆写模型的自动化规则数量
+             * @example 0
+             */
+            updated_automations: number;
         };
         /**
          * ModelDefaultSlot
@@ -9048,16 +9270,6 @@ export interface components {
              */
             model_kind: components["schemas"]["ModelKind"];
             /**
-             * Capabilities
-             * @description 模型声明能力列表；省略时按模型模态填充默认能力
-             * @example [
-             *       "text",
-             *       "streaming",
-             *       "tools"
-             *     ]
-             */
-            capabilities?: components["schemas"]["ModelCapability"][] | null;
-            /**
              * Capability Overrides
              * @description 人工覆写能力开关（true 强制开启，false 强制关闭）
              * @example {}
@@ -9122,6 +9334,40 @@ export interface components {
          * @enum {string}
          */
         ModelKind: "chat" | "embedding" | "rerank";
+        /** ModelMigrationIn */
+        ModelMigrationIn: {
+            /**
+             * Mode
+             * @description 引用迁移策略：replace 批量替换为目标模型，follow_conversation 切回跟随对话模型（置空）
+             * @example replace
+             * @enum {string}
+             */
+            mode: "replace" | "follow_conversation";
+            /**
+             * Target Model Id
+             * @description replace 模式下的全局替换目标模型 ID
+             * @example 2
+             * @example null
+             */
+            target_model_id?: number | null;
+            /**
+             * Agent Overrides
+             * @description 按智能体 ID 细粒度指定替换目标模型 ID（null 表示该智能体切回跟随对话模型）
+             * @example {
+             *       "10": 3
+             *     }
+             */
+            agent_overrides?: {
+                [key: string]: number | null;
+            };
+            /**
+             * Inherit Tenant Grants
+             * @description 平台模型替换为另一平台模型时，是否自动为受影响租户补发目标模型的平台层租户授权（仅平台管理员可用）
+             * @default false
+             * @example false
+             */
+            inherit_tenant_grants: boolean;
+        };
         /** ModelOut */
         ModelOut: {
             /**
@@ -9161,15 +9407,17 @@ export interface components {
              */
             model_kind: components["schemas"]["ModelKind"];
             /**
-             * Verified Capabilities
-             * @description 模型声明能力列表
+             * Native Capabilities
+             * @description 基于 Pydantic AI 原生 ModelProfile 派生的默认能力列表
              * @example [
              *       "text",
              *       "streaming",
-             *       "tools"
+             *       "tools",
+             *       "vision",
+             *       "structured_output"
              *     ]
              */
-            verified_capabilities: components["schemas"]["ModelCapability"][];
+            native_capabilities?: components["schemas"]["ModelCapability"][];
             /**
              * Capability Overrides
              * @description 人工覆写能力开关（true 强制开启，false 强制关闭）
@@ -9180,7 +9428,7 @@ export interface components {
             };
             /**
              * Effective Capabilities
-             * @description 结合声明能力与人工覆写后的当前生效能力
+             * @description 结合原生能力与人工覆写后的当前生效能力
              * @example [
              *       "text",
              *       "streaming",
@@ -9300,6 +9548,66 @@ export interface components {
              */
             creator_id: number;
             /**
+             * @description 逻辑模型归属作用域
+             * @default tenant
+             * @example tenant
+             */
+            owner_scope: components["schemas"]["AssetOwnerScope"];
+            /**
+             * @description 模型发布治理状态
+             * @default draft
+             * @example published
+             */
+            publish_status: components["schemas"]["AssetPublishStatus"];
+            /**
+             * Published Version
+             * @description 当前已发布对外生效的配置版本号
+             * @example 1
+             * @example null
+             */
+            published_version?: number | null;
+            /**
+             * Has Unpublished Changes
+             * @description 是否存在未发布的草稿配置变更
+             * @default false
+             * @example false
+             */
+            has_unpublished_changes: boolean;
+            /**
+             * Pending Ticket Id
+             * @description 当前待审批的发布工单 ID
+             * @example null
+             */
+            pending_ticket_id?: string | null;
+            /**
+             * Share Scope
+             * @description 当前最宽有效共享范围
+             * @default private
+             * @example tenant
+             */
+            share_scope: string;
+            /**
+             * Can Edit
+             * @description 当前主体是否可编辑该模型配置
+             * @default false
+             * @example true
+             */
+            can_edit: boolean;
+            /**
+             * Can Publish
+             * @description 当前主体是否可发起发布或下架
+             * @default false
+             * @example true
+             */
+            can_publish: boolean;
+            /**
+             * Can Grant
+             * @description 当前主体是否可管理该模型的授权分发
+             * @default false
+             * @example true
+             */
+            can_grant: boolean;
+            /**
              * Version
              * @description 并发乐观锁版本号
              * @default 1
@@ -9358,6 +9666,53 @@ export interface components {
          * @enum {string}
          */
         ModelProbeStatus: "idle" | "verified" | "failed";
+        /** ModelReferencesOut */
+        ModelReferencesOut: {
+            /**
+             * Model Id
+             * @description 被盘点的逻辑模型 ID
+             * @example 1
+             */
+            model_id: number;
+            /**
+             * Total Agents
+             * @description 引用该模型的未删除智能体总数
+             * @example 2
+             */
+            total_agents: number;
+            /**
+             * Agents
+             * @description 引用该模型的智能体清单
+             * @example []
+             */
+            agents?: components["schemas"]["ModelAgentReferenceOut"][];
+            /**
+             * Default Slots
+             * @description 绑定该模型的默认槽位列表
+             * @example [
+             *       "chat_default"
+             *     ]
+             */
+            default_slots?: components["schemas"]["ModelDefaultSlot"][];
+            /**
+             * Project Count
+             * @description 绑定该模型作为默认模型的项目工作区数量
+             * @example 1
+             */
+            project_count: number;
+            /**
+             * Space Count
+             * @description 绑定该模型作为默认或路由模型的协作空间数量
+             * @example 1
+             */
+            space_count: number;
+            /**
+             * Automation Count
+             * @description 绑定该模型作为覆写模型的自动化规则数量
+             * @example 0
+             */
+            automation_count: number;
+        };
         /** ModelTestOut */
         ModelTestOut: {
             /**
@@ -9471,25 +9826,14 @@ export interface components {
              */
             model_kind?: components["schemas"]["ModelKind"] | null;
             /**
-             * Capabilities
-             * @description 模型声明能力列表（全量替换）
-             * @example [
-             *       "text",
-             *       "streaming",
-             *       "tools",
-             *       "vision"
-             *     ]
-             */
-            capabilities?: components["schemas"]["ModelCapability"][] | null;
-            /**
              * Capability Overrides
-             * @description 人工能力覆写（true 强制开启，false 强制关闭）
+             * @description 人工能力覆写（true 强制开启，false 强制关闭，null 清除该项恢复原生；传空对象清空全部覆写）
              * @example {
              *       "vision": false
              *     }
              */
             capability_overrides?: {
-                [key: string]: boolean;
+                [key: string]: boolean | null;
             } | null;
             /**
              * Context Window
@@ -10304,6 +10648,80 @@ export interface components {
              * @enum {integer}
              */
             status: 0 | 1;
+            /**
+             * @description 推理通道归属作用域（tenant 租户级，platform 平台级统发）
+             * @default tenant
+             * @example tenant
+             */
+            scope: components["schemas"]["AssetOwnerScope"];
+        };
+        /** ProviderDeactivateIn */
+        ProviderDeactivateIn: {
+            /**
+             * @description 通道下所有受影响模型的默认迁移策略
+             * @example {
+             *       "mode": "follow_conversation"
+             *     }
+             */
+            migration?: components["schemas"]["ModelMigrationIn"] | null;
+            /**
+             * Per Model
+             * @description 按模型 ID 单独指定的迁移策略覆写
+             * @example {
+             *       "1": {
+             *         "mode": "replace",
+             *         "target_model_id": 2
+             *       }
+             *     }
+             */
+            per_model?: {
+                [key: string]: components["schemas"]["ModelMigrationIn"];
+            };
+        };
+        /** ProviderDeactivateOut */
+        ProviderDeactivateOut: {
+            /**
+             * Provider Id
+             * @description 已停用的推理通道连接 ID
+             * @example 1
+             */
+            provider_id: number;
+            /**
+             * Status
+             * @description 操作后的通道状态（0 表示已停用）
+             * @example 0
+             */
+            status: number;
+            /**
+             * Migrated Agents
+             * @description 本次事务原子迁移的智能体数量
+             * @example 3
+             */
+            migrated_agents: number;
+            /**
+             * Cleared Slots
+             * @description 本次事务清理的默认模型槽位绑定数量
+             * @example 1
+             */
+            cleared_slots: number;
+            /**
+             * Updated Projects
+             * @description 本次事务迁移或清空默认模型的项目工作区数量
+             * @example 1
+             */
+            updated_projects: number;
+            /**
+             * Updated Spaces
+             * @description 本次事务迁移或清空模型的协作空间数量
+             * @example 1
+             */
+            updated_spaces: number;
+            /**
+             * Updated Automations
+             * @description 本次事务迁移或清空覆写模型的自动化规则数量
+             * @example 0
+             */
+            updated_automations: number;
         };
         /**
          * ProviderKind
@@ -10440,6 +10858,19 @@ export interface components {
              */
             creator_id: number;
             /**
+             * @description 推理通道归属作用域
+             * @default tenant
+             * @example tenant
+             */
+            owner_scope: components["schemas"]["AssetOwnerScope"];
+            /**
+             * Can Edit
+             * @description 当前主体是否具有编辑与管理该推理通道的权限
+             * @default false
+             * @example true
+             */
+            can_edit: boolean;
+            /**
              * Version
              * @description 并发乐观锁版本号
              * @default 1
@@ -10485,6 +10916,36 @@ export interface components {
              * @example 20
              */
             page_size: number;
+        };
+        /** ProviderReferencesOut */
+        ProviderReferencesOut: {
+            /**
+             * Provider Id
+             * @description 被盘点的推理通道连接 ID
+             * @example 1
+             */
+            provider_id: number;
+            /**
+             * Model Ids
+             * @description 该通道下未删除的模型 ID 列表
+             * @example [
+             *       1,
+             *       2
+             *     ]
+             */
+            model_ids?: number[];
+            /**
+             * Total Agents
+             * @description 引用该通道下任意模型的去重智能体总数
+             * @example 3
+             */
+            total_agents: number;
+            /**
+             * Models
+             * @description 该通道下各模型的引用盘点明细
+             * @example []
+             */
+            models?: components["schemas"]["ModelReferencesOut"][];
         };
         /** ProviderUpdateIn */
         ProviderUpdateIn: {
@@ -10597,6 +11058,231 @@ export interface components {
              */
             status?: (0 | 1) | null;
         };
+        /** PublicationDependencyWarningOut */
+        PublicationDependencyWarningOut: {
+            /**
+             * Resource Type
+             * @description 依赖资产类型
+             * @example skill
+             */
+            resource_type: string;
+            /**
+             * Resource Id
+             * @description 依赖资产主键 ID
+             * @example 201
+             */
+            resource_id: number;
+            /**
+             * Name
+             * @description 依赖资产名称
+             * @example 财务审计技能
+             */
+            name: string;
+            /**
+             * Code
+             * @description 依赖风险告警编码
+             * @example DEPENDENCY_SCOPE_NARROWER
+             */
+            code: string;
+            /**
+             * Message
+             * @description 依赖风险说明信息
+             * @example 所依赖技能的授权范围窄于本次发布目标范围
+             */
+            message: string;
+        };
+        /** PublicationGrantItemIn */
+        PublicationGrantItemIn: {
+            /**
+             * @description 发布授权接收方主体类型
+             * @example org_subtree
+             */
+            grantee_type: components["schemas"]["GranteeType"];
+            /**
+             * Grantee Id
+             * @description 发布授权接收方主体标识
+             * @example 14
+             */
+            grantee_id: string;
+            /**
+             * @description 授权访问级别（use 使用 / manage 管理）
+             * @default use
+             * @example use
+             */
+            access_level: components["schemas"]["GrantAccessLevel"];
+            /**
+             * Policy Payload
+             * @description 资产细粒度授权策略载荷（如 MCP 工具子集白名单、Skill 版本锁等）
+             * @example {}
+             */
+            policy_payload?: {
+                [key: string]: unknown;
+            };
+            /**
+             * Expires At
+             * @description 授权过期时间（为空表示永不过期）
+             * @example 2027-01-01T00:00:00Z
+             */
+            expires_at?: string | null;
+        };
+        /** PublicationPreviewIn */
+        PublicationPreviewIn: {
+            /**
+             * @description 待发布资产类型
+             * @example skill
+             */
+            resource_type: components["schemas"]["ResourceType"];
+            /**
+             * Resource Id
+             * @description 待发布资产主键 ID
+             * @example 101
+             */
+            resource_id: number;
+            /**
+             * Publish Layer
+             * @description 发布层级：platform 平台统发层 / tenant 租户发布或二次分发层
+             * @default tenant
+             * @example tenant
+             * @enum {string}
+             */
+            publish_layer: "platform" | "tenant";
+            /**
+             * Grants
+             * @description 目标授权接收方列表
+             * @example [
+             *       {
+             *         "access_level": "use",
+             *         "grantee_id": "1",
+             *         "grantee_type": "tenant",
+             *         "policy_payload": {}
+             *       }
+             *     ]
+             */
+            grants?: components["schemas"]["PublicationGrantItemIn"][];
+            /**
+             * Keep Existing Grants
+             * @description 是否保留当前层已有活跃授权对象（用于仅发布新版本并沿用存量范围）
+             * @default false
+             * @example false
+             */
+            keep_existing_grants: boolean;
+        };
+        /** PublicationPreviewOut */
+        PublicationPreviewOut: {
+            /**
+             * Mode
+             * @description 本次发布的生效模式：direct 免审直发 / approval_required 需走多级审批
+             * @example approval_required
+             * @enum {string}
+             */
+            mode: "direct" | "approval_required";
+            /**
+             * Reason
+             * @description 发布模式判定原因说明
+             * @example 当前租户治理策略要求普通成员发布资产须先通过审批
+             */
+            reason: string;
+            /**
+             * Approval Chain
+             * @description 需审批时的预演组织冒泡审批链（直发模式为空列表）
+             * @example []
+             */
+            approval_chain?: components["schemas"]["ApprovalChainStepOut"][];
+            /**
+             * Dependency Warnings
+             * @description 发布前依赖资产授权范围与可用性检查告警列表
+             * @example []
+             */
+            dependency_warnings?: components["schemas"]["PublicationDependencyWarningOut"][];
+        };
+        /** PublicationSubmitIn */
+        PublicationSubmitIn: {
+            /**
+             * @description 待发布资产类型
+             * @example skill
+             */
+            resource_type: components["schemas"]["ResourceType"];
+            /**
+             * Resource Id
+             * @description 待发布资产主键 ID
+             * @example 101
+             */
+            resource_id: number;
+            /**
+             * Publish Layer
+             * @description 发布层级：platform 平台统发层 / tenant 租户发布或二次分发层
+             * @default tenant
+             * @example tenant
+             * @enum {string}
+             */
+            publish_layer: "platform" | "tenant";
+            /**
+             * Grants
+             * @description 目标授权接收方列表
+             * @example [
+             *       {
+             *         "access_level": "use",
+             *         "grantee_id": "1",
+             *         "grantee_type": "tenant",
+             *         "policy_payload": {}
+             *       }
+             *     ]
+             */
+            grants?: components["schemas"]["PublicationGrantItemIn"][];
+            /**
+             * Keep Existing Grants
+             * @description 是否保留当前层已有活跃授权对象（用于仅发布新版本并沿用存量范围）
+             * @default false
+             * @example false
+             */
+            keep_existing_grants: boolean;
+            /**
+             * Expected Version
+             * @description 可选的资产乐观锁版本号校验值
+             * @example 2
+             */
+            expected_version?: number | null;
+            /**
+             * Reason
+             * @description 发布说明或审批申请理由
+             * @default
+             * @example 发布 V2 版本供研发中心使用
+             */
+            reason: string;
+            /**
+             * External Oa Ref
+             * @description 可选的外部 OA 审批关联单号
+             * @example OA-2026-0099
+             */
+            external_oa_ref?: string | null;
+        };
+        /** PublicationSubmitOut */
+        PublicationSubmitOut: {
+            /**
+             * Status
+             * @description 提交结果状态：published 已直接发布生效 / pending_approval 已生成待审工单
+             * @example published
+             * @enum {string}
+             */
+            status: "published" | "pending_approval";
+            /**
+             * Published Version
+             * @description 直发成功后的生效版本号（审批中为空）
+             * @example 2
+             */
+            published_version?: number | null;
+            /**
+             * Grants
+             * @description 直发成功后该层当前生效的授权记录列表
+             * @example []
+             */
+            grants?: components["schemas"]["ResourceGrantOut"][];
+            /**
+             * @description 需审批模式下创建的审批工单详情（直发模式为空）
+             * @example null
+             */
+            ticket?: components["schemas"]["ApprovalTicketOut"] | null;
+        };
         /** RefreshIn */
         RefreshIn: {
             /**
@@ -10642,6 +11328,18 @@ export interface components {
              * @example 14
              */
             grantee_id: string;
+            /**
+             * Grantee Name
+             * @description 授权接收方展示名称（批量反查填充）
+             * @example 研发平台部
+             */
+            grantee_name?: string | null;
+            /**
+             * Grantee Detail
+             * @description 授权接收方补充标识信息（如编码、用户名或租户 Slug）
+             * @example rd-platform
+             */
+            grantee_detail?: string | null;
             /**
              * @description 授权访问级别
              * @example use
@@ -12173,6 +12871,51 @@ export interface components {
              */
             page_size: number;
         };
+        /** SessionRewindIn */
+        SessionRewindIn: {
+            /**
+             * Before Run Id
+             * @description 要撤回的起始主运行 ID；该轮次及其之后的所有运行将被回退
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            before_run_id: string;
+        };
+        /** SessionRewindOut */
+        SessionRewindOut: {
+            /**
+             * @description 回退后的最新会话对象
+             * @example {}
+             */
+            session: components["schemas"]["SessionOut"];
+            /**
+             * Rewound Run Ids
+             * @description 按时间正序被软删除的主运行 ID 列表
+             * @example [
+             *       "550e8400-e29b-41d4-a716-446655440000"
+             *     ]
+             */
+            rewound_run_ids?: string[];
+            /**
+             * Rewound Child Run Ids
+             * @description 随主运行一并软删除的子代理运行 ID 列表
+             * @example []
+             */
+            rewound_child_run_ids?: string[];
+            /**
+             * Restored Checkpoint Id
+             * @description 会话回拨后的已提交检查点 ID
+             * @example ckpt-001
+             * @example null
+             */
+            restored_checkpoint_id?: string | null;
+            /**
+             * Workspace Preserved
+             * @description 是否保留沙箱工作区文件与外部工具写操作
+             * @default true
+             * @example true
+             */
+            workspace_preserved: boolean;
+        };
         /**
          * SessionRunSubmitIn
          * @description 领域原生会话运行提交请求体（幂等键与会话版本通过 Idempotency-Key / If-Match 请求头传递）。
@@ -12443,6 +13186,59 @@ export interface components {
              */
             enabled: boolean;
             /**
+             * @description 资产归属作用域：tenant 租户级，platform 平台级统发
+             * @default tenant
+             * @example tenant
+             */
+            owner_scope: components["schemas"]["AssetOwnerScope"];
+            /**
+             * @description 资产发布状态：draft 草稿，pending_approval 审批中，published 已发布，published_with_draft 已发布但有未发布改动
+             * @default draft
+             * @example draft
+             */
+            publish_status: components["schemas"]["AssetPublishStatus"];
+            /**
+             * Published Version
+             * @description 当前已发布对外生效的不可变版本号
+             * @example 1
+             * @example null
+             */
+            published_version?: number | null;
+            /**
+             * Has Unpublished Changes
+             * @description 是否存在尚未对外发布的新版本或草稿改动
+             * @default false
+             * @example false
+             */
+            has_unpublished_changes: boolean;
+            /**
+             * Pending Ticket Id
+             * @description 当前待审批的发布工单 ID
+             * @example null
+             */
+            pending_ticket_id?: string | null;
+            /**
+             * Can Edit
+             * @description 当前用户是否可编辑该 Skill
+             * @default false
+             * @example true
+             */
+            can_edit: boolean;
+            /**
+             * Can Publish
+             * @description 当前用户是否可发起发布或变更共享范围
+             * @default false
+             * @example true
+             */
+            can_publish: boolean;
+            /**
+             * Can Grant
+             * @description 当前用户是否拥有该 Skill 的管理员授权权限
+             * @default false
+             * @example false
+             */
+            can_grant: boolean;
+            /**
              * Current Version
              * @description 当前生效不可变版本号
              * @example 1
@@ -12521,11 +13317,6 @@ export interface components {
              * @example 合同审查
              */
             category?: string | null;
-            /**
-             * @description 可见性范围（private 或 public）
-             * @example private
-             */
-            visibility?: components["schemas"]["Visibility"] | null;
             /**
              * Enabled
              * @description 是否启用该 Skill
@@ -15775,6 +16566,49 @@ export interface components {
              */
             scope: components["schemas"]["SessionApprovalScope"];
         };
+        /** UnpublishIn */
+        UnpublishIn: {
+            /**
+             * @description 待下架资产类型
+             * @example skill
+             */
+            resource_type: components["schemas"]["ResourceType"];
+            /**
+             * Resource Id
+             * @description 待下架资产主键 ID
+             * @example 101
+             */
+            resource_id: number;
+            /**
+             * Publish Layer
+             * @description 下架层级：platform 平台统发层 / tenant 租户发布或二次分发层
+             * @default tenant
+             * @example tenant
+             * @enum {string}
+             */
+            publish_layer: "platform" | "tenant";
+        };
+        /** UnpublishOut */
+        UnpublishOut: {
+            /**
+             * Revoked Grants
+             * @description 本次下架撤销的活跃授权记录数量
+             * @example 2
+             */
+            revoked_grants: number;
+            /**
+             * Cancelled Tickets
+             * @description 本次下架自动撤回的待审发布工单数量
+             * @example 1
+             */
+            cancelled_tickets: number;
+            /**
+             * Cleared Publication
+             * @description 是否已清空资产对外发布态快照与版本号
+             * @example true
+             */
+            cleared_publication: boolean;
+        };
         /** UserCreateIn */
         UserCreateIn: {
             /**
@@ -15885,6 +16719,34 @@ export interface components {
              * @example 2026-10-21T08:46:46Z
              */
             created_at: string;
+            /**
+             * Is Platform Admin
+             * @description 是否为平台级超级管理员
+             * @default false
+             * @example false
+             */
+            is_platform_admin: boolean;
+            /**
+             * Tenant Id
+             * @description 当前会话活动租户 ID
+             * @example 1
+             */
+            tenant_id?: number | null;
+            /**
+             * Tenant Slug
+             * @description 当前会话活动租户唯一标识（Slug）
+             * @example default
+             */
+            tenant_slug?: string | null;
+            /**
+             * Permissions
+             * @description 当前活动租户下生效的 RBAC 权限编码列表
+             * @example [
+             *       "agent:create",
+             *       "skill:create"
+             *     ]
+             */
+            permissions?: string[];
         };
         /** UserPage */
         UserPage: {
@@ -18287,6 +19149,126 @@ export interface operations {
             };
         };
     };
+    preview_governance_publication_api_v2_governance_publications_preview_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PublicationPreviewIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PublicationPreviewOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    submit_governance_publication_api_v2_governance_publications_submit_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PublicationSubmitIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PublicationSubmitOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    unpublish_governance_asset_api_v2_governance_publications_unpublish_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UnpublishIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UnpublishOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_governance_approval_tickets_api_v2_governance_approval_tickets_get: {
         parameters: {
             query?: {
@@ -18729,6 +19711,44 @@ export interface operations {
             };
         };
     };
+    get_provider_references_route_api_v2_providers__provider_id__references_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                provider_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProviderReferencesOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     update_provider_route_api_v2_providers__provider_id__update_post: {
         parameters: {
             query?: never;
@@ -18753,6 +19773,50 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ProviderOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    deactivate_provider_route_api_v2_providers__provider_id__deactivate_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "If-Match"?: string | null;
+            };
+            path: {
+                provider_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ProviderDeactivateIn"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProviderDeactivateOut"];
                 };
             };
             /** @description Not found */
@@ -18890,7 +19954,7 @@ export interface operations {
     list_models_route_api_v2_models_get: {
         parameters: {
             query?: {
-                /** @description 仅返回已启用且通过探活校验的可用模型 */
+                /** @description 仅返回已发布、已启用且当前主体有权限消费的可用模型 */
                 available_only?: boolean;
                 /** @description 按模型模态类别筛选 */
                 model_kind?: components["schemas"]["ModelKind"] | null;
@@ -19125,6 +20189,44 @@ export interface operations {
             };
         };
     };
+    get_model_references_route_api_v2_models__model_id__references_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                model_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelReferencesOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     update_model_route_api_v2_models__model_id__update_post: {
         parameters: {
             query?: never;
@@ -19169,6 +20271,50 @@ export interface operations {
             };
         };
     };
+    deactivate_model_route_api_v2_models__model_id__deactivate_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "If-Match"?: string | null;
+            };
+            path: {
+                model_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ModelMigrationIn"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelDeactivateOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     delete_model_route_api_v2_models__model_id__delete_post: {
         parameters: {
             query?: never;
@@ -19180,7 +20326,11 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ModelMigrationIn"] | null;
+            };
+        };
         responses: {
             /** @description Successful Response */
             204: {
@@ -20405,6 +21555,50 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    rewind_session_route_api_v2_sessions__session_id__rewind_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "If-Match"?: string | null;
+            };
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SessionRewindIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionRewindOut"];
+                };
             };
             /** @description Not found */
             404: {
@@ -24459,128 +25653,6 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["McpSyncResultOut"];
                 };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    list_mcp_connection_shares_route_api_v2_mcp_connections__connection_id__shares_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                connection_id: number;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["McpConnectionShareOut"][];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    set_mcp_connection_share_route_api_v2_mcp_connections__connection_id__shares__user_id__set_post: {
-        parameters: {
-            query?: never;
-            header?: {
-                "If-Match"?: string | null;
-            };
-            path: {
-                connection_id: number;
-                user_id: number;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["McpConnectionShareIn"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["McpConnectionShareOut"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    delete_mcp_connection_share_route_api_v2_mcp_connections__connection_id__shares__user_id__delete_post: {
-        parameters: {
-            query?: never;
-            header?: {
-                "If-Match"?: string | null;
-            };
-            path: {
-                connection_id: number;
-                user_id: number;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            204: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
             };
             /** @description Not found */
             404: {

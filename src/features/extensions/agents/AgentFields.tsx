@@ -2,6 +2,7 @@ import { Fragment } from 'react';
 import { Controller, useFormContext } from 'react-hook-form';
 import type { AgentConnection, AvailableModel, ThinkingMode } from '@/api/agents';
 import type { ApprovalMode } from '@/api/extensions';
+import type { AssetOwnerScope } from '@/api/governance';
 import {
   MultiSelect,
   type MultiSelectGroup,
@@ -22,7 +23,7 @@ import {
 import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
 import { THINKING_MODES, thinkingModeLabels } from '@/features/chat/reasoning';
-import { FieldHint, visibilityOptions } from '../ExtensionsLayout';
+import { FieldHint } from '../ExtensionsLayout';
 import {
   AGENT_APPROVAL_MODE_LABELS,
   APPROVAL_MODE_LABELS,
@@ -32,16 +33,20 @@ import {
 import type { AgentValues, ConnectorOption } from './agent';
 import type { Selectable } from './queries';
 
-/** 基础信息：名称、介绍、岗位职责、默认模型、启用与可见范围。 */
+const FOLLOW_CONVERSATION = 'follow_conversation';
+
+/** 基础信息：名称、介绍、岗位职责、默认模型、启用与归属层级。 */
 export function BasicFields({
   models,
   editing,
   isSystemDefault = false,
+  isPlatformAdmin = false,
   disabled = false,
 }: {
   models: AvailableModel[];
   editing: boolean;
   isSystemDefault?: boolean;
+  isPlatformAdmin?: boolean;
   disabled?: boolean;
 }) {
   const {
@@ -49,9 +54,36 @@ export function BasicFields({
     register,
     formState: { errors },
   } = useFormContext<AgentValues>();
+  const followLabel = isSystemDefault ? '跟随平台默认模型' : '跟随对话模型';
 
   return (
     <div className="flex flex-col gap-4">
+      {!editing && isPlatformAdmin && (
+        <div className="flex flex-col gap-2">
+          <Label>归属层级</Label>
+          <Controller
+            control={control}
+            name="scope"
+            render={({ field }) => (
+              <RadioGroup
+                disabled={disabled}
+                value={field.value ?? 'tenant'}
+                onValueChange={(v) => field.onChange(v as AssetOwnerScope)}
+                className="flex flex-wrap gap-4 pt-1"
+              >
+                <Label htmlFor="agent-scope-tenant" className="cursor-pointer font-normal">
+                  <RadioGroupItem id="agent-scope-tenant" value="tenant" />
+                  <span>当前单位</span>
+                </Label>
+                <Label htmlFor="agent-scope-platform" className="cursor-pointer font-normal">
+                  <RadioGroupItem id="agent-scope-platform" value="platform" />
+                  <span>平台级共享</span>
+                </Label>
+              </RadioGroup>
+            )}
+          />
+        </div>
+      )}
       <div className="flex flex-col gap-2">
         <Label htmlFor="agent-name">名称</Label>
         <Input
@@ -125,24 +157,16 @@ export function BasicFields({
           render={({ field }) => (
             <Select
               disabled={disabled}
-              value={
-                field.value == null
-                  ? isSystemDefault
-                    ? 'platform_default'
-                    : null
-                  : String(field.value)
-              }
+              value={field.value == null ? FOLLOW_CONVERSATION : String(field.value)}
               items={[
-                ...(isSystemDefault
-                  ? [{ value: 'platform_default', label: '跟随平台默认模型' }]
-                  : []),
+                { value: FOLLOW_CONVERSATION, label: followLabel },
                 ...models.map((m) => ({
                   value: String(m.id),
                   label: `${m.display_name}${m.notice ? `（${m.notice}）` : ''}`,
                 })),
               ]}
               onValueChange={(value) => {
-                if (value === 'platform_default') field.onChange(null);
+                if (value === FOLLOW_CONVERSATION) field.onChange(null);
                 else if (value) field.onChange(Number(value));
               }}
             >
@@ -151,12 +175,10 @@ export function BasicFields({
                 className="w-full"
                 aria-invalid={Boolean(errors.default_model_id)}
               >
-                <SelectValue placeholder="选择模型" />
+                <SelectValue placeholder={followLabel} />
               </SelectTrigger>
               <SelectContent>
-                {isSystemDefault && (
-                  <SelectItem value="platform_default">跟随平台默认模型</SelectItem>
-                )}
+                <SelectItem value={FOLLOW_CONVERSATION}>{followLabel}</SelectItem>
                 {models.map((m) => (
                   <SelectItem
                     key={m.id}
@@ -248,29 +270,6 @@ export function BasicFields({
           />
         </div>
       )}
-
-      {/* 与技能、连接器一致的可见范围与单位授权；后端的智能体暂不支持公开，先只读占位 */}
-      <div className="flex flex-col gap-2">
-        <FieldHint pending label="可见范围" />
-        <RadioGroup value="private" disabled className="flex flex-wrap gap-4 pt-1">
-          {visibilityOptions.map((option) => (
-            <Label key={option.value} className="font-normal text-muted-foreground">
-              <RadioGroupItem value={option.value} />
-              <span>{option.label}</span>
-            </Label>
-          ))}
-        </RadioGroup>
-      </div>
-
-      <div className="flex flex-col gap-2">
-        <FieldHint pending label="单位授权" />
-        <MultiSelect
-          value={[]}
-          onChange={() => {}}
-          disabled
-          placeholder="公开后可限定可使用的单位"
-        />
-      </div>
     </div>
   );
 }
@@ -298,7 +297,7 @@ export function SkillSelectField({
   invalid = false,
   error,
   label = '技能',
-  hint = '保存时使用所选技能的最新版本。',
+  hint = 'AI员工默认自动跟随所选技能的最新有效版本。',
   extraOptions,
   emptyPlaceholder = '还没有可用的技能',
   searchPlaceholder = '搜索技能名称或描述…',
