@@ -704,6 +704,7 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
         prior_filters = [
             AgentRun.thread_id == ctx.thread_id,
             AgentRun.id != ctx.run_id,
+            AgentRun.is_deleted == 0,
             AgentRun.state.in_(TERMINAL_STATES),
         ]
         if ctx.run.space_id is None:

@@ -58,4 +58,5 @@ Worker 通过数据库租约认领和续租，队列按 `handoff > P0 > P1 > P2`
 
 - 会话无活跃运行时，通过 `POST /sessions/{session_id}/update` 切换模型。跨供应商复用历史时，[上下文处理](../app/services/harness/context.py) 清理供应商私有思考块和元数据。
 - 先从 `GET /runs/{run_id}/steps` 选择 `forkable` 步骤，再携带 `Idempotency-Key` 调用 `POST /runs/{run_id}/steps/{step_id}/fork`。新会话从闭合快照开始，后续消息、产物和沙箱工作区独立。
+- 会话无活跃运行时，可通过 `POST /sessions/{session_id}/rewind`（支持 `If-Match`）将个人会话原地回退至指定主运行之前：软删除目标轮次及后续运行、消息、步骤快照与收件箱事件，并将检查点回拨至上一轮或分叉种子快照；已上传附件、S3 审计记录与 `/workspace` 沙箱文件保持不变。
 - 运行所有者可通过 `POST /runs/{run_id}/to-evaluation-sample` 提取评测样本。样本包含未脱敏的原始输入和回答，分享前需检查敏感内容。

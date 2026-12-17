@@ -17,6 +17,8 @@ from app.schemas.agent_session import (
     SessionMessagesPageOut,
     SessionOut,
     SessionPageOut,
+    SessionRewindIn,
+    SessionRewindOut,
     SessionRunSubmitIn,
     SessionUpdateIn,
     SubagentRunSubmitIn,
@@ -40,6 +42,7 @@ from app.services.sessions.service import (
     get_visible_session,
     list_agent_sessions,
     revoke_agent_session_grants,
+    rewind_agent_session,
     serialize_session_out,
     update_agent_session,
 )
@@ -137,6 +140,27 @@ async def delete_session_route(
         app_settings=get_config().to_app_settings(),
     )
     return Response(status_code=204)
+
+
+@router.post("/{session_id}/rewind", response_model=SessionRewindOut, summary="将个人会话原地回退至指定轮次之前")
+async def rewind_session_route(
+    session_id: str,
+    body: SessionRewindIn,
+    response: Response,
+    expected_version: int | None = Depends(optional_if_match),
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> SessionRewindOut:
+    out = await rewind_agent_session(
+        db,
+        session_id,
+        body.before_run_id,
+        actor.id,
+        expected_version=expected_version,
+        run_settings=get_config().to_run_runtime_settings(),
+    )
+    set_etag(response, out.session.version)
+    return out
 
 
 @router.get("/{session_id}/messages", response_model=SessionMessagesPageOut, summary="游标分页读取会话消息历史")

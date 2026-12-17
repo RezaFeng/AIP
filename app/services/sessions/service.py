@@ -20,11 +20,12 @@ from app.models.agent import AgentConfig
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, AgentRunMessage, RunInterrupt, RunStepSnapshot
-from app.models.session import AgentSession
+from app.models.session import AgentSession, SessionInboxEvent
 from app.schemas.agent_session import (
     SessionCreateIn,
     SessionOut,
     SessionPageOut,
+    SessionRewindOut,
     SessionUpdateIn,
 )
 from app.schemas.blackboard import build_topic_digest_payload
@@ -39,7 +40,7 @@ from app.services.agents.service import (
 )
 from app.services.artifacts.store import list_ready_deliverables_by_runs
 from app.services.auth.identity import audit
-from app.services.harness.context import fork_checkpoint_state
+from app.services.harness.context import fork_checkpoint_state, load_latest_thread_snapshot, load_step_snapshot
 from app.services.projects.service import (
     ProjectSummary,
     get_owned_project_summary,
@@ -611,8 +612,12 @@ async def get_visible_session(
 
 
 async def ensure_session_idle(db: AsyncSession, session: AgentSession) -> None:
-    """整会话级空闲校验：用于归档、删除会话与切换模型，要求主运行与全部子代理均已终态。"""
-    active = await db.scalar(select(AgentRun.id).where(AgentRun.session_id == session.id, AgentRun.state.not_in(TERMINAL_STATES)).limit(1))
+    """整会话级空闲校验：用于归档、删除会话、回退与切换模型，要求主运行与全部子代理均已终态。"""
+    active = await db.scalar(
+        select(AgentRun.id)
+        .where(AgentRun.session_id == session.id, AgentRun.is_deleted == 0, AgentRun.state.not_in(TERMINAL_STATES))
+        .limit(1)
+    )
     if active is not None:
         raise session_model_conflict(SessionModelReason.BUSY, "会话仍有未结束的运行，请等待本轮结束后操作")
 
@@ -1167,6 +1172,175 @@ async def delete_agent_session(
                 session_id=session_id,
                 settings=app_settings,
             )
+
+
+async def rewind_agent_session(
+    db: AsyncSession,
+    session_id: str,
+    before_run_id: str,
+    owner_id: int,
+    *,
+    expected_version: int | None = None,
+    run_settings: RunRuntimeSettings | None = None,
+) -> SessionRewindOut:
+    """将个人会话原地回退至指定主运行之前：软删除该轮及后续运行/消息/快照/收件箱事件，保留 S3 产物与沙箱工作区。"""
+    session = await get_visible_session(db, session_id, owner_id)
+    if session.archived:
+        raise session_model_conflict(SessionModelReason.ARCHIVED, "会话已归档，请先取消归档后再回退")
+    target_version = expected_version if expected_version is not None else session.version
+    if session.version != target_version:
+        raise CustomException(
+            status_code=412,
+            error_code="ETAG_MISMATCH",
+            detail="会话版本已变化，请刷新后重试",
+            data={"reason": SessionModelReason.VERSION, "version": session.version},
+        )
+    await lock_branch_source(db, session)
+    await db.refresh(session)
+    if session.version != target_version:
+        raise CustomException(
+            status_code=412,
+            error_code="ETAG_MISMATCH",
+            detail="会话版本已变化，请刷新后重试",
+            data={"reason": SessionModelReason.VERSION, "version": session.version},
+        )
+    await ensure_session_idle(db, session)
+
+    cleaned_before_run_id = before_run_id.strip()
+    root_runs = list(
+        (
+            await db.scalars(
+                select(AgentRun)
+                .where(
+                    AgentRun.session_id == session_id,
+                    AgentRun.owner_id == owner_id,
+                    AgentRun.parent_run_id.is_(None),
+                    AgentRun.is_deleted == 0,
+                )
+                .order_by(AgentRun.create_time.asc(), AgentRun.id.asc())
+            )
+        ).all()
+    )
+    target_idx = next((idx for idx, item in enumerate(root_runs) if item.id == cleaned_before_run_id), None)
+    if target_idx is None:
+        raise CustomException(status_code=404, custom_code=10002, detail="目标运行不存在或不属于当前会话")
+
+    kept_root_runs = root_runs[:target_idx]
+    rewound_root_runs = root_runs[target_idx:]
+    rewound_root_ids = [item.id for item in rewound_root_runs]
+
+    rewound_child_rows: list[AgentRun] = []
+    seen_ids = set(rewound_root_ids)
+    frontier = list(rewound_root_ids)
+    while frontier:
+        children = list(
+            (
+                await db.scalars(
+                    select(AgentRun)
+                    .where(
+                        AgentRun.session_id == session_id,
+                        AgentRun.parent_run_id.in_(frontier),
+                        AgentRun.is_deleted == 0,
+                    )
+                    .order_by(AgentRun.create_time.asc(), AgentRun.id.asc())
+                )
+            ).all()
+        )
+        next_frontier: list[str] = []
+        for child in children:
+            if child.id not in seen_ids:
+                seen_ids.add(child.id)
+                rewound_child_rows.append(child)
+                next_frontier.append(child.id)
+        frontier = next_frontier
+    rewound_child_rows.sort(key=lambda item: (item.create_time, item.id))
+    rewound_child_ids = [item.id for item in rewound_child_rows]
+    all_rewound_run_ids = [*rewound_root_ids, *rewound_child_ids]
+
+    await db.execute(
+        update(AgentRun)
+        .where(AgentRun.id.in_(all_rewound_run_ids), AgentRun.is_deleted == 0)
+        .values(is_deleted=1)
+        .execution_options(synchronize_session=False)
+    )
+    await db.execute(
+        update(AgentRunMessage)
+        .where(AgentRunMessage.run_id.in_(all_rewound_run_ids), AgentRunMessage.is_deleted == 0)
+        .values(is_deleted=1)
+        .execution_options(synchronize_session=False)
+    )
+    await db.execute(
+        update(RunStepSnapshot)
+        .where(RunStepSnapshot.run_id.in_(all_rewound_run_ids), RunStepSnapshot.is_deleted == 0)
+        .values(is_deleted=1)
+        .execution_options(synchronize_session=False)
+    )
+    await db.execute(
+        update(SessionInboxEvent)
+        .where(
+            SessionInboxEvent.session_id == session_id,
+            SessionInboxEvent.source_run_id.in_(all_rewound_run_ids),
+            SessionInboxEvent.is_deleted == 0,
+        )
+        .values(is_deleted=1)
+        .execution_options(synchronize_session=False)
+    )
+    await db.flush()
+
+    restored_checkpoint_id: str | None = None
+    for kept_run in reversed(kept_root_runs):
+        if kept_run.checkpoint_id:
+            snap = await load_step_snapshot(db, kept_run.checkpoint_id, thread_id=session.thread_id)
+            if snap is not None:
+                restored_checkpoint_id = snap.id
+                break
+    if restored_checkpoint_id is None:
+        latest_snap = await load_latest_thread_snapshot(db, session.thread_id)
+        restored_checkpoint_id = latest_snap.id if latest_snap is not None else None
+
+    result = await db.execute(
+        update(AgentSession)
+        .where(
+            AgentSession.id == session_id,
+            AgentSession.owner_id == owner_id,
+            AgentSession.is_deleted == 0,
+            AgentSession.version == target_version,
+        )
+        .values(
+            committed_checkpoint_id=restored_checkpoint_id,
+            last_reply_preview=None,
+            topic_digest_json=None,
+            version=AgentSession.version + 1,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if result.rowcount != 1:
+        await db.rollback()
+        raise CustomException(
+            status_code=412,
+            error_code="ETAG_MISMATCH",
+            detail="会话版本已变化，请刷新后重试",
+            data={"reason": SessionModelReason.VERSION, "version": session.version},
+        )
+
+    last_completed = next((item for item in reversed(kept_root_runs) if item.state == RunState.COMPLETED), None)
+    if last_completed is not None:
+        await _personal_session_run_completion_hook(
+            db,
+            last_completed,
+            last_completed.finished_at or last_completed.update_time,
+        )
+
+    audit(db, "session.rewound", actor_id=owner_id, target_id=session.agent_id, subject=session_id)
+    await db.commit()
+    await db.refresh(session)
+    return SessionRewindOut(
+        session=await serialize_session_out(db, session, run_settings=run_settings),
+        rewound_run_ids=rewound_root_ids,
+        rewound_child_run_ids=rewound_child_ids,
+        restored_checkpoint_id=restored_checkpoint_id,
+        workspace_preserved=True,
+    )
 
 
 async def _validate_branch_target(

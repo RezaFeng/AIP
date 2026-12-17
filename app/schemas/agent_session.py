@@ -108,6 +108,41 @@ class SessionPageOut(BaseModel):
     page_size: int = Field(ge=1, description="每页数量", examples=[20])
 
 
+class SessionRewindIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    before_run_id: str = Field(
+        min_length=1,
+        max_length=36,
+        description="要撤回的起始主运行 ID；该轮次及其之后的所有运行将被回退",
+        examples=["550e8400-e29b-41d4-a716-446655440000"],
+    )
+
+
+class SessionRewindOut(BaseModel):
+    session: SessionOut = Field(description="回退后的最新会话对象", examples=[{}])
+    rewound_run_ids: list[str] = Field(
+        default_factory=list,
+        description="按时间正序被软删除的主运行 ID 列表",
+        examples=[["550e8400-e29b-41d4-a716-446655440000"]],
+    )
+    rewound_child_run_ids: list[str] = Field(
+        default_factory=list,
+        description="随主运行一并软删除的子代理运行 ID 列表",
+        examples=[[]],
+    )
+    restored_checkpoint_id: str | None = Field(
+        default=None,
+        description="会话回拨后的已提交检查点 ID",
+        examples=["ckpt-001", None],
+    )
+    workspace_preserved: bool = Field(
+        default=True,
+        description="是否保留沙箱工作区文件与外部工具写操作",
+        examples=[True],
+    )
+
+
 class SessionRunSubmitIn(BaseModel):
     """领域原生会话运行提交请求体（幂等键与会话版本通过 Idempotency-Key / If-Match 请求头传递）。"""
 
