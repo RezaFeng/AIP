@@ -407,19 +407,6 @@ async def create_session_run(
                 .execution_options(synchronize_session=False)
             )
 
-        has_active_shared_child = (
-            await db.scalar(
-                select(AgentRun.id)
-                .where(
-                    AgentRun.session_id == session_id,
-                    AgentRun.is_deleted == 0,
-                    AgentRun.parent_run_id.is_not(None),
-                    AgentRun.state.not_in(TERMINAL_STATES),
-                    AgentRun.workspace_mode == AgentWorkspaceMode.SHARED.value,
-                )
-                .limit(1)
-            )
-        ) is not None
         active_mains = list(
             (
                 await db.scalars(
@@ -435,7 +422,7 @@ async def create_session_run(
             ).all()
         )
         allow_thread_queue = False
-        if not has_active_shared_child and len(active_mains) == 1 and active_mains[0].state == RunState.INTERRUPTED:
+        if len(active_mains) == 1 and active_mains[0].state == RunState.INTERRUPTED:
             has_deleg_intr = (
                 await db.scalar(
                     select(RunInterrupt.id)
@@ -457,7 +444,7 @@ async def create_session_run(
                     allow_thread_queue = True
             else:
                 allow_thread_queue = True
-        elif has_active_shared_child or active_mains:
+        elif active_mains:
             allow_thread_queue = True
 
         run = await create_run(db, owner_id, **options, allow_thread_queue=allow_thread_queue, run_settings=active_run)

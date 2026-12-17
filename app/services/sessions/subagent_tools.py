@@ -66,10 +66,7 @@ MAP_SUBAGENTS_TOOL = "map_subagents"
 
 ROSTER_PROMPT_LIMIT = 20
 MAX_CHILD_INPUT_CHARS = 32_768
-DEFAULT_MAX_SUBAGENTS_PER_WAVE = 4
-DEFAULT_MAX_MAP_ITEMS_PER_CALL = 8
-DEFAULT_MAX_SUBAGENTS_PER_TURN = 16
-DEFAULT_MAX_SUBAGENTS_PER_SESSION_WINDOW = 32
+DEFAULT_MAX_SUBAGENTS_PER_WAVE = RunRuntimeSettings().max_subagents_per_wave
 ModelTier = Literal["inherit", "fast", "balanced", "reasoning"]
 
 INFRASTRUCTURE_FAILURE_CODES: frozenset[str] = frozenset({
@@ -234,11 +231,6 @@ class SubagentToolDeps:
     evaluate_delegation_circuit_breaker: Callable[[AsyncSession, AgentRun], Awaitable[str | None]]
 
 
-def _run_budget_int(run_settings: RunRuntimeSettings | None, attr: str, default: int) -> int:
-    raw = getattr(run_settings, attr, default) if run_settings is not None else default
-    return max(1, int(raw if raw is not None else default))
-
-
 def build_circuit_open_response(reason: str) -> str:
     """构造会话级委派熔断开启时的结构化错误返回，明确指令主控停止重派并向用户汇报。"""
     return json.dumps(
@@ -277,8 +269,9 @@ async def _enforce_subagent_quotas(
     same_container_clause: Callable[[AgentRun], Any],
 ) -> None:
     """校验单主轮与单人类轮次会话窗口累计子代理派生配额，超限时以 ModelRetry 拦截入队。"""
-    max_per_turn = _run_budget_int(run_settings, "max_subagents_per_turn", DEFAULT_MAX_SUBAGENTS_PER_TURN)
-    max_per_window = _run_budget_int(run_settings, "max_subagents_per_session_window", DEFAULT_MAX_SUBAGENTS_PER_SESSION_WINDOW)
+    effective_run = run_settings if run_settings is not None else RunRuntimeSettings()
+    max_per_turn = max(1, int(effective_run.max_subagents_per_turn))
+    max_per_window = max(1, int(effective_run.max_subagents_per_session_window))
 
     turn_spawned = int(
         await db.scalar(
@@ -607,7 +600,7 @@ def build_delegation_tool(
                 if circuit_reason is not None:
                     signals = pop_post_commit_signals(db)
                 else:
-                    max_wave = _run_budget_int(ctx.settings.run, "max_subagents_per_wave", DEFAULT_MAX_SUBAGENTS_PER_WAVE)
+                    max_wave = max(1, int(ctx.settings.run.max_subagents_per_wave))
                     if len(tasks) > max_wave:
                         raise ModelRetry(
                             f"单次 delegate_to_agent 最多派发 {max_wave} 个子任务（本次传入 {len(tasks)} 个）。"
@@ -1070,7 +1063,7 @@ def build_map_subagents_tool(
                 assert actor is not None
                 circuit_reason = await deps.evaluate_delegation_circuit_breaker(db, parent)
                 if circuit_reason is None:
-                    max_map = _run_budget_int(ctx.settings.run, "max_map_items_per_call", DEFAULT_MAX_MAP_ITEMS_PER_CALL)
+                    max_map = max(1, int(ctx.settings.run.max_map_items_per_call))
                     if len(items) > max_map:
                         raise ModelRetry(
                             f"单次 map_subagents 最多处理 {max_map} 条目（本次传入 {len(items)} 条）。"
@@ -1293,8 +1286,11 @@ class SubagentDelegationToolSource:
         prompt_roster = list(candidates[:ROSTER_PROMPT_LIMIT])
         seen = {i["id"] for i in prompt_roster}
         prompt_roster.extend(i for i in candidates if i["id"] in mentioned_set and i["id"] not in seen)
-        run_settings = getattr(getattr(context, "settings", None), "run", None)
-        max_wave_size = _run_budget_int(run_settings, "max_subagents_per_wave", DEFAULT_MAX_SUBAGENTS_PER_WAVE)
+        context_settings = getattr(context, "settings", None)
+        run_settings: RunRuntimeSettings = (
+            context_settings.run if context_settings is not None and context_settings.run is not None else RunRuntimeSettings()
+        )
+        max_wave_size = max(1, int(run_settings.max_subagents_per_wave))
         frag = self._deps.build_delegation_prompt_fragment(
             prompt_roster,
             allow_ad_hoc=allow_ad_hoc,

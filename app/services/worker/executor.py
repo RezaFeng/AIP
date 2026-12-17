@@ -1,8 +1,6 @@
 """Worker 侧单次 Run 执行装配：模型/回退链解析与批量租约接入。"""
 
 import asyncio
-import inspect
-from typing import Any
 
 
 from pydantic_ai.models import Model
@@ -254,15 +252,14 @@ async def dispatch_next_run(
     active_settings = settings if settings is not None else AppSettings()
     max_parallel = active_settings.run.max_parallel_subagents
     redis_enabled = active_settings.run.redis_enabled
-    claim_kwargs: dict[str, Any] = {
-        "include_approved": resolve_tools is not None,
-        "max_parallel_subagents": max_parallel,
-        "lease_seconds": active_settings.worker.fallback_lease_seconds,
-        "redis_enabled": redis_enabled,
-    }
-    if worker_id is not None and "worker_id" in inspect.signature(claim_next_run).parameters:
-        claim_kwargs["worker_id"] = worker_id
-    claimed = await claim_next_run(sessions, **claim_kwargs)
+    claimed = await claim_next_run(
+        sessions,
+        include_approved=resolve_tools is not None,
+        max_parallel_subagents=max_parallel,
+        worker_id=worker_id,
+        lease_seconds=None if worker_id is not None else active_settings.worker.fallback_lease_seconds,
+        redis_enabled=redis_enabled,
+    )
     if claimed is None:
         return None
     return await execute_claimed_run(

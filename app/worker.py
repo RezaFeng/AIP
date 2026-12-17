@@ -80,6 +80,7 @@ from app.services.sandbox.sessions import (
     get_shared_sandbox_backend,
     hibernate_expired_sandboxes,
     prune_local_tool_directories,
+    reconcile_orphan_sandboxes,
     register_sandbox_plugins,
     shutdown_shared_sandbox_backend,
 )
@@ -167,6 +168,8 @@ def _build_maintenance_tasks(
                 AsyncSessionLocal,
                 artifact_settings=settings.artifact,
                 redis_enabled=redis_enabled,
+                stale_seconds=settings.worker.stale_seconds,
+                max_recovery_attempts=settings.worker.max_recovery_attempts,
             )
             signals = PostCommitSignals()
             async with AsyncSessionLocal.begin() as db:
@@ -195,10 +198,17 @@ def _build_maintenance_tasks(
             AsyncSessionLocal,
             backend=sandbox_manager.backend,
             settings=settings,
-            limit=6,
+            limit=32,
         )
         if hibernated["hibernated"] or hibernated["destroyed"] or hibernated.get("recovered_hibernating"):
             logger.info("空闲会话沙箱休眠回收完成：{}", hibernated)
+        reconciled_orphans = await reconcile_orphan_sandboxes(
+            AsyncSessionLocal,
+            backend=sandbox_manager.backend,
+            settings=settings,
+        )
+        if reconciled_orphans["stale_provisioning_recovered"] or reconciled_orphans["orphans_killed"]:
+            logger.warning("沙箱控制面对账 GC 清理完成：{}", reconciled_orphans)
 
     async def _maintain_cluster_gc() -> None:
         with system_cross_tenant_scope("worker_cluster_gc"):
@@ -261,7 +271,7 @@ def _build_maintenance_tasks(
             name="sandboxes_hibernate",
             scope="cluster",
             interval_seconds=float(settings.code_sandbox.resource_reconcile_seconds),
-            timeout_seconds=60.0,
+            timeout_seconds=90.0,
             handler=_maintain_sandboxes,
         ),
         MaintenanceTask(
@@ -285,10 +295,13 @@ async def _serve(
     *,
     once: bool,
     idle_seconds: float,
-    heartbeat_seconds: float,
+    heartbeat_seconds: float | None,
 ) -> None:
     config = get_config()
     app_settings = config.to_app_settings()
+    effective_heartbeat_seconds = (
+        app_settings.worker.heartbeat_seconds if heartbeat_seconds is None else heartbeat_seconds
+    )
     memory_deps = _register_worker_plugins(app_settings)
     configure_telemetry(app_settings.telemetry)
     loop = asyncio.get_running_loop()
@@ -308,7 +321,11 @@ async def _serve(
     job_spec_list: list[JobSpec] = [
         JobSpec(
             name="space_routing",
-            claim=lambda wid: claim_due_space_routing_job(wid, sessions=AsyncSessionLocal),
+            claim=lambda wid: claim_due_space_routing_job(
+                wid,
+                sessions=AsyncSessionLocal,
+                lease_seconds=app_settings.worker.job_lease_seconds,
+            ),
             execute=lambda claim, wid: execute_space_routing_job(
                 claim,
                 wid,
@@ -324,7 +341,11 @@ async def _serve(
         ),
         JobSpec(
             name="session_inbox",
-            claim=lambda wid: claim_due_session_inbox_batch(wid, sessions=AsyncSessionLocal),
+            claim=lambda wid: claim_due_session_inbox_batch(
+                wid,
+                sessions=AsyncSessionLocal,
+                lease_seconds=app_settings.worker.job_lease_seconds,
+            ),
             execute=lambda batch, wid: execute_session_inbox_wakeup(
                 batch,
                 wid,
@@ -382,7 +403,7 @@ async def _serve(
             settings=app_settings,
             resolve_tools=resolve_tools,
             idle_seconds=idle_seconds,
-            heartbeat_seconds=heartbeat_seconds,
+            heartbeat_seconds=effective_heartbeat_seconds,
             health_file=health_file,
             job_specs=job_specs,
             maintenance_tasks=maintenance_tasks,
@@ -435,7 +456,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="运行 Y-Point 独立异步任务执行器")
     parser.add_argument("--once", action="store_true", help="只扫描并处理一轮")
     parser.add_argument("--idle-seconds", type=float, default=2, help="无任务时的轮询间隔秒数")
-    parser.add_argument("--heartbeat-seconds", type=float, default=5, help="执行器写入存活心跳的间隔秒数")
+    parser.add_argument(
+        "--heartbeat-seconds",
+        type=float,
+        default=None,
+        help="执行器写入存活心跳的间隔秒数（默认跟随 WORKER_HEARTBEAT_SECONDS）",
+    )
     args = parser.parse_args()
     asyncio.run(
         _serve(

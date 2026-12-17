@@ -55,6 +55,7 @@ from app.services.runs.hooks import (
     evaluate_run_access,
     register_checkpoint_pointer_store,
     register_run_completion_hook,
+    register_session_supervision_cancel_hook,
 )
 from app.services.runs.lifecycle import (
     TERMINAL_STATES,
@@ -75,7 +76,6 @@ from app.services.tools.approval import (
 
 MAX_HANDOFF_TURNS = 100
 SESSION_PLUGIN_NAME = "sessions"
-DEFAULT_CANCEL_GRACE_SECONDS = 30
 
 
 @dataclass(frozen=True, slots=True)
@@ -580,6 +580,7 @@ def register_session_plugins() -> None:
     register_project_counts_provider(SESSION_PLUGIN_NAME, _count_project_sessions)
     register_project_delete_listener(SESSION_PLUGIN_NAME, _on_project_deleted)
     register_run_completion_hook(SESSION_PLUGIN_NAME, _personal_session_run_completion_hook)
+    register_session_supervision_cancel_hook(SESSION_PLUGIN_NAME, cancel_session_supervision_tree_by_id)
 
 
 def session_model_conflict(reason: SessionModelReason, detail: str, *, version: int | None = None) -> CustomException:
@@ -1168,16 +1169,30 @@ async def cancel_session_supervision_tree(
         raise CustomException(status_code=404, custom_code=10002, detail="会话不存在")
 
     current_time = now or shanghai_now(naive=True)
-    grace_seconds = max(
-        1,
-        int(getattr(worker_settings or WorkerSettings(), "cancel_grace_seconds", DEFAULT_CANCEL_GRACE_SECONDS)),
-    )
+    grace_seconds = max(1, int((worker_settings or WorkerSettings()).cancel_grace_seconds))
     cancel_deadline = current_time + timedelta(seconds=grace_seconds)
 
     locked_session.cancel_epoch = int(locked_session.cancel_epoch or 0) + 1
     locked_session.cancelled_at = current_time
     locked_session.version = int(locked_session.version or 1) + 1
     await db.flush()
+
+    inbox_res = await db.execute(
+        update(SessionInboxEvent)
+        .where(
+            SessionInboxEvent.session_id == locked_session.id,
+            SessionInboxEvent.state.in_(("pending", "claimed")),
+            SessionInboxEvent.is_deleted == 0,
+        )
+        .values(
+            state="expired",
+            lease_token=None,
+            lease_expires_at=None,
+            update_time=current_time,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    expired_inbox_count = int(inbox_res.rowcount or 0)
 
     active_runs = list(
         (
@@ -1209,7 +1224,6 @@ async def cancel_session_supervision_tree(
     cancelled_main_run_ids: list[str] = []
     cancelled_subagent_run_ids: list[str] = []
     active_cancelling_count = 0
-    has_cancel_deadline_col = hasattr(AgentRun, "cancel_deadline_at")
 
     for target_run in (*subagent_runs, *main_runs):
         is_main = target_run.parent_run_id is None
@@ -1218,8 +1232,8 @@ async def cancel_session_supervision_tree(
             if target_run.state in TERMINAL_STATES:
                 break
             if target_run.state == RunState.CANCEL_REQUESTED:
-                if has_cancel_deadline_col and getattr(target_run, "cancel_deadline_at", None) is None:
-                    setattr(target_run, "cancel_deadline_at", cancel_deadline)
+                if target_run.cancel_deadline_at is None:
+                    target_run.cancel_deadline_at = cancel_deadline
                     await db.flush()
                 queue_run_cancel_signal(db, target_run.id)
                 queue_run_notification(db, target_run.id, terminal=False)
@@ -1228,13 +1242,16 @@ async def cancel_session_supervision_tree(
                 break
             if target_run.state == RunState.RUNNING:
                 try:
-                    updated = await transition_run_state(db, target_run, RunState.CANCEL_REQUESTED, now=current_time)
+                    updated = await transition_run_state(
+                        db,
+                        target_run,
+                        RunState.CANCEL_REQUESTED,
+                        now=current_time,
+                        cancel_grace_seconds=grace_seconds,
+                    )
                 except RunConflictError:
                     await db.refresh(target_run)
                     continue
-                if has_cancel_deadline_col and getattr(updated, "cancel_deadline_at", None) is None:
-                    setattr(updated, "cancel_deadline_at", cancel_deadline)
-                    await db.flush()
                 queue_run_cancel_signal(db, updated.id)
                 queue_run_notification(db, updated.id, terminal=False)
                 bucket.append(updated.id)
@@ -1265,23 +1282,6 @@ async def cancel_session_supervision_tree(
             queue_run_notification(db, updated.id, terminal=True)
             bucket.append(updated.id)
             break
-
-    inbox_res = await db.execute(
-        update(SessionInboxEvent)
-        .where(
-            SessionInboxEvent.session_id == locked_session.id,
-            SessionInboxEvent.state.in_(("pending", "claimed")),
-            SessionInboxEvent.is_deleted == 0,
-        )
-        .values(
-            state="expired",
-            lease_token=None,
-            lease_expires_at=None,
-            update_time=current_time,
-        )
-        .execution_options(synchronize_session=False)
-    )
-    expired_inbox_count = int(inbox_res.rowcount or 0)
 
     audit(
         db,

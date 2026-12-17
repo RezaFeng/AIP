@@ -509,9 +509,12 @@ async def test_unified_container_slot_and_interrupted_accounting(tmp_path: Path)
 
             resumed_batch = await queue.claim_batch(4, include_approved=True, worker_id="worker-test-1")
             assert [(item.run.id, item.resumed) for item in resumed_batch] == [(c2_id, True)]
-            # 未显式传 lease_seconds 时不再使用硬编码 30s，而是 fallback_lease_seconds(300s)
-            assert resumed_batch[0].run.lease_expires_at is not None
-            assert resumed_batch[0].run.lease_expires_at > shanghai_now(naive=True) + timedelta(seconds=120)
+            # 传入 worker_id 时使用 Worker 级存活 + 单调 lease_epoch 写围栏，不设墙钟 lease_expires_at
+            resumed_run = resumed_batch[0].run
+            assert resumed_run.worker_id == "worker-test-1"
+            assert resumed_run.lease_expires_at is None
+            assert resumed_run.lease_epoch >= 1
+            assert resumed_run.lease_token is not None and resumed_run.lease_token.startswith(f"{resumed_run.lease_epoch}:")
 
             # claim_next_run 同样支持 worker_id 且在无空槽时返回 None
             assert await claim_next_run(env.sessions, include_approved=True, max_parallel_subagents=2, worker_id="w1") is None

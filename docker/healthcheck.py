@@ -21,13 +21,13 @@ async def check_worker() -> None:
     from app.db.session import AsyncSessionLocal, close_db
     from app.models.base import shanghai_now
     from app.models.run import RunWorkerHeartbeat
-    from app.services.worker.monitor import WORKER_STALE_SECONDS
 
-    identifier = Path(get_config().WORKER_HEALTH_FILE).read_text(encoding="utf-8").strip()
+    config = get_config()
+    identifier = Path(config.WORKER_HEALTH_FILE).read_text(encoding="utf-8").strip()
     try:
         async with AsyncSessionLocal() as db:
             heartbeat = await db.get(RunWorkerHeartbeat, identifier)
-            cutoff = shanghai_now(naive=True) - timedelta(seconds=WORKER_STALE_SECONDS)
+            cutoff = shanghai_now(naive=True) - timedelta(seconds=config.WORKER_STALE_SECONDS)
             if heartbeat is None or heartbeat.stopped_at is not None or heartbeat.last_seen_at < cutoff:
                 raise RuntimeError("当前 worker 心跳已失效")
             # 优雅排空期间（heartbeat.draining=True）保持容器 liveness 通过，避免被容器编排提前 SIGKILL。

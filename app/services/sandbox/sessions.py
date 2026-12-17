@@ -330,7 +330,7 @@ def _backend_cache_key(settings: AppSettings) -> tuple[object, ...]:
         cs.cpus,
         cs.memory_mib,
         cs.enable_network_deny_policy,
-        getattr(cs, "max_concurrent_creates", 2),
+        cs.max_concurrent_creates,
         settings.run.redis_enabled,
     )
 
@@ -824,7 +824,7 @@ class SandboxSessionManager:
                 wait_deadline = time.monotonic() + _HIBERNATING_WAIT_SECONDS
                 provisioning_stale_seconds = max(
                     30,
-                    int(getattr(active_settings.code_sandbox, "provisioning_stale_seconds", 120)),
+                    int(active_settings.code_sandbox.provisioning_stale_seconds),
                 )
                 while True:
                     async with sessions() as db:
@@ -1097,7 +1097,7 @@ class SandboxSessionManager:
     ) -> tuple[int, str]:
         """Write-Ahead 硬并发准入闸门：在全局准入锁内统计在建+活跃+休眠中容器数并原子写入 PROVISIONING 账本。"""
         max_active = int(settings.code_sandbox.max_active_containers)
-        admission_wait_seconds = max(0.0, float(getattr(settings.code_sandbox, "admission_wait_seconds", 30.0)))
+        admission_wait_seconds = max(0.0, float(settings.code_sandbox.admission_wait_seconds))
         prov_token = uuid4().hex
         deadline = time.monotonic() + admission_wait_seconds
         in_flight_states = (
@@ -1847,7 +1847,7 @@ async def reconcile_orphan_sandboxes(
     settings: AppSettings,
 ) -> dict[str, int]:
     """控制面对账 GC：回收超时 PROVISIONING 预写租约并精确查杀不在账本或 sandbox_id 失配的远端幽灵容器。"""
-    stale_seconds = max(30, int(getattr(settings.code_sandbox, "provisioning_stale_seconds", 120)))
+    stale_seconds = max(30, int(settings.code_sandbox.provisioning_stale_seconds))
     now = shanghai_now(naive=True)
     stale_before = now - timedelta(seconds=stale_seconds)
     counts = {

@@ -900,3 +900,119 @@ async def test_space_routing_claim_uses_120s_lease_and_worker_id_token_prefix(tm
                 assert row is not None
                 assert row.routing_lease_token == claim.lease_token
                 assert row.routing_lease_expires_at == now + timedelta(seconds=120)
+
+
+@pytest.mark.anyio
+async def test_cancel_run_route_triggers_supervision_hook_even_when_terminal(tmp_path: Path) -> None:
+    """端到端集成验证：顶层主 Run（含已终态）调 /runs/{id}/cancel 触发会话监督树止血，子代理取消不波及同会话。"""
+    async with session_test_env(tmp_path, _USERS) as env:
+        owner_headers = env.auth("sup-owner")
+        created = await env.client.post("/api/v2/sessions", headers=owner_headers, json={"title": "Runs路由级联监督树止血"})
+        assert created.status_code == 201
+        session_id = created.json()["id"]
+        thread_id = created.json()["thread_id"]
+
+        now = shanghai_now(naive=True)
+        async with env.sessions.begin() as db:
+            with tenant_scope(1):
+                failed_main = await _create_main_run(
+                    db,
+                    session_id=session_id,
+                    thread_id=thread_id,
+                    input_text="已终态失败的顶层主运行",
+                    request_key=f"e2e-failed-main-{uuid4().hex}",
+                )
+                failed_main = await claim_run(db, failed_main.id, worker_id="worker-e2e-1")
+                failed_main = await transition_run_state(
+                    db,
+                    failed_main,
+                    RunState.FAILED,
+                    now=now,
+                    failure_code="lease_expired",
+                )
+
+                bg_running = await create_run(
+                    db,
+                    2,
+                    session_id=session_id,
+                    parent_run_id=failed_main.id,
+                    model_id=1,
+                    input_text="孤儿后台运行中子代理",
+                    request_key=f"e2e-bg-running-{uuid4().hex}",
+                    trigger_source=RunTriggerSource.DELEGATION.value,
+                    execution_mode=RunExecutionMode.BACKGROUND.value,
+                )
+                bg_running = await claim_run(db, bg_running.id, worker_id="worker-e2e-1")
+
+                bg_queued = await create_run(
+                    db,
+                    2,
+                    session_id=session_id,
+                    parent_run_id=failed_main.id,
+                    model_id=1,
+                    input_text="孤儿后台排队子代理",
+                    request_key=f"e2e-bg-queued-{uuid4().hex}",
+                    trigger_source=RunTriggerSource.DELEGATION.value,
+                    execution_mode=RunExecutionMode.BACKGROUND.value,
+                )
+
+                bg_single = await create_run(
+                    db,
+                    2,
+                    session_id=session_id,
+                    parent_run_id=failed_main.id,
+                    model_id=1,
+                    input_text="单独取消目标子代理",
+                    request_key=f"e2e-bg-single-{uuid4().hex}",
+                    trigger_source=RunTriggerSource.DELEGATION.value,
+                    execution_mode=RunExecutionMode.BACKGROUND.value,
+                )
+
+                pending_ev = SessionInboxEvent(
+                    id=str(uuid4()),
+                    session_id=session_id,
+                    thread_id=thread_id,
+                    owner_id=2,
+                    source_kind=INBOX_SOURCE_SUBAGENT_TERMINAL,
+                    source_run_id="src-orphan-e2e",
+                    payload={"state": "completed"},
+                    state=INBOX_STATE_PENDING,
+                    due_at=now,
+                )
+                db.add(pending_ev)
+
+        # 1. 先单独取消一个子代理：仅该子代理取消，不递增会话 cancel_epoch，不波及兄弟子代理与收件箱
+        single_resp = await env.client.post(f"/api/v2/runs/{bg_single.id}/cancel", headers=owner_headers)
+        assert single_resp.status_code == 200
+        assert single_resp.json()["state"] == RunState.CANCELLED.value
+
+        async with env.sessions() as db:
+            with tenant_scope(1):
+                sess = await db.get(AgentSession, session_id)
+                sibling = await db.get(AgentRun, bg_queued.id)
+                ev = await db.get(SessionInboxEvent, pending_ev.id)
+                assert sess is not None and sess.cancel_epoch == 0 and sess.cancelled_at is None
+                assert sibling is not None and sibling.state == RunState.QUEUED
+                assert ev is not None and ev.state == INBOX_STATE_PENDING
+
+        # 2. 对已处于 FAILED 终态的顶层主 Run 调用 POST /api/v2/runs/{id}/cancel：
+        #    经由已挂载的 SessionSupervisionCancelHook 原子取消全部残余后台子代理并作废待消费收件箱
+        main_resp = await env.client.post(f"/api/v2/runs/{failed_main.id}/cancel", headers=owner_headers)
+        assert main_resp.status_code == 200
+        assert main_resp.json()["id"] == failed_main.id
+        assert main_resp.json()["state"] == RunState.FAILED.value
+
+        async with env.sessions() as db:
+            with tenant_scope(1):
+                sess = await db.get(AgentSession, session_id)
+                running_child = await db.get(AgentRun, bg_running.id)
+                queued_child = await db.get(AgentRun, bg_queued.id)
+                ev = await db.get(SessionInboxEvent, pending_ev.id)
+                assert sess is not None and sess.cancel_epoch == 1 and sess.cancelled_at is not None
+                assert running_child is not None
+                assert running_child.state == RunState.CANCEL_REQUESTED
+                assert running_child.cancel_deadline_at is not None
+                assert queued_child is not None
+                assert queued_child.state == RunState.CANCELLED
+                assert queued_child.failure_code == "user_cancelled"
+                assert ev is not None and ev.state == INBOX_STATE_EXPIRED

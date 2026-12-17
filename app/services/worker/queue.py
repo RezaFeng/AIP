@@ -3,8 +3,7 @@
 from collections import deque
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
-import inspect
-from typing import Any, Protocol
+from typing import Protocol
 
 from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.exc import IntegrityError
@@ -36,11 +35,6 @@ SUBAGENT_SLOT_ACTIVE_STATES: tuple[RunState, ...] = (
 )
 
 
-def _default_fallback_lease_seconds() -> int:
-    raw = getattr(WorkerSettings(), "fallback_lease_seconds", 300)
-    return max(1, int(raw if raw is not None else 300))
-
-
 def subagent_slot_container_key(
     session_id: str | None,
     space_id: str | None,
@@ -52,27 +46,6 @@ def subagent_slot_container_key(
     if space_id is not None:
         return f"space:{space_id}"
     return f"parent:{parent_run_id or ''}"
-
-
-async def _invoke_claim_fn(
-    claim_fn: Any,
-    db: AsyncSession,
-    run_id: str,
-    *,
-    worker_id: str | None,
-    lease_seconds: int | None,
-) -> AgentRun:
-    params = inspect.signature(claim_fn).parameters
-    kwargs: dict[str, Any] = {}
-    if "worker_id" in params:
-        kwargs["worker_id"] = worker_id
-        if lease_seconds is not None:
-            kwargs["lease_seconds"] = lease_seconds
-        elif worker_id is None:
-            kwargs["lease_seconds"] = _default_fallback_lease_seconds()
-    else:
-        kwargs["lease_seconds"] = lease_seconds if lease_seconds is not None else _default_fallback_lease_seconds()
-    return await claim_fn(db, run_id, **kwargs)
 
 
 @dataclass(frozen=True, slots=True)
@@ -528,16 +501,21 @@ class DatabaseRunQueue:
                 ]
                 if container_keys:
                     await self._acquire_pg_subagent_locks(db, container_keys)
+                effective_lease_seconds = (
+                    lease_seconds
+                    if lease_seconds is not None
+                    else (WorkerSettings().fallback_lease_seconds if worker_id is None else None)
+                )
                 for row in candidates:
                     is_resume = row.state == RunState.INTERRUPTED
                     try:
                         async with db.begin_nested():
-                            run = await _invoke_claim_fn(
-                                resume_interrupted_run if is_resume else claim_run,
+                            claim_fn = resume_interrupted_run if is_resume else claim_run
+                            run = await claim_fn(
                                 db,
                                 row.id,
                                 worker_id=worker_id,
-                                lease_seconds=lease_seconds,
+                                lease_seconds=effective_lease_seconds,
                             )
                         claimed.append(ClaimedRun(run=run, resumed=is_resume))
                     except (RunConflictError, IntegrityError):

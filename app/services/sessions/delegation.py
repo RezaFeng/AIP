@@ -1206,7 +1206,7 @@ async def evaluate_delegation_circuit_breaker(db: AsyncSession, parent: AgentRun
 
     if parent.session_id is not None:
         session = await db.get(AgentSession, parent.session_id)
-        session_cancelled_at = getattr(session, "cancelled_at", None) if session is not None else None
+        session_cancelled_at = session.cancelled_at if session is not None else None
         if session_cancelled_at is not None and (
             (parent.create_time is not None and session_cancelled_at > parent.create_time)
             or (
@@ -1615,7 +1615,7 @@ async def _enqueue_background_subagent_inbox(
     session = await db.get(AgentSession, child.session_id)
     if session is None or session.is_deleted != 0 or session.archived:
         return
-    session_cancelled_at = getattr(session, "cancelled_at", None)
+    session_cancelled_at = session.cancelled_at
     if session_cancelled_at is not None and child.create_time is not None and child.create_time <= session_cancelled_at:
         return
     payload: dict[str, Any] = {

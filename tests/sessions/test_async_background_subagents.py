@@ -119,7 +119,8 @@ async def test_background_delegation_detached_and_main_can_continue(tmp_path: Pa
         assert main2_resp.status_code == 201
         main2_id = main2_resp.json()["id"]
 
-        # 5. 完成 main2 后，若存在活动中的 shared 工作区子代理，主对话不再返回 409 BUSY，而是自动 FIFO 排队（queued）
+        # 5. 完成 main2 后，即使存在活动中的 shared 工作区子代理，主线程空闲时新主运行仍可立即占用线程；
+        #    仅当存在未结束主运行时，后续主对话才进入同线程 FIFO 排队（active_thread_id is None）
         async with env.sessions.begin() as db:
             main2 = await claim_run(db, main2_id)
             assert main2.lease_token is not None
@@ -136,10 +137,22 @@ async def test_background_delegation_detached_and_main_can_continue(tmp_path: Pa
                 request_key=f"shared-active-{uuid4().hex[:8]}",
             )
 
+        main3_resp = await client.post(
+            f"/api/v2/sessions/{session_id}/runs",
+            headers={**owner_headers, "Idempotency-Key": str(uuid4())},
+            json={"input_text": "shared 子代理活动时发起新主对话"},
+        )
+        assert main3_resp.status_code == 201
+        assert main3_resp.json()["state"] == RunState.QUEUED.value
+        async with env.sessions() as db:
+            main3_run = await db.get(AgentRun, main3_resp.json()["id"])
+            assert main3_run is not None
+            assert main3_run.active_thread_id == main3_run.thread_id
+
         queued_resp = await client.post(
             f"/api/v2/sessions/{session_id}/runs",
             headers={**owner_headers, "Idempotency-Key": str(uuid4())},
-            json={"input_text": "试图在 shared 子代理活动时发起主对话"},
+            json={"input_text": "主运行仍未结束时追加排队对话"},
         )
         assert queued_resp.status_code == 201
         assert queued_resp.json()["state"] == RunState.QUEUED.value

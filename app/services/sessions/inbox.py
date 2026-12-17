@@ -69,7 +69,7 @@ INBOX_SOURCE_WORKSPACE_TASK_TERMINAL = "workspace_task_terminal"
 INBOX_SOURCE_EXTERNAL_SIGNAL = "external_signal"
 
 INBOX_DEFAULT_COALESCE_SECONDS = 2.5
-INBOX_CLAIM_LEASE_SECONDS = int(getattr(WorkerSettings(), "job_lease_seconds", 120))
+INBOX_CLAIM_LEASE_SECONDS = WorkerSettings().job_lease_seconds
 INBOX_MAX_BATCH_SIZE = 50
 _MAX_ENVELOPE_CHARS = 28_000
 

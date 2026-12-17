@@ -705,7 +705,7 @@ class OpenSandboxBackend:
         self._pools: dict[tuple[str, str, str], SandboxPoolAsync] = {}
         self._pool_is_in_memory: dict[tuple[str, str, str], bool] = {}
         self._pool_init_lock = asyncio.Lock()
-        max_concurrent_creates = max(1, int(getattr(settings, "max_concurrent_creates", 2)))
+        max_concurrent_creates = max(1, int(settings.max_concurrent_creates))
         self._cold_start_sem = asyncio.Semaphore(max_concurrent_creates)
 
     def _network_policy(self) -> NetworkPolicy | None:

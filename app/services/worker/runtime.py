@@ -4,7 +4,6 @@ import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
-import inspect
 from pathlib import Path
 import time
 from typing import Any
@@ -218,24 +217,20 @@ class WorkerRuntime:
     ) -> None:
         with unset_tenant_scope():
             concurrency = self._settings.worker.run_concurrency
-            fallback_lease_seconds = self._settings.worker.fallback_lease_seconds
             redis_enabled = self._settings.run.redis_enabled
-            queue_accepts_worker_id = "worker_id" in inspect.signature(self._run_queue.claim_batch).parameters
             drain_wait_task = asyncio.create_task(self._drain_event.wait(), name="worker-drain-watch")
             try:
                 while not self._drain_event.is_set():
                     slots = concurrency - len(self._running_runs)
                     if slots > 0:
                         try:
-                            claim_kwargs: dict[str, Any] = {
-                                "include_approved": True,
-                                "exclude_ids": self._running_runs.values(),
-                                "lease_seconds": fallback_lease_seconds,
-                                "redis_enabled": redis_enabled,
-                            }
-                            if queue_accepts_worker_id:
-                                claim_kwargs["worker_id"] = self.worker_id
-                            claimed_batch: list[ClaimedRun] = await self._run_queue.claim_batch(slots, **claim_kwargs)
+                            claimed_batch: list[ClaimedRun] = await self._run_queue.claim_batch(
+                                slots,
+                                include_approved=True,
+                                exclude_ids=self._running_runs.values(),
+                                worker_id=self.worker_id,
+                                redis_enabled=redis_enabled,
+                            )
                             for claimed in claimed_batch:
                                 run_id = claimed.run.id
                                 task = asyncio.create_task(
