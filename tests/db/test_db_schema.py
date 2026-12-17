@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""数据库迁移与模型结构一致性测试：验证全量迁移链（001..009）升级、降级往返与零漂移。"""
+"""数据库迁移与模型结构一致性测试：验证全量迁移链（001..010）升级、降级往返与零漂移。"""
 
 import os
 from pathlib import Path
@@ -45,6 +45,7 @@ def test_single_initial_migration_roundtrip_and_zero_drift(tmp_path: Path) -> No
         "007_wave2_chunks_inbox_and_blackboard.py",
         "008_backfill_space_inherit_defaults.py",
         "009_memory_pgvector_hnsw.py",
+        "010_add_agent_run_started_at.py",
     ], f"迁移文件列表不匹配: {version_files}"
 
     db_path = tmp_path / "schema-001-roundtrip.db"

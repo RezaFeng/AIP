@@ -469,9 +469,6 @@ async def test_reactive_overflow_compaction_recovers_and_compact_context_is_cont
 
         async def resolve_tools(_db, _run):
             fin = finalize_resolved_toolset(
-                sessions=env.sessions,
-                run=_run,
-                lease_token=_run.lease_token or "",
                 tools=[chunk_tool],
                 interrupt_on={},
                 settings=AppSettings(),

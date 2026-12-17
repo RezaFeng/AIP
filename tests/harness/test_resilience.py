@@ -258,9 +258,6 @@ async def test_streamed_run_delivery_exposes_auto_published_artifacts_in_session
                 return "wrote /workspace/output/report.md"
 
             fin = finalize_resolved_toolset(
-                sessions=sessions,
-                run=active_run,
-                lease_token=active_run.lease_token or "",
                 tools=[make_test_tool("emit_output", emit_output)],
                 interrupt_on={},
                 settings=settings,

@@ -152,9 +152,6 @@ async def test_native_ask_user_deferred_zero_replay_resume(tmp_path: Path) -> No
 
         async def resolve_tools(_db, active_run: AgentRun):
             finalized = finalize_resolved_toolset(
-                sessions=sessions,
-                run=active_run,
-                lease_token=active_run.lease_token or "",
                 tools=[],
                 interrupt_on={},
                 settings=AppSettings(),

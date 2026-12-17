@@ -261,39 +261,6 @@ async def load_ask_user_answer_sources(
     return snippets
 
 
-async def load_session_message_sources(
-    db: AsyncSession,
-    refs: Sequence[Mapping[str, Any]],
-) -> list[ExtractionSourceSnippet]:
-    """强类型来源分发器：按 source_type 分流至 run_message / run_steering / ask_user_answer（零前缀猜测）。"""
-    by_type: dict[str, list[Mapping[str, Any]]] = {}
-    for ref in refs:
-        st = str(ref.get("source_type") or MemorySourceType.RUN_MESSAGE.value).strip()
-        by_type.setdefault(st, []).append(ref)
-    snippets: list[ExtractionSourceSnippet] = []
-    for st, loader in (
-        (MemorySourceType.RUN_MESSAGE.value, load_run_message_sources),
-        (MemorySourceType.RUN_STEERING.value, load_run_steering_sources),
-        (MemorySourceType.ASK_USER_ANSWER.value, load_ask_user_answer_sources),
-    ):
-        group = by_type.get(st)
-        if not group:
-            continue
-        for snip in await loader(db, group):
-            snippets.append(
-                ExtractionSourceSnippet(
-                    ref=f"S{len(snippets) + 1}",
-                    source_type=snip.source_type,
-                    source_id=snip.source_id,
-                    source_version=snip.source_version,
-                    speaker=snip.speaker,
-                    text=snip.text,
-                    occurred_at=snip.occurred_at,
-                )
-            )
-    return snippets
-
-
 async def _resolve_user_message_id(db: AsyncSession, run_id: str) -> str | None:
     msg_id = await db.scalar(
         select(AgentRunMessage.id)

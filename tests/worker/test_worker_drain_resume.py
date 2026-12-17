@@ -67,9 +67,6 @@ async def test_worker_drain_phase1_cooperative_yield_and_seamless_resume(tmp_pat
 
         async def resolve_tools(_db, _run):
             fin = finalize_resolved_toolset(
-                sessions=env.sessions,
-                run=_run,
-                lease_token=_run.lease_token or "",
                 tools=[make_test_tool("step_tool", step_tool)],
                 interrupt_on={},
                 settings=AppSettings(),
@@ -197,9 +194,6 @@ async def test_worker_drain_phase2_forced_cancel_settles_worker_restarted(tmp_pa
 
         async def resolve_tools(_db, _run):
             fin = finalize_resolved_toolset(
-                sessions=env.sessions,
-                run=_run,
-                lease_token=_run.lease_token or "",
                 tools=[make_test_tool("slow_tool", slow_tool)],
                 interrupt_on={},
                 settings=AppSettings(),

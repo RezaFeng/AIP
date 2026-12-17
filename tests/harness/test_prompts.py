@@ -259,9 +259,6 @@ async def test_prepare_tools_keeps_tier0_tool_defs_stable_and_denies_unavailable
         t_z = make_test_tool("zeta_tool", _noop)
         t_a = make_test_tool("alpha_tool", _noop)
         finalized = finalize_resolved_toolset(
-            sessions=sessions,
-            run=run,
-            lease_token="lease-1",
             tools=[t_z, t_a],
             interrupt_on={},
             settings=AppSettings(),

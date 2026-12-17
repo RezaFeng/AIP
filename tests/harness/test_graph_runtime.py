@@ -126,9 +126,6 @@ async def test_control_plane_planning_runs_before_sibling_approval_interrupt(tmp
                 recovery=RecoveryPolicy.MANUAL,
             )
             fin = finalize_resolved_toolset(
-                sessions=sessions,
-                run=active_run,
-                lease_token=active_run.lease_token or "",
                 tools=[write_tool],
                 interrupt_on={"mcp_write_record": True},
                 settings=settings,
