@@ -19,6 +19,7 @@ from opensandbox._async_pool_store import InMemoryAsyncPoolStateStore
 from opensandbox.async_redis_pool_store import AsyncRedisPoolStateStore
 from opensandbox.config import ConnectionConfig
 from opensandbox.exceptions import SandboxApiException, SandboxException
+from opensandbox.manager import SandboxManager
 from opensandbox.models.execd import (
     Execution,
     ExecutionHandlers,
@@ -26,7 +27,7 @@ from opensandbox.models.execd import (
     _format_output_messages,
 )
 from opensandbox.models.filesystem import DirectoryListEntry, SearchEntry, WriteEntry
-from opensandbox.models.sandboxes import PVC, NetworkPolicy, Volume
+from opensandbox.models.sandboxes import PVC, NetworkPolicy, SandboxFilter, Volume
 from opensandbox.pool_async import SandboxPoolAsync
 from opensandbox.pool_types import AcquirePolicy, PoolCreationSpec
 
@@ -704,6 +705,8 @@ class OpenSandboxBackend:
         self._pools: dict[tuple[str, str, str], SandboxPoolAsync] = {}
         self._pool_is_in_memory: dict[tuple[str, str, str], bool] = {}
         self._pool_init_lock = asyncio.Lock()
+        max_concurrent_creates = max(1, int(getattr(settings, "max_concurrent_creates", 2)))
+        self._cold_start_sem = asyncio.Semaphore(max_concurrent_creates)
 
     def _network_policy(self) -> NetworkPolicy | None:
         if not self._settings.enable_network_deny_policy:
@@ -716,6 +719,7 @@ class OpenSandboxBackend:
         image: str,
         cpus: float,
         memory_mib: int,
+        metadata: dict[str, str] | None = None,
     ) -> PoolCreationSpec:
         return PoolCreationSpec(
             image=image,
@@ -728,6 +732,7 @@ class OpenSandboxBackend:
                 "TMPDIR": "/tmp",
                 "MPLCONFIGDIR": "/tmp/matplotlib",
             },
+            metadata=metadata,
             network_policy=self._network_policy(),
         )
 
@@ -741,6 +746,8 @@ class OpenSandboxBackend:
         return InMemoryAsyncPoolStateStore(), True
 
     async def _ensure_pool(self, *, image: str, cpus: float, memory_mib: int) -> SandboxPoolAsync | None:
+        if self.supports_persistent_workspace_volumes:
+            return None
         if self._settings.warm_pool_max_idle <= 0 or not self._primary_pool_image or image != self._primary_pool_image:
             return None
         key = (image, str(cpus), f"{memory_mib}Mi")
@@ -752,18 +759,24 @@ class OpenSandboxBackend:
             if pool is not None:
                 return pool
             state_store, is_in_memory = await self._build_pool_state_store()
+            pool_slug = _pool_slug(
+                image,
+                cpus,
+                memory_mib,
+                network_deny=self._settings.enable_network_deny_policy,
+                service_url=self._settings.service_url,
+            )
             pool = SandboxPoolAsync(
-                pool_name=_pool_slug(
-                    image,
-                    cpus,
-                    memory_mib,
-                    network_deny=self._settings.enable_network_deny_policy,
-                    service_url=self._settings.service_url,
-                ),
+                pool_name=pool_slug,
                 max_idle=self._settings.warm_pool_max_idle,
                 state_store=state_store,
                 connection_config=self._connection_config,
-                creation_spec=self._creation_spec(image=image, cpus=cpus, memory_mib=memory_mib),
+                creation_spec=self._creation_spec(
+                    image=image,
+                    cpus=cpus,
+                    memory_mib=memory_mib,
+                    metadata={"y_point_managed": "1", "y_point_pool": pool_slug},
+                ),
                 idle_timeout=timedelta(seconds=max(300, self._settings.idle_ttl_seconds)),
             )
             await pool.start()
@@ -835,6 +848,7 @@ class OpenSandboxBackend:
         ttl_seconds: int,
         skill_mounts: Sequence[SandboxSkillMount] = (),
         resource_spec: SandboxResourceSpec | None = None,
+        lease_id: int | None = None,
     ) -> OpenSandboxInstance:
         timeout = timedelta(seconds=max(120, ttl_seconds))
         eff_cpus = resource_spec.cpus if resource_spec is not None else self._settings.cpus
@@ -855,6 +869,8 @@ class OpenSandboxBackend:
             if (not volumes and use_warm_pool)
             else None
         )
+        sanitized_scope = _sanitize_metadata_label(scope_key)
+        lease_id_str = str(lease_id) if lease_id is not None else ""
         sandbox: Sandbox | None = None
         try:
             if pool is not None:
@@ -862,31 +878,52 @@ class OpenSandboxBackend:
                     sandbox_timeout=timeout,
                     policy=AcquirePolicy.RETRY_NEXT_IDLE_THEN_CREATE,
                 )
+                patch_meta = getattr(sandbox, "patch_metadata", None)
+                if callable(patch_meta):
+                    await patch_meta(
+                        {
+                            "y_point_managed": "1",
+                            "y_point_scope": sanitized_scope,
+                            "y_point_lease_id": lease_id_str,
+                            "y_point_pool": "",
+                        }
+                    )
             else:
                 spec = self._creation_spec(
                     image=self._settings.image,
                     cpus=eff_cpus,
                     memory_mib=eff_memory_mib,
                 )
-                sandbox = await Sandbox.create(
-                    spec.image,
-                    entrypoint=spec.entrypoint,
-                    resource=spec.resource,
-                    env=spec.env,
-                    network_policy=spec.network_policy,
-                    volumes=volumes or None,
-                    timeout=timeout,
-                    ready_timeout=timedelta(seconds=45),
-                    metadata={"y_point_scope": _sanitize_metadata_label(scope_key)},
-                    connection_config=self._connection_config,
-                )
-            dirs_to_create = [
-                WriteEntry(path="/input", mode=755),
-                WriteEntry(path="/skills", mode=755),
-            ]
-            if ws_dir is None:
-                dirs_to_create.insert(0, WriteEntry(path="/workspace", mode=755))
-            await sandbox.files.create_directories(dirs_to_create)
+                async with self._cold_start_sem:
+                    sandbox = await Sandbox.create(
+                        spec.image,
+                        entrypoint=spec.entrypoint,
+                        resource=spec.resource,
+                        env=spec.env,
+                        network_policy=spec.network_policy,
+                        volumes=volumes or None,
+                        timeout=timeout,
+                        ready_timeout=timedelta(seconds=45),
+                        metadata={
+                            "y_point_managed": "1",
+                            "y_point_scope": sanitized_scope,
+                            "y_point_lease_id": lease_id_str,
+                        },
+                        connection_config=self._connection_config,
+                    )
+            skip_dirs = bool(
+                ws_dir is not None
+                and self._primary_pool_image
+                and self._settings.image.strip() == self._primary_pool_image
+            )
+            if not skip_dirs:
+                dirs_to_create = [
+                    WriteEntry(path="/input", mode=755),
+                    WriteEntry(path="/skills", mode=755),
+                ]
+                if ws_dir is None:
+                    dirs_to_create.insert(0, WriteEntry(path="/workspace", mode=755))
+                await sandbox.files.create_directories(dirs_to_create)
             return OpenSandboxInstance(
                 sandbox,
                 workspace_dir=ws_dir,
@@ -902,6 +939,92 @@ class OpenSandboxBackend:
             if isinstance(exc, asyncio.CancelledError):
                 raise
             raise SandboxConfigurationError(f"独立 OpenSandbox 会话沙箱创建失败：{exc}") from None
+
+    async def list_managed_sandboxes(self) -> list[dict[str, Any]]:
+        """通过 SandboxManager.create(self._connection_config).list_sandbox_infos 拉取 y_point_managed='1' 的全部远端沙箱实例摘要。"""
+        mgr = await SandboxManager.create(self._connection_config)
+        results: list[dict[str, Any]] = []
+        try:
+            page = 1
+            while page <= 50:
+                paged = await mgr.list_sandbox_infos(
+                    SandboxFilter(
+                        metadata={"y_point_managed": "1"},
+                        page=page,
+                        page_size=100,
+                    )
+                )
+                for info in paged.sandbox_infos:
+                    status_state = str(info.status.state) if getattr(info, "status", None) is not None else ""
+                    results.append(
+                        {
+                            "id": str(info.id),
+                            "state": status_state,
+                            "created_at": getattr(info, "created_at", None),
+                            "metadata": dict(info.metadata or {}),
+                        }
+                    )
+                pagination = getattr(paged, "pagination", None)
+                if pagination is None or not getattr(pagination, "has_next_page", False):
+                    break
+                page += 1
+        finally:
+            with suppress(Exception):
+                await mgr.close()
+        return results
+
+    async def kill_remote_sandbox(self, sandbox_id: str) -> None:
+        """通过 SandboxManager.kill_sandbox 幂等终止指定远端孤儿沙箱（404 视为已清理）。"""
+        mgr = await SandboxManager.create(self._connection_config)
+        try:
+            try:
+                await mgr.kill_sandbox(sandbox_id)
+            except Exception as exc:
+                if _is_sandbox_missing_error(exc):
+                    return
+                raise
+        finally:
+            with suppress(Exception):
+                await mgr.close()
+
+    async def cleanup_provisioning_leak(self, *, lease_id: int | None, scope_key: str) -> int:
+        """在预创建超时或取消时查杀已在 OpenSandbox 控制面落地的孤儿容器。"""
+        try:
+            managed = await self.list_managed_sandboxes()
+        except Exception as exc:
+            logger.warning(
+                "预创建失败后拉取远端托管沙箱列表失败 scope={} lease_id={} err={}",
+                scope_key,
+                lease_id,
+                type(exc).__name__,
+            )
+            return 0
+        target_lease = str(lease_id) if lease_id is not None else ""
+        target_scope = _sanitize_metadata_label(scope_key)
+        killed = 0
+        for item in managed:
+            state = str(item.get("state") or "").upper()
+            if state in {"TERMINATED", "KILLED", "STOPPED"}:
+                continue
+            meta = item.get("metadata") or {}
+            if not isinstance(meta, dict):
+                continue
+            matched = (
+                bool(target_lease) and str(meta.get("y_point_lease_id") or "") == target_lease
+            ) or (
+                not target_lease and str(meta.get("y_point_scope") or "") == target_scope
+            )
+            if not matched:
+                continue
+            sid = str(item.get("id") or "")
+            if not sid:
+                continue
+            try:
+                await self.kill_remote_sandbox(sid)
+                killed += 1
+            except Exception as exc:
+                logger.warning("查杀预创建泄漏沙箱失败 sid={} err={}", sid, type(exc).__name__)
+        return killed
 
     async def connect_session_sandbox(self, sandbox_id: str) -> OpenSandboxInstance | None:
         try:

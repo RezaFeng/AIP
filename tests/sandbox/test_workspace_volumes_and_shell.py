@@ -114,8 +114,8 @@ async def test_opensandbox_persistent_workspace_volume_mount_and_skip_workspace_
     assert ws_vol.read_only is False
     assert ws_vol.sub_path == expected_sub
     assert ws_vol.pvc is not None and ws_vol.pvc.claim_name == "y-point-workspaces"
-    assert "/workspace" not in created_dirs
-    assert "/input" in created_dirs and "/skills" in created_dirs
+    # 主镜像已预固化 /workspace、/input、/skills，挂载持久卷时完全跳过冗余 create_directories HTTP 往返
+    assert created_dirs == []
 
 
 class _PersistentVolumeFakeInstance(InMemorySandboxFiles):
@@ -838,11 +838,11 @@ async def test_open_readable_file_falls_back_to_sandbox_stream_on_permission_err
     real_os_open = os.open
 
     def _deny_target_open(path: object, flags: int, *args: object, **kwargs: object) -> int:
-        if isinstance(path, (str, Path)) and Path(path).resolve() == target_local:
+        if path == "report.bin" or (isinstance(path, (str, Path)) and Path(path).name == "report.bin"):
             raise PermissionError(13, "Permission denied", str(path))
         return real_os_open(path, flags, *args, **kwargs)  # type: ignore[arg-type]
 
-    monkeypatch.setattr("app.services.sandbox.workspace.os.open", _deny_target_open)
+    monkeypatch.setattr("app.services.sandbox.storage.os.open", _deny_target_open)
 
     yielded_path: Path | None = None
     async with cap.open_readable_file("/workspace/output/report.bin", max_bytes=len(payload) + 1024) as readable:

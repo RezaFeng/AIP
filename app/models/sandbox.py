@@ -32,3 +32,13 @@ class SandboxLease(CustomBaseModel):
         comment="沙箱最近活跃时间戳",
     )
     idle_expires_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, index=True, comment="空闲休眠到期时间")
+    provisioning_token: Mapped[str | None] = mapped_column(
+        String(36),
+        nullable=True,
+        comment="Write-Ahead 沙箱创建预写账本幂等握手令牌",
+    )
+    provisioning_started_at: Mapped[datetime | None] = mapped_column(
+        ShanghaiDateTime(),
+        nullable=True,
+        comment="沙箱进入 provisioning 预创建状态的时间戳",
+    )

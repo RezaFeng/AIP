@@ -14,6 +14,7 @@ from app.core.enums.tool import BuiltinCapability, RecoveryPolicy, ToolEffect
 from app.core.settings import AppSettings
 from app.models.run import AgentRun
 from app.services.artifacts.access import normalize_extra_input_ids
+from app.services.sandbox.contract import SandboxConfigurationError, SandboxExecutionError
 from app.services.tools.builtin.workspace import is_readonly_workspace_run
 from app.services.tools.execution import effective_tool_timeout
 from app.services.tools.registry import (
@@ -126,6 +127,8 @@ def code_execution_tool(context: ToolContext) -> Tool[Any]:
                 active_settings,
                 extra_input_ids=extra_ids,
             )
+        except (SandboxExecutionError, SandboxConfigurationError):
+            raise
         except ValueError as exc:
             raise ModelRetry(str(exc)) from None
 
@@ -133,6 +136,8 @@ def code_execution_tool(context: ToolContext) -> Tool[Any]:
         try:
             async with asyncio.timeout(timeout_seconds + 5):
                 execution = await handle.instance.exec_python(code, timeout_seconds=timeout_seconds)
+        except (SandboxExecutionError, SandboxConfigurationError):
+            raise
         except ValueError as exc:
             raise ModelRetry(str(exc)) from None
         after_files = {item.path: (item.byte_size, item.mtime_ns) for item in await handle.instance.list_files()}

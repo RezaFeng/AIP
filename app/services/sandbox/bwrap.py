@@ -29,6 +29,7 @@ from app.services.sandbox.contract import (
     build_safe_tar_gz,
     extract_safe_tar_gz,
     remove_tree,
+    scope_workspace_subpath,
     truncate_text,
     validate_input_filename,
     validate_sandbox_relpath,
@@ -112,10 +113,11 @@ class LocalBwrapInstance:
         registry: dict[str, "LocalBwrapInstance"],
         network_deny: bool = False,
         skill_mounts: Sequence[SandboxSkillMount] = (),
+        workspace_dir: Path | None = None,
     ) -> None:
         self.sandbox_id = sandbox_id
         self.root_dir = root_dir
-        self.workspace_dir = root_dir / "workspace"
+        self.workspace_dir = workspace_dir if workspace_dir is not None else (root_dir / "workspace")
         self.inputs_dir = root_dir / "input"
         self.skills_dir = root_dir / "skills"
         self.ctrl_dir = root_dir / "ctrl"
@@ -803,6 +805,15 @@ class LocalBwrapBackend:
             )
         return self._bwrap_mode
 
+    @property
+    def supports_persistent_workspace_volumes(self) -> bool:
+        return bool(self._settings.workspace_dir.strip())
+
+    def resolve_workspace_host_dir(self, scope_key: str) -> Path | None:
+        if not self.supports_persistent_workspace_volumes:
+            return None
+        return Path(self._settings.workspace_dir.strip()).expanduser() / scope_workspace_subpath(scope_key)
+
     def _base_root(self) -> Path:
         root = resolve_sandbox_root(self._settings.storage_dir) / "bwrap-instances"
         root.mkdir(mode=0o755, parents=True, exist_ok=True)
@@ -815,10 +826,12 @@ class LocalBwrapBackend:
         ttl_seconds: int,
         skill_mounts: Sequence[SandboxSkillMount] = (),
         resource_spec: SandboxResourceSpec | None = None,
+        lease_id: int | None = None,
     ) -> LocalBwrapInstance:
-        del resource_spec
+        del ttl_seconds, resource_spec, lease_id
         mode = await self._ensure_isolation_available()
         sid = f"bwrap-{uuid4().hex}"
+        persistent_ws_dir = self.resolve_workspace_host_dir(scope_key)
 
         def _create_sync() -> LocalBwrapInstance:
             root_dir = self._base_root() / sid
@@ -830,6 +843,7 @@ class LocalBwrapBackend:
                 registry=self._instances,
                 network_deny=self._settings.enable_network_deny_policy,
                 skill_mounts=skill_mounts,
+                workspace_dir=persistent_ws_dir,
             )
 
         inst = await asyncio.to_thread(_create_sync)

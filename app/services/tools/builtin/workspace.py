@@ -67,7 +67,7 @@ def is_readonly_workspace_run(run: AgentRun) -> bool:
 def has_ephemeral_workspace_acquired(capabilities: Sequence[AbstractCapability[Any]]) -> bool:
     """检查当前运行是否已实际获取了非持久化临时沙箱（临时沙箱会在 close_run 时销毁，不宜排空重排）。"""
     for cap in capabilities:
-        if isinstance(cap, SandboxWorkspaceCapability) and cap.backend.was_acquired and not cap.backend._scope.persistent:
+        if isinstance(cap, SandboxWorkspaceCapability) and cap.was_acquired and not cap.is_persistent:
             return True
     return False
 
@@ -337,12 +337,22 @@ async def publish_workspace_output_deliverables(
     if workspace is None:
         return []
 
+    isolated_workspace = run.parent_run_id is not None and run.workspace_mode == AgentWorkspaceMode.ISOLATED.value
+    if isolated_workspace and run.space_id is None and capability is not None:
+        try:
+            await capability.sync_isolated_to_parent(sessions)
+        except Exception as exc:
+            logger.opt(exception=exc).warning(
+                "隔离子代理终态增量回流至父工作区失败 run_id={} err={}",
+                run.id,
+                type(exc).__name__,
+            )
+
     files: list[FileEntry] = []
     await _collect_output_files(workspace, WORKSPACE_OUTPUT_DIR, files)
     if not files:
         return []
 
-    isolated_workspace = run.parent_run_id is not None and run.workspace_mode == AgentWorkspaceMode.ISOLATED.value
     prior_digests: set[tuple[str, str]] = set()
     try:
         async with sessions() as db:

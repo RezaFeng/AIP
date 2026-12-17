@@ -297,6 +297,7 @@ class SandboxBackend(Protocol):
         ttl_seconds: int,
         skill_mounts: Sequence[SandboxSkillMount] = (),
         resource_spec: SandboxResourceSpec | None = None,
+        lease_id: int | None = None,
     ) -> SandboxInstance: ...
 
     async def connect_session_sandbox(self, sandbox_id: str) -> SandboxInstance | None: ...

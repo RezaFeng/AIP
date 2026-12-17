@@ -498,7 +498,6 @@ async def resolve_sandbox_input_artifacts(
                     .where(
                         AgentRunMessage.run_id == run.id,
                         Artifact.owner_id == run.owner_id,
-                        Artifact.source == ArtifactOrigin.UPLOAD,
                         Artifact.state == ArtifactState.READY,
                         Artifact.status == 1,
                         Artifact.is_deleted == 0,

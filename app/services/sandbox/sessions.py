@@ -2,8 +2,9 @@ import asyncio
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import hashlib
+import inspect
 import os
 from pathlib import Path
 import re
@@ -14,7 +15,7 @@ from typing import Any, Literal
 from uuid import uuid4
 
 from loguru import logger
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -57,6 +58,12 @@ from app.services.sandbox.contract import (
     scope_workspace_subpath,
 )
 from app.services.sandbox.opensandbox import OpenSandboxBackend
+from app.services.sandbox.storage import (
+    WorkspacePathLockRegistry,
+    WorkspaceSyncResult,
+    fork_workspace_from_parent,
+    sync_isolated_workspace_to_parent,
+)
 
 
 SandboxSkillMountLoader = Callable[
@@ -248,8 +255,10 @@ def _has_workspace_files(ws_dir: Path | None) -> bool:
     if ws_dir is None or not ws_dir.is_dir() or ws_dir.is_symlink():
         return False
     for entry in ws_dir.iterdir():
+        if entry.name.startswith(".yp-"):
+            continue
         if entry.name == "output" and entry.is_dir() and not entry.is_symlink():
-            if any(entry.iterdir()):
+            if any(not child.name.startswith(".yp-") for child in entry.iterdir()):
                 return True
             continue
         return True
@@ -321,6 +330,7 @@ def _backend_cache_key(settings: AppSettings) -> tuple[object, ...]:
         cs.cpus,
         cs.memory_mib,
         cs.enable_network_deny_policy,
+        getattr(cs, "max_concurrent_creates", 2),
         settings.run.redis_enabled,
     )
 
@@ -374,6 +384,8 @@ class SandboxScope:
     owner_id: int
     session_id: str | None
     persistent: bool
+    parent_scope_key: str | None = None
+    ephemeral_compute: bool = False
 
 
 @dataclass(slots=True)
@@ -391,11 +403,18 @@ def resolve_sandbox_scope(run: AgentRun) -> SandboxScope:
     tid_prefix = f"t{run.tenant_id}"
     if run.space_id:
         if run.parent_run_id is not None and run.workspace_mode == AgentWorkspaceMode.ISOLATED.value:
+            parent_key = (
+                _safe_scope_token(f"{tid_prefix}:space:{run.space_id}:session:{run.session_id}")
+                if run.session_id
+                else None
+            )
             return SandboxScope(
                 scope_key=_safe_scope_token(f"{tid_prefix}:space:{run.space_id}:sub:{run.thread_id}"),
                 owner_id=run.owner_id,
                 session_id=run.session_id,
                 persistent=True,
+                parent_scope_key=parent_key,
+                ephemeral_compute=True,
             )
         if run.session_id:
             return SandboxScope(
@@ -418,6 +437,8 @@ def resolve_sandbox_scope(run: AgentRun) -> SandboxScope:
                 owner_id=run.owner_id,
                 session_id=run.session_id,
                 persistent=True,
+                parent_scope_key=_safe_scope_token(f"{tid_prefix}:u{run.owner_id}:session:{run.session_id}"),
+                ephemeral_compute=True,
             )
         return SandboxScope(
             scope_key=_safe_scope_token(f"{tid_prefix}:u{run.owner_id}:session:{run.session_id}"),
@@ -430,6 +451,7 @@ def resolve_sandbox_scope(run: AgentRun) -> SandboxScope:
         owner_id=run.owner_id,
         session_id=None,
         persistent=False,
+        ephemeral_compute=True,
     )
 
 
@@ -437,6 +459,41 @@ def _is_persistent_scope_key(scope_key: str, session_id: str | None) -> bool:
     if session_id:
         return True
     return ":run:" not in scope_key and (":thread:" in scope_key or ":sub:" in scope_key)
+
+
+async def _create_backend_sandbox(
+    backend: SandboxBackend,
+    *,
+    scope_key: str,
+    ttl_seconds: int,
+    skill_mounts: Sequence[SandboxSkillMount],
+    resource_spec: SandboxResourceSpec | None,
+    lease_id: int | None,
+) -> SandboxInstance:
+    create_fn = backend.create_session_sandbox
+    kwargs: dict[str, Any] = {
+        "scope_key": scope_key,
+        "ttl_seconds": ttl_seconds,
+        "skill_mounts": skill_mounts,
+        "resource_spec": resource_spec,
+    }
+    try:
+        params = inspect.signature(create_fn).parameters
+        if "lease_id" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            kwargs["lease_id"] = lease_id
+    except (TypeError, ValueError):
+        pass
+    return await create_fn(**kwargs)
+
+
+def _is_remote_created_recent(created_at: object, *, now_naive: datetime, stale_seconds: int) -> bool:
+    if not isinstance(created_at, datetime):
+        return False
+    if created_at.tzinfo is not None:
+        age = (datetime.now(timezone.utc) - created_at.astimezone(timezone.utc)).total_seconds()
+        return age < stale_seconds
+    age = (now_naive - created_at).total_seconds()
+    return age < stale_seconds
 
 
 class SandboxSessionManager:
@@ -453,12 +510,171 @@ class SandboxSessionManager:
         # 句柄严格绑定在活跃 Run 上：close_run 释放本地 HTTP 客户端，不保留跨 Run 永久连接池缓存
         self._ephemeral_instances: dict[str, SandboxInstance] = {}
         self._run_handles: dict[str, ManagedSandboxHandle] = {}
+        self._run_contexts: dict[str, tuple[async_sessionmaker[AsyncSession], AppSettings, SandboxScope, AgentRun]] = {}
         self._run_skill_revision: dict[str, int] = {}
         # 引用计数的进程内租约锁：最后一个持有者释放后自动 pop，避免长运行进程字典膨胀
         self._scope_locks: dict[str, tuple[asyncio.Lock, int]] = {}
+        self._path_locks = WorkspacePathLockRegistry()
+        self._admission_lock = asyncio.Lock()
+
+    @property
+    def path_lock_registry(self) -> WorkspacePathLockRegistry:
+        return self._path_locks
 
     def has_active_run(self, run_id: str) -> bool:
         return run_id in self._run_handles
+
+    def has_active_compute_sandbox(self, scope_key: str) -> bool:
+        """判断当前进程内是否存在指向该 scope_key 的活跃计算沙箱实例。"""
+        return any(handle.scope.scope_key == scope_key for handle in self._run_handles.values())
+
+    def register_storage_run(
+        self,
+        run: AgentRun,
+        *,
+        sessions: async_sessionmaker[AsyncSession],
+        settings: AppSettings,
+        scope: SandboxScope,
+    ) -> None:
+        """登记仅使用本地存储平面的运行上下文，确保终态可触发 isolated 增量回流与清理。"""
+        self._run_contexts.setdefault(run.id, (sessions, settings, scope, run))
+
+    async def resolve_virtual_inputs(
+        self,
+        sessions: async_sessionmaker[AsyncSession],
+        run: AgentRun,
+        settings: AppSettings | None = None,
+        *,
+        extra_input_ids: Sequence[str] = (),
+    ) -> dict[str, Any]:
+        """零容器解析当前运行映射到 /input 的只读产物元数据字典。"""
+        active_settings = settings if settings is not None else self._settings
+        items = await resolve_sandbox_input_artifacts(
+            sessions,
+            run,
+            max_input_bytes=active_settings.code_sandbox.max_input_bytes,
+            extra_input_ids=extra_input_ids,
+        )
+        return dict(items)
+
+    async def resolve_skill_mounts(
+        self,
+        sessions: async_sessionmaker[AsyncSession],
+        run: AgentRun,
+        settings: AppSettings | None = None,
+    ) -> dict[str, SandboxSkillMount]:
+        """零容器解析当前运行激活的只读 /skills 挂载目录映射。"""
+        if _SANDBOX_SKILL_MOUNT_LOADER is None:
+            return {}
+        active_settings = settings if settings is not None else self._settings
+        mounts = await _SANDBOX_SKILL_MOUNT_LOADER(sessions, run.id, run.owner_id, active_settings)
+        return {mount.name: mount for mount in mounts}
+
+    async def ensure_storage_lease(
+        self,
+        sessions: async_sessionmaker[AsyncSession],
+        scope: SandboxScope,
+    ) -> int:
+        """纯存储平面首次写入时幂等登记 HIBERNATED(sandbox_id=None) 账本行，防目录 GC 误删并保障会话删除联动清理。"""
+        now = shanghai_now(naive=True)
+        for _ in range(2):
+            try:
+                async with sessions.begin() as db:
+                    lease = await db.scalar(
+                        select(SandboxLease).where(SandboxLease.scope_key == scope.scope_key).with_for_update()
+                    )
+                    if lease is None:
+                        lease = SandboxLease(
+                            scope_key=scope.scope_key,
+                            owner_id=scope.owner_id,
+                            session_id=scope.session_id,
+                            provider=self._backend.backend_name,
+                            sandbox_id=None,
+                            state=SandboxLeaseState.HIBERNATED,
+                            last_active_at=now,
+                            idle_expires_at=None,
+                        )
+                        db.add(lease)
+                        await db.flush()
+                    elif lease.state == SandboxLeaseState.DESTROYED:
+                        lease.provider = self._backend.backend_name
+                        lease.sandbox_id = None
+                        lease.state = SandboxLeaseState.HIBERNATED
+                        lease.provisioning_token = None
+                        lease.provisioning_started_at = None
+                        lease.last_active_at = now
+                        lease.idle_expires_at = None
+                    elif lease.state == SandboxLeaseState.HIBERNATED:
+                        lease.last_active_at = now
+                    return int(lease.id)
+            except IntegrityError:
+                continue
+        raise RuntimeError("登记纯存储平面沙箱账本失败")
+
+    async def ensure_isolated_workspace_forked(
+        self,
+        scope: SandboxScope,
+        settings: AppSettings | None = None,
+    ) -> Path | None:
+        """对带 parent_scope_key 的 isolated 子代理工作区执行幂等 Fork-from-Parent 基线克隆。"""
+        if not scope.parent_scope_key:
+            return None
+        resolver = getattr(self._backend, "resolve_workspace_host_dir", None)
+        if not callable(resolver):
+            return None
+        parent_dir = resolver(scope.parent_scope_key)
+        child_dir = resolver(scope.scope_key)
+        if not isinstance(parent_dir, Path) or not isinstance(child_dir, Path):
+            return None
+        active = settings if settings is not None else self._settings
+        await fork_workspace_from_parent(
+            parent_dir=parent_dir,
+            child_dir=child_dir,
+            max_workspace_bytes=active.code_sandbox.workspace_max_bytes,
+            max_workspace_files=active.code_sandbox.workspace_max_files,
+        )
+        return child_dir
+
+    async def sync_isolated_run_to_parent(
+        self,
+        run: AgentRun,
+        *,
+        sessions: async_sessionmaker[AsyncSession] | None = None,
+        settings: AppSettings | None = None,
+    ) -> WorkspaceSyncResult | None:
+        """将个人/项目会话下已完成的 isolated 子代理工作区增量变更回流至父工作区。"""
+        if run.parent_run_id is None or run.workspace_mode != AgentWorkspaceMode.ISOLATED.value or run.space_id is not None:
+            return None
+        scope = resolve_sandbox_scope(run)
+        if not scope.parent_scope_key:
+            return None
+        resolver = getattr(self._backend, "resolve_workspace_host_dir", None)
+        if not callable(resolver):
+            return None
+        parent_dir = resolver(scope.parent_scope_key)
+        child_dir = resolver(scope.scope_key)
+        if not isinstance(parent_dir, Path) or not isinstance(child_dir, Path) or not child_dir.is_dir():
+            return None
+        active = settings if settings is not None else self._settings
+        result = await sync_isolated_workspace_to_parent(
+            parent_scope_key=scope.parent_scope_key,
+            parent_dir=parent_dir,
+            child_dir=child_dir,
+            thread_id=run.thread_id,
+            lock_registry=self._path_locks,
+            max_workspace_bytes=active.code_sandbox.workspace_max_bytes,
+            max_workspace_files=active.code_sandbox.workspace_max_files,
+        )
+        if sessions is not None and (result.merged_paths or result.conflict_paths):
+            parent_scope = SandboxScope(
+                scope_key=scope.parent_scope_key,
+                owner_id=scope.owner_id,
+                session_id=scope.session_id,
+                persistent=True,
+            )
+            with suppress(Exception):
+                await self.ensure_storage_lease(sessions, parent_scope)
+        return result
 
     @asynccontextmanager
     async def _acquire_scope_lock(self, scope_key: str, *, redis_enabled: bool) -> AsyncGenerator[None, None]:
@@ -606,6 +822,10 @@ class SandboxSessionManager:
 
                 lease: SandboxLease | None = None
                 wait_deadline = time.monotonic() + _HIBERNATING_WAIT_SECONDS
+                provisioning_stale_seconds = max(
+                    30,
+                    int(getattr(active_settings.code_sandbox, "provisioning_stale_seconds", 120)),
+                )
                 while True:
                     async with sessions() as db:
                         lease = await db.scalar(select(SandboxLease).where(SandboxLease.scope_key == scope.scope_key))
@@ -620,6 +840,18 @@ class SandboxSessionManager:
                             RunCallFailure.REMOTE_ERROR,
                             "会话沙箱正在休眠保存快照，请稍后重试",
                         )
+                    if lease is not None and lease.state == SandboxLeaseState.PROVISIONING:
+                        prov_stale_before = shanghai_now(naive=True) - timedelta(seconds=provisioning_stale_seconds)
+                        started_at = lease.provisioning_started_at or lease.update_time
+                        if started_at is None or started_at <= prov_stale_before:
+                            break
+                        if time.monotonic() < wait_deadline:
+                            await asyncio.sleep(0.15)
+                            continue
+                        raise SandboxExecutionError(
+                            RunCallFailure.REMOTE_ERROR,
+                            "会话沙箱正在预创建中，请稍后重试",
+                        )
                     break
 
                 existing_id = lease.sandbox_id if lease is not None and lease.state == SandboxLeaseState.ACTIVE else None
@@ -628,7 +860,6 @@ class SandboxSessionManager:
                 synced_inputs = dict(lease.synced_inputs or {}) if lease is not None and lease.state == SandboxLeaseState.ACTIVE else {}
 
                 instance: SandboxInstance | None = None
-                created_new = False
                 if existing_id and rebuilt_workspace_archive is None and rebuilt_workspace_file is None:
                     instance = await self._backend.connect_session_sandbox(existing_id)
                     if instance is not None:
@@ -658,36 +889,56 @@ class SandboxSessionManager:
                         active_settings.code_sandbox,
                         input_bytes=run_input_bytes,
                     )
-                    await self._enforce_active_container_admission(
+                    if scope.parent_scope_key and persistent_ws_volumes:
+                        await self.ensure_isolated_workspace_forked(scope, active_settings)
+                    elif (
+                        scope.parent_scope_key
+                        and not persistent_ws_volumes
+                        and not snapshot_key
+                        and rebuilt_workspace_file is None
+                        and not rebuilt_workspace_archive
+                    ):
+                        rebuilt_workspace_file, rebuilt_workspace_archive = await self._export_parent_workspace_for_fork(
+                            sessions,
+                            parent_scope_key=scope.parent_scope_key,
+                            settings=active_settings,
+                        )
+
+                    # 阶段 1：Write-Ahead 硬准入与预写账本（先落盘 PROVISIONING，再创建容器）
+                    reserved_lease_id, prov_token = await self._reserve_provisioning_lease(
                         sessions,
-                        active_settings,
-                        exclude_scope_key=scope.scope_key,
+                        scope=scope,
+                        settings=active_settings,
                     )
                     logger.info(
-                        "创建会话沙箱 scope={} profile={} cpus={} memory_mib={} input_bytes={}",
+                        "创建会话沙箱 scope={} lease_id={} profile={} cpus={} memory_mib={} input_bytes={}",
                         scope.scope_key,
+                        reserved_lease_id,
                         resource_spec.profile,
                         resource_spec.cpus,
                         resource_spec.memory_mib,
                         run_input_bytes,
                     )
-                    instance = await self._backend.create_session_sandbox(
-                        scope_key=scope.scope_key,
-                        ttl_seconds=ttl_seconds,
-                        skill_mounts=desired_skill_mounts,
-                        resource_spec=resource_spec,
-                    )
-                    created_new = True
+                    created_instance: SandboxInstance | None = None
                     migrated_legacy_snapshot = False
                     try:
+                        # 阶段 2：冷启动限流 + 绑定 y_point_lease_id 元数据
+                        created_instance = await _create_backend_sandbox(
+                            self._backend,
+                            scope_key=scope.scope_key,
+                            ttl_seconds=ttl_seconds,
+                            skill_mounts=desired_skill_mounts,
+                            resource_spec=resource_spec,
+                            lease_id=reserved_lease_id,
+                        )
                         if rebuilt_workspace_file is not None:
                             try:
-                                import_from_file: Any = getattr(instance, "import_workspace_tar_from_file", None)
+                                import_from_file: Any = getattr(created_instance, "import_workspace_tar_from_file", None)
                                 if callable(import_from_file):
                                     await import_from_file(rebuilt_workspace_file)
                                 else:
                                     archive_bytes = await asyncio.to_thread(rebuilt_workspace_file.read_bytes)
-                                    await instance.import_workspace_tar(archive_bytes)
+                                    await created_instance.import_workspace_tar(archive_bytes)
                             except Exception as exc:
                                 logger.warning("重建沙箱恢复工作区失败 scope={} err={}", scope.scope_key, type(exc).__name__)
                             finally:
@@ -696,18 +947,18 @@ class SandboxSessionManager:
                                 rebuilt_workspace_file = None
                         elif rebuilt_workspace_archive:
                             try:
-                                await instance.import_workspace_tar(rebuilt_workspace_archive)
+                                await created_instance.import_workspace_tar(rebuilt_workspace_archive)
                             except Exception as exc:
                                 logger.warning("重建沙箱恢复工作区失败 scope={} err={}", scope.scope_key, type(exc).__name__)
                         elif snapshot_key:
-                            ws_host_dir = getattr(instance, "workspace_dir", None)
+                            ws_host_dir = getattr(created_instance, "workspace_dir", None)
                             need_restore = (not persistent_ws_volumes) or (
                                 not await asyncio.to_thread(_has_workspace_files, ws_host_dir if isinstance(ws_host_dir, Path) else None)
                             )
                             if need_restore:
                                 try:
                                     await _restore_workspace_snapshot_blob(
-                                        instance,
+                                        created_instance,
                                         snapshot_key=snapshot_key,
                                         snapshot_sha=snapshot_sha,
                                         max_bytes=max(MAX_WORKSPACE_BYTES, active_settings.code_sandbox.workspace_max_bytes),
@@ -717,16 +968,25 @@ class SandboxSessionManager:
                                 except Exception as exc:
                                     logger.warning("恢复工作区快照失败 scope={} err={}", scope.scope_key, type(exc).__name__)
 
+                        # 阶段 3：CAS 激活 PROVISIONING -> ACTIVE
                         now = shanghai_now(naive=True)
                         expires_at = now + timedelta(seconds=ttl_seconds)
-                        lease_id = await self._persist_active_lease(
+                        activated = await self._activate_provisioning_lease(
                             sessions,
-                            scope=scope,
-                            instance=instance,
+                            lease_id=reserved_lease_id,
+                            prov_token=prov_token,
+                            instance=created_instance,
                             synced_inputs=synced_inputs,
                             now=now,
                             expires_at=expires_at,
                         )
+                        if not activated:
+                            raise SandboxExecutionError(
+                                RunCallFailure.REMOTE_ERROR,
+                                "会话沙箱预创建租约 CAS 激活冲突，已销毁孤儿实例",
+                            )
+                        instance = created_instance
+                        lease_id = reserved_lease_id
                         if migrated_legacy_snapshot and snapshot_key:
                             async with sessions.begin() as db:
                                 lease_row = await db.get(SandboxLease, lease_id)
@@ -741,9 +1001,17 @@ class SandboxSessionManager:
                                     settings=active_settings.artifact,
                                 )
                     except BaseException:
-                        if created_new:
-                            with suppress(Exception):
-                                await instance.destroy()
+                        with suppress(Exception):
+                            await asyncio.shield(
+                                self._rollback_provisioning_lease(
+                                    sessions,
+                                    lease_id=reserved_lease_id,
+                                    prov_token=prov_token,
+                                    scope=scope,
+                                    instance=created_instance,
+                                    settings=active_settings,
+                                )
+                            )
                         raise
                 else:
                     now = shanghai_now(naive=True)
@@ -767,6 +1035,7 @@ class SandboxSessionManager:
                     last_renewed_at=now_mono,
                 )
                 self._run_handles[run.id] = handle
+                self._run_contexts[run.id] = (sessions, active_settings, scope, run)
                 if hydrate:
                     await self._hydrate_handle(
                         sessions,
@@ -783,61 +1052,241 @@ class SandboxSessionManager:
                 with suppress(OSError):
                     await asyncio.to_thread(rebuilt_workspace_file.unlink, True)
 
-    async def _enforce_active_container_admission(
+    async def _export_parent_workspace_for_fork(
         self,
         sessions: async_sessionmaker[AsyncSession],
-        active_settings: AppSettings,
         *,
-        exclude_scope_key: str,
-    ) -> None:
-        max_active = int(active_settings.code_sandbox.max_active_containers)
-        if max_active <= 0:
-            return
-        with system_cross_tenant_scope("sandbox_admission"):
-            async with sessions() as db:
-                active_rows = list(
-                    (
-                        await db.execute(
-                            select(SandboxLease.id, SandboxLease.scope_key)
-                            .where(
-                                SandboxLease.state == SandboxLeaseState.ACTIVE,
-                                SandboxLease.scope_key != exclude_scope_key,
-                            )
-                            .order_by(SandboxLease.last_active_at.asc(), SandboxLease.id.asc())
-                        )
-                    ).all()
+        parent_scope_key: str,
+        settings: AppSettings,
+    ) -> tuple[Path | None, bytes | None]:
+        """无共享卷模式下，尝试从父作用域活跃容器或休眠快照拉取工作区基线供 isolated 子代理克隆。"""
+        async with sessions() as db:
+            parent_lease = await db.scalar(select(SandboxLease).where(SandboxLease.scope_key == parent_scope_key))
+        if parent_lease is None:
+            return None, None
+        if parent_lease.state == SandboxLeaseState.ACTIVE and parent_lease.sandbox_id:
+            parent_inst = None
+            with suppress(Exception):
+                parent_inst = await self._backend.connect_session_sandbox(parent_lease.sandbox_id)
+            if parent_inst is not None:
+                try:
+                    return await _export_workspace_for_rebuild(parent_inst)
+                except Exception as exc:
+                    logger.warning("无卷模式克隆父活跃工作区失败 parent={} err={}", parent_scope_key, type(exc).__name__)
+                    return None, None
+                finally:
+                    await _close_client_if_supported(parent_inst)
+        if parent_lease.snapshot_storage_key:
+            with suppress(Exception):
+                archive = await read_blob(
+                    parent_lease.snapshot_storage_key,
+                    max_bytes=max(MAX_WORKSPACE_BYTES, settings.code_sandbox.workspace_max_bytes),
+                    namespace=SANDBOX_BLOB_NAMESPACE,
+                    settings=settings.artifact,
                 )
-            excess = len(active_rows) - max_active + 1
-            if excess <= 0:
-                return
+                if not parent_lease.snapshot_sha256 or hashlib.sha256(archive).hexdigest() == parent_lease.snapshot_sha256:
+                    return None, archive
+        return None, None
+
+    async def _reserve_provisioning_lease(
+        self,
+        sessions: async_sessionmaker[AsyncSession],
+        *,
+        scope: SandboxScope,
+        settings: AppSettings,
+    ) -> tuple[int, str]:
+        """Write-Ahead 硬并发准入闸门：在全局准入锁内统计在建+活跃+休眠中容器数并原子写入 PROVISIONING 账本。"""
+        max_active = int(settings.code_sandbox.max_active_containers)
+        admission_wait_seconds = max(0.0, float(getattr(settings.code_sandbox, "admission_wait_seconds", 30.0)))
+        prov_token = uuid4().hex
+        deadline = time.monotonic() + admission_wait_seconds
+        in_flight_states = (
+            SandboxLeaseState.PROVISIONING,
+            SandboxLeaseState.ACTIVE,
+            SandboxLeaseState.HIBERNATING,
+        )
+
+        while True:
+            evict_candidates: list[tuple[int, str]] = []
+            excess = 0
+            async with self._admission_lock:
+                with system_cross_tenant_scope("sandbox_admission"):
+                    for _ in range(2):
+                        try:
+                            async with sessions.begin() as db:
+                                bind = db.bind
+                                if bind is not None and bind.dialect.name == "postgresql":
+                                    await db.execute(text("SELECT pg_advisory_xact_lock(hashtext('sandbox_global_admission'))"))
+                                in_flight_count = int(
+                                    (
+                                        await db.scalar(
+                                            select(func.count(SandboxLease.id)).where(
+                                                SandboxLease.state.in_(in_flight_states),
+                                                SandboxLease.scope_key != scope.scope_key,
+                                            )
+                                        )
+                                    )
+                                    or 0
+                                )
+                                if max_active <= 0 or in_flight_count < max_active:
+                                    now = shanghai_now(naive=True)
+                                    lease = await db.scalar(
+                                        select(SandboxLease)
+                                        .where(SandboxLease.scope_key == scope.scope_key)
+                                        .with_for_update()
+                                    )
+                                    if lease is None:
+                                        lease = SandboxLease(
+                                            scope_key=scope.scope_key,
+                                            owner_id=scope.owner_id,
+                                            session_id=scope.session_id,
+                                            provider=self._backend.backend_name,
+                                            sandbox_id=None,
+                                            state=SandboxLeaseState.PROVISIONING,
+                                            provisioning_token=prov_token,
+                                            provisioning_started_at=now,
+                                            last_active_at=now,
+                                            idle_expires_at=None,
+                                        )
+                                        db.add(lease)
+                                        await db.flush()
+                                    else:
+                                        lease.provider = self._backend.backend_name
+                                        lease.sandbox_id = None
+                                        lease.state = SandboxLeaseState.PROVISIONING
+                                        lease.provisioning_token = prov_token
+                                        lease.provisioning_started_at = now
+                                        lease.last_active_at = now
+                                        lease.idle_expires_at = None
+                                    return int(lease.id), prov_token
+
+                                excess = in_flight_count - max_active + 1
+                                evict_candidates = [
+                                    (int(row[0]), str(row[1]))
+                                    for row in (
+                                        await db.execute(
+                                            select(SandboxLease.id, SandboxLease.scope_key)
+                                            .where(
+                                                SandboxLease.state == SandboxLeaseState.ACTIVE,
+                                                SandboxLease.scope_key != scope.scope_key,
+                                            )
+                                            .order_by(SandboxLease.last_active_at.asc(), SandboxLease.id.asc())
+                                        )
+                                    ).all()
+                                ]
+                                break
+                        except IntegrityError:
+                            continue
+
+            # 锁外按 LRU 驱逐非忙碌空闲沙箱
             local_busy_scopes = {h.scope.scope_key for h in self._run_handles.values()}
             evicted = 0
-            for lease_id, row_scope_key in active_rows:
-                if evicted >= excess:
-                    break
-                if row_scope_key in local_busy_scopes:
-                    continue
-                outcome = await _hibernate_single_lease(
-                    sessions,
-                    lease_id=int(lease_id),
-                    backend=self._backend,
-                    settings=active_settings,
-                    require_expired_before=None,
-                )
-                if outcome in {"hibernated", "destroyed"}:
-                    evicted += 1
-                    logger.info(
-                        "活跃沙箱达上限，LRU 回收空闲实例 scope={} outcome={} max_active={}",
-                        row_scope_key,
-                        outcome,
-                        max_active,
+            with system_cross_tenant_scope("sandbox_admission"):
+                for cand_lease_id, cand_scope_key in evict_candidates:
+                    if evicted >= excess:
+                        break
+                    if cand_scope_key in local_busy_scopes:
+                        continue
+                    outcome = await _hibernate_single_lease(
+                        sessions,
+                        lease_id=cand_lease_id,
+                        backend=self._backend,
+                        settings=settings,
+                        require_expired_before=None,
                     )
-            if evicted < excess:
-                logger.warning(
-                    "活跃沙箱达上限但空闲实例不足，允许本次突发创建 remaining_excess={} max_active={}",
-                    excess - evicted,
-                    max_active,
+                    if outcome in {"hibernated", "destroyed"}:
+                        evicted += 1
+                        logger.info(
+                            "活跃沙箱达上限，LRU 回收空闲实例 scope={} outcome={} max_active={}",
+                            cand_scope_key,
+                            outcome,
+                            max_active,
+                        )
+            if evicted > 0:
+                continue
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise SandboxExecutionError(
+                    RunCallFailure.RATE_LIMITED,
+                    f"计算沙箱并发已达全局硬上限（{max_active}），请稍后重试",
                 )
+            await asyncio.sleep(min(0.5, remaining))
+
+    async def _activate_provisioning_lease(
+        self,
+        sessions: async_sessionmaker[AsyncSession],
+        *,
+        lease_id: int,
+        prov_token: str,
+        instance: SandboxInstance,
+        synced_inputs: dict[str, dict[str, str | int]],
+        now: datetime,
+        expires_at: datetime,
+    ) -> bool:
+        with system_cross_tenant_scope("sandbox_activate"):
+            async with sessions.begin() as db:
+                lease = await db.scalar(
+                    select(SandboxLease).where(SandboxLease.id == lease_id).with_for_update()
+                )
+                if (
+                    lease is None
+                    or lease.state != SandboxLeaseState.PROVISIONING
+                    or lease.provisioning_token != prov_token
+                ):
+                    return False
+                lease.provider = self._backend.backend_name
+                lease.sandbox_id = instance.sandbox_id
+                lease.state = SandboxLeaseState.ACTIVE
+                lease.provisioning_token = None
+                lease.provisioning_started_at = None
+                lease.synced_inputs = synced_inputs
+                lease.last_active_at = now
+                lease.idle_expires_at = expires_at
+                return True
+
+    async def _rollback_provisioning_lease(
+        self,
+        sessions: async_sessionmaker[AsyncSession],
+        *,
+        lease_id: int,
+        prov_token: str,
+        scope: SandboxScope,
+        instance: SandboxInstance | None,
+        settings: AppSettings,
+    ) -> None:
+        if instance is not None:
+            with suppress(Exception):
+                await instance.destroy()
+
+        persistent_ws_volumes = bool(getattr(self._backend, "supports_persistent_workspace_volumes", False))
+        resolver = getattr(self._backend, "resolve_workspace_host_dir", None)
+        ws_dir = resolver(scope.scope_key) if (persistent_ws_volumes and callable(resolver)) else None
+        has_local_ws = isinstance(ws_dir, Path) and await asyncio.to_thread(_has_workspace_files, ws_dir)
+
+        with system_cross_tenant_scope("sandbox_rollback"):
+            async with sessions.begin() as db:
+                lease = await db.scalar(
+                    select(SandboxLease).where(SandboxLease.id == lease_id).with_for_update()
+                )
+                if (
+                    lease is not None
+                    and lease.state == SandboxLeaseState.PROVISIONING
+                    and lease.provisioning_token == prov_token
+                ):
+                    keep_hibernated = scope.persistent and (bool(lease.snapshot_storage_key) or has_local_ws)
+                    lease.state = SandboxLeaseState.HIBERNATED if keep_hibernated else SandboxLeaseState.DESTROYED
+                    lease.sandbox_id = None
+                    lease.provisioning_token = None
+                    lease.provisioning_started_at = None
+                    lease.idle_expires_at = None
+
+        if instance is None:
+            cleanup_fn = getattr(self._backend, "cleanup_provisioning_leak", None)
+            if callable(cleanup_fn):
+                with suppress(Exception):
+                    await cleanup_fn(lease_id=lease_id, scope_key=scope.scope_key)
+        del settings
 
     async def _hydrate_handle(
         self,
@@ -1057,15 +1506,74 @@ class SandboxSessionManager:
         handle = self._run_handles.pop(run_id, None)
         self._run_skill_revision.pop(run_id, None)
         ephemeral = self._ephemeral_instances.pop(run_id, None)
+        run_ctx = self._run_contexts.pop(run_id, None)
+
+        if run_ctx is not None:
+            sessions_factory, active_settings, scope, run = run_ctx
+            if scope.parent_scope_key is not None and run.space_id is None:
+                with suppress(Exception):
+                    if get_tenant_scope().mode == TenantScopeMode.UNSET:
+                        with system_cross_tenant_scope("sandbox_close_sync"):
+                            async with sessions_factory() as db:
+                                latest = await db.get(AgentRun, run.id)
+                    else:
+                        async with sessions_factory() as db:
+                            latest = await db.get(AgentRun, run.id)
+                    if latest is not None and latest.state == RunState.COMPLETED:
+                        await self.sync_isolated_run_to_parent(
+                            latest,
+                            sessions=sessions_factory,
+                            settings=active_settings,
+                        )
+
         if ephemeral is not None:
-            with suppress(Exception):
-                await ephemeral.destroy()
-        elif handle is not None:
+            destroyed_via_lease = False
+            if handle is not None and run_ctx is not None:
+                sessions_factory, active_settings, _, _ = run_ctx
+                with suppress(Exception):
+                    with system_cross_tenant_scope("sandbox_close_ephemeral"):
+                        outcome = await _hibernate_single_lease(
+                            sessions_factory,
+                            lease_id=handle.lease_id,
+                            backend=self._backend,
+                            settings=active_settings,
+                            require_expired_before=None,
+                            exclude_run_id=run_id,
+                            instance_hint=ephemeral,
+                        )
+                        destroyed_via_lease = outcome in {"hibernated", "destroyed"}
+            if not destroyed_via_lease:
+                with suppress(Exception):
+                    await ephemeral.destroy()
+            return
+
+        if handle is not None:
+            if handle.scope.ephemeral_compute and run_ctx is not None:
+                has_local_sibling = any(
+                    other.scope.scope_key == handle.scope.scope_key for other in self._run_handles.values()
+                )
+                if not has_local_sibling:
+                    sessions_factory, active_settings, _, _ = run_ctx
+                    outcome = "skipped"
+                    with suppress(Exception):
+                        with system_cross_tenant_scope("sandbox_close_ephemeral_compute"):
+                            outcome = await _hibernate_single_lease(
+                                sessions_factory,
+                                lease_id=handle.lease_id,
+                                backend=self._backend,
+                                settings=active_settings,
+                                require_expired_before=None,
+                                exclude_run_id=run_id,
+                                instance_hint=handle.instance,
+                            )
+                    if outcome in {"hibernated", "destroyed"}:
+                        return
             await _close_client_if_supported(handle.instance)
 
     async def aclose(self) -> None:
         handles = list(self._run_handles.values())
         self._run_handles.clear()
+        self._run_contexts.clear()
         self._run_skill_revision.clear()
         ephemeral_ids = {inst.sandbox_id for inst in self._ephemeral_instances.values()}
         for inst in list(self._ephemeral_instances.values()):
@@ -1083,25 +1591,64 @@ class SandboxSessionManager:
             await self._backend.aclose()
 
 
-async def _is_lease_busy(db: AsyncSession, lease: SandboxLease) -> bool:
-    active_states = (RunState.RUNNING, RunState.QUEUED, RunState.INTERRUPTED, RunState.CANCEL_REQUESTED)
+async def _is_lease_busy(
+    db: AsyncSession,
+    lease: SandboxLease,
+    *,
+    exclude_run_id: str | None = None,
+) -> bool:
+    active_states = (RunState.RUNNING, RunState.CANCEL_REQUESTED)
+    extra_conds = (AgentRun.id != exclude_run_id,) if exclude_run_id else ()
     if ":sub:" in lease.scope_key:
         thread_id = lease.scope_key.rsplit(":sub:", 1)[1]
         if thread_id:
-            busy = await db.scalar(select(AgentRun.id).where(AgentRun.thread_id == thread_id, AgentRun.state.in_(active_states)).limit(1))
+            busy = await db.scalar(
+                select(AgentRun.id)
+                .where(
+                    AgentRun.thread_id == thread_id,
+                    AgentRun.state.in_(active_states),
+                    *extra_conds,
+                )
+                .limit(1)
+            )
             return busy is not None
     if lease.session_id:
-        busy = await db.scalar(select(AgentRun.id).where(AgentRun.session_id == lease.session_id, AgentRun.state.in_(active_states)).limit(1))
+        busy = await db.scalar(
+            select(AgentRun.id)
+            .where(
+                AgentRun.session_id == lease.session_id,
+                AgentRun.workspace_mode != AgentWorkspaceMode.ISOLATED.value,
+                AgentRun.state.in_(active_states),
+                *extra_conds,
+            )
+            .limit(1)
+        )
         return busy is not None
     if ":thread:" in lease.scope_key:
         thread_id = lease.scope_key.rsplit(":thread:", 1)[1]
         if thread_id:
-            busy = await db.scalar(select(AgentRun.id).where(AgentRun.thread_id == thread_id, AgentRun.state.in_(active_states)).limit(1))
+            busy = await db.scalar(
+                select(AgentRun.id)
+                .where(
+                    AgentRun.thread_id == thread_id,
+                    AgentRun.state.in_(active_states),
+                    *extra_conds,
+                )
+                .limit(1)
+            )
             return busy is not None
     if ":run:" in lease.scope_key:
         run_id = lease.scope_key.split(":run:", 1)[1]
         if run_id:
-            busy = await db.scalar(select(AgentRun.id).where(AgentRun.id == run_id, AgentRun.state.in_(active_states)).limit(1))
+            busy = await db.scalar(
+                select(AgentRun.id)
+                .where(
+                    AgentRun.id == run_id,
+                    AgentRun.state.in_(active_states),
+                    *extra_conds,
+                )
+                .limit(1)
+            )
             return busy is not None
     return False
 
@@ -1113,6 +1660,8 @@ async def _hibernate_single_lease(
     backend: SandboxBackend,
     settings: AppSettings,
     require_expired_before: datetime | None = None,
+    exclude_run_id: str | None = None,
+    instance_hint: SandboxInstance | None = None,
 ) -> Literal["hibernated", "destroyed", "skipped_busy", "export_failed", "skipped"]:
     # 原子 CAS 抢占 ACTIVE -> HIBERNATING，防止新请求在导出 tar 期间并发写入或续期丢失数据
     claimed_scope: str | None = None
@@ -1125,7 +1674,7 @@ async def _hibernate_single_lease(
             return "skipped"
         if require_expired_before is not None and (row.idle_expires_at is None or row.idle_expires_at > require_expired_before):
             return "skipped"
-        if await _is_lease_busy(db, row):
+        if await _is_lease_busy(db, row, exclude_run_id=exclude_run_id):
             return "skipped_busy"
         row.state = SandboxLeaseState.HIBERNATING
         claimed_scope = row.scope_key
@@ -1139,16 +1688,19 @@ async def _hibernate_single_lease(
     export_failed = False
     persistent_ws_volumes = bool(getattr(backend, "supports_persistent_workspace_volumes", False))
     if claimed_sandbox_id:
-        inst = None
-        try:
-            inst = await backend.connect_session_sandbox(claimed_sandbox_id)
-        except Exception as exc:
-            export_failed = True
-            logger.warning(
-                "休眠连接会话沙箱失败，保留租约并延期重试 scope={} err={}",
-                claimed_scope,
-                type(exc).__name__,
-            )
+        inst: SandboxInstance | None = None
+        if instance_hint is not None and instance_hint.sandbox_id == claimed_sandbox_id:
+            inst = instance_hint
+        else:
+            try:
+                inst = await backend.connect_session_sandbox(claimed_sandbox_id)
+            except Exception as exc:
+                export_failed = True
+                logger.warning(
+                    "休眠连接会话沙箱失败，保留租约并延期重试 scope={} err={}",
+                    claimed_scope,
+                    type(exc).__name__,
+                )
         if inst is not None:
             if claimed_persistent and not persistent_ws_volumes:
                 try:
@@ -1285,6 +1837,156 @@ async def hibernate_expired_sandboxes(
             )
             if outcome != "skipped":
                 counts[outcome] += 1
+    return counts
+
+
+async def reconcile_orphan_sandboxes(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    backend: SandboxBackend,
+    settings: AppSettings,
+) -> dict[str, int]:
+    """控制面对账 GC：回收超时 PROVISIONING 预写租约并精确查杀不在账本或 sandbox_id 失配的远端幽灵容器。"""
+    stale_seconds = max(30, int(getattr(settings.code_sandbox, "provisioning_stale_seconds", 120)))
+    now = shanghai_now(naive=True)
+    stale_before = now - timedelta(seconds=stale_seconds)
+    counts = {
+        "stale_provisioning_recovered": 0,
+        "orphans_killed": 0,
+        "skipped_pool": 0,
+        "skipped_provisioning": 0,
+    }
+    persistent_ws_volumes = bool(getattr(backend, "supports_persistent_workspace_volumes", False))
+    resolver = getattr(backend, "resolve_workspace_host_dir", None)
+
+    with system_cross_tenant_scope("sandbox_reconcile"):
+        # 1. 回收超时 PROVISIONING 预写租约
+        async with sessions() as db:
+            stale_prov_ids = list(
+                (
+                    await db.scalars(
+                        select(SandboxLease.id)
+                        .where(
+                            SandboxLease.state == SandboxLeaseState.PROVISIONING,
+                            or_(
+                                SandboxLease.provisioning_started_at.is_(None),
+                                SandboxLease.provisioning_started_at <= stale_before,
+                            ),
+                        )
+                        .order_by(SandboxLease.id)
+                    )
+                ).all()
+            )
+        for stale_lease_id in stale_prov_ids:
+            async with sessions.begin() as db:
+                row = await db.scalar(
+                    select(SandboxLease).where(SandboxLease.id == stale_lease_id).with_for_update()
+                )
+                if row is None or row.state != SandboxLeaseState.PROVISIONING:
+                    continue
+                started = row.provisioning_started_at
+                if started is not None and started > stale_before:
+                    continue
+                is_persistent = _is_persistent_scope_key(row.scope_key, row.session_id)
+                ws_dir = resolver(row.scope_key) if (persistent_ws_volumes and callable(resolver)) else None
+                has_local_ws = isinstance(ws_dir, Path) and await asyncio.to_thread(_has_workspace_files, ws_dir)
+                keep_hibernated = is_persistent and (bool(row.snapshot_storage_key) or has_local_ws)
+                row.state = SandboxLeaseState.HIBERNATED if keep_hibernated else SandboxLeaseState.DESTROYED
+                row.sandbox_id = None
+                row.provisioning_token = None
+                row.provisioning_started_at = None
+                row.idle_expires_at = None
+                counts["stale_provisioning_recovered"] += 1
+
+        # 2. 拉取 OpenSandbox 控制面托管沙箱全集，与 DB 合法账本集合做差集精确强杀
+        list_fn = getattr(backend, "list_managed_sandboxes", None)
+        kill_fn = getattr(backend, "kill_remote_sandbox", None)
+        if not callable(list_fn) or not callable(kill_fn):
+            return counts
+
+        remote_sandboxes = await list_fn()
+        if not remote_sandboxes:
+            return counts
+
+        async with sessions() as db:
+            ledger_rows = (
+                await db.execute(
+                    select(
+                        SandboxLease.id,
+                        SandboxLease.state,
+                        SandboxLease.sandbox_id,
+                        SandboxLease.provisioning_started_at,
+                    ).where(
+                        SandboxLease.state.in_(
+                            (
+                                SandboxLeaseState.PROVISIONING,
+                                SandboxLeaseState.ACTIVE,
+                                SandboxLeaseState.HIBERNATING,
+                            )
+                        )
+                    )
+                )
+            ).all()
+
+        active_sandbox_ids: set[str] = set()
+        active_lease_sandbox_map: dict[str, str | None] = {}
+        valid_provisioning_lease_ids: set[str] = set()
+        for row_id, row_state, row_sid, row_prov_started in ledger_rows:
+            if row_state in (SandboxLeaseState.ACTIVE, SandboxLeaseState.HIBERNATING):
+                if row_sid:
+                    active_sandbox_ids.add(str(row_sid))
+                active_lease_sandbox_map[str(row_id)] = str(row_sid) if row_sid else None
+            elif row_state == SandboxLeaseState.PROVISIONING:
+                if row_prov_started is not None and row_prov_started > stale_before:
+                    valid_provisioning_lease_ids.add(str(row_id))
+
+        for item in remote_sandboxes:
+            sid = str(item.get("id") or "").strip()
+            state = str(item.get("state") or "").upper()
+            if not sid or state in {"TERMINATED", "KILLED", "STOPPED"}:
+                continue
+            meta = item.get("metadata") or {}
+            if not isinstance(meta, dict):
+                meta = {}
+            pool_tag = str(meta.get("y_point_pool") or "").strip()
+            lease_id_tag = str(meta.get("y_point_lease_id") or "").strip()
+
+            # 豁免活跃预热池空闲容器
+            if pool_tag and not lease_id_tag:
+                counts["skipped_pool"] += 1
+                continue
+
+            # 豁免创建时间 < provisioning_stale_seconds 且对应 lease_id 正处于 PROVISIONING 的在建容器
+            if (
+                lease_id_tag
+                and lease_id_tag in valid_provisioning_lease_ids
+                and (
+                    item.get("created_at") is None
+                    or _is_remote_created_recent(item.get("created_at"), now_naive=now, stale_seconds=stale_seconds)
+                )
+            ):
+                counts["skipped_provisioning"] += 1
+                continue
+
+            # 合法在用容器：在账本 ACTIVE/HIBERNATING 集合内，且若标注 lease_id 则必须与账本 sandbox_id 一致
+            if sid in active_sandbox_ids:
+                if lease_id_tag and lease_id_tag in active_lease_sandbox_map and active_lease_sandbox_map[lease_id_tag] != sid:
+                    pass
+                else:
+                    continue
+
+            try:
+                await kill_fn(sid)
+                counts["orphans_killed"] += 1
+                logger.info(
+                    "控制面对账 GC 已查杀账本外幽灵沙箱 sid={} lease_tag={} scope_tag={}",
+                    sid,
+                    lease_id_tag,
+                    meta.get("y_point_scope", ""),
+                )
+            except Exception as exc:
+                logger.warning("控制面对账 GC 查杀幽灵沙箱失败 sid={} err={}", sid, type(exc).__name__)
+
     return counts
 
 
@@ -1491,6 +2193,7 @@ async def prune_local_tool_directories(
                     ).where(
                         SandboxLease.state.in_(
                             (
+                                SandboxLeaseState.PROVISIONING,
                                 SandboxLeaseState.ACTIVE,
                                 SandboxLeaseState.HIBERNATING,
                                 SandboxLeaseState.HIBERNATED,
@@ -1532,6 +2235,7 @@ __all__ = [
     "get_shared_sandbox_backend",
     "hibernate_expired_sandboxes",
     "prune_local_tool_directories",
+    "reconcile_orphan_sandboxes",
     "register_referenced_skill_hash_loader",
     "register_sandbox_plugins",
     "register_sandbox_skill_mount_loader",
