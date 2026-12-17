@@ -32,6 +32,12 @@ export function useAttachmentState() {
   const isUploading = uploadState === 'uploading';
   const isError = uploadState === 'error';
 
+  const uploadProgress = useAuiState((s) =>
+    s.attachment.status.type === 'running' && s.attachment.status.reason === 'uploading'
+      ? s.attachment.status.progress
+      : undefined,
+  );
+
   const errorMessage = useAuiState((s) =>
     s.attachment.status.type === 'incomplete' && s.attachment.status.reason === 'error'
       ? (s.attachment.status.message ?? '上传失败')
@@ -45,6 +51,7 @@ export function useAttachmentState() {
     size,
     typeLabel,
     isUploading,
+    uploadProgress,
     isError,
     errorMessage,
   };

@@ -57,6 +57,29 @@ export type InterruptResolveInput =
 export type RunExternalEventInput = components['schemas']['RunExternalEventIn'];
 export type RunExternalEventResult = components['schemas']['RunExternalEventOut'];
 export type Artifact = components['schemas']['ArtifactOut'];
+export type ArtifactUploadInitInput = components['schemas']['ArtifactUploadInitIn'];
+export type ArtifactUploadInitResult = components['schemas']['ArtifactUploadInitOut'];
+
+export interface ArtifactUploadProgress {
+  loaded: number;
+  total: number;
+  /** 上传进度百分比（0–100）。 */
+  percent: number;
+}
+
+export interface ArtifactUploadOptions {
+  signal?: AbortSignal;
+  onProgress?: (progress: ArtifactUploadProgress) => void;
+}
+
+export interface BatchArtifactUploadOptions {
+  /** 最大并发上传数，默认 4。 */
+  concurrency?: number;
+  signal?: AbortSignal;
+  onFileProgress?: (index: number, file: File, progress: ArtifactUploadProgress) => void;
+  onProgress?: (progress: ArtifactUploadProgress) => void;
+  onFileError?: (index: number, file: File, error: Error) => void;
+}
 
 export const terminalStates: ReadonlySet<RunState> = new Set([
   'completed',
@@ -337,12 +360,232 @@ export const platformApi = {
   runtimeLimits: () => request<RuntimeLimits>('/platform/runtime-limits'),
 };
 
+const DEFAULT_UPLOAD_CONCURRENCY = 4;
+
+function createAbortError(): DOMException {
+  return new DOMException('上传已取消', 'AbortError');
+}
+
+export function isAbortError(error: unknown): boolean {
+  return (error instanceof DOMException || error instanceof Error) && error.name === 'AbortError';
+}
+
+function putPresignedBlob(
+  url: string,
+  method: string,
+  headers: Record<string, string>,
+  file: File,
+  { signal, onProgress }: ArtifactUploadOptions = {},
+): Promise<void> {
+  if (signal?.aborted) return Promise.reject(createAbortError());
+
+  return new Promise<void>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    let settled = false;
+
+    const cleanup = () => {
+      signal?.removeEventListener('abort', onAbort);
+    };
+
+    const fail = (error: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(error);
+    };
+
+    const onAbort = () => {
+      xhr.abort();
+      fail(createAbortError());
+    };
+
+    xhr.open(method || 'PUT', url, true);
+    xhr.withCredentials = false;
+
+    // 严格原样透传预签名返回的 headers，禁止追加 Authorization 等签名外请求头。
+    for (const [key, value] of Object.entries(headers)) {
+      xhr.setRequestHeader(key, value);
+    }
+
+    xhr.upload.onprogress = (event) => {
+      const total = event.lengthComputable && event.total > 0 ? event.total : file.size;
+      if (total <= 0) return;
+      const loaded = Math.min(event.loaded, total);
+      const percent = Math.min(99, Math.max(0, Math.round((loaded / total) * 100)));
+      onProgress?.({ loaded, total, percent });
+    };
+
+    xhr.onload = () => {
+      if (settled) return;
+      if (xhr.status >= 200 && xhr.status < 300) {
+        settled = true;
+        cleanup();
+        onProgress?.({ loaded: file.size, total: file.size, percent: 99 });
+        resolve();
+        return;
+      }
+      const message =
+        xhr.status === 413
+          ? '文件大小超过上传上限'
+          : xhr.status === 403
+            ? '上传签名已过期或校验失败，请重试'
+            : `对象存储上传失败（HTTP ${xhr.status}）`;
+      fail(new ApiError(message, xhr.status));
+    };
+
+    xhr.onerror = () => {
+      fail(new ApiError('文件直传对象存储失败，请检查网络连接', 0));
+    };
+
+    xhr.onabort = () => {
+      fail(createAbortError());
+    };
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    xhr.send(file);
+  });
+}
+
+/** 单文件 S3 预签名两阶段直传：init -> PUT 对象存储 -> complete 校验入库。 */
+export async function uploadArtifactDirect(
+  file: File,
+  { signal, onProgress }: ArtifactUploadOptions = {},
+): Promise<Artifact> {
+  if (signal?.aborted) throw createAbortError();
+  if (file.size <= 0) {
+    throw new ApiError('空文件无法上传', 422);
+  }
+
+  const initBody: ArtifactUploadInitInput = {
+    filename: file.name,
+    byte_size: file.size,
+    content_type: file.type || null,
+  };
+  const session = await artifactApi.initUpload(initBody, signal);
+
+  if (signal?.aborted) throw createAbortError();
+  await putPresignedBlob(session.upload_url, session.method, session.headers, file, {
+    signal,
+    onProgress,
+  });
+
+  if (signal?.aborted) throw createAbortError();
+  const artifact = await artifactApi.completeUpload(session.artifact_id, signal);
+  onProgress?.({ loaded: file.size, total: file.size, percent: 100 });
+  return artifact;
+}
+
+/** 多文件并发 S3 预签名直传：按输入顺序返回已就绪的 Artifact 列表，支持并发上限、进度回调与取消。 */
+export async function uploadArtifactsDirect(
+  files: File[],
+  options: BatchArtifactUploadOptions = {},
+): Promise<Artifact[]> {
+  if (files.length === 0) return [];
+  const { signal, onFileProgress, onProgress, onFileError } = options;
+  if (signal?.aborted) throw createAbortError();
+
+  const concurrency = Math.max(
+    1,
+    Math.min(Math.floor(options.concurrency ?? DEFAULT_UPLOAD_CONCURRENCY), files.length),
+  );
+  const controller = new AbortController();
+  const forwardAbort = () => controller.abort();
+  signal?.addEventListener('abort', forwardAbort, { once: true });
+
+  const results = new Array<Artifact>(files.length);
+  const totalBytes = files.reduce((sum, file) => sum + Math.max(0, file.size), 0);
+  const loadedByIndex = new Array<number>(files.length).fill(0);
+  let completedCount = 0;
+  let nextIndex = 0;
+  let firstError: Error | null = null;
+
+  const emitAggregateProgress = (allComplete = false) => {
+    if (!onProgress || totalBytes <= 0) return;
+    const loaded = allComplete
+      ? totalBytes
+      : Math.min(
+          totalBytes,
+          loadedByIndex.reduce((sum, value) => sum + value, 0),
+        );
+    const rawPercent = Math.round((loaded / totalBytes) * 100);
+    const percent = allComplete ? 100 : Math.min(99, Math.max(0, rawPercent));
+    onProgress({ loaded, total: totalBytes, percent });
+  };
+
+  const worker = async () => {
+    while (!controller.signal.aborted) {
+      const index = nextIndex;
+      nextIndex += 1;
+      if (index >= files.length) return;
+      const file = files[index];
+      try {
+        const artifact = await uploadArtifactDirect(file, {
+          signal: controller.signal,
+          onProgress: (progress) => {
+            loadedByIndex[index] = Math.min(progress.loaded, file.size);
+            onFileProgress?.(index, file, progress);
+            emitAggregateProgress(false);
+          },
+        });
+        results[index] = artifact;
+        loadedByIndex[index] = file.size;
+        completedCount += 1;
+        emitAggregateProgress(completedCount === files.length);
+      } catch (error) {
+        if (signal?.aborted) return;
+        const raw = error instanceof Error ? error : new Error('上传失败');
+        if (isAbortError(raw) && firstError !== null) return;
+        const wrapped =
+          files.length === 1
+            ? raw
+            : raw instanceof ApiError
+              ? new ApiError(
+                  `「${file.name}」${raw.message}`,
+                  raw.status,
+                  raw.code,
+                  raw.data,
+                  raw.requestId,
+                  raw.errors,
+                )
+              : new Error(`「${file.name}」${raw.message || '上传失败'}`);
+        onFileError?.(index, file, raw);
+        if (firstError === null) {
+          firstError = wrapped;
+          controller.abort();
+        }
+        return;
+      }
+    }
+  };
+
+  try {
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  } finally {
+    signal?.removeEventListener('abort', forwardAbort);
+  }
+
+  if (signal?.aborted) throw createAbortError();
+  if (firstError !== null) throw firstError;
+  return results;
+}
+
 export const artifactApi = {
-  upload: (files: File[]) => {
-    const body = new FormData();
-    files.forEach((file) => body.append('files', file));
-    return request<Artifact[]>('/artifacts', { method: 'POST', body });
-  },
+  initUpload: (body: ArtifactUploadInitInput, signal?: AbortSignal) =>
+    request<ArtifactUploadInitResult>('/artifacts/uploads/init', {
+      method: 'POST',
+      json: body,
+      signal,
+    }),
+  completeUpload: (artifactId: string, signal?: AbortSignal) =>
+    request<Artifact>(`/artifacts/uploads/${encodeURIComponent(artifactId)}/complete`, {
+      method: 'POST',
+      signal,
+    }),
+  uploadFile: uploadArtifactDirect,
+  upload: uploadArtifactsDirect,
   download: async (id: string) => {
     const response = await authorizedFetch(
       `/artifacts/${encodeURIComponent(id)}/content?disposition=attachment`,

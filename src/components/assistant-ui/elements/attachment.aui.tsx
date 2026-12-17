@@ -63,13 +63,30 @@ const AttachmentThumb: FC<{ src: string | undefined }> = ({ src }) => (
 
 /** 输入区横向文件卡片。 */
 const ComposerAttachmentCard: FC = () => {
-  const { src, isImage, name, size, typeLabel, isUploading, isError, errorMessage } =
-    useAttachmentState();
+  const {
+    src,
+    isImage,
+    name,
+    size,
+    typeLabel,
+    isUploading,
+    uploadProgress,
+    isError,
+    errorMessage,
+  } = useAttachmentState();
+
+  const normalizedProgress =
+    uploadProgress !== undefined
+      ? Math.min(100, Math.max(0, Math.round(uploadProgress)))
+      : undefined;
+  const hasDeterminateProgress = normalizedProgress !== undefined && normalizedProgress > 0;
 
   const meta = isError
     ? (errorMessage ?? '上传失败')
     : isUploading
-      ? '上传中…'
+      ? hasDeterminateProgress
+        ? `上传中 ${normalizedProgress}%`
+        : '上传中…'
       : size !== undefined
         ? formatBytes(size)
         : typeLabel;
@@ -143,10 +160,16 @@ const ComposerAttachmentCard: FC = () => {
       </span>
 
       {isUploading && (
-        <span
-          aria-hidden
-          className="absolute inset-x-0 bottom-0 h-0.5 animate-pulse bg-primary/70 motion-reduce:animate-none"
-        />
+        <span aria-hidden className="absolute inset-x-0 bottom-0 h-0.5 bg-primary/15">
+          <span
+            className={cn(
+              'block h-full bg-primary transition-[width] duration-150 motion-reduce:transition-none',
+              !hasDeterminateProgress &&
+                'w-full animate-pulse bg-primary/70 motion-reduce:animate-none',
+            )}
+            style={hasDeterminateProgress ? { width: `${normalizedProgress}%` } : undefined}
+          />
+        </span>
       )}
     </AttachmentPrimitive.Root>
   );

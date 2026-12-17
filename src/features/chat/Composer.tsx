@@ -104,7 +104,7 @@ export function ComposerStartControls({
 }) {
   const aui = useAui();
   const attachmentCount = useAuiState((s) => s.composer.attachments.length);
-  const { uploadMaxBytes, maxFiles } = useUploadLimits();
+  const { uploadMaxBytes, imageUploadMaxBytes, maxFiles } = useUploadLimits();
   const pickerRef = useRef<HTMLInputElement>(null);
   const controlsRef = useRef<HTMLDivElement>(null);
   const isTabletUp = useMinWidth(breakpoints.tablet);
@@ -153,6 +153,7 @@ export function ComposerStartControls({
     if (!list.length) return;
     const accepted = filterUploadFiles(list, {
       maxBytes: uploadMaxBytes,
+      imageMaxBytes: imageUploadMaxBytes,
       maxFiles,
       existingCount: attachmentCount,
     });

@@ -633,8 +633,9 @@ function ProjectFilesPane({
   loading: boolean;
 }) {
   const inputRef = useRef<HTMLInputElement>(null);
-  const { uploadMaxBytes, maxFiles } = useUploadLimits();
+  const { uploadMaxBytes, imageUploadMaxBytes, maxFiles } = useUploadLimits();
   const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [expandedFileIds, setExpandedFileIds] = useState<ReadonlySet<string>>(() => new Set());
   const cache = useProjectCache();
   const { run, pending } = useAction(() => cache.refreshProjectFiles(project.id));
@@ -652,17 +653,25 @@ function ProjectFilesPane({
     const selected = Array.from(event.target.files ?? []);
     event.target.value = '';
     if (!selected.length) return;
-    const batch = filterUploadFiles(selected, { maxBytes: uploadMaxBytes, maxFiles });
+    const batch = filterUploadFiles(selected, {
+      maxBytes: uploadMaxBytes,
+      imageMaxBytes: imageUploadMaxBytes,
+      maxFiles,
+    });
     if (!batch.length) return;
     setUploading(true);
+    setUploadProgress(0);
     try {
-      await projectApi.uploadFiles(project.id, batch);
+      await projectApi.uploadFiles(project.id, batch, undefined, {
+        onProgress: ({ percent }) => setUploadProgress(percent),
+      });
       await cache.refreshProjectFiles(project.id);
       toast.success(`已上传 ${batch.length} 个共享文件`);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : '上传失败');
     } finally {
       setUploading(false);
+      setUploadProgress(null);
     }
   };
 
@@ -707,7 +716,9 @@ function ProjectFilesPane({
           onClick={() => inputRef.current?.click()}
         >
           <Upload className="size-3.5" aria-hidden="true" />
-          上传参考文件
+          {uploading && uploadProgress !== null && uploadProgress > 0
+            ? `上传中 ${uploadProgress}%`
+            : '上传参考文件'}
         </Button>
       </div>
 

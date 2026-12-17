@@ -5,6 +5,8 @@ import { defineConfig } from 'vite';
 
 // SSE 票据 cookie 是 SameSite=Strict，必须同源，因此开发时经由代理访问 y-point。
 const apiTarget = process.env.API_PROXY_TARGET ?? 'http://127.0.0.1:18080';
+// S3 预签名直传在未配置公共对象存储域名时会按当前请求同源签发 /<bucket>/<key>，保持 changeOrigin: false 与原始路径以维持 SigV4 签名一致。
+const s3Target = process.env.S3_PROXY_TARGET ?? 'http://127.0.0.1:19000';
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
@@ -20,6 +22,9 @@ export default defineConfig({
       usePolling: process.cwd().startsWith('/mnt/'),
       ignored: ['**/dist/**', '**/public/file-viewer/**', '**/public/office-fonts/**'],
     },
-    proxy: { '/api': { target: apiTarget, changeOrigin: false } },
+    proxy: {
+      '/api': { target: apiTarget, changeOrigin: false },
+      '/y-point': { target: s3Target, changeOrigin: false },
+    },
   },
 });

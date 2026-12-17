@@ -270,7 +270,7 @@ export function SpaceTaskTab({
     [artifactsQuery.data],
   );
 
-  const { uploadMaxBytes, maxFiles } = useUploadLimits();
+  const { uploadMaxBytes, imageUploadMaxBytes, maxFiles } = useUploadLimits();
 
   if (runQuery.isPending && !run && !runSummary) {
     return (
@@ -431,7 +431,11 @@ export function SpaceTaskTab({
     const selected = Array.from(event.target.files ?? []);
     event.target.value = '';
     if (selected.length === 0 || uploading) return;
-    const batch = filterUploadFiles(selected, { maxBytes: uploadMaxBytes, maxFiles });
+    const batch = filterUploadFiles(selected, {
+      maxBytes: uploadMaxBytes,
+      imageMaxBytes: imageUploadMaxBytes,
+      maxFiles,
+    });
     if (batch.length === 0) return;
     setUploading(true);
     try {

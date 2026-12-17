@@ -178,6 +178,7 @@ interface Props {
   tasksRefreshing?: boolean;
   onRefreshTasks?: () => void;
   filesUploading?: boolean;
+  filesUploadProgress?: number | null;
   onUploadFiles?: () => void;
   resolveTaskTone?: (runId: string, fallback: SubagentTone) => SubagentTone;
   tasksPanel: ReactNode;
@@ -212,6 +213,7 @@ export function SpaceWorkspace({
   tasksRefreshing,
   onRefreshTasks,
   filesUploading,
+  filesUploadProgress,
   onUploadFiles,
   resolveTaskTone,
   tasksPanel,
@@ -454,7 +456,9 @@ export function SpaceWorkspace({
               className="h-7 gap-1.5 rounded-lg border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)]/70 px-2.5 text-xs font-medium text-[var(--nw-type-accent)] shadow-none hover:bg-[var(--nw-primary-subtle)] hover:text-[var(--nw-type-accent)]"
             >
               <Upload className="size-3.5" />
-              上传
+              {filesUploading && filesUploadProgress != null && filesUploadProgress > 0
+                ? `${filesUploadProgress}%`
+                : '上传'}
             </Button>
           )}
           {closeButton}

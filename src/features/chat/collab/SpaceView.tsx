@@ -592,6 +592,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
   const viewportRef = useRef<HTMLDivElement>(null);
   const fileUploadInputRef = useRef<HTMLInputElement>(null);
   const [uploadingSpaceFiles, setUploadingSpaceFiles] = useState(false);
+  const [spaceUploadProgress, setSpaceUploadProgress] = useState<number | null>(null);
   const lastMarkedSeqRef = useRef(0);
   const prevNotifiedSeqRef = useRef<number | null>(null);
   const [pageActive, setPageActive] = useState(
@@ -1463,12 +1464,16 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       if (selected.length === 0) return;
       const batch = filterUploadFiles(selected, {
         maxBytes: uploadLimits.uploadMaxBytes,
+        imageMaxBytes: uploadLimits.imageUploadMaxBytes,
         maxFiles: uploadLimits.maxFiles,
       });
       if (batch.length === 0) return;
       setUploadingSpaceFiles(true);
+      setSpaceUploadProgress(0);
       try {
-        await spaceApi.uploadFiles(spaceId, batch);
+        await spaceApi.uploadFiles(spaceId, batch, {
+          onProgress: ({ percent }) => setSpaceUploadProgress(percent),
+        });
         await cache.refreshFiles(spaceId);
         toast.success(
           batch.length === 1 ? `已上传「${batch[0].name}」` : `已上传 ${batch.length} 个文件`,
@@ -1477,9 +1482,16 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
         toast.error(error instanceof Error ? error.message : '上传群文件失败');
       } finally {
         setUploadingSpaceFiles(false);
+        setSpaceUploadProgress(null);
       }
     },
-    [cache, spaceId, uploadLimits.maxFiles, uploadLimits.uploadMaxBytes],
+    [
+      cache,
+      spaceId,
+      uploadLimits.imageUploadMaxBytes,
+      uploadLimits.maxFiles,
+      uploadLimits.uploadMaxBytes,
+    ],
   );
 
   const handleToggleAgentExpand = useCallback((key: string, nextOpen: boolean) => {
@@ -1754,6 +1766,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
         void cache.refreshBlackboard(spaceId);
       }}
       filesUploading={uploadingSpaceFiles}
+      filesUploadProgress={spaceUploadProgress}
       onUploadFiles={() => fileUploadInputRef.current?.click()}
       resolveTaskTone={(runId, fallback) => {
         const summary = runsById.get(runId);

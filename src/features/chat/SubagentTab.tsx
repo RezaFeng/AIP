@@ -219,7 +219,7 @@ function SubagentComposerTop() {
 function SubagentComposerStart() {
   const aui = useAui();
   const attachmentCount = useAuiState((s) => s.composer.attachments.length);
-  const { uploadMaxBytes, maxFiles } = useUploadLimits();
+  const { uploadMaxBytes, imageUploadMaxBytes, maxFiles } = useUploadLimits();
   const { canSteer, disabled } = useContext(SubagentSlotContext);
   const pickerRef = useRef<HTMLInputElement>(null);
 
@@ -229,6 +229,7 @@ function SubagentComposerStart() {
     if (!list.length) return;
     const accepted = filterUploadFiles(list, {
       maxBytes: uploadMaxBytes,
+      imageMaxBytes: imageUploadMaxBytes,
       maxFiles,
       existingCount: attachmentCount,
     });

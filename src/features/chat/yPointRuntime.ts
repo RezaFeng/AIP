@@ -11,6 +11,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import {
   artifactApi,
+  isAbortError,
   terminalStates,
   type Artifact,
   type FileRef,
@@ -23,8 +24,11 @@ import { useLiveRuns } from './liveRuns';
 import { answerOf, processSteps, type Reply, type Turn } from './reply';
 import type { ChatInput } from './submit';
 import {
+  DEFAULT_IMAGE_UPLOAD_MAX_BYTES,
   DEFAULT_MAX_FILES,
   DEFAULT_UPLOAD_MAX_BYTES,
+  isImageUploadFile,
+  uploadMaxBytesForFile,
   useUploadLimits,
   type UploadLimits,
 } from './uploadLimits';
@@ -65,17 +69,69 @@ function attachmentTypeOf(file: File): PendingAttachment['type'] {
   return 'file';
 }
 
+const MAX_CONCURRENT_ATTACHMENT_UPLOADS = 4;
+
+/** 轻量并发闸门：避免一次性添加最多 20 个附件时占满浏览器同源连接池。 */
+function createConcurrencyLimiter(limit: number) {
+  let active = 0;
+  const queue: Array<() => void> = [];
+
+  const release = () => {
+    active = Math.max(0, active - 1);
+    const next = queue.shift();
+    if (next) {
+      active += 1;
+      next();
+    }
+  };
+
+  return async function run<T>(task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (signal?.aborted) {
+      throw new DOMException('上传已取消', 'AbortError');
+    }
+    if (active < limit) {
+      active += 1;
+    } else {
+      await new Promise<void>((resolve, reject) => {
+        const onAbort = () => {
+          const idx = queue.indexOf(grant);
+          if (idx >= 0) queue.splice(idx, 1);
+          reject(new DOMException('上传已取消', 'AbortError'));
+        };
+        const grant = () => {
+          signal?.removeEventListener('abort', onAbort);
+          resolve();
+        };
+        queue.push(grant);
+        signal?.addEventListener('abort', onAbort, { once: true });
+      });
+    }
+    try {
+      return await task();
+    } finally {
+      release();
+    }
+  };
+}
+
 export function createYPointAttachmentAdapter(): YPointAttachmentAdapter {
   const uploaded = new Map<string, Artifact>();
   const activeIds = new Set<string>();
+  const controllers = new Map<string, AbortController>();
+  const runWithLimit = createConcurrencyLimiter(MAX_CONCURRENT_ATTACHMENT_UPLOADS);
   let limits: UploadLimits = {
     uploadMaxBytes: DEFAULT_UPLOAD_MAX_BYTES,
+    imageUploadMaxBytes: DEFAULT_IMAGE_UPLOAD_MAX_BYTES,
     maxFiles: DEFAULT_MAX_FILES,
   };
 
   return {
     accept: '*',
     reset() {
+      for (const controller of controllers.values()) {
+        controller.abort();
+      }
+      controllers.clear();
       activeIds.clear();
       uploaded.clear();
     },
@@ -83,9 +139,19 @@ export function createYPointAttachmentAdapter(): YPointAttachmentAdapter {
       limits = next;
     },
     async *add({ file }) {
-      const { uploadMaxBytes, maxFiles } = limits;
-      if (file.size > uploadMaxBytes) {
-        toast.warning(`「${file.name}」超过单文件大小上限（${formatBytes(uploadMaxBytes)}）`);
+      const { maxFiles } = limits;
+      if (file.size <= 0) {
+        toast.warning(`「${file.name}」为空文件，无法上传`);
+        return;
+      }
+      const isImage = isImageUploadFile(file);
+      const maxBytes = uploadMaxBytesForFile(file, limits);
+      if (file.size > maxBytes) {
+        toast.warning(
+          isImage
+            ? `「${file.name}」超过单张图片大小上限（${formatBytes(maxBytes)}）`
+            : `「${file.name}」超过单文件大小上限（${formatBytes(maxBytes)}）`,
+        );
         return;
       }
       if (activeIds.size >= maxFiles) {
@@ -93,7 +159,9 @@ export function createYPointAttachmentAdapter(): YPointAttachmentAdapter {
         return;
       }
       const id = randomUuid();
+      const controller = new AbortController();
       activeIds.add(id);
+      controllers.set(id, controller);
       const base = {
         id,
         type: attachmentTypeOf(file),
@@ -105,31 +173,96 @@ export function createYPointAttachmentAdapter(): YPointAttachmentAdapter {
         ...base,
         status: { type: 'running', reason: 'uploading', progress: 0 },
       };
+
+      let latestProgress = 0;
+      let hasProgressUpdate = false;
+      let done = false;
+      let artifact: Artifact | undefined;
+      let uploadError: unknown;
+      let notify: (() => void) | null = null;
+
+      const wake = () => {
+        const fn = notify;
+        notify = null;
+        fn?.();
+      };
+
+      const uploadPromise = runWithLimit(
+        () =>
+          artifactApi.uploadFile(file, {
+            signal: controller.signal,
+            onProgress: ({ percent }) => {
+              if (percent > latestProgress) {
+                latestProgress = percent;
+                hasProgressUpdate = true;
+                wake();
+              }
+            },
+          }),
+        controller.signal,
+      ).then(
+        (result) => {
+          artifact = result;
+          done = true;
+          wake();
+        },
+        (error) => {
+          uploadError = error;
+          done = true;
+          wake();
+        },
+      );
+
       try {
-        const [artifact] = await artifactApi.upload([file]);
+        while (!done) {
+          if (hasProgressUpdate) {
+            hasProgressUpdate = false;
+            yield {
+              ...base,
+              status: { type: 'running', reason: 'uploading', progress: latestProgress },
+            };
+            continue;
+          }
+          await new Promise<void>((resolve) => {
+            notify = resolve;
+          });
+        }
+        await uploadPromise;
+        if (uploadError !== undefined) throw uploadError;
+        if (!activeIds.has(id) || controller.signal.aborted) return;
+        if (!artifact) throw new Error('上传失败');
         uploaded.set(id, artifact);
         yield {
           ...base,
           status: { type: 'requires-action', reason: 'composer-send' },
         };
       } catch (error) {
+        if (isAbortError(error) || controller.signal.aborted || !activeIds.has(id)) {
+          return;
+        }
         const message = (error as Error).message || '上传失败';
         toast.error(`${file.name}：${message}`);
         yield {
           ...base,
           status: { type: 'incomplete', reason: 'error', message },
         };
+      } finally {
+        if (!done && !controller.signal.aborted) controller.abort();
+        controllers.delete(id);
       }
     },
     async remove(attachment: Attachment) {
+      controllers.get(attachment.id)?.abort();
+      controllers.delete(attachment.id);
       activeIds.delete(attachment.id);
       uploaded.delete(attachment.id);
     },
     async send(attachment: PendingAttachment): Promise<CompleteAttachment> {
       let artifact = uploaded.get(attachment.id);
       if (!artifact) {
-        [artifact] = await artifactApi.upload([attachment.file]);
+        artifact = await artifactApi.uploadFile(attachment.file);
       }
+      controllers.delete(attachment.id);
       activeIds.delete(attachment.id);
       uploaded.delete(attachment.id);
       return {

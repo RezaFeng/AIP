@@ -11,7 +11,11 @@ import type {
   AutomationUpdateInput,
   WebhookSecretRotateResult,
 } from './automations';
-import type { BlackboardSnapshot } from './chat';
+import {
+  uploadArtifactsDirect,
+  type BatchArtifactUploadOptions,
+  type BlackboardSnapshot,
+} from './chat';
 import { ApiError, authorizedFetch, idempotencyKey, ifMatch, request, type Page } from './client';
 import type { components } from './schema.generated';
 import { parseSseStream } from './sse';
@@ -46,6 +50,7 @@ export type SpaceMessageCreateResult = components['schemas']['SpaceMessageCreate
 export type SpaceMessagesPage = components['schemas']['SpaceMessagesPageOut'];
 export type SpaceRunSummary = components['schemas']['SpaceRunSummaryOut'];
 export type SpaceFile = components['schemas']['SpaceFileOut'];
+export type SpaceFilesAttachInput = components['schemas']['SpaceFilesAttachIn'];
 export type UserDirectoryItem = components['schemas']['UserDirectoryItemOut'];
 export type SpaceThinkingMode = components['schemas']['ModelThinkingMode'];
 
@@ -280,15 +285,28 @@ export const spaceApi = {
       [],
     ),
 
-  uploadFiles: (spaceId: string, files: File[]) =>
-    writeOrNotify(() => {
-      const form = new FormData();
-      files.forEach((file) => form.append('files', file));
-      return request<SpaceFile[]>(`${spacePath(spaceId)}/files/upload`, {
+  attachFiles: (spaceId: string, body: SpaceFilesAttachInput, signal?: AbortSignal) =>
+    writeOrNotify(() =>
+      request<SpaceFile[]>(`${spacePath(spaceId)}/files`, {
         method: 'POST',
-        body: form,
-      });
-    }),
+        json: body,
+        signal,
+      }),
+    ),
+
+  uploadFiles: async (
+    spaceId: string,
+    files: File[],
+    options?: BatchArtifactUploadOptions,
+  ): Promise<SpaceFile[]> => {
+    if (files.length === 0) return [];
+    const artifacts = await uploadArtifactsDirect(files, options);
+    return spaceApi.attachFiles(
+      spaceId,
+      { artifact_ids: artifacts.map((item) => item.id) },
+      options?.signal,
+    );
+  },
 
   deleteFile: (spaceId: string, fileId: string) =>
     writeOrNotify(() =>

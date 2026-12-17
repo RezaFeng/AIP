@@ -2066,23 +2066,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v2/projects/{project_id}/files/upload": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** 直传文件并绑定为项目工作区共享参考文件 */
-        post: operations["upload_project_files_route_api_v2_projects__project_id__files_upload_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/v2/projects/{project_id}/files/{file_id}/versions": {
         parameters: {
             query?: never;
@@ -2471,7 +2454,8 @@ export interface paths {
         /** 查看协作空间群文件总览（按文件名收敛最新版） */
         get: operations["list_space_files_route_api_v2_spaces__space_id__files_get"];
         put?: never;
-        post?: never;
+        /** 将已上传私有文件归档至协作空间群文件库 */
+        post: operations["attach_space_files_route_api_v2_spaces__space_id__files_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2489,23 +2473,6 @@ export interface paths {
         get: operations["list_space_file_versions_route_api_v2_spaces__space_id__files__file_id__versions_get"];
         put?: never;
         post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v2/spaces/{space_id}/files/upload": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** 直传文件至协作空间群文件库 */
-        post: operations["upload_space_files_route_api_v2_spaces__space_id__files_upload_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2972,6 +2939,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v2/artifacts/uploads/init": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 初始化 S3 预签名直传会话 */
+        post: operations["init_artifact_upload_route_api_v2_artifacts_uploads_init_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/artifacts/uploads/{artifact_id}/complete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 确认 S3 直传完成并校验入库 */
+        post: operations["complete_artifact_upload_route_api_v2_artifacts_uploads__artifact_id__complete_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v2/artifacts": {
         parameters: {
             query?: never;
@@ -2982,8 +2983,7 @@ export interface paths {
         /** 分页查询当前用户的私有文件 */
         get: operations["list_artifacts_route_api_v2_artifacts_get"];
         put?: never;
-        /** 批量上传私有文件 */
-        post: operations["upload_artifacts_route_api_v2_artifacts_post"];
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -4790,6 +4790,79 @@ export interface components {
          */
         ArtifactState: "pending" | "ready" | "deleted";
         /**
+         * ArtifactUploadInitIn
+         * @description 发起 S3 预签名直传会话的请求体。
+         */
+        ArtifactUploadInitIn: {
+            /**
+             * Filename
+             * @description 待上传文件的原始文件名
+             * @example 季度报告.pdf
+             */
+            filename: string;
+            /**
+             * Byte Size
+             * @description 待上传文件的声明字节数
+             * @example 1048576
+             */
+            byte_size: number;
+            /**
+             * Content Type
+             * @description 客户端声明的媒体类型（可选，服务端以扩展名与实际文件内容核验为准）
+             * @example application/pdf
+             * @example null
+             */
+            content_type?: string | null;
+        };
+        /**
+         * ArtifactUploadInitOut
+         * @description S3 预签名直传初始化响应体，包含直传地址与必传请求头。
+         */
+        ArtifactUploadInitOut: {
+            /**
+             * Artifact Id
+             * @description 预分配的文件 ID，直传完成后用于调用确认接口
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            artifact_id: string;
+            /**
+             * Upload Url
+             * @description S3 SigV4 预签名直传 PUT 地址
+             * @example https://s3.example.com/y-point/y-point/artifacts/0123456789abcdef0123456789abcdef?X-Amz-Signature=demo
+             */
+            upload_url: string;
+            /**
+             * Method
+             * @description 直传使用的 HTTP 方法
+             * @default PUT
+             * @example PUT
+             * @constant
+             */
+            method: "PUT";
+            /**
+             * Headers
+             * @description 直传 PUT 请求必须原样携带的请求头
+             * @example {
+             *       "Content-Type": "application/pdf"
+             *     }
+             */
+            headers: {
+                [key: string]: string;
+            };
+            /**
+             * Expires At
+             * @description 预签名上传会话过期时间（UTC）
+             * @example 2026-10-23T07:15:00Z
+             */
+            expires_at: string;
+            /**
+             * Max Bytes
+             * @description 当前文件类型允许的最大字节上限
+             * @example 104857600
+             */
+            max_bytes: number;
+        };
+        /**
          * ArtifactVisibility
          * @description 生成产物的可见交付范围。
          * @enum {string}
@@ -6510,35 +6583,6 @@ export interface components {
              * @description 最多 32 MiB 的新版 Skill ZIP（须与当前 Skill 同名）
              */
             file: string;
-        };
-        /** Body_upload_artifacts_route_api_v2_artifacts_post */
-        Body_upload_artifacts_route_api_v2_artifacts_post: {
-            /**
-             * Files
-             * @description 本批上传文件，最多 5 个
-             */
-            files: string[];
-        };
-        /** Body_upload_project_files_route_api_v2_projects__project_id__files_upload_post */
-        Body_upload_project_files_route_api_v2_projects__project_id__files_upload_post: {
-            /**
-             * Files
-             * @description 待上传文件，最多 5 个
-             */
-            files: string[];
-            /**
-             * Note
-             * @description 可选文件用途简注
-             */
-            note?: string | null;
-        };
-        /** Body_upload_space_files_route_api_v2_spaces__space_id__files_upload_post */
-        Body_upload_space_files_route_api_v2_spaces__space_id__files_upload_post: {
-            /**
-             * Files
-             * @description 待上传文件，最多 5 个
-             */
-            files: string[];
         };
         /** BrowserSessionOut */
         BrowserSessionOut: {
@@ -10168,7 +10212,7 @@ export interface components {
         ProjectFileBindIn: {
             /**
              * Artifact Ids
-             * @description 待挂载的正式产物或上传附件 ID 列表（单次 1 至 25 个）
+             * @description 待挂载的正式产物或上传附件 ID 列表（单次 1 至 20 个）
              * @example [
              *       "550e8400-e29b-41d4-a716-446655440000"
              *     ]
@@ -12249,9 +12293,15 @@ export interface components {
             /**
              * Upload Max Bytes
              * @description 对话上传单文件字节上限
-             * @example 20971520
+             * @example 104857600
              */
             upload_max_bytes: number;
+            /**
+             * Image Upload Max Bytes
+             * @description 对话上传单张图片文件字节上限
+             * @example 20971520
+             */
+            image_upload_max_bytes: number;
             /**
              * Context Max Bytes
              * @description 本轮附件正文及元数据合计 UTF-8 字节上限
@@ -12261,7 +12311,7 @@ export interface components {
             /**
              * Max Files
              * @description 本轮附件数量上限
-             * @example 5
+             * @example 20
              */
             max_files: number;
             /**
@@ -14123,6 +14173,20 @@ export interface components {
          * @enum {string}
          */
         SpaceFileSource: "user_upload" | "agent_generated" | "automation_generated";
+        /**
+         * SpaceFilesAttachIn
+         * @description 向协作空间群文件库批量归档已上传文件请求体。
+         */
+        SpaceFilesAttachIn: {
+            /**
+             * Artifact Ids
+             * @description 待归档至群文件库的已上传文件 ID 列表
+             * @example [
+             *       "550e8400-e29b-41d4-a716-446655440000"
+             *     ]
+             */
+            artifact_ids: string[];
+        };
         /** SpaceMemberAddIn */
         SpaceMemberAddIn: {
             /**
@@ -22328,48 +22392,6 @@ export interface operations {
             };
         };
     };
-    upload_project_files_route_api_v2_projects__project_id__files_upload_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                project_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "multipart/form-data": components["schemas"]["Body_upload_project_files_route_api_v2_projects__project_id__files_upload_post"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            201: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ProjectFileOut"][];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
     list_project_file_versions_route_api_v2_projects__project_id__files__file_id__versions_get: {
         parameters: {
             query?: never;
@@ -23479,20 +23501,23 @@ export interface operations {
             };
         };
     };
-    list_space_file_versions_route_api_v2_spaces__space_id__files__file_id__versions_get: {
+    attach_space_files_route_api_v2_spaces__space_id__files_post: {
         parameters: {
             query?: never;
             header?: never;
             path: {
                 space_id: string;
-                file_id: string;
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SpaceFilesAttachIn"];
+            };
+        };
         responses: {
             /** @description Successful Response */
-            200: {
+            201: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -23518,23 +23543,20 @@ export interface operations {
             };
         };
     };
-    upload_space_files_route_api_v2_spaces__space_id__files_upload_post: {
+    list_space_file_versions_route_api_v2_spaces__space_id__files__file_id__versions_get: {
         parameters: {
             query?: never;
             header?: never;
             path: {
                 space_id: string;
+                file_id: string;
             };
             cookie?: never;
         };
-        requestBody: {
-            content: {
-                "multipart/form-data": components["schemas"]["Body_upload_space_files_route_api_v2_spaces__space_id__files_upload_post"];
-            };
-        };
+        requestBody?: never;
         responses: {
             /** @description Successful Response */
-            201: {
+            200: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -24718,6 +24740,84 @@ export interface operations {
             };
         };
     };
+    init_artifact_upload_route_api_v2_artifacts_uploads_init_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ArtifactUploadInitIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ArtifactUploadInitOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    complete_artifact_upload_route_api_v2_artifacts_uploads__artifact_id__complete_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                artifact_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ArtifactOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_artifacts_route_api_v2_artifacts_get: {
         parameters: {
             query?: {
@@ -24743,46 +24843,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ArtifactPageOut"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    upload_artifacts_route_api_v2_artifacts_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "multipart/form-data": components["schemas"]["Body_upload_artifacts_route_api_v2_artifacts_post"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            201: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ArtifactOut"][];
                 };
             };
             /** @description Not found */

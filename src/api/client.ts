@@ -181,7 +181,8 @@ export async function authorizedFetch(
   let response: Response;
   try {
     response = await send(path, options, sentToken);
-  } catch {
+  } catch (error) {
+    if (options.signal?.aborted) throw error;
     throw new ApiError('无法连接服务端', 0);
   }
   if (

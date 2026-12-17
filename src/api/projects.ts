@@ -1,3 +1,4 @@
+import { uploadArtifactsDirect, type BatchArtifactUploadOptions } from './chat';
 import { ifMatch, request } from './client';
 import type { components } from './schema.generated';
 
@@ -69,17 +70,30 @@ export const projectApi = {
       { signal },
     ),
 
-  bindFiles: (projectId: string, body: ProjectFileBindInput) =>
-    request<ProjectFile[]>(`${projectPath(projectId)}/files`, { method: 'POST', json: body }),
-
-  uploadFiles: (projectId: string, files: File[], note?: string) => {
-    const body = new FormData();
-    files.forEach((file) => body.append('files', file));
-    if (note?.trim()) body.append('note', note.trim());
-    return request<ProjectFile[]>(`${projectPath(projectId)}/files/upload`, {
+  bindFiles: (projectId: string, body: ProjectFileBindInput, signal?: AbortSignal) =>
+    request<ProjectFile[]>(`${projectPath(projectId)}/files`, {
       method: 'POST',
-      body,
-    });
+      json: body,
+      signal,
+    }),
+
+  uploadFiles: async (
+    projectId: string,
+    files: File[],
+    note?: string,
+    options?: BatchArtifactUploadOptions,
+  ): Promise<ProjectFile[]> => {
+    if (files.length === 0) return [];
+    const artifacts = await uploadArtifactsDirect(files, options);
+    const trimmedNote = note?.trim();
+    return projectApi.bindFiles(
+      projectId,
+      {
+        artifact_ids: artifacts.map((item) => item.id),
+        ...(trimmedNote ? { note: trimmedNote } : {}),
+      },
+      options?.signal,
+    );
   },
 
   deleteFile: (projectId: string, fileId: string) =>
