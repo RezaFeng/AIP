@@ -15,6 +15,8 @@ import { readRunStream } from './sse';
 export type Session = components['schemas']['SessionOut'];
 export type SessionMessage = components['schemas']['SessionMessageOut'];
 export type SessionMessagesPage = components['schemas']['SessionMessagesPageOut'];
+export type SessionRewindInput = components['schemas']['SessionRewindIn'];
+export type SessionRewindResult = components['schemas']['SessionRewindOut'];
 export type SessionRunSubmitInput = components['schemas']['SessionRunSubmitIn'];
 export type SubagentRunSummary = components['schemas']['SubagentRunSummaryOut'];
 export type SubagentThreadSummary = components['schemas']['SubagentThreadSummaryOut'];
@@ -184,6 +186,13 @@ export const sessionApi = {
     request<void>(`${sessionPath(session.id)}/delete`, {
       method: 'POST',
       headers: ifMatch(session.version),
+    }),
+  /** 将个人对话原地回退至指定主运行之前（软删除该轮及后续轮次，保留工作区文件与上传附件）。 */
+  rewind: (session: Pick<Session, 'id' | 'version'>, beforeRunId: string) =>
+    request<SessionRewindResult>(`${sessionPath(session.id)}/rewind`, {
+      method: 'POST',
+      headers: ifMatch(session.version),
+      json: { before_run_id: beforeRunId } satisfies SessionRewindInput,
     }),
   messages: (sessionId: string, params?: { before?: string; limit?: number }) => {
     const query = new URLSearchParams({ limit: String(params?.limit ?? 200) });

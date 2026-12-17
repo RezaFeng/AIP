@@ -17,6 +17,7 @@ interface Props {
   showAutomationName?: boolean;
   onSelectAutomation?: (automationId: string) => void;
   onMarkRead?: (dispatchId: string) => void;
+  onNavigate?: () => void;
   markingRead?: boolean;
 }
 
@@ -25,6 +26,7 @@ export function DispatchCard({
   showAutomationName = false,
   onSelectAutomation,
   onMarkRead,
+  onNavigate,
   markingRead = false,
 }: Props) {
   const navigate = useNavigate();
@@ -52,6 +54,7 @@ export function DispatchCard({
   const handleOpenSession = () => {
     if (!dispatch.session_id) return;
     if (!dispatch.is_read) onMarkRead?.(dispatch.id);
+    onNavigate?.();
     void navigate(`/chat/${dispatch.session_id}`);
   };
 

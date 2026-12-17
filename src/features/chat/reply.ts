@@ -158,9 +158,13 @@ export interface Question {
 
 export interface Turn {
   runId: string;
+  /** 是否属于当前对话自身真实主运行（分叉继承的只读历史轮次为 false，不可原地回退）。 */
+  rewindable?: boolean;
   question: Question;
   reply: Reply;
 }
+
+export const canRewindTurn = (turn: Turn) => turn.rewindable === true;
 
 export const emptyReply = (runId: string): Reply => ({
   runId,
@@ -306,6 +310,7 @@ export function buildTurnsFromMessages(items: SessionMessage[]): Turn[] {
       );
       turns.push({
         runId,
+        rewindable: Boolean(msg.run_id) && !msg.inherited,
         question: {
           id: msg.id,
           content: msg.content,

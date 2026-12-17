@@ -9,8 +9,10 @@ import {
   type FileRef,
   type Session,
   type SessionFile,
+  type SessionRewindResult,
   type ThinkingMode,
 } from '@/api/chat';
+import { ApiError } from '@/api/client';
 import { breakpoints } from '@/app/breakpoints';
 import { Thread } from '@/components/assistant-ui/elements/thread.aui';
 import { EmptyState } from '@/components/EmptyState';
@@ -44,7 +46,7 @@ import {
   useSessionSubagents,
   useTurns,
 } from './queries';
-import { emptyReply, type Turn } from './reply';
+import { canRewindTurn, emptyReply, type Turn } from './reply';
 import { modelThinkingCapabilities, normalizeThinkingMode, toRunThinkingMode } from './reasoning';
 import { SessionFiles } from './SessionFiles';
 import { SubagentList } from './SubagentList';
@@ -214,6 +216,7 @@ function ChatConversation({
   const [atBottom, setAtBottom] = useState(true);
   const [current, setCurrent] = useState(0);
   const unmountedRef = useRef(false);
+  const rewindingRef = useRef(false);
 
   useEffect(() => {
     unmountedRef.current = false;
@@ -510,17 +513,60 @@ function ChatConversation({
   );
 
   const resend = useCallback(
-    (turn: Turn, text?: string) => {
-      if (!effectiveSession) return;
+    async (turn: Turn, text?: string) => {
+      if (!effectiveSession || rewindingRef.current) return;
+      if (effectiveSession.archived) {
+        toast.info('当前对话已归档，请取消归档后再操作');
+        return;
+      }
+      if (!canRewindTurn(turn)) {
+        toast.info('分叉继承的历史消息不支持原地回退');
+        return;
+      }
       if (isBusy(effectiveSession.id)) {
         toast.info('请等待当前回答完成');
         return;
       }
-      send(resendInput(turn, effectiveSession.model_id, text, submittedThinkingMode)).catch(
-        (error: Error) => toast.error(error.message),
-      );
+
+      rewindingRef.current = true;
+      try {
+        const currentVersion =
+          cache.sessionVersion(effectiveSession.id) ?? effectiveSession.version;
+        let res: SessionRewindResult;
+        try {
+          res = await sessionApi.rewind(
+            { id: effectiveSession.id, version: currentVersion },
+            turn.runId,
+          );
+        } catch (error) {
+          if (error instanceof ApiError && error.status === 412) {
+            void cache.refreshSession(effectiveSession.id);
+            toast.error('对话状态已变化，已自动刷新，请重试');
+            return;
+          }
+          if (error instanceof ApiError && error.status === 409) {
+            void cache.refreshSession(effectiveSession.id);
+          }
+          toast.error(error instanceof Error ? error.message : '回退对话失败，请重试');
+          return;
+        }
+
+        cache.applyRewind(res);
+        void refreshProjectFiles?.();
+        if (res.workspace_preserved !== false) {
+          toast.info('已回退该轮及后续对话上下文，工作区文件与已执行的外部工具操作不会被撤销');
+        }
+
+        try {
+          await send(resendInput(turn, res.session.model_id, text, submittedThinkingMode));
+        } catch (error) {
+          toast.error(error instanceof Error ? error.message : '重新发送失败，请重试');
+        }
+      } finally {
+        rewindingRef.current = false;
+      }
     },
-    [effectiveSession, send, submittedThinkingMode],
+    [cache, effectiveSession, refreshProjectFiles, send, submittedThinkingMode],
   );
 
   const runtime = useYPointRuntime({

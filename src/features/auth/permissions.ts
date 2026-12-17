@@ -15,18 +15,6 @@ const USER_ADMIN_PERMISSIONS: readonly PermissionCode[] = [
 
 const MODEL_ADMIN_PERMISSIONS: readonly PermissionCode[] = ['provider:manage', 'model:grant'];
 
-const ASSET_WORKFLOW_PERMISSIONS: readonly PermissionCode[] = [
-  'approval:review',
-  'agent:create',
-  'agent:grant',
-  'skill:create',
-  'skill:grant',
-  'mcp:create',
-  'mcp:grant',
-  'provider:manage',
-  'model:grant',
-];
-
 export function isPlatformAdminUser(
   user?: Pick<CurrentUser, 'is_platform_admin' | 'role'> | null,
 ): boolean {
@@ -65,12 +53,8 @@ export function canReviewApproval(user?: CurrentUser | null): boolean {
   return hasPermission(user, 'approval:review');
 }
 
-export function canAccessApprovalCenter(user?: CurrentUser | null): boolean {
-  return hasAnyPermission(user, ASSET_WORKFLOW_PERMISSIONS);
-}
-
 export function canAccessAdminConsole(user?: CurrentUser | null): boolean {
-  return canAccessModelAdmin(user) || canAccessUserAdmin(user) || canReviewApproval(user);
+  return canAccessModelAdmin(user) || canAccessUserAdmin(user);
 }
 
 export function usePermissions() {
@@ -87,7 +71,6 @@ export function usePermissions() {
     canGrantModel: hasPermission(user, 'model:grant'),
     canAccessUserAdmin: canAccessUserAdmin(user),
     canReviewApproval: canReviewApproval(user),
-    canAccessApprovalCenter: canAccessApprovalCenter(user),
     canAccessAdminConsole: canAccessAdminConsole(user),
     canCreateAgent: hasPermission(user, 'agent:create'),
     canCreateSkill: hasPermission(user, 'skill:create'),

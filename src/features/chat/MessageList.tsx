@@ -36,7 +36,7 @@ import { formatTokens } from './format';
 import { failureLabel } from './labels';
 import { ChatMarkdownText } from './Markdown';
 import { useChatCache } from './queries';
-import { answerOf, type Reply, type Turn } from './reply';
+import { answerOf, canRewindTurn, type Reply, type Turn } from './reply';
 import { RunProcess } from './RunProcess';
 import { ThinkingIndicator } from './ThinkingIndicator';
 import type {
@@ -206,7 +206,7 @@ export const YPointAssistantMessage = memo(function YPointAssistantMessage() {
         </MessagePrimitive.Parts>
       </div>
 
-      {finished && reply && turn && <AnswerActions reply={reply} />}
+      {finished && reply && turn && <AnswerActions reply={reply} turn={turn} />}
     </MessagePrimitive.Root>
   );
 });
@@ -381,6 +381,7 @@ const ACTION_BUTTON_CLASS = 'size-7 text-muted-foreground hover:text-foreground'
 /** 提问的操作：发送时间、复制、编辑后重新发送。 */
 const QuestionActions = memo(function QuestionActions({ turn }: { turn: Turn }) {
   const canEdit = useAuiState((s) => s.thread.capabilities.edit);
+  const rewindable = canRewindTurn(turn);
 
   return (
     <ActionBarPrimitive.Root
@@ -394,33 +395,53 @@ const QuestionActions = memo(function QuestionActions({ turn }: { turn: Turn }) 
       )}
       <div className="flex items-center gap-1">
         <CopyActionButton text={turn.question.content} />
-        {canEdit && (
-          <Tooltip>
-            <ActionBarPrimitive.Edit asChild>
-              <TooltipTrigger
-                render={
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon-xs"
-                    aria-label="编辑后重新发送"
-                    className={ACTION_BUTTON_CLASS}
-                  />
-                }
-              >
-                <PencilLine className="size-3.5" />
+        {canEdit &&
+          (rewindable ? (
+            <Tooltip>
+              <ActionBarPrimitive.Edit asChild>
+                <TooltipTrigger
+                  render={
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-xs"
+                      aria-label="编辑后重新发送"
+                      className={ACTION_BUTTON_CLASS}
+                    />
+                  }
+                >
+                  <PencilLine className="size-3.5" />
+                </TooltipTrigger>
+              </ActionBarPrimitive.Edit>
+              <TooltipContent>
+                编辑后重新发送（将回退本轮及后续对话，工作区文件与已执行的外部工具操作不会撤销）
+              </TooltipContent>
+            </Tooltip>
+          ) : (
+            <Tooltip>
+              <TooltipTrigger render={<span className="inline-flex" />}>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  disabled
+                  aria-label="分叉继承的历史消息不支持编辑重发"
+                  className={ACTION_BUTTON_CLASS}
+                >
+                  <PencilLine className="size-3.5" />
+                </Button>
               </TooltipTrigger>
-            </ActionBarPrimitive.Edit>
-            <TooltipContent>编辑后重新发送</TooltipContent>
-          </Tooltip>
-        )}
+              <TooltipContent>分叉继承的历史消息不支持编辑重发</TooltipContent>
+            </Tooltip>
+          ))}
       </div>
     </ActionBarPrimitive.Root>
   );
 });
 
-const AnswerActions = memo(function AnswerActions({ reply }: { reply: Reply }) {
+const AnswerActions = memo(function AnswerActions({ reply, turn }: { reply: Reply; turn: Turn }) {
   const canReload = useAuiState((s) => s.thread.capabilities.reload);
+  const rewindable = canRewindTurn(turn);
   const feedback = () => toast.info('回答反馈暂未开放');
 
   return (
@@ -430,26 +451,45 @@ const AnswerActions = memo(function AnswerActions({ reply }: { reply: Reply }) {
     >
       <div className="flex items-center gap-1">
         <CopyActionButton text={answerOf(reply)} />
-        {canReload && (
-          <Tooltip>
-            <ActionBarPrimitive.Reload asChild>
-              <TooltipTrigger
-                render={
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon-xs"
-                    aria-label="重新生成"
-                    className={ACTION_BUTTON_CLASS}
-                  />
-                }
-              >
-                <RotateCw className="size-3.5" />
+        {canReload &&
+          (rewindable ? (
+            <Tooltip>
+              <ActionBarPrimitive.Reload asChild>
+                <TooltipTrigger
+                  render={
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-xs"
+                      aria-label="重新生成"
+                      className={ACTION_BUTTON_CLASS}
+                    />
+                  }
+                >
+                  <RotateCw className="size-3.5" />
+                </TooltipTrigger>
+              </ActionBarPrimitive.Reload>
+              <TooltipContent>
+                重新生成（将回退本轮及后续对话，工作区文件与已执行的外部工具操作不会撤销）
+              </TooltipContent>
+            </Tooltip>
+          ) : (
+            <Tooltip>
+              <TooltipTrigger render={<span className="inline-flex" />}>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  disabled
+                  aria-label="分叉继承的历史消息不支持重新生成"
+                  className={ACTION_BUTTON_CLASS}
+                >
+                  <RotateCw className="size-3.5" />
+                </Button>
               </TooltipTrigger>
-            </ActionBarPrimitive.Reload>
-            <TooltipContent>重新生成</TooltipContent>
-          </Tooltip>
-        )}
+              <TooltipContent>分叉继承的历史消息不支持重新生成</TooltipContent>
+            </Tooltip>
+          ))}
         <Tooltip>
           <TooltipTrigger
             render={

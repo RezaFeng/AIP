@@ -19,12 +19,10 @@ import {
   useSidebar,
 } from '@/components/ui/sidebar';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
-import { usePermissions } from '@/features/auth/permissions';
 import { useSpaces } from '@/features/chat/collab/queries';
-import { usePendingReviewCount } from '@/features/governance/queries';
+import { MessageCenterButton } from '@/features/governance/MessageCenterButton';
 import { useMinWidth } from '@/hooks/useMediaQuery';
 import { AccountMenu, type ShellSwitch } from './AccountMenu';
-import { DesktopNotifyButton } from './DesktopNotifyControl';
 import type { NavItem } from './navigation';
 import { useUiStore } from './uiStore';
 
@@ -45,11 +43,6 @@ export function SideNav({ items, collapsed, onToggle, switchTo }: Props) {
   const conversationsHidden = useUiStore((s) => s.conversationsHidden);
   const toggleConversations = useUiStore((s) => s.toggleConversations);
   const showConversationsToggle = Boolean(activeItem?.hasConversations && isLaptopUp && !isMobile);
-  const { canReviewApproval } = usePermissions();
-  const hasApprovalNav = items.some((item) => item.isApprovals);
-  const { data: pendingReviewCount = 0 } = usePendingReviewCount(
-    canReviewApproval && hasApprovalNav,
-  );
   const { data: spaces = [] } = useSpaces(false);
   const activeSpaceId = matchPath('/chat/spaces/:spaceId', pathname)?.params.spaceId;
   const totalSpaceUnread = spaces.reduce(
@@ -75,13 +68,11 @@ export function SideNav({ items, collapsed, onToggle, switchTo }: Props) {
         <SidebarGroup>
           <SidebarGroupContent>
             <SidebarMenu>
-              {items.map(({ path, label, icon: Icon, hasConversations, isApprovals }) => {
+              {items.map(({ path, label, icon: Icon, hasConversations }) => {
                 const isSelected = path === selected;
                 const showUnreadBadge = Boolean(
                   hasConversations && !isSelected && totalSpaceUnread > 0,
                 );
-                const showPendingBadge = Boolean(isApprovals && pendingReviewCount > 0);
-                const badgeCount = showUnreadBadge ? totalSpaceUnread : pendingReviewCount;
 
                 return (
                   <SidebarMenuItem key={path}>
@@ -92,12 +83,12 @@ export function SideNav({ items, collapsed, onToggle, switchTo }: Props) {
                     >
                       <Icon />
                       <span>{label}</span>
-                      {(showUnreadBadge || showPendingBadge) && (
+                      {showUnreadBadge && (
                         <span
                           data-nav-unread
                           className="ml-auto inline-flex h-4.5 min-w-4.5 shrink-0 items-center justify-center rounded-full bg-[var(--nw-error)] px-1.5 text-[11px] leading-none font-semibold text-primary-foreground tabular-nums group-data-[collapsible=icon]:hidden"
                         >
-                          {badgeCount >= 100 ? '99+' : badgeCount}
+                          {totalSpaceUnread >= 100 ? '99+' : totalSpaceUnread}
                         </span>
                       )}
                     </SidebarMenuButton>
@@ -111,14 +102,14 @@ export function SideNav({ items, collapsed, onToggle, switchTo }: Props) {
 
       <SidebarFooter>
         {onToggle && !isMobile && (
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between group-data-[collapsible=icon]:flex-col group-data-[collapsible=icon]:items-center group-data-[collapsible=icon]:gap-1">
             <SidebarTrigger aria-label={collapsed ? '展开菜单' : '收起菜单'}>
               <SidebarPrimitive.TriggerIcon
                 open={<PanelLeftClose size={16} />}
                 closed={<PanelLeftOpen size={16} />}
               />
             </SidebarTrigger>
-            <DesktopNotifyButton />
+            <MessageCenterButton tooltipSide="right" />
           </div>
         )}
 

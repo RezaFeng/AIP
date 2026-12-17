@@ -6,6 +6,7 @@ import {
   type BlackboardSnapshot,
   type Session,
   type SessionMessagesPage,
+  type SessionRewindResult,
 } from '@/api/chat';
 import { connectionApi, skillApi, type McpConnection } from '@/api/extensions';
 import { builtinCallLabel } from './labels';
@@ -196,6 +197,30 @@ export function useChatCache() {
             ? { ...prev, session_version: session.version }
             : prev,
         );
+      },
+      applyRewind: (result: SessionRewindResult) => {
+        const { session } = result;
+        const rewoundIds = new Set(result.rewound_run_ids ?? []);
+        client.setQueryData(chatKeys.session(session.id), session);
+        client.setQueryData<SessionMessagesPage>(chatKeys.messages(session.id), (prev) => {
+          if (!prev) return prev;
+          const items =
+            rewoundIds.size > 0
+              ? prev.items.filter((item) => !item.run_id || !rewoundIds.has(item.run_id))
+              : prev.items;
+          return {
+            ...prev,
+            items,
+            session_version: Math.max(prev.session_version, session.version),
+          };
+        });
+        void Promise.all([
+          client.invalidateQueries({ queryKey: chatKeys.messages(session.id) }),
+          client.invalidateQueries({ queryKey: chatKeys.files(session.id) }),
+          client.invalidateQueries({ queryKey: chatKeys.subagents(session.id) }),
+          client.invalidateQueries({ queryKey: chatKeys.blackboard(session.id) }),
+          client.invalidateQueries({ queryKey: chatKeys.allConversations }),
+        ]);
       },
       sessionVersion: (id: string) => {
         const msgVer = client.getQueryData<SessionMessagesPage>(

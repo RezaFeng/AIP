@@ -75,11 +75,13 @@ export function useAutomationInbox(params: AutomationInboxParams, enabled = true
   });
 }
 
-export function useAutomationInboxSummary() {
+export function useAutomationInboxSummary(enabled = true) {
   return useQuery({
     queryKey: automationKeys.inboxSummary(),
     queryFn: automationApi.inboxSummary,
+    enabled,
     staleTime: 30_000,
+    retry: false,
   });
 }
 

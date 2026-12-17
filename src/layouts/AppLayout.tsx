@@ -1,5 +1,4 @@
-import { useMemo } from 'react';
-import { canAccessAdminConsole, canAccessApprovalCenter } from '@/features/auth/permissions';
+import { canAccessAdminConsole } from '@/features/auth/permissions';
 import { useCurrentUser } from '@/features/auth/useCurrentUser';
 import { useGlobalSpaceNotifications } from '@/features/chat/collab/useGlobalSpaceNotifications';
 import { appNav } from './navigation';
@@ -9,14 +8,9 @@ export function AppLayout() {
   const { data: user } = useCurrentUser();
   useGlobalSpaceNotifications();
 
-  const items = useMemo(
-    () => (canAccessApprovalCenter(user) ? appNav : appNav.filter((item) => !item.isApprovals)),
-    [user],
-  );
-
   const switchTo = canAccessAdminConsole(user)
     ? { label: '管理控制台', path: '/admin' }
     : undefined;
 
-  return <Shell items={items} navWidth={176} switchTo={switchTo} />;
+  return <Shell items={appNav} navWidth={176} switchTo={switchTo} />;
 }

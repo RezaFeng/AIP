@@ -12,7 +12,6 @@ import {
   X,
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
-import { useNavigate } from 'react-router';
 import { toast } from 'sonner';
 import type { ApprovalMode, McpConnectionTool } from '@/api/extensions';
 import {
@@ -72,6 +71,7 @@ import {
   RESOURCE_TYPE_LABELS,
   shareScopeLabel,
 } from './labels';
+import { useMessageCenterStore } from './messageCenterStore';
 import { useRefreshGovernance, useResourceGrants } from './queries';
 
 export interface PublishableAsset {
@@ -149,7 +149,7 @@ function PublishGrantBody({
   onClose: () => void;
   onChanged?: () => void | Promise<void>;
 }) {
-  const navigate = useNavigate();
+  const openMessageCenter = useMessageCenterStore((s) => s.openCenter);
   const { user, isPlatformAdmin } = usePermissions();
   const refreshGovernance = useRefreshGovernance();
   const canOperate = asset.canPublish || asset.canGrant;
@@ -396,7 +396,7 @@ function PublishGrantBody({
     onSuccess: async (result) => {
       await Promise.all([refreshGovernance(), onChanged?.()]);
       if (result.status === 'pending_approval') {
-        toast.success('已提交发布审批申请，可在审批中心查看进度');
+        toast.success('已提交发布审批申请，可在消息中心查看进度');
       } else {
         toast.success(
           result.published_version != null
@@ -529,7 +529,10 @@ function PublishGrantBody({
                 size="xs"
                 onClick={() => {
                   onClose();
-                  navigate(`/approvals?ticket=${encodeURIComponent(asset.pendingTicketId!)}`);
+                  openMessageCenter({
+                    tab: 'approvals',
+                    ticketId: asset.pendingTicketId ?? null,
+                  });
                 }}
               >
                 查看审批单

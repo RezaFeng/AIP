@@ -333,8 +333,8 @@ interface Options {
   skillIds: number[];
   thinkingMode?: ThinkingMode | null;
   onNew: (input: ChatInput, attachments: FileRef[]) => Promise<void>;
-  onEdit: (turn: Turn, text: string) => void;
-  onReload: (turn: Turn) => void;
+  onEdit: (turn: Turn, text: string) => Promise<void> | void;
+  onReload: (turn: Turn) => Promise<void> | void;
   onCancel: () => Promise<void> | void;
 }
 
@@ -406,11 +406,11 @@ export function useYPointRuntime({
         .join('\n')
         .trim();
       const turn = turns.find((t) => t.question.id === msg.sourceId);
-      if (turn && text) onEdit(turn, text);
+      if (turn && text) await onEdit(turn, text);
     },
     onReload: async (parentId) => {
       const turn = turns.find((t) => t.question.id === parentId);
-      if (turn) onReload(turn);
+      if (turn) await onReload(turn);
     },
     onCancel: async () => {
       await onCancel();

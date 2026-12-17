@@ -1,7 +1,6 @@
 import { useEffect, useRef, type CSSProperties } from 'react';
 import { Outlet, useLocation } from 'react-router';
 import { BrandMark } from '@/components/BrandMark';
-import { useTenantContextSync } from '@/features/auth/useCurrentUser';
 import {
   Sidebar,
   SidebarInset,
@@ -10,6 +9,10 @@ import {
   SidebarTrigger,
   useSidebar,
 } from '@/components/ui/sidebar';
+import { useTenantContextSync } from '@/features/auth/useCurrentUser';
+import { MessageCenterButton } from '@/features/governance/MessageCenterButton';
+import { MessageCenterDialog } from '@/features/governance/MessageCenterDialog';
+import { useMessageCenterStore } from '@/features/governance/messageCenterStore';
 import type { ShellSwitch } from './AccountMenu';
 import type { NavItem } from './navigation';
 import { SideNav } from './SideNav';
@@ -27,6 +30,7 @@ export function Shell(props: Props) {
   const navCollapsed = useUiStore((s) => s.navCollapsed);
   const setNavCollapsed = useUiStore((s) => s.setNavCollapsed);
   const toggleNav = useUiStore((s) => s.toggleNav);
+  const messageCenterMounted = useMessageCenterStore((s) => s.mounted);
 
   return (
     <SidebarProvider
@@ -42,6 +46,7 @@ export function Shell(props: Props) {
         <MobileHeader />
         <Outlet />
       </SidebarInset>
+      {messageCenterMounted && <MessageCenterDialog />}
     </SidebarProvider>
   );
 }
@@ -62,6 +67,7 @@ function MobileHeader() {
       <SidebarTrigger aria-label="打开菜单" />
       <BrandMark size={24} />
       <span className="text-base font-bold text-foreground">元贝</span>
+      <MessageCenterButton tooltipSide="bottom" className="ml-auto" />
     </header>
   );
 }

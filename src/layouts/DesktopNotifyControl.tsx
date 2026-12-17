@@ -1,9 +1,5 @@
-import { Bell, BellOff, BellRing } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { toast } from 'sonner';
-import { Button } from '@/components/ui/button';
-import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
-import { cn } from '@/lib/utils';
 import {
   getDesktopNotificationStatus,
   requestDesktopNotificationPermission,
@@ -86,50 +82,4 @@ export function useDesktopNotifyControl() {
   const menuLabel = isActive ? '关闭桌面提醒' : '开启桌面提醒';
 
   return { status, isActive, needsPermission, toggle, tooltip, menuLabel };
-}
-
-/** 侧栏底部的系统桌面提醒开关图标按钮。 */
-export function DesktopNotifyButton() {
-  const { status, isActive, needsPermission, toggle, tooltip } = useDesktopNotifyControl();
-  const Icon =
-    status === 'denied' || status === 'insecure' || status === 'unsupported'
-      ? BellOff
-      : isActive
-        ? BellRing
-        : Bell;
-
-  return (
-    <Tooltip>
-      <TooltipTrigger
-        render={
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-xs"
-            aria-label={tooltip}
-            aria-pressed={isActive}
-            data-desktop-notify-toggle
-            onClick={() => void toggle()}
-            className={cn(
-              'relative size-7 group-data-[collapsible=icon]:hidden',
-              isActive
-                ? 'text-primary hover:bg-[var(--nw-primary-subtle)] hover:text-primary'
-                : 'text-muted-foreground hover:text-foreground',
-            )}
-          />
-        }
-      >
-        <Icon className="size-4" />
-        {needsPermission && (
-          <span
-            aria-hidden="true"
-            className="absolute top-1 right-1 size-1.5 rounded-full bg-primary"
-          />
-        )}
-      </TooltipTrigger>
-      <TooltipContent side="right" sideOffset={8}>
-        {tooltip}
-      </TooltipContent>
-    </Tooltip>
-  );
 }
