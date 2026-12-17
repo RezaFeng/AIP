@@ -6,7 +6,7 @@ import os
 import re
 import shlex
 import time
-from contextlib import suppress
+from contextlib import aclosing, suppress
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -413,6 +413,44 @@ class OpenSandboxInstance:
     async def read_file(self, rel_path: str) -> bytes:
         clean = validate_sandbox_relpath(rel_path)
         return await self._atomic_read("workspace", clean, action_label="沙箱读取文件")
+
+    async def copy_file_to_local(
+        self,
+        rel_path: str,
+        dest: Path,
+        *,
+        max_bytes: int | None = None,
+        chunk_size: int = 65536,
+    ) -> int:
+        clean = validate_sandbox_relpath(rel_path)
+        stage_path = f"/tmp/.yp-read-{uuid4().hex}"
+        try:
+            payload = await self._run_fs_helper(
+                "copy_read",
+                "workspace",
+                clean,
+                stage_path,
+                action_label="沙箱流式读取文件",
+            )
+            if max_bytes is not None and int(payload.get("byte_size") or 0) > max_bytes:
+                raise ValueError(f"工作区文件超过大小上限（{max_bytes} B）：{clean}")
+            total = 0
+            stream = await self._sandbox.files.read_bytes_stream(stage_path, chunk_size=chunk_size)
+            async with aclosing(stream):
+                with dest.open("wb") as out:
+                    async for chunk in stream:
+                        if not chunk:
+                            continue
+                        total += len(chunk)
+                        if max_bytes is not None and total > max_bytes:
+                            raise ValueError(f"工作区文件超过大小上限（{max_bytes} B）：{clean}")
+                        await asyncio.to_thread(out.write, chunk)
+            return total
+        except SandboxException as exc:
+            raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, f"沙箱流式读取文件失败：{exc}") from None
+        finally:
+            with suppress(Exception):
+                await self._sandbox.files.delete_files([stage_path])
 
     async def stat_entry(self, root: str, rel: str) -> tuple[bool, int | None] | None:
         """通过单路径 get_file_info 探测元信息，避免 exists/stat 退化为全量递归 search。"""

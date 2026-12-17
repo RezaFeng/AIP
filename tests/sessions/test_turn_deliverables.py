@@ -2,23 +2,29 @@
 """Turn 级交付聚合、产物可见性分层、/workspace/output/ 自动发布与会话文件总览测试。"""
 
 from pathlib import Path
+from typing import Any, cast
 from uuid import uuid4
 
+from loguru import logger
 import pytest
 from sqlalchemy import select
 
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisibility
 from app.core.enums.common import UserRole
-from app.core.enums.run import RunEventType
+from app.core.enums.run import RunEventType, RunState
 from app.core.settings import AppSettings, ArtifactStorageSettings, CodeSandboxSettings
 from app.models.artifact import Artifact
 from app.models.run import AgentRun, AgentRunEvent
 from app.services.artifacts.blob import read_blob
-from app.services.runs.lifecycle import claim_run, complete_run, create_run
+from app.services.harness.context import RuntimeRunConfig
+from app.services.harness.engine import RunExecutionContext, handle_execution_exception
+from app.services.runs.lifecycle import claim_run, complete_run, create_run, fail_run
 from app.services.sandbox.sessions import SandboxSessionManager
 from app.services.sandbox.workspace import SandboxWorkspaceBackend, SandboxWorkspaceCapability, wrap_run_workspace
+import app.services.tools.builtin.workspace as workspace_tools_mod
 from app.services.tools.builtin.workspace import publish_workspace_output_deliverables
+from app.services.tools.registry import ResolvedToolset
 from tests.sessions._helpers import session_test_env
 from tests.support.v2 import TestUserSpec
 
@@ -276,3 +282,306 @@ async def test_workspace_output_auto_publishes_deliverables_and_skips_readonly(t
             assert await publish_workspace_output_deliverables(env.sessions, readonly_run, lease, [cap], settings=settings) == []
         finally:
             await manager.aclose()
+
+
+@pytest.mark.anyio
+async def test_workspace_output_cross_turn_dedup_and_failed_retry(tmp_path: Path) -> None:
+    """验证跨轮同路径同摘要静默去重、内容更新后正常发布新版，以及失败轮次不计入去重基线。"""
+    async with session_test_env(tmp_path, _USERS) as env:
+        client = env.client
+        owner_headers = env.auth("deliv-owner")
+
+        created = await client.post("/api/v2/sessions", headers=owner_headers, json={"title": "跨轮去重测试"})
+        assert created.status_code == 201
+        session_id = created.json()["id"]
+
+        sandbox_root = tmp_path / "sandbox-dedup"
+        settings = AppSettings(
+            artifact=ArtifactStorageSettings(),
+            code_sandbox=CodeSandboxSettings(backend="bwrap", storage_dir=str(sandbox_root)),
+        )
+        manager = SandboxSessionManager(settings=settings)
+        try:
+            # Turn 1：发布 output/report.md (v1) 并完成运行
+            r1_resp = await client.post(
+                f"/api/v2/sessions/{session_id}/runs",
+                headers={**owner_headers, "Idempotency-Key": str(uuid4())},
+                json={"input_text": "第一轮产出报告"},
+            )
+            assert r1_resp.status_code == 201
+            async with env.sessions.begin() as db:
+                run1 = await claim_run(db, r1_resp.json()["id"])
+                assert run1.lease_token is not None
+                lease1 = run1.lease_token
+
+            backend1 = SandboxWorkspaceBackend(manager=manager, sessions=env.sessions, run=run1, settings=settings)
+            ws1 = wrap_run_workspace(backend1, readonly=False)
+            cap1 = SandboxWorkspaceCapability(ws1, backend=backend1)
+            await ws1.write_bytes("/workspace/output/report.md", b"# Report v1\n")
+
+            pub1 = await publish_workspace_output_deliverables(env.sessions, run1, lease1, [cap1], settings=settings)
+            assert len(pub1) == 1
+            assert pub1[0]["filename"] == "report.md"
+            assert pub1[0]["source_path"] == "output/report.md"
+
+            async with env.sessions.begin() as db:
+                await complete_run(db, run1.id, lease1, final_text="Turn 1 done")
+
+            # Turn 2：未改动 report.md -> 静默跳过且不进入 skipped_out
+            r2_resp = await client.post(
+                f"/api/v2/sessions/{session_id}/runs",
+                headers={**owner_headers, "Idempotency-Key": str(uuid4())},
+                json={"input_text": "第二轮未改报告"},
+            )
+            assert r2_resp.status_code == 201
+            async with env.sessions.begin() as db:
+                run2 = await claim_run(db, r2_resp.json()["id"])
+                assert run2.lease_token is not None
+                lease2 = run2.lease_token
+
+            backend2 = SandboxWorkspaceBackend(manager=manager, sessions=env.sessions, run=run2, settings=settings)
+            ws2 = wrap_run_workspace(backend2, readonly=False)
+            cap2 = SandboxWorkspaceCapability(ws2, backend=backend2)
+            assert await ws2.exists("/workspace/output/report.md")
+
+            skipped2: list[dict[str, Any]] = []
+            pub2_unchanged = await publish_workspace_output_deliverables(
+                env.sessions, run2, lease2, [cap2], settings=settings, skipped_out=skipped2
+            )
+            assert pub2_unchanged == []
+            assert skipped2 == []
+
+            # Turn 2 修改为 v2 后可正常发布新版
+            await ws2.write_bytes("/workspace/output/report.md", b"# Report v2\nUpdated.")
+            pub2_updated = await publish_workspace_output_deliverables(env.sessions, run2, lease2, [cap2], settings=settings)
+            assert len(pub2_updated) == 1
+            assert pub2_updated[0]["artifact_id"] != pub1[0]["artifact_id"]
+            async with env.sessions() as db:
+                row2 = await db.get(Artifact, pub2_updated[0]["artifact_id"])
+                assert row2 is not None
+                assert await read_blob(row2.storage_key, max_bytes=1024 * 1024, settings=settings.artifact) == b"# Report v2\nUpdated."
+            async with env.sessions.begin() as db:
+                await complete_run(db, run2.id, lease2, final_text="Turn 2 done")
+
+            # Turn 3 发布新文件 retry.md 但运行以 FAILED 结束 -> 下一轮同内容文件应可正常发布
+            r3_resp = await client.post(
+                f"/api/v2/sessions/{session_id}/runs",
+                headers={**owner_headers, "Idempotency-Key": str(uuid4())},
+                json={"input_text": "第三轮失败"},
+            )
+            assert r3_resp.status_code == 201
+            async with env.sessions.begin() as db:
+                run3 = await claim_run(db, r3_resp.json()["id"])
+                assert run3.lease_token is not None
+                lease3 = run3.lease_token
+
+            backend3 = SandboxWorkspaceBackend(manager=manager, sessions=env.sessions, run=run3, settings=settings)
+            ws3 = wrap_run_workspace(backend3, readonly=False)
+            cap3 = SandboxWorkspaceCapability(ws3, backend=backend3)
+            await ws3.write_bytes("/workspace/output/retry.md", b"# Retry Draft\n")
+            pub3 = await publish_workspace_output_deliverables(env.sessions, run3, lease3, [cap3], settings=settings)
+            assert [item["filename"] for item in pub3] == ["retry.md"]
+            async with env.sessions.begin() as db:
+                await fail_run(db, run3.id, lease3, "runtime_error")
+
+            # Turn 4：不改动 retry.md，仅因 Turn 3 为 failed，retry.md 应重新发布；report.md 仍被去重跳过
+            r4_resp = await client.post(
+                f"/api/v2/sessions/{session_id}/runs",
+                headers={**owner_headers, "Idempotency-Key": str(uuid4())},
+                json={"input_text": "第四轮重试"},
+            )
+            assert r4_resp.status_code == 201
+            async with env.sessions.begin() as db:
+                run4 = await claim_run(db, r4_resp.json()["id"])
+                assert run4.lease_token is not None
+                lease4 = run4.lease_token
+
+            backend4 = SandboxWorkspaceBackend(manager=manager, sessions=env.sessions, run=run4, settings=settings)
+            ws4 = wrap_run_workspace(backend4, readonly=False)
+            cap4 = SandboxWorkspaceCapability(ws4, backend=backend4)
+            assert await ws4.exists("/workspace/output/retry.md")
+            skipped4: list[dict[str, Any]] = []
+            pub4 = await publish_workspace_output_deliverables(
+                env.sessions, run4, lease4, [cap4], settings=settings, skipped_out=skipped4
+            )
+            assert [item["filename"] for item in pub4] == ["retry.md"]
+            assert skipped4 == []
+        finally:
+            await manager.aclose()
+
+
+@pytest.mark.anyio
+async def test_workspace_output_single_file_fault_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证单文件读取（PermissionError）或持久化（RuntimeError）失败时，不影响同轮其余交付物正常发布。"""
+    async with session_test_env(tmp_path, _USERS) as env:
+        client = env.client
+        owner_headers = env.auth("deliv-owner")
+
+        created = await client.post("/api/v2/sessions", headers=owner_headers, json={"title": "单文件故障隔离"})
+        assert created.status_code == 201
+        session_id = created.json()["id"]
+
+        r1_resp = await client.post(
+            f"/api/v2/sessions/{session_id}/runs",
+            headers={**owner_headers, "Idempotency-Key": str(uuid4())},
+            json={"input_text": "测试读取故障隔离"},
+        )
+        assert r1_resp.status_code == 201
+        async with env.sessions.begin() as db:
+            run1 = await claim_run(db, r1_resp.json()["id"])
+            assert run1.lease_token is not None
+            lease1 = run1.lease_token
+
+        sandbox_root = tmp_path / "sandbox-isolation"
+        settings = AppSettings(
+            artifact=ArtifactStorageSettings(),
+            code_sandbox=CodeSandboxSettings(backend="bwrap", storage_dir=str(sandbox_root)),
+        )
+        manager = SandboxSessionManager(settings=settings)
+        try:
+            backend1 = SandboxWorkspaceBackend(manager=manager, sessions=env.sessions, run=run1, settings=settings)
+            ws1 = wrap_run_workspace(backend1, readonly=False)
+            cap1 = SandboxWorkspaceCapability(ws1, backend=backend1)
+            await ws1.write_bytes("/workspace/output/a.md", b"# File A")
+            await ws1.write_bytes("/workspace/output/b.md", b"# File B")
+
+            # 1. 模拟 a.md 读取抛 PermissionError -> b.md 正常发布为 READY，a.md 进入 skipped_out
+            orig_open = workspace_tools_mod._open_publishable_file
+
+            def _faulty_open(workspace: Any, capability: Any, path: str, *, max_bytes: int) -> Any:
+                if path == "/workspace/output/a.md":
+                    raise PermissionError("模拟宿主机权限拒绝")
+                return orig_open(workspace, capability, path, max_bytes=max_bytes)
+
+            monkeypatch.setattr(workspace_tools_mod, "_open_publishable_file", _faulty_open)
+            skipped_read: list[dict[str, Any]] = []
+            pub1 = await publish_workspace_output_deliverables(
+                env.sessions, run1, lease1, [cap1], settings=settings, skipped_out=skipped_read
+            )
+            assert [item["filename"] for item in pub1] == ["b.md"]
+            assert len(skipped_read) == 1
+            assert skipped_read[0]["filename"] == "a.md"
+            assert "PermissionError" in skipped_read[0]["reason"]
+            async with env.sessions.begin() as db:
+                b_row = await db.get(Artifact, pub1[0]["artifact_id"])
+                assert b_row is not None
+                assert b_row.state == ArtifactState.READY
+                await complete_run(db, run1.id, lease1, final_text="done 1")
+
+            monkeypatch.setattr(workspace_tools_mod, "_open_publishable_file", orig_open)
+
+            # 2. 模拟持久化抛 RuntimeError -> 另一文件正常发布为 READY，异常文件进入 skipped_out
+            r2_resp = await client.post(
+                f"/api/v2/sessions/{session_id}/runs",
+                headers={**owner_headers, "Idempotency-Key": str(uuid4())},
+                json={"input_text": "测试持久化故障隔离"},
+            )
+            assert r2_resp.status_code == 201
+            async with env.sessions.begin() as db:
+                run2 = await claim_run(db, r2_resp.json()["id"])
+                assert run2.lease_token is not None
+                lease2 = run2.lease_token
+
+            backend2 = SandboxWorkspaceBackend(manager=manager, sessions=env.sessions, run=run2, settings=settings)
+            ws2 = wrap_run_workspace(backend2, readonly=False)
+            cap2 = SandboxWorkspaceCapability(ws2, backend=backend2)
+            await ws2.write_bytes("/workspace/output/c.md", b"# File C")
+            await ws2.write_bytes("/workspace/output/d.md", b"# File D")
+
+            orig_stage = workspace_tools_mod.stage_generated_artifact_from_path
+
+            async def _faulty_stage(*args: Any, **kwargs: Any) -> Any:
+                if kwargs.get("source_path") == "output/c.md":
+                    raise RuntimeError("模拟对象存储持久化异常")
+                return await orig_stage(*args, **kwargs)
+
+            monkeypatch.setattr(workspace_tools_mod, "stage_generated_artifact_from_path", _faulty_stage)
+            skipped_persist: list[dict[str, Any]] = []
+            pub2 = await publish_workspace_output_deliverables(
+                env.sessions, run2, lease2, [cap2], settings=settings, skipped_out=skipped_persist
+            )
+            published_names = {item["filename"] for item in pub2}
+            assert "d.md" in published_names
+            assert "c.md" not in published_names
+            assert any(item["filename"] == "c.md" and "交付物持久化异常" in item["reason"] for item in skipped_persist)
+            d_item = next(item for item in pub2 if item["filename"] == "d.md")
+            async with env.sessions() as db:
+                d_row = await db.get(Artifact, d_item["artifact_id"])
+                assert d_row is not None
+                assert d_row.state == ArtifactState.READY
+        finally:
+            await manager.aclose()
+
+
+@pytest.mark.anyio
+async def test_handle_execution_exception_logs_runtime_error_with_traceback(tmp_path: Path) -> None:
+    """验证 handle_execution_exception 对未预期内部异常落为 runtime_error 并打印 ERROR 级别含异常堆栈日志。"""
+    async with session_test_env(tmp_path, _USERS) as env:
+        client = env.client
+        owner_headers = env.auth("deliv-owner")
+
+        created = await client.post("/api/v2/sessions", headers=owner_headers, json={"title": "异常日志可观测性"})
+        assert created.status_code == 201
+        session_id = created.json()["id"]
+
+        run_resp = await client.post(
+            f"/api/v2/sessions/{session_id}/runs",
+            headers={**owner_headers, "Idempotency-Key": str(uuid4())},
+            json={"input_text": "触发未预期异常"},
+        )
+        assert run_resp.status_code == 201
+        async with env.sessions.begin() as db:
+            run = await claim_run(db, run_resp.json()["id"])
+            assert run.lease_token is not None
+            lease = run.lease_token
+
+        ctx = RunExecutionContext(
+            sessions=env.sessions,
+            run=run,
+            lease_token=lease,
+            model=cast(Any, None),
+            catalog_model=None,
+            resolved_toolset=ResolvedToolset(),
+            interrupt=None,
+            session_allowed_names=frozenset(),
+            input_content="触发未预期异常",
+            runtime_config=RuntimeRunConfig(
+                run_id=run.id,
+                owner_id=run.owner_id,
+                thread_id=run.thread_id,
+                model_id=run.model_id,
+                tool_names=(),
+            ),
+            resume=False,
+            resolve_tools=None,
+            settings=AppSettings(),
+        )
+
+        captured: list[tuple[str, str, Any]] = []
+
+        def _sink(message: Any) -> None:
+            record = message.record
+            captured.append((record["level"].name, record["message"], record["exception"]))
+
+        sink_id = logger.add(_sink, level="ERROR")
+        try:
+            try:
+                raise PermissionError("simulated permission denied on deliverable")
+            except PermissionError as exc:
+                finished = await handle_execution_exception(ctx, exc)
+        finally:
+            logger.remove(sink_id)
+
+        assert finished.state == RunState.FAILED
+        assert finished.failure_code == "runtime_error"
+        error_logs = [entry for entry in captured if entry[0] == "ERROR" and run.id in entry[1]]
+        assert error_logs, f"未捕获到包含 run_id={run.id} 的 ERROR 日志: {captured}"
+        level, msg, exc_info = error_logs[0]
+        assert level == "ERROR"
+        assert "PermissionError" in msg
+        assert exc_info is not None
+        assert exc_info.type is PermissionError
+        assert exc_info.traceback is not None

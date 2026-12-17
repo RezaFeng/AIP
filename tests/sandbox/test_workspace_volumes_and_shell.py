@@ -39,12 +39,13 @@ from app.services.sandbox.contract import (
     SandboxBackend,
     SandboxCommandTimeoutError,
     SandboxExecResult,
+    SandboxExecutionError,
     SandboxInstance,
     SandboxResourceSpec,
     SandboxSkillMount,
     scope_workspace_subpath,
 )
-from app.services.sandbox.opensandbox import OpenSandboxBackend
+from app.services.sandbox.opensandbox import OpenSandboxBackend, OpenSandboxInstance
 from app.services.sandbox.sessions import (
     SandboxSessionManager,
     hibernate_expired_sandboxes,
@@ -758,3 +759,194 @@ async def test_native_filesystem_shell_and_output_auto_publish_end_to_end(tmp_pa
                 assert published[0].source_path == "output/sla_summary.md"
         finally:
             await manager.aclose()
+
+
+@pytest.mark.anyio
+async def test_open_readable_file_falls_back_to_sandbox_stream_on_permission_error(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """本地工作区文件可读性探测遇 PermissionError 时，无缝回退到 copy_file_to_local 流式取数并确定性清理临时文件。"""
+    ws_dir = tmp_path / "ws-perm"
+    (ws_dir / "output").mkdir(parents=True, exist_ok=True)
+    target_local = (ws_dir / "output" / "report.bin").resolve()
+    payload = b"header\n" + b"0123456789abcdef" * 4096
+    target_local.write_bytes(payload)
+
+    copy_calls: list[tuple[str, Path, int | None]] = []
+
+    class _StreamFallbackInstance(InMemorySandboxFiles):
+        sandbox_id = "sbx-stream-fb"
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.workspace_dir = ws_dir
+
+        async def copy_file_to_local(
+            self,
+            rel_path: str,
+            dest: Path,
+            *,
+            max_bytes: int | None = None,
+            chunk_size: int = 65536,
+        ) -> int:
+            del chunk_size
+            copy_calls.append((rel_path, dest, max_bytes))
+            if max_bytes is not None and len(payload) > max_bytes:
+                raise ValueError(f"工作区文件超过大小上限（{max_bytes} B）：{rel_path}")
+            dest.write_bytes(payload)
+            return len(payload)
+
+    inst = _StreamFallbackInstance()
+
+    class _FakeManager:
+        def __init__(self) -> None:
+            self.backend = type("B", (), {"backend_name": "opensandbox", "resolve_workspace_host_dir": lambda _self, _k: ws_dir})()
+
+        def has_active_run(self, run_id: str) -> bool:
+            del run_id
+            return True
+
+        def run_skill_revision(self, run_id: str) -> int:
+            del run_id
+            return 0
+
+        async def acquire_for_run(self, *args: object, **kwargs: object) -> object:
+            del args, kwargs
+            return type("H", (), {"instance": inst})()
+
+    run = type(
+        "R",
+        (),
+        {
+            "id": "r-perm-1",
+            "owner_id": 1,
+            "session_id": "s-perm-1",
+            "space_id": None,
+            "parent_run_id": None,
+            "tenant_id": 1,
+        },
+    )()
+    ws_backend = SandboxWorkspaceBackend(
+        manager=_FakeManager(),  # type: ignore[arg-type]
+        sessions=None,  # type: ignore[arg-type]
+        run=run,  # type: ignore[arg-type]
+        settings=AppSettings(),
+    )
+    cap = SandboxWorkspaceCapability(wrap_run_workspace(ws_backend), backend=ws_backend)
+
+    real_os_open = os.open
+
+    def _deny_target_open(path: object, flags: int, *args: object, **kwargs: object) -> int:
+        if isinstance(path, (str, Path)) and Path(path).resolve() == target_local:
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_os_open(path, flags, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr("app.services.sandbox.workspace.os.open", _deny_target_open)
+
+    yielded_path: Path | None = None
+    async with cap.open_readable_file("/workspace/output/report.bin", max_bytes=len(payload) + 1024) as readable:
+        yielded_path = readable
+        assert readable != target_local
+        assert readable.is_file()
+        assert readable.read_bytes() == payload
+
+    assert yielded_path is not None
+    assert not yielded_path.exists()
+    assert len(copy_calls) == 1
+    assert copy_calls[0][0] == "output/report.bin"
+    assert copy_calls[0][1] == yielded_path
+    assert copy_calls[0][2] == len(payload) + 1024
+
+
+@pytest.mark.anyio
+async def test_opensandbox_copy_file_to_local_streams_chunks_and_enforces_max_bytes(tmp_path: Path) -> None:
+    """OpenSandboxInstance.copy_file_to_local 支持分块流式写入、max_bytes 事前/流中校验，并在正常与异常路径均清理暂存文件。"""
+    from opensandbox.exceptions import SandboxException
+
+    stream_calls: list[tuple[str, int]] = []
+    deleted_paths: list[str] = []
+    helper_calls: list[tuple[str, tuple[str, ...]]] = []
+
+    chunks_to_yield: list[bytes] = [b"chunk-1-", b"chunk-2-", b"chunk-3"]
+    stream_error: Exception | None = None
+    reported_byte_size = sum(len(c) for c in chunks_to_yield)
+
+    class _FakeFiles:
+        async def read_bytes_stream(self, path: str, *, chunk_size: int = 65536):
+            stream_calls.append((path, chunk_size))
+
+            async def _gen():
+                for chunk in chunks_to_yield:
+                    yield chunk
+                if stream_error is not None:
+                    raise stream_error
+
+            return _gen()
+
+        async def delete_files(self, paths: list[str]) -> None:
+            deleted_paths.extend(paths)
+
+    fake_sandbox = type("FakeSandbox", (), {"id": "sbx-stream-unit", "files": _FakeFiles()})()
+    inst = OpenSandboxInstance(fake_sandbox)  # type: ignore[arg-type]
+
+    async def _fake_run_fs_helper(
+        subcmd: str,
+        *args: str,
+        envs: dict[str, str] | None = None,
+        action_label: str,
+        timeout_seconds: int = 30,
+    ) -> dict[str, object]:
+        del envs, action_label, timeout_seconds
+        helper_calls.append((subcmd, args))
+        return {"ok": True, "byte_size": reported_byte_size}
+
+    inst._run_fs_helper = _fake_run_fs_helper  # type: ignore[method-assign]
+
+    # 1. 正常分块流式写入并清理 /tmp/.yp-read-*
+    dest_ok = tmp_path / "ok.bin"
+    written = await inst.copy_file_to_local("output/ok.bin", dest_ok, max_bytes=1024, chunk_size=8)
+    assert written == reported_byte_size
+    assert dest_ok.read_bytes() == b"chunk-1-chunk-2-chunk-3"
+    assert len(helper_calls) == 1
+    assert helper_calls[0][0] == "copy_read"
+    stage_path_1 = helper_calls[0][1][2]
+    assert stage_path_1.startswith("/tmp/.yp-read-")
+    assert stream_calls == [(stage_path_1, 8)]
+    assert deleted_paths == [stage_path_1]
+
+    # 2. 元信息 byte_size 超过 max_bytes：提前报错，不触发流式传输，仍清理暂存文件
+    stream_calls.clear()
+    deleted_paths.clear()
+    helper_calls.clear()
+    dest_over_meta = tmp_path / "over_meta.bin"
+    with pytest.raises(ValueError, match="超过大小上限"):
+        await inst.copy_file_to_local("output/big.bin", dest_over_meta, max_bytes=10)
+    assert stream_calls == []
+    assert len(helper_calls) == 1
+    stage_path_2 = helper_calls[0][1][2]
+    assert deleted_paths == [stage_path_2]
+
+    # 3. 流式过程中实际累计字节超过 max_bytes：立即中断并清理暂存文件
+    stream_calls.clear()
+    deleted_paths.clear()
+    helper_calls.clear()
+    reported_byte_size = 5  # 模拟元信息偏小但流式块超限
+    dest_over_stream = tmp_path / "over_stream.bin"
+    with pytest.raises(ValueError, match="超过大小上限"):
+        await inst.copy_file_to_local("output/trick.bin", dest_over_stream, max_bytes=12)
+    assert len(stream_calls) == 1
+    stage_path_3 = helper_calls[0][1][2]
+    assert deleted_paths == [stage_path_3]
+
+    # 4. 流式过程抛 SandboxException：转为 SandboxExecutionError 并清理暂存文件
+    stream_calls.clear()
+    deleted_paths.clear()
+    helper_calls.clear()
+    reported_byte_size = sum(len(c) for c in chunks_to_yield)
+    stream_error = SandboxException("stream broken")
+    dest_err = tmp_path / "err.bin"
+    with pytest.raises(SandboxExecutionError, match="沙箱流式读取文件失败"):
+        await inst.copy_file_to_local("output/err.bin", dest_err, max_bytes=1024)
+    stage_path_4 = helper_calls[0][1][2]
+    assert deleted_paths == [stage_path_4]

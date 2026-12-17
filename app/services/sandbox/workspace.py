@@ -2,12 +2,19 @@
 """基于 pydantic_ai.workspaces 的会话沙箱工作区适配器（支持物理隔离、只读隔离与内容权威分级）。"""
 
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
+import errno
+import os
 import posixpath
 from pathlib import Path, PurePosixPath
 import shlex
+import stat
+import tempfile
 import time
 from typing import Any, Literal
+
+from loguru import logger
 
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.tools import RunContext
@@ -91,6 +98,66 @@ def parse_sandbox_virtual_path(raw_path: str) -> tuple[VirtualRoot, str]:
     if norm.startswith("/skills/"):
         return "skills", normalize_skill_relpath(norm)
     raise PermissionError(f"路径超出沙箱允许边界：{raw_path}")
+
+
+def _create_temp_read_file(suffix: str) -> Path:
+    with tempfile.NamedTemporaryFile(
+        mode="wb",
+        prefix="yp-ws-read-",
+        suffix=suffix,
+        delete=False,
+    ) as tmp:
+        return Path(tmp.name)
+
+
+def _probe_local_workspace_file(
+    ws_dir: Path,
+    rel: str,
+    *,
+    path: str,
+    max_bytes: int | None,
+) -> Path | None:
+    if ws_dir.is_symlink():
+        raise ValueError("工作区根目录不允许为符号链接")
+    ws_root = ws_dir.resolve()
+    if not ws_root.is_dir():
+        return None
+    cur = ws_dir
+    for part in rel.split("/"):
+        cur = cur / part
+        try:
+            seg_st = os.lstat(cur)
+        except (PermissionError, FileNotFoundError) as exc:
+            logger.debug("本地工作区快路径不可用（{}），回退沙箱流式读取：{}", type(exc).__name__, rel)
+            return None
+        if stat.S_ISLNK(seg_st.st_mode):
+            raise ValueError(f"不允许访问符号链接路径：{rel}")
+    resolved = cur.resolve()
+    if not resolved.is_relative_to(ws_root):
+        raise ValueError(f"路径超出工作区目录边界：{rel}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(resolved, flags)
+    except (PermissionError, FileNotFoundError) as exc:
+        logger.debug("本地工作区快路径不可读（{}），回退沙箱流式读取：{}", type(exc).__name__, rel)
+        return None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"不允许访问符号链接路径：{rel}") from None
+        if exc.errno == errno.EISDIR:
+            raise IsADirectoryError(path) from None
+        raise
+    try:
+        st = os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode):
+            raise IsADirectoryError(path)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"目标不是常规文件：{rel}")
+        if max_bytes is not None and st.st_size > max_bytes:
+            raise ValueError(f"工作区文件超过大小上限（{max_bytes} B）：{rel}")
+    finally:
+        os.close(fd)
+    return resolved
 
 
 class SandboxWorkspaceBackend(
@@ -313,6 +380,49 @@ class SandboxWorkspaceBackend(
             return await instance.read_skill_file(rel)
         return await instance.read_file(rel)
 
+    @asynccontextmanager
+    async def open_readable_file(
+        self,
+        path: str,
+        *,
+        max_bytes: int | None = None,
+    ) -> AsyncGenerator[Path, None]:
+        root, rel = parse_sandbox_virtual_path(path)
+        if root == "root" or not rel:
+            raise IsADirectoryError(path)
+        if root == "workspace":
+            ws_dir = self.local_workspace_dir
+            if ws_dir is not None:
+                local_path = await asyncio.to_thread(
+                    _probe_local_workspace_file,
+                    ws_dir,
+                    rel,
+                    path=path,
+                    max_bytes=max_bytes,
+                )
+                if local_path is not None:
+                    yield local_path
+                    return
+        instance = await self._instance()
+        tmp_path = await asyncio.to_thread(_create_temp_read_file, Path(rel).suffix)
+        try:
+            copy_fn = getattr(instance, "copy_file_to_local", None)
+            if root == "workspace" and callable(copy_fn):
+                await copy_fn(rel, tmp_path, max_bytes=max_bytes)
+            else:
+                if root == "input":
+                    data = await instance.read_input_file(rel)
+                elif root == "skills":
+                    data = await instance.read_skill_file(rel)
+                else:
+                    data = await instance.read_file(rel)
+                if max_bytes is not None and len(data) > max_bytes:
+                    raise ValueError(f"工作区文件超过大小上限（{max_bytes} B）：{rel}")
+                await asyncio.to_thread(tmp_path.write_bytes, data)
+            yield tmp_path
+        finally:
+            await asyncio.to_thread(tmp_path.unlink, missing_ok=True)
+
     async def write_bytes(self, path: str, data: bytes) -> None:
         root, rel = parse_sandbox_virtual_path(path)
         if root != "workspace":
@@ -492,6 +602,27 @@ class SandboxWorkspaceCapability(AbstractCapability[Any]):
     @property
     def local_workspace_dir(self) -> Path | None:
         return self._backend.local_workspace_dir if self._backend is not None else None
+
+    @asynccontextmanager
+    async def open_readable_file(
+        self,
+        path: str,
+        *,
+        max_bytes: int | None = None,
+    ) -> AsyncGenerator[Path, None]:
+        if self._backend is not None:
+            async with self._backend.open_readable_file(path, max_bytes=max_bytes) as local_path:
+                yield local_path
+            return
+        data = await self._workspace.read_bytes(path)
+        if max_bytes is not None and len(data) > max_bytes:
+            raise ValueError(f"工作区文件超过大小上限（{max_bytes} B）：{path}")
+        tmp_path = await asyncio.to_thread(_create_temp_read_file, PurePosixPath(path).suffix)
+        try:
+            await asyncio.to_thread(tmp_path.write_bytes, data)
+            yield tmp_path
+        finally:
+            await asyncio.to_thread(tmp_path.unlink, missing_ok=True)
 
     def get_workspace(self, ctx: RunContext[Any], *, ref: WorkspaceRef | None) -> Workspace:
         del ctx, ref

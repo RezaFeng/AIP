@@ -23,6 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm.attributes import set_committed_value
 
 from app.core.custom_exception import CustomException
+from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisibility
 from app.core.enums.run import RunEventType, RunState
 from app.core.settings import ArtifactStorageSettings
@@ -880,6 +881,62 @@ def _hash_and_stat_file(path: Path) -> tuple[int, str]:
     return total, hasher.hexdigest()
 
 
+def hash_local_file(file_path: Path) -> tuple[int, str]:
+    if file_path.is_symlink() or not file_path.is_file():
+        raise ArtifactValidationError("交付文件不存在或不是常规文件")
+    return _hash_and_stat_file(file_path)
+
+
+async def list_published_deliverable_digests(
+    db: AsyncSession,
+    *,
+    owner_id: int,
+    session_id: str | None,
+    space_id: str | None,
+    thread_id: str | None,
+    exclude_run_id: str,
+    isolated_workspace: bool = False,
+) -> set[tuple[str, str]]:
+    """查询同一持久化工作区作用域内历史已完成轮次已发布的交付物 (source_path, sha256) 集合，用于跨轮去重。"""
+    if isolated_workspace:
+        return set()
+    if session_id:
+        scope_filters: list[Any] = [
+            AgentRun.session_id == session_id,
+            or_(AgentRun.parent_run_id.is_(None), AgentRun.workspace_mode != AgentWorkspaceMode.ISOLATED.value),
+        ]
+    elif space_id and thread_id:
+        scope_filters = [
+            AgentRun.space_id == space_id,
+            AgentRun.thread_id == thread_id,
+            AgentRun.parent_run_id.is_(None),
+        ]
+    else:
+        return set()
+
+    now = shanghai_now(naive=True)
+    rows = (
+        await db.execute(
+            select(Artifact.source_path, Artifact.sha256)
+            .join(AgentRun, Artifact.run_id == AgentRun.id)
+            .where(
+                *scope_filters,
+                Artifact.run_id != exclude_run_id,
+                Artifact.owner_id == owner_id,
+                Artifact.state == ArtifactState.READY,
+                Artifact.visibility == ArtifactVisibility.DELIVERABLE.value,
+                Artifact.source_path.is_not(None),
+                Artifact.status == 1,
+                Artifact.is_deleted == 0,
+                or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
+                AgentRun.state == RunState.COMPLETED,
+                AgentRun.is_deleted == 0,
+            )
+        )
+    ).all()
+    return {(row.source_path, row.sha256) for row in rows if row.source_path and row.sha256}
+
+
 async def _stage_generated_artifact_core(
     sessions: async_sessionmaker[AsyncSession],
     run_id: str,
@@ -1130,6 +1187,7 @@ async def stage_generated_artifact_from_path(
     replace_pending: bool = False,
     visibility: ArtifactVisibility = ArtifactVisibility.DELIVERABLE,
     source_path: str | None = None,
+    precomputed_stat: tuple[int, str] | None = None,
     settings: ArtifactStorageSettings | None = None,
     redis_enabled: bool = False,
 ) -> Artifact:
@@ -1138,10 +1196,15 @@ async def stage_generated_artifact_from_path(
     if file_path.is_symlink() or not file_path.is_file():
         raise ArtifactValidationError("交付文件不存在或不是常规文件")
     limit = generated_max_bytes(active)
-    stat_size = file_path.stat().st_size
-    if stat_size <= 0 or stat_size > limit:
-        raise ArtifactValidationError(f"生成文件为空或超过 {limit // (1024 * 1024)} MiB")
-    byte_size, digest = await asyncio.to_thread(_hash_and_stat_file, file_path)
+    if precomputed_stat is not None:
+        byte_size, digest = precomputed_stat
+        if byte_size <= 0 or byte_size > limit:
+            raise ArtifactValidationError(f"生成文件为空或超过 {limit // (1024 * 1024)} MiB")
+    else:
+        stat_size = file_path.stat().st_size
+        if stat_size <= 0 or stat_size > limit:
+            raise ArtifactValidationError(f"生成文件为空或超过 {limit // (1024 * 1024)} MiB")
+        byte_size, digest = await asyncio.to_thread(_hash_and_stat_file, file_path)
     return await _stage_generated_artifact_core(
         sessions,
         run_id,

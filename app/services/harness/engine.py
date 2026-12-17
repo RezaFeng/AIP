@@ -846,6 +846,13 @@ async def handle_execution_exception(ctx: RunExecutionContext, exc: BaseExceptio
                 **snapshot_kwargs,
             )
     reason, _status = classify_model_failure(exc)
+    if reason == "runtime_error":
+        logger.opt(exception=exc).error(
+            "运行执行发生未预期内部异常 run_id={} phase={} err={}",
+            ctx.run_id,
+            ctx.run.execution_phase,
+            type(exc).__name__,
+        )
     return await finish_interrupted(
         ctx.sessions,
         ctx.run_id,
