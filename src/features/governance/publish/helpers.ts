@@ -93,14 +93,14 @@ export function extractPolicyTags(
   const tags: string[] = [];
   if (payload.selection_mode === 'selected') {
     const names = Array.isArray(payload.allowed_tool_names) ? payload.allowed_tool_names : [];
-    tags.push(`白名单 ${names.length} 项工具`);
+    tags.push(`指定 ${names.length} 项工具`);
   }
   const tier = payload.access_tier;
   if (typeof tier === 'string' && tier in APPROVAL_MODE_LABELS) {
     tags.push(`执行权限：${APPROVAL_MODE_LABELS[tier as keyof typeof APPROVAL_MODE_LABELS]}`);
   }
   if (payload.allow_credentials === true) {
-    tags.push('权限来源：共享静态凭据');
+    tags.push('权限来源：共享我的凭据');
   }
   return tags;
 }

@@ -1,5 +1,5 @@
 import { useMutation } from '@tanstack/react-query';
-import { AlertTriangle, Clock3, ExternalLink, Send, ShieldCheck } from 'lucide-react';
+import { ChevronDown, Clock3, Send, ShieldCheck } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import {
@@ -9,11 +9,11 @@ import {
   type ResourceGrant,
 } from '@/api/governance';
 import { confirmDialog } from '@/components/ConfirmDialog';
-import { InfoPanel, type InfoItem } from '@/components/InfoPanel';
 import { SegmentedControl } from '@/components/SegmentedControl';
-import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
+import { Alert, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import {
@@ -26,16 +26,11 @@ import {
 } from '@/components/ui/sheet';
 import { Textarea } from '@/components/ui/textarea';
 import { usePermissions } from '@/features/auth/permissions';
-import {
-  OwnerScopeBadge,
-  PublishStatusBadge,
-  RESOURCE_TYPE_LABELS,
-  shareScopeLabel,
-} from './labels';
+import { cn } from '@/lib/utils';
+import { OwnerScopeBadge, PublishStatusBadge, RESOURCE_TYPE_LABELS } from './labels';
 import { useMessageCenterStore } from './messageCenterStore';
-import { ActiveGrantsSection } from './publish/ActiveGrantsSection';
-import { GrantBuilderSection } from './publish/GrantBuilderSection';
 import { PreviewResultPanel } from './publish/PreviewResultPanel';
+import { ShareScopeSection } from './publish/ShareScopeSection';
 import type { PublishableAsset, PublishLayer, StagedGrant } from './publish/types';
 import { useRefreshGovernance, useResourceGrants } from './queries';
 
@@ -49,7 +44,7 @@ interface Props {
   onChanged?: () => void | Promise<void>;
 }
 
-/** 统一「发布与共享授权」抽屉（600px，覆盖 AI员工 / 技能 / 连接器 / 模型）。 */
+/** 统一「发布与共享」抽屉（600px，覆盖 AI员工 / 技能 / 连接器 / 模型）。 */
 export function PublishGrantDrawer({ open, asset, sessionKey, onOpenChange, onChanged }: Props) {
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
@@ -102,6 +97,7 @@ function PublishGrantBody({
   const [stagedGrants, setStagedGrants] = useState<StagedGrant[]>([]);
   const [reason, setReason] = useState('');
   const [externalOaRef, setExternalOaRef] = useState('');
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [preview, setPreview] = useState<PublicationPreviewResult>();
 
   const handleLayerChange = (next: PublishLayer) => {
@@ -208,7 +204,7 @@ function PublishGrantBody({
     onSuccess: async (result) => {
       await Promise.all([refreshGovernance(), onChanged?.()]);
       toast.success(
-        `已下架发布（撤销 ${result.revoked_grants} 条授权${result.cancelled_tickets > 0 ? `，撤回 ${result.cancelled_tickets} 张审批单` : ''}）`,
+        `已停止公开（撤销 ${result.revoked_grants} 条授权${result.cancelled_tickets > 0 ? `，撤回 ${result.cancelled_tickets} 张审批单` : ''}）`,
       );
       onClose();
     },
@@ -231,9 +227,9 @@ function PublishGrantBody({
 
   const handleUnpublish = () => {
     void confirmDialog({
-      title: `下架「${asset.name}」的${publishLayer === 'platform' ? '平台级' : '单位级'}发布？`,
-      description: '下架后将撤销当前层的全部共享授权，并撤回关联的待审工单，仅创建者本人可用。',
-      confirmText: '确认下架',
+      title: `停止公开「${asset.name}」的${publishLayer === 'platform' ? '平台共享' : '本单位分发'}？`,
+      description: '停止公开后将撤销当前层的全部共享授权，并撤回关联的待审工单，仅创建者本人可用。',
+      confirmText: '确认停止公开',
       destructive: true,
       onConfirm: async () => {
         await unpublishMutation.mutateAsync();
@@ -241,38 +237,27 @@ function PublishGrantBody({
     });
   };
 
-  const statusItems: InfoItem[] = [
-    {
-      key: 'owner',
-      label: '归属层级',
-      value: <OwnerScopeBadge scope={asset.ownerScope} />,
-    },
-    {
-      key: 'status',
-      label: '发布状态',
-      value: <PublishStatusBadge status={asset.publishStatus} version={asset.publishedVersion} />,
-    },
-    {
-      key: 'share',
-      label: '共享范围',
-      value: shareScopeLabel(asset.shareScope),
-    },
-    {
-      key: 'version',
-      label: '已发布版本',
-      value: asset.publishedVersion != null ? `v${asset.publishedVersion}` : '未发布',
-    },
-  ];
-
+  const showVersionBar = asset.publishedVersion != null || asset.hasUnpublishedChanges;
   const canUnpublish = canOperate && (asset.publishStatus !== 'draft' || layerGrants.length > 0);
   const busy = submitMutation.isPending || unpublishMutation.isPending || revokeMutation.isPending;
+
+  const submitLabel =
+    preview?.mode === 'approval_required'
+      ? '提交审批'
+      : asset.hasUnpublishedChanges
+        ? '发布更新'
+        : '发布生效';
 
   return (
     <>
       <SheetHeader className="shrink-0 border-b border-border px-6 py-4 pr-12">
         <div className="flex flex-col gap-2">
-          <SheetTitle className="truncate">{asset.name}</SheetTitle>
           <div className="flex flex-wrap items-center gap-2">
+            <SheetTitle>发布与共享</SheetTitle>
+            <PublishStatusBadge status={asset.publishStatus} version={asset.publishedVersion} />
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="truncate text-sm font-medium text-foreground">{asset.name}</span>
             <Badge
               variant="outline"
               className="border-border bg-secondary font-normal text-muted-foreground"
@@ -280,28 +265,48 @@ function PublishGrantBody({
               {RESOURCE_TYPE_LABELS[asset.resourceType]}
             </Badge>
             <OwnerScopeBadge scope={asset.ownerScope} />
-            <PublishStatusBadge status={asset.publishStatus} version={asset.publishedVersion} />
           </div>
         </div>
         <SheetDescription className="sr-only">
-          管理资产的发布版本、共享授权范围、审批预检与下架操作
+          管理资产的发布版本、共享授权范围、审批预检与停止公开操作
         </SheetDescription>
       </SheetHeader>
 
       <div className="min-h-0 flex-1 overflow-y-auto px-6 py-6">
         <div className="flex flex-col gap-6">
-          <InfoPanel items={statusItems} />
-
-          {asset.hasUnpublishedChanges && (
-            <Alert className="border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-foreground">
-              <AlertTriangle className="text-[var(--nw-warning)]" />
-              <AlertTitle className="line-clamp-none text-[var(--nw-warning-strong)]">
-                当前有未发布的草稿更新
-              </AlertTitle>
-              <AlertDescription className="text-foreground">
-                私有更新不影响他人，点击发布更新同步共享
-              </AlertDescription>
-            </Alert>
+          {showVersionBar && (
+            <div
+              className={cn(
+                'flex flex-col gap-2 rounded-lg border px-4 py-3',
+                asset.hasUnpublishedChanges
+                  ? 'border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)]'
+                  : 'border-border bg-[var(--nw-surface-muted)]',
+              )}
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                {asset.publishedVersion != null && (
+                  <Badge
+                    variant="outline"
+                    className="border-border bg-card font-normal text-foreground"
+                  >
+                    线上版本 v{asset.publishedVersion}
+                  </Badge>
+                )}
+                {asset.hasUnpublishedChanges && (
+                  <Badge
+                    variant="outline"
+                    className="border-[var(--nw-warning-border)] bg-card font-normal text-[var(--nw-warning-strong)]"
+                  >
+                    当前草稿
+                  </Badge>
+                )}
+              </div>
+              <p className="text-xs text-foreground">
+                {asset.hasUnpublishedChanges
+                  ? '私有更新不影响他人，点击发布更新同步共享'
+                  : '当前内容与线上共享版本一致'}
+              </p>
+            </div>
           )}
 
           {asset.pendingTicketId && (
@@ -322,7 +327,6 @@ function PublishGrantBody({
                   }}
                 >
                   查看审批单
-                  <ExternalLink className="size-3" />
                 </Button>
               </div>
             </Alert>
@@ -336,8 +340,8 @@ function PublishGrantBody({
                 onChange={handleLayerChange}
                 aria-label="发布层级"
                 options={[
-                  { value: 'platform', label: '平台级统发' },
-                  { value: 'tenant', label: '当前单位二次分发' },
+                  { value: 'platform', label: '平台共享' },
+                  { value: 'tenant', label: '本单位分发' },
                 ]}
               />
             </div>
@@ -347,36 +351,31 @@ function PublishGrantBody({
             <Alert className="border-border bg-muted/60 text-foreground">
               <ShieldCheck className="text-primary" />
               <AlertTitle className="line-clamp-none">
-                该资产归属平台，当前可在本单位内执行二次分发授权
+                该资产归属平台，当前可在本单位内执行本单位分发授权
               </AlertTitle>
             </Alert>
           )}
 
-          <ActiveGrantsSection
-            resourceType={asset.resourceType}
-            grants={layerGrants}
+          <ShareScopeSection
+            asset={asset}
+            publishLayer={publishLayer}
+            activeGrants={layerGrants}
             loading={grantsQuery.isPending}
             canOperate={canOperate}
             busy={busy}
-            onRevoke={handleRevoke}
+            keepExistingGrants={keepExistingGrants}
+            onKeepExistingChange={(checked) => {
+              setKeepExistingGrants(checked);
+              setPreview(undefined);
+            }}
+            stagedGrants={stagedGrants}
+            onAddGrant={handleAddGrant}
+            onRemoveGrant={handleRemoveGrant}
+            onRevokeGrant={handleRevoke}
           />
 
           {canOperate && (
             <>
-              <GrantBuilderSection
-                asset={asset}
-                publishLayer={publishLayer}
-                layerGrantsCount={layerGrants.length}
-                keepExistingGrants={keepExistingGrants}
-                onKeepExistingChange={(checked) => {
-                  setKeepExistingGrants(checked);
-                  setPreview(undefined);
-                }}
-                stagedGrants={stagedGrants}
-                onAddGrant={handleAddGrant}
-                onRemoveGrant={handleRemoveGrant}
-              />
-
               <section className="flex flex-col gap-3">
                 <div className="flex flex-col gap-2">
                   <Label htmlFor="pub-reason">发布说明</Label>
@@ -390,16 +389,37 @@ function PublishGrantBody({
                   />
                 </div>
 
-                <div className="flex flex-col gap-2">
-                  <Label htmlFor="pub-oa-ref">外部 OA 审批单号</Label>
-                  <Input
-                    id="pub-oa-ref"
-                    maxLength={128}
-                    value={externalOaRef}
-                    onChange={(e) => setExternalOaRef(e.target.value)}
-                    placeholder="可选，例如 OA-2026-0001"
-                  />
-                </div>
+                <Collapsible open={advancedOpen} onOpenChange={setAdvancedOpen}>
+                  <CollapsibleTrigger className="flex cursor-pointer items-center gap-1.5 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground">
+                    <ChevronDown
+                      className={cn(
+                        'size-3.5 transition-transform duration-150',
+                        advancedOpen && 'rotate-180',
+                      )}
+                    />
+                    <span>高级选项（外部 OA 单号）</span>
+                    {!advancedOpen && externalOaRef.trim() && (
+                      <Badge
+                        variant="outline"
+                        className="border-border bg-secondary font-mono font-normal text-foreground"
+                      >
+                        {externalOaRef.trim()}
+                      </Badge>
+                    )}
+                  </CollapsibleTrigger>
+                  <CollapsibleContent className="pt-2">
+                    <div className="flex flex-col gap-2">
+                      <Label htmlFor="pub-oa-ref">外部 OA 审批单号</Label>
+                      <Input
+                        id="pub-oa-ref"
+                        maxLength={128}
+                        value={externalOaRef}
+                        onChange={(e) => setExternalOaRef(e.target.value)}
+                        placeholder="可选，例如 OA-2026-0001"
+                      />
+                    </div>
+                  </CollapsibleContent>
+                </Collapsible>
               </section>
 
               <section className="flex flex-col gap-3">
@@ -434,7 +454,7 @@ function PublishGrantBody({
               className="border-[var(--nw-error-border)] text-[var(--nw-error)] hover:bg-[var(--nw-error-bg)]"
               onClick={handleUnpublish}
             >
-              下架发布
+              停止公开
             </Button>
           )}
         </div>
@@ -450,7 +470,7 @@ function PublishGrantBody({
               onClick={() => submitMutation.mutate()}
             >
               <Send className="size-3.5" />
-              {asset.hasUnpublishedChanges ? '发布更新' : '提交发布'}
+              {submitLabel}
             </Button>
           )}
         </div>
