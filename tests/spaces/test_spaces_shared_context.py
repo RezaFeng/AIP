@@ -31,6 +31,7 @@ from app.services.sandbox.contract import SandboxExecResult
 from app.services.sandbox.sessions import hibernate_expired_sandboxes, resolve_sandbox_scope
 from app.services.spaces.hooks import _space_run_context_provider
 from app.services.worker.queue import DatabaseRunQueue
+from tests.spaces._helpers import publish_to_tenant
 from tests.support.models import ScriptedChatModel, ai_text
 from tests.support.artifacts import StaticCodeSandbox
 from tests.support.v2 import TestUserSpec, v2_test_env
@@ -64,7 +65,6 @@ async def test_space_shared_files_is_latest_fifo_queue_and_persistent_sandbox_pr
                     "name": "方案审核专家",
                     "system_prompt": "你是方案审核专家",
                     "default_model_id": 1,
-                    "visibility": "private",
                     "builtin_capabilities": ["code_execution"],
                 },
             )
@@ -245,7 +245,7 @@ async def test_space_context_newest_first_24k_trim_watermark_and_approval_all_bl
             await client.post(
                 "/api/v2/agents",
                 headers=alice_h,
-                json={"name": "审批测试专员", "system_prompt": "你是审批测试专员", "default_model_id": 1, "visibility": "public"},
+                json={"name": "审批测试专员", "system_prompt": "你是审批测试专员", "default_model_id": 1},
             )
         ).json()["id"]
         async with env.sessions.begin() as db:
@@ -276,6 +276,7 @@ async def test_space_context_newest_first_24k_trim_watermark_and_approval_all_bl
                 )
             )
             db.add(AgentMcpConnection(agent_id=spec_id, connection_id=conn_id, status=1, is_deleted=0))
+        await publish_to_tenant(client, alice_h, "agent", spec_id)
 
         space_id = (
             await client.post(

@@ -37,6 +37,7 @@ from app.services.spaces.service import (
     SPACE_ASSISTANT_BUILTIN_CAPABILITIES,
     allocate_space_seq,
 )
+from tests.spaces._helpers import publish_to_tenant
 from tests.support.v2 import TestUserSpec, v2_test_env
 
 _USERS = (
@@ -95,9 +96,10 @@ async def test_ambient_router_config_structured_dispatch_and_debounce(tmp_path: 
             await client.post(
                 "/api/v2/agents",
                 headers=alice_h,
-                json={"name": "负荷分析专家", "system_prompt": "你是负荷专家", "default_model_id": 1, "visibility": "public"},
+                json={"name": "负荷分析专家", "system_prompt": "你是负荷专家", "default_model_id": 1},
             )
         ).json()["id"]
+        await publish_to_tenant(client, alice_h, "agent", spec_id)
 
         created = await client.post(
             "/api/v2/spaces",
@@ -282,9 +284,10 @@ async def test_router_uses_disabled_thinking_mode_and_per_turn_thinking_override
             await client.post(
                 "/api/v2/agents",
                 headers=alice_h,
-                json={"name": "产品经理", "system_prompt": "擅长产品设计", "default_model_id": 1, "visibility": "public"},
+                json={"name": "产品经理", "system_prompt": "擅长产品设计", "default_model_id": 1},
             )
         ).json()["id"]
+        await publish_to_tenant(client, alice_h, "agent", spec_id)
 
         created = await client.post(
             "/api/v2/spaces",
@@ -319,7 +322,7 @@ async def test_router_uses_disabled_thinking_mode_and_per_turn_thinking_override
                 "topic_title": "产品设计咨询",
             }
             return TestModel(
-                custom_output_text=json.dumps(payload, ensure_ascii=False),
+                custom_output_args=payload,
             )
 
         monkeypatch.setattr(space_router, "build_chat_model", _fake_build_chat_model)
@@ -443,11 +446,15 @@ async def test_router_hardening_closed_target_ref_fencing_prompted_output_suppre
 
     monkeypatch.setattr(space_router, "build_chat_model", _stub_build_chat_model)
     fake_provider = SimpleNamespace(id=1, kind="openai_chat")
-    model_no_so = SimpleNamespace(id=10, verified_capabilities=["text", "tools"], capability_overrides={})
+    model_no_so = SimpleNamespace(
+        id=10,
+        external_id="custom-plain-model",
+        capability_overrides={ModelCapability.STRUCTURED_OUTPUT.value: False},
+    )
     model_with_so = SimpleNamespace(
         id=11,
-        verified_capabilities=["text", "tools", ModelCapability.STRUCTURED_OUTPUT.value],
-        capability_overrides={},
+        external_id="custom-structured-model",
+        capability_overrides={ModelCapability.STRUCTURED_OUTPUT.value: True},
     )
 
     _m1, out1 = _build_router_model_and_output(
@@ -484,9 +491,10 @@ async def test_router_hardening_closed_target_ref_fencing_prompted_output_suppre
             await client.post(
                 "/api/v2/agents",
                 headers=alice_h,
-                json={"name": "法务顾问", "system_prompt": "你是法务顾问", "default_model_id": 1, "visibility": "public"},
+                json={"name": "法务顾问", "system_prompt": "你是法务顾问", "default_model_id": 1},
             )
         ).json()["id"]
+        await publish_to_tenant(client, alice_h, "agent", spec_id)
 
         created = await client.post(
             "/api/v2/spaces",

@@ -35,6 +35,7 @@ from app.services.spaces.service import allocate_space_seq
 from app.services.spaces.streaming import space_stream_key
 from app.services.spaces.timeline import dispatch_ambient_space_targets
 from app.services.worker.runtime import BackgroundJobPool, JobSpec
+from tests.spaces._helpers import publish_to_tenant
 from tests.support.models import ScriptedChatModel, ai_text
 from tests.support.v2 import TestUserSpec, v2_test_env
 
@@ -65,9 +66,10 @@ async def test_quote_reply_to_agent_continues_session_and_post_agent_ack_reaches
             await client.post(
                 "/api/v2/agents",
                 headers=alice_h,
-                json={"name": "产品经理", "system_prompt": "擅长产品设计", "default_model_id": 1, "visibility": "public"},
+                json={"name": "产品经理", "system_prompt": "擅长产品设计", "default_model_id": 1},
             )
         ).json()["id"]
+        await publish_to_tenant(client, alice_h, "agent", spec_id)
 
         created = await client.post(
             "/api/v2/spaces",
@@ -190,7 +192,7 @@ async def test_quote_reply_to_agent_continues_session_and_post_agent_ack_reaches
             space_router,
             "build_chat_model",
             lambda *a, **kw: TestModel(
-                custom_output_text=json.dumps(ack_payload, ensure_ascii=False),
+                custom_output_args=ack_payload,
             ),
         )
         dispatched_targets: list[str] = []
@@ -231,9 +233,10 @@ async def test_explicit_mentions_return_201_immediately_and_route_concurrently_i
             await client.post(
                 "/api/v2/agents",
                 headers=alice_h,
-                json={"name": "财务专家", "system_prompt": "你是财务专家", "default_model_id": 1, "visibility": "public"},
+                json={"name": "财务专家", "system_prompt": "你是财务专家", "default_model_id": 1},
             )
         ).json()["id"]
+        await publish_to_tenant(client, alice_h, "agent", spec_id)
 
         space_id = (
             await client.post(
@@ -470,9 +473,10 @@ async def test_quote_reply_mention_only_smart_assist_automation_and_disabled_spe
             await client.post(
                 "/api/v2/agents",
                 headers=alice_h,
-                json={"name": "法务专家", "system_prompt": "你是法务专家", "default_model_id": 1, "visibility": "public"},
+                json={"name": "法务专家", "system_prompt": "你是法务专家", "default_model_id": 1},
             )
         ).json()["id"]
+        await publish_to_tenant(client, alice_h, "agent", spec_id)
         space_id = (
             await client.post(
                 "/api/v2/spaces",

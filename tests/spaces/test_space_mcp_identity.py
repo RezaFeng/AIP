@@ -14,15 +14,13 @@ import pytest
 from sqlalchemy import select
 
 from app.core.credentials import encrypt_credentials
-from app.core.enums.common import UserRole, Visibility
-from app.core.enums.governance import GrantAccessLevel, GranteeType, ResourceType
+from app.core.enums.common import UserRole
 from app.core.enums.mcp import McpAuthType, McpSelectionMode, McpTransport, McpUserBindingMode
 from app.core.enums.run import RunState
 from app.core.enums.space import SpaceAgentAccessTier
 from app.core.enums.tool import ToolApprovalMode, ToolEffect
 from app.core.settings import AppSettings, RunRuntimeSettings
 from app.models.agent import AgentConfig
-from app.models.governance import ResourceGrant
 from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionTool, McpUserCredential, RunMcpTool
 from app.models.run import AgentRun
 from app.models.space import CollabMessage, CollabSpace
@@ -41,6 +39,7 @@ from app.services.spaces.router import AmbientTargetDecision, build_space_blackb
 from app.services.spaces.timeline import dispatch_ambient_space_targets
 from app.services.sessions.workspace_tasks import _make_dispatch_workspace_task_tool
 from app.services.tools.registry import ToolContext, bind_tool_context
+from tests.spaces._helpers import publish_to_tenant
 from tests.support.v2 import TestUserSpec, v2_test_env
 
 _USERS = (
@@ -63,7 +62,6 @@ def _make_conn(
     conn_id: int,
     owner_id: int,
     name: str,
-    visibility: Visibility = Visibility.PRIVATE,
     auth_type: McpAuthType = McpAuthType.BEARER,
     secret: str | None = None,
     user_binding_mode: McpUserBindingMode = McpUserBindingMode.NONE,
@@ -71,7 +69,6 @@ def _make_conn(
     share_credentials: bool = False,
     approval_mode: ToolApprovalMode = ToolApprovalMode.AUTO_APPROVE,
 ) -> McpConnection:
-    del visibility
     return McpConnection(
         id=conn_id,
         owner_id=owner_id,
@@ -89,21 +86,6 @@ def _make_conn(
         enabled=True,
         approval_mode=approval_mode.value,
         share_credentials=share_credentials,
-        is_deleted=0,
-        status=1,
-    )
-
-
-def _make_public_grant(conn_id: int, owner_id: int = _BOB_ID) -> ResourceGrant:
-    return ResourceGrant(
-        tenant_id=1,
-        resource_type=ResourceType.MCP_CONNECTION.value,
-        resource_id=conn_id,
-        grantee_type=GranteeType.TENANT.value,
-        grantee_id="1",
-        access_level=GrantAccessLevel.USE.value,
-        policy_payload={"selection_mode": McpSelectionMode.ALL.value},
-        granted_by_user_id=owner_id,
         is_deleted=0,
         status=1,
     )
@@ -155,7 +137,6 @@ async def test_space_specialist_pairing_code_and_static_dual_actor_direct_and_am
                 "name": "产品经理",
                 "system_prompt": "你是产品经理",
                 "default_model_id": 1,
-                "visibility": "public",
             },
         )
         assert agent_resp.status_code == 201, agent_resp.text
@@ -167,7 +148,6 @@ async def test_space_specialist_pairing_code_and_static_dual_actor_direct_and_am
                 conn_id=501,
                 owner_id=_BOB_ID,
                 name="PublicBrowser",
-                visibility=Visibility.PUBLIC,
                 secret="master-browser-hmac-501",
                 user_binding_mode=McpUserBindingMode.PAIRING_CODE,
                 propagate_user_identity=True,
@@ -178,7 +158,6 @@ async def test_space_specialist_pairing_code_and_static_dual_actor_direct_and_am
                 conn_id=502,
                 owner_id=_BOB_ID,
                 name="SharedBrowser",
-                visibility=Visibility.PRIVATE,
                 secret="master-browser-hmac-502",
                 user_binding_mode=McpUserBindingMode.PAIRING_CODE,
                 propagate_user_identity=True,
@@ -189,7 +168,6 @@ async def test_space_specialist_pairing_code_and_static_dual_actor_direct_and_am
                 conn_id=503,
                 owner_id=_BOB_ID,
                 name="StaticService",
-                visibility=Visibility.PRIVATE,
                 secret="bob-static-service-token",
                 user_binding_mode=McpUserBindingMode.NONE,
                 propagate_user_identity=False,
@@ -203,19 +181,6 @@ async def test_space_specialist_pairing_code_and_static_dual_actor_direct_and_am
                     _make_tool(tool_id=601, conn_id=501, remote_name="browser_tab_open", effect=ToolEffect.WRITE, description="打开浏览器标签页"),
                     _make_tool(tool_id=602, conn_id=502, remote_name="browser_click", effect=ToolEffect.WRITE, description="点击页面元素"),
                     _make_tool(tool_id=603, conn_id=503, remote_name="query_metrics", effect=ToolEffect.READ, description="查询业务指标"),
-                    _make_public_grant(501, _BOB_ID),
-                    ResourceGrant(
-                        tenant_id=1,
-                        resource_type=ResourceType.MCP_CONNECTION.value,
-                        resource_id=502,
-                        grantee_type=GranteeType.USER.value,
-                        grantee_id=str(_ALICE_ID),
-                        access_level=GrantAccessLevel.USE.value,
-                        policy_payload={"selection_mode": McpSelectionMode.ALL.value, "allow_credentials": False},
-                        granted_by_user_id=_BOB_ID,
-                        is_deleted=0,
-                        status=1,
-                    ),
                     AgentMcpConnection(
                         agent_id=pm_agent_id,
                         connection_id=501,
@@ -245,6 +210,28 @@ async def test_space_specialist_pairing_code_and_static_dual_actor_direct_and_am
                     ),
                 ]
             )
+
+        await publish_to_tenant(
+            env.client,
+            bob_h,
+            "mcp_connection",
+            501,
+            grants=[{"grantee_type": "tenant", "grantee_id": "1", "policy_payload": {"selection_mode": McpSelectionMode.ALL.value}}],
+        )
+        await publish_to_tenant(
+            env.client,
+            bob_h,
+            "mcp_connection",
+            502,
+            grants=[
+                {
+                    "grantee_type": "user",
+                    "grantee_id": str(_ALICE_ID),
+                    "policy_payload": {"selection_mode": McpSelectionMode.ALL.value, "allow_credentials": False},
+                }
+            ],
+        )
+        await publish_to_tenant(env.client, bob_h, "agent", pm_agent_id)
 
         # Bob 创建协作空间并入驻「产品经理」（standard 权限）
         space_resp = await env.client.post(
@@ -401,7 +388,7 @@ async def test_space_specialist_carol_gracefully_skips_private_unshared_per_user
         agent_resp = await env.client.post(
             "/api/v2/agents",
             headers=bob_h,
-            json={"name": "产品经理", "system_prompt": "你是产品经理", "default_model_id": 1, "visibility": "public"},
+            json={"name": "产品经理", "system_prompt": "你是产品经理", "default_model_id": 1},
         )
         assert agent_resp.status_code == 201
         pm_agent_id = int(agent_resp.json()["id"])
@@ -411,7 +398,6 @@ async def test_space_specialist_carol_gracefully_skips_private_unshared_per_user
                 conn_id=511,
                 owner_id=_BOB_ID,
                 name="PublicBrowser",
-                visibility=Visibility.PUBLIC,
                 secret="master-browser-511",
                 user_binding_mode=McpUserBindingMode.PAIRING_CODE,
                 propagate_user_identity=True,
@@ -420,7 +406,6 @@ async def test_space_specialist_carol_gracefully_skips_private_unshared_per_user
                 conn_id=512,
                 owner_id=_BOB_ID,
                 name="BobPrivateBrowser",
-                visibility=Visibility.PRIVATE,
                 secret="bob-private-browser-512",
                 user_binding_mode=McpUserBindingMode.PAIRING_CODE,
                 propagate_user_identity=True,
@@ -429,7 +414,6 @@ async def test_space_specialist_carol_gracefully_skips_private_unshared_per_user
                 conn_id=513,
                 owner_id=_BOB_ID,
                 name="StaticService",
-                visibility=Visibility.PRIVATE,
                 secret="bob-static-513",
                 share_credentials=True,
             )
@@ -438,7 +422,6 @@ async def test_space_specialist_carol_gracefully_skips_private_unshared_per_user
             db.add_all(
                 [
                     _make_tool(tool_id=611, conn_id=511, remote_name="browser_tab_open", effect=ToolEffect.WRITE),
-                    _make_public_grant(511, _BOB_ID),
                     _make_tool(tool_id=612, conn_id=512, remote_name="private_browser_exec", effect=ToolEffect.WRITE),
                     _make_tool(tool_id=613, conn_id=513, remote_name="query_metrics", effect=ToolEffect.READ),
                     AgentMcpConnection(
@@ -470,6 +453,15 @@ async def test_space_specialist_carol_gracefully_skips_private_unshared_per_user
                     ),
                 ]
             )
+
+        await publish_to_tenant(
+            env.client,
+            bob_h,
+            "mcp_connection",
+            511,
+            grants=[{"grantee_type": "tenant", "grantee_id": "1", "policy_payload": {"selection_mode": McpSelectionMode.ALL.value}}],
+        )
+        await publish_to_tenant(env.client, bob_h, "agent", pm_agent_id)
 
         space_resp = await env.client.post(
             "/api/v2/spaces",
@@ -556,7 +548,7 @@ async def test_space_specialist_user_secret_strict_isolation(
         agent_resp = await env.client.post(
             "/api/v2/agents",
             headers=bob_h,
-            json={"name": "代码助手", "system_prompt": "你是代码助手", "default_model_id": 1, "visibility": "public"},
+            json={"name": "代码助手", "system_prompt": "你是代码助手", "default_model_id": 1},
         )
         assert agent_resp.status_code == 201
         agent_id = int(agent_resp.json()["id"])
@@ -566,7 +558,6 @@ async def test_space_specialist_user_secret_strict_isolation(
                 conn_id=521,
                 owner_id=_BOB_ID,
                 name="GitLabPersonal",
-                visibility=Visibility.PUBLIC,
                 secret=None,
                 user_binding_mode=McpUserBindingMode.USER_SECRET,
                 propagate_user_identity=False,
@@ -576,7 +567,6 @@ async def test_space_specialist_user_secret_strict_isolation(
             db.add_all(
                 [
                     _make_tool(tool_id=621, conn_id=521, remote_name="list_mrs", effect=ToolEffect.READ),
-                    _make_public_grant(521, _BOB_ID),
                     # Bob 与 Alice 各自绑定个人密钥；Carol 未绑定
                     McpUserCredential(
                         tenant_id=1,
@@ -605,6 +595,15 @@ async def test_space_specialist_user_secret_strict_isolation(
                     ),
                 ]
             )
+
+        await publish_to_tenant(
+            env.client,
+            bob_h,
+            "mcp_connection",
+            521,
+            grants=[{"grantee_type": "tenant", "grantee_id": "1", "policy_payload": {"selection_mode": McpSelectionMode.ALL.value}}],
+        )
+        await publish_to_tenant(env.client, bob_h, "agent", agent_id)
 
         space_resp = await env.client.post(
             "/api/v2/spaces",
@@ -677,7 +676,7 @@ async def test_dispatch_space_task_via_assistant_preserves_caller_identity(
         agent_resp = await env.client.post(
             "/api/v2/agents",
             headers=bob_h,
-            json={"name": "产品经理", "system_prompt": "你是产品经理", "default_model_id": 1, "visibility": "public"},
+            json={"name": "产品经理", "system_prompt": "你是产品经理", "default_model_id": 1},
         )
         assert agent_resp.status_code == 201
         pm_agent_id = int(agent_resp.json()["id"])
@@ -687,7 +686,6 @@ async def test_dispatch_space_task_via_assistant_preserves_caller_identity(
                 conn_id=531,
                 owner_id=_BOB_ID,
                 name="PublicBrowser",
-                visibility=Visibility.PUBLIC,
                 secret="master-browser-531",
                 user_binding_mode=McpUserBindingMode.PAIRING_CODE,
                 propagate_user_identity=True,
@@ -697,7 +695,6 @@ async def test_dispatch_space_task_via_assistant_preserves_caller_identity(
             db.add_all(
                 [
                     _make_tool(tool_id=631, conn_id=531, remote_name="browser_tab_open", effect=ToolEffect.WRITE),
-                    _make_public_grant(531, _BOB_ID),
                     AgentMcpConnection(
                         agent_id=pm_agent_id,
                         connection_id=531,
@@ -709,6 +706,15 @@ async def test_dispatch_space_task_via_assistant_preserves_caller_identity(
                     ),
                 ]
             )
+
+        await publish_to_tenant(
+            env.client,
+            bob_h,
+            "mcp_connection",
+            531,
+            grants=[{"grantee_type": "tenant", "grantee_id": "1", "policy_payload": {"selection_mode": McpSelectionMode.ALL.value}}],
+        )
+        await publish_to_tenant(env.client, bob_h, "agent", pm_agent_id)
 
         space_resp = await env.client.post(
             "/api/v2/spaces",

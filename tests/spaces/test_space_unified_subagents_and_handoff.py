@@ -39,6 +39,7 @@ from app.services.spaces.timeline import (
 )
 from app.services.tools.assembly import make_worker_tool_resolver
 from app.services.worker.queue import DatabaseRunQueue
+from tests.spaces._helpers import publish_to_tenant
 from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls
 from tests.support.v2 import TestUserSpec, v2_test_env
 
@@ -70,10 +71,10 @@ async def test_space_assistant_subagent_tree_approval_bubbling_and_deliverable_a
                     "description": "负责深入数据检索与报告产出",
                     "system_prompt": "你是数据研究员",
                     "default_model_id": 1,
-                    "visibility": "public",
                 },
             )
         ).json()["id"]
+        await publish_to_tenant(client, alice_h, "agent", spec_id)
         space_id = (
             await client.post(
                 "/api/v2/spaces",
@@ -297,9 +298,10 @@ async def test_space_assistant_ambient_delegation_forces_readonly(tmp_path: Path
             await client.post(
                 "/api/v2/agents",
                 headers=alice_h,
-                json={"name": "运维专员", "system_prompt": "你是运维专员", "default_model_id": 1, "visibility": "public"},
+                json={"name": "运维专员", "system_prompt": "你是运维专员", "default_model_id": 1},
             )
         ).json()["id"]
+        await publish_to_tenant(client, alice_h, "agent", spec_id)
         space_id = (
             await client.post(
                 "/api/v2/spaces",
@@ -374,11 +376,11 @@ async def test_space_specialist_handoff_trail_and_unified_update_queued_sse(tmp_
                     "description": "负责合同条款审查",
                     "system_prompt": "你是法务顾问",
                     "default_model_id": 1,
-                    "visibility": "public",
                     "delegation_card": {"non_goals": "电网潮流计算与调度数据查询"},
                 },
             )
         ).json()["id"]
+        await publish_to_tenant(client, alice_h, "agent", agent_a_id)
         agent_b_id = (
             await client.post(
                 "/api/v2/agents",
@@ -388,10 +390,10 @@ async def test_space_specialist_handoff_trail_and_unified_update_queued_sse(tmp_
                     "description": "负责电网潮流计算与负荷查询",
                     "system_prompt": "你是电网调度专员",
                     "default_model_id": 1,
-                    "visibility": "public",
                 },
             )
         ).json()["id"]
+        await publish_to_tenant(client, alice_h, "agent", agent_b_id)
 
         space_id = (
             await client.post(
@@ -546,10 +548,10 @@ async def test_ambient_specialist_readonly_and_dispatch_propagation_and_handoff_
                     "name": "写入专员",
                     "system_prompt": "你是写入专员",
                     "default_model_id": 1,
-                    "visibility": "public",
                 },
             )
         ).json()["id"]
+        await publish_to_tenant(client, alice_h, "agent", spec_id)
         space_id = (
             await client.post(
                 "/api/v2/spaces",
@@ -695,10 +697,10 @@ async def test_active_only_retains_completed_parent_with_active_child_and_late_c
                     "name": "后台研报专员",
                     "system_prompt": "你是后台研报专员",
                     "default_model_id": 1,
-                    "visibility": "public",
                 },
             )
         ).json()["id"]
+        await publish_to_tenant(client, alice_h, "agent", spec_id)
         space_id = (
             await client.post(
                 "/api/v2/spaces",
@@ -856,9 +858,10 @@ async def test_space_assistant_enables_subagent_delegation_and_workspace_tasks(t
             await client.post(
                 "/api/v2/agents",
                 headers=alice_h,
-                json={"name": "研发助手", "system_prompt": "你是研发助手", "default_model_id": 1, "visibility": "public"},
+                json={"name": "研发助手", "system_prompt": "你是研发助手", "default_model_id": 1},
             )
         ).json()["id"]
+        await publish_to_tenant(client, alice_h, "agent", spec_id)
         space_id = (
             await client.post(
                 "/api/v2/spaces",

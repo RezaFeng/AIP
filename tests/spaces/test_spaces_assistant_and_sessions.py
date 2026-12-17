@@ -25,6 +25,7 @@ from app.services.spaces.router import flush_pending_space_routing_tasks
 from app.services.tools.assembly import make_worker_tool_resolver
 from app.services.tools.registry import ToolSourceContext
 from app.services.worker.queue import DatabaseRunQueue
+from tests.spaces._helpers import publish_to_tenant
 from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls
 from tests.support.v2 import TestUserSpec, v2_test_env
 
@@ -53,9 +54,10 @@ async def test_builtin_space_assistant_multi_topic_sessions_and_personal_isolati
             await client.post(
                 "/api/v2/agents",
                 headers=alice_h,
-                json={"name": "群内专职审核员", "system_prompt": "你是审核员", "default_model_id": 1, "visibility": "public"},
+                json={"name": "群内专职审核员", "system_prompt": "你是审核员", "default_model_id": 1},
             )
         ).json()["id"]
+        await publish_to_tenant(client, alice_h, "agent", spec_id)
 
         space_id = (
             await client.post(
@@ -148,9 +150,10 @@ async def test_space_assistant_task_tool_source_and_update_queued_route(tmp_path
             await client.post(
                 "/api/v2/agents",
                 headers=alice_h,
-                json={"name": "报表专员", "system_prompt": "你是报表专员", "default_model_id": 1, "visibility": "public"},
+                json={"name": "报表专员", "system_prompt": "你是报表专员", "default_model_id": 1},
             )
         ).json()["id"]
+        await publish_to_tenant(client, alice_h, "agent", spec_id)
         space_id = (
             await client.post(
                 "/api/v2/spaces",
@@ -252,9 +255,7 @@ async def _seed_skill_and_mcp(
     mcp_visibility: str = "private",
     share_credentials: bool = False,
 ) -> tuple[int, int | None]:
-    """在测试库中快速植入已发布 Skill 与可选 Streamable HTTP MCP（含 read + write 两个工具）。"""
-    from app.core.enums.governance import GrantAccessLevel, GranteeType, ResourceType
-    from app.models.governance import ResourceGrant
+    """在测试库中快速植入 Skill 与可选 Streamable HTTP MCP（含 read + write 两个工具），public 时走统一发布接口。"""
     from app.models.mcp import McpConnection, McpConnectionTool
     from app.models.skill import Skill, SkillVersion
 
@@ -271,21 +272,6 @@ async def _seed_skill_and_mcp(
         )
         db.add(skill)
         await db.flush()
-        if skill_visibility == "public":
-            db.add(
-                ResourceGrant(
-                    tenant_id=1,
-                    resource_type=ResourceType.SKILL.value,
-                    resource_id=skill.id,
-                    grantee_type=GranteeType.TENANT.value,
-                    grantee_id="1",
-                    access_level=GrantAccessLevel.USE.value,
-                    policy_payload={},
-                    granted_by_user_id=owner_id,
-                    is_deleted=0,
-                    status=1,
-                )
-            )
         db.add(
             SkillVersion(
                 skill_id=skill.id,
@@ -317,21 +303,6 @@ async def _seed_skill_and_mcp(
             db.add(conn)
             await db.flush()
             conn_id = conn.id
-            if mcp_visibility == "public":
-                db.add(
-                    ResourceGrant(
-                        tenant_id=1,
-                        resource_type=ResourceType.MCP_CONNECTION.value,
-                        resource_id=conn.id,
-                        grantee_type=GranteeType.TENANT.value,
-                        grantee_id="1",
-                        access_level=GrantAccessLevel.USE.value,
-                        policy_payload={"selection_mode": "all"},
-                        granted_by_user_id=owner_id,
-                        is_deleted=0,
-                        status=1,
-                    )
-                )
             db.add_all(
                 [
                     McpConnectionTool(
@@ -359,7 +330,20 @@ async def _seed_skill_and_mcp(
                 ]
             )
         await db.commit()
-        return int(skill.id), conn_id
+        skill_id = int(skill.id)
+
+    admin_h = env.auth("alice")
+    if skill_visibility == "public":
+        await publish_to_tenant(env.client, admin_h, "skill", skill_id)
+    if conn_id is not None and mcp_visibility == "public":
+        await publish_to_tenant(
+            env.client,
+            admin_h,
+            "mcp_connection",
+            conn_id,
+            grants=[{"grantee_type": "tenant", "grantee_id": "1", "policy_payload": {"selection_mode": "all"}}],
+        )
+    return skill_id, conn_id
 
 
 @pytest.mark.anyio
@@ -615,9 +599,10 @@ async def test_space_task_tool_rbac_and_ambient_trigger_guards(tmp_path: Path):
             await client.post(
                 "/api/v2/agents",
                 headers=alice_h,
-                json={"name": "分析专员", "system_prompt": "你是分析专员", "default_model_id": 1, "visibility": "public"},
+                json={"name": "分析专员", "system_prompt": "你是分析专员", "default_model_id": 1},
             )
         ).json()["id"]
+        await publish_to_tenant(client, alice_h, "agent", spec_id)
         space_id = (
             await client.post(
                 "/api/v2/spaces",

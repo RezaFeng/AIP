@@ -16,6 +16,7 @@ from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionTool
 from app.models.run import AgentRun
 from app.services.runs.lifecycle import claim_run
 from app.services.worker.lease import BatchLeaseManager, TrackedRun
+from tests.spaces._helpers import publish_to_tenant
 from tests.support.v2 import TestUserSpec, v2_test_env
 
 _USERS = (
@@ -44,9 +45,10 @@ async def test_space_o1_list_summary_around_seq_and_monotonic_read(tmp_path: Pat
             await client.post(
                 "/api/v2/agents",
                 headers=alice_h,
-                json={"name": "审核", "system_prompt": "你是审核助手", "default_model_id": 1, "visibility": "public"},
+                json={"name": "审核", "system_prompt": "你是审核助手", "default_model_id": 1},
             )
         ).json()["id"]
+        await publish_to_tenant(client, alice_h, "agent", spec_id)
 
         create = await client.post(
             "/api/v2/spaces",
@@ -128,16 +130,18 @@ async def test_space_idempotency_conflict_and_multi_mention_long_key_hash(tmp_pa
             await client.post(
                 "/api/v2/agents",
                 headers=alice_h,
-                json={"name": "分析员A", "system_prompt": "A", "default_model_id": 1, "visibility": "public"},
+                json={"name": "分析员A", "system_prompt": "A", "default_model_id": 1},
             )
         ).json()["id"]
+        await publish_to_tenant(client, alice_h, "agent", ag1)
         ag2 = (
             await client.post(
                 "/api/v2/agents",
                 headers=alice_h,
-                json={"name": "分析员B", "system_prompt": "B", "default_model_id": 1, "visibility": "public"},
+                json={"name": "分析员B", "system_prompt": "B", "default_model_id": 1},
             )
         ).json()["id"]
+        await publish_to_tenant(client, alice_h, "agent", ag2)
 
         space_id = (
             await client.post(
@@ -198,7 +202,7 @@ async def test_space_member_governance_owner_transfer_delegator_cascade_and_leas
             await client.post(
                 "/api/v2/agents",
                 headers=bob_h,
-                json={"name": "Bob调度员", "system_prompt": "调度", "default_model_id": 1, "visibility": "public"},
+                json={"name": "Bob调度员", "system_prompt": "调度", "default_model_id": 1},
             )
         ).json()["id"]
         async with env.sessions.begin() as db:
@@ -228,6 +232,7 @@ async def test_space_member_governance_owner_transfer_delegator_cascade_and_leas
                 )
             )
             db.add(AgentMcpConnection(agent_id=bob_ag, connection_id=conn.id, status=1, is_deleted=0))
+        await publish_to_tenant(client, alice_h, "agent", bob_ag)
 
         space_id = (
             await client.post(

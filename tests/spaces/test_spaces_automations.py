@@ -40,6 +40,7 @@ from app.services.spaces.automations import _validate_space_automation_agent, la
 from app.services.spaces.streaming import drain_space_events, queue_space_event
 from app.services.tools.assembly import make_worker_tool_resolver
 from app.services.tools.registry import ToolContext
+from tests.spaces._helpers import publish_to_tenant
 from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls
 from tests.support.v2 import TestUserSpec, v2_test_env
 
@@ -70,16 +71,17 @@ async def test_space_automation_lifecycle_broadcasts_artifacts_and_personal_isol
             await client.post(
                 "/api/v2/agents",
                 headers=alice_h,
-                json={"name": "日报共享助手", "system_prompt": "你是日报助手", "default_model_id": 1, "visibility": "public"},
+                json={"name": "日报共享助手", "system_prompt": "你是日报助手", "default_model_id": 1},
             )
         ).json()["id"]
         ag_trigger = (
             await client.post(
                 "/api/v2/agents",
                 headers=alice_h,
-                json={"name": "个人凭据助手", "system_prompt": "你是个人助手", "default_model_id": 1, "visibility": "public"},
+                json={"name": "个人凭据助手", "system_prompt": "你是个人助手", "default_model_id": 1},
             )
         ).json()["id"]
+        await publish_to_tenant(client, alice_h, "agent", ag_trigger)
 
         # 为共享助手绑定一个由 Alice 持有的可写 MCP 工具，用于验证 Standing Grants 授权与撤销
         async with env.sessions.begin() as db:
@@ -117,6 +119,7 @@ async def test_space_automation_lifecycle_broadcasts_artifacts_and_personal_isol
                     is_deleted=0,
                 )
             )
+        await publish_to_tenant(client, alice_h, "agent", ag_shared)
 
         space_id = (
             await client.post(
@@ -323,9 +326,10 @@ async def test_space_automation_schedule_failure_circuit_breaker_and_summary_bad
                 await client.post(
                     "/api/v2/agents",
                     headers=alice_h,
-                    json={"name": "巡检助手", "system_prompt": "你是巡检助手", "default_model_id": 1, "visibility": "public"},
+                    json={"name": "巡检助手", "system_prompt": "你是巡检助手", "default_model_id": 1},
                 )
             ).json()["id"]
+            await publish_to_tenant(client, alice_h, "agent", ag_id)
             space_id = (await client.post("/api/v2/spaces", headers=alice_h, json={"title": "告警熔断测试群"})).json()["id"]
             await client.post(
                 f"/api/v2/spaces/{space_id}/agents",
@@ -411,9 +415,10 @@ async def test_space_automation_governance_cancel_run_owner_removal_and_chat_too
             await client.post(
                 "/api/v2/agents",
                 headers=alice_h,
-                json={"name": "个人凭据巡检员", "system_prompt": "你是巡检员", "default_model_id": 1, "visibility": "public"},
+                json={"name": "个人凭据巡检员", "system_prompt": "你是巡检员", "default_model_id": 1},
             )
         ).json()["id"]
+        await publish_to_tenant(client, alice_h, "agent", ag_trigger)
 
         # 新建空间默认 automation_manage_policy == all_members
         space_resp = await client.post("/api/v2/spaces", headers=alice_h, json={"title": "全员协同自动任务群", "default_model_id": 1})
@@ -865,9 +870,10 @@ async def test_automation_session_isolation_and_disabled_delegator_validation(tm
             await client.post(
                 "/api/v2/agents",
                 headers=alice_h,
-                json={"name": "巡检专员", "system_prompt": "你是巡检专员", "default_model_id": 1, "visibility": "public"},
+                json={"name": "巡检专员", "system_prompt": "你是巡检专员", "default_model_id": 1},
             )
         ).json()["id"]
+        await publish_to_tenant(client, alice_h, "agent", spec_id)
         space_id = (
             await client.post(
                 "/api/v2/spaces",

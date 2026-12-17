@@ -11,17 +11,16 @@ import pytest
 from sqlalchemy import update
 
 from app.core.enums.common import UserRole
-from app.core.enums.governance import GrantAccessLevel, GranteeType, ResourceType
 from app.core.enums.run import InterruptKind, RunState
 from app.core.settings import AppSettings
 from app.core.tenant import tenant_scope
 from app.models.base import shanghai_now
-from app.models.governance import ResourceGrant
 from app.models.space import CollabSpaceMember
 from app.services.harness.engine import execute_text_run
 from app.services.runs.interrupts import persist_interrupt
 from app.services.runs.lifecycle import claim_run
 from app.services.tools.assembly import make_worker_tool_resolver
+from tests.spaces._helpers import publish_to_tenant
 from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls
 from tests.support.v2 import TestUserSpec, v2_test_env
 
@@ -74,21 +73,7 @@ async def test_space_agent_owner_policy_uses_true_owner_and_falls_back_when_abse
         assert ag_resp.status_code == 201, ag_resp.text
         agent_id = ag_resp.json()["id"]
 
-        with tenant_scope(1):
-            async with env.sessions.begin() as db:
-                db.add(
-                    ResourceGrant(
-                        tenant_id=1,
-                        resource_type=ResourceType.AGENT.value,
-                        resource_id=agent_id,
-                        grantee_type=GranteeType.TENANT.value,
-                        grantee_id="1",
-                        access_level=GrantAccessLevel.USE.value,
-                        granted_by_user_id=2,
-                        is_deleted=0,
-                        status=1,
-                    )
-                )
+        await publish_to_tenant(client, owner_h, "agent", agent_id)
 
         sp_resp = await client.post(
             "/api/v2/spaces",

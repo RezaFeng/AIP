@@ -57,6 +57,7 @@ from app.services.spaces.router import (
 from app.services.spaces.service import allocate_space_seq
 from app.services.spaces.timeline import dispatch_ambient_space_targets
 from app.services.worker.queue import DatabaseRunQueue
+from tests.spaces._helpers import publish_to_tenant
 from tests.support.v2 import TestUserSpec, v2_test_env
 
 _USERS = (
@@ -83,9 +84,10 @@ async def test_space_blackboard_o1_digest_zero_window_scan_and_interrupt_kind_se
             await env.client.post(
                 "/api/v2/agents",
                 headers=alice_h,
-                json={"name": "法务专员", "system_prompt": "法务专员", "default_model_id": 1, "visibility": "public"},
+                json={"name": "法务专员", "system_prompt": "法务专员", "default_model_id": 1},
             )
         ).json()["id"]
+        await publish_to_tenant(env.client, alice_h, "agent", spec_id)
         space_id = (
             await env.client.post(
                 "/api/v2/spaces",
@@ -738,7 +740,6 @@ async def test_space_blackboard_snapshot_exposes_delegation_cards_inflight_progr
                 "description": "负责需求分析与产品原型",
                 "system_prompt": "擅长产品设计",
                 "default_model_id": 1,
-                "visibility": "public",
                 "delegation_card": {
                     "delegation_mode": "auto_routable",
                     "when_to_use": "PRD撰写、产品功能设计",
@@ -749,6 +750,7 @@ async def test_space_blackboard_snapshot_exposes_delegation_cards_inflight_progr
         )
         assert spec_resp.status_code == 201, spec_resp.text
         spec_id = spec_resp.json()["id"]
+        await publish_to_tenant(client, alice_h, "agent", spec_id)
 
         created = await client.post(
             "/api/v2/spaces",
