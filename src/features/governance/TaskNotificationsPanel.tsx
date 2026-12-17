@@ -1,5 +1,5 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { Bell, Check, CheckCheck, Loader2 } from 'lucide-react';
+import { Bell, Check, Loader2 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router';
 import { toast } from 'sonner';
@@ -28,14 +28,17 @@ import { matchesKeyword } from '@/utils/search';
 
 const PAGE_SIZE = 20;
 
-const FILTER_OPTIONS: SegmentedOption<InboxFilter>[] = [
-  { value: 'all', label: '全部' },
-  { value: 'unread', label: '未读' },
-  { value: 'waiting_approval', label: '待确认' },
-  { value: 'failed', label: '失败' },
-];
+type DateGroupKey = 'today' | 'yesterday' | 'earlier';
 
-/** 消息中心「任务通知」面板：展示自动任务运行状态、可读时间与恢复/跳转入口。 */
+const DATE_GROUP_LABELS: Record<DateGroupKey, string> = {
+  today: '今天',
+  yesterday: '昨天',
+  earlier: '更早',
+};
+
+const DATE_GROUP_ORDER: readonly DateGroupKey[] = ['today', 'yesterday', 'earlier'];
+
+/** 消息中心「任务通知」面板：展示自动任务运行状态、自然日期分组与恢复/跳转入口。 */
 export function TaskNotificationsPanel() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -44,6 +47,8 @@ export function TaskNotificationsPanel() {
   const [page, setPage] = useState(1);
 
   const summaryQuery = useAutomationInboxSummary(true);
+  const allCountQuery = useAutomationInbox({ filter: 'all', page: 1, page_size: 1 }, true);
+  const failedCountQuery = useAutomationInbox({ filter: 'failed', page: 1, page_size: 1 }, true);
   const inboxQuery = useAutomationInbox({ filter, page, page_size: PAGE_SIZE }, true);
 
   const invalidateInbox = () =>
@@ -58,18 +63,27 @@ export function TaskNotificationsPanel() {
     onError: (error) => toast.error(error.message),
   });
 
-  const markAllMutation = useMutation({
-    mutationFn: () => automationApi.markAllInboxRead(),
-    onSuccess: async () => {
-      await invalidateInbox();
-      toast.success('已全部标为已读');
-    },
-    onError: (error) => toast.error(error.message),
-  });
-
   const rawItems = inboxQuery.data?.items;
   const total = inboxQuery.data?.total ?? 0;
-  const unreadCount = summaryQuery.data?.unread_count ?? 0;
+
+  const filterOptions: SegmentedOption<InboxFilter>[] = [
+    {
+      value: 'all',
+      label: renderFilterLabel('全部', allCountQuery.data?.total),
+    },
+    {
+      value: 'unread',
+      label: renderFilterLabel('未读', summaryQuery.data?.unread_count),
+    },
+    {
+      value: 'waiting_approval',
+      label: renderFilterLabel('待确认', summaryQuery.data?.waiting_approval_count),
+    },
+    {
+      value: 'failed',
+      label: renderFilterLabel('失败', failedCountQuery.data?.total),
+    },
+  ];
 
   const items = useMemo(() => {
     const list = rawItems ?? [];
@@ -85,6 +99,8 @@ export function TaskNotificationsPanel() {
     );
   }, [rawItems, keyword]);
 
+  const groupedItems = useMemo(() => groupDispatchesByDate(items), [items]);
+
   const handleOpenRoute = (dispatch: AutomationDispatch, path: string) => {
     if (!dispatch.is_read) {
       markReadMutation.mutate(dispatch.id);
@@ -94,37 +110,23 @@ export function TaskNotificationsPanel() {
 
   return (
     <div className="flex flex-col gap-4">
-      <PageFilters className="justify-between">
-        <div className="flex flex-wrap items-center gap-3">
-          <SegmentedControl<InboxFilter>
-            value={filter}
-            onChange={(next) => {
-              setFilter(next);
-              setPage(1);
-            }}
-            aria-label="任务通知筛选"
-            options={FILTER_OPTIONS}
-          />
+      <PageFilters>
+        <SegmentedControl<InboxFilter>
+          value={filter}
+          onChange={(next) => {
+            setFilter(next);
+            setPage(1);
+          }}
+          aria-label="任务通知筛选"
+          options={filterOptions}
+        />
 
-          <SearchInput
-            value={keyword}
-            onChange={setKeyword}
-            placeholder="搜索任务名称或结果摘要"
-            className="w-full sm:w-64"
-          />
-        </div>
-
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          disabled={unreadCount === 0}
-          loading={markAllMutation.isPending}
-          onClick={() => markAllMutation.mutate()}
-        >
-          <CheckCheck className="size-4" />
-          全部标为已读
-        </Button>
+        <SearchInput
+          value={keyword}
+          onChange={setKeyword}
+          placeholder="搜索任务名称或结果摘要"
+          className="w-full sm:w-64"
+        />
       </PageFilters>
 
       {inboxQuery.isPending ? (
@@ -152,22 +154,31 @@ export function TaskNotificationsPanel() {
           />
         </div>
       ) : (
-        <div className="flex flex-col gap-3">
-          {items.map((dispatch) => (
-            <TaskNotificationCard
-              key={dispatch.id}
-              dispatch={dispatch}
-              markingRead={markReadMutation.isPending && markReadMutation.variables === dispatch.id}
-              onMarkRead={(id) => markReadMutation.mutate(id)}
-              onOpenAutomation={() =>
-                handleOpenRoute(dispatch, `/automation/${dispatch.automation_id}`)
-              }
-              onOpenSession={() => {
-                if (dispatch.session_id) {
-                  handleOpenRoute(dispatch, `/chat/${dispatch.session_id}`);
-                }
-              }}
-            />
+        <div className="flex flex-col gap-6">
+          {groupedItems.map((group) => (
+            <section key={group.key} className="flex flex-col gap-3">
+              <h3 className="text-xs font-medium text-muted-foreground">{group.label}</h3>
+              <div className="flex flex-col gap-3">
+                {group.items.map((dispatch) => (
+                  <TaskNotificationCard
+                    key={dispatch.id}
+                    dispatch={dispatch}
+                    markingRead={
+                      markReadMutation.isPending && markReadMutation.variables === dispatch.id
+                    }
+                    onMarkRead={(id) => markReadMutation.mutate(id)}
+                    onOpenAutomation={() =>
+                      handleOpenRoute(dispatch, `/automation/${dispatch.automation_id}`)
+                    }
+                    onOpenSession={() => {
+                      if (dispatch.session_id) {
+                        handleOpenRoute(dispatch, `/chat/${dispatch.session_id}`);
+                      }
+                    }}
+                  />
+                ))}
+              </div>
+            </section>
           ))}
 
           <PaginationBar
@@ -182,6 +193,49 @@ export function TaskNotificationsPanel() {
       )}
     </div>
   );
+}
+
+function renderFilterLabel(label: string, count?: number) {
+  return (
+    <span className="inline-flex items-center gap-1.5">
+      <span>{label}</span>
+      {count !== undefined && (
+        <span className="text-xs text-muted-foreground tabular-nums">{count}</span>
+      )}
+    </span>
+  );
+}
+
+function classifyLocalDateGroup(isoTime: string, now: Date): DateGroupKey {
+  const date = new Date(isoTime);
+  if (Number.isNaN(date.getTime())) return 'earlier';
+
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startOfYesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1).getTime();
+  const targetDay = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+
+  if (targetDay >= startOfToday) return 'today';
+  if (targetDay >= startOfYesterday) return 'yesterday';
+  return 'earlier';
+}
+
+function groupDispatchesByDate(items: AutomationDispatch[]) {
+  const now = new Date();
+  const buckets: Record<DateGroupKey, AutomationDispatch[]> = {
+    today: [],
+    yesterday: [],
+    earlier: [],
+  };
+
+  for (const item of items) {
+    buckets[classifyLocalDateGroup(item.triggered_at, now)].push(item);
+  }
+
+  return DATE_GROUP_ORDER.filter((key) => buckets[key].length > 0).map((key) => ({
+    key,
+    label: DATE_GROUP_LABELS[key],
+    items: buckets[key],
+  }));
 }
 
 interface NotificationCardProps {

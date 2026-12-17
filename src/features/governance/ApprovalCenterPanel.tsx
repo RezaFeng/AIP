@@ -1,6 +1,6 @@
 import { useMutation } from '@tanstack/react-query';
 import { Check, CheckCircle2, ClipboardCheck, Clock3, X, XCircle } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import {
   governanceApi,
@@ -13,22 +13,13 @@ import {
 } from '@/api/governance';
 import { confirmDialog } from '@/components/ConfirmDialog';
 import { EmptyState } from '@/components/EmptyState';
-import { InfoPanel, type InfoItem } from '@/components/InfoPanel';
 import { PageFilters } from '@/components/PageShell';
 import { PaginationBar } from '@/components/PaginationBar';
 import { SearchInput } from '@/components/SearchInput';
 import { SegmentedControl, type SegmentedOption } from '@/components/SegmentedControl';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog';
-import { Label } from '@/components/ui/label';
+import { Input } from '@/components/ui/input';
 import {
   Select,
   SelectContent,
@@ -37,7 +28,6 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { Skeleton } from '@/components/ui/skeleton';
-import { Textarea } from '@/components/ui/textarea';
 import { usePermissions } from '@/features/auth/permissions';
 import { cn } from '@/lib/utils';
 import { formatListTime, formatTime } from '@/utils/format';
@@ -51,7 +41,12 @@ import {
   TICKET_STATE_LABELS,
   TicketStateBadge,
 } from './labels';
-import { useApprovalTicket, useApprovalTickets, useRefreshGovernance } from './queries';
+import {
+  useApprovalTicket,
+  useApprovalTickets,
+  usePendingReviewCount,
+  useRefreshGovernance,
+} from './queries';
 
 const ALL = '__all__';
 const PAGE_SIZE = 20;
@@ -76,12 +71,7 @@ interface ApprovalCenterPanelProps {
   onSelectTicket: (ticketId: string | null) => void;
 }
 
-interface DecisionDialogState {
-  action: 'approve' | 'reject';
-  ticket: ApprovalTicket;
-}
-
-/** 审批中心面板：筛选行 + 左右双栏主从列表与详情 + 确认/驳回理由弹窗。 */
+/** 审批中心面板：筛选行 + 左右双栏主从列表与详情 + 底部内联审批操作栏。 */
 export function ApprovalCenterPanel({
   selectedTicketId,
   onSelectTicket,
@@ -95,8 +85,6 @@ export function ApprovalCenterPanel({
   const [kindFilter, setKindFilter] = useState<ApprovalTicketKind | undefined>();
   const [keyword, setKeyword] = useState('');
   const [page, setPage] = useState(1);
-  const [decisionDialog, setDecisionDialog] = useState<DecisionDialogState | null>(null);
-  const [comment, setComment] = useState('');
 
   const effectiveScope: ApprovalTicketScope =
     scope === 'pending_my_review' && !canReviewApproval
@@ -104,6 +92,16 @@ export function ApprovalCenterPanel({
       : scope === 'all' && !canReviewApproval && !isPlatformAdmin
         ? 'mine'
         : scope;
+
+  const pendingCountQuery = usePendingReviewCount(Boolean(user) && canReviewApproval);
+  const mineCountQuery = useApprovalTickets(
+    { scope: 'mine', page: 1, page_size: 1 },
+    Boolean(user),
+  );
+  const allCountQuery = useApprovalTickets(
+    { scope: 'all', page: 1, page_size: 1 },
+    Boolean(user) && (canReviewApproval || isPlatformAdmin),
+  );
 
   const listQuery = useApprovalTickets({
     scope: effectiveScope,
@@ -154,8 +152,6 @@ export function ApprovalCenterPanel({
     onSuccess: async (_, vars) => {
       await refreshGovernance();
       toast.success(vars.action === 'approve' ? '已通过审批' : '已驳回申请');
-      setDecisionDialog(null);
-      setComment('');
     },
     onError: (error) => {
       toast.error(error.message);
@@ -172,11 +168,6 @@ export function ApprovalCenterPanel({
       toast.error(error.message);
     },
   });
-
-  const handleOpenDecision = (action: 'approve' | 'reject', ticket: ApprovalTicket) => {
-    setComment('');
-    setDecisionDialog({ action, ticket });
-  };
 
   const handleCancel = (ticket: ApprovalTicket) => {
     void confirmDialog({
@@ -200,9 +191,26 @@ export function ApprovalCenterPanel({
     ticket.state === 'pending' && Boolean(user && ticket.requester_user_id === user.id);
 
   const scopeOptions: SegmentedOption<ApprovalTicketScope>[] = [
-    ...(canReviewApproval ? [{ value: 'pending_my_review' as const, label: '待我审批' }] : []),
-    { value: 'mine', label: '我发起的' },
-    ...(canReviewApproval || isPlatformAdmin ? [{ value: 'all' as const, label: '全部' }] : []),
+    ...(canReviewApproval
+      ? [
+          {
+            value: 'pending_my_review' as const,
+            label: renderSegmentLabel('待我审批', pendingCountQuery.data),
+          },
+        ]
+      : []),
+    {
+      value: 'mine',
+      label: renderSegmentLabel('我发起的', mineCountQuery.data?.total),
+    },
+    ...(canReviewApproval || isPlatformAdmin
+      ? [
+          {
+            value: 'all' as const,
+            label: renderSegmentLabel('全部', allCountQuery.data?.total),
+          },
+        ]
+      : []),
   ];
 
   const showMobileDetail = Boolean(selectedTicketId && activeTicket);
@@ -401,13 +409,16 @@ export function ApprovalCenterPanel({
         >
           {activeTicket ? (
             <TicketDetailPane
+              key={activeTicket.id}
               ticket={activeTicket}
               canReview={canReviewTicket(activeTicket)}
               canCancel={canCancelTicket(activeTicket)}
               submitting={decideMutation.isPending || cancelMutation.isPending}
+              submittingAction={decideMutation.isPending ? decideMutation.variables?.action : null}
               onBack={() => onSelectTicket(null)}
-              onApprove={() => handleOpenDecision('approve', activeTicket)}
-              onReject={() => handleOpenDecision('reject', activeTicket)}
+              onDecide={(action, text) =>
+                decideMutation.mutateAsync({ action, ticket: activeTicket, text })
+              }
               onCancelTicket={() => handleCancel(activeTicket)}
             />
           ) : (
@@ -422,85 +433,18 @@ export function ApprovalCenterPanel({
           )}
         </section>
       </div>
-
-      <Dialog
-        open={Boolean(decisionDialog)}
-        onOpenChange={(open) => {
-          if (!open && !decideMutation.isPending) {
-            setDecisionDialog(null);
-            setComment('');
-          }
-        }}
-      >
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>
-              {decisionDialog?.action === 'reject' ? '驳回审批申请' : '确认通过审批'}
-            </DialogTitle>
-            <DialogDescription>
-              {decisionDialog
-                ? `目标资产：${decisionDialog.ticket.resource_name || `${RESOURCE_TYPE_LABELS[decisionDialog.ticket.resource_type]} #${decisionDialog.ticket.resource_id}`}`
-                : ''}
-            </DialogDescription>
-          </DialogHeader>
-
-          <form
-            className="flex flex-col gap-4"
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (!decisionDialog) return;
-              if (decisionDialog.action === 'reject' && !comment.trim()) return;
-              decideMutation.mutate({
-                action: decisionDialog.action,
-                ticket: decisionDialog.ticket,
-                text: comment.trim(),
-              });
-            }}
-          >
-            <div className="flex flex-col gap-2">
-              <Label htmlFor="approval-decision-comment">
-                {decisionDialog?.action === 'reject' ? '驳回原因（必填）' : '审批意见（选填）'}
-              </Label>
-              <Textarea
-                id="approval-decision-comment"
-                rows={3}
-                maxLength={512}
-                value={comment}
-                disabled={decideMutation.isPending}
-                onChange={(e) => setComment(e.target.value)}
-                placeholder={
-                  decisionDialog?.action === 'reject'
-                    ? '请说明驳回原因，便于申请人修改后重新提交'
-                    : '可填写审批备注'
-                }
-              />
-            </div>
-
-            <DialogFooter>
-              <Button
-                type="button"
-                variant="outline"
-                disabled={decideMutation.isPending}
-                onClick={() => {
-                  setDecisionDialog(null);
-                  setComment('');
-                }}
-              >
-                取消
-              </Button>
-              <Button
-                type="submit"
-                variant={decisionDialog?.action === 'reject' ? 'destructive' : 'default'}
-                loading={decideMutation.isPending}
-                disabled={decisionDialog?.action === 'reject' && !comment.trim()}
-              >
-                {decisionDialog?.action === 'reject' ? '确认驳回' : '确认通过'}
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
     </div>
+  );
+}
+
+function renderSegmentLabel(label: string, count?: number) {
+  return (
+    <span className="inline-flex items-center gap-1.5">
+      <span>{label}</span>
+      {count !== undefined && (
+        <span className="text-xs text-muted-foreground tabular-nums">{count}</span>
+      )}
+    </span>
   );
 }
 
@@ -509,9 +453,9 @@ interface DetailPaneProps {
   canReview: boolean;
   canCancel: boolean;
   submitting: boolean;
+  submittingAction: 'approve' | 'reject' | null;
   onBack: () => void;
-  onApprove: () => void;
-  onReject: () => void;
+  onDecide: (action: 'approve' | 'reject', text: string) => Promise<ApprovalTicket>;
   onCancelTicket: () => void;
 }
 
@@ -520,103 +464,110 @@ function TicketDetailPane({
   canReview,
   canCancel,
   submitting,
+  submittingAction,
   onBack,
-  onApprove,
-  onReject,
+  onDecide,
   onCancelTicket,
 }: DetailPaneProps) {
+  const [comment, setComment] = useState('');
+  const [commentInvalid, setCommentInvalid] = useState(false);
+  const commentInputRef = useRef<HTMLInputElement>(null);
+
   const title =
     ticket.resource_name || `${RESOURCE_TYPE_LABELS[ticket.resource_type]} #${ticket.resource_id}`;
-
-  const infoItems: InfoItem[] = [
-    { key: 'id', label: '工单号', value: <span className="font-mono text-xs">{ticket.id}</span> },
-    {
-      key: 'asset',
-      label: '目标资产',
-      value: `${title}（${RESOURCE_TYPE_LABELS[ticket.resource_type]}）`,
-    },
-    { key: 'kind', label: '申请类型', value: TICKET_KIND_LABELS[ticket.ticket_kind] },
-    ...(ticket.resource_version != null
-      ? [{ key: 'ver', label: '申请版本', value: `v${ticket.resource_version}` }]
-      : []),
-    {
-      key: 'requester',
-      label: '申请人',
-      value: ticket.requester_name || `用户 #${ticket.requester_user_id}`,
-    },
-    { key: 'created', label: '提交时间', value: formatTime(ticket.created_at) },
-    ...(ticket.decided_at
-      ? [{ key: 'decided', label: '终审时间', value: formatTime(ticket.decided_at) }]
-      : []),
-    ...(ticket.external_oa_ref
-      ? [{ key: 'oa', label: '外部 OA 单号', value: ticket.external_oa_ref }]
-      : []),
-    ...(ticket.reason ? [{ key: 'reason', label: '申请说明', value: ticket.reason }] : []),
-  ];
+  const requesterName = ticket.requester_name || `用户 #${ticket.requester_user_id}`;
 
   const chain = ticket.approval_chain ?? [];
   const requestedGrants = extractRequestedGrants(ticket.requested_grant_payload);
   const versionDiffs = extractVersionDiffs(ticket.requested_grant_payload);
 
+  const handleSubmitDecision = async (action: 'approve' | 'reject') => {
+    const text = comment.trim();
+    if (action === 'reject' && !text) {
+      setCommentInvalid(true);
+      toast.warning('驳回时请先填写审批意见');
+      commentInputRef.current?.focus();
+      return;
+    }
+    setCommentInvalid(false);
+    try {
+      await onDecide(action, text);
+      setComment('');
+    } catch {
+      // 错误提示由 mutation 的 onError 统一处理
+    }
+  };
+
   return (
     <>
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-border px-6 py-4">
-        <div className="flex min-w-0 items-center gap-2">
-          <Button
-            type="button"
-            variant="outline"
-            size="xs"
-            onClick={onBack}
-            className="shrink-0 lg:hidden"
-          >
-            返回列表
-          </Button>
-          <h2 className="truncate text-base font-semibold text-foreground">{title}</h2>
-          {ticket.resource_version != null && (
-            <Badge variant="secondary" className="shrink-0 font-mono text-xs font-normal">
-              v{ticket.resource_version}
+      <div className="flex shrink-0 flex-col gap-2 border-b border-border px-6 py-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              onClick={onBack}
+              className="shrink-0 lg:hidden"
+            >
+              返回列表
+            </Button>
+            <h2 className="truncate text-base font-semibold text-foreground">{title}</h2>
+            <Badge variant="secondary" className="shrink-0 font-normal text-muted-foreground">
+              {TICKET_KIND_LABELS[ticket.ticket_kind]}
             </Badge>
+            {ticket.resource_version != null && (
+              <Badge variant="secondary" className="shrink-0 font-mono text-xs font-normal">
+                v{ticket.resource_version}
+              </Badge>
+            )}
+            <TicketStateBadge state={ticket.state} className="shrink-0" />
+          </div>
+
+          {canCancel && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={submitting}
+              onClick={onCancelTicket}
+            >
+              撤回申请
+            </Button>
           )}
-          <TicketStateBadge state={ticket.state} className="shrink-0" />
         </div>
 
-        {(canReview || canCancel) && (
-          <div className="flex items-center gap-2">
-            {canCancel && (
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                disabled={submitting}
-                onClick={onCancelTicket}
-              >
-                撤回申请
-              </Button>
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
+          <span>
+            单号 <span className="font-mono text-foreground">{ticket.id}</span>
+          </span>
+          <span>
+            申请人：<span className="text-foreground">{requesterName}</span>
+          </span>
+          <span className="tabular-nums">{formatTime(ticket.created_at)}</span>
+          {ticket.decided_at && (
+            <span className="tabular-nums">终审于 {formatTime(ticket.decided_at)}</span>
+          )}
+        </div>
+      </div>
+
+      <div className="flex flex-1 flex-col gap-4 overflow-y-auto px-6 py-4">
+        {(ticket.reason || ticket.external_oa_ref) && (
+          <div className="flex flex-col gap-2 rounded-lg border border-border bg-[var(--nw-surface-muted)] px-4 py-3 text-xs">
+            {ticket.reason && (
+              <div className="flex items-start gap-2">
+                <span className="shrink-0 text-muted-foreground">申请说明</span>
+                <span className="break-words text-foreground">{ticket.reason}</span>
+              </div>
             )}
-            {canReview && (
-              <>
-                <Button
-                  type="button"
-                  variant="destructive"
-                  size="sm"
-                  disabled={submitting}
-                  onClick={onReject}
-                >
-                  <X className="size-3.5" />
-                  驳回
-                </Button>
-                <Button type="button" size="sm" disabled={submitting} onClick={onApprove}>
-                  <Check className="size-3.5" />
-                  通过
-                </Button>
-              </>
+            {ticket.external_oa_ref && (
+              <div className="flex items-center gap-2">
+                <span className="shrink-0 text-muted-foreground">外部 OA 单号</span>
+                <span className="font-mono text-foreground">{ticket.external_oa_ref}</span>
+              </div>
             )}
           </div>
         )}
-      </div>
-
-      <div className="flex flex-1 flex-col gap-6 overflow-y-auto p-6">
-        <InfoPanel items={infoItems} />
 
         {versionDiffs.length > 0 && (
           <section className="flex flex-col gap-2">
@@ -643,7 +594,7 @@ function TicketDetailPane({
 
         {requestedGrants.length > 0 && (
           <section className="flex flex-col gap-2">
-            <h3 className="text-sm font-semibold text-foreground">申请授权范围</h3>
+            <h3 className="text-sm font-semibold text-foreground">共享范围</h3>
             <ul className="divide-y divide-border rounded-lg border border-border bg-card">
               {requestedGrants.map((g, idx) => (
                 <li
@@ -729,6 +680,51 @@ function TicketDetailPane({
           )}
         </section>
       </div>
+
+      {canReview && (
+        <div className="flex shrink-0 flex-wrap items-center gap-3 border-t border-border px-6 py-4">
+          <Input
+            ref={commentInputRef}
+            value={comment}
+            maxLength={512}
+            disabled={submitting}
+            aria-label="审批意见"
+            aria-invalid={commentInvalid || undefined}
+            placeholder="审批意见（驳回时必填）"
+            className="min-w-48 flex-1"
+            onChange={(e) => {
+              setComment(e.target.value);
+              if (commentInvalid && e.target.value.trim()) {
+                setCommentInvalid(false);
+              }
+            }}
+          />
+          <div className="flex shrink-0 items-center gap-2">
+            <Button
+              type="button"
+              variant="destructive"
+              size="sm"
+              disabled={submitting}
+              loading={submittingAction === 'reject'}
+              onClick={() => void handleSubmitDecision('reject')}
+            >
+              <X className="size-3.5" />
+              驳回
+            </Button>
+            <Button
+              type="button"
+              variant="default"
+              size="sm"
+              disabled={submitting}
+              loading={submittingAction === 'approve'}
+              onClick={() => void handleSubmitDecision('approve')}
+            >
+              <Check className="size-3.5" />
+              同意
+            </Button>
+          </div>
+        </div>
+      )}
     </>
   );
 }

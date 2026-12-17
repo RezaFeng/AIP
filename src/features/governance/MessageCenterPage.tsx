@@ -1,12 +1,15 @@
-import { Bell, BellOff, BellRing } from 'lucide-react';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { Bell, BellOff, BellRing, CheckCheck } from 'lucide-react';
 import { useCallback } from 'react';
 import { useSearchParams } from 'react-router';
+import { toast } from 'sonner';
+import { automationApi } from '@/api/automations';
 import { PageHeader, PageShell } from '@/components/PageShell';
 import { Button } from '@/components/ui/button';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { usePermissions } from '@/features/auth/permissions';
-import { useAutomationInboxSummary } from '@/features/automations/queries';
+import { automationKeys, useAutomationInboxSummary } from '@/features/automations/queries';
 import { useDesktopNotifyControl } from '@/layouts/DesktopNotifyControl';
 import { ApprovalCenterPanel } from './ApprovalCenterPanel';
 import type { MessageCenterTab } from './messageCenterStore';
@@ -16,6 +19,7 @@ import { TaskNotificationsPanel } from './TaskNotificationsPanel';
 /** 消息中心与审批中心统一页面入口（/messages）。 */
 export function MessageCenterPage() {
   const [params, setParams] = useSearchParams();
+  const queryClient = useQueryClient();
   const { user, canReviewApproval } = usePermissions();
   const desktopNotify = useDesktopNotifyControl();
 
@@ -27,6 +31,18 @@ export function MessageCenterPage() {
   );
   const { data: inboxSummary } = useAutomationInboxSummary(Boolean(user));
   const taskUnreadCount = inboxSummary?.unread_count ?? 0;
+
+  const markAllReadMutation = useMutation({
+    mutationFn: () => automationApi.markAllInboxRead(),
+    onSuccess: async () => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: automationKeys.inboxes() }),
+        queryClient.invalidateQueries({ queryKey: automationKeys.inboxSummary() }),
+      ]);
+      toast.success('已全部标为已读');
+    },
+    onError: (error) => toast.error(error.message),
+  });
 
   const NotifyIcon =
     desktopNotify.status === 'denied' ||
@@ -73,23 +89,38 @@ export function MessageCenterPage() {
       <PageHeader
         title="消息中心"
         actions={
-          <Tooltip>
-            <TooltipTrigger
-              render={
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  aria-pressed={desktopNotify.isActive}
-                  onClick={() => void desktopNotify.toggle()}
-                />
-              }
-            >
-              <NotifyIcon className="size-4" />
-              <span>{desktopNotify.isActive ? '桌面提醒已开' : '开启桌面提醒'}</span>
-            </TooltipTrigger>
-            <TooltipContent>{desktopNotify.tooltip}</TooltipContent>
-          </Tooltip>
+          <div className="flex items-center gap-2">
+            {activeTab === 'tasks' && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={taskUnreadCount === 0}
+                loading={markAllReadMutation.isPending}
+                onClick={() => markAllReadMutation.mutate()}
+              >
+                <CheckCheck className="size-4" />
+                <span>全部已读</span>
+              </Button>
+            )}
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    aria-pressed={desktopNotify.isActive}
+                    onClick={() => void desktopNotify.toggle()}
+                  />
+                }
+              >
+                <NotifyIcon className="size-4" />
+                <span>{desktopNotify.isActive ? '桌面提醒已开' : '开启桌面提醒'}</span>
+              </TooltipTrigger>
+              <TooltipContent>{desktopNotify.tooltip}</TooltipContent>
+            </Tooltip>
+          </div>
         }
       />
 
