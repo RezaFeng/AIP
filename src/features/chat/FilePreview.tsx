@@ -32,6 +32,45 @@ import { Markdown } from './Markdown';
 // Worker / WASM / 字体由 assets:viewer 安装在 public/file-viewer 下
 setDefaultFileViewerAssetBaseUrl(`${import.meta.env.BASE_URL}file-viewer/`);
 
+const OFFICE_FONTS_LINK_ID = 'nw-office-fonts';
+let officeFontsObserver: MutationObserver | null = null;
+
+/**
+ * 按需在宿主页 Light DOM 注入自托管公文字体表（穿透 Shadow DOM 与 PDF Canvas），
+ * 并确保其顺序始终位于 PDF 渲染器动态追加的 Noto Sans SC 回退样式之后，避免已托管公文字体被覆盖为黑体。
+ */
+function ensureOfficeFontsStylesheet() {
+  const head = document.head;
+  if (!head) return;
+
+  let link = document.getElementById(OFFICE_FONTS_LINK_ID) as HTMLLinkElement | null;
+  if (!link) {
+    link = document.createElement('link');
+    link.id = OFFICE_FONTS_LINK_ID;
+    link.rel = 'stylesheet';
+    link.href = `${import.meta.env.BASE_URL}office-fonts/fonts.css`;
+    head.appendChild(link);
+  }
+
+  if (!officeFontsObserver) {
+    officeFontsObserver = new MutationObserver((mutations) => {
+      const current = document.getElementById(OFFICE_FONTS_LINK_ID);
+      if (!current || current === head.lastElementChild) return;
+      const hasPdfFallback = mutations.some((mutation) =>
+        Array.from(mutation.addedNodes).some(
+          (node) =>
+            node instanceof HTMLStyleElement &&
+            node.dataset.fileViewerPdfCjkFallbackFamily !== undefined,
+        ),
+      );
+      if (hasPdfFallback) {
+        head.appendChild(current);
+      }
+    });
+    officeFontsObserver.observe(head, { childList: true });
+  }
+}
+
 const isMarkdown = (name: string) => /\.(md|markdown)$/i.test(name);
 const extensionOf = (name: string) => name.split('.').pop()?.toUpperCase() ?? '';
 /** 表格底部有工作表标签栏，缩放控件需上移避让。 */
@@ -60,6 +99,9 @@ interface Props {
 /** 会话文件预览：带鉴权取回原件后在浏览器内渲染；Markdown 复用对话中的渲染以保持样式一致。 */
 export function FilePreview({ file, onDownload }: Props) {
   const stage = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    ensureOfficeFontsStylesheet();
+  }, []);
   // 每次重试都重新挂载预览器并生成新的 File，避免沿用已失效的数据
   const [attempt, setAttempt] = useState(0);
   const source = useQuery({

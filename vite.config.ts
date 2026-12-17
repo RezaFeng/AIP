@@ -18,7 +18,7 @@ export default defineConfig({
     // 轮询会逐个 stat 文件并占用事件循环，排除构建产物与预览运行时资源，否则静态资源传输被拖慢数倍。
     watch: {
       usePolling: process.cwd().startsWith('/mnt/'),
-      ignored: ['**/dist/**', '**/public/file-viewer/**'],
+      ignored: ['**/dist/**', '**/public/file-viewer/**', '**/public/office-fonts/**'],
     },
     proxy: { '/api': { target: apiTarget, changeOrigin: false } },
   },
