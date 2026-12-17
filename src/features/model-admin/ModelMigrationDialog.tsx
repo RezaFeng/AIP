@@ -250,9 +250,10 @@ function ModelMigrationBody({
                   count: slots.length,
                   unit: '项',
                   detail:
-                    slots.length > 0
-                      ? slots.map((slot) => defaultSlotLabels[slot]).join('、')
-                      : undefined,
+                    slots
+                      .map((slot) => defaultSlotLabels[slot] ?? slot)
+                      .filter(Boolean)
+                      .join('、') || undefined,
                 },
                 {
                   key: 'spaces_projects',

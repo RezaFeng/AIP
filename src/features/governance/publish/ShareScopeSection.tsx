@@ -243,7 +243,7 @@ export function ShareScopeSection({
 
       {canOperate && (
         <div className="flex flex-col gap-3 rounded-lg border border-border bg-[var(--nw-surface-muted)] p-3">
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-[124px_minmax(0,1fr)_84px_auto] sm:items-center">
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-[148px_minmax(0,1fr)_84px_auto] sm:items-center">
             <Select
               value={effectiveGranteeType}
               items={availableGranteeTypes.map((type) => ({

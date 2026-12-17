@@ -287,15 +287,15 @@ export function ApprovalCenterPanel({
         </Select>
       </PageFilters>
 
-      <div className="flex min-h-[540px] flex-col overflow-hidden rounded-xl border border-border bg-card lg:flex-row">
+      <div className="flex min-h-[540px] flex-col overflow-hidden rounded-xl border border-border bg-card lg:h-[calc(100dvh-14.5rem)] lg:min-h-[540px] lg:flex-row">
         {/* 左侧工单列表 */}
         <aside
           className={cn(
-            'flex w-full flex-col border-border bg-[var(--nw-surface-muted)] lg:w-96 lg:shrink-0 lg:border-r',
+            'flex min-h-0 w-full flex-col border-border bg-[var(--nw-surface-muted)] lg:w-96 lg:shrink-0 lg:border-r',
             showMobileDetail && 'hidden lg:flex',
           )}
         >
-          <div className="flex-1 overflow-y-auto p-3">
+          <div className="min-h-0 flex-1 overflow-y-auto p-3">
             {listQuery.isPending ? (
               <div className="flex flex-col gap-2">
                 <Skeleton className="h-20 w-full rounded-lg" />
@@ -403,7 +403,7 @@ export function ApprovalCenterPanel({
         {/* 右侧审批详情 */}
         <section
           className={cn(
-            'flex min-w-0 flex-1 flex-col bg-background',
+            'flex min-h-0 min-w-0 flex-1 flex-col bg-background',
             !showMobileDetail && 'hidden lg:flex',
           )}
         >
@@ -551,7 +551,7 @@ function TicketDetailPane({
         </div>
       </div>
 
-      <div className="flex flex-1 flex-col gap-4 overflow-y-auto px-6 py-4">
+      <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-6 py-4">
         {(ticket.reason || ticket.external_oa_ref) && (
           <div className="flex flex-col gap-2 rounded-lg border border-border bg-[var(--nw-surface-muted)] px-4 py-3 text-xs">
             {ticket.reason && (
