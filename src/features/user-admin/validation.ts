@@ -162,7 +162,7 @@ export const memberAffiliationsSchema = z.object({
 });
 
 export const memberEditSchema = z
-  .object({ employeeNo: employeeNoSchema, enabled: z.boolean() })
+  .object({ employeeNo: employeeNoSchema })
   .extend(memberAffiliationsSchema.shape);
 export type MemberEditFormValues = z.infer<typeof memberEditSchema>;
 

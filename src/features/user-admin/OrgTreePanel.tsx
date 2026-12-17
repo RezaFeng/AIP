@@ -1,4 +1,4 @@
-import { ChevronRight, Ellipsis, FolderTree, Lock, Network } from 'lucide-react';
+import { ChevronRight, Ellipsis, FolderTree, Lock, Network, Plus } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import type { OrgUnit } from '@/api/tenants';
 import { EmptyState } from '@/components/EmptyState';
@@ -95,6 +95,9 @@ export function OrgTreePanel({
     onAction,
   };
 
+  const createParent =
+    (selectedId !== null ? tree.byId.get(selectedId) : undefined) ?? tree.roots[0]?.org;
+
   return (
     <section
       aria-label="组织架构"
@@ -102,7 +105,7 @@ export function OrgTreePanel({
     >
       <div className="flex items-center justify-between gap-2 px-1">
         <h2 className="text-sm font-medium text-foreground">组织架构</h2>
-        {externalReadonly && (
+        {externalReadonly ? (
           <Tooltip>
             <TooltipTrigger
               render={
@@ -114,6 +117,20 @@ export function OrgTreePanel({
             </TooltipTrigger>
             <TooltipContent>组织架构由外部目录同步，不能在此手工修改</TooltipContent>
           </Tooltip>
+        ) : (
+          editable &&
+          createParent && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              className="text-primary hover:text-primary"
+              onClick={() => onAction({ type: 'create', parent: createParent })}
+            >
+              <Plus />
+              新建
+            </Button>
+          )
         )}
       </div>
 

@@ -1,6 +1,6 @@
 import { Building2, Ellipsis, Power } from 'lucide-react';
-import { useState } from 'react';
-import { tenantApi, type Tenant } from '@/api/tenants';
+import { useMemo, useState } from 'react';
+import { tenantApi, type OrgSyncMode, type Tenant } from '@/api/tenants';
 import { confirmDialog } from '@/components/ConfirmDialog';
 import { PageFilters } from '@/components/PageShell';
 import { ResponsiveTable, type ResponsiveColumn } from '@/components/ResponsiveTable';
@@ -14,6 +14,13 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
 import { useMyTenants, useSwitchTenant } from '@/features/auth/useCurrentUser';
 import { useAction } from '@/hooks/useAction';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
@@ -28,11 +35,12 @@ import { usePlatformTenants, useRefreshUserAdmin } from './queries';
 import { STATUS_BADGE_CLASSES } from './validation';
 
 type StatusFilter = 'all' | 'active' | 'disabled';
+type SyncModeFilter = 'all' | OrgSyncMode;
 
-const STATUS_OPTIONS: { value: StatusFilter; label: string }[] = [
-  { value: 'all', label: '全部' },
-  { value: 'active', label: '已启用' },
-  { value: 'disabled', label: '已停用' },
+const SYNC_MODE_FILTER_OPTIONS: { value: SyncModeFilter; label: string }[] = [
+  { value: 'all', label: '全部组织来源' },
+  { value: 'local', label: '本地维护' },
+  { value: 'external_readonly', label: '外部目录只读同步' },
 ];
 
 interface Props {
@@ -45,18 +53,50 @@ interface Props {
 export function TenantManagementPanel({ onEdit, onSwitched }: Props) {
   const [keyword, setKeyword] = useState('');
   const [status, setStatus] = useState<StatusFilter>('all');
+  const [syncMode, setSyncMode] = useState<SyncModeFilter>('all');
   const q = useDebouncedValue(keyword.trim()) || undefined;
-  const tenants = usePlatformTenants({
-    q,
-    status: status === 'all' ? undefined : status === 'active' ? 1 : 0,
-    page_size: 100,
-  });
+  const tenants = usePlatformTenants({ q, page_size: 100 });
   const myTenants = useMyTenants();
   const switchTenant = useSwitchTenant();
   const refresh = useRefreshUserAdmin();
   const { run, pending } = useAction(() => refresh());
 
-  const memberOf = new Map((myTenants.data ?? []).map((item) => [item.tenant_id, item]));
+  const memberOf = useMemo(
+    () => new Map((myTenants.data ?? []).map((item) => [item.tenant_id, item])),
+    [myTenants.data],
+  );
+
+  const syncFiltered = useMemo(() => {
+    const items = tenants.data?.items ?? [];
+    if (syncMode === 'all') return items;
+    return items.filter((tenant) => tenant.org_sync_mode === syncMode);
+  }, [tenants.data, syncMode]);
+
+  const countsAvailable =
+    tenants.data !== undefined && tenants.data.total <= tenants.data.items.length;
+
+  const statusOptions = useMemo(() => {
+    if (!countsAvailable) {
+      return [
+        { value: 'all' as StatusFilter, label: '全部' },
+        { value: 'active' as StatusFilter, label: '已启用' },
+        { value: 'disabled' as StatusFilter, label: '已停用' },
+      ];
+    }
+    const activeCount = syncFiltered.filter((tenant) => tenant.status === 1).length;
+    const disabledCount = syncFiltered.filter((tenant) => tenant.status === 0).length;
+    return [
+      { value: 'all' as StatusFilter, label: `全部 (${syncFiltered.length})` },
+      { value: 'active' as StatusFilter, label: `已启用 (${activeCount})` },
+      { value: 'disabled' as StatusFilter, label: `已停用 (${disabledCount})` },
+    ];
+  }, [countsAvailable, syncFiltered]);
+
+  const visibleTenants = useMemo(() => {
+    if (status === 'all') return syncFiltered;
+    const target = status === 'active' ? 1 : 0;
+    return syncFiltered.filter((tenant) => tenant.status === target);
+  }, [syncFiltered, status]);
 
   const toggleStatus = (tenant: Tenant) => {
     if (tenant.status !== 1) {
@@ -131,7 +171,7 @@ export function TenantManagementPanel({ onEdit, onSwitched }: Props) {
       className: 'w-[220px] text-right',
       render: (_, tenant) => {
         const membership = memberOf.get(tenant.id);
-        const canEnter = Boolean(membership) && tenant.status === 1;
+        const canEnter = Boolean(membership) && !membership?.is_active && tenant.status === 1;
         return (
           <div className="flex items-center justify-end gap-1">
             {canEnter && (
@@ -141,16 +181,12 @@ export function TenantManagementPanel({ onEdit, onSwitched }: Props) {
                 size="sm"
                 className="text-primary hover:text-primary"
                 disabled={switchTenant.isPending}
-                onClick={() => {
-                  if (membership?.is_active) {
-                    onSwitched();
-                    return;
-                  }
+                onClick={() =>
                   switchTenant.mutate(
                     { tenantId: tenant.id, tenantName: tenant.name },
                     { onSuccess: onSwitched },
-                  );
-                }}
+                  )
+                }
               >
                 进入管理
               </Button>
@@ -188,6 +224,9 @@ export function TenantManagementPanel({ onEdit, onSwitched }: Props) {
     },
   ];
 
+  const summaryCount =
+    status === 'all' && syncMode === 'all' ? (tenants.data?.total ?? 0) : visibleTenants.length;
+
   return (
     <div className="flex flex-col gap-4">
       <PageFilters>
@@ -197,21 +236,39 @@ export function TenantManagementPanel({ onEdit, onSwitched }: Props) {
           placeholder="搜索单位名称或标识"
           className="min-w-[220px] flex-1 sm:max-w-[320px]"
         />
+        <Select
+          value={syncMode}
+          items={SYNC_MODE_FILTER_OPTIONS}
+          onValueChange={(next) => {
+            if (next) setSyncMode(next as SyncModeFilter);
+          }}
+        >
+          <SelectTrigger aria-label="组织来源筛选" className="w-[180px]">
+            <SelectValue placeholder="全部组织来源" />
+          </SelectTrigger>
+          <SelectContent>
+            {SYNC_MODE_FILTER_OPTIONS.map((item) => (
+              <SelectItem key={item.value} value={item.value}>
+                {item.label}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
         <SegmentedControl<StatusFilter>
           aria-label="单位状态筛选"
           value={status}
-          options={STATUS_OPTIONS}
+          options={statusOptions}
           onChange={setStatus}
         />
       </PageFilters>
 
       <ResponsiveTable
         columns={columns}
-        dataSource={tenants.data?.items ?? []}
+        dataSource={visibleTenants}
         rowKey="id"
         loading={tenants.isPending}
         emptyText="暂无单位"
-        summary={`共 ${tenants.data?.total ?? 0} 个单位`}
+        summary={`共 ${summaryCount} 个单位`}
       />
     </div>
   );

@@ -1,5 +1,5 @@
 import { zodResolver } from '@hookform/resolvers/zod';
-import { ChevronDown, KeyRound, Plus, Power, UserMinus, X } from 'lucide-react';
+import { ChevronDown, KeyRound, Plus, Power, UserMinus } from 'lucide-react';
 import { Controller, useFieldArray, useForm, useWatch } from 'react-hook-form';
 import { tenantApi, type TenantMember } from '@/api/tenants';
 import { confirmDialog } from '@/components/ConfirmDialog';
@@ -15,7 +15,6 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Input } from '@/components/ui/input';
-import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 import { Separator } from '@/components/ui/separator';
 import {
   Sheet,
@@ -25,7 +24,6 @@ import {
   SheetHeader,
   SheetTitle,
 } from '@/components/ui/sheet';
-import { Switch } from '@/components/ui/switch';
 import { useAction } from '@/hooks/useAction';
 import { formatTime } from '@/utils/format';
 import { MEMBER_STATUS_LABELS, memberDisplayLabel } from './constants';
@@ -115,7 +113,6 @@ function MemberEditBody({
 
   const defaults: MemberEditFormValues = {
     employeeNo: member.employee_no ?? '',
-    enabled: member.member_status === 'active',
     affiliations: toDefaultAffiliations(member),
   };
   const {
@@ -146,11 +143,9 @@ function MemberEditBody({
     const ok = await run(async () => {
       const employeeNo = values.employeeNo.trim();
       const employeeNoChanged = employeeNo !== (member.employee_no ?? '');
-      const statusChanged = values.enabled !== (member.member_status === 'active');
-      if (employeeNoChanged || statusChanged) {
+      if (employeeNoChanged) {
         await tenantApi.updateMember(member, {
-          ...(employeeNoChanged && { employee_no: employeeNo || null }),
-          ...(statusChanged && { member_status: values.enabled ? 'active' : 'suspended' }),
+          employee_no: employeeNo || null,
         });
       }
       const next = values.affiliations.map((item) => ({
@@ -225,17 +220,27 @@ function MemberEditBody({
 
   return (
     <>
-      <SheetHeader className="flex-row items-center justify-between gap-3 border-b border-border px-6 py-4 pr-12">
+      <SheetHeader className="shrink-0 flex-row items-center justify-between gap-3 border-b border-border px-6 py-4 pr-12">
         <div className="flex min-w-0 items-center gap-3">
           <MemberAvatar name={label} kind="human" size="sm" />
-          <div className="flex min-w-0 flex-wrap items-center gap-2">
-            <SheetTitle className="truncate">{label}</SheetTitle>
-            <Badge
-              variant="outline"
-              className={suspended ? STATUS_BADGE_CLASSES.disabled : STATUS_BADGE_CLASSES.active}
-            >
-              {MEMBER_STATUS_LABELS[member.member_status]}
-            </Badge>
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <SheetTitle className="truncate">{label}</SheetTitle>
+              <Badge
+                variant="outline"
+                className={suspended ? STATUS_BADGE_CLASSES.disabled : STATUS_BADGE_CLASSES.active}
+              >
+                {MEMBER_STATUS_LABELS[member.member_status]}
+              </Badge>
+            </div>
+            {(member.username || member.employee_no) && (
+              <div className="mt-0.5 flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
+                {member.username && <span className="truncate font-mono">@{member.username}</span>}
+                {member.employee_no && (
+                  <span className="truncate font-mono">工号 {member.employee_no}</span>
+                )}
+              </div>
+            )}
           </div>
           <SheetDescription className="sr-only">编辑成员工号、归属组织与角色授权</SheetDescription>
         </div>
@@ -267,7 +272,7 @@ function MemberEditBody({
         </DropdownMenu>
       </SheetHeader>
 
-      <div className="flex-1 overflow-y-auto px-6 py-6">
+      <div className="min-h-0 flex-1 overflow-y-auto px-6 py-6">
         <div className="flex flex-col gap-6">
           <section aria-label="基础信息" className="flex flex-col gap-3">
             <h3 className="text-sm font-medium text-foreground">基础信息</h3>
@@ -299,88 +304,83 @@ function MemberEditBody({
               />
             </FormField>
 
-            <div className="flex items-center justify-between gap-4 rounded-lg border border-border bg-card px-4 py-3">
-              <label htmlFor="member-edit-enabled" className="cursor-pointer text-sm font-medium">
-                在本单位启用
-              </label>
-              <Controller
-                control={control}
-                name="enabled"
-                render={({ field }) => (
-                  <Switch
-                    id="member-edit-enabled"
-                    checked={field.value}
-                    disabled={pending || isSelf}
-                    onCheckedChange={field.onChange}
-                  />
-                )}
-              />
-            </div>
-
             <fieldset className="flex flex-col gap-3">
-              <legend className="mb-1 text-sm font-medium text-foreground">归属组织与岗位</legend>
-              <RadioGroup
-                value={String(primaryIndex)}
-                aria-label="主归属组织"
-                onValueChange={(value) => selectPrimary(Number(value))}
-              >
-                {fields.map((field, index) => (
-                  <div
-                    key={field.id}
-                    className="flex flex-col gap-3 rounded-lg border border-border bg-card p-3"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <label className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
-                        <RadioGroupItem
-                          value={String(index)}
-                          disabled={pending}
-                          aria-label={`设为主归属组织（第 ${index + 1} 项）`}
-                        />
-                        {index === primaryIndex ? '主归属组织' : '兼职组织'}
-                      </label>
-                      {fields.length > 1 && (
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="icon-xs"
-                          disabled={pending}
-                          aria-label={`移除第 ${index + 1} 项归属组织`}
-                          onClick={() => {
-                            const wasPrimary = index === primaryIndex;
-                            remove(index);
-                            if (wasPrimary) {
-                              setValue('affiliations.0.isPrimary', true, { shouldDirty: true });
-                            }
-                          }}
-                        >
-                          <X />
-                        </Button>
-                      )}
+              <legend className="mb-1 text-sm font-medium text-foreground">归属部门与岗位</legend>
+              <div className="flex flex-col gap-3">
+                {fields.map((field, index) => {
+                  const isPrimary = index === primaryIndex;
+                  return (
+                    <div
+                      key={field.id}
+                      className="flex flex-col gap-3 rounded-lg border border-border bg-card p-3"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          {isPrimary ? (
+                            <Badge variant="secondary" className="font-normal">
+                              主属
+                            </Badge>
+                          ) : (
+                            <span className="text-xs text-muted-foreground">兼职部门</span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1">
+                          {!isPrimary && (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="xs"
+                              disabled={pending}
+                              onClick={() => selectPrimary(index)}
+                            >
+                              设为主属
+                            </Button>
+                          )}
+                          {fields.length > 1 && (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="xs"
+                              disabled={pending}
+                              className="text-muted-foreground hover:text-destructive"
+                              onClick={() => {
+                                const wasPrimary = isPrimary;
+                                remove(index);
+                                if (wasPrimary) {
+                                  setValue('affiliations.0.isPrimary', true, { shouldDirty: true });
+                                }
+                              }}
+                            >
+                              移除
+                            </Button>
+                          )}
+                        </div>
+                      </div>
+                      <Controller
+                        control={control}
+                        name={`affiliations.${index}.orgUnitId`}
+                        render={({ field: orgField }) => (
+                          <OrgSelect
+                            id={`member-edit-org-${index}`}
+                            tree={tree}
+                            value={orgField.value}
+                            disabled={pending}
+                            invalid={Boolean(errors.affiliations?.[index]?.orgUnitId)}
+                            onChange={orgField.onChange}
+                          />
+                        )}
+                      />
+                      <Input
+                        aria-label={`第 ${index + 1} 项岗位`}
+                        maxLength={64}
+                        disabled={pending}
+                        placeholder="岗位，选填"
+                        {...register(`affiliations.${index}.positionTitle`)}
+                      />
                     </div>
-                    <Controller
-                      control={control}
-                      name={`affiliations.${index}.orgUnitId`}
-                      render={({ field: orgField }) => (
-                        <OrgSelect
-                          id={`member-edit-org-${index}`}
-                          tree={tree}
-                          value={orgField.value}
-                          disabled={pending}
-                          invalid={Boolean(errors.affiliations?.[index]?.orgUnitId)}
-                          onChange={orgField.onChange}
-                        />
-                      )}
-                    />
-                    <Input
-                      aria-label={`第 ${index + 1} 项岗位`}
-                      maxLength={64}
-                      disabled={pending}
-                      placeholder="岗位，选填"
-                      {...register(`affiliations.${index}.positionTitle`)}
-                    />
-                  </div>
-                ))}
-              </RadioGroup>
+                  );
+                })}
+              </div>
               {affiliationsError && (
                 <p role="alert" className="text-xs text-destructive">
                   {affiliationsError}
@@ -395,7 +395,7 @@ function MemberEditBody({
                 onClick={() => append({ orgUnitId: '', isPrimary: false, positionTitle: '' })}
               >
                 <Plus />
-                添加兼职组织
+                添加兼职部门
               </Button>
             </fieldset>
           </form>
@@ -413,7 +413,7 @@ function MemberEditBody({
         </div>
       </div>
 
-      <SheetFooter className="flex-row justify-end gap-3 border-t border-border px-6 py-4">
+      <SheetFooter className="shrink-0 flex-row justify-end gap-3 border-t border-border px-6 py-4">
         <Button type="button" variant="outline" disabled={pending} onClick={onClose}>
           取消
         </Button>
