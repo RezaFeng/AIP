@@ -3,7 +3,8 @@
 from collections import deque
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
-from typing import Protocol
+import inspect
+from typing import Any, Protocol
 
 from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.exc import IntegrityError
@@ -12,6 +13,7 @@ from sqlalchemy.sql import ColumnElement
 
 from app.core.concurrency import QoSLane, qos_lane_for_run
 from app.core.enums.run import InterruptState, RunExecutionMode, RunState, RunTriggerSource
+from app.core.settings import WorkerSettings
 from app.core.tenant import system_cross_tenant_scope
 from app.models.base import shanghai_now
 from app.models.run import AgentRun, RunInterrupt
@@ -27,6 +29,50 @@ from app.services.runs.lifecycle import (
 )
 
 _MAX_TENANT_BACKLOG_PROBES = 4
+SUBAGENT_SLOT_ACTIVE_STATES: tuple[RunState, ...] = (
+    RunState.RUNNING,
+    RunState.CANCEL_REQUESTED,
+    RunState.INTERRUPTED,
+)
+
+
+def _default_fallback_lease_seconds() -> int:
+    raw = getattr(WorkerSettings(), "fallback_lease_seconds", 300)
+    return max(1, int(raw if raw is not None else 300))
+
+
+def subagent_slot_container_key(
+    session_id: str | None,
+    space_id: str | None,
+    parent_run_id: str | None,
+) -> str:
+    """统一子代理并发槽位容器键（与 delegation.subagent_slot_key 保持 100% 同一口径）。"""
+    if session_id is not None:
+        return f"session:{session_id}"
+    if space_id is not None:
+        return f"space:{space_id}"
+    return f"parent:{parent_run_id or ''}"
+
+
+async def _invoke_claim_fn(
+    claim_fn: Any,
+    db: AsyncSession,
+    run_id: str,
+    *,
+    worker_id: str | None,
+    lease_seconds: int | None,
+) -> AgentRun:
+    params = inspect.signature(claim_fn).parameters
+    kwargs: dict[str, Any] = {}
+    if "worker_id" in params:
+        kwargs["worker_id"] = worker_id
+        if lease_seconds is not None:
+            kwargs["lease_seconds"] = lease_seconds
+        elif worker_id is None:
+            kwargs["lease_seconds"] = _default_fallback_lease_seconds()
+    else:
+        kwargs["lease_seconds"] = lease_seconds if lease_seconds is not None else _default_fallback_lease_seconds()
+    return await claim_fn(db, run_id, **kwargs)
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,11 +83,11 @@ class ClaimedRun:
 
 @dataclass(frozen=True, slots=True)
 class RunningLoadSnapshot:
-    """当前数据库内 RUNNING 在途运行的租户/用户/父运行负载快照，用于防跨批饥饿。"""
+    """当前数据库内活跃运行的租户/用户/子代理容器负载快照，用于防跨批饥饿与统一槽位限流。"""
 
     by_tenant: dict[int, int] = field(default_factory=dict)
     by_owner: dict[tuple[int, int], int] = field(default_factory=dict)
-    by_parent: dict[str, int] = field(default_factory=dict)
+    by_container: dict[str, int] = field(default_factory=dict)
 
 
 class RunQueue(Protocol):
@@ -51,7 +97,8 @@ class RunQueue(Protocol):
         *,
         include_approved: bool,
         exclude_ids: Collection[str] = (),
-        lease_seconds: int = 30,
+        worker_id: str | None = None,
+        lease_seconds: int | None = None,
         redis_enabled: bool = False,
     ) -> list[ClaimedRun]: ...
 
@@ -96,15 +143,15 @@ class DatabaseRunQueue:
         return dialect == "postgresql"
 
     @staticmethod
-    async def _acquire_pg_subagent_locks(db: AsyncSession, parent_ids: Sequence[str]) -> None:
+    async def _acquire_pg_subagent_locks(db: AsyncSession, container_keys: Sequence[str]) -> None:
         """按字典序统一获取 PG 事务级咨询锁，保证多 Worker 并发批量认领子代理零 AB-BA 死锁。"""
         bind = db.get_bind()
         if bind is None or bind.dialect.name != "postgresql":
             return
-        for parent_id in sorted(set(parent_ids)):
+        for container_key in sorted(set(container_keys)):
             await db.execute(
                 text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
-                {"lock_key": f"subagent_slot:{parent_id}"},
+                {"lock_key": f"subagent_slot:{container_key}"},
             )
 
     def _build_state_query(
@@ -123,6 +170,8 @@ class DatabaseRunQueue:
             AgentRun.tenant_id,
             AgentRun.state,
             AgentRun.create_time,
+            AgentRun.session_id,
+            AgentRun.space_id,
             AgentRun.parent_run_id,
             AgentRun.owner_id,
             AgentRun.handoff_from_run_id,
@@ -248,33 +297,48 @@ class DatabaseRunQueue:
 
     @staticmethod
     async def _load_running_load(db: AsyncSession) -> RunningLoadSnapshot:
-        """统计当前 RUNNING 在途运行的 tenant / owner / parent 负载。"""
+        """统计当前 RUNNING 在途租户/用户负载，以及处于 (RUNNING, CANCEL_REQUESTED, INTERRUPTED) 的子代理容器占槽数。"""
         rows = (
             await db.execute(
                 select(
                     AgentRun.tenant_id,
                     AgentRun.owner_id,
+                    AgentRun.session_id,
+                    AgentRun.space_id,
                     AgentRun.parent_run_id,
+                    AgentRun.state,
                     func.count(AgentRun.id),
                 )
-                .where(AgentRun.state == RunState.RUNNING)
-                .group_by(AgentRun.tenant_id, AgentRun.owner_id, AgentRun.parent_run_id)
+                .where(
+                    AgentRun.is_deleted == 0,
+                    AgentRun.state.in_(SUBAGENT_SLOT_ACTIVE_STATES),
+                )
+                .group_by(
+                    AgentRun.tenant_id,
+                    AgentRun.owner_id,
+                    AgentRun.session_id,
+                    AgentRun.space_id,
+                    AgentRun.parent_run_id,
+                    AgentRun.state,
+                )
             )
         ).all()
         by_tenant: dict[int, int] = {}
         by_owner: dict[tuple[int, int], int] = {}
-        by_parent: dict[str, int] = {}
-        for tenant_id, owner_id, parent_run_id, count in rows:
+        by_container: dict[str, int] = {}
+        for tenant_id, owner_id, session_id, space_id, parent_run_id, state, count in rows:
             cnt = int(count or 0)
             if cnt <= 0:
                 continue
             tid = int(tenant_id or 1)
             oid = int(owner_id or 0)
-            by_tenant[tid] = by_tenant.get(tid, 0) + cnt
-            by_owner[(tid, oid)] = by_owner.get((tid, oid), 0) + cnt
+            if state == RunState.RUNNING:
+                by_tenant[tid] = by_tenant.get(tid, 0) + cnt
+                by_owner[(tid, oid)] = by_owner.get((tid, oid), 0) + cnt
             if parent_run_id is not None:
-                by_parent[parent_run_id] = by_parent.get(parent_run_id, 0) + cnt
-        return RunningLoadSnapshot(by_tenant=by_tenant, by_owner=by_owner, by_parent=by_parent)
+                ckey = subagent_slot_container_key(session_id, space_id, parent_run_id)
+                by_container[ckey] = by_container.get(ckey, 0) + cnt
+        return RunningLoadSnapshot(by_tenant=by_tenant, by_owner=by_owner, by_container=by_container)
 
     def _fair_select_candidates(
         self,
@@ -283,16 +347,16 @@ class DatabaseRunQueue:
         *,
         running_load: RunningLoadSnapshot | None = None,
     ) -> list:
-        """优先级层（handoff > P0 > P1 > P2）+ 同层内 tenant_id -> owner_id -> parent_run_id 层次公平轮转（结合 RUNNING 在途负载防跨批饥饿）。"""
+        """优先级层（handoff > P0 > P1 > P2）+ 同层内 tenant_id -> owner_id -> container_key 层次公平轮转（结合在途负载与统一容器槽位上限）。"""
         if not rows or limit <= 0:
             return []
 
         base_load = running_load or RunningLoadSnapshot()
         tenant_load: dict[int, int] = dict(base_load.by_tenant)
         owner_load: dict[tuple[int, int], int] = dict(base_load.by_owner)
-        parent_load: dict[str, int] = dict(base_load.by_parent)
-        parent_queued_cap_used: dict[str, int] = dict(base_load.by_parent)
-        cap_per_parent = self._max_parallel_subagents
+        container_load: dict[str, int] = dict(base_load.by_container)
+        container_queued_cap_used: dict[str, int] = dict(base_load.by_container)
+        cap_per_container = self._max_parallel_subagents
 
         tiers: dict[int, list] = {0: [], 1: [], 2: [], 3: []}
         for row in rows:
@@ -307,35 +371,43 @@ class DatabaseRunQueue:
                 continue
             group.sort(key=lambda r: (r.create_time, r.id))
 
-            # 构建三级层次桶：tenant_id -> owner_id -> parent_key -> deque[row]
+            # 构建三级层次桶：tenant_id -> owner_id -> container_key -> deque[row]
             hierarchy: dict[int, dict[int, dict[str, deque]]] = {}
             for row in group:
                 pid = getattr(row, "parent_run_id", None)
-                if pid is not None and row.state == RunState.QUEUED and parent_queued_cap_used.get(pid, 0) >= cap_per_parent:
+                ckey = (
+                    subagent_slot_container_key(
+                        getattr(row, "session_id", None),
+                        getattr(row, "space_id", None),
+                        pid,
+                    )
+                    if pid is not None
+                    else ""
+                )
+                if ckey and row.state == RunState.QUEUED and container_queued_cap_used.get(ckey, 0) >= cap_per_container:
                     continue
                 tid = int(getattr(row, "tenant_id", 1) or 1)
                 oid = int(getattr(row, "owner_id", 0) or 0)
-                pkey = pid or ""
-                hierarchy.setdefault(tid, {}).setdefault(oid, {}).setdefault(pkey, deque()).append(row)
+                hierarchy.setdefault(tid, {}).setdefault(oid, {}).setdefault(ckey, deque()).append(row)
 
-            def _prune_capped_parent(tid: int, oid: int, pkey: str) -> None:
-                if not pkey or parent_queued_cap_used.get(pkey, 0) < cap_per_parent:
+            def _prune_capped_container(tid: int, oid: int, ckey: str) -> None:
+                if not ckey or container_queued_cap_used.get(ckey, 0) < cap_per_container:
                     return
                 owners = hierarchy.get(tid)
                 if not owners:
                     return
-                parents = owners.get(oid)
-                if not parents:
+                containers = owners.get(oid)
+                if not containers:
                     return
-                q = parents.get(pkey)
+                q = containers.get(ckey)
                 if not q:
                     return
                 kept = deque(item for item in q if item.state != RunState.QUEUED)
                 if kept:
-                    parents[pkey] = kept
+                    containers[ckey] = kept
                 else:
-                    del parents[pkey]
-                    if not parents:
+                    del containers[ckey]
+                    if not containers:
                         del owners[oid]
                     if not owners:
                         del hierarchy[tid]
@@ -360,20 +432,20 @@ class DatabaseRunQueue:
                         min((q[0].create_time, q[0].id) for q in owners_map[oid].values()),
                     ),
                 )
-                parents_map = owners_map[best_oid]
-                best_pkey = min(
-                    parents_map,
-                    key=lambda pkey: (
-                        parent_load.get(pkey, 0) if pkey else 0,
-                        parents_map[pkey][0].create_time,
-                        parents_map[pkey][0].id,
+                containers_map = owners_map[best_oid]
+                best_ckey = min(
+                    containers_map,
+                    key=lambda ckey: (
+                        container_load.get(ckey, 0) if ckey else 0,
+                        containers_map[ckey][0].create_time,
+                        containers_map[ckey][0].id,
                     ),
                 )
-                queue = parents_map[best_pkey]
+                queue = containers_map[best_ckey]
                 row = queue.popleft()
                 if not queue:
-                    del parents_map[best_pkey]
-                    if not parents_map:
+                    del containers_map[best_ckey]
+                    if not containers_map:
                         del owners_map[best_oid]
                     if not owners_map:
                         del hierarchy[best_tid]
@@ -381,11 +453,11 @@ class DatabaseRunQueue:
                 selected.append(row)
                 tenant_load[best_tid] = tenant_load.get(best_tid, 0) + 1
                 owner_load[(best_tid, best_oid)] = owner_load.get((best_tid, best_oid), 0) + 1
-                if best_pkey:
-                    parent_load[best_pkey] = parent_load.get(best_pkey, 0) + 1
+                if best_ckey:
+                    container_load[best_ckey] = container_load.get(best_ckey, 0) + 1
                     if row.state == RunState.QUEUED:
-                        parent_queued_cap_used[best_pkey] = parent_queued_cap_used.get(best_pkey, 0) + 1
-                        _prune_capped_parent(best_tid, best_oid, best_pkey)
+                        container_queued_cap_used[best_ckey] = container_queued_cap_used.get(best_ckey, 0) + 1
+                        _prune_capped_container(best_tid, best_oid, best_ckey)
 
         return selected
 
@@ -395,7 +467,8 @@ class DatabaseRunQueue:
         *,
         include_approved: bool,
         exclude_ids: Collection[str] = (),
-        lease_seconds: int = 30,
+        worker_id: str | None = None,
+        lease_seconds: int | None = None,
         redis_enabled: bool = False,
     ) -> list[ClaimedRun]:
         """在单个短事务内完成 SKIP LOCKED 锁定、层次公平选槽与原子状态认领，杜绝多 Worker 雷群争抢与跨批饥饿。"""
@@ -444,16 +517,26 @@ class DatabaseRunQueue:
                     return []
                 running_load = await self._load_running_load(db)
                 candidates = self._fair_select_candidates(pool, limit, running_load=running_load)
-                parent_ids = [row.parent_run_id for row in candidates if row.parent_run_id is not None]
-                if parent_ids:
-                    await self._acquire_pg_subagent_locks(db, parent_ids)
+                container_keys = [
+                    subagent_slot_container_key(
+                        getattr(row, "session_id", None),
+                        getattr(row, "space_id", None),
+                        row.parent_run_id,
+                    )
+                    for row in candidates
+                    if row.parent_run_id is not None
+                ]
+                if container_keys:
+                    await self._acquire_pg_subagent_locks(db, container_keys)
                 for row in candidates:
                     is_resume = row.state == RunState.INTERRUPTED
                     try:
                         async with db.begin_nested():
-                            run = await (resume_interrupted_run if is_resume else claim_run)(
+                            run = await _invoke_claim_fn(
+                                resume_interrupted_run if is_resume else claim_run,
                                 db,
                                 row.id,
+                                worker_id=worker_id,
                                 lease_seconds=lease_seconds,
                             )
                         claimed.append(ClaimedRun(run=run, resumed=is_resume))
@@ -475,13 +558,15 @@ async def claim_next_run(
     include_approved: bool,
     exclude_ids: Collection[str] = (),
     max_parallel_subagents: int = 4,
-    lease_seconds: int = 30,
+    worker_id: str | None = None,
+    lease_seconds: int | None = None,
     redis_enabled: bool = False,
 ) -> ClaimedRun | None:
     batch = await DatabaseRunQueue(sessions, max_parallel_subagents=max_parallel_subagents).claim_batch(
         1,
         include_approved=include_approved,
         exclude_ids=exclude_ids,
+        worker_id=worker_id,
         lease_seconds=lease_seconds,
         redis_enabled=redis_enabled,
     )

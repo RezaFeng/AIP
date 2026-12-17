@@ -32,7 +32,6 @@ from app.services.tools.execution import (
     summarize_tool_call_activity,
 )
 from app.services.tools.registry import ToolContext
-from pydantic_ai import ModelRetry
 from tests.support.ag_ui import validate_frames
 from tests.support.models import ScriptedChatModel, ai_text, extract_all_text, invoke_tool
 from tests.sessions._helpers import session_test_env
@@ -353,13 +352,16 @@ async def test_cross_turn_lead_send_message_to_subagent_reuses_thread(tmp_path: 
         )
         send_message = make_send_message_to_subagent_tool(tool_ctx)
 
-        # shared 子代理拒绝 background=True 后台续接
-        with pytest.raises(ModelRetry, match="不支持 background=True"):
+        # shared 子代理在个人会话中同样支持 background=True 后台续接
+        shared_follow_up = json.loads(
             await invoke_tool(
                 send_message,
                 tool_ctx,
                 {"thread_id": shared_ws_thread, "message": "继续处理", "background": True},
             )
+        )
+        assert shared_follow_up["background"] is True
+        assert shared_follow_up["workspace_mode"] == AgentWorkspaceMode.SHARED.value
 
         follow_up_raw = await invoke_tool(
             send_message,

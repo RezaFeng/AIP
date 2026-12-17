@@ -261,14 +261,14 @@ async def test_first_class_subagent_parity_readonly_code_exec_isolated_scope_and
         text_only_adhoc = by_name["纯文本调研员"]
         ro_specialist = by_name["sp-ro"]
 
-        assert full_adhoc["workspace_mode"] == AgentWorkspaceMode.ISOLATED.value
+        assert full_adhoc["workspace_mode"] == AgentWorkspaceMode.SHARED.value
         assert BuiltinCapability.CODE_EXECUTION.value in full_adhoc["agent_builtin_capabilities"]
         assert BuiltinCapability.SUBAGENT_DELEGATION.value not in full_adhoc["agent_builtin_capabilities"]
 
         assert ro_code_adhoc["workspace_mode"] == AgentWorkspaceMode.READONLY.value
         assert BuiltinCapability.CODE_EXECUTION.value in ro_code_adhoc["agent_builtin_capabilities"]
 
-        assert text_only_adhoc["workspace_mode"] == AgentWorkspaceMode.READONLY.value
+        assert text_only_adhoc["workspace_mode"] == AgentWorkspaceMode.SHARED.value
         assert BuiltinCapability.CODE_EXECUTION.value not in text_only_adhoc["agent_builtin_capabilities"]
 
         assert ro_specialist["workspace_mode"] == AgentWorkspaceMode.READONLY.value
@@ -307,8 +307,8 @@ async def test_first_class_subagent_parity_readonly_code_exec_isolated_scope_and
                             "name": "delegate_to_agent",
                             "args": {
                                 "tasks": [
-                                    {"agent_id": sp1_id, "task": "w1", "instruction": "write 1"},
-                                    {"agent_id": sp2_id, "task": "w2", "instruction": "write 2"},
+                                    {"agent_id": sp1_id, "task": "w1", "instruction": "write 1", "workspace_mode": "isolated"},
+                                    {"agent_id": sp2_id, "task": "w2", "instruction": "write 2", "workspace_mode": "isolated"},
                                 ]
                             },
                         }
@@ -424,7 +424,7 @@ async def test_long_horizon_await_any_cancel_send_message_and_already_done_await
         assert len(children) == 2
         child_a = next(c for c in children if c["display_name"] == "极速探索者")
         child_b = next(c for c in children if c["display_name"] == "深度分析者")
-        assert child_a["workspace_mode"] == AgentWorkspaceMode.ISOLATED.value
+        assert child_a["workspace_mode"] == AgentWorkspaceMode.SHARED.value
         assert child_a["execution_mode"] == RunExecutionMode.BACKGROUND.value
 
         # 执行完 child_a -> wait='any' 立即唤醒父运行，并带回 pending_run_ids=[child_b]
@@ -478,7 +478,7 @@ async def test_long_horizon_await_any_cancel_send_message_and_already_done_await
         assert b_now["state"] == RunState.CANCELLED
         followup_a = next(c for c in all_children if c["id"] not in {child_a["id"], child_b["id"]})
         assert followup_a["display_name"] == "极速探索者"
-        assert followup_a["workspace_mode"] == AgentWorkspaceMode.ISOLATED.value
+        assert followup_a["workspace_mode"] == AgentWorkspaceMode.SHARED.value
 
         # 执行 followup_a 并检验其复用同一 thread_id 与上一轮完整记忆
         async with sessions() as db:

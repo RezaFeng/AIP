@@ -19,12 +19,21 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.enums.agent import AgentDelegationMode, AgentWorkspaceMode
-from app.core.enums.run import InterruptKind, RunCallKind, RunExecutionMode, RunState, RunTriggerSource
+from app.core.enums.run import (
+    InterruptKind,
+    RunCallFailure,
+    RunCallKind,
+    RunEventType,
+    RunExecutionMode,
+    RunRuntimeFailureReason,
+    RunState,
+    RunTriggerSource,
+)
 from app.core.enums.tool import BuiltinCapability, RecoveryPolicy, ToolEffect
-from app.core.settings import ArtifactStorageSettings
+from app.core.settings import ArtifactStorageSettings, RunRuntimeSettings
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
-from app.models.run import AgentRun
+from app.models.run import AgentRun, AgentRunEvent
 from app.services.artifacts.access import load_accessible_artifacts_by_ids
 from app.services.artifacts.codecs import ArtifactError
 from app.services.artifacts.context import uploaded_artifacts
@@ -57,7 +66,27 @@ MAP_SUBAGENTS_TOOL = "map_subagents"
 
 ROSTER_PROMPT_LIMIT = 20
 MAX_CHILD_INPUT_CHARS = 32_768
+DEFAULT_MAX_SUBAGENTS_PER_WAVE = 4
+DEFAULT_MAX_MAP_ITEMS_PER_CALL = 8
+DEFAULT_MAX_SUBAGENTS_PER_TURN = 16
+DEFAULT_MAX_SUBAGENTS_PER_SESSION_WINDOW = 32
 ModelTier = Literal["inherit", "fast", "balanced", "reasoning"]
+
+INFRASTRUCTURE_FAILURE_CODES: frozenset[str] = frozenset({
+    "lease_expired",
+    "lease_monitor_error",
+    RunRuntimeFailureReason.WORKER_RESTARTED.value,
+    RunRuntimeFailureReason.TOOL_CAPACITY.value,
+    "queue_timeout",
+    RunCallFailure.CONFIGURATION_ERROR.value,
+    RunCallFailure.CONNECTION_FAILED.value,
+    RunCallFailure.RATE_LIMITED.value,
+})
+
+DELEGATION_CIRCUIT_BREAKER_DIRECTIVE = (
+    "会话级子代理委派熔断已触发，严禁继续调用委派工具重试；"
+    "请立即基于已有信息向用户汇报进展与故障原因并结束本轮运行。"
+)
 
 AD_HOC_SUBAGENT_DEFAULT_PROMPT = (
     "你是由主控助手派生的独立子代理，完整继承主控可用的工具、技能与沙箱工作区能力（但不能继续派生下级子代理）。"
@@ -78,7 +107,10 @@ class DelegationTaskIn(BaseModel):
     instruction: str = Field(min_length=1, max_length=4000, description="自包含执行简报：写明目标、背景、/input 或 /workspace 路径及交付要求。")
     deliverable: str | None = Field(default=None, max_length=500, description="期望交付格式或关键检查项。")
     enable_code_execution: bool = Field(default=True, description="临时子代理默认 true 继承主控代码沙箱；仅需纯文本检索时可显式设 false。")
-    workspace_mode: AgentWorkspaceMode | None = Field(default=None, description="可选；工作区模式（shared/readonly/isolated）；readonly 专职禁止提权。")
+    workspace_mode: AgentWorkspaceMode | None = Field(
+        default=None,
+        description="可选；工作区模式（shared/readonly/isolated）；个人/项目会话默认 shared，协作空间默认 isolated/readonly，readonly 专职禁止提权。",
+    )
     input_artifact_ids: list[str] | None = Field(
         default=None,
         description="可选；显式传递给该子代理挂载到 /input/ 的同租户/容器可见产物 ID 列表（支持上游子代理交付物直通）。",
@@ -103,7 +135,11 @@ class DelegationTaskIn(BaseModel):
 
 class DelegateToAgentIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    tasks: list[DelegationTaskIn] = Field(min_length=1, description="本波次委派的子任务列表（不设硬上限，并发由 Worker 队列自动流控）。")
+    tasks: list[DelegationTaskIn] = Field(
+        min_length=1,
+        max_length=16,
+        description="本波次并行委派的子任务列表（单波次硬上限与会话并发槽位 max_subagents_per_wave 对齐，默认最多 4 个；更多任务必须分波次推进并逐波验收）。",
+    )
     background: bool = Field(default=False, description="默认 false 挂起等待子任务完成；true 立即返回句柄并在后台完成后反应式唤醒主控。")
     wait: Literal["all", "any"] = Field(
         default="all",
@@ -142,7 +178,11 @@ class CancelSubagentIn(BaseModel):
 
 class MapSubagentsIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    items: list[dict[str, Any] | str] = Field(min_length=1, description="待确定性批处理的条目列表（每项为字符串或字典对象）。")
+    items: list[dict[str, Any] | str] = Field(
+        min_length=1,
+        max_length=32,
+        description="待确定性批处理的条目列表（每项为字符串或字典对象；单次受 max_map_items_per_call 硬上限约束，默认最多 8 条）。",
+    )
     instruction_template: str = Field(
         min_length=1,
         max_length=4000,
@@ -151,6 +191,14 @@ class MapSubagentsIn(BaseModel):
     role: str = Field(default="batch_worker", min_length=1, max_length=64, description="临时子代理角色标签（agent_id 为空时生效）。")
     agent_id: int | None = Field(default=None, gt=0, description="可选；指定系统专职 Agent ID 执行所有批处理条目。")
     model_tier: ModelTier = Field(default="fast", description="模型分档路由，批处理默认 fast 轻量模型。")
+    enable_code_execution: bool = Field(
+        default=False,
+        description="批处理子代理默认 false 不分配代码执行沙箱；仅在单条目确需运行 Python/Shell 时显式设 true。",
+    )
+    workspace_mode: AgentWorkspaceMode = Field(
+        default=AgentWorkspaceMode.READONLY,
+        description="批处理子代理工作区模式，默认 readonly 零容器只读共享。",
+    )
     output_schema: dict[str, Any] | None = Field(default=None, description="可选；用于校验每条子代理返回 JSON 的 JSON Schema。")
     input_artifact_ids_by_item: list[list[str]] | None = Field(
         default=None,
@@ -183,6 +231,97 @@ class SubagentToolDeps:
     active_thread_run_id: Callable[[AsyncSession, str], Awaitable[str | None]]
     resolve_delegation_scope: Callable[..., Awaitable[tuple[list[dict[str, Any]], frozenset[int], tuple[int, ...], bool] | None]]
     build_delegation_prompt_fragment: Callable[..., str]
+    evaluate_delegation_circuit_breaker: Callable[[AsyncSession, AgentRun], Awaitable[str | None]]
+
+
+def _run_budget_int(run_settings: RunRuntimeSettings | None, attr: str, default: int) -> int:
+    raw = getattr(run_settings, attr, default) if run_settings is not None else default
+    return max(1, int(raw if raw is not None else default))
+
+
+def build_circuit_open_response(reason: str) -> str:
+    """构造会话级委派熔断开启时的结构化错误返回，明确指令主控停止重派并向用户汇报。"""
+    return json.dumps(
+        {
+            "ok": False,
+            "is_error": True,
+            "circuit_open": True,
+            "error": reason,
+            "directive": DELEGATION_CIRCUIT_BREAKER_DIRECTIVE,
+        },
+        ensure_ascii=False,
+    )
+
+
+def _is_infra_or_cancelled_entry(entry: Mapping[str, Any]) -> bool:
+    state = str(entry.get("state") or "")
+    if state == RunState.CANCELLED:
+        return True
+    failure_code = str(entry.get("failure_code") or "")
+    return state in (RunState.FAILED, RunState.TIMED_OUT) and failure_code in INFRASTRUCTURE_FAILURE_CODES
+
+
+def _analyze_delivery_circuit_signals(results: Sequence[Mapping[str, Any]]) -> tuple[bool, bool]:
+    """返回 (has_infra_or_cancelled, all_failed_or_cancelled)。"""
+    has_infra_or_cancelled = any(_is_infra_or_cancelled_entry(item) for item in results)
+    all_failed_or_cancelled = bool(results) and all(str(item.get("state") or "") != RunState.COMPLETED for item in results)
+    return has_infra_or_cancelled, all_failed_or_cancelled
+
+
+async def _enforce_subagent_quotas(
+    db: AsyncSession,
+    parent: AgentRun,
+    *,
+    requested_count: int,
+    run_settings: RunRuntimeSettings | None,
+    same_container_clause: Callable[[AgentRun], Any],
+) -> None:
+    """校验单主轮与单人类轮次会话窗口累计子代理派生配额，超限时以 ModelRetry 拦截入队。"""
+    max_per_turn = _run_budget_int(run_settings, "max_subagents_per_turn", DEFAULT_MAX_SUBAGENTS_PER_TURN)
+    max_per_window = _run_budget_int(run_settings, "max_subagents_per_session_window", DEFAULT_MAX_SUBAGENTS_PER_SESSION_WINDOW)
+
+    turn_spawned = int(
+        await db.scalar(
+            select(func.count())
+            .select_from(AgentRun)
+            .where(
+                AgentRun.parent_run_id == parent.id,
+                AgentRun.is_deleted == 0,
+            )
+        )
+        or 0
+    )
+    if turn_spawned + requested_count > max_per_turn:
+        raise ModelRetry(
+            f"本轮主运行累计派生子代理数量已达上限（已派生 {turn_spawned}，本次请求 {requested_count}，上限 {max_per_turn}）。"
+            "请勿继续派生新子代理，直接汇总已有成果向用户汇报。"
+        )
+
+    scope = same_container_clause(parent)
+    window_since = await db.scalar(
+        select(func.max(AgentRun.create_time)).where(
+            scope,
+            AgentRun.parent_run_id.is_(None),
+            AgentRun.trigger_source == RunTriggerSource.USER.value,
+            AgentRun.is_deleted == 0,
+        )
+    )
+    if window_since is None:
+        window_since = parent.create_time
+
+    window_conds = [
+        scope,
+        AgentRun.parent_run_id.is_not(None),
+        AgentRun.is_deleted == 0,
+    ]
+    if window_since is not None:
+        window_conds.append(AgentRun.create_time >= window_since)
+    window_spawned = int(await db.scalar(select(func.count()).select_from(AgentRun).where(*window_conds)) or 0)
+    if window_spawned + requested_count > max_per_window:
+        raise ModelRetry(
+            f"当前用户轮次窗口内同会话累计派生子代理数量已达上限（已派生 {window_spawned}，本次请求 {requested_count}，上限 {max_per_window}）。"
+            "请勿继续派生新子代理，直接汇总已有成果向用户汇报。"
+        )
 
 
 def defer_delegation(
@@ -200,17 +339,6 @@ def defer_delegation(
     if map_config is not None:
         payload["map_config"] = dict(map_config)
     return CallDeferred(metadata={"interrupt_kind": InterruptKind.DELEGATION.value, "payload": payload}, kind="external")
-
-
-def is_task_writable(task: DelegationTaskIn, cards: Mapping[int, dict[str, Any]]) -> bool:
-    """判断单个委派子任务是否需要可写工作区（用于决定是否强制隔离）。"""
-    if task.agent_id is not None:
-        cm = cards[task.agent_id]["workspace_mode"]
-        eff = task.workspace_mode.value if task.workspace_mode is not None else cm
-        return cm != AgentWorkspaceMode.READONLY.value and eff != AgentWorkspaceMode.READONLY.value
-    return task.workspace_mode in (AgentWorkspaceMode.SHARED, AgentWorkspaceMode.ISOLATED) or (
-        task.workspace_mode is None and task.enable_code_execution
-    )
 
 
 def extract_json_value(raw_text: str) -> tuple[Any, str | None]:
@@ -352,25 +480,49 @@ async def aggregate_map_subagents_results(
 
 def format_delegation_resume_result(payload: Mapping[str, Any], resolution: Mapping[str, Any]) -> str:
     """将 DELEGATION 中断恢复载荷格式化为工具返回 JSON 字符串。"""
+    results_raw = resolution.get("results")
+    results_list: list[Mapping[str, Any]] = results_raw if isinstance(results_raw, list) else []
+    has_infra_or_cancel, all_failed_or_cancelled = _analyze_delivery_circuit_signals(results_list)
+    circuit_tripped = bool(resolution.get("circuit_breaker_tripped")) or has_infra_or_cancel
+
     if payload.get("tool_name") == MAP_SUBAGENTS_TOOL and isinstance(resolution.get("map_summary"), Mapping):
-        return json.dumps(dict(resolution["map_summary"]), ensure_ascii=False)
+        summary = dict(resolution["map_summary"])
+        if circuit_tripped:
+            summary["is_error"] = bool(resolution.get("is_error", all_failed_or_cancelled))
+            summary["circuit_breaker_tripped"] = True
+            summary["directive"] = DELEGATION_CIRCUIT_BREAKER_DIRECTIVE
+        return json.dumps(summary, ensure_ascii=False)
     if not isinstance(results := resolution.get("results"), list):
         return json.dumps(resolution, ensure_ascii=False)
     wait_mode = str(resolution.get("wait_mode") or payload.get("wait_mode") or "all")
     pending = list(resolution.get("pending_run_ids") or ())
     waiting_human = resolution.get("waiting_human_subagents")
     if isinstance(waiting_human, list) and waiting_human:
+        body: dict[str, Any] = {
+            "wait": wait_mode,
+            "escalated_for_human_approval": True,
+            "results": results,
+            "pending_run_ids": pending,
+            "waiting_human_subagents": waiting_human,
+            "notice": (
+                "部分或全部未完成子代理当前正等待用户人工审批或提问回复，已自动唤醒主控。"
+                "请先向用户交付已完成分支的成果，并明确列出待人工审批/确认的子代理清单与中断 ID。"
+            ),
+        }
+        if circuit_tripped:
+            body["is_error"] = bool(resolution.get("is_error", all_failed_or_cancelled))
+            body["circuit_breaker_tripped"] = True
+            body["directive"] = DELEGATION_CIRCUIT_BREAKER_DIRECTIVE
+        return json.dumps(body, ensure_ascii=False)
+    if circuit_tripped:
         return json.dumps(
             {
                 "wait": wait_mode,
-                "escalated_for_human_approval": True,
                 "results": results,
                 "pending_run_ids": pending,
-                "waiting_human_subagents": waiting_human,
-                "notice": (
-                    "部分或全部未完成子代理当前正等待用户人工审批或提问回复，已自动唤醒主控。"
-                    "请先向用户交付已完成分支的成果，并明确列出待人工审批/确认的子代理清单与中断 ID。"
-                ),
+                "is_error": bool(resolution.get("is_error", all_failed_or_cancelled)),
+                "circuit_breaker_tripped": True,
+                "directive": DELEGATION_CIRCUIT_BREAKER_DIRECTIVE,
             },
             ensure_ascii=False,
         )
@@ -442,6 +594,7 @@ def build_delegation_tool(
         created_new = False
         bump_session_id: str | None = None
         bump_project_id: str | None = None
+        circuit_reason: str | None = None
 
         async with ctx.sessions.begin() as db:
             if existing := list(await db.scalars(select(AgentRun).where(AgentRun.parent_run_id == ctx.run_id, AgentRun.request_key.in_(request_keys)))):
@@ -450,123 +603,130 @@ def build_delegation_tool(
             else:
                 parent, actor = await deps.require_active_parent_run(db, ctx, lock=True, check_actor=True, error_detail="当前主运行已失效或不允许继续委派")
                 assert actor is not None
-                bump_session_id, bump_project_id = parent.session_id, parent.project_id
-                req_ids = {t.agent_id for t in tasks if t.agent_id is not None}
-                if any(t.agent_id is None for t in tasks) and not allow_ad_hoc:
-                    raise ModelRetry("当前轮次禁止派生临时动态子代理")
-                if allowed_agent_ids is not None and (invalid := req_ids - allowed_agent_ids):
-                    raise ModelRetry(f"存在未授权或不在本轮范围内的专职 Agent ID：{sorted(invalid)}")
-                if parent.agent_id is not None and parent.agent_id in req_ids:
-                    raise ModelRetry("不能将任务委派给当前正在执行的 Agent 自身")
-                agents: dict[int, AgentConfig] = {}
-                cards: dict[int, dict[str, Any]] = {}
-                for aid in sorted(req_ids):
-                    agents[aid], cards[aid] = await deps.load_valid_specialist(
+                circuit_reason = await deps.evaluate_delegation_circuit_breaker(db, parent)
+                if circuit_reason is not None:
+                    signals = pop_post_commit_signals(db)
+                else:
+                    max_wave = _run_budget_int(ctx.settings.run, "max_subagents_per_wave", DEFAULT_MAX_SUBAGENTS_PER_WAVE)
+                    if len(tasks) > max_wave:
+                        raise ModelRetry(
+                            f"单次 delegate_to_agent 最多派发 {max_wave} 个子任务（本次传入 {len(tasks)} 个）。"
+                            f"请将任务拆分为不超过 {max_wave} 个子任务的波次逐波派发，并在共享 /workspace 验收当前波次产出后再推进下一波。"
+                        )
+                    await _enforce_subagent_quotas(
                         db,
-                        aid,
-                        actor.id,
-                        skip_invoke_check=(parent.space_id is not None),
+                        parent,
+                        requested_count=len(tasks),
+                        run_settings=ctx.settings.run,
+                        same_container_clause=deps.same_run_container_clause,
                     )
-                if background and any(t.workspace_mode == AgentWorkspaceMode.SHARED for t in tasks):
-                    raise ModelRetry("后台异步子代理（background=True）不允许指定 shared 共享工作区，请省略或使用 isolated/readonly")
-                if parent.space_id is not None and any(t.workspace_mode == AgentWorkspaceMode.SHARED for t in tasks):
-                    raise ModelRetry("协作空间内的子代理不允许使用 shared 共享工作区，请使用 isolated 或 readonly")
-                exec_mode = RunExecutionMode.BACKGROUND.value if background else RunExecutionMode.SYNC.value
-                existing_writable = await db.scalar(
-                    select(func.count())
-                    .select_from(AgentRun)
-                    .where(
-                        AgentRun.parent_run_id == parent.id,
-                        AgentRun.is_deleted == 0,
-                        AgentRun.state.not_in(TERMINAL_STATES),
-                        AgentRun.workspace_mode != AgentWorkspaceMode.READONLY.value,
-                    )
-                )
-                force_isolated = (
-                    parent.space_id is not None
-                    or background
-                    or (sum(is_task_writable(t, cards) for t in tasks) + int(existing_writable or 0) > 1)
-                )
-                parent_msg, atts = await load_run_user_message_and_attachments(db, parent.id)
-                user_msg = parent_msg.content if parent_msg is not None else ""
-                art_ids, ctx_ids = [a.artifact_id for a in atts], {a.artifact_id for a in atts if a.included_in_context}
-                try:
-                    loaded_arts = (
-                        await load_accessible_artifacts_by_ids(db, actor.id, art_ids)
-                        if (art_ids and parent.space_id is not None)
-                        else (await uploaded_artifacts(db, actor.id, art_ids) if art_ids else [])
-                    )
-                except (CustomException, ArtifactError) as exc:
-                    raise ModelRetry(str(exc.detail if isinstance(exc, CustomException) else exc)) from None
-
-                for idx, item in enumerate(tasks):
+                    bump_session_id, bump_project_id = parent.session_id, parent.project_id
+                    req_ids = {t.agent_id for t in tasks if t.agent_id is not None}
+                    if any(t.agent_id is None for t in tasks) and not allow_ad_hoc:
+                        raise ModelRetry("当前轮次禁止派生临时动态子代理")
+                    if allowed_agent_ids is not None and (invalid := req_ids - allowed_agent_ids):
+                        raise ModelRetry(f"存在未授权或不在本轮范围内的专职 Agent ID：{sorted(invalid)}")
+                    if parent.agent_id is not None and parent.agent_id in req_ids:
+                        raise ModelRetry("不能将任务委派给当前正在执行的 Agent 自身")
+                    agents: dict[int, AgentConfig] = {}
+                    cards: dict[int, dict[str, Any]] = {}
+                    for aid in sorted(req_ids):
+                        agents[aid], cards[aid] = await deps.load_valid_specialist(
+                            db,
+                            aid,
+                            actor.id,
+                            skip_invoke_check=(parent.space_id is not None),
+                        )
+                    if parent.space_id is not None and any(t.workspace_mode == AgentWorkspaceMode.SHARED for t in tasks):
+                        raise ModelRetry("协作空间内的子代理不允许使用 shared 共享工作区，请使用 isolated 或 readonly")
+                    exec_mode = RunExecutionMode.BACKGROUND.value if background else RunExecutionMode.SYNC.value
+                    is_space = parent.space_id is not None
+                    parent_msg, atts = await load_run_user_message_and_attachments(db, parent.id)
+                    user_msg = parent_msg.content if parent_msg is not None else ""
+                    art_ids, ctx_ids = [a.artifact_id for a in atts], {a.artifact_id for a in atts if a.included_in_context}
                     try:
-                        child_arts, passed_extra = await deps.resolve_child_input_artifacts(
-                            db,
-                            parent=parent,
-                            actor_id=actor.id,
-                            explicit_ids=item.input_artifact_ids,
-                            base_artifacts=loaded_arts,
+                        loaded_arts = (
+                            await load_accessible_artifacts_by_ids(db, actor.id, art_ids)
+                            if (art_ids and parent.space_id is not None)
+                            else (await uploaded_artifacts(db, actor.id, art_ids) if art_ids else [])
                         )
-                        if item.agent_id is not None:
-                            sp = agents[item.agent_id]
-                            mode = deps.resolve_child_workspace_mode(
-                                is_specialist=True,
-                                card_workspace_mode=cards[item.agent_id]["workspace_mode"],
-                                specialist_name=sp.name,
-                                requested_mode=item.workspace_mode,
-                                force_isolated_unpinned_writers=force_isolated,
-                            )
-                            sp_kw: dict[str, Any] = dict(specialist=sp, display_name=item.task)
-                        else:
-                            assert item.role is not None
-                            mode = deps.resolve_child_workspace_mode(
-                                is_specialist=False,
-                                requested_mode=item.workspace_mode,
-                                enable_code_execution=item.enable_code_execution,
-                                force_isolated_unpinned_writers=force_isolated,
-                            )
-                            caps = [
-                                c
-                                for c in (parent.agent_builtin_capabilities or ())
-                                if c != BuiltinCapability.SUBAGENT_DELEGATION.value
-                                and (item.enable_code_execution or c != BuiltinCapability.CODE_EXECUTION.value)
-                            ]
-                            prompt = f"你的角色：{item.role.strip()}\n\n{(item.system_prompt or '').strip() or AD_HOC_SUBAGENT_DEFAULT_PROMPT}"
-                            prompt = deps.append_readonly_workspace_note(prompt) if mode == AgentWorkspaceMode.READONLY.value else prompt
-                            sp_kw = dict(source_run=parent, adhoc_prompt=prompt, adhoc_caps=caps, display_name=item.role.strip())
-                        child = await deps.spawn_child_run(
-                            db,
-                            parent=parent,
-                            actor_id=actor.id,
-                            actor_name=actor.username,
-                            text_input=deps.format_child_input(item, user_msg, passed_artifacts=passed_extra),
-                            request_key=request_keys[idx],
-                            workspace_mode=mode,
-                            trigger_source=RunTriggerSource.DELEGATION.value,
-                            execution_mode=exec_mode,
-                            thread_id=None,
-                            artifacts=child_arts,
-                            context_ids=ctx_ids,
-                            require_mcp_approval=None,
-                            mcp_settings=ctx.settings.mcp,
-                            run_settings=ctx.settings.run,
-                            model_tier=item.model_tier,
-                            **sp_kw,
-                        )
-                    except (ValueError, RunConflictError, CustomException) as exc:
-                        raise ModelRetry(f"创建子代理任务失败：{exc.detail if isinstance(exc, CustomException) else exc}") from None
-                    queue_run_notification(db, child.id)
-                    dispatched.append(child)
-                await deps.link_subagent_runs_to_parent_task_list(
-                    db,
-                    parent,
-                    [(child.id, item.task or child.display_name or "") for child, item in zip(dispatched, tasks, strict=False)],
-                )
-                queue_worker_wakeup(db, "subagent_queued")
-                created_new = True
-            signals = pop_post_commit_signals(db)
+                    except (CustomException, ArtifactError) as exc:
+                        raise ModelRetry(str(exc.detail if isinstance(exc, CustomException) else exc)) from None
 
+                    tier_model_cache: dict[tuple[int, str, int | None, str | None, bool], tuple[Any, str | None]] = {}
+                    for idx, item in enumerate(tasks):
+                        try:
+                            child_arts, passed_extra = await deps.resolve_child_input_artifacts(
+                                db,
+                                parent=parent,
+                                actor_id=actor.id,
+                                explicit_ids=item.input_artifact_ids,
+                                base_artifacts=loaded_arts,
+                            )
+                            if item.agent_id is not None:
+                                sp = agents[item.agent_id]
+                                mode = deps.resolve_child_workspace_mode(
+                                    is_specialist=True,
+                                    card_workspace_mode=cards[item.agent_id]["workspace_mode"],
+                                    specialist_name=sp.name,
+                                    requested_mode=item.workspace_mode,
+                                    is_space=is_space,
+                                )
+                                sp_kw: dict[str, Any] = dict(specialist=sp, display_name=item.task)
+                            else:
+                                assert item.role is not None
+                                mode = deps.resolve_child_workspace_mode(
+                                    is_specialist=False,
+                                    requested_mode=item.workspace_mode,
+                                    enable_code_execution=item.enable_code_execution,
+                                    is_space=is_space,
+                                )
+                                caps = [
+                                    c
+                                    for c in (parent.agent_builtin_capabilities or ())
+                                    if c != BuiltinCapability.SUBAGENT_DELEGATION.value
+                                    and (item.enable_code_execution or c != BuiltinCapability.CODE_EXECUTION.value)
+                                ]
+                                prompt = f"你的角色：{item.role.strip()}\n\n{(item.system_prompt or '').strip() or AD_HOC_SUBAGENT_DEFAULT_PROMPT}"
+                                prompt = deps.append_readonly_workspace_note(prompt) if mode == AgentWorkspaceMode.READONLY.value else prompt
+                                sp_kw = dict(source_run=parent, adhoc_prompt=prompt, adhoc_caps=caps, display_name=item.role.strip())
+                            child = await deps.spawn_child_run(
+                                db,
+                                parent=parent,
+                                actor_id=actor.id,
+                                actor_name=actor.username,
+                                text_input=deps.format_child_input(item, user_msg, passed_artifacts=passed_extra),
+                                request_key=request_keys[idx],
+                                workspace_mode=mode,
+                                trigger_source=RunTriggerSource.DELEGATION.value,
+                                execution_mode=exec_mode,
+                                thread_id=None,
+                                artifacts=child_arts,
+                                context_ids=ctx_ids,
+                                require_mcp_approval=None,
+                                mcp_settings=ctx.settings.mcp,
+                                run_settings=ctx.settings.run,
+                                model_tier=item.model_tier,
+                                tier_model_cache=tier_model_cache,
+                                **sp_kw,
+                            )
+                        except (ValueError, RunConflictError, CustomException) as exc:
+                            raise ModelRetry(f"创建子代理任务失败：{exc.detail if isinstance(exc, CustomException) else exc}") from None
+                        queue_run_notification(db, child.id)
+                        dispatched.append(child)
+                    await deps.link_subagent_runs_to_parent_task_list(
+                        db,
+                        parent,
+                        [(child.id, item.task or child.display_name or "") for child, item in zip(dispatched, tasks, strict=False)],
+                    )
+                    queue_worker_wakeup(db, "subagent_queued")
+                    created_new = True
+                    signals = pop_post_commit_signals(db)
+            if not created_new and circuit_reason is None:
+                signals = pop_post_commit_signals(db)
+
+        if circuit_reason is not None:
+            return build_circuit_open_response(circuit_reason)
         if created_new:
             await bump_blackboard_revision(session_id=bump_session_id, project_id=bump_project_id)
             if signals:
@@ -587,9 +747,9 @@ def build_delegation_tool(
         raise defer_delegation([c.id for c in dispatched], wait_mode, ctx.runtime.tool_call_id)
 
     desc = (
-        "委派一个或多个子代理并行执行独立子任务（专职 agent_id 或全能力临时子代理，不设任务条数硬上限；"
+        "委派一个或多个子代理并行执行独立子任务（专职 agent_id 或临时子代理；单波次受 max_subagents_per_wave 硬上限约束，默认最多 4 个，超量请分波次推进；"
         "agent_id / role / task / instruction / input_artifact_ids / output_schema / model_tier 均属于 tasks[i] 字段，禁止放顶层）。"
-        "支持 wait='all'|'any' 与 background=True 后台反应式唤醒。"
+        "个人/项目会话默认 shared 共享工作区；支持 wait='all'|'any' 与 background=True 后台反应式唤醒。"
     )
     return make_native_tool(name=DELEGATE_TO_AGENT_TOOL, description=desc, handler=delegate_to_agent, args_model=DelegateToAgentIn, base_context=context)
 
@@ -645,6 +805,11 @@ def build_await_subagents_tool(context: ToolContext, *, deps: SubagentToolDeps) 
             if bool(terminal_ids) if wait == "any" else not pending_ids:
                 results = await deps.build_child_deliveries(db, terminal_ids, by_id, artifact_settings=ctx.settings.artifact)
                 immediate = {"wait": wait, "results": results, "pending_run_ids": pending_ids}
+                has_infra_or_cancel, all_failed_or_cancelled = _analyze_delivery_circuit_signals(results)
+                if has_infra_or_cancel:
+                    immediate["is_error"] = all_failed_or_cancelled
+                    immediate["circuit_breaker_tripped"] = True
+                    immediate["directive"] = DELEGATION_CIRCUIT_BREAKER_DIRECTIVE
         if immediate is not None:
             return json.dumps(immediate, ensure_ascii=False)
         raise defer_delegation(target_ids, wait, ctx.runtime.tool_call_id, tool_name=AWAIT_SUBAGENTS_TOOL)
@@ -668,6 +833,7 @@ def build_send_message_to_subagent_tool(context: ToolContext, *, deps: SubagentT
         signals = PostCommitSignals()
         bump_session_id: str | None = None
         bump_project_id: str | None = None
+        circuit_reason: str | None = None
 
         async with ctx.sessions.begin() as db:
             if (existing := await db.scalar(select(AgentRun).where(AgentRun.parent_run_id == ctx.run_id, AgentRun.request_key == request_key))) is not None:
@@ -675,77 +841,79 @@ def build_send_message_to_subagent_tool(context: ToolContext, *, deps: SubagentT
             else:
                 parent, actor = await deps.require_active_parent_run(db, ctx, lock=True, check_actor=True, error_detail="当前主运行已失效或不允许续接子代理")
                 assert actor is not None
-                bump_session_id, bump_project_id = parent.session_id, parent.project_id
-                if not target_tid:
-                    s = await db.get(AgentRun, target_run_id)
-                    if (
-                        s is None
-                        or s.is_deleted != 0
-                        or s.session_id != parent.session_id
-                        or s.space_id != parent.space_id
-                        or s.parent_run_id is None
-                    ):
-                        raise ModelRetry("未找到可续接对话的子代理运行")
-                    allowed, reason = await deps.can_access_subagent(db, s, actor.id)
-                    if not allowed:
-                        raise ModelRetry(reason or "无权访问该子代理运行")
-                    target_tid = s.thread_id
-                target = await deps.latest_thread_subagent(db, parent.session_id, target_tid, space_id=parent.space_id)
-                if target is None:
-                    raise ModelRetry("未找到可续接对话的子代理线程")
-                target_allowed, target_reason = await deps.can_access_subagent(db, target, actor.id)
-                if not target_allowed:
-                    raise ModelRetry(target_reason or "无权续接该子代理线程")
-                previous_run_id = target.id
-                if target.state not in TERMINAL_STATES:
-                    raise ModelRetry("目标子代理尚未结束，请先使用 await_subagents 等待完成后再发送追问")
-                if active_id := await deps.active_thread_run_id(db, target.thread_id):
-                    raise ModelRetry(f"该子代理线程仍有未结束的运行 #{active_id[:8]}")
-                if background and target.workspace_mode == AgentWorkspaceMode.SHARED.value:
-                    raise ModelRetry("共享工作区（shared）的子代理不支持 background=True 后台续接")
-                exec_mode = RunExecutionMode.BACKGROUND.value if background else RunExecutionMode.SYNC.value
-                followup_arts, passed_extra = await deps.resolve_child_input_artifacts(
-                    db,
-                    parent=parent,
-                    actor_id=actor.id,
-                    explicit_ids=explicit_artifact_ids,
-                )
-                effective_msg = cleaned_msg
-                if passed_extra:
-                    names = "、".join(f"/input/{getattr(a, 'filename', 'file')} (artifact_id={getattr(a, 'id', '')})" for a in passed_extra)
-                    effective_msg = f"附加直通输入产物：{names}\n\n{cleaned_msg}"
-                try:
-                    sp = (
-                        (await deps.load_valid_specialist(db, target.agent_id, actor.id, skip_invoke_check=(parent.space_id is not None)))[0]
-                        if target.agent_id is not None
-                        else None
-                    )
-                    followup = await deps.spawn_child_run(
+                circuit_reason = await deps.evaluate_delegation_circuit_breaker(db, parent)
+                if circuit_reason is None:
+                    bump_session_id, bump_project_id = parent.session_id, parent.project_id
+                    if not target_tid:
+                        s = await db.get(AgentRun, target_run_id)
+                        if (
+                            s is None
+                            or s.is_deleted != 0
+                            or s.session_id != parent.session_id
+                            or s.space_id != parent.space_id
+                            or s.parent_run_id is None
+                        ):
+                            raise ModelRetry("未找到可续接对话的子代理运行")
+                        allowed, reason = await deps.can_access_subagent(db, s, actor.id)
+                        if not allowed:
+                            raise ModelRetry(reason or "无权访问该子代理运行")
+                        target_tid = s.thread_id
+                    target = await deps.latest_thread_subagent(db, parent.session_id, target_tid, space_id=parent.space_id)
+                    if target is None:
+                        raise ModelRetry("未找到可续接对话的子代理线程")
+                    target_allowed, target_reason = await deps.can_access_subagent(db, target, actor.id)
+                    if not target_allowed:
+                        raise ModelRetry(target_reason or "无权续接该子代理线程")
+                    previous_run_id = target.id
+                    if target.state not in TERMINAL_STATES:
+                        raise ModelRetry("目标子代理尚未结束，请先使用 await_subagents 等待完成后再发送追问")
+                    if active_id := await deps.active_thread_run_id(db, target.thread_id):
+                        raise ModelRetry(f"该子代理线程仍有未结束的运行 #{active_id[:8]}")
+                    exec_mode = RunExecutionMode.BACKGROUND.value if background else RunExecutionMode.SYNC.value
+                    followup_arts, passed_extra = await deps.resolve_child_input_artifacts(
                         db,
                         parent=parent,
                         actor_id=actor.id,
-                        actor_name=actor.username,
-                        specialist=sp,
-                        source_run=target,
-                        text_input=effective_msg[:MAX_CHILD_INPUT_CHARS],
-                        request_key=request_key,
-                        display_name=target.display_name or (sp.name if sp else "临时子代理"),
-                        workspace_mode=target.workspace_mode,
-                        trigger_source=RunTriggerSource.DELEGATION.value,
-                        execution_mode=exec_mode,
-                        thread_id=target.thread_id,
-                        artifacts=followup_arts,
-                        context_ids=set(),
-                        require_mcp_approval=None,
-                        mcp_settings=ctx.settings.mcp,
-                        run_settings=ctx.settings.run,
+                        explicit_ids=explicit_artifact_ids,
                     )
-                except (ValueError, RunConflictError, CustomException) as exc:
-                    raise ModelRetry(f"续接子代理对话失败：{exc.detail if isinstance(exc, CustomException) else exc}") from None
-                queue_run_notification(db, followup.id)
-                queue_worker_wakeup(db, "subagent_followup_queued")
-                created_new = True
+                    effective_msg = cleaned_msg
+                    if passed_extra:
+                        names = "、".join(f"/input/{getattr(a, 'filename', 'file')} (artifact_id={getattr(a, 'id', '')})" for a in passed_extra)
+                        effective_msg = f"附加直通输入产物：{names}\n\n{cleaned_msg}"
+                    try:
+                        sp = (
+                            (await deps.load_valid_specialist(db, target.agent_id, actor.id, skip_invoke_check=(parent.space_id is not None)))[0]
+                            if target.agent_id is not None
+                            else None
+                        )
+                        followup = await deps.spawn_child_run(
+                            db,
+                            parent=parent,
+                            actor_id=actor.id,
+                            actor_name=actor.username,
+                            specialist=sp,
+                            source_run=target,
+                            text_input=effective_msg[:MAX_CHILD_INPUT_CHARS],
+                            request_key=request_key,
+                            display_name=target.display_name or (sp.name if sp else "临时子代理"),
+                            workspace_mode=target.workspace_mode,
+                            trigger_source=RunTriggerSource.DELEGATION.value,
+                            execution_mode=exec_mode,
+                            thread_id=target.thread_id,
+                            artifacts=followup_arts,
+                            context_ids=set(),
+                            require_mcp_approval=None,
+                            mcp_settings=ctx.settings.mcp,
+                            run_settings=ctx.settings.run,
+                        )
+                    except (ValueError, RunConflictError, CustomException) as exc:
+                        raise ModelRetry(f"续接子代理对话失败：{exc.detail if isinstance(exc, CustomException) else exc}") from None
+                    queue_run_notification(db, followup.id)
+                    queue_worker_wakeup(db, "subagent_followup_queued")
+                    created_new = True
             signals = pop_post_commit_signals(db)
+        if circuit_reason is not None:
+            return build_circuit_open_response(circuit_reason)
         assert followup is not None
         if created_new:
             await bump_blackboard_revision(session_id=bump_session_id, project_id=bump_project_id)
@@ -807,6 +975,21 @@ def build_cancel_subagent_tool(context: ToolContext, *, deps: SubagentToolDeps) 
                     updated = await request_cancel(db, t.id, actor_id)
                 except (PermissionError, RunNotFoundError, RunConflictError) as exc:
                     raise ModelRetry(str(exc)) from None
+                latest_state_event = await db.scalar(
+                    select(AgentRunEvent)
+                    .where(
+                        AgentRunEvent.run_id == updated.id,
+                        AgentRunEvent.event_type == RunEventType.STATE,
+                    )
+                    .order_by(AgentRunEvent.sequence.desc())
+                    .limit(1)
+                )
+                if latest_state_event is not None:
+                    merged_details = dict(latest_state_event.details or {})
+                    merged_details["cancelled_by"] = "parent_tool"
+                    merged_details["cancelled_by_run_id"] = current.id
+                    latest_state_event.details = merged_details
+                    await db.flush()
                 queue_run_notification(db, updated.id, terminal=(updated.state in TERMINAL_STATES))
                 cancelled_any = True
                 payload = {"run_id": updated.id, "state": updated.state, "cancelled": True, "already_terminal": False}
@@ -834,6 +1017,13 @@ def build_map_subagents_tool(
         role: str = str(args.get("role") or "batch_worker").strip() or "batch_worker"
         target_agent_id: int | None = args.get("agent_id")
         model_tier: str = str(args.get("model_tier") or "fast")
+        enable_code_execution: bool = bool(args.get("enable_code_execution", False))
+        requested_ws_raw = args.get("workspace_mode", AgentWorkspaceMode.READONLY)
+        requested_ws_mode = (
+            requested_ws_raw
+            if isinstance(requested_ws_raw, AgentWorkspaceMode)
+            else AgentWorkspaceMode(str(requested_ws_raw or AgentWorkspaceMode.READONLY.value))
+        )
         output_schema: dict[str, Any] | None = args.get("output_schema")
         artifact_ids_by_item: list[list[str]] | None = args.get("input_artifact_ids_by_item")
 
@@ -850,6 +1040,8 @@ def build_map_subagents_tool(
                 "role": role,
                 "agent_id": target_agent_id,
                 "model_tier": model_tier,
+                "enable_code_execution": enable_code_execution,
+                "workspace_mode": requested_ws_mode.value,
                 "output_schema": output_schema,
             },
             sort_keys=True,
@@ -861,6 +1053,7 @@ def build_map_subagents_tool(
         created_new = False
         bump_session_id: str | None = None
         bump_project_id: str | None = None
+        circuit_reason: str | None = None
 
         async with ctx.sessions.begin() as db:
             if existing := list(await db.scalars(select(AgentRun).where(AgentRun.parent_run_id == ctx.run_id, AgentRun.request_key.in_(request_keys)))):
@@ -875,118 +1068,148 @@ def build_map_subagents_tool(
                     error_detail="当前主运行已失效或不允许发起批处理委派",
                 )
                 assert actor is not None
-                bump_session_id, bump_project_id = parent.session_id, parent.project_id
-                specialist: AgentConfig | None = None
-                specialist_card: dict[str, Any] | None = None
-                if target_agent_id is not None:
-                    if allowed_agent_ids is not None and target_agent_id not in allowed_agent_ids:
-                        raise ModelRetry(f"专职 Agent ID #{target_agent_id} 不在本轮授权范围内")
-                    if parent.agent_id is not None and parent.agent_id == target_agent_id:
-                        raise ModelRetry("不能将批处理任务委派给当前正在执行的 Agent 自身")
-                    specialist, specialist_card = await deps.load_valid_specialist(
+                circuit_reason = await deps.evaluate_delegation_circuit_breaker(db, parent)
+                if circuit_reason is None:
+                    max_map = _run_budget_int(ctx.settings.run, "max_map_items_per_call", DEFAULT_MAX_MAP_ITEMS_PER_CALL)
+                    if len(items) > max_map:
+                        raise ModelRetry(
+                            f"单次 map_subagents 最多处理 {max_map} 条目（本次传入 {len(items)} 条）。"
+                            f"请将条目分批（每批不超过 {max_map} 条）逐批执行。"
+                        )
+                    await _enforce_subagent_quotas(
                         db,
-                        target_agent_id,
-                        actor.id,
-                        skip_invoke_check=(parent.space_id is not None),
+                        parent,
+                        requested_count=len(items),
+                        run_settings=ctx.settings.run,
+                        same_container_clause=deps.same_run_container_clause,
                     )
-                elif not allow_ad_hoc:
-                    raise ModelRetry("当前轮次禁止派生临时动态子代理，请显式指定 agent_id")
+                    if parent.space_id is not None and requested_ws_mode == AgentWorkspaceMode.SHARED:
+                        raise ModelRetry("协作空间内的批处理子代理不允许使用 shared 共享工作区，请使用 readonly 或 isolated")
+                    bump_session_id, bump_project_id = parent.session_id, parent.project_id
+                    specialist: AgentConfig | None = None
+                    specialist_card: dict[str, Any] | None = None
+                    if target_agent_id is not None:
+                        if allowed_agent_ids is not None and target_agent_id not in allowed_agent_ids:
+                            raise ModelRetry(f"专职 Agent ID #{target_agent_id} 不在本轮授权范围内")
+                        if parent.agent_id is not None and parent.agent_id == target_agent_id:
+                            raise ModelRetry("不能将批处理任务委派给当前正在执行的 Agent 自身")
+                        specialist, specialist_card = await deps.load_valid_specialist(
+                            db,
+                            target_agent_id,
+                            actor.id,
+                            skip_invoke_check=(parent.space_id is not None),
+                        )
+                    elif not allow_ad_hoc:
+                        raise ModelRetry("当前轮次禁止派生临时动态子代理，请显式指定 agent_id")
 
-                parent_msg, atts = await load_run_user_message_and_attachments(db, parent.id)
-                del parent_msg
-                art_ids, ctx_ids = [a.artifact_id for a in atts], {a.artifact_id for a in atts if a.included_in_context}
-                try:
-                    base_arts = (
-                        await load_accessible_artifacts_by_ids(db, actor.id, art_ids)
-                        if (art_ids and parent.space_id is not None)
-                        else (await uploaded_artifacts(db, actor.id, art_ids) if art_ids else [])
-                    )
-                except (CustomException, ArtifactError) as exc:
-                    raise ModelRetry(str(exc.detail if isinstance(exc, CustomException) else exc)) from None
-
-                for idx, entry in enumerate(items):
-                    item_art_ids = artifact_ids_by_item[idx] if artifact_ids_by_item is not None else None
-                    child_arts, passed_extra = await deps.resolve_child_input_artifacts(
-                        db,
-                        parent=parent,
-                        actor_id=actor.id,
-                        explicit_ids=item_art_ids,
-                        base_artifacts=base_arts,
-                    )
-                    rendered_input = render_map_item_instruction(
-                        template,
-                        entry,
-                        idx,
-                        output_schema=output_schema,
-                        passed_artifacts=passed_extra,
-                    )
+                    parent_msg, atts = await load_run_user_message_and_attachments(db, parent.id)
+                    del parent_msg
+                    art_ids, ctx_ids = [a.artifact_id for a in atts], {a.artifact_id for a in atts if a.included_in_context}
                     try:
-                        if specialist is not None and specialist_card is not None:
-                            mode = deps.resolve_child_workspace_mode(
-                                is_specialist=True,
-                                card_workspace_mode=specialist_card["workspace_mode"],
-                                specialist_name=specialist.name,
-                                force_isolated_unpinned_writers=True,
-                            )
-                            child = await deps.spawn_child_run(
-                                db,
-                                parent=parent,
-                                actor_id=actor.id,
-                                actor_name=actor.username,
-                                text_input=rendered_input,
-                                request_key=request_keys[idx],
-                                workspace_mode=mode,
-                                trigger_source=RunTriggerSource.DELEGATION.value,
-                                execution_mode=RunExecutionMode.SYNC.value,
-                                thread_id=None,
-                                artifacts=child_arts,
-                                context_ids=ctx_ids,
-                                require_mcp_approval=None,
-                                mcp_settings=ctx.settings.mcp,
-                                run_settings=ctx.settings.run,
-                                model_tier=model_tier,
-                                specialist=specialist,
-                                display_name=f"{specialist.name} #{idx + 1}",
-                            )
-                        else:
-                            mode = AgentWorkspaceMode.ISOLATED.value
-                            caps = [c for c in (parent.agent_builtin_capabilities or ()) if c != BuiltinCapability.SUBAGENT_DELEGATION.value]
-                            prompt = f"你的角色：{role}\n\n{AD_HOC_SUBAGENT_DEFAULT_PROMPT}"
-                            child = await deps.spawn_child_run(
-                                db,
-                                parent=parent,
-                                actor_id=actor.id,
-                                actor_name=actor.username,
-                                text_input=rendered_input,
-                                request_key=request_keys[idx],
-                                workspace_mode=mode,
-                                trigger_source=RunTriggerSource.DELEGATION.value,
-                                execution_mode=RunExecutionMode.SYNC.value,
-                                thread_id=None,
-                                artifacts=child_arts,
-                                context_ids=ctx_ids,
-                                require_mcp_approval=None,
-                                mcp_settings=ctx.settings.mcp,
-                                run_settings=ctx.settings.run,
-                                model_tier=model_tier,
-                                source_run=parent,
-                                adhoc_prompt=prompt,
-                                adhoc_caps=caps,
-                                display_name=f"{role} #{idx + 1}",
-                            )
-                    except (ValueError, RunConflictError, CustomException) as exc:
-                        raise ModelRetry(f"批处理派生第 {idx + 1} 项子代理失败：{exc.detail if isinstance(exc, CustomException) else exc}") from None
-                    queue_run_notification(db, child.id)
-                    dispatched.append(child)
-                await deps.link_subagent_runs_to_parent_task_list(
-                    db,
-                    parent,
-                    [(child.id, child.display_name or role) for child in dispatched],
-                )
-                queue_worker_wakeup(db, "subagent_map_queued")
-                created_new = True
+                        base_arts = (
+                            await load_accessible_artifacts_by_ids(db, actor.id, art_ids)
+                            if (art_ids and parent.space_id is not None)
+                            else (await uploaded_artifacts(db, actor.id, art_ids) if art_ids else [])
+                        )
+                    except (CustomException, ArtifactError) as exc:
+                        raise ModelRetry(str(exc.detail if isinstance(exc, CustomException) else exc)) from None
+
+                    is_space = parent.space_id is not None
+                    tier_model_cache: dict[tuple[int, str, int | None, str | None, bool], tuple[Any, str | None]] = {}
+                    for idx, entry in enumerate(items):
+                        item_art_ids = artifact_ids_by_item[idx] if artifact_ids_by_item is not None else None
+                        child_arts, passed_extra = await deps.resolve_child_input_artifacts(
+                            db,
+                            parent=parent,
+                            actor_id=actor.id,
+                            explicit_ids=item_art_ids,
+                            base_artifacts=base_arts,
+                        )
+                        rendered_input = render_map_item_instruction(
+                            template,
+                            entry,
+                            idx,
+                            output_schema=output_schema,
+                            passed_artifacts=passed_extra,
+                        )
+                        try:
+                            if specialist is not None and specialist_card is not None:
+                                mode = deps.resolve_child_workspace_mode(
+                                    is_specialist=True,
+                                    card_workspace_mode=specialist_card["workspace_mode"],
+                                    specialist_name=specialist.name,
+                                    requested_mode=requested_ws_mode,
+                                    is_space=is_space,
+                                )
+                                child = await deps.spawn_child_run(
+                                    db,
+                                    parent=parent,
+                                    actor_id=actor.id,
+                                    actor_name=actor.username,
+                                    text_input=rendered_input,
+                                    request_key=request_keys[idx],
+                                    workspace_mode=mode,
+                                    trigger_source=RunTriggerSource.DELEGATION.value,
+                                    execution_mode=RunExecutionMode.SYNC.value,
+                                    thread_id=None,
+                                    artifacts=child_arts,
+                                    context_ids=ctx_ids,
+                                    require_mcp_approval=None,
+                                    mcp_settings=ctx.settings.mcp,
+                                    run_settings=ctx.settings.run,
+                                    model_tier=model_tier,
+                                    tier_model_cache=tier_model_cache,
+                                    specialist=specialist,
+                                    display_name=f"{specialist.name} #{idx + 1}",
+                                )
+                            else:
+                                mode = requested_ws_mode.value
+                                caps = [
+                                    c
+                                    for c in (parent.agent_builtin_capabilities or ())
+                                    if c != BuiltinCapability.SUBAGENT_DELEGATION.value
+                                    and (enable_code_execution or c != BuiltinCapability.CODE_EXECUTION.value)
+                                ]
+                                prompt = f"你的角色：{role}\n\n{AD_HOC_SUBAGENT_DEFAULT_PROMPT}"
+                                prompt = deps.append_readonly_workspace_note(prompt) if mode == AgentWorkspaceMode.READONLY.value else prompt
+                                child = await deps.spawn_child_run(
+                                    db,
+                                    parent=parent,
+                                    actor_id=actor.id,
+                                    actor_name=actor.username,
+                                    text_input=rendered_input,
+                                    request_key=request_keys[idx],
+                                    workspace_mode=mode,
+                                    trigger_source=RunTriggerSource.DELEGATION.value,
+                                    execution_mode=RunExecutionMode.SYNC.value,
+                                    thread_id=None,
+                                    artifacts=child_arts,
+                                    context_ids=ctx_ids,
+                                    require_mcp_approval=None,
+                                    mcp_settings=ctx.settings.mcp,
+                                    run_settings=ctx.settings.run,
+                                    model_tier=model_tier,
+                                    tier_model_cache=tier_model_cache,
+                                    source_run=parent,
+                                    adhoc_prompt=prompt,
+                                    adhoc_caps=caps,
+                                    display_name=f"{role} #{idx + 1}",
+                                )
+                        except (ValueError, RunConflictError, CustomException) as exc:
+                            raise ModelRetry(f"批处理派生第 {idx + 1} 项子代理失败：{exc.detail if isinstance(exc, CustomException) else exc}") from None
+                        queue_run_notification(db, child.id)
+                        dispatched.append(child)
+                    await deps.link_subagent_runs_to_parent_task_list(
+                        db,
+                        parent,
+                        [(child.id, child.display_name or role) for child in dispatched],
+                    )
+                    queue_worker_wakeup(db, "subagent_map_queued")
+                    created_new = True
             signals = pop_post_commit_signals(db)
 
+        if circuit_reason is not None:
+            return build_circuit_open_response(circuit_reason)
         if created_new:
             await bump_blackboard_revision(session_id=bump_session_id, project_id=bump_project_id)
             if signals:
@@ -1004,7 +1227,8 @@ def build_map_subagents_tool(
         )
 
     desc = (
-        "确定性批处理编排工具：服务端按 items 逐条渲染 instruction_template 派生子代理并行处理（默认 fast 模型分档），"
+        "确定性批处理编排工具：服务端按 items 逐条渲染 instruction_template 派生轻量子代理并行处理"
+        "（单次受 max_map_items_per_call 硬上限约束，默认最多 8 条；默认 fast 模型、readonly 工作区且不启用代码执行沙箱），"
         "全部完成后自动按 output_schema 校验并汇总为结构化 JSONL 交付物与摘要返回主控。"
     )
     return make_native_tool(name=MAP_SUBAGENTS_TOOL, description=desc, handler=map_subagents, args_model=MapSubagentsIn, base_context=context)
@@ -1069,7 +1293,14 @@ class SubagentDelegationToolSource:
         prompt_roster = list(candidates[:ROSTER_PROMPT_LIMIT])
         seen = {i["id"] for i in prompt_roster}
         prompt_roster.extend(i for i in candidates if i["id"] in mentioned_set and i["id"] not in seen)
-        frag = self._deps.build_delegation_prompt_fragment(prompt_roster, allow_ad_hoc=allow_ad_hoc, mentioned_agent_ids=mentioned)
+        run_settings = getattr(getattr(context, "settings", None), "run", None)
+        max_wave_size = _run_budget_int(run_settings, "max_subagents_per_wave", DEFAULT_MAX_SUBAGENTS_PER_WAVE)
+        frag = self._deps.build_delegation_prompt_fragment(
+            prompt_roster,
+            allow_ad_hoc=allow_ad_hoc,
+            mentioned_agent_ids=mentioned,
+            max_wave_size=max_wave_size,
+        )
         deps = self._deps
         return (
             make_delegation_spec(

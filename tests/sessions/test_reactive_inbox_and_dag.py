@@ -493,7 +493,7 @@ async def test_delegation_no_hard_cap_artifact_passthrough_model_tier_and_escala
                 },
             )
 
-        # 2) >8 (10 个) 子任务无硬上限派单 + wait="any" + model_tier + input_artifact_ids 跨子代理直通
+        # 2) 单波次超 4 个子任务被硬上限拦截；单波次 <=4 (4 个) 支持 wait="any" + model_tier + input_artifact_ids 跨子代理直通
         ten_tasks = [
             {
                 "role": f"worker-{i}",
@@ -504,13 +504,17 @@ async def test_delegation_no_hard_cap_artifact_passthrough_model_tier_and_escala
             }
             for i in range(10)
         ]
-        with pytest.raises(CallDeferred) as del_exc:
+        with pytest.raises(ModelRetry, match="最多派发 4 个子任务"):
             await invoke_tool(del_tool, ctx, {"tasks": ten_tasks, "wait": "any"})
+
+        wave_tasks = ten_tasks[:4]
+        with pytest.raises(CallDeferred) as del_exc:
+            await invoke_tool(del_tool, ctx, {"tasks": wave_tasks, "wait": "any"})
         assert del_exc.value.metadata is not None
-        payload_10 = del_exc.value.metadata["payload"]
-        child_ids = payload_10["child_run_ids"]
-        assert len(child_ids) == 10
-        assert payload_10["wait_mode"] == "any"
+        payload_wave = del_exc.value.metadata["payload"]
+        child_ids = payload_wave["child_run_ids"]
+        assert len(child_ids) == 4
+        assert payload_wave["wait_mode"] == "any"
 
         async with env.sessions() as db:
             c0 = await db.get(AgentRun, child_ids[0])
