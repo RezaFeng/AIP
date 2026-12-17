@@ -17,6 +17,7 @@ from app.models.run import AgentRun
 from app.services.runs.lifecycle import claim_run
 from app.services.worker.lease import BatchLeaseManager, TrackedRun
 from tests.spaces._helpers import publish_to_tenant
+from tests.support.artifacts import presigned_upload_file
 from tests.support.v2 import TestUserSpec, v2_test_env
 
 _USERS = (
@@ -291,3 +292,104 @@ async def test_space_member_governance_owner_transfer_delegator_cascade_and_leas
         members = {m["user_id"]: m["role"] for m in (await client.get(f"/api/v2/spaces/{space_id}/members", headers=alice_h)).json()}
         assert members[4] == "owner"
         assert members[1] == "admin"
+
+
+@pytest.mark.anyio
+async def test_space_files_attach_permissions_archived_and_legacy_upload_removed(tmp_path: Path):
+    """验证 POST /api/v2/spaces/{space_id}/files 绑定 artifact_ids 正常归档、越权/归档拦截与旧 /files/upload 下线。"""
+    async with v2_test_env(
+        tmp_path,
+        db_name="spaces-files-attach.db",
+        users=_USERS,
+        seed_default_model=True,
+        seed_default_agent=True,
+    ) as env:
+        client = env.client
+        alice_h = env.auth("alice")
+        bob_h = env.auth("bob")
+        carol_h = env.auth("carol")
+
+        created = await client.post(
+            "/api/v2/spaces",
+            headers=alice_h,
+            json={
+                "title": "群文件归档测试群",
+                "default_model_id": 1,
+                "auto_respond_mode": "mention_only",
+                "member_user_ids": [2],
+                "agents": [],
+            },
+        )
+        assert created.status_code == 201, created.text
+        space_id = created.json()["id"]
+        space_etag = created.headers["etag"]
+
+        # 旧 multipart 直传接口 /files/upload 已下线
+        legacy_upload = await client.post(
+            f"/api/v2/spaces/{space_id}/files/upload",
+            headers=alice_h,
+            files=[("files", ("legacy.txt", b"old-way", "text/plain"))],
+        )
+        assert legacy_upload.status_code in {404, 405}
+
+        # Alice 预签名上传后通过 POST /files 归档 v1；Bob 上传同名文件归档 v2
+        alice_art = await presigned_upload_file(client, alice_h, "brief.md", b"# Brief v1\nInitial draft")
+        attach_1 = await client.post(
+            f"/api/v2/spaces/{space_id}/files",
+            headers=alice_h,
+            json={"artifact_ids": [alice_art["id"]]},
+        )
+        assert attach_1.status_code == 201, attach_1.text
+        file_v1 = attach_1.json()[0]
+        assert file_v1["artifact_id"] == alice_art["id"]
+        assert file_v1["filename"] == "brief.md"
+        assert file_v1["version_no"] == 1
+        assert file_v1["version_count"] == 1
+
+        bob_art = await presigned_upload_file(client, bob_h, "brief.md", b"# Brief v2\nUpdated draft")
+        attach_2 = await client.post(
+            f"/api/v2/spaces/{space_id}/files",
+            headers=bob_h,
+            json={"artifact_ids": [bob_art["id"]]},
+        )
+        assert attach_2.status_code == 201, attach_2.text
+        file_v2 = attach_2.json()[0]
+        assert file_v2["version_no"] == 2
+        assert file_v2["version_count"] == 2
+
+        listed = await client.get(f"/api/v2/spaces/{space_id}/files", headers=bob_h)
+        assert listed.status_code == 200
+        assert len(listed.json()) == 1
+        assert listed.json()[0]["artifact_id"] == bob_art["id"]
+
+        # 越权拦截：Bob 不能归档属于 Alice 的私有文件；非群成员 Carol 不能向该空间归档自己的文件
+        bob_steal = await client.post(
+            f"/api/v2/spaces/{space_id}/files",
+            headers=bob_h,
+            json={"artifact_ids": [alice_art["id"]]},
+        )
+        assert bob_steal.status_code == 404
+
+        carol_art = await presigned_upload_file(client, carol_h, "outsider.txt", b"not a member")
+        carol_attach = await client.post(
+            f"/api/v2/spaces/{space_id}/files",
+            headers=carol_h,
+            json={"artifact_ids": [carol_art["id"]]},
+        )
+        assert carol_attach.status_code in {403, 404}
+
+        # 归档空间拦截：空间归档后不可继续归档新文件
+        archived_resp = await client.post(
+            f"/api/v2/spaces/{space_id}/update",
+            headers={**alice_h, "If-Match": space_etag},
+            json={"archived": True},
+        )
+        assert archived_resp.status_code == 200, archived_resp.text
+
+        alice_extra = await presigned_upload_file(client, alice_h, "after_archive.txt", b"blocked")
+        blocked_attach = await client.post(
+            f"/api/v2/spaces/{space_id}/files",
+            headers=alice_h,
+            json={"artifact_ids": [alice_extra["id"]]},
+        )
+        assert blocked_attach.status_code == 409

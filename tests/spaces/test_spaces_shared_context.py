@@ -32,8 +32,8 @@ from app.services.sandbox.sessions import hibernate_expired_sandboxes, resolve_s
 from app.services.spaces.hooks import _space_run_context_provider
 from app.services.worker.queue import DatabaseRunQueue
 from tests.spaces._helpers import publish_to_tenant
+from tests.support.artifacts import StaticCodeSandbox, presigned_upload_file
 from tests.support.models import ScriptedChatModel, ai_text
-from tests.support.artifacts import StaticCodeSandbox
 from tests.support.v2 import TestUserSpec, v2_test_env
 
 _USERS = (
@@ -84,32 +84,25 @@ async def test_space_shared_files_is_latest_fifo_queue_and_persistent_sandbox_pr
             )
         ).json()["id"]
 
-        # 1) Alice 上传 v1 群文件（Markdown + xlsx），再上传 plan.md v2，验证 CollabFile.is_latest 精确翻转
+        # 1) Alice 预签名上传并归档 v1 群文件（Markdown + xlsx），Bob 再归档 plan.md v2，验证 CollabFile.is_latest 精确翻转
         wb = Workbook()
         wb.active.append(["项目", "预算"])
         wb.active.append(["吊装工程", 120000])
         xlsx_buf = BytesIO()
         wb.save(xlsx_buf)
+        plan_v1_art = await presigned_upload_file(client, alice_h, "plan.md", b"# Plan v1\nSafe lifting procedure")
+        budget_art = await presigned_upload_file(client, alice_h, "budget.xlsx", xlsx_buf.getvalue())
         up1 = await client.post(
-            f"/api/v2/spaces/{space_id}/files/upload",
+            f"/api/v2/spaces/{space_id}/files",
             headers=alice_h,
-            files=[
-                ("files", ("plan.md", b"# Plan v1\nSafe lifting procedure", "text/markdown")),
-                (
-                    "files",
-                    (
-                        "budget.xlsx",
-                        xlsx_buf.getvalue(),
-                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    ),
-                ),
-            ],
+            json={"artifact_ids": [plan_v1_art["id"], budget_art["id"]]},
         )
         assert up1.status_code == 201, up1.text
+        plan_v2_art = await presigned_upload_file(client, bob_h, "plan.md", b"# Plan v2\nUpdated lifting procedure")
         up2 = await client.post(
-            f"/api/v2/spaces/{space_id}/files/upload",
+            f"/api/v2/spaces/{space_id}/files",
             headers=bob_h,
-            files=[("files", ("plan.md", b"# Plan v2\nUpdated lifting procedure", "text/markdown"))],
+            json={"artifact_ids": [plan_v2_art["id"]]},
         )
         assert up2.status_code == 201, up2.text
         assert up2.json()[0]["version_no"] == 2

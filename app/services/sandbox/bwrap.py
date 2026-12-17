@@ -6,6 +6,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import time
 from collections.abc import Callable, Sequence
 from contextlib import suppress
@@ -650,6 +651,103 @@ class LocalBwrapInstance:
             return [by_path[k] for k in sorted(by_path)]
 
         return await asyncio.to_thread(_do)
+
+    async def export_workspace_tar_to_file(self, dest: Path) -> int:
+        def _do() -> int:
+            base = self.workspace_dir.resolve()
+            count = 0
+            total = 0
+            with tarfile.open(dest, "w:gz") as archive:
+                for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+                    dirnames[:] = [
+                        d
+                        for d in sorted(dirnames)
+                        if not d.startswith(".yp-") and not (Path(dirpath) / d).is_symlink()
+                    ]
+                    for fname in sorted(filenames):
+                        if fname.startswith(".yp-"):
+                            continue
+                        full = Path(dirpath) / fname
+                        if full.is_symlink():
+                            continue
+                        rel = validate_sandbox_relpath(full.relative_to(base).as_posix())
+                        try:
+                            fd = os.open(full, os.O_RDONLY | os.O_NOFOLLOW)
+                        except OSError:
+                            continue
+                        try:
+                            st = os.fstat(fd)
+                            if not stat.S_ISREG(st.st_mode):
+                                continue
+                            count += 1
+                            total += int(st.st_size)
+                            if count > MAX_WORKSPACE_FILES or total > MAX_WORKSPACE_BYTES:
+                                raise ValueError("工作区快照超过文件数量或容量上限")
+                            info = tarfile.TarInfo(name=rel)
+                            info.size = int(st.st_size)
+                            info.mode = 0o644
+                            with os.fdopen(fd, "rb") as stream:
+                                fd = -1
+                                archive.addfile(info, stream)
+                        finally:
+                            if fd >= 0:
+                                os.close(fd)
+            return int(dest.stat().st_size)
+
+        return await asyncio.to_thread(_do)
+
+    async def import_workspace_tar_from_file(self, src: Path) -> None:
+        def _do() -> None:
+            try:
+                if not src.is_file() or src.stat().st_size <= 0:
+                    return
+            except OSError:
+                return
+            count = 0
+            total = 0
+            with tarfile.open(src, "r:gz") as archive:
+                for member in archive:
+                    if member.isdir():
+                        continue
+                    if not member.isfile() or member.issym() or member.islnk():
+                        raise ValueError(f"快照包含不允许的条目类型：{member.name}")
+                    raw_name = member.name
+                    while raw_name.startswith("./"):
+                        raw_name = raw_name[2:]
+                    if not raw_name or raw_name.startswith("/") or raw_name.startswith("\\"):
+                        raise ValueError(f"快照路径非法：{member.name}")
+                    clean = validate_sandbox_relpath(raw_name)
+                    if member.size < 0 or member.size > MAX_WORKSPACE_BYTES:
+                        raise ValueError(f"快照文件体积非法：{clean}")
+                    count += 1
+                    if count > MAX_WORKSPACE_FILES:
+                        raise ValueError("工作区快照超过安全恢复容量上限")
+                    stream = archive.extractfile(member)
+                    if stream is None:
+                        continue
+                    target = self._safe_host_path(clean)
+                    if target.is_dir():
+                        raise ValueError(f"目标路径已存在同名目录：{clean}")
+                    target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+                    tmp_target = target.parent / f".yp-tmp-{uuid4().hex}"
+                    try:
+                        with stream, tmp_target.open("wb") as out:
+                            while True:
+                                chunk = stream.read(65536)
+                                if not chunk:
+                                    break
+                                total += len(chunk)
+                                if total > MAX_WORKSPACE_BYTES:
+                                    raise ValueError("工作区快照超过安全恢复容量上限")
+                                out.write(chunk)
+                        os.chmod(tmp_target, 0o644)
+                        os.replace(tmp_target, target)
+                    except BaseException:
+                        with suppress(OSError):
+                            tmp_target.unlink(missing_ok=True)
+                        raise
+
+        await asyncio.to_thread(_do)
 
     async def export_workspace_tar(self) -> bytes:
         def _do() -> bytes:

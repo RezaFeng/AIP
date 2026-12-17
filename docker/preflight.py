@@ -7,6 +7,7 @@
 
 import os
 from pathlib import Path
+import shutil
 import sys
 from urllib.parse import urlsplit
 import urllib.request
@@ -25,6 +26,36 @@ _WEAK_S3_CREDENTIALS = frozenset({"rustfsadmin", "minioadmin", "change-me", "cha
 def _is_weak_s3_credential(value: str) -> bool:
     lowered = value.strip().lower()
     return lowered in _WEAK_S3_CREDENTIALS or lowered.startswith("change-me")
+
+
+def _normalize_cors_origins(raw_origins) -> list[str]:
+    if raw_origins is None:
+        return []
+    if isinstance(raw_origins, str):
+        return [part.strip() for part in raw_origins.split(",") if part.strip()]
+    origins: list[str] = []
+    for item in raw_origins:
+        if isinstance(item, str):
+            for part in item.split(","):
+                cleaned = part.strip()
+                if cleaned:
+                    origins.append(cleaned)
+    return origins
+
+
+def _cleanup_stale_tmp_files(tmp_dir: Path | None = None) -> None:
+    """启动预检时安全清理持久化 /tmp 卷中可能残留的 yp-* 临时文件。"""
+    root = tmp_dir if tmp_dir is not None else Path(os.environ.get("TMPDIR") or "/tmp")
+    if not root.is_dir():
+        return
+    for entry in root.glob("yp-*"):
+        try:
+            if entry.is_symlink() or entry.is_file():
+                entry.unlink(missing_ok=True)
+            elif entry.is_dir():
+                shutil.rmtree(entry, ignore_errors=True)
+        except OSError:
+            pass
 
 
 def _validate_s3_storage(config) -> None:
@@ -47,7 +78,10 @@ def _validate_s3_storage(config) -> None:
         raise SystemExit("生产/预发布环境禁止使用默认或弱 S3 凭据（如 rustfsadmin），请更换独立密钥")
 
     try:
-        ensure_s3_bucket(config.to_artifact_settings())
+        ensure_s3_bucket(
+            config.to_artifact_settings(),
+            cors_origins=_normalize_cors_origins(config.ALLOW_ORIGINS),
+        )
     except (ClientError, BotoCoreError, ValueError, OSError) as exc:
         raise SystemExit(f"对象存储桶检查或自动创建失败：{bucket} ({type(exc).__name__})") from None
 
@@ -72,6 +106,7 @@ def main() -> None:
     except (ValueError, TypeError):
         raise SystemExit("部署必须配置有效的 CREDENTIAL_ENCRYPTION_KEY") from None
     _validate_s3_storage(config)
+    _cleanup_stale_tmp_files()
     if os.getenv("YPOINT_SANDBOX_REQUIRED") == "1":
         service_url = (config.SANDBOX_SERVICE_URL or "").strip()
         if not service_url:

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """多人多智能体协作空间薄路由（v2，纯 GET/POST 强类型契约）。"""
 
-from fastapi import APIRouter, Depends, File, Header, Path, Query, Request, Response, UploadFile
+from fastapi import APIRouter, Depends, Header, Path, Query, Request, Response
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -33,6 +33,7 @@ from app.schemas.space import (
     SpaceAssistantUpdateIn,
     SpaceCreateIn,
     SpaceFileOut,
+    SpaceFilesAttachIn,
     SpaceMemberAddIn,
     SpaceMemberOut,
     SpaceMemberUpdateIn,
@@ -63,10 +64,10 @@ from app.services.spaces.automations import (
     update_space_automation,
 )
 from app.services.spaces.files import (
+    attach_space_files,
     delete_space_file,
     list_space_file_versions,
     list_space_files,
-    upload_space_files,
 )
 from app.services.spaces.router import build_space_blackboard_out
 from app.services.spaces.service import (
@@ -440,23 +441,24 @@ async def list_space_file_versions_route(
     return await list_space_file_versions(db, space_id, file_id, actor.id)
 
 
-@router.post("/{space_id}/files/upload", response_model=list[SpaceFileOut], status_code=201, summary="直传文件至协作空间群文件库")
-async def upload_space_files_route(
+@router.post(
+    "/{space_id}/files",
+    response_model=list[SpaceFileOut],
+    status_code=201,
+    summary="将已上传私有文件归档至协作空间群文件库",
+)
+async def attach_space_files_route(
     space_id: str,
-    request: Request,
-    files: list[UploadFile] = File(description="待上传文件，最多 5 个"),
+    body: SpaceFilesAttachIn,
     actor: Admin = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> list[SpaceFileOut]:
-    cfg = get_config()
-    return await upload_space_files(
+    return await attach_space_files(
         db,
         space_id,
-        files,
+        body.artifact_ids,
         actor,
-        content_length=request.headers.get("content-length"),
-        settings=cfg.to_artifact_settings(),
-        redis_enabled=cfg.REDIS_ENABLED,
+        redis_enabled=get_config().REDIS_ENABLED,
     )
 
 

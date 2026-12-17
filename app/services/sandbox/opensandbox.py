@@ -574,6 +574,62 @@ class OpenSandboxInstance:
         items.sort(key=lambda item: item.path)
         return items
 
+    async def export_workspace_tar_to_file(self, dest: Path) -> int:
+        tmp_archive = f"/tmp/.yp-ws-{uuid4().hex}.tar.gz"
+        try:
+            await self._run_fs_helper(
+                "export_tar",
+                tmp_archive,
+                str(self._max_workspace_files),
+                str(self._max_workspace_bytes),
+                action_label="导出工作区快照",
+            )
+            total = 0
+            stream = await self._sandbox.files.read_bytes_stream(tmp_archive, chunk_size=65536)
+            async with aclosing(stream):
+                with dest.open("wb") as out:
+                    async for chunk in stream:
+                        if not chunk:
+                            continue
+                        total += len(chunk)
+                        if total > self._max_workspace_bytes:
+                            raise ValueError(f"工作区快照超过大小上限（{self._max_workspace_bytes} B）")
+                        await asyncio.to_thread(out.write, chunk)
+            return total
+        except SandboxException as exc:
+            raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, f"导出工作区快照失败：{exc}") from None
+        finally:
+            with suppress(Exception):
+                await self._sandbox.files.delete_files([tmp_archive])
+
+    async def import_workspace_tar_from_file(self, src: Path) -> None:
+        def _file_size_or_zero(path: Path) -> int:
+            try:
+                if not path.is_file():
+                    return 0
+                return int(path.stat().st_size)
+            except OSError:
+                return 0
+
+        if await asyncio.to_thread(_file_size_or_zero, src) <= 0:
+            return
+        tmp_archive = f"/tmp/.yp-ws-{uuid4().hex}.tar.gz"
+        try:
+            with src.open("rb") as stream:
+                await self._sandbox.files.write_file(tmp_archive, stream, mode=600)
+            await self._run_fs_helper(
+                "import_tar",
+                tmp_archive,
+                str(self._max_workspace_files),
+                str(self._max_workspace_bytes),
+                action_label="恢复工作区快照",
+            )
+        except SandboxException as exc:
+            raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, f"恢复工作区快照失败：{exc}") from None
+        finally:
+            with suppress(Exception):
+                await self._sandbox.files.delete_files([tmp_archive])
+
     async def export_workspace_tar(self) -> bytes:
         tmp_archive = f"/tmp/.yp-ws-{uuid4().hex}.tar.gz"
         try:

@@ -1,12 +1,26 @@
 # -*- coding: utf-8 -*-
-"""私有文件域 v2 测试：批量上传校验、列表/详情/下载、Office/PDF 文本抽取、UTF-8 切片与隔离删除。"""
+"""私有文件域 v2 测试：S3 预签名直传（init/PUT/complete）、配额限额、列表/详情/下载、Office/PDF 文本抽取、UTF-8 切片与隔离删除。"""
 
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
 
+from app.core.config import get_config
+from app.core.enums.artifact import ArtifactState
 from app.core.enums.common import UserRole
-from tests.support.artifacts import build_docx_bytes, build_pdf_bytes, build_pptx_bytes, build_xlsx_bytes
+from app.models.artifact import Artifact
+from app.models.base import shanghai_now
+from app.services.artifacts.store import prune_artifacts
+from tests.support.artifacts import (
+    build_docx_bytes,
+    build_pdf_bytes,
+    build_pptx_bytes,
+    build_xlsx_bytes,
+    presigned_upload_file,
+    put_presigned_upload,
+)
+from tests.support.s3 import InMemoryS3Client
 from tests.support.v2 import TestUserSpec, v2_test_env
 
 _ARTIFACT_USERS = (
@@ -25,21 +39,27 @@ async def test_artifact_upload_download_slices_isolation_and_delete(tmp_path: Pa
         client = env.client
         h1 = env.auth("art-u1")
         h2 = env.auth("art-u2")
-        # 拒绝空文件与非法格式
-        bad_empty = await client.post("/api/v2/artifacts", headers=h1, files=[("files", ("empty.txt", b"", "text/plain"))])
-        assert bad_empty.status_code == 400
-        bad_ext = await client.post("/api/v2/artifacts", headers=h1, files=[("files", ("evil.exe", b"MZ", "application/octet-stream"))])
-        assert bad_ext.status_code == 400
+        # 旧 multipart 入口 POST /api/v2/artifacts 已下线，返回 404/405
+        legacy_post = await client.post("/api/v2/artifacts", headers=h1, files=[("files", ("notes.txt", b"hi", "text/plain"))])
+        assert legacy_post.status_code in {404, 405}
 
-        # 上传文本文件
-        payload = "第一段内容。\n" + ("A" * 50)
-        up = await client.post(
-            "/api/v2/artifacts",
+        # 拒绝空文件与非法格式
+        bad_empty = await client.post(
+            "/api/v2/artifacts/uploads/init",
             headers=h1,
-            files=[("files", ("notes.txt", payload.encode("utf-8"), "text/plain"))],
+            json={"filename": "empty.txt", "byte_size": 0},
         )
-        assert up.status_code == 201, up.text
-        art = up.json()[0]
+        assert bad_empty.status_code == 422
+        bad_ext = await client.post(
+            "/api/v2/artifacts/uploads/init",
+            headers=h1,
+            json={"filename": "evil.exe", "byte_size": 2},
+        )
+        assert bad_ext.status_code == 422
+
+        # 通过预签名直传上传文本文件
+        payload = "第一段内容。\n" + ("A" * 50)
+        art = await presigned_upload_file(client, h1, "notes.txt", payload.encode("utf-8"))
         aid = art["id"]
 
         # 列表与详情 + 跨用户 404 隔离
@@ -106,13 +126,8 @@ async def test_artifact_download_and_slices_detect_s3_tamper(tmp_path: Path, fak
     ) as env:
         h1 = env.auth("art-u1")
         payload = b"0123456789abcdef-streaming-body"
-        up = await env.client.post(
-            "/api/v2/artifacts",
-            headers=h1,
-            files=[("files", ("stream.txt", payload, "text/plain"))],
-        )
-        assert up.status_code == 201, up.text
-        art_id = up.json()[0]["id"]
+        art = await presigned_upload_file(env.client, h1, "stream.txt", payload, s3_client=fake_s3)
+        art_id = art["id"]
 
         cfg = get_config()
         async with env.sessions() as db:
@@ -158,11 +173,138 @@ async def test_artifact_office_pdf_upload_raw_download_and_extraction(tmp_path: 
             ),
         ]
         for filename, content, mime, expected_snippet in files:
-            up = await client.post("/api/v2/artifacts", headers=h1, files=[("files", (filename, content, mime))])
-            assert up.status_code == 201, f"{filename}: {up.text}"
-            aid = up.json()[0]["id"]
+            art = await presigned_upload_file(client, h1, filename, content, content_type=mime)
+            aid = art["id"]
             dl = await client.get(f"/api/v2/artifacts/{aid}/content", headers=h1)
             assert dl.status_code == 200 and dl.content == content
             assert (await client.get(f"/api/v2/artifacts/{aid}/preview", headers=h1)).status_code == 404
             extracted = extract_document(content, mime, max_bytes=1024 * 1024)
             assert expected_snippet in extracted.text
+
+
+@pytest.mark.anyio
+async def test_presigned_upload_lifecycle_limits_abort_gc_and_runtime_limits(
+    tmp_path: Path,
+    fake_s3: InMemoryS3Client,
+) -> None:
+    """验证 S3 预签名两阶段直传闭环、幂等 complete、未上传拦截、图片/文档差异上限、坏魔数清理、过期 PENDING GC 与运行限额。"""
+    async with v2_test_env(
+        tmp_path,
+        db_name="artifacts-presign.db",
+        users=_ARTIFACT_USERS,
+    ) as env:
+        client = env.client
+        h1 = env.auth("art-u1")
+
+        # 1) GET /api/v2/platform/runtime-limits 返回最新配额 SSOT
+        limits_resp = await client.get("/api/v2/platform/runtime-limits", headers=h1)
+        assert limits_resp.status_code == 200, limits_resp.text
+        limits_body = limits_resp.json()
+        assert limits_body["max_files"] == 20
+        assert limits_body["upload_max_bytes"] == 104857600
+        assert limits_body["image_upload_max_bytes"] == 20971520
+
+        # 2) init -> 未上传时 complete 报错 -> S3 PUT -> complete 成功 -> 幂等重复 complete
+        content = b"presigned upload hello world"
+        init_resp = await client.post(
+            "/api/v2/artifacts/uploads/init",
+            headers=h1,
+            json={"filename": "hello.txt", "byte_size": len(content), "content_type": "text/plain"},
+        )
+        assert init_resp.status_code == 201, init_resp.text
+        init_body = init_resp.json()
+        artifact_id = init_body["artifact_id"]
+        assert init_body["method"] == "PUT"
+        assert "X-Amz-Algorithm=AWS4-HMAC-SHA256" in init_body["upload_url"]
+        assert init_body["headers"] == {"Content-Type": "text/plain"}
+        assert init_body["max_bytes"] == 104857600
+        assert fake_s3.presign_calls
+
+        # 尚未向 S3 PUT 时调用 complete -> 422（且占位保留，允许客户端继续 PUT 后再 complete）
+        not_uploaded = await client.post(f"/api/v2/artifacts/uploads/{artifact_id}/complete", headers=h1)
+        assert not_uploaded.status_code == 422, not_uploaded.text
+
+        # 客户端直传 S3 后调用 complete -> 200 READY
+        put_presigned_upload(init_body["upload_url"], content, s3_client=fake_s3)
+        completed_1 = await client.post(f"/api/v2/artifacts/uploads/{artifact_id}/complete", headers=h1)
+        assert completed_1.status_code == 200, completed_1.text
+        body_1 = completed_1.json()
+        assert body_1["id"] == artifact_id
+        assert body_1["byte_size"] == len(content)
+        assert body_1["media_type"] == "text/plain"
+
+        # 幂等重复 complete -> 200 且内容完全一致
+        completed_2 = await client.post(f"/api/v2/artifacts/uploads/{artifact_id}/complete", headers=h1)
+        assert completed_2.status_code == 200, completed_2.text
+        assert completed_2.json()["id"] == body_1["id"]
+        assert completed_2.json()["sha256"] == body_1["sha256"]
+
+        # 3) 图片超 20 MiB 拦截，而普通文档 >20 MiB 且 <=100 MiB 放行，文档 >100 MiB 拦截
+        img_over = await client.post(
+            "/api/v2/artifacts/uploads/init",
+            headers=h1,
+            json={"filename": "huge.png", "byte_size": 20 * 1024 * 1024 + 1},
+        )
+        assert img_over.status_code == 413, img_over.text
+
+        doc_mid = await client.post(
+            "/api/v2/artifacts/uploads/init",
+            headers=h1,
+            json={"filename": "large-report.txt", "byte_size": 25 * 1024 * 1024},
+        )
+        assert doc_mid.status_code == 201, doc_mid.text
+        assert doc_mid.json()["max_bytes"] == 104857600
+
+        doc_over = await client.post(
+            "/api/v2/artifacts/uploads/init",
+            headers=h1,
+            json={"filename": "too-big.txt", "byte_size": 100 * 1024 * 1024 + 1},
+        )
+        assert doc_over.status_code == 413, doc_over.text
+
+        # 4) 伪造内容/坏魔数 complete 失败 -> 自动标记 DELETED 并删除 S3 对象
+        fake_pdf_bytes = b"definitely-not-a-pdf-magic-header"
+        bad_init = await client.post(
+            "/api/v2/artifacts/uploads/init",
+            headers=h1,
+            json={"filename": "spoofed.pdf", "byte_size": len(fake_pdf_bytes)},
+        )
+        assert bad_init.status_code == 201, bad_init.text
+        bad_id = bad_init.json()["artifact_id"]
+        bucket, obj_key = put_presigned_upload(bad_init.json()["upload_url"], fake_pdf_bytes, s3_client=fake_s3)
+        assert fake_s3.exists(bucket, obj_key)
+
+        bad_complete = await client.post(f"/api/v2/artifacts/uploads/{bad_id}/complete", headers=h1)
+        assert bad_complete.status_code in {415, 422}, bad_complete.text
+        assert not fake_s3.exists(bucket, obj_key)
+        async with env.sessions() as db:
+            bad_row = await db.get(Artifact, bad_id)
+            assert bad_row is not None
+            assert bad_row.state == ArtifactState.DELETED
+            assert bad_row.is_deleted == 1
+
+        # 5) 过期 UPLOAD/PENDING 占位被 prune_artifacts 清理（含 S3 未完成残留对象）
+        stale_init = await client.post(
+            "/api/v2/artifacts/uploads/init",
+            headers=h1,
+            json={"filename": "abandoned.txt", "byte_size": 12},
+        )
+        assert stale_init.status_code == 201, stale_init.text
+        stale_id = stale_init.json()["artifact_id"]
+        stale_bucket, stale_key = put_presigned_upload(stale_init.json()["upload_url"], b"abandoned...", s3_client=fake_s3)
+        assert fake_s3.exists(stale_bucket, stale_key)
+
+        async with env.sessions.begin() as db:
+            stale_row = await db.get(Artifact, stale_id)
+            assert stale_row is not None
+            assert stale_row.state == ArtifactState.PENDING
+            stale_row.expires_at = shanghai_now(naive=True) - timedelta(minutes=5)
+
+        pruned_expired, _ = await prune_artifacts(env.sessions, settings=get_config().to_artifact_settings())
+        assert pruned_expired >= 1
+        assert not fake_s3.exists(stale_bucket, stale_key)
+        async with env.sessions() as db:
+            stale_after = await db.get(Artifact, stale_id)
+            assert stale_after is not None
+            assert stale_after.state == ArtifactState.DELETED
+            assert stale_after.is_deleted == 1

@@ -18,7 +18,9 @@ from app.core.enums.space import (
     SpaceSenderType,
 )
 from app.core.http import UtcDatetime
+from app.core.settings import MAX_UPLOAD_FILES
 from app.schemas.agent import AgentMcpConnectionIn
+from app.schemas.artifact import ArtifactId
 from app.schemas.task_list import TaskListSnapshotOut
 
 SpaceTitle = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
@@ -432,8 +434,8 @@ class SpaceMessageCreateIn(BaseModel):
     mention_user_ids: list[int] = Field(default_factory=list, max_length=50, description="本轮显式 @ 提醒的真人成员 ID 列表", examples=[[2]])
     session_id: str | None = Field(default=None, max_length=36, description="显式指定续接的空间话题会话 ID", examples=[None])
     reply_to_seq: int | None = Field(default=None, gt=0, description="引用的前置消息序号（指向同目标回复时自动续接原话题会话）", examples=[5, None])
-    artifact_ids: list[str] = Field(default_factory=list, max_length=10, description="关联的新上传或既有群文件产物 ID 列表", examples=[[]])
-    context_artifact_ids: list[str] = Field(default_factory=list, max_length=10, description="需注入模型上下文的文件产物 ID 子集", examples=[[]])
+    artifact_ids: list[str] = Field(default_factory=list, max_length=MAX_UPLOAD_FILES, description="关联的新上传或既有群文件产物 ID 列表", examples=[[]])
+    context_artifact_ids: list[str] = Field(default_factory=list, max_length=MAX_UPLOAD_FILES, description="需注入模型上下文的文件产物 ID 子集", examples=[[]])
     skill_ids: list[int] = Field(default_factory=list, max_length=8, description="本轮临时附加的 Skill ID 列表", examples=[[]])
     require_mcp_approval: bool = Field(default=False, description="本轮是否强制所有 MCP 调用均走审批", examples=[False])
     thinking_mode: ModelThinkingMode | None = Field(
@@ -581,6 +583,19 @@ class SpaceMessageCreateOut(BaseModel):
         default_factory=list,
         description="本次确定性唤醒并同步派生的 Agent 运行句柄列表；需路由模型判定归属话题的唤醒运行将在后台并发路由后通过空间 run.state SSE 实时推送",
         examples=[[]],
+    )
+
+
+class SpaceFilesAttachIn(BaseModel):
+    """向协作空间群文件库批量归档已上传文件请求体。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    artifact_ids: list[ArtifactId] = Field(
+        min_length=1,
+        max_length=MAX_UPLOAD_FILES,
+        description="待归档至群文件库的已上传文件 ID 列表",
+        examples=[["550e8400-e29b-41d4-a716-446655440000"]],
     )
 
 

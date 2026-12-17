@@ -6,21 +6,19 @@ from __future__ import annotations
 from collections.abc import Sequence
 from uuid import uuid4
 
-from fastapi import UploadFile
 from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.enums.common import MessageRole
 from app.core.enums.space import SpaceFileSource, SpaceMemberRole
-from app.core.settings import ArtifactStorageSettings
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.base import shanghai_now
 from app.models.run import AgentRun, AgentRunMessage
 from app.models.space import CollabFile, CollabSpace, CollabSpaceMember
 from app.schemas.space import SpaceFileOut
-from app.services.artifacts.store import upload_user_artifacts
+from app.services.artifacts.access import load_owned_ready_artifacts_map
 from app.services.spaces.service import SPACE_ASSISTANT_NAME, get_active_space_and_member
 from app.services.spaces.streaming import drain_space_events, queue_space_event
 
@@ -348,36 +346,35 @@ async def list_space_file_versions(
     return [_to_file_out(item, version_count=total, user_names=user_names, agent_names=agent_names) for item in versions]
 
 
-async def upload_space_files(
+async def attach_space_files(
     db: AsyncSession,
     space_id: str,
-    files: list[UploadFile],
+    artifact_ids: Sequence[str],
     actor: Admin,
     *,
-    content_length: str | None = None,
-    settings: ArtifactStorageSettings | None = None,
     redis_enabled: bool = False,
 ) -> list[SpaceFileOut]:
-    """直传文件至群文件库（复用纯 S3 上传管道并自动递增同名群文件版本号）。"""
+    """将当前用户自有且已就绪的私有文件归档至协作空间群文件库，并原子递增同名版本号。"""
     space, _member = await get_active_space_and_member(db, space_id, actor.id)
     if space.archived:
-        raise CustomException(status_code=409, custom_code=10005, detail="协作空间已归档，无法上传文件")
-    uploaded = await upload_user_artifacts(
-        db,
-        files,
-        actor.id,
-        content_length=content_length,
-        settings=settings,
-    )
+        raise CustomException(status_code=409, custom_code=10005, detail="协作空间已归档，无法归档文件")
+    unique_ids = list(dict.fromkeys(aid.strip() for aid in artifact_ids if aid.strip()))
+    if not unique_ids:
+        raise CustomException(status_code=422, custom_code=10004, detail="至少需要指定一个有效文件")
+    artifacts_map = await load_owned_ready_artifacts_map(db, actor.id, unique_ids)
+    if len(artifacts_map) != len(unique_ids):
+        raise CustomException(status_code=404, custom_code=10002, detail="文件不存在")
+
     created: list[CollabFile] = []
-    for item in uploaded:
+    for artifact_id in unique_ids:
+        art = artifacts_map[artifact_id]
         record = await archive_artifact_to_space(
             db,
             space_id=space_id,
-            artifact_id=str(item["id"]),
-            filename=str(item["filename"]),
-            media_type=str(item["media_type"]),
-            byte_size=int(item["byte_size"]),
+            artifact_id=art.id,
+            filename=art.filename,
+            media_type=art.media_type,
+            byte_size=int(art.byte_size),
             source_type=SpaceFileSource.USER_UPLOAD,
             producer_user_id=actor.id,
         )
@@ -389,10 +386,34 @@ async def upload_space_files(
             payload={"file_id": record.id, "artifact_id": record.artifact_id, "filename": record.filename, "version_no": record.version_no},
             redis_enabled=redis_enabled,
         )
+    filenames = sorted({item.filename for item in created})
+    version_counts = {
+        str(fname): int(cnt)
+        for fname, cnt in (
+            await db.execute(
+                select(CollabFile.filename, func.count(CollabFile.id))
+                .where(
+                    CollabFile.space_id == space_id,
+                    CollabFile.filename.in_(filenames),
+                    CollabFile.removed_at.is_(None),
+                    CollabFile.is_deleted == 0,
+                )
+                .group_by(CollabFile.filename)
+            )
+        ).all()
+    }
     await db.commit()
     await drain_space_events(db, redis_enabled=redis_enabled)
     user_names, agent_names = await _resolve_producer_names(db, created)
-    return [_to_file_out(item, version_count=item.version_no, user_names=user_names, agent_names=agent_names) for item in created]
+    return [
+        _to_file_out(
+            item,
+            version_count=max(1, version_counts.get(item.filename, item.version_no)),
+            user_names=user_names,
+            agent_names=agent_names,
+        )
+        for item in created
+    ]
 
 
 async def delete_space_file(

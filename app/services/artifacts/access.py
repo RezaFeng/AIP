@@ -350,7 +350,11 @@ async def find_readable_session_file(
     return upload_item
 
 
-_UNSET = object()
+class _Unset:
+    pass
+
+
+_UNSET = _Unset()
 
 
 async def _find_readable_session_files_batch(
@@ -361,7 +365,7 @@ async def _find_readable_session_files_batch(
     *,
     max_bytes: int,
     scope,
-    scoped_ids: list[str] | None | object = _UNSET,
+    scoped_ids: list[str] | None | _Unset = _UNSET,
 ) -> dict[str, Artifact]:
     """零 N+1 批量解析会话可见文件，供 resolve_sandbox_input_artifacts 使用。"""
     unique_ids = list(dict.fromkeys(artifact_ids))
@@ -369,7 +373,9 @@ async def _find_readable_session_files_batch(
         return {}
     now = shanghai_now(naive=True)
     found: dict[str, Artifact] = {}
-    resolved_scoped_ids = await load_scoped_artifact_ids(db, run) if scoped_ids is _UNSET else scoped_ids
+    resolved_scoped_ids: list[str] | None = (
+        await load_scoped_artifact_ids(db, run) if isinstance(scoped_ids, _Unset) else scoped_ids
+    )
     if resolved_scoped_ids is not None:
         scoped_allowed = [aid for aid in unique_ids if aid in set(resolved_scoped_ids)]
         if scoped_allowed:

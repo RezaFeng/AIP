@@ -36,6 +36,7 @@ from app.services.spaces.streaming import space_stream_key
 from app.services.spaces.timeline import dispatch_ambient_space_targets
 from app.services.worker.runtime import BackgroundJobPool, JobSpec
 from tests.spaces._helpers import publish_to_tenant
+from tests.support.artifacts import presigned_upload_file
 from tests.support.models import ScriptedChatModel, ai_text
 from tests.support.v2 import TestUserSpec, v2_test_env
 
@@ -631,11 +632,12 @@ async def test_dispatch_ambient_preserves_artifacts_speaker_context_and_toctou_a
             )
         ).json()["id"]
 
-        # 上传一份文本文件获取 artifact_id
+        # 上传一份文本文件并归档至群文件库获取 artifact_id
+        notes_art = await presigned_upload_file(client, alice_h, "notes.md", b"# Meeting Notes\nAction items here")
         up = await client.post(
-            f"/api/v2/spaces/{space_id}/files/upload",
+            f"/api/v2/spaces/{space_id}/files",
             headers=alice_h,
-            files=[("files", ("notes.md", b"# Meeting Notes\nAction items here", "text/markdown"))],
+            json={"artifact_ids": [notes_art["id"]]},
         )
         assert up.status_code == 201, up.text
         artifact_id = up.json()[0]["artifact_id"]

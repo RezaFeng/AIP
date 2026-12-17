@@ -4,19 +4,23 @@
 import asyncio
 from datetime import timedelta
 from decimal import Decimal
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
+import tempfile
 import time
+from types import SimpleNamespace
 
-from opensandbox.exceptions import SandboxApiException
+from opensandbox.exceptions import SandboxApiException, SandboxException
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 import yaml
 
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisibility
-from app.core.enums.run import RunState
+from app.core.enums.run import RunCallFailure, RunState
 from app.core.enums.tool import BuiltinCapability, SandboxLeaseState
 from app.core.settings import AppSettings, ArtifactStorageSettings, CodeSandboxSettings
 from app.models.agent import AgentConfig
@@ -29,12 +33,16 @@ from app.models.session import AgentSession
 from app.services.artifacts.blob import SANDBOX_BLOB_NAMESPACE, read_blob
 from app.services.runs.lifecycle import claim_run, complete_run, create_run
 from app.services.sandbox.contract import (
+    MAX_WORKSPACE_BYTES,
+    MAX_WORKSPACE_FILES,
     SandboxExecResult,
     SandboxResourceSpec,
+    SandboxSkillMount,
     build_safe_tar_gz,
     extract_safe_tar_gz,
 )
-from app.services.sandbox.opensandbox import OpenSandboxBackend
+from app.services.sandbox.opensandbox import OpenSandboxBackend, OpenSandboxInstance
+import app.services.sandbox.sessions as sandbox_sessions_module
 from app.services.sandbox.sessions import (
     SandboxExecutionError,
     SandboxSessionManager,
@@ -699,6 +707,286 @@ async def test_hibernate_preserves_active_container_when_export_fails(tmp_path: 
             assert lease.state == SandboxLeaseState.ACTIVE
             assert lease.sandbox_id == handle.instance.sandbox_id
             assert lease.idle_expires_at is not None and lease.idle_expires_at > shanghai_now(naive=True)
+    finally:
+        await manager.aclose()
+        await engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_opensandbox_instance_streaming_tar_to_and_from_file(tmp_path: Path) -> None:
+    """OpenSandboxInstance.export_workspace_tar_to_file 与 import_workspace_tar_from_file 流式读写并清理远端临时归档。"""
+    assert MAX_WORKSPACE_BYTES == 1024**3
+    assert MAX_WORKSPACE_FILES == 5000
+
+    remote_files: dict[str, bytes] = {}
+    deleted_paths: list[str] = []
+    helper_calls: list[tuple[str, tuple[str, ...]]] = []
+    observed_stream_obj: list[io.IOBase] = []
+    stream_closed_before_import_helper: list[bool] = []
+    export_stream_closed: list[bool] = []
+    raise_on_read_stream = False
+    raise_on_write_file = False
+
+    class _FakeFiles:
+        async def read_bytes_stream(self, path: str, *, chunk_size: int = 65536):
+            assert chunk_size == 65536
+            if raise_on_read_stream:
+                raise SandboxException("stream read failed")
+            data = remote_files[path]
+
+            async def _gen():
+                try:
+                    for idx in range(0, len(data), 16):
+                        yield data[idx : idx + 16]
+                finally:
+                    export_stream_closed.append(True)
+
+            return _gen()
+
+        async def write_file(self, path: str, data, *, mode: int = 755) -> None:
+            assert mode == 600
+            if raise_on_write_file:
+                raise SandboxException("upload failed")
+            assert isinstance(data, io.IOBase) and not isinstance(data, io.TextIOBase)
+            assert not data.closed
+            observed_stream_obj.append(data)
+            chunks: list[bytes] = []
+            while chunk := data.read(16):
+                chunks.append(chunk)
+            remote_files[path] = b"".join(chunks)
+
+        async def delete_files(self, paths: list[str]) -> None:
+            deleted_paths.extend(paths)
+            for p in paths:
+                remote_files.pop(p, None)
+
+    fake_sandbox = SimpleNamespace(id="sbx-stream-unit", files=_FakeFiles())
+    inst = OpenSandboxInstance(fake_sandbox, max_workspace_bytes=128, max_workspace_files=50)  # type: ignore[arg-type]
+
+    payload_archive = b"FAKE-TAR-GZ-STREAM-" * 5  # 95 bytes <= 128
+
+    async def _fake_run_fs_helper(subcmd: str, *args: str, action_label: str, **_kwargs):
+        del action_label
+        helper_calls.append((subcmd, args))
+        if subcmd == "export_tar":
+            assert args[1] == "50" and args[2] == "128"
+            remote_files[args[0]] = payload_archive
+            return {"ok": True}
+        if subcmd == "import_tar":
+            assert args[1] == "50" and args[2] == "128"
+            assert observed_stream_obj
+            stream_closed_before_import_helper.append(observed_stream_obj[-1].closed)
+            assert remote_files[args[0]] == payload_archive
+            return {"ok": True}
+        raise AssertionError(f"unexpected subcmd {subcmd}")
+
+    inst._run_fs_helper = _fake_run_fs_helper  # type: ignore[method-assign]
+
+    dest = tmp_path / "exported.tar.gz"
+    total = await inst.export_workspace_tar_to_file(dest)
+    assert total == len(payload_archive)
+    assert dest.read_bytes() == payload_archive
+    assert export_stream_closed == [True]
+    assert len(deleted_paths) == 1 and deleted_paths[0].startswith("/tmp/.yp-ws-")
+    assert not remote_files
+
+    # 超容量流式导出应中止并清理远端临时归档与关闭流
+    payload_archive = b"X" * 200
+    with pytest.raises(ValueError):
+        await inst.export_workspace_tar_to_file(tmp_path / "oversized.tar.gz")
+    assert len(export_stream_closed) == 2
+    assert len(deleted_paths) == 2 and not remote_files
+
+    # SandboxException 转为 SandboxExecutionError(REMOTE_ERROR)
+    payload_archive = b"FAKE-TAR-GZ-STREAM-" * 5
+    raise_on_read_stream = True
+    with pytest.raises(SandboxExecutionError) as exc_info:
+        await inst.export_workspace_tar_to_file(tmp_path / "err.tar.gz")
+    assert exc_info.value.failure_code == RunCallFailure.REMOTE_ERROR
+    assert len(deleted_paths) == 3
+    raise_on_read_stream = False
+
+    # 导入：不存在或空文件直接返回，不调用 write_file 或 _run_fs_helper
+    calls_before = len(helper_calls)
+    await inst.import_workspace_tar_from_file(tmp_path / "does-not-exist.tar.gz")
+    zero_file = tmp_path / "zero.tar.gz"
+    zero_file.write_bytes(b"")
+    await inst.import_workspace_tar_from_file(zero_file)
+    assert len(helper_calls) == calls_before
+
+    # 导入：以二进制 IOBase 流式上传，并在关闭流后执行 import_tar，结束后清理远端 tmp
+    await inst.import_workspace_tar_from_file(dest)
+    assert stream_closed_before_import_helper == [True]
+    assert len(deleted_paths) == 4 and not remote_files
+
+    raise_on_write_file = True
+    with pytest.raises(SandboxExecutionError) as imp_exc:
+        await inst.import_workspace_tar_from_file(dest)
+    assert imp_exc.value.failure_code == RunCallFailure.REMOTE_ERROR
+    assert len(deleted_paths) == 5
+
+
+@pytest.mark.anyio
+async def test_sessions_streaming_hibernate_restore_and_rebuild_cleans_tmp_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_s3,
+) -> None:
+    """sessions.py 对支持流式文件接口的实例优先走 /tmp 流式休眠/恢复/重建，并在 finally 确定性清理临时文件。"""
+    snap_tmp_dir = tmp_path / "snap-tmp"
+    snap_tmp_dir.mkdir(parents=True, exist_ok=True)
+    created_tmp_paths: list[Path] = []
+
+    def _tracked_temp_path() -> Path:
+        with tempfile.NamedTemporaryFile(dir=snap_tmp_dir, prefix="yp-snap-", suffix=".tar.gz", delete=False) as tf:
+            p = Path(tf.name)
+            created_tmp_paths.append(p)
+            return p
+
+    monkeypatch.setattr(sandbox_sessions_module, "_new_snapshot_temp_path", _tracked_temp_path)
+
+    class _StreamingSandboxInstance(_InMemorySandboxInstance):
+        def __init__(self, sandbox_id: str, provider_registry: dict[str, _InMemorySandboxInstance]) -> None:
+            super().__init__(sandbox_id, provider_registry)
+            self.export_file_calls = 0
+            self.import_file_calls = 0
+
+        async def export_workspace_tar(self) -> bytes:
+            raise AssertionError("应优先调用 export_workspace_tar_to_file 而非整包内存导出")
+
+        async def import_workspace_tar(self, archive: bytes) -> None:
+            del archive
+            raise AssertionError("应优先调用 import_workspace_tar_from_file 而非整包内存导入")
+
+        async def export_workspace_tar_to_file(self, dest: Path) -> int:
+            self.export_file_calls += 1
+            raw = build_safe_tar_gz(dict(self.files))
+            dest.write_bytes(raw)
+            return len(raw)
+
+        async def import_workspace_tar_from_file(self, src: Path) -> None:
+            self.import_file_calls += 1
+            self.files.update(extract_safe_tar_gz(src.read_bytes()))
+
+    class _StreamingBackend(_InMemorySandboxBackend):
+        supports_native_skill_mounts = True
+
+        async def create_session_sandbox(
+            self,
+            *,
+            scope_key: str,
+            ttl_seconds: int,
+            skill_mounts=(),
+            resource_spec: SandboxResourceSpec | None = None,
+        ) -> _StreamingSandboxInstance:
+            del scope_key, ttl_seconds, skill_mounts, resource_spec
+            sid = f"sbx-stream-{len(self.created_ids) + 1}"
+            inst = _StreamingSandboxInstance(sid, self.instances)
+            self.instances[sid] = inst
+            self.created_ids.append(sid)
+            return inst
+
+    engine, sessions, settings = await _setup_db(tmp_path)
+    backend = _StreamingBackend()
+    manager = SandboxSessionManager(backend=backend, settings=settings)
+
+    skill_dir = tmp_path / "skill-a"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_text("demo", encoding="utf-8")
+    current_mounts: list[SandboxSkillMount] = []
+
+    async def _fake_skill_loader(_sessions, _run_id, _owner_id, _settings):
+        return list(current_mounts)
+
+    monkeypatch.setattr(sandbox_sessions_module, "_SANDBOX_SKILL_MOUNT_LOADER", _fake_skill_loader)
+
+    try:
+        run1 = await _new_claimed_run(sessions, "s-conv", "stream hibernate")
+        h1 = await manager.acquire_for_run(sessions, run1, settings)
+        await h1.instance.write_file("report/summary.txt", b"streamed-content")
+
+        # 1) 触发技能挂载变化，验证重建路径走流式文件导出/恢复并清理 /tmp
+        current_mounts.append(
+            SandboxSkillMount(
+                name="demo_skill",
+                content_hash="a" * 64,
+                host_dir=skill_dir,
+                volume_sub_path="a" * 64,
+            )
+        )
+        h1_rebuilt = await manager.acquire_for_run(sessions, run1, settings)
+        assert h1_rebuilt.instance.sandbox_id != h1.instance.sandbox_id
+        assert h1.instance.export_file_calls == 1  # type: ignore[attr-defined]
+        assert h1_rebuilt.instance.import_file_calls == 1  # type: ignore[attr-defined]
+        assert await h1_rebuilt.instance.read_file("report/summary.txt") == b"streamed-content"
+        assert list(snap_tmp_dir.iterdir()) == []
+
+        # 2) 完成运行并休眠，验证流式导出 -> store_blob -> 清理 /tmp
+        async with sessions.begin() as db:
+            await complete_run(
+                db,
+                run1.id,
+                run1.lease_token or "",
+                checkpoint_id="ckpt-s1",
+                final_text="done",
+                artifact_settings=settings.artifact,
+            )
+            lease = await db.get(SandboxLease, h1_rebuilt.lease_id)
+            assert lease is not None
+            lease.idle_expires_at = shanghai_now(naive=True) - timedelta(minutes=5)
+
+        swept = await hibernate_expired_sandboxes(sessions, backend=backend, settings=settings)
+        assert swept["hibernated"] == 1
+        assert h1_rebuilt.instance.export_file_calls == 1  # type: ignore[attr-defined]
+        assert list(snap_tmp_dir.iterdir()) == []
+
+        async with sessions() as db:
+            lease = await db.get(SandboxLease, h1_rebuilt.lease_id)
+            assert lease is not None
+            assert lease.state == SandboxLeaseState.HIBERNATED
+            assert lease.snapshot_storage_key is not None
+            stored = await read_blob(
+                lease.snapshot_storage_key,
+                max_bytes=1024 * 1024,
+                namespace=SANDBOX_BLOB_NAMESPACE,
+                settings=settings.artifact,
+            )
+            assert lease.snapshot_bytes == len(stored)
+            assert lease.snapshot_sha256 == hashlib.sha256(stored).hexdigest()
+            saved_snap_key = lease.snapshot_storage_key
+
+        # 3) 新一轮运行恢复休眠快照，验证 open_blob_stream -> /tmp -> import_workspace_tar_from_file -> 清理 /tmp
+        run2 = await _new_claimed_run(sessions, "s-conv", "stream restore")
+        h2 = await manager.acquire_for_run(sessions, run2, settings)
+        assert h2.instance.import_file_calls == 1  # type: ignore[attr-defined]
+        assert await h2.instance.read_file("report/summary.txt") == b"streamed-content"
+        assert list(snap_tmp_dir.iterdir()) == []
+        assert len(created_tmp_paths) >= 3
+        assert all(not p.exists() for p in created_tmp_paths)
+
+        # 4) 快照 SHA-256 校验失败时也必须清理 /tmp 临时文件且不导入损坏数据
+        async with sessions.begin() as db:
+            await complete_run(
+                db,
+                run2.id,
+                run2.lease_token or "",
+                checkpoint_id="ckpt-s2",
+                final_text="done2",
+                artifact_settings=settings.artifact,
+            )
+            lease2 = await db.get(SandboxLease, h2.lease_id)
+            assert lease2 is not None
+            lease2.state = SandboxLeaseState.HIBERNATED
+            lease2.sandbox_id = None
+            lease2.snapshot_storage_key = saved_snap_key
+            lease2.snapshot_sha256 = "0" * 64
+        await manager.close_run(run2.id)
+
+        run3 = await _new_claimed_run(sessions, "s-conv", "corrupt sha restore")
+        h3 = await manager.acquire_for_run(sessions, run3, settings)
+        assert h3.instance.import_file_calls == 0  # type: ignore[attr-defined]
+        assert list(snap_tmp_dir.iterdir()) == []
+        assert fake_s3 is not None
     finally:
         await manager.aclose()
         await engine.dispose()

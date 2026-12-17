@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""Artifact 领域唯一写入口与生命周期引擎：配额锁控、批量流式上传、两阶段晋升、跨域托管 API 与安全 GC。"""
+"""Artifact 领域唯一写入口与生命周期引擎：配额锁控、S3 预签名两阶段直传、生成晋升、跨域托管 API 与安全 GC。"""
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Sequence, Set as AbstractSet
+from collections.abc import Sequence, Set as AbstractSet
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import hashlib
@@ -15,7 +15,6 @@ from typing import Any
 from uuid import uuid4
 
 from botocore.exceptions import BotoCoreError, ClientError
-from fastapi import UploadFile
 from loguru import logger
 from sqlalchemy import func, or_, select, text, union, update
 from sqlalchemy.exc import IntegrityError
@@ -33,7 +32,7 @@ from app.models.artifact import Artifact
 from app.models.auth import Admin
 from app.models.base import shanghai_now
 from app.models.run import AgentMessageAttachment, AgentRun, AgentRunEvent, AgentRunMessage
-from app.schemas.artifact import ArtifactOut
+from app.schemas.artifact import ArtifactOut, ArtifactUploadInitOut
 from app.services.artifacts.access import (
     can_read_artifact_run,
     filter_accessible_artifacts,
@@ -48,18 +47,19 @@ from app.services.artifacts.blob import (
     BlobTooLargeError,
     commit_temp_blob,
     delete_blob,
+    download_blob_to_temp_file,
+    head_blob,
     iter_blob_gc_providers,
     old_blob_batches,
     open_blob_stream,
+    presign_upload_put,
     read_blob,
-    stage_temp_stream,
     store_blob,
     verify_blob_integrity,
     write_bytes_blob,
 )
 from app.services.artifacts.codecs import (
     GENERATED_MEDIA_TYPES,
-    MAX_FILES,
     UTF8_TEXT_MEDIA_TYPES,
     ArtifactConflictError,
     ArtifactError,
@@ -70,8 +70,10 @@ from app.services.artifacts.codecs import (
     ArtifactValidationError,
     artifact_read_max_bytes,
     generated_max_bytes,
-    upload_max_bytes,
+    image_upload_max_bytes,
+    upload_limit_for_filename,
     validate_file,
+    validate_upload_filename,
 )
 from app.services.artifacts.context import (
     converge_turn_deliverable_items,
@@ -86,13 +88,6 @@ from app.services.runs.streaming.bus import notify_run_event
 ORPHAN_GRACE_SECONDS = 3600
 _PRUNE_REDIS_LOCK_KEY = "yp:lock:artifact_prune"
 _PRUNE_REDIS_LOCK_TTL = 55
-
-
-@dataclass(slots=True)
-class UploadPayload:
-    filename: str
-    chunks: AsyncIterator[bytes]
-    content_length: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,112 +187,196 @@ async def _cleanup_uncommitted_blob(
         logger.warning("未提交文件的对象清理失败：{}", type(exc).__name__)
 
 
-# ── HTTP 框架无关上传与批量事务 ──
+# ── S3 预签名两阶段直传（init / PUT / complete） ──
 
 
-async def save_upload_payload(
-    payload: UploadPayload,
+async def _abort_pending_upload(
+    db: AsyncSession,
+    item: Artifact,
+    *,
+    settings: ArtifactStorageSettings,
+) -> None:
+    storage_key = item.storage_key
+    item.state = ArtifactState.DELETED
+    item.is_deleted = 1
+    await db.commit()
+    await _cleanup_uncommitted_blob(storage_key, settings=settings)
+
+
+async def _init_artifact_upload_core(
+    db: AsyncSession,
     owner_id: int,
     *,
-    max_bytes: int | None = None,
+    filename: str,
+    byte_size: int,
+    content_type: str | None = None,
+    public_origin: str = "",
     settings: ArtifactStorageSettings | None = None,
-) -> Artifact:
+) -> dict[str, Any]:
+    _ = content_type
     active = settings if settings is not None else ArtifactStorageSettings()
-    limit = upload_max_bytes(active) if max_bytes is None else max_bytes
-    filename = payload.filename or ""
-    key = uuid4().hex
-    remote_attempted = False
-    staged_temp_path: Path | None = None
+    cleaned_name, expected_media_type = validate_upload_filename(filename)
+    limit = upload_limit_for_filename(cleaned_name, active)
+    if byte_size <= 0:
+        raise ArtifactValidationError("文件不能为空")
+    if byte_size > limit:
+        raise ArtifactTooLargeError(f"单个文件超过 {limit / (1024 * 1024):g} MiB")
+    if active.upload_presign_ttl_seconds < 1:
+        raise ArtifactValidationError("预签名有效期配置无效")
+
+    now = shanghai_now(naive=True)
+    expires_at = now + timedelta(seconds=active.upload_presign_ttl_seconds)
+    artifact_id = str(uuid4())
+    storage_key = uuid4().hex
+    endpoint = (
+        active.s3_public_endpoint_url.strip().rstrip("/")
+        or public_origin.strip().rstrip("/")
+        or active.s3_endpoint_url.strip().rstrip("/")
+    )
+    effective_content_type = expected_media_type
+
     try:
-        try:
-            staged = await stage_temp_stream(payload.chunks, max_bytes=limit, temp_key=key)
-        except BlobTooLargeError as exc:
-            raise ArtifactTooLargeError(str(exc)) from None
-        staged_temp_path = staged.temp_path
-        if staged.byte_size == 0:
-            raise ArtifactValidationError("文件不能为空")
-        media_type = await asyncio.to_thread(validate_file, staged.temp_path, filename)
-        if active.retention_days < 1:
-            raise ArtifactValidationError("文件保留天数必须大于零")
-        remote_attempted = True
-        await commit_temp_blob(staged.temp_path, key, settings=active)
-        expires_at = shanghai_now(naive=True) + timedelta(days=active.retention_days)
-        return Artifact(
-            id=str(uuid4()),
+        await enforce_owner_quota(db, owner_id, add_count=1, add_bytes=byte_size, settings=active)
+        artifact = Artifact(
+            id=artifact_id,
             owner_id=owner_id,
-            filename=filename,
-            media_type=media_type,
-            byte_size=staged.byte_size,
-            sha256=staged.sha256,
-            storage_key=key,
+            filename=cleaned_name,
+            media_type=effective_content_type,
+            byte_size=byte_size,
+            sha256="0" * 64,
+            storage_key=storage_key,
             source=ArtifactOrigin.UPLOAD,
-            state=ArtifactState.READY,
+            state=ArtifactState.PENDING,
             is_deleted=0,
             status=1,
             expires_at=expires_at,
         )
+        db.add(artifact)
+        await db.flush()
+        upload_url, headers = presign_upload_put(
+            storage_key,
+            content_type=effective_content_type,
+            expires_in=active.upload_presign_ttl_seconds,
+            public_endpoint_url=endpoint,
+            settings=active,
+        )
+        await db.commit()
     except BaseException:
-        if remote_attempted:
-            await _cleanup_uncommitted_blob(key, settings=active)
+        await db.rollback()
         raise
+
+    return ArtifactUploadInitOut(
+        artifact_id=artifact_id,
+        upload_url=upload_url,
+        method="PUT",
+        headers=headers,
+        expires_at=expires_at,
+        max_bytes=limit,
+    ).model_dump(mode="json")
+
+
+async def _complete_artifact_upload_core(
+    db: AsyncSession,
+    artifact_id: str,
+    owner_id: int,
+    *,
+    settings: ArtifactStorageSettings | None = None,
+) -> dict[str, Any]:
+    active = settings if settings is not None else ArtifactStorageSettings()
+    item = await db.get(Artifact, artifact_id)
+    if (
+        item is None
+        or item.owner_id != owner_id
+        or item.source != ArtifactOrigin.UPLOAD
+        or item.status != 1
+        or item.is_deleted != 0
+    ):
+        raise ArtifactNotFoundError("文件不存在")
+
+    now = shanghai_now(naive=True)
+    if item.state == ArtifactState.READY:
+        if item.expires_at is not None and item.expires_at <= now:
+            raise ArtifactNotFoundError("文件不存在")
+        return ArtifactOut.model_validate(item).model_dump(mode="json")
+    if item.state != ArtifactState.PENDING or (item.expires_at is not None and item.expires_at <= now):
+        raise ArtifactValidationError("上传会话已过期，请重新发起上传")
+
+    limit = upload_limit_for_filename(item.filename, active)
+    try:
+        actual_size = await head_blob(item.storage_key, settings=active)
+    except BlobNotFoundError:
+        raise ArtifactValidationError("文件尚未上传至对象存储") from None
+    if actual_size <= 0:
+        await _abort_pending_upload(db, item, settings=active)
+        raise ArtifactValidationError("文件不能为空")
+    if actual_size > limit:
+        await _abort_pending_upload(db, item, settings=active)
+        raise ArtifactTooLargeError(f"单个文件超过 {limit / (1024 * 1024):g} MiB")
+
+    staged_temp_path: Path | None = None
+    try:
+        try:
+            staged = await download_blob_to_temp_file(item.storage_key, max_bytes=limit, settings=active)
+        except BlobNotFoundError:
+            raise ArtifactValidationError("文件尚未上传至对象存储") from None
+        except BlobTooLargeError as exc:
+            await _abort_pending_upload(db, item, settings=active)
+            raise ArtifactTooLargeError(str(exc)) from None
+
+        staged_temp_path = staged.temp_path
+        if staged.byte_size <= 0:
+            await _abort_pending_upload(db, item, settings=active)
+            raise ArtifactValidationError("文件不能为空")
+
+        try:
+            media_type = await asyncio.to_thread(
+                validate_file,
+                staged.temp_path,
+                item.filename,
+                max_image_bytes=image_upload_max_bytes(active),
+            )
+        except ArtifactError:
+            await _abort_pending_upload(db, item, settings=active)
+            raise
     finally:
         if staged_temp_path is not None:
             await asyncio.to_thread(staged_temp_path.unlink, True)
 
+    if active.retention_days < 1:
+        raise ArtifactValidationError("文件保留天数必须大于零")
 
-async def _cleanup_failed_batch(saved: list[Artifact], settings: ArtifactStorageSettings) -> None:
-    for item in saved:
-        try:
-            await delete_blob(item.storage_key, settings=settings)
-        except Exception as exc:
-            logger.warning("上传回滚后的对象清理失败：{}", type(exc).__name__)
+    locked_item = await db.scalar(select(Artifact).where(Artifact.id == artifact_id).with_for_update())
+    if (
+        locked_item is None
+        or locked_item.owner_id != owner_id
+        or locked_item.source != ArtifactOrigin.UPLOAD
+        or locked_item.status != 1
+        or locked_item.is_deleted != 0
+    ):
+        raise ArtifactNotFoundError("文件不存在")
+    if locked_item.state == ArtifactState.READY:
+        return ArtifactOut.model_validate(locked_item).model_dump(mode="json")
+    if locked_item.state != ArtifactState.PENDING:
+        raise ArtifactValidationError("上传会话已过期，请重新发起上传")
 
-
-async def upload_artifact_batch(
-    db: AsyncSession,
-    owner_id: int,
-    payloads: Sequence[UploadPayload],
-    *,
-    settings: ArtifactStorageSettings | None = None,
-) -> list[Artifact]:
-    """批量上传门面：先预检配额，再流式校验上传对象存储，最后加锁核配额原子提交；任一失败全批回滚清理。"""
-    active = settings if settings is not None else ArtifactStorageSettings()
-    if not 1 <= len(payloads) <= MAX_FILES:
-        raise ArtifactValidationError(f"每批只允许上传 1 到 {MAX_FILES} 个文件")
-    estimated_bytes = sum(p.content_length for p in payloads if p.content_length and p.content_length > 0)
-    await precheck_owner_quota(db, owner_id, add_count=len(payloads), add_bytes=estimated_bytes, settings=active)
-    saved: list[Artifact] = []
-    sem = asyncio.Semaphore(4)
-
-    async def _save_one(payload: UploadPayload) -> Artifact:
-        async with sem:
-            return await save_upload_payload(payload, owner_id, settings=active)
-
+    delta_bytes = max(0, staged.byte_size - int(locked_item.byte_size or 0))
     try:
-        outcomes = await asyncio.gather(*(_save_one(payload) for payload in payloads), return_exceptions=True)
-        first_error: BaseException | None = None
-        for outcome in outcomes:
-            if isinstance(outcome, BaseException):
-                if first_error is None:
-                    first_error = outcome
-            else:
-                saved.append(outcome)
-        if first_error is not None:
-            raise first_error
-        await enforce_owner_quota(
-            db,
-            owner_id,
-            add_count=len(saved),
-            add_bytes=sum(item.byte_size for item in saved),
-            settings=active,
-        )
-        db.add_all(saved)
-        await db.commit()
-    except BaseException:
+        await enforce_owner_quota(db, owner_id, add_count=0, add_bytes=delta_bytes, settings=active)
+    except ArtifactQuotaExceededError:
         await db.rollback()
-        await _cleanup_failed_batch(saved, active)
+        refreshed = await db.get(Artifact, artifact_id)
+        if refreshed is not None and refreshed.state == ArtifactState.PENDING:
+            await _abort_pending_upload(db, refreshed, settings=active)
         raise
-    return saved
+
+    locked_item.byte_size = staged.byte_size
+    locked_item.sha256 = staged.sha256
+    locked_item.media_type = media_type
+    locked_item.state = ArtifactState.READY
+    locked_item.expires_at = shanghai_now(naive=True) + timedelta(days=active.retention_days)
+    await db.commit()
+    await db.refresh(locked_item)
+    return ArtifactOut.model_validate(locked_item).model_dump(mode="json")
 
 
 # ── 薄路由门面（HTTP v1/v2 共用） ──
@@ -513,21 +592,15 @@ def _raise_http_for_artifact_error(exc: Exception) -> None:
         raise CustomException(status_code=404, custom_code=10002, detail=str(exc)) from None
     if isinstance(exc, ArtifactConflictError):
         raise CustomException(status_code=409, custom_code=10005, detail=str(exc)) from None
+    if isinstance(exc, ArtifactTooLargeError):
+        raise CustomException(status_code=413, custom_code=10005, detail=str(exc)) from None
     if isinstance(exc, ArtifactUnsupportedMediaError):
         raise CustomException(status_code=415, custom_code=10006, detail=str(exc)) from None
-    if isinstance(exc, ArtifactTooLargeError):
-        raise CustomException(status_code=400, custom_code=10006, detail=str(exc)) from None
-    if isinstance(exc, (ArtifactValidationError, ArtifactError)):
+    if isinstance(exc, ArtifactValidationError):
+        raise CustomException(status_code=422, custom_code=10006, detail=str(exc)) from None
+    if isinstance(exc, ArtifactError):
         raise CustomException(status_code=400, custom_code=10006, detail=str(exc)) from None
     raise exc
-
-
-async def _iter_upload_chunks(upload: UploadFile) -> AsyncIterator[bytes]:
-    try:
-        while chunk := await upload.read(1024 * 1024):
-            yield chunk
-    finally:
-        await upload.close()
 
 
 def _parse_range_header(range_header: str | None) -> tuple[int, int] | None:
@@ -552,23 +625,48 @@ def _serialize_artifact_detail(detail: ArtifactDetail) -> dict[str, Any]:
     return data
 
 
-async def upload_user_artifacts(
+async def init_artifact_upload(
     db: AsyncSession,
-    files: list[UploadFile],
     owner_id: int,
     *,
-    content_length: str | None = None,
+    filename: str,
+    byte_size: int,
+    content_type: str | None = None,
+    public_origin: str = "",
     settings: ArtifactStorageSettings | None = None,
-) -> list[dict[str, Any]]:
-    active = settings if settings is not None else ArtifactStorageSettings()
-    if content_length is not None and content_length.isdecimal() and int(content_length) > MAX_FILES * upload_max_bytes(active) + 1024 * 1024:
-        raise CustomException(status_code=413, custom_code=10005, detail="上传请求超过大小限制")
-    payloads = [UploadPayload(filename=file.filename or "", chunks=_iter_upload_chunks(file), content_length=getattr(file, "size", None)) for file in files]
+) -> dict[str, Any]:
     try:
-        saved = await upload_artifact_batch(db, owner_id, payloads, settings=active)
+        return await _init_artifact_upload_core(
+            db,
+            owner_id,
+            filename=filename,
+            byte_size=byte_size,
+            content_type=content_type,
+            public_origin=public_origin,
+            settings=settings,
+        )
     except ArtifactError as exc:
         _raise_http_for_artifact_error(exc)
-    return [ArtifactOut.model_validate(item).model_dump(mode="json") for item in saved]
+    raise AssertionError("unreachable")
+
+
+async def complete_artifact_upload(
+    db: AsyncSession,
+    artifact_id: str,
+    owner_id: int,
+    *,
+    settings: ArtifactStorageSettings | None = None,
+) -> dict[str, Any]:
+    try:
+        return await _complete_artifact_upload_core(
+            db,
+            artifact_id,
+            owner_id,
+            settings=settings,
+        )
+    except ArtifactError as exc:
+        _raise_http_for_artifact_error(exc)
+    raise AssertionError("unreachable")
 
 
 async def list_user_artifacts(
@@ -1691,7 +1789,11 @@ async def prune_artifacts(
                                     Artifact.state == ArtifactState.READY,
                                     (
                                         (Artifact.state == ArtifactState.PENDING)
-                                        & or_(Artifact.run_id.is_(None), Artifact.run_id.not_in(active_run_ids_subquery))
+                                        & or_(
+                                            Artifact.source == ArtifactOrigin.UPLOAD,
+                                            Artifact.run_id.is_(None),
+                                            Artifact.run_id.not_in(active_run_ids_subquery),
+                                        )
                                     ),
                                 ),
                             )

@@ -6,23 +6,27 @@ from app.core.enums.tool import ToolSchemaMode
 BASE_DIR = Path(__file__).resolve().parents[2]
 MIN_CONTEXT_INPUT_TOKENS = 512
 CONTEXT_OVERHEAD_TOKENS = 512
+MAX_UPLOAD_FILES = 20
 
 
 @dataclass(frozen=True, slots=True)
 class ArtifactStorageSettings:
 
     retention_days: int = 30
-    owner_max_bytes: int = 1024 * 1024 * 1024
-    owner_max_files: int = 1000
+    owner_max_bytes: int = 10 * 1024 * 1024 * 1024
+    owner_max_files: int = 5000
     s3_bucket: str = "y-point"
     s3_prefix: str = "y-point/artifacts/"
     s3_endpoint_url: str = "http://127.0.0.1:9000"
+    s3_public_endpoint_url: str = ""
     s3_region: str = "us-east-1"
     s3_access_key_id: str = "rustfsadmin"
     s3_secret_access_key: str = "rustfsadmin"
-    upload_max_bytes: int = 20 * 1024 * 1024
+    upload_max_bytes: int = 100 * 1024 * 1024
+    image_upload_max_bytes: int = 20 * 1024 * 1024
     generated_max_bytes: int = 100 * 1024 * 1024
     attachment_context_max_bytes: int = 20 * 1024 * 1024
+    upload_presign_ttl_seconds: int = 900
     mcp_result_max_per_run: int = 20
     is_dev: bool = True
 
@@ -49,8 +53,8 @@ class CodeSandboxSettings:
     skill_cache_volume: str = ""
     workspace_volume: str = ""
     workspace_dir: str = ""
-    workspace_max_bytes: int = 512 * 1024 * 1024
-    workspace_max_files: int = 2000
+    workspace_max_bytes: int = 1024 * 1024 * 1024
+    workspace_max_files: int = 5000
     resource_grace_seconds: int = 300
     resource_reconcile_seconds: int = 60
 

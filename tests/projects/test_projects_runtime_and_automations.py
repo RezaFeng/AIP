@@ -28,6 +28,7 @@ from app.services.projects.tool_source import (
 from app.services.runs.hooks import iter_run_context_providers
 from app.services.runs.lifecycle import create_run
 from app.services.tools.registry import ToolContext, ToolSourceContext
+from tests.support.artifacts import presigned_upload_file
 from tests.support.models import invoke_tool
 from tests.support.v2 import TestUserSpec, seed_model, v2_test_env
 
@@ -60,22 +61,17 @@ async def test_project_runtime_prompt_sandbox_context_and_subagent_inheritance(t
         pid = proj["id"]
 
         # 上传项目共享文件与会话自有文件
+        proj_art = await presigned_upload_file(env.client, h1, "project_ref.txt", b"shared project doc")
         proj_upload = await env.client.post(
-            f"/api/v2/projects/{pid}/files/upload",
+            f"/api/v2/projects/{pid}/files",
             headers=h1,
-            files=[("files", ("project_ref.txt", b"shared project doc", "text/plain"))],
-            data={"note": "项目共享参考"},
+            json={"artifact_ids": [proj_art["id"]], "note": "项目共享参考"},
         )
-        assert proj_upload.status_code == 201, proj_upload.text
+        assert proj_upload.status_code == 200, proj_upload.text
         proj_artifact_id = proj_upload.json()[0]["artifact_id"]
 
-        sess_upload = await env.client.post(
-            "/api/v2/artifacts",
-            headers=h1,
-            files=[("files", ("session_note.txt", b"turn specific note", "text/plain"))],
-        )
-        assert sess_upload.status_code == 201, sess_upload.text
-        sess_artifact_id = sess_upload.json()[0]["id"]
+        sess_upload = await presigned_upload_file(env.client, h1, "session_note.txt", b"turn specific note")
+        sess_artifact_id = sess_upload["id"]
 
         # 创建项目会话与默认工作区会话，分别发起 Run
         proj_sess = (
@@ -170,13 +166,8 @@ async def test_project_tool_source_scoping_approval_preview_and_persistence(tmp_
         sess = (
             await env.client.post("/api/v2/sessions", headers=h1, json={"title": "主对话", "project_id": pid})
         ).json()
-        upload = await env.client.post(
-            "/api/v2/artifacts",
-            headers=h1,
-            files=[("files", ("guide.txt", b"guide body", "text/plain"))],
-        )
-        assert upload.status_code == 201
-        artifact_id = upload.json()[0]["id"]
+        upload = await presigned_upload_file(env.client, h1, "guide.txt", b"guide body")
+        artifact_id = upload["id"]
 
         run_resp = await env.client.post(
             f"/api/v2/sessions/{sess['id']}/runs",
@@ -270,13 +261,8 @@ async def test_project_tool_source_scoping_approval_preview_and_persistence(tmp_
         assert pin_res["artifact_id"] == artifact_id
 
         # 跨会话未关联的文件不可通过 pin_project_file 越界固定，必须抛出 ModelRetry
-        unrelated_upload = await env.client.post(
-            "/api/v2/artifacts",
-            headers=h1,
-            files=[("files", ("other_session.txt", b"unrelated body", "text/plain"))],
-        )
-        assert unrelated_upload.status_code == 201
-        unrelated_artifact_id = unrelated_upload.json()[0]["id"]
+        unrelated_upload = await presigned_upload_file(env.client, h1, "other_session.txt", b"unrelated body")
+        unrelated_artifact_id = unrelated_upload["id"]
         with pytest.raises(ModelRetry):
             await invoke_tool(
                 pin_tool,

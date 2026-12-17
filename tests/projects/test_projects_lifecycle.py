@@ -18,6 +18,7 @@ from app.services.artifacts.blob import commit_temp_blob
 from app.services.artifacts.store import prune_artifacts
 from app.services.harness.engine import execute_text_run
 from app.services.projects.hooks import register_project_plugins
+from tests.support.artifacts import presigned_upload_file
 from tests.support.models import ScriptedChatModel, ai_text
 from tests.support.v2 import TestUserSpec, seed_model, v2_test_env
 
@@ -370,13 +371,8 @@ async def test_project_files_bind_upload_limit_and_retention(tmp_path: Path) -> 
         p2 = (await env.client.post("/api/v2/projects", headers=h1, json={"name": "文件项目B"})).json()["id"]
 
         # 1) 绑定已有上传附件与生成的交付物产物
-        up_resp = await env.client.post(
-            "/api/v2/artifacts",
-            headers=h1,
-            files=[("files", ("spec.txt", b"hello spec", "text/plain"))],
-        )
-        assert up_resp.status_code == 201, up_resp.text
-        uploaded_id = up_resp.json()[0]["id"]
+        uploaded = await presigned_upload_file(env.client, h1, "spec.txt", b"hello spec")
+        uploaded_id = uploaded["id"]
 
         deliverable_id = await _seed_ready_artifact(
             env.sessions,
@@ -396,14 +392,20 @@ async def test_project_files_bind_upload_limit_and_retention(tmp_path: Path) -> 
         assert {item["artifact_id"] for item in bound.json()} == {uploaded_id, deliverable_id}
         p1_uploaded_file_id = next(item["id"] for item in bound.json() if item["artifact_id"] == uploaded_id)
 
-        # 2) 直传接口 /files/upload
-        direct = await env.client.post(
+        # 2) 旧直传接口 /files/upload 已退役，改由预签名上传后绑定 /files
+        legacy_upload = await env.client.post(
             f"/api/v2/projects/{p1}/files/upload",
             headers=h1,
             files=[("files", ("direct.txt", b"direct upload content", "text/plain"))],
-            data={"note": "直传资料"},
         )
-        assert direct.status_code == 201, direct.text
+        assert legacy_upload.status_code in {404, 405}
+        direct_art = await presigned_upload_file(env.client, h1, "direct.txt", b"direct upload content")
+        direct = await env.client.post(
+            f"/api/v2/projects/{p1}/files",
+            headers=h1,
+            json={"artifact_ids": [direct_art["id"]], "note": "直传资料"},
+        )
+        assert direct.status_code == 200, direct.text
         direct_item = next(item for item in direct.json() if item["filename"] == "direct.txt")
         assert direct_item["sandbox_path"] == "/input/direct.txt"
         assert direct_item["note"] == "直传资料"
@@ -446,15 +448,21 @@ async def test_project_files_bind_upload_limit_and_retention(tmp_path: Path) -> 
         async with env.sessions() as db:
             assert (await db.get(Artifact, uploaded_id)).expires_at is not None
 
-        # 5) 移除 25 个数量上限：允许超过 25 个小文件，改为按 is_latest 活跃文件总字节数校验上限
+        # 5) 移除 25 个数量上限：允许超过 25 个小文件，改为按 is_latest 活跃文件总字节数校验上限（单次最多绑定 20 个）
         extra_ids = [
             await _seed_ready_artifact(env.sessions, tmp_path, owner_id=1, filename=f"ref_{i}.txt", content=b"x")
             for i in range(24)
         ]
+        fill_resp_1 = await env.client.post(
+            f"/api/v2/projects/{p1}/files",
+            headers=h1,
+            json={"artifact_ids": extra_ids[:20]},
+        )
+        assert fill_resp_1.status_code == 200, fill_resp_1.text
         fill_resp = await env.client.post(
             f"/api/v2/projects/{p1}/files",
             headers=h1,
-            json={"artifact_ids": extra_ids},
+            json={"artifact_ids": extra_ids[20:]},
         )
         assert fill_resp.status_code == 200, fill_resp.text
         assert len(fill_resp.json()) == 26

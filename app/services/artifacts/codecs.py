@@ -27,7 +27,7 @@ from openpyxl import load_workbook
 from PIL import Image, UnidentifiedImageError
 import pymupdf
 
-from app.core.settings import ArtifactStorageSettings
+from app.core.settings import MAX_UPLOAD_FILES, ArtifactStorageSettings
 
 # ── 统一领域异常体系（零 HTTP 框架耦合） ──
 
@@ -65,9 +65,9 @@ class ArtifactUnsupportedMediaError(ArtifactValidationError):
 CODEC_VERSION = 4
 VISION_CODEC_VERSION = 1
 
-MAX_FILES = 5
+MAX_FILES = MAX_UPLOAD_FILES
 MAX_IMAGE_BYTES = 2 * 1024 * 1024
-MAX_UPLOAD_IMAGE_BYTES = 10 * 1024 * 1024
+MAX_UPLOAD_IMAGE_BYTES = 20 * 1024 * 1024
 MAX_VISION_IMAGE_DIMENSION = 2048
 MAX_UPLOAD_IMAGE_DIMENSION = 8192
 
@@ -154,6 +154,33 @@ GENERATED_CONTEXT_MEDIA_TYPES: frozenset[str] = frozenset(spec.media_type for sp
 
 def upload_max_bytes(settings: ArtifactStorageSettings | None = None) -> int:
     return (settings if settings is not None else ArtifactStorageSettings()).upload_max_bytes
+
+
+def image_upload_max_bytes(settings: ArtifactStorageSettings | None = None) -> int:
+    active = settings if settings is not None else ArtifactStorageSettings()
+    return min(active.image_upload_max_bytes, active.upload_max_bytes)
+
+
+def upload_limit_for_filename(filename: str, settings: ArtifactStorageSettings | None = None) -> int:
+    suffix = Path(filename).suffix.lower()
+    media_type = MEDIA_TYPES.get(suffix)
+    if media_type in IMAGE_CONTEXT_MEDIA_TYPES:
+        return image_upload_max_bytes(settings)
+    return upload_max_bytes(settings)
+
+
+def validate_upload_filename(filename: str) -> tuple[str, str]:
+    """校验上传文件名安全性与扩展名白名单，返回规范化文件名及预期媒体类型。"""
+    cleaned = filename.strip()
+    if not cleaned or len(cleaned) > 255 or cleaned in {".", ".."}:
+        raise ArtifactValidationError("文件名无效")
+    if Path(cleaned).name != cleaned or any(ord(char) < 32 for char in cleaned) or "\\" in cleaned:
+        raise ArtifactValidationError("文件名包含非法字符")
+    suffix = Path(cleaned).suffix.lower()
+    media_type = MEDIA_TYPES.get(suffix)
+    if media_type is None:
+        raise ArtifactValidationError("不支持的文件格式")
+    return cleaned, media_type
 
 
 def generated_max_bytes(settings: ArtifactStorageSettings | None = None) -> int:
@@ -324,7 +351,7 @@ def _guard_host_xml_entry(archive: zipfile.ZipFile, entry_name: str, *, max_byte
                 raise ArtifactValidationError(f"{label}体积超过宿主机解析安全限制，请通过代码沙箱按需读取")
 
 
-def _verify_png_chunks(path: Path) -> None:
+def _verify_png_chunks(path: Path, *, max_bytes: int = MAX_UPLOAD_IMAGE_BYTES) -> None:
     """流式校验 PNG 魔数与完整 chunk 链（包含合法 IEND 块），避免小文件 seek 报错或尾部填充误杀。"""
     file_size = path.stat().st_size
     if file_size < 24:
@@ -338,7 +365,7 @@ def _verify_png_chunks(path: Path) -> None:
             if len(header) < 8:
                 break
             length, chunk_type = struct.unpack(">I4s", header)
-            if length > MAX_UPLOAD_IMAGE_BYTES:
+            if length > max_bytes:
                 raise ArtifactValidationError("PNG 数据块异常")
             if chunk_type == b"IEND":
                 if length != 0:
@@ -358,7 +385,13 @@ def _verify_png_chunks(path: Path) -> None:
             raise ArtifactValidationError("PNG 文件缺少结束块")
 
 
-def validate_file(path: Path, filename: str, *, generated: bool = False) -> str:
+def validate_file(
+    path: Path,
+    filename: str,
+    *,
+    generated: bool = False,
+    max_image_bytes: int | None = None,
+) -> str:
     if not filename or len(filename) > 255 or filename in {".", ".."}:
         raise ArtifactValidationError("文件名无效")
     if Path(filename).name != filename or any(ord(char) < 32 for char in filename) or "\\" in filename:
@@ -387,11 +420,12 @@ def validate_file(path: Path, filename: str, *, generated: bool = False) -> str:
             if b"%%EOF" not in stream.read():
                 raise ArtifactValidationError("PDF 文件缺少结束标记")
     elif spec.validator_kind == "image":
-        if path.stat().st_size > MAX_UPLOAD_IMAGE_BYTES:
-            raise ArtifactValidationError(f"图片超过 {MAX_UPLOAD_IMAGE_BYTES // (1024 * 1024)} MiB")
+        image_limit = MAX_UPLOAD_IMAGE_BYTES if max_image_bytes is None else max_image_bytes
+        if path.stat().st_size > image_limit:
+            raise ArtifactTooLargeError(f"图片超过 {image_limit / (1024 * 1024):g} MiB")
         try:
             if spec.pillow_format == "PNG":
-                _verify_png_chunks(path)
+                _verify_png_chunks(path, max_bytes=image_limit)
             with Image.open(path) as image:
                 if image.format != spec.pillow_format or getattr(image, "n_frames", 1) != 1:
                     raise ArtifactValidationError("图片格式与扩展名不一致")

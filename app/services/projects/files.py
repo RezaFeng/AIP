@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""项目工作区共享参考文件服务：同名版本演进、并发锁控、直传绑定、回退移除与保留期联动。"""
+"""项目工作区共享参考文件服务：同名版本演进、并发锁控、绑定归档、回退移除与保留期联动。"""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 from uuid import uuid4
 
-from fastapi import UploadFile
 from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -26,7 +25,6 @@ from app.services.artifacts.codecs import ArtifactNotFoundError
 from app.services.artifacts.store import (
     pin_artifacts_retention,
     release_artifacts_retention,
-    upload_user_artifacts,
 )
 from app.services.auth.identity import audit
 
@@ -548,45 +546,6 @@ async def bind_project_files(
     if commit:
         await db.commit()
     return result
-
-
-async def upload_project_files(
-    db: AsyncSession,
-    project_id: str,
-    actor: Admin,
-    files: Sequence[UploadFile],
-    *,
-    note: str | None = None,
-    content_length: str | None = None,
-    artifact_settings: ArtifactStorageSettings | None = None,
-    max_input_bytes: int,
-) -> list[ProjectFileOut]:
-    """直传文件至对象存储并在上传结束后的 DB 短事务内绑定为项目工作区共享参考文件。"""
-    await require_owned_project(
-        db,
-        project_id,
-        actor.id,
-        require_unarchived=True,
-        archived_detail="项目工作区已归档，无法修改共享文件",
-    )
-    uploaded = await upload_user_artifacts(
-        db,
-        list(files),
-        actor.id,
-        content_length=content_length,
-        settings=artifact_settings,
-    )
-    artifact_ids = [str(item["id"]) for item in uploaded]
-    return await bind_project_files(
-        db,
-        project_id,
-        actor.id,
-        artifact_ids=artifact_ids,
-        note=note,
-        source_type=WorkspaceFileSource.USER_UPLOAD,
-        max_input_bytes=max_input_bytes,
-        commit=True,
-    )
 
 
 async def remove_project_file(

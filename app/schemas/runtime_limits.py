@@ -44,9 +44,10 @@ OutputTokens = Annotated[int, Field(ge=1), AfterValidator(validate_output_tokens
 class RuntimeLimitsOut(BaseModel):
     """仅公开业务限额和默认参数，不包含部署凭据。"""
 
-    upload_max_bytes: int = Field(description="对话上传单文件字节上限", examples=[20971520])
+    upload_max_bytes: int = Field(description="对话上传单文件字节上限", examples=[104857600])
+    image_upload_max_bytes: int = Field(description="对话上传单张图片文件字节上限", examples=[20971520])
     context_max_bytes: int = Field(description="本轮附件正文及元数据合计 UTF-8 字节上限", examples=[20971520])
-    max_files: int = Field(description="本轮附件数量上限", examples=[5])
+    max_files: int = Field(description="本轮附件数量上限", examples=[20])
     recursion_limit: int = Field(description="每次运行或恢复的最大图步数，非时间限制", examples=[9999])
     mcp_connect_timeout_seconds: int = Field(description="MCP HTTP 建连、写入及连接池等待时限", examples=[10])
     mcp_discovery_timeout_seconds: int = Field(description="单次 MCP 工具发现时限", examples=[15])

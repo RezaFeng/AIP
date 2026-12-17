@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """单人项目工作区薄路由（v2，纯 GET/POST 强类型契约）。"""
 
-from fastapi import APIRouter, Body, Depends, File, Form, Query, Request, Response, UploadFile
+from fastapi import APIRouter, Body, Depends, Query, Response
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import get_config
@@ -10,7 +10,6 @@ from app.core.security import get_current_user
 from app.db.session import get_db_session
 from app.models.auth import Admin
 from app.schemas.project import (
-    OptionalProjectNote,
     ProjectCreateIn,
     ProjectDeleteIn,
     ProjectFileBindIn,
@@ -24,7 +23,6 @@ from app.services.projects.files import (
     list_project_file_versions,
     list_project_files,
     remove_project_file,
-    upload_project_files,
 )
 from app.services.projects.service import (
     create_project,
@@ -154,33 +152,6 @@ async def bind_project_files_route(
         artifact_ids=body.artifact_ids,
         note=body.note,
         max_input_bytes=get_config().to_code_sandbox_settings().max_input_bytes,
-    )
-
-
-@router.post(
-    "/{project_id}/files/upload",
-    response_model=list[ProjectFileOut],
-    status_code=201,
-    summary="直传文件并绑定为项目工作区共享参考文件",
-)
-async def upload_project_files_route(
-    project_id: str,
-    request: Request,
-    files: list[UploadFile] = File(..., description="待上传文件，最多 5 个"),
-    note: OptionalProjectNote = Form(default=None, description="可选文件用途简注"),
-    actor: Admin = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db_session),
-) -> list[ProjectFileOut]:
-    cfg = get_config()
-    return await upload_project_files(
-        db,
-        project_id,
-        actor,
-        files,
-        note=note,
-        content_length=request.headers.get("content-length"),
-        artifact_settings=cfg.to_artifact_settings(),
-        max_input_bytes=cfg.to_code_sandbox_settings().max_input_bytes,
     )
 
 

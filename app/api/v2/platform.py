@@ -15,8 +15,7 @@ from app.schemas.agent import AgentOut, AgentUpdateIn, DefaultAgentSummaryOut
 from app.schemas.auth import AuditEventPageOut
 from app.schemas.runtime_limits import BuiltinCapabilityOut, RuntimeLimitsOut
 from app.services.agents.service import get_default_agent_summary, update_default_agent_config
-from app.services.artifacts.codecs import context_max_bytes
-from app.services.artifacts.store import MAX_FILES, upload_max_bytes
+from app.services.artifacts.codecs import MAX_FILES, context_max_bytes, image_upload_max_bytes, upload_max_bytes
 from app.services.auth.identity import list_audit_events
 from app.services.tools.registry import list_builtin_capabilities
 
@@ -30,6 +29,7 @@ async def get_runtime_limits(_: Admin = Depends(get_current_user)) -> RuntimeLim
     artifact_settings = cfg.to_artifact_settings()
     return RuntimeLimitsOut(
         upload_max_bytes=upload_max_bytes(artifact_settings),
+        image_upload_max_bytes=image_upload_max_bytes(artifact_settings),
         context_max_bytes=context_max_bytes(artifact_settings),
         max_files=MAX_FILES,
         recursion_limit=cfg.RUNTIME_RECURSION_LIMIT,

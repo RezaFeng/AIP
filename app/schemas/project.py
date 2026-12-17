@@ -7,6 +7,7 @@ from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StringConstr
 
 from app.core.enums.artifact import ArtifactOrigin, WorkspaceFileSource
 from app.core.http import UtcDatetime
+from app.core.settings import MAX_UPLOAD_FILES
 from app.schemas.agent_session import PositiveId
 from app.schemas.artifact import ArtifactId
 
@@ -153,8 +154,8 @@ class ProjectFileBindIn(BaseModel):
 
     artifact_ids: list[ArtifactId] = Field(
         min_length=1,
-        max_length=25,
-        description="待挂载的正式产物或上传附件 ID 列表（单次 1 至 25 个）",
+        max_length=MAX_UPLOAD_FILES,
+        description=f"待挂载的正式产物或上传附件 ID 列表（单次 1 至 {MAX_UPLOAD_FILES} 个）",
         examples=[["550e8400-e29b-41d4-a716-446655440000"]],
     )
     note: OptionalProjectNote = Field(

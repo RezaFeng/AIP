@@ -16,7 +16,7 @@
 | `docker/Dockerfile.code-sandbox` | 唯一代码执行沙箱镜像（预装 CJK/公文字体、办公/PDF 与联网 Python 库、`curl`/`wget`/`ping`/`dig`/`jq`/`7z`/`git`/`ripgrep`/`pandoc`/`ffmpeg`/`libreoffice-nogui` 等 CLI 工具与 `sandbox/yp_fs.py`）。 |
 | `docker/docker-compose.yml` | 主编排文件：包含 `db`（PostgreSQL 16）、`redis`（Redis 7.4）、`rustfs`（RustFS S3 对象存储，Apache 2.0，端口 `9000` S3 API / `9001` Console）、`migrate`、`api`、`worker`，以及可选 `--profile sandbox`（OpenSandbox 控制面）与 `--profile observability`（离线 Arize Phoenix）。 |
 | `docker/docker-compose.local.yml` | 本地开发热挂载覆盖文件：仅构建 `runtime-base` 依赖层并只读挂载 `app`、`migrations`、`sandbox`、`docker` 与 `alembic.ini`。 |
-| `docker/entrypoint.sh`、`docker/preflight.py` | 容器启动前自动执行安全预检：校验密钥强度与纯 S3 凭据（拒绝生产默认 `rustfsadmin`），并幂等自动创建 S3 存储桶。 |
+| `docker/entrypoint.sh`、`docker/preflight.py` | 容器启动前自动执行安全预检：校验密钥强度与纯 S3 凭据（拒绝生产默认 `rustfsadmin`），幂等自动创建 S3 存储桶并按 `ALLOW_ORIGINS` 配置 Bucket CORS，同时安全清理 `/tmp/yp-*` 遗留临时文件。 |
 | `docker/healthcheck.py` | `api`（校验 `/health/live`）与 `worker`（逐进程核对数据库心跳）探针。 |
 | `docker/redis-entrypoint.sh` | 从环境变量动态生成 Redis tmpfs 配置（开启 AOF、拒绝命令行明文密码）。 |
 | `docker/opensandbox.toml.example` | OpenSandbox 控制面配置模板（供 `--profile sandbox` 使用）。 |
@@ -168,12 +168,39 @@ docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-com
 
 部署时保留 `app/static/` 下的 `swagger-ui-bundle.js`、`swagger-ui.css` 和 `favicon.png`。FastAPI 使用 bundle 内置的 `SwaggerUIStandalonePreset`，无需外部 CDN。断开公网后用无缓存浏览器打开 `/docs`，展开一个接口即可验证。
 
-## 6. 纯 S3 存储、外部对象存储切换与日常运维
+## 6. 纯 S3 存储、多实例直传部署与日常运维
 
-- **持久化数据卷**：`postgres-data`（PostgreSQL 业务库与 `yp_run_step_snapshot`）、`redis-data`（Redis AOF）、`rustfs-data`（配套 RustFS 对象存储数据卷，保存全部产物、Skill 不可变包、派生缓存与沙箱休眠快照）、`phoenix-data`（Phoenix 本地数据）。业务容器 `api` 与 `worker` 全程以只读根文件系统（`read_only: true`）无状态运行，无本地持久化产物卷，支持直接多副本水平扩容。
+- **持久化数据卷与容器 `/tmp` 磁盘卷**：`postgres-data`（PostgreSQL 业务库与 `yp_run_step_snapshot`）、`redis-data`（Redis AOF）、`rustfs-data`（配套 RustFS 对象存储数据卷，保存全部产物、Skill 不可变包、派生缓存与沙箱休眠快照）、`phoenix-data`（Phoenix 本地数据）。业务容器 `api` 与 `worker` 全程以只读根文件系统（`read_only: true`）无状态运行，无本地持久化产物卷；两者的 `/tmp` 均挂载独立本地磁盘卷（`api-tmp:/tmp` 与 `worker-tmp:/tmp`，不再使用内存 `tmpfs`），以安全承载最大 100 MiB 单文件的预签名完成校验与临时解包，避免挤占容器内存（启动时 `docker/preflight.py` 会自动清理异常崩溃残留的 `/tmp/yp-*` 文件）。
+- **多实例生产部署：S3 预签名直传两种接入模式**：
+  客户端上传统一走 `POST /api/v2/artifacts/uploads/init` → 浏览器直传 `PUT` S3 预签名 URL → `POST /api/v2/artifacts/uploads/{artifact_id}/complete`，生产网关按网络拓扑二选一配置：
+  1. **独立 S3 域名模式（推荐）**：在 `.env` 显式设置 `ARTIFACT_S3_PUBLIC_ENDPOINT_URL=https://s3.example.com`（与内部高速访问地址 `DOCKER_ARTIFACT_S3_ENDPOINT_URL` 解耦）。浏览器直连该独立域名完成 `PUT` 上传，零流量经过应用网关；需确保对象存储桶放行前端来源的 CORS（`docker/preflight.py` 已按 `ALLOW_ORIGINS` 自动调用 `PutBucketCors` 配置 `PUT`/`GET`/`HEAD` 与 `ExposeHeaders: ["ETag"]`；外部云厂商对象存储若未授予 `PutBucketCors` 权限，请在云控制台手工配置等效 CORS 规则）。
+  2. **Nginx / Ingress `/<bucket>/` 同源反代模式**：当内网仅开放单一入口域名且无法为对象存储单独开放公网/内网端口时，保持 `ARTIFACT_S3_PUBLIC_ENDPOINT_URL` 留空（或设为网关同源地址如 `https://app.example.com`）。后端会基于当前请求 origin 签发 path-style 预签名 URL（如 `https://app.example.com/y-point/y-point/artifacts/<key>?X-Amz-...`），在 Nginx / Kubernetes Ingress 中按桶名前缀将 `/<bucket>/` 反向代理至后端 S3 服务（如 `http://rustfs:9000`）：
+     ```nginx
+     location /y-point/ {
+         proxy_pass http://rustfs:9000;
+         proxy_http_version 1.1;
+         proxy_request_buffering off;
+         proxy_buffering off;
+         client_max_body_size 110m;
+         # 保持与后端签发 SigV4 URL 时一致的 Host，避免 SignatureDoesNotMatch
+         proxy_set_header Host $http_host;
+     }
+     ```
+     注意：若后端以 `https://app.example.com` 签名，则 `proxy_set_header Host $http_host;` 必须与签名时的主机名和端口完全一致，且 `client_max_body_size` 需略大于 `ARTIFACT_UPLOAD_MAX_BYTES`（默认 100 MiB，建议至少 `110m`）。
+- **Kubernetes 多副本部署 `/tmp` 卷规范**：
+  在 Kubernetes Deployment 中为 `api` 与 `worker` Pod 挂载节点本地盘 `emptyDir` 到 `/tmp`（**严禁设置 `medium: Memory`**，防止大文件校验或并发上传撑爆 Pod 内存触发 OOMKilled），并显式限制容量上限：
+  ```yaml
+  volumes:
+    - name: app-tmp
+      emptyDir:
+        sizeLimit: 4Gi
+  volumeMounts:
+    - name: app-tmp
+      mountPath: /tmp
+  ```
 - **切换至外部企业 S3（Ceph RGW / 华为云 OBS / 阿里云 OSS 等）**：
-  1. 在 `.env` 中设置 `DOCKER_ARTIFACT_S3_ENDPOINT_URL`（以及宿主机访问用的 `ARTIFACT_S3_ENDPOINT_URL`）、`ARTIFACT_S3_BUCKET`、`ARTIFACT_S3_REGION`、`ARTIFACT_S3_ACCESS_KEY_ID`、`ARTIFACT_S3_SECRET_ACCESS_KEY`；
-  2. `docker/preflight.py` 会在容器启动前自动校验 S3 连通性并幂等确保目标桶存在；
+  1. 在 `.env` 中设置 `DOCKER_ARTIFACT_S3_ENDPOINT_URL`（以及宿主机访问用的 `ARTIFACT_S3_ENDPOINT_URL`、按需设置 `ARTIFACT_S3_PUBLIC_ENDPOINT_URL`）、`ARTIFACT_S3_BUCKET`、`ARTIFACT_S3_REGION`、`ARTIFACT_S3_ACCESS_KEY_ID`、`ARTIFACT_S3_SECRET_ACCESS_KEY`；
+  2. `docker/preflight.py` 会在容器启动前自动校验 S3 连通性、幂等确保目标桶存在并尝试下发 Bucket CORS 规则；
   3. 如不再需要内置 RustFS，可在部署时只启动外部依赖对应的业务服务或对接企业现有对象存储集群。
 - **高并发 SSE 水平扩容说明**：`api` 容器启用 `REDIS_ENABLED=true` 后，每进程仅复用 **1 条** 共享 Redis Pub/Sub 连接（`yp:stream:notify`）多路唤醒所有并发 SSE 客户端，并将数据库鉴权复核周期收敛至 30 秒（配合零 DB 内存 JWT 过期即断），可直接横向扩展多台 `api` 承载万级长连接。
 - **日常命令**：

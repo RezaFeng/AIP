@@ -44,8 +44,6 @@ x-server: &server
     - skill-cache:/var/cache/y-point-sandbox
     - workspace-volumes:/var/lib/y-point-workspaces
   read_only: true
-  tmpfs:
-    - /tmp:rw,nosuid,nodev,size=512m,mode=1777
   cap_drop: [ ALL ]
   security_opt: [ no-new-privileges:true ]
   pids_limit: 256
@@ -152,6 +150,8 @@ services:
   migrate:
     <<: *server
     command: [ alembic, upgrade, head ]
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=64m,mode=1777
     restart: "no"
     depends_on:
       db:
@@ -162,6 +162,10 @@ services:
   api:
     <<: *server
     command: [ uvicorn, app.main:app, --host, 0.0.0.0, --port, "8000", --workers, "1", --proxy-headers, --forwarded-allow-ips, "*", --no-access-log, --timeout-graceful-shutdown, "60" ]
+    volumes:
+      - skill-cache:/var/cache/y-point-sandbox
+      - workspace-volumes:/var/lib/y-point-workspaces
+      - api-tmp:/tmp
     ports:
       - "${YPOINT_BIND_IP:-127.0.0.1}:${YPOINT_HTTP_PORT:-18080}:8000"
     restart: unless-stopped
@@ -182,6 +186,10 @@ services:
   worker:
     <<: *server
     command: [ python, -m, app.worker ]
+    volumes:
+      - skill-cache:/var/cache/y-point-sandbox
+      - workspace-volumes:/var/lib/y-point-workspaces
+      - worker-tmp:/tmp
     restart: unless-stopped
     depends_on:
       migrate:
@@ -259,6 +267,8 @@ volumes:
   postgres-data:
   redis-data:
   rustfs-data:
+  api-tmp:
+  worker-tmp:
   skill-cache:
     name: ${SANDBOX_SKILL_CACHE_VOLUME:-y-point-skill-cache}
   workspace-volumes:

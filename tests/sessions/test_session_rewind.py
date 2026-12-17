@@ -19,6 +19,7 @@ from app.services.artifacts.store import stage_generated_artifact
 from app.services.harness.context import load_latest_thread_snapshot
 from app.services.harness.engine import execute_text_run
 from app.services.runs.lifecycle import claim_run
+from tests.support.artifacts import presigned_upload_file
 from tests.support.models import ScriptedChatModel, ai_text
 from tests.support.v2 import TestUserSpec, v2_test_env
 
@@ -72,13 +73,8 @@ async def test_rewind_middle_turn_restores_checkpoint_hides_artifacts_and_preser
         version = created.json()["version"]
 
         # 上传一份私有附件，用于 Turn 2 并在回退后于新轮次继续复用
-        upload = await client.post(
-            "/api/v2/artifacts",
-            headers=h1,
-            files=[("files", ("input.txt", b"hello-attachment", "text/plain"))],
-        )
-        assert upload.status_code == 201, upload.text
-        upload_id = upload.json()[0]["id"]
+        upload = await presigned_upload_file(client, h1, "input.txt", b"hello-attachment")
+        upload_id = upload["id"]
 
         run1_id = await _submit_and_run(client, env.sessions, h1, sid, "第一轮问题", "第一轮回答")
         run2_id = await _submit_and_run(

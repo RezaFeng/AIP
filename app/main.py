@@ -22,7 +22,6 @@ from app.core.tenant import system_cross_tenant_scope
 from app.db.session import AsyncSessionLocal, engine
 from app.schemas.runtime_limits import HealthLiveOut
 from app.services.agents.service import register_agent_governance_plugins
-from app.services.artifacts.codecs import MAX_FILES
 from app.services.artifacts.store import register_artifact_plugins
 from app.services.auth.rbac import ensure_builtin_roles
 from app.services.auth.tenants import ensure_default_tenant
@@ -120,12 +119,6 @@ register_startup_hook("bootstrap_tenant_foundation", _bootstrap_tenant_foundatio
 def _resolve_upload_limit(method: str, path: str) -> int | None:
     if method != "POST":
         return None
-    if (
-        path == "/api/v2/artifacts"
-        or (path.startswith("/api/v2/spaces/") and path.endswith("/files/upload"))
-        or (path.startswith("/api/v2/projects/") and path.endswith("/files/upload"))
-    ):
-        return MAX_FILES * get_config().ARTIFACT_UPLOAD_MAX_BYTES + 1024 * 1024
     if path == "/api/v2/skills":
         return MAX_IMPORT_FILES * MAX_PACKAGE_BYTES + 1024 * 1024
     if path.startswith("/api/v2/skills/") and path.endswith("/versions"):

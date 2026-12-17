@@ -15,7 +15,12 @@ import pytest
 
 from app.core.settings import CodeSandboxSettings
 from app.services.sandbox.bwrap import LocalBwrapBackend
-from app.services.sandbox.contract import extract_safe_tar_gz, validate_sandbox_relpath
+from app.services.sandbox.contract import (
+    MAX_WORKSPACE_BYTES,
+    MAX_WORKSPACE_FILES,
+    extract_safe_tar_gz,
+    validate_sandbox_relpath,
+)
 from app.services.sandbox.sessions import SandboxConfigurationError
 from tests.support.paths import REPO_ROOT
 
@@ -284,3 +289,83 @@ async def test_bwrap_aclose_preserves_persistent_workspace_and_validates_sandbox
     assert reconnected is not None
     assert await reconnected.read_file("keep.txt") == b"do-not-delete"
     await reconnected.destroy()
+
+
+def test_workspace_quota_constants_raised_to_1gib_and_5000_files() -> None:
+    """沙箱工作区配额常量提升至 1 GiB 与 5000 文件。"""
+    assert MAX_WORKSPACE_BYTES == 1024**3
+    assert MAX_WORKSPACE_FILES == 5000
+
+
+@pytest.mark.anyio
+async def test_bwrap_streaming_tar_file_roundtrip_and_safety(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """LocalBwrapInstance 流式文件导出/恢复支持多块大文件、忽略软链并强制校验路径与容量上限。"""
+    backend = LocalBwrapBackend(
+        CodeSandboxSettings(backend="bwrap", storage_dir=str(tmp_path / "sbx")),
+        allow_unsafe_fallback=True,
+    )
+    inst1 = await backend.create_session_sandbox(scope_key="u1:session:stream-1", ttl_seconds=60)
+    inst2 = await backend.create_session_sandbox(scope_key="u1:session:stream-2", ttl_seconds=60)
+    try:
+        big_payload = (b"0123456789abcdef" * 8192) + b"tail-marker"  # > 128 KiB (多块 64 KiB 流式读取)
+        await inst1.write_file("drafts/note.txt", b"hello-stream")
+        await inst1.write_file(".env", b"TOKEN=safe\n")
+        await inst1.write_file("bins/chunked.bin", big_payload)
+        secret = tmp_path / "outside.txt"
+        secret.write_bytes(b"SECRET")
+        (inst1.workspace_dir / "escape.link").symlink_to(secret)
+
+        export_file = tmp_path / "workspace-export.tar.gz"
+        written = await inst1.export_workspace_tar_to_file(export_file)
+        assert written > 0
+        assert written == export_file.stat().st_size
+
+        await inst2.import_workspace_tar_from_file(export_file)
+        assert await inst2.read_file("drafts/note.txt") == b"hello-stream"
+        assert await inst2.read_file(".env") == b"TOKEN=safe\n"
+        assert await inst2.read_file("bins/chunked.bin") == big_payload
+        assert not (inst2.workspace_dir / "escape.link").exists()
+
+        # 不存在或 0 字节文件应静默跳过
+        await inst2.import_workspace_tar_from_file(tmp_path / "missing.tar.gz")
+        empty_file = tmp_path / "empty.tar.gz"
+        empty_file.write_bytes(b"")
+        await inst2.import_workspace_tar_from_file(empty_file)
+
+        # 拒绝包含软链或非法路径的恶意 tar
+        sym_tar = tmp_path / "sym.tar.gz"
+        with tarfile.open(sym_tar, "w:gz") as tf:
+            info = tarfile.TarInfo(name="bad.link")
+            info.type = tarfile.SYMTYPE
+            info.linkname = "/etc/passwd"
+            tf.addfile(info)
+        with pytest.raises(ValueError):
+            await inst2.import_workspace_tar_from_file(sym_tar)
+
+        for bad_name in ("/etc/passwd", "../escape.txt", ".yp-internal"):
+            bad_tar = tmp_path / f"bad-{abs(hash(bad_name))}.tar.gz"
+            with tarfile.open(bad_tar, "w:gz") as tf:
+                info = tarfile.TarInfo(name=bad_name)
+                info.size = 1
+                tf.addfile(info, io.BytesIO(b"x"))
+            with pytest.raises(ValueError):
+                await inst2.import_workspace_tar_from_file(bad_tar)
+
+        # 超容量与超文件数限制应拒绝导出/导入且不残留临时文件
+        monkeypatch.setattr("app.services.sandbox.bwrap.MAX_WORKSPACE_BYTES", 32)
+        with pytest.raises(ValueError):
+            await inst1.export_workspace_tar_to_file(tmp_path / "too-big.tar.gz")
+        with pytest.raises(ValueError):
+            await inst2.import_workspace_tar_from_file(export_file)
+        assert not list(inst2.workspace_dir.rglob(".yp-tmp-*"))
+
+        monkeypatch.setattr("app.services.sandbox.bwrap.MAX_WORKSPACE_BYTES", 1024**3)
+        monkeypatch.setattr("app.services.sandbox.bwrap.MAX_WORKSPACE_FILES", 1)
+        with pytest.raises(ValueError):
+            await inst1.export_workspace_tar_to_file(tmp_path / "too-many.tar.gz")
+        with pytest.raises(ValueError):
+            await inst2.import_workspace_tar_from_file(export_file)
+    finally:
+        await inst1.destroy()
+        await inst2.destroy()
+        await backend.aclose()

@@ -456,6 +456,26 @@ def test_in_memory_s3_client_protocol_contract() -> None:
         client.head_object(Bucket="b1", Key="dir/a.bin")
     assert missing_head.value.response["Error"]["Code"] == "404"
 
+    with pytest.raises(ClientError) as missing_cors:
+        client.get_bucket_cors(Bucket="b1")
+    assert missing_cors.value.response["Error"]["Code"] == "NoSuchCORSConfiguration"
+    assert missing_cors.value.response["ResponseMetadata"]["HTTPStatusCode"] == 404
+
+    cors_rules = [{"AllowedOrigins": ["https://app.example.com"], "AllowedMethods": ["PUT", "GET", "HEAD"]}]
+    client.put_bucket_cors(Bucket="b1", CORSConfiguration={"CORSRules": cors_rules})
+    got_cors = client.get_bucket_cors(Bucket="b1")
+    assert got_cors["CORSRules"] == cors_rules
+
+    presigned = client.generate_presigned_url(
+        "put_object",
+        Params={"Bucket": "b1", "Key": "dir/upload.bin", "ContentType": "application/octet-stream"},
+        ExpiresIn=900,
+        HttpMethod="PUT",
+    )
+    assert presigned == "https://s3.test/b1/dir/upload.bin?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Expires=900"
+    assert len(client.presign_calls) == 1
+    assert client.presign_calls[0]["ClientMethod"] == "put_object"
+
 
 @pytest.mark.anyio
 async def test_s3_writes_do_not_force_sse_s3_header(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

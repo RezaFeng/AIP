@@ -92,11 +92,14 @@ class InMemoryS3Client:
     def __init__(self, *, initial_buckets: Iterable[str] = ("y-point",)) -> None:
         self._lock = threading.RLock()
         self._buckets: dict[str, dict[str, _StoredObject]] = {}
+        self._bucket_cors: dict[str, dict[str, Any]] = {}
         self.encryption: list[str] = []
         self.list_calls: list[dict[str, Any]] = []
         self.head_calls: list[tuple[str, str]] = []
         self.get_calls: list[tuple[str, str]] = []
         self.create_bucket_calls: list[str] = []
+        self.cors_calls: list[tuple[str, dict[str, Any]]] = []
+        self.presign_calls: list[dict[str, Any]] = []
         for bucket in initial_buckets:
             if bucket:
                 self._buckets[bucket] = {}
@@ -104,11 +107,14 @@ class InMemoryS3Client:
     def reset(self, *, initial_buckets: Iterable[str] = ("y-point",)) -> None:
         with self._lock:
             self._buckets.clear()
+            self._bucket_cors.clear()
             self.encryption.clear()
             self.list_calls.clear()
             self.head_calls.clear()
             self.get_calls.clear()
             self.create_bucket_calls.clear()
+            self.cors_calls.clear()
+            self.presign_calls.clear()
             for bucket in initial_buckets:
                 if bucket:
                     self._buckets[bucket] = {}
@@ -220,6 +226,61 @@ class InMemoryS3Client:
             self._buckets[Bucket] = {}
             self.create_bucket_calls.append(Bucket)
             return {"Location": f"/{Bucket}", "ResponseMetadata": {"HTTPStatusCode": 200}}
+
+    def put_bucket_cors(
+        self,
+        *,
+        Bucket: str,
+        CORSConfiguration: dict[str, Any],
+        **_kwargs: Any,
+    ) -> dict[str, Any]:
+        with self._lock:
+            self._require_bucket(Bucket, "PutBucketCors")
+            rules = [dict(rule) for rule in CORSConfiguration.get("CORSRules", [])]
+            stored = {"CORSRules": rules}
+            self._bucket_cors[Bucket] = stored
+            self.cors_calls.append((Bucket, stored))
+            return {"ResponseMetadata": {"HTTPStatusCode": 200}}
+
+    def get_bucket_cors(self, *, Bucket: str, **_kwargs: Any) -> dict[str, Any]:
+        with self._lock:
+            self._require_bucket(Bucket, "GetBucketCors")
+            stored = self._bucket_cors.get(Bucket)
+            if stored is None:
+                raise _client_error(
+                    "GetBucketCors",
+                    "NoSuchCORSConfiguration",
+                    "The CORS configuration does not exist",
+                    404,
+                )
+            return {
+                "CORSRules": [dict(rule) for rule in stored.get("CORSRules", [])],
+                "ResponseMetadata": {"HTTPStatusCode": 200},
+            }
+
+    def generate_presigned_url(
+        self,
+        ClientMethod: str,
+        Params: dict[str, Any] | None = None,
+        ExpiresIn: int = 3600,
+        HttpMethod: str | None = None,
+        **_kwargs: Any,
+    ) -> str:
+        params = dict(Params or {})
+        bucket = str(params.get("Bucket") or "")
+        key = str(params.get("Key") or "")
+        url = f"https://s3.test/{bucket}/{key}?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Expires={int(ExpiresIn)}"
+        with self._lock:
+            self.presign_calls.append(
+                {
+                    "ClientMethod": ClientMethod,
+                    "Params": params,
+                    "ExpiresIn": int(ExpiresIn),
+                    "HttpMethod": HttpMethod,
+                    "url": url,
+                }
+            )
+        return url
 
     def put_object(
         self,

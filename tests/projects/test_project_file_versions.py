@@ -29,6 +29,7 @@ from app.services.projects.tool_source import ProjectToolSource
 from app.services.runs.hooks import iter_run_context_providers
 from app.services.runs.lifecycle import claim_run, complete_run, create_run
 from app.services.tools.registry import ToolContext, ToolSourceContext
+from tests.support.artifacts import presigned_upload_file
 from tests.support.models import invoke_tool
 from tests.support.v2 import TestUserSpec, v2_test_env
 
@@ -88,39 +89,40 @@ async def test_project_file_version_chain_rollback_rearchive_and_byte_budget(tmp
         h1 = env.auth("p-owner")
         pid = (await env.client.post("/api/v2/projects", headers=h1, json={"name": "版本链项目"})).json()["id"]
 
-        # 上传同名文件 v1, v2, v3
+        # 上传同名文件 v1, v2, v3（预签名上传后绑定至项目）
+        v1_art = await presigned_upload_file(env.client, h1, "report.txt", b"version 1 body")
         v1_resp = await env.client.post(
-            f"/api/v2/projects/{pid}/files/upload",
+            f"/api/v2/projects/{pid}/files",
             headers=h1,
-            files=[("files", ("report.txt", b"version 1 body", "text/plain"))],
-            data={"note": "初稿"},
+            json={"artifact_ids": [v1_art["id"]], "note": "初稿"},
         )
-        assert v1_resp.status_code == 201, v1_resp.text
-        v1 = v1_resp.json()[0]
+        assert v1_resp.status_code == 200, v1_resp.text
+        v1 = next(item for item in v1_resp.json() if item["artifact_id"] == v1_art["id"])
         assert v1["project_id"] == pid
         assert v1["version_no"] == 1
         assert v1["version_count"] == 1
         assert v1["source_type"] == WorkspaceFileSource.USER_UPLOAD.value
         assert v1["producer_name"]
 
+        v2_art = await presigned_upload_file(env.client, h1, "report.txt", b"version 2 body updated")
         v2_resp = await env.client.post(
-            f"/api/v2/projects/{pid}/files/upload",
+            f"/api/v2/projects/{pid}/files",
             headers=h1,
-            files=[("files", ("report.txt", b"version 2 body updated", "text/plain"))],
-            data={"note": "二稿"},
+            json={"artifact_ids": [v2_art["id"]], "note": "二稿"},
         )
-        assert v2_resp.status_code == 201, v2_resp.text
-        v2 = v2_resp.json()[0]
+        assert v2_resp.status_code == 200, v2_resp.text
+        v2 = next(item for item in v2_resp.json() if item["artifact_id"] == v2_art["id"])
         assert v2["version_no"] == 2
         assert v2["version_count"] == 2
 
+        v3_art = await presigned_upload_file(env.client, h1, "report.txt", b"version 3 final")
         v3_resp = await env.client.post(
-            f"/api/v2/projects/{pid}/files/upload",
+            f"/api/v2/projects/{pid}/files",
             headers=h1,
-            files=[("files", ("report.txt", b"version 3 final", "text/plain"))],
+            json={"artifact_ids": [v3_art["id"]]},
         )
-        assert v3_resp.status_code == 201, v3_resp.text
-        v3 = v3_resp.json()[0]
+        assert v3_resp.status_code == 200, v3_resp.text
+        v3 = next(item for item in v3_resp.json() if item["artifact_id"] == v3_art["id"])
         assert v3["version_no"] == 3
         assert v3["version_count"] == 3
 
@@ -466,22 +468,30 @@ async def test_rebind_and_pin_older_active_version_promotes_to_latest(tmp_path: 
         h1 = env.auth("p-owner")
         pid = (await env.client.post("/api/v2/projects", headers=h1, json={"name": "旧版本晋升项目"})).json()["id"]
 
-        v1 = (
-            await env.client.post(
-                f"/api/v2/projects/{pid}/files/upload",
-                headers=h1,
-                files=[("files", ("spec.md", b"v1 content", "text/markdown"))],
-                data={"note": "初版"},
-            )
-        ).json()[0]
-        v2 = (
-            await env.client.post(
-                f"/api/v2/projects/{pid}/files/upload",
-                headers=h1,
-                files=[("files", ("spec.md", b"v2 content", "text/markdown"))],
-                data={"note": "二版"},
-            )
-        ).json()[0]
+        v1_art = await presigned_upload_file(env.client, h1, "spec.md", b"v1 content")
+        v1 = next(
+            item
+            for item in (
+                await env.client.post(
+                    f"/api/v2/projects/{pid}/files",
+                    headers=h1,
+                    json={"artifact_ids": [v1_art["id"]], "note": "初版"},
+                )
+            ).json()
+            if item["artifact_id"] == v1_art["id"]
+        )
+        v2_art = await presigned_upload_file(env.client, h1, "spec.md", b"v2 content")
+        v2 = next(
+            item
+            for item in (
+                await env.client.post(
+                    f"/api/v2/projects/{pid}/files",
+                    headers=h1,
+                    json={"artifact_ids": [v2_art["id"]], "note": "二版"},
+                )
+            ).json()
+            if item["artifact_id"] == v2_art["id"]
+        )
         assert v2["version_no"] == 2
 
         # 1) 通过绑定接口重新绑定旧活跃版本 v1 -> 晋升为最新并递增版本号至 v3，同时降级 v2

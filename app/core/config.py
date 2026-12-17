@@ -122,15 +122,21 @@ class BaseConfig(BaseSettings):
     RUNTIME_RECURSION_LIMIT: int = Field(default=9999, ge=1, description="每次运行或恢复的最大步数上限，非时间限制", examples=[9999])
 
     ARTIFACT_RETENTION_DAYS: int = 30
-    ARTIFACT_OWNER_MAX_BYTES: int = 1024 * 1024 * 1024
-    ARTIFACT_OWNER_MAX_FILES: int = 1000
+    ARTIFACT_OWNER_MAX_BYTES: int = 10 * 1024 * 1024 * 1024
+    ARTIFACT_OWNER_MAX_FILES: int = 5000
     ARTIFACT_S3_BUCKET: str = "y-point"
     ARTIFACT_S3_PREFIX: str = "y-point/artifacts/"
     ARTIFACT_S3_ENDPOINT_URL: str = "http://127.0.0.1:9000"
+    ARTIFACT_S3_PUBLIC_ENDPOINT_URL: str = Field(
+        default="",
+        description="浏览器直传 S3 预签名 URL 使用的外部可达端点地址，留空时回退请求来源或内部 S3 端点",
+        examples=["https://s3.example.com", ""],
+    )
     ARTIFACT_S3_REGION: str = "us-east-1"
     ARTIFACT_S3_ACCESS_KEY_ID: str = "rustfsadmin"
     ARTIFACT_S3_SECRET_ACCESS_KEY: str = "rustfsadmin"
-    ARTIFACT_UPLOAD_MAX_BYTES: int = Field(default=20 * 1024 * 1024, gt=0, description="单个对话上传文件字节上限", examples=[20971520])
+    ARTIFACT_UPLOAD_MAX_BYTES: int = Field(default=100 * 1024 * 1024, gt=0, description="单个对话上传文件字节上限", examples=[104857600])
+    ARTIFACT_IMAGE_UPLOAD_MAX_BYTES: int = Field(default=20 * 1024 * 1024, gt=0, description="单个对话上传图片文件字节上限", examples=[20971520])
     ARTIFACT_GENERATED_MAX_BYTES: int = Field(
         default=100 * 1024 * 1024,
         gt=0,
@@ -138,6 +144,7 @@ class BaseConfig(BaseSettings):
         examples=[104857600],
     )
     ATTACHMENT_CONTEXT_MAX_BYTES: int = Field(default=20 * 1024 * 1024, gt=0, description="本轮附件提取文本及元数据的 UTF-8 字节上限", examples=[20971520])
+    ARTIFACT_UPLOAD_PRESIGN_TTL_SECONDS: int = Field(default=900, gt=0, description="S3 预签名直传 URL 有效期秒数", examples=[900])
 
     WORKER_LOG_FILE: str = ".logs/worker.log"
     WORKER_LOG_MAX_BYTES: int = Field(default=50 * 1024 * 1024, gt=0, description="worker 日志文件容量上限，单位字节", examples=[52428800])
@@ -200,16 +207,16 @@ class BaseConfig(BaseSettings):
         examples=["/var/lib/y-point-workspaces"],
     )
     SANDBOX_WORKSPACE_MAX_BYTES: int = Field(
-        default=512 * 1024 * 1024,
+        default=1024 * 1024 * 1024,
         gt=0,
         description="单会话工作区在回退快照或单次写入模式下的总字节上限",
-        examples=[536870912],
+        examples=[1073741824],
     )
     SANDBOX_WORKSPACE_MAX_FILES: int = Field(
-        default=2000,
+        default=5000,
         gt=0,
         description="单会话工作区在回退快照或单次写入模式下的最大文件数上限",
-        examples=[2000],
+        examples=[5000],
     )
 
     CODE_SANDBOX_ENABLED: bool = Field(default=True, description="是否全局允许模型调用内置代码与命令行沙箱")
@@ -425,12 +432,15 @@ class BaseConfig(BaseSettings):
             s3_bucket=self.ARTIFACT_S3_BUCKET,
             s3_prefix=self.ARTIFACT_S3_PREFIX,
             s3_endpoint_url=self.ARTIFACT_S3_ENDPOINT_URL,
+            s3_public_endpoint_url=self.ARTIFACT_S3_PUBLIC_ENDPOINT_URL,
             s3_region=self.ARTIFACT_S3_REGION,
             s3_access_key_id=self.ARTIFACT_S3_ACCESS_KEY_ID,
             s3_secret_access_key=self.ARTIFACT_S3_SECRET_ACCESS_KEY,
             upload_max_bytes=self.ARTIFACT_UPLOAD_MAX_BYTES,
+            image_upload_max_bytes=self.ARTIFACT_IMAGE_UPLOAD_MAX_BYTES,
             generated_max_bytes=self.ARTIFACT_GENERATED_MAX_BYTES,
             attachment_context_max_bytes=self.ATTACHMENT_CONTEXT_MAX_BYTES,
+            upload_presign_ttl_seconds=self.ARTIFACT_UPLOAD_PRESIGN_TTL_SECONDS,
             mcp_result_max_per_run=self.MCP_RESULT_MAX_PER_RUN,
             is_dev=self.IS_DEV,
         )

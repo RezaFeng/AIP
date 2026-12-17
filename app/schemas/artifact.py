@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """私有文件上传、授权查询与通用文本切片接口契约（v2）。"""
 
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
@@ -9,6 +9,35 @@ from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisib
 from app.core.http import UtcDatetime
 
 ArtifactId = Annotated[str, StringConstraints(min_length=36, max_length=36)]
+
+
+class ArtifactUploadInitIn(BaseModel):
+    """发起 S3 预签名直传会话的请求体。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    filename: str = Field(min_length=1, max_length=255, description="待上传文件的原始文件名", examples=["季度报告.pdf"])
+    byte_size: int = Field(gt=0, description="待上传文件的声明字节数", examples=[1048576])
+    content_type: str | None = Field(
+        default=None,
+        max_length=128,
+        description="客户端声明的媒体类型（可选，服务端以扩展名与实际文件内容核验为准）",
+        examples=["application/pdf", None],
+    )
+
+
+class ArtifactUploadInitOut(BaseModel):
+    """S3 预签名直传初始化响应体，包含直传地址与必传请求头。"""
+
+    artifact_id: str = Field(description="预分配的文件 ID，直传完成后用于调用确认接口", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    upload_url: str = Field(
+        description="S3 SigV4 预签名直传 PUT 地址",
+        examples=["https://s3.example.com/y-point/y-point/artifacts/0123456789abcdef0123456789abcdef?X-Amz-Signature=demo"],
+    )
+    method: Literal["PUT"] = Field(default="PUT", description="直传使用的 HTTP 方法", examples=["PUT"])
+    headers: dict[str, str] = Field(description="直传 PUT 请求必须原样携带的请求头", examples=[{"Content-Type": "application/pdf"}])
+    expires_at: UtcDatetime = Field(description="预签名上传会话过期时间（UTC）", examples=["2026-10-23T07:15:00Z"])
+    max_bytes: int = Field(gt=0, description="当前文件类型允许的最大字节上限", examples=[104857600])
 
 
 class ArtifactOut(BaseModel):

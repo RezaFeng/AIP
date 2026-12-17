@@ -3,7 +3,7 @@
 
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, File, Query, Request, Response, UploadFile
+from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -12,34 +12,52 @@ from app.core.enums.artifact import ArtifactOrigin
 from app.core.security import get_current_user
 from app.db.session import get_db_session
 from app.models.auth import Admin
-from app.schemas.artifact import ArtifactOut, ArtifactPageOut, ArtifactSliceOut
+from app.schemas.artifact import ArtifactOut, ArtifactPageOut, ArtifactSliceOut, ArtifactUploadInitIn, ArtifactUploadInitOut
 from app.services.artifacts.store import (
+    complete_artifact_upload,
     delete_user_artifact,
+    init_artifact_upload,
     list_user_artifacts,
     open_owned_artifact_download,
     read_artifact_detail,
     read_artifact_slice,
-    upload_user_artifacts,
 )
 
 router = APIRouter(prefix="/artifacts", tags=["artifacts"])
 
 
-@router.post("", response_model=list[ArtifactOut], status_code=201, summary="批量上传私有文件")
-async def upload_artifacts_route(
+@router.post("/uploads/init", response_model=ArtifactUploadInitOut, status_code=201, summary="初始化 S3 预签名直传会话")
+async def init_artifact_upload_route(
+    body: ArtifactUploadInitIn,
     request: Request,
-    files: list[UploadFile] = File(description="本批上传文件，最多 5 个"),
     actor: Admin = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
-) -> list[ArtifactOut]:
-    items = await upload_user_artifacts(
+) -> ArtifactUploadInitOut:
+    raw = await init_artifact_upload(
         db,
-        files,
         actor.id,
-        content_length=request.headers.get("content-length"),
+        filename=body.filename,
+        byte_size=body.byte_size,
+        content_type=body.content_type,
+        public_origin=str(request.base_url).rstrip("/"),
         settings=get_config().to_artifact_settings(),
     )
-    return [ArtifactOut.model_validate(item) for item in items]
+    return ArtifactUploadInitOut.model_validate(raw)
+
+
+@router.post("/uploads/{artifact_id}/complete", response_model=ArtifactOut, status_code=200, summary="确认 S3 直传完成并校验入库")
+async def complete_artifact_upload_route(
+    artifact_id: str,
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> ArtifactOut:
+    raw = await complete_artifact_upload(
+        db,
+        artifact_id,
+        actor.id,
+        settings=get_config().to_artifact_settings(),
+    )
+    return ArtifactOut.model_validate(raw)
 
 
 @router.get("", response_model=ArtifactPageOut, summary="分页查询当前用户的私有文件")

@@ -4,9 +4,13 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import timedelta
+import hashlib
 from io import BytesIO
 from pathlib import Path
+import tempfile
 from typing import Any
+from urllib.parse import unquote, urlsplit
+from uuid import uuid4
 
 from docx import Document
 from openpyxl import Workbook
@@ -218,10 +222,82 @@ class StaticCodeSandbox:
         return SandboxSessionManager(backend=self, settings=settings)
 
 
-async def save_test_upload(upload_or_data, owner_id: int, *, filename: str | None = None, **kwargs):
-    """测试辅助上传：兼容 UploadFile 或裸字节，委托给 UploadPayload + save_upload_payload。"""
-    from app.services.artifacts.store import UploadPayload, save_upload_payload
+def parse_presigned_s3_url(upload_url: str) -> tuple[str, str]:
+    """从预签名 path-style URL 解析 (bucket, key)。"""
+    parsed = urlsplit(upload_url)
+    path = unquote(parsed.path).lstrip("/")
+    bucket, sep, key = path.partition("/")
+    if not sep or not bucket or not key:
+        raise ValueError(f"无法从预签名 URL 解析 bucket/key：{upload_url}")
+    return bucket, key
 
+
+def put_presigned_upload(
+    upload_url: str,
+    content: bytes,
+    *,
+    s3_client: Any | None = None,
+    content_type: str | None = None,
+) -> tuple[str, str]:
+    """模拟浏览器直传 S3：解析预签名 URL 并将字节写入当前内存 S3 客户端。"""
+    import app.services.artifacts.blob as _blob_module
+
+    bucket, key = parse_presigned_s3_url(upload_url)
+    client = s3_client if s3_client is not None else _blob_module._get_s3_client()
+    extra = {"ContentType": content_type} if content_type else {}
+    client.put_object(Bucket=bucket, Key=key, Body=bytes(content), **extra)
+    return bucket, key
+
+
+async def presigned_upload_file(
+    client: Any,
+    headers: dict[str, str],
+    filename: str,
+    content: bytes,
+    *,
+    content_type: str | None = None,
+    s3_client: Any | None = None,
+) -> dict[str, Any]:
+    """通过真实两阶段 HTTP 接口（init -> S3 PUT -> complete）上传单个私有文件并返回 Artifact JSON。"""
+    payload: dict[str, Any] = {"filename": filename, "byte_size": len(content)}
+    if content_type is not None:
+        payload["content_type"] = content_type
+    init_resp = await client.post("/api/v2/artifacts/uploads/init", headers=headers, json=payload)
+    assert init_resp.status_code == 201, init_resp.text
+    init_body = init_resp.json()
+    put_presigned_upload(
+        init_body["upload_url"],
+        content,
+        s3_client=s3_client,
+        content_type=init_body.get("headers", {}).get("Content-Type"),
+    )
+    complete_resp = await client.post(
+        f"/api/v2/artifacts/uploads/{init_body['artifact_id']}/complete",
+        headers=headers,
+    )
+    assert complete_resp.status_code == 200, complete_resp.text
+    return complete_resp.json()
+
+
+async def save_test_upload(upload_or_data, owner_id: int, *, filename: str | None = None, settings=None):
+    """纯单测辅助上传：离线校验文件、写入内存 S3 并构造 READY Artifact（不依赖已删除的 multipart 入口）。"""
+    from app.core.enums.artifact import ArtifactOrigin, ArtifactState
+    from app.core.settings import ArtifactStorageSettings
+    from app.models.artifact import Artifact
+    from app.models.base import shanghai_now
+    from app.services.artifacts.blob import write_bytes_blob
+    from app.services.artifacts.codecs import (
+        ArtifactTooLargeError,
+        ArtifactValidationError,
+        image_upload_max_bytes,
+        upload_limit_for_filename,
+        validate_file,
+        validate_upload_filename,
+    )
+
+    active = settings if settings is not None else ArtifactStorageSettings()
+    if active.retention_days < 1:
+        raise ArtifactValidationError("文件保留天数必须大于零")
     if isinstance(upload_or_data, (bytes, bytearray)):
         raw = bytes(upload_or_data)
         name = filename or "upload.txt"
@@ -230,11 +306,37 @@ async def save_test_upload(upload_or_data, owner_id: int, *, filename: str | Non
         await upload_or_data.close()
         name = filename if filename is not None else (upload_or_data.filename or "")
 
-    async def _chunks():
-        if raw:
-            yield raw
+    cleaned_name, _expected = validate_upload_filename(name)
+    if not raw:
+        raise ArtifactValidationError("文件不能为空")
+    limit = upload_limit_for_filename(cleaned_name, active)
+    if len(raw) > limit:
+        raise ArtifactTooLargeError(f"单个文件超过 {limit / (1024 * 1024):g} MiB")
 
-    return await save_upload_payload(UploadPayload(filename=name, chunks=_chunks(), content_length=len(raw)), owner_id, **kwargs)
+    with tempfile.NamedTemporaryFile(mode="wb", suffix=Path(cleaned_name).suffix, delete=False) as tmp:
+        tmp.write(raw)
+        tmp_path = Path(tmp.name)
+    try:
+        media_type = validate_file(tmp_path, cleaned_name, max_image_bytes=image_upload_max_bytes(active))
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+    storage_key = uuid4().hex
+    await write_bytes_blob(storage_key, raw, settings=active)
+    return Artifact(
+        id=str(uuid4()),
+        owner_id=owner_id,
+        filename=cleaned_name,
+        media_type=media_type,
+        byte_size=len(raw),
+        sha256=hashlib.sha256(raw).hexdigest(),
+        storage_key=storage_key,
+        source=ArtifactOrigin.UPLOAD,
+        state=ArtifactState.READY,
+        expires_at=shanghai_now(naive=True) + timedelta(days=active.retention_days),
+        is_deleted=0,
+        status=1,
+    )
 
 
 async def seed_ready_generated_artifact(
