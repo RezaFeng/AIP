@@ -55,7 +55,7 @@ from app.services.tools.execution import (
     tool_execution_slot,
     validate_tool_arguments,
 )
-from app.services.worker.lease import make_single_run_lease_watcher
+from app.services.worker.lease import make_single_run_cancel_watcher
 from tests.support.models import (
     ScriptedChatModel,
     ai_text,
@@ -158,9 +158,8 @@ async def test_read_tool_exceptions_and_model_retry_recover_cleanly(tmp_path: Pa
             ScriptedChatModel(handler=on_model),
             resolve_tools=resolve_tools,
             timeout_seconds=15,
-            lease_seconds=2,
-            poll_seconds=0.1,
-            lease_watcher=make_single_run_lease_watcher,
+            cancel_poll_seconds=0.1,
+            cancel_watcher=make_single_run_cancel_watcher,
         )
         assert result.state == RunState.COMPLETED
         assert observed[0][0] == "failed" and observed[0][1]["error"] == RunCallFailure.EXECUTION_ERROR

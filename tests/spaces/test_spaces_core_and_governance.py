@@ -15,7 +15,7 @@ from app.core.enums.run import RunState
 from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionTool
 from app.models.run import AgentRun
 from app.services.runs.lifecycle import claim_run
-from app.services.worker.lease import BatchLeaseManager, TrackedRun
+from app.services.worker.lease import BatchLeaseManager
 from tests.spaces._helpers import publish_to_tenant
 from tests.support.artifacts import presigned_upload_file
 from tests.support.v2 import TestUserSpec, v2_test_env
@@ -250,7 +250,7 @@ async def test_space_member_governance_owner_transfer_delegator_cascade_and_leas
         assert attached.status_code == 201, attached.text
         assert attached.json()["delegated_by_user_id"] == 2
 
-        # Carol 发起一个群助手运行并由 Worker 认领，再把 Carol 移出群，验证 BatchLeaseManager._cancel_revoked_runs 系统取消成功
+        # Carol 发起一个群助手运行并由 Worker 认领，再把 Carol 移出群，验证 BatchLeaseManager 触发撤权取消
         send = await client.post(
             f"/api/v2/spaces/{space_id}/messages",
             headers={**carol_h, "Idempotency-Key": str(uuid4())},
@@ -262,17 +262,34 @@ async def test_space_member_governance_owner_transfer_delegator_cascade_and_leas
             claimed = await claim_run(db, carol_run_id)
             assert claimed.lease_token is not None
             lease_token = claimed.lease_token
+            carol_tenant_id = claimed.tenant_id
+            carol_lease_epoch = int(claimed.lease_epoch or 0)
 
-        # 移出 Carol 后由 BatchLeaseManager 触发撤权取消（不能因 Carol 已非成员而抛 RunNotFoundError 崩溃）
-        assert (await client.post(f"/api/v2/spaces/{space_id}/members/3/remove", headers=alice_h)).status_code == 204
-        lease_mgr = BatchLeaseManager(env.sessions, lease_seconds=60, renew_seconds=10.0)
+        # 移出 Carol 后服务端同步触发系统取消，BatchLeaseManager 只读轮询应识别并中断本地任务
+        lease_mgr = BatchLeaseManager(env.sessions, cancel_poll_seconds=0.05)
         dummy_task = asyncio.create_task(asyncio.sleep(10))
+        lease_mgr.register(
+            run_id=carol_run_id,
+            lease_token=lease_token,
+            owner_id=3,
+            model_id=1,
+            agent_id=None,
+            task=dummy_task,
+            space_id=space_id,
+            tenant_id=carol_tenant_id,
+            lease_epoch=carol_lease_epoch,
+        )
         try:
-            await lease_mgr._cancel_revoked_runs(
-                [TrackedRun(run_id=carol_run_id, lease_token=lease_token, owner_id=3, model_id=1, agent_id=None, task=dummy_task, space_id=space_id)]
-            )
+            assert (await client.post(f"/api/v2/spaces/{space_id}/members/3/remove", headers=alice_h)).status_code == 204
+            alive, cancelled = await lease_mgr.tick()
+            assert carol_run_id in cancelled
+            assert carol_run_id not in alive
+            with pytest.raises(asyncio.CancelledError):
+                await dummy_task
+            assert dummy_task.cancelled() is True
         finally:
-            dummy_task.cancel()
+            if not dummy_task.done():
+                dummy_task.cancel()
         async with env.sessions() as db:
             row = (await db.execute(select(AgentRun).where(AgentRun.id == carol_run_id))).scalar_one()
             assert row.state in (RunState.CANCELLED, RunState.CANCEL_REQUESTED)

@@ -11,7 +11,7 @@ from pydantic_ai import ModelRetry
 from pydantic_ai.exceptions import CallDeferred
 from pydantic_ai_harness.planning import PlanItem, TaskStatus
 import pytest
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisibility
 from app.core.enums.common import UserRole
@@ -504,8 +504,15 @@ async def test_delegation_no_hard_cap_artifact_passthrough_model_tier_and_escala
             }
             for i in range(10)
         ]
-        with pytest.raises(ModelRetry, match="最多派发 4 个子任务"):
+        with pytest.raises(ModelRetry) as over_exc:
             await invoke_tool(del_tool, ctx, {"tasks": ten_tasks, "wait": "any"})
+        over_payload = json.loads(str(over_exc.value))
+        assert over_payload["error"] == "invalid_tool_arguments"
+        assert over_payload["retryable"] is True
+        assert any(issue["path"] == "/tasks" and issue["rule"] == "too_long" for issue in over_payload["issues"])
+        async with env.sessions() as db:
+            rejected_children = await db.scalar(select(func.count()).select_from(AgentRun).where(AgentRun.parent_run_id == main_id))
+            assert rejected_children == 0
 
         wave_tasks = ten_tasks[:4]
         with pytest.raises(CallDeferred) as del_exc:
