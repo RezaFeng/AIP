@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""数据库迁移与模型结构一致性测试：验证全量迁移链（001..010）升级、降级往返与零漂移。"""
+"""数据库迁移与模型结构一致性测试：验证全量迁移链（001..012）升级、降级往返与零漂移。"""
 
 import os
 from pathlib import Path
@@ -46,6 +46,8 @@ def test_single_initial_migration_roundtrip_and_zero_drift(tmp_path: Path) -> No
         "008_backfill_space_inherit_defaults.py",
         "009_memory_pgvector_hnsw.py",
         "010_add_agent_run_started_at.py",
+        "011_pydantic_ai_profiles_skill_auto_and_asset_publications.py",
+        "012_long_task_supervision_lease_epoch_and_sandbox_ledger.py",
     ], f"迁移文件列表不匹配: {version_files}"
 
     db_path = tmp_path / "schema-001-roundtrip.db"
@@ -190,10 +192,36 @@ def test_single_initial_migration_roundtrip_and_zero_drift(tmp_path: Path) -> No
 
         agent_cols = {col["name"] for col in inspector.get_columns("yp_agent_config")}
         assert not ({"max_model_calls", "max_tool_calls", "max_total_tokens", "published_revision", "prompt_version"} & agent_cols)
+        assert {"published_version", "published_snapshot"} <= agent_cols
+
+        model_cols = {col["name"] for col in inspector.get_columns("yp_model_catalog")}
+        assert {"published_version", "published_snapshot"} <= model_cols
+        mcp_cols = {col["name"] for col in inspector.get_columns("yp_mcp_connection")}
+        assert {"published_version", "published_snapshot"} <= mcp_cols
+        skill_cols = {col["name"] for col in inspector.get_columns("yp_skill")}
+        assert "published_version" in skill_cols
+        agent_skill_cols = {col["name"]: col for col in inspector.get_columns("yp_agent_skill")}
+        assert agent_skill_cols["skill_version"]["nullable"] is True
 
         run_cols = {col["name"] for col in inspector.get_columns("yp_agent_run")}
         assert not ({"max_model_calls", "max_tool_calls", "max_total_tokens", "prompt_version"} & run_cols)
-        assert {"model_call_count", "tool_call_count", "reported_total_tokens"} <= run_cols
+        assert {
+            "model_call_count",
+            "tool_call_count",
+            "reported_total_tokens",
+            "worker_id",
+            "lease_epoch",
+            "recovery_attempt",
+            "cancel_deadline_at",
+        } <= run_cols
+        run_idxs = {idx["name"] for idx in inspector.get_indexes("yp_agent_run")}
+        assert {"ix_yp_agent_run_worker_id", "ix_yp_agent_run_state_worker_id"} <= run_idxs
+
+        session_cols = {col["name"] for col in inspector.get_columns("yp_agent_session")}
+        assert {"cancel_epoch", "cancelled_at"} <= session_cols
+
+        sandbox_cols = {col["name"] for col in inspector.get_columns("yp_sandbox_lease")}
+        assert {"provisioning_token", "provisioning_started_at"} <= sandbox_cols
 
         automation_cols = {col["name"] for col in inspector.get_columns("yp_automation")}
         assert not ({"max_model_calls", "max_tool_calls", "max_total_tokens"} & automation_cols)
