@@ -4,7 +4,11 @@ import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
+import json
+import os
 from pathlib import Path
+import re
+import shutil
 import time
 from typing import Any
 from uuid import uuid4
@@ -28,6 +32,108 @@ from app.services.worker.monitor import (
     touch_worker,
 )
 from app.services.worker.queue import ClaimedRun, DatabaseRunQueue, RunQueue
+
+
+_SAFE_INSTANCE_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def sanitize_worker_instance_id(raw: str) -> str:
+    cleaned = _SAFE_INSTANCE_RE.sub("-", (raw or "").strip()).strip("-.")
+    return cleaned[:64] if cleaned else f"worker-{os.getpid()}"
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerRuntimePaths:
+    """单个 Worker 实例隔离的运行命名空间（健康文件、就绪标记与专属临时目录）。"""
+
+    instance_id: str
+    instance_dir: Path | None
+    tmp_dir: Path | None
+    health_file: Path | None
+    readiness_file: Path | None
+
+
+def resolve_worker_runtime_paths(
+    *,
+    worker_id: str,
+    runtime_dir: Path | str | None = None,
+    health_file: Path | str | None = None,
+    instance_id: str | None = None,
+) -> WorkerRuntimePaths:
+    """计算当前 Worker 独占的健康标识、就绪标记与临时目录路径，杜绝多副本共享目录互相覆盖。"""
+    resolved_instance = sanitize_worker_instance_id(instance_id or worker_id)
+    raw_runtime = str(runtime_dir).strip() if runtime_dir is not None else ""
+    raw_health = str(health_file).strip() if health_file is not None else ""
+
+    if raw_runtime:
+        inst_dir = Path(raw_runtime) / f"instance-{resolved_instance}"
+        tmp_dir = inst_dir / "tmp"
+        resolved_health = Path(raw_health) if raw_health else (inst_dir / "health.json")
+        resolved_ready = inst_dir / "ready"
+        return WorkerRuntimePaths(
+            instance_id=resolved_instance,
+            instance_dir=inst_dir,
+            tmp_dir=tmp_dir,
+            health_file=resolved_health,
+            readiness_file=resolved_ready,
+        )
+
+    if raw_health:
+        hf = Path(raw_health)
+        return WorkerRuntimePaths(
+            instance_id=resolved_instance,
+            instance_dir=None,
+            tmp_dir=None,
+            health_file=hf,
+            readiness_file=hf.parent / f".{resolved_instance}.ready",
+        )
+
+    return WorkerRuntimePaths(
+        instance_id=resolved_instance,
+        instance_dir=None,
+        tmp_dir=None,
+        health_file=None,
+        readiness_file=None,
+    )
+
+
+def read_worker_health_marker(path: Path) -> dict[str, Any] | None:
+    """解析 Worker 健康标记文件（兼容新版 JSON 与旧版纯 UUID 文本）。"""
+    try:
+        raw = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    if raw.startswith("{"):
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict) and isinstance(parsed.get("worker_id"), str) and parsed["worker_id"].strip():
+                return parsed
+        except ValueError:
+            return None
+        return None
+    return {"worker_id": raw, "state": "ready"}
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.{os.getpid()}.{uuid4().hex[:8]}.tmp"
+    tmp_path.write_text(content, encoding="utf-8")
+    os.replace(tmp_path, path)
+
+
+def _unlink_if_owned(path: Path | None, expected_worker_id: str) -> bool:
+    """仅当标记文件确属当前 worker_id 时才删除，防止多副本误删其他活跃实例标识。"""
+    if path is None or not path.exists():
+        return False
+    marker = read_worker_health_marker(path)
+    if marker is None or marker.get("worker_id") != expected_worker_id:
+        return False
+    with suppress(OSError):
+        path.unlink(missing_ok=True)
+        return True
+    return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,6 +264,7 @@ class WorkerRuntime:
         idle_seconds: float = 2.0,
         heartbeat_seconds: float | None = None,
         health_file: Path | None = None,
+        runtime_dir: Path | None = None,
         run_queue: RunQueue | None = None,
         job_specs: Sequence[JobSpec] = (),
         maintenance_tasks: Sequence[MaintenanceTask] = (),
@@ -173,7 +280,6 @@ class WorkerRuntime:
         self._resolve_tools = resolve_tools
         self._idle_seconds = idle_seconds
         self._heartbeat_seconds = resolved_heartbeat
-        self._health_file = health_file
         self._run_queue = run_queue or DatabaseRunQueue(
             sessions,
             max_parallel_subagents=settings.run.max_parallel_subagents,
@@ -181,11 +287,62 @@ class WorkerRuntime:
         self._job_specs = tuple(job_specs)
         self._maintenance_tasks = tuple(maintenance_tasks)
         self._on_shutdown = tuple(on_shutdown)
-        self.worker_id = worker_id or str(uuid4())
+        self.worker_id = worker_id or (settings.worker.instance_id.strip() or str(uuid4()))
+        resolved_runtime_dir = runtime_dir if runtime_dir is not None else (Path(settings.worker.runtime_dir) if settings.worker.runtime_dir.strip() else None)
+        self._paths = resolve_worker_runtime_paths(
+            worker_id=self.worker_id,
+            runtime_dir=resolved_runtime_dir,
+            health_file=health_file,
+            instance_id=settings.worker.instance_id.strip() or self.worker_id,
+        )
+        self._health_file = self._paths.health_file
         self._control_sessionmaker_factory = control_sessionmaker_factory or self._default_control_sessionmaker_factory
 
         self._drain_event = asyncio.Event()
         self._running_runs: dict[asyncio.Task[AgentRun | None], str] = {}
+
+    @property
+    def runtime_paths(self) -> WorkerRuntimePaths:
+        return self._paths
+
+    def _write_health_state(self, state: str) -> None:
+        if self._paths.health_file is None:
+            return
+        payload: dict[str, Any] = {
+            "worker_id": self.worker_id,
+            "instance_id": self._paths.instance_id,
+            "pid": os.getpid(),
+            "state": state,
+        }
+        if self._paths.readiness_file is not None:
+            payload["readiness_file"] = str(self._paths.readiness_file)
+        if self._paths.tmp_dir is not None:
+            payload["tmp_dir"] = str(self._paths.tmp_dir)
+        _atomic_write_text(self._paths.health_file, json.dumps(payload, ensure_ascii=False))
+
+    def _mark_ready(self) -> None:
+        if self._paths.tmp_dir is not None:
+            self._paths.tmp_dir.mkdir(parents=True, exist_ok=True)
+        self._write_health_state("ready")
+        if self._paths.readiness_file is not None:
+            _atomic_write_text(self._paths.readiness_file, self.worker_id)
+
+    def _revoke_readiness_for_drain(self) -> None:
+        """停止认领进入排空时立即撤销就绪标记，保留存活健康文件直到排空完成。"""
+        _unlink_if_owned(self._paths.readiness_file, self.worker_id)
+        if self._paths.health_file is not None:
+            with suppress(OSError):
+                self._write_health_state("draining")
+
+    def _cleanup_own_runtime_namespace(self) -> None:
+        """排空结束后仅清理属于本 worker_id 的健康标记、就绪标记与专属临时目录。"""
+        _unlink_if_owned(self._paths.readiness_file, self.worker_id)
+        _unlink_if_owned(self._paths.health_file, self.worker_id)
+        if self._paths.tmp_dir is not None and self._paths.tmp_dir.is_dir():
+            shutil.rmtree(self._paths.tmp_dir, ignore_errors=True)
+        if self._paths.instance_dir is not None and self._paths.instance_dir.is_dir():
+            with suppress(OSError):
+                self._paths.instance_dir.rmdir()
 
     def _default_control_sessionmaker_factory(
         self,
@@ -203,8 +360,9 @@ class WorkerRuntime:
         return len(self._running_runs), self._drain_event.is_set()
 
     def request_drain(self) -> None:
-        """触发两阶段优雅停机（Phase 1：停止接新、保持存活心跳等待存量完成）。"""
+        """触发两阶段优雅停机（Phase 1：立即撤销就绪、停止接新、保持存活心跳等待存量完成）。"""
         self._drain_event.set()
+        self._revoke_readiness_for_drain()
 
     @property
     def active_run_count(self) -> int:
@@ -339,8 +497,7 @@ class WorkerRuntime:
                 self.worker_id,
                 max_concurrency=self._settings.worker.run_concurrency,
             )
-        if self._health_file is not None:
-            self._health_file.write_text(self.worker_id, encoding="utf-8")
+        self._mark_ready()
 
         heartbeat_thread = WorkerHeartbeatThread(
             worker_id=self.worker_id,
@@ -390,8 +547,9 @@ class WorkerRuntime:
                 try:
                     await self._dispatch_runs_loop(run_channel, lease_manager)
                 finally:
-                    # 停机顺序：先停认领 -> 停运维调度 -> 限时排空并交还在跑任务 -> 停止租约监听并封闭回调
+                    # 停机顺序：先停认领并撤销就绪 -> 停运维调度 -> 限时排空并交还在跑任务 -> 停止租约监听并封闭回调
                     self._drain_event.set()
+                    self._revoke_readiness_for_drain()
                     if scheduler is not None:
                         await scheduler.stop()
                     await self._drain_active_workloads(job_pools)
@@ -400,8 +558,6 @@ class WorkerRuntime:
             for hook in self._on_shutdown:
                 with suppress(Exception):
                     await hook()
-            if self._health_file is not None:
-                self._health_file.unlink(missing_ok=True)
             if heartbeat_thread is not None:
                 await asyncio.to_thread(heartbeat_thread.stop, timeout=5.0)
             try:
@@ -409,6 +565,7 @@ class WorkerRuntime:
                     await stop_worker(db, self.worker_id)
             except Exception as exc:
                 logger.error("执行器退出状态写入失败：{}", type(exc).__name__)
+            self._cleanup_own_runtime_namespace()
 
 
 async def run_worker_once(

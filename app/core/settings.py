@@ -138,6 +138,8 @@ class WorkerSettings:
     maintenance_lease_seconds: int = 45
     snapshot_retention_days: int = 7
     snapshot_archive_to_s3: bool = False
+    runtime_dir: str = ""
+    instance_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)

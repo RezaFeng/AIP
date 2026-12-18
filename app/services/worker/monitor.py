@@ -32,17 +32,28 @@ async def register_worker(
 ) -> None:
     now = await db_shanghai_now(db)
     resolved_host = (hostname or socket.gethostname() or "")[:128] or None
-    db.add(
-        RunWorkerHeartbeat(
-            id=worker_id,
-            started_at=now,
-            last_seen_at=now,
-            hostname=resolved_host,
-            max_concurrency=max(1, int(max_concurrency)),
-            active_runs=0,
-            draining=False,
+    concurrency = max(1, int(max_concurrency))
+    existing = await db.get(RunWorkerHeartbeat, worker_id)
+    if existing is not None:
+        existing.started_at = now
+        existing.last_seen_at = now
+        existing.stopped_at = None
+        existing.hostname = resolved_host
+        existing.max_concurrency = concurrency
+        existing.active_runs = 0
+        existing.draining = False
+    else:
+        db.add(
+            RunWorkerHeartbeat(
+                id=worker_id,
+                started_at=now,
+                last_seen_at=now,
+                hostname=resolved_host,
+                max_concurrency=concurrency,
+                active_runs=0,
+                draining=False,
+            )
         )
-    )
     await db.flush()
 
 

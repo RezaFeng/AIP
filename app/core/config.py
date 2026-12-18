@@ -149,7 +149,21 @@ class BaseConfig(BaseSettings):
     WORKER_LOG_FILE: str = ".logs/worker.log"
     WORKER_LOG_MAX_BYTES: int = Field(default=50 * 1024 * 1024, gt=0, description="worker 日志文件容量上限，单位字节", examples=[52428800])
     WORKER_LOG_STDOUT: bool = Field(default=False, description="容器部署直接输出标准流，由容器日志驱动控制容量", examples=[True])
-    WORKER_HEALTH_FILE: str = Field(default="", description="当前 worker 心跳标识文件，留空不写入，容器探针逐进程核对", examples=["/tmp/y-point-worker-id"])
+    WORKER_HEALTH_FILE: str = Field(
+        default="",
+        description="当前 worker 健康标识文件显式覆盖路径（留空时若配置 WORKER_RUNTIME_DIR 则按实例自动隔离生成）",
+        examples=["/tmp/yp-worker-runtime/instance-worker-1/health.json"],
+    )
+    WORKER_RUNTIME_DIR: str = Field(
+        default="",
+        description="Worker 实例级隔离运行目录根路径（每个副本独立创建 instance-<id>/health.json、ready 与 tmp 命名空间）",
+        examples=["/tmp/yp-worker-runtime"],
+    )
+    WORKER_INSTANCE_ID: str = Field(
+        default="",
+        description="Worker 实例稳定身份标识（留空时依次取 HOSTNAME 或随机 UUID，用于隔离健康文件与清理命名空间）",
+        examples=["worker-replica-1"],
+    )
     WORKER_RUN_CONCURRENCY: int = Field(default=10, ge=1, description="单个 Worker 同时执行的对话运行上限", examples=[4, 1])
     WORKER_DRAIN_SECONDS: int = Field(default=75, ge=1, le=600, description="Worker 收到停机信号后等待存量任务自然排空的秒数", examples=[75])
     WORKER_HEARTBEAT_SECONDS: float = Field(
@@ -594,6 +608,8 @@ class BaseConfig(BaseSettings):
             maintenance_lease_seconds=self.WORKER_MAINTENANCE_LEASE_SECONDS,
             snapshot_retention_days=self.WORKER_SNAPSHOT_RETENTION_DAYS,
             snapshot_archive_to_s3=self.WORKER_SNAPSHOT_ARCHIVE_TO_S3,
+            runtime_dir=self.WORKER_RUNTIME_DIR,
+            instance_id=self.WORKER_INSTANCE_ID,
         )
 
     def to_automation_settings(self) -> AutomationSettings:

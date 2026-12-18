@@ -4,7 +4,8 @@
 # @File    : session.py
 
 from collections.abc import AsyncGenerator
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Literal
 
 from loguru import logger
 from sqlalchemy import event, inspect, or_, text
@@ -302,6 +303,93 @@ def check_mapped_schema(connection) -> None:
         if missing_columns:
             name = sorted(missing_columns)[0]
             raise RuntimeError(f"数据库缺少列 {table.name}.{name}；请先执行 uv run alembic upgrade head")
+
+
+@dataclass(frozen=True, slots=True)
+class PgRoleProbeResult:
+    """PostgreSQL 三角色最小权限探针结果（migrate / api / worker）。"""
+
+    role_name: str
+    service_role: Literal["migrate", "api", "worker"]
+    is_superuser: bool
+    bypass_rls: bool
+    can_create_ddl: bool
+    has_dml: bool
+    violations: tuple[str, ...] = ()
+
+    @property
+    def ok(self) -> bool:
+        return not self.violations
+
+
+async def probe_pg_service_role(
+    conn: Any,
+    *,
+    service_role: Literal["migrate", "api", "worker"],
+    probe_table: str = "yp_agent_run",
+) -> PgRoleProbeResult:
+    """核验当前 PostgreSQL 数据库连接角色是否符合迁移/API/Worker 最小权限边界（复用 0C 角色探针口径）。"""
+    row = (
+        await conn.execute(
+            text(
+                """
+                SELECT
+                    current_user AS role_name,
+                    r.rolsuper AS is_superuser,
+                    r.rolbypassrls AS bypass_rls,
+                    has_schema_privilege(current_user, 'public', 'CREATE') AS can_create_ddl
+                FROM pg_roles r
+                WHERE r.rolname = current_user
+                """
+            )
+        )
+    ).mappings().first()
+    if row is None:
+        raise RuntimeError("无法从 pg_roles 解析当前数据库角色")
+
+    role_name = str(row["role_name"])
+    is_superuser = bool(row["is_superuser"])
+    bypass_rls = bool(row["bypass_rls"])
+    can_create_ddl = bool(row["can_create_ddl"])
+
+    table_exists = bool(
+        (await conn.execute(text("SELECT to_regclass(:tbl) IS NOT NULL"), {"tbl": f"public.{probe_table}"})).scalar()
+    )
+    if table_exists:
+        has_dml = bool(
+            (
+                await conn.execute(
+                    text("SELECT has_table_privilege(current_user, :tbl, 'SELECT, INSERT, UPDATE')"),
+                    {"tbl": f"public.{probe_table}"},
+                )
+            ).scalar()
+        )
+    else:
+        has_dml = True
+
+    violations: list[str] = []
+    if service_role == "migrate":
+        if not can_create_ddl:
+            violations.append(f"迁移角色 {role_name} 缺少 public schema 的 CREATE/DDL 权限")
+    else:
+        if is_superuser:
+            violations.append(f"运行态 {service_role} 禁止使用 SUPERUSER 角色 {role_name}")
+        if bypass_rls:
+            violations.append(f"运行态 {service_role} 禁止使用 BYPASSRLS 角色 {role_name}")
+        if can_create_ddl:
+            violations.append(f"运行态 {service_role} 角色 {role_name} 不应持有 public schema 的 DDL CREATE 权限")
+        if table_exists and not has_dml:
+            violations.append(f"运行态 {service_role} 角色 {role_name} 缺少核心业务表 {probe_table} 的 DML 权限")
+
+    return PgRoleProbeResult(
+        role_name=role_name,
+        service_role=service_role,
+        is_superuser=is_superuser,
+        bypass_rls=bypass_rls,
+        can_create_ddl=can_create_ddl,
+        has_dml=has_dml,
+        violations=tuple(violations),
+    )
 
 
 async def close_db():

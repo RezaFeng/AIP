@@ -313,6 +313,8 @@ async def _serve(
         owns_backend=False,
     )
     health_file = Path(config.WORKER_HEALTH_FILE) if config.WORKER_HEALTH_FILE and not once else None
+    runtime_dir = Path(config.WORKER_RUNTIME_DIR) if config.WORKER_RUNTIME_DIR and not once else None
+    worker_instance_id = config.WORKER_INSTANCE_ID.strip() or None
     resolve_tools = make_worker_tool_resolver(
         AsyncSessionLocal,
         sandbox_manager=sandbox_manager,
@@ -405,6 +407,8 @@ async def _serve(
             idle_seconds=idle_seconds,
             heartbeat_seconds=effective_heartbeat_seconds,
             health_file=health_file,
+            runtime_dir=runtime_dir,
+            worker_id=worker_instance_id,
             job_specs=job_specs,
             maintenance_tasks=maintenance_tasks,
             on_shutdown=shutdown_hooks,
