@@ -255,8 +255,63 @@ class StagnationAlertResolveIn(BaseModel):
     )
 
 
+class ToolReconciliationItemIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action_id: str = Field(min_length=1, max_length=64, description="待核对工具操作记录稳定 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    outcome: Literal["confirm_succeeded", "confirm_not_executed", "close_unresolved"] = Field(
+        description="人工核对结论：确认成功、确认未执行或结束为未解决",
+        examples=["confirm_succeeded"],
+    )
+    evidence: dict[str, Any] = Field(
+        default_factory=dict,
+        description="核对凭据或人工调查说明（确认成功时不能为空）",
+        examples=[{"remote_receipt_id": "TX-20261219-001"}],
+    )
+    result_summary: str | None = Field(
+        default=None,
+        max_length=4000,
+        description="可选的核对结果摘要，恢复后反馈给模型",
+        examples=["已通过远端账单确认扣款成功，单号 TX-20261219-001"],
+    )
+    retry_requested: bool = Field(
+        default=False,
+        description="仅在 confirm_not_executed 下允许请求以新动作身份重试",
+        examples=[False],
+    )
+    acknowledge_risk: bool = Field(
+        default=False,
+        description="请求人工重做时必须显式确认重复副作用风险",
+        examples=[False],
+    )
+
+
+class ToolReconciliationResolveIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["tool_reconciliation"] = Field(
+        default="tool_reconciliation",
+        description="不确定工具副作用人工核对中断类型标识",
+        examples=["tool_reconciliation"],
+    )
+    decision: Literal["resolve", "stop"] = Field(
+        description="核对处置决定（提交结构化核对结论或停止任务；禁止用普通批准隐式确认已执行）",
+        examples=["resolve"],
+    )
+    reconciliations: list[ToolReconciliationItemIn] | None = Field(
+        default=None,
+        description="逐项工具操作核对结论列表",
+        examples=[None],
+    )
+    answer: dict[str, Any] | None = Field(
+        default=None,
+        description="兼容结构化核对载体（可包含 reconciliations 列表）",
+        examples=[None],
+    )
+
+
 RunInterruptResolveIn = Annotated[
-    ToolApprovalResolveIn | UserQuestionResolveIn | StagnationAlertResolveIn,
+    ToolApprovalResolveIn | ToolReconciliationResolveIn | UserQuestionResolveIn | StagnationAlertResolveIn,
     Field(discriminator="kind"),
 ]
 

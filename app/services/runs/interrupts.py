@@ -33,6 +33,7 @@ from app.services.runs.lifecycle import (
     queue_worker_wakeup,
     transition_run_state,
 )
+from app.services.runs.tool_actions import reconcile_unknown_action
 
 _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
@@ -887,11 +888,202 @@ def get_interrupt_handler(kind: str | InterruptKind) -> InterruptHandler:
     return handler
 
 
+class ToolReconciliationInterruptHandler:
+    """不确定工具副作用（UNKNOWN）人工核对退出路径处理器：禁止普通 approve 隐式确认已执行。"""
+
+    kind = InterruptKind.TOOL_RECONCILIATION
+
+    async def prepare_payload(self, db: AsyncSession, run_id: str, checkpoint_id: str, raw_payload: dict) -> dict:
+        del db, run_id, checkpoint_id
+        raw_actions = raw_payload.get("actions")
+        if not isinstance(raw_actions, list) or not raw_actions or len(raw_actions) > 20:
+            raise ValueError("人工核对中断缺少有效的待核对工具操作列表")
+        normalized_actions: list[dict[str, Any]] = []
+        for item in raw_actions:
+            if not isinstance(item, Mapping):
+                raise ValueError("待核对工具操作项格式无效")
+            action_id = str(item.get("action_id") or "").strip()
+            call_id = str(item.get("call_id") or "").strip()
+            tool_name = str(item.get("tool_name") or item.get("name") or "").strip()
+            if not action_id or not call_id or not tool_name:
+                raise ValueError("待核对工具操作项缺少 action_id / call_id / tool_name")
+            normalized_actions.append(
+                {
+                    "action_id": action_id,
+                    "call_id": call_id,
+                    "tool_name": tool_name,
+                    "step_seq": int(item.get("step_seq") or 0),
+                    "tool_version": item.get("tool_version"),
+                    "args_digest": item.get("args_digest"),
+                    "recovery": item.get("recovery"),
+                    "dispatch_epoch": item.get("dispatch_epoch"),
+                    "dispatched_at": item.get("dispatched_at"),
+                    "external_receipt": dict(item["external_receipt"]) if isinstance(item.get("external_receipt"), Mapping) else None,
+                }
+            )
+        return {
+            "committed_step_id": str(raw_payload.get("committed_step_id") or "").strip(),
+            "actions": normalized_actions,
+            "reconciliation_options": ["confirm_succeeded", "confirm_not_executed", "close_unresolved"],
+        }
+
+    def event_details(self, interrupt_id: str, payload: dict, expires_at: str | None) -> dict:
+        return {
+            "version": 1,
+            "kind": self.kind.value,
+            "interrupt_id": interrupt_id,
+            "expires_at": expires_at,
+            "committed_step_id": payload.get("committed_step_id"),
+            "actions": payload.get("actions") or [],
+            "reconciliation_options": payload.get("reconciliation_options") or ["confirm_succeeded", "confirm_not_executed", "close_unresolved"],
+        }
+
+    async def enrich_output(
+        self,
+        db: AsyncSession,
+        run: AgentRun,
+        data: dict,
+        owner_id: int,
+        *,
+        run_settings: RunRuntimeSettings,
+    ) -> dict:
+        del db, run, owner_id, run_settings
+        data["allowed_scopes"] = [SessionApprovalScope.ONCE]
+        payload = data.get("payload")
+        if isinstance(payload, dict) and not payload.get("display_summary"):
+            count = len(payload.get("actions") or ())
+            data["payload"] = {**payload, "display_summary": f"存在 {count} 项外部写操作结果未确认，请提交核对结论"}
+        return data
+
+    async def validate_and_resolve(
+        self,
+        db: AsyncSession,
+        run: AgentRun,
+        interrupt: RunInterrupt,
+        decision: str,
+        *,
+        decisions: list[dict] | None,
+        answer: dict | None,
+        scope: SessionApprovalScope,
+        run_settings: RunRuntimeSettings,
+    ) -> tuple[InterruptState, dict, dict, bool]:
+        del db, run, run_settings
+        if scope != SessionApprovalScope.ONCE or decisions is not None:
+            raise ValueError("不确定操作核对仅支持单次结构化核对（resolve）或停止任务（stop）")
+        if decision == InterruptDecision.STOP:
+            return InterruptState.CANCELLED, {"decision": decision, "scope": str(scope)}, {}, True
+        if decision != InterruptDecision.RESOLVE:
+            raise ValueError("不确定操作核对必须提交明确核对结论（decision=resolve），禁止使用普通批准隐式确认已执行")
+        raw_items = answer.get("reconciliations") if isinstance(answer, Mapping) else None
+        payload_actions = list((interrupt.payload or {}).get("actions") or ())
+        expected_ids = [str(a.get("action_id") or "") for a in payload_actions if isinstance(a, Mapping) and a.get("action_id")]
+        if not isinstance(raw_items, list) or len(raw_items) != len(expected_ids):
+            raise ValueError("必须为每项待核对工具操作提交完整核对结论")
+        by_action_id: dict[str, dict[str, Any]] = {}
+        valid_outcomes = {"confirm_succeeded", "confirm_not_executed", "close_unresolved"}
+        for item in raw_items:
+            if not isinstance(item, Mapping):
+                raise ValueError("核对结论项格式无效")
+            act_id = str(item.get("action_id") or "").strip()
+            outcome = str(item.get("outcome") or "").strip()
+            if act_id not in expected_ids or act_id in by_action_id:
+                raise ValueError("核对结论必须与待核对操作 ID 一一对应")
+            if outcome not in valid_outcomes:
+                raise ValueError(f"不支持的核对结论：{outcome}")
+            raw_evidence = item.get("evidence")
+            if isinstance(raw_evidence, Mapping):
+                evidence: dict[str, Any] = dict(raw_evidence)
+            elif isinstance(raw_evidence, str) and raw_evidence.strip():
+                evidence = {"note": raw_evidence.strip()}
+            else:
+                evidence = {}
+            if outcome == "confirm_succeeded" and not evidence:
+                raise ValueError("确认操作已成功必须提交非空核对证据（evidence）")
+            retry_requested = bool(item.get("retry_requested", False))
+            acknowledge_risk = bool(item.get("acknowledge_risk", False))
+            if retry_requested and outcome != "confirm_not_executed":
+                raise ValueError("仅在确认操作未发生（confirm_not_executed）时才可申请人工重做")
+            if retry_requested and not acknowledge_risk:
+                raise ValueError("人工决定重做必须显式确认重复副作用风险（acknowledge_risk=true）")
+            summary = str(item.get("result_summary") or "").strip()[:4000] or None
+            by_action_id[act_id] = {
+                "action_id": act_id,
+                "outcome": outcome,
+                "evidence": evidence,
+                "result_summary": summary,
+                "retry_requested": retry_requested,
+                "acknowledge_risk": acknowledge_risk,
+            }
+        ordered_items = [by_action_id[aid] for aid in expected_ids]
+        resolution = {
+            "decision": decision,
+            "scope": str(scope),
+            "reconciliations": ordered_items,
+        }
+        grant = {
+            "reconciliations": ordered_items,
+            "interrupt_id": interrupt.id,
+            "checkpoint_id": interrupt.checkpoint_id,
+        }
+        return InterruptState.RESOLVED, resolution, grant, False
+
+    async def apply_resolution(self, db: AsyncSession, run: AgentRun, grant: dict) -> None:
+        reconciled_by = int(grant.get("reconciled_by") or run.owner_id)
+        interrupt_id = str(grant.get("interrupt_id") or "")
+        checkpoint_id = str(grant.get("checkpoint_id") or "")
+        for item in grant.get("reconciliations") or ():
+            await reconcile_unknown_action(
+                db,
+                str(item["action_id"]),
+                tenant_id=int(run.tenant_id),
+                outcome=str(item["outcome"]),
+                reconciled_by=reconciled_by,
+                evidence=item.get("evidence"),
+                result_content=item.get("result_summary"),
+                retry_requested=bool(item.get("retry_requested", False)),
+                acknowledge_risk=bool(item.get("acknowledge_risk", False)),
+                new_step_id=checkpoint_id or None,
+                interrupt_id=interrupt_id or None,
+            )
+
+    async def verify_checkpoint(
+        self,
+        db: AsyncSession,
+        run: AgentRun,
+        interrupt: RunInterrupt,
+        checkpoint_id: str,
+        kind: InterruptKind,
+        raw_payload: dict,
+        *,
+        interrupt_allowed_names: AbstractSet[str],
+    ) -> bool:
+        del db, raw_payload, interrupt_allowed_names
+        return (
+            kind == InterruptKind.TOOL_RECONCILIATION
+            and checkpoint_id == run.checkpoint_id
+            and interrupt.state == InterruptState.RESOLVED
+            and isinstance(interrupt.resolution, dict)
+            and isinstance(interrupt.resolution.get("reconciliations"), list)
+        )
+
+    async def before_resume(
+        self,
+        db: AsyncSession,
+        run: AgentRun,
+        interrupt: RunInterrupt,
+        *,
+        lease_token: str,
+    ) -> None:
+        del db, run, interrupt, lease_token
+        return None
+
+
 register_interrupt_handler(UserQuestionInterruptHandler())
 register_interrupt_handler(DelegationInterruptHandler())
 register_interrupt_handler(TimerInterruptHandler())
 register_interrupt_handler(ExternalEventInterruptHandler())
 register_interrupt_handler(StagnationAlertInterruptHandler())
+register_interrupt_handler(ToolReconciliationInterruptHandler())
 
 
 async def persist_interrupt(
@@ -1097,7 +1289,8 @@ async def resolve_interrupt(
             return latest
         raise RunConflictError("中断请求已被处理")
     if grant:
-        await handler.apply_resolution(db, run, grant)
+        apply_grant = {**grant, "reconciled_by": owner_id} if interrupt.kind == InterruptKind.TOOL_RECONCILIATION else grant
+        await handler.apply_resolution(db, run, apply_grant)
     if cancel_run:
         await transition_run_state(db, run, RunState.CANCELLED, now=now, failure_code="interrupt_cancelled")
     elif next_state == InterruptState.RESOLVED:

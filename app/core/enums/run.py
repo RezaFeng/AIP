@@ -204,6 +204,7 @@ class RunEventType(StrEnum):
 
 class InterruptKind(StrEnum):
     TOOL_APPROVAL = "tool_approval"
+    TOOL_RECONCILIATION = "tool_reconciliation"
     USER_QUESTION = "user_question"
     DELEGATION = "delegation"
     TIMER = "timer"

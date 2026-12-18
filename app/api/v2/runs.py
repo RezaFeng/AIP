@@ -27,6 +27,7 @@ from app.schemas.run import (
     RunSteerOut,
     RunStepListOut,
     ToolApprovalResolveIn,
+    ToolReconciliationResolveIn,
 )
 from app.services.artifacts.store import list_run_generated_artifacts
 from app.services.runs.interrupts import (
@@ -395,6 +396,22 @@ async def resolve_run_interrupt_route(
                 decision=body.decision,
                 decisions=[item.model_dump(mode="json") for item in body.decisions] if body.decisions is not None else None,
                 scope=body.scope,
+                run_settings=run_settings,
+            )
+        elif isinstance(body, ToolReconciliationResolveIn):
+            reconcile_answer = (
+                {"reconciliations": [item.model_dump(mode="json") for item in body.reconciliations]}
+                if body.reconciliations is not None
+                else body.answer
+            )
+            row = await resolve_interrupt_by_id(
+                db,
+                run_id=run_id,
+                interrupt_id=interrupt_id,
+                owner_id=actor.id,
+                kind=body.kind,
+                decision=body.decision,
+                answer=reconcile_answer,
                 run_settings=run_settings,
             )
         else:

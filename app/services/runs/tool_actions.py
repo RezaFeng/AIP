@@ -23,6 +23,7 @@ SETTLED_ACTION_STATES: frozenset[str] = frozenset(
         ToolActionState.FAILED.value,
     }
 )
+IDEMPOTENT_DEDUP_WINDOW_SECONDS = 24 * 3600
 
 
 @dataclass(frozen=True, slots=True)
@@ -410,6 +411,36 @@ async def complete_action_dispatch(
     return action, False
 
 
+async def reopen_idempotent_action_for_retry(
+    db: AsyncSession,
+    action_id: str,
+    *,
+    attempt: AttemptRef,
+) -> bool:
+    """在远端去重有效期内将失联遗留的 IDEMPOTENT DISPATCHING 操作重置回 AUTHORIZED，沿用同一稳定 action.id 重发。"""
+    run = await db.get(AgentRun, attempt.run_id)
+    if not _run_matches_attempt(run, attempt):
+        return False
+    res = await db.execute(
+        update(RunToolAction)
+        .where(
+            RunToolAction.id == action_id,
+            RunToolAction.tenant_id == attempt.tenant_id,
+            RunToolAction.run_id == attempt.run_id,
+            RunToolAction.state == ToolActionState.DISPATCHING.value,
+            RunToolAction.recovery == "idempotent",
+            RunToolAction.is_deleted == 0,
+        )
+        .values(
+            state=ToolActionState.AUTHORIZED.value,
+            version=RunToolAction.version + 1,
+            update_time=shanghai_now(naive=True),
+        )
+        .execution_options(synchronize_session=False)
+    )
+    return res.rowcount == 1
+
+
 async def mark_dispatching_action_unknown(
     db: AsyncSession,
     action_id: str,
@@ -417,21 +448,35 @@ async def mark_dispatching_action_unknown(
     tenant_id: int,
     reason: str = "worker_failover_uncertain",
 ) -> bool:
-    """故障转移恢复阶段将失联前遗留的 DISPATCHING 不可逆动作收敛为 UNKNOWN，阻止盲目自动重发。"""
+    """故障转移恢复阶段将失联前遗留的 DISPATCHING 不可逆动作收敛为 UNKNOWN，保留已有收据并阻止盲目自动重发。"""
     now = shanghai_now(naive=True)
-    res = await db.execute(
-        update(RunToolAction)
+    action = await db.scalar(
+        select(RunToolAction)
         .where(
             RunToolAction.id == action_id,
             RunToolAction.tenant_id == int(tenant_id),
-            RunToolAction.state == ToolActionState.DISPATCHING.value,
             RunToolAction.is_deleted == 0,
+        )
+        .execution_options(populate_existing=True)
+    )
+    if action is None or action.state != ToolActionState.DISPATCHING.value:
+        return False
+    merged_receipt = dict(action.external_receipt or {})
+    merged_receipt["recovery_note"] = reason
+    merged_receipt["marked_unknown_at"] = now.isoformat()
+    res = await db.execute(
+        update(RunToolAction)
+        .where(
+            RunToolAction.id == action.id,
+            RunToolAction.tenant_id == int(tenant_id),
+            RunToolAction.state == ToolActionState.DISPATCHING.value,
+            RunToolAction.version == action.version,
         )
         .values(
             state=ToolActionState.UNKNOWN.value,
             failure_disposition=ToolFailureDisposition.UNCERTAIN.value,
-            external_receipt={"recovery_note": reason, "marked_unknown_at": now.isoformat()},
-            version=RunToolAction.version + 1,
+            external_receipt=merged_receipt,
+            version=action.version + 1,
             update_time=now,
         )
         .execution_options(synchronize_session=False)
@@ -448,8 +493,23 @@ async def reconcile_unknown_action(
     reconciled_by: int,
     evidence: Mapping[str, Any] | None = None,
     result_content: str | None = None,
-) -> RunToolAction:
-    """Stage 2D 人工核对退出路径：将 UNKNOWN/DISPATCHING 动作收敛为 confirmed_succeeded / confirmed_not_executed / closed_unresolved。"""
+    retry_requested: bool = False,
+    acknowledge_risk: bool = False,
+    new_step_id: str | None = None,
+    interrupt_id: str | None = None,
+) -> tuple[RunToolAction, RunToolAction | None]:
+    """Stage 2D 人工核对退出路径：将 UNKNOWN/DISPATCHING 动作收敛为 confirm_succeeded / confirm_not_executed / close_unresolved。"""
+    normalized_outcome = {
+        "confirm_succeeded": "confirm_succeeded",
+        "confirmed_succeeded": "confirm_succeeded",
+        "confirm_not_executed": "confirm_not_executed",
+        "confirmed_not_executed": "confirm_not_executed",
+        "close_unresolved": "close_unresolved",
+        "closed_unresolved": "close_unresolved",
+    }.get(outcome)
+    if normalized_outcome is None:
+        raise ValueError(f"不支持的 UNKNOWN 对账结论：{outcome}")
+
     now = shanghai_now(naive=True)
     action = await db.scalar(
         select(RunToolAction)
@@ -464,42 +524,82 @@ async def reconcile_unknown_action(
         raise RunConflictError("待核对的工具操作记录不存在")
     if action.state not in (ToolActionState.UNKNOWN.value, ToolActionState.DISPATCHING.value):
         raise RunConflictError(f"工具操作记录当前状态为 {action.state}，已完成对账或不可再核对")
+    existing_rec = (action.external_receipt or {}).get("reconciliation") if isinstance(action.external_receipt, Mapping) else None
+    if isinstance(existing_rec, Mapping) and existing_rec.get("outcome"):
+        raise RunConflictError("该工具操作记录已完成人工核对")
 
     receipt = dict(action.external_receipt or {})
-    receipt["reconciliation"] = {
-        "outcome": outcome,
+    reconciliation_record: dict[str, Any] = {
+        "outcome": normalized_outcome,
         "reconciled_by": int(reconciled_by),
         "reconciled_at": now.isoformat(),
         "evidence": dict(evidence or {}),
     }
+    if interrupt_id:
+        reconciliation_record["interrupt_id"] = interrupt_id
 
-    if outcome == "confirmed_succeeded":
+    superseded_row: RunToolAction | None = None
+    if normalized_outcome == "confirm_succeeded":
         next_state = ToolActionState.SUCCEEDED.value
-        disposition = None
-        result_ref = {
+        disposition: str | None = None
+        finished_at = now
+        result_ref: dict[str, Any] = {
             "content": result_content or "人工核对已确认该外部操作执行成功。",
             "reconciled": True,
-            "outcome": "confirmed_succeeded",
+            "outcome": "confirm_succeeded",
         }
-    elif outcome == "confirmed_not_executed":
+    elif normalized_outcome == "confirm_not_executed":
+        if retry_requested and not acknowledge_risk:
+            raise ValueError("人工决定重做必须显式确认重复副作用风险（acknowledge_risk=true）")
         next_state = ToolActionState.FAILED.value
         disposition = ToolFailureDisposition.NOT_SENT.value
+        finished_at = now
+        reconciliation_record["retry_requested"] = bool(retry_requested)
+        reconciliation_record["acknowledge_risk"] = bool(acknowledge_risk)
+        if retry_requested and new_step_id:
+            superseded_row = RunToolAction(
+                id=str(uuid4()),
+                tenant_id=int(action.tenant_id),
+                run_id=action.run_id,
+                committed_step_id=new_step_id,
+                step_seq=int(action.step_seq),
+                tool_call_id=action.tool_call_id,
+                event_id=action.event_id,
+                tool_name=action.tool_name,
+                tool_version=action.tool_version,
+                args_digest=action.args_digest,
+                auth_ref=f"reconciliation:{interrupt_id or action.id}",
+                effect=action.effect,
+                recovery=action.recovery,
+                state=ToolActionState.AUTHORIZED.value,
+                dispatch_epoch=0,
+                external_receipt={"retry_of_action_id": action.id, "acknowledge_risk": True},
+                version=1,
+                is_deleted=0,
+                status=1,
+            )
+            db.add(superseded_row)
+            reconciliation_record["superseded_by_action_id"] = superseded_row.id
         result_ref = {
             "content": result_content or "人工核对已确认该外部操作未实际发生。",
             "reconciled": True,
-            "outcome": "confirmed_not_executed",
-        }
-    elif outcome == "closed_unresolved":
-        next_state = ToolActionState.FAILED.value
-        disposition = ToolFailureDisposition.UNCERTAIN.value
-        result_ref = {
-            "content": result_content or "人工已确认将该不确定操作结束为未解决，禁止自动重试。",
-            "reconciled": True,
-            "outcome": "closed_unresolved",
+            "outcome": "confirm_not_executed",
+            "retry_requested": bool(retry_requested),
+            **({"superseded_by_action_id": superseded_row.id} if superseded_row is not None else {}),
         }
     else:
-        raise ValueError(f"不支持的 UNKNOWN 对账结论：{outcome}")
+        # close_unresolved: 保留 UNKNOWN 状态事实，禁止自动重发，也不伪造成功结果
+        next_state = ToolActionState.UNKNOWN.value
+        disposition = ToolFailureDisposition.UNCERTAIN.value
+        finished_at = now
+        result_ref = {
+            "content": result_content or "人工已确认将该不确定操作结束为未解决状态，禁止自动重试。",
+            "reconciled": True,
+            "unresolved_closed": True,
+            "outcome": "close_unresolved",
+        }
 
+    receipt["reconciliation"] = reconciliation_record
     res = await db.execute(
         update(RunToolAction)
         .where(
@@ -513,7 +613,7 @@ async def reconcile_unknown_action(
             failure_disposition=disposition,
             external_receipt=receipt,
             result_ref=result_ref,
-            finished_at=now,
+            finished_at=finished_at,
             version=action.version + 1,
             update_time=now,
         )
@@ -521,5 +621,6 @@ async def reconcile_unknown_action(
     )
     if res.rowcount != 1:
         raise RunConflictError("工具操作对账并发冲突，状态已被更新")
+    await db.flush()
     await db.refresh(action)
-    return action
+    return action, superseded_row
