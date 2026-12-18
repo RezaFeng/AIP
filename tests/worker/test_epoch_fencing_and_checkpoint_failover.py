@@ -1,7 +1,6 @@
 """支柱二 + 配置 SSOT + 拼图 A + DetectLoops 盲区修复全链路测试。"""
 
 import asyncio
-from dataclasses import replace
 from datetime import timedelta
 import json
 from pathlib import Path
@@ -358,17 +357,11 @@ async def test_alive_worker_protected_and_dead_worker_checkpoint_failover_with_t
         async def _read_note(path: str = "") -> str:
             return f"read {path}"
 
-        write_tool = make_test_tool("write_note", _write_note)
-        read_tool = make_test_tool("read_note", _read_note)
+        write_tool = make_test_tool("write_note", _write_note, effect=ToolEffect.WRITE, recovery=RecoveryPolicy.MANUAL)
+        read_tool = make_test_tool("read_note", _read_note, effect=ToolEffect.READ, recovery=RecoveryPolicy.SAFE)
 
         async def resolve_mixed_tools(_db, _run):
-            ts = resolved_toolset([write_tool, read_tool])
-            updated_specs = {
-                **ts.tool_specs,
-                "write_note": replace(ts.tool_specs["write_note"], effect=ToolEffect.WRITE, recovery=RecoveryPolicy.MANUAL),
-                "read_note": replace(ts.tool_specs["read_note"], effect=ToolEffect.READ, recovery=RecoveryPolicy.SAFE),
-            }
-            return replace(ts, tool_specs=updated_specs)
+            return resolved_toolset([write_tool, read_tool])
 
         write_model = ScriptedChatModel(responses=[ai_text("已核实状态并完成写入任务")])
         resumed_write = await execute_text_run(sessions, c_write.id, write_model, resolve_tools=resolve_mixed_tools)
