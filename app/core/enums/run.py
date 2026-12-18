@@ -269,3 +269,24 @@ class TaskItemStatus(StrEnum):
     COMPLETED = "completed"
     FAILED = "failed"
     SKIPPED = "skipped"
+
+
+class ToolActionState(StrEnum):
+    """有副作用工具操作记录的五边界状态机。"""
+
+    PREPARED = "prepared"
+    WAITING_APPROVAL = "waiting_approval"
+    AUTHORIZED = "authorized"
+    REJECTED = "rejected"
+    DISPATCHING = "dispatching"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    UNKNOWN = "unknown"
+
+
+class ToolFailureDisposition(StrEnum):
+    """工具执行失败或异常的副作用归因分类。"""
+
+    NOT_SENT = "not_sent"
+    REMOTE_PERSISTENT_FAILURE = "remote_persistent_failure"
+    UNCERTAIN = "uncertain"

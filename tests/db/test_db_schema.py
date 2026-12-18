@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""数据库迁移与模型结构一致性测试：验证全量迁移链（001..014）升级、降级往返与零漂移。"""
+"""数据库迁移与模型结构一致性测试：验证全量迁移链（001..015）升级、降级往返与零漂移。"""
 
 from pathlib import Path
 import sqlite3
@@ -35,6 +35,7 @@ def test_single_initial_migration_roundtrip_and_zero_drift(tmp_path: Path) -> No
         "012_long_task_supervision_lease_epoch_and_sandbox_ledger.py",
         "013_normalize_snapshot_pending_interrupt_sql_null.py",
         "014_repair_rls_missed_backfills_and_pg_comments.py",
+        "015_add_run_tool_action_ledger.py",
     ], f"迁移文件列表不匹配: {version_files}"
 
     db_path = tmp_path / "schema-001-roundtrip.db"
@@ -93,6 +94,7 @@ def test_single_initial_migration_roundtrip_and_zero_drift(tmp_path: Path) -> No
             "yp_run_mcp_tool",
             "yp_run_skill",
             "yp_run_step_snapshot",
+            "yp_run_tool_action",
             "yp_run_worker_heartbeat",
             "yp_sandbox_lease",
             "yp_session_inbox_event",
@@ -103,7 +105,7 @@ def test_single_initial_migration_roundtrip_and_zero_drift(tmp_path: Path) -> No
             "yp_thread_message_chunk",
         }
         business_tables = tables - {"alembic_version"}
-        assert len(business_tables) == 54, f"业务表应精确收口为 54 张，实际 {len(business_tables)}: {sorted(business_tables)}"
+        assert len(business_tables) == 55, f"业务表应精确收口为 55 张，实际 {len(business_tables)}: {sorted(business_tables)}"
         assert business_tables == expected_business_tables, f"业务表集合漂移: {business_tables ^ expected_business_tables}"
 
         # 已彻底删除的过渡/过度设计表不得存在
@@ -153,6 +155,35 @@ def test_single_initial_migration_roundtrip_and_zero_drift(tmp_path: Path) -> No
             "ix_yp_run_step_snapshot_thread_created_id",
             "ix_yp_run_step_snapshot_run_step",
         } <= snapshot_idxs
+
+        # 有副作用工具操作台账关键列与索引
+        action_cols = {col["name"] for col in inspector.get_columns("yp_run_tool_action")}
+        assert {
+            "id",
+            "tenant_id",
+            "run_id",
+            "committed_step_id",
+            "step_seq",
+            "tool_call_id",
+            "tool_name",
+            "tool_version",
+            "args_digest",
+            "auth_ref",
+            "effect",
+            "recovery",
+            "state",
+            "failure_disposition",
+            "dispatch_epoch",
+            "external_receipt",
+            "result_ref",
+            "version",
+        } <= action_cols
+        action_idxs = {idx["name"] for idx in inspector.get_indexes("yp_run_tool_action")}
+        assert {
+            "ix_yp_run_tool_action_run_step",
+            "ix_yp_run_tool_action_tenant_state",
+            "ix_yp_run_tool_action_run_call",
+        } <= action_idxs
 
         # 已删除列不得存在，只读统计计数列必须保留
         interrupt_cols = {col["name"] for col in inspector.get_columns("yp_run_interrupt")}

@@ -438,7 +438,7 @@ def _normalize_actions(raw_actions: Any) -> list[dict[str, Any]]:
             raise ValueError("审批动作缺少有效的工具名称或调用 ID")
         extra = {
             k: raw[k]
-            for k in ("preview", "display_name", "call_kind", "resource_id", "connection_id", "remote_name", "binding")
+            for k in ("preview", "display_name", "call_kind", "resource_id", "connection_id", "remote_name", "binding", "action_id")
             if raw.get(k) is not None
         }
         out.append({"name": raw["name"], "call_id": raw["call_id"], **extra})

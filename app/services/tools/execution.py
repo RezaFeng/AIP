@@ -506,6 +506,7 @@ class ToolExecutionRuntime:
     tool_call_id: str | None = None
     verified_snapshot: Any = None
     active_run_verified: bool = False
+    action_id: str | None = None
 
 
 class ToolCapacityError(ValueError):

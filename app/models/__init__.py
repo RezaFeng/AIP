@@ -18,6 +18,7 @@ from app.models.run import (
     DistributedLease,
     RunInterrupt,
     RunStepSnapshot,
+    RunToolAction,
     RunWorkerHeartbeat,
     ThreadMessageChunk,
 )
@@ -74,6 +75,7 @@ __all__ = [
     "RunMcpTool",
     "RunSkill",
     "RunStepSnapshot",
+    "RunToolAction",
     "RunWorkerHeartbeat",
     "SandboxLease",
     "SessionInboxEvent",

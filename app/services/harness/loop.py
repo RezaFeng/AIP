@@ -111,6 +111,11 @@ from app.services.runs.lifecycle import (
     set_run_execution_phase,
 )
 from app.services.runs.streaming.ag_ui import AGUIEventBridge
+from app.services.runs.tool_actions import (
+    PlannedToolActionInput,
+    apply_action_approval_decision,
+    prepare_planned_tool_actions,
+)
 from app.services.tools.approval import (
     ApprovedActionEvidence,
     allowed_session_tools,
@@ -134,6 +139,26 @@ _CLAMP_MAX_PART_TOKENS = 50_000
 _COMPACT_CONTEXT_TOOL_NAME = "compact_context"
 _PLAN_TOOL_NAMES = frozenset({"write_plan", "update_plan", "manage_plan"})
 _EDIT_TOOL_NAMES = frozenset({"write_file", "edit_file", "replace_file", "patch_file", "str_replace", "apply_patch"})
+_TRACKED_ACTION_TOOL_NAMES = frozenset(
+    {
+        "present_files",
+        "delegate_to_agent",
+        "map_subagents",
+        "handoff_to_agent",
+        "dispatch_workspace_task",
+    }
+)
+
+
+def _is_tracked_side_effect_tool(name: str, spec: Any, *, is_control: bool) -> bool:
+    """判定工具调用是否属于须写入操作台账（yp_run_tool_action）的有副作用/外部派发操作。"""
+    if is_control:
+        return False
+    if name in _TRACKED_ACTION_TOOL_NAMES:
+        return True
+    if spec is None:
+        return True
+    return spec.effect == ToolEffect.WRITE or spec.recovery != RecoveryPolicy.SAFE
 _MAX_SEEN_RESULT_HASHES = 512
 _MAX_RECENT_EDITS_PER_TARGET = 8
 _MAX_RECENT_TOOLS = 12
@@ -711,6 +736,8 @@ def _build_approval_actions(calls: Sequence[ToolCallPart], *, deps: "HarnessDeps
                 tool_name=canonical_name,
             ),
         }
+        if tracked_action_id := deps.current_step_action_ids.get(call.tool_call_id):
+            action["action_id"] = tracked_action_id
         if spec is not None:
             if spec.display_name:
                 action["display_name"] = spec.display_name
@@ -794,6 +821,7 @@ class HarnessDeps:
     control_state_context: ControlStateContext = field(init=False)
     approved_call_ids: set[str] = field(default_factory=set)
     approved_evidence: dict[str, ApprovedActionEvidence] = field(default_factory=dict)
+    current_step_action_ids: dict[str, str] = field(default_factory=dict)
     current_model_step: int = 0
     current_step_retry_until: float = 0.0
     current_step_deadline: float | None = None
@@ -1136,6 +1164,7 @@ class ToolGovernanceCapability(AbstractCapability[HarnessDeps]):
             session_allowed_names=deps.session_allowed_names,
             approved_call_ids=deps.approved_call_ids,
             approved_evidence=deps.approved_evidence,
+            action_id=deps.current_step_action_ids.get(call.tool_call_id),
             tool_call_semaphore=deps.tool_call_semaphore,
             tool_timeout_seconds=deps.tool_timeout_seconds,
             batch_size=len(all_calls),
@@ -1182,23 +1211,44 @@ async def _build_deferred_tool_results(interrupt: RunInterrupt, pending_json: Ma
             raw_decisions = ["approve" if resolution_decision == "approve" else "reject"] * len(saved_actions)
         approvals: dict[str, ToolApproved | ToolDenied] = {}
         any_rejected = resolution_decision in ("reject", "reject_continue", "stop")
+        ledger_updates: list[tuple[str, bool, str, dict[str, Any] | None]] = []
         for idx, action in enumerate(saved_actions):
             call_id = action.get("call_id") if isinstance(action, Mapping) else None
             if not isinstance(call_id, str) or not call_id:
                 continue
+            action_id = action.get("action_id") if isinstance(action, Mapping) else None
+            if isinstance(action_id, str) and action_id:
+                deps.current_step_action_ids[call_id] = action_id
             decision = str(raw_decisions[idx]) if idx < len(raw_decisions) else "reject"
             if decision == "approve":
                 evidence = ApprovedActionEvidence.from_binding_dict(interrupt.id, call_id, action.get("binding"))
                 if evidence is None:
                     any_rejected = True
                     approvals[call_id] = ToolDenied("审批证据缺少必要动作绑定，请重新确认。")
+                    if isinstance(action_id, str) and action_id:
+                        ledger_updates.append((action_id, False, f"interrupt:{interrupt.id}", {"content": "审批证据缺少必要动作绑定，请重新确认。"}))
                 else:
                     deps.approved_call_ids.add(call_id)
                     deps.approved_evidence[call_id] = evidence
                     approvals[call_id] = ToolApproved()
+                    if isinstance(action_id, str) and action_id:
+                        ledger_updates.append((action_id, True, f"interrupt:{interrupt.id}", None))
             else:
                 any_rejected = True
                 approvals[call_id] = ToolDenied(_REJECTED_TOOL_MESSAGE)
+                if isinstance(action_id, str) and action_id:
+                    ledger_updates.append((action_id, False, f"interrupt:{interrupt.id}", {"content": _REJECTED_TOOL_MESSAGE}))
+        if ledger_updates:
+            async with deps.sessions.begin() as db:
+                for act_id, approved_flag, auth_ref, res_ref in ledger_updates:
+                    await apply_action_approval_decision(
+                        db,
+                        act_id,
+                        tenant_id=deps.attempt.tenant_id,
+                        approved=approved_flag,
+                        auth_ref=auth_ref,
+                        result_ref=res_ref,
+                    )
         for held_id in pending_json.get("held_call_ids") or ():
             if isinstance(held_id, str) and held_id and held_id not in approvals:
                 approvals[held_id] = ToolDenied(_REJECTED_TOOL_MESSAGE) if any_rejected else ToolApproved()
@@ -1434,12 +1484,14 @@ async def run_harness_loop(
         ack_steer_ids: Sequence[str] = (),
         acked_steer_items: Sequence[Mapping[str, Any]] = (),
         ack_inbox_ids: Sequence[str] = (),
+        planned_actions: Sequence[PlannedToolActionInput] = (),
     ) -> str:
         nonlocal last_cp_id, run_checkpoint_id, step_index, step_commit_failed
         next_step = step_index + 1
         # 1. 事务外通过工作线程完成未缓存消息序列化与 SHA-256 哈希，不阻塞主事件循环与数据库行锁
         pre_items = await prepare_serialized_messages(state)
         d_req, d_tool, d_tok, d_in, d_cached, d_out, d_reason = _compute_usage_deltas(usage)
+        committed_action_ids: dict[str, str] = {}
 
         try:
             async with deps.sessions.begin() as db:
@@ -1458,6 +1510,16 @@ async def run_harness_loop(
                     metadata=snapshot_meta,
                     tenant_id=deps.attempt.tenant_id,
                 )
+                # 2a. 边界 1（计划提交）：同事务写入本步骤待追踪的有副作用工具操作记录（PREPARED）
+                if planned_actions:
+                    prepared_rows = await prepare_planned_tool_actions(
+                        db,
+                        tenant_id=deps.attempt.tenant_id,
+                        run_id=cfg.run_id,
+                        committed_step_id=snap.id,
+                        items=planned_actions,
+                    )
+                    committed_action_ids = {row.tool_call_id: row.id for row in prepared_rows}
                 # 2b. 同事务原子确认已注入模型的收件箱事件（并清理取消墓碑前残余 pending 事件）；若后续 commit_run_step CAS 失败则随整事务回滚
                 if (ack_inbox_ids or node_name == "model") and (inbox_ack_providers := iter_run_inbox_ack_providers()):
                     current_run_for_inbox = await db.get(AgentRun, cfg.run_id)
@@ -1518,6 +1580,10 @@ async def run_harness_loop(
         recorded_usage[6] += d_reason
         last_cp_id = snap.id
         run_checkpoint_id = snap.id
+        if node_name == "model":
+            deps.current_step_action_ids = committed_action_ids
+        elif node_name in ("action", "control"):
+            deps.current_step_action_ids = {}
         if deps.on_checkpoint is not None:
             deps.on_checkpoint(last_cp_id, step_index)
         return last_cp_id
@@ -1643,24 +1709,46 @@ async def run_harness_loop(
                         acked_inbox_seq += len(seen_inbox_ids)
                         last_resp = state.messages[-1] if state.messages and isinstance(state.messages[-1], ModelResponse) else None
                         invalid_calls = (last_resp.provider_details or {}).get("invalid_tool_calls") if last_resp is not None else None
+                        planned_action_inputs: list[PlannedToolActionInput] = []
                         if last_resp is not None and (last_resp.tool_calls or invalid_calls):
                             tool_aliases = deps.resolved_toolset.aliases
                             tool_specs = deps.resolved_toolset.tool_specs
                             planned_calls: list[dict[str, Any]] = []
-                            for tc in last_resp.tool_calls:
+                            for idx, tc in enumerate(last_resp.tool_calls):
                                 resolved_name = tool_aliases.get(tc.tool_name, tc.tool_name)
                                 spec = tool_specs.get(resolved_name) or tool_specs.get(tc.tool_name)
-                                unsafe_write = not deps.is_control_tool(resolved_name) and (
+                                is_ctrl = deps.is_control_tool(resolved_name)
+                                norm_args, args_digest, _ = canonicalize_tool_arguments(tc.args_as_dict())
+                                unsafe_write = not is_ctrl and (
                                     spec is None or spec.effect == ToolEffect.WRITE or spec.recovery == RecoveryPolicy.MANUAL
                                 )
+                                effect_val = spec.effect.value if spec is not None else ToolEffect.WRITE.value
+                                recovery_val = spec.recovery.value if spec is not None else RecoveryPolicy.MANUAL.value
+                                tool_version = spec.binding.binding_version if spec is not None else None
                                 planned_calls.append(
                                     {
+                                        "step_seq": idx,
                                         "call_id": tc.tool_call_id,
                                         "name": resolved_name,
-                                        "args": tc.args_as_dict(),
+                                        "args": norm_args,
+                                        "args_digest": args_digest,
+                                        "effect": effect_val,
+                                        "recovery": recovery_val,
                                         "unsafe_write": unsafe_write,
                                     }
                                 )
+                                if _is_tracked_side_effect_tool(resolved_name, spec, is_control=is_ctrl):
+                                    planned_action_inputs.append(
+                                        PlannedToolActionInput(
+                                            step_seq=idx,
+                                            tool_call_id=tc.tool_call_id,
+                                            tool_name=resolved_name,
+                                            tool_version=tool_version,
+                                            args_digest=args_digest,
+                                            effect=effect_val,
+                                            recovery=recovery_val,
+                                        )
+                                    )
                             state.cursor = _build_cursor(CursorPhase.TOOL_PLANNED, pending_tool_calls=planned_calls)
                         else:
                             state.cursor = _build_cursor(CursorPhase.CANDIDATE_OUTPUT, guard_checked=False)
@@ -1671,6 +1759,7 @@ async def run_harness_loop(
                             ack_steer_ids=seen_steer_ids,
                             acked_steer_items=seen_steer_items,
                             ack_inbox_ids=seen_inbox_ids,
+                            planned_actions=planned_action_inputs,
                         )
                         bridge.reset_step_text()
 

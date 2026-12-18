@@ -45,6 +45,7 @@ _RLS_VERIFIED_TABLES: tuple[str, ...] = (
     "yp_memory_projection",
     "yp_agent_run",
     "yp_run_step_snapshot",
+    "yp_run_tool_action",
 )
 
 
@@ -186,7 +187,7 @@ async def test_sqlite_multitenant_upgrades_from_each_start_revision(tmp_path: Pa
     finally:
         await primary_after_eng.dispose()
 
-    assert post_snapshot["alembic_version"] == "014"
+    assert post_snapshot["alembic_version"] == "015"
     assert post_snapshot["spaces"] == pre_snapshot["spaces"]
     assert post_snapshot["space_agents"] == pre_snapshot["space_agents"]
     assert post_snapshot["audits"] == pre_snapshot["audits"]
@@ -337,7 +338,7 @@ async def test_pg_staged_multitenant_migrations_and_rls_runtime_role() -> None:
                     await asyncio.to_thread(run_alembic_cmd, pg_alembic_env, "check")
                     await _owner_tx(lambda conn: assert_backfill_for_seed(conn, "013", is_pg=True))
                     post_pg_snapshot = await _owner_tx(lambda conn: snapshot_013_business_state(conn, is_pg=True))
-                    assert post_pg_snapshot["alembic_version"] == "014"
+                    assert post_pg_snapshot["alembic_version"] == "015"
                     assert post_pg_snapshot["spaces"] == pre_pg_snapshot["spaces"]
                     assert post_pg_snapshot["space_agents"] == pre_pg_snapshot["space_agents"]
                     assert post_pg_snapshot["audits"] == pre_pg_snapshot["audits"]

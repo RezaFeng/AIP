@@ -117,6 +117,7 @@ from app.services.runs.lifecycle import (
 )
 from app.services.runs.streaming.ag_ui import AGUIEventBridge
 from app.services.runs.streaming.bus import notify_run_event
+from app.services.runs.tool_actions import mark_action_waiting_approval
 from app.services.tools.approval import ApprovedActionEvidence, allowed_session_tools, verify_action_approval_evidence
 from app.services.tools.assembly import RunPlanStore, resolve_run_toolset
 from app.services.tools.authorization import resolve_run_policy_facts
@@ -1192,7 +1193,7 @@ async def run_loop(
                 metadata=ctx.runtime_config.snapshot_metadata(),
                 tenant_id=ctx.attempt.tenant_id,
             )
-            await persist_interrupt(
+            created_interrupt = await persist_interrupt(
                 db,
                 ctx.run_id,
                 ctx.attempt,
@@ -1201,6 +1202,15 @@ async def run_loop(
                 raw_payload,
                 run_settings=ctx.settings.run,
             )
+            if pending_kind == InterruptKind.TOOL_APPROVAL:
+                for act in raw_payload.get("actions") or ():
+                    if isinstance(act, Mapping) and isinstance(act.get("action_id"), str) and act["action_id"]:
+                        await mark_action_waiting_approval(
+                            db,
+                            act["action_id"],
+                            tenant_id=ctx.attempt.tenant_id,
+                            interrupt_id=created_interrupt.id,
+                        )
             await record_model_availability(db, ctx.catalog_model, failure=None, available=True)
             paused_run = await db.get(AgentRun, ctx.run_id)
             signals = pop_post_commit_signals(db)
