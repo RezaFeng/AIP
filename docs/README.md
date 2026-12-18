@@ -19,7 +19,7 @@
 | 任务 | 入口 |
 | --- | --- |
 | 管理账号、供应商和模型目录 | [认证、授权与模型配置](authentication-and-models.md) |
-| 排查队列、SSE、审批、委派与分叉 | [Run、会话与实时恢复](runs-and-sessions.md) |
+| 排查队列、SSE、审批、委派与分叉 | [Run、会话与实时恢复](runs-and-sessions.md) · [阶段 1 运行生命周期](runtime-plan-1.md) |
 | 配置沙箱、工具权限和 MCP | [独立沙箱与工具架构](sandbox-architecture-spec-261209.md) |
 | 开发共享 MCP 服务、验签与个人绑定 | [共享 MCP 鉴权与身份协议](mcp-authentication.md) |
 | 发布、加载或回滚技能 | [Skill 不可变包](skills.md) |
