@@ -349,7 +349,7 @@ async def test_idempotency_integrity_error_fallback_no_missing_greenlet(
             webhook_payload_excerpt=None,
             settings,
         ):
-            del owner, request_key, scheduled_at, prompt_text, webhook_payload_excerpt, settings
+            del owner, request_key, scheduled_at, prompt_text, settings
             # 模拟另一并发事务已经抢先提交了同 slot_key 的派发记录
             async with env.sessions.begin() as other_db:
                 other_db.add(
@@ -361,6 +361,7 @@ async def test_idempotency_integrity_error_fallback_no_missing_greenlet(
                         slot_key=slot_key,
                         triggered_at=shanghai_now(naive=True),
                         dispatch_state=AutomationDispatchState.DISPATCHED.value,
+                        webhook_payload_excerpt=webhook_payload_excerpt,
                         is_read=False,
                     )
                 )

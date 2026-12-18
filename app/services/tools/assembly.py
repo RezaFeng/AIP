@@ -204,14 +204,14 @@ class RunPlanStore:
         self,
         sessions: async_sessionmaker[AsyncSession],
         run_id: str,
-        attempt: AttemptRef,
+        attempt: AttemptRef | None,
         *,
         initial_snapshot: dict[str, Any] | None = None,
         redis_enabled: bool = False,
     ) -> None:
         self._sessions = sessions
         self._run_id = run_id
-        self._attempt = attempt
+        self._attempt: AttemptRef | None = attempt
         self._redis_enabled = redis_enabled
         self._revision = int(initial_snapshot.get("revision") or 0) if isinstance(initial_snapshot, dict) else 0
         self._item_meta: dict[str, dict[str, list[str]]] = self._extract_item_meta(initial_snapshot)
@@ -354,7 +354,7 @@ class RunPlanStore:
         }
 
     async def _persist(self) -> None:
-        if not self._attempt.token:
+        if self._attempt is None or not self._attempt.token:
             return
         async with self._sessions.begin() as db:
             stmt = select(AgentRun).where(AgentRun.id == self._run_id, AgentRun.is_deleted == 0)
@@ -588,7 +588,7 @@ class _NativePlanningToolSource:
         store = RunPlanStore(
             context.sessions,
             run.id,
-            attempt_from_run(run),
+            attempt_from_run(run) if run.lease_token else None,
             initial_snapshot=run.task_list if isinstance(run.task_list, dict) else None,
             redis_enabled=context.settings.run.redis_enabled,
         )

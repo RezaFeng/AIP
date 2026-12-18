@@ -665,7 +665,6 @@ async def test_active_shared_child_blocks_queued_main_run_until_terminal(tmp_pat
             claimed_child = await claim_run(db, shared_child.id)
             assert claimed_child.lease_token is not None
             child_id = claimed_child.id
-            child_lease = claimed_child.lease_token
             await complete_run(db, main1_id, attempt_from_run(m1), final_text="主运行已收尾，共享子代理仍在运行。")
 
         main2_resp = await client.post(

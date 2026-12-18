@@ -1194,7 +1194,12 @@ async def _verify_orphan_takeover_authority(
         raise RunConflictError("运行状态已变更，无需失联接管")
     if locked_run.worker_id != observed_worker_id:
         raise RunConflictError("运行执行者已变更，拒绝过期接管")
-    if allow_cancel_deadline_override and locked_run.state == RunState.CANCEL_REQUESTED and locked_run.cancel_deadline_at is not None and locked_run.cancel_deadline_at <= now:
+    if (
+        allow_cancel_deadline_override
+        and locked_run.state == RunState.CANCEL_REQUESTED
+        and locked_run.cancel_deadline_at is not None
+        and locked_run.cancel_deadline_at <= now
+    ):
         return locked_run, False, True
     if locked_run.worker_id is not None:
         stale_cutoff = now - timedelta(seconds=max(1, int(stale_seconds)))

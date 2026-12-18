@@ -536,7 +536,6 @@ async def test_sse_auth_recheck_interval_and_immediate_in_memory_expiry(
             claimed = await claim_run(db, run.id)
             assert claimed.lease_token is not None
             run_id = run.id
-            lease_token = claimed.lease_token
 
         auth_calls: list[float] = []
         orig_verify = sse_module.verify_auth_session

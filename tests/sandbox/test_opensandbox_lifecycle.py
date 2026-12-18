@@ -265,7 +265,6 @@ async def test_conversation_sandbox_cross_turn_reuse_workspace_and_hibernation_r
                 db,
                 run1.id,
                 attempt_from_run(run1),
-                checkpoint_id="ckpt-1",
                 final_text="turn 1 done",
                 artifact_settings=settings.artifact,
             )
@@ -292,7 +291,6 @@ async def test_conversation_sandbox_cross_turn_reuse_workspace_and_hibernation_r
                 db,
                 run2.id,
                 attempt_from_run(run2),
-                checkpoint_id="ckpt-2",
                 final_text="turn 2 done",
                 artifact_settings=settings.artifact,
             )
@@ -331,7 +329,6 @@ async def test_conversation_sandbox_cross_turn_reuse_workspace_and_hibernation_r
                 db,
                 run3.id,
                 attempt_from_run(run3),
-                checkpoint_id="ckpt-3",
                 final_text="turn 3 done",
                 artifact_settings=settings.artifact,
             )
@@ -927,7 +924,6 @@ async def test_sessions_streaming_hibernate_restore_and_rebuild_cleans_tmp_files
                 db,
                 run1.id,
                 attempt_from_run(run1),
-                checkpoint_id="ckpt-s1",
                 final_text="done",
                 artifact_settings=settings.artifact,
             )
@@ -970,7 +966,6 @@ async def test_sessions_streaming_hibernate_restore_and_rebuild_cleans_tmp_files
                 db,
                 run2.id,
                 attempt_from_run(run2),
-                checkpoint_id="ckpt-s2",
                 final_text="done2",
                 artifact_settings=settings.artifact,
             )

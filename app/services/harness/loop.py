@@ -1401,8 +1401,8 @@ async def run_harness_loop(
                     metadata=snapshot_meta,
                     tenant_id=deps.attempt.tenant_id,
                 )
-                # 2b. 同事务原子确认已注入模型的收件箱事件；若后续 commit_run_step CAS 失败则随整事务回滚
-                if ack_inbox_ids and (inbox_ack_providers := iter_run_inbox_ack_providers()):
+                # 2b. 同事务原子确认已注入模型的收件箱事件（并清理取消墓碑前残余 pending 事件）；若后续 commit_run_step CAS 失败则随整事务回滚
+                if (ack_inbox_ids or node_name == "model") and (inbox_ack_providers := iter_run_inbox_ack_providers()):
                     current_run_for_inbox = await db.get(AgentRun, cfg.run_id)
                     if current_run_for_inbox is not None:
                         for ack_provider in inbox_ack_providers:

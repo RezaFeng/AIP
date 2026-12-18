@@ -551,7 +551,7 @@ class McpToolSource:
             for item in conn_items
         ]
         progress_state: dict[str, Any] = {"count": 0, "last_at": 0.0, "secrets": base_auth.redact_secrets}
-        run_attempt = attempt_from_run(run)
+        run_attempt = attempt_from_run(run) if run.lease_token else None
 
         async def resolve_headers(_run_ctx: RunContext[Any]) -> dict[str, str]:
             async with sessions() as db:
@@ -562,7 +562,7 @@ class McpToolSource:
                 return fresh.request_headers
 
         async def on_progress(progress: float, total: float | None, message: str | None) -> None:
-            if progress_state["count"] >= 20:
+            if run_attempt is None or progress_state["count"] >= 20:
                 return
             now_tick = time.monotonic()
             terminal = total is not None and progress >= total

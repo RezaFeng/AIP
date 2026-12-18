@@ -636,7 +636,7 @@ async def test_sse_blackboard_idle_revision_short_circuit_and_space_provider_unr
                 )
                 claimed = await claim_run(db, run.id)
                 run_id = claimed.id
-                lease = claimed.lease_token or ""
+                run_attempt = attempt_from_run(claimed)
 
         call_counter = {"count": 0}
         orig_providers = list(iter_run_blackboard_providers())
@@ -671,7 +671,7 @@ async def test_sse_blackboard_idle_revision_short_circuit_and_space_provider_unr
                 assert call_counter["count"] == 2
                 async with env.sessions.begin() as db:
                     with tenant_scope(1):
-                        await complete_run(db, run_id, lease, final_text="完成")
+                        await complete_run(db, run_id, run_attempt, final_text="完成")
                 await notify_run_event(run_id, 1, redis_enabled=False, terminal=True)
 
             driver = asyncio.create_task(_drive())

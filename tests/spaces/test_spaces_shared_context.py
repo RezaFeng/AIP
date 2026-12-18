@@ -320,7 +320,6 @@ async def test_space_context_newest_first_24k_trim_watermark_and_approval_all_bl
         async with env.sessions.begin() as db:
             claimed = await claim_run(db, run_id)
             assert claimed.lease_token is not None
-            lease_tok = claimed.lease_token
 
         # 2a) 验证多人署名 steer + 审批中断禁止 SessionApprovalScope.ALL
         steer_resp = await client.post(f"/api/v2/runs/{run_id}/steer", headers=alice_h, json={"content": "请重点核对边界条件"})

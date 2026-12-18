@@ -300,26 +300,37 @@ async def peek_running_inbox_events(db: AsyncSession, run: AgentRun) -> list[dic
     ]
 
 
-async def ack_running_inbox_events(db: AsyncSession, run: AgentRun, event_ids: Sequence[str]) -> int:
-    """RunInboxAckProvider：与步骤提交同事务原子确认已注入模型的收件箱事件，CAS 失败随事务整体回滚。"""
-    target_ids = [eid for eid in dict.fromkeys(event_ids) if eid]
-    if not target_ids or run.parent_run_id is not None or run.session_id is None:
+async def _expire_pre_tombstone_pending_inbox_events(
+    db: AsyncSession,
+    run: AgentRun,
+    *,
+    now: datetime,
+) -> int:
+    """在写事务内将命中会话取消墓碑（create_time <= cancelled_at）的到期 pending 收件箱事件原子过期。"""
+    if run.parent_run_id is not None or run.session_id is None:
         return 0
-    now = shanghai_now(naive=True)
-    consumed_ids = list(
+    session_cancelled_at = await db.scalar(
+        select(AgentSession.cancelled_at).where(
+            AgentSession.id == run.session_id,
+            AgentSession.is_deleted == 0,
+        )
+    )
+    if session_cancelled_at is None:
+        return 0
+    expired_ids = list(
         (
             await db.scalars(
                 update(SessionInboxEvent)
                 .where(
-                    SessionInboxEvent.id.in_(target_ids),
                     SessionInboxEvent.thread_id == run.thread_id,
                     SessionInboxEvent.session_id == run.session_id,
                     SessionInboxEvent.state == INBOX_STATE_PENDING,
                     SessionInboxEvent.is_deleted == 0,
+                    SessionInboxEvent.due_at <= now,
+                    SessionInboxEvent.create_time <= session_cancelled_at,
                 )
                 .values(
-                    state=INBOX_STATE_CONSUMED,
-                    consumed_by_run_id=run.id,
+                    state=INBOX_STATE_EXPIRED,
                     lease_token=None,
                     lease_expires_at=None,
                     update_time=now,
@@ -329,7 +340,42 @@ async def ack_running_inbox_events(db: AsyncSession, run: AgentRun, event_ids: S
             )
         ).all()
     )
-    if consumed_ids:
+    return len(expired_ids)
+
+
+async def ack_running_inbox_events(db: AsyncSession, run: AgentRun, event_ids: Sequence[str]) -> int:
+    """RunInboxAckProvider：与步骤提交同事务原子确认已注入模型的收件箱事件并清理取消墓碑前残余 pending 事件，CAS 失败随事务整体回滚。"""
+    if run.parent_run_id is not None or run.session_id is None:
+        return 0
+    now = shanghai_now(naive=True)
+    expired_count = await _expire_pre_tombstone_pending_inbox_events(db, run, now=now)
+    target_ids = [eid for eid in dict.fromkeys(event_ids) if eid]
+    consumed_ids: list[str] = []
+    if target_ids:
+        consumed_ids = list(
+            (
+                await db.scalars(
+                    update(SessionInboxEvent)
+                    .where(
+                        SessionInboxEvent.id.in_(target_ids),
+                        SessionInboxEvent.thread_id == run.thread_id,
+                        SessionInboxEvent.session_id == run.session_id,
+                        SessionInboxEvent.state == INBOX_STATE_PENDING,
+                        SessionInboxEvent.is_deleted == 0,
+                    )
+                    .values(
+                        state=INBOX_STATE_CONSUMED,
+                        consumed_by_run_id=run.id,
+                        lease_token=None,
+                        lease_expires_at=None,
+                        update_time=now,
+                    )
+                    .returning(SessionInboxEvent.id)
+                    .execution_options(synchronize_session=False)
+                )
+            ).all()
+        )
+    if consumed_ids or expired_count > 0:
         await bump_blackboard_revision(session_id=run.session_id, project_id=run.project_id)
     return len(consumed_ids)
 
@@ -337,10 +383,8 @@ async def ack_running_inbox_events(db: AsyncSession, run: AgentRun, event_ids: S
 async def consume_running_inbox_events(db: AsyncSession, run: AgentRun) -> list[dict[str, Any]]:
     """组合只读窥视与原子确认（供独立调用方/测试使用；主循环使用 peek + step-commit 同事务 ack）。"""
     items = await peek_running_inbox_events(db, run)
-    if not items:
-        return []
     acked = await ack_running_inbox_events(db, run, [str(item["id"]) for item in items])
-    return items if acked > 0 else []
+    return items if (items and acked > 0) else []
 
 
 async def claim_due_session_inbox_batch(

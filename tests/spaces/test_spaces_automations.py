@@ -224,7 +224,6 @@ async def test_space_automation_lifecycle_broadcasts_artifacts_and_personal_isol
         async with env.sessions.begin() as db:
             claimed = await claim_run(db, run_id)
             assert claimed.lease_token is not None
-            lease_tok = claimed.lease_token
             interrupt = await persist_interrupt(
                 db,
                 run_id,

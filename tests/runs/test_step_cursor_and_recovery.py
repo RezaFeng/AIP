@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 from pathlib import Path
+from typing import Any
 
 from pydantic import BaseModel
 from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart, UserPromptPart
@@ -372,7 +373,10 @@ async def test_p1_04_failover_blocks_repeated_unknown_write_same_and_new_call_id
 
 @pytest.mark.anyio
 async def test_p1_05_approval_resume_rejects_unknown_cursor_and_post_approval_crash_recovers(tmp_path: Path) -> None:
-    """P1-05 反例回归：(a) 审批恢复遇到未知游标版本 999 必须在副作用前失败关闭为 checkpoint_error；(b) 审批已决认领后未提交下一步即崩溃，恢复必须保活中断并可再次续跑完成。"""
+    """P1-05 反例回归：
+    (a) 审批恢复遇到未知游标版本 999 必须在副作用前失败关闭为 checkpoint_error；
+    (b) 审批已决认领后未提交下一步即崩溃，恢复必须保活中断并可再次续跑完成。
+    """
     engine = create_test_sqlite_engine(tmp_path / "p1-05-approval-cursor.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     exec_calls: list[str] = []
@@ -423,7 +427,8 @@ async def test_p1_05_approval_resume_rejects_unknown_cursor_and_post_approval_cr
         assert resumed_999.failure_code == "checkpoint_error"
         assert exec_calls == []
 
-        # (b) 审批已决 -> Worker 1 认领恢复 (RUNNING, checkpoint_id=S_wait) -> 下一步未提交即崩溃 -> recover_orphaned_run 恢复为 INTERRUPTED -> Worker 2 续跑完成
+        # (b) 审批已决 -> Worker 1 认领恢复 (RUNNING, checkpoint_id=S_wait)
+        #     -> 下一步未提交即崩溃 -> recover_orphaned_run 恢复为 INTERRUPTED -> Worker 2 续跑完成
         async with sessions.begin() as db:
             await register_worker(db, "w-post-approve-dead", max_concurrency=2)
             r_ok = await create_run(db, 1, input_text="审批后崩溃恢复")
