@@ -30,7 +30,7 @@ from app.core.enums.run import (
     RunState,
     RunTriggerSource,
 )
-from app.core.enums.tool import BuiltinCapability, RecoveryPolicy, ToolEffect
+from app.core.enums.tool import BuiltinCapability, RecoveryPolicy, ToolActionDomain, ToolEffect
 from app.core.settings import ArtifactStorageSettings, RunRuntimeSettings
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
@@ -52,10 +52,12 @@ from app.services.runs.lifecycle import (
 )
 from app.services.runs.queries import load_run_user_message_and_attachments
 from app.services.runs.streaming.sse import bump_blackboard_revision
+from app.services.tools.authorization import ToolDefinition
 from app.services.tools.registry import (
     ToolCatalogEntry,
     ToolContext,
     ToolSpec,
+    build_tool_spec,
     make_native_tool,
 )
 
@@ -1307,20 +1309,24 @@ def make_delegation_spec(
     prompt_fragment: str | None = None,
     exclusive_scope: Literal["turn", "action"] | None = "action",
 ) -> ToolSpec:
-    return ToolSpec(
-        name=entry.model_name,
+    return build_tool_spec(
+        ToolDefinition(
+            name=entry.model_name,
+            effect=ToolEffect.READ,
+            recovery=RecoveryPolicy.IDEMPOTENT,
+            call_kind=RunCallKind.TOOL,
+            display_name=entry.display_name,
+            prompt_group=entry.prompt_group,
+            prompt_fragment=prompt_fragment,
+            consumes_tool_budget=False,
+            uses_execution_slot=False,
+            exclusive_scope=exclusive_scope,
+            action_domain=ToolActionDomain.CONTROL_PLANE,
+        ),
         factory=fn,
         enabled=lambda cur: cur.id == run_id,
-        requires_approval=False,
-        effect=ToolEffect.READ,
-        recovery=RecoveryPolicy.IDEMPOTENT,
-        call_kind=RunCallKind.TOOL,
-        display_name=entry.display_name,
-        prompt_group=entry.prompt_group,
-        prompt_fragment=prompt_fragment,
-        consumes_tool_budget=False,
-        uses_execution_slot=False,
-        exclusive_scope=exclusive_scope,
+        resource_type="delegation",
+        resource_id=run_id,
     )
 
 

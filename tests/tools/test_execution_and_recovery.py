@@ -217,7 +217,6 @@ async def test_uncertain_write_timeout_revokes_session_grant_and_raises_tool_fai
                 requires_approval=True,
                 effect=ToolEffect.WRITE,
                 recovery=RecoveryPolicy.MANUAL,
-                policy_verified=True,
             )
             write_spec = resolved_toolset([write_tool]).tool_specs["mcp_9_create_order"]
 

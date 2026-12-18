@@ -63,12 +63,15 @@ from app.services.projects.service import (
     register_project_counts_provider,
     register_project_delete_listener,
 )
+from app.core.enums.tool import ToolAuthReason
+from app.core.security import has_tenant_membership_records
 from app.services.runs.hooks import (
     ContextDocumentItem,
     RunContextContribution,
     register_interrupt_persisted_listener,
     register_interrupt_resolved_listener,
     register_run_context_provider,
+    register_run_execution_policy,
     register_run_state_listener,
 )
 from app.services.runs.lifecycle import TERMINAL_STATES, RunConflictError
@@ -76,6 +79,7 @@ from app.services.runs.streaming.bus import notify_worker_wakeup
 from app.services.sessions.execution import create_session_run
 from app.services.sessions.service import create_automation_session, sync_automation_session_project
 from app.services.tools.approval import register_approval_policy_store, register_approval_preview_provider
+from app.services.tools.authorization import DomainExecutionFact, register_run_execution_fact_provider
 from app.services.tools.registry import register_tool_source
 from app.services.automations.tool_source import (
     CREATE_AUTOMATION_ENTRY,
@@ -1531,6 +1535,38 @@ async def _on_tenant_member_deactivated(db: AsyncSession, tenant_id: int, user_i
     )
 
 
+async def _automation_run_execution_fact_provider(db: AsyncSession, run: AgentRun) -> DomainExecutionFact | None:
+    if run.automation_id is None:
+        return None
+    auto = await db.get(Automation, run.automation_id)
+    if auto is None or auto.is_deleted != 0:
+        return DomainExecutionFact(
+            allowed=False,
+            denial_reason=ToolAuthReason.RESOURCE_UNBOUND,
+            denial_message="所属自动化规则不存在或已删除",
+        )
+    owner = await db.get(Admin, auto.owner_id)
+    if owner is None or owner.is_deleted != 0 or owner.status != 1:
+        return DomainExecutionFact(
+            allowed=False,
+            denial_reason=ToolAuthReason.AUTOMATION_OWNER_INACTIVE,
+            denial_message="自动化规则所有者账号已停用",
+        )
+    if not await is_active_tenant_member(db, int(run.tenant_id), int(auto.owner_id)):
+        if await has_tenant_membership_records(db, int(run.tenant_id)):
+            return DomainExecutionFact(
+                allowed=False,
+                denial_reason=ToolAuthReason.AUTOMATION_OWNER_INACTIVE,
+                denial_message="自动化规则所有者在当前租户中已停用",
+            )
+    return DomainExecutionFact(allowed=True)
+
+
+async def _automation_run_execution_policy(db: AsyncSession, run: AgentRun) -> bool | None:
+    fact = await _automation_run_execution_fact_provider(db, run)
+    return None if fact is None else fact.allowed
+
+
 def register_automation_plugins(*, settings: AutomationSettings | None = None) -> None:
     """将自动化领域的所有插件单向注册到工具、审批、运行、项目工作区、成员生命周期与智能体钩子。"""
     max_failures = max(1, int((settings or AutomationSettings()).max_consecutive_failures))
@@ -1544,6 +1580,8 @@ def register_automation_plugins(*, settings: AutomationSettings | None = None) -
     register_interrupt_persisted_listener(AUTOMATION_PLUGIN_NAME, _on_interrupt_persisted)
     register_interrupt_resolved_listener(AUTOMATION_PLUGIN_NAME, _on_interrupt_resolved)
     register_run_context_provider(AUTOMATION_PLUGIN_NAME, _automation_run_context_provider)
+    register_run_execution_policy(AUTOMATION_PLUGIN_NAME, _automation_run_execution_policy)
+    register_run_execution_fact_provider(AUTOMATION_PLUGIN_NAME, _automation_run_execution_fact_provider)
     register_tool_source(AUTOMATION_PLUGIN_NAME, AutomationToolSource())
     for entry in (
         CREATE_AUTOMATION_ENTRY,

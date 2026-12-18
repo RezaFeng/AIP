@@ -21,7 +21,7 @@ from pydantic_ai_harness import Skills
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.run import RunCallKind
-from app.core.enums.tool import RecoveryPolicy, ToolEffect
+from app.core.enums.tool import RecoveryPolicy, ToolActionDomain, ToolEffect
 from app.models.run import AgentRun
 from app.services.sandbox.sessions import (
     register_referenced_skill_hash_loader,
@@ -36,10 +36,12 @@ from app.services.skills.bindings import (
     load_run_mounted_skill_dirs,
     load_sandbox_skill_mounts,
 )
+from app.services.tools.authorization import ToolDefinition
 from app.services.tools.registry import (
     ToolCatalogEntry,
     ToolSourceContext,
     ToolSpec,
+    build_tool_spec,
     register_tool_source,
     supports_tools,
 )
@@ -200,19 +202,25 @@ class SkillToolSource:
         if not await list_run_mounted_skill_ids(db, run.id):
             return ()
         return tuple(
-            ToolSpec(
-                name=entry.model_name,
+            build_tool_spec(
+                ToolDefinition(
+                    name=entry.model_name,
+                    effect=ToolEffect.READ,
+                    recovery=RecoveryPolicy.SAFE,
+                    call_kind=RunCallKind.SKILL,
+                    display_name=entry.display_name,
+                    prompt_group=entry.prompt_group,
+                    consumes_tool_budget=False,
+                    uses_execution_slot=False,
+                    control_plane=True,
+                    action_domain=ToolActionDomain.CONTROL_PLANE,
+                ),
                 factory=None,
                 enabled=lambda current: current.id == run.id,
-                requires_approval=False,
-                effect=ToolEffect.READ,
-                recovery=RecoveryPolicy.SAFE,
-                call_kind=RunCallKind.SKILL,
-                display_name=entry.display_name,
-                prompt_group=entry.prompt_group,
-                consumes_tool_budget=False,
-                uses_execution_slot=False,
-                control_plane=True,
+                run=run,
+                facts=context.policy_facts,
+                resource_type="skill",
+                resource_id=run.id,
                 require_active_on_resolve=False,
             )
             for entry in (_LOAD_CAPABILITY_ENTRY, _READ_SKILL_FILE_ENTRY)

@@ -10,11 +10,12 @@ from pydantic_ai.tools import Tool
 from pydantic_ai_harness import Shell
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums.tool import BuiltinCapability, RecoveryPolicy, SandboxBackendMode, ToolEffect
+from app.core.enums.tool import BuiltinCapability, RecoveryPolicy, SandboxBackendMode, ToolActionDomain, ToolEffect
 from app.core.settings import AppSettings
 from app.models.run import AgentRun
 from app.services.artifacts.access import normalize_extra_input_ids
 from app.services.sandbox.contract import SandboxConfigurationError, SandboxExecutionError
+from app.services.tools.authorization import ToolDefinition
 from app.services.tools.builtin.workspace import is_readonly_workspace_run
 from app.services.tools.execution import effective_tool_timeout
 from app.services.tools.registry import (
@@ -22,6 +23,7 @@ from app.services.tools.registry import (
     ToolContext,
     ToolSourceContext,
     ToolSpec,
+    build_tool_spec,
     make_native_tool,
     supports_tools,
 )
@@ -245,18 +247,23 @@ class CodeExecutionToolSource:
             else ToolEffect.WRITE
         )
         specs: list[ToolSpec] = [
-            ToolSpec(
-                name=_EXECUTE_PYTHON_ENTRY.model_name,
+            build_tool_spec(
+                ToolDefinition(
+                    name=_EXECUTE_PYTHON_ENTRY.model_name,
+                    effect=py_effect,
+                    recovery=RecoveryPolicy.IDEMPOTENT,
+                    display_name=_EXECUTE_PYTHON_ENTRY.display_name,
+                    prompt_group=_EXECUTE_PYTHON_ENTRY.prompt_group,
+                    timeout_cap=_code_sandbox_timeout_cap,
+                    uses_execution_slot=True,
+                    action_domain=ToolActionDomain.EPHEMERAL_SANDBOX,
+                ),
                 factory=(lambda ctx: code_execution_tool(ctx, readonly=True)) if readonly else code_execution_tool,
                 enabled=lambda current: current.model_id is not None and BuiltinCapability.CODE_EXECUTION.value in (current.agent_builtin_capabilities or ()),
-                requires_approval=False,
-                effect=py_effect,
-                recovery=RecoveryPolicy.IDEMPOTENT,
-                staged=True,
-                display_name=_EXECUTE_PYTHON_ENTRY.display_name,
-                prompt_group=_EXECUTE_PYTHON_ENTRY.prompt_group,
-                timeout_cap=_code_sandbox_timeout_cap,
-                uses_execution_slot=True,
+                run=run,
+                facts=context.policy_facts,
+                resource_type="sandbox",
+                resource_id=run.id,
             ),
         ]
         if not readonly:
@@ -264,21 +271,26 @@ class CodeExecutionToolSource:
             for entry in shell_entries:
                 is_check = entry.model_name == "check_command"
                 specs.append(
-                    ToolSpec(
-                        name=entry.model_name,
+                    build_tool_spec(
+                        ToolDefinition(
+                            name=entry.model_name,
+                            effect=ToolEffect.READ if is_check else ToolEffect.WRITE,
+                            recovery=RecoveryPolicy.SAFE if is_check else RecoveryPolicy.IDEMPOTENT,
+                            display_name=entry.display_name,
+                            prompt_group=entry.prompt_group,
+                            timeout_cap=_code_sandbox_timeout_cap,
+                            uses_execution_slot=True,
+                            action_domain=ToolActionDomain.EPHEMERAL_SANDBOX,
+                        ),
                         factory=None,
                         enabled=lambda current: (
                             current.model_id is not None and BuiltinCapability.CODE_EXECUTION.value in (current.agent_builtin_capabilities or ())
                         ),
-                        requires_approval=False,
-                        effect=ToolEffect.READ if is_check else ToolEffect.WRITE,
-                        recovery=RecoveryPolicy.SAFE if is_check else RecoveryPolicy.IDEMPOTENT,
-                        staged=True,
-                        display_name=entry.display_name,
-                        prompt_group=entry.prompt_group,
-                        timeout_cap=_code_sandbox_timeout_cap,
+                        run=run,
+                        facts=context.policy_facts,
+                        resource_type="sandbox",
+                        resource_id=run.id,
                         require_active_on_resolve=False,
-                        uses_execution_slot=True,
                     ),
                 )
         return tuple(specs)

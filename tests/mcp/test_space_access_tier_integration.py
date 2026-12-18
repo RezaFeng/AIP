@@ -31,7 +31,7 @@ from app.services.mcp.tool_source import McpToolSource, mcp_session_grant_token
 from app.services.spaces.timeline import compute_space_run_access
 from app.services.tools.assembly import make_worker_tool_resolver
 from app.services.tools.call_runner import run_governed_tool_call
-from app.services.tools.registry import READ_ONLY_DESCRIPTION_SUFFIX, ToolSourceContext, ToolSpec, resolve_run_access_tier
+from app.services.tools.registry import READ_ONLY_DESCRIPTION_SUFFIX, ToolSourceContext, resolve_run_access_tier
 from tests.support.v2 import TestUserSpec, v2_test_env
 
 
@@ -96,7 +96,7 @@ async def test_builtin_space_write_tools_follow_unified_three_tiers(tmp_path: Pa
                 "delete_automation",
             }
             assert resolved_cw.interrupt_on.get("create_automation") is True
-            assert resolved_cw.tool_specs["create_automation"].write_blocked is False
+            assert resolved_cw.tool_specs["create_automation"].decision.is_denied is False
 
         # 2) auto_approve：4 个写工具免审批直通（interrupt_on 为空）
         async with env.sessions.begin() as db:
@@ -108,8 +108,8 @@ async def test_builtin_space_write_tools_follow_unified_three_tiers(tmp_path: Pa
             assert run_obj is not None
             resolved_auto = await resolver(db, run_obj)
             assert resolved_auto.interrupt_on == {}
-            assert resolved_auto.tool_specs["create_automation"].policy_verified is True
-            assert resolved_auto.tool_specs["create_automation"].write_blocked is False
+            assert resolved_auto.tool_specs["create_automation"].decision.is_allowed is True
+            assert resolved_auto.tool_specs["create_automation"].decision.is_denied is False
 
         # 3) ambient_access_tier=read_only：5 个工具全可见（V1），描述带只读提示，不弹审批，调用直接返回拒绝 JSON
         async with env.sessions.begin() as db:
@@ -122,7 +122,7 @@ async def test_builtin_space_write_tools_follow_unified_three_tiers(tmp_path: Pa
             assert run_obj is not None and model is not None
             resolved_ro = await resolver(db, run_obj)
             assert resolved_ro.interrupt_on == {}
-            assert resolved_ro.tool_specs["create_automation"].write_blocked is True
+            assert resolved_ro.tool_specs["create_automation"].decision.is_denied is True
             tools_by_name = {t.name: t for t in resolved_ro.tools}
             assert READ_ONLY_DESCRIPTION_SUFFIX in (tools_by_name["create_automation"].description or "")
             assert READ_ONLY_DESCRIPTION_SUFFIX not in (tools_by_name["list_automations"].description or "")
@@ -406,15 +406,21 @@ async def test_p0_midrun_space_tightening_subagent_inheritance_and_automation_gu
             handler_called = True
             return "executed"
 
-        builtin_write_spec = ToolSpec(
-            name="create_automation",
+        from app.core.enums.tool import ToolActionDomain
+        from app.services.tools.authorization import ToolDefinition
+        from app.services.tools.registry import build_tool_spec
+
+        builtin_write_spec = build_tool_spec(
+            ToolDefinition(
+                name="create_automation",
+                effect=ToolEffect.WRITE,
+                recovery=RecoveryPolicy.MANUAL,
+                display_name="创建自动化",
+                action_domain=ToolActionDomain.PERSISTENT_ACTION,
+                default_requires_approval=False,
+            ),
             factory=None,
             enabled=lambda _r: True,
-            requires_approval=False,
-            policy_verified=True,
-            effect=ToolEffect.WRITE,
-            recovery=RecoveryPolicy.MANUAL,
-            display_name="创建自动化",
         )
         out_raw = await run_governed_tool_call(
             sessions=env.sessions,

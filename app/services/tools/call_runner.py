@@ -14,12 +14,19 @@ from pydantic_ai.tools import ToolDenied
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.run import RunCallFailure, RunCallKind, call_failure_message
-from app.core.enums.tool import ToolApprovalMode, ToolEffect, ToolFeedbackFailure, ToolKind
+from app.core.enums.tool import ToolEffect, ToolFeedbackFailure, ToolKind
+from app.core.security import ExecutionPrincipal
 from app.core.settings import AppSettings
 from app.models.run import AgentRun
-from app.services.agents.service import can_execute_run_agent
 from app.services.runs.lifecycle import RunConflictError
 from app.services.tools.approval import revoke_session_tool_grant
+from app.services.tools.authorization import (
+    ToolAuthorizationDecision,
+    build_auth_denial_json,
+    compose_tool_authorization,
+    resolve_run_policy_facts,
+    tighten_authorization_decisions,
+)
 from app.services.tools.execution import (
     RemoteCallTimeoutError,
     RemoteToolError,
@@ -40,8 +47,6 @@ from app.services.tools.registry import (
     ToolContext,
     ToolSpec,
     bind_tool_context,
-    build_read_only_refusal_json,
-    resolve_run_access_tier,
 )
 
 _RETRYABLE_TOOL_FAILURES = frozenset(
@@ -267,26 +272,39 @@ async def _execute_governed_call(
     exec_started = time.perf_counter()
     owner_id = 0
 
-    blocked_by_readonly = False
+    denied_decision: ToolAuthorizationDecision | None = None
+    execution_principal: ExecutionPrincipal | None = None
     async with sessions.begin() as db:
         run = await db.get(AgentRun, run_id)
-        if run is None or not await can_execute_run_agent(db, run):
+        if run is None:
             raise PermissionError("运行授权已失效")
+        facts = await resolve_run_policy_facts(db, run, settings=settings)
+        execution_principal = facts.principal
+        if not facts.principal_active:
+            raise PermissionError(facts.principal_denial_message or "运行授权已失效")
         owner_id = run.owner_id
-        if spec is not None and spec.effect == ToolEffect.WRITE:
-            if spec.write_blocked:
-                blocked_by_readonly = True
-            elif (
-                spec.respects_access_tier
-                and not spec.staged
-                and spec.tool_kind != ToolKind.MCP
-                and run.space_id is not None
-                and await resolve_run_access_tier(db, run) == ToolApprovalMode.READ_ONLY.value
-            ):
-                blocked_by_readonly = True
-        if not blocked_by_readonly:
+        if spec is not None:
+            if spec.decision.is_denied:
+                denied_decision = spec.decision
+            elif spec.tool_kind != ToolKind.MCP:
+                live_decision = compose_tool_authorization(
+                    spec.definition,
+                    principal=facts.principal,
+                    facts=facts,
+                )
+                effective_decision = tighten_authorization_decisions(spec.decision, live_decision)
+                if effective_decision.is_denied:
+                    denied_decision = effective_decision
+        if denied_decision is None:
             active_run_verified = (
-                await ToolContext(sessions, run.id, run.owner_id, lease_token, settings=settings).check_active(
+                await ToolContext(
+                    sessions,
+                    run.id,
+                    run.owner_id,
+                    lease_token,
+                    settings=settings,
+                    principal=execution_principal,
+                ).check_active(
                     db,
                     enabled=lambda _current: True,
                     run=run,
@@ -312,7 +330,7 @@ async def _execute_governed_call(
                     call_timeout = auth.call_timeout
                 verified_snapshot = auth.verified_snapshot
 
-    if blocked_by_readonly:
+    if denied_decision is not None:
         blocked_duration_ms = round((time.perf_counter() - exec_started) * 1000)
         if spec is not None:
             record_tool_execution_metric(
@@ -324,7 +342,7 @@ async def _execute_governed_call(
                 duration_ms=blocked_duration_ms,
                 owner_id=owner_id,
             )
-        return build_read_only_refusal_json(display_name)
+        return build_auth_denial_json(denied_decision, display_name)
 
     try:
         if args_error is not None:
@@ -342,6 +360,7 @@ async def _execute_governed_call(
             settings=settings,
             active_call_id=tool_call_id,
             runtime=tool_runtime,
+            principal=execution_principal,
         )
         outer_timeout = call_timeout + 10 if (spec is not None and spec.timeout_cap is not None) else call_timeout
         with bind_tool_context(invoke_ctx):

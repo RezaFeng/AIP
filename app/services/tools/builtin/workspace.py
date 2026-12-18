@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.artifact import ArtifactVisibility
 from app.core.enums.model import ModelCapability
-from app.core.enums.tool import BuiltinCapability, RecoveryPolicy, ToolEffect
+from app.core.enums.tool import BuiltinCapability, RecoveryPolicy, ToolActionDomain, ToolEffect
 from app.core.settings import AppSettings
 from app.models.run import AgentRun
 from app.services.artifacts.codecs import (
@@ -41,11 +41,13 @@ from app.services.sandbox.workspace import (
     resolve_run_skill_path_authority,
     wrap_run_workspace,
 )
+from app.services.tools.authorization import ToolDefinition
 from app.services.tools.registry import (
     ToolCatalogEntry,
     ToolContext,
     ToolSourceContext,
     ToolSpec,
+    build_tool_spec,
     make_native_tool,
     supports_tools,
 )
@@ -718,75 +720,101 @@ class WorkspaceToolSource:
             return ()
         readonly = is_readonly_workspace_run(run)
         specs: list[ToolSpec] = [
-            ToolSpec(
-                name=entry.model_name,
+            build_tool_spec(
+                ToolDefinition(
+                    name=entry.model_name,
+                    effect=ToolEffect.READ,
+                    recovery=RecoveryPolicy.SAFE,
+                    display_name=entry.display_name,
+                    prompt_group=entry.prompt_group,
+                    uses_execution_slot=False,
+                    action_domain=ToolActionDomain.EPHEMERAL_SANDBOX,
+                ),
                 factory=None,
                 enabled=lambda current: current.id == run.id,
-                requires_approval=False,
-                effect=ToolEffect.READ,
-                recovery=RecoveryPolicy.SAFE,
-                display_name=entry.display_name,
-                prompt_group=entry.prompt_group,
+                run=run,
+                facts=context.policy_facts,
+                resource_type="workspace",
+                resource_id=run.id,
                 require_active_on_resolve=False,
-                uses_execution_slot=False,
             )
             for entry in _NATIVE_FS_READ_ENTRIES
         ]
         if readonly:
             return tuple(specs)
         specs.extend(
-            ToolSpec(
-                name=entry.model_name,
+            build_tool_spec(
+                ToolDefinition(
+                    name=entry.model_name,
+                    effect=ToolEffect.WRITE,
+                    recovery=RecoveryPolicy.IDEMPOTENT,
+                    display_name=entry.display_name,
+                    prompt_group=entry.prompt_group,
+                    uses_execution_slot=False,
+                    action_domain=ToolActionDomain.EPHEMERAL_SANDBOX,
+                ),
                 factory=None,
                 enabled=lambda current: current.id == run.id,
-                requires_approval=False,
-                effect=ToolEffect.WRITE,
-                recovery=RecoveryPolicy.IDEMPOTENT,
-                staged=True,
-                display_name=entry.display_name,
-                prompt_group=entry.prompt_group,
+                run=run,
+                facts=context.policy_facts,
+                resource_type="workspace",
+                resource_id=run.id,
                 require_active_on_resolve=False,
-                uses_execution_slot=False,
             )
             for entry in _NATIVE_FS_WRITE_ENTRIES
         )
         specs.extend(
             (
-                ToolSpec(
-                    name=_DELETE_WORKSPACE_ENTRY.model_name,
+                build_tool_spec(
+                    ToolDefinition(
+                        name=_DELETE_WORKSPACE_ENTRY.model_name,
+                        effect=ToolEffect.WRITE,
+                        recovery=RecoveryPolicy.IDEMPOTENT,
+                        display_name=_DELETE_WORKSPACE_ENTRY.display_name,
+                        prompt_group=_DELETE_WORKSPACE_ENTRY.prompt_group,
+                        uses_execution_slot=False,
+                        action_domain=ToolActionDomain.EPHEMERAL_SANDBOX,
+                    ),
                     factory=delete_workspace_file_tool,
                     enabled=lambda current: current.id == run.id,
-                    requires_approval=False,
-                    effect=ToolEffect.WRITE,
-                    recovery=RecoveryPolicy.IDEMPOTENT,
-                    staged=True,
-                    display_name=_DELETE_WORKSPACE_ENTRY.display_name,
-                    prompt_group=_DELETE_WORKSPACE_ENTRY.prompt_group,
-                    uses_execution_slot=False,
+                    run=run,
+                    facts=context.policy_facts,
+                    resource_type="workspace",
+                    resource_id=run.id,
                 ),
-                ToolSpec(
-                    name=_MOVE_WORKSPACE_ENTRY.model_name,
+                build_tool_spec(
+                    ToolDefinition(
+                        name=_MOVE_WORKSPACE_ENTRY.model_name,
+                        effect=ToolEffect.WRITE,
+                        recovery=RecoveryPolicy.IDEMPOTENT,
+                        display_name=_MOVE_WORKSPACE_ENTRY.display_name,
+                        prompt_group=_MOVE_WORKSPACE_ENTRY.prompt_group,
+                        uses_execution_slot=False,
+                        action_domain=ToolActionDomain.EPHEMERAL_SANDBOX,
+                    ),
                     factory=move_workspace_file_tool,
                     enabled=lambda current: current.id == run.id,
-                    requires_approval=False,
-                    effect=ToolEffect.WRITE,
-                    recovery=RecoveryPolicy.IDEMPOTENT,
-                    staged=True,
-                    display_name=_MOVE_WORKSPACE_ENTRY.display_name,
-                    prompt_group=_MOVE_WORKSPACE_ENTRY.prompt_group,
-                    uses_execution_slot=False,
+                    run=run,
+                    facts=context.policy_facts,
+                    resource_type="workspace",
+                    resource_id=run.id,
                 ),
-                ToolSpec(
-                    name=_PRESENT_FILES_ENTRY.model_name,
+                build_tool_spec(
+                    ToolDefinition(
+                        name=_PRESENT_FILES_ENTRY.model_name,
+                        effect=ToolEffect.WRITE,
+                        recovery=RecoveryPolicy.IDEMPOTENT,
+                        display_name=_PRESENT_FILES_ENTRY.display_name,
+                        prompt_group=_PRESENT_FILES_ENTRY.prompt_group,
+                        uses_execution_slot=False,
+                        action_domain=ToolActionDomain.EPHEMERAL_SANDBOX,
+                    ),
                     factory=present_files_tool,
                     enabled=lambda current: current.id == run.id,
-                    requires_approval=False,
-                    effect=ToolEffect.WRITE,
-                    recovery=RecoveryPolicy.IDEMPOTENT,
-                    staged=True,
-                    display_name=_PRESENT_FILES_ENTRY.display_name,
-                    prompt_group=_PRESENT_FILES_ENTRY.prompt_group,
-                    uses_execution_slot=False,
+                    run=run,
+                    facts=context.policy_facts,
+                    resource_type="workspace",
+                    resource_id=run.id,
                 ),
             )
         )

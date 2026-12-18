@@ -21,7 +21,7 @@ from app.core.enums.agent import AgentDelegationMode, AgentWorkspaceMode
 from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelCapability
 from app.core.enums.run import RunCallKind, RunExecutionMode, RunState, RunTriggerSource
-from app.core.enums.tool import RecoveryPolicy, ToolEffect
+from app.core.enums.tool import RecoveryPolicy, ToolActionDomain, ToolEffect
 from app.core.settings import McpSettings, RunRuntimeSettings
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
@@ -80,14 +80,15 @@ from app.services.sessions.service import (
     validate_session_model,
 )
 from app.services.skills.bindings import snapshot_run_skills
+from app.services.tools.authorization import ToolDefinition
 from app.services.tools.registry import (
     ToolCatalogEntry,
     ToolContext,
     ToolSourceContext,
     ToolSpec,
+    build_tool_spec,
     make_native_tool,
     register_tool_source,
-    resolve_builtin_write_policy,
     resolve_run_access_tier,
     snapshot_run_tools,
     supports_tools,
@@ -760,62 +761,82 @@ class WorkspaceTaskToolSource:
         effective_tier = (
             context.access_tier if context.access_tier is not None else await resolve_run_access_tier(db, run)
         )
-        write_blocked, write_requires_approval, write_policy_verified = resolve_builtin_write_policy(
-            effective_tier,
-            default_requires_approval=False,
-            default_policy_verified=True,
-        )
-
-        list_spec = ToolSpec(
-            name=LIST_WORKSPACE_TASKS_ENTRY.model_name,
+        resource_id = run.space_id or run.project_id or run.id
+        list_spec = build_tool_spec(
+            ToolDefinition(
+                name=LIST_WORKSPACE_TASKS_ENTRY.model_name,
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.SAFE,
+                call_kind=RunCallKind.TOOL,
+                display_name=LIST_WORKSPACE_TASKS_ENTRY.display_name,
+                prompt_fragment=WORKSPACE_TASK_PROMPT_FRAGMENT,
+                prompt_group="workspace_tasks",
+                action_domain=ToolActionDomain.PERSISTENT_ACTION,
+            ),
             factory=_make_list_workspace_tasks_tool,
             enabled=lambda current: current.id == run.id,
-            requires_approval=False,
-            effect=ToolEffect.READ,
-            recovery=RecoveryPolicy.SAFE,
-            call_kind=RunCallKind.TOOL,
-            display_name=LIST_WORKSPACE_TASKS_ENTRY.display_name,
-            prompt_fragment=WORKSPACE_TASK_PROMPT_FRAGMENT,
-            prompt_group="workspace_tasks",
+            run=run,
+            facts=context.policy_facts,
+            access_tier=effective_tier,
+            resource_type="workspace_task",
+            resource_id=resource_id,
         )
-        dispatch_spec = ToolSpec(
-            name=DISPATCH_WORKSPACE_TASK_ENTRY.model_name,
+        dispatch_spec = build_tool_spec(
+            ToolDefinition(
+                name=DISPATCH_WORKSPACE_TASK_ENTRY.model_name,
+                effect=ToolEffect.WRITE,
+                recovery=RecoveryPolicy.MANUAL,
+                call_kind=RunCallKind.TOOL,
+                display_name=DISPATCH_WORKSPACE_TASK_ENTRY.display_name,
+                action_domain=ToolActionDomain.ORCHESTRATION_DISPATCH,
+                default_requires_approval=False,
+            ),
             factory=_make_dispatch_workspace_task_tool,
             enabled=lambda current: current.id == run.id,
-            requires_approval=False,
-            effect=ToolEffect.WRITE,
-            recovery=RecoveryPolicy.MANUAL,
-            policy_verified=True,
-            respects_access_tier=False,
-            call_kind=RunCallKind.TOOL,
-            display_name=DISPATCH_WORKSPACE_TASK_ENTRY.display_name,
+            run=run,
+            facts=context.policy_facts,
+            access_tier=effective_tier,
+            resource_type="workspace_task",
+            resource_id=resource_id,
         )
         return (
             list_spec,
             dispatch_spec,
-            ToolSpec(
-                name=UPDATE_QUEUED_WORKSPACE_TASK_ENTRY.model_name,
+            build_tool_spec(
+                ToolDefinition(
+                    name=UPDATE_QUEUED_WORKSPACE_TASK_ENTRY.model_name,
+                    effect=ToolEffect.WRITE,
+                    recovery=RecoveryPolicy.MANUAL,
+                    call_kind=RunCallKind.TOOL,
+                    display_name=UPDATE_QUEUED_WORKSPACE_TASK_ENTRY.display_name,
+                    action_domain=ToolActionDomain.PERSISTENT_ACTION,
+                    default_requires_approval=False,
+                ),
                 factory=_make_update_queued_workspace_task_tool,
                 enabled=lambda current: current.id == run.id,
-                requires_approval=write_requires_approval,
-                effect=ToolEffect.WRITE,
-                recovery=RecoveryPolicy.MANUAL,
-                policy_verified=write_policy_verified,
-                write_blocked=write_blocked,
-                call_kind=RunCallKind.TOOL,
-                display_name=UPDATE_QUEUED_WORKSPACE_TASK_ENTRY.display_name,
+                run=run,
+                facts=context.policy_facts,
+                access_tier=effective_tier,
+                resource_type="workspace_task",
+                resource_id=resource_id,
             ),
-            ToolSpec(
-                name=CANCEL_WORKSPACE_TASK_ENTRY.model_name,
+            build_tool_spec(
+                ToolDefinition(
+                    name=CANCEL_WORKSPACE_TASK_ENTRY.model_name,
+                    effect=ToolEffect.WRITE,
+                    recovery=RecoveryPolicy.MANUAL,
+                    call_kind=RunCallKind.TOOL,
+                    display_name=CANCEL_WORKSPACE_TASK_ENTRY.display_name,
+                    action_domain=ToolActionDomain.PERSISTENT_ACTION,
+                    default_requires_approval=False,
+                ),
                 factory=_make_cancel_workspace_task_tool,
                 enabled=lambda current: current.id == run.id,
-                requires_approval=write_requires_approval,
-                effect=ToolEffect.WRITE,
-                recovery=RecoveryPolicy.MANUAL,
-                policy_verified=write_policy_verified,
-                write_blocked=write_blocked,
-                call_kind=RunCallKind.TOOL,
-                display_name=CANCEL_WORKSPACE_TASK_ENTRY.display_name,
+                run=run,
+                facts=context.policy_facts,
+                access_tier=effective_tier,
+                resource_type="workspace_task",
+                resource_id=resource_id,
             ),
         )
 
@@ -1409,29 +1430,30 @@ class HandoffToolSource:
         effective_tier = (
             context.access_tier if context.access_tier is not None else await resolve_run_access_tier(db, run)
         )
-        write_blocked, write_requires_approval, write_policy_verified = resolve_builtin_write_policy(
-            effective_tier,
-            default_requires_approval=False,
-            default_policy_verified=True,
-        )
         fragment = _build_handoff_prompt_fragment(agent, targets)
         return (
-            ToolSpec(
-                name=HANDOFF_TO_AGENT_ENTRY.model_name,
+            build_tool_spec(
+                ToolDefinition(
+                    name=HANDOFF_TO_AGENT_ENTRY.model_name,
+                    effect=ToolEffect.WRITE,
+                    recovery=RecoveryPolicy.IDEMPOTENT,
+                    call_kind=RunCallKind.TOOL,
+                    display_name=HANDOFF_TO_AGENT_ENTRY.display_name,
+                    prompt_fragment=fragment,
+                    prompt_group="handoff",
+                    consumes_tool_budget=False,
+                    uses_execution_slot=False,
+                    exclusive_scope="turn",
+                    action_domain=ToolActionDomain.PERSISTENT_ACTION,
+                    default_requires_approval=False,
+                ),
                 factory=_make_handoff_to_agent_tool,
                 enabled=lambda current: current.id == run.id,
-                requires_approval=write_requires_approval,
-                effect=ToolEffect.WRITE,
-                recovery=RecoveryPolicy.IDEMPOTENT,
-                policy_verified=write_policy_verified,
-                write_blocked=write_blocked,
-                call_kind=RunCallKind.TOOL,
-                display_name=HANDOFF_TO_AGENT_ENTRY.display_name,
-                prompt_fragment=fragment,
-                prompt_group="handoff",
-                consumes_tool_budget=False,
-                uses_execution_slot=False,
-                exclusive_scope="turn",
+                run=run,
+                facts=context.policy_facts,
+                access_tier=effective_tier,
+                resource_type="agent",
+                resource_id=str(run.agent_id or ""),
             ),
         )
 

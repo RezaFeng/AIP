@@ -19,7 +19,7 @@ from app.core.enums.automation import (
     AutomationTriggerType,
 )
 from app.core.enums.run import RunCallKind
-from app.core.enums.tool import RecoveryPolicy, ToolEffect
+from app.core.enums.tool import RecoveryPolicy, ToolActionDomain, ToolEffect
 from app.core.settings import AutomationSettings
 from app.models.run import AgentRun
 from app.schemas.automation import (
@@ -38,13 +38,14 @@ from app.services.automations.service import (
     update_automation,
 )
 from app.services.automations.spec import DEFAULT_TIMEZONE, build_automation_tool_preview
+from app.services.tools.authorization import ToolDefinition
 from app.services.tools.registry import (
     ToolCatalogEntry,
     ToolContext,
     ToolSourceContext,
     ToolSpec,
+    build_tool_spec,
     make_native_tool,
-    resolve_builtin_write_policy,
     resolve_run_access_tier,
     supports_tools,
 )
@@ -549,70 +550,98 @@ class AutomationToolSource:
         effective_tier = (
             context.access_tier if context.access_tier is not None else await resolve_run_access_tier(db, run)
         )
-        write_blocked, requires_approval, policy_verified = resolve_builtin_write_policy(
-            effective_tier,
-            default_requires_approval=True,
-        )
-        list_spec = ToolSpec(
-            name=LIST_AUTOMATIONS_ENTRY.model_name,
+        resource_id = run.space_id or run.project_id or str(run.owner_id)
+        list_spec = build_tool_spec(
+            ToolDefinition(
+                name=LIST_AUTOMATIONS_ENTRY.model_name,
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.SAFE,
+                call_kind=RunCallKind.TOOL,
+                display_name=LIST_AUTOMATIONS_ENTRY.display_name,
+                prompt_fragment=AUTOMATION_PROMPT_FRAGMENT,
+                prompt_group="automations",
+                action_domain=ToolActionDomain.PERSISTENT_ACTION,
+            ),
             factory=_make_list_tool,
             enabled=lambda current: current.id == run.id,
-            requires_approval=False,
-            effect=ToolEffect.READ,
-            recovery=RecoveryPolicy.SAFE,
-            call_kind=RunCallKind.TOOL,
-            display_name=LIST_AUTOMATIONS_ENTRY.display_name,
-            prompt_fragment=AUTOMATION_PROMPT_FRAGMENT,
-            prompt_group="automations",
+            run=run,
+            facts=context.policy_facts,
+            access_tier=effective_tier,
+            resource_type="automation",
+            resource_id=resource_id,
         )
         return (
             list_spec,
-            ToolSpec(
-                name=CREATE_AUTOMATION_ENTRY.model_name,
+            build_tool_spec(
+                ToolDefinition(
+                    name=CREATE_AUTOMATION_ENTRY.model_name,
+                    effect=ToolEffect.WRITE,
+                    recovery=RecoveryPolicy.MANUAL,
+                    call_kind=RunCallKind.TOOL,
+                    display_name=CREATE_AUTOMATION_ENTRY.display_name,
+                    action_domain=ToolActionDomain.PERSISTENT_ACTION,
+                    default_requires_approval=True,
+                ),
                 factory=_make_create_tool,
                 enabled=lambda current: current.id == run.id,
-                requires_approval=requires_approval,
-                policy_verified=policy_verified,
-                write_blocked=write_blocked,
-                effect=ToolEffect.WRITE,
-                recovery=RecoveryPolicy.MANUAL,
-                call_kind=RunCallKind.TOOL,
-                display_name=CREATE_AUTOMATION_ENTRY.display_name,
+                run=run,
+                facts=context.policy_facts,
+                access_tier=effective_tier,
+                resource_type="automation",
+                resource_id=resource_id,
             ),
-            ToolSpec(
-                name=UPDATE_AUTOMATION_ENTRY.model_name,
+            build_tool_spec(
+                ToolDefinition(
+                    name=UPDATE_AUTOMATION_ENTRY.model_name,
+                    effect=ToolEffect.WRITE,
+                    recovery=RecoveryPolicy.MANUAL,
+                    call_kind=RunCallKind.TOOL,
+                    display_name=UPDATE_AUTOMATION_ENTRY.display_name,
+                    action_domain=ToolActionDomain.PERSISTENT_ACTION,
+                    default_requires_approval=True,
+                ),
                 factory=_make_update_tool,
                 enabled=lambda current: current.id == run.id,
-                requires_approval=requires_approval,
-                policy_verified=policy_verified,
-                write_blocked=write_blocked,
-                effect=ToolEffect.WRITE,
-                recovery=RecoveryPolicy.MANUAL,
-                call_kind=RunCallKind.TOOL,
-                display_name=UPDATE_AUTOMATION_ENTRY.display_name,
+                run=run,
+                facts=context.policy_facts,
+                access_tier=effective_tier,
+                resource_type="automation",
+                resource_id=resource_id,
             ),
-            ToolSpec(
-                name=TOGGLE_AUTOMATION_ENTRY.model_name,
+            build_tool_spec(
+                ToolDefinition(
+                    name=TOGGLE_AUTOMATION_ENTRY.model_name,
+                    effect=ToolEffect.WRITE,
+                    recovery=RecoveryPolicy.MANUAL,
+                    call_kind=RunCallKind.TOOL,
+                    display_name=TOGGLE_AUTOMATION_ENTRY.display_name,
+                    action_domain=ToolActionDomain.PERSISTENT_ACTION,
+                    default_requires_approval=True,
+                ),
                 factory=_make_toggle_tool,
                 enabled=lambda current: current.id == run.id,
-                requires_approval=requires_approval,
-                policy_verified=policy_verified,
-                write_blocked=write_blocked,
-                effect=ToolEffect.WRITE,
-                recovery=RecoveryPolicy.MANUAL,
-                call_kind=RunCallKind.TOOL,
-                display_name=TOGGLE_AUTOMATION_ENTRY.display_name,
+                run=run,
+                facts=context.policy_facts,
+                access_tier=effective_tier,
+                resource_type="automation",
+                resource_id=resource_id,
             ),
-            ToolSpec(
-                name=DELETE_AUTOMATION_ENTRY.model_name,
+            build_tool_spec(
+                ToolDefinition(
+                    name=DELETE_AUTOMATION_ENTRY.model_name,
+                    effect=ToolEffect.WRITE,
+                    recovery=RecoveryPolicy.MANUAL,
+                    call_kind=RunCallKind.TOOL,
+                    display_name=DELETE_AUTOMATION_ENTRY.display_name,
+                    action_domain=ToolActionDomain.PERSISTENT_ACTION,
+                    default_requires_approval=True,
+                ),
                 factory=_make_delete_tool,
                 enabled=lambda current: current.id == run.id,
-                requires_approval=requires_approval,
-                policy_verified=policy_verified,
-                write_blocked=write_blocked,
-                effect=ToolEffect.WRITE,
-                recovery=RecoveryPolicy.MANUAL,
-                call_kind=RunCallKind.TOOL,
-                display_name=DELETE_AUTOMATION_ENTRY.display_name,
+                run=run,
+                facts=context.policy_facts,
+                access_tier=effective_tier,
+                resource_type="automation",
+                resource_id=resource_id,
             ),
         )

@@ -2,7 +2,6 @@ from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-import json
 import re
 from typing import Any, Literal, Protocol, runtime_checkable
 
@@ -17,7 +16,15 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.enums.model import ModelCapability
 from app.core.enums.run import InterruptKind, RunCallKind, RunState
 from app.core.enums.skill import SkillActivityPhase
-from app.core.enums.tool import RecoveryPolicy, ToolApprovalMode, ToolEffect, ToolKind, narrow_access_tier
+from app.core.enums.tool import (
+    RecoveryPolicy,
+    ToolActionDomain,
+    ToolAuthOutcome,
+    ToolAuthReason,
+    ToolEffect,
+    ToolKind,
+)
+from app.core.security import ExecutionPrincipal, build_execution_principal_from_run
 from app.core.settings import AppSettings, McpSettings
 from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
@@ -25,6 +32,19 @@ from app.models.run import AgentRun
 from app.services.agents.service import can_execute_run_agent
 from app.services.providers.availability import effective_capabilities
 from app.services.sandbox.sessions import SandboxSessionManager
+from app.services.tools.authorization import (
+    RunAccessTierProvider,
+    ToolAuthorizationDecision,
+    ToolBinding,
+    ToolDefinition,
+    ToolPolicyFacts,
+    ToolSearchMetadata,
+    build_auth_denial_json,
+    compose_tool_authorization,
+    register_run_access_tier_provider,
+    resolve_run_access_tier,
+    unregister_run_access_tier_provider,
+)
 from app.services.tools.execution import (
     ToolExecutionRuntime,
     format_pydantic_validation_error,
@@ -35,34 +55,13 @@ READ_ONLY_DESCRIPTION_SUFFIX = "[当前仅只读权限，写操作不可执行]"
 
 
 def build_read_only_refusal_json(tool_label: str) -> str:
-    return json.dumps(
-        {
-            "blocked": True,
-            "reason": "read_only_permission",
-            "tool": tool_label,
-            "message": (
-                "当前运行处于只读权限（read_only），禁止执行写操作。"
-                "请告知用户当前为只读权限，如需执行请管理员将群/智能体或 MCP 连接权限调整为人工审批或自动审批。"
-            ),
-        },
-        ensure_ascii=False,
+    return build_auth_denial_json(
+        ToolAuthorizationDecision(
+            outcome=ToolAuthOutcome.DENY,
+            reason=ToolAuthReason.READ_ONLY_PERMISSION,
+        ),
+        tool_label,
     )
-
-
-def resolve_builtin_write_policy(
-    access_tier: str | None,
-    *,
-    default_requires_approval: bool,
-    default_policy_verified: bool = False,
-) -> tuple[bool, bool, bool]:
-    """将统一三档权限映射为内置写工具的 (write_blocked, requires_approval, policy_verified)。"""
-    if access_tier is None:
-        return False, default_requires_approval, default_policy_verified
-    if access_tier == ToolApprovalMode.READ_ONLY.value:
-        return True, False, False
-    if access_tier == ToolApprovalMode.AUTO_APPROVE.value:
-        return False, False, True
-    return False, default_requires_approval, default_policy_verified
 
 ToolContent = str | Sequence[str | BinaryContent]
 ToolExecutionOutput = str | Sequence[str | BinaryContent] | ToolReturn[Any]
@@ -97,15 +96,6 @@ class ToolCatalogEntry:
     prompt_group: str | None = None
 
 
-@dataclass(frozen=True, slots=True)
-class ToolSearchMetadata:
-    raw_name: str = ""
-    tool_id: int | None = None
-    tool_version: int | None = None
-    connection_id: int | None = None
-    remote_name: str = ""
-
-
 @dataclass(frozen=True)
 class ToolContext:
     sessions: async_sessionmaker[AsyncSession]
@@ -117,6 +107,7 @@ class ToolContext:
     active_call_id: str | None = None
     supports_vision: bool | None = None
     runtime: ToolExecutionRuntime = field(default_factory=ToolExecutionRuntime)
+    principal: ExecutionPrincipal | None = None
 
     def with_call_id(self, call_id: str | None) -> "ToolContext":
         return replace(self, active_call_id=call_id)
@@ -216,6 +207,7 @@ class ToolSourceContext:
     sandbox_manager: SandboxSessionManager | None = None
     settings: AppSettings = field(default_factory=AppSettings)
     access_tier: str | None = None
+    policy_facts: ToolPolicyFacts | None = None
     cache: dict[str, Any] = field(default_factory=dict)
 
 
@@ -292,35 +284,174 @@ def make_native_tool(
 
 @dataclass(frozen=True)
 class ToolSpec:
-    name: str
+    """运行期已绑定的工具规格：固有元数据归入 definition，资源身份/版本/凭据引用与授权决策归入 binding。"""
+
+    definition: ToolDefinition
+    binding: ToolBinding
     factory: Callable[[ToolContext], Tool[Any]] | None
     enabled: Callable[[AgentRun], bool]
-    requires_approval: bool
-    effect: ToolEffect
-    recovery: RecoveryPolicy
-    staged: bool = False
-    call_kind: RunCallKind = RunCallKind.TOOL
-    display_name: str | None = None
-    prompt_fragment: str | None = None
-    prompt_group: str | None = None
-    timeout_cap: Callable[[AppSettings], int] | None = None
-    defer_schema: bool = False
-    tool_id: int | None = None
-    tool_kind: ToolKind | None = None
-    policy_verified: bool = False
-    write_blocked: bool = False
-    respects_access_tier: bool = True
     require_active_on_resolve: bool = True
     is_available: Callable[[AsyncSession, AgentRun], Awaitable[bool]] | None = None
     authorize_call: ToolCallAuthorizer | None = None
     on_result: ToolResultHook | None = None
-    consumes_tool_budget: bool = True
-    uses_execution_slot: bool = True
-    control_plane: bool = False
-    exclusive_scope: Literal["turn", "action"] | None = None
     extract_control_state: ControlStateExtractor | None = None
-    search_metadata: ToolSearchMetadata | None = None
-    alias_names: tuple[str, ...] = ()
+
+    @property
+    def name(self) -> str:
+        return self.definition.name
+
+    @property
+    def effect(self) -> ToolEffect:
+        return self.definition.effect
+
+    @property
+    def recovery(self) -> RecoveryPolicy:
+        return self.definition.recovery
+
+    @property
+    def decision(self) -> ToolAuthorizationDecision:
+        return self.binding.decision
+
+    @property
+    def requires_approval(self) -> bool:
+        return self.binding.decision.outcome == ToolAuthOutcome.REQUIRE_APPROVAL
+
+    @property
+    def call_kind(self) -> RunCallKind:
+        return self.definition.call_kind
+
+    @property
+    def display_name(self) -> str | None:
+        return self.definition.display_name
+
+    @property
+    def prompt_fragment(self) -> str | None:
+        return self.definition.prompt_fragment
+
+    @property
+    def prompt_group(self) -> str | None:
+        return self.definition.prompt_group
+
+    @property
+    def timeout_cap(self) -> Callable[[AppSettings], int] | None:
+        return self.definition.timeout_cap
+
+    @property
+    def defer_schema(self) -> bool:
+        return self.definition.defer_schema
+
+    @property
+    def tool_id(self) -> int | None:
+        return self.binding.tool_id
+
+    @property
+    def tool_kind(self) -> ToolKind | None:
+        return self.definition.tool_kind
+
+    @property
+    def consumes_tool_budget(self) -> bool:
+        return self.definition.consumes_tool_budget
+
+    @property
+    def uses_execution_slot(self) -> bool:
+        return self.definition.uses_execution_slot
+
+    @property
+    def control_plane(self) -> bool:
+        return self.definition.control_plane
+
+    @property
+    def exclusive_scope(self) -> Literal["turn", "action"] | None:
+        return self.definition.exclusive_scope
+
+    @property
+    def search_metadata(self) -> ToolSearchMetadata | None:
+        return self.definition.search_metadata
+
+    @property
+    def alias_names(self) -> tuple[str, ...]:
+        return self.definition.alias_names
+
+    @property
+    def action_domain(self) -> ToolActionDomain:
+        return self.definition.action_domain
+
+
+def build_tool_spec(
+    definition: ToolDefinition,
+    *,
+    factory: Callable[[ToolContext], Tool[Any]] | None,
+    enabled: Callable[[AgentRun], bool],
+    run: AgentRun | None = None,
+    facts: ToolPolicyFacts | None = None,
+    access_tier: str | None = None,
+    resource_type: str | None = None,
+    resource_id: str | None = None,
+    published_version: int | None = None,
+    binding_version: str | None = None,
+    credential_ref: str | None = None,
+    tool_id: int | None = None,
+    schema_hash: str | None = None,
+    decision: ToolAuthorizationDecision | None = None,
+    require_active_on_resolve: bool = True,
+    is_available: Callable[[AsyncSession, AgentRun], Awaitable[bool]] | None = None,
+    authorize_call: ToolCallAuthorizer | None = None,
+    on_result: ToolResultHook | None = None,
+    extract_control_state: ControlStateExtractor | None = None,
+) -> ToolSpec:
+    """基于固有 ToolDefinition 与批量策略事实构造单一决策绑定的 ToolSpec。"""
+    if decision is None:
+        if facts is not None:
+            effective_facts = (
+                replace(facts, scope_access_tier=access_tier)
+                if access_tier is not None and facts.scope_access_tier is None
+                else facts
+            )
+            principal = effective_facts.principal
+        elif run is not None:
+            principal = build_execution_principal_from_run(run)
+            effective_facts = ToolPolicyFacts(principal=principal, scope_access_tier=access_tier)
+        else:
+            fallback_principal = ExecutionPrincipal(
+                tenant_id=1,
+                initiator_user_id=0,
+                effective_principal_id=0,
+                run_owner_id=0,
+                delegated_agent_id=None,
+                delegation_chain=(),
+                trigger_source="user",
+                resource_scope=build_execution_principal_from_run(
+                    AgentRun(id="", tenant_id=1, owner_id=0, thread_id="", state=RunState.RUNNING.value)
+                ).resource_scope,
+            )
+            principal = fallback_principal
+            effective_facts = ToolPolicyFacts(principal=principal, scope_access_tier=access_tier)
+        resolved_decision = compose_tool_authorization(definition, principal=principal, facts=effective_facts)
+    else:
+        resolved_decision = decision
+    binding = ToolBinding(
+        tool_name=definition.name,
+        decision=resolved_decision,
+        resource_type=resource_type,
+        resource_id=resource_id,
+        published_version=published_version,
+        binding_version=binding_version or f"{resource_type or 'builtin'}:{definition.name}:v{published_version or 1}",
+        credential_ref=credential_ref,
+        constraints=resolved_decision.constraints,
+        tool_id=tool_id,
+        schema_hash=schema_hash,
+    )
+    return ToolSpec(
+        definition=definition,
+        binding=binding,
+        factory=factory,
+        enabled=enabled,
+        require_active_on_resolve=require_active_on_resolve,
+        is_available=is_available,
+        authorize_call=authorize_call,
+        on_result=on_result,
+        extract_control_state=extract_control_state,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -392,27 +523,13 @@ _STATIC_CATALOG_ENTRIES: dict[str, ToolCatalogEntry] = {}
 _TOOL_SOURCES: dict[str, ToolSource] = {}
 _DEFERRED_RESUME_FORMATTERS: dict[InterruptKind, DeferredResumeFormatter] = {}
 _RUN_TOOL_SNAPSHOTTERS: dict[str, RunToolSnapshotter] = {}
-RunAccessTierProvider = Callable[[AsyncSession, AgentRun], Awaitable[str | None]]
-_RUN_ACCESS_TIER_PROVIDERS: dict[str, RunAccessTierProvider] = {}
 
-
-def register_run_access_tier_provider(name: str, provider: RunAccessTierProvider) -> None:
-    _RUN_ACCESS_TIER_PROVIDERS[name] = provider
-
-
-def unregister_run_access_tier_provider(name: str) -> None:
-    _RUN_ACCESS_TIER_PROVIDERS.pop(name, None)
-
-
-async def resolve_run_access_tier(db: AsyncSession, run: AgentRun) -> str | None:
-    tiers: list[str] = []
-    for provider in tuple(_RUN_ACCESS_TIER_PROVIDERS.values()):
-        tier = await provider(db, run)
-        if tier is not None:
-            tiers.append(tier)
-    if not tiers:
-        return None
-    return narrow_access_tier(*tiers)
+__all_reexports__ = (
+    RunAccessTierProvider,
+    register_run_access_tier_provider,
+    unregister_run_access_tier_provider,
+    resolve_run_access_tier,
+)
 
 
 def register_run_tool_snapshotter(name: str, snapshotter: RunToolSnapshotter) -> None:
@@ -560,16 +677,12 @@ class ToolRegistry:
             raise ValueError("工具名重复")
         if spec.effect not in ToolEffect or spec.recovery not in RecoveryPolicy:
             raise ValueError("工具副作用或恢复策略无效")
-        if spec.effect == ToolEffect.WRITE and (
-            spec.recovery == RecoveryPolicy.SAFE
-            or (
-                not spec.write_blocked
-                and not spec.policy_verified
-                and not spec.requires_approval
-                and not (spec.staged and spec.recovery == RecoveryPolicy.IDEMPOTENT)
-            )
-        ):
-            raise ValueError("写工具必须经过审批，或仅暂存并具备幂等策略")
+        if spec.binding.tool_name != spec.definition.name:
+            raise ValueError("工具定义与绑定名称不一致")
+        if spec.effect == ToolEffect.WRITE and spec.recovery == RecoveryPolicy.SAFE:
+            raise ValueError("写工具不允许声明 SAFE 恢复策略")
+        if spec.effect == ToolEffect.WRITE and spec.decision.outcome not in ToolAuthOutcome:
+            raise ValueError("写工具必须具备明确的授权决策")
         self._specs[spec.name] = spec
 
     async def resolve(
@@ -581,6 +694,7 @@ class ToolRegistry:
         settings: AppSettings | None = None,
         sandbox_manager: SandboxSessionManager | None = None,
         model: ModelCatalog | None = None,
+        principal: ExecutionPrincipal | None = None,
     ) -> tuple[list[Tool[Any]], dict[str, bool]]:
         selected = [spec for spec in self._specs.values() if spec.enabled(run)]
         if not selected:
@@ -595,6 +709,7 @@ class ToolRegistry:
             settings=settings if settings is not None else AppSettings(),
             sandbox_manager=sandbox_manager,
             supports_vision=supports_vision,
+            principal=principal or build_execution_principal_from_run(run),
         )
         active_required = [spec for spec in selected if spec.require_active_on_resolve]
         if active_required:
@@ -606,8 +721,8 @@ class ToolRegistry:
             tool_obj = spec.factory(context)
             if tool_obj.name != spec.name:
                 raise ValueError("工具实现名称与注册声明不一致")
-            if spec.write_blocked:
-                refusal_payload = build_read_only_refusal_json(spec.display_name or spec.name)
+            if spec.decision.is_denied:
+                refusal_payload = build_auth_denial_json(spec.decision, spec.display_name or spec.name)
 
                 async def _blocked_handler(
                     _ctx: ToolContext,
@@ -617,7 +732,7 @@ class ToolRegistry:
                     return _payload
 
                 desc = tool_obj.description or spec.display_name or spec.name
-                if READ_ONLY_DESCRIPTION_SUFFIX not in desc:
+                if spec.decision.reason == ToolAuthReason.READ_ONLY_PERMISSION and READ_ONLY_DESCRIPTION_SUFFIX not in desc:
                     desc = f"{desc}{READ_ONLY_DESCRIPTION_SUFFIX}"
                 tools.append(
                     make_native_tool(
@@ -632,11 +747,12 @@ class ToolRegistry:
                         timeout=tool_obj.timeout,
                         metadata={
                             **(tool_obj.metadata or {}),
-                            "write_blocked": True,
+                            "auth_outcome": spec.decision.outcome.value,
+                            "auth_reason": spec.decision.reason.value,
                         },
                         base_context=context,
                     )
                 )
             else:
                 tools.append(tool_obj)
-        return tools, {spec.name: True for spec in selected if spec.requires_approval and not spec.write_blocked}
+        return tools, {spec.name: True for spec in selected if spec.decision.requires_approval}

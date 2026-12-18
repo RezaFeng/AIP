@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.enums.common import UserRole
 from app.core.enums.run import InterruptDecision, InterruptKind, InterruptState, RunState
-from app.core.enums.tool import RecoveryPolicy, ToolEffect
+from app.core.enums.tool import RecoveryPolicy, ToolActionDomain, ToolAuthOutcome, ToolAuthReason, ToolEffect
 from app.core.settings import AppSettings
 from app.models.auth import Admin
 from app.models.run import AgentRun, RunInterrupt, RunStepSnapshot
@@ -32,7 +32,8 @@ from app.services.harness.loop import (
 from app.services.runs.interrupts import resolve_interrupt
 from app.services.runs.lifecycle import AttemptRef, create_run
 from app.services.tools.assembly import finalize_resolved_toolset
-from app.services.tools.registry import ToolSpec, make_native_tool
+from app.services.tools.authorization import ToolAuthorizationDecision, ToolDefinition
+from app.services.tools.registry import build_tool_spec, make_native_tool
 from tests.support.models import (
     ScriptedChatModel,
     TestModel,
@@ -138,15 +139,17 @@ async def test_native_ask_user_deferred_zero_replay_resume(tmp_path: Path) -> No
     """验证原生 pydantic_ai_harness.AskUser(answerer=None) 的 ask_user_question 单库挂起与零重放恢复。"""
     engine, sessions = await _make_sessions(tmp_path, "deferred-ask-user.db")
     try:
-        ask_spec = ToolSpec(
-            name=ASK_USER_TOOL_NAME,
+        ask_spec = build_tool_spec(
+            ToolDefinition(
+                name=ASK_USER_TOOL_NAME,
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.SAFE,
+                exclusive_scope="turn",
+                uses_execution_slot=False,
+                action_domain=ToolActionDomain.CONTROL_PLANE,
+            ),
             factory=None,
             enabled=lambda _run: True,
-            requires_approval=False,
-            effect=ToolEffect.READ,
-            recovery=RecoveryPolicy.SAFE,
-            exclusive_scope="turn",
-            uses_execution_slot=False,
             require_active_on_resolve=False,
         )
 
@@ -262,8 +265,14 @@ async def test_tool_approval_mixed_control_and_action_zero_replay_resume(tmp_pat
             sibling_calls.append(target)
             return f"READ_CHECK:{target}"
 
-        control_spec = ToolSpec(
-            name="record_control_plan",
+        control_spec = build_tool_spec(
+            ToolDefinition(
+                name="record_control_plan",
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.SAFE,
+                control_plane=True,
+                action_domain=ToolActionDomain.CONTROL_PLANE,
+            ),
             factory=lambda ctx: make_native_tool(
                 name="record_control_plan",
                 description="记录控制面计划",
@@ -273,13 +282,15 @@ async def test_tool_approval_mixed_control_and_action_zero_replay_resume(tmp_pat
                 base_context=ctx,
             ),
             enabled=lambda _run: True,
-            requires_approval=False,
-            effect=ToolEffect.READ,
-            recovery=RecoveryPolicy.SAFE,
-            control_plane=True,
         )
-        risky_spec = ToolSpec(
-            name="deploy_release",
+        risky_spec = build_tool_spec(
+            ToolDefinition(
+                name="deploy_release",
+                effect=ToolEffect.WRITE,
+                recovery=RecoveryPolicy.MANUAL,
+                action_domain=ToolActionDomain.PERSISTENT_ACTION,
+                default_requires_approval=True,
+            ),
             factory=lambda ctx: make_native_tool(
                 name="deploy_release",
                 description="执行高风险发布",
@@ -288,9 +299,11 @@ async def test_tool_approval_mixed_control_and_action_zero_replay_resume(tmp_pat
                 base_context=ctx,
             ),
             enabled=lambda _run: True,
-            requires_approval=True,
-            effect=ToolEffect.WRITE,
-            recovery=RecoveryPolicy.MANUAL,
+            decision=ToolAuthorizationDecision(
+                outcome=ToolAuthOutcome.REQUIRE_APPROVAL,
+                reason=ToolAuthReason.APPROVAL_REQUIRED,
+                source="test",
+            ),
         )
         sibling_tool = make_test_tool("check_release_health", run_sibling, args_model=_RiskyArgs)
 

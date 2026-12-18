@@ -11,7 +11,7 @@ from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic_ai.capabilities import AbstractCapability, ToolSearchFunc
 from pydantic_ai.exceptions import CallDeferred, ModelRetry
-from pydantic_ai.tools import RunContext, Tool, ToolDefinition
+from pydantic_ai.tools import RunContext, Tool, ToolDefinition as PydanticToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 from pydantic_ai_harness import AskUser, Planning
 from pydantic_ai_harness.ask_user import TOOL_NAME as ASK_USER_TOOL_NAME
@@ -21,7 +21,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.run import InterruptKind, RunCallKind, TaskItemStatus
-from app.core.enums.tool import RecoveryPolicy, ToolEffect, ToolSchemaMode
+from app.core.enums.tool import RecoveryPolicy, ToolActionDomain, ToolAuthOutcome, ToolAuthReason, ToolEffect, ToolSchemaMode
 from app.core.settings import AppSettings
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog
@@ -38,6 +38,11 @@ from app.services.runs.interrupts import (
 from app.services.runs.streaming.bus import notify_run_event
 from app.services.sandbox.sessions import SandboxSessionManager
 from app.services.sandbox.workspace import SandboxWorkspaceCapability
+from app.services.tools.authorization import (
+    ToolAuthorizationDecision,
+    ToolDefinition,
+    resolve_run_policy_facts,
+)
 from app.services.tools.builtin.code_execution import CodeExecutionToolSource
 from app.services.tools.builtin.workspace import WorkspaceToolSource
 from app.services.tools.registry import (
@@ -54,6 +59,7 @@ from app.services.tools.registry import (
     ToolSource,
     ToolSourceContext,
     ToolSpec,
+    build_tool_spec,
     iter_builtin_tool_sources,
     iter_tool_sources,
     make_native_tool,
@@ -61,7 +67,6 @@ from app.services.tools.registry import (
     register_catalog_entry,
     register_deferred_resume_formatter,
     reserved_tool_names,
-    resolve_run_access_tier,
     supports_tools,
 )
 
@@ -140,7 +145,7 @@ def _cjk_search_score(query: str, fields: Sequence[str]) -> int:
 def make_cjk_tool_search(tool_specs: Mapping[str, ToolSpec]) -> ToolSearchFunc[Any]:
     """原生 ToolSearch 自定义策略：支持精确名、英文词元、中文二元组与 '*' 通配。"""
 
-    def search_tools(ctx: RunContext[Any], queries: Sequence[str], tools: Sequence[ToolDefinition]) -> list[str]:
+    def search_tools(ctx: RunContext[Any], queries: Sequence[str], tools: Sequence[PydanticToolDefinition]) -> list[str]:
         discovered = getattr(ctx, "discovered_tool_names", frozenset())
         scored: list[tuple[bool, int, str]] = []
         for tool_def in tools:
@@ -598,19 +603,25 @@ class _NativePlanningToolSource:
         if not supports_tools(context.model):
             return ()
         return tuple(
-            ToolSpec(
-                name=tool_name,
+            build_tool_spec(
+                ToolDefinition(
+                    name=tool_name,
+                    effect=ToolEffect.READ,
+                    recovery=RecoveryPolicy.SAFE,
+                    call_kind=RunCallKind.PLAN,
+                    display_name="任务计划",
+                    prompt_group="task_list",
+                    consumes_tool_budget=False,
+                    uses_execution_slot=False,
+                    control_plane=True,
+                    action_domain=ToolActionDomain.CONTROL_PLANE,
+                ),
                 factory=None,
                 enabled=lambda current: current.id == run.id,
-                requires_approval=False,
-                effect=ToolEffect.READ,
-                recovery=RecoveryPolicy.SAFE,
-                call_kind=RunCallKind.PLAN,
-                display_name="任务计划",
-                prompt_group="task_list",
-                consumes_tool_budget=False,
-                uses_execution_slot=False,
-                control_plane=True,
+                run=run,
+                facts=context.policy_facts,
+                resource_type="plan",
+                resource_id=run.id,
                 require_active_on_resolve=False,
             )
             for tool_name in _PLANNING_TOOL_NAMES
@@ -636,18 +647,24 @@ class _NativeAskUserToolSource:
         if run.automation_id is not None or not supports_tools(context.model):
             return ()
         return (
-            ToolSpec(
-                name=ASK_USER_TOOL_NAME,
+            build_tool_spec(
+                ToolDefinition(
+                    name=ASK_USER_TOOL_NAME,
+                    effect=ToolEffect.READ,
+                    recovery=RecoveryPolicy.SAFE,
+                    call_kind=RunCallKind.TOOL,
+                    display_name="向用户确认",
+                    consumes_tool_budget=False,
+                    uses_execution_slot=False,
+                    exclusive_scope="turn",
+                    action_domain=ToolActionDomain.CONTROL_PLANE,
+                ),
                 factory=None,
                 enabled=lambda current: current.id == run.id,
-                requires_approval=False,
-                effect=ToolEffect.READ,
-                recovery=RecoveryPolicy.SAFE,
-                call_kind=RunCallKind.TOOL,
-                display_name="向用户确认",
-                consumes_tool_budget=False,
-                uses_execution_slot=False,
-                exclusive_scope="turn",
+                run=run,
+                facts=context.policy_facts,
+                resource_type="interrupt",
+                resource_id=run.id,
                 require_active_on_resolve=False,
             ),
         )
@@ -746,18 +763,24 @@ class _SleepExecutionToolSource:
         if not supports_tools(context.model):
             return ()
         return (
-            ToolSpec(
-                name=SLEEP_EXECUTION_TOOL,
+            build_tool_spec(
+                ToolDefinition(
+                    name=SLEEP_EXECUTION_TOOL,
+                    effect=ToolEffect.READ,
+                    recovery=RecoveryPolicy.IDEMPOTENT,
+                    call_kind=RunCallKind.TOOL,
+                    display_name="主动休眠等待",
+                    consumes_tool_budget=False,
+                    uses_execution_slot=False,
+                    exclusive_scope="turn",
+                    action_domain=ToolActionDomain.CONTROL_PLANE,
+                ),
                 factory=make_sleep_execution_tool,
                 enabled=lambda current: current.id == run.id,
-                requires_approval=False,
-                effect=ToolEffect.READ,
-                recovery=RecoveryPolicy.IDEMPOTENT,
-                call_kind=RunCallKind.TOOL,
-                display_name="主动休眠等待",
-                consumes_tool_budget=False,
-                uses_execution_slot=False,
-                exclusive_scope="turn",
+                run=run,
+                facts=context.policy_facts,
+                resource_type="run",
+                resource_id=run.id,
             ),
         )
 
@@ -783,17 +806,28 @@ register_sleep_and_stagnation_formatters()
 
 def _fallback_tool_spec(tool_obj: Tool[Any], *, requires_approval: bool = False) -> ToolSpec:
     meta = tool_obj.metadata if isinstance(tool_obj.metadata, Mapping) else {}
-    return ToolSpec(
+    needs_approval = bool(requires_approval or meta.get("requires_approval") or tool_obj.requires_approval)
+    defn = ToolDefinition(
         name=tool_obj.name,
-        factory=lambda _ctx, _t=tool_obj: _t,
-        enabled=lambda _run: True,
-        requires_approval=bool(requires_approval or meta.get("requires_approval") or tool_obj.requires_approval),
         effect=ToolEffect.READ,
         recovery=RecoveryPolicy.SAFE,
         display_name=tool_obj.name,
         control_plane=bool(meta.get("control_plane", False)),
         exclusive_scope=meta.get("exclusive_scope"),
         defer_schema=bool(tool_obj.defer_loading),
+        action_domain=ToolActionDomain.CONTROL_PLANE if bool(meta.get("control_plane", False)) else ToolActionDomain.PERSISTENT_ACTION,
+        default_requires_approval=needs_approval,
+    )
+    decision = ToolAuthorizationDecision(
+        outcome=ToolAuthOutcome.REQUIRE_APPROVAL if needs_approval else ToolAuthOutcome.ALLOW,
+        reason=ToolAuthReason.APPROVAL_REQUIRED if needs_approval else ToolAuthReason.ALLOWED,
+        source="fallback",
+    )
+    return build_tool_spec(
+        defn,
+        factory=lambda _ctx, _t=tool_obj: _t,
+        enabled=lambda _run: True,
+        decision=decision,
     )
 
 
@@ -859,7 +893,7 @@ def finalize_resolved_toolset(
                     **(item.metadata or {}),
                     "control_plane": spec.control_plane,
                     "exclusive_scope": spec.exclusive_scope,
-                    "requires_approval": spec.requires_approval and not spec.write_blocked,
+                    "requires_approval": spec.decision.requires_approval,
                 },
             )
         )
@@ -938,13 +972,14 @@ class WorkerToolResolver:
 
     async def __call__(self, db: AsyncSession, run: AgentRun) -> ResolvedToolset:
         model = await db.get(ModelCatalog, run.model_id) if run.model_id is not None else None
-        access_tier = await resolve_run_access_tier(db, run)
+        policy_facts = await resolve_run_policy_facts(db, run, settings=self._settings, skip_agent_access=True)
         source_context = ToolSourceContext(
             sessions=self._sessions,
             model=model,
             sandbox_manager=self._sandbox_manager,
             settings=self._settings,
-            access_tier=access_tier,
+            access_tier=policy_facts.scope_access_tier,
+            policy_facts=policy_facts,
         )
         registry = ToolRegistry()
         active_sources = self._active_sources()
@@ -958,6 +993,7 @@ class WorkerToolResolver:
             settings=self._settings,
             sandbox_manager=self._sandbox_manager,
             model=model,
+            principal=policy_facts.principal,
         )
         use_dynamic = _should_use_dynamic_loading(registry.specs, self._settings)
         extra_toolsets: list[AbstractToolset[Any]] = []

@@ -253,7 +253,7 @@ async def test_capability_overrides_respected_across_all_six_sites(
     from app.services.sessions.execution import create_session_run
     from app.services.sessions.service import create_agent_session
     from app.services.tools.builtin.workspace import WorkspaceToolSource
-    from app.services.tools.registry import ToolContext, ToolRegistry, ToolSourceContext, ToolSpec
+    from app.services.tools.registry import ToolContext, ToolRegistry, ToolSourceContext
     from tests.support.artifacts import StaticCodeSandbox
 
     async with v2_test_env(
@@ -459,15 +459,19 @@ async def test_capability_overrides_respected_across_all_six_sites(
 
             return Tool(_noop, name="cap_probe", takes_ctx=False)
 
+        from app.services.tools.authorization import ToolDefinition
+        from app.services.tools.registry import build_tool_spec
+
         registry = ToolRegistry()
         registry.register(
-            ToolSpec(
-                name="cap_probe",
+            build_tool_spec(
+                ToolDefinition(
+                    name="cap_probe",
+                    effect=ToolEffect.READ,
+                    recovery=RecoveryPolicy.SAFE,
+                ),
                 factory=_capture_factory,
                 enabled=lambda _r: True,
-                requires_approval=False,
-                effect=ToolEffect.READ,
-                recovery=RecoveryPolicy.SAFE,
                 require_active_on_resolve=False,
             )
         )

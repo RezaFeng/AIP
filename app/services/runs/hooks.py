@@ -287,12 +287,15 @@ async def invoke_session_supervision_cancel_hooks(
 
 
 async def evaluate_run_execution_allowed(db: AsyncSession, run: AgentRun) -> bool | None:
-    """调用已注册跨域策略校验在跑 Run 是否仍具备执行授权；返回 None 表示走默认 1v1 所有者规则。"""
+    """调用全部已注册跨域策略校验在跑 Run 是否仍具备执行授权；任一域拒绝即 fail-closed 返回 False，无适用域返回 None。"""
+    explicitly_allowed = False
     for policy in tuple(_RUN_EXECUTION_POLICIES.values()):
         allowed = await policy(db, run)
-        if allowed is not None:
-            return allowed
-    return None
+        if allowed is False:
+            return False
+        if allowed is True:
+            explicitly_allowed = True
+    return True if explicitly_allowed else None
 
 
 def register_run_claim_guard(name: str, guard: RunClaimGuard) -> None:

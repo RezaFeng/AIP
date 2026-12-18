@@ -18,7 +18,8 @@ from app.core.enums.common import MessageRole
 from app.core.enums.governance import GranteeType, ResourceType
 from app.core.enums.model import ModelCapability
 from app.core.enums.run import InterruptKind, RunState, RunTriggerSource, describe_run_failure
-from app.core.enums.tool import BuiltinCapability, ToolApprovalMode
+from app.core.enums.tool import BuiltinCapability, ToolApprovalMode, ToolAuthReason
+from app.core.security import has_tenant_membership_records, is_active_tenant_member
 from app.core.enums.space import (
     SpaceFileSource,
     SpaceMemberRole,
@@ -118,6 +119,7 @@ from app.services.spaces.service import (
     resolve_space_target_access_tier,
     update_space_last_message_metadata,
 )
+from app.services.tools.authorization import DomainExecutionFact, register_run_execution_fact_provider
 from app.services.tools.registry import register_run_access_tier_provider
 from app.services.spaces.streaming import drain_space_events, queue_space_event
 from app.services.spaces.timeline import (
@@ -198,12 +200,12 @@ async def _space_run_access_policy(db: AsyncSession, run: AgentRun, actor_id: in
     return await evaluate_space_run_access(db, run, actor_id)
 
 
-async def _validate_space_run_active(db: AsyncSession, run: AgentRun) -> str | None:
+async def _validate_space_run_active_with_reason(db: AsyncSession, run: AgentRun) -> tuple[ToolAuthReason, str] | None:
     """单一真相源校验空间运行在认领与执行期的持续有效态（空间、发起人、入驻智能体及凭据委托人）。"""
     assert run.space_id is not None
     space = await db.scalar(select(CollabSpace).where(CollabSpace.id == run.space_id, CollabSpace.is_deleted == 0))
     if space is None or space.archived:
-        return "协作空间已解散或已归档"
+        return ToolAuthReason.SPACE_UNAVAILABLE, "协作空间已解散或已归档"
     if run.triggered_by_user_id is not None:
         member_id = await db.scalar(
             select(CollabSpaceMember.id).where(
@@ -214,11 +216,11 @@ async def _validate_space_run_active(db: AsyncSession, run: AgentRun) -> str | N
             )
         )
         if member_id is None:
-            return "发起该任务的成员已离开协作空间"
+            return ToolAuthReason.SPACE_MEMBER_INACTIVE, "发起该任务的成员已离开协作空间"
     if run.agent_id is not None:
         specialist = await get_runnable_space_specialist(db, run.space_id, run.agent_id)
         if specialist is None:
-            return (await diagnose_space_specialist_unavailability(db, run.space_id, run.agent_id)).detail
+            return ToolAuthReason.AGENT_REVOKED, (await diagnose_space_specialist_unavailability(db, run.space_id, run.agent_id)).detail
         sa, agent = specialist
         if agent.owner_id != sa.delegated_by_user_id:
             ctx = await resolve_principal_context(
@@ -228,7 +230,7 @@ async def _validate_space_run_active(db: AsyncSession, run: AgentRun) -> str | N
                 space_id=run.space_id,
             )
             if not await has_resource_grant(db, ctx, ResourceType.AGENT, agent.id):
-                return "该智能体的空间或委托人访问授权已撤销"
+                return ToolAuthReason.AGENT_REVOKED, "该智能体的空间或委托人访问授权已撤销"
     elif run.credential_actor_id is not None:
         delegator_member_id = await db.scalar(
             select(CollabSpaceMember.id)
@@ -244,14 +246,31 @@ async def _validate_space_run_active(db: AsyncSession, run: AgentRun) -> str | N
             .limit(1)
         )
         if delegator_member_id is None:
-            return "群助手当前运行借用的凭据授权人已离开空间或已停用"
+            return ToolAuthReason.SPACE_DELEGATOR_INACTIVE, "群助手当前运行借用的凭据授权人已离开空间或已停用"
+        if not await is_active_tenant_member(db, int(run.tenant_id), int(run.credential_actor_id)):
+            if await has_tenant_membership_records(db, int(run.tenant_id)):
+                return ToolAuthReason.SPACE_DELEGATOR_INACTIVE, "群助手当前运行借用的凭据授权人在租户中已停用"
     return None
+
+
+async def _validate_space_run_active(db: AsyncSession, run: AgentRun) -> str | None:
+    err = await _validate_space_run_active_with_reason(db, run)
+    return None if err is None else err[1]
+
+
+async def _space_run_execution_fact_provider(db: AsyncSession, run: AgentRun) -> DomainExecutionFact | None:
+    if run.space_id is None:
+        return None
+    err = await _validate_space_run_active_with_reason(db, run)
+    if err is not None:
+        return DomainExecutionFact(allowed=False, denial_reason=err[0], denial_message=err[1])
+    return DomainExecutionFact(allowed=True, delegator_user_id=run.credential_actor_id)
 
 
 async def _space_run_execution_policy(db: AsyncSession, run: AgentRun) -> bool | None:
     if run.space_id is None:
         return None
-    return (await _validate_space_run_active(db, run)) is None
+    return (await _validate_space_run_active_with_reason(db, run)) is None
 
 
 async def _space_run_claim_guard(db: AsyncSession, run: AgentRun) -> None:
@@ -1616,4 +1635,5 @@ def register_space_plugins(*, redis_enabled: bool = False) -> None:
     register_space_automation_tool_bridge(SpaceAutomationToolBridgeImpl())
     register_space_workspace_adapter(_SpaceWorkspaceAdapterImpl())
     register_run_access_tier_provider(SPACE_PLUGIN_NAME, _space_run_access_tier_provider)
+    register_run_execution_fact_provider(SPACE_PLUGIN_NAME, _space_run_execution_fact_provider)
     register_space_routing_executor(execute_space_routing_job)

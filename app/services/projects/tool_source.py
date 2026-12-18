@@ -13,7 +13,7 @@ from pydantic_ai.tools import Tool
 
 from app.core.custom_exception import CustomException
 from app.core.enums.run import RunCallKind
-from app.core.enums.tool import RecoveryPolicy, ToolEffect
+from app.core.enums.tool import RecoveryPolicy, ToolActionDomain, ToolEffect
 from app.models.base import shanghai_now
 from app.models.run import AgentRun
 from app.schemas.project import OptionalProjectNote
@@ -21,11 +21,13 @@ from app.services.artifacts.access import find_readable_session_file
 from app.services.auth.identity import audit
 from app.services.projects.files import bind_project_files, find_owned_project
 from app.services.projects.service import MAX_PROJECT_INSTRUCTIONS_CHARS
+from app.services.tools.authorization import ToolDefinition
 from app.services.tools.registry import (
     ToolCatalogEntry,
     ToolContext,
     ToolSourceContext,
     ToolSpec,
+    build_tool_spec,
     make_native_tool,
     supports_tools,
 )
@@ -243,25 +245,41 @@ class ProjectToolSource:
         ):
             return ()
         return (
-            ToolSpec(
-                name=UPDATE_PROJECT_INSTRUCTIONS_ENTRY.model_name,
+            build_tool_spec(
+                ToolDefinition(
+                    name=UPDATE_PROJECT_INSTRUCTIONS_ENTRY.model_name,
+                    effect=ToolEffect.WRITE,
+                    recovery=RecoveryPolicy.MANUAL,
+                    call_kind=RunCallKind.TOOL,
+                    display_name=UPDATE_PROJECT_INSTRUCTIONS_ENTRY.display_name,
+                    prompt_fragment=PROJECT_PROMPT_FRAGMENT,
+                    action_domain=ToolActionDomain.PERSISTENT_ACTION,
+                    default_requires_approval=True,
+                ),
                 factory=_make_update_instructions_tool,
                 enabled=lambda current: current.id == run.id,
-                requires_approval=True,
-                effect=ToolEffect.WRITE,
-                recovery=RecoveryPolicy.MANUAL,
-                call_kind=RunCallKind.TOOL,
-                display_name=UPDATE_PROJECT_INSTRUCTIONS_ENTRY.display_name,
-                prompt_fragment=PROJECT_PROMPT_FRAGMENT,
+                run=run,
+                facts=context.policy_facts,
+                access_tier=context.access_tier,
+                resource_type="project",
+                resource_id=run.project_id,
             ),
-            ToolSpec(
-                name=PIN_PROJECT_FILE_ENTRY.model_name,
+            build_tool_spec(
+                ToolDefinition(
+                    name=PIN_PROJECT_FILE_ENTRY.model_name,
+                    effect=ToolEffect.WRITE,
+                    recovery=RecoveryPolicy.MANUAL,
+                    call_kind=RunCallKind.TOOL,
+                    display_name=PIN_PROJECT_FILE_ENTRY.display_name,
+                    action_domain=ToolActionDomain.PERSISTENT_ACTION,
+                    default_requires_approval=True,
+                ),
                 factory=_make_pin_file_tool,
                 enabled=lambda current: current.id == run.id,
-                requires_approval=True,
-                effect=ToolEffect.WRITE,
-                recovery=RecoveryPolicy.MANUAL,
-                call_kind=RunCallKind.TOOL,
-                display_name=PIN_PROJECT_FILE_ENTRY.display_name,
+                run=run,
+                facts=context.policy_facts,
+                access_tier=context.access_tier,
+                resource_type="project",
+                resource_id=run.project_id,
             ),
         )

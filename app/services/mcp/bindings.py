@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.custom_exception import CustomException
 from app.core.enums.governance import GranteeType, ResourceType
 from app.core.enums.mcp import McpSelectionMode, McpUserBindingMode
-from app.core.enums.tool import ToolApprovalMode, ToolEffect, narrow_access_tier
+from app.core.enums.tool import ToolApprovalMode, ToolAuthOutcome, ToolEffect, narrow_access_tier
 from app.core.settings import McpSettings
 from app.core.tenant import require_current_tenant_id, system_cross_tenant_scope
 from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionTool, McpUserCredential, RunMcpTool
@@ -892,7 +892,12 @@ async def _validate_run_mcp_tool(
         require_all=bool(active_run and active_run.require_mcp_approval),
         settings=settings,
     )
-    if (not stored.write_blocked and policy["write_blocked"]) or (row.requires_approval is False and policy["requires_approval"]):
+    if (
+        policy.get("source") == "invalid_policy"
+        or (stored.outcome != ToolAuthOutcome.DENY and policy.get("outcome") == ToolAuthOutcome.DENY.value)
+        or (not stored.write_blocked and policy["write_blocked"])
+        or (row.requires_approval is False and policy["requires_approval"])
+    ):
         raise CustomException(status_code=409, custom_code=10005, detail="MCP 审批策略已收紧，请重新提交运行")
     return ResolvedRunMcpTool(
         row=row,

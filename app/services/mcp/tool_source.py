@@ -20,7 +20,16 @@ from app.core.enums.governance import ResourceType
 from app.core.enums.mcp import McpUserBindingMode
 from app.core.enums.model import ModelCapability
 from app.core.enums.run import RunCallFailure, RunCallKind, RunEventType
-from app.core.enums.tool import RecoveryPolicy, ToolApprovalMode, ToolEffect, ToolKind, ToolResultDelivery, narrow_access_tier
+from app.core.enums.tool import (
+    RecoveryPolicy,
+    ToolActionDomain,
+    ToolApprovalMode,
+    ToolAuthOutcome,
+    ToolEffect,
+    ToolKind,
+    ToolResultDelivery,
+    narrow_access_tier,
+)
 from app.core.settings import AppSettings, McpSettings, RunRuntimeSettings
 from app.core.tenant import require_current_tenant_id
 from app.models.auth import Admin
@@ -75,6 +84,7 @@ from app.services.tools.execution import (
     redact_sensitive_value,
     validate_tool_arguments,
 )
+from app.services.tools.authorization import ToolAuthorizationDecision, ToolBinding, ToolDefinition
 from app.services.tools.registry import (
     READ_ONLY_DESCRIPTION_SUFFIX,
     ToolCallAuthResult,
@@ -453,31 +463,54 @@ class McpToolSource:
 
             effect = ToolEffect(row.effect)
             stored_policy = parse_stored_mcp_policy(row.approval_policy)
+            conn_actor = effective_mcp_actor_for_connection(run, item.connection)
+            decision = ToolAuthorizationDecision(
+                outcome=stored_policy.outcome,
+                reason=stored_policy.reason,
+                constraints=stored_policy.constraints,
+                policy_version=stored_policy.policy_version,
+                effective_tier=stored_policy.access_tier,
+                source=stored_policy.source,
+            )
+            defn = ToolDefinition(
+                name=tool_name,
+                effect=effect,
+                recovery=RecoveryPolicy.SAFE if effect == ToolEffect.READ else RecoveryPolicy.MANUAL,
+                call_kind=RunCallKind.MCP,
+                tool_kind=ToolKind.MCP,
+                display_name=row.display_name,
+                timeout_cap=lambda s: s.mcp.call_timeout_seconds,
+                defer_schema=True,
+                uses_execution_slot=True,
+                search_metadata=ToolSearchMetadata(
+                    raw_name=row.remote_name,
+                    connection_id=row.connection_id,
+                    remote_name=row.remote_name,
+                ),
+                alias_names=(row.remote_name, row.display_name),
+                action_domain=ToolActionDomain.EXTERNAL_CONNECTOR,
+                default_requires_approval=bool(row.requires_approval),
+            )
+            binding = ToolBinding(
+                tool_name=tool_name,
+                decision=decision,
+                resource_type="mcp_connection",
+                resource_id=str(row.connection_id),
+                published_version=int(item.connection.version),
+                binding_version=f"mcp:{row.connection_id}:v{item.connection.version}:{row.input_schema_hash[:12]}",
+                credential_ref=f"mcp_conn:{row.connection_id}:actor:{conn_actor}",
+                constraints=stored_policy.constraints,
+                tool_id=row.connection_tool_id,
+                schema_hash=row.input_schema_hash,
+            )
             result.append(
                 ToolSpec(
-                    name=tool_name,
+                    definition=defn,
+                    binding=binding,
                     factory=None,
                     enabled=lambda current: current.id == run.id,
-                    requires_approval=bool(row.requires_approval),
-                    effect=effect,
-                    recovery=RecoveryPolicy.SAFE if effect == ToolEffect.READ else RecoveryPolicy.MANUAL,
-                    call_kind=RunCallKind.MCP,
-                    display_name=row.display_name,
-                    timeout_cap=lambda s: s.mcp.call_timeout_seconds,
-                    defer_schema=True,
-                    tool_id=row.connection_tool_id,
-                    tool_kind=ToolKind.MCP,
-                    policy_verified=not stored_policy.write_blocked,
-                    write_blocked=stored_policy.write_blocked,
                     require_active_on_resolve=False,
                     authorize_call=authorize_call,
-                    uses_execution_slot=True,
-                    search_metadata=ToolSearchMetadata(
-                        raw_name=row.remote_name,
-                        connection_id=row.connection_id,
-                        remote_name=row.remote_name,
-                    ),
-                    alias_names=(row.remote_name, row.display_name),
                 )
             )
         return result
@@ -655,7 +688,8 @@ class McpToolSource:
                             effective_mcp_actor_for_connection(current, resolved.connection),
                             run=current,
                         )
-                if (fixed.approval_policy or {}).get("write_blocked"):
+                stored_call_policy = parse_stored_mcp_policy(fixed.approval_policy)
+                if stored_call_policy.outcome == ToolAuthOutcome.DENY or stored_call_policy.write_blocked:
                     return build_read_only_refusal_json(fixed.display_name)
                 if missing_user_secret == "user_secret":
                     raise RemoteToolError(
@@ -790,7 +824,7 @@ def mcp_session_grant_token(
         require_all=run.require_mcp_approval,
         settings=mcp_settings,
     )
-    if policy["write_blocked"] or policy["constraints"] or policy["source"] == "invalid_policy":
+    if policy["outcome"] == ToolAuthOutcome.DENY.value or policy["write_blocked"] or policy["constraints"] or policy["source"] == "invalid_policy":
         return None
     return {
         "connection_id": connection.id,

@@ -20,9 +20,10 @@ from pydantic_ai.tools import Tool
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.usage import RequestUsage, RunUsage
 
-from app.core.enums.tool import RecoveryPolicy, ToolEffect
+from app.core.enums.tool import RecoveryPolicy, ToolActionDomain, ToolAuthOutcome, ToolAuthReason, ToolEffect
 from app.services.providers.dialects import ProviderConnectionError
-from app.services.tools.registry import ResolvedToolset, ToolSpec, bind_tool_context, make_native_tool
+from app.services.tools.authorization import ToolAuthorizationDecision, ToolDefinition
+from app.services.tools.registry import ResolvedToolset, ToolSpec, bind_tool_context, build_tool_spec, make_native_tool
 
 ReplyHandler = Callable[[list[ModelMessage], ModelSettings | None, ModelRequestParameters], ModelResponse | Awaitable[ModelResponse]]
 ScriptedReply = ModelResponse | BaseException | ReplyHandler
@@ -238,7 +239,6 @@ def make_test_tool(
     requires_approval: bool = False,
     effect: ToolEffect = ToolEffect.READ,
     recovery: RecoveryPolicy = RecoveryPolicy.SAFE,
-    policy_verified: bool = True,
     control_plane: bool = False,
     defer_loading: bool = False,
 ) -> Tool[Any]:
@@ -246,7 +246,7 @@ def make_test_tool(
         return await (handler(ctx, **args) if "ctx" in inspect.signature(handler).parameters else handler(**args))
 
     meta = {"requires_approval": requires_approval, "effect": effect.value, "recovery": recovery.value}
-    meta.update({"policy_verified": policy_verified, "control_plane": control_plane})
+    meta.update({"control_plane": control_plane})
     return make_native_tool(
         name=name,
         description=description,
@@ -273,16 +273,27 @@ def resolved_toolset(
     for t in all_tools:
         if t.name not in specs:
             m = t.metadata if isinstance(t.metadata, Mapping) else {}
-            specs[t.name] = ToolSpec(
+            needs_approval = bool(m.get("requires_approval") or (interrupt_on and interrupt_on.get(t.name)))
+            is_ctrl = bool(m.get("control_plane", False))
+            defn = ToolDefinition(
                 name=t.name,
-                factory=lambda _ctx, _t=t: _t,
-                enabled=lambda _run: True,
-                requires_approval=bool(m.get("requires_approval") or (interrupt_on and interrupt_on.get(t.name))),
                 effect=ToolEffect(m["effect"]) if "effect" in m else ToolEffect.READ,
                 recovery=RecoveryPolicy(m["recovery"]) if "recovery" in m else RecoveryPolicy.SAFE,
-                policy_verified=bool(m.get("policy_verified", True)),
-                control_plane=bool(m.get("control_plane", False)),
+                control_plane=is_ctrl,
                 defer_schema=bool(t.defer_loading),
+                action_domain=ToolActionDomain.CONTROL_PLANE if is_ctrl else ToolActionDomain.PERSISTENT_ACTION,
+                default_requires_approval=needs_approval,
+            )
+            dec = ToolAuthorizationDecision(
+                outcome=ToolAuthOutcome.REQUIRE_APPROVAL if needs_approval else ToolAuthOutcome.ALLOW,
+                reason=ToolAuthReason.APPROVAL_REQUIRED if needs_approval else ToolAuthReason.ALLOWED,
+                source="test",
+            )
+            specs[t.name] = build_tool_spec(
+                defn,
+                factory=lambda _ctx, _t=t: _t,
+                enabled=lambda _run: True,
+                decision=dec,
             )
     final = [replace(t, sequential=specs[t.name].control_plane or t.sequential) for t in all_tools]
     approval_map = dict(interrupt_on) if interrupt_on is not None else {t.name: True for t in final if specs[t.name].requires_approval}

@@ -12,7 +12,16 @@ from app.core.custom_exception import CustomException
 from app.core.enums.common import Visibility
 from app.core.enums.governance import GranteeType, ResourceType
 from app.core.enums.mcp import McpApprovalConstraint, McpSelectionMode, McpTransport, McpUserBindingMode
-from app.core.enums.tool import ACCESS_TIER_RANK, ToolApprovalMode, ToolBlockReason, ToolCallability, ToolEffect, narrow_access_tier
+from app.core.enums.tool import (
+    ACCESS_TIER_RANK,
+    ToolApprovalMode,
+    ToolAuthOutcome,
+    ToolAuthReason,
+    ToolBlockReason,
+    ToolCallability,
+    ToolEffect,
+    narrow_access_tier,
+)
 from app.core.settings import McpSettings
 from app.core.tenant import system_cross_tenant_scope
 from app.models.base import shanghai_now
@@ -36,6 +45,10 @@ class StoredMcpPolicy:
     write_blocked: bool
     source: str
     grant_access_tier: str | None = None
+    outcome: ToolAuthOutcome = ToolAuthOutcome.ALLOW
+    reason: ToolAuthReason = ToolAuthReason.ALLOWED
+    constraints: tuple[str, ...] = ()
+    policy_version: str = "v1"
 
 
 def parse_stored_mcp_policy(raw: Mapping[str, Any] | None) -> StoredMcpPolicy:
@@ -47,13 +60,42 @@ def parse_stored_mcp_policy(raw: Mapping[str, Any] | None) -> StoredMcpPolicy:
     scope_access_tier = str(raw_scope) if raw_scope is not None else None
     raw_grant = data.get("grant_access_tier")
     grant_access_tier = str(raw_grant) if raw_grant is not None else None
+    write_blocked = bool(data.get("write_blocked"))
+    source = str(data.get("source") or "connection")
+    raw_outcome = data.get("outcome")
+    if isinstance(raw_outcome, str) and raw_outcome in set(ToolAuthOutcome):
+        outcome = ToolAuthOutcome(raw_outcome)
+    elif source == "invalid_policy" or write_blocked:
+        outcome = ToolAuthOutcome.DENY
+    elif bool(data.get("requires_approval")):
+        outcome = ToolAuthOutcome.REQUIRE_APPROVAL
+    else:
+        outcome = ToolAuthOutcome.ALLOW
+    raw_reason = data.get("reason")
+    if isinstance(raw_reason, str) and raw_reason in set(ToolAuthReason):
+        reason = ToolAuthReason(raw_reason)
+    elif source == "invalid_policy":
+        reason = ToolAuthReason.INVALID_POLICY
+    elif write_blocked:
+        reason = ToolAuthReason.READ_ONLY_PERMISSION
+    elif outcome == ToolAuthOutcome.REQUIRE_APPROVAL:
+        reason = ToolAuthReason.APPROVAL_REQUIRED
+    else:
+        reason = ToolAuthReason.ALLOWED
+    raw_constraints = data.get("constraints")
+    constraints = tuple(str(c) for c in raw_constraints) if isinstance(raw_constraints, Sequence) and not isinstance(raw_constraints, str) else ()
+    policy_version = str(data.get("policy_version") or f"v{data.get('connection_policy_version') or 1}")
     return StoredMcpPolicy(
         access_tier=access_tier,
         binding_mode=binding_mode,
         scope_access_tier=scope_access_tier,
-        write_blocked=bool(data.get("write_blocked")),
-        source=str(data.get("source") or "connection"),
+        write_blocked=write_blocked,
+        source=source,
         grant_access_tier=grant_access_tier,
+        outcome=outcome,
+        reason=reason,
+        constraints=constraints,
+        policy_version=policy_version,
     )
 
 
@@ -382,9 +424,15 @@ def mcp_approval_policy(
         else:
             scope_concrete = raw_scope
 
+    readonly = effect == ToolEffect.READ
+    constraints: list[str] = []
     if invalid:
         effective_tier = ToolApprovalMode.READ_ONLY.value
         source = "invalid_policy"
+        write_blocked = not readonly
+        required = False
+        outcome = ToolAuthOutcome.DENY.value
+        reason = ToolAuthReason.INVALID_POLICY.value
     else:
         effective_tier = conn_mode
         source = "connection"
@@ -398,24 +446,34 @@ def mcp_approval_policy(
             effective_tier = scope_concrete
             source = "space"
 
-    readonly = effect == ToolEffect.READ
-    write_blocked = effective_tier == ToolApprovalMode.READ_ONLY.value and not readonly
-    required = effective_tier == ToolApprovalMode.CONTROLLED_WRITE.value and not readonly
-    constraints: list[str] = []
-    if actor_id != connection.owner_id and not readonly and not is_per_user_identity_connection(connection):
-        constraints.append(McpApprovalConstraint.UNTRUSTED_TOOL)
-        if not write_blocked:
-            required = True
-    if require_all:
-        constraints.append(McpApprovalConstraint.CALLER)
-        if not write_blocked:
-            required = True
-    if active.force_approval:
-        constraints.append(McpApprovalConstraint.DEPLOYMENT)
-        if not write_blocked:
-            required = True
+        write_blocked = effective_tier == ToolApprovalMode.READ_ONLY.value and not readonly
+        required = effective_tier == ToolApprovalMode.CONTROLLED_WRITE.value and not readonly
+        if actor_id != connection.owner_id and not readonly and not is_per_user_identity_connection(connection):
+            constraints.append(McpApprovalConstraint.UNTRUSTED_TOOL)
+            if not write_blocked:
+                required = True
+        if require_all:
+            constraints.append(McpApprovalConstraint.CALLER)
+            if not write_blocked:
+                required = True
+        if active.force_approval:
+            constraints.append(McpApprovalConstraint.DEPLOYMENT)
+            if not write_blocked:
+                required = True
+        if write_blocked:
+            outcome = ToolAuthOutcome.DENY.value
+            reason = ToolAuthReason.READ_ONLY_PERMISSION.value
+        elif required:
+            outcome = ToolAuthOutcome.REQUIRE_APPROVAL.value
+            reason = ToolAuthReason.APPROVAL_REQUIRED.value
+        else:
+            outcome = ToolAuthOutcome.ALLOW.value
+            reason = ToolAuthReason.ALLOWED.value
     return {
-        "schema_version": 3,
+        "schema_version": 4,
+        "outcome": outcome,
+        "reason": reason,
+        "policy_version": f"mcp:{connection.id}:v{connection.version}",
         "access_tier": effective_tier,
         "grant_access_tier": raw_grant,
         "binding_mode": raw_binding,
@@ -481,12 +539,13 @@ def mcp_tool_callability(
         require_all=require_all,
         settings=settings,
     )
-    if policy["write_blocked"]:
+    if policy.get("outcome") == ToolAuthOutcome.DENY.value or policy["write_blocked"]:
+        is_invalid = policy.get("reason") == ToolAuthReason.INVALID_POLICY.value
         return {
             "status": ToolCallability.BLOCKED,
             "reason": ToolBlockReason.ACCESS_DENIED,
-            "message": "当前权限档位为只读，禁止执行写操作",
-            "action": "请调整连接器、智能体或协作空间权限档位",
+            "message": "权限策略配置无效，已按 fail-closed 拒绝调用" if is_invalid else "当前权限档位为只读，禁止执行写操作",
+            "action": "请检查并修复连接器、智能体或协作空间权限档位",
             "policy": policy,
         }
     return {

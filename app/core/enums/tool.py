@@ -50,6 +50,51 @@ class ToolCallability(StrEnum):
     BLOCKED = "blocked"
 
 
+class ToolAuthOutcome(StrEnum):
+    """统一工具授权决策结果。"""
+
+    ALLOW = "allow"
+    DENY = "deny"
+    REQUIRE_APPROVAL = "require_approval"
+
+
+class ToolAuthReason(StrEnum):
+    """统一工具授权决策的稳定机器可读原因码。"""
+
+    ALLOWED = "allowed"
+    APPROVAL_REQUIRED = "approval_required"
+    READ_ONLY_PERMISSION = "read_only_permission"
+    READONLY_WORKSPACE = "readonly_workspace"
+    INVALID_POLICY = "invalid_policy"
+    PRINCIPAL_INACTIVE = "principal_inactive"
+    TENANT_MISMATCH = "tenant_mismatch"
+    PROJECT_UNAVAILABLE = "project_unavailable"
+    SPACE_UNAVAILABLE = "space_unavailable"
+    SPACE_MEMBER_INACTIVE = "space_member_inactive"
+    SPACE_DELEGATOR_INACTIVE = "space_delegator_inactive"
+    AGENT_REVOKED = "agent_revoked"
+    AUTOMATION_OWNER_INACTIVE = "automation_owner_inactive"
+    UNATTENDED_POLICY_EXCEEDS_GRANT = "unattended_policy_exceeds_grant"
+    DELEGATION_CAPABILITY_ESCALATION = "delegation_capability_escalation"
+    DELEGATION_SCOPE_MISMATCH = "delegation_scope_mismatch"
+    RESOURCE_UNPUBLISHED = "resource_unpublished"
+    RESOURCE_UNBOUND = "resource_unbound"
+    CREDENTIALS_UNAVAILABLE = "credentials_unavailable"
+    DENY_UNAPPROVED = "deny_unapproved"
+    UNCONFIRMED_WRITE = "unconfirmed_write"
+    SKILL_DISALLOWED = "skill_disallowed"
+
+
+class ToolActionDomain(StrEnum):
+    """工具动作所属的语义策略域（取代零散布尔标志）。"""
+
+    CONTROL_PLANE = "control_plane"
+    EPHEMERAL_SANDBOX = "ephemeral_sandbox"
+    ORCHESTRATION_DISPATCH = "orchestration_dispatch"
+    PERSISTENT_ACTION = "persistent_action"
+    EXTERNAL_CONNECTOR = "external_connector"
+
+
 class ToolBlockReason(StrEnum):
 
     ACCESS_DENIED = "access_denied"

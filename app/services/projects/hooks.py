@@ -13,6 +13,7 @@ from app.core.context_budget import ProportionalContextBudgeter, pack_items_with
 from app.core.enums.artifact import ArtifactVisibility, WorkspaceFileSource
 from app.core.enums.common import MessageRole
 from app.core.enums.run import RunExecutionMode, RunState
+from app.core.enums.tool import ToolAuthReason
 from app.core.settings import ArtifactStorageSettings
 from app.models.project import ProjectFile
 from app.models.provider import ModelCatalog
@@ -45,10 +46,12 @@ from app.services.runs.hooks import (
     RunContextContribution,
     register_run_completion_hook,
     register_run_context_provider,
+    register_run_execution_policy,
 )
 from app.services.runs.lifecycle import TERMINAL_STATES, list_child_runs
 from app.services.runs.streaming.sse import bump_blackboard_revision
 from app.services.tools.approval import register_approval_preview_provider
+from app.services.tools.authorization import DomainExecutionFact, register_run_execution_fact_provider
 from app.services.tools.registry import register_tool_source
 
 PROJECT_PLUGIN_NAME = "projects"
@@ -385,12 +388,32 @@ async def _project_run_completion_hook(
     await bump_blackboard_revision(session_id=run.session_id, project_id=run.project_id)
 
 
+async def _project_run_execution_fact_provider(db: AsyncSession, run: AgentRun) -> DomainExecutionFact | None:
+    if run.project_id is None:
+        return None
+    project = await find_owned_project(db, run.project_id, run.owner_id)
+    if project is None or project.is_deleted != 0 or project.archived or int(project.tenant_id) != int(run.tenant_id):
+        return DomainExecutionFact(
+            allowed=False,
+            denial_reason=ToolAuthReason.PROJECT_UNAVAILABLE,
+            denial_message="所属项目工作区已归档、删除或无权访问",
+        )
+    return DomainExecutionFact(allowed=True)
+
+
+async def _project_run_execution_policy(db: AsyncSession, run: AgentRun) -> bool | None:
+    fact = await _project_run_execution_fact_provider(db, run)
+    return None if fact is None else fact.allowed
+
+
 def register_project_plugins() -> None:
     """幂等注册项目工作区域全部解耦扩展钩子（API 与 Worker 对称调用）。"""
     register_agent_deleted_listener(PROJECT_PLUGIN_NAME, clear_deleted_agent_from_projects)
     register_scoped_artifact_ids_provider(PROJECT_PLUGIN_NAME, _load_project_scoped_artifact_ids)
     register_run_context_provider(PROJECT_PLUGIN_NAME, _project_run_context_provider)
     register_run_completion_hook(PROJECT_PLUGIN_NAME, _project_run_completion_hook)
+    register_run_execution_policy(PROJECT_PLUGIN_NAME, _project_run_execution_policy)
+    register_run_execution_fact_provider(PROJECT_PLUGIN_NAME, _project_run_execution_fact_provider)
     register_tool_source(PROJECT_PLUGIN_NAME, ProjectToolSource())
     for entry in (UPDATE_PROJECT_INSTRUCTIONS_ENTRY, PIN_PROJECT_FILE_ENTRY):
         register_approval_preview_provider(entry.model_name, make_project_approval_preview_provider(entry.model_name))
