@@ -102,6 +102,8 @@ from app.services.sessions.subagent_tools import (
     AD_HOC_SUBAGENT_DEFAULT_PROMPT,
     AWAIT_SUBAGENTS_TOOL,
     CANCEL_SUBAGENT_TOOL,
+    DEFAULT_MAX_MAP_ITEMS_PER_CALL,
+    DEFAULT_MAX_PARALLEL_SUBAGENTS,
     DEFAULT_MAX_SUBAGENTS_PER_WAVE,
     DELEGATE_TO_AGENT_TOOL,
     DELEGATION_CIRCUIT_BREAKER_DIRECTIVE,
@@ -507,8 +509,12 @@ def build_delegation_prompt_fragment(
     allow_ad_hoc: bool = True,
     mentioned_agent_ids: Sequence[int] = (),
     max_wave_size: int = DEFAULT_MAX_SUBAGENTS_PER_WAVE,
+    max_map_items: int = DEFAULT_MAX_MAP_ITEMS_PER_CALL,
+    max_parallel: int = DEFAULT_MAX_PARALLEL_SUBAGENTS,
 ) -> str:
     wave_limit = max(1, int(max_wave_size))
+    map_limit = max(1, int(max_map_items))
+    parallel_limit = max(1, int(max_parallel))
     roster_by_id = {int(item["id"]): item for item in roster}
     ad_hoc_line = (
         "3. 临时动态子代理（省略 agent_id，必填 role）：用于隔离独立并行轨道或批量检索/写作；默认共享工作区，可按需关闭代码沙箱。"
@@ -522,11 +528,15 @@ def build_delegation_prompt_fragment(
         "1. 显式指定（必须）：用户通过 @ 指定了 <user_mentioned_agents> 中的专职智能体，或明确要求并行/子代理执行。",
         "2. 专职 Agent 强匹配（填 agent_id）：任务精准命中下方 <delegatable_agents> 某专职 Agent 的职责或独占 Tools / MCP / Skills。",
         ad_hoc_line,
-        "## 波次门控与参数模板（Wave-by-Wave Gate）",
+        "## 双通道分工与参数模板",
         (
-            f"- 单次 delegate_to_agent 最多派发 {wave_limit} 个子任务；若总任务超过 {wave_limit} 项（例如撰写多章书籍或大规模模块重构），"
-            "若强依赖全局统一文风与跨章上下文，优先在当前主控直接分段写入 /workspace；"
-            f"若确需并行，必须先派第 1 波（<= {wave_limit} 个），在共享 /workspace 验收产出的文件质量与路径规范后，再派下一波。"
+            f"- 异构/探索型并行委派（`delegate_to_agent`）：单次最多派发 {wave_limit} 个子任务，"
+            "适合各子任务角色/目标不同或需边看结果边决策的场景；若强依赖全局统一文风与跨章上下文，优先在主控直接分段写入 /workspace。"
+        ),
+        (
+            f"- 同构大批量确定性任务（`map_subagents`）：当需批量处理超过 {wave_limit} 项同构条目（如多章节撰写、批量文件/文档审阅，最多 {map_limit} 条）时，"
+            f"**直接调用一次 `map_subagents` 提交全部条目**，由服务端自动按并发槽位（{parallel_limit}）滑动窗口流控执行并统一汇总，"
+            "严禁靠手工翻页反复调用 `delegate_to_agent`（个人/项目会话需写文件到 `/workspace` 时可显式传 `workspace_mode=\"shared\"`）。"
         ),
         '- 委派专职 Agent（填 agent_id，禁止传 role / system_prompt）：{"agent_id": 12, "task": "...", "instruction": "..."}',
         (
@@ -1155,6 +1165,22 @@ async def _build_child_deliveries(
     }
     names = await _load_agent_names(db, [aid for cid in target_ids if (aid := by_id[cid].agent_id) is not None])
     artifacts_by_run = await list_ready_deliverables_by_runs(db, target_ids)
+    cancelled_ids = [cid for cid in target_ids if by_id[cid].state == RunState.CANCELLED]
+    parent_pruned_ids: set[str] = set()
+    if cancelled_ids:
+        state_events = (
+            await db.execute(
+                select(AgentRunEvent.run_id, AgentRunEvent.details).where(
+                    AgentRunEvent.run_id.in_(cancelled_ids),
+                    AgentRunEvent.event_type == RunEventType.STATE,
+                )
+            )
+        ).all()
+        parent_pruned_ids = {
+            str(row.run_id)
+            for row in state_events
+            if isinstance(row.details, dict) and row.details.get("cancelled_by") == "parent_tool"
+        }
     results: list[dict] = []
     for cid in target_ids:
         child = by_id[cid]
@@ -1179,6 +1205,9 @@ async def _build_child_deliveries(
             entry["full_output_artifact_id"], entry["full_output_filename"] = full_art_id, full_name
         if child.state in (RunState.FAILED, RunState.TIMED_OUT) and (child.failure_code or "") in INFRASTRUCTURE_FAILURE_CODES:
             entry["infrastructure_failure"] = True
+        if child.state == RunState.CANCELLED and cid not in parent_pruned_ids:
+            entry["user_cancelled"] = True
+            entry["hint"] = "该子任务已被用户手动取消，切勿原样重试同一任务；请结合其余进展调整方向或直接汇报。"
         results.append(entry)
     return results
 
@@ -1235,26 +1264,6 @@ async def evaluate_delegation_circuit_breaker(db: AsyncSession, parent: AgentRun
     )
     if not window_children:
         return None
-
-    cancelled_children = [c for c in window_children if c.state == RunState.CANCELLED]
-    if cancelled_children:
-        cancelled_ids = [c.id for c in cancelled_children]
-        state_events = (
-            await db.execute(
-                select(AgentRunEvent.run_id, AgentRunEvent.details).where(
-                    AgentRunEvent.run_id.in_(cancelled_ids),
-                    AgentRunEvent.event_type == RunEventType.STATE,
-                )
-            )
-        ).all()
-        parent_pruned_ids = {
-            str(row.run_id)
-            for row in state_events
-            if isinstance(row.details, dict) and row.details.get("cancelled_by") == "parent_tool"
-        }
-        user_or_session_cancelled = [c for c in cancelled_children if c.id not in parent_pruned_ids]
-        if user_or_session_cancelled:
-            return f"当前人类轮次内存在被用户或会话级取消的子代理（共 {len(user_or_session_cancelled)} 个），已触发会话级委派熔断"
 
     infra_failed = [
         c

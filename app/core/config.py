@@ -174,9 +174,11 @@ class BaseConfig(BaseSettings):
     WORKER_SNAPSHOT_ARCHIVE_TO_S3: bool = Field(default=False, description="清理中间步骤快照前是否将轨迹 gzip 归档至 S3", examples=[False])
     MAX_PARALLEL_SUBAGENTS: int = Field(default=4, ge=1, le=32, description="单轮多 Agent 委派允许并发执行的子运行上限", examples=[4, 8])
     MAX_SUBAGENTS_PER_WAVE: int = Field(default=4, ge=1, le=16, description="delegate_to_agent 单次调用允许扇出的子任务硬上限", examples=[4])
-    MAX_MAP_ITEMS_PER_CALL: int = Field(default=8, ge=1, le=32, description="map_subagents 单次批处理条目硬上限", examples=[8])
-    MAX_SUBAGENTS_PER_TURN: int = Field(default=16, ge=1, le=64, description="单个顶层主 Run 跨波次累计允许派生的子代理总数上限", examples=[16])
-    MAX_SUBAGENTS_PER_SESSION_WINDOW: int = Field(default=32, ge=1, le=128, description="单次人类用户轮次窗口同会话累计子代理配额上限", examples=[32])
+    MAX_MAP_ITEMS_PER_CALL: int = Field(
+        default=24, ge=1, le=64, description="map_subagents 单次批处理条目硬上限（服务端自动按并发槽位滑动窗口流控）", examples=[24]
+    )
+    MAX_SUBAGENTS_PER_TURN: int = Field(default=24, ge=1, le=128, description="单个顶层主 Run 跨波次累计允许派生的子代理总数上限", examples=[24])
+    MAX_SUBAGENTS_PER_SESSION_WINDOW: int = Field(default=48, ge=1, le=256, description="单次人类用户轮次窗口同会话累计子代理配额上限", examples=[48])
     STAGNATION_WINDOW_STEPS: int = Field(default=4, ge=2, le=50, description="语义停滞检测首次滑窗步数阈值", examples=[4])
     STAGNATION_STRIKE2_WINDOW_STEPS: int = Field(default=3, ge=2, le=50, description="语义停滞二次触发滑窗步数阈值", examples=[3])
     STAGNATION_ERROR_COLLISION_THRESHOLD: int = Field(default=3, ge=2, le=20, description="语义停滞同类错误连续碰撞次数阈值", examples=[3])
@@ -392,6 +394,8 @@ class BaseConfig(BaseSettings):
             raise ValueError("WORKER_MAINTENANCE_LEASE_SECONDS 必须严格大于 30 秒以避免双 Leader 重叠执行")
         if not (self.MAX_SUBAGENTS_PER_WAVE <= self.MAX_SUBAGENTS_PER_TURN <= self.MAX_SUBAGENTS_PER_SESSION_WINDOW):
             raise ValueError("必须满足 MAX_SUBAGENTS_PER_WAVE <= MAX_SUBAGENTS_PER_TURN <= MAX_SUBAGENTS_PER_SESSION_WINDOW")
+        if self.MAX_MAP_ITEMS_PER_CALL > self.MAX_SUBAGENTS_PER_TURN:
+            raise ValueError("必须满足 MAX_MAP_ITEMS_PER_CALL <= MAX_SUBAGENTS_PER_TURN")
         return self
 
     @property

@@ -160,6 +160,8 @@ class WorkerHeartbeatThread:
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_pong_mono = time.monotonic()
+        self._pending_ping_sent_mono: float | None = None
+        self._last_ping_rtt_seconds = 0.0
         self._last_lag_seconds = 0.0
         self._lag_exceeded = False
         self._ticks_succeeded = 0
@@ -180,18 +182,30 @@ class WorkerHeartbeatThread:
     def ticks_succeeded(self) -> int:
         return self._ticks_succeeded
 
-    def _record_main_loop_pong(self) -> None:
-        self._last_pong_mono = time.monotonic()
+    def _record_main_loop_pong(self, sent_mono: float) -> None:
+        now = time.monotonic()
+        self._last_pong_mono = now
+        self._last_ping_rtt_seconds = max(0.0, now - sent_mono)
+        if self._pending_ping_sent_mono == sent_mono:
+            self._pending_ping_sent_mono = None
 
     def _schedule_ping(self) -> None:
-        with suppress(RuntimeError):
-            self._main_loop.call_soon_threadsafe(self._record_main_loop_pong)
+        if self._pending_ping_sent_mono is not None:
+            return
+        sent_mono = time.monotonic()
+        self._pending_ping_sent_mono = sent_mono
+        try:
+            self._main_loop.call_soon_threadsafe(self._record_main_loop_pong, sent_mono)
+        except RuntimeError:
+            self._pending_ping_sent_mono = None
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
             return
         self._stop_event.clear()
         self._last_pong_mono = time.monotonic()
+        self._pending_ping_sent_mono = None
+        self._last_ping_rtt_seconds = 0.0
         self._lag_exceeded = False
         self._thread = threading.Thread(
             target=self._thread_main,
@@ -247,6 +261,8 @@ class WorkerHeartbeatThread:
             ctrl_engine, ctrl_sessions = None, None
 
         self._last_pong_mono = time.monotonic()
+        self._pending_ping_sent_mono = None
+        self._last_ping_rtt_seconds = 0.0
         self._schedule_ping()
         next_tick = time.monotonic() + self._heartbeat_seconds
         try:
@@ -262,7 +278,8 @@ class WorkerHeartbeatThread:
                     missed = int((now_mono - next_tick) // self._heartbeat_seconds) + 1
                     next_tick += missed * self._heartbeat_seconds
 
-                lag_s = now_mono - self._last_pong_mono
+                pending_sent = self._pending_ping_sent_mono
+                lag_s = max(0.0, now_mono - pending_sent) if pending_sent is not None else self._last_ping_rtt_seconds
                 self._last_lag_seconds = lag_s
                 self._schedule_ping()
 

@@ -5,13 +5,14 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from hashlib import sha256
 import json
 import re
 from typing import Any, Literal
 
 import jsonschema
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, create_model, model_validator
 from pydantic_ai.exceptions import CallDeferred, ModelRetry
 from pydantic_ai.tools import Tool
 from sqlalchemy import func, select
@@ -67,6 +68,8 @@ MAP_SUBAGENTS_TOOL = "map_subagents"
 ROSTER_PROMPT_LIMIT = 20
 MAX_CHILD_INPUT_CHARS = 32_768
 DEFAULT_MAX_SUBAGENTS_PER_WAVE = RunRuntimeSettings().max_subagents_per_wave
+DEFAULT_MAX_MAP_ITEMS_PER_CALL = RunRuntimeSettings().max_map_items_per_call
+DEFAULT_MAX_PARALLEL_SUBAGENTS = RunRuntimeSettings().max_parallel_subagents
 ModelTier = Literal["inherit", "fast", "balanced", "reasoning"]
 
 INFRASTRUCTURE_FAILURE_CODES: frozenset[str] = frozenset({
@@ -177,8 +180,8 @@ class MapSubagentsIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     items: list[dict[str, Any] | str] = Field(
         min_length=1,
-        max_length=32,
-        description="待确定性批处理的条目列表（每项为字符串或字典对象；单次受 max_map_items_per_call 硬上限约束，默认最多 8 条）。",
+        max_length=64,
+        description="待确定性批处理的条目列表（每项为字符串或字典对象；单次直接提交全部条目，服务端按并发槽位自动滑动窗口执行并汇总，无需手动分批翻页）。",
     )
     instruction_template: str = Field(
         min_length=1,
@@ -207,6 +210,45 @@ class MapSubagentsIn(BaseModel):
         if self.input_artifact_ids_by_item is not None and len(self.input_artifact_ids_by_item) != len(self.items):
             raise ValueError("input_artifact_ids_by_item 长度必须与 items 保持一致")
         return self
+
+
+@lru_cache(maxsize=32)
+def _delegate_args_model(max_wave: int) -> type[DelegateToAgentIn]:
+    limit = max(1, int(max_wave))
+    return create_model(
+        f"DelegateToAgentInMax{limit}",
+        __base__=DelegateToAgentIn,
+        tasks=(
+            list[DelegationTaskIn],
+            Field(
+                min_length=1,
+                max_length=limit,
+                description=(
+                    f"本波次并行委派的子任务列表（单次最多 {limit} 个，适合异构/探索型任务；"
+                    "若超过该数量且属于同构大批量确定性任务，请改用 map_subagents 一次性提交由服务端自动滑动窗口执行）。"
+                ),
+            ),
+        ),
+    )
+
+
+@lru_cache(maxsize=32)
+def _map_args_model(max_items: int) -> type[MapSubagentsIn]:
+    limit = max(1, int(max_items))
+    return create_model(
+        f"MapSubagentsInMax{limit}",
+        __base__=MapSubagentsIn,
+        items=(
+            list[dict[str, Any] | str],
+            Field(
+                min_length=1,
+                max_length=limit,
+                description=(
+                    f"待确定性批处理的条目列表（单次最多直接提交 {limit} 条，服务端按并发槽位自动滑动窗口执行并汇总，无需手动分批翻页）。"
+                ),
+            ),
+        ),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -604,7 +646,9 @@ def build_delegation_tool(
                     if len(tasks) > max_wave:
                         raise ModelRetry(
                             f"单次 delegate_to_agent 最多派发 {max_wave} 个子任务（本次传入 {len(tasks)} 个）。"
-                            f"请将任务拆分为不超过 {max_wave} 个子任务的波次逐波派发，并在共享 /workspace 验收当前波次产出后再推进下一波。"
+                            "若属于同构确定性大批量任务（如多章节写作、批量文件处理），"
+                            "请直接单次调用 map_subagents 提交全部条目由服务端自动滑动窗口执行，无需手动翻页；"
+                            f"若属于异构探索型任务，请拆分为不超过 {max_wave} 个子任务的波次推进。"
                         )
                     await _enforce_subagent_quotas(
                         db,
@@ -739,12 +783,20 @@ def build_delegation_tool(
             return json.dumps({"background": True, "dispatched": items}, ensure_ascii=False)
         raise defer_delegation([c.id for c in dispatched], wait_mode, ctx.runtime.tool_call_id)
 
+    max_wave = max(1, int(context.settings.run.max_subagents_per_wave))
     desc = (
-        "委派一个或多个子代理并行执行独立子任务（专职 agent_id 或临时子代理；单波次受 max_subagents_per_wave 硬上限约束，默认最多 4 个，超量请分波次推进；"
+        f"委派一个或多个子代理并行执行独立异构/探索型子任务（专职 agent_id 或临时子代理；单次最多 {max_wave} 个，"
+        "若属于大批量同构确定性任务请直接调用 map_subagents 由服务端滑动窗口执行；"
         "agent_id / role / task / instruction / input_artifact_ids / output_schema / model_tier 均属于 tasks[i] 字段，禁止放顶层）。"
         "个人/项目会话默认 shared 共享工作区；支持 wait='all'|'any' 与 background=True 后台反应式唤醒。"
     )
-    return make_native_tool(name=DELEGATE_TO_AGENT_TOOL, description=desc, handler=delegate_to_agent, args_model=DelegateToAgentIn, base_context=context)
+    return make_native_tool(
+        name=DELEGATE_TO_AGENT_TOOL,
+        description=desc,
+        handler=delegate_to_agent,
+        args_model=_delegate_args_model(max_wave),
+        base_context=context,
+    )
 
 
 def build_await_subagents_tool(context: ToolContext, *, deps: SubagentToolDeps) -> Tool[Any]:
@@ -1219,12 +1271,21 @@ def build_map_subagents_tool(
             },
         )
 
+    max_map = max(1, int(context.settings.run.max_map_items_per_call))
+    max_parallel = max(1, int(context.settings.run.max_parallel_subagents))
     desc = (
-        "确定性批处理编排工具：服务端按 items 逐条渲染 instruction_template 派生轻量子代理并行处理"
-        "（单次受 max_map_items_per_call 硬上限约束，默认最多 8 条；默认 fast 模型、readonly 工作区且不启用代码执行沙箱），"
-        "全部完成后自动按 output_schema 校验并汇总为结构化 JSONL 交付物与摘要返回主控。"
+        f"确定性批处理编排工具：单次最多提交 {max_map} 条确定性同构任务，"
+        f"服务端自动按会话并发槽位（{max_parallel}）滑动窗口流控执行并在全部完成后一次性汇总返回，无需手动分批翻页；"
+        "默认 fast 模型、readonly 工作区且不启用代码执行沙箱（个人/项目会话需写入工作区文件时可显式传 workspace_mode='shared'），"
+        "支持按 output_schema 自动校验并生成结构化 JSONL 交付物。"
     )
-    return make_native_tool(name=MAP_SUBAGENTS_TOOL, description=desc, handler=map_subagents, args_model=MapSubagentsIn, base_context=context)
+    return make_native_tool(
+        name=MAP_SUBAGENTS_TOOL,
+        description=desc,
+        handler=map_subagents,
+        args_model=_map_args_model(max_map),
+        base_context=context,
+    )
 
 
 def _cat(n: str, d: str, desc: str) -> ToolCatalogEntry:
@@ -1291,11 +1352,15 @@ class SubagentDelegationToolSource:
             context_settings.run if context_settings is not None and context_settings.run is not None else RunRuntimeSettings()
         )
         max_wave_size = max(1, int(run_settings.max_subagents_per_wave))
+        max_map_items = max(1, int(run_settings.max_map_items_per_call))
+        max_parallel = max(1, int(run_settings.max_parallel_subagents))
         frag = self._deps.build_delegation_prompt_fragment(
             prompt_roster,
             allow_ad_hoc=allow_ad_hoc,
             mentioned_agent_ids=mentioned,
             max_wave_size=max_wave_size,
+            max_map_items=max_map_items,
+            max_parallel=max_parallel,
         )
         deps = self._deps
         return (

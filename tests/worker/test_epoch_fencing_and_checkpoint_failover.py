@@ -547,3 +547,63 @@ def test_detect_loops_recognizes_json_failed_delegations_and_normalizes_volatile
     assert _normalize_error_signature("delegate_to_agent", payload_1) == _normalize_error_signature(
         "delegate_to_agent", payload_2
     )
+
+
+@pytest.mark.anyio
+async def test_worker_heartbeat_thread_measures_real_ping_rtt_without_idle_false_warning(tmp_path: Path) -> None:
+    """验证独立心跳线程按真实 ping->pong RTT 度量滞后：空闲健康时 < 1s 且无虚警，主循环阻塞时准确上报 lag_exceeded。"""
+    from loguru import logger
+
+    engine = create_test_sqlite_engine(tmp_path / "hb-rtt.db")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    warnings: list[str] = []
+    sink_id = logger.add(lambda msg: warnings.append(msg.record["message"]), level="WARNING")
+    try:
+        async with sessions.begin() as db:
+            await register_worker(db, "worker-rtt-1", max_concurrency=4)
+
+        main_loop = asyncio.get_running_loop()
+        hb = WorkerHeartbeatThread(
+            worker_id="worker-rtt-1",
+            main_loop=main_loop,
+            control_sessionmaker_factory=lambda: None,
+            fallback_sessions=sessions,
+            heartbeat_seconds=0.05,
+            max_loop_lag_seconds=0.2,
+            get_workload_state=lambda: (0, False),
+        )
+        hb.start()
+        try:
+            await asyncio.sleep(0.22)
+            assert hb.ticks_succeeded >= 2
+            assert hb.last_lag_seconds < 0.05
+            assert hb.lag_exceeded is False
+            assert not any("主事件循环出现高延迟" in text for text in warnings)
+        finally:
+            hb.stop(timeout=2.0)
+
+        # 模拟主事件循环卡死（call_soon_threadsafe 不执行 pong 回调）-> 超过 max_loop_lag_seconds 后准确置 lag_exceeded=True
+        class _FrozenLoop:
+            def call_soon_threadsafe(self, *_args, **_kwargs) -> None:
+                return None
+
+        db_url = engine.url.render_as_string(hide_password=False)
+        frozen_hb = WorkerHeartbeatThread(
+            worker_id="worker-rtt-frozen",
+            main_loop=_FrozenLoop(),  # type: ignore[arg-type]
+            control_sessionmaker_factory=lambda: create_control_plane_sessionmaker(pool_timeout=2.0, database_url=db_url),
+            fallback_sessions=sessions,
+            heartbeat_seconds=0.04,
+            max_loop_lag_seconds=0.08,
+            get_workload_state=lambda: (0, False),
+        )
+        frozen_hb.start()
+        try:
+            await asyncio.sleep(0.22)
+            assert frozen_hb.lag_exceeded is True
+            assert frozen_hb.last_lag_seconds >= 0.08
+        finally:
+            frozen_hb.stop(timeout=2.0)
+    finally:
+        logger.remove(sink_id)
+        await engine.dispose()

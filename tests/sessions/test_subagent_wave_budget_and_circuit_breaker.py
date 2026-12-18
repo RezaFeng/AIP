@@ -95,12 +95,12 @@ def test_schema_caps_and_prompt_wave_guidance() -> None:
             ]
         )
 
-    # MapSubagentsIn 封顶 32，且默认 readonly + enable_code_execution=False
+    # MapSubagentsIn 封顶 64，且默认 readonly + enable_code_execution=False
     map_in = MapSubagentsIn(items=["a", "b"], instruction_template="analyze {item}")
     assert map_in.enable_code_execution is False
     assert map_in.workspace_mode == AgentWorkspaceMode.READONLY
     with pytest.raises(ValidationError):
-        MapSubagentsIn(items=[f"i{i}" for i in range(33)], instruction_template="analyze {item}")
+        MapSubagentsIn(items=[f"i{i}" for i in range(65)], instruction_template="analyze {item}")
 
     # Prompt 协议包含波次门控与专职/临时双模板，不再出现“不设硬上限”诱导文案
     frag = build_delegation_prompt_fragment([], allow_ad_hoc=True, max_wave_size=4)
@@ -212,8 +212,14 @@ async def test_wave_hard_gate_quotas_and_lightweight_map_subagents(tmp_path: Pat
         del_tool = make_delegation_tool(ctx, allowed_agent_ids=frozenset(), allow_ad_hoc=True)
         map_tool = make_map_subagents_tool(ctx, allowed_agent_ids=frozenset(), allow_ad_hoc=True)
 
-        # 1. 一次性派发 16 个子任务被波次硬上限（默认 4）拦截，0 条入库
-        with pytest.raises(ModelRetry, match="最多派发 4 个子任务"):
+        # 0. 动态 JSON Schema 的 maxItems 严格对齐运行时配置（避免模型按旧上限白跑一轮 ModelRetry）
+        del_schema = del_tool.tool_def.parameters_json_schema
+        map_schema = map_tool.tool_def.parameters_json_schema
+        assert del_schema["properties"]["tasks"]["maxItems"] == 4
+        assert map_schema["properties"]["items"]["maxItems"] == 24
+
+        # 1. 一次性派发 16 个子任务被动态 Schema 上限（maxItems=4）在入口直接拦截，0 条入库
+        with pytest.raises(ModelRetry, match="at most 4 items"):
             await invoke_tool(
                 del_tool,
                 ctx,
@@ -229,8 +235,8 @@ async def test_wave_hard_gate_quotas_and_lightweight_map_subagents(tmp_path: Pat
             children = list((await db.scalars(select(AgentRun).where(AgentRun.parent_run_id == main_id))).all())
             assert children == []
 
-        # 2. 分 4 波（每波 4 个，background=True + 默认 shared）达到单主轮上限 16
-        for wave in range(4):
+        # 2. 分 6 波（每波 4 个，background=True + 默认 shared）达到单主轮上限 24
+        for wave in range(6):
             res_raw = await invoke_tool(
                 del_tool,
                 ctx,
@@ -252,18 +258,18 @@ async def test_wave_hard_gate_quotas_and_lightweight_map_subagents(tmp_path: Pat
             assert len(res["dispatched"]) == 4
             assert all(item["workspace_mode"] == AgentWorkspaceMode.SHARED.value for item in res["dispatched"])
 
-        # 3. 第 5 波（第 17 个子代理）命中单主轮上限 16
+        # 3. 第 7 波（第 25 个子代理）命中单主轮上限 24
         with pytest.raises(ModelRetry, match="本轮主运行累计派生子代理数量已达上限"):
             await invoke_tool(
                 del_tool,
                 ctx,
                 {
                     "background": True,
-                    "tasks": [{"role": "extra", "task": "ch17", "instruction": "overflow"}],
+                    "tasks": [{"role": "extra", "task": "ch25", "instruction": "overflow"}],
                 },
             )
 
-        # 4. 完成 main1，创建同一人类轮次窗口内的 reactive_wakeup 主运行 2 和 3，验证会话窗口上限 32
+        # 4. 完成 main1，创建同一人类轮次窗口内的 reactive_wakeup 主运行 2 和 3，验证会话窗口上限 48
         async with env.sessions.begin() as db:
             sess = await db.get(AgentSession, sess_id)
             assert sess is not None
@@ -293,29 +299,29 @@ async def test_wave_hard_gate_quotas_and_lightweight_map_subagents(tmp_path: Pat
         wk_map_tool = make_map_subagents_tool(wk_ctx, allowed_agent_ids=frozenset(), allow_ad_hoc=True)
         wk_del_tool = make_delegation_tool(wk_ctx, allowed_agent_ids=frozenset(), allow_ad_hoc=True)
 
-        # map_subagents 单次超 8 条目被硬上限拦截
-        with pytest.raises(ModelRetry, match="最多处理 8 条目"):
+        # map_subagents 单次超 24 条目被动态 Schema 上限（maxItems=24）在入口直接拦截
+        with pytest.raises(ModelRetry, match="at most 24 items"):
             await invoke_tool(
                 wk_map_tool,
                 wk_ctx,
-                {"items": [f"item-{i}" for i in range(9)], "instruction_template": "处理 {item}"},
+                {"items": [f"item-{i}" for i in range(25)], "instruction_template": "处理 {item}"},
             )
 
-        # map_subagents 8 条默认 readonly + 剥离 CODE_EXECUTION（16 + 8 = 24 <= 32）
+        # map_subagents 单次提交 16 条（无需手工翻页），默认 readonly + 剥离 CODE_EXECUTION（24 + 16 = 40 <= 48）
         with pytest.raises(Exception) as deferred_exc:
             await invoke_tool(
                 wk_map_tool,
                 wk_ctx,
-                {"items": [f"item-{i}" for i in range(8)], "instruction_template": "处理 {item}"},
+                {"items": [f"item-{i}" for i in range(16)], "instruction_template": "处理 {item}"},
             )
         assert deferred_exc.typename == "CallDeferred"
         async with env.sessions() as db:
             map_children = list((await db.scalars(select(AgentRun).where(AgentRun.parent_run_id == wk_id))).all())
-            assert len(map_children) == 8
+            assert len(map_children) == 16
             assert all(c.workspace_mode == AgentWorkspaceMode.READONLY.value for c in map_children)
             assert all(BuiltinCapability.CODE_EXECUTION.value not in (c.agent_builtin_capabilities or ()) for c in map_children)
 
-        # 模拟 map_subagents 8 个同步子代理正常完成，随后再派 2 波 4 个（16 + 8 + 8 = 32），刚好打满会话窗口 32
+        # 模拟 map_subagents 16 个同步子代理正常完成，随后再派 2 波 4 个（24 + 16 + 8 = 48），刚好打满会话窗口 48
         async with env.sessions.begin() as db:
             for mc in (await db.scalars(select(AgentRun).where(AgentRun.parent_run_id == wk_id))).all():
                 mc_c = await claim_run(db, mc.id)
@@ -331,7 +337,7 @@ async def test_wave_hard_gate_quotas_and_lightweight_map_subagents(tmp_path: Pat
                 },
             )
 
-        # 同窗口内再创建第 3 个 reactive_wakeup 试图派 1 个 -> 触发窗口上限 32（即使该新主轮自身为 0）
+        # 同窗口内再创建第 3 个 reactive_wakeup 试图派 1 个 -> 触发窗口上限 48（即使该新主轮自身为 0）
         async with env.sessions.begin() as db:
             await complete_run(db, wk_id, wk_lease, final_text="第 2 阶段完成")
             wk2 = await create_run(
@@ -549,7 +555,9 @@ async def test_circuit_breaker_infra_failure_parent_prune_and_tombstone(tmp_path
         map_tool = make_map_subagents_tool(ctx, allowed_agent_ids=frozenset(), allow_ad_hoc=True)
         send_tool = make_send_message_to_subagent_tool(ctx)
 
-        # 1. 派发 2 个后台 shared 子代理：用 cancel_subagent 正常裁剪第 1 个，不应触发熔断！
+        # 1. 派发 3 个后台 shared 子代理：
+        #    - 第 1 个用 cancel_subagent（parent_tool）裁剪 -> 不触发熔断；
+        #    - 第 2 个由用户单独手动取消（未写 session.cancelled_at 墓碑）-> 也不触发整轮全局熔断，但在交付条目上标注 user_cancelled + 禁原样重试提示！
         d1 = json.loads(
             await invoke_tool(
                 del_tool,
@@ -558,16 +566,24 @@ async def test_circuit_breaker_infra_failure_parent_prune_and_tombstone(tmp_path
                     "background": True,
                     "tasks": [
                         {"role": "r1", "task": "t1", "instruction": "i1"},
+                        {"role": "r1_user_cancel", "task": "t1_uc", "instruction": "i1_uc"},
                         {"role": "r2", "task": "t2", "instruction": "i2"},
                     ],
                 },
             )
         )
-        c1_id, c2_id = d1["dispatched"][0]["run_id"], d1["dispatched"][1]["run_id"]
+        c1_id = d1["dispatched"][0]["run_id"]
+        c_uc_id = d1["dispatched"][1]["run_id"]
+        c2_id = d1["dispatched"][2]["run_id"]
         cancel_res = json.loads(await invoke_tool(cancel_tool, ctx, {"run_id": c1_id}))
         assert cancel_res["cancelled"] is True
 
-        # 第 2 个子代理正常完成后，send_message_to_subagent(..., background=True) 对 shared 子代理放行
+        # 用户单独手动取消 c_uc_id（不触发会话墓碑）
+        async with env.sessions.begin() as db:
+            uc_cancelled = await request_cancel_by_system(db, c_uc_id)
+            assert uc_cancelled.state == RunState.CANCELLED
+
+        # 第 3 个子代理正常完成后，熔断器仍保持关闭，且 _build_child_deliveries 对 c_uc_id 标注 user_cancelled=True
         async with env.sessions.begin() as db:
             c2_claimed = await claim_run(db, c2_id)
             assert c2_claimed.lease_token is not None
@@ -575,6 +591,16 @@ async def test_circuit_breaker_infra_failure_parent_prune_and_tombstone(tmp_path
             main_row = await db.get(AgentRun, main_id)
             assert main_row is not None
             assert await evaluate_delegation_circuit_breaker(db, main_row) is None
+            c1_row = await db.get(AgentRun, c1_id)
+            c_uc_row = await db.get(AgentRun, c_uc_id)
+            assert c1_row is not None and c_uc_row is not None
+            from app.services.sessions.delegation import _build_child_deliveries
+
+            deliveries = await _build_child_deliveries(db, [c1_id, c_uc_id], {c1_id: c1_row, c_uc_id: c_uc_row})
+            by_deliv = {item["run_id"]: item for item in deliveries}
+            assert "user_cancelled" not in by_deliv[c1_id]
+            assert by_deliv[c_uc_id]["user_cancelled"] is True
+            assert "切勿原样重试" in by_deliv[c_uc_id]["hint"]
 
         followup_res = json.loads(
             await invoke_tool(
