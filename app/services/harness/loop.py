@@ -1579,6 +1579,7 @@ async def run_harness_loop(
                                 step_index=step_index + 1,
                                 paused_interrupt=_build_paused_interrupt(node.data.output),
                             )
+                        state.cursor = _build_cursor(CursorPhase.CANDIDATE_OUTPUT, guard_checked=True)
                         return LoopOutcome(checkpoint_id=last_cp_id, messages=list(state.messages), state=state, step_index=step_index)
     except StagnationAlertPause as pause_exc:
         return LoopOutcome(

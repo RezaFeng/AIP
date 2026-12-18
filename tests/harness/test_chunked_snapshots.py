@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.enums.common import UserRole
 from app.core.enums.run import RunState
-from app.core.settings import ArtifactStorageSettings
+from app.core.settings import AppSettings, ArtifactStorageSettings
 from app.core.tenant import system_cross_tenant_scope
 from app.models.auth import Admin
 from app.models.base import shanghai_now
@@ -78,10 +78,7 @@ async def test_ten_step_run_incremental_chunks_no_linear_write_amplification_and
         async with sessions.begin() as db:
             run = await create_run(db, 1, input_text="执行 10 步增量工作流")
 
-        responses = [
-            ai_tool_calls([{"id": f"call-{i}", "name": "work_step", "args": {"step": i}}])
-            for i in range(1, 11)
-        ]
+        responses = [ai_tool_calls([{"id": f"call-{i}", "name": "work_step", "args": {"step": i}}]) for i in range(1, 11)]
         responses.append(ai_text("全部 10 步均已增量完成。"))
         model = ScriptedChatModel(responses=responses)
 
@@ -102,9 +99,7 @@ async def test_ten_step_run_incremental_chunks_no_linear_write_amplification_and
             chunks = list(
                 (
                     await db.scalars(
-                        select(ThreadMessageChunk)
-                        .where(ThreadMessageChunk.thread_id == run.thread_id)
-                        .order_by(ThreadMessageChunk.chunk_seq.asc())
+                        select(ThreadMessageChunk).where(ThreadMessageChunk.thread_id == run.thread_id).order_by(ThreadMessageChunk.chunk_seq.asc())
                     )
                 ).all()
             )
@@ -192,6 +187,7 @@ async def test_legacy_messages_json_snapshot_dual_read_fork_and_crash_recovery(t
             run = await create_run(db, 1, input_text="旧快照提问")
             claimed = await claim_run(db, run.id, lease_seconds=1)
             claimed.lease_expires_at = shanghai_now(naive=True) - timedelta(seconds=10)
+            claimed.checkpoint_id = legacy_cp
             db.add(
                 RunStepSnapshot(
                     id=legacy_cp,
@@ -214,7 +210,12 @@ async def test_legacy_messages_json_snapshot_dual_read_fork_and_crash_recovery(t
             assert extract_all_text(resolve_snapshot_messages(snap)) == extract_all_text(legacy_msgs)
 
         completed, recovered = await reconcile_and_recover_expired_runs(sessions)
-        assert completed == 1 and recovered == 0
+        assert completed == 0 and recovered == 1
+
+        no_call_model = ScriptedChatModel([])
+        done = await execute_text_run(sessions, run.id, no_call_model, settings=AppSettings())
+        assert done.state == RunState.COMPLETED
+        assert len(no_call_model.seen_messages) == 0
 
         async with sessions.begin() as db:
             new_cp_id, forked = await fork_checkpoint_state(db, run.thread_id, legacy_cp, "fork-from-legacy", owner_id=1)
@@ -374,9 +375,7 @@ async def test_prune_terminal_step_snapshots_gc_protects_committed_and_forked_an
             assert kept_a2 is not None and kept_a3 is not None
             assert "A-forked-branch-point" in extract_all_text(await load_snapshot_messages(db, kept_a2))
             assert "A-final-compacted-answer" in extract_all_text(await load_snapshot_messages(db, kept_a3))
-            remaining_a_chunks = list(
-                (await db.scalars(select(ThreadMessageChunk).where(ThreadMessageChunk.thread_id == run_a.thread_id))).all()
-            )
+            remaining_a_chunks = list((await db.scalars(select(ThreadMessageChunk).where(ThreadMessageChunk.thread_id == run_a.thread_id))).all())
             assert all("A-intermediate-only-orphan" not in c.message_json for c in remaining_a_chunks)
 
             assert await db.get(RunStepSnapshot, s_b1.id) is not None
@@ -397,9 +396,7 @@ async def test_chunk_snapshot_delta_cache_strict_tenant_and_ask_user_formatter(
     """验证 HarnessState O(Δ) 增量序列化缓存、缺失租户上下文显式抛 RuntimeError 及 AskUser 单一真相源解析。"""
     assert format_ask_user_resolution_text({"decision": "answer", "answer": {"selected": ["prod"], "custom_text": "只读"}}) == "prod, 只读"
     assert (
-        format_ask_user_resolution_text(
-            {"answers": [{"header": "环境", "selected": ["staging"]}, {"header": "备注", "custom_answer": "优先灰度"}]}
-        )
+        format_ask_user_resolution_text({"answers": [{"header": "环境", "selected": ["staging"]}, {"header": "备注", "custom_answer": "优先灰度"}]})
         == "环境: staging\n备注: 优先灰度"
     )
     assert format_ask_user_resolution_text({"decision": "stop", "scope": "once"}) == ""

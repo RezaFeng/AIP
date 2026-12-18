@@ -13,6 +13,7 @@ from tests.support.v2 import create_test_sqlite_engine
 
 # ── test_worker_logging ──
 
+
 @pytest.mark.parametrize("preexisting", [False, True])
 @pytest.mark.slow
 def test_worker_output_keeps_latest_logs_within_limit(tmp_path: Path, preexisting: bool) -> None:
@@ -176,6 +177,7 @@ async def test_worker_wakeup_subscription_wakes_without_idle_sleep() -> None:
     from app.services.runs.streaming.bus import WorkerWakeupSubscription, notify_worker_wakeup
 
     async with WorkerWakeupSubscription(redis_enabled=False) as sub:
+
         async def pulse() -> None:
             await asyncio.sleep(0.02)
             await notify_worker_wakeup(redis_enabled=False)
@@ -424,13 +426,16 @@ async def test_reconcile_expired_tool_bound_run_and_promote_artifacts(tmp_path: 
     from app.core.enums.artifact import ArtifactOrigin, ArtifactState
     from app.core.enums.common import UserRole
     from app.core.enums.run import RunState
+    from app.core.settings import AppSettings
     from app.models.artifact import Artifact
     from app.models.auth import Admin
     from app.models.base import shanghai_now
     from app.models.run import AgentRun, RunStepSnapshot
     from app.services.artifacts.store import register_artifact_plugins
+    from app.services.harness.engine import execute_text_run
     from app.services.runs.lifecycle import claim_run, create_run
     from app.services.worker.maintenance import reconcile_and_recover_expired_runs
+    from tests.support.models import ScriptedChatModel
 
     register_artifact_plugins()
     engine = create_test_sqlite_engine(tmp_path / "reconcile.db")
@@ -456,17 +461,17 @@ async def test_reconcile_expired_tool_bound_run_and_promote_artifacts(tmp_path: 
                     storage_key="k1",
                 )
             )
+            snap_id = str(uuid4())
+            claimed.checkpoint_id = snap_id
             db.add(
                 RunStepSnapshot(
-                    id=str(uuid4()),
+                    id=snap_id,
                     thread_id=run.thread_id,
                     run_id=run.id,
                     owner_id=1,
                     node_name="completed",
                     step_index=1,
-                    messages_json=ModelMessagesTypeAdapter.dump_json(
-                        [ModelResponse(parts=[TextPart(content="最终补偿正文")])]
-                    ).decode("utf-8"),
+                    messages_json=ModelMessagesTypeAdapter.dump_json([ModelResponse(parts=[TextPart(content="最终补偿正文")])]).decode("utf-8"),
                     state_json={},
                     metadata_json={"run_id": run.id, "tool_count": 5},
                 )
@@ -474,8 +479,13 @@ async def test_reconcile_expired_tool_bound_run_and_promote_artifacts(tmp_path: 
             run_id = run.id
 
         completed, recovered = await reconcile_and_recover_expired_runs(sessions)
-        assert completed == 1
-        assert recovered == 0
+        assert completed == 0
+        assert recovered == 1
+
+        no_call_model = ScriptedChatModel([])
+        done = await execute_text_run(sessions, run_id, no_call_model, settings=AppSettings())
+        assert done.state == RunState.COMPLETED
+        assert len(no_call_model.seen_messages) == 0
 
         async with sessions() as db:
             row = await db.get(AgentRun, run_id)
@@ -519,9 +529,7 @@ async def test_worker_runtime_two_phase_graceful_drain(tmp_path: Path) -> None:
         async def _dummy_tools(_db, _run, _lease, _ctx):
             return []
 
-        settings = AppSettings(
-            worker=WorkerSettings(run_concurrency=2, drain_seconds=5, lease_seconds=30, lease_renew_seconds=10.0)
-        )
+        settings = AppSettings(worker=WorkerSettings(run_concurrency=2, drain_seconds=5, lease_seconds=30, lease_renew_seconds=10.0))
         runtime = WorkerRuntime(
             sessions,
             settings=settings,

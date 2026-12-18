@@ -14,25 +14,19 @@ from typing import Any, Literal
 import boto3
 from botocore.config import Config
 from loguru import logger
-from pydantic_ai.messages import ModelResponse
 from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.enums.common import MessageRole
-from app.core.enums.run import RunState
 from app.core.settings import ArtifactStorageSettings, WorkerSettings
 from app.core.tenant import system_cross_tenant_scope, tenant_scope
-from app.models.auth import Admin
 from app.models.base import Base, shanghai_now
-from app.models.run import AgentRun, AgentRunMessage, DistributedLease, RunStepSnapshot, ThreadMessageChunk
-from app.services.harness.context import load_latest_thread_snapshot, load_snapshot_messages, serialize_messages
+from app.models.run import AgentRun, DistributedLease, RunStepSnapshot, ThreadMessageChunk
+from app.services.harness.context import load_snapshot_messages, serialize_messages
 from app.services.runs.lifecycle import (
     TERMINAL_STATES,
     PostCommitSignals,
-    RunConflictError,
     build_orphaned_run_candidates_query,
-    complete_expired_run,
     db_shanghai_now,
     flush_post_commit_signals,
     pop_post_commit_signals,
@@ -101,92 +95,13 @@ async def reconcile_and_recover_expired_runs(
     stale_seconds: int | None = None,
     max_recovery_attempts: int | None = None,
 ) -> tuple[int, int]:
-    """有序执行“失联 Worker 校验 -> 步骤快照终态补偿 -> 断点续跑故障转移/终态回收”流水线，绝不误杀存活 Worker 任务。"""
+    """扫描失联/超时候选运行并在短事务内逐条复核 Worker 心跳后交由运行域统一回队续跑或落终态（绝不绕开游标与完成守卫直接宣告成功）。"""
+    _ = artifact_settings
     if not 1 <= limit <= 1000:
         raise ValueError("无效的检查点补偿数量")
     effective_stale = WorkerSettings().stale_seconds if stale_seconds is None else int(stale_seconds)
     effective_max_attempts = WorkerSettings().max_recovery_attempts if max_recovery_attempts is None else int(max_recovery_attempts)
     with system_cross_tenant_scope("worker_reconcile_expired_runs"):
-        async with sessions() as db:
-            now = await db_shanghai_now(db)
-            orphaned_runs = (
-                await db.scalars(
-                    build_orphaned_run_candidates_query(
-                        now=now,
-                        stale_seconds=effective_stale,
-                        limit=limit,
-                        states=(RunState.RUNNING,),
-                    )
-                )
-            ).all()
-            candidates = [(r.id, r.owner_id, r.thread_id) for r in orphaned_runs]
-
-        completed = 0
-        for run_id, owner_id, thread_id in candidates:
-            snapshot: RunStepSnapshot | None = None
-            messages = []
-            try:
-                async with sessions() as db:
-                    snapshot = await load_latest_thread_snapshot(db, thread_id)
-                    if (
-                        snapshot is not None
-                        and snapshot.run_id == run_id
-                        and snapshot.pending_interrupt_json is None
-                        and snapshot.node_name in ("completed", "model", "guard")
-                    ):
-                        messages = await load_snapshot_messages(db, snapshot)
-            except Exception as exc:
-                logger.warning("运行 {} 的步骤快照读取或反序列化失败：{}", run_id, type(exc).__name__)
-                continue
-            if (
-                snapshot is None
-                or snapshot.run_id != run_id
-                or snapshot.pending_interrupt_json is not None
-                or snapshot.node_name not in ("completed", "model", "guard")
-            ):
-                continue
-            if not messages or not isinstance(messages[-1], ModelResponse):
-                continue
-            last_response = messages[-1]
-            invalid_tool_calls = (last_response.provider_details or {}).get("invalid_tool_calls")
-            if last_response.tool_calls or invalid_tool_calls:
-                continue
-            final_text = last_response.text or ""
-            if not final_text.strip() or len(final_text) > 262144:
-                continue
-            signals = PostCommitSignals()
-            try:
-                async with sessions.begin() as db:
-                    user = await db.get(Admin, owner_id)
-                    if user is None or user.status != 1 or user.is_deleted != 0:
-                        continue
-                    existing = await db.scalar(
-                        select(AgentRunMessage.id).where(AgentRunMessage.run_id == run_id, AgentRunMessage.role == MessageRole.ASSISTANT).limit(1)
-                    )
-                    if existing is not None:
-                        continue
-                    if snapshot.node_name != "completed":
-                        await db.execute(
-                            update(RunStepSnapshot)
-                            .where(RunStepSnapshot.id == snapshot.id, RunStepSnapshot.run_id == run_id)
-                            .values(node_name="completed")
-                            .execution_options(synchronize_session=False)
-                        )
-                    await complete_expired_run(
-                        db,
-                        run_id,
-                        checkpoint_id=snapshot.id,
-                        final_text=final_text,
-                        artifact_settings=artifact_settings,
-                        stale_seconds=effective_stale,
-                    )
-                    signals = pop_post_commit_signals(db)
-                completed += 1
-                if signals:
-                    await flush_post_commit_signals(sessions, signals, redis_enabled=redis_enabled)
-            except RunConflictError:
-                continue
-
         async with sessions() as db:
             now = await db_shanghai_now(db)
             recovery_candidates = [
@@ -217,7 +132,7 @@ async def reconcile_and_recover_expired_runs(
                 recovered += 1
             if signals:
                 await flush_post_commit_signals(sessions, signals, redis_enabled=redis_enabled)
-    return completed, recovered
+    return 0, recovered
 
 
 _S3_ARCHIVE_CLIENTS: dict[tuple[str | None, str | None, str | None, str | None], Any] = {}

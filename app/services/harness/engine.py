@@ -27,6 +27,7 @@ from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelCapability, ModelDefaultSlot, ModelThinkingMode
 from app.core.enums.run import (
     InterruptKind,
+    RunExecutionPhase,
     RunModelFailureReason,
     RunRuntimeFailureReason,
     RunState,
@@ -102,6 +103,7 @@ from app.services.runs.lifecycle import (
     acknowledge_cancel,
     attempt_from_run,
     claim_run,
+    commit_run_step,
     complete_run,
     fail_run,
     flush_post_commit_signals,
@@ -109,6 +111,7 @@ from app.services.runs.lifecycle import (
     requeue_run_for_drain,
     request_cancel,
     resume_interrupted_run,
+    set_run_execution_phase,
     timeout_run,
 )
 from app.services.runs.streaming.ag_ui import AGUIEventBridge
@@ -218,6 +221,7 @@ class PreparedExecution:
     step_index: int
     resume_interrupt: tuple[RunInterrupt, dict[str, Any]] | None = None
     resumed_from_drain: bool = False
+    resumed_cursor: StepCursor | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -770,6 +774,7 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
                 step_index=drain_snap.step_index,
                 resume_interrupt=None,
                 resumed_from_drain=True,
+                resumed_cursor=decoded_cursor,
             )
 
     base_state: HarnessState | None = None
@@ -1172,7 +1177,15 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
             step_index=outcome.step_index,
             metadata=ctx.runtime_config.snapshot_metadata(),
         )
-    # 在完成运行及释放沙箱前自动将 /workspace/output/ 下的交付物发布为 READY Artifact
+    # 1. 进入内部收尾阶段（对外仍投影为 running / cancel_requested，不扩大 HTTP 状态枚举）
+    finishing_signals = PostCommitSignals()
+    async with ctx.sessions.begin() as db:
+        phase_updated = await set_run_execution_phase(db, ctx.run_id, ctx.attempt, RunExecutionPhase.FINISHING)
+        finishing_signals = pop_post_commit_signals(db)
+    if phase_updated and finishing_signals:
+        await flush_post_commit_signals(ctx.sessions, finishing_signals, redis_enabled=ctx.settings.run.redis_enabled)
+
+    # 2. 在数据库事务外准备 /workspace/output/ 交付物（按逻辑身份幂等复用，绝不凭文本伪造文件）
     skipped_deliverables: list[dict[str, Any]] = []
     published = await publish_workspace_output_deliverables(
         ctx.sessions,
@@ -1192,19 +1205,31 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
     if published:
         await notify_run_event(ctx.run_id, redis_enabled=ctx.settings.run.redis_enabled)
 
+    # 3. 短事务内重新核对执行权、取消状态与用户有效性，原子落盘终态、消息、交付钩子与已提交检查点指针
     final_result: AgentRun | None = None
     signals = PostCommitSignals()
     async with ctx.sessions.begin() as db:
+        current_run = await db.scalar(select(AgentRun).where(AgentRun.id == ctx.run_id).execution_options(populate_existing=True))
         user = await db.get(Admin, ctx.run.owner_id)
-        if user is None or user.status != 1 or user.is_deleted != 0:
+        if current_run is not None and current_run.state == RunState.CANCEL_REQUESTED:
+            final_result = await acknowledge_cancel(db, ctx.run_id, ctx.attempt)
+        elif user is None or user.status != 1 or user.is_deleted != 0:
             await request_cancel(db, ctx.run_id, ctx.run.owner_id)
             final_result = await acknowledge_cancel(db, ctx.run_id, ctx.attempt)
         else:
             if outcome.checkpoint_id:
+                completed_state_json = {
+                    **outcome.state.to_state_json(),
+                    "cursor": StepCursor(
+                        phase=CursorPhase.COMPLETED,
+                        completion_guard_retries=outcome.state.completion_guard_retries,
+                        guard_checked=True,
+                    ).to_dict(),
+                }
                 await db.execute(
                     update(RunStepSnapshot)
                     .where(RunStepSnapshot.id == outcome.checkpoint_id, RunStepSnapshot.run_id == ctx.run_id)
-                    .values(node_name="completed")
+                    .values(node_name="completed", state_json=completed_state_json)
                     .execution_options(synchronize_session=False)
                 )
             final_result = await complete_run(
@@ -1272,6 +1297,75 @@ async def execute_text_run(
         prepared = await reconcile_checkpoint(ctx)
         if isinstance(prepared, AgentRun):
             return prepared
+        if (
+            prepared.resumed_from_drain
+            and prepared.resumed_cursor is not None
+            and prepared.resumed_cursor.phase in (CursorPhase.CANDIDATE_OUTPUT, CursorPhase.COMPLETED)
+            and prepared.state.messages
+            and isinstance(prepared.state.messages[-1], ModelResponse)
+            and not prepared.state.messages[-1].tool_calls
+            and not (prepared.state.messages[-1].provider_details or {}).get("invalid_tool_calls")
+        ):
+            need_loop_retry = False
+            if (
+                prepared.resumed_cursor.phase == CursorPhase.CANDIDATE_OUTPUT
+                and not prepared.resumed_cursor.guard_checked
+                and completion_guards
+                and prepared.state.completion_guard_retries < 1
+            ):
+                prepared.state.completion_guard_retries += 1
+                correction = await check_completion_guards()
+                if correction and correction.strip():
+                    need_loop_retry = True
+                    prepared.state.messages.append(ModelRequest.user_text_prompt(correction.strip()))
+                    prepared.state.cursor = StepCursor(
+                        phase=CursorPhase.BEFORE_MODEL,
+                        acked_steer_count=prepared.resumed_cursor.acked_steer_count,
+                        acked_inbox_seq=prepared.resumed_cursor.acked_inbox_seq,
+                        model_steps_used=prepared.resumed_cursor.model_steps_used,
+                        completion_guard_retries=prepared.state.completion_guard_retries,
+                        guard_checked=False,
+                    ).to_dict()
+                    async with ctx.sessions.begin() as db:
+                        guard_snap = await save_step_snapshot(
+                            db,
+                            thread_id=ctx.thread_id,
+                            run_id=ctx.run_id,
+                            owner_id=ctx.run.owner_id,
+                            node_name="guard",
+                            step_index=prepared.step_index + 1,
+                            state=prepared.state,
+                            parent_checkpoint_id=prepared.parent_checkpoint_id,
+                            metadata=ctx.runtime_config.snapshot_metadata(),
+                            tenant_id=ctx.attempt.tenant_id,
+                        )
+                        await commit_run_step(
+                            db,
+                            ctx.attempt,
+                            snapshot_id=guard_snap.id,
+                            expected_prev_checkpoint_id=ctx.run.checkpoint_id,
+                        )
+                    ctx.run.checkpoint_id = guard_snap.id
+                    ctx.last_checkpoint_id = guard_snap.id
+                    ctx.last_step_index = guard_snap.step_index
+                    prepared.parent_checkpoint_id = guard_snap.id
+                    prepared.step_index = guard_snap.step_index
+            if not need_loop_retry:
+                prepared.state.cursor = StepCursor(
+                    phase=CursorPhase.CANDIDATE_OUTPUT,
+                    acked_steer_count=prepared.resumed_cursor.acked_steer_count,
+                    acked_inbox_seq=prepared.resumed_cursor.acked_inbox_seq,
+                    model_steps_used=prepared.resumed_cursor.model_steps_used,
+                    completion_guard_retries=prepared.state.completion_guard_retries,
+                    guard_checked=True,
+                ).to_dict()
+                candidate_outcome = LoopOutcome(
+                    checkpoint_id=prepared.parent_checkpoint_id,
+                    messages=list(prepared.state.messages),
+                    state=prepared.state,
+                    step_index=prepared.step_index,
+                )
+                return await finalize_run(ctx, candidate_outcome)
         outcome = await run_loop(
             ctx,
             prepared,

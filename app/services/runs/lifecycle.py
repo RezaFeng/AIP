@@ -1378,52 +1378,6 @@ async def detach_interrupted_run(
     return completed
 
 
-async def complete_expired_run(
-    db: AsyncSession,
-    run_id: str,
-    *,
-    checkpoint_id: str,
-    final_text: str,
-    artifact_settings: ArtifactStorageSettings | None = None,
-    stale_seconds: int | None = None,
-) -> AgentRun:
-    if not checkpoint_id or not final_text.strip() or len(final_text) > 262144:
-        raise ValueError("无效的补偿检查点或最终回答")
-    run = await db.get(AgentRun, run_id)
-    if run is None:
-        raise RunNotFoundError("运行不存在")
-    completed_at = await db_shanghai_now(db)
-    if run.worker_id is not None:
-        effective_stale = WorkerSettings().stale_seconds if stale_seconds is None else int(stale_seconds)
-        hb = await db.get(RunWorkerHeartbeat, run.worker_id)
-        stale_cutoff = completed_at - timedelta(seconds=max(1, effective_stale))
-        if hb is not None and hb.stopped_at is None and hb.last_seen_at > stale_cutoff:
-            raise RunConflictError("持有执行权的 Worker 仍处于存活状态")
-        require_expired_lease = False
-    else:
-        require_expired_lease = True
-    completed = await transition_run_state(
-        db,
-        run,
-        RunState.COMPLETED,
-        now=completed_at,
-        checkpoint_id=checkpoint_id,
-        require_expired_lease=require_expired_lease,
-        bump_lease_epoch=True,
-        notify_listeners=False,
-    )
-    db.add(AgentRunMessage(run_id=run_id, owner_id=run.owner_id, role=MessageRole.ASSISTANT, content=final_text))
-    await db.flush()
-    for hook in iter_run_completion_hooks():
-        await hook(db, completed, completed_at, artifact_settings=artifact_settings)
-    await write_committed_checkpoint(db, completed, checkpoint_id)
-    await db.flush()
-    await _append_delivery(db, completed, final_text)
-    for listener in iter_run_state_listeners():
-        await listener(db, completed, RunState.COMPLETED, completed_at)
-    return completed
-
-
 async def fail_run(
     db: AsyncSession,
     run_id: str,
