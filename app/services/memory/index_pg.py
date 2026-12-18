@@ -106,6 +106,8 @@ class MemoryIndexDeps:
 class _SameDatabaseProjectionStore:
     """同库投影表的批量幂等写入与规格化删除（旧修订号不能覆盖新投影）。"""
 
+    uses_projection_table: bool = True
+
     def __init__(self, deps: MemoryIndexDeps) -> None:
         self._deps = deps
 

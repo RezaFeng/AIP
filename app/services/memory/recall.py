@@ -145,11 +145,12 @@ class RecallCoordinator:
 
         store = deps.store_backend
         mismatch_detected = False
+        uses_pg_projection = bool(getattr(deps.index, "uses_projection_table", False))
         with tenant_scope(tenant_id):
             async with deps.sessions() as db:
                 residents = await store.load_resident_items(db, tenant_id, scope_ids)
                 verified = await store.verify_recallable_items(db, tenant_id, scope_ids, candidates)
-                if embedding_key is not None:
+                if embedding_key is not None and uses_pg_projection:
                     try:
                         mismatch_detected = await store.has_embedding_key_mismatch(
                             db,
@@ -216,9 +217,10 @@ class RecallCoordinator:
         return RecallResult(items=tuple(picked), budget_tokens=budget_tokens, used_tokens=used, semantic_enabled=query_vec is not None), by_item
 
     async def _trigger_embedding_rebuild(self, tenant_id: int, scope_ids: tuple[int, ...], *, active_embedding_key: str) -> None:
-        """检测到当前活跃 embedding_key 与范围内已索引向量不匹配时，异步幂等登记补建索引任务。"""
+        """检测到当前活跃 embedding_key 与范围内源条目投影存在缺行/漂移时，仅记录有界修复提示（常数级 SQL 开销）。"""
         deps = self._deps
         created = 0
+        hint_limit = min(16, max(1, int(deps.settings.index_batch_size)))
         try:
             with tenant_scope(tenant_id):
                 async with deps.sessions.begin() as db:
@@ -228,11 +230,12 @@ class RecallCoordinator:
                         scope_ids,
                         index_generation=deps.settings.index_generation,
                         active_embedding_key=active_embedding_key,
+                        max_items=hint_limit,
                     )
             if created > 0:
                 await notify_worker_wakeup(MEMORY_INDEX_WAKEUP, redis_enabled=deps.settings.redis_enabled)
                 logger.info(
-                    "检测到记忆向量模型漂移，已异步触发补建索引 tenant_id={} scopes={} key={} jobs={}",
+                    "检测到记忆投影缺失或向量模型漂移，已登记有界修复提示 tenant_id={} scopes={} key={} jobs={}",
                     tenant_id,
                     len(scope_ids),
                     active_embedding_key,
