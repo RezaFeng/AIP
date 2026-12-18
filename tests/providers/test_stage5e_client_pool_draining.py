@@ -255,3 +255,53 @@ async def test_shutdown_blocks_new_leases_awaits_deadline_force_closes_and_colle
     assert pool.total_active_leases == 0
     assert pool.active_entry_count == 0
     assert pool.retired_entry_count == 0
+
+
+@pytest.mark.anyio
+async def test_borrow_cancelled_during_close_idle_retired_releases_lease() -> None:
+    """在 borrow() 清理零引用退役客户端期间被取消时，必须通过 finally 释放新租约，绝不泄漏 active_leases。"""
+    close_entered = asyncio.Event()
+    never_finish = asyncio.Event()
+    created: list[_TrackedAsyncClient] = []
+
+    class _BlockingCloseClient(_TrackedAsyncClient):
+        async def aclose(self) -> None:
+            if self.tag == "v1":
+                close_entered.set()
+                await never_finish.wait()
+            await super().aclose()
+
+    def _factory(profile: TransportProfile) -> Any:
+        c = _BlockingCloseClient(f"v{profile.provider_version}")
+        created.append(c)
+        return c
+
+    pool = ProviderClientPool(client_factory=_factory)
+
+    # 先创建 v1 并归还，然后同步退役（active_leases=0，停留在 _retired 中）
+    async with pool.borrow(_profile(version=1)):
+        pass
+    pool.invalidate(1)
+    assert pool.retired_entry_count == 1
+    assert pool.total_active_leases == 0
+
+    async def _borrow_v2() -> None:
+        async with pool.borrow(_profile(version=2)):
+            pass
+
+    task = asyncio.create_task(_borrow_v2())
+    await asyncio.wait_for(close_entered.wait(), timeout=2.0)
+    assert pool.total_active_leases == 1
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert pool.total_active_leases == 0
+    assert pool.active_entry_count == 1
+    errs = await pool.close_all(drain_timeout_seconds=0.5)
+    assert errs == []
+    assert created[1].close_calls == 1
+    assert pool.total_active_leases == 0
+    assert pool.active_entry_count == 0
+    assert pool.retired_entry_count == 0

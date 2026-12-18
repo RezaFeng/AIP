@@ -21,9 +21,9 @@ from cryptography.fernet import Fernet  # noqa: E402
 from sqlalchemy.ext.asyncio import create_async_engine  # noqa: E402
 
 from app.core.config import get_config  # noqa: E402
+from app.core.settings import sanitize_worker_instance_id  # noqa: E402
 from app.db.session import PgRoleProbeResult, probe_pg_service_role  # noqa: E402
 from app.services.artifacts.blob import ensure_s3_bucket  # noqa: E402
-from app.services.worker.runtime import sanitize_worker_instance_id  # noqa: E402
 
 _WEAK_S3_CREDENTIALS = frozenset({"rustfsadmin", "minioadmin", "change-me", "changeme", "admin", "password"})
 

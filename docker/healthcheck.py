@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 def _locate_worker_health_file(config) -> Path:
     """按实例隔离命名空间定位当前容器专属健康文件（显式 WORKER_HEALTH_FILE 优先，其次 WORKER_RUNTIME_DIR）。"""
-    from app.services.worker.runtime import sanitize_worker_instance_id
+    from app.core.settings import sanitize_worker_instance_id
 
     explicit = (config.WORKER_HEALTH_FILE or "").strip()
     if explicit:
@@ -54,7 +54,7 @@ async def check_worker(*, mode: Literal["liveness", "readiness"] = "liveness") -
     from app.db.session import AsyncSessionLocal, close_db
     from app.models.base import shanghai_now
     from app.models.run import RunWorkerHeartbeat
-    from app.services.worker.runtime import read_worker_health_marker
+    from app.core.settings import read_worker_health_marker
 
     config = get_config()
     health_path = _locate_worker_health_file(config)

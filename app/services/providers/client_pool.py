@@ -223,7 +223,6 @@ class ProviderClientPool:
         self._signers: dict[int, tuple[str, AuthSigner]] = {}
         self._retired: list[_ManagedClientEntry] = []
         self._shutting_down: bool = False
-        self._close_errors: list[Exception] = []
 
     @property
     def active_entry_count(self) -> int:
@@ -270,7 +269,6 @@ class ProviderClientPool:
                 await entry.client.aclose()
         except Exception as exc:
             err = exc
-            self._close_errors.append(exc)
             logger.warning(
                 "关闭退役供应商客户端失败 provider_id={} version={}: {}",
                 entry.provider_id,
@@ -427,9 +425,9 @@ class ProviderClientPool:
             provider_version=profile.provider_version,
             signer=signer,
         )
-        # 清理任何因先前切换留下的零引用退役客户端（无 fire-and-forget 后台任务）
-        await self._close_idle_retired()
         try:
+            # 清理任何因先前切换留下的零引用退役客户端（纳入 try/finally 保护，避免清理期间被取消泄漏引用计数）
+            await self._close_idle_retired()
             yield lease
         finally:
             await asyncio.shield(lease.release())
