@@ -7,7 +7,7 @@ from types import EllipsisType
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import and_, exists, func, or_, select, update
+from sqlalchemy import and_, event, exists, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql import ColumnElement, Select
 
@@ -52,7 +52,12 @@ from app.services.runs.hooks import (
     validate_checkpoint_thread_owner,
     write_committed_checkpoint,
 )
-from app.services.runs.streaming.bus import notify_run_cancel, notify_run_event, notify_worker_wakeup
+from app.services.runs.streaming.bus import (
+    bump_blackboard_scopes,
+    notify_run_cancel,
+    notify_run_event,
+    notify_worker_wakeup,
+)
 
 
 class RunConflictError(Exception):
@@ -1291,45 +1296,160 @@ async def list_child_runs(db: AsyncSession, parent_run_id: str) -> list[AgentRun
 
 @dataclass(frozen=True, slots=True)
 class PostCommitSignals:
-    """事务提交后需异步推送的强类型信号集合（流事件通知、Worker 唤醒、实时取消）。"""
+    """事务提交后需异步推送的强类型信号集合（流事件通知、Worker 唤醒、实时取消、黑板修订号）。"""
 
     notifications: dict[str, bool] = field(default_factory=dict)
     wakeups: tuple[str, ...] = ()
     cancels: tuple[str, ...] = ()
+    blackboard_scopes: tuple[tuple[str | None, str | None], ...] = ()
 
     def __bool__(self) -> bool:
-        return bool(self.notifications or self.wakeups or self.cancels)
+        return bool(self.notifications or self.wakeups or self.cancels or self.blackboard_scopes)
+
+
+@dataclass(slots=True)
+class _PendingSignalFrame:
+    notifications: dict[str, bool] = field(default_factory=dict)
+    wakeups: list[str] = field(default_factory=list)
+    cancels: list[str] = field(default_factory=list)
+    blackboard_scopes: list[tuple[str | None, str | None]] = field(default_factory=list)
+
+    def merge_from(self, other: "_PendingSignalFrame") -> None:
+        for rid, is_terminal in other.notifications.items():
+            self.notifications[rid] = self.notifications.get(rid, False) or is_terminal
+        for reason in other.wakeups:
+            if reason and reason not in self.wakeups:
+                self.wakeups.append(reason)
+        for rid in other.cancels:
+            if rid and rid not in self.cancels:
+                self.cancels.append(rid)
+        for scope in other.blackboard_scopes:
+            if scope not in self.blackboard_scopes:
+                self.blackboard_scopes.append(scope)
+
+
+def _ensure_post_commit_signal_hooks(db: AsyncSession) -> None:
+    if db.info.get("_run_signals_hooked"):
+        return
+    sync_session = getattr(db, "sync_session", None)
+    if sync_session is None:
+        return
+    db.info["_run_signals_hooked"] = True
+
+    def _on_after_commit(session: Any) -> None:
+        session.info["_run_signals_last_tx_committed"] = True
+
+    def _on_after_rollback(session: Any) -> None:
+        session.info["_run_signals_last_tx_committed"] = False
+
+    def _on_after_transaction_end(session: Any, transaction: Any) -> None:
+        frames: dict[int, _PendingSignalFrame] = session.info.setdefault("_post_commit_signal_frames", {})
+        committed = bool(session.info.pop("_run_signals_last_tx_committed", False))
+        tx_id = id(transaction)
+        if not committed:
+            frames.pop(tx_id, None)
+            if not getattr(transaction, "nested", False) and getattr(transaction, "parent", None) is None:
+                frames.clear()
+            return
+        frame = frames.pop(tx_id, None)
+        if frame is None:
+            return
+        if getattr(transaction, "nested", False):
+            parent = getattr(transaction, "parent", None)
+            target_key = id(parent) if parent is not None else 0
+        else:
+            target_key = 0
+        target = frames.setdefault(target_key, _PendingSignalFrame())
+        target.merge_from(frame)
+
+    event.listen(sync_session, "after_commit", _on_after_commit)
+    event.listen(sync_session, "after_rollback", _on_after_rollback)
+    event.listen(sync_session, "after_transaction_end", _on_after_transaction_end)
+
+
+def _current_signal_frame(db: AsyncSession) -> _PendingSignalFrame:
+    _ensure_post_commit_signal_hooks(db)
+    sync_session = getattr(db, "sync_session", None)
+    tx = (
+        (sync_session.get_nested_transaction() or sync_session.get_transaction())
+        if sync_session is not None
+        else None
+    )
+    frame_key = id(tx) if tx is not None else 0
+    frames: dict[int, _PendingSignalFrame] = db.info.setdefault("_post_commit_signal_frames", {})
+    return frames.setdefault(frame_key, _PendingSignalFrame())
 
 
 def queue_run_notification(db: AsyncSession, run_id: str, *, terminal: bool = False) -> None:
-    pending: dict[str, bool] = db.info.setdefault("_pending_run_notifications", {})
-    pending[run_id] = pending.get(run_id, False) or terminal
+    if not run_id:
+        return
+    frame = _current_signal_frame(db)
+    frame.notifications[run_id] = frame.notifications.get(run_id, False) or bool(terminal)
 
 
 def queue_worker_wakeup(db: AsyncSession, reason: str = "run_ready") -> None:
-    """记录事务提交后需唤醒空闲 Worker 的可认领事件原因。"""
-    reasons: list[str] = db.info.setdefault("_pending_worker_wakeups", [])
-    if reason not in reasons:
-        reasons.append(reason)
+    """记录事务提交后需唤醒空闲 Worker 的可认领事件原因（回滚自动丢弃）。"""
+    if not reason:
+        return
+    frame = _current_signal_frame(db)
+    if reason not in frame.wakeups:
+        frame.wakeups.append(reason)
 
 
 def queue_run_cancel_signal(db: AsyncSession, run_id: str) -> None:
-    """记录事务提交后需向持有租约的 Worker 广播的实时取消信号。"""
-    cancels: list[str] = db.info.setdefault("_pending_run_cancels", [])
-    if run_id and run_id not in cancels:
-        cancels.append(run_id)
+    """记录事务提交后需向持有租约的 Worker 广播的实时取消信号（回滚自动丢弃）。"""
+    if not run_id:
+        return
+    frame = _current_signal_frame(db)
+    if run_id not in frame.cancels:
+        frame.cancels.append(run_id)
+
+
+def queue_blackboard_revision(
+    db: AsyncSession,
+    *,
+    session_id: str | None = None,
+    project_id: str | None = None,
+) -> None:
+    """记录事务提交后需递增的黑板修订号作用域（回滚自动丢弃，避免未提交态提前推进修订号）。"""
+    cleaned_sid = (session_id or "").strip() or None
+    cleaned_pid = (project_id or "").strip() or None
+    if cleaned_sid is None and cleaned_pid is None:
+        return
+    scope = (cleaned_sid, cleaned_pid)
+    frame = _current_signal_frame(db)
+    if scope not in frame.blackboard_scopes:
+        frame.blackboard_scopes.append(scope)
+
+
+def clear_post_commit_signals(db: AsyncSession) -> None:
+    """显式清空当前会话上所有未提交或未刷出的后置信号。"""
+    db.info.pop("_post_commit_signal_frames", None)
 
 
 def pop_post_commit_signals(db: AsyncSession) -> PostCommitSignals:
-    """在退出事务前提取待推送的运行通知、按需 Worker 唤醒信号与实时取消信号。"""
+    """提取并清空当前会话已登记的后置信号（提交前回滚的事务帧已被钩子自动清除）。"""
+    frames: dict[int, _PendingSignalFrame] = db.info.pop("_post_commit_signal_frames", {})
+    if not frames:
+        return PostCommitSignals()
+    merged = _PendingSignalFrame()
+    for frame in frames.values():
+        merged.merge_from(frame)
     return PostCommitSignals(
-        notifications=dict(db.info.pop("_pending_run_notifications", {})),
-        wakeups=tuple(dict.fromkeys(item for item in db.info.pop("_pending_worker_wakeups", []) if item)),
-        cancels=tuple(dict.fromkeys(item for item in db.info.pop("_pending_run_cancels", []) if item)),
+        notifications=dict(merged.notifications),
+        wakeups=tuple(merged.wakeups),
+        cancels=tuple(merged.cancels),
+        blackboard_scopes=tuple(merged.blackboard_scopes),
     )
 
 
 async def _dispatch_control_signals(signals: PostCommitSignals, *, redis_enabled: bool = False) -> None:
+    for session_id, project_id in signals.blackboard_scopes:
+        await bump_blackboard_scopes(
+            session_id=session_id,
+            project_id=project_id,
+            redis_enabled=redis_enabled,
+        )
     for rid in signals.cancels:
         await notify_run_cancel(rid, redis_enabled=redis_enabled)
     for reason in signals.wakeups:
@@ -1342,7 +1462,7 @@ async def flush_post_commit_signals(
     *,
     redis_enabled: bool = False,
 ) -> None:
-    """在事务提交后推送运行通知、实时取消信号与按需 Worker 唤醒。"""
+    """在事务提交后推送运行通知、黑板修订号、实时取消信号与按需 Worker 唤醒。"""
     if not signals:
         return
     if signals.notifications:

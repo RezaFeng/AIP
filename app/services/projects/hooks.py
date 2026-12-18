@@ -54,8 +54,7 @@ from app.services.runs.hooks import (
     register_run_context_provider,
     register_run_execution_policy,
 )
-from app.services.runs.lifecycle import TERMINAL_STATES, list_child_runs
-from app.services.runs.streaming.sse import bump_blackboard_revision
+from app.services.runs.lifecycle import TERMINAL_STATES, list_child_runs, queue_blackboard_revision
 from app.services.tools.approval import register_approval_preview_provider
 from app.services.tools.authorization import DomainExecutionFact, register_run_execution_fact_provider
 from app.services.tools.registry import register_tool_source
@@ -316,7 +315,7 @@ async def _archive_runs_deliverables(
     if archived_filenames:
         project.last_activity_at = shanghai_now(naive=True)
         await db.flush()
-        await bump_blackboard_revision(project_id=project.id)
+        queue_blackboard_revision(db, project_id=project.id)
     return archived_filenames
 
 
@@ -408,7 +407,7 @@ async def _project_run_completion_hook(
                 topic_digest=topic_digest,
             )
             await db.flush()
-    await bump_blackboard_revision(session_id=run.session_id, project_id=run.project_id)
+    queue_blackboard_revision(db, session_id=run.session_id, project_id=run.project_id)
 
 
 async def _project_run_execution_fact_provider(db: AsyncSession, run: AgentRun) -> DomainExecutionFact | None:

@@ -47,6 +47,7 @@ from app.services.runs.lifecycle import (
     create_run,
     flush_post_commit_signals,
     pop_post_commit_signals,
+    queue_blackboard_revision,
     queue_run_notification,
     queue_worker_wakeup,
 )
@@ -199,7 +200,7 @@ async def enqueue_session_inbox_event(
         .execution_options(synchronize_session=False)
     )
     queue_worker_wakeup(db, SESSION_INBOX_WAKEUP_REASON)
-    await bump_blackboard_revision(session_id=cleaned_sid)
+    queue_blackboard_revision(db, session_id=cleaned_sid)
     return event
 
 
@@ -392,7 +393,7 @@ async def ack_running_inbox_events(db: AsyncSession, run: AgentRun, event_ids: S
             ).all()
         )
     if consumed_ids or expired_count > 0:
-        await bump_blackboard_revision(session_id=run.session_id, project_id=run.project_id)
+        queue_blackboard_revision(db, session_id=run.session_id, project_id=run.project_id)
     return len(consumed_ids)
 
 

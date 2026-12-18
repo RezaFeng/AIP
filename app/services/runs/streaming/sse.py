@@ -1,7 +1,8 @@
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 import json
 import time
+from typing import Any
 
 from ag_ui.encoder import EventEncoder
 from fastapi import Request
@@ -34,22 +35,22 @@ from app.services.runs.lifecycle import (
 )
 from app.services.runs.streaming.ag_ui import EVENT_ADAPTER
 from app.services.runs.streaming.bus import (
+    BlackboardRevisionBumper,
+    BlackboardRevisionGetter,
     LiveStreamSubscription,
     buffered_tail_seq,
-    bump_blackboard_revision as _bus_bump_blackboard_revision,
-    current_stream_tail,
-    get_blackboard_revision as _bus_get_blackboard_revision,
+    bump_blackboard_scopes,
+    get_blackboard_scopes_revision,
     read_buffered_frames_after,
+    register_blackboard_revision_hooks as _bus_register_blackboard_revision_hooks,
     run_stream_key,
+    unregister_blackboard_revision_hooks as _bus_unregister_blackboard_revision_hooks,
 )
 
 SSE_AUTH_RECHECK_SECONDS: float = 30.0
-
-BlackboardRevisionGetter = Callable[[str, str | None], Awaitable[int]]
-BlackboardRevisionBumper = Callable[[str, str | None], Awaitable[int]]
-
-_BLACKBOARD_REVISION_GETTER: BlackboardRevisionGetter | None = None
-_BLACKBOARD_REVISION_BUMPER: BlackboardRevisionBumper | None = None
+SSE_MAX_CATCHUP_BATCH: int = 200
+SSE_MAX_LIVE_BUFFER_FRAMES: int = 512
+SSE_PG_FALLBACK_POLL_SECONDS: float = 2.0
 
 
 def register_blackboard_revision_hooks(
@@ -57,26 +58,13 @@ def register_blackboard_revision_hooks(
     getter: BlackboardRevisionGetter,
     bumper: BlackboardRevisionBumper,
 ) -> None:
-    """注册外部黑板修订号覆写钩子（默认直连 bus.py Redis/本地跨进程总线，钩子供测试或自定义扩展覆盖）。"""
-    global _BLACKBOARD_REVISION_GETTER, _BLACKBOARD_REVISION_BUMPER
-    _BLACKBOARD_REVISION_GETTER = getter
-    _BLACKBOARD_REVISION_BUMPER = bumper
+    """注册外部黑板修订号覆写钩子（委派至 bus.py 单一真相源）。"""
+    _bus_register_blackboard_revision_hooks(getter=getter, bumper=bumper)
 
 
 def unregister_blackboard_revision_hooks() -> None:
     """注销外部黑板修订号覆写钩子，恢复默认 bus.py 跨进程总线实现。"""
-    global _BLACKBOARD_REVISION_GETTER, _BLACKBOARD_REVISION_BUMPER
-    _BLACKBOARD_REVISION_GETTER = None
-    _BLACKBOARD_REVISION_BUMPER = None
-
-
-def _blackboard_scope_keys(session_id: str | None, project_id: str | None) -> tuple[str, ...]:
-    keys: list[str] = []
-    if session_id:
-        keys.append(f"session:{session_id}")
-    if project_id:
-        keys.append(f"project:{project_id}")
-    return tuple(keys)
+    _bus_unregister_blackboard_revision_hooks()
 
 
 async def bump_blackboard_revision(
@@ -85,20 +73,12 @@ async def bump_blackboard_revision(
     project_id: str | None = None,
     redis_enabled: bool | None = None,
 ) -> int:
-    """递增会话与/或项目工作区黑板修订号（直连 bus.py Redis/本地跨进程总线，驱动 SSE 跳过空闲期查库）。"""
-    keys = _blackboard_scope_keys(session_id, project_id)
-    if not keys:
-        return 0
-    if _BLACKBOARD_REVISION_BUMPER is not None:
-        try:
-            return int(await _BLACKBOARD_REVISION_BUMPER(session_id or "", project_id))
-        except Exception:
-            pass
-    latest = 0
-    for key in keys:
-        nxt = await _bus_bump_blackboard_revision(key, redis_enabled=redis_enabled)
-        latest = max(latest, nxt)
-    return latest
+    """递增会话与/或项目工作区黑板修订号（委派至 bus.py 跨进程总线）。"""
+    return await bump_blackboard_scopes(
+        session_id=session_id,
+        project_id=project_id,
+        redis_enabled=redis_enabled,
+    )
 
 
 async def get_blackboard_revision(
@@ -107,21 +87,12 @@ async def get_blackboard_revision(
     project_id: str | None = None,
     redis_enabled: bool | None = None,
 ) -> int:
-    """读取会话与/或项目工作区黑板当前聚合修订号（直连 bus.py Redis/本地跨进程总线）。"""
-    keys = _blackboard_scope_keys(session_id, project_id)
-    if not keys:
-        return 0
-    if _BLACKBOARD_REVISION_GETTER is not None:
-        try:
-            remote = int(await _BLACKBOARD_REVISION_GETTER(session_id or "", project_id))
-            if remote >= 0:
-                return remote
-        except Exception:
-            pass
-    total = 0
-    for key in keys:
-        total += await _bus_get_blackboard_revision(key, redis_enabled=redis_enabled)
-    return total
+    """读取会话与/或项目工作区黑板当前聚合修订号（委派至 bus.py 跨进程总线）。"""
+    return await get_blackboard_scopes_revision(
+        session_id=session_id,
+        project_id=project_id,
+        redis_enabled=redis_enabled,
+    )
 
 
 async def can_read_run(db: AsyncSession, run: AgentRun, actor_id: int) -> bool:
@@ -190,11 +161,345 @@ class RunStreamTracker:
     last_blackboard_revision: int | None = None
     seen_resource_seq: int = 0
     terminal_drained: bool = False
+    has_more_catchup: bool = False
     execution_mode: str = RunExecutionMode.SYNC.value
+
+
+@dataclass(frozen=True, slots=True)
+class ReplaySourceCursor:
+    """单个运行来源（主运行或子运行）的独立不可变回放游标与终态去重状态。"""
+
+    run_id: str
+    cursor: int = 0
+    seen_resource_seq: int = 0
+    last_state_signature: tuple[Any, ...] | None = None
+    terminal_frame_emitted: bool = False
+    terminal_drained: bool = False
+    execution_mode: str = RunExecutionMode.SYNC.value
+
+
+@dataclass(frozen=True, slots=True)
+class ReplaySourceSnapshot:
+    """单个运行来源在本次纯状态转换中的已授权观测输入。"""
+
+    run_id: str
+    is_child: bool
+    state: str
+    execution_mode: str = RunExecutionMode.SYNC.value
+    state_event_payload: dict[str, Any] | None = None
+    state_signature: tuple[Any, ...] | None = None
+    live_frames: tuple[dict[str, Any], ...] = ()
+    catchup_frames: tuple[dict[str, Any], ...] = ()
+    published_artifact_ids: tuple[str, ...] = ()
+    seen_resource_seq: int = 0
+    latest_ag_ui_seq: int | None = None
+    latest_resource_seq: int | None = None
+    has_more_catchup: bool = False
+    catchup_performed: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ReplayState:
+    """SSE 回放状态机的不可变状态（父子游标完全隔离）。"""
+
+    parent: ReplaySourceCursor
+    children: dict[str, ReplaySourceCursor] = field(default_factory=dict)
+    completed_child_ids: frozenset[str] = frozenset()
+    last_blackboard_fingerprint: str | None = None
+    last_blackboard_revision: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ReplayTransitionInput:
+    """纯回放状态转换输入：已授权有序帧、当前状态、撤权子流与慢消费者上限。"""
+
+    parent: ReplaySourceSnapshot
+    children: tuple[ReplaySourceSnapshot, ...] = ()
+    revoked_child_ids: frozenset[str] = frozenset()
+    blackboard_snapshot: dict[str, Any] | None = None
+    blackboard_revision: int | None = None
+    stop_at_interrupt: bool = False
+    multiplex_children: bool = False
+    max_live_buffer: int = SSE_MAX_LIVE_BUFFER_FRAMES
+
+
+@dataclass(frozen=True, slots=True)
+class ReplayTransitionResult:
+    """纯回放状态转换输出：待发送帧、更新后状态、追赶需求、关闭决策与退订子流。"""
+
+    next_state: ReplayState
+    outgoing: tuple[tuple[str, dict[str, Any]], ...]
+    need_catchup: bool
+    had_activity: bool
+    should_close: bool
+    close_reason: str | None
+    retire_child_ids: tuple[str, ...]
 
 
 def _task_list_revision(run: AgentRun) -> int | None:
     return int(run.task_list.get("revision") or 0) if isinstance(run.task_list, dict) else None
+
+
+def _is_delegation_interrupt_finish(event: Mapping[str, Any]) -> bool:
+    if event.get("type") != "RUN_FINISHED":
+        return False
+    outcome = event.get("outcome")
+    if not isinstance(outcome, Mapping) or outcome.get("type") != "interrupt":
+        return False
+    interrupts = outcome.get("interrupts")
+    return (
+        isinstance(interrupts, list)
+        and bool(interrupts)
+        and all(isinstance(item, Mapping) and item.get("reason") == InterruptKind.DELEGATION for item in interrupts)
+    )
+
+
+def _is_final_terminal_frame(event: Mapping[str, Any]) -> bool:
+    """判断是否为不可恢复的最终终态帧（排除可恢复的 interrupt RUN_FINISHED）。"""
+    ev_type = event.get("type")
+    if ev_type == "RUN_ERROR":
+        return True
+    if ev_type != "RUN_FINISHED":
+        return False
+    outcome = event.get("outcome")
+    if isinstance(outcome, Mapping) and outcome.get("type") == "interrupt":
+        return False
+    return True
+
+
+def _merge_source_frames(
+    source_cursor: ReplaySourceCursor,
+    *,
+    catchup_frames: tuple[dict[str, Any], ...],
+    live_frames: tuple[dict[str, Any], ...],
+) -> tuple[list[dict[str, Any]], int, bool, bool]:
+    """合并同一来源的追赶帧与实时帧：按序号严格去重保序，禁止重复发射终态帧，检测断层触发追赶。"""
+    cursor = source_cursor.cursor
+    terminal_emitted = source_cursor.terminal_frame_emitted
+    emitted: list[dict[str, Any]] = []
+    need_catchup = False
+
+    def _accept(seq: int, ev: Mapping[str, Any]) -> None:
+        nonlocal cursor, terminal_emitted
+        if seq <= cursor:
+            return
+        is_final = _is_final_terminal_frame(ev)
+        if is_final and terminal_emitted:
+            cursor = seq
+            return
+        cursor = seq
+        if is_final:
+            terminal_emitted = True
+        emitted.append({"sequence": seq, "event": dict(ev)})
+
+    for item in catchup_frames:
+        ev = item.get("event")
+        if not isinstance(ev, Mapping):
+            continue
+        _accept(int(item.get("sequence", 0)), ev)
+
+    for item in live_frames:
+        ev = item.get("event")
+        if not isinstance(ev, Mapping):
+            continue
+        seq = int(item.get("sequence", 0))
+        prev_seq = int(item.get("prev_seq", 0))
+        if seq <= cursor:
+            continue
+        if prev_seq > cursor:
+            need_catchup = True
+            continue
+        _accept(seq, ev)
+
+    return emitted, cursor, terminal_emitted, need_catchup
+
+
+def advance_run_replay_state(
+    state: ReplayState,
+    inp: ReplayTransitionInput,
+) -> ReplayTransitionResult:
+    """纯函数 SSE 回放状态转换：消费已授权有序帧、独立推进父子游标并给出关闭与退订决策。"""
+    max_live = max(1, int(inp.max_live_buffer))
+    if len(inp.parent.live_frames) > max_live or any(len(c.live_frames) > max_live for c in inp.children):
+        return ReplayTransitionResult(
+            next_state=state,
+            outgoing=(),
+            need_catchup=False,
+            had_activity=False,
+            should_close=True,
+            close_reason="slow_consumer",
+            retire_child_ids=(),
+        )
+
+    outgoing: list[tuple[str, dict[str, Any]]] = []
+    need_catchup = False
+    had_activity = False
+    stop_triggered = False
+
+    p_snap = inp.parent
+    p_cur = state.parent
+    next_p_state_sig = p_cur.last_state_signature
+    if p_snap.state_event_payload is not None and p_snap.state_signature != p_cur.last_state_signature:
+        outgoing.append(("y-point.run-state", p_snap.state_event_payload))
+        next_p_state_sig = p_snap.state_signature
+        had_activity = True
+
+    p_emitted, next_p_cursor, next_p_terminal_emitted, p_gap = _merge_source_frames(
+        p_cur,
+        catchup_frames=p_snap.catchup_frames,
+        live_frames=p_snap.live_frames,
+    )
+    need_catchup = need_catchup or p_gap or p_snap.has_more_catchup
+    if p_emitted:
+        had_activity = True
+        for frame in p_emitted:
+            outgoing.append(("protocol", frame))
+            if inp.stop_at_interrupt and frame["event"].get("type") in ("RUN_FINISHED", "RUN_ERROR"):
+                if not (inp.multiplex_children and _is_delegation_interrupt_finish(frame["event"])):
+                    stop_triggered = True
+
+    if p_snap.published_artifact_ids:
+        had_activity = True
+        outgoing.extend(("y-point.resource", {"artifactId": aid}) for aid in p_snap.published_artifact_ids)
+
+    next_p_seen_res = max(p_cur.seen_resource_seq, p_snap.seen_resource_seq)
+    next_p_terminal_drained = p_cur.terminal_drained
+    if p_snap.state in TERMINAL_STATES and p_snap.catchup_performed and not p_snap.has_more_catchup:
+        ag_ui_caught_up = p_snap.latest_ag_ui_seq is None or next_p_cursor >= p_snap.latest_ag_ui_seq
+        res_caught_up = p_snap.latest_resource_seq is None or next_p_seen_res >= p_snap.latest_resource_seq
+        if ag_ui_caught_up and res_caught_up:
+            next_p_terminal_drained = True
+
+    next_parent = ReplaySourceCursor(
+        run_id=p_cur.run_id,
+        cursor=next_p_cursor,
+        seen_resource_seq=next_p_seen_res,
+        last_state_signature=next_p_state_sig,
+        terminal_frame_emitted=next_p_terminal_emitted,
+        terminal_drained=next_p_terminal_drained,
+        execution_mode=p_snap.execution_mode,
+    )
+
+    next_children = dict(state.children)
+    completed_children = set(state.completed_child_ids)
+    retire_child_ids: list[str] = []
+
+    for revoked_id in sorted(inp.revoked_child_ids):
+        next_children.pop(revoked_id, None)
+        completed_children.add(revoked_id)
+        retire_child_ids.append(revoked_id)
+
+    parent_terminal_drained = p_snap.state in TERMINAL_STATES and next_parent.terminal_drained
+
+    for c_snap in inp.children:
+        cid = c_snap.run_id
+        if cid in completed_children or cid in inp.revoked_child_ids:
+            continue
+        c_cur = next_children.get(
+            cid,
+            ReplaySourceCursor(run_id=cid, cursor=0, execution_mode=c_snap.execution_mode),
+        )
+        is_detached_bg = (
+            parent_terminal_drained
+            and c_snap.execution_mode == RunExecutionMode.BACKGROUND.value
+            and c_snap.state not in TERMINAL_STATES
+        )
+        next_c_state_sig = c_cur.last_state_signature
+        if c_snap.state_event_payload is not None and c_snap.state_signature != c_cur.last_state_signature:
+            outgoing.append(("y-point.subagent-state", c_snap.state_event_payload))
+            next_c_state_sig = c_snap.state_signature
+            had_activity = True
+
+        c_emitted, next_c_cursor, next_c_terminal_emitted, c_gap = _merge_source_frames(
+            c_cur,
+            catchup_frames=c_snap.catchup_frames,
+            live_frames=c_snap.live_frames,
+        )
+        need_catchup = need_catchup or c_gap or c_snap.has_more_catchup
+        if c_emitted:
+            had_activity = True
+            outgoing.extend(
+                (
+                    "y-point.subagent-frame",
+                    {"runId": cid, "sequence": frame["sequence"], "event": frame["event"]},
+                )
+                for frame in c_emitted
+            )
+
+        if c_snap.published_artifact_ids:
+            had_activity = True
+            outgoing.extend(
+                ("y-point.subagent-resource", {"runId": cid, "artifactId": aid})
+                for aid in c_snap.published_artifact_ids
+            )
+
+        next_c_seen_res = max(c_cur.seen_resource_seq, c_snap.seen_resource_seq)
+        next_c_terminal_drained = c_cur.terminal_drained
+        if c_snap.state in TERMINAL_STATES and c_snap.catchup_performed and not c_snap.has_more_catchup:
+            c_ag_ui_ok = c_snap.latest_ag_ui_seq is None or next_c_cursor >= c_snap.latest_ag_ui_seq
+            c_res_ok = c_snap.latest_resource_seq is None or next_c_seen_res >= c_snap.latest_resource_seq
+            if c_ag_ui_ok and c_res_ok:
+                next_c_terminal_drained = True
+
+        if (c_snap.state in TERMINAL_STATES and next_c_terminal_drained) or is_detached_bg:
+            next_children.pop(cid, None)
+            completed_children.add(cid)
+            retire_child_ids.append(cid)
+        else:
+            next_children[cid] = ReplaySourceCursor(
+                run_id=cid,
+                cursor=next_c_cursor,
+                seen_resource_seq=next_c_seen_res,
+                last_state_signature=next_c_state_sig,
+                terminal_frame_emitted=next_c_terminal_emitted,
+                terminal_drained=next_c_terminal_drained,
+                execution_mode=c_snap.execution_mode,
+            )
+
+    if parent_terminal_drained and next_children:
+        for cid, c_cur in list(next_children.items()):
+            if c_cur.execution_mode == RunExecutionMode.BACKGROUND.value:
+                next_children.pop(cid, None)
+                completed_children.add(cid)
+                retire_child_ids.append(cid)
+
+    next_bb_fp = state.last_blackboard_fingerprint
+    next_bb_rev = inp.blackboard_revision if inp.blackboard_revision is not None else state.last_blackboard_revision
+    if isinstance(inp.blackboard_snapshot, dict):
+        bb_fp = str(inp.blackboard_snapshot.get("fingerprint") or "")
+        if bb_fp != next_bb_fp:
+            outgoing.append(("y-point.blackboard", inp.blackboard_snapshot))
+            next_bb_fp = bb_fp
+            had_activity = True
+
+    should_close = False
+    close_reason: str | None = None
+    if stop_triggered:
+        should_close = True
+        close_reason = "stop_at_interrupt"
+    elif p_snap.state in TERMINAL_STATES:
+        if next_parent.terminal_drained and not next_children and not need_catchup:
+            should_close = True
+            close_reason = "terminal"
+        elif not next_parent.terminal_drained:
+            need_catchup = True
+
+    next_state = ReplayState(
+        parent=next_parent,
+        children=next_children,
+        completed_child_ids=frozenset(completed_children),
+        last_blackboard_fingerprint=next_bb_fp,
+        last_blackboard_revision=next_bb_rev,
+    )
+    return ReplayTransitionResult(
+        next_state=next_state,
+        outgoing=tuple(outgoing),
+        need_catchup=need_catchup,
+        had_activity=had_activity,
+        should_close=should_close,
+        close_reason=close_reason,
+        retire_child_ids=tuple(dict.fromkeys(retire_child_ids)),
+    )
 
 
 async def sync_tracker_events(
@@ -205,60 +510,61 @@ async def sync_tracker_events(
     latest_seq: int | None = None,
     latest_ag_ui_count: int | None = None,
     redis_enabled: bool = False,
+    max_frames: int = SSE_MAX_CATCHUP_BATCH,
 ) -> tuple[list[dict], list[str], bool]:
-    """优先从流缓冲消费连续 AG-UI 帧，缓冲缺失或过期时无损回退 PG 折叠展开回放，并同步已发布产物通知。"""
+    """有界消费流缓冲与 PG 折叠展开回放（单轮至多 max_frames 帧），并同步已发布产物通知。"""
+    budget = max(1, int(max_frames))
     frames: list[dict] = []
     published_artifact_ids: list[str] = []
     had_activity = False
+    tracker.has_more_catchup = False
 
-    while True:
+    if len(frames) < budget:
         buffered = await read_buffered_frames_after(
             tracker.run_id,
             tracker.cursor,
-            limit=200,
+            limit=budget - len(frames),
             redis_enabled=redis_enabled,
         )
-        if not buffered:
-            break
-        had_activity = True
-        for item in buffered:
-            tracker.cursor = int(item["sequence"])
-            frames.append({"sequence": tracker.cursor, "event": item["event"]})
-        if len(buffered) < 200:
-            break
+        if buffered:
+            had_activity = True
+            for item in buffered:
+                tracker.cursor = int(item["sequence"])
+                frames.append({"sequence": tracker.cursor, "event": item["event"]})
 
     resolved_ag_ui = latest_ag_ui_count if latest_ag_ui_count is not None else await max_ag_ui_seq(db, tracker.run_id)
     resolved_seq = latest_seq if latest_seq is not None else await get_event_seq(db, tracker.run_id)
     pg_replayed = False
-    if resolved_ag_ui > tracker.cursor:
-        while True:
-            pg_batch = await replay_ag_ui_frames(db, tracker.run_id, after=tracker.cursor, limit=200)
-            if not pg_batch:
-                break
+    if resolved_ag_ui > tracker.cursor and len(frames) < budget:
+        pg_batch = await replay_ag_ui_frames(
+            db,
+            tracker.run_id,
+            after=tracker.cursor,
+            limit=min(500, budget - len(frames)),
+        )
+        if pg_batch:
             had_activity = True
             pg_replayed = True
             for item in pg_batch:
                 tracker.cursor = int(item["sequence"])
                 frames.append(item)
-            if len(pg_batch) < 200:
-                break
 
-    if pg_replayed:
-        while True:
-            tail_buffered = await read_buffered_frames_after(
-                tracker.run_id,
-                tracker.cursor,
-                limit=200,
-                redis_enabled=redis_enabled,
-            )
-            if not tail_buffered:
-                break
+    if pg_replayed and len(frames) < budget:
+        tail_buffered = await read_buffered_frames_after(
+            tracker.run_id,
+            tracker.cursor,
+            limit=budget - len(frames),
+            redis_enabled=redis_enabled,
+        )
+        if tail_buffered:
             had_activity = True
             for item in tail_buffered:
                 tracker.cursor = int(item["sequence"])
                 frames.append({"sequence": tracker.cursor, "event": item["event"]})
-            if len(tail_buffered) < 200:
-                break
+
+    buf_tail = await buffered_tail_seq(tracker.run_id, redis_enabled=redis_enabled)
+    high_water = max(resolved_ag_ui, buf_tail)
+    tracker.has_more_catchup = high_water > tracker.cursor
 
     if resolved_seq > tracker.seen_resource_seq:
         art_rows = await replay_published_artifact_events(db, tracker.run_id, after=tracker.seen_resource_seq)
@@ -268,26 +574,15 @@ async def sync_tracker_events(
                 published_artifact_ids.append(art_row.artifact_id)
                 had_activity = True
         tracker.seen_resource_seq = max(tracker.seen_resource_seq, resolved_seq)
-    if run.state in TERMINAL_STATES:
+
+    if run.state in TERMINAL_STATES and not tracker.has_more_catchup:
         latest_ag_ui_after = await max_ag_ui_seq(db, tracker.run_id)
         latest_after = await get_event_seq(db, tracker.run_id)
-        if tracker.cursor >= latest_ag_ui_after and resolved_seq >= latest_after:
+        if tracker.cursor >= latest_ag_ui_after and tracker.seen_resource_seq >= latest_after:
             tracker.terminal_drained = True
+        elif latest_ag_ui_after > tracker.cursor or latest_after > tracker.seen_resource_seq:
+            tracker.has_more_catchup = True
     return frames, published_artifact_ids, had_activity
-
-
-def _is_delegation_interrupt_finish(event: dict) -> bool:
-    if event.get("type") != "RUN_FINISHED":
-        return False
-    outcome = event.get("outcome")
-    if not isinstance(outcome, dict) or outcome.get("type") != "interrupt":
-        return False
-    interrupts = outcome.get("interrupts")
-    return (
-        isinstance(interrupts, list)
-        and bool(interrupts)
-        and all(isinstance(item, dict) and item.get("reason") == InterruptKind.DELEGATION for item in interrupts)
-    )
 
 
 async def _pending_interrupt_meta(db: AsyncSession, run_ids: list[str]) -> dict[str, tuple[str, str]]:
@@ -307,21 +602,25 @@ async def _pending_interrupt_meta(db: AsyncSession, run_ids: list[str]) -> dict[
 
 
 def _drain_live_frames(tracker: RunStreamTracker, incoming: list[dict]) -> tuple[list[dict], bool]:
-    """按 (sequence, prev_seq) 连续性零重复消费 Redis Streams 实时 AG-UI 1.0 帧。"""
-    emitted: list[dict] = []
-    need_pg_sync = False
-    for item in incoming:
-        seq = int(item.get("sequence", 0))
-        prev_seq = int(item.get("prev_seq", 0))
-        ev = item.get("event")
-        if seq <= tracker.cursor or not isinstance(ev, dict):
-            continue
-        if prev_seq > tracker.cursor:
-            need_pg_sync = True
-            continue
-        tracker.cursor = seq
-        emitted.append({"sequence": seq, "event": ev})
+    """按 (sequence, prev_seq) 连续性零重复消费实时 AG-UI 1.0 帧（委派纯状态机去重逻辑）。"""
+    src = ReplaySourceCursor(run_id=tracker.run_id, cursor=tracker.cursor)
+    emitted, next_cursor, _term, need_pg_sync = _merge_source_frames(
+        src,
+        catchup_frames=(),
+        live_frames=tuple(incoming),
+    )
+    tracker.cursor = next_cursor
     return emitted, need_pg_sync
+
+
+def _state_signature(run: AgentRun, interrupt_kind: str | None) -> tuple[Any, ...]:
+    return (
+        run.state,
+        run.execution_phase,
+        run.active_interrupt_kind,
+        interrupt_kind,
+        _task_list_revision(run),
+    )
 
 
 async def build_run_stream(
@@ -335,6 +634,9 @@ async def build_run_stream(
     stop_at_interrupt: bool = False,
     include_children: bool = False,
     redis_enabled: bool = False,
+    max_catchup_batch: int = SSE_MAX_CATCHUP_BATCH,
+    max_live_buffer: int = SSE_MAX_LIVE_BUFFER_FRAMES,
+    pg_poll_interval_seconds: float = SSE_PG_FALLBACK_POLL_SECONDS,
 ) -> StreamingResponse:
     run = await get_authorized_run(db, run_id, actor.id)
     if last_event_id is not None:
@@ -350,7 +652,7 @@ async def build_run_stream(
         raise CustomException(status_code=400, custom_code=10006, detail="AG-UI 游标超过当前运行事件数")
     current_raw_seq = await get_event_seq(db, run_id)
 
-    tracker = RunStreamTracker(run_id=run_id, cursor=after, seen_resource_seq=0 if after == 0 else current_raw_seq)
+    initial_seen_resource_seq = 0 if after == 0 else current_raw_seq
     session_id = request.state.auth_session_id
     token_version = request.state.auth_token_version
     token_expires_at = request.state.auth_token_expires_at
@@ -359,6 +661,7 @@ async def build_run_stream(
         expected_tenant_id = run.tenant_id
     owner_id = actor.id
     multiplex_children = include_children and run.parent_run_id is None
+    poll_interval = max(0.05, float(pg_poll_interval_seconds))
 
     async def refresh_run() -> AgentRun | None:
         await db.rollback()
@@ -387,44 +690,33 @@ async def build_run_stream(
 
     async def event_stream():
         encoder = EventEncoder()
-        live_frames: list[dict] = []
-        child_trackers: dict[str, RunStreamTracker] = {}
-        child_live_frames: dict[str, list[dict]] = {}
-        completed_child_ids: set[str] = set()
+        replay_state = ReplayState(
+            parent=ReplaySourceCursor(
+                run_id=run_id,
+                cursor=after,
+                seen_resource_seq=initial_seen_resource_seq,
+                execution_mode=run.execution_mode,
+            )
+        )
+        live_frames: list[dict[str, Any]] = []
+        child_live_frames: dict[str, list[dict[str, Any]]] = {}
+        subscribed_children: set[str] = set()
         last_activity = last_heartbeat = last_pg_poll_at = time.monotonic()
         last_auth_at: float | None = None
         need_pg_sync = True
         current_run = run
         current_state = run.state
+        current_execution_mode = run.execution_mode
         main_key = run_stream_key(run_id)
-        main_tail = await current_stream_tail(main_key, redis_enabled=redis_enabled)
         try:
-            async with LiveStreamSubscription({main_key: main_tail}, redis_enabled=redis_enabled) as subscription:
+            # 先订阅总线并截取高水位尾游标，再执行首次追赶读取，确保交错写入零漏帧且由状态机去重
+            async with LiveStreamSubscription(
+                subscribe_keys=(main_key,),
+                redis_enabled=redis_enabled,
+            ) as subscription:
                 while not await request.is_disconnected():
                     if time.time() >= token_expires_at:
                         break
-                    outgoing: list[tuple[str, dict]] = []
-                    had_activity = False
-
-                    if live_frames:
-                        emitted, gap = _drain_live_frames(tracker, live_frames)
-                        live_frames.clear()
-                        if emitted:
-                            outgoing.extend(("protocol", frame) for frame in emitted)
-                            had_activity = True
-                        need_pg_sync = need_pg_sync or gap
-
-                    if child_live_frames:
-                        for cid in list(child_live_frames):
-                            ctracker = child_trackers.get(cid)
-                            batch = child_live_frames.pop(cid, [])
-                            if ctracker is None:
-                                continue
-                            emitted, gap = _drain_live_frames(ctracker, batch)
-                            if emitted:
-                                outgoing.extend(("y-point.subagent-frame", {"runId": cid, "sequence": f["sequence"], "event": f["event"]}) for f in emitted)
-                                had_activity = True
-                            need_pg_sync = need_pg_sync or gap
 
                     auth_due = last_auth_at is None or (time.monotonic() - last_auth_at) >= SSE_AUTH_RECHECK_SECONDS
                     if auth_due:
@@ -433,6 +725,7 @@ async def build_run_stream(
                             break
                         current_run = checked
                         current_state = checked.state
+                        current_execution_mode = checked.execution_mode
                         last_auth_at = time.monotonic()
                         if not need_pg_sync:
                             await db.rollback()
@@ -442,159 +735,177 @@ async def build_run_stream(
                             break
                         current_run = checked
                         current_state = checked.state
+                        current_execution_mode = checked.execution_mode
+
+                    parent_live_batch = tuple(live_frames)
+                    live_frames.clear()
+                    child_live_batches: dict[str, tuple[dict[str, Any], ...]] = {
+                        cid: tuple(batch) for cid, batch in child_live_frames.items()
+                    }
+                    child_live_frames.clear()
+
+                    revoked_children: set[str] = set()
+                    child_snapshots: list[ReplaySourceSnapshot] = []
+                    bb_snapshot: dict[str, Any] | None = None
+                    bb_revision: int | None = None
 
                     if need_pg_sync:
                         child_runs = await list_child_runs(db, run_id) if multiplex_children else []
-                        all_ids = [run_id, *(c.id for c in child_runs if c.id not in completed_child_ids)]
+                        active_child_runs = [c for c in child_runs if c.id not in replay_state.completed_child_ids]
+                        all_ids = [run_id, *(c.id for c in active_child_runs)]
                         seqs = await get_event_seqs(db, all_ids)
                         ag_ui_counts = await max_ag_ui_seqs_batch(db, all_ids)
                         interrupted_ids = [
                             *([] if current_run.state != RunState.INTERRUPTED else [run_id]),
-                            *(c.id for c in child_runs if c.state == RunState.INTERRUPTED and c.id not in completed_child_ids),
+                            *(c.id for c in active_child_runs if c.state == RunState.INTERRUPTED),
                         ]
                         interrupt_meta = await _pending_interrupt_meta(db, interrupted_ids)
 
                         main_iid, main_kind = interrupt_meta.get(run_id, (None, None))
-                        main_task_rev = _task_list_revision(current_run)
-                        if (
-                            tracker.last_state != current_run.state
-                            or tracker.last_execution_phase != current_run.execution_phase
-                            or tracker.last_active_interrupt_kind != current_run.active_interrupt_kind
-                            or tracker.last_interrupt_kind != main_kind
-                            or tracker.last_task_rev != main_task_rev
-                        ):
-                            outgoing.append(
-                                (
-                                    "y-point.run-state",
-                                    RunOut.from_run(
-                                        current_run,
-                                        seqs.get(run_id, 0),
-                                        interrupt_kind=main_kind,
-                                        pending_interrupt_id=main_iid,
-                                    ).model_dump(mode="json"),
-                                )
-                            )
-                            (
-                                tracker.last_state,
-                                tracker.last_execution_phase,
-                                tracker.last_active_interrupt_kind,
-                                tracker.last_interrupt_kind,
-                                tracker.last_task_rev,
-                            ) = (
-                                current_run.state,
-                                current_run.execution_phase,
-                                current_run.active_interrupt_kind,
-                                main_kind,
-                                main_task_rev,
-                            )
-                            had_activity = True
-
+                        main_sig = _state_signature(current_run, main_kind)
+                        main_state_payload = (
+                            RunOut.from_run(
+                                current_run,
+                                seqs.get(run_id, 0),
+                                interrupt_kind=main_kind,
+                                pending_interrupt_id=main_iid,
+                            ).model_dump(mode="json")
+                            if main_sig != replay_state.parent.last_state_signature
+                            else None
+                        )
+                        p_tracker = RunStreamTracker(
+                            run_id=run_id,
+                            cursor=replay_state.parent.cursor,
+                            seen_resource_seq=replay_state.parent.seen_resource_seq,
+                            terminal_drained=replay_state.parent.terminal_drained,
+                            execution_mode=current_run.execution_mode,
+                        )
                         pg_frames, pg_artifacts, pg_activity = await sync_tracker_events(
                             db,
-                            tracker,
+                            p_tracker,
                             current_run,
                             latest_seq=seqs.get(run_id, 0),
                             latest_ag_ui_count=ag_ui_counts.get(run_id, 0),
                             redis_enabled=redis_enabled,
+                            max_frames=max_catchup_batch,
                         )
-                        had_activity = had_activity or pg_activity
-                        outgoing.extend(("protocol", frame) for frame in pg_frames)
-                        outgoing.extend(("y-point.resource", {"artifactId": aid}) for aid in pg_artifacts)
+                        latest_p_ag_ui = (
+                            await max_ag_ui_seq(db, run_id)
+                            if current_run.state in TERMINAL_STATES and not p_tracker.has_more_catchup
+                            else ag_ui_counts.get(run_id, 0)
+                        )
+                        latest_p_res = (
+                            await get_event_seq(db, run_id)
+                            if current_run.state in TERMINAL_STATES and not p_tracker.has_more_catchup
+                            else seqs.get(run_id, 0)
+                        )
+                        parent_snapshot = ReplaySourceSnapshot(
+                            run_id=run_id,
+                            is_child=False,
+                            state=current_run.state,
+                            execution_mode=current_run.execution_mode,
+                            state_event_payload=main_state_payload,
+                            state_signature=main_sig,
+                            live_frames=parent_live_batch,
+                            catchup_frames=tuple(pg_frames),
+                            published_artifact_ids=tuple(pg_artifacts),
+                            seen_resource_seq=p_tracker.seen_resource_seq,
+                            latest_ag_ui_seq=latest_p_ag_ui,
+                            latest_resource_seq=latest_p_res,
+                            has_more_catchup=p_tracker.has_more_catchup,
+                            catchup_performed=True,
+                        )
 
                         space_read_cache: dict[str, bool | None] = {}
-                        for child in child_runs if multiplex_children else ():
+                        any_pg_activity = bool(pg_activity or main_state_payload is not None)
+                        parent_done_now = (
+                            current_run.parent_run_id is None
+                            and current_run.state in TERMINAL_STATES
+                            and p_tracker.terminal_drained
+                        )
+                        for child in active_child_runs if multiplex_children else ():
                             cid = child.id
-                            if cid in completed_child_ids:
-                                continue
                             if child.space_id is not None:
                                 if child.space_id not in space_read_cache:
                                     child_decision = await evaluate_run_access(db, child, owner_id)
-                                    space_read_cache[child.space_id] = child_decision.can_read if child_decision is not None else None
+                                    space_read_cache[child.space_id] = (
+                                        child_decision.can_read if child_decision is not None else None
+                                    )
                                 cached_read = space_read_cache[child.space_id]
                                 child_readable = cached_read if cached_read is not None else (child.owner_id == owner_id)
                             else:
                                 child_readable = await can_access_run_agent(db, child.agent_id, owner_id)
                             if not child_readable:
-                                child_trackers.pop(cid, None)
-                                child_live_frames.pop(cid, None)
-                                subscription.remove_stream(run_stream_key(cid))
-                                completed_child_ids.add(cid)
+                                revoked_children.add(cid)
                                 continue
-                            ctracker = child_trackers.get(cid)
-                            parent_terminal_drained = (
-                                current_run.parent_run_id is None
-                                and current_run.state in TERMINAL_STATES
-                                and tracker.terminal_drained
-                            )
+
                             is_detached_bg_child = (
-                                parent_terminal_drained
+                                parent_done_now
                                 and child.execution_mode == RunExecutionMode.BACKGROUND.value
                                 and child.state not in TERMINAL_STATES
                             )
-                            if ctracker is None:
-                                ctracker = RunStreamTracker(
-                                    run_id=cid,
-                                    cursor=0,
-                                    execution_mode=child.execution_mode,
-                                )
-                                child_trackers[cid] = ctracker
-                                if child.state not in TERMINAL_STATES and not is_detached_bg_child:
-                                    c_key = run_stream_key(cid)
-                                    c_tail = await current_stream_tail(c_key, redis_enabled=redis_enabled)
-                                    await subscription.add_stream(c_key, last_id=c_tail)
-                            else:
-                                ctracker.execution_mode = child.execution_mode
+                            if cid not in subscribed_children and child.state not in TERMINAL_STATES and not is_detached_bg_child:
+                                await subscription.add_stream(run_stream_key(cid), last_id=None)
+                                subscribed_children.add(cid)
+
+                            existing_c = replay_state.children.get(cid)
                             c_iid, c_kind = interrupt_meta.get(cid, (None, None))
-                            c_task_rev = _task_list_revision(child)
-                            if (
-                                ctracker.last_state != child.state
-                                or ctracker.last_execution_phase != child.execution_phase
-                                or ctracker.last_active_interrupt_kind != child.active_interrupt_kind
-                                or ctracker.last_interrupt_kind != c_kind
-                                or ctracker.last_task_rev != c_task_rev
-                            ):
-                                outgoing.append(
-                                    (
-                                        "y-point.subagent-state",
-                                        RunOut.from_run(
-                                            child,
-                                            seqs.get(cid, 0),
-                                            interrupt_kind=c_kind,
-                                            pending_interrupt_id=c_iid,
-                                        ).model_dump(mode="json"),
-                                    )
-                                )
-                                (
-                                    ctracker.last_state,
-                                    ctracker.last_execution_phase,
-                                    ctracker.last_active_interrupt_kind,
-                                    ctracker.last_interrupt_kind,
-                                    ctracker.last_task_rev,
-                                    had_activity,
-                                ) = (
-                                    child.state,
-                                    child.execution_phase,
-                                    child.active_interrupt_kind,
-                                    c_kind,
-                                    c_task_rev,
-                                    True,
-                                )
+                            c_sig = _state_signature(child, c_kind)
+                            c_state_payload = (
+                                RunOut.from_run(
+                                    child,
+                                    seqs.get(cid, 0),
+                                    interrupt_kind=c_kind,
+                                    pending_interrupt_id=c_iid,
+                                ).model_dump(mode="json")
+                                if existing_c is None or c_sig != existing_c.last_state_signature
+                                else None
+                            )
+                            c_tracker = RunStreamTracker(
+                                run_id=cid,
+                                cursor=existing_c.cursor if existing_c is not None else 0,
+                                seen_resource_seq=existing_c.seen_resource_seq if existing_c is not None else 0,
+                                terminal_drained=existing_c.terminal_drained if existing_c is not None else False,
+                                execution_mode=child.execution_mode,
+                            )
                             c_frames, c_artifacts, c_activity = await sync_tracker_events(
                                 db,
-                                ctracker,
+                                c_tracker,
                                 child,
                                 latest_seq=seqs.get(cid, 0),
                                 latest_ag_ui_count=ag_ui_counts.get(cid, 0),
                                 redis_enabled=redis_enabled,
+                                max_frames=max_catchup_batch,
                             )
-                            had_activity = had_activity or c_activity
-                            outgoing.extend(("y-point.subagent-frame", {"runId": cid, "sequence": f["sequence"], "event": f["event"]}) for f in c_frames)
-                            outgoing.extend(("y-point.subagent-resource", {"runId": cid, "artifactId": aid}) for aid in c_artifacts)
-                            if (child.state in TERMINAL_STATES and ctracker.terminal_drained) or is_detached_bg_child:
-                                child_trackers.pop(cid, None)
-                                child_live_frames.pop(cid, None)
-                                subscription.remove_stream(run_stream_key(cid))
-                                completed_child_ids.add(cid)
+                            any_pg_activity = any_pg_activity or c_activity or (c_state_payload is not None)
+                            latest_c_ag_ui = (
+                                await max_ag_ui_seq(db, cid)
+                                if child.state in TERMINAL_STATES and not c_tracker.has_more_catchup
+                                else ag_ui_counts.get(cid, 0)
+                            )
+                            latest_c_res = (
+                                await get_event_seq(db, cid)
+                                if child.state in TERMINAL_STATES and not c_tracker.has_more_catchup
+                                else seqs.get(cid, 0)
+                            )
+                            child_snapshots.append(
+                                ReplaySourceSnapshot(
+                                    run_id=cid,
+                                    is_child=True,
+                                    state=child.state,
+                                    execution_mode=child.execution_mode,
+                                    state_event_payload=c_state_payload,
+                                    state_signature=c_sig,
+                                    live_frames=child_live_batches.pop(cid, ()),
+                                    catchup_frames=tuple(c_frames),
+                                    published_artifact_ids=tuple(c_artifacts),
+                                    seen_resource_seq=c_tracker.seen_resource_seq,
+                                    latest_ag_ui_seq=latest_c_ag_ui,
+                                    latest_resource_seq=latest_c_res,
+                                    has_more_catchup=c_tracker.has_more_catchup,
+                                    catchup_performed=True,
+                                )
+                            )
 
                         if current_run.parent_run_id is None:
                             bb_providers = iter_run_blackboard_providers()
@@ -605,60 +916,91 @@ async def build_run_stream(
                                     redis_enabled=redis_enabled,
                                 )
                                 bb_due = (
-                                    tracker.last_blackboard_revision is None
-                                    or had_activity
-                                    or current_bb_rev != tracker.last_blackboard_revision
+                                    replay_state.last_blackboard_revision is None
+                                    or any_pg_activity
+                                    or bool(parent_live_batch)
+                                    or current_bb_rev != replay_state.last_blackboard_revision
                                 )
+                                bb_revision = current_bb_rev
                                 if bb_due:
-                                    tracker.last_blackboard_revision = current_bb_rev
                                     for bb_provider in bb_providers:
-                                        bb_snap = await bb_provider(db, current_run, owner_id)
-                                        if not isinstance(bb_snap, dict):
-                                            continue
-                                        bb_fp = str(bb_snap.get("fingerprint") or "")
-                                        if bb_fp != tracker.last_blackboard_fingerprint:
-                                            outgoing.append(("y-point.blackboard", bb_snap))
-                                            tracker.last_blackboard_fingerprint = bb_fp
-                                            had_activity = True
-                                        break
-
-                        need_pg_sync = False
+                                        snap = await bb_provider(db, current_run, owner_id)
+                                        if isinstance(snap, dict):
+                                            bb_snapshot = snap
+                                            break
                         last_pg_poll_at = time.monotonic()
+                    else:
+                        parent_snapshot = ReplaySourceSnapshot(
+                            run_id=run_id,
+                            is_child=False,
+                            state=current_state,
+                            execution_mode=current_execution_mode,
+                            live_frames=parent_live_batch,
+                            seen_resource_seq=replay_state.parent.seen_resource_seq,
+                            catchup_performed=False,
+                        )
+                        for cid, c_batch in child_live_batches.items():
+                            c_cur = replay_state.children.get(cid)
+                            if c_cur is None:
+                                continue
+                            child_snapshots.append(
+                                ReplaySourceSnapshot(
+                                    run_id=cid,
+                                    is_child=True,
+                                    state=str(c_cur.last_state_signature[0]) if c_cur.last_state_signature else RunState.RUNNING,
+                                    execution_mode=c_cur.execution_mode,
+                                    live_frames=c_batch,
+                                    seen_resource_seq=c_cur.seen_resource_seq,
+                                    catchup_performed=False,
+                                )
+                            )
 
-                    for name, data in outgoing:
+                    transition = advance_run_replay_state(
+                        replay_state,
+                        ReplayTransitionInput(
+                            parent=parent_snapshot,
+                            children=tuple(child_snapshots),
+                            revoked_child_ids=frozenset(revoked_children),
+                            blackboard_snapshot=bb_snapshot,
+                            blackboard_revision=bb_revision,
+                            stop_at_interrupt=stop_at_interrupt,
+                            multiplex_children=multiplex_children,
+                            max_live_buffer=max_live_buffer,
+                        ),
+                    )
+                    replay_state = transition.next_state
+                    need_pg_sync = transition.need_catchup
+                    for retired_cid in transition.retire_child_ids:
+                        subscribed_children.discard(retired_cid)
+                        child_live_frames.pop(retired_cid, None)
+                        subscription.remove_stream(run_stream_key(retired_cid))
+
+                    for name, data in transition.outgoing:
                         if await request.is_disconnected() or time.time() >= token_expires_at:
                             return
                         if last_auth_at is None or (time.monotonic() - last_auth_at) >= SSE_AUTH_RECHECK_SECONDS:
                             checked = await authorized_run()
                             if checked is None:
                                 return
-                            current_run, current_state, last_auth_at = checked, checked.state, time.monotonic()
+                            current_run = checked
+                            current_state = checked.state
+                            current_execution_mode = checked.execution_mode
+                            last_auth_at = time.monotonic()
                             await db.rollback()
                         if name == "protocol":
-                            yield f"id: {run_id}:{data['sequence']}\n" + encoder.encode(EVENT_ADAPTER.validate_python(data["event"]))
-                            if stop_at_interrupt and data["event"].get("type") in ("RUN_FINISHED", "RUN_ERROR"):
-                                if not (multiplex_children and _is_delegation_interrupt_finish(data["event"])):
-                                    return
+                            yield f"id: {run_id}:{data['sequence']}\n" + encoder.encode(
+                                EVENT_ADAPTER.validate_python(data["event"])
+                            )
                         else:
                             yield f"event: {name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
-                    if current_state in TERMINAL_STATES:
-                        if current_run.parent_run_id is None and tracker.terminal_drained and child_trackers:
-                            for cid, ctracker in list(child_trackers.items()):
-                                if ctracker.execution_mode == RunExecutionMode.BACKGROUND.value:
-                                    child_trackers.pop(cid, None)
-                                    child_live_frames.pop(cid, None)
-                                    subscription.remove_stream(run_stream_key(cid))
-                                    completed_child_ids.add(cid)
-                        if tracker.terminal_drained and not child_trackers:
-                            break
-                        if not tracker.terminal_drained:
-                            need_pg_sync = True
+                    if transition.should_close:
+                        break
 
                     if time.time() >= token_expires_at:
                         break
                     now = time.monotonic()
-                    if had_activity:
+                    if transition.had_activity:
                         last_activity = now
                     elif now - last_heartbeat >= 10:
                         last_heartbeat = now
@@ -673,6 +1015,7 @@ async def build_run_stream(
                         break
                     stream_items = await subscription.read(
                         timeout=min(
+                            poll_interval,
                             1.0,
                             max(0.05, 10.0 - (now - last_heartbeat)),
                             max(0.05, 60.0 - (now - last_activity)),
@@ -680,19 +1023,24 @@ async def build_run_stream(
                         )
                     )
                     if not stream_items:
-                        if time.monotonic() - last_pg_poll_at >= 2.0:
+                        if time.monotonic() - last_pg_poll_at >= poll_interval:
                             need_pg_sync = True
                         continue
                     for stream_key, payload in stream_items:
                         if stream_key == main_key:
                             if payload.get("kind") == "ag_ui":
                                 live_frames.append(payload)
+                                if len(live_frames) > max_live_buffer:
+                                    break
                             else:
                                 need_pg_sync = True
                         elif stream_key.startswith("ypoint:run_stream:"):
                             cid = stream_key.removeprefix("ypoint:run_stream:")
-                            if payload.get("kind") == "ag_ui" and cid in child_trackers:
-                                child_live_frames.setdefault(cid, []).append(payload)
+                            if payload.get("kind") == "ag_ui" and cid in replay_state.children:
+                                buf = child_live_frames.setdefault(cid, [])
+                                buf.append(payload)
+                                if len(buf) > max_live_buffer:
+                                    break
                             else:
                                 need_pg_sync = True
         finally:

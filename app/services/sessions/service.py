@@ -62,6 +62,7 @@ from app.services.runs.lifecycle import (
     RunConflictError,
     drain_run_notifications,
     list_child_runs,
+    queue_blackboard_revision,
     queue_run_cancel_signal,
     queue_run_notification,
     transition_run_state,
@@ -229,7 +230,7 @@ async def update_session_reply_digest(
                 .values(topic_digest_json=normalized_digest)
                 .execution_options(synchronize_session="fetch")
             )
-        await bump_blackboard_revision(session_id=cleaned_sid)
+        queue_blackboard_revision(db, session_id=cleaned_sid)
         return
 
     values: dict[str, Any] = {}
@@ -245,7 +246,7 @@ async def update_session_reply_digest(
         .values(**values)
         .execution_options(synchronize_session="fetch")
     )
-    await bump_blackboard_revision(session_id=cleaned_sid)
+    queue_blackboard_revision(db, session_id=cleaned_sid)
 
 
 async def list_space_topic_sessions(
@@ -1333,7 +1334,7 @@ async def cancel_session_supervision_tree_by_id(
         actor_id=actor_id,
         trigger_run_id=trigger_run_id,
     )
-    await bump_blackboard_revision(session_id=session.id, project_id=session.project_id)
+    queue_blackboard_revision(db, session_id=session.id, project_id=session.project_id)
 
 
 async def cancel_agent_session_runs(

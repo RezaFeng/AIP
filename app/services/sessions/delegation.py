@@ -85,6 +85,7 @@ from app.services.runs.lifecycle import (
     get_event_seq,
     list_child_runs,
     lookup_run_by_request_key,
+    queue_blackboard_revision,
     queue_run_notification,
     queue_worker_wakeup,
     request_cancel_by_system,
@@ -1780,7 +1781,7 @@ async def detach_delegation_for_new_main_run(db: AsyncSession, session: AgentSes
     intr.state, intr.resolved_at, intr.resolution = InterruptState.CANCELLED, now, {"decision": "detach", "reason": "user_continued_chat"}
     label = f"「{active[0].display_name or '子代理任务'}」" if len(active) == 1 else (f"{len(active)} 个子代理任务" if len(active) > 1 else "本轮子代理任务")
     detached = await detach_interrupted_run(db, waiting.id, final_text=f"已将{label}转为后台继续执行，继续处理你的新消息。", now=now)
-    await bump_blackboard_revision(session_id=session.id, project_id=session.project_id)
+    queue_blackboard_revision(db, session_id=session.id, project_id=session.project_id)
     return detached
 
 
@@ -1935,7 +1936,7 @@ async def on_delegation_run_state_changed(db: AsyncSession, run: AgentRun, state
                         )
                         .execution_options(synchronize_session=False)
                     )
-                await bump_blackboard_revision(session_id=run.session_id, project_id=run.project_id)
+                queue_blackboard_revision(db, session_id=run.session_id, project_id=run.project_id)
                 return
             for child in await list_child_runs(db, run.id):
                 if (
@@ -1954,15 +1955,15 @@ async def on_delegation_run_state_changed(db: AsyncSession, run: AgentRun, state
         await _link_subagent_deliverables_to_parent_task_list(db, run)
         await _notify_waiting_session_parents(db, run, now)
         await _enqueue_background_subagent_inbox(db, run, source_kind=INBOX_SOURCE_SUBAGENT_TERMINAL, now=now)
-        await bump_blackboard_revision(session_id=run.session_id, project_id=run.project_id)
+        queue_blackboard_revision(db, session_id=run.session_id, project_id=run.project_id)
         return
     if state == RunState.INTERRUPTED and run.parent_run_id is not None and run.active_interrupt_kind in _HUMAN_WAITING_INTERRUPT_KINDS:
         await _notify_waiting_session_parents(db, run, now)
         await _enqueue_background_subagent_inbox(db, run, source_kind=INBOX_SOURCE_SUBAGENT_BLOCKED, now=now)
-        await bump_blackboard_revision(session_id=run.session_id, project_id=run.project_id)
+        queue_blackboard_revision(db, session_id=run.session_id, project_id=run.project_id)
         return
     if run.parent_run_id is not None:
-        await bump_blackboard_revision(session_id=run.session_id, project_id=run.project_id)
+        queue_blackboard_revision(db, session_id=run.session_id, project_id=run.project_id)
 
 
 async def on_delegation_interrupt_persisted(db: AsyncSession, interrupt: RunInterrupt) -> None:
@@ -1981,7 +1982,7 @@ async def on_delegation_interrupt_persisted(db: AsyncSession, interrupt: RunInte
                 now=now,
                 interrupt=interrupt,
             )
-            await bump_blackboard_revision(session_id=child.session_id, project_id=child.project_id)
+            queue_blackboard_revision(db, session_id=child.session_id, project_id=child.project_id)
 
 
 async def guard_subagent_claim_slot(db: AsyncSession, run: AgentRun) -> None:

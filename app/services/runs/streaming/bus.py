@@ -1,6 +1,6 @@
 import asyncio
 from collections import OrderedDict
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 import inspect
@@ -40,6 +40,38 @@ _BLACKBOARD_REV_TTL_SECONDS = 3600
 _LOCAL_BLACKBOARD_MAX_ENTRIES = 4096
 _LOCAL_BLACKBOARD_REVISIONS: OrderedDict[str, tuple[int, float]] = OrderedDict()
 _TAIL_SCAN_COUNT = 8
+
+BlackboardRevisionGetter = Callable[[str, str | None], Awaitable[int]]
+BlackboardRevisionBumper = Callable[[str, str | None], Awaitable[int]]
+_BLACKBOARD_REVISION_GETTER: BlackboardRevisionGetter | None = None
+_BLACKBOARD_REVISION_BUMPER: BlackboardRevisionBumper | None = None
+
+
+def register_blackboard_revision_hooks(
+    *,
+    getter: BlackboardRevisionGetter,
+    bumper: BlackboardRevisionBumper,
+) -> None:
+    """注册外部黑板修订号覆写钩子（供测试或自定义扩展覆盖默认跨进程总线实现）。"""
+    global _BLACKBOARD_REVISION_GETTER, _BLACKBOARD_REVISION_BUMPER
+    _BLACKBOARD_REVISION_GETTER = getter
+    _BLACKBOARD_REVISION_BUMPER = bumper
+
+
+def unregister_blackboard_revision_hooks() -> None:
+    """注销外部黑板修订号覆写钩子，恢复默认跨进程总线实现。"""
+    global _BLACKBOARD_REVISION_GETTER, _BLACKBOARD_REVISION_BUMPER
+    _BLACKBOARD_REVISION_GETTER = None
+    _BLACKBOARD_REVISION_BUMPER = None
+
+
+def blackboard_scope_keys(session_id: str | None, project_id: str | None) -> tuple[str, ...]:
+    keys: list[str] = []
+    if session_id:
+        keys.append(f"session:{session_id}")
+    if project_id:
+        keys.append(f"project:{project_id}")
+    return tuple(keys)
 
 
 def _bump_local_wakeup(reason: str = "run_ready") -> None:
@@ -431,6 +463,51 @@ async def get_blackboard_revision(scope_key: str, *, redis_enabled: bool | None 
         return 0
     _LOCAL_BLACKBOARD_REVISIONS.move_to_end(cleaned)
     return rev
+
+
+async def bump_blackboard_scopes(
+    *,
+    session_id: str | None = None,
+    project_id: str | None = None,
+    redis_enabled: bool | None = None,
+) -> int:
+    """递增会话与/或项目工作区黑板修订号（统一由事务提交后或显式后置路径调用）。"""
+    keys = blackboard_scope_keys(session_id, project_id)
+    if not keys:
+        return 0
+    if _BLACKBOARD_REVISION_BUMPER is not None:
+        try:
+            return int(await _BLACKBOARD_REVISION_BUMPER(session_id or "", project_id))
+        except Exception:
+            pass
+    latest = 0
+    for key in keys:
+        nxt = await bump_blackboard_revision(key, redis_enabled=redis_enabled)
+        latest = max(latest, nxt)
+    return latest
+
+
+async def get_blackboard_scopes_revision(
+    *,
+    session_id: str | None = None,
+    project_id: str | None = None,
+    redis_enabled: bool | None = None,
+) -> int:
+    """读取会话与/或项目工作区黑板当前聚合修订号。"""
+    keys = blackboard_scope_keys(session_id, project_id)
+    if not keys:
+        return 0
+    if _BLACKBOARD_REVISION_GETTER is not None:
+        try:
+            remote = int(await _BLACKBOARD_REVISION_GETTER(session_id or "", project_id))
+            if remote >= 0:
+                return remote
+        except Exception:
+            pass
+    total = 0
+    for key in keys:
+        total += await get_blackboard_revision(key, redis_enabled=redis_enabled)
+    return total
 
 
 @dataclass(slots=True)
@@ -919,8 +996,15 @@ async def notify_run_event(
 
 
 class LiveStreamSubscription:
-    def __init__(self, streams: dict[str, str] | None = None, *, redis_enabled: bool = False) -> None:
+    def __init__(
+        self,
+        streams: dict[str, str] | None = None,
+        *,
+        subscribe_keys: Sequence[str] = (),
+        redis_enabled: bool = False,
+    ) -> None:
         self._streams: dict[str, str] = dict(streams or {})
+        self._initial_subscribe_keys: tuple[str, ...] = tuple(dict.fromkeys(subscribe_keys))
         self._redis_enabled = redis_enabled
         self._redis = None
         self._hub: _RedisStreamHub | None = None
@@ -939,15 +1023,16 @@ class LiveStreamSubscription:
         else:
             for key in self._streams:
                 self._attach_local_waiter(key)
+        for key in self._initial_subscribe_keys:
+            await self.add_stream(key, last_id=None)
         return self
 
     async def __aexit__(self, exc_type, exc, tb) -> None:
         for key in list(self._streams):
             if self._hub is not None:
                 self._hub.unregister(key, self._waiter)
-            bucket = _LOCAL_STREAMS.get(key)
-            if bucket is not None:
-                bucket.waiters.discard(self._waiter)
+            self._detach_local_waiter(key)
+        self._streams.clear()
         self._hub = None
 
     def _attach_local_waiter(self, key: str) -> None:
@@ -956,6 +1041,14 @@ class LiveStreamSubscription:
             bucket = _LocalStreamBucket()
             _LOCAL_STREAMS[key] = bucket
         bucket.waiters.add(self._waiter)
+
+    def _detach_local_waiter(self, key: str) -> None:
+        bucket = _LOCAL_STREAMS.get(key)
+        if bucket is None:
+            return
+        bucket.waiters.discard(self._waiter)
+        if not bucket.waiters and not bucket.entries:
+            _LOCAL_STREAMS.pop(key, None)
 
     def _fallback_to_local(self) -> None:
         if self._hub is not None:
@@ -966,22 +1059,26 @@ class LiveStreamSubscription:
         for key in self._streams:
             self._attach_local_waiter(key)
 
-    async def add_stream(self, stream_key: str, *, last_id: str = "0-0") -> None:
+    async def add_stream(self, stream_key: str, *, last_id: str | None = "0-0") -> None:
+        """注册流订阅；当 last_id is None 时先挂接唤醒器再截取当前流尾游标，确保先订阅后读高水位无窗口遗漏。"""
         if stream_key in self._streams:
             return
-        self._streams[stream_key] = last_id
         if self._hub is not None:
             self._hub.register(stream_key, self._waiter)
         elif self._redis is None:
             self._attach_local_waiter(stream_key)
+        resolved_last_id = (
+            await current_stream_tail(stream_key, redis_enabled=self._redis_enabled)
+            if last_id is None
+            else last_id
+        )
+        self._streams[stream_key] = resolved_last_id
 
     def remove_stream(self, stream_key: str) -> None:
         self._streams.pop(stream_key, None)
         if self._hub is not None:
             self._hub.unregister(stream_key, self._waiter)
-        bucket = _LOCAL_STREAMS.get(stream_key)
-        if bucket is not None:
-            bucket.waiters.discard(self._waiter)
+        self._detach_local_waiter(stream_key)
 
     def _drain_local(self) -> list[tuple[str, dict]]:
         results: list[tuple[str, dict]] = []
