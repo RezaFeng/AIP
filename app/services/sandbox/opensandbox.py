@@ -1122,6 +1122,7 @@ class OpenSandboxBackend:
             return report
 
         target_lease = str(identity.lease_id)
+        target_tenant = str(int(identity.tenant_id))
         target_gen = str(identity.generation)
         target_marker = identity.creation_marker
         target_deployment = identity.deployment_id
@@ -1144,6 +1145,7 @@ class OpenSandboxBackend:
                 report["skipped_active"] += 1
                 continue
             dep_tag = str(meta.get("y_point_deployment") or "").strip()
+            tenant_tag = str(meta.get("y_point_tenant") or "").strip()
             lease_tag = str(meta.get("y_point_lease_id") or "").strip()
             gen_tag = str(meta.get("y_point_generation") or "").strip()
             marker_tag = str(meta.get("y_point_marker") or "").strip()
@@ -1164,6 +1166,16 @@ class OpenSandboxBackend:
                     report["skipped_unproven"] += 1
                 continue
             if lease_tag != target_lease:
+                continue
+            if tenant_tag and tenant_tag != target_tenant:
+                report["skipped_unproven"] += 1
+                logger.warning(
+                    "失败清理跳过租户归属失配的远端沙箱 sid={} lease_id={} expected_tenant={} actual_tenant={}",
+                    sid,
+                    target_lease,
+                    target_tenant,
+                    tenant_tag,
+                )
                 continue
             if gen_tag != target_gen or marker_tag != target_marker:
                 report["skipped_generation_mismatch"] += 1

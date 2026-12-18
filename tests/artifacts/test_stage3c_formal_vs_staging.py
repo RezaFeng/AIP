@@ -432,3 +432,88 @@ async def test_explicit_and_auto_publish_idempotency_intentional_republish_and_c
         assert by_id[exp2.id].state == ArtifactState.READY
         assert by_id[extra_id].state == ArtifactState.PENDING
     await engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_post_commit_error_never_deletes_committed_ready_formal_blob(
+    tmp_path: Path,
+    fake_s3: InMemoryS3Client,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """上传 complete 与产物发布在 DB 事务提交成功后，若后续读取或事件通知抛错，绝不得误删已提交的 READY 正式对象。"""
+    engine, sessions = await _setup_db(tmp_path, "post-commit-safe.db")
+    settings = ArtifactStorageSettings(s3_bucket="test-3c-post", s3_prefix="y-point/artifacts/")
+    fake_s3.create_bucket(Bucket=settings.s3_bucket)
+
+    # 1. _complete_artifact_upload_core 提交后 scalar 重载抛错 -> 已提交 formal 对象必须完好保留
+    payload = b"committed upload payload"
+    async with sessions() as db:
+        init = await _init_artifact_upload_core(db, 1, filename="safe.txt", byte_size=len(payload), settings=settings)
+    artifact_id = init["artifact_id"]
+    put_presigned_upload(init["upload_url"], payload, s3_client=fake_s3, content_type="text/plain")
+
+    async with sessions() as db:
+        orig_scalar = db.scalar
+        commit_done = {"flag": False}
+        orig_commit = db.commit
+
+        async def _commit_wrapper() -> None:
+            await orig_commit()
+            commit_done["flag"] = True
+
+        async def _failing_post_commit_scalar(*args: Any, **kwargs: Any) -> Any:
+            if commit_done["flag"]:
+                raise RuntimeError("simulated post-commit reload failure")
+            return await orig_scalar(*args, **kwargs)
+
+        monkeypatch.setattr(db, "commit", _commit_wrapper)
+        monkeypatch.setattr(db, "scalar", _failing_post_commit_scalar)
+        with pytest.raises(RuntimeError, match="simulated post-commit reload failure"):
+            await _complete_artifact_upload_core(db, artifact_id, 1, settings=settings)
+
+    async with sessions() as db:
+        row = await db.get(Artifact, artifact_id)
+        assert row is not None and row.state == ArtifactState.READY
+        formal_obj_key = f"{settings.s3_prefix}{row.storage_key}"
+    assert fake_s3.exists(settings.s3_bucket, formal_obj_key)
+
+    # 2. stage_generated_artifact 提交后 notify_run_event 抛错 -> 已提交 formal 对象必须完好保留
+    run = AgentRun(
+        id="run-post-commit",
+        owner_id=1,
+        thread_id="t-post",
+        state=RunState.RUNNING,
+        lease_token="1:tok-post",
+        lease_epoch=1,
+        version=1,
+        status=1,
+        is_deleted=0,
+    )
+    async with sessions.begin() as db:
+        db.add(run)
+        db.add(AgentRunEventSequence(run_id=run.id))
+
+    async def _boom_notify(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("simulated redis notify failure")
+
+    monkeypatch.setattr("app.services.artifacts.store.notify_run_event", _boom_notify)
+    with pytest.raises(RuntimeError, match="simulated redis notify failure"):
+        await stage_generated_artifact(
+            sessions,
+            run.id,
+            1,
+            "1:tok-post",
+            "deliverable.md",
+            b"# committed deliverable",
+            publish_ready=True,
+            action_id="act-post-1",
+            expected_lease_epoch=1,
+            settings=settings,
+        )
+
+    async with sessions() as db:
+        gen_row = await db.scalar(select(Artifact).where(Artifact.run_id == run.id))
+        assert gen_row is not None and gen_row.state == ArtifactState.READY
+        gen_obj_key = f"{settings.s3_prefix}{gen_row.storage_key}"
+    assert fake_s3.exists(settings.s3_bucket, gen_obj_key)
+    await engine.dispose()

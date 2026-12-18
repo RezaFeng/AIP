@@ -596,7 +596,10 @@ async def test_tenant_switch_rejected_hibernate_verifies_digest_and_restore_fail
     engine, sessions = await _setup_env(tmp_path)
     settings = AppSettings(
         artifact=ArtifactStorageSettings(),
-        code_sandbox=CodeSandboxSettings(provisioning_stale_seconds=60),
+        code_sandbox=CodeSandboxSettings(
+            service_url="http://127.0.0.1:8080",
+            provisioning_stale_seconds=60,
+        ),
     )
     backend = _ControlledRemoteBackend(deployment_id="dep-tenant")
     mgr = SandboxSessionManager(backend=backend, settings=settings, owns_backend=False)
@@ -678,4 +681,134 @@ async def test_tenant_switch_rejected_hibernate_verifies_digest_and_restore_fail
         assert lease.state == SandboxLeaseState.HIBERNATED
         assert lease.snapshot_storage_key == good_snap_key
         assert lease.snapshot_sha256 == "f" * 64
+    await engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_gc_and_cleanup_preserve_active_owner_metadata_mismatch_and_tenant_mismatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """对账 GC 发现 ACTIVE/HIBERNATING 活跃租约的远端标签失配或租户失配时一律保留为 skipped_unproven；失败清理同样拦截跨租户失配。"""
+    engine, sessions = await _setup_env(tmp_path)
+    settings = AppSettings(
+        artifact=ArtifactStorageSettings(),
+        code_sandbox=CodeSandboxSettings(
+            service_url="http://127.0.0.1:8080",
+            provisioning_stale_seconds=60,
+        ),
+    )
+    dep_id = "dep-gc-guard"
+
+    now = shanghai_now(naive=True)
+    async with sessions.begin() as db:
+        active_lease = SandboxLease(
+            tenant_id=1,
+            scope_key="t1:u1:session:active-guard",
+            owner_id=1,
+            session_id="active-guard",
+            provider="opensandbox",
+            sandbox_id="sbx-active-mismatch",
+            state=SandboxLeaseState.ACTIVE,
+            provisioning_generation=2,
+            resource_marker="a" * 32,
+            last_active_at=now,
+        )
+        hib_lease = SandboxLease(
+            tenant_id=1,
+            scope_key="t1:u1:session:hib-tenant-guard",
+            owner_id=1,
+            session_id="hib-tenant-guard",
+            provider="opensandbox",
+            sandbox_id=None,
+            state=SandboxLeaseState.HIBERNATED,
+            provisioning_generation=3,
+            resource_marker="b" * 32,
+            last_active_at=now,
+        )
+        db.add_all([active_lease, hib_lease])
+        await db.flush()
+        active_id = int(active_lease.id)
+        hib_id = int(hib_lease.id)
+
+    killed_ids: list[str] = []
+
+    class _FakeGcBackend:
+        deployment_id = dep_id
+
+        async def list_managed_sandboxes(self) -> list[dict[str, Any]]:
+            return [
+                # 1) 活跃租约指向 sbx-active-mismatch，但远端标签指向了不存在的 lease 或错误 generation -> 绝不能误杀，必须记 skipped_unproven
+                {
+                    "id": "sbx-active-mismatch",
+                    "state": "RUNNING",
+                    "metadata": {
+                        "y_point_deployment": dep_id,
+                        "y_point_tenant": "1",
+                        "y_point_lease_id": str(active_id),
+                        "y_point_generation": "999",
+                        "y_point_marker": "x" * 32,
+                    },
+                    "created_at": now - timedelta(hours=2),
+                },
+                # 2) 非活跃租约 hib_lease，但远端 y_point_tenant=2 与账本 tenant_id=1 不一致 -> 必须记 skipped_unproven 不查杀
+                {
+                    "id": "sbx-tenant-mismatch",
+                    "state": "RUNNING",
+                    "metadata": {
+                        "y_point_deployment": dep_id,
+                        "y_point_tenant": "2",
+                        "y_point_lease_id": str(hib_id),
+                        "y_point_generation": "1",
+                        "y_point_marker": "z" * 32,
+                    },
+                    "created_at": now - timedelta(hours=2),
+                },
+            ]
+
+        async def kill_remote_sandbox(self, sandbox_id: str) -> None:
+            killed_ids.append(sandbox_id)
+
+    report = await reconcile_orphan_sandboxes(sessions, backend=_FakeGcBackend(), settings=settings)
+    assert report["orphans_killed"] == 0
+    assert report["skipped_unproven"] == 2
+    assert killed_ids == []
+
+    # 3) cleanup_provisioning_leak 遇到 y_point_tenant 失配时必须保留并报告 skipped_unproven
+    os_backend = OpenSandboxBackend(settings.code_sandbox)
+    cleanup_killed: list[str] = []
+
+    async def _fake_list() -> list[dict[str, Any]]:
+        return [
+            {
+                "id": "sbx-wrong-tenant",
+                "state": "RUNNING",
+                "metadata": {
+                    "y_point_deployment": dep_id,
+                    "y_point_tenant": "99",
+                    "y_point_lease_id": str(active_id),
+                    "y_point_generation": "2",
+                    "y_point_marker": "a" * 32,
+                },
+            }
+        ]
+
+    async def _fake_kill(sid: str) -> None:
+        cleanup_killed.append(sid)
+
+    monkeypatch.setattr(os_backend, "list_managed_sandboxes", _fake_list)
+    monkeypatch.setattr(os_backend, "kill_remote_sandbox", _fake_kill)
+    cleanup_report = await os_backend.cleanup_provisioning_leak(
+        identity=ProvisioningIdentity(
+            deployment_id=dep_id,
+            tenant_id=1,
+            lease_id=active_id,
+            generation=2,
+            creation_marker="a" * 32,
+            scope_key="t1:u1:session:active-guard",
+        )
+    )
+    assert cleanup_report["killed"] == 0
+    assert cleanup_report["skipped_unproven"] == 1
+    assert cleanup_killed == []
     await engine.dispose()

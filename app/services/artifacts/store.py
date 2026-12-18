@@ -415,6 +415,7 @@ async def _complete_artifact_upload_core(
 
     # 短事务内按统一锁顺序（配额咨询锁 -> Artifact 行锁）复核状态、有效期、归属与配额差额
     winner_payload: dict[str, Any] | None = None
+    committed = False
     try:
         await _lock_owner_quota(db, owner_id)
         locked_item = await db.scalar(
@@ -512,19 +513,21 @@ async def _complete_artifact_upload_core(
             raise ArtifactValidationError("上传会话已过期，请重新发起上传")
 
         await db.commit()
-        committed_item = await db.scalar(
-            select(Artifact)
-            .where(Artifact.id == artifact_id)
-            .execution_options(populate_existing=True)
-        )
-        assert committed_item is not None
-        winner_payload = ArtifactOut.model_validate(committed_item).model_dump(mode="json")
+        committed = True
     except BaseException:
-        if winner_payload is None:
+        if not committed and winner_payload is None:
             await db.rollback()
             if formal_uploaded:
                 await _cleanup_uncommitted_blob(formal_key, namespace=DEFAULT_BLOB_NAMESPACE, settings=active)
         raise
+
+    committed_item = await db.scalar(
+        select(Artifact)
+        .where(Artifact.id == artifact_id)
+        .execution_options(populate_existing=True)
+    )
+    assert committed_item is not None
+    winner_payload = ArtifactOut.model_validate(committed_item).model_dump(mode="json")
 
     # 提交后尽力清理暂存对象（若此时崩溃或失败，可重入 GC 将回收未被引用的 staging 对象）
     await _cleanup_uncommitted_blob(staging_key, namespace=STAGING_BLOB_NAMESPACE, settings=active)
@@ -1297,6 +1300,7 @@ async def _stage_generated_artifact_core(
 
     key = uuid4().hex
     remote_attempted = False
+    committed = False
     try:
         try:
             media_type = await asyncio.to_thread(validate_file, source_file_path, filename, generated=True)
@@ -1418,22 +1422,24 @@ async def _stage_generated_artifact_core(
                             artifact_id=artifact.id,
                         )
                     )
-        if replaced_storage_key is not None and replaced_storage_key != artifact.storage_key:
-            await _cleanup_uncommitted_blob(replaced_storage_key, settings=active)
-        if published_sequence is not None:
-            await notify_run_event(run_id, published_sequence, redis_enabled=redis_enabled)
-        return artifact
+        committed = True
     except IntegrityError:
-        if remote_attempted:
+        if remote_attempted and not committed:
             await _cleanup_uncommitted_blob(key, settings=active)
         existing = await existing_artifact()
         if existing is not None and existing.sha256 == digest and existing.filename == filename and existing.state == target_state:
             return existing
         raise ArtifactValidationError("同名生成文件内容冲突") from None
     except BaseException:
-        if remote_attempted:
+        if remote_attempted and not committed:
             await _cleanup_uncommitted_blob(key, settings=active)
         raise
+
+    if replaced_storage_key is not None and replaced_storage_key != artifact.storage_key:
+        await _cleanup_uncommitted_blob(replaced_storage_key, settings=active)
+    if published_sequence is not None:
+        await notify_run_event(run_id, published_sequence, redis_enabled=redis_enabled)
+    return artifact
 
 
 async def stage_generated_artifact(

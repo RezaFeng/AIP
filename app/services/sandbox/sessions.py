@@ -2109,6 +2109,7 @@ async def _hibernate_single_lease(
         return "export_failed"
 
     target_state = SandboxLeaseState.HIBERNATED if claimed_persistent else SandboxLeaseState.DESTROYED
+    cas_lost = False
     async with sessions.begin() as db:
         row = await db.scalar(select(SandboxLease).where(SandboxLease.id == lease_id).with_for_update())
         if (
@@ -2117,29 +2118,32 @@ async def _hibernate_single_lease(
             or row.reclaim_token != reclaim_tok
             or int(row.provisioning_generation or 0) != claimed_generation
         ):
+            cas_lost = True
+        else:
+            row.state = target_state
+            row.sandbox_id = None
+            row.synced_inputs = None
+            row.idle_expires_at = None
+            row.resource_marker = None
+            row.reclaim_token = None
+            row.reclaim_started_at = None
             if new_snapshot_key:
-                with suppress(Exception):
-                    await delete_blob(
-                        new_snapshot_key,
-                        namespace=SANDBOX_BLOB_NAMESPACE,
-                        settings=settings.artifact,
-                    )
-            return "skipped"
-        row.state = target_state
-        row.sandbox_id = None
-        row.synced_inputs = None
-        row.idle_expires_at = None
-        row.resource_marker = None
-        row.reclaim_token = None
-        row.reclaim_started_at = None
+                row.snapshot_storage_key = new_snapshot_key
+                row.snapshot_sha256 = new_snapshot_sha
+                row.snapshot_bytes = new_snapshot_bytes
+            if verified_version is not None:
+                row.workspace_version = max(int(row.workspace_version or 0), verified_version)
+            if verified_manifest_sha:
+                row.workspace_manifest_sha256 = verified_manifest_sha
+    if cas_lost:
         if new_snapshot_key:
-            row.snapshot_storage_key = new_snapshot_key
-            row.snapshot_sha256 = new_snapshot_sha
-            row.snapshot_bytes = new_snapshot_bytes
-        if verified_version is not None:
-            row.workspace_version = max(int(row.workspace_version or 0), verified_version)
-        if verified_manifest_sha:
-            row.workspace_manifest_sha256 = verified_manifest_sha
+            with suppress(Exception):
+                await delete_blob(
+                    new_snapshot_key,
+                    namespace=SANDBOX_BLOB_NAMESPACE,
+                    settings=settings.artifact,
+                )
+        return "skipped"
     if new_snapshot_key and old_snapshot_key and old_snapshot_key != new_snapshot_key:
         with suppress(Exception):
             await delete_blob(
@@ -2359,6 +2363,7 @@ async def reconcile_orphan_sandboxes(
                 continue
             pool_tag = str(meta.get("y_point_pool") or "").strip()
             dep_tag = str(meta.get("y_point_deployment") or "").strip()
+            tenant_tag = str(meta.get("y_point_tenant") or "").strip()
             lease_id_tag = str(meta.get("y_point_lease_id") or "").strip()
             gen_tag = str(meta.get("y_point_generation") or "").strip()
             marker_tag = str(meta.get("y_point_marker") or "").strip()
@@ -2412,22 +2417,48 @@ async def reconcile_orphan_sandboxes(
                     else None
                 )
                 if owner_by_sid is not None:
-                    # 若账本当前活跃记录就是该 sid：仅当标签明确指向其他租约或旧代次失配时才拒绝保留
-                    if (
+                    # 账本当前仍有 ACTIVE/HIBERNATING 租约指向该 sid：一律保留，不得误杀活跃实例；
+                    # 若远端标签与账本活跃记录不一致则记为 skipped_unproven 并告警报告
+                    owner_matches = (
                         row is not None
                         and row.id == owner_by_sid.id
-                        and (not is_new_tagged or (str(int(row.provisioning_generation or 0)) == gen_tag and row.resource_marker == marker_tag))
-                    ):
-                        continue
-                    if not is_new_tagged:
-                        # 旧标记绝不能误杀任何当前仍在账本 ACTIVE/HIBERNATING 的新代次资源
-                        if int(owner_by_sid.provisioning_generation or 0) > 0:
-                            counts["skipped_unproven"] += 1
-                            continue
-                        if row is None or row.id == owner_by_sid.id:
-                            continue
+                        and (not tenant_tag or tenant_tag == str(int(owner_by_sid.tenant_id)))
+                        and (
+                            (not is_new_tagged and int(owner_by_sid.provisioning_generation or 0) == 0)
+                            or (
+                                is_new_tagged
+                                and str(int(owner_by_sid.provisioning_generation or 0)) == gen_tag
+                                and owner_by_sid.resource_marker == marker_tag
+                            )
+                        )
+                    )
+                    if not owner_matches:
+                        counts["skipped_unproven"] += 1
+                        logger.warning(
+                            "控制面对账 GC 发现活跃沙箱标签与账本不一致，保留不查杀 "
+                            "sid={} owner_lease={} tag_lease={} tag_tenant={} owner_tenant={} tag_gen={} owner_gen={}",
+                            sid,
+                            owner_by_sid.id,
+                            lease_id_tag,
+                            tenant_tag,
+                            owner_by_sid.tenant_id,
+                            gen_tag,
+                            owner_by_sid.provisioning_generation,
+                        )
+                    continue
 
                 if row is not None:
+                    # 租户归属核验：远端 y_point_tenant 与账本租户不一致时一律保留并报告
+                    if tenant_tag and tenant_tag != str(int(row.tenant_id)):
+                        counts["skipped_unproven"] += 1
+                        logger.warning(
+                            "控制面对账 GC 跳过租户标记失配沙箱 sid={} lease_id={} tag_tenant={} row_tenant={}",
+                            sid,
+                            row.id,
+                            tenant_tag,
+                            row.tenant_id,
+                        )
+                        continue
                     # 旧标记绝不能误杀新代次租约资源
                     if not is_new_tagged and int(row.provisioning_generation or 0) > 0:
                         counts["skipped_unproven"] += 1
