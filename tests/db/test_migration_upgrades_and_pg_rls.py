@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""阶段 0C：双租户历史迁移（空库/007/008/010/012/013 → head 与独立事务分段升级）及 PostgreSQL 三角色（管理员/非超管迁移表主/最小权限运行角色）RLS 验证。"""
+"""阶段 0C：双租户历史迁移（空库/007/008/010/012/013 → head、分段升级、备份恢复）及 PG 三角色 RLS 与索引目录验证。"""
 
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ from app.models.base import shanghai_now
 from app.models.run import AgentRun
 from app.models.skill import Skill
 from app.models.space import CollabSpace
+from migrations.helpers import verified_pg_extension_indexes
 from tests.support.migrations import (
     SUPPORTED_START_REVISIONS,
     assert_backfill_for_seed,
@@ -31,7 +32,9 @@ from tests.support.migrations import (
     run_alembic_cmd,
     run_alembic_raw,
     seed_multitenant_at_revision,
+    snapshot_013_business_state,
     sqlite_alembic_env,
+    sqlite_backup_file,
 )
 
 pytestmark = pytest.mark.slow
@@ -139,7 +142,7 @@ async def _run_step_by_step_transactions(
 
 @pytest.mark.anyio
 async def test_sqlite_multitenant_upgrades_from_each_start_revision(tmp_path: Path) -> None:
-    """隔离 SQLite：分别演练空库/007/008/010/012/013 直达 head 及独立事务分段升级与降级往返。"""
+    """隔离 SQLite：演练空库/007/008/010/012/013 直达 head、独立事务分段升级与 013→014 隔离库备份恢复演练。"""
     for start_rev in SUPPORTED_START_REVISIONS:
         db_path = tmp_path / f"stage0c-from-{start_rev}.db"
         env = sqlite_alembic_env(db_path)
@@ -153,6 +156,51 @@ async def test_sqlite_multitenant_upgrades_from_each_start_revision(tmp_path: Pa
             await exercise_direct_upgrade_to_head(env, _run_tx, start_revision=start_rev, is_pg=False)
         finally:
             await engine.dispose()
+
+    # 独立演练 013 升级前备份 -> 升至 014 校验向量补齐与配置保留 -> 从备份恢复至新隔离库比对原始业务状态
+    drill_primary = tmp_path / "stage0c-013-primary.db"
+    drill_backup = tmp_path / "stage0c-013-backup.db"
+    drill_restored = tmp_path / "stage0c-013-restored.db"
+    drill_env = sqlite_alembic_env(drill_primary)
+    await asyncio.to_thread(run_alembic_cmd, drill_env, "upgrade", "013")
+    primary_eng = create_async_engine(f"sqlite+aiosqlite:///{drill_primary}")
+    try:
+        async with primary_eng.begin() as conn:
+            await seed_multitenant_at_revision(conn, "013", is_pg=False)
+            pre_snapshot = await snapshot_013_business_state(conn, is_pg=False)
+    finally:
+        await primary_eng.dispose()
+
+    assert pre_snapshot["alembic_version"] == "013"
+    assert pre_snapshot["projections"][0][2] is None and pre_snapshot["projections"][2][2] is None
+
+    await asyncio.to_thread(sqlite_backup_file, drill_primary, drill_backup)
+    await asyncio.to_thread(run_alembic_cmd, drill_env, "upgrade", "head")
+    await asyncio.to_thread(run_alembic_cmd, drill_env, "check")
+
+    primary_after_eng = create_async_engine(f"sqlite+aiosqlite:///{drill_primary}")
+    try:
+        async with primary_after_eng.begin() as conn:
+            await assert_backfill_for_seed(conn, "013", is_pg=False)
+            post_snapshot = await snapshot_013_business_state(conn, is_pg=False)
+    finally:
+        await primary_after_eng.dispose()
+
+    assert post_snapshot["alembic_version"] == "014"
+    assert post_snapshot["spaces"] == pre_snapshot["spaces"]
+    assert post_snapshot["space_agents"] == pre_snapshot["space_agents"]
+    assert post_snapshot["audits"] == pre_snapshot["audits"]
+    assert post_snapshot["projections"][0][2] is not None and post_snapshot["projections"][2][2] is not None
+
+    await asyncio.to_thread(sqlite_backup_file, drill_backup, drill_restored)
+    restored_eng = create_async_engine(f"sqlite+aiosqlite:///{drill_restored}")
+    try:
+        async with restored_eng.begin() as conn:
+            restored_snapshot = await snapshot_013_business_state(conn, is_pg=False)
+    finally:
+        await restored_eng.dispose()
+
+    assert restored_snapshot == pre_snapshot
 
     staged_path = tmp_path / "stage0c-staged.db"
     staged_env = sqlite_alembic_env(staged_path)
@@ -170,7 +218,7 @@ async def test_sqlite_multitenant_upgrades_from_each_start_revision(tmp_path: Pa
 
 @pytest.mark.anyio
 async def test_pg_staged_multitenant_migrations_and_rls_runtime_role() -> None:
-    """一次性隔离 PostgreSQL 库：三角色矩阵（管理员预装扩展 / NOSUPERUSER NOBYPASSRLS 迁移表主 / 最小权限运行角色）全量验证。"""
+    """一次性隔离 PostgreSQL 库：三角色矩阵、隔离库备份恢复演练、同名错误索引负向漂移检测与运行时 RLS 最小权限验证。"""
     url = make_url(get_config().database_url)
     if not url.drivername.startswith("postgresql"):
         pytest.skip("当前环境未配置 PostgreSQL 连接，跳过 PG 实测")
@@ -194,6 +242,7 @@ async def test_pg_staged_multitenant_migrations_and_rls_runtime_role() -> None:
 
     suffix = uuid4().hex[:10]
     temp_db = f"yp_stage0_mig_{suffix}"
+    backup_db = f"yp_stage0_bak_{suffix}"
     migration_role = f"yp_stage0_mig_{suffix}"
     migration_pwd = f"Mig_{suffix}_Pass!"
     runtime_role = f"yp_stage0_rt_{suffix}"
@@ -269,7 +318,58 @@ async def test_pg_staged_multitenant_migrations_and_rls_runtime_role() -> None:
         try:
             # 1) 由非超管迁移角色独立演练 empty / 007 / 008 / 010 / 012 / 013 直达 head + 严格 alembic check
             for start_rev in SUPPORTED_START_REVISIONS:
-                await exercise_direct_upgrade_to_head(pg_alembic_env, _owner_tx, start_revision=start_rev, is_pg=True)
+                if start_rev == "013":
+                    # 013 -> 014 隔离库实际备份恢复演练：备份升级前 013 全量状态至独立库，验证升级效果与备份库完整还原
+                    await asyncio.to_thread(run_alembic_cmd, pg_alembic_env, "upgrade", "013")
+                    await _owner_tx(lambda conn: seed_multitenant_at_revision(conn, "013", is_pg=True))
+                    pre_pg_snapshot = await _owner_tx(lambda conn: snapshot_013_business_state(conn, is_pg=True))
+                    assert pre_pg_snapshot["alembic_version"] == "013"
+                    assert pre_pg_snapshot["projections"][0][2] is None and pre_pg_snapshot["projections"][2][2] is None
+
+                    await owner_engine.dispose()
+                    await admin_conn.execute(
+                        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()",
+                        temp_db,
+                    )
+                    await admin_conn.execute(f'CREATE DATABASE "{backup_db}" TEMPLATE "{temp_db}" OWNER "{migration_role}"')
+
+                    await asyncio.to_thread(run_alembic_cmd, pg_alembic_env, "upgrade", "head")
+                    await asyncio.to_thread(run_alembic_cmd, pg_alembic_env, "check")
+                    await _owner_tx(lambda conn: assert_backfill_for_seed(conn, "013", is_pg=True))
+                    post_pg_snapshot = await _owner_tx(lambda conn: snapshot_013_business_state(conn, is_pg=True))
+                    assert post_pg_snapshot["alembic_version"] == "014"
+                    assert post_pg_snapshot["spaces"] == pre_pg_snapshot["spaces"]
+                    assert post_pg_snapshot["space_agents"] == pre_pg_snapshot["space_agents"]
+                    assert post_pg_snapshot["audits"] == pre_pg_snapshot["audits"]
+                    assert post_pg_snapshot["projections"][0][2] is not None and post_pg_snapshot["projections"][2][2] is not None
+
+                    # 降级 014 -> 013 -> 014 验证幂等往返且权限/审批不受损
+                    await asyncio.to_thread(run_alembic_cmd, pg_alembic_env, "downgrade", "013")
+                    await _owner_tx(lambda conn: assert_backfill_for_seed(conn, "013", is_pg=True))
+                    await asyncio.to_thread(run_alembic_cmd, pg_alembic_env, "upgrade", "head")
+                    await asyncio.to_thread(run_alembic_cmd, pg_alembic_env, "check")
+
+                    # 连接独立备份库比对权限、审批、审计（含 NULL tenant_id）、向量与租户归属与升级前完全一致
+                    bak_engine = create_async_engine(
+                        sa.URL.create(
+                            "postgresql+asyncpg",
+                            username=migration_role,
+                            password=migration_pwd,
+                            host=pg_host,
+                            port=pg_port,
+                            database=backup_db,
+                        ),
+                        pool_pre_ping=True,
+                    )
+                    try:
+                        async with bak_engine.begin() as bak_conn:
+                            await bak_conn.execute(text("SELECT set_config('app.bypass_rls', 'on', true)"))
+                            restored_pg_snapshot = await snapshot_013_business_state(bak_conn, is_pg=True)
+                    finally:
+                        await bak_engine.dispose()
+                    assert restored_pg_snapshot == pre_pg_snapshot
+                else:
+                    await exercise_direct_upgrade_to_head(pg_alembic_env, _owner_tx, start_revision=start_rev, is_pg=True)
                 await asyncio.to_thread(run_alembic_cmd, pg_alembic_env, "downgrade", "base")
 
             # 2) 由非超管迁移角色分段执行独立 Alembic 进程（007→008→009→010→011→head）+ head→011→head 降级往返与全样本复核
@@ -280,7 +380,7 @@ async def test_pg_staged_multitenant_migrations_and_rls_runtime_role() -> None:
                 expected_pg_owner=migration_role,
             )
 
-            # 3) 负向漂移检测：注入未知索引后 alembic check 必须非零失败并精确报出，移除后恢复通过
+            # 3) 负向漂移检测 A：注入未知索引后 alembic check 必须非零失败并精确报出
             async with owner_engine.begin() as conn:
                 await conn.execute(text("CREATE INDEX ix_tmp_unknown_drift_probe ON yp_collab_space (title)"))
             try:
@@ -292,7 +392,30 @@ async def test_pg_staged_multitenant_migrations_and_rls_runtime_role() -> None:
                     await conn.execute(text("DROP INDEX IF EXISTS ix_tmp_unknown_drift_probe"))
             await asyncio.to_thread(run_alembic_cmd, pg_alembic_env, "check")
 
-            # 4) 由非超管表主授予非特权运行角色最小 DML 权限（无 DDL / 无 SUPERUSER / 无 BYPASSRLS）
+            # 4) 负向漂移检测 B：将 ix_yp_memory_projection_hnsw_768 替换为同名 B-tree(id) 后必须被拦截，不得仅凭名称放行
+            async with owner_engine.begin() as conn:
+                await conn.execute(text("DROP INDEX ix_yp_memory_projection_hnsw_768"))
+                await conn.execute(text("CREATE INDEX ix_yp_memory_projection_hnsw_768 ON yp_memory_projection (id)"))
+                verified_after_tamper = await conn.run_sync(verified_pg_extension_indexes)
+                assert ("yp_memory_projection", "ix_yp_memory_projection_hnsw_768") not in verified_after_tamper
+            try:
+                tamper_res = await asyncio.to_thread(run_alembic_raw, pg_alembic_env, "check")
+                assert tamper_res.returncode != 0, "同名普通 B-tree 替换 HNSW 索引未被 alembic check 拦截"
+                assert "ix_yp_memory_projection_hnsw_768" in (tamper_res.stdout + "\n" + tamper_res.stderr)
+            finally:
+                async with owner_engine.begin() as conn:
+                    await conn.execute(text("DROP INDEX IF EXISTS ix_yp_memory_projection_hnsw_768"))
+                    await conn.execute(
+                        text(
+                            "CREATE INDEX ix_yp_memory_projection_hnsw_768 "
+                            "ON yp_memory_projection "
+                            "USING hnsw ((embedding::vector(768)) vector_cosine_ops) "
+                            "WHERE vector_dims(embedding) = 768"
+                        )
+                    )
+            await asyncio.to_thread(run_alembic_cmd, pg_alembic_env, "check")
+
+            # 5) 由非超管表主授予非特权运行角色最小 DML 权限（无 DDL / 无 SUPERUSER / 无 BYPASSRLS）
             async with owner_engine.begin() as conn:
                 await conn.execute(text(f'GRANT USAGE ON SCHEMA public TO "{runtime_role}"'))
                 await conn.execute(text(f'GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO "{runtime_role}"'))
@@ -300,7 +423,7 @@ async def test_pg_staged_multitenant_migrations_and_rls_runtime_role() -> None:
         finally:
             await owner_engine.dispose()
 
-        # 5) 使用非特权运行角色实测 ORM、批量写、原生 SQL RLS 硬拦截、事务内切换作用域及受控跨租户维护
+        # 6) 使用非特权运行角色实测 ORM、批量写、原生 SQL RLS 硬拦截、事务内切换作用域及受控跨租户维护
         rt_engine = create_async_engine(
             sa.URL.create(
                 "postgresql+asyncpg",
@@ -343,11 +466,12 @@ async def test_pg_staged_multitenant_migrations_and_rls_runtime_role() -> None:
         finally:
             await rt_engine.dispose()
     finally:
-        await admin_conn.execute(
-            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()",
-            temp_db,
-        )
-        await admin_conn.execute(f'DROP DATABASE IF EXISTS "{temp_db}"')
+        for db_name in (backup_db, temp_db):
+            await admin_conn.execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()",
+                db_name,
+            )
+            await admin_conn.execute(f'DROP DATABASE IF EXISTS "{db_name}"')
         await admin_conn.execute(f'DROP ROLE IF EXISTS "{runtime_role}"')
         await admin_conn.execute(f'DROP ROLE IF EXISTS "{migration_role}"')
         await admin_conn.close()

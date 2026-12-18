@@ -2,8 +2,8 @@
 """Alembic 异步迁移环境入口（PostgreSQL / SQLite）。"""
 
 import asyncio
+from collections.abc import Callable
 from logging.config import fileConfig
-
 from typing import Any
 
 from alembic import context
@@ -15,34 +15,30 @@ from app.core.config import get_config
 import app.models  # noqa: F401 - registers all models with Base.metadata
 from app.models.base import Base
 from app.models.memory import PgVectorType
+from migrations.helpers import enable_pg_bypass_rls, verified_pg_extension_indexes
 
 # 向 PostgreSQL 方言反射表注册原生 pgvector 类型，确保 alembic check 能够校验 embedding 列类型而非跳过未知类型。
 _pg_ischema_names: dict[str, Any] = pg_base.ischema_names  # type: ignore[assignment]
 _pg_ischema_names.setdefault("vector", PgVectorType)
 
-# 仅排除由 PostgreSQL 扩展（pg_trgm / pgvector）通过原生 SQL 管理的 5 个表达式/部分索引，其余任何索引漂移一律报错。
-_PG_EXTENSION_MANAGED_INDEXES: frozenset[tuple[str, str]] = frozenset(
-    {
-        ("yp_memory_projection", "ix_yp_memory_projection_trgm"),
-        ("yp_memory_projection", "ix_yp_memory_projection_hnsw_768"),
-        ("yp_memory_projection", "ix_yp_memory_projection_hnsw_1024"),
-        ("yp_memory_projection", "ix_yp_memory_projection_hnsw_1536"),
-        ("yp_memory_projection", "ix_yp_memory_projection_hnsw_3072"),
-    }
-)
 
+def _make_include_object(connection: sa.Connection) -> Callable[[sa.schema.SchemaItem, str | None, str, bool, object], bool]:
+    """仅在 PostgreSQL 上排除经系统目录逐项核验合法的 5 个扩展原生索引；任何方言错配或同名异构索引一律不排除。"""
+    is_pg = connection.dialect.name == "postgresql"
+    cached_verified: frozenset[tuple[str, str]] | None = None
 
-def _include_object(object_: sa.schema.SchemaItem, name: str | None, type_: str, reflected: bool, compare_to: object) -> bool:
-    if (
-        type_ == "index"
-        and reflected
-        and compare_to is None
-        and name is not None
-        and getattr(getattr(object_, "table", None), "name", None) is not None
-        and (object_.table.name, name) in _PG_EXTENSION_MANAGED_INDEXES
-    ):
-        return False
-    return True
+    def _include_object(object_: sa.schema.SchemaItem, name: str | None, type_: str, reflected: bool, compare_to: object) -> bool:
+        nonlocal cached_verified
+        if not is_pg:
+            return True
+        if type_ == "index" and reflected and compare_to is None and name is not None and getattr(getattr(object_, "table", None), "name", None) is not None:
+            if cached_verified is None:
+                cached_verified = verified_pg_extension_indexes(connection)
+            if (object_.table.name, name) in cached_verified:
+                return False
+        return True
+
+    return _include_object
 
 
 config = context.config
@@ -57,7 +53,6 @@ def run_migrations_offline() -> None:
     context.configure(
         url=get_config().database_url,
         target_metadata=target_metadata,
-        include_object=_include_object,
         literal_binds=True,
         dialect_opts={
             "paramstyle": "named",
@@ -67,16 +62,15 @@ def run_migrations_offline() -> None:
         context.run_migrations()
 
 
-def run_sync_migrations(connection) -> None:
+def run_sync_migrations(connection: sa.Connection) -> None:
     """使用已提供的数据库连接在事务中执行迁移。"""
     context.configure(
         connection=connection,
         target_metadata=target_metadata,
-        include_object=_include_object,
+        include_object=_make_include_object(connection),
     )
     with context.begin_transaction():
-        if connection.dialect.name == "postgresql":
-            connection.execute(sa.text("SELECT set_config('app.bypass_rls', 'on', true)"))
+        enable_pg_bypass_rls(connection)
         context.run_migrations()
 
 

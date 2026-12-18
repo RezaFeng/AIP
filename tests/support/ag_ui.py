@@ -45,11 +45,6 @@ def validate_frames(frames: list[dict]) -> list[dict]:
     return [frame["event"] for frame in frames]
 
 
-def sse_events(text: str) -> list[dict]:
-    """读取 SSE 数据帧，忽略注释和项目命名资源通知。"""
-    return [json.loads(line[6:]) for line in text.splitlines() if line.startswith("data: ")]
-
-
 def parse_sse_frames(body: str) -> list[tuple[str | None, str | None, dict[str, Any]]]:
     """解析 SSE 原始文本为 `(event_id, event_name, payload)` 列表；未命名协议帧的 `event_name` 为 None。"""
     frames: list[tuple[str | None, str | None, dict[str, Any]]] = []

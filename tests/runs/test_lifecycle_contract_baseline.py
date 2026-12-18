@@ -192,6 +192,8 @@ async def test_v2_submit_approval_deliverable_sse_reconnect_and_db_facts(tmp_pat
             event_types,
             ("RUN_STARTED", "TOOL_CALL_START", "TOOL_CALL_END", "RUN_FINISHED", "TOOL_CALL_RESULT", "TEXT_MESSAGE_CONTENT", "RUN_FINISHED"),
         )
+        assert event_types[-1] == "RUN_FINISHED"
+        assert protocol_frames[-1][1]["outcome"]["type"] == "success"
         finish_outcomes = [data["outcome"]["type"] for _, data in protocol_frames if data["type"] == "RUN_FINISHED"]
         assert finish_outcomes == ["interrupt", "success"]
 

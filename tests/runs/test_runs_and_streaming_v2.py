@@ -3,7 +3,6 @@
 
 import asyncio
 from datetime import timedelta
-import json
 from pathlib import Path
 import time
 from types import SimpleNamespace
@@ -24,7 +23,7 @@ from app.services.runs.interrupts import persist_interrupt
 from app.services.runs.lifecycle import claim_run, complete_run, create_run
 import app.services.runs.streaming.bus as bus_module
 import app.services.runs.streaming.sse as sse_module
-from tests.support.ag_ui import VALIDATOR
+from tests.support.ag_ui import VALIDATOR, extract_protocol_frames, parse_sse_frames
 from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls, extract_all_text, make_test_tool, resolved_toolset
 from tests.support.v2 import TestUserSpec, v2_test_env
 
@@ -33,35 +32,6 @@ _RUNS_USERS = (
     TestUserSpec(id=2, username="r-user", role=UserRole.USER),
     TestUserSpec(id=3, username="r-other", role=UserRole.USER),
 )
-
-
-def _parse_sse_blocks(raw: str) -> list[dict]:
-    """解析完整 SSE 响应块，保留 id、event 与 JSON data。"""
-    blocks: list[dict] = []
-    current: dict = {}
-    data_lines: list[str] = []
-    for line in raw.splitlines():
-        if not line:
-            if current or data_lines:
-                if data_lines:
-                    current["data"] = json.loads("\n".join(data_lines))
-                blocks.append(current)
-                current = {}
-                data_lines = []
-            continue
-        if line.startswith(":"):
-            continue
-        if line.startswith("id: "):
-            current["id"] = line[4:]
-        elif line.startswith("event: "):
-            current["event"] = line[7:]
-        elif line.startswith("data: "):
-            data_lines.append(line[6:])
-    if current or data_lines:
-        if data_lines:
-            current["data"] = json.loads("\n".join(data_lines))
-        blocks.append(current)
-    return blocks
 
 
 @pytest.mark.anyio
@@ -251,24 +221,23 @@ async def test_sse_wire_contract_multiplexes_parent_child_frames_and_resources(
         resp = await client.get(f"/api/v2/runs/{parent_id}/stream?include_children=true", headers=user_h)
         assert resp.status_code == 200, resp.text
         assert resp.headers["content-type"].startswith("text/event-stream")
-        blocks = _parse_sse_blocks(resp.text)
+        raw_frames = parse_sse_frames(resp.text)
 
         # 1. 标准 @ag-ui/core 1.0 协议帧（带 id: {run_id}:{seq}）严格 1-based 连续递增且全部通过官方 JSON Schema 校验
-        proto_blocks = [b for b in blocks if "event" not in b and "id" in b]
-        assert proto_blocks, blocks
-        parent_seqs = [int(b["id"].split(":", 1)[1]) for b in proto_blocks]
-        assert parent_seqs == list(range(1, len(proto_blocks) + 1))
-        for b in proto_blocks:
-            assert b["id"].startswith(f"{parent_id}:")
-            VALIDATOR.validate(b["data"])
-        assert proto_blocks[-1]["data"]["type"] == "RUN_FINISHED"
-        assert proto_blocks[-1]["data"]["outcome"] == {"type": "success"}
+        proto_frames = extract_protocol_frames(raw_frames, parent_id)
+        assert proto_frames, raw_frames
+        parent_seqs = [seq for seq, _ in proto_frames]
+        assert parent_seqs == list(range(1, len(proto_frames) + 1))
+        for _, data in proto_frames:
+            VALIDATOR.validate(data)
+        assert proto_frames[-1][1]["type"] == "RUN_FINISHED"
+        assert proto_frames[-1][1]["outcome"] == {"type": "success"}
 
         # 2. 五类 Y-Point 命名自定义事件全部按线契约到达
         by_event: dict[str, list[dict]] = {}
-        for b in blocks:
-            if "event" in b:
-                by_event.setdefault(b["event"], []).append(b["data"])
+        for _, event_name, data in raw_frames:
+            if event_name is not None:
+                by_event.setdefault(event_name, []).append(data)
 
         assert "y-point.run-state" in by_event
         assert by_event["y-point.run-state"][-1]["id"] == parent_id
@@ -299,20 +268,20 @@ async def test_sse_wire_contract_multiplexes_parent_child_frames_and_resources(
             headers={**user_h, "Last-Event-ID": f"{parent_id}:1"},
         )
         assert mid_resumed.status_code == 200
-        mid_protos = [b for b in _parse_sse_blocks(mid_resumed.text) if "event" not in b and "id" in b]
-        assert [int(b["id"].split(":", 1)[1]) for b in mid_protos] == list(range(2, len(proto_blocks) + 1))
+        mid_protos = extract_protocol_frames(parse_sse_frames(mid_resumed.text), parent_id)
+        assert mid_protos == proto_frames[1:]
 
-        last_proto_id = proto_blocks[-1]["id"]
+        last_proto_id = f"{parent_id}:{proto_frames[-1][0]}"
         resumed = await client.get(
             f"/api/v2/runs/{parent_id}/stream",
             headers={**user_h, "Last-Event-ID": last_proto_id},
         )
         assert resumed.status_code == 200
-        resumed_protos = [b for b in _parse_sse_blocks(resumed.text) if "event" not in b and "id" in b]
+        resumed_protos = extract_protocol_frames(parse_sse_frames(resumed.text), parent_id)
         assert resumed_protos == []
 
         overflow_cursor = await client.get(
-            f"/api/v2/runs/{parent_id}/stream?after={len(proto_blocks) + 1}",
+            f"/api/v2/runs/{parent_id}/stream?after={len(proto_frames) + 1}",
             headers=user_h,
         )
         assert overflow_cursor.status_code == 400
@@ -514,9 +483,7 @@ async def test_complete_run_refusal_summary_reports_real_tool_call_count_and_pur
         async with env.sessions() as db:
             msgs = (
                 await db.scalars(
-                    select(AgentRunMessage)
-                    .where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == "assistant")
-                    .order_by(AgentRunMessage.id)
+                    select(AgentRunMessage).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == "assistant").order_by(AgentRunMessage.id)
                 )
             ).all()
             assert msgs
