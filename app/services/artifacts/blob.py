@@ -23,9 +23,12 @@ from loguru import logger
 from app.core.settings import ArtifactStorageSettings
 
 DEFAULT_BLOB_NAMESPACE = "artifacts"
+STAGING_BLOB_NAMESPACE = "staging"
 SANDBOX_BLOB_NAMESPACE = "sandbox_snapshots"
 DERIVED_BLOB_NAMESPACE = "derived"
-ALLOWED_BLOB_NAMESPACES = frozenset({DEFAULT_BLOB_NAMESPACE, SANDBOX_BLOB_NAMESPACE, DERIVED_BLOB_NAMESPACE})
+ALLOWED_BLOB_NAMESPACES = frozenset(
+    {DEFAULT_BLOB_NAMESPACE, STAGING_BLOB_NAMESPACE, SANDBOX_BLOB_NAMESPACE, DERIVED_BLOB_NAMESPACE}
+)
 
 _S3_CLIENT_LOCK = threading.Lock()
 _S3_CLIENTS: dict[tuple[int, str, str, str, str, str], Any] = {}
@@ -71,7 +74,11 @@ class BlobStreamHandle:
 
 
 def register_blob_gc_provider(namespace: str, provider: BlobGcReferenceProvider) -> None:
-    if namespace not in ALLOWED_BLOB_NAMESPACES or namespace in {DEFAULT_BLOB_NAMESPACE, DERIVED_BLOB_NAMESPACE}:
+    if namespace not in ALLOWED_BLOB_NAMESPACES or namespace in {
+        DEFAULT_BLOB_NAMESPACE,
+        STAGING_BLOB_NAMESPACE,
+        DERIVED_BLOB_NAMESPACE,
+    }:
         raise ValueError(f"不支持注册 GC 引用提供者的命名空间：{namespace}")
     _BLOB_GC_PROVIDERS[namespace] = provider
 
@@ -247,7 +254,7 @@ def presign_upload_put(
     content_type: str,
     expires_in: int,
     public_endpoint_url: str,
-    namespace: str = DEFAULT_BLOB_NAMESPACE,
+    namespace: str = STAGING_BLOB_NAMESPACE,
     settings: ArtifactStorageSettings | None = None,
 ) -> tuple[str, dict[str, str]]:
     """签发 S3 SigV4 put_object 预签名直传 URL 及客户端必传请求头。"""
@@ -463,8 +470,8 @@ async def verify_blob_integrity(
     max_bytes: int | None = None,
     namespace: str = DEFAULT_BLOB_NAMESPACE,
     settings: ArtifactStorageSettings | None = None,
-) -> None:
-    """零大内存堆分配校验 S3 对象大小与 SHA-256（优先 ETag 缓存快路径，未命中时流式分块摘要）。"""
+) -> str:
+    """零大内存堆分配校验 S3 对象大小与 SHA-256（优先 ETag 缓存快路径，未命中时流式分块摘要），返回已核验的远端 ETag。"""
     active = settings if settings is not None else ArtifactStorageSettings()
     check_storage_key(key)
     if max_bytes is not None and expected_size > max_bytes:
@@ -478,7 +485,7 @@ async def verify_blob_integrity(
         if cached_etag is not None:
             _VERIFIED_S3_ETAGS.move_to_end(cache_key)
 
-    def _verify_s3() -> None:
+    def _verify_s3() -> str:
         if cached_etag and hasattr(client, "head_object"):
             try:
                 head = client.head_object(Bucket=active.s3_bucket, Key=obj_key)
@@ -488,7 +495,7 @@ async def verify_blob_integrity(
                     raise BlobNotFoundError("文件不存在") from None
                 raise
             if int(head.get("ContentLength", -1)) == expected_size and str(head.get("ETag") or "") == cached_etag:
-                return
+                return cached_etag
         try:
             response = client.get_object(Bucket=active.s3_bucket, Key=obj_key)
         except ClientError as exc:
@@ -512,8 +519,9 @@ async def verify_blob_integrity(
         if total != expected_size or digest.hexdigest() != expected_sha256:
             raise BlobIntegrityError("文件完整性校验失败")
         _record_verified_etag(cache_key, etag)
+        return etag
 
-    await asyncio.to_thread(_verify_s3)
+    return await asyncio.to_thread(_verify_s3)
 
 
 def _normalize_range(total_size: int, byte_range: tuple[int, int] | None) -> tuple[int, int, bool]:
@@ -541,8 +549,9 @@ async def open_blob_stream(
 ) -> BlobStreamHandle:
     active = settings if settings is not None else ArtifactStorageSettings()
     check_storage_key(key)
+    verified_etag = ""
     if expected_sha256 is not None and expected_size is not None:
-        await verify_blob_integrity(
+        verified_etag = await verify_blob_integrity(
             key,
             expected_sha256=expected_sha256,
             expected_size=expected_size,
@@ -586,6 +595,13 @@ async def open_blob_stream(
                 raise BlobNotFoundError("文件不存在") from None
             raise
         body = response["Body"]
+        resp_etag = str(response.get("ETag") or "")
+        if verified_etag and resp_etag and resp_etag != verified_etag:
+            try:
+                body.close()
+            except Exception:
+                pass
+            raise BlobIntegrityError("正式对象在读取期间发生篡改")
         content_length = int(response.get("ContentLength", total_size))
         return body, content_length
 

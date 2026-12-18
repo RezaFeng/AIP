@@ -1801,6 +1801,7 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
             skipped_out=skipped_deliverables,
             publish_ready=False,
             replace_pending=True,
+            checkpoint_id=outcome.checkpoint_id,
             fail_on_unrecoverable=True,
             expected_output_written=expected_output_written,
         )

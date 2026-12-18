@@ -115,7 +115,7 @@ async def get_or_extract_document(
     )
 
     ocr_flag = 1 if (media_type == "application/pdf" and get_document_ocr_hook() is not None) else 0
-    l1_key = ("doc", expected_sha256, media_type, max_bytes, ocr_flag, CODEC_VERSION)
+    l1_key = ("doc", storage_key, expected_sha256, media_type, max_bytes, ocr_flag, CODEC_VERSION)
     cached = _L1_CACHE.get(l1_key)
     if isinstance(cached, ExtractedDocument):
         return cached
@@ -169,7 +169,7 @@ async def read_paginated_text(
             namespace=DEFAULT_BLOB_NAMESPACE,
             settings=active,
         )
-        l1_key = ("utf8_raw", expected_sha256, expected_size)
+        l1_key = ("utf8_raw", storage_key, expected_sha256, expected_size)
         text = _L1_CACHE.get(l1_key)
         if not isinstance(text, str):
             content = await read_blob(
@@ -241,7 +241,7 @@ async def get_or_normalize_vision_image(
         settings=active,
     )
 
-    l1_key = ("vision", expected_sha256, media_type, max_bytes, VISION_CODEC_VERSION)
+    l1_key = ("vision", storage_key, expected_sha256, media_type, max_bytes, VISION_CODEC_VERSION)
     cached = _L1_CACHE.get(l1_key)
     if isinstance(cached, tuple) and len(cached) == 2:
         return cached

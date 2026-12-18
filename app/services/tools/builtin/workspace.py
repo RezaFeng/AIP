@@ -30,6 +30,7 @@ from app.services.artifacts.codecs import (
 from app.services.artifacts.store import (
     hash_local_file,
     list_published_deliverable_digests,
+    list_run_ready_deliverables_by_source,
     stage_generated_artifact_from_path,
 )
 from app.services.providers.availability import effective_capabilities
@@ -335,10 +336,13 @@ async def _publish_single_workspace_file(
     active: AppSettings,
     publish_ready: bool = True,
     replace_pending: bool = False,
+    action_id: str | None = None,
+    checkpoint_id: str | None = None,
     prior_source_paths: set[str] | None = None,
     prior_digests: set[tuple[str, str]] | None = None,
+    same_run_ready_map: dict[tuple[str, str], dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
-    """将工作区内的单个文件校验、读取并暂存/发布为交付物（返回 None 表示命中跨轮去重跳过）。"""
+    """将工作区内的单个文件校验、读取并暂存/发布为交付物（返回 None 表示命中跨轮去重跳过；同轮显式已发则幂等复用）。"""
     filename = PurePosixPath(workspace_path).name
     suffix = Path(filename).suffix.lower()
     if not is_generated_filename_allowed(filename):
@@ -353,9 +357,15 @@ async def _publish_single_workspace_file(
 
     async with _open_publishable_file(workspace, capability, workspace_path, max_bytes=max_bytes) as readable_path:
         precomputed_stat: tuple[int, str] | None = None
-        if prior_source_paths and prior_digests and source_path in prior_source_paths:
+        need_hash_check = bool(
+            (prior_source_paths and prior_digests and source_path in prior_source_paths)
+            or (same_run_ready_map and any(sp == source_path for sp, _ in same_run_ready_map))
+        )
+        if need_hash_check:
             precomputed_stat = await asyncio.to_thread(hash_local_file, readable_path)
-            if (source_path, precomputed_stat[1]) in prior_digests:
+            if same_run_ready_map and (source_path, precomputed_stat[1]) in same_run_ready_map:
+                return dict(same_run_ready_map[(source_path, precomputed_stat[1])])
+            if prior_digests and (source_path, precomputed_stat[1]) in prior_digests:
                 return None
         artifact = await stage_generated_artifact_from_path(
             sessions,
@@ -368,6 +378,9 @@ async def _publish_single_workspace_file(
             replace_pending=replace_pending,
             visibility=ArtifactVisibility.DELIVERABLE,
             source_path=source_path,
+            action_id=action_id,
+            checkpoint_id=checkpoint_id,
+            expected_lease_epoch=int(getattr(run, "lease_epoch", 0) or 0) if getattr(run, "lease_epoch", None) else None,
             precomputed_stat=precomputed_stat,
             settings=active.artifact,
             redis_enabled=active.run.redis_enabled,
@@ -404,6 +417,7 @@ async def publish_workspace_output_deliverables(
     skipped_out: list[dict[str, Any]] | None = None,
     publish_ready: bool = True,
     replace_pending: bool = False,
+    checkpoint_id: str | None = None,
     fail_on_unrecoverable: bool = False,
     expected_output_written: bool = False,
 ) -> list[dict[str, Any]]:
@@ -434,6 +448,7 @@ async def publish_workspace_output_deliverables(
         return []
 
     prior_digests: set[tuple[str, str]] = set()
+    same_run_ready_map: dict[tuple[str, str], dict[str, Any]] = {}
     try:
         async with sessions() as db:
             prior_digests = await list_published_deliverable_digests(
@@ -445,6 +460,11 @@ async def publish_workspace_output_deliverables(
                 exclude_run_id=run.id,
                 isolated_workspace=isolated_workspace,
             )
+            same_run_ready_map = await list_run_ready_deliverables_by_source(
+                db,
+                run_id=run.id,
+                owner_id=run.owner_id,
+            )
     except Exception as exc:
         logger.opt(exception=exc).warning("查询历史交付物摘要失败，降级为跳过跨轮去重 run_id={} err={}", run.id, type(exc).__name__)
     prior_source_paths = {sp for sp, _ in prior_digests}
@@ -454,7 +474,7 @@ async def publish_workspace_output_deliverables(
     published: list[dict[str, Any]] = []
     output_prefix = f"{WORKSPACE_OUTPUT_DIR}/"
 
-    def _record_skipped(entry_obj: FileEntry, size_val: int | None, reason: str) -> None:
+    def _record_skipped(entry_obj: FileEntry, size_val: int | None, reason: str, *, classification: str = "skippable") -> None:
         if skipped_out is not None:
             skipped_out.append(
                 {
@@ -462,6 +482,7 @@ async def publish_workspace_output_deliverables(
                     "filename": entry_obj.name,
                     "byte_size": int(size_val or 0),
                     "reason": reason,
+                    "classification": classification,
                 }
             )
 
@@ -485,8 +506,10 @@ async def publish_workspace_output_deliverables(
                 active=active,
                 publish_ready=publish_ready,
                 replace_pending=replace_pending,
+                checkpoint_id=checkpoint_id,
                 prior_source_paths=prior_source_paths,
                 prior_digests=prior_digests,
+                same_run_ready_map=same_run_ready_map,
             )
         except ArtifactValidationError as exc:
             logger.warning("自动发布工作区交付物校验失败 run_id={} path={} reason={}", run.id, entry.path, exc)
@@ -656,6 +679,7 @@ def present_files_tool(context: ToolContext) -> Tool[Any]:
                 continue
 
             try:
+                stable_action_id = ctx.runtime.action_id or ctx.active_call_id
                 item = await _publish_single_workspace_file(
                     ctx.sessions,
                     run,
@@ -667,6 +691,7 @@ def present_files_tool(context: ToolContext) -> Tool[Any]:
                     delivery_name=delivery_name,
                     known_size=entry.size,
                     active=ctx.settings,
+                    action_id=stable_action_id,
                 )
             except ArtifactValidationError as exc:
                 reason = str(exc)
