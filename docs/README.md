@@ -21,7 +21,7 @@
 | 管理账号、供应商和模型目录 | [认证、授权与模型配置](authentication-and-models.md) |
 | 排查队列、SSE、审批、委派与分叉 | [Run、会话与实时恢复](runs-and-sessions.md) |
 | 配置沙箱、工具权限和 MCP | [独立沙箱与工具架构](sandbox-architecture-spec-261209.md) |
-| 开发共享 MCP 服务、验签与个人绑定 | [共享 MCP 鉴权与身份协议](mcp-authentication.md) |
+| 开发共享 MCP 服务、验签与个人绑定 | [共享 MCP 鉴权与身份协议](mcp-authentication.md) · [阶段 2 授权与工具执行](runtime-plan-2.md) |
 | 发布、加载或回滚技能 | [Skill 不可变包](skills.md) |
 | 上传、提取、下载与发布文件 | [文件存储与附件](artifacts.md) |
 | 跨会话共享个人资料和成果 | [单人项目工作区](projects.md) |
