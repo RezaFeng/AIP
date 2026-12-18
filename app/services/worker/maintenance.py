@@ -4,17 +4,19 @@ import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 import gzip
+import hashlib
 import json
 import random
 import threading
+import time
 from typing import Any, Literal
 
 import boto3
 from botocore.config import Config
 from loguru import logger
-from sqlalchemy import and_, delete, func, or_, select, update
+from sqlalchemy import and_, delete, func, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -34,7 +36,11 @@ from app.services.runs.lifecycle import (
 )
 
 CLUSTER_LEADER_LEASE_KEY = "maint:leader"
+SNAPSHOT_GC_CURSOR_KEY = "maint:cursor:snapshot_gc"
+_CURSOR_KEY_PREFIX = "maint:cursor:"
 _GC_IN_BATCH_SIZE = 400
+_SNAPSHOT_GC_DEFAULT_TIME_BUDGET_SECONDS = 20.0
+_SNAPSHOT_GC_DEFAULT_ARCHIVE_TIMEOUT_SECONDS = 15.0
 
 
 async def try_acquire_or_renew_lease(
@@ -80,10 +86,67 @@ async def release_all_leases(
     sessions: async_sessionmaker[AsyncSession],
     holder_id: str,
 ) -> int:
-    """优雅停机时主动释放当前实例持有的全部分布式租约，让备节点秒级接管。"""
+    """优雅停机时主动释放当前实例持有的全部分布式租约，保留持久化扫描游标供新 Leader 续扫。"""
     async with sessions.begin() as db:
-        result = await db.execute(delete(DistributedLease).where(DistributedLease.holder_id == holder_id))
+        result = await db.execute(
+            delete(DistributedLease).where(
+                DistributedLease.holder_id == holder_id,
+                ~DistributedLease.lease_key.startswith(_CURSOR_KEY_PREFIX),
+            )
+        )
         return int(result.rowcount or 0)
+
+
+async def load_snapshot_prune_cursor(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    cursor_key: str = SNAPSHOT_GC_CURSOR_KEY,
+) -> tuple[datetime, str] | None:
+    """读取持久化快照回收扫描游标 (sort_ts, run_id)。"""
+    async with sessions() as db:
+        row = await db.get(DistributedLease, cursor_key)
+        if row is None or not row.holder_id:
+            return None
+        return (row.acquired_at, str(row.holder_id))
+
+
+async def save_snapshot_prune_cursor(
+    sessions: async_sessionmaker[AsyncSession],
+    cursor: tuple[datetime, str] | None,
+    *,
+    cursor_key: str = SNAPSHOT_GC_CURSOR_KEY,
+) -> None:
+    """持久化或清空快照回收扫描游标（扫到末尾回绕时清空）。"""
+    async with sessions.begin() as db:
+        if cursor is None:
+            await db.execute(delete(DistributedLease).where(DistributedLease.lease_key == cursor_key))
+            return
+        sort_ts, run_id = cursor
+        expires_at = shanghai_now(naive=True) + timedelta(days=365)
+        res = await db.execute(
+            update(DistributedLease)
+            .where(DistributedLease.lease_key == cursor_key)
+            .values(holder_id=str(run_id)[:64], acquired_at=sort_ts, expires_at=expires_at)
+            .execution_options(synchronize_session=False)
+        )
+        if int(res.rowcount or 0) == 0:
+            db.add(
+                DistributedLease(
+                    lease_key=cursor_key,
+                    holder_id=str(run_id)[:64],
+                    acquired_at=sort_ts,
+                    expires_at=expires_at,
+                )
+            )
+
+
+async def reset_snapshot_prune_cursor(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    cursor_key: str = SNAPSHOT_GC_CURSOR_KEY,
+) -> None:
+    """显式重置快照回收扫描起点（运维回退或测试隔离）。"""
+    await save_snapshot_prune_cursor(sessions, None, cursor_key=cursor_key)
 
 
 async def reconcile_and_recover_expired_runs(
@@ -194,6 +257,18 @@ def _serialize_archive_messages_sync(msgs: Sequence[Any]) -> list[Any]:
     return json.loads(serialize_messages(msgs)) if msgs else []
 
 
+def _snapshot_archive_object_key(tenant_id: int, run_id: str) -> str:
+    return f"run-archives/{tenant_id}/{run_id}.json.gz"
+
+
+def _candidate_version_digest(candidates: Sequence[RunStepSnapshot]) -> str:
+    tokens = [
+        f"{snap.id}:{int(snap.step_index)}:{snap.update_time.isoformat() if snap.update_time is not None else ''}"
+        for snap in candidates
+    ]
+    return hashlib.sha256("|".join(tokens).encode("utf-8")).hexdigest()[:24]
+
+
 async def _archive_prunable_snapshots_to_s3(
     artifact_settings: ArtifactStorageSettings | None,
     *,
@@ -201,20 +276,100 @@ async def _archive_prunable_snapshots_to_s3(
     run_id: str,
     thread_id: str,
     entries: Sequence[dict[str, Any]],
+    candidate_version: str = "",
+    object_key: str | None = None,
 ) -> str:
     active = artifact_settings if artifact_settings is not None else ArtifactStorageSettings()
-    object_key = f"run-archives/{tenant_id}/{run_id}.json.gz"
+    resolved_key = object_key or _snapshot_archive_object_key(tenant_id, run_id)
     payload = {
         "version": 1,
         "tenant_id": tenant_id,
         "run_id": run_id,
         "thread_id": thread_id,
+        "object_key": resolved_key,
+        "candidate_version": candidate_version,
         "archived_at": shanghai_now().isoformat(),
         "snapshots": list(entries),
     }
     compressed = await asyncio.to_thread(_compress_archive_payload_sync, payload)
-    await asyncio.to_thread(_put_run_archive_object_sync, active, object_key=object_key, body=compressed)
-    return object_key
+    await asyncio.to_thread(_put_run_archive_object_sync, active, object_key=resolved_key, body=compressed)
+    return resolved_key
+
+
+async def _compute_prunable_snapshots(
+    db: AsyncSession,
+    *,
+    tid: int,
+    run_id: str,
+    thread_id: str,
+    run_cp_id: str | None,
+    session_table: Any,
+) -> list[RunStepSnapshot]:
+    """统一计算单次运行当前真正可回收的中间快照集合（保活终态/最新恢复点、会话提交/分叉指针与跨运行分叉引用）。"""
+    snaps = list(
+        (
+            await db.scalars(
+                select(RunStepSnapshot)
+                .where(
+                    RunStepSnapshot.tenant_id == tid,
+                    RunStepSnapshot.run_id == run_id,
+                    RunStepSnapshot.thread_id == thread_id,
+                    RunStepSnapshot.is_deleted == 0,
+                )
+                .order_by(RunStepSnapshot.step_index.asc(), RunStepSnapshot.create_time.asc(), RunStepSnapshot.id.asc())
+            )
+        ).all()
+    )
+    if len(snaps) <= 1:
+        return []
+    final_step = max(int(s.step_index) for s in snaps)
+    candidates = [s for s in snaps if int(s.step_index) < final_step and s.id != run_cp_id]
+    if not candidates:
+        return []
+    cand_ids = [s.id for s in candidates]
+    protected_ids: set[str] = set()
+    if session_table is not None:
+        for offset in range(0, len(cand_ids), _GC_IN_BATCH_SIZE):
+            batch = cand_ids[offset : offset + _GC_IN_BATCH_SIZE]
+            sess_rows = (
+                await db.execute(
+                    select(
+                        session_table.c.committed_checkpoint_id,
+                        session_table.c.source_checkpoint_id,
+                    ).where(
+                        session_table.c.tenant_id == tid,
+                        session_table.c.is_deleted == 0,
+                        or_(
+                            session_table.c.committed_checkpoint_id.in_(batch),
+                            session_table.c.source_checkpoint_id.in_(batch),
+                        ),
+                    )
+                )
+            ).all()
+            for committed_id, source_id in sess_rows:
+                if committed_id:
+                    protected_ids.add(str(committed_id))
+                if source_id:
+                    protected_ids.add(str(source_id))
+    for offset in range(0, len(cand_ids), _GC_IN_BATCH_SIZE):
+        batch = cand_ids[offset : offset + _GC_IN_BATCH_SIZE]
+        child_refs = (
+            await db.scalars(
+                select(RunStepSnapshot.parent_checkpoint_id).where(
+                    RunStepSnapshot.tenant_id == tid,
+                    RunStepSnapshot.is_deleted == 0,
+                    RunStepSnapshot.parent_checkpoint_id.in_(batch),
+                    or_(
+                        RunStepSnapshot.thread_id != thread_id,
+                        RunStepSnapshot.run_id != run_id,
+                    ),
+                )
+            )
+        ).all()
+        for parent_id in child_refs:
+            if parent_id:
+                protected_ids.add(str(parent_id))
+    return [s for s in candidates if s.id not in protected_ids]
 
 
 async def prune_terminal_step_snapshots(
@@ -222,118 +377,136 @@ async def prune_terminal_step_snapshots(
     *,
     retention_days: int = 7,
     limit: int = 100,
+    batch_size: int | None = None,
+    scan_limit: int | None = None,
+    delete_limit: int | None = None,
+    time_budget_seconds: float | None = _SNAPSHOT_GC_DEFAULT_TIME_BUDGET_SECONDS,
     archive_to_s3: bool = False,
+    archive_timeout_seconds: float = _SNAPSHOT_GC_DEFAULT_ARCHIVE_TIMEOUT_SECONDS,
     artifact_settings: ArtifactStorageSettings | None = None,
+    cursor_key: str = SNAPSHOT_GC_CURSOR_KEY,
 ) -> dict[str, int]:
-    """终态冷热分层 GC：清理超期终态运行的中间步骤快照与孤儿消息分块，严格保活终态快照、会话提交指针与被分叉快照。"""
+    """终态冷热分层 GC：分离扫描上限、删除上限与时间预算，按 (sort_ts, id) 持久化推进游标并回绕，归档无锁外置且删除前短事务统一锁序复核。"""
     if retention_days < 0:
         raise ValueError("保留天数不能为负数")
     if not 1 <= limit <= 1000:
         raise ValueError("无效的终态快照回收批量上限")
+    delete_cap = limit if delete_limit is None else int(delete_limit)
+    if not 1 <= delete_cap <= 1000:
+        raise ValueError("无效的终态快照删除上限")
+    scan_cap = max(delete_cap * 10, 500) if scan_limit is None else int(scan_limit)
+    if not 1 <= scan_cap <= 10000:
+        raise ValueError("无效的终态快照扫描上限")
+    page_size = limit if batch_size is None else int(batch_size)
+    if not 1 <= page_size <= 1000:
+        raise ValueError("无效的终态快照分页大小")
+    archive_timeout = max(0.05, float(archive_timeout_seconds))
+    deadline = (time.monotonic() + max(0.001, float(time_budget_seconds))) if time_budget_seconds is not None else None
 
     cutoff = shanghai_now(naive=True) - timedelta(days=retention_days)
-    grouped_candidates: dict[int, list[tuple[str, str, str | None]]] = {}
-    with system_cross_tenant_scope("worker_snapshot_gc"):
-        async with sessions() as db:
-            multi_snap_runs = (
-                select(RunStepSnapshot.run_id)
-                .where(RunStepSnapshot.is_deleted == 0)
-                .group_by(RunStepSnapshot.run_id)
-                .having(func.count(RunStepSnapshot.id) > 1)
-                .subquery()
-            )
-            stmt = (
-                select(AgentRun.id, AgentRun.tenant_id, AgentRun.thread_id, AgentRun.checkpoint_id)
-                .join(multi_snap_runs, multi_snap_runs.c.run_id == AgentRun.id)
-                .where(
+    stats = {
+        "runs_scanned": 0,
+        "runs_processed": 0,
+        "runs_skipped_protected": 0,
+        "runs_archive_failed": 0,
+        "snapshots_deleted": 0,
+        "chunks_deleted": 0,
+        "archived_runs": 0,
+        "wrapped": 0,
+    }
+    session_table = Base.metadata.tables.get("yp_agent_session")
+    sort_expr = func.coalesce(AgentRun.finished_at, AgentRun.update_time, type_=AgentRun.finished_at.type)
+
+    cursor = await load_snapshot_prune_cursor(sessions, cursor_key=cursor_key)
+    reached_end = False
+
+    while (
+        stats["runs_scanned"] < scan_cap
+        and stats["runs_processed"] < delete_cap
+        and (deadline is None or time.monotonic() < deadline)
+    ):
+        page_rows: list[tuple[str, int, str, str | None, datetime]] = []
+        with system_cross_tenant_scope("worker_snapshot_gc"):
+            async with sessions() as db:
+                multi_snap_runs = (
+                    select(RunStepSnapshot.run_id, RunStepSnapshot.thread_id)
+                    .where(RunStepSnapshot.is_deleted == 0)
+                    .group_by(RunStepSnapshot.run_id, RunStepSnapshot.thread_id)
+                    .having(func.count(RunStepSnapshot.id) > 1)
+                    .subquery()
+                )
+                conditions: list[Any] = [
                     AgentRun.state.in_(TERMINAL_STATES),
                     AgentRun.is_deleted == 0,
-                    or_(
-                        AgentRun.finished_at <= cutoff,
-                        and_(AgentRun.finished_at.is_(None), AgentRun.update_time <= cutoff),
-                    ),
-                )
-                .order_by(AgentRun.finished_at.asc(), AgentRun.id.asc())
-                .limit(limit)
-            )
-            for run_id, tid, thread_id, run_cp_id in (await db.execute(stmt)).all():
-                grouped_candidates.setdefault(int(tid), []).append((str(run_id), str(thread_id), run_cp_id))
-
-    stats = {"runs_processed": 0, "snapshots_deleted": 0, "chunks_deleted": 0, "archived_runs": 0}
-    session_table = Base.metadata.tables.get("yp_agent_session")
-
-    for tid, runs in grouped_candidates.items():
-        with tenant_scope(tid):
-            for run_id, thread_id, run_cp_id in runs:
-                async with sessions() as db:
-                    snaps = list(
-                        (
-                            await db.scalars(
-                                select(RunStepSnapshot)
-                                .where(
-                                    RunStepSnapshot.tenant_id == tid,
-                                    RunStepSnapshot.run_id == run_id,
-                                    RunStepSnapshot.is_deleted == 0,
-                                )
-                                .order_by(RunStepSnapshot.step_index.asc(), RunStepSnapshot.create_time.asc(), RunStepSnapshot.id.asc())
-                            )
-                        ).all()
+                    sort_expr <= cutoff,
+                ]
+                if cursor is not None:
+                    cursor_ts, cursor_id = cursor
+                    conditions.append(
+                        or_(
+                            sort_expr > cursor_ts,
+                            and_(sort_expr == cursor_ts, AgentRun.id > cursor_id),
+                        )
                     )
-                    if len(snaps) <= 1:
-                        continue
-                    final_step = max(int(s.step_index) for s in snaps)
-                    candidates = [s for s in snaps if int(s.step_index) < final_step and s.id != run_cp_id]
-                    if not candidates:
-                        continue
-                    cand_ids = [s.id for s in candidates]
-                    protected_ids: set[str] = set()
-                    if session_table is not None:
-                        for offset in range(0, len(cand_ids), _GC_IN_BATCH_SIZE):
-                            batch = cand_ids[offset : offset + _GC_IN_BATCH_SIZE]
-                            sess_rows = (
-                                await db.execute(
-                                    select(
-                                        session_table.c.committed_checkpoint_id,
-                                        session_table.c.source_checkpoint_id,
-                                    ).where(
-                                        session_table.c.tenant_id == tid,
-                                        session_table.c.is_deleted == 0,
-                                        or_(
-                                            session_table.c.committed_checkpoint_id.in_(batch),
-                                            session_table.c.source_checkpoint_id.in_(batch),
-                                        ),
-                                    )
-                                )
-                            ).all()
-                            for committed_id, source_id in sess_rows:
-                                if committed_id:
-                                    protected_ids.add(str(committed_id))
-                                if source_id:
-                                    protected_ids.add(str(source_id))
-                    for offset in range(0, len(cand_ids), _GC_IN_BATCH_SIZE):
-                        batch = cand_ids[offset : offset + _GC_IN_BATCH_SIZE]
-                        child_refs = (
-                            await db.scalars(
-                                select(RunStepSnapshot.parent_checkpoint_id).where(
-                                    RunStepSnapshot.tenant_id == tid,
-                                    RunStepSnapshot.is_deleted == 0,
-                                    RunStepSnapshot.parent_checkpoint_id.in_(batch),
-                                    or_(
-                                        RunStepSnapshot.thread_id != thread_id,
-                                        RunStepSnapshot.run_id != run_id,
-                                    ),
-                                )
-                            )
-                        ).all()
-                        for parent_id in child_refs:
-                            if parent_id:
-                                protected_ids.add(str(parent_id))
+                stmt = (
+                    select(
+                        AgentRun.id,
+                        AgentRun.tenant_id,
+                        AgentRun.thread_id,
+                        AgentRun.checkpoint_id,
+                        sort_expr.label("sort_ts"),
+                    )
+                    .join(
+                        multi_snap_runs,
+                        and_(
+                            multi_snap_runs.c.run_id == AgentRun.id,
+                            multi_snap_runs.c.thread_id == AgentRun.thread_id,
+                        ),
+                    )
+                    .where(*conditions)
+                    .order_by(sort_expr.asc(), AgentRun.id.asc())
+                    .limit(page_size)
+                )
+                for rid, tid, thread_id, run_cp_id, sort_ts in (await db.execute(stmt)).all():
+                    page_rows.append((str(rid), int(tid), str(thread_id), run_cp_id, sort_ts))
 
-                    prunable = [s for s in candidates if s.id not in protected_ids]
+        if not page_rows:
+            reached_end = True
+            break
+
+        exhausted_page = True
+        for run_id, tid, thread_id, run_cp_id, sort_ts in page_rows:
+            if (
+                stats["runs_scanned"] >= scan_cap
+                or stats["runs_processed"] >= delete_cap
+                or (deadline is not None and time.monotonic() >= deadline)
+            ):
+                exhausted_page = False
+                break
+
+            cursor = (sort_ts, run_id)
+            stats["runs_scanned"] += 1
+
+            with tenant_scope(tid):
+                archive_entries: list[dict[str, Any]] = []
+                candidate_versions: dict[str, datetime | None] = {}
+                candidate_version = ""
+                object_key = _snapshot_archive_object_key(tid, run_id)
+
+                async with sessions() as db:
+                    prunable = await _compute_prunable_snapshots(
+                        db,
+                        tid=tid,
+                        run_id=run_id,
+                        thread_id=thread_id,
+                        run_cp_id=run_cp_id,
+                        session_table=session_table,
+                    )
                     if not prunable:
+                        stats["runs_skipped_protected"] += 1
                         continue
-
-                    archive_entries: list[dict[str, Any]] = []
+                    candidate_versions = {s.id: s.update_time for s in prunable}
+                    candidate_version = _candidate_version_digest(prunable)
                     if archive_to_s3:
                         for snap in prunable:
                             msgs = await load_snapshot_messages(db, snap)
@@ -350,37 +523,89 @@ async def prune_terminal_step_snapshots(
                                 }
                             )
 
+                # 归档上传在任何数据库行锁之外执行；超时或失败保留源数据并在下轮以同一 object_key 重试
                 if archive_to_s3:
                     try:
-                        await _archive_prunable_snapshots_to_s3(
-                            artifact_settings,
-                            tenant_id=tid,
-                            run_id=run_id,
-                            thread_id=thread_id,
-                            entries=archive_entries,
+                        await asyncio.wait_for(
+                            _archive_prunable_snapshots_to_s3(
+                                artifact_settings,
+                                tenant_id=tid,
+                                run_id=run_id,
+                                thread_id=thread_id,
+                                entries=archive_entries,
+                                candidate_version=candidate_version,
+                                object_key=object_key,
+                            ),
+                            timeout=archive_timeout,
                         )
                         stats["archived_runs"] += 1
                     except Exception as exc:
-                        logger.warning("运行 {} 中间快照归档 S3 失败，跳过本次清理：{}", run_id, type(exc).__name__)
+                        stats["runs_archive_failed"] += 1
+                        logger.warning(
+                            "运行 {} 中间快照归档 S3 失败（key={} version={}），保留源数据等待重试：{}",
+                            run_id,
+                            object_key,
+                            candidate_version,
+                            type(exc).__name__,
+                        )
                         continue
 
-                prunable_ids = [s.id for s in prunable]
-                candidate_seqs = {int(seq) for s in prunable if isinstance(s.message_refs_json, list) for seq in s.message_refs_json}
+                # 删除前短事务内按与 fork_checkpoint_state 一致的锁序锁定 AgentRun 并全量复核终态/恢复点/分叉/版本
+                deleted_snaps = 0
+                deleted_chunks = 0
                 async with sessions.begin() as db:
-                    deleted_snaps = 0
-                    for offset in range(0, len(prunable_ids), _GC_IN_BATCH_SIZE):
-                        batch = prunable_ids[offset : offset + _GC_IN_BATCH_SIZE]
+                    locked_run = await db.scalar(
+                        select(AgentRun)
+                        .where(AgentRun.id == run_id, AgentRun.tenant_id == tid)
+                        .with_for_update()
+                    )
+                    if locked_run is None or locked_run.is_deleted != 0 or locked_run.state not in TERMINAL_STATES:
+                        stats["runs_skipped_protected"] += 1
+                        continue
+
+                    fresh_prunable = await _compute_prunable_snapshots(
+                        db,
+                        tid=tid,
+                        run_id=run_id,
+                        thread_id=thread_id,
+                        run_cp_id=locked_run.checkpoint_id,
+                        session_table=session_table,
+                    )
+                    verified_prunable = [
+                        snap
+                        for snap in fresh_prunable
+                        if snap.id in candidate_versions and snap.update_time == candidate_versions[snap.id]
+                    ]
+                    if not verified_prunable:
+                        stats["runs_skipped_protected"] += 1
+                        continue
+
+                    verified_ids = [s.id for s in verified_prunable]
+                    candidate_seqs = {
+                        int(seq)
+                        for s in verified_prunable
+                        if isinstance(s.message_refs_json, list)
+                        for seq in s.message_refs_json
+                    }
+                    for offset in range(0, len(verified_ids), _GC_IN_BATCH_SIZE):
+                        batch = verified_ids[offset : offset + _GC_IN_BATCH_SIZE]
                         res = await db.execute(
                             delete(RunStepSnapshot).where(
                                 RunStepSnapshot.tenant_id == tid,
                                 RunStepSnapshot.run_id == run_id,
+                                RunStepSnapshot.thread_id == thread_id,
                                 RunStepSnapshot.id.in_(batch),
                             )
                         )
                         deleted_snaps += int(res.rowcount or 0)
 
-                    deleted_chunks = 0
                     if candidate_seqs:
+                        bind = db.get_bind()
+                        if bind is not None and bind.dialect.name == "postgresql":
+                            await db.execute(
+                                text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
+                                {"lock_key": f"thread_chunk:{tid}:{thread_id}"},
+                            )
                         live_ref_rows = (
                             await db.scalars(
                                 select(RunStepSnapshot.message_refs_json).where(
@@ -408,6 +633,18 @@ async def prune_terminal_step_snapshots(
                     stats["runs_processed"] += 1
                     stats["snapshots_deleted"] += deleted_snaps
                     stats["chunks_deleted"] += deleted_chunks
+                else:
+                    stats["runs_skipped_protected"] += 1
+
+        if exhausted_page and len(page_rows) < page_size:
+            reached_end = True
+            break
+
+    if reached_end:
+        await save_snapshot_prune_cursor(sessions, None, cursor_key=cursor_key)
+        stats["wrapped"] = 1
+    elif cursor is not None:
+        await save_snapshot_prune_cursor(sessions, cursor, cursor_key=cursor_key)
     return stats
 
 

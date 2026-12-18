@@ -783,7 +783,17 @@ async def fork_checkpoint_state(
     expected_run_id: str | None = None,
     allow_intermediate: bool = False,
 ) -> tuple[str, list[ModelMessage]]:
-    """在同一数据库事务内从源步骤快照克隆完整消息与技能激活状态到新线程。"""
+    """在同一数据库事务内按统一锁序（AgentSession -> AgentRun -> RunStepSnapshot）克隆源步骤快照到新线程。"""
+    lock_run_id = expected_run_id
+    if lock_run_id is None:
+        lock_run_id = await db.scalar(
+            select(RunStepSnapshot.run_id).where(
+                RunStepSnapshot.id == source_checkpoint_id,
+                RunStepSnapshot.is_deleted == 0,
+            )
+        )
+    if lock_run_id is not None:
+        await db.scalar(select(AgentRun.id).where(AgentRun.id == lock_run_id).with_for_update())
     snap = await load_step_snapshot(db, source_checkpoint_id, thread_id=source_thread_id)
     if snap is None or snap.pending_interrupt_json is not None or (expected_run_id is not None and snap.run_id != expected_run_id):
         raise ValueError("来源终态检查点不可用或状态不完整")
