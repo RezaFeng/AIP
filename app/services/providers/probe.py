@@ -17,6 +17,7 @@ from pydantic_ai.settings import ModelSettings
 from app.core.enums.model import ModelKind, ModelProbeFailure
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.schemas.provider import ConnectionTestOut, ModelTestOut
+from app.services.providers.auth import AuthSigner
 from app.services.providers.client_pool import TransportProfile, get_provider_client_pool
 from app.services.providers.dialects import (
     ModelCircuitOpenError, ProviderConnectionError, ProviderStatusError, ProviderTimeoutError, public_reasoning_text,
@@ -82,9 +83,8 @@ async def probe_provider(provider: ProviderConnection, client: httpx.AsyncClient
         connect_timeout_seconds=connect_timeout,
         first_token_timeout_seconds=first_token_timeout,
         stream_idle_timeout_seconds=stream_idle_timeout,
+        provider_version=int(getattr(provider, "version", 0) or 0),
     )
-    active_client = client or pool.get_client(profile)
-    signer = pool.get_signer(int(provider.id or 0), provider.auth_type, provider.auth_config, provider.encrypted_credentials)
     url = f"{provider.base_url.rstrip('/')}/models"
 
     def _fail(reason: str, status: int | None = None) -> ConnectionTestOut:
@@ -92,7 +92,7 @@ async def probe_provider(provider: ProviderConnection, client: httpx.AsyncClient
             available=False, latency_ms=round((time.perf_counter() - started) * 1000), upstream_status_code=status, failure=reason  # ty: ignore[invalid-argument-type]
         )
 
-    try:
+    async def _run_probe(active_client: httpx.AsyncClient, signer: AuthSigner) -> ConnectionTestOut:
         headers = await signer.sign("GET", url, {"Accept": "application/json"}, b"", client=active_client)
         response = await active_client.get(url, headers=headers, timeout=float(min(first_token_timeout, 30)))
         status = response.status_code
@@ -132,6 +132,25 @@ async def probe_provider(provider: ProviderConnection, client: httpx.AsyncClient
             models=model_ids,
             model_names=model_names,
         )
+
+    try:
+        if client is not None:
+            signer = pool.get_signer(
+                int(provider.id or 0),
+                provider.auth_type,
+                provider.auth_config,
+                provider.encrypted_credentials,
+                provider_version=profile.provider_version,
+            )
+            return await _run_probe(client, signer)
+        async with pool.borrow(
+            profile,
+            auth_type=provider.auth_type,
+            auth_config=provider.auth_config,
+            encrypted_credentials=provider.encrypted_credentials,
+        ) as lease:
+            assert lease.signer is not None
+            return await _run_probe(lease.client, lease.signer)
     except httpx.TimeoutException:
         return _fail("timeout")
     except httpx.RequestError:

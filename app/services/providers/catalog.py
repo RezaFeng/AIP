@@ -1189,7 +1189,12 @@ async def update_provider(
     else:
         await _persist()
 
-    get_provider_client_pool().invalidate(provider.id)
+    abort_active = bool(creds_changed or provider.status == 0)
+    await get_provider_client_pool().invalidate_async(
+        provider.id,
+        abort_active=abort_active,
+        reason="credentials_revoked" if abort_active else "config_changed",
+    )
     return _serialize_provider(provider, actor=actor)
 
 
@@ -1267,7 +1272,11 @@ async def deactivate_provider(
     else:
         audit(db, "provider.deactivated", actor_id=actor_id, target_id=provider.id)
         await commit_catalog(db)
-    get_provider_client_pool().invalidate(provider.id)
+    await get_provider_client_pool().invalidate_async(
+        provider.id,
+        abort_active=True,
+        reason="provider_deactivated",
+    )
     return ProviderDeactivateOut(
         provider_id=provider.id,
         status=0,
@@ -1307,7 +1316,11 @@ async def delete_provider(
     else:
         audit(db, "provider.deleted", actor_id=actor_id, target_id=provider.id)
         await db.commit()
-    get_provider_client_pool().invalidate(provider.id)
+    await get_provider_client_pool().invalidate_async(
+        provider.id,
+        abort_active=True,
+        reason="provider_deleted",
+    )
 
 
 async def test_provider_connection(
