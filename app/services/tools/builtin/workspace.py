@@ -33,8 +33,15 @@ from app.services.artifacts.store import (
     stage_generated_artifact_from_path,
 )
 from app.services.providers.availability import effective_capabilities
-from app.services.sandbox.contract import MAX_WORKSPACE_IMAGE_BYTES, SandboxExecutionError, normalize_workspace_relpath
-from app.services.sandbox.sessions import SandboxSessionManager
+from app.services.sandbox.contract import (
+    MAX_WORKSPACE_IMAGE_BYTES,
+    MountPlan,
+    SandboxExecutionError,
+    normalize_workspace_relpath,
+    resolve_effective_workspace_mode,
+    resolve_mount_plan,
+)
+from app.services.sandbox.sessions import SandboxSessionManager, resolve_sandbox_scope
 from app.services.sandbox.workspace import (
     SandboxWorkspaceBackend,
     SandboxWorkspaceCapability,
@@ -61,9 +68,38 @@ _WORKSPACE_ALLOWED_PATTERNS = ("workspace", "workspace/**", "input", "input/**",
 _WORKSPACE_READONLY_PATTERNS = ("input", "input/**", "skills", "skills/**", "**/.pydantic-ai-harness/**")
 
 
-def is_readonly_workspace_run(run: AgentRun) -> bool:
-    """判断运行是否处于工作区只读模式（结构化剥离写/改/删与发布能力）。"""
-    return run.workspace_mode == AgentWorkspaceMode.READONLY.value
+def is_readonly_workspace_run(run: AgentRun, *, delegation_workspace_mode: str | None = None) -> bool:
+    """判断运行是否处于工作区只读模式（与 MountPlan 及工具授权共用同一求值规则）。"""
+    return (
+        resolve_effective_workspace_mode(
+            getattr(run, "workspace_mode", None),
+            delegation_workspace_mode=delegation_workspace_mode,
+        )
+        == AgentWorkspaceMode.READONLY.value
+    )
+
+
+def resolve_tool_mount_plan(run: AgentRun, *, context: ToolSourceContext) -> MountPlan:
+    """从 ToolSourceContext 构造唯一 MountPlan，保证工作区工具授权、代码执行工具授权与底层挂载一致。"""
+    delegation_ws = context.policy_facts.delegation_workspace_mode if context.policy_facts is not None else None
+    if context.sandbox_manager is not None:
+        return context.sandbox_manager.resolve_run_mount_plan(
+            run,
+            context.settings,
+            delegation_workspace_mode=delegation_ws,
+        )
+    scope = resolve_sandbox_scope(run, delegation_workspace_mode=delegation_ws)
+    return resolve_mount_plan(
+        tenant_id=scope.tenant_id,
+        scope_key=scope.scope_key,
+        workspace_mode=getattr(run, "workspace_mode", None),
+        delegation_workspace_mode=delegation_ws,
+        settings=context.settings.code_sandbox,
+        workspace_source_scope_key=scope.readonly_source_scope_key,
+        run_timeout_seconds=getattr(run, "tool_timeout_seconds", None),
+        persistent=scope.persistent,
+        has_parent_fork=scope.parent_scope_key is not None,
+    )
 
 
 def has_ephemeral_workspace_acquired(capabilities: Sequence[AbstractCapability[Any]]) -> bool:
@@ -551,18 +587,18 @@ def move_workspace_file_tool(context: ToolContext) -> Tool[Any]:
             raise ModelRetry(f"工作区源文件不存在：{src_rel}") from None
         except ValueError as exc:
             raise ModelRetry(str(exc)) from None
-        return json.dumps(
-            {
-                "moved": True,
-                "source_path": src_rel,
-                "source_workspace_path": src_ws,
-                "destination_path": dst_rel,
-                "destination_workspace_path": dst_ws,
-                "byte_size": byte_size,
-                "overwrite": overwrite,
-            },
-            ensure_ascii=False,
-        )
+        result_payload: dict[str, Any] = {
+            "moved": True,
+            "source_path": src_rel,
+            "source_workspace_path": src_ws,
+            "destination_path": dst_rel,
+            "destination_workspace_path": dst_ws,
+            "byte_size": byte_size,
+            "overwrite": overwrite,
+        }
+        if dst_rel.startswith("output/"):
+            result_payload["output_path"] = dst_rel
+        return json.dumps(result_payload, ensure_ascii=False)
 
     return make_native_tool(
         name=_MOVE_WORKSPACE_ENTRY.model_name,
@@ -684,13 +720,17 @@ class WorkspaceToolSource:
             return ()
         if context.sandbox_manager is None:
             return ()
-        readonly = is_readonly_workspace_run(run)
+        plan = resolve_tool_mount_plan(run, context=context)
+        readonly = plan.workspace_mount.read_only
+        delegation_ws = context.policy_facts.delegation_workspace_mode if context.policy_facts is not None else None
         supports_vision = ModelCapability.VISION in effective_capabilities(context.model)
         backend = SandboxWorkspaceBackend(
             manager=context.sandbox_manager,
             sessions=context.sessions,
             run=run,
             settings=context.settings,
+            delegation_workspace_mode=delegation_ws,
+            mount_plan=plan,
         )
         skill_path_authority = await resolve_run_skill_path_authority(db, run)
         workspace = wrap_run_workspace(
@@ -718,7 +758,8 @@ class WorkspaceToolSource:
     async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
         if not await has_workspace_file_access(db, run, context=context):
             return ()
-        readonly = is_readonly_workspace_run(run)
+        plan = resolve_tool_mount_plan(run, context=context)
+        readonly = not plan.allow_workspace_write_tools
         specs: list[ToolSpec] = [
             build_tool_spec(
                 ToolDefinition(

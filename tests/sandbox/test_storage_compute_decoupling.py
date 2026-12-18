@@ -104,6 +104,22 @@ class _CountingVolumeBackend:
     def resolve_workspace_host_dir(self, scope_key: str) -> Path:
         return self._ws_root / scope_workspace_subpath(scope_key)
 
+    @property
+    def capabilities(self):
+        from app.services.sandbox.contract import BackendCapabilities
+
+        return BackendCapabilities(
+            backend_name=self.backend_name,
+            supports_readonly_workspace=True,
+            supports_readonly_input=True,
+            supports_network_deny=True,
+            supports_native_skill_mounts=True,
+            supports_persistent_workspace_volumes=True,
+            supports_background_commands=True,
+            supports_pid_isolation=True,
+            supports_resource_limits=True,
+        )
+
     async def create_session_sandbox(
         self,
         *,
@@ -112,8 +128,12 @@ class _CountingVolumeBackend:
         skill_mounts: Sequence[SandboxSkillMount] = (),
         resource_spec: SandboxResourceSpec | None = None,
         lease_id: int | None = None,
+        workspace_readonly: bool = False,
+        workspace_source_scope_key: str | None = None,
+        mount_plan=None,
+        **_extra,
     ) -> _CountingVolumeInstance:
-        del ttl_seconds, skill_mounts, resource_spec
+        del ttl_seconds, skill_mounts, resource_spec, workspace_readonly, workspace_source_scope_key, mount_plan, _extra
         self._seq += 1
         sid = f"sbx-cnt-{self._seq}"
         ws_dir = self.resolve_workspace_host_dir(scope_key)

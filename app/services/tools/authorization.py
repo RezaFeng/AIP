@@ -35,6 +35,7 @@ from app.core.settings import AppSettings
 from app.models.auth import Admin
 from app.models.run import AgentRun
 from app.services.agents.service import can_execute_run_agent
+from app.services.sandbox.contract import resolve_effective_workspace_mode
 
 HARD_APPROVAL_CONSTRAINTS: frozenset[str] = frozenset(
     {
@@ -259,14 +260,15 @@ def compose_tool_authorization(
             message="缺少有效的工具执行凭据或未授权借用凭据",
         )
 
-    # 工作区只读硬边界：对沙箱写工具无条件拒绝
+    # 工作区只读硬边界：与 MountPlan 共用 resolve_effective_workspace_mode 决策，对沙箱写工具无条件拒绝
     if (
         definition.action_domain == ToolActionDomain.EPHEMERAL_SANDBOX
         and definition.effect == ToolEffect.WRITE
-        and (
-            principal.resource_scope.workspace_mode == AgentWorkspaceMode.READONLY.value
-            or facts.delegation_workspace_mode == AgentWorkspaceMode.READONLY.value
+        and resolve_effective_workspace_mode(
+            principal.resource_scope.workspace_mode,
+            delegation_workspace_mode=facts.delegation_workspace_mode,
         )
+        == AgentWorkspaceMode.READONLY.value
     ):
         return ToolAuthorizationDecision(
             outcome=ToolAuthOutcome.DENY,

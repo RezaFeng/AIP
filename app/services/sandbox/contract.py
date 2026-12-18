@@ -5,9 +5,11 @@ import io
 import os
 from pathlib import Path
 import shutil
+import socket
 import tarfile
-from typing import Protocol, runtime_checkable
+from typing import Literal, Protocol, runtime_checkable
 
+from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.run import RunCallFailure
 from app.core.settings import CodeSandboxSettings
 
@@ -46,6 +48,30 @@ class SandboxExecutionError(ValueError):
 
 class SandboxConfigurationError(ValueError):
     pass
+
+
+class WorkspaceVersionConflictError(ValueError):
+    """工作区基础版本冲突（多进程或并发修改推进了已提交版本，拒绝静默覆盖）。"""
+
+    def __init__(self, message: str, *, expected_version: int, actual_version: int) -> None:
+        super().__init__(message)
+        self.expected_version = expected_version
+        self.actual_version = actual_version
+
+
+class WorkspaceUnrecoverableError(SandboxExecutionError):
+    """持久化工作区在当前节点缺少本地卷且无可用恢复源，拒绝用空目录覆盖旧版本。"""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(RunCallFailure.REMOTE_ERROR, message)
+
+
+def current_sandbox_node_id() -> str:
+    """返回当前工作节点的持久化卷亲和标识（优先 Y_POINT_NODE_ID，默认宿主机名）。"""
+    explicit = os.environ.get("Y_POINT_NODE_ID", "").strip()
+    if explicit:
+        return explicit[:128]
+    return (socket.gethostname() or "local-node")[:128]
 
 
 class SandboxCommandTimeoutError(TimeoutError):
@@ -266,6 +292,167 @@ class SandboxResourceSpec:
     memory_mib: int
 
 
+WorkspaceModeLiteral = Literal["shared", "isolated", "readonly"]
+WorkspaceRecoverySource = Literal["local_volume", "snapshot_blob", "parent_fork", "ephemeral"]
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceModePolicy:
+    """shared / isolated / readonly 三种工作区模式的兼容与能力矩阵项。"""
+
+    mode: WorkspaceModeLiteral
+    workspace_writable: bool
+    isolated_from_parent: bool
+    parent_sees_uncommitted: bool
+    requires_explicit_commit: bool
+    allows_write_tools: bool
+    allows_shell_tools: bool
+    allows_deliverable_publish: bool
+    allowed_in_space_subagent: bool
+    recommended_for: str
+
+
+WORKSPACE_MODE_MATRIX: dict[WorkspaceModeLiteral, WorkspaceModePolicy] = {
+    "shared": WorkspaceModePolicy(
+        mode="shared",
+        workspace_writable=True,
+        isolated_from_parent=False,
+        parent_sees_uncommitted=True,
+        requires_explicit_commit=False,
+        allows_write_tools=True,
+        allows_shell_tools=True,
+        allows_deliverable_publish=True,
+        allowed_in_space_subagent=False,
+        recommended_for="单人会话主运行或经范围审核的显式共享写入协作",
+    ),
+    "isolated": WorkspaceModePolicy(
+        mode="isolated",
+        workspace_writable=True,
+        isolated_from_parent=True,
+        parent_sees_uncommitted=False,
+        requires_explicit_commit=True,
+        allows_write_tools=True,
+        allows_shell_tools=True,
+        allows_deliverable_publish=True,
+        allowed_in_space_subagent=True,
+        recommended_for="生成型子任务、批处理每项唯一范围及协作空间任务",
+    ),
+    "readonly": WorkspaceModePolicy(
+        mode="readonly",
+        workspace_writable=False,
+        isolated_from_parent=True,
+        parent_sees_uncommitted=False,
+        requires_explicit_commit=False,
+        allows_write_tools=False,
+        allows_shell_tools=False,
+        allows_deliverable_publish=False,
+        allowed_in_space_subagent=True,
+        recommended_for="分析型、审阅型和只读检索子任务",
+    ),
+}
+
+
+def resolve_effective_workspace_mode(
+    run_workspace_mode: str | None,
+    *,
+    delegation_workspace_mode: str | None = None,
+) -> WorkspaceModeLiteral:
+    """统一求值有效工作区模式：任何 readonly 约束或未知值均 fail-closed 收紧为 readonly。"""
+    raw_run = str(run_workspace_mode or AgentWorkspaceMode.SHARED.value).strip().lower()
+    raw_del = str(delegation_workspace_mode).strip().lower() if delegation_workspace_mode is not None else None
+    valid = {AgentWorkspaceMode.SHARED.value, AgentWorkspaceMode.ISOLATED.value, AgentWorkspaceMode.READONLY.value}
+    if raw_run not in valid:
+        return "readonly"
+    if raw_del is not None:
+        if raw_del not in valid or raw_del == AgentWorkspaceMode.READONLY.value:
+            return "readonly"
+    if raw_run == AgentWorkspaceMode.READONLY.value:
+        return "readonly"
+    if raw_run == AgentWorkspaceMode.ISOLATED.value:
+        return "isolated"
+    return "shared"
+
+
+@dataclass(frozen=True, slots=True)
+class MountEntry:
+    """单个挂载点声明（源、目标、读写权限与容量约束）。"""
+
+    name: Literal["workspace", "input", "skills", "tmp"]
+    target: str
+    source: str | None
+    read_only: bool
+    max_bytes: int | None = None
+    max_files: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ResourceLimits:
+    """沙箱计算与存储资源上限。"""
+
+    cpus: float
+    memory_mib: int
+    timeout_seconds: int
+    max_open_files: int
+    max_processes: int
+    max_workspace_bytes: int
+    max_workspace_files: int
+    max_input_bytes: int
+    tmp_max_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class BackendCapabilities:
+    """沙箱计算后端显式能力声明（缺失必需隔离能力时 fail-closed 拒绝，禁止签名探测悄悄降级）。"""
+
+    backend_name: str
+    supports_readonly_workspace: bool
+    supports_readonly_input: bool
+    supports_network_deny: bool
+    supports_native_skill_mounts: bool
+    supports_persistent_workspace_volumes: bool
+    supports_background_commands: bool
+    supports_pid_isolation: bool
+    supports_resource_limits: bool
+    supports_mount_plan: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class MountPlan:
+    """单次 Attempt 的权威挂载计划与衍生工具授权决策（挂载与工具授权同源）。"""
+
+    tenant_id: int
+    scope_key: str
+    workspace_mode: WorkspaceModeLiteral
+    workspace_mount: MountEntry
+    input_mount: MountEntry
+    skills_mount: MountEntry
+    tmp_mount: MountEntry
+    skill_mounts: tuple[SandboxSkillMount, ...]
+    network_deny: bool
+    limits: ResourceLimits
+    resource_spec: SandboxResourceSpec
+    node_affinity: str | None
+    recovery_source: WorkspaceRecoverySource
+    require_readonly_workspace_enforcement: bool
+    require_readonly_input_enforcement: bool
+    require_network_deny_enforcement: bool
+    allow_workspace_write_tools: bool
+    allow_shell_tools: bool
+    allow_deliverable_publish: bool
+    allow_background_commands: bool
+    workspace_source_scope_key: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceCommitResult:
+    """工作区显式提交或受控写入推进后的不可变版本结果。"""
+
+    version: int
+    manifest_sha256: str
+    output_paths: tuple[str, ...]
+    node_id: str | None = None
+
+
 def resolve_sandbox_resource_spec(
     settings: CodeSandboxSettings,
     *,
@@ -286,10 +473,146 @@ def resolve_sandbox_resource_spec(
     )
 
 
+def resolve_mount_plan(
+    *,
+    tenant_id: int,
+    scope_key: str,
+    workspace_mode: str | None,
+    settings: CodeSandboxSettings,
+    delegation_workspace_mode: str | None = None,
+    workspace_source_scope_key: str | None = None,
+    skill_mounts: Sequence[SandboxSkillMount] = (),
+    input_bytes: int = 0,
+    run_timeout_seconds: int | None = None,
+    persistent: bool = True,
+    has_parent_fork: bool = False,
+    backend_capabilities: BackendCapabilities | None = None,
+    node_affinity: str | None = None,
+    network_deny_override: bool | None = None,
+) -> MountPlan:
+    """从有效授权与后端能力统一解析 MountPlan，使工具授权与底层挂载源自同一个决策。"""
+    eff_mode = resolve_effective_workspace_mode(
+        workspace_mode,
+        delegation_workspace_mode=delegation_workspace_mode,
+    )
+    policy = WORKSPACE_MODE_MATRIX[eff_mode]
+    resource_spec = resolve_sandbox_resource_spec(settings, input_bytes=input_bytes)
+    sandbox_cap = max(1, int(settings.timeout_seconds))
+    eff_timeout = (
+        min(max(1, int(run_timeout_seconds)), sandbox_cap)
+        if isinstance(run_timeout_seconds, int) and run_timeout_seconds > 0
+        else sandbox_cap
+    )
+    network_deny = bool(settings.enable_network_deny_policy) if network_deny_override is None else bool(network_deny_override)
+    persistent_volumes = bool(
+        backend_capabilities.supports_persistent_workspace_volumes
+        if backend_capabilities is not None
+        else bool(settings.workspace_dir.strip())
+    )
+    if not persistent:
+        recovery_source: WorkspaceRecoverySource = "ephemeral"
+    elif persistent_volumes:
+        recovery_source = "local_volume"
+    elif has_parent_fork:
+        recovery_source = "parent_fork"
+    else:
+        recovery_source = "snapshot_blob"
+
+    allow_bg = bool(
+        policy.allows_shell_tools
+        and (
+            backend_capabilities.supports_background_commands
+            if backend_capabilities is not None
+            else (settings.backend.strip().lower() != "bwrap" and bool(settings.service_url.strip()))
+        )
+    )
+    resolved_node = node_affinity or (current_sandbox_node_id() if persistent_volumes else None)
+    ws_source = workspace_source_scope_key or scope_key
+    limits = ResourceLimits(
+        cpus=resource_spec.cpus,
+        memory_mib=resource_spec.memory_mib,
+        timeout_seconds=eff_timeout,
+        max_open_files=512,
+        max_processes=256,
+        max_workspace_bytes=max(1, int(settings.workspace_max_bytes)),
+        max_workspace_files=max(1, int(settings.workspace_max_files)),
+        max_input_bytes=max(1, int(settings.max_input_bytes)),
+        tmp_max_bytes=min(max(64 * 1024 * 1024, int(settings.workspace_max_bytes)), 1024 * 1024 * 1024),
+    )
+    return MountPlan(
+        tenant_id=int(tenant_id),
+        scope_key=scope_key,
+        workspace_mode=eff_mode,
+        workspace_mount=MountEntry(
+            name="workspace",
+            target="/workspace",
+            source=ws_source,
+            read_only=not policy.workspace_writable,
+            max_bytes=limits.max_workspace_bytes,
+            max_files=limits.max_workspace_files,
+        ),
+        input_mount=MountEntry(
+            name="input",
+            target="/input",
+            source=f"inputs:{scope_key}",
+            read_only=True,
+            max_bytes=limits.max_input_bytes,
+        ),
+        skills_mount=MountEntry(
+            name="skills",
+            target="/skills",
+            source="skills:cas" if skill_mounts else None,
+            read_only=True,
+        ),
+        tmp_mount=MountEntry(
+            name="tmp",
+            target="/tmp",
+            source="tmpfs",
+            read_only=False,
+            max_bytes=limits.tmp_max_bytes,
+        ),
+        skill_mounts=tuple(skill_mounts),
+        network_deny=network_deny,
+        limits=limits,
+        resource_spec=resource_spec,
+        node_affinity=resolved_node,
+        recovery_source=recovery_source,
+        require_readonly_workspace_enforcement=not policy.workspace_writable,
+        require_readonly_input_enforcement=True,
+        require_network_deny_enforcement=network_deny,
+        allow_workspace_write_tools=policy.allows_write_tools,
+        allow_shell_tools=policy.allows_shell_tools,
+        allow_deliverable_publish=policy.allows_deliverable_publish,
+        allow_background_commands=allow_bg,
+        workspace_source_scope_key=workspace_source_scope_key,
+    )
+
+
+def validate_mount_plan_against_capabilities(plan: MountPlan, capabilities: BackendCapabilities) -> None:
+    """核验后端实际能力是否满足 MountPlan 声明的全部必需隔离约束，不满足时 fail-closed 拒绝。"""
+    if not capabilities.supports_mount_plan:
+        raise SandboxConfigurationError(f"沙箱后端 {capabilities.backend_name} 不支持受控 MountPlan，拒绝启动")
+    if plan.require_readonly_workspace_enforcement and not capabilities.supports_readonly_workspace:
+        raise SandboxConfigurationError(
+            f"沙箱后端 {capabilities.backend_name} 无法提供只读 /workspace 隔离保证，拒绝降级为可写挂载"
+        )
+    if plan.require_readonly_input_enforcement and not capabilities.supports_readonly_input:
+        raise SandboxConfigurationError(
+            f"沙箱后端 {capabilities.backend_name} 无法提供只读 /input 隔离保证，拒绝启动"
+        )
+    if plan.require_network_deny_enforcement and not capabilities.supports_network_deny:
+        raise SandboxConfigurationError(
+            f"沙箱后端 {capabilities.backend_name} 无法满足无外网隔离约束（network_deny=True），拒绝启动"
+        )
+
+
 @runtime_checkable
 class SandboxBackend(Protocol):
     backend_name: str
     supports_background_commands: bool
+
+    @property
+    def capabilities(self) -> BackendCapabilities: ...
 
     async def create_session_sandbox(
         self,
@@ -301,6 +624,7 @@ class SandboxBackend(Protocol):
         lease_id: int | None = None,
         workspace_readonly: bool = False,
         workspace_source_scope_key: str | None = None,
+        mount_plan: MountPlan | None = None,
     ) -> SandboxInstance: ...
 
     async def connect_session_sandbox(self, sandbox_id: str) -> SandboxInstance | None: ...

@@ -42,3 +42,20 @@ class SandboxLease(CustomBaseModel):
         nullable=True,
         comment="沙箱进入 provisioning 预创建状态的时间戳",
     )
+    workspace_version: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+        comment="工作区已提交单调版本号（用于跨进程提交检查与跨节点恢复校验）",
+    )
+    workspace_node_id: Mapped[str | None] = mapped_column(
+        String(128),
+        nullable=True,
+        comment="本地持久化工作区卷所在宿主节点亲和标识",
+    )
+    workspace_manifest_sha256: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
+        comment="工作区最近一次已提交内容清单 SHA-256 摘要",
+    )

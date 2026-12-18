@@ -158,6 +158,22 @@ class _RecordingSandboxBackend:
         self.instances: dict[str, _RecordingSandboxInstance] = {}
         self._seq = 0
 
+    @property
+    def capabilities(self):
+        from app.services.sandbox.contract import BackendCapabilities
+
+        return BackendCapabilities(
+            backend_name=self.backend_name,
+            supports_readonly_workspace=True,
+            supports_readonly_input=True,
+            supports_network_deny=True,
+            supports_native_skill_mounts=False,
+            supports_persistent_workspace_volumes=False,
+            supports_background_commands=True,
+            supports_pid_isolation=True,
+            supports_resource_limits=True,
+        )
+
     async def create_session_sandbox(
         self,
         *,
@@ -165,8 +181,13 @@ class _RecordingSandboxBackend:
         ttl_seconds: int,
         skill_mounts=(),
         resource_spec: SandboxResourceSpec | None = None,
+        lease_id: int | None = None,
+        workspace_readonly: bool = False,
+        workspace_source_scope_key: str | None = None,
+        mount_plan=None,
+        **_extra,
     ) -> _RecordingSandboxInstance:
-        del ttl_seconds, skill_mounts
+        del ttl_seconds, skill_mounts, lease_id, workspace_readonly, workspace_source_scope_key, mount_plan, _extra
         self._seq += 1
         sid = f"rec-{self._seq}"
         inst = _RecordingSandboxInstance(sid, scope_key)

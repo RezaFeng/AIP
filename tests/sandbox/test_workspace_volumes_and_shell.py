@@ -157,6 +157,22 @@ class _PersistentVolumeFakeBackend:
     def resolve_workspace_host_dir(self, scope_key: str) -> Path:
         return self.ws_root / scope_workspace_subpath(scope_key)
 
+    @property
+    def capabilities(self):
+        from app.services.sandbox.contract import BackendCapabilities
+
+        return BackendCapabilities(
+            backend_name=self.backend_name,
+            supports_readonly_workspace=True,
+            supports_readonly_input=True,
+            supports_network_deny=True,
+            supports_native_skill_mounts=bool(getattr(self, "supports_native_skill_mounts", False)),
+            supports_persistent_workspace_volumes=True,
+            supports_background_commands=True,
+            supports_pid_isolation=True,
+            supports_resource_limits=True,
+        )
+
     async def create_session_sandbox(
         self,
         *,
@@ -164,8 +180,13 @@ class _PersistentVolumeFakeBackend:
         ttl_seconds: int,
         skill_mounts: Sequence[SandboxSkillMount] = (),
         resource_spec: SandboxResourceSpec | None = None,
+        lease_id: int | None = None,
+        workspace_readonly: bool = False,
+        workspace_source_scope_key: str | None = None,
+        mount_plan=None,
+        **_extra,
     ) -> _PersistentVolumeFakeInstance:
-        del ttl_seconds, skill_mounts, resource_spec
+        del ttl_seconds, skill_mounts, resource_spec, lease_id, workspace_readonly, workspace_source_scope_key, mount_plan, _extra
         ws_dir = self.resolve_workspace_host_dir(scope_key)
         (ws_dir / "output").mkdir(parents=True, exist_ok=True)
         sid = f"sbx-pvol-{len(self.created) + 1}"
@@ -475,12 +496,21 @@ async def test_code_execution_workspace_changed_files_and_input_hydration(tmp_pa
                 ttl_seconds: int,
                 skill_mounts=(),
                 resource_spec: SandboxResourceSpec | None = None,
+                lease_id: int | None = None,
+                workspace_readonly: bool = False,
+                workspace_source_scope_key: str | None = None,
+                mount_plan=None,
+                **_extra,
             ):
                 inst = await super().create_session_sandbox(
                     scope_key=scope_key,
                     ttl_seconds=ttl_seconds,
                     skill_mounts=skill_mounts,
                     resource_spec=resource_spec,
+                    lease_id=lease_id,
+                    workspace_readonly=workspace_readonly,
+                    workspace_source_scope_key=workspace_source_scope_key,
+                    mount_plan=mount_plan,
                 )
                 orig_exec = inst.exec_python
 

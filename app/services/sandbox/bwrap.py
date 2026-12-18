@@ -21,6 +21,8 @@ from app.services.sandbox.contract import (
     MAX_STDOUT_BYTES,
     MAX_WORKSPACE_BYTES,
     MAX_WORKSPACE_FILES,
+    BackendCapabilities,
+    MountPlan,
     SandboxConfigurationError,
     SandboxExecResult,
     SandboxFileEntry,
@@ -32,6 +34,7 @@ from app.services.sandbox.contract import (
     scope_workspace_subpath,
     truncate_text,
     validate_input_filename,
+    validate_mount_plan_against_capabilities,
     validate_sandbox_relpath,
     validate_skill_relpath,
 )
@@ -84,14 +87,19 @@ def _probe_bwrap_mode(bwrap_bin: str | None) -> str:
     return "none"
 
 
-def _make_rlimit_preexec(timeout_seconds: int) -> Callable[[], None]:
+def _make_rlimit_preexec(
+    timeout_seconds: int,
+    *,
+    max_open_files: int = _CHILD_MAX_NOFILE,
+    max_file_bytes: int = MAX_WORKSPACE_BYTES,
+) -> Callable[[], None]:
     # 注意：刻意不设 RLIMIT_AS，因 OpenBLAS/PyMuPDF 虚拟内存映射常超过 1 GiB，设低会直接触发 MemoryError
     cpu_limit = max(1, int(timeout_seconds) + 5)
 
     def _apply_limits() -> None:
         for limit_kind, desired in (
-            (resource.RLIMIT_NOFILE, _CHILD_MAX_NOFILE),
-            (resource.RLIMIT_FSIZE, MAX_WORKSPACE_BYTES),
+            (resource.RLIMIT_NOFILE, max(64, int(max_open_files))),
+            (resource.RLIMIT_FSIZE, max(1024, int(max_file_bytes))),
             (resource.RLIMIT_CPU, cpu_limit),
         ):
             with suppress(OSError, ValueError):
@@ -115,6 +123,10 @@ class LocalBwrapInstance:
         skill_mounts: Sequence[SandboxSkillMount] = (),
         workspace_dir: Path | None = None,
         workspace_readonly: bool = False,
+        max_workspace_bytes: int = MAX_WORKSPACE_BYTES,
+        max_workspace_files: int = MAX_WORKSPACE_FILES,
+        max_open_files: int = _CHILD_MAX_NOFILE,
+        mount_plan: MountPlan | None = None,
     ) -> None:
         self.sandbox_id = sandbox_id
         self.root_dir = root_dir
@@ -127,6 +139,10 @@ class LocalBwrapInstance:
         self._registry = registry
         self._network_deny = network_deny
         self._workspace_readonly = workspace_readonly
+        self._max_workspace_bytes = max(1, int(max_workspace_bytes))
+        self._max_workspace_files = max(1, int(max_workspace_files))
+        self._max_open_files = max(64, int(max_open_files))
+        self.mount_plan = mount_plan
         self._skill_mounts: dict[str, Path] = {mount.name: mount.host_dir.resolve() for mount in skill_mounts}
         dirs_to_create: list[Path] = [self.inputs_dir, self.skills_dir, self.ctrl_dir]
         if workspace_readonly:
@@ -211,7 +227,11 @@ class LocalBwrapInstance:
                 stderr=asyncio.subprocess.PIPE,
                 cwd=None if self._bwrap_mode == "full" else str(self.workspace_dir),
                 env=proc_env,
-                preexec_fn=_make_rlimit_preexec(timeout_seconds),
+                preexec_fn=_make_rlimit_preexec(
+                    timeout_seconds,
+                    max_open_files=self._max_open_files,
+                    max_file_bytes=self._max_workspace_bytes,
+                ),
             )
             try:
                 raw_out, raw_err = await asyncio.wait_for(proc.communicate(), timeout=timeout_seconds)
@@ -280,7 +300,11 @@ class LocalBwrapInstance:
             stderr=asyncio.subprocess.PIPE,
             cwd=None if self._bwrap_mode == "full" else str(host_cwd),
             env=proc_env,
-            preexec_fn=_make_rlimit_preexec(timeout_seconds),
+            preexec_fn=_make_rlimit_preexec(
+                timeout_seconds,
+                max_open_files=self._max_open_files,
+                max_file_bytes=self._max_workspace_bytes,
+            ),
         )
         try:
             raw_out, raw_err = await asyncio.wait_for(proc.communicate(), timeout=timeout_seconds)
@@ -330,7 +354,7 @@ class LocalBwrapInstance:
             total_bytes = sum(e.byte_size for e in entries)
             adding = 0 if target.exists() else 1
             new_size = (existing + len(data)) if append else len(data)
-            if len(entries) + adding > MAX_WORKSPACE_FILES or total_bytes - existing + new_size > MAX_WORKSPACE_BYTES:
+            if len(entries) + adding > self._max_workspace_files or total_bytes - existing + new_size > self._max_workspace_bytes:
                 raise ValueError("工作区文件数量或容量超过上限")
             target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
             with target.open("ab" if append else "wb") as stream:
@@ -826,6 +850,27 @@ class LocalBwrapBackend:
     def supports_persistent_workspace_volumes(self) -> bool:
         return bool(self._settings.workspace_dir.strip())
 
+    def _capabilities_for_mode(self, mode: str | None) -> BackendCapabilities:
+        full_ns = mode == "full"
+        if mode is None:
+            full_ns = bool(self._bwrap_bin) or not self._allow_unsafe_fallback
+        return BackendCapabilities(
+            backend_name=self.backend_name,
+            supports_readonly_workspace=full_ns or self._allow_unsafe_fallback,
+            supports_readonly_input=True,
+            supports_network_deny=full_ns,
+            supports_native_skill_mounts=True,
+            supports_persistent_workspace_volumes=self.supports_persistent_workspace_volumes,
+            supports_background_commands=False,
+            supports_pid_isolation=full_ns,
+            supports_resource_limits=True,
+            supports_mount_plan=True,
+        )
+
+    @property
+    def capabilities(self) -> BackendCapabilities:
+        return self._capabilities_for_mode(self._bwrap_mode)
+
     def resolve_workspace_host_dir(self, scope_key: str) -> Path | None:
         if not self.supports_persistent_workspace_volumes:
             return None
@@ -846,16 +891,38 @@ class LocalBwrapBackend:
         lease_id: int | None = None,
         workspace_readonly: bool = False,
         workspace_source_scope_key: str | None = None,
+        mount_plan: MountPlan | None = None,
     ) -> LocalBwrapInstance:
         del ttl_seconds, resource_spec, lease_id
         mode = await self._ensure_isolation_available()
+        if mount_plan is not None:
+            validate_mount_plan_against_capabilities(mount_plan, self._capabilities_for_mode(mode))
+            eff_readonly = mount_plan.workspace_mount.read_only
+            eff_network_deny = mount_plan.network_deny
+            eff_skill_mounts: Sequence[SandboxSkillMount] = mount_plan.skill_mounts or skill_mounts
+            eff_source_scope = mount_plan.workspace_source_scope_key or workspace_source_scope_key
+            eff_max_bytes = mount_plan.limits.max_workspace_bytes
+            eff_max_files = mount_plan.limits.max_workspace_files
+            eff_max_nofile = mount_plan.limits.max_open_files
+        else:
+            eff_readonly = workspace_readonly
+            eff_network_deny = self._settings.enable_network_deny_policy
+            eff_skill_mounts = skill_mounts
+            eff_source_scope = workspace_source_scope_key
+            eff_max_bytes = self._settings.workspace_max_bytes
+            eff_max_files = self._settings.workspace_max_files
+            eff_max_nofile = _CHILD_MAX_NOFILE
+            if eff_network_deny and mode != "full":
+                raise SandboxConfigurationError(
+                    "沙箱后端 bwrap 无法满足无外网隔离约束（network_deny=True），拒绝降级启动"
+                )
         sid = f"bwrap-{uuid4().hex}"
-        persistent_ws_dir = self.resolve_workspace_host_dir(workspace_source_scope_key or scope_key)
+        persistent_ws_dir = self.resolve_workspace_host_dir(eff_source_scope or scope_key)
 
         def _create_sync() -> LocalBwrapInstance:
             root_dir = self._base_root() / sid
             effective_ws_dir = persistent_ws_dir
-            if workspace_readonly and effective_ws_dir is not None and not effective_ws_dir.exists():
+            if eff_readonly and effective_ws_dir is not None and not effective_ws_dir.exists():
                 effective_ws_dir = None
             return LocalBwrapInstance(
                 sid,
@@ -863,10 +930,14 @@ class LocalBwrapBackend:
                 bwrap_bin=self._bwrap_bin,
                 bwrap_mode=mode,
                 registry=self._instances,
-                network_deny=self._settings.enable_network_deny_policy,
-                skill_mounts=skill_mounts,
+                network_deny=eff_network_deny,
+                skill_mounts=eff_skill_mounts,
                 workspace_dir=effective_ws_dir,
-                workspace_readonly=workspace_readonly,
+                workspace_readonly=eff_readonly,
+                max_workspace_bytes=eff_max_bytes,
+                max_workspace_files=eff_max_files,
+                max_open_files=eff_max_nofile,
+                mount_plan=mount_plan,
             )
 
         inst = await asyncio.to_thread(_create_sync)

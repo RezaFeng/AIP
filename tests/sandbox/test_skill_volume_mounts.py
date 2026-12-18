@@ -127,6 +127,22 @@ class _NativeMountFakeBackend:
         self.instances: dict[str, _NativeMountFakeInstance] = {}
         self.created: list[_NativeMountFakeInstance] = []
 
+    @property
+    def capabilities(self):
+        from app.services.sandbox.contract import BackendCapabilities
+
+        return BackendCapabilities(
+            backend_name=self.backend_name,
+            supports_readonly_workspace=True,
+            supports_readonly_input=True,
+            supports_network_deny=True,
+            supports_native_skill_mounts=True,
+            supports_persistent_workspace_volumes=False,
+            supports_background_commands=True,
+            supports_pid_isolation=True,
+            supports_resource_limits=True,
+        )
+
     async def create_session_sandbox(
         self,
         *,
@@ -134,8 +150,13 @@ class _NativeMountFakeBackend:
         ttl_seconds: int,
         skill_mounts: Sequence[SandboxSkillMount] = (),
         resource_spec: SandboxResourceSpec | None = None,
+        lease_id: int | None = None,
+        workspace_readonly: bool = False,
+        workspace_source_scope_key: str | None = None,
+        mount_plan=None,
+        **_extra,
     ) -> _NativeMountFakeInstance:
-        del scope_key, ttl_seconds, resource_spec
+        del scope_key, ttl_seconds, resource_spec, lease_id, workspace_readonly, workspace_source_scope_key, mount_plan, _extra
         sid = f"sbx-native-{len(self.created) + 1}"
         inst = _NativeMountFakeInstance(sid, self.instances, skill_mounts)
         self.instances[sid] = inst

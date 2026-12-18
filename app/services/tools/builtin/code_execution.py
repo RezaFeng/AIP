@@ -10,13 +10,13 @@ from pydantic_ai.tools import Tool
 from pydantic_ai_harness import Shell
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums.tool import BuiltinCapability, RecoveryPolicy, SandboxBackendMode, ToolActionDomain, ToolEffect
+from app.core.enums.tool import BuiltinCapability, RecoveryPolicy, ToolActionDomain, ToolEffect
 from app.core.settings import AppSettings
 from app.models.run import AgentRun
 from app.services.artifacts.access import normalize_extra_input_ids
 from app.services.sandbox.contract import SandboxConfigurationError, SandboxExecutionError
 from app.services.tools.authorization import ToolDefinition
-from app.services.tools.builtin.workspace import is_readonly_workspace_run
+from app.services.tools.builtin.workspace import is_readonly_workspace_run, resolve_tool_mount_plan
 from app.services.tools.execution import effective_tool_timeout
 from app.services.tools.registry import (
     ToolCatalogEntry,
@@ -84,22 +84,6 @@ def _code_sandbox_timeout_cap(active: AppSettings) -> int:
 
 def _code_execution_enabled(run: AgentRun, settings: AppSettings) -> bool:
     return settings.code_sandbox.enabled and BuiltinCapability.CODE_EXECUTION.value in (run.agent_builtin_capabilities or ())
-
-
-def _supports_background_commands(context: ToolSourceContext) -> bool:
-    if context.sandbox_manager is not None:
-        backend = getattr(context.sandbox_manager, "backend", None)
-        if backend is not None:
-            explicit = getattr(backend, "supports_background_commands", None)
-            if explicit is not None:
-                return bool(explicit)
-            return getattr(backend, "backend_name", "") != SandboxBackendMode.BWRAP.value
-    mode = (context.settings.code_sandbox.backend or SandboxBackendMode.AUTO).strip().lower()
-    if mode == SandboxBackendMode.BWRAP.value:
-        return False
-    if mode == SandboxBackendMode.AUTO.value and not context.settings.code_sandbox.service_url.strip():
-        return False
-    return True
 
 
 class _ExecutePythonArgs(BaseModel):
@@ -218,16 +202,13 @@ class CodeExecutionToolSource:
     )
 
     async def capabilities(self, _db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[AbstractCapability[Any]]:
-        if not supports_tools(context.model) or not _code_execution_enabled(run, context.settings) or is_readonly_workspace_run(run):
+        if not supports_tools(context.model) or not _code_execution_enabled(run, context.settings):
             return ()
-        timeout = float(
-            effective_tool_timeout(
-                run.tool_timeout_seconds,
-                timeout_cap=_code_sandbox_timeout_cap,
-                settings=context.settings,
-            )
-        )
-        shell_entries = _SHELL_TOOL_ENTRIES if _supports_background_commands(context) else (_RUN_COMMAND_ENTRY,)
+        plan = resolve_tool_mount_plan(run, context=context)
+        if not plan.allow_shell_tools:
+            return ()
+        timeout = float(plan.limits.timeout_seconds)
+        shell_entries = _SHELL_TOOL_ENTRIES if plan.allow_background_commands else (_RUN_COMMAND_ENTRY,)
         return (
             Shell(
                 tools=tuple(entry.model_name for entry in shell_entries),
@@ -240,10 +221,11 @@ class CodeExecutionToolSource:
     async def specs(self, _db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
         if not supports_tools(context.model) or not _code_execution_enabled(run, context.settings):
             return ()
-        readonly = is_readonly_workspace_run(run)
+        plan = resolve_tool_mount_plan(run, context=context)
+        readonly = plan.workspace_mount.read_only
         py_effect = (
             ToolEffect.READ
-            if (readonly and context.settings.code_sandbox.enable_network_deny_policy)
+            if (readonly and plan.network_deny)
             else ToolEffect.WRITE
         )
         specs: list[ToolSpec] = [
@@ -266,8 +248,8 @@ class CodeExecutionToolSource:
                 resource_id=run.id,
             ),
         ]
-        if not readonly:
-            shell_entries = _SHELL_TOOL_ENTRIES if _supports_background_commands(context) else (_RUN_COMMAND_ENTRY,)
+        if plan.allow_shell_tools:
+            shell_entries = _SHELL_TOOL_ENTRIES if plan.allow_background_commands else (_RUN_COMMAND_ENTRY,)
             for entry in shell_entries:
                 is_check = entry.model_name == "check_command"
                 specs.append(

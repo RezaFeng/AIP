@@ -1787,6 +1787,9 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
         isinstance(msg, ModelResponse)
         and any("/workspace/output" in str(tc.args_as_dict()) or "output/" in str(tc.args_as_dict()) for tc in msg.tool_calls)
         for msg in outcome.messages
+    ) or any(
+        bool(getattr(cap, "recorded_output_paths", ()))
+        for cap in ctx.resolved_toolset.capabilities
     )
     try:
         await publish_workspace_output_deliverables(

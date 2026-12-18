@@ -41,6 +41,8 @@ from app.services.sandbox.contract import (
     MAX_STDOUT_BYTES,
     MAX_WORKSPACE_BYTES,
     MAX_WORKSPACE_FILES,
+    BackendCapabilities,
+    MountPlan,
     SandboxCommandTimeoutError,
     SandboxConfigurationError,
     SandboxExecResult,
@@ -51,6 +53,7 @@ from app.services.sandbox.contract import (
     scope_workspace_subpath,
     truncate_text,
     validate_input_filename,
+    validate_mount_plan_against_capabilities,
     validate_sandbox_relpath,
     validate_skill_relpath,
 )
@@ -217,6 +220,7 @@ class OpenSandboxInstance:
         max_workspace_bytes: int = MAX_WORKSPACE_BYTES,
         max_workspace_files: int = MAX_WORKSPACE_FILES,
         workspace_readonly: bool = False,
+        mount_plan: MountPlan | None = None,
     ) -> None:
         self._sandbox = sandbox
         self.sandbox_id = sandbox.id
@@ -224,11 +228,12 @@ class OpenSandboxInstance:
         self._max_workspace_bytes = max(1, int(max_workspace_bytes))
         self._max_workspace_files = max(1, int(max_workspace_files))
         self._workspace_readonly = workspace_readonly
+        self.mount_plan = mount_plan
 
     async def seal_workspace_readonly(self) -> None:
-        """在无共享卷的临时只读容器内将 /workspace 置为只读权限，防止脚本误写。"""
-        with suppress(Exception):
-            await _run_command_with_interrupt(
+        """在无共享卷的临时只读容器内强制将 /workspace 置为只读权限；失败时 fail-closed 拒绝继续运行。"""
+        try:
+            execution = await _run_command_with_interrupt(
                 self._sandbox,
                 "chmod -R a-w /workspace",
                 opts=RunCommandOpts(
@@ -236,6 +241,13 @@ class OpenSandboxInstance:
                     timeout=timedelta(seconds=10),
                 ),
                 wait_timeout=12,
+            )
+            exit_code, _, stderr = _format_execution_streams(execution)
+        except Exception as exc:
+            raise SandboxConfigurationError(f"无法在远端沙箱施加只读 /workspace 隔离：{type(exc).__name__}") from None
+        if exit_code != 0:
+            raise SandboxConfigurationError(
+                f"无法在远端沙箱施加只读 /workspace 隔离（exit={exit_code}）：{stderr.strip()}"
             )
 
     async def _run_fs_helper(
@@ -712,9 +724,11 @@ class OpenSandboxBackend:
         settings: CodeSandboxSettings,
         *,
         redis_enabled: bool = False,
+        supports_network_deny: bool = True,
     ) -> None:
         self._settings = settings
         self._redis_enabled = redis_enabled
+        self._supports_network_deny = bool(supports_network_deny)
         protocol, domain = _parse_service_url(settings.service_url)
         self._connection_config = ConnectionConfig(
             domain=domain,
@@ -730,8 +744,9 @@ class OpenSandboxBackend:
         max_concurrent_creates = max(1, int(settings.max_concurrent_creates))
         self._cold_start_sem = asyncio.Semaphore(max_concurrent_creates)
 
-    def _network_policy(self) -> NetworkPolicy | None:
-        if not self._settings.enable_network_deny_policy:
+    def _network_policy(self, *, network_deny: bool | None = None) -> NetworkPolicy | None:
+        deny = self._settings.enable_network_deny_policy if network_deny is None else bool(network_deny)
+        if not deny:
             return None
         return NetworkPolicy(default_action="deny", egress=[])
 
@@ -742,6 +757,7 @@ class OpenSandboxBackend:
         cpus: float,
         memory_mib: int,
         metadata: dict[str, str] | None = None,
+        network_deny: bool | None = None,
     ) -> PoolCreationSpec:
         return PoolCreationSpec(
             image=image,
@@ -755,7 +771,7 @@ class OpenSandboxBackend:
                 "MPLCONFIGDIR": "/tmp/matplotlib",
             },
             metadata=metadata,
-            network_policy=self._network_policy(),
+            network_policy=self._network_policy(network_deny=network_deny),
         )
 
     async def _build_pool_state_store(self) -> tuple[Any, bool]:
@@ -813,6 +829,21 @@ class OpenSandboxBackend:
     @property
     def supports_persistent_workspace_volumes(self) -> bool:
         return bool(self._settings.workspace_volume.strip() and self._settings.workspace_dir.strip())
+
+    @property
+    def capabilities(self) -> BackendCapabilities:
+        return BackendCapabilities(
+            backend_name=self.backend_name,
+            supports_readonly_workspace=True,
+            supports_readonly_input=True,
+            supports_network_deny=self._supports_network_deny,
+            supports_native_skill_mounts=self.supports_native_skill_mounts,
+            supports_persistent_workspace_volumes=self.supports_persistent_workspace_volumes,
+            supports_background_commands=True,
+            supports_pid_isolation=True,
+            supports_resource_limits=True,
+            supports_mount_plan=True,
+        )
 
     def resolve_workspace_host_dir(self, scope_key: str) -> Path | None:
         if not self.supports_persistent_workspace_volumes:
@@ -874,22 +905,47 @@ class OpenSandboxBackend:
         lease_id: int | None = None,
         workspace_readonly: bool = False,
         workspace_source_scope_key: str | None = None,
+        mount_plan: MountPlan | None = None,
     ) -> OpenSandboxInstance:
+        if mount_plan is not None:
+            validate_mount_plan_against_capabilities(mount_plan, self.capabilities)
+            eff_readonly = mount_plan.workspace_mount.read_only
+            eff_network_deny = mount_plan.network_deny
+            eff_skill_mounts: Sequence[SandboxSkillMount] = mount_plan.skill_mounts or skill_mounts
+            eff_source_scope = mount_plan.workspace_source_scope_key or workspace_source_scope_key
+            eff_spec = mount_plan.resource_spec
+            eff_max_bytes = mount_plan.limits.max_workspace_bytes
+            eff_max_files = mount_plan.limits.max_workspace_files
+        else:
+            eff_readonly = workspace_readonly
+            eff_network_deny = self._settings.enable_network_deny_policy
+            eff_skill_mounts = skill_mounts
+            eff_source_scope = workspace_source_scope_key
+            eff_spec = resource_spec
+            eff_max_bytes = self._settings.workspace_max_bytes
+            eff_max_files = self._settings.workspace_max_files
+            if eff_network_deny and not self._supports_network_deny:
+                raise SandboxConfigurationError(
+                    "沙箱后端 opensandbox 无法满足无外网隔离约束（network_deny=True），拒绝启动"
+                )
         timeout = timedelta(seconds=max(120, ttl_seconds))
-        eff_cpus = resource_spec.cpus if resource_spec is not None else self._settings.cpus
-        eff_memory_mib = resource_spec.memory_mib if resource_spec is not None else self._settings.memory_mib
-        use_warm_pool = (resource_spec is None or resource_spec.profile == "standard")
+        eff_cpus = eff_spec.cpus if eff_spec is not None else self._settings.cpus
+        eff_memory_mib = eff_spec.memory_mib if eff_spec is not None else self._settings.memory_mib
+        use_warm_pool = (
+            (eff_spec is None or eff_spec.profile == "standard")
+            and eff_network_deny == self._settings.enable_network_deny_policy
+        )
         volumes: list[Volume] = []
         ws_dir: Path | None = None
         if self.supports_persistent_workspace_volumes:
-            ws_scope_key = workspace_source_scope_key or scope_key
+            ws_scope_key = eff_source_scope or scope_key
             ws_dir, ws_sub_path = await asyncio.to_thread(
                 self._prepare_workspace_host_dir,
                 ws_scope_key,
-                read_only=workspace_readonly,
+                read_only=eff_readonly,
             )
-            volumes.append(self._build_workspace_volume(ws_sub_path, read_only=workspace_readonly))
-        volumes.extend(self._build_skill_volumes(skill_mounts))
+            volumes.append(self._build_workspace_volume(ws_sub_path, read_only=eff_readonly))
+        volumes.extend(self._build_skill_volumes(eff_skill_mounts))
         pool = (
             await self._ensure_pool(
                 image=self._settings.image,
@@ -923,6 +979,7 @@ class OpenSandboxBackend:
                     image=self._settings.image,
                     cpus=eff_cpus,
                     memory_mib=eff_memory_mib,
+                    network_deny=eff_network_deny,
                 )
                 async with self._cold_start_sem:
                     sandbox = await Sandbox.create(
@@ -957,9 +1014,10 @@ class OpenSandboxBackend:
             return OpenSandboxInstance(
                 sandbox,
                 workspace_dir=ws_dir,
-                max_workspace_bytes=self._settings.workspace_max_bytes,
-                max_workspace_files=self._settings.workspace_max_files,
-                workspace_readonly=workspace_readonly,
+                max_workspace_bytes=eff_max_bytes,
+                max_workspace_files=eff_max_files,
+                workspace_readonly=eff_readonly,
+                mount_plan=mount_plan,
             )
         except BaseException as exc:
             if sandbox is not None:

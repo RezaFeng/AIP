@@ -78,6 +78,22 @@ class _LedgerFakeBackend:
 
         return self._ws_root / scope_workspace_subpath(scope_key)
 
+    @property
+    def capabilities(self):
+        from app.services.sandbox.contract import BackendCapabilities
+
+        return BackendCapabilities(
+            backend_name=self.backend_name,
+            supports_readonly_workspace=True,
+            supports_readonly_input=True,
+            supports_network_deny=True,
+            supports_native_skill_mounts=bool(self.supports_native_skill_mounts),
+            supports_persistent_workspace_volumes=bool(self.supports_persistent_workspace_volumes),
+            supports_background_commands=True,
+            supports_pid_isolation=True,
+            supports_resource_limits=True,
+        )
+
     async def create_session_sandbox(
         self,
         *,
@@ -86,8 +102,12 @@ class _LedgerFakeBackend:
         skill_mounts: Sequence[SandboxSkillMount] = (),
         resource_spec: SandboxResourceSpec | None = None,
         lease_id: int | None = None,
+        workspace_readonly: bool = False,
+        workspace_source_scope_key: str | None = None,
+        mount_plan=None,
+        **_extra,
     ) -> _LedgerFakeInstance:
-        del ttl_seconds, skill_mounts, resource_spec
+        del ttl_seconds, skill_mounts, resource_spec, workspace_readonly, workspace_source_scope_key, mount_plan, _extra
         self.created_lease_ids.append(lease_id)
         if self._on_create is not None:
             await self._on_create(scope_key=scope_key, lease_id=lease_id)
