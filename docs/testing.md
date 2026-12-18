@@ -1,12 +1,12 @@
 # 数据库迁移与测试
 
-执行单基线 Alembic 迁移验证、架构边界守卫、分层自动化测试与静态检查。
+执行 Alembic 迁移链验证、架构边界守卫、分层自动化测试与静态检查。
 
 [文档总览](README.md) · [项目首页](../README.md)
 
 ## 1. 数据库迁移（PostgreSQL / SQLite）
 
-SQLAlchemy ORM 模型在 `app/models/` 下按 12 个单层模块（共 38 张业务表）组织，Alembic 保持单一基线迁移 `migrations/versions/001_initial.py`（仅兼容 PostgreSQL 与 SQLite）。步骤快照表 `yp_run_step_snapshot` 位于同一业务库中，无需额外检查点迁移。
+SQLAlchemy ORM 模型位于 `app/models/`，Alembic 迁移链位于 `migrations/versions/`（兼容 PostgreSQL 与 SQLite），步骤快照表 `yp_run_step_snapshot` 位于同一业务库中。
 
 部署或变更模型后的常用迁移校验命令：
 
@@ -79,7 +79,7 @@ uv run ruff format --check app docker/preflight.py docker/healthcheck.py migrati
 | 工具装配、纯 DB `RunInterrupt` 审批、并发租约与输出溢出限制 | `tests/tools/` |
 | Worker 队列认领、心跳监控与优雅排空 | `tests/worker/` |
 | Agent 自动化触发规范与无头治理 | `tests/automations/` |
-| 单基线数据库迁移与表结构 | `tests/db/test_db_schema.py` |
+| 数据库迁移链、回填与表结构 | `tests/db/test_db_schema.py` |
 | 跨模块全链路端到端回归 | `tests/e2e/test_harness_and_sessions.py` |
 
 ## 4. 部署配置与文档验证
