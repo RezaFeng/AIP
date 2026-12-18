@@ -13,7 +13,13 @@ from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.context_budget import ProportionalContextBudgeter, pack_items_within_budget
+from app.core.context_budget import (
+    ContextFragment,
+    ContextLayer,
+    ProportionalContextBudgeter,
+    estimate_tokens,
+    pack_items_within_budget,
+)
 from app.core.enums.common import MessageRole
 from app.core.enums.memory import MemoryLearningMode, MemoryScopeKind, MemorySourceType
 from app.core.enums.run import InterruptKind, InterruptState, RunEventType
@@ -578,14 +584,20 @@ class MemoryWireRequestEnricher:
         """运行结束后释放候选缓存。"""
         self._pins.pop(run_id, None)
 
-    async def __call__(self, run: AgentRun, messages: Sequence[ModelMessage], *, context_window: int | None) -> list[ModelMessage]:
-        out = list(messages)
+    async def provide_fragments(
+        self,
+        run: AgentRun,
+        messages: Sequence[ModelMessage],
+        *,
+        context_window: int | None,
+    ) -> list[ContextFragment]:
+        """产出带稳定 ID、可见范围、来源版本与估算成本的 L5 记忆片段，由 Harness 单遍装配器统一预算裁剪。"""
         deps = memory_runtime_or_none()
         if deps is None:
-            return out
-        position, query = _last_user_prompt_text(out)
+            return []
+        position, query = _last_user_prompt_text(messages)
         if position is None or not query.strip():
-            return out
+            return []
         budgeter = ProportionalContextBudgeter(
             memory_ratio=deps.settings.recall_budget_ratio,
             default_window=deps.settings.default_context_window,
@@ -608,35 +620,67 @@ class MemoryWireRequestEnricher:
         while len(self._pins) > self._max_cached_runs:
             self._pins.popitem(last=False)
         if not result.items:
+            return []
+        fragments: list[ContextFragment] = []
+        for m in result.items:
+            line = f"- (memory_id={m.item_id}, r{m.revision}, {m.scope_kind}) {format_memory_line(m.kind, m.subject, m.content, m.applies_when)}"
+            fragments.append(
+                ContextFragment(
+                    fragment_id=f"memory:{m.item_id}",
+                    layer=ContextLayer.L5,
+                    source_type="memory",
+                    content=line,
+                    visibility_scope=f"tenant:{tenant_id}",
+                    source_version=f"r{m.revision}",
+                    estimated_tokens=estimate_tokens(line),
+                    source_id=str(m.item_id),
+                    label="长期记忆参考",
+                    header=MEMORY_REFERENCE_HEADER,
+                    guidance=MEMORY_REFERENCE_GUIDANCE,
+                    metadata={
+                        "memory_item_id": m.item_id,
+                        "revision": m.revision,
+                        "scope_kind": m.scope_kind,
+                        "run_id": run.id,
+                    },
+                )
+            )
+        return fragments
+
+    async def __call__(self, run: AgentRun, messages: Sequence[ModelMessage], *, context_window: int | None) -> list[ModelMessage]:
+        out = list(messages)
+        deps = memory_runtime_or_none()
+        if deps is None:
             return out
-        rendered_cache: dict[int, str] = {}
-
-        def _render_memory_item(m: Any) -> str:
-            key = id(m)
-            line = rendered_cache.get(key)
-            if line is None:
-                line = f"- (memory_id={m.item_id}, r{m.revision}, {m.scope_kind}) {format_memory_line(m.kind, m.subject, m.content, m.applies_when)}"
-                rendered_cache[key] = line
-            return line
-
-        packed_items, overflow = pack_items_within_budget(
-            result.items,
-            allocation.memory_tokens,
-            render_fn=_render_memory_item,
+        position, query = _last_user_prompt_text(out)
+        if position is None or not query.strip():
+            return out
+        fragments = await self.provide_fragments(run, out, context_window=context_window)
+        if not fragments:
+            return out
+        budgeter = ProportionalContextBudgeter(
+            memory_ratio=deps.settings.recall_budget_ratio,
+            default_window=deps.settings.default_context_window,
         )
-        if not packed_items:
+        allocation = budgeter.allocate(context_window=context_window)
+        packed_frags, overflow = pack_items_within_budget(
+            fragments,
+            allocation.memory_tokens,
+            render_fn=lambda frag: frag.content,
+        )
+        if not packed_frags:
             return out
-        rendered_lines = [_render_memory_item(m) for m in packed_items]
+        rendered_lines = [frag.content for frag in packed_frags]
         if overflow > 0:
             rendered_lines.append(f"… 另有 {overflow} 条已召回记忆受预算限制未展开")
-        items_sig = "|".join(f"{m.item_id}:{m.revision}" for m in packed_items)
+        items_sig = "|".join(f"{frag.source_id}:{frag.source_version.lstrip('r')}" for frag in packed_frags)
         boundary_token = hashlib.sha256(f"{run.id}:{items_sig}".encode("utf-8")).hexdigest()[:32]
         message = build_untrusted_context_message(
             [UntrustedDocument(source_type="memory", content="\n".join(rendered_lines), label="长期记忆参考")],
             header=MEMORY_REFERENCE_HEADER,
             guidance=MEMORY_REFERENCE_GUIDANCE,
             token=boundary_token,
-            metadata={"memory_reference": True, "memory_item_ids": [m.item_id for m in packed_items]},
+            metadata={"memory_reference": True, "memory_item_ids": [frag.source_id for frag in packed_frags]},
         )
         if message is None:
             return out

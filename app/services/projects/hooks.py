@@ -231,6 +231,9 @@ async def _project_run_context_provider(
                 header=f"项目工作区恢复增量动态（{project.name}）",
                 documents=tuple(delta_docs),
                 guidance="以上为挂起/恢复期间项目工作区的新增共享文件与在途任务变化，请结合最新状态继续执行。",
+                layer="L4",
+                visibility_scope=f"project:{project.id}",
+                source_version=f"delta:{len(delta_items)}",
             )
         ]
 
@@ -245,6 +248,7 @@ async def _project_run_context_provider(
     )
     if overflow > 0:
         lines.append(f"… 另有 {overflow} 个项目共享文件未展开")
+    version_sig = ",".join(f"{item.id}:v{getattr(item, 'version', 1)}" for item in file_items[:16])
     return [
         RunContextContribution(
             header=f"项目工作区共享文件（{project.name}）",
@@ -253,9 +257,16 @@ async def _project_run_context_provider(
                     source="project_files",
                     title="项目工作区共享参考文件（已自动挂载至只读 /input 目录，按需使用 read_file 或代码沙箱读取）",
                     content="\n".join(lines),
+                    fragment_id=f"project:{project.id}:files",
+                    source_version=version_sig or "v1",
+                    visibility_scope=f"project:{project.id}",
+                    layer="L4",
                 ),
             ),
             guidance="以上为当前项目工作区挂载的共享参考文件索引，请按需读取具体内容，无需一次性全量展开。",
+            layer="L4",
+            visibility_scope=f"project:{project.id}",
+            source_version=version_sig or "v1",
         )
     ]
 

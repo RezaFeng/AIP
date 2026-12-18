@@ -69,6 +69,12 @@ from pydantic_ai_harness.detect_loops import DetectedLoop, LoopDetectedError
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.core.context_budget import (
+    ContextAssemblyReport,
+    ContextFragment,
+    ContextLayer,
+    ContextVisibilityScope,
+)
 from app.core.enums.automation import AutomationApprovalPolicy
 from app.core.enums.model import ModelOutputLimitReason
 from app.core.enums.run import InterruptKind, RunExecutionPhase
@@ -85,6 +91,7 @@ from app.services.harness.context import (
     ModelProviderTimeout,
     RuntimeRunConfig as RuntimeRunConfig,
     StepCursor,
+    assemble_model_request_context,
     fork_checkpoint_state as fork_checkpoint_state,
     load_latest_thread_snapshot as load_latest_thread_snapshot,
     load_snapshot_messages as load_snapshot_messages,
@@ -956,6 +963,11 @@ class HarnessDeps:
     pending_resume_context_messages: list[ModelRequest] = field(default_factory=list)
     current_execution_phase: str | None = None
     unavailable_tools: set[str] = field(default_factory=set)
+    current_tool_definitions: list[ToolDefinition] = field(default_factory=list)
+    frozen_step_number: int = -1
+    frozen_step_steers: list[dict[str, Any]] = field(default_factory=list)
+    frozen_step_inbox: list[dict[str, Any]] = field(default_factory=list)
+    last_context_report: ContextAssemblyReport | None = None
     preview_only: bool = False
     fenced: bool = False
     _approval_batch: tuple[int, frozenset[str], frozenset[str]] | None = None
@@ -1034,82 +1046,82 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
         deps.unavailable_tools = unavailable
         # 保持 Tier-0 工具定义集合在运行期内稳定有序且只读不变，避免盘中删工具炸穿全前缀 KV Cache；
         # 工具不可用与技能白名单限制统一在 ToolGovernanceCapability.wrap_tool_execute 执行期拦截。
-        return sorted(tool_defs, key=lambda td: td.name)
+        ordered_defs = sorted(tool_defs, key=lambda td: td.name)
+        deps.current_tool_definitions = ordered_defs
+        return ordered_defs
 
     async def before_model_request(self, ctx: AgentRunContext[HarnessDeps], request_context: ModelRequestContext) -> ModelRequestContext:
         deps, cfg = ctx.deps, ctx.deps.run_config
-        pending_steers: list[dict[str, Any]] = []
-        if deps.attempt.token:
-            async with deps.sessions() as db:
-                pending_steers = await peek_run_steering(db, deps.attempt.run_id, deps.attempt)
-        existing_ids = {
-            str(m.metadata["msg_id"])
-            for m in (*deps.state.messages, *request_context.messages)
-            if isinstance(m, ModelRequest) and isinstance(m.metadata, dict) and isinstance(m.metadata.get("msg_id"), str)
-        }
-        deps.pending_steer_ids = [item["id"] for item in pending_steers]
-        deps.pending_steer_items = [dict(item) for item in pending_steers]
-        deps.pending_steering_messages = [
-            ModelRequest(
-                parts=[
-                    UserPromptPart(
-                        content=(
-                            f"[用户中途补充引导（来自 {item['sender_name']}）]\n{item['content']}"
-                            if isinstance(item.get("sender_name"), str) and item["sender_name"]
-                            else f"[用户中途补充引导]\n{item['content']}"
-                        )
-                    )
-                ],
-                metadata={"is_steering": True, "msg_id": f"steer:{item['id']}"},
-            )
-            for item in pending_steers
-            if f"steer:{item['id']}" not in existing_ids
-        ]
-
         inbox_providers = iter_run_inbox_delivery_providers()
         wire_enrichers = iter_wire_request_enrichers()
         current_run: AgentRun | None = None
-        deps.pending_inbox_messages = []
-        deps.pending_inbox_ids = []
-        if inbox_providers:
-            inbox_items: list[dict[str, Any]] = []
-            try:
+
+        # 1) 在步骤起点冻结本步可见的 steering 与 inbox 输入集合；步内重试复用冻结集，新到输入留给下一步
+        if deps.frozen_step_number != deps.current_model_step:
+            frozen_steers: list[dict[str, Any]] = []
+            if deps.attempt.token:
                 async with deps.sessions() as db:
-                    current_run = await db.get(AgentRun, cfg.run_id)
-                    if current_run is not None:
-                        for provider in inbox_providers:
-                            delivered = await provider(db, current_run)
-                            if delivered:
-                                inbox_items.extend(delivered)
-            except Exception as exc:
-                logger.warning("运行期收件箱只读窥视失败 run_id={} error_type={}", cfg.run_id, type(exc).__name__)
-            for idx, item in enumerate(inbox_items):
-                if not isinstance(item, Mapping):
-                    continue
-                raw_ev_id = item.get("id")
-                ev_id = str(raw_ev_id) if isinstance(raw_ev_id, str) and raw_ev_id else f"step-{deps.current_model_step}-{idx}"
-                msg_id = f"inbox:{ev_id}"
-                if msg_id in existing_ids:
-                    continue
-                existing_ids.add(msg_id)
-                if isinstance(raw_ev_id, str) and raw_ev_id:
-                    deps.pending_inbox_ids.append(raw_ev_id)
-                deps.pending_inbox_messages.append(
-                    ModelRequest(
-                        parts=[UserPromptPart(content=_format_inbox_event_content(item))],
-                        metadata={"is_inbox_event": True, "msg_id": msg_id, "source_kind": str(item.get("source_kind") or "")},
-                    )
-                )
+                    frozen_steers = [dict(item) for item in await peek_run_steering(db, deps.attempt.run_id, deps.attempt)]
+            frozen_inbox: list[dict[str, Any]] = []
+            if inbox_providers:
+                try:
+                    async with deps.sessions() as db:
+                        current_run = await db.get(AgentRun, cfg.run_id)
+                        if current_run is not None:
+                            for provider in inbox_providers:
+                                delivered = await provider(db, current_run)
+                                if delivered:
+                                    frozen_inbox.extend(dict(item) for item in delivered if isinstance(item, Mapping))
+                except Exception as exc:
+                    logger.warning("运行期收件箱只读窥视失败 run_id={} error_type={}", cfg.run_id, type(exc).__name__)
+            deps.frozen_step_number = deps.current_model_step
+            deps.frozen_step_steers = frozen_steers
+            deps.frozen_step_inbox = frozen_inbox
 
-        effective = [
-            *request_context.messages,
-            *deps.pending_resume_context_messages,
-            *deps.pending_steering_messages,
-            *deps.pending_inbox_messages,
+        existing_ids = frozenset(
+            str(m.metadata["msg_id"])
+            for m in (*deps.state.messages, *request_context.messages)
+            if isinstance(m, ModelRequest) and isinstance(m.metadata, dict) and isinstance(m.metadata.get("msg_id"), str)
+        )
+        tenant_scope = f"tenant:{deps.attempt.tenant_id}"
+        steering_fragments = [
+            ContextFragment(
+                fragment_id=f"steer:{item['id']}",
+                layer=ContextLayer.L1,
+                source_type="user_steering",
+                content=str(item.get("content") or ""),
+                visibility_scope=tenant_scope,
+                source_version=f"step:{deps.current_model_step}",
+                source_id=str(item["id"]),
+                metadata={
+                    "sender_user_id": item.get("sender_user_id"),
+                    "sender_name": item.get("sender_name"),
+                },
+            )
+            for item in deps.frozen_step_steers
+            if isinstance(item.get("id"), str) and item["id"]
         ]
-        sanitized = sanitize_messages_for_model(effective)
-        wire: list[ModelMessage] = list(sanitized)
+        inbox_fragments: list[ContextFragment] = []
+        for idx, item in enumerate(deps.frozen_step_inbox):
+            raw_ev_id = item.get("id")
+            ev_id = str(raw_ev_id) if isinstance(raw_ev_id, str) and raw_ev_id else f"step-{deps.current_model_step}-{idx}"
+            inbox_fragments.append(
+                ContextFragment(
+                    fragment_id=f"inbox:{ev_id}",
+                    layer=ContextLayer.L1,
+                    source_type="inbox_event",
+                    content=_format_inbox_event_content(item),
+                    visibility_scope=tenant_scope,
+                    source_version=str(item.get("created_at") or f"step:{deps.current_model_step}"),
+                    source_id=str(raw_ev_id) if isinstance(raw_ev_id, str) and raw_ev_id else None,
+                    metadata={"source_kind": str(item.get("source_kind") or "")},
+                )
+            )
 
+        # 2) 收集支持片段协议的出站来源（如 L5 记忆），交由单遍装配器统一预算与渲染；兼容自定义出站回调
+        base_for_assembly = sanitize_messages_for_model([*request_context.messages, *deps.pending_resume_context_messages])
+        extra_fragments: list[ContextFragment] = []
+        legacy_enrichers: list[Any] = []
         if wire_enrichers:
             if current_run is None:
                 with suppress(Exception):
@@ -1117,12 +1129,56 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
                         current_run = await db.get(AgentRun, cfg.run_id)
             if current_run is not None:
                 for enricher in wire_enrichers:
-                    try:
-                        enriched = await enricher(current_run, tuple(wire), context_window=cfg.context_window)
-                        if enriched is not None:
-                            wire = list(enriched)
-                    except Exception as exc:
-                        logger.warning("出站请求增强回调失败 run_id={} error_type={}", cfg.run_id, type(exc).__name__)
+                    provide_fn = getattr(enricher, "provide_fragments", None)
+                    if callable(provide_fn):
+                        try:
+                            frags = await provide_fn(current_run, tuple(base_for_assembly), context_window=cfg.context_window)
+                            if frags:
+                                extra_fragments.extend(frags)
+                        except Exception as exc:
+                            logger.warning("出站片段来源收集失败 run_id={} error_type={}", cfg.run_id, type(exc).__name__)
+                    else:
+                        legacy_enrichers.append(enricher)
+
+        visibility_scope = ContextVisibilityScope(
+            tenant_id=int(deps.attempt.tenant_id),
+            user_id=cfg.owner_id,
+            space_id=current_run.space_id if current_run is not None else None,
+            project_id=current_run.project_id if current_run is not None else None,
+        )
+        assembled = assemble_model_request_context(
+            base_messages=base_for_assembly,
+            system_prompt=deps.static_system_prompt,
+            tool_definitions=deps.current_tool_definitions,
+            steering_fragments=steering_fragments,
+            inbox_fragments=inbox_fragments,
+            extra_fragments=extra_fragments,
+            context_window=cfg.context_window,
+            max_output_tokens=cfg.max_output_tokens,
+            visibility_scope=visibility_scope,
+            existing_msg_ids=existing_ids,
+            run_id=cfg.run_id,
+            trim_l3_on_wire=False,
+        )
+        deps.last_context_report = assembled.report
+
+        # 3) 仅记录实际送达模型的 steering/inbox ID，确保 1C 提交时只确认实际送达的输入
+        delivered_steer_set = set(assembled.delivered_steer_ids)
+        deps.pending_steer_ids = list(assembled.delivered_steer_ids)
+        deps.pending_steer_items = [dict(item) for item in deps.frozen_step_steers if item.get("id") in delivered_steer_set]
+        deps.pending_steering_messages = list(assembled.delivered_steer_messages)
+        deps.pending_inbox_ids = list(assembled.delivered_inbox_ids)
+        deps.pending_inbox_messages = list(assembled.delivered_inbox_messages)
+
+        wire: list[ModelMessage] = list(assembled.messages)
+        if legacy_enrichers and current_run is not None:
+            for enricher in legacy_enrichers:
+                try:
+                    enriched = await enricher(current_run, tuple(wire), context_window=cfg.context_window)
+                    if enriched is not None:
+                        wire = list(enriched)
+                except Exception as exc:
+                    logger.warning("出站请求增强回调失败 run_id={} error_type={}", cfg.run_id, type(exc).__name__)
 
         await _sync_execution_phase(deps, RunExecutionPhase.THINKING)
         now_mono = asyncio.get_running_loop().time()

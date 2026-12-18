@@ -66,6 +66,11 @@ class ContextDocumentItem:
     content: str
     title: str | None = None
     metadata: dict[str, object] | None = None
+    fragment_id: str | None = None
+    source_version: str | None = None
+    visibility_scope: str | None = None
+    layer: str | None = None
+    estimated_tokens: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,6 +78,9 @@ class RunContextContribution:
     header: str
     documents: tuple[ContextDocumentItem, ...]
     guidance: str | None = None
+    layer: str = "L4"
+    visibility_scope: str | None = None
+    source_version: str | None = None
 
 
 class RunContextProvider(Protocol):
