@@ -897,7 +897,7 @@ register_interrupt_handler(StagnationAlertInterruptHandler())
 async def persist_interrupt(
     db: AsyncSession,
     run_id: str,
-    lease_token: AttemptRef | str,
+    attempt: AttemptRef,
     checkpoint_id: str,
     kind: InterruptKind,
     raw_payload: dict,
@@ -915,7 +915,7 @@ async def persist_interrupt(
         created = await create_interrupt_request(
             db,
             run_id,
-            lease_token,
+            attempt,
             checkpoint_id,
             kind=kind,
             payload=payload,

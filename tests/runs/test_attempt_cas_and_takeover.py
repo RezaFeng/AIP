@@ -3,26 +3,28 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import FrozenInstanceError
 from datetime import timedelta
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import text, update
+from sqlalchemy import select, text, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.config import get_config
-from app.core.enums.run import InterruptKind, RunExecutionPhase, RunState
+from app.core.enums.run import InterruptKind, RunEventType, RunExecutionPhase, RunState
 from app.core.tenant import system_cross_tenant_scope
 from app.models.base import Base
-from app.models.run import AgentRun, RunStepSnapshot, RunWorkerHeartbeat
+from app.models.run import AgentRun, AgentRunEvent, AgentRunEventSequence, RunStepSnapshot, RunWorkerHeartbeat
+from app.services.runs import events as runs_events
+from app.services.runs.events import RunningEventDraft, append_running_events
 from app.services.runs.interrupts import persist_interrupt, resolve_interrupt
 from app.services.runs.lifecycle import (
     AttemptRef,
     RunConflictError,
-    ack_run_steering,
     attempt_from_run,
     build_orphaned_run_candidates_query,
     claim_run,
@@ -36,6 +38,7 @@ from app.services.runs.lifecycle import (
     recover_orphaned_run,
     record_run_usage,
     request_cancel,
+    requeue_orphaned_run_for_failover,
     requeue_run_for_drain,
     resume_interrupted_run,
     set_run_execution_phase,
@@ -311,7 +314,6 @@ async def test_pg_dual_session_takeover_recheck_and_stale_worker_fencing() -> No
         async with sessions.begin() as late_db:
             await record_run_usage(late_db, run_b.id, old_attempt, model_calls_delta=5, total_tokens_delta=500)
             assert await set_run_execution_phase(late_db, run_b.id, old_attempt, RunExecutionPhase.THINKING) is False
-            assert await ack_run_steering(late_db, run_b.id, old_attempt, [steer_item["id"]]) == 0
 
         for op in (
             lambda db: complete_run(db, run_b.id, old_attempt, final_text="stale-final"),
@@ -334,6 +336,180 @@ async def test_pg_dual_session_takeover_recheck_and_stale_worker_fencing() -> No
             assert int(cur_b.model_call_count or 0) == 0
             assert int(cur_b.reported_total_tokens or 0) == 0
             assert [item["id"] for item in (cur_b.pending_steering_messages or ())] == [steer_item["id"]]
+    finally:
+        await test_engine.dispose()
+        async with admin_engine.connect() as conn:
+            await conn.execute(
+                text("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = :db AND pid <> pg_backend_pid()"),
+                {"db": db_name},
+            )
+            await conn.execute(text(f'DROP DATABASE IF EXISTS "{db_name}"'))
+        await admin_engine.dispose()
+
+
+@pytest.mark.slow
+@pytest.mark.anyio
+async def test_pg_p1_02_p1_03_p1_06_interleaved_takeover_events_and_stale_candidate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PG 16 双会话交错验证 P1-02（接管不回退新提交指针）、P1-03（接管后旧世代不能追加事件/消耗序号）、P1-06（同 Attempt 旧候选不得完成 Run）。"""
+    db_name = f"yp_stage1b_races_{uuid4().hex[:10]}"
+    urls = _pg_urls(db_name)
+    if urls is None:
+        pytest.skip("当前环境未配置 PostgreSQL 连接")
+    admin_url, test_url = urls
+    admin_engine = create_async_engine(admin_url, isolation_level="AUTOCOMMIT")
+    try:
+        async with admin_engine.connect() as conn:
+            await conn.execute(text(f'CREATE DATABASE "{db_name}" TEMPLATE template0 ENCODING \'UTF8\''))
+    except Exception as exc:
+        await admin_engine.dispose()
+        pytest.skip(f"PostgreSQL 不可用: {exc}")
+
+    test_engine = create_async_engine(test_url, pool_size=8, max_overflow=4)
+    sessions = async_sessionmaker(test_engine, expire_on_commit=False)
+    try:
+        async with test_engine.begin() as conn:
+            await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+            await conn.run_sync(Base.metadata.create_all)
+
+        # ── P1-02：会话一读取 A 后在调用 requeue 前暂停，会话二提交 B（model_call_count=2），恢复会话一不得将指针回退至 A ──
+        w2 = f"w-p102-{uuid4().hex[:8]}"
+        snap_a, snap_b = str(uuid4()), str(uuid4())
+        async with sessions.begin() as db:
+            await register_worker(db, w2, max_concurrency=2)
+            r2 = await create_run(db, 1, input_text="p1-02")
+            c2 = await claim_run(db, r2.id, worker_id=w2)
+            att2 = attempt_from_run(c2)
+            db.add(
+                RunStepSnapshot(
+                    id=snap_a, tenant_id=att2.tenant_id, thread_id=r2.thread_id, run_id=r2.id, owner_id=1,
+                    node_name="model", step_index=1, messages_json="[]", message_refs_json=[], state_json={},
+                )
+            )
+            await commit_run_step(db, att2, snapshot_id=snap_a, expected_prev_checkpoint_id=None, model_calls_delta=1)
+            now = await db_shanghai_now(db)
+            await db.execute(update(RunWorkerHeartbeat).where(RunWorkerHeartbeat.id == w2).values(last_seen_at=now - timedelta(seconds=120)))
+
+        with system_cross_tenant_scope("test_p1_02"):
+            async with sessions.begin() as s1:
+                stale_run = await s1.get(AgentRun, r2.id)
+                assert stale_run is not None and stale_run.checkpoint_id == snap_a
+                async with sessions.begin() as s2:
+                    s2.add(
+                        RunStepSnapshot(
+                            id=snap_b, tenant_id=att2.tenant_id, thread_id=r2.thread_id, run_id=r2.id, owner_id=1,
+                            node_name="model", step_index=2, messages_json="[]", message_refs_json=[], state_json={},
+                        )
+                    )
+                    await commit_run_step(db=s2, attempt=att2, snapshot_id=snap_b, expected_prev_checkpoint_id=snap_a, model_calls_delta=1)
+                with pytest.raises(RunConflictError):
+                    await requeue_orphaned_run_for_failover(s1, stale_run, checkpoint_id=snap_a, stale_seconds=30)
+
+            async with sessions.begin() as s3:
+                assert await recover_orphaned_run(s3, r2.id, stale_seconds=30) is True
+            async with sessions() as chk:
+                cur2 = await chk.get(AgentRun, r2.id)
+                assert cur2 is not None
+                assert cur2.state == RunState.QUEUED
+                assert cur2.checkpoint_id == snap_b
+                assert int(cur2.model_call_count or 0) == 2
+
+        # ── P1-03：append_running_events 与失联接管真正交错，接管后旧世代不得写入事件或消耗序号 ──
+        w3 = f"w-p103-{uuid4().hex[:8]}"
+        async with sessions.begin() as db:
+            await register_worker(db, w3, max_concurrency=2)
+            r3 = await create_run(db, 1, input_text="p1-03")
+            c3 = await claim_run(db, r3.id, worker_id=w3)
+            att3 = attempt_from_run(c3)
+            now = await db_shanghai_now(db)
+            await db.execute(update(RunWorkerHeartbeat).where(RunWorkerHeartbeat.id == w3).values(last_seen_at=now - timedelta(seconds=120)))
+
+        entered_alloc = asyncio.Event()
+        release_alloc = asyncio.Event()
+        orig_alloc = runs_events.allocate_event_sequences
+
+        async def _gated_alloc(db, run_id: str, count: int = 1) -> int:
+            if run_id == r3.id and not entered_alloc.is_set():
+                entered_alloc.set()
+                await release_alloc.wait()
+            return await orig_alloc(db, run_id, count)
+
+        monkeypatch.setattr(runs_events, "allocate_event_sequences", _gated_alloc)
+        try:
+            async def _writer_task() -> bool:
+                try:
+                    async with sessions.begin() as db1:
+                        await append_running_events(
+                            db1,
+                            r3.id,
+                            att3,
+                            [RunningEventDraft(event_type=RunEventType.TEXT_DELTA, content="stale_attempt")],
+                        )
+                    return True
+                except RunConflictError:
+                    return False
+
+            async def _takeover_task() -> bool:
+                await entered_alloc.wait()
+                with system_cross_tenant_scope("test_p1_03_takeover"):
+                    async with sessions.begin() as db2:
+                        return await recover_orphaned_run(db2, r3.id, stale_seconds=30)
+
+            t_write = asyncio.create_task(_writer_task())
+            t_take = asyncio.create_task(_takeover_task())
+            await entered_alloc.wait()
+            await asyncio.sleep(0.15)
+            release_alloc.set()
+            _wrote_ok, took_ok = await asyncio.gather(t_write, t_take)
+            assert took_ok is True
+        finally:
+            monkeypatch.setattr(runs_events, "allocate_event_sequences", orig_alloc)
+
+        async with sessions() as chk:
+            evs = list((await chk.scalars(select(AgentRunEvent).where(AgentRunEvent.run_id == r3.id).order_by(AgentRunEvent.sequence.asc()))).all())
+            seq_row = await chk.get(AgentRunEventSequence, r3.id)
+            assert seq_row is not None
+            assert seq_row.latest_seq == evs[-1].sequence
+            queued_indices = [i for i, e in enumerate(evs) if e.event_type == RunEventType.STATE and e.state == RunState.QUEUED]
+            last_queued_idx = queued_indices[-1]
+            after_takeover = evs[last_queued_idx + 1 :]
+            assert not any(e.content == "stale_attempt" for e in after_takeover), f"接管后出现旧世代事件: {[(e.sequence, e.state, e.content) for e in evs]}"
+
+        # ── P1-06：同一有效 Attempt 提交 A 后再提交 B，用旧候选 A 调用 complete_run 必须拒绝 ──
+        w6 = f"w-p106-{uuid4().hex[:8]}"
+        cp_a, cp_b = str(uuid4()), str(uuid4())
+        async with sessions.begin() as db:
+            await register_worker(db, w6, max_concurrency=2)
+            r6 = await create_run(db, 1, input_text="p1-06")
+            c6 = await claim_run(db, r6.id, worker_id=w6)
+            att6 = attempt_from_run(c6)
+            db.add(
+                RunStepSnapshot(
+                    id=cp_a, tenant_id=att6.tenant_id, thread_id=r6.thread_id, run_id=r6.id, owner_id=1,
+                    node_name="model", step_index=1, messages_json="[]", message_refs_json=[], state_json={},
+                )
+            )
+            await commit_run_step(db, att6, snapshot_id=cp_a, expected_prev_checkpoint_id=None, model_calls_delta=1)
+        async with sessions.begin() as db:
+            db.add(
+                RunStepSnapshot(
+                    id=cp_b, tenant_id=att6.tenant_id, thread_id=r6.thread_id, run_id=r6.id, owner_id=1,
+                    node_name="model", step_index=2, messages_json="[]", message_refs_json=[], state_json={},
+                )
+            )
+            await commit_run_step(db, att6, snapshot_id=cp_b, expected_prev_checkpoint_id=cp_a, model_calls_delta=1)
+
+        with pytest.raises(RunConflictError):
+            async with sessions.begin() as db:
+                await complete_run(db, r6.id, att6, checkpoint_id=cp_a, final_text="old answer")
+
+        async with sessions() as chk:
+            cur6 = await chk.get(AgentRun, r6.id)
+            assert cur6 is not None
+            assert cur6.state == RunState.RUNNING
+            assert cur6.checkpoint_id == cp_b
+            assert int(cur6.model_call_count or 0) == 2
     finally:
         await test_engine.dispose()
         async with admin_engine.connect() as conn:

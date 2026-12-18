@@ -53,6 +53,7 @@ from app.services.runs.hooks import (
     unregister_run_blackboard_provider,
 )
 from app.services.runs.lifecycle import (
+    attempt_from_run,
     claim_run,
     complete_run,
     create_run,
@@ -136,7 +137,7 @@ async def test_personal_session_completion_digest_and_blackboard_session_and_pro
                 await record_run_usage(
                     db,
                     claimed.id,
-                    claimed.lease_token or "",
+                    attempt_from_run(claimed),
                     total_tokens_delta=1500,
                     input_tokens_delta=1000,
                     cached_input_tokens_delta=200,
@@ -165,7 +166,7 @@ async def test_personal_session_completion_digest_and_blackboard_session_and_pro
                     )
                 )
                 await db.flush()
-                await complete_run(db, claimed.id, claimed.lease_token or "", final_text="已完成 Q4 华东区账单核对，核心差异为折让科目滞后入账。")
+                await complete_run(db, claimed.id, attempt_from_run(claimed), final_text="已完成 Q4 华东区账单核对，核心差异为折让科目滞后入账。")
 
         # 1a. 纯 1v1 无协作成员、无收件箱信号的普通对话黑板严格为空（主运行自身交付物与 topic_digest 不凑数）
         pure_bb_resp = await env.client.get(f"/api/v2/sessions/{sid}/blackboard", headers=env.auth("admin"))
@@ -250,7 +251,7 @@ async def test_personal_session_completion_digest_and_blackboard_session_and_pro
                     )
                 )
                 await db.flush()
-                await complete_run(db, done_child.id, done_child.lease_token or "", final_text="历史合同无异常。")
+                await complete_run(db, done_child.id, attempt_from_run(done_child), final_text="历史合同无异常。")
                 await db.execute(
                     update(AgentRun)
                     .where(AgentRun.id == done_child.id)
@@ -509,11 +510,11 @@ async def test_sse_blackboard_push_dedupe_and_ag_ui_sequence_continuity(tmp_path
                 )
                 claimed = await claim_run(db, run.id)
                 run_id = claimed.id
-                lease = claimed.lease_token or ""
+                attempt = attempt_from_run(claimed)
                 await append_ag_ui_events(
                     db,
                     run_id,
-                    lease,
+                    attempt,
                     [
                         {"type": "RUN_STARTED", "threadId": tid, "runId": run_id},
                         {"type": "TEXT_MESSAGE_START", "messageId": "m1", "role": "assistant"},
@@ -540,13 +541,13 @@ async def test_sse_blackboard_push_dedupe_and_ag_ui_sequence_continuity(tmp_path
                     await append_ag_ui_events(
                         db,
                         run_id,
-                        lease,
+                        attempt,
                         [
                             {"type": "TEXT_MESSAGE_CONTENT", "messageId": "m1", "delta": "流式任务已完成。"},
                             {"type": "TEXT_MESSAGE_END", "messageId": "m1"},
                         ],
                     )
-                    await complete_run(db, run_id, lease, final_text="流式任务已完成。")
+                    await complete_run(db, run_id, attempt, final_text="流式任务已完成。")
             await notify_run_event(run_id, 5, redis_enabled=False, terminal=True)
 
         driver = asyncio.create_task(_drive_updates())

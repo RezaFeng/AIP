@@ -20,7 +20,7 @@ from app.models.run import AgentRun, RunInterrupt, RunStepSnapshot
 from app.services.artifacts.store import stage_generated_artifact
 from app.services.harness.engine import execute_text_run
 from app.services.runs.interrupts import persist_interrupt
-from app.services.runs.lifecycle import claim_run, complete_run, create_run
+from app.services.runs.lifecycle import claim_run, complete_run, create_run, attempt_from_run
 import app.services.runs.streaming.bus as bus_module
 import app.services.runs.streaming.sse as sse_module
 from tests.support.ag_ui import VALIDATOR, extract_protocol_frames, parse_sse_frames
@@ -117,7 +117,7 @@ async def test_user_question_interrupt_list_get_and_resolve(tmp_path: Path):
             interrupt = await persist_interrupt(
                 db,
                 run_id,
-                lease.lease_token,
+                attempt_from_run(lease),
                 "cp-1",
                 InterruptKind.USER_QUESTION,
                 {"question": "请选择部署环境", "options": [{"label": "生产"}, {"label": "测试"}]},
@@ -178,6 +178,7 @@ async def test_sse_wire_contract_multiplexes_parent_child_frames_and_resources(
             parent = await claim_run(db, parent_id)
             assert parent.lease_token is not None
             parent_lease = parent.lease_token
+            parent_attempt = attempt_from_run(parent)
             child = await create_run(
                 db,
                 2,
@@ -192,6 +193,7 @@ async def test_sse_wire_contract_multiplexes_parent_child_frames_and_resources(
             child_claimed = await claim_run(db, child_id)
             assert child_claimed.lease_token is not None
             child_lease = child_claimed.lease_token
+            child_attempt = attempt_from_run(child_claimed)
 
         child_art = await stage_generated_artifact(
             sessions,
@@ -215,8 +217,8 @@ async def test_sse_wire_contract_multiplexes_parent_child_frames_and_resources(
         )
 
         async with sessions.begin() as db:
-            await complete_run(db, child_id, child_lease, final_text="子代理分析完成。")
-            await complete_run(db, parent_id, parent_lease, final_text="主控汇总完成。")
+            await complete_run(db, child_id, child_attempt, final_text="子代理分析完成。")
+            await complete_run(db, parent_id, parent_attempt, final_text="主控汇总完成。")
 
         resp = await client.get(f"/api/v2/runs/{parent_id}/stream?include_children=true", headers=user_h)
         assert resp.status_code == 200, resp.text
@@ -454,7 +456,7 @@ async def test_complete_run_refusal_summary_reports_real_tool_call_count_and_pur
             await record_run_usage(
                 db,
                 run.id,
-                claimed.lease_token,
+                attempt_from_run(claimed),
                 model_calls_delta=2,
                 tool_calls_delta=3,
                 total_tokens_delta=120,
@@ -462,7 +464,7 @@ async def test_complete_run_refusal_summary_reports_real_tool_call_count_and_pur
             await persist_interrupt(
                 db,
                 run.id,
-                claimed.lease_token,
+                attempt_from_run(claimed),
                 "cp-refuse-1",
                 InterruptKind.TOOL_APPROVAL,
                 {"actions": [{"name": "mcp_delete_row", "call_id": "call-del-1"}]},
@@ -478,7 +480,7 @@ async def test_complete_run_refusal_summary_reports_real_tool_call_count_and_pur
         async with env.sessions.begin() as db:
             reclaimed = await claim_run(db, run.id)
             assert reclaimed.lease_token is not None
-            await complete_run(db, run.id, reclaimed.lease_token, final_text="已根据你的决定跳过删除操作。")
+            await complete_run(db, run.id, attempt_from_run(reclaimed), final_text="已根据你的决定跳过删除操作。")
 
         async with env.sessions() as db:
             msgs = (
@@ -502,7 +504,7 @@ async def test_complete_run_refusal_summary_reports_real_tool_call_count_and_pur
                 "token_budget_exceeded",
             ):
                 with pytest.raises(ValueError, match="不允许的运行故障类别"):
-                    await fail_run(db, r2.id, c2.lease_token, removed_code)
+                    await fail_run(db, r2.id, attempt_from_run(c2), removed_code)
 
 
 @pytest.mark.anyio
@@ -652,4 +654,6 @@ async def test_sse_auth_recheck_interval_and_immediate_in_memory_expiry(
             assert len(auth_calls) == 0
 
         async with env.sessions.begin() as db:
-            await complete_run(db, run_id, lease_token, final_text="完成")
+            run_row = await db.get(AgentRun, run_id)
+            assert run_row is not None
+            await complete_run(db, run_id, attempt_from_run(run_row), final_text="完成")

@@ -19,7 +19,7 @@ from app.models.provider import ModelCatalog
 from app.models.run import AgentRun
 from app.models.session import AgentSession
 from app.services.agents.service import format_specialist_roster_line
-from app.services.runs.lifecycle import claim_run, complete_run, create_run
+from app.services.runs.lifecycle import claim_run, complete_run, create_run, attempt_from_run
 from app.services.sessions.delegation import DelegationToolSource
 from app.services.sessions.workspace_tasks import (
     HandoffToolSource,
@@ -129,7 +129,7 @@ async def test_personal_session_auto_fifo_queue_no_409(tmp_path: Path) -> None:
         # 第一轮完成后，第二轮可被认领执行
         async with env.sessions.begin() as db:
             assert claimed1.lease_token is not None
-            await complete_run(db, run1_id, claimed1.lease_token, final_text="第一轮答复")
+            await complete_run(db, run1_id, attempt_from_run(claimed1), final_text="第一轮答复")
             claimed2 = await claim_run(db, run2_id)
             assert claimed2.state == RunState.RUNNING
 
@@ -242,7 +242,7 @@ async def test_personal_direct_single_mention_and_vision_guard(tmp_path: Path) -
         async with env.sessions.begin() as db:
             r = await claim_run(db, direct_run_id)
             assert r.lease_token is not None
-            await complete_run(db, direct_run_id, r.lease_token, final_text="法务审查已完成。")
+            await complete_run(db, direct_run_id, attempt_from_run(r), final_text="法务审查已完成。")
 
         plain_resp = await client.post(
             f"/api/v2/sessions/{session_id}/runs",
@@ -444,6 +444,7 @@ async def test_handoff_to_agent_one_hop_limit_and_message_lineage(tmp_path: Path
             run1 = await claim_run(db, run1_id)
             assert run1.lease_token is not None
             lease1 = run1.lease_token
+            attempt1 = attempt_from_run(run1)
             model = await db.get(ModelCatalog, 1)
             assert model is not None
             specs = await HandoffToolSource().specs(
@@ -478,7 +479,7 @@ async def test_handoff_to_agent_one_hop_limit_and_message_lineage(tmp_path: Path
 
         # 完成第一轮后，接棒运行不可再次挂载 handoff_to_agent（严格限深 1 跳）
         async with env.sessions.begin() as db:
-            await complete_run(db, run1_id, lease1, final_text="已转交财务专员为您处理。")
+            await complete_run(db, run1_id, attempt1, final_text="已转交财务专员为您处理。")
             handoff_run = await claim_run(db, handoff_run_id)
             assert handoff_run.trigger_source == RunTriggerSource.HANDOFF.value
             assert handoff_run.handoff_from_run_id == run1_id
@@ -492,7 +493,7 @@ async def test_handoff_to_agent_one_hop_limit_and_message_lineage(tmp_path: Path
             )
             assert second_hop_specs == ()
             assert handoff_run.lease_token is not None
-            await complete_run(db, handoff_run_id, handoff_run.lease_token, final_text="已为您核算增值税进项税额。")
+            await complete_run(db, handoff_run_id, attempt_from_run(handoff_run), final_text="已为您核算增值税进项税额。")
 
         # 会话消息列表准确填充 handoff 血缘字段
         msgs_resp = await client.get(f"/api/v2/sessions/{session_id}/messages", headers=headers)

@@ -12,7 +12,7 @@ from app.core.enums.run import InterruptKind, RunState
 from app.models.run import AgentRun
 from app.services.harness.engine import execute_text_run
 from app.services.runs.interrupts import persist_interrupt
-from app.services.runs.lifecycle import claim_run
+from app.services.runs.lifecycle import claim_run, attempt_from_run
 from app.services.runs.streaming.ag_ui import load_ag_ui_frames
 from app.services.sessions import protocol as session_protocol
 from tests.support.ag_ui import VALIDATOR, _submission_stream, environment, validate_frames
@@ -178,7 +178,7 @@ async def test_ag_ui_1_0_interrupt_resume_and_cancel_frames_validate_against_sch
             q_intr = await persist_interrupt(
                 db,
                 run2_id,
-                claimed.lease_token,
+                attempt_from_run(claimed),
                 "cp-q-1",
                 InterruptKind.USER_QUESTION,
                 {"question": "是否继续执行", "options": [{"label": "是"}, {"label": "否"}]},
@@ -294,7 +294,7 @@ async def test_build_ag_ui_interrupt_and_sse_emit_allowed_scopes(tmp_path: Path)
             await persist_interrupt(
                 db,
                 run_id,
-                claimed.lease_token,
+                attempt_from_run(claimed),
                 "cp-mcp-1",
                 InterruptKind.TOOL_APPROVAL,
                 {

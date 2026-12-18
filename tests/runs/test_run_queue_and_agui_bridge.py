@@ -37,6 +37,7 @@ from app.services.runs.hooks import (
 )
 from app.services.runs.interrupts import persist_interrupt, resolve_interrupt
 from app.services.runs.lifecycle import (
+    attempt_from_run,
     RunConflictError,
     claim_run,
     complete_run,
@@ -267,7 +268,7 @@ async def test_custom_run_hooks_intercept_lifecycle_and_dispatch(tmp_path: Path)
             await persist_interrupt(
                 db,
                 claimed.id,
-                claimed.lease_token,
+                attempt_from_run(claimed),
                 "cp-1",
                 InterruptKind.TOOL_APPROVAL,
                 {"actions": [{"name": "t", "call_id": "call-t-1"}]},
@@ -353,14 +354,14 @@ async def test_ag_ui_event_bridge_streams_native_events_and_links_terminal_messa
             await db.flush()
             claimed = await claim_run(db, run.id)
             assert claimed.lease_token is not None
-            run_id, lease = run.id, claimed.lease_token
+            run_id, attempt = run.id, attempt_from_run(claimed)
 
         bridge = AGUIEventBridge(
             sessions=sessions,
             run_id=run_id,
             thread_id="bridge-session",
             protocol_run_id=run_id,
-            lease_token=lease,
+            attempt=attempt,
             flush_interval_ms=10,
             flush_max_chars=128,
         )
@@ -382,7 +383,7 @@ async def test_ag_ui_event_bridge_streams_native_events_and_links_terminal_messa
         await bridge.close()
 
         async with sessions.begin() as db:
-            await complete_run(db, run_id, lease, final_text="最终回答")
+            await complete_run(db, run_id, attempt, final_text="最终回答")
 
         async with sessions() as db:
             frames = await load_ag_ui_frames(db, run_id)
@@ -419,7 +420,7 @@ async def test_emit_terminal_ag_ui_events_for_failed_and_cancelled_runs(tmp_path
             r_fail = await create_run(db, 1, input_text="will fail")
             c_fail = await claim_run(db, r_fail.id)
             assert c_fail.lease_token is not None
-            await fail_run(db, r_fail.id, c_fail.lease_token, "model_error")
+            await fail_run(db, r_fail.id, attempt_from_run(c_fail), "model_error")
 
             r_cancel = await create_run(db, 1, input_text="will cancel")
             await request_cancel(db, r_cancel.id, 1)

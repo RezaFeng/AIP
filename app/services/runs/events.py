@@ -418,27 +418,33 @@ async def replay_published_artifact_events(
 async def append_running_events(
     db: AsyncSession,
     run_id: str,
-    lease_token: AttemptRef | str,
+    attempt: AttemptRef,
     items: Sequence[RunningEventDraft],
     *,
     allow_cancel_requested: bool = False,
 ) -> list[AgentRunEvent]:
     if not items:
         return []
-    states = (RunState.RUNNING, RunState.CANCEL_REQUESTED) if allow_cancel_requested else (RunState.RUNNING,)
-    target_run_id = lease_token.run_id if isinstance(lease_token, AttemptRef) else run_id
-    active_run_id = await db.scalar(
-        select(AgentRun.id).where(
-            *attempt_where_clauses(target_run_id, lease_token),
-            AgentRun.state.in_(states),
-        ),
-    )
-    if active_run_id is None:
+    if attempt.run_id != run_id:
         raise RunConflictError("执行器租约已失效")
-    start_seq = await allocate_event_sequences(db, target_run_id, len(items))
+    states = (RunState.RUNNING, RunState.CANCEL_REQUESTED) if allow_cancel_requested else (RunState.RUNNING,)
+    # 并发边界：先按完整 5 列执行权围栏对 AgentRun 行加写锁，再分配序号；
+    # 锁序固定为 AgentRun -> AgentRunEventSequence，与 transition_run_state 一致且杜绝接管后旧世代写事件或浪费序号。
+    lock_result = await db.execute(
+        update(AgentRun)
+        .where(
+            *attempt_where_clauses(attempt),
+            AgentRun.state.in_(states),
+        )
+        .values(heartbeat_at=AgentRun.heartbeat_at)
+        .execution_options(synchronize_session=False)
+    )
+    if lock_result.rowcount != 1:
+        raise RunConflictError("执行器租约已失效")
+    start_seq = await allocate_event_sequences(db, attempt.run_id, len(items))
     events = [
         AgentRunEvent(
-            run_id=target_run_id,
+            run_id=attempt.run_id,
             sequence=start_seq + offset,
             protocol_version=1,
             event_type=item.event_type,
@@ -461,7 +467,7 @@ async def append_running_events(
 async def append_running_event(
     db: AsyncSession,
     run_id: str,
-    lease_token: AttemptRef | str,
+    attempt: AttemptRef,
     event_type: str,
     *,
     content: str | None = None,
@@ -474,7 +480,7 @@ async def append_running_event(
     events = await append_running_events(
         db,
         run_id,
-        lease_token,
+        attempt,
         [
             RunningEventDraft(
                 event_type=event_type,
@@ -520,7 +526,7 @@ def build_ag_ui_draft(
 async def append_ag_ui_events(
     db: AsyncSession,
     run_id: str,
-    lease_token: str,
+    attempt: AttemptRef,
     events: Sequence[Mapping[str, Any]],
     *,
     allow_cancel_requested: bool = False,
@@ -532,7 +538,7 @@ async def append_ag_ui_events(
     return await append_running_events(
         db,
         run_id,
-        lease_token,
+        attempt,
         [build_ag_ui_draft(ev, ag_ui_seq=base_ag_ui_seq + offset + 1) for offset, ev in enumerate(events)],
         allow_cancel_requested=allow_cancel_requested,
     )
@@ -575,16 +581,17 @@ async def append_system_ag_ui_events(
 async def persist_run_task_list(
     db: AsyncSession,
     run_id: str,
-    lease_token: AttemptRef | str,
+    attempt: AttemptRef,
     snapshot: dict,
     *,
     tool_call_id: str | None = None,
 ) -> AgentRunEvent:
-    target_run_id = lease_token.run_id if isinstance(lease_token, AttemptRef) else run_id
+    if attempt.run_id != run_id:
+        raise RunConflictError("执行器租约已失效")
     result = await db.execute(
         update(AgentRun)
         .where(
-            *attempt_where_clauses(target_run_id, lease_token),
+            *attempt_where_clauses(attempt),
             AgentRun.state == RunState.RUNNING,
         )
         .values(task_list=snapshot)
@@ -594,8 +601,8 @@ async def persist_run_task_list(
         raise RunConflictError("执行器租约已失效")
     return await append_running_event(
         db,
-        target_run_id,
-        lease_token,
+        attempt.run_id,
+        attempt,
         RunEventType.TASK_LIST_UPDATED,
         tool_call_id=tool_call_id,
         tool_name="write_plan",

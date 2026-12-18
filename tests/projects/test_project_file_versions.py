@@ -27,7 +27,7 @@ from app.services.projects.files import (
 from app.services.projects.hooks import register_project_plugins
 from app.services.projects.tool_source import ProjectToolSource
 from app.services.runs.hooks import iter_run_context_providers
-from app.services.runs.lifecycle import claim_run, complete_run, create_run
+from app.services.runs.lifecycle import attempt_from_run, claim_run, complete_run, create_run
 from app.services.tools.registry import ToolContext, ToolSourceContext
 from tests.support.artifacts import presigned_upload_file
 from tests.support.models import invoke_tool
@@ -263,8 +263,7 @@ async def test_project_run_completion_auto_archives_deliverables_and_context(tmp
         # 创建同步子运行并认领主运行
         async with env.sessions.begin() as db:
             claimed = await claim_run(db, main_run_id)
-            lease_token = claimed.lease_token
-            assert lease_token is not None
+            main_attempt = attempt_from_run(claimed)
             child_run = await create_run(
                 db,
                 owner_id=1,
@@ -278,8 +277,7 @@ async def test_project_run_completion_auto_archives_deliverables_and_context(tmp
             )
             child_run_id = child_run.id
             claimed_child = await claim_run(db, child_run_id)
-            child_lease = claimed_child.lease_token
-            assert child_lease is not None
+            child_attempt = attempt_from_run(claimed_child)
 
         # 子运行产出 READY 交付物（同名草稿 + 独立数据表）
         child_summary_id = await _seed_artifact(
@@ -306,7 +304,7 @@ async def test_project_run_completion_auto_archives_deliverables_and_context(tmp
         )
         # 先完成同步子运行（父运行尚未终态，子运行交付物将在父运行完成时一并归档）
         async with env.sessions.begin() as db:
-            await complete_run(db, child_run_id, child_lease, final_text="子任务草稿完成。")
+            await complete_run(db, child_run_id, child_attempt, final_text="子任务草稿完成。")
         # 主运行产出 PENDING 交付物（complete_run 先晋升为 READY 再由项目钩子归档为 v2）与 INTERNAL 文件（不归档）
         main_summary_id = await _seed_artifact(
             env.sessions,
@@ -331,7 +329,7 @@ async def test_project_run_completion_auto_archives_deliverables_and_context(tmp
         )
 
         async with env.sessions.begin() as db:
-            await complete_run(db, main_run_id, lease_token, final_text="报告已生成。")
+            await complete_run(db, main_run_id, main_attempt, final_text="报告已生成。")
 
         # 校验归档结果：summary.md 为 v2（v1 子运行 + v2 主运行），metrics.csv 为 v1，internal_scratch.txt 不归档
         files = (await env.client.get(f"/api/v2/projects/{pid}/files", headers=h1)).json()
@@ -425,8 +423,7 @@ async def test_automation_run_auto_archives_without_capacity_failure_and_mount_b
             )
             claimed = await claim_run(db, auto_run.id)
             auto_run_id = auto_run.id
-            lease_token = claimed.lease_token
-            assert lease_token is not None
+            auto_attempt = attempt_from_run(claimed)
 
         auto_deliverable_id = await _seed_artifact(
             env.sessions,
@@ -441,7 +438,7 @@ async def test_automation_run_auto_archives_without_capacity_failure_and_mount_b
         )
 
         async with env.sessions.begin() as db:
-            await complete_run(db, auto_run_id, lease_token, final_text="定时日报已完成。")
+            await complete_run(db, auto_run_id, auto_attempt, final_text="定时日报已完成。")
 
         files = (await env.client.get(f"/api/v2/projects/{pid}/files", headers=h1)).json()
         auto_file = next(item for item in files if item["filename"] == "daily_report.md")
@@ -586,8 +583,7 @@ async def test_background_subagent_completion_after_parent_archives_deliverable(
 
         async with env.sessions.begin() as db:
             claimed_main = await claim_run(db, main_run_id)
-            main_lease = claimed_main.lease_token
-            assert main_lease is not None
+            main_attempt = attempt_from_run(claimed_main)
             bg_child = await create_run(
                 db,
                 owner_id=1,
@@ -600,7 +596,7 @@ async def test_background_subagent_completion_after_parent_archives_deliverable(
                 request_key=str(uuid4()),
             )
             bg_child_id = bg_child.id
-            await complete_run(db, main_run_id, main_lease, final_text="已派发后台任务。")
+            await complete_run(db, main_run_id, main_attempt, final_text="已派发后台任务。")
 
         # 后台子运行在父运行进入终态之后完成并产出 DELIVERABLE 产物
         bg_deliverable_id = await _seed_artifact(
@@ -616,9 +612,7 @@ async def test_background_subagent_completion_after_parent_archives_deliverable(
         )
         async with env.sessions.begin() as db:
             claimed_bg = await claim_run(db, bg_child_id)
-            bg_lease = claimed_bg.lease_token
-            assert bg_lease is not None
-            await complete_run(db, bg_child_id, bg_lease, final_text="后台研报已完成。")
+            await complete_run(db, bg_child_id, attempt_from_run(claimed_bg), final_text="后台研报已完成。")
 
         files = (await env.client.get(f"/api/v2/projects/{pid}/files", headers=h1)).json()
         assert len(files) == 1

@@ -378,10 +378,12 @@ def unregister_run_completion_hook(name: str) -> None:
 
 def iter_run_completion_hooks() -> tuple[RunCompletionHook, ...]:
     ordered: list[RunCompletionHook] = []
-    if "artifacts" in _RUN_COMPLETION_HOOKS:
-        ordered.append(_RUN_COMPLETION_HOOKS["artifacts"])
+    priority_names = ("artifacts_promotion", "artifacts")
+    for name in priority_names:
+        if name in _RUN_COMPLETION_HOOKS:
+            ordered.append(_RUN_COMPLETION_HOOKS[name])
     for name, hook in _RUN_COMPLETION_HOOKS.items():
-        if name != "artifacts":
+        if name not in priority_names:
             ordered.append(hook)
     return tuple(ordered)
 

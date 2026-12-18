@@ -16,6 +16,7 @@ from app.models.base import shanghai_now
 from app.models.run import AgentRun
 from app.services.harness.engine import execute_text_run
 from app.services.runs.lifecycle import (
+    attempt_from_run,
     MAX_DRAIN_REQUEUE_COUNT,
     claim_run,
     count_drain_requeues,
@@ -161,12 +162,12 @@ async def test_worker_drain_requeue_cap_prevents_infinite_loop(tmp_path: Path) -
         for idx in range(MAX_DRAIN_REQUEUE_COUNT):
             async with env.sessions.begin() as db:
                 claimed = await claim_run(db, run_id)
-                requeued = await requeue_run_for_drain(db, run_id, claimed.lease_token or "", checkpoint_id=f"cp-{idx}")
+                requeued = await requeue_run_for_drain(db, run_id, attempt_from_run(claimed), checkpoint_id=f"cp-{idx}")
                 assert requeued is not None and requeued.state == RunState.QUEUED
 
         async with env.sessions.begin() as db:
             claimed = await claim_run(db, run_id)
-            refused = await requeue_run_for_drain(db, run_id, claimed.lease_token or "", checkpoint_id="cp-over")
+            refused = await requeue_run_for_drain(db, run_id, attempt_from_run(claimed), checkpoint_id="cp-over")
             assert refused is None
             assert await count_drain_requeues(db, run_id) == MAX_DRAIN_REQUEUE_COUNT
 

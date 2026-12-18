@@ -251,7 +251,7 @@ EXECUTION_EXCEPTION_POLICIES: tuple[_ExceptionPolicy, ...] = (
 async def finish_interrupted(
     sessions: async_sessionmaker[AsyncSession],
     run_id: str,
-    lease_token: AttemptRef | str,
+    attempt: AttemptRef,
     failure_code: str,
     *,
     catalog_model: ModelCatalog | None = None,
@@ -265,26 +265,30 @@ async def finish_interrupted(
     settled: AgentRun | None = None
     transitioned = False
     signals = PostCommitSignals()
-    expected_token = lease_token.token if isinstance(lease_token, AttemptRef) else lease_token
-    expected_epoch = lease_token.epoch if isinstance(lease_token, AttemptRef) else None
     for _ in range(3):
         interrupted_result: AgentRun | None = None
         async with sessions.begin() as db:
             run = await db.get(AgentRun, run_id)
             if run is None:
                 raise RunConflictError("运行已不存在")
-            same_attempt = run.lease_token == expected_token and (expected_epoch is None or int(run.lease_epoch or 0) == expected_epoch)
+            same_attempt = (
+                int(run.tenant_id) == attempt.tenant_id
+                and run.id == attempt.run_id
+                and run.worker_id == attempt.worker_id
+                and run.lease_token == attempt.token
+                and int(run.lease_epoch or 0) == attempt.epoch
+            )
             try:
                 will_persist_closed = state is not None and failure_code != "checkpoint_mismatch"
                 if will_persist_closed:
                     db.info["_harness_snapshot_closed_run_id"] = run_id
                 if run.state == RunState.CANCEL_REQUESTED and same_attempt:
-                    interrupted_result = await acknowledge_cancel(db, run_id, lease_token)
+                    interrupted_result = await acknowledge_cancel(db, run_id, attempt)
                 elif run.state == RunState.RUNNING and same_attempt:
                     if failure_code in set(RunTimeoutReason):
-                        interrupted_result = await timeout_run(db, run_id, lease_token, failure_code)
+                        interrupted_result = await timeout_run(db, run_id, attempt, failure_code)
                     else:
-                        interrupted_result = await fail_run(db, run_id, lease_token, failure_code)
+                        interrupted_result = await fail_run(db, run_id, attempt, failure_code)
                     await record_model_availability(db, catalog_model, failure=failure_code)
                 else:
                     settled = run
@@ -430,13 +434,13 @@ async def prepare_run_context(
                 input_message_id = int(user_msg_row[0]) if user_msg_row is not None else None
                 input_text = user_msg_row[1] if user_msg_row is not None else None
                 if not input_text:
-                    return await fail_run(db, run_id, lease_token, "runtime_error")
+                    return await fail_run(db, run_id, attempt, "runtime_error")
                 if run.agent_id is not None:
                     agent = await db.get(AgentConfig, run.agent_id)
                     if agent is None or agent.is_deleted != 0 or not agent.enabled:
-                        return await fail_run(db, run_id, lease_token, "agent_access_revoked")
+                        return await fail_run(db, run_id, attempt, "agent_access_revoked")
                     if not await can_execute_run_agent(db, run):
-                        return await fail_run(db, run_id, lease_token, "agent_access_revoked")
+                        return await fail_run(db, run_id, attempt, "agent_access_revoked")
                 drain_snapshot: RunStepSnapshot | None = None
                 if not resume and run.checkpoint_id:
                     own_snap = await load_step_snapshot(db, run.checkpoint_id, thread_id=run.thread_id)
@@ -445,7 +449,7 @@ async def prepare_run_context(
                 resuming_from_drain = drain_snapshot is not None
                 toolset = await resolve_run_toolset(db, sessions, run, lease_token, resolve_tools, resume=resume, settings=active_settings)
                 if isinstance(toolset, str):
-                    return await fail_run(db, run_id, lease_token, toolset)
+                    return await fail_run(db, run_id, attempt, toolset)
                 effective_window = (
                     resolve_effective_context_window(
                         explicit_context_window=catalog_model.context_window,
@@ -461,12 +465,12 @@ async def prepare_run_context(
                         for provider in iter_run_context_providers():
                             context_contributions.extend(await provider(db, run, catalog_model=catalog_model, resume=resume))
                     except RunContextUnavailableError as exc:
-                        return await fail_run(db, run_id, lease_token, exc.failure_code)
+                        return await fail_run(db, run_id, attempt, exc.failure_code)
                 if resolve_model is not None:
                     try:
                         model = await resolve_model(db, run)
                     except Exception:
-                        return await fail_run(db, run_id, lease_token, RunModelFailureReason.UPSTREAM)
+                        return await fail_run(db, run_id, attempt, RunModelFailureReason.UPSTREAM)
                 summary_model: Model | None = None
                 if resolve_summary_model is not None:
                     with suppress(Exception):
@@ -478,7 +482,7 @@ async def prepare_run_context(
                 if resume:
                     interrupt = await db.scalar(select(RunInterrupt).where(RunInterrupt.run_id == run_id, RunInterrupt.checkpoint_id == run.checkpoint_id))
                     if interrupt is None:
-                        return await fail_run(db, run_id, lease_token, "checkpoint_mismatch")
+                        return await fail_run(db, run_id, attempt, "checkpoint_mismatch")
                 session_allowed_names = frozenset(await allowed_session_tools(db, run, run_settings=active_settings.run))
             finally:
                 signals = pop_post_commit_signals(db)
@@ -486,8 +490,8 @@ async def prepare_run_context(
         raise
     except Exception as exc:
         logger.error("准备运行上下文异常 run_id={} error_type={}", run_id, type(exc).__name__)
-        if claimed:
-            return await finish_interrupted(sessions, run_id, lease_token, "runtime_error", redis_enabled=active_settings.run.redis_enabled)
+        if claimed and attempt is not None:
+            return await finish_interrupted(sessions, run_id, attempt, "runtime_error", redis_enabled=active_settings.run.redis_enabled)
         raise
     finally:
         if claimed:
@@ -512,7 +516,7 @@ async def prepare_run_context(
         return await finish_interrupted(
             sessions,
             run_id,
-            lease_token,
+            attempt,
             RunModelFailureReason.CONTEXT,
             redis_enabled=active_settings.run.redis_enabled,
         )
@@ -536,7 +540,7 @@ async def prepare_run_context(
             return await finish_interrupted(
                 sessions,
                 run_id,
-                lease_token,
+                attempt,
                 "attachment_unavailable",
                 redis_enabled=active_settings.run.redis_enabled,
             )
@@ -545,7 +549,7 @@ async def prepare_run_context(
             return await finish_interrupted(
                 sessions,
                 run_id,
-                lease_token,
+                attempt,
                 "runtime_error",
                 redis_enabled=active_settings.run.redis_enabled,
             )
@@ -553,7 +557,7 @@ async def prepare_run_context(
             return await finish_interrupted(
                 sessions,
                 run_id,
-                lease_token,
+                attempt,
                 "attachment_unavailable",
                 redis_enabled=active_settings.run.redis_enabled,
             )
@@ -616,22 +620,22 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
     """从单库 RunStepSnapshot 直接装载恢复态或上一闭合步骤快照（零事件磁带拼接）。"""
     if ctx.resume:
         if ctx.interrupt is None or not ctx.run.checkpoint_id:
-            return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.lease_token, "checkpoint_mismatch", redis_enabled=ctx.settings.run.redis_enabled)
+            return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "checkpoint_mismatch", redis_enabled=ctx.settings.run.redis_enabled)
         handler = get_interrupt_handler(ctx.interrupt.kind)
         interrupt_allowed_names = {name for name, gated in ctx.resolved_toolset.interrupt_on.items() if gated}
         state: HarnessState | None = None
         async with ctx.sessions() as db:
             snapshot = await load_step_snapshot(db, ctx.run.checkpoint_id, thread_id=ctx.thread_id)
             if snapshot is None or snapshot.run_id != ctx.run_id or not isinstance(snapshot.pending_interrupt_json, dict):
-                return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.lease_token, "checkpoint_mismatch", redis_enabled=ctx.settings.run.redis_enabled)
+                return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "checkpoint_mismatch", redis_enabled=ctx.settings.run.redis_enabled)
             pending_json = dict(snapshot.pending_interrupt_json)
             raw_kind, raw_payload = pending_json.get("kind"), pending_json.get("raw_payload")
             if not isinstance(raw_kind, str) or not isinstance(raw_payload, Mapping):
-                return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.lease_token, "checkpoint_mismatch", redis_enabled=ctx.settings.run.redis_enabled)
+                return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "checkpoint_mismatch", redis_enabled=ctx.settings.run.redis_enabled)
             try:
                 pending_kind = InterruptKind(raw_kind)
             except ValueError:
-                return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.lease_token, "checkpoint_mismatch", redis_enabled=ctx.settings.run.redis_enabled)
+                return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "checkpoint_mismatch", redis_enabled=ctx.settings.run.redis_enabled)
             checkpoint_valid = bool(
                 snapshot.id == ctx.run.checkpoint_id
                 and await handler.verify_checkpoint(
@@ -647,7 +651,7 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
             if checkpoint_valid:
                 state = await load_harness_state(db, snapshot)
         if not checkpoint_valid or state is None:
-            return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.lease_token, "checkpoint_mismatch", redis_enabled=ctx.settings.run.redis_enabled)
+            return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "checkpoint_mismatch", redis_enabled=ctx.settings.run.redis_enabled)
         async with ctx.sessions.begin() as db:
             await handler.before_resume(db, ctx.run, ctx.interrupt, lease_token=ctx.lease_token)
             if ctx.interrupt.kind == InterruptKind.USER_QUESTION and isinstance(ctx.interrupt.resolution, Mapping):
@@ -803,7 +807,7 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
         prior_run = await db.scalar(select(AgentRun).where(*prior_filters).order_by(AgentRun.create_time.desc(), AgentRun.id.desc()).limit(1))
 
     if expected_checkpoint_id is not None and snapshot is None:
-        return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.lease_token, "checkpoint_mismatch", redis_enabled=ctx.settings.run.redis_enabled)
+        return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "checkpoint_mismatch", redis_enabled=ctx.settings.run.redis_enabled)
 
     if base_state is None:
         base_state = HarnessState()
@@ -848,7 +852,7 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
             inherited_task_list = ctx.run.task_list
         else:
             async with ctx.sessions.begin() as db:
-                await persist_run_task_list(db, ctx.run_id, ctx.lease_token, inherited_task_list)
+                await persist_run_task_list(db, ctx.run_id, ctx.attempt, inherited_task_list)
             await notify_run_event(ctx.run_id, redis_enabled=ctx.settings.run.redis_enabled)
         for cap in ctx.resolved_toolset.capabilities:
             if isinstance(cap, Planning) and isinstance(cap.store, RunPlanStore):

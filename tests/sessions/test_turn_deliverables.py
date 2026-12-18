@@ -114,8 +114,8 @@ async def test_turn_deliverable_aggregation_visibility_supersede_and_session_fil
                     ),
                 ]
             )
-            await complete_run(db, child1_id, child1.lease_token, final_text="方案已完成。")
-            await complete_run(db, main1_id, main1.lease_token, final_text="产品经理已完成方案交付。")
+            await complete_run(db, child1_id, attempt_from_run(child1), final_text="方案已完成。")
+            await complete_run(db, main1_id, attempt_from_run(main1), final_text="产品经理已完成方案交付。")
 
         # 主对话消息应自动呈现子代理正式交付物（带溯源）且过滤 internal 产物
         msgs_resp = await client.get(f"/api/v2/sessions/{session_id}/messages", headers=owner_headers)
@@ -331,7 +331,7 @@ async def test_workspace_output_cross_turn_dedup_and_failed_retry(tmp_path: Path
             assert pub1[0]["source_path"] == "output/report.md"
 
             async with env.sessions.begin() as db:
-                await complete_run(db, run1.id, lease1, final_text="Turn 1 done")
+                await complete_run(db, run1.id, attempt_from_run(run1), final_text="Turn 1 done")
 
             # Turn 2：未改动 report.md -> 静默跳过且不进入 skipped_out
             r2_resp = await client.post(
@@ -365,7 +365,7 @@ async def test_workspace_output_cross_turn_dedup_and_failed_retry(tmp_path: Path
                 assert row2 is not None
                 assert await read_blob(row2.storage_key, max_bytes=1024 * 1024, settings=settings.artifact) == b"# Report v2\nUpdated."
             async with env.sessions.begin() as db:
-                await complete_run(db, run2.id, lease2, final_text="Turn 2 done")
+                await complete_run(db, run2.id, attempt_from_run(run2), final_text="Turn 2 done")
 
             # Turn 3 发布新文件 retry.md 但运行以 FAILED 结束 -> 下一轮同内容文件应可正常发布
             r3_resp = await client.post(
@@ -386,7 +386,7 @@ async def test_workspace_output_cross_turn_dedup_and_failed_retry(tmp_path: Path
             pub3 = await publish_workspace_output_deliverables(env.sessions, run3, lease3, [cap3], settings=settings)
             assert [item["filename"] for item in pub3] == ["retry.md"]
             async with env.sessions.begin() as db:
-                await fail_run(db, run3.id, lease3, "runtime_error")
+                await fail_run(db, run3.id, attempt_from_run(run3), "runtime_error")
 
             # Turn 4：不改动 retry.md，仅因 Turn 3 为 failed，retry.md 应重新发布；report.md 仍被去重跳过
             r4_resp = await client.post(
@@ -469,7 +469,7 @@ async def test_workspace_output_single_file_fault_isolation(
                 b_row = await db.get(Artifact, pub1[0]["artifact_id"])
                 assert b_row is not None
                 assert b_row.state == ArtifactState.READY
-                await complete_run(db, run1.id, lease1, final_text="done 1")
+                await complete_run(db, run1.id, attempt_from_run(run1), final_text="done 1")
 
             monkeypatch.setattr(workspace_tools_mod, "_open_publishable_file", orig_open)
 

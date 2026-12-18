@@ -31,6 +31,7 @@ from app.services.harness.loop import _is_error_tool_return, _normalize_error_si
 from app.services.runs.events import RunningEventDraft, append_running_events, persist_run_task_list
 from app.services.runs.hooks import register_session_supervision_cancel_hook, unregister_session_supervision_cancel_hook
 from app.services.runs.lifecycle import (
+    attempt_from_run,
     PostCommitSignals,
     RunConflictError,
     claim_run,
@@ -142,6 +143,7 @@ async def test_epoch_fencing_abolishes_wall_clock_and_blocks_stale_snapshots(tmp
             assert claimed.lease_token is not None and claimed.lease_token.startswith("1:")
             assert claimed.lease_expires_at is None
             old_token = claimed.lease_token
+            old_attempt = attempt_from_run(claimed)
             run_id = claimed.id
             thread_id = claimed.thread_id
 
@@ -151,11 +153,11 @@ async def test_epoch_fencing_abolishes_wall_clock_and_blocks_stale_snapshots(tmp
             await db.execute(update(AgentRun).where(AgentRun.id == run_id).values(lease_expires_at=past))
 
         async with sessions.begin() as db:
-            await record_run_usage(db, run_id, old_token, model_calls_delta=1, total_tokens_delta=100)
-            assert await set_run_execution_phase(db, run_id, old_token, RunExecutionPhase.THINKING) is True
-            await append_running_events(db, run_id, old_token, [RunningEventDraft(event_type=RunEventType.TEXT_DELTA, content="ok")])
-            await persist_run_task_list(db, run_id, old_token, {"version": 1, "items": [{"id": "1", "title": "ch1", "status": "in_progress"}]})
-            assert await peek_run_steering(db, run_id, old_token) == []
+            await record_run_usage(db, run_id, old_attempt, model_calls_delta=1, total_tokens_delta=100)
+            assert await set_run_execution_phase(db, run_id, old_attempt, RunExecutionPhase.THINKING) is True
+            await append_running_events(db, run_id, old_attempt, [RunningEventDraft(event_type=RunEventType.TEXT_DELTA, content="ok")])
+            await persist_run_task_list(db, run_id, old_attempt, {"version": 1, "items": [{"id": "1", "title": "ch1", "status": "in_progress"}]})
+            assert await peek_run_steering(db, run_id, old_attempt) == []
             tool_ctx = ToolContext(sessions=sessions, run_id=run_id, owner_id=1, lease_token=old_token)
             assert await tool_ctx.check_active(db, enabled=lambda _r: True) is not None
             snap = await save_step_snapshot(
@@ -225,7 +227,9 @@ async def test_epoch_fencing_abolishes_wall_clock_and_blocks_stale_snapshots(tmp
 
         # 新世代令牌可正常收尾完成
         async with sessions.begin() as db:
-            done = await complete_run(db, run_id, "2:new-epoch-token", final_text="新一代顺利完成")
+            fresh = await db.get(AgentRun, run_id)
+            assert fresh is not None
+            done = await complete_run(db, run_id, attempt_from_run(fresh), final_text="新一代顺利完成")
             assert done.state == RunState.COMPLETED
     finally:
         await engine.dispose()
@@ -412,7 +416,7 @@ async def test_session_supervision_cancel_hook_and_flush_signals_tenant_safety(t
                 input_text="hi",
             )
             claimed_main = await claim_run(db, main_run.id, worker_id="w-1")
-            await complete_run(db, claimed_main.id, claimed_main.lease_token or "", final_text="done")
+            await complete_run(db, claimed_main.id, attempt_from_run(claimed_main), final_text="done")
 
             child_run = await create_run(
                 db,

@@ -20,6 +20,7 @@ from app.services.runs.hooks import (
 )
 from app.services.runs.lifecycle import (
     RunConflictError,
+    attempt_from_run,
     complete_run,
     create_run,
     list_child_runs,
@@ -68,15 +69,14 @@ async def test_global_same_thread_fifo_dispatch_and_terminal_wakeup(tmp_path: Pa
         # 仅能认领 r1，r2/r3 均被 thread_queue_dispatch_filter 阻塞
         batch1 = await queue.claim_batch(10, include_approved=False)
         assert [item.run.id for item in batch1] == [r1.id]
-        r1_lease = batch1[0].run.lease_token
-        assert r1_lease is not None
+        r1_attempt = attempt_from_run(batch1[0].run)
 
         # r1 运行期间继续认领，r2/r3 仍不得抢跑
         assert await queue.claim_batch(10, include_approved=False) == []
 
         # r1 进入终态 COMPLETED，自动产生 thread_next_ready 唤醒信号
         async with env.sessions.begin() as db:
-            await complete_run(db, r1.id, r1_lease, final_text="第一条已完成")
+            await complete_run(db, r1.id, r1_attempt, final_text="第一条已完成")
             signals = pop_post_commit_signals(db)
             assert "thread_next_ready" in signals.wakeups
 
@@ -338,22 +338,20 @@ async def test_handoff_continuation_priority_over_normal_queued_run(tmp_path: Pa
         # 首先仅认领 r1；r1 在途期间 r_handoff 与 r_normal 均不得抢跑
         batch1 = await queue.claim_batch(10, include_approved=False)
         assert [item.run.id for item in batch1] == [r1.id]
-        r1_lease = batch1[0].run.lease_token
-        assert r1_lease is not None
+        r1_attempt = attempt_from_run(batch1[0].run)
         assert await queue.claim_batch(10, include_approved=False) == []
 
         # r1 完成后，即使 r_normal 创建更早，也应优先认领 r_handoff
         async with env.sessions.begin() as db:
-            await complete_run(db, r1.id, r1_lease, final_text="已发起受控转交")
+            await complete_run(db, r1.id, r1_attempt, final_text="已发起受控转交")
 
         batch2 = await queue.claim_batch(10, include_approved=False)
         assert [item.run.id for item in batch2] == [r_handoff.id]
-        handoff_lease = batch2[0].run.lease_token
-        assert handoff_lease is not None
+        handoff_attempt = attempt_from_run(batch2[0].run)
 
         # r_handoff 完成后，再认领普通排队任务 r_normal
         async with env.sessions.begin() as db:
-            await complete_run(db, r_handoff.id, handoff_lease, final_text="接棒完成")
+            await complete_run(db, r_handoff.id, handoff_attempt, final_text="接棒完成")
 
         batch3 = await queue.claim_batch(10, include_approved=False)
         assert [item.run.id for item in batch3] == [r_normal.id]

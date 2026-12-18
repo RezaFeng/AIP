@@ -1223,7 +1223,7 @@ async def run_harness_loop(
         run_id=cfg.run_id,
         thread_id=deps.ag_ui_thread_id,
         protocol_run_id=deps.protocol_run_id,
-        lease_token=deps.lease_token,
+        attempt=deps.attempt,
         publish_text=publish_text,
         publish_reasoning=publish_reasoning,
         flush_interval_ms=deps.settings.run.stream_flush_interval_ms,

@@ -30,7 +30,14 @@ from app.core.settings import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS
 from app.core.tenant import TenantScopeMode, get_tenant_scope
 from app.models.run import AgentRun, AgentRunMessage, RunStepSnapshot, ThreadMessageChunk
 from app.services.runs.hooks import read_committed_checkpoint, register_run_state_listener, write_committed_checkpoint
-from app.services.runs.lifecycle import RunConflictError
+from app.services.runs.lifecycle import (
+    STEP_CURSOR_VERSION,
+    CursorPhase,
+    RunConflictError,
+    StepCursor,
+    UnsupportedCursorVersionError,
+    decode_step_cursor,
+)
 from app.services.tools.registry import ToolSpec
 
 DEFAULT_COMPACTION_INPUT_BUDGET = 64_000
@@ -44,104 +51,6 @@ _DETACHED_TOOL_NOTE = "[本轮委派的子代理已转为后台异步继续执�
 _INTERRUPTED_TOOL_NOTE = "[该工具调用因上一轮运行中止未完成执行；请先核实沙箱或外部状态后再决定后续操作。]"
 _STATE_KEYS = ("active_skill_state", "completion_guard_retries", "liveness_state")
 _CHUNK_QUERY_BATCH_SIZE = 400
-STEP_CURSOR_VERSION = 1
-
-
-class CursorPhase(StrEnum):
-    """步骤恢复游标阶段，持久化在 RunStepSnapshot.state_json["cursor"] 中。"""
-
-    BEFORE_MODEL = "before_model"
-    TOOL_PLANNED = "tool_planned"
-    WAITING = "waiting"
-    CANDIDATE_OUTPUT = "candidate_output"
-    COMPLETED = "completed"
-    TERMINAL = "terminal"
-
-
-class UnsupportedCursorVersionError(RuntimeError):
-    """步骤快照中的游标版本不受当前运行时支持，必须停止推进并给出可诊断原因。"""
-
-    def __init__(self, version: Any) -> None:
-        self.version = version
-        super().__init__(f"不支持的步骤游标版本: {version!r}")
-
-
-@dataclass(slots=True)
-class StepCursor:
-    """带版本的轻量恢复游标：仅记录下一动作、待处理动作身份、等待引用、已确认输入水位与预算，不重复序列化消息历史。"""
-
-    version: int = STEP_CURSOR_VERSION
-    phase: CursorPhase = CursorPhase.BEFORE_MODEL
-    pending_tool_calls: list[dict[str, Any]] = field(default_factory=list)
-    wait_interrupt_kind: str | None = None
-    acked_steer_count: int = 0
-    acked_inbox_seq: int = 0
-    model_steps_used: int = 0
-    completion_guard_retries: int = 0
-    guard_checked: bool = False
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "version": int(self.version),
-            "phase": self.phase.value,
-            "pending_tool_calls": [dict(item) for item in self.pending_tool_calls],
-            "wait_interrupt_kind": self.wait_interrupt_kind,
-            "acked_steer_count": int(self.acked_steer_count),
-            "acked_inbox_seq": int(self.acked_inbox_seq),
-            "model_steps_used": int(self.model_steps_used),
-            "completion_guard_retries": int(self.completion_guard_retries),
-            "guard_checked": bool(self.guard_checked),
-        }
-
-    @classmethod
-    def from_dict(cls, raw: Mapping[str, Any]) -> "StepCursor":
-        ver = raw.get("version")
-        if type(ver) is not int or ver != STEP_CURSOR_VERSION:
-            raise UnsupportedCursorVersionError(ver)
-        raw_phase = raw.get("phase")
-        try:
-            phase = CursorPhase(str(raw_phase))
-        except ValueError as exc:
-            raise UnsupportedCursorVersionError(f"phase={raw_phase!r}") from exc
-        raw_calls = raw.get("pending_tool_calls")
-        pending_calls = [dict(item) for item in raw_calls if isinstance(item, Mapping)] if isinstance(raw_calls, list) else []
-        wait_kind = raw.get("wait_interrupt_kind")
-        return cls(
-            version=ver,
-            phase=phase,
-            pending_tool_calls=pending_calls,
-            wait_interrupt_kind=str(wait_kind) if isinstance(wait_kind, str) and wait_kind else None,
-            acked_steer_count=max(0, int(raw.get("acked_steer_count") or 0)),
-            acked_inbox_seq=max(0, int(raw.get("acked_inbox_seq") or 0)),
-            model_steps_used=max(0, int(raw.get("model_steps_used") or 0)),
-            completion_guard_retries=max(0, int(raw.get("completion_guard_retries") or 0)),
-            guard_checked=bool(raw.get("guard_checked", False)),
-        )
-
-
-def decode_step_cursor(snapshot: RunStepSnapshot) -> StepCursor:
-    """单一游标解码器：存在 cursor 时严格校验版本（未知版本失败关闭）；缺失时单一路口兼容旧快照。"""
-    raw_state = snapshot.state_json if isinstance(snapshot.state_json, Mapping) else {}
-    if "cursor" in raw_state and raw_state["cursor"] is not None:
-        raw_cursor = raw_state["cursor"]
-        if not isinstance(raw_cursor, Mapping):
-            raise UnsupportedCursorVersionError(type(raw_cursor).__name__)
-        return StepCursor.from_dict(raw_cursor)
-    guard_retries = max(0, int(raw_state.get("completion_guard_retries") or 0))
-    if snapshot.pending_interrupt_json is not None:
-        raw_kind = snapshot.pending_interrupt_json.get("kind") if isinstance(snapshot.pending_interrupt_json, Mapping) else None
-        return StepCursor(
-            phase=CursorPhase.WAITING,
-            wait_interrupt_kind=str(raw_kind) if isinstance(raw_kind, str) and raw_kind else None,
-            completion_guard_retries=guard_retries,
-        )
-    if snapshot.node_name == "completed":
-        return StepCursor(phase=CursorPhase.COMPLETED, completion_guard_retries=guard_retries, guard_checked=True)
-    if snapshot.node_name == "interrupted":
-        return StepCursor(phase=CursorPhase.TERMINAL, completion_guard_retries=guard_retries)
-    if snapshot.node_name == "model":
-        return StepCursor(phase=CursorPhase.CANDIDATE_OUTPUT, completion_guard_retries=guard_retries, guard_checked=False)
-    return StepCursor(phase=CursorPhase.BEFORE_MODEL, completion_guard_retries=guard_retries)
 
 
 class ModelExecutionTimeout(TimeoutError):

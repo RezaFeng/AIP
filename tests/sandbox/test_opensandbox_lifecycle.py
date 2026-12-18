@@ -31,7 +31,7 @@ from app.models.run import AgentRun
 from app.models.sandbox import SandboxLease
 from app.models.session import AgentSession
 from app.services.artifacts.blob import SANDBOX_BLOB_NAMESPACE, read_blob
-from app.services.runs.lifecycle import claim_run, complete_run, create_run
+from app.services.runs.lifecycle import claim_run, complete_run, create_run, attempt_from_run
 from app.services.sandbox.contract import (
     MAX_WORKSPACE_BYTES,
     MAX_WORKSPACE_FILES,
@@ -264,7 +264,7 @@ async def test_conversation_sandbox_cross_turn_reuse_workspace_and_hibernation_r
             await complete_run(
                 db,
                 run1.id,
-                run1.lease_token or "",
+                attempt_from_run(run1),
                 checkpoint_id="ckpt-1",
                 final_text="turn 1 done",
                 artifact_settings=settings.artifact,
@@ -291,7 +291,7 @@ async def test_conversation_sandbox_cross_turn_reuse_workspace_and_hibernation_r
             await complete_run(
                 db,
                 run2.id,
-                run2.lease_token or "",
+                attempt_from_run(run2),
                 checkpoint_id="ckpt-2",
                 final_text="turn 2 done",
                 artifact_settings=settings.artifact,
@@ -330,7 +330,7 @@ async def test_conversation_sandbox_cross_turn_reuse_workspace_and_hibernation_r
             await complete_run(
                 db,
                 run3.id,
-                run3.lease_token or "",
+                attempt_from_run(run3),
                 checkpoint_id="ckpt-3",
                 final_text="turn 3 done",
                 artifact_settings=settings.artifact,
@@ -926,7 +926,7 @@ async def test_sessions_streaming_hibernate_restore_and_rebuild_cleans_tmp_files
             await complete_run(
                 db,
                 run1.id,
-                run1.lease_token or "",
+                attempt_from_run(run1),
                 checkpoint_id="ckpt-s1",
                 final_text="done",
                 artifact_settings=settings.artifact,
@@ -969,7 +969,7 @@ async def test_sessions_streaming_hibernate_restore_and_rebuild_cleans_tmp_files
             await complete_run(
                 db,
                 run2.id,
-                run2.lease_token or "",
+                attempt_from_run(run2),
                 checkpoint_id="ckpt-s2",
                 final_text="done2",
                 artifact_settings=settings.artifact,

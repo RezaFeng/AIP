@@ -27,7 +27,7 @@ from app.services.automations.dispatcher import (
 )
 from app.services.automations.service import AutomationApprovalPolicyStore
 from app.services.runs.interrupts import persist_interrupt
-from app.services.runs.lifecycle import claim_run, complete_run, fail_run, request_cancel, transition_run_state
+from app.services.runs.lifecycle import claim_run, complete_run, fail_run, request_cancel, transition_run_state, attempt_from_run
 from app.services.sessions.delegation import _spawn_child_run
 from app.services.tools.assembly import _NativeAskUserToolSource
 from app.services.tools.registry import ToolSourceContext
@@ -167,7 +167,7 @@ async def test_consecutive_failure_circuit_breaker_standing_grants_and_session_p
         async with env.sessions.begin() as db:
             claimed = await claim_run(db, manual_trig.json()["run_id"])
             assert claimed is not None and claimed.lease_token
-            await fail_run(db, claimed.id, claimed.lease_token, "model_error")
+            await fail_run(db, claimed.id, attempt_from_run(claimed), "model_error")
         async with env.sessions() as db:
             auto = await db.get(Automation, auto_id)
             assert auto is not None
@@ -194,7 +194,7 @@ async def test_consecutive_failure_circuit_breaker_standing_grants_and_session_p
             async with env.sessions.begin() as db:
                 claimed = await claim_run(db, run_id)
                 assert claimed is not None and claimed.lease_token
-                await fail_run(db, run_id, claimed.lease_token, "model_error")
+                await fail_run(db, run_id, attempt_from_run(claimed), "model_error")
 
         async with env.sessions() as db:
             auto = await db.get(Automation, auto_id)
@@ -298,7 +298,7 @@ async def test_once_manual_run_preserves_schedule_delegation_governance_and_dedu
             await persist_interrupt(
                 db,
                 claimed.id,
-                claimed.lease_token,
+                attempt_from_run(claimed),
                 "cp-del-1",
                 InterruptKind.DELEGATION,
                 {"child_run_ids": [child_run.id], "wait_mode": "all"},
@@ -320,7 +320,7 @@ async def test_once_manual_run_preserves_schedule_delegation_governance_and_dedu
             await persist_interrupt(
                 db,
                 run_obj.id,
-                "lease-approval",
+                attempt_from_run(run_obj),
                 "cp-app-1",
                 InterruptKind.TOOL_APPROVAL,
                 {"actions": [{"call_id": "call-send-email-1", "name": "send_email"}]},
@@ -340,7 +340,7 @@ async def test_once_manual_run_preserves_schedule_delegation_governance_and_dedu
             run_obj.lease_token = "lease-done"
             run_obj.lease_expires_at = shanghai_now(naive=True) + timedelta(minutes=5)
             await db.flush()
-            await complete_run(db, run_obj.id, "lease-done", final_text="试跑成功")
+            await complete_run(db, run_obj.id, attempt_from_run(run_obj), final_text="试跑成功")
 
         detail_after_manual = (await env.client.get(f"/api/v2/automations/{auto_id}", headers=headers)).json()
         assert detail_after_manual["state"] == "active"
@@ -364,7 +364,7 @@ async def test_once_manual_run_preserves_schedule_delegation_governance_and_dedu
         async with env.sessions.begin() as db:
             claimed_sched = await claim_run(db, sched_run_id)
             assert claimed_sched is not None and claimed_sched.lease_token
-            await complete_run(db, claimed_sched.id, claimed_sched.lease_token, final_text="正式完成")
+            await complete_run(db, claimed_sched.id, attempt_from_run(claimed_sched), final_text="正式完成")
 
         completed_detail = await env.client.get(f"/api/v2/automations/{auto_id}", headers=headers)
         assert completed_detail.json()["state"] == "completed"
@@ -502,7 +502,7 @@ async def test_subagent_approval_inbox_targeting_and_immediate_reconcile(tmp_pat
             await persist_interrupt(
                 db,
                 root.id,
-                root.lease_token,
+                attempt_from_run(root),
                 "cp-root-del",
                 InterruptKind.DELEGATION,
                 {"child_run_ids": [child1.id, child2.id], "wait_mode": "all"},
@@ -513,7 +513,7 @@ async def test_subagent_approval_inbox_targeting_and_immediate_reconcile(tmp_pat
             int1 = await persist_interrupt(
                 db,
                 c1.id,
-                c1.lease_token,
+                attempt_from_run(c1),
                 "cp-c1",
                 InterruptKind.TOOL_APPROVAL,
                 {"actions": [{"call_id": "call-a1", "name": "send_email"}]},
@@ -521,7 +521,7 @@ async def test_subagent_approval_inbox_targeting_and_immediate_reconcile(tmp_pat
             int2 = await persist_interrupt(
                 db,
                 c2.id,
-                c2.lease_token,
+                attempt_from_run(c2),
                 "cp-c2",
                 InterruptKind.TOOL_APPROVAL,
                 {"actions": [{"call_id": "call-a2", "name": "post_slack"}]},

@@ -30,6 +30,7 @@ from app.models.run import AgentRun, RunInterrupt
 from app.models.session import AgentSession, SessionInboxEvent
 from app.services.runs.interrupts import persist_interrupt
 from app.services.runs.lifecycle import (
+    attempt_from_run,
     RunConflictError,
     claim_run,
     complete_run,
@@ -274,7 +275,9 @@ async def test_wave_hard_gate_quotas_and_lightweight_map_subagents(tmp_path: Pat
             sess = await db.get(AgentSession, sess_id)
             assert sess is not None
             sess_thread_id = sess.thread_id
-            await complete_run(db, main_id, lease, final_text="第 1 阶段完成")
+            main_row = await db.get(AgentRun, main_id)
+            assert main_row is not None
+            await complete_run(db, main_id, attempt_from_run(main_row), final_text="第 1 阶段完成")
             wakeup_run = await create_run(
                 db,
                 2,
@@ -326,7 +329,7 @@ async def test_wave_hard_gate_quotas_and_lightweight_map_subagents(tmp_path: Pat
             for mc in (await db.scalars(select(AgentRun).where(AgentRun.parent_run_id == wk_id))).all():
                 mc_c = await claim_run(db, mc.id)
                 assert mc_c.lease_token is not None
-                await complete_run(db, mc.id, mc_c.lease_token, final_text='{"ok": true}')
+                await complete_run(db, mc.id, attempt_from_run(mc_c), final_text='{"ok": true}')
         for w in range(2):
             await invoke_tool(
                 wk_del_tool,
@@ -339,7 +342,9 @@ async def test_wave_hard_gate_quotas_and_lightweight_map_subagents(tmp_path: Pat
 
         # 同窗口内再创建第 3 个 reactive_wakeup 试图派 1 个 -> 触发窗口上限 48（即使该新主轮自身为 0）
         async with env.sessions.begin() as db:
-            await complete_run(db, wk_id, wk_lease, final_text="第 2 阶段完成")
+            wk_row = await db.get(AgentRun, wk_id)
+            assert wk_row is not None
+            await complete_run(db, wk_id, attempt_from_run(wk_row), final_text="第 2 阶段完成")
             wk2 = await create_run(
                 db,
                 2,
@@ -367,7 +372,9 @@ async def test_wave_hard_gate_quotas_and_lightweight_map_subagents(tmp_path: Pat
 
         # 5. 发起新的人类轮次（trigger_source="user"）后，会话窗口配额自动重置
         async with env.sessions.begin() as db:
-            await complete_run(db, wk2_id, wk2_lease, final_text="窗口已满汇报")
+            wk2_row = await db.get(AgentRun, wk2_id)
+            assert wk2_row is not None
+            await complete_run(db, wk2_id, attempt_from_run(wk2_row), final_text="窗口已满汇报")
         new_user_id = (
             await env.client.post(
                 f"/api/v2/sessions/{sess_id}/runs",
@@ -457,7 +464,7 @@ async def test_unified_container_slot_and_interrupted_accounting(tmp_path: Path)
                 )
                 p1_c = await claim_run(db, p1.id)
                 assert p1_c.lease_token is not None
-                await complete_run(db, p1.id, p1_c.lease_token, final_text="p1 done")
+                await complete_run(db, p1.id, attempt_from_run(p1_c), final_text="p1 done")
                 p2 = await create_run(
                     db,
                     2,
@@ -471,7 +478,7 @@ async def test_unified_container_slot_and_interrupted_accounting(tmp_path: Path)
                 )
                 p2_c = await claim_run(db, p2.id)
                 assert p2_c.lease_token is not None
-                await complete_run(db, p2.id, p2_c.lease_token, final_text="p2 done")
+                await complete_run(db, p2.id, attempt_from_run(p2_c), final_text="p2 done")
 
                 # p1 已有 1 个 RUNNING + 1 个 INTERRUPTED（待人工审批），已占满 2 个会话槽位
                 c1 = await create_run(db, 2, session_id=sess_id, parent_run_id=p1.id, model_id=1, input_text="c1", request_key="c1")
@@ -482,7 +489,7 @@ async def test_unified_container_slot_and_interrupted_accounting(tmp_path: Path)
                 await persist_interrupt(
                     db,
                     c2.id,
-                    c2_c.lease_token,
+                    attempt_from_run(c2_c),
                     "ckpt-c2",
                     InterruptKind.TOOL_APPROVAL,
                     {"actions": [{"call_id": "tc-c2", "name": "execute_python"}]},
@@ -587,7 +594,7 @@ async def test_circuit_breaker_infra_failure_parent_prune_and_tombstone(tmp_path
         async with env.sessions.begin() as db:
             c2_claimed = await claim_run(db, c2_id)
             assert c2_claimed.lease_token is not None
-            await complete_run(db, c2_id, c2_claimed.lease_token, final_text="ok")
+            await complete_run(db, c2_id, attempt_from_run(c2_claimed), final_text="ok")
             main_row = await db.get(AgentRun, main_id)
             assert main_row is not None
             assert await evaluate_delegation_circuit_breaker(db, main_row) is None
@@ -638,13 +645,13 @@ async def test_circuit_breaker_infra_failure_parent_prune_and_tombstone(tmp_path
                 r1,
                 RunState.FAILED,
                 now=shanghai_now(naive=True),
-                lease_token=r1.lease_token,
+                attempt=attempt_from_run(r1),
                 require_lease=True,
                 failure_code="lease_expired",
             )
             r2 = await claim_run(db, f2_id)
             assert r2.lease_token is not None
-            await complete_run(db, f2_id, r2.lease_token, final_text="partial ok")
+            await complete_run(db, f2_id, attempt_from_run(r2), final_text="partial ok")
             main_row = await db.get(AgentRun, main_id)
             assert main_row is not None
             assert await evaluate_delegation_circuit_breaker(db, main_row) is None
@@ -669,7 +676,7 @@ async def test_circuit_breaker_infra_failure_parent_prune_and_tombstone(tmp_path
                 r3,
                 RunState.FAILED,
                 now=shanghai_now(naive=True),
-                lease_token=r3.lease_token,
+                attempt=attempt_from_run(r3),
                 require_lease=True,
                 failure_code=RunRuntimeFailureReason.WORKER_RESTARTED.value,
             )
@@ -810,7 +817,7 @@ async def test_parent_cancelled_cascades_background_and_silences_inbox(tmp_path:
             await persist_interrupt(
                 db,
                 m_wait.id,
-                m_wait_c.lease_token,
+                attempt_from_run(m_wait_c),
                 "ckpt-detach",
                 InterruptKind.DELEGATION,
                 {"child_run_ids": [shared_c.id], "wait_mode": "all"},

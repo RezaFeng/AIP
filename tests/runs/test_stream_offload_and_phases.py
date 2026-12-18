@@ -33,6 +33,7 @@ from app.services.runs.events import (
     replay_ag_ui_frames,
 )
 from app.services.runs.lifecycle import (
+    attempt_from_run,
     acknowledge_cancel,
     allocate_event_sequences,
     claim_run,
@@ -125,14 +126,14 @@ async def test_stream_offload_zero_pg_writes_during_deltas_and_folded_single_row
             await db.flush()
             claimed = await claim_run(db, run.id)
             assert claimed.lease_token is not None
-            run_id, lease = run.id, claimed.lease_token
+            run_id, attempt = run.id, attempt_from_run(claimed)
 
         bridge = AGUIEventBridge(
             sessions=env.sessions,
             run_id=run_id,
             thread_id="sess-offload",
             protocol_run_id=run_id,
-            lease_token=lease,
+            attempt=attempt,
             flush_interval_ms=0,
             flush_max_chars=64,
             redis_enabled=False,
@@ -178,7 +179,7 @@ async def test_stream_offload_zero_pg_writes_during_deltas_and_folded_single_row
         await bridge.close()
 
         async with env.sessions.begin() as db:
-            await complete_run(db, run_id, lease, final_text=expected_text)
+            await complete_run(db, run_id, attempt, final_text=expected_text)
 
         async with env.sessions() as db:
             # 25 个文本增量块仅落库 1 条折叠行，且携带 start + lens 元数据
@@ -256,14 +257,14 @@ async def test_midpoint_replay_pagination_buffer_hit_and_pg_fallback(tmp_path: P
             await db.flush()
             claimed = await claim_run(db, run.id)
             assert claimed.lease_token is not None
-            run_id, lease = run.id, claimed.lease_token
+            run_id, attempt = run.id, attempt_from_run(claimed)
 
         bridge = AGUIEventBridge(
             sessions=env.sessions,
             run_id=run_id,
             thread_id="sess-replay",
             protocol_run_id=run_id,
-            lease_token=lease,
+            attempt=attempt,
             flush_interval_ms=0,
             flush_max_chars=64,
             redis_enabled=False,
@@ -279,7 +280,7 @@ async def test_midpoint_replay_pagination_buffer_hit_and_pg_fallback(tmp_path: P
         await bridge.close()
 
         async with env.sessions.begin() as db:
-            await complete_run(db, run_id, lease, final_text=expected_text)
+            await complete_run(db, run_id, attempt, final_text=expected_text)
 
         async with env.sessions() as db:
             full_frames = await load_ag_ui_frames(db, run_id)
@@ -353,14 +354,14 @@ async def test_live_cursor_upper_bound_includes_buffered_tail_before_pg_commit(t
             await db.flush()
             claimed = await claim_run(db, run.id)
             assert claimed.lease_token is not None
-            run_id, lease = run.id, claimed.lease_token
+            run_id, attempt = run.id, attempt_from_run(claimed)
 
         bridge = AGUIEventBridge(
             sessions=env.sessions,
             run_id=run_id,
             thread_id="sess-live-cursor",
             protocol_run_id=run_id,
-            lease_token=lease,
+            attempt=attempt,
             flush_interval_ms=0,
             flush_max_chars=64,
             redis_enabled=False,
@@ -391,7 +392,7 @@ async def test_live_cursor_upper_bound_includes_buffered_tail_before_pg_commit(t
             await bridge.push(PartEndEvent(index=0, part=TextPart(content=full_text)))
             await bridge.close()
             async with env.sessions.begin() as fin_db:
-                await complete_run(fin_db, run_id, lease, final_text=full_text)
+                await complete_run(fin_db, run_id, attempt, final_text=full_text)
 
         finisher = asyncio.create_task(_finish_soon())
         resp = await env.client.get(
@@ -536,14 +537,14 @@ async def test_execution_phase_projections_and_waiting_human_vs_subagents(tmp_pa
             assert claimed.execution_phase == RunExecutionPhase.PREPARING.value
             assert claimed.active_interrupt_kind is None
             assert claimed.lease_token is not None
-            lease = claimed.lease_token
+            attempt = attempt_from_run(claimed)
 
-            assert await set_run_execution_phase(db, run.id, lease, RunExecutionPhase.THINKING) is True
+            assert await set_run_execution_phase(db, run.id, attempt, RunExecutionPhase.THINKING) is True
             await db.refresh(claimed)
             assert claimed.execution_phase == RunExecutionPhase.THINKING.value
 
-            assert await set_run_execution_phase(db, run.id, lease, RunExecutionPhase.TOOL_EXECUTING) is True
-            assert await set_run_execution_phase(db, run.id, lease, RunExecutionPhase.COMPACTING) is True
+            assert await set_run_execution_phase(db, run.id, attempt, RunExecutionPhase.TOOL_EXECUTING) is True
+            assert await set_run_execution_phase(db, run.id, attempt, RunExecutionPhase.COMPACTING) is True
             await db.refresh(claimed)
             assert claimed.execution_phase == RunExecutionPhase.COMPACTING.value
 
@@ -551,7 +552,7 @@ async def test_execution_phase_projections_and_waiting_human_vs_subagents(tmp_pa
             interrupt = await create_interrupt_request(
                 db,
                 run.id,
-                lease,
+                attempt,
                 "cp-human",
                 kind=InterruptKind.TOOL_APPROVAL,
                 payload={"actions": [{"call_id": "c1", "name": "write_file"}]},
@@ -574,13 +575,13 @@ async def test_execution_phase_projections_and_waiting_human_vs_subagents(tmp_pa
             assert resumed.execution_phase == RunExecutionPhase.PREPARING.value
             assert resumed.active_interrupt_kind is None
             assert resumed.lease_token is not None
-            lease2 = resumed.lease_token
+            attempt2 = attempt_from_run(resumed)
 
             # 委派中断 -> waiting_subagents + active_interrupt_kind="delegation"
             del_interrupt = await create_interrupt_request(
                 db,
                 run.id,
-                lease2,
+                attempt2,
                 "cp-delegation",
                 kind=InterruptKind.DELEGATION,
                 payload={"child_run_ids": ["child-1"]},
@@ -598,16 +599,16 @@ async def test_execution_phase_projections_and_waiting_human_vs_subagents(tmp_pa
             assert resumed2.execution_phase == RunExecutionPhase.PREPARING.value
             assert resumed2.active_interrupt_kind is None
             assert resumed2.lease_token is not None
-            lease3 = resumed2.lease_token
+            attempt3 = attempt_from_run(resumed2)
 
             cancelling = await request_cancel(db, run.id, 2)
             assert cancelling.state == RunState.CANCEL_REQUESTED
             assert cancelling.execution_phase == RunExecutionPhase.FINISHING.value
             assert cancelling.active_interrupt_kind is None
             # cancel_requested 期间不允许倒退回 thinking
-            assert await set_run_execution_phase(db, run.id, lease3, RunExecutionPhase.THINKING) is False
+            assert await set_run_execution_phase(db, run.id, attempt3, RunExecutionPhase.THINKING) is False
 
-            cancelled = await acknowledge_cancel(db, run.id, lease3)
+            cancelled = await acknowledge_cancel(db, run.id, attempt3)
             assert cancelled.state == RunState.CANCELLED
             assert cancelled.execution_phase == RunExecutionPhase.TERMINAL.value
             assert cancelled.active_interrupt_kind is None
@@ -617,21 +618,21 @@ async def test_execution_phase_projections_and_waiting_human_vs_subagents(tmp_pa
             r_sleep = await create_run(db, 2, input_text="定时休眠测试")
             c_sleep = await claim_run(db, r_sleep.id)
             assert c_sleep.lease_token is not None
-            paused_timer = await pause_for_interrupt(db, r_sleep.id, c_sleep.lease_token, "cp-timer", interrupt_kind="timer")
+            paused_timer = await pause_for_interrupt(db, r_sleep.id, attempt_from_run(c_sleep), "cp-timer", interrupt_kind="timer")
             assert paused_timer.execution_phase == RunExecutionPhase.SLEEPING.value
             assert paused_timer.active_interrupt_kind == "timer"
 
             r_ext = await create_run(db, 2, input_text="外部事件休眠测试")
             c_ext = await claim_run(db, r_ext.id)
             assert c_ext.lease_token is not None
-            paused_ext = await pause_for_interrupt(db, r_ext.id, c_ext.lease_token, "cp-ext", interrupt_kind="external_event")
+            paused_ext = await pause_for_interrupt(db, r_ext.id, attempt_from_run(c_ext), "cp-ext", interrupt_kind="external_event")
             assert paused_ext.execution_phase == RunExecutionPhase.SLEEPING.value
             assert paused_ext.active_interrupt_kind == "external_event"
 
             r_q = await create_run(db, 2, input_text="用户提问中断测试")
             c_q = await claim_run(db, r_q.id)
             assert c_q.lease_token is not None
-            paused_q = await pause_for_interrupt(db, r_q.id, c_q.lease_token, "cp-q", interrupt_kind=InterruptKind.USER_QUESTION)
+            paused_q = await pause_for_interrupt(db, r_q.id, attempt_from_run(c_q), "cp-q", interrupt_kind=InterruptKind.USER_QUESTION)
             assert paused_q.execution_phase == RunExecutionPhase.WAITING_HUMAN.value
             assert paused_q.active_interrupt_kind == InterruptKind.USER_QUESTION.value
 
@@ -644,12 +645,12 @@ async def test_execution_phase_projections_and_waiting_human_vs_subagents(tmp_pa
             r_sse = await create_run(db, 2, input_text="SSE 阶段推送测试")
             c_sse = await claim_run(db, r_sse.id)
             assert c_sse.lease_token is not None
-            sse_run_id, sse_lease = r_sse.id, c_sse.lease_token
+            sse_run_id, sse_attempt = r_sse.id, attempt_from_run(c_sse)
 
             r_child = await create_run(db, 2, parent_run_id=sse_run_id, input_text="子代理阶段推送测试")
             c_child = await claim_run(db, r_child.id)
             assert c_child.lease_token is not None
-            child_id, child_lease = r_child.id, c_child.lease_token
+            child_id, child_attempt = r_child.id, attempt_from_run(c_child)
 
         # 同时校验 HTTP RunOut 详情接口携带 execution_phase 与 active_interrupt_kind
         detail_resp = await env.client.get(f"/api/v2/runs/{sse_run_id}", headers=env.auth("user"))
@@ -685,8 +686,8 @@ async def test_execution_phase_projections_and_waiting_human_vs_subagents(tmp_pa
 
             # 仅变更主运行与子运行的 execution_phase 并触发 PG 同步通知
             async with env.sessions.begin() as upd_db:
-                assert await set_run_execution_phase(upd_db, sse_run_id, sse_lease, RunExecutionPhase.THINKING) is True
-                assert await set_run_execution_phase(upd_db, child_id, child_lease, RunExecutionPhase.TOOL_EXECUTING) is True
+                assert await set_run_execution_phase(upd_db, sse_run_id, sse_attempt, RunExecutionPhase.THINKING) is True
+                assert await set_run_execution_phase(upd_db, child_id, child_attempt, RunExecutionPhase.TOOL_EXECUTING) is True
             await bus_module.notify_run_event(sse_run_id, sequence=2, redis_enabled=False)
 
             upd_chunks = [

@@ -14,15 +14,18 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.enums.run import InterruptKind, InterruptState, RunEventType, RunState
 from app.models.base import shanghai_now
-from app.models.run import AgentRun, AgentRunEvent, AgentRunEventSequence, RunInterrupt
+from app.models.run import AgentRun, AgentRunEvent, AgentRunEventSequence, RunInterrupt, RunStepSnapshot
 from app.services.runs.events import append_ag_ui_events, replay_ag_ui_events
 from app.services.runs.interrupts import persist_interrupt, resolve_interrupt
 import app.services.runs.lifecycle as run_manager_module
 from app.services.runs.lifecycle import (
+    AttemptRef,
     RunConflictError,
     RunNotFoundError,
     acknowledge_cancel,
+    attempt_from_run,
     claim_run,
+    commit_run_step,
     complete_run,
     create_run,
     expire_interrupts,
@@ -71,22 +74,24 @@ async def test_run_lifecycle_and_replay(tmp_path: Path) -> None:
                 await get_owned_run(db, run_id, 2)
             claimed = await claim_run(db, run_id)
             token = claimed.lease_token
+            attempt = attempt_from_run(claimed)
+            wrong_attempt = AttemptRef(tenant_id=attempt.tenant_id, run_id=run_id, worker_id=attempt.worker_id, epoch=attempt.epoch, token="wrong-token")
             assert token and claimed.state == "running"
             with pytest.raises(RunConflictError):
                 await claim_run(db, run_id)
             with pytest.raises(RunConflictError):
-                await complete_run(db, run_id, "wrong-token")
+                await complete_run(db, run_id, wrong_attempt)
             with pytest.raises(RunConflictError):
                 await append_ag_ui_events(
                     db,
                     run_id,
-                    "wrong-token",
+                    wrong_attempt,
                     [{"type": EventType.TEXT_MESSAGE_CONTENT.value, "messageId": "m-1", "delta": "private"}],
                 )
             await persist_interrupt(
                 db,
                 run_id,
-                token,
+                attempt,
                 "checkpoint-1",
                 InterruptKind.TOOL_APPROVAL,
                 {"actions": [{"name": "search", "call_id": "call-search-1"}]},
@@ -94,14 +99,31 @@ async def test_run_lifecycle_and_replay(tmp_path: Path) -> None:
             paused = await get_owned_run(db, run_id, 1)
             assert paused.state == "interrupted" and paused.lease_token is None
             with pytest.raises(RunConflictError):
-                await complete_run(db, run_id, token)
+                await complete_run(db, run_id, attempt)
         async with sessions.begin() as db:
             with pytest.raises(RunConflictError):
                 await resume_interrupted_run(db, run_id)
             assert (await resolve_interrupt(db, run_id, 1, "approve")).state == InterruptState.RESOLVED
             resumed = await resume_interrupted_run(db, run_id)
             assert resumed.thread_id == first.thread_id and resumed.lease_token != token
-            completed = await complete_run(db, run_id, resumed.lease_token, checkpoint_id="checkpoint-2", final_text="完成")
+            resumed_attempt = attempt_from_run(resumed)
+            db.add(
+                RunStepSnapshot(
+                    id="checkpoint-2",
+                    tenant_id=resumed_attempt.tenant_id,
+                    thread_id=resumed.thread_id,
+                    run_id=run_id,
+                    owner_id=1,
+                    node_name="model",
+                    step_index=1,
+                    messages_json="[]",
+                    message_refs_json=[],
+                    state_json={},
+                )
+            )
+            await commit_run_step(db, resumed_attempt, snapshot_id="checkpoint-2", expected_prev_checkpoint_id="checkpoint-1")
+            await db.refresh(resumed)
+            completed = await complete_run(db, run_id, resumed_attempt, checkpoint_id="checkpoint-2", final_text="完成")
             assert completed.state == "completed" and completed.checkpoint_id == "checkpoint-2"
             assert completed.active_thread_id is None
         async with sessions.begin() as db:
@@ -162,18 +184,17 @@ async def test_run_cancel_and_expired_lease(tmp_path: Path) -> None:
             active = await create_run(db, 1)
             lost = await create_run(db, 1)
             assert (await request_cancel(db, queued.id, 1)).state == "cancelled"
-            active_token = (await claim_run(db, active.id)).lease_token
-            lost_token = (await claim_run(db, lost.id)).lease_token
-            assert active_token and lost_token
+            active_attempt = attempt_from_run(await claim_run(db, active.id))
+            lost_attempt = attempt_from_run(await claim_run(db, lost.id))
             assert (await request_cancel(db, active.id, 1)).state == "cancel_requested"
-            assert (await acknowledge_cancel(db, active.id, active_token)).state == "cancelled"
+            assert (await acknowledge_cancel(db, active.id, active_attempt)).state == "cancelled"
         async with sessions.begin() as db:
             await db.execute(update(AgentRun).where(AgentRun.id == lost.id).values(lease_expires_at=shanghai_now(naive=True) - timedelta(seconds=1)))
         async with sessions.begin() as db:
             assert await recover_expired_runs(db, max_recovery_attempts=0) == 1
             assert (await get_owned_run(db, lost.id, 1)).failure_code == "lease_expired"
             with pytest.raises(RunConflictError):
-                await complete_run(db, lost.id, lost_token)
+                await complete_run(db, lost.id, lost_attempt)
             state_evs = await _state_events(db, lost.id)
             assert [ev.state for ev in state_evs] == ["queued", "running", "failed"]
             assert state_evs[-1].failure_code == "lease_expired"
@@ -258,15 +279,14 @@ async def test_concurrent_ag_ui_tool_events(tmp_path: Path) -> None:
     try:
         async with sessions.begin() as db:
             run = await create_run(db, 1)
-            token = (await claim_run(db, run.id)).lease_token
-            assert token
+            attempt = attempt_from_run(await claim_run(db, run.id))
 
         async def publish(idx: int) -> None:
             async with sessions.begin() as db:
                 await append_ag_ui_events(
                     db,
                     run.id,
-                    token,
+                    attempt,
                     [
                         {
                             "type": EventType.TOOL_CALL_START.value,
@@ -278,14 +298,15 @@ async def test_concurrent_ag_ui_tool_events(tmp_path: Path) -> None:
 
         await asyncio.gather(*(publish(i) for i in range(5)))
         async with sessions.begin() as db:
+            wrong_attempt = AttemptRef(tenant_id=attempt.tenant_id, run_id=run.id, worker_id=attempt.worker_id, epoch=attempt.epoch, token="wrong-token")
             with pytest.raises(RunConflictError):
                 await append_ag_ui_events(
                     db,
                     run.id,
-                    "wrong-token",
+                    wrong_attempt,
                     [{"type": EventType.TOOL_CALL_END.value, "toolCallId": "call-bad"}],
                 )
-            await complete_run(db, run.id, token)
+            await complete_run(db, run.id, attempt)
         async with sessions() as db:
             ag_rows = await replay_ag_ui_events(db, run.id)
             tool_starts = [row for row in ag_rows if row.event_type == EventType.TOOL_CALL_START.value]
@@ -305,8 +326,7 @@ async def test_streaming_events_and_record_run_usage_do_not_conflict(tmp_path: P
     try:
         async with sessions.begin() as db:
             run = await create_run(db, 1)
-            token = (await claim_run(db, run.id)).lease_token
-            assert token
+            attempt = attempt_from_run(await claim_run(db, run.id))
             start_version = (await db.get(AgentRun, run.id)).version
 
         async def emit_batch(index: int) -> None:
@@ -314,7 +334,7 @@ async def test_streaming_events_and_record_run_usage_do_not_conflict(tmp_path: P
                 await append_ag_ui_events(
                     db,
                     run.id,
-                    token,
+                    attempt,
                     [
                         {"type": EventType.TEXT_MESSAGE_CONTENT.value, "messageId": "m-1", "delta": f"p{index}-1"},
                         {"type": EventType.TEXT_MESSAGE_CONTENT.value, "messageId": "m-1", "delta": f"p{index}-2"},
@@ -327,7 +347,7 @@ async def test_streaming_events_and_record_run_usage_do_not_conflict(tmp_path: P
                 await record_run_usage(
                     db,
                     run.id,
-                    token,
+                    attempt,
                     model_calls_delta=1,
                     tool_calls_delta=2,
                     total_tokens_delta=150,
@@ -363,11 +383,11 @@ async def test_approval_expiry(tmp_path: Path) -> None:
     try:
         async with sessions.begin() as db:
             run = await create_run(db, 1)
-            token = (await claim_run(db, run.id)).lease_token
+            attempt = attempt_from_run(await claim_run(db, run.id))
             interrupt = await persist_interrupt(
                 db,
                 run.id,
-                token,
+                attempt,
                 "checkpoint-1",
                 InterruptKind.TOOL_APPROVAL,
                 {"actions": [{"name": "search", "call_id": "call-exp-1"}]},
@@ -396,11 +416,11 @@ async def test_approval_wait_has_no_deadline(tmp_path: Path, monkeypatch: pytest
     try:
         async with sessions.begin() as db:
             run = await create_run(db, 1, require_mcp_approval=True)
-            token = (await claim_run(db, run.id)).lease_token
+            attempt = attempt_from_run(await claim_run(db, run.id))
             interrupt = await persist_interrupt(
                 db,
                 run.id,
-                token,
+                attempt,
                 "checkpoint-no-deadline",
                 InterruptKind.TOOL_APPROVAL,
                 {"actions": [{"name": "mcp:search", "call_id": "call-nodl-1"}]},

@@ -55,7 +55,7 @@ from app.services.runs.events import (
 )
 from app.services.runs.hooks import register_run_state_listener
 from app.services.runs.interrupts import interrupt_output
-from app.services.runs.lifecycle import TERMINAL_STATES, RunConflictError, RunNotFoundError, queue_run_notification
+from app.services.runs.lifecycle import TERMINAL_STATES, AttemptRef, RunConflictError, RunNotFoundError, queue_run_notification
 from app.services.runs.streaming.bus import buffered_tail_seq, publish_ag_ui_frame
 
 EVENT_ADAPTER = TypeAdapter(Event)
@@ -173,7 +173,7 @@ class AGUIEventBridge:
         run_id: str,
         thread_id: str,
         protocol_run_id: str,
-        lease_token: str,
+        attempt: AttemptRef,
         publish_text: bool = True,
         publish_reasoning: bool = True,
         flush_interval_ms: int = 150,
@@ -183,7 +183,7 @@ class AGUIEventBridge:
     ) -> None:
         self._sessions = sessions
         self._run_id = run_id
-        self._lease_token = lease_token
+        self._attempt = attempt
         self._publish_text = publish_text
         self._publish_reasoning = publish_reasoning
         self._flush_interval = max(0.0, flush_interval_ms / 1000.0)
@@ -299,7 +299,7 @@ class AGUIEventBridge:
                 await append_running_events(
                     db,
                     self._run_id,
-                    self._lease_token,
+                    self._attempt,
                     drafts,
                     allow_cancel_requested=allow_cancel_requested,
                 )

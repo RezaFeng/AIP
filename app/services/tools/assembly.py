@@ -28,6 +28,7 @@ from app.models.provider import ModelCatalog
 from app.models.run import AgentRun
 from app.schemas.task_list import validate_task_dag
 from app.services.runs.events import persist_run_task_list
+from app.services.runs.lifecycle import AttemptRef, attempt_from_run
 from app.services.runs.interrupts import (
     format_external_event_resume_result,
     format_stagnation_alert_resume_result,
@@ -203,14 +204,14 @@ class RunPlanStore:
         self,
         sessions: async_sessionmaker[AsyncSession],
         run_id: str,
-        lease_token: str,
+        attempt: AttemptRef,
         *,
         initial_snapshot: dict[str, Any] | None = None,
         redis_enabled: bool = False,
     ) -> None:
         self._sessions = sessions
         self._run_id = run_id
-        self._lease_token = lease_token
+        self._attempt = attempt
         self._redis_enabled = redis_enabled
         self._revision = int(initial_snapshot.get("revision") or 0) if isinstance(initial_snapshot, dict) else 0
         self._item_meta: dict[str, dict[str, list[str]]] = self._extract_item_meta(initial_snapshot)
@@ -353,7 +354,7 @@ class RunPlanStore:
         }
 
     async def _persist(self) -> None:
-        if not self._lease_token:
+        if not self._attempt.token:
             return
         async with self._sessions.begin() as db:
             stmt = select(AgentRun).where(AgentRun.id == self._run_id, AgentRun.is_deleted == 0)
@@ -388,7 +389,7 @@ class RunPlanStore:
                 "revision": next_revision,
                 "items": [self._serialize_item(item) for item in self._items],
             }
-            await persist_run_task_list(db, self._run_id, self._lease_token, snapshot)
+            await persist_run_task_list(db, self._run_id, self._attempt, snapshot)
             self._revision = next_revision
         await notify_run_event(self._run_id, redis_enabled=self._redis_enabled)
 
@@ -587,7 +588,7 @@ class _NativePlanningToolSource:
         store = RunPlanStore(
             context.sessions,
             run.id,
-            run.lease_token or "",
+            attempt_from_run(run),
             initial_snapshot=run.task_list if isinstance(run.task_list, dict) else None,
             redis_enabled=context.settings.run.redis_enabled,
         )

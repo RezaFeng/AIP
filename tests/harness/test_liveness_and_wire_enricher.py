@@ -43,7 +43,7 @@ from app.services.runs.hooks import (
     unregister_wire_request_enricher,
 )
 from app.services.runs.interrupts import resolve_interrupt
-from app.services.runs.lifecycle import claim_run, create_interrupt_request, create_run, enqueue_run_steering
+from app.services.runs.lifecycle import claim_run, create_interrupt_request, create_run, enqueue_run_steering, attempt_from_run
 from tests.support.models import (
     ScriptedChatModel,
     ai_text,
@@ -243,7 +243,7 @@ async def test_detailed_token_usage_interrupt_columns_and_summary_qos_lane(tmp_p
             intr = await create_interrupt_request(
                 db,
                 claimed.id,
-                claimed.lease_token or "",
+                attempt_from_run(claimed),
                 snap.id,
                 kind=InterruptKind.TIMER,
                 payload={"resume_at": "2026-12-20T10:30:00+08:00", "correlation_key": "evt:order-42", "reason": "wait"},

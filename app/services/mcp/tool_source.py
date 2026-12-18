@@ -59,6 +59,7 @@ from app.services.mcp.policy import (
 )
 from app.services.providers.availability import effective_capabilities
 from app.services.runs.events import append_running_event
+from app.services.runs.lifecycle import RunConflictError, attempt_from_run
 from app.services.runs.streaming.bus import notify_run_event
 from app.services.tools.approval import (
     is_session_tool_allowed,
@@ -349,10 +350,12 @@ async def authorize_mcp_tool_call(
         grant_token = mcp_session_grant_token(run, row, connection, active.run, live_scope_tier=live_scope_tier)
         if grant_token is None or not await is_session_tool_allowed(db, run, tool_name, token=grant_token, run_settings=active.run):
             raise PermissionError("会话放行已撤销或策略已变化，请重新确认工具调用")
+        if not lease_token or run.lease_token != lease_token:
+            raise RunConflictError("执行器租约已失效")
         await append_running_event(
             db,
             run.id,
-            lease_token,
+            attempt_from_run(run),
             RunEventType.MCP_APPROVAL_ALLOWED,
             tool_name=tool_name,
             tool_call_id=tool_call_id,
@@ -548,6 +551,7 @@ class McpToolSource:
             for item in conn_items
         ]
         progress_state: dict[str, Any] = {"count": 0, "last_at": 0.0, "secrets": base_auth.redact_secrets}
+        run_attempt = attempt_from_run(run)
 
         async def resolve_headers(_run_ctx: RunContext[Any]) -> dict[str, str]:
             async with sessions() as db:
@@ -574,7 +578,7 @@ class McpToolSource:
                     await append_running_event(
                         event_db,
                         run.id,
-                        run.lease_token or "",
+                        run_attempt,
                         RunEventType.TOOL_PROGRESS,
                         tool_call_id=active_call_id,
                         tool_name=f"mcp_{connection_id}",

@@ -27,7 +27,7 @@ from app.models.run import AgentRun, AgentRunEvent, RunInterrupt, RunStepSnapsho
 from app.models.session import AgentSession
 from app.services.harness.engine import execute_text_run
 from app.services.runs.interrupts import resolve_interrupt
-from app.services.runs.lifecycle import claim_run, complete_run, create_run, enqueue_run_steering
+from app.services.runs.lifecycle import claim_run, complete_run, create_run, enqueue_run_steering, attempt_from_run
 from app.services.tools.assembly import (
     STATIC_DYNAMIC_TOOL_THRESHOLD,
     RunPlanStore,
@@ -108,7 +108,7 @@ async def test_control_plane_planning_runs_before_sibling_approval_interrupt(tmp
             plan_store = RunPlanStore(
                 sessions,
                 active_run.id,
-                active_run.lease_token or "",
+                attempt_from_run(active_run),
                 initial_snapshot=active_run.task_list if isinstance(active_run.task_list, dict) else None,
             )
 
@@ -522,7 +522,7 @@ async def test_mid_flight_run_steering_api_and_durable_ack(tmp_path: Path) -> No
                 agent_config_version=1, agent_system_prompt="", agent_temperature=Decimal("1"), agent_max_output_tokens=1024,
             )
             claimed_done = await claim_run(db, done_run.id)
-            await complete_run(db, claimed_done.id, claimed_done.lease_token or "", final_text="done", checkpoint_id="cp-done")
+            await complete_run(db, claimed_done.id, attempt_from_run(claimed_done), final_text="done")
             fail_run_row = await create_run(
                 db, 1, input_text="fail with steering", agent_id=1, model_id=1,
                 agent_config_version=1, agent_system_prompt="", agent_temperature=Decimal("1"), agent_max_output_tokens=1024,

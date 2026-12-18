@@ -26,7 +26,7 @@ from app.services.harness.engine import execute_text_run
 from app.services.mcp.bindings import mcp_model_tool_name
 from app.services.runs.hooks import iter_run_context_providers
 from app.services.runs.interrupts import persist_interrupt
-from app.services.runs.lifecycle import claim_run
+from app.services.runs.lifecycle import attempt_from_run, claim_run
 from app.services.sandbox.contract import SandboxExecResult
 from app.services.sandbox.sessions import hibernate_expired_sandboxes, resolve_sandbox_scope
 from app.services.spaces.hooks import _space_run_context_provider
@@ -341,7 +341,7 @@ async def test_space_context_newest_first_24k_trim_watermark_and_approval_all_bl
             interrupt = await persist_interrupt(
                 db,
                 run_id,
-                lease_tok,
+                attempt_from_run(claimed),
                 snap.id,
                 InterruptKind.TOOL_APPROVAL,
                 {"actions": [{"call_id": "call-sp-1", "name": mcp_model_tool_name(conn_id, "update_plan"), "arguments": {}}]},

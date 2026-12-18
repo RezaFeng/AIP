@@ -21,7 +21,7 @@ from app.models.sandbox import SandboxLease
 from app.models.skill import RunSkill
 from app.services.agents.service import ensure_system_default_agent
 from app.services.harness.engine import execute_text_run
-from app.services.runs.lifecycle import RunConflictError, claim_run, complete_run, create_run, drain_run_notifications
+from app.services.runs.lifecycle import RunConflictError, claim_run, complete_run, create_run, drain_run_notifications, attempt_from_run
 from app.services.sandbox.sessions import SandboxSessionManager, destroy_scope_sandbox, resolve_sandbox_scope
 from app.services.sessions import delegation as delegation_mod
 from app.services.sessions.delegation import (
@@ -108,9 +108,9 @@ async def test_advisory_locks_slot_guard_and_reconcile_pending_delegations(tmp_p
 
             # 3. reconcile_pending_delegations 补偿唤醒孤立卡住的 INTERRUPTED 父运行
             async with sessions.begin() as db:
-                await complete_run(db, c1.id, c1.lease_token, final_text="c1 done", checkpoint_id="cp-c1")
+                await complete_run(db, c1.id, attempt_from_run(c1), final_text="c1 done")
                 c2 = await claim_run(db, c2.id)
-                await complete_run(db, c2.id, c2.lease_token, final_text="c2 done", checkpoint_id="cp-c2")
+                await complete_run(db, c2.id, attempt_from_run(c2), final_text="c2 done")
                 parent_row = await db.get(AgentRun, parent.id)
                 assert parent_row is not None
                 parent_row.state = RunState.INTERRUPTED

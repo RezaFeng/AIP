@@ -37,7 +37,7 @@ from app.services.runs.interrupts import (
     persist_interrupt,
     resolve_due_timer_interrupts,
 )
-from app.services.runs.lifecycle import claim_run, complete_run, create_run
+from app.services.runs.lifecycle import claim_run, complete_run, create_run, attempt_from_run
 from app.services.tools.execution import ToolArgumentsError
 from app.services.sessions.delegation import (
     DELEGATE_TO_AGENT_TOOL,
@@ -131,17 +131,19 @@ async def test_reactive_inbox_coalesce_wakeup_and_running_direct_delivery(tmp_pa
 
         # 主运行先收尾，线程恢复空闲
         async with env.sessions.begin() as db:
-            await complete_run(db, main_id, main_lease, final_text="已派发后台任务。")
+            main_row = await db.get(AgentRun, main_id)
+            assert main_row is not None
+            await complete_run(db, main_id, attempt_from_run(main_row), final_text="已派发后台任务。")
 
         # 两个后台子代理先后完成，触发收件箱入队与防抖窗口合并
         async with env.sessions.begin() as db:
             ca = await claim_run(db, child_a_id)
             assert ca.lease_token is not None
-            await complete_run(db, child_a_id, ca.lease_token, final_text="A 调研完成：结论 Alpha")
+            await complete_run(db, child_a_id, attempt_from_run(ca), final_text="A 调研完成：结论 Alpha")
         async with env.sessions.begin() as db:
             cb = await claim_run(db, child_b_id)
             assert cb.lease_token is not None
-            await complete_run(db, child_b_id, cb.lease_token, final_text="B 调研完成：结论 Beta")
+            await complete_run(db, child_b_id, attempt_from_run(cb), final_text="B 调研完成：结论 Beta")
 
         async with env.sessions() as db:
             ev_rows = list(
@@ -239,6 +241,7 @@ async def test_sleep_execution_timer_external_event_and_stagnation_alert(tmp_pat
             run_timer = await claim_run(db, run_timer_id)
             assert run_timer.lease_token is not None
             lease_timer = run_timer.lease_token
+            attempt_timer = attempt_from_run(run_timer)
 
         sleep_ctx = ToolContext(sessions=env.sessions, run_id=run_timer_id, owner_id=2, lease_token=lease_timer)
         sleep_tool = make_sleep_execution_tool(sleep_ctx)
@@ -257,7 +260,7 @@ async def test_sleep_execution_timer_external_event_and_stagnation_alert(tmp_pat
             intr_timer = await persist_interrupt(
                 db,
                 run_timer_id,
-                lease_timer,
+                attempt_timer,
                 "cp-timer-1",
                 InterruptKind.TIMER,
                 timer_payload,
@@ -287,6 +290,7 @@ async def test_sleep_execution_timer_external_event_and_stagnation_alert(tmp_pat
             run_ext = await claim_run(db, run_ext_id)
             assert run_ext.lease_token is not None
             lease_ext = run_ext.lease_token
+            attempt_ext = attempt_from_run(run_ext)
 
         ext_ctx = ToolContext(sessions=env.sessions, run_id=run_ext_id, owner_id=2, lease_token=lease_ext)
         ext_tool = make_sleep_execution_tool(ext_ctx)
@@ -299,7 +303,7 @@ async def test_sleep_execution_timer_external_event_and_stagnation_alert(tmp_pat
             intr_ext = await persist_interrupt(
                 db,
                 run_ext_id,
-                lease_ext,
+                attempt_ext,
                 "cp-ext-1",
                 InterruptKind.EXTERNAL_EVENT,
                 ext_exc.value.metadata["payload"],
@@ -356,7 +360,7 @@ async def test_sleep_execution_timer_external_event_and_stagnation_alert(tmp_pat
             intr_stag = await persist_interrupt(
                 db,
                 run_stag_id,
-                run_stag.lease_token,
+                attempt_from_run(run_stag),
                 "cp-stag-1",
                 InterruptKind.STAGNATION_ALERT,
                 {"reason": "连续 4 步重复调用相同查询且零增量进展", "diagnostics": {"window_steps": 4}},
@@ -542,7 +546,7 @@ async def test_delegation_no_hard_cap_artifact_passthrough_model_tier_and_escala
         async with env.sessions.begin() as db:
             c0_claimed = await claim_run(db, child_ids[0])
             assert c0_claimed.lease_token is not None
-            await complete_run(db, child_ids[0], c0_claimed.lease_token, final_text="首轮完成")
+            await complete_run(db, child_ids[0], attempt_from_run(c0_claimed), final_text="首轮完成")
 
         send_tool = make_send_message_to_subagent_tool(ctx)
         with pytest.raises(CallDeferred) as send_exc:
@@ -597,10 +601,12 @@ async def test_delegation_no_hard_cap_artifact_passthrough_model_tier_and_escala
             )
         esc_c1, esc_c2 = esc_defer.value.metadata["payload"]["child_run_ids"]
         async with env.sessions.begin() as db:
+            esc_parent_row = await db.get(AgentRun, esc_parent_id)
+            assert esc_parent_row is not None
             parent_intr = await persist_interrupt(
                 db,
                 esc_parent_id,
-                esc_lease,
+                attempt_from_run(esc_parent_row),
                 "cp-esc-parent",
                 InterruptKind.DELEGATION,
                 esc_defer.value.metadata["payload"],
@@ -608,7 +614,7 @@ async def test_delegation_no_hard_cap_artifact_passthrough_model_tier_and_escala
             # 分支 1 完成
             r_c1 = await claim_run(db, esc_c1)
             assert r_c1.lease_token is not None
-            await complete_run(db, esc_c1, r_c1.lease_token, final_text="分支1已完成交付")
+            await complete_run(db, esc_c1, attempt_from_run(r_c1), final_text="分支1已完成交付")
             # 此时分支 2 还在排队，父运行仍为 pending
             await db.refresh(parent_intr)
             assert parent_intr.state == InterruptState.PENDING
@@ -619,7 +625,7 @@ async def test_delegation_no_hard_cap_artifact_passthrough_model_tier_and_escala
             c2_intr = await persist_interrupt(
                 db,
                 esc_c2,
-                r_c2.lease_token,
+                attempt_from_run(r_c2),
                 "cp-esc-c2",
                 InterruptKind.TOOL_APPROVAL,
                 {"actions": [{"name": "write_erp", "call_id": "call_1"}]},
@@ -659,6 +665,7 @@ async def test_map_subagents_batch_schema_validation_and_jsonl_deliverable(tmp_p
             parent_run = await claim_run(db, parent_id)
             assert parent_run.lease_token is not None
             parent_lease = parent_run.lease_token
+            parent_attempt = attempt_from_run(parent_run)
 
         ctx = ToolContext(sessions=env.sessions, run_id=parent_id, owner_id=2, lease_token=parent_lease)
         map_tool = make_map_subagents_tool(ctx, allowed_agent_ids=frozenset(), allow_ad_hoc=True)
@@ -690,7 +697,7 @@ async def test_map_subagents_batch_schema_validation_and_jsonl_deliverable(tmp_p
             p_intr = await persist_interrupt(
                 db,
                 parent_id,
-                parent_lease,
+                parent_attempt,
                 "cp-map-1",
                 InterruptKind.DELEGATION,
                 map_payload,
@@ -703,7 +710,7 @@ async def test_map_subagents_batch_schema_validation_and_jsonl_deliverable(tmp_p
             for cid, ans in zip(child_ids, answers, strict=True):
                 child = await claim_run(db, cid)
                 assert child.lease_token is not None
-                await complete_run(db, cid, child.lease_token, final_text=ans)
+                await complete_run(db, cid, attempt_from_run(child), final_text=ans)
 
             await db.refresh(p_intr)
             assert p_intr.state == InterruptState.RESOLVED
@@ -740,9 +747,9 @@ async def test_dag_plan_store_workspace_notify_and_session_digest_contract(tmp_p
         async with env.sessions.begin() as db:
             claimed = await claim_run(db, run_id)
             assert claimed.lease_token is not None
-            lease_token = claimed.lease_token
+            plan_attempt = attempt_from_run(claimed)
 
-        store = RunPlanStore(env.sessions, run_id, lease_token)
+        store = RunPlanStore(env.sessions, run_id, plan_attempt)
         await store.set_items(
             [
                 PlanItem(id="root", content="总览调研", status=TaskStatus.in_progress),
@@ -760,7 +767,7 @@ async def test_dag_plan_store_workspace_notify_and_session_digest_contract(tmp_p
             assert isinstance(saved_run.task_list, dict)
             snapshot = saved_run.task_list
 
-        rehydrated = RunPlanStore(env.sessions, run_id, lease_token, initial_snapshot=snapshot)
+        rehydrated = RunPlanStore(env.sessions, run_id, plan_attempt, initial_snapshot=snapshot)
         items_by_id = {item.id: item for item in await rehydrated.get_items()}
         assert items_by_id["b1"].parent_id == "root"
         assert items_by_id["merge"].depends_on == ["b1", "b2"]
@@ -834,7 +841,7 @@ async def test_dag_plan_store_workspace_notify_and_session_digest_contract(tmp_p
         async with env.sessions.begin() as db:
             ws_claimed = await claim_run(db, dispatched_ws_run_id)
             assert ws_claimed.lease_token is not None
-            await complete_run(db, dispatched_ws_run_id, ws_claimed.lease_token, final_text="季度数据整理完成")
+            await complete_run(db, dispatched_ws_run_id, attempt_from_run(ws_claimed), final_text="季度数据整理完成")
 
         async with env.sessions() as db:
             ws_inbox = await db.scalar(
@@ -1011,7 +1018,7 @@ async def test_task_list_dag_fields_inheritance_and_delegation_binding(tmp_path:
                     )
                 )
                 await db.flush()
-                done_child = await complete_run(db, child.id, child.lease_token or "", final_text="违约金核查已完成。")
+                done_child = await complete_run(db, child.id, attempt_from_run(child), final_text="违约金核查已完成。")
                 await on_delegation_run_state_changed(db, done_child, RunState.COMPLETED, shanghai_now(naive=True))
 
         parent_out_after = (await env.client.get(f"/api/v2/runs/{parent_id}", headers=env.auth("admin"))).json()

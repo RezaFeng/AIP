@@ -18,7 +18,7 @@ from app.models.base import shanghai_now
 from app.models.space import CollabSpaceMember
 from app.services.harness.engine import execute_text_run
 from app.services.runs.interrupts import persist_interrupt
-from app.services.runs.lifecycle import claim_run
+from app.services.runs.lifecycle import claim_run, attempt_from_run
 from app.services.tools.assembly import make_worker_tool_resolver
 from tests.spaces._helpers import publish_to_tenant
 from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls
@@ -40,7 +40,7 @@ async def _persist_tool_approval_interrupt(sessions, run_id: str, cp_id: str, ca
             interrupt = await persist_interrupt(
                 db,
                 run_id,
-                claimed.lease_token,
+                attempt_from_run(claimed),
                 cp_id,
                 InterruptKind.TOOL_APPROVAL,
                 {"actions": [{"call_id": call_id, "name": "create_automation", "arguments": {"name": "敏感任务"}}]},
