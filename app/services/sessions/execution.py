@@ -396,15 +396,16 @@ async def create_session_run(
         if claim.rowcount != 1:
             raise RunConflictError("会话已变化")
 
-        if session.cancelled_at is not None:
-            # 用户开启新对话轮次时清理早于上次取消墓碑的残余收件箱事件，防止旧取消批次干扰新轮次
+        current_cancel_epoch = int(session.cancel_epoch or 0)
+        if current_cancel_epoch > 0:
+            # 用户开启新对话轮次时严格按作用域 cancel_epoch 清理旧世代残余收件箱事件（不再依赖时间戳比较）
             await db.execute(
                 update(SessionInboxEvent)
                 .where(
                     SessionInboxEvent.session_id == session_id,
                     SessionInboxEvent.state.in_((INBOX_STATE_PENDING, INBOX_STATE_CLAIMED)),
                     SessionInboxEvent.is_deleted == 0,
-                    SessionInboxEvent.create_time <= session.cancelled_at,
+                    SessionInboxEvent.cancel_epoch < current_cancel_epoch,
                 )
                 .values(
                     state=INBOX_STATE_EXPIRED,
@@ -455,7 +456,14 @@ async def create_session_run(
         elif active_mains:
             allow_thread_queue = True
 
-        run = await create_run(db, owner_id, **options, allow_thread_queue=allow_thread_queue, run_settings=active_run)
+        run = await create_run(
+            db,
+            owner_id,
+            **options,
+            cancel_epoch=current_cancel_epoch,
+            allow_thread_queue=allow_thread_queue,
+            run_settings=active_run,
+        )
         run.ag_ui_run_id = protocol_run_id
         if protocol_user_message_id is not None:
             user_message = await db.scalar(select(AgentRunMessage).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == MessageRole.USER))

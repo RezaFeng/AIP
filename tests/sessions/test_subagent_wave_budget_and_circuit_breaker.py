@@ -829,7 +829,8 @@ async def test_parent_cancelled_cascades_background_and_silences_inbox(tmp_path:
             assert sc_after is not None
             assert sc_after.execution_mode == RunExecutionMode.BACKGROUND.value
 
-            # 4. 会话取消墓碑（session.cancelled_at）同时触发熔断器与静默墓碑前后台子代理收件箱入队
+            # 4. 会话取消墓碑（cancel_epoch 递增 + cancelled_at）同时触发熔断器与静默旧世代后台子代理收件箱入队
+            sess.cancel_epoch = int(sess.cancel_epoch or 0) + 1
             setattr(sess, "cancelled_at", now + timedelta(seconds=5))
             assert await evaluate_delegation_circuit_breaker(db, m_wait) is not None
             sc_after.state = RunState.COMPLETED

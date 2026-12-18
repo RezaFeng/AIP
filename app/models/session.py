@@ -123,3 +123,10 @@ class SessionInboxEvent(CustomBaseModel):
     lease_token: Mapped[str | None] = mapped_column(String(36), nullable=True, comment="当前认领该事件的 Worker 租约令牌")
     lease_expires_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="事件认领租约过期时间")
     consumed_by_run_id: Mapped[str | None] = mapped_column(String(36), nullable=True, comment="最终消费该事件的主运行 ID")
+    cancel_epoch: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+        comment="收件箱事件继承的作用域取消世代号（严格按世代判定是否被会话取消墓碑拦截）",
+    )

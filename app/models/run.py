@@ -182,6 +182,26 @@ class AgentRun(CustomBaseModel):
         nullable=True,
         comment="进入 cancel_requested 后的受控清理宽限截止时间",
     )
+    cancel_epoch: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+        comment="运行创建时继承的作用域取消世代号（早于会话当前 cancel_epoch 的迟到交付自动静默）",
+    )
+    delivery_target_session_id: Mapped[str | None] = mapped_column(
+        String(36),
+        nullable=True,
+        index=True,
+        comment="异步子任务与受控转交的显式结果投递目标会话 ID；空值回退所属 session_id",
+    )
+    wait_dependency_ids: Mapped[list[str]] = mapped_column(
+        JSON,
+        nullable=False,
+        default=list,
+        server_default="[]",
+        comment="当前运行显式等待依赖的上游运行 ID 列表（多等待 DAG，创建时拒绝成环）",
+    )
     lease_token: Mapped[str | None] = mapped_column(String(36), nullable=True, comment="执行器租约令牌")
     lease_expires_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="执行器租约到期时间")
     heartbeat_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="执行器最近心跳时间")

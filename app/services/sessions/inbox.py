@@ -106,9 +106,10 @@ async def enqueue_session_inbox_event(
     payload: Mapping[str, Any],
     space_id: str | None = None,
     coalesce_seconds: float = INBOX_DEFAULT_COALESCE_SECONDS,
+    source_cancel_epoch: int | None = None,
     now: datetime | None = None,
 ) -> SessionInboxEvent | None:
-    """幂等写入会话收件箱事件，并将同 thread_id 未消费 pending 事件的 due_at 微调至防抖窗末尾以合并唤醒。"""
+    """幂等写入会话收件箱事件，继承来源作用域 cancel_epoch 并严格按世代拦截旧取消墓碑前迟到投递。"""
     cleaned_sid = (session_id or "").strip()
     cleaned_tid = (thread_id or "").strip()
     cleaned_kind = (source_kind or "").strip()[:32]
@@ -119,21 +120,27 @@ async def enqueue_session_inbox_event(
         return None
 
     current_time = now or shanghai_now(naive=True)
-    if cleaned_kind in (INBOX_SOURCE_SUBAGENT_TERMINAL, INBOX_SOURCE_SUBAGENT_BLOCKED):
-        session_cancelled_at = await db.scalar(
-            select(AgentSession.cancelled_at).where(
-                AgentSession.id == cleaned_sid,
-                AgentSession.is_deleted == 0,
+    current_session_epoch = int(
+        (
+            await db.scalar(
+                select(AgentSession.cancel_epoch).where(
+                    AgentSession.id == cleaned_sid,
+                    AgentSession.is_deleted == 0,
+                )
             )
         )
-        if session_cancelled_at is not None:
-            origin_time: datetime | None = None
-            if cleaned_src_run is not None:
-                origin_time = await db.scalar(
-                    select(AgentRun.create_time).where(AgentRun.id == cleaned_src_run)
-                )
-            if (origin_time or current_time) <= session_cancelled_at:
-                return None
+        or 0
+    )
+    if source_cancel_epoch is not None:
+        effective_epoch = max(0, int(source_cancel_epoch))
+    elif cleaned_src_run is not None:
+        raw_src_epoch = await db.scalar(select(AgentRun.cancel_epoch).where(AgentRun.id == cleaned_src_run))
+        effective_epoch = int(raw_src_epoch) if raw_src_epoch is not None else current_session_epoch
+    else:
+        effective_epoch = current_session_epoch
+
+    if effective_epoch < current_session_epoch:
+        return None
 
     if cleaned_src_run is not None:
         existing = await db.scalar(
@@ -159,6 +166,7 @@ async def enqueue_session_inbox_event(
         payload=dict(payload),
         state=INBOX_STATE_PENDING,
         due_at=target_due,
+        cancel_epoch=effective_epoch,
         is_deleted=0,
         status=1,
     )
@@ -271,18 +279,20 @@ async def peek_running_inbox_events(db: AsyncSession, run: AgentRun) -> list[dic
     )
     if not pending_rows:
         return []
-    session_cancelled_at = await db.scalar(
-        select(AgentSession.cancelled_at).where(
-            AgentSession.id == run.session_id,
-            AgentSession.is_deleted == 0,
+    current_session_epoch = int(
+        (
+            await db.scalar(
+                select(AgentSession.cancel_epoch).where(
+                    AgentSession.id == run.session_id,
+                    AgentSession.is_deleted == 0,
+                )
+            )
         )
+        or 0
     )
-    if session_cancelled_at is not None:
-        pending_rows = [
-            ev
-            for ev in pending_rows
-            if ev.create_time is None or ev.create_time > session_cancelled_at
-        ]
+    effective_floor = max(current_session_epoch, int(run.cancel_epoch or 0))
+    if effective_floor > 0:
+        pending_rows = [ev for ev in pending_rows if int(ev.cancel_epoch or 0) >= effective_floor]
         if not pending_rows:
             return []
     return [
@@ -306,16 +316,22 @@ async def _expire_pre_tombstone_pending_inbox_events(
     *,
     now: datetime,
 ) -> int:
-    """在写事务内将命中会话取消墓碑（create_time <= cancelled_at）的到期 pending 收件箱事件原子过期。"""
+    """在写事务内将低于会话当前 cancel_epoch 世代的到期 pending 收件箱事件原子过期。"""
     if run.parent_run_id is not None or run.session_id is None:
         return 0
-    session_cancelled_at = await db.scalar(
-        select(AgentSession.cancelled_at).where(
-            AgentSession.id == run.session_id,
-            AgentSession.is_deleted == 0,
+    current_session_epoch = int(
+        (
+            await db.scalar(
+                select(AgentSession.cancel_epoch).where(
+                    AgentSession.id == run.session_id,
+                    AgentSession.is_deleted == 0,
+                )
+            )
         )
+        or 0
     )
-    if session_cancelled_at is None:
+    effective_floor = max(current_session_epoch, int(run.cancel_epoch or 0))
+    if effective_floor <= 0:
         return 0
     expired_ids = list(
         (
@@ -327,7 +343,7 @@ async def _expire_pre_tombstone_pending_inbox_events(
                     SessionInboxEvent.state == INBOX_STATE_PENDING,
                     SessionInboxEvent.is_deleted == 0,
                     SessionInboxEvent.due_at <= now,
-                    SessionInboxEvent.create_time <= session_cancelled_at,
+                    SessionInboxEvent.cancel_epoch < effective_floor,
                 )
                 .values(
                     state=INBOX_STATE_EXPIRED,
@@ -618,17 +634,14 @@ async def execute_session_inbox_wakeup(
 
             stale_ids: list[str] = []
             valid_events: list[SessionInboxEvent] = []
+            current_session_epoch = int(session.cancel_epoch or 0)
             for ev in events:
                 is_cancelled_subagent = (
                     ev.source_kind == INBOX_SOURCE_SUBAGENT_TERMINAL
                     and str((ev.payload or {}).get("state") or "").strip().lower() == RunState.CANCELLED.value
                 )
-                is_before_tombstone = (
-                    session.cancelled_at is not None
-                    and ev.create_time is not None
-                    and ev.create_time <= session.cancelled_at
-                )
-                if is_cancelled_subagent or is_before_tombstone:
+                is_stale_epoch = int(ev.cancel_epoch or 0) < current_session_epoch
+                if is_cancelled_subagent or is_stale_epoch:
                     stale_ids.append(ev.id)
                 else:
                     valid_events.append(ev)
@@ -778,6 +791,7 @@ async def execute_session_inbox_wakeup(
                     space_id=session.space_id,
                     project_id=project_id,
                     project_instructions=project_instructions,
+                    cancel_epoch=current_session_epoch,
                     run_settings=active_run_settings,
                 )
             except RunConflictError:

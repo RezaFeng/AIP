@@ -72,7 +72,7 @@ from app.services.runs.lifecycle import (
 )
 from app.services.runs.queries import load_run_user_message_and_attachments
 from app.services.sessions.blackboard import build_session_blackboard_out
-from app.services.sessions.delegation import load_delegatable_roster
+from app.services.sessions.delegation import load_delegatable_roster, transfer_pending_delivery_targets
 from app.services.sessions.inbox import INBOX_SOURCE_WORKSPACE_TASK_TERMINAL, enqueue_session_inbox_event
 from app.services.sessions.service import (
     effective_session_model,
@@ -1224,6 +1224,13 @@ def _make_handoff_to_agent_tool(context: ToolContext) -> Tool[Any]:
                     )
                 except CustomException as exc:
                     raise ModelRetry(str(exc.detail)) from None
+                if isinstance(dispatched.get("session_id"), str) and dispatched["session_id"]:
+                    await transfer_pending_delivery_targets(
+                        db,
+                        source_run_id=current_run.id,
+                        target_session_id=str(dispatched["session_id"]),
+                        target_thread_id=str(dispatched["thread_id"]) if isinstance(dispatched.get("thread_id"), str) else None,
+                    )
                 signals = pop_post_commit_signals(db)
                 payload = {
                     "handed_off": True,
@@ -1331,10 +1338,17 @@ def _make_handoff_to_agent_tool(context: ToolContext) -> Tool[Any]:
                         project_id=current_run.project_id,
                         project_instructions=current_run.project_instructions,
                         trace_id=current_run.trace_id,
+                        cancel_epoch=int(session.cancel_epoch or 0),
                         run_settings=active_run,
                     )
                 except (RunConflictError, ValueError) as exc:
                     raise ModelRetry(f"创建受控转交接棒运行失败：{exc}") from None
+                await transfer_pending_delivery_targets(
+                    db,
+                    source_run_id=current_run.id,
+                    target_session_id=session.id,
+                    target_thread_id=session.thread_id,
+                )
 
                 is_shared_target = target_agent.owner_id != owner_id
                 pub_skill_ids = extract_published_agent_skill_ids(target_agent) if is_shared_target else None
@@ -1507,6 +1521,7 @@ async def on_workspace_task_run_state_changed(db: AsyncSession, run: AgentRun, s
         source_kind=INBOX_SOURCE_WORKSPACE_TASK_TERMINAL,
         source_run_id=run.id,
         payload=payload,
+        source_cancel_epoch=int(run.cancel_epoch or 0),
         now=now,
     )
 

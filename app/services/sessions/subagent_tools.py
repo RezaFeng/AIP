@@ -273,6 +273,7 @@ class SubagentToolDeps:
     resolve_delegation_scope: Callable[..., Awaitable[tuple[list[dict[str, Any]], frozenset[int], tuple[int, ...], bool] | None]]
     build_delegation_prompt_fragment: Callable[..., str]
     evaluate_delegation_circuit_breaker: Callable[[AsyncSession, AgentRun], Awaitable[str | None]]
+    register_wait_dependencies: Callable[[AsyncSession, str, Sequence[str]], Awaitable[list[str]]] | None = None
 
 
 def build_circuit_open_response(reason: str) -> str:
@@ -758,6 +759,11 @@ def build_delegation_tool(
                         parent,
                         [(child.id, item.task or child.display_name or "") for child, item in zip(dispatched, tasks, strict=False)],
                     )
+                    if not background and deps.register_wait_dependencies is not None:
+                        try:
+                            await deps.register_wait_dependencies(db, parent.id, [c.id for c in dispatched])
+                        except ValueError as exc:
+                            raise ModelRetry(str(exc)) from None
                     queue_worker_wakeup(db, "subagent_queued")
                     created_new = True
                     signals = pop_post_commit_signals(db)
@@ -857,6 +863,11 @@ def build_await_subagents_tool(context: ToolContext, *, deps: SubagentToolDeps) 
                     immediate["is_error"] = all_failed_or_cancelled
                     immediate["circuit_breaker_tripped"] = True
                     immediate["directive"] = DELEGATION_CIRCUIT_BREAKER_DIRECTIVE
+            elif deps.register_wait_dependencies is not None:
+                try:
+                    await deps.register_wait_dependencies(db, current.id, target_ids)
+                except ValueError as exc:
+                    raise ModelRetry(str(exc)) from None
         if immediate is not None:
             return json.dumps(immediate, ensure_ascii=False)
         raise defer_delegation(target_ids, wait, ctx.runtime.tool_call_id, tool_name=AWAIT_SUBAGENTS_TOOL)
@@ -1251,6 +1262,11 @@ def build_map_subagents_tool(
                         parent,
                         [(child.id, child.display_name or role) for child in dispatched],
                     )
+                    if deps.register_wait_dependencies is not None:
+                        try:
+                            await deps.register_wait_dependencies(db, parent.id, [c.id for c in dispatched])
+                        except ValueError as exc:
+                            raise ModelRetry(str(exc)) from None
                     queue_worker_wakeup(db, "subagent_map_queued")
                     created_new = True
             signals = pop_post_commit_signals(db)

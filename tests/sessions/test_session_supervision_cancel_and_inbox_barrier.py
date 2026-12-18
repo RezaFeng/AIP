@@ -751,6 +751,7 @@ async def test_cancelled_subagent_and_tombstone_silenced_and_new_user_turn_clear
                     state=INBOX_STATE_PENDING,
                     due_at=t_after,
                     create_time=t_after,
+                    cancel_epoch=1,
                 )
                 db.add_all([stale_ev2, fresh_ev])
 

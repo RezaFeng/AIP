@@ -427,6 +427,9 @@ async def create_run(
     handoff_from_run_id: str | None = None,
     handoff_reason: str | None = None,
     trace_id: str | None = None,
+    cancel_epoch: int = 0,
+    delivery_target_session_id: str | None = None,
+    wait_dependency_ids: Sequence[str] | None = None,
     allow_thread_queue: bool = False,
     run_settings: RunRuntimeSettings | None = None,
 ) -> AgentRun:
@@ -619,6 +622,9 @@ async def create_run(
         trigger_message_seq=trigger_message_seq,
         handoff_from_run_id=handoff_from_run_id,
         handoff_reason=normalized_handoff_reason,
+        cancel_epoch=max(0, int(cancel_epoch)),
+        delivery_target_session_id=(delivery_target_session_id or None),
+        wait_dependency_ids=[str(dep).strip() for dep in (wait_dependency_ids or ()) if str(dep).strip()],
     )
     run.active_thread_id = None if allow_thread_queue else run.thread_id
     db.add(run)
