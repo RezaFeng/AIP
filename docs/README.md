@@ -23,7 +23,7 @@
 | 配置沙箱、工具权限和 MCP | [独立沙箱与工具架构](sandbox-architecture-spec-261209.md) |
 | 开发共享 MCP 服务、验签与个人绑定 | [共享 MCP 鉴权与身份协议](mcp-authentication.md) |
 | 发布、加载或回滚技能 | [Skill 不可变包](skills.md) |
-| 上传、提取、下载与发布文件 | [文件存储与附件](artifacts.md) |
+| 上传、提取、下载与发布文件 | [文件存储与附件](artifacts.md) · [阶段 3 工作区与沙箱](runtime-plan-3.md) |
 | 跨会话共享个人资料和成果 | [单人项目工作区](projects.md) |
 | 排查群消息路由、群助手与权限 | [多人协作空间](spaces.md) |
 | 配置定时任务、Webhook 与审批 | [Agent 自动化](automations.md) |
