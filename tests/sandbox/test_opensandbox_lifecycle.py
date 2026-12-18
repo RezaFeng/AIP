@@ -38,6 +38,7 @@ from app.services.sandbox.contract import (
     SandboxExecResult,
     SandboxResourceSpec,
     SandboxSkillMount,
+    WorkspaceUnrecoverableError,
     build_safe_tar_gz,
     extract_safe_tar_gz,
 )
@@ -986,7 +987,7 @@ async def test_sessions_streaming_hibernate_restore_and_rebuild_cleans_tmp_files
         assert len(created_tmp_paths) >= 3
         assert all(not p.exists() for p in created_tmp_paths)
 
-        # 4) 快照 SHA-256 校验失败时也必须清理 /tmp 临时文件且不导入损坏数据
+        # 4) 快照 SHA-256 校验失败时也必须清理 /tmp 临时文件、fail-closed 报错并保留旧快照，不激活空工作区
         async with sessions.begin() as db:
             await complete_run(
                 db,
@@ -1004,9 +1005,14 @@ async def test_sessions_streaming_hibernate_restore_and_rebuild_cleans_tmp_files
         await manager.close_run(run2.id)
 
         run3 = await _new_claimed_run(sessions, "s-conv", "corrupt sha restore")
-        h3 = await manager.acquire_for_run(sessions, run3, settings)
-        assert h3.instance.import_file_calls == 0  # type: ignore[attr-defined]
+        with pytest.raises(WorkspaceUnrecoverableError):
+            await manager.acquire_for_run(sessions, run3, settings)
         assert list(snap_tmp_dir.iterdir()) == []
+        async with sessions() as db:
+            lease3 = await db.get(SandboxLease, h2.lease_id)
+            assert lease3 is not None
+            assert lease3.state == SandboxLeaseState.HIBERNATED
+            assert lease3.snapshot_storage_key == saved_snap_key
         assert fake_s3 is not None
     finally:
         await manager.aclose()

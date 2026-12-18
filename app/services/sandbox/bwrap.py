@@ -23,6 +23,7 @@ from app.services.sandbox.contract import (
     MAX_WORKSPACE_FILES,
     BackendCapabilities,
     MountPlan,
+    ProvisioningIdentity,
     SandboxConfigurationError,
     SandboxExecResult,
     SandboxFileEntry,
@@ -127,6 +128,7 @@ class LocalBwrapInstance:
         max_workspace_files: int = MAX_WORKSPACE_FILES,
         max_open_files: int = _CHILD_MAX_NOFILE,
         mount_plan: MountPlan | None = None,
+        provisioning_identity: ProvisioningIdentity | None = None,
     ) -> None:
         self.sandbox_id = sandbox_id
         self.root_dir = root_dir
@@ -143,6 +145,7 @@ class LocalBwrapInstance:
         self._max_workspace_files = max(1, int(max_workspace_files))
         self._max_open_files = max(64, int(max_open_files))
         self.mount_plan = mount_plan
+        self.provisioning_identity = provisioning_identity
         self._skill_mounts: dict[str, Path] = {mount.name: mount.host_dir.resolve() for mount in skill_mounts}
         dirs_to_create: list[Path] = [self.inputs_dir, self.skills_dir, self.ctrl_dir]
         if workspace_readonly:
@@ -892,6 +895,7 @@ class LocalBwrapBackend:
         workspace_readonly: bool = False,
         workspace_source_scope_key: str | None = None,
         mount_plan: MountPlan | None = None,
+        provisioning_identity: ProvisioningIdentity | None = None,
     ) -> LocalBwrapInstance:
         del ttl_seconds, resource_spec, lease_id
         mode = await self._ensure_isolation_available()
@@ -938,6 +942,7 @@ class LocalBwrapBackend:
                 max_workspace_files=eff_max_files,
                 max_open_files=eff_max_nofile,
                 mount_plan=mount_plan,
+                provisioning_identity=provisioning_identity,
             )
 
         inst = await asyncio.to_thread(_create_sync)

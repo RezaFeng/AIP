@@ -43,6 +43,7 @@ from app.services.sandbox.contract import (
     MAX_WORKSPACE_FILES,
     BackendCapabilities,
     MountPlan,
+    ProvisioningIdentity,
     SandboxCommandTimeoutError,
     SandboxConfigurationError,
     SandboxExecResult,
@@ -50,6 +51,7 @@ from app.services.sandbox.contract import (
     SandboxFileEntry,
     SandboxResourceSpec,
     SandboxSkillMount,
+    current_deployment_id,
     scope_workspace_subpath,
     truncate_text,
     validate_input_filename,
@@ -221,6 +223,7 @@ class OpenSandboxInstance:
         max_workspace_files: int = MAX_WORKSPACE_FILES,
         workspace_readonly: bool = False,
         mount_plan: MountPlan | None = None,
+        provisioning_identity: ProvisioningIdentity | None = None,
     ) -> None:
         self._sandbox = sandbox
         self.sandbox_id = sandbox.id
@@ -229,6 +232,7 @@ class OpenSandboxInstance:
         self._max_workspace_files = max(1, int(max_workspace_files))
         self._workspace_readonly = workspace_readonly
         self.mount_plan = mount_plan
+        self.provisioning_identity = provisioning_identity
 
     async def seal_workspace_readonly(self) -> None:
         """在无共享卷的临时只读容器内强制将 /workspace 置为只读权限；失败时 fail-closed 拒绝继续运行。"""
@@ -725,10 +729,12 @@ class OpenSandboxBackend:
         *,
         redis_enabled: bool = False,
         supports_network_deny: bool = True,
+        deployment_id: str | None = None,
     ) -> None:
         self._settings = settings
         self._redis_enabled = redis_enabled
         self._supports_network_deny = bool(supports_network_deny)
+        self._deployment_id = (deployment_id or "").strip() or current_deployment_id(settings)
         protocol, domain = _parse_service_url(settings.service_url)
         self._connection_config = ConnectionConfig(
             domain=domain,
@@ -743,6 +749,10 @@ class OpenSandboxBackend:
         self._pool_init_lock = asyncio.Lock()
         max_concurrent_creates = max(1, int(settings.max_concurrent_creates))
         self._cold_start_sem = asyncio.Semaphore(max_concurrent_creates)
+
+    @property
+    def deployment_id(self) -> str:
+        return self._deployment_id
 
     def _network_policy(self, *, network_deny: bool | None = None) -> NetworkPolicy | None:
         deny = self._settings.enable_network_deny_policy if network_deny is None else bool(network_deny)
@@ -813,7 +823,11 @@ class OpenSandboxBackend:
                     image=image,
                     cpus=cpus,
                     memory_mib=memory_mib,
-                    metadata={"y_point_managed": "1", "y_point_pool": pool_slug},
+                    metadata={
+                        "y_point_managed": "1",
+                        "y_point_deployment": self._deployment_id,
+                        "y_point_pool": pool_slug,
+                    },
                 ),
                 idle_timeout=timedelta(seconds=max(300, self._settings.idle_ttl_seconds)),
             )
@@ -906,6 +920,7 @@ class OpenSandboxBackend:
         workspace_readonly: bool = False,
         workspace_source_scope_key: str | None = None,
         mount_plan: MountPlan | None = None,
+        provisioning_identity: ProvisioningIdentity | None = None,
     ) -> OpenSandboxInstance:
         if mount_plan is not None:
             validate_mount_plan_against_capabilities(mount_plan, self.capabilities)
@@ -957,6 +972,15 @@ class OpenSandboxBackend:
         )
         sanitized_scope = _sanitize_metadata_label(scope_key)
         lease_id_str = str(lease_id) if lease_id is not None else ""
+        if provisioning_identity is not None:
+            remote_meta = provisioning_identity.remote_metadata(sanitized_scope=sanitized_scope)
+        else:
+            remote_meta = {
+                "y_point_managed": "1",
+                "y_point_deployment": self._deployment_id,
+                "y_point_scope": sanitized_scope,
+                "y_point_lease_id": lease_id_str,
+            }
         sandbox: Sandbox | None = None
         try:
             if pool is not None:
@@ -965,15 +989,11 @@ class OpenSandboxBackend:
                     policy=AcquirePolicy.RETRY_NEXT_IDLE_THEN_CREATE,
                 )
                 patch_meta = getattr(sandbox, "patch_metadata", None)
-                if callable(patch_meta):
-                    await patch_meta(
-                        {
-                            "y_point_managed": "1",
-                            "y_point_scope": sanitized_scope,
-                            "y_point_lease_id": lease_id_str,
-                            "y_point_pool": "",
-                        }
-                    )
+                if not callable(patch_meta):
+                    if provisioning_identity is not None:
+                        raise SandboxConfigurationError("预热池实例不支持 patch_metadata 归属绑定，拒绝领取")
+                else:
+                    await patch_meta({**remote_meta, "y_point_pool": ""})
             else:
                 spec = self._creation_spec(
                     image=self._settings.image,
@@ -991,11 +1011,7 @@ class OpenSandboxBackend:
                         volumes=volumes or None,
                         timeout=timeout,
                         ready_timeout=timedelta(seconds=45),
-                        metadata={
-                            "y_point_managed": "1",
-                            "y_point_scope": sanitized_scope,
-                            "y_point_lease_id": lease_id_str,
-                        },
+                        metadata=remote_meta,
                         connection_config=self._connection_config,
                     )
             skip_dirs = bool(
@@ -1018,6 +1034,7 @@ class OpenSandboxBackend:
                 max_workspace_files=eff_max_files,
                 workspace_readonly=eff_readonly,
                 mount_plan=mount_plan,
+                provisioning_identity=provisioning_identity,
             )
         except BaseException as exc:
             if sandbox is not None:
@@ -1076,44 +1093,94 @@ class OpenSandboxBackend:
             with suppress(Exception):
                 await mgr.close()
 
-    async def cleanup_provisioning_leak(self, *, lease_id: int | None, scope_key: str) -> int:
-        """在预创建超时或取消时查杀已在 OpenSandbox 控制面落地的孤儿容器。"""
+    async def cleanup_provisioning_leak(
+        self,
+        *,
+        identity: ProvisioningIdentity | None = None,
+        active_sandbox_id: str | None = None,
+    ) -> dict[str, int]:
+        """仅精确查杀可证明由本次失败创建尝试创建、且未合法激活的远端容器；归属不明/代次不符/池实例一律保留并报告。"""
+        report = {
+            "killed": 0,
+            "skipped_pool": 0,
+            "skipped_active": 0,
+            "skipped_unproven": 0,
+            "skipped_generation_mismatch": 0,
+        }
+        if identity is None:
+            return report
         try:
             managed = await self.list_managed_sandboxes()
         except Exception as exc:
             logger.warning(
-                "预创建失败后拉取远端托管沙箱列表失败 scope={} lease_id={} err={}",
-                scope_key,
-                lease_id,
+                "预创建失败后拉取远端托管沙箱列表失败 scope={} lease_id={} gen={} err={}",
+                identity.scope_key,
+                identity.lease_id,
+                identity.generation,
                 type(exc).__name__,
             )
-            return 0
-        target_lease = str(lease_id) if lease_id is not None else ""
-        target_scope = _sanitize_metadata_label(scope_key)
-        killed = 0
+            return report
+
+        target_lease = str(identity.lease_id)
+        target_gen = str(identity.generation)
+        target_marker = identity.creation_marker
+        target_deployment = identity.deployment_id
         for item in managed:
             state = str(item.get("state") or "").upper()
             if state in {"TERMINATED", "KILLED", "STOPPED"}:
                 continue
+            sid = str(item.get("id") or "").strip()
+            if not sid:
+                continue
             meta = item.get("metadata") or {}
             if not isinstance(meta, dict):
+                report["skipped_unproven"] += 1
                 continue
-            matched = (
-                bool(target_lease) and str(meta.get("y_point_lease_id") or "") == target_lease
-            ) or (
-                not target_lease and str(meta.get("y_point_scope") or "") == target_scope
-            )
-            if not matched:
+            pool_tag = str(meta.get("y_point_pool") or "").strip()
+            if pool_tag:
+                report["skipped_pool"] += 1
                 continue
-            sid = str(item.get("id") or "")
-            if not sid:
+            if active_sandbox_id and sid == active_sandbox_id:
+                report["skipped_active"] += 1
+                continue
+            dep_tag = str(meta.get("y_point_deployment") or "").strip()
+            lease_tag = str(meta.get("y_point_lease_id") or "").strip()
+            gen_tag = str(meta.get("y_point_generation") or "").strip()
+            marker_tag = str(meta.get("y_point_marker") or "").strip()
+            if not dep_tag or not gen_tag or not marker_tag:
+                if lease_tag == target_lease:
+                    report["skipped_unproven"] += 1
+                    logger.warning(
+                        "失败清理跳过缺少完整代次/归属标记的远端沙箱 sid={} lease_id={} dep={} gen={} marker={}",
+                        sid,
+                        target_lease,
+                        dep_tag,
+                        gen_tag,
+                        bool(marker_tag),
+                    )
+                continue
+            if dep_tag != target_deployment:
+                if lease_tag == target_lease:
+                    report["skipped_unproven"] += 1
+                continue
+            if lease_tag != target_lease:
+                continue
+            if gen_tag != target_gen or marker_tag != target_marker:
+                report["skipped_generation_mismatch"] += 1
+                logger.info(
+                    "失败清理保留不同代次远端沙箱 sid={} lease_id={} expected_gen={} actual_gen={}",
+                    sid,
+                    target_lease,
+                    target_gen,
+                    gen_tag,
+                )
                 continue
             try:
                 await self.kill_remote_sandbox(sid)
-                killed += 1
+                report["killed"] += 1
             except Exception as exc:
-                logger.warning("查杀预创建泄漏沙箱失败 sid={} err={}", sid, type(exc).__name__)
-        return killed
+                logger.warning("查杀预创建泄漏沙箱失败 sid={} gen={} err={}", sid, target_gen, type(exc).__name__)
+        return report
 
     async def connect_session_sandbox(self, sandbox_id: str) -> OpenSandboxInstance | None:
         try:

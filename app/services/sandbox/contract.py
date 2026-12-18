@@ -74,6 +74,56 @@ def current_sandbox_node_id() -> str:
     return (socket.gethostname() or "local-node")[:128]
 
 
+def current_deployment_id(settings: CodeSandboxSettings | None = None) -> str:
+    """返回当前部署的稳定归属标识（用于隔离同一远端控制面下不同部署的沙箱资源）。"""
+    explicit = os.environ.get("Y_POINT_DEPLOYMENT_ID", "").strip()
+    if explicit:
+        cleaned = "".join(ch if ch.isalnum() or ch in "._-" else "-" for ch in explicit).strip("._-")
+        if cleaned:
+            return cleaned[:48]
+    seed = (
+        f"{settings.service_url.strip()}|{settings.storage_dir.strip()}|{settings.image.strip()}"
+        if settings is not None
+        else "y-point-default"
+    )
+    return f"yp-{hashlib.sha256(seed.encode('utf-8')).hexdigest()[:16]}"
+
+
+def build_creation_marker(
+    *,
+    deployment_id: str,
+    lease_id: int,
+    generation: int,
+    provisioning_token: str,
+) -> str:
+    """生成不可逆 SHA-256 创建归属摘要（透传至远端资源元数据，绝不暴露具备认证意义的原始令牌）。"""
+    payload = f"{deployment_id}:{lease_id}:{generation}:{provisioning_token}".encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()[:32]
+
+
+@dataclass(frozen=True, slots=True)
+class ProvisioningIdentity:
+    """单次沙箱创建尝试的唯一资源身份（贯穿预留、创建、激活、失败回滚与对账 GC）。"""
+
+    deployment_id: str
+    tenant_id: int
+    lease_id: int
+    generation: int
+    creation_marker: str
+    scope_key: str
+
+    def remote_metadata(self, *, sanitized_scope: str) -> dict[str, str]:
+        return {
+            "y_point_managed": "1",
+            "y_point_deployment": self.deployment_id,
+            "y_point_tenant": str(self.tenant_id),
+            "y_point_scope": sanitized_scope,
+            "y_point_lease_id": str(self.lease_id),
+            "y_point_generation": str(self.generation),
+            "y_point_marker": self.creation_marker,
+        }
+
+
 class SandboxCommandTimeoutError(TimeoutError):
     """沙箱命令超时异常，携带已流式捕获的部分标准输出与错误输出。"""
 
@@ -625,6 +675,7 @@ class SandboxBackend(Protocol):
         workspace_readonly: bool = False,
         workspace_source_scope_key: str | None = None,
         mount_plan: MountPlan | None = None,
+        provisioning_identity: ProvisioningIdentity | None = None,
     ) -> SandboxInstance: ...
 
     async def connect_session_sandbox(self, sandbox_id: str) -> SandboxInstance | None: ...

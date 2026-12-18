@@ -41,6 +41,7 @@ from app.services.artifacts.blob import (
     read_blob,
     register_blob_gc_provider,
     store_blob,
+    verify_blob_integrity,
     write_bytes_blob,
 )
 from app.services.sandbox.bwrap import LocalBwrapBackend
@@ -48,6 +49,7 @@ from app.services.sandbox.contract import (
     MAX_WORKSPACE_BYTES,
     BackendCapabilities,
     MountPlan,
+    ProvisioningIdentity,
     SandboxBackend,
     SandboxConfigurationError,
     SandboxExecutionError,
@@ -56,6 +58,8 @@ from app.services.sandbox.contract import (
     SandboxSkillMount,
     WorkspaceCommitResult,
     WorkspaceUnrecoverableError,
+    build_creation_marker,
+    current_deployment_id,
     current_sandbox_node_id,
     remove_tree,
     resolve_effective_workspace_mode,
@@ -523,6 +527,7 @@ async def _create_backend_sandbox(
     mount_plan: MountPlan,
     ttl_seconds: int,
     lease_id: int | None,
+    provisioning_identity: ProvisioningIdentity | None = None,
 ) -> SandboxInstance:
     caps = require_backend_capabilities(backend)
     validate_mount_plan_against_capabilities(mount_plan, caps)
@@ -535,6 +540,7 @@ async def _create_backend_sandbox(
         workspace_readonly=mount_plan.workspace_mount.read_only,
         workspace_source_scope_key=mount_plan.workspace_source_scope_key,
         mount_plan=mount_plan,
+        provisioning_identity=provisioning_identity,
     )
 
 
@@ -1096,16 +1102,17 @@ class SandboxSessionManager:
                                 settings=active_settings,
                             )
 
-                    # 阶段 1：Write-Ahead 硬准入与预写账本（先落盘 PROVISIONING，再创建容器）
-                    reserved_lease_id, prov_token = await self._reserve_provisioning_lease(
+                    # 阶段 1：Write-Ahead 硬准入与预写账本（先落盘 PROVISIONING + 单调代次与不可逆归属标记，再在事务外创建容器）
+                    reserved_lease_id, prov_token, prov_identity = await self._reserve_provisioning_lease(
                         sessions,
                         scope=scope,
                         settings=active_settings,
                     )
                     logger.info(
-                        "创建会话沙箱 scope={} lease_id={} profile={} cpus={} memory_mib={} input_bytes={}",
+                        "创建会话沙箱 scope={} lease_id={} gen={} profile={} cpus={} memory_mib={} input_bytes={}",
                         scope.scope_key,
                         reserved_lease_id,
+                        prov_identity.generation,
                         resource_spec.profile,
                         resource_spec.cpus,
                         resource_spec.memory_mib,
@@ -1113,13 +1120,15 @@ class SandboxSessionManager:
                     )
                     created_instance: SandboxInstance | None = None
                     migrated_legacy_snapshot = False
+                    activated = False
                     try:
-                        # 阶段 2：冷启动限流 + 按统一 MountPlan 创建并绑定元数据
+                        # 阶段 2：在 DB 事务外按统一 MountPlan + ProvisioningIdentity 创建计算实例
                         created_instance = await _create_backend_sandbox(
                             self._backend,
                             mount_plan=effective_mount_plan,
                             ttl_seconds=ttl_seconds,
                             lease_id=reserved_lease_id,
+                            provisioning_identity=prov_identity,
                         )
                         if rebuilt_workspace_file is not None:
                             try:
@@ -1156,20 +1165,25 @@ class SandboxSessionManager:
                                     )
                                     migrated_legacy_snapshot = persistent_ws_volumes
                                 except Exception as exc:
-                                    logger.warning("恢复工作区快照失败 scope={} err={}", scope.scope_key, type(exc).__name__)
+                                    logger.warning("恢复工作区快照失败，保留旧快照并中止激活 scope={} err={}", scope.scope_key, type(exc).__name__)
+                                    raise WorkspaceUnrecoverableError(
+                                        f"工作区快照恢复失败（已保留旧快照，拒绝激活空工作区）：{type(exc).__name__}"
+                                    ) from None
 
                         if scope.workspace_readonly and not persistent_ws_volumes:
                             seal_fn = getattr(created_instance, "seal_workspace_readonly", None)
                             if callable(seal_fn):
                                 await seal_fn()
 
-                        # 阶段 3：CAS 激活 PROVISIONING -> ACTIVE
+                        # 阶段 3：短事务 CAS 激活 PROVISIONING -> ACTIVE（复核同代次、当前 Attempt 与远端实例 ID）
                         now = shanghai_now(naive=True)
                         expires_at = now + timedelta(seconds=ttl_seconds)
                         activated = await self._activate_provisioning_lease(
                             sessions,
                             lease_id=reserved_lease_id,
                             prov_token=prov_token,
+                            identity=prov_identity,
+                            run=run,
                             instance=created_instance,
                             synced_inputs=synced_inputs,
                             now=now,
@@ -1182,34 +1196,51 @@ class SandboxSessionManager:
                             )
                         instance = created_instance
                         lease_id = reserved_lease_id
-                        if migrated_legacy_snapshot and snapshot_key:
+                    except BaseException:
+                        if not activated:
+                            with suppress(Exception):
+                                await asyncio.shield(
+                                    self._rollback_provisioning_lease(
+                                        sessions,
+                                        lease_id=reserved_lease_id,
+                                        prov_token=prov_token,
+                                        identity=prov_identity,
+                                        scope=scope,
+                                        instance=created_instance,
+                                        settings=active_settings,
+                                    )
+                                )
+                        raise
+
+                    # 激活后的收尾清理：严格位于激活事务外，任何清理异常绝不允许回滚或销毁已生效实例
+                    if migrated_legacy_snapshot and snapshot_key:
+                        try:
                             async with sessions.begin() as db:
                                 lease_row = await db.get(SandboxLease, lease_id)
-                                if lease_row is not None and lease_row.snapshot_storage_key == snapshot_key:
+                                if (
+                                    lease_row is not None
+                                    and lease_row.state == SandboxLeaseState.ACTIVE
+                                    and int(lease_row.provisioning_generation or 0) == prov_identity.generation
+                                    and lease_row.snapshot_storage_key == snapshot_key
+                                ):
                                     lease_row.snapshot_storage_key = None
                                     lease_row.snapshot_sha256 = None
                                     lease_row.snapshot_bytes = 0
                                     if persistent_ws_volumes:
                                         lease_row.workspace_node_id = current_sandbox_node_id()
+                        except Exception as exc:
+                            logger.warning(
+                                "激活后清理旧快照元数据失败（已保留生效实例） lease_id={} err={}",
+                                lease_id,
+                                type(exc).__name__,
+                            )
+                        else:
                             with suppress(Exception):
                                 await delete_blob(
                                     snapshot_key,
                                     namespace=SANDBOX_BLOB_NAMESPACE,
                                     settings=active_settings.artifact,
                                 )
-                    except BaseException:
-                        with suppress(Exception):
-                            await asyncio.shield(
-                                self._rollback_provisioning_lease(
-                                    sessions,
-                                    lease_id=reserved_lease_id,
-                                    prov_token=prov_token,
-                                    scope=scope,
-                                    instance=created_instance,
-                                    settings=active_settings,
-                                )
-                            )
-                        raise
                 else:
                     now = shanghai_now(naive=True)
                     expires_at = now + timedelta(seconds=ttl_seconds)
@@ -1291,11 +1322,14 @@ class SandboxSessionManager:
         *,
         scope: SandboxScope,
         settings: AppSettings,
-    ) -> tuple[int, str]:
-        """Write-Ahead 硬并发准入闸门：在全局准入锁内统计在建+活跃+休眠中容器数并原子写入 PROVISIONING 账本。"""
+    ) -> tuple[int, str, ProvisioningIdentity]:
+        """Write-Ahead 硬并发准入闸门：短事务保留租约并原子递增创建代次号，生成不可逆远端归属标记。"""
         max_active = int(settings.code_sandbox.max_active_containers)
         admission_wait_seconds = max(0.0, float(settings.code_sandbox.admission_wait_seconds))
         prov_token = uuid4().hex
+        deployment_id = str(getattr(self._backend, "deployment_id", "") or "").strip() or current_deployment_id(
+            settings.code_sandbox
+        )
         deadline = time.monotonic() + admission_wait_seconds
         in_flight_states = (
             SandboxLeaseState.PROVISIONING,
@@ -1333,6 +1367,7 @@ class SandboxSessionManager:
                                         .with_for_update()
                                     )
                                     if lease is None:
+                                        next_generation = 1
                                         lease = SandboxLease(
                                             tenant_id=scope.tenant_id,
                                             scope_key=scope.scope_key,
@@ -1343,21 +1378,49 @@ class SandboxSessionManager:
                                             state=SandboxLeaseState.PROVISIONING,
                                             provisioning_token=prov_token,
                                             provisioning_started_at=now,
+                                            provisioning_generation=next_generation,
+                                            resource_marker=None,
+                                            reclaim_token=None,
+                                            reclaim_started_at=None,
                                             last_active_at=now,
                                             idle_expires_at=None,
                                         )
                                         db.add(lease)
                                         await db.flush()
                                     else:
-                                        lease.tenant_id = scope.tenant_id
+                                        if int(lease.tenant_id) != int(scope.tenant_id):
+                                            raise SandboxExecutionError(
+                                                RunCallFailure.PERMISSION_DENIED,
+                                                "跨租户沙箱租约冲突，拒绝复用其他租户账本行",
+                                            )
+                                        next_generation = int(lease.provisioning_generation or 0) + 1
                                         lease.provider = self._backend.backend_name
                                         lease.sandbox_id = None
                                         lease.state = SandboxLeaseState.PROVISIONING
                                         lease.provisioning_token = prov_token
                                         lease.provisioning_started_at = now
+                                        lease.provisioning_generation = next_generation
+                                        lease.reclaim_token = None
+                                        lease.reclaim_started_at = None
                                         lease.last_active_at = now
                                         lease.idle_expires_at = None
-                                    return int(lease.id), prov_token
+                                    lease_id = int(lease.id)
+                                    marker = build_creation_marker(
+                                        deployment_id=deployment_id,
+                                        lease_id=lease_id,
+                                        generation=next_generation,
+                                        provisioning_token=prov_token,
+                                    )
+                                    lease.resource_marker = marker
+                                    identity = ProvisioningIdentity(
+                                        deployment_id=deployment_id,
+                                        tenant_id=int(scope.tenant_id),
+                                        lease_id=lease_id,
+                                        generation=next_generation,
+                                        creation_marker=marker,
+                                        scope_key=scope.scope_key,
+                                    )
+                                    return lease_id, prov_token, identity
 
                                 excess = in_flight_count - max_active + 1
                                 evict_candidates = [
@@ -1418,11 +1481,17 @@ class SandboxSessionManager:
         *,
         lease_id: int,
         prov_token: str,
+        identity: ProvisioningIdentity,
+        run: AgentRun | None,
         instance: SandboxInstance,
         synced_inputs: dict[str, dict[str, str | int]],
         now: datetime,
         expires_at: datetime,
     ) -> bool:
+        """短事务 CAS 激活：复核同一代次、临时握手令牌、不可逆归属摘要、远端实例 ID 与活跃 Attempt 写围栏。"""
+        remote_sid = str(getattr(instance, "sandbox_id", "") or "").strip()
+        if not remote_sid:
+            return False
         with system_cross_tenant_scope("sandbox_activate"):
             async with sessions.begin() as db:
                 lease = await db.scalar(
@@ -1430,15 +1499,31 @@ class SandboxSessionManager:
                 )
                 if (
                     lease is None
+                    or int(lease.tenant_id) != int(identity.tenant_id)
                     or lease.state != SandboxLeaseState.PROVISIONING
                     or lease.provisioning_token != prov_token
+                    or int(lease.provisioning_generation or 0) != identity.generation
+                    or lease.resource_marker != identity.creation_marker
                 ):
                     return False
+                if run is not None and getattr(run, "lease_token", None):
+                    current_run = await db.get(AgentRun, run.id)
+                    if (
+                        current_run is None
+                        or int(current_run.tenant_id) != int(run.tenant_id)
+                        or current_run.state != RunState.RUNNING
+                        or current_run.lease_token != run.lease_token
+                        or int(current_run.lease_epoch or 0) != int(run.lease_epoch or 0)
+                    ):
+                        return False
                 lease.provider = self._backend.backend_name
-                lease.sandbox_id = instance.sandbox_id
+                lease.sandbox_id = remote_sid
                 lease.state = SandboxLeaseState.ACTIVE
+                # 清除仅用于创建握手的临时 token；持久保留 provisioning_generation 与 resource_marker 供 GC 核验
                 lease.provisioning_token = None
                 lease.provisioning_started_at = None
+                lease.reclaim_token = None
+                lease.reclaim_started_at = None
                 lease.synced_inputs = synced_inputs
                 lease.last_active_at = now
                 lease.idle_expires_at = expires_at
@@ -1452,41 +1537,63 @@ class SandboxSessionManager:
         *,
         lease_id: int,
         prov_token: str,
+        identity: ProvisioningIdentity,
         scope: SandboxScope,
         instance: SandboxInstance | None,
         settings: AppSettings,
     ) -> None:
-        if instance is not None:
-            with suppress(Exception):
-                await instance.destroy()
-
+        """失败尝试回滚：先短事务核对并更新账本（不持行锁做远端 I/O），再仅销毁可证明由本次代次创建且未合法激活的实例。"""
         persistent_ws_volumes = bool(getattr(self._backend, "supports_persistent_workspace_volumes", False))
         resolver = getattr(self._backend, "resolve_workspace_host_dir", None)
         ws_dir = resolver(scope.scope_key) if (persistent_ws_volumes and callable(resolver)) else None
         has_local_ws = isinstance(ws_dir, Path) and await asyncio.to_thread(_has_workspace_files, ws_dir)
 
+        ledger_active_sid: str | None = None
+        was_legitimately_activated = False
         with system_cross_tenant_scope("sandbox_rollback"):
             async with sessions.begin() as db:
                 lease = await db.scalar(
                     select(SandboxLease).where(SandboxLease.id == lease_id).with_for_update()
                 )
-                if (
-                    lease is not None
-                    and lease.state == SandboxLeaseState.PROVISIONING
-                    and lease.provisioning_token == prov_token
-                ):
-                    keep_hibernated = scope.persistent and (bool(lease.snapshot_storage_key) or has_local_ws)
-                    lease.state = SandboxLeaseState.HIBERNATED if keep_hibernated else SandboxLeaseState.DESTROYED
-                    lease.sandbox_id = None
-                    lease.provisioning_token = None
-                    lease.provisioning_started_at = None
-                    lease.idle_expires_at = None
+                if lease is not None:
+                    if (
+                        lease.state == SandboxLeaseState.PROVISIONING
+                        and lease.provisioning_token == prov_token
+                        and int(lease.provisioning_generation or 0) == identity.generation
+                    ):
+                        keep_hibernated = scope.persistent and (bool(lease.snapshot_storage_key) or has_local_ws)
+                        lease.state = SandboxLeaseState.HIBERNATED if keep_hibernated else SandboxLeaseState.DESTROYED
+                        lease.sandbox_id = None
+                        lease.provisioning_token = None
+                        lease.provisioning_started_at = None
+                        lease.resource_marker = None
+                        lease.reclaim_token = None
+                        lease.reclaim_started_at = None
+                        lease.idle_expires_at = None
+                    elif lease.state in (SandboxLeaseState.ACTIVE, SandboxLeaseState.HIBERNATING):
+                        ledger_active_sid = lease.sandbox_id
+                        if (
+                            instance is not None
+                            and lease.state == SandboxLeaseState.ACTIVE
+                            and lease.sandbox_id == instance.sandbox_id
+                            and int(lease.provisioning_generation or 0) == identity.generation
+                            and lease.resource_marker == identity.creation_marker
+                        ):
+                            was_legitimately_activated = True
 
-        if instance is None:
-            cleanup_fn = getattr(self._backend, "cleanup_provisioning_leak", None)
-            if callable(cleanup_fn):
+        # 严格在数据库事务外执行远端销毁，绝不持行锁做远端 I/O
+        if was_legitimately_activated:
+            return
+        if instance is not None:
+            if not ledger_active_sid or instance.sandbox_id != ledger_active_sid:
                 with suppress(Exception):
-                    await cleanup_fn(lease_id=lease_id, scope_key=scope.scope_key)
+                    await instance.destroy()
+            return
+
+        cleanup_fn = getattr(self._backend, "cleanup_provisioning_leak", None)
+        if callable(cleanup_fn):
+            with suppress(Exception):
+                await cleanup_fn(identity=identity, active_sandbox_id=ledger_active_sid)
         del settings
 
     async def _hydrate_handle(
@@ -1880,11 +1987,15 @@ async def _hibernate_single_lease(
     exclude_run_id: str | None = None,
     instance_hint: SandboxInstance | None = None,
 ) -> Literal["hibernated", "destroyed", "skipped_busy", "export_failed", "skipped"]:
-    # 原子 CAS 抢占 ACTIVE -> HIBERNATING，防止新请求在导出 tar 期间并发写入或续期丢失数据
+    # 原子 CAS 抢占 ACTIVE -> HIBERNATING + 条件回收权 reclaim_token，休眠前必须校验数据版本与摘要后再释放计算资源
     claimed_scope: str | None = None
     claimed_persistent = False
     claimed_sandbox_id: str | None = None
+    claimed_generation = 0
+    claimed_workspace_version = 0
     old_snapshot_key: str | None = None
+    reclaim_tok = uuid4().hex
+    claim_now = shanghai_now(naive=True)
     async with sessions.begin() as db:
         row = await db.scalar(select(SandboxLease).where(SandboxLease.id == lease_id).with_for_update())
         if row is None or row.state != SandboxLeaseState.ACTIVE:
@@ -1894,14 +2005,20 @@ async def _hibernate_single_lease(
         if await _is_lease_busy(db, row, exclude_run_id=exclude_run_id):
             return "skipped_busy"
         row.state = SandboxLeaseState.HIBERNATING
+        row.reclaim_token = reclaim_tok
+        row.reclaim_started_at = claim_now
         claimed_scope = row.scope_key
         claimed_persistent = _is_persistent_scope_key(row.scope_key, row.session_id)
         claimed_sandbox_id = row.sandbox_id
+        claimed_generation = int(row.provisioning_generation or 0)
+        claimed_workspace_version = int(row.workspace_version or 0)
         old_snapshot_key = row.snapshot_storage_key
 
     new_snapshot_key: str | None = None
     new_snapshot_sha: str | None = None
     new_snapshot_bytes = 0
+    verified_version: int | None = None
+    verified_manifest_sha: str | None = None
     export_failed = False
     persistent_ws_volumes = bool(getattr(backend, "supports_persistent_workspace_volumes", False))
     if claimed_sandbox_id:
@@ -1925,13 +2042,51 @@ async def _hibernate_single_lease(
                         inst,
                         settings=settings,
                     )
+                    if new_snapshot_key and new_snapshot_sha and new_snapshot_bytes > 0:
+                        await verify_blob_integrity(
+                            new_snapshot_key,
+                            expected_sha256=new_snapshot_sha,
+                            expected_size=new_snapshot_bytes,
+                            namespace=SANDBOX_BLOB_NAMESPACE,
+                            settings=settings.artifact,
+                        )
+                        verified_version = max(1, claimed_workspace_version + 1)
+                        verified_manifest_sha = new_snapshot_sha
                 except Exception as exc:
                     export_failed = True
+                    if new_snapshot_key:
+                        with suppress(Exception):
+                            await delete_blob(
+                                new_snapshot_key,
+                                namespace=SANDBOX_BLOB_NAMESPACE,
+                                settings=settings.artifact,
+                            )
+                        new_snapshot_key = None
+                        new_snapshot_sha = None
+                        new_snapshot_bytes = 0
                     logger.warning(
-                        "休眠导出工作区快照失败，保留活跃容器并延期重试 scope={} err={}",
+                        "休眠导出或校验工作区快照失败，保留活跃容器并延期重试 scope={} err={}",
                         claimed_scope,
                         type(exc).__name__,
                     )
+            elif claimed_persistent and persistent_ws_volumes:
+                resolver = getattr(backend, "resolve_workspace_host_dir", None)
+                ws_dir = resolver(claimed_scope) if (claimed_scope and callable(resolver)) else None
+                if isinstance(ws_dir, Path):
+                    local_meta = await asyncio.to_thread(read_workspace_meta_sync, ws_dir)
+                    local_ver = int(local_meta.get("version") or 0)
+                    has_files = await asyncio.to_thread(_has_workspace_files, ws_dir)
+                    if claimed_workspace_version > 0 and not has_files and local_ver < claimed_workspace_version:
+                        export_failed = True
+                        logger.warning(
+                            "休眠前校验本地持久卷版本失败（期望>=v{} 实际=v{}），保留计算实例 scope={}",
+                            claimed_workspace_version,
+                            local_ver,
+                            claimed_scope,
+                        )
+                    else:
+                        verified_manifest_sha, _ = await asyncio.to_thread(compute_workspace_manifest_sync, ws_dir)
+                        verified_version = max(claimed_workspace_version, local_ver)
             if export_failed:
                 await _close_client_if_supported(inst)
             else:
@@ -1941,15 +2096,27 @@ async def _hibernate_single_lease(
     if export_failed:
         async with sessions.begin() as db:
             row = await db.scalar(select(SandboxLease).where(SandboxLease.id == lease_id).with_for_update())
-            if row is not None and row.state == SandboxLeaseState.HIBERNATING:
+            if (
+                row is not None
+                and row.state == SandboxLeaseState.HIBERNATING
+                and row.reclaim_token == reclaim_tok
+                and int(row.provisioning_generation or 0) == claimed_generation
+            ):
                 row.state = SandboxLeaseState.ACTIVE
+                row.reclaim_token = None
+                row.reclaim_started_at = None
                 row.idle_expires_at = shanghai_now(naive=True) + timedelta(seconds=300)
         return "export_failed"
 
     target_state = SandboxLeaseState.HIBERNATED if claimed_persistent else SandboxLeaseState.DESTROYED
     async with sessions.begin() as db:
         row = await db.scalar(select(SandboxLease).where(SandboxLease.id == lease_id).with_for_update())
-        if row is None or row.state != SandboxLeaseState.HIBERNATING:
+        if (
+            row is None
+            or row.state != SandboxLeaseState.HIBERNATING
+            or row.reclaim_token != reclaim_tok
+            or int(row.provisioning_generation or 0) != claimed_generation
+        ):
             if new_snapshot_key:
                 with suppress(Exception):
                     await delete_blob(
@@ -1962,10 +2129,17 @@ async def _hibernate_single_lease(
         row.sandbox_id = None
         row.synced_inputs = None
         row.idle_expires_at = None
+        row.resource_marker = None
+        row.reclaim_token = None
+        row.reclaim_started_at = None
         if new_snapshot_key:
             row.snapshot_storage_key = new_snapshot_key
             row.snapshot_sha256 = new_snapshot_sha
             row.snapshot_bytes = new_snapshot_bytes
+        if verified_version is not None:
+            row.workspace_version = max(int(row.workspace_version or 0), verified_version)
+        if verified_manifest_sha:
+            row.workspace_manifest_sha256 = verified_manifest_sha
     if new_snapshot_key and old_snapshot_key and old_snapshot_key != new_snapshot_key:
         with suppress(Exception):
             await delete_blob(
@@ -2063,21 +2237,29 @@ async def reconcile_orphan_sandboxes(
     backend: SandboxBackend,
     settings: AppSettings,
 ) -> dict[str, int]:
-    """控制面对账 GC：回收超时 PROVISIONING 预写租约并精确查杀不在账本或 sandbox_id 失配的远端幽灵容器。"""
+    """控制面对账 GC：以最新账本核对资源身份，先取条件回收权再在事务外幂等销毁并结算。"""
     stale_seconds = max(30, int(settings.code_sandbox.provisioning_stale_seconds))
+    legacy_window_seconds = max(stale_seconds * 2, int(settings.code_sandbox.idle_ttl_seconds) + stale_seconds)
     now = shanghai_now(naive=True)
     stale_before = now - timedelta(seconds=stale_seconds)
+    our_deployment_id = str(getattr(backend, "deployment_id", "") or "").strip() or current_deployment_id(
+        settings.code_sandbox
+    )
     counts = {
         "stale_provisioning_recovered": 0,
         "orphans_killed": 0,
         "skipped_pool": 0,
         "skipped_provisioning": 0,
+        "skipped_foreign": 0,
+        "skipped_unproven": 0,
+        "skipped_claimed": 0,
     }
     persistent_ws_volumes = bool(getattr(backend, "supports_persistent_workspace_volumes", False))
     resolver = getattr(backend, "resolve_workspace_host_dir", None)
+    cleanup_fn = getattr(backend, "cleanup_provisioning_leak", None)
 
     with system_cross_tenant_scope("sandbox_reconcile"):
-        # 1. 回收超时 PROVISIONING 预写租约
+        # 1. 回收超时 PROVISIONING 预写租约（先取条件回收权 -> 锁外按同代次身份清理 -> 短事务结算）
         async with sessions() as db:
             stale_prov_ids = list(
                 (
@@ -2095,6 +2277,11 @@ async def reconcile_orphan_sandboxes(
                 ).all()
             )
         for stale_lease_id in stale_prov_ids:
+            reclaim_tok = uuid4().hex
+            claimed_identity: ProvisioningIdentity | None = None
+            claimed_scope = ""
+            claimed_persistent = False
+            claimed_gen = 0
             async with sessions.begin() as db:
                 row = await db.scalar(
                     select(SandboxLease).where(SandboxLease.id == stale_lease_id).with_for_update()
@@ -2104,18 +2291,54 @@ async def reconcile_orphan_sandboxes(
                 started = row.provisioning_started_at
                 if started is not None and started > stale_before:
                     continue
-                is_persistent = _is_persistent_scope_key(row.scope_key, row.session_id)
-                ws_dir = resolver(row.scope_key) if (persistent_ws_volumes and callable(resolver)) else None
-                has_local_ws = isinstance(ws_dir, Path) and await asyncio.to_thread(_has_workspace_files, ws_dir)
-                keep_hibernated = is_persistent and (bool(row.snapshot_storage_key) or has_local_ws)
+                if row.reclaim_token is not None and row.reclaim_started_at is not None and row.reclaim_started_at > stale_before:
+                    counts["skipped_claimed"] += 1
+                    continue
+                row.reclaim_token = reclaim_tok
+                row.reclaim_started_at = now
+                claimed_scope = row.scope_key
+                claimed_persistent = _is_persistent_scope_key(row.scope_key, row.session_id)
+                claimed_gen = int(row.provisioning_generation or 0)
+                if claimed_gen > 0 and row.resource_marker:
+                    claimed_identity = ProvisioningIdentity(
+                        deployment_id=our_deployment_id,
+                        tenant_id=int(row.tenant_id),
+                        lease_id=int(row.id),
+                        generation=claimed_gen,
+                        creation_marker=row.resource_marker,
+                        scope_key=row.scope_key,
+                    )
+
+            # 锁外清理（若可证明远端实例属于该超时代次）
+            if claimed_identity is not None and callable(cleanup_fn):
+                with suppress(Exception):
+                    await cleanup_fn(identity=claimed_identity, active_sandbox_id=None)
+
+            ws_dir = resolver(claimed_scope) if (claimed_scope and persistent_ws_volumes and callable(resolver)) else None
+            has_local_ws = isinstance(ws_dir, Path) and await asyncio.to_thread(_has_workspace_files, ws_dir)
+            async with sessions.begin() as db:
+                row = await db.scalar(
+                    select(SandboxLease).where(SandboxLease.id == stale_lease_id).with_for_update()
+                )
+                if (
+                    row is None
+                    or row.state != SandboxLeaseState.PROVISIONING
+                    or row.reclaim_token != reclaim_tok
+                    or int(row.provisioning_generation or 0) != claimed_gen
+                ):
+                    continue
+                keep_hibernated = claimed_persistent and (bool(row.snapshot_storage_key) or has_local_ws)
                 row.state = SandboxLeaseState.HIBERNATED if keep_hibernated else SandboxLeaseState.DESTROYED
                 row.sandbox_id = None
                 row.provisioning_token = None
                 row.provisioning_started_at = None
+                row.resource_marker = None
+                row.reclaim_token = None
+                row.reclaim_started_at = None
                 row.idle_expires_at = None
                 counts["stale_provisioning_recovered"] += 1
 
-        # 2. 拉取 OpenSandbox 控制面托管沙箱全集，与 DB 合法账本集合做差集精确强杀
+        # 2. 拉取远端托管沙箱全集，逐项以最新账本与完整归属身份核验，取得条件回收权后锁外幂等强杀
         list_fn = getattr(backend, "list_managed_sandboxes", None)
         kill_fn = getattr(backend, "kill_remote_sandbox", None)
         if not callable(list_fn) or not callable(kill_fn):
@@ -2125,38 +2348,6 @@ async def reconcile_orphan_sandboxes(
         if not remote_sandboxes:
             return counts
 
-        async with sessions() as db:
-            ledger_rows = (
-                await db.execute(
-                    select(
-                        SandboxLease.id,
-                        SandboxLease.state,
-                        SandboxLease.sandbox_id,
-                        SandboxLease.provisioning_started_at,
-                    ).where(
-                        SandboxLease.state.in_(
-                            (
-                                SandboxLeaseState.PROVISIONING,
-                                SandboxLeaseState.ACTIVE,
-                                SandboxLeaseState.HIBERNATING,
-                            )
-                        )
-                    )
-                )
-            ).all()
-
-        active_sandbox_ids: set[str] = set()
-        active_lease_sandbox_map: dict[str, str | None] = {}
-        valid_provisioning_lease_ids: set[str] = set()
-        for row_id, row_state, row_sid, row_prov_started in ledger_rows:
-            if row_state in (SandboxLeaseState.ACTIVE, SandboxLeaseState.HIBERNATING):
-                if row_sid:
-                    active_sandbox_ids.add(str(row_sid))
-                active_lease_sandbox_map[str(row_id)] = str(row_sid) if row_sid else None
-            elif row_state == SandboxLeaseState.PROVISIONING:
-                if row_prov_started is not None and row_prov_started > stale_before:
-                    valid_provisioning_lease_ids.add(str(row_id))
-
         for item in remote_sandboxes:
             sid = str(item.get("id") or "").strip()
             state = str(item.get("state") or "").upper()
@@ -2164,45 +2355,146 @@ async def reconcile_orphan_sandboxes(
                 continue
             meta = item.get("metadata") or {}
             if not isinstance(meta, dict):
-                meta = {}
+                counts["skipped_unproven"] += 1
+                continue
             pool_tag = str(meta.get("y_point_pool") or "").strip()
+            dep_tag = str(meta.get("y_point_deployment") or "").strip()
             lease_id_tag = str(meta.get("y_point_lease_id") or "").strip()
+            gen_tag = str(meta.get("y_point_generation") or "").strip()
+            marker_tag = str(meta.get("y_point_marker") or "").strip()
+            created_at = item.get("created_at")
 
             # 豁免活跃预热池空闲容器
             if pool_tag and not lease_id_tag:
                 counts["skipped_pool"] += 1
                 continue
 
-            # 豁免创建时间 < provisioning_stale_seconds 且对应 lease_id 正处于 PROVISIONING 的在建容器
-            if (
-                lease_id_tag
-                and lease_id_tag in valid_provisioning_lease_ids
-                and (
-                    item.get("created_at") is None
-                    or _is_remote_created_recent(item.get("created_at"), now_naive=now, stale_seconds=stale_seconds)
-                )
-            ):
-                counts["skipped_provisioning"] += 1
+            # 归属部署核验：异部署资源一律保留并报告
+            if dep_tag and dep_tag != our_deployment_id:
+                counts["skipped_foreign"] += 1
                 continue
 
-            # 合法在用容器：在账本 ACTIVE/HIBERNATING 集合内，且若标注 lease_id 则必须与账本 sandbox_id 一致
-            if sid in active_sandbox_ids:
-                if lease_id_tag and lease_id_tag in active_lease_sandbox_map and active_lease_sandbox_map[lease_id_tag] != sid:
-                    pass
-                else:
+            is_new_tagged = bool(dep_tag and gen_tag and marker_tag and lease_id_tag)
+            if not is_new_tagged:
+                # 缺失全部可核验标记 -> 归属不明，保留并报告
+                if not lease_id_tag:
+                    counts["skipped_unproven"] += 1
                     continue
+                # 半截新标记（有 deployment/generation/marker 之一但不完整）-> 归属不明，保留
+                if dep_tag or gen_tag or marker_tag:
+                    counts["skipped_unproven"] += 1
+                    continue
+                # 纯旧标记（仅 y_point_lease_id）：仅在存量租约过期窗口内识别
+                if created_at is not None and not _is_remote_created_recent(
+                    created_at,
+                    now_naive=now,
+                    stale_seconds=legacy_window_seconds,
+                ):
+                    counts["skipped_unproven"] += 1
+                    continue
+
+            # 每次查杀前从最新账本核验身份并在需要时取得条件回收权（短事务，绝不持锁做远端 I/O）
+            lease_pk: int | None = int(lease_id_tag) if lease_id_tag.isdigit() else None
+            should_kill = False
+            held_reclaim_lease_id: int | None = None
+            held_reclaim_token: str | None = None
+            async with sessions.begin() as db:
+                # 兜底检查：是否被任意活跃/休眠中租约合法指向该 sandbox_id
+                owner_by_sid = await db.scalar(
+                    select(SandboxLease).where(
+                        SandboxLease.sandbox_id == sid,
+                        SandboxLease.state.in_((SandboxLeaseState.ACTIVE, SandboxLeaseState.HIBERNATING)),
+                    )
+                )
+                row = (
+                    await db.scalar(select(SandboxLease).where(SandboxLease.id == lease_pk).with_for_update())
+                    if lease_pk is not None
+                    else None
+                )
+                if owner_by_sid is not None:
+                    # 若账本当前活跃记录就是该 sid：仅当标签明确指向其他租约或旧代次失配时才拒绝保留
+                    if (
+                        row is not None
+                        and row.id == owner_by_sid.id
+                        and (not is_new_tagged or (str(int(row.provisioning_generation or 0)) == gen_tag and row.resource_marker == marker_tag))
+                    ):
+                        continue
+                    if not is_new_tagged:
+                        # 旧标记绝不能误杀任何当前仍在账本 ACTIVE/HIBERNATING 的新代次资源
+                        if int(owner_by_sid.provisioning_generation or 0) > 0:
+                            counts["skipped_unproven"] += 1
+                            continue
+                        if row is None or row.id == owner_by_sid.id:
+                            continue
+
+                if row is not None:
+                    # 旧标记绝不能误杀新代次租约资源
+                    if not is_new_tagged and int(row.provisioning_generation or 0) > 0:
+                        counts["skipped_unproven"] += 1
+                        continue
+                    # 豁免对应租约正处于未超时 PROVISIONING 的同代次在建容器
+                    if row.state == SandboxLeaseState.PROVISIONING:
+                        started = row.provisioning_started_at
+                        is_fresh_prov = started is not None and started > stale_before
+                        if is_fresh_prov and (
+                            (not is_new_tagged and (created_at is None or _is_remote_created_recent(created_at, now_naive=now, stale_seconds=stale_seconds)))
+                            or (is_new_tagged and str(int(row.provisioning_generation or 0)) == gen_tag and row.resource_marker == marker_tag)
+                        ):
+                            counts["skipped_provisioning"] += 1
+                            continue
+                    # 豁免对应租约合法 ACTIVE/HIBERNATING 的当前实例
+                    if (
+                        row.state in (SandboxLeaseState.ACTIVE, SandboxLeaseState.HIBERNATING)
+                        and row.sandbox_id == sid
+                        and (
+                            not is_new_tagged
+                            or (str(int(row.provisioning_generation or 0)) == gen_tag and row.resource_marker == marker_tag)
+                        )
+                    ):
+                        continue
+                    # 竞争保护：若另一轮 GC 已对该租约持有未过期的条件回收权，则跳过本轮避免交错踩踏
+                    if (
+                        row.reclaim_token is not None
+                        and row.reclaim_started_at is not None
+                        and row.reclaim_started_at > stale_before
+                    ):
+                        counts["skipped_claimed"] += 1
+                        continue
+                    reclaim_tok = uuid4().hex
+                    row.reclaim_token = reclaim_tok
+                    row.reclaim_started_at = now
+                    held_reclaim_lease_id = int(row.id)
+                    held_reclaim_token = reclaim_tok
+                    should_kill = True
+                else:
+                    # 账本中无此 lease_id 行：确认不在活跃集合内即可回收
+                    should_kill = True
+
+            if not should_kill:
+                continue
 
             try:
                 await kill_fn(sid)
                 counts["orphans_killed"] += 1
                 logger.info(
-                    "控制面对账 GC 已查杀账本外幽灵沙箱 sid={} lease_tag={} scope_tag={}",
+                    "控制面对账 GC 已查杀幽灵沙箱 sid={} lease_tag={} gen_tag={} scope_tag={}",
                     sid,
                     lease_id_tag,
+                    gen_tag,
                     meta.get("y_point_scope", ""),
                 )
             except Exception as exc:
                 logger.warning("控制面对账 GC 查杀幽灵沙箱失败 sid={} err={}", sid, type(exc).__name__)
+            finally:
+                if held_reclaim_lease_id is not None and held_reclaim_token is not None:
+                    with suppress(Exception):
+                        async with sessions.begin() as db:
+                            settled = await db.scalar(
+                                select(SandboxLease).where(SandboxLease.id == held_reclaim_lease_id).with_for_update()
+                            )
+                            if settled is not None and settled.reclaim_token == held_reclaim_token:
+                                settled.reclaim_token = None
+                                settled.reclaim_started_at = None
 
     return counts
 

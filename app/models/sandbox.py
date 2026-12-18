@@ -59,3 +59,25 @@ class SandboxLease(CustomBaseModel):
         nullable=True,
         comment="工作区最近一次已提交内容清单 SHA-256 摘要",
     )
+    provisioning_generation: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+        comment="沙箱创建单调代次号（每次预创建原子递增，激活后持久保留以区分同租约行不同代次实例）",
+    )
+    resource_marker: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
+        comment="绑定远端计算实例与当前代次的不可逆 SHA-256 归属摘要标记",
+    )
+    reclaim_token: Mapped[str | None] = mapped_column(
+        String(36),
+        nullable=True,
+        comment="对账 GC 条件回收权互斥令牌",
+    )
+    reclaim_started_at: Mapped[datetime | None] = mapped_column(
+        ShanghaiDateTime(),
+        nullable=True,
+        comment="对账 GC 取得条件回收权的时间戳",
+    )

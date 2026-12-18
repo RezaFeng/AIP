@@ -123,9 +123,16 @@ class _LedgerFakeBackend:
             return None
         return inst
 
-    async def cleanup_provisioning_leak(self, *, lease_id: int | None, scope_key: str) -> int:
-        self.cleanup_calls.append((lease_id, scope_key))
-        return 1
+    async def cleanup_provisioning_leak(
+        self,
+        *,
+        identity=None,
+        active_sandbox_id: str | None = None,
+    ) -> dict[str, int]:
+        del active_sandbox_id
+        if identity is not None:
+            self.cleanup_calls.append((identity.lease_id, identity.scope_key))
+        return {"killed": 1}
 
     async def list_managed_sandboxes(self) -> list[dict]:
         return list(self.remote_sandboxes)
