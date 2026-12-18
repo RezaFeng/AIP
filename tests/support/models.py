@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """基于原生 Pydantic AI FunctionModel（双通 request/request_stream）与 TestModel 的轻量测试辅助。"""
 
+import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -171,6 +172,28 @@ class ScriptedChatModel(FunctionModel):
             if self._pending_meta is not None:
                 _patch_stream_meta(stream, self._pending_meta)
             yield stream
+
+
+class StepBarrier:
+    """确定性步骤屏障：以 asyncio.Event 精确暂停指定步骤并等待外部变更后放行，避免 sleep 竞态。"""
+
+    def __init__(self) -> None:
+        self._reached = asyncio.Event()
+        self._release = asyncio.Event()
+
+    async def pause(self) -> None:
+        self._reached.set()
+        await self._release.wait()
+
+    async def wait_reached(self, timeout: float = 5.0) -> None:
+        await asyncio.wait_for(self._reached.wait(), timeout=timeout)
+
+    def release(self) -> None:
+        self._release.set()
+
+    def reset(self) -> None:
+        self._reached.clear()
+        self._release.clear()
 
 
 async def invoke_tool(tool: Tool[Any], ctx: Any, args: Mapping[str, Any] | None = None) -> Any:
