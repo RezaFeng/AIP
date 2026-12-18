@@ -91,10 +91,12 @@ from app.services.runs.hooks import (
 from app.services.runs.interrupts import format_ask_user_resolution_text, get_interrupt_handler, persist_interrupt
 from app.services.runs.lifecycle import (
     TERMINAL_STATES,
+    AttemptRef,
     LeaseMonitorError,
     PostCommitSignals,
     RunConflictError,
     acknowledge_cancel,
+    attempt_from_run,
     claim_run,
     complete_run,
     fail_run,
@@ -159,7 +161,7 @@ _FAILOVER_WRITE_TOOL_NOTE = (
 class RunExecutionContext:
     sessions: async_sessionmaker[AsyncSession]
     run: AgentRun
-    lease_token: str
+    attempt: AttemptRef
     model: Model
     catalog_model: ModelCatalog | None
     resolved_toolset: ResolvedToolset
@@ -187,6 +189,10 @@ class RunExecutionContext:
     @property
     def run_id(self) -> str:
         return self.run.id
+
+    @property
+    def lease_token(self) -> str:
+        return self.attempt.token
 
     @property
     def thread_id(self) -> str:
@@ -237,7 +243,7 @@ EXECUTION_EXCEPTION_POLICIES: tuple[_ExceptionPolicy, ...] = (
 async def finish_interrupted(
     sessions: async_sessionmaker[AsyncSession],
     run_id: str,
-    lease_token: str,
+    lease_token: AttemptRef | str,
     failure_code: str,
     *,
     catalog_model: ModelCatalog | None = None,
@@ -251,19 +257,22 @@ async def finish_interrupted(
     settled: AgentRun | None = None
     transitioned = False
     signals = PostCommitSignals()
+    expected_token = lease_token.token if isinstance(lease_token, AttemptRef) else lease_token
+    expected_epoch = lease_token.epoch if isinstance(lease_token, AttemptRef) else None
     for _ in range(3):
         interrupted_result: AgentRun | None = None
         async with sessions.begin() as db:
             run = await db.get(AgentRun, run_id)
             if run is None:
                 raise RunConflictError("运行已不存在")
+            same_attempt = run.lease_token == expected_token and (expected_epoch is None or int(run.lease_epoch or 0) == expected_epoch)
             try:
                 will_persist_closed = state is not None and failure_code != "checkpoint_mismatch"
                 if will_persist_closed:
                     db.info["_harness_snapshot_closed_run_id"] = run_id
-                if run.state == RunState.CANCEL_REQUESTED and run.lease_token == lease_token:
+                if run.state == RunState.CANCEL_REQUESTED and same_attempt:
                     interrupted_result = await acknowledge_cancel(db, run_id, lease_token)
-                elif run.state == RunState.RUNNING and run.lease_token == lease_token:
+                elif run.state == RunState.RUNNING and same_attempt:
                     if failure_code in set(RunTimeoutReason):
                         interrupted_result = await timeout_run(db, run_id, lease_token, failure_code)
                     else:
@@ -375,13 +384,20 @@ async def prepare_run_context(
         raise ValueError("恢复审批运行必须重新解析可用工具")
     claimed = False
     signals = PostCommitSignals()
+    attempt: AttemptRef | None = None
     lease_token = ""
     try:
         async with sessions.begin() as db:
             try:
                 if claimed_run is not None:
                     run = await db.get(AgentRun, run_id)
-                    if run is None or run.state != RunState.RUNNING or not claimed_run.lease_token or run.lease_token != claimed_run.lease_token:
+                    if (
+                        run is None
+                        or run.state != RunState.RUNNING
+                        or not claimed_run.lease_token
+                        or run.lease_token != claimed_run.lease_token
+                        or int(run.lease_epoch or 0) != int(claimed_run.lease_epoch or 0)
+                    ):
                         raise RunConflictError("预认领的执行器租约已失效")
                 else:
                     run = await (resume_interrupted_run if resume else claim_run)(
@@ -392,7 +408,8 @@ async def prepare_run_context(
                 claimed = True
                 if not run.trace_id:
                     run.trace_id = new_trace_id()
-                lease_token = run.lease_token or ""
+                attempt = attempt_from_run(run)
+                lease_token = attempt.token
                 catalog_model = await db.get(ModelCatalog, run.model_id) if run.model_id is not None else None
                 user_msg_row = (
                     await db.execute(
@@ -415,11 +432,7 @@ async def prepare_run_context(
                 drain_snapshot: RunStepSnapshot | None = None
                 if not resume and run.checkpoint_id:
                     own_snap = await load_step_snapshot(db, run.checkpoint_id, thread_id=run.thread_id)
-                    if (
-                        own_snap is not None
-                        and own_snap.run_id == run_id
-                        and own_snap.pending_interrupt_json is None
-                    ):
+                    if own_snap is not None and own_snap.run_id == run_id and own_snap.pending_interrupt_json is None:
                         drain_snapshot = own_snap
                 resuming_from_drain = drain_snapshot is not None
                 toolset = await resolve_run_toolset(db, sessions, run, lease_token, resolve_tools, resume=resume, settings=active_settings)
@@ -565,10 +578,11 @@ async def prepare_run_context(
 
     input_content = build_user_prompt_content(input_text, image_blocks)
     assert model is not None
+    assert attempt is not None
     return RunExecutionContext(
         sessions=sessions,
         run=run,
-        lease_token=lease_token,
+        attempt=attempt,
         model=model,
         catalog_model=catalog_model,
         resolved_toolset=toolset,
@@ -820,6 +834,7 @@ async def handle_execution_exception(ctx: RunExecutionContext, exc: BaseExceptio
         "metadata": ctx.runtime_config.snapshot_metadata(),
     }
     if isinstance(exc, asyncio.CancelledError):
+
         async def _load_current_run() -> AgentRun | None:
             async with ctx.sessions() as db:
                 return await db.get(AgentRun, ctx.run_id)
@@ -832,7 +847,7 @@ async def handle_execution_exception(ctx: RunExecutionContext, exc: BaseExceptio
                     finish_interrupted(
                         ctx.sessions,
                         ctx.run_id,
-                        ctx.lease_token,
+                        ctx.attempt,
                         "runtime_error",
                         catalog_model=ctx.catalog_model,
                         redis_enabled=ctx.settings.run.redis_enabled,
@@ -841,21 +856,22 @@ async def handle_execution_exception(ctx: RunExecutionContext, exc: BaseExceptio
                 ),
                 timeout=15.0,
             )
-        if run is not None and (run.state != RunState.RUNNING or run.lease_token != ctx.lease_token):
+        if run is not None and (run.state != RunState.RUNNING or run.lease_token != ctx.attempt.token or int(run.lease_epoch or 0) != ctx.attempt.epoch):
             return run
         if (
             ctx.drain_event is not None
             and ctx.drain_event.is_set()
             and run is not None
             and run.state == RunState.RUNNING
-            and run.lease_token == ctx.lease_token
+            and run.lease_token == ctx.attempt.token
+            and int(run.lease_epoch or 0) == ctx.attempt.epoch
         ):
             return await asyncio.wait_for(
                 asyncio.shield(
                     finish_interrupted(
                         ctx.sessions,
                         ctx.run_id,
-                        ctx.lease_token,
+                        ctx.attempt,
                         RunRuntimeFailureReason.WORKER_RESTARTED.value,
                         catalog_model=ctx.catalog_model,
                         redis_enabled=ctx.settings.run.redis_enabled,
@@ -869,10 +885,15 @@ async def handle_execution_exception(ctx: RunExecutionContext, exc: BaseExceptio
         cancelled_result: AgentRun | None = None
         async with ctx.sessions.begin() as db:
             run = await db.get(AgentRun, ctx.run_id)
-            if run is not None and run.state == RunState.CANCEL_REQUESTED and run.lease_token == ctx.lease_token:
+            if (
+                run is not None
+                and run.state == RunState.CANCEL_REQUESTED
+                and run.lease_token == ctx.attempt.token
+                and int(run.lease_epoch or 0) == ctx.attempt.epoch
+            ):
                 if ctx.active_state is not None:
                     db.info["_harness_snapshot_closed_run_id"] = ctx.run_id
-                cancelled_result = await acknowledge_cancel(db, ctx.run_id, ctx.lease_token)
+                cancelled_result = await acknowledge_cancel(db, ctx.run_id, ctx.attempt)
                 if ctx.active_state is not None:
                     await persist_closed_interrupted_snapshot(db, cancelled_result, **snapshot_kwargs)
             else:
@@ -886,7 +907,7 @@ async def handle_execution_exception(ctx: RunExecutionContext, exc: BaseExceptio
             return await finish_interrupted(
                 ctx.sessions,
                 ctx.run_id,
-                ctx.lease_token,
+                ctx.attempt,
                 policy.failure_code,
                 catalog_model=ctx.catalog_model,
                 redis_enabled=ctx.settings.run.redis_enabled,
@@ -903,7 +924,7 @@ async def handle_execution_exception(ctx: RunExecutionContext, exc: BaseExceptio
     return await finish_interrupted(
         ctx.sessions,
         ctx.run_id,
-        ctx.lease_token,
+        ctx.attempt,
         reason,
         catalog_model=ctx.catalog_model,
         redis_enabled=ctx.settings.run.redis_enabled,
@@ -975,7 +996,7 @@ async def run_loop(
     deps = HarnessDeps(
         run_config=ctx.runtime_config,
         sessions=ctx.sessions,
-        lease_token=ctx.lease_token,
+        attempt=ctx.attempt,
         resolved_toolset=ctx.resolved_toolset,
         session_allowed_names=ctx.session_allowed_names,
         state=prepared.state,
@@ -990,6 +1011,7 @@ async def run_loop(
         pending_resume_context_messages=list(ctx.context_messages) if ctx.resume else [],
     )
     ctx.active_deps = deps
+
     def _can_yield_for_drain() -> bool:
         return not has_ephemeral_workspace_acquired(ctx.resolved_toolset.capabilities)
 
@@ -1009,7 +1031,7 @@ async def run_loop(
             drain_event=ctx.drain_event,
             can_yield_for_drain=_can_yield_for_drain,
             suppress_run_started=prepared.resumed_from_drain,
-            initial_run_checkpoint_id=prepared.parent_checkpoint_id if prepared.resumed_from_drain else None,
+            initial_run_checkpoint_id=ctx.run.checkpoint_id,
         ),
         cancel_watcher=cancel_watcher,
     )
@@ -1021,7 +1043,7 @@ async def run_loop(
             requeued = await requeue_run_for_drain(
                 db,
                 ctx.run_id,
-                ctx.lease_token,
+                ctx.attempt,
                 checkpoint_id=outcome.checkpoint_id,
             )
             signals = pop_post_commit_signals(db)
@@ -1034,7 +1056,7 @@ async def run_loop(
         return await finish_interrupted(
             ctx.sessions,
             ctx.run_id,
-            ctx.lease_token,
+            ctx.attempt,
             RunRuntimeFailureReason.WORKER_RESTARTED.value,
             catalog_model=ctx.catalog_model,
             redis_enabled=ctx.settings.run.redis_enabled,
@@ -1062,12 +1084,12 @@ async def run_loop(
                 parent_checkpoint_id=outcome.checkpoint_id,
                 pending_interrupt=pending,
                 metadata=ctx.runtime_config.snapshot_metadata(),
-                tenant_id=ctx.run.tenant_id,
+                tenant_id=ctx.attempt.tenant_id,
             )
             await persist_interrupt(
                 db,
                 ctx.run_id,
-                ctx.lease_token,
+                ctx.attempt,
                 snap.id,
                 pending_kind,
                 raw_payload,
@@ -1086,7 +1108,7 @@ async def run_loop(
         return await finish_interrupted(
             ctx.sessions,
             ctx.run_id,
-            ctx.lease_token,
+            ctx.attempt,
             "checkpoint_error",
             catalog_model=ctx.catalog_model,
             redis_enabled=ctx.settings.run.redis_enabled,
@@ -1104,7 +1126,7 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
         return await finish_interrupted(
             ctx.sessions,
             ctx.run_id,
-            ctx.lease_token,
+            ctx.attempt,
             RunModelFailureReason.EMPTY,
             catalog_model=ctx.catalog_model,
             redis_enabled=ctx.settings.run.redis_enabled,
@@ -1139,7 +1161,7 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
         user = await db.get(Admin, ctx.run.owner_id)
         if user is None or user.status != 1 or user.is_deleted != 0:
             await request_cancel(db, ctx.run_id, ctx.run.owner_id)
-            final_result = await acknowledge_cancel(db, ctx.run_id, ctx.lease_token)
+            final_result = await acknowledge_cancel(db, ctx.run_id, ctx.attempt)
         else:
             if outcome.checkpoint_id:
                 await db.execute(
@@ -1151,7 +1173,7 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
             final_result = await complete_run(
                 db,
                 ctx.run_id,
-                ctx.lease_token,
+                ctx.attempt,
                 checkpoint_id=outcome.checkpoint_id,
                 final_text=final_text,
                 artifact_settings=ctx.settings.artifact,

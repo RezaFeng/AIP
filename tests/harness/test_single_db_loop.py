@@ -30,7 +30,7 @@ from app.services.harness.loop import (
     load_snapshot_messages,
 )
 from app.services.runs.interrupts import resolve_interrupt
-from app.services.runs.lifecycle import create_run
+from app.services.runs.lifecycle import AttemptRef, create_run
 from app.services.tools.assembly import finalize_resolved_toolset
 from app.services.tools.registry import ToolSpec, make_native_tool
 from tests.support.models import (
@@ -355,7 +355,7 @@ async def test_approval_reject_or_stop_blocks_held_call_ids_with_tool_denied(tmp
         dummy_deps = HarnessDeps(
             run_config=RuntimeRunConfig(run_id="r1", owner_id=1, thread_id="t1", model_id=1, tool_names=()),
             sessions=sessions,
-            lease_token="lease",
+            attempt=AttemptRef(tenant_id=1, run_id="r1", worker_id=None, epoch=1, token="lease"),
             resolved_toolset=resolved_toolset([]),
             session_allowed_names=frozenset(),
             state=HarnessState(),

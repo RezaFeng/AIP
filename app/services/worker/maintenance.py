@@ -36,7 +36,7 @@ from app.services.runs.lifecycle import (
     db_shanghai_now,
     flush_post_commit_signals,
     pop_post_commit_signals,
-    recover_expired_runs,
+    recover_orphaned_run,
 )
 
 CLUSTER_LEADER_LEASE_KEY = "maint:leader"
@@ -161,9 +161,7 @@ async def reconcile_and_recover_expired_runs(
                     if user is None or user.status != 1 or user.is_deleted != 0:
                         continue
                     existing = await db.scalar(
-                        select(AgentRunMessage.id)
-                        .where(AgentRunMessage.run_id == run_id, AgentRunMessage.role == MessageRole.ASSISTANT)
-                        .limit(1)
+                        select(AgentRunMessage.id).where(AgentRunMessage.run_id == run_id, AgentRunMessage.role == MessageRole.ASSISTANT).limit(1)
                     )
                     if existing is not None:
                         continue
@@ -189,17 +187,36 @@ async def reconcile_and_recover_expired_runs(
             except RunConflictError:
                 continue
 
-        signals = PostCommitSignals()
-        async with sessions.begin() as db:
-            recovered = await recover_expired_runs(
-                db,
-                limit=limit,
-                stale_seconds=effective_stale,
-                max_recovery_attempts=effective_max_attempts,
-            )
-            signals = pop_post_commit_signals(db)
-        if signals:
-            await flush_post_commit_signals(sessions, signals, redis_enabled=redis_enabled)
+        async with sessions() as db:
+            now = await db_shanghai_now(db)
+            recovery_candidates = [
+                run.id
+                for run in (
+                    await db.scalars(
+                        build_orphaned_run_candidates_query(
+                            now=now,
+                            stale_seconds=effective_stale,
+                            limit=limit,
+                        )
+                    )
+                ).all()
+            ]
+        recovered = 0
+        for candidate_id in recovery_candidates:
+            signals = PostCommitSignals()
+            did_recover = False
+            async with sessions.begin() as db:
+                did_recover = await recover_orphaned_run(
+                    db,
+                    candidate_id,
+                    stale_seconds=effective_stale,
+                    max_recovery_attempts=effective_max_attempts,
+                )
+                signals = pop_post_commit_signals(db)
+            if did_recover:
+                recovered += 1
+            if signals:
+                await flush_post_commit_signals(sessions, signals, redis_enabled=redis_enabled)
     return completed, recovered
 
 
@@ -433,12 +450,7 @@ async def prune_terminal_step_snapshots(
                         continue
 
                 prunable_ids = [s.id for s in prunable]
-                candidate_seqs = {
-                    int(seq)
-                    for s in prunable
-                    if isinstance(s.message_refs_json, list)
-                    for seq in s.message_refs_json
-                }
+                candidate_seqs = {int(seq) for s in prunable if isinstance(s.message_refs_json, list) for seq in s.message_refs_json}
                 async with sessions.begin() as db:
                     deleted_snaps = 0
                     for offset in range(0, len(prunable_ids), _GC_IN_BATCH_SIZE):
@@ -464,12 +476,7 @@ async def prune_terminal_step_snapshots(
                                 )
                             )
                         ).all()
-                        live_seqs = {
-                            int(seq)
-                            for refs in live_ref_rows
-                            if isinstance(refs, list)
-                            for seq in refs
-                        }
+                        live_seqs = {int(seq) for refs in live_ref_rows if isinstance(refs, list) for seq in refs}
                         orphan_seqs = sorted(candidate_seqs - live_seqs)
                         for offset in range(0, len(orphan_seqs), _GC_IN_BATCH_SIZE):
                             batch = orphan_seqs[offset : offset + _GC_IN_BATCH_SIZE]
@@ -519,9 +526,7 @@ class MaintenanceScheduler:
         self._lease_ttl_seconds = max(1, int(lease_ttl_seconds))
         self._leader_lease_key = leader_lease_key
         self._leader_renew_seconds = (
-            max(0.02, float(leader_renew_seconds))
-            if leader_renew_seconds is not None
-            else max(0.5, min(self._lease_ttl_seconds / 3.0, 10.0))
+            max(0.02, float(leader_renew_seconds)) if leader_renew_seconds is not None else max(0.5, min(self._lease_ttl_seconds / 3.0, 10.0))
         )
         self._stop_event = asyncio.Event()
         self._leader_ready = asyncio.Event()

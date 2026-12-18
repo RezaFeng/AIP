@@ -24,6 +24,7 @@ from app.models.run import AgentRun, RunInterrupt
 from app.schemas.run import InterruptOut
 from app.services.runs.hooks import RunAccessDecision, iter_interrupt_persisted_listeners, iter_interrupt_resolved_listeners
 from app.services.runs.lifecycle import (
+    AttemptRef,
     RunConflictError,
     RunNotFoundError,
     create_interrupt_request,
@@ -159,11 +160,7 @@ def format_ask_user_resolution_text(resolution: Any) -> str:
     """单一真相源：从 AskUser 中断的 resolution（或 answer 子载荷）提取人类可读回答纯文本。"""
     if not isinstance(resolution, Mapping):
         return ""
-    payload: Mapping[str, Any] = (
-        resolution["answer"]
-        if isinstance(resolution.get("answer"), Mapping)
-        else resolution
-    )
+    payload: Mapping[str, Any] = resolution["answer"] if isinstance(resolution.get("answer"), Mapping) else resolution
     if isinstance(payload.get("text"), str) and payload["text"].strip():
         return payload["text"].strip()
     raw_answers = payload.get("answers")
@@ -182,12 +179,7 @@ def format_ask_user_resolution_text(resolution: Any) -> str:
                     if isinstance(raw_selected, list)
                     else ([str(raw_selected).strip()] if isinstance(raw_selected, str) and raw_selected.strip() else [])
                 )
-                raw_custom = (
-                    entry.get("custom_answer")
-                    or entry.get("custom_text")
-                    or entry.get("answer")
-                    or entry.get("value")
-                )
+                raw_custom = entry.get("custom_answer") or entry.get("custom_text") or entry.get("answer") or entry.get("value")
                 if isinstance(raw_custom, list):
                     custom = ", ".join(str(x).strip() for x in raw_custom if str(x).strip())
                 else:
@@ -200,11 +192,7 @@ def format_ask_user_resolution_text(resolution: Any) -> str:
         if parts:
             return "\n".join(parts)
     raw_selected = payload.get("selected")
-    selected = (
-        [str(v).strip() for v in raw_selected if str(v).strip()]
-        if isinstance(raw_selected, list)
-        else []
-    )
+    selected = [str(v).strip() for v in raw_selected if str(v).strip()] if isinstance(raw_selected, list) else []
     custom = str(payload.get("custom_text") or payload.get("custom_answer") or "").strip()
     if selected or custom:
         return ", ".join([*selected, *([custom] if custom else [])])
@@ -382,11 +370,7 @@ class DelegationInterruptHandler:
         raw_payload: dict,
     ) -> dict:
         child_run_ids = raw_payload.get("child_run_ids")
-        if (
-            not isinstance(child_run_ids, list)
-            or not child_run_ids
-            or any(not isinstance(item, str) or not item for item in child_run_ids)
-        ):
+        if not isinstance(child_run_ids, list) or not child_run_ids or any(not isinstance(item, str) or not item for item in child_run_ids):
             raise ValueError("无效的委派中断载荷")
         wait_mode = raw_payload.get("wait_mode", "all")
         if wait_mode not in {"all", "any"}:
@@ -705,8 +689,10 @@ class StagnationAlertInterruptHandler:
         raw_summary = raw_payload.get("summary")
         if isinstance(raw_code, str) and raw_code.strip():
             code = raw_code.strip()[:64]
-        elif isinstance(raw_reason, str) and raw_reason.strip() and (
-            (isinstance(raw_summary, str) and raw_summary.strip()) or raw_reason.strip() in _STAGNATION_MACHINE_CODES
+        elif (
+            isinstance(raw_reason, str)
+            and raw_reason.strip()
+            and ((isinstance(raw_summary, str) and raw_summary.strip()) or raw_reason.strip() in _STAGNATION_MACHINE_CODES)
         ):
             code = raw_reason.strip()[:64]
         else:
@@ -724,13 +710,7 @@ class StagnationAlertInterruptHandler:
         if not isinstance(raw_prompts, list):
             raw_prompts = raw_payload.get("suggested_actions")
         cleaned_prompts = (
-            [
-                str(item).strip()
-                for item in raw_prompts
-                if isinstance(item, str)
-                and item.strip()
-                and item.strip().lower() not in _STAGNATION_ACTION_ENUMS
-            ][:6]
+            [str(item).strip() for item in raw_prompts if isinstance(item, str) and item.strip() and item.strip().lower() not in _STAGNATION_ACTION_ENUMS][:6]
             if isinstance(raw_prompts, list)
             else []
         )
@@ -740,11 +720,9 @@ class StagnationAlertInterruptHandler:
         payload: dict[str, Any] = {
             "code": code,
             "reason": reason,
-            "diagnostics": dict(diagnostics) if isinstance(diagnostics, Mapping) else {
-                k: v
-                for k, v in raw_payload.items()
-                if k not in {"code", "reason", "summary", "suggested_prompts", "suggested_actions"}
-            },
+            "diagnostics": dict(diagnostics)
+            if isinstance(diagnostics, Mapping)
+            else {k: v for k, v in raw_payload.items() if k not in {"code", "reason", "summary", "suggested_prompts", "suggested_actions"}},
             "suggested_prompts": cleaned_prompts,
         }
         return payload
@@ -919,7 +897,7 @@ register_interrupt_handler(StagnationAlertInterruptHandler())
 async def persist_interrupt(
     db: AsyncSession,
     run_id: str,
-    lease_token: str,
+    lease_token: AttemptRef | str,
     checkpoint_id: str,
     kind: InterruptKind,
     raw_payload: dict,
@@ -969,12 +947,7 @@ async def persist_interrupt(
 
 def _is_hidden_space_pending_interrupt(run: AgentRun, decision: RunAccessDecision, interrupt: RunInterrupt) -> bool:
     """协作空间内非审批人不可拉取待决人工中断（工具审批/提问）详情。"""
-    return (
-        run.space_id is not None
-        and not decision.can_approve
-        and interrupt.state == InterruptState.PENDING
-        and interrupt.kind != InterruptKind.DELEGATION
-    )
+    return run.space_id is not None and not decision.can_approve and interrupt.state == InterruptState.PENDING and interrupt.kind != InterruptKind.DELEGATION
 
 
 async def interrupt_output(
@@ -1076,10 +1049,7 @@ async def resolve_interrupt(
     if not access.can_approve:
         raise PermissionError(access.denial_reason or "当前用户无权审批该运行中断")
     interrupt = await db.scalar(
-        select(RunInterrupt)
-        .where(RunInterrupt.run_id == run_id)
-        .order_by(RunInterrupt.create_time.desc(), RunInterrupt.id.desc())
-        .limit(1)
+        select(RunInterrupt).where(RunInterrupt.run_id == run_id).order_by(RunInterrupt.create_time.desc(), RunInterrupt.id.desc()).limit(1)
     )
     if interrupt is None:
         raise RunNotFoundError("中断请求不存在")

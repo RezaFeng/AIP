@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.run import RunEventType, RunState
 from app.models.run import AgentRun, AgentRunEvent
-from app.services.runs.lifecycle import RunConflictError, allocate_event_sequences
+from app.services.runs.lifecycle import AttemptRef, RunConflictError, attempt_where_clauses, allocate_event_sequences
 
 STANDARD_AG_UI_EVENT_TYPES: frozenset[str] = frozenset(item.value for item in EventType)
 
@@ -418,7 +418,7 @@ async def replay_published_artifact_events(
 async def append_running_events(
     db: AsyncSession,
     run_id: str,
-    lease_token: str,
+    lease_token: AttemptRef | str,
     items: Sequence[RunningEventDraft],
     *,
     allow_cancel_requested: bool = False,
@@ -426,19 +426,19 @@ async def append_running_events(
     if not items:
         return []
     states = (RunState.RUNNING, RunState.CANCEL_REQUESTED) if allow_cancel_requested else (RunState.RUNNING,)
+    target_run_id = lease_token.run_id if isinstance(lease_token, AttemptRef) else run_id
     active_run_id = await db.scalar(
         select(AgentRun.id).where(
-            AgentRun.id == run_id,
+            *attempt_where_clauses(target_run_id, lease_token),
             AgentRun.state.in_(states),
-            AgentRun.lease_token == lease_token,
         ),
     )
     if active_run_id is None:
         raise RunConflictError("执行器租约已失效")
-    start_seq = await allocate_event_sequences(db, run_id, len(items))
+    start_seq = await allocate_event_sequences(db, target_run_id, len(items))
     events = [
         AgentRunEvent(
-            run_id=run_id,
+            run_id=target_run_id,
             sequence=start_seq + offset,
             protocol_version=1,
             event_type=item.event_type,
@@ -461,7 +461,7 @@ async def append_running_events(
 async def append_running_event(
     db: AsyncSession,
     run_id: str,
-    lease_token: str,
+    lease_token: AttemptRef | str,
     event_type: str,
     *,
     content: str | None = None,
@@ -575,17 +575,17 @@ async def append_system_ag_ui_events(
 async def persist_run_task_list(
     db: AsyncSession,
     run_id: str,
-    lease_token: str,
+    lease_token: AttemptRef | str,
     snapshot: dict,
     *,
     tool_call_id: str | None = None,
 ) -> AgentRunEvent:
+    target_run_id = lease_token.run_id if isinstance(lease_token, AttemptRef) else run_id
     result = await db.execute(
         update(AgentRun)
         .where(
-            AgentRun.id == run_id,
+            *attempt_where_clauses(target_run_id, lease_token),
             AgentRun.state == RunState.RUNNING,
-            AgentRun.lease_token == lease_token,
         )
         .values(task_list=snapshot)
         .execution_options(synchronize_session=False)
@@ -594,7 +594,7 @@ async def persist_run_task_list(
         raise RunConflictError("执行器租约已失效")
     return await append_running_event(
         db,
-        run_id,
+        target_run_id,
         lease_token,
         RunEventType.TASK_LIST_UPDATED,
         tool_call_id=tool_call_id,

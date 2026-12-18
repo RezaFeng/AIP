@@ -26,6 +26,7 @@ from app.models.run import AgentRun
 from app.services.harness.context import HarnessState, RuntimeRunConfig
 from app.services.harness.engine import execute_text_run
 from app.services.harness.loop import ContextAndSteeringCapability, HarnessDeps, ToolGovernanceCapability
+from app.services.runs.lifecycle import AttemptRef
 from app.services.harness.prompts import (
     MAX_DEFERRED_TOOL_CATALOG_NAMES,
     UntrustedDocument,
@@ -278,7 +279,7 @@ async def test_prepare_tools_keeps_tier0_tool_defs_stable_and_denies_unavailable
         deps = HarnessDeps(
             run_config=cfg,
             sessions=sessions,
-            lease_token="lease-1",
+            attempt=AttemptRef(tenant_id=int(run.tenant_id), run_id=run.id, worker_id=None, epoch=1, token="lease-1"),
             resolved_toolset=finalized,
             session_allowed_names=frozenset({"alpha_tool", "zeta_tool"}),
             state=state,
@@ -290,9 +291,7 @@ async def test_prepare_tools_keeps_tier0_tool_defs_stable_and_denies_unavailable
         async def _always_unavailable(_db: Any, _run: Any) -> bool:
             return False
 
-        deps.resolved_toolset.tool_specs["zeta_tool"] = type(spec_z)(
-            **{**spec_z.__dict__, "is_available": _always_unavailable}
-        )
+        deps.resolved_toolset.tool_specs["zeta_tool"] = type(spec_z)(**{**spec_z.__dict__, "is_available": _always_unavailable})
 
         ctx = RunContext(deps=deps, model=ScriptedChatModel(responses=[ai_text("ok")]), usage=RunUsage(), messages=[])
         cap = ContextAndSteeringCapability()

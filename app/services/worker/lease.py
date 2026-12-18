@@ -123,17 +123,13 @@ class BatchLeaseManager:
             with system_cross_tenant_scope("worker_batch_lease"):
                 async with self._sessions() as db:
                     rows = (
-                        await db.execute(
-                            select(AgentRun.id, AgentRun.state, AgentRun.lease_token).where(
-                                AgentRun.id.in_(tracked_ids)
-                            )
-                        )
+                        await db.execute(select(AgentRun.id, AgentRun.state, AgentRun.lease_token, AgentRun.lease_epoch).where(AgentRun.id.in_(tracked_ids)))
                     ).all()
         except Exception as exc:
             logger.error("只读取消状态轮询失败 error_type={} active_runs={}", type(exc).__name__, len(snapshot))
             return {entry.run_id for entry in snapshot}, set()
 
-        by_id = {str(rid): (str(state), tok) for rid, state, tok in rows}
+        by_id = {str(rid): (str(state), tok, int(epoch or 0)) for rid, state, tok, epoch in rows}
         alive: set[str] = set()
         cancelled: set[str] = set()
         for entry in snapshot:
@@ -143,6 +139,7 @@ class BatchLeaseManager:
                 or row[0] in TERMINAL_STATES
                 or row[0] == RunState.CANCEL_REQUESTED
                 or row[1] != entry.lease_token
+                or (entry.lease_epoch > 0 and row[2] != entry.lease_epoch)
             )
             if should_cancel:
                 if not entry.cancel_signaled and not entry.task.done():

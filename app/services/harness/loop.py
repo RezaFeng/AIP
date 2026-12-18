@@ -63,12 +63,11 @@ from pydantic_ai_harness.compaction import (
 )
 from pydantic_ai_harness.detect_loops import DetectedLoop, LoopDetectedError
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
-from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.automation import AutomationApprovalPolicy
 from app.core.enums.model import ModelOutputLimitReason
-from app.core.enums.run import InterruptKind, RunExecutionPhase, RunState
+from app.core.enums.run import InterruptKind, RunExecutionPhase
 from app.core.enums.tool import ToolApprovalMode, ToolKind
 from app.core.settings import AppSettings
 from app.core.telemetry import run_trace_context
@@ -98,8 +97,8 @@ from app.services.runs.hooks import (
 )
 from app.services.runs.interrupts import build_native_ask_user_result
 from app.services.runs.lifecycle import (
-    RunConflictError,
-    ack_run_steering,
+    AttemptRef,
+    commit_run_step,
     flush_post_commit_signals,
     peek_run_steering,
     pop_post_commit_signals,
@@ -114,12 +113,9 @@ from app.services.tools.registry import ControlStateContext, ResolvedToolset, fo
 
 _REJECTED_TOOL_MESSAGE = "用户已拒绝该操作；该工具未执行，请根据已完成的结果继续或向用户说明。"
 _DENY_UNAPPROVED_MESSAGE = (
-    "当前自动化配置为严格无人工审批模式（deny_unapproved），未预先授予常驻放行权限的写操作已自动拦截；"
-    "请勿重试该写操作，直接基于已有只读信息汇总结果。"
+    "当前自动化配置为严格无人工审批模式（deny_unapproved），未预先授予常驻放行权限的写操作已自动拦截；请勿重试该写操作，直接基于已有只读信息汇总结果。"
 )
-_IN_RESPONSE_LOOP_PATTERNS = frozenset(
-    {"repeated_thinking", "repeated_stream_text", "repeated_tool_args", "repeated_parallel_call"}
-)
+_IN_RESPONSE_LOOP_PATTERNS = frozenset({"repeated_thinking", "repeated_stream_text", "repeated_tool_args", "repeated_parallel_call"})
 _CLAMP_MAX_PART_TOKENS = 50_000
 
 
@@ -134,11 +130,11 @@ _MAX_RECENT_TOOLS = 12
 async def _sync_execution_phase(deps: "HarnessDeps", phase: RunExecutionPhase) -> None:
     """持有有效租约时轻量同步运行细粒度执行阶段，重复阶段短路且异常不阻断主循环。"""
     normalized = phase.value
-    if not deps.lease_token or deps.current_execution_phase == normalized:
+    if not deps.attempt.token or deps.current_execution_phase == normalized:
         return
     with suppress(Exception):
         async with deps.sessions.begin() as db:
-            updated = await set_run_execution_phase(db, deps.run_config.run_id, deps.lease_token, phase)
+            updated = await set_run_execution_phase(db, deps.attempt.run_id, deps.attempt, phase)
             signals = pop_post_commit_signals(db)
         if updated:
             deps.current_execution_phase = normalized
@@ -301,11 +297,7 @@ class _AdaptiveTieredCompaction(TieredCompaction[Any]):
         return base_target
 
     async def compact_history(self, ctx: AgentRunContext[Any], request: CompactionRequest) -> CompactionResult | None:
-        if (
-            request.reason == "threshold"
-            and self._last_noop_message_count is not None
-            and len(request.messages) <= self._last_noop_message_count + 1
-        ):
+        if request.reason == "threshold" and self._last_noop_message_count is not None and len(request.messages) <= self._last_noop_message_count + 1:
             return None
         if isinstance(ctx.deps, HarnessDeps):
             await _sync_execution_phase(ctx.deps, RunExecutionPhase.COMPACTING)
@@ -484,19 +476,11 @@ class SemanticLivenessCapability(AbstractCapability["HarnessDeps"]):
         live = _ensure_liveness_state(deps.state)
         prev_resp = messages[last_resp_idx]
         assert isinstance(prev_resp, ModelResponse)
-        calls_by_id: dict[str, ToolCallPart] = {
-            tc.tool_call_id: tc
-            for tc in prev_resp.tool_calls
-            if tc.tool_call_id
-        }
+        calls_by_id: dict[str, ToolCallPart] = {tc.tool_call_id: tc for tc in prev_resp.tool_calls if tc.tool_call_id}
 
         seen_hashes: list[str] = list(live.get("seen_result_hashes") or ())
         seen_set = set(seen_hashes)
-        recent_edits: dict[str, list[str]] = {
-            str(k): list(v)
-            for k, v in (live.get("recent_edits") or {}).items()
-            if isinstance(v, list)
-        }
+        recent_edits: dict[str, list[str]] = {str(k): list(v) for k, v in (live.get("recent_edits") or {}).items() if isinstance(v, list)}
         recent_tools: list[str] = list(live.get("recent_tools") or ())
 
         step_progress = False
@@ -734,14 +718,7 @@ def _make_loop_capability() -> DetectLoops[Any]:
             raise LoopDetectedError(loop)
         if loop.pattern in _IN_RESPONSE_LOOP_PATTERNS:
             raise ModelRetry(f"[系统防死循环提醒] {loop.message}")
-        ctx.enqueue(
-            UserPromptPart(
-                content=(
-                    f"[系统防死循环提醒] {loop.message} "
-                    "请立即停止重复相同调用，更换思路、排查路径或直接汇总已确认事实与受阻原因。"
-                )
-            )
-        )
+        ctx.enqueue(UserPromptPart(content=(f"[系统防死循环提醒] {loop.message} 请立即停止重复相同调用，更换思路、排查路径或直接汇总已确认事实与受阻原因。")))
 
     return DetectLoops(
         window=10,
@@ -757,7 +734,7 @@ def _make_loop_capability() -> DetectLoops[Any]:
 class HarnessDeps:
     run_config: RuntimeRunConfig
     sessions: async_sessionmaker[AsyncSession]
-    lease_token: str
+    attempt: AttemptRef
     resolved_toolset: ResolvedToolset
     session_allowed_names: frozenset[str]
     state: HarnessState
@@ -817,6 +794,10 @@ class HarnessDeps:
             tool_specs=dict(tb.tool_specs),
         )
 
+    @property
+    def lease_token(self) -> str:
+        return self.attempt.token
+
     def is_control_tool(self, name: str) -> bool:
         return name in (ToolSearch.function_tool_name, _COMPACT_CONTEXT_TOOL_NAME) or bool(
             (s := self.resolved_toolset.tool_specs.get(name)) is not None and s.control_plane
@@ -850,9 +831,9 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
     async def before_model_request(self, ctx: AgentRunContext[HarnessDeps], request_context: ModelRequestContext) -> ModelRequestContext:
         deps, cfg = ctx.deps, ctx.deps.run_config
         pending_steers: list[dict[str, Any]] = []
-        if cfg.lease_token:
+        if deps.attempt.token:
             async with deps.sessions() as db:
-                pending_steers = await peek_run_steering(db, cfg.run_id, cfg.lease_token)
+                pending_steers = await peek_run_steering(db, deps.attempt.run_id, deps.attempt)
         existing_ids = {
             str(m.metadata["msg_id"])
             for m in (*deps.state.messages, *request_context.messages)
@@ -940,9 +921,7 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
             raise ModelRetryWindowExpired("模型重试窗口已过期")
         return request_context
 
-    async def on_model_request_error(
-        self, ctx: AgentRunContext[HarnessDeps], *, request_context: ModelRequestContext, error: Exception
-    ) -> ModelResponse:
+    async def on_model_request_error(self, ctx: AgentRunContext[HarnessDeps], *, request_context: ModelRequestContext, error: Exception) -> ModelResponse:
         deps = ctx.deps
         if (fault := model_retry_hint(error)) is None:
             raise error
@@ -968,9 +947,7 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
             raise error
         raise RetryModelRequest()
 
-    async def after_model_request(
-        self, ctx: AgentRunContext[HarnessDeps], *, request_context: ModelRequestContext, response: ModelResponse
-    ) -> ModelResponse:
+    async def after_model_request(self, ctx: AgentRunContext[HarnessDeps], *, request_context: ModelRequestContext, response: ModelResponse) -> ModelResponse:
         deps = ctx.deps
         aliases = {k: v for k, v in deps.resolved_toolset.aliases.items() if v in deps.allowed_names and k not in deps.allowed_names}
         if response.tool_calls and aliases:
@@ -994,11 +971,7 @@ async def _evaluate_action_batch_approval(
             deps.session_allowed_names = frozenset(
                 await allowed_session_tools(db, current_run, run_settings=deps.settings.run) if current_run is not None else {}
             )
-            live_space_tier = (
-                await resolve_run_access_tier(db, current_run)
-                if (current_run is not None and current_run.space_id is not None)
-                else None
-            )
+            live_space_tier = await resolve_run_access_tier(db, current_run) if (current_run is not None and current_run.space_id is not None) else None
         auto_approve = is_automation_auto_approved(current_run, run_settings=deps.settings.run)
         if auto_approve and current_run is not None and current_run.space_id is not None:
             auto_approve = live_space_tier == ToolApprovalMode.AUTO_APPROVE.value
@@ -1011,11 +984,7 @@ async def _evaluate_action_batch_approval(
         tool_specs = deps.resolved_toolset.tool_specs
         approval_ids: set[str] = set()
         for tc in action_calls:
-            if (
-                interrupt_on.get(tc.tool_name)
-                and tc.tool_call_id not in deps.approved_call_ids
-                and tc.tool_name not in deps.session_allowed_names
-            ):
+            if interrupt_on.get(tc.tool_name) and tc.tool_call_id not in deps.approved_call_ids and tc.tool_name not in deps.session_allowed_names:
                 spec = tool_specs.get(tc.tool_name)
                 # MCP 工具已在 allowed_session_tools() 中过滤掉含 UNTRUSTED_TOOL/CALLER/DEPLOYMENT 等硬约束项，
                 # 不在 session_allowed_names 中的 MCP 工具绝不允许由 auto_approve 旁路放行。
@@ -1203,9 +1172,7 @@ async def run_harness_loop(
         receipts=True,
     )
     semantic_chain: list[AbstractCapability[Any]] = (
-        [InContextCompaction(), summarizer, sliding_fallback]
-        if deps.summary_model is None
-        else [summarizer, sliding_fallback]
+        [InContextCompaction(), summarizer, sliding_fallback] if deps.summary_model is None else [summarizer, sliding_fallback]
     )
     semantic_compactor = FallbackCompaction(fallback_chain=semantic_chain)
     compaction_tiers: list[AbstractCapability[Any]] = [
@@ -1219,11 +1186,7 @@ async def run_harness_loop(
         if target_tokens is not None
         else _AdaptiveTieredCompaction(tiers=compaction_tiers, target_fraction=0.55)
     )
-    threshold_cap = (
-        CompactionThreshold(tokens=trigger_tokens)
-        if trigger_tokens is not None
-        else CompactionThreshold(fraction=0.80)
-    )
+    threshold_cap = CompactionThreshold(tokens=trigger_tokens) if trigger_tokens is not None else CompactionThreshold(fraction=0.80)
     capabilities: list[AbstractCapability[Any]] = [
         *extra_caps,
         ClampOversizedMessages(max_part_tokens=_CLAMP_MAX_PART_TOKENS),
@@ -1316,8 +1279,8 @@ async def run_harness_loop(
         if d_req or d_tool or d_tok or d_in or d_cached or d_out or d_reason:
             await record_run_usage(
                 db,
-                cfg.run_id,
-                deps.lease_token,
+                deps.attempt.run_id,
+                deps.attempt,
                 model_calls_delta=d_req,
                 tool_calls_delta=d_tool,
                 total_tokens_delta=d_tok,
@@ -1346,7 +1309,6 @@ async def run_harness_loop(
         # 1. 事务外通过工作线程完成未缓存消息序列化与 SHA-256 哈希，不阻塞主事件循环与数据库行锁
         pre_items = await prepare_serialized_messages(state)
         d_req, d_tool, d_tok, d_in, d_cached, d_out, d_reason = _compute_usage_deltas(usage)
-        effective_token = deps.lease_token or cfg.lease_token
 
         async with deps.sessions.begin() as db:
             # 2. 事务前半段先落盘分块与步骤快照（不触碰 yp_agent_run 行锁）
@@ -1362,11 +1324,26 @@ async def run_harness_loop(
                 pre_serialized_items=pre_items,
                 parent_checkpoint_id=last_cp_id,
                 metadata=snapshot_meta,
+                tenant_id=deps.attempt.tenant_id,
             )
-            # 3. 事务最末尾紧贴 COMMIT 统一获取 yp_agent_run 行锁：确认引导 + 累加用量 + 更新 checkpoint_id/heartbeat_at + 单调世代围栏 CAS
-            if ack_steer_ids and effective_token:
-                await ack_run_steering(db, cfg.run_id, effective_token, ack_steer_ids)
-                if acked_steer_items and (source_listeners := iter_run_source_extraction_listeners()):
+            # 3. 事务最末尾紧贴 COMMIT 通过运行领域 commit_run_step 原子推进检查点/用量/引导确认与 AttemptRef 围栏
+            if deps.attempt.token:
+                acked_count = await commit_run_step(
+                    db,
+                    deps.attempt,
+                    snapshot_id=snap.id,
+                    expected_prev_checkpoint_id=run_checkpoint_id,
+                    now=shanghai_now(naive=True),
+                    ack_steer_ids=ack_steer_ids,
+                    model_calls_delta=d_req,
+                    tool_calls_delta=d_tool,
+                    total_tokens_delta=d_tok,
+                    input_tokens_delta=d_in,
+                    cached_input_tokens_delta=d_cached,
+                    output_tokens_delta=d_out,
+                    reasoning_tokens_delta=d_reason,
+                )
+                if acked_count > 0 and acked_steer_items and (source_listeners := iter_run_source_extraction_listeners()):
                     current_run = await db.get(AgentRun, cfg.run_id)
                     sources = [
                         RunSourceRecord(
@@ -1390,37 +1367,6 @@ async def run_harness_loop(
                                 await listener(db, current_run, sources)
                             except Exception as exc:
                                 logger.warning("引导来源提炼监听回调失败 run_id={} error_type={}", cfg.run_id, type(exc).__name__)
-            if effective_token:
-                run_values: dict[str, Any] = {
-                    "checkpoint_id": snap.id,
-                    "heartbeat_at": shanghai_now(naive=True),
-                }
-                if d_req > 0:
-                    run_values["model_call_count"] = AgentRun.model_call_count + d_req
-                if d_tool > 0:
-                    run_values["tool_call_count"] = AgentRun.tool_call_count + d_tool
-                if d_tok > 0:
-                    run_values["reported_total_tokens"] = AgentRun.reported_total_tokens + d_tok
-                if d_in > 0:
-                    run_values["reported_input_tokens"] = AgentRun.reported_input_tokens + d_in
-                if d_cached > 0:
-                    run_values["reported_cached_input_tokens"] = AgentRun.reported_cached_input_tokens + d_cached
-                if d_out > 0:
-                    run_values["reported_output_tokens"] = AgentRun.reported_output_tokens + d_out
-                if d_reason > 0:
-                    run_values["reported_reasoning_tokens"] = AgentRun.reported_reasoning_tokens + d_reason
-                fenced_update = await db.execute(
-                    update(AgentRun)
-                    .where(
-                        AgentRun.id == cfg.run_id,
-                        AgentRun.lease_token == effective_token,
-                        AgentRun.state.in_((RunState.RUNNING, RunState.CANCEL_REQUESTED)),
-                    )
-                    .values(**run_values)
-                    .execution_options(synchronize_session=False)
-                )
-                if fenced_update.rowcount != 1:
-                    raise RunConflictError("运行执行世代围栏已失效，拒绝提交过期快照")
         step_index = next_step
         recorded_usage[0] += d_req
         recorded_usage[1] += d_tool
@@ -1436,12 +1382,7 @@ async def run_harness_loop(
         return last_cp_id
 
     deferred_results = await _build_deferred_tool_results(*resume_interrupt, deps=deps) if resume_interrupt is not None else None
-    if (
-        drain_event is not None
-        and drain_event.is_set()
-        and deferred_results is None
-        and (can_yield_for_drain is None or can_yield_for_drain())
-    ):
+    if drain_event is not None and drain_event.is_set() and deferred_results is None and (can_yield_for_drain is None or can_yield_for_drain()):
         return LoopOutcome(
             checkpoint_id=run_checkpoint_id,
             messages=list(state.messages),

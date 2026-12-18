@@ -29,7 +29,6 @@ from app.services.runs.lifecycle import (
     expire_queued_runs,
     get_event_seq,
     get_owned_run,
-    heartbeat_run,
     record_run_usage,
     recover_expired_runs,
     request_cancel,
@@ -84,9 +83,6 @@ async def test_run_lifecycle_and_replay(tmp_path: Path) -> None:
                     "wrong-token",
                     [{"type": EventType.TEXT_MESSAGE_CONTENT.value, "messageId": "m-1", "delta": "private"}],
                 )
-            heartbeat = await heartbeat_run(db, run_id, token)
-            assert heartbeat.version == claimed.version
-            assert heartbeat.heartbeat_at is not None
             await persist_interrupt(
                 db,
                 run_id,
@@ -113,10 +109,7 @@ async def test_run_lifecycle_and_replay(tmp_path: Path) -> None:
             assert [ev.state for ev in state_evs] == ["queued", "running", "interrupted", "running", "completed"]
             frames = await load_ag_ui_frames(db, run_id)
             validated = validate_frames(frames)
-            assert any(
-                ev["type"] == "RUN_FINISHED" and ev.get("outcome", {}).get("type") == "interrupt"
-                for ev in validated
-            )
+            assert any(ev["type"] == "RUN_FINISHED" and ev.get("outcome", {}).get("type") == "interrupt" for ev in validated)
             assert validated[-1]["type"] == "RUN_FINISHED"
             assert validated[-1]["outcome"] == {"type": "success"}
             last_seq = frames[-1]["sequence"]
@@ -127,38 +120,6 @@ async def test_run_lifecycle_and_replay(tmp_path: Path) -> None:
             assert next_run.active_thread_id == first.thread_id
             with pytest.raises(RunConflictError):
                 await create_run(db, 2, thread_id=first.thread_id)
-    finally:
-        await engine.dispose()
-
-
-@pytest.mark.slow
-@pytest.mark.anyio
-async def test_heartbeat_survives_concurrent_ag_ui_event(tmp_path: Path) -> None:
-    """AG-UI 流式事件推进序号后，有效租约仍应能够无冲突续期且不递增 AgentRun.version。"""
-    engine = create_test_sqlite_engine(tmp_path / "heartbeat-race.db")
-    sessions = async_sessionmaker(engine, expire_on_commit=False)
-    try:
-        async with sessions.begin() as db:
-            run = await create_run(db, 1, input_text="race")
-        async with sessions.begin() as db:
-            claimed = await claim_run(db, run.id)
-            token = claimed.lease_token
-        async with sessions() as watcher_db:
-            stale = await watcher_db.get(AgentRun, run.id)
-            assert stale is not None and stale.version == 1
-            async with sessions.begin() as stream_db:
-                await append_ag_ui_events(
-                    stream_db,
-                    run.id,
-                    token,
-                    [{"type": EventType.TEXT_MESSAGE_CONTENT.value, "messageId": "m-1", "delta": "hello"}],
-                )
-            renewed = await heartbeat_run(watcher_db, run.id, token)
-            assert renewed.version == stale.version
-            assert renewed.lease_token == token
-            assert renewed.heartbeat_at is not None
-            assert await get_event_seq(watcher_db, run.id) == 3
-            await watcher_db.commit()
     finally:
         await engine.dispose()
 
@@ -361,10 +322,6 @@ async def test_streaming_events_and_record_run_usage_do_not_conflict(tmp_path: P
                     ],
                 )
 
-        async def bump_heartbeat() -> None:
-            async with sessions.begin() as db:
-                await heartbeat_run(db, run.id, token)
-
         async def accumulate_usage() -> None:
             async with sessions.begin() as db:
                 await record_run_usage(
@@ -378,7 +335,6 @@ async def test_streaming_events_and_record_run_usage_do_not_conflict(tmp_path: P
 
         await asyncio.gather(
             *(emit_batch(i) for i in range(4)),
-            *(bump_heartbeat() for _ in range(2)),
             *(accumulate_usage() for _ in range(3)),
         )
         async with sessions() as db:
