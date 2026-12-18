@@ -38,7 +38,8 @@ class _ScaleArgs(BaseModel):
 async def _measure_steps(tmp_path: Path, step_count: int) -> dict[str, float | int]:
     engine = create_test_sqlite_engine(tmp_path / f"snapshot-scale-{step_count}.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    sql_counts = {"total": 0, "snapshot_writes": 0, "chunk_writes": 0}
+    sql_counts = {"total": 0, "snapshot_writes": 0, "chunk_writes": 0, "commits": 0}
+    commit_timing = {"total_s": 0.0, "tx_start": 0.0}
 
     def _on_sql(_conn, _cursor, statement, _params, _context, _executemany):
         sql_counts["total"] += 1
@@ -49,7 +50,18 @@ async def _measure_steps(tmp_path: Path, step_count: int) -> dict[str, float | i
             if "yp_thread_message_chunk" in low:
                 sql_counts["chunk_writes"] += 1
 
+    def _on_begin(_conn):
+        commit_timing["tx_start"] = time.perf_counter()
+
+    def _on_commit(_conn):
+        sql_counts["commits"] += 1
+        if commit_timing["tx_start"] > 0:
+            commit_timing["total_s"] += time.perf_counter() - commit_timing["tx_start"]
+            commit_timing["tx_start"] = 0.0
+
     event.listen(engine.sync_engine, "before_cursor_execute", _on_sql)
+    event.listen(engine.sync_engine, "begin", _on_begin)
+    event.listen(engine.sync_engine, "commit", _on_commit)
     try:
         async with sessions.begin() as db:
             db.add(Admin(id=1, username=f"scale-{step_count}", password="unused", role=UserRole.ADMIN))
@@ -69,6 +81,9 @@ async def _measure_steps(tmp_path: Path, step_count: int) -> dict[str, float | i
         sql_counts["total"] = 0
         sql_counts["snapshot_writes"] = 0
         sql_counts["chunk_writes"] = 0
+        sql_counts["commits"] = 0
+        commit_timing["total_s"] = 0.0
+        commit_timing["tx_start"] = 0.0
         tracemalloc.start()
         t0 = time.perf_counter()
         try:
@@ -93,6 +108,8 @@ async def _measure_steps(tmp_path: Path, step_count: int) -> dict[str, float | i
             "sql_total": sql_counts["total"],
             "snapshot_writes": sql_counts["snapshot_writes"],
             "chunk_writes": sql_counts["chunk_writes"],
+            "commits": sql_counts["commits"],
+            "commit_ms": round(commit_timing["total_s"] * 1000.0, 1),
             "ref_bytes": ref_bytes,
             "chunk_bytes": chunk_bytes,
             "elapsed_ms": round(elapsed_ms, 1),
@@ -100,6 +117,8 @@ async def _measure_steps(tmp_path: Path, step_count: int) -> dict[str, float | i
         }
     finally:
         event.remove(engine.sync_engine, "before_cursor_execute", _on_sql)
+        event.remove(engine.sync_engine, "begin", _on_begin)
+        event.remove(engine.sync_engine, "commit", _on_commit)
         await engine.dispose()
 
 
@@ -109,8 +128,10 @@ async def test_snapshot_scale_baseline_10_100_500_steps(tmp_path: Path) -> None:
     results = [await _measure_steps(tmp_path, n) for n in (10, 100, 500)]
     for item in results:
         print(
-            f"[0B-SNAPSHOT-BASELINE] steps={item['steps']} snaps={item['snapshots']} chunks={item['chunks']} "
-            f"sql_total={item['sql_total']} snap_sql={item['snapshot_writes']} chunk_sql={item['chunk_writes']} "
+            f"[0B-SNAPSHOT-BASELINE] cond=sqlite_sync_off,tool_ret_bytes=132 steps={item['steps']} "
+            f"snaps={item['snapshots']} chunks={item['chunks']} sql_total={item['sql_total']} "
+            f"snap_sql={item['snapshot_writes']} chunk_sql={item['chunk_writes']} "
+            f"commits={item['commits']} commit_ms={item['commit_ms']} "
             f"ref_bytes={item['ref_bytes']} chunk_bytes={item['chunk_bytes']} "
             f"elapsed_ms={item['elapsed_ms']} peak_mem_kib={item['peak_mem_kib']}"
         )

@@ -36,10 +36,10 @@
 
 **边界**　只改测试调用方与必要的测试替身。`d34fa03` 改为取消监督，`67fb1f1` 将波次校验前移到动态 Schema。先用现有测试重现以下契约错位。
 
-- [ ] 对照 `app/services/worker/lease.py`、`app/services/harness/engine.py`，更新 `tests/tools/test_execution_and_recovery.py` 中旧 watcher 导入及旧参数。保留取消、超时、授权撤销和结果未知的原始断言。
-- [ ] 更新 `tests/spaces/test_spaces_core_and_governance.py` 对 BatchLeaseManager 的构造。验证不仅构造成功，还能在空间授权撤销后触发对应运行的取消。
-- [ ] 更新 `tests/sessions/test_reactive_inbox_and_dag.py` 的超限断言。校验结构化错误类型、`/tasks`、`too_long`、合法边界可执行，超限无子 Run。避免固定匹配翻译文本。
-- [ ] 清除这三处已失效的接口引用。不得补回旧生产接口、跳过测试或放宽断言。其他历史类型诊断记录基线，单独处理。
+- [x] 对照 `app/services/worker/lease.py`、`app/services/harness/engine.py`，更新 `tests/tools/test_execution_and_recovery.py` 中旧 watcher 导入及旧参数。保留取消、超时、授权撤销和结果未知的原始断言。
+- [x] 更新 `tests/spaces/test_spaces_core_and_governance.py` 对 BatchLeaseManager 的构造。验证不仅构造成功，还能在空间授权撤销后触发对应运行的取消。
+- [x] 更新 `tests/sessions/test_reactive_inbox_and_dag.py` 的超限断言。校验结构化错误类型、`/tasks`、`too_long`、合法边界可执行，超限无子 Run。避免固定匹配翻译文本。
+- [x] 清除这三处已失效的接口引用。不得补回旧生产接口、跳过测试或放宽断言。其他历史类型诊断记录基线，单独处理。
 
 **验收**　运行 `uv run pytest --collect-only -q` 和 `uv run pytest -q -m "not e2e and not slow"`，报告通过、失败、跳过和收集数。收集必须完整。若调整 CI，单独列出成本、环境及是否需要调整开发规范。回滚只涉及测试及经批准的门禁。
 
@@ -64,9 +64,9 @@
 
 **依赖 0A**。检查 `migrations/env.py`、迁移 005、006、008、009、011、012、`app/db/session.py`、`app/core/config.py` 和 `docker/docker-compose.yml`。用隔离数据库分别演练空库、007、008、010、012 到当前 head，覆盖两个租户的历史数据。为后续 PR 提供可复用升级夹具。
 
-- [ ] 在 PostgreSQL 上核对目标运行角色的超级用户、BYPASSRLS、对象所有者及策略实际效果。区分初始化、迁移和 API / Worker 角色。验证 ORM、批量写、事务切换及明确授权的跨租户维护。缺少 PG 环境时标为未验证。
-- [ ] 分开执行升级事务，检查 008 的空间继承值、009 的历史向量、011 的技能绑定、012 的租约与取消字段。逐租户断言回填内容和数量。不要只比表结构。
-- [ ] 若确认历史回填遗漏，单独提出可重复的前向修复迁移。仅处理可证明的历史默认值，保护用户显式配置。角色切换随 5F 部署，先验证本阶段的最小权限矩阵。
+- [x] 在 PostgreSQL 上核对目标运行角色的超级用户、BYPASSRLS、对象所有者及策略实际效果。区分初始化、迁移和 API / Worker 角色。验证 ORM、批量写、事务切换及明确授权的跨租户维护。缺少 PG 环境时标为未验证。
+- [x] 分开执行升级事务，检查 008 的空间继承值、009 的历史向量、011 的技能绑定、012 的租约与取消字段。逐租户断言回填内容和数量。不要只比表结构。
+- [x] 若确认历史回填遗漏，单独提出可重复的前向修复迁移。仅处理可证明的历史默认值，保护用户显式配置。角色切换随 5F 部署，先验证本阶段的最小权限矩阵。
 
 **验收与回退**　在一次性数据库上执行 `uv run alembic upgrade head`、`uv run alembic check` 及经验证无损的降级往返。报告起始版本、角色、样本计数与实际结果。不对业务库执行这些实验。测试变更可独立回退，数据修复需给出备份恢复演练。
 

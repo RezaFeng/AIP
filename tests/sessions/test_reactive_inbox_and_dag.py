@@ -38,6 +38,7 @@ from app.services.runs.interrupts import (
     resolve_due_timer_interrupts,
 )
 from app.services.runs.lifecycle import claim_run, complete_run, create_run
+from app.services.tools.execution import ToolArgumentsError
 from app.services.sessions.delegation import (
     DELEGATE_TO_AGENT_TOOL,
     MAP_SUBAGENTS_TOOL,
@@ -498,7 +499,7 @@ async def test_delegation_no_hard_cap_artifact_passthrough_model_tier_and_escala
             }
             for i in range(10)
         ]
-        with pytest.raises(ModelRetry) as over_exc:
+        with pytest.raises(ToolArgumentsError) as over_exc:
             await invoke_tool(del_tool, ctx, {"tasks": ten_tasks, "wait": "any"})
         over_payload = json.loads(str(over_exc.value))
         assert over_payload["error"] == "invalid_tool_arguments"

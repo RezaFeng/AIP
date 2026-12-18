@@ -12,6 +12,7 @@ from pydantic import BaseModel
 import pytest
 from sqlalchemy import select
 
+from app.core.config import get_config
 from app.core.enums.artifact import ArtifactState, ArtifactVisibility
 from app.core.enums.common import UserRole
 from app.core.enums.run import InterruptKind, InterruptState, RunState
@@ -21,6 +22,7 @@ from app.models.run import AgentRun, AgentRunMessage, RunInterrupt
 from app.services.artifacts.store import save_deliverable_text
 from app.services.harness.engine import execute_text_run
 from app.services.worker.lease import make_single_run_cancel_watcher
+from tests.support.ag_ui import VALIDATOR
 from tests.support.models import (
     ScriptedChatModel,
     StepBarrier,
@@ -30,6 +32,7 @@ from tests.support.models import (
     make_test_tool,
     resolved_toolset,
 )
+from tests.support.s3 import InMemoryS3Client
 from tests.support.v2 import TestUserSpec, seed_model, v2_test_env
 
 _CONTRACT_USERS = (TestUserSpec(id=1, username="contract-user", role=UserRole.USER),)
@@ -71,12 +74,22 @@ def _parse_sse_frames(body: str) -> list[tuple[str | None, str, dict]]:
     return frames
 
 
+def _assert_subsequence(event_types: list[str], expected_order: tuple[str, ...]) -> None:
+    cursor = 0
+    for expected in expected_order:
+        try:
+            idx = event_types.index(expected, cursor)
+        except ValueError as exc:
+            raise AssertionError(f"事件顺序不满足 {expected_order!r}，实际序列: {event_types!r}") from exc
+        cursor = idx + 1
+
+
 class _ReportArgs(BaseModel):
     title: str
 
 
 @pytest.mark.anyio
-async def test_v2_submit_approval_deliverable_sse_reconnect_and_db_facts(tmp_path: Path) -> None:
+async def test_v2_submit_approval_deliverable_sse_reconnect_and_db_facts(tmp_path: Path, fake_s3: InMemoryS3Client) -> None:
     """固化会话提交、写工具审批放行、交付物落盘、SSE 断线按游标重连与最终 DB 事实契约。"""
     async with v2_test_env(
         tmp_path,
@@ -173,7 +186,7 @@ async def test_v2_submit_approval_deliverable_sse_reconnect_and_db_facts(tmp_pat
         assert finished.state == RunState.COMPLETED, finished.failure_code
         artifact_id = published_artifact_id["id"]
 
-        # 3) SSE 全量回放与中间游标断线重连：验证 {run_id}:{seq} 游标格式、无重复、无丢帧、终态完整
+        # 3) SSE 全量回放与中间游标断线重连：验证官方 AG-UI 1.0 Schema、事件顺序、{run_id}:{seq} 游标格式与无重无漏
         full_sse = await client.get(f"/api/v2/runs/{run_id}/stream?after=0", headers=headers)
         assert full_sse.status_code == 200
         assert full_sse.headers["content-type"].startswith("text/event-stream")
@@ -185,7 +198,14 @@ async def test_v2_submit_approval_deliverable_sse_reconnect_and_db_facts(tmp_pat
         assert len(seq_frames) >= 2
         frame_seqs = [seq for seq, _, _ in seq_frames]
         assert frame_seqs == sorted(frame_seqs) and len(set(frame_seqs)) == len(frame_seqs)
-        assert any(data.get("type") == "RUN_FINISHED" for _, _, data in seq_frames)
+        for _, _, data in seq_frames:
+            VALIDATOR.validate(data)
+        event_types = [str(data["type"]) for _, _, data in seq_frames]
+        _assert_subsequence(
+            event_types,
+            ("RUN_STARTED", "TOOL_CALL_START", "TOOL_CALL_END", "TOOL_CALL_RESULT", "TEXT_MESSAGE_CONTENT", "RUN_FINISHED"),
+        )
+        assert event_types[-1] == "RUN_FINISHED"
 
         mid_cursor = frame_seqs[len(frame_seqs) // 2]
         resumed_sse = await client.get(f"/api/v2/runs/{run_id}/stream?after={mid_cursor}", headers=headers)
@@ -195,7 +215,7 @@ async def test_v2_submit_approval_deliverable_sse_reconnect_and_db_facts(tmp_pat
         expected_tail_seqs = [seq for seq in frame_seqs if seq > mid_cursor]
         assert resumed_seqs == expected_tail_seqs
 
-        # 4) 交付物下载与最终 DB 事实校验
+        # 4) 交付物下载、离线 S3 字节存储与最终 DB 事实校验
         dl = await client.get(f"/api/v2/artifacts/{artifact_id}/content", headers=headers)
         assert dl.status_code == 200
         assert "阶段0B基线" in dl.text
@@ -208,6 +228,12 @@ async def test_v2_submit_approval_deliverable_sse_reconnect_and_db_facts(tmp_pat
             art_row = await db.get(Artifact, artifact_id)
             assert art_row is not None and art_row.state == ArtifactState.READY
             assert art_row.visibility == ArtifactVisibility.DELIVERABLE.value
+            bucket = get_config().ARTIFACT_S3_BUCKET or "y-point"
+            listed = fake_s3.list_objects_v2(Bucket=bucket).get("Contents", [])
+            matched_keys = [item["Key"] for item in listed if item["Key"].endswith(art_row.storage_key)]
+            assert len(matched_keys) == 1
+            s3_obj = fake_s3.get_object(Bucket=bucket, Key=matched_keys[0])
+            assert "阶段0B基线" in s3_obj["Body"].read().decode("utf-8")
             msgs = list((await db.scalars(select(AgentRunMessage).where(AgentRunMessage.run_id == run_id))).all())
             roles = {m.role for m in msgs}
             assert {"user", "assistant"} <= roles
@@ -285,4 +311,11 @@ async def test_v2_deterministic_mid_step_cancel_via_barrier(tmp_path: Path) -> N
         sse = await client.get(f"/api/v2/runs/{run_id}/stream?after=0", headers=headers)
         assert sse.status_code == 200
         frames = _parse_sse_frames(sse.text)
-        assert any(data.get("type") in ("RUN_ERROR", "RUN_FINISHED") for _, _, data in frames)
+        prefix = f"{run_id}:"
+        cancel_events = [data for fid, _, data in frames if fid is not None and fid.startswith(prefix)]
+        assert cancel_events
+        for data in cancel_events:
+            VALIDATOR.validate(data)
+        cancel_types = [str(data["type"]) for data in cancel_events]
+        _assert_subsequence(cancel_types, ("RUN_STARTED", "TOOL_CALL_START"))
+        assert cancel_types[-1] in ("RUN_ERROR", "RUN_FINISHED")
