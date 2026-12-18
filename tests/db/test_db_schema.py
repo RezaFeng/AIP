@@ -233,10 +233,7 @@ def test_single_initial_migration_roundtrip_and_zero_drift(tmp_path: Path) -> No
 
     _run_alembic(db_path, "downgrade", "base")
     with sqlite3.connect(db_path) as conn:
-        remaining = {
-            row[0]
-            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name != 'alembic_version'")
-        }
+        remaining = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name != 'alembic_version'")}
         assert not remaining, f"downgrade base 后仍有残留业务表: {remaining}"
 
     _run_alembic(db_path, "upgrade", "head")

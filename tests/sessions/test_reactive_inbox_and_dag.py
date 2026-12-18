@@ -145,11 +145,7 @@ async def test_reactive_inbox_coalesce_wakeup_and_running_direct_delivery(tmp_pa
         async with env.sessions() as db:
             ev_rows = list(
                 (
-                    await db.scalars(
-                        select(SessionInboxEvent)
-                        .where(SessionInboxEvent.session_id == session_id)
-                        .order_by(SessionInboxEvent.create_time.asc())
-                    )
+                    await db.scalars(select(SessionInboxEvent).where(SessionInboxEvent.session_id == session_id).order_by(SessionInboxEvent.create_time.asc()))
                 ).all()
             )
             assert len(ev_rows) == 2
@@ -341,9 +337,7 @@ async def test_sleep_execution_timer_external_event_and_stagnation_alert(tmp_pat
             refreshed_ext = await db.get(RunInterrupt, intr_ext.id)
             assert refreshed_ext is not None
             assert refreshed_ext.state == InterruptState.RESOLVED
-            ext_res = json.loads(
-                format_deferred_resume_result(InterruptKind.EXTERNAL_EVENT, refreshed_ext.payload, refreshed_ext.resolution or {})
-            )
+            ext_res = json.loads(format_deferred_resume_result(InterruptKind.EXTERNAL_EVENT, refreshed_ext.payload, refreshed_ext.resolution or {}))
             assert ext_res["event_payload"]["po_no"] == "PO-9981"
 
         # 3) STAGNATION_ALERT 中断展示与人工决议

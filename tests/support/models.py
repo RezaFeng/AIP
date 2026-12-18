@@ -34,8 +34,14 @@ def _resp(parts: list[Any], usage: RequestUsage | None, provider_details: dict[s
 
 
 def ai_text(
-    text: str, *, thinking: str | None = None, thinking_signature: str | None = None, usage: RequestUsage | None = None,
-    provider_details: dict[str, Any] | None = None, finish_reason: FinishReason = "stop", model_name: str = "scripted-model",
+    text: str,
+    *,
+    thinking: str | None = None,
+    thinking_signature: str | None = None,
+    usage: RequestUsage | None = None,
+    provider_details: dict[str, Any] | None = None,
+    finish_reason: FinishReason = "stop",
+    model_name: str = "scripted-model",
 ) -> ModelResponse:
     parts: list[Any] = [ThinkingPart(content=thinking, signature=thinking_signature)] if thinking is not None else []
     if text or not parts:
@@ -44,9 +50,15 @@ def ai_text(
 
 
 def ai_tool_calls(
-    calls: Sequence[ToolCallPart | Mapping[str, Any]], *, text: str = "", thinking: str | None = None,
-    thinking_signature: str | None = None, usage: RequestUsage | None = None, provider_details: dict[str, Any] | None = None,
-    finish_reason: FinishReason = "tool_call", model_name: str = "scripted-model",
+    calls: Sequence[ToolCallPart | Mapping[str, Any]],
+    *,
+    text: str = "",
+    thinking: str | None = None,
+    thinking_signature: str | None = None,
+    usage: RequestUsage | None = None,
+    provider_details: dict[str, Any] | None = None,
+    finish_reason: FinishReason = "tool_call",
+    model_name: str = "scripted-model",
 ) -> ModelResponse:
     parts: list[Any] = [ThinkingPart(content=thinking, signature=thinking_signature)] if thinking is not None else []
     if text:
@@ -63,7 +75,10 @@ def user_msg(content: str | Sequence[Any], *, instructions: str | None = None, m
 def extract_user_texts(messages: Sequence[ModelMessage]) -> list[str]:
     return [
         p.content if isinstance(p.content, str) else " ".join(str(x) for x in p.content)
-        for m in messages if isinstance(m, ModelRequest) for p in m.parts if isinstance(p, UserPromptPart)
+        for m in messages
+        if isinstance(m, ModelRequest)
+        for p in m.parts
+        if isinstance(p, UserPromptPart)
     ]
 
 
@@ -79,7 +94,8 @@ def extract_all_text(messages: Sequence[ModelMessage]) -> str:
                 chunks.append(msg.instructions)
             chunks.extend(
                 (p.content if isinstance(p.content, str) else " ".join(str(x) for x in p.content)) if isinstance(p, UserPromptPart) else str(p.content)
-                for p in msg.parts if isinstance(p, (UserPromptPart, ToolReturnPart)) or hasattr(p, "content")
+                for p in msg.parts
+                if isinstance(p, (UserPromptPart, ToolReturnPart)) or hasattr(p, "content")
             )
         elif isinstance(msg, ModelResponse):
             chunks.extend(p.content for p in msg.parts if isinstance(p, TextPart))
@@ -94,6 +110,7 @@ def _response_deltas(resp: ModelResponse) -> list[Any]:
             return p.content
         args = p.args if isinstance(p.args, str) else json.dumps(p.args or {}, ensure_ascii=False)
         return {i: DeltaToolCall(name=p.tool_name, json_args=args, tool_call_id=p.tool_call_id)}
+
     return [_one(i, p) for i, p in enumerate(resp.parts) if isinstance(p, (ThinkingPart, TextPart, ToolCallPart))] or [""]
 
 
@@ -114,8 +131,14 @@ class ScriptedChatModel(FunctionModel):
     """封装原生 FunctionModel（同时实现 function 与 stream_function），支持脚本队列、观测与故障注入。"""
 
     def __init__(
-        self, responses: Sequence[ScriptedReply] = (), *, handler: ReplyHandler | None = None, stream_factory: StreamFunctionDef | None = None,
-        fail_on_call: int | None = None, fail_exc: BaseException | None = None, model_name: str = "scripted-model",
+        self,
+        responses: Sequence[ScriptedReply] = (),
+        *,
+        handler: ReplyHandler | None = None,
+        stream_factory: StreamFunctionDef | None = None,
+        fail_on_call: int | None = None,
+        fail_exc: BaseException | None = None,
+        model_name: str = "scripted-model",
     ) -> None:
         self._responses, self._cursor, self._handler, self._stream_factory = list(responses), 0, handler, stream_factory
         self.fail_on_call, self.fail_exc, self._pending_meta = fail_on_call, fail_exc, None
@@ -132,7 +155,10 @@ class ScriptedChatModel(FunctionModel):
         self.bound_tool_names.append([t.name for t in info.function_tools])
 
     async def _next_response(
-        self, messages: list[ModelMessage], model_settings: ModelSettings | None, model_request_parameters: ModelRequestParameters,
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
     ) -> ModelResponse:
         if self.fail_on_call is not None and len(self.seen_messages) == self.fail_on_call:
             raise self.fail_exc or ProviderConnectionError("upstream stream dropped")
@@ -165,7 +191,11 @@ class ScriptedChatModel(FunctionModel):
 
     @asynccontextmanager
     async def request_stream(
-        self, messages: list[ModelMessage], model_settings: ModelSettings | None, model_request_parameters: ModelRequestParameters, run_context: Any = None,
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+        run_context: Any = None,
     ) -> AsyncIterator[StreamedResponse]:
         self._pending_meta = None
         async with super().request_stream(messages, model_settings, model_request_parameters, run_context) as stream:
@@ -203,23 +233,43 @@ async def invoke_tool(tool: Tool[Any], ctx: Any, args: Mapping[str, Any] | None 
 
 
 def make_test_tool(
-    name: str, handler: Callable[..., Awaitable[Any]], *, description: str = "测试工具", args_model: type[BaseModel] | None = None,
-    parameters_json_schema: dict[str, Any] | None = None, requires_approval: bool = False, effect: ToolEffect = ToolEffect.READ,
-    recovery: RecoveryPolicy = RecoveryPolicy.SAFE, policy_verified: bool = True, control_plane: bool = False, defer_loading: bool = False,
+    name: str,
+    handler: Callable[..., Awaitable[Any]],
+    *,
+    description: str = "测试工具",
+    args_model: type[BaseModel] | None = None,
+    parameters_json_schema: dict[str, Any] | None = None,
+    requires_approval: bool = False,
+    effect: ToolEffect = ToolEffect.READ,
+    recovery: RecoveryPolicy = RecoveryPolicy.SAFE,
+    policy_verified: bool = True,
+    control_plane: bool = False,
+    defer_loading: bool = False,
 ) -> Tool[Any]:
     async def _wrapped(ctx, args: dict[str, Any]):
         return await (handler(ctx, **args) if "ctx" in inspect.signature(handler).parameters else handler(**args))
+
     meta = {"requires_approval": requires_approval, "effect": effect.value, "recovery": recovery.value}
     meta.update({"policy_verified": policy_verified, "control_plane": control_plane})
     return make_native_tool(
-        name=name, description=description, handler=_wrapped, args_model=args_model,
-        parameters_json_schema=parameters_json_schema, sequential=control_plane, defer_loading=defer_loading, metadata=meta,
+        name=name,
+        description=description,
+        handler=_wrapped,
+        args_model=args_model,
+        parameters_json_schema=parameters_json_schema,
+        sequential=control_plane,
+        defer_loading=defer_loading,
+        metadata=meta,
     )
 
 
 def resolved_toolset(
-    tools: Sequence[Tool[Any]], *, tool_specs: Mapping[str, ToolSpec] | None = None, interrupt_on: Mapping[str, bool] | None = None,
-    deferred_tools: Sequence[Tool[Any]] | Mapping[str, Tool[Any]] | None = None, aliases: Mapping[str, str] | None = None,
+    tools: Sequence[Tool[Any]],
+    *,
+    tool_specs: Mapping[str, ToolSpec] | None = None,
+    interrupt_on: Mapping[str, bool] | None = None,
+    deferred_tools: Sequence[Tool[Any]] | Mapping[str, Tool[Any]] | None = None,
+    aliases: Mapping[str, str] | None = None,
 ) -> ResolvedToolset:
     deferred = list(deferred_tools.values()) if isinstance(deferred_tools, Mapping) else list(deferred_tools or ())
     all_tools = [replace(t, requires_approval=False) for t in tools] + [replace(t, defer_loading=True, requires_approval=False) for t in deferred]
@@ -228,15 +278,23 @@ def resolved_toolset(
         if t.name not in specs:
             m = t.metadata if isinstance(t.metadata, Mapping) else {}
             specs[t.name] = ToolSpec(
-                name=t.name, factory=lambda _ctx, _t=t: _t, enabled=lambda _run: True,
+                name=t.name,
+                factory=lambda _ctx, _t=t: _t,
+                enabled=lambda _run: True,
                 requires_approval=bool(m.get("requires_approval") or (interrupt_on and interrupt_on.get(t.name))),
                 effect=ToolEffect(m["effect"]) if "effect" in m else ToolEffect.READ,
                 recovery=RecoveryPolicy(m["recovery"]) if "recovery" in m else RecoveryPolicy.SAFE,
-                policy_verified=bool(m.get("policy_verified", True)), control_plane=bool(m.get("control_plane", False)), defer_schema=bool(t.defer_loading),
+                policy_verified=bool(m.get("policy_verified", True)),
+                control_plane=bool(m.get("control_plane", False)),
+                defer_schema=bool(t.defer_loading),
             )
     final = [replace(t, sequential=specs[t.name].control_plane or t.sequential) for t in all_tools]
     approval_map = dict(interrupt_on) if interrupt_on is not None else {t.name: True for t in final if specs[t.name].requires_approval}
     return ResolvedToolset(
-        toolset=FunctionToolset(tools=final, max_retries=100), tools=final, tool_specs=specs,
-        interrupt_on=approval_map, deferred_tool_names=frozenset(t.name for t in final if t.defer_loading), aliases=dict(aliases or {}),
+        toolset=FunctionToolset(tools=final, max_retries=100),
+        tools=final,
+        tool_specs=specs,
+        interrupt_on=approval_map,
+        deferred_tool_names=frozenset(t.name for t in final if t.defer_loading),
+        aliases=dict(aliases or {}),
     )

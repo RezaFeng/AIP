@@ -79,7 +79,8 @@ async def _run_staged_multitenant_upgrade(
         await conn.execute(
             text(
                 "INSERT INTO yp_agent_config "
-                "(id, tenant_id, owner_id, name, system_prompt, temperature, tool_timeout_seconds, enabled, builtin_capabilities, version, create_time, update_time, status, is_deleted) "
+                "(id, tenant_id, owner_id, name, system_prompt, temperature, tool_timeout_seconds, enabled, "
+                "builtin_capabilities, version, create_time, update_time, status, is_deleted) "
                 "VALUES (101, 1, 1, 'T1 Agent', '', 0.7, 60, TRUE, '[]', 1, :now, :now, 1, 0), "
                 "(201, 2, 2, 'T2 Agent', '', 0.7, 60, TRUE, '[]', 1, :now, :now, 1, 0)"
             ),
@@ -99,7 +100,8 @@ async def _run_staged_multitenant_upgrade(
         await conn.execute(
             text(
                 "INSERT INTO yp_collab_space_agent "
-                "(id, tenant_id, space_id, agent_id, added_by_user_id, delegated_by_user_id, approval_policy, create_time, update_time, status, is_deleted) VALUES "
+                "(id, tenant_id, space_id, agent_id, added_by_user_id, delegated_by_user_id, approval_policy, "
+                "create_time, update_time, status, is_deleted) VALUES "
                 "(1, 1, 'sp-t1-def', 101, 1, 1, 'trigger_user', :now, :now, 1, 0), "
                 "(2, 1, 'sp-t1-exp', 101, 1, 1, 'delegator', :now, :now, 1, 0), "
                 "(3, 2, 'sp-t2-def', 201, 2, 2, 'trigger_user', :now, :now, 1, 0), "
@@ -114,20 +116,14 @@ async def _run_staged_multitenant_upgrade(
     await asyncio.to_thread(_alembic, "upgrade", "008")
 
     async def _verify_008_and_seed_009(conn: AsyncConnection) -> None:
-        spaces = {
-            r[0]: (r[1], r[2])
-            for r in (await conn.execute(text("SELECT id, tenant_id, assistant_access_tier FROM yp_collab_space"))).fetchall()
-        }
+        spaces = {r[0]: (r[1], r[2]) for r in (await conn.execute(text("SELECT id, tenant_id, assistant_access_tier FROM yp_collab_space"))).fetchall()}
         assert spaces == {
             "sp-t1-def": (1, "inherit"),
             "sp-t1-exp": (1, "readonly"),
             "sp-t2-def": (2, "inherit"),
             "sp-t2-exp": (2, "readonly"),
         }
-        bindings = {
-            r[0]: (r[1], r[2])
-            for r in (await conn.execute(text("SELECT id, tenant_id, approval_policy FROM yp_collab_space_agent"))).fetchall()
-        }
+        bindings = {r[0]: (r[1], r[2]) for r in (await conn.execute(text("SELECT id, tenant_id, approval_policy FROM yp_collab_space_agent"))).fetchall()}
         assert bindings == {1: (1, "inherit"), 2: (1, "delegator"), 3: (2, "inherit"), 4: (2, "delegator")}
 
         vec_768 = json.dumps([0.01] * 768)
@@ -153,7 +149,8 @@ async def _run_staged_multitenant_upgrade(
         await conn.execute(
             text(
                 "INSERT INTO yp_memory_projection "
-                "(id, tenant_id, scope_id, item_id, revision, index_generation, search_text, embedding_json, create_time, update_time, status, is_deleted) VALUES "
+                "(id, tenant_id, scope_id, item_id, revision, index_generation, search_text, embedding_json, "
+                "create_time, update_time, status, is_deleted) VALUES "
                 f"(101, 1, 1, 11, 1, 'g1', 't1', {vec_cast}, :now, :now, 1, 0), "
                 "(102, 1, 1, 12, 1, 'g1', 't1', NULL, :now, :now, 1, 0), "
                 f"(201, 2, 2, 21, 1, 'g1', 't2', {vec_cast}, :now, :now, 1, 0), "
@@ -172,28 +169,21 @@ async def _run_staged_multitenant_upgrade(
         if is_pg:
             rows = (
                 await conn.execute(
-                    text(
-                        "SELECT id, tenant_id, CASE WHEN embedding IS NULL THEN NULL ELSE vector_dims(embedding) END "
-                        "FROM yp_memory_projection ORDER BY id"
-                    )
+                    text("SELECT id, tenant_id, CASE WHEN embedding IS NULL THEN NULL ELSE vector_dims(embedding) END FROM yp_memory_projection ORDER BY id")
                 )
             ).fetchall()
             assert rows == [(101, 1, 768), (102, 1, None), (201, 2, 768), (202, 2, None)]
-            idx_names = {
-                r[0]
-                for r in (await conn.execute(text("SELECT indexname FROM pg_indexes WHERE tablename = 'yp_memory_projection'"))).fetchall()
-            }
+            idx_names = {r[0] for r in (await conn.execute(text("SELECT indexname FROM pg_indexes WHERE tablename = 'yp_memory_projection'"))).fetchall()}
             assert {"ix_yp_memory_projection_hnsw_768", "ix_yp_memory_projection_hnsw_1024", "ix_yp_memory_projection_hnsw_1536"} <= idx_names
         else:
-            rows = (
-                await conn.execute(text("SELECT id, tenant_id, embedding IS NOT NULL FROM yp_memory_projection ORDER BY id"))
-            ).fetchall()
+            rows = (await conn.execute(text("SELECT id, tenant_id, embedding IS NOT NULL FROM yp_memory_projection ORDER BY id"))).fetchall()
             assert rows == [(101, 1, 1), (102, 1, 0), (201, 2, 1), (202, 2, 0)]
 
         await conn.execute(
             text(
                 "INSERT INTO yp_provider_connection "
-                "(id, tenant_id, name, name_key, kind, base_url, has_api_key, has_custom_headers, creator_id, create_time, update_time, status, is_deleted) VALUES "
+                "(id, tenant_id, name, name_key, kind, base_url, has_api_key, has_custom_headers, creator_id, "
+                "create_time, update_time, status, is_deleted) VALUES "
                 "(1, 1, 'p1', 'p1', 'openai_chat', 'http://localhost:1', FALSE, FALSE, 1, :now, :now, 1, 0), "
                 "(2, 2, 'p2', 'p2', 'openai_chat', 'http://localhost:2', FALSE, FALSE, 2, :now, :now, 1, 0)"
             ),
@@ -202,7 +192,8 @@ async def _run_staged_multitenant_upgrade(
         await conn.execute(
             text(
                 "INSERT INTO yp_model_catalog "
-                "(id, tenant_id, provider_id, external_id, display_name, verified_capabilities, creator_id, version, create_time, update_time, status, is_deleted) VALUES "
+                "(id, tenant_id, provider_id, external_id, display_name, verified_capabilities, creator_id, version, "
+                "create_time, update_time, status, is_deleted) VALUES "
                 "(11, 1, 1, 'm1', 'Model T1', '[]', 1, 3, :now, :now, 1, 0), "
                 "(21, 2, 2, 'm2', 'Model T2', '[]', 2, 2, :now, :now, 1, 0)"
             ),
@@ -229,7 +220,8 @@ async def _run_staged_multitenant_upgrade(
         await conn.execute(
             text(
                 "INSERT INTO yp_resource_grant "
-                "(id, tenant_id, resource_type, resource_id, grantee_type, grantee_id, access_level, policy_payload, granted_by_user_id, create_time, update_time, status, is_deleted) VALUES "
+                "(id, tenant_id, resource_type, resource_id, grantee_type, grantee_id, access_level, policy_payload, "
+                "granted_by_user_id, create_time, update_time, status, is_deleted) VALUES "
                 "(1, 1, 'skill', 11, 'tenant', '1', 'use', '{}', 1, :now, :now, 1, 0), "
                 "(2, 2, 'skill', 21, 'tenant', '2', 'use', '{}', 2, :now, :now, 1, 0), "
                 "(3, 1, 'agent', 101, 'tenant', '1', 'use', '{}', 1, :now, :now, 1, 0)"
@@ -295,7 +287,8 @@ async def _run_staged_multitenant_upgrade(
         await conn.execute(
             text(
                 "INSERT INTO yp_agent_run "
-                "(id, tenant_id, owner_id, session_id, agent_builtin_capabilities, tool_timeout_seconds, require_mcp_approval, thread_id, state, version, create_time, update_time, status, is_deleted) VALUES "
+                "(id, tenant_id, owner_id, session_id, agent_builtin_capabilities, tool_timeout_seconds, "
+                "require_mcp_approval, thread_id, state, version, create_time, update_time, status, is_deleted) VALUES "
                 "('run-t1', 1, 1, 'sess-t1', '[]', 60, TRUE, 'th-t1', 'queued', 1, :now, :now, 1, 0), "
                 "('run-t2', 2, 2, 'sess-t2', '[]', 60, TRUE, 'th-t2', 'queued', 1, :now, :now, 1, 0)"
             ),
@@ -320,18 +313,12 @@ async def _run_staged_multitenant_upgrade(
 
     async def _verify_012(conn: AsyncConnection) -> None:
         runs = (
-            await conn.execute(
-                text("SELECT id, tenant_id, worker_id, lease_epoch, recovery_attempt, cancel_deadline_at FROM yp_agent_run ORDER BY id")
-            )
+            await conn.execute(text("SELECT id, tenant_id, worker_id, lease_epoch, recovery_attempt, cancel_deadline_at FROM yp_agent_run ORDER BY id"))
         ).fetchall()
         assert runs == [("run-t1", 1, None, 0, 0, None), ("run-t2", 2, None, 0, 0, None)]
-        sessions = (
-            await conn.execute(text("SELECT id, tenant_id, cancel_epoch, cancelled_at FROM yp_agent_session ORDER BY id"))
-        ).fetchall()
+        sessions = (await conn.execute(text("SELECT id, tenant_id, cancel_epoch, cancelled_at FROM yp_agent_session ORDER BY id"))).fetchall()
         assert sessions == [("sess-t1", 1, 0, None), ("sess-t2", 2, 0, None)]
-        leases = (
-            await conn.execute(text("SELECT id, tenant_id, provisioning_token, provisioning_started_at FROM yp_sandbox_lease ORDER BY id"))
-        ).fetchall()
+        leases = (await conn.execute(text("SELECT id, tenant_id, provisioning_token, provisioning_started_at FROM yp_sandbox_lease ORDER BY id"))).fetchall()
         assert leases == [(1, 1, None, None), (2, 2, None, None)]
 
     await run_tx(_verify_012)
@@ -395,17 +382,11 @@ async def test_pg_staged_multitenant_migrations_and_rls_runtime_role() -> None:
             pg_admin_user,
         )
         assert owner_row is not None
-        print(
-            f"[0C-PG-ROLE] init_owner={owner_row['rolname']} "
-            f"rolsuper={owner_row['rolsuper']} rolbypassrls={owner_row['rolbypassrls']}"
-        )
+        print(f"[0C-PG-ROLE] init_owner={owner_row['rolname']} rolsuper={owner_row['rolsuper']} rolbypassrls={owner_row['rolbypassrls']}")
 
         # 使用 template0 创建隔离库，避免宿主机容器 template1 历史 glibc collation 告警阻断建库
-        await admin_conn.execute(f'CREATE DATABASE "{temp_db}" TEMPLATE template0 ENCODING \'UTF8\'')
-        await admin_conn.execute(
-            f"CREATE ROLE \"{runtime_role}\" LOGIN PASSWORD '{runtime_pwd}' "
-            "NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS"
-        )
+        await admin_conn.execute(f"CREATE DATABASE \"{temp_db}\" TEMPLATE template0 ENCODING 'UTF8'")
+        await admin_conn.execute(f"CREATE ROLE \"{runtime_role}\" LOGIN PASSWORD '{runtime_pwd}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS")
         rt_row = await admin_conn.fetchrow(
             "SELECT rolname, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = $1",
             runtime_role,

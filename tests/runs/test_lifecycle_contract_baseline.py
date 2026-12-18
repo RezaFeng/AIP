@@ -180,9 +180,7 @@ async def test_v2_submit_approval_deliverable_sse_reconnect_and_db_facts(tmp_pat
         all_frames = _parse_sse_frames(full_sse.text)
         prefix = f"{run_id}:"
         seq_frames = [
-            (int(fid[len(prefix) :]), ev, data)
-            for fid, ev, data in all_frames
-            if fid is not None and fid.startswith(prefix) and fid[len(prefix) :].isdigit()
+            (int(fid[len(prefix) :]), ev, data) for fid, ev, data in all_frames if fid is not None and fid.startswith(prefix) and fid[len(prefix) :].isdigit()
         ]
         assert len(seq_frames) >= 2
         frame_seqs = [seq for seq, _, _ in seq_frames]
@@ -193,11 +191,7 @@ async def test_v2_submit_approval_deliverable_sse_reconnect_and_db_facts(tmp_pat
         resumed_sse = await client.get(f"/api/v2/runs/{run_id}/stream?after={mid_cursor}", headers=headers)
         assert resumed_sse.status_code == 200
         resumed_frames = _parse_sse_frames(resumed_sse.text)
-        resumed_seqs = [
-            int(fid[len(prefix) :])
-            for fid, _, _ in resumed_frames
-            if fid is not None and fid.startswith(prefix) and fid[len(prefix) :].isdigit()
-        ]
+        resumed_seqs = [int(fid[len(prefix) :]) for fid, _, _ in resumed_frames if fid is not None and fid.startswith(prefix) and fid[len(prefix) :].isdigit()]
         expected_tail_seqs = [seq for seq in frame_seqs if seq > mid_cursor]
         assert resumed_seqs == expected_tail_seqs
 
