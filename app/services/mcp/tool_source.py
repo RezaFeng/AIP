@@ -30,6 +30,7 @@ from app.core.enums.tool import (
     ToolResultDelivery,
     narrow_access_tier,
 )
+from app.core.security import build_execution_principal_from_run
 from app.core.settings import AppSettings, McpSettings, RunRuntimeSettings
 from app.core.tenant import require_current_tenant_id
 from app.models.auth import Admin
@@ -71,6 +72,7 @@ from app.services.runs.events import append_running_event
 from app.services.runs.lifecycle import RunConflictError, attempt_from_run
 from app.services.runs.streaming.bus import notify_run_event
 from app.services.tools.approval import (
+    SESSION_GRANT_SCHEMA_VERSION,
     is_session_tool_allowed,
     register_session_grant_provider,
 )
@@ -826,7 +828,24 @@ def mcp_session_grant_token(
     )
     if policy["outcome"] == ToolAuthOutcome.DENY.value or policy["write_blocked"] or policy["constraints"] or policy["source"] == "invalid_policy":
         return None
+    principal = build_execution_principal_from_run(run)
+    tool_name = mcp_model_tool_name(connection.id, row.remote_name)
+    schema_hash_prefix = (row.input_schema_hash or "")[:12]
     return {
+        "grant_schema_version": SESSION_GRANT_SCHEMA_VERSION,
+        "tool_name": tool_name,
+        "binding_version": f"mcp:{connection.id}:v{connection.version}:{schema_hash_prefix}",
+        "resource_type": "mcp_connection",
+        "resource_id": str(connection.id),
+        "tenant_id": principal.tenant_id,
+        "principal_fingerprint": principal.fingerprint(),
+        "credential_ref": f"mcp_conn:{connection.id}:actor:{actor_id}",
+        "boundary": {
+            "scope_kind": principal.resource_scope.scope_kind,
+            "space_id": principal.resource_scope.space_id,
+            "project_id": principal.resource_scope.project_id,
+            "session_id": principal.resource_scope.session_id,
+        },
         "connection_id": connection.id,
         "remote_name": row.remote_name,
         "connection_tool_id": row.connection_tool_id,

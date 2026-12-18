@@ -19,7 +19,12 @@ from app.core.security import ExecutionPrincipal
 from app.core.settings import AppSettings
 from app.models.run import AgentRun
 from app.services.runs.lifecycle import RunConflictError
-from app.services.tools.approval import revoke_session_tool_grant
+from app.services.tools.approval import (
+    ApprovedActionEvidence,
+    canonicalize_tool_arguments,
+    revoke_session_tool_grant,
+    verify_action_approval_evidence,
+)
 from app.services.tools.authorization import (
     ToolAuthorizationDecision,
     build_auth_denial_json,
@@ -149,6 +154,7 @@ async def run_governed_tool_call(
     batch_size: int,
     action_batch_size: int,
     control_plane: bool,
+    approved_evidence: Mapping[str, ApprovedActionEvidence] | None = None,
     task_id: str | None = None,
     step_index: int | None = None,
 ) -> Any:
@@ -168,6 +174,7 @@ async def run_governed_tool_call(
             managed_tool_names=managed_tool_names,
             session_allowed_names=session_allowed_names,
             approved_call_ids=approved_call_ids,
+            approved_evidence=approved_evidence,
             tool_timeout_seconds=tool_timeout_seconds,
             batch_size=batch_size,
             action_batch_size=action_batch_size,
@@ -225,14 +232,15 @@ async def _execute_governed_call(
     batch_size: int,
     action_batch_size: int,
     control_plane: bool,
+    approved_evidence: Mapping[str, ApprovedActionEvidence] | None = None,
 ) -> Any:
     tool_name = call.tool_name
     call_id = call.tool_call_id
     args_error: ToolArgumentsError | None = None
     if isinstance(args, Mapping):
-        args_dict = dict(args)
+        args_dict, args_digest, _ = canonicalize_tool_arguments(args)
     else:
-        args_dict = {}
+        args_dict, args_digest, _ = canonicalize_tool_arguments({})
         args_error = ToolArgumentsError(
             json.dumps(
                 {
@@ -295,6 +303,15 @@ async def _execute_governed_call(
                 effective_decision = tighten_authorization_decisions(spec.decision, live_decision)
                 if effective_decision.is_denied:
                     denied_decision = effective_decision
+        if denied_decision is None and approved_evidence is not None and call_id in approved_evidence:
+            evidence = approved_evidence[call_id]
+            if not verify_action_approval_evidence(
+                evidence,
+                spec=spec,
+                principal=facts.principal,
+                args_digest=args_digest,
+            ):
+                raise PermissionError("审批绑定校验失败：工具版本、凭据、主体或规范化参数已变化，请重新确认")
         if denied_decision is None:
             active_run_verified = (
                 await ToolContext(

@@ -69,6 +69,7 @@ from app.core.enums.automation import AutomationApprovalPolicy
 from app.core.enums.model import ModelOutputLimitReason
 from app.core.enums.run import InterruptKind, RunExecutionPhase
 from app.core.enums.tool import RecoveryPolicy, ToolApprovalMode, ToolEffect, ToolKind
+from app.core.security import ExecutionPrincipal, build_execution_principal_from_run
 from app.core.settings import AppSettings
 from app.core.telemetry import run_trace_context
 from app.models.base import shanghai_now
@@ -110,7 +111,14 @@ from app.services.runs.lifecycle import (
     set_run_execution_phase,
 )
 from app.services.runs.streaming.ag_ui import AGUIEventBridge
-from app.services.tools.approval import allowed_session_tools, approval_preview, is_automation_auto_approved
+from app.services.tools.approval import (
+    ApprovedActionEvidence,
+    allowed_session_tools,
+    approval_preview,
+    build_action_binding_payload,
+    canonicalize_tool_arguments,
+    is_automation_auto_approved,
+)
 from app.services.tools.assembly import make_cjk_tool_search
 from app.services.tools.call_runner import run_governed_tool_call
 from app.services.tools.registry import ControlStateContext, ResolvedToolset, format_deferred_resume_result, resolve_run_access_tier
@@ -682,12 +690,39 @@ def _coalesce_request_metadata(messages: Sequence[ModelMessage]) -> list[ModelMe
     return merged
 
 
-def _build_approval_actions(calls: Sequence[ToolCallPart]) -> list[dict[str, Any]]:
+def _build_approval_actions(calls: Sequence[ToolCallPart], *, deps: "HarnessDeps") -> list[dict[str, Any]]:
     actions: list[dict[str, Any]] = []
+    tool_specs = deps.resolved_toolset.tool_specs
+    tool_aliases = deps.resolved_toolset.aliases
+    assert deps.principal is not None
+    principal = deps.principal
     for call in calls:
-        args = call.args_as_dict()
-        action: dict[str, Any] = {"name": call.tool_name, "call_id": call.tool_call_id}
-        if preview := approval_preview(args, tool_name=call.tool_name):
+        raw_args = call.args_as_dict()
+        normalized_args, _, _ = canonicalize_tool_arguments(raw_args)
+        canonical_name = tool_aliases.get(call.tool_name, call.tool_name)
+        spec = tool_specs.get(canonical_name) or tool_specs.get(call.tool_name)
+        action: dict[str, Any] = {
+            "name": canonical_name,
+            "call_id": call.tool_call_id,
+            "binding": build_action_binding_payload(
+                spec,
+                principal=principal,
+                args=normalized_args,
+                tool_name=canonical_name,
+            ),
+        }
+        if spec is not None:
+            if spec.display_name:
+                action["display_name"] = spec.display_name
+            action["call_kind"] = spec.call_kind.value
+            if spec.binding.resource_id is not None:
+                action["resource_id"] = spec.binding.resource_id
+            if spec.search_metadata is not None:
+                if spec.search_metadata.connection_id is not None:
+                    action["connection_id"] = spec.search_metadata.connection_id
+                if spec.search_metadata.remote_name:
+                    action["remote_name"] = spec.search_metadata.remote_name
+        if preview := approval_preview(normalized_args, tool_name=canonical_name):
             action["preview"] = preview
         actions.append(action)
     if not actions:
@@ -746,6 +781,7 @@ class HarnessDeps:
     tool_timeout_seconds: int
     model_timeout_seconds: int | None = None
     summary_model: Model | None = None
+    principal: ExecutionPrincipal | None = None
     ag_ui_thread_id: str = ""
     protocol_run_id: str = ""
     completion_guard: Callable[[], Awaitable[str | None]] | None = None
@@ -757,6 +793,7 @@ class HarnessDeps:
     tool_call_semaphore: asyncio.Semaphore = field(init=False)
     control_state_context: ControlStateContext = field(init=False)
     approved_call_ids: set[str] = field(default_factory=set)
+    approved_evidence: dict[str, ApprovedActionEvidence] = field(default_factory=dict)
     current_model_step: int = 0
     current_step_retry_until: float = 0.0
     current_step_deadline: float | None = None
@@ -773,6 +810,19 @@ class HarnessDeps:
 
     def __post_init__(self) -> None:
         cfg, tb = self.run_config, self.resolved_toolset
+        if self.principal is None:
+            fallback_run = AgentRun(
+                id=cfg.run_id,
+                tenant_id=int(self.attempt.tenant_id),
+                owner_id=cfg.owner_id,
+                agent_id=cfg.agent_id,
+                session_id=cfg.session_id,
+                parent_run_id=cfg.parent_run_id,
+                automation_id=cfg.automation_id,
+                thread_id=cfg.thread_id,
+                state="running",
+            )
+            self.principal = build_execution_principal_from_run(fallback_run)
         if not self.ag_ui_thread_id:
             self.ag_ui_thread_id = cfg.thread_id
         if not self.protocol_run_id:
@@ -1085,6 +1135,7 @@ class ToolGovernanceCapability(AbstractCapability[HarnessDeps]):
             managed_tool_names=deps.managed_tool_names,
             session_allowed_names=deps.session_allowed_names,
             approved_call_ids=deps.approved_call_ids,
+            approved_evidence=deps.approved_evidence,
             tool_call_semaphore=deps.tool_call_semaphore,
             tool_timeout_seconds=deps.tool_timeout_seconds,
             batch_size=len(all_calls),
@@ -1137,8 +1188,14 @@ async def _build_deferred_tool_results(interrupt: RunInterrupt, pending_json: Ma
                 continue
             decision = str(raw_decisions[idx]) if idx < len(raw_decisions) else "reject"
             if decision == "approve":
-                deps.approved_call_ids.add(call_id)
-                approvals[call_id] = ToolApproved()
+                evidence = ApprovedActionEvidence.from_binding_dict(interrupt.id, call_id, action.get("binding"))
+                if evidence is None:
+                    any_rejected = True
+                    approvals[call_id] = ToolDenied("审批证据缺少必要动作绑定，请重新确认。")
+                else:
+                    deps.approved_call_ids.add(call_id)
+                    deps.approved_evidence[call_id] = evidence
+                    approvals[call_id] = ToolApproved()
             else:
                 any_rejected = True
                 approvals[call_id] = ToolDenied(_REJECTED_TOOL_MESSAGE)
@@ -1159,13 +1216,13 @@ async def _build_deferred_tool_results(interrupt: RunInterrupt, pending_json: Ma
     raise ValueError(f"不支持的中断恢复类型：{kind}")
 
 
-def _build_paused_interrupt(requests: DeferredToolRequests) -> dict[str, Any]:
+def _build_paused_interrupt(requests: DeferredToolRequests, *, deps: HarnessDeps) -> dict[str, Any]:
     if requests.approvals:
         approval_calls = [tc for tc in requests.approvals if (requests.metadata.get(tc.tool_call_id) or {}).get("needs_user_approval")]
         held_ids = [tc.tool_call_id for tc in requests.approvals if not (requests.metadata.get(tc.tool_call_id) or {}).get("needs_user_approval")]
         return {
             "kind": InterruptKind.TOOL_APPROVAL.value,
-            "raw_payload": {"actions": _build_approval_actions(approval_calls or requests.approvals)},
+            "raw_payload": {"actions": _build_approval_actions(approval_calls or requests.approvals, deps=deps)},
             "held_call_ids": held_ids,
         }
     if requests.calls:
@@ -1649,7 +1706,7 @@ async def run_harness_loop(
                                 messages=list(state.messages),
                                 state=state,
                                 step_index=step_index + 1,
-                                paused_interrupt=_build_paused_interrupt(node.data.output),
+                                paused_interrupt=_build_paused_interrupt(node.data.output, deps=deps),
                             )
                         state.cursor = _build_cursor(CursorPhase.CANDIDATE_OUTPUT, guard_checked=True)
                         return LoopOutcome(checkpoint_id=last_cp_id, messages=list(state.messages), state=state, step_index=step_index)

@@ -34,6 +34,7 @@ from app.core.enums.run import (
     RunTimeoutReason,
 )
 from app.core.enums.tool import RecoveryPolicy, ToolEffect
+from app.core.security import build_execution_principal_from_run
 from app.core.settings import AppSettings
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
@@ -116,8 +117,9 @@ from app.services.runs.lifecycle import (
 )
 from app.services.runs.streaming.ag_ui import AGUIEventBridge
 from app.services.runs.streaming.bus import notify_run_event
-from app.services.tools.approval import allowed_session_tools
+from app.services.tools.approval import ApprovedActionEvidence, allowed_session_tools, verify_action_approval_evidence
 from app.services.tools.assembly import RunPlanStore, resolve_run_toolset
+from app.services.tools.authorization import resolve_run_policy_facts
 from app.services.tools.builtin.workspace import (
     UnrecoverableWorkspaceDeliverableError,
     has_ephemeral_workspace_acquired,
@@ -445,6 +447,8 @@ async def prepare_run_context(
                         return await fail_run(db, run_id, attempt, "agent_access_revoked")
                     if not await can_execute_run_agent(db, run):
                         return await fail_run(db, run_id, attempt, "agent_access_revoked")
+                elif not await can_execute_run_agent(db, run):
+                    return await fail_run(db, run_id, attempt, "agent_access_revoked")
                 drain_snapshot: RunStepSnapshot | None = None
                 if not resume and run.checkpoint_id:
                     own_snap = await load_step_snapshot(db, run.checkpoint_id, thread_id=run.thread_id)
@@ -656,6 +660,28 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
                     interrupt_allowed_names=interrupt_allowed_names,
                 )
             )
+            if checkpoint_valid and pending_kind == InterruptKind.TOOL_APPROVAL:
+                live_facts = await resolve_run_policy_facts(db, ctx.run, settings=ctx.settings)
+                if not live_facts.principal_active:
+                    checkpoint_valid = False
+                else:
+                    saved_actions = list((ctx.interrupt.payload or {}).get("actions") or [])
+                    for act in saved_actions:
+                        if not isinstance(act, Mapping):
+                            checkpoint_valid = False
+                            break
+                        call_id = str(act.get("call_id") or "")
+                        tool_name = str(act.get("name") or "")
+                        ev = ApprovedActionEvidence.from_binding_dict(ctx.interrupt.id, call_id, act.get("binding"))
+                        live_spec = ctx.resolved_toolset.tool_specs.get(tool_name)
+                        if ev is None or live_spec is None or not verify_action_approval_evidence(
+                            ev,
+                            spec=live_spec,
+                            principal=live_facts.principal,
+                            args_digest=ev.args_digest,
+                        ):
+                            checkpoint_valid = False
+                            break
             if checkpoint_valid:
                 state = await load_harness_state(db, snapshot)
         if not checkpoint_valid or state is None:
@@ -1077,6 +1103,7 @@ async def run_loop(
         tool_timeout_seconds=ctx.run.tool_timeout_seconds,
         model_timeout_seconds=ctx.run.model_timeout_seconds,
         summary_model=ctx.summary_model,
+        principal=build_execution_principal_from_run(ctx.run),
         ag_ui_thread_id=ctx.run.session_id or ctx.run.id,
         protocol_run_id=protocol_run_id,
         completion_guard=completion_guard,

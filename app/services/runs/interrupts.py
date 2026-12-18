@@ -1090,12 +1090,32 @@ async def resolve_interrupt(
     )
     result = await db.execute(statement.execution_options(synchronize_session=False))
     if result.rowcount != 1:
+        latest = await db.scalar(
+            select(RunInterrupt).where(RunInterrupt.id == interrupt.id).execution_options(populate_existing=True)
+        )
+        if latest is not None and latest.state == next_state and latest.resolution == resolution:
+            return latest
         raise RunConflictError("中断请求已被处理")
     if grant:
         await handler.apply_resolution(db, run, grant)
     if cancel_run:
         await transition_run_state(db, run, RunState.CANCELLED, now=now, failure_code="interrupt_cancelled")
     elif next_state == InterruptState.RESOLVED:
+        # 原子围栏：确保并发取消与批准不会同时消费同一中断，版本 CAS 失败将整事务回滚
+        run_fence = await db.execute(
+            update(AgentRun)
+            .where(
+                AgentRun.id == run.id,
+                AgentRun.state == RunState.INTERRUPTED,
+                AgentRun.checkpoint_id == interrupt.checkpoint_id,
+                AgentRun.version == run.version,
+            )
+            .values(version=run.version + 1)
+            .execution_options(synchronize_session=False)
+        )
+        if run_fence.rowcount != 1:
+            raise RunConflictError("运行状态已变化，当前中断决议未生效")
+        run.version += 1
         queue_worker_wakeup(db, "interrupt_resolved")
     await db.refresh(interrupt)
     for listener in iter_interrupt_resolved_listeners():

@@ -587,17 +587,22 @@ async def test_run_governed_tool_call_converts_capacity_timeout_to_model_retry(t
 
 @pytest.mark.anyio
 async def test_pure_db_tool_approval_interrupt_matching(tmp_path: Path) -> None:
-    """验证 ToolApprovalInterruptHandler 基于纯 DB 字段精确匹配 (owner_id, run_id, checkpoint_id, call_id, tool_name)。"""
+    """验证 ToolApprovalInterruptHandler 基于纯 DB 字段与动作绑定精确匹配，且缺少关键绑定的旧证据会被拒绝。"""
+    from app.core.security import build_execution_principal_from_run
+    from app.services.tools.approval import build_action_binding_payload
+
     handler = ToolApprovalInterruptHandler()
+    run = AgentRun(id="run-1", tenant_id=1, owner_id=7, thread_id="t-1", checkpoint_id="cp-1")
+    principal = build_execution_principal_from_run(run)
+    binding = build_action_binding_payload(None, principal=principal, args={"id": "42"}, tool_name="mcp_1_write")
     payload = await handler.prepare_payload(
         None,  # type: ignore[arg-type]
         "run-1",
         "cp-1",
-        {"actions": [{"name": "mcp_1_write", "call_id": "call-1", "preview": {"id": "42"}}]},
+        {"actions": [{"name": "mcp_1_write", "call_id": "call-1", "preview": {"id": "42"}, "binding": binding}]},
     )
-    assert payload == {"actions": [{"name": "mcp_1_write", "call_id": "call-1", "preview": {"id": "42"}}]}
+    assert payload == {"actions": [{"name": "mcp_1_write", "call_id": "call-1", "preview": {"id": "42"}, "binding": binding}]}
 
-    run = AgentRun(id="run-1", owner_id=7, thread_id="t-1", checkpoint_id="cp-1")
     interrupt = RunInterrupt(
         id="int-1",
         run_id="run-1",
@@ -608,7 +613,7 @@ async def test_pure_db_tool_approval_interrupt_matching(tmp_path: Path) -> None:
         payload=payload,
         resolution={"decision": "approve", "decisions": ["approve"], "scope": "once"},
     )
-    raw = {"actions": [{"name": "mcp_1_write", "call_id": "call-1"}]}
+    raw = {"actions": [{"name": "mcp_1_write", "call_id": "call-1", "binding": binding}]}
     assert await handler.verify_checkpoint(
         None,  # type: ignore[arg-type]
         run,
@@ -616,6 +621,16 @@ async def test_pure_db_tool_approval_interrupt_matching(tmp_path: Path) -> None:
         "cp-1",
         InterruptKind.TOOL_APPROVAL,
         raw,
+        interrupt_allowed_names={"mcp_1_write"},
+    )
+    # 缺少动作绑定的旧证据必须被拒绝
+    assert not await handler.verify_checkpoint(
+        None,  # type: ignore[arg-type]
+        run,
+        interrupt,
+        "cp-1",
+        InterruptKind.TOOL_APPROVAL,
+        {"actions": [{"name": "mcp_1_write", "call_id": "call-1"}]},
         interrupt_allowed_names={"mcp_1_write"},
     )
     # 任意关键标识不匹配均拒绝恢复

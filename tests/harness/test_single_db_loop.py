@@ -375,8 +375,12 @@ async def test_approval_reject_or_stop_blocks_held_call_ids_with_tool_denied(tmp
             settings=AppSettings(),
             tool_timeout_seconds=30,
         )
+        from app.services.tools.approval import build_action_binding_payload
+
         pending = {"kind": InterruptKind.TOOL_APPROVAL.value, "held_call_ids": ["call-held-1"]}
-        payload = {"actions": [{"name": "deploy_release", "call_id": "call-risky-1"}]}
+        assert dummy_deps.principal is not None
+        risky_binding = build_action_binding_payload(None, principal=dummy_deps.principal, args={}, tool_name="deploy_release")
+        payload = {"actions": [{"name": "deploy_release", "call_id": "call-risky-1", "binding": risky_binding}]}
 
         for decision, raw_decisions, expect_denied in (
             ("approve", ["approve"], False),

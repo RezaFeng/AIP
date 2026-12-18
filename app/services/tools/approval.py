@@ -1,5 +1,9 @@
-from collections.abc import Awaitable, Callable, Set as AbstractSet
+from collections.abc import Awaitable, Callable, Mapping, Set as AbstractSet
 from contextlib import suppress
+from dataclasses import dataclass
+from datetime import datetime
+import hashlib
+import json
 import re
 from typing import Any, Protocol
 from urllib.parse import urlsplit
@@ -9,12 +13,195 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.enums.automation import AutomationApprovalPolicy
 from app.core.enums.run import InterruptDecision, InterruptKind, InterruptState, RunEventType
 from app.core.enums.tool import SessionApprovalMode, SessionApprovalScope
+from app.core.security import ExecutionPrincipal, build_execution_principal_from_run
 from app.core.settings import RunRuntimeSettings
+from app.models.base import shanghai_now
 from app.models.run import AgentRun, AgentRunEvent, RunInterrupt
 from app.services.artifacts.store import resolve_owned_artifact_names
 from app.services.auth.identity import audit
 from app.services.runs.interrupts import register_interrupt_handler
 from app.services.runs.lifecycle import RunConflictError, allocate_event_sequences
+from app.services.tools.authorization import resolve_run_policy_facts
+
+LARGE_ARGS_REF_THRESHOLD_BYTES = 16_384
+SESSION_GRANT_SCHEMA_VERSION = 2
+
+
+def _canonical_json_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {str(k): _canonical_json_value(value[k]) for k in sorted(value.keys(), key=lambda x: str(x))}
+    if isinstance(value, (list, tuple)):
+        return [_canonical_json_value(item) for item in value]
+    return value
+
+
+def canonicalize_tool_arguments(args: Mapping[str, Any] | None) -> tuple[dict[str, Any], str, int]:
+    """将工具入参规范化为确定性字典，并返回 `(normalized_args, sha256_hex, utf8_byte_size)`。"""
+    normalized = _canonical_json_value(args if isinstance(args, Mapping) else {})
+    assert isinstance(normalized, dict)
+    encoded = json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    return normalized, hashlib.sha256(encoded).hexdigest(), len(encoded)
+
+
+def build_action_binding_payload(
+    spec: Any | None,
+    *,
+    principal: ExecutionPrincipal,
+    args: Mapping[str, Any] | None,
+    tool_name: str | None = None,
+    expires_at: str | None = None,
+) -> dict[str, Any]:
+    """为单次人工审批动作生成完整的不可篡改绑定载荷（大参数仅保存受控引用与 SHA-256 摘要）。"""
+    _, args_digest, args_bytes = canonicalize_tool_arguments(args)
+    canonical_name = str(spec.name if spec is not None else (tool_name or "")).strip()
+    call_kind = str(spec.call_kind.value if spec is not None else "tool")
+    binding = spec.binding if spec is not None else None
+    decision = spec.decision if spec is not None else None
+    resource_type = binding.resource_type if binding is not None else None
+    resource_id = binding.resource_id if binding is not None else None
+    binding_version = (
+        binding.binding_version
+        if (binding is not None and binding.binding_version)
+        else f"{resource_type or 'builtin'}:{canonical_name}:v1"
+    )
+    credential_ref = (
+        binding.credential_ref
+        if (binding is not None and binding.credential_ref is not None)
+        else f"principal:{principal.effective_principal_id}"
+    )
+    policy_version = decision.policy_version if decision is not None else "v1"
+    scope = principal.resource_scope
+    action_scope = (
+        f"{scope.scope_kind}:{scope.space_id or scope.project_id or scope.automation_id or scope.parent_run_id or principal.run_owner_id}"
+    )
+    payload: dict[str, Any] = {
+        "version": 1,
+        "tool_name": canonical_name,
+        "tool_identity": f"{call_kind}:{canonical_name}",
+        "binding_version": binding_version,
+        "resource_type": resource_type,
+        "resource_id": resource_id,
+        "tenant_id": principal.tenant_id,
+        "principal_fingerprint": principal.fingerprint(),
+        "credential_ref": credential_ref,
+        "action_scope": action_scope,
+        "policy_version": policy_version,
+        "args_digest": args_digest,
+        "args_bytes": args_bytes,
+        "args_ref": f"sha256:{args_digest}",
+    }
+    if expires_at is not None:
+        payload["expires_at"] = expires_at
+    return payload
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovedActionEvidence:
+    """单次人工批准绑定的不可变执行证据。"""
+
+    interrupt_id: str
+    call_id: str
+    tool_name: str
+    binding_version: str
+    resource_type: str | None
+    resource_id: str | None
+    tenant_id: int
+    principal_fingerprint: str
+    credential_ref: str | None
+    action_scope: str
+    policy_version: str
+    args_digest: str
+    expires_at: str | None = None
+
+    @classmethod
+    def from_binding_dict(cls, interrupt_id: str, call_id: str, raw: Any) -> "ApprovedActionEvidence | None":
+        if not isinstance(raw, Mapping):
+            return None
+        tool_name = raw.get("tool_name")
+        binding_version = raw.get("binding_version")
+        tenant_id = raw.get("tenant_id")
+        principal_fp = raw.get("principal_fingerprint")
+        action_scope = raw.get("action_scope")
+        args_digest = raw.get("args_digest")
+        if (
+            not isinstance(tool_name, str)
+            or not tool_name.strip()
+            or not isinstance(binding_version, str)
+            or not binding_version.strip()
+            or isinstance(tenant_id, bool)
+            or not isinstance(tenant_id, int)
+            or not isinstance(principal_fp, str)
+            or not principal_fp.strip()
+            or not isinstance(action_scope, str)
+            or not action_scope.strip()
+            or not isinstance(args_digest, str)
+            or len(args_digest.strip()) != 64
+        ):
+            return None
+        return cls(
+            interrupt_id=str(interrupt_id),
+            call_id=str(call_id),
+            tool_name=tool_name.strip(),
+            binding_version=binding_version.strip(),
+            resource_type=str(raw["resource_type"]) if raw.get("resource_type") is not None else None,
+            resource_id=str(raw["resource_id"]) if raw.get("resource_id") is not None else None,
+            tenant_id=int(tenant_id),
+            principal_fingerprint=principal_fp.strip(),
+            credential_ref=str(raw["credential_ref"]) if raw.get("credential_ref") is not None else None,
+            action_scope=action_scope.strip(),
+            policy_version=str(raw.get("policy_version") or "v1"),
+            args_digest=args_digest.strip(),
+            expires_at=str(raw["expires_at"]) if raw.get("expires_at") is not None else None,
+        )
+
+
+def verify_action_approval_evidence(
+    evidence: ApprovedActionEvidence,
+    *,
+    spec: Any | None,
+    principal: ExecutionPrincipal,
+    args_digest: str,
+    now: datetime | None = None,
+) -> bool:
+    """将人工批准证据与当前实时工具绑定、执行主体和规范化参数摘要做精确核对。"""
+    if evidence.tenant_id != principal.tenant_id:
+        return False
+    if evidence.principal_fingerprint != principal.fingerprint():
+        return False
+    if evidence.args_digest != args_digest:
+        return False
+    scope = principal.resource_scope
+    expected_scope = (
+        f"{scope.scope_kind}:{scope.space_id or scope.project_id or scope.automation_id or scope.parent_run_id or principal.run_owner_id}"
+    )
+    if evidence.action_scope != expected_scope:
+        return False
+    if spec is not None:
+        if evidence.tool_name != spec.name:
+            return False
+        live_binding = spec.binding
+        expected_bver = live_binding.binding_version or f"{live_binding.resource_type or 'builtin'}:{spec.name}:v1"
+        if evidence.binding_version != expected_bver:
+            return False
+        if evidence.resource_type != live_binding.resource_type or evidence.resource_id != live_binding.resource_id:
+            return False
+        expected_cred = live_binding.credential_ref if live_binding.credential_ref is not None else f"principal:{principal.effective_principal_id}"
+        if evidence.credential_ref != expected_cred:
+            return False
+    if evidence.expires_at is not None:
+        try:
+            exp_str = evidence.expires_at[:-1] + "+00:00" if evidence.expires_at.endswith(("Z", "z")) else evidence.expires_at
+            exp_dt = datetime.fromisoformat(exp_str)
+            cur = now or shanghai_now()
+            if exp_dt.tzinfo is None and cur.tzinfo is not None:
+                cur = cur.replace(tzinfo=None)
+            elif exp_dt.tzinfo is not None and cur.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=None)
+            if exp_dt <= cur:
+                return False
+        except ValueError:
+            return False
+    return True
 
 _GrantFn = Callable[[AsyncSession, AgentRun, RunRuntimeSettings], Awaitable[dict[str, dict]]]
 _Settings = RunRuntimeSettings | None
@@ -45,7 +232,53 @@ def register_session_grant_provider(name: str, provider: _GrantFn) -> None:
 
 
 def _grant_key(i: dict) -> tuple[Any, ...]:
-    return ("mcp", i.get("connection_id"), i.get("remote_name"))
+    return (
+        i.get("resource_type") or "mcp",
+        i.get("resource_id") if i.get("resource_id") is not None else i.get("connection_id"),
+        i.get("tool_name") or i.get("remote_name"),
+    )
+
+
+def _is_valid_v2_session_grant(item: Any) -> bool:
+    """校验持久化会话放行记录是否具备完整的显式工具版本、主体、资源与边界绑定（拒绝缺字段旧证据）。"""
+    if not isinstance(item, Mapping):
+        return False
+    if item.get("grant_schema_version") != SESSION_GRANT_SCHEMA_VERSION:
+        return False
+    boundary = item.get("boundary")
+    return bool(
+        isinstance(item.get("tool_name"), str)
+        and item["tool_name"].strip()
+        and isinstance(item.get("binding_version"), str)
+        and item["binding_version"].strip()
+        and isinstance(item.get("principal_fingerprint"), str)
+        and item["principal_fingerprint"].strip()
+        and isinstance(item.get("resource_type"), str)
+        and item["resource_type"].strip()
+        and item.get("resource_id") is not None
+        and not isinstance(item.get("tenant_id"), bool)
+        and isinstance(item.get("tenant_id"), int)
+        and isinstance(boundary, Mapping)
+        and isinstance(boundary.get("scope_kind"), str)
+    )
+
+
+def _session_grant_matches_candidate(saved_item: Mapping[str, Any], candidate: Mapping[str, Any]) -> bool:
+    """严格按规范化工具名、绑定版本、主体指纹、租户、凭据引用、资源与边界匹配，禁止按展示名/别名单独放行。"""
+    if not _is_valid_v2_session_grant(saved_item) or not _is_valid_v2_session_grant(candidate):
+        return False
+    keys = (
+        "grant_schema_version",
+        "tool_name",
+        "binding_version",
+        "resource_type",
+        "resource_id",
+        "tenant_id",
+        "principal_fingerprint",
+        "credential_ref",
+        "boundary",
+    )
+    return all(saved_item.get(k) == candidate.get(k) for k in keys)
 
 
 async def _candidates(db: AsyncSession, run: AgentRun, active: RunRuntimeSettings) -> dict[str, dict]:
@@ -86,13 +319,19 @@ async def allowed_session_tools(db: AsyncSession, run: AgentRun, *, run_settings
         mode == SessionApprovalMode.ALLOW_ALL and (run.space_id is not None or not active.session_allow_all)
     ):
         return {}
-    saved = list(policy.get("tools") or ())
-    return {name: token for name, token in candidates.items() if token in saved}
+    saved = [item for item in (policy.get("tools") or ()) if _is_valid_v2_session_grant(item)]
+    return {
+        name: token
+        for name, token in candidates.items()
+        if any(_session_grant_matches_candidate(item, token) for item in saved)
+    }
 
 
 async def is_session_tool_allowed(db: AsyncSession, run: AgentRun, tool_name: str, *, token: dict | None = None, run_settings: _Settings = None) -> bool:
     allowed = await allowed_session_tools(db, run, run_settings=run_settings)
-    return (allowed.get(tool_name) == token) if token is not None else (tool_name in allowed)
+    if tool_name not in allowed:
+        return False
+    return _session_grant_matches_candidate(allowed[tool_name], token) if token is not None else True
 
 
 async def prepare_session_grant(db: AsyncSession, run: AgentRun, actions: list[dict], scope: SessionApprovalScope, *, run_settings: _Settings = None) -> dict:
@@ -197,7 +436,11 @@ def _normalize_actions(raw_actions: Any) -> list[dict[str, Any]]:
     for raw in raw_actions:
         if not isinstance(raw, dict) or not (isinstance(raw.get("name"), str) and raw["name"]) or not (isinstance(raw.get("call_id"), str) and raw["call_id"]):
             raise ValueError("审批动作缺少有效的工具名称或调用 ID")
-        extra = {k: raw[k] for k in ("preview", "display_name", "call_kind", "resource_id", "connection_id", "remote_name") if raw.get(k) is not None}
+        extra = {
+            k: raw[k]
+            for k in ("preview", "display_name", "call_kind", "resource_id", "connection_id", "remote_name", "binding")
+            if raw.get(k) is not None
+        }
         out.append({"name": raw["name"], "call_id": raw["call_id"], **extra})
     return out
 
@@ -274,7 +517,6 @@ class ToolApprovalInterruptHandler:
         *,
         interrupt_allowed_names: AbstractSet[str],
     ) -> bool:
-        del db
         if (
             kind != self.kind
             or interrupt.state != InterruptState.RESOLVED
@@ -284,12 +526,36 @@ class ToolApprovalInterruptHandler:
             or checkpoint_id != run.checkpoint_id
         ):
             return False
+        if db is not None:
+            facts = await resolve_run_policy_facts(db, run)
+            if not facts.principal_active:
+                return False
+            principal = facts.principal
+        else:
+            principal = build_execution_principal_from_run(run)
         with suppress(ValueError):
             actual, saved = _normalize_actions(raw_payload.get("actions")), list((interrupt.payload or {}).get("actions") or [])
-            return len(actual) == len(saved) and all(
-                a["call_id"] == s.get("call_id") and a["name"] == s.get("name") and a["name"] in interrupt_allowed_names
-                for a, s in zip(actual, saved, strict=True)
-            )
+            if len(actual) != len(saved):
+                return False
+            for a, s in zip(actual, saved, strict=True):
+                if a["call_id"] != s.get("call_id") or a["name"] != s.get("name") or a["name"] not in interrupt_allowed_names:
+                    return False
+                saved_ev = ApprovedActionEvidence.from_binding_dict(interrupt.id, a["call_id"], s.get("binding"))
+                actual_ev = ApprovedActionEvidence.from_binding_dict(interrupt.id, a["call_id"], a.get("binding"))
+                if saved_ev is None or actual_ev is None:
+                    return False
+                if saved_ev != actual_ev:
+                    return False
+                if saved_ev.tool_name != a["name"]:
+                    return False
+                if not verify_action_approval_evidence(
+                    saved_ev,
+                    spec=None,
+                    principal=principal,
+                    args_digest=actual_ev.args_digest,
+                ):
+                    return False
+            return True
         return False
 
     async def before_resume(self, db: AsyncSession, run: AgentRun, interrupt: RunInterrupt, *, lease_token: str) -> None:
