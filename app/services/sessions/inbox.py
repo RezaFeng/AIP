@@ -39,7 +39,7 @@ from app.services.agents.service import (
     resolve_direct_agent_workspace_mode,
 )
 from app.services.projects.service import get_owned_project_summary
-from app.services.runs.hooks import register_run_inbox_delivery_provider
+from app.services.runs.hooks import register_run_inbox_ack_provider, register_run_inbox_delivery_provider
 from app.services.runs.lifecycle import (
     TERMINAL_STATES,
     PostCommitSignals,
@@ -248,8 +248,8 @@ def format_inbox_wakeup_envelope(events: Sequence[SessionInboxEvent]) -> str:
     return text
 
 
-async def consume_running_inbox_events(db: AsyncSession, run: AgentRun) -> list[dict[str, Any]]:
-    """RunInboxDeliveryProvider：主运行处于 RUNNING 时，在下一步推理前原子消费该 thread_id 所有到期 pending 事件。"""
+async def peek_running_inbox_events(db: AsyncSession, run: AgentRun) -> list[dict[str, Any]]:
+    """RunInboxDeliveryProvider（只读）：主运行处于 RUNNING 时，在模型调用前只读窥视到期 pending 事件，绝不在模型调用前落库消费。"""
     if run.parent_run_id is not None or run.session_id is None or run.state != RunState.RUNNING:
         return []
     now = shanghai_now(naive=True)
@@ -278,38 +278,42 @@ async def consume_running_inbox_events(db: AsyncSession, run: AgentRun) -> list[
         )
     )
     if session_cancelled_at is not None:
-        stale_ids = [
-            ev.id
+        pending_rows = [
+            ev
             for ev in pending_rows
-            if ev.create_time is not None and ev.create_time <= session_cancelled_at
+            if ev.create_time is None or ev.create_time > session_cancelled_at
         ]
-        if stale_ids:
-            await db.execute(
-                update(SessionInboxEvent)
-                .where(
-                    SessionInboxEvent.id.in_(stale_ids),
-                    SessionInboxEvent.state == INBOX_STATE_PENDING,
-                    SessionInboxEvent.is_deleted == 0,
-                )
-                .values(
-                    state=INBOX_STATE_EXPIRED,
-                    lease_token=None,
-                    lease_expires_at=None,
-                    update_time=now,
-                )
-                .execution_options(synchronize_session=False)
-            )
-            stale_set = set(stale_ids)
-            pending_rows = [ev for ev in pending_rows if ev.id not in stale_set]
-            if not pending_rows:
-                return []
-    candidate_ids = [ev.id for ev in pending_rows]
-    consumed_ids = set(
+        if not pending_rows:
+            return []
+    return [
+        {
+            "id": ev.id,
+            "source_kind": ev.source_kind,
+            "source_run_id": ev.source_run_id,
+            "session_id": ev.session_id,
+            "thread_id": ev.thread_id,
+            "payload": dict(ev.payload or {}),
+            "summary": format_inbox_event_summary(ev),
+            "created_at": (ev.create_time or now).isoformat(),
+        }
+        for ev in pending_rows
+    ]
+
+
+async def ack_running_inbox_events(db: AsyncSession, run: AgentRun, event_ids: Sequence[str]) -> int:
+    """RunInboxAckProvider：与步骤提交同事务原子确认已注入模型的收件箱事件，CAS 失败随事务整体回滚。"""
+    target_ids = [eid for eid in dict.fromkeys(event_ids) if eid]
+    if not target_ids or run.parent_run_id is not None or run.session_id is None:
+        return 0
+    now = shanghai_now(naive=True)
+    consumed_ids = list(
         (
             await db.scalars(
                 update(SessionInboxEvent)
                 .where(
-                    SessionInboxEvent.id.in_(candidate_ids),
+                    SessionInboxEvent.id.in_(target_ids),
+                    SessionInboxEvent.thread_id == run.thread_id,
+                    SessionInboxEvent.session_id == run.session_id,
                     SessionInboxEvent.state == INBOX_STATE_PENDING,
                     SessionInboxEvent.is_deleted == 0,
                 )
@@ -325,26 +329,18 @@ async def consume_running_inbox_events(db: AsyncSession, run: AgentRun) -> list[
             )
         ).all()
     )
-    if not consumed_ids:
+    if consumed_ids:
+        await bump_blackboard_revision(session_id=run.session_id, project_id=run.project_id)
+    return len(consumed_ids)
+
+
+async def consume_running_inbox_events(db: AsyncSession, run: AgentRun) -> list[dict[str, Any]]:
+    """组合只读窥视与原子确认（供独立调用方/测试使用；主循环使用 peek + step-commit 同事务 ack）。"""
+    items = await peek_running_inbox_events(db, run)
+    if not items:
         return []
-    delivered: list[dict[str, Any]] = []
-    for ev in pending_rows:
-        if ev.id not in consumed_ids:
-            continue
-        delivered.append(
-            {
-                "id": ev.id,
-                "source_kind": ev.source_kind,
-                "source_run_id": ev.source_run_id,
-                "session_id": ev.session_id,
-                "thread_id": ev.thread_id,
-                "payload": dict(ev.payload or {}),
-                "summary": format_inbox_event_summary(ev),
-                "created_at": (ev.create_time or now).isoformat(),
-            }
-        )
-    await bump_blackboard_revision(session_id=run.session_id, project_id=run.project_id)
-    return delivered
+    acked = await ack_running_inbox_events(db, run, [str(item["id"]) for item in items])
+    return items if acked > 0 else []
 
 
 async def claim_due_session_inbox_batch(
@@ -784,4 +780,5 @@ async def execute_session_inbox_wakeup(
 
 def register_inbox_plugins() -> None:
     """幂等注册会话反应式收件箱运行态直投消费提供方。"""
-    register_run_inbox_delivery_provider(INBOX_PLUGIN_NAME, consume_running_inbox_events)
+    register_run_inbox_delivery_provider(INBOX_PLUGIN_NAME, peek_running_inbox_events)
+    register_run_inbox_ack_provider(INBOX_PLUGIN_NAME, ack_running_inbox_events)

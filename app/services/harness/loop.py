@@ -31,7 +31,7 @@ from pydantic_ai.capabilities import (
     WrapOutputProcessHandler,
     WrapToolExecuteHandler,
 )
-from pydantic_ai.exceptions import ApprovalRequired, RetryModelRequest
+from pydantic_ai.exceptions import ApprovalRequired, RetryModelRequest, UsageLimitExceeded
 from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
@@ -93,6 +93,7 @@ from app.services.providers.dialects import ModelRetryWindowExpired, classify_mo
 from app.services.providers.gateway import MODEL_RETRY_WINDOW_SECONDS, model_retry_hint
 from app.services.runs.hooks import (
     RunSourceRecord,
+    iter_run_inbox_ack_providers,
     iter_run_inbox_delivery_providers,
     iter_run_source_extraction_listeners,
     iter_wire_request_enrichers,
@@ -100,6 +101,7 @@ from app.services.runs.hooks import (
 from app.services.runs.interrupts import build_native_ask_user_result
 from app.services.runs.lifecycle import (
     AttemptRef,
+    RunConflictError,
     commit_run_step,
     flush_post_commit_signals,
     peek_run_steering,
@@ -762,6 +764,7 @@ class HarnessDeps:
     pending_steer_ids: list[str] = field(default_factory=list)
     pending_steer_items: list[dict[str, Any]] = field(default_factory=list)
     pending_inbox_messages: list[ModelRequest] = field(default_factory=list)
+    pending_inbox_ids: list[str] = field(default_factory=list)
     pending_resume_context_messages: list[ModelRequest] = field(default_factory=list)
     current_execution_phase: str | None = None
     unavailable_tools: set[str] = field(default_factory=set)
@@ -864,10 +867,11 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
         wire_enrichers = iter_wire_request_enrichers()
         current_run: AgentRun | None = None
         deps.pending_inbox_messages = []
+        deps.pending_inbox_ids = []
         if inbox_providers:
             inbox_items: list[dict[str, Any]] = []
             try:
-                async with deps.sessions.begin() as db:
+                async with deps.sessions() as db:
                     current_run = await db.get(AgentRun, cfg.run_id)
                     if current_run is not None:
                         for provider in inbox_providers:
@@ -875,15 +879,18 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
                             if delivered:
                                 inbox_items.extend(delivered)
             except Exception as exc:
-                logger.warning("运行期收件箱直投失败 run_id={} error_type={}", cfg.run_id, type(exc).__name__)
+                logger.warning("运行期收件箱只读窥视失败 run_id={} error_type={}", cfg.run_id, type(exc).__name__)
             for idx, item in enumerate(inbox_items):
                 if not isinstance(item, Mapping):
                     continue
-                ev_id = str(item.get("id") or f"step-{deps.current_model_step}-{idx}")
+                raw_ev_id = item.get("id")
+                ev_id = str(raw_ev_id) if isinstance(raw_ev_id, str) and raw_ev_id else f"step-{deps.current_model_step}-{idx}"
                 msg_id = f"inbox:{ev_id}"
                 if msg_id in existing_ids:
                     continue
                 existing_ids.add(msg_id)
+                if isinstance(raw_ev_id, str) and raw_ev_id:
+                    deps.pending_inbox_ids.append(raw_ev_id)
                 deps.pending_inbox_messages.append(
                     ModelRequest(
                         parts=[UserPromptPart(content=_format_inbox_event_content(item))],
@@ -984,9 +991,26 @@ async def _evaluate_action_batch_approval(
         )
         interrupt_on = deps.resolved_toolset.interrupt_on
         tool_specs = deps.resolved_toolset.tool_specs
+        tool_aliases = deps.resolved_toolset.aliases
+        unconfirmed_writes = deps.state.unconfirmed_writes
         approval_ids: set[str] = set()
         for tc in action_calls:
-            if interrupt_on.get(tc.tool_name) and tc.tool_call_id not in deps.approved_call_ids and tc.tool_name not in deps.session_allowed_names:
+            if tc.tool_call_id in deps.approved_call_ids:
+                continue
+            resolved_name = tool_aliases.get(tc.tool_name, tc.tool_name)
+            matches_unconfirmed_write = any(
+                isinstance(entry, Mapping)
+                and (
+                    (entry.get("call_id") and entry.get("call_id") == tc.tool_call_id)
+                    or (entry.get("name") and entry.get("name") in (tc.tool_name, resolved_name))
+                )
+                for entry in unconfirmed_writes
+            )
+            if matches_unconfirmed_write:
+                # 故障转移后未确认写操作的内核硬门控：绝不允许 session_allowed_names 或 auto_approve 旁路自动重放
+                approval_ids.add(tc.tool_call_id)
+                continue
+            if interrupt_on.get(tc.tool_name) and tc.tool_name not in deps.session_allowed_names:
                 spec = tool_specs.get(tc.tool_name)
                 # MCP 工具已在 allowed_session_tools() 中过滤掉含 UNTRUSTED_TOOL/CALLER/DEPLOYMENT 等硬约束项，
                 # 不在 session_allowed_names 中的 MCP 工具绝不允许由 auto_approve 旁路放行。
@@ -996,6 +1020,18 @@ async def _evaluate_action_batch_approval(
         result = (frozenset(), frozen) if approval_ids and deny_unapproved else (frozen, frozenset())
         deps._approval_batch = (batch_key, result[0], result[1])
         return result
+
+
+async def evaluate_completion_guard_step(
+    state: HarnessState,
+    completion_guard: Callable[[], Awaitable[str | None]] | None,
+) -> str | None:
+    """完成守卫唯一判定入口：供主循环 wrap_output_process 与故障转移后候选输出核验共享，杜绝双实现漂移。"""
+    if completion_guard is None or state.completion_guard_retries >= 1:
+        return None
+    state.completion_guard_retries += 1
+    correction = await completion_guard()
+    return correction.strip() if correction and correction.strip() else None
 
 
 class ToolGovernanceCapability(AbstractCapability[HarnessDeps]):
@@ -1011,6 +1047,19 @@ class ToolGovernanceCapability(AbstractCapability[HarnessDeps]):
         action_calls = [tc for tc in all_calls if not deps.is_control_tool(tc.tool_name)]
         if ctx.tool_call_approved:
             deps.approved_call_ids.add(call.tool_call_id)
+            if deps.state.unconfirmed_writes:
+                resolved_name = deps.resolved_toolset.aliases.get(call.tool_name, call.tool_name)
+                deps.state.unconfirmed_writes = [
+                    entry
+                    for entry in deps.state.unconfirmed_writes
+                    if not (
+                        isinstance(entry, Mapping)
+                        and (
+                            entry.get("call_id") == call.tool_call_id
+                            or entry.get("name") in (call.tool_name, resolved_name)
+                        )
+                    )
+                ]
         if not is_control:
             if call.tool_name in deps.unavailable_tools:
                 return ToolDenied("当前工具暂不可用，请改用其他可用工具或直接说明受阻原因。")
@@ -1057,11 +1106,10 @@ class ToolGovernanceCapability(AbstractCapability[HarnessDeps]):
         self, ctx: AgentRunContext[HarnessDeps], *, output_context: OutputContext, output: Any, handler: WrapOutputProcessHandler
     ) -> Any:
         deps = ctx.deps
-        if isinstance(output, str) and output.strip() and deps.completion_guard is not None and deps.state.completion_guard_retries < 1:
-            deps.state.completion_guard_retries += 1
-            correction = await deps.completion_guard()
-            if correction and correction.strip():
-                raise ModelRetry(correction.strip())
+        if isinstance(output, str) and output.strip():
+            correction = await evaluate_completion_guard_step(deps.state, deps.completion_guard)
+            if correction:
+                raise ModelRetry(correction)
         return await handler(output)
 
 
@@ -1154,6 +1202,7 @@ async def run_harness_loop(
     can_yield_for_drain: Callable[[], bool] | None = None,
     suppress_run_started: bool = False,
     initial_run_checkpoint_id: str | None = None,
+    prior_model_calls: int = 0,
 ) -> LoopOutcome:
     """基于 pydantic_ai.Agent.iter() + 原生 Harness 能力（Compaction / DetectLoops / Planning / AskUser）的主循环。"""
     cfg, state, tb = deps.run_config, deps.state, deps.resolved_toolset
@@ -1302,6 +1351,7 @@ async def run_harness_loop(
                 db,
                 deps.attempt.run_id,
                 deps.attempt,
+                expected_checkpoint_id=run_checkpoint_id,
                 model_calls_delta=d_req,
                 tool_calls_delta=d_tool,
                 total_tokens_delta=d_tok,
@@ -1318,76 +1368,89 @@ async def run_harness_loop(
             recorded_usage[5] += d_out
             recorded_usage[6] += d_reason
 
+    step_commit_failed = False
+
     async def _commit_snapshot(
         node_name: str,
         *,
         usage: Any = None,
         ack_steer_ids: Sequence[str] = (),
         acked_steer_items: Sequence[Mapping[str, Any]] = (),
+        ack_inbox_ids: Sequence[str] = (),
     ) -> str:
-        nonlocal last_cp_id, run_checkpoint_id, step_index
+        nonlocal last_cp_id, run_checkpoint_id, step_index, step_commit_failed
         next_step = step_index + 1
         # 1. 事务外通过工作线程完成未缓存消息序列化与 SHA-256 哈希，不阻塞主事件循环与数据库行锁
         pre_items = await prepare_serialized_messages(state)
         d_req, d_tool, d_tok, d_in, d_cached, d_out, d_reason = _compute_usage_deltas(usage)
 
-        async with deps.sessions.begin() as db:
-            # 2. 事务前半段先落盘分块与步骤快照（不触碰 yp_agent_run 行锁）
-            snap = await save_step_snapshot(
-                db,
-                thread_id=cfg.thread_id,
-                run_id=cfg.run_id,
-                owner_id=cfg.owner_id,
-                node_name=node_name,
-                step_index=next_step,
-                state=state,
-                lease_token=None,
-                pre_serialized_items=pre_items,
-                parent_checkpoint_id=last_cp_id,
-                metadata=snapshot_meta,
-                tenant_id=deps.attempt.tenant_id,
-            )
-            # 3. 事务最末尾紧贴 COMMIT 通过运行领域 commit_run_step 原子推进检查点/用量/引导确认与 AttemptRef 围栏
-            if deps.attempt.token:
-                acked_count = await commit_run_step(
+        try:
+            async with deps.sessions.begin() as db:
+                # 2. 事务前半段先落盘分块与步骤快照（不触碰 yp_agent_run 行锁）
+                snap = await save_step_snapshot(
                     db,
-                    deps.attempt,
-                    snapshot_id=snap.id,
-                    expected_prev_checkpoint_id=run_checkpoint_id,
-                    now=shanghai_now(naive=True),
-                    ack_steer_ids=ack_steer_ids,
-                    model_calls_delta=d_req,
-                    tool_calls_delta=d_tool,
-                    total_tokens_delta=d_tok,
-                    input_tokens_delta=d_in,
-                    cached_input_tokens_delta=d_cached,
-                    output_tokens_delta=d_out,
-                    reasoning_tokens_delta=d_reason,
+                    thread_id=cfg.thread_id,
+                    run_id=cfg.run_id,
+                    owner_id=cfg.owner_id,
+                    node_name=node_name,
+                    step_index=next_step,
+                    state=state,
+                    lease_token=None,
+                    pre_serialized_items=pre_items,
+                    parent_checkpoint_id=last_cp_id,
+                    metadata=snapshot_meta,
+                    tenant_id=deps.attempt.tenant_id,
                 )
-                if acked_count > 0 and acked_steer_items and (source_listeners := iter_run_source_extraction_listeners()):
-                    current_run = await db.get(AgentRun, cfg.run_id)
-                    sources = [
-                        RunSourceRecord(
-                            source_type="user_steering",
-                            source_id=str(item.get("id") or ""),
-                            text=str(item.get("content") or ""),
-                            run_id=cfg.run_id,
-                            thread_id=cfg.thread_id,
-                            source_version=cfg.run_id,
-                            extra={
-                                "sender_user_id": item.get("sender_user_id"),
-                                "sender_name": item.get("sender_name"),
-                            },
-                        )
-                        for item in acked_steer_items
-                        if isinstance(item.get("content"), str) and item["content"].strip()
-                    ]
-                    if sources:
-                        for listener in source_listeners:
-                            try:
-                                await listener(db, current_run, sources)
-                            except Exception as exc:
-                                logger.warning("引导来源提炼监听回调失败 run_id={} error_type={}", cfg.run_id, type(exc).__name__)
+                # 2b. 同事务原子确认已注入模型的收件箱事件；若后续 commit_run_step CAS 失败则随整事务回滚
+                if ack_inbox_ids and (inbox_ack_providers := iter_run_inbox_ack_providers()):
+                    current_run_for_inbox = await db.get(AgentRun, cfg.run_id)
+                    if current_run_for_inbox is not None:
+                        for ack_provider in inbox_ack_providers:
+                            await ack_provider(db, current_run_for_inbox, ack_inbox_ids)
+                # 3. 事务最末尾紧贴 COMMIT 通过运行领域 commit_run_step 原子推进检查点/用量/引导确认与 AttemptRef 围栏
+                if deps.attempt.token:
+                    acked_count = await commit_run_step(
+                        db,
+                        deps.attempt,
+                        snapshot_id=snap.id,
+                        expected_prev_checkpoint_id=run_checkpoint_id,
+                        now=shanghai_now(naive=True),
+                        ack_steer_ids=ack_steer_ids,
+                        model_calls_delta=d_req,
+                        tool_calls_delta=d_tool,
+                        total_tokens_delta=d_tok,
+                        input_tokens_delta=d_in,
+                        cached_input_tokens_delta=d_cached,
+                        output_tokens_delta=d_out,
+                        reasoning_tokens_delta=d_reason,
+                    )
+                    if acked_count > 0 and acked_steer_items and (source_listeners := iter_run_source_extraction_listeners()):
+                        current_run = await db.get(AgentRun, cfg.run_id)
+                        sources = [
+                            RunSourceRecord(
+                                source_type="user_steering",
+                                source_id=str(item.get("id") or ""),
+                                text=str(item.get("content") or ""),
+                                run_id=cfg.run_id,
+                                thread_id=cfg.thread_id,
+                                source_version=cfg.run_id,
+                                extra={
+                                    "sender_user_id": item.get("sender_user_id"),
+                                    "sender_name": item.get("sender_name"),
+                                },
+                            )
+                            for item in acked_steer_items
+                            if isinstance(item.get("content"), str) and item["content"].strip()
+                        ]
+                        if sources:
+                            for listener in source_listeners:
+                                try:
+                                    await listener(db, current_run, sources)
+                                except Exception as exc:
+                                    logger.warning("引导来源提炼监听回调失败 run_id={} error_type={}", cfg.run_id, type(exc).__name__)
+        except RunConflictError:
+            step_commit_failed = True
+            raise
         step_index = next_step
         recorded_usage[0] += d_req
         recorded_usage[1] += d_tool
@@ -1423,6 +1486,11 @@ async def run_harness_loop(
         "parent_run_id": cfg.parent_run_id,
         "automation_id": cfg.automation_id,
     }
+    effective_request_limit: int | None = None
+    if cfg.request_limit is not None:
+        effective_request_limit = int(cfg.request_limit) - max(0, int(prior_model_calls))
+        if effective_request_limit <= 0:
+            raise UsageLimitExceeded("运行累计模型请求次数已达上限")
     try:
         with run_trace_context(cfg.trace_id, cfg.parent_run_id):
             async with agent.iter(
@@ -1430,7 +1498,7 @@ async def run_harness_loop(
                 deps=deps,
                 message_history=list(state.messages),
                 deferred_tool_results=deferred_results,
-                usage_limits=UsageLimits(request_limit=cfg.request_limit),
+                usage_limits=UsageLimits(request_limit=effective_request_limit),
                 timeout=run_timeout_seconds,
                 metadata=trace_metadata,
             ) as agent_run:
@@ -1513,7 +1581,9 @@ async def run_harness_loop(
                         state.messages = list(history)
                         seen_steer_ids, deps.pending_steer_ids = list(deps.pending_steer_ids), []
                         seen_steer_items, deps.pending_steer_items = list(deps.pending_steer_items), []
+                        seen_inbox_ids, deps.pending_inbox_ids = list(deps.pending_inbox_ids), []
                         acked_steer_total += len(seen_steer_ids)
+                        acked_inbox_seq += len(seen_inbox_ids)
                         last_resp = state.messages[-1] if state.messages and isinstance(state.messages[-1], ModelResponse) else None
                         invalid_calls = (last_resp.provider_details or {}).get("invalid_tool_calls") if last_resp is not None else None
                         if last_resp is not None and (last_resp.tool_calls or invalid_calls):
@@ -1530,6 +1600,7 @@ async def run_harness_loop(
                                     {
                                         "call_id": tc.tool_call_id,
                                         "name": resolved_name,
+                                        "args": tc.args_as_dict(),
                                         "unsafe_write": unsafe_write,
                                     }
                                 )
@@ -1542,6 +1613,7 @@ async def run_harness_loop(
                             usage=active_usage,
                             ack_steer_ids=seen_steer_ids,
                             acked_steer_items=seen_steer_items,
+                            ack_inbox_ids=seen_inbox_ids,
                         )
                         bridge.reset_step_text()
 
@@ -1600,7 +1672,7 @@ async def run_harness_loop(
         raise
     finally:
         with suppress(asyncio.CancelledError, Exception):
-            if active_usage is not None:
+            if active_usage is not None and not step_commit_failed and not isinstance(close_err, RunConflictError):
                 async with deps.sessions.begin() as db:
                     await _flush_usage(db, active_usage)
         with suppress(asyncio.CancelledError, Exception):

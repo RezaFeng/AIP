@@ -57,7 +57,7 @@ from app.services.harness.context import (
     build_user_prompt_content,
     decode_step_cursor,
     load_harness_state,
-    load_latest_thread_snapshot,
+    load_prior_committed_snapshot,
     load_step_snapshot,
     persist_closed_interrupted_snapshot,
     save_step_snapshot,
@@ -67,6 +67,7 @@ from app.services.harness.loop import (
     HarnessDeps,
     LoopOutcome,
     ModelOutputLimitExceeded,
+    evaluate_completion_guard_step,
     run_harness_loop,
 )
 from app.services.harness.prompts import UntrustedDocument, build_untrusted_context_message
@@ -628,6 +629,10 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
             snapshot = await load_step_snapshot(db, ctx.run.checkpoint_id, thread_id=ctx.thread_id)
             if snapshot is None or snapshot.run_id != ctx.run_id or not isinstance(snapshot.pending_interrupt_json, dict):
                 return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "checkpoint_mismatch", redis_enabled=ctx.settings.run.redis_enabled)
+            try:
+                decode_step_cursor(snapshot)
+            except UnsupportedCursorVersionError:
+                return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "checkpoint_error", redis_enabled=ctx.settings.run.redis_enabled)
             pending_json = dict(snapshot.pending_interrupt_json)
             raw_kind, raw_payload = pending_json.get("kind"), pending_json.get("raw_payload")
             if not isinstance(raw_kind, str) or not isinstance(raw_payload, Mapping):
@@ -751,6 +756,38 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
                             has_unsafe_write = True
                             break
                 if has_unsafe_write:
+                    tool_aliases = ctx.resolved_toolset.aliases
+                    tool_specs = ctx.resolved_toolset.tool_specs
+                    existing_unconfirmed = {
+                        (str(e.get("call_id") or ""), str(e.get("name") or ""))
+                        for e in drain_state.unconfirmed_writes
+                        if isinstance(e, Mapping)
+                    }
+                    cursor_pending_by_id = {
+                        str(item.get("call_id") or ""): item
+                        for item in decoded_cursor.pending_tool_calls
+                        if isinstance(item, Mapping)
+                    }
+                    for tc in last_resp.tool_calls:
+                        resolved_name = tool_aliases.get(tc.tool_name, tc.tool_name)
+                        spec = tool_specs.get(resolved_name) or tool_specs.get(tc.tool_name)
+                        planned_item = cursor_pending_by_id.get(tc.tool_call_id)
+                        is_unsafe = (
+                            bool(planned_item.get("unsafe_write", True))
+                            if planned_item is not None
+                            else (spec is None or spec.effect == ToolEffect.WRITE or spec.recovery == RecoveryPolicy.MANUAL)
+                        )
+                        if is_unsafe:
+                            key = (tc.tool_call_id, resolved_name)
+                            if key not in existing_unconfirmed:
+                                existing_unconfirmed.add(key)
+                                drain_state.unconfirmed_writes.append(
+                                    {
+                                        "call_id": tc.tool_call_id,
+                                        "name": resolved_name,
+                                        "args": tc.args_as_dict(),
+                                    }
+                                )
                     drain_state.messages.append(
                         ModelRequest(
                             parts=[
@@ -783,15 +820,7 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
 
     base_state: HarnessState | None = None
     async with ctx.sessions() as db:
-        expected_checkpoint_id = await read_committed_checkpoint(db, ctx.run)
-        if ctx.run.space_id is not None:
-            snapshot = await load_step_snapshot(db, expected_checkpoint_id, thread_id=ctx.thread_id) if expected_checkpoint_id is not None else None
-        else:
-            snapshot = (
-                await load_step_snapshot(db, expected_checkpoint_id, thread_id=ctx.thread_id)
-                if expected_checkpoint_id is not None
-                else await load_latest_thread_snapshot(db, ctx.thread_id)
-            )
+        expected_checkpoint_id, snapshot = await load_prior_committed_snapshot(db, ctx.run)
         if snapshot is not None:
             base_state = await load_harness_state(db, snapshot)
         prior_filters = [
@@ -1073,6 +1102,7 @@ async def run_loop(
             can_yield_for_drain=_can_yield_for_drain,
             suppress_run_started=prepared.resumed_from_drain,
             initial_run_checkpoint_id=ctx.run.checkpoint_id,
+            prior_model_calls=max(0, int(ctx.run.model_call_count or 0)),
         ),
         cancel_watcher=cancel_watcher,
     )
@@ -1222,20 +1252,30 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
             final_result = await acknowledge_cancel(db, ctx.run_id, ctx.attempt)
         else:
             if outcome.checkpoint_id:
+                prev_cursor = outcome.state.cursor if isinstance(outcome.state.cursor, Mapping) else {}
                 completed_state_json = {
                     **outcome.state.to_state_json(),
                     "cursor": StepCursor(
                         phase=CursorPhase.COMPLETED,
+                        acked_steer_count=max(0, int(prev_cursor.get("acked_steer_count") or 0)),
+                        acked_inbox_seq=max(0, int(prev_cursor.get("acked_inbox_seq") or 0)),
+                        model_steps_used=max(0, int(prev_cursor.get("model_steps_used") or 0)),
                         completion_guard_retries=outcome.state.completion_guard_retries,
                         guard_checked=True,
                     ).to_dict(),
                 }
-                await db.execute(
+                snap_update = await db.execute(
                     update(RunStepSnapshot)
-                    .where(RunStepSnapshot.id == outcome.checkpoint_id, RunStepSnapshot.run_id == ctx.run_id)
+                    .where(
+                        RunStepSnapshot.id == outcome.checkpoint_id,
+                        RunStepSnapshot.run_id == ctx.run_id,
+                        RunStepSnapshot.is_deleted == 0,
+                    )
                     .values(node_name="completed", state_json=completed_state_json)
                     .execution_options(synchronize_session=False)
                 )
+                if snap_update.rowcount != 1:
+                    raise RunConflictError("候选步骤快照不存在或已失效，拒绝完成运行")
             final_result = await complete_run(
                 db,
                 ctx.run_id,
@@ -1315,13 +1355,11 @@ async def execute_text_run(
                 prepared.resumed_cursor.phase == CursorPhase.CANDIDATE_OUTPUT
                 and not prepared.resumed_cursor.guard_checked
                 and completion_guards
-                and prepared.state.completion_guard_retries < 1
             ):
-                prepared.state.completion_guard_retries += 1
-                correction = await check_completion_guards()
-                if correction and correction.strip():
+                correction = await evaluate_completion_guard_step(prepared.state, check_completion_guards)
+                if correction:
                     need_loop_retry = True
-                    prepared.state.messages.append(ModelRequest.user_text_prompt(correction.strip()))
+                    prepared.state.messages.append(ModelRequest.user_text_prompt(correction))
                     prepared.state.cursor = StepCursor(
                         phase=CursorPhase.BEFORE_MODEL,
                         acked_steer_count=prepared.resumed_cursor.acked_steer_count,

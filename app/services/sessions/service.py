@@ -1573,9 +1573,9 @@ async def rewind_agent_session(
             if snap is not None:
                 restored_checkpoint_id = snap.id
                 break
-    if restored_checkpoint_id is None:
-        latest_snap = await load_latest_thread_snapshot(db, session.thread_id)
-        restored_checkpoint_id = latest_snap.id if latest_snap is not None else None
+    if restored_checkpoint_id is None and not kept_root_runs:
+        seed_snap = await load_latest_thread_snapshot(db, session.thread_id, node_names=("seed",))
+        restored_checkpoint_id = seed_snap.id if seed_snap is not None else None
 
     result = await db.execute(
         update(AgentSession)

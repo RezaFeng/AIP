@@ -49,7 +49,7 @@ CANCELLED_CONTEXT_NOTE = (
 )
 _DETACHED_TOOL_NOTE = "[本轮委派的子代理已转为后台异步继续执行；其最新运行状态与已完成结果会通过会话共享黑板自动同步。]"
 _INTERRUPTED_TOOL_NOTE = "[该工具调用因上一轮运行中止未完成执行；请先核实沙箱或外部状态后再决定后续操作。]"
-_STATE_KEYS = ("active_skill_state", "completion_guard_retries", "liveness_state")
+_STATE_KEYS = ("active_skill_state", "completion_guard_retries", "liveness_state", "unconfirmed_writes")
 _CHUNK_QUERY_BATCH_SIZE = 400
 
 
@@ -131,11 +131,20 @@ class HarnessState:
     active_skill_state: dict[str, Any] = field(default_factory=dict)
     completion_guard_retries: int = 0
     liveness_state: dict[str, Any] = field(default_factory=dict)
+    unconfirmed_writes: list[dict[str, Any]] = field(default_factory=list)
     cursor: dict[str, Any] | None = None
     _serialization_cache: dict[int, tuple[ModelMessage, str, str]] = field(default_factory=dict, repr=False, compare=False)
 
     def to_state_json(self) -> dict[str, Any]:
-        payload = {k: (dict(v) if isinstance(v, dict) else v) for k in _STATE_KEYS for v in (getattr(self, k),)}
+        payload: dict[str, Any] = {}
+        for k in _STATE_KEYS:
+            v = getattr(self, k)
+            if isinstance(v, dict):
+                payload[k] = dict(v)
+            elif isinstance(v, list):
+                payload[k] = [dict(item) if isinstance(item, dict) else item for item in v]
+            else:
+                payload[k] = v
         if self.cursor is not None:
             payload["cursor"] = dict(self.cursor)
         return payload
@@ -158,11 +167,14 @@ class HarnessState:
         raw = snapshot.state_json if isinstance(snapshot.state_json, dict) else {}
         resolved_messages = list(messages) if messages is not None else resolve_snapshot_messages(snapshot, chunks_by_seq)
         raw_cursor = raw.get("cursor")
+        raw_unconfirmed = raw.get("unconfirmed_writes")
+        unconfirmed = [dict(item) for item in raw_unconfirmed if isinstance(item, Mapping)] if isinstance(raw_unconfirmed, list) else []
         return cls(
             messages=resolved_messages,
             active_skill_state=dict(raw.get("active_skill_state") or {}),
             completion_guard_retries=int(raw.get("completion_guard_retries") or 0),
             liveness_state=dict(raw.get("liveness_state") or {}),
+            unconfirmed_writes=unconfirmed,
             cursor=dict(raw_cursor) if isinstance(raw_cursor, dict) else None,
         )
 
@@ -535,13 +547,50 @@ async def load_step_snapshot(db: AsyncSession, checkpoint_id: str, *, thread_id:
     return None if (snap is None or snap.is_deleted != 0 or (thread_id is not None and snap.thread_id != thread_id)) else snap
 
 
-async def load_latest_thread_snapshot(db: AsyncSession, thread_id: str, *, run_ids: Sequence[str] | None = None) -> RunStepSnapshot | None:
+async def load_latest_thread_snapshot(
+    db: AsyncSession,
+    thread_id: str,
+    *,
+    run_ids: Sequence[str] | None = None,
+    node_names: Sequence[str] | None = None,
+) -> RunStepSnapshot | None:
     stmt = select(RunStepSnapshot).where(RunStepSnapshot.thread_id == thread_id, RunStepSnapshot.is_deleted == 0)
     if run_ids is not None:
         if not run_ids:
             return None
         stmt = stmt.where(RunStepSnapshot.run_id.in_(list(run_ids)))
+    if node_names is not None:
+        if not node_names:
+            return None
+        stmt = stmt.where(RunStepSnapshot.node_name.in_(list(node_names)))
     return await db.scalar(stmt.order_by(RunStepSnapshot.create_time.desc(), RunStepSnapshot.step_index.desc(), RunStepSnapshot.id.desc()).limit(1))
+
+
+async def load_prior_committed_snapshot(db: AsyncSession, run: AgentRun) -> tuple[str | None, RunStepSnapshot | None]:
+    """跨轮历史加载唯一真相源：只读取已提交检查点指针或分叉/回退至 0 轮时的 seed 快照，绝不回退读取未提交的悬空步骤快照。"""
+    expected_cp = await read_committed_checkpoint(db, run)
+    if expected_cp is not None:
+        return expected_cp, await load_step_snapshot(db, expected_cp, thread_id=run.thread_id)
+    if run.space_id is not None:
+        return None, None
+    if run.session_id is not None:
+        prior_root = await db.scalar(
+            select(AgentRun.id)
+            .where(
+                AgentRun.session_id == run.session_id,
+                AgentRun.parent_run_id.is_(None),
+                AgentRun.id != run.id,
+                AgentRun.is_deleted == 0,
+            )
+            .limit(1)
+        )
+        if prior_root is not None:
+            return None, None
+        seed_snap = await load_latest_thread_snapshot(db, run.thread_id, node_names=("seed",))
+        return None, seed_snap
+    # 独立非会话线程（无 session_id / space_id）：仅允许继承已闭合终态或 seed 快照，绝不读半途未提交快照
+    closed_snap = await load_latest_thread_snapshot(db, run.thread_id, node_names=("completed", "interrupted", "seed"))
+    return None, closed_snap
 
 
 def _is_user_request(message: ModelMessage) -> bool:
@@ -662,8 +711,7 @@ async def persist_closed_interrupted_snapshot(
         if run_snap is not None and run_snap.run_id == run.id:
             base_state, parent_checkpoint_id, step_index = await load_harness_state(db, run_snap), run_snap.id, run_snap.step_index
         else:
-            cp_id = await read_committed_checkpoint(db, run)
-            prior = await load_step_snapshot(db, cp_id, thread_id=run.thread_id) if cp_id else await load_latest_thread_snapshot(db, run.thread_id)
+            cp_id, prior = await load_prior_committed_snapshot(db, run)
             if cp_id is not None and prior is None:
                 return None
             base_state = await load_harness_state(db, prior) if prior is not None else HarnessState()

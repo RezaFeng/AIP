@@ -151,9 +151,15 @@ class RunSourceExtractionListener(Protocol):
 
 
 class RunInboxDeliveryProvider(Protocol):
-    """运行态收件箱直投消费协议：供 harness/loop 在步间消费待处理收件箱事件而不反向依赖 sessions。"""
+    """运行态收件箱只读窥视协议：供 harness/loop 在模型调用前读取到期收件箱事件（不修改数据库）。"""
 
     async def __call__(self, db: AsyncSession, run: AgentRun) -> list[dict[str, Any]]: ...
+
+
+class RunInboxAckProvider(Protocol):
+    """运行态收件箱原子确认协议：在步骤提交同一事务内将已注入模型的事件标记为已消费。"""
+
+    async def __call__(self, db: AsyncSession, run: AgentRun, event_ids: Sequence[str]) -> int: ...
 
 
 RunBlackboardProvider = Callable[[AsyncSession, AgentRun, int], Awaitable[dict[str, Any] | None]]
@@ -221,6 +227,7 @@ _RUN_CONTEXT_PROVIDERS: dict[str, RunContextProvider] = {}
 _WIRE_REQUEST_ENRICHERS: dict[str, WireRequestEnricher] = {}
 _RUN_SOURCE_EXTRACTION_LISTENERS: dict[str, RunSourceExtractionListener] = {}
 _RUN_INBOX_DELIVERY_PROVIDERS: dict[str, RunInboxDeliveryProvider] = {}
+_RUN_INBOX_ACK_PROVIDERS: dict[str, RunInboxAckProvider] = {}
 _RUN_BLACKBOARD_PROVIDERS: dict[str, RunBlackboardProvider] = {}
 _CHECKPOINT_POINTER_STORES: dict[str, CheckpointPointerStore] = {}
 _RUN_ACCESS_POLICIES: dict[str, RunAccessPolicy] = {}
@@ -430,6 +437,18 @@ def unregister_run_inbox_delivery_provider(name: str) -> None:
 
 def iter_run_inbox_delivery_providers() -> tuple[RunInboxDeliveryProvider, ...]:
     return tuple(_RUN_INBOX_DELIVERY_PROVIDERS.values())
+
+
+def register_run_inbox_ack_provider(name: str, provider: RunInboxAckProvider) -> None:
+    _RUN_INBOX_ACK_PROVIDERS[name] = provider
+
+
+def unregister_run_inbox_ack_provider(name: str) -> None:
+    _RUN_INBOX_ACK_PROVIDERS.pop(name, None)
+
+
+def iter_run_inbox_ack_providers() -> tuple[RunInboxAckProvider, ...]:
+    return tuple(_RUN_INBOX_ACK_PROVIDERS.values())
 
 
 def register_run_blackboard_provider(name: str, provider: RunBlackboardProvider) -> None:
