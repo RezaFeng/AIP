@@ -21,7 +21,7 @@ from app.models.run import AgentRun, AgentRunEvent
 from app.services.artifacts.blob import read_blob
 from app.services.harness.context import RuntimeRunConfig
 from app.services.harness.engine import RunExecutionContext, handle_execution_exception
-from app.services.runs.lifecycle import claim_run, complete_run, create_run, fail_run
+from app.services.runs.lifecycle import attempt_from_run, claim_run, complete_run, create_run, fail_run
 from app.services.sandbox.sessions import SandboxSessionManager
 from app.services.sandbox.workspace import SandboxWorkspaceBackend, SandboxWorkspaceCapability, wrap_run_workspace
 import app.services.tools.builtin.workspace as workspace_tools_mod
@@ -174,9 +174,7 @@ async def test_turn_deliverable_aggregation_visibility_supersede_and_session_fil
         assert main1_msg2["artifacts"][0]["producer_name"] is None
 
         # 子代理详情仍完整保留它自己的两份产物（含 internal）用于审计
-        sub_detail = (
-            await client.get(f"/api/v2/sessions/{session_id}/subagents/{child1_thread_id}", headers=owner_headers)
-        ).json()
+        sub_detail = (await client.get(f"/api/v2/sessions/{session_id}/subagents/{child1_thread_id}", headers=owner_headers)).json()
         sub_art_ids = {a["artifact_id"] for a in sub_detail["turns"][0]["artifacts"]}
         assert sub_art_ids == {child_deliverable_id, child_internal_id}
 
@@ -264,10 +262,7 @@ async def test_workspace_output_auto_publishes_deliverables_and_skips_readonly(t
                 assert plan_row is not None
                 assert plan_row.state == ArtifactState.READY
                 assert plan_row.visibility == ArtifactVisibility.DELIVERABLE.value
-                assert (
-                    await read_blob(plan_row.storage_key, max_bytes=1024 * 1024, settings=settings.artifact)
-                    == b"# Plan v2\nFinal deliverable."
-                )
+                assert await read_blob(plan_row.storage_key, max_bytes=1024 * 1024, settings=settings.artifact) == b"# Plan v2\nFinal deliverable."
 
                 pub_events = list(
                     (
@@ -356,9 +351,7 @@ async def test_workspace_output_cross_turn_dedup_and_failed_retry(tmp_path: Path
             assert await ws2.exists("/workspace/output/report.md")
 
             skipped2: list[dict[str, Any]] = []
-            pub2_unchanged = await publish_workspace_output_deliverables(
-                env.sessions, run2, lease2, [cap2], settings=settings, skipped_out=skipped2
-            )
+            pub2_unchanged = await publish_workspace_output_deliverables(env.sessions, run2, lease2, [cap2], settings=settings, skipped_out=skipped2)
             assert pub2_unchanged == []
             assert skipped2 == []
 
@@ -412,9 +405,7 @@ async def test_workspace_output_cross_turn_dedup_and_failed_retry(tmp_path: Path
             cap4 = SandboxWorkspaceCapability(ws4, backend=backend4)
             assert await ws4.exists("/workspace/output/retry.md")
             skipped4: list[dict[str, Any]] = []
-            pub4 = await publish_workspace_output_deliverables(
-                env.sessions, run4, lease4, [cap4], settings=settings, skipped_out=skipped4
-            )
+            pub4 = await publish_workspace_output_deliverables(env.sessions, run4, lease4, [cap4], settings=settings, skipped_out=skipped4)
             assert [item["filename"] for item in pub4] == ["retry.md"]
             assert skipped4 == []
         finally:
@@ -469,9 +460,7 @@ async def test_workspace_output_single_file_fault_isolation(
 
             monkeypatch.setattr(workspace_tools_mod, "_open_publishable_file", _faulty_open)
             skipped_read: list[dict[str, Any]] = []
-            pub1 = await publish_workspace_output_deliverables(
-                env.sessions, run1, lease1, [cap1], settings=settings, skipped_out=skipped_read
-            )
+            pub1 = await publish_workspace_output_deliverables(env.sessions, run1, lease1, [cap1], settings=settings, skipped_out=skipped_read)
             assert [item["filename"] for item in pub1] == ["b.md"]
             assert len(skipped_read) == 1
             assert skipped_read[0]["filename"] == "a.md"
@@ -511,9 +500,7 @@ async def test_workspace_output_single_file_fault_isolation(
 
             monkeypatch.setattr(workspace_tools_mod, "stage_generated_artifact_from_path", _faulty_stage)
             skipped_persist: list[dict[str, Any]] = []
-            pub2 = await publish_workspace_output_deliverables(
-                env.sessions, run2, lease2, [cap2], settings=settings, skipped_out=skipped_persist
-            )
+            pub2 = await publish_workspace_output_deliverables(env.sessions, run2, lease2, [cap2], settings=settings, skipped_out=skipped_persist)
             published_names = {item["filename"] for item in pub2}
             assert "d.md" in published_names
             assert "c.md" not in published_names
@@ -547,12 +534,12 @@ async def test_handle_execution_exception_logs_runtime_error_with_traceback(tmp_
         async with env.sessions.begin() as db:
             run = await claim_run(db, run_resp.json()["id"])
             assert run.lease_token is not None
-            lease = run.lease_token
+            attempt = attempt_from_run(run)
 
         ctx = RunExecutionContext(
             sessions=env.sessions,
             run=run,
-            lease_token=lease,
+            attempt=attempt,
             model=cast(Any, None),
             catalog_model=None,
             resolved_toolset=ResolvedToolset(),
@@ -702,9 +689,7 @@ async def test_present_files_tool_and_output_auto_publish_idempotency(tmp_path: 
                 await invoke_tool(presenter, ctx, {"paths": ["bad.exe"]})
 
             # 4. 部分成功 + 部分失败：单文件隔离，不抛异常
-            partial = json.loads(
-                await invoke_tool(presenter, ctx, {"paths": ["reports/extra.md", "reports/nope.md"]})
-            )
+            partial = json.loads(await invoke_tool(presenter, ctx, {"paths": ["reports/extra.md", "reports/nope.md"]}))
             assert [item["filename"] for item in partial["published"]] == ["extra.md"]
             assert len(partial["failed"]) == 1
             assert partial["failed"][0]["path"] == "/workspace/reports/nope.md"

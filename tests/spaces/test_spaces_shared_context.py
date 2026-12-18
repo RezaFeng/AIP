@@ -327,11 +327,22 @@ async def test_space_context_newest_first_24k_trim_watermark_and_approval_all_bl
         assert steer_resp.status_code == 200, steer_resp.text
 
         async with env.sessions.begin() as db:
+            from app.services.harness.context import HarnessState, save_step_snapshot
+
+            snap = await save_step_snapshot(
+                db,
+                thread_id=claimed.thread_id,
+                run_id=run_id,
+                owner_id=claimed.owner_id,
+                node_name="action",
+                step_index=1,
+                state=HarnessState(),
+            )
             interrupt = await persist_interrupt(
                 db,
                 run_id,
                 lease_tok,
-                "cp-space-1",
+                snap.id,
                 InterruptKind.TOOL_APPROVAL,
                 {"actions": [{"call_id": "call-sp-1", "name": mcp_model_tool_name(conn_id, "update_plan"), "arguments": {}}]},
             )
@@ -437,11 +448,7 @@ async def test_hooks_watermark_seq_ignores_failed_and_cancelled_runs(tmp_path: P
         assert m2.status_code == 201
         r2_id = m2.json()["runs"][0]["run_id"]
         async with env.sessions() as db:
-            await db.execute(
-                update(AgentRun)
-                .where(AgentRun.id == r2_id)
-                .values(state=RunState.FAILED, checkpoint_id="cp-failed-turn", active_thread_id=None)
-            )
+            await db.execute(update(AgentRun).where(AgentRun.id == r2_id).values(state=RunState.FAILED, checkpoint_id="cp-failed-turn", active_thread_id=None))
             await db.commit()
 
         # 4) 同一会话发起第三轮运行，验证上下文窗口仍包含“关键补充条件：交付日期提前到周五”
@@ -463,11 +470,7 @@ async def test_hooks_watermark_seq_ignores_failed_and_cancelled_runs(tmp_path: P
             assert timeline_doc.title == "自你上一轮回复后群内新增的讨论记录"
 
             # 再验证 CANCELLED 同样不会推进水位线
-            await db.execute(
-                update(AgentRun)
-                .where(AgentRun.id == r2_id)
-                .values(state=RunState.CANCELLED)
-            )
+            await db.execute(update(AgentRun).where(AgentRun.id == r2_id).values(state=RunState.CANCELLED))
             await db.commit()
             contribs_cancel = await _space_run_context_provider(db, r3, catalog_model=None, resume=False)
             timeline_cancel = next(d for d in contribs_cancel[0].documents if d.source == "collab_space_timeline")
