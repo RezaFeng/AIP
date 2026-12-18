@@ -622,6 +622,8 @@ async def _dispatch_one_due_automation(
         with tenant_scope(int(automation_tenant_id)):
             async with sessions() as db:
                 async with db.begin():
+                    # 统一锁顺序：先按自动化身份获取事务咨询锁再锁 yp_automation 行，避免与 Webhook/手动入口形成 AB-BA 死锁
+                    await _acquire_automation_admission_lock(db, automation_id)
                     item_now = shanghai_now(naive=True)
                     automation = await db.get(Automation, automation_id, populate_existing=True)
                     if (

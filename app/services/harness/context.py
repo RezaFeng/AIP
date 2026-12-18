@@ -1503,13 +1503,37 @@ def assemble_model_request_context(
             dropped.append(DroppedFragmentRecord(u.unit_id, ContextLayer.L3.value, "final_reestimate_exceeded", u.total_tokens, u.source_version))
         elif kept_inbox:
             shed = kept_inbox.pop()
-            dropped.append(DroppedFragmentRecord(shed.fragment_id, shed.layer.value, "final_reestimate_exceeded", shed.token_cost(), shed.source_version))
+            target_layer = shed.layer if shed.layer in (ContextLayer.L1, ContextLayer.L2) else ContextLayer.L1
+            dropped.append(DroppedFragmentRecord(shed.fragment_id, target_layer.value, "final_reestimate_exceeded", shed.token_cost(), shed.source_version))
         elif kept_steering:
             shed = kept_steering.pop()
             dropped.append(DroppedFragmentRecord(shed.fragment_id, ContextLayer.L1.value, "final_reestimate_exceeded", shed.token_cost(), shed.source_version))
         else:
             break
         final_msgs, steer_msgs, inbox_msgs, image_tokens, ser_overhead, final_estimated = _build_wire()
+
+    # 根据最终裁剪后的存活集合重算各层统计，确保 report.layers 与 kept_fragment_ids / dropped 严格一致
+    layer_used = {layer.value: 0 for layer in ContextLayer}
+    layer_used[ContextLayer.L0.value] = system_tokens + tool_schema_tokens
+    layer_kept_cnt = {layer.value: 0 for layer in ContextLayer}
+    layer_kept_cnt[ContextLayer.L0.value] = 1 + len(tool_definitions)
+    for idx in kept_unit_indices:
+        u = eligible_units[idx]
+        layer_used[u.layer.value] += u.total_tokens + len(u.messages) * _SERIALIZATION_PER_MSG_TOKENS
+        layer_kept_cnt[u.layer.value] += 1
+    for frag in kept_steering:
+        layer_used[ContextLayer.L1.value] += frag.token_cost() + _MESSAGE_FRAMING_TOKENS + _SERIALIZATION_PER_MSG_TOKENS
+        layer_kept_cnt[ContextLayer.L1.value] += 1
+    for frag in kept_inbox:
+        target_layer = frag.layer if frag.layer in (ContextLayer.L1, ContextLayer.L2) else ContextLayer.L1
+        layer_used[target_layer.value] += frag.token_cost() + _MESSAGE_FRAMING_TOKENS + _SERIALIZATION_PER_MSG_TOKENS
+        layer_kept_cnt[target_layer.value] += 1
+    for frag in kept_l4_frags:
+        layer_used[ContextLayer.L4.value] += frag.token_cost() + _MESSAGE_FRAMING_TOKENS + _SERIALIZATION_PER_MSG_TOKENS
+        layer_kept_cnt[ContextLayer.L4.value] += 1
+    for frag in kept_l5_frags:
+        layer_used[ContextLayer.L5.value] += frag.token_cost() + _MESSAGE_FRAMING_TOKENS + _SERIALIZATION_PER_MSG_TOKENS
+        layer_kept_cnt[ContextLayer.L5.value] += 1
 
     dropped_by_layer: dict[str, int] = {layer.value: 0 for layer in ContextLayer}
     for d in dropped:

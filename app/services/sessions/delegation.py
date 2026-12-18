@@ -338,8 +338,20 @@ async def transfer_pending_delivery_targets(
     target_session_id: str,
     target_thread_id: str | None = None,
 ) -> int:
-    """受控转交时在短写事务内原子迁移待投递子任务与未消费收件箱事件的目标会话，阻断旧父恢复抢收。"""
+    """受控转交时在 delegation 串行锁与短写事务内原子迁移待投递子任务、未消费收件箱事件及目标取消纪元，阻断旧父恢复抢收。"""
     now = shanghai_now(naive=True)
+    await _acquire_pg_advisory_lock(db, f"delegation:{source_run_id}")
+    target_epoch = int(
+        (
+            await db.scalar(
+                select(AgentSession.cancel_epoch).where(
+                    AgentSession.id == target_session_id,
+                    AgentSession.is_deleted == 0,
+                )
+            )
+        )
+        or 0
+    )
     child_res = await db.execute(
         update(AgentRun)
         .where(
@@ -350,6 +362,7 @@ async def transfer_pending_delivery_targets(
         .values(
             delivery_target_session_id=target_session_id,
             execution_mode=RunExecutionMode.BACKGROUND.value,
+            cancel_epoch=target_epoch,
         )
         .execution_options(synchronize_session=False)
     )
@@ -376,6 +389,7 @@ async def transfer_pending_delivery_targets(
                 .values(
                     session_id=target_session_id,
                     thread_id=target_thread_id,
+                    cancel_epoch=target_epoch,
                     update_time=now,
                 )
                 .execution_options(synchronize_session=False)

@@ -301,3 +301,42 @@ async def test_stage4b_simultaneous_steering_additions_frozen_per_step_and_acked
             refreshed = await db.scalar(select(AgentRun).where(AgentRun.id == run.id))
             assert refreshed is not None
             assert list(refreshed.pending_steering_messages or []) == []
+
+
+def test_stage4b_final_reestimate_shedding_keeps_report_layers_consistent() -> None:
+    """最终重估阶段触发 L5/L4 收缩时，report.layers 的 kept_count 与 used_tokens 必须按存活集合重算。"""
+    # 故意设置较小的 estimated_tokens，让初始 L4/L5 分配阶段放行，而最终 _build_wire() 重估（含外部上下文包装与真实正文）触发裁剪
+    l4_frag = ContextFragment(
+        fragment_id="project:oversize:brief",
+        layer=ContextLayer.L4,
+        source_type="project_context",
+        content="项目详情片段：" + ("工程规范与架构约束内容" * 80),
+        estimated_tokens=1,
+    )
+    l5_frag = ContextFragment(
+        fragment_id="memory:oversize:1",
+        layer=ContextLayer.L5,
+        source_type="memory",
+        content="补充记忆片段：" + ("历史背景资料" * 80),
+        estimated_tokens=1,
+    )
+    assembled = assemble_model_request_context(
+        base_messages=[ModelRequest(parts=[UserPromptPart(content="请给出简短结论")])],
+        system_prompt="系统约束",
+        extra_fragments=[l4_frag, l5_frag],
+        context_window=650,
+        max_output_tokens=150,
+        enforce_window=True,
+    )
+    report = assembled.report
+    shed_records = [d for d in report.dropped if d.reason == "final_reestimate_exceeded"]
+    assert shed_records, f"应触发最终重估收缩，实际 dropped={report.dropped}"
+    assert "memory:oversize:1" not in report.kept_fragment_ids
+    assert "project:oversize:brief" not in report.kept_fragment_ids
+    assert report.layers["L5"].kept_count == 0
+    assert report.layers["L5"].used_tokens == 0
+    assert report.layers["L5"].dropped_count == 1
+    assert report.layers["L4"].kept_count == 0
+    assert report.layers["L4"].used_tokens == 0
+    assert report.layers["L4"].dropped_count == 1
+    assert sum(report.layers[layer].kept_count for layer in ("L1", "L2", "L3", "L4", "L5")) == len(report.kept_fragment_ids)

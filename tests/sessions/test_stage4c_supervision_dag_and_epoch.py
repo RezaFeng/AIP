@@ -392,6 +392,7 @@ async def test_pg16_stage4c_interleaved_last_two_children_cancel_handoff_and_mul
         # 场景 C：转交与旧父恢复竞争 + 父任务失败级联取消同步子任务 + 租约接管
         async with sessions.begin() as db:
             with tenant_scope(1):
+                await db.execute(update(AgentSession).where(AgentSession.id == sess_target_id).values(cancel_epoch=3))
                 p_old = await _mk_session_run(db, session_id=sess_id, thread_id=thread_id, input_text="待转交父", cancel_epoch=1)
                 p_old_c = await claim_run(db, p_old.id, worker_id="w-old")
                 ch_h = await _mk_session_run(db, session_id=sess_id, parent_run_id=p_old.id, thread_id=None, input_text="在途子", cancel_epoch=1)
@@ -429,11 +430,12 @@ async def test_pg16_stage4c_interleaved_last_two_children_cancel_handoff_and_mul
             with tenant_scope(1):
                 ch_after = await db.get(AgentRun, ch_h_id)
                 assert ch_after is not None and ch_after.delivery_target_session_id == sess_target_id
+                assert int(ch_after.cancel_epoch or 0) == 3
 
         # 场景 D：父任务失败级联取消同步子任务，租约接管原子推进 epoch
         async with sessions.begin() as db:
             with tenant_scope(1):
-                p_fail = await _mk_session_run(db, session_id=sess_target_id, thread_id=thread_target_id, input_text="会失败父", cancel_epoch=0)
+                p_fail = await _mk_session_run(db, session_id=sess_target_id, thread_id=thread_target_id, input_text="会失败父", cancel_epoch=3)
                 p_fail_c = await claim_run(db, p_fail.id, worker_id="w-f1")
                 old_lease_epoch = int(p_fail_c.lease_epoch or 0)
                 sync_ch = await _mk_session_run(
@@ -443,7 +445,7 @@ async def test_pg16_stage4c_interleaved_last_two_children_cancel_handoff_and_mul
                     thread_id=None,
                     input_text="同步子",
                     execution_mode=RunExecutionMode.SYNC.value,
-                    cancel_epoch=0,
+                    cancel_epoch=3,
                 )
                 # 租约过期接管
                 stale_at = shanghai_now(naive=True) - timedelta(seconds=120)
@@ -465,3 +467,86 @@ async def test_pg16_stage4c_interleaved_last_two_children_cancel_handoff_and_mul
             )
             await conn.execute(text(f'DROP DATABASE IF EXISTS "{db_name}"'))
         await admin_engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_stage4c_handoff_updates_child_and_inbox_cancel_epoch_to_target(tmp_path: Path) -> None:
+    """转交到更高 cancel_epoch 的目标会话后，迁移子代理与待投递事件同步目标纪元；目标再取消时旧纪元迟到结果被阻断。"""
+    register_delegation_plugins()
+    async with v2_test_env(tmp_path, users=(TestUserSpec(1, "u-4c-h", UserRole.USER),)) as env:
+        src_sess_id, src_thread_id = uuid4().hex, uuid4().hex
+        tgt_sess_id, tgt_thread_id = uuid4().hex, uuid4().hex
+        async with env.sessions.begin() as db:
+            db.add_all(
+                [
+                    AgentSession(id=src_sess_id, owner_id=1, thread_id=src_thread_id, title="源会话", cancel_epoch=0),
+                    AgentSession(id=tgt_sess_id, owner_id=1, thread_id=tgt_thread_id, title="目标会话", cancel_epoch=3),
+                ]
+            )
+            await db.flush()
+            parent = await _mk_session_run(db, session_id=src_sess_id, thread_id=src_thread_id, input_text="源父", cancel_epoch=0)
+            c1 = await _mk_session_run(db, session_id=src_sess_id, parent_run_id=parent.id, thread_id=None, input_text="子1", cancel_epoch=0)
+            c2 = await _mk_session_run(db, session_id=src_sess_id, parent_run_id=parent.id, thread_id=None, input_text="子2", cancel_epoch=0)
+            ev = await enqueue_session_inbox_event(
+                db,
+                session_id=src_sess_id,
+                thread_id=src_thread_id,
+                owner_id=1,
+                source_kind=INBOX_SOURCE_EXTERNAL_SIGNAL,
+                source_run_id=c1.id,
+                payload={"note": "pre-handoff"},
+                source_cancel_epoch=0,
+                coalesce_seconds=0.0,
+            )
+            assert ev is not None
+            c1_id, c2_id, ev_id, parent_id = c1.id, c2.id, ev.id, parent.id
+
+        async with env.sessions.begin() as db:
+            moved = await transfer_pending_delivery_targets(
+                db,
+                source_run_id=parent_id,
+                target_session_id=tgt_sess_id,
+                target_thread_id=tgt_thread_id,
+            )
+            assert moved == 2
+
+        async with env.sessions.begin() as db:
+            c1_row = await db.get(AgentRun, c1_id)
+            c2_row = await db.get(AgentRun, c2_id)
+            ev_row = await db.get(SessionInboxEvent, ev_id)
+            assert c1_row is not None and c1_row.delivery_target_session_id == tgt_sess_id and c1_row.cancel_epoch == 3
+            assert c2_row is not None and c2_row.delivery_target_session_id == tgt_sess_id and c2_row.cancel_epoch == 3
+            assert ev_row is not None and ev_row.session_id == tgt_sess_id and ev_row.cancel_epoch == 3
+
+            # c1 在目标会话未再取消前完成 -> cancel_epoch=3 >= 3，成功投递至目标收件箱
+            c1_claimed = await claim_run(db, c1_id, worker_id="w-h1")
+            assert c1_claimed is not None
+            await complete_run(db, c1_id, attempt_from_run(c1_claimed), final_text="c1 done")
+
+        async with env.sessions() as db:
+            delivered_c1 = await db.scalar(
+                select(SessionInboxEvent).where(
+                    SessionInboxEvent.session_id == tgt_sess_id,
+                    SessionInboxEvent.source_run_id == c1_id,
+                    SessionInboxEvent.source_kind == INBOX_SOURCE_SUBAGENT_TERMINAL,
+                )
+            )
+            assert delivered_c1 is not None
+            assert delivered_c1.cancel_epoch == 3
+
+        # 目标会话取消 -> cancel_epoch 从 3 递增至 4；c2（epoch=3）迟到完成必须被 epoch 围栏拦截
+        async with env.sessions.begin() as db:
+            await db.execute(update(AgentSession).where(AgentSession.id == tgt_sess_id).values(cancel_epoch=4))
+            c2_claimed = await claim_run(db, c2_id, worker_id="w-h2")
+            assert c2_claimed is not None
+            await complete_run(db, c2_id, attempt_from_run(c2_claimed), final_text="c2 late")
+
+        async with env.sessions() as db:
+            blocked_c2 = await db.scalar(
+                select(SessionInboxEvent).where(
+                    SessionInboxEvent.session_id == tgt_sess_id,
+                    SessionInboxEvent.source_run_id == c2_id,
+                    SessionInboxEvent.source_kind == INBOX_SOURCE_SUBAGENT_TERMINAL,
+                )
+            )
+            assert blocked_c2 is None

@@ -43,7 +43,11 @@ from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun
 from app.models.session import AgentSession
 from app.models.tenant import Tenant, TenantMember
-from app.services.automations.dispatcher import trigger_automation_webhook
+from app.services.automations.dispatcher import (
+    _dispatch_one_due_automation,
+    trigger_automation_manual,
+    trigger_automation_webhook,
+)
 from app.services.automations.spec import hash_webhook_secret
 from app.services.runs.interrupts import persist_interrupt
 from app.services.runs.lifecycle import (
@@ -388,6 +392,84 @@ async def test_pg16_stage4d_barriers_last_slot_webhook_admission_cross_tenant_an
                     await complete_run(db, winner_run_id, old_attempt, final_text="旧 worker 迟到写")
                 settled = await complete_run(db, winner_run_id, attempt_from_run(w_new), final_text="新 worker 合法提交")
                 assert settled.state == RunState.COMPLETED
+
+        # 场景 5：同一自动化定时到期派发与手动试跑在 PG 16 下屏障并发竞争 -> 严格遵循 advisory -> yp_automation 锁序，零 AB-BA 死锁且至多 1 个活跃运行
+        auto_cron_id = uuid4().hex
+        with tenant_scope(1):
+            async with sessions.begin() as db:
+                due_at = shanghai_now(naive=True) - timedelta(seconds=5)
+                db.add(
+                    Automation(
+                        id=auto_cron_id,
+                        tenant_id=1,
+                        owner_id=1,
+                        name="PG4D 定时与手动并发无死锁测试",
+                        agent_id=1,
+                        model_id=1,
+                        prompt="定时与手动竞争测试",
+                        trigger_type=AutomationTriggerType.ONCE.value,
+                        trigger_config={"run_at": due_at.isoformat(timespec="seconds")},
+                        timezone="Asia/Shanghai",
+                        next_run_at=due_at,
+                        session_mode=AutomationSessionMode.REUSE.value,
+                        state=AutomationState.ACTIVE.value,
+                        version=1,
+                        status=1,
+                        is_deleted=0,
+                    )
+                )
+
+        cron_manual_barrier = asyncio.Barrier(2)
+
+        async def _run_cron_due() -> int:
+            await cron_manual_barrier.wait()
+            dispatched_cnt, _ = await _dispatch_one_due_automation(
+                sessions,
+                auto_cron_id,
+                1,
+                active_settings=auto_settings,
+                auto_cfg=auto_settings.automation,
+            )
+            return dispatched_cnt
+
+        async def _run_manual() -> tuple[str, object]:
+            await cron_manual_barrier.wait()
+            with tenant_scope(1):
+                async with sessions() as db:
+                    actor = await db.get(Admin, 1)
+                    assert actor is not None
+                    try:
+                        out = await trigger_automation_manual(
+                            db,
+                            auto_cron_id,
+                            actor,
+                            idempotency_key="manual-vs-cron-1",
+                            settings=auto_settings,
+                        )
+                        return ("ok", out.run_id)
+                    except CustomException as exc:
+                        return ("err", exc.status_code)
+
+        cron_dispatched, manual_res = await asyncio.gather(_run_cron_due(), _run_manual())
+        # 无论哪一方先拿锁：要么定时成功(1)+手动被 REUSE 拒绝(409)，要么手动成功+定时重叠跳过(0)
+        if cron_dispatched == 1:
+            assert manual_res == ("err", 409), f"定时先入后手动应返回 409，实际: {manual_res}"
+        else:
+            assert cron_dispatched == 0
+            assert manual_res[0] == "ok", f"手动先入后应成功且定时跳过，实际: {(cron_dispatched, manual_res)}"
+        with tenant_scope(1):
+            async with sessions() as db:
+                active_cron_runs = int(
+                    await db.scalar(
+                        select(func.count(AgentRun.id)).where(
+                            AgentRun.automation_id == auto_cron_id,
+                            AgentRun.state.in_((RunState.QUEUED, RunState.RUNNING, RunState.INTERRUPTED)),
+                            AgentRun.is_deleted == 0,
+                        )
+                    )
+                    or 0
+                )
+                assert active_cron_runs == 1
     finally:
         set_max_parallel_subagents(4)
         await test_engine.dispose()
