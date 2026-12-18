@@ -138,7 +138,6 @@ async def test_automation_crud_schedule_preview_and_manual_trigger(tmp_path: Pat
         assert resume_resp.json()["next_run_at"] is not None
 
 
-
 @pytest.mark.anyio
 async def test_inbound_webhook_bearer_and_hmac_idempotency(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(get_config(), "CREDENTIAL_ENCRYPTION_KEY", Fernet.generate_key().decode())
@@ -232,7 +231,6 @@ async def test_inbound_webhook_bearer_and_hmac_idempotency(tmp_path: Path, monke
         assert hmac_ok.status_code == 202, hmac_ok.text
 
 
-
 @pytest.mark.anyio
 async def test_headless_tool_boundaries_ask_user_stripped_and_anti_recursion(tmp_path: Path) -> None:
     async with v2_test_env(tmp_path, seed_default_model=True, seed_default_agent=True) as env:
@@ -268,7 +266,6 @@ async def test_headless_tool_boundaries_ask_user_stripped_and_anti_recursion(tmp
             # 自动化无头运行：禁用 ask_user 且禁用自动化管理工具（彻底防套娃）
             assert len(await ask_src.specs(db, automation_run, context=ctx)) == 0
             assert len(await auto_src.specs(db, automation_run, context=ctx)) == 0
-
 
 
 @pytest.mark.anyio
@@ -315,7 +312,6 @@ async def test_chat_tool_create_webhook_hides_secret_and_wraps_errors(tmp_path: 
             )
 
 
-
 @pytest.mark.anyio
 async def test_idempotency_integrity_error_fallback_no_missing_greenlet(
     tmp_path: Path,
@@ -347,17 +343,18 @@ async def test_idempotency_integrity_error_fallback_no_missing_greenlet(
             *,
             trigger_source,
             slot_key,
+            request_key,
             scheduled_at,
             prompt_text,
             webhook_payload_excerpt=None,
             settings,
         ):
-            del owner, scheduled_at, prompt_text, webhook_payload_excerpt, settings
+            del owner, request_key, scheduled_at, prompt_text, webhook_payload_excerpt, settings
             # 模拟另一并发事务已经抢先提交了同 slot_key 的派发记录
             async with env.sessions.begin() as other_db:
                 other_db.add(
                     AutomationDispatch(
-                        id=f"winner-{slot_key}",
+                        id=f"winner-{slot_key[:24]}",
                         automation_id=automation.id,
                         owner_id=automation.owner_id,
                         trigger_source=trigger_source.value,
@@ -371,23 +368,34 @@ async def test_idempotency_integrity_error_fallback_no_missing_greenlet(
 
         monkeypatch.setattr(automation_dispatcher, "_launch_dispatch_run", _simulate_race)
 
+        expected_manual_slot, _ = automation_dispatcher.derive_automation_dispatch_keys(
+            tenant_id=1,
+            automation_id=auto_id,
+            trigger_source=automation_dispatcher.AutomationDispatchSource.MANUAL,
+            delivery_identity="race-manual-1",
+        )
         manual_resp = await env.client.post(
             f"/api/v2/automations/{auto_id}/trigger",
             headers={**headers, "Idempotency-Key": "race-manual-1"},
         )
         assert manual_resp.status_code == 202, manual_resp.text
-        assert manual_resp.json()["id"] == "winner-manual:race-manual-1"
+        assert manual_resp.json()["id"] == f"winner-{expected_manual_slot[:24]}"
         assert manual_resp.json()["automation_name"] == "幂等并发回归"
 
+        expected_wh_slot, _ = automation_dispatcher.derive_automation_dispatch_keys(
+            tenant_id=1,
+            automation_id=auto_id,
+            trigger_source=automation_dispatcher.AutomationDispatchSource.WEBHOOK,
+            delivery_identity="race-wh-1",
+        )
         wh_resp = await env.client.post(
             callback_path,
             headers={"Authorization": f"Bearer {secret}", "Idempotency-Key": "race-wh-1"},
             json={"event": "ping"},
         )
         assert wh_resp.status_code == 202, wh_resp.text
-        assert wh_resp.json()["dispatch_id"] == "winner-webhook:race-wh-1"
+        assert wh_resp.json()["dispatch_id"] == f"winner-{expected_wh_slot[:24]}"
         assert wh_resp.json()["deduplicated"] is True
-
 
 
 @pytest.mark.anyio

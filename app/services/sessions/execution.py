@@ -42,7 +42,14 @@ from app.services.artifacts.context import (
 )
 from app.services.projects.service import ProjectSummary, get_owned_project_summary, touch_project_activity
 from app.services.providers.availability import check_model_eligibility, effective_capabilities
-from app.services.runs.lifecycle import TERMINAL_STATES, RunConflictError, create_run, get_event_seq
+from app.services.runs.lifecycle import (
+    TERMINAL_STATES,
+    RunConflictError,
+    SubmissionLookupStatus,
+    create_run,
+    get_event_seq,
+    lookup_run_by_request_key,
+)
 from app.services.runs.queries import load_run_user_message_and_attachments
 from app.services.runs.streaming.bus import notify_run_event, notify_worker_wakeup
 from app.services.sessions.delegation import detach_delegation_for_new_main_run
@@ -56,43 +63,50 @@ from app.services.sessions.service import (
 from app.services.skills.bindings import snapshot_run_skills
 from app.services.tools.registry import snapshot_run_tools
 
+
 def _auto_title(message: str) -> str:
     cleaned = " ".join(message.strip().split())
     return cleaned[:40] if cleaned else "新对话"
 
 
 async def matching_retry(db: AsyncSession, owner_id: int, session_id: str, body: SessionRunCreateIn) -> AgentRun | None:
-    run = await db.scalar(select(AgentRun).where(AgentRun.owner_id == owner_id, AgentRun.request_key == body.request_key))
-    if run is None:
+    async def _is_equivalent(run: AgentRun) -> bool:
+        message, saved_references = await load_run_user_message_and_attachments(db, run.id)
+        saved_artifacts = [item.artifact_id for item in saved_references]
+        saved_context = {item.artifact_id for item in saved_references if item.included_in_context}
+        is_direct_single_match = len(body.mentioned_agent_ids) == 1 and run.agent_id == body.mentioned_agent_ids[0] and not run.mentioned_agent_ids
+        mentions_match = is_direct_single_match or ([int(item) for item in (run.mentioned_agent_ids or ())] == body.mentioned_agent_ids)
+        model_match = is_direct_single_match or body.model_id is None or run.model_id == body.model_id
+        return not (
+            run.session_id != session_id
+            or not model_match
+            or message is None
+            or message.content != body.input_text
+            or run.require_mcp_approval != body.require_mcp_approval
+            or (body.thinking_mode is not None and run.agent_thinking_mode != body.thinking_mode.value)
+            or not mentions_match
+            or saved_artifacts != body.artifact_ids
+            or saved_context != set(body.context_artifact_ids)
+        )
+
+    lookup = await lookup_run_by_request_key(db, owner_id=owner_id, request_key=body.request_key, is_equivalent=_is_equivalent)
+    if lookup.status == SubmissionLookupStatus.NEW:
         return None
-    message, saved_references = await load_run_user_message_and_attachments(db, run.id)
-    saved_artifacts = [item.artifact_id for item in saved_references]
-    saved_context = {item.artifact_id for item in saved_references if item.included_in_context}
-    is_direct_single_match = (
-        len(body.mentioned_agent_ids) == 1
-        and run.agent_id == body.mentioned_agent_ids[0]
-        and not run.mentioned_agent_ids
-    )
-    mentions_match = is_direct_single_match or ([int(item) for item in (run.mentioned_agent_ids or ())] == body.mentioned_agent_ids)
-    model_match = is_direct_single_match or body.model_id is None or run.model_id == body.model_id
-    if (
-        run.session_id != session_id
-        or not model_match
-        or message is None
-        or message.content != body.input_text
-        or run.require_mcp_approval != body.require_mcp_approval
-        or (body.thinking_mode is not None and run.agent_thinking_mode != body.thinking_mode.value)
-        or not mentions_match
-        or saved_artifacts != body.artifact_ids
-        or saved_context != set(body.context_artifact_ids)
-    ):
+    if lookup.status == SubmissionLookupStatus.WITHDRAWN:
+        raise CustomException(
+            status_code=409,
+            custom_code=10005,
+            detail="该提交键对应的运行已撤销，请使用新的幂等键提交",
+            data={"reason": SessionSubmissionReason.REQUEST_WITHDRAWN},
+        )
+    if lookup.status == SubmissionLookupStatus.CONFLICT:
         raise CustomException(
             status_code=409,
             custom_code=10005,
             detail="同一提交键的会话、模型、输入、附件或产物设置不一致",
             data={"reason": SessionSubmissionReason.REQUEST_CONFLICT},
         )
-    return run
+    return lookup.run
 
 
 async def _resolve_direct_mentioned_specialist(
@@ -182,16 +196,10 @@ async def _validate_mentioned_agents(
         projected_agents.append(target_agent)
 
     explicit_model_ids = sorted({a.default_model_id for a in projected_agents if a.default_model_id is not None})
-    models_map = (
-        {m.id: m for m in (await db.scalars(select(ModelCatalog).where(ModelCatalog.id.in_(explicit_model_ids)))).all()}
-        if explicit_model_ids
-        else {}
-    )
+    models_map = {m.id: m for m in (await db.scalars(select(ModelCatalog).where(ModelCatalog.id.in_(explicit_model_ids)))).all()} if explicit_model_ids else {}
     provider_ids = sorted({m.provider_id for m in models_map.values() if m.provider_id})
     providers_map = (
-        {p.id: p for p in (await db.scalars(select(ProviderConnection).where(ProviderConnection.id.in_(provider_ids)))).all()}
-        if provider_ids
-        else {}
+        {p.id: p for p in (await db.scalars(select(ProviderConnection).where(ProviderConnection.id.in_(provider_ids)))).all()} if provider_ids else {}
     )
 
     for target_agent in projected_agents:

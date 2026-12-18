@@ -7,6 +7,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from hashlib import sha256
 import json
 from typing import Any
 from uuid import uuid4
@@ -185,6 +186,24 @@ async def _count_active_runs_for_automation(db: AsyncSession, automation_id: str
     return int(count or 0)
 
 
+def derive_automation_dispatch_keys(
+    *,
+    tenant_id: int,
+    automation_id: str,
+    trigger_source: AutomationDispatchSource,
+    delivery_identity: str,
+) -> tuple[str, str]:
+    """按带版本规范化元组生成定长无截断的自动化派发 slot_key 与 Run request_key（均 <= 76 字符）。"""
+    canonical = json.dumps(
+        ["v1", int(tenant_id), str(automation_id), trigger_source.value, delivery_identity],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    slot_digest = sha256(f"slot:{canonical}".encode("utf-8")).hexdigest()
+    run_digest = sha256(f"run:{canonical}".encode("utf-8")).hexdigest()
+    return f"v1:{trigger_source.value}:{slot_digest}", f"auto:v1:{run_digest}"
+
+
 async def _launch_dispatch_run(
     db: AsyncSession,
     automation: Automation,
@@ -192,6 +211,7 @@ async def _launch_dispatch_run(
     *,
     trigger_source: AutomationDispatchSource,
     slot_key: str,
+    request_key: str,
     scheduled_at: datetime | None,
     prompt_text: str,
     webhook_payload_excerpt: str | None = None,
@@ -207,7 +227,6 @@ async def _launch_dispatch_run(
     auto_model_id = automation.model_id
     auto_name = automation.name
     auto_policy = automation.approval_policy
-    request_key = f"auto:{auto_id}:{slot_key}"[:128]
 
     if auto_space_id is not None:
         if _SPACE_AUTOMATION_LAUNCHER is None:
@@ -366,9 +385,7 @@ async def _pause_for_unavailable_project(
 ) -> AutomationDispatch:
     is_deleted = exc.status_code == 404
     automation.state = AutomationState.PAUSED.value
-    automation.pause_reason = (
-        AutomationPauseReason.PROJECT_DELETED.value if is_deleted else AutomationPauseReason.PROJECT_ARCHIVED.value
-    )
+    automation.pause_reason = AutomationPauseReason.PROJECT_DELETED.value if is_deleted else AutomationPauseReason.PROJECT_ARCHIVED.value
     automation.next_run_at = None
     if is_deleted:
         automation.project_id = None
@@ -380,9 +397,7 @@ async def _pause_for_unavailable_project(
         scheduled_at=scheduled_at,
         state=AutomationDispatchState.SKIPPED,
         reason_code="project_deleted" if is_deleted else "project_archived",
-        error_message=(
-            "所属项目工作区已删除，自动化已自动暂停" if is_deleted else "所属项目工作区已归档，自动化已自动暂停"
-        ),
+        error_message=("所属项目工作区已删除，自动化已自动暂停" if is_deleted else "所属项目工作区已归档，自动化已自动暂停"),
         mark_unread=True,
     )
 
@@ -399,10 +414,7 @@ async def _record_schedule_dispatch_failure(
 ) -> AutomationDispatch:
     """统一记录定时派发失败、递增连续失败计数并按策略触发熔断暂停（含空间告警播报）。"""
     automation.consecutive_failures = int(automation.consecutive_failures or 0) + 1
-    if (
-        automation.trigger_type == AutomationTriggerType.ONCE.value
-        or automation.consecutive_failures >= auto_cfg.max_consecutive_failures
-    ):
+    if automation.trigger_type == AutomationTriggerType.ONCE.value or automation.consecutive_failures >= auto_cfg.max_consecutive_failures:
         automation.state = AutomationState.PAUSED.value
         automation.pause_reason = AutomationPauseReason.CONSECUTIVE_FAILURES.value
         automation.next_run_at = None
@@ -417,6 +429,7 @@ async def _record_schedule_dispatch_failure(
         error_message=error_message,
         mark_unread=True,
     )
+
 
 async def _dispatch_one_due_automation(
     sessions: async_sessionmaker[AsyncSession],
@@ -445,7 +458,12 @@ async def _dispatch_one_due_automation(
                         return 0, None
 
                     scheduled_at = automation.next_run_at
-                    slot_key = f"sched:{scheduled_at.isoformat(timespec='seconds')}"
+                    slot_key, request_key = derive_automation_dispatch_keys(
+                        tenant_id=automation.tenant_id,
+                        automation_id=automation.id,
+                        trigger_source=AutomationDispatchSource.SCHEDULE,
+                        delivery_identity=scheduled_at.isoformat(timespec="seconds"),
+                    )
                     expected_version = automation.version
 
                     # 计算下个计划时间点（一次性任务推进后置空）
@@ -530,9 +548,7 @@ async def _dispatch_one_due_automation(
                     # 检查 Misfire 宽限窗口
                     delay_seconds = (item_now - scheduled_at).total_seconds()
                     grace = (
-                        auto_cfg.once_misfire_grace_seconds
-                        if automation.trigger_type == AutomationTriggerType.ONCE.value
-                        else auto_cfg.misfire_grace_seconds
+                        auto_cfg.once_misfire_grace_seconds if automation.trigger_type == AutomationTriggerType.ONCE.value else auto_cfg.misfire_grace_seconds
                     )
                     if delay_seconds > grace:
                         if automation.trigger_type == AutomationTriggerType.ONCE.value:
@@ -573,6 +589,7 @@ async def _dispatch_one_due_automation(
                                 owner,
                                 trigger_source=AutomationDispatchSource.SCHEDULE,
                                 slot_key=slot_key,
+                                request_key=request_key,
                                 scheduled_at=scheduled_at,
                                 prompt_text=automation.prompt,
                                 settings=active_settings,
@@ -703,7 +720,12 @@ async def trigger_automation_manual(
     automation = await get_owned_automation(db, automation_id, actor.id)
     auto_id = automation.id
     auto_name = automation.name
-    slot_key = f"manual:{idempotency_key}"
+    slot_key, request_key = derive_automation_dispatch_keys(
+        tenant_id=automation.tenant_id,
+        automation_id=auto_id,
+        trigger_source=AutomationDispatchSource.MANUAL,
+        delivery_identity=idempotency_key,
+    )
 
     existing = await db.scalar(
         select(AutomationDispatch).where(
@@ -727,6 +749,7 @@ async def trigger_automation_manual(
             actor,
             trigger_source=AutomationDispatchSource.MANUAL,
             slot_key=slot_key,
+            request_key=request_key,
             scheduled_at=None,
             prompt_text=automation.prompt,
             settings=active_settings,
@@ -775,7 +798,12 @@ async def trigger_space_automation_manual(
         raise CustomException(status_code=403, error_code="OWNER_INACTIVE", detail="自动化所属用户不可用")
     auto_id = automation.id
     auto_name = automation.name
-    slot_key = f"manual:{idempotency_key}"
+    slot_key, request_key = derive_automation_dispatch_keys(
+        tenant_id=automation.tenant_id,
+        automation_id=auto_id,
+        trigger_source=AutomationDispatchSource.MANUAL,
+        delivery_identity=idempotency_key,
+    )
 
     existing = await db.scalar(
         select(AutomationDispatch).where(
@@ -796,6 +824,7 @@ async def trigger_space_automation_manual(
             owner,
             trigger_source=AutomationDispatchSource.MANUAL,
             slot_key=slot_key,
+            request_key=request_key,
             scheduled_at=None,
             prompt_text=automation.prompt,
             settings=active_settings,
@@ -911,18 +940,17 @@ async def trigger_automation_webhook(
             raise CustomException(status_code=409, error_code="AUTOMATION_NOT_ACTIVE", detail="该自动化当前处于暂停或已结束状态")
 
         owner = await db.get(Admin, automation.owner_id)
-        if (
-            owner is None
-            or owner.status != 1
-            or owner.is_deleted != 0
-            or not await is_active_tenant_member(db, automation.tenant_id, automation.owner_id)
-        ):
+        if owner is None or owner.status != 1 or owner.is_deleted != 0 or not await is_active_tenant_member(db, automation.tenant_id, automation.owner_id):
             raise CustomException(status_code=403, error_code="OWNER_INACTIVE", detail="自动化所属用户不可用")
 
-        delivery_id = (
-            lower_headers.get("idempotency-key") or lower_headers.get("x-delivery-id") or lower_headers.get("x-github-delivery") or str(uuid4())
-        ).strip()[:100]
-        slot_key = f"webhook:{delivery_id}"
+        raw_delivery = (lower_headers.get("idempotency-key") or lower_headers.get("x-delivery-id") or lower_headers.get("x-github-delivery") or "").strip()
+        delivery_identity = raw_delivery if raw_delivery else f"anon:{uuid4()}"
+        slot_key, request_key = derive_automation_dispatch_keys(
+            tenant_id=automation.tenant_id,
+            automation_id=automation.id,
+            trigger_source=AutomationDispatchSource.WEBHOOK,
+            delivery_identity=delivery_identity,
+        )
 
         existing = await db.scalar(
             select(AutomationDispatch).where(
@@ -992,6 +1020,7 @@ async def trigger_automation_webhook(
                 owner,
                 trigger_source=AutomationDispatchSource.WEBHOOK,
                 slot_key=slot_key,
+                request_key=request_key,
                 scheduled_at=None,
                 prompt_text=automation.prompt,
                 webhook_payload_excerpt=excerpt,

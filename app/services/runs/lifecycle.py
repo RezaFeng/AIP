@@ -1,7 +1,8 @@
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal
+from enum import StrEnum
 from types import EllipsisType
 from typing import Any
 from uuid import uuid4
@@ -104,6 +105,39 @@ DRAIN_REQUEUE_REASON = "worker_drain"
 FAILOVER_REQUEUE_REASON = "worker_failover"
 
 
+class SubmissionLookupStatus(StrEnum):
+    """按请求幂等键查找既有运行时的统一判定结果。"""
+
+    NEW = "new"
+    REPLAY = "replay"
+    WITHDRAWN = "withdrawn"
+    CONFLICT = "conflict"
+
+
+@dataclass(frozen=True, slots=True)
+class SubmissionLookupResult:
+    status: SubmissionLookupStatus
+    run: AgentRun | None = None
+
+
+async def lookup_run_by_request_key(
+    db: AsyncSession,
+    *,
+    owner_id: int,
+    request_key: str,
+    is_equivalent: Callable[[AgentRun], Awaitable[bool]] | None = None,
+) -> SubmissionLookupResult:
+    """在当前租户与所有者范围内按请求幂等键查询运行，统一区分新请求、活跃重放、已撤销与参数冲突。"""
+    run = await db.scalar(select(AgentRun).where(AgentRun.owner_id == owner_id, AgentRun.request_key == request_key))
+    if run is None:
+        return SubmissionLookupResult(SubmissionLookupStatus.NEW)
+    if run.is_deleted != 0:
+        return SubmissionLookupResult(SubmissionLookupStatus.WITHDRAWN, run)
+    if is_equivalent is not None and not await is_equivalent(run):
+        return SubmissionLookupResult(SubmissionLookupStatus.CONFLICT, run)
+    return SubmissionLookupResult(SubmissionLookupStatus.REPLAY, run)
+
+
 def mint_lease_token(lease_epoch: int) -> str:
     """生成内嵌单调 lease_epoch 前缀的 36 字符以内执行令牌，作为统一 CAS 写围栏。"""
     prefix = f"{max(0, int(lease_epoch))}:"
@@ -161,6 +195,8 @@ def build_orphaned_run_candidates_query(
         .order_by(AgentRun.heartbeat_at.asc(), AgentRun.id.asc())
         .limit(limit)
     )
+
+
 ALLOWED_TRANSITIONS = {
     RunState.QUEUED: frozenset({RunState.RUNNING, RunState.CANCELLED, RunState.TIMED_OUT, RunState.FAILED}),
     RunState.RUNNING: frozenset({RunState.QUEUED, RunState.INTERRUPTED, RunState.COMPLETED, RunState.FAILED, RunState.CANCEL_REQUESTED, RunState.TIMED_OUT}),
@@ -285,9 +321,7 @@ async def create_run(
     inherited_trace_id: str | None = trace_id
     if handoff_from_run_id is not None:
         source_row = (
-            await db.execute(
-                select(AgentRun.trace_id, AgentRun.project_id, AgentRun.project_instructions).where(AgentRun.id == handoff_from_run_id)
-            )
+            await db.execute(select(AgentRun.trace_id, AgentRun.project_id, AgentRun.project_instructions).where(AgentRun.id == handoff_from_run_id))
         ).first()
         if source_row is not None:
             if not inherited_trace_id:
@@ -312,8 +346,8 @@ async def create_run(
     if max_queue_wait_seconds is not None and not 1 <= max_queue_wait_seconds <= 86400:
         raise ValueError("排队等待秒数必须在 1 到 86400 之间")
     if request_key is not None:
-        existing = await db.scalar(select(AgentRun).where(AgentRun.owner_id == owner_id, AgentRun.request_key == request_key))
-        if existing is not None:
+
+        async def _matches_create_run(existing: AgentRun) -> bool:
             if (
                 existing.agent_id != agent_id
                 or existing.model_id != model_id
@@ -339,14 +373,26 @@ async def create_run(
                 or thread_id is not None
                 and existing.thread_id != thread_id
             ):
-                raise RunConflictError("同一提交键的运行配置不一致")
+                return False
             if input_text is not None:
                 saved_input = await db.scalar(
-                    select(AgentRunMessage.content).where(AgentRunMessage.run_id == existing.id, AgentRunMessage.role == MessageRole.USER),
+                    select(AgentRunMessage.content).where(
+                        AgentRunMessage.run_id == existing.id,
+                        AgentRunMessage.role == MessageRole.USER,
+                        AgentRunMessage.is_deleted == 0,
+                    ),
                 )
                 if saved_input != input_text:
-                    raise RunConflictError("同一提交键的用户输入不一致")
-            return existing
+                    return False
+            return True
+
+        lookup = await lookup_run_by_request_key(db, owner_id=owner_id, request_key=request_key, is_equivalent=_matches_create_run)
+        if lookup.status == SubmissionLookupStatus.WITHDRAWN:
+            raise RunConflictError("该提交键对应的运行已撤销，请使用新的幂等键提交")
+        if lookup.status == SubmissionLookupStatus.CONFLICT:
+            raise RunConflictError("同一提交键的运行配置或输入不一致")
+        if lookup.status == SubmissionLookupStatus.REPLAY and lookup.run is not None:
+            return lookup.run
     if thread_id is not None:
         historical_session = await db.scalar(select(AgentRun.session_id).where(AgentRun.thread_id == thread_id, AgentRun.session_id.is_not(None)).limit(1))
         if session_id is None and historical_session is not None:
@@ -571,11 +617,7 @@ async def set_run_execution_phase(
 ) -> bool:
     """在持有有效执行租约时原子更新运行细粒度执行阶段（不递增业务 version，避免与 /steer、/cancel 冲突）。"""
     normalized_phase = RunExecutionPhase(phase).value
-    allowed_states = (
-        (RunState.RUNNING, RunState.CANCEL_REQUESTED)
-        if normalized_phase == RunExecutionPhase.FINISHING.value
-        else (RunState.RUNNING,)
-    )
+    allowed_states = (RunState.RUNNING, RunState.CANCEL_REQUESTED) if normalized_phase == RunExecutionPhase.FINISHING.value else (RunState.RUNNING,)
     result = await db.execute(
         update(AgentRun)
         .where(
@@ -654,14 +696,10 @@ async def transition_run_state(
         raise ValueError("取消清理宽限时长必须大于零")
     if state == RunState.INTERRUPTED:
         resolved_interrupt_kind: str | None = (
-            (str(active_interrupt_kind) if active_interrupt_kind is not None else None)
-            if not isinstance(active_interrupt_kind, EllipsisType)
-            else None
+            (str(active_interrupt_kind) if active_interrupt_kind is not None else None) if not isinstance(active_interrupt_kind, EllipsisType) else None
         )
         resolved_phase = (
-            RunExecutionPhase(execution_phase).value
-            if execution_phase is not None
-            else _interrupt_kind_to_execution_phase(resolved_interrupt_kind)
+            RunExecutionPhase(execution_phase).value if execution_phase is not None else _interrupt_kind_to_execution_phase(resolved_interrupt_kind)
         )
     elif state == RunState.RUNNING:
         resolved_interrupt_kind = None
@@ -843,11 +881,7 @@ async def requeue_run_for_drain(
     if await count_drain_requeues(db, run_id) >= MAX_DRAIN_REQUEUE_COUNT:
         return None
     now = shanghai_now(naive=True)
-    refreshed_queue_expires_at = (
-        now + timedelta(seconds=max(300, int(run.max_queue_wait_seconds)))
-        if run.max_queue_wait_seconds
-        else None
-    )
+    refreshed_queue_expires_at = now + timedelta(seconds=max(300, int(run.max_queue_wait_seconds))) if run.max_queue_wait_seconds else None
     updated = await transition_run_state(
         db,
         run,
@@ -879,11 +913,7 @@ async def requeue_orphaned_run_for_failover(
     ts = now or await db_shanghai_now(db)
     next_epoch = int(run.lease_epoch or 0) + 1
     next_attempt = int(run.recovery_attempt or 0) + 1
-    refreshed_queue_expires_at = (
-        ts + timedelta(seconds=max(300, int(run.max_queue_wait_seconds)))
-        if run.max_queue_wait_seconds
-        else None
-    )
+    refreshed_queue_expires_at = ts + timedelta(seconds=max(300, int(run.max_queue_wait_seconds))) if run.max_queue_wait_seconds else None
     updated = await transition_run_state(
         db,
         run,
@@ -1346,9 +1376,7 @@ async def create_interrupt_request(
     if not isinstance(payload, dict):
         raise ValueError("无效的中断载荷")
     resolved_resume_at = _normalize_interrupt_resume_at(resume_at if resume_at is not None else payload.get("resume_at"))
-    resolved_correlation_key = _normalize_interrupt_correlation_key(
-        correlation_key if correlation_key is not None else payload.get("correlation_key")
-    )
+    resolved_correlation_key = _normalize_interrupt_correlation_key(correlation_key if correlation_key is not None else payload.get("correlation_key"))
     run = await db.get(AgentRun, run_id)
     if run is None or run.state != RunState.RUNNING or run.lease_token != lease_token:
         raise RunConflictError("执行器未持有运行租约")

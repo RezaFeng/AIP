@@ -78,10 +78,12 @@ from app.services.runs.lifecycle import (
     TERMINAL_STATES,
     RunConflictError,
     RunNotFoundError,
+    SubmissionLookupStatus,
     create_run,
     detach_interrupted_run,
     get_event_seq,
     list_child_runs,
+    lookup_run_by_request_key,
     queue_run_notification,
     queue_worker_wakeup,
     request_cancel_by_system,
@@ -381,11 +383,7 @@ async def _link_subagent_deliverables_to_parent_task_list(db: AsyncSession, chil
         return
     deliverables = (await list_ready_deliverables_by_runs(db, [child.id])).get(child.id, [])
     artifact_ids = list(
-        dict.fromkeys(
-            str(d.get("artifact_id") or "").strip()
-            for d in deliverables
-            if isinstance(d, Mapping) and str(d.get("artifact_id") or "").strip()
-        )
+        dict.fromkeys(str(d.get("artifact_id") or "").strip() for d in deliverables if isinstance(d, Mapping) and str(d.get("artifact_id") or "").strip())
     )
     if not artifact_ids:
         return
@@ -430,15 +428,7 @@ async def load_delegatable_roster(
         if not (ids := [int(i) for i in allowed_agent_ids if isinstance(i, int) and i > 0]):
             return []
         conds.append(AgentConfig.id.in_(ids))
-    raw_agents = list(
-        (
-            await db.scalars(
-                select(AgentConfig)
-                .where(*conds)
-                .order_by(AgentConfig.id)
-            )
-        ).all()
-    )
+    raw_agents = list((await db.scalars(select(AgentConfig).where(*conds).order_by(AgentConfig.id))).all())
     mentioned = {int(mid) for mid in mentioned_agent_ids if isinstance(mid, int) and mid > 0}
     ctx = await resolve_principal_context(db, tenant_id=require_current_tenant_id(), user_id=owner_id)
     candidates: list[tuple[AgentConfig, dict]] = []
@@ -461,16 +451,10 @@ async def load_delegatable_roster(
         candidates.append((agent, card))
 
     model_ids = sorted({a.default_model_id for a, _c in candidates if a.default_model_id is not None})
-    models_map = (
-        {m.id: m for m in (await db.scalars(select(ModelCatalog).where(ModelCatalog.id.in_(model_ids)))).all()}
-        if model_ids
-        else {}
-    )
+    models_map = {m.id: m for m in (await db.scalars(select(ModelCatalog).where(ModelCatalog.id.in_(model_ids)))).all()} if model_ids else {}
     provider_ids = sorted({m.provider_id for m in models_map.values() if m.provider_id})
     providers_map = (
-        {p.id: p for p in (await db.scalars(select(ProviderConnection).where(ProviderConnection.id.in_(provider_ids)))).all()}
-        if provider_ids
-        else {}
+        {p.id: p for p in (await db.scalars(select(ProviderConnection).where(ProviderConnection.id.in_(provider_ids)))).all()} if provider_ids else {}
     )
     pairs: list[tuple[AgentConfig, dict]] = []
     for agent, card in candidates:
@@ -536,7 +520,7 @@ def build_delegation_prompt_fragment(
         (
             f"- 同构大批量确定性任务（`map_subagents`）：当需批量处理超过 {wave_limit} 项同构条目（如多章节撰写、批量文件/文档审阅，最多 {map_limit} 条）时，"
             f"**直接调用一次 `map_subagents` 提交全部条目**，由服务端自动按并发槽位（{parallel_limit}）滑动窗口流控执行并统一汇总，"
-            "严禁靠手工翻页反复调用 `delegate_to_agent`（个人/项目会话需写文件到 `/workspace` 时可显式传 `workspace_mode=\"shared\"`）。"
+            '严禁靠手工翻页反复调用 `delegate_to_agent`（个人/项目会话需写文件到 `/workspace` 时可显式传 `workspace_mode="shared"`）。'
         ),
         '- 委派专职 Agent（填 agent_id，禁止传 role / system_prompt）：{"agent_id": 12, "task": "...", "instruction": "..."}',
         (
@@ -929,11 +913,7 @@ async def _resolve_child_input_artifacts(
         # 额外防跨容器越权：个人会话禁止引用无权跨容器空间产物；空间会话已由 load_accessible_artifacts_by_ids 校验
         if parent.space_id is None:
             gen_run_ids = sorted({str(rid) for art in explicit_arts if isinstance((rid := getattr(art, "run_id", None)), str) and rid})
-            runs_by_id = (
-                {r.id: r for r in (await db.scalars(select(AgentRun).where(AgentRun.id.in_(gen_run_ids)))).all()}
-                if gen_run_ids
-                else {}
-            )
+            runs_by_id = {r.id: r for r in (await db.scalars(select(AgentRun).where(AgentRun.id.in_(gen_run_ids)))).all()} if gen_run_ids else {}
             for art in explicit_arts:
                 if art.owner_id != actor_id:
                     raise ModelRetry(f"无权跨用户引用产物 {art.id}")
@@ -1176,11 +1156,7 @@ async def _build_child_deliveries(
                 )
             )
         ).all()
-        parent_pruned_ids = {
-            str(row.run_id)
-            for row in state_events
-            if isinstance(row.details, dict) and row.details.get("cancelled_by") == "parent_tool"
-        }
+        parent_pruned_ids = {str(row.run_id) for row in state_events if isinstance(row.details, dict) and row.details.get("cancelled_by") == "parent_tool"}
     results: list[dict] = []
     for cid in target_ids:
         child = by_id[cid]
@@ -1238,11 +1214,7 @@ async def evaluate_delegation_circuit_breaker(db: AsyncSession, parent: AgentRun
         session_cancelled_at = session.cancelled_at if session is not None else None
         if session_cancelled_at is not None and (
             (parent.create_time is not None and session_cancelled_at > parent.create_time)
-            or (
-                parent.trigger_source != RunTriggerSource.USER.value
-                and window_since is not None
-                and session_cancelled_at >= window_since
-            )
+            or (parent.trigger_source != RunTriggerSource.USER.value and window_since is not None and session_cancelled_at >= window_since)
         ):
             return "当前会话已触发用户监督树取消墓碑，禁止继续派生子代理"
 
@@ -1253,23 +1225,11 @@ async def evaluate_delegation_circuit_breaker(db: AsyncSession, parent: AgentRun
     ]
     if window_since is not None:
         child_conds.append(AgentRun.create_time >= window_since)
-    window_children = list(
-        (
-            await db.scalars(
-                select(AgentRun)
-                .where(*child_conds)
-                .order_by(AgentRun.create_time.asc(), AgentRun.id.asc())
-            )
-        ).all()
-    )
+    window_children = list((await db.scalars(select(AgentRun).where(*child_conds).order_by(AgentRun.create_time.asc(), AgentRun.id.asc()))).all())
     if not window_children:
         return None
 
-    infra_failed = [
-        c
-        for c in window_children
-        if c.state in (RunState.FAILED, RunState.TIMED_OUT) and (c.failure_code or "") in INFRASTRUCTURE_FAILURE_CODES
-    ]
+    infra_failed = [c for c in window_children if c.state in (RunState.FAILED, RunState.TIMED_OUT) and (c.failure_code or "") in INFRASTRUCTURE_FAILURE_CODES]
     if len(infra_failed) >= 2:
         codes = "、".join(sorted({str(c.failure_code) for c in infra_failed if c.failure_code}))
         return f"当前人类轮次内已有 {len(infra_failed)} 个子代理因基础设施故障失败（{codes}），已触发会话级委派熔断"
@@ -1285,8 +1245,7 @@ async def evaluate_delegation_circuit_breaker(db: AsyncSession, parent: AgentRun
     if waves:
         latest_wave = waves[-1]
         if latest_wave and all(
-            c.state in (RunState.FAILED, RunState.TIMED_OUT) and (c.failure_code or "") in INFRASTRUCTURE_FAILURE_CODES
-            for c in latest_wave
+            c.state in (RunState.FAILED, RunState.TIMED_OUT) and (c.failure_code or "") in INFRASTRUCTURE_FAILURE_CODES for c in latest_wave
         ):
             codes = "、".join(sorted({str(c.failure_code) for c in latest_wave if c.failure_code}))
             return f"上一波次全部 {len(latest_wave)} 个子代理均因基础设施故障失败（{codes}），已触发会话级委派熔断"
@@ -1330,17 +1289,12 @@ async def _resolve_delegation_scope(
         if run.agent_id is None:
             if not has_delegation_cap:
                 return None
-            space_roster = (
-                await _SPACE_DELEGATION_ROSTER_PROVIDER(db, run)
-                if _SPACE_DELEGATION_ROSTER_PROVIDER is not None
-                else []
-            ) or []
+            space_roster = (await _SPACE_DELEGATION_ROSTER_PROVIDER(db, run) if _SPACE_DELEGATION_ROSTER_PROVIDER is not None else []) or []
             roster = [
                 item
                 for item in space_roster
                 if item["id"] in mentioned_set
-                or (item.get("delegation_card") or {}).get("delegation_mode", AgentDelegationMode.AUTO_ROUTABLE.value)
-                != AgentDelegationMode.DISABLED.value
+                or (item.get("delegation_card") or {}).get("delegation_mode", AgentDelegationMode.AUTO_ROUTABLE.value) != AgentDelegationMode.DISABLED.value
             ]
             allow_ad_hoc = True
         else:
@@ -1353,8 +1307,7 @@ async def _resolve_delegation_scope(
                 item
                 for item in space_roster
                 if item["id"] in mentioned_set
-                or (item.get("delegation_card") or {}).get("delegation_mode", AgentDelegationMode.AUTO_ROUTABLE.value)
-                != AgentDelegationMode.DISABLED.value
+                or (item.get("delegation_card") or {}).get("delegation_mode", AgentDelegationMode.AUTO_ROUTABLE.value) != AgentDelegationMode.DISABLED.value
             ]
             if not roster:
                 return None
@@ -1440,11 +1393,7 @@ async def _load_waiting_human_map(db: AsyncSession, child_ids: Sequence[str], by
     for cid in interrupted_ids:
         child = by_id[cid]
         pending_intr = intr_by_run.get(cid)
-        kind_val = (
-            str(child.active_interrupt_kind)
-            if child.active_interrupt_kind
-            else (str(pending_intr.kind) if pending_intr is not None else "")
-        )
+        kind_val = str(child.active_interrupt_kind) if child.active_interrupt_kind else (str(pending_intr.kind) if pending_intr is not None else "")
         if kind_val in _HUMAN_WAITING_INTERRUPT_KINDS:
             waiting[cid] = (kind_val, pending_intr.id if pending_intr is not None else None)
     return waiting
@@ -1500,9 +1449,7 @@ async def _resolve_ready_delegation(db: AsyncSession, parent_run_id: str, now: d
         deliver_ids = child_ids
 
     results = await _build_child_deliveries(db, deliver_ids, by_id)
-    has_infra_or_cancel = any(
-        r.get("infrastructure_failure") is True or str(r.get("state") or "") == RunState.CANCELLED for r in results
-    )
+    has_infra_or_cancel = any(r.get("infrastructure_failure") is True or str(r.get("state") or "") == RunState.CANCELLED for r in results)
     all_failed_or_cancelled = bool(results) and all(str(r.get("state") or "") != RunState.COMPLETED for r in results)
     resolution: dict[str, Any] = {
         "decision": "resolve",
@@ -1745,11 +1692,7 @@ async def on_delegation_run_state_changed(db: AsyncSession, run: AgentRun, state
         await _enqueue_background_subagent_inbox(db, run, source_kind=INBOX_SOURCE_SUBAGENT_TERMINAL, now=now)
         await bump_blackboard_revision(session_id=run.session_id, project_id=run.project_id)
         return
-    if (
-        state == RunState.INTERRUPTED
-        and run.parent_run_id is not None
-        and run.active_interrupt_kind in _HUMAN_WAITING_INTERRUPT_KINDS
-    ):
+    if state == RunState.INTERRUPTED and run.parent_run_id is not None and run.active_interrupt_kind in _HUMAN_WAITING_INTERRUPT_KINDS:
         await _notify_waiting_session_parents(db, run, now)
         await _enqueue_background_subagent_inbox(db, run, source_kind=INBOX_SOURCE_SUBAGENT_BLOCKED, now=now)
         await bump_blackboard_revision(session_id=run.session_id, project_id=run.project_id)
@@ -1868,6 +1811,48 @@ async def guard_mentioned_agents_delegated(db: AsyncSession, run: AgentRun) -> s
     return ("系统约束校验未通过：" + "\n".join(corrections)) if corrections else None
 
 
+async def _resolve_subagent_submission_retry(
+    db: AsyncSession,
+    *,
+    owner_id: int,
+    session_id: str,
+    thread_id: str,
+    idempotency_key: str,
+    body: SubagentRunSubmitIn,
+) -> AgentRun | None:
+    async def _is_equivalent(existing: AgentRun) -> bool:
+        saved_msg, refs = await load_run_user_message_and_attachments(db, existing.id)
+        return not (
+            existing.session_id != session_id
+            or existing.thread_id != thread_id
+            or existing.parent_run_id is None
+            or saved_msg is None
+            or saved_msg.content != body.input_text
+            or existing.require_mcp_approval != body.require_mcp_approval
+            or [r.artifact_id for r in refs] != body.artifact_ids
+            or {r.artifact_id for r in refs if r.included_in_context} != set(body.context_artifact_ids)
+        )
+
+    lookup = await lookup_run_by_request_key(db, owner_id=owner_id, request_key=idempotency_key, is_equivalent=_is_equivalent)
+    if lookup.status == SubmissionLookupStatus.NEW:
+        return None
+    if lookup.status == SubmissionLookupStatus.WITHDRAWN:
+        raise CustomException(
+            409,
+            custom_code=10005,
+            detail="该提交键对应的运行已撤销，请使用新的幂等键提交",
+            data={"reason": SessionSubmissionReason.REQUEST_WITHDRAWN},
+        )
+    if lookup.status == SubmissionLookupStatus.CONFLICT:
+        raise CustomException(
+            409,
+            custom_code=10005,
+            detail="同一提交键的子代理线程、输入或附件设置不一致",
+            data={"reason": SessionSubmissionReason.REQUEST_CONFLICT},
+        )
+    return lookup.run
+
+
 async def create_user_subagent_run(
     db: AsyncSession,
     session: AgentSession,
@@ -1883,21 +1868,16 @@ async def create_user_subagent_run(
 ) -> AgentRun:
     """用户在子代理线程内直接发起新一轮对话（复用原 thread_id 检查点、绑定与工作区）。"""
     owner_id = actor.id
-    if (existing := await db.scalar(select(AgentRun).where(AgentRun.owner_id == owner_id, AgentRun.request_key == idempotency_key))) is not None:
-        saved_msg, refs = await load_run_user_message_and_attachments(db, existing.id)
-        if (
-            existing.session_id != session.id
-            or existing.thread_id != thread_id
-            or existing.parent_run_id is None
-            or saved_msg is None
-            or saved_msg.content != body.input_text
-            or existing.require_mcp_approval != body.require_mcp_approval
-            or [r.artifact_id for r in refs] != body.artifact_ids
-            or {r.artifact_id for r in refs if r.included_in_context} != set(body.context_artifact_ids)
-        ):
-            raise CustomException(
-                409, custom_code=10005, detail="同一提交键的子代理线程、输入或附件设置不一致", data={"reason": SessionSubmissionReason.REQUEST_CONFLICT}
-            )
+    if (
+        existing := await _resolve_subagent_submission_retry(
+            db,
+            owner_id=owner_id,
+            session_id=session.id,
+            thread_id=thread_id,
+            idempotency_key=idempotency_key,
+            body=body,
+        )
+    ) is not None:
         return existing
     if session.archived:
         raise CustomException(409, custom_code=10005, detail="会话已归档，请先取消归档", data={"reason": SessionModelReason.ARCHIVED})
@@ -1968,8 +1948,16 @@ async def create_user_subagent_run(
         await db.commit()
     except (IntegrityError, RunConflictError, ValueError, ModelRetry) as exc:
         await db.rollback()
-        retry = await db.scalar(select(AgentRun).where(AgentRun.owner_id == owner_id, AgentRun.request_key == idempotency_key))
-        if retry is not None and retry.session_id == session.id and retry.thread_id == thread_id:
+        if (
+            retry := await _resolve_subagent_submission_retry(
+                db,
+                owner_id=owner_id,
+                session_id=session.id,
+                thread_id=thread_id,
+                idempotency_key=idempotency_key,
+                body=body,
+            )
+        ) is not None:
             return retry
         raise CustomException(
             409, custom_code=10005, detail=f"向子代理提交对话失败：{exc}", data={"reason": SessionSubmissionReason.SUBMISSION_CONFLICT}

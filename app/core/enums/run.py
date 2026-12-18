@@ -235,6 +235,7 @@ class SessionSubmissionReason(StrEnum):
     """会话提交在幂等校验和并发写入时的冲突原因。"""
 
     REQUEST_CONFLICT = "request_conflict"
+    REQUEST_WITHDRAWN = "request_withdrawn"
     SUBMISSION_CONFLICT = "submission_conflict"
 
 

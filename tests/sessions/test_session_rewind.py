@@ -115,12 +115,8 @@ async def test_rewind_middle_turn_restores_checkpoint_hides_artifacts_and_preser
                     status=1,
                 )
             )
-        art1 = await stage_generated_artifact(
-            env.sessions, run1_id, 1, "lease-1", "r1.md", b"# r1", publish_ready=True, source_path="output/r1.md"
-        )
-        art2 = await stage_generated_artifact(
-            env.sessions, run2_id, 1, "lease-2", "r2.md", b"# r2", publish_ready=True, source_path="output/r2.md"
-        )
+        art1 = await stage_generated_artifact(env.sessions, run1_id, 1, "lease-1", "r1.md", b"# r1", publish_ready=True, source_path="output/r1.md")
+        art2 = await stage_generated_artifact(env.sessions, run2_id, 1, "lease-2", "r2.md", b"# r2", publish_ready=True, source_path="output/r2.md")
         async with env.sessions.begin() as db:
             for rid in (run1_id, run2_id):
                 r = await db.get(AgentRun, rid)
@@ -321,3 +317,67 @@ async def test_rewind_guards_busy_and_archived_and_restores_fork_seed_checkpoint
         assert arch.status_code == 200
         arch_rw = await client.post(f"/api/v2/sessions/{sid}/rewind", headers=h1, json={"before_run_id": run1_id})
         assert arch_rw.status_code == 409, arch_rw.text
+
+
+@pytest.mark.anyio
+async def test_rewind_withdrawn_idempotency_key_returns_409_for_json_and_sse_and_new_key_succeeds(tmp_path: Path):
+    """阶段 1A：首次提交(201) → 完成 → 回退(200) → 原键 JSON/SSE 重交返回 409(request_withdrawn) → 新键提交(201 且可读)。"""
+    async with v2_test_env(
+        tmp_path,
+        db_name="rewind-withdrawn.db",
+        users=(TestUserSpec(id=1, username="rw-1a", role=UserRole.USER),),
+        seed_default_model=True,
+        seed_default_agent=True,
+    ) as env:
+        client = env.client
+        h1 = env.auth("rw-1a")
+        created = await client.post("/api/v2/sessions", headers=h1, json={"title": "1A 回退重交"})
+        assert created.status_code == 201
+        sid = created.json()["id"]
+
+        orig_key = f"idem-rewind-{uuid4()}"
+        sub1 = await client.post(
+            f"/api/v2/sessions/{sid}/runs",
+            headers={**h1, "Idempotency-Key": orig_key},
+            json={"input_text": "首轮提问"},
+        )
+        assert sub1.status_code == 201, sub1.text
+        run1_id = sub1.json()["id"]
+
+        done1 = await execute_text_run(env.sessions, run1_id, ScriptedChatModel([ai_text("首轮回答")]))
+        assert done1.state == RunState.COMPLETED
+
+        rw = await client.post(f"/api/v2/sessions/{sid}/rewind", headers=h1, json={"before_run_id": run1_id})
+        assert rw.status_code == 200, rw.text
+
+        # 原键 JSON 重交 -> 409 + request_withdrawn（绝不返回已软删的不可读 Run）
+        retry_json = await client.post(
+            f"/api/v2/sessions/{sid}/runs",
+            headers={**h1, "Idempotency-Key": orig_key},
+            json={"input_text": "首轮提问"},
+        )
+        assert retry_json.status_code == 409, retry_json.text
+        assert retry_json.json()["data"]["reason"] == "request_withdrawn"
+
+        # 原键 SSE 开流前返回相同 409 + request_withdrawn
+        retry_sse = await client.post(
+            f"/api/v2/sessions/{sid}/runs",
+            headers={**h1, "Idempotency-Key": orig_key, "Accept": "text/event-stream"},
+            json={"input_text": "首轮提问"},
+        )
+        assert retry_sse.status_code == 409, retry_sse.text
+        assert retry_sse.json()["data"]["reason"] == "request_withdrawn"
+
+        # 换新键提交 -> 201 且新 Run 正常可读
+        new_key = f"idem-fresh-{uuid4()}"
+        sub2 = await client.post(
+            f"/api/v2/sessions/{sid}/runs",
+            headers={**h1, "Idempotency-Key": new_key},
+            json={"input_text": "首轮提问"},
+        )
+        assert sub2.status_code == 201, sub2.text
+        run2_id = sub2.json()["id"]
+        assert run2_id != run1_id
+        got = await client.get(f"/api/v2/runs/{run2_id}", headers=h1)
+        assert got.status_code == 200, got.text
+        assert got.json()["id"] == run2_id
