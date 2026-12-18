@@ -12,7 +12,7 @@
 | 启动 API、Worker 和 RustFS | [本地开发](local-development.md) |
 | 调整运行限额与遥测 | [配置与运行限额](configuration.md) |
 | 定位服务域与数据边界 | [架构与核心业务](architecture.md) |
-| 迁移数据库、选择测试范围 | [数据库迁移与测试](testing.md) |
+| 迁移数据库、选择测试范围 | [数据库迁移与测试](testing.md) · [运行内核整改总览与阶段 0](runtime-plan-0.md) |
 
 ## 核心运行与扩展专题
 
