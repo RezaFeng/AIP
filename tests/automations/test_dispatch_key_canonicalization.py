@@ -161,11 +161,11 @@ async def test_automation_manual_long_keys_80_and_128_produce_distinct_runs_and_
 
 
 @pytest.mark.anyio
-async def test_p1_01_upgrade_window_legacy_slot_reuse_truncated_conflict_and_webhook_payload_conflict(tmp_path: Path) -> None:
-    """P1-01 反例回归：升级窗口内完整可证明的旧槽位必须复用；无法还原的旧截断键显式 409；Webhook 同投递 ID 异载荷显式 409。"""
+async def test_canonical_v1_slot_idempotency_webhook_payload_conflict_and_legacy_compat_removed(tmp_path: Path) -> None:
+    """阶段 5G 收口回归：规范 v1 槽位保持幂等复用与 Webhook 同投递 ID 异载荷 409；过渡期旧槽位兼容分支已彻底移除。"""
     async with v2_test_env(
         tmp_path,
-        db_name="p1-01-legacy.db",
+        db_name="p1-01-canonical.db",
         users=(TestUserSpec(id=1, username="auto-p101-user", role=UserRole.ADMIN),),
         seed=_seed,
         seed_default_agent=True,
@@ -199,86 +199,54 @@ async def test_p1_01_upgrade_window_legacy_slot_reuse_truncated_conflict_and_web
         webhook_path = created.json()["webhook"]["callback_path"]
         webhook_secret = created.json()["webhook_secret"]
 
-        # 1) 模拟升级前遗留的完整可证明旧槽位 manual:prior-key-31 + auto:{id}:manual:prior-key-31
-        r1 = await client.post(f"/api/v2/automations/{auto_id}/trigger", headers={**headers, "Idempotency-Key": "prior-key-31"})
+        # 1) 规范 v1 手动幂等键：同键重送复用同一派发与 Run
+        r1 = await client.post(f"/api/v2/automations/{auto_id}/trigger", headers={**headers, "Idempotency-Key": "canonical-key-31"})
         assert r1.status_code == 202, r1.text
         first_dispatch_id = r1.json()["id"]
         first_run_id = r1.json()["run_id"]
         async with env.sessions.begin() as db:
             await db.execute(
-                update(AutomationDispatch).where(AutomationDispatch.id == first_dispatch_id).values(slot_key="manual:prior-key-31")
+                update(AgentRun).where(AgentRun.id == first_run_id).values(state=RunState.COMPLETED.value, active_thread_id=None)
             )
-            await db.execute(
-                update(AgentRun)
-                .where(AgentRun.id == first_run_id)
-                .values(
-                    request_key=f"auto:{auto_id}:manual:prior-key-31",
-                    state=RunState.COMPLETED.value,
-                    active_thread_id=None,
-                )
-            )
-
-        # 用同一短键重送：必须复用首个派发和 Run，不得产生第二个 Run
-        r2 = await client.post(f"/api/v2/automations/{auto_id}/trigger", headers={**headers, "Idempotency-Key": "prior-key-31"})
+        r2 = await client.post(f"/api/v2/automations/{auto_id}/trigger", headers={**headers, "Idempotency-Key": "canonical-key-31"})
         assert r2.status_code == 202, r2.text
         assert r2.json()["id"] == first_dispatch_id
         assert r2.json()["run_id"] == first_run_id
 
-        # 2) Webhook 升级窗口内短键 (<100 字符) 旧槽位复用，且同键异载荷必须返回 409
+        # 2) Webhook 规范 v1 槽位：同投递 ID 同载荷复用，异载荷显式 409 IDEMPOTENCY_CONFLICT
         wh1 = await client.post(
             webhook_path,
-            headers={"Authorization": f"Bearer {webhook_secret}", "X-Delivery-Id": "wh-legacy-short"},
+            headers={"Authorization": f"Bearer {webhook_secret}", "X-Delivery-Id": "wh-canonical-01"},
             json={"event": "order.created", "amount": 100},
         )
         assert wh1.status_code == 202, wh1.text
-        wh1_dispatch_id = wh1.json()["dispatch_id"]
         wh1_run_id = wh1.json()["run_id"]
         async with env.sessions.begin() as db:
-            await db.execute(
-                update(AutomationDispatch).where(AutomationDispatch.id == wh1_dispatch_id).values(slot_key="webhook:wh-legacy-short")
-            )
             await db.execute(
                 update(AgentRun).where(AgentRun.id == wh1_run_id).values(state=RunState.COMPLETED.value, active_thread_id=None)
             )
 
         wh_same = await client.post(
             webhook_path,
-            headers={"Authorization": f"Bearer {webhook_secret}", "X-Delivery-Id": "wh-legacy-short"},
+            headers={"Authorization": f"Bearer {webhook_secret}", "X-Delivery-Id": "wh-canonical-01"},
             json={"event": "order.created", "amount": 100},
         )
         assert wh_same.status_code == 202, wh_same.text
         assert wh_same.json()["deduplicated"] is True
         assert wh_same.json()["run_id"] == wh1_run_id
 
-        # 同投递 ID 不同载荷 -> 必须显式 409，不能返回 202 deduplicated=True
         wh_diff = await client.post(
             webhook_path,
-            headers={"Authorization": f"Bearer {webhook_secret}", "X-Delivery-Id": "wh-legacy-short"},
+            headers={"Authorization": f"Bearer {webhook_secret}", "X-Delivery-Id": "wh-canonical-01"},
             json={"event": "order.created", "amount": 999},
         )
         assert wh_diff.status_code == 409, wh_diff.text
 
-        # 3) 无法还原的旧截断 Webhook 槽位 (>=100 字符前缀碰撞) -> 必须显式 409，不得推断等价或重发
-        prefix_100 = "t" * 100
-        long_key_a = prefix_100 + "-suffix-a"
-        long_key_b = prefix_100 + "-suffix-b"
-        wh_long = await client.post(
-            webhook_path,
-            headers={"Authorization": f"Bearer {webhook_secret}", "X-Delivery-Id": long_key_a},
-            json={"event": "long"},
-        )
-        assert wh_long.status_code == 202, wh_long.text
+        # 3) 确认过渡期旧槽位兼容分支已移除：非 v1: 历史槽位不再被新建请求匹配
         async with env.sessions.begin() as db:
             await db.execute(
-                update(AutomationDispatch).where(AutomationDispatch.id == wh_long.json()["dispatch_id"]).values(slot_key=f"webhook:{prefix_100}")
+                update(AutomationDispatch).where(AutomationDispatch.id == first_dispatch_id).values(slot_key="manual:legacy-only-row")
             )
-            await db.execute(
-                update(AgentRun).where(AgentRun.id == wh_long.json()["run_id"]).values(state=RunState.COMPLETED.value, active_thread_id=None)
-            )
-
-        wh_ambiguous = await client.post(
-            webhook_path,
-            headers={"Authorization": f"Bearer {webhook_secret}", "X-Delivery-Id": long_key_b},
-            json={"event": "long"},
-        )
-        assert wh_ambiguous.status_code == 409, wh_ambiguous.text
+        r3 = await client.post(f"/api/v2/automations/{auto_id}/trigger", headers={**headers, "Idempotency-Key": "legacy-only-row"})
+        assert r3.status_code == 202, r3.text
+        assert r3.json()["id"] != first_dispatch_id

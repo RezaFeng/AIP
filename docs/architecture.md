@@ -6,11 +6,11 @@ Y-Point 的 API 和 Worker 独立运行。外部前端 `nashu-aip` 和其他客�
 
 ## 核心业务闭环
 
-1. **接收请求**　[FastAPI 入口](../app/main.py) 注册中间件、异常处理器与路由。`app/api/v2/` 负责 HTTP 契约、鉴权和响应，业务决策交给领域服务。
-2. **创建运行**　[运行生命周期](../app/services/runs/lifecycle.py) 创建 `AgentRun`，按线程控制排队。API 可以直接返回运行信息，也可以保持 SSE 连接。
-3. **认领与执行**　[Worker 入口](../app/worker.py) 启动执行器。Worker 通过数据库租约认领任务，装配模型、上下文与工具，再由 [Harness](../app/services/harness/engine.py) 推进 `Agent.iter()`。
-4. **保存与恢复**　每步新增的不可变消息按 `(tenant_id, thread_id, chunk_seq)` 增量写入 `yp_thread_message_chunk`，`RunStepSnapshot` 通过 `message_refs_json` 引用分块，消除长程运行 $O(N^2)$ 写放大；终态运行超期中间快照由 Worker 冷热分层 GC 回收。需要人工确认、定时休眠（`timer`）、外部信号（`external_event`）或语义停滞确认（`stagnation_alert`）时保存 `RunInterrupt` 并释放执行槽位。
-5. **交付结果**　高频流式增量推入流缓冲（Redis Stream / 本地环形缓冲），结构边界一次性折叠落盘并按严格连续帧号回放，客户端通过 [事件流](../app/services/runs/streaming/) 接收模型输出和细粒度执行阶段变化。正式文件由产物服务发布，项目或空间按作用域归档并自动生成语义变更摘要。
+1. **接收请求**　[FastAPI 入口](../app/main.py) 与 [Worker 入口](../app/worker.py) 均通过 [统一插件装配](../app/assembly.py) 按固定顺序幂等注册共享域插件，并隔离角色专属生命周期钩子。`app/api/v2/` 负责 HTTP 契约、鉴权和响应，业务决策交给领域服务。
+2. **创建运行**　[运行生命周期](../app/services/runs/lifecycle.py) 在域事务内持久化业务事实并通过事务作用域 `PostCommitSignals` 暂存唤醒/流/黑板通知（回滚即清空，丢失可由数据库恢复）。API 可以直接返回运行信息，也可以保持 SSE 连接。
+3. **认领与执行**　[Worker 入口](../app/worker.py) 启动独立隔离命名空间的执行器（按实例写入健康与就绪标记，排空时立即撤销就绪并保持存活）。Worker 通过数据库租约认领任务，装配模型、上下文与工具，再由 [Harness](../app/services/harness/engine.py) 推进 `Agent.iter()`。
+4. **保存与恢复**　每步新增的不可变消息按 `(tenant_id, thread_id, chunk_seq)` 增量写入 `yp_thread_message_chunk`，`RunStepSnapshot` 通过 `message_refs_json` 引用分块，消除长程运行 $O(N^2)$ 写放大；终态运行超期中间快照由 Worker 按 `(sort_ts, id)` 持久游标推进冷热分层 GC（锁外归档、短事务与分叉统一锁序复核后删除）。需要人工确认、定时休眠（`timer`）、外部信号（`external_event`）或语义停滞确认（`stagnation_alert`）时保存 `RunInterrupt` 并释放执行槽位。
+5. **交付结果**　高频流式增量推入流缓冲（Redis Stream / 本地环形缓冲），结构边界一次性折叠落盘并按纯状态机回放严格连续帧号（先订阅后读高水位去重、父子游标独立、慢消费有界断连），客户端通过 [事件流](../app/services/runs/streaming/) 接收模型输出和细粒度执行阶段变化。正式文件由产物服务发布，项目或空间按作用域归档并自动生成语义变更摘要。
 
 提交、重连、取消与分叉的客户端操作见 [Run、会话与实时恢复](runs-and-sessions.md)。
 
@@ -45,3 +45,32 @@ Y-Point 的 API 和 Worker 独立运行。外部前端 `nashu-aip` 和其他客�
 - **个人与共享范围**　[项目](projects.md) 在同一用户的会话间共享资料。[空间](spaces.md) 按成员授权共享时间线，每个话题拥有独立会话。自动化专属会话与人工话题隔离。
 - **事务与存储**　生产使用 PostgreSQL，本地开发与测试可用 SQLite。迁移入口见 [数据库迁移与测试](testing.md)。运行步骤、决议与会话检查点同库提交。[附件和交付物](artifacts.md)、技能包与沙箱休眠快照使用 S3 对象存储。
 - **通知与遥测**　多实例 SSE 通过 Redis 共享唤醒通知，单进程可用内存总线。可选 OTLP 追踪用于排查执行过程，运行恢复依赖数据库检查点。选型见 [ADR-0003](adr/0003-observability-and-replay.md)。
+- **模型客户端与记忆投影**　[供应商网关](../app/services/providers/gateway.py) 与客户端池按传输配置和供应商版本引用计数借用底层连接，普通变更排空在途流后关闭，密钥撤销立即中止受影响调用；[记忆服务](../app/services/memory/jobs.py) 以源记录驱动分块对账修复向量投影并做条件回写，在线召回仅记录有界修复提示。
+- **鉴权后 SQL 分页**　Agent 与 Skill 目录列表在 SQL 层统一完成多租户/多授权去重、草稿与发布版本选择、计数与稳定排序，仅对当前页批量装配详情。
+
+## 升级链、故障处置与回滚兼容矩阵
+
+### 迁移升级链与可执行校验
+
+真实升级链由 `migrations/versions/001_initial.py` 顺序推进至 `migrations/versions/018_stage4c_cancel_epoch_and_task_relations.py`，结构、RLS 与往返升降级由可执行门禁持续验证，不依赖手工计数：
+
+- `uv run alembic heads` / `uv run alembic check`
+- `uv run pytest -q tests/db/test_migration_upgrades_and_pg_rls.py`
+- `uv run pytest -q tests/test_architecture_imports.py`
+- `docker/preflight.py`（通过 `YPOINT_SERVICE_ROLE=migrate|api|worker` 校验数据库最小权限与非 `SUPERUSER`/`BYPASSRLS` 约束）
+
+### 故障处置顺序
+
+1. **止损隔离**：若出现重复执行、越权可见、凭证泄漏或恢复点异常，先暂停对应自动化派发或清理任务，撤销受损 Worker 就绪态（发送 `SIGTERM` 进入排空，或撤销密钥触发客户端池主动中止），避免强杀破坏在途租约与现场证据。
+2. **保留证据**：采集数据库运行状态、心跳/租约表、事件序列与 S3 归档对象元数据，确认受影响租户与 Run 范围。
+3. **验证并回退**：优先按阶段边界回退至最后兼容版本，回退顺序遵循“先缩容排空 Worker，再切回 API/Worker 镜像，保留业务库与工作区卷”，不重新启用已撤销凭证。
+
+### 回滚兼容矩阵与单向历史读取退出判据
+
+| 能力域 | 升级/回滚策略 | 保留的单向历史读取及退出存量查询 |
+| --- | --- | --- |
+| 自动化派发槽位 | 已彻底移除 `LEGACY_SLOT_COMPAT_ENABLED` 过渡分支，全量使用规范 `v1:` 槽位 | 无旧读路径；上线前确认 `SELECT count(*) FROM yp_automation_dispatch WHERE slot_key NOT LIKE 'v1:%'` 为 0 |
+| 运行步骤游标与快照 | 新写一律写入 `message_refs_json` 与 `state_json.cursor`，回收按 `(sort_ts, id)` 游标推进 | `decode_step_cursor` 与快照读取保留单向历史读取；退出判据：`SELECT count(*) FROM yp_run_step_snapshot WHERE state_json->>'cursor' IS NULL OR (messages_json IS NOT NULL AND messages_json <> '')` 为 0 |
+| AG-UI 事件回放 | 新写一律落盘连续 `ag_ui_seq` | `replay_ag_ui_frames` 保留 `ag_ui_seq IS NULL` 单向历史读取；退出判据：`SELECT count(*) FROM yp_agent_run_event WHERE ag_ui_seq IS NULL` 为 0 |
+| 沙箱工作区迁移 | 持久化工作区卷按代次与节点亲和激活，孤儿对账按控制面账本回收 | `SandboxSessionManager` 保留旧 S3 休眠快照一次性迁入持久卷；退出判据：`SELECT count(*) FROM yp_sandbox_lease WHERE snapshot_storage_key IS NOT NULL AND workspace_node_id IS NOT NULL` 为 0 |
+| Worker 隔离目录与探针 | 先单副本验证，再扩容；回退先缩至单副本排空，保留共享 `skill-cache` 与 `workspace-volumes` | `read_worker_health_marker` 兼容单行旧 UUID 健康文本，待全量副本重启为 JSON 标记后可移除 |

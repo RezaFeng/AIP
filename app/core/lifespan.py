@@ -23,9 +23,27 @@ def register_startup_hook(name: str, hook: Callable[[], Awaitable[None]]) -> Non
     _STARTUP_HOOKS[name] = hook
 
 
+def unregister_startup_hook(name: str) -> None:
+    """按名称注销启动钩子。"""
+    _STARTUP_HOOKS.pop(name, None)
+
+
 def register_shutdown_hook(name: str, hook: Callable[[], Awaitable[None]]) -> None:
     """注册应用关闭时执行的异步清理钩子（按名称幂等覆盖）。"""
     _SHUTDOWN_HOOKS[name] = hook
+
+
+def unregister_shutdown_hook(name: str) -> None:
+    """按名称注销关闭钩子。"""
+    _SHUTDOWN_HOOKS.pop(name, None)
+
+
+def snapshot_lifespan_hooks() -> dict[str, tuple[str, ...]]:
+    """返回当前已注册启动/关闭钩子的确定性顺序快照。"""
+    return {
+        "startup": tuple(_STARTUP_HOOKS),
+        "shutdown": tuple(_SHUTDOWN_HOOKS),
+    }
 
 
 def _log_startup_info() -> None:

@@ -12,7 +12,7 @@ from sqlalchemy.exc import OperationalError, ProgrammingError
 
 from app.api import api
 from app.api.health import router as health_router
-from app.core.concurrency import QoSLane
+from app.assembly import assemble_plugins
 from app.core.config import get_config
 from app.core.exception_handlers import register_exception_handlers
 from app.core.lifespan import lifespan, register_shutdown_hook, register_startup_hook
@@ -21,71 +21,19 @@ from app.core.telemetry import configure_telemetry, shutdown_telemetry
 from app.core.tenant import system_cross_tenant_scope
 from app.db.session import AsyncSessionLocal, engine
 from app.schemas.runtime_limits import HealthLiveOut
-from app.services.agents.service import register_agent_governance_plugins
-from app.services.artifacts.store import register_artifact_plugins
 from app.services.auth.rbac import ensure_builtin_roles
 from app.services.auth.tenants import ensure_default_tenant
-from app.services.automations.dispatcher import register_automation_plugins
-from app.services.mcp.tool_source import register_mcp_tool_source
-from app.services.memory.extractor import build_default_memory_model_resolver
-from app.services.memory.hooks import build_memory_deps, build_memory_runtime_settings, register_memory_plugins
-from app.services.projects.hooks import register_project_plugins, register_project_session_digest_updater
-from app.services.providers.catalog import register_provider_governance_plugins
-from app.services.providers.gateway import RequestContext, register_provider_lifecycle
-from app.services.runs.streaming.ag_ui import register_ag_ui_delivery_hook
-from app.services.sandbox.sessions import register_sandbox_plugins
-from app.services.sessions.blackboard import register_session_blackboard_plugin
-from app.services.sessions.delegation import (
-    register_delegation_plugins,
-    set_delegation_artifact_settings,
-    set_max_parallel_subagents,
-)
-from app.services.sessions.service import register_session_plugins, update_session_reply_digest
-from app.services.sessions.workspace_tasks import register_workspace_task_plugins
 from app.services.skills.package import MAX_PACKAGE_BYTES
 from app.services.skills.registry import MAX_IMPORT_FILES
-from app.services.skills.tool_source import register_skill_tool_sources
-from app.services.spaces.hooks import register_session_digest_updater, register_space_plugins
-from app.services.tools.approval import register_tool_approval_interrupt_handler
-from app.services.tools.assembly import register_builtin_tool_sources
 
 project_config = get_config()
-set_max_parallel_subagents(project_config.MAX_PARALLEL_SUBAGENTS)
-set_delegation_artifact_settings(project_config.to_artifact_settings())
-
-register_builtin_tool_sources()
-register_artifact_plugins()
-register_sandbox_plugins()
-register_session_plugins()
-register_session_blackboard_plugin()
-register_delegation_plugins()
-register_workspace_task_plugins()
-register_skill_tool_sources()
-register_mcp_tool_source()
-register_ag_ui_delivery_hook()
-register_tool_approval_interrupt_handler()
-register_automation_plugins(settings=project_config.to_automation_settings())
-register_space_plugins(redis_enabled=project_config.REDIS_ENABLED)
-register_session_digest_updater(update_session_reply_digest)
-register_project_plugins()
-register_project_session_digest_updater(update_session_reply_digest)
-register_agent_governance_plugins()
-register_provider_governance_plugins()
-register_provider_lifecycle()
-_memory_settings = project_config.to_memory_settings()
-_memory_deps = build_memory_deps(
-    AsyncSessionLocal,
+_api_assembly = assemble_plugins(
+    role="api",
+    settings=project_config.to_app_settings(),
+    sessions=AsyncSessionLocal,
     dialect_name=engine.dialect.name,
-    settings=build_memory_runtime_settings(_memory_settings, redis_enabled=project_config.REDIS_ENABLED),
-    model_resolver=build_default_memory_model_resolver(
-        AsyncSessionLocal,
-        redis_enabled=project_config.REDIS_ENABLED,
-        rerank_enabled=_memory_settings.rerank_enabled,
-        interactive_context=lambda tid: RequestContext(tenant_id=tid, qos_lane=QoSLane.P0_INTERACTIVE),
-        background_context=lambda tid: RequestContext(tenant_id=tid, qos_lane=QoSLane.P2_BACKGROUND),
-    ),
 )
-register_memory_plugins(_memory_deps)
+_memory_deps = _api_assembly.memory_deps
 async def _shutdown_telemetry_runtime() -> None:
     shutdown_telemetry()
 

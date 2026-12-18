@@ -251,7 +251,7 @@ class StepCursor:
 
 def decode_step_cursor(snapshot: RunStepSnapshot) -> StepCursor:
     """单一游标解码器：存在 cursor 时严格校验版本（未知版本失败关闭）；
-    缺失 cursor 时提供有界升级期读兼容（移除判据：阶段 5 前确认所有预 1B 无 cursor 快照已过保留期且活跃运行中无缺失行后删除）。
+    缺失 cursor 时仅保留单向历史读取（退出判据：`SELECT count(*) FROM yp_run_step_snapshot WHERE state_json->>'cursor' IS NULL` 归零后移除）。
     """
     raw_state = snapshot.state_json if isinstance(snapshot.state_json, Mapping) else {}
     if "cursor" in raw_state and raw_state["cursor"] is not None:

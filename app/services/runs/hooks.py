@@ -491,6 +491,74 @@ async def write_committed_checkpoint(db: AsyncSession, run: AgentRun, checkpoint
         await store.write(db, run, checkpoint_id)
 
 
+def _all_run_hook_registries() -> tuple[dict[str, Any], ...]:
+    return (
+        _RUN_CLAIM_GUARDS,
+        _RUN_STATE_LISTENERS,
+        _QUEUED_RUN_UPDATED_LISTENERS,
+        _RUN_DISPATCH_FILTERS,
+        _INTERRUPT_PERSISTED_LISTENERS,
+        _INTERRUPT_RESOLVED_LISTENERS,
+        _RUN_COMPLETION_GUARDS,
+        _RUN_COMPLETION_HOOKS,
+        _RUN_CONTEXT_PROVIDERS,
+        _WIRE_REQUEST_ENRICHERS,
+        _RUN_SOURCE_EXTRACTION_LISTENERS,
+        _RUN_INBOX_DELIVERY_PROVIDERS,
+        _RUN_INBOX_ACK_PROVIDERS,
+        _RUN_BLACKBOARD_PROVIDERS,
+        _CHECKPOINT_POINTER_STORES,
+        _RUN_ACCESS_POLICIES,
+        _RUN_EXECUTION_POLICIES,
+        _SESSION_SUPERVISION_CANCEL_HOOKS,
+    )
+
+
+def snapshot_run_hook_registrations() -> dict[str, tuple[str, ...]]:
+    """返回所有运行核心钩子注册表的确定性顺序快照（用于装配验收与重复注册检测）。"""
+    return {
+        "run_claim_guards": tuple(_RUN_CLAIM_GUARDS),
+        "run_state_listeners": tuple(_RUN_STATE_LISTENERS),
+        "queued_run_updated_listeners": tuple(_QUEUED_RUN_UPDATED_LISTENERS),
+        "run_dispatch_filters": tuple(_RUN_DISPATCH_FILTERS),
+        "interrupt_persisted_listeners": tuple(_INTERRUPT_PERSISTED_LISTENERS),
+        "interrupt_resolved_listeners": tuple(_INTERRUPT_RESOLVED_LISTENERS),
+        "run_completion_guards": tuple(_RUN_COMPLETION_GUARDS),
+        "run_completion_hooks": tuple(_RUN_COMPLETION_HOOKS),
+        "run_context_providers": tuple(_RUN_CONTEXT_PROVIDERS),
+        "wire_request_enrichers": tuple(_WIRE_REQUEST_ENRICHERS),
+        "run_source_extraction_listeners": tuple(_RUN_SOURCE_EXTRACTION_LISTENERS),
+        "run_inbox_delivery_providers": tuple(_RUN_INBOX_DELIVERY_PROVIDERS),
+        "run_inbox_ack_providers": tuple(_RUN_INBOX_ACK_PROVIDERS),
+        "run_blackboard_providers": tuple(_RUN_BLACKBOARD_PROVIDERS),
+        "checkpoint_pointer_stores": tuple(_CHECKPOINT_POINTER_STORES),
+        "run_access_policies": tuple(_RUN_ACCESS_POLICIES),
+        "run_execution_policies": tuple(_RUN_EXECUTION_POLICIES),
+        "session_supervision_cancel_hooks": tuple(_SESSION_SUPERVISION_CANCEL_HOOKS),
+    }
+
+
+def clear_run_hook_registrations() -> None:
+    """清空所有运行核心钩子注册表（仅供隔离测试重置装配态，生产代码不得调用）。"""
+    for registry in _all_run_hook_registries():
+        registry.clear()
+
+
+def capture_run_hook_registries() -> tuple[dict[str, Any], ...]:
+    """捕获所有运行核心钩子注册表的浅拷贝，配合 restore_run_hook_registries 实现测试隔离恢复。"""
+    return tuple(dict(registry) for registry in _all_run_hook_registries())
+
+
+def restore_run_hook_registries(captured: tuple[dict[str, Any], ...]) -> None:
+    """将所有运行核心钩子注册表恢复到先前捕获的精确状态。"""
+    registries = _all_run_hook_registries()
+    if len(captured) != len(registries):
+        raise ValueError("捕获的钩子注册表数量不匹配")
+    for registry, saved in zip(registries, captured, strict=True):
+        registry.clear()
+        registry.update(saved)
+
+
 async def validate_checkpoint_thread_owner(
     db: AsyncSession,
     owner_id: int,

@@ -1,0 +1,183 @@
+# -*- coding: utf-8 -*-
+"""统一应用插件装配入口（API / Worker / Test 单一真相源，禁止领域服务反向导入本模块）。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Literal
+
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.core.concurrency import QoSLane
+from app.core.settings import AppSettings
+from app.services.agents.service import register_agent_governance_plugins
+from app.services.artifacts.store import register_artifact_plugins
+from app.services.automations.dispatcher import register_automation_plugins
+from app.services.mcp.tool_source import register_mcp_tool_source
+from app.services.memory.extractor import build_default_memory_model_resolver
+from app.services.memory.hooks import build_memory_deps, build_memory_runtime_settings, register_memory_plugins
+from app.services.memory.service import MemoryDeps
+from app.services.projects.hooks import register_project_plugins, register_project_session_digest_updater
+from app.services.providers.catalog import register_provider_governance_plugins
+from app.services.providers.gateway import RequestContext, register_provider_lifecycle
+from app.services.runs.streaming.ag_ui import register_ag_ui_delivery_hook
+from app.services.sandbox.sessions import register_sandbox_plugins
+from app.services.sessions.blackboard import register_session_blackboard_plugin
+from app.services.sessions.delegation import (
+    register_delegation_plugins,
+    set_delegation_artifact_settings,
+    set_max_parallel_subagents,
+)
+from app.services.sessions.service import register_session_plugins, update_session_reply_digest
+from app.services.sessions.workspace_tasks import register_workspace_task_plugins
+from app.services.skills.tool_source import register_skill_tool_sources
+from app.services.spaces.hooks import register_session_digest_updater, register_space_plugins
+from app.services.tools.approval import register_tool_approval_interrupt_handler
+from app.services.tools.assembly import register_builtin_tool_sources
+
+AssemblyRole = Literal["api", "worker", "test"]
+
+CORE_PLUGIN_ORDER: tuple[str, ...] = (
+    "builtin_tool_sources",
+    "artifacts",
+    "sandbox",
+    "sessions",
+    "delegation",
+    "skills",
+    "mcp",
+    "ag_ui_delivery",
+    "tool_approval_interrupt",
+    "agent_governance",
+    "provider_governance",
+)
+
+WORKSPACE_DOMAIN_PLUGIN_ORDER: tuple[str, ...] = (
+    "session_blackboard",
+    "workspace_tasks",
+    "automations",
+    "spaces",
+    "space_session_digest_updater",
+    "projects",
+    "project_session_digest_updater",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class PluginAssemblyResult:
+    """单次插件装配结果摘要（记录角色、已注册项确定顺序与记忆依赖对象）。"""
+
+    role: AssemblyRole
+    registered_plugins: tuple[str, ...]
+    memory_deps: MemoryDeps | None = None
+
+
+def build_runtime_memory_deps(
+    *,
+    settings: AppSettings,
+    sessions: async_sessionmaker[AsyncSession],
+    dialect_name: str,
+) -> MemoryDeps:
+    """按显式 AppSettings 与数据库会话工厂构造共享 MemoryDeps。"""
+    mem = settings.memory
+    redis_enabled = settings.run.redis_enabled
+    return build_memory_deps(
+        sessions,
+        dialect_name=dialect_name,
+        settings=build_memory_runtime_settings(mem, redis_enabled=redis_enabled),
+        model_resolver=build_default_memory_model_resolver(
+            sessions,
+            redis_enabled=redis_enabled,
+            rerank_enabled=mem.rerank_enabled,
+            interactive_context=lambda tid: RequestContext(tenant_id=tid, qos_lane=QoSLane.P0_INTERACTIVE),
+            background_context=lambda tid: RequestContext(tenant_id=tid, qos_lane=QoSLane.P2_BACKGROUND),
+        ),
+    )
+
+
+def assemble_plugins(
+    *,
+    role: AssemblyRole,
+    settings: AppSettings | None = None,
+    sessions: async_sessionmaker[AsyncSession] | None = None,
+    dialect_name: str | None = None,
+    include_workspace_domains: bool | None = None,
+    include_memory: bool | None = None,
+) -> PluginAssemblyResult:
+    """按确定顺序幂等注册共享与角色差异插件：
+    - `test`：仅注册核心域插件（不连接外部库/Redis，不注入 API lifespan 钩子）；
+    - `worker`：注册核心域 + 协作/项目/自动化工作区插件 + 记忆插件；
+    - `api`：在 `worker` 共享集基础上额外注册 API 专属 `provider_lifecycle` 关闭钩子。
+    """
+    effective = settings if settings is not None else AppSettings()
+    if settings is not None:
+        set_max_parallel_subagents(settings.run.max_parallel_subagents)
+        set_delegation_artifact_settings(settings.artifact)
+
+    registered: list[str] = []
+
+    # 1) 公共核心域插件（API / Worker / Test 共同依赖，固定确定顺序）
+    register_builtin_tool_sources()
+    registered.append("builtin_tool_sources")
+    register_artifact_plugins()
+    registered.append("artifacts")
+    register_sandbox_plugins()
+    registered.append("sandbox")
+    register_session_plugins()
+    registered.append("sessions")
+    register_delegation_plugins()
+    registered.append("delegation")
+    register_skill_tool_sources()
+    registered.append("skills")
+    register_mcp_tool_source()
+    registered.append("mcp")
+    register_ag_ui_delivery_hook()
+    registered.append("ag_ui_delivery")
+    register_tool_approval_interrupt_handler()
+    registered.append("tool_approval_interrupt")
+    register_agent_governance_plugins()
+    registered.append("agent_governance")
+    register_provider_governance_plugins()
+    registered.append("provider_governance")
+
+    # 2) 运行态工作区/协作/自动化插件（API / Worker 默认启用；Test 按需启用）
+    enable_workspace_domains = role in {"api", "worker"} if include_workspace_domains is None else include_workspace_domains
+    if enable_workspace_domains:
+        register_session_blackboard_plugin()
+        registered.append("session_blackboard")
+        register_workspace_task_plugins()
+        registered.append("workspace_tasks")
+        register_automation_plugins(settings=settings.automation if settings is not None else None)
+        registered.append("automations")
+        register_space_plugins(redis_enabled=effective.run.redis_enabled if settings is not None else False)
+        registered.append("spaces")
+        register_session_digest_updater(update_session_reply_digest)
+        registered.append("space_session_digest_updater")
+        register_project_plugins()
+        registered.append("projects")
+        register_project_session_digest_updater(update_session_reply_digest)
+        registered.append("project_session_digest_updater")
+
+    # 3) 记忆插件（需要显式会话工厂与数据库方言）
+    enable_memory = role in {"api", "worker"} if include_memory is None else include_memory
+    memory_deps: MemoryDeps | None = None
+    if enable_memory:
+        if sessions is None or not dialect_name:
+            raise ValueError("启用记忆插件装配时必须显式传入 sessions 与 dialect_name")
+        memory_deps = build_runtime_memory_deps(
+            settings=effective,
+            sessions=sessions,
+            dialect_name=dialect_name,
+        )
+        register_memory_plugins(memory_deps)
+        registered.append("memory")
+
+    # 4) 角色专属钩子：仅 API 进程将供应商网关优雅排空挂入 FastAPI lifespan（Worker 在退出阶段显式关闭）
+    if role == "api":
+        register_provider_lifecycle()
+        registered.append("provider_lifecycle")
+
+    return PluginAssemblyResult(
+        role=role,
+        registered_plugins=tuple(registered),
+        memory_deps=memory_deps,
+    )

@@ -91,10 +91,6 @@ from app.services.automations.tool_source import (
 )
 
 AUTOMATION_PLUGIN_NAME = "automations"
-# 有界升级窗口旧槽位兼容开关（移除判据：过 dispatch_retention_days 保留期且线上 yp_automation_dispatch 中 0 条非 v1: 槽位记录后于阶段 5 移除）
-LEGACY_SLOT_COMPAT_ENABLED = True
-_LEGACY_MANUAL_UNTRUNCATED_MAX_LEN = 79  # len("auto:") + 36 + len(":manual:") == 49; 128 - 49 == 79
-_LEGACY_WEBHOOK_UNTRUNCATED_MAX_LEN = 100  # 升级前 webhook 槽位为 f"webhook:{delivery[:100]}"
 
 
 @dataclass(frozen=True)
@@ -222,65 +218,24 @@ async def resolve_existing_automation_dispatch(
     has_explicit_delivery_id: bool = True,
     expected_webhook_excerpt: str | None = None,
 ) -> AutomationDispatch | None:
-    """统一查找既有自动化派发（先查规范 v1 槽位，再在有界升级窗口内查旧槽位）：
-    - 完整可证明未截断旧槽位复用；
-    - 无法证明等价的旧截断键冲突显式抛出 409；
-    - Webhook 同投递 ID 异载荷显式抛出 409。
-    """
+    """按规范 v1 幂等槽位查找既有自动化派发；Webhook 同投递 ID 异载荷显式抛出 409。"""
+    del delivery_identity
     existing = await db.scalar(
         select(AutomationDispatch).where(
             AutomationDispatch.automation_id == automation_id,
             AutomationDispatch.slot_key == slot_key,
         )
     )
-    if existing is not None:
-        if trigger_source == AutomationDispatchSource.WEBHOOK and has_explicit_delivery_id:
-            if existing.webhook_payload_excerpt != expected_webhook_excerpt:
-                raise CustomException(
-                    status_code=409,
-                    error_code="IDEMPOTENCY_CONFLICT",
-                    detail="同一 Webhook 投递 ID 的载荷与首次派发不一致",
-                )
-        return existing
-
-    if not LEGACY_SLOT_COMPAT_ENABLED or not has_explicit_delivery_id:
+    if existing is None:
         return None
-
-    legacy_slot: str | None = None
-    is_truncated = False
-    if trigger_source == AutomationDispatchSource.SCHEDULE:
-        legacy_slot = f"sched:{delivery_identity}"
-    elif trigger_source == AutomationDispatchSource.MANUAL:
-        legacy_slot = f"manual:{delivery_identity}"[:128]
-        is_truncated = len(delivery_identity) >= _LEGACY_MANUAL_UNTRUNCATED_MAX_LEN
-    elif trigger_source == AutomationDispatchSource.WEBHOOK:
-        legacy_slot = f"webhook:{delivery_identity[:_LEGACY_WEBHOOK_UNTRUNCATED_MAX_LEN]}"
-        is_truncated = len(delivery_identity) >= _LEGACY_WEBHOOK_UNTRUNCATED_MAX_LEN
-
-    if legacy_slot is None:
-        return None
-
-    legacy_existing = await db.scalar(
-        select(AutomationDispatch).where(
-            AutomationDispatch.automation_id == automation_id,
-            AutomationDispatch.slot_key == legacy_slot,
-        )
-    )
-    if legacy_existing is None:
-        return None
-    if is_truncated:
-        raise CustomException(
-            status_code=409,
-            error_code="LEGACY_IDEMPOTENCY_AMBIGUOUS",
-            detail="命中升级前截断的旧幂等槽位，无法证明与当前请求等价，请使用新的幂等键或投递 ID",
-        )
-    if trigger_source == AutomationDispatchSource.WEBHOOK and legacy_existing.webhook_payload_excerpt != expected_webhook_excerpt:
-        raise CustomException(
-            status_code=409,
-            error_code="IDEMPOTENCY_CONFLICT",
-            detail="同一 Webhook 投递 ID 的载荷与首次派发不一致",
-        )
-    return legacy_existing
+    if trigger_source == AutomationDispatchSource.WEBHOOK and has_explicit_delivery_id:
+        if existing.webhook_payload_excerpt != expected_webhook_excerpt:
+            raise CustomException(
+                status_code=409,
+                error_code="IDEMPOTENCY_CONFLICT",
+                detail="同一 Webhook 投递 ID 的载荷与首次派发不一致",
+            )
+    return existing
 
 
 async def _launch_dispatch_run(

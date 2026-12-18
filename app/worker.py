@@ -13,7 +13,6 @@ import sys
 
 from loguru import logger
 
-from app.core.concurrency import QoSLane
 from app.core.config import BASE_DIR, BaseConfig, get_config, normalize_env, resolve_env_files
 from app.core.settings import AppSettings
 from app.core.telemetry import configure_telemetry, shutdown_telemetry
@@ -42,18 +41,14 @@ def configure_worker_logging() -> None:
 if __name__ == "__main__" and not {"-h", "--help"}.intersection(sys.argv[1:]):
     configure_worker_logging()
 
+from app.assembly import assemble_plugins
 from app.db.redis_client import close_redis_connection_pool, create_redis_connection_pool
 from app.db.session import AsyncSessionLocal, close_db, engine
-from app.services.agents.service import register_agent_governance_plugins
-from app.services.artifacts.store import prune_artifacts, register_artifact_plugins
+from app.services.artifacts.store import prune_artifacts
 from app.services.automations.dispatcher import (
     dispatch_due_automations,
     prune_automation_dispatches,
-    register_automation_plugins,
 )
-from app.services.mcp.tool_source import register_mcp_tool_source
-from app.services.memory.extractor import build_default_memory_model_resolver
-from app.services.memory.hooks import build_memory_deps, build_memory_runtime_settings, register_memory_plugins
 from app.services.memory.service import (
     MEMORY_EXTRACT_WAKEUP,
     MEMORY_INDEX_WAKEUP,
@@ -63,9 +58,7 @@ from app.services.memory.service import (
     execute_memory_extract_job,
     execute_memory_index_job,
 )
-from app.services.projects.hooks import register_project_plugins, register_project_session_digest_updater
-from app.services.providers.catalog import register_provider_governance_plugins
-from app.services.providers.gateway import RequestContext, shutdown_provider_gateway
+from app.services.providers.gateway import shutdown_provider_gateway
 from app.services.runs.interrupts import resolve_due_timer_interrupts
 from app.services.runs.lifecycle import (
     PostCommitSignals,
@@ -74,85 +67,38 @@ from app.services.runs.lifecycle import (
     flush_post_commit_signals,
     pop_post_commit_signals,
 )
-from app.services.runs.streaming.ag_ui import register_ag_ui_delivery_hook
 from app.services.sandbox.sessions import (
     SandboxSessionManager,
     get_shared_sandbox_backend,
     hibernate_expired_sandboxes,
     prune_local_tool_directories,
     reconcile_orphan_sandboxes,
-    register_sandbox_plugins,
     shutdown_shared_sandbox_backend,
 )
-from app.services.sessions.blackboard import register_session_blackboard_plugin
-from app.services.sessions.delegation import (
-    reconcile_pending_delegations,
-    register_delegation_plugins,
-    set_delegation_artifact_settings,
-    set_max_parallel_subagents,
-)
+from app.services.sessions.delegation import reconcile_pending_delegations
 from app.services.sessions.inbox import (
     SESSION_INBOX_WAKEUP_REASON,
     claim_due_session_inbox_batch,
     execute_session_inbox_wakeup,
 )
-from app.services.sessions.service import register_session_plugins, update_session_reply_digest
-from app.services.sessions.workspace_tasks import register_workspace_task_plugins
-from app.services.skills.tool_source import register_skill_tool_sources
-from app.services.spaces.hooks import register_session_digest_updater, register_space_plugins
 from app.services.spaces.router import SPACE_ROUTING_WAKEUP_REASON, claim_due_space_routing_job
 from app.services.spaces.routing_executor import execute_space_routing_job
-from app.services.tools.approval import register_tool_approval_interrupt_handler
-from app.services.tools.assembly import make_worker_tool_resolver, register_builtin_tool_sources
+from app.services.tools.assembly import make_worker_tool_resolver
 from app.services.worker.maintenance import MaintenanceTask, prune_terminal_step_snapshots, reconcile_and_recover_expired_runs
 from app.services.worker.monitor import prune_worker_heartbeats
 from app.services.worker.runtime import JobSpec, WorkerRuntime, run_worker_once
 
 
-def _build_worker_memory_deps(app_settings: AppSettings) -> MemoryDeps:
-    mem = app_settings.memory
-    redis_enabled = app_settings.run.redis_enabled
-    return build_memory_deps(
-        AsyncSessionLocal,
-        dialect_name=engine.dialect.name,
-        settings=build_memory_runtime_settings(mem, redis_enabled=redis_enabled),
-        model_resolver=build_default_memory_model_resolver(
-            AsyncSessionLocal,
-            redis_enabled=redis_enabled,
-            rerank_enabled=mem.rerank_enabled,
-            interactive_context=lambda tid: RequestContext(tenant_id=tid, qos_lane=QoSLane.P0_INTERACTIVE),
-            background_context=lambda tid: RequestContext(tenant_id=tid, qos_lane=QoSLane.P2_BACKGROUND),
-        ),
-    )
-
-
 def _register_worker_plugins(app_settings: AppSettings | None = None) -> MemoryDeps:
-    """幂等装配独立 Worker 所需的全部业务域插件（与 app.main 保持对称）。"""
-    effective = app_settings if app_settings is not None else AppSettings()
-    if app_settings is not None:
-        set_max_parallel_subagents(app_settings.run.max_parallel_subagents)
-        set_delegation_artifact_settings(app_settings.artifact)
-    register_builtin_tool_sources()
-    register_artifact_plugins()
-    register_sandbox_plugins()
-    register_session_plugins()
-    register_session_blackboard_plugin()
-    register_delegation_plugins()
-    register_workspace_task_plugins()
-    register_skill_tool_sources()
-    register_mcp_tool_source()
-    register_ag_ui_delivery_hook()
-    register_tool_approval_interrupt_handler()
-    register_automation_plugins(settings=app_settings.automation if app_settings is not None else None)
-    register_space_plugins(redis_enabled=app_settings.run.redis_enabled if app_settings is not None else False)
-    register_session_digest_updater(update_session_reply_digest)
-    register_project_plugins()
-    register_project_session_digest_updater(update_session_reply_digest)
-    register_agent_governance_plugins()
-    register_provider_governance_plugins()
-    memory_deps = _build_worker_memory_deps(effective)
-    register_memory_plugins(memory_deps)
-    return memory_deps
+    """委托统一装配入口幂等注册独立 Worker 所需的全部业务域插件（与 app.main 共享确定顺序）。"""
+    assembled = assemble_plugins(
+        role="worker",
+        settings=app_settings,
+        sessions=AsyncSessionLocal,
+        dialect_name=engine.dialect.name,
+    )
+    assert assembled.memory_deps is not None
+    return assembled.memory_deps
 
 
 def _build_maintenance_tasks(

@@ -6,15 +6,16 @@
 
 ## 1. 数据库迁移（PostgreSQL / SQLite）
 
-SQLAlchemy ORM 模型位于 `app/models/`，Alembic 迁移链位于 `migrations/versions/`（兼容 PostgreSQL 与 SQLite），步骤快照表 `yp_run_step_snapshot` 位于同一业务库中。
+SQLAlchemy ORM 模型位于 `app/models/`，Alembic 迁移链位于 `migrations/versions/`（兼容 PostgreSQL 与 SQLite，当前链条自 `migrations/versions/001_initial.py` 顺序演进至 `migrations/versions/018_stage4c_cancel_epoch_and_task_relations.py`，实际头部以 `uv run alembic heads` 与 `tests/db/test_migration_upgrades_and_pg_rls.py` 为准）。步骤快照表 `yp_run_step_snapshot`、分块表 `yp_thread_message_chunk` 与运行操作台账表 `yp_run_tool_action` 位于同一业务库中。
 
-部署或变更模型后的常用迁移校验命令：
+部署或变更模型后的常用迁移与 PG 16 RLS 闭环校验命令：
 
 ```bash
 uv run alembic heads
 uv run alembic current
 uv run alembic upgrade head
 uv run alembic check
+uv run pytest -q tests/db/test_migration_upgrades_and_pg_rls.py
 ```
 
 校验完整升级与回滚闭环（建议在独立临时 SQLite 库中执行，避免污染开发库）：
@@ -44,7 +45,8 @@ uv run pytest -q -m "e2e or slow"
 # 4. 全量测试
 uv run pytest -q
 
-# 5. Ruff 静态检查与格式核对
+# 5. 类型检查、Ruff 静态检查与格式核对
+uv run ty check app
 uv run ruff check app docker/preflight.py docker/healthcheck.py migrations tests sandbox
 uv run ruff format --check app docker/preflight.py docker/healthcheck.py migrations tests sandbox
 ```
@@ -65,7 +67,7 @@ uv run ruff format --check app docker/preflight.py docker/healthcheck.py migrati
 | API v2 全局契约与错误协议 | `tests/test_api_v2_contracts.py` |
 | 认证、用户与 Agent 管理 | `tests/auth/`、`tests/agents/` |
 | 私有产物纯 S3 存储、`ensure_s3_bucket`、流式下载、切片与多模态上下文 | `tests/artifacts/` |
-| 部署编排（含 `rustfs`）、`docker/preflight.py` S3 预检、`app/ops.py` 与 12-Factor 配置 | `tests/ops/` |
+| 部署编排（含 `rustfs`、每容器 `tmpfs` 隔离）、`docker/preflight.py` 角色/S3 预检、`docker/healthcheck.py`、`app/assembly.py` 与 12-Factor 配置 | `tests/ops/` |
 | Harness 执行循环、分级压缩、循环检测、Planning 与 AskUser | `tests/harness/` |
 | 原生 MCPToolset 连接、共享授权与调用治理 | `tests/mcp/` |
 | 供应商网关、分布式并发限流、熔断与轻探活 | `tests/providers/` |
@@ -79,7 +81,7 @@ uv run ruff format --check app docker/preflight.py docker/healthcheck.py migrati
 | 工具装配、纯 DB `RunInterrupt` 审批、并发租约与输出溢出限制 | `tests/tools/` |
 | Worker 队列认领、心跳监控与优雅排空 | `tests/worker/` |
 | Agent 自动化触发规范与无头治理 | `tests/automations/` |
-| 数据库迁移链、回填与表结构 | `tests/db/test_db_schema.py` |
+| 数据库迁移链（`001`–`018`）、PG 16 RLS 往返校验与表结构 | `tests/db/test_db_schema.py`、`tests/db/test_migration_upgrades_and_pg_rls.py` |
 | 跨模块全链路端到端回归 | `tests/e2e/test_harness_and_sessions.py` |
 
 ## 4. 部署配置与文档验证
