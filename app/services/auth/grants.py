@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Select, and_, exists, or_, select, tuple_
+from sqlalchemy import Integer, Select, and_, case, cast, exists, func, or_, select, tuple_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -410,6 +410,110 @@ def layered_authorized_resource_ids_subquery(
             or_(ResourceGrant.expires_at.is_(None), ResourceGrant.expires_at > effective_now),
             or_(platform_branch, tenant_branch),
         )
+    )
+
+
+def public_visibility_filter(
+    resource_type: ResourceType | str,
+    id_col: Any,
+    *,
+    is_public: bool,
+    now: datetime | None = None,
+) -> Any:
+    """构造资产公开/私有兼容可见性的 SQL EXISTS 谓词（与 compute_share_scopes 口径严格一致）。"""
+    rtype = _norm_resource_type(resource_type)
+    effective_now = shanghai_datetime(now, naive=True) if now is not None else shanghai_now(naive=True)
+    pub_exists = exists(
+        select(1).where(
+            ResourceGrant.resource_type == rtype,
+            ResourceGrant.resource_id == id_col,
+            ResourceGrant.is_deleted == 0,
+            or_(ResourceGrant.expires_at.is_(None), ResourceGrant.expires_at > effective_now),
+            ResourceGrant.grantee_type.in_((GranteeType.PLATFORM_ALL.value, GranteeType.TENANT.value)),
+        )
+    )
+    return pub_exists if is_public else ~pub_exists
+
+
+def _grant_max_approved_version_expr(dialect_name: str) -> Any:
+    raw_txt = ResourceGrant.policy_payload["max_approved_version"].as_string()
+    if dialect_name == "postgresql":
+        return case(
+            (raw_txt.op("~")("^[1-9][0-9]*$"), cast(raw_txt, Integer)),
+            else_=None,
+        )
+    return case(
+        (
+            and_(
+                func.json_type(ResourceGrant.policy_payload, "$.max_approved_version") == "integer",
+                cast(raw_txt, Integer) >= 1,
+            ),
+            cast(raw_txt, Integer),
+        ),
+        else_=None,
+    )
+
+
+def _grant_max_approved_is_unbounded_expr(dialect_name: str) -> Any:
+    if dialect_name == "postgresql":
+        return ResourceGrant.policy_payload["max_approved_version"].as_string().is_(None)
+    jtype = func.json_type(ResourceGrant.policy_payload, "$.max_approved_version")
+    return or_(jtype.is_(None), jtype == "null")
+
+
+def skill_grant_caps_subquery(
+    ctx: GrantPrincipalContext,
+    *,
+    dialect_name: str,
+    now: datetime | None = None,
+) -> Any:
+    """按 Skill ID 聚合当前主体的两层授权与最高核准版本上限（多份授权在 SQL 内按资源消重）。"""
+    effective_now = shanghai_datetime(now, naive=True) if now is not None else shanghai_now(naive=True)
+    platform_principals = build_platform_principal_tuples(ctx.tenant_id)
+    principals = build_principal_tuples(ctx)
+
+    is_tenant_layer = ResourceGrant.tenant_id == ctx.tenant_id
+    is_platform_layer = ResourceGrant.tenant_id.is_(None)
+
+    def _matches_tenant_principal() -> Any:
+        return and_(
+            is_tenant_layer,
+            tuple_(ResourceGrant.grantee_type, ResourceGrant.grantee_id).in_(principals),
+        )
+
+    def _matches_platform_principal() -> Any:
+        return and_(
+            is_platform_layer,
+            tuple_(ResourceGrant.grantee_type, ResourceGrant.grantee_id).in_(platform_principals),
+        )
+
+    return (
+        select(
+            ResourceGrant.resource_id.label("resource_id"),
+            func.max(case((is_tenant_layer, 1), else_=0)).label("has_any_tenant_layer_config"),
+            func.max(case((_matches_tenant_principal(), 1), else_=0)).label("has_tenant_grant"),
+            func.max(
+                case((and_(_matches_tenant_principal(), _grant_max_approved_is_unbounded_expr(dialect_name)), 1), else_=0)
+            ).label("tenant_unbounded"),
+            func.max(
+                case((_matches_tenant_principal(), _grant_max_approved_version_expr(dialect_name)), else_=None)
+            ).label("tenant_max_ver"),
+            func.max(case((_matches_platform_principal(), 1), else_=0)).label("has_platform_grant"),
+            func.max(
+                case((and_(_matches_platform_principal(), _grant_max_approved_is_unbounded_expr(dialect_name)), 1), else_=0)
+            ).label("platform_unbounded"),
+            func.max(
+                case((_matches_platform_principal(), _grant_max_approved_version_expr(dialect_name)), else_=None)
+            ).label("platform_max_ver"),
+        )
+        .where(
+            ResourceGrant.resource_type == ResourceType.SKILL.value,
+            ResourceGrant.is_deleted == 0,
+            or_(ResourceGrant.tenant_id == ctx.tenant_id, ResourceGrant.tenant_id.is_(None)),
+            or_(ResourceGrant.expires_at.is_(None), ResourceGrant.expires_at > effective_now),
+        )
+        .group_by(ResourceGrant.resource_id)
+        .subquery()
     )
 
 
