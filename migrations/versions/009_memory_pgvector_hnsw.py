@@ -25,14 +25,11 @@ def upgrade() -> None:
     is_pg = bind.dialect.name == "postgresql"
 
     if is_pg:
+        op.execute(sa.text("SELECT set_config('app.bypass_rls', 'on', true)"))
         op.execute("CREATE EXTENSION IF NOT EXISTS vector")
         op.execute("ALTER TABLE yp_memory_projection ADD COLUMN IF NOT EXISTS embedding vector")
         op.execute(f"COMMENT ON COLUMN yp_memory_projection.embedding IS '{_EMBEDDING_COMMENT}'")
-        op.execute(
-            "UPDATE yp_memory_projection "
-            "SET embedding = (embedding_json::text)::vector "
-            "WHERE embedding_json IS NOT NULL AND embedding IS NULL"
-        )
+        op.execute("UPDATE yp_memory_projection SET embedding = (embedding_json::text)::vector WHERE embedding_json IS NOT NULL AND embedding IS NULL")
         for dim in _HNSW_VECTOR_DIMS:
             op.execute(
                 f"CREATE INDEX IF NOT EXISTS ix_yp_memory_projection_hnsw_{dim} "
@@ -58,11 +55,7 @@ def upgrade() -> None:
             "yp_memory_projection",
             sa.Column("embedding", sa.Text(), nullable=True, comment=_EMBEDDING_COMMENT),
         )
-        op.execute(
-            "UPDATE yp_memory_projection "
-            "SET embedding = embedding_json "
-            "WHERE embedding_json IS NOT NULL AND embedding IS NULL"
-        )
+        op.execute("UPDATE yp_memory_projection SET embedding = embedding_json WHERE embedding_json IS NOT NULL AND embedding IS NULL")
 
 
 def downgrade() -> None:

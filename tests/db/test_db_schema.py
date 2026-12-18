@@ -1,35 +1,20 @@
 # -*- coding: utf-8 -*-
-"""数据库迁移与模型结构一致性测试：验证全量迁移链（001..013）升级、降级往返与零漂移。"""
+"""数据库迁移与模型结构一致性测试：验证全量迁移链（001..014）升级、降级往返与零漂移。"""
 
-import os
 from pathlib import Path
 import sqlite3
-import subprocess
-import sys
 
 import pytest
 import sqlalchemy as sa
 
-pytestmark = pytest.mark.slow
+from tests.support.migrations import run_alembic_cmd, sqlite_alembic_env
+from tests.support.paths import REPO_ROOT
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+pytestmark = pytest.mark.slow
 
 
 def _run_alembic(db_path: Path, *args: str) -> None:
-    env = {
-        **os.environ,
-        "DB_BACKEND": "sqlite",
-        "SQLITE_DATABASE": str(db_path),
-    }
-    res = subprocess.run(
-        [sys.executable, "-m", "alembic", *args],
-        cwd=REPO_ROOT,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert res.returncode == 0, f"alembic {' '.join(args)} failed:\n{res.stdout}\n{res.stderr}"
+    run_alembic_cmd(sqlite_alembic_env(db_path), *args)
 
 
 def test_single_initial_migration_roundtrip_and_zero_drift(tmp_path: Path) -> None:
@@ -49,6 +34,7 @@ def test_single_initial_migration_roundtrip_and_zero_drift(tmp_path: Path) -> No
         "011_pydantic_ai_profiles_skill_auto_and_asset_publications.py",
         "012_long_task_supervision_lease_epoch_and_sandbox_ledger.py",
         "013_normalize_snapshot_pending_interrupt_sql_null.py",
+        "014_repair_rls_missed_backfills_and_pg_comments.py",
     ], f"迁移文件列表不匹配: {version_files}"
 
     db_path = tmp_path / "schema-001-roundtrip.db"

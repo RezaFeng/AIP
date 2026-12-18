@@ -5,7 +5,10 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from datetime import datetime
+import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -14,14 +17,34 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
-from app.models.base import shanghai_now
+from app.models.base import shanghai_datetime, shanghai_now
+from tests.support.paths import REPO_ROOT
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-_REV_ORDER = ("empty", "007", "008", "009", "010", "011", "012", "013")
+SUPPORTED_START_REVISIONS: tuple[str, ...] = ("empty", "007", "008", "010", "012", "013")
+
+# 使用二进制 float32 精确可表示的 768 维不同向量，确保 PG pgvector（float4）与 SQLite 逐元素精确比对
+_VEC_T1: tuple[float, ...] = tuple(0.125 * ((i % 6) + 1) for i in range(768))
+_VEC_T2: tuple[float, ...] = tuple(0.0625 * ((i % 7) + 2) for i in range(768))
+
+# 014 前向修复验证用的确定性历史时间点（上海本地无时区时间，由 SQLite/PG 分别绑定）
+_PRE_004_TS = datetime(2026, 12, 15, 8, 0, 0)
+_PRE_004_MODIFIED_TS = datetime(2026, 12, 15, 9, 0, 0)
+_POST_004_PRE_008_TS = datetime(2026, 12, 16, 0, 0, 0)
+_POST_008_TS = datetime(2026, 12, 17, 10, 0, 0)
 
 
-def run_alembic_cmd(env: dict[str, str], *args: str) -> None:
-    res = subprocess.run(
+def sqlite_alembic_env(db_path: Path) -> dict[str, str]:
+    """构造隔离 SQLite 的 Alembic 子进程环境变量。"""
+    return {
+        **os.environ,
+        "DB_BACKEND": "sqlite",
+        "SQLITE_DATABASE": str(db_path),
+    }
+
+
+def run_alembic_raw(env: dict[str, str], *args: str) -> subprocess.CompletedProcess[str]:
+    """执行统一 Alembic 子进程入口并返回完整执行结果（供正向与负向漂移检测共用）。"""
+    return subprocess.run(
         [sys.executable, "-m", "alembic", *args],
         cwd=REPO_ROOT,
         env=env,
@@ -29,7 +52,19 @@ def run_alembic_cmd(env: dict[str, str], *args: str) -> None:
         text=True,
         check=False,
     )
-    assert res.returncode == 0, f"alembic {' '.join(args)} failed:\n{res.stdout}\n{res.stderr}"
+
+
+def run_alembic_cmd(env: dict[str, str], *args: str) -> None:
+    """执行统一 Alembic 子进程命令并严格要求退出码为 0。"""
+    res = run_alembic_raw(env, *args)
+    assert res.returncode == 0, f"alembic {' '.join(args)} failed (rc={res.returncode}):\n{res.stdout}\n{res.stderr}"
+
+
+def _parse_vector_text(raw: Any) -> list[float]:
+    assert isinstance(raw, str), f"向量文本应为字符串，实际为 {type(raw)!r}: {raw!r}"
+    parsed = json.loads(raw)
+    assert isinstance(parsed, list)
+    return [float(v) for v in parsed]
 
 
 async def _ensure_base_tenants(conn: AsyncConnection, *, now: Any) -> None:
@@ -93,7 +128,8 @@ async def seed_multitenant_at_revision(conn: AsyncConnection, revision: str, *, 
             {"now": now},
         )
     elif revision == "008":
-        vec_768 = json.dumps([0.01] * 768)
+        vec_t1_json = json.dumps(list(_VEC_T1), separators=(",", ":"))
+        vec_t2_json = json.dumps(list(_VEC_T2), separators=(",", ":"))
         await conn.execute(
             text(
                 "INSERT INTO yp_memory_scope (id, tenant_id, kind, subject_key, settings, archived, create_time, update_time, status, is_deleted) VALUES "
@@ -112,18 +148,19 @@ async def seed_multitenant_at_revision(conn: AsyncConnection, revision: str, *, 
             ),
             {"now": now},
         )
-        vec_cast = "CAST(:vec AS json)" if is_pg else ":vec"
+        vec_t1_expr = "CAST(:vec_t1 AS json)" if is_pg else ":vec_t1"
+        vec_t2_expr = "CAST(:vec_t2 AS json)" if is_pg else ":vec_t2"
         await conn.execute(
             text(
                 "INSERT INTO yp_memory_projection "
                 "(id, tenant_id, scope_id, item_id, revision, index_generation, search_text, embedding_json, "
                 "create_time, update_time, status, is_deleted) VALUES "
-                f"(101, 1, 1, 11, 1, 'g1', 't1', {vec_cast}, :now, :now, 1, 0), "
+                f"(101, 1, 1, 11, 1, 'g1', 't1', {vec_t1_expr}, :now, :now, 1, 0), "
                 "(102, 1, 1, 12, 1, 'g1', 't1', NULL, :now, :now, 1, 0), "
-                f"(201, 2, 2, 21, 1, 'g1', 't2', {vec_cast}, :now, :now, 1, 0), "
+                f"(201, 2, 2, 21, 1, 'g1', 't2', {vec_t2_expr}, :now, :now, 1, 0), "
                 "(202, 2, 2, 22, 1, 'g1', 't2', NULL, :now, :now, 1, 0)"
             ),
-            {"vec": vec_768, "now": now},
+            {"vec_t1": vec_t1_json, "vec_t2": vec_t2_json, "now": now},
         )
     elif revision == "010":
         await conn.execute(
@@ -223,6 +260,76 @@ async def seed_multitenant_at_revision(conn: AsyncConnection, revision: str, *, 
             ),
             {"now": now},
         )
+    elif revision == "013":
+        # 模拟曾由非超管角色越过旧 008/009 升至 013 的库：混合历史漏回填默认行与用户显式配置行
+        vec_t1_json = json.dumps(list(_VEC_T1), separators=(",", ":"))
+        vec_t2_json = json.dumps(list(_VEC_T2), separators=(",", ":"))
+        pre004 = shanghai_datetime(_PRE_004_TS, naive=not is_pg)
+        pre004_mod = shanghai_datetime(_PRE_004_MODIFIED_TS, naive=not is_pg)
+        post004 = shanghai_datetime(_POST_004_PRE_008_TS, naive=not is_pg)
+        post008 = shanghai_datetime(_POST_008_TS, naive=not is_pg)
+        await conn.execute(
+            text(
+                "INSERT INTO yp_collab_space "
+                "(id, tenant_id, owner_id, title, context_prompt, assistant_access_tier, create_time, update_time, status, is_deleted) VALUES "
+                "('sp-t1-leaked', 1, 1, 'T1 Leaked Default', '', 'controlled_write', :pre004, :pre004, 1, 0), "
+                "('sp-t1-audited', 1, 1, 'T1 Explicit Audited', '', 'controlled_write', :pre004, :post008, 1, 0), "
+                "('sp-t2-leaked', 2, 2, 'T2 Leaked Default', '', 'controlled_write', :pre004, :pre004, 1, 0), "
+                "('sp-t2-post008', 2, 2, 'T2 Post-008 Explicit', '', 'controlled_write', :post008, :post008, 1, 0)"
+            ),
+            {"pre004": pre004, "post008": post008},
+        )
+        audited_digest = hashlib.sha256(b"sp-t1-audited").hexdigest()
+        await conn.execute(
+            text(
+                "INSERT INTO yp_audit_event (id, tenant_id, action, actor_id, subject_hash, create_time, update_time, status, is_deleted) VALUES "
+                "(1, 1, 'space.assistant.updated', 1, :digest, :post008, :post008, 1, 0)"
+            ),
+            {"digest": audited_digest, "post008": post008},
+        )
+        await conn.execute(
+            text(
+                "INSERT INTO yp_collab_space_agent "
+                "(id, tenant_id, space_id, agent_id, added_by_user_id, delegated_by_user_id, approval_policy, "
+                "create_time, update_time, status, is_deleted) VALUES "
+                "(11, 1, 'sp-t1-leaked', 101, 1, 1, 'trigger_user', :pre004, :pre004, 1, 0), "
+                "(12, 1, 'sp-t1-audited', 101, 1, 1, 'trigger_user', :pre004, :pre004_mod, 1, 0), "
+                "(21, 2, 'sp-t2-leaked', 201, 2, 2, 'trigger_user', :pre004, :pre004, 1, 0), "
+                "(22, 2, 'sp-t2-post008', 201, 2, 2, 'trigger_user', :post004, :post004, 1, 0)"
+            ),
+            {"pre004": pre004, "pre004_mod": pre004_mod, "post004": post004},
+        )
+        await conn.execute(
+            text(
+                "INSERT INTO yp_memory_scope (id, tenant_id, kind, subject_key, settings, archived, create_time, update_time, status, is_deleted) VALUES "
+                "(1, 1, 'personal', 'u:1', '{}', FALSE, :now, :now, 1, 0), "
+                "(2, 2, 'personal', 'u:2', '{}', FALSE, :now, :now, 1, 0)"
+            ),
+            {"now": now},
+        )
+        await conn.execute(
+            text(
+                "INSERT INTO yp_memory_item (id, tenant_id, scope_id, kind, subject, content, pinned, create_time, update_time, status, is_deleted) VALUES "
+                "(11, 1, 1, 'fact', 's', 'c', FALSE, :now, :now, 1, 0), "
+                "(12, 1, 1, 'fact', 's', 'c', FALSE, :now, :now, 1, 0), "
+                "(21, 2, 2, 'fact', 's', 'c', FALSE, :now, :now, 1, 0), "
+                "(22, 2, 2, 'fact', 's', 'c', FALSE, :now, :now, 1, 0)"
+            ),
+            {"now": now},
+        )
+        vec_t1_emb = "CAST(:vec_t1 AS vector)" if is_pg else ":vec_t1"
+        await conn.execute(
+            text(
+                "INSERT INTO yp_memory_projection "
+                "(id, tenant_id, scope_id, item_id, revision, index_generation, search_text, embedding, embedding_json, "
+                "create_time, update_time, status, is_deleted) VALUES "
+                "(101, 1, 1, 11, 1, 'g1', 't1-leaked', NULL, :vec_t1, :now, :now, 1, 0), "
+                f"(102, 1, 1, 12, 1, 'g1', 't1-kept', {vec_t1_emb}, :vec_t2, :now, :now, 1, 0), "
+                "(201, 2, 2, 21, 1, 'g1', 't2-leaked', NULL, :vec_t2, :now, :now, 1, 0), "
+                "(202, 2, 2, 22, 1, 'g1', 't2-null', NULL, NULL, :now, :now, 1, 0)"
+            ),
+            {"vec_t1": vec_t1_json, "vec_t2": vec_t2_json, "now": now},
+        )
     else:
         raise ValueError(f"不支持的种子版本: {revision}")
 
@@ -238,15 +345,37 @@ async def assert_backfill_for_seed(conn: AsyncConnection, seeded_revision: str, 
         if is_pg:
             rows = (
                 await conn.execute(
-                    text("SELECT id, tenant_id, CASE WHEN embedding IS NULL THEN NULL ELSE vector_dims(embedding) END FROM yp_memory_projection ORDER BY id")
+                    text(
+                        "SELECT id, tenant_id, CASE WHEN embedding IS NULL THEN NULL ELSE vector_dims(embedding) END, "
+                        "CASE WHEN embedding IS NULL THEN NULL ELSE embedding::text END "
+                        "FROM yp_memory_projection ORDER BY id"
+                    )
                 )
             ).fetchall()
-            assert rows == [(101, 1, 768), (102, 1, None), (201, 2, 768), (202, 2, None)]
+            assert [(r[0], r[1], r[2]) for r in rows] == [(101, 1, 768), (102, 1, None), (201, 2, 768), (202, 2, None)]
+            assert _parse_vector_text(rows[0][3]) == list(_VEC_T1)
+            assert rows[1][3] is None
+            assert _parse_vector_text(rows[2][3]) == list(_VEC_T2)
+            assert rows[3][3] is None
+            assert rows[0][3] != rows[2][3]
             idx_names = {r[0] for r in (await conn.execute(text("SELECT indexname FROM pg_indexes WHERE tablename = 'yp_memory_projection'"))).fetchall()}
-            assert {"ix_yp_memory_projection_hnsw_768", "ix_yp_memory_projection_hnsw_1024", "ix_yp_memory_projection_hnsw_1536"} <= idx_names
+            expected_idxs = {
+                "ix_yp_memory_projection_trgm",
+                "ix_yp_memory_projection_hnsw_768",
+                "ix_yp_memory_projection_hnsw_1024",
+                "ix_yp_memory_projection_hnsw_1536",
+            }
+            if (await conn.execute(text("SELECT to_regtype('halfvec') IS NOT NULL"))).scalar_one():
+                expected_idxs.add("ix_yp_memory_projection_hnsw_3072")
+            assert expected_idxs <= idx_names, f"缺少预期 PG 扩展索引: {expected_idxs - idx_names}"
         else:
-            rows = (await conn.execute(text("SELECT id, tenant_id, embedding IS NOT NULL FROM yp_memory_projection ORDER BY id"))).fetchall()
-            assert rows == [(101, 1, 1), (102, 1, 0), (201, 2, 1), (202, 2, 0)]
+            rows = (await conn.execute(text("SELECT id, tenant_id, embedding FROM yp_memory_projection ORDER BY id"))).fetchall()
+            assert [(r[0], r[1], r[2] is not None) for r in rows] == [(101, 1, True), (102, 1, False), (201, 2, True), (202, 2, False)]
+            assert _parse_vector_text(rows[0][2]) == list(_VEC_T1)
+            assert rows[1][2] is None
+            assert _parse_vector_text(rows[2][2]) == list(_VEC_T2)
+            assert rows[3][2] is None
+            assert rows[0][2] != rows[2][2]
     elif seeded_revision == "010":
         models = {r[0]: (r[1], r[2]) for r in (await conn.execute(text("SELECT id, tenant_id, published_version FROM yp_model_catalog"))).fetchall()}
         assert models == {11: (1, 3), 21: (2, 2)}
@@ -290,6 +419,35 @@ async def assert_backfill_for_seed(conn: AsyncConnection, seeded_revision: str, 
         assert snaps["snap-t2-str"][0] in (False, 0)
         str_val = snaps["snap-t2-str"][1]
         assert (str_val if is_pg else json.loads(str_val)) == "literal-str"
+    elif seeded_revision == "013":
+        # 验证 014 前向修复：仅修复可证明的历史默认值，严格保护用户显式配置，并逐租户校验向量内容
+        spaces = {r[0]: (r[1], r[2]) for r in (await conn.execute(text("SELECT id, tenant_id, assistant_access_tier FROM yp_collab_space"))).fetchall()}
+        assert spaces == {
+            "sp-t1-leaked": (1, "inherit"),
+            "sp-t1-audited": (1, "controlled_write"),
+            "sp-t2-leaked": (2, "inherit"),
+            "sp-t2-post008": (2, "controlled_write"),
+        }
+        bindings = {r[0]: (r[1], r[2]) for r in (await conn.execute(text("SELECT id, tenant_id, approval_policy FROM yp_collab_space_agent"))).fetchall()}
+        assert bindings == {
+            11: (1, "inherit"),
+            12: (1, "trigger_user"),
+            21: (2, "inherit"),
+            22: (2, "trigger_user"),
+        }
+        if is_pg:
+            rows = (
+                await conn.execute(
+                    text("SELECT id, tenant_id, CASE WHEN embedding IS NULL THEN NULL ELSE embedding::text END FROM yp_memory_projection ORDER BY id")
+                )
+            ).fetchall()
+        else:
+            rows = (await conn.execute(text("SELECT id, tenant_id, embedding FROM yp_memory_projection ORDER BY id"))).fetchall()
+        by_id = {r[0]: (r[1], r[2]) for r in rows}
+        assert by_id[101][0] == 1 and _parse_vector_text(by_id[101][1]) == list(_VEC_T1)
+        assert by_id[102][0] == 1 and _parse_vector_text(by_id[102][1]) == list(_VEC_T1)
+        assert by_id[201][0] == 2 and _parse_vector_text(by_id[201][1]) == list(_VEC_T2)
+        assert by_id[202] == (2, None)
     else:
         raise ValueError(f"不支持的回填校验版本: {seeded_revision}")
 
@@ -301,17 +459,22 @@ async def exercise_direct_upgrade_to_head(
     start_revision: str,
     is_pg: bool,
 ) -> None:
-    """独立演练从指定起始版本（empty / 007 / 008 / 010 / 012）直达 head 的双租户升级与回填。"""
-    assert start_revision in _REV_ORDER
+    """独立演练从指定起始版本（empty / 007 / 008 / 010 / 012 / 013）直达 head 的双租户升级、零漂移与回填校验。"""
+    assert start_revision in SUPPORTED_START_REVISIONS, f"未注册的迁移起点: {start_revision}"
     if start_revision == "empty":
         await asyncio.to_thread(run_alembic_cmd, alembic_env, "upgrade", "head")
-        if not is_pg:
-            await asyncio.to_thread(run_alembic_cmd, alembic_env, "check")
+        await asyncio.to_thread(run_alembic_cmd, alembic_env, "check")
         return
 
     await asyncio.to_thread(run_alembic_cmd, alembic_env, "upgrade", start_revision)
     await run_tx(lambda conn: seed_multitenant_at_revision(conn, start_revision, is_pg=is_pg))
     await asyncio.to_thread(run_alembic_cmd, alembic_env, "upgrade", "head")
-    if not is_pg:
-        await asyncio.to_thread(run_alembic_cmd, alembic_env, "check")
+    await asyncio.to_thread(run_alembic_cmd, alembic_env, "check")
     await run_tx(lambda conn: assert_backfill_for_seed(conn, start_revision, is_pg=is_pg))
+
+    # 对 013 -> 014 前向修复额外验证降级往返与幂等重跑
+    if start_revision == "013":
+        await asyncio.to_thread(run_alembic_cmd, alembic_env, "downgrade", "013")
+        await asyncio.to_thread(run_alembic_cmd, alembic_env, "upgrade", "head")
+        await asyncio.to_thread(run_alembic_cmd, alembic_env, "check")
+        await run_tx(lambda conn: assert_backfill_for_seed(conn, "013", is_pg=is_pg))

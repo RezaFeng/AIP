@@ -4,12 +4,45 @@
 import asyncio
 from logging.config import fileConfig
 
+from typing import Any
+
 from alembic import context
+import sqlalchemy as sa
+from sqlalchemy.dialects.postgresql import base as pg_base
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.core.config import get_config
 import app.models  # noqa: F401 - registers all models with Base.metadata
 from app.models.base import Base
+from app.models.memory import PgVectorType
+
+# 向 PostgreSQL 方言反射表注册原生 pgvector 类型，确保 alembic check 能够校验 embedding 列类型而非跳过未知类型。
+_pg_ischema_names: dict[str, Any] = pg_base.ischema_names  # type: ignore[assignment]
+_pg_ischema_names.setdefault("vector", PgVectorType)
+
+# 仅排除由 PostgreSQL 扩展（pg_trgm / pgvector）通过原生 SQL 管理的 5 个表达式/部分索引，其余任何索引漂移一律报错。
+_PG_EXTENSION_MANAGED_INDEXES: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("yp_memory_projection", "ix_yp_memory_projection_trgm"),
+        ("yp_memory_projection", "ix_yp_memory_projection_hnsw_768"),
+        ("yp_memory_projection", "ix_yp_memory_projection_hnsw_1024"),
+        ("yp_memory_projection", "ix_yp_memory_projection_hnsw_1536"),
+        ("yp_memory_projection", "ix_yp_memory_projection_hnsw_3072"),
+    }
+)
+
+
+def _include_object(object_: sa.schema.SchemaItem, name: str | None, type_: str, reflected: bool, compare_to: object) -> bool:
+    if (
+        type_ == "index"
+        and reflected
+        and compare_to is None
+        and name is not None
+        and getattr(getattr(object_, "table", None), "name", None) is not None
+        and (object_.table.name, name) in _PG_EXTENSION_MANAGED_INDEXES
+    ):
+        return False
+    return True
 
 
 config = context.config
@@ -24,6 +57,7 @@ def run_migrations_offline() -> None:
     context.configure(
         url=get_config().database_url,
         target_metadata=target_metadata,
+        include_object=_include_object,
         literal_binds=True,
         dialect_opts={
             "paramstyle": "named",
@@ -35,8 +69,14 @@ def run_migrations_offline() -> None:
 
 def run_sync_migrations(connection) -> None:
     """使用已提供的数据库连接在事务中执行迁移。"""
-    context.configure(connection=connection, target_metadata=target_metadata)
+    context.configure(
+        connection=connection,
+        target_metadata=target_metadata,
+        include_object=_include_object,
+    )
     with context.begin_transaction():
+        if connection.dialect.name == "postgresql":
+            connection.execute(sa.text("SELECT set_config('app.bypass_rls', 'on', true)"))
         context.run_migrations()
 
 

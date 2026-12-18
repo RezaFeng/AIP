@@ -221,10 +221,6 @@ class StepBarrier:
     def release(self) -> None:
         self._release.set()
 
-    def reset(self) -> None:
-        self._reached.clear()
-        self._release.clear()
-
 
 async def invoke_tool(tool: Tool[Any], ctx: Any, args: Mapping[str, Any] | None = None) -> Any:
     run_ctx = RunContext(deps=ctx, model=TestModel(), usage=RunUsage(), tool_call_id=getattr(ctx, "active_call_id", None))

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""阶段 0C：双租户历史迁移（空库/007/008/010/012 → head 与独立事务分段升级）及 PostgreSQL 非特权运行角色 RLS 验证。"""
+"""阶段 0C：双租户历史迁移（空库/007/008/010/012/013 → head 与独立事务分段升级）及 PostgreSQL 三角色（管理员/非超管迁移表主/最小权限运行角色）RLS 验证。"""
 
 from __future__ import annotations
 
@@ -7,8 +7,6 @@ import asyncio
 from collections.abc import Awaitable, Callable
 import os
 from pathlib import Path
-import subprocess
-import sys
 from typing import Any
 from uuid import uuid4
 
@@ -27,16 +25,37 @@ from app.models.run import AgentRun
 from app.models.skill import Skill
 from app.models.space import CollabSpace
 from tests.support.migrations import (
-    REPO_ROOT,
+    SUPPORTED_START_REVISIONS,
     assert_backfill_for_seed,
     exercise_direct_upgrade_to_head,
     run_alembic_cmd,
+    run_alembic_raw,
     seed_multitenant_at_revision,
+    sqlite_alembic_env,
 )
 
 pytestmark = pytest.mark.slow
 
-_START_REVISIONS: tuple[str, ...] = ("empty", "007", "008", "010", "012")
+_RLS_VERIFIED_TABLES: tuple[str, ...] = (
+    "yp_collab_space",
+    "yp_collab_space_agent",
+    "yp_memory_projection",
+    "yp_agent_run",
+    "yp_run_step_snapshot",
+)
+
+
+async def _assert_staged_all_samples(conn: AsyncConnection, *, is_pg: bool) -> None:
+    """复核分段升级及降级往返后 007/008/010/011 全部历史样本、显式技能绑定与平台共享技能均无损。"""
+    for rev in ("007", "008", "010", "011"):
+        await assert_backfill_for_seed(conn, rev, is_pg=is_pg)
+
+    explicit_binding = (await conn.execute(text("SELECT id, tenant_id, agent_id, skill_id, skill_version FROM yp_agent_skill WHERE id = 3"))).fetchone()
+    assert explicit_binding == (3, 1, 101, 12, 1), f"显式锁定技能绑定在降级往返后受损: {explicit_binding!r}"
+
+    if is_pg:
+        platform_skill = (await conn.execute(text("SELECT id, tenant_id, name, published_version FROM yp_skill WHERE id = 99"))).fetchone()
+        assert platform_skill == (99, None, "sk-platform", 1), f"平台级共享技能受损: {platform_skill!r}"
 
 
 async def _run_step_by_step_transactions(
@@ -44,8 +63,9 @@ async def _run_step_by_step_transactions(
     run_tx: Callable[[Callable[[AsyncConnection], Awaitable[Any]]], Awaitable[Any]],
     *,
     is_pg: bool,
+    expected_pg_owner: str | None = None,
 ) -> None:
-    """在独立事务中逐版本执行 007→008→009→010→011→012 并验证 012→011→012 无损降级往返。"""
+    """在独立 Alembic 进程与独立事务中逐版本执行 007→008→009→010→011→head 并验证 head→011→head 无损降级往返。"""
     now = shanghai_now(naive=True)
 
     await asyncio.to_thread(run_alembic_cmd, alembic_env, "upgrade", "007")
@@ -86,23 +106,43 @@ async def _run_step_by_step_transactions(
     await run_tx(_seed_011_extras)
 
     await asyncio.to_thread(run_alembic_cmd, alembic_env, "upgrade", "head")
-    if not is_pg:
-        await asyncio.to_thread(run_alembic_cmd, alembic_env, "check")
-    await run_tx(lambda c: assert_backfill_for_seed(c, "011", is_pg=is_pg))
+    await asyncio.to_thread(run_alembic_cmd, alembic_env, "check")
+    await run_tx(lambda c: _assert_staged_all_samples(c, is_pg=is_pg))
+
+    if is_pg and expected_pg_owner is not None:
+
+        async def _verify_pg_table_ownership_and_force_rls(conn: AsyncConnection) -> None:
+            rows = (
+                await conn.execute(
+                    text(
+                        "SELECT c.relname, pg_get_userbyid(c.relowner), c.relrowsecurity, c.relforcerowsecurity "
+                        "FROM pg_class c "
+                        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                        "WHERE n.nspname = 'public' AND c.relname = ANY(:tables) "
+                        "ORDER BY c.relname"
+                    ),
+                    {"tables": list(_RLS_VERIFIED_TABLES)},
+                )
+            ).fetchall()
+            assert len(rows) == len(_RLS_VERIFIED_TABLES)
+            for relname, owner, rls_enabled, force_rls in rows:
+                assert owner == expected_pg_owner, f"{relname} 表主应为非超管迁移角色 {expected_pg_owner}，实际为 {owner}"
+                assert rls_enabled is True and force_rls is True, f"{relname} 未开启 FORCE ROW LEVEL SECURITY"
+
+        await run_tx(_verify_pg_table_ownership_and_force_rls)
 
     await asyncio.to_thread(run_alembic_cmd, alembic_env, "downgrade", "011")
     await asyncio.to_thread(run_alembic_cmd, alembic_env, "upgrade", "head")
-    if not is_pg:
-        await asyncio.to_thread(run_alembic_cmd, alembic_env, "check")
-    await run_tx(lambda c: assert_backfill_for_seed(c, "011", is_pg=is_pg))
+    await asyncio.to_thread(run_alembic_cmd, alembic_env, "check")
+    await run_tx(lambda c: _assert_staged_all_samples(c, is_pg=is_pg))
 
 
 @pytest.mark.anyio
 async def test_sqlite_multitenant_upgrades_from_each_start_revision(tmp_path: Path) -> None:
-    """隔离 SQLite：分别演练空库/007/008/010/012 直达 head 及独立事务分段升级与降级往返。"""
-    for start_rev in _START_REVISIONS:
+    """隔离 SQLite：分别演练空库/007/008/010/012/013 直达 head 及独立事务分段升级与降级往返。"""
+    for start_rev in SUPPORTED_START_REVISIONS:
         db_path = tmp_path / f"stage0c-from-{start_rev}.db"
-        env = {**os.environ, "DB_BACKEND": "sqlite", "SQLITE_DATABASE": str(db_path)}
+        env = sqlite_alembic_env(db_path)
         engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
 
         async def _run_tx(fn: Callable[[AsyncConnection], Awaitable[Any]], _eng=engine) -> Any:
@@ -115,7 +155,7 @@ async def test_sqlite_multitenant_upgrades_from_each_start_revision(tmp_path: Pa
             await engine.dispose()
 
     staged_path = tmp_path / "stage0c-staged.db"
-    staged_env = {**os.environ, "DB_BACKEND": "sqlite", "SQLITE_DATABASE": str(staged_path)}
+    staged_env = sqlite_alembic_env(staged_path)
     staged_engine = create_async_engine(f"sqlite+aiosqlite:///{staged_path}")
 
     async def _run_staged_tx(fn: Callable[[AsyncConnection], Awaitable[Any]]) -> Any:
@@ -130,7 +170,7 @@ async def test_sqlite_multitenant_upgrades_from_each_start_revision(tmp_path: Pa
 
 @pytest.mark.anyio
 async def test_pg_staged_multitenant_migrations_and_rls_runtime_role() -> None:
-    """一次性隔离 PostgreSQL 库：演练空库/007/008/010/012→head、分段升级与非特权运行角色 RLS 最小权限矩阵。"""
+    """一次性隔离 PostgreSQL 库：三角色矩阵（管理员预装扩展 / NOSUPERUSER NOBYPASSRLS 迁移表主 / 最小权限运行角色）全量验证。"""
     url = make_url(get_config().database_url)
     if not url.drivername.startswith("postgresql"):
         pytest.skip("当前环境未配置 PostgreSQL 连接，跳过 PG 实测")
@@ -154,39 +194,65 @@ async def test_pg_staged_multitenant_migrations_and_rls_runtime_role() -> None:
 
     suffix = uuid4().hex[:10]
     temp_db = f"yp_stage0_mig_{suffix}"
+    migration_role = f"yp_stage0_mig_{suffix}"
+    migration_pwd = f"Mig_{suffix}_Pass!"
     runtime_role = f"yp_stage0_rt_{suffix}"
     runtime_pwd = f"Rt_{suffix}_Pass!"
 
     try:
-        owner_row = await admin_conn.fetchrow(
+        admin_row = await admin_conn.fetchrow(
             "SELECT rolname, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = $1",
             pg_admin_user,
         )
-        assert owner_row is not None
-        print(f"[0C-PG-ROLE] init_owner={owner_row['rolname']} rolsuper={owner_row['rolsuper']} rolbypassrls={owner_row['rolbypassrls']}")
+        assert admin_row is not None
+        print(f"[0C-PG-ROLE] init_admin={admin_row['rolname']} rolsuper={admin_row['rolsuper']} rolbypassrls={admin_row['rolbypassrls']}")
 
-        await admin_conn.execute(f"CREATE DATABASE \"{temp_db}\" TEMPLATE template0 ENCODING 'UTF8'")
+        await admin_conn.execute(f"CREATE ROLE \"{migration_role}\" LOGIN PASSWORD '{migration_pwd}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS")
         await admin_conn.execute(f"CREATE ROLE \"{runtime_role}\" LOGIN PASSWORD '{runtime_pwd}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS")
+        await admin_conn.execute(f'CREATE DATABASE "{temp_db}" OWNER "{migration_role}" TEMPLATE template0 ENCODING \'UTF8\'')
+
+        mig_row = await admin_conn.fetchrow("SELECT rolname, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = $1", migration_role)
         rt_row = await admin_conn.fetchrow("SELECT rolname, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = $1", runtime_role)
+        assert mig_row is not None and mig_row["rolsuper"] is False and mig_row["rolbypassrls"] is False
         assert rt_row is not None and rt_row["rolsuper"] is False and rt_row["rolbypassrls"] is False
+        print(
+            f"[0C-PG-ROLE] migration_owner={mig_row['rolname']} rolsuper={mig_row['rolsuper']} rolbypassrls={mig_row['rolbypassrls']} | "
+            f"runtime_role={rt_row['rolname']} rolsuper={rt_row['rolsuper']} rolbypassrls={rt_row['rolbypassrls']}"
+        )
+
+        # 管理员在目标库中仅预装扩展并将 public 模式所有权交给非超管迁移角色，后续全部迁移与 DDL 均由非超管迁移角色独立执行
+        admin_db_conn = await asyncpg.connect(
+            host=pg_host,
+            port=pg_port,
+            user=pg_admin_user,
+            password=pg_admin_pwd,
+            database=temp_db,
+            timeout=5.0,
+        )
+        try:
+            await admin_db_conn.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm")
+            await admin_db_conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
+            await admin_db_conn.execute(f'ALTER SCHEMA public OWNER TO "{migration_role}"')
+        finally:
+            await admin_db_conn.close()
 
         pg_alembic_env = {
             **os.environ,
             "DB_BACKEND": "postgresql",
             "POSTGRESQL_HOSTNAME": pg_host,
             "POSTGRESQL_PORT": str(pg_port),
-            "POSTGRESQL_USERNAME": pg_admin_user,
-            "POSTGRES_USER": pg_admin_user,
-            "POSTGRESQL_PASSWORD": pg_admin_pwd,
-            "POSTGRES_PASSWORD": pg_admin_pwd,
+            "POSTGRESQL_USERNAME": migration_role,
+            "POSTGRES_USER": migration_role,
+            "POSTGRESQL_PASSWORD": migration_pwd,
+            "POSTGRES_PASSWORD": migration_pwd,
             "POSTGRESQL_DATABASE": temp_db,
             "POSTGRES_DB": temp_db,
         }
         owner_engine = create_async_engine(
             sa.URL.create(
                 "postgresql+asyncpg",
-                username=pg_admin_user,
-                password=pg_admin_pwd,
+                username=migration_role,
+                password=migration_pwd,
                 host=pg_host,
                 port=pg_port,
                 database=temp_db,
@@ -194,35 +260,39 @@ async def test_pg_staged_multitenant_migrations_and_rls_runtime_role() -> None:
             pool_pre_ping=True,
         )
 
+        # 仅造数与读回验证事务显式设置 app.bypass_rls；所有 Alembic 迁移子进程均不依赖外层会话或超级用户权限
         async def _owner_tx(fn: Callable[[AsyncConnection], Awaitable[Any]]) -> Any:
             async with owner_engine.begin() as conn:
                 await conn.execute(text("SELECT set_config('app.bypass_rls', 'on', true)"))
                 return await fn(conn)
 
         try:
-            # 1) 分别独立演练空库、007、008、010、012 直达 head（每轮前 downgrade base 清空隔离起点）
-            for start_rev in _START_REVISIONS:
+            # 1) 由非超管迁移角色独立演练 empty / 007 / 008 / 010 / 012 / 013 直达 head + 严格 alembic check
+            for start_rev in SUPPORTED_START_REVISIONS:
                 await exercise_direct_upgrade_to_head(pg_alembic_env, _owner_tx, start_revision=start_rev, is_pg=True)
-                if start_rev == "empty":
-                    pg_check = await asyncio.to_thread(
-                        subprocess.run,
-                        [sys.executable, "-m", "alembic", "check"],
-                        cwd=REPO_ROOT,
-                        env=pg_alembic_env,
-                        capture_output=True,
-                        text=True,
-                        check=False,
-                    )
-                    if pg_check.returncode != 0:
-                        combined = pg_check.stdout + "\n" + pg_check.stderr
-                        for forbidden in ("add_table", "remove_table", "add_column", "remove_column", "modify_nullable", "add_constraint", "remove_constraint"):
-                            assert forbidden not in combined, f"PostgreSQL alembic check 发现结构漂移 ({forbidden}):\n{combined}"
                 await asyncio.to_thread(run_alembic_cmd, pg_alembic_env, "downgrade", "base")
 
-            # 2) 分开执行独立升级事务（007→008→009→010→011→012）+ 012→011→012 降级往返
-            await _run_step_by_step_transactions(pg_alembic_env, _owner_tx, is_pg=True)
+            # 2) 由非超管迁移角色分段执行独立 Alembic 进程（007→008→009→010→011→head）+ head→011→head 降级往返与全样本复核
+            await _run_step_by_step_transactions(
+                pg_alembic_env,
+                _owner_tx,
+                is_pg=True,
+                expected_pg_owner=migration_role,
+            )
 
-            # 3) 授予非特权运行角色最小 DML 权限（无 DDL / 无 SUPERUSER / 无 BYPASSRLS）
+            # 3) 负向漂移检测：注入未知索引后 alembic check 必须非零失败并精确报出，移除后恢复通过
+            async with owner_engine.begin() as conn:
+                await conn.execute(text("CREATE INDEX ix_tmp_unknown_drift_probe ON yp_collab_space (title)"))
+            try:
+                drift_res = await asyncio.to_thread(run_alembic_raw, pg_alembic_env, "check")
+                assert drift_res.returncode != 0, "未知索引漂移未被 alembic check 拦截"
+                assert "ix_tmp_unknown_drift_probe" in (drift_res.stdout + "\n" + drift_res.stderr)
+            finally:
+                async with owner_engine.begin() as conn:
+                    await conn.execute(text("DROP INDEX IF EXISTS ix_tmp_unknown_drift_probe"))
+            await asyncio.to_thread(run_alembic_cmd, pg_alembic_env, "check")
+
+            # 4) 由非超管表主授予非特权运行角色最小 DML 权限（无 DDL / 无 SUPERUSER / 无 BYPASSRLS）
             async with owner_engine.begin() as conn:
                 await conn.execute(text(f'GRANT USAGE ON SCHEMA public TO "{runtime_role}"'))
                 await conn.execute(text(f'GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO "{runtime_role}"'))
@@ -230,7 +300,7 @@ async def test_pg_staged_multitenant_migrations_and_rls_runtime_role() -> None:
         finally:
             await owner_engine.dispose()
 
-        # 4) 使用非特权运行角色实测 ORM、批量写、原生 SQL RLS 硬拦截、事务内切换作用域及受控跨租户维护
+        # 5) 使用非特权运行角色实测 ORM、批量写、原生 SQL RLS 硬拦截、事务内切换作用域及受控跨租户维护
         rt_engine = create_async_engine(
             sa.URL.create(
                 "postgresql+asyncpg",
@@ -279,4 +349,5 @@ async def test_pg_staged_multitenant_migrations_and_rls_runtime_role() -> None:
         )
         await admin_conn.execute(f'DROP DATABASE IF EXISTS "{temp_db}"')
         await admin_conn.execute(f'DROP ROLE IF EXISTS "{runtime_role}"')
+        await admin_conn.execute(f'DROP ROLE IF EXISTS "{migration_role}"')
         await admin_conn.close()

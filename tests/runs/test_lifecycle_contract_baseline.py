@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""阶段 0B 对外契约基线：覆盖提交、审批、交付、SSE 断线按游标重连及确定性步骤取消。"""
+"""阶段 0B 对外契约基线：覆盖提交、审批中断、成功交付、SSE 游标严格校验与断线重连及确定性步骤取消。"""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from app.models.run import AgentRun, AgentRunMessage, RunInterrupt
 from app.services.artifacts.store import save_deliverable_text
 from app.services.harness.engine import execute_text_run
 from app.services.worker.lease import make_single_run_cancel_watcher
-from tests.support.ag_ui import VALIDATOR
+from tests.support.ag_ui import VALIDATOR, extract_protocol_frames, parse_sse_frames
 from tests.support.models import (
     ScriptedChatModel,
     StepBarrier,
@@ -34,6 +34,8 @@ from tests.support.models import (
 )
 from tests.support.s3 import InMemoryS3Client
 from tests.support.v2 import TestUserSpec, seed_model, v2_test_env
+
+pytestmark = pytest.mark.slow
 
 _CONTRACT_USERS = (TestUserSpec(id=1, username="contract-user", role=UserRole.USER),)
 
@@ -48,30 +50,6 @@ def _seed_contract_model(db) -> None:
         display_name="Contract Model",
         creator_id=1,
     )
-
-
-def _parse_sse_frames(body: str) -> list[tuple[str | None, str, dict]]:
-    frames: list[tuple[str | None, str, dict]] = []
-    cur_id: str | None = None
-    cur_event = "message"
-    cur_data: list[str] = []
-    for line in body.splitlines():
-        if not line:
-            if cur_data:
-                frames.append((cur_id, cur_event, json.loads("\n".join(cur_data))))
-                cur_id, cur_event, cur_data = None, "message", []
-            continue
-        if line.startswith(":"):
-            continue
-        if line.startswith("id: "):
-            cur_id = line[4:].strip()
-        elif line.startswith("event: "):
-            cur_event = line[7:].strip()
-        elif line.startswith("data: "):
-            cur_data.append(line[6:])
-    if cur_data:
-        frames.append((cur_id, cur_event, json.loads("\n".join(cur_data))))
-    return frames
 
 
 def _assert_subsequence(event_types: list[str], expected_order: tuple[str, ...]) -> None:
@@ -90,7 +68,7 @@ class _ReportArgs(BaseModel):
 
 @pytest.mark.anyio
 async def test_v2_submit_approval_deliverable_sse_reconnect_and_db_facts(tmp_path: Path, fake_s3: InMemoryS3Client) -> None:
-    """固化会话提交、写工具审批放行、交付物落盘、SSE 断线按游标重连与最终 DB 事实契约。"""
+    """固化会话提交、写工具审批中断与放行、交付物落盘、SSE 游标严格校验与断线重连及最终 DB 事实契约。"""
     async with v2_test_env(
         tmp_path,
         db_name="stage0b-lifecycle.db",
@@ -155,7 +133,7 @@ async def test_v2_submit_approval_deliverable_sse_reconnect_and_db_facts(tmp_pat
                 return ai_tool_calls([{"id": "call-approve-1", "name": "publish_report", "args": {"title": "阶段0B基线"}}])
             return ai_text("报告已审批并正式交付。")
 
-        # 1) 首次运行在需审批写工具处停在 INTERRUPTED
+        # 1) 首次运行在需审批写工具处停在 INTERRUPTED，并验证审批中断 SSE 终结帧 outcome.type == "interrupt"
         paused = await execute_text_run(env.sessions, run_id, ScriptedChatModel(handler=on_model), resolve_tools=resolve_tools)
         assert paused.state == RunState.INTERRUPTED
 
@@ -166,6 +144,19 @@ async def test_v2_submit_approval_deliverable_sse_reconnect_and_db_facts(tmp_pat
         interrupt_id = items[0]["id"]
         assert items[0]["kind"] == InterruptKind.TOOL_APPROVAL.value
         assert items[0]["state"] == InterruptState.PENDING.value
+
+        intr_sse = await client.get(f"/api/v2/runs/{run_id}/stream?after=0&stop_at_interrupt=true", headers=headers)
+        assert intr_sse.status_code == 200
+        intr_protocol = extract_protocol_frames(parse_sse_frames(intr_sse.text), run_id)
+        assert intr_protocol
+        for _, data in intr_protocol:
+            VALIDATOR.validate(data)
+        intr_finish = intr_protocol[-1][1]
+        assert intr_finish["type"] == "RUN_FINISHED"
+        assert intr_finish["outcome"]["type"] == "interrupt"
+        assert len(intr_finish["outcome"]["interrupts"]) == 1
+        assert intr_finish["outcome"]["interrupts"][0]["id"] == interrupt_id
+        assert intr_finish["outcome"]["interrupts"][0]["reason"] == InterruptKind.TOOL_APPROVAL.value
 
         # 2) 通过公开 API 放行审批并恢复执行直至完成
         resolved = await client.post(
@@ -186,34 +177,51 @@ async def test_v2_submit_approval_deliverable_sse_reconnect_and_db_facts(tmp_pat
         assert finished.state == RunState.COMPLETED, finished.failure_code
         artifact_id = published_artifact_id["id"]
 
-        # 3) SSE 全量回放与中间游标断线重连：验证官方 AG-UI 1.0 Schema、事件顺序、{run_id}:{seq} 游标格式与无重无漏
+        # 3) SSE 全量回放与中间游标断线重连：严格校验每帧游标 ID、AG-UI 1.0 Schema、中断与成功 outcome 及重连完整载荷
         full_sse = await client.get(f"/api/v2/runs/{run_id}/stream?after=0", headers=headers)
         assert full_sse.status_code == 200
         assert full_sse.headers["content-type"].startswith("text/event-stream")
-        all_frames = _parse_sse_frames(full_sse.text)
-        prefix = f"{run_id}:"
-        seq_frames = [
-            (int(fid[len(prefix) :]), ev, data) for fid, ev, data in all_frames if fid is not None and fid.startswith(prefix) and fid[len(prefix) :].isdigit()
-        ]
-        assert len(seq_frames) >= 2
-        frame_seqs = [seq for seq, _, _ in seq_frames]
+        protocol_frames = extract_protocol_frames(parse_sse_frames(full_sse.text), run_id)
+        assert len(protocol_frames) >= 2
+        frame_seqs = [seq for seq, _ in protocol_frames]
         assert frame_seqs == sorted(frame_seqs) and len(set(frame_seqs)) == len(frame_seqs)
-        for _, _, data in seq_frames:
+        for _, data in protocol_frames:
             VALIDATOR.validate(data)
-        event_types = [str(data["type"]) for _, _, data in seq_frames]
+        event_types = [str(data["type"]) for _, data in protocol_frames]
         _assert_subsequence(
             event_types,
-            ("RUN_STARTED", "TOOL_CALL_START", "TOOL_CALL_END", "TOOL_CALL_RESULT", "TEXT_MESSAGE_CONTENT", "RUN_FINISHED"),
+            ("RUN_STARTED", "TOOL_CALL_START", "TOOL_CALL_END", "RUN_FINISHED", "TOOL_CALL_RESULT", "TEXT_MESSAGE_CONTENT", "RUN_FINISHED"),
         )
-        assert event_types[-1] == "RUN_FINISHED"
+        finish_outcomes = [data["outcome"]["type"] for _, data in protocol_frames if data["type"] == "RUN_FINISHED"]
+        assert finish_outcomes == ["interrupt", "success"]
+
+        # 验证解析器对错误/缺失游标 ID 严格拒绝（绝不静默跳过）
+        with pytest.raises(AssertionError):
+            extract_protocol_frames([("wrong-run:1", None, protocol_frames[0][1])], run_id)
+        with pytest.raises(AssertionError):
+            extract_protocol_frames([(None, None, protocol_frames[0][1])], run_id)
+
+        # 验证服务端同样拒绝错误 run_id 的 Last-Event-ID
+        bad_cursor = await client.get(
+            f"/api/v2/runs/{run_id}/stream",
+            headers={**headers, "Last-Event-ID": "other-run:1"},
+        )
+        assert bad_cursor.status_code == 400
 
         mid_cursor = frame_seqs[len(frame_seqs) // 2]
-        resumed_sse = await client.get(f"/api/v2/runs/{run_id}/stream?after={mid_cursor}", headers=headers)
-        assert resumed_sse.status_code == 200
-        resumed_frames = _parse_sse_frames(resumed_sse.text)
-        resumed_seqs = [int(fid[len(prefix) :]) for fid, _, _ in resumed_frames if fid is not None and fid.startswith(prefix) and fid[len(prefix) :].isdigit()]
-        expected_tail_seqs = [seq for seq in frame_seqs if seq > mid_cursor]
-        assert resumed_seqs == expected_tail_seqs
+        expected_tail = [(seq, data) for seq, data in protocol_frames if seq > mid_cursor]
+        assert expected_tail
+
+        resumed_by_query = await client.get(f"/api/v2/runs/{run_id}/stream?after={mid_cursor}", headers=headers)
+        assert resumed_by_query.status_code == 200
+        assert extract_protocol_frames(parse_sse_frames(resumed_by_query.text), run_id) == expected_tail
+
+        resumed_by_header = await client.get(
+            f"/api/v2/runs/{run_id}/stream",
+            headers={**headers, "Last-Event-ID": f"{run_id}:{mid_cursor}"},
+        )
+        assert resumed_by_header.status_code == 200
+        assert extract_protocol_frames(parse_sse_frames(resumed_by_header.text), run_id) == expected_tail
 
         # 4) 交付物下载、离线 S3 字节存储与最终 DB 事实校验
         dl = await client.get(f"/api/v2/artifacts/{artifact_id}/content", headers=headers)
@@ -241,7 +249,7 @@ async def test_v2_submit_approval_deliverable_sse_reconnect_and_db_facts(tmp_pat
 
 @pytest.mark.anyio
 async def test_v2_deterministic_mid_step_cancel_via_barrier(tmp_path: Path) -> None:
-    """使用 StepBarrier 确定性暂停工具步骤并触发 HTTP 取消，零 sleep 碰撞验证终态收敛。"""
+    """使用 StepBarrier 确定性暂停工具步骤并触发 HTTP 取消，零 sleep 碰撞验证终态收敛与 cancelled 协议结果。"""
     async with v2_test_env(
         tmp_path,
         db_name="stage0b-cancel.db",
@@ -310,12 +318,12 @@ async def test_v2_deterministic_mid_step_cancel_via_barrier(tmp_path: Path) -> N
 
         sse = await client.get(f"/api/v2/runs/{run_id}/stream?after=0", headers=headers)
         assert sse.status_code == 200
-        frames = _parse_sse_frames(sse.text)
-        prefix = f"{run_id}:"
-        cancel_events = [data for fid, _, data in frames if fid is not None and fid.startswith(prefix)]
-        assert cancel_events
-        for data in cancel_events:
+        cancel_protocol = extract_protocol_frames(parse_sse_frames(sse.text), run_id)
+        assert cancel_protocol
+        for _, data in cancel_protocol:
             VALIDATOR.validate(data)
+        cancel_events = [data for _, data in cancel_protocol]
         cancel_types = [str(data["type"]) for data in cancel_events]
-        _assert_subsequence(cancel_types, ("RUN_STARTED", "TOOL_CALL_START"))
-        assert cancel_types[-1] in ("RUN_ERROR", "RUN_FINISHED")
+        _assert_subsequence(cancel_types, ("RUN_STARTED", "TOOL_CALL_START", "RUN_FINISHED"))
+        assert cancel_events[-1]["type"] == "RUN_FINISHED"
+        assert cancel_events[-1]["outcome"]["type"] == "cancelled"
