@@ -12,7 +12,7 @@ import pytest
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from app.core.enums.artifact import ArtifactOrigin, ArtifactState
+from app.core.enums.artifact import ArtifactState
 from app.core.enums.common import MessageRole, UserRole
 from app.core.enums.run import InterruptKind, InterruptState, RunEventType, RunState
 from app.core.settings import AppSettings
@@ -182,19 +182,75 @@ async def test_failover_candidate_runs_completion_guard_and_respects_retry_budge
         await engine.dispose()
 
 
+@pytest.mark.slow
 @pytest.mark.anyio
 async def test_four_fault_points_produce_identical_final_outcome(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """同一任务在正常执行、守卫前崩溃、交付准备后崩溃、终态提交后通知前退出 4 种路径下，最终消息、拒绝说明、交付物与线程指针完全等价。"""
+    """阶段 1D 真实多边界等价测试：真实完成守卫 + 真实 /workspace/output/ 两阶段暂存与原子晋升 + 真实已拒绝审批 + 下游完成钩子观察 READY，
+    在正常、守卫前崩溃、交付暂存后崩溃、终态提交后通知前退出 4 种故障点下产出完全等价的最终消息、拒绝说明、交付物与线程指针。
+    """
+    from dataclasses import replace
+
+    from pydantic_ai.messages import ToolCallPart
+
+    from app.core.enums.tool import RecoveryPolicy, ToolEffect
+    from app.core.settings import ArtifactStorageSettings, CodeSandboxSettings
+    from app.services.runs.hooks import register_run_completion_hook, unregister_run_completion_hook
+    from app.services.sandbox.sessions import SandboxSessionManager
+    from app.services.sandbox.workspace import SandboxWorkspaceBackend, SandboxWorkspaceCapability, wrap_run_workspace
+    from tests.support.models import make_test_tool, resolved_toolset
+
     register_artifact_plugins()
     register_session_plugins()
-    monkeypatch.setattr(harness_engine, "iter_run_completion_guards", lambda: ())
 
-    async def _run_scenario(mode: str) -> tuple[str, int, str, ArtifactState, str | None, int]:
+    async def _run_scenario(mode: str) -> tuple[str, int, str, int, list[tuple[str, str]], str | None, int, bool]:
         engine = create_test_sqlite_engine(tmp_path / f"stage1d-eq-{mode}.db")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
+        sandbox_root = tmp_path / f"sandbox-{mode}"
+        settings = AppSettings(
+            artifact=ArtifactStorageSettings(),
+            code_sandbox=CodeSandboxSettings(backend="bwrap", storage_dir=str(sandbox_root)),
+        )
+        manager = SandboxSessionManager(settings=settings)
+        guard_seen = 0
+        hook_saw_ready = False
+
+        async def _real_guard(_db, target_run) -> str | None:
+            nonlocal guard_seen
+            guard_seen += 1
+            if int(target_run.model_call_count or 0) < 3:
+                return "请在报告末尾补充核验声明"
+            return None
+
+        async def _downstream_hook(db, completed_run, _completed_at, *, artifact_settings=None) -> None:
+            nonlocal hook_saw_ready
+            arts = list((await db.scalars(select(Artifact).where(Artifact.run_id == completed_run.id, Artifact.is_deleted == 0))).all())
+            hook_saw_ready = bool(arts) and all(a.state == ArtifactState.READY for a in arts)
+
+        hook_name = f"stage1d_observer_{mode}"
+        register_run_completion_hook(hook_name, _downstream_hook)
+        monkeypatch.setattr(harness_engine, "iter_run_completion_guards", lambda: (_real_guard,))
+
+        async def _resolve_tools(_db, target_run):
+            backend = SandboxWorkspaceBackend(manager=manager, sessions=sessions, run=target_run, settings=settings)
+            ws = wrap_run_workspace(backend, readonly=False)
+            cap = SandboxWorkspaceCapability(ws, backend=backend)
+
+            async def _write_report() -> str:
+                await ws.write_bytes("/workspace/output/report.md", b"# Stage 1D Real Deliverable\n")
+                return "wrote /workspace/output/report.md"
+
+            write_tool = make_test_tool(
+                "write_report",
+                _write_report,
+                description="写入报告交付物",
+                effect=ToolEffect.WRITE,
+                recovery=RecoveryPolicy.MANUAL,
+            )
+            return replace(resolved_toolset([write_tool]), capabilities=(cap,))
+
         try:
             sess_id = f"sess-{mode}"
             thread_id = f"th-{mode}"
@@ -208,21 +264,6 @@ async def test_four_fault_points_produce_identical_final_outcome(
                     agent_system_prompt="",
                     agent_max_output_tokens=None,
                     input_text="生成报告",
-                )
-                art_id = str(uuid4())
-                db.add(
-                    Artifact(
-                        id=art_id,
-                        owner_id=1,
-                        run_id=run.id,
-                        source=ArtifactOrigin.GENERATED,
-                        state=ArtifactState.PENDING,
-                        filename="summary.md",
-                        media_type="text/markdown",
-                        byte_size=12,
-                        sha256="b" * 64,
-                        storage_key=f"k-{mode}",
-                    )
                 )
                 # 注入一条已拒绝的审批记录，确保正常与补偿路径都统一附加人工拒绝说明
                 db.add(
@@ -239,10 +280,24 @@ async def test_four_fault_points_produce_identical_final_outcome(
                 )
 
             if mode == "normal":
-                model = ScriptedChatModel([ModelResponse(parts=[TextPart(content="报告已完成。")])])
-                done = await execute_text_run(sessions, run.id, model, settings=AppSettings())
+                model = ScriptedChatModel(
+                    [
+                        ModelResponse(parts=[ToolCallPart(tool_name="write_report", args={}, tool_call_id="c-wr")]),
+                        ModelResponse(parts=[TextPart(content="报告已完成。")]),
+                        ModelResponse(parts=[TextPart(content="报告已完成。（已附核验声明）")]),
+                    ]
+                )
+                done = await execute_text_run(sessions, run.id, model, resolve_tools=_resolve_tools, settings=settings)
                 assert done.state == RunState.COMPLETED
             elif mode in ("crash_before_guard", "crash_after_deliverable"):
+                async with sessions() as db:
+                    run_for_ws = await db.get(AgentRun, run.id)
+                    assert run_for_ws is not None
+                seed_backend = SandboxWorkspaceBackend(manager=manager, sessions=sessions, run=run_for_ws, settings=settings)
+                seed_ws = wrap_run_workspace(seed_backend, readonly=False)
+                await seed_ws.write_bytes("/workspace/output/report.md", b"# Stage 1D Real Deliverable\n")
+
+                is_after_deliv = mode == "crash_after_deliverable"
                 async with sessions.begin() as db:
                     await register_worker(db, f"w-{mode}", max_concurrency=2)
                     claimed = await claim_run(db, run.id, worker_id=f"w-{mode}")
@@ -250,11 +305,13 @@ async def test_four_fault_points_produce_identical_final_outcome(
                     cand_state = HarnessState(
                         messages=[
                             ModelRequest(parts=[UserPromptPart(content="生成报告")]),
-                            ModelResponse(parts=[TextPart(content="报告已完成。")]),
+                            ModelResponse(parts=[TextPart(content="报告已完成。（已附核验声明）" if is_after_deliv else "报告已完成。")]),
                         ],
+                        completion_guard_retries=1 if is_after_deliv else 0,
                         cursor=StepCursor(
                             phase=CursorPhase.CANDIDATE_OUTPUT,
-                            guard_checked=(mode == "crash_after_deliverable"),
+                            completion_guard_retries=1 if is_after_deliv else 0,
+                            guard_checked=is_after_deliv,
                         ).to_dict(),
                     )
                     snap = await save_step_snapshot(
@@ -263,19 +320,44 @@ async def test_four_fault_points_produce_identical_final_outcome(
                         run_id=run.id,
                         owner_id=1,
                         node_name="model",
-                        step_index=1,
+                        step_index=3 if is_after_deliv else 2,
                         state=cand_state,
                         tenant_id=attempt.tenant_id,
                     )
-                    await commit_run_step(db, attempt, snapshot_id=snap.id, expected_prev_checkpoint_id=None, model_calls_delta=1)
+                    await commit_run_step(
+                        db,
+                        attempt,
+                        snapshot_id=snap.id,
+                        expected_prev_checkpoint_id=None,
+                        model_calls_delta=3 if is_after_deliv else 2,
+                        tool_calls_delta=1,
+                    )
+                    await db.refresh(claimed)
+                if is_after_deliv:
+                    # 模拟交付物已两阶段暂存（PENDING）后崩溃，尚未进入 complete_run
+                    from app.services.tools.builtin.workspace import publish_workspace_output_deliverables
+
+                    staged = await publish_workspace_output_deliverables(
+                        sessions,
+                        claimed,
+                        attempt.token,
+                        (SandboxWorkspaceCapability(seed_ws, backend=seed_backend),),
+                        settings=settings,
+                        publish_ready=False,
+                        replace_pending=True,
+                    )
+                    assert len(staged) == 1
+                async with sessions.begin() as db:
                     now = await db_shanghai_now(db)
                     await db.execute(update(RunWorkerHeartbeat).where(RunWorkerHeartbeat.id == f"w-{mode}").values(last_seen_at=now - timedelta(seconds=120)))
                 c, r = await reconcile_and_recover_expired_runs(sessions, stale_seconds=30)
                 assert c == 0 and r == 1
-                no_call_model = ScriptedChatModel([])
-                done = await execute_text_run(sessions, run.id, no_call_model, settings=AppSettings())
+                recovery_model = ScriptedChatModel(
+                    [] if is_after_deliv else [ModelResponse(parts=[TextPart(content="报告已完成。（已附核验声明）")])]
+                )
+                done = await execute_text_run(sessions, run.id, recovery_model, resolve_tools=_resolve_tools, settings=settings)
                 assert done.state == RunState.COMPLETED
-                assert len(no_call_model.seen_messages) == 0
+                assert len(recovery_model.seen_messages) == (0 if is_after_deliv else 1)
             elif mode == "crash_before_notify":
                 orig_notify = harness_engine.notify_run_event
 
@@ -286,8 +368,14 @@ async def test_four_fault_points_produce_identical_final_outcome(
 
                 monkeypatch.setattr(harness_engine, "notify_run_event", _boom_on_terminal)
                 try:
-                    model = ScriptedChatModel([ModelResponse(parts=[TextPart(content="报告已完成。")])])
-                    done = await execute_text_run(sessions, run.id, model, settings=AppSettings())
+                    model = ScriptedChatModel(
+                        [
+                            ModelResponse(parts=[ToolCallPart(tool_name="write_report", args={}, tool_call_id="c-wr")]),
+                            ModelResponse(parts=[TextPart(content="报告已完成。")]),
+                            ModelResponse(parts=[TextPart(content="报告已完成。（已附核验声明）")]),
+                        ]
+                    )
+                    done = await execute_text_run(sessions, run.id, model, resolve_tools=_resolve_tools, settings=settings)
                     assert done.state == RunState.COMPLETED
                 finally:
                     monkeypatch.setattr(harness_engine, "notify_run_event", orig_notify)
@@ -295,7 +383,25 @@ async def test_four_fault_points_produce_identical_final_outcome(
             async with sessions() as db:
                 final_run = await db.get(AgentRun, run.id)
                 sess = await db.get(AgentSession, sess_id)
-                art = await db.get(Artifact, art_id)
+                arts = list(
+                    (
+                        await db.scalars(
+                            select(Artifact)
+                            .where(Artifact.run_id == run.id, Artifact.is_deleted == 0)
+                            .order_by(Artifact.filename.asc())
+                        )
+                    ).all()
+                )
+                pub_events = list(
+                    (
+                        await db.scalars(
+                            select(AgentRunEvent).where(
+                                AgentRunEvent.run_id == run.id,
+                                AgentRunEvent.event_type == RunEventType.ARTIFACT_PUBLISHED,
+                            )
+                        )
+                    ).all()
+                )
                 msgs = (await db.scalars(select(AgentRunMessage).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == MessageRole.ASSISTANT))).all()
                 deliveries = (
                     await db.scalars(
@@ -305,17 +411,21 @@ async def test_four_fault_points_produce_identical_final_outcome(
                         )
                     )
                 ).all()
-                assert final_run is not None and sess is not None and art is not None
+                assert final_run is not None and sess is not None
                 assert sess.committed_checkpoint_id == final_run.checkpoint_id
                 return (
                     final_run.state,
                     len(msgs),
                     msgs[0].content,
-                    art.state,
+                    len(pub_events),
+                    [(a.filename, str(a.state)) for a in arts],
                     "committed_matches" if sess.committed_checkpoint_id == final_run.checkpoint_id else None,
                     len(deliveries),
+                    hook_saw_ready,
                 )
         finally:
+            unregister_run_completion_hook(hook_name)
+            await manager.aclose()
             await engine.dispose()
 
     normal = await _run_scenario("normal")
@@ -326,9 +436,11 @@ async def test_four_fault_points_produce_identical_final_outcome(
     assert normal[0] == RunState.COMPLETED
     assert normal[1] == 1
     assert "1 项操作已拒绝且未执行" in normal[2]
-    assert normal[3] == ArtifactState.READY
-    assert normal[4] == "committed_matches"
-    assert normal[5] == 1
+    assert normal[3] == 1
+    assert normal[4] == [("report.md", str(ArtifactState.READY))]
+    assert normal[5] == "committed_matches"
+    assert normal[6] == 1
+    assert normal[7] is True
     assert before_guard == normal
     assert after_deliverable == normal
     assert before_notify == normal
@@ -376,4 +488,115 @@ async def test_cancel_wins_race_during_finalize_run(
                 committed_snap = await db.get(RunStepSnapshot, sess.committed_checkpoint_id)
                 assert committed_snap is not None and committed_snap.node_name == "interrupted"
     finally:
+        await engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_deliverable_never_ready_when_cancel_wins_and_unrecoverable_workspace_fails_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """调用链 3：取消在 finalize_run 胜出时交付物保持 PENDING 绝不提前公开 READY；工作区不可恢复时失败关闭（runtime_error）。"""
+    from app.core.settings import ArtifactStorageSettings, CodeSandboxSettings
+    from app.services.sandbox.sessions import SandboxSessionManager
+    from app.services.sandbox.workspace import SandboxWorkspaceBackend, SandboxWorkspaceCapability, wrap_run_workspace
+    from app.services.tools.builtin.workspace import UnrecoverableWorkspaceDeliverableError
+    from app.services.tools.registry import ResolvedToolset
+
+    register_artifact_plugins()
+    register_session_plugins()
+    monkeypatch.setattr(harness_engine, "iter_run_completion_guards", lambda: ())
+
+    engine = create_test_sqlite_engine(tmp_path / "stage1d-twophase.db")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    sandbox_root = tmp_path / "sandbox-twophase"
+    settings = AppSettings(
+        artifact=ArtifactStorageSettings(),
+        code_sandbox=CodeSandboxSettings(backend="bwrap", storage_dir=str(sandbox_root)),
+    )
+    manager = SandboxSessionManager(settings=settings)
+    try:
+        # 1) 两阶段暂存期间取消胜出 -> Artifact 仍为 PENDING 且 0 条 ARTIFACT_PUBLISHED 事件
+        await _seed_user_and_session(sessions, session_id="sess-cancel-art", thread_id="th-cancel-art")
+        async with sessions.begin() as db:
+            r1 = await create_run(
+                db, 1, thread_id="th-cancel-art", session_id="sess-cancel-art",
+                agent_system_prompt="", agent_max_output_tokens=None, input_text="生成后被取消",
+            )
+        async with sessions() as db:
+            r1_row = await db.get(AgentRun, r1.id)
+            assert r1_row is not None
+        b1 = SandboxWorkspaceBackend(manager=manager, sessions=sessions, run=r1_row, settings=settings)
+        w1 = wrap_run_workspace(b1, readonly=False)
+        await w1.write_bytes("/workspace/output/draft.md", b"# Draft not ready\n")
+
+        orig_pub = harness_engine.publish_workspace_output_deliverables
+
+        async def _stage_then_cancel(sess_maker, target_run, lease_tok, caps, **kwargs):
+            staged = await orig_pub(sess_maker, target_run, lease_tok, caps, **kwargs)
+            async with sess_maker.begin() as db:
+                await request_cancel(db, target_run.id, 1)
+            return staged
+
+        async def _resolve_ws(_db, target_run):
+            backend = SandboxWorkspaceBackend(manager=manager, sessions=sessions, run=target_run, settings=settings)
+            ws = wrap_run_workspace(backend, readonly=False)
+            cap = SandboxWorkspaceCapability(ws, backend=backend)
+            backend._acquired = True
+            return ResolvedToolset(tools=(), capabilities=(cap,))
+
+        monkeypatch.setattr(harness_engine, "publish_workspace_output_deliverables", _stage_then_cancel)
+        try:
+            res1 = await execute_text_run(
+                sessions,
+                r1.id,
+                ScriptedChatModel([ModelResponse(parts=[TextPart(content="草稿完成")])]),
+                resolve_tools=_resolve_ws,
+                settings=settings,
+            )
+            assert res1.state == RunState.CANCELLED
+        finally:
+            monkeypatch.setattr(harness_engine, "publish_workspace_output_deliverables", orig_pub)
+
+        async with sessions() as db:
+            arts = list((await db.scalars(select(Artifact).where(Artifact.run_id == r1.id, Artifact.is_deleted == 0))).all())
+            assert len(arts) == 1
+            assert arts[0].state == ArtifactState.PENDING
+            pub_evs = list(
+                (
+                    await db.scalars(
+                        select(AgentRunEvent).where(
+                            AgentRunEvent.run_id == r1.id,
+                            AgentRunEvent.event_type == RunEventType.ARTIFACT_PUBLISHED,
+                        )
+                    )
+                ).all()
+            )
+            assert pub_evs == []
+
+        # 2) 工作区交付目录不可恢复（抛 UnrecoverableWorkspaceDeliverableError）-> 失败关闭 runtime_error
+        await _seed_user_and_session(sessions, session_id="sess-unrec", thread_id="th-unrec")
+        async with sessions.begin() as db:
+            r2 = await create_run(
+                db, 1, thread_id="th-unrec", session_id="sess-unrec",
+                agent_system_prompt="", agent_max_output_tokens=None, input_text="临时工作区丢失",
+            )
+
+        async def _raise_unrec(*_args, **_kwargs):
+            raise UnrecoverableWorkspaceDeliverableError("模拟临时工作区丢失")
+
+        monkeypatch.setattr(harness_engine, "publish_workspace_output_deliverables", _raise_unrec)
+        try:
+            res2 = await execute_text_run(
+                sessions,
+                r2.id,
+                ScriptedChatModel([ModelResponse(parts=[TextPart(content="已完成输出")])]),
+                settings=settings,
+            )
+            assert res2.state == RunState.FAILED
+            assert res2.failure_code == "runtime_error"
+        finally:
+            monkeypatch.setattr(harness_engine, "publish_workspace_output_deliverables", orig_pub)
+    finally:
+        await manager.aclose()
         await engine.dispose()

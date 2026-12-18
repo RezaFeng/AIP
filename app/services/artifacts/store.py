@@ -1082,7 +1082,7 @@ async def _stage_generated_artifact_core(
         if (
             existing.sha256 == digest
             and existing.filename == filename
-            and existing.state == target_state
+            and (existing.state == target_state or (not immediate_ready and existing.state == ArtifactState.READY))
             and existing.visibility == visibility.value
             and (source_path is None or existing.source_path == source_path)
         ):

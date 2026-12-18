@@ -92,7 +92,6 @@ from app.services.runs.hooks import (
     iter_run_context_providers,
     iter_run_source_extraction_listeners,
     new_trace_id,
-    read_committed_checkpoint,
 )
 from app.services.runs.interrupts import format_ask_user_resolution_text, get_interrupt_handler, persist_interrupt
 from app.services.runs.lifecycle import (
@@ -119,7 +118,11 @@ from app.services.runs.streaming.ag_ui import AGUIEventBridge
 from app.services.runs.streaming.bus import notify_run_event
 from app.services.tools.approval import allowed_session_tools
 from app.services.tools.assembly import RunPlanStore, resolve_run_toolset
-from app.services.tools.builtin.workspace import has_ephemeral_workspace_acquired, publish_workspace_output_deliverables
+from app.services.tools.builtin.workspace import (
+    UnrecoverableWorkspaceDeliverableError,
+    has_ephemeral_workspace_acquired,
+    publish_workspace_output_deliverables,
+)
 from app.services.tools.call_runner import ToolExecutionTimeoutError
 from app.services.tools.execution import ToolCapacityError, ToolExecutionError
 from app.services.tools.registry import ResolvedToolset, RunSessionCloseAware, ToolResolver, ToolSpec
@@ -1219,16 +1222,40 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
     if phase_updated and finishing_signals:
         await flush_post_commit_signals(ctx.sessions, finishing_signals, redis_enabled=ctx.settings.run.redis_enabled)
 
-    # 2. 在数据库事务外准备 /workspace/output/ 交付物（按逻辑身份幂等复用，绝不凭文本伪造文件）
+    # 2. 在数据库事务外以两阶段暂存（PENDING）方式准备 /workspace/output/ 交付物，待终态判决提交时原子晋升 READY
     skipped_deliverables: list[dict[str, Any]] = []
-    published = await publish_workspace_output_deliverables(
-        ctx.sessions,
-        ctx.run,
-        ctx.lease_token,
-        ctx.resolved_toolset.capabilities,
-        settings=ctx.settings,
-        skipped_out=skipped_deliverables,
+    expected_output_written = any(
+        isinstance(msg, ModelResponse)
+        and any("/workspace/output" in str(tc.args_as_dict()) or "output/" in str(tc.args_as_dict()) for tc in msg.tool_calls)
+        for msg in outcome.messages
     )
+    try:
+        await publish_workspace_output_deliverables(
+            ctx.sessions,
+            ctx.run,
+            ctx.lease_token,
+            ctx.resolved_toolset.capabilities,
+            settings=ctx.settings,
+            skipped_out=skipped_deliverables,
+            publish_ready=False,
+            replace_pending=True,
+            fail_on_unrecoverable=True,
+            expected_output_written=expected_output_written,
+        )
+    except UnrecoverableWorkspaceDeliverableError as exc:
+        logger.warning("收尾阶段工作区交付物不可恢复，失败关闭 run_id={} err={}", ctx.run_id, exc)
+        return await finish_interrupted(
+            ctx.sessions,
+            ctx.run_id,
+            ctx.attempt,
+            "runtime_error",
+            catalog_model=ctx.catalog_model,
+            redis_enabled=ctx.settings.run.redis_enabled,
+            state=outcome.state,
+            parent_checkpoint_id=outcome.checkpoint_id,
+            step_index=outcome.step_index,
+            metadata=ctx.runtime_config.snapshot_metadata(),
+        )
     if skipped_deliverables:
         notice_lines = ["\n\n> ⚠️ 以下 `/workspace/output/` 文件未能自动发布为下载交付物："]
         for item in skipped_deliverables:
@@ -1236,8 +1263,6 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
             size_label = f"{size_bytes / (1024 * 1024):.2f} MiB" if size_bytes >= 1024 * 1024 else f"{size_bytes} B"
             notice_lines.append(f"> - `{item.get('filename', '')}`（{size_label}）：{item.get('reason', '校验未通过')}")
         final_text = f"{final_text.rstrip()}{'\n'.join(notice_lines)}"
-    if published:
-        await notify_run_event(ctx.run_id, redis_enabled=ctx.settings.run.redis_enabled)
 
     # 3. 短事务内重新核对执行权、取消状态与用户有效性，原子落盘终态、消息、交付钩子与已提交检查点指针
     final_result: AgentRun | None = None

@@ -2,7 +2,6 @@ import asyncio
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
-from enum import StrEnum
 import hashlib
 from typing import Any
 from uuid import uuid4
@@ -31,12 +30,12 @@ from app.core.tenant import TenantScopeMode, get_tenant_scope
 from app.models.run import AgentRun, AgentRunMessage, RunStepSnapshot, ThreadMessageChunk
 from app.services.runs.hooks import read_committed_checkpoint, register_run_state_listener, write_committed_checkpoint
 from app.services.runs.lifecycle import (
-    STEP_CURSOR_VERSION,
+    STEP_CURSOR_VERSION as STEP_CURSOR_VERSION,
     CursorPhase,
     RunConflictError,
     StepCursor,
-    UnsupportedCursorVersionError,
-    decode_step_cursor,
+    UnsupportedCursorVersionError as UnsupportedCursorVersionError,
+    decode_step_cursor as decode_step_cursor,
 )
 from app.services.tools.registry import ToolSpec
 
@@ -567,10 +566,15 @@ async def load_latest_thread_snapshot(
 
 
 async def load_prior_committed_snapshot(db: AsyncSession, run: AgentRun) -> tuple[str | None, RunStepSnapshot | None]:
-    """跨轮历史加载唯一真相源：只读取已提交检查点指针或分叉/回退至 0 轮时的 seed 快照，绝不回退读取未提交的悬空步骤快照。"""
+    """跨轮历史加载唯一真相源：只读取已提交检查点指针、子代理/独立线程已闭合快照或分叉 0 轮 seed 快照，绝不回退读取未提交的悬空步骤快照。"""
     expected_cp = await read_committed_checkpoint(db, run)
     if expected_cp is not None:
         return expected_cp, await load_step_snapshot(db, expected_cp, thread_id=run.thread_id)
+    if run.parent_run_id is not None:
+        # 子代理线程不由 AgentSession.committed_checkpoint_id 跟踪（该指针仅记录主控根运行），
+        # 按子代理独立 thread_id 仅读取已闭合终态或 seed 快照，绝不泄露半途未提交快照。
+        closed_snap = await load_latest_thread_snapshot(db, run.thread_id, node_names=("completed", "interrupted", "seed"))
+        return None, closed_snap
     if run.space_id is not None:
         return None, None
     if run.session_id is not None:

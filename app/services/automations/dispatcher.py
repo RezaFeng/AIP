@@ -87,6 +87,10 @@ from app.services.automations.tool_source import (
 )
 
 AUTOMATION_PLUGIN_NAME = "automations"
+# 有界升级窗口旧槽位兼容开关（移除判据：过 dispatch_retention_days 保留期且线上 yp_automation_dispatch 中 0 条非 v1: 槽位记录后于阶段 5 移除）
+LEGACY_SLOT_COMPAT_ENABLED = True
+_LEGACY_MANUAL_UNTRUNCATED_MAX_LEN = 79  # len("auto:") + 36 + len(":manual:") == 49; 128 - 49 == 79
+_LEGACY_WEBHOOK_UNTRUNCATED_MAX_LEN = 100  # 升级前 webhook 槽位为 f"webhook:{delivery[:100]}"
 
 
 @dataclass(frozen=True)
@@ -202,6 +206,77 @@ def derive_automation_dispatch_keys(
     slot_digest = sha256(f"slot:{canonical}".encode("utf-8")).hexdigest()
     run_digest = sha256(f"run:{canonical}".encode("utf-8")).hexdigest()
     return f"v1:{trigger_source.value}:{slot_digest}", f"auto:v1:{run_digest}"
+
+
+async def resolve_existing_automation_dispatch(
+    db: AsyncSession,
+    *,
+    automation_id: str,
+    trigger_source: AutomationDispatchSource,
+    delivery_identity: str,
+    slot_key: str,
+    has_explicit_delivery_id: bool = True,
+    expected_webhook_excerpt: str | None = None,
+) -> AutomationDispatch | None:
+    """统一查找既有自动化派发（先查规范 v1 槽位，再在有界升级窗口内查旧槽位）：
+    - 完整可证明未截断旧槽位复用；
+    - 无法证明等价的旧截断键冲突显式抛出 409；
+    - Webhook 同投递 ID 异载荷显式抛出 409。
+    """
+    existing = await db.scalar(
+        select(AutomationDispatch).where(
+            AutomationDispatch.automation_id == automation_id,
+            AutomationDispatch.slot_key == slot_key,
+        )
+    )
+    if existing is not None:
+        if trigger_source == AutomationDispatchSource.WEBHOOK and has_explicit_delivery_id:
+            if existing.webhook_payload_excerpt != expected_webhook_excerpt:
+                raise CustomException(
+                    status_code=409,
+                    error_code="IDEMPOTENCY_CONFLICT",
+                    detail="同一 Webhook 投递 ID 的载荷与首次派发不一致",
+                )
+        return existing
+
+    if not LEGACY_SLOT_COMPAT_ENABLED or not has_explicit_delivery_id:
+        return None
+
+    legacy_slot: str | None = None
+    is_truncated = False
+    if trigger_source == AutomationDispatchSource.SCHEDULE:
+        legacy_slot = f"sched:{delivery_identity}"
+    elif trigger_source == AutomationDispatchSource.MANUAL:
+        legacy_slot = f"manual:{delivery_identity}"[:128]
+        is_truncated = len(delivery_identity) >= _LEGACY_MANUAL_UNTRUNCATED_MAX_LEN
+    elif trigger_source == AutomationDispatchSource.WEBHOOK:
+        legacy_slot = f"webhook:{delivery_identity[:_LEGACY_WEBHOOK_UNTRUNCATED_MAX_LEN]}"
+        is_truncated = len(delivery_identity) >= _LEGACY_WEBHOOK_UNTRUNCATED_MAX_LEN
+
+    if legacy_slot is None:
+        return None
+
+    legacy_existing = await db.scalar(
+        select(AutomationDispatch).where(
+            AutomationDispatch.automation_id == automation_id,
+            AutomationDispatch.slot_key == legacy_slot,
+        )
+    )
+    if legacy_existing is None:
+        return None
+    if is_truncated:
+        raise CustomException(
+            status_code=409,
+            error_code="LEGACY_IDEMPOTENCY_AMBIGUOUS",
+            detail="命中升级前截断的旧幂等槽位，无法证明与当前请求等价，请使用新的幂等键或投递 ID",
+        )
+    if trigger_source == AutomationDispatchSource.WEBHOOK and legacy_existing.webhook_payload_excerpt != expected_webhook_excerpt:
+        raise CustomException(
+            status_code=409,
+            error_code="IDEMPOTENCY_CONFLICT",
+            detail="同一 Webhook 投递 ID 的载荷与首次派发不一致",
+        )
+    return legacy_existing
 
 
 async def _launch_dispatch_run(
@@ -458,12 +533,24 @@ async def _dispatch_one_due_automation(
                         return 0, None
 
                     scheduled_at = automation.next_run_at
+                    sched_identity = scheduled_at.isoformat(timespec="seconds")
                     slot_key, request_key = derive_automation_dispatch_keys(
                         tenant_id=automation.tenant_id,
                         automation_id=automation.id,
                         trigger_source=AutomationDispatchSource.SCHEDULE,
-                        delivery_identity=scheduled_at.isoformat(timespec="seconds"),
+                        delivery_identity=sched_identity,
                     )
+                    if (
+                        await resolve_existing_automation_dispatch(
+                            db,
+                            automation_id=automation.id,
+                            trigger_source=AutomationDispatchSource.SCHEDULE,
+                            delivery_identity=sched_identity,
+                            slot_key=slot_key,
+                        )
+                        is not None
+                    ):
+                        return 0, None
                     expected_version = automation.version
 
                     # 计算下个计划时间点（一次性任务推进后置空）
@@ -727,11 +814,12 @@ async def trigger_automation_manual(
         delivery_identity=idempotency_key,
     )
 
-    existing = await db.scalar(
-        select(AutomationDispatch).where(
-            AutomationDispatch.automation_id == auto_id,
-            AutomationDispatch.slot_key == slot_key,
-        )
+    existing = await resolve_existing_automation_dispatch(
+        db,
+        automation_id=auto_id,
+        trigger_source=AutomationDispatchSource.MANUAL,
+        delivery_identity=idempotency_key,
+        slot_key=slot_key,
     )
     if existing is not None:
         return serialize_dispatch(existing, automation_name=auto_name)
@@ -757,11 +845,12 @@ async def trigger_automation_manual(
         await db.commit()
     except (IntegrityError, RunConflictError) as exc:
         await db.rollback()
-        existing = await db.scalar(
-            select(AutomationDispatch).where(
-                AutomationDispatch.automation_id == auto_id,
-                AutomationDispatch.slot_key == slot_key,
-            )
+        existing = await resolve_existing_automation_dispatch(
+            db,
+            automation_id=auto_id,
+            trigger_source=AutomationDispatchSource.MANUAL,
+            delivery_identity=idempotency_key,
+            slot_key=slot_key,
         )
         if existing is not None:
             return serialize_dispatch(existing, automation_name=auto_name)
@@ -805,11 +894,12 @@ async def trigger_space_automation_manual(
         delivery_identity=idempotency_key,
     )
 
-    existing = await db.scalar(
-        select(AutomationDispatch).where(
-            AutomationDispatch.automation_id == auto_id,
-            AutomationDispatch.slot_key == slot_key,
-        )
+    existing = await resolve_existing_automation_dispatch(
+        db,
+        automation_id=auto_id,
+        trigger_source=AutomationDispatchSource.MANUAL,
+        delivery_identity=idempotency_key,
+        slot_key=slot_key,
     )
     if existing is not None:
         return serialize_dispatch(existing, automation_name=auto_name)
@@ -832,11 +922,12 @@ async def trigger_space_automation_manual(
         await db.commit()
     except (IntegrityError, RunConflictError) as exc:
         await db.rollback()
-        existing = await db.scalar(
-            select(AutomationDispatch).where(
-                AutomationDispatch.automation_id == auto_id,
-                AutomationDispatch.slot_key == slot_key,
-            )
+        existing = await resolve_existing_automation_dispatch(
+            db,
+            automation_id=auto_id,
+            trigger_source=AutomationDispatchSource.MANUAL,
+            delivery_identity=idempotency_key,
+            slot_key=slot_key,
         )
         if existing is not None:
             return serialize_dispatch(existing, automation_name=auto_name)
@@ -944,7 +1035,8 @@ async def trigger_automation_webhook(
             raise CustomException(status_code=403, error_code="OWNER_INACTIVE", detail="自动化所属用户不可用")
 
         raw_delivery = (lower_headers.get("idempotency-key") or lower_headers.get("x-delivery-id") or lower_headers.get("x-github-delivery") or "").strip()
-        delivery_identity = raw_delivery if raw_delivery else f"anon:{uuid4()}"
+        has_explicit_delivery_id = bool(raw_delivery)
+        delivery_identity = raw_delivery if has_explicit_delivery_id else f"anon:{uuid4()}"
         slot_key, request_key = derive_automation_dispatch_keys(
             tenant_id=automation.tenant_id,
             automation_id=automation.id,
@@ -952,11 +1044,22 @@ async def trigger_automation_webhook(
             delivery_identity=delivery_identity,
         )
 
-        existing = await db.scalar(
-            select(AutomationDispatch).where(
-                AutomationDispatch.automation_id == automation.id,
-                AutomationDispatch.slot_key == slot_key,
-            )
+        parsed_payload: Any = {}
+        if raw_body.strip():
+            try:
+                parsed_payload = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                parsed_payload = raw_body.decode("utf-8", errors="replace")
+        excerpt = format_webhook_payload_excerpt(parsed_payload) if raw_body.strip() else None
+
+        existing = await resolve_existing_automation_dispatch(
+            db,
+            automation_id=automation.id,
+            trigger_source=AutomationDispatchSource.WEBHOOK,
+            delivery_identity=delivery_identity,
+            slot_key=slot_key,
+            has_explicit_delivery_id=has_explicit_delivery_id,
+            expected_webhook_excerpt=excerpt,
         )
         if existing is not None:
             return WebhookTriggerAcceptedOut(
@@ -1002,14 +1105,6 @@ async def trigger_automation_webhook(
         if active_runs >= auto_cfg.max_concurrent_runs:
             raise CustomException(status_code=429, error_code="AUTOMATION_CONCURRENCY_LIMIT", detail="该自动化当前并发运行数已达上限，请稍后重试")
 
-        parsed_payload: Any = {}
-        if raw_body.strip():
-            try:
-                parsed_payload = json.loads(raw_body.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                parsed_payload = raw_body.decode("utf-8", errors="replace")
-
-        excerpt = format_webhook_payload_excerpt(parsed_payload) if raw_body.strip() else None
         auto_id = automation.id
         is_space = automation.space_id is not None
 
@@ -1029,11 +1124,14 @@ async def trigger_automation_webhook(
             await db.commit()
         except (IntegrityError, RunConflictError) as exc:
             await db.rollback()
-            existing = await db.scalar(
-                select(AutomationDispatch).where(
-                    AutomationDispatch.automation_id == auto_id,
-                    AutomationDispatch.slot_key == slot_key,
-                )
+            existing = await resolve_existing_automation_dispatch(
+                db,
+                automation_id=auto_id,
+                trigger_source=AutomationDispatchSource.WEBHOOK,
+                delivery_identity=delivery_identity,
+                slot_key=slot_key,
+                has_explicit_delivery_id=has_explicit_delivery_id,
+                expected_webhook_excerpt=excerpt,
             )
             if existing is not None:
                 return WebhookTriggerAcceptedOut(

@@ -620,3 +620,91 @@ async def test_subagent_delta_context_persists_lossless_deliverable_when_over_16
                 assert raw_out.decode("utf-8") == oversized_answer
     finally:
         set_delegation_artifact_settings(None)
+
+
+@pytest.mark.anyio
+async def test_subagent_submission_thinking_mode_conflict_and_post_rollback_scalar_safety(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """调用链 5：子代理直聊同幂等键不同 thinking_mode 显式返回 409；并发 IntegrityError 回滚后不触碰已过期 ORM 关系安全重试或返回 409。"""
+    from sqlalchemy.exc import IntegrityError
+
+    from app.core.enums.model import ModelThinkingMode
+    from app.core.enums.run import SessionSubmissionReason
+    from app.services.sessions import delegation as delegation_mod
+
+    async with session_test_env(tmp_path, _USERS) as env:
+        client = env.client
+        owner_headers = env.auth("sub-owner")
+
+        created = await client.post("/api/v2/sessions", headers=owner_headers, json={"title": "子代理冲突与回滚测试"})
+        assert created.status_code == 201
+        session_id = created.json()["id"]
+        main_resp = await client.post(
+            f"/api/v2/sessions/{session_id}/runs",
+            headers={**owner_headers, "Idempotency-Key": str(uuid4())},
+            json={"input_text": "主轮"},
+        )
+        assert main_resp.status_code == 201
+        main_id = main_resp.json()["id"]
+
+        async with env.sessions.begin() as db:
+            m = await claim_run(db, main_id)
+            child = await create_run(
+                db,
+                2,
+                session_id=session_id,
+                parent_run_id=main_id,
+                display_name="研究员",
+                model_id=1,
+                input_text="首轮子任务",
+                request_key=f"sub-init-{uuid4().hex[:8]}",
+            )
+            sub_thread_id = child.thread_id
+            c = await claim_run(db, child.id)
+            await complete_run(db, c.id, attempt_from_run(c), final_text="首轮子任务完成")
+            await complete_run(db, m.id, attempt_from_run(m), final_text="主轮完成")
+
+        # 1) 同一 Idempotency-Key 同 thinking_mode 幂等重放，不同 thinking_mode 显式 409 REQUEST_CONFLICT
+        idem_key = f"sub-think-{uuid4().hex[:8]}"
+        r1 = await client.post(
+            f"/api/v2/sessions/{session_id}/subagents/{sub_thread_id}/runs",
+            headers={**owner_headers, "Idempotency-Key": idem_key},
+            json={"input_text": "继续深挖", "thinking_mode": ModelThinkingMode.AUTO.value},
+        )
+        assert r1.status_code == 201, r1.text
+        first_run_id = r1.json()["id"]
+
+        r_replay = await client.post(
+            f"/api/v2/sessions/{session_id}/subagents/{sub_thread_id}/runs",
+            headers={**owner_headers, "Idempotency-Key": idem_key},
+            json={"input_text": "继续深挖", "thinking_mode": ModelThinkingMode.AUTO.value},
+        )
+        assert r_replay.status_code == 201, r_replay.text
+        assert r_replay.json()["id"] == first_run_id
+
+        r_conflict = await client.post(
+            f"/api/v2/sessions/{session_id}/subagents/{sub_thread_id}/runs",
+            headers={**owner_headers, "Idempotency-Key": idem_key},
+            json={"input_text": "继续深挖", "thinking_mode": ModelThinkingMode.DISABLED.value},
+        )
+        assert r_conflict.status_code == 409, r_conflict.text
+        assert r_conflict.json()["data"]["reason"] == SessionSubmissionReason.REQUEST_CONFLICT
+
+        # 2) 模拟 _spawn_child_run 并发触发 IntegrityError -> rollback 后使用缓存标量重试查询，不抛 MissingGreenlet，返回 409 SUBMISSION_CONFLICT
+        async with env.sessions.begin() as db:
+            first_c = await claim_run(db, first_run_id)
+            await complete_run(db, first_c.id, attempt_from_run(first_c), final_text="结束")
+
+        async def _boom_integrity(*_args, **_kwargs):
+            raise IntegrityError("INSERT", {}, Exception("unique constraint"))
+
+        monkeypatch.setattr(delegation_mod, "_spawn_child_run", _boom_integrity)
+        r_race = await client.post(
+            f"/api/v2/sessions/{session_id}/subagents/{sub_thread_id}/runs",
+            headers={**owner_headers, "Idempotency-Key": f"sub-race-{uuid4().hex[:8]}"},
+            json={"input_text": "并发提交", "thinking_mode": ModelThinkingMode.AUTO.value},
+        )
+        assert r_race.status_code == 409, r_race.text
+        assert r_race.json()["data"]["reason"] == SessionSubmissionReason.SUBMISSION_CONFLICT

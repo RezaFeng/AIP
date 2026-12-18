@@ -169,20 +169,30 @@ async def _acquire_run_workspace(
     return workspace
 
 
+class UnrecoverableWorkspaceDeliverableError(RuntimeError):
+    """工作区交付物在收尾或故障转移后不可恢复（如持久化目录读取异常或临时工作区丢失），必须失败关闭而非静默漏发。"""
+
+
 def _resolve_publishable_workspace(
     workspace_or_caps: Workspace | SandboxWorkspaceCapability | Sequence[AbstractCapability[Any]] | None,
+    *,
+    allow_persistent_reattach: bool = False,
 ) -> tuple[Workspace | None, SandboxWorkspaceCapability | None]:
     if workspace_or_caps is None:
         return None, None
     if isinstance(workspace_or_caps, SandboxWorkspaceCapability):
-        if not workspace_or_caps.is_writable or not workspace_or_caps.was_acquired:
+        if not workspace_or_caps.is_writable:
+            return None, None
+        if not workspace_or_caps.was_acquired and not (allow_persistent_reattach and workspace_or_caps.is_persistent):
             return None, None
         return workspace_or_caps.workspace, workspace_or_caps
     if isinstance(workspace_or_caps, Workspace):
         return (None, None) if isinstance(workspace_or_caps, ReadOnlyWorkspace) else (workspace_or_caps, None)
     for cap in workspace_or_caps:
         if isinstance(cap, SandboxWorkspaceCapability):
-            if not cap.is_writable or not cap.was_acquired:
+            if not cap.is_writable:
+                return None, None
+            if not cap.was_acquired and not (allow_persistent_reattach and cap.is_persistent):
                 return None, None
             return cap.workspace, cap
     return None, None
@@ -247,10 +257,20 @@ def _unique_delivery_filename(rel_under_output: str, used: set[str]) -> str:
         index += 1
 
 
-async def _collect_output_files(workspace: Workspace, directory: str, found: list[FileEntry]) -> None:
+async def _collect_output_files(
+    workspace: Workspace,
+    directory: str,
+    found: list[FileEntry],
+    *,
+    fail_on_error: bool = False,
+) -> None:
     try:
         entries = await workspace.list_dir(directory)
-    except (FileNotFoundError, NotADirectoryError, PermissionError):
+    except (FileNotFoundError, NotADirectoryError):
+        return
+    except (PermissionError, OSError, SandboxExecutionError) as exc:
+        if fail_on_error:
+            raise UnrecoverableWorkspaceDeliverableError(f"无法扫描工作区交付目录 {directory}: {type(exc).__name__}") from exc
         return
     for entry in entries:
         if len(found) >= MAX_AUTO_PUBLISH_DELIVERABLES:
@@ -258,7 +278,7 @@ async def _collect_output_files(workspace: Workspace, directory: str, found: lis
         if not entry.name or entry.name.startswith("."):
             continue
         if entry.is_dir:
-            await _collect_output_files(workspace, entry.path, found)
+            await _collect_output_files(workspace, entry.path, found, fail_on_error=fail_on_error)
         else:
             found.append(entry)
 
@@ -275,10 +295,12 @@ async def _publish_single_workspace_file(
     delivery_name: str,
     known_size: int | None,
     active: AppSettings,
+    publish_ready: bool = True,
+    replace_pending: bool = False,
     prior_source_paths: set[str] | None = None,
     prior_digests: set[tuple[str, str]] | None = None,
 ) -> dict[str, Any] | None:
-    """将工作区内的单个文件校验、读取并发布为 READY 交付物（返回 None 表示命中跨轮去重跳过）。"""
+    """将工作区内的单个文件校验、读取并暂存/发布为交付物（返回 None 表示命中跨轮去重跳过）。"""
     filename = PurePosixPath(workspace_path).name
     suffix = Path(filename).suffix.lower()
     if not is_generated_filename_allowed(filename):
@@ -304,7 +326,8 @@ async def _publish_single_workspace_file(
             lease_token,
             delivery_name,
             readable_path,
-            publish_ready=True,
+            publish_ready=publish_ready,
+            replace_pending=replace_pending,
             visibility=ArtifactVisibility.DELIVERABLE,
             source_path=source_path,
             precomputed_stat=precomputed_stat,
@@ -321,6 +344,18 @@ async def _publish_single_workspace_file(
     }
 
 
+def _find_unacquired_ephemeral_capability(
+    workspace_or_caps: Workspace | SandboxWorkspaceCapability | Sequence[AbstractCapability[Any]] | None,
+) -> SandboxWorkspaceCapability | None:
+    if isinstance(workspace_or_caps, SandboxWorkspaceCapability):
+        return workspace_or_caps if (workspace_or_caps.is_writable and not workspace_or_caps.was_acquired and not workspace_or_caps.is_persistent) else None
+    if isinstance(workspace_or_caps, Sequence):
+        for cap in workspace_or_caps:
+            if isinstance(cap, SandboxWorkspaceCapability) and cap.is_writable and not cap.was_acquired and not cap.is_persistent:
+                return cap
+    return None
+
+
 async def publish_workspace_output_deliverables(
     sessions: async_sessionmaker[AsyncSession],
     run: AgentRun,
@@ -329,12 +364,19 @@ async def publish_workspace_output_deliverables(
     *,
     settings: AppSettings | None = None,
     skipped_out: list[dict[str, Any]] | None = None,
+    publish_ready: bool = True,
+    replace_pending: bool = False,
+    fail_on_unrecoverable: bool = False,
+    expected_output_written: bool = False,
 ) -> list[dict[str, Any]]:
-    """扫描 /workspace/output/ 并将有效最终交付物自动发布为 READY 态 Artifact（未启沙箱或只读模式零冷启动直接返回）。"""
+    """扫描 /workspace/output/ 并将有效最终交付物暂存（PENDING）或发布（READY）；故障转移后对持久化工作区自动重挂，对已丢失临时工作区失败关闭。"""
     if is_readonly_workspace_run(run) or not lease_token:
         return []
-    workspace, capability = _resolve_publishable_workspace(workspace_or_caps)
+    allow_reattach = bool(fail_on_unrecoverable and (int(run.tool_call_count or 0) > 0 or expected_output_written))
+    workspace, capability = _resolve_publishable_workspace(workspace_or_caps, allow_persistent_reattach=allow_reattach)
     if workspace is None:
+        if fail_on_unrecoverable and expected_output_written and _find_unacquired_ephemeral_capability(workspace_or_caps) is not None:
+            raise UnrecoverableWorkspaceDeliverableError("临时工作区在故障转移中已丢失，无法恢复 /workspace/output/ 交付物")
         return []
 
     isolated_workspace = run.parent_run_id is not None and run.workspace_mode == AgentWorkspaceMode.ISOLATED.value
@@ -349,7 +391,7 @@ async def publish_workspace_output_deliverables(
             )
 
     files: list[FileEntry] = []
-    await _collect_output_files(workspace, WORKSPACE_OUTPUT_DIR, files)
+    await _collect_output_files(workspace, WORKSPACE_OUTPUT_DIR, files, fail_on_error=fail_on_unrecoverable)
     if not files:
         return []
 
@@ -403,6 +445,8 @@ async def publish_workspace_output_deliverables(
                 delivery_name=delivery_name,
                 known_size=entry.size,
                 active=active,
+                publish_ready=publish_ready,
+                replace_pending=replace_pending,
                 prior_source_paths=prior_source_paths,
                 prior_digests=prior_digests,
             )

@@ -1819,9 +1819,14 @@ async def _resolve_subagent_submission_retry(
     thread_id: str,
     idempotency_key: str,
     body: SubagentRunSubmitIn,
+    expected_thinking_mode: str | None = None,
 ) -> AgentRun | None:
     async def _is_equivalent(existing: AgentRun) -> bool:
         saved_msg, refs = await load_run_user_message_and_attachments(db, existing.id)
+        if expected_thinking_mode is not None and existing.agent_thinking_mode != expected_thinking_mode:
+            return False
+        if expected_thinking_mode is None and body.thinking_mode is not None and existing.agent_thinking_mode != body.thinking_mode.value:
+            return False
         return not (
             existing.session_id != session_id
             or existing.thread_id != thread_id
@@ -1867,28 +1872,41 @@ async def create_user_subagent_run(
     redis_enabled: bool = False,
 ) -> AgentRun:
     """用户在子代理线程内直接发起新一轮对话（复用原 thread_id 检查点、绑定与工作区）。"""
-    owner_id = actor.id
+    # 提前缓存标量属性，防止并发冲突回滚后访问 ORM 实例触发 async 延迟加载失败
+    owner_id = int(actor.id)
+    actor_username = actor.username
+    session_id = session.id
+    session_project_id = session.project_id
+    session_archived = bool(session.archived)
+    latest = await _latest_thread_subagent(db, session_id, thread_id)
+    pre_sp = (await _load_valid_specialist(db, latest.agent_id, owner_id, as_http=True))[0] if (latest is not None and latest.agent_id is not None) else None
+    pre_effective_thinking = (
+        body.thinking_mode.value
+        if body.thinking_mode is not None
+        else (pre_sp.thinking_mode if pre_sp is not None else (latest.agent_thinking_mode if latest is not None else None))
+    )
     if (
         existing := await _resolve_subagent_submission_retry(
             db,
             owner_id=owner_id,
-            session_id=session.id,
+            session_id=session_id,
             thread_id=thread_id,
             idempotency_key=idempotency_key,
             body=body,
+            expected_thinking_mode=pre_effective_thinking,
         )
     ) is not None:
         return existing
-    if session.archived:
+    if session_archived:
         raise CustomException(409, custom_code=10005, detail="会话已归档，请先取消归档", data={"reason": SessionModelReason.ARCHIVED})
-    if (latest := await _latest_thread_subagent(db, session.id, thread_id)) is None:
+    if latest is None:
         raise CustomException(404, error_code="NOT_FOUND", detail="子代理线程不存在")
     if (
         latest.workspace_mode == AgentWorkspaceMode.SHARED.value
         and await db.scalar(
             select(AgentRun.id)
             .where(
-                AgentRun.session_id == session.id,
+                AgentRun.session_id == session_id,
                 AgentRun.owner_id == owner_id,
                 AgentRun.parent_run_id.is_(None),
                 AgentRun.is_deleted == 0,
@@ -1904,7 +1922,7 @@ async def create_user_subagent_run(
     if (origin_parent := (await db.get(AgentRun, latest.parent_run_id) if latest.parent_run_id else None)) is None:
         raise CustomException(404, error_code="NOT_FOUND", detail="关联主运行不存在")
 
-    sp = (await _load_valid_specialist(db, latest.agent_id, owner_id, as_http=True))[0] if latest.agent_id is not None else None
+    sp = pre_sp
     effective_thinking = body.thinking_mode.value if body.thinking_mode is not None else (sp.thinking_mode if sp else latest.agent_thinking_mode)
     target_model = await _require_eligible_model(
         db,
@@ -1928,7 +1946,7 @@ async def create_user_subagent_run(
             db,
             parent=origin_parent,
             actor_id=owner_id,
-            actor_name=actor.username,
+            actor_name=actor_username,
             specialist=sp,
             source_run=latest,
             text_input=body.input_text,
@@ -1952,17 +1970,18 @@ async def create_user_subagent_run(
             retry := await _resolve_subagent_submission_retry(
                 db,
                 owner_id=owner_id,
-                session_id=session.id,
+                session_id=session_id,
                 thread_id=thread_id,
                 idempotency_key=idempotency_key,
                 body=body,
+                expected_thinking_mode=effective_thinking,
             )
         ) is not None:
             return retry
         raise CustomException(
             409, custom_code=10005, detail=f"向子代理提交对话失败：{exc}", data={"reason": SessionSubmissionReason.SUBMISSION_CONFLICT}
         ) from None
-    await bump_blackboard_revision(session_id=session.id, project_id=session.project_id)
+    await bump_blackboard_revision(session_id=session_id, project_id=session_project_id)
     await notify_run_event(run.id, await get_event_seq(db, run.id), redis_enabled=redis_enabled)
     await notify_worker_wakeup("subagent_user_run_created", redis_enabled=redis_enabled)
     return run
