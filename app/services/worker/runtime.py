@@ -390,6 +390,8 @@ class WorkerRuntime:
                 try:
                     await self._dispatch_runs_loop(run_channel, lease_manager)
                 finally:
+                    # 停机顺序：先停认领 -> 停运维调度 -> 限时排空并交还在跑任务 -> 停止租约监听并封闭回调
+                    self._drain_event.set()
                     if scheduler is not None:
                         await scheduler.stop()
                     await self._drain_active_workloads(job_pools)

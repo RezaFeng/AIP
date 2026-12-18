@@ -10,7 +10,14 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql import ColumnElement
 
-from app.core.concurrency import QoSLane, qos_lane_for_run
+from app.core.concurrency import (
+    SUBAGENT_SLOT_ACTIVE_STATES as SUBAGENT_SLOT_ACTIVE_STATES,
+    QoSLane,
+    qos_lane_for_run,
+    sort_capacity_lock_keys,
+    subagent_capacity_lock_key,
+    subagent_slot_scope_key,
+)
 from app.core.enums.run import InterruptState, RunExecutionMode, RunState, RunTriggerSource
 from app.core.settings import WorkerSettings
 from app.core.tenant import system_cross_tenant_scope
@@ -28,24 +35,8 @@ from app.services.runs.lifecycle import (
 )
 
 _MAX_TENANT_BACKLOG_PROBES = 4
-SUBAGENT_SLOT_ACTIVE_STATES: tuple[RunState, ...] = (
-    RunState.RUNNING,
-    RunState.CANCEL_REQUESTED,
-    RunState.INTERRUPTED,
-)
-
-
-def subagent_slot_container_key(
-    session_id: str | None,
-    space_id: str | None,
-    parent_run_id: str | None,
-) -> str:
-    """统一子代理并发槽位容器键（与 delegation.subagent_slot_key 保持 100% 同一口径）。"""
-    if session_id is not None:
-        return f"session:{session_id}"
-    if space_id is not None:
-        return f"space:{space_id}"
-    return f"parent:{parent_run_id or ''}"
+# 向后复用统一 SSOT 口径（定义收口至 app.core.concurrency.subagent_slot_scope_key）
+subagent_slot_container_key = subagent_slot_scope_key
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,14 +108,15 @@ class DatabaseRunQueue:
 
     @staticmethod
     async def _acquire_pg_subagent_locks(db: AsyncSession, container_keys: Sequence[str]) -> None:
-        """按字典序统一获取 PG 事务级咨询锁，保证多 Worker 并发批量认领子代理零 AB-BA 死锁。"""
+        """按全局自顶向下锁序（SPACE -> SESSION -> DELEGATION，同层按稳定 ID）统一获取 PG 容器锁，严禁先锁 Run 再反向锁容器。"""
         bind = db.get_bind()
         if bind is None or bind.dialect.name != "postgresql":
             return
-        for container_key in sorted(set(container_keys)):
+        ordered_keys = sort_capacity_lock_keys([subagent_capacity_lock_key(key) for key in container_keys])
+        for lock_key in ordered_keys:
             await db.execute(
                 text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
-                {"lock_key": f"subagent_slot:{container_key}"},
+                {"lock_key": lock_key.advisory_name},
             )
 
     def _build_state_query(
@@ -187,7 +179,7 @@ class DatabaseRunQueue:
                         limit=scan_limit,
                         exclude_ids=exclude_ids,
                         blocked_predicates=blocked_predicates,
-                        for_update=True,
+                        for_update=False,
                     ),
                 )
             ).all()
@@ -227,7 +219,7 @@ class DatabaseRunQueue:
                         limit=max(target_limit * 2, 16),
                         exclude_ids=combined_exclude,
                         blocked_predicates=blocked_predicates,
-                        for_update=True,
+                        for_update=False,
                         extra_predicates=(interactive_predicate,),
                     ),
                 )
@@ -250,7 +242,7 @@ class DatabaseRunQueue:
                         limit=probe_limit,
                         exclude_ids=combined_exclude,
                         blocked_predicates=blocked_predicates,
-                        for_update=True,
+                        for_update=False,
                         extra_predicates=(AgentRun.tenant_id.not_in(sorted(seen_tenants)),),
                     ),
                 )
@@ -456,9 +448,10 @@ class DatabaseRunQueue:
         claimed: list[ClaimedRun] = []
         signals = PostCommitSignals()
         with system_cross_tenant_scope("worker_claim_batch"):
-            async with self._sessions.begin() as db:
+            # Phase 1（无锁近似快照）：候选扫描与层次公平排序均不持有 yp_agent_run 行锁，避免先锁 Run 再反向锁容器
+            async with self._sessions() as ro_db:
                 queued_rows = await self._scan_state_candidates(
-                    db,
+                    ro_db,
                     queued_predicate,
                     scan_limit=scan_limit,
                     target_limit=limit,
@@ -478,7 +471,7 @@ class DatabaseRunQueue:
                     )
                     approved_predicate = and_(AgentRun.state == RunState.INTERRUPTED, approved)
                     approved_rows = await self._scan_state_candidates(
-                        db,
+                        ro_db,
                         approved_predicate,
                         scan_limit=scan_limit,
                         target_limit=limit,
@@ -488,17 +481,23 @@ class DatabaseRunQueue:
                 pool = [*queued_rows, *approved_rows]
                 if not pool:
                     return []
-                running_load = await self._load_running_load(db)
+                running_load = await self._load_running_load(ro_db)
                 candidates = self._fair_select_candidates(pool, limit, running_load=running_load)
-                container_keys = [
-                    subagent_slot_container_key(
-                        getattr(row, "session_id", None),
-                        getattr(row, "space_id", None),
-                        row.parent_run_id,
-                    )
-                    for row in candidates
-                    if row.parent_run_id is not None
-                ]
+
+            if not candidates:
+                return []
+
+            # Phase 2（1B 权威认领短事务）：严格按容器锁（大作用域 -> 小作用域 -> 稳定 ID）-> Run 行锁顺序认领并重读槽位
+            container_keys = [
+                subagent_slot_scope_key(
+                    getattr(row, "session_id", None),
+                    getattr(row, "space_id", None),
+                    row.parent_run_id,
+                )
+                for row in candidates
+                if row.parent_run_id is not None
+            ]
+            async with self._sessions.begin() as db:
                 if container_keys:
                     await self._acquire_pg_subagent_locks(db, container_keys)
                 effective_lease_seconds = (

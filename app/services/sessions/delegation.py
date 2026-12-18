@@ -12,6 +12,7 @@ from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.concurrency import SUBAGENT_SLOT_ACTIVE_STATES as SUBAGENT_SLOT_ACTIVE_STATES, subagent_slot_scope_key
 from app.core.custom_exception import CustomException
 from app.core.enums.agent import AgentDelegationMode, AgentWorkspaceMode
 from app.core.enums.artifact import ArtifactVisibility
@@ -397,11 +398,6 @@ async def transfer_pending_delivery_targets(
     return moved
 
 DELEGATION_PLUGIN_NAME = "sessions_delegation"
-SUBAGENT_SLOT_ACTIVE_STATES: tuple[RunState, ...] = (
-    RunState.RUNNING,
-    RunState.CANCEL_REQUESTED,
-    RunState.INTERRUPTED,
-)
 MAX_USER_MESSAGE_EXCERPT_CHARS = 24_000
 DELIVERY_INLINE_MAX_CHARS, _DELIVERY_EXCERPT_HEAD, _DELIVERY_EXCERPT_TAIL = 16_000, 2_400, 1_600
 _MAX_PARALLEL_SUBAGENTS: int = 4
@@ -794,12 +790,8 @@ def subagent_slot_key(
     space_id: str | None,
     parent_run_id: str | None,
 ) -> str:
-    """统一子代理并发槽位容器锁键（与 worker/queue.py 保持 100% 同一口径）。"""
-    if session_id is not None:
-        return f"subagent_slot:session:{session_id}"
-    if space_id is not None:
-        return f"subagent_slot:space:{space_id}"
-    return f"subagent_slot:parent:{parent_run_id or ''}"
+    """统一子代理并发槽位容器锁键（派生自 app.core.concurrency.subagent_slot_scope_key 唯一真相源）。"""
+    return f"subagent_slot:{subagent_slot_scope_key(session_id, space_id, parent_run_id)}"
 
 
 def _resolve_child_workspace_mode(

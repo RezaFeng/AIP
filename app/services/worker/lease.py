@@ -47,7 +47,12 @@ class BatchLeaseManager:
         self._redis_enabled = redis_enabled
         self._tracked: dict[str, TrackedRun] = {}
         self._stop_event = asyncio.Event()
+        self._closed = False
         self._loop_task: asyncio.Task[None] | None = None
+
+    @property
+    def is_closed(self) -> bool:
+        return self._closed
 
     @property
     def active_count(self) -> int:
@@ -66,6 +71,8 @@ class BatchLeaseManager:
         tenant_id: int = 1,
         lease_epoch: int = 0,
     ) -> None:
+        if self._closed:
+            return
         self._tracked[run_id] = TrackedRun(
             run_id=run_id,
             lease_token=lease_token,
@@ -84,6 +91,8 @@ class BatchLeaseManager:
 
     def cancel_run(self, run_id: str) -> bool:
         """收到控制流取消信号时单次中断本地正在飞行的 Run 任务（防二次 task.cancel 打断收尾）。"""
+        if self._closed:
+            return False
         entry = self._tracked.get(run_id)
         if entry is None or entry.task.done() or entry.cancel_signaled:
             return False
@@ -93,27 +102,32 @@ class BatchLeaseManager:
 
     def start(self) -> None:
         if self._loop_task is None or self._loop_task.done():
+            self._closed = False
             self._stop_event.clear()
             self._loop_task = asyncio.create_task(self._run_loop(), name="worker-batch-lease-manager")
 
     async def stop(self) -> None:
+        self._closed = True
         self._stop_event.set()
         if self._loop_task is not None:
             self._loop_task.cancel()
             with suppress(asyncio.CancelledError):
                 await self._loop_task
             self._loop_task = None
+        self._tracked.clear()
 
     async def _run_loop(self) -> None:
-        while not self._stop_event.is_set():
+        while not self._stop_event.is_set() and not self._closed:
             with suppress(TimeoutError):
                 await asyncio.wait_for(self._stop_event.wait(), timeout=self._cancel_poll_seconds)
-            if self._stop_event.is_set():
+            if self._stop_event.is_set() or self._closed:
                 return
             await self.tick()
 
     async def tick(self) -> tuple[set[str], set[str]]:
         """纯只读无锁批量检测本进程在跑任务的取消状态与世代归属，返回 (仍合法集合, 已触发取消集合)。"""
+        if self._closed:
+            return set(), set()
         snapshot = [entry for entry in list(self._tracked.values()) if not entry.task.done()]
         if not snapshot:
             return set(), set()

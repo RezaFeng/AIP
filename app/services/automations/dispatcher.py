@@ -13,7 +13,7 @@ from typing import Any
 from uuid import uuid4
 
 from loguru import logger
-from sqlalchemy import case, delete, func, select, update
+from sqlalchemy import case, delete, func, select, text, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -510,6 +510,103 @@ async def _record_schedule_dispatch_failure(
     )
 
 
+async def _acquire_automation_admission_lock(db: AsyncSession, automation_id: str) -> None:
+    """按自动化身份获取串行准入锁（遵循全局锁序 AUTOMATION -> SESSION -> RUN，杜绝并发计数 TOCTOU）。"""
+    bind = db.get_bind()
+    if bind is not None and bind.dialect.name == "postgresql":
+        await db.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
+            {"lock_key": f"automation:{automation_id}"},
+        )
+        await db.scalar(select(Automation.id).where(Automation.id == automation_id).with_for_update())
+
+
+async def _admit_serialized_automation_dispatch(
+    db: AsyncSession,
+    *,
+    automation: Automation,
+    owner: Admin,
+    trigger_source: AutomationDispatchSource,
+    delivery_identity: str,
+    slot_key: str,
+    request_key: str,
+    scheduled_at: datetime | None,
+    prompt_text: str,
+    settings: AppSettings,
+    has_explicit_delivery_id: bool = True,
+    webhook_payload_excerpt: str | None = None,
+    busy_detail: str = "专属会话仍有未结束的运行，请等待结束后再试跑",
+) -> tuple[AutomationDispatch, bool]:
+    """统一自动化准入短事务入口（定时、手动、空间手动、Webhook 四路共享）。
+
+    锁内固定顺序：1) 按自动化身份串行化 -> 2) 复查 1A 幂等重送 -> 3) Webhook 限额/重叠策略/在途计数检查 -> 4) 原子持久化 Dispatch 与 Run。
+    """
+    await _acquire_automation_admission_lock(db, automation.id)
+
+    # 1) 锁内复查 1A 幂等重送：重复投递键直接返回原派发，不额外计入限流或重复建 Run
+    existing = await resolve_existing_automation_dispatch(
+        db,
+        automation_id=automation.id,
+        trigger_source=trigger_source,
+        delivery_identity=delivery_identity,
+        slot_key=slot_key,
+        has_explicit_delivery_id=has_explicit_delivery_id,
+        expected_webhook_excerpt=webhook_payload_excerpt,
+    )
+    if existing is not None:
+        return existing, True
+
+    auto_cfg = settings.automation
+    # 2) Webhook 限额校验置于串行锁内，防止并发请求同时越过每分钟上限
+    if trigger_source == AutomationDispatchSource.WEBHOOK:
+        await _check_webhook_rate_limit(
+            db,
+            automation.id,
+            max_per_minute=auto_cfg.webhook_max_per_minute,
+            redis_enabled=settings.run.redis_enabled,
+        )
+
+    # 3) 权威重读当前在途运行数并执行重叠/并发准入规则
+    active_runs = await _count_active_runs_for_automation(db, automation.id)
+    if trigger_source == AutomationDispatchSource.SCHEDULE:
+        if active_runs > 0:
+            skipped = await _record_non_run_dispatch(
+                db,
+                automation,
+                trigger_source=AutomationDispatchSource.SCHEDULE,
+                slot_key=slot_key,
+                scheduled_at=scheduled_at,
+                state=AutomationDispatchState.SKIPPED,
+                reason_code="previous_run_active",
+                error_message="上一次自动化运行尚未结束，已按策略跳过本次时间槽",
+                mark_unread=False,
+            )
+            return skipped, False
+    elif trigger_source == AutomationDispatchSource.MANUAL:
+        if automation.session_mode == AutomationSessionMode.REUSE.value and active_runs > 0:
+            raise CustomException(status_code=409, error_code="AUTOMATION_BUSY", detail=busy_detail)
+    elif trigger_source == AutomationDispatchSource.WEBHOOK:
+        if automation.session_mode == AutomationSessionMode.REUSE.value and active_runs > 0:
+            raise CustomException(status_code=409, error_code="AUTOMATION_BUSY", detail="专属会话当前正在运行，请稍后重试")
+        if active_runs >= auto_cfg.max_concurrent_runs:
+            raise CustomException(status_code=429, error_code="AUTOMATION_CONCURRENCY_LIMIT", detail="该自动化当前并发运行数已达上限，请稍后重试")
+
+    # 4) 原子持久化派发记录与 AgentRun
+    dispatch = await _launch_dispatch_run(
+        db,
+        automation,
+        owner,
+        trigger_source=trigger_source,
+        slot_key=slot_key,
+        request_key=request_key,
+        scheduled_at=scheduled_at,
+        prompt_text=prompt_text,
+        webhook_payload_excerpt=webhook_payload_excerpt,
+        settings=settings,
+    )
+    return dispatch, False
+
+
 async def _dispatch_one_due_automation(
     sessions: async_sessionmaker[AsyncSession],
     automation_id: str,
@@ -657,36 +754,24 @@ async def _dispatch_one_due_automation(
                             )
                         return 0, None
 
-                    # 检查重叠运行：时间类触发默认 skip 防堆积
-                    if await _count_active_runs_for_automation(db, automation.id) > 0:
-                        await _record_non_run_dispatch(
-                            db,
-                            automation,
-                            trigger_source=AutomationDispatchSource.SCHEDULE,
-                            slot_key=slot_key,
-                            scheduled_at=scheduled_at,
-                            state=AutomationDispatchState.SKIPPED,
-                            reason_code="previous_run_active",
-                            error_message="上一次自动化运行尚未结束，已按策略跳过本次时间槽",
-                            mark_unread=False,
-                        )
-                        return 0, None
-
+                    # 通过统一串行准入入口复查 1A 重送、检查重叠跳过并原子落库 Dispatch 与 Run
                     try:
                         async with db.begin_nested():
-                            await _launch_dispatch_run(
+                            sched_dispatch, sched_dedup = await _admit_serialized_automation_dispatch(
                                 db,
-                                automation,
-                                owner,
+                                automation=automation,
+                                owner=owner,
                                 trigger_source=AutomationDispatchSource.SCHEDULE,
+                                delivery_identity=sched_identity,
                                 slot_key=slot_key,
                                 request_key=request_key,
                                 scheduled_at=scheduled_at,
                                 prompt_text=automation.prompt,
                                 settings=active_settings,
                             )
-                        wake_channel = "space_run_created" if automation.space_id is not None else "session_run_created"
-                        dispatched = 1
+                        if not sched_dedup and sched_dispatch.dispatch_state != AutomationDispatchState.SKIPPED.value:
+                            wake_channel = "space_run_created" if automation.space_id is not None else "session_run_created"
+                            dispatched = 1
                     except RunConflictError:
                         await _record_non_run_dispatch(
                             db,
@@ -798,17 +883,18 @@ async def dispatch_due_automations(
     return dispatched_runs
 
 
-async def trigger_automation_manual(
+async def _execute_manual_automation_trigger(
     db: AsyncSession,
-    automation_id: str,
-    actor: Admin,
     *,
+    automation: Automation,
+    owner: Admin,
     idempotency_key: str,
-    settings: AppSettings | None = None,
+    settings: AppSettings,
+    busy_detail: str,
+    conflict_detail: str,
+    wake_channel: str,
 ) -> AutomationDispatchOut:
-    """手动立即试跑（不影响原定 next_run_at 节奏）。"""
-    active_settings = settings or AppSettings()
-    automation = await get_owned_automation(db, automation_id, actor.id)
+    """个人与空间手动试跑的单一串行准入实现（消除重复手动入口逻辑）。"""
     auto_id = automation.id
     auto_name = automation.name
     slot_key, request_key = derive_automation_dispatch_keys(
@@ -817,35 +903,22 @@ async def trigger_automation_manual(
         trigger_source=AutomationDispatchSource.MANUAL,
         delivery_identity=idempotency_key,
     )
-
-    existing = await resolve_existing_automation_dispatch(
-        db,
-        automation_id=auto_id,
-        trigger_source=AutomationDispatchSource.MANUAL,
-        delivery_identity=idempotency_key,
-        slot_key=slot_key,
-    )
-    if existing is not None:
-        return serialize_dispatch(existing, automation_name=auto_name)
-
-    if automation.project_id is not None:
-        await get_owned_project_summary(db, automation.project_id, actor.id, require_unarchived=True)
-
-    if automation.session_mode == AutomationSessionMode.REUSE.value and await _count_active_runs_for_automation(db, auto_id) > 0:
-        raise CustomException(status_code=409, error_code="AUTOMATION_BUSY", detail="专属会话仍有未结束的运行，请等待结束后再试跑")
-
     try:
-        dispatch = await _launch_dispatch_run(
+        dispatch, deduplicated = await _admit_serialized_automation_dispatch(
             db,
-            automation,
-            actor,
+            automation=automation,
+            owner=owner,
             trigger_source=AutomationDispatchSource.MANUAL,
+            delivery_identity=idempotency_key,
             slot_key=slot_key,
             request_key=request_key,
             scheduled_at=None,
             prompt_text=automation.prompt,
-            settings=active_settings,
+            settings=settings,
+            busy_detail=busy_detail,
         )
+        if deduplicated:
+            return serialize_dispatch(dispatch, automation_name=auto_name)
         await db.commit()
     except (IntegrityError, RunConflictError) as exc:
         await db.rollback()
@@ -859,11 +932,36 @@ async def trigger_automation_manual(
         if existing is not None:
             return serialize_dispatch(existing, automation_name=auto_name)
         if isinstance(exc, RunConflictError):
-            raise CustomException(status_code=409, error_code="AUTOMATION_BUSY", detail="专属会话当前正在运行，请稍后重试") from None
+            raise CustomException(status_code=409, error_code="AUTOMATION_BUSY", detail=conflict_detail) from None
         raise
-    await _drain_post_commit(db, redis_enabled=active_settings.run.redis_enabled)
-    await notify_worker_wakeup("session_run_created", redis_enabled=active_settings.run.redis_enabled)
+    await _drain_post_commit(db, redis_enabled=settings.run.redis_enabled)
+    await notify_worker_wakeup(wake_channel, redis_enabled=settings.run.redis_enabled)
     return serialize_dispatch(dispatch, automation_name=auto_name)
+
+
+async def trigger_automation_manual(
+    db: AsyncSession,
+    automation_id: str,
+    actor: Admin,
+    *,
+    idempotency_key: str,
+    settings: AppSettings | None = None,
+) -> AutomationDispatchOut:
+    """手动立即试跑（不影响原定 next_run_at 节奏）。"""
+    active_settings = settings or AppSettings()
+    automation = await get_owned_automation(db, automation_id, actor.id)
+    if automation.project_id is not None:
+        await get_owned_project_summary(db, automation.project_id, actor.id, require_unarchived=True)
+    return await _execute_manual_automation_trigger(
+        db,
+        automation=automation,
+        owner=actor,
+        idempotency_key=idempotency_key,
+        settings=active_settings,
+        busy_detail="专属会话仍有未结束的运行，请等待结束后再试跑",
+        conflict_detail="专属会话当前正在运行，请稍后重试",
+        wake_channel="session_run_created",
+    )
 
 
 async def trigger_space_automation_manual(
@@ -889,58 +987,16 @@ async def trigger_space_automation_manual(
     owner = await db.get(Admin, automation.owner_id)
     if owner is None or owner.status != 1 or owner.is_deleted != 0:
         raise CustomException(status_code=403, error_code="OWNER_INACTIVE", detail="自动化所属用户不可用")
-    auto_id = automation.id
-    auto_name = automation.name
-    slot_key, request_key = derive_automation_dispatch_keys(
-        tenant_id=automation.tenant_id,
-        automation_id=auto_id,
-        trigger_source=AutomationDispatchSource.MANUAL,
-        delivery_identity=idempotency_key,
-    )
-
-    existing = await resolve_existing_automation_dispatch(
+    return await _execute_manual_automation_trigger(
         db,
-        automation_id=auto_id,
-        trigger_source=AutomationDispatchSource.MANUAL,
-        delivery_identity=idempotency_key,
-        slot_key=slot_key,
+        automation=automation,
+        owner=owner,
+        idempotency_key=idempotency_key,
+        settings=active_settings,
+        busy_detail="专属会话仍有未结束的运行，请等待结束后再试跑",
+        conflict_detail="专属线程当前正在运行，请稍后重试",
+        wake_channel="space_run_created",
     )
-    if existing is not None:
-        return serialize_dispatch(existing, automation_name=auto_name)
-
-    if automation.session_mode == AutomationSessionMode.REUSE.value and await _count_active_runs_for_automation(db, auto_id) > 0:
-        raise CustomException(status_code=409, error_code="AUTOMATION_BUSY", detail="专属会话仍有未结束的运行，请等待结束后再试跑")
-
-    try:
-        dispatch = await _launch_dispatch_run(
-            db,
-            automation,
-            owner,
-            trigger_source=AutomationDispatchSource.MANUAL,
-            slot_key=slot_key,
-            request_key=request_key,
-            scheduled_at=None,
-            prompt_text=automation.prompt,
-            settings=active_settings,
-        )
-        await db.commit()
-    except (IntegrityError, RunConflictError) as exc:
-        await db.rollback()
-        existing = await resolve_existing_automation_dispatch(
-            db,
-            automation_id=auto_id,
-            trigger_source=AutomationDispatchSource.MANUAL,
-            delivery_identity=idempotency_key,
-            slot_key=slot_key,
-        )
-        if existing is not None:
-            return serialize_dispatch(existing, automation_name=auto_name)
-        if isinstance(exc, RunConflictError):
-            raise CustomException(status_code=409, error_code="AUTOMATION_BUSY", detail="专属线程当前正在运行，请稍后重试") from None
-        raise
-    await _drain_post_commit(db, redis_enabled=active_settings.run.redis_enabled)
-    await notify_worker_wakeup("space_run_created", redis_enabled=active_settings.run.redis_enabled)
-    return serialize_dispatch(dispatch, automation_name=auto_name)
 
 
 async def _check_webhook_rate_limit(
@@ -1096,35 +1152,32 @@ async def trigger_automation_webhook(
                     )
                 raise
 
-        await _check_webhook_rate_limit(
-            db,
-            automation.id,
-            max_per_minute=auto_cfg.webhook_max_per_minute,
-            redis_enabled=active_settings.run.redis_enabled,
-        )
-
-        active_runs = await _count_active_runs_for_automation(db, automation.id)
-        if automation.session_mode == AutomationSessionMode.REUSE.value and active_runs > 0:
-            raise CustomException(status_code=409, error_code="AUTOMATION_BUSY", detail="专属会话当前正在运行，请稍后重试")
-        if active_runs >= auto_cfg.max_concurrent_runs:
-            raise CustomException(status_code=429, error_code="AUTOMATION_CONCURRENCY_LIMIT", detail="该自动化当前并发运行数已达上限，请稍后重试")
-
         auto_id = automation.id
         is_space = automation.space_id is not None
 
         try:
-            dispatch = await _launch_dispatch_run(
+            dispatch, deduplicated = await _admit_serialized_automation_dispatch(
                 db,
-                automation,
-                owner,
+                automation=automation,
+                owner=owner,
                 trigger_source=AutomationDispatchSource.WEBHOOK,
+                delivery_identity=delivery_identity,
                 slot_key=slot_key,
                 request_key=request_key,
                 scheduled_at=None,
                 prompt_text=automation.prompt,
-                webhook_payload_excerpt=excerpt,
                 settings=active_settings,
+                has_explicit_delivery_id=has_explicit_delivery_id,
+                webhook_payload_excerpt=excerpt,
             )
+            if deduplicated:
+                return WebhookTriggerAcceptedOut(
+                    dispatch_id=dispatch.id,
+                    automation_id=dispatch.automation_id,
+                    run_id=dispatch.run_id,
+                    dispatch_state=AutomationDispatchState(dispatch.dispatch_state),
+                    deduplicated=True,
+                )
             await db.commit()
         except (IntegrityError, RunConflictError) as exc:
             await db.rollback()

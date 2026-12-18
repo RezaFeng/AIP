@@ -4,8 +4,8 @@
 import asyncio
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass
-from enum import StrEnum
+from dataclasses import dataclass, field
+from enum import IntEnum, StrEnum
 import math
 from random import uniform
 import time
@@ -15,7 +15,7 @@ import weakref
 
 from redis.exceptions import RedisError
 
-from app.core.enums.run import RunExecutionMode, RunTriggerSource
+from app.core.enums.run import RunExecutionMode, RunState, RunTriggerSource
 from app.db.redis_client import get_redis_pool
 
 _POLL_MIN_SECONDS = 0.05
@@ -957,3 +957,140 @@ class DistributedRateGovernor:
             redis_enabled=redis_enabled,
             redis_factory=redis_factory,
         )
+
+
+# ---------------------------------------------------------------------------
+# Stage 4D: 统一容量槽位口径、严格自顶向下锁序与根任务累计配额核算（SSOT）
+# ---------------------------------------------------------------------------
+
+SUBAGENT_SLOT_ACTIVE_STATES: tuple[RunState, ...] = (
+    RunState.RUNNING,
+    RunState.CANCEL_REQUESTED,
+    RunState.INTERRUPTED,
+)
+
+
+def subagent_slot_scope_key(
+    session_id: str | None,
+    space_id: str | None,
+    parent_run_id: str | None,
+) -> str:
+    """子代理并发槽位容器作用域键唯一真相源（worker/queue 与 sessions/delegation 共同复用）。"""
+    if session_id is not None:
+        return f"session:{session_id}"
+    if space_id is not None:
+        return f"space:{space_id}"
+    return f"parent:{parent_run_id or ''}"
+
+
+class CapacityScopeLevel(IntEnum):
+    """全局锁获取顺序层级（从大作用域到小作用域，严禁先锁 Run 再反向锁容器）。"""
+
+    TENANT = 10
+    SPACE = 20
+    PROJECT = 30
+    SESSION = 40
+    AUTOMATION = 50
+    DELEGATION = 60
+    RUN = 70
+
+
+@dataclass(frozen=True, slots=True)
+class CapacityLockKey:
+    """带作用域层级与稳定 ID 的规范锁键，支持全局全序排序以彻底消除 AB-BA 死锁。"""
+
+    level: CapacityScopeLevel
+    stable_id: str
+
+    @property
+    def advisory_name(self) -> str:
+        return self.stable_id
+
+
+def subagent_capacity_lock_key(scope_key: str) -> CapacityLockKey:
+    """将 subagent_slot_scope_key 映射至统一自顶向下锁层级（space -> session -> parent）。"""
+    advisory = scope_key if scope_key.startswith("subagent_slot:") else f"subagent_slot:{scope_key}"
+    raw = scope_key.removeprefix("subagent_slot:")
+    if raw.startswith("space:"):
+        return CapacityLockKey(CapacityScopeLevel.SPACE, advisory)
+    if raw.startswith("session:"):
+        return CapacityLockKey(CapacityScopeLevel.SESSION, advisory)
+    return CapacityLockKey(CapacityScopeLevel.DELEGATION, advisory)
+
+
+def sort_capacity_lock_keys(keys: Sequence[CapacityLockKey]) -> list[CapacityLockKey]:
+    """按 (作用域层级升序, 稳定 ID 字典序) 去重并全序排列锁键。"""
+    deduped = dict.fromkeys(keys)
+    return sorted(deduped, key=lambda item: (int(item.level), item.stable_id))
+
+
+CAPACITY_LOCK_ORDER_SPEC: dict[str, dict[str, str]] = {
+    "subagent_claim_slot": {
+        "scope": "cluster_db (PG pg_advisory_xact_lock + authoritative 1B claim tx)",
+        "lock_order": "SPACE/SESSION/DELEGATION (subagent_slot:*) -> RUN (yp_agent_run)",
+        "sqlite_semantics": "single-writer serialized tx with authoritative re-read",
+    },
+    "delegation_wakeup": {
+        "scope": "cluster_db (PG pg_advisory_xact_lock)",
+        "lock_order": "DELEGATION (delegation:{parent_run_id}) -> RUN_INTERRUPT -> RUN",
+        "sqlite_semantics": "single-writer serialized tx",
+    },
+    "automation_dispatch_admission": {
+        "scope": "cluster_db (PG pg_advisory_xact_lock + SELECT FOR UPDATE yp_automation)",
+        "lock_order": "AUTOMATION (automation:{automation_id}) -> SESSION -> RUN",
+        "sqlite_semantics": "single-writer serialized tx",
+    },
+    "model_provider_concurrency": {
+        "scope": "cluster_redis_or_process_local (DistributedConcurrencyLimiter / AdaptiveRateLimiter)",
+        "lock_order": "external_call_boundary_no_db_tx",
+        "sqlite_semantics": "process-local fallback when redis_enabled=False",
+    },
+    "tool_call_concurrency": {
+        "scope": "process_local_semaphore + cluster_redis_or_process_local_tool_slot",
+        "lock_order": "external_call_boundary_no_db_tx",
+        "sqlite_semantics": "process-local semaphore per run + tool execution slot",
+    },
+}
+
+
+@dataclass(slots=True)
+class RootUsageBudgetTracker:
+    """根任务累计用量与并行子动作预留/结算核算器（与执行槽、瞬时并发完全分离）。
+
+    - 累计步数、调用数与 Token 消耗跨 Attempt 持久保留；
+    - 并行子任务/副作用动作按 action_id 先预留上限再结算；
+    - 处于 UNKNOWN 状态的动作保留待核对预留额度，直至 2D 人工核对结清。
+    """
+
+    max_total_actions: int
+    settled_actions: int = 0
+    reserved_by_action: dict[str, int] = field(default_factory=dict)
+    unknown_pending_by_action: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def committed_and_reserved(self) -> int:
+        return self.settled_actions + sum(self.reserved_by_action.values()) + sum(self.unknown_pending_by_action.values())
+
+    @property
+    def remaining(self) -> int:
+        return max(0, self.max_total_actions - self.committed_and_reserved)
+
+    def reserve(self, action_id: str, units: int = 1) -> bool:
+        """按 action_id 幂等预留配额；超限时返回 False。"""
+        if units <= 0:
+            return True
+        if action_id in self.reserved_by_action or action_id in self.unknown_pending_by_action:
+            return True
+        if self.committed_and_reserved + units > self.max_total_actions:
+            return False
+        self.reserved_by_action[action_id] = units
+        return True
+
+    def settle(self, action_id: str, *, actual_units: int, unknown: bool = False) -> None:
+        """按 action_id 结算实际消耗；若动作进入 UNKNOWN 则保留待核对额度直至核对结束。"""
+        reserved = self.reserved_by_action.pop(action_id, 0)
+        if unknown:
+            self.unknown_pending_by_action[action_id] = max(reserved, max(1, actual_units))
+            return
+        self.unknown_pending_by_action.pop(action_id, None)
+        self.settled_actions += max(0, actual_units)
