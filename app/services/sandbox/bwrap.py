@@ -114,6 +114,7 @@ class LocalBwrapInstance:
         network_deny: bool = False,
         skill_mounts: Sequence[SandboxSkillMount] = (),
         workspace_dir: Path | None = None,
+        workspace_readonly: bool = False,
     ) -> None:
         self.sandbox_id = sandbox_id
         self.root_dir = root_dir
@@ -125,8 +126,15 @@ class LocalBwrapInstance:
         self._bwrap_mode = bwrap_mode
         self._registry = registry
         self._network_deny = network_deny
+        self._workspace_readonly = workspace_readonly
         self._skill_mounts: dict[str, Path] = {mount.name: mount.host_dir.resolve() for mount in skill_mounts}
-        for d in (self.workspace_dir, self.workspace_dir / "output", self.inputs_dir, self.skills_dir, self.ctrl_dir):
+        dirs_to_create: list[Path] = [self.inputs_dir, self.skills_dir, self.ctrl_dir]
+        if workspace_readonly:
+            if workspace_dir is None:
+                dirs_to_create.append(self.workspace_dir)
+        else:
+            dirs_to_create.extend((self.workspace_dir, self.workspace_dir / "output"))
+        for d in dirs_to_create:
             d.mkdir(mode=0o755, parents=True, exist_ok=True)
 
     def _wrap_command(
@@ -154,7 +162,7 @@ class LocalBwrapInstance:
                 "/proc",
                 "--dev",
                 "/dev",
-                "--bind",
+                "--ro-bind" if self._workspace_readonly else "--bind",
                 str(self.workspace_dir),
                 "/workspace",
                 "--ro-bind",
@@ -310,6 +318,9 @@ class LocalBwrapInstance:
         return resolved
 
     async def write_file(self, rel_path: str, data: bytes, *, append: bool = False) -> int:
+        if self._workspace_readonly:
+            raise PermissionError("当前沙箱工作区为只读模式，禁止写入")
+
         def _do() -> int:
             target = self._safe_host_path(rel_path)
             if target.is_dir():
@@ -391,6 +402,9 @@ class LocalBwrapInstance:
         return await asyncio.to_thread(_do)
 
     async def delete_file(self, rel_path: str) -> None:
+        if self._workspace_readonly:
+            raise PermissionError("当前沙箱工作区为只读模式，禁止写入")
+
         def _do() -> None:
             target = self._safe_host_path(rel_path)
             if target.is_symlink():
@@ -406,6 +420,8 @@ class LocalBwrapInstance:
         await asyncio.to_thread(_do)
 
     async def move_file(self, src_rel_path: str, dst_rel_path: str, *, overwrite: bool = False) -> int:
+        if self._workspace_readonly:
+            raise PermissionError("当前沙箱工作区为只读模式，禁止写入")
         src_clean = validate_sandbox_relpath(src_rel_path)
         dst_clean = validate_sandbox_relpath(dst_rel_path)
         if src_clean == dst_clean:
@@ -785,6 +801,7 @@ class LocalBwrapInstance:
 class LocalBwrapBackend:
     backend_name = "bwrap"
     supports_native_skill_mounts = True
+    supports_background_commands = False
 
     def __init__(self, settings: CodeSandboxSettings, *, allow_unsafe_fallback: bool = False) -> None:
         self._settings = settings
@@ -827,14 +844,19 @@ class LocalBwrapBackend:
         skill_mounts: Sequence[SandboxSkillMount] = (),
         resource_spec: SandboxResourceSpec | None = None,
         lease_id: int | None = None,
+        workspace_readonly: bool = False,
+        workspace_source_scope_key: str | None = None,
     ) -> LocalBwrapInstance:
         del ttl_seconds, resource_spec, lease_id
         mode = await self._ensure_isolation_available()
         sid = f"bwrap-{uuid4().hex}"
-        persistent_ws_dir = self.resolve_workspace_host_dir(scope_key)
+        persistent_ws_dir = self.resolve_workspace_host_dir(workspace_source_scope_key or scope_key)
 
         def _create_sync() -> LocalBwrapInstance:
             root_dir = self._base_root() / sid
+            effective_ws_dir = persistent_ws_dir
+            if workspace_readonly and effective_ws_dir is not None and not effective_ws_dir.exists():
+                effective_ws_dir = None
             return LocalBwrapInstance(
                 sid,
                 root_dir,
@@ -843,7 +865,8 @@ class LocalBwrapBackend:
                 registry=self._instances,
                 network_deny=self._settings.enable_network_deny_policy,
                 skill_mounts=skill_mounts,
-                workspace_dir=persistent_ws_dir,
+                workspace_dir=effective_ws_dir,
+                workspace_readonly=workspace_readonly,
             )
 
         inst = await asyncio.to_thread(_create_sync)

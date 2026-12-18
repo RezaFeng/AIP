@@ -185,10 +185,13 @@ PROMPT_GROUP_POLICIES: dict[str, str] = {
         "避免使用 run_command 执行脆弱的 find/grep/cat/sed 拼接或覆盖改写。"
         "沙箱内 /input 为外部上传与挂载资料的独立只读目录，/skills/<slug>/ 为已挂载 Skill 包静态资产与脚本的独立只读目录"
         "（拒绝写入或修改，可直接用 run_command 执行包内脚本），/workspace 为同会话持久化读写工作目录；"
-        "遇到预计耗时较长的脚本或批处理任务（如大表导出、构建、编译），请优先使用 start_command 后台启动"
-        "并通过 check_command 查询进度、完成后用 stop_command 清理，避免在 run_command 中手工拼接 nohup/sleep 或触发同步超时。"
         "需要用户下载的最终交付物文件（报告、图表、数据表、源码等）可直接写入 /workspace/output/（本轮结束后自动发布），"
         "也可调用 present_files 立即发布 /workspace 中的指定文件供用户下载。"
+    ),
+    "sandbox_background": (
+        "- 长耗时沙箱命令后台执行：遇到预计耗时较长的脚本或批处理任务（如大表导出、构建、编译），"
+        "请优先使用 start_command 后台启动并通过 check_command 查询进度、完成后用 stop_command 清理，"
+        "避免在 run_command 中手工拼接 nohup/sleep 或触发同步超时。"
     ),
     "progressive_loading": (
         "- 渐进式能力加载：已挂载的 Skill 目录可通过 load_capability / read_skill_file 按需读取完整 SKILL.md 指令与参考文件。"

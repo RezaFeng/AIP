@@ -216,12 +216,27 @@ class OpenSandboxInstance:
         workspace_dir: Path | None = None,
         max_workspace_bytes: int = MAX_WORKSPACE_BYTES,
         max_workspace_files: int = MAX_WORKSPACE_FILES,
+        workspace_readonly: bool = False,
     ) -> None:
         self._sandbox = sandbox
         self.sandbox_id = sandbox.id
         self.workspace_dir: Path | None = workspace_dir
         self._max_workspace_bytes = max(1, int(max_workspace_bytes))
         self._max_workspace_files = max(1, int(max_workspace_files))
+        self._workspace_readonly = workspace_readonly
+
+    async def seal_workspace_readonly(self) -> None:
+        """在无共享卷的临时只读容器内将 /workspace 置为只读权限，防止脚本误写。"""
+        with suppress(Exception):
+            await _run_command_with_interrupt(
+                self._sandbox,
+                "chmod -R a-w /workspace",
+                opts=RunCommandOpts(
+                    working_directory="/workspace",
+                    timeout=timedelta(seconds=10),
+                ),
+                wait_timeout=12,
+            )
 
     async def _run_fs_helper(
         self,
@@ -366,6 +381,8 @@ class OpenSandboxInstance:
         )
 
     async def write_file(self, rel_path: str, data: bytes, *, append: bool = False) -> int:
+        if self._workspace_readonly:
+            raise PermissionError("当前沙箱工作区为只读模式，禁止写入")
         clean = validate_sandbox_relpath(rel_path)
         if len(data) > self._max_workspace_bytes:
             raise ValueError(f"工作区文件超过 {self._max_workspace_bytes} 字节限制")
@@ -474,10 +491,14 @@ class OpenSandboxInstance:
         return (False, int(size) if size is not None else None)
 
     async def delete_file(self, rel_path: str) -> None:
+        if self._workspace_readonly:
+            raise PermissionError("当前沙箱工作区为只读模式，禁止写入")
         clean = validate_sandbox_relpath(rel_path)
         await self._run_fs_helper("delete", clean, action_label="沙箱删除文件")
 
     async def move_file(self, src_rel_path: str, dst_rel_path: str, *, overwrite: bool = False) -> int:
+        if self._workspace_readonly:
+            raise PermissionError("当前沙箱工作区为只读模式，禁止写入")
         src_clean = validate_sandbox_relpath(src_rel_path)
         dst_clean = validate_sandbox_relpath(dst_rel_path)
         if src_clean == dst_clean:
@@ -684,6 +705,7 @@ class OpenSandboxInstance:
 
 class OpenSandboxBackend:
     backend_name = "opensandbox"
+    supports_background_commands = True
 
     def __init__(
         self,
@@ -797,28 +819,29 @@ class OpenSandboxBackend:
             return None
         return Path(self._settings.workspace_dir.strip()).expanduser() / scope_workspace_subpath(scope_key)
 
-    def _prepare_workspace_host_dir(self, scope_key: str) -> tuple[Path, str]:
+    def _prepare_workspace_host_dir(self, scope_key: str, *, read_only: bool = False) -> tuple[Path, str]:
         sub_path = scope_workspace_subpath(scope_key)
         root = Path(self._settings.workspace_dir.strip()).expanduser()
         root.mkdir(parents=True, exist_ok=True)
         ws_dir = root / sub_path
         ws_dir.mkdir(parents=True, exist_ok=True)
-        with suppress(PermissionError):
-            os.chmod(ws_dir, 0o777)
-        output_dir = ws_dir / "output"
-        output_dir.mkdir(parents=True, exist_ok=True)
-        with suppress(PermissionError):
-            os.chmod(output_dir, 0o777)
+        if not read_only:
+            with suppress(PermissionError):
+                os.chmod(ws_dir, 0o777)
+            output_dir = ws_dir / "output"
+            output_dir.mkdir(parents=True, exist_ok=True)
+            with suppress(PermissionError):
+                os.chmod(output_dir, 0o777)
         return ws_dir, sub_path
 
-    def _build_workspace_volume(self, sub_path: str) -> Volume:
+    def _build_workspace_volume(self, sub_path: str, *, read_only: bool = False) -> Volume:
         claim_name = self._settings.workspace_volume.strip()
         return Volume(
             name="workspace",
             pvc=PVC(claim_name=claim_name, create_if_not_exists=False),
             sub_path=sub_path,
             mount_path="/workspace",
-            read_only=False,
+            read_only=read_only,
         )
 
     def _build_skill_volumes(self, skill_mounts: Sequence[SandboxSkillMount]) -> list[Volume]:
@@ -849,6 +872,8 @@ class OpenSandboxBackend:
         skill_mounts: Sequence[SandboxSkillMount] = (),
         resource_spec: SandboxResourceSpec | None = None,
         lease_id: int | None = None,
+        workspace_readonly: bool = False,
+        workspace_source_scope_key: str | None = None,
     ) -> OpenSandboxInstance:
         timeout = timedelta(seconds=max(120, ttl_seconds))
         eff_cpus = resource_spec.cpus if resource_spec is not None else self._settings.cpus
@@ -857,8 +882,13 @@ class OpenSandboxBackend:
         volumes: list[Volume] = []
         ws_dir: Path | None = None
         if self.supports_persistent_workspace_volumes:
-            ws_dir, ws_sub_path = await asyncio.to_thread(self._prepare_workspace_host_dir, scope_key)
-            volumes.append(self._build_workspace_volume(ws_sub_path))
+            ws_scope_key = workspace_source_scope_key or scope_key
+            ws_dir, ws_sub_path = await asyncio.to_thread(
+                self._prepare_workspace_host_dir,
+                ws_scope_key,
+                read_only=workspace_readonly,
+            )
+            volumes.append(self._build_workspace_volume(ws_sub_path, read_only=workspace_readonly))
         volumes.extend(self._build_skill_volumes(skill_mounts))
         pool = (
             await self._ensure_pool(
@@ -929,6 +959,7 @@ class OpenSandboxBackend:
                 workspace_dir=ws_dir,
                 max_workspace_bytes=self._settings.workspace_max_bytes,
                 max_workspace_files=self._settings.workspace_max_files,
+                workspace_readonly=workspace_readonly,
             )
         except BaseException as exc:
             if sandbox is not None:

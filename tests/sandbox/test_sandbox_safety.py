@@ -2,29 +2,45 @@
 """验证原生 WorkspaceBackend / AuthorityWorkspace / ReadOnlyWorkspace 安全边界与只读模式能力裁剪。"""
 
 from pathlib import Path
+import json
+import shutil
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
-from pydantic_ai.workspaces import AuthorityWorkspace, ReadOnlyWorkspace, WorkspaceReadOnlyError
+from pydantic_ai.workspaces import AuthorityWorkspace, ReadOnlyWorkspace, WorkspaceReadOnlyError, WorkspaceTimeoutError
 from pydantic_ai_harness import FileSystem, Shell
 import pytest
 
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.common import UserRole
-from app.core.enums.run import RunState
-from app.core.enums.tool import BuiltinCapability
+from app.core.enums.run import RunCallFailure, RunState
+from app.core.enums.tool import BuiltinCapability, ToolEffect
 from app.core.settings import AppSettings, CodeSandboxSettings, RunRuntimeSettings
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun
+from app.models.sandbox import SandboxLease
+from app.services.harness.prompts import build_system_prompt
 from app.services.runs.lifecycle import create_run
+from app.services.sandbox.bwrap import LocalBwrapBackend, _probe_bwrap_mode
 from app.services.sandbox.contract import (
     MAX_STDERR_BYTES,
     MAX_STDOUT_BYTES,
+    SandboxCommandTimeoutError,
     SandboxExecResult,
     SandboxFileEntry,
     normalize_input_relpath,
     normalize_skill_relpath,
     normalize_workspace_relpath,
+    scope_workspace_subpath,
 )
-from app.services.sandbox.sessions import ManagedSandboxHandle, SandboxSessionManager, resolve_sandbox_scope
+from app.services.sandbox.opensandbox import OpenSandboxBackend
+from app.services.sandbox.sessions import (
+    ManagedSandboxHandle,
+    SandboxSessionManager,
+    _is_lease_busy,
+    _is_persistent_scope_key,
+    resolve_sandbox_scope,
+)
 from app.services.sandbox.workspace import (
     SandboxWorkspaceBackend,
     SandboxWorkspaceCapability,
@@ -32,9 +48,10 @@ from app.services.sandbox.workspace import (
     wrap_run_workspace,
 )
 from app.services.tools.assembly import TOOL_OUTPUT_SPILL_OVER_TOKENS, _build_tool_output_limits
-from app.services.tools.builtin.code_execution import CodeExecutionToolSource
+from app.services.tools.builtin.code_execution import CodeExecutionToolSource, code_execution_tool
 from app.services.tools.builtin.workspace import WorkspaceToolSource
-from app.services.tools.registry import ToolSourceContext
+from app.services.tools.call_runner import tool_error_content
+from app.services.tools.registry import ToolContext, ToolSourceContext, prompt_groups_for_tool_names
 from tests.support.artifacts import StaticCodeSandbox
 from tests.support.v2 import TestUserSpec, seed_model, v2_test_env
 
@@ -372,3 +389,391 @@ async def test_workspace_backend_caches_handle_and_uses_o1_stat(tmp_path: Path) 
         mgr._skill_rev += 1
         assert await backend.exists("/workspace/plan.json") is True
         assert mgr.acquire_calls == 2
+
+
+@pytest.mark.anyio
+async def test_readonly_scope_resolution_persistence_and_lease_busy(tmp_path: Path) -> None:
+    """readonly 运行解析为独立临时 :ro: 作用域，不持久化，且不被父运行活跃状态阻塞清理。"""
+    async with v2_test_env(
+        tmp_path,
+        db_name="ro-scope-lease.db",
+        users=(TestUserSpec(id=1, username="u", role=UserRole.USER),),
+        login_users=False,
+    ) as env:
+        async with env.sessions.begin() as db:
+            parent_run = AgentRun(
+                id="run-parent-1",
+                owner_id=1,
+                thread_id="t-parent",
+                session_id="sess-1",
+                state=RunState.RUNNING,
+                workspace_mode=AgentWorkspaceMode.SHARED.value,
+            )
+            ro_child = AgentRun(
+                id="run-ro-child-1",
+                owner_id=1,
+                parent_run_id="run-parent-1",
+                thread_id="t-ro-child",
+                session_id="sess-1",
+                state=RunState.COMPLETED,
+                workspace_mode=AgentWorkspaceMode.READONLY.value,
+            )
+            db.add_all([parent_run, ro_child])
+
+        parent_scope = resolve_sandbox_scope(parent_run)
+        ro_scope = resolve_sandbox_scope(ro_child)
+        assert ro_scope.workspace_readonly is True
+        assert ro_scope.persistent is False
+        assert ro_scope.ephemeral_compute is True
+        assert ro_scope.parent_scope_key is None
+        assert ro_scope.readonly_source_scope_key == parent_scope.scope_key
+        assert ro_scope.scope_key == "t1:ro:run-ro-child-1"
+        assert _is_persistent_scope_key(ro_scope.scope_key, ro_scope.session_id) is False
+        assert _is_persistent_scope_key(parent_scope.scope_key, parent_scope.session_id) is True
+
+        async with env.sessions() as db:
+            ro_lease = SandboxLease(
+                scope_key=ro_scope.scope_key,
+                owner_id=1,
+                session_id="sess-1",
+                provider="bwrap",
+            )
+            assert await _is_lease_busy(db, ro_lease) is False
+
+
+@pytest.mark.anyio
+async def test_bwrap_readonly_execute_python_enforces_physical_ro_workspace_and_cleans_up(tmp_path: Path) -> None:
+    """真实 bwrap 下 readonly 模式的 execute_python 可读父 /workspace、可写 /tmp，但物理写 /workspace 被内核拒绝且父目录完好。"""
+    if _probe_bwrap_mode(shutil.which("bwrap")) != "full":
+        pytest.skip("bwrap full namespace isolation unavailable in current environment")
+
+    ws_root = tmp_path / "ws-root"
+    settings = AppSettings(
+        code_sandbox=CodeSandboxSettings(
+            enabled=True,
+            backend="bwrap",
+            storage_dir=str(tmp_path / "sbx"),
+            workspace_dir=str(ws_root),
+        ),
+        run=RunRuntimeSettings(redis_enabled=False),
+    )
+    async with v2_test_env(
+        tmp_path,
+        db_name="bwrap-ro-exec.db",
+        users=(TestUserSpec(id=1, username="u", role=UserRole.USER),),
+        login_users=False,
+    ) as env:
+        async with env.sessions.begin() as db:
+            seed_model(db, model_id=1, provider_id=1, verified_capabilities=("text", "tools"))
+            parent_run = AgentRun(
+                id="run-parent-bwrap",
+                owner_id=1,
+                thread_id="t-p-bwrap",
+                session_id="s-bwrap",
+                model_id=1,
+                state=RunState.RUNNING,
+                lease_token="lease-p",
+                workspace_mode=AgentWorkspaceMode.SHARED.value,
+                agent_builtin_capabilities=[BuiltinCapability.CODE_EXECUTION.value],
+            )
+            ro_run = AgentRun(
+                id="run-ro-bwrap",
+                owner_id=1,
+                parent_run_id="run-parent-bwrap",
+                thread_id="t-ro-bwrap",
+                session_id="s-bwrap",
+                model_id=1,
+                state=RunState.RUNNING,
+                lease_token="lease-ro",
+                workspace_mode=AgentWorkspaceMode.READONLY.value,
+                agent_builtin_capabilities=[BuiltinCapability.CODE_EXECUTION.value],
+            )
+            db.add_all([parent_run, ro_run])
+
+        parent_scope = resolve_sandbox_scope(parent_run)
+        parent_ws_dir = ws_root / scope_workspace_subpath(parent_scope.scope_key)
+        parent_ws_dir.mkdir(parents=True, exist_ok=True)
+        (parent_ws_dir / "data.txt").write_text("hello-readonly", encoding="utf-8")
+
+        backend = LocalBwrapBackend(settings.code_sandbox)
+        manager = SandboxSessionManager(backend=backend, settings=settings)
+        try:
+            ctx = ToolContext(
+                env.sessions,
+                ro_run.id,
+                1,
+                "lease-ro",
+                settings=settings,
+                sandbox_manager=manager,
+            )
+            py_tool = code_execution_tool(ctx, readonly=True)
+            assert "只读" in (py_tool.description or "")
+
+            # 1) 可读取父 /workspace 文件，且可写 /tmp 临时文件
+            res_read = json.loads(
+                await py_tool.function(
+                    SimpleNamespace(deps=ctx, tool_call_id="c1"),
+                    code=(
+                        "from pathlib import Path\n"
+                        "Path('/tmp/scratch.txt').write_text('ok')\n"
+                        "print(Path('/workspace/data.txt').read_text(), Path('/tmp/scratch.txt').read_text())\n"
+                    ),
+                    input_artifact_ids=None,
+                )
+            )
+            assert res_read["exit_code"] == 0
+            assert "hello-readonly ok" in res_read["stdout"]
+            assert res_read["workspace_changed_files"] == []
+
+            # 2) Python open 写 /workspace 被内核 --ro-bind 物理拦截
+            res_write = json.loads(
+                await py_tool.function(
+                    SimpleNamespace(deps=ctx, tool_call_id="c2"),
+                    code="open('/workspace/hack.txt', 'w').write('bad')",
+                    input_artifact_ids=None,
+                )
+            )
+            assert res_write["exit_code"] != 0
+            assert "Read-only file system" in res_write["stderr"] or "PermissionError" in res_write["stderr"]
+
+            # 3) 通过 subprocess 绕过 Shell 剥离也无法修改 /workspace
+            res_subproc = json.loads(
+                await py_tool.function(
+                    SimpleNamespace(deps=ctx, tool_call_id="c3"),
+                    code=(
+                        "import subprocess, sys\n"
+                        "r = subprocess.run(['touch', '/workspace/hack2.txt'], capture_output=True, text=True)\n"
+                        "sys.stderr.write(r.stderr)\n"
+                        "sys.exit(r.returncode)\n"
+                    ),
+                    input_artifact_ids=None,
+                )
+            )
+            assert res_subproc["exit_code"] != 0
+            assert not (parent_ws_dir / "hack.txt").exists()
+            assert not (parent_ws_dir / "hack2.txt").exists()
+            assert (parent_ws_dir / "data.txt").read_text(encoding="utf-8") == "hello-readonly"
+
+            # 4) 零容器 FileSystem 存储读仍指向父工作区
+            ws_backend = SandboxWorkspaceBackend(manager=manager, sessions=env.sessions, run=ro_run, settings=settings)
+            assert ws_backend.local_workspace_dir == parent_ws_dir
+            assert await ws_backend.read_bytes("/workspace/data.txt") == b"hello-readonly"
+        finally:
+            await manager.close_run(ro_run.id)
+            await manager.aclose()
+
+
+@pytest.mark.anyio
+async def test_opensandbox_readonly_workspace_mounts_ro_volume_and_blocks_writes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OpenSandbox 卷模式下 workspace_readonly=True 必须以 read_only=True 挂载源作用域卷、不创建 output 子目录且拒绝写操作。"""
+    ws_root = tmp_path / "os-ws-root"
+    settings = CodeSandboxSettings(
+        enabled=True,
+        backend="opensandbox",
+        service_url="http://127.0.0.1:8080",
+        workspace_volume="ypoint-ws-pvc",
+        workspace_dir=str(ws_root),
+        warm_pool_max_idle=0,
+    )
+    backend = OpenSandboxBackend(settings)
+    captured: dict[str, object] = {}
+
+    class _FakeSandbox:
+        id = "os-ro-1"
+        files = SimpleNamespace(create_directories=AsyncMock())
+
+        async def kill(self) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    async def _fake_create(*args, **kwargs):
+        captured["volumes"] = kwargs.get("volumes")
+        return _FakeSandbox()
+
+    monkeypatch.setattr("app.services.sandbox.opensandbox.Sandbox.create", _fake_create)
+
+    source_scope = "t1:u1:session:s-parent"
+    inst = await backend.create_session_sandbox(
+        scope_key="t1:ro:run-ro-1",
+        ttl_seconds=300,
+        workspace_readonly=True,
+        workspace_source_scope_key=source_scope,
+    )
+    vols = captured["volumes"]
+    assert isinstance(vols, list) and len(vols) == 1
+    assert vols[0].mount_path == "/workspace"
+    assert vols[0].read_only is True
+    assert vols[0].sub_path == scope_workspace_subpath(source_scope)
+    assert inst.workspace_dir == ws_root / scope_workspace_subpath(source_scope)
+    assert not (inst.workspace_dir / "output").exists()
+
+    with pytest.raises(PermissionError):
+        await inst.write_file("a.txt", b"x")
+    with pytest.raises(PermissionError):
+        await inst.delete_file("a.txt")
+    with pytest.raises(PermissionError):
+        await inst.move_file("a.txt", "b.txt")
+
+
+@pytest.mark.anyio
+async def test_bwrap_vs_opensandbox_shell_background_gating_and_tool_effects(tmp_path: Path) -> None:
+    """bwrap 后端自动裁剪后台命令三件套与对应提示词；OpenSandbox 保留全部四件套；执行类工具声明准确 ToolEffect。"""
+    async with v2_test_env(
+        tmp_path,
+        db_name="shell-gating-effects.db",
+        users=(TestUserSpec(id=1, username="u", role=UserRole.USER),),
+        login_users=False,
+    ) as env:
+        async with env.sessions.begin() as db:
+            seed_model(db, model_id=1, provider_id=1, verified_capabilities=("text", "tools"))
+            rw_run = AgentRun(
+                id="run-rw-gate",
+                owner_id=1,
+                thread_id="t-rw-g",
+                session_id="s-rw-g",
+                model_id=1,
+                state=RunState.RUNNING,
+                workspace_mode=AgentWorkspaceMode.SHARED.value,
+                agent_builtin_capabilities=[BuiltinCapability.CODE_EXECUTION.value],
+            )
+            ro_run = AgentRun(
+                id="run-ro-gate",
+                owner_id=1,
+                thread_id="t-ro-g",
+                session_id="s-ro-g",
+                model_id=1,
+                state=RunState.RUNNING,
+                workspace_mode=AgentWorkspaceMode.READONLY.value,
+                agent_builtin_capabilities=[BuiltinCapability.CODE_EXECUTION.value],
+            )
+            db.add_all([rw_run, ro_run])
+
+        code_source = CodeExecutionToolSource()
+        bwrap_settings = AppSettings(code_sandbox=CodeSandboxSettings(enabled=True, backend="bwrap", storage_dir=str(tmp_path / "sbx")))
+        bwrap_mgr = SandboxSessionManager(backend=LocalBwrapBackend(bwrap_settings.code_sandbox, allow_unsafe_fallback=True), settings=bwrap_settings)
+
+        os_settings = AppSettings(
+            code_sandbox=CodeSandboxSettings(
+                enabled=True,
+                backend="opensandbox",
+                service_url="http://127.0.0.1:8080",
+                enable_network_deny_policy=False,
+            )
+        )
+        os_mgr = SandboxSessionManager(backend=OpenSandboxBackend(os_settings.code_sandbox), settings=os_settings)
+
+        ro_net_deny_settings = AppSettings(
+            code_sandbox=CodeSandboxSettings(
+                enabled=True,
+                backend="bwrap",
+                enable_network_deny_policy=True,
+                storage_dir=str(tmp_path / "sbx"),
+            )
+        )
+
+        try:
+            async with env.sessions() as db:
+                model = await db.get(ModelCatalog, 1)
+                loaded_rw = await db.get(AgentRun, "run-rw-gate")
+                loaded_ro = await db.get(AgentRun, "run-ro-gate")
+                assert model is not None and loaded_rw is not None and loaded_ro is not None
+
+                # 1) bwrap: 仅保留 run_command，裁剪 start/check/stop
+                bwrap_ctx = ToolSourceContext(sessions=env.sessions, model=model, sandbox_manager=bwrap_mgr, settings=bwrap_settings)
+                bwrap_caps = await code_source.capabilities(db, loaded_rw, context=bwrap_ctx)
+                assert len(bwrap_caps) == 1 and isinstance(bwrap_caps[0], Shell)
+                assert tuple(bwrap_caps[0].tools) == ("run_command",)
+                bwrap_specs = {s.name: s for s in await code_source.specs(db, loaded_rw, context=bwrap_ctx)}
+                assert set(bwrap_specs) == {"execute_python", "run_command"}
+                assert bwrap_specs["execute_python"].effect == ToolEffect.WRITE
+                assert bwrap_specs["run_command"].effect == ToolEffect.WRITE
+
+                # bwrap 提示词不包含 start_command 引导
+                bwrap_groups = prompt_groups_for_tool_names(list(bwrap_specs))
+                assert "sandbox" in bwrap_groups and "sandbox_background" not in bwrap_groups
+                bwrap_prompt = build_system_prompt(tool_names=list(bwrap_specs))
+                assert "start_command" not in bwrap_prompt
+
+                # 2) OpenSandbox: 暴露全部 4 个 Shell 工具，且 ToolEffect 准确分级
+                os_ctx = ToolSourceContext(sessions=env.sessions, model=model, sandbox_manager=os_mgr, settings=os_settings)
+                os_caps = await code_source.capabilities(db, loaded_rw, context=os_ctx)
+                assert len(os_caps) == 1 and isinstance(os_caps[0], Shell)
+                assert tuple(os_caps[0].tools) == ("run_command", "start_command", "check_command", "stop_command")
+                os_specs = {s.name: s for s in await code_source.specs(db, loaded_rw, context=os_ctx)}
+                assert os_specs["execute_python"].effect == ToolEffect.WRITE
+                assert os_specs["run_command"].effect == ToolEffect.WRITE
+                assert os_specs["start_command"].effect == ToolEffect.WRITE
+                assert os_specs["stop_command"].effect == ToolEffect.WRITE
+                assert os_specs["check_command"].effect == ToolEffect.READ
+
+                os_groups = prompt_groups_for_tool_names(list(os_specs))
+                assert "sandbox" in os_groups and "sandbox_background" in os_groups
+                os_prompt = build_system_prompt(tool_names=list(os_specs))
+                assert "start_command" in os_prompt
+
+                # 3) readonly + 允许出网 -> execute_python 仍为 WRITE；readonly + 无外网 -> READ
+                ro_net_ctx = ToolSourceContext(sessions=env.sessions, model=model, sandbox_manager=os_mgr, settings=os_settings)
+                ro_net_specs = {s.name: s for s in await code_source.specs(db, loaded_ro, context=ro_net_ctx)}
+                assert set(ro_net_specs) == {"execute_python"}
+                assert ro_net_specs["execute_python"].effect == ToolEffect.WRITE
+
+                ro_deny_ctx = ToolSourceContext(sessions=env.sessions, model=model, sandbox_manager=bwrap_mgr, settings=ro_net_deny_settings)
+                ro_deny_specs = {s.name: s for s in await code_source.specs(db, loaded_ro, context=ro_deny_ctx)}
+                assert ro_deny_specs["execute_python"].effect == ToolEffect.READ
+        finally:
+            await bwrap_mgr.aclose()
+            await os_mgr.aclose()
+
+
+@pytest.mark.anyio
+async def test_bwrap_timeout_error_omits_start_command_hint() -> None:
+    """bwrap 后端超时报错与 tool_error_content(has_background_commands=False) 不得误导模型调用 start_command。"""
+
+    class _BwrapTimeoutInst:
+        sandbox_id = "bwrap-to"
+
+        async def exec_bash(self, *_args, **_kwargs) -> SandboxExecResult:
+            raise SandboxCommandTimeoutError("timeout", stdout="part", stderr="")
+
+    class _BwrapFakeMgr:
+        backend = SimpleNamespace(backend_name="bwrap", supports_background_commands=False)
+
+        def has_active_run(self, _run_id: str) -> bool:
+            return True
+
+        def run_skill_revision(self, _run_id: str) -> int:
+            return 0
+
+        async def acquire_for_run(self, *_args, **_kwargs):
+            return SimpleNamespace(instance=_BwrapTimeoutInst())
+
+    run = SimpleNamespace(
+        id="r-bwrap-to",
+        owner_id=1,
+        session_id="s-1",
+        space_id=None,
+        parent_run_id=None,
+        tenant_id=1,
+        workspace_mode=AgentWorkspaceMode.SHARED.value,
+        tool_timeout_seconds=30,
+    )
+    ws_backend = SandboxWorkspaceBackend(
+        manager=_BwrapFakeMgr(),  # type: ignore[arg-type]
+        sessions=None,  # type: ignore[arg-type]
+        run=run,  # type: ignore[arg-type]
+        settings=AppSettings(code_sandbox=CodeSandboxSettings(timeout_seconds=120)),
+    )
+    with pytest.raises(WorkspaceTimeoutError) as exc_info:
+        await ws_backend.run("sleep 99", shell=True, timeout=30)
+    assert "start_command" not in str(exc_info.value)
+    assert "不支持后台命令" in str(exc_info.value)
+
+    no_bg_err = json.loads(
+        tool_error_content(TimeoutError("boom"), RunCallFailure.TIMEOUT, timeout_seconds=30, has_background_commands=False)
+    )
+    assert "start_command" not in no_bg_err["message"]

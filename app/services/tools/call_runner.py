@@ -61,7 +61,13 @@ class ToolExecutionTimeoutError(Exception):
     failure_code = RunCallFailure.TIMEOUT
 
 
-def tool_error_content(exc: Exception, failure_code: RunCallFailure, *, timeout_seconds: int | None = None) -> str:
+def tool_error_content(
+    exc: Exception,
+    failure_code: RunCallFailure,
+    *,
+    timeout_seconds: int | None = None,
+    has_background_commands: bool = True,
+) -> str:
     if isinstance(exc, (ToolArgumentsError, ScriptInputToolError, RemoteToolError, RemoteCallTimeoutError)):
         return exc.message or str(exc)
     raw_detail = (exc.message if isinstance(exc, ModelRetry) else str(exc)).strip()
@@ -95,13 +101,15 @@ def tool_error_content(exc: Exception, failure_code: RunCallFailure, *, timeout_
             ensure_ascii=False,
         )
     if failure_code == RunCallFailure.TIMEOUT and timeout_seconds is not None and timeout_seconds > 0:
+        timeout_tip = (
+            "如为长耗时沙箱命令，请改用 start_command 后台启动并用 check_command 查询进度。"
+            if has_background_commands
+            else "请拆分任务、缩小处理规模或优化耗时后重试。"
+        )
         return json.dumps(
             {
                 "error": failure_code.value,
-                "message": (
-                    f"调用超过单次执行时限（当前上限 {timeout_seconds} 秒）。"
-                    "如为长耗时沙箱命令，请改用 start_command 后台启动并用 check_command 查询进度。"
-                ),
+                "message": f"调用超过单次执行时限（当前上限 {timeout_seconds} 秒）。{timeout_tip}",
                 "retryable": failure_code in _RETRYABLE_TOOL_FAILURES,
             },
             ensure_ascii=False,
@@ -401,22 +409,32 @@ async def _execute_governed_call(
         if isinstance(unwrapped.__cause__, RunConflictError):
             raise unwrapped.__cause__
         if uncertain_write:
+            needs_reapproval = approval_revoked or (spec is not None and spec.requires_approval)
+            uncertain_tail = (
+                "后续如重试须经人工重新审批；请先核实业务状态，切勿盲目重复写入。"
+                if needs_reapproval
+                else "请先核查工作区或外部状态，确认是否已产生部分副作用后再决定是否重试。"
+            )
             raise ToolFailed(
                 json.dumps(
                     {
                         "error": failure_code.value,
                         "delivery_uncertain": True,
                         "approval_revoked": approval_revoked,
-                        "message": (
-                            f"写操作 {display_name} 在远端执行期间发生超时或连接异常，结果不确定。"
-                            "后续如重试须经人工重新审批；请先核实业务状态，切勿盲目重复写入。"
-                        ),
+                        "message": f"写操作 {display_name} 在执行期间发生超时或连接异常，结果不确定。{uncertain_tail}",
                         "retryable": False,
                     },
                     ensure_ascii=False,
                 )
             ) from None
-        raise ToolFailed(tool_error_content(unwrapped, failure_code, timeout_seconds=call_timeout)) from None
+        raise ToolFailed(
+            tool_error_content(
+                unwrapped,
+                failure_code,
+                timeout_seconds=call_timeout,
+                has_background_commands="start_command" in managed_tool_names,
+            )
+        ) from None
 
     if isinstance(raw_output, ToolDenied):
         result_content: Any = raw_output.message

@@ -289,6 +289,7 @@ def resolve_sandbox_resource_spec(
 @runtime_checkable
 class SandboxBackend(Protocol):
     backend_name: str
+    supports_background_commands: bool
 
     async def create_session_sandbox(
         self,
@@ -298,6 +299,8 @@ class SandboxBackend(Protocol):
         skill_mounts: Sequence[SandboxSkillMount] = (),
         resource_spec: SandboxResourceSpec | None = None,
         lease_id: int | None = None,
+        workspace_readonly: bool = False,
+        workspace_source_scope_key: str | None = None,
     ) -> SandboxInstance: ...
 
     async def connect_session_sandbox(self, sandbox_id: str) -> SandboxInstance | None: ...

@@ -65,9 +65,9 @@ def is_readonly_workspace_run(run: AgentRun) -> bool:
 
 
 def has_ephemeral_workspace_acquired(capabilities: Sequence[AbstractCapability[Any]]) -> bool:
-    """检查当前运行是否已实际获取了非持久化临时沙箱（临时沙箱会在 close_run 时销毁，不宜排空重排）。"""
+    """检查当前运行是否已实际获取了非持久化可写临时沙箱（临时沙箱会在 close_run 时销毁，不宜排空重排）。"""
     for cap in capabilities:
-        if isinstance(cap, SandboxWorkspaceCapability) and cap.was_acquired and not cap.is_persistent:
+        if isinstance(cap, SandboxWorkspaceCapability) and cap.is_writable and cap.was_acquired and not cap.is_persistent:
             return True
     return False
 

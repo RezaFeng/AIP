@@ -387,6 +387,8 @@ class SandboxScope:
     tenant_id: int = 1
     parent_scope_key: str | None = None
     ephemeral_compute: bool = False
+    workspace_readonly: bool = False
+    readonly_source_scope_key: str | None = None
 
 
 @dataclass(slots=True)
@@ -400,7 +402,7 @@ class ManagedSandboxHandle:
     hydrated_skill_revision: int | None = None
 
 
-def resolve_sandbox_scope(run: AgentRun) -> SandboxScope:
+def _base_sandbox_scope(run: AgentRun) -> SandboxScope:
     tenant_id = int(run.tenant_id)
     tid_prefix = f"t{tenant_id}"
     if run.space_id:
@@ -463,10 +465,30 @@ def resolve_sandbox_scope(run: AgentRun) -> SandboxScope:
     )
 
 
+def resolve_sandbox_scope(run: AgentRun) -> SandboxScope:
+    base = _base_sandbox_scope(run)
+    if getattr(run, "workspace_mode", None) != AgentWorkspaceMode.READONLY.value:
+        return base
+    tid_prefix = f"t{int(run.tenant_id)}"
+    return SandboxScope(
+        scope_key=_safe_scope_token(f"{tid_prefix}:ro:{run.id}"),
+        owner_id=base.owner_id,
+        session_id=base.session_id,
+        persistent=False,
+        tenant_id=base.tenant_id,
+        parent_scope_key=None,
+        ephemeral_compute=True,
+        workspace_readonly=True,
+        readonly_source_scope_key=base.scope_key if base.persistent else None,
+    )
+
+
 def _is_persistent_scope_key(scope_key: str, session_id: str | None) -> bool:
+    if ":ro:" in scope_key or ":run:" in scope_key:
+        return False
     if session_id:
         return True
-    return ":run:" not in scope_key and (":thread:" in scope_key or ":sub:" in scope_key)
+    return ":thread:" in scope_key or ":sub:" in scope_key
 
 
 async def _create_backend_sandbox(
@@ -477,6 +499,8 @@ async def _create_backend_sandbox(
     skill_mounts: Sequence[SandboxSkillMount],
     resource_spec: SandboxResourceSpec | None,
     lease_id: int | None,
+    workspace_readonly: bool = False,
+    workspace_source_scope_key: str | None = None,
 ) -> SandboxInstance:
     create_fn = backend.create_session_sandbox
     kwargs: dict[str, Any] = {
@@ -487,8 +511,13 @@ async def _create_backend_sandbox(
     }
     try:
         params = inspect.signature(create_fn).parameters
-        if "lease_id" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if "lease_id" in params or has_var_kw:
             kwargs["lease_id"] = lease_id
+        if "workspace_readonly" in params or has_var_kw:
+            kwargs["workspace_readonly"] = workspace_readonly
+        if "workspace_source_scope_key" in params or has_var_kw:
+            kwargs["workspace_source_scope_key"] = workspace_source_scope_key
     except (TypeError, ValueError):
         pass
     return await create_fn(**kwargs)
@@ -889,7 +918,11 @@ class SandboxSessionManager:
                             instance = None
                         else:
                             if persistent_ws_volumes:
-                                _attach_workspace_dir(self._backend, instance, scope.scope_key)
+                                _attach_workspace_dir(
+                                    self._backend,
+                                    instance,
+                                    scope.readonly_source_scope_key or scope.scope_key,
+                                )
                             with suppress(Exception):
                                 await instance.renew(ttl_seconds)
 
@@ -907,17 +940,19 @@ class SandboxSessionManager:
                     if scope.parent_scope_key and persistent_ws_volumes:
                         await self.ensure_isolated_workspace_forked(scope, active_settings)
                     elif (
-                        scope.parent_scope_key
+                        (scope.parent_scope_key or (scope.workspace_readonly and scope.readonly_source_scope_key))
                         and not persistent_ws_volumes
                         and not snapshot_key
                         and rebuilt_workspace_file is None
                         and not rebuilt_workspace_archive
                     ):
-                        rebuilt_workspace_file, rebuilt_workspace_archive = await self._export_parent_workspace_for_fork(
-                            sessions,
-                            parent_scope_key=scope.parent_scope_key,
-                            settings=active_settings,
-                        )
+                        source_key = scope.parent_scope_key or scope.readonly_source_scope_key
+                        if source_key:
+                            rebuilt_workspace_file, rebuilt_workspace_archive = await self._export_parent_workspace_for_fork(
+                                sessions,
+                                parent_scope_key=source_key,
+                                settings=active_settings,
+                            )
 
                     # 阶段 1：Write-Ahead 硬准入与预写账本（先落盘 PROVISIONING，再创建容器）
                     reserved_lease_id, prov_token = await self._reserve_provisioning_lease(
@@ -945,6 +980,8 @@ class SandboxSessionManager:
                             skill_mounts=desired_skill_mounts,
                             resource_spec=resource_spec,
                             lease_id=reserved_lease_id,
+                            workspace_readonly=scope.workspace_readonly,
+                            workspace_source_scope_key=scope.readonly_source_scope_key,
                         )
                         if rebuilt_workspace_file is not None:
                             try:
@@ -982,6 +1019,11 @@ class SandboxSessionManager:
                                     migrated_legacy_snapshot = persistent_ws_volumes
                                 except Exception as exc:
                                     logger.warning("恢复工作区快照失败 scope={} err={}", scope.scope_key, type(exc).__name__)
+
+                        if scope.workspace_readonly and not persistent_ws_volumes:
+                            seal_fn = getattr(created_instance, "seal_workspace_readonly", None)
+                            if callable(seal_fn):
+                                await seal_fn()
 
                         # 阶段 3：CAS 激活 PROVISIONING -> ACTIVE
                         now = shanghai_now(naive=True)
@@ -1618,6 +1660,20 @@ async def _is_lease_busy(
 ) -> bool:
     active_states = (RunState.RUNNING, RunState.CANCEL_REQUESTED)
     extra_conds = (AgentRun.id != exclude_run_id,) if exclude_run_id else ()
+    if ":ro:" in lease.scope_key:
+        run_id = lease.scope_key.rsplit(":ro:", 1)[1]
+        if run_id:
+            busy = await db.scalar(
+                select(AgentRun.id)
+                .where(
+                    AgentRun.id == run_id,
+                    AgentRun.state.in_(active_states),
+                    *extra_conds,
+                )
+                .limit(1)
+            )
+            return busy is not None
+        return False
     if ":sub:" in lease.scope_key:
         thread_id = lease.scope_key.rsplit(":sub:", 1)[1]
         if thread_id:

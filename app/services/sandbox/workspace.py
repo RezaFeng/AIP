@@ -180,7 +180,7 @@ class SandboxWorkspaceBackend(
                 return ws_dir
         resolver = getattr(self._manager.backend, "resolve_workspace_host_dir", None)
         if callable(resolver):
-            ws_dir = resolver(self._scope.scope_key)
+            ws_dir = resolver(self._scope.readonly_source_scope_key or self._scope.scope_key)
             if isinstance(ws_dir, Path):
                 return ws_dir
         return None
@@ -195,7 +195,11 @@ class SandboxWorkspaceBackend(
     def _has_active_compute_sandbox(self) -> bool:
         checker = getattr(self._manager, "has_active_compute_sandbox", None)
         if callable(checker):
-            return bool(checker(self._scope.scope_key))
+            if checker(self._scope.scope_key):
+                return True
+            if self._scope.readonly_source_scope_key and checker(self._scope.readonly_source_scope_key):
+                return True
+            return False
         return self._manager.has_active_run(self._run.id)
 
     def _get_local_storage(self) -> LocalPosixWorkspaceStorage | None:
@@ -879,9 +883,20 @@ class SandboxWorkspaceBackend(
         except TimeoutError as exc:
             partial_stdout = str(getattr(exc, "stdout", "") or "")
             partial_stderr = str(getattr(exc, "stderr", "") or "")
+            supports_bg = bool(
+                getattr(
+                    self._manager.backend,
+                    "supports_background_commands",
+                    self._manager.backend.backend_name != "bwrap",
+                )
+            )
+            timeout_hint = (
+                "如需运行更长任务，请改用 start_command 后台启动并用 check_command 查询进度。"
+                if supports_bg
+                else "当前沙箱后端不支持后台命令，请拆分任务、缩小处理规模或优化命令耗时后重试。"
+            )
             raise WorkspaceTimeoutError(
-                f"沙箱命令执行超时（{eff_timeout}s；当前单次上限 {max_timeout}s）。"
-                "如需运行更长任务，请改用 start_command 后台启动并用 check_command 查询进度。",
+                f"沙箱命令执行超时（{eff_timeout}s；当前单次上限 {max_timeout}s）。{timeout_hint}",
                 stdout=partial_stdout,
                 stderr=partial_stderr,
             ) from exc

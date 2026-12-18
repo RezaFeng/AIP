@@ -10,7 +10,7 @@ from pydantic_ai.tools import Tool
 from pydantic_ai_harness import Shell
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums.tool import BuiltinCapability, RecoveryPolicy, ToolEffect
+from app.core.enums.tool import BuiltinCapability, RecoveryPolicy, SandboxBackendMode, ToolEffect
 from app.core.settings import AppSettings
 from app.models.run import AgentRun
 from app.services.artifacts.access import normalize_extra_input_ids
@@ -48,7 +48,7 @@ _START_COMMAND_ENTRY = ToolCatalogEntry(
     description="在独立会话沙箱 /workspace 中后台启动长耗时命令并返回 command_id，避免同步阻塞超时",
     tier="capability",
     capability_key="code_execution",
-    prompt_group="sandbox",
+    prompt_group="sandbox_background",
 )
 _CHECK_COMMAND_ENTRY = ToolCatalogEntry(
     model_name="check_command",
@@ -56,7 +56,7 @@ _CHECK_COMMAND_ENTRY = ToolCatalogEntry(
     description="按 command_id 查询后台沙箱命令运行状态、退出码与最新输出",
     tier="capability",
     capability_key="code_execution",
-    prompt_group="sandbox",
+    prompt_group="sandbox_background",
 )
 _STOP_COMMAND_ENTRY = ToolCatalogEntry(
     model_name="stop_command",
@@ -64,7 +64,7 @@ _STOP_COMMAND_ENTRY = ToolCatalogEntry(
     description="按 command_id 终止后台沙箱命令并回收其临时日志",
     tier="capability",
     capability_key="code_execution",
-    prompt_group="sandbox",
+    prompt_group="sandbox_background",
 )
 _SHELL_TOOL_ENTRIES = (
     _RUN_COMMAND_ENTRY,
@@ -72,6 +72,7 @@ _SHELL_TOOL_ENTRIES = (
     _CHECK_COMMAND_ENTRY,
     _STOP_COMMAND_ENTRY,
 )
+# 仅作首词误操作护栏（非安全边界）；真实隔离由容器/bwrap 命名空间、非特权用户与只读挂载保障。
 _SHELL_DENIED_COMMANDS = ("mkfs", "dd", "format", "shutdown", "reboot", "halt", "poweroff", "init")
 
 
@@ -83,6 +84,22 @@ def _code_execution_enabled(run: AgentRun, settings: AppSettings) -> bool:
     return settings.code_sandbox.enabled and BuiltinCapability.CODE_EXECUTION.value in (run.agent_builtin_capabilities or ())
 
 
+def _supports_background_commands(context: ToolSourceContext) -> bool:
+    if context.sandbox_manager is not None:
+        backend = getattr(context.sandbox_manager, "backend", None)
+        if backend is not None:
+            explicit = getattr(backend, "supports_background_commands", None)
+            if explicit is not None:
+                return bool(explicit)
+            return getattr(backend, "backend_name", "") != SandboxBackendMode.BWRAP.value
+    mode = (context.settings.code_sandbox.backend or SandboxBackendMode.AUTO).strip().lower()
+    if mode == SandboxBackendMode.BWRAP.value:
+        return False
+    if mode == SandboxBackendMode.AUTO.value and not context.settings.code_sandbox.service_url.strip():
+        return False
+    return True
+
+
 class _ExecutePythonArgs(BaseModel):
     code: str = Field(description="待在会话沙箱中执行的完整 Python 代码（如需跨调用保留中间结果，请写入 /workspace 文件）")
     input_artifact_ids: list[str] | None = Field(
@@ -92,7 +109,7 @@ class _ExecutePythonArgs(BaseModel):
     )
 
 
-def code_execution_tool(context: ToolContext) -> Tool[Any]:
+def code_execution_tool(context: ToolContext, *, readonly: bool = False) -> Tool[Any]:
     manager = context.require_sandbox_manager()
 
     async def execute_python(ctx: ToolContext, args: dict[str, Any]) -> str:
@@ -132,7 +149,12 @@ def code_execution_tool(context: ToolContext) -> Tool[Any]:
         except ValueError as exc:
             raise ModelRetry(str(exc)) from None
 
-        before_files = {item.path: (item.byte_size, item.mtime_ns) for item in await handle.instance.list_files()}
+        is_readonly = is_readonly_workspace_run(run)
+        before_files = (
+            {}
+            if is_readonly
+            else {item.path: (item.byte_size, item.mtime_ns) for item in await handle.instance.list_files()}
+        )
         try:
             async with asyncio.timeout(timeout_seconds + 5):
                 execution = await handle.instance.exec_python(code, timeout_seconds=timeout_seconds)
@@ -140,8 +162,11 @@ def code_execution_tool(context: ToolContext) -> Tool[Any]:
             raise
         except ValueError as exc:
             raise ModelRetry(str(exc)) from None
-        after_files = {item.path: (item.byte_size, item.mtime_ns) for item in await handle.instance.list_files()}
-        workspace_changed_files = sorted(rel_path for rel_path, sig in after_files.items() if before_files.get(rel_path) != sig)
+        if is_readonly:
+            workspace_changed_files: list[str] = []
+        else:
+            after_files = {item.path: (item.byte_size, item.mtime_ns) for item in await handle.instance.list_files()}
+            workspace_changed_files = sorted(rel_path for rel_path, sig in after_files.items() if before_files.get(rel_path) != sig)
 
         payload: dict[str, object] = {
             "exit_code": execution.exit_code,
@@ -162,6 +187,11 @@ def code_execution_tool(context: ToolContext) -> Tool[Any]:
         if context.settings.code_sandbox.enable_network_deny_policy
         else "沙箱（遵循部署宿主机网络与 DNS 策略）"
     )
+    workspace_tail = (
+        "当前运行处于工作区只读模式：/workspace 为只读挂载（禁止写入、修改或删除），临时计算中间文件可写入 /tmp。"
+        if readonly
+        else "最终需要交付给用户下载的文件请写入 /workspace/output/（本轮结束后自动发布为用户可下载交付物）。"
+    )
     return make_native_tool(
         name=_EXECUTE_PYTHON_ENTRY.model_name,
         description=(
@@ -169,7 +199,7 @@ def code_execution_tool(context: ToolContext) -> Tool[Any]:
             "预装 pandas、numpy、matplotlib、openpyxl、python-docx、python-pptx、reportlab、pymupdf、pdfplumber、Pillow、httpx、requests、pyyaml 及中文字体，"
             "并内置 curl、jq、7z、pandoc、libreoffice、ffmpeg 等常用命令行与文档转换工具，适合数据分析、图表绘制、复杂 PDF 解析与二进制文档生成；"
             "外部附件位于只读 /input/<文件名>，已挂载技能位于只读 /skills/<技能名>/，"
-            "最终需要交付给用户下载的文件请写入 /workspace/output/（本轮结束后自动发布为用户可下载交付物）。"
+            f"{workspace_tail}"
         ),
         handler=execute_python,
         args_model=_ExecutePythonArgs,
@@ -178,7 +208,7 @@ def code_execution_tool(context: ToolContext) -> Tool[Any]:
 
 
 class CodeExecutionToolSource:
-    """会话沙箱代码执行工具源：原生 pydantic_ai_harness.Shell（前台+后台命令原语）+ Y-Point 专用 execute_python。"""
+    """会话沙箱代码执行工具源：原生 pydantic_ai_harness.Shell（按后端能力裁剪后台命令）+ Y-Point 专用 execute_python。"""
 
     catalog_entries: tuple[ToolCatalogEntry, ...] = (
         _EXECUTE_PYTHON_ENTRY,
@@ -195,9 +225,10 @@ class CodeExecutionToolSource:
                 settings=context.settings,
             )
         )
+        shell_entries = _SHELL_TOOL_ENTRIES if _supports_background_commands(context) else (_RUN_COMMAND_ENTRY,)
         return (
             Shell(
-                tools=("run_command", "start_command", "check_command", "stop_command"),
+                tools=tuple(entry.model_name for entry in shell_entries),
                 default_timeout=timeout,
                 max_output_chars=256_000,
                 denied_commands=_SHELL_DENIED_COMMANDS,
@@ -207,13 +238,19 @@ class CodeExecutionToolSource:
     async def specs(self, _db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
         if not supports_tools(context.model) or not _code_execution_enabled(run, context.settings):
             return ()
+        readonly = is_readonly_workspace_run(run)
+        py_effect = (
+            ToolEffect.READ
+            if (readonly and context.settings.code_sandbox.enable_network_deny_policy)
+            else ToolEffect.WRITE
+        )
         specs: list[ToolSpec] = [
             ToolSpec(
                 name=_EXECUTE_PYTHON_ENTRY.model_name,
-                factory=code_execution_tool,
+                factory=(lambda ctx: code_execution_tool(ctx, readonly=True)) if readonly else code_execution_tool,
                 enabled=lambda current: current.model_id is not None and BuiltinCapability.CODE_EXECUTION.value in (current.agent_builtin_capabilities or ()),
                 requires_approval=False,
-                effect=ToolEffect.READ,
+                effect=py_effect,
                 recovery=RecoveryPolicy.IDEMPOTENT,
                 staged=True,
                 display_name=_EXECUTE_PYTHON_ENTRY.display_name,
@@ -222,8 +259,10 @@ class CodeExecutionToolSource:
                 uses_execution_slot=True,
             ),
         ]
-        if not is_readonly_workspace_run(run):
-            for entry in _SHELL_TOOL_ENTRIES:
+        if not readonly:
+            shell_entries = _SHELL_TOOL_ENTRIES if _supports_background_commands(context) else (_RUN_COMMAND_ENTRY,)
+            for entry in shell_entries:
+                is_check = entry.model_name == "check_command"
                 specs.append(
                     ToolSpec(
                         name=entry.model_name,
@@ -232,8 +271,8 @@ class CodeExecutionToolSource:
                             current.model_id is not None and BuiltinCapability.CODE_EXECUTION.value in (current.agent_builtin_capabilities or ())
                         ),
                         requires_approval=False,
-                        effect=ToolEffect.READ,
-                        recovery=RecoveryPolicy.SAFE if entry.model_name == "check_command" else RecoveryPolicy.IDEMPOTENT,
+                        effect=ToolEffect.READ if is_check else ToolEffect.WRITE,
+                        recovery=RecoveryPolicy.SAFE if is_check else RecoveryPolicy.IDEMPOTENT,
                         staged=True,
                         display_name=entry.display_name,
                         prompt_group=entry.prompt_group,
