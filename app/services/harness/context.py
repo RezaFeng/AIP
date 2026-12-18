@@ -2,6 +2,7 @@ import asyncio
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from enum import StrEnum
 import hashlib
 from typing import Any
 from uuid import uuid4
@@ -43,6 +44,104 @@ _DETACHED_TOOL_NOTE = "[本轮委派的子代理已转为后台异步继续执�
 _INTERRUPTED_TOOL_NOTE = "[该工具调用因上一轮运行中止未完成执行；请先核实沙箱或外部状态后再决定后续操作。]"
 _STATE_KEYS = ("active_skill_state", "completion_guard_retries", "liveness_state")
 _CHUNK_QUERY_BATCH_SIZE = 400
+STEP_CURSOR_VERSION = 1
+
+
+class CursorPhase(StrEnum):
+    """步骤恢复游标阶段，持久化在 RunStepSnapshot.state_json["cursor"] 中。"""
+
+    BEFORE_MODEL = "before_model"
+    TOOL_PLANNED = "tool_planned"
+    WAITING = "waiting"
+    CANDIDATE_OUTPUT = "candidate_output"
+    COMPLETED = "completed"
+    TERMINAL = "terminal"
+
+
+class UnsupportedCursorVersionError(RuntimeError):
+    """步骤快照中的游标版本不受当前运行时支持，必须停止推进并给出可诊断原因。"""
+
+    def __init__(self, version: Any) -> None:
+        self.version = version
+        super().__init__(f"不支持的步骤游标版本: {version!r}")
+
+
+@dataclass(slots=True)
+class StepCursor:
+    """带版本的轻量恢复游标：仅记录下一动作、待处理动作身份、等待引用、已确认输入水位与预算，不重复序列化消息历史。"""
+
+    version: int = STEP_CURSOR_VERSION
+    phase: CursorPhase = CursorPhase.BEFORE_MODEL
+    pending_tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    wait_interrupt_kind: str | None = None
+    acked_steer_count: int = 0
+    acked_inbox_seq: int = 0
+    model_steps_used: int = 0
+    completion_guard_retries: int = 0
+    guard_checked: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "version": int(self.version),
+            "phase": self.phase.value,
+            "pending_tool_calls": [dict(item) for item in self.pending_tool_calls],
+            "wait_interrupt_kind": self.wait_interrupt_kind,
+            "acked_steer_count": int(self.acked_steer_count),
+            "acked_inbox_seq": int(self.acked_inbox_seq),
+            "model_steps_used": int(self.model_steps_used),
+            "completion_guard_retries": int(self.completion_guard_retries),
+            "guard_checked": bool(self.guard_checked),
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> "StepCursor":
+        ver = raw.get("version")
+        if type(ver) is not int or ver != STEP_CURSOR_VERSION:
+            raise UnsupportedCursorVersionError(ver)
+        raw_phase = raw.get("phase")
+        try:
+            phase = CursorPhase(str(raw_phase))
+        except ValueError as exc:
+            raise UnsupportedCursorVersionError(f"phase={raw_phase!r}") from exc
+        raw_calls = raw.get("pending_tool_calls")
+        pending_calls = [dict(item) for item in raw_calls if isinstance(item, Mapping)] if isinstance(raw_calls, list) else []
+        wait_kind = raw.get("wait_interrupt_kind")
+        return cls(
+            version=ver,
+            phase=phase,
+            pending_tool_calls=pending_calls,
+            wait_interrupt_kind=str(wait_kind) if isinstance(wait_kind, str) and wait_kind else None,
+            acked_steer_count=max(0, int(raw.get("acked_steer_count") or 0)),
+            acked_inbox_seq=max(0, int(raw.get("acked_inbox_seq") or 0)),
+            model_steps_used=max(0, int(raw.get("model_steps_used") or 0)),
+            completion_guard_retries=max(0, int(raw.get("completion_guard_retries") or 0)),
+            guard_checked=bool(raw.get("guard_checked", False)),
+        )
+
+
+def decode_step_cursor(snapshot: RunStepSnapshot) -> StepCursor:
+    """单一游标解码器：存在 cursor 时严格校验版本（未知版本失败关闭）；缺失时单一路口兼容旧快照。"""
+    raw_state = snapshot.state_json if isinstance(snapshot.state_json, Mapping) else {}
+    if "cursor" in raw_state and raw_state["cursor"] is not None:
+        raw_cursor = raw_state["cursor"]
+        if not isinstance(raw_cursor, Mapping):
+            raise UnsupportedCursorVersionError(type(raw_cursor).__name__)
+        return StepCursor.from_dict(raw_cursor)
+    guard_retries = max(0, int(raw_state.get("completion_guard_retries") or 0))
+    if snapshot.pending_interrupt_json is not None:
+        raw_kind = snapshot.pending_interrupt_json.get("kind") if isinstance(snapshot.pending_interrupt_json, Mapping) else None
+        return StepCursor(
+            phase=CursorPhase.WAITING,
+            wait_interrupt_kind=str(raw_kind) if isinstance(raw_kind, str) and raw_kind else None,
+            completion_guard_retries=guard_retries,
+        )
+    if snapshot.node_name == "completed":
+        return StepCursor(phase=CursorPhase.COMPLETED, completion_guard_retries=guard_retries, guard_checked=True)
+    if snapshot.node_name == "interrupted":
+        return StepCursor(phase=CursorPhase.TERMINAL, completion_guard_retries=guard_retries)
+    if snapshot.node_name == "model":
+        return StepCursor(phase=CursorPhase.CANDIDATE_OUTPUT, completion_guard_retries=guard_retries, guard_checked=False)
+    return StepCursor(phase=CursorPhase.BEFORE_MODEL, completion_guard_retries=guard_retries)
 
 
 class ModelExecutionTimeout(TimeoutError):
@@ -123,12 +222,14 @@ class HarnessState:
     active_skill_state: dict[str, Any] = field(default_factory=dict)
     completion_guard_retries: int = 0
     liveness_state: dict[str, Any] = field(default_factory=dict)
-    _serialization_cache: dict[int, tuple[ModelMessage, str, str]] = field(
-        default_factory=dict, repr=False, compare=False
-    )
+    cursor: dict[str, Any] | None = None
+    _serialization_cache: dict[int, tuple[ModelMessage, str, str]] = field(default_factory=dict, repr=False, compare=False)
 
     def to_state_json(self) -> dict[str, Any]:
-        return {k: (dict(v) if isinstance(v, dict) else v) for k in _STATE_KEYS for v in (getattr(self, k),)}
+        payload = {k: (dict(v) if isinstance(v, dict) else v) for k in _STATE_KEYS for v in (getattr(self, k),)}
+        if self.cursor is not None:
+            payload["cursor"] = dict(self.cursor)
+        return payload
 
     def as_mapping(self) -> dict[str, Any]:
         return {"messages": self.messages, **self.to_state_json()}
@@ -146,16 +247,14 @@ class HarnessState:
         chunks_by_seq: Mapping[int, str] | None = None,
     ) -> "HarnessState":
         raw = snapshot.state_json if isinstance(snapshot.state_json, dict) else {}
-        resolved_messages = (
-            list(messages)
-            if messages is not None
-            else resolve_snapshot_messages(snapshot, chunks_by_seq)
-        )
+        resolved_messages = list(messages) if messages is not None else resolve_snapshot_messages(snapshot, chunks_by_seq)
+        raw_cursor = raw.get("cursor")
         return cls(
             messages=resolved_messages,
             active_skill_state=dict(raw.get("active_skill_state") or {}),
             completion_guard_retries=int(raw.get("completion_guard_retries") or 0),
             liveness_state=dict(raw.get("liveness_state") or {}),
+            cursor=dict(raw_cursor) if isinstance(raw_cursor, dict) else None,
         )
 
 
@@ -329,11 +428,7 @@ def _serialize_uncached_batch_sync(
     """纯 CPU 同步消息归一化、Pydantic JSON 序列化与 SHA-256 计算（供 asyncio.to_thread 卸载出主事件循环）。"""
     results: list[tuple[int, str, str]] = []
     for idx, msg in uncached:
-        normalized_msg = (
-            replace(msg, instructions=None)
-            if isinstance(msg, ModelRequest) and msg.instructions is not None
-            else msg
-        )
+        normalized_msg = replace(msg, instructions=None) if isinstance(msg, ModelRequest) and msg.instructions is not None else msg
         raw_msg = serialize_single_message(normalized_msg)
         sha = _chunk_sha256(raw_msg)
         results.append((idx, raw_msg, sha))
@@ -387,11 +482,7 @@ async def save_step_snapshot(
     tenant_id: int | None = None,
 ) -> RunStepSnapshot:
     resolved_tenant_id = await _resolve_snapshot_tenant_id(db, run_id=run_id, tenant_id=tenant_id)
-    serialized_items = (
-        list(pre_serialized_items)
-        if pre_serialized_items is not None
-        else await prepare_serialized_messages(state)
-    )
+    serialized_items = list(pre_serialized_items) if pre_serialized_items is not None else await prepare_serialized_messages(state)
 
     message_refs: list[int] = []
     if serialized_items:
@@ -453,13 +544,7 @@ async def save_step_snapshot(
                     text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
                     {"lock_key": f"thread_chunk:{resolved_tenant_id}:{thread_id}"},
                 )
-                recheck_shas = list(
-                    dict.fromkeys(
-                        serialized_items[idx][1]
-                        for idx in to_insert_indices
-                        if serialized_items[idx][1] not in sha_to_seq
-                    )
-                )
+                recheck_shas = list(dict.fromkeys(serialized_items[idx][1] for idx in to_insert_indices if serialized_items[idx][1] not in sha_to_seq))
                 for offset in range(0, len(recheck_shas), _CHUNK_QUERY_BATCH_SIZE):
                     batch_shas = recheck_shas[offset : offset + _CHUNK_QUERY_BATCH_SIZE]
                     locked_rows = (
@@ -686,6 +771,11 @@ async def persist_closed_interrupted_snapshot(
         partial_text=partial_text,
         detached_text=detached_text,
     )
+    base_state.cursor = StepCursor(
+        phase=CursorPhase.COMPLETED if detached_text is not None else CursorPhase.TERMINAL,
+        completion_guard_retries=base_state.completion_guard_retries,
+        guard_checked=detached_text is not None,
+    ).to_dict()
     snap = await save_step_snapshot(
         db,
         thread_id=run.thread_id,
@@ -727,10 +817,7 @@ async def fork_checkpoint_state(
     if allow_intermediate:
         messages = _strip_unclosed_trailing_tool_calls(messages)
     # 剥离源会话的 WorkspaceRef，避免分支新会话首次运行时被 pydantic_ai 误判为跨工作区不匹配。
-    messages = [
-        replace(msg, workspace_ref=None) if isinstance(msg, ModelResponse) and msg.workspace_ref is not None else msg
-        for msg in messages
-    ]
+    messages = [replace(msg, workspace_ref=None) if isinstance(msg, ModelResponse) and msg.workspace_ref is not None else msg for msg in messages]
     raw = snap.state_json if isinstance(snap.state_json, dict) else {}
     cloned = HarnessState(messages=messages, active_skill_state=dict(raw.get("active_skill_state") or {}))
     seeded = await save_step_snapshot(

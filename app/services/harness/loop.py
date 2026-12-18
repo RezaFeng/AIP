@@ -68,16 +68,18 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.enums.automation import AutomationApprovalPolicy
 from app.core.enums.model import ModelOutputLimitReason
 from app.core.enums.run import InterruptKind, RunExecutionPhase
-from app.core.enums.tool import ToolApprovalMode, ToolKind
+from app.core.enums.tool import RecoveryPolicy, ToolApprovalMode, ToolEffect, ToolKind
 from app.core.settings import AppSettings
 from app.core.telemetry import run_trace_context
 from app.models.base import shanghai_now
 from app.models.run import AgentRun, RunInterrupt
 from app.services.harness.context import (
+    CursorPhase,
     HarnessState as HarnessState,
     ModelExecutionTimeout,
     ModelProviderTimeout,
     RuntimeRunConfig as RuntimeRunConfig,
+    StepCursor,
     fork_checkpoint_state as fork_checkpoint_state,
     load_latest_thread_snapshot as load_latest_thread_snapshot,
     load_snapshot_messages as load_snapshot_messages,
@@ -1233,6 +1235,25 @@ async def run_harness_loop(
     last_cp_id, step_index, snapshot_meta = parent_checkpoint_id, initial_step_index, cfg.snapshot_metadata()
     run_checkpoint_id: str | None = initial_run_checkpoint_id
     recorded_usage = [0, 0, 0, 0, 0, 0, 0]  # [requests, tool_calls, total, input, cached_input, output, reasoning]
+    prior_cursor = state.cursor if isinstance(state.cursor, dict) else {}
+    acked_steer_total = max(0, int(prior_cursor.get("acked_steer_count") or 0))
+    acked_inbox_seq = max(0, int(prior_cursor.get("acked_inbox_seq") or 0))
+
+    def _build_cursor(
+        phase: CursorPhase,
+        *,
+        pending_tool_calls: list[dict[str, Any]] | None = None,
+        guard_checked: bool = False,
+    ) -> dict[str, Any]:
+        return StepCursor(
+            phase=phase,
+            pending_tool_calls=pending_tool_calls or [],
+            acked_steer_count=acked_steer_total,
+            acked_inbox_seq=acked_inbox_seq,
+            model_steps_used=deps.current_model_step,
+            completion_guard_retries=state.completion_guard_retries,
+            guard_checked=guard_checked,
+        ).to_dict()
 
     def _usage_detail_count(usage: Any, attr_name: str, detail_keys: tuple[str, ...]) -> int:
         primary = int(getattr(usage, attr_name, 0) or 0)
@@ -1492,6 +1513,29 @@ async def run_harness_loop(
                         state.messages = list(history)
                         seen_steer_ids, deps.pending_steer_ids = list(deps.pending_steer_ids), []
                         seen_steer_items, deps.pending_steer_items = list(deps.pending_steer_items), []
+                        acked_steer_total += len(seen_steer_ids)
+                        last_resp = state.messages[-1] if state.messages and isinstance(state.messages[-1], ModelResponse) else None
+                        invalid_calls = (last_resp.provider_details or {}).get("invalid_tool_calls") if last_resp is not None else None
+                        if last_resp is not None and (last_resp.tool_calls or invalid_calls):
+                            tool_aliases = deps.resolved_toolset.aliases
+                            tool_specs = deps.resolved_toolset.tool_specs
+                            planned_calls: list[dict[str, Any]] = []
+                            for tc in last_resp.tool_calls:
+                                resolved_name = tool_aliases.get(tc.tool_name, tc.tool_name)
+                                spec = tool_specs.get(resolved_name) or tool_specs.get(tc.tool_name)
+                                unsafe_write = not deps.is_control_tool(resolved_name) and (
+                                    spec is None or spec.effect == ToolEffect.WRITE or spec.recovery == RecoveryPolicy.MANUAL
+                                )
+                                planned_calls.append(
+                                    {
+                                        "call_id": tc.tool_call_id,
+                                        "name": resolved_name,
+                                        "unsafe_write": unsafe_write,
+                                    }
+                                )
+                            state.cursor = _build_cursor(CursorPhase.TOOL_PLANNED, pending_tool_calls=planned_calls)
+                        else:
+                            state.cursor = _build_cursor(CursorPhase.CANDIDATE_OUTPUT, guard_checked=False)
                         active_usage = agent_run.usage
                         await _commit_snapshot(
                             "model",
@@ -1516,10 +1560,12 @@ async def run_harness_loop(
                             continue
                         if not node.model_response.tool_calls:
                             state.messages = [*agent_run.ctx.state.message_history, next_req]
+                            state.cursor = _build_cursor(CursorPhase.BEFORE_MODEL)
                             await _commit_snapshot("guard", usage=active_usage)
                             continue
                         action_returns = [p for p in next_req.parts if isinstance(p, ToolReturnPart) and not deps.is_control_tool(p.tool_name)]
                         state.messages = [*agent_run.ctx.state.message_history, next_req]
+                        state.cursor = _build_cursor(CursorPhase.BEFORE_MODEL)
                         await _commit_snapshot("action" if action_returns else "control", usage=active_usage)
 
                     elif Agent.is_end_node(node):

@@ -1765,6 +1765,28 @@ async def acknowledge_cancel(db: AsyncSession, run_id: str, lease_token: Attempt
     return await transition_run_state(db, run, RunState.CANCELLED, now=await db_shanghai_now(db), attempt=attempt)
 
 
+def decide_orphan_recovery(
+    run: AgentRun,
+    snapshot: RunStepSnapshot | None,
+    *,
+    max_recovery_attempts: int,
+) -> tuple[str, str | None]:
+    """纯函数：根据运行当前 checkpoint_id 指向的唯一快照决定失联恢复动作（'requeue' 或 'fail'）。"""
+    if int(run.recovery_attempt or 0) >= max_recovery_attempts:
+        return "fail", "lease_expired"
+    if run.checkpoint_id is None:
+        return "requeue", None
+    if snapshot is None or snapshot.run_id != run.id or snapshot.pending_interrupt_json is not None:
+        return "fail", "checkpoint_mismatch"
+    if isinstance(snapshot.state_json, dict) and "cursor" in snapshot.state_json and snapshot.state_json["cursor"] is not None:
+        raw_cur = snapshot.state_json["cursor"]
+        if not isinstance(raw_cur, dict) or type(raw_cur.get("version")) is not int or raw_cur.get("version") != 1:
+            return "fail", "checkpoint_error"
+        if raw_cur.get("phase") == "terminal":
+            return "fail", "lease_expired"
+    return "requeue", snapshot.id
+
+
 async def recover_orphaned_run(
     db: AsyncSession,
     run_id: str,
@@ -1772,7 +1794,7 @@ async def recover_orphaned_run(
     stale_seconds: int | None = None,
     max_recovery_attempts: int | None = None,
 ) -> bool:
-    """在短事务内对单个失联/超时候选运行重新核对 Worker 归属与最新心跳后实施接管（回队续跑或落终态）。"""
+    """在短事务内对单个失联/超时候选运行重新核对 Worker 归属与最新心跳后沿当前 checkpoint_id 实施接管。"""
     effective_stale = WorkerSettings().stale_seconds if stale_seconds is None else int(stale_seconds)
     effective_max_attempts = WorkerSettings().max_recovery_attempts if max_recovery_attempts is None else int(max_recovery_attempts)
     run = await db.scalar(select(AgentRun).where(AgentRun.id == run_id, AgentRun.is_deleted == 0).execution_options(populate_existing=True))
@@ -1803,34 +1825,35 @@ async def recover_orphaned_run(
             )
             queue_run_notification(db, run.id, terminal=True)
             return True
-        if int(run.recovery_attempt or 0) < effective_max_attempts:
-            latest_snap = await db.scalar(
+        current_snap: RunStepSnapshot | None = None
+        if run.checkpoint_id is not None:
+            current_snap = await db.scalar(
                 select(RunStepSnapshot)
                 .where(
+                    RunStepSnapshot.id == run.checkpoint_id,
                     RunStepSnapshot.run_id == run.id,
                     RunStepSnapshot.is_deleted == 0,
-                    RunStepSnapshot.pending_interrupt_json.is_(None),
                 )
-                .order_by(RunStepSnapshot.step_index.desc(), RunStepSnapshot.create_time.desc(), RunStepSnapshot.id.desc())
                 .limit(1)
             )
-            if latest_snap is not None or int(run.tool_call_count or 0) == 0:
-                requeued = await requeue_orphaned_run_for_failover(
-                    db,
-                    run,
-                    checkpoint_id=latest_snap.id if latest_snap is not None else None,
-                    max_recovery_attempts=effective_max_attempts,
-                    stale_seconds=effective_stale,
-                    now=now,
-                )
-                if requeued is not None:
-                    return True
+        action, detail = decide_orphan_recovery(run, current_snap, max_recovery_attempts=effective_max_attempts)
+        if action == "requeue":
+            requeued = await requeue_orphaned_run_for_failover(
+                db,
+                run,
+                checkpoint_id=detail,
+                max_recovery_attempts=effective_max_attempts,
+                stale_seconds=effective_stale,
+                now=now,
+            )
+            if requeued is not None:
+                return True
         await transition_run_state(
             db,
             run,
             RunState.FAILED,
             now=now,
-            failure_code="lease_expired",
+            failure_code=detail or "lease_expired",
             require_expired_lease=require_expired_lease,
             expected_worker_id=expected_worker,
             expected_lease_epoch=expected_epoch,

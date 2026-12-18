@@ -46,11 +46,15 @@ from app.services.artifacts.context import (
     load_model_image_context,
 )
 from app.services.harness.context import (
+    CursorPhase,
     HarnessState,
     ModelExecutionTimeout,
     ModelProviderTimeout,
     RuntimeRunConfig,
+    StepCursor,
+    UnsupportedCursorVersionError,
     build_user_prompt_content,
+    decode_step_cursor,
     load_harness_state,
     load_latest_thread_snapshot,
     load_step_snapshot,
@@ -696,20 +700,48 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
                 cand = await load_step_snapshot(db, ctx.run.checkpoint_id, thread_id=ctx.thread_id)
                 if cand is not None and cand.run_id == ctx.run_id and cand.pending_interrupt_json is None:
                     drain_snap = cand
-            if drain_snap is not None:
-                drain_state = await load_harness_state(db, drain_snap)
+            if drain_snap is None:
+                return await finish_interrupted(
+                    ctx.sessions,
+                    ctx.run_id,
+                    ctx.attempt,
+                    "checkpoint_mismatch",
+                    redis_enabled=ctx.settings.run.redis_enabled,
+                )
+            try:
+                decoded_cursor = decode_step_cursor(drain_snap)
+            except UnsupportedCursorVersionError:
+                return await finish_interrupted(
+                    ctx.sessions,
+                    ctx.run_id,
+                    ctx.attempt,
+                    "checkpoint_error",
+                    redis_enabled=ctx.settings.run.redis_enabled,
+                )
+            drain_state = await load_harness_state(db, drain_snap)
         if drain_snap is not None and drain_state is not None:
+            if decoded_cursor.phase == CursorPhase.TERMINAL:
+                return await finish_interrupted(
+                    ctx.sessions,
+                    ctx.run_id,
+                    ctx.attempt,
+                    "checkpoint_mismatch",
+                    redis_enabled=ctx.settings.run.redis_enabled,
+                )
             if drain_state.messages and isinstance(drain_state.messages[-1], ModelResponse) and drain_state.messages[-1].tool_calls:
                 last_resp = drain_state.messages[-1]
-                tool_specs = ctx.tool_specs
-                tool_aliases = ctx.resolved_toolset.aliases
-                has_unsafe_write = False
-                for tc in last_resp.tool_calls:
-                    resolved_name = tool_aliases.get(tc.tool_name, tc.tool_name)
-                    spec = tool_specs.get(resolved_name) or tool_specs.get(tc.tool_name)
-                    if spec is not None and (spec.effect == ToolEffect.WRITE or spec.recovery == RecoveryPolicy.MANUAL):
-                        has_unsafe_write = True
-                        break
+                if decoded_cursor.pending_tool_calls:
+                    has_unsafe_write = any(bool(item.get("unsafe_write", True)) for item in decoded_cursor.pending_tool_calls)
+                else:
+                    tool_specs = ctx.tool_specs
+                    tool_aliases = ctx.resolved_toolset.aliases
+                    has_unsafe_write = False
+                    for tc in last_resp.tool_calls:
+                        resolved_name = tool_aliases.get(tc.tool_name, tc.tool_name)
+                        spec = tool_specs.get(resolved_name) or tool_specs.get(tc.tool_name)
+                        if spec is None or spec.effect == ToolEffect.WRITE or spec.recovery == RecoveryPolicy.MANUAL:
+                            has_unsafe_write = True
+                            break
                 if has_unsafe_write:
                     drain_state.messages.append(
                         ModelRequest(
@@ -1070,6 +1102,11 @@ async def run_loop(
         pending = outcome.paused_interrupt
         pending_kind = InterruptKind(str(pending["kind"]))
         raw_payload = dict(pending["raw_payload"])
+        outcome.state.cursor = StepCursor(
+            phase=CursorPhase.WAITING,
+            wait_interrupt_kind=pending_kind.value,
+            completion_guard_retries=outcome.state.completion_guard_retries,
+        ).to_dict()
         signals = PostCommitSignals()
         async with ctx.sessions.begin() as db:
             snap = await save_step_snapshot(

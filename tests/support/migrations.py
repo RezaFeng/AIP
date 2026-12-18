@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 from app.models.base import shanghai_now
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-_REV_ORDER = ("empty", "007", "008", "009", "010", "011", "012")
+_REV_ORDER = ("empty", "007", "008", "009", "010", "011", "012", "013")
 
 
 def run_alembic_cmd(env: dict[str, str], *args: str) -> None:
@@ -206,6 +206,23 @@ async def seed_multitenant_at_revision(conn: AsyncConnection, revision: str, *, 
             ),
             {"now": now},
         )
+        # 为 013 迁移构造 4 类 pending_interrupt_json 样本（JSON 'null' / SQL NULL / 非空对象 / 合法 JSON 字符串）
+        jnull_expr = "CAST('null' AS json)" if is_pg else "'null'"
+        jobj_expr = 'CAST(\'{"kind":"tool_approval"}\' AS json)' if is_pg else '\'{"kind":"tool_approval"}\''
+        jstr_expr = "CAST('\"literal-str\"' AS json)" if is_pg else "'\"literal-str\"'"
+        await conn.execute(
+            text(
+                "INSERT INTO yp_run_step_snapshot "
+                "(id, tenant_id, thread_id, run_id, owner_id, node_name, step_index, messages_json, state_json, "
+                "pending_interrupt_json, create_time, update_time, status, is_deleted) VALUES "
+                f"('snap-t1-jnull', 1, 'th-t1', 'run-t1', 1, 'model', 1, '[]', '{{}}', {jnull_expr}, :now, :now, 1, 0), "
+                "('snap-t1-sqlnull', 1, 'th-t1', 'run-t1', 1, 'model', 2, '[]', '{}', NULL, :now, :now, 1, 0), "
+                f"('snap-t1-obj', 1, 'th-t1', 'run-t1', 1, 'action', 3, '[]', '{{}}', {jobj_expr}, :now, :now, 1, 0), "
+                f"('snap-t2-jnull', 2, 'th-t2', 'run-t2', 2, 'model', 1, '[]', '{{}}', {jnull_expr}, :now, :now, 1, 0), "
+                f"('snap-t2-str', 2, 'th-t2', 'run-t2', 2, 'model', 2, '[]', '{{}}', {jstr_expr}, :now, :now, 1, 0)"
+            ),
+            {"now": now},
+        )
     else:
         raise ValueError(f"不支持的种子版本: {revision}")
 
@@ -257,6 +274,22 @@ async def assert_backfill_for_seed(conn: AsyncConnection, seeded_revision: str, 
         assert sessions == [("sess-t1", 1, 0, None), ("sess-t2", 2, 0, None)]
         leases = (await conn.execute(text("SELECT id, tenant_id, provisioning_token, provisioning_started_at FROM yp_sandbox_lease ORDER BY id"))).fetchall()
         assert leases == [(1, 1, None, None), (2, 2, None, None)]
+        # 验证 013：JSON 'null' 均归一化为 SQL NULL，SQL NULL / 非空对象 / 合法字符串完整保留
+        snaps = {
+            r[0]: (r[1], r[2])
+            for r in (
+                await conn.execute(text("SELECT id, pending_interrupt_json IS NULL, pending_interrupt_json FROM yp_run_step_snapshot ORDER BY id"))
+            ).fetchall()
+        }
+        assert snaps["snap-t1-jnull"][0] in (True, 1) and snaps["snap-t1-jnull"][1] is None
+        assert snaps["snap-t1-sqlnull"][0] in (True, 1) and snaps["snap-t1-sqlnull"][1] is None
+        assert snaps["snap-t2-jnull"][0] in (True, 1) and snaps["snap-t2-jnull"][1] is None
+        assert snaps["snap-t1-obj"][0] in (False, 0)
+        obj_val = snaps["snap-t1-obj"][1]
+        assert (json.loads(obj_val) if isinstance(obj_val, str) else obj_val) == {"kind": "tool_approval"}
+        assert snaps["snap-t2-str"][0] in (False, 0)
+        str_val = snaps["snap-t2-str"][1]
+        assert (str_val if is_pg else json.loads(str_val)) == "literal-str"
     else:
         raise ValueError(f"不支持的回填校验版本: {seeded_revision}")
 

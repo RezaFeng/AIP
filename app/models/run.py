@@ -241,7 +241,7 @@ class AgentRunEvent(CustomBaseModel):
     ag_ui_chunks: Mapped[dict | None] = mapped_column(
         JSON,
         nullable=True,
-        comment="折叠增量块切片元数据，格式 {\"start\": 起始帧序号, \"lens\": [分片字符长度, ...]}",
+        comment='折叠增量块切片元数据，格式 {"start": 起始帧序号, "lens": [分片字符长度, ...]}',
     )
 
 
@@ -438,7 +438,7 @@ class RunStepSnapshot(CustomBaseModel):
         comment="步骤运行状态快照（摘要、延迟工具、技能状态、任务清单与防死循环状态）",
     )
     pending_interrupt_json: Mapped[dict | None] = mapped_column(
-        JSON,
+        JSON(none_as_null=True),
         nullable=True,
         comment="待恢复中断结构化载荷（非空表示运行挂起于此检查点）",
     )
