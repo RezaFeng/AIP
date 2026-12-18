@@ -4,14 +4,14 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence, Set as AbstractSet
+from collections.abc import Awaitable, Callable, Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import hashlib
 from pathlib import Path
 import re
 import tempfile
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from botocore.exceptions import BotoCoreError, ClientError
@@ -1890,22 +1890,160 @@ def register_artifact_plugins() -> None:
     register_run_completion_hook("artifacts_promotion", promote_pending_run_artifacts)
 
 
+# ── 项目与空间共用文件版本演进、有效字节预算与跨域持久引用保留策略（Stage 3D 单一真相源） ──
+
+
+@dataclass(frozen=True, slots=True)
+class FileVersionEntry:
+    """项目文件或空间文件的不可变版本链快照条目（纯领域输入）。"""
+
+    id: str
+    artifact_id: str
+    filename: str
+    version_no: int
+    is_latest: bool
+    byte_size: int
+    removed: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class FileVersionArchivePlan:
+    """同名文件归档/绑定纯计算决策（保证单调版本号、唯一 is_latest 与幂等去重）。"""
+
+    action: Literal["noop", "promote_existing", "restore_existing", "insert_new"]
+    target_id: str | None
+    demote_ids: tuple[str, ...]
+    next_version_no: int
+
+
+def plan_file_version_archive(
+    existing_entries: Sequence[FileVersionEntry],
+    *,
+    artifact_id: str,
+    filename: str,
+    reuse_removed_row: bool = True,
+) -> FileVersionArchivePlan:
+    """纯函数：计算归档指定 artifact_id/filename 时的版本演进计划。"""
+    same_artifact = [entry for entry in existing_entries if entry.artifact_id == artifact_id]
+    active_same_artifact = next((entry for entry in same_artifact if not entry.removed), None)
+    if active_same_artifact is not None:
+        if active_same_artifact.is_latest:
+            return FileVersionArchivePlan(
+                action="noop",
+                target_id=active_same_artifact.id,
+                demote_ids=(),
+                next_version_no=active_same_artifact.version_no,
+            )
+        same_name_rows = [entry for entry in existing_entries if entry.filename == active_same_artifact.filename]
+        max_ver = max((entry.version_no for entry in same_name_rows), default=0)
+        demote = tuple(
+            entry.id
+            for entry in same_name_rows
+            if entry.is_latest and not entry.removed and entry.id != active_same_artifact.id
+        )
+        return FileVersionArchivePlan(
+            action="promote_existing",
+            target_id=active_same_artifact.id,
+            demote_ids=demote,
+            next_version_no=max_ver + 1,
+        )
+
+    removed_same_artifact = next((entry for entry in same_artifact if entry.removed), None) if reuse_removed_row else None
+    same_name_rows = [entry for entry in existing_entries if entry.filename == filename]
+    max_ver = max((entry.version_no for entry in same_name_rows), default=0)
+    demote = tuple(entry.id for entry in same_name_rows if entry.is_latest and not entry.removed)
+    if removed_same_artifact is not None:
+        return FileVersionArchivePlan(
+            action="restore_existing",
+            target_id=removed_same_artifact.id,
+            demote_ids=demote,
+            next_version_no=max_ver + 1,
+        )
+    return FileVersionArchivePlan(
+        action="insert_new",
+        target_id=None,
+        demote_ids=demote,
+        next_version_no=max_ver + 1,
+    )
+
+
+def plan_file_version_remove(
+    existing_entries: Sequence[FileVersionEntry],
+    *,
+    target_id: str,
+) -> str | None:
+    """纯函数：移除目标版本后，若其为当前最新版本则选出应回退为 is_latest 的上一有效版本 ID。"""
+    target = next((entry for entry in existing_entries if entry.id == target_id and not entry.removed), None)
+    if target is None or not target.is_latest:
+        return None
+    candidates = [
+        entry
+        for entry in existing_entries
+        if entry.filename == target.filename and entry.id != target.id and not entry.removed
+    ]
+    if not candidates:
+        return None
+    candidates.sort(key=lambda entry: (entry.version_no, entry.id), reverse=True)
+    return candidates[0].id
+
+
+def compute_effective_latest_bytes(
+    active_latest_by_filename: Mapping[str, int],
+    incoming_by_filename: Mapping[str, int],
+) -> int:
+    """纯函数：计算同名覆盖/归档/挂载后的有效最新版本总字节预算。"""
+    merged: dict[str, int] = {name: max(0, int(size)) for name, size in active_latest_by_filename.items()}
+    for name, size in incoming_by_filename.items():
+        merged[name] = max(0, int(size))
+    return sum(merged.values())
+
+
+ArtifactRetentionReferenceProvider = Callable[[AsyncSession, Sequence[str]], Awaitable[set[str]]]
+_ARTIFACT_RETENTION_PROVIDERS: dict[str, ArtifactRetentionReferenceProvider] = {}
+
+
+def register_artifact_retention_provider(name: str, provider: ArtifactRetentionReferenceProvider) -> None:
+    """注册跨域持久引用提供方（如 projects / spaces），用于引用计数保留期释放判定。"""
+    _ARTIFACT_RETENTION_PROVIDERS[name] = provider
+
+
+def unregister_artifact_retention_provider(name: str) -> None:
+    _ARTIFACT_RETENTION_PROVIDERS.pop(name, None)
+
+
+async def find_retained_artifact_ids(db: AsyncSession, artifact_ids: Sequence[str]) -> set[str]:
+    """查询全部已注册跨域持久引用提供方，返回仍被任一项目或空间引用的 Artifact ID 并集。"""
+    ordered = sorted({aid for aid in artifact_ids if isinstance(aid, str) and aid})
+    if not ordered or not _ARTIFACT_RETENTION_PROVIDERS:
+        return set()
+    retained: set[str] = set()
+    for provider in tuple(_ARTIFACT_RETENTION_PROVIDERS.values()):
+        found = await provider(db, ordered)
+        if found:
+            retained.update(found)
+    return retained
+
+
 async def pin_artifacts_retention(
     db: AsyncSession,
     owner_id: int,
     artifact_ids: Sequence[str],
 ) -> list[Artifact]:
-    """校验归属与有效性后，将指定产物设为永久保留（expires_at=None）并按去重输入顺序返回。"""
+    """校验归属与有效性后，按排序后的 Artifact ID 顺序加锁并将指定产物设为永久保留（expires_at=None）。"""
     ordered = list(dict.fromkeys(aid for aid in artifact_ids if aid))
     if not ordered:
         return []
+    sorted_ids = sorted(ordered)
     rows = list(
         (
             await db.scalars(
-                select(Artifact).where(
-                    Artifact.id.in_(ordered),
+                select(Artifact)
+                .where(
+                    Artifact.id.in_(sorted_ids),
                     Artifact.owner_id == owner_id,
                 )
+                .order_by(Artifact.id.asc())
+                .with_for_update()
             )
         ).all()
     )
@@ -1920,7 +2058,7 @@ async def pin_artifacts_retention(
     if len(by_id) != len(ordered):
         raise ArtifactNotFoundError("文件不存在")
     pinned = [by_id[aid] for aid in ordered]
-    to_pin_ids = [item.id for item in pinned if item.expires_at is not None]
+    to_pin_ids = sorted(item.id for item in pinned if item.expires_at is not None)
     if to_pin_ids:
         await db.execute(
             update(Artifact)
@@ -1937,29 +2075,83 @@ async def pin_artifacts_retention(
     return pinned
 
 
+async def pin_artifacts_retention_by_ids(
+    db: AsyncSession,
+    artifact_ids: Sequence[str],
+) -> set[str]:
+    """供跨成员协作空间在归档 READY 产物时按排序 ID 锁定并置为永久保留（expires_at=None），返回实际固定的 ID 集合。"""
+    sorted_ids = sorted({aid for aid in artifact_ids if isinstance(aid, str) and aid})
+    if not sorted_ids:
+        return set()
+    now = shanghai_now(naive=True)
+    rows = list(
+        (
+            await db.scalars(
+                select(Artifact)
+                .where(
+                    Artifact.id.in_(sorted_ids),
+                    Artifact.state == ArtifactState.READY,
+                    Artifact.status == 1,
+                    Artifact.is_deleted == 0,
+                    or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
+                )
+                .order_by(Artifact.id.asc())
+                .with_for_update()
+            )
+        ).all()
+    )
+    to_pin = sorted(item.id for item in rows if item.expires_at is not None)
+    if to_pin:
+        await db.execute(
+            update(Artifact)
+            .where(Artifact.id.in_(to_pin))
+            .values(expires_at=None)
+            .execution_options(synchronize_session=False)
+        )
+        for item in rows:
+            if item.expires_at is not None:
+                set_committed_value(item, "expires_at", None)
+    return {item.id for item in rows}
+
+
 async def release_artifacts_retention(
     db: AsyncSession,
-    owner_id: int,
+    owner_id: int | None,
     artifact_ids: Sequence[str],
     *,
     still_retained_ids: AbstractSet[str] = frozenset(),
     settings: ArtifactStorageSettings | None = None,
 ) -> None:
-    """为不再被其他工作区保留的自有产物恢复标准过期时间。"""
-    release_ids = [aid for aid in dict.fromkeys(artifact_ids) if aid and aid not in still_retained_ids]
-    if not release_ids:
+    """在跨项目与协作空间全部持久引用均释放后，按排序 Artifact ID 顺序加锁并安全恢复标准过期时间。"""
+    candidate_ids = sorted(
+        {aid for aid in artifact_ids if isinstance(aid, str) and aid and aid not in still_retained_ids}
+    )
+    if not candidate_ids:
+        return
+    # 先按排序 Artifact ID 加行级锁，再复核跨域持久引用计数，确保与并发 pin_artifacts_retention* 严格可线性化且不破坏全局锁序
+    lock_conds: list[Any] = [
+        Artifact.id.in_(candidate_ids),
+        Artifact.is_deleted == 0,
+        Artifact.state == ArtifactState.READY,
+        Artifact.expires_at.is_(None),
+    ]
+    if owner_id is not None:
+        lock_conds.append(Artifact.owner_id == owner_id)
+    locked_rows = list(
+        (await db.scalars(select(Artifact).where(*lock_conds).order_by(Artifact.id.asc()).with_for_update())).all()
+    )
+    if not locked_rows:
+        return
+    locked_ids = [row.id for row in locked_rows]
+    provider_retained = await find_retained_artifact_ids(db, locked_ids)
+    target_ids = [aid for aid in locked_ids if aid not in provider_retained]
+    if not target_ids:
         return
     active = settings if settings is not None else ArtifactStorageSettings()
     restored_expires_at = shanghai_now(naive=True) + timedelta(days=max(1, active.retention_days))
     await db.execute(
         update(Artifact)
-        .where(
-            Artifact.id.in_(release_ids),
-            Artifact.owner_id == owner_id,
-            Artifact.is_deleted == 0,
-            Artifact.state == ArtifactState.READY,
-            Artifact.expires_at.is_(None),
-        )
+        .where(Artifact.id.in_(target_ids))
         .values(expires_at=restored_expires_at)
         .execution_options(synchronize_session="fetch")
     )

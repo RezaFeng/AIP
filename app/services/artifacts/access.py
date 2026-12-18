@@ -617,3 +617,23 @@ async def resolve_sandbox_input_artifacts(
 
     used_names: set[str] = set()
     return [(safe_input_filename(item.filename, used_names), item) for item in ordered_artifacts]
+
+
+async def load_ready_artifact_ids_set(db: AsyncSession, artifact_ids: Sequence[str]) -> set[str]:
+    """零 N+1 批量判定产物 ID 集合中哪些底层对象仍处于有效可下载/可挂载的 READY 未过期状态。"""
+    unique_ids = list(dict.fromkeys(aid for aid in artifact_ids if isinstance(aid, str) and aid))
+    if not unique_ids:
+        return set()
+    now = shanghai_now(naive=True)
+    rows = (
+        await db.scalars(
+            select(Artifact.id).where(
+                Artifact.id.in_(unique_ids),
+                Artifact.state == ArtifactState.READY,
+                Artifact.status == 1,
+                Artifact.is_deleted == 0,
+                or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
+            )
+        )
+    ).all()
+    return {str(aid) for aid in rows}

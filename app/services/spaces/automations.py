@@ -33,7 +33,7 @@ from app.schemas.automation import (
     AutomationUpdateIn,
     WebhookSecretRotateOut,
 )
-from app.services.artifacts.store import list_ready_deliverables_by_runs
+from app.services.artifacts.store import list_ready_deliverables_by_runs, pin_artifacts_retention_by_ids
 from app.services.automations.dispatcher import (
     SpaceAutomationLaunchSpec,
     SpaceAutomationLifecycleEvent,
@@ -583,22 +583,33 @@ def make_space_automation_observer(*, redis_enabled: bool = False):
             all_run_ids = [event.run_id, *child_run_ids]
             deliverables_map = await list_ready_deliverables_by_runs(db, all_run_ids)
             deliverables = [item for rid in all_run_ids for item in deliverables_map.get(rid, ())]
-            for item in deliverables:
-                archived = await archive_artifact_to_space(
-                    db,
-                    space_id=event.space_id,
-                    artifact_id=str(item["artifact_id"]),
-                    filename=str(item["filename"]),
-                    media_type=str(item.get("media_type") or "application/octet-stream"),
-                    byte_size=int(item.get("byte_size") or 0),
-                    source_type=SpaceFileSource.AUTOMATION_GENERATED,
-                    producer_user_id=None,
-                    producer_agent_id=event.agent_id,
-                    run_id=event.run_id,
-                    message_seq=None,
+            if deliverables:
+                space_locked_id = await db.scalar(
+                    select(CollabSpace.id)
+                    .where(CollabSpace.id == event.space_id, CollabSpace.is_deleted == 0)
+                    .with_for_update()
                 )
-                archived_file_ids.append(str(item["artifact_id"]))
-                archived_files_meta.append({"file_id": archived.id, "artifact_id": archived.artifact_id, "filename": archived.filename})
+                if space_locked_id is not None:
+                    for item in deliverables:
+                        archived = await archive_artifact_to_space(
+                            db,
+                            space_id=event.space_id,
+                            artifact_id=str(item["artifact_id"]),
+                            filename=str(item["filename"]),
+                            media_type=str(item.get("media_type") or "application/octet-stream"),
+                            byte_size=int(item.get("byte_size") or 0),
+                            source_type=SpaceFileSource.AUTOMATION_GENERATED,
+                            producer_user_id=None,
+                            producer_agent_id=event.agent_id,
+                            run_id=event.run_id,
+                            message_seq=None,
+                            pin_retention=False,
+                            space_locked=True,
+                        )
+                        archived_file_ids.append(str(item["artifact_id"]))
+                        archived_files_meta.append({"file_id": archived.id, "artifact_id": archived.artifact_id, "filename": archived.filename})
+                    if archived_file_ids:
+                        await pin_artifacts_retention_by_ids(db, archived_file_ids)
 
         if state == "running":
             content = f"[自动任务启动] 「{event.automation_name}」已开始执行。"

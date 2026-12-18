@@ -15,7 +15,8 @@ from app.core.enums.common import MessageRole
 from app.core.enums.run import RunExecutionMode, RunState
 from app.core.enums.tool import ToolAuthReason
 from app.core.settings import ArtifactStorageSettings
-from app.models.project import ProjectFile
+from app.models.base import shanghai_now
+from app.models.project import Project, ProjectFile
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun, AgentRunMessage
 from app.schemas.blackboard import (
@@ -27,14 +28,19 @@ from app.schemas.blackboard import (
 from app.schemas.project import ProjectFileOut
 from app.services.agents.service import register_agent_deleted_listener
 from app.services.artifacts.access import register_scoped_artifact_ids_provider
-from app.services.artifacts.store import list_ready_deliverables_by_runs
+from app.services.artifacts.store import (
+    list_ready_deliverables_by_runs,
+    pin_artifacts_retention,
+    register_artifact_retention_provider,
+)
 from app.services.projects.files import (
     archive_artifact_to_project,
     find_owned_project,
+    find_project_retained_artifact_ids,
     load_active_project_file_items,
     load_project_active_artifact_ids,
 )
-from app.services.projects.service import clear_deleted_agent_from_projects, touch_project_activity
+from app.services.projects.service import clear_deleted_agent_from_projects
 from app.services.projects.tool_source import (
     PIN_PROJECT_FILE_ENTRY,
     UPDATE_PROJECT_INSTRUCTIONS_ENTRY,
@@ -257,7 +263,7 @@ async def _project_run_context_provider(
 async def _archive_runs_deliverables(
     db: AsyncSession,
     *,
-    project_id: str,
+    project: Project,
     owner_id: int,
     fallback_agent_id: int | None,
     source_type: WorkspaceFileSource,
@@ -268,6 +274,7 @@ async def _archive_runs_deliverables(
         return []
 
     archived_filenames: list[str] = []
+    archived_artifact_ids: list[str] = []
     for source_run in ordered_runs:
         for item in deliverables_map.get(source_run.id, ()):
             if item.get("visibility") != ArtifactVisibility.DELIVERABLE.value:
@@ -278,7 +285,7 @@ async def _archive_runs_deliverables(
             filename = str(item["filename"])
             await archive_artifact_to_project(
                 db,
-                project_id=project_id,
+                project_id=project.id,
                 owner_id=owner_id,
                 artifact_id=artifact_id,
                 filename=filename,
@@ -287,13 +294,18 @@ async def _archive_runs_deliverables(
                 source_type=source_type,
                 producer_agent_id=source_run.agent_id if source_run.agent_id is not None else fallback_agent_id,
                 run_id=source_run.id,
+                pin_retention=False,
+                project_locked=True,
             )
             archived_filenames.append(filename)
+            archived_artifact_ids.append(artifact_id)
 
+    if archived_artifact_ids:
+        await pin_artifacts_retention(db, owner_id, archived_artifact_ids)
     if archived_filenames:
-        await touch_project_activity(db, project_id, owner_id)
+        project.last_activity_at = shanghai_now(naive=True)
         await db.flush()
-        await bump_blackboard_revision(project_id=project_id)
+        await bump_blackboard_revision(project_id=project.id)
     return archived_filenames
 
 
@@ -304,13 +316,13 @@ async def _project_run_completion_hook(
     *,
     artifact_settings: ArtifactStorageSettings | None = None,
 ) -> None:
-    """项目工作区主运行或晚于父运行完成的子运行结束时，同事务归档 READY 交付物、更新会话滚动摘要并刷新项目活跃时间。"""
+    """项目工作区主运行或晚于父运行完成的子运行结束时，按 AgentRun -> Project -> ProjectFile -> Artifact 锁序归档 READY 交付物。"""
     del artifact_settings
     if run.parent_run_id is not None:
         parent = await db.get(AgentRun, run.parent_run_id)
         if parent is None or parent.project_id is None or parent.state not in TERMINAL_STATES:
             return
-        project = await find_owned_project(db, parent.project_id, parent.owner_id)
+        project = await find_owned_project(db, parent.project_id, parent.owner_id, for_update=True)
         if project is None:
             return
         source_type = (
@@ -320,7 +332,7 @@ async def _project_run_completion_hook(
         )
         await _archive_runs_deliverables(
             db,
-            project_id=parent.project_id,
+            project=project,
             owner_id=parent.owner_id,
             fallback_agent_id=parent.agent_id,
             source_type=source_type,
@@ -330,7 +342,7 @@ async def _project_run_completion_hook(
 
     if run.project_id is None:
         return
-    project = await find_owned_project(db, run.project_id, run.owner_id)
+    project = await find_owned_project(db, run.project_id, run.owner_id, for_update=True)
     if project is None:
         return
 
@@ -347,7 +359,7 @@ async def _project_run_completion_hook(
     )
     archived_filenames = await _archive_runs_deliverables(
         db,
-        project_id=run.project_id,
+        project=project,
         owner_id=run.owner_id,
         fallback_agent_id=run.agent_id,
         source_type=source_type,
@@ -410,6 +422,7 @@ def register_project_plugins() -> None:
     """幂等注册项目工作区域全部解耦扩展钩子（API 与 Worker 对称调用）。"""
     register_agent_deleted_listener(PROJECT_PLUGIN_NAME, clear_deleted_agent_from_projects)
     register_scoped_artifact_ids_provider(PROJECT_PLUGIN_NAME, _load_project_scoped_artifact_ids)
+    register_artifact_retention_provider(PROJECT_PLUGIN_NAME, find_project_retained_artifact_ids)
     register_run_context_provider(PROJECT_PLUGIN_NAME, _project_run_context_provider)
     register_run_completion_hook(PROJECT_PLUGIN_NAME, _project_run_completion_hook)
     register_run_execution_policy(PROJECT_PLUGIN_NAME, _project_run_execution_policy)

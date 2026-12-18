@@ -13,7 +13,7 @@ from uuid import uuid4
 from fastapi import Request
 from fastapi.responses import StreamingResponse
 from loguru import logger
-from sqlalchemy import exists, func, or_, select, update
+from sqlalchemy import exists, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -62,7 +62,9 @@ from app.services.artifacts.codecs import (
     ArtifactNotFoundError,
     ArtifactTooLargeError,
 )
+from app.services.artifacts.access import load_ready_artifact_ids_set
 from app.services.artifacts.context import check_context_files, save_run_attachments
+from app.services.artifacts.store import pin_artifacts_retention_by_ids
 from app.services.providers.availability import check_model_eligibility, effective_capabilities, resolve_default_model
 from app.services.runs.hooks import RunAccessDecision
 from app.services.runs.lifecycle import (
@@ -700,22 +702,25 @@ async def _serialize_space_runs(
         )
     ).all():
         pending_interrupts.setdefault(str(rid), (str(iid), str(kind)))
-    file_counts = {
-        str(rid): int(cnt)
-        for rid, cnt in (
-            await db.execute(
-                select(CollabFile.run_id, func.count(CollabFile.id))
-                .where(
-                    CollabFile.space_id == space_id,
-                    CollabFile.run_id.in_(all_run_ids),
-                    CollabFile.removed_at.is_(None),
-                    CollabFile.is_deleted == 0,
-                )
-                .group_by(CollabFile.run_id)
+    raw_run_files = (
+        await db.execute(
+            select(CollabFile.run_id, CollabFile.artifact_id).where(
+                CollabFile.space_id == space_id,
+                CollabFile.run_id.in_(all_run_ids),
+                CollabFile.removed_at.is_(None),
+                CollabFile.is_deleted == 0,
             )
-        ).all()
-        if rid is not None
-    }
+        )
+    ).all()
+    ready_file_artifact_ids = await load_ready_artifact_ids_set(
+        db,
+        [str(aid) for _rid, aid in raw_run_files if aid],
+    )
+    file_counts: dict[str, int] = {}
+    for rid, aid in raw_run_files:
+        if rid is not None and str(aid) in ready_file_artifact_ids:
+            key = str(rid)
+            file_counts[key] = file_counts.get(key, 0) + 1
 
     active_member_ids = {
         int(uid)
@@ -1629,7 +1634,11 @@ async def post_space_message(
             source_type=SpaceFileSource.USER_UPLOAD,
             producer_user_id=actor.id,
             message_seq=msg_seq,
+            pin_retention=False,
+            space_locked=True,
         )
+    if artifacts:
+        await pin_artifacts_retention_by_ids(db, [art.id for art in artifacts])
 
     spawned_runs: list[AgentRun] = []
     actor_display = (actor.nickname or actor.username or f"用户#{actor.id}").strip()

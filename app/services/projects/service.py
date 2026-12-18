@@ -502,8 +502,8 @@ async def delete_project(
     sandbox_sessions: async_sessionmaker[AsyncSession] | None = None,
     app_settings: AppSettings | None = None,
 ) -> None:
-    """软删除项目工作区，释放共享文件保留期、联动清理关联域并尽力销毁被删会话的沙箱。"""
-    project = await require_owned_project(db, project_id, owner_id)
+    """软删除项目工作区，按 Project -> ProjectFile -> Artifact 统一锁序释放共享文件保留期、联动清理关联域并尽力销毁被删会话的沙箱。"""
+    project = await require_owned_project(db, project_id, owner_id, for_update=True)
     if project.version != expected_version:
         raise CustomException(
             status_code=412,

@@ -45,7 +45,11 @@ from app.services.artifacts.access import (
     safe_input_filename,
 )
 from app.services.artifacts.context import filter_vision_context_ids
-from app.services.artifacts.store import list_ready_deliverables_by_runs
+from app.services.artifacts.store import (
+    list_ready_deliverables_by_runs,
+    pin_artifacts_retention_by_ids,
+    register_artifact_retention_provider,
+)
 from app.services.auth.grants import has_resource_grant, resolve_principal_context
 from app.services.auth.hooks import (
     register_grant_revoked_listener,
@@ -100,6 +104,7 @@ from app.services.spaces.blackboard import (
 from app.services.spaces.files import (
     archive_artifact_to_space,
     check_space_artifacts_access,
+    find_space_retained_artifact_ids,
     list_run_scoped_space_artifact_ids,
     list_run_visible_space_files,
 )
@@ -680,6 +685,13 @@ async def _space_run_completion_hook(
         deliverables = (await list_ready_deliverables_by_runs(db, [run.id])).get(run.id, [])
         if not deliverables:
             return
+        space_locked_id = await db.scalar(
+            select(CollabSpace.id)
+            .where(CollabSpace.id == run.space_id, CollabSpace.is_deleted == 0)
+            .with_for_update()
+        )
+        if space_locked_id is None:
+            return
         seen_ids: set[str] = set()
         archived_payloads: list[dict[str, Any]] = []
         for item in deliverables:
@@ -698,6 +710,8 @@ async def _space_run_completion_hook(
                 producer_user_id=(parent.triggered_by_user_id or parent.owner_id),
                 producer_agent_id=run.agent_id,
                 run_id=run.id,
+                pin_retention=False,
+                space_locked=True,
             )
             archived_payloads.append(
                 {
@@ -708,6 +722,8 @@ async def _space_run_completion_hook(
                     "run_id": run.id,
                 }
             )
+        if seen_ids:
+            await pin_artifacts_retention_by_ids(db, sorted(seen_ids))
         if archived_payloads:
             await db.flush()
             db.info.setdefault("_space_late_child_file_events", {}).setdefault(run.id, []).extend(archived_payloads)
@@ -811,7 +827,11 @@ async def _space_run_completion_hook(
             producer_agent_id=src_run.agent_id,
             run_id=src_run.id,
             message_seq=seq,
+            pin_retention=False,
+            space_locked=True,
         )
+    if artifact_ids:
+        await pin_artifacts_retention_by_ids(db, artifact_ids)
 
     await update_space_last_message_metadata(db, run.space_id, seq=seq, preview=answer, message_at=completed_at)
     if run.session_id and _SESSION_DIGEST_UPDATER is not None:
@@ -1614,6 +1634,7 @@ def register_space_plugins(*, redis_enabled: bool = False) -> None:
     register_interrupt_persisted_listener(SPACE_PLUGIN_NAME, _space_interrupt_persisted_listener)
     register_interrupt_resolved_listener(SPACE_PLUGIN_NAME, _space_interrupt_resolved_listener)
     register_artifact_access_provider(SPACE_PLUGIN_NAME, check_space_artifacts_access)
+    register_artifact_retention_provider(SPACE_PLUGIN_NAME, find_space_retained_artifact_ids)
     register_run_artifact_access_provider(SPACE_PLUGIN_NAME, _space_run_artifact_access_provider)
     register_scoped_artifact_ids_provider(SPACE_PLUGIN_NAME, list_run_scoped_space_artifact_ids)
     register_space_delegation_provider(
