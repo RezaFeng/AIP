@@ -588,6 +588,7 @@ def assemble_model_request_context(
     kept_unit_indices: set[int] = set()
     kept_steering: list[ContextFragment] = []
     kept_inbox: list[ContextFragment] = []
+    kept_l2_frags: list[ContextFragment] = []
     kept_l4_frags: list[ContextFragment] = []
     kept_l5_frags: list[ContextFragment] = []
 
@@ -652,6 +653,17 @@ def assemble_model_request_context(
             )
             raise ContextBudgetExceededError("L2 活跃工具调用对超出模型可用输入窗口，禁止截断半个调用", report=report)
         kept_unit_indices.add(idx)
+        remaining = max(0, remaining - cost)
+        layer_used["L2"] += cost
+        layer_kept_cnt["L2"] += 1
+    for frag in filtered_extra:
+        if frag.layer != ContextLayer.L2:
+            continue
+        cost = frag.token_cost() + _MESSAGE_FRAMING_TOKENS + _SERIALIZATION_PER_MSG_TOKENS
+        if strict_window and cost > remaining:
+            dropped.append(DroppedFragmentRecord(frag.fragment_id, ContextLayer.L2.value, "budget_exceeded", cost, frag.source_version))
+            continue
+        kept_l2_frags.append(frag)
         remaining = max(0, remaining - cost)
         layer_used["L2"] += cost
         layer_kept_cnt["L2"] += 1
@@ -747,7 +759,7 @@ def assemble_model_request_context(
             if unit.layer == ContextLayer.L1 and unit.required and insert_ext_pos is None:
                 insert_ext_pos = len(chronological)
             chronological.extend(unit.messages)
-        ext_messages = _render_external_fragments_to_messages([*kept_l4_frags, *kept_l5_frags], run_id=run_id)
+        ext_messages = _render_external_fragments_to_messages([*kept_l2_frags, *kept_l4_frags, *kept_l5_frags], run_id=run_id)
         if ext_messages:
             pos = insert_ext_pos if insert_ext_pos is not None else len(chronological)
             chronological[pos:pos] = ext_messages
@@ -789,6 +801,9 @@ def assemble_model_request_context(
             kept_unit_indices.remove(shed_idx)
             u = eligible_units[shed_idx]
             dropped.append(DroppedFragmentRecord(u.unit_id, ContextLayer.L3.value, "final_reestimate_exceeded", u.total_tokens, u.source_version))
+        elif kept_l2_frags:
+            shed = kept_l2_frags.pop()
+            dropped.append(DroppedFragmentRecord(shed.fragment_id, ContextLayer.L2.value, "final_reestimate_exceeded", shed.token_cost(), shed.source_version))
         elif kept_inbox:
             shed = kept_inbox.pop()
             target_layer = shed.layer if shed.layer in (ContextLayer.L1, ContextLayer.L2) else ContextLayer.L1
@@ -815,6 +830,9 @@ def assemble_model_request_context(
         target_layer = frag.layer if frag.layer in (ContextLayer.L1, ContextLayer.L2) else ContextLayer.L1
         layer_used[target_layer.value] += frag.token_cost() + _MESSAGE_FRAMING_TOKENS + _SERIALIZATION_PER_MSG_TOKENS
         layer_kept_cnt[target_layer.value] += 1
+    for frag in kept_l2_frags:
+        layer_used[ContextLayer.L2.value] += frag.token_cost() + _MESSAGE_FRAMING_TOKENS + _SERIALIZATION_PER_MSG_TOKENS
+        layer_kept_cnt[ContextLayer.L2.value] += 1
     for frag in kept_l4_frags:
         layer_used[ContextLayer.L4.value] += frag.token_cost() + _MESSAGE_FRAMING_TOKENS + _SERIALIZATION_PER_MSG_TOKENS
         layer_kept_cnt[ContextLayer.L4.value] += 1
@@ -840,6 +858,7 @@ def assemble_model_request_context(
         [eligible_units[idx].unit_id for idx in sorted(kept_unit_indices)]
         + [f.fragment_id for f in kept_steering]
         + [f.fragment_id for f in kept_inbox]
+        + [f.fragment_id for f in kept_l2_frags]
         + [f.fragment_id for f in kept_l4_frags]
         + [f.fragment_id for f in kept_l5_frags]
     )

@@ -20,7 +20,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.context_budget import (
     ContextBudgetExceededError,
-    DEFAULT_CONTEXT_WINDOW,
     MAX_RUN_INPUT_CHARS,
     estimate_tokens,
 )
@@ -37,6 +36,7 @@ from app.models.auth import Admin
 from app.models.base import shanghai_now
 from app.models.run import AgentRun
 from app.models.session import AgentSession, SessionInboxEvent
+from app.schemas.task_list import prepare_inherited_task_list
 from app.services.agents.service import (
     can_invoke_agent,
     ensure_user_default_agent,
@@ -629,7 +629,7 @@ async def reconcile_dispatched_inbox_events_on_run_state(
     state: str,
     now: datetime,
 ) -> None:
-    """RunStateListener：当绑定了 dispatched 收件箱事件的唤醒运行进入终态时，成功则补确认为 consumed，未完成首步失败则按重试上限自动重投递或转入 dead_letter。"""
+    """RunStateListener：绑定了 dispatched 收件箱事件的唤醒运行进入终态时，成功补确认为 consumed，未完成首步失败则自动重试或转入 dead_letter。"""
     if state not in TERMINAL_STATES or run.session_id is None:
         return
     dispatched_rows = list(
@@ -1319,6 +1319,11 @@ async def execute_session_inbox_wakeup(
             except RunConflictError:
                 await _mark_claimed_batch(db, batch, state=INBOX_STATE_PENDING, retry_delay_seconds=1.0, now=now)
                 return None
+
+            if created_run.task_list is None and isinstance(session.task_ledger_json, dict):
+                seeded_ledger = prepare_inherited_task_list(session.task_ledger_json, RunState.COMPLETED)
+                if seeded_ledger is not None:
+                    created_run.task_list = seeded_ledger
 
             if agent is not None:
                 is_shared_agent = agent.owner_id != actor.id

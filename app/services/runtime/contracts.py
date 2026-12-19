@@ -238,6 +238,17 @@ class WireRequestEnricher(Protocol):
     ) -> list[ContextFragment]: ...
 
 
+class TaskLedgerSyncHook(Protocol):
+    """运行期任务进度档案同步钩子：在 AgentRun.task_list 写入或终态收敛时原子同步会话级长期任务档案。"""
+
+    async def __call__(
+        self,
+        db: AsyncSession,
+        run_id: str,
+        snapshot: Mapping[str, Any],
+    ) -> None: ...
+
+
 @dataclass(frozen=True, slots=True)
 class RunSourceRecord(Mapping[str, Any]):
     """强类型运行记忆来源记录，同时实现只读 Mapping 协议以向后兼容既有监听器。"""
@@ -390,6 +401,9 @@ _RUN_ACCESS_POLICIES: PluginRegistry[str, RunAccessPolicy] = PluginRegistry("run
 _RUN_EXECUTION_POLICIES: PluginRegistry[str, RunExecutionPolicy] = PluginRegistry("runtime.contracts.run_execution_policies")
 _SESSION_SUPERVISION_CANCEL_HOOKS: PluginRegistry[str, SessionSupervisionCancelHook] = PluginRegistry(
     "runtime.contracts.session_supervision_cancel_hooks"
+)
+_TASK_LEDGER_SYNC_HOOKS: PluginRegistry[str, TaskLedgerSyncHook] = PluginRegistry(
+    "runtime.contracts.task_ledger_sync_hooks"
 )
 
 
@@ -576,6 +590,18 @@ def iter_wire_request_enrichers() -> tuple[WireRequestEnricher, ...]:
     return _WIRE_REQUEST_ENRICHERS.values()
 
 
+def register_task_ledger_sync_hook(name: str, hook: TaskLedgerSyncHook) -> None:
+    _TASK_LEDGER_SYNC_HOOKS.register(name, hook)
+
+
+def unregister_task_ledger_sync_hook(name: str) -> None:
+    _TASK_LEDGER_SYNC_HOOKS.unregister(name)
+
+
+def iter_task_ledger_sync_hooks() -> tuple[TaskLedgerSyncHook, ...]:
+    return _TASK_LEDGER_SYNC_HOOKS.values()
+
+
 def register_run_source_extraction_listener(name: str, listener: RunSourceExtractionListener) -> None:
     _RUN_SOURCE_EXTRACTION_LISTENERS.register(name, listener)
 
@@ -661,6 +687,7 @@ def _all_run_hook_registries() -> tuple[PluginRegistry[str, Any], ...]:
         _RUN_ACCESS_POLICIES,
         _RUN_EXECUTION_POLICIES,
         _SESSION_SUPERVISION_CANCEL_HOOKS,
+        _TASK_LEDGER_SYNC_HOOKS,
     )
 
 
@@ -685,6 +712,7 @@ def snapshot_run_hook_registrations() -> dict[str, tuple[str, ...]]:
         "run_access_policies": _RUN_ACCESS_POLICIES.keys(),
         "run_execution_policies": _RUN_EXECUTION_POLICIES.keys(),
         "session_supervision_cancel_hooks": _SESSION_SUPERVISION_CANCEL_HOOKS.keys(),
+        "task_ledger_sync_hooks": _TASK_LEDGER_SYNC_HOOKS.keys(),
     }
 
 

@@ -36,11 +36,11 @@ from pydantic_ai.workspaces import (
     WorkspaceRef,
     WorkspaceTimeoutError,
 )
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.enums.agent import AgentWorkspaceMode
+from app.core.enums.agent import AgentWorkspaceMode, resolve_effective_workspace_mode
 from app.core.enums.run import RunEventType, RunState
 from app.core.execution import AttemptRef
 from app.core.registry import PluginSlot
@@ -1393,11 +1393,21 @@ class SandboxWorkspaceBackend(
         self,
         extra_constraints: SandboxExecutionConstraints | None = None,
     ) -> SandboxExecutionConstraints:
+        plan_cpu_ceiling = (
+            float(self._mount_plan.limits.cpus)
+            if self._mount_plan_explicit
+            else float(self._settings.code_sandbox.platform_max_cpus)
+        )
+        plan_mem_ceiling = (
+            int(self._mount_plan.limits.memory_mib)
+            if self._mount_plan_explicit
+            else int(self._settings.code_sandbox.platform_max_memory_mib)
+        )
         plan_constraints = SandboxExecutionConstraints(
             timeout_seconds=max(1, int(self._mount_plan.limits.timeout_seconds)),
             network_enabled=not bool(self._mount_plan.network_deny),
-            max_cpu_cores=float(self._mount_plan.limits.cpus),
-            max_memory_mb=int(self._mount_plan.limits.memory_mib),
+            max_cpu_cores=plan_cpu_ceiling,
+            max_memory_mb=plan_mem_ceiling,
             workspace_mode=self._delegation_workspace_mode,
         )
         live = extra_constraints
@@ -1416,6 +1426,13 @@ class SandboxWorkspaceBackend(
         eff_cs = narrow_code_sandbox_settings(self._settings.code_sandbox, eff_constraints)
         eff_settings = replace(self._settings, code_sandbox=eff_cs)
         eff_delegation_ws = eff_constraints.workspace_mode or self._delegation_workspace_mode
+        effective_ws_mode = resolve_effective_workspace_mode(
+            getattr(self._run, "workspace_mode", None),
+            delegation_workspace_mode=eff_delegation_ws,
+        )
+        required_readonly = bool(
+            self._scope.workspace_readonly or effective_ws_mode == AgentWorkspaceMode.READONLY.value
+        )
         now_mono = time.monotonic()
         skill_rev = self._manager.run_skill_revision(self._run.id)
         if (
@@ -1427,7 +1444,18 @@ class SandboxWorkspaceBackend(
             handle = self._cached_handle
             if eff_cs.enable_network_deny_policy:
                 await assert_compute_network_deny_satisfied(handle.compute)
-            return handle
+            cached_contract = handle.provisioned_contract
+            if cached_contract is None or (
+                cached_contract.tenant_id == self._scope.tenant_id
+                and cached_contract.owner_id == self._scope.owner_id
+                and cached_contract.scope_key == self._scope.scope_key
+                and cached_contract.workspace_readonly == required_readonly
+                and (not eff_cs.enable_network_deny_policy or cached_contract.network_deny)
+                and cached_contract.cpus <= float(eff_cs.platform_max_cpus) + 1e-6
+                and cached_contract.memory_mib <= int(eff_cs.platform_max_memory_mib)
+            ):
+                return handle
+            self._invalidate_handle_cache()
         handle = await self._manager.acquire_for_run(
             self._sessions,
             self._run,

@@ -53,7 +53,12 @@ from app.services.runtime.lifecycle import (
 )
 from app.services.runtime.queries import load_run_user_message_and_attachments
 from app.services.runtime.streaming.sse import bump_blackboard_revision
-from app.services.auth.authorization import ToolDefinition
+from app.services.auth.authorization import (
+    DelegationLimits,
+    ToolDefinition,
+    ToolPolicyFacts,
+    resolve_delegation_limits,
+)
 from app.services.tools.bindings import (
     ToolCatalogEntry,
     ToolContext,
@@ -335,25 +340,28 @@ def _analyze_delivery_circuit_signals(results: Sequence[Mapping[str, Any]]) -> t
     return has_infra_or_cancelled, all_failed_or_cancelled
 
 
-def extract_delegation_capability_constraints(ctx: ToolContext) -> tuple[int | None, int | None]:
-    """从 AuthorizedInvocation.capability 约束中提取 `(max_subagent_budget, max_depth)` 收窄上限。"""
-    auth_inv = getattr(ctx.runtime, "authorized_invocation", None)
-    if auth_inv is None:
-        return None, None
-    cmap = auth_inv.capability.constraint_map()
-    raw_budget = cmap.get("max_subagent_budget")
-    cap_budget = (
-        max(0, int(raw_budget))
-        if isinstance(raw_budget, int) and not isinstance(raw_budget, bool)
-        else None
+def resolve_tool_context_delegation_limits(
+    ctx: ToolContext,
+    *,
+    policy_facts: ToolPolicyFacts | None = None,
+    explicit_max_depth: int | None = None,
+) -> DelegationLimits:
+    """从 ToolContext（含运行设置、策略事实快照与 AuthorizedInvocation.capability）单源计算强类型 DelegationLimits。"""
+    run_cfg = (
+        ctx.settings.run
+        if getattr(ctx, "settings", None) is not None and ctx.settings.run is not None
+        else RunRuntimeSettings()
     )
-    raw_depth = cmap.get("max_depth")
-    cap_depth = (
-        max(0, int(raw_depth))
-        if isinstance(raw_depth, int) and not isinstance(raw_depth, bool)
-        else None
+    auth_inv = getattr(ctx.runtime, "authorized_invocation", None) if getattr(ctx, "runtime", None) is not None else None
+    auth_cap = auth_inv.capability if auth_inv is not None else None
+    return resolve_delegation_limits(
+        max_delegation_depth=run_cfg.max_delegation_depth,
+        max_subagents_per_turn=run_cfg.max_subagents_per_turn,
+        max_subagents_per_session_window=run_cfg.max_subagents_per_session_window,
+        policy_facts=policy_facts,
+        authorized_capability=auth_cap,
+        explicit_max_depth=explicit_max_depth,
     )
-    return cap_budget, cap_depth
 
 
 async def _enforce_subagent_quotas(
@@ -363,21 +371,26 @@ async def _enforce_subagent_quotas(
     requested_count: int,
     run_settings: RunRuntimeSettings | None,
     same_container_clause: Callable[[AgentRun], Any],
-    capability_max_subagent_budget: int | None = None,
+    delegation_limits: DelegationLimits | None = None,
 ) -> None:
-    """校验单主轮与单人类轮次会话窗口累计子代理派生配额（严格遵守授权能力收窄的 max_subagent_budget），超限时以 ModelRetry 拦截入队。"""
-    if capability_max_subagent_budget is not None and int(capability_max_subagent_budget) <= 0:
+    """校验单主轮与单人类轮次会话窗口累计子代理派生配额（直接消费强类型 DelegationLimits），超限时以 ModelRetry 拦截入队。"""
+    effective_run = run_settings if run_settings is not None else RunRuntimeSettings()
+    limits = (
+        delegation_limits
+        if delegation_limits is not None
+        else resolve_delegation_limits(
+            max_delegation_depth=effective_run.max_delegation_depth,
+            max_subagents_per_turn=effective_run.max_subagents_per_turn,
+            max_subagents_per_session_window=effective_run.max_subagents_per_session_window,
+        )
+    )
+    if limits.explicit_zero_budget or limits.max_children_per_window <= 0 or limits.max_children_per_run <= 0:
         raise ModelRetry(
             "当前授权能力约束限制子代理预算为 0（max_subagent_budget=0），禁止派生任何子代理。"
             "请勿继续委派，直接基于已有信息完成回复。"
         )
-    effective_run = run_settings if run_settings is not None else RunRuntimeSettings()
-    max_per_turn = max(1, int(effective_run.max_subagents_per_turn))
-    max_per_window = max(1, int(effective_run.max_subagents_per_session_window))
-    if capability_max_subagent_budget is not None:
-        cap_budget = max(0, int(capability_max_subagent_budget))
-        max_per_turn = min(max_per_turn, cap_budget)
-        max_per_window = min(max_per_window, cap_budget)
+    max_per_turn = limits.max_children_per_run
+    max_per_window = limits.max_children_per_window
 
     turn_spawned = int(
         await db.scalar(
@@ -728,13 +741,13 @@ def build_delegation_tool(
                 by_key = {item.request_key: item for item in existing}
                 dispatched = [by_key[k] for k in request_keys if k in by_key]
             else:
-                cap_budget, cap_depth = extract_delegation_capability_constraints(ctx)
+                limits = resolve_tool_context_delegation_limits(ctx)
                 parent, actor = await deps.require_active_parent_run(
                     db,
                     ctx,
                     lock=True,
                     check_actor=True,
-                    effective_max_depth=cap_depth,
+                    effective_max_depth=limits.max_depth,
                     error_detail="当前主运行已失效或不允许继续委派",
                 )
                 assert actor is not None
@@ -756,7 +769,7 @@ def build_delegation_tool(
                         requested_count=len(tasks),
                         run_settings=ctx.settings.run,
                         same_container_clause=deps.same_run_container_clause,
-                        capability_max_subagent_budget=cap_budget,
+                        delegation_limits=limits,
                     )
                     bump_session_id, bump_project_id = parent.session_id, parent.project_id
                     req_ids = {t.agent_id for t in tasks if t.agent_id is not None}
@@ -846,7 +859,7 @@ def build_delegation_tool(
                                 run_settings=ctx.settings.run,
                                 model_tier=item.model_tier,
                                 tier_model_cache=tier_model_cache,
-                                max_delegation_depth_override=cap_depth,
+                                max_delegation_depth_override=limits.max_depth,
                                 **sp_kw,
                             )
                         except (ValueError, RunConflictError, CustomException) as exc:
@@ -1005,26 +1018,26 @@ def build_send_message_to_subagent_tool(context: ToolContext, *, deps: SubagentT
             if (existing := await db.scalar(select(AgentRun).where(AgentRun.parent_run_id == ctx.run_id, AgentRun.request_key == request_key))) is not None:
                 followup = existing
             else:
-                cap_budget, cap_depth = extract_delegation_capability_constraints(ctx)
+                limits = resolve_tool_context_delegation_limits(ctx)
                 parent, actor = await deps.require_active_parent_run(
                     db,
                     ctx,
                     lock=True,
                     check_actor=True,
-                    effective_max_depth=cap_depth,
+                    effective_max_depth=limits.max_depth,
                     error_detail="当前主运行已失效或不允许续接子代理",
                 )
                 assert actor is not None
                 circuit_reason = await deps.evaluate_delegation_circuit_breaker(db, parent)
                 if circuit_reason is None:
-                    if cap_budget is not None:
+                    if getattr(ctx.runtime, "authorized_invocation", None) is not None:
                         await _enforce_subagent_quotas(
                             db,
                             parent,
                             requested_count=1,
                             run_settings=ctx.settings.run,
                             same_container_clause=deps.same_run_container_clause,
-                            capability_max_subagent_budget=cap_budget,
+                            delegation_limits=limits,
                         )
                     bump_session_id, bump_project_id = parent.session_id, parent.project_id
                     if not target_tid:
@@ -1092,7 +1105,7 @@ def build_send_message_to_subagent_tool(context: ToolContext, *, deps: SubagentT
                             require_mcp_approval=None,
                             mcp_settings=ctx.settings.mcp,
                             run_settings=ctx.settings.run,
-                            max_delegation_depth_override=cap_depth,
+                            max_delegation_depth_override=limits.max_depth,
                         )
                     except (ValueError, RunConflictError, CustomException) as exc:
                         raise ModelRetry(f"续接子代理对话失败：{exc.detail if isinstance(exc, CustomException) else exc}") from None
@@ -1263,13 +1276,13 @@ def build_map_subagents_tool(
                 by_key = {item.request_key: item for item in existing}
                 dispatched = [by_key[k] for k in request_keys if k in by_key]
             else:
-                cap_budget, cap_depth = extract_delegation_capability_constraints(ctx)
+                limits = resolve_tool_context_delegation_limits(ctx)
                 parent, actor = await deps.require_active_parent_run(
                     db,
                     ctx,
                     lock=True,
                     check_actor=True,
-                    effective_max_depth=cap_depth,
+                    effective_max_depth=limits.max_depth,
                     error_detail="当前主运行已失效或不允许发起批处理委派",
                 )
                 assert actor is not None
@@ -1287,7 +1300,7 @@ def build_map_subagents_tool(
                         requested_count=len(items),
                         run_settings=ctx.settings.run,
                         same_container_clause=deps.same_run_container_clause,
-                        capability_max_subagent_budget=cap_budget,
+                        delegation_limits=limits,
                     )
                     if parent.space_id is not None and requested_ws_mode == AgentWorkspaceMode.SHARED:
                         raise ModelRetry("协作空间内的批处理子代理不允许使用 shared 共享工作区，请使用 readonly 或 isolated")
@@ -1365,7 +1378,7 @@ def build_map_subagents_tool(
                                     run_settings=ctx.settings.run,
                                     model_tier=model_tier,
                                     tier_model_cache=tier_model_cache,
-                                    max_delegation_depth_override=cap_depth,
+                                    max_delegation_depth_override=limits.max_depth,
                                     specialist=specialist,
                                     display_name=f"{specialist.name} #{idx + 1}",
                                 )
@@ -1397,7 +1410,7 @@ def build_map_subagents_tool(
                                     run_settings=ctx.settings.run,
                                     model_tier=model_tier,
                                     tier_model_cache=tier_model_cache,
-                                    max_delegation_depth_override=cap_depth,
+                                    max_delegation_depth_override=limits.max_depth,
                                     source_run=parent,
                                     adhoc_prompt=prompt,
                                     adhoc_caps=caps,

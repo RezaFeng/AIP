@@ -279,7 +279,10 @@ def _build_compact_small_window_sections(prompt_groups: Sequence[str]) -> list[s
     if "task_list" in active:
         tool_hints.append("多步复杂任务用 write_plan/update_task_status 维护单步 in_progress。")
     if "sandbox" in active:
-        tool_hints.append("文件操作优先用 list_files/grep/read_file/edit_file；/input 与 /skills 只读，/workspace 可写，交付物写 /workspace/output/ 或调 present_files。")
+        tool_hints.append(
+            "文件操作优先用 list_files/grep/read_file/edit_file；"
+            "/input 与 /skills 只读，/workspace 可写，交付物写 /workspace/output/ 或调 present_files。"
+        )
     if "delegation" in active:
         tool_hints.append("仅在确需独立并行子任务时克制调用 delegate_to_agent。")
     if "progressive_loading" in active:

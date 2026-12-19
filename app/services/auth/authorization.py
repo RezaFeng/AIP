@@ -30,6 +30,7 @@ from app.models.tenant import Tenant
 from app.services.auth.delegation import (
     HARD_APPROVAL_CONSTRAINTS,
     Capability,
+    DelegationLimits,
     ToolAuthorizationDecision,
     ToolBinding,
     ToolDefinition,
@@ -47,6 +48,7 @@ from app.services.auth.delegation import (
     intersect_capability_layers,
     mcp_capability,
     memory_capability,
+    resolve_delegation_limits,
     sandbox_capability,
     tighten_authorization_decisions,
     workspace_capability,
@@ -57,6 +59,7 @@ from app.services.auth.identity import resolve_run_execution_principal
 __all__ = [
     "HARD_APPROVAL_CONSTRAINTS",
     "Capability",
+    "DelegationLimits",
     "DomainExecutionFact",
     "ResourceAuthorizationFact",
     "RunAccessTierProvider",
@@ -84,6 +87,7 @@ __all__ = [
     "register_resource_fact_resolver",
     "register_run_access_tier_provider",
     "register_run_execution_fact_provider",
+    "resolve_delegation_limits",
     "resolve_run_access_tier",
     "resolve_run_policy_facts",
     "sandbox_capability",
@@ -317,12 +321,14 @@ def _parse_explicit_capabilities(raw: Any) -> list[Capability]:
 
 
 def _build_platform_capabilities(settings: AppSettings) -> tuple[Capability, ...]:
-    """从服务端配置构造平台级安全上限 Capability 集合（沙箱计算/禁网、交付物配额、委派深度与预算）。"""
+    """从服务端配置构造平台级安全上限 Capability 集合（沙箱计算/禁网、交付物配额、委派深度与单轮/窗口独立预算）。"""
+    platform_per_window = max(1, int(settings.run.max_subagents_per_session_window))
+    platform_per_run = min(max(1, int(settings.run.max_subagents_per_turn)), platform_per_window)
     return (
         sandbox_capability(
             network_enabled=not bool(settings.code_sandbox.enable_network_deny_policy),
-            max_cpu_cores=float(settings.code_sandbox.cpus),
-            max_memory_mb=int(settings.code_sandbox.memory_mib),
+            max_cpu_cores=float(settings.code_sandbox.platform_max_cpus),
+            max_memory_mb=int(settings.code_sandbox.platform_max_memory_mib),
             max_timeout_seconds=int(settings.code_sandbox.timeout_seconds),
         ),
         artifact_capability(CapabilityOperation.READ),
@@ -334,7 +340,9 @@ def _build_platform_capabilities(settings: AppSettings) -> tuple[Capability, ...
         ),
         agent_delegation_capability(
             max_depth=max(1, int(settings.run.max_delegation_depth)),
-            max_subagent_budget=int(settings.run.max_subagents_per_turn),
+            max_children_per_run=platform_per_run,
+            max_children_per_window=platform_per_window,
+            max_subagent_budget=platform_per_window,
         ),
     )
 
@@ -353,7 +361,8 @@ class _TenantPolicySnapshot:
     artifact_max_total_bytes: int = 100 * 1024 * 1024
     artifact_max_file_count: int = 100
     max_delegation_depth: int = 2
-    max_subagent_budget: int = 5
+    max_children_per_run: int = 24
+    max_subagent_budget: int = 48
     allowed_builtin_capabilities: tuple[str, ...] | None = None
     capabilities: tuple[Capability, ...] = ()
 
@@ -382,11 +391,11 @@ async def _resolve_tenant_policy_snapshot(
     raw_net = _pick("sandbox_network_enabled")
     tenant_net = platform_net and (bool(raw_net) if isinstance(raw_net, bool) else True)
 
-    platform_cpu = float(settings.code_sandbox.cpus)
+    platform_cpu = float(settings.code_sandbox.platform_max_cpus)
     raw_cpu = _parse_optional_positive_float(_pick("sandbox_max_cpu_cores"))
     tenant_cpu = min(platform_cpu, raw_cpu) if raw_cpu is not None else platform_cpu
 
-    platform_mem = int(settings.code_sandbox.memory_mib)
+    platform_mem = int(settings.code_sandbox.platform_max_memory_mib)
     raw_mem = _parse_optional_nonneg_int(_pick("sandbox_max_memory_mb"))
     tenant_mem = min(platform_mem, raw_mem) if raw_mem is not None and raw_mem > 0 else platform_mem
 
@@ -410,9 +419,24 @@ async def _resolve_tenant_policy_snapshot(
     raw_max_depth = _parse_optional_nonneg_int(_pick("max_delegation_depth"))
     tenant_max_depth = min(platform_max_depth, raw_max_depth) if raw_max_depth is not None else platform_max_depth
 
-    platform_sub_budget = int(settings.run.max_subagents_per_turn)
+    platform_window_sub_budget = max(1, int(settings.run.max_subagents_per_session_window))
+    raw_window_budget = _parse_optional_nonneg_int(_pick("max_children_per_window"))
     raw_sub_budget = _parse_optional_nonneg_int(_pick("max_subagent_budget"))
-    tenant_sub_budget = min(platform_sub_budget, raw_sub_budget) if raw_sub_budget is not None else platform_sub_budget
+    tenant_sub_budget = platform_window_sub_budget
+    if raw_window_budget is not None:
+        tenant_sub_budget = min(tenant_sub_budget, raw_window_budget)
+    if raw_sub_budget is not None:
+        tenant_sub_budget = min(tenant_sub_budget, raw_sub_budget)
+
+    platform_per_run_budget = min(max(1, int(settings.run.max_subagents_per_turn)), platform_window_sub_budget)
+    raw_per_run_budget = _parse_optional_nonneg_int(_pick("max_children_per_run"))
+    if raw_per_run_budget is None:
+        raw_per_run_budget = _parse_optional_nonneg_int(_pick("max_subagents_per_turn"))
+    tenant_per_run_budget = (
+        min(platform_per_run_budget, raw_per_run_budget, tenant_sub_budget)
+        if raw_per_run_budget is not None
+        else min(platform_per_run_budget, tenant_sub_budget)
+    )
 
     raw_ceiling = gov.get("tool_access_tier_ceiling")
     if raw_ceiling is None:
@@ -440,6 +464,8 @@ async def _resolve_tenant_policy_snapshot(
         ),
         agent_delegation_capability(
             max_depth=tenant_max_depth,
+            max_children_per_run=tenant_per_run_budget,
+            max_children_per_window=tenant_sub_budget,
             max_subagent_budget=tenant_sub_budget,
             allowed_builtin_capabilities=tenant_allowed_builtins,
         ),
@@ -470,6 +496,7 @@ async def _resolve_tenant_policy_snapshot(
         artifact_max_total_bytes=tenant_total_bytes,
         artifact_max_file_count=tenant_file_count,
         max_delegation_depth=tenant_max_depth,
+        max_children_per_run=tenant_per_run_budget,
         max_subagent_budget=tenant_sub_budget,
         allowed_builtin_capabilities=tenant_allowed_builtins,
         capabilities=tuple(caps),
@@ -538,7 +565,14 @@ def _extract_agent_grant_narrowing(
     if len(ws_values) == len(payloads) and ws_values:
         result["workspace_mode"] = max(ws_values, key=lambda m: ws_rank.get(m, -1))
 
-    for num_key in ("max_delegation_depth", "artifact_max_file_bytes", "artifact_max_total_bytes", "artifact_max_file_count"):
+    for num_key in (
+        "max_delegation_depth",
+        "max_children_per_run",
+        "max_subagent_budget",
+        "artifact_max_file_bytes",
+        "artifact_max_total_bytes",
+        "artifact_max_file_count",
+    ):
         nums = [_parse_optional_nonneg_int(p.get(num_key)) for p in payloads]
         if all(n is not None for n in nums):
             result[num_key] = max(n for n in nums if n is not None)
@@ -704,6 +738,12 @@ async def resolve_run_policy_facts(
     effective_max_depth = tenant_snap.max_delegation_depth
     if "max_delegation_depth" in grant_narrowing:
         effective_max_depth = min(effective_max_depth, int(grant_narrowing["max_delegation_depth"]))
+    effective_window_sub_budget = tenant_snap.max_subagent_budget
+    if "max_subagent_budget" in grant_narrowing:
+        effective_window_sub_budget = min(effective_window_sub_budget, int(grant_narrowing["max_subagent_budget"]))
+    effective_per_run_sub_budget = min(tenant_snap.max_children_per_run, effective_window_sub_budget)
+    if "max_children_per_run" in grant_narrowing:
+        effective_per_run_sub_budget = min(effective_per_run_sub_budget, int(grant_narrowing["max_children_per_run"]))
     effective_sandbox_net = tenant_snap.sandbox_network_enabled and bool(grant_narrowing.get("sandbox_network_enabled", True))
     effective_file_bytes = tenant_snap.artifact_max_file_bytes
     if "artifact_max_file_bytes" in grant_narrowing:
@@ -766,7 +806,9 @@ async def resolve_run_policy_facts(
         ),
         agent_delegation_capability(
             max_depth=effective_max_depth,
-            max_subagent_budget=tenant_snap.max_subagent_budget,
+            max_children_per_run=effective_per_run_sub_budget,
+            max_children_per_window=effective_window_sub_budget,
+            max_subagent_budget=effective_window_sub_budget,
             allowed_builtin_capabilities=principal_allowed_builtins,
         ),
     )
@@ -804,7 +846,9 @@ async def resolve_run_policy_facts(
         delegation_cap_constraints.append(
             agent_delegation_capability(
                 max_depth=effective_max_depth,
-                max_subagent_budget=tenant_snap.max_subagent_budget,
+                max_children_per_run=effective_per_run_sub_budget,
+                max_children_per_window=effective_window_sub_budget,
+                max_subagent_budget=effective_window_sub_budget,
                 allowed_builtin_capabilities=tuple(sorted(delegation_caps)) if delegation_caps else None,
             )
         )

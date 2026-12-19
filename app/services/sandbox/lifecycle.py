@@ -58,6 +58,7 @@ from app.services.sandbox.mounts import (
     CommittedDeliverableBlob,
     IsolatedWorkspaceCommitResult,
     MountPlan,
+    ProvisionedSandboxContract,
     ProvisioningIdentity,
     SandboxConfigurationError,
     SandboxExecutionError,
@@ -500,6 +501,7 @@ class ManagedSandboxHandle:
     mounted_inputs: list[dict[str, str | int]] = field(default_factory=list)
     last_renewed_at: float = 0.0
     hydrated_skill_revision: int | None = None
+    provisioned_contract: ProvisionedSandboxContract | None = None
 
 
 def _base_sandbox_scope(
@@ -1411,6 +1413,18 @@ class SandboxSessionManager:
         require_network_deny = bool(
             effective_mount_plan.network_deny or active_settings.code_sandbox.enable_network_deny_policy
         )
+        required_contract = ProvisionedSandboxContract.from_mount_plan(
+            tenant_id=scope.tenant_id,
+            owner_id=scope.owner_id,
+            scope_key=scope.scope_key,
+            workspace_readonly=scope.workspace_readonly,
+            mount_plan=effective_mount_plan,
+            skill_mount_hashes=desired_mount_hashes if native_skill_mounts else None,
+            require_network_deny=require_network_deny,
+        )
+        max_allowed_cpus = float(active_settings.code_sandbox.platform_max_cpus)
+        max_allowed_memory_mib = int(active_settings.code_sandbox.platform_max_memory_mib)
+        check_skill_mounts = bool(native_skill_mounts and hydrate)
         rebuilt_workspace_archive: bytes | None = None
         rebuilt_workspace_file: Path | None = None
 
@@ -1420,34 +1434,64 @@ class SandboxSessionManager:
                 if cached_handle is not None:
                     # 轻量核对 DB 租约活性，避免外部销毁会话后继续复用失效句柄
                     async with sessions() as db:
-                        row = (await db.execute(select(SandboxLease.state, SandboxLease.sandbox_id).where(SandboxLease.id == cached_handle.lease_id))).first()
+                        row = (
+                            await db.execute(
+                                select(
+                                    SandboxLease.state,
+                                    SandboxLease.sandbox_id,
+                                    SandboxLease.provisioned_contract_json,
+                                ).where(SandboxLease.id == cached_handle.lease_id)
+                            )
+                        ).first()
                     if row is None or row[0] != SandboxLeaseState.ACTIVE or row[1] != cached_handle.compute.instance_id:
                         self._run_handles.pop(run.id, None)
                         await _release_backend_client(self._backend, cached_handle.compute)
                         cached_handle = None
-                    elif native_skill_mounts and hydrate and _extract_mounted_skill_hashes(cached_handle.synced_inputs) != desired_mount_hashes:
-                        if not persistent_ws_volumes:
-                            with suppress(Exception):
-                                rebuilt_workspace_file, rebuilt_workspace_archive = await _export_workspace_for_rebuild(
-                                    cached_handle.storage
-                                )
-                        with suppress(Exception):
-                            await cached_handle.compute.destroy()
-                        self._run_handles.pop(run.id, None)
-                        cached_handle = None
-                    elif now_mono - cached_handle.last_renewed_at >= LEASE_RENEW_THROTTLE_SECONDS:
-                        try:
-                            await _renew_backend_instance(self._backend, cached_handle.compute, ttl_seconds)
-                            now = shanghai_now(naive=True)
-                            await self._touch_active_lease(sessions, cached_handle.lease_id, now, now + timedelta(seconds=ttl_seconds))
-                            cached_handle.last_renewed_at = now_mono
-                        except Exception:
-                            self._run_handles.pop(run.id, None)
-                            await _release_backend_client(self._backend, cached_handle.compute)
-                            cached_handle = None
-                    if cached_handle is not None:
+                    else:
                         if require_network_deny:
                             await assert_compute_network_deny_satisfied(cached_handle.compute)
+                        cached_contract = cached_handle.provisioned_contract or ProvisionedSandboxContract.from_dict(
+                            row[2] if isinstance(row[2], Mapping) else None
+                        )
+                        contract_ok = (
+                            cached_contract.is_reusable_for(
+                                required_contract,
+                                max_allowed_cpus=max_allowed_cpus,
+                                max_allowed_memory_mib=max_allowed_memory_mib,
+                                check_skill_mounts=check_skill_mounts,
+                            )
+                            if cached_contract is not None
+                            else (not check_skill_mounts or _extract_mounted_skill_hashes(cached_handle.synced_inputs) == desired_mount_hashes)
+                        )
+                        if not contract_ok:
+                            logger.info(
+                                "已缓存沙箱实例不满足当前收紧/升级后的执行契约，执行受控重建 scope={} old_cpus={} max_cpus={} old_mem={} max_mem={}",
+                                scope.scope_key,
+                                cached_contract.cpus if cached_contract is not None else None,
+                                max_allowed_cpus,
+                                cached_contract.memory_mib if cached_contract is not None else None,
+                                max_allowed_memory_mib,
+                            )
+                            if not persistent_ws_volumes:
+                                with suppress(Exception):
+                                    rebuilt_workspace_file, rebuilt_workspace_archive = await _export_workspace_for_rebuild(
+                                        cached_handle.storage
+                                    )
+                            with suppress(Exception):
+                                await cached_handle.compute.destroy()
+                            self._run_handles.pop(run.id, None)
+                            cached_handle = None
+                        elif now_mono - cached_handle.last_renewed_at >= LEASE_RENEW_THROTTLE_SECONDS:
+                            try:
+                                await _renew_backend_instance(self._backend, cached_handle.compute, ttl_seconds)
+                                now = shanghai_now(naive=True)
+                                await self._touch_active_lease(sessions, cached_handle.lease_id, now, now + timedelta(seconds=ttl_seconds))
+                                cached_handle.last_renewed_at = now_mono
+                            except Exception:
+                                self._run_handles.pop(run.id, None)
+                                await _release_backend_client(self._backend, cached_handle.compute)
+                                cached_handle = None
+                    if cached_handle is not None:
                         if hydrate:
                             await self._hydrate_handle(
                                 sessions,
@@ -1528,6 +1572,7 @@ class SandboxSessionManager:
 
                 compute: ComputeInstance | None = None
                 storage: WorkspaceStorage | None = None
+                active_contract: ProvisionedSandboxContract = required_contract
                 effective_ws_scope = scope.readonly_source_scope_key or scope.scope_key
                 if existing_id and rebuilt_workspace_archive is None and rebuilt_workspace_file is None:
                     compute = await self._backend.connect(existing_id)
@@ -1544,7 +1589,50 @@ class SandboxSessionManager:
                             scope_key=effective_ws_scope,
                             lock_registry=self._path_locks,
                         )
-                        if native_skill_mounts and hydrate and _extract_mounted_skill_hashes(synced_inputs) != desired_mount_hashes:
+                        existing_contract = (
+                            ProvisionedSandboxContract.from_dict(
+                                lease.provisioned_contract_json
+                                if lease is not None and isinstance(lease.provisioned_contract_json, Mapping)
+                                else None
+                            )
+                        )
+                        if existing_contract is None:
+                            inst_plan = getattr(compute, "mount_plan", None)
+                            if isinstance(inst_plan, MountPlan) and lease is not None:
+                                existing_contract = ProvisionedSandboxContract.from_mount_plan(
+                                    tenant_id=int(lease.tenant_id),
+                                    owner_id=int(lease.owner_id),
+                                    scope_key=str(lease.scope_key),
+                                    workspace_readonly=bool(inst_plan.workspace_mount.read_only),
+                                    mount_plan=inst_plan,
+                                    skill_mount_hashes=_extract_mounted_skill_hashes(synced_inputs),
+                                )
+                        reconnect_ok = (
+                            existing_contract.is_reusable_for(
+                                required_contract,
+                                max_allowed_cpus=max_allowed_cpus,
+                                max_allowed_memory_mib=max_allowed_memory_mib,
+                                check_skill_mounts=check_skill_mounts,
+                            )
+                            if existing_contract is not None
+                            else (
+                                (not check_skill_mounts or _extract_mounted_skill_hashes(synced_inputs) == desired_mount_hashes)
+                                and max_allowed_cpus + 1e-6 >= float(CodeSandboxSettings().cpus)
+                                and max_allowed_memory_mib >= int(CodeSandboxSettings().memory_mib)
+                                and required_contract.cpus <= float(CodeSandboxSettings().cpus) + 1e-6
+                                and required_contract.memory_mib <= int(CodeSandboxSettings().memory_mib)
+                            )
+                        )
+                        if not reconnect_ok:
+                            logger.info(
+                                "重连活跃沙箱不满足收紧/升级后的执行契约，执行受控重建 scope={} lease_id={} old_cpus={} max_cpus={} old_mem={} max_mem={}",
+                                scope.scope_key,
+                                lease.id if lease is not None else None,
+                                existing_contract.cpus if existing_contract is not None else None,
+                                max_allowed_cpus,
+                                existing_contract.memory_mib if existing_contract is not None else None,
+                                max_allowed_memory_mib,
+                            )
                             if not persistent_ws_volumes:
                                 with suppress(Exception):
                                     rebuilt_workspace_file, rebuilt_workspace_archive = await _export_workspace_for_rebuild(
@@ -1555,6 +1643,8 @@ class SandboxSessionManager:
                             compute = None
                             storage = None
                         else:
+                            if existing_contract is not None:
+                                active_contract = existing_contract
                             with suppress(Exception):
                                 await _renew_backend_instance(self._backend, compute, ttl_seconds)
 
@@ -1703,6 +1793,7 @@ class SandboxSessionManager:
                             compute=created_compute,
                             has_workspace_dir=created_storage.workspace_dir is not None,
                             synced_inputs=synced_inputs,
+                            provisioned_contract=required_contract,
                             now=now,
                             expires_at=expires_at,
                         )
@@ -1713,6 +1804,7 @@ class SandboxSessionManager:
                             )
                         compute = created_compute
                         storage = created_storage
+                        active_contract = required_contract
                         lease_id = reserved_lease_id
                     except BaseException:
                         if not activated:
@@ -1769,6 +1861,7 @@ class SandboxSessionManager:
                         scope=scope,
                         compute=compute,
                         synced_inputs=synced_inputs,
+                        provisioned_contract=active_contract,
                         now=now,
                         expires_at=expires_at,
                     )
@@ -1783,6 +1876,7 @@ class SandboxSessionManager:
                     storage=storage,
                     synced_inputs=synced_inputs,
                     last_renewed_at=now_mono,
+                    provisioned_contract=active_contract,
                 )
                 self._run_handles[run.id] = handle
                 self._run_contexts[run.id] = (sessions, active_settings, scope, run)
@@ -2016,6 +2110,7 @@ class SandboxSessionManager:
         synced_inputs: dict[str, dict[str, str | int]],
         now: datetime,
         expires_at: datetime,
+        provisioned_contract: ProvisionedSandboxContract | None = None,
     ) -> bool:
         """短事务 CAS 激活：复核同一代次、临时握手令牌、不可逆归属摘要、远端实例 ID 与活跃 Attempt 写围栏。"""
         remote_sid = str(getattr(compute, "instance_id", "") or "").strip()
@@ -2054,6 +2149,8 @@ class SandboxSessionManager:
                 lease.reclaim_token = None
                 lease.reclaim_started_at = None
                 lease.synced_inputs = synced_inputs
+                if provisioned_contract is not None:
+                    lease.provisioned_contract_json = provisioned_contract.to_dict()
                 lease.last_active_at = now
                 lease.idle_expires_at = expires_at
                 if has_workspace_dir:
@@ -2287,7 +2384,9 @@ class SandboxSessionManager:
         synced_inputs: dict[str, dict[str, str | int]],
         now,
         expires_at,
+        provisioned_contract: ProvisionedSandboxContract | None = None,
     ) -> int:
+        contract_payload = provisioned_contract.to_dict() if provisioned_contract is not None else None
         for _ in range(2):
             try:
                 async with sessions.begin() as db:
@@ -2302,6 +2401,7 @@ class SandboxSessionManager:
                             sandbox_id=compute.instance_id,
                             state=SandboxLeaseState.ACTIVE,
                             synced_inputs=synced_inputs,
+                            provisioned_contract_json=contract_payload,
                             last_active_at=now,
                             idle_expires_at=expires_at,
                         )
@@ -2312,6 +2412,8 @@ class SandboxSessionManager:
                         lease.sandbox_id = compute.instance_id
                         lease.state = SandboxLeaseState.ACTIVE
                         lease.synced_inputs = synced_inputs
+                        if contract_payload is not None and lease.provisioned_contract_json is None:
+                            lease.provisioned_contract_json = contract_payload
                         lease.last_active_at = now
                         lease.idle_expires_at = expires_at
                     return int(lease.id)

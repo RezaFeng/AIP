@@ -1,15 +1,16 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
-from pydantic_ai.messages import ModelResponse
+from pydantic_ai.messages import ModelMessage, ModelResponse
 from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.core.context_budget import ContextFragment, ContextLayer, DEFAULT_CONTEXT_WINDOW, estimate_tokens
 from app.core.custom_exception import CustomException
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.artifact import ArtifactVisibility
@@ -30,6 +31,7 @@ from app.schemas.agent_session import (
     SessionUpdateIn,
 )
 from app.schemas.blackboard import build_topic_digest_payload
+from app.schemas.task_list import merge_session_task_ledger, render_task_ledger_l2_anchor
 from app.services.agents.service import (
     agent_requires_tools,
     can_invoke_agent,
@@ -60,6 +62,8 @@ from app.services.runtime.contracts import (
     register_checkpoint_pointer_store,
     register_run_completion_hook,
     register_session_supervision_cancel_hook,
+    register_task_ledger_sync_hook,
+    register_wire_request_enricher,
 )
 from app.services.runtime.lifecycle import (
     TERMINAL_STATES,
@@ -594,6 +598,76 @@ async def _personal_session_run_completion_hook(
     await db.flush()
 
 
+async def _sync_session_task_ledger_hook(
+    db: AsyncSession,
+    run_id: str,
+    snapshot: Mapping[str, Any],
+) -> None:
+    """将主运行 AgentRun.task_list 实时归并到会话级长期任务档案 AgentSession.task_ledger_json。"""
+    run = await db.get(AgentRun, run_id)
+    if run is None or run.session_id is None or run.parent_run_id is not None or run.is_deleted != 0:
+        return
+    session = await db.scalar(
+        select(AgentSession).where(
+            AgentSession.id == run.session_id,
+            AgentSession.is_deleted == 0,
+        )
+    )
+    if session is None:
+        return
+    merged = merge_session_task_ledger(
+        session.task_ledger_json if isinstance(session.task_ledger_json, Mapping) else None,
+        snapshot,
+    )
+    if merged is not None:
+        session.task_ledger_json = merged
+        await db.flush()
+
+
+class _SessionTaskLedgerWireEnricher:
+    """以 L2 锚点向出站模型请求注入独立于消息历史的持久化任务进度档案（跨多轮 L3 压缩保持目标与进度不丢失）。"""
+
+    async def provide_fragments(
+        self,
+        run: AgentRun,
+        messages: Sequence[ModelMessage],
+        *,
+        context_window: int | None,
+    ) -> list[ContextFragment]:
+        del messages
+        if not isinstance(run.task_list, Mapping):
+            return []
+        effective_window = (
+            int(context_window)
+            if context_window is not None and int(context_window) > 0
+            else DEFAULT_CONTEXT_WINDOW
+        )
+        anchor_budget = min(768, max(160, int(effective_window * 0.12)))
+        rendered = render_task_ledger_l2_anchor(run.task_list, max_tokens=anchor_budget)
+        if not rendered:
+            return []
+        rev = int(run.task_list.get("revision") or 1)
+        scope_id = run.session_id or run.id
+        return [
+            ContextFragment(
+                fragment_id=f"task_ledger:{scope_id}",
+                layer=ContextLayer.L2,
+                source_type="task_ledger",
+                content=rendered,
+                visibility_scope=f"tenant:{int(run.tenant_id)}",
+                source_version=f"r{rev}",
+                estimated_tokens=estimate_tokens(rendered),
+                source_id=str(scope_id),
+                label="持久化任务进度档案",
+                header="以下是当前任务独立持久化的目标、约束、计划进度、关键决策与证据档案（L2 状态锚点，供续跑对齐）：",
+                metadata={"run_id": run.id, "revision": rev},
+            )
+        ]
+
+
+_SESSION_TASK_LEDGER_WIRE_ENRICHER = _SessionTaskLedgerWireEnricher()
+
+
 def register_session_plugins() -> None:
     register_checkpoint_pointer_store(SESSION_PLUGIN_NAME, _SessionCheckpointPointerStore())
     register_approval_policy_store(SESSION_PLUGIN_NAME, _SessionApprovalPolicyStore())
@@ -601,6 +675,8 @@ def register_session_plugins() -> None:
     register_project_delete_listener(SESSION_PLUGIN_NAME, _on_project_deleted)
     register_run_completion_hook(SESSION_PLUGIN_NAME, _personal_session_run_completion_hook)
     register_session_supervision_cancel_hook(SESSION_PLUGIN_NAME, cancel_session_supervision_tree_by_id)
+    register_task_ledger_sync_hook(SESSION_PLUGIN_NAME, _sync_session_task_ledger_hook)
+    register_wire_request_enricher(SESSION_PLUGIN_NAME, _SESSION_TASK_LEDGER_WIRE_ENRICHER)
 
 
 def session_model_conflict(reason: SessionModelReason, detail: str, *, version: int | None = None) -> CustomException:

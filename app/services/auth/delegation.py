@@ -70,6 +70,8 @@ _NUMERIC_MIN_KEYS: frozenset[str] = frozenset(
         "max_file_count",
         "max_files",
         "max_depth",
+        "max_children_per_run",
+        "max_children_per_window",
         "max_subagent_budget",
     }
 )
@@ -234,6 +236,8 @@ def agent_delegation_capability(
     max_depth: int | None = None,
     allowed_target_agent_ids: Sequence[int] | None = None,
     allowed_builtin_capabilities: Sequence[str] | None = None,
+    max_children_per_run: int | None = None,
+    max_children_per_window: int | None = None,
     max_subagent_budget: int | None = None,
 ) -> Capability:
     return Capability.of(
@@ -250,6 +254,8 @@ def agent_delegation_capability(
             if allowed_builtin_capabilities is not None
             else None
         ),
+        max_children_per_run=max_children_per_run,
+        max_children_per_window=max_children_per_window,
         max_subagent_budget=max_subagent_budget,
     )
 
@@ -539,6 +545,157 @@ class ToolPolicyFacts:
     sandbox_max_memory_mb: int | None = None
     artifact_max_file_bytes: int | None = None
     artifact_max_total_bytes: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class DelegationLimits:
+    """经平台配置、租户策略、主体授权与当前调用能力单调收窄后的强类型子代理委派约束。"""
+
+    max_depth: int
+    max_children_per_run: int
+    max_children_per_window: int
+    allowed_builtin_capabilities: frozenset[str] | None = None
+    allowed_target_agent_ids: frozenset[int] | None = None
+    explicit_zero_budget: bool = False
+
+    @property
+    def is_exhausted(self) -> bool:
+        return (
+            self.explicit_zero_budget
+            or self.max_depth <= 0
+            or self.max_children_per_run <= 0
+            or self.max_children_per_window <= 0
+        )
+
+
+def _narrow_delegation_limits_from_capability(
+    cap: Capability,
+    *,
+    max_depth: int,
+    max_children_per_run: int,
+    max_children_per_window: int,
+    allowed_builtins: frozenset[str] | None,
+    allowed_targets: frozenset[int] | None,
+    explicit_zero_budget: bool,
+) -> tuple[int, int, int, frozenset[str] | None, frozenset[int] | None, bool]:
+    if cap.resource != CapabilityResource.AGENT or cap.operation != CapabilityOperation.DELEGATE:
+        return (
+            max_depth,
+            max_children_per_run,
+            max_children_per_window,
+            allowed_builtins,
+            allowed_targets,
+            explicit_zero_budget,
+        )
+    cmap = cap.constraint_map()
+    raw_d = cmap.get("max_depth")
+    if isinstance(raw_d, int) and not isinstance(raw_d, bool):
+        max_depth = min(max_depth, max(0, int(raw_d)))
+    raw_per_run = cmap.get("max_children_per_run")
+    if isinstance(raw_per_run, int) and not isinstance(raw_per_run, bool):
+        per_run_val = max(0, int(raw_per_run))
+        max_children_per_run = min(max_children_per_run, per_run_val)
+        if per_run_val <= 0:
+            explicit_zero_budget = True
+    raw_per_win = cmap.get("max_children_per_window")
+    if isinstance(raw_per_win, int) and not isinstance(raw_per_win, bool):
+        per_win_val = max(0, int(raw_per_win))
+        max_children_per_window = min(max_children_per_window, per_win_val)
+        max_children_per_run = min(max_children_per_run, max_children_per_window)
+        if per_win_val <= 0:
+            explicit_zero_budget = True
+    raw_budget = cmap.get("max_subagent_budget")
+    if isinstance(raw_budget, int) and not isinstance(raw_budget, bool):
+        budget_val = max(0, int(raw_budget))
+        max_children_per_window = min(max_children_per_window, budget_val)
+        max_children_per_run = min(max_children_per_run, max_children_per_window)
+        if budget_val <= 0:
+            explicit_zero_budget = True
+    raw_builtins = cmap.get("allowed_builtin_capabilities")
+    if isinstance(raw_builtins, (list, tuple, set, frozenset)):
+        bset = frozenset(str(x) for x in raw_builtins if str(x).strip())
+        allowed_builtins = bset if allowed_builtins is None else (allowed_builtins & bset)
+    raw_targets = cmap.get("allowed_target_agent_ids")
+    if isinstance(raw_targets, (list, tuple, set, frozenset)):
+        tset = frozenset(int(x) for x in raw_targets if isinstance(x, int) and not isinstance(x, bool))
+        allowed_targets = tset if allowed_targets is None else (allowed_targets & tset)
+    return (
+        max_depth,
+        max_children_per_run,
+        max_children_per_window,
+        allowed_builtins,
+        allowed_targets,
+        explicit_zero_budget,
+    )
+
+
+def resolve_delegation_limits(
+    *,
+    max_delegation_depth: int = 2,
+    max_subagents_per_turn: int = 24,
+    max_subagents_per_session_window: int = 48,
+    policy_facts: ToolPolicyFacts | None = None,
+    authorized_capability: Capability | None = None,
+    explicit_max_depth: int | None = None,
+) -> DelegationLimits:
+    """单一真相源计算子代理委派强类型限制（分别独立收窄单主 Run 上限与整个人类轮次窗口上限）。"""
+    depth = max(1, int(max_delegation_depth))
+    per_window = max(1, int(max_subagents_per_session_window))
+    per_run = min(max(1, int(max_subagents_per_turn)), per_window)
+    allowed_builtins: frozenset[str] | None = None
+    allowed_targets: frozenset[int] | None = None
+    explicit_zero_budget = False
+
+    if explicit_max_depth is not None:
+        depth = min(depth, max(0, int(explicit_max_depth)))
+
+    if policy_facts is not None:
+        if isinstance(policy_facts.max_delegation_depth, int) and not isinstance(
+            policy_facts.max_delegation_depth, bool
+        ):
+            depth = min(depth, max(0, int(policy_facts.max_delegation_depth)))
+        if policy_facts.delegation_capabilities is not None:
+            allowed_builtins = frozenset(policy_facts.delegation_capabilities)
+        for layer in (
+            policy_facts.platform_capabilities,
+            policy_facts.tenant_capabilities,
+            policy_facts.principal_capabilities,
+            policy_facts.delegation_capability_constraints,
+        ):
+            for cap in layer:
+                depth, per_run, per_window, allowed_builtins, allowed_targets, explicit_zero_budget = (
+                    _narrow_delegation_limits_from_capability(
+                        cap,
+                        max_depth=depth,
+                        max_children_per_run=per_run,
+                        max_children_per_window=per_window,
+                        allowed_builtins=allowed_builtins,
+                        allowed_targets=allowed_targets,
+                        explicit_zero_budget=explicit_zero_budget,
+                    )
+                )
+
+    if authorized_capability is not None:
+        depth, per_run, per_window, allowed_builtins, allowed_targets, explicit_zero_budget = (
+            _narrow_delegation_limits_from_capability(
+                authorized_capability,
+                max_depth=depth,
+                max_children_per_run=per_run,
+                max_children_per_window=per_window,
+                allowed_builtins=allowed_builtins,
+                allowed_targets=allowed_targets,
+                explicit_zero_budget=explicit_zero_budget,
+            )
+        )
+
+    return DelegationLimits(
+        max_depth=depth,
+        max_children_per_run=per_run,
+        max_children_per_window=per_window,
+        allowed_builtin_capabilities=allowed_builtins,
+        allowed_target_agent_ids=allowed_targets,
+        explicit_zero_budget=explicit_zero_budget,
+    )
 
 
 def infer_tool_capability(

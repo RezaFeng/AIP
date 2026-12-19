@@ -28,7 +28,7 @@ from app.core.enums.run import (
     SessionModelReason,
     SessionSubmissionReason,
 )
-from app.core.enums.tool import BuiltinCapability, CapabilityOperation, CapabilityResource
+from app.core.enums.tool import BuiltinCapability
 from app.core.registry import PluginSlot, assert_plugin_registries_mutable
 from app.core.settings import AppSettings, ArtifactStorageSettings, McpSettings, RunRuntimeSettings
 from app.core.tenant import require_current_tenant_id
@@ -53,7 +53,12 @@ from app.services.agents.service import (
     project_agent_for_consumer,
     render_agent_prompt,
 )
-from app.services.auth.authorization import resolve_run_policy_facts
+from app.services.auth.authorization import (
+    DelegationLimits,
+    ToolPolicyFacts,
+    resolve_delegation_limits,
+    resolve_run_policy_facts,
+)
 from app.services.auth.grants import resolve_principal_context
 from app.services.artifacts.access import load_accessible_artifacts_by_ids
 from app.services.artifacts.codecs import ArtifactConflictError, ArtifactError, ArtifactNotFoundError, ArtifactTooLargeError
@@ -150,8 +155,8 @@ from app.services.sessions.subagent_tools import (
     build_delegation_tool,
     build_map_subagents_tool,
     build_send_message_to_subagent_tool,
-    extract_delegation_capability_constraints,
     format_delegation_resume_result,
+    resolve_tool_context_delegation_limits,
 )
 from app.services.skills.bindings import copy_run_skills, list_authorized_agent_skill_summaries, snapshot_run_skills
 from app.services.tools.execution import link_run_task_metadata
@@ -1283,31 +1288,20 @@ async def _resolve_child_input_artifacts(
     return merged, explicit_arts
 
 
-def _narrow_delegation_constraints_from_facts(facts: Any) -> tuple[int | None, int | None]:
-    """从 ToolPolicyFacts 提取经租户/主体/委托链收窄后的 `(min_max_depth, min_max_subagent_budget)`。"""
-    if facts is None:
-        return None, None
-    min_depth: int | None = None
-    min_budget: int | None = None
-    raw_f_depth = getattr(facts, "max_delegation_depth", None)
-    if isinstance(raw_f_depth, int) and not isinstance(raw_f_depth, bool):
-        min_depth = max(0, raw_f_depth)
-    for attr in ("tenant_capabilities", "principal_capabilities", "delegation_capability_constraints"):
-        for cap in getattr(facts, attr, ()) or ():
-            if (
-                getattr(cap, "resource", None) == CapabilityResource.AGENT
-                and getattr(cap, "operation", None) == CapabilityOperation.DELEGATE
-            ):
-                cmap = cap.constraint_map()
-                raw_d = cmap.get("max_depth")
-                if isinstance(raw_d, int) and not isinstance(raw_d, bool):
-                    d_val = max(0, raw_d)
-                    min_depth = d_val if min_depth is None else min(min_depth, d_val)
-                raw_b = cmap.get("max_subagent_budget")
-                if isinstance(raw_b, int) and not isinstance(raw_b, bool):
-                    b_val = max(0, raw_b)
-                    min_budget = b_val if min_budget is None else min(min_budget, b_val)
-    return min_depth, min_budget
+def _resolve_facts_delegation_limits(
+    facts: ToolPolicyFacts | None,
+    *,
+    run_settings: RunRuntimeSettings | None = None,
+    explicit_max_depth: int | None = None,
+) -> DelegationLimits:
+    cfg = run_settings if run_settings is not None else RunRuntimeSettings()
+    return resolve_delegation_limits(
+        max_delegation_depth=cfg.max_delegation_depth,
+        max_subagents_per_turn=cfg.max_subagents_per_turn,
+        max_subagents_per_session_window=cfg.max_subagents_per_session_window,
+        policy_facts=facts,
+        explicit_max_depth=explicit_max_depth,
+    )
 
 
 async def _resolve_effective_max_delegation_depth(
@@ -1317,7 +1311,7 @@ async def _resolve_effective_max_delegation_depth(
     settings: AppSettings | None = None,
     run_settings: RunRuntimeSettings | None = None,
     capability_max_depth: int | None = None,
-    policy_facts: Any = None,
+    policy_facts: ToolPolicyFacts | None = None,
 ) -> int:
     """单调收窄计算当前运行及全部祖先委派链的有效最大深度（平台 ∩ 租户 ∩ 祖先 ResourceGrant ∩ AuthorizedInvocation.capability）。"""
     effective_run_settings = (
@@ -1326,12 +1320,12 @@ async def _resolve_effective_max_delegation_depth(
         else (run_settings if run_settings is not None else RunRuntimeSettings())
     )
     effective_app_settings = settings if settings is not None else AppSettings(run=effective_run_settings)
-    max_depth = max(1, int(effective_run_settings.max_delegation_depth))
-    if capability_max_depth is not None:
-        max_depth = min(max_depth, max(0, int(capability_max_depth)))
-    fact_depth, _ = _narrow_delegation_constraints_from_facts(policy_facts)
-    if fact_depth is not None:
-        max_depth = min(max_depth, fact_depth)
+    base_limits = _resolve_facts_delegation_limits(
+        policy_facts,
+        run_settings=effective_run_settings,
+        explicit_max_depth=capability_max_depth,
+    )
+    max_depth = base_limits.max_depth
 
     seen_ids: set[str] = set()
     cur: AgentRun | None = run
@@ -1345,9 +1339,8 @@ async def _resolve_effective_max_delegation_depth(
             settings=effective_app_settings,
             skip_agent_access=True,
         )
-        cur_depth, _ = _narrow_delegation_constraints_from_facts(cur_facts)
-        if cur_depth is not None:
-            max_depth = min(max_depth, cur_depth)
+        cur_limits = _resolve_facts_delegation_limits(cur_facts, run_settings=effective_run_settings)
+        max_depth = min(max_depth, cur_limits.max_depth)
         if not cur.parent_run_id:
             break
         cur = await db.get(AgentRun, cur.parent_run_id)
@@ -1759,17 +1752,15 @@ async def _require_active_parent_run(
     if require_delegation_depth:
         if p.parent_run_id is not None and BuiltinCapability.SUBAGENT_DELEGATION.value not in (p.agent_builtin_capabilities or ()):
             raise ModelRetry(error_detail)
-        _, cap_depth = extract_delegation_capability_constraints(context)
-        merged_cap_depth = (
-            min(cap_depth, effective_max_depth)
-            if cap_depth is not None and effective_max_depth is not None
-            else (effective_max_depth if effective_max_depth is not None else cap_depth)
+        ctx_limits = resolve_tool_context_delegation_limits(
+            context,
+            explicit_max_depth=effective_max_depth,
         )
         max_depth = await _resolve_effective_max_delegation_depth(
             db,
             p,
             settings=context.settings,
-            capability_max_depth=merged_cap_depth,
+            capability_max_depth=ctx_limits.max_depth,
         )
         if await compute_run_delegation_depth(db, p) >= max_depth:
             raise ModelRetry(f"当前任务监督树深度已达上限（max_delegation_depth={max_depth}），禁止继续向下委派")
@@ -1794,13 +1785,13 @@ async def _resolve_delegation_scope(
     if run.agent_id is not None and not has_delegation_cap:
         return None
     context_settings = getattr(context, "settings", None)
-    policy_facts = getattr(context, "policy_facts", None)
-    _, fact_budget = _narrow_delegation_constraints_from_facts(policy_facts)
-    if fact_budget is not None and fact_budget <= 0:
-        return None
+    policy_facts: ToolPolicyFacts | None = getattr(context, "policy_facts", None)
     run_settings: RunRuntimeSettings = (
         context_settings.run if context_settings is not None and context_settings.run is not None else RunRuntimeSettings()
     )
+    facts_limits = _resolve_facts_delegation_limits(policy_facts, run_settings=run_settings)
+    if facts_limits.is_exhausted:
+        return None
     max_depth = await _resolve_effective_max_delegation_depth(
         db,
         run,

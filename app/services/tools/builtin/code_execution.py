@@ -1,6 +1,5 @@
 import asyncio
 from collections.abc import Sequence
-from contextlib import suppress
 from dataclasses import replace
 import json
 from typing import Any

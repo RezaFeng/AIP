@@ -55,7 +55,6 @@ from app.services.sessions.delegation import (
 from app.services.sessions.inbox import (
     INBOX_SOURCE_SUBAGENT_TERMINAL,
     INBOX_SOURCE_WORKSPACE_TASK_TERMINAL,
-    INBOX_STATE_CONSUMED,
     INBOX_STATE_DISPATCHED,
     INBOX_STATE_PENDING,
     claim_due_session_inbox_batch,

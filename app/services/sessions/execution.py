@@ -17,6 +17,7 @@ from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, AgentRunMessage, RunInterrupt
 from app.models.session import AgentSession, SessionInboxEvent
 from app.schemas.agent_session import SessionRunCreateIn
+from app.schemas.task_list import prepare_inherited_task_list
 from app.services.agents.service import (
     agent_requires_tools,
     can_invoke_agent,
@@ -469,6 +470,10 @@ async def create_session_run(
             allow_thread_queue=allow_thread_queue,
             run_settings=active_run,
         )
+        if run.task_list is None and isinstance(session.task_ledger_json, dict):
+            seeded_ledger = prepare_inherited_task_list(session.task_ledger_json, RunState.COMPLETED)
+            if seeded_ledger is not None:
+                run.task_list = seeded_ledger
         run.ag_ui_run_id = protocol_run_id
         if protocol_user_message_id is not None:
             user_message = await db.scalar(select(AgentRunMessage).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == MessageRole.USER))

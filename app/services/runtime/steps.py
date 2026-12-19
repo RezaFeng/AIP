@@ -73,7 +73,6 @@ from sqlalchemy.sql import ColumnElement
 
 from app.core.context_budget import (
     DEFAULT_COMPACTION_POLICY,
-    DEFAULT_CONTEXT_WINDOW,
     ContextAssemblyReport,
     ContextFragment,
     ContextLayer,

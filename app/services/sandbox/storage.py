@@ -34,6 +34,7 @@ from app.services.sandbox.mounts import (
     SandboxSkillMount,
     WorkspaceCommitResult,
     WorkspaceOutputConflictError,
+    WorkspaceQuotaExceededError,
     WorkspaceVersionConflictError,
     build_safe_tar_gz,
     current_sandbox_node_id,

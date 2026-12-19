@@ -1256,7 +1256,7 @@ class GatewayModel(Model):
         finally:
             stream_tokens = 0
             with suppress(Exception):
-                u = streamed.usage()
+                u = streamed.usage
                 stream_tokens = int(getattr(u, "total_tokens", 0) or 0) or (
                     int(getattr(u, "input_tokens", 0) or 0) + int(getattr(u, "output_tokens", 0) or 0)
                 )

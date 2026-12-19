@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping, Sequence
 from datetime import timedelta
+import json
 import re
 from typing import Any
 import weakref
@@ -25,7 +26,11 @@ from app.core.enums.run import InterruptKind, RunCallKind, RunState, TaskItemSta
 from app.core.enums.tool import RecoveryPolicy, ToolActionDomain, ToolEffect
 from app.models.base import shanghai_now
 from app.models.run import AgentRun
-from app.schemas.task_list import validate_task_dag
+from app.schemas.task_list import (
+    extract_task_ledger_context,
+    merge_task_ledger_context,
+    validate_task_dag,
+)
 from app.services.auth.delegation import ToolDefinition, ToolSearchMetadata
 from app.core.execution import (
     AttemptRef,
@@ -58,6 +63,7 @@ from app.services.tools.definitions import (
 )
 
 SLEEP_EXECUTION_TOOL = "sleep_execution"
+UPDATE_TASK_CONTEXT_TOOL = "update_task_context"
 _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
 
@@ -155,6 +161,7 @@ class RunPlanStore:
         self._redis_enabled = redis_enabled
         self._revision = int(initial_snapshot.get("revision") or 0) if isinstance(initial_snapshot, dict) else 0
         self._item_meta: dict[str, dict[str, list[str]]] = self._extract_item_meta(initial_snapshot)
+        self._context: dict[str, Any] = extract_task_ledger_context(initial_snapshot)
         self._items: list[PlanItem] = self._hydrate(initial_snapshot)
         # 单 Run 进程内串行锁：防止同一轮模型并发调用 update_task_status 等计划工具时乱序覆盖 revision / task_list。
         self._lock = asyncio.Lock()
@@ -248,7 +255,41 @@ class RunPlanStore:
             return
         self._revision = int(snapshot.get("revision") or self._revision)
         self._item_meta = self._extract_item_meta(snapshot)
+        self._context = merge_task_ledger_context(self._context, snapshot)
         self._items = self._hydrate(snapshot)
+
+    def get_context(self) -> dict[str, Any]:
+        return extract_task_ledger_context(self._context)
+
+    async def update_context(
+        self,
+        *,
+        objective: str | None = None,
+        constraints: Sequence[str] | None = None,
+        acceptance_criteria: Sequence[str] | None = None,
+        decisions: Sequence[str] | None = None,
+        evidence: Sequence[Mapping[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """更新独立于消息历史的长期任务目标、业务约束、验收条件、已确认决策与证据引用。"""
+        async with self._lock:
+            patch: dict[str, Any] = {}
+            if objective is not None and objective.strip():
+                patch["objective"] = objective.strip()
+            if constraints is not None:
+                patch["constraints"] = self._clean_str_list(constraints)
+            if acceptance_criteria is not None:
+                patch["acceptance_criteria"] = self._clean_str_list(acceptance_criteria)
+            if decisions is not None:
+                patch["decisions"] = self._clean_str_list(decisions)
+            if evidence is not None:
+                patch["evidence"] = list(evidence)
+            self._context = merge_task_ledger_context(self._context, patch)
+            if constraints is not None and not patch["constraints"]:
+                self._context.pop("constraints", None)
+            if acceptance_criteria is not None and not patch["acceptance_criteria"]:
+                self._context.pop("acceptance_criteria", None)
+            await self._persist()
+            return self.get_context()
 
     def get_item_metadata(self, item_id: str) -> dict[str, list[str]]:
         entry = self._item_meta.get(item_id) or {}
@@ -323,11 +364,13 @@ class RunPlanStore:
                         "deliverable_artifact_ids": deliverables,
                     }
             self._item_meta = merged_meta
+            self._context = merge_task_ledger_context(db_snapshot, self._context)
             next_revision = max(self._revision, db_revision) + 1
             snapshot = {
                 "version": 1,
                 "revision": next_revision,
                 "items": [self._serialize_item(item) for item in self._items],
+                **self._context,
             }
             await get_run_task_list_store().persist_run_task_list(db, self._run_id, self._attempt, snapshot)
             self._revision = next_revision
@@ -537,12 +580,85 @@ PLANNING_TOOL_DESCRIPTIONS: dict[str, str] = {
 }
 
 
+class _TaskEvidenceEntryIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    summary: str = Field(min_length=1, max_length=500, description="已核实的关键证据摘要或数据结论")
+    source: str | None = Field(default=None, max_length=256, description="证据来源文件、路径或外部标识")
+    artifact_id: str | None = Field(default=None, max_length=64, description="关联的不可变交付物或归档 Artifact ID")
+
+
+class _UpdateTaskContextArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    objective: str | None = Field(default=None, max_length=800, description="长期任务最终业务目标")
+    constraints: list[str] | None = Field(default=None, max_length=16, description="必须持续遵守的业务约束列表")
+    acceptance_criteria: list[str] | None = Field(default=None, max_length=16, description="长期任务验收条件列表")
+    decisions: list[str] | None = Field(default=None, max_length=16, description="新增或已确认的关键决策（自动去重归并）")
+    evidence: list[_TaskEvidenceEntryIn] | None = Field(
+        default=None,
+        max_length=16,
+        description="新增的关键证据与交付物引用（自动去重归并）",
+    )
+
+
+def make_update_task_context_tool(context: ToolContext) -> Tool[Any]:
+    async def update_task_context(ctx: ToolContext, args: dict[str, Any]) -> str:
+        store = get_active_plan_store(ctx.run_id)
+        if store is None:
+            async with ctx.sessions() as db:
+                current = await db.get(AgentRun, ctx.run_id)
+            if current is None:
+                raise ModelRetry("当前运行不存在，无法更新长期任务档案")
+            store = RunPlanStore(
+                ctx.sessions,
+                ctx.run_id,
+                attempt_from_run(current) if current.lease_token else None,
+                initial_snapshot=current.task_list if isinstance(current.task_list, dict) else None,
+                redis_enabled=ctx.settings.run.redis_enabled,
+            )
+        raw_evidence = args.get("evidence")
+        ev_dicts = (
+            [item.model_dump(exclude_none=True) if isinstance(item, BaseModel) else dict(item) for item in raw_evidence]
+            if isinstance(raw_evidence, list)
+            else None
+        )
+        updated_ctx = await store.update_context(
+            objective=args.get("objective"),
+            constraints=args.get("constraints"),
+            acceptance_criteria=args.get("acceptance_criteria"),
+            decisions=args.get("decisions"),
+            evidence=ev_dicts,
+        )
+        return json.dumps({"ok": True, "task_context": updated_ctx}, ensure_ascii=False)
+
+    desc = (
+        "记录或增量更新独立于对话消息历史的长期任务进度档案（最终目标 objective、业务约束 constraints、"
+        "验收条件 acceptance_criteria、已确认决策 decisions、关键证据与交付物引用 evidence）。"
+        "写入后自动沉淀至会话持久化账本并以 L2 锚点常驻上下文，跨多轮压缩与异步唤醒不丢失。"
+    )
+    return make_native_tool(
+        name=UPDATE_TASK_CONTEXT_TOOL,
+        description=desc,
+        handler=update_task_context,
+        args_model=_UpdateTaskContextArgs,
+        base_context=context,
+    )
+
+
 class _NativePlanningToolSource:
     catalog_entries: tuple[ToolCatalogEntry, ...] = (
         ToolCatalogEntry(
             model_name="write_plan",
             display_name="规划任务清单",
             description="在复杂多步骤任务中创建并实时同步结构化 DAG 执行计划",
+            tier="system",
+            prompt_group="task_list",
+        ),
+        ToolCatalogEntry(
+            model_name=UPDATE_TASK_CONTEXT_TOOL,
+            display_name="更新长期任务档案",
+            description="记录长期任务目标、业务约束、验收条件、已确认决策与证据引用（跨压缩与唤醒持久保留）",
             tier="system",
             prompt_group="task_list",
         ),
@@ -563,7 +679,7 @@ class _NativePlanningToolSource:
     async def specs(self, _db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
         if not supports_tools(context.model):
             return ()
-        return tuple(
+        plan_specs = tuple(
             build_tool_spec(
                 ToolDefinition(
                     name=tool_name,
@@ -587,6 +703,28 @@ class _NativePlanningToolSource:
             )
             for tool_name in _PLANNING_TOOL_NAMES
         )
+        ledger_spec = build_tool_spec(
+            ToolDefinition(
+                name=UPDATE_TASK_CONTEXT_TOOL,
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.SAFE,
+                call_kind=RunCallKind.PLAN,
+                display_name="长期任务档案",
+                prompt_group="task_list",
+                consumes_tool_budget=False,
+                uses_execution_slot=False,
+                control_plane=True,
+                action_domain=ToolActionDomain.CONTROL_PLANE,
+            ),
+            factory=make_update_task_context_tool,
+            enabled=lambda current: current.id == run.id,
+            run=run,
+            facts=context.policy_facts,
+            resource_type="plan",
+            resource_id=run.id,
+            require_active_on_resolve=False,
+        )
+        return (*plan_specs, ledger_spec)
 
 
     async def close_run(self, run_id: str) -> None:

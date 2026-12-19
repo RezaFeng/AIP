@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 import hashlib
 import io
@@ -74,6 +74,12 @@ class WorkspaceOutputConflictError(ValueError):
     def __init__(self, message: str, *, conflict_paths: Sequence[str]) -> None:
         super().__init__(message)
         self.conflict_paths = tuple(conflict_paths)
+
+
+class WorkspaceQuotaExceededError(ValueError):
+    """工作区单批或累计文件数量/字节容量超过上限。"""
+
+    pass
 
 
 class WorkspaceUnrecoverableError(SandboxExecutionError):
@@ -526,7 +532,7 @@ def narrow_code_sandbox_settings(
         else float(settings.cpus)
     )
     effective_heavy_cpus = (
-        min(float(settings.heavy_cpus), effective_cpus)
+        min(float(settings.heavy_cpus), float(constraints.max_cpu_cores))
         if constraints.max_cpu_cores is not None and float(constraints.max_cpu_cores) > 0
         else float(settings.heavy_cpus)
     )
@@ -536,7 +542,7 @@ def narrow_code_sandbox_settings(
         else int(settings.memory_mib)
     )
     effective_heavy_memory_mib = (
-        min(int(settings.heavy_memory_mib), effective_memory_mib)
+        min(int(settings.heavy_memory_mib), int(constraints.max_memory_mb))
         if constraints.max_memory_mb is not None and int(constraints.max_memory_mb) > 0
         else int(settings.heavy_memory_mib)
     )
@@ -549,6 +555,123 @@ def narrow_code_sandbox_settings(
         memory_mib=effective_memory_mib,
         heavy_memory_mib=effective_heavy_memory_mib,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class ProvisionedSandboxContract:
+    """沙箱计算实例创建时固化的执行契约快照，用于句柄缓存与跨轮重连时的完整收紧核验。"""
+
+    tenant_id: int
+    owner_id: int
+    scope_key: str
+    workspace_readonly: bool
+    network_deny: bool
+    cpus: float
+    memory_mib: int
+    skill_mount_hashes: tuple[tuple[str, str], ...] = ()
+
+    @classmethod
+    def from_mount_plan(
+        cls,
+        *,
+        tenant_id: int,
+        owner_id: int,
+        scope_key: str,
+        workspace_readonly: bool,
+        mount_plan: MountPlan,
+        skill_mount_hashes: Mapping[str, str] | None = None,
+        require_network_deny: bool | None = None,
+    ) -> ProvisionedSandboxContract:
+        frozen_hashes = (
+            tuple(sorted((str(k), str(v)) for k, v in skill_mount_hashes.items()))
+            if skill_mount_hashes
+            else ()
+        )
+        net_deny = (
+            bool(require_network_deny)
+            if require_network_deny is not None
+            else bool(mount_plan.network_deny)
+        )
+        return cls(
+            tenant_id=int(tenant_id),
+            owner_id=int(owner_id),
+            scope_key=str(scope_key),
+            workspace_readonly=bool(workspace_readonly),
+            network_deny=net_deny,
+            cpus=float(mount_plan.resource_spec.cpus),
+            memory_mib=int(mount_plan.resource_spec.memory_mib),
+            skill_mount_hashes=frozen_hashes,
+        )
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any] | None) -> ProvisionedSandboxContract | None:
+        if not isinstance(raw, Mapping):
+            return None
+        try:
+            tenant_id = int(raw["tenant_id"])
+            owner_id = int(raw["owner_id"])
+            scope_key = str(raw["scope_key"] or "").strip()
+            cpus = float(raw["cpus"])
+            memory_mib = int(raw["memory_mib"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if not scope_key or cpus <= 0 or memory_mib <= 0:
+            return None
+        raw_hashes = raw.get("skill_mount_hashes")
+        frozen_hashes: tuple[tuple[str, str], ...] = ()
+        if isinstance(raw_hashes, Mapping):
+            frozen_hashes = tuple(sorted((str(k), str(v)) for k, v in raw_hashes.items()))
+        return cls(
+            tenant_id=tenant_id,
+            owner_id=owner_id,
+            scope_key=scope_key,
+            workspace_readonly=bool(raw.get("workspace_readonly", False)),
+            network_deny=bool(raw.get("network_deny", False)),
+            cpus=cpus,
+            memory_mib=memory_mib,
+            skill_mount_hashes=frozen_hashes,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "tenant_id": self.tenant_id,
+            "owner_id": self.owner_id,
+            "scope_key": self.scope_key,
+            "workspace_readonly": self.workspace_readonly,
+            "network_deny": self.network_deny,
+            "cpus": self.cpus,
+            "memory_mib": self.memory_mib,
+            "skill_mount_hashes": dict(self.skill_mount_hashes),
+        }
+
+    def is_reusable_for(
+        self,
+        required: ProvisionedSandboxContract,
+        *,
+        max_allowed_cpus: float | None = None,
+        max_allowed_memory_mib: int | None = None,
+        check_skill_mounts: bool = True,
+    ) -> bool:
+        """校验已创建实例是否满足当前收紧后的执行契约（主体/隔离域/只读挂载/网络策略/CPU与内存上限收紧/重型档位升级）。"""
+        if (
+            self.tenant_id != required.tenant_id
+            or self.owner_id != required.owner_id
+            or self.scope_key != required.scope_key
+        ):
+            return False
+        if self.workspace_readonly != required.workspace_readonly:
+            return False
+        if required.network_deny and not self.network_deny:
+            return False
+        cpu_ceiling = float(max_allowed_cpus) if max_allowed_cpus is not None and float(max_allowed_cpus) > 0 else required.cpus
+        mem_ceiling = int(max_allowed_memory_mib) if max_allowed_memory_mib is not None and int(max_allowed_memory_mib) > 0 else required.memory_mib
+        if self.cpus > cpu_ceiling + 1e-6 or self.memory_mib > mem_ceiling:
+            return False
+        if self.cpus + 1e-6 < required.cpus or self.memory_mib < required.memory_mib:
+            return False
+        if check_skill_mounts and self.skill_mount_hashes != required.skill_mount_hashes:
+            return False
+        return True
 
 
 IsolatedWorkspaceMergeStatus = Literal["pending", "merging", "retryable", "pending_retry", "merged"]

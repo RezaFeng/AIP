@@ -162,8 +162,8 @@ def resolve_effective_sandbox_constraints(
         if isinstance(run_timeout, int) and not isinstance(run_timeout, bool) and run_timeout > 0:
             timeout_seconds = min(timeout_seconds, run_timeout)
     network_enabled = not bool(settings.code_sandbox.enable_network_deny_policy)
-    max_cpu_cores = float(settings.code_sandbox.cpus)
-    max_memory_mb = int(settings.code_sandbox.memory_mib)
+    max_cpu_cores = float(settings.code_sandbox.platform_max_cpus)
+    max_memory_mb = int(settings.code_sandbox.platform_max_memory_mib)
     workspace_mode: str | None = policy_facts.delegation_workspace_mode if policy_facts is not None else None
 
     if policy_facts is not None:
