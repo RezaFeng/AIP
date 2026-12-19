@@ -13,8 +13,10 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.enums.run import InterruptKind, InterruptState, RunEventType, RunState
+from app.core.security import build_execution_principal_from_run
 from app.models.base import shanghai_now
 from app.models.run import AgentRun, AgentRunEvent, AgentRunEventSequence, RunInterrupt, RunStepSnapshot
+from app.services.auth.approvals import build_action_binding_payload
 from app.services.runtime.attempts import append_ag_ui_events, replay_ag_ui_events
 from app.services.runtime.interrupts import persist_interrupt, resolve_interrupt
 import app.services.runtime.lifecycle as run_manager_module
@@ -93,7 +95,20 @@ async def test_run_lifecycle_and_replay(tmp_path: Path) -> None:
                 attempt,
                 "checkpoint-1",
                 InterruptKind.TOOL_APPROVAL,
-                {"actions": [{"name": "search", "call_id": "call-search-1"}]},
+                {
+                    "actions": [
+                        {
+                            "name": "search",
+                            "call_id": "call-search-1",
+                            "binding": build_action_binding_payload(
+                                None,
+                                principal=build_execution_principal_from_run(claimed),
+                                args={},
+                                tool_name="search",
+                            ),
+                        }
+                    ]
+                },
             )
             paused = await get_owned_run(db, run_id, 1)
             assert paused.state == "interrupted" and paused.lease_token is None
@@ -409,20 +424,21 @@ async def test_approval_expiry(tmp_path: Path) -> None:
 @pytest.mark.slow
 @pytest.mark.anyio
 async def test_approval_wait_has_no_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """用户长时间未决定时保持待审批，且之后仍可批准并恢复。"""
+    """提问中断无默认超时上限（长时间未决仍可回答并恢复），工具审批中断同步绑定有效期并在有效期内可批准恢复。"""
     engine = create_test_sqlite_engine(tmp_path / "approval-no-deadline.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     try:
         async with sessions.begin() as db:
             run = await create_run(db, 1, require_mcp_approval=True)
-            attempt = attempt_from_run(await claim_run(db, run.id))
+            claimed = await claim_run(db, run.id)
+            attempt = attempt_from_run(claimed)
             interrupt = await persist_interrupt(
                 db,
                 run.id,
                 attempt,
                 "checkpoint-no-deadline",
-                InterruptKind.TOOL_APPROVAL,
-                {"actions": [{"name": "mcp:search", "call_id": "call-nodl-1"}]},
+                InterruptKind.USER_QUESTION,
+                {"question": "请确认执行方案", "options": [{"label": "同意"}, {"label": "拒绝"}]},
             )
             run_id, interrupt_id = run.id, interrupt.id
         future = shanghai_now(naive=True) + timedelta(days=365)
@@ -433,7 +449,7 @@ async def test_approval_wait_has_no_deadline(tmp_path: Path, monkeypatch: pytest
             pending = await db.get(RunInterrupt, interrupt_id)
             assert waiting is not None and waiting.state == RunState.INTERRUPTED
             assert pending is not None and pending.state == InterruptState.PENDING and pending.expires_at is None
-            await resolve_interrupt(db, run_id, 1, "approve")
+            await resolve_interrupt(db, run_id, 1, "answer", answer={"selected": ["同意"]})
             resumed = await resume_interrupted_run(db, run_id)
             assert resumed.state == RunState.RUNNING
     finally:

@@ -452,9 +452,11 @@ async def _resolve_tenant_policy_snapshot(
 
     explicit_caps = _parse_explicit_capabilities(gov.get("capabilities"))
     if explicit_caps:
-        explicit_resources = {c.resource for c in explicit_caps}
-        caps = [c for c in caps if c.resource not in explicit_resources]
-        caps.extend(explicit_caps)
+        existing_resources = {c.resource for c in caps}
+        caps = list(intersect_capability_layers(caps, explicit_caps))
+        for ec in explicit_caps:
+            if ec.resource not in existing_resources and ec not in caps:
+                caps.append(ec)
 
     return _TenantPolicySnapshot(
         active=True,

@@ -92,6 +92,7 @@ __all__ = [
     "unregister_approval_webhook_listener",
     "unregister_session_grant_provider",
     "validate_action_binding_expiry",
+    "validate_approved_action_binding",
     "verify_action_approval_evidence",
 ]
 
@@ -1352,7 +1353,7 @@ class ApprovedActionEvidence:
             or not isinstance(action_scope, str)
             or not action_scope.strip()
             or not isinstance(args_digest, str)
-            or len(args_digest.strip()) != 64
+            or not re.fullmatch(r"[0-9a-fA-F]{64}", args_digest.strip())
         ):
             return None
         return cls(
@@ -1395,6 +1396,40 @@ def validate_action_binding_expiry(
         return exp_dt > cur
     except ValueError:
         return False
+
+
+def validate_approved_action_binding(
+    interrupt_id: str,
+    action: Any,
+    *,
+    expected_tenant_id: int | None = None,
+    now: datetime | None = None,
+) -> ApprovedActionEvidence | None:
+    """无条件校验审批动作的 binding 证据完整性、身份/参数摘要一致性与有效期；任何缺失或损坏均返回 None。"""
+    if not isinstance(action, Mapping):
+        return None
+    action_name = str(action.get("name") or "").strip()
+    call_id = str(action.get("call_id") or "").strip()
+    binding = action.get("binding")
+    if not action_name or not isinstance(binding, Mapping):
+        return None
+    evidence = ApprovedActionEvidence.from_binding_dict(interrupt_id, call_id, binding)
+    if evidence is None:
+        return None
+    if evidence.tool_name != action_name:
+        return None
+    if expected_tenant_id is not None and evidence.tenant_id != int(expected_tenant_id):
+        return None
+    action_args_digest = action.get("args_digest")
+    if isinstance(action_args_digest, str) and action_args_digest.strip() and action_args_digest.strip() != evidence.args_digest:
+        return None
+    raw_args_ref = binding.get("args_ref")
+    if isinstance(raw_args_ref, str) and raw_args_ref.strip().startswith("sha256:"):
+        if raw_args_ref.strip()[len("sha256:") :] != evidence.args_digest:
+            return None
+    if not validate_action_binding_expiry(binding, now=now):
+        return None
+    return evidence
 
 
 def verify_action_approval_evidence(
@@ -1598,10 +1633,20 @@ async def prepare_session_grant(
 ) -> dict:
     if scope == SessionApprovalScope.ONCE:
         return {}
+    if not actions:
+        raise ValueError("本次审批含不可会话放行的工具或强制审批约束")
+    now_aware = shanghai_now()
     for action in actions:
-        if isinstance(action, Mapping) and "binding" in action:
-            if not validate_action_binding_expiry(action.get("binding")):
-                raise ApprovalPolicyConflictError("审批动作绑定已过期或缺少有效期，禁止写入会话放行授权")
+        if (
+            validate_approved_action_binding(
+                "",
+                action,
+                expected_tenant_id=int(run.tenant_id),
+                now=now_aware,
+            )
+            is None
+        ):
+            raise ApprovalPolicyConflictError("审批动作绑定缺失、结构无效或已过期，禁止写入会话放行授权")
     active = run_settings or RunRuntimeSettings()
     if (record := await _load_policy(db, run)) is None:
         raise ValueError("当前运行没有可授权的活动会话")

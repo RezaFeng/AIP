@@ -15,6 +15,7 @@ from sqlalchemy import select, update
 from app.core.enums.common import UserRole
 from app.core.enums.run import InterruptKind, RunState
 from app.core.enums.tool import SandboxLeaseState
+from app.core.security import build_execution_principal_from_run
 from app.core.settings import AppSettings, CodeSandboxSettings
 from app.models.base import shanghai_now
 from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionTool
@@ -22,6 +23,7 @@ from app.models.run import AgentRun
 from app.models.sandbox import SandboxLease
 from app.models.space import CollabFile
 from app.services.artifacts.access import resolve_sandbox_input_artifacts
+from app.services.auth.approvals import build_action_binding_payload
 from app.services.runtime.execution import execute_text_run
 from app.services.mcp.bindings import mcp_model_tool_name
 from app.services.runtime.contracts import iter_run_context_providers
@@ -366,13 +368,28 @@ async def test_space_context_newest_first_24k_trim_watermark_and_approval_all_bl
                 step_index=1,
                 state=HarnessState(),
             )
+            tool_name = mcp_model_tool_name(conn_id, "update_plan")
             interrupt = await persist_interrupt(
                 db,
                 run_id,
                 attempt_from_run(claimed),
                 snap.id,
                 InterruptKind.TOOL_APPROVAL,
-                {"actions": [{"call_id": "call-sp-1", "name": mcp_model_tool_name(conn_id, "update_plan"), "arguments": {}}]},
+                {
+                    "actions": [
+                        {
+                            "call_id": "call-sp-1",
+                            "name": tool_name,
+                            "arguments": {},
+                            "binding": build_action_binding_payload(
+                                None,
+                                principal=build_execution_principal_from_run(claimed),
+                                args={},
+                                tool_name=tool_name,
+                            ),
+                        }
+                    ]
+                },
             )
             int_id = interrupt.id
 

@@ -17,6 +17,7 @@ from app.core.enums.artifact import ArtifactVisibility
 from app.core.enums.common import UserRole
 from app.core.enums.model import ModelDefaultSlot
 from app.core.enums.run import InterruptKind, RunState
+from app.core.security import build_execution_principal_from_run
 from app.core.settings import AppSettings, AutomationSettings
 from app.models.auth import Admin
 from app.models.automation import Automation
@@ -25,6 +26,7 @@ from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionTool
 from app.models.provider import ModelDefaultSlotBinding
 from app.models.run import AgentRun
 from app.services.artifacts.store import stage_generated_artifact
+from app.services.auth.approvals import build_action_binding_payload
 from app.services.automations.dispatcher import (
     dispatch_due_automations,
     register_automation_plugins,
@@ -226,13 +228,28 @@ async def test_space_automation_lifecycle_broadcasts_artifacts_and_personal_isol
         async with env.sessions.begin() as db:
             claimed = await claim_run(db, run_id)
             assert claimed.lease_token is not None
+            pub_tool_name = mcp_model_tool_name(conn_id, "publish_report")
             interrupt = await persist_interrupt(
                 db,
                 run_id,
                 attempt_from_run(claimed),
                 "cp-auto-1",
                 InterruptKind.TOOL_APPROVAL,
-                {"actions": [{"call_id": "call-auto-1", "name": mcp_model_tool_name(conn_id, "publish_report"), "arguments": {}}]},
+                {
+                    "actions": [
+                        {
+                            "call_id": "call-auto-1",
+                            "name": pub_tool_name,
+                            "arguments": {},
+                            "binding": build_action_binding_payload(
+                                None,
+                                principal=build_execution_principal_from_run(claimed),
+                                args={},
+                                tool_name=pub_tool_name,
+                            ),
+                        }
+                    ]
+                },
             )
             int_id = interrupt.id
 

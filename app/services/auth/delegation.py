@@ -56,16 +56,19 @@ def _narrow_workspace_mode(a: str, b: str) -> str:
         return AgentWorkspaceMode.READONLY.value
     return sa if _WORKSPACE_MODE_RANK[sa] <= _WORKSPACE_MODE_RANK[sb] else sb
 
-_BOOL_ALLOW_KEYS: frozenset[str] = frozenset({"network_enabled", "allow_credentials", "writable"})
+_BOOL_ALLOW_KEYS: frozenset[str] = frozenset({"network_enabled", "allow_network", "allow_credentials", "writable"})
 _BOOL_RESTRICT_KEYS: frozenset[str] = frozenset({"require_human_approval", "readonly", "per_user_identity"})
 _NUMERIC_MIN_KEYS: frozenset[str] = frozenset(
     {
         "max_cpu_cores",
         "max_memory_mb",
         "max_timeout_seconds",
+        "timeout_seconds",
         "max_file_bytes",
+        "max_single_bytes",
         "max_total_bytes",
         "max_file_count",
+        "max_files",
         "max_depth",
         "max_subagent_budget",
     }
@@ -76,6 +79,7 @@ _SET_INTERSECT_KEYS: frozenset[str] = frozenset(
         "allowed_target_agent_ids",
         "allowed_builtin_capabilities",
         "allowed_scopes",
+        "allowed_hosts",
     }
 )
 _EXACT_MATCH_KEYS: frozenset[str] = frozenset({"tenant_id", "connection_id", "scope_id"})
@@ -1029,24 +1033,143 @@ def compose_tool_authorization(
     )
 
 
+def _tighten_effective_tier(base_tier: str | None, live_tier: str | None) -> tuple[str | None, bool]:
+    """独立收紧两个授权决策的有效权限档位；任一侧出现非法档位时 fail-closed。"""
+    b_tier, b_invalid = _normalize_optional_tier(base_tier)
+    l_tier, l_invalid = _normalize_optional_tier(live_tier)
+    if b_invalid or l_invalid:
+        return None, True
+    if b_tier is None:
+        return l_tier, False
+    if l_tier is None:
+        return b_tier, False
+    return narrow_access_tier(b_tier, l_tier), False
+
+
 def tighten_authorization_decisions(
     base: ToolAuthorizationDecision,
     live: ToolAuthorizationDecision,
 ) -> ToolAuthorizationDecision:
-    """运行期实时策略变更只能单调收紧，绝不允许扩权（DENY > REQUIRE_APPROVAL > ALLOW）。"""
+    """运行期实时策略变更只能单调收紧，绝不允许扩权：
+    1) 裁决严重度（DENY > REQUIRE_APPROVAL > ALLOW）与有效能力上限交集相互独立合并；
+    2) 即使 base 与 live 同为 ALLOW 或 REQUIRE_APPROVAL，也强制对 effective_capabilities、
+       effective_constraints、effective_tier 与审批 constraints 逐项取更严格交集/并集；
+    3) 能力交集为空、档位非法或收紧后触发只读/无凭据硬边界时一律 fail-closed 为 DENY。
+    """
     rank = {
         ToolAuthOutcome.ALLOW: 0,
         ToolAuthOutcome.REQUIRE_APPROVAL: 1,
         ToolAuthOutcome.DENY: 2,
     }
-    if rank[live.outcome] >= rank[base.outcome]:
-        return live
-    merged_caps = (
-        intersect_capability_layers(base.effective_capabilities, live.effective_capabilities)
-        if base.effective_capabilities and live.effective_capabilities
-        else (base.effective_capabilities or live.effective_capabilities)
+    winner = live if rank[live.outcome] >= rank[base.outcome] else base
+    merged_policy_constraints = tuple(dict.fromkeys((*base.constraints, *live.constraints)))
+    merged_tier, invalid_tier = _tighten_effective_tier(base.effective_tier, live.effective_tier)
+
+    capability_conflict = False
+    capability_conflict_reason: ToolAuthReason = ToolAuthReason.CAPABILITY_DENIED
+    capability_conflict_message = "运行期能力交集为空，禁止执行"
+
+    if base.effective_capabilities and live.effective_capabilities:
+        merged_caps = intersect_capability_layers(base.effective_capabilities, live.effective_capabilities)
+        if not merged_caps:
+            capability_conflict = True
+    else:
+        merged_caps = base.effective_capabilities or live.effective_capabilities
+
+    if len(merged_caps) == 1:
+        merged_cap_constraints: tuple[tuple[str, Any], ...] = merged_caps[0].constraints
+    elif base.effective_constraints and live.effective_constraints:
+        inter_map, inter_reason, inter_msg = intersect_capability_constraints(
+            dict(base.effective_constraints),
+            dict(live.effective_constraints),
+        )
+        if inter_map is None or inter_reason is not None:
+            capability_conflict = True
+            capability_conflict_reason = inter_reason or ToolAuthReason.CAPABILITY_DENIED
+            capability_conflict_message = inter_msg or capability_conflict_message
+            merged_cap_constraints = ()
+        else:
+            merged_cap_constraints = tuple((k, inter_map[k]) for k in sorted(inter_map.keys()))
+    else:
+        merged_cap_constraints = base.effective_constraints or live.effective_constraints
+
+    if winner.outcome != ToolAuthOutcome.DENY:
+        if invalid_tier:
+            return replace(
+                winner,
+                outcome=ToolAuthOutcome.DENY,
+                reason=ToolAuthReason.INVALID_POLICY,
+                constraints=merged_policy_constraints,
+                effective_tier=None,
+                source="invalid_policy",
+                message="检测到非法权限档位配置，已按 fail-closed 拒绝执行",
+                effective_capabilities=merged_caps,
+                effective_constraints=merged_cap_constraints,
+            )
+        if capability_conflict:
+            return replace(
+                winner,
+                outcome=ToolAuthOutcome.DENY,
+                reason=capability_conflict_reason,
+                constraints=merged_policy_constraints,
+                effective_tier=merged_tier,
+                source="capability",
+                message=capability_conflict_message,
+                effective_capabilities=(),
+                effective_constraints=(),
+            )
+        escalate_approval = False
+        for cap in merged_caps:
+            cmap = cap.constraint_map()
+            if cap.resource == CapabilityResource.WORKSPACE and cap.operation == CapabilityOperation.WRITE:
+                if (
+                    cmap.get("workspace_mode") == AgentWorkspaceMode.READONLY.value
+                    or cmap.get("readonly") is True
+                    or cmap.get("writable") is False
+                ):
+                    return replace(
+                        winner,
+                        outcome=ToolAuthOutcome.DENY,
+                        reason=ToolAuthReason.READONLY_WORKSPACE,
+                        constraints=merged_policy_constraints,
+                        effective_tier=merged_tier,
+                        source="capability",
+                        message="当前工作区处于只读模式（readonly），禁止执行写操作",
+                        effective_capabilities=merged_caps,
+                        effective_constraints=merged_cap_constraints,
+                    )
+            if cap.resource == CapabilityResource.MCP and cmap.get("allow_credentials") is False:
+                return replace(
+                    winner,
+                    outcome=ToolAuthOutcome.DENY,
+                    reason=ToolAuthReason.CREDENTIALS_UNAVAILABLE,
+                    constraints=merged_policy_constraints,
+                    effective_tier=merged_tier,
+                    source="capability",
+                    message="MCP 能力未授权使用凭据",
+                    effective_capabilities=merged_caps,
+                    effective_constraints=merged_cap_constraints,
+                )
+            if cmap.get("require_human_approval") is True:
+                escalate_approval = True
+        if escalate_approval and winner.outcome == ToolAuthOutcome.ALLOW:
+            return replace(
+                winner,
+                outcome=ToolAuthOutcome.REQUIRE_APPROVAL,
+                reason=ToolAuthReason.APPROVAL_REQUIRED,
+                constraints=merged_policy_constraints,
+                effective_tier=merged_tier,
+                effective_capabilities=merged_caps,
+                effective_constraints=merged_cap_constraints,
+            )
+
+    return replace(
+        winner,
+        constraints=merged_policy_constraints,
+        effective_tier=merged_tier,
+        effective_capabilities=merged_caps,
+        effective_constraints=merged_cap_constraints,
     )
-    return replace(base, effective_capabilities=merged_caps)
 
 
 def build_auth_denial_json(decision: ToolAuthorizationDecision, tool_label: str) -> str:

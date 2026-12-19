@@ -20,6 +20,7 @@ from app.core.enums.common import UserRole
 from app.core.enums.mcp import McpAuthType, McpTransport
 from app.core.enums.run import InterruptDecision, InterruptKind, InterruptState, RunState, ToolActionState
 from app.core.enums.tool import RecoveryPolicy, SessionApprovalScope, ToolEffect
+from app.core.security import build_execution_principal_from_run
 from app.core.settings import AppSettings, CodeSandboxSettings, RunRuntimeSettings
 from app.core.tenant import tenant_scope
 from app.models.auth import Admin
@@ -51,6 +52,7 @@ from app.services.tools.invocation import (
     prepare_planned_tool_actions,
 )
 from app.services.auth.approvals import (
+    build_action_binding_payload,
     canonicalize_tool_arguments,
     is_session_tool_allowed,
     prepare_session_grant,
@@ -421,7 +423,17 @@ async def test_2_p1_03_personal_mcp_credential_rotate_and_recreate_invalidate_se
             grant = await prepare_session_grant(
                 db,
                 run1,
-                [{"name": tok_v1["tool_name"]}],
+                [
+                    {
+                        "name": tok_v1["tool_name"],
+                        "binding": build_action_binding_payload(
+                            None,
+                            principal=build_execution_principal_from_run(run1),
+                            args={},
+                            tool_name=tok_v1["tool_name"],
+                        ),
+                    }
+                ],
                 SessionApprovalScope.TOOL,
                 run_settings=run_cfg,
             )

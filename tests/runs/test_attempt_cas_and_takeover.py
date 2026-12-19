@@ -16,9 +16,11 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.config import get_config
 from app.core.enums.run import InterruptKind, RunEventType, RunExecutionPhase, RunState
+from app.core.security import build_execution_principal_from_run
 from app.core.tenant import system_cross_tenant_scope
 from app.models.base import Base
 from app.models.run import AgentRun, AgentRunEvent, AgentRunEventSequence, RunStepSnapshot, RunWorkerHeartbeat
+from app.services.auth.approvals import build_action_binding_payload
 from app.services.runtime import attempts as runs_events
 from app.services.runtime.attempts import RunningEventDraft, append_running_events
 from app.services.runtime.interrupts import persist_interrupt, resolve_interrupt
@@ -193,7 +195,20 @@ async def test_cancel_wins_over_suspend_complete_and_drain(tmp_path: Path) -> No
                 attempt2,
                 "cp-int-2",
                 InterruptKind.TOOL_APPROVAL,
-                {"actions": [{"name": "shell", "call_id": "c1"}]},
+                {
+                    "actions": [
+                        {
+                            "name": "shell",
+                            "call_id": "c1",
+                            "binding": build_action_binding_payload(
+                                None,
+                                principal=build_execution_principal_from_run(claimed2),
+                                args={},
+                                tool_name="shell",
+                            ),
+                        }
+                    ]
+                },
             )
             await resolve_interrupt(db, run2.id, 1, "approve")
             cancelled = await request_cancel(db, run2.id, 1)

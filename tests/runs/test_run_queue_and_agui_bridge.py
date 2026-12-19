@@ -24,11 +24,13 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.enums.common import MessageRole
 from app.core.enums.run import InterruptDecision, InterruptKind, InterruptState, RunState
+from app.core.security import build_execution_principal_from_run
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, AgentRunEventSequence, AgentRunMessage, RunInterrupt
+from app.services.auth.approvals import build_action_binding_payload
 from app.services.runtime import contracts as run_hooks
 from app.services.runtime.contracts import (
     register_run_claim_guard,
@@ -270,7 +272,20 @@ async def test_custom_run_hooks_intercept_lifecycle_and_dispatch(tmp_path: Path)
                 attempt_from_run(claimed),
                 "cp-1",
                 InterruptKind.TOOL_APPROVAL,
-                {"actions": [{"name": "t", "call_id": "call-t-1"}]},
+                {
+                    "actions": [
+                        {
+                            "name": "t",
+                            "call_id": "call-t-1",
+                            "binding": build_action_binding_payload(
+                                None,
+                                principal=build_execution_principal_from_run(claimed),
+                                args={},
+                                tool_name="t",
+                            ),
+                        }
+                    ]
+                },
             )
             await resolve_interrupt(db, claimed.id, 1, InterruptDecision.APPROVE)
 

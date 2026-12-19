@@ -15,12 +15,14 @@ from app.core.enums.automation import (
     AutomationState,
 )
 from app.core.enums.run import InterruptKind, RunExecutionMode, RunState, RunTriggerSource
+from app.core.security import build_execution_principal_from_run
 from app.core.settings import AppSettings, AutomationSettings
 from app.models.session import AgentSession
 from app.models.automation import Automation, AutomationDispatch
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun
+from app.services.auth.approvals import build_action_binding_payload
 from app.services.automations.dispatcher import (
     _count_active_runs_for_automation,
     dispatch_due_automations,
@@ -522,7 +524,20 @@ async def test_subagent_approval_inbox_targeting_and_immediate_reconcile(tmp_pat
                 attempt_from_run(c1),
                 "cp-c1",
                 InterruptKind.TOOL_APPROVAL,
-                {"actions": [{"call_id": "call-a1", "name": "send_email"}]},
+                {
+                    "actions": [
+                        {
+                            "call_id": "call-a1",
+                            "name": "send_email",
+                            "binding": build_action_binding_payload(
+                                None,
+                                principal=build_execution_principal_from_run(c1),
+                                args={},
+                                tool_name="send_email",
+                            ),
+                        }
+                    ]
+                },
             )
             int2 = await persist_interrupt(
                 db,
@@ -530,7 +545,20 @@ async def test_subagent_approval_inbox_targeting_and_immediate_reconcile(tmp_pat
                 attempt_from_run(c2),
                 "cp-c2",
                 InterruptKind.TOOL_APPROVAL,
-                {"actions": [{"call_id": "call-a2", "name": "post_slack"}]},
+                {
+                    "actions": [
+                        {
+                            "call_id": "call-a2",
+                            "name": "post_slack",
+                            "binding": build_action_binding_payload(
+                                None,
+                                principal=build_execution_principal_from_run(c2),
+                                args={},
+                                tool_name="post_slack",
+                            ),
+                        }
+                    ]
+                },
             )
             child1_id, child2_id = c1.id, c2.id
             int1_id, int2_id = int1.id, int2.id

@@ -11,10 +11,13 @@ from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel
+from pydantic_ai.exceptions import ToolFailed
 from pydantic_ai.messages import ToolCallPart
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.models.artifact import Artifact
 
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.governance import GrantAccessLevel, GranteeType, ResourceType, TenantMemberStatus
@@ -26,6 +29,8 @@ from app.core.enums.tool import (
     CapabilityResource,
     RecoveryPolicy,
     ToolActionDomain,
+    ToolApprovalMode,
+    ToolAuthOutcome,
     ToolAuthReason,
     ToolEffect,
 )
@@ -41,14 +46,22 @@ from app.models.session import AgentSession
 from app.models.tenant import Tenant, TenantMember
 from app.services.auth.authorization import resolve_run_policy_facts
 from app.services.auth.delegation import (
+    Capability,
+    ToolAuthorizationDecision,
     ToolDefinition,
     ToolPolicyFacts,
+    agent_delegation_capability,
+    artifact_capability,
     infer_tool_capability,
+    sandbox_capability,
+    tighten_authorization_decisions,
+    workspace_capability,
 )
 from app.services.runtime.attempts import claim_run
 from app.services.runtime.lifecycle import create_run
 from app.services.sandbox.backends.bwrap import LocalBwrapBackend
-from app.services.sandbox.lifecycle import SandboxSessionManager
+from app.services.sandbox.lifecycle import SandboxSessionManager, resolve_sandbox_scope_chain_from_db
+from app.services.sandbox.workspace import SandboxWorkspaceBackend
 from app.services.tools.bindings import (
     ToolCatalogEntry,
     ToolContext,
@@ -445,3 +458,373 @@ async def test_p1_11_resolve_run_policy_facts_full_assembly_narrowing_revocation
 
 async def _async_str(value: str) -> str:
     return value
+
+
+def test_tighten_authorization_decisions_merges_outcome_and_capabilities_independently() -> None:
+    """P1-10/P1-11 纯单测：裁决严重度与能力上限/有效档位/约束独立收紧；ALLOW+ALLOW 运行期放宽绝不扩权，收窄立即生效。"""
+    base_art = ToolAuthorizationDecision(
+        outcome=ToolAuthOutcome.ALLOW,
+        reason=ToolAuthReason.ALLOWED,
+        constraints=("caller",),
+        effective_tier=ToolApprovalMode.CONTROLLED_WRITE.value,
+        effective_capabilities=(
+            Capability.of(
+                CapabilityResource.ARTIFACT,
+                CapabilityOperation.PUBLISH,
+                max_file_bytes=32,
+                max_single_bytes=32,
+                max_total_bytes=48,
+                max_file_count=2,
+                max_files=2,
+                timeout_seconds=15,
+                max_timeout_seconds=15,
+                max_subagent_budget=1,
+                max_depth=1,
+                network_enabled=False,
+                allow_network=False,
+                allowed_scopes=("scope-a",),
+                allowed_hosts=("a.internal",),
+                allowed_paths=("/workspace/output",),
+            ),
+        ),
+        effective_constraints=(("max_file_bytes", 32), ("max_total_bytes", 48)),
+    )
+    relaxed_live = ToolAuthorizationDecision(
+        outcome=ToolAuthOutcome.ALLOW,
+        reason=ToolAuthReason.ALLOWED,
+        constraints=("deployment",),
+        effective_tier=ToolApprovalMode.AUTO_APPROVE.value,
+        effective_capabilities=(
+            Capability.of(
+                CapabilityResource.ARTIFACT,
+                CapabilityOperation.PUBLISH,
+                max_file_bytes=1024,
+                max_single_bytes=1024,
+                max_total_bytes=1024,
+                max_file_count=20,
+                max_files=20,
+                timeout_seconds=120,
+                max_timeout_seconds=120,
+                max_subagent_budget=5,
+                max_depth=4,
+                network_enabled=True,
+                allow_network=True,
+                allowed_scopes=("scope-a", "scope-b"),
+                allowed_hosts=("a.internal", "b.internal"),
+                allowed_paths=("/workspace",),
+            ),
+        ),
+        effective_constraints=(("max_file_bytes", 1024), ("max_total_bytes", 1024)),
+    )
+    merged_relax = tighten_authorization_decisions(base_art, relaxed_live)
+    assert merged_relax.outcome == ToolAuthOutcome.ALLOW
+    assert merged_relax.effective_tier == ToolApprovalMode.CONTROLLED_WRITE.value
+    assert set(merged_relax.constraints) == {"caller", "deployment"}
+    cmap_relax = merged_relax.effective_capabilities[0].constraint_map()
+    assert cmap_relax["max_file_bytes"] == 32
+    assert cmap_relax["max_single_bytes"] == 32
+    assert cmap_relax["max_total_bytes"] == 48
+    assert cmap_relax["max_file_count"] == 2
+    assert cmap_relax["max_files"] == 2
+    assert cmap_relax["timeout_seconds"] == 15
+    assert cmap_relax["max_timeout_seconds"] == 15
+    assert cmap_relax["max_subagent_budget"] == 1
+    assert cmap_relax["max_depth"] == 1
+    assert cmap_relax["network_enabled"] is False
+    assert cmap_relax["allow_network"] is False
+    assert cmap_relax["allowed_scopes"] == ("scope-a",)
+    assert cmap_relax["allowed_hosts"] == ("a.internal",)
+    assert cmap_relax["allowed_paths"] == ("/workspace/output",)
+    assert dict(merged_relax.effective_constraints)["max_file_bytes"] == 32
+
+    # ALLOW + REQUIRE_APPROVAL 且 live 放宽字节配额：裁决升级为 REQUIRE_APPROVAL，配额仍锁死在 32B
+    escalated_live = ToolAuthorizationDecision(
+        outcome=ToolAuthOutcome.REQUIRE_APPROVAL,
+        reason=ToolAuthReason.APPROVAL_REQUIRED,
+        effective_tier=ToolApprovalMode.AUTO_APPROVE.value,
+        effective_capabilities=(artifact_capability(CapabilityOperation.PUBLISH, max_file_bytes=2048, max_total_bytes=4096),),
+    )
+    merged_esc = tighten_authorization_decisions(base_art, escalated_live)
+    assert merged_esc.outcome == ToolAuthOutcome.REQUIRE_APPROVAL
+    assert merged_esc.effective_tier == ToolApprovalMode.CONTROLLED_WRITE.value
+    assert merged_esc.effective_capabilities[0].constraint_map()["max_file_bytes"] == 32
+    assert merged_esc.effective_capabilities[0].constraint_map()["max_total_bytes"] == 48
+
+    # 运行期实时收紧（32B -> 16B，network True -> False，tier auto_approve -> controlled_write）立即生效
+    wide_base = ToolAuthorizationDecision(
+        outcome=ToolAuthOutcome.ALLOW,
+        reason=ToolAuthReason.ALLOWED,
+        effective_tier=ToolApprovalMode.AUTO_APPROVE.value,
+        effective_capabilities=(
+            sandbox_capability(network_enabled=True, max_timeout_seconds=120),
+        ),
+    )
+    tight_live = ToolAuthorizationDecision(
+        outcome=ToolAuthOutcome.ALLOW,
+        reason=ToolAuthReason.ALLOWED,
+        effective_tier=ToolApprovalMode.CONTROLLED_WRITE.value,
+        effective_capabilities=(
+            sandbox_capability(network_enabled=False, max_timeout_seconds=30),
+        ),
+    )
+    merged_tight = tighten_authorization_decisions(wide_base, tight_live)
+    assert merged_tight.outcome == ToolAuthOutcome.ALLOW
+    assert merged_tight.effective_tier == ToolApprovalMode.CONTROLLED_WRITE.value
+    assert merged_tight.effective_capabilities[0].constraint_map()["network_enabled"] is False
+    assert merged_tight.effective_capabilities[0].constraint_map()["max_timeout_seconds"] == 30
+
+    # 路径/主机白名单交集为空 -> fail-closed DENY
+    disjoint_live = ToolAuthorizationDecision(
+        outcome=ToolAuthOutcome.ALLOW,
+        reason=ToolAuthReason.ALLOWED,
+        effective_capabilities=(
+            Capability.of(
+                CapabilityResource.ARTIFACT,
+                CapabilityOperation.PUBLISH,
+                allowed_hosts=("only-other.internal",),
+            ),
+        ),
+    )
+    merged_disjoint = tighten_authorization_decisions(base_art, disjoint_live)
+    assert merged_disjoint.outcome == ToolAuthOutcome.DENY
+    assert merged_disjoint.reason == ToolAuthReason.CAPABILITY_DENIED
+
+    # WORKSPACE:WRITE 运行期收紧为 readonly -> fail-closed READONLY_WORKSPACE
+    ws_base = ToolAuthorizationDecision(
+        outcome=ToolAuthOutcome.ALLOW,
+        reason=ToolAuthReason.ALLOWED,
+        effective_capabilities=(workspace_capability(CapabilityOperation.WRITE, workspace_mode=AgentWorkspaceMode.SHARED.value),),
+    )
+    ws_live = ToolAuthorizationDecision(
+        outcome=ToolAuthOutcome.ALLOW,
+        reason=ToolAuthReason.ALLOWED,
+        effective_capabilities=(workspace_capability(CapabilityOperation.WRITE, workspace_mode=AgentWorkspaceMode.READONLY.value),),
+    )
+    merged_ws = tighten_authorization_decisions(ws_base, ws_live)
+    assert merged_ws.outcome == ToolAuthOutcome.DENY
+    assert merged_ws.reason == ToolAuthReason.READONLY_WORKSPACE
+
+    # 非法档位 -> fail-closed INVALID_POLICY
+    bad_tier_live = ToolAuthorizationDecision(
+        outcome=ToolAuthOutcome.ALLOW,
+        reason=ToolAuthReason.ALLOWED,
+        effective_tier="super_admin_bypass",
+        effective_capabilities=(agent_delegation_capability(max_depth=1),),
+    )
+    merged_bad_tier = tighten_authorization_decisions(wide_base, bad_tier_live)
+    assert merged_bad_tier.outcome == ToolAuthOutcome.DENY
+    assert merged_bad_tier.reason == ToolAuthReason.INVALID_POLICY
+
+
+@pytest.mark.slow
+@pytest.mark.anyio
+async def test_p1_10_present_files_dynamic_tenant_relaxation_capped_and_tightening_enforced(
+    tmp_path: Path,
+) -> None:
+    """P1-10 生产工具执行验收（真实 present_files + run_governed_tool_call + Artifact 落盘）：
+    - 初始租户配额 max_file_bytes=32, max_total_bytes=48（ALLOW）；
+    - 派发前租户策略放宽至 1024B（ALLOW）：present_files 仍受初始 32B 上限约束，拒绝 64B 文件且零产物落盘，允许 24B 文件；
+    - 派发前租户策略收紧至 16B（ALLOW）：present_files 立即受 16B 上限约束，拒绝 24B 文件且允许 12B 文件。
+    """
+    engine = create_test_sqlite_engine(tmp_path / "p1-10-present-files.db")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    ws_root = tmp_path / "ws"
+    ws_root.mkdir()
+    settings = AppSettings(
+        artifact=ArtifactStorageSettings(
+            generated_max_bytes=10 * 1024 * 1024,
+            owner_max_bytes=50 * 1024 * 1024,
+        ),
+        code_sandbox=CodeSandboxSettings(
+            backend="bwrap",
+            storage_dir=str(tmp_path / "bwrap"),
+            workspace_dir=str(ws_root),
+            enable_network_deny_policy=False,
+        ),
+    )
+    backend = LocalBwrapBackend(settings.code_sandbox, allow_unsafe_fallback=True)
+    backend._bwrap_mode = "none"
+    manager = SandboxSessionManager(backend=backend, settings=settings, owns_backend=False)
+
+    try:
+        with tenant_scope(1):
+            async with sessions.begin() as db:
+                db.add(
+                    Tenant(
+                        id=1,
+                        slug="cap-tighten",
+                        name="CapTighten",
+                        quota_policy={
+                            "artifact_max_file_bytes": 32,
+                            "artifact_max_total_bytes": 48,
+                        },
+                        governance_policy={},
+                    )
+                )
+                db.add(Admin(id=1, username="cap-owner", password="x", role="admin"))
+                db.add(TenantMember(tenant_id=1, user_id=1, member_status=TenantMemberStatus.ACTIVE.value))
+                db.add(
+                    ProviderConnection(
+                        id=1,
+                        tenant_id=1,
+                        name="p-cap",
+                        name_key="p-cap",
+                        kind="openai_chat",
+                        base_url="http://127.0.0.1:1",
+                        creator_id=1,
+                    )
+                )
+                db.add(
+                    ModelCatalog(
+                        id=1,
+                        tenant_id=1,
+                        provider_id=1,
+                        external_id="m-cap",
+                        display_name="m-cap",
+                        creator_id=1,
+                        capability_overrides={ModelCapability.TOOLS.value: True},
+                    )
+                )
+                db.add(
+                    AgentConfig(
+                        id=20,
+                        owner_id=1,
+                        name="cap-agent",
+                        default_model_id=1,
+                        published_version=1,
+                        published_snapshot={"name": "cap-agent", "enabled": True},
+                    )
+                )
+                db.add(AgentSession(id="s-cap", owner_id=1, agent_id=20, thread_id="t-cap", title="cap"))
+
+            async with sessions.begin() as db:
+                r = await create_run(
+                    db,
+                    1,
+                    input_text="发布文件",
+                    agent_id=20,
+                    model_id=1,
+                    session_id="s-cap",
+                    thread_id="t-cap",
+                    workspace_mode=AgentWorkspaceMode.SHARED.value,
+                    agent_config_version=1,
+                    agent_system_prompt="",
+                    agent_temperature=Decimal("1"),
+                    agent_max_output_tokens=None,
+                    agent_builtin_capabilities=[BuiltinCapability.CODE_EXECUTION.value],
+                )
+                run = await claim_run(db, r.id)
+
+            resolver = make_worker_tool_resolver(
+                sessions,
+                sources=(WorkspaceToolSource(),),
+                sandbox_manager=manager,
+                settings=settings,
+            )
+            async with sessions() as db:
+                initial_toolset = await resolver(db, run)
+
+            present_spec = initial_toolset.tool_specs["present_files"]
+            assert present_spec.decision.is_allowed
+            assert present_spec.decision.effective_capabilities[0].constraint_map()["max_file_bytes"] == 32
+            assert present_spec.decision.effective_capabilities[0].constraint_map()["max_total_bytes"] == 48
+
+            # 准备真实工作区文件（64B / 24B / 24B-b / 12B）
+            tool_ctx = ToolContext(
+                sessions=sessions,
+                run_id=run.id,
+                owner_id=1,
+                lease_token=run.lease_token or "",
+                settings=settings,
+                sandbox_manager=manager,
+            )
+            async with sessions() as db:
+                scope_chain = await resolve_sandbox_scope_chain_from_db(db, run)
+            ws_backend = SandboxWorkspaceBackend(
+                manager=manager,
+                sessions=sessions,
+                run=run,
+                settings=settings,
+                scope=scope_chain[-1],
+                ancestor_scopes=scope_chain[:-1],
+            )
+            await ws_backend.write_bytes("/workspace/big64.txt", b"A" * 64)
+            await ws_backend.write_bytes("/workspace/mid24.txt", b"B" * 24)
+            await ws_backend.write_bytes("/workspace/mid24_b.txt", b"C" * 24)
+            await ws_backend.write_bytes("/workspace/small12.txt", b"D" * 12)
+
+            assert present_spec.factory is not None
+            present_tool = present_spec.factory(tool_ctx)
+
+            async def _invoke_present(call_id: str, path: str) -> str:
+                from pydantic_ai.tools import RunContext as AgentRunContext
+                from pydantic_ai.usage import RunUsage
+
+                async def _handler(norm_args: dict[str, Any]) -> Any:
+                    return await present_tool.function_schema.call(
+                        norm_args,
+                        AgentRunContext(deps=None, model=None, usage=RunUsage(), tool_name="present_files", tool_call_id=call_id),  # type: ignore[arg-type]
+                    )
+
+                return str(
+                    await run_governed_tool_call(
+                        sessions=sessions,
+                        run_id=run.id,
+                        owner_id=1,
+                        lease_token=run.lease_token or "",
+                        settings=settings,
+                        call=ToolCallPart(tool_name="present_files", args={"paths": [path]}, tool_call_id=call_id),
+                        args={"paths": [path]},
+                        handler=_handler,
+                        spec=present_spec,
+                        active_skill_allowed=None,
+                        managed_tool_names=frozenset(initial_toolset.tool_specs.keys()),
+                        session_allowed_names=frozenset(),
+                        approved_call_ids=set(),
+                        tool_call_semaphore=asyncio.Semaphore(2),
+                        tool_timeout_seconds=30,
+                        batch_size=1,
+                        action_batch_size=1,
+                        control_plane=False,
+                    )
+                )
+
+            # 1) 派发前放宽租户配额（32B -> 1024B）：仍必须受初始 32B 约束，拒绝 64B 文件且零产物落盘
+            async with sessions.begin() as db:
+                t = await db.get(Tenant, 1)
+                assert t is not None
+                t.quota_policy = {"artifact_max_file_bytes": 1024, "artifact_max_total_bytes": 1024}
+
+            with pytest.raises(ToolFailed, match="32 B"):
+                await _invoke_present("call-relax-64", "big64.txt")
+
+            async with sessions() as db:
+                arts_after_reject = list((await db.scalars(select(Artifact).where(Artifact.run_id == run.id))).all())
+                assert arts_after_reject == []
+
+            # 24B <= 32B 允许发布
+            ok_24_raw = await _invoke_present("call-relax-24", "mid24.txt")
+            ok_24 = json.loads(ok_24_raw)
+            assert len(ok_24["published"]) == 1 and ok_24["published"][0]["byte_size"] == 24
+
+            # 2) 派发前收紧租户配额（32B -> 16B）：立即受 16B 约束，拒绝 24B 文件且允许 12B 文件（24+12=36 <= 48）
+            async with sessions.begin() as db:
+                t = await db.get(Tenant, 1)
+                assert t is not None
+                t.quota_policy = {"artifact_max_file_bytes": 16, "artifact_max_total_bytes": 48}
+
+            with pytest.raises(ToolFailed, match="16 B"):
+                await _invoke_present("call-tight-24", "mid24_b.txt")
+
+            ok_12_raw = await _invoke_present("call-tight-12", "small12.txt")
+            ok_12 = json.loads(ok_12_raw)
+            assert len(ok_12["published"]) == 1 and ok_12["published"][0]["byte_size"] == 12
+
+            async with sessions() as db:
+                published_names = sorted(
+                    a.filename for a in (await db.scalars(select(Artifact).where(Artifact.run_id == run.id))).all()
+                )
+                assert published_names == ["mid24.txt", "small12.txt"]
+    finally:
+        await manager.aclose()
+        await engine.dispose()

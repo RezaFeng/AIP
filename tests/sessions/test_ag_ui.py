@@ -9,7 +9,9 @@ from uuid import uuid4
 import pytest
 
 from app.core.enums.run import InterruptKind, RunState
+from app.core.security import build_execution_principal_from_run
 from app.models.run import AgentRun
+from app.services.auth.approvals import build_action_binding_payload
 from app.services.runtime.execution import execute_text_run
 from app.services.runtime.interrupts import persist_interrupt
 from app.services.runtime.attempts import claim_run
@@ -292,6 +294,7 @@ async def test_build_ag_ui_interrupt_and_sse_emit_allowed_scopes(tmp_path: Path)
                 )
             )
             await db.flush()
+            mcp_tool_name = mcp_model_tool_name(conn.id, "create_ticket")
             await persist_interrupt(
                 db,
                 run_id,
@@ -301,10 +304,16 @@ async def test_build_ag_ui_interrupt_and_sse_emit_allowed_scopes(tmp_path: Path)
                 {
                     "actions": [
                         {
-                            "name": mcp_model_tool_name(conn.id, "create_ticket"),
+                            "name": mcp_tool_name,
                             "call_id": "call-mcp-1",
                             "connection_id": conn.id,
                             "remote_name": "create_ticket",
+                            "binding": build_action_binding_payload(
+                                None,
+                                principal=build_execution_principal_from_run(claimed),
+                                args={},
+                                tool_name=mcp_tool_name,
+                            ),
                         }
                     ]
                 },

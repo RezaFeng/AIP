@@ -12,10 +12,12 @@ from sqlalchemy import update
 
 from app.core.enums.common import UserRole
 from app.core.enums.run import InterruptKind, RunState
+from app.core.security import build_execution_principal_from_run
 from app.core.settings import AppSettings
 from app.core.tenant import tenant_scope
 from app.models.base import shanghai_now
 from app.models.space import CollabSpaceMember
+from app.services.auth.approvals import build_action_binding_payload
 from app.services.runtime.execution import execute_text_run
 from app.services.runtime.interrupts import persist_interrupt
 from app.services.runtime.attempts import claim_run
@@ -44,7 +46,21 @@ async def _persist_tool_approval_interrupt(sessions, run_id: str, cp_id: str, ca
                 attempt_from_run(claimed),
                 cp_id,
                 InterruptKind.TOOL_APPROVAL,
-                {"actions": [{"call_id": call_id, "name": "create_automation", "arguments": {"name": "敏感任务"}}]},
+                {
+                    "actions": [
+                        {
+                            "call_id": call_id,
+                            "name": "create_automation",
+                            "arguments": {"name": "敏感任务"},
+                            "binding": build_action_binding_payload(
+                                None,
+                                principal=build_execution_principal_from_run(claimed),
+                                args={"name": "敏感任务"},
+                                tool_name="create_automation",
+                            ),
+                        }
+                    ]
+                },
             )
             return interrupt.id
 

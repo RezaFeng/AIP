@@ -33,7 +33,7 @@ from app.services.auth.approvals import (
     prepare_session_grant,
     register_session_grant_event_recorder,
     save_session_grant,
-    validate_action_binding_expiry,
+    validate_approved_action_binding,
     verify_action_approval_evidence,
 )
 from app.services.auth.authorization import resolve_run_policy_facts
@@ -804,7 +804,7 @@ class StagnationAlertInterruptHandler:
         if isinstance(answer, Mapping):
             raw_g = answer.get("guidance")
             if isinstance(raw_g, str):
-                guidance = raw_g.strip()[:4000]
+                guidance = raw_g.strip()
         resolution: dict[str, Any] = {
             "decision": decision,
             "scope": str(scope),
@@ -1213,13 +1213,18 @@ class ToolApprovalInterruptHandler:
             for action, item_decision in zip(actions, resolved, strict=True):
                 if item_decision != "approve":
                     continue
-                if not isinstance(action, Mapping):
-                    raise RunConflictError("审批动作绑定已过期或缺少有效期，请重新发起确认")
-                if "binding" in action:
-                    call_id = str(action.get("call_id") or "")
-                    ev = ApprovedActionEvidence.from_binding_dict(interrupt.id, call_id, action.get("binding"))
-                    if ev is None or not validate_action_binding_expiry(action.get("binding"), now=now_aware):
-                        raise RunConflictError("审批动作绑定已过期或缺少有效期，请重新发起确认")
+                call_id = str(action.get("call_id") or "").strip() if isinstance(action, Mapping) else ""
+                if (
+                    not call_id
+                    or validate_approved_action_binding(
+                        interrupt.id,
+                        action,
+                        expected_tenant_id=int(run.tenant_id),
+                        now=now_aware,
+                    )
+                    is None
+                ):
+                    raise RunConflictError("审批动作绑定缺失、结构无效或已过期，请重新发起确认")
         try:
             grant = await prepare_session_grant(db, run, actions, scope, run_settings=run_settings)
         except ApprovalPolicyConflictError as exc:
