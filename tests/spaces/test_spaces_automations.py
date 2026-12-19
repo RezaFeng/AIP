@@ -922,10 +922,12 @@ async def test_automation_session_isolation_and_disabled_delegator_validation(tm
         )
         assert m_ok.status_code == 201
         run_id = m_ok.json()["runs"][0]["run_id"]
+        async with env.sessions.begin() as db:
+            claimed_space_run = await claim_run(db, run_id)
         tool_ctx = ToolContext(
             run_id=run_id,
             owner_id=1,
-            lease_token="test-lease",
+            lease_token=claimed_space_run.lease_token or "",
             sessions=env.sessions,
             settings=AppSettings(),
         )
