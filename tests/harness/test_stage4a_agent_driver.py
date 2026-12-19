@@ -21,6 +21,7 @@ from app.models.run import RunInterrupt, RunStepSnapshot, RunToolAction
 from app.services.harness.context import CursorPhase, HarnessState, RuntimeRunConfig, load_snapshot_messages
 from app.services.harness.engine import execute_text_run
 import app.services.harness.loop as loop_mod
+from app.services.harness.driver import order_tool_return_parts as _order_tool_return_parts
 from app.services.harness.loop import (
     HarnessDeps,
     PreviewToolExecutionBlockedError,
@@ -29,7 +30,6 @@ from app.services.harness.loop import (
     StepBudget,
     StepDecision,
     StepDecisionKind,
-    _order_tool_return_parts,
     resolve_sdk_next_node,
     run_harness_loop,
     verify_pydantic_ai_driver_contract,
@@ -50,7 +50,7 @@ def test_sdk_driver_contract_and_no_private_next_node_access() -> None:
 
     harness_dir = Path(__file__).resolve().parents[2] / "app" / "services" / "harness"
     py_files = sorted(p.name for p in harness_dir.glob("*.py"))
-    assert py_files == ["__init__.py", "context.py", "engine.py", "loop.py", "prompts.py"]
+    assert py_files == ["__init__.py", "context.py", "decisions.py", "driver.py", "engine.py", "loop.py", "prompts.py", "state.py"]
 
     hits: list[str] = []
     for path in harness_dir.glob("*.py"):

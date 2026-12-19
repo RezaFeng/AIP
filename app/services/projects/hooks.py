@@ -11,7 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.services.auth.identity import audit
-from app.core.context_budget import ProportionalContextBudgeter, pack_items_within_budget
+from app.core.context_budget import estimate_tokens
 from app.core.enums.artifact import ArtifactVisibility, WorkspaceFileSource
 from app.core.enums.common import MessageRole
 from app.core.enums.run import RunExecutionMode, RunState
@@ -115,7 +115,6 @@ async def _load_project_peer_active_lines(
     project_id: str,
     owner_id: int,
     exclude_run_id: str,
-    budget_tokens: int,
 ) -> list[str]:
     active_runs = list(
         (
@@ -135,15 +134,11 @@ async def _load_project_peer_active_lines(
     )
     if not active_runs:
         return []
-    all_lines = [
+    return [
         f"- run_id={r.id} | session_id={r.session_id} | 状态={format_blackboard_prompt_run_state(r.state, r.active_interrupt_kind)[1]}"
         + (f" | 名称={r.display_name}" if r.display_name else "")
         for r in active_runs
     ]
-    selected, overflow = pack_items_within_budget(all_lines, budget_tokens, render_fn=lambda line: line)
-    if overflow > 0:
-        selected.append(f"… 另有 {overflow} 个项目在途任务未展开")
-    return selected
 
 
 def _format_project_file_entry(item: ProjectFileOut) -> str:
@@ -178,14 +173,13 @@ async def _project_run_context_provider(
     catalog_model: ModelCatalog | None,
     resume: bool,
 ) -> list[RunContextContribution]:
-    """按动态比例预算向项目工作区运行注入共享文件摘要索引（resume=True 时仅增量追加挂起期间新增文件与活跃任务变化）。"""
+    """向项目工作区运行输出带层级与估算成本元数据的共享文件索引片段，交由 L0-L5 单遍预算器统一裁剪。"""
+    del catalog_model
     if run.project_id is None:
         return []
     project = await find_owned_project(db, run.project_id, run.owner_id)
     if project is None:
         return []
-    context_window = catalog_model.context_window if catalog_model is not None else None
-    budget = ProportionalContextBudgeter().allocate(context_window=context_window)
 
     if resume:
         delta_docs: list[ContextDocumentItem] = []
@@ -223,32 +217,37 @@ async def _project_run_context_provider(
         )
         mounted_delta = [item for item in mounted_items if item.id in updated_file_ids]
         unmounted_delta = [item for item in unmounted_items if item.id in updated_file_ids]
+        delta_ver = f"delta:{len(mounted_delta) + len(unmounted_delta)}"
         if mounted_delta:
-            all_delta_lines = [_format_project_file_entry(item) for item in mounted_delta]
-            selected_files, file_overflow = pack_items_within_budget(
-                all_delta_lines,
-                budget.blackboard_tokens,
-                render_fn=lambda line: line,
-            )
-            if file_overflow > 0:
-                selected_files.append(f"… 另有 {file_overflow} 个新增项目共享文件未展开")
+            delta_content = "\n".join(_format_project_file_entry(item) for item in mounted_delta)
             delta_docs.append(
                 ContextDocumentItem(
                     source="project_files_delta",
                     title="挂起/恢复期间项目工作区新增或更新的共享参考文件（已挂载至 /input）",
-                    content="\n".join(selected_files),
+                    content=delta_content,
+                    fragment_id=f"project:{project.id}:files_delta",
+                    source_version=delta_ver,
+                    visibility_scope=f"project:{project.id}",
+                    layer="L4",
+                    estimated_tokens=estimate_tokens(delta_content),
                 )
             )
         if unmounted_delta:
             unmounted_lines = [
                 f"- {item.filename}（{item.byte_size} B，未挂载至 /input：超出沙箱挂载体积上限）"
-                for item in unmounted_delta[:16]
+                for item in unmounted_delta
             ]
+            unmounted_content = "\n".join(unmounted_lines)
             delta_docs.append(
                 ContextDocumentItem(
                     source="project_files_unmounted_delta",
                     title="挂起/恢复期间未挂载至 /input 的超额项目文件",
-                    content="\n".join(unmounted_lines),
+                    content=unmounted_content,
+                    fragment_id=f"project:{project.id}:files_unmounted_delta",
+                    source_version=delta_ver,
+                    visibility_scope=f"project:{project.id}",
+                    layer="L4",
+                    estimated_tokens=estimate_tokens(unmounted_content),
                 )
             )
         peer_lines = await _load_project_peer_active_lines(
@@ -256,14 +255,19 @@ async def _project_run_context_provider(
             project_id=run.project_id,
             owner_id=run.owner_id,
             exclude_run_id=run.id,
-            budget_tokens=budget.blackboard_tokens,
         )
         if peer_lines:
+            peer_content = "\n".join(peer_lines)
             delta_docs.append(
                 ContextDocumentItem(
                     source="project_active_tasks_delta",
                     title="项目工作区恢复时刻其他在途与排队任务动态",
-                    content="\n".join(peer_lines),
+                    content=peer_content,
+                    fragment_id=f"project:{project.id}:active_tasks_delta",
+                    source_version=f"tasks:{len(peer_lines)}",
+                    visibility_scope=f"project:{project.id}",
+                    layer="L4",
+                    estimated_tokens=estimate_tokens(peer_content),
                 )
             )
         if not delta_docs:
@@ -275,7 +279,7 @@ async def _project_run_context_provider(
                 guidance="以上为挂起/恢复期间项目工作区的新增共享文件与在途任务变化，请结合最新状态继续执行。",
                 layer="L4",
                 visibility_scope=f"project:{project.id}",
-                source_version=f"delta:{len(mounted_delta) + len(unmounted_delta)}",
+                source_version=delta_ver,
             )
         ]
 
@@ -297,41 +301,35 @@ async def _project_run_context_provider(
     docs: list[ContextDocumentItem] = []
     version_sig = ",".join(f"{item.id}:v{getattr(item, 'version', 1)}" for item in file_items[:16])
     if mounted_items:
-        all_lines = [_format_project_file_entry(item) for item in mounted_items]
-        lines, overflow = pack_items_within_budget(
-            all_lines,
-            budget.blackboard_tokens,
-            render_fn=lambda line: line,
-        )
-        if overflow > 0:
-            lines.append(f"… 另有 {overflow} 个项目共享文件未展开")
+        mounted_content = "\n".join(_format_project_file_entry(item) for item in mounted_items)
         docs.append(
             ContextDocumentItem(
                 source="project_files",
                 title="项目工作区共享参考文件（已自动挂载至只读 /input 目录，按需使用 read_file 或代码沙箱读取）",
-                content="\n".join(lines),
+                content=mounted_content,
                 fragment_id=f"project:{project.id}:files",
                 source_version=version_sig or "v1",
                 visibility_scope=f"project:{project.id}",
                 layer="L4",
+                estimated_tokens=estimate_tokens(mounted_content),
             )
         )
     if unmounted_items:
         unmounted_lines = [
             f"- {item.filename}（file_id={item.artifact_id}，{item.byte_size} B，未挂载至 /input：项目共享文件总大小超出沙箱挂载上限）"
-            for item in unmounted_items[:16]
+            for item in unmounted_items
         ]
-        if len(unmounted_items) > 16:
-            unmounted_lines.append(f"… 另有 {len(unmounted_items) - 16} 个超额未挂载文件")
+        unmounted_content = "\n".join(unmounted_lines)
         docs.append(
             ContextDocumentItem(
                 source="project_files_unmounted",
                 title="项目工作区中因超出沙箱挂载预算而未挂载至 /input 的文件（请勿假定它们存在于 /input 目录）",
-                content="\n".join(unmounted_lines),
+                content=unmounted_content,
                 fragment_id=f"project:{project.id}:files_unmounted",
                 source_version=version_sig or "v1",
                 visibility_scope=f"project:{project.id}",
                 layer="L4",
+                estimated_tokens=estimate_tokens(unmounted_content),
             )
         )
     if not docs:

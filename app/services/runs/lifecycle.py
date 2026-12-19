@@ -53,6 +53,21 @@ from app.services.runs.hooks import (
     validate_checkpoint_thread_owner,
     write_committed_checkpoint,
 )
+from app.services.runs.recovery import (
+    STEP_CURSOR_VERSION as STEP_CURSOR_VERSION,
+    CancellationState as CancellationState,
+    CursorPhase as CursorPhase,
+    ExecutionOwnershipState as ExecutionOwnershipState,
+    FinalResult as FinalResult,
+    InvocationRecoveryState as InvocationRecoveryState,
+    RecoveryAction as RecoveryAction,
+    RecoveryDecision as RecoveryDecision,
+    RetryBudget as RetryBudget,
+    StepCursor as StepCursor,
+    UnsupportedCursorVersionError as UnsupportedCursorVersionError,
+    decide_recovery as decide_recovery,
+    decode_step_cursor_payload as decode_step_cursor_payload,
+)
 from app.services.runs.streaming.bus import (
     bump_blackboard_scopes,
     notify_run_cancel,
@@ -175,106 +190,15 @@ def attempt_from_run(run: AgentRun) -> AttemptRef:
     )
 
 
-STEP_CURSOR_VERSION = 1
-
-
-class CursorPhase(StrEnum):
-    """步骤恢复游标阶段，持久化在 RunStepSnapshot.state_json["cursor"] 中。"""
-
-    BEFORE_MODEL = "before_model"
-    TOOL_PLANNED = "tool_planned"
-    WAITING = "waiting"
-    CANDIDATE_OUTPUT = "candidate_output"
-    COMPLETED = "completed"
-    TERMINAL = "terminal"
-
-
-class UnsupportedCursorVersionError(RuntimeError):
-    """步骤快照中的游标版本不受当前运行时支持，必须停止推进并给出可诊断原因。"""
-
-    def __init__(self, version: Any) -> None:
-        self.version = version
-        super().__init__(f"不支持的步骤游标版本: {version!r}")
-
-
-@dataclass(slots=True)
-class StepCursor:
-    """带版本的轻量恢复游标：仅记录下一动作、待处理动作身份、等待引用、已确认输入水位与预算，不重复序列化消息历史。"""
-
-    version: int = STEP_CURSOR_VERSION
-    phase: CursorPhase = CursorPhase.BEFORE_MODEL
-    pending_tool_calls: list[dict[str, Any]] = field(default_factory=list)
-    wait_interrupt_kind: str | None = None
-    acked_steer_count: int = 0
-    acked_inbox_seq: int = 0
-    model_steps_used: int = 0
-    completion_guard_retries: int = 0
-    guard_checked: bool = False
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "version": int(self.version),
-            "phase": self.phase.value,
-            "pending_tool_calls": [dict(item) for item in self.pending_tool_calls],
-            "wait_interrupt_kind": self.wait_interrupt_kind,
-            "acked_steer_count": int(self.acked_steer_count),
-            "acked_inbox_seq": int(self.acked_inbox_seq),
-            "model_steps_used": int(self.model_steps_used),
-            "completion_guard_retries": int(self.completion_guard_retries),
-            "guard_checked": bool(self.guard_checked),
-        }
-
-    @classmethod
-    def from_dict(cls, raw: Mapping[str, Any]) -> "StepCursor":
-        ver = raw.get("version")
-        if type(ver) is not int or ver != STEP_CURSOR_VERSION:
-            raise UnsupportedCursorVersionError(ver)
-        raw_phase = raw.get("phase")
-        try:
-            phase = CursorPhase(str(raw_phase))
-        except ValueError as exc:
-            raise UnsupportedCursorVersionError(f"phase={raw_phase!r}") from exc
-        raw_calls = raw.get("pending_tool_calls")
-        pending_calls = [dict(item) for item in raw_calls if isinstance(item, Mapping)] if isinstance(raw_calls, list) else []
-        wait_kind = raw.get("wait_interrupt_kind")
-        return cls(
-            version=ver,
-            phase=phase,
-            pending_tool_calls=pending_calls,
-            wait_interrupt_kind=str(wait_kind) if isinstance(wait_kind, str) and wait_kind else None,
-            acked_steer_count=max(0, int(raw.get("acked_steer_count") or 0)),
-            acked_inbox_seq=max(0, int(raw.get("acked_inbox_seq") or 0)),
-            model_steps_used=max(0, int(raw.get("model_steps_used") or 0)),
-            completion_guard_retries=max(0, int(raw.get("completion_guard_retries") or 0)),
-            guard_checked=bool(raw.get("guard_checked", False)),
-        )
-
-
 def decode_step_cursor(snapshot: RunStepSnapshot) -> StepCursor:
     """单一游标解码器：存在 cursor 时严格校验版本（未知版本失败关闭）；
     缺失 cursor 时仅保留单向历史读取（退出判据：`SELECT count(*) FROM yp_run_step_snapshot WHERE state_json->>'cursor' IS NULL` 归零后移除）。
     """
-    raw_state = snapshot.state_json if isinstance(snapshot.state_json, Mapping) else {}
-    if "cursor" in raw_state and raw_state["cursor"] is not None:
-        raw_cursor = raw_state["cursor"]
-        if not isinstance(raw_cursor, Mapping):
-            raise UnsupportedCursorVersionError(type(raw_cursor).__name__)
-        return StepCursor.from_dict(raw_cursor)
-    guard_retries = max(0, int(raw_state.get("completion_guard_retries") or 0))
-    if snapshot.pending_interrupt_json is not None:
-        raw_kind = snapshot.pending_interrupt_json.get("kind") if isinstance(snapshot.pending_interrupt_json, Mapping) else None
-        return StepCursor(
-            phase=CursorPhase.WAITING,
-            wait_interrupt_kind=str(raw_kind) if isinstance(raw_kind, str) and raw_kind else None,
-            completion_guard_retries=guard_retries,
-        )
-    if snapshot.node_name == "completed":
-        return StepCursor(phase=CursorPhase.COMPLETED, completion_guard_retries=guard_retries, guard_checked=True)
-    if snapshot.node_name == "interrupted":
-        return StepCursor(phase=CursorPhase.TERMINAL, completion_guard_retries=guard_retries)
-    if snapshot.node_name == "model":
-        return StepCursor(phase=CursorPhase.CANDIDATE_OUTPUT, completion_guard_retries=guard_retries, guard_checked=False)
-    return StepCursor(phase=CursorPhase.BEFORE_MODEL, completion_guard_retries=guard_retries)
+    return decode_step_cursor_payload(
+        snapshot.state_json if isinstance(snapshot.state_json, Mapping) else None,
+        node_name=snapshot.node_name,
+        pending_interrupt_json=snapshot.pending_interrupt_json if isinstance(snapshot.pending_interrupt_json, Mapping) else None,
+    )
 
 
 def attempt_where_clauses(attempt: AttemptRef) -> tuple[ColumnElement[bool], ...]:
@@ -1589,21 +1513,31 @@ async def complete_run(
     *,
     checkpoint_id: str | None = None,
     final_text: str | None = None,
+    final_result: FinalResult | None = None,
     artifact_settings: ArtifactStorageSettings | None = None,
 ) -> AgentRun:
     if attempt.run_id != run_id:
         raise RunConflictError("执行器租约已失效")
-    if final_text is not None and (not final_text.strip() or len(final_text) > 262144):
+    result_obj = (
+        final_result
+        if final_result is not None
+        else FinalResult(answer=final_text, final_checkpoint_id=checkpoint_id)
+    )
+    if result_obj.has_unresolved_effects:
+        raise RunConflictError("存在未确认的外部副作用操作，拒绝提交任务成功终态")
+    effective_checkpoint_id = result_obj.final_checkpoint_id if result_obj.final_checkpoint_id is not None else checkpoint_id
+    effective_final_text = result_obj.answer if result_obj.answer is not None else final_text
+    if effective_final_text is not None and (not effective_final_text.strip() or len(effective_final_text) > 262144):
         raise ValueError("最终回答为空或超过长度限制")
     run = await db.get(AgentRun, run_id)
     if run is None:
         raise RunNotFoundError("运行不存在")
     expected_cp: str | None | EllipsisType = ...
-    if checkpoint_id is not None:
+    if effective_checkpoint_id is not None:
         snap_exists = await db.scalar(
             select(RunStepSnapshot.id)
             .where(
-                RunStepSnapshot.id == checkpoint_id,
+                RunStepSnapshot.id == effective_checkpoint_id,
                 RunStepSnapshot.run_id == run_id,
                 RunStepSnapshot.is_deleted == 0,
             )
@@ -1611,8 +1545,8 @@ async def complete_run(
         )
         if snap_exists is None:
             raise RunConflictError("候选步骤快照不存在，拒绝完成运行")
-        expected_cp = checkpoint_id
-    if final_text is not None:
+        expected_cp = effective_checkpoint_id
+    if effective_final_text is not None:
         resolved = (await db.scalars(select(RunInterrupt).where(RunInterrupt.run_id == run_id, RunInterrupt.state == InterruptState.RESOLVED))).all()
         rejected = [
             action["name"]
@@ -1625,7 +1559,7 @@ async def complete_run(
             done = int(run.tool_call_count or 0)
             note = f"\n\n本轮执行记录：{done} 次工具调用已完成；{len(rejected)} 项操作已拒绝且未执行。"
             note += "拒绝不会回滚此前已发生的操作；若需执行已拒绝操作，请明确发起新任务。"
-            final_text = final_text[: 262144 - len(note)] + note
+            effective_final_text = effective_final_text[: 262144 - len(note)] + note
     completed_at = shanghai_now(naive=True)
     completed = await transition_run_state(
         db,
@@ -1633,18 +1567,18 @@ async def complete_run(
         RunState.COMPLETED,
         now=completed_at,
         attempt=attempt,
-        checkpoint_id=checkpoint_id,
+        checkpoint_id=effective_checkpoint_id,
         expected_checkpoint_id=expected_cp,
         notify_listeners=False,
     )
-    if final_text is not None:
-        db.add(AgentRunMessage(run_id=run_id, owner_id=run.owner_id, role=MessageRole.ASSISTANT, content=final_text))
+    if effective_final_text is not None:
+        db.add(AgentRunMessage(run_id=run_id, owner_id=run.owner_id, role=MessageRole.ASSISTANT, content=effective_final_text))
         await db.flush()
     for hook in iter_run_completion_hooks():
         await hook(db, completed, completed_at, artifact_settings=artifact_settings)
-    if checkpoint_id:
-        await write_committed_checkpoint(db, completed, checkpoint_id)
-    await _append_delivery(db, completed, final_text)
+    if effective_checkpoint_id:
+        await write_committed_checkpoint(db, completed, effective_checkpoint_id)
+    await _append_delivery(db, completed, effective_final_text)
     for listener in iter_run_state_listeners():
         await listener(db, completed, RunState.COMPLETED, completed_at)
     return completed
@@ -2039,29 +1973,60 @@ def decide_orphan_recovery(
     max_recovery_attempts: int,
     interrupt: RunInterrupt | None = None,
 ) -> tuple[str, str | None]:
-    """纯函数：根据运行当前 checkpoint_id 指向的唯一快照与 SSOT 游标决定失联恢复动作（'requeue' / 'restore_interrupt' / 'fail'）。"""
-    if int(run.recovery_attempt or 0) >= max_recovery_attempts:
-        return "fail", "lease_expired"
-    if run.checkpoint_id is None:
-        return "requeue", None
-    if snapshot is None or snapshot.run_id != run.id:
-        return "fail", "checkpoint_mismatch"
-    try:
-        cursor = decode_step_cursor(snapshot)
-    except UnsupportedCursorVersionError:
-        return "fail", "checkpoint_error"
-    if cursor.phase == CursorPhase.TERMINAL:
-        return "fail", "lease_expired"
-    if snapshot.pending_interrupt_json is not None:
-        if (
-            interrupt is not None
-            and interrupt.run_id == run.id
-            and interrupt.checkpoint_id == snapshot.id
-            and interrupt.state in (InterruptState.RESOLVED, InterruptState.PENDING)
-        ):
-            return "restore_interrupt", snapshot.id
-        return "fail", "checkpoint_mismatch"
-    return "requeue", snapshot.id
+    """纯函数适配层：将 ORM 快照/中断投影为领域事实并委托给 `decide_recovery` 单一恢复决策矩阵。"""
+    has_cp = run.checkpoint_id is not None
+    snap_matches = (not has_cp) or (snapshot is not None and snapshot.run_id == run.id)
+    cursor: StepCursor | None = None
+    cursor_valid = True
+    cursor_err: str | None = None
+    if has_cp and snapshot is not None and snap_matches:
+        try:
+            cursor = decode_step_cursor(snapshot)
+        except UnsupportedCursorVersionError:
+            cursor_valid = False
+            cursor_err = "checkpoint_error"
+    has_pending = bool(snapshot is not None and snapshot.pending_interrupt_json is not None)
+    intr_matches = bool(
+        has_pending
+        and snapshot is not None
+        and interrupt is not None
+        and interrupt.run_id == run.id
+        and interrupt.checkpoint_id == snapshot.id
+    )
+    ownership = ExecutionOwnershipState(
+        has_checkpoint=has_cp,
+        checkpoint_id=snapshot.id if (snapshot is not None and snap_matches) else run.checkpoint_id,
+        snapshot_matches_run=snap_matches,
+        cursor_valid=cursor_valid,
+        cursor_error_code=cursor_err,
+        worker_alive=False,
+        lease_expired=True,
+        has_pending_interrupt=has_pending,
+        interrupt_matches_checkpoint=intr_matches,
+        interrupt_state=interrupt.state if intr_matches and interrupt is not None else None,
+        interrupt_kind=interrupt.kind if intr_matches and interrupt is not None else None,
+    )
+    cancellation = CancellationState(
+        cancel_requested=(run.state == RunState.CANCEL_REQUESTED),
+        already_cancelled=(run.state == RunState.CANCELLED),
+    )
+    budget = RetryBudget(
+        recovery_attempt=int(run.recovery_attempt or 0),
+        max_recovery_attempts=max_recovery_attempts,
+    )
+    decision = decide_recovery(
+        run.state,
+        cursor,
+        (),
+        ownership,
+        cancellation,
+        budget,
+    )
+    if decision.action == RecoveryAction.FAIL:
+        return "fail", decision.failure_code or "lease_expired"
+    if has_pending and decision.action in (RecoveryAction.WAIT_FOR_APPROVAL, RecoveryAction.RESUME):
+        return "restore_interrupt", decision.checkpoint_id
+    return "requeue", decision.checkpoint_id
 
 
 async def recover_orphaned_run(
@@ -2526,3 +2491,279 @@ async def release_root_model_call(
     root.root_budget_state = tracker.to_dict()
     await db.flush()
     return tracker
+
+
+@dataclass(frozen=True, slots=True)
+class SessionRunsCancelResult:
+    """会话级批量取消领域命令返回摘要。"""
+
+    cancelled_main_run_ids: tuple[str, ...]
+    cancelled_subagent_run_ids: tuple[str, ...]
+    active_cancelling_count: int
+
+
+async def cancel_session_runs_batch(
+    db: AsyncSession,
+    *,
+    main_runs: Sequence[AgentRun],
+    subagent_runs: Sequence[AgentRun] = (),
+    actor_id: int,
+    now: datetime,
+    cancel_grace_seconds: int,
+    failure_code: str = "user_cancelled",
+) -> SessionRunsCancelResult:
+    """会话级批量取消唯一写入口：先取消子任务再取消主任务，统一处理 RUNNING 宽限期与 QUEUED/INTERRUPTED 直接终结。"""
+    cancelled_main: list[str] = []
+    cancelled_sub: list[str] = []
+    active_cancelling = 0
+    cancel_deadline = now + timedelta(seconds=max(1, int(cancel_grace_seconds)))
+
+    ordered_targets: list[tuple[AgentRun, bool]] = [
+        *((r, False) for r in subagent_runs),
+        *((r, True) for r in main_runs),
+    ]
+    for target_run, is_main in ordered_targets:
+        bucket = cancelled_main if is_main else cancelled_sub
+        for _ in range(5):
+            if target_run.state == RunState.CANCELLED:
+                if target_run.id not in bucket:
+                    bucket.append(target_run.id)
+                break
+            if target_run.state in TERMINAL_STATES:
+                break
+            if target_run.state == RunState.CANCEL_REQUESTED:
+                if target_run.cancel_deadline_at is None:
+                    await db.execute(
+                        update(AgentRun)
+                        .where(
+                            AgentRun.id == target_run.id,
+                            AgentRun.tenant_id == int(target_run.tenant_id),
+                            AgentRun.state == RunState.CANCEL_REQUESTED,
+                            AgentRun.cancel_deadline_at.is_(None),
+                        )
+                        .values(cancel_deadline_at=cancel_deadline)
+                        .execution_options(synchronize_session=False)
+                    )
+                    target_run.cancel_deadline_at = cancel_deadline
+                queue_run_cancel_signal(db, target_run.id)
+                queue_run_notification(db, target_run.id, terminal=False)
+                if target_run.id not in bucket:
+                    bucket.append(target_run.id)
+                active_cancelling += 1
+                break
+            if target_run.state == RunState.RUNNING:
+                try:
+                    updated = await transition_run_state(
+                        db,
+                        target_run,
+                        RunState.CANCEL_REQUESTED,
+                        now=now,
+                        cancel_grace_seconds=cancel_grace_seconds,
+                    )
+                except RunConflictError:
+                    await db.refresh(target_run)
+                    continue
+                queue_run_cancel_signal(db, updated.id)
+                queue_run_notification(db, updated.id, terminal=False)
+                if updated.id not in bucket:
+                    bucket.append(updated.id)
+                active_cancelling += 1
+                break
+            await db.execute(
+                update(RunInterrupt)
+                .where(
+                    RunInterrupt.run_id == target_run.id,
+                    RunInterrupt.state == InterruptState.PENDING,
+                    RunInterrupt.is_deleted == 0,
+                )
+                .values(state=InterruptState.CANCELLED, resolved_by=actor_id, resolved_at=now)
+                .execution_options(synchronize_session=False)
+            )
+            try:
+                updated = await transition_run_state(
+                    db,
+                    target_run,
+                    RunState.CANCELLED,
+                    now=now,
+                    failure_code=failure_code,
+                )
+            except RunConflictError:
+                await db.refresh(target_run)
+                continue
+            queue_run_notification(db, updated.id, terminal=True)
+            if updated.id not in bucket:
+                bucket.append(updated.id)
+            break
+
+    return SessionRunsCancelResult(
+        cancelled_main_run_ids=tuple(cancelled_main),
+        cancelled_subagent_run_ids=tuple(cancelled_sub),
+        active_cancelling_count=active_cancelling,
+    )
+
+
+async def soft_delete_runs_batch(
+    db: AsyncSession,
+    *,
+    run_ids: Sequence[str],
+) -> int:
+    """回退会话时受控软删运行记录的唯一写入口。"""
+    unique_ids = list(dict.fromkeys(str(rid).strip() for rid in run_ids if str(rid).strip()))
+    if not unique_ids:
+        return 0
+    res = await db.execute(
+        update(AgentRun)
+        .where(AgentRun.id.in_(unique_ids), AgentRun.is_deleted == 0)
+        .values(is_deleted=1)
+        .execution_options(synchronize_session=False)
+    )
+    return int(res.rowcount or 0)
+
+
+async def transfer_supervised_runs_on_handoff(
+    db: AsyncSession,
+    *,
+    descendant_ids: Sequence[str],
+    direct_child_ids: Sequence[str],
+    target_session_id: str,
+    target_cancel_epoch: int,
+    target_parent_run_id: str | None,
+) -> int:
+    """受控转交时原子迁移在途后代运行与直接子任务监督归属的唯一写入口。"""
+    unique_descendants = list(dict.fromkeys(str(rid).strip() for rid in descendant_ids if str(rid).strip()))
+    unique_direct = list(dict.fromkeys(str(rid).strip() for rid in direct_child_ids if str(rid).strip()))
+    if not unique_descendants:
+        return 0
+    child_res = await db.execute(
+        update(AgentRun)
+        .where(
+            AgentRun.id.in_(unique_descendants),
+            AgentRun.is_deleted == 0,
+            AgentRun.state.not_in(TERMINAL_STATES),
+        )
+        .values(
+            session_id=target_session_id,
+            delivery_target_session_id=target_session_id,
+            execution_mode=RunExecutionMode.BACKGROUND.value,
+            cancel_epoch=int(target_cancel_epoch),
+        )
+        .execution_options(synchronize_session=False)
+    )
+    moved = int(child_res.rowcount or 0)
+    if unique_direct:
+        await db.execute(
+            update(AgentRun)
+            .where(
+                AgentRun.id.in_(unique_direct),
+                AgentRun.is_deleted == 0,
+                AgentRun.state.not_in(TERMINAL_STATES),
+            )
+            .values(parent_run_id=target_parent_run_id)
+            .execution_options(synchronize_session=False)
+        )
+    return moved
+
+
+async def set_run_execution_mode(
+    db: AsyncSession,
+    *,
+    execution_mode: RunExecutionMode | str,
+    run_ids: Sequence[str] | None = None,
+    parent_run_id: str | None = None,
+) -> int:
+    """受控切换运行执行模式（SYNC / BACKGROUND）的唯一写入口。"""
+    normalized_mode = RunExecutionMode(execution_mode).value
+    conditions: list[ColumnElement[bool]] = [AgentRun.is_deleted == 0]
+    if run_ids is not None:
+        unique_ids = list(dict.fromkeys(str(rid).strip() for rid in run_ids if str(rid).strip()))
+        if not unique_ids:
+            return 0
+        conditions.append(AgentRun.id.in_(unique_ids))
+    elif parent_run_id is not None:
+        conditions.append(AgentRun.parent_run_id == parent_run_id)
+    else:
+        raise ValueError("必须指定 run_ids 或 parent_run_id")
+    res = await db.execute(
+        update(AgentRun)
+        .where(*conditions)
+        .values(execution_mode=normalized_mode)
+        .execution_options(synchronize_session=False)
+    )
+    return int(res.rowcount or 0)
+
+
+async def update_run_wait_dependencies(
+    db: AsyncSession,
+    *,
+    run_id: str,
+    dependency_ids: Sequence[str],
+    merge: bool = True,
+) -> list[str]:
+    """受控写入运行多等待 DAG 依赖列表的唯一写入口。"""
+    waiter = await db.get(AgentRun, run_id)
+    if waiter is None or waiter.is_deleted != 0:
+        raise RunNotFoundError("等待方运行不存在")
+    normalized = list(dict.fromkeys(str(dep).strip() for dep in dependency_ids if str(dep).strip()))
+    if merge:
+        updated_deps = list(dict.fromkeys([*(waiter.wait_dependency_ids or ()), *normalized]))
+    else:
+        updated_deps = normalized
+    await db.execute(
+        update(AgentRun)
+        .where(
+            AgentRun.id == waiter.id,
+            AgentRun.tenant_id == int(waiter.tenant_id),
+            AgentRun.is_deleted == 0,
+        )
+        .values(wait_dependency_ids=updated_deps)
+        .execution_options(synchronize_session=False)
+    )
+    waiter.wait_dependency_ids = updated_deps
+    return updated_deps
+
+
+async def bind_terminal_closed_checkpoint(
+    db: AsyncSession,
+    run: AgentRun,
+    checkpoint_id: str,
+) -> bool:
+    """为已进入终态的运行绑定唯一闭合检查点指针的受控写入口（严格限制仅允许终态运行且租户一致）。"""
+    if not checkpoint_id:
+        raise ValueError("闭合检查点 ID 不能为空")
+    res = await db.execute(
+        update(AgentRun)
+        .where(
+            AgentRun.id == run.id,
+            AgentRun.tenant_id == int(run.tenant_id),
+            AgentRun.state.in_(TERMINAL_STATES),
+            AgentRun.is_deleted == 0,
+        )
+        .values(checkpoint_id=checkpoint_id)
+        .execution_options(synchronize_session=False)
+    )
+    if int(res.rowcount or 0) != 1:
+        return False
+    run.checkpoint_id = checkpoint_id
+    return True
+
+
+async def bind_run_delivery_target(
+    db: AsyncSession,
+    *,
+    run_id: str,
+    delivery_target_session_id: str | None,
+    request_key: str | None = None,
+) -> bool:
+    """受控绑定运行的投递目标会话（及可选确定性请求幂等键），消除外部模块直改 AgentRun。"""
+    values: dict[str, Any] = {"delivery_target_session_id": delivery_target_session_id}
+    if request_key is not None:
+        if not request_key or len(request_key) > 128:
+            raise ValueError("无效的运行提交幂等键")
+        values["request_key"] = request_key
+    res = await db.execute(
+        update(AgentRun)
+        .where(AgentRun.id == run_id, AgentRun.is_deleted == 0)
+        .values(**values)
+        .execution_options(synchronize_session=False)
+    )
+    return int(res.rowcount or 0) == 1

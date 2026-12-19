@@ -19,6 +19,7 @@ from app.core.tenant import tenant_scope
 from app.models.memory import MemoryItem, MemoryProjection
 from app.models.run import AgentRun
 from app.services.memory.extractor import PlatformMemoryModelResolver, PydanticAIMemoryExtractor
+from app.services.harness.context import assemble_model_request_context
 from app.services.memory.hooks import MemoryWireRequestEnricher, build_memory_deps, build_memory_runtime_settings
 from app.services.memory.index_pg import build_pg_hybrid_search_sql, lexical_terms
 from app.services.memory.protocols import (
@@ -236,7 +237,14 @@ async def test_wire_enricher_injects_copy_and_drops_revoked_items_on_reuse(tmp_p
                 run = await db.get(AgentRun, run_id)
         original = [ModelRequest(parts=[UserPromptPart(content="周报怎么写")])]
         enricher = MemoryWireRequestEnricher()
-        enriched = await enricher(run, original, context_window=32_768)
+        frags = await enricher.provide_fragments(run, original, context_window=32_768)
+        assert len(frags) == 1
+        enriched = assemble_model_request_context(
+            base_messages=original,
+            extra_fragments=frags,
+            context_window=32_768,
+            run_id=run.id,
+        ).messages
         assert len(original) == 1 and len(enriched) == 2
         assert enriched[-1] is original[-1]
         part = enriched[0].parts[0]
@@ -248,8 +256,8 @@ async def test_wire_enricher_injects_copy_and_drops_revoked_items_on_reuse(tmp_p
             async with m.sessions.begin() as db:
                 row = await db.get(MemoryItem, item)
                 row.state = MemoryItemState.FORGOTTEN.value
-        reused = await enricher(run, original, context_window=32_768)
-        assert reused == original
+        reused = await enricher.provide_fragments(run, original, context_window=32_768)
+        assert reused == []
 
 
 @pytest.mark.anyio

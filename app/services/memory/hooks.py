@@ -7,7 +7,7 @@ from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 import hashlib
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
 from sqlalchemy import select
@@ -16,9 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.context_budget import (
     ContextFragment,
     ContextLayer,
-    ProportionalContextBudgeter,
     estimate_tokens,
-    pack_items_within_budget,
 )
 from app.core.enums.common import MessageRole
 from app.core.enums.memory import MemoryLearningMode, MemoryScopeKind, MemorySourceType
@@ -26,7 +24,6 @@ from app.core.enums.run import InterruptKind, InterruptState, RunEventType
 from app.core.settings import AppSettings, MemorySettings
 from app.core.tenant import require_current_tenant_id
 from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage, RunInterrupt
-from app.services.harness.prompts import UntrustedDocument, build_untrusted_context_message
 from app.services.memory.index_pg import MemoryIndexDeps, build_same_database_memory_index
 from app.services.memory.protocols import (
     ExtractionSourceSnippet,
@@ -598,11 +595,7 @@ class MemoryWireRequestEnricher:
         position, query = _last_user_prompt_text(messages)
         if position is None or not query.strip():
             return []
-        budgeter = ProportionalContextBudgeter(
-            memory_ratio=deps.settings.recall_budget_ratio,
-            default_window=deps.settings.default_context_window,
-        )
-        allocation = budgeter.allocate(context_window=context_window)
+        effective_window = int(context_window) if (context_window is not None and int(context_window) > 0) else deps.settings.default_context_window
         tenant_id = int(run.tenant_id)
         cached = self._pins.get(run.id)
         if cached is not None and cached[0] == query:
@@ -613,7 +606,7 @@ class MemoryWireRequestEnricher:
                 run.id,
                 tenant_id=tenant_id,
                 query=query,
-                context_window=allocation.effective_window,
+                context_window=effective_window,
             )
         self._pins[run.id] = (query, result)
         self._pins.move_to_end(run.id)
@@ -647,46 +640,6 @@ class MemoryWireRequestEnricher:
             )
         return fragments
 
-    async def __call__(self, run: AgentRun, messages: Sequence[ModelMessage], *, context_window: int | None) -> list[ModelMessage]:
-        out = list(messages)
-        deps = memory_runtime_or_none()
-        if deps is None:
-            return out
-        position, query = _last_user_prompt_text(out)
-        if position is None or not query.strip():
-            return out
-        fragments = await self.provide_fragments(run, out, context_window=context_window)
-        if not fragments:
-            return out
-        budgeter = ProportionalContextBudgeter(
-            memory_ratio=deps.settings.recall_budget_ratio,
-            default_window=deps.settings.default_context_window,
-        )
-        allocation = budgeter.allocate(context_window=context_window)
-        packed_frags, overflow = pack_items_within_budget(
-            fragments,
-            allocation.memory_tokens,
-            render_fn=lambda frag: frag.content,
-        )
-        if not packed_frags:
-            return out
-        rendered_lines = [frag.content for frag in packed_frags]
-        if overflow > 0:
-            rendered_lines.append(f"… 另有 {overflow} 条已召回记忆受预算限制未展开")
-        items_sig = "|".join(f"{frag.source_id}:{frag.source_version.lstrip('r')}" for frag in packed_frags)
-        boundary_token = hashlib.sha256(f"{run.id}:{items_sig}".encode("utf-8")).hexdigest()[:32]
-        message = build_untrusted_context_message(
-            [UntrustedDocument(source_type="memory", content="\n".join(rendered_lines), label="长期记忆参考")],
-            header=MEMORY_REFERENCE_HEADER,
-            guidance=MEMORY_REFERENCE_GUIDANCE,
-            token=boundary_token,
-            metadata={"memory_reference": True, "memory_item_ids": [frag.source_id for frag in packed_frags]},
-        )
-        if message is None:
-            return out
-        out.insert(position, message)
-        return out
-
 
 _WIRE_REQUEST_ENRICHER = MemoryWireRequestEnricher()
 
@@ -718,7 +671,7 @@ def register_memory_plugins(deps: MemoryDeps) -> None:
         return
     register_tool_source(MEMORY_PLUGIN_NAME, MemoryToolSource())
     register_run_state_listener(MEMORY_PLUGIN_NAME, _memory_run_state_listener)
-    register_wire_request_enricher(MEMORY_PLUGIN_NAME, _WIRE_REQUEST_ENRICHER)
+    register_wire_request_enricher(MEMORY_PLUGIN_NAME, cast(Any, _WIRE_REQUEST_ENRICHER))
     register_run_source_extraction_listener(MEMORY_PLUGIN_NAME, _memory_run_source_extraction_listener)
     register_memory_source_loader(MemorySourceType.SPACE_MESSAGE.value, load_space_message_sources)
     register_memory_source_loader(MemorySourceType.RUN_MESSAGE.value, load_run_message_sources)

@@ -42,7 +42,8 @@ from app.models.space import CollabSpace, CollabSpaceAgent, CollabSpaceMember
 from app.services.artifacts.context import save_run_attachments
 from app.services.harness.context import RuntimeRunConfig
 from app.services.harness.engine import execute_text_run
-from app.services.harness.loop import _AdaptiveTieredCompaction, _CollapseStaleAttachments, _workspace_file_key
+from app.services.harness.decisions import workspace_file_key as _workspace_file_key
+from app.services.harness.loop import _AdaptiveTieredCompaction, _CollapseStaleAttachments
 from app.services.providers.dialects import ProviderContextOverflowError
 from app.services.providers.gateway import build_chat_model
 from app.services.runs.lifecycle import create_run

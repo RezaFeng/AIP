@@ -195,6 +195,29 @@ def test_run_core_and_worker_boundaries() -> None:
         ),
     )
 
+    recovery_path = APP_ROOT / "services" / "runs" / "recovery.py"
+    assert recovery_path.is_file(), "缺少纯领域恢复决策模块 app/services/runs/recovery.py"
+    recovery_forbidden = (
+        "sqlalchemy",
+        "app.db",
+        "app.models",
+        "app.services.harness",
+        "app.services.tools",
+        "app.services.worker",
+        "app.services.sandbox",
+        "app.services.artifacts",
+        "app.services.spaces",
+        "app.services.projects",
+        "app.services.automations",
+        "app.services.sessions",
+    )
+    recovery_hits = [
+        f"app/services/runs/recovery.py:{lineno} -> {mod}"
+        for lineno, mod in _imported_modules(recovery_path)
+        if any(mod == prefix or mod.startswith(f"{prefix}.") for prefix in recovery_forbidden)
+    ]
+    assert not recovery_hits, "app/services/runs/recovery.py 必须保持零数据库与零外部副作用依赖:\n" + "\n".join(recovery_hits)
+
     assert not (APP_ROOT / "tasks").exists(), "旧版 app/tasks 目录应已彻底清理"
     assert not (APP_ROOT / "cli").exists(), "旧版 app/cli 目录应已收口为 app/worker.py 与 app/ops.py"
 
@@ -772,8 +795,17 @@ def test_harness_stays_pure_and_decoupled() -> None:
     subdirs = [p.name for p in harness_dir.iterdir() if p.is_dir() and p.name != "__pycache__"]
     assert not subdirs, f"app/services/harness/ 禁止子目录: {subdirs}"
     files = {p.name for p in harness_dir.glob("*.py")}
-    expected = {"__init__.py", "prompts.py", "context.py", "loop.py", "engine.py"}
-    assert files == expected, f"app/services/harness/ 仅允许 4 个内核文件: {files ^ expected}"
+    expected = {
+        "__init__.py",
+        "prompts.py",
+        "state.py",
+        "decisions.py",
+        "driver.py",
+        "context.py",
+        "loop.py",
+        "engine.py",
+    }
+    assert files == expected, f"app/services/harness/ 仅允许登记的内核模块: {files ^ expected}"
     _assert_no_forbidden_imports(
         harness_dir,
         (
@@ -781,6 +813,7 @@ def test_harness_stays_pure_and_decoupled() -> None:
             "app.services.orchestration",
             "app.models.session",
             "app.models.orchestration",
+            "app.models.auth",
             "app.services.worker",
             "app.services.mcp",
             "app.services.skills",
@@ -788,8 +821,35 @@ def test_harness_stays_pure_and_decoupled() -> None:
             "app.models.space",
             "app.services.projects",
             "app.models.project",
+            "app.models.automation",
         ),
     )
+
+    pure_modules = ("prompts.py", "state.py", "decisions.py", "driver.py")
+    pure_forbidden = (
+        "sqlalchemy",
+        "app.db",
+        "app.db.redis_client",
+        "app.models",
+        "app.models.sandbox",
+        "app.models.space",
+        "app.models.project",
+        "app.models.automation",
+        "app.services.artifacts",
+        "app.services.sandbox",
+        "app.services.spaces",
+        "app.services.projects",
+        "app.services.automations",
+        "app.services.sessions",
+        "app.services.worker",
+    )
+    pure_violations: list[str] = []
+    for mod_file in pure_modules:
+        mod_path = harness_dir / mod_file
+        for lineno, mod_name in _imported_modules(mod_path):
+            if any(mod_name == prefix or mod_name.startswith(f"{prefix}.") for prefix in pure_forbidden):
+                pure_violations.append(f"app/services/harness/{mod_file}:{lineno} -> {mod_name}")
+    assert not pure_violations, "Harness 纯推理模块禁止导入 DB/Redis/ORM/业务副作用域:\n" + "\n".join(pure_violations)
 
 
 def test_foundation_service_domains_never_depend_upward() -> None:

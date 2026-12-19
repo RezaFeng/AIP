@@ -9,7 +9,7 @@ from typing import Any
 from uuid import uuid4
 
 from pydantic import BaseModel
-from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
+from pydantic_ai.messages import ModelRequest, UserPromptPart
 from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness import AskUser
 from pydantic_ai_harness.ask_user import TOOL_NAME as ASK_USER_TOOL_NAME
@@ -18,6 +18,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.concurrency import QoSLane
+from app.core.context_budget import ContextFragment, ContextLayer
 from app.core.enums.common import MessageRole, UserRole
 from app.core.enums.model import ModelCapability, ModelKind, ProviderAuthType, ProviderKind
 from app.core.enums.run import InterruptDecision, InterruptKind, InterruptState, RunExecutionPhase, RunState
@@ -313,15 +314,28 @@ async def test_wire_enricher_does_not_pollute_snapshot_and_inbox_plus_source_ext
     inbox_delivered_once = False
     observed_phases: list[str] = []
 
-    async def _wire_enricher(_run: AgentRun, messages, *, context_window: int | None) -> list[ModelMessage]:
-        del context_window
-        return [
-            ModelRequest(
-                parts=[UserPromptPart(content="[EPHEMERAL_MEMORY_WIRE_ONLY] 用户偏好中文简洁输出")],
-                metadata={"memory_reference": True},
-            ),
-            *messages,
-        ]
+    class _TestWireEnricher:
+        async def provide_fragments(
+            self,
+            _run: AgentRun,
+            messages: Any,
+            *,
+            context_window: int | None,
+        ) -> list[ContextFragment]:
+            del messages, context_window
+            return [
+                ContextFragment(
+                    fragment_id="ephemeral-mem-1",
+                    layer=ContextLayer.L5,
+                    source_type="memory",
+                    content="[EPHEMERAL_MEMORY_WIRE_ONLY] 用户偏好中文简洁输出",
+                    visibility_scope=f"tenant:{int(_run.tenant_id)}",
+                    source_version="r1",
+                    source_id="ephemeral-1",
+                )
+            ]
+
+    _wire_enricher: Any = _TestWireEnricher()
 
     async def _inbox_provider(_db, _run: AgentRun) -> list[dict[str, Any]]:
         nonlocal inbox_delivered_once

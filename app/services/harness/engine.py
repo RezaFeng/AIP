@@ -1,7 +1,7 @@
 import asyncio
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
-from contextlib import suppress
-from dataclasses import dataclass, field
+from contextlib import AsyncExitStack, suppress
+from dataclasses import dataclass, field, replace
 import time
 from typing import Any, Protocol
 
@@ -20,6 +20,7 @@ from pydantic_ai.exceptions import (
 )
 from pydantic_ai.messages import BinaryContent, ImageUrl, ModelRequest, ModelResponse, ToolCallPart, ToolReturn, ToolReturnPart, UserPromptPart
 from pydantic_ai.models import Model
+from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness import Planning
 from pydantic_ai_harness.detect_loops import LoopDetectedError
@@ -44,7 +45,6 @@ from app.core.enums.tool import RecoveryPolicy, ToolEffect
 from app.core.security import build_execution_principal_from_run
 from app.core.settings import AppSettings
 from app.models.agent import AgentConfig
-from app.models.auth import Admin
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, AgentRunMessage, RunInterrupt, RunStepSnapshot, RunToolAction
@@ -106,14 +106,21 @@ from app.services.runs.interrupts import format_ask_user_resolution_text, get_in
 from app.services.runs.lifecycle import (
     TERMINAL_STATES,
     AttemptRef,
+    CancellationState,
+    ExecutionOwnershipState,
+    FinalResult,
+    InvocationRecoveryState,
     LeaseMonitorError,
     PostCommitSignals,
+    RecoveryAction,
+    RetryBudget,
     RunConflictError,
     acknowledge_cancel,
     attempt_from_run,
     claim_run,
     commit_run_step,
     complete_run,
+    decide_recovery,
     fail_run,
     flush_post_commit_signals,
     pop_post_commit_signals,
@@ -381,14 +388,13 @@ async def _resolve_default_summary_model(
     if resolved is None:
         return None
     s_model, s_provider = resolved
-    s_user = await db.get(Admin, run.owner_id)
     return build_chat_model(
         s_model,
         s_provider,
         session_id=run.session_id,
         request_context=RequestContext(
-            user_id=s_user.id if s_user is not None else run.owner_id,
-            username=s_user.username if s_user is not None else None,
+            user_id=run.owner_id,
+            username=None,
             session_id=run.session_id,
             thread_id=run.thread_id,
             run_id=run.id,
@@ -424,112 +430,133 @@ async def prepare_run_context(
         raise ValueError("必须且只能指定一种模型来源")
     if resume and resolve_tools is None:
         raise ValueError("恢复审批运行必须重新解析可用工具")
-    claimed = False
-    signals = PostCommitSignals()
+
+    # 1) 认领短事务：仅执行认领/租约核验与基础运行元数据校验，绝不持行锁调用远端 MCP / 工具装配 / 模型解析；
+    #    严格在事务成功 commit 后才提取并广播后置信号，回滚异常零脏广播。
+    claim_committed = False
+    early_failed_run: AgentRun | None = None
+    claim_signals = PostCommitSignals()
     attempt: AttemptRef | None = None
     lease_token = ""
+    run: AgentRun | None = None
+    catalog_model: ModelCatalog | None = None
+    input_message_id: int | None = None
+    input_text: str | None = None
+    drain_snapshot: RunStepSnapshot | None = None
+    interrupt: RunInterrupt | None = None
+
+    async with sessions.begin() as db:
+        if claimed_run is not None:
+            run = await db.get(AgentRun, run_id)
+            if (
+                run is None
+                or run.state != RunState.RUNNING
+                or not claimed_run.lease_token
+                or run.lease_token != claimed_run.lease_token
+                or int(run.lease_epoch or 0) != int(claimed_run.lease_epoch or 0)
+            ):
+                raise RunConflictError("预认领的执行器租约已失效")
+        else:
+            run = await (resume_interrupted_run if resume else claim_run)(
+                db,
+                run_id,
+                lease_seconds=active_settings.worker.fallback_lease_seconds,
+            )
+        if not run.trace_id:
+            run.trace_id = new_trace_id()
+        attempt = attempt_from_run(run)
+        lease_token = attempt.token
+        catalog_model = await db.get(ModelCatalog, run.model_id) if run.model_id is not None else None
+        user_msg_row = (
+            await db.execute(
+                select(AgentRunMessage.id, AgentRunMessage.content)
+                .where(AgentRunMessage.run_id == run_id, AgentRunMessage.role == MessageRole.USER)
+                .order_by(AgentRunMessage.id.asc())
+                .limit(1)
+            )
+        ).first()
+        input_message_id = int(user_msg_row[0]) if user_msg_row is not None else None
+        input_text = user_msg_row[1] if user_msg_row is not None else None
+        if not input_text:
+            early_failed_run = await fail_run(db, run_id, attempt, "runtime_error")
+        elif run.agent_id is not None:
+            agent = await db.get(AgentConfig, run.agent_id)
+            if agent is None or agent.is_deleted != 0 or not agent.enabled or not await can_execute_run_agent(db, run):
+                early_failed_run = await fail_run(db, run_id, attempt, "agent_access_revoked")
+        elif not await can_execute_run_agent(db, run):
+            early_failed_run = await fail_run(db, run_id, attempt, "agent_access_revoked")
+
+        if early_failed_run is None:
+            if not resume and run.checkpoint_id:
+                own_snap = await load_step_snapshot(db, run.checkpoint_id, thread_id=run.thread_id)
+                if own_snap is not None and own_snap.run_id == run_id and own_snap.pending_interrupt_json is None:
+                    drain_snapshot = own_snap
+            if resume:
+                interrupt = await db.scalar(select(RunInterrupt).where(RunInterrupt.run_id == run_id, RunInterrupt.checkpoint_id == run.checkpoint_id))
+                if interrupt is None:
+                    early_failed_run = await fail_run(db, run_id, attempt, "checkpoint_mismatch")
+        claim_signals = pop_post_commit_signals(db)
+    claim_committed = True
+
+    if claim_committed:
+        await notify_run_event(run_id, terminal=(early_failed_run is not None), redis_enabled=active_settings.run.redis_enabled)
+        if claim_signals:
+            await flush_post_commit_signals(sessions, claim_signals, redis_enabled=active_settings.run.redis_enabled)
+    if early_failed_run is not None:
+        return early_failed_run
+
+    assert run is not None
+    assert attempt is not None
+    assert input_text is not None
+    resuming_from_drain = drain_snapshot is not None
+
+    # 2) 事务外只读装配阶段（零 AgentRun 行锁）：解析工具集（含外部 MCP 连接）、上下文提供方、模型与会话放行集
+    context_contributions = []
+    summary_model: Model | None = None
+    session_allowed_names: frozenset[str] = frozenset()
+    effective_window = (
+        resolve_effective_context_window(
+            explicit_context_window=catalog_model.context_window,
+            standard_model=catalog_model.standard_model,
+            external_id=catalog_model.external_id,
+        )
+        if catalog_model is not None
+        else None
+    )
     try:
-        async with sessions.begin() as db:
-            try:
-                if claimed_run is not None:
-                    run = await db.get(AgentRun, run_id)
-                    if (
-                        run is None
-                        or run.state != RunState.RUNNING
-                        or not claimed_run.lease_token
-                        or run.lease_token != claimed_run.lease_token
-                        or int(run.lease_epoch or 0) != int(claimed_run.lease_epoch or 0)
-                    ):
-                        raise RunConflictError("预认领的执行器租约已失效")
-                else:
-                    run = await (resume_interrupted_run if resume else claim_run)(
-                        db,
+        async with sessions() as db:
+            toolset = await resolve_run_toolset(db, sessions, run, lease_token, resolve_tools, resume=resume, settings=active_settings)
+            if isinstance(toolset, str):
+                return await finish_interrupted(sessions, run_id, attempt, toolset, redis_enabled=active_settings.run.redis_enabled)
+            if not resuming_from_drain:
+                try:
+                    for provider in iter_run_context_providers():
+                        context_contributions.extend(await provider(db, run, catalog_model=catalog_model, resume=resume))
+                except RunContextUnavailableError as exc:
+                    return await finish_interrupted(sessions, run_id, attempt, exc.failure_code, redis_enabled=active_settings.run.redis_enabled)
+            if resolve_model is not None:
+                try:
+                    model = await resolve_model(db, run)
+                except Exception:
+                    return await finish_interrupted(
+                        sessions,
                         run_id,
-                        lease_seconds=active_settings.worker.fallback_lease_seconds,
+                        attempt,
+                        RunModelFailureReason.UPSTREAM,
+                        redis_enabled=active_settings.run.redis_enabled,
                     )
-                claimed = True
-                if not run.trace_id:
-                    run.trace_id = new_trace_id()
-                attempt = attempt_from_run(run)
-                lease_token = attempt.token
-                catalog_model = await db.get(ModelCatalog, run.model_id) if run.model_id is not None else None
-                user_msg_row = (
-                    await db.execute(
-                        select(AgentRunMessage.id, AgentRunMessage.content)
-                        .where(AgentRunMessage.run_id == run_id, AgentRunMessage.role == MessageRole.USER)
-                        .order_by(AgentRunMessage.id.asc())
-                        .limit(1)
-                    )
-                ).first()
-                input_message_id = int(user_msg_row[0]) if user_msg_row is not None else None
-                input_text = user_msg_row[1] if user_msg_row is not None else None
-                if not input_text:
-                    return await fail_run(db, run_id, attempt, "runtime_error")
-                if run.agent_id is not None:
-                    agent = await db.get(AgentConfig, run.agent_id)
-                    if agent is None or agent.is_deleted != 0 or not agent.enabled:
-                        return await fail_run(db, run_id, attempt, "agent_access_revoked")
-                    if not await can_execute_run_agent(db, run):
-                        return await fail_run(db, run_id, attempt, "agent_access_revoked")
-                elif not await can_execute_run_agent(db, run):
-                    return await fail_run(db, run_id, attempt, "agent_access_revoked")
-                drain_snapshot: RunStepSnapshot | None = None
-                if not resume and run.checkpoint_id:
-                    own_snap = await load_step_snapshot(db, run.checkpoint_id, thread_id=run.thread_id)
-                    if own_snap is not None and own_snap.run_id == run_id and own_snap.pending_interrupt_json is None:
-                        drain_snapshot = own_snap
-                resuming_from_drain = drain_snapshot is not None
-                toolset = await resolve_run_toolset(db, sessions, run, lease_token, resolve_tools, resume=resume, settings=active_settings)
-                if isinstance(toolset, str):
-                    return await fail_run(db, run_id, attempt, toolset)
-                effective_window = (
-                    resolve_effective_context_window(
-                        explicit_context_window=catalog_model.context_window,
-                        standard_model=catalog_model.standard_model,
-                        external_id=catalog_model.external_id,
-                    )
-                    if catalog_model is not None
-                    else None
-                )
-                context_contributions = []
-                if not resuming_from_drain:
-                    try:
-                        for provider in iter_run_context_providers():
-                            context_contributions.extend(await provider(db, run, catalog_model=catalog_model, resume=resume))
-                    except RunContextUnavailableError as exc:
-                        return await fail_run(db, run_id, attempt, exc.failure_code)
-                if resolve_model is not None:
-                    try:
-                        model = await resolve_model(db, run)
-                    except Exception:
-                        return await fail_run(db, run_id, attempt, RunModelFailureReason.UPSTREAM)
-                summary_model: Model | None = None
-                if resolve_summary_model is not None:
-                    with suppress(Exception):
-                        summary_model = await resolve_summary_model(db, run)
-                else:
-                    with suppress(Exception):
-                        summary_model = await _resolve_default_summary_model(db, run, redis_enabled=active_settings.run.redis_enabled)
-                interrupt: RunInterrupt | None = None
-                if resume:
-                    interrupt = await db.scalar(select(RunInterrupt).where(RunInterrupt.run_id == run_id, RunInterrupt.checkpoint_id == run.checkpoint_id))
-                    if interrupt is None:
-                        return await fail_run(db, run_id, attempt, "checkpoint_mismatch")
-                session_allowed_names = frozenset(await allowed_session_tools(db, run, run_settings=active_settings.run))
-            finally:
-                signals = pop_post_commit_signals(db)
+            if resolve_summary_model is not None:
+                with suppress(Exception):
+                    summary_model = await resolve_summary_model(db, run)
+            else:
+                with suppress(Exception):
+                    summary_model = await _resolve_default_summary_model(db, run, redis_enabled=active_settings.run.redis_enabled)
+            session_allowed_names = frozenset(await allowed_session_tools(db, run, run_settings=active_settings.run))
     except RunConflictError:
         raise
     except Exception as exc:
         logger.error("准备运行上下文异常 run_id={} error_type={}", run_id, type(exc).__name__)
-        if claimed and attempt is not None:
-            return await finish_interrupted(sessions, run_id, attempt, "runtime_error", redis_enabled=active_settings.run.redis_enabled)
-        raise
-    finally:
-        if claimed:
-            await notify_run_event(run_id, redis_enabled=active_settings.run.redis_enabled)
-        if signals:
-            await flush_post_commit_signals(sessions, signals, redis_enabled=active_settings.run.redis_enabled)
+        return await finish_interrupted(sessions, run_id, attempt, "runtime_error", redis_enabled=active_settings.run.redis_enabled)
 
     runtime_config = RuntimeRunConfig.from_run(
         run,
@@ -678,16 +705,196 @@ async def prepare_run_context(
     )
 
 
-def _find_tool_object(toolset: ResolvedToolset, name: str) -> Any | None:
-    """在已装配工具集中定位目标工具对象，供恢复阶段逐项重试调用。"""
-    primary_tools = getattr(toolset.toolset, "tools", None)
-    if isinstance(primary_tools, Mapping) and name in primary_tools:
-        return primary_tools[name]
-    for extra in toolset.extra_toolsets:
-        extra_tools = getattr(extra, "tools", None)
-        if isinstance(extra_tools, Mapping) and name in extra_tools:
-            return extra_tools[name]
+def _extract_toolset_name_map(ts: Any) -> Mapping[str, str] | None:
+    """递归检查包装工具集（如 DeferredLoadingToolset -> RenamedToolset）是否声明了显式 name_map。"""
+    cur: Any = ts
+    visited: set[int] = set()
+    while cur is not None and id(cur) not in visited:
+        visited.add(id(cur))
+        name_map = getattr(cur, "name_map", None)
+        if isinstance(name_map, Mapping):
+            return name_map
+        cur = getattr(cur, "wrapped", None)
     return None
+
+
+def _find_tool_object_in_toolset(ts: Any, name: str) -> Any | None:
+    cur: Any = ts
+    visited: set[int] = set()
+    while cur is not None and id(cur) not in visited:
+        visited.add(id(cur))
+        tools_map = getattr(cur, "tools", None)
+        if isinstance(tools_map, Mapping) and name in tools_map:
+            return tools_map[name]
+        name_map = getattr(cur, "name_map", None)
+        if isinstance(name_map, Mapping) and name in name_map:
+            name = str(name_map[name])
+        cur = getattr(cur, "wrapped", None)
+    return None
+
+
+def _find_tool_object(toolset: ResolvedToolset, name: str) -> Any | None:
+    """在已装配工具集中定位目标工具对象（覆盖主 FunctionToolset、capabilities 与 extra_toolsets）。"""
+    if (primary := _find_tool_object_in_toolset(toolset.toolset, name)) is not None:
+        return primary
+    for cap in toolset.capabilities:
+        get_ts = getattr(cap, "get_toolset", None)
+        if callable(get_ts):
+            cap_ts = get_ts()
+            if (found := _find_tool_object_in_toolset(cap_ts, name)) is not None:
+                return found
+    for extra in toolset.extra_toolsets:
+        if (found := _find_tool_object_in_toolset(extra, name)) is not None:
+            return found
+    return None
+
+
+def _build_recovery_run_context(ctx: RunExecutionContext) -> AgentRunContext[Any]:
+    """为恢复期工具重试构造完整 RunContext，注入 Sandbox Workspace、能力表与事件缓冲区（供 FileSystem / Shell 正常执行）。"""
+    cap_map: dict[str, Any] = {
+        str(getattr(cap, "id", None) or f"cap-{idx}"): cap
+        for idx, cap in enumerate(ctx.resolved_toolset.capabilities)
+    }
+    base_ctx: AgentRunContext[Any] = AgentRunContext(
+        deps=None,
+        model=ctx.model,
+        usage=RunUsage(),
+        run_id=ctx.run_id,
+        capabilities=cap_map,
+        _event_stream_buffer=[],
+    )
+    workspace: Any = None
+    for cap in ctx.resolved_toolset.capabilities:
+        get_ws = getattr(cap, "get_workspace", None)
+        if callable(get_ws):
+            ws = get_ws(base_ctx, ref=None)
+            if ws is not None:
+                workspace = ws
+                break
+        ws_attr = getattr(cap, "workspace", None)
+        if ws_attr is not None:
+            workspace = ws_attr
+            break
+    if workspace is not None:
+        base_ctx = replace(base_ctx, workspace=workspace)
+    return base_ctx
+
+
+class _RecoveryToolInvoker:
+    """恢复阶段统一工具调用适配器：惰性进入 FunctionToolset / FileSystem / Shell / RenamedToolset(MCPToolset) 并通过标准 AbstractToolset.call_tool 调用。"""
+
+    def __init__(self, toolset: ResolvedToolset, *, base_ctx: AgentRunContext[Any]) -> None:
+        self._toolset = toolset
+        self._base_ctx = base_ctx
+        self._stack = AsyncExitStack()
+        self._local_toolsets: list[tuple[AbstractToolset[Any], Any | None]] = []
+        self._extra_toolsets: list[AbstractToolset[Any]] = []
+        self._entered_cache: dict[int, tuple[AbstractToolset[Any], dict[str, Any]]] = {}
+
+    async def __aenter__(self) -> "_RecoveryToolInvoker":
+        if isinstance(self._toolset.toolset, AbstractToolset):
+            self._local_toolsets.append((self._toolset.toolset, None))
+        for cap in self._toolset.capabilities:
+            get_ts = getattr(cap, "get_toolset", None)
+            if callable(get_ts):
+                cap_ts = get_ts()
+                if isinstance(cap_ts, AbstractToolset):
+                    self._local_toolsets.append((cap_ts, cap))
+        for extra in self._toolset.extra_toolsets:
+            if isinstance(extra, AbstractToolset):
+                self._extra_toolsets.append(extra)
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        await self._stack.aclose()
+        self._entered_cache.clear()
+
+    async def _enter_and_list(self, ts: AbstractToolset[Any]) -> tuple[AbstractToolset[Any], dict[str, Any]]:
+        key = id(ts)
+        if key in self._entered_cache:
+            return self._entered_cache[key]
+        for_run_fn = getattr(ts, "for_run", None)
+        run_ts = await for_run_fn(self._base_ctx) if callable(for_run_fn) else ts
+        entered_ts = await self._stack.enter_async_context(run_ts)
+        raw_tools = await entered_ts.get_tools(self._base_ctx)
+        tools_map = dict(raw_tools) if isinstance(raw_tools, Mapping) else {}
+        entry = (entered_ts, tools_map)
+        self._entered_cache[key] = entry
+        return entry
+
+    def _make_toolset_handler(
+        self,
+        ts: AbstractToolset[Any],
+        matched_name: str,
+        toolset_tool: Any,
+        *,
+        tool_call_id: str,
+        owner_capability: Any | None = None,
+    ) -> Callable[[dict[str, Any]], Awaitable[Any]]:
+        call_ctx = replace(
+            self._base_ctx,
+            tool_name=matched_name,
+            tool_call_id=tool_call_id,
+            _capability=owner_capability,
+            _event_stream_buffer=[],
+        )
+
+        async def _invoke(norm_args: dict[str, Any]) -> Any:
+            return await ts.call_tool(matched_name, norm_args, call_ctx, toolset_tool)
+
+        return _invoke
+
+    async def resolve(
+        self,
+        *candidate_names: str,
+        tool_call_id: str,
+    ) -> Callable[[dict[str, Any]], Awaitable[Any]] | None:
+        names = tuple(dict.fromkeys(n for n in candidate_names if n))
+        if not names:
+            return None
+
+        # 1) 优先定位本地工具集（FunctionToolset / FileSystem / Shell / Planning），零远端网络 I/O
+        for ts, owner_cap in self._local_toolsets:
+            entered_ts, tools_map = await self._enter_and_list(ts)
+            for name in names:
+                if name in tools_map:
+                    return self._make_toolset_handler(
+                        entered_ts,
+                        name,
+                        tools_map[name],
+                        tool_call_id=tool_call_id,
+                        owner_capability=owner_cap,
+                    )
+
+        # 2) 按需惰性进入匹配目标工具名的 extra_toolsets（如 RenamedToolset(MCPToolset) / DeferredLoadingToolset）
+        for ts in self._extra_toolsets:
+            name_map = _extract_toolset_name_map(ts)
+            if name_map is not None and not any(name in name_map for name in names):
+                continue
+            try:
+                entered_ts, tools_map = await self._enter_and_list(ts)
+            except Exception as exc:
+                logger.warning("恢复阶段连接外部工具集失败 tools={} error_type={}", names, type(exc).__name__)
+                continue
+            for name in names:
+                if name in tools_map:
+                    return self._make_toolset_handler(entered_ts, name, tools_map[name], tool_call_id=tool_call_id)
+
+        # 3) 兼容仅暴露 .tools 字典的测试轻量工具集
+        for name in names:
+            tool_obj = _find_tool_object(self._toolset, name)
+            if tool_obj is not None and hasattr(tool_obj, "function_schema"):
+                call_ctx = replace(self._base_ctx, tool_name=name, tool_call_id=tool_call_id)
+
+                async def _invoke_legacy(
+                    norm_args: dict[str, Any],
+                    _tobj: Any = tool_obj,
+                    _ctx: AgentRunContext[Any] = call_ctx,
+                ) -> Any:
+                    return await _tobj.function_schema.call(norm_args, _ctx)
+
+                return _invoke_legacy
+        return None
 
 
 async def _pause_recovery_interrupt(
@@ -961,7 +1168,7 @@ async def _recover_planned_tool_step(
             else:
                 unknown_actions.append(act)
 
-    # 4) 落盘 DISPATCHING -> UNKNOWN / IDEMPOTENT reopen 状态迁移
+    # 4) 落盘 DISPATCHING -> UNKNOWN / IDEMPOTENT reopen 状态迁移，并经纯领域恢复矩阵裁决是否进入人工核对
     if dispatching_to_unknown or idempotent_to_reopen:
         async with ctx.sessions.begin() as db:
             for act_id, reason in dispatching_to_unknown:
@@ -969,8 +1176,54 @@ async def _recover_planned_tool_step(
             for act_id in idempotent_to_reopen:
                 await reopen_idempotent_action_for_retry(db, act_id, attempt=ctx.attempt)
 
+    inv_projections = [
+        InvocationRecoveryState(
+            action_id=act.id,
+            state=act.state,
+            recovery=act.recovery or RecoveryPolicy.MANUAL.value,
+            effect=act.effect or ToolEffect.WRITE.value,
+            failure_disposition=act.failure_disposition,
+            within_idempotent_window=(
+                act.dispatched_at is not None and (now - act.dispatched_at).total_seconds() <= IDEMPOTENT_DEDUP_WINDOW_SECONDS
+            ),
+            reconciled_closed=bool(
+                (isinstance(act.result_ref, Mapping) and act.result_ref.get("reconciled") is True)
+                or (
+                    isinstance(act.external_receipt, Mapping)
+                    and isinstance(act.external_receipt.get("reconciliation"), Mapping)
+                    and act.external_receipt["reconciliation"].get("outcome") == "close_unresolved"
+                )
+            ),
+            reconciled_retry_requested=bool(isinstance(act.result_ref, Mapping) and act.result_ref.get("retry_requested")),
+        )
+        for raw_act in step_actions
+        for act in (replacement_actions.get(raw_act.id, raw_act),)
+    ]
+    step_recovery_decision = decide_recovery(
+        ctx.run.state,
+        decoded_cursor,
+        inv_projections,
+        ExecutionOwnershipState(
+            has_checkpoint=True,
+            checkpoint_id=base_snap.id,
+            snapshot_matches_run=(base_snap.run_id == ctx.run_id),
+            cursor_valid=True,
+            worker_alive=False,
+            lease_expired=True,
+        ),
+        CancellationState(
+            cancel_requested=(ctx.run.state == RunState.CANCEL_REQUESTED),
+            already_cancelled=(ctx.run.state == RunState.CANCELLED),
+        ),
+        RetryBudget(
+            recovery_attempt=0,
+            max_recovery_attempts=max(1, ctx.settings.worker.max_recovery_attempts),
+            completion_guard_retries=decoded_cursor.completion_guard_retries,
+        ),
+    )
+
     # 5) 存在不可逆或超期 UNKNOWN 操作 -> 绝不自动重试、绝不伪造成功，挂起人工核对中断
-    if unknown_actions:
+    if unknown_actions or step_recovery_decision.action == RecoveryAction.RECONCILE_EFFECT:
         async with ctx.sessions() as db:
             refreshed_unknowns = [
                 refreshed
@@ -1056,95 +1309,93 @@ async def _recover_planned_tool_step(
         sem = asyncio.Semaphore(ctx.settings.run.tool_call_concurrency)
         managed_names = frozenset(n for n, s in tool_specs.items() if s.tool_id is not None)
         retry_unknowns: list[RunToolAction] = []
-        for tc, spec, act_id, already_authorized in executable_items:
-            resolved_name = tool_aliases.get(tc.tool_name, tc.tool_name)
-            tool_obj = _find_tool_object(ctx.resolved_toolset, resolved_name) or _find_tool_object(ctx.resolved_toolset, tc.tool_name)
-            if tool_obj is None:
-                resolved_parts[tc.tool_call_id] = ToolReturnPart(
-                    tool_name=tc.tool_name,
-                    content=f"工具 {resolved_name} 当前不可用，未执行。",
-                    tool_call_id=tc.tool_call_id,
-                    outcome="failed",
-                    metadata={"is_error": True},
-                )
-                continue
-            run_ctx = AgentRunContext(deps=None, model=ctx.model, usage=RunUsage())
+        base_recovery_ctx = _build_recovery_run_context(ctx)
+        async with _RecoveryToolInvoker(ctx.resolved_toolset, base_ctx=base_recovery_ctx) as invoker:
+            for tc, spec, act_id, already_authorized in executable_items:
+                resolved_name = tool_aliases.get(tc.tool_name, tc.tool_name)
+                invoke_handler = await invoker.resolve(resolved_name, tc.tool_name, tool_call_id=tc.tool_call_id)
+                if invoke_handler is None:
+                    resolved_parts[tc.tool_call_id] = ToolReturnPart(
+                        tool_name=tc.tool_name,
+                        content=f"工具 {resolved_name} 当前不可用，未执行。",
+                        tool_call_id=tc.tool_call_id,
+                        outcome="failed",
+                        metadata={"is_error": True},
+                    )
+                    continue
 
-            async def _invoke_tool(norm_args: dict[str, Any], _tobj: Any = tool_obj, _rctx: Any = run_ctx) -> Any:
-                return await _tobj.function_schema.call(norm_args, _rctx)
+                approved_ids = {tc.tool_call_id} if already_authorized else set()
+                try:
+                    raw_out = await run_governed_tool_call(
+                        sessions=ctx.sessions,
+                        run_id=ctx.run_id,
+                        owner_id=ctx.run.owner_id,
+                        lease_token=ctx.lease_token,
+                        settings=ctx.settings,
+                        call=tc,
+                        args=tc.args_as_dict(),
+                        handler=invoke_handler,
+                        spec=spec,
+                        active_skill_allowed=None,
+                        managed_tool_names=managed_names,
+                        session_allowed_names=live_session_allowed,
+                        approved_call_ids=approved_ids,
+                        action_id=act_id,
+                        tool_call_semaphore=sem,
+                        tool_timeout_seconds=ctx.run.tool_timeout_seconds,
+                        batch_size=len(last_resp.tool_calls),
+                        action_batch_size=len(last_resp.tool_calls),
+                        control_plane=False,
+                    )
+                except ToolFailed as tf_exc:
+                    if act_id is not None:
+                        async with ctx.sessions() as db:
+                            checked = await db.get(RunToolAction, act_id)
+                        if checked is not None and checked.state == ToolActionState.UNKNOWN.value:
+                            retry_unknowns.append(checked)
+                            continue
+                    resolved_parts[tc.tool_call_id] = ToolReturnPart(
+                        tool_name=tc.tool_name,
+                        content=str(tf_exc),
+                        tool_call_id=tc.tool_call_id,
+                        outcome="failed",
+                        metadata={"is_error": True},
+                    )
+                    continue
+                except ModelRetry as mr_exc:
+                    resolved_parts[tc.tool_call_id] = ToolReturnPart(
+                        tool_name=tc.tool_name,
+                        content=mr_exc.message,
+                        tool_call_id=tc.tool_call_id,
+                        outcome="failed",
+                        metadata={"is_error": True},
+                    )
+                    continue
 
-            approved_ids = {tc.tool_call_id} if already_authorized else set()
-            try:
-                raw_out = await run_governed_tool_call(
-                    sessions=ctx.sessions,
-                    run_id=ctx.run_id,
-                    owner_id=ctx.run.owner_id,
-                    lease_token=ctx.lease_token,
-                    settings=ctx.settings,
-                    call=tc,
-                    args=tc.args_as_dict(),
-                    handler=_invoke_tool,
-                    spec=spec,
-                    active_skill_allowed=None,
-                    managed_tool_names=managed_names,
-                    session_allowed_names=live_session_allowed,
-                    approved_call_ids=approved_ids,
-                    action_id=act_id,
-                    tool_call_semaphore=sem,
-                    tool_timeout_seconds=ctx.run.tool_timeout_seconds,
-                    batch_size=len(last_resp.tool_calls),
-                    action_batch_size=len(last_resp.tool_calls),
-                    control_plane=False,
-                )
-            except ToolFailed as tf_exc:
-                if act_id is not None:
-                    async with ctx.sessions() as db:
-                        checked = await db.get(RunToolAction, act_id)
-                    if checked is not None and checked.state == ToolActionState.UNKNOWN.value:
-                        retry_unknowns.append(checked)
-                        continue
-                resolved_parts[tc.tool_call_id] = ToolReturnPart(
-                    tool_name=tc.tool_name,
-                    content=str(tf_exc),
-                    tool_call_id=tc.tool_call_id,
-                    outcome="failed",
-                    metadata={"is_error": True},
-                )
-                continue
-            except ModelRetry as mr_exc:
-                resolved_parts[tc.tool_call_id] = ToolReturnPart(
-                    tool_name=tc.tool_name,
-                    content=mr_exc.message,
-                    tool_call_id=tc.tool_call_id,
-                    outcome="failed",
-                    metadata={"is_error": True},
-                )
-                continue
-
-            if isinstance(raw_out, ToolDenied):
-                resolved_parts[tc.tool_call_id] = ToolReturnPart(
-                    tool_name=tc.tool_name,
-                    content=raw_out.message,
-                    tool_call_id=tc.tool_call_id,
-                    outcome="denied",
-                )
-            elif isinstance(raw_out, ToolReturn):
-                resolved_parts[tc.tool_call_id] = ToolReturnPart(
-                    tool_name=tc.tool_name,
-                    content=raw_out.return_value,
-                    tool_call_id=tc.tool_call_id,
-                    metadata=raw_out.metadata if isinstance(raw_out.metadata, dict) else None,
-                    outcome="success",
-                )
-            elif isinstance(raw_out, ToolReturnPart):
-                resolved_parts[tc.tool_call_id] = raw_out
-            else:
-                resolved_parts[tc.tool_call_id] = ToolReturnPart(
-                    tool_name=tc.tool_name,
-                    content=raw_out,
-                    tool_call_id=tc.tool_call_id,
-                    outcome="success",
-                )
+                if isinstance(raw_out, ToolDenied):
+                    resolved_parts[tc.tool_call_id] = ToolReturnPart(
+                        tool_name=tc.tool_name,
+                        content=raw_out.message,
+                        tool_call_id=tc.tool_call_id,
+                        outcome="denied",
+                    )
+                elif isinstance(raw_out, ToolReturn):
+                    resolved_parts[tc.tool_call_id] = ToolReturnPart(
+                        tool_name=tc.tool_name,
+                        content=raw_out.return_value,
+                        tool_call_id=tc.tool_call_id,
+                        metadata=raw_out.metadata if isinstance(raw_out.metadata, dict) else None,
+                        outcome="success",
+                    )
+                elif isinstance(raw_out, ToolReturnPart):
+                    resolved_parts[tc.tool_call_id] = raw_out
+                else:
+                    resolved_parts[tc.tool_call_id] = ToolReturnPart(
+                        tool_name=tc.tool_name,
+                        content=raw_out,
+                        tool_call_id=tc.tool_call_id,
+                        outcome="success",
+                    )
 
         if retry_unknowns:
             raw_payload = {
@@ -1363,7 +1614,30 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
                 )
             drain_state = await load_harness_state(db, drain_snap)
         if drain_snap is not None and drain_state is not None:
-            if decoded_cursor.phase == CursorPhase.TERMINAL:
+            recovery_decision = decide_recovery(
+                ctx.run.state,
+                decoded_cursor,
+                (),
+                ExecutionOwnershipState(
+                    has_checkpoint=True,
+                    checkpoint_id=drain_snap.id,
+                    snapshot_matches_run=(drain_snap.run_id == ctx.run_id),
+                    cursor_valid=True,
+                    worker_alive=False,
+                    lease_expired=True,
+                    has_pending_interrupt=False,
+                ),
+                CancellationState(
+                    cancel_requested=(ctx.run.state == RunState.CANCEL_REQUESTED),
+                    already_cancelled=(ctx.run.state == RunState.CANCELLED),
+                ),
+                RetryBudget(
+                    recovery_attempt=0,
+                    max_recovery_attempts=max(1, ctx.settings.worker.max_recovery_attempts),
+                    completion_guard_retries=decoded_cursor.completion_guard_retries,
+                ),
+            )
+            if recovery_decision.action == RecoveryAction.FAIL:
                 return await finish_interrupted(
                     ctx.sessions,
                     ctx.run_id,
@@ -1371,7 +1645,15 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
                     "checkpoint_mismatch",
                     redis_enabled=ctx.settings.run.redis_enabled,
                 )
-            if drain_state.messages and isinstance(drain_state.messages[-1], ModelResponse) and drain_state.messages[-1].tool_calls:
+            if decoded_cursor.phase == CursorPhase.TOOL_PLANNED:
+                if not (drain_state.messages and isinstance(drain_state.messages[-1], ModelResponse) and drain_state.messages[-1].tool_calls):
+                    return await finish_interrupted(
+                        ctx.sessions,
+                        ctx.run_id,
+                        ctx.attempt,
+                        "checkpoint_mismatch",
+                        redis_enabled=ctx.settings.run.redis_enabled,
+                    )
                 return await _recover_planned_tool_step(
                     ctx,
                     drain_snap,
@@ -1866,8 +2148,9 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
         bool(getattr(cap, "recorded_output_paths", ()))
         for cap in ctx.resolved_toolset.capabilities
     )
+    staged_deliverables: list[dict[str, Any]] = []
     try:
-        await publish_workspace_output_deliverables(
+        staged_deliverables = await publish_workspace_output_deliverables(
             ctx.sessions,
             ctx.run,
             ctx.lease_token,
@@ -1902,15 +2185,19 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
             notice_lines.append(f"> - `{item.get('filename', '')}`（{size_label}）：{item.get('reason', '校验未通过')}")
         final_text = f"{final_text.rstrip()}{'\n'.join(notice_lines)}"
 
-    # 3. 短事务内重新核对执行权、取消状态与用户有效性，原子落盘终态、消息、交付钩子与已提交检查点指针
+    # 3. 短事务内经授权域核验主体有效性并构建不可变 FinalResult，交由 complete_run 原子落盘
     final_result: AgentRun | None = None
     signals = PostCommitSignals()
     async with ctx.sessions.begin() as db:
         current_run = await db.scalar(select(AgentRun).where(AgentRun.id == ctx.run_id).execution_options(populate_existing=True))
-        user = await db.get(Admin, ctx.run.owner_id)
+        live_facts = (
+            await resolve_run_policy_facts(db, current_run, settings=ctx.settings, skip_agent_access=True)
+            if current_run is not None
+            else None
+        )
         if current_run is not None and current_run.state == RunState.CANCEL_REQUESTED:
             final_result = await acknowledge_cancel(db, ctx.run_id, ctx.attempt)
-        elif user is None or user.status != 1 or user.is_deleted != 0:
+        elif current_run is None or live_facts is None or not live_facts.principal_active:
             await request_cancel(db, ctx.run_id, ctx.run.owner_id)
             final_result = await acknowledge_cancel(db, ctx.run_id, ctx.attempt)
         else:
@@ -1939,12 +2226,62 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
                 )
                 if snap_update.rowcount != 1:
                     raise RunConflictError("候选步骤快照不存在或已失效，拒绝完成运行")
+
+            all_run_actions = list(
+                (
+                    await db.scalars(
+                        select(RunToolAction).where(
+                            RunToolAction.tenant_id == ctx.attempt.tenant_id,
+                            RunToolAction.run_id == ctx.run_id,
+                            RunToolAction.is_deleted == 0,
+                        )
+                    )
+                ).all()
+            )
+            pending_unresolved = await list_run_unresolved_actions(
+                db,
+                tenant_id=ctx.attempt.tenant_id,
+                run_id=ctx.run_id,
+            )
+            pending_unresolved_ids = {act.id for act in pending_unresolved}
+            resolved_actions_tuple = tuple(
+                {
+                    "action_id": act.id,
+                    "tool_name": act.tool_name,
+                    "state": act.state,
+                    "step_seq": int(act.step_seq),
+                }
+                for act in all_run_actions
+                if act.id not in pending_unresolved_ids
+            )
+            unresolved_effects_tuple = tuple(
+                build_reconciliation_action_item(act)
+                for act in pending_unresolved
+            )
+            final_payload = FinalResult(
+                answer=final_text,
+                final_checkpoint_id=outcome.checkpoint_id,
+                resolved_actions=resolved_actions_tuple,
+                deliverables=tuple(dict(item) for item in staged_deliverables),
+                unresolved_effects=unresolved_effects_tuple,
+                completion_evidence={
+                    "guard_checked": True,
+                    "completion_guard_retries": int(outcome.state.completion_guard_retries),
+                    "step_index": int(outcome.step_index),
+                },
+                usage={
+                    "model_call_count": int(current_run.model_call_count or 0),
+                    "tool_call_count": int(current_run.tool_call_count or 0),
+                    "total_tokens": int(current_run.reported_total_tokens or 0),
+                    "input_tokens": int(current_run.reported_input_tokens or 0),
+                    "output_tokens": int(current_run.reported_output_tokens or 0),
+                },
+            )
             final_result = await complete_run(
                 db,
                 ctx.run_id,
                 ctx.attempt,
-                checkpoint_id=outcome.checkpoint_id,
-                final_text=final_text,
+                final_result=final_payload,
                 artifact_settings=ctx.settings.artifact,
             )
             await record_model_availability(db, ctx.catalog_model, failure=None, available=True)

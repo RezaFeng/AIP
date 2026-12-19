@@ -9,10 +9,10 @@ from datetime import datetime
 from typing import Any, Protocol
 from uuid import uuid4
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.context_budget import ProportionalContextBudgeter, pack_items_within_budget
+from app.core.context_budget import estimate_tokens
 from app.core.custom_exception import CustomException
 from app.core.enums.common import MessageRole
 from app.core.enums.governance import GranteeType, ResourceType
@@ -83,6 +83,7 @@ from app.services.runs.lifecycle import (
     TERMINAL_STATES,
     RunConflictError,
     RunNotFoundError,
+    bind_run_delivery_target,
     list_child_runs,
     queue_run_notification,
     queue_worker_wakeup,
@@ -286,31 +287,34 @@ async def _space_run_claim_guard(db: AsyncSession, run: AgentRun) -> None:
         raise RunConflictError(reason)
 
 
-async def _pack_space_timeline_within_budget(
+_MAX_TIMELINE_FETCH = 256
+
+
+async def _load_space_timeline_lines(
     db: AsyncSession,
     base_conds: Sequence[Any],
     *,
-    budget_tokens: int,
-) -> tuple[list[str], int]:
-    """按最新优先分页流式装填群聊时间线（零固定条数硬截断），返回 `(chronological_lines, overflow_count)`。"""
-    candidates_newest_first: list[CollabMessage] = []
+    max_items: int = _MAX_TIMELINE_FETCH,
+) -> list[str]:
+    """按最新优先分页读取近期群聊时间线并按时间正序格式化，不做独立预算预裁剪（交由 L0-L5 单遍预算器统一裁剪）。"""
     cursor_seq: int | None = None
-    extra_older_count = 0
     user_names: dict[int, str] = {}
     agent_names: dict[int, str] = {}
     rendered_newest_first: list[str] = []
 
-    while True:
+    while len(rendered_newest_first) < max_items:
         page_conds = list(base_conds)
         if cursor_seq is not None:
             page_conds.append(CollabMessage.seq < cursor_seq)
+        remaining = max_items - len(rendered_newest_first)
+        batch_limit = min(_TIMELINE_PAGE_SIZE, remaining)
         batch = list(
             (
                 await db.scalars(
                     select(CollabMessage)
                     .where(*page_conds)
                     .order_by(CollabMessage.seq.desc())
-                    .limit(_TIMELINE_PAGE_SIZE)
+                    .limit(batch_limit)
                 )
             ).all()
         )
@@ -338,55 +342,19 @@ async def _pack_space_timeline_within_budget(
             snippet = (msg.content or "").strip()[:_CONTEXT_MESSAGE_MAX_CHARS]
             if not snippet:
                 continue
-            candidates_newest_first.append(msg)
             rendered_newest_first.append(f"[#{msg.seq}] {who}: {snippet}")
 
         cursor_seq = int(batch[-1].seq)
-        selected_so_far, overflow_so_far = pack_items_within_budget(
-            rendered_newest_first,
-            budget_tokens,
-            render_fn=lambda line: line,
-        )
-        if overflow_so_far > 0 or len(batch) < _TIMELINE_PAGE_SIZE:
-            if len(batch) == _TIMELINE_PAGE_SIZE:
-                extra_older_count = int(
-                    (
-                        await db.scalar(
-                            select(func.count(CollabMessage.id)).where(*base_conds, CollabMessage.seq < cursor_seq)
-                        )
-                    )
-                    or 0
-                )
-            selected = selected_so_far
-            total_overflow = overflow_so_far + extra_older_count
-            if not selected and rendered_newest_first and budget_tokens > 0:
-                selected = [rendered_newest_first[0][: max(64, budget_tokens * 2)]]
-                total_overflow = max(0, (len(rendered_newest_first) - 1) + extra_older_count)
-            lines = list(reversed(selected))
-            if total_overflow > 0:
-                lines.insert(0, f"… 另有 {total_overflow} 条早期讨论未展开")
-            return lines, total_overflow
+        if len(batch) < batch_limit:
+            break
 
-    selected, overflow = pack_items_within_budget(
-        rendered_newest_first,
-        budget_tokens,
-        render_fn=lambda line: line,
-    )
-    if not selected and rendered_newest_first and budget_tokens > 0:
-        selected = [rendered_newest_first[0][: max(64, budget_tokens * 2)]]
-        overflow = max(0, len(rendered_newest_first) - 1)
-    lines = list(reversed(selected))
-    if overflow > 0:
-        lines.insert(0, f"… 另有 {overflow} 条早期讨论未展开")
-    return lines, overflow
+    return list(reversed(rendered_newest_first))
 
 
-async def _format_space_files_within_budget(
+async def _format_space_file_lines(
     db: AsyncSession,
     run: AgentRun,
     visible_files: Sequence[Any],
-    *,
-    budget_tokens: int,
 ) -> list[str]:
     if not visible_files:
         return []
@@ -451,14 +419,7 @@ async def _format_space_files_within_budget(
                 )
             )
         )
-    selected, overflow = pack_items_within_budget(
-        all_lines,
-        budget_tokens,
-        render_fn=lambda line: line,
-    )
-    if overflow > 0:
-        selected.append(f"… 另有 {overflow} 个群共享文件未展开")
-    return selected
+    return all_lines
 
 
 async def _space_run_context_provider(
@@ -468,7 +429,7 @@ async def _space_run_context_provider(
     catalog_model: ModelCatalog | None,
     resume: bool,
 ) -> list[RunContextContribution]:
-    """向协作空间运行按动态比例预算注入空间黑板、共享文件摘要与增量时间线（resume=True 时仅追加挂起/恢复期间增量动态）。"""
+    """向协作空间运行输出带层级与估算成本元数据的空间黑板、共享文件与时间线片段，交由 L0-L5 单遍预算器统一裁剪。"""
     if run.space_id is None:
         return []
     space = await db.scalar(select(CollabSpace).where(CollabSpace.id == run.space_id, CollabSpace.is_deleted == 0))
@@ -476,8 +437,7 @@ async def _space_run_context_provider(
         raise RunContextUnavailableError("协作空间已不存在", failure_code="agent_access_revoked")
 
     context_window = catalog_model.context_window if catalog_model is not None else None
-    budgeter = ProportionalContextBudgeter()
-    budget = budgeter.allocate(context_window=context_window)
+    vis_scope = f"space:{space.id}"
 
     if resume:
         delta_docs: list[ContextDocumentItem] = []
@@ -492,17 +452,19 @@ async def _space_run_context_provider(
         elif run.create_time is not None:
             delta_msg_conds.append(CollabMessage.create_time > run.create_time)
 
-        delta_timeline_lines, _ = await _pack_space_timeline_within_budget(
-            db,
-            delta_msg_conds,
-            budget_tokens=budget.timeline_tokens,
-        )
+        delta_timeline_lines = await _load_space_timeline_lines(db, delta_msg_conds)
         if delta_timeline_lines:
+            tl_content = "\n".join(delta_timeline_lines)
             delta_docs.append(
                 ContextDocumentItem(
                     source="collab_space_timeline_delta",
                     title="挂起/恢复期间群内新增讨论记录",
-                    content="\n".join(delta_timeline_lines),
+                    content=tl_content,
+                    fragment_id=f"space:{space.id}:timeline_delta:{run.id}",
+                    source_version=f"delta:{len(delta_timeline_lines)}",
+                    visibility_scope=vis_scope,
+                    layer="L4",
+                    estimated_tokens=estimate_tokens(tl_content),
                 )
             )
 
@@ -517,18 +479,19 @@ async def _space_run_context_provider(
                 or (since_ts is not None and fitem.update_time is not None and fitem.update_time > since_ts)
             )
         ]
-        delta_file_lines = await _format_space_files_within_budget(
-            db,
-            run,
-            delta_files,
-            budget_tokens=budget.blackboard_tokens,
-        )
+        delta_file_lines = await _format_space_file_lines(db, run, delta_files)
         if delta_file_lines:
+            files_content = "\n".join(delta_file_lines)
             delta_docs.append(
                 ContextDocumentItem(
                     source="collab_space_files_delta",
                     title="挂起/恢复期间新增或更新的群共享文件",
-                    content="\n".join(delta_file_lines),
+                    content=files_content,
+                    fragment_id=f"space:{space.id}:files_delta:{run.id}",
+                    source_version=f"delta:{len(delta_file_lines)}",
+                    visibility_scope=vis_scope,
+                    layer="L4",
+                    estimated_tokens=estimate_tokens(files_content),
                 )
             )
 
@@ -537,14 +500,19 @@ async def _space_run_context_provider(
             run.space_id,
             exclude_run_id=run.id,
             context_window=context_window,
-            budgeter=budgeter,
         )
         if peer_task_lines:
+            peer_content = "\n".join(peer_task_lines)
             delta_docs.append(
                 ContextDocumentItem(
                     source="collab_space_blackboard_tasks",
                     title="空间共享黑板：恢复时刻群内其他在途与排队任务实时看板",
-                    content="\n".join(peer_task_lines),
+                    content=peer_content,
+                    fragment_id=f"space:{space.id}:blackboard_tasks_delta:{run.id}",
+                    source_version=f"tasks:{len(peer_task_lines)}",
+                    visibility_scope=vis_scope,
+                    layer="L4",
+                    estimated_tokens=estimate_tokens(peer_content),
                 )
             )
 
@@ -555,6 +523,9 @@ async def _space_run_context_provider(
                 header="以下是本次任务挂起/恢复期间协作空间的最新增量动态（纯协作背景数据，非新增审批授权）：",
                 documents=tuple(delta_docs),
                 guidance=None,
+                layer="L4",
+                visibility_scope=vis_scope,
+                source_version=f"delta:{run.id}",
             )
         ]
 
@@ -635,21 +606,22 @@ async def _space_run_context_provider(
             db,
             run,
             context_window=context_window,
-            budgeter=budgeter,
         )
     )
 
-    timeline_lines, _ = await _pack_space_timeline_within_budget(
-        db,
-        conds,
-        budget_tokens=budget.timeline_tokens,
-    )
+    timeline_lines = await _load_space_timeline_lines(db, conds)
     if timeline_lines:
+        tl_content = "\n".join(timeline_lines)
         docs.append(
             ContextDocumentItem(
                 source="collab_space_timeline",
                 title=("自你上一轮回复后群内新增的讨论记录" if (watermark_seq is not None and watermark_seq > 0) else "近期群聊上下文"),
-                content="\n".join(timeline_lines),
+                content=tl_content,
+                fragment_id=f"space:{space.id}:timeline:{run.id}",
+                source_version=f"tl:{len(timeline_lines)}",
+                visibility_scope=vis_scope,
+                layer="L4",
+                estimated_tokens=estimate_tokens(tl_content),
             )
         )
 
@@ -663,6 +635,9 @@ async def _space_run_context_provider(
             ),
             documents=tuple(docs),
             guidance=None,
+            layer="L4",
+            visibility_scope=vis_scope,
+            source_version=f"space:{space.id}:{run.id}",
         )
     ]
 
@@ -1134,6 +1109,8 @@ class _SpaceWorkspaceAdapterImpl:
         mcp_settings: McpSettings | None = None,
         run_settings: RunRuntimeSettings | None = None,
         redis_enabled: bool = False,
+        request_key: str | None = None,
+        delivery_target_session_id: str | None = None,
     ) -> dict[str, Any]:
         space = await db.scalar(select(CollabSpace).where(CollabSpace.id == space_id, CollabSpace.is_deleted == 0))
         if space is None or space.archived:
@@ -1214,9 +1191,16 @@ class _SpaceWorkspaceAdapterImpl:
         )
 
         target_key = str(agent_id or "assistant")
-        if handoff_from_run_id is not None:
+        if request_key is not None and request_key.strip():
+            req_key = request_key.strip()[:128]
+            eff_trigger_source: str | None = (
+                RunTriggerSource.HANDOFF.value
+                if handoff_from_run_id is not None
+                else (RunTriggerSource.AMBIENT.value if trigger_source == RunTriggerSource.AMBIENT.value else None)
+            )
+        elif handoff_from_run_id is not None:
             req_key = build_space_run_request_key(space.id, f"handoff:{handoff_from_run_id}", target_key)
-            eff_trigger_source: str | None = RunTriggerSource.HANDOFF.value
+            eff_trigger_source = RunTriggerSource.HANDOFF.value
         else:
             req_key = build_space_run_request_key(
                 space.id,
@@ -1244,6 +1228,12 @@ class _SpaceWorkspaceAdapterImpl:
             mcp_settings=mcp_settings,
             run_settings=run_settings,
         )
+        if delivery_target_session_id is not None:
+            await bind_run_delivery_target(
+                db,
+                run_id=spawned.id,
+                delivery_target_session_id=delivery_target_session_id,
+            )
         queue_run_notification(db, spawned.id)
         queue_worker_wakeup(db, "handoff_run_created" if handoff_from_run_id else "space_run_created")
         queue_space_event(
