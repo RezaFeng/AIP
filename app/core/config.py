@@ -200,6 +200,27 @@ class BaseConfig(BaseSettings):
         description="任务监督树允许的最大子代理嵌套委派深度（1 表示仅主控可委派；默认 2 允许获授委派能力的子代理继续向下委派一级）",
         examples=[2],
     )
+    RUN_ROOT_MAX_TOTAL_ACTIONS: int | None = Field(
+        default=None,
+        ge=1,
+        le=100_000,
+        description="根任务跨子代理与跨重试累计工具/子代理动作预算上限；留空使用运行内默认上限",
+        examples=[200, None],
+    )
+    RUN_ROOT_MAX_MODEL_CALLS: int | None = Field(
+        default=None,
+        ge=1,
+        le=100_000,
+        description="根任务跨子代理与跨重试累计模型调用次数上限；留空表示不设根级模型调用次数封顶",
+        examples=[64, None],
+    )
+    RUN_ROOT_MAX_TOTAL_TOKENS: int | None = Field(
+        default=None,
+        ge=1,
+        le=100_000_000,
+        description="根任务跨子代理与跨重试累计 Token 消耗上限；留空表示不设根级 Token 封顶",
+        examples=[500000, None],
+    )
     STAGNATION_WINDOW_STEPS: int = Field(default=4, ge=2, le=50, description="语义停滞检测首次滑窗步数阈值", examples=[4])
     STAGNATION_STRIKE2_WINDOW_STEPS: int = Field(default=3, ge=2, le=50, description="语义停滞二次触发滑窗步数阈值", examples=[3])
     STAGNATION_ERROR_COLLISION_THRESHOLD: int = Field(default=3, ge=2, le=20, description="语义停滞同类错误连续碰撞次数阈值", examples=[3])
@@ -592,6 +613,9 @@ class BaseConfig(BaseSettings):
             max_subagents_per_turn=self.MAX_SUBAGENTS_PER_TURN,
             max_subagents_per_session_window=self.MAX_SUBAGENTS_PER_SESSION_WINDOW,
             max_delegation_depth=self.MAX_DELEGATION_DEPTH,
+            root_max_total_actions=self.RUN_ROOT_MAX_TOTAL_ACTIONS,
+            root_max_model_calls=self.RUN_ROOT_MAX_MODEL_CALLS,
+            root_max_total_tokens=self.RUN_ROOT_MAX_TOTAL_TOKENS,
             stagnation_window_steps=self.STAGNATION_WINDOW_STEPS,
             stagnation_strike2_window_steps=self.STAGNATION_STRIKE2_WINDOW_STEPS,
             stagnation_error_collision_threshold=self.STAGNATION_ERROR_COLLISION_THRESHOLD,

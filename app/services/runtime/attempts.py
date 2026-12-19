@@ -6,12 +6,13 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+import json
 from types import EllipsisType
 from typing import Any
 from uuid import uuid4
 
 from ag_ui.core import EventType
-from sqlalchemy import and_, case, event, func, or_, select, update
+from sqlalchemy import Text, and_, case, cast, event, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql import ColumnElement, Select
 
@@ -30,6 +31,7 @@ from app.models.run import (
     AgentRunEvent,
     AgentRunEventSequence,
     RunStepSnapshot,
+    RunToolAction,
     RunWorkerHeartbeat,
 )
 from app.schemas.task_list import reconcile_task_list_for_terminal_state
@@ -847,6 +849,124 @@ async def load_root_budget_tracker(db: AsyncSession, *, run_id: str) -> RootUsag
     return RootUsageBudgetTracker.from_dict(raw, default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS)
 
 
+async def _lock_run_and_verified_root(
+    db: AsyncSession,
+    *,
+    run_id: str,
+) -> tuple[AgentRun | None, AgentRun | None]:
+    """按固定 ID 升序同时锁定 (root_id, run_id)，并在持锁后复核监督根未因并发转交漂移。"""
+    for _ in range(4):
+        root_id = await resolve_root_run_id(db, run_id)
+        lock_ids = sorted({root_id, run_id})
+        locked: dict[str, AgentRun] = {}
+        for lid in lock_ids:
+            row = await db.scalar(
+                select(AgentRun)
+                .where(AgentRun.id == lid)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            if row is not None:
+                locked[lid] = row
+        actual_root_id = await resolve_root_run_id(db, run_id)
+        if actual_root_id == root_id:
+            return locked.get(root_id), locked.get(run_id)
+    root_id = await resolve_root_run_id(db, run_id)
+    root_row = await db.scalar(
+        select(AgentRun)
+        .where(AgentRun.id == root_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    run_row = root_row if root_id == run_id else await db.get(AgentRun, run_id)
+    return root_row, run_row
+
+
+async def _find_and_lock_holding_root(
+    db: AsyncSession,
+    *,
+    run_id: str,
+    exclude_root_id: str,
+    action_id: str | None = None,
+    op_id: str | None = None,
+) -> AgentRun | None:
+    """当迟到结算/释放到达且当前根不含该预留键时，按同租户同所有者定位实际持有该预留的根运行并加行锁。"""
+    run_meta = (
+        await db.execute(
+            select(AgentRun.tenant_id, AgentRun.owner_id, AgentRun.handoff_from_run_id).where(AgentRun.id == run_id)
+        )
+    ).first()
+    if run_meta is None:
+        return None
+    tenant_id, owner_id, handoff_src = int(run_meta[0]), int(run_meta[1]), run_meta[2]
+    candidates = list(
+        (
+            await db.scalars(
+                select(AgentRun)
+                .where(
+                    AgentRun.tenant_id == tenant_id,
+                    AgentRun.owner_id == owner_id,
+                    AgentRun.parent_run_id.is_(None),
+                    AgentRun.id != exclude_root_id,
+                    AgentRun.root_budget_state.is_not(None),
+                    AgentRun.is_deleted == 0,
+                )
+                .order_by(
+                    case((AgentRun.id == handoff_src, 0), else_=1) if handoff_src else AgentRun.create_time.desc(),
+                    AgentRun.create_time.desc(),
+                )
+                .limit(32)
+            )
+        ).all()
+    )
+    for cand in candidates:
+        cand_tracker = RootUsageBudgetTracker.from_dict(cand.root_budget_state)
+        matched = (action_id is not None and cand_tracker.holds_action(action_id)) or (
+            op_id is not None and cand_tracker.holds_model_op(op_id)
+        )
+        if not matched:
+            continue
+        locked = await db.scalar(
+            select(AgentRun)
+            .where(AgentRun.id == cand.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if locked is not None:
+            return locked
+    return None
+
+
+def _is_sqlite_session(db: AsyncSession) -> bool:
+    bind = db.get_bind()
+    return bind is not None and bind.dialect.name == "sqlite"
+
+
+async def _cas_update_sqlite_root_budget(
+    db: AsyncSession,
+    root: AgentRun,
+    *,
+    prev_text: str | None,
+    new_state: dict[str, Any],
+) -> bool:
+    """SQLite 无行级 FOR UPDATE 锁，使用 root_budget_state 文本 CAS 防止同进程并发事务发生丢失更新。"""
+    cond = (
+        AgentRun.root_budget_state.is_(None)
+        if prev_text is None
+        else cast(AgentRun.root_budget_state, Text) == prev_text
+    )
+    res = await db.execute(
+        update(AgentRun)
+        .where(AgentRun.id == root.id, cond)
+        .values(root_budget_state=new_state)
+        .execution_options(synchronize_session=False)
+    )
+    if int(res.rowcount or 0) == 1:
+        root.root_budget_state = new_state
+        return True
+    return False
+
+
 async def reserve_root_budget_action(
     db: AsyncSession,
     *,
@@ -856,22 +976,39 @@ async def reserve_root_budget_action(
     max_total_actions: int | None = None,
     locked_root: AgentRun | None = None,
 ) -> tuple[bool, RootUsageBudgetTracker]:
-    """在根运行行锁（FOR UPDATE）下原子校验并预留根任务操作配额，阻止多 Worker 并发超发。"""
+    """在根运行行锁（PG FOR UPDATE / SQLite CAS）下原子校验并预留根任务操作配额，锁内复核监督根并记录所属 run_id。"""
+    default_max = int(max_total_actions) if max_total_actions is not None else DEFAULT_ROOT_MAX_TOTAL_ACTIONS
+    if locked_root is None and _is_sqlite_session(db):
+        for _ in range(8):
+            root_id = await resolve_root_run_id(db, run_id)
+            row = (
+                await db.execute(
+                    select(
+                        AgentRun,
+                        cast(AgentRun.root_budget_state, Text).label("raw_budget_text"),
+                    ).where(AgentRun.id == root_id)
+                )
+            ).first()
+            if row is None:
+                raise RunNotFoundError("根运行不存在")
+            root, prev_text = row[0], row[1]
+            raw_dict = json.loads(prev_text) if isinstance(prev_text, str) and prev_text else None
+            tracker = RootUsageBudgetTracker.from_dict(raw_dict, default_max_total_actions=default_max)
+            ok = tracker.reserve(action_id, units=units, run_id=run_id)
+            if not ok:
+                return False, tracker
+            if await _cas_update_sqlite_root_budget(db, root, prev_text=prev_text, new_state=tracker.to_dict()):
+                return True, tracker
+        raise RunConflictError("根任务预算并发竞争冲突，请重试")
+
     if locked_root is not None:
         root = locked_root
     else:
-        root_id = await resolve_root_run_id(db, run_id)
-        root = await db.scalar(
-            select(AgentRun)
-            .where(AgentRun.id == root_id)
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
+        root, _current = await _lock_run_and_verified_root(db, run_id=run_id)
     if root is None:
         raise RunNotFoundError("根运行不存在")
-    default_max = int(max_total_actions) if max_total_actions is not None else DEFAULT_ROOT_MAX_TOTAL_ACTIONS
     tracker = RootUsageBudgetTracker.from_dict(root.root_budget_state, default_max_total_actions=default_max)
-    ok = tracker.reserve(action_id, units=units)
+    ok = tracker.reserve(action_id, units=units, run_id=run_id)
     if ok:
         root.root_budget_state = tracker.to_dict()
         await db.flush()
@@ -886,17 +1023,19 @@ async def settle_root_budget_action(
     actual_units: int = 1,
     unknown: bool = False,
 ) -> RootUsageBudgetTracker | None:
-    """在根运行行锁下按 action_id 幂等结算实际用量，或在 UNKNOWN 时持续保留待核对额度。"""
-    root_id = await resolve_root_run_id(db, run_id)
-    root = await db.scalar(
-        select(AgentRun)
-        .where(AgentRun.id == root_id)
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    )
+    """在根运行行锁下按 action_id 幂等结算实际用量；若发生迟到结算则精准清理实际持有该预留的根。"""
+    root, _current = await _lock_run_and_verified_root(db, run_id=run_id)
     if root is None:
         return None
     tracker = RootUsageBudgetTracker.from_dict(root.root_budget_state, default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS)
+    if not tracker.holds_action(action_id) and action_id not in tracker.settled_by_action:
+        holding_root = await _find_and_lock_holding_root(db, run_id=run_id, exclude_root_id=root.id, action_id=action_id)
+        if holding_root is not None:
+            root = holding_root
+            tracker = RootUsageBudgetTracker.from_dict(
+                root.root_budget_state,
+                default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS,
+            )
     tracker.settle(action_id, actual_units=actual_units, unknown=unknown)
     root.root_budget_state = tracker.to_dict()
     await db.flush()
@@ -910,20 +1049,43 @@ async def release_root_budget_action(
     action_id: str,
 ) -> RootUsageBudgetTracker | None:
     """在根运行行锁下释放未实际发出的预留配额（如 NOT_SENT 失败或取消前回收）。"""
-    root_id = await resolve_root_run_id(db, run_id)
-    root = await db.scalar(
-        select(AgentRun)
-        .where(AgentRun.id == root_id)
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    )
+    root, _current = await _lock_run_and_verified_root(db, run_id=run_id)
     if root is None:
         return None
     tracker = RootUsageBudgetTracker.from_dict(root.root_budget_state, default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS)
+    if not tracker.holds_action(action_id):
+        holding_root = await _find_and_lock_holding_root(db, run_id=run_id, exclude_root_id=root.id, action_id=action_id)
+        if holding_root is not None:
+            root = holding_root
+            tracker = RootUsageBudgetTracker.from_dict(
+                root.root_budget_state,
+                default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS,
+            )
     tracker.release(action_id)
     root.root_budget_state = tracker.to_dict()
     await db.flush()
     return tracker
+
+
+def _compute_effective_token_reservation(
+    tracker: RootUsageBudgetTracker,
+    *,
+    reserve_tokens: int | None,
+    agent_max_output_tokens: int | None,
+) -> int:
+    if reserve_tokens is not None:
+        return max(0, int(reserve_tokens))
+    if tracker.max_total_tokens is None:
+        return 0
+    rem = tracker.remaining_tokens or 0
+    if rem <= 0:
+        return 1
+    if agent_max_output_tokens is not None and int(agent_max_output_tokens) > 0:
+        capped_out = min(int(agent_max_output_tokens), tracker.max_total_tokens)
+        if tracker.in_flight_reserved_tokens > 0:
+            return capped_out
+        return min(capped_out, rem)
+    return rem
 
 
 async def reserve_root_model_call(
@@ -932,23 +1094,74 @@ async def reserve_root_model_call(
     run_id: str,
     op_id: str,
     calls: int = 1,
+    reserve_tokens: int | None = None,
     locked_root: AgentRun | None = None,
 ) -> tuple[bool, str | None, RootUsageBudgetTracker | None]:
-    """在根运行行锁（FOR UPDATE）下原子检查根任务累计模型调用与 Token 预算并按 op_id 预留本次调用额度。"""
+    """在根运行行锁（PG FOR UPDATE / SQLite CAS）下原子检查根任务累计模型调用与在途 Token 预算并按 op_id 预留本次调用额度。"""
+    if locked_root is None and _is_sqlite_session(db):
+        for _ in range(8):
+            root_id = await resolve_root_run_id(db, run_id)
+            row = (
+                await db.execute(
+                    select(
+                        AgentRun,
+                        cast(AgentRun.root_budget_state, Text).label("raw_budget_text"),
+                    ).where(AgentRun.id == root_id)
+                )
+            ).first()
+            if row is None:
+                return True, None, None
+            root, prev_text = row[0], row[1]
+            current_run = root if root.id == run_id else await db.get(AgentRun, run_id)
+            raw_dict = json.loads(prev_text) if isinstance(prev_text, str) and prev_text else None
+            tracker = RootUsageBudgetTracker.from_dict(raw_dict, default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS)
+            effective_max_output = (
+                current_run.agent_max_output_tokens
+                if current_run is not None and current_run.agent_max_output_tokens is not None
+                else root.agent_max_output_tokens
+            )
+            eff_reserve = _compute_effective_token_reservation(
+                tracker,
+                reserve_tokens=reserve_tokens,
+                agent_max_output_tokens=effective_max_output,
+            )
+            ok, reason = tracker.reserve_model_call(
+                op_id,
+                calls=calls,
+                reserve_tokens=eff_reserve,
+                run_id=run_id,
+            )
+            if not ok:
+                return False, reason, tracker
+            if await _cas_update_sqlite_root_budget(db, root, prev_text=prev_text, new_state=tracker.to_dict()):
+                return True, None, tracker
+        raise RunConflictError("根任务模型预算并发竞争冲突，请重试")
+
+    current_run = None
     if locked_root is not None:
         root = locked_root
+        current_run = locked_root if locked_root.id == run_id else await db.get(AgentRun, run_id)
     else:
-        root_id = await resolve_root_run_id(db, run_id)
-        root = await db.scalar(
-            select(AgentRun)
-            .where(AgentRun.id == root_id)
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
+        root, current_run = await _lock_run_and_verified_root(db, run_id=run_id)
     if root is None:
         return True, None, None
     tracker = RootUsageBudgetTracker.from_dict(root.root_budget_state, default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS)
-    ok, reason = tracker.reserve_model_call(op_id, calls=calls)
+    effective_max_output = (
+        current_run.agent_max_output_tokens
+        if current_run is not None and current_run.agent_max_output_tokens is not None
+        else root.agent_max_output_tokens
+    )
+    eff_reserve = _compute_effective_token_reservation(
+        tracker,
+        reserve_tokens=reserve_tokens,
+        agent_max_output_tokens=effective_max_output,
+    )
+    ok, reason = tracker.reserve_model_call(
+        op_id,
+        calls=calls,
+        reserve_tokens=eff_reserve,
+        run_id=run_id,
+    )
     if ok:
         root.root_budget_state = tracker.to_dict()
         await db.flush()
@@ -965,20 +1178,27 @@ async def settle_root_model_usage(
     steps: int = 0,
     locked_root: AgentRun | None = None,
 ) -> RootUsageBudgetTracker | None:
-    """在根运行行锁下按 op_id 幂等汇总父/子运行模型调用次数、Token 消耗与步骤数到根任务预算。"""
+    """在根运行行锁下按 op_id 幂等汇总父/子运行模型调用次数、Token 消耗与步骤数；若 op_id 由旧根持有则精准冲抵清理。"""
     if locked_root is not None:
         root = locked_root
     else:
-        root_id = await resolve_root_run_id(db, run_id)
-        root = await db.scalar(
-            select(AgentRun)
-            .where(AgentRun.id == root_id)
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
+        root, _current = await _lock_run_and_verified_root(db, run_id=run_id)
     if root is None:
         return None
     tracker = RootUsageBudgetTracker.from_dict(root.root_budget_state, default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS)
+    if (
+        locked_root is None
+        and not tracker.holds_model_op(op_id)
+        and op_id not in tracker.settled_model_calls_by_op
+        and op_id not in tracker.settled_tokens_by_op
+    ):
+        holding_root = await _find_and_lock_holding_root(db, run_id=run_id, exclude_root_id=root.id, op_id=op_id)
+        if holding_root is not None:
+            root = holding_root
+            tracker = RootUsageBudgetTracker.from_dict(
+                root.root_budget_state,
+                default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS,
+            )
     tracker.settle_model_usage(
         op_id,
         model_calls=model_calls,
@@ -996,21 +1216,106 @@ async def release_root_model_call(
     run_id: str,
     op_id: str,
 ) -> RootUsageBudgetTracker | None:
-    """在根运行行锁下释放未完成的模型调用预留额度。"""
-    root_id = await resolve_root_run_id(db, run_id)
-    root = await db.scalar(
-        select(AgentRun)
-        .where(AgentRun.id == root_id)
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    )
+    """在根运行行锁下释放未完成的模型调用与 Token 预留额度（若由旧根持有则同步精准清理）。"""
+    root, _current = await _lock_run_and_verified_root(db, run_id=run_id)
     if root is None:
         return None
     tracker = RootUsageBudgetTracker.from_dict(root.root_budget_state, default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS)
+    if not tracker.holds_model_op(op_id):
+        holding_root = await _find_and_lock_holding_root(db, run_id=run_id, exclude_root_id=root.id, op_id=op_id)
+        if holding_root is not None:
+            root = holding_root
+            tracker = RootUsageBudgetTracker.from_dict(
+                root.root_budget_state,
+                default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS,
+            )
     tracker.release_model_call(op_id)
     root.root_budget_state = tracker.to_dict()
     await db.flush()
     return tracker
+
+
+async def transfer_root_budget_reservations(
+    db: AsyncSession,
+    *,
+    old_root_id: str,
+    new_root_id: str | None,
+    transferred_run_ids: Sequence[str],
+    ensure_subagent_run_ids: Sequence[str] = (),
+) -> dict[str, Any]:
+    """受控转交时按稳定升序同时锁定旧根、新根与被转交运行行，原子迁入全部在途动作/模型/Token 预留。
+
+    若目标根任一项额度不足，立即抛出 RootBudgetExceededError 且绝不修改旧根或新根状态。
+    """
+    unique_runs = list(dict.fromkeys(str(rid).strip() for rid in transferred_run_ids if str(rid).strip()))
+    ensure_subs = list(dict.fromkeys(str(rid).strip() for rid in ensure_subagent_run_ids if str(rid).strip()))
+    if (not unique_runs and not ensure_subs) or new_root_id == old_root_id:
+        return {}
+
+    lock_ids = sorted({old_root_id, *([new_root_id] if new_root_id else []), *unique_runs, *ensure_subs})
+    locked_rows: dict[str, AgentRun] = {}
+    for rid in lock_ids:
+        row = await db.scalar(
+            select(AgentRun)
+            .where(AgentRun.id == rid)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if row is not None:
+            locked_rows[rid] = row
+
+    old_root = locked_rows.get(old_root_id)
+    new_root = locked_rows.get(new_root_id) if new_root_id else None
+    if old_root is None:
+        return {}
+
+    scan_run_ids = list(dict.fromkeys([*unique_runs, *ensure_subs]))
+    extra_action_ids: list[str] = []
+    if scan_run_ids:
+        act_ids = list(
+            (
+                await db.scalars(
+                    select(RunToolAction.id).where(RunToolAction.run_id.in_(scan_run_ids))
+                )
+            ).all()
+        )
+        for aid in act_ids:
+            cleaned = str(aid).strip()
+            if cleaned:
+                extra_action_ids.append(cleaned)
+                extra_action_ids.append(f"tool_action:{cleaned}")
+
+    old_tracker = RootUsageBudgetTracker.from_dict(
+        old_root.root_budget_state,
+        default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS,
+    )
+    bundle = old_tracker.collect_run_reservations(
+        scan_run_ids,
+        extra_action_ids=extra_action_ids,
+        ensure_subagent_run_ids=ensure_subs,
+    )
+
+    if new_root is not None:
+        new_tracker = RootUsageBudgetTracker.from_dict(
+            new_root.root_budget_state,
+            default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS,
+        )
+        ok, reason = new_tracker.can_accept_transferred_reservations(bundle)
+        if not ok:
+            raise RootBudgetExceededError(
+                f"目标根运行 {new_root.id} 预算不足（{reason}），拒绝转交在途任务"
+            )
+        old_tracker.remove_transferred_reservations(bundle)
+        new_tracker.apply_transferred_reservations(bundle)
+        old_root.root_budget_state = old_tracker.to_dict()
+        new_root.root_budget_state = new_tracker.to_dict()
+        await db.flush()
+        return bundle
+
+    old_tracker.remove_transferred_reservations(bundle)
+    old_root.root_budget_state = old_tracker.to_dict()
+    await db.flush()
+    return bundle
 
 
 # ---------------------------------------------------------------------------

@@ -16,6 +16,7 @@ from sqlalchemy import and_, exists, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import ColumnElement
 
+from app.core.concurrency import DEFAULT_ROOT_MAX_TOTAL_ACTIONS, RootUsageBudgetTracker
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelThinkingMode
@@ -192,6 +193,9 @@ async def create_run(
     delivery_target_session_id: str | None = None,
     wait_dependency_ids: Sequence[str] | None = None,
     allow_thread_queue: bool = False,
+    root_max_total_actions: int | None = None,
+    root_max_model_calls: int | None = None,
+    root_max_total_tokens: int | None = None,
     run_settings: RunRuntimeSettings | None = None,
 ) -> AgentRun:
     if owner_id <= 0 or request_key is not None and (not request_key or len(request_key) > 128):
@@ -234,16 +238,16 @@ async def create_run(
                         project_instructions = source_row[2]
                 elif project_instructions is None and project_id == source_row[1]:
                     project_instructions = source_row[2]
-    active_run = run_settings or RunRuntimeSettings()
+    effective_run_settings = run_settings or RunRuntimeSettings()
     if model_timeout_seconds is ...:
-        model_timeout_seconds = active_run.agent_default_model_timeout_seconds
-    tool_timeout_seconds = active_run.agent_default_tool_timeout_seconds if tool_timeout_seconds is None else tool_timeout_seconds
-    if model_timeout_seconds is not None and not 1 <= model_timeout_seconds <= active_run.agent_max_model_timeout_seconds:
-        raise ValueError(f"模型生成超时秒数必须在 1 到 {active_run.agent_max_model_timeout_seconds} 之间")
-    if not 1 <= tool_timeout_seconds <= active_run.agent_max_tool_timeout_seconds:
-        raise ValueError(f"单次工具执行超时秒数必须在 1 到 {active_run.agent_max_tool_timeout_seconds} 之间")
+        model_timeout_seconds = effective_run_settings.agent_default_model_timeout_seconds
+    tool_timeout_seconds = effective_run_settings.agent_default_tool_timeout_seconds if tool_timeout_seconds is None else tool_timeout_seconds
+    if model_timeout_seconds is not None and not 1 <= model_timeout_seconds <= effective_run_settings.agent_max_model_timeout_seconds:
+        raise ValueError(f"模型生成超时秒数必须在 1 到 {effective_run_settings.agent_max_model_timeout_seconds} 之间")
+    if not 1 <= tool_timeout_seconds <= effective_run_settings.agent_max_tool_timeout_seconds:
+        raise ValueError(f"单次工具执行超时秒数必须在 1 到 {effective_run_settings.agent_max_tool_timeout_seconds} 之间")
     if agent_max_output_tokens is ...:
-        agent_max_output_tokens = active_run.agent_default_max_output_tokens
+        agent_max_output_tokens = effective_run_settings.agent_default_max_output_tokens
     if max_queue_wait_seconds is not None and not 1 <= max_queue_wait_seconds <= 86400:
         raise ValueError("排队等待秒数必须在 1 到 86400 之间")
     if request_key is not None:
@@ -320,8 +324,8 @@ async def create_run(
             if other_run is not None:
                 raise RunConflictError("检查点线程不属于当前会话")
         if not allow_thread_queue:
-            active_run = await db.scalar(select(AgentRun.id).where(AgentRun.thread_id == thread_id, AgentRun.state.not_in(TERMINAL_STATES)).limit(1))
-            if active_run is not None:
+            existing_active_run = await db.scalar(select(AgentRun.id).where(AgentRun.thread_id == thread_id, AgentRun.state.not_in(TERMINAL_STATES)).limit(1))
+            if existing_active_run is not None:
                 raise RunConflictError("同一检查点线程已有未结束的运行")
     now = shanghai_now(naive=True)
     resolved_trace_id: str | None = inherited_trace_id
@@ -338,6 +342,30 @@ async def create_run(
                     project_instructions = parent_row[2]
     if not resolved_trace_id:
         resolved_trace_id = new_trace_id()
+    eff_root_actions = (
+        root_max_total_actions if root_max_total_actions is not None else effective_run_settings.root_max_total_actions
+    )
+    eff_root_model_calls = (
+        root_max_model_calls if root_max_model_calls is not None else effective_run_settings.root_max_model_calls
+    )
+    eff_root_tokens = (
+        root_max_total_tokens if root_max_total_tokens is not None else effective_run_settings.root_max_total_tokens
+    )
+    initial_root_budget_state: dict[str, Any] | None = None
+    if parent_run_id is None and (
+        eff_root_actions is not None
+        or eff_root_model_calls is not None
+        or eff_root_tokens is not None
+    ):
+        initial_root_budget_state = RootUsageBudgetTracker(
+            max_total_actions=(
+                max(1, int(eff_root_actions))
+                if eff_root_actions is not None
+                else DEFAULT_ROOT_MAX_TOTAL_ACTIONS
+            ),
+            max_model_calls=max(1, int(eff_root_model_calls)) if eff_root_model_calls is not None else None,
+            max_total_tokens=max(1, int(eff_root_tokens)) if eff_root_tokens is not None else None,
+        ).to_dict()
     run = AgentRun(
         id=str(uuid4()),
         owner_id=owner_id,
@@ -386,6 +414,7 @@ async def create_run(
         cancel_epoch=max(0, int(cancel_epoch)),
         delivery_target_session_id=(delivery_target_session_id or None),
         wait_dependency_ids=[str(dep).strip() for dep in (wait_dependency_ids or ()) if str(dep).strip()],
+        root_budget_state=initial_root_budget_state,
     )
     run.active_thread_id = None if allow_thread_queue else run.thread_id
     db.add(run)

@@ -23,9 +23,12 @@ from app.services.automations.dispatcher import (
     count_legacy_automation_dispatches,
     derive_automation_dispatch_keys,
     dispatch_due_automations,
+    ensure_legacy_slot_compat_window_start,
 )
 from app.services.automations.spec import (
+    MAX_WEBHOOK_EXCERPT_BYTES,
     WEBHOOK_EXCERPT_TRUNCATED_MARKER,
+    canonicalize_webhook_payload,
     compute_webhook_payload_digest,
 )
 from tests.support.v2 import TestUserSpec, seed_model, v2_test_env
@@ -362,9 +365,104 @@ async def test_legacy_slot_upgrade_safety_webhook_full_digest_and_drained_exit_g
         )
         assert wh_pre019_tail_diff.status_code == 409, wh_pre019_tail_diff.text
 
-        # 4c) R5：JSON 对象 {"a":1} vs JSON 字符串 "{\"a\":1}" vs text/plain 原始文本绝不可摘要碰撞
+        # 4c) R5：JSON 对象 {"a":1} vs JSON 字符串 "{\"a\":1}" vs text/plain 原始文本绝不可摘要碰撞，且规范化包含显式顶层类型标签
+        assert canonicalize_webhook_payload({"a": 1}).startswith("json:object:")
+        assert canonicalize_webhook_payload('{"a":1}').startswith("json:string:")
+        assert canonicalize_webhook_payload("hello", is_raw_text=True).startswith("raw:")
+        assert canonicalize_webhook_payload(True).startswith("json:boolean:")
+        assert canonicalize_webhook_payload(1).startswith("json:number:")
         assert compute_webhook_payload_digest({"a": 1}) != compute_webhook_payload_digest('{"a":1}')
         assert compute_webhook_payload_digest("hello") != compute_webhook_payload_digest("hello", is_raw_text=True)
+        assert compute_webhook_payload_digest(True) != compute_webhook_payload_digest(1)
+
+        # 4d) R5：019 前历史无摘要记录（webhook_payload_sha256 IS NULL）：
+        #     (i) 摘录已达 32,768 字节截断上限（即使不含中文截断标记）-> 无法证明等价，严格 409；
+        #     (ii) 短 JSON 对象摘录：同对象重送 202 deduplicated=true，改为同字符 JSON 字符串必须 409；
+        #     (iii) 升级前无前缀 64 位 hex 摘要：同对象重送 202 deduplicated=true，异类型 JSON 字符串/原始文本必须 409。
+        wh_cap = await client.post(
+            webhook_path,
+            headers={"Authorization": f"Bearer {webhook_secret}", "X-Delivery-Id": "wh-pre019-cap-32k"},
+            json={"k": "v"},
+        )
+        assert wh_cap.status_code == 202, wh_cap.text
+        async with env.sessions.begin() as db:
+            await db.execute(
+                update(AutomationDispatch)
+                .where(AutomationDispatch.id == wh_cap.json()["dispatch_id"])
+                .values(webhook_payload_sha256=None, webhook_payload_excerpt="x" * MAX_WEBHOOK_EXCERPT_BYTES)
+            )
+            await db.execute(
+                update(AgentRun)
+                .where(AgentRun.id == wh_cap.json()["run_id"])
+                .values(state=RunState.COMPLETED.value, active_thread_id=None)
+            )
+        wh_cap_retry = await client.post(
+            webhook_path,
+            headers={"Authorization": f"Bearer {webhook_secret}", "X-Delivery-Id": "wh-pre019-cap-32k", "Content-Type": "text/plain"},
+            content=(b"x" * MAX_WEBHOOK_EXCERPT_BYTES),
+        )
+        assert wh_cap_retry.status_code == 409, wh_cap_retry.text
+
+        wh_short_legacy = await client.post(
+            webhook_path,
+            headers={"Authorization": f"Bearer {webhook_secret}", "X-Delivery-Id": "wh-pre019-short-obj"},
+            json={"a": 1},
+        )
+        assert wh_short_legacy.status_code == 202, wh_short_legacy.text
+        async with env.sessions.begin() as db:
+            await db.execute(
+                update(AutomationDispatch)
+                .where(AutomationDispatch.id == wh_short_legacy.json()["dispatch_id"])
+                .values(webhook_payload_sha256=None)
+            )
+            await db.execute(
+                update(AgentRun)
+                .where(AgentRun.id == wh_short_legacy.json()["run_id"])
+                .values(state=RunState.COMPLETED.value, active_thread_id=None)
+            )
+        wh_short_same = await client.post(
+            webhook_path,
+            headers={"Authorization": f"Bearer {webhook_secret}", "X-Delivery-Id": "wh-pre019-short-obj"},
+            json={"a": 1},
+        )
+        assert wh_short_same.status_code == 202 and wh_short_same.json()["deduplicated"] is True
+        wh_short_str_collision = await client.post(
+            webhook_path,
+            headers={
+                "Authorization": f"Bearer {webhook_secret}",
+                "X-Delivery-Id": "wh-pre019-short-obj",
+                "Content-Type": "application/json",
+            },
+            content=b'"{\\n  \\"a\\": 1\\n}"',
+        )
+        assert wh_short_str_collision.status_code == 409, wh_short_str_collision.text
+
+        # 升级前无前缀纯 64 位 hex 摘要兼容校验
+        import hashlib as _hashlib
+
+        unprefixed_obj_hex = _hashlib.sha256(b'{"a":1}').hexdigest()
+        async with env.sessions.begin() as db:
+            await db.execute(
+                update(AutomationDispatch)
+                .where(AutomationDispatch.id == wh_short_legacy.json()["dispatch_id"])
+                .values(webhook_payload_sha256=unprefixed_obj_hex)
+            )
+        wh_unprefixed_ok = await client.post(
+            webhook_path,
+            headers={"Authorization": f"Bearer {webhook_secret}", "X-Delivery-Id": "wh-pre019-short-obj"},
+            json={"a": 1},
+        )
+        assert wh_unprefixed_ok.status_code == 202 and wh_unprefixed_ok.json()["deduplicated"] is True
+        wh_unprefixed_str_conflict = await client.post(
+            webhook_path,
+            headers={
+                "Authorization": f"Bearer {webhook_secret}",
+                "X-Delivery-Id": "wh-pre019-short-obj",
+                "Content-Type": "application/json",
+            },
+            content=b'"{\\"a\\":1}"',
+        )
+        assert wh_unprefixed_str_conflict.status_code == 409, wh_unprefixed_str_conflict.text
 
         wh_obj = await client.post(
             webhook_path,
@@ -499,28 +597,55 @@ async def test_legacy_slot_upgrade_safety_webhook_full_digest_and_drained_exit_g
                     now=compat_since + timedelta(days=45),
                 )
 
-        # 清理全部非 v1 历史行后：未满保留窗仍不可退出；满保留窗后方可通过门禁
+        # 清理全部非 v1 历史行后：
+        # 1) 未记录真实兼容窗口起点且未传 compat_since 时，即便 legacy_count == 0，exit_ready 也必须为 False！
+        # 2) 持久化真实窗口起点后，未满保留窗仍不可退出，满保留窗后方可通过门禁。
         async with env.sessions.begin() as db:
             await db.execute(
                 delete(AutomationDispatch).where(AutomationDispatch.slot_key.not_like("v1:%"))
             )
         async with env.sessions() as db:
             assert await count_legacy_automation_dispatches(db) == 0
+            no_start_ready, no_start_cnt, no_start_ts = await check_legacy_slot_compat_exit_gate(
+                db,
+                retention_days=30,
+                now=compat_since + timedelta(days=31),
+            )
+            assert no_start_ready is False
+            assert no_start_cnt == 0
+            assert no_start_ts is None
+            with pytest.raises(RuntimeError, match="尚未记录真实兼容窗口起点"):
+                await assert_legacy_slot_compat_exit_ready(
+                    db,
+                    retention_days=30,
+                    now=compat_since + timedelta(days=31),
+                )
+        async with env.sessions.begin() as db:
+            recorded_start = await ensure_legacy_slot_compat_window_start(db, now=compat_since)
+            assert recorded_start == compat_since
+        async with env.sessions() as db:
+            # 不再手工传 compat_since，直接依赖持久化起点时间戳校验
+            early_ready, _, early_ts = await check_legacy_slot_compat_exit_gate(
+                db,
+                retention_days=30,
+                now=compat_since + timedelta(days=10),
+            )
+            assert early_ready is False
+            assert early_ts == compat_since
             with pytest.raises(RuntimeError, match="保留窗口尚未满期"):
                 await assert_legacy_slot_compat_exit_ready(
                     db,
                     retention_days=30,
-                    compat_since=compat_since,
                     now=compat_since + timedelta(days=10),
                 )
-            ready_ok, ready_cnt, _ = await assert_legacy_slot_compat_exit_ready(
+            ready_ok, ready_cnt, ready_ts = await assert_legacy_slot_compat_exit_ready(
                 db,
                 retention_days=30,
-                compat_since=compat_since,
                 now=compat_since + timedelta(days=31),
             )
             assert ready_ok is True
             assert ready_cnt == 0
+            assert ready_ts == compat_since
 
         # 通过门禁后关闭开关：不再读取历史非 v1 槽位
         async with env.sessions.begin() as db:

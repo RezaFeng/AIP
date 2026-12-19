@@ -352,6 +352,337 @@ async def test_r11_worker_db_authority_reconciles_stale_provider_after_missed_re
         await engine.dispose()
 
 
+@pytest.mark.anyio
+async def test_r11_missed_broadcast_borrow_v2_while_v1_stream_active_config_drain_vs_cred_revoke(
+    tmp_path: Path,
+) -> None:
+    """R11 精确回归：Worker 漏收 Redis 广播，先在借用路径通过 DB 权威版本对账发现新版 v2 并借出 v2，
+    此时旧 v1 流仍在活跃传输中：
+    1) 普通配置变更（凭据未变，abort_active=False）：立即禁止新借 v1，但在途 v1 流正常读完排空关闭（绝不抛 ClientRevokedError）；
+    2) 凭据撤销/轮换（encrypted_credentials 变化，abort_active=True）：立即中止在途 v1 流并抛出 ClientRevokedError；
+    3) 通道停用（status=0，abort_active=True）：立即中止在途活跃流并抛出 ClientRevokedError。
+    """
+    from app.core.credentials import encrypt_provider_credentials
+
+    engine = create_test_sqlite_engine(tmp_path / "stage5-r11-drain-vs-revoke.db")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    pool = get_provider_client_pool()
+    await pool.close_all(drain_timeout_seconds=0.1)
+    enc_v1 = encrypt_provider_credentials({"api_key": "sk-v1-secret", "secret_headers": {}})
+    enc_v2_rotated = encrypt_provider_credentials({"api_key": "sk-v2-rotated", "secret_headers": {}})
+    pid_cfg = 9511
+    pid_cred = 9512
+    try:
+        async with sessions.begin() as db:
+            db.add(Admin(id=1, username="s5-r11-b", password="x", role=UserRole.ADMIN))
+            db.add_all(
+                [
+                    ProviderConnection(
+                        id=pid_cfg,
+                        tenant_id=1,
+                        creator_id=1,
+                        name="r11-config-drain",
+                        name_key="r11-config-drain",
+                        kind=ProviderKind.OPENAI_CHAT.value,
+                        base_url="https://api.example/v1",
+                        auth_type=ProviderAuthType.BEARER.value,
+                        auth_config={},
+                        encrypted_credentials=enc_v1,
+                        has_api_key=True,
+                        status=1,
+                        version=1,
+                        is_deleted=0,
+                    ),
+                    ProviderConnection(
+                        id=pid_cred,
+                        tenant_id=1,
+                        creator_id=1,
+                        name="r11-cred-revoke",
+                        name_key="r11-cred-revoke",
+                        kind=ProviderKind.OPENAI_CHAT.value,
+                        base_url="https://api.example/v1",
+                        auth_type=ProviderAuthType.BEARER.value,
+                        auth_config={},
+                        encrypted_credentials=enc_v1,
+                        has_api_key=True,
+                        status=1,
+                        version=1,
+                        is_deleted=0,
+                    ),
+                ]
+            )
+
+        # --- 场景 1：普通配置变更（timeout 变更，凭据相同），漏收 Redis 广播，先借出 v2，旧 v1 流仍在活跃 ---
+        prof_cfg_v1 = TransportProfile(
+            provider_id=pid_cfg,
+            base_url="https://api.example/v1",
+            first_token_timeout_seconds=60,
+            provider_version=1,
+        )
+        prof_cfg_v2 = TransportProfile(
+            provider_id=pid_cfg,
+            base_url="https://api.example/v1",
+            first_token_timeout_seconds=90,
+            provider_version=2,
+        )
+        aborted_cfg: list[str] = []
+        async with pool.borrow(
+            prof_cfg_v1,
+            auth_type=ProviderAuthType.BEARER.value,
+            auth_config={},
+            encrypted_credentials=enc_v1,
+        ) as active_cfg_v1:
+            v1_client = active_cfg_v1.client
+            active_cfg_v1.register_abort_callback(aborted_cfg.append)
+
+            # DB 升级到 v2（仅普通超时变更，凭据不变），Worker 漏收 Redis 广播
+            async with sessions.begin() as db:
+                row = await db.get(ProviderConnection, pid_cfg)
+                assert row is not None
+                row.first_token_timeout_seconds = 90
+                row.version = 2
+
+            # 新请求先通过 DB 权威对账发现 v2 并借出 v2
+            await verify_provider_target_fresh(pid_cfg, 2, sessions=sessions)
+            async with pool.borrow(
+                prof_cfg_v2,
+                auth_type=ProviderAuthType.BEARER.value,
+                auth_config={},
+                encrypted_credentials=enc_v1,
+            ) as lease_cfg_v2:
+                assert lease_cfg_v2.provider_version == 2
+                assert lease_cfg_v2.client is not v1_client
+
+            # 立即禁止新借 v1
+            with pytest.raises(ClientRevokedError):
+                async with pool.borrow(
+                    prof_cfg_v1,
+                    auth_type=ProviderAuthType.BEARER.value,
+                    auth_config={},
+                    encrypted_credentials=enc_v1,
+                ):
+                    pass
+
+            # 即使此时再跑周期 DB 对账，仍在途的 v1 流也不得被误杀
+            await sync_provider_pool_versions_from_db(sessions)
+            assert active_cfg_v1.is_aborted is False
+            assert aborted_cfg == []
+            assert v1_client.is_closed is False
+
+        # 在途 v1 流自然读完释放后，退役 v1 客户端立即关闭
+        assert v1_client.is_closed is True
+
+        # --- 场景 2：凭据轮换/撤销（encrypted_credentials 变更），漏收 Redis 广播，先借出 v2，旧 v1 流立即中止 ---
+        prof_cred_v1 = TransportProfile(provider_id=pid_cred, base_url="https://api.example/v1", provider_version=1)
+        prof_cred_v2 = TransportProfile(provider_id=pid_cred, base_url="https://api.example/v1", provider_version=2)
+        aborted_cred: list[str] = []
+        async with pool.borrow(
+            prof_cred_v1,
+            auth_type=ProviderAuthType.BEARER.value,
+            auth_config={},
+            encrypted_credentials=enc_v1,
+        ) as active_cred_v1:
+            cred_v1_client = active_cred_v1.client
+            active_cred_v1.register_abort_callback(aborted_cred.append)
+
+            # DB 旋转密钥并升至 v2，Worker 漏收 Redis 广播
+            async with sessions.begin() as db:
+                row = await db.get(ProviderConnection, pid_cred)
+                assert row is not None
+                row.encrypted_credentials = enc_v2_rotated
+                row.version = 2
+
+            # 新请求先经 DB 对账发现 v2 并借出 v2 -> 必须立即中止在途 v1 流并关闭 v1 客户端
+            await verify_provider_target_fresh(pid_cred, 2, sessions=sessions)
+            assert active_cred_v1.is_aborted is True
+            assert aborted_cred == ["credentials_revoked"]
+            assert cred_v1_client.is_closed is True
+
+            async with pool.borrow(
+                prof_cred_v2,
+                auth_type=ProviderAuthType.BEARER.value,
+                auth_config={},
+                encrypted_credentials=enc_v2_rotated,
+            ) as lease_cred_v2:
+                assert lease_cred_v2.provider_version == 2
+                assert lease_cred_v2.is_aborted is False
+
+                # --- 场景 3：通道停用（status=0），漏收 Redis 广播 -> 立即中止在途 v2 流 ---
+                aborted_disable: list[str] = []
+                lease_cred_v2.register_abort_callback(aborted_disable.append)
+                async with sessions.begin() as db:
+                    row = await db.get(ProviderConnection, pid_cred)
+                    assert row is not None
+                    row.status = 0
+                    row.version = 3
+                with pytest.raises(ClientRevokedError):
+                    await verify_provider_target_fresh(pid_cred, 2, sessions=sessions)
+                assert lease_cred_v2.is_aborted is True
+                assert aborted_disable == ["provider_disabled"]
+
+        # --- 场景 4：GatewayModel.request_stream 真实在途流式迭代（漏播后先借 v2，配置变更排空不抛错 vs 凭据撤销立即抛 ClientRevokedError） ---
+        import asyncio
+        from contextlib import asynccontextmanager
+        from pydantic_ai.messages import ModelRequest, PartDeltaEvent, TextPartDelta, UserPromptPart
+        from pydantic_ai.models import ModelRequestParameters, StreamedResponse
+        from app.services.providers.gateway import (
+            GatewayModel,
+            ModelTarget,
+            register_provider_authority_sessions,
+        )
+
+        class _ControlledInnerStream(StreamedResponse):
+            def __init__(self, gate: asyncio.Event) -> None:
+                super().__init__(ModelRequestParameters())
+                self._gate = gate
+                self._timestamp = __import__("datetime").datetime.now(__import__("datetime").timezone.utc)
+                self.cancelled_flag = False
+
+            @property
+            def model_name(self) -> str:
+                return "demo-model"
+
+            @property
+            def provider_name(self) -> str:
+                return "openai_chat"
+
+            @property
+            def provider_url(self) -> str:
+                return "https://api.example/v1"
+
+            @property
+            def timestamp(self):
+                return self._timestamp
+
+            async def cancel(self) -> None:
+                self.cancelled_flag = True
+
+            async def _get_event_iterator(self):
+                yield PartDeltaEvent(index=0, delta=TextPartDelta(content_delta="chunk-1"))
+                await self._gate.wait()
+                yield PartDeltaEvent(index=0, delta=TextPartDelta(content_delta="chunk-2"))
+
+        class _StubDelegate:
+            def __init__(self, gate: asyncio.Event) -> None:
+                self._gate = gate
+
+            @asynccontextmanager
+            async def request_stream(self, messages, settings, params):
+                del messages, settings, params
+                yield _ControlledInnerStream(self._gate)
+
+        # 重置 pid_cfg 为 v1 并注册权威会话工厂
+        async with sessions.begin() as db:
+            row_cfg = await db.get(ProviderConnection, pid_cfg)
+            assert row_cfg is not None
+            row_cfg.version = 1
+            row_cfg.status = 1
+            row_cfg.encrypted_credentials = enc_v1
+            row_cred = await db.get(ProviderConnection, pid_cred)
+            assert row_cred is not None
+            row_cred.version = 1
+            row_cred.status = 1
+            row_cred.encrypted_credentials = enc_v1
+        await pool.close_all(drain_timeout_seconds=0.1)
+        register_provider_authority_sessions(sessions)
+        try:
+            # 4a) 普通配置变更：v1 流正在传输 -> DB 升至 v2（同凭据）-> 新请求借 v2 -> v1 流完整读完 chunk-1 & chunk-2，不抛 ClientRevokedError
+            gate_cfg = asyncio.Event()
+            t_cfg_v1 = ModelTarget(
+                model_id=1,
+                provider_id=pid_cfg,
+                provider_kind=ProviderKind.OPENAI_CHAT.value,
+                base_url="https://api.example/v1",
+                external_id="demo-model",
+                auth_type=ProviderAuthType.BEARER.value,
+                encrypted_credentials=enc_v1,
+                first_token_timeout_seconds=60,
+                provider_version=1,
+            )
+            gw_cfg_v1 = GatewayModel(model_name="demo-model", targets=(t_cfg_v1,))
+            gw_cfg_v1.build_delegate_model = lambda _target, **_kw: _StubDelegate(gate_cfg)  # type: ignore[method-assign]
+
+            received_cfg: list[str] = []
+            async with gw_cfg_v1.request_stream(
+                [ModelRequest(parts=[UserPromptPart(content="hi")])],
+                None,
+                ModelRequestParameters(),
+            ) as stream_cfg:
+                it_cfg = aiter(stream_cfg)
+                ev1 = await anext(it_cfg)
+                assert isinstance(ev1, PartDeltaEvent) and isinstance(ev1.delta, TextPartDelta)
+                received_cfg.append(ev1.delta.content_delta)
+
+                # DB 仅变更超时升至 v2（漏收 Redis 广播），新请求借出 v2
+                async with sessions.begin() as db:
+                    r = await db.get(ProviderConnection, pid_cfg)
+                    assert r is not None
+                    r.first_token_timeout_seconds = 120
+                    r.version = 2
+                await verify_provider_target_fresh(pid_cfg, 2, sessions=sessions)
+                async with pool.borrow(
+                    TransportProfile(provider_id=pid_cfg, base_url="https://api.example/v1", first_token_timeout_seconds=120, provider_version=2),
+                    auth_type=ProviderAuthType.BEARER.value,
+                    auth_config={},
+                    encrypted_credentials=enc_v1,
+                ) as borrowed_v2:
+                    assert borrowed_v2.provider_version == 2
+
+                # 放行 v1 第二片：普通配置变更必须优雅排空完成，绝不抛 ClientRevokedError
+                gate_cfg.set()
+                async for ev in it_cfg:
+                    if isinstance(ev, PartDeltaEvent) and isinstance(ev.delta, TextPartDelta):
+                        received_cfg.append(ev.delta.content_delta)
+            assert received_cfg == ["chunk-1", "chunk-2"]
+
+            # 4b) 凭据撤销：v1 流正在传输 -> DB 轮换凭据升至 v2（漏播）-> 新请求借 v2 -> v1 流在下一帧立即抛 ClientRevokedError
+            gate_cred = asyncio.Event()
+            t_cred_v1 = ModelTarget(
+                model_id=2,
+                provider_id=pid_cred,
+                provider_kind=ProviderKind.OPENAI_CHAT.value,
+                base_url="https://api.example/v1",
+                external_id="demo-model",
+                auth_type=ProviderAuthType.BEARER.value,
+                encrypted_credentials=enc_v1,
+                provider_version=1,
+            )
+            gw_cred_v1 = GatewayModel(model_name="demo-model", targets=(t_cred_v1,))
+            gw_cred_v1.build_delegate_model = lambda _target, **_kw: _StubDelegate(gate_cred)  # type: ignore[method-assign]
+
+            async with gw_cred_v1.request_stream(
+                [ModelRequest(parts=[UserPromptPart(content="hi")])],
+                None,
+                ModelRequestParameters(),
+            ) as stream_cred:
+                it_cred = aiter(stream_cred)
+                ev1 = await anext(it_cred)
+                assert isinstance(ev1, PartDeltaEvent)
+
+                async with sessions.begin() as db:
+                    r = await db.get(ProviderConnection, pid_cred)
+                    assert r is not None
+                    r.encrypted_credentials = enc_v2_rotated
+                    r.version = 2
+                await verify_provider_target_fresh(pid_cred, 2, sessions=sessions)
+                async with pool.borrow(
+                    TransportProfile(provider_id=pid_cred, base_url="https://api.example/v1", provider_version=2),
+                    auth_type=ProviderAuthType.BEARER.value,
+                    auth_config={},
+                    encrypted_credentials=enc_v2_rotated,
+                ) as borrowed_cred_v2:
+                    assert borrowed_cred_v2.provider_version == 2
+
+                gate_cred.set()
+                with pytest.raises(ClientRevokedError):
+                    await anext(it_cred)
+        finally:
+            register_provider_authority_sessions(None)
+    finally:
+        await pool.close_all(drain_timeout_seconds=0.1)
+        await engine.dispose()
+
+
 def _pg_urls(db_name: str) -> tuple[str, str] | None:
     raw = get_config().database_url
     try:

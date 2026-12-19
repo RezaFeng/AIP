@@ -430,14 +430,50 @@ def verify_hmac_signature(
 WEBHOOK_EXCERPT_TRUNCATED_MARKER = "\n...（载荷过长，已安全截断）"
 
 
+def webhook_payload_type_tag(payload: Any, *, is_raw_text: bool = False) -> str:
+    """返回 Webhook 载荷的确定性顶层类型标签（json:object / json:array / json:string / json:number / json:boolean / json:null / raw）。"""
+    if is_raw_text:
+        return "raw"
+    if payload is None:
+        return "json:null"
+    if isinstance(payload, bool):
+        return "json:boolean"
+    if isinstance(payload, (int, float)):
+        return "json:number"
+    if isinstance(payload, str):
+        return "json:string"
+    if isinstance(payload, list):
+        return "json:array"
+    if isinstance(payload, dict):
+        return "json:object"
+    return "json:other"
+
+
+def canonicalize_webhook_payload(payload: Any, *, is_raw_text: bool = False) -> str:
+    """构造带显式顶层类型前缀的规范化载荷文本，彻底隔离 json:object、json:string、json:boolean/number 与 raw 文本。"""
+    if is_raw_text:
+        return f"raw:{payload!s}"
+    type_tag = webhook_payload_type_tag(payload, is_raw_text=False)
+    canonical_json = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return f"{type_tag}:{canonical_json}"
+
+
 def compute_webhook_payload_digest(payload: Any, *, is_raw_text: bool = False) -> str:
-    """在展示截断前对完整 Webhook 载荷计算保留类型边界的规范化 SHA-256 摘要：
-    - 合法 JSON 值（对象、数组、字符串、数字、布尔、null）以 ["json", value] 规范序列化，保留 JSON 类型不与裸文本碰撞；
-    - 非 JSON 原始文本以 ["text", raw_str] 序列化，与 JSON 字符串显式区分。
-    """
-    envelope: list[Any] = ["text", str(payload)] if is_raw_text else ["json", payload]
-    canonical = json.dumps(envelope, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    """在展示截断前对完整 Webhook 载荷计算带顶层类型信封的规范化 SHA-256 摘要（64 位 hex）。"""
+    canonical = canonicalize_webhook_payload(payload, is_raw_text=is_raw_text)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def compute_legacy_webhook_payload_digests(payload: Any, *, is_raw_text: bool = False) -> tuple[str, ...]:
+    """返回升级前已落库历史摘要格式对应的类型安全候选 SHA-256（仅用于单向兼容读取，绝不跨类型碰撞）。"""
+    v1_envelope: list[Any] = ["text", str(payload)] if is_raw_text else ["json", payload]
+    v1_canonical = json.dumps(v1_envelope, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    candidates = [hashlib.sha256(v1_canonical.encode("utf-8")).hexdigest()]
+    if not is_raw_text:
+        # 兼容更早无前缀纯规范 JSON 摘要；仅对合法 JSON 载荷计算，raw 文本绝不参与比对以防碰撞
+        unprefixed = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        candidates.append(hashlib.sha256(unprefixed.encode("utf-8")).hexdigest())
+    return tuple(dict.fromkeys(candidates))
 
 
 def format_webhook_payload_excerpt(payload: Any, *, max_bytes: int = MAX_WEBHOOK_EXCERPT_BYTES) -> str:

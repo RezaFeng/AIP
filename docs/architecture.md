@@ -37,7 +37,9 @@ Y-Point 的 API 和 Worker 独立运行。外部前端 `nashu-aip` 和其他客�
 | [automations](../app/services/automations/) | 定时或 Webhook 未触发 | 调度、派发、无人值守审批与收件箱 |
 | [memory](../app/services/memory/) | 记忆召回、提炼、审核、遗忘 | 多租户五维长期记忆（`store_pg.py`/`policy.py`/`recall.py`/`jobs.py`）、可拔插原生 PG `vector` HNSW+GIN 双路 RRF 检索与出站副本注入 |
 
-领域服务不得反向导入 API。运行核心通过 [contracts](../app/services/runtime/contracts.py) 接收领域扩展，例如 [空间钩子](../app/services/spaces/hooks.py) 提供访问策略、上下文和完成后的归档；所有域注册表统一托管在 [app/core/registry.py](../app/core/registry.py)，在 [统一插件装配](../app/composition.py) 完成 `api` / `worker` 装配后自动冻结，启动后任何未授权动态增删均立即抛 `RuntimeError`。模块白名单、禁止导入方向及依赖环检查由架构测试维护。
+领域服务不得反向导入 API。运行核心通过 [contracts](../app/services/runtime/contracts.py) 接收领域扩展，例如 [空间钩子](../app/services/spaces/hooks.py) 提供访问策略、上下文和完成后的归档；所有域注册表统一托管在 [app/core/registry.py](../app/core/registry.py)，在 [统一插件装配](../app/composition.py) 完成 `api` / `worker` 装配后自动冻结，启动后任何未授权动态增删均立即抛 `RuntimeError`。模块白名单、禁止导入方向及依赖环检查由 [架构测试](../tests/test_architecture_imports.py) 维护。
+
+> **架构演进与守卫更新记录（第十三章物理目录对齐）**：按 [codex 重构建议](codex重构建议.md) 第十三章完成全仓服务物理目录重整（统一入口收敛至 `app/composition.py`、`app/services/runtime/` 收口唯一运行内核、`app/services/harness/` 纯推理 5 文件零 DB/ORM、`app/services/auth/` 零跨服务依赖、`app/core/registry.py` 单源注册表自动冻结，且所有 `__init__.py` 保持空白零旧壳重导出），并经人类明确授权同步更新 [tests/test_architecture_imports.py](../tests/test_architecture_imports.py) 的域清单、无环 DAG 及启动后全量注册表冻结守卫。
 
 ## 核心对象与数据关系
 
@@ -69,7 +71,8 @@ Y-Point 的 API 和 Worker 独立运行。外部前端 `nashu-aip` 和其他客�
 
 | 能力域 | 升级/回滚策略 | 保留的单向历史读取及退出存量查询 |
 | --- | --- | --- |
-| 自动化派发槽位 | 新写一律使用规范 `v1:` 摘要槽位；升级窗口内保留有界单向旧槽位兼容读取（`LEGACY_SLOT_COMPAT_ENABLED = True`），覆盖 `manual:`、`webhook:` 与真实历史定时前缀 `sched:` | 由 `check_legacy_slot_compat_exit_gate` / `assert_legacy_slot_compat_exit_ready` 与 `prune_automation_dispatches` 持续巡检；退出判据：`SELECT count(*) FROM yp_automation_dispatch WHERE is_deleted = 0 AND slot_key NOT LIKE 'v1:%'` 为 0 且超过 `dispatch_retention_days` 保留窗口后方可关闭兼容层 |
+| 自动化派发槽位 | 新写一律使用规范 `v1:` 摘要槽位与带顶层类型信封的完整载荷摘要（`json:<type>:` / `raw:`）；升级窗口内保留有界单向旧槽位兼容读取（`LEGACY_SLOT_COMPAT_ENABLED = True`），覆盖 `manual:`、`webhook:` 与真实历史定时前缀 `sched:`，并持久化兼容窗口起点时间戳（全局系统 `AuditEvent` `resource_id = 'automation_legacy_slot_v1'`） | 由 `ensure_legacy_slot_compat_window_start`、`check_legacy_slot_compat_exit_gate` / `assert_legacy_slot_compat_exit_ready` 与 `prune_automation_dispatches` 持续巡检；退出判据：`SELECT count(*) FROM yp_automation_dispatch WHERE is_deleted = 0 AND slot_key NOT LIKE 'v1:%'` 为 0 且距真实兼容窗口起点已满 `dispatch_retention_days` 保留窗口后方可关闭兼容层 |
+| 跨会话工作区任务投递 | 新派发一律写入 `AgentRun.delivery_target_session_id` 并在初始状态事件持久化 `origin_cancel_epoch`（不再写入 `ws_task_notify:` 前缀）；升级窗口内 `on_workspace_task_run_state_changed` 保留有界单向旧格式兼容读取（`LEGACY_WORKSPACE_TASK_DELIVERY_COMPAT_ENABLED = True`），校验 UUID、租户与空间/项目归属并以 `run.cancel_epoch` 幂等投递 | 由 `count_legacy_workspace_task_deliveries(db)` 持续巡检；退出判据：`SELECT count(*) FROM yp_agent_run WHERE is_deleted = 0 AND parent_run_id IS NULL AND delivery_target_session_id IS NULL AND request_key LIKE 'ws_task_notify:%' AND state NOT IN ('completed','failed','cancelled','timed_out')` 归零后方可关闭旧格式兼容读取 |
 | 运行步骤游标与快照 | 新写一律写入 `message_refs_json` 与 `state_json.cursor`，回收按 `(sort_ts, id)` 游标推进 | `decode_step_cursor` 与快照读取保留单向历史读取；退出判据：`SELECT count(*) FROM yp_run_step_snapshot WHERE state_json->>'cursor' IS NULL OR (messages_json IS NOT NULL AND messages_json <> '')` 为 0 |
 | AG-UI 事件回放 | 新写一律落盘连续 `ag_ui_seq` | `replay_ag_ui_frames` 保留 `ag_ui_seq IS NULL` 单向历史读取；退出判据：`SELECT count(*) FROM yp_agent_run_event WHERE ag_ui_seq IS NULL` 为 0 |
 | 沙箱工作区迁移 | 持久化工作区卷按代次与节点亲和激活，孤儿对账按控制面账本回收 | `SandboxSessionManager` 保留旧 S3 休眠快照一次性迁入持久卷；退出判据：`SELECT count(*) FROM yp_sandbox_lease WHERE snapshot_storage_key IS NOT NULL AND workspace_node_id IS NOT NULL` 为 0 |

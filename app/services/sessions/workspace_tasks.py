@@ -9,12 +9,12 @@ from hashlib import sha256
 import inspect
 import json
 from typing import Any, Protocol
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.tools import Tool
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.context_budget import estimate_tokens
@@ -61,8 +61,10 @@ from app.services.runtime.contracts import (
 from app.services.runtime.lifecycle import (
     TERMINAL_STATES,
     PostCommitSignals,
+    RootBudgetExceededError,
     RunConflictError,
     RunNotFoundError,
+    attempt_from_run,
     create_run,
     flush_post_commit_signals,
     pop_post_commit_signals,
@@ -109,6 +111,9 @@ HANDOFF_TO_AGENT_TOOL = "handoff_to_agent"
 _MAX_HANDOFF_PROMPT_CHARS = 32_768
 _MAX_USER_EXCERPT_CHARS = 20_000
 _WORKSPACE_DELIVERY_META_KEY = "workspace_task_delivery"
+# 有界升级窗口旧格式单向兼容读取开关（退出判据：count_legacy_workspace_task_deliveries(db) == 0）
+LEGACY_WORKSPACE_TASK_DELIVERY_COMPAT_ENABLED = True
+_LEGACY_WORKSPACE_TASK_NOTIFY_PREFIX = "ws_task_notify:"
 
 
 def _derive_workspace_task_request_key(
@@ -485,16 +490,74 @@ def _make_dispatch_workspace_task_tool(context: ToolContext) -> Tool[Any]:
         has_deterministic_key = bool((ctx.runtime.action_id or "").strip() or (ctx.runtime.tool_call_id or "").strip() or (ctx.active_call_id or "").strip())
 
         async with ctx.sessions.begin() as db:
-            current_run = await db.get(AgentRun, ctx.run_id)
+            # 严格遵守全局锁序 SESSION -> RUN：先锁发起会话再锁当前运行，杜绝与会话取消的 AB-BA 死锁与 TOCTOU 穿透
+            peeked_session_id = await db.scalar(
+                select(AgentRun.session_id).where(AgentRun.id == ctx.run_id, AgentRun.is_deleted == 0)
+            )
+            origin_session_row: AgentSession | None = None
+            if peeked_session_id is not None:
+                origin_session_row = await db.scalar(
+                    select(AgentSession)
+                    .where(AgentSession.id == peeked_session_id, AgentSession.is_deleted == 0)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            current_run = await db.scalar(
+                select(AgentRun)
+                .where(AgentRun.id == ctx.run_id, AgentRun.is_deleted == 0)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
             if current_run is None:
                 raise ModelRetry("当前运行不存在")
+            if current_run.session_id is not None and (
+                origin_session_row is None or origin_session_row.id != current_run.session_id
+            ):
+                origin_session_row = await db.scalar(
+                    select(AgentSession)
+                    .where(AgentSession.id == current_run.session_id, AgentSession.is_deleted == 0)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+
+            # ① 状态门禁：CANCEL_REQUESTED 或任何终态/非运行态立即拒绝派发
+            if current_run.state != RunState.RUNNING:
+                raise ModelRetry("当前运行已取消或不再处于执行状态，已中止派发工作区任务")
+
+            # ② 执行权门禁：复核 AttemptRef、lease_token、owner_id 及 AuthorizedInvocation 一致性
+            try:
+                current_attempt = attempt_from_run(current_run)
+            except RunConflictError:
+                raise ModelRetry("当前运行执行租约已失效，已中止派发工作区任务") from None
+            if (
+                not ctx.lease_token
+                or current_attempt.token != ctx.lease_token
+                or int(current_run.owner_id) != int(ctx.owner_id)
+            ):
+                raise ModelRetry("当前运行执行权或租约令牌不匹配，已中止派发工作区任务")
+            authorized_inv = ctx.runtime.authorized_invocation
+            if authorized_inv is not None:
+                if authorized_inv.decision.is_denied:
+                    raise ModelRetry("当前工具调用授权已失效，已中止派发工作区任务")
+                if int(authorized_inv.principal.tenant_id) != current_attempt.tenant_id:
+                    raise ModelRetry("当前工具调用租户主体不匹配，已中止派发工作区任务")
+                if int(authorized_inv.principal.run_owner_id) != int(current_run.owner_id):
+                    raise ModelRetry("当前工具调用执行主体与运行所有者不匹配，已中止派发工作区任务")
+                if authorized_inv.action_id and ctx.runtime.action_id and authorized_inv.action_id != ctx.runtime.action_id:
+                    raise ModelRetry("当前工具调用动作标识与授权凭据不匹配，已中止派发工作区任务")
+                if authorized_inv.tool_call_id and ctx.runtime.tool_call_id and authorized_inv.tool_call_id != ctx.runtime.tool_call_id:
+                    raise ModelRetry("当前工具调用标识与授权凭据不匹配，已中止派发工作区任务")
+
+            # ③ 取消世代门禁：发起会话 cancel_epoch 必须严格等于当前运行的 cancel_epoch，绝不向新世代穿透投递
+            run_cancel_epoch = max(0, int(current_run.cancel_epoch or 0))
+            if current_run.session_id is not None:
+                if origin_session_row is None or origin_session_row.is_deleted != 0:
+                    raise ModelRetry("发起会话不存在或已删除，已中止派发工作区任务")
+                if max(0, int(origin_session_row.cancel_epoch or 0)) != run_cancel_epoch:
+                    raise ModelRetry("当前会话已触发取消且取消世代已递增，已中止派发工作区任务")
 
             origin_session_id = current_run.session_id if (notify_on_complete and current_run.session_id) else None
-            origin_cancel_epoch = int(current_run.cancel_epoch or 0)
-            if origin_session_id is not None:
-                origin_session_row = await db.get(AgentSession, origin_session_id)
-                if origin_session_row is not None:
-                    origin_cancel_epoch = int(origin_session_row.cancel_epoch or 0)
+            origin_cancel_epoch = run_cancel_epoch
 
             if current_run.space_id is not None and current_run.agent_id is None:
                 adapter = _SPACE_WORKSPACE_ADAPTER.get()
@@ -1386,13 +1449,16 @@ def _make_handoff_to_agent_tool(context: ToolContext) -> Tool[Any]:
                 except CustomException as exc:
                     raise ModelRetry(str(exc.detail)) from None
                 if isinstance(dispatched.get("session_id"), str) and dispatched["session_id"]:
-                    await transfer_pending_delivery_targets(
-                        db,
-                        source_run_id=current_run.id,
-                        target_session_id=str(dispatched["session_id"]),
-                        target_thread_id=str(dispatched["thread_id"]) if isinstance(dispatched.get("thread_id"), str) else None,
-                        target_run_id=str(dispatched["run_id"]) if isinstance(dispatched.get("run_id"), str) else None,
-                    )
+                    try:
+                        await transfer_pending_delivery_targets(
+                            db,
+                            source_run_id=current_run.id,
+                            target_session_id=str(dispatched["session_id"]),
+                            target_thread_id=str(dispatched["thread_id"]) if isinstance(dispatched.get("thread_id"), str) else None,
+                            target_run_id=str(dispatched["run_id"]) if isinstance(dispatched.get("run_id"), str) else None,
+                        )
+                    except RootBudgetExceededError as exc:
+                        raise ModelRetry(f"目标根任务配额不足，已拒绝受控转交：{exc}") from None
                 signals = pop_post_commit_signals(db)
                 payload = {
                     "handed_off": True,
@@ -1505,13 +1571,16 @@ def _make_handoff_to_agent_tool(context: ToolContext) -> Tool[Any]:
                     )
                 except (RunConflictError, ValueError) as exc:
                     raise ModelRetry(f"创建受控转交接棒运行失败：{exc}") from None
-                await transfer_pending_delivery_targets(
-                    db,
-                    source_run_id=current_run.id,
-                    target_session_id=session.id,
-                    target_thread_id=session.thread_id,
-                    target_run_id=spawned.id,
-                )
+                try:
+                    await transfer_pending_delivery_targets(
+                        db,
+                        source_run_id=current_run.id,
+                        target_session_id=session.id,
+                        target_thread_id=session.thread_id,
+                        target_run_id=spawned.id,
+                    )
+                except RootBudgetExceededError as exc:
+                    raise ModelRetry(f"目标根任务配额不足，已拒绝受控转交：{exc}") from None
 
                 is_shared_target = target_agent.owner_id != owner_id
                 pub_skill_ids = extract_published_agent_skill_ids(target_agent) if is_shared_target else None
@@ -1636,31 +1705,88 @@ class HandoffToolSource:
         )
 
 
+def _parse_legacy_workspace_task_notify_session_id(request_key: str | None) -> str | None:
+    """有界单向旧格式解析：从 `ws_task_notify:<origin_session_id>:<unique_id>` 提取并校验标准 UUID 会话 ID。"""
+    raw = (request_key or "").strip()
+    if not raw.startswith(_LEGACY_WORKSPACE_TASK_NOTIFY_PREFIX):
+        return None
+    parts = raw.split(":", 2)
+    if len(parts) < 3:
+        return None
+    candidate = parts[1].strip()
+    if not candidate:
+        return None
+    try:
+        UUID(candidate)
+    except ValueError:
+        return None
+    return candidate
+
+
+async def count_legacy_workspace_task_deliveries(
+    db: AsyncSession,
+    *,
+    include_terminal: bool = False,
+) -> int:
+    """存量排空巡检查询：统计升级前 `ws_task_notify:%` 且 `delivery_target_session_id IS NULL` 的未终态工作区任务数量。"""
+    conditions = [
+        AgentRun.is_deleted == 0,
+        AgentRun.parent_run_id.is_(None),
+        AgentRun.delivery_target_session_id.is_(None),
+        AgentRun.request_key.like(f"{_LEGACY_WORKSPACE_TASK_NOTIFY_PREFIX}%"),
+    ]
+    if not include_terminal:
+        conditions.append(AgentRun.state.not_in(TERMINAL_STATES))
+    total = await db.scalar(select(func.count(AgentRun.id)).where(*conditions))
+    return int(total or 0)
+
+
 async def on_workspace_task_run_state_changed(db: AsyncSession, run: AgentRun, state: str, now: datetime) -> None:
-    """工作区任务（notify_on_complete=True）进入终态时，按 delivery_target_session_id 与 origin_cancel_epoch 向发起会话投递反应式收件箱通知。"""
+    """工作区任务（notify_on_complete=True）进入终态时，按 delivery_target_session_id 与 origin_cancel_epoch 向发起会话投递反应式收件箱通知。
+
+    升级窗口内保留有界单向旧格式兼容读取（`delivery_target_session_id IS NULL` 且 `request_key` 以 `ws_task_notify:` 开头），
+    退出判据为 `count_legacy_workspace_task_deliveries(db) == 0`。
+    """
     if state not in TERMINAL_STATES or run.parent_run_id is not None:
         return
     origin_session_id = (run.delivery_target_session_id or "").strip()
+    is_legacy_delivery = False
     if not origin_session_id:
-        return
-    delivery_meta = await _load_workspace_task_delivery_meta(db, run.id)
-    if delivery_meta is not None:
-        if str(delivery_meta.get("origin_session_id") or "").strip() != origin_session_id:
+        if not LEGACY_WORKSPACE_TASK_DELIVERY_COMPAT_ENABLED:
             return
-        origin_cancel_epoch = max(0, int(delivery_meta.get("origin_cancel_epoch", 0) or 0))
-    else:
-        # 仅对明确属于工作区任务（非转交解绑的后台子代理）提供无元数据直建运行兜底
-        req_key = run.request_key or ""
-        if origin_session_id == run.session_id and not req_key.startswith(("ws_task:", "space:")):
+        legacy_sid = _parse_legacy_workspace_task_notify_session_id(run.request_key)
+        if not legacy_sid:
             return
+        origin_session_id = legacy_sid
+        is_legacy_delivery = True
+
+    if is_legacy_delivery:
         origin_cancel_epoch = max(0, int(run.cancel_epoch or 0))
+    else:
+        delivery_meta = await _load_workspace_task_delivery_meta(db, run.id)
+        if delivery_meta is not None:
+            if str(delivery_meta.get("origin_session_id") or "").strip() != origin_session_id:
+                return
+            origin_cancel_epoch = max(0, int(delivery_meta.get("origin_cancel_epoch", 0) or 0))
+        else:
+            # 仅对明确属于工作区任务（非转交解绑的后台子代理）提供无元数据直建运行兜底
+            req_key = run.request_key or ""
+            if origin_session_id == run.session_id and not req_key.startswith(("ws_task:", "space:")):
+                return
+            origin_cancel_epoch = max(0, int(run.cancel_epoch or 0))
 
     origin_session = await db.get(AgentSession, origin_session_id)
     if origin_session is None or origin_session.is_deleted != 0 or origin_session.archived:
         return
+    if int(origin_session.tenant_id) != int(run.tenant_id):
+        return
     if origin_session.space_id != run.space_id:
         return
     if run.project_id is not None and origin_session.project_id != run.project_id:
+        return
+    if is_legacy_delivery and run.project_id is None and origin_session.project_id is not None:
+        return
+    if run.space_id is None and int(origin_session.owner_id) != int(run.owner_id):
         return
     raw_ans = await db.scalar(
         select(AgentRunMessage.content).where(

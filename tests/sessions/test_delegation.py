@@ -25,9 +25,10 @@ from app.services.runtime.attempts import claim_run
 from app.services.runtime.finalization import complete_run
 from app.services.runtime.lifecycle import (
     RunConflictError,
-    create_run,
-    drain_run_notifications,
     attempt_from_run,
+    create_run,
+    flush_post_commit_signals,
+    pop_post_commit_signals,
 )
 from app.services.sandbox.lifecycle import (
     SandboxSessionManager,
@@ -76,6 +77,9 @@ async def test_advisory_locks_slot_guard_and_reconcile_pending_delegations(tmp_p
         async def scalar(self, *_args, **_kwargs):
             return RunState.COMPLETED
 
+        async def get(self, *_args, **_kwargs):
+            return None
+
     await delegation_mod._resolve_ready_delegation(PgFakeDb(), "parent-x", delegation_mod.shanghai_now(naive=True))  # type: ignore[arg-type]
     assert len(executed_locks) == 1
     assert "pg_advisory_xact_lock" in executed_locks[0][0]
@@ -88,7 +92,7 @@ async def test_advisory_locks_slot_guard_and_reconcile_pending_delegations(tmp_p
             return 0
 
     await guard_subagent_claim_slot(PgSlotFakeDb(), AgentRun(id="child-1", owner_id=1, parent_run_id="parent-x", thread_id="t1"))  # type: ignore[arg-type]
-    assert executed_locks[0][1] == {"lock_key": "subagent_slot:parent-x"}
+    assert executed_locks[0][1] == {"lock_key": "subagent_slot:parent:parent-x"}
 
     # 2. guard_subagent_claim_slot 严格拦截超额并发
     prev_limit = get_max_parallel_subagents()
@@ -141,11 +145,10 @@ async def test_advisory_locks_slot_guard_and_reconcile_pending_delegations(tmp_p
             async with sessions.begin() as db:
                 resolved = await reconcile_pending_delegations(db)
                 assert resolved == 1
-                notifications = dict(db.info.pop("_pending_run_notifications", {}))
-            assert parent.id in notifications
+                signals = pop_post_commit_signals(db)
+            assert parent.id in signals.notifications
+            await flush_post_commit_signals(sessions, signals, redis_enabled=False)
             async with sessions() as db:
-                db.info["_pending_run_notifications"] = notifications
-                await drain_run_notifications(db, redis_enabled=False)
                 fixed_int = await db.get(RunInterrupt, "int-stuck-1")
                 assert fixed_int is not None
                 assert fixed_int.state == InterruptState.RESOLVED
@@ -358,12 +361,12 @@ async def test_first_class_subagent_parity_readonly_code_exec_isolated_scope_and
             h_main = await mgr.acquire_for_run(sessions, main_run, settings=settings)
             h_a = await mgr.acquire_for_run(sessions, c_a, settings=settings)
             h_b = await mgr.acquire_for_run(sessions, c_b, settings=settings)
-            await h_a.instance.write_file("only_a.txt", b"secret-a")
-            assert (await h_a.instance.read_file("only_a.txt")) == b"secret-a"
-            assert "only_a.txt" not in {e.path for e in await h_b.instance.list_files()}
-            assert "only_a.txt" not in {e.path for e in await h_main.instance.list_files()}
-            assert "iso-skill/SKILL.md" in {e.path for e in await h_a.instance.list_skill_files()}
-            assert "iso-skill/SKILL.md" not in {e.path for e in await h_b.instance.list_skill_files()}
+            await h_a.storage.write_bytes("only_a.txt", b"secret-a")
+            assert (await h_a.storage.read_bytes("only_a.txt")) == b"secret-a"
+            assert "only_a.txt" not in {e.path for e in await h_b.storage.list_entries("workspace")}
+            assert "only_a.txt" not in {e.path for e in await h_main.storage.list_entries("workspace")}
+            assert "iso-skill/SKILL.md" in {e.path for e in await h_a.storage.list_entries("skills")}
+            assert "iso-skill/SKILL.md" not in {e.path for e in await h_b.storage.list_entries("skills")}
 
             # 3. destroy_scope_sandbox 对 session_id 进行全量级联清理（包含主租约和所有 :sub:* 租约）
             async with sessions() as db:

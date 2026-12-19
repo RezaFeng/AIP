@@ -18,15 +18,22 @@ from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.common import UserRole
 from app.core.enums.model import ModelCapability
 from app.core.enums.run import InterruptKind, InterruptState, RunState
-from app.core.enums.tool import BuiltinCapability, ToolAuthReason, ToolEffect
+from app.core.enums.tool import BuiltinCapability, ToolAuthOutcome, ToolAuthReason, ToolEffect
+from app.core.security import ExecutionPrincipal, PrincipalResourceScope
 from app.core.settings import AppSettings, RunRuntimeSettings
 from app.models.provider import ModelCatalog
-from app.models.run import AgentRun, RunInterrupt
+from app.models.run import AgentRun, AgentRunEvent, RunInterrupt
 from app.models.session import AgentSession, SessionInboxEvent
+from app.services.auth.authorization import (
+    ToolAuthorizationDecision,
+    ToolBinding,
+    resolve_run_policy_facts,
+)
+from app.services.auth.delegation import Capability, CapabilityOperation, CapabilityResource
 from app.services.runtime.interrupts import persist_interrupt
 from app.services.runtime.attempts import claim_run
 from app.services.runtime.finalization import complete_run
-from app.services.runtime.lifecycle import attempt_from_run
+from app.services.runtime.lifecycle import acknowledge_cancel, attempt_from_run
 from app.services.sessions.delegation import (
     DelegationToolSource,
     MapSubagentsToolSource,
@@ -39,12 +46,17 @@ from app.services.sessions.delegation import (
     set_max_parallel_subagents,
 )
 from app.services.sessions.inbox import INBOX_SOURCE_WORKSPACE_TASK_TERMINAL
-from app.services.sessions.service import cancel_session_supervision_tree
+from app.services.sessions.service import cancel_agent_session_runs, cancel_session_supervision_tree
 from app.services.sessions.workspace_tasks import (
     WorkspaceTaskToolSource,
+    _make_dispatch_workspace_task_tool,
+    count_legacy_workspace_task_deliveries,
+    get_space_workspace_adapter,
+    on_workspace_task_run_state_changed,
+    register_space_workspace_adapter,
     register_workspace_task_plugins,
 )
-from app.services.auth.authorization import resolve_run_policy_facts
+from app.services.tools.definitions import AuthorizedInvocation, ExecutionBudget
 from app.services.tools.execution import ToolExecutionRuntime
 from app.services.tools.bindings import ToolContext, ToolSourceContext
 from app.services.worker.admission import DatabaseRunQueue
@@ -537,3 +549,367 @@ async def test_multilevel_supervision_tree_depth_ceiling_and_anti_deadlock_slot_
                 assert "叶子分析结论已交付" in results[0]["answer"]
     finally:
         set_max_parallel_subagents(prev_limit)
+
+
+@pytest.mark.anyio
+async def test_p1_02_dispatch_workspace_task_aborts_after_session_cancel_no_epoch_penetration(tmp_path: Path) -> None:
+    """P1-02 回归：取得 ToolContext 后并发调用真实 cancel_agent_session_runs（Run 变 cancel_requested、会话世代 2->3），
+    在途 dispatch_workspace_task 必须在写事务行锁内拒绝派发：0 新增后台 Run、0 新会话、世代 3 收件箱为 0。
+    同时覆盖租约/AuthorizedInvocation 失配与空间分支阻断。
+    """
+    register_delegation_plugins()
+    register_workspace_task_plugins()
+
+    async with session_test_env(tmp_path, _USERS, seed=_seed_models) as env:
+        client = env.client
+        headers = env.auth("sup-owner")
+
+        proj_id = (await client.post("/api/v2/projects", headers=headers, json={"name": "P1-02取消竞态项目"})).json()["id"]
+        origin_sid = (
+            await client.post(
+                "/api/v2/sessions",
+                headers=headers,
+                json={"title": "P1-02主会话", "project_id": proj_id, "model_id": 1},
+            )
+        ).json()["id"]
+
+        # 模拟历史取消世代为 2，随后创建并认领主 Run（cancel_epoch=2）
+        async with env.sessions.begin() as db:
+            await db.execute(update(AgentSession).where(AgentSession.id == origin_sid).values(cancel_epoch=2))
+
+        main_run_id = (
+            await client.post(
+                f"/api/v2/sessions/{origin_sid}/runs",
+                headers={**headers, "Idempotency-Key": str(uuid4())},
+                json={"input_text": "准备派发后台任务"},
+            )
+        ).json()["id"]
+
+        async with env.sessions.begin() as db:
+            main_claimed = await claim_run(db, main_run_id, worker_id="w-p1-02")
+            assert main_claimed.lease_token is not None
+            lease = main_claimed.lease_token
+            assert main_claimed.cancel_epoch == 2
+            model = await db.get(ModelCatalog, 1)
+            assert model is not None
+            specs = await WorkspaceTaskToolSource().specs(
+                db,
+                main_claimed,
+                context=ToolSourceContext(sessions=env.sessions, model=model),
+            )
+            dispatch_spec = next(s for s in specs if s.name == "dispatch_workspace_task")
+
+        # 1) 工具已取得合法 ToolContext（含有效 lease_token 与 AuthorizedInvocation）
+        principal = ExecutionPrincipal(
+            tenant_id=1,
+            initiator_user_id=2,
+            effective_principal_id=2,
+            run_owner_id=2,
+            delegated_agent_id=None,
+            delegation_chain=("user:2",),
+            trigger_source="user",
+            resource_scope=PrincipalResourceScope(scope_kind="project", project_id=proj_id, session_id=origin_sid),
+        )
+        decision_allow = ToolAuthorizationDecision(outcome=ToolAuthOutcome.ALLOW, reason=ToolAuthReason.ALLOWED)
+        valid_inv = AuthorizedInvocation(
+            invocation_id="act-p1-02-1",
+            principal=principal,
+            capability=Capability.of(CapabilityResource.WORKSPACE, CapabilityOperation.WRITE),
+            verified_binding=ToolBinding(
+                tool_name="dispatch_workspace_task",
+                decision=decision_allow,
+                credential_ref="principal:2",
+            ),
+            execution_budget=ExecutionBudget(timeout_seconds=60),
+            decision=decision_allow,
+            action_id="act-p1-02-1",
+            tool_call_id="tc-p1-02-1",
+        )
+        in_flight_ctx = ToolContext(
+            sessions=env.sessions,
+            run_id=main_run_id,
+            owner_id=2,
+            lease_token=lease,
+            runtime=ToolExecutionRuntime(
+                action_id="act-p1-02-1",
+                tool_call_id="tc-p1-02-1",
+                authorized_invocation=valid_inv,
+            ),
+        )
+        dispatch_tool = dispatch_spec.factory(in_flight_ctx)
+
+        # 2) 在进入 dispatch_workspace_task 写事务前，真实调用 cancel_agent_session_runs（Run -> cancel_requested，会话世代 2 -> 3）
+        async with env.sessions() as db:
+            cancel_out = await cancel_agent_session_runs(db, origin_sid, actor_id=2)
+            assert cancel_out.cancel_epoch == 3
+
+        async with env.sessions() as db:
+            cancelled_run = await db.get(AgentRun, main_run_id)
+            assert cancelled_run is not None
+            assert cancelled_run.state == RunState.CANCEL_REQUESTED
+            assert cancelled_run.cancel_epoch == 2
+            runs_before = len(list((await db.scalars(select(AgentRun.id).where(AgentRun.is_deleted == 0))).all()))
+            sessions_before = len(list((await db.scalars(select(AgentSession.id).where(AgentSession.is_deleted == 0))).all()))
+
+        # 3) 在途工具继续执行 dispatch_workspace_task -> 必须立即中止，不建 Run、不建 Session、世代 3 收件箱为 0
+        with pytest.raises(ModelRetry, match="取消|不再处于执行状态"):
+            await invoke_tool(
+                dispatch_tool,
+                in_flight_ctx,
+                {"prompt": "迟到派发的后台任务", "topic_title": "绝不可创建", "notify_on_complete": True},
+            )
+
+        async with env.sessions() as db:
+            runs_after = len(list((await db.scalars(select(AgentRun.id).where(AgentRun.is_deleted == 0))).all()))
+            sessions_after = len(list((await db.scalars(select(AgentSession.id).where(AgentSession.is_deleted == 0))).all()))
+            epoch3_inbox = list(
+                (
+                    await db.scalars(
+                        select(SessionInboxEvent).where(
+                            SessionInboxEvent.session_id == origin_sid,
+                            SessionInboxEvent.cancel_epoch >= 3,
+                            SessionInboxEvent.is_deleted == 0,
+                        )
+                    )
+                ).all()
+            )
+            assert runs_after == runs_before
+            assert sessions_after == sessions_before
+            assert epoch3_inbox == []
+
+        # 4) 验证 RUNNING 状态下单独发生 cancel_epoch 漂移、租约失效或空间分支被取消同样零副作用中止
+        async with env.sessions.begin() as db:
+            old_run = await db.get(AgentRun, main_run_id)
+            assert old_run is not None
+            await acknowledge_cancel(db, main_run_id, attempt_from_run(old_run))
+        run2_id = (
+            await client.post(
+                f"/api/v2/sessions/{origin_sid}/runs",
+                headers={**headers, "Idempotency-Key": str(uuid4())},
+                json={"input_text": "新世代主运行"},
+            )
+        ).json()["id"]
+        async with env.sessions.begin() as db:
+            r2 = await claim_run(db, run2_id, worker_id="w-p1-02-b")
+            assert r2.lease_token is not None
+            lease2 = r2.lease_token
+
+        # 4a) 租约令牌不匹配 -> 拒绝
+        bad_lease_ctx = ToolContext(sessions=env.sessions, run_id=run2_id, owner_id=2, lease_token="stale-lease-token")
+        with pytest.raises(ModelRetry, match="执行权|租约"):
+            await invoke_tool(
+                _make_dispatch_workspace_task_tool(bad_lease_ctx),
+                bad_lease_ctx,
+                {"prompt": "伪造租约派发", "topic_title": "拒绝", "notify_on_complete": True},
+            )
+
+        # 4b) AuthorizedInvocation 动作标识不匹配 -> 拒绝
+        mismatch_ctx = ToolContext(
+            sessions=env.sessions,
+            run_id=run2_id,
+            owner_id=2,
+            lease_token=lease2,
+            runtime=ToolExecutionRuntime(
+                action_id="act-different",
+                tool_call_id="tc-p1-02-1",
+                authorized_invocation=valid_inv,
+            ),
+        )
+        with pytest.raises(ModelRetry, match="授权凭据不匹配"):
+            await invoke_tool(
+                _make_dispatch_workspace_task_tool(mismatch_ctx),
+                mismatch_ctx,
+                {"prompt": "凭据不匹配派发", "topic_title": "拒绝"},
+            )
+
+        # 4c) 空间分支下即便 Run 仍为 RUNNING，只要 origin_session.cancel_epoch 已高于 run.cancel_epoch，绝不调用空间适配器
+        space_id = str(uuid4())
+        space_sid = str(uuid4())
+        async with env.sessions.begin() as db:
+            db.add(
+                AgentSession(
+                    id=space_sid,
+                    owner_id=2,
+                    space_id=space_id,
+                    thread_id=str(uuid4()),
+                    title="空间主会话",
+                    archived=False,
+                    version=1,
+                    cancel_epoch=4,
+                    is_deleted=0,
+                    status=1,
+                )
+            )
+            space_run = AgentRun(
+                id=str(uuid4()),
+                owner_id=2,
+                space_id=space_id,
+                session_id=space_sid,
+                thread_id=str(uuid4()),
+                state=RunState.RUNNING,
+                lease_epoch=1,
+                lease_token="1:space-lease-ok",
+                cancel_epoch=3,  # 已落后于会话世代 4
+                is_deleted=0,
+                status=1,
+            )
+            db.add(space_run)
+            space_run_id = space_run.id
+
+        adapter_calls: list[dict[str, Any]] = []
+
+        class _SpySpaceAdapter:
+            async def dispatch_task(self, db: Any, **kwargs: Any) -> dict[str, Any]:
+                adapter_calls.append(kwargs)
+                return {"run_id": "should-not-happen"}
+
+        prev_adapter = get_space_workspace_adapter()
+        register_space_workspace_adapter(_SpySpaceAdapter())  # type: ignore[arg-type]
+        try:
+            sp_ctx = ToolContext(sessions=env.sessions, run_id=space_run_id, owner_id=2, lease_token="1:space-lease-ok")
+            with pytest.raises(ModelRetry, match="取消世代已递增"):
+                await invoke_tool(
+                    _make_dispatch_workspace_task_tool(sp_ctx),
+                    sp_ctx,
+                    {"prompt": "空间迟到派发", "notify_on_complete": True},
+                )
+            assert adapter_calls == []
+        finally:
+            register_space_workspace_adapter(prev_adapter)
+
+
+@pytest.mark.anyio
+async def test_p1_04_legacy_workspace_task_delivery_compat_and_drain_query(tmp_path: Path) -> None:
+    """P1-04 & Std-3 回归：升级前在途工作区任务（ws_task_notify:<origin_sid>:<uid> 且 delivery_target_session_id IS NULL）：
+    1) count_legacy_workspace_task_deliveries(db) 准确统计未终态存量；
+    2) 未取消会话在任务完成后收件箱恰好收到 1 条通知，重入不重复；完成后存量归零；
+    3) 发起会话已取消（cancel_epoch=1 > run.cancel_epoch=0）时收件箱为 0，绝不复活。
+    """
+    register_delegation_plugins()
+    register_workspace_task_plugins()
+
+    async with session_test_env(tmp_path, _USERS, seed=_seed_models) as env:
+        client = env.client
+        headers = env.auth("sup-owner")
+
+        proj_id = (await client.post("/api/v2/projects", headers=headers, json={"name": "P1-04旧格式兼容项目"})).json()["id"]
+        origin_sid = (
+            await client.post(
+                "/api/v2/sessions",
+                headers=headers,
+                json={"title": "P1-04发起会话", "project_id": proj_id, "model_id": 1},
+            )
+        ).json()["id"]
+        main_run_id = (
+            await client.post(
+                f"/api/v2/sessions/{origin_sid}/runs",
+                headers={**headers, "Idempotency-Key": str(uuid4())},
+                json={"input_text": "派发工作区任务"},
+            )
+        ).json()["id"]
+
+        async with env.sessions.begin() as db:
+            main_claimed = await claim_run(db, main_run_id, worker_id="w-p1-04")
+            assert main_claimed.lease_token is not None
+            lease = main_claimed.lease_token
+
+        # 通过真实派发工具创建两个后台任务，随后将数据库记录还原为升级前旧格式（ws_task_notify:<sid>:<uid> + delivery_target_session_id=None）
+        ctx_a = ToolContext(
+            sessions=env.sessions,
+            run_id=main_run_id,
+            owner_id=2,
+            lease_token=lease,
+            runtime=ToolExecutionRuntime(action_id="act-legacy-a", tool_call_id="tc-la"),
+        )
+        res_a = json.loads(
+            await invoke_tool(
+                _make_dispatch_workspace_task_tool(ctx_a),
+                ctx_a,
+                {"prompt": "旧格式在途任务A", "topic_title": "旧任务A", "notify_on_complete": True},
+            )
+        )
+        run_a_id = res_a["run_id"]
+
+        ctx_b = ToolContext(
+            sessions=env.sessions,
+            run_id=main_run_id,
+            owner_id=2,
+            lease_token=lease,
+            runtime=ToolExecutionRuntime(action_id="act-legacy-b", tool_call_id="tc-lb"),
+        )
+        res_b = json.loads(
+            await invoke_tool(
+                _make_dispatch_workspace_task_tool(ctx_b),
+                ctx_b,
+                {"prompt": "旧格式在途任务B", "topic_title": "旧任务B", "notify_on_complete": True},
+            )
+        )
+        run_b_id = res_b["run_id"]
+
+        async with env.sessions.begin() as db:
+            for rid, suffix in ((run_a_id, "uidA"), (run_b_id, "uidB")):
+                await db.execute(
+                    update(AgentRun)
+                    .where(AgentRun.id == rid)
+                    .values(
+                        delivery_target_session_id=None,
+                        request_key=f"ws_task_notify:{origin_sid}:{suffix}",
+                        cancel_epoch=0,
+                    )
+                )
+                await db.execute(
+                    update(AgentRunEvent)
+                    .where(AgentRunEvent.run_id == rid, AgentRunEvent.sequence == 1)
+                    .values(details=None)
+                )
+
+        # 巡检查询应发现 2 条升级前在途旧格式工作区任务
+        async with env.sessions() as db:
+            assert await count_legacy_workspace_task_deliveries(db) == 2
+
+        # 1) 未取消会话：任务 A 完成 -> 恰好 1 条收件箱事件，重入监听不重复
+        async with env.sessions.begin() as db:
+            ra = await claim_run(db, run_a_id, worker_id="w-p1-04-a")
+            await complete_run(db, run_a_id, attempt_from_run(ra), final_text="旧格式任务A完成成果")
+            # 模拟重入回调
+            ra_done = await db.get(AgentRun, run_a_id)
+            assert ra_done is not None
+            await on_workspace_task_run_state_changed(db, ra_done, RunState.COMPLETED, ra_done.finished_at or ra_done.create_time)
+
+        async with env.sessions() as db:
+            events_a = list(
+                (
+                    await db.scalars(
+                        select(SessionInboxEvent).where(
+                            SessionInboxEvent.session_id == origin_sid,
+                            SessionInboxEvent.source_run_id == run_a_id,
+                            SessionInboxEvent.is_deleted == 0,
+                        )
+                    )
+                ).all()
+            )
+            assert len(events_a) == 1
+            assert events_a[0].source_kind == INBOX_SOURCE_WORKSPACE_TASK_TERMINAL
+            assert events_a[0].payload["answer_preview"] == "旧格式任务A完成成果"
+            assert await count_legacy_workspace_task_deliveries(db) == 1
+
+        # 2) 已取消会话（cancel_epoch=1）：任务 B 完成 -> 收件箱 0 条不复活，且存量排空归零
+        async with env.sessions.begin() as db:
+            await db.execute(update(AgentSession).where(AgentSession.id == origin_sid).values(cancel_epoch=1))
+            rb = await claim_run(db, run_b_id, worker_id="w-p1-04-b")
+            await complete_run(db, run_b_id, attempt_from_run(rb), final_text="已取消会话绝不复活")
+
+        async with env.sessions() as db:
+            events_b = list(
+                (
+                    await db.scalars(
+                        select(SessionInboxEvent).where(
+                            SessionInboxEvent.session_id == origin_sid,
+                            SessionInboxEvent.source_run_id == run_b_id,
+                            SessionInboxEvent.is_deleted == 0,
+                        )
+                    )
+                ).all()
+            )
+            assert events_b == []
+            assert await count_legacy_workspace_task_deliveries(db) == 0

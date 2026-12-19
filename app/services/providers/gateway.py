@@ -56,6 +56,7 @@ from app.services.providers.client_pool import (
     ClientRevokedError,
     TransportProfile,
     close_all_provider_clients,
+    credential_fingerprint,
     get_provider_client_pool,
 )
 from app.services.providers.dialects import (
@@ -1451,7 +1452,10 @@ async def verify_provider_target_fresh(
     *,
     sessions: async_sessionmaker[AsyncSession] | None = None,
 ) -> None:
-    """借用连接前对照数据库权威版本/状态校验目标；即使 Redis 控制流断连漏播也能立即阻断旧版本并推进连接池水位。"""
+    """借用连接前对照数据库权威版本/状态与凭据指纹对账：
+    - 缺失/停用/删除或凭据已变更：立即中止受影响的旧版本在途流；
+    - 普通配置变更（凭据未变）：立即封禁旧版本新借并推进连接池水位，但允许已在途旧流优雅排空。
+    """
     session_factory = sessions if sessions is not None else _PROVIDER_AUTHORITY_SESSIONS.get()
     if session_factory is None or int(provider_id) <= 0:
         return
@@ -1463,6 +1467,8 @@ async def verify_provider_target_fresh(
                         ProviderConnection.version,
                         ProviderConnection.status,
                         ProviderConnection.is_deleted,
+                        ProviderConnection.auth_type,
+                        ProviderConnection.encrypted_credentials,
                     ).where(ProviderConnection.id == int(provider_id))
                 )
             ).one_or_none()
@@ -1478,6 +1484,8 @@ async def verify_provider_target_fresh(
     db_version = int(row[0] or 0)
     db_status = int(row[1] or 0)
     db_deleted = int(row[2] or 0)
+    db_auth_type = row[3]
+    db_encrypted_creds = row[4]
     if db_deleted != 0 or db_status != 1:
         reason = "provider_deleted" if db_deleted != 0 else "provider_disabled"
         await pool.invalidate_async(
@@ -1487,10 +1495,17 @@ async def verify_provider_target_fresh(
             revoked_version=max(db_version, int(provider_version)),
         )
         raise ClientRevokedError(int(provider_id), reason)
+    db_fp = credential_fingerprint(db_auth_type, db_encrypted_creds)
+    await pool.reconcile_provider_version_async(
+        int(provider_id),
+        db_version=db_version,
+        db_cred_fingerprint=db_fp,
+        default_abort_reason="provider_version_stale",
+    )
     if db_version > int(provider_version):
-        await pool.invalidate_async(
+        pool.invalidate(
             int(provider_id),
-            abort_active=True,
+            abort_active=False,
             reason="provider_version_stale",
             revoked_version=max(0, db_version - 1),
         )
@@ -1500,7 +1515,7 @@ async def verify_provider_target_fresh(
 async def sync_provider_pool_versions_from_db(
     sessions: async_sessionmaker[AsyncSession],
 ) -> int:
-    """将进程连接池内已缓存/跟踪的所有供应商与数据库权威版本/状态对账，弥补 Redis 断连、超窗或禁用的漏播。"""
+    """将进程连接池内已缓存/跟踪的所有供应商与数据库权威版本/状态与凭据指纹对账，弥补 Redis 断连、超窗或禁用的漏播。"""
     pool = get_provider_client_pool()
     tracked_ids = sorted(pid for pid in pool.tracked_provider_ids() if int(pid) > 0)
     if not tracked_ids:
@@ -1514,11 +1529,13 @@ async def sync_provider_pool_versions_from_db(
                         ProviderConnection.version,
                         ProviderConnection.status,
                         ProviderConnection.is_deleted,
+                        ProviderConnection.auth_type,
+                        ProviderConnection.encrypted_credentials,
                     ).where(ProviderConnection.id.in_(tracked_ids))
                 )
             ).all()
-    by_id: dict[int, tuple[int, int, int]] = {
-        int(row[0]): (int(row[1] or 0), int(row[2] or 0), int(row[3] or 0))
+    by_id: dict[int, tuple[int, int, int, str | None, str | None]] = {
+        int(row[0]): (int(row[1] or 0), int(row[2] or 0), int(row[3] or 0), row[4], row[5])
         for row in rows
     }
     invalidated = 0
@@ -1534,7 +1551,7 @@ async def sync_provider_pool_versions_from_db(
             )
             invalidated += 1
             continue
-        db_version, db_status, db_deleted = rec
+        db_version, db_status, db_deleted, db_auth_type, db_encrypted_creds = rec
         if db_deleted != 0 or db_status != 1:
             reason = "provider_deleted_db_sync" if db_deleted != 0 else "provider_disabled_db_sync"
             await pool.invalidate_async(
@@ -1545,13 +1562,14 @@ async def sync_provider_pool_versions_from_db(
             )
             invalidated += 1
             continue
-        if known_ver is not None and db_version > known_ver:
-            await pool.invalidate_async(
-                pid,
-                abort_active=True,
-                reason="provider_version_db_sync",
-                revoked_version=max(0, db_version - 1),
-            )
+        db_fp = credential_fingerprint(db_auth_type, db_encrypted_creds)
+        reconciled = await pool.reconcile_provider_version_async(
+            pid,
+            db_version=db_version,
+            db_cred_fingerprint=db_fp,
+            default_abort_reason="provider_version_db_sync",
+        )
+        if reconciled > 0:
             invalidated += 1
     return invalidated
 

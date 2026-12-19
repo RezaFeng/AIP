@@ -71,6 +71,24 @@ class TransportProfile:
         )
 
 
+def credential_fingerprint(
+    auth_type: str | None,
+    encrypted_credentials: str | None,
+) -> str:
+    """计算认证方式与加密凭据密文的不可逆指纹，用于漏播对账时区分普通配置变更与凭据撤销/轮换。"""
+    return sha256(
+        json.dumps(
+            {
+                "auth_type": str(auth_type or ""),
+                "creds": str(encrypted_credentials or ""),
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()[:16]
+
+
 def _signer_digest(
     provider_version: int,
     auth_type: str,
@@ -145,6 +163,7 @@ class _ManagedClientEntry:
     provider_version: int
     digest: str
     client: httpx.AsyncClient
+    cred_fingerprint: str | None = None
     active_leases: int = 0
     retired: bool = False
     closed: bool = False
@@ -333,6 +352,19 @@ class ProviderClientPool:
                 errors.append(err)
         return errors
 
+    async def _close_aborted_retired(self) -> list[Exception]:
+        errors: list[Exception] = []
+        aborted = [
+            entry
+            for entry in list(self._retired)
+            if entry.abort_reason is not None and not entry.closed and not entry.closing
+        ]
+        for entry in aborted:
+            err = await self._close_entry(entry)
+            if err is not None:
+                errors.append(err)
+        return errors
+
     async def _release_entry(self, entry: _ManagedClientEntry) -> None:
         if entry.active_leases > 0:
             entry.active_leases -= 1
@@ -344,20 +376,34 @@ class ProviderClientPool:
                 elif entry in self._retired:
                     self._retired.remove(entry)
 
-    def _acquire_entry(self, profile: TransportProfile) -> _ManagedClientEntry:
+    def _acquire_entry(
+        self,
+        profile: TransportProfile,
+        *,
+        cred_fingerprint: str | None = None,
+    ) -> _ManagedClientEntry:
         if self._shutting_down:
             raise ClientPoolShutdownError("模型客户端连接池正在停机排空，拒绝新的借用")
         self._assert_version_not_revoked(profile.provider_id, profile.provider_version)
         digest = profile.digest()
         existing = self._clients.get(profile.provider_id)
+        same_creds = (
+            existing is None
+            or cred_fingerprint is None
+            or existing.cred_fingerprint is None
+            or existing.cred_fingerprint == cred_fingerprint
+        )
         if (
             existing is not None
             and not existing.retired
             and not existing.closed
             and existing.digest == digest
             and existing.provider_version == profile.provider_version
+            and same_creds
             and not existing.client.is_closed
         ):
+            if cred_fingerprint is not None and existing.cred_fingerprint is None:
+                existing.cred_fingerprint = cred_fingerprint
             return existing
         # 防止陈旧版本覆盖已缓存的更新版本客户端
         if (
@@ -374,10 +420,39 @@ class ProviderClientPool:
             provider_version=profile.provider_version,
             digest=digest,
             client=client,
+            cred_fingerprint=cred_fingerprint,
         )
         self._clients[profile.provider_id] = new_entry
         if existing is not None and not existing.closed:
-            self._retire_entry(existing, abort_active=False, reason="transport_changed")
+            creds_changed = bool(
+                cred_fingerprint is not None
+                and existing.cred_fingerprint is not None
+                and existing.cred_fingerprint != cred_fingerprint
+            )
+            if int(profile.provider_version) > int(existing.provider_version):
+                retire_reason = "credentials_revoked" if creds_changed else "config_changed"
+                self._record_revoked_version(
+                    profile.provider_id,
+                    max(0, int(profile.provider_version) - 1),
+                    retire_reason,
+                    overwrite_same=creds_changed,
+                )
+                self._retire_entry(existing, abort_active=creds_changed, reason=retire_reason)
+                if creds_changed:
+                    for retired in list(self._retired):
+                        if (
+                            retired.provider_id == profile.provider_id
+                            and not retired.closed
+                            and int(retired.provider_version) < int(profile.provider_version)
+                            and (retired.cred_fingerprint is None or retired.cred_fingerprint != cred_fingerprint)
+                        ):
+                            self._retire_entry(retired, abort_active=True, reason="credentials_revoked")
+            else:
+                self._retire_entry(
+                    existing,
+                    abort_active=creds_changed,
+                    reason="credentials_revoked" if creds_changed else "transport_changed",
+                )
         return new_entry
 
     def get_client(self, profile: TransportProfile) -> httpx.AsyncClient:
@@ -436,8 +511,10 @@ class ProviderClientPool:
         """按传输配置与供应商版本引用计数借用客户端与同版本签名器；退出时保证幂等归还一次。"""
         if self._shutting_down:
             raise ClientPoolShutdownError("模型客户端连接池正在停机排空，拒绝新的借用")
-        # 兼容单测在实例上 monkeypatch `pool.get_client` 的场景（不接管外部 mock 客户端关闭权）
-        if "get_client" in self.__dict__:
+        # 兼容单测在实例上 monkeypatch `pool.get_client` 的场景（不接管外部 mock 客户端关闭权；
+        # 排除 pytest monkeypatch.undo() 回填到 __dict__ 的原始绑定方法，避免污染后续测试）
+        _custom_get_client = self.__dict__.get("get_client")
+        if _custom_get_client is not None and getattr(_custom_get_client, "__func__", None) is not ProviderClientPool.get_client:
             signer = (
                 self.get_signer(
                     profile.provider_id,
@@ -462,6 +539,7 @@ class ProviderClientPool:
             return
 
         signer: AuthSigner | None = None
+        cred_fp: str | None = None
         if auth_type is not None:
             # 先构建签名器，避免凭据/配置异常导致已增加的客户端引用泄漏
             signer = self.get_signer(
@@ -471,7 +549,8 @@ class ProviderClientPool:
                 encrypted_credentials,
                 provider_version=profile.provider_version,
             )
-        entry = self._acquire_entry(profile)
+            cred_fp = credential_fingerprint(auth_type, encrypted_credentials)
+        entry = self._acquire_entry(profile, cred_fingerprint=cred_fp)
         entry.active_leases += 1
         entry.zero_event.clear()
         lease = ClientLease(
@@ -483,8 +562,9 @@ class ProviderClientPool:
             signer=signer,
         )
         try:
-            # 清理任何因先前切换留下的零引用退役客户端（纳入 try/finally 保护，避免清理期间被取消泄漏引用计数）
+            # 清理零引用退役客户端以及因凭据轮换被立即中止的旧客户端（纳入 try/finally 保护，避免取消泄漏引用计数）
             await self._close_idle_retired()
+            await self._close_aborted_retired()
             if entry.abort_reason is not None:
                 raise ClientRevokedError(profile.provider_id, entry.abort_reason)
             self._assert_version_not_revoked(profile.provider_id, profile.provider_version)
@@ -597,6 +677,77 @@ class ProviderClientPool:
         if drain_timeout_seconds is not None:
             errors.extend(await self.drain_retired(timeout_seconds=drain_timeout_seconds, provider_id=provider_id))
         return errors
+
+    async def reconcile_provider_version_async(
+        self,
+        provider_id: int,
+        *,
+        db_version: int,
+        db_cred_fingerprint: str | None,
+        default_abort_reason: str = "provider_version_db_sync",
+    ) -> int:
+        """按数据库权威版本与凭据指纹对账本池所有活跃及待排空槽位：
+        - 凭据未变（普通配置变更）：立即禁止新借旧版本，已活跃旧流保持优雅排空（不抛 ClientRevokedError）；
+        - 凭据变更或旧槽位无凭据指纹（无法证明未变，失败关闭）：立即中止所有旧版本在途流并关闭旧客户端。
+        """
+        cutoff_ver = max(0, int(db_version) - 1)
+        older_entries: list[_ManagedClientEntry] = []
+        active = self._clients.get(provider_id)
+        if active is not None and not active.closed and int(active.provider_version) < int(db_version):
+            older_entries.append(active)
+        for retired in list(self._retired):
+            if retired.provider_id == provider_id and not retired.closed and int(retired.provider_version) < int(db_version):
+                if retired not in older_entries:
+                    older_entries.append(retired)
+
+        existing_signer = self._signers.get(provider_id)
+        stale_signer = existing_signer is not None and int(existing_signer[0]) < int(db_version)
+        if stale_signer:
+            self._signers.pop(provider_id, None)
+
+        if not older_entries:
+            known_ver = self._highest_known_version(provider_id)
+            if stale_signer or (known_ver is not None and int(db_version) > int(known_ver)):
+                self._record_revoked_version(provider_id, cutoff_ver, "config_changed", overwrite_same=False)
+                return 1
+            return 0
+
+        must_abort: list[_ManagedClientEntry] = []
+        graceful_drain: list[_ManagedClientEntry] = []
+        explicit_cred_change = False
+        for entry in older_entries:
+            if db_cred_fingerprint is not None and entry.cred_fingerprint is not None:
+                if entry.cred_fingerprint != db_cred_fingerprint:
+                    explicit_cred_change = True
+                    must_abort.append(entry)
+                else:
+                    graceful_drain.append(entry)
+            else:
+                must_abort.append(entry)
+
+        if must_abort:
+            reason = "credentials_revoked" if explicit_cred_change else default_abort_reason
+            self._record_revoked_version(provider_id, cutoff_ver, reason, overwrite_same=True)
+            for entry in must_abort:
+                if self._clients.get(provider_id) is entry:
+                    self._clients.pop(provider_id, None)
+                self._retire_entry(entry, abort_active=True, reason=reason)
+                await self._close_entry(entry)
+            for entry in graceful_drain:
+                if self._clients.get(provider_id) is entry:
+                    self._clients.pop(provider_id, None)
+                self._retire_entry(entry, abort_active=False, reason="config_changed")
+            await self._close_idle_retired()
+            return len(must_abort) + len(graceful_drain)
+
+        # 所有旧槽位均验证凭据一致（普通配置变更）：立即封禁旧版本新借，但允许在途旧流自然排空关闭
+        self._record_revoked_version(provider_id, cutoff_ver, "config_changed", overwrite_same=False)
+        for entry in graceful_drain:
+            if self._clients.get(provider_id) is entry:
+                self._clients.pop(provider_id, None)
+            self._retire_entry(entry, abort_active=False, reason="config_changed")
+        await self._close_idle_retired()
+        return len(graceful_drain)
 
     async def drain_retired(
         self,

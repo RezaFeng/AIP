@@ -25,12 +25,15 @@ from app.core.lifespan import (
     unregister_startup_hook,
 )
 from app.core.settings import AppSettings
+from app.services.agents.service import register_agent_deleted_listener, unregister_agent_deleted_listener
 from app.services.auth.hooks import register_grant_revoked_listener
 import app.services.automations.dispatcher as automations_dispatcher
 from app.services.automations.dispatcher import register_post_commit_drainer
+from app.services.automations.tool_source import register_space_automation_tool_bridge
 from app.services.memory.jobs import register_memory_source_loader
 from app.services.memory.protocols import register_write_policy_plugin
 from app.services.projects.service import register_project_archive_listener
+from app.services.providers.gateway import register_provider_authority_sessions
 from app.services.runtime.contracts import (
     capture_run_hook_registries,
     clear_run_hook_registrations,
@@ -165,6 +168,7 @@ def test_unified_plugin_assembly_roles_order_and_idempotent_reset(tmp_path: Path
         if "close_stream_hub" not in prev_lifespan["shutdown"]:
             unregister_shutdown_hook("close_stream_hub")
         restore_run_hook_registries(prev_run_hooks)
+        register_provider_authority_sessions(None)
         register_builtin_interrupt_handlers()
         assemble_plugins(role="test")
         engine.sync_engine.dispose()
@@ -214,9 +218,84 @@ def test_plugin_registries_freeze_blocks_all_post_startup_mutations() -> None:
             register_space_delegation_provider(roster_provider=_noop, target_resolver=_noop)
         with pytest.raises(RuntimeError, match="已冻结"):
             register_space_workspace_adapter(None)
+        # P1-07 显式回归：agents/service.py 与 automations/tool_source.py 槽位及恢复/清空入口均受统一冻结保护
+        with pytest.raises(RuntimeError, match="已冻结"):
+            register_agent_deleted_listener("probe", _noop)
+        with pytest.raises(RuntimeError, match="已冻结"):
+            unregister_agent_deleted_listener("probe")
+        with pytest.raises(RuntimeError, match="已冻结"):
+            register_space_automation_tool_bridge(None)
+        with pytest.raises(RuntimeError, match="已冻结"):
+            restore_run_hook_registries(capture_run_hook_registries())
     finally:
         unfreeze_plugin_registries()
     assert is_plugin_registries_frozen() is False
+
+
+def test_p1_07_default_api_and_worker_assembly_freeze_all_registries_and_slots(tmp_path: Path) -> None:
+    """P1-07 回归：默认 assemble_plugins(role='api'/'worker') 自动冻结后，agent_deleted 与 space_automation_tool_bridge 均抛 RuntimeError；
+    冻结态重复启动失败关闭，受控解冻后重复装配幂等成功。
+    """
+    async def _noop(*_args: Any, **_kwargs: Any) -> Any:
+        return None
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'p107-assembly.db'}")
+    sessions = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
+    prev_lifespan = snapshot_lifespan_hooks()
+    prev_run_hooks = capture_run_hook_registries()
+    try:
+        for role in ("worker", "api"):
+            unfreeze_plugin_registries()
+            res = assemble_plugins(
+                role=role,  # type: ignore[arg-type]
+                settings=AppSettings(),
+                sessions=sessions,
+                dialect_name="sqlite",
+            )
+            assert res.frozen is True
+            assert is_plugin_registries_frozen() is True
+
+            with pytest.raises(RuntimeError, match="已冻结"):
+                register_agent_deleted_listener("p107-probe", _noop)
+            with pytest.raises(RuntimeError, match="已冻结"):
+                unregister_agent_deleted_listener("p107-probe")
+            with pytest.raises(RuntimeError, match="已冻结"):
+                register_space_automation_tool_bridge(None)
+            with pytest.raises(RuntimeError, match="已冻结"):
+                clear_run_hook_registrations()
+            with pytest.raises(RuntimeError, match="已冻结"):
+                clear_interrupt_handlers()
+            with pytest.raises(RuntimeError, match="已冻结"):
+                restore_run_hook_registries(prev_run_hooks)
+            # 冻结态下未经解冻直接重复装配必须拒绝修改
+            with pytest.raises(RuntimeError, match="已冻结"):
+                assemble_plugins(
+                    role=role,  # type: ignore[arg-type]
+                    settings=AppSettings(),
+                    sessions=sessions,
+                    dialect_name="sqlite",
+                )
+            # 受控解冻后可幂等重新启动装配
+            unfreeze_plugin_registries()
+            res_retry = assemble_plugins(
+                role=role,  # type: ignore[arg-type]
+                settings=AppSettings(),
+                sessions=sessions,
+                dialect_name="sqlite",
+            )
+            assert res_retry.frozen is True
+            assert res_retry.registered_plugins == res.registered_plugins
+    finally:
+        unfreeze_plugin_registries()
+        if "provider_gateway" not in prev_lifespan["shutdown"]:
+            unregister_shutdown_hook("provider_gateway")
+        if "close_stream_hub" not in prev_lifespan["shutdown"]:
+            unregister_shutdown_hook("close_stream_hub")
+        restore_run_hook_registries(prev_run_hooks)
+        register_provider_authority_sessions(None)
+        register_builtin_interrupt_handlers()
+        assemble_plugins(role="test")
+        engine.sync_engine.dispose()
 
 
 def test_migrated_service_modules_have_zero_import_time_register_calls() -> None:

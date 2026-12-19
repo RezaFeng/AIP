@@ -23,7 +23,7 @@ import app.services.automations.dispatcher as automation_dispatcher
 from app.services.automations.spec import compute_hmac_signature
 from app.services.automations.tool_source import AutomationToolSource
 from app.services.runtime.attempts import claim_run
-import app.services.runtime.lifecycle as runs_lifecycle
+import app.services.runtime.attempts as runs_attempts
 from app.services.tools.execution import _NativeAskUserToolSource
 from app.services.tools.bindings import ToolContext, ToolSourceContext
 from tests.support.models import invoke_tool
@@ -455,7 +455,7 @@ async def test_delete_automation_broadcasts_cancel_and_webhook_to_cron_clears_se
             del redis_enabled
             cancelled_ids.append(rid)
 
-        monkeypatch.setattr(runs_lifecycle, "notify_run_cancel", _capture_cancel)
+        monkeypatch.setattr(runs_attempts, "notify_run_cancel", _capture_cancel)
         del_resp = await env.client.post(
             f"/api/v2/automations/{auto_id}/delete",
             headers={**headers, "If-Match": etag},

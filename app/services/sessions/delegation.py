@@ -81,6 +81,7 @@ from app.services.runtime.attempts import (
     reserve_root_budget_action,
     resolve_root_run_id,
     settle_root_budget_action,
+    transfer_root_budget_reservations,
 )
 from app.services.runtime.finalization import detach_interrupted_run
 from app.services.runtime.lifecycle import (
@@ -428,6 +429,21 @@ async def transfer_pending_delivery_targets(
                 )
             ).all()
         ]
+        # 必须在修改监督树与收件箱之前，先在统一升序根行锁下原子校验并迁移全部在途预留（subagent / tool_action / model / tokens）；
+        # 若目标根任一项额度不足则立即抛出 RootBudgetExceededError 回滚，绝不释放旧根额度后提交无预算转交。
+        new_root_id = (
+            await resolve_root_run_id(db, effective_target_run_id)
+            if effective_target_run_id is not None
+            else None
+        )
+        if new_root_id != old_root_id:
+            await transfer_root_budget_reservations(
+                db,
+                old_root_id=old_root_id,
+                new_root_id=new_root_id,
+                transferred_run_ids=descendant_ids,
+                ensure_subagent_run_ids=active_descendant_ids,
+            )
         moved = int(
             await transfer_supervised_runs_on_handoff(
                 db,
@@ -438,24 +454,6 @@ async def transfer_pending_delivery_targets(
                 target_parent_run_id=effective_target_run_id,
             )
         )
-        # 迁移活跃子任务的根预算预留归属：释放旧根占额并记入新目标根
-        if active_descendant_ids:
-            new_root_id = (
-                await resolve_root_run_id(db, effective_target_run_id)
-                if effective_target_run_id is not None
-                else None
-            )
-            if new_root_id != old_root_id:
-                for desc_id in active_descendant_ids:
-                    action_key = f"subagent:{desc_id}"
-                    await release_root_budget_action(db, run_id=old_root_id, action_id=action_key)
-                    if new_root_id is not None:
-                        await reserve_root_budget_action(
-                            db,
-                            run_id=new_root_id,
-                            action_id=action_key,
-                            units=1,
-                        )
         inbox_values: dict[str, Any] = {
             "session_id": target_session_id,
             "cancel_epoch": target_epoch,

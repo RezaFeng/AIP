@@ -35,7 +35,7 @@ from app.core.settings import AppSettings, AutomationSettings
 from app.core.tenant import system_cross_tenant_scope, tenant_scope
 from app.db.redis_client import get_redis_pool
 from app.models.agent import AgentConfig
-from app.models.auth import Admin
+from app.models.auth import Admin, AuditEvent
 from app.models.automation import Automation, AutomationDispatch
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog
@@ -53,12 +53,15 @@ from app.services.automations.service import (
     webhook_auth_settings,
 )
 from app.services.automations.spec import (
+    MAX_WEBHOOK_EXCERPT_BYTES,
     WEBHOOK_EXCERPT_TRUNCATED_MARKER,
+    compute_legacy_webhook_payload_digests,
     compute_next_run_at,
     compute_webhook_payload_digest,
     format_webhook_payload_excerpt,
     verify_bearer_token,
     verify_hmac_signature,
+    webhook_payload_type_tag,
 )
 from app.services.projects.service import (
     get_owned_project_summary,
@@ -94,8 +97,11 @@ from app.services.automations.tool_source import (
 )
 
 AUTOMATION_PLUGIN_NAME = "automations"
-# 有界升级窗口旧槽位兼容开关（退出判据：超过 dispatch_retention_days 保留期且 count_legacy_automation_dispatches(db) == 0 后方可关闭）
+# 有界升级窗口旧槽位兼容开关（退出判据：记录真实兼容窗口起点且超过 dispatch_retention_days 保留期、同时 count_legacy_automation_dispatches(db) == 0 后方可关闭）
 LEGACY_SLOT_COMPAT_ENABLED = True
+LEGACY_SLOT_COMPAT_WINDOW_KEY = "automation_legacy_slot_v1"
+_LEGACY_SLOT_COMPAT_AUDIT_ACTION = "automation.legacy_slot_compat_window_started"
+_LEGACY_SLOT_COMPAT_RESOURCE_TYPE = "compat_window"
 _LEGACY_MANUAL_UNTRUNCATED_MAX_LEN = 79  # len("auto:") + 36 + len(":manual:") == 49; 128 - 49 == 79
 _LEGACY_WEBHOOK_UNTRUNCATED_MAX_LEN = 100  # 升级前 webhook 槽位为 f"webhook:{delivery[:100]}"
 
@@ -231,14 +237,61 @@ async def count_legacy_automation_dispatches(db: AsyncSession) -> int:
     return int(cnt or 0)
 
 
+async def _load_legacy_slot_compat_window_start(db: AsyncSession) -> datetime | None:
+    """只读查询已持久化的旧槽位兼容窗口起点时间戳（跨重启持久保存于全局系统审计记录）。"""
+    with system_cross_tenant_scope("automation_legacy_slot_compat_window_read"):
+        row = await db.scalar(
+            select(AuditEvent.create_time)
+            .where(
+                AuditEvent.tenant_id.is_(None),
+                AuditEvent.action == _LEGACY_SLOT_COMPAT_AUDIT_ACTION,
+                AuditEvent.resource_type == _LEGACY_SLOT_COMPAT_RESOURCE_TYPE,
+                AuditEvent.resource_id == LEGACY_SLOT_COMPAT_WINDOW_KEY,
+                AuditEvent.is_deleted == 0,
+            )
+            .order_by(AuditEvent.create_time.asc(), AuditEvent.id.asc())
+            .limit(1)
+        )
+    return row
+
+
+async def ensure_legacy_slot_compat_window_start(
+    db: AsyncSession,
+    *,
+    now: datetime | None = None,
+) -> datetime:
+    """持久化或读取旧槽位兼容窗口的真实起点时间戳（写入全局系统 AuditEvent，跨重启不丢失）。"""
+    existing = await _load_legacy_slot_compat_window_start(db)
+    if existing is not None:
+        return existing
+    current = now or shanghai_now(naive=True)
+    with system_cross_tenant_scope("automation_legacy_slot_compat_window_init"):
+        marker = AuditEvent(
+            tenant_id=None,
+            actor_id=None,
+            target_id=None,
+            action=_LEGACY_SLOT_COMPAT_AUDIT_ACTION,
+            resource_type=_LEGACY_SLOT_COMPAT_RESOURCE_TYPE,
+            resource_id=LEGACY_SLOT_COMPAT_WINDOW_KEY,
+            details={"compat_enabled_since": current.isoformat()},
+            create_time=current,
+            is_deleted=0,
+            status=1,
+        )
+        db.add(marker)
+        await db.flush()
+    return current
+
+
 async def check_legacy_slot_compat_exit_gate(
     db: AsyncSession,
     *,
     retention_days: int = 90,
     compat_since: datetime | None = None,
+    compat_enabled_since: datetime | None = None,
     now: datetime | None = None,
 ) -> tuple[bool, int, datetime | None]:
-    """核查旧槽位兼容层是否满足退出门禁：要求非 v1 存量为 0 且已超出 dispatch_retention_days 保留窗口。"""
+    """核查旧槽位兼容层是否满足退出门禁：要求非 v1 存量为 0、存在真实兼容窗口起点且已满 dispatch_retention_days 保留窗口。"""
     legacy_count = await count_legacy_automation_dispatches(db)
     latest_legacy_at = await db.scalar(
         select(func.max(AutomationDispatch.triggered_at)).where(
@@ -248,13 +301,18 @@ async def check_legacy_slot_compat_exit_gate(
     )
     if legacy_count > 0:
         return False, legacy_count, latest_legacy_at
+    effective_since = compat_since if compat_since is not None else compat_enabled_since
+    if effective_since is None:
+        effective_since = await _load_legacy_slot_compat_window_start(db)
+    if effective_since is None:
+        return False, 0, None
     current = now or shanghai_now(naive=True)
     cutoff = current - timedelta(days=max(1, int(retention_days)))
     if latest_legacy_at is not None and latest_legacy_at >= cutoff:
-        return False, legacy_count, latest_legacy_at
-    if compat_since is not None and compat_since >= cutoff:
-        return False, legacy_count, compat_since
-    return True, 0, latest_legacy_at
+        return False, 0, latest_legacy_at
+    if effective_since >= cutoff:
+        return False, 0, effective_since
+    return True, 0, effective_since
 
 
 async def assert_legacy_slot_compat_exit_ready(
@@ -262,28 +320,48 @@ async def assert_legacy_slot_compat_exit_ready(
     *,
     retention_days: int = 90,
     compat_since: datetime | None = None,
+    compat_enabled_since: datetime | None = None,
     now: datetime | None = None,
 ) -> tuple[bool, int, datetime | None]:
-    """强门禁：存量非 v1 记录不为零或未过保留窗口时禁止关闭 LEGACY_SLOT_COMPAT_ENABLED。"""
-    ready, legacy_count, latest_legacy_at = await check_legacy_slot_compat_exit_gate(
+    """强门禁：存量非 v1 记录不为零、未记录真实兼容窗口起点或未满保留窗口时禁止关闭 LEGACY_SLOT_COMPAT_ENABLED。"""
+    ready, legacy_count, baseline_at = await check_legacy_slot_compat_exit_gate(
         db,
         retention_days=retention_days,
         compat_since=compat_since,
+        compat_enabled_since=compat_enabled_since,
         now=now,
     )
     if not ready:
         if legacy_count > 0:
             raise RuntimeError(
                 f"禁止关闭旧槽位兼容读取：仍存在 {legacy_count} 条非 v1 历史派发记录"
-                f"（最近记录时间={latest_legacy_at.isoformat() if latest_legacy_at else 'none'}，"
+                f"（最近记录时间={baseline_at.isoformat() if baseline_at else 'none'}，"
                 f"保留窗口={retention_days} 天）"
+            )
+        if baseline_at is None:
+            raise RuntimeError(
+                f"禁止关闭旧槽位兼容读取：尚未记录真实兼容窗口起点时间戳，无法证明已满 {retention_days} 天保留窗口"
             )
         raise RuntimeError(
             f"禁止关闭旧槽位兼容读取：保留窗口尚未满期"
-            f"（基线时间={latest_legacy_at.isoformat() if latest_legacy_at else 'none'}，"
+            f"（基线时间={baseline_at.isoformat()}，"
             f"保留窗口={retention_days} 天）"
         )
-    return ready, legacy_count, latest_legacy_at
+    return ready, legacy_count, baseline_at
+
+
+def _excerpt_is_truncated_or_capped(excerpt: str | None) -> bool:
+    if not isinstance(excerpt, str):
+        return False
+    return excerpt.endswith(WEBHOOK_EXCERPT_TRUNCATED_MARKER) or len(excerpt.encode("utf-8")) >= MAX_WEBHOOK_EXCERPT_BYTES
+
+
+def _excerpt_parses_as_json(excerpt: str) -> bool:
+    try:
+        json.loads(excerpt)
+    except ValueError:
+        return False
+    return True
 
 
 def _assert_webhook_payload_matches(
@@ -291,22 +369,36 @@ def _assert_webhook_payload_matches(
     *,
     expected_webhook_sha256: str | None,
     expected_webhook_excerpt: str | None,
+    expected_legacy_digests: Sequence[str] = (),
+    expected_payload_type: str | None = None,
 ) -> None:
-    """按完整载荷 SHA-256 摘要校验 Webhook 幂等一致性；019 前历史行若摘录已截断无法证明等价则显式返回 409。"""
+    """按带类型信封的完整载荷 SHA-256 摘要校验 Webhook 幂等一致性；兼容 019 前历史行且绝不误判异类型或截断尾部等价。"""
     if existing.webhook_payload_sha256 is not None:
-        matched = existing.webhook_payload_sha256 == expected_webhook_sha256
+        if expected_webhook_sha256 is None:
+            matched = False
+        elif existing.webhook_payload_sha256 == expected_webhook_sha256:
+            matched = True
+        else:
+            matched = existing.webhook_payload_sha256 in expected_legacy_digests
     else:
         existing_excerpt = existing.webhook_payload_excerpt
-        if (
-            (isinstance(existing_excerpt, str) and existing_excerpt.endswith(WEBHOOK_EXCERPT_TRUNCATED_MARKER))
-            or (isinstance(expected_webhook_excerpt, str) and expected_webhook_excerpt.endswith(WEBHOOK_EXCERPT_TRUNCATED_MARKER))
-        ):
+        if _excerpt_is_truncated_or_capped(existing_excerpt) or _excerpt_is_truncated_or_capped(expected_webhook_excerpt):
             raise CustomException(
                 status_code=409,
                 error_code="IDEMPOTENCY_CONFLICT",
-                detail="历史 Webhook 载荷摘录已截断且缺少完整摘要，无法证明与本次载荷等价，请更换投递 ID",
+                detail="历史 Webhook 载荷摘录已达截断上限且缺少完整摘要，无法证明与本次载荷等价，请更换投递 ID",
             )
-        matched = existing_excerpt == expected_webhook_excerpt
+        if existing_excerpt != expected_webhook_excerpt:
+            matched = False
+        elif existing_excerpt is None:
+            matched = True
+        elif expected_payload_type == "json:string":
+            # 019 前摘录对字符串剥离外层引号，无法与同字符 JSON 对象或原始文本区分，严格按冲突拒绝
+            matched = False
+        elif expected_payload_type == "raw" and _excerpt_parses_as_json(existing_excerpt):
+            matched = False
+        else:
+            matched = True
     if not matched:
         raise CustomException(
             status_code=409,
@@ -325,6 +417,8 @@ async def resolve_existing_automation_dispatch(
     has_explicit_delivery_id: bool = True,
     expected_webhook_excerpt: str | None = None,
     expected_webhook_sha256: str | None = None,
+    expected_legacy_digests: Sequence[str] = (),
+    expected_payload_type: str | None = None,
 ) -> AutomationDispatch | None:
     """按规范 v1 槽位查找既有派发，并在有界升级窗口内安全识别可证明等价的旧槽位：
     - 新写入恒使用 v1 摘要槽位；
@@ -344,6 +438,8 @@ async def resolve_existing_automation_dispatch(
                 existing,
                 expected_webhook_sha256=expected_webhook_sha256,
                 expected_webhook_excerpt=expected_webhook_excerpt,
+                expected_legacy_digests=expected_legacy_digests,
+                expected_payload_type=expected_payload_type,
             )
         return existing
 
@@ -392,6 +488,8 @@ async def resolve_existing_automation_dispatch(
                     legacy,
                     expected_webhook_sha256=expected_webhook_sha256,
                     expected_webhook_excerpt=expected_webhook_excerpt,
+                    expected_legacy_digests=expected_legacy_digests,
+                    expected_payload_type=expected_payload_type,
                 )
                 return legacy
         else:
@@ -679,6 +777,8 @@ async def _admit_serialized_automation_dispatch(
     has_explicit_delivery_id: bool = True,
     webhook_payload_excerpt: str | None = None,
     webhook_payload_sha256: str | None = None,
+    webhook_legacy_digests: Sequence[str] = (),
+    webhook_payload_type: str | None = None,
     busy_detail: str = "专属会话仍有未结束的运行，请等待结束后再试跑",
 ) -> tuple[AutomationDispatch, bool]:
     """统一自动化准入短事务入口（定时、手动、空间手动、Webhook 四路共享）。
@@ -697,6 +797,8 @@ async def _admit_serialized_automation_dispatch(
         has_explicit_delivery_id=has_explicit_delivery_id,
         expected_webhook_excerpt=webhook_payload_excerpt,
         expected_webhook_sha256=webhook_payload_sha256,
+        expected_legacy_digests=webhook_legacy_digests,
+        expected_payload_type=webhook_payload_type,
     )
     if existing is not None:
         return existing, True
@@ -1260,6 +1362,10 @@ async def trigger_automation_webhook(
                 is_raw_text = True
         excerpt = format_webhook_payload_excerpt(parsed_payload) if raw_body.strip() else None
         payload_sha256 = compute_webhook_payload_digest(parsed_payload, is_raw_text=is_raw_text) if raw_body.strip() else None
+        legacy_digests = (
+            compute_legacy_webhook_payload_digests(parsed_payload, is_raw_text=is_raw_text) if raw_body.strip() else ()
+        )
+        payload_type = webhook_payload_type_tag(parsed_payload, is_raw_text=is_raw_text) if raw_body.strip() else None
 
         existing = await resolve_existing_automation_dispatch(
             db,
@@ -1270,6 +1376,8 @@ async def trigger_automation_webhook(
             has_explicit_delivery_id=has_explicit_delivery_id,
             expected_webhook_excerpt=excerpt,
             expected_webhook_sha256=payload_sha256,
+            expected_legacy_digests=legacy_digests,
+            expected_payload_type=payload_type,
         )
         if existing is not None:
             return WebhookTriggerAcceptedOut(
@@ -1320,6 +1428,8 @@ async def trigger_automation_webhook(
                 has_explicit_delivery_id=has_explicit_delivery_id,
                 webhook_payload_excerpt=excerpt,
                 webhook_payload_sha256=payload_sha256,
+                webhook_legacy_digests=legacy_digests,
+                webhook_payload_type=payload_type,
             )
             if deduplicated:
                 return WebhookTriggerAcceptedOut(
@@ -1341,6 +1451,8 @@ async def trigger_automation_webhook(
                 has_explicit_delivery_id=has_explicit_delivery_id,
                 expected_webhook_excerpt=excerpt,
                 expected_webhook_sha256=payload_sha256,
+                expected_legacy_digests=legacy_digests,
+                expected_payload_type=payload_type,
             )
             if existing is not None:
                 return WebhookTriggerAcceptedOut(
@@ -1646,9 +1758,11 @@ async def prune_automation_dispatches(
                 )
             )
             pruned = int(result.rowcount or 0)
+            compat_start = await ensure_legacy_slot_compat_window_start(db)
             exit_ready, remaining_legacy, _ = await check_legacy_slot_compat_exit_gate(
                 db,
                 retention_days=retention_days,
+                compat_since=compat_start,
             )
             if remaining_legacy > 0:
                 logger.info(
