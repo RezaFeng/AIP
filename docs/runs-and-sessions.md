@@ -60,3 +60,30 @@ Worker 通过数据库租约认领和续租，队列按 `handoff > P0 > P1 > P2`
 - 先从 `GET /runs/{run_id}/steps` 选择 `forkable` 步骤，再携带 `Idempotency-Key` 调用 `POST /runs/{run_id}/steps/{step_id}/fork`。新会话从闭合快照开始，后续消息、产物和沙箱工作区独立。
 - 会话无活跃运行时，可通过 `POST /sessions/{session_id}/rewind`（支持 `If-Match`）将个人会话原地回退至指定主运行之前：软删除目标轮次及后续运行、消息、步骤快照与收件箱事件，并将检查点回拨至上一轮或分叉种子快照；已上传附件、S3 审计记录与 `/workspace` 沙箱文件保持不变。
 - 运行所有者可通过 `POST /runs/{run_id}/to-evaluation-sample` 提取评测样本。样本包含未脱敏的原始输入和回答，分享前需检查敏感内容。
+
+## 长程状态所有权与迁移退出表
+
+所有长程运行状态严格区分“唯一权威写入者”与“只读投影 / 视图”，严禁下游从投影反向回写权威账本；配套数值配额、压缩比例与公平调度参数见 [系统边界 — 权威数值治理矩阵](architecture.md#权威数值治理矩阵numerical-governance-matrix)。
+
+### 权威状态所有权矩阵
+
+| 状态实体 | 持久化载体（表 / 字段） | 唯一权威写入者 | 只读投影 / 下游消费方 | 一致性护栏与版本格式 |
+| --- | --- | --- | --- | --- |
+| **Session** | `yp_agent_session` (`AgentSession`) | `app/services/sessions/service.py`（创建、切换模型、分叉、回滚、`cancel_epoch` 推进）与 `app/services/sessions/execution.py`（检查点推进） | `SessionOut`、`BlackboardSnapshotOut`、项目/空间侧栏摘要 | 乐观锁/行锁维护 `checkpoint_id` 与 `cancel_epoch`；回滚仅限无活跃运行且携带 `If-Match` |
+| **Task** | `yp_agent_session.task_ledger_json`（**v2 多目标任务档案**） | `app/services/sessions/service.py`（实时归并/取消/重建）与 `app/services/sessions/execution.py`（暂停/取消/终态同步），均经 `app/schemas/task_list.py` 纯函数规约 | `BlackboardSnapshotOut`、续聊与 `reactive_wakeup` 初始上下文继承 | `version = 2`（`active_task_id` + `tasks: {task_id -> record}`）；`start_new_task` 隔离旧任务，已 `completed`/`cancelled`/`archived` 任务禁止自动继承 |
+| **Plan** | `yp_agent_run.task_list`（单轮 DAG 计划） | `write_plan` / `RunPlanStore`（步内 DAG 校验 `validate_task_dag`）与 `link_run_task_metadata`（行锁回写 `assigned_run_ids` / `deliverable_artifact_ids`） | `y-point.run-state` / `y-point.subagent-state` SSE、`RunOut.task_list`、归并入 `AgentSession.task_ledger_json` | DAG 唯一 ID、非悬空 `parent_id`/`depends_on`、Kahn 拓扑无环校验 |
+| **Run** | `yp_agent_run` (`AgentRun`) | `app/services/runtime/lifecycle.py`（创建/取消）与 `app/services/runtime/attempts.py` / `finalization.py`（`transition_run_state` 状态机） | `RunOut`、`y-point.run-state`、`GET /runs/{run_id}/children` | 严格终态单调状态机；`complete_run` 前置阻断任意未结算 `RunToolAction` |
+| **Attempt** | `AgentRun.lease_epoch` / `lease_token` / `worker_id` + `yp_distributed_lease` | `app/services/runtime/attempts.py`（`claim_run` 递增 `lease_epoch` 并签发 `AttemptRef`）与 `app/services/worker/admission.py` | 心跳监控、日志审计与 `AgentRunEvent` | 全写路径通过 `attempt_fencing_predicates(AgentRun, attempt)` CAS 围栏；旧 Attempt 写操作直接抛 `RunConflictError` |
+| **Step** | `yp_run_step_snapshot` (`RunStepSnapshot`) + `yp_thread_message_chunk` | `app/services/runtime/steps.py`（`save_step_snapshot` 增量写不可变消息块 + `commit_run_step` 推进严格连续 `step_seq` 与 `state_json.cursor` v1） | `GET /runs/{run_id}/steps`、分叉点查询、冷热分层 GC（`prune_terminal_step_snapshots`） | 不可变分块按 `(tenant_id, thread_id, chunk_seq)` 追加；`cursor` 严格 `version = 1`，非法版本抛 `UnsupportedCursorVersionError` |
+| **Action** | `yp_run_tool_action` (`RunToolAction`) | `app/services/tools/invocation.py`（创建 -> 授权/审批 -> `acquire_action_dispatch` -> 结算 / `UNKNOWN` -> `reconcile_unknown_action`） | `TOOL_RECONCILIATION` 中断卡片、`FinalResult.resolved_actions` / `unresolved_effects` | `attempt_fencing_predicates` + `dispatch_epoch` 防并发重发与迟到回执；未核对 `UNKNOWN` 阻断同参自动重试与 `complete_run` |
+| **`WorkspaceMergeIntent` vs `DELIVERY_COMPLETED`** | 权威账本：`yp_workspace_merge_intent` (`WorkspaceMergeIntent`)；只读投影：`AgentRunEvent(event_type='delivery_completed')` | `app/services/sandbox/workspace.py`（`ensure_workspace_merge_intent_in_tx`、`persist_isolated_workspace_merge_state`、`commit_isolated_run_deliverables_to_parent`） | `DELIVERY_COMPLETED` 事件 `details`、客户端事件流与历史审计查询（只读） | 仅在子运行原子提交 `COMPLETED` 后由权威账本驱动从不可变 `READY` S3 交付物合入父目录，严禁在暂存态或从可变子磁盘合并；`DELIVERY_COMPLETED` 仅作单向同步投影，绝不作为可写状态源 |
+| **`root_budget_state` v3** | `yp_agent_run.root_budget_state`（根 `AgentRun` 行） | `app/services/runtime/attempts.py` 经 `app/core/concurrency.py` (`RootUsageBudgetTracker` v3) 在行锁 / SQLite 文本 CAS 下原子预留、结算与转交迁移 | 预算监控、超额拒止判定、受控转交容量预检（`can_accept_transferred_reservations`） | `v = 3` 有界结构：顺序流折叠至 `settled_stream_watermarks`（上限 `64`），非顺序键落固定环缓冲 `recent_settled_ops`（上限 `512`），`unknown_model_ops` 上限 `256`；杜绝 JSON 无界膨胀 |
+
+### 历史 v1 / v2 兼容迁移与移除判据
+
+| 历史格式 | 当前兼容策略 | Fail-Closed 边界 | 允许移除兼容代码的 SQL 退出判据 |
+| --- | --- | --- | --- |
+| `AgentSession.task_ledger_json` v1（顶层平铺 `items`/`task_id` 无 `tasks` 映射） | `normalize_session_task_ledger` 读取时单向无损提升为 v2 结构（缺失 `task_id` 归一化为 `legacy-task-1`），新写一律落盘 `version = 2` | 非法或损坏任务状态不自动继承；`cancelled`/`completed`/`archived` 绝不误标为 `active_task_id` | `SELECT count(*) FROM yp_agent_session WHERE is_deleted = 0 AND task_ledger_json IS NOT NULL AND COALESCE((task_ledger_json->>'version')::int, 1) < 2` 为 `0` |
+| `AgentRun.root_budget_state` v1 / v2（历史无界 `settled_action_ids` / `settled_model_call_ids` / 缺失 `settled_stream_watermarks`） | `RootUsageBudgetTracker.from_dict` 单向读取历史 v1/v2 字典并迁移折叠为 v3 水位线 + `recent_settled_ops` 有界环缓冲，下次写回统一落盘 `v = 3` | 缺失上限时强制回退 `default_root_max_total_actions = 200`；负值或非法结构截断清洗为保守非负值，绝不放大剩余预算 | `SELECT count(*) FROM yp_agent_run WHERE is_deleted = 0 AND root_budget_state IS NOT NULL AND COALESCE((root_budget_state->>'v')::int, 1) < 3` 为 `0` |
+| `DELIVERY_COMPLETED` 历史孤立合并元数据（无对应 `yp_workspace_merge_intent` 行） | `read_isolated_workspace_merge_state` 优先读取 `WorkspaceMergeIntent`，仅当账本无记录时对历史已完成子运行只读回退 `DELIVERY_COMPLETED` 事件 `details` | 所有新完成隔离子运行一律在 `complete_run` 事务内写入 `WorkspaceMergeIntent`；重放与重试仅驱动权威账本，绝不回写事件作为状态源 | `SELECT count(*) FROM yp_agent_run r WHERE r.is_deleted = 0 AND r.parent_run_id IS NOT NULL AND r.workspace_mode = 'isolated' AND r.space_id IS NULL AND r.state = 'completed' AND NOT EXISTS (SELECT 1 FROM yp_workspace_merge_intent i WHERE i.child_run_id = r.id)` 为 `0` |
+| `Artifact.publication_key` 历史 `model-file-*` `PENDING` 交付物 | `promote_pending_run_artifacts` 在 `_lock_owner_quota` 锁下排空兼容：已被规范 `auto:<ckpt>:*` / `explicit:*` 或既有 `READY` 同名覆盖的旧行直接作废，其余按文件名去重并受实时 `ArtifactPublishLimits` 终审 | 任意并发 `auto:` 副本与既有 `READY` 同 `source_path` 冲突或超出实时收窄配额时一律标记 `DELETED` 不晋升 | `SELECT count(*) FROM yp_artifact WHERE is_deleted = 0 AND state = 'pending' AND publication_key LIKE 'model-file-%'` 为 `0` |

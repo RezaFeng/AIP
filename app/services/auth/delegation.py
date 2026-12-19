@@ -548,6 +548,114 @@ class ToolPolicyFacts:
 
 
 @dataclass(frozen=True, slots=True)
+class ArtifactPublishLimits:
+    """交付物发布配额单一真相源（同时约束显式 present_files、自动扫描暂存、终态晋升与超长文本交付物）。"""
+
+    max_single_bytes: int
+    max_total_bytes: int | None = None
+    max_file_count: int | None = None
+
+
+def _narrow_artifact_publish_limits_from_capability(
+    cap: Capability,
+    *,
+    max_single: int,
+    max_total: int | None,
+    max_count: int | None,
+) -> tuple[int, int | None, int | None]:
+    if cap.resource != CapabilityResource.ARTIFACT or cap.operation != CapabilityOperation.PUBLISH:
+        return max_single, max_total, max_count
+    cmap = cap.constraint_map()
+    for single_key in ("max_file_bytes", "max_single_bytes"):
+        raw_file = cmap.get(single_key)
+        if isinstance(raw_file, int) and not isinstance(raw_file, bool):
+            max_single = min(max_single, max(0, raw_file))
+    raw_total = cmap.get("max_total_bytes")
+    if isinstance(raw_total, int) and not isinstance(raw_total, bool):
+        clamped_total = max(0, raw_total)
+        max_total = clamped_total if max_total is None else min(max_total, clamped_total)
+    for count_key in ("max_file_count", "max_files"):
+        raw_count = cmap.get(count_key)
+        if isinstance(raw_count, int) and not isinstance(raw_count, bool):
+            clamped_count = max(0, raw_count)
+            max_count = clamped_count if max_count is None else min(max_count, clamped_count)
+    return max_single, max_total, max_count
+
+
+def resolve_artifact_publish_limits(
+    *,
+    default_max_single_bytes: int,
+    default_max_total_bytes: int | None = None,
+    default_max_file_count: int | None = None,
+    policy_facts: ToolPolicyFacts | None = None,
+    authorized_capability: Capability | None = None,
+    explicit_limits: ArtifactPublishLimits | None = None,
+    max_single_bytes: int | None = None,
+    max_total_bytes: int | None = None,
+    max_file_count: int | None = None,
+) -> ArtifactPublishLimits:
+    """单一真相源单调收窄交付物发布配额（平台默认 ∩ 租户/主体/委托能力层 ∩ 调用能力 ∩ 显式收窄）。"""
+    max_single = max(0, int(default_max_single_bytes))
+    max_total = max(0, int(default_max_total_bytes)) if default_max_total_bytes is not None and int(default_max_total_bytes) > 0 else None
+    max_count = max(0, int(default_max_file_count)) if default_max_file_count is not None and int(default_max_file_count) > 0 else None
+
+    if authorized_capability is not None:
+        max_single, max_total, max_count = _narrow_artifact_publish_limits_from_capability(
+            authorized_capability,
+            max_single=max_single,
+            max_total=max_total,
+            max_count=max_count,
+        )
+
+    if policy_facts is not None:
+        for layer in (
+            policy_facts.platform_capabilities,
+            policy_facts.tenant_capabilities,
+            policy_facts.principal_capabilities,
+            policy_facts.delegation_capability_constraints,
+        ):
+            for cap in layer:
+                max_single, max_total, max_count = _narrow_artifact_publish_limits_from_capability(
+                    cap,
+                    max_single=max_single,
+                    max_total=max_total,
+                    max_count=max_count,
+                )
+        if policy_facts.artifact_max_file_bytes is not None:
+            max_single = min(max_single, max(0, int(policy_facts.artifact_max_file_bytes)))
+        if policy_facts.artifact_max_total_bytes is not None:
+            clamped = max(0, int(policy_facts.artifact_max_total_bytes))
+            max_total = clamped if max_total is None else min(max_total, clamped)
+
+    for override_single in (
+        explicit_limits.max_single_bytes if explicit_limits is not None else None,
+        max_single_bytes,
+    ):
+        if override_single is not None:
+            max_single = min(max_single, max(0, int(override_single)))
+    for override_total in (
+        explicit_limits.max_total_bytes if explicit_limits is not None else None,
+        max_total_bytes,
+    ):
+        if override_total is not None:
+            clamped_t = max(0, int(override_total))
+            max_total = clamped_t if max_total is None else min(max_total, clamped_t)
+    for override_count in (
+        explicit_limits.max_file_count if explicit_limits is not None else None,
+        max_file_count,
+    ):
+        if override_count is not None:
+            clamped_c = max(0, int(override_count))
+            max_count = clamped_c if max_count is None else min(max_count, clamped_c)
+
+    return ArtifactPublishLimits(
+        max_single_bytes=max_single,
+        max_total_bytes=max_total,
+        max_file_count=max_count,
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class DelegationLimits:
     """经平台配置、租户策略、主体授权与当前调用能力单调收窄后的强类型子代理委派约束。"""
 
@@ -863,17 +971,17 @@ def compose_tool_authorization(
             reason=ToolAuthReason.RESOURCE_UNPUBLISHED,
             policy_version=ver,
             source="resource",
-            message="目标资源尚未发布或已下架",
+            message=resource_denial_message or "目标资源尚未发布或已下架",
             credential_ref=resolved_cred_ref,
             audit_context=audit_ctx,
         )
     if not credentials_available:
         return ToolAuthorizationDecision(
             outcome=ToolAuthOutcome.DENY,
-            reason=ToolAuthReason.CREDENTIALS_UNAVAILABLE,
+            reason=resource_denial_reason or ToolAuthReason.CREDENTIALS_UNAVAILABLE,
             policy_version=ver,
             source="credentials",
-            message="缺少有效的工具执行凭据或未授权借用凭据",
+            message=resource_denial_message or "缺少有效的工具执行凭据或未授权借用凭据",
             credential_ref=resolved_cred_ref,
             audit_context=audit_ctx,
         )

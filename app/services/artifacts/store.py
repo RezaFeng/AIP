@@ -26,14 +26,19 @@ from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisibility
 from app.core.enums.run import RunEventType, RunState
 from app.core.registry import PluginRegistry
-from app.core.settings import ArtifactStorageSettings
-from app.core.tenant import system_cross_tenant_scope
+from app.core.settings import AppSettings, ArtifactStorageSettings
+from app.core.tenant import TenantScopeMode, get_tenant_scope, system_cross_tenant_scope, tenant_scope
 import app.db.redis_client as redis_module
 from app.models.artifact import Artifact
 from app.models.auth import Admin
 from app.models.base import shanghai_now
 from app.models.run import AgentMessageAttachment, AgentRun, AgentRunEvent, AgentRunMessage
 from app.schemas.artifact import ArtifactOut, ArtifactUploadInitOut
+from app.services.auth.authorization import (
+    ArtifactPublishLimits,
+    resolve_artifact_publish_limits,
+    resolve_run_policy_facts,
+)
 from app.services.artifacts.access import (
     can_read_artifact_run,
     filter_accessible_artifacts,
@@ -179,6 +184,37 @@ async def enforce_owner_quota(
     count, total = await _active_owner_usage(db, owner_id)
     if count + add_count > active.owner_max_files or total + add_bytes > active.owner_max_bytes:
         raise ArtifactQuotaExceededError("文件数量或存储容量超过用户配额")
+
+
+async def _resolve_live_artifact_publish_limits_in_tx(
+    db: AsyncSession,
+    run: AgentRun | None,
+    *,
+    artifact_settings: ArtifactStorageSettings,
+    publish_limits: ArtifactPublishLimits | None = None,
+    max_single_bytes: int | None = None,
+    max_total_bytes: int | None = None,
+    max_file_count: int | None = None,
+) -> ArtifactPublishLimits:
+    """在当前数据库事务内解析并单调收窄交付物发布配额（平台默认 ∩ 租户/主体/委托实时策略 ∩ 显式收窄）。"""
+    policy_facts = None
+    if run is not None and run.tenant_id is not None:
+        app_settings = AppSettings(artifact=artifact_settings)
+        if get_tenant_scope().mode == TenantScopeMode.UNSET:
+            with tenant_scope(int(run.tenant_id)):
+                policy_facts = await resolve_run_policy_facts(db, run, settings=app_settings, skip_agent_access=True)
+        else:
+            policy_facts = await resolve_run_policy_facts(db, run, settings=app_settings, skip_agent_access=True)
+    return resolve_artifact_publish_limits(
+        default_max_single_bytes=generated_max_bytes(artifact_settings),
+        default_max_total_bytes=artifact_settings.owner_max_bytes,
+        default_max_file_count=artifact_settings.owner_max_files,
+        policy_facts=policy_facts,
+        explicit_limits=publish_limits,
+        max_single_bytes=max_single_bytes,
+        max_total_bytes=max_total_bytes,
+        max_file_count=max_file_count,
+    )
 
 
 async def _enforce_run_deliverable_limits_in_tx(
@@ -1373,6 +1409,7 @@ async def _stage_generated_artifact_core(
 
         published_sequence = None
         replaced_storage_key = None
+        purged_storage_keys: list[str] = []
         async with sessions.begin() as db:
             # 统一锁顺序：配额咨询锁 -> AgentRun 行锁 -> Artifact 行锁
             await _lock_owner_quota(db, owner_id)
@@ -1395,6 +1432,36 @@ async def _stage_generated_artifact_core(
                 epoch=fenced_epoch,
                 token=lease_token,
             )
+            clean_ckpt = (checkpoint_id or "").strip()
+            if replace_pending and clean_ckpt and not immediate_ready:
+                current_auto_prefix = f"auto:{clean_ckpt[:36]}:"
+                stale_auto_rows = list(
+                    (
+                        await db.scalars(
+                            select(Artifact)
+                            .where(
+                                Artifact.run_id == run_id,
+                                Artifact.owner_id == owner_id,
+                                Artifact.source == ArtifactOrigin.GENERATED,
+                                Artifact.state == ArtifactState.PENDING,
+                                Artifact.is_deleted == 0,
+                                Artifact.publication_key.like("auto:%"),
+                            )
+                            .with_for_update()
+                        )
+                    ).all()
+                )
+                purged_any = False
+                for stale in stale_auto_rows:
+                    stale_pub = str(stale.publication_key or "")
+                    if stale_pub.startswith("auto:") and not stale_pub.startswith(current_auto_prefix):
+                        stale.state = ArtifactState.DELETED
+                        stale.is_deleted = 1
+                        if stale.storage_key:
+                            purged_storage_keys.append(stale.storage_key)
+                        purged_any = True
+                if purged_any:
+                    await db.flush()
             current_existing = await db.scalar(
                 select(Artifact)
                 .where(Artifact.run_id == run_id, Artifact.publication_key == publication_key)
@@ -1528,6 +1595,9 @@ async def _stage_generated_artifact_core(
 
     if replaced_storage_key is not None and replaced_storage_key != artifact.storage_key:
         await _cleanup_uncommitted_blob(replaced_storage_key, settings=active)
+    for purged_key in purged_storage_keys:
+        if purged_key != artifact.storage_key:
+            await _cleanup_uncommitted_blob(purged_key, settings=active)
     if published_sequence is not None:
         await get_run_event_sink().notify_run_event(run_id, published_sequence, redis_enabled=redis_enabled)
     return artifact
@@ -1898,8 +1968,12 @@ async def save_deliverable_text(
     text: str,
     media_type: str = "text/markdown",
     settings: ArtifactStorageSettings | None = None,
+    publish_limits: ArtifactPublishLimits | None = None,
+    max_single_bytes: int | None = None,
+    max_total_bytes: int | None = None,
+    max_file_count: int | None = None,
 ) -> dict[str, Any]:
-    """将超长子代理输出幂等持久化为 READY 态正式交付物，返回与 list_ready_deliverables_by_runs 一致的句柄字典。"""
+    """将超长子代理输出幂等持久化为 READY 态正式交付物，执行用户配额与实时租户/能力 ArtifactPublishLimits 校验。"""
     active = settings if settings is not None else ArtifactStorageSettings()
     limit = generated_max_bytes(active)
     data = text.encode("utf-8")
@@ -1916,11 +1990,34 @@ async def save_deliverable_text(
             "byte_size": int(existing.byte_size or 0),
             "visibility": existing.visibility or ArtifactVisibility.DELIVERABLE.value,
         }
+    run_obj = await db.get(AgentRun, run_id)
+    effective_limits = await _resolve_live_artifact_publish_limits_in_tx(
+        db,
+        run_obj,
+        artifact_settings=active,
+        publish_limits=publish_limits,
+        max_single_bytes=max_single_bytes,
+        max_total_bytes=max_total_bytes,
+        max_file_count=max_file_count,
+    )
+    if len(data) > effective_limits.max_single_bytes:
+        raise ArtifactQuotaExceededError(f"交付文件超过能力单文件大小配额上限（{effective_limits.max_single_bytes} B）")
     key = uuid4().hex
     try:
         await write_bytes_blob(key, data, settings=active)
         async with db.begin_nested():
             await enforce_owner_quota(db, owner_id, add_count=1, add_bytes=len(data), settings=active)
+            await _enforce_run_deliverable_limits_in_tx(
+                db,
+                run_id=run_id,
+                owner_id=owner_id,
+                single_file_bytes=len(data),
+                add_count=1,
+                add_bytes=len(data),
+                max_single_bytes=effective_limits.max_single_bytes,
+                max_total_bytes=effective_limits.max_total_bytes,
+                max_file_count=effective_limits.max_file_count,
+            )
             now = shanghai_now(naive=True)
             artifact = Artifact(
                 id=str(uuid4()),
@@ -2064,7 +2161,12 @@ async def promote_pending_run_artifacts(
     completed_at: datetime,
     *,
     artifact_settings: ArtifactStorageSettings | None = None,
+    publish_limits: ArtifactPublishLimits | None = None,
+    max_single_bytes: int | None = None,
+    max_total_bytes: int | None = None,
+    max_file_count: int | None = None,
 ) -> None:
+    await _lock_owner_quota(db, run.owner_id)
     pending = list(
         (
             await db.scalars(
@@ -2075,21 +2177,31 @@ async def promote_pending_run_artifacts(
                     Artifact.state == ArtifactState.PENDING,
                     Artifact.is_deleted == 0,
                 )
-                .order_by(Artifact.create_time, Artifact.id),
+                .order_by(Artifact.create_time, Artifact.id)
+                .with_for_update(),
             )
         ).all()
     )
     if not pending:
         return
-    retention_days = (artifact_settings or ArtifactStorageSettings()).retention_days
+    active_settings = artifact_settings or ArtifactStorageSettings()
+    retention_days = active_settings.retention_days
     if retention_days < 1:
         raise ValueError("文件保留天数必须大于零")
 
-    ready_filenames = {
-        str(name)
-        for name in (
-            await db.scalars(
-                select(Artifact.filename).where(
+    now = shanghai_now(naive=True)
+    ready_rows = list(
+        (
+            await db.execute(
+                select(
+                    Artifact.filename,
+                    Artifact.source_path,
+                    Artifact.sha256,
+                    Artifact.byte_size,
+                    Artifact.visibility,
+                    Artifact.status,
+                    Artifact.expires_at,
+                ).where(
                     Artifact.run_id == run.id,
                     Artifact.source == ArtifactOrigin.GENERATED,
                     Artifact.state == ArtifactState.READY,
@@ -2097,28 +2209,76 @@ async def promote_pending_run_artifacts(
                 )
             )
         ).all()
-        if name
-    }
+    )
+    ready_filenames: set[str] = set()
+    ready_source_paths: set[str] = set()
+    ready_source_digests: set[tuple[str, str]] = set()
+    live_deliverable_count = 0
+    live_deliverable_bytes = 0
+    for row in ready_rows:
+        if row.filename:
+            ready_filenames.add(str(row.filename))
+        if row.source_path:
+            sp = str(row.source_path)
+            ready_source_paths.add(sp)
+            if row.sha256:
+                ready_source_digests.add((sp, str(row.sha256)))
+        if (
+            row.visibility == ArtifactVisibility.DELIVERABLE.value
+            and int(row.status or 0) == 1
+            and (row.expires_at is None or row.expires_at > now)
+        ):
+            live_deliverable_count += 1
+            live_deliverable_bytes += int(row.byte_size or 0)
+
+    effective_limits = await _resolve_live_artifact_publish_limits_in_tx(
+        db,
+        run,
+        artifact_settings=active_settings,
+        publish_limits=publish_limits,
+        max_single_bytes=max_single_bytes,
+        max_total_bytes=max_total_bytes,
+        max_file_count=max_file_count,
+    )
 
     winning_auto_prefix = f"auto:{run.checkpoint_id[:36]}:" if run.checkpoint_id else None
     canonical_pending: list[Artifact] = []
+    canonical_auto_by_source: dict[str, int] = {}
     legacy_pending: list[Artifact] = []
     superseded: list[Artifact] = []
 
     for artifact in pending:
         pub_key = str(artifact.publication_key or "")
+        src_path = str(artifact.source_path) if artifact.source_path else None
         if pub_key.startswith("auto:"):
             if winning_auto_prefix is not None and not pub_key.startswith(winning_auto_prefix):
                 superseded.append(artifact)
+            elif src_path is not None and (
+                (src_path, str(artifact.sha256 or "")) in ready_source_digests or src_path in ready_source_paths
+            ):
+                # 并发显式 present_files 已就同一 source_path 发布 READY：去重跳过自动扫描副本
+                superseded.append(artifact)
+            elif src_path is None and artifact.filename and str(artifact.filename) in ready_filenames:
+                superseded.append(artifact)
             else:
-                canonical_pending.append(artifact)
+                if src_path is not None and src_path in canonical_auto_by_source:
+                    prev_idx = canonical_auto_by_source[src_path]
+                    superseded.append(canonical_pending[prev_idx])
+                    canonical_pending[prev_idx] = artifact
+                else:
+                    if src_path is not None:
+                        canonical_auto_by_source[src_path] = len(canonical_pending)
+                    canonical_pending.append(artifact)
         elif pub_key.startswith("model-file-"):
             legacy_pending.append(artifact)
         else:
-            canonical_pending.append(artifact)
+            if src_path is not None and (src_path, str(artifact.sha256 or "")) in ready_source_digests:
+                superseded.append(artifact)
+            else:
+                canonical_pending.append(artifact)
 
     covered_filenames = set(ready_filenames) | {str(a.filename) for a in canonical_pending if a.filename}
-    to_promote: list[Artifact] = list(canonical_pending)
+    candidates: list[Artifact] = list(canonical_pending)
 
     # 跨版本兼容排空：旧格式 model-file-* PENDING 若已被规范 auto:/explicit: 或既有 READY 同名交付物覆盖，一律作废不重复晋升；
     # 若无规范副本则按文件名去重保留最新一条晋升，绝不无差别晋升双份 READY 交付物。
@@ -2131,7 +2291,35 @@ async def promote_pending_run_artifacts(
             legacy_by_name.setdefault(fname, []).append(artifact)
     for group in legacy_by_name.values():
         superseded.extend(group[:-1])
-        to_promote.append(group[-1])
+        candidates.append(group[-1])
+
+    # 终态晋升前在配额锁下按实时 ArtifactPublishLimits 终审，防止暂存后租户收紧配额或并发 present_files 造成 READY 越限
+    to_promote: list[Artifact] = []
+    for artifact in candidates:
+        if artifact.visibility == ArtifactVisibility.DELIVERABLE.value:
+            size_val = int(artifact.byte_size or 0)
+            over_single = size_val > effective_limits.max_single_bytes
+            over_count = (
+                effective_limits.max_file_count is not None
+                and live_deliverable_count + 1 > effective_limits.max_file_count
+            )
+            over_total = (
+                effective_limits.max_total_bytes is not None
+                and live_deliverable_bytes + size_val > effective_limits.max_total_bytes
+            )
+            if over_single or over_count or over_total:
+                logger.warning(
+                    "终态交付物晋升触发实时配额上限，跳过晋升 run_id={} artifact_id={} filename={} bytes={}",
+                    run.id,
+                    artifact.id,
+                    artifact.filename,
+                    size_val,
+                )
+                superseded.append(artifact)
+                continue
+            live_deliverable_count += 1
+            live_deliverable_bytes += size_val
+        to_promote.append(artifact)
 
     for stale in superseded:
         stale.state = ArtifactState.DELETED

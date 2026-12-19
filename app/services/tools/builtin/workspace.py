@@ -1,7 +1,7 @@
 import asyncio
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, replace
+from dataclasses import replace
 import json
 from pathlib import Path, PurePosixPath
 import tempfile
@@ -45,10 +45,12 @@ from app.services.artifacts.store import (
 )
 from app.services.auth.authorization import resolve_run_policy_facts
 from app.services.auth.delegation import (
+    ArtifactPublishLimits as ArtifactPublishLimits,
     Capability,
     ToolDefinition,
     ToolPolicyFacts,
     artifact_capability,
+    resolve_artifact_publish_limits,
 )
 from app.services.providers.availability import effective_capabilities
 from app.core.execution import AttemptRef
@@ -483,41 +485,6 @@ def _format_size_limit(max_bytes: int) -> str:
     return f"{max_bytes} B"
 
 
-@dataclass(frozen=True, slots=True)
-class ArtifactPublishLimits:
-    """交付物发布配额单一真相源（同时约束显式 present_files 与终态自动扫描 publish_workspace_output_deliverables）。"""
-
-    max_single_bytes: int
-    max_total_bytes: int | None = None
-    max_file_count: int | None = None
-
-
-def _narrow_artifact_publish_limits_from_capability(
-    cap: Capability,
-    *,
-    max_single: int,
-    max_total: int | None,
-    max_count: int | None,
-) -> tuple[int, int | None, int | None]:
-    if cap.resource != CapabilityResource.ARTIFACT or cap.operation != CapabilityOperation.PUBLISH:
-        return max_single, max_total, max_count
-    cmap = cap.constraint_map()
-    for single_key in ("max_file_bytes", "max_single_bytes"):
-        raw_file = cmap.get(single_key)
-        if isinstance(raw_file, int) and not isinstance(raw_file, bool):
-            max_single = min(max_single, max(0, raw_file))
-    raw_total = cmap.get("max_total_bytes")
-    if isinstance(raw_total, int) and not isinstance(raw_total, bool):
-        clamped_total = max(0, raw_total)
-        max_total = clamped_total if max_total is None else min(max_total, clamped_total)
-    for count_key in ("max_file_count", "max_files"):
-        raw_count = cmap.get(count_key)
-        if isinstance(raw_count, int) and not isinstance(raw_count, bool):
-            clamped_count = max(0, raw_count)
-            max_count = clamped_count if max_count is None else min(max_count, clamped_count)
-    return max_single, max_total, max_count
-
-
 async def resolve_effective_artifact_publish_limits(
     sessions: async_sessionmaker[AsyncSession],
     run: AgentRun,
@@ -528,18 +495,6 @@ async def resolve_effective_artifact_publish_limits(
 ) -> ArtifactPublishLimits:
     """单源解析当前运行的交付物发布配额上限（平台配置 ∩ 租户策略 ∩ 主体授权 ∩ 委托链 ∩ 调用能力）。"""
     active = settings if settings is not None else AppSettings()
-    max_single = max(0, int(generated_max_bytes(active.artifact)))
-    max_total: int | None = max(0, int(active.artifact.owner_max_bytes)) if active.artifact.owner_max_bytes > 0 else None
-    max_count: int | None = max(0, int(active.artifact.owner_max_files)) if active.artifact.owner_max_files > 0 else None
-
-    if authorized_invocation is not None:
-        max_single, max_total, max_count = _narrow_artifact_publish_limits_from_capability(
-            authorized_invocation.capability,
-            max_single=max_single,
-            max_total=max_total,
-            max_count=max_count,
-        )
-
     effective_facts = policy_facts
     if effective_facts is None and authorized_invocation is None:
         async def _load_facts() -> ToolPolicyFacts:
@@ -552,30 +507,12 @@ async def resolve_effective_artifact_publish_limits(
         else:
             effective_facts = await _load_facts()
 
-    if effective_facts is not None:
-        for layer in (
-            effective_facts.platform_capabilities,
-            effective_facts.tenant_capabilities,
-            effective_facts.principal_capabilities,
-            effective_facts.delegation_capability_constraints,
-        ):
-            for cap in layer:
-                max_single, max_total, max_count = _narrow_artifact_publish_limits_from_capability(
-                    cap,
-                    max_single=max_single,
-                    max_total=max_total,
-                    max_count=max_count,
-                )
-        if effective_facts.artifact_max_file_bytes is not None:
-            max_single = min(max_single, max(0, int(effective_facts.artifact_max_file_bytes)))
-        if effective_facts.artifact_max_total_bytes is not None:
-            clamped = max(0, int(effective_facts.artifact_max_total_bytes))
-            max_total = clamped if max_total is None else min(max_total, clamped)
-
-    return ArtifactPublishLimits(
-        max_single_bytes=max_single,
-        max_total_bytes=max_total,
-        max_file_count=max_count,
+    return resolve_artifact_publish_limits(
+        default_max_single_bytes=generated_max_bytes(active.artifact),
+        default_max_total_bytes=active.artifact.owner_max_bytes,
+        default_max_file_count=active.artifact.owner_max_files,
+        policy_facts=effective_facts,
+        authorized_capability=authorized_invocation.capability if authorized_invocation is not None else None,
     )
 
 
@@ -945,25 +882,6 @@ async def publish_workspace_output_deliverables(
             cumulative_bytes += int(item.get("byte_size") or 0)
             cumulative_count += 1
         published.append(item)
-    if publish_ready and isolated_workspace and run.space_id is None and published:
-        declared_paths = [str(item["source_path"]) for item in published if item.get("source_path")]
-        if declared_paths:
-            try:
-                await commit_completed_isolated_workspace_outputs(
-                    sessions,
-                    run.id,
-                    expected_checkpoint_id=checkpoint_id,
-                    declared_output_paths=declared_paths,
-                    workspace_or_caps=capability,
-                    expected_lease_epoch=int(getattr(run, "lease_epoch", 0) or 0),
-                    settings=active,
-                )
-            except Exception as exc:
-                logger.opt(exception=exc).warning(
-                    "隔离子代理终态显式提交输出至父工作区失败 run_id={} err={}",
-                    run.id,
-                    type(exc).__name__,
-                )
     return published
 
 

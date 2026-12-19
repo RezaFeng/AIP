@@ -32,7 +32,11 @@ from app.core.enums.tool import (
     ToolResultDelivery,
     narrow_access_tier,
 )
-from app.core.security import build_execution_principal_from_run
+from app.core.security import (
+    build_execution_principal_from_run,
+    has_tenant_membership_records,
+    is_active_tenant_member,
+)
 from app.core.settings import AppSettings, McpSettings, RunRuntimeSettings
 from app.core.tenant import require_current_tenant_id
 from app.models.auth import Admin
@@ -61,6 +65,7 @@ from app.services.mcp.policy import (
     effective_mcp_actor_for_connection,
     evaluate_connection_tool_grants,
     filter_layered_mcp_grants,
+    inspect_connection_validity,
     is_mcp_connection_published,
     is_per_user_identity_connection,
     mcp_approval_policy,
@@ -147,7 +152,7 @@ async def _load_live_call_auth(
     live: McpConnection | None = None,
 ) -> tuple[McpConnection, McpAuthMaterial, str | None]:
     resolved_live = live if live is not None else await db.get(McpConnection, connection_id)
-    if resolved_live is None or resolved_live.is_deleted != 0 or not resolved_live.enabled:
+    if resolved_live is None or resolved_live.is_deleted != 0 or resolved_live.status != 1 or not resolved_live.enabled:
         raise PermissionError("MCP 连接已停用或不存在")
     live = resolved_live
     effective_actor = (
@@ -174,6 +179,9 @@ async def _load_live_call_auth(
         if run is not None
         else (int(live.tenant_id) if live.tenant_id is not None else require_current_tenant_id())
     )
+    if not await is_active_tenant_member(db, effective_tenant_id, effective_actor):
+        if await has_tenant_membership_records(db, effective_tenant_id):
+            raise PermissionError("MCP 调用用户在当前租户中未激活或已停用")
     caller_identity = (
         await _build_caller_identity(db, caller=caller, connection_id=connection_id, tenant_id=effective_tenant_id)
         if connection_propagates_user_identity(live)
@@ -361,6 +369,8 @@ async def _load_active_user_credentials(
                 McpUserCredential.connection_id.in_(conn_ids),
                 McpUserCredential.user_id.in_(user_ids),
                 McpUserCredential.is_deleted == 0,
+                McpUserCredential.status == 1,
+                McpUserCredential.encrypted_user_credentials.is_not(None),
             )
         )
     ).all()
@@ -595,6 +605,34 @@ async def resolve_mcp_tool_facts(
     except Exception as exc:
         return _denial_fact_from_mcp_error(exc)
 
+    if missing_user_secret is not None:
+        if missing_user_secret == "user_secret":
+            denial_msg = f"当前用户尚未配置或已撤销 MCP 连接「{live_conn.name}」的个人凭据，请先绑定个人凭据后再试。"
+        elif missing_user_secret == "upstream_4a_token":
+            denial_msg = f"当前用户的上游 4A 访问令牌缺失或已过期，无法调用 MCP 连接「{live_conn.name}」，请重新通过 4A 登录。"
+        else:
+            denial_msg = f"MCP 连接「{live_conn.name}」执行凭据不可用或已撤销。"
+        return ResourceAuthorizationFact(
+            resource_valid=True,
+            resource_published=True,
+            credentials_available=False,
+            resource_denial_reason=ToolAuthReason.CREDENTIALS_UNAVAILABLE,
+            resource_denial_message=denial_msg,
+            policy_version=f"mcp:{row.connection_id}:v{live_conn.version}",
+            credential_ref=build_mcp_credential_ref(row.connection_id, conn_actor_id, user_credential=active_user_cred),
+            binding_version=f"mcp:{row.connection_id}:v{live_conn.version}:{(row.input_schema_hash or '')[:12]}",
+            published_version=int(live_conn.version),
+            effective_effect=resolved.effective_effect,
+            call_kind=RunCallKind.MCP,
+            display_name=row.display_name,
+            resource_capability=mcp_capability(
+                connection_id=str(row.connection_id),
+                allowed_tools=(row.remote_name,),
+                allow_credentials=False,
+                per_user_identity=is_per_user_identity_connection(live_conn),
+            ),
+        )
+
     base_timeout = effective_tool_timeout(
         run.tool_timeout_seconds,
         timeout_cap=lambda s: s.mcp.call_timeout_seconds,
@@ -763,9 +801,17 @@ class McpToolSource:
         for item in items:
             grouped.setdefault(item.row.connection_id, (item.connection, []))[1].append(item)
 
+        per_user_pairs = {
+            (int(connection_id), int(effective_mcp_actor_for_connection(run, connection)))
+            for connection_id, (connection, _conn_items) in grouped.items()
+            if connection_user_binding_mode(connection) == McpUserBindingMode.USER_SECRET.value
+        }
+        active_user_creds = await _load_active_user_credentials(db, per_user_pairs)
+
         supports_vision = ModelCapability.VISION in effective_capabilities(context.model)
         toolsets: list[AbstractToolset[Any]] = []
         for connection_id, (connection, conn_items) in grouped.items():
+            conn_actor = effective_mcp_actor_for_connection(run, connection)
             toolsets.append(
                 self._build_connection_toolset(
                     run=run,
@@ -774,6 +820,7 @@ class McpToolSource:
                     context=context,
                     supports_vision=supports_vision,
                     defer_loading=defer_loading,
+                    initial_had_user_secret=((int(connection_id), int(conn_actor)) in active_user_creds),
                 )
             )
         return tuple(toolsets)
@@ -787,6 +834,7 @@ class McpToolSource:
         context: ToolSourceContext,
         supports_vision: bool,
         defer_loading: bool,
+        initial_had_user_secret: bool = False,
     ) -> AbstractToolset[Any]:
         sessions = context.sessions
         active_settings = context.settings
@@ -820,15 +868,26 @@ class McpToolSource:
             )
             for item in conn_items
         ]
-        progress_state: dict[str, Any] = {"count": 0, "last_at": 0.0, "secrets": base_auth.redact_secrets}
+        progress_state: dict[str, Any] = {
+            "count": 0,
+            "last_at": 0.0,
+            "secrets": base_auth.redact_secrets,
+            "had_user_secret": bool(initial_had_user_secret),
+            "bound_headers_fingerprint": None,
+        }
         run_attempt = attempt_from_run(run) if run.lease_token else None
 
         async def resolve_headers(_run_ctx: RunContext[Any]) -> dict[str, str]:
             async with sessions() as db:
-                _live, fresh, missing_reason = await _load_live_call_auth(db, connection_id, actor_id, run=run)
+                live_conn, fresh, missing_reason = await _load_live_call_auth(db, connection_id, actor_id, run=run)
                 if missing_reason == "upstream_4a_token":
                     raise PermissionError("当前用户的上游 4A 令牌缺失或已过期，请重新通过 4A 登录")
+                if missing_reason == "user_secret" and progress_state.get("had_user_secret"):
+                    raise PermissionError("当前用户的 MCP 个人凭据已撤销或停用，请重新绑定个人凭据后再试")
+                if missing_reason is None and connection_user_binding_mode(live_conn) == McpUserBindingMode.USER_SECRET.value:
+                    progress_state["had_user_secret"] = True
                 progress_state["secrets"] = fresh.redact_secrets
+                progress_state["bound_headers_fingerprint"] = fresh.fingerprint
                 return fresh.request_headers
 
         async def on_progress(progress: float, total: float | None, message: str | None) -> None:
@@ -957,6 +1016,12 @@ class McpToolSource:
                         ),
                         failure_code=RunCallFailure.PERMISSION_DENIED,
                     )
+                bound_fp = progress_state.get("bound_headers_fingerprint")
+                if bound_fp is not None and auth.fingerprint != bound_fp:
+                    raise ToolNotSentError(
+                        "MCP 连接或个人凭据已变更，请重新发起调用",
+                        failure_code=RunCallFailure.PERMISSION_DENIED,
+                    )
                 progress_state["secrets"] = auth.redact_secrets
                 is_read_only = fixed.effect == ToolEffect.READ
                 validate_tool_arguments(fixed_input_schema, tool_args)
@@ -1040,9 +1105,19 @@ def mcp_session_grant_token(
     active = run_settings or RunRuntimeSettings()
     if run.require_mcp_approval or active.force_tool_approval:
         return None
-    actor_id = effective_mcp_actor_for_connection(run, connection)
-    if (connection.owner_id != actor_id and not is_per_user_identity_connection(connection)) or not connection.enabled or connection.is_deleted != 0:
+    if inspect_connection_validity(connection) is not None:
         return None
+    actor_id = effective_mcp_actor_for_connection(run, connection)
+    if connection.owner_id != actor_id and not is_per_user_identity_connection(connection):
+        return None
+    if connection_user_binding_mode(connection) == McpUserBindingMode.USER_SECRET.value:
+        if (
+            user_credential is None
+            or user_credential.is_deleted != 0
+            or user_credential.status != 1
+            or not user_credential.encrypted_user_credentials
+        ):
+            return None
     mcp_settings = McpSettings(force_approval=active.force_tool_approval, session_allow_all=active.session_allow_all)
     stored = parse_stored_mcp_policy(row.approval_policy)
     if stored.is_denied:
@@ -1143,8 +1218,11 @@ async def _mcp_session_grant_candidates(
     user_creds_by_pair = await _load_active_user_credentials(db, per_user_pairs)
     result: dict[str, dict] = {}
     for row, raw_connection in rows:
+        if inspect_connection_validity(raw_connection) is not None:
+            continue
         conn_actor = effective_mcp_actor_for_connection(run, raw_connection)
         live_grant_tier: str | None = None
+        has_user_secret = (int(raw_connection.id), int(conn_actor)) in user_creds_by_pair
         if raw_connection.owner_id != conn_actor:
             if not is_mcp_connection_published(raw_connection):
                 continue
@@ -1154,8 +1232,9 @@ async def _mcp_session_grant_candidates(
                 tool_name=row.remote_name,
                 actor_id=conn_actor,
                 grants=grants_by_pair.get((connection.id, conn_actor), ()),
+                has_user_secret=has_user_secret,
             )
-            if not decision.get("allowed"):
+            if not decision.get("allowed") or not decision.get("allow_credentials"):
                 continue
             live_grant_tier = decision.get("grant_access_tier")
         else:

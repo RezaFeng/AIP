@@ -29,6 +29,7 @@ from app.models.run import AgentRun
 from app.models.tenant import Tenant
 from app.services.auth.delegation import (
     HARD_APPROVAL_CONSTRAINTS,
+    ArtifactPublishLimits,
     Capability,
     DelegationLimits,
     ToolAuthorizationDecision,
@@ -48,6 +49,7 @@ from app.services.auth.delegation import (
     intersect_capability_layers,
     mcp_capability,
     memory_capability,
+    resolve_artifact_publish_limits,
     resolve_delegation_limits,
     sandbox_capability,
     tighten_authorization_decisions,
@@ -58,6 +60,7 @@ from app.services.auth.identity import resolve_run_execution_principal
 
 __all__ = [
     "HARD_APPROVAL_CONSTRAINTS",
+    "ArtifactPublishLimits",
     "Capability",
     "DelegationLimits",
     "DomainExecutionFact",
@@ -87,6 +90,7 @@ __all__ = [
     "register_resource_fact_resolver",
     "register_run_access_tier_provider",
     "register_run_execution_fact_provider",
+    "resolve_artifact_publish_limits",
     "resolve_delegation_limits",
     "resolve_run_access_tier",
     "resolve_run_policy_facts",
@@ -568,6 +572,7 @@ def _extract_agent_grant_narrowing(
     for num_key in (
         "max_delegation_depth",
         "max_children_per_run",
+        "max_children_per_window",
         "max_subagent_budget",
         "artifact_max_file_bytes",
         "artifact_max_total_bytes",
@@ -739,6 +744,8 @@ async def resolve_run_policy_facts(
     if "max_delegation_depth" in grant_narrowing:
         effective_max_depth = min(effective_max_depth, int(grant_narrowing["max_delegation_depth"]))
     effective_window_sub_budget = tenant_snap.max_subagent_budget
+    if "max_children_per_window" in grant_narrowing:
+        effective_window_sub_budget = min(effective_window_sub_budget, int(grant_narrowing["max_children_per_window"]))
     if "max_subagent_budget" in grant_narrowing:
         effective_window_sub_budget = min(effective_window_sub_budget, int(grant_narrowing["max_subagent_budget"]))
     effective_per_run_sub_budget = min(tenant_snap.max_children_per_run, effective_window_sub_budget)
