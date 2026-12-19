@@ -14,13 +14,12 @@ from uuid import UUID, uuid4
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.tools import Tool
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.context_budget import estimate_tokens
 from app.core.custom_exception import CustomException
 from app.core.enums.agent import AgentDelegationMode, AgentWorkspaceMode
-from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelCapability
 from app.core.enums.run import RunCallKind, RunEventType, RunExecutionMode, RunState, RunTriggerSource
 from app.core.enums.tool import RecoveryPolicy, ToolActionDomain, ToolEffect
@@ -29,7 +28,7 @@ from app.core.settings import McpSettings, RunRuntimeSettings
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.provider import ModelCatalog
-from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage
+from app.models.run import AgentRun, AgentRunEvent
 from app.models.session import AgentSession
 from app.schemas.blackboard import (
     render_blackboard_tasks_markdown,
@@ -49,12 +48,12 @@ from app.services.agents.service import (
 from app.services.artifacts.access import load_accessible_artifacts_by_ids
 from app.services.artifacts.codecs import ArtifactError
 from app.services.artifacts.context import filter_vision_context_ids, save_run_attachments, uploaded_artifacts
-from app.services.artifacts.store import list_ready_deliverables_by_runs
 from app.services.projects.service import get_owned_project_summary, touch_project_activity
 from app.services.providers.availability import effective_capabilities
 from app.services.runtime.contracts import (
     ContextDocumentItem,
     RunContextContribution,
+    get_delegation_deliveries_builder,
     register_run_context_provider,
     register_run_state_listener,
 )
@@ -76,8 +75,13 @@ from app.services.runtime.lifecycle import (
 from app.services.runtime.supervision import bind_run_delivery_target
 from app.services.runtime.queries import load_run_user_message_and_attachments
 from app.services.sessions.blackboard import build_session_blackboard_out
-from app.services.sessions.delegation import load_delegatable_roster, transfer_pending_delivery_targets
+from app.services.sessions.delegation import (
+    build_child_deliveries,
+    load_delegatable_roster,
+    transfer_pending_delivery_targets,
+)
 from app.services.sessions.inbox import INBOX_SOURCE_WORKSPACE_TASK_TERMINAL, enqueue_session_inbox_event
+from app.services.sessions.subagent_tools import MAX_CHILD_INPUT_CHARS
 from app.services.sessions.service import (
     effective_session_model,
     list_space_topic_sessions,
@@ -108,8 +112,6 @@ UPDATE_QUEUED_WORKSPACE_TASK_TOOL = "update_queued_workspace_task"
 CANCEL_WORKSPACE_TASK_TOOL = "cancel_workspace_task"
 HANDOFF_TO_AGENT_TOOL = "handoff_to_agent"
 
-_MAX_HANDOFF_PROMPT_CHARS = 32_768
-_MAX_USER_EXCERPT_CHARS = 20_000
 _WORKSPACE_DELIVERY_META_KEY = "workspace_task_delivery"
 # 有界升级窗口旧格式单向兼容读取开关（退出判据：count_legacy_workspace_task_deliveries(db) == 0）
 LEGACY_WORKSPACE_TASK_DELIVERY_COMPAT_ENABLED = True
@@ -1177,16 +1179,12 @@ def _format_handoff_prompt(
     if context_summary.strip():
         parts.append(f"上游已核实上下文摘要：\n{context_summary.strip()}")
     header = "\n\n".join(parts)
-    prefix = f"{header}\n\n用户原始请求：\n"
-    rem = _MAX_HANDOFF_PROMPT_CHARS - len(prefix)
-    if rem <= 0:
-        return header[:_MAX_HANDOFF_PROMPT_CHARS]
-    lim = min(rem, _MAX_USER_EXCERPT_CHARS)
-    if len(original_user_message) > lim:
-        body = original_user_message[: max(0, lim - 16)] + "\n...[用户原文过长已截断]"
-    else:
-        body = original_user_message
-    return prefix + body
+    rendered = f"{header}\n\n用户原始请求：\n{original_user_message}" if original_user_message else header
+    if len(rendered) > MAX_CHILD_INPUT_CHARS:
+        raise ValueError(
+            f"受控转交完整提示词长度（{len(rendered)} 字符）超过上限（{MAX_CHILD_INPUT_CHARS} 字符），拒绝静默截断"
+        )
+    return rendered
 
 
 def _build_handoff_prompt_fragment(
@@ -1733,6 +1731,7 @@ async def count_legacy_workspace_task_deliveries(
         AgentRun.is_deleted == 0,
         AgentRun.parent_run_id.is_(None),
         AgentRun.delivery_target_session_id.is_(None),
+        or_(AgentRun.space_id.is_not(None), AgentRun.project_id.is_not(None)),
         AgentRun.request_key.like(f"{_LEGACY_WORKSPACE_TASK_NOTIFY_PREFIX}%"),
     ]
     if not include_terminal:
@@ -1742,10 +1741,10 @@ async def count_legacy_workspace_task_deliveries(
 
 
 async def on_workspace_task_run_state_changed(db: AsyncSession, run: AgentRun, state: str, now: datetime) -> None:
-    """工作区任务（notify_on_complete=True）进入终态时，按 delivery_target_session_id 与 origin_cancel_epoch 向发起会话投递反应式收件箱通知。
+    """工作区任务（notify_on_complete=True）进入终态时，按 delivery_target_session_id 与 origin_cancel_epoch 向发起会话投递无损反应式收件箱通知。
 
-    升级窗口内保留有界单向旧格式兼容读取（`delivery_target_session_id IS NULL` 且 `request_key` 以 `ws_task_notify:` 开头），
-    退出判据为 `count_legacy_workspace_task_deliveries(db) == 0`。
+    升级窗口内保留有界单向旧格式兼容读取（仅限具备 space_id/project_id 且 session_id != origin_session_id 的工作区后台任务，
+    严禁个人私有会话通过 request_key 伪造跨会话投递），退出判据为 `count_legacy_workspace_task_deliveries(db) == 0`。
     """
     if state not in TERMINAL_STATES or run.parent_run_id is not None:
         return
@@ -1754,8 +1753,10 @@ async def on_workspace_task_run_state_changed(db: AsyncSession, run: AgentRun, s
     if not origin_session_id:
         if not LEGACY_WORKSPACE_TASK_DELIVERY_COMPAT_ENABLED:
             return
+        if run.space_id is None and run.project_id is None:
+            return
         legacy_sid = _parse_legacy_workspace_task_notify_session_id(run.request_key)
-        if not legacy_sid:
+        if not legacy_sid or legacy_sid == run.session_id:
             return
         origin_session_id = legacy_sid
         is_legacy_delivery = True
@@ -1788,16 +1789,12 @@ async def on_workspace_task_run_state_changed(db: AsyncSession, run: AgentRun, s
         return
     if run.space_id is None and int(origin_session.owner_id) != int(run.owner_id):
         return
-    raw_ans = await db.scalar(
-        select(AgentRunMessage.content).where(
-            AgentRunMessage.run_id == run.id,
-            AgentRunMessage.role == MessageRole.ASSISTANT,
-            AgentRunMessage.is_deleted == 0,
-        )
-    )
-    delivs = await list_ready_deliverables_by_runs(db, [run.id])
+    builder = get_delegation_deliveries_builder() or build_child_deliveries
+    deliveries = await builder(db, [run])
+    delivery = deliveries[0] if deliveries else {}
     target_session = await db.get(AgentSession, run.session_id) if run.session_id else None
     payload: dict[str, Any] = {
+        **delivery,
         "run_id": run.id,
         "session_id": run.session_id,
         "thread_id": run.thread_id,
@@ -1806,10 +1803,6 @@ async def on_workspace_task_run_state_changed(db: AsyncSession, run: AgentRun, s
         "state": state,
         "failure_code": run.failure_code,
     }
-    if isinstance(raw_ans, str) and raw_ans.strip():
-        payload["answer_preview"] = " ".join(raw_ans.split())[:600]
-    if items := delivs.get(run.id):
-        payload["artifacts"] = items[:12]
     await enqueue_session_inbox_event(
         db,
         session_id=origin_session.id,

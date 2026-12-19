@@ -28,9 +28,9 @@ from app.core.enums.run import (
     SessionModelReason,
     SessionSubmissionReason,
 )
-from app.core.enums.tool import BuiltinCapability
+from app.core.enums.tool import BuiltinCapability, CapabilityOperation, CapabilityResource
 from app.core.registry import PluginSlot, assert_plugin_registries_mutable
-from app.core.settings import ArtifactStorageSettings, McpSettings, RunRuntimeSettings
+from app.core.settings import AppSettings, ArtifactStorageSettings, McpSettings, RunRuntimeSettings
 from app.core.tenant import require_current_tenant_id
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
@@ -53,6 +53,7 @@ from app.services.agents.service import (
     project_agent_for_consumer,
     render_agent_prompt,
 )
+from app.services.auth.authorization import resolve_run_policy_facts
 from app.services.auth.grants import resolve_principal_context
 from app.services.artifacts.access import load_accessible_artifacts_by_ids
 from app.services.artifacts.codecs import ArtifactConflictError, ArtifactError, ArtifactNotFoundError, ArtifactTooLargeError
@@ -69,6 +70,7 @@ from app.services.runtime.contracts import (
     ContextDocumentItem,
     RunContextContribution,
     evaluate_run_access,
+    register_delegation_deliveries_builder,
     register_interrupt_persisted_listener,
     register_run_claim_guard,
     register_run_completion_guard,
@@ -147,6 +149,7 @@ from app.services.sessions.subagent_tools import (
     build_delegation_tool,
     build_map_subagents_tool,
     build_send_message_to_subagent_tool,
+    extract_delegation_capability_constraints,
     format_delegation_resume_result,
 )
 from app.services.skills.bindings import copy_run_skills, list_authorized_agent_skill_summaries, snapshot_run_skills
@@ -184,6 +187,7 @@ __all__ = [
     "SendMessageToSubagentIn",
     "SpaceDelegationTarget",
     "TASK_RELATION_MATRIX",
+    "build_child_deliveries",
     "compute_unseen_async_runs_for_main",
     "create_user_subagent_run",
     "detach_delegation_for_new_main_run",
@@ -493,7 +497,6 @@ async def transfer_pending_delivery_targets(
     return moved
 
 DELEGATION_PLUGIN_NAME = "sessions_delegation"
-MAX_USER_MESSAGE_EXCERPT_CHARS = 24_000
 DELIVERY_INLINE_MAX_CHARS, _DELIVERY_EXCERPT_HEAD, _DELIVERY_EXCERPT_TAIL = 16_000, 2_400, 1_600
 _MAX_PARALLEL_SUBAGENTS_SLOT: PluginSlot[int] = PluginSlot(
     "sessions.delegation.max_parallel_subagents",
@@ -882,11 +885,12 @@ def _format_child_input(
     if task.output_schema is not None:
         schema_json = json.dumps(task.output_schema, ensure_ascii=False)
         hdr += f"结构化输出约束（必须仅输出严格符合下方 JSON Schema 的单个 JSON）：\n{schema_json}\n"
-    prefix = f"{hdr}\n用户原始需求：\n"
-    if (rem := MAX_CHILD_INPUT_CHARS - len(prefix)) <= 0:
-        return hdr[:MAX_CHILD_INPUT_CHARS]
-    lim = min(rem, MAX_USER_MESSAGE_EXCERPT_CHARS)
-    return prefix + (user_message[: max(0, lim - 16)] + "\n...[用户原文过长已截断]" if len(user_message) > lim else user_message)
+    rendered = f"{hdr}\n用户原始需求：\n{user_message}" if user_message else hdr
+    if len(rendered) > MAX_CHILD_INPUT_CHARS:
+        raise ValueError(
+            f"委派给子代理的完整指令长度（{len(rendered)} 字符）超过上限（{MAX_CHILD_INPUT_CHARS} 字符），拒绝静默截断"
+        )
+    return rendered
 
 
 async def _acquire_pg_advisory_lock(db: AsyncSession, lock_key: str) -> None:
@@ -1278,6 +1282,77 @@ async def _resolve_child_input_artifacts(
     return merged, explicit_arts
 
 
+def _narrow_delegation_constraints_from_facts(facts: Any) -> tuple[int | None, int | None]:
+    """从 ToolPolicyFacts 提取经租户/主体/委托链收窄后的 `(min_max_depth, min_max_subagent_budget)`。"""
+    if facts is None:
+        return None, None
+    min_depth: int | None = None
+    min_budget: int | None = None
+    raw_f_depth = getattr(facts, "max_delegation_depth", None)
+    if isinstance(raw_f_depth, int) and not isinstance(raw_f_depth, bool):
+        min_depth = max(0, raw_f_depth)
+    for attr in ("tenant_capabilities", "principal_capabilities", "delegation_capability_constraints"):
+        for cap in getattr(facts, attr, ()) or ():
+            if (
+                getattr(cap, "resource", None) == CapabilityResource.AGENT
+                and getattr(cap, "operation", None) == CapabilityOperation.DELEGATE
+            ):
+                cmap = cap.constraint_map()
+                raw_d = cmap.get("max_depth")
+                if isinstance(raw_d, int) and not isinstance(raw_d, bool):
+                    d_val = max(0, raw_d)
+                    min_depth = d_val if min_depth is None else min(min_depth, d_val)
+                raw_b = cmap.get("max_subagent_budget")
+                if isinstance(raw_b, int) and not isinstance(raw_b, bool):
+                    b_val = max(0, raw_b)
+                    min_budget = b_val if min_budget is None else min(min_budget, b_val)
+    return min_depth, min_budget
+
+
+async def _resolve_effective_max_delegation_depth(
+    db: AsyncSession,
+    run: AgentRun,
+    *,
+    settings: AppSettings | None = None,
+    run_settings: RunRuntimeSettings | None = None,
+    capability_max_depth: int | None = None,
+    policy_facts: Any = None,
+) -> int:
+    """单调收窄计算当前运行及全部祖先委派链的有效最大深度（平台 ∩ 租户 ∩ 祖先 ResourceGrant ∩ AuthorizedInvocation.capability）。"""
+    effective_run_settings = (
+        settings.run
+        if settings is not None and settings.run is not None
+        else (run_settings if run_settings is not None else RunRuntimeSettings())
+    )
+    effective_app_settings = settings if settings is not None else AppSettings(run=effective_run_settings)
+    max_depth = max(1, int(effective_run_settings.max_delegation_depth))
+    if capability_max_depth is not None:
+        max_depth = min(max_depth, max(0, int(capability_max_depth)))
+    fact_depth, _ = _narrow_delegation_constraints_from_facts(policy_facts)
+    if fact_depth is not None:
+        max_depth = min(max_depth, fact_depth)
+
+    seen_ids: set[str] = set()
+    cur: AgentRun | None = run
+    for _ in range(16):
+        if cur is None or cur.id in seen_ids:
+            break
+        seen_ids.add(cur.id)
+        cur_facts = await resolve_run_policy_facts(
+            db,
+            cur,
+            settings=effective_app_settings,
+            skip_agent_access=True,
+        )
+        cur_depth, _ = _narrow_delegation_constraints_from_facts(cur_facts)
+        if cur_depth is not None:
+            max_depth = min(max_depth, cur_depth)
+        if not cur.parent_run_id:
+            break
+        cur = await db.get(AgentRun, cur.parent_run_id)
+    return max_depth
+
+
 async def _spawn_child_run(
     db: AsyncSession,
     *,
@@ -1303,10 +1378,16 @@ async def _spawn_child_run(
     thinking_mode_override: str | None = None,
     model_tier: str = "inherit",
     tier_model_cache: dict[tuple[int, str, int | None, str | None, bool], tuple[ModelCatalog, str | None]] | None = None,
+    max_delegation_depth_override: int | None = None,
 ) -> AgentRun:
     is_deleg = trigger_source == RunTriggerSource.DELEGATION.value
     active_run_settings = run_settings if run_settings is not None else RunRuntimeSettings()
-    max_depth = max(1, int(active_run_settings.max_delegation_depth))
+    max_depth = await _resolve_effective_max_delegation_depth(
+        db,
+        parent,
+        run_settings=active_run_settings,
+        capability_max_depth=max_delegation_depth_override,
+    )
     parent_depth = await compute_run_delegation_depth(db, parent)
     if is_deleg and parent_depth >= max_depth:
         raise ModelRetry(f"当前任务监督树深度已达上限（max_delegation_depth={max_depth}），禁止继续向下委派")
@@ -1510,11 +1591,26 @@ async def _materialize_delivery_answer(
         if not any(item.get("artifact_id") == full_art_id for item in artifacts):
             artifacts.append(saved)
         ref_note = (
-            f"\n\n[... 完整答复共 {len(raw_answer)} 字符，已无损保存为持久化交付物 {full_name}（artifact_id={full_art_id}），用户可直接下载查阅全文 ...]\n\n"
+            f"\n\n[... 完整答复共 {len(raw_answer)} 字符，已无损落盘为 READY 持久化交付物 {full_name}"
+            f"（artifact_id={full_art_id}，可通过 /input/{full_name} 或产物读取接口查阅完整 UTF-8 全文）...]\n\n"
         )
     except ArtifactError:
         ref_note = f"\n\n[... 完整答复共 {len(raw_answer)} 字符，因存储配额限制仅展示首尾节选 ...]\n\n"
     return raw_answer[:_DELIVERY_EXCERPT_HEAD] + ref_note + raw_answer[-_DELIVERY_EXCERPT_TAIL:], True, full_art_id, full_name, artifacts
+
+
+async def build_child_deliveries(
+    db: AsyncSession,
+    children: Sequence[AgentRun],
+    *,
+    artifact_settings: ArtifactStorageSettings | None = None,
+) -> list[dict[str, Any]]:
+    """子代理与工作区后台任务结果构建单一真相源（正常委派、崩溃接管恢复 P1-08、后台收件箱与工作区任务完成共享）。"""
+    if not children:
+        return []
+    deliver_ids = [child.id for child in children]
+    by_id = {child.id: child for child in children}
+    return await _build_child_deliveries(db, deliver_ids, by_id, artifact_settings=artifact_settings)
 
 
 async def _build_child_deliveries(
@@ -1652,16 +1748,28 @@ async def _require_active_parent_run(
     lock: bool = False,
     check_actor: bool = False,
     require_delegation_depth: bool = True,
+    effective_max_depth: int | None = None,
     error_detail: str = "当前主运行已失效",
 ) -> tuple[AgentRun, Admin | None]:
     stmt = select(AgentRun).where(AgentRun.id == context.run_id)
     p = await db.scalar(stmt.with_for_update() if lock else stmt)
     if p is None or p.state != RunState.RUNNING or p.lease_token != context.lease_token:
         raise ModelRetry(error_detail)
-    if p.parent_run_id is not None and require_delegation_depth:
-        if BuiltinCapability.SUBAGENT_DELEGATION.value not in (p.agent_builtin_capabilities or ()):
+    if require_delegation_depth:
+        if p.parent_run_id is not None and BuiltinCapability.SUBAGENT_DELEGATION.value not in (p.agent_builtin_capabilities or ()):
             raise ModelRetry(error_detail)
-        max_depth = max(1, int(context.settings.run.max_delegation_depth))
+        _, cap_depth = extract_delegation_capability_constraints(context)
+        merged_cap_depth = (
+            min(cap_depth, effective_max_depth)
+            if cap_depth is not None and effective_max_depth is not None
+            else (effective_max_depth if effective_max_depth is not None else cap_depth)
+        )
+        max_depth = await _resolve_effective_max_delegation_depth(
+            db,
+            p,
+            settings=context.settings,
+            capability_max_depth=merged_cap_depth,
+        )
         if await compute_run_delegation_depth(db, p) >= max_depth:
             raise ModelRetry(f"当前任务监督树深度已达上限（max_delegation_depth={max_depth}），禁止继续向下委派")
     actor_id = int(p.triggered_by_user_id or p.owner_id)
@@ -1685,10 +1793,20 @@ async def _resolve_delegation_scope(
     if run.agent_id is not None and not has_delegation_cap:
         return None
     context_settings = getattr(context, "settings", None)
+    policy_facts = getattr(context, "policy_facts", None)
+    _, fact_budget = _narrow_delegation_constraints_from_facts(policy_facts)
+    if fact_budget is not None and fact_budget <= 0:
+        return None
     run_settings: RunRuntimeSettings = (
         context_settings.run if context_settings is not None and context_settings.run is not None else RunRuntimeSettings()
     )
-    max_depth = max(1, int(run_settings.max_delegation_depth))
+    max_depth = await _resolve_effective_max_delegation_depth(
+        db,
+        run,
+        settings=context_settings if isinstance(context_settings, AppSettings) else None,
+        run_settings=run_settings,
+        policy_facts=policy_facts,
+    )
     if await compute_run_delegation_depth(db, run) >= max_depth:
         return None
     ancestor_agent_ids = await _collect_ancestor_agent_ids(db, run) if run.parent_run_id is not None else set()
@@ -2020,18 +2138,11 @@ async def _enqueue_background_subagent_inbox(
         "failure_code": child.failure_code,
     }
     if source_kind == INBOX_SOURCE_SUBAGENT_TERMINAL:
-        raw_ans = await db.scalar(
-            select(AgentRunMessage.content).where(
-                AgentRunMessage.run_id == child.id,
-                AgentRunMessage.role == MessageRole.ASSISTANT,
-                AgentRunMessage.is_deleted == 0,
-            )
-        )
-        if isinstance(raw_ans, str) and raw_ans.strip():
-            payload["answer_preview"] = " ".join(raw_ans.split())[:600]
-        delivs = await list_ready_deliverables_by_runs(db, [child.id])
-        if items := delivs.get(child.id):
-            payload["artifacts"] = items[:12]
+        deliveries = await build_child_deliveries(db, [child])
+        if deliveries:
+            delivery = deliveries[0]
+            payload.update(delivery)
+            payload["parent_run_id"] = child.parent_run_id
     else:
         payload["interrupt_kind"] = str(interrupt.kind) if interrupt is not None else (child.active_interrupt_kind or "waiting_human")
         if interrupt is not None:
@@ -2638,7 +2749,7 @@ async def provide_session_subagent_context(
                 is_user = item.trigger_source == RunTriggerSource.USER_DIRECT.value
                 lines.append(f"\n[新增第 {idx} 轮 | {'用户直聊补充' if is_user else '后台异步完成'} | run_id={item.id} | 状态={item.state}]")
                 if raw_prompt := (prompts.get(item.id) or "").strip():
-                    lines.append(f"{'用户补充' if is_user else '任务指令'}：{raw_prompt[:2000]}" + ("..." if len(raw_prompt) > 2000 else ""))
+                    lines.append(f"{'用户补充' if is_user else '任务指令'}：{raw_prompt}")
                 raw_ans, item_delivs = (answers.get(item.id) or "").strip(), delivs_by.get(item.id, [])
                 if raw_ans:
                     rendered, was_trunc, _, _, turn_delivs = await _materialize_delivery_answer(db, item, raw_ans, item_delivs)
@@ -2654,7 +2765,7 @@ async def provide_session_subagent_context(
                                 f"- {d['filename']} | {d.get('media_type') or 'application/octet-stream'} | "
                                 f"{_format_artifact_size(int(d.get('byte_size', 0)))} | "
                                 f"{d.get('visibility') or ArtifactVisibility.DELIVERABLE.value} | artifact_id={d['artifact_id']}"
-                                for d in turn_delivs[:12]
+                                for d in turn_delivs
                             ),
                         ]
                     )
@@ -2683,6 +2794,7 @@ def register_delegation_plugins() -> None:
     register_tool_source("session_delegation", DelegationToolSource())
     register_tool_source("session_map_subagents", MapSubagentsToolSource())
     register_delegation_resume_formatter()
+    register_delegation_deliveries_builder(build_child_deliveries)
     register_run_state_listener(DELEGATION_PLUGIN_NAME, on_delegation_run_state_changed)
     register_interrupt_persisted_listener(DELEGATION_PLUGIN_NAME, on_delegation_interrupt_persisted)
     register_run_claim_guard(DELEGATION_PLUGIN_NAME, guard_subagent_claim_slot)

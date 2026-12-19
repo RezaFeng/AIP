@@ -68,7 +68,7 @@ CANCEL_SUBAGENT_TOOL = "cancel_subagent"
 MAP_SUBAGENTS_TOOL = "map_subagents"
 
 ROSTER_PROMPT_LIMIT = 20
-MAX_CHILD_INPUT_CHARS = 32_768
+MAX_CHILD_INPUT_CHARS = 256_000
 DEFAULT_MAX_SUBAGENTS_PER_WAVE = RunRuntimeSettings().max_subagents_per_wave
 DEFAULT_MAX_MAP_ITEMS_PER_CALL = RunRuntimeSettings().max_map_items_per_call
 DEFAULT_MAX_PARALLEL_SUBAGENTS = RunRuntimeSettings().max_parallel_subagents
@@ -103,10 +103,31 @@ _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
 class DelegationTaskIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     agent_id: int | None = Field(default=None, gt=0, description="系统已建专职 Agent ID；留空（null）派生临时子代理时必须提供 role。")
-    role: str | None = Field(default=None, min_length=1, max_length=64, description="临时子代理任务角色短标签（仅 agent_id 为空时填写）。")
-    system_prompt: str | None = Field(default=None, max_length=4000, description="临时子代理专属执行指导（仅 agent_id 为空时可选）。")
-    task: str = Field(min_length=1, max_length=300, description="本项子任务的简短目标标题。")
-    instruction: str = Field(min_length=1, max_length=4000, description="自包含执行简报：写明目标、背景、/input 或 /workspace 路径及交付要求。")
+    role: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=64,
+        description="临时子代理任务角色短标签（仅 agent_id 为空时填写）。",
+        examples=["researcher"],
+    )
+    system_prompt: str | None = Field(
+        default=None,
+        max_length=MAX_CHILD_INPUT_CHARS,
+        description="临时子代理专属执行指导（仅 agent_id 为空时可选）。",
+        examples=["你是一名严谨的金融分析师。"],
+    )
+    task: str = Field(
+        min_length=1,
+        max_length=300,
+        description="本项子任务的简短目标标题。",
+        examples=["整理季度财报关键指标"],
+    )
+    instruction: str = Field(
+        min_length=1,
+        max_length=MAX_CHILD_INPUT_CHARS,
+        description="自包含执行简报：写明目标、背景、/input 或 /workspace 路径及交付要求。",
+        examples=["读取 /input/report.pdf 并提取营收与利润指标。"],
+    )
     deliverable: str | None = Field(default=None, max_length=500, description="期望交付格式或关键检查项。")
     enable_code_execution: bool = Field(default=True, description="临时子代理默认 true 继承主控代码沙箱；仅需纯文本检索时可显式设 false。")
     enable_subagent_delegation: bool = Field(
@@ -194,8 +215,9 @@ class MapSubagentsIn(BaseModel):
     )
     instruction_template: str = Field(
         min_length=1,
-        max_length=4000,
+        max_length=MAX_CHILD_INPUT_CHARS,
         description="子任务指令模板，支持 {item}、{index} 及条目字典键名占位符（如 {title}）。",
+        examples=["分析条目 {title} 并输出 JSON 摘要"],
     )
     role: str = Field(default="batch_worker", min_length=1, max_length=64, description="临时子代理角色标签（agent_id 为空时生效）。")
     agent_id: int | None = Field(default=None, gt=0, description="可选；指定系统专职 Agent ID 执行所有批处理条目。")
@@ -312,6 +334,27 @@ def _analyze_delivery_circuit_signals(results: Sequence[Mapping[str, Any]]) -> t
     return has_infra_or_cancelled, all_failed_or_cancelled
 
 
+def extract_delegation_capability_constraints(ctx: ToolContext) -> tuple[int | None, int | None]:
+    """从 AuthorizedInvocation.capability 约束中提取 `(max_subagent_budget, max_depth)` 收窄上限。"""
+    auth_inv = getattr(ctx.runtime, "authorized_invocation", None)
+    if auth_inv is None:
+        return None, None
+    cmap = auth_inv.capability.constraint_map()
+    raw_budget = cmap.get("max_subagent_budget")
+    cap_budget = (
+        max(0, int(raw_budget))
+        if isinstance(raw_budget, int) and not isinstance(raw_budget, bool)
+        else None
+    )
+    raw_depth = cmap.get("max_depth")
+    cap_depth = (
+        max(0, int(raw_depth))
+        if isinstance(raw_depth, int) and not isinstance(raw_depth, bool)
+        else None
+    )
+    return cap_budget, cap_depth
+
+
 async def _enforce_subagent_quotas(
     db: AsyncSession,
     parent: AgentRun,
@@ -319,10 +362,18 @@ async def _enforce_subagent_quotas(
     requested_count: int,
     run_settings: RunRuntimeSettings | None,
     same_container_clause: Callable[[AgentRun], Any],
+    capability_max_subagent_budget: int | None = None,
 ) -> None:
-    """校验单主轮与单人类轮次会话窗口累计子代理派生配额，超限时以 ModelRetry 拦截入队。"""
+    """校验单主轮与单人类轮次会话窗口累计子代理派生配额（严格遵守授权能力收窄的 max_subagent_budget），超限时以 ModelRetry 拦截入队。"""
+    if capability_max_subagent_budget is not None and int(capability_max_subagent_budget) <= 0:
+        raise ModelRetry(
+            "当前授权能力约束限制子代理预算为 0（max_subagent_budget=0），禁止派生任何子代理。"
+            "请勿继续委派，直接基于已有信息完成回复。"
+        )
     effective_run = run_settings if run_settings is not None else RunRuntimeSettings()
     max_per_turn = max(1, int(effective_run.max_subagents_per_turn))
+    if capability_max_subagent_budget is not None:
+        max_per_turn = min(max_per_turn, max(0, int(capability_max_subagent_budget)))
     max_per_window = max(1, int(effective_run.max_subagents_per_session_window))
 
     turn_spawned = int(
@@ -507,7 +558,7 @@ async def aggregate_map_subagents_results(
         if val_error is not None:
             record["validation_error"] = val_error
         if not is_valid:
-            record["raw_answer"] = raw_answer[:2000]
+            record["raw_answer"] = raw_answer
         records.append(record)
 
     jsonl_text = "\n".join(json.dumps(rec, ensure_ascii=False) for rec in records) or "{}"
@@ -638,7 +689,12 @@ def render_map_item_instruction(
             "输出格式强约束：请仅输出一个严格符合以下 JSON Schema 的合法 JSON 对象，不要包含额外解释性前后缀：\n"
             + json.dumps(output_schema, ensure_ascii=False)
         )
-    return "\n\n".join(parts)[:MAX_CHILD_INPUT_CHARS]
+    rendered_text = "\n\n".join(parts)
+    if len(rendered_text) > MAX_CHILD_INPUT_CHARS:
+        raise ValueError(
+            f"批处理条目 #{index + 1} 渲染后的子代理指令长度（{len(rendered_text)} 字符）超过上限（{MAX_CHILD_INPUT_CHARS} 字符），拒绝静默截断"
+        )
+    return rendered_text
 
 
 def build_delegation_tool(
@@ -669,7 +725,15 @@ def build_delegation_tool(
                 by_key = {item.request_key: item for item in existing}
                 dispatched = [by_key[k] for k in request_keys if k in by_key]
             else:
-                parent, actor = await deps.require_active_parent_run(db, ctx, lock=True, check_actor=True, error_detail="当前主运行已失效或不允许继续委派")
+                cap_budget, cap_depth = extract_delegation_capability_constraints(ctx)
+                parent, actor = await deps.require_active_parent_run(
+                    db,
+                    ctx,
+                    lock=True,
+                    check_actor=True,
+                    effective_max_depth=cap_depth,
+                    error_detail="当前主运行已失效或不允许继续委派",
+                )
                 assert actor is not None
                 circuit_reason = await deps.evaluate_delegation_circuit_breaker(db, parent)
                 if circuit_reason is not None:
@@ -689,6 +753,7 @@ def build_delegation_tool(
                         requested_count=len(tasks),
                         run_settings=ctx.settings.run,
                         same_container_clause=deps.same_run_container_clause,
+                        capability_max_subagent_budget=cap_budget,
                     )
                     bump_session_id, bump_project_id = parent.session_id, parent.project_id
                     req_ids = {t.agent_id for t in tasks if t.agent_id is not None}
@@ -778,6 +843,7 @@ def build_delegation_tool(
                                 run_settings=ctx.settings.run,
                                 model_tier=item.model_tier,
                                 tier_model_cache=tier_model_cache,
+                                max_delegation_depth_override=cap_depth,
                                 **sp_kw,
                             )
                         except (ValueError, RunConflictError, CustomException) as exc:
@@ -936,10 +1002,27 @@ def build_send_message_to_subagent_tool(context: ToolContext, *, deps: SubagentT
             if (existing := await db.scalar(select(AgentRun).where(AgentRun.parent_run_id == ctx.run_id, AgentRun.request_key == request_key))) is not None:
                 followup = existing
             else:
-                parent, actor = await deps.require_active_parent_run(db, ctx, lock=True, check_actor=True, error_detail="当前主运行已失效或不允许续接子代理")
+                cap_budget, cap_depth = extract_delegation_capability_constraints(ctx)
+                parent, actor = await deps.require_active_parent_run(
+                    db,
+                    ctx,
+                    lock=True,
+                    check_actor=True,
+                    effective_max_depth=cap_depth,
+                    error_detail="当前主运行已失效或不允许续接子代理",
+                )
                 assert actor is not None
                 circuit_reason = await deps.evaluate_delegation_circuit_breaker(db, parent)
                 if circuit_reason is None:
+                    if cap_budget is not None:
+                        await _enforce_subagent_quotas(
+                            db,
+                            parent,
+                            requested_count=1,
+                            run_settings=ctx.settings.run,
+                            same_container_clause=deps.same_run_container_clause,
+                            capability_max_subagent_budget=cap_budget,
+                        )
                     bump_session_id, bump_project_id = parent.session_id, parent.project_id
                     if not target_tid:
                         s = await db.get(AgentRun, target_run_id)
@@ -977,6 +1060,10 @@ def build_send_message_to_subagent_tool(context: ToolContext, *, deps: SubagentT
                     if passed_extra:
                         names = "、".join(f"/input/{getattr(a, 'filename', 'file')} (artifact_id={getattr(a, 'id', '')})" for a in passed_extra)
                         effective_msg = f"附加直通输入产物：{names}\n\n{cleaned_msg}"
+                    if len(effective_msg) > MAX_CHILD_INPUT_CHARS:
+                        raise ModelRetry(
+                            f"发送给子代理的追问指令长度（{len(effective_msg)} 字符）超过上限（{MAX_CHILD_INPUT_CHARS} 字符），拒绝静默截断"
+                        )
                     try:
                         sp = (
                             (await deps.load_valid_specialist(db, target.agent_id, actor.id, skip_invoke_check=(parent.space_id is not None)))[0]
@@ -990,7 +1077,7 @@ def build_send_message_to_subagent_tool(context: ToolContext, *, deps: SubagentT
                             actor_name=actor.username,
                             specialist=sp,
                             source_run=target,
-                            text_input=effective_msg[:MAX_CHILD_INPUT_CHARS],
+                            text_input=effective_msg,
                             request_key=request_key,
                             display_name=target.display_name or (sp.name if sp else "临时子代理"),
                             workspace_mode=target.workspace_mode,
@@ -1002,6 +1089,7 @@ def build_send_message_to_subagent_tool(context: ToolContext, *, deps: SubagentT
                             require_mcp_approval=None,
                             mcp_settings=ctx.settings.mcp,
                             run_settings=ctx.settings.run,
+                            max_delegation_depth_override=cap_depth,
                         )
                     except (ValueError, RunConflictError, CustomException) as exc:
                         raise ModelRetry(f"续接子代理对话失败：{exc.detail if isinstance(exc, CustomException) else exc}") from None
@@ -1172,11 +1260,13 @@ def build_map_subagents_tool(
                 by_key = {item.request_key: item for item in existing}
                 dispatched = [by_key[k] for k in request_keys if k in by_key]
             else:
+                cap_budget, cap_depth = extract_delegation_capability_constraints(ctx)
                 parent, actor = await deps.require_active_parent_run(
                     db,
                     ctx,
                     lock=True,
                     check_actor=True,
+                    effective_max_depth=cap_depth,
                     error_detail="当前主运行已失效或不允许发起批处理委派",
                 )
                 assert actor is not None
@@ -1194,6 +1284,7 @@ def build_map_subagents_tool(
                         requested_count=len(items),
                         run_settings=ctx.settings.run,
                         same_container_clause=deps.same_run_container_clause,
+                        capability_max_subagent_budget=cap_budget,
                     )
                     if parent.space_id is not None and requested_ws_mode == AgentWorkspaceMode.SHARED:
                         raise ModelRetry("协作空间内的批处理子代理不允许使用 shared 共享工作区，请使用 readonly 或 isolated")
@@ -1237,14 +1328,14 @@ def build_map_subagents_tool(
                             explicit_ids=item_art_ids,
                             base_artifacts=base_arts,
                         )
-                        rendered_input = render_map_item_instruction(
-                            template,
-                            entry,
-                            idx,
-                            output_schema=output_schema,
-                            passed_artifacts=passed_extra,
-                        )
                         try:
+                            rendered_input = render_map_item_instruction(
+                                template,
+                                entry,
+                                idx,
+                                output_schema=output_schema,
+                                passed_artifacts=passed_extra,
+                            )
                             if specialist is not None and specialist_card is not None:
                                 mode = deps.resolve_child_workspace_mode(
                                     is_specialist=True,
@@ -1271,6 +1362,7 @@ def build_map_subagents_tool(
                                     run_settings=ctx.settings.run,
                                     model_tier=model_tier,
                                     tier_model_cache=tier_model_cache,
+                                    max_delegation_depth_override=cap_depth,
                                     specialist=specialist,
                                     display_name=f"{specialist.name} #{idx + 1}",
                                 )
@@ -1302,6 +1394,7 @@ def build_map_subagents_tool(
                                     run_settings=ctx.settings.run,
                                     model_tier=model_tier,
                                     tier_model_cache=tier_model_cache,
+                                    max_delegation_depth_override=cap_depth,
                                     source_run=parent,
                                     adhoc_prompt=prompt,
                                     adhoc_caps=caps,
@@ -1389,6 +1482,7 @@ def make_delegation_spec(
     effect: ToolEffect = ToolEffect.READ,
     prompt_fragment: str | None = None,
     exclusive_scope: Literal["turn", "action"] | None = "action",
+    action_domain: ToolActionDomain = ToolActionDomain.CONTROL_PLANE,
 ) -> ToolSpec:
     return build_tool_spec(
         ToolDefinition(
@@ -1402,7 +1496,7 @@ def make_delegation_spec(
             consumes_tool_budget=False,
             uses_execution_slot=False,
             exclusive_scope=exclusive_scope,
-            action_domain=ToolActionDomain.CONTROL_PLANE,
+            action_domain=action_domain,
         ),
         factory=fn,
         enabled=lambda cur: cur.id == run_id,
@@ -1464,6 +1558,7 @@ class SubagentDelegationToolSource:
                 facts=policy_facts,
                 access_tier=access_tier,
                 prompt_fragment=frag,
+                action_domain=ToolActionDomain.ORCHESTRATION_DISPATCH,
             ),
             make_delegation_spec(
                 run.id,
@@ -1480,6 +1575,7 @@ class SubagentDelegationToolSource:
                 run=run,
                 facts=policy_facts,
                 access_tier=access_tier,
+                action_domain=ToolActionDomain.ORCHESTRATION_DISPATCH,
             ),
             make_delegation_spec(
                 run.id,
@@ -1516,5 +1612,6 @@ class SubagentMapToolSource:
                 run=run,
                 facts=getattr(context, "policy_facts", None),
                 access_tier=getattr(context, "access_tier", None),
+                action_domain=ToolActionDomain.ORCHESTRATION_DISPATCH,
             ),
         )

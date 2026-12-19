@@ -58,6 +58,7 @@ from app.services.sessions.execution import create_session_run
 from app.services.auth.approvals import session_policy_output
 
 __all__ = [
+    "RESERVED_CLIENT_REQUEST_KEY_PREFIXES",
     "build_session_blackboard_out",
     "inherited_messages",
     "list_session_files",
@@ -68,7 +69,31 @@ __all__ = [
     "register_session_blackboard_plugin",
     "submit_session_run",
     "submit_subagent_run",
+    "validate_client_request_key",
 ]
+
+RESERVED_CLIENT_REQUEST_KEY_PREFIXES: tuple[str, ...] = (
+    "ws_task_notify:",
+    "ws_task:",
+    "sub:",
+    "submsg:",
+    "map:",
+    "handoff:",
+    "auto:",
+)
+
+
+def validate_client_request_key(request_key: str) -> str:
+    """校验外部 HTTP 客户端传入的 Idempotency-Key / request_key，禁止仿冒内部系统保留前缀。"""
+    cleaned = (request_key or "").strip()
+    lowered = cleaned.lower()
+    if any(lowered.startswith(prefix) for prefix in RESERVED_CLIENT_REQUEST_KEY_PREFIXES):
+        raise CustomException(
+            status_code=422,
+            custom_code=10006,
+            detail="Idempotency-Key / request_key 不允许使用系统保留内部前缀",
+        )
+    return cleaned
 
 
 async def inherited_messages(db: AsyncSession, session_id: str, owner_id: int) -> list[dict]:
@@ -702,9 +727,10 @@ async def submit_session_run(
     redis_enabled: bool = False,
 ) -> StreamingResponse | RunOut:
     """领域原生对话提交：Accept: text/event-stream 直接开 SSE 流，否则返回 RunOut。"""
+    validated_key = validate_client_request_key(idempotency_key)
     draft = SessionRunCreateIn(
         **body.model_dump(),
-        request_key=idempotency_key,
+        request_key=validated_key,
         expected_session_version=expected_session_version,
     )
     run = await create_session_run(
@@ -753,13 +779,14 @@ async def submit_subagent_run(
     redis_enabled: bool = False,
 ) -> StreamingResponse | RunOut:
     """用户在子代理线程内直接发起新一轮对话：Accept: text/event-stream 直接开 SSE 流，否则返回 RunOut。"""
+    validated_key = validate_client_request_key(idempotency_key)
     run = await create_user_subagent_run(
         db,
         session,
         thread_id,
         body,
         actor,
-        idempotency_key=idempotency_key,
+        idempotency_key=validated_key,
         artifact_settings=artifact_settings,
         mcp_settings=mcp_settings,
         run_settings=run_settings,

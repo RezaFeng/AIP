@@ -854,7 +854,8 @@ async def test_dag_plan_store_workspace_notify_and_session_digest_contract(tmp_p
                 )
             )
             assert ws_inbox is not None
-            assert ws_inbox.payload["answer_preview"] == "季度数据整理完成"
+            assert ws_inbox.payload["answer"] == "季度数据整理完成"
+            assert ws_inbox.payload["truncated"] is False
 
         # 3) sessions/service.py SpaceTopicSessionSummary + update_session_reply_digest 契约
         space_id = str(uuid4())

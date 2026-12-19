@@ -895,7 +895,8 @@ async def test_p1_04_legacy_workspace_task_delivery_compat_and_drain_query(tmp_p
             )
             assert len(events_a) == 1
             assert events_a[0].source_kind == INBOX_SOURCE_WORKSPACE_TASK_TERMINAL
-            assert events_a[0].payload["answer_preview"] == "旧格式任务A完成成果"
+            assert events_a[0].payload["answer"] == "旧格式任务A完成成果"
+            assert events_a[0].payload["truncated"] is False
             assert await count_legacy_workspace_task_deliveries(db) == 1
 
         # 2) 已取消会话（cancel_epoch=1）：任务 B 完成 -> 收件箱 0 条不复活，且存量排空归零

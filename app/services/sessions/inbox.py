@@ -16,6 +16,7 @@ from sqlalchemy import and_, exists, not_, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.core.context_budget import DEFAULT_CONTEXT_WINDOW, estimate_tokens
 from app.core.custom_exception import CustomException
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.model import ModelThinkingMode
@@ -75,7 +76,6 @@ INBOX_SOURCE_EXTERNAL_SIGNAL = "external_signal"
 INBOX_DEFAULT_COALESCE_SECONDS = 2.5
 INBOX_CLAIM_LEASE_SECONDS = WorkerSettings().job_lease_seconds
 INBOX_MAX_BATCH_SIZE = 50
-_MAX_ENVELOPE_CHARS = 28_000
 
 
 def _build_inbox_lease_token(worker_id: str) -> str:
@@ -208,13 +208,21 @@ async def enqueue_session_inbox_event(
 
 
 def format_inbox_event_summary(event: SessionInboxEvent) -> str:
-    """将单条收件箱事件格式化为人类与模型均易读的结构化摘要文本。"""
+    """将单条收件箱事件无损格式化为人类与模型均易读的结构化摘要文本（保留全文/交付物指针与 100% 交付物清单）。"""
     payload = event.payload if isinstance(event.payload, dict) else {}
     kind = event.source_kind
     src_id = event.source_run_id or str(payload.get("run_id") or "")
     label = str(payload.get("name") or payload.get("task") or payload.get("topic_title") or "后台任务").strip()
     state = str(payload.get("state") or "").strip()
-    preview = str(payload.get("answer_preview") or payload.get("summary") or payload.get("reason") or "").strip()
+    answer = str(
+        payload.get("answer")
+        or payload.get("answer_preview")
+        or payload.get("summary")
+        or payload.get("reason")
+        or ""
+    ).strip()
+    full_art_id = str(payload.get("full_output_artifact_id") or "").strip()
+    full_art_name = str(payload.get("full_output_filename") or "").strip()
     artifacts = payload.get("artifacts") if isinstance(payload.get("artifacts"), list) else []
 
     if kind == INBOX_SOURCE_SUBAGENT_TERMINAL:
@@ -229,12 +237,16 @@ def format_inbox_event_summary(event: SessionInboxEvent) -> str:
         header = f"[外部事件信号:{kind}] {label}" + (f" (run_id={src_id})" if src_id else "")
 
     lines = [header]
-    if preview:
-        lines.append(f"摘要：{preview[:1200]}")
+    if answer:
+        lines.append(f"答复内容：\n{answer}")
+    if full_art_id:
+        lines.append(
+            f"完整输出交付物：{full_art_name or full_art_id}（artifact_id={full_art_id}，可通过 /input/{full_art_name or full_art_id} 或产物读取接口查阅全文）"
+        )
     if artifacts:
         art_parts = [
             f"{a.get('filename', 'file')}(artifact_id={a.get('artifact_id', '')})"
-            for a in artifacts[:8]
+            for a in artifacts
             if isinstance(a, Mapping)
         ]
         if art_parts:
@@ -242,22 +254,50 @@ def format_inbox_event_summary(event: SessionInboxEvent) -> str:
     return "\n".join(lines)
 
 
+def _format_inbox_event_block(index: int, ev: SessionInboxEvent) -> str:
+    block_lines = [f"{index}. {format_inbox_event_summary(ev)}"]
+    if ev.payload:
+        raw_json = json.dumps(ev.payload, ensure_ascii=False)
+        block_lines.append(f"   结构化载荷：{raw_json}")
+    return "\n".join(block_lines)
+
+
 def format_inbox_wakeup_envelope(events: Sequence[SessionInboxEvent]) -> str:
-    """将同波次合并认领的多条收件箱事件封装为结构化续接信封，供自动派生的 reactive_wakeup 主运行直接消费。"""
+    """将同波次合并认领的多条收件箱事件无损封装为结构化续接信封，严禁半截破坏 JSON 或硬截断。"""
     lines = [
         f"[系统反应式收件箱合并唤醒] 共收到 {len(events)} 条已到达的异步事件，请综合以下最新进展向用户汇报或推进后续计划：",
         "",
     ]
     for idx, ev in enumerate(events, start=1):
-        lines.append(f"{idx}. {format_inbox_event_summary(ev)}")
-        if ev.payload:
-            raw_json = json.dumps(ev.payload, ensure_ascii=False)
-            if len(raw_json) <= 1500:
-                lines.append(f"   结构化载荷：{raw_json}")
-    text = "\n".join(lines)
-    if len(text) > _MAX_ENVELOPE_CHARS:
-        return text[: _MAX_ENVELOPE_CHARS - 32] + "\n...[收件箱事件过长已截断]"
-    return text
+        lines.append(_format_inbox_event_block(idx, ev))
+    return "\n".join(lines)
+
+
+def pack_inbox_wakeup_events(
+    events: Sequence[SessionInboxEvent],
+    *,
+    max_tokens: int | None = None,
+) -> tuple[list[SessionInboxEvent], list[SessionInboxEvent], str]:
+    """按上下文容量预算整条装填收件箱事件；超出容量时将剩余未确认事件留待下一轮投递，绝不截断破坏结构化载荷。"""
+    if not events:
+        return [], [], ""
+    if max_tokens is None or max_tokens <= 0:
+        selected = list(events)
+        return selected, [], format_inbox_wakeup_envelope(selected)
+
+    selected: list[SessionInboxEvent] = []
+    deferred: list[SessionInboxEvent] = []
+    header_overhead = 64
+    used_tokens = header_overhead
+    for ev in events:
+        block = _format_inbox_event_block(len(selected) + 1, ev)
+        block_tokens = estimate_tokens(block) + 8
+        if selected and used_tokens + block_tokens > max_tokens:
+            deferred.append(ev)
+            continue
+        selected.append(ev)
+        used_tokens += block_tokens
+    return selected, deferred, format_inbox_wakeup_envelope(selected)
 
 
 async def peek_running_inbox_events(db: AsyncSession, run: AgentRun) -> list[dict[str, Any]]:
@@ -566,8 +606,12 @@ async def _mark_claimed_batch(
     state: str,
     consumed_by_run_id: str | None = None,
     retry_delay_seconds: float | None = None,
+    event_ids: Sequence[str] | None = None,
     now: datetime,
 ) -> None:
+    target_ids = tuple(event_ids) if event_ids is not None else batch.event_ids
+    if not target_ids:
+        return
     values: dict[str, Any] = {
         "state": state,
         "lease_token": None,
@@ -581,7 +625,7 @@ async def _mark_claimed_batch(
     await db.execute(
         update(SessionInboxEvent)
         .where(
-            SessionInboxEvent.id.in_(batch.event_ids),
+            SessionInboxEvent.id.in_(target_ids),
             SessionInboxEvent.state == INBOX_STATE_CLAIMED,
             SessionInboxEvent.lease_token == batch.lease_token,
             SessionInboxEvent.is_deleted == 0,
@@ -767,8 +811,21 @@ async def execute_session_inbox_wakeup(
                 run_model_timeout = active_run_settings.agent_default_model_timeout_seconds
                 run_tool_timeout = active_run_settings.agent_default_tool_timeout_seconds
 
-            envelope = format_inbox_wakeup_envelope(events)
-            batch_hash = sha256(",".join(sorted(ev.id for ev in events)).encode("utf-8")).hexdigest()[:24]
+            effective_window = (
+                int(model.context_window)
+                if model.context_window is not None and int(model.context_window) > 0
+                else DEFAULT_CONTEXT_WINDOW
+            )
+            output_reserve = min(int(run_max_output_tokens or 4096), max(1, effective_window // 2))
+            envelope_token_budget = max(
+                2048,
+                effective_window - output_reserve - estimate_tokens(run_system_prompt) - 1024,
+            )
+            delivered_events, deferred_events, envelope = pack_inbox_wakeup_events(
+                events,
+                max_tokens=envelope_token_budget,
+            )
+            batch_hash = sha256(",".join(sorted(ev.id for ev in delivered_events)).encode("utf-8")).hexdigest()[:24]
             request_key = f"inbox:{session.thread_id[:24]}:{batch_hash}"
 
             try:
@@ -826,10 +883,20 @@ async def execute_session_inbox_wakeup(
             await _mark_claimed_batch(
                 db,
                 batch,
+                event_ids=[ev.id for ev in delivered_events],
                 state=INBOX_STATE_CONSUMED,
                 consumed_by_run_id=created_run.id,
                 now=now,
             )
+            if deferred_events:
+                await _mark_claimed_batch(
+                    db,
+                    batch,
+                    event_ids=[ev.id for ev in deferred_events],
+                    state=INBOX_STATE_PENDING,
+                    retry_delay_seconds=0.0,
+                    now=now,
+                )
             queue_run_notification(db, created_run.id)
             queue_worker_wakeup(db, "reactive_wakeup_created")
             signals = pop_post_commit_signals(db)

@@ -139,7 +139,6 @@ from app.services.spaces.timeline import (
 )
 
 SPACE_PLUGIN_NAME = "collab_spaces"
-_CONTEXT_MESSAGE_MAX_CHARS = 3000
 _TIMELINE_PAGE_SIZE = 128
 _SPACE_REDIS_ENABLED: PluginSlot[bool] = PluginSlot("spaces.hooks.redis_enabled", default=False)
 _SPACE_MAX_INPUT_BYTES_SLOT: PluginSlot[int] = PluginSlot(
@@ -357,7 +356,7 @@ async def _load_space_timeline_lines(
                 who = str((msg.payload or {}).get("automation_name") or "群自动任务")
             else:
                 who = "系统"
-            snippet = (msg.content or "").strip()[:_CONTEXT_MESSAGE_MAX_CHARS]
+            snippet = (msg.content or "").strip()
             if not snippet:
                 continue
             rendered_newest_first.append(f"[#{msg.seq}] {who}: {snippet}")
@@ -622,11 +621,17 @@ async def _space_run_context_provider(
 
     docs: list[ContextDocumentItem] = []
     if space.context_prompt and space.context_prompt.strip():
+        space_ctx_content = space.context_prompt.strip()
         docs.append(
             ContextDocumentItem(
                 source="collab_space_context",
                 title=f"协作空间背景：{space.title}",
-                content=space.context_prompt.strip()[:4000],
+                content=space_ctx_content,
+                fragment_id=f"space:{space.id}:context_prompt:{run.id}",
+                source_version=f"ctx:{len(space_ctx_content)}",
+                visibility_scope=vis_scope,
+                layer="L4",
+                estimated_tokens=estimate_tokens(space_ctx_content),
             )
         )
 
