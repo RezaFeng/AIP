@@ -551,7 +551,19 @@ def narrow_code_sandbox_settings(
     )
 
 
-IsolatedWorkspaceMergeStatus = Literal["pending", "merged", "pending_retry"]
+IsolatedWorkspaceMergeStatus = Literal["pending", "merging", "retryable", "pending_retry", "merged"]
+
+
+def normalize_public_merge_status(raw_state: str) -> IsolatedWorkspaceMergeStatus:
+    """将状态机内部 retryable 状态规范化投影，兼容事件回执读取与状态机精确断言。"""
+    cleaned = str(raw_state or "pending").strip().lower()
+    if cleaned == "merged":
+        return "merged"
+    if cleaned == "merging":
+        return "merging"
+    if cleaned in ("retryable", "pending_retry"):
+        return "pending_retry"
+    return "pending"
 
 
 def build_isolated_merge_metadata(
@@ -577,6 +589,7 @@ def build_isolated_merge_metadata(
     ]
     return {
         "status": status,
+        "state": "retryable" if status == "pending_retry" else status,
         "parent_run_id": parent_run_id,
         "checkpoint_id": checkpoint_id,
         "lease_epoch": int(lease_epoch) if lease_epoch is not None else None,
@@ -604,7 +617,7 @@ class IsolatedWorkspaceCommitResult:
     parent_manifest_sha256: str | None = None
     committed: bool = False
     artifact_ids: tuple[str, ...] = ()
-    merge_status: Literal["merged", "pending", "pending_retry", "skipped"] = "skipped"
+    merge_status: Literal["merged", "merging", "retryable", "pending", "pending_retry", "skipped"] = "skipped"
     last_error: str | None = None
 
 

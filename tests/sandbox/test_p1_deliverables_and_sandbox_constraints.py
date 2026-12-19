@@ -518,7 +518,7 @@ async def test_p1_01_transient_parent_merge_failure_records_pending_retry_and_re
             )
             assert reconciled_again == []
 
-            # --- 子任务 B：进入 pending_retry 后，父工作区下次读取自动对账恢复 ---
+            # --- 子任务 B：进入 pending_retry 后，普通文件读取绝不隐式触发数据库历史补偿，须经显式一致性屏障或后台对账恢复 ---
             child_b, cap_b, cp_b = await _setup_completed_child("retry_auto.md", b"child-report-b")
             monkeypatch.setattr(sandbox_ws_mod, "commit_deliverable_blobs_to_parent_workspace", _fail_once)
             with pytest.raises(OSError, match="parent storage temporarily busy"):
@@ -533,7 +533,11 @@ async def test_p1_01_transient_parent_merge_failure_records_pending_retry_and_re
                 )
             monkeypatch.setattr(sandbox_ws_mod, "commit_deliverable_blobs_to_parent_workspace", orig_commit_blobs)
 
-            # 父工作区下次读取直接触发自动对账并读到已提交的不可变内容
+            # 普通读取无隐式补偿副作用
+            with pytest.raises(FileNotFoundError):
+                await parent_ws.read_bytes("/workspace/output/retry_auto.md")
+            # 父运行恢复一致性屏障 / 后台补偿显式同步后，读到已提交的不可变内容
+            await parent_be.synchronize_pending_child_merges()
             assert await parent_ws.read_bytes("/workspace/output/retry_auto.md") == b"child-report-b"
             async with sessions() as db:
                 ev_b = await db.scalar(
@@ -1455,6 +1459,10 @@ async def test_adv_defect4_pending_crash_same_session_reconcile_python_and_manag
                 assert ev is not None and isinstance(ev.details, dict)
                 assert ev.details["isolated_workspace_merge"]["status"] == "pending"
 
+            # 普通文件读取保持纯粹无副作用（不隐式扫描历史或改写父目录）
+            with pytest.raises(FileNotFoundError):
+                await run1_ws.read_bytes("/workspace/output/crash_pending.md")
+            await run1_be.synchronize_pending_child_merges()
             assert await run1_ws.read_bytes("/workspace/output/crash_pending.md") == b"crash-safe-bytes"
             async with sessions() as db:
                 ev_after = await db.scalar(
@@ -1466,7 +1474,7 @@ async def test_adv_defect4_pending_crash_same_session_reconcile_python_and_manag
                 assert ev_after is not None and isinstance(ev_after.details, dict)
                 assert ev_after.details["isolated_workspace_merge"]["status"] == "merged"
 
-            # --- 场景 2：Run 1 的后台隔离子代理（pending + pending_retry）在同会话 Run 2 执行 execute_python 时对账 ---
+            # --- 场景 2：Run 1 的后台隔离子代理（pending + retryable）经同会话 Run 2 显式恢复屏障 / 后台补偿对账（O(U) 部分索引） ---
             bg_pending, _ = await _create_crashed_pending_child(run1, "bg_from_run1_pending.md", b"bg-pending-payload")
             bg_retry, _ = await _create_crashed_pending_child(run1, "bg_from_run1_retry.md", b"bg-retry-payload")
             await workspace_tools.mark_isolated_workspace_merge_pending_retry(
@@ -1485,7 +1493,14 @@ async def test_adv_defect4_pending_crash_same_session_reconcile_python_and_manag
             run2 = await _seed_run(sessions, thread_id="t-root", workspace_mode=AgentWorkspaceMode.SHARED.value)
             assert run2.id != run1.id
 
-            # Run 2 直接调用 execute_python（未先走 SandboxWorkspaceBackend）：必须在 acquire 前对账合入
+            # 普通 execute_python / read_bytes 不再隐式触发历史补偿；显式在父任务准备屏障调用 reconcile_pending_isolated_workspace_commits
+            await workspace_tools.reconcile_pending_isolated_workspace_commits(
+                sessions,
+                parent_run=run2,
+                manager=manager,
+                settings=settings,
+                include_pending=True,
+            )
             py_ctx2 = ToolContext(
                 sessions=sessions,
                 run_id=run2.id,
@@ -1503,10 +1518,13 @@ async def test_adv_defect4_pending_crash_same_session_reconcile_python_and_manag
             assert (run2_ws_dir / "output" / "bg_from_run1_retry.md").read_bytes() == b"bg-retry-payload"
             assert not (run2_ws_dir / "output" / "grandchild_only.md").exists()
 
-            # 同会话 Run 2 通过工作区读取也能对账 Run 1 后续完成的后台子代理
+            # 同会话后续完成的后台子代理经显式一致性屏障对账合入，普通读取不越界写盘
             bg_read, _ = await _create_crashed_pending_child(run1, "bg_from_run1_ws_read.md", b"bg-ws-read-payload")
             run2_be = SandboxWorkspaceBackend(manager=manager, sessions=sessions, run=run2, settings=settings)
             run2_ws = wrap_run_workspace(run2_be)
+            with pytest.raises(FileNotFoundError):
+                await run2_ws.read_bytes("/workspace/output/bg_from_run1_ws_read.md")
+            await run2_be.synchronize_pending_child_merges()
             assert await run2_ws.read_bytes("/workspace/output/bg_from_run1_ws_read.md") == b"bg-ws-read-payload"
             async with sessions() as db:
                 ev_bg_read = await db.scalar(

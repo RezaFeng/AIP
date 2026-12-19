@@ -74,6 +74,7 @@ from app.services.runtime.finalization import (
 from app.services.runtime.interrupts import persist_interrupt
 from app.services.runtime.lifecycle import resume_interrupted_run
 from app.services.runtime.recovery import reconcile_checkpoint
+from app.services.sandbox.workspace import reconcile_pending_isolated_workspace_commits
 from app.services.runtime.steps import (
     HarnessDeps,
     PreparedExecution as PreparedExecution,
@@ -360,6 +361,15 @@ async def prepare_run_context(
                 attempt,
                 "attachment_unavailable",
                 redis_enabled=active_settings.run.redis_enabled,
+            )
+
+    if run.space_id is None:
+        with suppress(Exception):
+            await reconcile_pending_isolated_workspace_commits(
+                sessions,
+                parent_run=run,
+                settings=active_settings,
+                include_pending=True,
             )
 
     context_messages: list[ModelRequest] = []

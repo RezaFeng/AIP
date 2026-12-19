@@ -32,6 +32,7 @@ from app.core.settings import AppSettings
 from app.core.tenant import TenantScopeMode, get_tenant_scope, tenant_scope
 from app.models.run import AgentRun
 from app.services.artifacts.codecs import (
+    ArtifactQuotaExceededError,
     ArtifactValidationError,
     generated_max_bytes,
     is_generated_filename_allowed,
@@ -706,6 +707,9 @@ async def _publish_single_workspace_file(
             checkpoint_id=checkpoint_id,
             expected_lease_epoch=int(getattr(run, "lease_epoch", 0) or 0),
             precomputed_stat=precomputed_stat,
+            max_single_bytes=publish_limits.max_single_bytes if publish_limits is not None else None,
+            max_total_bytes=publish_limits.max_total_bytes if publish_limits is not None else None,
+            max_file_count=publish_limits.max_file_count if publish_limits is not None else None,
             settings=active.artifact,
             redis_enabled=active.run.redis_enabled,
         )
@@ -809,43 +813,6 @@ async def publish_workspace_output_deliverables(
     if not files:
         return []
 
-    prior_digests: set[tuple[str, str]] = set()
-    same_run_ready_map: dict[tuple[str, str], dict[str, Any]] = {}
-    try:
-        async with sessions() as db:
-            prior_digests = await list_published_deliverable_digests(
-                db,
-                owner_id=run.owner_id,
-                session_id=run.session_id,
-                space_id=run.space_id,
-                thread_id=run.thread_id,
-                exclude_run_id=run.id,
-                isolated_workspace=isolated_workspace,
-            )
-            same_run_ready_map = await list_run_ready_deliverables_by_source(
-                db,
-                run_id=run.id,
-                owner_id=run.owner_id,
-            )
-    except Exception as exc:
-        logger.opt(exception=exc).warning("查询历史交付物摘要失败，降级为跳过跨轮去重 run_id={} err={}", run.id, type(exc).__name__)
-    prior_source_paths = {sp for sp, _ in prior_digests}
-    same_run_ready_sources = {sp for sp, _ in same_run_ready_map}
-
-    active = settings if settings is not None else AppSettings()
-    publish_limits = await resolve_effective_artifact_publish_limits(
-        sessions,
-        run,
-        settings=active,
-        policy_facts=policy_facts,
-    )
-    cumulative_bytes = sum(int(item.get("byte_size") or 0) for item in same_run_ready_map.values())
-    cumulative_count = len(same_run_ready_map)
-
-    used_names: set[str] = set()
-    published: list[dict[str, Any]] = []
-    output_prefix = f"{WORKSPACE_OUTPUT_DIR}/"
-
     def _record_skipped(entry_obj: FileEntry, size_val: int | None, reason: str, *, classification: str = "skippable") -> None:
         if skipped_out is not None:
             skipped_out.append(
@@ -857,6 +824,57 @@ async def publish_workspace_output_deliverables(
                     "classification": classification,
                 }
             )
+
+    # 1) 可选跨轮历史去重查询：仅优化重复输出跳过，查询临时故障允许软降级为空集（绝不影响当前配额强校验）
+    prior_digests: set[tuple[str, str]] = set()
+    try:
+        async with sessions() as db:
+            prior_digests = await list_published_deliverable_digests(
+                db,
+                owner_id=run.owner_id,
+                session_id=run.session_id,
+                space_id=run.space_id,
+                thread_id=run.thread_id,
+                exclude_run_id=run.id,
+                isolated_workspace=isolated_workspace,
+            )
+    except Exception as exc:
+        logger.opt(exception=exc).warning("查询历史交付物摘要失败，降级为跳过跨轮去重 run_id={} err={}", run.id, type(exc).__name__)
+    prior_source_paths = {sp for sp, _ in prior_digests}
+
+    # 2) 强制当前运行已用额度与租户/能力强制策略查询：Fail-Closed，无法确认时立即停止新增发布，绝不按空用量或放大权限继续
+    active = settings if settings is not None else AppSettings()
+    try:
+        async with sessions() as db:
+            same_run_ready_map = await list_run_ready_deliverables_by_source(
+                db,
+                run_id=run.id,
+                owner_id=run.owner_id,
+            )
+        publish_limits = await resolve_effective_artifact_publish_limits(
+            sessions,
+            run,
+            settings=active,
+            policy_facts=policy_facts,
+        )
+    except Exception as exc:
+        logger.opt(exception=exc).error(
+            "查询当前已用交付配额或租户强制策略失败，失败关闭停止新增自动发布 run_id={} err={}",
+            run.id,
+            type(exc).__name__,
+        )
+        for entry in files:
+            if entry.path.startswith(f"{WORKSPACE_OUTPUT_DIR}/"):
+                _record_skipped(entry, entry.size, "无法确认当前交付物已使用配额或租户策略，已停止新增发布")
+        return []
+
+    same_run_ready_sources = {sp for sp, _ in same_run_ready_map}
+    cumulative_bytes = sum(int(item.get("byte_size") or 0) for item in same_run_ready_map.values())
+    cumulative_count = len(same_run_ready_map)
+
+    used_names: set[str] = set()
+    published: list[dict[str, Any]] = []
+    output_prefix = f"{WORKSPACE_OUTPUT_DIR}/"
 
     for entry in files:
         if not entry.path.startswith(output_prefix):
@@ -904,8 +922,8 @@ async def publish_workspace_output_deliverables(
                     already_published_in_run=already_published_in_run,
                 ),
             )
-        except ArtifactValidationError as exc:
-            logger.warning("自动发布工作区交付物校验失败 run_id={} path={} reason={}", run.id, entry.path, exc)
+        except (ArtifactValidationError, ArtifactQuotaExceededError) as exc:
+            logger.warning("自动发布工作区交付物校验或配额拦截 run_id={} path={} reason={}", run.id, entry.path, exc)
             _record_skipped(entry, entry.size, str(exc))
             continue
         except (FileNotFoundError, IsADirectoryError, PermissionError, OSError, SandboxExecutionError) as exc:
@@ -1164,7 +1182,7 @@ def present_files_tool(context: ToolContext) -> Tool[Any]:
                     cumulative_count=cumulative_count,
                     max_file_bytes_override=single_file_cap,
                 )
-            except ArtifactValidationError as exc:
+            except (ArtifactValidationError, ArtifactQuotaExceededError) as exc:
                 reason = str(exc)
                 if "同名生成文件内容冲突" in reason:
                     reason = f"{reason}（本轮已发布过同名交付物，如需发布更新版本请另存为新文件名后重试）"

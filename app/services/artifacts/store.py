@@ -181,6 +181,53 @@ async def enforce_owner_quota(
         raise ArtifactQuotaExceededError("文件数量或存储容量超过用户配额")
 
 
+async def _enforce_run_deliverable_limits_in_tx(
+    db: AsyncSession,
+    *,
+    run_id: str,
+    owner_id: int,
+    single_file_bytes: int,
+    add_count: int,
+    add_bytes: int,
+    max_single_bytes: int | None = None,
+    max_total_bytes: int | None = None,
+    max_file_count: int | None = None,
+    exclude_artifact_id: str | None = None,
+) -> None:
+    """在已持配额锁与 AgentRun 行锁的数据库提交事务内，终审租户/主体/委托能力收窄后的交付物单文件、总大小与文件数量配额。"""
+    if max_single_bytes is not None and single_file_bytes > int(max_single_bytes):
+        raise ArtifactQuotaExceededError(f"交付文件超过能力单文件大小配额上限（{int(max_single_bytes)} B）")
+    if max_total_bytes is None and max_file_count is None:
+        return
+    now = shanghai_now(naive=True)
+    conds: list[Any] = [
+        Artifact.run_id == run_id,
+        Artifact.owner_id == owner_id,
+        Artifact.source == ArtifactOrigin.GENERATED,
+        Artifact.visibility == ArtifactVisibility.DELIVERABLE.value,
+        Artifact.state.in_((ArtifactState.READY, ArtifactState.PENDING)),
+        Artifact.status == 1,
+        Artifact.is_deleted == 0,
+        or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
+    ]
+    if exclude_artifact_id is not None:
+        conds.append(Artifact.id != exclude_artifact_id)
+    row = (
+        await db.execute(
+            select(
+                func.count(Artifact.id),
+                func.coalesce(func.sum(Artifact.byte_size), 0),
+            ).where(*conds)
+        )
+    ).one()
+    live_count = int(row[0] or 0)
+    live_bytes = int(row[1] or 0)
+    if max_file_count is not None and live_count + add_count > int(max_file_count):
+        raise ArtifactQuotaExceededError(f"本轮累计交付文件数超过配额上限（上限 {int(max_file_count)} 个）")
+    if max_total_bytes is not None and live_bytes + add_bytes > int(max_total_bytes):
+        raise ArtifactQuotaExceededError(f"本轮累计交付物总大小超过配额上限（上限 {int(max_total_bytes)} B）")
+
+
 async def _cleanup_uncommitted_blob(
     key: str,
     *,
@@ -1253,14 +1300,21 @@ async def _stage_generated_artifact_core(
     action_id: str | None = None,
     checkpoint_id: str | None = None,
     expected_lease_epoch: int | None = None,
+    max_single_bytes: int | None = None,
+    max_total_bytes: int | None = None,
+    max_file_count: int | None = None,
     settings: ArtifactStorageSettings | None = None,
     redis_enabled: bool = False,
 ) -> Artifact:
     active = settings if settings is not None else ArtifactStorageSettings()
     limit = generated_max_bytes(active)
+    if max_single_bytes is not None:
+        limit = min(limit, max(0, int(max_single_bytes)))
     if not is_generated_filename_allowed(filename) or len(filename) > 120:
         raise ArtifactValidationError("生成文件格式不支持或文件名超过 120 字符")
     if byte_size <= 0 or byte_size > limit:
+        if max_single_bytes is not None and byte_size > max(0, int(max_single_bytes)):
+            raise ArtifactQuotaExceededError(f"交付文件超过单文件大小配额上限（{int(max_single_bytes)} B）")
         raise ArtifactValidationError(f"生成文件为空或超过 {limit // (1024 * 1024)} MiB")
     publication_key = build_publication_key(
         filename,
@@ -1374,6 +1428,19 @@ async def _stage_generated_artifact_core(
                     delta_bytes = byte_size - current_existing.byte_size
                     if delta_bytes > 0:
                         await enforce_owner_quota(db, owner_id, add_count=0, add_bytes=delta_bytes, settings=active)
+                    if visibility == ArtifactVisibility.DELIVERABLE:
+                        await _enforce_run_deliverable_limits_in_tx(
+                            db,
+                            run_id=run_id,
+                            owner_id=owner_id,
+                            single_file_bytes=byte_size,
+                            add_count=0,
+                            add_bytes=byte_size,
+                            max_single_bytes=max_single_bytes,
+                            max_total_bytes=max_total_bytes,
+                            max_file_count=max_file_count,
+                            exclude_artifact_id=current_existing.id,
+                        )
                     replaced_storage_key = current_existing.storage_key
                     current_existing.media_type = media_type
                     current_existing.byte_size = byte_size
@@ -1390,6 +1457,18 @@ async def _stage_generated_artifact_core(
                 if publish_ready and active.retention_days < 1:
                     raise ArtifactValidationError("文件保留期限配置不允许继续保存")
                 await enforce_owner_quota(db, owner_id, add_count=1, add_bytes=byte_size, settings=active)
+                if visibility == ArtifactVisibility.DELIVERABLE:
+                    await _enforce_run_deliverable_limits_in_tx(
+                        db,
+                        run_id=run_id,
+                        owner_id=owner_id,
+                        single_file_bytes=byte_size,
+                        add_count=1,
+                        add_bytes=byte_size,
+                        max_single_bytes=max_single_bytes,
+                        max_total_bytes=max_total_bytes,
+                        max_file_count=max_file_count,
+                    )
                 artifact = Artifact(
                     id=str(uuid4()),
                     owner_id=owner_id,
@@ -1469,12 +1548,19 @@ async def stage_generated_artifact(
     action_id: str | None = None,
     checkpoint_id: str | None = None,
     expected_lease_epoch: int | None = None,
+    max_single_bytes: int | None = None,
+    max_total_bytes: int | None = None,
+    max_file_count: int | None = None,
     settings: ArtifactStorageSettings | None = None,
     redis_enabled: bool = False,
 ) -> Artifact:
     active = settings if settings is not None else ArtifactStorageSettings()
     limit = generated_max_bytes(active)
+    if max_single_bytes is not None:
+        limit = min(limit, max(0, int(max_single_bytes)))
     if not data or len(data) > limit:
+        if max_single_bytes is not None and len(data) > max(0, int(max_single_bytes)):
+            raise ArtifactQuotaExceededError(f"交付文件超过单文件大小配额上限（{int(max_single_bytes)} B）")
         raise ArtifactValidationError(f"生成文件为空或超过 {limit // (1024 * 1024)} MiB")
     digest = hashlib.sha256(data).hexdigest()
 
@@ -1507,6 +1593,9 @@ async def stage_generated_artifact(
             action_id=action_id,
             checkpoint_id=checkpoint_id,
             expected_lease_epoch=expected_lease_epoch,
+            max_single_bytes=max_single_bytes,
+            max_total_bytes=max_total_bytes,
+            max_file_count=max_file_count,
             settings=active,
             redis_enabled=redis_enabled,
         )
@@ -1531,6 +1620,9 @@ async def stage_generated_artifact_from_path(
     checkpoint_id: str | None = None,
     expected_lease_epoch: int | None = None,
     precomputed_stat: tuple[int, str] | None = None,
+    max_single_bytes: int | None = None,
+    max_total_bytes: int | None = None,
+    max_file_count: int | None = None,
     settings: ArtifactStorageSettings | None = None,
     redis_enabled: bool = False,
 ) -> Artifact:
@@ -1539,13 +1631,19 @@ async def stage_generated_artifact_from_path(
     if file_path.is_symlink() or not file_path.is_file():
         raise ArtifactValidationError("交付文件不存在或不是常规文件")
     limit = generated_max_bytes(active)
+    if max_single_bytes is not None:
+        limit = min(limit, max(0, int(max_single_bytes)))
     if precomputed_stat is not None:
         byte_size, digest = precomputed_stat
         if byte_size <= 0 or byte_size > limit:
+            if max_single_bytes is not None and byte_size > max(0, int(max_single_bytes)):
+                raise ArtifactQuotaExceededError(f"交付文件超过单文件大小配额上限（{int(max_single_bytes)} B）")
             raise ArtifactValidationError(f"生成文件为空或超过 {limit // (1024 * 1024)} MiB")
     else:
         stat_size = file_path.stat().st_size
         if stat_size <= 0 or stat_size > limit:
+            if max_single_bytes is not None and stat_size > max(0, int(max_single_bytes)):
+                raise ArtifactQuotaExceededError(f"交付文件超过单文件大小配额上限（{int(max_single_bytes)} B）")
             raise ArtifactValidationError(f"生成文件为空或超过 {limit // (1024 * 1024)} MiB")
         byte_size, digest = await asyncio.to_thread(_hash_and_stat_file, file_path)
     return await _stage_generated_artifact_core(
@@ -1565,6 +1663,9 @@ async def stage_generated_artifact_from_path(
         action_id=action_id,
         checkpoint_id=checkpoint_id,
         expected_lease_epoch=expected_lease_epoch,
+        max_single_bytes=max_single_bytes,
+        max_total_bytes=max_total_bytes,
+        max_file_count=max_file_count,
         settings=active,
         redis_enabled=redis_enabled,
     )

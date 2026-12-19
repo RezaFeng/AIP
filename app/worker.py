@@ -82,6 +82,7 @@ from app.services.sandbox.lifecycle import (
     reconcile_orphan_sandboxes,
     shutdown_shared_sandbox_backend,
 )
+from app.services.sandbox.workspace import reconcile_pending_isolated_workspace_commits
 from app.services.sessions.delegation import reconcile_pending_delegations
 from app.services.sessions.inbox import (
     SESSION_INBOX_WAKEUP_REASON,
@@ -268,6 +269,18 @@ def _build_maintenance_tasks(
         if local["directories"]:
             logger.info("本地工具临时目录清理完成：{}", local["directories"])
 
+    async def _maintain_isolated_workspace_merges() -> None:
+        reconciled = await reconcile_pending_isolated_workspace_commits(
+            AsyncSessionLocal,
+            settings=settings,
+            include_pending=True,
+            respect_retry_schedule=True,
+            limit=32,
+        )
+        if reconciled:
+            merged_cnt = sum(1 for item in reconciled if item.merge_status == "merged")
+            logger.info("后台隔离子工作区合并补偿完成：处理={} 成功={}", len(reconciled), merged_cnt)
+
     tasks = [
         MaintenanceTask(
             name="runs_lifecycle",
@@ -307,6 +320,15 @@ def _build_maintenance_tasks(
             interval_seconds=float(settings.code_sandbox.resource_reconcile_seconds),
             timeout_seconds=60.0,
             handler=_maintain_local_dirs,
+        ),
+        MaintenanceTask(
+            name="isolated_workspace_merges",
+            scope="local",
+            interval_seconds=10.0,
+            timeout_seconds=45.0,
+            handler=_maintain_isolated_workspace_merges,
+            run_on_start=True,
+            run_in_once=True,
         ),
         MaintenanceTask(
             name="provider_pool_version_sync",

@@ -34,7 +34,6 @@ from app.services.tools.bindings import (
 )
 from app.services.tools.builtin.workspace import (
     is_readonly_workspace_run,
-    reconcile_pending_isolated_workspace_commits,
     resolve_effective_sandbox_constraints,
     resolve_tool_mount_plan,
 )
@@ -163,16 +162,6 @@ def code_execution_tool(
         )
         if constraints.timeout_seconds is not None and constraints.timeout_seconds > 0:
             timeout_seconds = min(timeout_seconds, int(constraints.timeout_seconds))
-
-        if run.space_id is None:
-            with suppress(Exception):
-                await reconcile_pending_isolated_workspace_commits(
-                    ctx.sessions,
-                    parent_run=run,
-                    manager=active_manager,
-                    settings=active_settings,
-                    include_pending=True,
-                )
 
         try:
             handle = await active_manager.acquire_for_run(

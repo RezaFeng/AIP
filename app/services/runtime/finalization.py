@@ -87,6 +87,7 @@ from app.services.runtime.steps import (
     set_run_execution_phase,
 )
 from app.services.sandbox.mounts import build_isolated_merge_metadata
+from app.services.sandbox.workspace import ensure_workspace_merge_intent_in_tx
 import app.services.tools.builtin.workspace as workspace_tools
 from app.services.tools.builtin.workspace import (
     UnrecoverableWorkspaceDeliverableError,
@@ -213,13 +214,19 @@ async def complete_run(
         and completed.workspace_mode == AgentWorkspaceMode.ISOLATED.value
         and completed.space_id is None
     ):
-        initial_merge_state = build_isolated_merge_metadata(
-            status="pending",
-            parent_run_id=completed.parent_run_id,
-            checkpoint_id=completed.checkpoint_id,
-            lease_epoch=int(completed.lease_epoch or 0),
-            updated_at=completed_at.isoformat(),
+        initial_merge_state = await ensure_workspace_merge_intent_in_tx(
+            db,
+            completed,
+            now=completed_at,
         )
+        if initial_merge_state is None:
+            initial_merge_state = build_isolated_merge_metadata(
+                status="pending",
+                parent_run_id=completed.parent_run_id,
+                checkpoint_id=completed.checkpoint_id,
+                lease_epoch=int(completed.lease_epoch or 0),
+                updated_at=completed_at.isoformat(),
+            )
     await _append_delivery(db, completed, effective_final_text, isolated_workspace_merge=initial_merge_state)
     for listener in iter_run_state_listeners():
         await listener(db, completed, RunState.COMPLETED, completed_at)
@@ -791,18 +798,15 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
                     and final_result.space_id is None
                 ):
                     try:
-                        async with ctx.sessions() as check_db:
-                            current_merge = await workspace_tools.read_isolated_workspace_merge_state(check_db, ctx.run_id)
-                        if current_merge is None or current_merge.get("status") != "pending_retry":
-                            await workspace_tools.mark_isolated_workspace_merge_pending_retry(
-                                ctx.sessions,
-                                ctx.run_id,
-                                parent_run_id=final_result.parent_run_id,
-                                checkpoint_id=outcome.checkpoint_id,
-                                lease_epoch=ctx.attempt.epoch,
-                                declared_output_paths=declared_output_paths,
-                                error=exc,
-                            )
+                        await workspace_tools.mark_isolated_workspace_merge_pending_retry(
+                            ctx.sessions,
+                            ctx.run_id,
+                            parent_run_id=final_result.parent_run_id,
+                            checkpoint_id=outcome.checkpoint_id,
+                            lease_epoch=ctx.attempt.epoch,
+                            declared_output_paths=declared_output_paths,
+                            error=exc,
+                        )
                     except Exception as mark_exc:
                         logger.opt(exception=mark_exc).warning(
                             "写入隔离子代理 pending_retry 状态失败 run_id={} err={}",
