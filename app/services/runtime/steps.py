@@ -4,14 +4,14 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping, Sequence
-from contextlib import suppress
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapping, Sequence
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 import json
 import random
 from types import EllipsisType
-from typing import Any
+from typing import Any, cast
 from uuid import uuid4
 
 from loguru import logger
@@ -48,7 +48,8 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
+from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters, StreamedResponse
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_harness import (
     ClampOversizedMessages,
@@ -77,6 +78,7 @@ from app.core.context_budget import (
     ContextFragment,
     ContextLayer,
     ContextVisibilityScope,
+    estimate_tokens,
 )
 from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelCallRole
@@ -139,6 +141,7 @@ from app.services.harness.driver import (
     RecordedAgentDriver,
     WireBudgetEnforcingModel,
     coalesce_request_metadata,
+    extract_response_total_tokens,
 )
 from app.services.harness.prompts import build_system_prompt
 from app.services.harness.state import (
@@ -170,6 +173,7 @@ from app.services.runtime.attempts import (
     count_ag_ui_events_batch as count_ag_ui_events_batch,
     flush_post_commit_signals,
     load_ag_ui_frames_by_runs as load_ag_ui_frames_by_runs,
+    mark_root_model_call_unknown,
     max_ag_ui_seq as max_ag_ui_seq,
     max_ag_ui_seqs_batch as max_ag_ui_seqs_batch,
     persist_run_task_list as persist_run_task_list,
@@ -305,6 +309,7 @@ async def commit_run_step(
     root_model_calls_delta: int | None = None,
     root_total_tokens_delta: int | None = None,
     reasoning_steps_delta: int | None = None,
+    step_seq: int | None = None,
 ) -> int:
     """按 AttemptRef + 前驱 checkpoint_id 原子推进步骤指针、用量计数与引导消息确认；CAS 失败抛出 RunConflictError 回滚全事务。"""
     if not snapshot_id or not attempt.token:
@@ -325,6 +330,16 @@ async def commit_run_step(
         max(0, int(reasoning_steps_delta))
         if reasoning_steps_delta is not None
         else (1 if (model_calls_delta > 0 or total_tokens_delta > 0) else 0)
+    )
+    seq_step_id = (
+        f"step:{attempt.run_id}:{attempt.token}:{int(step_seq)}"
+        if step_seq is not None and int(step_seq) > 0
+        else f"step:{attempt.run_id}:{snapshot_id}"
+    )
+    seq_usage_id = (
+        f"step_usage:{attempt.run_id}:{attempt.token}:{int(step_seq)}"
+        if step_seq is not None and int(step_seq) > 0
+        else f"step_usage:{attempt.run_id}:{snapshot_id}"
     )
     should_rollup_usage = eff_root_calls > 0 or eff_root_tokens > 0
     should_rollup_steps = eff_root_steps > 0
@@ -378,17 +393,18 @@ async def commit_run_step(
             await settle_root_model_usage(
                 db,
                 run_id=attempt.run_id,
-                op_id=f"step_usage:{attempt.run_id}:{snapshot_id}",
+                op_id=seq_usage_id,
                 model_calls=eff_root_calls,
                 total_tokens=eff_root_tokens,
                 role=ModelCallRole.SUBAGENT.value if prelocked_root is not None else ModelCallRole.PRIMARY.value,
                 locked_root=prelocked_root,
+                attempt=attempt,
             )
         if should_rollup_steps:
             await settle_root_step(
                 db,
                 run_id=attempt.run_id,
-                step_op_id=f"step:{attempt.run_id}:{snapshot_id}",
+                step_op_id=seq_step_id,
                 steps=eff_root_steps,
                 locked_root=prelocked_root,
             )
@@ -419,17 +435,18 @@ async def commit_run_step(
                 await settle_root_model_usage(
                     db,
                     run_id=attempt.run_id,
-                    op_id=f"step_usage:{attempt.run_id}:{snapshot_id}",
+                    op_id=seq_usage_id,
                     model_calls=eff_root_calls,
                     total_tokens=eff_root_tokens,
                     role=ModelCallRole.SUBAGENT.value if prelocked_root is not None else ModelCallRole.PRIMARY.value,
                     locked_root=prelocked_root,
+                    attempt=attempt,
                 )
             if should_rollup_steps:
                 await settle_root_step(
                     db,
                     run_id=attempt.run_id,
-                    step_op_id=f"step:{attempt.run_id}:{snapshot_id}",
+                    step_op_id=seq_step_id,
                     steps=eff_root_steps,
                     locked_root=prelocked_root,
                 )
@@ -514,6 +531,7 @@ async def record_run_usage(
             model_calls=model_calls_delta,
             total_tokens=total_tokens_delta,
             locked_root=prelocked_root,
+            attempt=attempt,
         )
 
 
@@ -1587,6 +1605,8 @@ class HarnessDeps:
     model_call_seq: int = 0
     wire_settled_model_calls: int = 0
     wire_settled_total_tokens: int = 0
+    wire_unknown_model_calls: int = 0
+    wire_unknown_total_tokens: int = 0
     _approval_batch: tuple[int, frozenset[str], frozenset[str]] | None = None
     _approval_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
@@ -1659,6 +1679,158 @@ def _is_in_context_compaction_request(messages: Sequence[ModelMessage]) -> bool:
     return False
 
 
+async def _run_cancellation_safe(coro: Coroutine[Any, Any, Any]) -> None:
+    """在 CancelledError/超时清理路径上使用独立受保护任务提交预算留痕，防止二次取消导致预留泄漏或未落盘。"""
+    task = asyncio.create_task(coro)
+    try:
+        await asyncio.shield(task)
+    except asyncio.CancelledError:
+        with suppress(Exception):
+            await task
+
+
+def _estimate_stream_partial_output_tokens(stream_ref: StreamedResponse | None) -> int:
+    """保守估算流式响应中断前已收到的部分输出 Token（含正文、思维链与半截工具参数）。"""
+    if stream_ref is None:
+        return 0
+    get_fn = getattr(stream_ref, "get", None)
+    if not callable(get_fn):
+        return 0
+    try:
+        partial_resp = get_fn()
+    except Exception:
+        return 0
+    parts = getattr(partial_resp, "parts", None) or ()
+    total = 0
+    for part in parts:
+        content = getattr(part, "content", None)
+        if isinstance(content, str) and content:
+            total += estimate_tokens(content)
+        args = getattr(part, "args", None)
+        if isinstance(args, str) and args:
+            total += estimate_tokens(args)
+        elif isinstance(args, Mapping) and args:
+            with suppress(Exception):
+                total += estimate_tokens(json.dumps(args, ensure_ascii=False))
+    return total
+
+
+class AccountingWireBudgetEnforcingModel(WireBudgetEnforcingModel):
+    """在 WireBudgetEnforcingModel 基础上精确区分 not_sent / billed / stream_interrupted_unknown 三态计费。"""
+
+    def __init__(
+        self,
+        wrapped: Model,
+        *,
+        assemble_wire: Callable[[list[ModelMessage]], Awaitable[list[ModelMessage]]],
+        estimate_input_tokens: Callable[[list[ModelMessage], ModelRequestParameters], int] | None = None,
+        on_before_request: Callable[[int, int | None], Awaitable[tuple[str | None, int | None]]] | None = None,
+        on_after_request: Callable[[str, int], Awaitable[None]] | None = None,
+        on_request_failed: Callable[[str], Awaitable[None]] | None = None,
+        on_stream_interrupted_unknown: Callable[[str, int, int], Awaitable[None]] | None = None,
+    ) -> None:
+        super().__init__(
+            wrapped,
+            assemble_wire=assemble_wire,
+            estimate_input_tokens=estimate_input_tokens,
+            on_before_request=on_before_request,
+            on_after_request=on_after_request,
+            on_request_failed=on_request_failed,
+        )
+        self._on_stream_interrupted_unknown = on_stream_interrupted_unknown
+
+    async def _enforce_with_estimate(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+    ) -> tuple[list[ModelMessage], ModelSettings | None, str | None, int]:
+        wire_messages = await self._assemble_wire(messages)
+        estimated_input = (
+            max(0, int(self._estimate_input_tokens(wire_messages, model_request_parameters)))
+            if self._estimate_input_tokens is not None
+            else 0
+        )
+        raw_req_max = model_settings.get("max_tokens") if isinstance(model_settings, Mapping) else None
+        requested_max_output = (
+            int(raw_req_max) if isinstance(raw_req_max, int) and not isinstance(raw_req_max, bool) and raw_req_max > 0 else None
+        )
+        op_id: str | None = None
+        clamped_max_output: int | None = None
+        if self._on_before_request is not None:
+            op_id, clamped_max_output = await self._on_before_request(estimated_input, requested_max_output)
+        effective_settings: ModelSettings | None = model_settings
+        if clamped_max_output is not None and clamped_max_output > 0:
+            merged: dict[str, Any] = dict(model_settings) if isinstance(model_settings, Mapping) else {}
+            merged["max_tokens"] = (
+                min(requested_max_output, clamped_max_output) if requested_max_output is not None else clamped_max_output
+            )
+            effective_settings = cast(ModelSettings, merged)
+        return wire_messages, effective_settings, op_id, estimated_input
+
+    @staticmethod
+    def _extract_stream_usage_tokens(stream_ref: StreamedResponse | None) -> int:
+        if stream_ref is None:
+            return 0
+        usage_obj: Any = None
+        get_fn = getattr(stream_ref, "get", None)
+        if callable(get_fn):
+            with suppress(Exception):
+                final_resp = get_fn()
+                usage_obj = getattr(final_resp, "usage", None)
+        if usage_obj is None:
+            usage_fn = getattr(stream_ref, "usage", None)
+            with suppress(Exception):
+                usage_obj = usage_fn() if callable(usage_fn) else usage_fn
+        return extract_response_total_tokens(usage_obj)
+
+    @asynccontextmanager
+    async def request_stream(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+        run_context: Any = None,
+    ) -> AsyncGenerator[StreamedResponse, None]:
+        wire_messages, effective_settings, op_id, estimated_input = await self._enforce_with_estimate(
+            messages, model_settings, model_request_parameters
+        )
+        stream_ref: StreamedResponse | None = None
+        stream_opened = False
+        failed = False
+        try:
+            async with self.wrapped.request_stream(
+                wire_messages, effective_settings, model_request_parameters, run_context
+            ) as stream:
+                stream_ref = stream
+                stream_opened = True
+                yield stream
+        except BaseException:
+            failed = True
+            if op_id is not None:
+                if stream_opened and self._on_stream_interrupted_unknown is not None:
+                    reported_tokens = self._extract_stream_usage_tokens(stream_ref)
+                    partial_out = _estimate_stream_partial_output_tokens(stream_ref)
+                    conservative_tokens = max(reported_tokens, estimated_input + partial_out)
+                    await _run_cancellation_safe(
+                        self._invoke_stream_unknown(op_id, estimated_input, conservative_tokens)
+                    )
+                elif self._on_request_failed is not None:
+                    await _run_cancellation_safe(self._invoke_request_failed(op_id))
+            raise
+        finally:
+            if not failed and op_id is not None and self._on_after_request is not None:
+                await self._on_after_request(op_id, self._extract_stream_usage_tokens(stream_ref))
+
+    async def _invoke_stream_unknown(self, op_id: str, estimated_input: int, conservative_tokens: int) -> None:
+        if self._on_stream_interrupted_unknown is not None:
+            await self._on_stream_interrupted_unknown(op_id, estimated_input, conservative_tokens)
+
+    async def _invoke_request_failed(self, op_id: str) -> None:
+        if self._on_request_failed is not None:
+            await self._on_request_failed(op_id)
+
+
 class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
     """工具定义稳定排序、/steer 与 inbox 冻结、L0-L5 单遍预算装配、主模型与压缩模型统一预算准入及结算能力。"""
 
@@ -1693,7 +1865,7 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
         )
 
     def get_wrapper_model(self, model: Model) -> Model:
-        return WireBudgetEnforcingModel(
+        return AccountingWireBudgetEnforcingModel(
             model,
             assemble_wire=self._assemble_primary_or_compaction_wire,
             estimate_input_tokens=self.estimate_wire_input_tokens,
@@ -1704,6 +1876,7 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
                 total_tokens=tokens,
             ),
             on_request_failed=self.release_root_model_budget,
+            on_stream_interrupted_unknown=self.mark_root_model_unknown,
         )
 
     def wrap_compaction_model(self, summary_model: Model) -> Model:
@@ -1722,7 +1895,7 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
                 model_request_parameters=model_request_parameters,
             )
 
-        return WireBudgetEnforcingModel(
+        return AccountingWireBudgetEnforcingModel(
             summary_model,
             assemble_wire=_passthrough_summary_wire,
             estimate_input_tokens=_estimate_summary_tokens,
@@ -1738,6 +1911,12 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
                 role=ModelCallRole.COMPACTION_SUMMARY.value,
             ),
             on_request_failed=self.release_root_model_budget,
+            on_stream_interrupted_unknown=lambda op_id, est_in, cons_tok: self.mark_root_model_unknown(
+                op_id,
+                est_in,
+                cons_tok,
+                role=ModelCallRole.COMPACTION_SUMMARY.value,
+            ),
         )
 
     def estimate_wire_input_tokens(
@@ -1863,6 +2042,7 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
                 estimated_input_tokens=est_in,
                 requested_max_output_tokens=req_out,
                 role=eff_role,
+                attempt=deps.attempt,
             )
         if not ok:
             detail = (
@@ -1900,12 +2080,41 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
                 model_calls=calls_val,
                 total_tokens=tok_val,
                 role=role,
+                attempt=deps.attempt,
             )
         deps.wire_settled_model_calls += calls_val
         deps.wire_settled_total_tokens += tok_val
 
+    async def mark_root_model_unknown(
+        self,
+        op_id: str,
+        estimated_input_tokens: int,
+        conservative_tokens: int,
+        *,
+        role: str | None = None,
+    ) -> None:
+        """流式模型调用在流已打开后异常中断/取消且无最终回执时，将预留转为保守 UNKNOWN 占用。"""
+        deps = self._active_deps
+        if deps is None:
+            return
+        eff_tokens = max(0, int(conservative_tokens), int(estimated_input_tokens))
+        with suppress(Exception):
+            async with deps.sessions.begin() as db:
+                await mark_root_model_call_unknown(
+                    db,
+                    run_id=deps.run_config.run_id,
+                    op_id=op_id,
+                    calls=1,
+                    estimated_tokens=eff_tokens if eff_tokens > 0 else None,
+                    role=role,
+                    disposition="stream_interrupted_unknown",
+                    attempt=deps.attempt,
+                )
+        deps.wire_unknown_model_calls += 1
+        deps.wire_unknown_total_tokens += eff_tokens
+
     async def release_root_model_budget(self, op_id: str) -> None:
-        """模型调用异常中止未产出响应时归还预留的模型调用额度。"""
+        """发包前中止（not_sent）时归还预留的模型调用与 Token 额度。"""
         deps = self._active_deps
         if deps is None:
             return
@@ -1915,6 +2124,7 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
                     db,
                     run_id=deps.run_config.run_id,
                     op_id=op_id,
+                    attempt=deps.attempt,
                 )
 
     async def assemble_wire_messages(self, messages: list[ModelMessage]) -> list[ModelMessage]:
@@ -2443,6 +2653,8 @@ async def run_harness_loop(
     recorded_usage = [0, 0, 0, 0, 0, 0, 0]
     accounted_wire_calls = 0
     accounted_wire_tokens = 0
+    accounted_wire_unknown_calls = 0
+    accounted_wire_unknown_tokens = 0
     prior_cursor = state.cursor if isinstance(state.cursor, dict) else {}
     acked_steer_total = max(0, int(prior_cursor.get("acked_steer_count") or 0))
     acked_inbox_seq = max(0, int(prior_cursor.get("acked_inbox_seq") or 0))
@@ -2504,15 +2716,17 @@ async def run_harness_loop(
         )
 
     async def _flush_usage(db: AsyncSession, usage: Any) -> None:
-        nonlocal accounted_wire_calls, accounted_wire_tokens
+        nonlocal accounted_wire_calls, accounted_wire_tokens, accounted_wire_unknown_calls, accounted_wire_unknown_tokens
         d_req, d_tool, d_tok, d_in, d_cached, d_out, d_reason = _compute_usage_deltas(usage)
         wire_calls_delta = max(0, deps.wire_settled_model_calls - accounted_wire_calls)
         wire_tokens_delta = max(0, deps.wire_settled_total_tokens - accounted_wire_tokens)
+        wire_unknown_calls_delta = max(0, deps.wire_unknown_model_calls - accounted_wire_unknown_calls)
+        wire_unknown_tokens_delta = max(0, deps.wire_unknown_total_tokens - accounted_wire_unknown_tokens)
         if deps.lease_token:
             d_req = max(d_req, wire_calls_delta)
             d_tok = max(d_tok, wire_tokens_delta)
-        residual_root_calls = max(0, d_req - wire_calls_delta)
-        residual_root_tokens = max(0, d_tok - wire_tokens_delta)
+        residual_root_calls = max(0, d_req - wire_calls_delta - wire_unknown_calls_delta)
+        residual_root_tokens = max(0, d_tok - wire_tokens_delta - wire_unknown_tokens_delta)
         if d_req or d_tool or d_tok or d_in or d_cached or d_out or d_reason:
             await record_run_usage(
                 db,
@@ -2530,6 +2744,8 @@ async def run_harness_loop(
             )
             accounted_wire_calls += min(wire_calls_delta, d_req)
             accounted_wire_tokens += min(wire_tokens_delta, d_tok)
+            accounted_wire_unknown_calls += wire_unknown_calls_delta
+            accounted_wire_unknown_tokens += wire_unknown_tokens_delta
             recorded_usage[0] += d_req
             recorded_usage[1] += d_tool
             recorded_usage[2] += d_tok
@@ -2549,17 +2765,20 @@ async def run_harness_loop(
         ack_inbox_ids: Sequence[str] = (),
         planned_actions: Sequence[PlannedToolActionInput] = (),
     ) -> str:
-        nonlocal last_cp_id, run_checkpoint_id, step_index, step_commit_failed, accounted_wire_calls, accounted_wire_tokens
+        nonlocal last_cp_id, run_checkpoint_id, step_index, step_commit_failed
+        nonlocal accounted_wire_calls, accounted_wire_tokens, accounted_wire_unknown_calls, accounted_wire_unknown_tokens
         next_step = step_index + 1
         pre_items = await prepare_serialized_messages(state)
         d_req, d_tool, d_tok, d_in, d_cached, d_out, d_reason = _compute_usage_deltas(usage)
         wire_calls_delta = max(0, deps.wire_settled_model_calls - accounted_wire_calls)
         wire_tokens_delta = max(0, deps.wire_settled_total_tokens - accounted_wire_tokens)
+        wire_unknown_calls_delta = max(0, deps.wire_unknown_model_calls - accounted_wire_unknown_calls)
+        wire_unknown_tokens_delta = max(0, deps.wire_unknown_total_tokens - accounted_wire_unknown_tokens)
         if deps.lease_token and node_name == "model":
             d_req = max(d_req, wire_calls_delta)
             d_tok = max(d_tok, wire_tokens_delta)
-        residual_root_calls = max(0, d_req - wire_calls_delta)
-        residual_root_tokens = max(0, d_tok - wire_tokens_delta)
+        residual_root_calls = max(0, d_req - wire_calls_delta - wire_unknown_calls_delta)
+        residual_root_tokens = max(0, d_tok - wire_tokens_delta - wire_unknown_tokens_delta)
         step_inc = 1 if node_name == "model" else 0
         committed_action_ids: dict[str, str] = {}
 
@@ -2626,6 +2845,7 @@ async def run_harness_loop(
                         root_model_calls_delta=residual_root_calls,
                         root_total_tokens_delta=residual_root_tokens,
                         reasoning_steps_delta=step_inc,
+                        step_seq=(deps.current_model_step if step_inc > 0 and deps.current_model_step > 0 else None),
                     )
                     if acked_count > 0 and acked_steer_items and (source_listeners := iter_run_source_extraction_listeners()):
                         current_run = await db.get(AgentRun, cfg.run_id)
@@ -2656,9 +2876,11 @@ async def run_harness_loop(
             deps.fenced = True
             raise
         step_index = next_step
-        if deps.attempt.token and (wire_calls_delta or wire_tokens_delta):
+        if deps.attempt.token and (wire_calls_delta or wire_tokens_delta or wire_unknown_calls_delta or wire_unknown_tokens_delta):
             accounted_wire_calls += min(wire_calls_delta, d_req)
             accounted_wire_tokens += min(wire_tokens_delta, d_tok)
+            accounted_wire_unknown_calls += wire_unknown_calls_delta
+            accounted_wire_unknown_tokens += wire_unknown_tokens_delta
         recorded_usage[0] += d_req
         recorded_usage[1] += d_tool
         recorded_usage[2] += d_tok
