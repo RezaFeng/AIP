@@ -135,6 +135,29 @@ _grantee_validators: dict[str, GranteeValidator] = {}
 _grant_revoked_listeners: dict[str, GrantRevokedListener] = {}
 _approval_webhook_listeners: dict[str, ApprovalWebhookListener] = {}
 _asset_publication_adapters: dict[str, AssetPublicationAdapter] = {}
+_AUTH_HOOKS_FROZEN: bool = False
+
+
+def _require_auth_hooks_mutable() -> None:
+    if _AUTH_HOOKS_FROZEN:
+        raise RuntimeError("认证与治理钩子注册表已冻结，禁止在装配完成后动态修改")
+
+
+def freeze_auth_hook_registries() -> None:
+    """冻结认证与治理钩子注册表。"""
+    global _AUTH_HOOKS_FROZEN
+    _AUTH_HOOKS_FROZEN = True
+
+
+def unfreeze_auth_hook_registries() -> None:
+    """解冻认证与治理钩子注册表（仅供受控测试重置使用）。"""
+    global _AUTH_HOOKS_FROZEN
+    _AUTH_HOOKS_FROZEN = False
+
+
+def is_auth_hook_registries_frozen() -> bool:
+    """返回认证与治理钩子注册表是否已冻结。"""
+    return _AUTH_HOOKS_FROZEN
 
 
 def _accepts_event_arg(fn: Callable[..., Any]) -> bool:
@@ -162,18 +185,22 @@ def register_member_lifecycle_listener(
     - 也可通过 `on_deactivated` / `on_org_changed` 显式分别注册。
     """
     if fn is not None:
+        _require_auth_hooks_mutable()
         if _accepts_event_arg(fn):
             _member_event_listeners[name] = fn
         else:
             _member_deactivated_callbacks[name] = fn
     if on_deactivated is not None:
+        _require_auth_hooks_mutable()
         _member_deactivated_callbacks[name] = on_deactivated
     if on_org_changed is not None:
+        _require_auth_hooks_mutable()
         _member_org_changed_callbacks[name] = on_org_changed
 
 
 def unregister_member_lifecycle_listener(name: str) -> None:
     """移除指定名称的成员生命周期监听器。"""
+    _require_auth_hooks_mutable()
     _member_event_listeners.pop(name, None)
     _member_deactivated_callbacks.pop(name, None)
     _member_org_changed_callbacks.pop(name, None)
@@ -197,31 +224,37 @@ async def notify_member_org_changed(db: AsyncSession, tenant_id: int, user_id: i
 
 def register_grant_target_validator(resource_type: str, fn: GrantTargetValidator) -> None:
     """按资产类型注册授权目标存在性与租户归属校验器。"""
+    _require_auth_hooks_mutable()
     _grant_target_validators[str(resource_type)] = fn
 
 
 def register_grantee_validator(grantee_type: str, fn: GranteeValidator) -> None:
     """按授权接收方类型注册主体有效性校验器。"""
+    _require_auth_hooks_mutable()
     _grantee_validators[str(grantee_type)] = fn
 
 
 def register_grant_revoked_listener(name: str, fn: GrantRevokedListener) -> None:
     """注册资产授权撤销联动监听器。"""
+    _require_auth_hooks_mutable()
     _grant_revoked_listeners[name] = fn
 
 
 def unregister_grant_revoked_listener(name: str) -> None:
     """移除指定名称的资产授权撤销监听器。"""
+    _require_auth_hooks_mutable()
     _grant_revoked_listeners.pop(name, None)
 
 
 def register_approval_webhook_listener(name: str, fn: ApprovalWebhookListener) -> None:
     """注册审批工单外发 OA Webhook 监听器。"""
+    _require_auth_hooks_mutable()
     _approval_webhook_listeners[name] = fn
 
 
 def unregister_approval_webhook_listener(name: str) -> None:
     """移除指定名称的审批工单外发 OA Webhook 监听器。"""
+    _require_auth_hooks_mutable()
     _approval_webhook_listeners.pop(name, None)
 
 
@@ -230,6 +263,7 @@ def register_asset_publication_adapter(
     adapter: AssetPublicationAdapter,
 ) -> None:
     """按资产类型注册发布生命周期适配器。"""
+    _require_auth_hooks_mutable()
     _asset_publication_adapters[str(resource_type)] = adapter
 
 
@@ -287,7 +321,8 @@ async def notify_approval_webhook(
 
 
 def clear_auth_hooks() -> None:
-    """清空全部已注册钩子（仅用于单元测试隔离）。"""
+    """清空全部已注册钩子（仅用于单元测试隔离，冻结后禁止修改）。"""
+    _require_auth_hooks_mutable()
     _member_event_listeners.clear()
     _member_deactivated_callbacks.clear()
     _member_org_changed_callbacks.clear()

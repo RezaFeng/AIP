@@ -269,15 +269,12 @@ class SpaceContainerAdapter:
 
 
 def register_builtin_scope_adapters() -> None:
-    """幂等注册五维内置范围容器适配器。"""
+    """幂等注册五维内置范围容器适配器（由 app/assembly.py 显式装配）。"""
     register_scope_container_adapter(PersonalContainerAdapter())
     register_scope_container_adapter(AgentContainerAdapter())
     register_scope_container_adapter(ProjectContainerAdapter(MemoryScopeKind.PROJECT.value))
     register_scope_container_adapter(ProjectContainerAdapter(MemoryScopeKind.PROJECT_AGENT.value))
     register_scope_container_adapter(SpaceContainerAdapter())
-
-
-register_builtin_scope_adapters()
 
 
 async def authorize_scope_target(

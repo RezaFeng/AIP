@@ -6,7 +6,7 @@
 
 ## 1. 数据库迁移（PostgreSQL / SQLite）
 
-SQLAlchemy ORM 模型位于 `app/models/`，Alembic 迁移链位于 `migrations/versions/`（兼容 PostgreSQL 与 SQLite，当前链条自 `migrations/versions/001_initial.py` 顺序演进至 `migrations/versions/018_stage4c_cancel_epoch_and_task_relations.py`，实际头部以 `uv run alembic heads` 与 `tests/db/test_migration_upgrades_and_pg_rls.py` 为准）。步骤快照表 `yp_run_step_snapshot`、分块表 `yp_thread_message_chunk` 与运行操作台账表 `yp_run_tool_action` 位于同一业务库中。
+SQLAlchemy ORM 模型位于 `app/models/`，Alembic 迁移链位于 `migrations/versions/`（兼容 PostgreSQL 与 SQLite，当前链条自 `migrations/versions/001_initial.py` 顺序演进至 `migrations/versions/019_webhook_payload_digest_and_root_budget.py`，实际头部以 `uv run alembic heads` 与 `tests/db/test_migration_upgrades_and_pg_rls.py` 为准）。步骤快照表 `yp_run_step_snapshot`、分块表 `yp_thread_message_chunk` 与运行操作台账表 `yp_run_tool_action` 位于同一业务库中。
 
 部署或变更模型后的常用迁移与 PG 16 RLS 闭环校验命令：
 
@@ -81,7 +81,7 @@ uv run ruff format --check app docker/preflight.py docker/healthcheck.py migrati
 | 工具装配、纯 DB `RunInterrupt` 审批、并发租约与输出溢出限制 | `tests/tools/` |
 | Worker 队列认领、心跳监控与优雅排空 | `tests/worker/` |
 | Agent 自动化触发规范与无头治理 | `tests/automations/` |
-| 数据库迁移链（`001`–`018`）、PG 16 RLS 往返校验与表结构 | `tests/db/test_db_schema.py`、`tests/db/test_migration_upgrades_and_pg_rls.py` |
+| 数据库迁移链（`001`–`019`）、PG 16 RLS 往返校验与表结构 | `tests/db/test_db_schema.py`、`tests/db/test_migration_upgrades_and_pg_rls.py` |
 | 跨模块全链路端到端回归 | `tests/e2e/test_harness_and_sessions.py` |
 
 ## 4. 部署配置与文档验证

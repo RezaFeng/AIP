@@ -8,6 +8,7 @@ from pydantic_ai.messages import ModelMessage
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import ColumnElement
 
+from app.core.context_budget import ContextFragment
 from app.core.settings import ArtifactStorageSettings
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun, RunInterrupt
@@ -95,15 +96,15 @@ class RunContextProvider(Protocol):
 
 
 class WireRequestEnricher(Protocol):
-    """出站模型请求增强协议：仅在压缩完成后的出站消息副本上叠加只读参考内容，不污染状态消息。"""
+    """出站模型请求增强协议：产出带层级、可见范围与估算成本的 ContextFragment，交由 L0-L5 单遍装配器统一裁剪。"""
 
-    async def __call__(
+    async def provide_fragments(
         self,
         run: AgentRun,
         messages: Sequence[ModelMessage],
         *,
         context_window: int | None,
-    ) -> list[ModelMessage]: ...
+    ) -> list[ContextFragment]: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,13 +242,38 @@ _CHECKPOINT_POINTER_STORES: dict[str, CheckpointPointerStore] = {}
 _RUN_ACCESS_POLICIES: dict[str, RunAccessPolicy] = {}
 _RUN_EXECUTION_POLICIES: dict[str, RunExecutionPolicy] = {}
 _SESSION_SUPERVISION_CANCEL_HOOKS: dict[str, SessionSupervisionCancelHook] = {}
+_RUN_HOOK_REGISTRIES_FROZEN: bool = False
+
+
+def _require_run_hooks_mutable() -> None:
+    if _RUN_HOOK_REGISTRIES_FROZEN:
+        raise RuntimeError("运行核心钩子注册表已冻结，禁止在装配完成后动态修改")
+
+
+def freeze_run_hook_registries() -> None:
+    """冻结所有运行核心钩子注册表，禁止启动后动态增删或清空。"""
+    global _RUN_HOOK_REGISTRIES_FROZEN
+    _RUN_HOOK_REGISTRIES_FROZEN = True
+
+
+def unfreeze_run_hook_registries() -> None:
+    """解冻运行核心钩子注册表（仅供受控测试重置使用）。"""
+    global _RUN_HOOK_REGISTRIES_FROZEN
+    _RUN_HOOK_REGISTRIES_FROZEN = False
+
+
+def is_run_hook_registries_frozen() -> bool:
+    """返回运行核心钩子注册表是否已冻结。"""
+    return _RUN_HOOK_REGISTRIES_FROZEN
 
 
 def register_run_access_policy(name: str, policy: RunAccessPolicy) -> None:
+    _require_run_hooks_mutable()
     _RUN_ACCESS_POLICIES[name] = policy
 
 
 def unregister_run_access_policy(name: str) -> None:
+    _require_run_hooks_mutable()
     _RUN_ACCESS_POLICIES.pop(name, None)
 
 
@@ -261,18 +287,22 @@ async def evaluate_run_access(db: AsyncSession, run: AgentRun, actor_id: int) ->
 
 
 def register_run_execution_policy(name: str, policy: RunExecutionPolicy) -> None:
+    _require_run_hooks_mutable()
     _RUN_EXECUTION_POLICIES[name] = policy
 
 
 def unregister_run_execution_policy(name: str) -> None:
+    _require_run_hooks_mutable()
     _RUN_EXECUTION_POLICIES.pop(name, None)
 
 
 def register_session_supervision_cancel_hook(name: str, hook: SessionSupervisionCancelHook) -> None:
+    _require_run_hooks_mutable()
     _SESSION_SUPERVISION_CANCEL_HOOKS[name] = hook
 
 
 def unregister_session_supervision_cancel_hook(name: str) -> None:
+    _require_run_hooks_mutable()
     _SESSION_SUPERVISION_CANCEL_HOOKS.pop(name, None)
 
 
@@ -307,10 +337,12 @@ async def evaluate_run_execution_allowed(db: AsyncSession, run: AgentRun) -> boo
 
 
 def register_run_claim_guard(name: str, guard: RunClaimGuard) -> None:
+    _require_run_hooks_mutable()
     _RUN_CLAIM_GUARDS[name] = guard
 
 
 def unregister_run_claim_guard(name: str) -> None:
+    _require_run_hooks_mutable()
     _RUN_CLAIM_GUARDS.pop(name, None)
 
 
@@ -319,10 +351,12 @@ def iter_run_claim_guards() -> tuple[RunClaimGuard, ...]:
 
 
 def register_run_state_listener(name: str, listener: RunStateListener) -> None:
+    _require_run_hooks_mutable()
     _RUN_STATE_LISTENERS[name] = listener
 
 
 def unregister_run_state_listener(name: str) -> None:
+    _require_run_hooks_mutable()
     _RUN_STATE_LISTENERS.pop(name, None)
 
 
@@ -331,10 +365,12 @@ def iter_run_state_listeners() -> tuple[RunStateListener, ...]:
 
 
 def register_queued_run_updated_listener(name: str, listener: QueuedRunUpdatedListener) -> None:
+    _require_run_hooks_mutable()
     _QUEUED_RUN_UPDATED_LISTENERS[name] = listener
 
 
 def unregister_queued_run_updated_listener(name: str) -> None:
+    _require_run_hooks_mutable()
     _QUEUED_RUN_UPDATED_LISTENERS.pop(name, None)
 
 
@@ -343,10 +379,12 @@ def iter_queued_run_updated_listeners() -> tuple[QueuedRunUpdatedListener, ...]:
 
 
 def register_run_dispatch_filter(name: str, dispatch_filter: RunDispatchFilter) -> None:
+    _require_run_hooks_mutable()
     _RUN_DISPATCH_FILTERS[name] = dispatch_filter
 
 
 def unregister_run_dispatch_filter(name: str) -> None:
+    _require_run_hooks_mutable()
     _RUN_DISPATCH_FILTERS.pop(name, None)
 
 
@@ -355,6 +393,7 @@ def iter_run_dispatch_filters() -> tuple[RunDispatchFilter, ...]:
 
 
 def register_interrupt_persisted_listener(name: str, listener: InterruptPersistedListener) -> None:
+    _require_run_hooks_mutable()
     _INTERRUPT_PERSISTED_LISTENERS[name] = listener
 
 
@@ -363,10 +402,12 @@ def iter_interrupt_persisted_listeners() -> tuple[InterruptPersistedListener, ..
 
 
 def register_interrupt_resolved_listener(name: str, listener: InterruptResolvedListener) -> None:
+    _require_run_hooks_mutable()
     _INTERRUPT_RESOLVED_LISTENERS[name] = listener
 
 
 def unregister_interrupt_resolved_listener(name: str) -> None:
+    _require_run_hooks_mutable()
     _INTERRUPT_RESOLVED_LISTENERS.pop(name, None)
 
 
@@ -375,10 +416,12 @@ def iter_interrupt_resolved_listeners() -> tuple[InterruptResolvedListener, ...]
 
 
 def register_run_completion_guard(name: str, guard: RunCompletionGuard) -> None:
+    _require_run_hooks_mutable()
     _RUN_COMPLETION_GUARDS[name] = guard
 
 
 def unregister_run_completion_guard(name: str) -> None:
+    _require_run_hooks_mutable()
     _RUN_COMPLETION_GUARDS.pop(name, None)
 
 
@@ -387,10 +430,12 @@ def iter_run_completion_guards() -> tuple[RunCompletionGuard, ...]:
 
 
 def register_run_completion_hook(name: str, hook: RunCompletionHook) -> None:
+    _require_run_hooks_mutable()
     _RUN_COMPLETION_HOOKS[name] = hook
 
 
 def unregister_run_completion_hook(name: str) -> None:
+    _require_run_hooks_mutable()
     _RUN_COMPLETION_HOOKS.pop(name, None)
 
 
@@ -407,6 +452,7 @@ def iter_run_completion_hooks() -> tuple[RunCompletionHook, ...]:
 
 
 def register_run_context_provider(name: str, provider: RunContextProvider) -> None:
+    _require_run_hooks_mutable()
     _RUN_CONTEXT_PROVIDERS[name] = provider
 
 
@@ -415,10 +461,12 @@ def iter_run_context_providers() -> tuple[RunContextProvider, ...]:
 
 
 def register_wire_request_enricher(name: str, enricher: WireRequestEnricher) -> None:
+    _require_run_hooks_mutable()
     _WIRE_REQUEST_ENRICHERS[name] = enricher
 
 
 def unregister_wire_request_enricher(name: str) -> None:
+    _require_run_hooks_mutable()
     _WIRE_REQUEST_ENRICHERS.pop(name, None)
 
 
@@ -427,10 +475,12 @@ def iter_wire_request_enrichers() -> tuple[WireRequestEnricher, ...]:
 
 
 def register_run_source_extraction_listener(name: str, listener: RunSourceExtractionListener) -> None:
+    _require_run_hooks_mutable()
     _RUN_SOURCE_EXTRACTION_LISTENERS[name] = listener
 
 
 def unregister_run_source_extraction_listener(name: str) -> None:
+    _require_run_hooks_mutable()
     _RUN_SOURCE_EXTRACTION_LISTENERS.pop(name, None)
 
 
@@ -439,10 +489,12 @@ def iter_run_source_extraction_listeners() -> tuple[RunSourceExtractionListener,
 
 
 def register_run_inbox_delivery_provider(name: str, provider: RunInboxDeliveryProvider) -> None:
+    _require_run_hooks_mutable()
     _RUN_INBOX_DELIVERY_PROVIDERS[name] = provider
 
 
 def unregister_run_inbox_delivery_provider(name: str) -> None:
+    _require_run_hooks_mutable()
     _RUN_INBOX_DELIVERY_PROVIDERS.pop(name, None)
 
 
@@ -451,10 +503,12 @@ def iter_run_inbox_delivery_providers() -> tuple[RunInboxDeliveryProvider, ...]:
 
 
 def register_run_inbox_ack_provider(name: str, provider: RunInboxAckProvider) -> None:
+    _require_run_hooks_mutable()
     _RUN_INBOX_ACK_PROVIDERS[name] = provider
 
 
 def unregister_run_inbox_ack_provider(name: str) -> None:
+    _require_run_hooks_mutable()
     _RUN_INBOX_ACK_PROVIDERS.pop(name, None)
 
 
@@ -463,10 +517,12 @@ def iter_run_inbox_ack_providers() -> tuple[RunInboxAckProvider, ...]:
 
 
 def register_run_blackboard_provider(name: str, provider: RunBlackboardProvider) -> None:
+    _require_run_hooks_mutable()
     _RUN_BLACKBOARD_PROVIDERS[name] = provider
 
 
 def unregister_run_blackboard_provider(name: str) -> None:
+    _require_run_hooks_mutable()
     _RUN_BLACKBOARD_PROVIDERS.pop(name, None)
 
 
@@ -475,6 +531,7 @@ def iter_run_blackboard_providers() -> tuple[RunBlackboardProvider, ...]:
 
 
 def register_checkpoint_pointer_store(name: str, store: CheckpointPointerStore) -> None:
+    _require_run_hooks_mutable()
     _CHECKPOINT_POINTER_STORES[name] = store
 
 
@@ -539,7 +596,8 @@ def snapshot_run_hook_registrations() -> dict[str, tuple[str, ...]]:
 
 
 def clear_run_hook_registrations() -> None:
-    """清空所有运行核心钩子注册表（仅供隔离测试重置装配态，生产代码不得调用）。"""
+    """清空所有运行核心钩子注册表（仅供隔离测试重置装配态，冻结后禁止修改）。"""
+    _require_run_hooks_mutable()
     for registry in _all_run_hook_registries():
         registry.clear()
 
@@ -550,7 +608,7 @@ def capture_run_hook_registries() -> tuple[dict[str, Any], ...]:
 
 
 def restore_run_hook_registries(captured: tuple[dict[str, Any], ...]) -> None:
-    """将所有运行核心钩子注册表恢复到先前捕获的精确状态。"""
+    """将所有运行核心钩子注册表恢复到先前捕获的精确状态（测试夹具受控恢复，不破坏解冻态）。"""
     registries = _all_run_hook_registries()
     if len(captured) != len(registries):
         raise ValueError("捕获的钩子注册表数量不匹配")

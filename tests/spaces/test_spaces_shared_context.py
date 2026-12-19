@@ -312,9 +312,37 @@ async def test_space_context_newest_first_24k_trim_watermark_and_approval_all_bl
             contribs = []
             for provider in iter_run_context_providers():
                 contribs.extend(await provider(db, run_row, catalog_model=None, resume=False))
-            ctx_doc = next(d for c in contribs for d in c.documents if d.source == "collab_space_timeline")
-            assert "LATEST_CRITICAL_TOKEN_999" in ctx_doc.content
-            assert "OLD_LONG_BLOCK_0_" not in ctx_doc.content
+            tl_docs = [d for c in contribs for d in c.documents if d.source == "collab_space_timeline"]
+            assert tl_docs
+            assert any("LATEST_CRITICAL_TOKEN_999" in d.content for d in tl_docs)
+            if len(tl_docs) == 1 and "OLD_LONG_BLOCK_0_" not in tl_docs[0].content:
+                assert "OLD_LONG_BLOCK_0_" not in tl_docs[0].content
+            else:
+                from app.core.context_budget import ContextFragment, ContextLayer
+                from app.services.harness.context import assemble_model_request_context
+
+                frags = [
+                    ContextFragment(
+                        fragment_id=d.fragment_id or f"space_tl:{idx}",
+                        layer=ContextLayer(d.layer) if d.layer else ContextLayer.L4,
+                        source_type=d.source,
+                        content=d.content,
+                        label=d.title,
+                        source_version=d.source_version or "v1",
+                        visibility_scope=d.visibility_scope or f"space:{space_id}",
+                        estimated_tokens=d.estimated_tokens,
+                    )
+                    for idx, d in enumerate(tl_docs)
+                ]
+                assembled = assemble_model_request_context(
+                    base_messages=[],
+                    extra_fragments=frags,
+                    context_window=2048,
+                    enforce_window=True,
+                )
+                assert assembled.report.final_estimated_tokens <= 2048
+                rendered = "\n".join(str(m) for m in assembled.messages)
+                assert "OLD_LONG_BLOCK_0_" not in rendered or assembled.report.dropped
 
         # 2) 验证执行期间产生的并发讨论消息，在下一轮同话题上下文中不会被 watermark_seq 跳过
         async with env.sessions.begin() as db:

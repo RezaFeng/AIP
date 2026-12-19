@@ -73,7 +73,7 @@ async def test_background_delegation_detached_and_main_can_continue(tmp_path: Pa
             allow_ad_hoc=True,
         )
 
-        # 1. background=True 在个人会话中允许并默认使用 shared 工作区且立即返回，不中断主运行
+        # 1. background=True 在个人会话中允许并默认使用 isolated 安全隔离工作区且立即返回，不中断主运行
         dispatched_raw = await invoke_tool(
             tool,
             del_ctx,
@@ -83,7 +83,7 @@ async def test_background_delegation_detached_and_main_can_continue(tmp_path: Pa
                     {
                         "role": "市场调研员",
                         "task": "后台竞品分析",
-                        "instruction": "在共享工作区整理竞品对比报告",
+                        "instruction": "在隔离工作区整理竞品对比报告",
                         "enable_code_execution": True,
                     }
                 ],
@@ -93,7 +93,7 @@ async def test_background_delegation_detached_and_main_can_continue(tmp_path: Pa
         assert dispatched["background"] is True
         assert len(dispatched["dispatched"]) == 1
         bg_child_id = dispatched["dispatched"][0]["run_id"]
-        assert dispatched["dispatched"][0]["workspace_mode"] == AgentWorkspaceMode.SHARED.value
+        assert dispatched["dispatched"][0]["workspace_mode"] == AgentWorkspaceMode.ISOLATED.value
         assert dispatched["dispatched"][0]["execution_mode"] == RunExecutionMode.BACKGROUND.value
 
         # 3. 后台子代理不阻塞主运行完成，主运行 COMPLETED 后不级联取消后台子代理

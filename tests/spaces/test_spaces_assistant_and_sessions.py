@@ -531,8 +531,9 @@ async def test_space_assistant_entity_config_isolation_skills_mcp_ambient_and_gr
             )
             amb_by_name = {r.remote_name: r for r in amb_mcp_rows}
             assert set(amb_by_name) == {"search_kb", "create_ticket"}
-            assert (amb_by_name["search_kb"].approval_policy or {}).get("write_blocked") is False
-            assert (amb_by_name["create_ticket"].approval_policy or {}).get("write_blocked") is True
+            assert (amb_by_name["search_kb"].approval_policy or {}).get("outcome") == "allow"
+            assert (amb_by_name["create_ticket"].approval_policy or {}).get("outcome") == "deny"
+            assert (amb_by_name["create_ticket"].approval_policy or {}).get("reason") == "read_only_permission"
             assert amb_by_name["create_ticket"].requires_approval is False
 
         # 5) 授权管理员 Bob 退群后：群助手永不停用，标黄提示 credential_healthy=False，Carol 再次 @群助手 优雅降级保留公开 Skill、跳过 Bob 私有 Skill 与私有 MCP

@@ -874,10 +874,49 @@ def format_stagnation_alert_resume_result(payload: Mapping[str, Any], resolution
 
 
 _INTERRUPT_HANDLERS: dict[InterruptKind, InterruptHandler] = {}
+_INTERRUPT_HANDLERS_FROZEN: bool = False
+
+
+def _require_interrupt_handlers_mutable() -> None:
+    if _INTERRUPT_HANDLERS_FROZEN:
+        raise RuntimeError("运行中断处理器注册表已冻结，禁止在装配完成后动态修改")
+
+
+def freeze_interrupt_handler_registry() -> None:
+    """冻结运行中断处理器注册表。"""
+    global _INTERRUPT_HANDLERS_FROZEN
+    _INTERRUPT_HANDLERS_FROZEN = True
+
+
+def unfreeze_interrupt_handler_registry() -> None:
+    """解冻运行中断处理器注册表（仅供受控测试重置使用）。"""
+    global _INTERRUPT_HANDLERS_FROZEN
+    _INTERRUPT_HANDLERS_FROZEN = False
+
+
+def is_interrupt_handler_registry_frozen() -> bool:
+    """返回运行中断处理器注册表是否已冻结。"""
+    return _INTERRUPT_HANDLERS_FROZEN
 
 
 def register_interrupt_handler(handler: InterruptHandler) -> None:
+    _require_interrupt_handlers_mutable()
     _INTERRUPT_HANDLERS[handler.kind] = handler
+
+
+def unregister_interrupt_handler(kind: str | InterruptKind) -> None:
+    _require_interrupt_handlers_mutable()
+    _INTERRUPT_HANDLERS.pop(InterruptKind(kind), None)
+
+
+def clear_interrupt_handlers() -> None:
+    _require_interrupt_handlers_mutable()
+    _INTERRUPT_HANDLERS.clear()
+
+
+def snapshot_interrupt_handlers() -> tuple[str, ...]:
+    """返回当前已注册中断处理器类型键的确定性顺序快照。"""
+    return tuple(kind.value for kind in _INTERRUPT_HANDLERS)
 
 
 def get_interrupt_handler(kind: str | InterruptKind) -> InterruptHandler:
@@ -1078,12 +1117,14 @@ class ToolReconciliationInterruptHandler:
         return None
 
 
-register_interrupt_handler(UserQuestionInterruptHandler())
-register_interrupt_handler(DelegationInterruptHandler())
-register_interrupt_handler(TimerInterruptHandler())
-register_interrupt_handler(ExternalEventInterruptHandler())
-register_interrupt_handler(StagnationAlertInterruptHandler())
-register_interrupt_handler(ToolReconciliationInterruptHandler())
+def register_builtin_interrupt_handlers() -> None:
+    """显式幂等注册运行核心内置中断处理器（仅由 app/assembly.py 统一装配调用）。"""
+    register_interrupt_handler(UserQuestionInterruptHandler())
+    register_interrupt_handler(DelegationInterruptHandler())
+    register_interrupt_handler(TimerInterruptHandler())
+    register_interrupt_handler(ExternalEventInterruptHandler())
+    register_interrupt_handler(StagnationAlertInterruptHandler())
+    register_interrupt_handler(ToolReconciliationInterruptHandler())
 
 
 async def persist_interrupt(

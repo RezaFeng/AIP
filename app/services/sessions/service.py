@@ -57,6 +57,7 @@ from app.services.runs.hooks import (
     register_run_completion_hook,
     register_session_supervision_cancel_hook,
 )
+import app.services.runs.lifecycle as _runs_lifecycle
 from app.services.runs.lifecycle import (
     TERMINAL_STATES,
     RunConflictError,
@@ -308,9 +309,19 @@ async def archive_space_topic_sessions(
     return int(result.rowcount or 0)
 
 
-def _is_delegated_subagent_run(run: AgentRun) -> bool:
-    """判定运行是否为委派子任务（含转交至空闲会话后与旧父解绑但保留 delivery_target_session_id 的后台子任务）。"""
-    return run.parent_run_id is not None or run.delivery_target_session_id is not None
+def is_delegated_subagent_run(run: AgentRun) -> bool:
+    """判定运行是否为委派子任务（含转交至空闲会话后与旧父解绑但保留同会话 delivery_target_session_id 的后台子任务，排除跨会话工作区任务）。"""
+    if run.parent_run_id is not None:
+        return True
+    if run.delivery_target_session_id is None:
+        return False
+    if run.delivery_target_session_id != run.session_id:
+        return False
+    req_key = run.request_key or ""
+    return not req_key.startswith(("ws_task:", "space:"))
+
+
+_is_delegated_subagent_run = is_delegated_subagent_run
 
 
 class _SessionCheckpointPointerStore:
@@ -1206,10 +1217,10 @@ async def cancel_session_supervision_tree(
                 select(AgentRun)
                 .where(
                     or_(
-                        AgentRun.delivery_target_session_id == locked_session.id,
+                        AgentRun.session_id == locked_session.id,
                         and_(
-                            AgentRun.delivery_target_session_id.is_(None),
-                            AgentRun.session_id == locked_session.id,
+                            AgentRun.parent_run_id.is_not(None),
+                            AgentRun.delivery_target_session_id == locked_session.id,
                         ),
                     ),
                     AgentRun.is_deleted == 0,
@@ -1233,71 +1244,86 @@ async def cancel_session_supervision_tree(
 
     main_runs = [item for item in active_runs if not _is_delegated_subagent_run(item)]
     subagent_runs = [item for item in active_runs if _is_delegated_subagent_run(item)]
-    cancelled_main_run_ids: list[str] = []
-    cancelled_subagent_run_ids: list[str] = []
-    active_cancelling_count = 0
+    batch_cancel_fn = getattr(_runs_lifecycle, "cancel_session_runs_batch", None)
+    if callable(batch_cancel_fn):
+        cancel_res = await batch_cancel_fn(
+            db,
+            main_runs=main_runs,
+            subagent_runs=subagent_runs,
+            actor_id=actor_id,
+            now=current_time,
+            cancel_grace_seconds=grace_seconds,
+            failure_code="user_cancelled",
+        )
+        cancelled_main_run_ids = list(cancel_res.cancelled_main_run_ids)
+        cancelled_subagent_run_ids = list(cancel_res.cancelled_subagent_run_ids)
+        active_cancelling_count = int(cancel_res.active_cancelling_count)
+    else:
+        cancelled_main_run_ids = []
+        cancelled_subagent_run_ids = []
+        active_cancelling_count = 0
 
-    for target_run in (*subagent_runs, *main_runs):
-        is_main = not _is_delegated_subagent_run(target_run)
-        bucket = cancelled_main_run_ids if is_main else cancelled_subagent_run_ids
-        for _ in range(5):
-            if target_run.state == RunState.CANCELLED:
-                if target_run.id not in bucket:
+        for target_run in (*subagent_runs, *main_runs):
+            is_main = not _is_delegated_subagent_run(target_run)
+            bucket = cancelled_main_run_ids if is_main else cancelled_subagent_run_ids
+            for _ in range(5):
+                if target_run.state == RunState.CANCELLED:
+                    if target_run.id not in bucket:
+                        bucket.append(target_run.id)
+                    break
+                if target_run.state in TERMINAL_STATES:
+                    break
+                if target_run.state == RunState.CANCEL_REQUESTED:
+                    if target_run.cancel_deadline_at is None:
+                        target_run.cancel_deadline_at = cancel_deadline
+                        await db.flush()
+                    queue_run_cancel_signal(db, target_run.id)
+                    queue_run_notification(db, target_run.id, terminal=False)
                     bucket.append(target_run.id)
-                break
-            if target_run.state in TERMINAL_STATES:
-                break
-            if target_run.state == RunState.CANCEL_REQUESTED:
-                if target_run.cancel_deadline_at is None:
-                    target_run.cancel_deadline_at = cancel_deadline
-                    await db.flush()
-                queue_run_cancel_signal(db, target_run.id)
-                queue_run_notification(db, target_run.id, terminal=False)
-                bucket.append(target_run.id)
-                active_cancelling_count += 1
-                break
-            if target_run.state == RunState.RUNNING:
+                    active_cancelling_count += 1
+                    break
+                if target_run.state == RunState.RUNNING:
+                    try:
+                        updated = await transition_run_state(
+                            db,
+                            target_run,
+                            RunState.CANCEL_REQUESTED,
+                            now=current_time,
+                            cancel_grace_seconds=grace_seconds,
+                        )
+                    except RunConflictError:
+                        await db.refresh(target_run)
+                        continue
+                    queue_run_cancel_signal(db, updated.id)
+                    queue_run_notification(db, updated.id, terminal=False)
+                    bucket.append(updated.id)
+                    active_cancelling_count += 1
+                    break
+                # QUEUED / INTERRUPTED 直接落入 CANCELLED 终态
+                await db.execute(
+                    update(RunInterrupt)
+                    .where(
+                        RunInterrupt.run_id == target_run.id,
+                        RunInterrupt.state == InterruptState.PENDING,
+                        RunInterrupt.is_deleted == 0,
+                    )
+                    .values(state=InterruptState.CANCELLED, resolved_by=actor_id, resolved_at=current_time)
+                    .execution_options(synchronize_session=False)
+                )
                 try:
                     updated = await transition_run_state(
                         db,
                         target_run,
-                        RunState.CANCEL_REQUESTED,
+                        RunState.CANCELLED,
                         now=current_time,
-                        cancel_grace_seconds=grace_seconds,
+                        failure_code="user_cancelled",
                     )
                 except RunConflictError:
                     await db.refresh(target_run)
                     continue
-                queue_run_cancel_signal(db, updated.id)
-                queue_run_notification(db, updated.id, terminal=False)
+                queue_run_notification(db, updated.id, terminal=True)
                 bucket.append(updated.id)
-                active_cancelling_count += 1
                 break
-            # QUEUED / INTERRUPTED 直接落入 CANCELLED 终态
-            await db.execute(
-                update(RunInterrupt)
-                .where(
-                    RunInterrupt.run_id == target_run.id,
-                    RunInterrupt.state == InterruptState.PENDING,
-                    RunInterrupt.is_deleted == 0,
-                )
-                .values(state=InterruptState.CANCELLED, resolved_by=actor_id, resolved_at=current_time)
-                .execution_options(synchronize_session=False)
-            )
-            try:
-                updated = await transition_run_state(
-                    db,
-                    target_run,
-                    RunState.CANCELLED,
-                    now=current_time,
-                    failure_code="user_cancelled",
-                )
-            except RunConflictError:
-                await db.refresh(target_run)
-                continue
-            queue_run_notification(db, updated.id, terminal=True)
-            bucket.append(updated.id)
-            break
 
     audit(
         db,
@@ -1552,12 +1578,16 @@ async def rewind_agent_session(
     rewound_child_ids = [item.id for item in rewound_child_rows]
     all_rewound_run_ids = [*rewound_root_ids, *rewound_child_ids]
 
-    await db.execute(
-        update(AgentRun)
-        .where(AgentRun.id.in_(all_rewound_run_ids), AgentRun.is_deleted == 0)
-        .values(is_deleted=1)
-        .execution_options(synchronize_session=False)
-    )
+    soft_delete_fn = getattr(_runs_lifecycle, "soft_delete_runs_batch", None)
+    if callable(soft_delete_fn):
+        await soft_delete_fn(db, run_ids=all_rewound_run_ids)
+    else:
+        await db.execute(
+            update(AgentRun)
+            .where(AgentRun.id.in_(all_rewound_run_ids), AgentRun.is_deleted == 0)
+            .values(is_deleted=1)
+            .execution_options(synchronize_session=False)
+        )
     await db.execute(
         update(AgentRunMessage)
         .where(AgentRunMessage.run_id.in_(all_rewound_run_ids), AgentRunMessage.is_deleted == 0)

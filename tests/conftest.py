@@ -11,13 +11,23 @@ from sqlalchemy.engine import Engine
 logger.remove()
 logger.add(sys.stderr, level="WARNING")
 
-from app.assembly import assemble_plugins  # noqa: E402
+from app.assembly import assemble_plugins, is_plugin_registries_frozen, unfreeze_plugin_registries  # noqa: E402
 from app.core.config import get_config  # noqa: E402
 from app.core.settings import ArtifactStorageSettings  # noqa: E402
 from app.core.tenant import tenant_scope  # noqa: E402
 import app.services.artifacts.blob as _blob_module  # noqa: E402
 import app.services.artifacts.derived as _derived_module  # noqa: E402
 from tests.support.s3 import InMemoryS3Client  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _ensure_test_registries_mutable() -> Iterator[None]:
+    """受控测试解冻夹具：确保导入 app.main 或主动测试冻结后，单测仍可安全打桩与重置，并在用例结束时恢复可写。"""
+    if is_plugin_registries_frozen():
+        unfreeze_plugin_registries()
+    yield
+    if is_plugin_registries_frozen():
+        unfreeze_plugin_registries()
 
 
 @pytest.fixture(autouse=True)

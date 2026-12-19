@@ -49,17 +49,43 @@ _PROJECT_COUNT_KINDS: frozenset[str] = frozenset({"sessions", "automations"})
 _PROJECT_ARCHIVE_LISTENERS: dict[str, ProjectArchiveListener] = {}
 _PROJECT_DELETE_LISTENERS: dict[str, ProjectDeleteListener] = {}
 _PROJECT_COUNTS_PROVIDERS: dict[ProjectCountKind, ProjectCountsProvider] = {}
+_PROJECT_REGISTRIES_FROZEN: bool = False
+
+
+def _require_project_registries_mutable() -> None:
+    if _PROJECT_REGISTRIES_FROZEN:
+        raise RuntimeError("项目域扩展注册表已冻结，禁止在装配完成后动态修改")
+
+
+def freeze_project_registries() -> None:
+    """冻结项目域生命周期监听器与计数提供方注册表。"""
+    global _PROJECT_REGISTRIES_FROZEN
+    _PROJECT_REGISTRIES_FROZEN = True
+
+
+def unfreeze_project_registries() -> None:
+    """解冻项目域扩展注册表（仅供受控测试重置使用）。"""
+    global _PROJECT_REGISTRIES_FROZEN
+    _PROJECT_REGISTRIES_FROZEN = False
+
+
+def is_project_registries_frozen() -> bool:
+    """返回项目域扩展注册表是否已冻结。"""
+    return _PROJECT_REGISTRIES_FROZEN
 
 
 def register_project_archive_listener(name: str, listener: ProjectArchiveListener) -> None:
+    _require_project_registries_mutable()
     _PROJECT_ARCHIVE_LISTENERS[name] = listener
 
 
 def register_project_delete_listener(name: str, listener: ProjectDeleteListener) -> None:
+    _require_project_registries_mutable()
     _PROJECT_DELETE_LISTENERS[name] = listener
 
 
 def register_project_counts_provider(name: ProjectCountKind, provider: ProjectCountsProvider) -> None:
+    _require_project_registries_mutable()
     if name not in _PROJECT_COUNT_KINDS:
         raise ValueError(f"未知的项目计数提供方类型：{name!r}")
     _PROJECT_COUNTS_PROVIDERS[name] = provider

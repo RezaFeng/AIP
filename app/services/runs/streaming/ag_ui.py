@@ -592,6 +592,3 @@ async def emit_terminal_ag_ui_events(db: AsyncSession, run: AgentRun, state: str
 
 def register_ag_ui_delivery_hook() -> None:
     register_run_state_listener("ag_ui_terminal_events", emit_terminal_ag_ui_events)
-
-
-register_ag_ui_delivery_hook()

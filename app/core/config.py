@@ -193,6 +193,13 @@ class BaseConfig(BaseSettings):
     )
     MAX_SUBAGENTS_PER_TURN: int = Field(default=24, ge=1, le=128, description="单个顶层主 Run 跨波次累计允许派生的子代理总数上限", examples=[24])
     MAX_SUBAGENTS_PER_SESSION_WINDOW: int = Field(default=48, ge=1, le=256, description="单次人类用户轮次窗口同会话累计子代理配额上限", examples=[48])
+    MAX_DELEGATION_DEPTH: int = Field(
+        default=2,
+        ge=1,
+        le=5,
+        description="任务监督树允许的最大子代理嵌套委派深度（1 表示仅主控可委派；默认 2 允许获授委派能力的子代理继续向下委派一级）",
+        examples=[2],
+    )
     STAGNATION_WINDOW_STEPS: int = Field(default=4, ge=2, le=50, description="语义停滞检测首次滑窗步数阈值", examples=[4])
     STAGNATION_STRIKE2_WINDOW_STEPS: int = Field(default=3, ge=2, le=50, description="语义停滞二次触发滑窗步数阈值", examples=[3])
     STAGNATION_ERROR_COLLISION_THRESHOLD: int = Field(default=3, ge=2, le=20, description="语义停滞同类错误连续碰撞次数阈值", examples=[3])
@@ -584,6 +591,7 @@ class BaseConfig(BaseSettings):
             max_map_items_per_call=self.MAX_MAP_ITEMS_PER_CALL,
             max_subagents_per_turn=self.MAX_SUBAGENTS_PER_TURN,
             max_subagents_per_session_window=self.MAX_SUBAGENTS_PER_SESSION_WINDOW,
+            max_delegation_depth=self.MAX_DELEGATION_DEPTH,
             stagnation_window_steps=self.STAGNATION_WINDOW_STEPS,
             stagnation_strike2_window_steps=self.STAGNATION_STRIKE2_WINDOW_STEPS,
             stagnation_error_collision_threshold=self.STAGNATION_ERROR_COLLISION_THRESHOLD,

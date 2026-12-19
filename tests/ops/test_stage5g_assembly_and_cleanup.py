@@ -13,6 +13,9 @@ from app.assembly import (
     CORE_PLUGIN_ORDER,
     WORKSPACE_DOMAIN_PLUGIN_ORDER,
     assemble_plugins,
+    freeze_plugin_registries,
+    is_plugin_registries_frozen,
+    unfreeze_plugin_registries,
 )
 from app.core.lifespan import (
     register_shutdown_hook,
@@ -22,28 +25,49 @@ from app.core.lifespan import (
     unregister_startup_hook,
 )
 from app.core.settings import AppSettings
+from app.services.auth.hooks import register_grant_revoked_listener
 import app.services.automations.dispatcher as automations_dispatcher
+from app.services.automations.dispatcher import register_post_commit_drainer
+from app.services.memory.jobs import register_memory_source_loader
+from app.services.memory.protocols import register_write_policy_plugin
+from app.services.projects.service import register_project_archive_listener
 from app.services.runs.hooks import (
     capture_run_hook_registries,
     clear_run_hook_registrations,
+    register_run_state_listener,
     restore_run_hook_registries,
     snapshot_run_hook_registrations,
+    unregister_run_state_listener,
 )
+from app.services.runs.interrupts import (
+    clear_interrupt_handlers,
+    register_builtin_interrupt_handlers,
+    snapshot_interrupt_handlers,
+)
+from app.services.runs.streaming.bus import unregister_blackboard_revision_hooks
+from app.services.sessions.delegation import register_space_delegation_provider
+from app.services.sessions.workspace_tasks import register_space_workspace_adapter
+from app.services.spaces.router import register_space_routing_executor
+from app.services.spaces.service import register_space_lifecycle_listener
+from app.services.spaces.timeline import register_space_message_created_listener
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
 def test_unified_plugin_assembly_roles_order_and_idempotent_reset(tmp_path: Path) -> None:
-    """校验 API / Worker / Test 三角色的共享确定顺序、角色差异与重复装配/重置零重复。"""
+    """校验 API / Worker / Test 三角色的共享确定顺序、角色差异、clear+重装完整性与启动后冻结。"""
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'assembly.db'}")
     sessions = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
     prev_lifespan = snapshot_lifespan_hooks()
     prev_run_hooks = capture_run_hook_registries()
     try:
+        unfreeze_plugin_registries()
         unregister_shutdown_hook("provider_gateway")
+        unregister_shutdown_hook("close_stream_hub")
         clear_run_hook_registrations()
+        clear_interrupt_handlers()
 
-        # 1) Test 角色：仅注册共享核心插件，不注入 API provider_lifecycle 关闭钩子
+        # 1) Test 角色：仅注册共享核心插件，默认保持未冻结便于单测打桩，不注入 API lifespan 关闭钩子
         test_res_1 = assemble_plugins(role="test")
         snap_test_1 = snapshot_run_hook_registrations()
         test_res_2 = assemble_plugins(role="test")
@@ -51,17 +75,32 @@ def test_unified_plugin_assembly_roles_order_and_idempotent_reset(tmp_path: Path
 
         assert test_res_1.registered_plugins == CORE_PLUGIN_ORDER
         assert test_res_1.memory_deps is None
+        assert test_res_1.frozen is False
+        assert is_plugin_registries_frozen() is False
         assert test_res_2.registered_plugins == test_res_1.registered_plugins
         assert snap_test_2 == snap_test_1
         assert "provider_gateway" not in snapshot_lifespan_hooks()["shutdown"]
+        assert "close_stream_hub" not in snapshot_lifespan_hooks()["shutdown"]
+        # 验证 clear + assemble_plugins 完整恢复全部 7 类中断处理器（零依赖模块导入期隐式注册）
+        assert set(snapshot_interrupt_handlers()) == {
+            "user_question",
+            "delegation",
+            "timer",
+            "external_event",
+            "stagnation_alert",
+            "tool_reconciliation",
+            "tool_approval",
+        }
 
-        # 2) Worker 角色：共享核心 + 工作区/协作/自动化域 + 记忆插件，不污染 FastAPI lifespan
+        # 2) Worker 角色：共享核心 + 工作区/协作/自动化域 + 记忆插件，完成后自动冻结，不污染 FastAPI lifespan
         clear_run_hook_registrations()
+        clear_interrupt_handlers()
         worker_res_1 = assemble_plugins(
             role="worker",
             settings=AppSettings(),
             sessions=sessions,
             dialect_name="sqlite",
+            freeze=False,
         )
         snap_worker_1 = snapshot_run_hook_registrations()
         worker_res_2 = assemble_plugins(
@@ -76,16 +115,22 @@ def test_unified_plugin_assembly_roles_order_and_idempotent_reset(tmp_path: Path
         assert worker_res_1.registered_plugins == expected_worker
         assert worker_res_1.memory_deps is not None
         assert worker_res_2.registered_plugins == expected_worker
+        assert worker_res_2.frozen is True
+        assert is_plugin_registries_frozen() is True
         assert snap_worker_2 == snap_worker_1
         assert "provider_gateway" not in snapshot_lifespan_hooks()["shutdown"]
+        assert "close_stream_hub" not in snapshot_lifespan_hooks()["shutdown"]
 
-        # 3) API 角色：共享集与 Worker 完全同序，且额外注册 API 专属 provider_lifecycle
+        # 3) API 角色：先受控解冻再装配，共享集与 Worker 完全同序，且额外注册 API 专属 provider_lifecycle + stream_bus_lifecycle 并自动冻结
+        unfreeze_plugin_registries()
         clear_run_hook_registrations()
+        clear_interrupt_handlers()
         api_res_1 = assemble_plugins(
             role="api",
             settings=AppSettings(),
             sessions=sessions,
             dialect_name="sqlite",
+            freeze=False,
         )
         snap_api_1 = snapshot_run_hook_registrations()
         api_res_2 = assemble_plugins(
@@ -96,24 +141,104 @@ def test_unified_plugin_assembly_roles_order_and_idempotent_reset(tmp_path: Path
         )
         snap_api_2 = snapshot_run_hook_registrations()
 
-        assert api_res_1.registered_plugins == (*expected_worker, "provider_lifecycle")
+        assert api_res_1.registered_plugins == (*expected_worker, "provider_lifecycle", "stream_bus_lifecycle")
         assert api_res_2.registered_plugins == api_res_1.registered_plugins
+        assert api_res_2.frozen is True
+        assert is_plugin_registries_frozen() is True
         assert snap_api_1 == snap_worker_1
         assert snap_api_2 == snap_api_1
         assert snapshot_lifespan_hooks()["shutdown"].count("provider_gateway") == 1
+        assert snapshot_lifespan_hooks()["shutdown"].count("close_stream_hub") == 1
 
         # 4) 所有钩子注册表内均无重复项
         for reg_name, names in snap_api_1.items():
             assert len(names) == len(set(names)), f"钩子表 {reg_name} 出现重复注册: {names}"
 
         # 5) 启用记忆插件但未显式传入依赖时必须失败关闭
+        unfreeze_plugin_registries()
         with pytest.raises(ValueError, match="sessions"):
             assemble_plugins(role="worker", settings=AppSettings())
     finally:
+        unfreeze_plugin_registries()
         if "provider_gateway" not in prev_lifespan["shutdown"]:
             unregister_shutdown_hook("provider_gateway")
+        if "close_stream_hub" not in prev_lifespan["shutdown"]:
+            unregister_shutdown_hook("close_stream_hub")
         restore_run_hook_registries(prev_run_hooks)
+        register_builtin_interrupt_handlers()
+        assemble_plugins(role="test")
         engine.sync_engine.dispose()
+
+
+def test_plugin_registries_freeze_blocks_all_post_startup_mutations() -> None:
+    """冻结后任意域注册表的 register_* / unregister_* / clear_* 修改均直接抛 RuntimeError，受控解冻后恢复。"""
+    async def _noop(*_args: Any, **_kwargs: Any) -> Any:
+        return None
+
+    unfreeze_plugin_registries()
+    assert is_plugin_registries_frozen() is False
+    freeze_plugin_registries()
+    try:
+        assert is_plugin_registries_frozen() is True
+        with pytest.raises(RuntimeError, match="已冻结"):
+            register_run_state_listener("probe", _noop)
+        with pytest.raises(RuntimeError, match="已冻结"):
+            unregister_run_state_listener("probe")
+        with pytest.raises(RuntimeError, match="已冻结"):
+            clear_run_hook_registrations()
+        with pytest.raises(RuntimeError, match="已冻结"):
+            clear_interrupt_handlers()
+        with pytest.raises(RuntimeError, match="已冻结"):
+            register_startup_hook("probe", _noop)
+        with pytest.raises(RuntimeError, match="已冻结"):
+            unregister_shutdown_hook("probe")
+        with pytest.raises(RuntimeError, match="已冻结"):
+            unregister_blackboard_revision_hooks()
+        with pytest.raises(RuntimeError, match="已冻结"):
+            register_grant_revoked_listener("probe", _noop)
+        with pytest.raises(RuntimeError, match="已冻结"):
+            register_memory_source_loader("probe", _noop)
+        with pytest.raises(RuntimeError, match="已冻结"):
+            register_write_policy_plugin(object())  # type: ignore[arg-type]
+        with pytest.raises(RuntimeError, match="已冻结"):
+            register_space_lifecycle_listener("probe", _noop)
+        with pytest.raises(RuntimeError, match="已冻结"):
+            register_space_message_created_listener("probe", _noop)
+        with pytest.raises(RuntimeError, match="已冻结"):
+            register_space_routing_executor(_noop)
+        with pytest.raises(RuntimeError, match="已冻结"):
+            register_project_archive_listener("probe", _noop)
+        with pytest.raises(RuntimeError, match="已冻结"):
+            register_post_commit_drainer("probe", _noop)
+        with pytest.raises(RuntimeError, match="已冻结"):
+            register_space_delegation_provider(roster_provider=_noop, target_resolver=_noop)
+        with pytest.raises(RuntimeError, match="已冻结"):
+            register_space_workspace_adapter(None)
+    finally:
+        unfreeze_plugin_registries()
+    assert is_plugin_registries_frozen() is False
+
+
+def test_migrated_service_modules_have_zero_import_time_register_calls() -> None:
+    """校验已迁移模块在导入期顶层零隐式 register_* 调用，全部由 app/assembly.py 显式装配。"""
+    checked_paths = (
+        ROOT / "app/services/memory/policy.py",
+        ROOT / "app/services/runs/interrupts.py",
+        ROOT / "app/services/runs/streaming/ag_ui.py",
+        ROOT / "app/services/runs/streaming/bus.py",
+        ROOT / "app/services/sessions/delegation.py",
+        ROOT / "app/services/spaces/routing_executor.py",
+    )
+    violations: list[str] = []
+    for path in checked_paths:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in tree.body:
+            if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+                fn = node.value.func
+                name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
+                if "register" in name:
+                    violations.append(f"{path.relative_to(ROOT)}:{node.lineno}: {name}(...)")
+    assert not violations, f"发现模块导入期隐式插件注册: {violations}"
 
 
 @pytest.mark.anyio

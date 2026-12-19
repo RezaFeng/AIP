@@ -16,25 +16,52 @@ from app.db.session import close_db, init_db
 project_config = get_config()
 _STARTUP_HOOKS: dict[str, Callable[[], Awaitable[None]]] = {}
 _SHUTDOWN_HOOKS: dict[str, Callable[[], Awaitable[None]]] = {}
+_LIFESPAN_HOOKS_FROZEN: bool = False
+
+
+def _require_lifespan_hooks_mutable() -> None:
+    if _LIFESPAN_HOOKS_FROZEN:
+        raise RuntimeError("应用生命周期钩子注册表已冻结，禁止在启动完成后动态修改")
+
+
+def freeze_lifespan_hooks() -> None:
+    """冻结应用启动/关闭钩子注册表，禁止运行期篡改。"""
+    global _LIFESPAN_HOOKS_FROZEN
+    _LIFESPAN_HOOKS_FROZEN = True
+
+
+def unfreeze_lifespan_hooks() -> None:
+    """解冻应用启动/关闭钩子注册表（仅供受控测试重置使用）。"""
+    global _LIFESPAN_HOOKS_FROZEN
+    _LIFESPAN_HOOKS_FROZEN = False
+
+
+def is_lifespan_hooks_frozen() -> bool:
+    """返回应用生命周期钩子注册表是否已冻结。"""
+    return _LIFESPAN_HOOKS_FROZEN
 
 
 def register_startup_hook(name: str, hook: Callable[[], Awaitable[None]]) -> None:
     """注册应用启动时执行的异步初始化钩子（按名称幂等覆盖）。"""
+    _require_lifespan_hooks_mutable()
     _STARTUP_HOOKS[name] = hook
 
 
 def unregister_startup_hook(name: str) -> None:
     """按名称注销启动钩子。"""
+    _require_lifespan_hooks_mutable()
     _STARTUP_HOOKS.pop(name, None)
 
 
 def register_shutdown_hook(name: str, hook: Callable[[], Awaitable[None]]) -> None:
     """注册应用关闭时执行的异步清理钩子（按名称幂等覆盖）。"""
+    _require_lifespan_hooks_mutable()
     _SHUTDOWN_HOOKS[name] = hook
 
 
 def unregister_shutdown_hook(name: str) -> None:
     """按名称注销关闭钩子。"""
+    _require_lifespan_hooks_mutable()
     _SHUTDOWN_HOOKS.pop(name, None)
 
 

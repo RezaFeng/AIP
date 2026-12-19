@@ -52,7 +52,7 @@ from app.services.runs.lifecycle import (
     queue_worker_wakeup,
 )
 from app.services.runs.streaming.sse import bump_blackboard_revision
-from app.services.sessions.service import effective_session_model, validate_session_model
+from app.services.sessions.service import effective_session_model, is_delegated_subagent_run, validate_session_model
 from app.services.skills.bindings import snapshot_run_skills
 from app.services.tools.registry import snapshot_run_tools
 
@@ -259,7 +259,7 @@ def format_inbox_wakeup_envelope(events: Sequence[SessionInboxEvent]) -> str:
 
 async def peek_running_inbox_events(db: AsyncSession, run: AgentRun) -> list[dict[str, Any]]:
     """RunInboxDeliveryProvider（只读）：主运行处于 RUNNING 时，在模型调用前只读窥视到期 pending 事件，绝不在模型调用前落库消费。"""
-    if run.parent_run_id is not None or run.delivery_target_session_id is not None or run.session_id is None or run.state != RunState.RUNNING:
+    if is_delegated_subagent_run(run) or run.session_id is None or run.state != RunState.RUNNING:
         return []
     now = shanghai_now(naive=True)
     pending_rows = list(
@@ -318,7 +318,7 @@ async def _expire_pre_tombstone_pending_inbox_events(
     now: datetime,
 ) -> int:
     """在写事务内将低于会话当前 cancel_epoch 世代的到期 pending 收件箱事件原子过期。"""
-    if run.parent_run_id is not None or run.delivery_target_session_id is not None or run.session_id is None:
+    if is_delegated_subagent_run(run) or run.session_id is None:
         return 0
     current_session_epoch = int(
         (
@@ -362,7 +362,7 @@ async def _expire_pre_tombstone_pending_inbox_events(
 
 async def ack_running_inbox_events(db: AsyncSession, run: AgentRun, event_ids: Sequence[str]) -> int:
     """RunInboxAckProvider：与步骤提交同事务原子确认已注入模型的收件箱事件并清理取消墓碑前残余 pending 事件，CAS 失败随事务整体回滚。"""
-    if run.parent_run_id is not None or run.delivery_target_session_id is not None or run.session_id is None:
+    if is_delegated_subagent_run(run) or run.session_id is None:
         return 0
     now = shanghai_now(naive=True)
     expired_count = await _expire_pre_tombstone_pending_inbox_events(db, run, now=now)
@@ -831,7 +831,7 @@ async def execute_session_inbox_wakeup(
             queue_worker_wakeup(db, "reactive_wakeup_created")
             signals = pop_post_commit_signals(db)
 
-        await bump_blackboard_revision(session_id=batch.session_id, project_id=project_id)
+        await bump_blackboard_revision(session_id=batch.session_id, project_id=project_id, redis_enabled=redis_enabled)
         if signals:
             await flush_post_commit_signals(sessions, signals, redis_enabled=redis_enabled)
     return created_run

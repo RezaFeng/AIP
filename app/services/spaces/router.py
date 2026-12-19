@@ -153,11 +153,31 @@ class SpaceRoutingClaim:
 
 SpaceRoutingExecutorFn = Callable[..., Awaitable[Any]]
 _SPACE_ROUTING_EXECUTOR: SpaceRoutingExecutorFn | None = None
+_SPACE_ROUTING_REGISTRY_FROZEN: bool = False
 _LAST_ROUTING_ENGINE_REF: weakref.ref[AsyncEngine] | None = None
 
 
+def freeze_space_routing_registry() -> None:
+    """冻结协作空间路由执行器注册表。"""
+    global _SPACE_ROUTING_REGISTRY_FROZEN
+    _SPACE_ROUTING_REGISTRY_FROZEN = True
+
+
+def unfreeze_space_routing_registry() -> None:
+    """解冻协作空间路由执行器注册表（仅供受控测试重置使用）。"""
+    global _SPACE_ROUTING_REGISTRY_FROZEN
+    _SPACE_ROUTING_REGISTRY_FROZEN = False
+
+
+def is_space_routing_registry_frozen() -> bool:
+    """返回协作空间路由执行器注册表是否已冻结。"""
+    return _SPACE_ROUTING_REGISTRY_FROZEN
+
+
 def register_space_routing_executor(executor: SpaceRoutingExecutorFn) -> None:
-    """由 timeline 模块登记持久化路由执行器，供测试辅助排空函数无环调用。"""
+    """由装配入口登记持久化路由执行器，供测试辅助排空函数无环调用。"""
+    if _SPACE_ROUTING_REGISTRY_FROZEN:
+        raise RuntimeError("协作空间路由执行器注册表已冻结，禁止在装配完成后动态修改")
     global _SPACE_ROUTING_EXECUTOR
     _SPACE_ROUTING_EXECUTOR = executor
 

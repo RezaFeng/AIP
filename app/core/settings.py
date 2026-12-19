@@ -113,6 +113,7 @@ class RunRuntimeSettings:
     max_map_items_per_call: int = 24
     max_subagents_per_turn: int = 24
     max_subagents_per_session_window: int = 48
+    max_delegation_depth: int = 2
     stagnation_window_steps: int = 4
     stagnation_strike2_window_steps: int = 3
     stagnation_error_collision_threshold: int = 3

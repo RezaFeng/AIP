@@ -779,4 +779,6 @@ async def execute_space_routing_job(
         return []
 
 
-register_space_routing_executor(execute_space_routing_job)
+def register_space_routing_plugins() -> None:
+    """显式幂等注册协作空间持久化路由执行器（由 app/assembly.py 统一装配调用）。"""
+    register_space_routing_executor(execute_space_routing_job)

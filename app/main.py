@@ -28,18 +28,10 @@ from app.services.skills.package import MAX_PACKAGE_BYTES
 from app.services.skills.registry import MAX_IMPORT_FILES
 
 project_config = get_config()
-_api_assembly = assemble_plugins(
-    role="api",
-    settings=project_config.to_app_settings(),
-    sessions=AsyncSessionLocal,
-    dialect_name=engine.dialect.name,
-)
-_memory_deps = _api_assembly.memory_deps
+
+
 async def _shutdown_telemetry_runtime() -> None:
     shutdown_telemetry()
-
-
-register_shutdown_hook("shutdown_telemetry", _shutdown_telemetry_runtime)
 
 
 async def _configure_telemetry_runtime() -> None:
@@ -50,10 +42,6 @@ async def _configure_telemetry_runtime() -> None:
 async def _register_provider_authority() -> None:
     """应用启动阶段绑定供应商版本权威校验会话工厂，确保跨进程配置/密钥变更即使漏播也能即时拦截。"""
     register_provider_authority_sessions(AsyncSessionLocal)
-
-
-register_startup_hook("configure_telemetry_runtime", _configure_telemetry_runtime)
-register_startup_hook("provider_authority_sessions", _register_provider_authority)
 
 
 async def _bootstrap_tenant_foundation() -> None:
@@ -68,7 +56,18 @@ async def _bootstrap_tenant_foundation() -> None:
         logger.warning("跳过启动时租户与内置角色引导（数据库表尚未就绪）: {}", type(exc).__name__)
 
 
+register_shutdown_hook("shutdown_telemetry", _shutdown_telemetry_runtime)
+register_startup_hook("configure_telemetry_runtime", _configure_telemetry_runtime)
+register_startup_hook("provider_authority_sessions", _register_provider_authority)
 register_startup_hook("bootstrap_tenant_foundation", _bootstrap_tenant_foundation)
+
+_api_assembly = assemble_plugins(
+    role="api",
+    settings=project_config.to_app_settings(),
+    sessions=AsyncSessionLocal,
+    dialect_name=engine.dialect.name,
+)
+_memory_deps = _api_assembly.memory_deps
 
 
 def _resolve_upload_limit(method: str, path: str) -> int | None:

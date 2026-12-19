@@ -6,7 +6,7 @@ Y-Point 的 API 和 Worker 独立运行。外部前端 `nashu-aip` 和其他客�
 
 ## 核心业务闭环
 
-1. **接收请求**　[FastAPI 入口](../app/main.py) 与 [Worker 入口](../app/worker.py) 均通过 [统一插件装配](../app/assembly.py) 按固定顺序幂等注册共享域插件，并隔离角色专属生命周期钩子。`app/api/v2/` 负责 HTTP 契约、鉴权和响应，业务决策交给领域服务。
+1. **接收请求**　[FastAPI 入口](../app/main.py) 与 [Worker 入口](../app/worker.py) 均通过 [统一插件装配](../app/assembly.py) 按固定顺序幂等注册共享域插件（彻底消除模块导入期隐式 `register_*` 副作用），隔离角色专属生命周期钩子，并在 `api` / `worker` 启动装配完成后自动冻结全仓插件注册表（`freeze_plugin_registries` 拦截启动后动态修改，`test` 角色与受控夹具支持解冻打桩）。`app/api/v2/` 负责 HTTP 契约、鉴权和响应，业务决策交给领域服务。
 2. **创建运行**　[运行生命周期](../app/services/runs/lifecycle.py) 在域事务内持久化业务事实并通过事务作用域 `PostCommitSignals` 暂存唤醒/流/黑板通知（回滚即清空，丢失可由数据库恢复）。API 可以直接返回运行信息，也可以保持 SSE 连接。
 3. **认领与执行**　[Worker 入口](../app/worker.py) 启动独立隔离命名空间的执行器（按实例写入健康与就绪标记，排空时立即撤销就绪并保持存活）。Worker 通过数据库租约认领任务，装配模型、上下文与工具，再由 [Harness](../app/services/harness/engine.py) 推进 `Agent.iter()`。
 4. **保存与恢复**　每步新增的不可变消息按 `(tenant_id, thread_id, chunk_seq)` 增量写入 `yp_thread_message_chunk`，`RunStepSnapshot` 通过 `message_refs_json` 引用分块，消除长程运行 $O(N^2)$ 写放大；终态运行超期中间快照由 Worker 按 `(sort_ts, id)` 持久游标推进冷热分层 GC（锁外归档、短事务与分叉统一锁序复核后删除）。需要人工确认、定时休眠（`timer`）、外部信号（`external_event`）或语义停滞确认（`stagnation_alert`）时保存 `RunInterrupt` 并释放执行槽位。
@@ -23,7 +23,7 @@ Y-Point 的 API 和 Worker 独立运行。外部前端 `nashu-aip` 和其他客�
 | [auth](../app/services/auth/) | 登录失败、凭据过期 | 账号、浏览器会话与 Bearer 身份 |
 | [agents](../app/services/agents/) | 助手配置、能力绑定 | 个人主控和专职 Agent 的配置与可见性 |
 | [providers](../app/services/providers/) | 模型请求失败、限流 | 供应商连接、模型目录、三车道 QoS 自适应背压与分项 Token 用量 |
-| [sessions](../app/services/sessions/) | 历史、委派、黑板、收件箱、转交 | 会话、反应式收件箱、协作黑板（`blackboard.py`）、DAG 委派/批处理工具（`subagent_tools.py`）与工作区任务工具 |
+| [sessions](../app/services/sessions/) | 历史、委派、黑板、收件箱、转交 | 会话、反应式收件箱、协作黑板（`blackboard.py`）、有界多级监督树委派/批处理（`delegation.py`/`subagent_tools.py`，默认安全隔离工作区、`INTERRUPTED` 释放槽位防死锁）与跨会话工作区任务编排（`workspace_tasks.py`） |
 | [runs](../app/services/runs/) | 排队、审批、休眠、重连 | 运行生命周期、执行阶段投影、中断与流式卸载回放 |
 | [worker](../app/services/worker/) | 任务未执行、进程退出 | 层次公平队列认领、租约续期、后台作业池与快照 GC |
 | [harness](../app/services/harness/) | 模型上下文、停滞、工具循环 | 提示词、增量消息分块、比例预算、语义停滞告警与出站增强 |
@@ -37,7 +37,7 @@ Y-Point 的 API 和 Worker 独立运行。外部前端 `nashu-aip` 和其他客�
 | [automations](../app/services/automations/) | 定时或 Webhook 未触发 | 调度、派发、无人值守审批与收件箱 |
 | [memory](../app/services/memory/) | 记忆召回、提炼、审核、遗忘 | 多租户五维长期记忆（`store_pg.py`/`policy.py`/`recall.py`/`jobs.py`）、可拔插原生 PG `vector` HNSW+GIN 双路 RRF 检索与出站副本注入 |
 
-领域服务不得反向导入 API。运行核心通过 [hooks](../app/services/runs/hooks.py) 接收领域扩展，例如 [空间钩子](../app/services/spaces/hooks.py) 提供访问策略、上下文和完成后的归档。模块白名单、禁止导入方向及依赖环检查由架构测试维护。
+领域服务不得反向导入 API。运行核心通过 [hooks](../app/services/runs/hooks.py) 接收领域扩展，例如 [空间钩子](../app/services/spaces/hooks.py) 提供访问策略、上下文和完成后的归档；所有域注册表在 [统一插件装配](../app/assembly.py) 完成 `api` / `worker` 装配后自动冻结，启动后任何未授权动态增删均立即抛 `RuntimeError`。模块白名单、禁止导入方向及依赖环检查由架构测试维护。
 
 ## 核心对象与数据关系
 

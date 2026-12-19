@@ -159,15 +159,40 @@ class SpaceMessageWithdrawnListener(Protocol):
 
 _SPACE_MESSAGE_CREATED_LISTENERS: dict[str, SpaceMessageCreatedListener] = {}
 _SPACE_MESSAGE_WITHDRAWN_LISTENERS: dict[str, SpaceMessageWithdrawnListener] = {}
+_SPACE_TIMELINE_FROZEN: bool = False
+
+
+def _require_space_timeline_mutable() -> None:
+    if _SPACE_TIMELINE_FROZEN:
+        raise RuntimeError("协作空间消息时间线监听器注册表已冻结，禁止在装配完成后动态修改")
+
+
+def freeze_space_timeline_registries() -> None:
+    """冻结协作空间消息创建/撤回监听器注册表。"""
+    global _SPACE_TIMELINE_FROZEN
+    _SPACE_TIMELINE_FROZEN = True
+
+
+def unfreeze_space_timeline_registries() -> None:
+    """解冻协作空间消息时间线监听器注册表（仅供受控测试重置使用）。"""
+    global _SPACE_TIMELINE_FROZEN
+    _SPACE_TIMELINE_FROZEN = False
+
+
+def is_space_timeline_registries_frozen() -> bool:
+    """返回协作空间消息时间线监听器注册表是否已冻结。"""
+    return _SPACE_TIMELINE_FROZEN
 
 
 def register_space_message_created_listener(name: str, listener: SpaceMessageCreatedListener) -> None:
     """注册协作空间人类消息入库同事务监听器（依赖倒置，零反向导入）。"""
+    _require_space_timeline_mutable()
     _SPACE_MESSAGE_CREATED_LISTENERS[name] = listener
 
 
 def unregister_space_message_created_listener(name: str) -> None:
     """注销协作空间消息创建监听器。"""
+    _require_space_timeline_mutable()
     _SPACE_MESSAGE_CREATED_LISTENERS.pop(name, None)
 
 
@@ -193,11 +218,13 @@ async def notify_space_message_created(
 
 def register_space_message_withdrawn_listener(name: str, listener: SpaceMessageWithdrawnListener) -> None:
     """注册协作空间消息撤回同事务监听器（供记忆域级联失效证据与索引）。"""
+    _require_space_timeline_mutable()
     _SPACE_MESSAGE_WITHDRAWN_LISTENERS[name] = listener
 
 
 def unregister_space_message_withdrawn_listener(name: str) -> None:
     """注销协作空间消息撤回监听器。"""
+    _require_space_timeline_mutable()
     _SPACE_MESSAGE_WITHDRAWN_LISTENERS.pop(name, None)
 
 
@@ -951,6 +978,7 @@ async def launch_space_task_run(
     display_name_override: str | None = None,
     automation_id: str | None = None,
     automation_approval_policy: str | None = None,
+    delivery_target_session_id: str | None = None,
     mcp_settings: McpSettings | None = None,
     run_settings: RunRuntimeSettings | None = None,
 ) -> AgentRun:
@@ -1023,6 +1051,7 @@ async def launch_space_task_run(
             credential_actor_id=eff_cred_actor_id,
             trigger_message_seq=trigger_message_seq,
             cancel_epoch=int(getattr(topic_session, "cancel_epoch", 0) or 0),
+            delivery_target_session_id=delivery_target_session_id,
             allow_thread_queue=allow_thread_queue,
             run_settings=active_run_settings,
         )
@@ -1102,6 +1131,7 @@ async def launch_space_task_run(
             credential_actor_id=cred_actor_id,
             trigger_message_seq=trigger_message_seq,
             cancel_epoch=int(getattr(topic_session, "cancel_epoch", 0) or 0),
+            delivery_target_session_id=delivery_target_session_id,
             allow_thread_queue=allow_thread_queue,
             run_settings=active_run_settings,
         )

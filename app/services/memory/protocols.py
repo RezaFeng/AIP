@@ -488,15 +488,40 @@ _SHADOW_EXTRACTORS: dict[str, MemoryExtractorBackend] = {}
 _RERANKERS: dict[str, MemoryRerankerBackend] = {"noop": NoopReranker()}
 _SCOPE_ADAPTERS: dict[str, ScopeContainerAdapter] = {}
 _WRITE_POLICY_PLUGINS: dict[str, WritePolicyPlugin] = {}
+_MEMORY_PROTOCOL_REGISTRIES_FROZEN: bool = False
+
+
+def _require_memory_registries_mutable() -> None:
+    if _MEMORY_PROTOCOL_REGISTRIES_FROZEN:
+        raise RuntimeError("记忆域协议插件注册表已冻结，禁止在装配完成后动态修改")
+
+
+def freeze_memory_protocol_registries() -> None:
+    """冻结记忆域检索索引、提炼器、重排器、范围适配器与写入门禁注册表。"""
+    global _MEMORY_PROTOCOL_REGISTRIES_FROZEN
+    _MEMORY_PROTOCOL_REGISTRIES_FROZEN = True
+
+
+def unfreeze_memory_protocol_registries() -> None:
+    """解冻记忆域协议插件注册表（仅供受控测试重置使用）。"""
+    global _MEMORY_PROTOCOL_REGISTRIES_FROZEN
+    _MEMORY_PROTOCOL_REGISTRIES_FROZEN = False
+
+
+def is_memory_protocol_registries_frozen() -> bool:
+    """返回记忆域协议插件注册表是否已冻结。"""
+    return _MEMORY_PROTOCOL_REGISTRIES_FROZEN
 
 
 def register_memory_index_backend(name: str, backend: MemoryIndexBackend) -> None:
     """幂等注册检索索引插件。"""
+    _require_memory_registries_mutable()
     _INDEX_BACKENDS[name] = backend
 
 
 def unregister_memory_index_backend(name: str) -> None:
     """注销检索索引插件。"""
+    _require_memory_registries_mutable()
     _INDEX_BACKENDS.pop(name, None)
 
 
@@ -515,11 +540,13 @@ def get_memory_index_backend(name: str) -> MemoryIndexBackend:
 
 def register_memory_extractor(name: str, backend: MemoryExtractorBackend) -> None:
     """幂等注册主记忆提炼插件（可按名称热替换默认 PydanticAI 提炼器）。"""
+    _require_memory_registries_mutable()
     _PRIMARY_EXTRACTORS[name] = backend
 
 
 def unregister_memory_extractor(name: str) -> None:
     """注销主记忆提炼插件。"""
+    _require_memory_registries_mutable()
     _PRIMARY_EXTRACTORS.pop(name, None)
 
 
@@ -532,11 +559,13 @@ def get_memory_extractor(name: str | None = None) -> MemoryExtractorBackend | No
 
 def register_shadow_memory_extractor(name: str, backend: MemoryExtractorBackend) -> None:
     """注册影子提炼插件：与主插件对相同来源并行评测，结果只记录计数，无落库权。"""
+    _require_memory_registries_mutable()
     _SHADOW_EXTRACTORS[name] = backend
 
 
 def unregister_shadow_memory_extractor(name: str) -> None:
     """注销影子提炼插件。"""
+    _require_memory_registries_mutable()
     _SHADOW_EXTRACTORS.pop(name, None)
 
 
@@ -547,11 +576,13 @@ def iter_shadow_memory_extractors() -> tuple[MemoryExtractorBackend, ...]:
 
 def register_memory_reranker(name: str, backend: MemoryRerankerBackend) -> None:
     """注册重排插件。"""
+    _require_memory_registries_mutable()
     _RERANKERS[name] = backend
 
 
 def unregister_memory_reranker(name: str) -> None:
     """注销重排插件（保留内置 noop）。"""
+    _require_memory_registries_mutable()
     if name != "noop":
         _RERANKERS.pop(name, None)
 
@@ -571,11 +602,13 @@ def get_memory_reranker(name: str) -> MemoryRerankerBackend:
 
 def register_scope_container_adapter(adapter: ScopeContainerAdapter) -> None:
     """幂等注册范围容器适配器。"""
+    _require_memory_registries_mutable()
     _SCOPE_ADAPTERS[adapter.scope_kind] = adapter
 
 
 def unregister_scope_container_adapter(scope_kind: str) -> None:
     """注销范围容器适配器。"""
+    _require_memory_registries_mutable()
     _SCOPE_ADAPTERS.pop(scope_kind, None)
 
 
@@ -591,11 +624,13 @@ def iter_scope_container_adapters() -> tuple[ScopeContainerAdapter, ...]:
 
 def register_write_policy_plugin(plugin: WritePolicyPlugin) -> None:
     """幂等注册写入门禁插件（按注册顺序执行）。"""
+    _require_memory_registries_mutable()
     _WRITE_POLICY_PLUGINS[plugin.name] = plugin
 
 
 def unregister_write_policy_plugin(name: str) -> None:
     """注销写入门禁插件。"""
+    _require_memory_registries_mutable()
     _WRITE_POLICY_PLUGINS.pop(name, None)
 
 

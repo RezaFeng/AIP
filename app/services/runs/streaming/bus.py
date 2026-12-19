@@ -47,6 +47,29 @@ BlackboardRevisionGetter = Callable[[str, str | None], Awaitable[int]]
 BlackboardRevisionBumper = Callable[[str, str | None], Awaitable[int]]
 _BLACKBOARD_REVISION_GETTER: BlackboardRevisionGetter | None = None
 _BLACKBOARD_REVISION_BUMPER: BlackboardRevisionBumper | None = None
+_STREAM_BUS_REGISTRIES_FROZEN: bool = False
+
+
+def _require_stream_bus_registries_mutable() -> None:
+    if _STREAM_BUS_REGISTRIES_FROZEN:
+        raise RuntimeError("事件流总线钩子注册表已冻结，禁止在装配完成后动态修改")
+
+
+def freeze_stream_bus_registries() -> None:
+    """冻结事件流总线黑板修订覆写钩子注册表。"""
+    global _STREAM_BUS_REGISTRIES_FROZEN
+    _STREAM_BUS_REGISTRIES_FROZEN = True
+
+
+def unfreeze_stream_bus_registries() -> None:
+    """解冻事件流总线黑板修订覆写钩子注册表（仅供受控测试重置使用）。"""
+    global _STREAM_BUS_REGISTRIES_FROZEN
+    _STREAM_BUS_REGISTRIES_FROZEN = False
+
+
+def is_stream_bus_registries_frozen() -> bool:
+    """返回事件流总线钩子注册表是否已冻结。"""
+    return _STREAM_BUS_REGISTRIES_FROZEN
 
 
 def register_blackboard_revision_hooks(
@@ -55,6 +78,7 @@ def register_blackboard_revision_hooks(
     bumper: BlackboardRevisionBumper,
 ) -> None:
     """注册外部黑板修订号覆写钩子（供测试或自定义扩展覆盖默认跨进程总线实现）。"""
+    _require_stream_bus_registries_mutable()
     global _BLACKBOARD_REVISION_GETTER, _BLACKBOARD_REVISION_BUMPER
     _BLACKBOARD_REVISION_GETTER = getter
     _BLACKBOARD_REVISION_BUMPER = bumper
@@ -62,6 +86,7 @@ def register_blackboard_revision_hooks(
 
 def unregister_blackboard_revision_hooks() -> None:
     """注销外部黑板修订号覆写钩子，恢复默认跨进程总线实现。"""
+    _require_stream_bus_registries_mutable()
     global _BLACKBOARD_REVISION_GETTER, _BLACKBOARD_REVISION_BUMPER
     _BLACKBOARD_REVISION_GETTER = None
     _BLACKBOARD_REVISION_BUMPER = None
@@ -822,7 +847,9 @@ def reset_stream_hub() -> None:
         hub._subscribers.clear()
 
 
-register_shutdown_hook("close_stream_hub", close_stream_hub)
+def register_stream_bus_lifecycle() -> None:
+    """将 Redis 流复用中心优雅关闭显式挂入应用生命周期钩子（由 app/assembly.py 在 API 角色装配时调用）。"""
+    register_shutdown_hook("close_stream_hub", close_stream_hub)
 
 
 async def publish_stream_entry(

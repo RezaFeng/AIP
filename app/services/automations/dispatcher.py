@@ -148,23 +148,50 @@ PostCommitDrainer = Callable[[AsyncSession, bool], Awaitable[None]]
 _SPACE_AUTOMATION_LAUNCHER: SpaceAutomationRunLauncher | None = None
 _SPACE_AUTOMATION_OBSERVERS: dict[str, SpaceAutomationObserver] = {}
 _POST_COMMIT_DRAINERS: dict[str, PostCommitDrainer] = {}
+_AUTOMATION_REGISTRIES_FROZEN: bool = False
 _DISPATCH_MAX_CONCURRENCY = 8
 
 
+def _require_automation_registries_mutable() -> None:
+    if _AUTOMATION_REGISTRIES_FROZEN:
+        raise RuntimeError("自动化域扩展注册表已冻结，禁止在装配完成后动态修改")
+
+
+def freeze_automation_registries() -> None:
+    """冻结自动化域协作空间启动器、观测器与提交后排空器注册表。"""
+    global _AUTOMATION_REGISTRIES_FROZEN
+    _AUTOMATION_REGISTRIES_FROZEN = True
+
+
+def unfreeze_automation_registries() -> None:
+    """解冻自动化域扩展注册表（仅供受控测试重置使用）。"""
+    global _AUTOMATION_REGISTRIES_FROZEN
+    _AUTOMATION_REGISTRIES_FROZEN = False
+
+
+def is_automation_registries_frozen() -> bool:
+    """返回自动化域扩展注册表是否已冻结。"""
+    return _AUTOMATION_REGISTRIES_FROZEN
+
+
 def register_space_automation_launcher(launcher: SpaceAutomationRunLauncher | None) -> None:
+    _require_automation_registries_mutable()
     global _SPACE_AUTOMATION_LAUNCHER
     _SPACE_AUTOMATION_LAUNCHER = launcher
 
 
 def register_space_automation_observer(name: str, observer: SpaceAutomationObserver) -> None:
+    _require_automation_registries_mutable()
     _SPACE_AUTOMATION_OBSERVERS[name] = observer
 
 
 def unregister_space_automation_observer(name: str) -> None:
+    _require_automation_registries_mutable()
     _SPACE_AUTOMATION_OBSERVERS.pop(name, None)
 
 
 def register_post_commit_drainer(name: str, drainer: PostCommitDrainer) -> None:
+    _require_automation_registries_mutable()
     _POST_COMMIT_DRAINERS[name] = drainer
 
 

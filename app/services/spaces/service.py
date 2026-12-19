@@ -116,15 +116,40 @@ class SpaceLifecycleListener(Protocol):
 
 
 _SPACE_LIFECYCLE_LISTENERS: dict[str, SpaceLifecycleListener] = {}
+_SPACE_LIFECYCLE_FROZEN: bool = False
+
+
+def _require_space_lifecycle_mutable() -> None:
+    if _SPACE_LIFECYCLE_FROZEN:
+        raise RuntimeError("协作空间生命周期钩子注册表已冻结，禁止在装配完成后动态修改")
+
+
+def freeze_space_lifecycle_registry() -> None:
+    """冻结协作空间生命周期监听器注册表。"""
+    global _SPACE_LIFECYCLE_FROZEN
+    _SPACE_LIFECYCLE_FROZEN = True
+
+
+def unfreeze_space_lifecycle_registry() -> None:
+    """解冻协作空间生命周期监听器注册表（仅供受控测试重置使用）。"""
+    global _SPACE_LIFECYCLE_FROZEN
+    _SPACE_LIFECYCLE_FROZEN = False
+
+
+def is_space_lifecycle_registry_frozen() -> bool:
+    """返回协作空间生命周期监听器注册表是否已冻结。"""
+    return _SPACE_LIFECYCLE_FROZEN
 
 
 def register_space_lifecycle_listener(name: str, listener: SpaceLifecycleListener) -> None:
     """注册协作空间归档/删除生命周期监听器（供记忆域即时取消空间范围可见性）。"""
+    _require_space_lifecycle_mutable()
     _SPACE_LIFECYCLE_LISTENERS[name] = listener
 
 
 def unregister_space_lifecycle_listener(name: str) -> None:
     """注销协作空间生命周期监听器。"""
+    _require_space_lifecycle_mutable()
     _SPACE_LIFECYCLE_LISTENERS.pop(name, None)
 
 

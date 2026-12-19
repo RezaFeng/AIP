@@ -963,10 +963,11 @@ class DistributedRateGovernor:
 # Stage 4D: 统一容量槽位口径、严格自顶向下锁序与根任务累计配额核算（SSOT）
 # ---------------------------------------------------------------------------
 
+# 处于 INTERRUPTED（等待下级子任务、人工审批或定时休眠）的子代理必须释放并发执行槽，
+# 防止父级/兄弟子代理占死槽位导致多级监督树或同会话兄弟子任务饥饿死锁（建议 9.4 & 10.1）。
 SUBAGENT_SLOT_ACTIVE_STATES: tuple[RunState, ...] = (
     RunState.RUNNING,
     RunState.CANCEL_REQUESTED,
-    RunState.INTERRUPTED,
 )
 
 
