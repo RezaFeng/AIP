@@ -44,7 +44,7 @@ from app.services.artifacts.store import (
 )
 from app.services.auth.delegation import ToolDefinition, artifact_capability
 from app.services.providers.availability import effective_capabilities
-from app.services.runtime.attempts import AttemptRef
+from app.core.execution import AttemptRef
 from app.services.sandbox.lifecycle import (
     SandboxScope,
     SandboxSessionManager,

@@ -23,6 +23,12 @@ from app.core.enums.run import (
     RunExecutionPhase,
     RunState,
 )
+from app.core.execution import (
+    TERMINAL_STATES as TERMINAL_STATES,
+    AttemptRef as AttemptRef,
+    attempt_fencing_predicates,
+    attempt_from_run as attempt_from_run,
+)
 from app.core.settings import WorkerSettings
 from app.core.tenant import TenantScopeMode, get_tenant_scope, system_cross_tenant_scope
 from app.models.base import shanghai_datetime, shanghai_now
@@ -55,7 +61,6 @@ from app.services.runtime.streaming.bus import (
     notify_worker_wakeup,
 )
 
-TERMINAL_STATES = frozenset({RunState.COMPLETED, RunState.FAILED, RunState.CANCELLED, RunState.TIMED_OUT})
 MAX_DRAIN_REQUEUE_COUNT = 3
 DRAIN_REQUEUE_REASON = "worker_drain"
 FAILOVER_REQUEUE_REASON = "worker_failover"
@@ -110,30 +115,6 @@ def mint_lease_token(lease_epoch: int) -> str:
     return f"{prefix}{uuid4().hex[:hex_len]}"
 
 
-@dataclass(frozen=True, slots=True)
-class AttemptRef:
-    """单次认领/恢复生成的不可变执行权句柄，贯穿步骤提交、工具准入、控制写入、暂停与结束。"""
-
-    tenant_id: int
-    run_id: str
-    worker_id: str | None
-    epoch: int
-    token: str
-
-
-def attempt_from_run(run: AgentRun) -> AttemptRef:
-    """从已认领/恢复的 AgentRun 构造不可变 AttemptRef；无有效租约令牌时直接拒绝。"""
-    if not run.lease_token:
-        raise RunConflictError("执行器租约已失效")
-    return AttemptRef(
-        tenant_id=int(run.tenant_id),
-        run_id=run.id,
-        worker_id=run.worker_id,
-        epoch=int(run.lease_epoch or 0),
-        token=run.lease_token,
-    )
-
-
 def decode_step_cursor(
     snapshot: RunStepSnapshot,
     *,
@@ -151,14 +132,7 @@ def decode_step_cursor(
 
 
 def attempt_where_clauses(attempt: AttemptRef) -> tuple[ColumnElement[bool], ...]:
-    worker_cond = AgentRun.worker_id.is_(None) if attempt.worker_id is None else AgentRun.worker_id == attempt.worker_id
-    return (
-        AgentRun.tenant_id == attempt.tenant_id,
-        AgentRun.id == attempt.run_id,
-        worker_cond,
-        AgentRun.lease_epoch == attempt.epoch,
-        AgentRun.lease_token == attempt.token,
-    )
+    return attempt_fencing_predicates(AgentRun, attempt)
 
 
 async def db_shanghai_now(db: AsyncSession) -> datetime:

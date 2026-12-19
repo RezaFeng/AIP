@@ -9,6 +9,13 @@ from typing import Literal
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.concurrency import QoSLane
+from app.core.execution import (
+    AttemptRef,
+    register_action_budget_authority,
+    register_run_event_sink,
+    register_run_task_list_store,
+    register_system_run_cancel_port,
+)
 from app.core.registry import (
     freeze_plugin_registries as freeze_plugin_registries,
     is_plugin_registries_frozen as is_plugin_registries_frozen,
@@ -17,7 +24,7 @@ from app.core.registry import (
 )
 from app.core.settings import AppSettings
 from app.services.agents.service import register_agent_governance_plugins
-from app.services.artifacts.store import register_artifact_plugins
+from app.services.artifacts.store import promote_pending_run_artifacts, register_artifact_plugins
 from app.services.automations.dispatcher import register_automation_plugins
 from app.services.mcp.tool_source import register_mcp_tool_source
 from app.services.memory.extractor import build_default_memory_model_resolver
@@ -34,10 +41,25 @@ from app.services.providers.gateway import (
     register_provider_authority_sessions,
     register_provider_lifecycle,
 )
+from app.services.runtime.attempts import (
+    allocate_event_sequences,
+    append_running_event,
+    persist_run_task_list,
+    release_root_budget_action,
+    reserve_root_budget_action,
+    resolve_root_run_id,
+    settle_root_budget_action,
+)
+from app.services.runtime.contracts import register_run_completion_hook
 from app.services.runtime.interrupts import register_builtin_interrupt_handlers
+from app.services.runtime.lifecycle import request_cancel_by_system
 from app.services.runtime.steps import register_harness_run_state_listeners
 from app.services.runtime.streaming.ag_ui import register_ag_ui_delivery_hook
-from app.services.runtime.streaming.bus import notify_provider_invalidation, register_stream_bus_lifecycle
+from app.services.runtime.streaming.bus import (
+    notify_provider_invalidation,
+    notify_run_event,
+    register_stream_bus_lifecycle,
+)
 from app.services.sandbox.lifecycle import register_sandbox_plugins
 from app.services.sessions.blackboard import register_session_blackboard_plugin
 from app.services.sessions.delegation import (
@@ -92,6 +114,44 @@ class PluginAssemblyResult:
     frozen: bool = False
 
 
+class _RuntimeActionBudgetAuthority:
+    resolve_root_run_id = staticmethod(resolve_root_run_id)
+    reserve_root_budget_action = staticmethod(reserve_root_budget_action)
+    settle_root_budget_action = staticmethod(settle_root_budget_action)
+    release_root_budget_action = staticmethod(release_root_budget_action)
+
+
+class _RuntimeEventSink:
+    allocate_event_sequences = staticmethod(allocate_event_sequences)
+    append_running_event = staticmethod(append_running_event)
+    notify_run_event = staticmethod(notify_run_event)
+
+
+class _RuntimeTaskListStore:
+    @staticmethod
+    async def persist_run_task_list(
+        db: AsyncSession,
+        run_id: str,
+        attempt: AttemptRef,
+        snapshot: dict[str, object],
+        *,
+        tool_call_id: str | None = None,
+    ) -> object:
+        return await persist_run_task_list(db, run_id, attempt, snapshot, tool_call_id=tool_call_id)
+
+
+class _RuntimeSystemCancelPort:
+    request_cancel_by_system = staticmethod(request_cancel_by_system)
+
+
+def register_runtime_execution_ports() -> None:
+    """将 Runtime 内核实现单向注入到 app.core.execution 抽象端口，消除下层领域反向导入 runtime。"""
+    register_action_budget_authority(_RuntimeActionBudgetAuthority())
+    register_run_event_sink(_RuntimeEventSink())
+    register_run_task_list_store(_RuntimeTaskListStore())
+    register_system_run_cancel_port(_RuntimeSystemCancelPort())
+
+
 def build_runtime_memory_deps(
     *,
     settings: AppSettings,
@@ -131,6 +191,7 @@ def assemble_plugins(
     - `api`：在 `worker` 共享集基础上额外注册 API 专属 `provider_lifecycle` 与 `stream_bus_lifecycle` 关闭钩子，完成后默认冻结。
     """
     effective = settings if settings is not None else AppSettings()
+    register_runtime_execution_ports()
     if settings is not None:
         set_max_parallel_subagents(settings.run.max_parallel_subagents)
         set_delegation_artifact_settings(settings.artifact)
@@ -145,6 +206,7 @@ def assemble_plugins(
     register_harness_run_state_listeners()
     registered.append("harness_run_state")
     register_artifact_plugins()
+    register_run_completion_hook("artifacts_promotion", promote_pending_run_artifacts)
     registered.append("artifacts")
     register_sandbox_plugins()
     registered.append("sandbox")
@@ -179,7 +241,10 @@ def assemble_plugins(
         registered.append("workspace_tasks")
         register_automation_plugins(settings=settings.automation if settings is not None else None)
         registered.append("automations")
-        register_space_plugins(redis_enabled=effective.run.redis_enabled if settings is not None else False)
+        register_space_plugins(
+            redis_enabled=effective.run.redis_enabled if settings is not None else False,
+            max_input_bytes=effective.code_sandbox.max_input_bytes,
+        )
         registered.append("spaces")
         register_session_digest_updater(update_session_reply_digest)
         registered.append("space_session_digest_updater")

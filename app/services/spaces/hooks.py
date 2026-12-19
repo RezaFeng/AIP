@@ -142,17 +142,20 @@ SPACE_PLUGIN_NAME = "collab_spaces"
 _CONTEXT_MESSAGE_MAX_CHARS = 3000
 _TIMELINE_PAGE_SIZE = 128
 _SPACE_REDIS_ENABLED: PluginSlot[bool] = PluginSlot("spaces.hooks.redis_enabled", default=False)
-_SPACE_MAX_INPUT_BYTES: int = CodeSandboxSettings().max_input_bytes
+_SPACE_MAX_INPUT_BYTES_SLOT: PluginSlot[int] = PluginSlot(
+    "spaces.hooks.max_input_bytes",
+    default=CodeSandboxSettings().max_input_bytes,
+)
 
 
 def set_space_max_input_bytes(max_input_bytes: int) -> None:
-    """配置协作空间 /input 挂载提示共享的总字节上限（与沙箱挂载预算单一真相源对齐）。"""
-    global _SPACE_MAX_INPUT_BYTES
-    _SPACE_MAX_INPUT_BYTES = max(0, int(max_input_bytes))
+    """配置协作空间 /input 挂载提示共享的总字节上限（与沙箱挂载预算单一真相源对齐，受全局注册表冻结保护）。"""
+    _SPACE_MAX_INPUT_BYTES_SLOT.set(max(0, int(max_input_bytes)))
 
 
 def get_space_max_input_bytes() -> int:
-    return _SPACE_MAX_INPUT_BYTES
+    val = _SPACE_MAX_INPUT_BYTES_SLOT.get()
+    return CodeSandboxSettings().max_input_bytes if val is None else int(val)
 
 
 def _is_space_redis_enabled() -> bool:

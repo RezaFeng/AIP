@@ -119,6 +119,7 @@ def test_purified_backend_architecture_invariants() -> None:
     assert (REPO_ROOT / "docker" / "docker-compose.yml").is_file()
     assert (APP_ROOT / "composition.py").is_file()
     assert (APP_ROOT / "core" / "registry.py").is_file()
+    assert (APP_ROOT / "core" / "execution.py").is_file()
     assert (APP_ROOT / "core" / "concurrency.py").is_file()
     assert (APP_ROOT / "core" / "telemetry.py").is_file()
 
@@ -231,6 +232,12 @@ def test_run_core_and_worker_boundaries() -> None:
             if mod == "app.services.worker" or mod.startswith("app.services.worker."):
                 worker_violations.append(f"app/services/{rel}:{lineno} -> {mod}")
     assert not worker_violations, "服务域禁止反向依赖后台 worker 调度层:\n" + "\n".join(worker_violations)
+
+    for lower_domain in ("auth", "harness", "providers", "sandbox", "artifacts", "skills", "mcp", "tools"):
+        _assert_no_forbidden_imports(
+            APP_ROOT / "services" / lower_domain,
+            ("app.services.runtime",),
+        )
 
 
 def test_worker_stays_pure_and_encapsulated() -> None:
@@ -1369,13 +1376,14 @@ def test_all_plugin_register_entrypoints_are_frozen_after_startup() -> None:
                         handwritten_frozen.append(f"{rel}:{node.lineno} -> {target.id}")
     assert not handwritten_frozen, "禁止在 app/core/registry.py 之外手写局部 _FROZEN 标志:\n" + "\n".join(handwritten_frozen)
 
-    # 2. 扫描全仓所有 def register_* 函数：禁止绕过 PluginRegistry / PluginSlot 直接写裸全局 dict 或 global 槽位
+    # 2. 扫描全仓所有 def register_* 与配置型 def set_* 函数：禁止绕过 PluginRegistry / PluginSlot 直接写裸全局 dict 或 global 槽位
     non_plugin_register_fns = {
         "register_exception_handlers",
         "register_worker",
         "register_wait_dependencies",
         "register_run_sources_for_extraction",
         "register_space_message_for_extraction",
+        "set_user_password",
     }
     bare_mutations: list[str] = []
     discovered_register_modules: set[str] = set()
@@ -1386,7 +1394,10 @@ def test_all_plugin_register_entrypoints_are_frozen_after_startup() -> None:
         for node in tree.body:
             if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
-            if not node.name.startswith("register_") or node.name in non_plugin_register_fns:
+            is_plugin_mutator = node.name.startswith("register_") or (
+                rel.parts[:2] == ("app", "services") and node.name.startswith("set_")
+            )
+            if not is_plugin_mutator or node.name in non_plugin_register_fns:
                 continue
             discovered_register_modules.add(mod_name)
             for sub in ast.walk(node):
@@ -1419,14 +1430,28 @@ def test_all_plugin_register_entrypoints_are_frozen_after_startup() -> None:
         "tools.bindings.tool_sources",
         "sandbox.lifecycle.skill_mount_loader",
         "sandbox.workspace.skill_authority_loader",
+        "core.execution.action_budget_authority",
+        "core.execution.run_event_sink",
+        "core.execution.run_task_list_store",
+        "core.execution.system_run_cancel_port",
+        "projects.hooks.max_input_bytes",
+        "spaces.hooks.max_input_bytes",
+        "sessions.delegation.max_parallel_subagents",
+        "sessions.delegation.artifact_settings",
     ):
         assert required_container in containers, f"缺少关键单源插件容器登记: {required_container}"
 
-    # 3. 冻结后所有已登记容器与代表性高频/历史漏冻入口均必须直接抛 RuntimeError
+    # 3. 冻结后所有已登记容器与代表性高频/历史漏冻入口（含带配置副作用的插件入口）均必须先拦截再抛 RuntimeError，不得产生任何半途修改
     from app.services.agents.service import register_agent_deleted_listener, unregister_agent_deleted_listener
     from app.services.automations.tool_source import register_space_automation_tool_bridge
+    from app.services.projects.hooks import get_project_max_input_bytes, register_project_plugins, set_project_max_input_bytes
+    from app.services.sessions.delegation import get_max_parallel_subagents, set_max_parallel_subagents
+    from app.services.spaces.hooks import get_space_max_input_bytes, register_space_plugins, set_space_max_input_bytes
 
     was_frozen = is_plugin_registries_frozen()
+    before_project_max = get_project_max_input_bytes()
+    before_space_max = get_space_max_input_bytes()
+    before_parallel_sub = get_max_parallel_subagents()
     try:
         freeze_plugin_registries()
         assert is_plugin_registries_frozen()
@@ -1445,6 +1470,11 @@ def test_all_plugin_register_entrypoints_are_frozen_after_startup() -> None:
             lambda: register_agent_deleted_listener("__frozen_probe__", lambda *_a: None),  # type: ignore[arg-type]
             lambda: unregister_agent_deleted_listener("__frozen_probe__"),
             lambda: register_space_automation_tool_bridge(None),
+            lambda: register_project_plugins(max_input_bytes=1),
+            lambda: set_project_max_input_bytes(1),
+            lambda: register_space_plugins(redis_enabled=True, max_input_bytes=1),
+            lambda: set_space_max_input_bytes(1),
+            lambda: set_max_parallel_subagents(99),
         ):
             try:
                 fn()
@@ -1452,6 +1482,9 @@ def test_all_plugin_register_entrypoints_are_frozen_after_startup() -> None:
                 assert FROZEN_REGISTRY_ERROR in str(exc)
             else:
                 raise AssertionError("冻结状态下修改插件注册表未抛出 RuntimeError")
+        assert get_project_max_input_bytes() == before_project_max
+        assert get_space_max_input_bytes() == before_space_max
+        assert get_max_parallel_subagents() == before_parallel_sub
     finally:
         if not was_frozen:
             unfreeze_plugin_registries()

@@ -495,8 +495,13 @@ async def transfer_pending_delivery_targets(
 DELEGATION_PLUGIN_NAME = "sessions_delegation"
 MAX_USER_MESSAGE_EXCERPT_CHARS = 24_000
 DELIVERY_INLINE_MAX_CHARS, _DELIVERY_EXCERPT_HEAD, _DELIVERY_EXCERPT_TAIL = 16_000, 2_400, 1_600
-_MAX_PARALLEL_SUBAGENTS: int = 4
-_ARTIFACT_SETTINGS: ArtifactStorageSettings | None = None
+_MAX_PARALLEL_SUBAGENTS_SLOT: PluginSlot[int] = PluginSlot(
+    "sessions.delegation.max_parallel_subagents",
+    default=4,
+)
+_ARTIFACT_SETTINGS_SLOT: PluginSlot[ArtifactStorageSettings] = PluginSlot(
+    "sessions.delegation.artifact_settings"
+)
 _HUMAN_WAITING_INTERRUPT_KINDS = HUMAN_WAIT_INTERRUPT_KINDS
 _FAST_MODEL_KEYWORDS = ("flash", "mini", "haiku", "nano", "lite", "small", "fast", "turbo", "air")
 _REASONING_MODEL_KEYWORDS = ("reason", "thinking", "r1", "o1", "o3", "o4", "pro", "opus", "max", "high")
@@ -535,17 +540,20 @@ _ARTIFACT_HTTP_ERRORS = ((ArtifactNotFoundError, 404, 10002), (ArtifactConflictE
 
 
 def set_max_parallel_subagents(value: int) -> None:
-    global _MAX_PARALLEL_SUBAGENTS
-    _MAX_PARALLEL_SUBAGENTS = max(1, int(value))
+    _MAX_PARALLEL_SUBAGENTS_SLOT.set(max(1, int(value)))
 
 
 def get_max_parallel_subagents() -> int:
-    return _MAX_PARALLEL_SUBAGENTS
+    val = _MAX_PARALLEL_SUBAGENTS_SLOT.get()
+    return 4 if val is None else int(val)
 
 
 def set_delegation_artifact_settings(settings: ArtifactStorageSettings | None) -> None:
-    global _ARTIFACT_SETTINGS
-    _ARTIFACT_SETTINGS = settings
+    _ARTIFACT_SETTINGS_SLOT.set(settings)
+
+
+def get_delegation_artifact_settings() -> ArtifactStorageSettings | None:
+    return _ARTIFACT_SETTINGS_SLOT.get()
 
 
 def _clean_task_str_list(raw: Any) -> list[str]:
@@ -1496,7 +1504,7 @@ async def _materialize_delivery_answer(
             owner_id=child.owner_id,
             filename=f"subagent-output-{child.id[:8]}.md",
             text=raw_answer,
-            settings=artifact_settings or _ARTIFACT_SETTINGS,
+            settings=artifact_settings or get_delegation_artifact_settings(),
         )
         full_art_id, full_name = saved["artifact_id"], saved["filename"]
         if not any(item.get("artifact_id") == full_art_id for item in artifacts):
@@ -1903,7 +1911,7 @@ async def _resolve_ready_delegation(db: AsyncSession, parent_run_id: str, now: d
             parent_run_id,
             results,
             output_schema=raw_schema if isinstance(raw_schema, Mapping) else None,
-            artifact_settings=_ARTIFACT_SETTINGS,
+            artifact_settings=get_delegation_artifact_settings(),
         )
     intr.state, intr.resolved_at = InterruptState.RESOLVED, now
     intr.resolution = resolution

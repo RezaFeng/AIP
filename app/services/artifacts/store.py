@@ -83,14 +83,12 @@ from app.services.artifacts.context import (
     resolve_agent_names,
 )
 from app.services.artifacts.derived import read_paginated_text
-from app.services.runtime.contracts import register_run_completion_hook
-from app.services.runtime.lifecycle import (
+from app.core.execution import (
     TERMINAL_STATES,
     AttemptRef,
-    allocate_event_sequences,
-    attempt_where_clauses,
+    attempt_fencing_predicates,
+    get_run_event_sink,
 )
-from app.services.runtime.streaming.bus import notify_run_event
 
 ORPHAN_GRACE_SECONDS = 3600
 _PRUNE_REDIS_LOCK_KEY = "yp:lock:artifact_prune"
@@ -1416,7 +1414,7 @@ async def _stage_generated_artifact_core(
                     updated = await db.execute(
                         update(AgentRun)
                         .where(
-                            *attempt_where_clauses(fenced_attempt),
+                            *attempt_fencing_predicates(AgentRun, fenced_attempt),
                             AgentRun.state == RunState.RUNNING,
                             AgentRun.version == run.version,
                         )
@@ -1425,7 +1423,7 @@ async def _stage_generated_artifact_core(
                     )
                     if updated.rowcount != 1:
                         raise ArtifactValidationError("运行或结果发布竞争，交付物尚未发布")
-                    published_sequence = await allocate_event_sequences(db, run_id, 1)
+                    published_sequence = await get_run_event_sink().allocate_event_sequences(db, run_id, 1)
                     db.add(
                         AgentRunEvent(
                             run_id=run_id,
@@ -1452,7 +1450,7 @@ async def _stage_generated_artifact_core(
     if replaced_storage_key is not None and replaced_storage_key != artifact.storage_key:
         await _cleanup_uncommitted_blob(replaced_storage_key, settings=active)
     if published_sequence is not None:
-        await notify_run_event(run_id, published_sequence, redis_enabled=redis_enabled)
+        await get_run_event_sink().notify_run_event(run_id, published_sequence, redis_enabled=redis_enabled)
     return artifact
 
 
@@ -1953,7 +1951,7 @@ async def promote_pending_run_artifacts(
         return
 
     expires_at = completed_at + timedelta(days=retention_days)
-    start_seq = await allocate_event_sequences(db, run.id, len(to_promote))
+    start_seq = await get_run_event_sink().allocate_event_sequences(db, run.id, len(to_promote))
     for offset, artifact in enumerate(to_promote):
         artifact.state = ArtifactState.READY
         artifact.expires_at = expires_at
@@ -1971,7 +1969,8 @@ async def promote_pending_run_artifacts(
 
 
 def register_artifact_plugins() -> None:
-    register_run_completion_hook("artifacts_promotion", promote_pending_run_artifacts)
+    """交付物领域钩子在 composition 层通过 register_run_completion_hook 单向装配，本入口保留幂等契约。"""
+    return None
 
 
 # ── 项目与空间共用文件版本演进、有效字节预算与跨域持久引用保留策略（Stage 3D 单一真相源） ──

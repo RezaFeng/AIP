@@ -37,11 +37,11 @@ from app.services.auth.hooks import (
     register_grant_revoked_listener,
     register_grant_target_validator,
 )
-from app.services.runtime.lifecycle import (
+from app.core.execution import (
     TERMINAL_STATES,
     RunConflictError,
     RunNotFoundError,
-    request_cancel_by_system,
+    get_system_run_cancel_port,
 )
 from app.services.auth.delegation import (
     ToolDefinition,
@@ -633,7 +633,7 @@ async def cancel_affected_mcp_runs(
             if not (newly_denied or newly_approval):
                 continue
         with suppress(RunNotFoundError, RunConflictError):
-            await request_cancel_by_system(db, run.id)
+            await get_system_run_cancel_port().request_cancel_by_system(db, run.id)
         cancelled.add(run.id)
 
 

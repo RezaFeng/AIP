@@ -59,15 +59,13 @@ from app.services.auth.authorization import (
     resolve_run_policy_facts,
     tighten_authorization_decisions,
 )
-from app.services.runtime.attempts import (
+from app.core.execution import (
     AttemptRef,
-    attempt_where_clauses,
-    release_root_budget_action,
-    reserve_root_budget_action,
-    resolve_root_run_id,
-    settle_root_budget_action,
+    RootBudgetExceededError,
+    RunConflictError,
+    attempt_fencing_predicates,
+    get_action_budget_authority,
 )
-from app.services.runtime.contracts import RootBudgetExceededError, RunConflictError
 from app.services.tools.bindings import ToolContext, ToolSpec, bind_tool_context
 from app.services.tools.definitions import (
     AuthorizedInvocation as AuthorizedInvocation,
@@ -372,7 +370,7 @@ async def settle_unstarted_action(
     )
     if res.rowcount != 1:
         return False
-    await release_root_budget_action(
+    await get_action_budget_authority().release_root_budget_action(
         db,
         run_id=action.run_id,
         action_id=f"tool_action:{action.id}",
@@ -509,7 +507,7 @@ async def acquire_action_dispatch(
                 raise RunConflictError("运行已取消或执行世代已变更，拒绝取得本地派发权")
             fenced_id = await db.scalar(
                 select(AgentRun.id).where(
-                    *attempt_where_clauses(attempt),
+                    *attempt_fencing_predicates(AgentRun, attempt),
                     AgentRun.state == RunState.RUNNING,
                     AgentRun.is_deleted == 0,
                 )
@@ -518,7 +516,8 @@ async def acquire_action_dispatch(
                 await sp.rollback()
                 raise RunConflictError("运行已取消或执行世代已变更，拒绝取得本地派发权")
             # 锁内复核当前真实监督根及完整父链是否均处于本次锁集内且根未发生变化（防 PG16 并发转交跨连接 TOCTOU）
-            actual_root_id = await resolve_root_run_id(db, attempt.run_id)
+            budget_authority = get_action_budget_authority()
+            actual_root_id = await budget_authority.resolve_root_run_id(db, attempt.run_id)
             chain_consistent = actual_root_id == candidate_root_id and actual_root_id in runs_by_id
             if chain_consistent:
                 cursor_id: str | None = attempt.run_id
@@ -567,7 +566,7 @@ async def acquire_action_dispatch(
         raise RunConflictError("目标工具操作记录不存在")
     if action.state not in (ToolActionState.PREPARED.value, ToolActionState.AUTHORIZED.value):
         raise RunConflictError(f"工具操作记录当前状态为 {action.state}，禁止重复派发")
-    budget_ok, budget_tracker = await reserve_root_budget_action(
+    budget_ok, budget_tracker = await get_action_budget_authority().reserve_root_budget_action(
         db,
         run_id=attempt.run_id,
         action_id=f"tool_action:{action.id}",
@@ -704,12 +703,13 @@ async def complete_action_dispatch(
         if res.rowcount == 1:
             await db.refresh(action)
             budget_key = f"tool_action:{action.id}"
+            budget_authority = get_action_budget_authority()
             if outcome == ToolActionState.UNKNOWN:
-                await settle_root_budget_action(db, run_id=action.run_id, action_id=budget_key, actual_units=1, unknown=True)
+                await budget_authority.settle_root_budget_action(db, run_id=action.run_id, action_id=budget_key, actual_units=1, unknown=True)
             elif outcome == ToolActionState.FAILED and failure_disposition == ToolFailureDisposition.NOT_SENT:
-                await release_root_budget_action(db, run_id=action.run_id, action_id=budget_key)
+                await budget_authority.release_root_budget_action(db, run_id=action.run_id, action_id=budget_key)
             else:
-                await settle_root_budget_action(db, run_id=action.run_id, action_id=budget_key, actual_units=1, unknown=False)
+                await budget_authority.settle_root_budget_action(db, run_id=action.run_id, action_id=budget_key, actual_units=1, unknown=False)
             return action, True
 
     # 迟到旧 Attempt：绝不改写已定态或当前 Run，仅在 DISPATCHING/UNKNOWN 下安全追加待核实收据供人工核对
@@ -817,7 +817,7 @@ async def mark_dispatching_action_unknown(
         .execution_options(synchronize_session=False)
     )
     if res.rowcount == 1:
-        await settle_root_budget_action(
+        await get_action_budget_authority().settle_root_budget_action(
             db,
             run_id=action.run_id,
             action_id=f"tool_action:{action.id}",
@@ -966,10 +966,11 @@ async def reconcile_unknown_action(
     if res.rowcount != 1:
         raise RunConflictError("工具操作对账并发冲突，状态已被更新")
     budget_key = f"tool_action:{action.id}"
+    budget_authority = get_action_budget_authority()
     if normalized_outcome == "confirm_not_executed":
-        await settle_root_budget_action(db, run_id=action.run_id, action_id=budget_key, actual_units=0, unknown=False)
+        await budget_authority.settle_root_budget_action(db, run_id=action.run_id, action_id=budget_key, actual_units=0, unknown=False)
     else:
-        await settle_root_budget_action(db, run_id=action.run_id, action_id=budget_key, actual_units=1, unknown=False)
+        await budget_authority.settle_root_budget_action(db, run_id=action.run_id, action_id=budget_key, actual_units=1, unknown=False)
     await db.flush()
     await db.refresh(action)
     return action, superseded_row

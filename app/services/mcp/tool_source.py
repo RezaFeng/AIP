@@ -70,9 +70,7 @@ from app.services.mcp.policy import (
     user_credential_record,
 )
 from app.services.providers.availability import effective_capabilities
-from app.services.runtime.attempts import append_running_event
-from app.services.runtime.lifecycle import attempt_from_run
-from app.services.runtime.streaming.bus import notify_run_event
+from app.core.execution import attempt_from_run, get_run_event_sink
 from app.services.auth.approvals import SESSION_GRANT_SCHEMA_VERSION, register_session_grant_provider
 from app.services.auth.authorization import (
     ResourceAuthorizationFact,
@@ -574,7 +572,7 @@ async def resolve_mcp_tool_facts(
             _conn_id: int = row.connection_id,
             _remote: str = row.remote_name,
         ) -> None:
-            await append_running_event(
+            await get_run_event_sink().append_running_event(
                 event_db,
                 event_run.id,
                 attempt_from_run(event_run),
@@ -846,8 +844,9 @@ class McpToolSource:
             active_call_id = (current_ctx.active_call_id if current_ctx is not None else None) or ""
             try:
                 clean_msg = str(redact_sensitive_value(message, secrets=progress_state["secrets"]))[:256] if message is not None else None
+                event_sink = get_run_event_sink()
                 async with sessions.begin() as event_db:
-                    await append_running_event(
+                    await event_sink.append_running_event(
                         event_db,
                         run.id,
                         run_attempt,
@@ -856,7 +855,7 @@ class McpToolSource:
                         tool_name=f"mcp_{connection_id}",
                         details={"progress": progress, "total": total, "message": clean_msg},
                     )
-                await notify_run_event(run.id, redis_enabled=active_settings.run.redis_enabled)
+                await event_sink.notify_run_event(run.id, redis_enabled=active_settings.run.redis_enabled)
             except Exception:
                 return
 

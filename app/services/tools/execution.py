@@ -27,8 +27,14 @@ from app.models.base import shanghai_now
 from app.models.run import AgentRun
 from app.schemas.task_list import validate_task_dag
 from app.services.auth.delegation import ToolDefinition, ToolSearchMetadata
-from app.services.runtime.attempts import AttemptRef, attempt_from_run, notify_run_event, persist_run_task_list
-from app.services.runtime.contracts import RunConflictError, parse_shanghai_naive_datetime
+from app.core.execution import (
+    AttemptRef,
+    RunConflictError,
+    attempt_from_run,
+    get_run_event_sink,
+    get_run_task_list_store,
+    parse_shanghai_naive_datetime,
+)
 from app.services.tools.bindings import (
     ToolCatalogEntry,
     ToolContext as ToolContext,
@@ -323,9 +329,9 @@ class RunPlanStore:
                 "revision": next_revision,
                 "items": [self._serialize_item(item) for item in self._items],
             }
-            await persist_run_task_list(db, self._run_id, self._attempt, snapshot)
+            await get_run_task_list_store().persist_run_task_list(db, self._run_id, self._attempt, snapshot)
             self._revision = next_revision
-        await notify_run_event(self._run_id, redis_enabled=self._redis_enabled)
+        await get_run_event_sink().notify_run_event(self._run_id, redis_enabled=self._redis_enabled)
 
     async def get_items(self) -> list[PlanItem]:
         return [item.model_copy(deep=True) for item in self._items]
@@ -469,9 +475,9 @@ async def link_run_task_metadata(
         "items": raw_items,
     }
     if attempt is not None:
-        await persist_run_task_list(db, run.id, attempt, updated)
+        await get_run_task_list_store().persist_run_task_list(db, run.id, attempt, updated)
     elif run.state == RunState.RUNNING and run.lease_token:
-        await persist_run_task_list(db, run.id, attempt_from_run(run), updated)
+        await get_run_task_list_store().persist_run_task_list(db, run.id, attempt_from_run(run), updated)
     elif run.state in (RunState.INTERRUPTED, RunState.QUEUED) and not run.lease_token:
         expected_version = int(run.version or 1)
         result = await db.execute(

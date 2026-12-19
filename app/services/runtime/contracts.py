@@ -9,7 +9,6 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Protocol
 from uuid import uuid4
-from zoneinfo import ZoneInfo
 
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models import Model
@@ -22,51 +21,19 @@ from app.core.context_budget import (
     RunContextContribution as RunContextContribution,
 )
 from app.core.enums.run import CursorPhase as CursorPhase
-from app.core.registry import PluginRegistry, assert_plugin_registries_mutable
+from app.core.execution import (
+    LeaseMonitorError as LeaseMonitorError,
+    RootBudgetExceededError as RootBudgetExceededError,
+    RunConflictError as RunConflictError,
+    RunNotFoundError as RunNotFoundError,
+    parse_shanghai_naive_datetime as parse_shanghai_naive_datetime,
+)
+from app.core.registry import PluginRegistry, PluginSlot, assert_plugin_registries_mutable
 from app.core.settings import ArtifactStorageSettings
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun, RunInterrupt
 
 STEP_CURSOR_VERSION = 1
-_SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
-
-
-class RunConflictError(Exception):
-    pass
-
-
-class RunNotFoundError(Exception):
-    pass
-
-
-class LeaseMonitorError(RuntimeError):
-    pass
-
-
-class RootBudgetExceededError(RuntimeError):
-    """根任务累计动作或模型调用预算耗尽（跨子代理与重试不可重置）。"""
-
-
-def parse_shanghai_naive_datetime(raw: Any) -> datetime | None:
-    """将 ISO 8601 字符串或 datetime 规范化为东八区无时区 datetime，便于与数据库 ShanghaiDateTime 对齐。"""
-    if raw is None:
-        return None
-    if isinstance(raw, datetime):
-        return raw.astimezone(_SHANGHAI_TZ).replace(tzinfo=None) if raw.tzinfo is not None else raw
-    if not isinstance(raw, str):
-        return None
-    cleaned = raw.strip()
-    if not cleaned:
-        return None
-    if cleaned.endswith(("Z", "z")):
-        cleaned = cleaned[:-1] + "+00:00"
-    try:
-        parsed = datetime.fromisoformat(cleaned)
-    except ValueError:
-        return None
-    if parsed.tzinfo is not None:
-        return parsed.astimezone(_SHANGHAI_TZ).replace(tzinfo=None)
-    return parsed
 
 
 
@@ -741,6 +708,31 @@ def restore_run_hook_registries(captured: tuple[dict[str, Any], ...]) -> None:
         raise ValueError("捕获的钩子注册表数量不匹配")
     for registry, saved in zip(registries, captured, strict=True):
         registry.restore(saved)
+
+
+class DelegationDeliveriesBuilder(Protocol):
+    """子代理委派结果构建单一真相源契约（正常唤醒、崩溃接管恢复与后台收件箱共享同一交付物/长文本落盘构建逻辑）。"""
+
+    async def __call__(
+        self,
+        db: AsyncSession,
+        children: Sequence[AgentRun],
+        *,
+        artifact_settings: ArtifactStorageSettings | None = None,
+    ) -> list[dict[str, Any]]: ...
+
+
+_DELEGATION_DELIVERIES_BUILDER: PluginSlot[DelegationDeliveriesBuilder] = PluginSlot(
+    "runtime.contracts.delegation_deliveries_builder"
+)
+
+
+def register_delegation_deliveries_builder(builder: DelegationDeliveriesBuilder | None) -> None:
+    _DELEGATION_DELIVERIES_BUILDER.set(builder)
+
+
+def get_delegation_deliveries_builder() -> DelegationDeliveriesBuilder | None:
+    return _DELEGATION_DELIVERIES_BUILDER.get()
 
 
 async def validate_checkpoint_thread_owner(

@@ -88,17 +88,20 @@ class ProjectSessionDigestUpdater(Protocol):
 _PROJECT_SESSION_DIGEST_UPDATER: PluginSlot[ProjectSessionDigestUpdater] = PluginSlot(
     "projects.hooks.session_digest_updater"
 )
-_PROJECT_MAX_INPUT_BYTES: int = CodeSandboxSettings().max_input_bytes
+_PROJECT_MAX_INPUT_BYTES_SLOT: PluginSlot[int] = PluginSlot(
+    "projects.hooks.max_input_bytes",
+    default=CodeSandboxSettings().max_input_bytes,
+)
 
 
 def set_project_max_input_bytes(max_input_bytes: int) -> None:
-    """配置项目工作区自动归档与 /input 挂载提示共享的总字节上限（单一真相源）。"""
-    global _PROJECT_MAX_INPUT_BYTES
-    _PROJECT_MAX_INPUT_BYTES = max(0, int(max_input_bytes))
+    """配置项目工作区自动归档与 /input 挂载提示共享的总字节上限（单一真相源，受全局注册表冻结保护）。"""
+    _PROJECT_MAX_INPUT_BYTES_SLOT.set(max(0, int(max_input_bytes)))
 
 
 def get_project_max_input_bytes() -> int:
-    return _PROJECT_MAX_INPUT_BYTES
+    val = _PROJECT_MAX_INPUT_BYTES_SLOT.get()
+    return CodeSandboxSettings().max_input_bytes if val is None else int(val)
 
 
 def register_project_session_digest_updater(updater: ProjectSessionDigestUpdater) -> None:
