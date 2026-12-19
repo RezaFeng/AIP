@@ -352,6 +352,7 @@ async def test_r11_worker_db_authority_reconciles_stale_provider_after_missed_re
         await engine.dispose()
 
 
+@pytest.mark.slow
 @pytest.mark.anyio
 async def test_r11_missed_broadcast_borrow_v2_while_v1_stream_active_config_drain_vs_cred_revoke(
     tmp_path: Path,

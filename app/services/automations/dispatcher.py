@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from hashlib import sha256
 import json
+import re
 from typing import Any
 from uuid import uuid4
 
@@ -55,8 +56,11 @@ from app.services.automations.service import (
 from app.services.automations.spec import (
     MAX_WEBHOOK_EXCERPT_BYTES,
     WEBHOOK_EXCERPT_TRUNCATED_MARKER,
-    compute_legacy_webhook_payload_digests,
+    WEBHOOK_PAYLOAD_DIGEST_V1_PREFIX,
+    WEBHOOK_PAYLOAD_DIGEST_V2_PREFIX,
     compute_next_run_at,
+    compute_unversioned_json_webhook_payload_digest,
+    compute_v1_webhook_payload_digest,
     compute_webhook_payload_digest,
     format_webhook_payload_excerpt,
     verify_bearer_token,
@@ -350,18 +354,51 @@ async def assert_legacy_slot_compat_exit_ready(
     return ready, legacy_count, baseline_at
 
 
+_VERSIONED_WEBHOOK_DIGEST_RE = re.compile(r"^v\d+:")
+_LOWER_HEX_64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
 def _excerpt_is_truncated_or_capped(excerpt: str | None) -> bool:
     if not isinstance(excerpt, str):
         return False
     return excerpt.endswith(WEBHOOK_EXCERPT_TRUNCATED_MARKER) or len(excerpt.encode("utf-8")) >= MAX_WEBHOOK_EXCERPT_BYTES
 
 
-def _excerpt_parses_as_json(excerpt: str) -> bool:
-    try:
-        json.loads(excerpt)
-    except ValueError:
+def _excerpt_matches_container(
+    existing_excerpt: str | None,
+    expected_excerpt: str | None,
+    *,
+    expected_payload_type: str | None,
+    allow_truncated_prefix: bool,
+) -> bool:
+    """校验历史摘录是否可唯一证明与非空 JSON dict/list 等价（必须以 `{\\n` 或 `[\\n` 开头）。"""
+    if not isinstance(existing_excerpt, str) or not existing_excerpt or not isinstance(expected_excerpt, str):
         return False
-    return True
+    if expected_payload_type == "json:object":
+        if not existing_excerpt.startswith("{\n"):
+            return False
+    elif expected_payload_type == "json:array":
+        if not existing_excerpt.startswith("[\n"):
+            return False
+    else:
+        return False
+    if existing_excerpt == expected_excerpt:
+        return True
+    if not allow_truncated_prefix:
+        return False
+    ex_body = (
+        existing_excerpt[: -len(WEBHOOK_EXCERPT_TRUNCATED_MARKER)]
+        if existing_excerpt.endswith(WEBHOOK_EXCERPT_TRUNCATED_MARKER)
+        else existing_excerpt
+    )
+    exp_body = (
+        expected_excerpt[: -len(WEBHOOK_EXCERPT_TRUNCATED_MARKER)]
+        if expected_excerpt.endswith(WEBHOOK_EXCERPT_TRUNCATED_MARKER)
+        else expected_excerpt
+    )
+    return (
+        _excerpt_is_truncated_or_capped(existing_excerpt) or _excerpt_is_truncated_or_capped(expected_excerpt)
+    ) and ex_body == exp_body
 
 
 def _assert_webhook_payload_matches(
@@ -369,17 +406,34 @@ def _assert_webhook_payload_matches(
     *,
     expected_webhook_sha256: str | None,
     expected_webhook_excerpt: str | None,
-    expected_legacy_digests: Sequence[str] = (),
+    expected_v1_sha256: str | None = None,
+    expected_unversioned_json_sha256: str | None = None,
     expected_payload_type: str | None = None,
 ) -> None:
-    """按带类型信封的完整载荷 SHA-256 摘要校验 Webhook 幂等一致性；兼容 019 前历史行且绝不误判异类型或截断尾部等价。"""
-    if existing.webhook_payload_sha256 is not None:
+    """按显式版本化完整载荷摘要校验 Webhook 幂等一致性（v2: 零回退、v1: 单向、未知版本与歧义历史格式一律 fail-closed 409）。"""
+    stored_sha = existing.webhook_payload_sha256
+    if stored_sha is not None:
         if expected_webhook_sha256 is None:
             matched = False
-        elif existing.webhook_payload_sha256 == expected_webhook_sha256:
-            matched = True
+        elif stored_sha.startswith(WEBHOOK_PAYLOAD_DIGEST_V2_PREFIX):
+            matched = stored_sha == expected_webhook_sha256
+        elif stored_sha.startswith(WEBHOOK_PAYLOAD_DIGEST_V1_PREFIX):
+            matched = expected_v1_sha256 is not None and stored_sha == expected_v1_sha256
+        elif _VERSIONED_WEBHOOK_DIGEST_RE.match(stored_sha):
+            matched = False
+        elif _LOWER_HEX_64_RE.fullmatch(stored_sha):
+            matched = (
+                expected_unversioned_json_sha256 is not None
+                and stored_sha == expected_unversioned_json_sha256
+                and _excerpt_matches_container(
+                    existing.webhook_payload_excerpt,
+                    expected_webhook_excerpt,
+                    expected_payload_type=expected_payload_type,
+                    allow_truncated_prefix=True,
+                )
+            )
         else:
-            matched = existing.webhook_payload_sha256 in expected_legacy_digests
+            matched = False
     else:
         existing_excerpt = existing.webhook_payload_excerpt
         if _excerpt_is_truncated_or_capped(existing_excerpt) or _excerpt_is_truncated_or_capped(expected_webhook_excerpt):
@@ -388,17 +442,15 @@ def _assert_webhook_payload_matches(
                 error_code="IDEMPOTENCY_CONFLICT",
                 detail="历史 Webhook 载荷摘录已达截断上限且缺少完整摘要，无法证明与本次载荷等价，请更换投递 ID",
             )
-        if existing_excerpt != expected_webhook_excerpt:
-            matched = False
-        elif existing_excerpt is None:
+        if existing_excerpt is None and expected_webhook_excerpt is None:
             matched = True
-        elif expected_payload_type == "json:string":
-            # 019 前摘录对字符串剥离外层引号，无法与同字符 JSON 对象或原始文本区分，严格按冲突拒绝
-            matched = False
-        elif expected_payload_type == "raw" and _excerpt_parses_as_json(existing_excerpt):
-            matched = False
         else:
-            matched = True
+            matched = _excerpt_matches_container(
+                existing_excerpt,
+                expected_webhook_excerpt,
+                expected_payload_type=expected_payload_type,
+                allow_truncated_prefix=False,
+            )
     if not matched:
         raise CustomException(
             status_code=409,
@@ -417,14 +469,15 @@ async def resolve_existing_automation_dispatch(
     has_explicit_delivery_id: bool = True,
     expected_webhook_excerpt: str | None = None,
     expected_webhook_sha256: str | None = None,
-    expected_legacy_digests: Sequence[str] = (),
+    expected_v1_sha256: str | None = None,
+    expected_unversioned_json_sha256: str | None = None,
     expected_payload_type: str | None = None,
 ) -> AutomationDispatch | None:
     """按规范 v1 槽位查找既有派发，并在有界升级窗口内安全识别可证明等价的旧槽位：
     - 新写入恒使用 v1 摘要槽位；
     - 完整未截断旧槽位复用原派发与原 Run；
     - 发生截断歧义的旧槽位显式抛出 409，绝不盲目复用或重发；
-    - Webhook 同投递 ID 异载荷按完整内容摘要（截断前）显式抛出 409。
+    - Webhook 同投递 ID 异载荷按显式版本化完整内容摘要（截断前）显式抛出 409。
     """
     existing = await db.scalar(
         select(AutomationDispatch).where(
@@ -438,7 +491,8 @@ async def resolve_existing_automation_dispatch(
                 existing,
                 expected_webhook_sha256=expected_webhook_sha256,
                 expected_webhook_excerpt=expected_webhook_excerpt,
-                expected_legacy_digests=expected_legacy_digests,
+                expected_v1_sha256=expected_v1_sha256,
+                expected_unversioned_json_sha256=expected_unversioned_json_sha256,
                 expected_payload_type=expected_payload_type,
             )
         return existing
@@ -488,7 +542,8 @@ async def resolve_existing_automation_dispatch(
                     legacy,
                     expected_webhook_sha256=expected_webhook_sha256,
                     expected_webhook_excerpt=expected_webhook_excerpt,
-                    expected_legacy_digests=expected_legacy_digests,
+                    expected_v1_sha256=expected_v1_sha256,
+                    expected_unversioned_json_sha256=expected_unversioned_json_sha256,
                     expected_payload_type=expected_payload_type,
                 )
                 return legacy
@@ -777,7 +832,8 @@ async def _admit_serialized_automation_dispatch(
     has_explicit_delivery_id: bool = True,
     webhook_payload_excerpt: str | None = None,
     webhook_payload_sha256: str | None = None,
-    webhook_legacy_digests: Sequence[str] = (),
+    webhook_v1_sha256: str | None = None,
+    webhook_unversioned_json_sha256: str | None = None,
     webhook_payload_type: str | None = None,
     busy_detail: str = "专属会话仍有未结束的运行，请等待结束后再试跑",
 ) -> tuple[AutomationDispatch, bool]:
@@ -797,7 +853,8 @@ async def _admit_serialized_automation_dispatch(
         has_explicit_delivery_id=has_explicit_delivery_id,
         expected_webhook_excerpt=webhook_payload_excerpt,
         expected_webhook_sha256=webhook_payload_sha256,
-        expected_legacy_digests=webhook_legacy_digests,
+        expected_v1_sha256=webhook_v1_sha256,
+        expected_unversioned_json_sha256=webhook_unversioned_json_sha256,
         expected_payload_type=webhook_payload_type,
     )
     if existing is not None:
@@ -1362,8 +1419,9 @@ async def trigger_automation_webhook(
                 is_raw_text = True
         excerpt = format_webhook_payload_excerpt(parsed_payload) if raw_body.strip() else None
         payload_sha256 = compute_webhook_payload_digest(parsed_payload, is_raw_text=is_raw_text) if raw_body.strip() else None
-        legacy_digests = (
-            compute_legacy_webhook_payload_digests(parsed_payload, is_raw_text=is_raw_text) if raw_body.strip() else ()
+        payload_v1_sha256 = compute_v1_webhook_payload_digest(parsed_payload, is_raw_text=is_raw_text) if raw_body.strip() else None
+        payload_unversioned_json_sha256 = (
+            compute_unversioned_json_webhook_payload_digest(parsed_payload, is_raw_text=is_raw_text) if raw_body.strip() else None
         )
         payload_type = webhook_payload_type_tag(parsed_payload, is_raw_text=is_raw_text) if raw_body.strip() else None
 
@@ -1376,7 +1434,8 @@ async def trigger_automation_webhook(
             has_explicit_delivery_id=has_explicit_delivery_id,
             expected_webhook_excerpt=excerpt,
             expected_webhook_sha256=payload_sha256,
-            expected_legacy_digests=legacy_digests,
+            expected_v1_sha256=payload_v1_sha256,
+            expected_unversioned_json_sha256=payload_unversioned_json_sha256,
             expected_payload_type=payload_type,
         )
         if existing is not None:
@@ -1428,7 +1487,8 @@ async def trigger_automation_webhook(
                 has_explicit_delivery_id=has_explicit_delivery_id,
                 webhook_payload_excerpt=excerpt,
                 webhook_payload_sha256=payload_sha256,
-                webhook_legacy_digests=legacy_digests,
+                webhook_v1_sha256=payload_v1_sha256,
+                webhook_unversioned_json_sha256=payload_unversioned_json_sha256,
                 webhook_payload_type=payload_type,
             )
             if deduplicated:
@@ -1451,7 +1511,8 @@ async def trigger_automation_webhook(
                 has_explicit_delivery_id=has_explicit_delivery_id,
                 expected_webhook_excerpt=excerpt,
                 expected_webhook_sha256=payload_sha256,
-                expected_legacy_digests=legacy_digests,
+                expected_v1_sha256=payload_v1_sha256,
+                expected_unversioned_json_sha256=payload_unversioned_json_sha256,
                 expected_payload_type=payload_type,
             )
             if existing is not None:

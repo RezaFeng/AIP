@@ -83,6 +83,7 @@ def _seed_models(db) -> None:
     )
 
 
+@pytest.mark.slow
 @pytest.mark.anyio
 async def test_dispatch_workspace_task_cross_session_cancel_epoch_and_idempotency(tmp_path: Path) -> None:
     """跨会话 dispatch_workspace_task：
@@ -249,6 +250,7 @@ async def test_dispatch_workspace_task_cross_session_cancel_epoch_and_idempotenc
             assert late_events == []
 
 
+@pytest.mark.slow
 @pytest.mark.anyio
 async def test_delegation_specs_principal_and_cancel_effect_and_deferred_receipts(tmp_path: Path) -> None:
     """校验 make_delegation_spec 补传 run/facts、cancel_subagent 为 ToolEffect.WRITE，以及同步委派抛 CallDeferred 前登记副作用回执。"""
@@ -361,6 +363,7 @@ async def test_delegation_specs_principal_and_cancel_effect_and_deferred_receipt
         assert (exc_map.value.metadata or {}).get("side_effect_receipt", {}).get("child_run_ids") == map_ids
 
 
+@pytest.mark.slow
 @pytest.mark.anyio
 async def test_multilevel_supervision_tree_depth_ceiling_and_anti_deadlock_slot_release(tmp_path: Path) -> None:
     """多级有界监督树（max_delegation_depth=2）与防死锁槽位释放：
@@ -551,6 +554,7 @@ async def test_multilevel_supervision_tree_depth_ceiling_and_anti_deadlock_slot_
         set_max_parallel_subagents(prev_limit)
 
 
+@pytest.mark.slow
 @pytest.mark.anyio
 async def test_p1_02_dispatch_workspace_task_aborts_after_session_cancel_no_epoch_penetration(tmp_path: Path) -> None:
     """P1-02 回归：取得 ToolContext 后并发调用真实 cancel_agent_session_runs（Run 变 cancel_requested、会话世代 2->3），
@@ -778,6 +782,7 @@ async def test_p1_02_dispatch_workspace_task_aborts_after_session_cancel_no_epoc
             register_space_workspace_adapter(prev_adapter)
 
 
+@pytest.mark.slow
 @pytest.mark.anyio
 async def test_p1_04_legacy_workspace_task_delivery_compat_and_drain_query(tmp_path: Path) -> None:
     """P1-04 & Std-3 回归：升级前在途工作区任务（ws_task_notify:<origin_sid>:<uid> 且 delivery_target_session_id IS NULL）：
