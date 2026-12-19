@@ -1385,6 +1385,22 @@ async def test_provider_connection(
     provider_snapshot = _snapshot_provider(provider)
     await db.rollback()
     result = await probe_provider(provider_snapshot)
+    if result.model_context_windows:
+        existing_rows = list(
+            (
+                await db.scalars(
+                    select(ModelCatalog).where(
+                        ModelCatalog.provider_id == provider_id,
+                        ModelCatalog.external_id.in_(list(result.model_context_windows.keys())),
+                        ModelCatalog.is_deleted == 0,
+                    )
+                )
+            ).all()
+        )
+        for row in existing_rows:
+            detected_cw = result.model_context_windows.get(row.external_id)
+            if detected_cw is not None and detected_cw > 0 and row.probed_context_window != detected_cw:
+                row.probed_context_window = detected_cw
     audit(db, "provider.tested", actor_id=actor_id, target_id=provider_id)
     await db.commit()
     return result
@@ -1403,15 +1419,26 @@ async def discover_provider_models(
     probe = await probe_provider(provider_snapshot)
     existing_ids: set[str] = set()
     if probe.models:
-        existing_ids = set(
-            await db.scalars(
-                select(ModelCatalog.external_id).where(
-                    ModelCatalog.provider_id == provider_id,
-                    ModelCatalog.external_id.in_(probe.models),
-                    ModelCatalog.is_deleted == 0,
+        existing_rows = list(
+            (
+                await db.scalars(
+                    select(ModelCatalog).where(
+                        ModelCatalog.provider_id == provider_id,
+                        ModelCatalog.external_id.in_(probe.models),
+                        ModelCatalog.is_deleted == 0,
+                    )
                 )
-            )
+            ).all()
         )
+        dirty_probed = False
+        for row in existing_rows:
+            existing_ids.add(row.external_id)
+            detected_cw = probe.model_context_windows.get(row.external_id)
+            if detected_cw is not None and detected_cw > 0 and row.probed_context_window != detected_cw:
+                row.probed_context_window = detected_cw
+                dirty_probed = True
+        if dirty_probed:
+            await db.commit()
     items: list[DiscoveredModelOut] = []
     for model_id in probe.models:
         items.append(
@@ -1419,6 +1446,7 @@ async def discover_provider_models(
                 external_id=model_id,
                 display_name=probe.model_names.get(model_id, model_id)[:128],
                 inferred_kind=infer_model_kind(model_id),
+                detected_context_window=probe.model_context_windows.get(model_id),
                 already_added=model_id in existing_ids,
             )
         )
@@ -1574,9 +1602,11 @@ async def _serialize_models_batch(
             availability_failure=model.availability_failure,
             availability_checked_at=model.availability_checked_at,
             context_window=model.context_window,
+            probed_context_window=getattr(model, "probed_context_window", None),
             standard_model=model.standard_model,
             effective_context_window=resolve_effective_context_window(
                 explicit_context_window=model.context_window,
+                probed_context_window=getattr(model, "probed_context_window", None),
                 standard_model=model.standard_model,
                 external_id=model.external_id,
             ),

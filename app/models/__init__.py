@@ -22,7 +22,7 @@ from app.models.run import (
     RunWorkerHeartbeat,
     ThreadMessageChunk,
 )
-from app.models.sandbox import SandboxLease
+from app.models.sandbox import SandboxLease, WorkspaceMergeIntent
 from app.models.session import AgentSession, SessionInboxEvent
 from app.models.skill import AgentSkill, RunSkill, Skill, SkillVersion
 from app.models.space import CollabFile, CollabMessage, CollabSpace, CollabSpaceAgent, CollabSpaceMember
@@ -84,4 +84,5 @@ __all__ = [
     "Tenant",
     "TenantMember",
     "ThreadMessageChunk",
+    "WorkspaceMergeIntent",
 ]

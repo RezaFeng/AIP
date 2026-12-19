@@ -114,6 +114,7 @@ async def probe_provider(provider: ProviderConnection, client: httpx.AsyncClient
 
         model_ids: list[str] = []
         model_names: dict[str, str] = {}
+        model_context_windows: dict[str, int] = {}
         for item in models_raw:
             raw_id = item.get("id") if isinstance(item, dict) else None
             if not isinstance(raw_id, str) or not raw_id.strip():
@@ -123,6 +124,11 @@ async def probe_provider(provider: ProviderConnection, client: httpx.AsyncClient
             display = item.get("display_name") or item.get("name")
             if isinstance(display, str) and display.strip() and display.isprintable():
                 model_names[cleaned] = display.strip()
+            for cw_key in ("max_model_len", "context_length", "context_window", "max_context_length", "input_token_limit"):
+                raw_cw = item.get(cw_key)
+                if isinstance(raw_cw, int) and not isinstance(raw_cw, bool) and 512 <= raw_cw <= 10_000_000:
+                    model_context_windows[cleaned] = int(raw_cw)
+                    break
 
         return ConnectionTestOut(
             available=True,
@@ -131,6 +137,7 @@ async def probe_provider(provider: ProviderConnection, client: httpx.AsyncClient
             model_count=len(model_ids),
             models=model_ids,
             model_names=model_names,
+            model_context_windows=model_context_windows,
         )
 
     try:

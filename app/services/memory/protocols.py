@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Literal, Protocol, runtime_checkable
 
+from app.core.context_budget import DEFAULT_CONTEXT_WINDOW
 from app.core.enums.memory import MemoryItemState, MemoryJobKind, MemoryJobState, MemoryKind, MemoryScopeKind
 from app.core.registry import PluginRegistry, assert_plugin_registries_mutable
 
@@ -25,7 +26,7 @@ class MemoryRuntimeSettings:
 
     enabled: bool = True
     recall_budget_ratio: float = 0.05
-    default_context_window: int = 8192
+    default_context_window: int = DEFAULT_CONTEXT_WINDOW
     search_depth: int = 8
     index_generation: str = "g1"
     query_timeout_seconds: float = 0.3

@@ -342,11 +342,11 @@ def test_stage4b_final_reestimate_shedding_keeps_report_layers_consistent() -> N
     assert sum(report.layers[layer].kept_count for layer in ("L1", "L2", "L3", "L4", "L5")) == len(report.kept_fragment_ids)
 
 
-def test_default_context_window_is_128k_and_no_premature_l4_l5_ratio_starvation() -> None:
-    """长任务上下文预算升级：默认窗口提升至 128k，且 L4/L5 在窗口充裕时不再被 5%/8%/12% 比例人为饿死，仅在真正超窗时按 L5->L4->L3 确定性裁剪。"""
+def test_default_context_window_is_32k_and_strict_protection_enabled_for_unknown_window() -> None:
+    """未知窗口模型统一回退保守 32K 基线并默认开启严格窗口保护；充裕时 L4/L5 完整保留，超出 32K 时确定性裁剪。"""
     from app.core.context_budget import DEFAULT_CONTEXT_WINDOW
 
-    assert DEFAULT_CONTEXT_WINDOW == 128_000
+    assert DEFAULT_CONTEXT_WINDOW == 32_768
 
     # 构造远超旧 5%/8%/12% 比例上限的 L4（约 6000 tokens）与 L5（约 6000 tokens）片段
     l4_content = "项目架构规范与协作时间线全量记录：" + ("架构约束详情与决策依据。" * 450)
@@ -369,7 +369,7 @@ def test_default_context_window_is_128k_and_no_premature_l4_l5_ratio_starvation(
         source_id="m-full",
     )
 
-    # 1) 充裕 64k 窗口与未知窗口（默认 128k）：L4 与 L5 均应 100% 完整保留，零提前丢弃
+    # 1) 充裕 64k 窗口与未知窗口（统一保守基线 32k，可用输入 ~28.5k > 12k）：L4 与 L5 均应 100% 完整保留，零提前丢弃
     for window in (64_000, None):
         assembled = assemble_model_request_context(
             base_messages=[ModelRequest(parts=[UserPromptPart(content="请综合分析项目历史并输出完整方案")])],
@@ -386,6 +386,27 @@ def test_default_context_window_is_128k_and_no_premature_l4_l5_ratio_starvation(
         sent_text = extract_all_text(assembled.messages)
         assert l4_content in sent_text
         assert l5_content in sent_text
+
+    # 1b) 未知窗口（context_window=None）下若 L5 超过 32k 保守基线，默认严格窗口保护必须自动裁剪 L5
+    oversized_l5 = ContextFragment(
+        fragment_id="memory:m-over-32k",
+        layer=ContextLayer.L5,
+        source_type="memory",
+        content="超长记忆" * 8000,
+        visibility_scope="tenant:1",
+        source_version="v1",
+        source_id="m-over-32k",
+    )
+    unknown_capped = assemble_model_request_context(
+        base_messages=[ModelRequest(parts=[UserPromptPart(content="总结要点")])],
+        system_prompt="系统约束",
+        extra_fragments=[l4_frag, oversized_l5],
+        context_window=None,
+        visibility_scope=ContextVisibilityScope(tenant_id=1, space_id="s1"),
+        run_id="run-unknown-strict",
+    )
+    assert "memory:m-over-32k" in {d.fragment_id for d in unknown_capped.report.dropped}
+    assert unknown_capped.report.final_estimated_tokens <= unknown_capped.report.effective_window - unknown_capped.report.output_reserve_tokens
 
     # 2) 真正受限的小窗口（context_window=7000, max_output_tokens=1000 -> available_input ~ 5872）：
     #    仅可容纳 L4 或更低，L5 必须优先被确定性裁剪且最终总估算不超可用输入窗口

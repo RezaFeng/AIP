@@ -65,6 +65,16 @@ class CodeSandboxSettings:
     resource_grace_seconds: int = 300
     resource_reconcile_seconds: int = 60
 
+    @property
+    def platform_max_cpus(self) -> float:
+        """平台沙箱实例绝对 CPU 上限（取标准档与高配档上界，避免标准档隐式覆盖高配档）。"""
+        return max(float(self.cpus), float(self.heavy_cpus))
+
+    @property
+    def platform_max_memory_mib(self) -> int:
+        """平台沙箱实例绝对内存上限（取标准档与高配档上界，避免标准档隐式覆盖高配档）。"""
+        return max(int(self.memory_mib), int(self.heavy_memory_mib))
+
 
 @dataclass(frozen=True, slots=True)
 class McpSettings:
@@ -114,6 +124,8 @@ class RunRuntimeSettings:
     max_subagents_per_turn: int = 24
     max_subagents_per_session_window: int = 48
     max_delegation_depth: int = 2
+    unknown_model_context_window: int = 32768
+    default_root_max_total_actions: int = 200
     root_max_total_actions: int | None = None
     root_max_model_calls: int | None = None
     root_max_total_tokens: int | None = None
@@ -180,7 +192,7 @@ class MemorySettings:
 
     enabled: bool = True
     recall_budget_ratio: float = 0.05
-    default_context_window: int = 8192
+    default_context_window: int = 32768
     search_depth: int = 8
     index_generation: str = "g1"
     query_timeout_seconds: float = 0.3

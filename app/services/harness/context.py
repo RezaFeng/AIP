@@ -447,6 +447,43 @@ def _render_input_fragment_message(frag: ContextFragment) -> ModelRequest:
     )
 
 
+def compute_l1_goal_token_budget(
+    *,
+    context_window: int | None = None,
+    max_output_tokens: int | None = None,
+    system_prompt: str | None = None,
+    tool_definitions: Sequence[Any] = (),
+    estimated_tool_schema_tokens: int = 0,
+    protocol_overhead_tokens: int = 128,
+    default_window: int = DEFAULT_CONTEXT_WINDOW,
+) -> tuple[int, int]:
+    """单一真相源计算 L1 当前用户目标/唤醒信封的可用 Token 上限，供 Harness 与 Inbox 共同复用。
+
+    返回 `(hard_l1_text_budget, safe_inbox_batch_budget)`：
+    - `hard_l1_text_budget`：扣除输出预留、协议开销、系统提示词、工具 Schema 与单条请求序列化开销后的硬上限（不虚构 2048 保底）；
+    - `safe_inbox_batch_budget`：为工具返回与历史摘要预留 20% 推理空间后的单批收件箱建议装填预算。
+    """
+    eff_default = max(2048, int(default_window or DEFAULT_CONTEXT_WINDOW))
+    effective_window = int(context_window) if (context_window is not None and int(context_window) > 0) else eff_default
+    if max_output_tokens is not None and max_output_tokens > 0:
+        output_reserve = min(int(max_output_tokens), max(1, effective_window // 2))
+    else:
+        output_reserve = min(4096, max(1, effective_window // 4))
+    proto_overhead = max(0, int(protocol_overhead_tokens))
+    available_input = max(0, effective_window - output_reserve - proto_overhead)
+    tool_tokens = max(
+        max(0, int(estimated_tool_schema_tokens)),
+        estimate_tool_schemas_tokens(tool_definitions) if tool_definitions else 0,
+    )
+    sys_tokens = estimate_tokens(system_prompt or "")
+    single_msg_framing = _MESSAGE_FRAMING_TOKENS + _SERIALIZATION_PER_MSG_TOKENS + 8
+    hard_l1 = max(0, available_input - sys_tokens - tool_tokens - single_msg_framing)
+    if hard_l1 <= 0:
+        return 0, 0
+    safe_batch = min(hard_l1, max(min(hard_l1, 128), int(hard_l1 * 0.80)))
+    return hard_l1, safe_batch
+
+
 def assemble_model_request_context(
     *,
     base_messages: Sequence[ModelMessage],
@@ -469,7 +506,7 @@ def assemble_model_request_context(
     固定顺序：权限过滤 -> 去重 -> 预留输出与协议开销 -> 按 L0..L5 分配余额 -> 按协议时间顺序渲染 -> 最终重估。
     """
     scope = visibility_scope or ContextVisibilityScope()
-    strict_window = (context_window is not None and int(context_window) > 0) if enforce_window is None else bool(enforce_window)
+    strict_window = True if enforce_window is None else bool(enforce_window)
     effective_window = int(context_window) if (context_window is not None and int(context_window) > 0) else DEFAULT_CONTEXT_WINDOW
     if max_output_tokens is not None and max_output_tokens > 0:
         output_reserve = min(int(max_output_tokens), max(1, effective_window // 2))

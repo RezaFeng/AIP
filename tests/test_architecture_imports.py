@@ -123,8 +123,8 @@ def test_purified_backend_architecture_invariants() -> None:
     assert (APP_ROOT / "core" / "concurrency.py").is_file()
     assert (APP_ROOT / "core" / "telemetry.py").is_file()
 
-    # ORM 模型表集合精确收口为 55 张（含多租户/治理、5 张 yp_memory_*、yp_thread_message_chunk、yp_session_inbox_event、yp_run_tool_action），已删除表不得回潮
-    assert len(Base.metadata.tables) == 55, f"ORM 表数量应为 55，实际 {len(Base.metadata.tables)}: {sorted(Base.metadata.tables)}"
+    # ORM 模型表集合精确收口为 56 张（含多租户/治理、5 张 yp_memory_*、yp_thread_message_chunk、yp_session_inbox_event、yp_run_tool_action、yp_workspace_merge_intent），已删除表不得回潮
+    assert len(Base.metadata.tables) == 56, f"ORM 表数量应为 56，实际 {len(Base.metadata.tables)}: {sorted(Base.metadata.tables)}"
     for required_table in (
         "yp_project",
         "yp_project_file",
@@ -146,6 +146,7 @@ def test_purified_backend_architecture_invariants() -> None:
         "yp_thread_message_chunk",
         "yp_session_inbox_event",
         "yp_run_tool_action",
+        "yp_workspace_merge_intent",
     ):
         assert required_table in Base.metadata.tables, f"缺少核心业务表: {required_table}"
     for removed_table in ("yp_artifact_owner_lock", "yp_artifact_source", "yp_run_artifact_read", "yp_mcp_connection_share"):

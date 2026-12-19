@@ -165,6 +165,7 @@ def build_model_target(model: ModelCatalog, provider: ProviderConnection) -> Mod
         max_concurrency=getattr(provider, "max_concurrency", None),
         context_window=resolve_effective_context_window(
             explicit_context_window=getattr(model, "context_window", None),
+            probed_context_window=getattr(model, "probed_context_window", None),
             standard_model=getattr(model, "standard_model", None),
             external_id=model.external_id,
         ),

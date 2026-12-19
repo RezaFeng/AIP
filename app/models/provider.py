@@ -120,7 +120,12 @@ class ModelCatalog(CustomBaseModel):
     )
     availability_failure: Mapped[str | None] = mapped_column(String(32), nullable=True, comment="最近确认的模型访问故障，空值表示未被阻断")
     availability_checked_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="最近模型访问状态核验时间")
-    context_window: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="上下文窗口 Token 数")
+    context_window: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="管理员显式配置的上下文窗口 Token 数")
+    probed_context_window: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+        comment="最近一次上游探测自动识别的上下文窗口 Token 数（max_model_len / context_length）",
+    )
     standard_model: Mapped[str | None] = mapped_column(
         String(128),
         nullable=True,

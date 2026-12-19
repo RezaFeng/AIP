@@ -23,7 +23,10 @@ from pydantic_ai.messages import (
 from pydantic_ai.tools import Tool
 
 from app.core.context_budget import (
+    CompactionPolicy,
     ContextBudgetAllocation,
+    DEFAULT_COMPACTION_POLICY,
+    DEFAULT_CONTEXT_WINDOW,
     ProportionalContextBudgeter,
 )
 from app.core.enums.run import RunState
@@ -154,6 +157,7 @@ class RuntimeRunConfig:
     lease_token: str | None = None
     system_prompt: str | None = None
     context_window: int | None = None
+    context_window_source: str | None = None
     max_output_tokens: int | None = None
     model_name: str | None = None
     model_external_id: str | None = None
@@ -177,6 +181,7 @@ class RuntimeRunConfig:
         tool_specs: Mapping[str, Any] | None = None,
         extra_tool_names: Sequence[str] = (),
         context_window: int | None = None,
+        context_window_source: str | None = None,
         model_name: str | None = None,
         model_external_id: str | None = None,
         recursion_limit: int | None = None,
@@ -193,6 +198,7 @@ class RuntimeRunConfig:
             lease_token=run.lease_token,
             system_prompt=run.agent_system_prompt,
             context_window=context_window,
+            context_window_source=context_window_source,
             max_output_tokens=run.agent_max_output_tokens,
             model_name=model_name,
             model_external_id=model_external_id,
@@ -224,22 +230,77 @@ class RuntimeRunConfig:
             return None
         return max(MIN_CONTEXT_INPUT_TOKENS // 2, int(base * 0.50))
 
-    def compaction_thresholds(self) -> tuple[int | None, int | None]:
-        """返回原生 CompactionThreshold 与 TieredCompaction 的阈值；未知窗口返回 (None, None) 交由原生溢出自愈接管。"""
+    def effective_context_window(self, default_window: int = DEFAULT_CONTEXT_WINDOW) -> int:
+        if self.context_window is not None and int(self.context_window) > 0:
+            return int(self.context_window)
+        return max(2048, int(default_window or DEFAULT_CONTEXT_WINDOW))
+
+    def effective_input_budget(self, default_window: int = DEFAULT_CONTEXT_WINDOW) -> int:
+        if self.context_window is not None and int(self.context_window) > 0:
+            resolved = self.input_budget()
+            assert resolved is not None
+            return resolved
+        win = self.effective_context_window(default_window)
+        reserve = min(int(self.max_output_tokens), win // 2) if (self.max_output_tokens is not None and self.max_output_tokens > 0) else min(4096, win // 4)
+        return max(MIN_CONTEXT_INPUT_TOKENS, win - reserve - CONTEXT_OVERHEAD_TOKENS)
+
+    def compaction_thresholds(self, policy: CompactionPolicy = DEFAULT_COMPACTION_POLICY) -> tuple[int | None, int | None]:
+        """返回原生 CompactionThreshold 与 TieredCompaction 的阈值；显式 None 时返回 (None, None)。"""
         base = self.input_budget()
         if base is None:
             return None, None
-        trigger = max(MIN_CONTEXT_INPUT_TOKENS, int(base * 0.80))
-        target = max(MIN_CONTEXT_INPUT_TOKENS // 2, min(int(base * 0.55), trigger - 128))
-        return trigger, target
+        return policy.thresholds(base, min_input_tokens=MIN_CONTEXT_INPUT_TOKENS)
 
-    def compaction_keep_tokens(self) -> int:
+    def effective_compaction_thresholds(
+        self,
+        *,
+        default_window: int = DEFAULT_CONTEXT_WINDOW,
+        policy: CompactionPolicy = DEFAULT_COMPACTION_POLICY,
+    ) -> tuple[int, int]:
+        """基于统一窗口能力与 CompactionPolicy 计算必定生效的压缩触发/目标阈值（无散落比例常量）。"""
+        return policy.thresholds(
+            self.effective_input_budget(default_window),
+            min_input_tokens=MIN_CONTEXT_INPUT_TOKENS,
+        )
+
+    def compaction_keep_tokens(self, policy: CompactionPolicy = DEFAULT_COMPACTION_POLICY) -> int:
         """摘要/滑窗压缩时按 token 预算保留的近期工作记忆尾部，避免按固定消息条数失真或小窗口下 keep_tokens 超过窗口。"""
         base = self.input_budget()
         if base is None:
             return 16_000
-        floor = min(8_000, max(256, base // 4))
-        return min(32_000, max(floor, int(base * 0.20)))
+        return policy.keep_tokens(base)
+
+    def effective_compaction_keep_tokens(
+        self,
+        *,
+        default_window: int = DEFAULT_CONTEXT_WINDOW,
+        policy: CompactionPolicy = DEFAULT_COMPACTION_POLICY,
+    ) -> int:
+        return policy.keep_tokens(self.effective_input_budget(default_window))
+
+    def compaction_clamp_part_tokens(
+        self,
+        *,
+        default_window: int = DEFAULT_CONTEXT_WINDOW,
+        policy: CompactionPolicy = DEFAULT_COMPACTION_POLICY,
+    ) -> int:
+        return policy.clamp_max_part_tokens(self.effective_input_budget(default_window))
+
+    def compaction_on_request_min_tokens(
+        self,
+        *,
+        default_window: int = DEFAULT_CONTEXT_WINDOW,
+        policy: CompactionPolicy = DEFAULT_COMPACTION_POLICY,
+    ) -> int:
+        return policy.compact_on_request_min_tokens(self.effective_input_budget(default_window))
+
+    def compaction_clear_tool_min_tokens(
+        self,
+        *,
+        default_window: int = DEFAULT_CONTEXT_WINDOW,
+        policy: CompactionPolicy = DEFAULT_COMPACTION_POLICY,
+    ) -> int:
+        return policy.clear_tool_min_tokens(self.effective_input_budget(default_window))
 
     def context_budget(self, budgeter: ProportionalContextBudgeter | None = None) -> ContextBudgetAllocation:
         """按模型上下文窗口动态比例分配记忆/黑板/时间线预算（零硬编码条数上限）。"""

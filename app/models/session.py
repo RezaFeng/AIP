@@ -67,6 +67,11 @@ class AgentSession(CustomBaseModel):
         nullable=True,
         comment="话题结构化进展摘要投影（结论、未决事项与更新时间）",
     )
+    task_ledger_json: Mapped[dict | None] = mapped_column(
+        JSON(none_as_null=True),
+        nullable=True,
+        comment="独立于上下文消息历史的会话级长期任务结构化档案（目标、约束、验收条件、计划 DAG、决策与证据引用）",
+    )
 
 
 class SessionInboxEvent(CustomBaseModel):
@@ -81,8 +86,8 @@ class SessionInboxEvent(CustomBaseModel):
             "state",
             "due_at",
             "thread_id",
-            sqlite_where=text("state IN ('pending', 'claimed') AND is_deleted = 0"),
-            postgresql_where=text("state IN ('pending', 'claimed') AND is_deleted = 0"),
+            sqlite_where=text("state IN ('pending', 'claimed', 'dispatched') AND is_deleted = 0"),
+            postgresql_where=text("state IN ('pending', 'claimed', 'dispatched') AND is_deleted = 0"),
         ),
         Index(
             "uq_yp_session_inbox_source",
@@ -117,12 +122,29 @@ class SessionInboxEvent(CustomBaseModel):
         nullable=False,
         default="pending",
         server_default="pending",
-        comment="收件箱事件状态：pending / claimed / consumed / expired",
+        comment="收件箱事件状态：pending / claimed / dispatched / consumed / dead_letter / expired",
     )
     due_at: Mapped[datetime] = mapped_column(ShanghaiDateTime(), nullable=False, comment="最早可唤醒或消费时间")
     lease_token: Mapped[str | None] = mapped_column(String(36), nullable=True, comment="当前认领该事件的 Worker 租约令牌")
     lease_expires_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="事件认领租约过期时间")
-    consumed_by_run_id: Mapped[str | None] = mapped_column(String(36), nullable=True, comment="最终消费该事件的主运行 ID")
+    consumed_by_run_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="已投递绑定或最终消费该事件的主运行 ID")
+    delivery_attempts: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+        comment="累计唤醒或运行内投递尝试次数",
+    )
+    overflow_artifact_id: Mapped[str | None] = mapped_column(
+        String(36),
+        nullable=True,
+        comment="超大单条事件完整原始载荷无损转存的只读产物 ID",
+    )
+    last_error: Mapped[str | None] = mapped_column(
+        String(512),
+        nullable=True,
+        comment="最近一次投递或模型请求装配失败的脱敏错误原因",
+    )
     cancel_epoch: Mapped[int] = mapped_column(
         Integer,
         nullable=False,

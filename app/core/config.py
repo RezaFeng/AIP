@@ -200,6 +200,20 @@ class BaseConfig(BaseSettings):
         description="任务监督树允许的最大子代理嵌套委派深度（1 表示仅主控可委派；默认 2 允许获授委派能力的子代理继续向下委派一级）",
         examples=[2],
     )
+    UNKNOWN_MODEL_CONTEXT_WINDOW: int = Field(
+        default=32768,
+        ge=2048,
+        le=2_000_000,
+        description="模型未显式声明且探测/标准目录均未知时的全系统统一保守上下文窗口基线（Token 数）",
+        examples=[32768],
+    )
+    RUN_DEFAULT_ROOT_MAX_TOTAL_ACTIONS: int = Field(
+        default=200,
+        ge=1,
+        le=100_000,
+        description="未单独指定根任务动作配额时的平台默认累计工具/子代理动作防失控熔断上限",
+        examples=[200, 500],
+    )
     RUN_ROOT_MAX_TOTAL_ACTIONS: int | None = Field(
         default=None,
         ge=1,
@@ -404,7 +418,12 @@ class BaseConfig(BaseSettings):
 
     MEMORY_ENABLED: bool = Field(default=True, description="是否启用多租户五维长期记忆子系统", examples=[True])
     MEMORY_RECALL_BUDGET_RATIO: float = Field(default=0.05, gt=0.0, le=1.0, description="单轮召回记忆占模型上下文窗口的动态预算比例", examples=[0.05])
-    MEMORY_DEFAULT_CONTEXT_WINDOW: int = Field(default=8192, gt=0, description="模型上下文窗口未知时用于计算记忆召回预算的保守默认窗口", examples=[8192])
+    MEMORY_DEFAULT_CONTEXT_WINDOW: int = Field(
+        default=32768,
+        gt=0,
+        description="模型上下文窗口未知时用于计算记忆召回预算的保守默认窗口（与全系统未知窗口基线对齐）",
+        examples=[32768],
+    )
     MEMORY_SEARCH_DEPTH: int = Field(default=8, ge=1, le=100, description="记忆双路 RRF 检索候选深度", examples=[8])
     MEMORY_INDEX_GENERATION: str = Field(default="g1", min_length=1, max_length=64, description="记忆检索派生投影当前索引代号", examples=["g1"])
     MEMORY_QUERY_TIMEOUT_SECONDS: float = Field(default=0.3, gt=0.0, le=30.0, description="在线召回检索超时秒数", examples=[0.3])
@@ -613,6 +632,8 @@ class BaseConfig(BaseSettings):
             max_subagents_per_turn=self.MAX_SUBAGENTS_PER_TURN,
             max_subagents_per_session_window=self.MAX_SUBAGENTS_PER_SESSION_WINDOW,
             max_delegation_depth=self.MAX_DELEGATION_DEPTH,
+            unknown_model_context_window=self.UNKNOWN_MODEL_CONTEXT_WINDOW,
+            default_root_max_total_actions=self.RUN_DEFAULT_ROOT_MAX_TOTAL_ACTIONS,
             root_max_total_actions=self.RUN_ROOT_MAX_TOTAL_ACTIONS,
             root_max_model_calls=self.RUN_ROOT_MAX_MODEL_CALLS,
             root_max_total_tokens=self.RUN_ROOT_MAX_TOTAL_TOKENS,

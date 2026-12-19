@@ -13,9 +13,91 @@ import json
 import re
 from typing import Any, TypeVar
 
-DEFAULT_CONTEXT_WINDOW = 128_000
-MAX_RUN_INPUT_CHARS = 256_000
+DEFAULT_CONTEXT_WINDOW = 32_768
+MAX_PROTOCOL_INPUT_CHARS = 256_000
+MAX_RUN_INPUT_CHARS = MAX_PROTOCOL_INPUT_CHARS
 MIN_SECTION_TOKENS = 64
+MIN_COMPACTION_INPUT_FLOOR = 512
+
+
+class ContextWindowSource(StrEnum):
+    """模型有效上下文窗口事实来源等级（单一真相源）。"""
+
+    DECLARED = "declared"  # 管理员在模型目录显式确认的 context_window
+    PROBED = "probed"  # 上游 /models 探测返回的 max_model_len / context_length
+    STANDARD_CATALOG = "standard_catalog"  # standard_model 或 external_id 标准模型目录映射
+    UNKNOWN_FALLBACK = "unknown_fallback"  # 完全未知时统一回退至平台可配置的保守窗口基线
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedModelCapabilities:
+    """跨模块共享的模型上下文与输出能力单一解析结果（禁止下游自行猜测未知窗口或跳过严格窗口保护）。"""
+
+    effective_context_window: int
+    source: ContextWindowSource
+    declared_context_window: int | None = None
+    probed_context_window: int | None = None
+    catalog_context_window: int | None = None
+    max_output_tokens: int | None = None
+    strict_window: bool = True
+
+    def __post_init__(self) -> None:
+        if int(self.effective_context_window) <= 0:
+            raise ValueError("effective_context_window 必须为正整数")
+
+    def resolve_output_reserve(self, requested_max_output_tokens: int | None = None) -> int:
+        """统一计算单次请求的输出预留空间（Harnesses / Inbox / Compaction 完全同源）。"""
+        win = int(self.effective_context_window)
+        eff_max = (
+            int(requested_max_output_tokens)
+            if requested_max_output_tokens is not None and int(requested_max_output_tokens) > 0
+            else (int(self.max_output_tokens) if self.max_output_tokens is not None and int(self.max_output_tokens) > 0 else None)
+        )
+        if eff_max is not None and eff_max > 0:
+            return min(eff_max, max(1, win // 2))
+        return min(4096, max(1, win // 4))
+
+
+@dataclass(frozen=True, slots=True)
+class CompactionPolicy:
+    """上下文压缩与分片清理统一策略对象（消除多模块散落比例常量与小窗口失灵的固定绝对阈值）。"""
+
+    trigger_ratio: float = 0.80
+    target_ratio: float = 0.55
+    keep_ratio: float = 0.20
+    clear_tool_keep_turns: int = 4
+    clamp_part_ratio: float = 0.45
+    clamp_part_max_cap: int = 50_000
+    compact_on_request_ratio: float = 0.30
+    compact_on_request_max_cap: int = 16_000
+    clear_tool_ratio: float = 0.15
+    clear_tool_max_cap: int = 2_000
+
+    def thresholds(self, input_budget: int, *, min_input_tokens: int = MIN_COMPACTION_INPUT_FLOOR) -> tuple[int, int]:
+        base = max(min_input_tokens, int(input_budget))
+        trigger = max(min_input_tokens, int(base * self.trigger_ratio))
+        target = max(min_input_tokens // 2, min(int(base * self.target_ratio), max(min_input_tokens // 2, trigger - 128)))
+        return trigger, target
+
+    def keep_tokens(self, input_budget: int) -> int:
+        base = max(MIN_COMPACTION_INPUT_FLOOR, int(input_budget))
+        floor = min(8_000, max(256, base // 4))
+        return min(32_000, max(floor, int(base * self.keep_ratio)))
+
+    def clamp_max_part_tokens(self, input_budget: int) -> int:
+        base = max(MIN_COMPACTION_INPUT_FLOOR, int(input_budget))
+        return min(self.clamp_part_max_cap, max(256, int(base * self.clamp_part_ratio)))
+
+    def compact_on_request_min_tokens(self, input_budget: int) -> int:
+        base = max(MIN_COMPACTION_INPUT_FLOOR, int(input_budget))
+        return min(self.compact_on_request_max_cap, max(256, int(base * self.compact_on_request_ratio)))
+
+    def clear_tool_min_tokens(self, input_budget: int) -> int:
+        base = max(MIN_COMPACTION_INPUT_FLOOR, int(input_budget))
+        return min(self.clear_tool_max_cap, max(256, int(base * self.clear_tool_ratio)))
+
+
+DEFAULT_COMPACTION_POLICY = CompactionPolicy()
 
 _CJK_CHAR_RE = re.compile(r"[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]")
 
