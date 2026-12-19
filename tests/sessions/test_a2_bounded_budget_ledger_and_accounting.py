@@ -837,3 +837,310 @@ async def test_a2_checkpoint_step_replay_attempt_fencing_and_concurrent_subagent
             assert new_after.committed_and_reserved == 4
     finally:
         await engine.dispose()
+
+
+def test_a2_watermark_advances_across_not_sent_zero_token_and_unknown_gaps() -> None:
+    """反例回归：单点空洞（not_sent 释放、total_tokens=0 缺失用量、unknown_model_ops 挂起）均不得冻结水位线或导致 600+ ops 溢出双计。"""
+    run_id = "r-gap"
+    tok = "1:tokgap"
+    prefix = f"model:primary:{run_id}:{tok}"
+
+    # Repro A: seq=2 走 release_model_call (not_sent)，随后 seq=3..600 结算
+    tr_a = RootUsageBudgetTracker(max_total_actions=1000, max_model_calls=2000, max_total_tokens=200_000)
+    tr_a.reserve_model_call(f"{prefix}:1", calls=1, reserve_tokens=100, run_id=run_id)
+    tr_a.settle_model_usage(f"{prefix}:1", model_calls=1, total_tokens=100)
+    tr_a.reserve_model_call(f"{prefix}:2", calls=1, reserve_tokens=100, run_id=run_id)
+    tr_a.release_model_call(f"{prefix}:2")
+    for seq in range(3, 601):
+        tr_a.reserve_model_call(f"{prefix}:{seq}", calls=1, reserve_tokens=100, run_id=run_id)
+        tr_a.settle_model_usage(f"{prefix}:{seq}", model_calls=1, total_tokens=100)
+    assert tr_a.settled_stream_watermarks[f"mc:{prefix}"] == 600
+    assert tr_a.settled_stream_watermarks[f"mt:{prefix}"] == 600
+    assert tr_a.recent_settled_ops == []
+    assert tr_a.settled_model_calls == 599
+    assert tr_a.settled_total_tokens == 59_900
+    # 重放 seq=3 绝不双计
+    tr_a.settle_model_usage(f"{prefix}:3", model_calls=1, total_tokens=100)
+    assert tr_a.settled_model_calls == 599
+    assert tr_a.settled_total_tokens == 59_900
+
+    # Repro B: seq=2 结算 (calls=1, total_tokens=0)，随后 seq=3..600 结算 (1, 100)
+    tr_b = RootUsageBudgetTracker(max_total_actions=1000, max_model_calls=2000, max_total_tokens=200_000)
+    tr_b.settle_model_usage(f"{prefix}:1", model_calls=1, total_tokens=100)
+    tr_b.settle_model_usage(f"{prefix}:2", model_calls=1, total_tokens=0)
+    for seq in range(3, 601):
+        tr_b.settle_model_usage(f"{prefix}:{seq}", model_calls=1, total_tokens=100)
+    assert tr_b.settled_stream_watermarks[f"mc:{prefix}"] == 600
+    assert tr_b.settled_stream_watermarks[f"mt:{prefix}"] == 600
+    assert tr_b.recent_settled_ops == []
+    assert tr_b.settled_model_calls == 600
+    assert tr_b.settled_total_tokens == 59_900
+    tr_b.settle_model_usage(f"{prefix}:3", model_calls=1, total_tokens=100)
+    assert tr_b.settled_model_calls == 600
+    assert tr_b.settled_total_tokens == 59_900
+
+    # Repro C: seq=2 进入 unknown_model_ops 长期未核对，同时 seq=3..600 结算（含乱序 seq=3 先于 seq=2 unknown）
+    for out_of_order in (False, True):
+        tr_c = RootUsageBudgetTracker(max_total_actions=1000, max_model_calls=2000, max_total_tokens=200_000)
+        tr_c.settle_model_usage(f"{prefix}:1", model_calls=1, total_tokens=100)
+        if out_of_order:
+            tr_c.settle_model_usage(f"{prefix}:3", model_calls=1, total_tokens=100)
+            tr_c.mark_model_call_unknown(f"{prefix}:2", calls=1, estimated_tokens=70, run_id=run_id)
+            start_seq = 4
+        else:
+            tr_c.mark_model_call_unknown(f"{prefix}:2", calls=1, estimated_tokens=70, run_id=run_id)
+            start_seq = 3
+        for seq in range(start_seq, 601):
+            tr_c.settle_model_usage(f"{prefix}:{seq}", model_calls=1, total_tokens=100)
+
+        assert tr_c.settled_stream_watermarks[f"mc:{prefix}"] == 600
+        assert tr_c.settled_stream_watermarks[f"mt:{prefix}"] == 600
+        assert tr_c.recent_settled_ops == []
+        assert f"{prefix}:2" in tr_c.unknown_model_ops
+        assert tr_c.settled_model_calls == 599
+        assert tr_c.committed_and_reserved_model_calls == 600
+        # 重放 seq=3 绝不双计
+        tr_c.settle_model_usage(f"{prefix}:3", model_calls=1, total_tokens=100)
+        assert tr_c.settled_model_calls == 599
+        assert tr_c.settled_total_tokens == 59_900
+        # 迟到对账 seq=2 必须精准结算一次并清除 unknown_model_ops
+        tr_c.settle_model_usage(f"{prefix}:2", model_calls=1, total_tokens=85)
+        assert tr_c.unknown_model_ops == {}
+        assert tr_c.settled_model_calls == 600
+        assert tr_c.settled_total_tokens == 59_985
+        # 再次重放 seq=2 必须严格幂等（零双计）
+        tr_c.settle_model_usage(f"{prefix}:2", model_calls=1, total_tokens=85)
+        assert tr_c.settled_model_calls == 600
+        assert tr_c.settled_total_tokens == 59_985
+
+
+@pytest.mark.anyio
+async def test_a2_resumed_run_harness_loop_without_on_model_step_keeps_contiguous_step_watermarks(
+    tmp_path: Path,
+) -> None:
+    """反例回归：initial_step_index > 0 且 on_model_step=None 时，run_harness_loop 必须按每 Attempt 连续 1,2,3... 提交步骤水位线。"""
+    from app.services.harness.decisions import StepDecision, StepDecisionKind
+    from app.services.harness.driver import RecordedAgentDriver
+    from app.services.harness.state import RuntimeRunConfig
+    from app.services.runtime.contracts import CursorPhase
+    from app.services.runtime.steps import HarnessDeps, run_harness_loop
+    from tests.support.models import ScriptedChatModel, resolved_toolset
+
+    engine = create_test_sqlite_engine(tmp_path / "a2-contiguous-step-wm.db")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with sessions.begin() as db:
+            db.add(Admin(id=1, username="a2-step-wm", password="x", role=UserRole.ADMIN))
+            run = await create_run(
+                db,
+                1,
+                agent_system_prompt="",
+                agent_max_output_tokens=100,
+                input_text="续跑步骤水位线测试",
+                run_settings=RunRuntimeSettings(root_max_model_calls=10, root_max_total_tokens=10_000),
+            )
+            claimed = await claim_run(db, run.id, worker_id="w-step-wm")
+            attempt = attempt_from_run(claimed)
+            run_id = run.id
+            thread_id = run.thread_id
+
+        initial_msg = [ModelRequest(parts=[UserPromptPart(content="续跑步骤水位线测试")])]
+        decisions = [
+            StepDecision(
+                kind=StepDecisionKind.TOOL_REQUEST,
+                messages=[*initial_msg, ModelResponse(parts=[TextPart(content="step-1")])],
+                cursor_phase=CursorPhase.TOOL_PLANNED,
+                commit_node_name="model",
+            ),
+            StepDecision(
+                kind=StepDecisionKind.MODEL_REQUEST,
+                messages=[*initial_msg, ModelResponse(parts=[TextPart(content="step-1")]), ModelRequest(parts=[UserPromptPart(content="tool-ret")])],
+                cursor_phase=CursorPhase.BEFORE_MODEL,
+                commit_node_name="action",
+            ),
+            StepDecision(
+                kind=StepDecisionKind.PROPOSE_COMPLETE,
+                messages=[*initial_msg, ModelResponse(parts=[TextPart(content="step-2-done")])],
+                cursor_phase=CursorPhase.CANDIDATE_OUTPUT,
+                commit_node_name="model",
+                guard_checked=True,
+                final_text="step-2-done",
+            ),
+        ]
+        deps = HarnessDeps(
+            run_config=RuntimeRunConfig(
+                run_id=run_id,
+                thread_id=thread_id,
+                owner_id=1,
+                session_id=None,
+                agent_id=None,
+                parent_run_id=None,
+                automation_id=None,
+                model_id=None,
+                model_name="test",
+                model_external_id="test",
+                system_prompt="",
+                project_instructions=None,
+                tool_names=(),
+                tool_prompt_groups=(),
+                tool_prompt_fragments=(),
+                context_window=8192,
+                max_output_tokens=100,
+                request_limit=10,
+                trace_id="trace-step-wm",
+            ),
+            sessions=sessions,
+            attempt=attempt,
+            resolved_toolset=resolved_toolset([]),
+            session_allowed_names=frozenset(),
+            state=HarnessState(messages=list(initial_msg)),
+            settings=AppSettings(),
+            tool_timeout_seconds=30,
+        )
+        await run_harness_loop(
+            deps=deps,
+            model=ScriptedChatModel([]),
+            parent_checkpoint_id=None,
+            initial_step_index=10,
+            on_model_step=None,
+            driver_override=RecordedAgentDriver(decisions),
+        )
+        async with sessions() as db:
+            tracker = await load_root_budget_tracker(db, run_id=run_id)
+            assert tracker is not None
+            assert tracker.settled_steps == 2
+            assert tracker.settled_stream_watermarks.get(f"st:step:{run_id}:{attempt.token}") == 2
+            assert tracker.recent_settled_ops == []
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_a2_non_streaming_request_timeout_and_cancel_mark_unknown_while_connect_error_releases(
+    tmp_path: Path,
+) -> None:
+    """反例回归：AccountingWireBudgetEnforcingModel.request()（如摘要压缩模型）在 TimeoutError/CancelledError 时必须落盘 unknown_model_ops，
+    而在发包前连接异常时必须以 not_sent 干净释放预留。
+    """
+    from app.services.harness.context import estimate_wire_request_input_tokens
+    from app.services.runtime.attempts import mark_root_model_call_unknown, release_root_model_call
+    from app.services.runtime.steps import AccountingWireBudgetEnforcingModel
+
+    class _NonStreamingFaultModel(Model):
+        def __init__(self, exc: BaseException) -> None:
+            super().__init__()
+            self._exc = exc
+
+        @property
+        def model_name(self) -> str:
+            return "non-streaming-fault"
+
+        @property
+        def system(self) -> str:
+            return "test"
+
+        async def request(
+            self,
+            messages: list[ModelMessage],
+            model_settings: Any,
+            model_request_parameters: ModelRequestParameters,
+        ) -> ModelResponse:
+            raise self._exc
+
+    engine = create_test_sqlite_engine(tmp_path / "a2-non-streaming-req.db")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with sessions.begin() as db:
+            db.add(Admin(id=1, username="a2-nonstream", password="x", role=UserRole.ADMIN))
+
+        prompt = [ModelRequest(parts=[UserPromptPart(content="非流式摘要请求测试内容" * 10)])]
+
+        async def _run_case(exc: BaseException, label: str) -> RootUsageBudgetTracker:
+            async with sessions.begin() as db:
+                run = await create_run(
+                    db,
+                    1,
+                    agent_system_prompt="",
+                    agent_max_output_tokens=100,
+                    input_text=label,
+                    run_settings=RunRuntimeSettings(root_max_model_calls=2, root_max_total_tokens=1000),
+                )
+                run_id = run.id
+            op_id = f"model:compaction_summary:{run_id}:1:tok:1"
+
+            async def _before(est_in: int, req_out: int | None) -> tuple[str | None, int | None]:
+                async with sessions.begin() as db:
+                    ok, _, tr = await reserve_root_model_call(
+                        db,
+                        run_id=run_id,
+                        op_id=op_id,
+                        calls=1,
+                        estimated_input_tokens=est_in,
+                        requested_max_output_tokens=req_out,
+                        role=ModelCallRole.COMPACTION_SUMMARY.value,
+                    )
+                    assert ok is True
+                    clamped = max(1, int(tr.reserved_tokens_by_op.get(op_id, 0)) - est_in) if tr is not None else None
+                    return op_id, clamped
+
+            async def _after(oid: str, tok: int) -> None:
+                async with sessions.begin() as db:
+                    await settle_root_model_usage(
+                        db, run_id=run_id, op_id=oid, model_calls=1, total_tokens=tok, role=ModelCallRole.COMPACTION_SUMMARY.value
+                    )
+
+            async def _failed(oid: str) -> None:
+                async with sessions.begin() as db:
+                    await release_root_model_call(db, run_id=run_id, op_id=oid)
+
+            async def _unknown(oid: str, est_in: int, cons_tok: int) -> None:
+                async with sessions.begin() as db:
+                    await mark_root_model_call_unknown(
+                        db,
+                        run_id=run_id,
+                        op_id=oid,
+                        calls=1,
+                        estimated_tokens=max(est_in, cons_tok),
+                        role=ModelCallRole.COMPACTION_SUMMARY.value,
+                    )
+
+            wrapper = AccountingWireBudgetEnforcingModel(
+                _NonStreamingFaultModel(exc),
+                assemble_wire=lambda msgs: asyncio.sleep(0, result=msgs),
+                estimate_input_tokens=lambda msgs, params: estimate_wire_request_input_tokens(
+                    msgs, model_request_parameters=params
+                ),
+                on_before_request=_before,
+                on_after_request=_after,
+                on_request_failed=_failed,
+                on_stream_interrupted_unknown=_unknown,
+            )
+            with pytest.raises(type(exc)):
+                await wrapper.request(prompt, {"max_tokens": 100}, ModelRequestParameters())
+            async with sessions() as db:
+                tr = await load_root_budget_tracker(db, run_id=run_id)
+                assert tr is not None
+                return tr
+
+        # 1) TimeoutError -> unknown_model_ops 保守留额
+        tr_timeout = await _run_case(TimeoutError("upstream_read_timeout"), "timeout-case")
+        assert len(tr_timeout.unknown_model_ops) == 1
+        assert tr_timeout.committed_and_reserved_model_calls == 1
+        assert tr_timeout.unknown_model_tokens > 0
+        assert tr_timeout.in_flight_model_ops == {}
+
+        # 2) asyncio.CancelledError -> cancellation-safe 落盘 unknown_model_ops
+        tr_cancel = await _run_case(asyncio.CancelledError("summary_cancelled"), "cancel-case")
+        assert len(tr_cancel.unknown_model_ops) == 1
+        assert tr_cancel.committed_and_reserved_model_calls == 1
+        assert tr_cancel.unknown_model_tokens > 0
+        assert tr_cancel.in_flight_model_ops == {}
+
+        # 3) ConnectionError (pre-send / not_sent) -> 干净释放预留，0 unknown 0 settled
+        tr_conn = await _run_case(ConnectionError("connect_refused"), "conn-case")
+        assert tr_conn.unknown_model_ops == {}
+        assert tr_conn.in_flight_model_ops == {}
+        assert tr_conn.settled_model_calls == 0
+        assert tr_conn.settled_total_tokens == 0
+    finally:
+        await engine.dispose()

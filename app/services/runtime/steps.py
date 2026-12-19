@@ -1784,6 +1784,34 @@ class AccountingWireBudgetEnforcingModel(WireBudgetEnforcingModel):
                 usage_obj = usage_fn() if callable(usage_fn) else usage_fn
         return extract_response_total_tokens(usage_obj)
 
+    async def request(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+    ) -> ModelResponse:
+        wire_messages, effective_settings, op_id, estimated_input = await self._enforce_with_estimate(
+            messages, model_settings, model_request_parameters
+        )
+        try:
+            response = await self.wrapped.request(wire_messages, effective_settings, model_request_parameters)
+        except (TimeoutError, asyncio.CancelledError):
+            if op_id is not None:
+                if self._on_stream_interrupted_unknown is not None:
+                    await _run_cancellation_safe(
+                        self._invoke_stream_unknown(op_id, estimated_input, estimated_input)
+                    )
+                elif self._on_request_failed is not None:
+                    await _run_cancellation_safe(self._invoke_request_failed(op_id))
+            raise
+        except BaseException:
+            if op_id is not None and self._on_request_failed is not None:
+                await _run_cancellation_safe(self._invoke_request_failed(op_id))
+            raise
+        if op_id is not None and self._on_after_request is not None:
+            await self._on_after_request(op_id, extract_response_total_tokens(getattr(response, "usage", None)))
+        return response
+
     @asynccontextmanager
     async def request_stream(
         self,
@@ -2650,6 +2678,7 @@ async def run_harness_loop(
     deps.active_bridge = bridge
     last_cp_id, step_index, snapshot_meta = parent_checkpoint_id, initial_step_index, cfg.snapshot_metadata()
     run_checkpoint_id: str | None = initial_run_checkpoint_id
+    committed_model_step_seq = 0
     recorded_usage = [0, 0, 0, 0, 0, 0, 0]
     accounted_wire_calls = 0
     accounted_wire_tokens = 0
@@ -2765,7 +2794,7 @@ async def run_harness_loop(
         ack_inbox_ids: Sequence[str] = (),
         planned_actions: Sequence[PlannedToolActionInput] = (),
     ) -> str:
-        nonlocal last_cp_id, run_checkpoint_id, step_index, step_commit_failed
+        nonlocal last_cp_id, run_checkpoint_id, step_index, committed_model_step_seq, step_commit_failed
         nonlocal accounted_wire_calls, accounted_wire_tokens, accounted_wire_unknown_calls, accounted_wire_unknown_tokens
         next_step = step_index + 1
         pre_items = await prepare_serialized_messages(state)
@@ -2780,6 +2809,7 @@ async def run_harness_loop(
         residual_root_calls = max(0, d_req - wire_calls_delta - wire_unknown_calls_delta)
         residual_root_tokens = max(0, d_tok - wire_tokens_delta - wire_unknown_tokens_delta)
         step_inc = 1 if node_name == "model" else 0
+        next_model_step_seq = (committed_model_step_seq + 1) if step_inc > 0 else None
         committed_action_ids: dict[str, str] = {}
 
         try:
@@ -2845,7 +2875,7 @@ async def run_harness_loop(
                         root_model_calls_delta=residual_root_calls,
                         root_total_tokens_delta=residual_root_tokens,
                         reasoning_steps_delta=step_inc,
-                        step_seq=(deps.current_model_step if step_inc > 0 and deps.current_model_step > 0 else None),
+                        step_seq=next_model_step_seq,
                     )
                     if acked_count > 0 and acked_steer_items and (source_listeners := iter_run_source_extraction_listeners()):
                         current_run = await db.get(AgentRun, cfg.run_id)
@@ -2876,6 +2906,8 @@ async def run_harness_loop(
             deps.fenced = True
             raise
         step_index = next_step
+        if next_model_step_seq is not None:
+            committed_model_step_seq = next_model_step_seq
         if deps.attempt.token and (wire_calls_delta or wire_tokens_delta or wire_unknown_calls_delta or wire_unknown_tokens_delta):
             accounted_wire_calls += min(wire_calls_delta, d_req)
             accounted_wire_tokens += min(wire_tokens_delta, d_tok)

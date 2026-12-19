@@ -1210,6 +1210,8 @@ class RootUsageBudgetTracker:
         }
 
     def _is_settled(self, domain: str, op_id: str) -> bool:
+        if domain in ("mc", "mt") and op_id in self.unknown_model_ops:
+            return False
         parsed = _parse_sequential_op(domain, op_id)
         if parsed is not None:
             watermark_key, _prefix, seq = parsed
@@ -1263,28 +1265,60 @@ class RootUsageBudgetTracker:
                 continue
             self.settled_stream_watermarks.pop(key, None)
 
-    def _record_settled(self, domain: str, op_id: str) -> None:
+    def _coalesce_recent_after(self, domain: str, prefix: str, start_wm: int) -> tuple[int, int]:
+        """从 start_wm 起连续吸收 recent_settled_ops 中紧邻的后续序号（可跨过当前由 unknown_model_ops 追踪的空洞）。"""
+        new_wm = start_wm
+        coalesced = 0
+        while True:
+            probe_wm = new_wm
+            if domain in ("mc", "mt"):
+                while f"{prefix}:{probe_wm + 1}" in self.unknown_model_ops:
+                    probe_wm += 1
+            next_token = _recent_settled_token(domain, f"{prefix}:{probe_wm + 1}")
+            if self._remove_recent_settled(next_token):
+                new_wm = probe_wm + 1
+                coalesced += 1
+            else:
+                break
+        return new_wm, coalesced
+
+    def _coalesce_stream_after_unknown(self, op_id: str) -> None:
+        """当乱序到达的 seq 进入 unknown_model_ops 时，若其后已有已结算 seq 暂存在 recent_settled_ops，则立即推进水位线并折叠。"""
+        for domain in ("mc", "mt"):
+            parsed = _parse_sequential_op(domain, op_id)
+            if parsed is None:
+                continue
+            watermark_key, prefix, _seq = parsed
+            current_wm = int(self.settled_stream_watermarks.get(watermark_key, 0))
+            new_wm, coalesced = self._coalesce_recent_after(domain, prefix, current_wm)
+            if coalesced > 0:
+                self.compacted_settled_ops_count += coalesced
+                self.settled_stream_watermarks.pop(watermark_key, None)
+                self.settled_stream_watermarks[watermark_key] = new_wm
+                self._prune_stream_watermarks()
+
+    def _record_settled(self, domain: str, op_id: str) -> bool:
+        """登记已结算 op_id；若因水位线已越过而未新增条目则返回 False。"""
         parsed = _parse_sequential_op(domain, op_id)
         if parsed is not None:
             watermark_key, prefix, seq = parsed
             current_wm = int(self.settled_stream_watermarks.get(watermark_key, 0))
             if seq <= current_wm:
-                return
-            if seq == current_wm + 1:
-                new_wm = seq
+                return False
+            bridge_wm = current_wm
+            if domain in ("mc", "mt"):
+                while f"{prefix}:{bridge_wm + 1}" in self.unknown_model_ops:
+                    bridge_wm += 1
+            if seq == bridge_wm + 1:
                 self.compacted_settled_ops_count += 1
-                while True:
-                    next_token = _recent_settled_token(domain, f"{prefix}:{new_wm + 1}")
-                    if self._remove_recent_settled(next_token):
-                        new_wm += 1
-                        self.compacted_settled_ops_count += 1
-                    else:
-                        break
+                new_wm, coalesced = self._coalesce_recent_after(domain, prefix, seq)
+                self.compacted_settled_ops_count += coalesced
                 self.settled_stream_watermarks.pop(watermark_key, None)
                 self.settled_stream_watermarks[watermark_key] = new_wm
                 self._prune_stream_watermarks()
-                return
+                return True
         self._push_recent_settled(_recent_settled_token(domain, op_id))
+        return True
 
     def is_action_settled(self, action_id: str) -> bool:
         return self._is_settled("ac", action_id)
@@ -1387,12 +1421,17 @@ class RootUsageBudgetTracker:
             calls = max(0, int(item.get("calls") or 0))
             tokens = max(0, int(item.get("reserved_tokens") or 0))
             role = str(item.get("role") or "primary").strip() or "primary"
-            if calls > 0 and not self.is_model_calls_settled(oldest_op_id):
-                self._record_settled("mc", oldest_op_id)
+            if calls > 0:
+                if not self._record_settled("mc", oldest_op_id):
+                    self.compacted_settled_ops_count += 1
                 self.settled_model_calls += calls
                 self.settled_model_calls_by_role[role] = int(self.settled_model_calls_by_role.get(role, 0)) + calls
-            if tokens > 0 and not self.is_model_tokens_settled(oldest_op_id):
-                self._record_settled("mt", oldest_op_id)
+                if tokens == 0 and _parse_sequential_op("mt", oldest_op_id) is not None:
+                    if not self._record_settled("mt", oldest_op_id):
+                        self.compacted_settled_ops_count += 1
+            if tokens > 0:
+                if not self._record_settled("mt", oldest_op_id):
+                    self.compacted_settled_ops_count += 1
                 self.settled_total_tokens += tokens
                 self.settled_tokens_by_role[role] = int(self.settled_tokens_by_role.get(role, 0)) + tokens
 
@@ -1442,6 +1481,7 @@ class RootUsageBudgetTracker:
             entry["run_id"] = eff_run_id
         self.unknown_model_ops.pop(op_id, None)
         self.unknown_model_ops[op_id] = entry
+        self._coalesce_stream_after_unknown(op_id)
         self._compact_overflow_unknown_model_ops()
 
     def settle_model_usage(
@@ -1464,12 +1504,21 @@ class RootUsageBudgetTracker:
         calls = max(0, int(model_calls))
         tokens = max(0, int(total_tokens))
         step_inc = max(0, int(steps))
-        if calls > 0 and not self.is_model_calls_settled(op_id):
-            self._record_settled("mc", op_id)
+        if calls > 0 and (unknown_entry is not None or not self.is_model_calls_settled(op_id)):
+            if not self._record_settled("mc", op_id) and unknown_entry is not None:
+                self.compacted_settled_ops_count += 1
             self.settled_model_calls += calls
             self.settled_model_calls_by_role[eff_role] = int(self.settled_model_calls_by_role.get(eff_role, 0)) + calls
-        if tokens > 0 and not self.is_model_tokens_settled(op_id):
-            self._record_settled("mt", op_id)
+            if (
+                tokens == 0
+                and _parse_sequential_op("mt", op_id) is not None
+                and (unknown_entry is not None or not self.is_model_tokens_settled(op_id))
+            ):
+                if not self._record_settled("mt", op_id) and unknown_entry is not None:
+                    self.compacted_settled_ops_count += 1
+        if tokens > 0 and (unknown_entry is not None or not self.is_model_tokens_settled(op_id)):
+            if not self._record_settled("mt", op_id) and unknown_entry is not None:
+                self.compacted_settled_ops_count += 1
             self.settled_total_tokens += tokens
             self.settled_tokens_by_role[eff_role] = int(self.settled_tokens_by_role.get(eff_role, 0)) + tokens
         if step_inc > 0:
@@ -1483,11 +1532,16 @@ class RootUsageBudgetTracker:
             self.settled_steps += step_inc
 
     def release_model_call(self, op_id: str) -> None:
-        """释放发包前中止（not_sent）的模型调用与 Token 预留额度（不清除已确认的 unknown_model_ops）。"""
+        """释放发包前中止（not_sent）的模型调用与 Token 预留额度（不清除已确认的 unknown_model_ops）；
+        对单调顺序 model:* 流以 0 消耗闭合水位空洞，防止后续 seq 水位线永久停滞。
+        """
         self.reserved_model_calls_by_op.pop(op_id, None)
         self.reserved_tokens_by_op.pop(op_id, None)
         self.model_op_run_ids.pop(op_id, None)
         self.model_op_roles.pop(op_id, None)
+        if op_id not in self.unknown_model_ops and _parse_sequential_op("mc", op_id) is not None:
+            self._record_settled("mc", op_id)
+            self._record_settled("mt", op_id)
 
     def holds_model_op(self, op_id: str) -> bool:
         return (
