@@ -296,9 +296,10 @@ def test_default_delegation_card_workspace_mode_is_isolated_while_system_default
     assert resolve_direct_agent_workspace_mode(specialist_shared, owner_id=2) == AgentWorkspaceMode.ISOLATED.value  # type: ignore[arg-type]
 
 
+@pytest.mark.slow
 @pytest.mark.anyio
 async def test_close_run_never_implicitly_syncs_and_explicit_commit_validates_manifest_and_conflicts(tmp_path: Path) -> None:
-    """废除 close_run 隐式回写；commit_isolated_workspace_outputs 严格校验运行状态、声明清单、基础版本与写写冲突。"""
+    """废除 close_run 隐式回写与全目录合并；commit_isolated_workspace_outputs 严格校验 COMPLETED 终态、显式输出清单、基础版本与写写冲突。"""
     engine = create_test_sqlite_engine(tmp_path / "explicit-commit.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     ws_root = tmp_path / "workspaces"
@@ -351,16 +352,28 @@ async def test_close_run_never_implicitly_syncs_and_explicit_commit_validates_ma
         parent_be = SandboxWorkspaceBackend(manager=manager, sessions=sessions, run=parent, settings=settings)
         parent_ws = wrap_run_workspace(parent_be)
         await parent_ws.write_bytes("/workspace/shared.md", b"v0")
+        await parent_ws.write_bytes("/workspace/output/shared_report.md", b"report-v0")
         base_commit = await parent_be.commit()
 
-        # 1) 子任务 A：写入 output/final.md（声明输出）与 scratch.tmp（未声明临时文件）
+        # 1) 子任务 A：写入 output/final.md（声明输出）、改写 shared.md 并写入 scratch.tmp（未声明临时文件）
         child_a = await _seed_run(parent_run_id=parent.id, workspace_mode=AgentWorkspaceMode.ISOLATED.value)
         child_a_be = SandboxWorkspaceBackend(manager=manager, sessions=sessions, run=child_a, settings=settings)
         child_a_ws = wrap_run_workspace(child_a_be)
         await child_a_ws.write_bytes("/workspace/output/final.md", b"final-report")
+        await child_a_ws.write_bytes("/workspace/shared.md", b"child-a-overwrite-attempt")
         await child_a_ws.write_bytes("/workspace/scratch.tmp", b"temp-noise")
 
-        # 即使标记 COMPLETED，close_run 绝不能隐式同步任何文件至父工作区
+        # RUNNING 状态严禁向父工作区提交任何文件
+        res_running = await manager.commit_isolated_workspace_outputs(
+            child_a.id,
+            parent.id,
+            sessions=sessions,
+            declared_output_paths=["output/final.md"],
+        )
+        assert res_running.committed is False
+        assert not await parent_ws.exists("/workspace/output/final.md")
+
+        # 即使标记 COMPLETED，close_run 绝不能隐式同步任何文件至父工作区；空声明清单也严禁合入全目录
         async with sessions.begin() as db:
             row_a = await db.get(AgentRun, child_a.id)
             assert row_a is not None
@@ -368,8 +381,15 @@ async def test_close_run_never_implicitly_syncs_and_explicit_commit_validates_ma
         await manager.close_run(child_a.id)
         assert not await parent_ws.exists("/workspace/output/final.md")
         assert not await parent_ws.exists("/workspace/scratch.tmp")
+        res_empty = await manager.commit_isolated_workspace_outputs(
+            child_a.id,
+            parent.id,
+            sessions=sessions,
+            declared_output_paths=(),
+        )
+        assert res_empty.committed is False
 
-        # 显式提交（带 declared_output_paths）：仅提交声明文件，未声明临时文件记入 skipped_paths 且不污染父工作区
+        # 显式提交（带 declared_output_paths）：仅提交声明输出，未声明临时文件与父目录继承文件原地修改绝不写回父目录
         with pytest.raises(WorkspaceVersionConflictError):
             await manager.commit_isolated_workspace_outputs(
                 child_a.id,
@@ -385,60 +405,76 @@ async def test_close_run_never_implicitly_syncs_and_explicit_commit_validates_ma
             sessions=sessions,
             declared_output_paths=["/workspace/output/final.md"],
             expected_parent_base_version=base_commit.version,
-            require_completed=True,
         )
         assert res_a.committed is True
         assert res_a.committed_paths == ("output/final.md",)
         assert "scratch.tmp" in res_a.skipped_paths
+        assert "shared.md" in res_a.skipped_paths
         assert await parent_ws.read_bytes("/workspace/output/final.md") == b"final-report"
+        assert await parent_ws.read_bytes("/workspace/shared.md") == b"v0"
         assert not await parent_ws.exists("/workspace/scratch.tmp")
 
-        # 2) 子任务 B：取消/失败状态严禁提交
+        # 2) 子任务 B：RUNNING / 取消 / 失败状态严禁提交
         child_b = await _seed_run(parent_run_id=parent.id, workspace_mode=AgentWorkspaceMode.ISOLATED.value)
         child_b_be = SandboxWorkspaceBackend(manager=manager, sessions=sessions, run=child_b, settings=settings)
         await child_b_be.write_bytes("/workspace/output/aborted.md", b"aborted")
-        for bad_state in (RunState.CANCELLED, RunState.FAILED, RunState.CANCEL_REQUESTED):
+        for bad_state in (RunState.RUNNING, RunState.CANCELLED, RunState.FAILED, RunState.CANCEL_REQUESTED):
             async with sessions.begin() as db:
                 row_b = await db.get(AgentRun, child_b.id)
                 assert row_b is not None
                 row_b.state = bad_state
-            res_b = await manager.commit_isolated_workspace_outputs(child_b.id, parent.id, sessions=sessions)
+            res_b = await manager.commit_isolated_workspace_outputs(
+                child_b.id,
+                parent.id,
+                sessions=sessions,
+                declared_output_paths=["output/aborted.md"],
+            )
             assert res_b.committed is False
             assert not await parent_ws.exists("/workspace/output/aborted.md")
 
-        # 3) 子任务 C：写写冲突在 conflict_policy="reject" 下原子拒写、零污染父工作区
+        # 3) 子任务 C：受控 output/ 路径写写冲突在 conflict_policy="reject" 下原子拒写、零污染父工作区；同时验证非 output/ 继承文件绝不写回
         child_c = await _seed_run(parent_run_id=parent.id, workspace_mode=AgentWorkspaceMode.ISOLATED.value)
         child_c_be = SandboxWorkspaceBackend(manager=manager, sessions=sessions, run=child_c, settings=settings)
         assert await child_c_be.read_bytes("/workspace/shared.md") == b"v0"
+        assert await child_c_be.read_bytes("/workspace/output/shared_report.md") == b"report-v0"
         await child_c_be.write_bytes("/workspace/shared.md", b"child-c-edit")
+        await child_c_be.write_bytes("/workspace/output/shared_report.md", b"child-c-report")
         await child_c_be.write_bytes("/workspace/output/clean_c.md", b"clean-c")
-        # 父工作区在 fork 后独立修改 shared.md
-        await parent_ws.write_bytes("/workspace/shared.md", b"parent-edit")
+        # 父工作区在 fork 后独立修改 output/shared_report.md
+        await parent_ws.write_bytes("/workspace/output/shared_report.md", b"parent-report-edit")
+        async with sessions.begin() as db:
+            row_c = await db.get(AgentRun, child_c.id)
+            assert row_c is not None
+            row_c.state = RunState.COMPLETED
 
         with pytest.raises(WorkspaceOutputConflictError) as conflict_exc:
             await manager.commit_isolated_workspace_outputs(
                 child_c.id,
                 parent.id,
                 sessions=sessions,
+                declared_output_paths=["output/shared_report.md", "output/clean_c.md"],
                 conflict_policy="reject",
             )
-        assert "shared.md" in conflict_exc.value.conflict_paths
-        # reject 原子性：不仅 shared.md 未被覆盖，同批 clean_c.md 也未部分写入父工作区
-        assert await parent_ws.read_bytes("/workspace/shared.md") == b"parent-edit"
+        assert "output/shared_report.md" in conflict_exc.value.conflict_paths
+        # reject 原子性：不仅 output/shared_report.md 未被覆盖，同批 clean_c.md 也未部分写入父工作区
+        assert await parent_ws.read_bytes("/workspace/output/shared_report.md") == b"parent-report-edit"
+        assert await parent_ws.read_bytes("/workspace/shared.md") == b"v0"
         assert not await parent_ws.exists("/workspace/output/clean_c.md")
 
-        # 切换 save_conflict_copy：clean_c.md 正常提交，shared.md 冲突副本落盘 output/conflict-...
+        # 切换 save_conflict_copy：clean_c.md 正常提交，output/shared_report.md 冲突副本落盘 output/conflict-...，shared.md 仍为 v0
         res_c = await manager.commit_isolated_workspace_outputs(
             child_c.id,
             parent.id,
             sessions=sessions,
+            declared_output_paths=["output/shared_report.md", "output/clean_c.md"],
             conflict_policy="save_conflict_copy",
         )
         assert res_c.committed is True
         assert "output/clean_c.md" in res_c.committed_paths
-        assert len(res_c.conflict_paths) == 1 and res_c.conflict_paths[0][0] == "shared.md"
-        assert await parent_ws.read_bytes("/workspace/shared.md") == b"parent-edit"
-        assert await parent_ws.read_bytes(f"/workspace/{res_c.conflict_paths[0][1]}") == b"child-c-edit"
+        assert len(res_c.conflict_paths) == 1 and res_c.conflict_paths[0][0] == "output/shared_report.md"
+        assert await parent_ws.read_bytes("/workspace/output/shared_report.md") == b"parent-report-edit"
+        assert await parent_ws.read_bytes("/workspace/shared.md") == b"v0"
+        assert await parent_ws.read_bytes(f"/workspace/{res_c.conflict_paths[0][1]}") == b"child-c-report"
     finally:
         await manager.aclose()
         await engine.dispose()

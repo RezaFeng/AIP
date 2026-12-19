@@ -39,7 +39,13 @@ from app.core.settings import AppSettings
 from app.models.run import AgentRun
 from app.services.artifacts.blob import open_blob_stream, read_blob
 from app.services.sandbox.compute import ComputeExecRequest
-from app.services.sandbox.lifecycle import ManagedSandboxHandle, SandboxSessionManager, resolve_sandbox_scope
+from app.services.sandbox.lifecycle import (
+    ManagedSandboxHandle,
+    SandboxScope,
+    SandboxSessionManager,
+    resolve_sandbox_scope,
+    resolve_sandbox_scope_chain_for_run,
+)
 from app.services.sandbox.mounts import (
     MAX_WORKSPACE_TEXT_BYTES,
     BackendCapabilities,
@@ -144,35 +150,23 @@ class SandboxWorkspaceBackend(
         settings: AppSettings,
         delegation_workspace_mode: str | None = None,
         mount_plan: MountPlan | None = None,
+        scope: SandboxScope | None = None,
+        ancestor_scopes: Sequence[SandboxScope] = (),
     ) -> None:
         self._manager = manager
         self._sessions = sessions
         self._run = run
         self._settings = settings
         self._delegation_workspace_mode = delegation_workspace_mode
-        self._scope = resolve_sandbox_scope(run, delegation_workspace_mode=delegation_workspace_mode)
-        if mount_plan is not None:
-            self._mount_plan = mount_plan
-        elif callable(getattr(manager, "resolve_run_mount_plan", None)):
-            self._mount_plan = manager.resolve_run_mount_plan(
-                run,
-                settings,
-                delegation_workspace_mode=delegation_workspace_mode,
-            )
-        else:
-            caps = getattr(getattr(manager, "backend", None), "capabilities", None)
-            self._mount_plan = resolve_mount_plan(
-                tenant_id=self._scope.tenant_id,
-                scope_key=self._scope.scope_key,
-                workspace_mode=getattr(run, "workspace_mode", None),
-                delegation_workspace_mode=delegation_workspace_mode,
-                settings=settings.code_sandbox,
-                workspace_source_scope_key=self._scope.readonly_source_scope_key,
-                run_timeout_seconds=getattr(run, "tool_timeout_seconds", None),
-                persistent=self._scope.persistent,
-                has_parent_fork=self._scope.parent_scope_key is not None,
-                backend_capabilities=caps if isinstance(caps, BackendCapabilities) else None,
-            )
+        self._mount_plan_explicit = mount_plan is not None
+        self._scope = (
+            scope
+            if scope is not None
+            else resolve_sandbox_scope(run, delegation_workspace_mode=delegation_workspace_mode)
+        )
+        self._ancestor_scopes: tuple[SandboxScope, ...] = tuple(ancestor_scopes)
+        self._scope_resolved = scope is not None or run.parent_run_id is None
+        self._mount_plan = mount_plan if mount_plan is not None else self._build_mount_plan(self._scope)
         self._ref = WorkspaceRef(provider=manager.backend.backend_name, id=self._scope.scope_key)
         self._known_dirs: set[str] = {"output"}
         self._recorded_output_paths: set[str] = set()
@@ -189,6 +183,52 @@ class SandboxWorkspaceBackend(
         self._virtual_inputs_cache: dict[str, Any] | None = None
         self._skill_mounts_cache: dict[str, SandboxSkillMount] | None = None
         self._skill_mounts_revision: int = -1
+
+    def _build_mount_plan(self, scope: SandboxScope) -> MountPlan:
+        if callable(getattr(self._manager, "resolve_run_mount_plan", None)):
+            return self._manager.resolve_run_mount_plan(
+                self._run,
+                self._settings,
+                delegation_workspace_mode=self._delegation_workspace_mode,
+                scope=scope,
+            )
+        caps = getattr(getattr(self._manager, "backend", None), "capabilities", None)
+        return resolve_mount_plan(
+            tenant_id=scope.tenant_id,
+            scope_key=scope.scope_key,
+            workspace_mode=getattr(self._run, "workspace_mode", None),
+            delegation_workspace_mode=self._delegation_workspace_mode,
+            settings=self._settings.code_sandbox,
+            workspace_source_scope_key=scope.readonly_source_scope_key,
+            run_timeout_seconds=getattr(self._run, "tool_timeout_seconds", None),
+            persistent=scope.persistent,
+            has_parent_fork=scope.parent_scope_key is not None,
+            backend_capabilities=caps if isinstance(caps, BackendCapabilities) else None,
+        )
+
+    async def _ensure_scope_resolved(self) -> SandboxScope:
+        if self._scope_resolved or self._sessions is None or self._run.parent_run_id is None:
+            return self._scope
+        chain = await resolve_sandbox_scope_chain_for_run(
+            self._sessions,
+            self._run,
+            delegation_workspace_mode=self._delegation_workspace_mode,
+        )
+        resolved = chain[-1]
+        self._ancestor_scopes = chain[:-1]
+        if (
+            resolved.scope_key != self._scope.scope_key
+            or resolved.parent_scope_key != self._scope.parent_scope_key
+            or resolved.readonly_source_scope_key != self._scope.readonly_source_scope_key
+        ):
+            self._scope = resolved
+            self._ref = WorkspaceRef(provider=self._manager.backend.backend_name, id=resolved.scope_key)
+            self._storage = None
+            self._storage_dir = None
+            if not self._mount_plan_explicit:
+                self._mount_plan = self._build_mount_plan(resolved)
+        self._scope_resolved = True
+        return self._scope
 
     @property
     def mount_plan(self) -> MountPlan:
@@ -263,20 +303,28 @@ class SandboxWorkspaceBackend(
             self._storage_dir = ws_dir
         return self._storage
 
+    async def _resolve_local_storage(self) -> LocalPosixWorkspaceStorage | None:
+        await self._ensure_scope_resolved()
+        return self._get_local_storage()
+
     async def _ensure_volume_recoverable_if_needed(self) -> None:
         if self._volume_recovery_checked or self._sessions is None:
             return
+        await self._ensure_scope_resolved()
         verify_fn = getattr(self._manager, "verify_persistent_volume_recoverable", None)
         if callable(verify_fn):
             await verify_fn(self._sessions, self._scope)
         self._volume_recovery_checked = True
 
     async def _ensure_isolated_fork_if_needed(self) -> None:
-        if self._isolated_fork_ensured or not self._scope.parent_scope_key:
+        if self._isolated_fork_ensured:
+            return
+        await self._ensure_scope_resolved()
+        if not self._scope.parent_scope_key:
             return
         fork_fn = getattr(self._manager, "ensure_isolated_workspace_forked", None)
         if callable(fork_fn):
-            await fork_fn(self._scope, self._settings)
+            await fork_fn(self._scope, self._settings, ancestor_scopes=self._ancestor_scopes)
         self._isolated_fork_ensured = True
 
     async def _mark_storage_touched(self, *, commit_result: WorkspaceCommitResult | None = None) -> None:
@@ -294,7 +342,7 @@ class SandboxWorkspaceBackend(
 
     async def committed_version(self) -> int:
         """读取工作区当前已提交版本号（纯本地存储零计算实例）。"""
-        storage = self._get_local_storage()
+        storage = await self._resolve_local_storage()
         if storage is not None:
             await self._ensure_volume_recoverable_if_needed()
             await self._ensure_isolated_fork_if_needed()
@@ -305,7 +353,7 @@ class SandboxWorkspaceBackend(
         """显式提交工作区当前内容：执行跨进程版本检查、记录输出清单并同步账本版本。"""
         if self._mount_plan.workspace_mount.read_only:
             raise WorkspaceReadOnlyError("当前工作区为只读模式，禁止提交修改")
-        storage = self._get_local_storage()
+        storage = await self._resolve_local_storage()
         if storage is not None:
             await self._ensure_volume_recoverable_if_needed()
             await self._ensure_isolated_fork_if_needed()
@@ -333,10 +381,12 @@ class SandboxWorkspaceBackend(
         self,
         sessions: async_sessionmaker[AsyncSession] | None = None,
         *,
-        declared_output_paths: Sequence[str] | None = None,
+        declared_output_paths: Sequence[str] = (),
+        allowed_published_paths: Sequence[str] = (),
         conflict_policy: Literal["save_conflict_copy", "reject"] = "save_conflict_copy",
         expected_parent_base_version: int | None = None,
-        require_completed: bool = False,
+        expected_checkpoint_id: str | None = None,
+        expected_lease_epoch: int | None = None,
     ) -> IsolatedWorkspaceCommitResult | None:
         parent_run_id = getattr(self._run, "parent_run_id", None)
         if not parent_run_id:
@@ -352,9 +402,11 @@ class SandboxWorkspaceBackend(
             parent_run_id,
             sessions=active_sessions,
             declared_output_paths=declared_output_paths,
+            allowed_published_paths=allowed_published_paths,
             conflict_policy=conflict_policy,
             expected_parent_base_version=expected_parent_base_version,
-            require_completed=require_completed,
+            expected_checkpoint_id=expected_checkpoint_id,
+            expected_lease_epoch=expected_lease_epoch,
             settings=self._settings,
         )
 
@@ -389,6 +441,7 @@ class SandboxWorkspaceBackend(
         return None
 
     async def _acquire_handle(self) -> ManagedSandboxHandle:
+        await self._ensure_scope_resolved()
         now_mono = time.monotonic()
         skill_rev = self._manager.run_skill_revision(self._run.id)
         if (
@@ -520,7 +573,7 @@ class SandboxWorkspaceBackend(
         if root == "workspace":
             if rel in self._known_dirs:
                 return True
-            storage = self._get_local_storage()
+            storage = await self._resolve_local_storage()
             if storage is not None:
                 await self._ensure_isolated_fork_if_needed()
                 return await storage.exists(rel)
@@ -569,7 +622,7 @@ class SandboxWorkspaceBackend(
             return FileEntry(name=root, path=f"/{root}", is_dir=True, size=None)
 
         if root == "workspace":
-            storage = self._get_local_storage()
+            storage = await self._resolve_local_storage()
             if storage is not None:
                 await self._ensure_isolated_fork_if_needed()
                 try:
@@ -640,7 +693,7 @@ class SandboxWorkspaceBackend(
             return [FileEntry(name=r, path=p, is_dir=True, size=None) for p, r in _ROOT_PREFIXES]
 
         if root == "workspace":
-            storage = self._get_local_storage()
+            storage = await self._resolve_local_storage()
             if storage is not None:
                 await self._ensure_isolated_fork_if_needed()
                 try:
@@ -741,7 +794,7 @@ class SandboxWorkspaceBackend(
             raise IsADirectoryError(path)
 
         if root == "workspace":
-            storage = self._get_local_storage()
+            storage = await self._resolve_local_storage()
             if storage is not None:
                 await self._ensure_isolated_fork_if_needed()
                 try:
@@ -786,7 +839,7 @@ class SandboxWorkspaceBackend(
             raise IsADirectoryError(path)
 
         if root == "workspace":
-            storage = self._get_local_storage()
+            storage = await self._resolve_local_storage()
             if storage is not None:
                 await self._ensure_isolated_fork_if_needed()
                 try:
@@ -852,7 +905,7 @@ class SandboxWorkspaceBackend(
         if len(data) > MAX_WORKSPACE_TEXT_BYTES * 8:
             raise ValueError(f"写入文件超出容量上限：{path}")
 
-        storage = self._get_local_storage()
+        storage = await self._resolve_local_storage()
         if storage is not None:
             await self._ensure_volume_recoverable_if_needed()
             await self._ensure_isolated_fork_if_needed()
@@ -880,7 +933,7 @@ class SandboxWorkspaceBackend(
         for idx in range(1, len(parts) + 1):
             self._known_dirs.add("/".join(parts[:idx]))
 
-        storage = self._get_local_storage()
+        storage = await self._resolve_local_storage()
         if storage is not None:
             await self._ensure_volume_recoverable_if_needed()
             await self._ensure_isolated_fork_if_needed()
@@ -900,7 +953,7 @@ class SandboxWorkspaceBackend(
         if not rel:
             raise ValueError("不允许删除工作区根目录")
 
-        storage = self._get_local_storage()
+        storage = await self._resolve_local_storage()
         if storage is not None:
             await self._ensure_volume_recoverable_if_needed()
             await self._ensure_isolated_fork_if_needed()
@@ -944,7 +997,7 @@ class SandboxWorkspaceBackend(
         if not src_rel or not dst_rel:
             raise ValueError("源路径或目标路径不能为根目录")
 
-        storage = self._get_local_storage()
+        storage = await self._resolve_local_storage()
         if storage is not None:
             await self._ensure_volume_recoverable_if_needed()
             await self._ensure_isolated_fork_if_needed()
@@ -1120,19 +1173,23 @@ class SandboxWorkspaceCapability(AbstractCapability[Any]):
         self,
         sessions: async_sessionmaker[AsyncSession] | None = None,
         *,
-        declared_output_paths: Sequence[str] | None = None,
+        declared_output_paths: Sequence[str] = (),
+        allowed_published_paths: Sequence[str] = (),
         conflict_policy: Literal["save_conflict_copy", "reject"] = "save_conflict_copy",
         expected_parent_base_version: int | None = None,
-        require_completed: bool = False,
+        expected_checkpoint_id: str | None = None,
+        expected_lease_epoch: int | None = None,
     ) -> IsolatedWorkspaceCommitResult | None:
         if self._backend is None:
             return None
         return await self._backend.commit_isolated_outputs(
             sessions,
             declared_output_paths=declared_output_paths,
+            allowed_published_paths=allowed_published_paths,
             conflict_policy=conflict_policy,
             expected_parent_base_version=expected_parent_base_version,
-            require_completed=require_completed,
+            expected_checkpoint_id=expected_checkpoint_id,
+            expected_lease_epoch=expected_lease_epoch,
         )
 
     @asynccontextmanager

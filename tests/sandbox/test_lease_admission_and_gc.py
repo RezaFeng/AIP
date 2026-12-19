@@ -721,8 +721,8 @@ async def test_multi_tenant_sandbox_lease_preserves_tenant_id_across_full_lifecy
             assert child_scope.tenant_id == 2
             child_dir = backend.resolve_workspace_host_dir(child_scope.scope_key)
             assert child_dir is not None
-            child_dir.mkdir(parents=True, exist_ok=True)
-            (child_dir / "t2-note.md").write_text("from tenant 2 child", encoding="utf-8")
+            (child_dir / "output").mkdir(parents=True, exist_ok=True)
+            (child_dir / "output" / "t2-note.md").write_text("from tenant 2 child", encoding="utf-8")
             manager.register_storage_run(child_run, sessions=sessions, settings=settings, scope=child_scope)
             async with sessions.begin() as db:
                 row = await db.get(AgentRun, child_run.id)
@@ -734,17 +734,18 @@ async def test_multi_tenant_sandbox_lease_preserves_tenant_id_across_full_lifecy
             await manager.close_run(child_run.id)
             parent_dir = backend.resolve_workspace_host_dir(parent_scope.scope_key)
             assert parent_dir is not None
-            assert not (parent_dir / "t2-note.md").exists()
+            assert not (parent_dir / "output" / "t2-note.md").exists()
 
             commit_res = await manager.commit_isolated_workspace_outputs(
                 child_run.id,
                 parent_run.id,
                 sessions=sessions,
+                declared_output_paths=["output/t2-note.md"],
                 settings=settings,
             )
             assert commit_res.committed is True
 
-        assert (parent_dir / "t2-note.md").read_text(encoding="utf-8") == "from tenant 2 child"
+        assert (parent_dir / "output" / "t2-note.md").read_text(encoding="utf-8") == "from tenant 2 child"
 
         # 4) 在 tenant_scope(2) 下销毁会话沙箱可精确命中并清理该租约
         await manager.close_run(parent_run.id)

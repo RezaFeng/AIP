@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 import json
 from pathlib import Path, PurePosixPath
 import tempfile
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from loguru import logger
@@ -19,8 +19,17 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.artifact import ArtifactVisibility
 from app.core.enums.model import ModelCapability
-from app.core.enums.tool import BuiltinCapability, RecoveryPolicy, ToolActionDomain, ToolEffect
+from app.core.enums.run import RunState
+from app.core.enums.tool import (
+    BuiltinCapability,
+    CapabilityOperation,
+    CapabilityResource,
+    RecoveryPolicy,
+    ToolActionDomain,
+    ToolEffect,
+)
 from app.core.settings import AppSettings
+from app.core.tenant import TenantScopeMode, get_tenant_scope, system_cross_tenant_scope
 from app.models.run import AgentRun
 from app.services.artifacts.codecs import (
     ArtifactValidationError,
@@ -33,11 +42,19 @@ from app.services.artifacts.store import (
     list_run_ready_deliverables_by_source,
     stage_generated_artifact_from_path,
 )
-from app.services.auth.delegation import ToolDefinition
+from app.services.auth.delegation import ToolDefinition, artifact_capability
 from app.services.providers.availability import effective_capabilities
-from app.services.sandbox.lifecycle import SandboxSessionManager, resolve_sandbox_scope
+from app.services.runtime.attempts import AttemptRef
+from app.services.sandbox.lifecycle import (
+    SandboxScope,
+    SandboxSessionManager,
+    get_shared_sandbox_backend,
+    resolve_sandbox_scope,
+    resolve_sandbox_scope_chain_from_db,
+)
 from app.services.sandbox.mounts import (
     MAX_WORKSPACE_IMAGE_BYTES,
+    IsolatedWorkspaceCommitResult,
     MountPlan,
     SandboxExecutionError,
     normalize_workspace_relpath,
@@ -80,26 +97,48 @@ def is_readonly_workspace_run(run: AgentRun, *, delegation_workspace_mode: str |
     )
 
 
-def resolve_tool_mount_plan(run: AgentRun, *, context: ToolSourceContext) -> MountPlan:
+def _policy_effective_workspace_mode_ceiling(context: ToolSourceContext) -> str | None:
+    facts = context.policy_facts
+    if facts is None:
+        return None
+    ceiling = facts.delegation_workspace_mode
+    for layer in (facts.tenant_capabilities, facts.principal_capabilities, facts.delegation_capability_constraints):
+        for cap in layer:
+            if cap.resource == CapabilityResource.WORKSPACE:
+                mode = cap.constraint_map().get("workspace_mode")
+                if mode == AgentWorkspaceMode.READONLY.value:
+                    return AgentWorkspaceMode.READONLY.value
+                if isinstance(mode, str) and ceiling is None:
+                    ceiling = mode
+    return ceiling
+
+
+def resolve_tool_mount_plan(
+    run: AgentRun,
+    *,
+    context: ToolSourceContext,
+    scope: SandboxScope | None = None,
+) -> MountPlan:
     """从 ToolSourceContext 构造唯一 MountPlan，保证工作区工具授权、代码执行工具授权与底层挂载一致。"""
-    delegation_ws = context.policy_facts.delegation_workspace_mode if context.policy_facts is not None else None
+    delegation_ws = _policy_effective_workspace_mode_ceiling(context)
     if context.sandbox_manager is not None:
         return context.sandbox_manager.resolve_run_mount_plan(
             run,
             context.settings,
             delegation_workspace_mode=delegation_ws,
+            scope=scope,
         )
-    scope = resolve_sandbox_scope(run, delegation_workspace_mode=delegation_ws)
+    resolved_scope = scope if scope is not None else resolve_sandbox_scope(run, delegation_workspace_mode=delegation_ws)
     return resolve_mount_plan(
-        tenant_id=scope.tenant_id,
-        scope_key=scope.scope_key,
+        tenant_id=resolved_scope.tenant_id,
+        scope_key=resolved_scope.scope_key,
         workspace_mode=getattr(run, "workspace_mode", None),
         delegation_workspace_mode=delegation_ws,
         settings=context.settings.code_sandbox,
-        workspace_source_scope_key=scope.readonly_source_scope_key,
+        workspace_source_scope_key=resolved_scope.readonly_source_scope_key,
         run_timeout_seconds=getattr(run, "tool_timeout_seconds", None),
-        persistent=scope.persistent,
-        has_parent_fork=scope.parent_scope_key is not None,
+        persistent=resolved_scope.persistent,
+        has_parent_fork=resolved_scope.parent_scope_key is not None,
     )
 
 
@@ -190,11 +229,14 @@ async def _acquire_run_workspace_context(
 ) -> tuple[AgentRun, Workspace, SandboxWorkspaceCapability]:
     async with context.sessions() as db:
         run = await context.require_active(db, enabled=lambda current: current.id == context.run_id)
+        scope_chain = await resolve_sandbox_scope_chain_from_db(db, run)
     backend = SandboxWorkspaceBackend(
         manager=manager,
         sessions=context.sessions,
         run=run,
         settings=context.settings,
+        scope=scope_chain[-1],
+        ancestor_scopes=scope_chain[:-1],
     )
     workspace = wrap_run_workspace(backend, readonly=is_readonly_workspace_run(run))
     return run, workspace, SandboxWorkspaceCapability(workspace, backend=backend)
@@ -322,6 +364,12 @@ async def _collect_output_files(
             found.append(entry)
 
 
+def _format_size_limit(max_bytes: int) -> str:
+    if max_bytes >= 1024 * 1024 and max_bytes % (1024 * 1024) == 0:
+        return f"{max_bytes // (1024 * 1024)} MiB"
+    return f"{max_bytes} B"
+
+
 async def _publish_single_workspace_file(
     sessions: async_sessionmaker[AsyncSession],
     run: AgentRun,
@@ -341,6 +389,7 @@ async def _publish_single_workspace_file(
     prior_source_paths: set[str] | None = None,
     prior_digests: set[tuple[str, str]] | None = None,
     same_run_ready_map: dict[tuple[str, str], dict[str, Any]] | None = None,
+    max_file_bytes_override: int | None = None,
 ) -> dict[str, Any] | None:
     """将工作区内的单个文件校验、读取并暂存/发布为交付物（返回 None 表示命中跨轮去重跳过；同轮显式已发则幂等复用）。"""
     filename = PurePosixPath(workspace_path).name
@@ -348,12 +397,13 @@ async def _publish_single_workspace_file(
     if not is_generated_filename_allowed(filename):
         raise ArtifactValidationError(f"不支持发布的文件格式（{suffix or '无扩展名'}）")
     max_bytes = generated_max_bytes(active.artifact)
-    max_mib = max(1, max_bytes // (1024 * 1024))
+    if max_file_bytes_override is not None:
+        max_bytes = min(max_bytes, max(0, int(max_file_bytes_override)))
     if known_size is not None:
         if known_size <= 0:
             raise ArtifactValidationError("文件为空")
         if known_size > max_bytes:
-            raise ArtifactValidationError(f"超过单交付物大小上限（{max_mib} MiB）")
+            raise ArtifactValidationError(f"超过单交付物大小上限（{_format_size_limit(max_bytes)}）")
 
     async with _open_publishable_file(workspace, capability, workspace_path, max_bytes=max_bytes) as readable_path:
         precomputed_stat: tuple[int, str] | None = None
@@ -395,6 +445,145 @@ async def _publish_single_workspace_file(
     }
 
 
+def _extract_workspace_capability(
+    workspace_or_caps: Workspace | SandboxWorkspaceCapability | Sequence[AbstractCapability[Any]] | None,
+) -> SandboxWorkspaceCapability | None:
+    if isinstance(workspace_or_caps, SandboxWorkspaceCapability):
+        return workspace_or_caps
+    if isinstance(workspace_or_caps, Sequence):
+        for cap in workspace_or_caps:
+            if isinstance(cap, SandboxWorkspaceCapability):
+                return cap
+    return None
+
+
+async def commit_completed_isolated_workspace_outputs(
+    sessions: async_sessionmaker[AsyncSession],
+    run_id: str,
+    *,
+    expected_checkpoint_id: str | None = None,
+    declared_output_paths: Sequence[str] = (),
+    workspace_or_caps: Workspace | SandboxWorkspaceCapability | Sequence[AbstractCapability[Any]] | None = None,
+    attempt: AttemptRef | None = None,
+    settings: AppSettings | None = None,
+    conflict_policy: Literal["save_conflict_copy", "reject"] = "save_conflict_copy",
+    expected_lease_epoch: int | None = None,
+) -> IsolatedWorkspaceCommitResult | None:
+    """隔离子工作区唯一受控终态输出合并入口：仅在 Run 已原子落盘 COMPLETED 且检查点与执行代次匹配时提交已声明输出至直接父工作区。
+
+    - 非 isolated 非空间子任务直接返回 None。
+    - 任何 RUNNING、CANCEL_REQUESTED、CANCELLED、FAILED、检查点不匹配或失权 Attempt 均返回 committed=False（对父目录零污染）。
+    - 自动合并本次运行通过 `present_files` 已发布的 READY 交付物 `source_path`；合并后声明清单为空时直接返回 0 提交。
+    """
+    async def _load_run_and_published() -> tuple[AgentRun | None, list[str]]:
+        async with sessions() as db:
+            current = await db.get(AgentRun, run_id)
+            if current is None or current.is_deleted != 0:
+                return None, []
+            ready_map = await list_run_ready_deliverables_by_source(
+                db,
+                run_id=current.id,
+                owner_id=current.owner_id,
+            )
+            published_sources = sorted({sp for sp, _ in ready_map.keys() if sp})
+            return current, published_sources
+
+    if get_tenant_scope().mode == TenantScopeMode.UNSET:
+        with system_cross_tenant_scope("workspace_commit_completed_isolated"):
+            run, published_sources = await _load_run_and_published()
+    else:
+        run, published_sources = await _load_run_and_published()
+
+    if (
+        run is None
+        or run.parent_run_id is None
+        or run.workspace_mode != AgentWorkspaceMode.ISOLATED.value
+        or run.space_id is not None
+    ):
+        return None
+
+    if run.state != RunState.COMPLETED:
+        return IsolatedWorkspaceCommitResult(
+            run_id=run_id,
+            parent_run_id=run.parent_run_id,
+            committed_paths=(),
+            committed=False,
+        )
+    if expected_checkpoint_id is not None and run.checkpoint_id != expected_checkpoint_id:
+        return IsolatedWorkspaceCommitResult(
+            run_id=run_id,
+            parent_run_id=run.parent_run_id,
+            committed_paths=(),
+            committed=False,
+        )
+    effective_lease_epoch: int | None = expected_lease_epoch
+    if attempt is not None:
+        if (
+            attempt.run_id != run.id
+            or attempt.tenant_id != int(run.tenant_id)
+            or int(run.lease_epoch or 0) != attempt.epoch
+        ):
+            return IsolatedWorkspaceCommitResult(
+                run_id=run_id,
+                parent_run_id=run.parent_run_id,
+                committed_paths=(),
+                committed=False,
+            )
+        effective_lease_epoch = attempt.epoch
+    elif effective_lease_epoch is not None and int(run.lease_epoch or 0) != int(effective_lease_epoch):
+        return IsolatedWorkspaceCommitResult(
+            run_id=run_id,
+            parent_run_id=run.parent_run_id,
+            committed_paths=(),
+            committed=False,
+        )
+
+    merged_declared = list(
+        dict.fromkeys(
+            [
+                *(str(p) for p in declared_output_paths if isinstance(p, str) and p.strip()),
+                *published_sources,
+            ]
+        )
+    )
+    if not merged_declared:
+        return IsolatedWorkspaceCommitResult(
+            run_id=run_id,
+            parent_run_id=run.parent_run_id,
+            committed_paths=(),
+            committed=False,
+        )
+
+    cap = _extract_workspace_capability(workspace_or_caps)
+    if cap is not None:
+        return await cap.commit_isolated_outputs(
+            sessions,
+            declared_output_paths=merged_declared,
+            allowed_published_paths=published_sources,
+            conflict_policy=conflict_policy,
+            expected_checkpoint_id=expected_checkpoint_id,
+            expected_lease_epoch=effective_lease_epoch,
+        )
+
+    active = settings if settings is not None else AppSettings()
+    manager = SandboxSessionManager(
+        backend=get_shared_sandbox_backend(active),
+        settings=active,
+        owns_backend=False,
+    )
+    return await manager.commit_isolated_workspace_outputs(
+        run.id,
+        run.parent_run_id,
+        sessions=sessions,
+        declared_output_paths=merged_declared,
+        allowed_published_paths=published_sources,
+        conflict_policy=conflict_policy,
+        expected_checkpoint_id=expected_checkpoint_id,
+        expected_lease_epoch=effective_lease_epoch,
+        settings=active,
+    )
+
+
 def _find_unacquired_ephemeral_capability(
     workspace_or_caps: Workspace | SandboxWorkspaceCapability | Sequence[AbstractCapability[Any]] | None,
 ) -> SandboxWorkspaceCapability | None:
@@ -432,16 +621,7 @@ async def publish_workspace_output_deliverables(
         return []
 
     isolated_workspace = run.parent_run_id is not None and run.workspace_mode == AgentWorkspaceMode.ISOLATED.value
-    if isolated_workspace and run.space_id is None and capability is not None:
-        try:
-            await capability.commit_isolated_outputs(sessions)
-        except Exception as exc:
-            logger.opt(exception=exc).warning(
-                "隔离子代理终态显式提交输出至父工作区失败 run_id={} err={}",
-                run.id,
-                type(exc).__name__,
-            )
-
+    # 严禁在 publish_ready=False（暂存阶段）向父工作区提交任何文件；父工作区合并仅允许在终态 COMPLETED 提交后执行。
     files: list[FileEntry] = []
     await _collect_output_files(workspace, WORKSPACE_OUTPUT_DIR, files, fail_on_error=fail_on_unrecoverable)
     if not files:
@@ -531,6 +711,25 @@ async def publish_workspace_output_deliverables(
             logger.debug("跳过与历史已完成轮次内容一致的交付物 run_id={} path={}", run.id, entry.path)
             continue
         published.append(item)
+    if publish_ready and isolated_workspace and run.space_id is None and published:
+        declared_paths = [str(item["source_path"]) for item in published if item.get("source_path")]
+        if declared_paths:
+            try:
+                await commit_completed_isolated_workspace_outputs(
+                    sessions,
+                    run.id,
+                    expected_checkpoint_id=checkpoint_id,
+                    declared_output_paths=declared_paths,
+                    workspace_or_caps=capability,
+                    expected_lease_epoch=int(getattr(run, "lease_epoch", 0) or 0),
+                    settings=active,
+                )
+            except Exception as exc:
+                logger.opt(exception=exc).warning(
+                    "隔离子代理终态显式提交输出至父工作区失败 run_id={} err={}",
+                    run.id,
+                    type(exc).__name__,
+                )
     return published
 
 
@@ -643,11 +842,45 @@ def present_files_tool(context: ToolContext) -> Tool[Any]:
         if is_readonly_workspace_run(run):
             raise ModelRetry("当前工作区为只读模式，无法发布交付文件")
 
+        auth_inv = ctx.runtime.authorized_invocation
+        cap_max_file_bytes: int | None = None
+        cap_max_total_bytes: int | None = None
+        cap_max_file_count: int | None = None
+        if (
+            auth_inv is not None
+            and auth_inv.capability.resource == CapabilityResource.ARTIFACT
+            and auth_inv.capability.operation == CapabilityOperation.PUBLISH
+        ):
+            cap_constraints = auth_inv.capability.constraint_map()
+            raw_max_file = cap_constraints.get("max_file_bytes")
+            if isinstance(raw_max_file, int) and not isinstance(raw_max_file, bool):
+                cap_max_file_bytes = max(0, raw_max_file)
+            raw_max_total = cap_constraints.get("max_total_bytes")
+            if isinstance(raw_max_total, int) and not isinstance(raw_max_total, bool):
+                cap_max_total_bytes = max(0, raw_max_total)
+            raw_max_count = cap_constraints.get("max_file_count")
+            if isinstance(raw_max_count, int) and not isinstance(raw_max_count, bool):
+                cap_max_file_count = max(0, raw_max_count)
+
+        existing_ready_bytes = 0
+        existing_ready_count = 0
+        if cap_max_total_bytes is not None or cap_max_file_count is not None:
+            async with ctx.sessions() as db:
+                existing_ready = await list_run_ready_deliverables_by_source(
+                    db,
+                    run_id=run.id,
+                    owner_id=run.owner_id,
+                )
+            existing_ready_bytes = sum(int(item.get("byte_size") or 0) for item in existing_ready.values())
+            existing_ready_count = len(existing_ready)
+
         raw_paths = args.get("paths") or []
         seen_relpaths: set[str] = set()
         used_names: set[str] = set()
         published: list[dict[str, Any]] = []
         failed: list[dict[str, str]] = []
+        cumulative_bytes = existing_ready_bytes
+        cumulative_count = existing_ready_count
 
         for raw_path in raw_paths:
             try:
@@ -678,6 +911,39 @@ def present_files_tool(context: ToolContext) -> Tool[Any]:
                 failed.append({"path": workspace_path, "reason": f"不支持发布目录：{rel_posix}"})
                 continue
 
+            if cap_max_file_count is not None and cumulative_count + 1 > cap_max_file_count:
+                failed.append(
+                    {
+                        "path": workspace_path,
+                        "reason": f"超过交付物数量能力配额上限（{cap_max_file_count}）",
+                    }
+                )
+                continue
+            if (
+                cap_max_file_bytes is not None
+                and entry.size is not None
+                and int(entry.size) > cap_max_file_bytes
+            ):
+                failed.append(
+                    {
+                        "path": workspace_path,
+                        "reason": f"超过单交付物大小上限（{_format_size_limit(cap_max_file_bytes)}）",
+                    }
+                )
+                continue
+            if (
+                cap_max_total_bytes is not None
+                and entry.size is not None
+                and cumulative_bytes + int(entry.size) > cap_max_total_bytes
+            ):
+                failed.append(
+                    {
+                        "path": workspace_path,
+                        "reason": f"超过交付物总大小能力配额上限（{_format_size_limit(cap_max_total_bytes)}）",
+                    }
+                )
+                continue
+
             try:
                 stable_action_id = ctx.runtime.action_id or ctx.active_call_id
                 item = await _publish_single_workspace_file(
@@ -692,6 +958,7 @@ def present_files_tool(context: ToolContext) -> Tool[Any]:
                     known_size=entry.size,
                     active=ctx.settings,
                     action_id=stable_action_id,
+                    max_file_bytes_override=cap_max_file_bytes,
                 )
             except ArtifactValidationError as exc:
                 reason = str(exc)
@@ -708,6 +975,8 @@ def present_files_tool(context: ToolContext) -> Tool[Any]:
                 continue
 
             if item is not None:
+                cumulative_bytes += int(item.get("byte_size") or 0)
+                cumulative_count += 1
                 published.append({**item, "workspace_path": workspace_path})
 
         if not published and failed:
@@ -745,9 +1014,10 @@ class WorkspaceToolSource:
             return ()
         if context.sandbox_manager is None:
             return ()
-        plan = resolve_tool_mount_plan(run, context=context)
-        readonly = plan.workspace_mount.read_only
         delegation_ws = context.policy_facts.delegation_workspace_mode if context.policy_facts is not None else None
+        scope_chain = await resolve_sandbox_scope_chain_from_db(db, run, delegation_workspace_mode=delegation_ws)
+        plan = resolve_tool_mount_plan(run, context=context, scope=scope_chain[-1])
+        readonly = plan.workspace_mount.read_only
         supports_vision = ModelCapability.VISION in effective_capabilities(context.model)
         backend = SandboxWorkspaceBackend(
             manager=context.sandbox_manager,
@@ -756,6 +1026,8 @@ class WorkspaceToolSource:
             settings=context.settings,
             delegation_workspace_mode=delegation_ws,
             mount_plan=plan,
+            scope=scope_chain[-1],
+            ancestor_scopes=scope_chain[:-1],
         )
         skill_path_authority = await resolve_run_skill_path_authority(db, run)
         workspace = wrap_run_workspace(
@@ -783,7 +1055,9 @@ class WorkspaceToolSource:
     async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
         if not await has_workspace_file_access(db, run, context=context):
             return ()
-        plan = resolve_tool_mount_plan(run, context=context)
+        delegation_ws = context.policy_facts.delegation_workspace_mode if context.policy_facts is not None else None
+        scope_chain = await resolve_sandbox_scope_chain_from_db(db, run, delegation_workspace_mode=delegation_ws)
+        plan = resolve_tool_mount_plan(run, context=context, scope=scope_chain[-1])
         readonly = not plan.allow_workspace_write_tools
         specs: list[ToolSpec] = [
             build_tool_spec(
@@ -874,12 +1148,13 @@ class WorkspaceToolSource:
                         prompt_group=_PRESENT_FILES_ENTRY.prompt_group,
                         uses_execution_slot=False,
                         action_domain=ToolActionDomain.EPHEMERAL_SANDBOX,
+                        capability=artifact_capability(CapabilityOperation.PUBLISH),
                     ),
                     factory=present_files_tool,
                     enabled=lambda current: current.id == run.id,
                     run=run,
                     facts=context.policy_facts,
-                    resource_type="workspace",
+                    resource_type="artifact",
                     resource_id=run.id,
                 ),
             )

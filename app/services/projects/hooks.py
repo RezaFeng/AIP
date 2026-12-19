@@ -218,8 +218,9 @@ async def _project_run_context_provider(
             already_mounted_ids=mandatory_ids,
         )
         mounted_delta = [item for item in mounted_items if item.id in updated_file_ids]
-        unmounted_delta = [item for item in unmounted_items if item.id in updated_file_ids]
-        delta_ver = f"delta:{len(mounted_delta) + len(unmounted_delta)}"
+        evicted_existing = [item for item in unmounted_items if item.id not in updated_file_ids]
+        unmounted_new = [item for item in unmounted_items if item.id in updated_file_ids]
+        delta_ver = f"delta:{len(mounted_delta)}:{len(evicted_existing)}:{len(unmounted_new)}"
         if mounted_delta:
             delta_content = "\n".join(_format_project_file_entry(item) for item in mounted_delta)
             delta_docs.append(
@@ -234,16 +235,24 @@ async def _project_run_context_provider(
                     estimated_tokens=estimate_tokens(delta_content),
                 )
             )
-        if unmounted_delta:
-            unmounted_lines = [
-                f"- {item.filename}（{item.byte_size} B，未挂载至 /input：超出沙箱挂载体积上限）"
-                for item in unmounted_delta
-            ]
+        if unmounted_items:
+            unmounted_lines: list[str] = []
+            for item in evicted_existing:
+                unmounted_lines.append(
+                    f"- {item.filename}（file_id={item.artifact_id}，{item.byte_size} B，已从 /input 卸载/未挂载："
+                    f"受本轮必选附件或新增文件占用沙箱挂载预算（上限 {max_input_bytes} B）影响，"
+                    f"当前不在 /input 目录中，请勿假定 /input/{item.filename} 仍可读）"
+                )
+            for item in unmounted_new:
+                unmounted_lines.append(
+                    f"- {item.filename}（file_id={item.artifact_id}，{item.byte_size} B，未挂载至 /input："
+                    f"超出沙箱挂载体积上限（上限 {max_input_bytes} B），请勿假定 /input/{item.filename} 存在）"
+                )
             unmounted_content = "\n".join(unmounted_lines)
             delta_docs.append(
                 ContextDocumentItem(
                     source="project_files_unmounted_delta",
-                    title="挂起/恢复期间未挂载至 /input 的超额项目文件",
+                    title="恢复时刻因超出沙箱挂载预算而已从 /input 卸载或未挂载的项目文件（请勿假定其仍在 /input 目录）",
                     content=unmounted_content,
                     fragment_id=f"project:{project.id}:files_unmounted_delta",
                     source_version=delta_ver,

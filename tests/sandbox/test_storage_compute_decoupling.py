@@ -508,6 +508,7 @@ async def test_isolated_subagent_fork_from_parent_and_conflict_safe_merge(tmp_pa
         parent_ws = wrap_run_workspace(parent_backend)
         await parent_ws.write_bytes("/workspace/book/00-outline.md", b"# Parent Outline\n")
         await parent_ws.write_bytes("/workspace/book/shared.md", b"v0-baseline")
+        await parent_ws.write_bytes("/workspace/output/summary.md", b"v0-summary")
 
         child = await _create_run_in_session(
             sessions,
@@ -528,12 +529,13 @@ async def test_isolated_subagent_fork_from_parent_and_conflict_safe_merge(tmp_pa
         child_host_dir = ws_root / scope_workspace_subpath(child_scope.scope_key)
         assert (child_host_dir / FORK_MANIFEST_FILENAME).is_file()
 
-        # 子代理新增章节 + 改写 shared.md
-        await child_ws.write_bytes("/workspace/book/chapters/ch01.md", b"# Chapter 1\nDone")
-        await child_ws.write_bytes("/workspace/book/shared.md", b"v1-from-child")
+        # 子代理新增受控输出 + 改写 output/summary.md + 改写继承的 book/shared.md（不得污染父目录）
+        await child_ws.write_bytes("/workspace/output/ch01.md", b"# Chapter 1\nDone")
+        await child_ws.write_bytes("/workspace/output/summary.md", b"v1-from-child")
+        await child_ws.write_bytes("/workspace/book/shared.md", b"child-should-not-overwrite")
 
-        # 父代理在 fork 后同时改写了 shared.md（触发写写冲突）
-        await parent_ws.write_bytes("/workspace/book/shared.md", b"v1-from-parent")
+        # 父代理在 fork 后同时改写了 output/summary.md（触发写写冲突）
+        await parent_ws.write_bytes("/workspace/output/summary.md", b"v1-from-parent")
 
         # 标记子代理 COMPLETED：close_run 绝不隐式自动回写父工作区，必须显式调用 commit_isolated_workspace_outputs
         async with sessions.begin() as db:
@@ -541,21 +543,24 @@ async def test_isolated_subagent_fork_from_parent_and_conflict_safe_merge(tmp_pa
             assert child_row is not None
             child_row.state = RunState.COMPLETED
         await manager.close_run(child.id)
-        assert not await parent_ws.exists("/workspace/book/chapters/ch01.md")
+        assert not await parent_ws.exists("/workspace/output/ch01.md")
 
         commit_res = await manager.commit_isolated_workspace_outputs(
             child.id,
             parent.id,
             sessions=sessions,
+            declared_output_paths=["output/ch01.md", "output/summary.md"],
             settings=settings,
         )
         assert commit_res.committed is True
-        assert "book/chapters/ch01.md" in commit_res.committed_paths
+        assert "output/ch01.md" in commit_res.committed_paths
+        assert "book/shared.md" in commit_res.skipped_paths
 
-        # 验证父工作区：新增章节显式合并，shared.md 未被静默覆盖，冲突副本落盘 /workspace/output/conflict-...
-        assert await parent_ws.read_bytes("/workspace/book/chapters/ch01.md") == b"# Chapter 1\nDone"
-        assert await parent_ws.read_bytes("/workspace/book/shared.md") == b"v1-from-parent"
-        conflict_path = f"/workspace/output/conflict-{child.thread_id[:8]}/book/shared.md"
+        # 验证父工作区：新增输出显式合并，output/summary.md 未被静默覆盖、冲突副本落盘，继承的 book/shared.md 仍保持原值
+        assert await parent_ws.read_bytes("/workspace/output/ch01.md") == b"# Chapter 1\nDone"
+        assert await parent_ws.read_bytes("/workspace/output/summary.md") == b"v1-from-parent"
+        assert await parent_ws.read_bytes("/workspace/book/shared.md") == b"v0-baseline"
+        conflict_path = f"/workspace/output/conflict-{child.thread_id[:8]}/output/summary.md"
         assert await parent_ws.read_bytes(conflict_path) == b"v1-from-child"
         assert backend.create_calls == []
     finally:

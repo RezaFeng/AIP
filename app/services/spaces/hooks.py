@@ -26,7 +26,7 @@ from app.core.enums.space import (
     SpaceMemberRole,
     SpaceSenderType,
 )
-from app.core.settings import ArtifactStorageSettings, McpSettings, RunRuntimeSettings
+from app.core.settings import ArtifactStorageSettings, CodeSandboxSettings, McpSettings, RunRuntimeSettings
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.base import shanghai_now
@@ -40,10 +40,12 @@ from app.schemas.blackboard import (
 )
 from app.services.agents.service import normalize_delegation_card, register_agent_deleted_listener
 from app.services.artifacts.access import (
+    load_run_mandatory_mount_state,
     register_artifact_access_provider,
     register_run_artifact_access_provider,
     register_scoped_artifact_ids_provider,
     safe_input_filename,
+    select_scoped_items_within_budget,
 )
 from app.services.artifacts.context import filter_vision_context_ids
 from app.services.artifacts.store import (
@@ -140,6 +142,17 @@ SPACE_PLUGIN_NAME = "collab_spaces"
 _CONTEXT_MESSAGE_MAX_CHARS = 3000
 _TIMELINE_PAGE_SIZE = 128
 _SPACE_REDIS_ENABLED: PluginSlot[bool] = PluginSlot("spaces.hooks.redis_enabled", default=False)
+_SPACE_MAX_INPUT_BYTES: int = CodeSandboxSettings().max_input_bytes
+
+
+def set_space_max_input_bytes(max_input_bytes: int) -> None:
+    """配置协作空间 /input 挂载提示共享的总字节上限（与沙箱挂载预算单一真相源对齐）。"""
+    global _SPACE_MAX_INPUT_BYTES
+    _SPACE_MAX_INPUT_BYTES = max(0, int(max_input_bytes))
+
+
+def get_space_max_input_bytes() -> int:
+    return _SPACE_MAX_INPUT_BYTES
 
 
 def _is_space_redis_enabled() -> bool:
@@ -471,6 +484,21 @@ async def _space_run_context_provider(
             )
 
         all_visible_files = await list_run_visible_space_files(db, run, limit=500)
+        max_input_bytes = get_space_max_input_bytes()
+        mandatory_bytes, mandatory_ids = await load_run_mandatory_mount_state(
+            db,
+            run,
+            max_input_bytes=max_input_bytes,
+        )
+        mounted_space_files, unmounted_space_files = select_scoped_items_within_budget(
+            all_visible_files,
+            max_input_bytes=max_input_bytes,
+            reserved_bytes=mandatory_bytes,
+            already_mounted_ids=mandatory_ids,
+            id_getter=lambda fitem: fitem.artifact_id,
+            size_getter=lambda fitem: max(0, int(fitem.byte_size or 0)),
+        )
+        mounted_space_ids = {fitem.artifact_id for fitem in mounted_space_files}
         since_ts = run.create_time
         delta_files = [
             fitem
@@ -481,19 +509,49 @@ async def _space_run_context_provider(
                 or (since_ts is not None and fitem.update_time is not None and fitem.update_time > since_ts)
             )
         ]
-        delta_file_lines = await _format_space_file_lines(db, run, delta_files)
+        delta_file_ids = {fitem.artifact_id for fitem in delta_files}
+        delta_mounted_files = [fitem for fitem in delta_files if fitem.artifact_id in mounted_space_ids]
+        delta_file_lines = await _format_space_file_lines(db, run, delta_mounted_files)
         if delta_file_lines:
             files_content = "\n".join(delta_file_lines)
             delta_docs.append(
                 ContextDocumentItem(
                     source="collab_space_files_delta",
-                    title="挂起/恢复期间新增或更新的群共享文件",
+                    title="挂起/恢复期间新增或更新的群共享文件（已挂载至 /input）",
                     content=files_content,
                     fragment_id=f"space:{space.id}:files_delta:{run.id}",
                     source_version=f"delta:{len(delta_file_lines)}",
                     visibility_scope=vis_scope,
                     layer="L4",
                     estimated_tokens=estimate_tokens(files_content),
+                )
+            )
+        if unmounted_space_files:
+            evicted_old = [fitem for fitem in unmounted_space_files if fitem.artifact_id not in delta_file_ids]
+            unmounted_new = [fitem for fitem in unmounted_space_files if fitem.artifact_id in delta_file_ids]
+            unmounted_lines: list[str] = []
+            for fitem in evicted_old:
+                unmounted_lines.append(
+                    f"- {fitem.filename}（file_id={fitem.artifact_id}，{max(0, int(fitem.byte_size or 0))} B，已从 /input 卸载/未挂载："
+                    f"受本轮必选附件或新增文件占用沙箱挂载预算（上限 {max_input_bytes} B）影响，"
+                    f"当前不在 /input 目录中，请勿假定 /input/{fitem.filename} 仍可读）"
+                )
+            for fitem in unmounted_new:
+                unmounted_lines.append(
+                    f"- {fitem.filename}（file_id={fitem.artifact_id}，{max(0, int(fitem.byte_size or 0))} B，未挂载至 /input："
+                    f"超出沙箱挂载体积上限（上限 {max_input_bytes} B），请勿假定 /input/{fitem.filename} 存在）"
+                )
+            unmounted_content = "\n".join(unmounted_lines)
+            delta_docs.append(
+                ContextDocumentItem(
+                    source="collab_space_files_unmounted_delta",
+                    title="恢复时刻因超出沙箱挂载预算而已从 /input 卸载或未挂载的群共享文件（请勿假定其仍在 /input 目录）",
+                    content=unmounted_content,
+                    fragment_id=f"space:{space.id}:files_unmounted_delta:{run.id}",
+                    source_version=f"unmounted:{len(evicted_old)}:{len(unmounted_new)}",
+                    visibility_scope=vis_scope,
+                    layer="L4",
+                    estimated_tokens=estimate_tokens(unmounted_content),
                 )
             )
 
@@ -610,6 +668,41 @@ async def _space_run_context_provider(
             context_window=context_window,
         )
     )
+
+    all_visible_space_files = await list_run_visible_space_files(db, run, limit=500)
+    if all_visible_space_files:
+        max_input_bytes = get_space_max_input_bytes()
+        mandatory_bytes, mandatory_ids = await load_run_mandatory_mount_state(
+            db,
+            run,
+            max_input_bytes=max_input_bytes,
+        )
+        _, unmounted_space_files = select_scoped_items_within_budget(
+            all_visible_space_files,
+            max_input_bytes=max_input_bytes,
+            reserved_bytes=mandatory_bytes,
+            already_mounted_ids=mandatory_ids,
+            id_getter=lambda fitem: fitem.artifact_id,
+            size_getter=lambda fitem: max(0, int(fitem.byte_size or 0)),
+        )
+        if unmounted_space_files:
+            unmounted_content = "\n".join(
+                f"- {fitem.filename}（file_id={fitem.artifact_id}，{max(0, int(fitem.byte_size or 0))} B，"
+                f"未挂载至 /input：群共享文件总大小超出沙箱挂载上限（上限 {max_input_bytes} B））"
+                for fitem in unmounted_space_files
+            )
+            docs.append(
+                ContextDocumentItem(
+                    source="collab_space_files_unmounted",
+                    title="协作空间中因超出沙箱挂载预算而未挂载至 /input 的文件（请勿假定它们存在于 /input 目录）",
+                    content=unmounted_content,
+                    fragment_id=f"space:{space.id}:files_unmounted:{run.id}",
+                    source_version=f"unmounted:{len(unmounted_space_files)}",
+                    visibility_scope=vis_scope,
+                    layer="L4",
+                    estimated_tokens=estimate_tokens(unmounted_content),
+                )
+            )
 
     timeline_lines = await _load_space_timeline_lines(db, conds)
     if timeline_lines:
@@ -1610,9 +1703,11 @@ async def _on_space_grant_revoked(
         )
 
 
-def register_space_plugins(*, redis_enabled: bool = False) -> None:
+def register_space_plugins(*, redis_enabled: bool = False, max_input_bytes: int | None = None) -> None:
     """幂等注册协作空间域全部解耦扩展钩子（API 与 Worker 对称调用）。"""
     _SPACE_REDIS_ENABLED.set(bool(redis_enabled))
+    if max_input_bytes is not None:
+        set_space_max_input_bytes(max_input_bytes)
     register_member_lifecycle_listener(SPACE_PLUGIN_NAME, _on_tenant_member_deactivated)
     register_grantee_validator(GranteeType.COLLAB_SPACE.value, _validate_collab_space_grantee)
     register_grant_revoked_listener(SPACE_PLUGIN_NAME, _on_space_grant_revoked)

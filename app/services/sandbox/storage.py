@@ -1297,40 +1297,68 @@ async def commit_isolated_workspace_outputs_to_parent(
     child_dir: Path,
     thread_id: str,
     lock_registry: WorkspacePathLockRegistry,
-    declared_output_paths: Sequence[str] | None = None,
+    declared_output_paths: Sequence[str],
+    allowed_published_paths: Sequence[str] = (),
     conflict_policy: Literal["save_conflict_copy", "reject"] = "save_conflict_copy",
     expected_parent_base_version: int | None = None,
     max_workspace_bytes: int = MAX_WORKSPACE_BYTES,
     max_workspace_files: int = MAX_WORKSPACE_FILES,
 ) -> IsolatedWorkspaceCommitResult:
-    """显式将 isolated 子工作区声明/产出的有效输出经清单与冲突校验提交至父工作区。
+    """显式将 isolated 子工作区已声明的有效交付输出经清单与冲突校验提交至父工作区。
 
-    - 若提供 `declared_output_paths`，仅提交位于声明清单内且相对基线实际变更的文件，其余变更记录至 `skipped_paths`。
+    - 严禁默认合并全目录差异：必须显式提供非空 `declared_output_paths`；空清单直接返回 0 提交。
+    - 仅允许提交位于 `output/...` 下的交付物或 `allowed_published_paths`（该运行通过 `present_files` 显式发布的产物路径）；
+      其余未声明临时文件或对父工作区继承文件的原地修改一律记入 `skipped_paths` 且禁止写回父目录。
     - `conflict_policy="reject"` 在单把父工作区排他锁下先完成全量冲突预检，任一写写冲突直接抛 `WorkspaceOutputConflictError` 且零污染父目录。
     - `conflict_policy="save_conflict_copy"` 将写写冲突另存至 `output/conflict-<tag>/<rel>`，绝不静默覆盖父工作区文件。
     """
-    normalized_declared: set[str] | None = None
-    if declared_output_paths is not None:
-        normalized_declared = {
-            normalize_workspace_relpath(raw_path, allow_root=False, strip_prefix=True)
-            for raw_path in declared_output_paths
-        }
+    if not declared_output_paths:
+        return IsolatedWorkspaceCommitResult(
+            run_id=run_id,
+            parent_run_id=parent_run_id,
+            committed_paths=(),
+            conflict_paths=(),
+            skipped_paths=(),
+            committed=False,
+        )
+
+    normalized_allowed_published: set[str] = set()
+    for raw_pub in allowed_published_paths:
+        try:
+            normalized_allowed_published.add(normalize_workspace_relpath(raw_pub, allow_root=False, strip_prefix=True))
+        except ValueError:
+            continue
+
+    normalized_declared: set[str] = set()
+    skipped: list[str] = []
+    for raw_path in declared_output_paths:
+        clean = normalize_workspace_relpath(raw_path, allow_root=False, strip_prefix=True)
+        if clean.startswith("output/") or clean in normalized_allowed_published:
+            normalized_declared.add(clean)
+        else:
+            skipped.append(clean)
+
+    if not normalized_declared:
+        return IsolatedWorkspaceCommitResult(
+            run_id=run_id,
+            parent_run_id=parent_run_id,
+            committed_paths=(),
+            conflict_paths=(),
+            skipped_paths=tuple(sorted(set(skipped))),
+            committed=False,
+        )
 
     manifest, all_changes = await asyncio.to_thread(_scan_child_changes_sync, child_dir)
-    skipped: list[str] = []
-    if normalized_declared is not None:
-        selected_changes: list[tuple[str, str, bytes]] = []
-        changed_by_rel = {rel: (rel, sha, data) for rel, sha, data in all_changes}
-        for rel, sha, data in all_changes:
-            if rel in normalized_declared:
-                selected_changes.append((rel, sha, data))
-            else:
-                skipped.append(rel)
-        for declared in sorted(normalized_declared):
-            if declared not in changed_by_rel:
-                skipped.append(declared)
-    else:
-        selected_changes = list(all_changes)
+    selected_changes: list[tuple[str, str, bytes]] = []
+    changed_by_rel = {rel: (rel, sha, data) for rel, sha, data in all_changes}
+    for rel, sha, data in all_changes:
+        if rel in normalized_declared:
+            selected_changes.append((rel, sha, data))
+        else:
+            skipped.append(rel)
+    for declared in sorted(normalized_declared):
+        if declared not in changed_by_rel:
+            skipped.append(declared)
 
     if not selected_changes:
         return IsolatedWorkspaceCommitResult(
@@ -1371,9 +1399,10 @@ async def commit_isolated_workspace_outputs_to_parent(
                         parent_sha, _ = parent_existing
                         if parent_sha == child_sha:
                             planned.append((True, rel, rel, child_sha, data))
-                        elif base_entry is not None and base_entry.get("sha256") == parent_sha:
+                        elif rel.startswith("output/") and base_entry is not None and base_entry.get("sha256") == parent_sha:
                             planned.append((True, rel, rel, child_sha, data))
                         else:
+                            # 非 output/ 的父目录继承文件或父目录已发生并发变更的输出文件，绝不静默覆写父原文件
                             detected_conflicts.append(rel)
                             planned.append((False, rel, conflict_rel, child_sha, data))
 

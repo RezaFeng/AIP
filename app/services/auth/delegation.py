@@ -547,6 +547,26 @@ def infer_tool_capability(
     """基于 ToolDefinition 与资源事实推导工具所需细粒度 Capability。"""
     if definition.capability is not None:
         base = definition.capability
+        if base.resource == CapabilityResource.ARTIFACT and base.operation == CapabilityOperation.PUBLISH:
+            fact_cap = artifact_capability(
+                CapabilityOperation.PUBLISH,
+                max_file_bytes=facts.artifact_max_file_bytes,
+                max_total_bytes=facts.artifact_max_total_bytes,
+            )
+            merged_art, art_reason, _ = intersect_capability_constraints(base.constraint_map(), fact_cap.constraint_map())
+            if merged_art is not None and art_reason is None:
+                base = Capability.of(base.resource, base.operation, **merged_art)
+        elif base.resource == CapabilityResource.AGENT and base.operation == CapabilityOperation.DELEGATE:
+            fact_del = agent_delegation_capability(max_depth=facts.max_delegation_depth)
+            merged_del, del_reason, _ = intersect_capability_constraints(base.constraint_map(), fact_del.constraint_map())
+            if merged_del is not None and del_reason is None:
+                base = Capability.of(base.resource, base.operation, **merged_del)
+    elif definition.name in {"present_files", "publish_artifact"}:
+        base = artifact_capability(
+            CapabilityOperation.PUBLISH,
+            max_file_bytes=facts.artifact_max_file_bytes,
+            max_total_bytes=facts.artifact_max_total_bytes,
+        )
     elif definition.tool_kind == ToolKind.MCP or definition.action_domain == ToolActionDomain.EXTERNAL_CONNECTOR:
         conn_id = (
             str(definition.search_metadata.connection_id)
@@ -559,10 +579,13 @@ def infer_tool_capability(
             else definition.name
         )
         base = mcp_capability(connection_id=conn_id, allowed_tools=(remote_name,), allow_credentials=True)
+    elif (
+        definition.action_domain == ToolActionDomain.ORCHESTRATION_DISPATCH
+        or definition.name in {"delegate_to_agent", "spawn_subagent"}
+    ):
+        base = agent_delegation_capability(max_depth=facts.max_delegation_depth)
     elif definition.action_domain == ToolActionDomain.CONTROL_PLANE:
         base = Capability.of(CapabilityResource.CONTROL_PLANE, CapabilityOperation.MANAGE)
-    elif definition.action_domain == ToolActionDomain.ORCHESTRATION_DISPATCH:
-        base = agent_delegation_capability(max_depth=facts.max_delegation_depth)
     elif definition.action_domain == ToolActionDomain.EPHEMERAL_SANDBOX:
         effective_ws_mode = resolve_effective_workspace_mode(
             principal.resource_scope.workspace_mode,
@@ -583,12 +606,6 @@ def infer_tool_capability(
                 or principal.resource_scope.session_id
             )
             base = workspace_capability(op, workspace_mode=effective_ws_mode, scope_id=scope_id)
-    elif definition.name in {"present_files", "publish_artifact"}:
-        base = artifact_capability(
-            CapabilityOperation.PUBLISH,
-            max_file_bytes=facts.artifact_max_file_bytes,
-            max_total_bytes=facts.artifact_max_total_bytes,
-        )
     elif "memory" in definition.name:
         op = CapabilityOperation.WRITE if definition.effect == ToolEffect.WRITE else CapabilityOperation.READ
         base = memory_capability(op, tenant_id=principal.tenant_id)

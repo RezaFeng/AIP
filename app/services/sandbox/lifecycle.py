@@ -499,15 +499,26 @@ class ManagedSandboxHandle:
     hydrated_skill_revision: int | None = None
 
 
-def _base_sandbox_scope(run: AgentRun) -> SandboxScope:
+def _base_sandbox_scope(
+    run: AgentRun,
+    *,
+    parent_scope: SandboxScope | None = None,
+) -> SandboxScope:
     tenant_id = int(run.tenant_id)
     tid_prefix = f"t{tenant_id}"
+    inherited_parent_key: str | None = None
+    if parent_scope is not None:
+        inherited_parent_key = parent_scope.readonly_source_scope_key or parent_scope.scope_key
     if run.space_id:
         if run.parent_run_id is not None and run.workspace_mode == AgentWorkspaceMode.ISOLATED.value:
             parent_key = (
-                _safe_scope_token(f"{tid_prefix}:space:{run.space_id}:session:{run.session_id}")
-                if run.session_id
-                else None
+                inherited_parent_key
+                if inherited_parent_key is not None
+                else (
+                    _safe_scope_token(f"{tid_prefix}:space:{run.space_id}:session:{run.session_id}")
+                    if run.session_id
+                    else None
+                )
             )
             return SandboxScope(
                 scope_key=_safe_scope_token(f"{tid_prefix}:space:{run.space_id}:sub:{run.thread_id}"),
@@ -517,6 +528,19 @@ def _base_sandbox_scope(run: AgentRun) -> SandboxScope:
                 tenant_id=tenant_id,
                 parent_scope_key=parent_key,
                 ephemeral_compute=True,
+            )
+        if (
+            run.parent_run_id is not None
+            and parent_scope is not None
+            and parent_scope.persistent
+            and run.workspace_mode == AgentWorkspaceMode.SHARED.value
+        ):
+            return SandboxScope(
+                scope_key=parent_scope.scope_key,
+                owner_id=run.owner_id,
+                session_id=run.session_id,
+                persistent=True,
+                tenant_id=tenant_id,
             )
         if run.session_id:
             return SandboxScope(
@@ -536,14 +560,32 @@ def _base_sandbox_scope(run: AgentRun) -> SandboxScope:
             )
     if run.session_id:
         if run.parent_run_id is not None and run.workspace_mode == AgentWorkspaceMode.ISOLATED.value:
+            parent_key = (
+                inherited_parent_key
+                if inherited_parent_key is not None
+                else _safe_scope_token(f"{tid_prefix}:u{run.owner_id}:session:{run.session_id}")
+            )
             return SandboxScope(
                 scope_key=_safe_scope_token(f"{tid_prefix}:u{run.owner_id}:session:{run.session_id}:sub:{run.thread_id}"),
                 owner_id=run.owner_id,
                 session_id=run.session_id,
                 persistent=True,
                 tenant_id=tenant_id,
-                parent_scope_key=_safe_scope_token(f"{tid_prefix}:u{run.owner_id}:session:{run.session_id}"),
+                parent_scope_key=parent_key,
                 ephemeral_compute=True,
+            )
+        if (
+            run.parent_run_id is not None
+            and parent_scope is not None
+            and parent_scope.persistent
+            and run.workspace_mode == AgentWorkspaceMode.SHARED.value
+        ):
+            return SandboxScope(
+                scope_key=parent_scope.scope_key,
+                owner_id=run.owner_id,
+                session_id=run.session_id,
+                persistent=True,
+                tenant_id=tenant_id,
             )
         return SandboxScope(
             scope_key=_safe_scope_token(f"{tid_prefix}:u{run.owner_id}:session:{run.session_id}"),
@@ -551,6 +593,20 @@ def _base_sandbox_scope(run: AgentRun) -> SandboxScope:
             session_id=run.session_id,
             persistent=True,
             tenant_id=tenant_id,
+        )
+    if (
+        run.parent_run_id is not None
+        and inherited_parent_key is not None
+        and run.workspace_mode == AgentWorkspaceMode.ISOLATED.value
+    ):
+        return SandboxScope(
+            scope_key=_safe_scope_token(f"{tid_prefix}:u{run.owner_id}:sub:{run.thread_id}"),
+            owner_id=run.owner_id,
+            session_id=None,
+            persistent=True,
+            tenant_id=tenant_id,
+            parent_scope_key=inherited_parent_key,
+            ephemeral_compute=True,
         )
     return SandboxScope(
         scope_key=_safe_scope_token(f"{tid_prefix}:u{run.owner_id}:run:{run.id}"),
@@ -566,8 +622,9 @@ def resolve_sandbox_scope(
     run: AgentRun,
     *,
     delegation_workspace_mode: str | None = None,
+    parent_scope: SandboxScope | None = None,
 ) -> SandboxScope:
-    base = _base_sandbox_scope(run)
+    base = _base_sandbox_scope(run, parent_scope=parent_scope)
     eff_mode = resolve_effective_workspace_mode(
         getattr(run, "workspace_mode", None),
         delegation_workspace_mode=delegation_workspace_mode,
@@ -575,6 +632,12 @@ def resolve_sandbox_scope(
     if eff_mode != AgentWorkspaceMode.READONLY.value:
         return base
     tid_prefix = f"t{int(run.tenant_id)}"
+    if run.parent_run_id is not None and parent_scope is not None:
+        ro_source = parent_scope.readonly_source_scope_key or (
+            parent_scope.scope_key if parent_scope.persistent else None
+        )
+    else:
+        ro_source = base.scope_key if base.persistent else None
     return SandboxScope(
         scope_key=_safe_scope_token(f"{tid_prefix}:ro:{run.id}"),
         owner_id=base.owner_id,
@@ -584,8 +647,99 @@ def resolve_sandbox_scope(
         parent_scope_key=None,
         ephemeral_compute=True,
         workspace_readonly=True,
-        readonly_source_scope_key=base.scope_key if base.persistent else None,
+        readonly_source_scope_key=ro_source,
     )
+
+
+async def resolve_sandbox_scope_chain_from_db(
+    db: AsyncSession,
+    run: AgentRun,
+    *,
+    delegation_workspace_mode: str | None = None,
+    max_depth: int = 16,
+) -> tuple[SandboxScope, ...]:
+    """沿 `parent_run_id` 从根到当前运行逐级解析真实工作区作用域链，杜绝多级隔离子树越级分叉或回写根工作区。"""
+    if run.parent_run_id is None:
+        return (resolve_sandbox_scope(run, delegation_workspace_mode=delegation_workspace_mode),)
+    ancestors: list[AgentRun] = []
+    seen: set[str] = {run.id}
+    cur_parent_id = run.parent_run_id
+    depth = 0
+    while cur_parent_id and cur_parent_id not in seen and depth < max_depth:
+        seen.add(cur_parent_id)
+        parent = await db.get(AgentRun, cur_parent_id)
+        if parent is None:
+            break
+        ancestors.append(parent)
+        cur_parent_id = parent.parent_run_id
+        depth += 1
+    ancestors.reverse()
+    scopes: list[SandboxScope] = []
+    prev_scope: SandboxScope | None = None
+    for ancestor in ancestors:
+        anc_scope = resolve_sandbox_scope(ancestor, parent_scope=prev_scope)
+        scopes.append(anc_scope)
+        prev_scope = anc_scope
+    scopes.append(
+        resolve_sandbox_scope(
+            run,
+            delegation_workspace_mode=delegation_workspace_mode,
+            parent_scope=prev_scope,
+        )
+    )
+    return tuple(scopes)
+
+
+async def resolve_sandbox_scope_from_db(
+    db: AsyncSession,
+    run: AgentRun,
+    *,
+    delegation_workspace_mode: str | None = None,
+) -> SandboxScope:
+    chain = await resolve_sandbox_scope_chain_from_db(
+        db,
+        run,
+        delegation_workspace_mode=delegation_workspace_mode,
+    )
+    return chain[-1]
+
+
+async def resolve_sandbox_scope_chain_for_run(
+    sessions: async_sessionmaker[AsyncSession],
+    run: AgentRun,
+    *,
+    delegation_workspace_mode: str | None = None,
+) -> tuple[SandboxScope, ...]:
+    if run.parent_run_id is None:
+        return (resolve_sandbox_scope(run, delegation_workspace_mode=delegation_workspace_mode),)
+    if get_tenant_scope().mode == TenantScopeMode.UNSET:
+        with system_cross_tenant_scope("sandbox_resolve_scope_chain"):
+            async with sessions() as db:
+                return await resolve_sandbox_scope_chain_from_db(
+                    db,
+                    run,
+                    delegation_workspace_mode=delegation_workspace_mode,
+                )
+    async with sessions() as db:
+        return await resolve_sandbox_scope_chain_from_db(
+            db,
+            run,
+            delegation_workspace_mode=delegation_workspace_mode,
+        )
+
+
+async def resolve_sandbox_scope_for_run(
+    sessions: async_sessionmaker[AsyncSession],
+    run: AgentRun,
+    *,
+    delegation_workspace_mode: str | None = None,
+) -> SandboxScope:
+    chain = await resolve_sandbox_scope_chain_for_run(
+        sessions,
+        run,
+        delegation_workspace_mode=delegation_workspace_mode,
+    )
+    return chain[-1]
 
 
 def _is_persistent_scope_key(scope_key: str, session_id: str | None) -> bool:
@@ -720,24 +874,25 @@ class SandboxSessionManager:
         skill_mounts: Sequence[SandboxSkillMount] = (),
         input_bytes: int = 0,
         network_deny_override: bool | None = None,
+        scope: SandboxScope | None = None,
     ) -> MountPlan:
         """为指定运行解析权威 MountPlan（同时作为沙箱挂载与工具授权的唯一真相源）。"""
         active = settings if settings is not None else self._settings
-        scope = resolve_sandbox_scope(run, delegation_workspace_mode=delegation_workspace_mode)
+        resolved_scope = scope if scope is not None else resolve_sandbox_scope(run, delegation_workspace_mode=delegation_workspace_mode)
         caps = getattr(self._backend, "capabilities", None)
         resolved_caps = caps if isinstance(caps, BackendCapabilities) else None
         return resolve_mount_plan(
-            tenant_id=scope.tenant_id,
-            scope_key=scope.scope_key,
+            tenant_id=resolved_scope.tenant_id,
+            scope_key=resolved_scope.scope_key,
             workspace_mode=getattr(run, "workspace_mode", None),
             delegation_workspace_mode=delegation_workspace_mode,
             settings=active.code_sandbox,
-            workspace_source_scope_key=scope.readonly_source_scope_key,
+            workspace_source_scope_key=resolved_scope.readonly_source_scope_key,
             skill_mounts=skill_mounts,
             input_bytes=input_bytes,
             run_timeout_seconds=getattr(run, "tool_timeout_seconds", None),
-            persistent=scope.persistent,
-            has_parent_fork=scope.parent_scope_key is not None,
+            persistent=resolved_scope.persistent,
+            has_parent_fork=resolved_scope.parent_scope_key is not None,
             backend_capabilities=resolved_caps,
             network_deny_override=network_deny_override,
         )
@@ -880,18 +1035,32 @@ class SandboxSessionManager:
         self,
         scope: SandboxScope,
         settings: AppSettings | None = None,
+        *,
+        ancestor_scopes: Sequence[SandboxScope] = (),
     ) -> Path | None:
-        """对带 parent_scope_key 的 isolated 子代理工作区执行幂等 Fork-from-Parent 基线克隆。"""
+        """对带 parent_scope_key 的 isolated 子代理工作区按祖先链自顶向下执行幂等 Fork-from-Parent 基线克隆。"""
         if not scope.parent_scope_key:
             return None
         resolver = getattr(self._backend, "resolve_workspace_host_dir", None)
         if not callable(resolver):
             return None
+        active = settings if settings is not None else self._settings
+        for anc in ancestor_scopes:
+            if not anc.parent_scope_key:
+                continue
+            anc_parent_dir = resolver(anc.parent_scope_key)
+            anc_child_dir = resolver(anc.scope_key)
+            if isinstance(anc_parent_dir, Path) and isinstance(anc_child_dir, Path):
+                await fork_workspace_from_parent(
+                    parent_dir=anc_parent_dir,
+                    child_dir=anc_child_dir,
+                    max_workspace_bytes=active.code_sandbox.workspace_max_bytes,
+                    max_workspace_files=active.code_sandbox.workspace_max_files,
+                )
         parent_dir = resolver(scope.parent_scope_key)
         child_dir = resolver(scope.scope_key)
         if not isinstance(parent_dir, Path) or not isinstance(child_dir, Path):
             return None
-        active = settings if settings is not None else self._settings
         await fork_workspace_from_parent(
             parent_dir=parent_dir,
             child_dir=child_dir,
@@ -906,26 +1075,53 @@ class SandboxSessionManager:
         parent_run_id: str,
         *,
         sessions: async_sessionmaker[AsyncSession],
-        declared_output_paths: Sequence[str] | None = None,
+        declared_output_paths: Sequence[str] = (),
+        allowed_published_paths: Sequence[str] = (),
         conflict_policy: Literal["save_conflict_copy", "reject"] = "save_conflict_copy",
         expected_parent_base_version: int | None = None,
-        require_completed: bool = False,
+        expected_checkpoint_id: str | None = None,
+        expected_lease_epoch: int | None = None,
         settings: AppSettings | None = None,
     ) -> IsolatedWorkspaceCommitResult:
-        """显式将 isolated 子任务声明/产出的有效输出经状态、清单与冲突校验合入父工作区（绝不在取消、失败或普通资源释放时污染父工作区）。"""
+        """显式将已进入 COMPLETED 终态的 isolated 子任务声明输出经检查点、代次、清单与冲突校验合入直接父工作区。
+
+        严禁对 RUNNING、CANCEL_REQUESTED、CANCELLED、FAILED、失权 Attempt 或检查点不匹配的运行提交任何文件；
+        空声明清单直接返回 0 提交，绝不默认合入全目录差异。
+        """
+        if not declared_output_paths:
+            return IsolatedWorkspaceCommitResult(
+                run_id=run_id,
+                parent_run_id=parent_run_id,
+                committed_paths=(),
+                committed=False,
+            )
+
+        async def _load_runs_and_scopes(
+            db: AsyncSession,
+        ) -> tuple[AgentRun | None, AgentRun | None, SandboxScope | None, SandboxScope | None]:
+            c_run = await db.get(AgentRun, run_id)
+            p_run = await db.get(AgentRun, parent_run_id)
+            if c_run is None or p_run is None:
+                return c_run, p_run, None, None
+            c_scope = await resolve_sandbox_scope_from_db(db, c_run)
+            p_scope = await resolve_sandbox_scope_from_db(db, p_run)
+            return c_run, p_run, c_scope, p_scope
+
         if get_tenant_scope().mode == TenantScopeMode.UNSET:
             with system_cross_tenant_scope("sandbox_commit_isolated"):
                 async with sessions() as db:
-                    child_run = await db.get(AgentRun, run_id)
-                    parent_run = await db.get(AgentRun, parent_run_id)
+                    child_run, parent_run, scope, parent_scope = await _load_runs_and_scopes(db)
         else:
             async with sessions() as db:
-                child_run = await db.get(AgentRun, run_id)
-                parent_run = await db.get(AgentRun, parent_run_id)
+                child_run, parent_run, scope, parent_scope = await _load_runs_and_scopes(db)
 
         if (
             child_run is None
             or parent_run is None
+            or scope is None
+            or parent_scope is None
+            or child_run.is_deleted != 0
+            or parent_run.is_deleted != 0
             or child_run.parent_run_id != parent_run_id
             or int(child_run.tenant_id) != int(parent_run.tenant_id)
             or child_run.workspace_mode != AgentWorkspaceMode.ISOLATED.value
@@ -938,8 +1134,22 @@ class SandboxSessionManager:
                 committed=False,
             )
 
-        allowed_states = (RunState.COMPLETED,) if require_completed else (RunState.RUNNING, RunState.COMPLETED)
-        if child_run.state not in allowed_states:
+        # 严格终态门禁：仅允许原子提交后的 COMPLETED 态，并校验检查点与执行代次
+        if child_run.state != RunState.COMPLETED:
+            return IsolatedWorkspaceCommitResult(
+                run_id=run_id,
+                parent_run_id=parent_run_id,
+                committed_paths=(),
+                committed=False,
+            )
+        if expected_checkpoint_id is not None and child_run.checkpoint_id != expected_checkpoint_id:
+            return IsolatedWorkspaceCommitResult(
+                run_id=run_id,
+                parent_run_id=parent_run_id,
+                committed_paths=(),
+                committed=False,
+            )
+        if expected_lease_epoch is not None and int(child_run.lease_epoch or 0) != int(expected_lease_epoch):
             return IsolatedWorkspaceCommitResult(
                 run_id=run_id,
                 parent_run_id=parent_run_id,
@@ -947,8 +1157,8 @@ class SandboxSessionManager:
                 committed=False,
             )
 
-        scope = resolve_sandbox_scope(child_run)
-        if not scope.parent_scope_key:
+        target_parent_scope_key = scope.parent_scope_key or parent_scope.scope_key
+        if not target_parent_scope_key or target_parent_scope_key == scope.scope_key:
             return IsolatedWorkspaceCommitResult(
                 run_id=run_id,
                 parent_run_id=parent_run_id,
@@ -963,7 +1173,7 @@ class SandboxSessionManager:
                 committed_paths=(),
                 committed=False,
             )
-        parent_dir = resolver(scope.parent_scope_key)
+        parent_dir = resolver(target_parent_scope_key)
         child_dir = resolver(scope.scope_key)
         if not isinstance(parent_dir, Path) or not isinstance(child_dir, Path) or not child_dir.is_dir():
             return IsolatedWorkspaceCommitResult(
@@ -977,25 +1187,19 @@ class SandboxSessionManager:
         result = await commit_isolated_workspace_outputs_to_parent(
             run_id=child_run.id,
             parent_run_id=parent_run_id,
-            parent_scope_key=scope.parent_scope_key,
+            parent_scope_key=target_parent_scope_key,
             parent_dir=parent_dir,
             child_dir=child_dir,
             thread_id=child_run.thread_id,
             lock_registry=self._path_locks,
             declared_output_paths=declared_output_paths,
+            allowed_published_paths=allowed_published_paths,
             conflict_policy=conflict_policy,
             expected_parent_base_version=expected_parent_base_version,
             max_workspace_bytes=active.code_sandbox.workspace_max_bytes,
             max_workspace_files=active.code_sandbox.workspace_max_files,
         )
         if result.committed:
-            parent_scope = SandboxScope(
-                scope_key=scope.parent_scope_key,
-                owner_id=scope.owner_id,
-                session_id=scope.session_id,
-                persistent=True,
-                tenant_id=scope.tenant_id,
-            )
             parent_meta = await asyncio.to_thread(read_workspace_meta_sync, parent_dir)
             parent_manifest, parent_outputs = await asyncio.to_thread(compute_workspace_manifest_sync, parent_dir)
             commit_res = WorkspaceCommitResult(
@@ -1091,7 +1295,13 @@ class SandboxSessionManager:
         active_settings = settings if settings is not None else self._settings
         ttl_seconds = max(60, active_settings.code_sandbox.idle_ttl_seconds)
         now_mono = time.monotonic()
-        scope = resolve_sandbox_scope(run, delegation_workspace_mode=delegation_workspace_mode)
+        scope_chain = await resolve_sandbox_scope_chain_for_run(
+            sessions,
+            run,
+            delegation_workspace_mode=delegation_workspace_mode,
+        )
+        scope = scope_chain[-1]
+        ancestor_scopes = scope_chain[:-1]
         caps = require_backend_capabilities(self._backend)
         native_skill_mounts = caps.supports_native_skill_mounts
         persistent_ws_volumes = caps.supports_persistent_workspace_volumes
@@ -1124,6 +1334,7 @@ class SandboxSessionManager:
                 delegation_workspace_mode=delegation_workspace_mode,
                 skill_mounts=desired_skill_mounts,
                 input_bytes=run_input_bytes,
+                scope=scope,
             )
         )
         validate_mount_plan_against_capabilities(effective_mount_plan, caps)
@@ -1277,7 +1488,11 @@ class SandboxSessionManager:
                             allow_snapshot_restore=True,
                         )
                     if scope.parent_scope_key and persistent_ws_volumes:
-                        await self.ensure_isolated_workspace_forked(scope, active_settings)
+                        await self.ensure_isolated_workspace_forked(
+                            scope,
+                            active_settings,
+                            ancestor_scopes=ancestor_scopes,
+                        )
                     elif (
                         (scope.parent_scope_key or (scope.workspace_readonly and scope.readonly_source_scope_key))
                         and not persistent_ws_volumes
@@ -3066,5 +3281,9 @@ __all__ = [
     "require_backend_capabilities",
     "resolve_default_sandbox_backend",
     "resolve_sandbox_scope",
+    "resolve_sandbox_scope_chain_for_run",
+    "resolve_sandbox_scope_chain_from_db",
+    "resolve_sandbox_scope_for_run",
+    "resolve_sandbox_scope_from_db",
     "shutdown_shared_sandbox_backend",
 ]

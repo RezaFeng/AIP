@@ -452,10 +452,15 @@ async def test_workspace_storage_only_move_commit_version_conflict_and_isolated_
     assert await parent_ws.read_bytes("/workspace/output/report.md") == b"base-draft"
     assert not await parent_ws.exists("/workspace/output/cancelled.md")
 
-    # sub1 显式提交 -> 父工作区可见 sub1 版本；sub2 同名并发显式提交 -> 冲突另存不丢数据
-    await sub1_be.commit_isolated_outputs(sessions)
+    # sub1 / sub2 进入 COMPLETED 终态后再显式提交声明输出：sub1 提交成功，sub2 同名并发冲突另存不丢数据
+    async with sessions.begin() as db:
+        for sid in (sub1.id, sub2.id):
+            row = await db.get(AgentRun, sid)
+            assert row is not None
+            row.state = RunState.COMPLETED
+    await sub1_be.commit_isolated_outputs(sessions, declared_output_paths=["output/report.md"])
     assert await parent_ws.read_bytes("/workspace/output/report.md") == b"sub1-version"
-    await sub2_be.commit_isolated_outputs(sessions)
+    await sub2_be.commit_isolated_outputs(sessions, declared_output_paths=["output/report.md"])
     assert await parent_ws.read_bytes("/workspace/output/report.md") == b"sub1-version"
     parent_outputs = [e.path for e in await parent_ws.list_dir("/workspace/output")]
     assert any("conflict-" in p for p in parent_outputs)
