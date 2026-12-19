@@ -83,6 +83,7 @@ from app.core.enums.run import (
     RunExecutionPhase,
     RunState,
     ToolActionState,
+    ToolFailureDisposition,
 )
 from app.core.enums.tool import ToolAuthReason
 from app.core.security import ExecutionPrincipal, build_execution_principal_from_run
@@ -195,7 +196,7 @@ from app.services.runtime.contracts import (
     unregister_run_state_listener,
     write_committed_checkpoint,
 )
-from app.services.runtime.interrupts import build_native_ask_user_result
+from app.services.runtime.interrupts import build_native_ask_user_result, compute_approval_interrupt_expiry
 from app.services.runtime.lifecycle import (
     bind_terminal_closed_checkpoint,
     decode_step_cursor,
@@ -217,6 +218,7 @@ from app.services.tools.invocation import (
     list_run_unresolved_actions,
     prepare_planned_tool_actions,
     run_governed_tool_call,
+    settle_unstarted_action,
 )
 
 
@@ -1426,12 +1428,20 @@ class SemanticLivenessCapability(AbstractCapability["HarnessDeps"]):
         )
 
 
-def _build_approval_actions(calls: Sequence[ToolCallPart], *, deps: "HarnessDeps") -> list[dict[str, Any]]:
+def _build_approval_actions(
+    calls: Sequence[ToolCallPart],
+    *,
+    deps: "HarnessDeps",
+    expires_at: datetime | None = None,
+) -> list[dict[str, Any]]:
     actions: list[dict[str, Any]] = []
     tool_specs = deps.resolved_toolset.tool_specs
     tool_aliases = deps.resolved_toolset.aliases
     assert deps.principal is not None
     principal = deps.principal
+    resolved_expires_at = expires_at
+    if resolved_expires_at is None:
+        _, resolved_expires_at = compute_approval_interrupt_expiry(deps.settings.run)
     for call in calls:
         raw_args = call.args_as_dict()
         normalized_args, _, _ = canonicalize_tool_arguments(raw_args)
@@ -1445,6 +1455,7 @@ def _build_approval_actions(calls: Sequence[ToolCallPart], *, deps: "HarnessDeps
                 principal=principal,
                 args=normalized_args,
                 tool_name=canonical_name,
+                expires_at=resolved_expires_at,
             ),
         }
         if tracked_action_id := deps.current_step_action_ids.get(call.tool_call_id):
@@ -2084,10 +2095,19 @@ def _build_paused_interrupt(requests: DeferredToolRequests, *, deps: HarnessDeps
     if requests.approvals:
         approval_calls = [tc for tc in requests.approvals if (requests.metadata.get(tc.tool_call_id) or {}).get("needs_user_approval")]
         held_ids = [tc.tool_call_id for tc in requests.approvals if not (requests.metadata.get(tc.tool_call_id) or {}).get("needs_user_approval")]
+        ttl_seconds, interrupt_expires_at = compute_approval_interrupt_expiry(deps.settings.run)
         return {
             "kind": InterruptKind.TOOL_APPROVAL.value,
-            "raw_payload": {"actions": _build_approval_actions(approval_calls or requests.approvals, deps=deps)},
+            "raw_payload": {
+                "actions": _build_approval_actions(
+                    approval_calls or requests.approvals,
+                    deps=deps,
+                    expires_at=interrupt_expires_at,
+                )
+            },
             "held_call_ids": held_ids,
+            "ttl_seconds": ttl_seconds,
+            "expires_at": interrupt_expires_at.isoformat(),
         }
     if requests.calls:
         tc = requests.calls[0]
@@ -2335,6 +2355,19 @@ async def run_harness_loop(
                         items=planned_actions,
                     )
                     committed_action_ids = {row.tool_call_id: row.id for row in prepared_rows}
+                elif node_name in ("action", "control") and deps.current_step_action_ids:
+                    for pending_action_id in deps.current_step_action_ids.values():
+                        await settle_unstarted_action(
+                            db,
+                            pending_action_id,
+                            tenant_id=deps.attempt.tenant_id,
+                            outcome=ToolActionState.FAILED,
+                            failure_disposition=ToolFailureDisposition.NOT_SENT,
+                            result_ref={
+                                "error": "not_dispatched_in_step",
+                                "content": "工具调用在参数校验或工具路由阶段被拦截，未发出。",
+                            },
+                        )
                 if (ack_inbox_ids or node_name == "model") and (inbox_ack_providers := iter_run_inbox_ack_providers()):
                     current_run_for_inbox = await db.get(AgentRun, cfg.run_id)
                     if current_run_for_inbox is not None:

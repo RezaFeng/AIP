@@ -61,6 +61,7 @@ from app.services.auth.authorization import (
 )
 from app.services.runtime.attempts import (
     AttemptRef,
+    attempt_where_clauses,
     release_root_budget_action,
     reserve_root_budget_action,
     resolve_root_run_id,
@@ -93,6 +94,23 @@ SETTLED_ACTION_STATES: frozenset[str] = frozenset(
         ToolActionState.REJECTED.value,
         ToolActionState.FAILED.value,
     }
+)
+UNSTARTED_ACTION_STATES: tuple[str, ...] = (
+    ToolActionState.PREPARED.value,
+    ToolActionState.WAITING_APPROVAL.value,
+    ToolActionState.AUTHORIZED.value,
+)
+NON_SETTLED_ACTION_STATES: tuple[str, ...] = (
+    ToolActionState.PREPARED.value,
+    ToolActionState.WAITING_APPROVAL.value,
+    ToolActionState.AUTHORIZED.value,
+    ToolActionState.DISPATCHING.value,
+    ToolActionState.UNKNOWN.value,
+)
+RECONCILIATION_ALLOWED_OUTCOMES: tuple[str, ...] = (
+    "confirm_succeeded",
+    "confirm_not_executed",
+    "close_unresolved",
 )
 IDEMPOTENT_DEDUP_WINDOW_SECONDS = 24 * 3600
 
@@ -204,13 +222,18 @@ def is_action_reconciled(action: RunToolAction) -> bool:
 
 def build_reconciliation_action_item(act: RunToolAction) -> dict[str, Any]:
     """将待核对 RunToolAction 投影为标准 TOOL_RECONCILIATION 中断条目（正常执行/接管/恢复共用 SSOT）。"""
+    digest = str(act.args_digest or "")
+    args_summary = f"args_sha256:{digest[:12]}" if digest else ""
     return {
         "action_id": act.id,
         "call_id": act.tool_call_id,
+        "name": act.tool_name,
         "tool_name": act.tool_name,
         "step_seq": int(act.step_seq),
         "tool_version": act.tool_version,
         "args_digest": act.args_digest,
+        "args_summary": args_summary,
+        "allowed_outcomes": list(RECONCILIATION_ALLOWED_OUTCOMES),
         "recovery": act.recovery,
         "dispatch_epoch": int(act.dispatch_epoch or 0),
         "dispatched_at": act.dispatched_at.isoformat() if act.dispatched_at is not None else None,
@@ -264,6 +287,97 @@ async def list_run_unresolved_actions(
         ).all()
     )
     return [row for row in rows if not is_action_reconciled(row)]
+
+
+async def list_run_non_settled_actions(
+    db: AsyncSession,
+    *,
+    tenant_id: int,
+    run_id: str,
+) -> list[RunToolAction]:
+    """终态硬门禁查询：列出运行内任何尚未进入已解决终态的操作记录（PREPARED / WAITING_APPROVAL / AUTHORIZED / DISPATCHING 及未对账关闭的 UNKNOWN）。"""
+    rows = list(
+        (
+            await db.scalars(
+                select(RunToolAction)
+                .where(
+                    RunToolAction.tenant_id == int(tenant_id),
+                    RunToolAction.run_id == run_id,
+                    RunToolAction.state.in_(NON_SETTLED_ACTION_STATES),
+                    RunToolAction.is_deleted == 0,
+                )
+                .order_by(RunToolAction.create_time.asc(), RunToolAction.step_seq.asc())
+                .execution_options(populate_existing=True)
+            )
+        ).all()
+    )
+    return [
+        row
+        for row in rows
+        if not (row.state == ToolActionState.UNKNOWN.value and is_action_reconciled(row))
+    ]
+
+
+async def settle_unstarted_action(
+    db: AsyncSession,
+    action_id: str,
+    *,
+    tenant_id: int,
+    outcome: ToolActionState,
+    failure_disposition: ToolFailureDisposition | None = None,
+    auth_ref: str | None = None,
+    result_ref: Mapping[str, Any] | None = None,
+) -> bool:
+    """将尚未进入派发阶段（PREPARED / WAITING_APPROVAL / AUTHORIZED）的已入账动作显式结算为终态（FAILED + NOT_SENT 或 REJECTED）并释放已占预留额度。"""
+    if outcome not in (ToolActionState.FAILED, ToolActionState.REJECTED):
+        raise ValueError(f"未发出动作仅允许结算为 FAILED 或 REJECTED：{outcome}")
+    resolved_disposition = (
+        (failure_disposition or ToolFailureDisposition.NOT_SENT).value
+        if outcome == ToolActionState.FAILED
+        else None
+    )
+    action = await db.scalar(
+        select(RunToolAction)
+        .where(
+            RunToolAction.id == action_id,
+            RunToolAction.tenant_id == int(tenant_id),
+            RunToolAction.is_deleted == 0,
+        )
+        .execution_options(populate_existing=True)
+    )
+    if action is None or action.state not in UNSTARTED_ACTION_STATES:
+        return False
+    now = shanghai_now(naive=True)
+    values: dict[str, Any] = {
+        "state": outcome.value,
+        "failure_disposition": resolved_disposition,
+        "finished_at": now,
+        "version": action.version + 1,
+        "update_time": now,
+    }
+    if auth_ref is not None:
+        values["auth_ref"] = auth_ref
+    if result_ref is not None:
+        values["result_ref"] = dict(result_ref)
+    res = await db.execute(
+        update(RunToolAction)
+        .where(
+            RunToolAction.id == action.id,
+            RunToolAction.tenant_id == int(tenant_id),
+            RunToolAction.state.in_(UNSTARTED_ACTION_STATES),
+            RunToolAction.version == action.version,
+        )
+        .values(**values)
+        .execution_options(synchronize_session=False)
+    )
+    if res.rowcount != 1:
+        return False
+    await release_root_budget_action(
+        db,
+        run_id=action.run_id,
+        action_id=f"tool_action:{action.id}",
+    )
+    return True
 
 
 async def mark_action_waiting_approval(
@@ -342,6 +456,23 @@ def _run_matches_attempt(run: AgentRun | None, attempt: AttemptRef) -> bool:
     )
 
 
+async def _resolve_lineage_ids(db: AsyncSession, run_id: str) -> list[str]:
+    """沿 parent_run_id 链收集从当前运行到根运行的有序节点 ID（防环上限 16 跳）。"""
+    chain: list[str] = []
+    current_id = run_id
+    visited: set[str] = set()
+    for _ in range(16):
+        if current_id in visited:
+            break
+        visited.add(current_id)
+        chain.append(current_id)
+        parent_id = await db.scalar(select(AgentRun.parent_run_id).where(AgentRun.id == current_id))
+        if not parent_id:
+            break
+        current_id = str(parent_id)
+    return chain
+
+
 async def acquire_action_dispatch(
     db: AsyncSession,
     action_id: str,
@@ -349,25 +480,78 @@ async def acquire_action_dispatch(
     attempt: AttemptRef,
     auth_ref: str | None = None,
 ) -> RunToolAction:
-    """边界 3（发送前 CAS）：按确定锁序锁定根 Run、当前 Run 与 Action，复核仍在 RUNNING 且 Attempt 有效，再原子预留预算并转入 DISPATCHING。"""
-    root_id = await resolve_root_run_id(db, attempt.run_id)
-    lock_ids = sorted({root_id, attempt.run_id})
-    locked_runs = list(
-        (
-            await db.scalars(
-                select(AgentRun)
-                .where(AgentRun.id.in_(lock_ids))
-                .order_by(AgentRun.id.asc())
-                .with_for_update()
-                .execution_options(populate_existing=True)
+    """边界 3（发送前 CAS）：按升序锁序锁定完整监督链与当前 Run，锁内复核监督根一致（防并发转交 TOCTOU）、
+    仍在 RUNNING 且 Attempt 有效，再原子预留新根预算并转入 DISPATCHING。
+    """
+    run: AgentRun | None = None
+    root_run: AgentRun | None = None
+    for _ in range(8):
+        lineage_ids = await _resolve_lineage_ids(db, attempt.run_id)
+        candidate_root_id = lineage_ids[-1]
+        lock_ids = sorted(set(lineage_ids))
+        sp = await db.begin_nested()
+        try:
+            locked_runs = list(
+                (
+                    await db.scalars(
+                        select(AgentRun)
+                        .where(AgentRun.id.in_(lock_ids))
+                        .order_by(AgentRun.id.asc())
+                        .with_for_update()
+                        .execution_options(populate_existing=True)
+                    )
+                ).all()
             )
-        ).all()
-    )
-    runs_by_id = {r.id: r for r in locked_runs}
-    run = runs_by_id.get(attempt.run_id)
-    root_run = runs_by_id.get(root_id)
-    if not _run_matches_attempt(run, attempt) or root_run is None:
-        raise RunConflictError("运行已取消或执行世代已变更，拒绝取得本地派发权")
+            runs_by_id = {r.id: r for r in locked_runs}
+            current_run = runs_by_id.get(attempt.run_id)
+            if not _run_matches_attempt(current_run, attempt):
+                await sp.rollback()
+                raise RunConflictError("运行已取消或执行世代已变更，拒绝取得本地派发权")
+            fenced_id = await db.scalar(
+                select(AgentRun.id).where(
+                    *attempt_where_clauses(attempt),
+                    AgentRun.state == RunState.RUNNING,
+                    AgentRun.is_deleted == 0,
+                )
+            )
+            if fenced_id is None:
+                await sp.rollback()
+                raise RunConflictError("运行已取消或执行世代已变更，拒绝取得本地派发权")
+            # 锁内复核当前真实监督根及完整父链是否均处于本次锁集内且根未发生变化（防 PG16 并发转交跨连接 TOCTOU）
+            actual_root_id = await resolve_root_run_id(db, attempt.run_id)
+            chain_consistent = actual_root_id == candidate_root_id and actual_root_id in runs_by_id
+            if chain_consistent:
+                cursor_id: str | None = attempt.run_id
+                seen_nodes: set[str] = set()
+                while cursor_id is not None and cursor_id not in seen_nodes:
+                    seen_nodes.add(cursor_id)
+                    node = runs_by_id.get(cursor_id)
+                    if node is None:
+                        chain_consistent = False
+                        break
+                    if cursor_id == actual_root_id:
+                        if node.parent_run_id is not None:
+                            chain_consistent = False
+                        break
+                    cursor_id = node.parent_run_id
+                else:
+                    chain_consistent = False
+            if not chain_consistent:
+                # 监督根已因并发转交变更：回滚子事务释放旧锁序，下一轮按最新监督根升序加锁，杜绝反向加锁死锁
+                await sp.rollback()
+                continue
+            run = current_run
+            root_run = runs_by_id[actual_root_id]
+            await sp.commit()
+            break
+        except BaseException:
+            if sp.is_active:
+                await sp.rollback()
+            raise
+    else:
+        raise RunConflictError("监督根并发转交持续冲突，拒绝取得本地派发权")
+
+    assert run is not None and root_run is not None
     action = await db.scalar(
         select(RunToolAction)
         .where(
@@ -998,16 +1182,50 @@ async def _execute_governed_call(
             )
         )
 
+    async def _settle_precheck_unstarted(
+        outcome: ToolActionState,
+        *,
+        auth_ref: str | None = None,
+        result_ref: Mapping[str, Any] | None = None,
+    ) -> None:
+        if action_id is None:
+            return
+        with suppress(Exception):
+            async with sessions.begin() as pre_db:
+                pre_run = await pre_db.get(AgentRun, run_id)
+                if pre_run is not None:
+                    await settle_unstarted_action(
+                        pre_db,
+                        action_id,
+                        tenant_id=int(pre_run.tenant_id),
+                        outcome=outcome,
+                        failure_disposition=ToolFailureDisposition.NOT_SENT if outcome == ToolActionState.FAILED else None,
+                        auth_ref=auth_ref,
+                        result_ref=result_ref,
+                    )
+
     if active_skill_allowed is not None and tool_name in managed_tool_names and tool_name not in active_skill_allowed:
-        return ToolDenied(f"当前激活 Skill 的 allowed-tools 未授权调用工具 {tool_name}，本次未执行。")
+        denied_msg = f"当前激活 Skill 的 allowed-tools 未授权调用工具 {tool_name}，本次未执行。"
+        await _settle_precheck_unstarted(
+            ToolActionState.REJECTED,
+            auth_ref="policy:skill_allowed_tools",
+            result_ref={"content": denied_msg},
+        )
+        return ToolDenied(denied_msg)
     if spec is not None and spec.exclusive_scope == "turn" and batch_size > 1:
-        raise ToolFailed(
-            f"{tool_name} 禁止在同一轮与其他工具或重复调用并行执行。请先完成自动工具或在下一轮单独调用 {tool_name}。"
+        excl_msg = f"{tool_name} 禁止在同一轮与其他工具或重复调用并行执行。请先完成自动工具或在下一轮单独调用 {tool_name}。"
+        await _settle_precheck_unstarted(
+            ToolActionState.FAILED,
+            result_ref={"error": "exclusive_scope_violation", "content": excl_msg},
         )
+        raise ToolFailed(excl_msg)
     if spec is not None and spec.exclusive_scope == "action" and action_batch_size > 1:
-        raise ToolFailed(
-            f"{tool_name} 禁止在同一轮与其他执行类工具并行调用（允许与控制面工具同轮调用）。请单独调用 {tool_name}。"
+        excl_msg = f"{tool_name} 禁止在同一轮与其他执行类工具并行调用（允许与控制面工具同轮调用）。请单独调用 {tool_name}。"
+        await _settle_precheck_unstarted(
+            ToolActionState.FAILED,
+            result_ref={"error": "exclusive_scope_violation", "content": excl_msg},
         )
+        raise ToolFailed(excl_msg)
 
     tool_call_id = str(uuid5(NAMESPACE_URL, f"{run_id}:{call_id}"))
     auth_effect = spec.effect if spec is not None else ToolEffect.READ
@@ -1034,6 +1252,7 @@ async def _execute_governed_call(
     short_circuit_value: Any = None
     cached_unknown_block = False
     cached_failed_message: str | None = None
+    root_budget_error_payload: str | None = None
     async with sessions.begin() as db:
         run = await db.get(AgentRun, run_id)
         if run is None:
@@ -1301,7 +1520,16 @@ async def _execute_governed_call(
                     )
                     is not None
                 )
-                if existing_action is not None and candidate_attempt is not None and args_error is None:
+                if existing_action is not None and args_error is not None:
+                    await settle_unstarted_action(
+                        db,
+                        existing_action.id,
+                        tenant_id=int(run.tenant_id),
+                        outcome=ToolActionState.FAILED,
+                        failure_disposition=ToolFailureDisposition.NOT_SENT,
+                        result_ref={"error": ToolFeedbackFailure.INVALID_ARGUMENTS, "content": args_error.message},
+                    )
+                elif existing_action is not None and candidate_attempt is not None and args_error is None:
                     if approved_evidence is not None and call_id in approved_evidence:
                         dispatch_auth_ref = f"interrupt:{approved_evidence[call_id].interrupt_id}"
                     elif effective_decision is not None:
@@ -1318,27 +1546,36 @@ async def _execute_governed_call(
                             auth_ref=dispatch_auth_ref,
                         )
                     except RootBudgetExceededError as exc:
-                        raise ToolFailed(
-                            json.dumps(
-                                {
-                                    "error": "root_budget_exceeded",
-                                    "message": str(exc),
-                                    "retryable": False,
-                                },
-                                ensure_ascii=False,
-                            )
-                        ) from None
-                    dispatched_attempt = candidate_attempt
+                        root_budget_error_payload = json.dumps(
+                            {
+                                "error": "root_budget_exceeded",
+                                "message": str(exc),
+                                "retryable": False,
+                            },
+                            ensure_ascii=False,
+                        )
+                        await settle_unstarted_action(
+                            db,
+                            existing_action.id,
+                            tenant_id=int(run.tenant_id),
+                            outcome=ToolActionState.FAILED,
+                            failure_disposition=ToolFailureDisposition.NOT_SENT,
+                            result_ref={"error": "root_budget_exceeded", "content": root_budget_error_payload},
+                        )
+                    else:
+                        dispatched_attempt = candidate_attempt
             elif existing_action is not None:
-                await apply_action_approval_decision(
+                await settle_unstarted_action(
                     db,
                     existing_action.id,
                     tenant_id=int(run.tenant_id),
-                    approved=False,
+                    outcome=ToolActionState.REJECTED,
                     auth_ref=f"policy:{denied_decision.reason.value}",
                     result_ref={"content": build_auth_denial_json(denied_decision, display_name)},
                 )
 
+    if root_budget_error_payload is not None:
+        raise ToolFailed(root_budget_error_payload)
     if short_circuit_found:
         return short_circuit_value
     if cached_unknown_closed_by_id is not None:
@@ -1456,26 +1693,41 @@ async def _execute_governed_call(
         # 2) 若确无外部写副作用（如 ask_user / sleep_execution / approval），结算为 FAILED + NOT_SENT 并释放根预算预留。
         if action_id is not None and dispatched_attempt is not None:
             deferred_receipt: dict[str, Any] | None = None
+            deferred_kind: str | None = None
+            deferred_payload: dict[str, Any] | None = None
             if isinstance(deferred_exc, CallDeferred):
                 if tool_runtime is not None:
                     deferred_receipt = tool_runtime.deferred_side_effect_receipt()
-                if deferred_receipt is None and isinstance(deferred_exc.metadata, Mapping):
-                    meta_receipt = deferred_exc.metadata.get("side_effect_receipt")
-                    if isinstance(meta_receipt, Mapping) and meta_receipt:
-                        deferred_receipt = dict(meta_receipt)
+                if isinstance(deferred_exc.metadata, Mapping):
+                    if deferred_receipt is None:
+                        meta_receipt = deferred_exc.metadata.get("side_effect_receipt")
+                        if isinstance(meta_receipt, Mapping) and meta_receipt:
+                            deferred_receipt = dict(meta_receipt)
+                    raw_kind = deferred_exc.metadata.get("interrupt_kind")
+                    if isinstance(raw_kind, str) and raw_kind.strip():
+                        deferred_kind = raw_kind.strip()
+                    raw_payload = deferred_exc.metadata.get("payload")
+                    if isinstance(raw_payload, Mapping) and raw_payload:
+                        deferred_payload = dict(raw_payload)
             with suppress(Exception):
                 async with sessions.begin() as db:
                     if deferred_receipt is not None:
+                        deferred_result_ref: dict[str, Any] = {
+                            "deferred": type(deferred_exc).__name__,
+                            "requires_wait_interrupt": True,
+                            "receipt": deferred_receipt,
+                        }
+                        if deferred_kind:
+                            deferred_result_ref["interrupt_kind"] = deferred_kind
+                        if deferred_payload is not None:
+                            deferred_result_ref["wait_payload"] = deferred_payload
                         await complete_action_dispatch(
                             db,
                             action_id,
                             attempt=dispatched_attempt,
                             outcome=ToolActionState.SUCCEEDED,
                             external_receipt=deferred_receipt,
-                            result_ref={
-                                "deferred": type(deferred_exc).__name__,
-                                "receipt": deferred_receipt,
-                            },
+                            result_ref=deferred_result_ref,
                         )
                     else:
                         await complete_action_dispatch(

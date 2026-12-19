@@ -1,5 +1,6 @@
 from collections.abc import Mapping, Set as AbstractSet
 from contextlib import suppress
+from datetime import datetime, timedelta
 import json
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo
@@ -26,11 +27,13 @@ from app.models.run import AgentRun, AgentRunEvent, RunInterrupt
 from app.schemas.run import InterruptOut
 from app.services.artifacts.store import resolve_owned_artifact_names
 from app.services.auth.approvals import (
+    DEFAULT_ACTION_APPROVAL_TTL_SECONDS,
     ApprovalPolicyConflictError,
     ApprovedActionEvidence,
     prepare_session_grant,
     register_session_grant_event_recorder,
     save_session_grant,
+    validate_action_binding_expiry,
     verify_action_approval_evidence,
 )
 from app.services.auth.authorization import resolve_run_policy_facts
@@ -52,9 +55,28 @@ from app.services.runtime.lifecycle import (
     transition_run_state,
 )
 from app.services.tools.bindings import register_deferred_resume_formatter
-from app.services.tools.invocation import reconcile_unknown_action
+from app.services.tools.invocation import RECONCILIATION_ALLOWED_OUTCOMES, reconcile_unknown_action
 
 _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+
+
+def resolve_approval_interrupt_ttl_seconds(run_settings: RunRuntimeSettings | None = None) -> int:
+    """解析工具审批中断与动作绑定共享的统一 TTL（秒），确保 RunInterrupt.expires_at 与 binding.expires_at 严格同步。"""
+    raw = getattr(run_settings, "interrupt_ttl_seconds", None) if run_settings is not None else None
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+        return raw
+    return DEFAULT_ACTION_APPROVAL_TTL_SECONDS
+
+
+def compute_approval_interrupt_expiry(
+    run_settings: RunRuntimeSettings | None = None,
+    *,
+    now: datetime | None = None,
+) -> tuple[int, datetime]:
+    """返回 `(ttl_seconds, expires_at)`（精确到秒的上海时区时间戳），供 steps/recovery 同步写入绑定载荷与中断记录。"""
+    ttl = resolve_approval_interrupt_ttl_seconds(run_settings)
+    base = (now if now is not None else shanghai_now()).replace(microsecond=0)
+    return ttl, base + timedelta(seconds=ttl)
 
 
 class InterruptHandler(Protocol):
@@ -920,14 +942,24 @@ class ToolReconciliationInterruptHandler:
             tool_name = str(item.get("tool_name") or item.get("name") or "").strip()
             if not action_id or not call_id or not tool_name:
                 raise ValueError("待核对工具操作项缺少 action_id / call_id / tool_name")
+            args_digest = item.get("args_digest")
+            raw_summary = item.get("args_summary")
+            args_summary = (
+                raw_summary.strip()
+                if isinstance(raw_summary, str) and raw_summary.strip()
+                else (f"args_sha256:{str(args_digest)[:12]}" if isinstance(args_digest, str) and args_digest else "")
+            )
             normalized_actions.append(
                 {
                     "action_id": action_id,
                     "call_id": call_id,
+                    "name": tool_name,
                     "tool_name": tool_name,
                     "step_seq": int(item.get("step_seq") or 0),
                     "tool_version": item.get("tool_version"),
-                    "args_digest": item.get("args_digest"),
+                    "args_digest": args_digest,
+                    "args_summary": args_summary,
+                    "allowed_outcomes": list(RECONCILIATION_ALLOWED_OUTCOMES),
                     "recovery": item.get("recovery"),
                     "dispatch_epoch": item.get("dispatch_epoch"),
                     "dispatched_at": item.get("dispatched_at"),
@@ -937,7 +969,7 @@ class ToolReconciliationInterruptHandler:
         return {
             "committed_step_id": str(raw_payload.get("committed_step_id") or "").strip(),
             "actions": normalized_actions,
-            "reconciliation_options": ["confirm_succeeded", "confirm_not_executed", "close_unresolved"],
+            "reconciliation_options": list(RECONCILIATION_ALLOWED_OUTCOMES),
         }
 
     def event_details(self, interrupt_id: str, payload: dict, expires_at: str | None) -> dict:
@@ -1135,7 +1167,7 @@ class ToolApprovalInterruptHandler:
         actions = list((data.get("payload") or {}).get("actions") or [])
         candidate_scopes = (SessionApprovalScope.TOOL,) if run.space_id is not None else (SessionApprovalScope.TOOL, SessionApprovalScope.ALL)
         for scope in candidate_scopes:
-            with suppress(ValueError):
+            with suppress(ValueError, ApprovalPolicyConflictError):
                 await prepare_session_grant(db, run, actions, scope, run_settings=run_settings)
                 data["allowed_scopes"].append(scope)
         rids = [a["resource_id"] for a in actions if a.get("resource_id") is not None]
@@ -1176,7 +1208,22 @@ class ToolApprovalInterruptHandler:
         else:
             resolved = ["approve" if decision == InterruptDecision.APPROVE else "reject"] * len(actions)
         stop = decision in {InterruptDecision.REJECT, InterruptDecision.STOP} or "stop" in resolved
-        grant = await prepare_session_grant(db, run, actions, scope, run_settings=run_settings)
+        if interrupt.state == InterruptState.PENDING and not stop:
+            now_aware = shanghai_now()
+            for action, item_decision in zip(actions, resolved, strict=True):
+                if item_decision != "approve":
+                    continue
+                if not isinstance(action, Mapping):
+                    raise RunConflictError("审批动作绑定已过期或缺少有效期，请重新发起确认")
+                if "binding" in action:
+                    call_id = str(action.get("call_id") or "")
+                    ev = ApprovedActionEvidence.from_binding_dict(interrupt.id, call_id, action.get("binding"))
+                    if ev is None or not validate_action_binding_expiry(action.get("binding"), now=now_aware):
+                        raise RunConflictError("审批动作绑定已过期或缺少有效期，请重新发起确认")
+        try:
+            grant = await prepare_session_grant(db, run, actions, scope, run_settings=run_settings)
+        except ApprovalPolicyConflictError as exc:
+            raise RunConflictError(str(exc)) from exc
         return (InterruptState.CANCELLED if stop else InterruptState.RESOLVED), {"decision": decision, "decisions": resolved, "scope": str(scope)}, grant, stop
 
     async def apply_resolution(self, db: AsyncSession, run: AgentRun, grant: dict) -> None:
@@ -1268,10 +1315,23 @@ async def persist_interrupt(
     raw_payload: dict,
     *,
     ttl_seconds: int | None = None,
+    expires_at: datetime | str | None = None,
     run_settings: RunRuntimeSettings | None = None,
 ) -> RunInterrupt:
     handler = get_interrupt_handler(kind)
     payload = await handler.prepare_payload(db, run_id, checkpoint_id, raw_payload)
+    parsed_explicit_expires_at = parse_shanghai_naive_datetime(expires_at) if expires_at is not None else None
+    if parsed_explicit_expires_at is None and ttl_seconds is None and kind == InterruptKind.TOOL_APPROVAL:
+        for act in payload.get("actions") or ():
+            if isinstance(act, Mapping) and isinstance(act.get("binding"), Mapping):
+                parsed_from_binding = parse_shanghai_naive_datetime(act["binding"].get("expires_at"))
+                if parsed_from_binding is not None:
+                    parsed_explicit_expires_at = parsed_from_binding
+                    break
+    effective_ttl = ttl_seconds
+    if effective_ttl is None and parsed_explicit_expires_at is not None:
+        delta_s = int((parsed_explicit_expires_at - shanghai_now(naive=True)).total_seconds())
+        effective_ttl = max(1, delta_s)
     had_prev = "_interrupt_run_settings" in db.info
     prev_settings = db.info.get("_interrupt_run_settings")
     if run_settings is not None:
@@ -1285,7 +1345,7 @@ async def persist_interrupt(
             kind=kind,
             payload=payload,
             event_details_builder=handler.event_details,
-            ttl_seconds=ttl_seconds,
+            ttl_seconds=effective_ttl,
         )
     finally:
         if had_prev:
@@ -1293,6 +1353,9 @@ async def persist_interrupt(
         else:
             db.info.pop("_interrupt_run_settings", None)
     column_updated = False
+    if parsed_explicit_expires_at is not None and created.expires_at != parsed_explicit_expires_at:
+        created.expires_at = parsed_explicit_expires_at
+        column_updated = True
     if created.resume_at is None and payload.get("resume_at") is not None:
         parsed_resume = parse_shanghai_naive_datetime(payload.get("resume_at"))
         if parsed_resume is not None:

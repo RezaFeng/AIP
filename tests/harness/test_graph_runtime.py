@@ -468,14 +468,15 @@ async def test_native_detect_loops_strike_one_nudges_and_strike_two_fails(tmp_pa
         assert ok.state == RunState.COMPLETED
         assert not any("[系统防死循环提醒]" in extract_all_text(step) for step in await_model.seen_messages)
 
-        # 4) ABABAB 二步交替震荡触发 DetectLoops 并终止为 doom_loop_detected
+        # 4) ABABAB 二步交替震荡触发 DetectLoops 并终止为 doom_loop_detected（拉高停滞滑窗以独立验证 DetectLoops）
         osc_model = ScriptedChatModel(
             responses=[
                 ai_tool_calls([{"id": f"o{i}", "name": "tool_a" if i % 2 else "tool_b", "args": {"key": "k"}}])
-                for i in range(1, 10)
+                for i in range(1, 12)
             ],
         )
-        osc_failed = await execute_text_run(sessions, r_osc.id, osc_model, resolve_tools=resolve_tools)
+        osc_settings = AppSettings(run=RunRuntimeSettings(stagnation_window_steps=20, stagnation_strike2_window_steps=20))
+        osc_failed = await execute_text_run(sessions, r_osc.id, osc_model, resolve_tools=resolve_tools, settings=osc_settings)
         assert osc_failed.state == RunState.FAILED
         assert osc_failed.failure_code == RunRuntimeFailureReason.DOOM_LOOP
     finally:

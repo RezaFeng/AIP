@@ -85,6 +85,7 @@ from app.services.runtime.steps import (
     save_step_snapshot,
     set_run_execution_phase,
 )
+import app.services.tools.builtin.workspace as workspace_tools
 from app.services.tools.builtin.workspace import (
     UnrecoverableWorkspaceDeliverableError,
     publish_workspace_output_deliverables,
@@ -93,6 +94,7 @@ from app.services.tools.definitions import ToolCapacityError, ToolExecutionError
 from app.services.tools.invocation import (
     ToolExecutionTimeoutError,
     build_reconciliation_action_item,
+    list_run_non_settled_actions,
     list_run_unresolved_actions,
 )
 
@@ -141,6 +143,13 @@ async def complete_run(
     run = await db.get(AgentRun, run_id)
     if run is None:
         raise RunNotFoundError("运行不存在")
+    non_settled_actions = await list_run_non_settled_actions(
+        db,
+        tenant_id=int(run.tenant_id),
+        run_id=run_id,
+    )
+    if non_settled_actions:
+        raise RunConflictError("存在未结算或未确认的工具操作记录，拒绝提交任务成功终态")
     expected_cp: str | None | EllipsisType = ...
     if effective_checkpoint_id is not None:
         snap_exists = await db.scalar(
@@ -685,12 +694,12 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
                     )
                 ).all()
             )
-            pending_unresolved = await list_run_unresolved_actions(
+            non_settled = await list_run_non_settled_actions(
                 db,
                 tenant_id=ctx.attempt.tenant_id,
                 run_id=ctx.run_id,
             )
-            pending_unresolved_ids = {act.id for act in pending_unresolved}
+            non_settled_ids = {act.id for act in non_settled}
             resolved_actions_tuple = tuple(
                 {
                     "action_id": act.id,
@@ -699,11 +708,11 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
                     "step_seq": int(act.step_seq),
                 }
                 for act in all_run_actions
-                if act.id not in pending_unresolved_ids
+                if act.id not in non_settled_ids
             )
             unresolved_effects_tuple = tuple(
                 build_reconciliation_action_item(act)
-                for act in pending_unresolved
+                for act in non_settled
             )
             final_payload = FinalResult(
                 answer=final_text,
@@ -733,6 +742,31 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
             )
             await record_model_availability(db, ctx.catalog_model, failure=None, available=True)
         signals = pop_post_commit_signals(db)
+    if final_result is not None and final_result.state == RunState.COMPLETED:
+        commit_isolated_fn = getattr(workspace_tools, "commit_completed_isolated_workspace_outputs", None)
+        if callable(commit_isolated_fn):
+            declared_output_paths = [
+                str(item["source_path"])
+                for item in staged_deliverables
+                if isinstance(item, Mapping) and isinstance(item.get("source_path"), str) and item["source_path"].strip()
+            ]
+            try:
+                await commit_isolated_fn(
+                    ctx.sessions,
+                    ctx.run_id,
+                    expected_checkpoint_id=outcome.checkpoint_id,
+                    declared_output_paths=declared_output_paths,
+                    workspace_or_caps=ctx.resolved_toolset.capabilities,
+                    attempt=ctx.attempt,
+                    settings=ctx.settings,
+                )
+            except Exception as exc:
+                logger.opt(exception=exc).warning(
+                    "隔离子代理终态输出提交至父工作区失败 run_id={} checkpoint_id={} err={}",
+                    ctx.run_id,
+                    outcome.checkpoint_id,
+                    type(exc).__name__,
+                )
     await notify_run_event(ctx.run_id, terminal=True, redis_enabled=ctx.settings.run.redis_enabled)
     if signals:
         await flush_post_commit_signals(ctx.sessions, signals, redis_enabled=ctx.settings.run.redis_enabled)

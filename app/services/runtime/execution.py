@@ -599,6 +599,8 @@ async def run_loop(
                 metadata=ctx.runtime_config.snapshot_metadata(),
                 tenant_id=ctx.attempt.tenant_id,
             )
+            raw_ttl = pending.get("ttl_seconds")
+            raw_expires = pending.get("expires_at")
             created_interrupt = await persist_interrupt(
                 db,
                 ctx.run_id,
@@ -606,6 +608,8 @@ async def run_loop(
                 snap.id,
                 pending_kind,
                 raw_payload,
+                ttl_seconds=int(raw_ttl) if isinstance(raw_ttl, int) and not isinstance(raw_ttl, bool) and raw_ttl > 0 else None,
+                expires_at=raw_expires if isinstance(raw_expires, str) and raw_expires.strip() else None,
                 run_settings=ctx.settings.run,
             )
             if pending_kind == InterruptKind.TOOL_APPROVAL:

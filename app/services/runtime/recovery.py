@@ -5,14 +5,16 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass, replace
+from datetime import datetime
 from enum import StrEnum
+import json
 from typing import Any
 
 from loguru import logger
 from pydantic_ai import RunContext as AgentRunContext, ToolDenied
-from pydantic_ai.exceptions import ModelRetry, ToolFailed
+from pydantic_ai.exceptions import CallDeferred, ModelRetry, ToolFailed
 from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
@@ -84,10 +86,16 @@ from app.services.runtime.contracts import (
     StepCursor as StepCursor,
     UnsupportedCursorVersionError as UnsupportedCursorVersionError,
     decode_step_cursor_payload as decode_step_cursor_payload,
+    iter_interrupt_persisted_listeners,
     iter_run_source_extraction_listeners,
 )
 from app.services.runtime.finalization import emit_run_sources, extract_plain_text_input, finish_interrupted
-from app.services.runtime.interrupts import format_ask_user_resolution_text, get_interrupt_handler, persist_interrupt
+from app.services.runtime.interrupts import (
+    compute_approval_interrupt_expiry,
+    format_ask_user_resolution_text,
+    get_interrupt_handler,
+    persist_interrupt,
+)
 from app.services.runtime.steps import (
     PreparedExecution,
     RunExecutionContext,
@@ -97,16 +105,18 @@ from app.services.runtime.steps import (
     load_step_snapshot,
     save_step_snapshot,
 )
-from app.services.tools.bindings import ResolvedToolset, ToolSpec
+from app.services.tools.bindings import ResolvedToolset, ToolSpec, format_deferred_resume_result
 from app.services.tools.execution import RunPlanStore
 from app.services.tools.invocation import (
     IDEMPOTENT_DEDUP_WINDOW_SECONDS,
+    UNSTARTED_ACTION_STATES,
     build_reconciliation_action_item,
     list_step_tool_actions,
     mark_action_waiting_approval,
     mark_dispatching_action_unknown,
     reopen_idempotent_action_for_retry,
     run_governed_tool_call,
+    settle_unstarted_action,
 )
 
 
@@ -848,8 +858,14 @@ async def _pause_recovery_interrupt(
     kind: InterruptKind,
     raw_payload: dict[str, Any],
     extra_pending: Mapping[str, Any] | None = None,
+    ttl_seconds: int | None = None,
+    expires_at: datetime | str | None = None,
 ) -> AgentRun:
     pending: dict[str, Any] = {"kind": kind.value, "raw_payload": dict(raw_payload), **(dict(extra_pending) if extra_pending else {})}
+    if ttl_seconds is not None:
+        pending["ttl_seconds"] = ttl_seconds
+    if expires_at is not None:
+        pending["expires_at"] = expires_at.isoformat() if isinstance(expires_at, datetime) else str(expires_at)
     state.cursor = StepCursor(
         phase=CursorPhase.WAITING,
         wait_interrupt_kind=kind.value,
@@ -878,6 +894,8 @@ async def _pause_recovery_interrupt(
             snap.id,
             kind,
             raw_payload,
+            ttl_seconds=ttl_seconds,
+            expires_at=expires_at,
             run_settings=ctx.settings.run,
         )
         if kind == InterruptKind.TOOL_APPROVAL:
@@ -896,6 +914,111 @@ async def _pause_recovery_interrupt(
         await flush_post_commit_signals(ctx.sessions, signals, redis_enabled=ctx.settings.run.redis_enabled)
     assert paused_run is not None
     return paused_run
+
+
+def _safe_tool_call_args_dict(tc: ToolCallPart) -> tuple[dict[str, Any] | None, str | None]:
+    """安全反序列化工具调用参数为字典；若 JSON 损坏或非对象则返回错误描述而不崩溃。"""
+    try:
+        parsed = tc.args_as_dict()
+    except Exception as exc:
+        return None, f"工具参数反序列化失败，未执行：{exc}"
+    if not isinstance(parsed, Mapping):
+        return None, "工具参数不是合法的 JSON 对象，未执行。"
+    return dict(parsed), None
+
+
+def _extract_deferred_delegation_info(
+    act: RunToolAction,
+    *,
+    fallback_tool_name: str,
+) -> tuple[list[str], str, str, dict[str, Any] | None]:
+    """从 CallDeferred 台账的 external_receipt / result_ref 中提取子任务列表与委派等待配置。"""
+    result_ref: Mapping[str, Any] = act.result_ref if isinstance(act.result_ref, Mapping) else {}
+    ext_receipt: Mapping[str, Any] = act.external_receipt if isinstance(act.external_receipt, Mapping) else {}
+    raw_wp = result_ref.get("wait_payload")
+    wait_payload: Mapping[str, Any] = raw_wp if isinstance(raw_wp, Mapping) else {}
+    raw_rr = result_ref.get("receipt")
+    ref_receipt: Mapping[str, Any] = raw_rr if isinstance(raw_rr, Mapping) else {}
+    raw_child_ids = (
+        ext_receipt.get("child_run_ids")
+        or ref_receipt.get("child_run_ids")
+        or wait_payload.get("child_run_ids")
+        or ()
+    )
+    child_ids = (
+        list(dict.fromkeys(str(cid).strip() for cid in raw_child_ids if isinstance(cid, str) and cid.strip()))
+        if isinstance(raw_child_ids, (list, tuple))
+        else []
+    )
+    raw_wait_mode = str(wait_payload.get("wait_mode") or "all").strip()
+    wait_mode = raw_wait_mode if raw_wait_mode in {"all", "any"} else "all"
+    tool_name = str(
+        wait_payload.get("tool_name")
+        or ext_receipt.get("tool_name")
+        or ref_receipt.get("tool_name")
+        or fallback_tool_name
+    ).strip()
+    raw_map_config = wait_payload.get("map_config")
+    map_config = dict(raw_map_config) if isinstance(raw_map_config, Mapping) else None
+    return child_ids, wait_mode, tool_name, map_config
+
+
+async def _load_terminal_child_delegation_result(
+    db: AsyncSession,
+    *,
+    child_runs: Mapping[str, AgentRun],
+    deliver_ids: Sequence[str],
+    pending_ids: Sequence[str],
+    delegation_payload: Mapping[str, Any],
+) -> str:
+    """加载已全部终态的子任务真实回复并按标准委派返回格式构造工具回执。"""
+    answer_by_run: dict[str, str] = {}
+    if deliver_ids:
+        msg_rows = (
+            await db.execute(
+                select(AgentRunMessage.run_id, AgentRunMessage.content)
+                .where(
+                    AgentRunMessage.run_id.in_(list(deliver_ids)),
+                    AgentRunMessage.role == MessageRole.ASSISTANT,
+                    AgentRunMessage.is_deleted == 0,
+                )
+                .order_by(AgentRunMessage.id.asc())
+            )
+        ).all()
+        for rid, content in msg_rows:
+            if isinstance(content, str):
+                answer_by_run[str(rid)] = content
+
+    results: list[dict[str, Any]] = []
+    for cid in deliver_ids:
+        child = child_runs.get(cid)
+        if child is None:
+            continue
+        item: dict[str, Any] = {
+            "run_id": child.id,
+            "thread_id": child.thread_id,
+            "agent_id": child.agent_id,
+            "name": child.display_name or f"子代理 #{child.id[:8]}",
+            "task": child.display_name or "",
+            "state": str(child.state),
+            "answer": answer_by_run.get(child.id, ""),
+        }
+        if child.failure_code:
+            item["failure_code"] = child.failure_code
+        results.append(item)
+
+    wait_mode = str(delegation_payload.get("wait_mode") or "all")
+    resolution: dict[str, Any] = {
+        "decision": "resolve",
+        "wait_mode": wait_mode,
+        "results": results,
+        "pending_run_ids": list(pending_ids),
+    }
+    with suppress(ValueError, KeyError):
+        return format_deferred_resume_result(InterruptKind.DELEGATION, delegation_payload, resolution)
+    if wait_mode == "any" or pending_ids:
+        return json.dumps({"wait": wait_mode, "results": results, "pending_run_ids": list(pending_ids)}, ensure_ascii=False)
+    return json.dumps(results, ensure_ascii=False)
 
 
 async def _recover_planned_tool_step(
@@ -1009,9 +1132,11 @@ async def _recover_planned_tool_step(
     by_call_id: dict[str, RunToolAction] = {a.tool_call_id: a for a in step_actions}
     resolved_parts: dict[str, ToolReturnPart] = {}
     retry_items: list[tuple[ToolCallPart, ToolSpec | None, str | None, bool]] = []
+    deferred_delegations: list[tuple[ToolCallPart, RunToolAction, list[str], str, str, dict[str, Any] | None]] = []
     unknown_actions: list[RunToolAction] = []
     idempotent_to_reopen: list[str] = []
     dispatching_to_unknown: list[tuple[str, str]] = []
+    unstarted_to_settle: list[tuple[str, ToolActionState, ToolFailureDisposition | None, str | None, dict[str, Any]]] = []
     now = shanghai_now(naive=True)
 
     for idx, tc in enumerate(last_resp.tool_calls):
@@ -1041,17 +1166,28 @@ async def _recover_planned_tool_step(
         reconciliation = ext_receipt.get("reconciliation") if isinstance(ext_receipt.get("reconciliation"), Mapping) else None
 
         if act.state == ToolActionState.SUCCEEDED.value:
-            resolved_parts[tc.tool_call_id] = ToolReturnPart(
-                tool_name=tc.tool_name,
-                content=result_ref.get("content", ""),
-                tool_call_id=tc.tool_call_id,
-                outcome="success",
-                metadata={
-                    **(dict(result_ref["metadata"]) if isinstance(result_ref.get("metadata"), Mapping) else {}),
-                    "reused_from_ledger": True,
-                    "action_id": act.id,
-                },
+            is_deferred_wait = (
+                result_ref.get("deferred") == "CallDeferred"
+                or bool(result_ref.get("requires_wait_interrupt"))
             )
+            if is_deferred_wait:
+                child_ids, wait_mode, del_tool_name, map_config = _extract_deferred_delegation_info(
+                    act,
+                    fallback_tool_name=resolved_name,
+                )
+                deferred_delegations.append((tc, act, child_ids, wait_mode, del_tool_name, map_config))
+            else:
+                resolved_parts[tc.tool_call_id] = ToolReturnPart(
+                    tool_name=tc.tool_name,
+                    content=result_ref.get("content", ""),
+                    tool_call_id=tc.tool_call_id,
+                    outcome="success",
+                    metadata={
+                        **(dict(result_ref["metadata"]) if isinstance(result_ref.get("metadata"), Mapping) else {}),
+                        "reused_from_ledger": True,
+                        "action_id": act.id,
+                    },
+                )
         elif act.state == ToolActionState.REJECTED.value:
             resolved_parts[tc.tool_call_id] = ToolReturnPart(
                 tool_name=tc.tool_name,
@@ -1186,10 +1322,82 @@ async def _recover_planned_tool_step(
             extra_pending={"committed_step_id": source_step_id},
         )
 
+    # 5b) 同步委派（CallDeferred）台账已落 SUCCEEDED 但在等待快照落盘前崩溃 -> 绝不补空字符串提前唤醒模型！
+    if deferred_delegations:
+        for tc, act, child_ids, wait_mode, del_tool_name, map_config in deferred_delegations:
+            effective_child_ids = list(child_ids)
+            async with ctx.sessions() as db:
+                if not effective_child_ids:
+                    fallback_rows = (
+                        await db.scalars(
+                            select(AgentRun.id)
+                            .where(
+                                AgentRun.parent_run_id == ctx.run_id,
+                                AgentRun.is_deleted == 0,
+                            )
+                            .order_by(AgentRun.create_time.asc(), AgentRun.id.asc())
+                        )
+                    ).all()
+                    effective_child_ids = [str(cid) for cid in fallback_rows if cid]
+                if not effective_child_ids:
+                    resolved_parts[tc.tool_call_id] = ToolReturnPart(
+                        tool_name=tc.tool_name,
+                        content="同步委派缺少已落库的子任务回执，拒绝伪造空成功响应。",
+                        tool_call_id=tc.tool_call_id,
+                        outcome="failed",
+                        metadata={"is_error": True, "reused_from_ledger": True, "action_id": act.id},
+                    )
+                    continue
+                child_runs = {
+                    item.id: item
+                    for item in (
+                        await db.scalars(
+                            select(AgentRun).where(AgentRun.id.in_(effective_child_ids))
+                        )
+                    ).all()
+                }
+                terminal_ids = [cid for cid in effective_child_ids if cid in child_runs and child_runs[cid].state in TERMINAL_STATES]
+                pending_ids = [cid for cid in effective_child_ids if cid not in child_runs or child_runs[cid].state not in TERMINAL_STATES]
+                all_ready = bool(terminal_ids) if wait_mode == "any" else (len(terminal_ids) == len(effective_child_ids) and not pending_ids)
+                delegation_payload: dict[str, Any] = {
+                    "child_run_ids": effective_child_ids,
+                    "wait_mode": wait_mode,
+                    "tool_call_id": tc.tool_call_id,
+                    "tool_name": del_tool_name,
+                }
+                if map_config is not None:
+                    delegation_payload["map_config"] = map_config
+                if all_ready and not (del_tool_name == "map_subagents" and iter_interrupt_persisted_listeners()):
+                    deliver_ids = terminal_ids if wait_mode == "any" else effective_child_ids
+                    real_content = await _load_terminal_child_delegation_result(
+                        db,
+                        child_runs=child_runs,
+                        deliver_ids=deliver_ids,
+                        pending_ids=pending_ids,
+                        delegation_payload=delegation_payload,
+                    )
+                    resolved_parts[tc.tool_call_id] = ToolReturnPart(
+                        tool_name=tc.tool_name,
+                        content=real_content,
+                        tool_call_id=tc.tool_call_id,
+                        outcome="success",
+                        metadata={"reused_from_ledger": True, "recovered_delegation": True, "action_id": act.id},
+                    )
+                    continue
+            # 尚有未终态子任务（或需由已注册委派监听器完成 map 聚合）：重建并挂起 DELEGATION 等待中断，绝不重复派生子任务
+            return await _pause_recovery_interrupt(
+                ctx,
+                base_snap=base_snap,
+                state=state,
+                kind=InterruptKind.DELEGATION,
+                raw_payload=delegation_payload,
+                extra_pending={"deferred_call": {"tool_call_id": tc.tool_call_id, "tool_name": tc.tool_name}},
+            )
+
     # 6) 逐项复核授权并仅执行可重试项（已定态项绝不重复执行）
     if retry_items:
-        approval_needed: list[tuple[ToolCallPart, ToolSpec | None, str | None]] = []
-        executable_items: list[tuple[ToolCallPart, ToolSpec | None, str | None, bool]] = []
+        approval_needed: list[tuple[ToolCallPart, ToolSpec | None, str | None, dict[str, Any]]] = []
+        executable_items: list[tuple[ToolCallPart, ToolSpec | None, str | None, bool, dict[str, Any]]] = []
         async with ctx.sessions() as db:
             current_run = await db.get(AgentRun, ctx.run_id)
             if current_run is None:
@@ -1204,13 +1412,45 @@ async def _recover_planned_tool_step(
                 return await finish_interrupted(
                     ctx.sessions, ctx.run_id, ctx.attempt, "agent_access_revoked", redis_enabled=ctx.settings.run.redis_enabled
                 )
+            parsed_args, args_err_msg = _safe_tool_call_args_dict(tc)
+            if parsed_args is None:
+                err_text = args_err_msg or "工具参数反序列化失败，未执行。"
+                if act_id is not None:
+                    unstarted_to_settle.append(
+                        (
+                            act_id,
+                            ToolActionState.FAILED,
+                            ToolFailureDisposition.NOT_SENT,
+                            None,
+                            {"error": "invalid_arguments", "content": err_text, "tool_name": resolved_name},
+                        )
+                    )
+                resolved_parts[tc.tool_call_id] = ToolReturnPart(
+                    tool_name=tc.tool_name,
+                    content=err_text,
+                    tool_call_id=tc.tool_call_id,
+                    outcome="failed",
+                    metadata={"is_error": True},
+                )
+                continue
             if spec is not None:
                 live_dec = compose_tool_authorization(spec.definition, principal=principal, facts=live_facts)
                 eff_dec = tighten_authorization_decisions(spec.decision, live_dec)
                 if eff_dec.is_denied:
+                    denial_content = build_auth_denial_json(eff_dec, spec.display_name or resolved_name)
+                    if act_id is not None:
+                        unstarted_to_settle.append(
+                            (
+                                act_id,
+                                ToolActionState.REJECTED,
+                                None,
+                                f"policy:{eff_dec.reason.value}",
+                                {"error": eff_dec.reason.value, "content": denial_content, "tool_name": resolved_name},
+                            )
+                        )
                     resolved_parts[tc.tool_call_id] = ToolReturnPart(
                         tool_name=tc.tool_name,
-                        content=build_auth_denial_json(eff_dec, spec.display_name or resolved_name),
+                        content=denial_content,
                         tool_call_id=tc.tool_call_id,
                         outcome="denied",
                         metadata={"is_error": True},
@@ -1220,19 +1460,40 @@ async def _recover_planned_tool_step(
                     not already_authorized and resolved_name not in live_session_allowed
                 )
                 if needs_approval:
-                    approval_needed.append((tc, spec, act_id))
+                    approval_needed.append((tc, spec, act_id, parsed_args))
                     continue
-            executable_items.append((tc, spec, act_id, already_authorized))
+            executable_items.append((tc, spec, act_id, already_authorized, parsed_args))
+
+        if unstarted_to_settle:
+            async with ctx.sessions.begin() as db:
+                for settle_act_id, outcome_state, disp, auth_ref_val, res_ref_val in unstarted_to_settle:
+                    await settle_unstarted_action(
+                        db,
+                        settle_act_id,
+                        tenant_id=ctx.attempt.tenant_id,
+                        outcome=outcome_state,
+                        failure_disposition=disp,
+                        auth_ref=auth_ref_val,
+                        result_ref=res_ref_val,
+                    )
+            unstarted_to_settle.clear()
 
         if approval_needed:
+            ttl_seconds, interrupt_expires_at = compute_approval_interrupt_expiry(ctx.settings.run)
             approval_actions: list[dict[str, Any]] = []
-            for tc, spec, act_id in approval_needed:
+            for tc, spec, act_id, parsed_args in approval_needed:
                 resolved_name = tool_aliases.get(tc.tool_name, tc.tool_name)
-                norm_args, _, _ = canonicalize_tool_arguments(tc.args_as_dict())
+                norm_args, _, _ = canonicalize_tool_arguments(parsed_args)
                 entry: dict[str, Any] = {
                     "name": resolved_name,
                     "call_id": tc.tool_call_id,
-                    "binding": build_action_binding_payload(spec, principal=principal, args=norm_args, tool_name=resolved_name),
+                    "binding": build_action_binding_payload(
+                        spec,
+                        principal=principal,
+                        args=norm_args,
+                        tool_name=resolved_name,
+                        expires_at=interrupt_expires_at,
+                    ),
                 }
                 if act_id:
                     entry["action_id"] = act_id
@@ -1247,6 +1508,8 @@ async def _recover_planned_tool_step(
                 state=state,
                 kind=InterruptKind.TOOL_APPROVAL,
                 raw_payload={"actions": approval_actions},
+                ttl_seconds=ttl_seconds,
+                expires_at=interrupt_expires_at,
             )
 
         sem = asyncio.Semaphore(ctx.settings.run.tool_call_concurrency)
@@ -1254,13 +1517,24 @@ async def _recover_planned_tool_step(
         retry_unknowns: list[RunToolAction] = []
         base_recovery_ctx = _build_recovery_run_context(ctx)
         async with _RecoveryToolInvoker(ctx.resolved_toolset, base_ctx=base_recovery_ctx) as invoker:
-            for tc, spec, act_id, already_authorized in executable_items:
+            for tc, spec, act_id, already_authorized, parsed_args in executable_items:
                 resolved_name = tool_aliases.get(tc.tool_name, tc.tool_name)
                 invoke_handler = await invoker.resolve(resolved_name, tc.tool_name, tool_call_id=tc.tool_call_id)
                 if invoke_handler is None:
+                    unavailable_msg = f"工具 {resolved_name} 当前不可用，未执行。"
+                    if act_id is not None:
+                        unstarted_to_settle.append(
+                            (
+                                act_id,
+                                ToolActionState.FAILED,
+                                ToolFailureDisposition.NOT_SENT,
+                                None,
+                                {"error": "tool_unavailable", "content": unavailable_msg, "tool_name": resolved_name},
+                            )
+                        )
                     resolved_parts[tc.tool_call_id] = ToolReturnPart(
                         tool_name=tc.tool_name,
-                        content=f"工具 {resolved_name} 当前不可用，未执行。",
+                        content=unavailable_msg,
                         tool_call_id=tc.tool_call_id,
                         outcome="failed",
                         metadata={"is_error": True},
@@ -1276,7 +1550,7 @@ async def _recover_planned_tool_step(
                         lease_token=ctx.lease_token,
                         settings=ctx.settings,
                         call=tc,
-                        args=tc.args_as_dict(),
+                        args=parsed_args,
                         handler=invoke_handler,
                         spec=spec,
                         active_skill_allowed=None,
@@ -1290,6 +1564,21 @@ async def _recover_planned_tool_step(
                         action_batch_size=len(last_resp.tool_calls),
                         control_plane=False,
                     )
+                except CallDeferred as deferred_exc:
+                    meta = deferred_exc.metadata if isinstance(deferred_exc.metadata, Mapping) else {}
+                    raw_kind = str(meta.get("interrupt_kind") or "")
+                    if raw_kind:
+                        defer_kind = InterruptKind(raw_kind)
+                        defer_payload = {k: v for k, v in (meta.get("payload") or {}).items() if k != "kind"}
+                        return await _pause_recovery_interrupt(
+                            ctx,
+                            base_snap=base_snap,
+                            state=state,
+                            kind=defer_kind,
+                            raw_payload=defer_payload,
+                            extra_pending={"deferred_call": {"tool_call_id": tc.tool_call_id, "tool_name": tc.tool_name}},
+                        )
+                    raise
                 except ToolFailed as tf_exc:
                     if act_id is not None:
                         async with ctx.sessions() as db:
@@ -1297,6 +1586,16 @@ async def _recover_planned_tool_step(
                         if checked is not None and checked.state == ToolActionState.UNKNOWN.value:
                             retry_unknowns.append(checked)
                             continue
+                        if checked is not None and checked.state in UNSTARTED_ACTION_STATES:
+                            unstarted_to_settle.append(
+                                (
+                                    act_id,
+                                    ToolActionState.FAILED,
+                                    ToolFailureDisposition.NOT_SENT,
+                                    None,
+                                    {"error": "tool_failed_before_dispatch", "content": str(tf_exc), "tool_name": resolved_name},
+                                )
+                            )
                     resolved_parts[tc.tool_call_id] = ToolReturnPart(
                         tool_name=tc.tool_name,
                         content=str(tf_exc),
@@ -1306,6 +1605,19 @@ async def _recover_planned_tool_step(
                     )
                     continue
                 except ModelRetry as mr_exc:
+                    if act_id is not None:
+                        async with ctx.sessions() as db:
+                            checked = await db.get(RunToolAction, act_id)
+                        if checked is not None and checked.state in UNSTARTED_ACTION_STATES:
+                            unstarted_to_settle.append(
+                                (
+                                    act_id,
+                                    ToolActionState.FAILED,
+                                    ToolFailureDisposition.NOT_SENT,
+                                    None,
+                                    {"error": "model_retry_before_dispatch", "content": mr_exc.message, "tool_name": resolved_name},
+                                )
+                            )
                     resolved_parts[tc.tool_call_id] = ToolReturnPart(
                         tool_name=tc.tool_name,
                         content=mr_exc.message,
@@ -1316,6 +1628,19 @@ async def _recover_planned_tool_step(
                     continue
 
                 if isinstance(raw_out, ToolDenied):
+                    if act_id is not None:
+                        async with ctx.sessions() as db:
+                            checked = await db.get(RunToolAction, act_id)
+                        if checked is not None and checked.state in UNSTARTED_ACTION_STATES:
+                            unstarted_to_settle.append(
+                                (
+                                    act_id,
+                                    ToolActionState.REJECTED,
+                                    None,
+                                    None,
+                                    {"error": "tool_denied", "content": raw_out.message, "tool_name": resolved_name},
+                                )
+                            )
                     resolved_parts[tc.tool_call_id] = ToolReturnPart(
                         tool_name=tc.tool_name,
                         content=raw_out.message,
@@ -1339,6 +1664,20 @@ async def _recover_planned_tool_step(
                         tool_call_id=tc.tool_call_id,
                         outcome="success",
                     )
+
+        if unstarted_to_settle:
+            async with ctx.sessions.begin() as db:
+                for settle_act_id, outcome_state, disp, auth_ref_val, res_ref_val in unstarted_to_settle:
+                    await settle_unstarted_action(
+                        db,
+                        settle_act_id,
+                        tenant_id=ctx.attempt.tenant_id,
+                        outcome=outcome_state,
+                        failure_disposition=disp,
+                        auth_ref=auth_ref_val,
+                        result_ref=res_ref_val,
+                    )
+            unstarted_to_settle.clear()
 
         if retry_unknowns:
             raw_payload = {

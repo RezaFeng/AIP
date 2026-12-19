@@ -106,6 +106,7 @@ class _FakeRemoteMcpToolset(AbstractToolset[Any]):
         return f"mcp-ok:{name}:{tool_args.get('title', '')}"
 
 
+@pytest.mark.slow
 @pytest.mark.anyio
 async def test_recover_planned_tool_step_executes_filesystem_shell_and_renamed_mcp_tools(tmp_path: Path) -> None:
     """审计问题 #1：TOOL_PLANNED 恢复重试必须能定位并执行 FileSystem、Shell 与 RenamedToolset(MCPToolset) 工具，且台账正常结算为 SUCCEEDED。"""
@@ -268,6 +269,7 @@ async def test_recover_planned_tool_step_executes_filesystem_shell_and_renamed_m
         await engine.dispose()
 
 
+@pytest.mark.slow
 @pytest.mark.anyio
 async def test_prepare_run_context_rollback_emits_zero_dirty_broadcasts_and_releases_claim_lock_before_toolset(
     tmp_path: Path,

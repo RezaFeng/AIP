@@ -91,6 +91,7 @@ __all__ = [
     "unregister_approval_policy_store",
     "unregister_approval_webhook_listener",
     "unregister_session_grant_provider",
+    "validate_action_binding_expiry",
     "verify_action_approval_evidence",
 ]
 
@@ -1371,6 +1372,31 @@ class ApprovedActionEvidence:
         )
 
 
+def validate_action_binding_expiry(
+    binding: Any,
+    *,
+    now: datetime | None = None,
+) -> bool:
+    """校验审批动作绑定载荷是否包含合法且未过期的 expires_at（缺字段、格式错误或已过期均返回 False）。"""
+    if not isinstance(binding, Mapping):
+        return False
+    raw_exp = binding.get("expires_at")
+    if not isinstance(raw_exp, str) or not raw_exp.strip():
+        return False
+    try:
+        cleaned = raw_exp.strip()
+        exp_str = cleaned[:-1] + "+00:00" if cleaned.endswith(("Z", "z")) else cleaned
+        exp_dt = datetime.fromisoformat(exp_str)
+        cur = now if now is not None else shanghai_now()
+        if exp_dt.tzinfo is None:
+            exp_dt = exp_dt.replace(tzinfo=_SHANGHAI_TZ)
+        if cur.tzinfo is None:
+            cur = cur.replace(tzinfo=_SHANGHAI_TZ)
+        return exp_dt > cur
+    except ValueError:
+        return False
+
+
 def verify_action_approval_evidence(
     evidence: ApprovedActionEvidence,
     *,
@@ -1404,22 +1430,7 @@ def verify_action_approval_evidence(
         expected_cred = live_binding.credential_ref if live_binding.credential_ref is not None else f"principal:{principal.effective_principal_id}"
         if evidence.credential_ref != expected_cred:
             return False
-    if evidence.expires_at is None or not evidence.expires_at.strip():
-        return False
-    try:
-        raw_exp = evidence.expires_at.strip()
-        exp_str = raw_exp[:-1] + "+00:00" if raw_exp.endswith(("Z", "z")) else raw_exp
-        exp_dt = datetime.fromisoformat(exp_str)
-        cur = now if now is not None else shanghai_now()
-        if exp_dt.tzinfo is None:
-            exp_dt = exp_dt.replace(tzinfo=_SHANGHAI_TZ)
-        if cur.tzinfo is None:
-            cur = cur.replace(tzinfo=_SHANGHAI_TZ)
-        if exp_dt <= cur:
-            return False
-    except ValueError:
-        return False
-    return True
+    return validate_action_binding_expiry({"expires_at": evidence.expires_at}, now=now)
 
 
 _GrantFn = Callable[[AsyncSession, AgentRun, RunRuntimeSettings], Awaitable[dict[str, dict]]]
@@ -1587,6 +1598,10 @@ async def prepare_session_grant(
 ) -> dict:
     if scope == SessionApprovalScope.ONCE:
         return {}
+    for action in actions:
+        if isinstance(action, Mapping) and "binding" in action:
+            if not validate_action_binding_expiry(action.get("binding")):
+                raise ApprovalPolicyConflictError("审批动作绑定已过期或缺少有效期，禁止写入会话放行授权")
     active = run_settings or RunRuntimeSettings()
     if (record := await _load_policy(db, run)) is None:
         raise ValueError("当前运行没有可授权的活动会话")

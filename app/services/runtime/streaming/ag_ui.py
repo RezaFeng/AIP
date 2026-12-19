@@ -106,6 +106,83 @@ def build_ag_ui_interrupt(
             expires_at=expires_at,
             metadata={"kind": InterruptKind.DELEGATION.value, "childRunIds": payload.get("child_run_ids", [])},
         )
+    if kind in (InterruptKind.TIMER, InterruptKind.EXTERNAL_EVENT):
+        return Interrupt(
+            id=interrupt.id,
+            reason=kind.value,
+            message=str(payload.get("reason") or "正在等待外部事件或定时唤醒"),
+            expires_at=expires_at,
+            metadata={"kind": kind.value, **payload},
+        )
+    if kind == InterruptKind.STAGNATION_ALERT:
+        return Interrupt(
+            id=interrupt.id,
+            reason=InterruptKind.STAGNATION_ALERT.value,
+            message=str(payload.get("reason") or "检测到语义停滞，请确认后续方向"),
+            expires_at=expires_at,
+            metadata={
+                "kind": InterruptKind.STAGNATION_ALERT.value,
+                "code": payload.get("code"),
+                "reason": payload.get("reason"),
+                "diagnostics": payload.get("diagnostics") or {},
+                "suggested_prompts": payload.get("suggested_prompts") or [],
+                "allowed_scopes": [SessionApprovalScope.ONCE.value],
+            },
+        )
+    if kind == InterruptKind.TOOL_RECONCILIATION:
+        raw_actions = list(payload.get("actions") or ())
+        allowed_outcomes = list(
+            payload.get("reconciliation_options")
+            or ("confirm_succeeded", "confirm_not_executed", "close_unresolved")
+        )
+        safe_actions: list[dict[str, Any]] = []
+        for item in raw_actions:
+            if not isinstance(item, Mapping):
+                continue
+            tool_name = str(item.get("name") or item.get("tool_name") or "").strip()
+            call_id = str(item.get("call_id") or "").strip()
+            args_digest = str(item.get("args_digest") or "").strip()
+            raw_summary = item.get("args_summary")
+            args_summary = (
+                raw_summary.strip()
+                if isinstance(raw_summary, str) and raw_summary.strip()
+                else (f"args_sha256:{args_digest[:12]}" if args_digest else "")
+            )
+            item_outcomes = item.get("allowed_outcomes")
+            safe_actions.append(
+                {
+                    "action_id": item.get("action_id"),
+                    "call_id": call_id,
+                    "name": tool_name,
+                    "tool_name": tool_name,
+                    "args": {"digest": args_digest or None, "summary": args_summary},
+                    "args_digest": args_digest or None,
+                    "args_summary": args_summary,
+                    "recovery": item.get("recovery"),
+                    "dispatched_at": item.get("dispatched_at"),
+                    "allowed_outcomes": (
+                        list(item_outcomes)
+                        if isinstance(item_outcomes, (list, tuple)) and item_outcomes
+                        else list(allowed_outcomes)
+                    ),
+                }
+            )
+        first_call_id = safe_actions[0].get("call_id") if len(safe_actions) == 1 else None
+        return Interrupt(
+            id=interrupt.id,
+            reason=InterruptKind.TOOL_RECONCILIATION.value,
+            message="存在结果未确认的外部写操作，请核对后提交明确结论",
+            tool_call_id=first_call_id if isinstance(first_call_id, str) and first_call_id else None,
+            expires_at=expires_at,
+            metadata={
+                "kind": InterruptKind.TOOL_RECONCILIATION.value,
+                "committed_step_id": payload.get("committed_step_id"),
+                "actions": safe_actions,
+                "allowed_outcomes": list(allowed_outcomes),
+                "reconciliation_options": list(allowed_outcomes),
+                "allowed_scopes": [SessionApprovalScope.ONCE.value],
+            },
+        )
     actions = list(payload.get("actions") or ())
     first_call_id = actions[0].get("call_id") if len(actions) == 1 and isinstance(actions[0], Mapping) else None
     raw_scopes = allowed_scopes if allowed_scopes is not None else payload.get("allowed_scopes")
