@@ -4,6 +4,7 @@
 import asyncio
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
+from dataclasses import replace
 import hashlib
 import os
 import posixpath
@@ -47,7 +48,7 @@ from app.models.run import AgentRun, AgentRunEvent
 from app.services.artifacts.access import load_owned_ready_artifacts_map
 from app.services.artifacts.blob import open_blob_stream, read_blob
 from app.services.artifacts.store import list_run_ready_deliverables_by_source
-from app.services.sandbox.compute import ComputeExecRequest
+from app.services.sandbox.compute import ComputeExecRequest, SandboxConfigurationError
 from app.services.sandbox.lifecycle import (
     ManagedSandboxHandle,
     SandboxScope,
@@ -64,11 +65,14 @@ from app.services.sandbox.mounts import (
     IsolatedWorkspaceCommitResult,
     IsolatedWorkspaceMergeStatus,
     MountPlan,
+    SandboxExecutionConstraints,
     SandboxFileEntry,
     SandboxSkillMount,
     WorkspaceCommitResult,
     build_isolated_merge_metadata,
     current_sandbox_node_id,
+    intersect_sandbox_execution_constraints,
+    narrow_code_sandbox_settings,
     normalize_input_relpath,
     normalize_skill_relpath,
     normalize_workspace_relpath,
@@ -651,6 +655,7 @@ class SandboxWorkspaceBackend(
         mount_plan: MountPlan | None = None,
         scope: SandboxScope | None = None,
         ancestor_scopes: Sequence[SandboxScope] = (),
+        runtime_constraints_provider: Callable[[], SandboxExecutionConstraints | None] | None = None,
     ) -> None:
         self._manager = manager
         self._sessions = sessions
@@ -658,6 +663,7 @@ class SandboxWorkspaceBackend(
         self._settings = settings
         self._delegation_workspace_mode = delegation_workspace_mode
         self._mount_plan_explicit = mount_plan is not None
+        self._runtime_constraints_provider = runtime_constraints_provider
         self._scope = (
             scope
             if scope is not None
@@ -953,9 +959,34 @@ class SandboxWorkspaceBackend(
             return resolved
         return None
 
-    async def _acquire_handle(self) -> ManagedSandboxHandle:
+    def _effective_execution_constraints(
+        self,
+        extra_constraints: SandboxExecutionConstraints | None = None,
+    ) -> SandboxExecutionConstraints:
+        plan_constraints = SandboxExecutionConstraints(
+            timeout_seconds=max(1, int(self._mount_plan.limits.timeout_seconds)),
+            network_enabled=not bool(self._mount_plan.network_deny),
+            max_cpu_cores=float(self._mount_plan.limits.cpus),
+            max_memory_mb=int(self._mount_plan.limits.memory_mib),
+            workspace_mode=self._delegation_workspace_mode,
+        )
+        live = extra_constraints
+        if live is None and self._runtime_constraints_provider is not None:
+            live = self._runtime_constraints_provider()
+        merged = intersect_sandbox_execution_constraints(plan_constraints, live)
+        return merged if merged is not None else plan_constraints
+
+    async def _acquire_handle(
+        self,
+        *,
+        extra_constraints: SandboxExecutionConstraints | None = None,
+    ) -> ManagedSandboxHandle:
         await self._ensure_scope_resolved()
         await self._reconcile_pending_child_merges_if_needed()
+        eff_constraints = self._effective_execution_constraints(extra_constraints)
+        eff_cs = narrow_code_sandbox_settings(self._settings.code_sandbox, eff_constraints)
+        eff_settings = replace(self._settings, code_sandbox=eff_cs)
+        eff_delegation_ws = eff_constraints.workspace_mode or self._delegation_workspace_mode
         now_mono = time.monotonic()
         skill_rev = self._manager.run_skill_revision(self._run.id)
         if (
@@ -964,13 +995,31 @@ class SandboxWorkspaceBackend(
             and (now_mono - self._cached_at) < _HANDLE_CACHE_TTL_SECONDS
             and skill_rev == self._cached_skill_revision
         ):
-            return self._cached_handle
+            handle = self._cached_handle
+            if eff_cs.enable_network_deny_policy:
+                inspect_fn = getattr(handle.compute, "inspect", None)
+                if callable(inspect_fn):
+                    status = await inspect_fn()
+                    if not bool(getattr(status, "network_deny", False)):
+                        raise SandboxConfigurationError(
+                            "当前沙箱实例不满足无外网能力约束（network_enabled=False），拒绝执行"
+                        )
+            return handle
+        was_active = self._manager.has_active_run(self._run.id)
         handle = await self._manager.acquire_for_run(
             self._sessions,
             self._run,
-            self._settings,
-            delegation_workspace_mode=self._delegation_workspace_mode,
+            eff_settings,
+            delegation_workspace_mode=eff_delegation_ws,
         )
+        if was_active and eff_cs.enable_network_deny_policy:
+            inspect_fn = getattr(handle.compute, "inspect", None)
+            if callable(inspect_fn):
+                status = await inspect_fn()
+                if not bool(getattr(status, "network_deny", False)):
+                    raise SandboxConfigurationError(
+                        "当前沙箱实例不满足无外网能力约束（network_enabled=False），拒绝执行"
+                    )
         self._acquired = True
         self._cached_handle = handle
         self._cached_at = time.monotonic()
@@ -1560,11 +1609,15 @@ class SandboxWorkspaceBackend(
 
         if timeout is not None and (timeout <= 0 or timeout != timeout):
             raise ValueError("timeout must be a positive finite number")
+        live_constraints = self._runtime_constraints_provider() if self._runtime_constraints_provider is not None else None
+        eff_constraints = self._effective_execution_constraints(live_constraints)
         run_timeout = getattr(self._run, "tool_timeout_seconds", None)
         sandbox_cap = max(1, int(self._settings.code_sandbox.timeout_seconds))
         max_timeout = min(max(1, int(run_timeout)), sandbox_cap) if isinstance(run_timeout, int) and run_timeout > 0 else sandbox_cap
+        if eff_constraints.timeout_seconds is not None and eff_constraints.timeout_seconds > 0:
+            max_timeout = min(max_timeout, int(eff_constraints.timeout_seconds))
         eff_timeout = min(max(1, int(timeout)), max_timeout) if timeout is not None else max_timeout
-        handle = await self._acquire_handle()
+        handle = await self._acquire_handle(extra_constraints=eff_constraints)
         try:
             res = await handle.compute.execute(
                 ComputeExecRequest(

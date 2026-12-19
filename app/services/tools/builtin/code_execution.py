@@ -1,5 +1,6 @@
 import asyncio
 from collections.abc import Sequence
+from dataclasses import replace
 import json
 from typing import Any
 
@@ -12,20 +13,28 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.tool import BuiltinCapability, RecoveryPolicy, ToolActionDomain, ToolEffect
 from app.core.settings import AppSettings
+from app.core.tenant import TenantScopeMode, get_tenant_scope, tenant_scope
 from app.models.run import AgentRun
 from app.services.artifacts.access import normalize_extra_input_ids
-from app.services.auth.delegation import ToolDefinition
+from app.services.auth.authorization import resolve_run_policy_facts
+from app.services.auth.delegation import ToolDefinition, ToolPolicyFacts
 from app.services.sandbox.compute import ComputeExecRequest, SandboxConfigurationError, SandboxExecutionError
+from app.services.sandbox.mounts import narrow_code_sandbox_settings
 from app.services.tools.bindings import (
     ToolCatalogEntry,
     ToolContext,
     ToolSourceContext,
     ToolSpec,
+    active_tool_context,
     build_tool_spec,
     make_native_tool,
     supports_tools,
 )
-from app.services.tools.builtin.workspace import is_readonly_workspace_run, resolve_tool_mount_plan
+from app.services.tools.builtin.workspace import (
+    is_readonly_workspace_run,
+    resolve_effective_sandbox_constraints,
+    resolve_tool_mount_plan,
+)
 from app.services.tools.definitions import effective_tool_timeout
 
 _EXECUTE_PYTHON_ENTRY = ToolCatalogEntry(
@@ -95,7 +104,12 @@ class _ExecutePythonArgs(BaseModel):
     )
 
 
-def code_execution_tool(context: ToolContext, *, readonly: bool = False) -> Tool[Any]:
+def code_execution_tool(
+    context: ToolContext,
+    *,
+    readonly: bool = False,
+    network_deny: bool | None = None,
+) -> Tool[Any]:
     manager = context.require_sandbox_manager()
 
     async def execute_python(ctx: ToolContext, args: dict[str, Any]) -> str:
@@ -108,6 +122,12 @@ def code_execution_tool(context: ToolContext, *, readonly: bool = False) -> Tool
         except ValueError as exc:
             raise ModelRetry(str(exc)) from None
 
+        bound_ctx = active_tool_context()
+        auth_inv = ctx.runtime.authorized_invocation
+        if auth_inv is None and bound_ctx is not None:
+            auth_inv = bound_ctx.runtime.authorized_invocation
+
+        policy_facts: ToolPolicyFacts | None = None
         async with ctx.sessions() as db:
             if ctx.runtime.active_run_verified:
                 run = await db.get(AgentRun, ctx.run_id)
@@ -118,24 +138,53 @@ def code_execution_tool(context: ToolContext, *, readonly: bool = False) -> Tool
                     db,
                     enabled=lambda current: current.id == ctx.run_id and BuiltinCapability.CODE_EXECUTION.value in (current.agent_builtin_capabilities or ()),
                 )
+            if auth_inv is None:
+                if get_tenant_scope().mode == TenantScopeMode.UNSET:
+                    with tenant_scope(int(run.tenant_id)):
+                        policy_facts = await resolve_run_policy_facts(db, run, settings=active_settings, skip_agent_access=True)
+                else:
+                    policy_facts = await resolve_run_policy_facts(db, run, settings=active_settings, skip_agent_access=True)
+
+        constraints = resolve_effective_sandbox_constraints(
+            settings=active_settings,
+            run=run,
+            authorized_invocation=auth_inv,
+            policy_facts=policy_facts,
+        )
+        effective_cs = narrow_code_sandbox_settings(active_settings.code_sandbox, constraints)
+        effective_settings = replace(active_settings, code_sandbox=effective_cs)
         timeout_seconds = effective_tool_timeout(
             run.tool_timeout_seconds,
             timeout_cap=_code_sandbox_timeout_cap,
-            settings=active_settings,
+            settings=effective_settings,
         )
+        if constraints.timeout_seconds is not None and constraints.timeout_seconds > 0:
+            timeout_seconds = min(timeout_seconds, int(constraints.timeout_seconds))
+
+        was_active = active_manager.has_active_run(run.id)
         try:
             handle = await active_manager.acquire_for_run(
                 ctx.sessions,
                 run,
-                active_settings,
+                effective_settings,
                 extra_input_ids=extra_ids,
+                delegation_workspace_mode=constraints.workspace_mode,
             )
         except (SandboxExecutionError, SandboxConfigurationError):
             raise
         except ValueError as exc:
             raise ModelRetry(str(exc)) from None
 
-        is_readonly = is_readonly_workspace_run(run)
+        if was_active and effective_cs.enable_network_deny_policy:
+            inspect_fn = getattr(handle.compute, "inspect", None)
+            if callable(inspect_fn):
+                status = await inspect_fn()
+                if not bool(getattr(status, "network_deny", False)):
+                    raise SandboxConfigurationError(
+                        "当前沙箱实例不满足无外网能力约束（network_enabled=False），拒绝执行"
+                    )
+
+        is_readonly = is_readonly_workspace_run(run, delegation_workspace_mode=constraints.workspace_mode)
         before_files = (
             {}
             if is_readonly
@@ -175,9 +224,14 @@ def code_execution_tool(context: ToolContext, *, readonly: bool = False) -> Tool
             payload["mounted_inputs_total"] = len(handle.mounted_inputs)
         return json.dumps(payload, ensure_ascii=False)
 
+    effective_network_deny = (
+        bool(network_deny)
+        if network_deny is not None
+        else bool(context.settings.code_sandbox.enable_network_deny_policy)
+    )
     network_desc = (
         "无外网沙箱"
-        if context.settings.code_sandbox.enable_network_deny_policy
+        if effective_network_deny
         else "沙箱（遵循部署宿主机网络与 DNS 策略）"
     )
     workspace_tail = (
@@ -247,7 +301,11 @@ class CodeExecutionToolSource:
                     uses_execution_slot=True,
                     action_domain=ToolActionDomain.EPHEMERAL_SANDBOX,
                 ),
-                factory=(lambda ctx: code_execution_tool(ctx, readonly=True)) if readonly else code_execution_tool,
+                factory=lambda ctx, _ro=readonly, _nd=plan.network_deny: code_execution_tool(
+                    ctx,
+                    readonly=_ro,
+                    network_deny=_nd,
+                ),
                 enabled=lambda current: current.model_id is not None and BuiltinCapability.CODE_EXECUTION.value in (current.agent_builtin_capabilities or ()),
                 run=run,
                 facts=context.policy_facts,

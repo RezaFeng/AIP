@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import io
 import os
@@ -450,6 +450,105 @@ class CommittedDeliverableBlob:
     storage_key: str
     sha256: str
     byte_size: int
+
+
+@dataclass(frozen=True, slots=True)
+class SandboxExecutionConstraints:
+    """经授权能力求交收窄后的沙箱执行约束（唯一真相源，驱动 MountPlan、Settings 与 ComputeExecRequest）。"""
+
+    timeout_seconds: int | None = None
+    network_enabled: bool | None = None
+    max_cpu_cores: float | None = None
+    max_memory_mb: int | None = None
+    workspace_mode: str | None = None
+
+
+def intersect_sandbox_execution_constraints(
+    base: SandboxExecutionConstraints | None,
+    other: SandboxExecutionConstraints | None,
+) -> SandboxExecutionConstraints | None:
+    """对两组沙箱执行约束执行严格单调收窄交集（min 数值上限 / and 网络允许 / 只读优先工作区模式）。"""
+    if base is None:
+        return other
+    if other is None:
+        return base
+    timeout_vals = [v for v in (base.timeout_seconds, other.timeout_seconds) if isinstance(v, int) and not isinstance(v, bool) and v > 0]
+    timeout = min(timeout_vals) if timeout_vals else None
+    if base.network_enabled is None:
+        network = other.network_enabled
+    elif other.network_enabled is None:
+        network = base.network_enabled
+    else:
+        network = bool(base.network_enabled) and bool(other.network_enabled)
+    cpu_vals = [float(v) for v in (base.max_cpu_cores, other.max_cpu_cores) if isinstance(v, (int, float)) and not isinstance(v, bool) and float(v) > 0]
+    cpus = min(cpu_vals) if cpu_vals else None
+    mem_vals = [int(v) for v in (base.max_memory_mb, other.max_memory_mb) if isinstance(v, int) and not isinstance(v, bool) and v > 0]
+    mem = min(mem_vals) if mem_vals else None
+    ws_mode: str | None = base.workspace_mode
+    if other.workspace_mode is not None:
+        ws_mode = (
+            other.workspace_mode
+            if ws_mode is None
+            else resolve_effective_workspace_mode(ws_mode, delegation_workspace_mode=other.workspace_mode)
+        )
+    return SandboxExecutionConstraints(
+        timeout_seconds=timeout,
+        network_enabled=network,
+        max_cpu_cores=cpus,
+        max_memory_mb=mem,
+        workspace_mode=ws_mode,
+    )
+
+
+def narrow_code_sandbox_settings(
+    settings: CodeSandboxSettings,
+    constraints: SandboxExecutionConstraints | None,
+) -> CodeSandboxSettings:
+    """将能力约束单调收窄叠加至 CodeSandboxSettings（仅允许收紧超时、禁网与计算资源，绝不放宽）。"""
+    if constraints is None:
+        return settings
+    configured_network = not bool(settings.enable_network_deny_policy)
+    effective_network = (
+        configured_network and bool(constraints.network_enabled)
+        if constraints.network_enabled is not None
+        else configured_network
+    )
+    effective_network_deny = not effective_network
+    configured_timeout = max(1, int(settings.timeout_seconds))
+    effective_timeout = (
+        min(configured_timeout, max(1, int(constraints.timeout_seconds)))
+        if constraints.timeout_seconds is not None and int(constraints.timeout_seconds) > 0
+        else configured_timeout
+    )
+    effective_cpus = (
+        min(float(settings.cpus), float(constraints.max_cpu_cores))
+        if constraints.max_cpu_cores is not None and float(constraints.max_cpu_cores) > 0
+        else float(settings.cpus)
+    )
+    effective_heavy_cpus = (
+        min(float(settings.heavy_cpus), effective_cpus)
+        if constraints.max_cpu_cores is not None and float(constraints.max_cpu_cores) > 0
+        else float(settings.heavy_cpus)
+    )
+    effective_memory_mib = (
+        min(int(settings.memory_mib), int(constraints.max_memory_mb))
+        if constraints.max_memory_mb is not None and int(constraints.max_memory_mb) > 0
+        else int(settings.memory_mib)
+    )
+    effective_heavy_memory_mib = (
+        min(int(settings.heavy_memory_mib), effective_memory_mib)
+        if constraints.max_memory_mb is not None and int(constraints.max_memory_mb) > 0
+        else int(settings.heavy_memory_mib)
+    )
+    return replace(
+        settings,
+        enable_network_deny_policy=effective_network_deny,
+        timeout_seconds=effective_timeout,
+        cpus=effective_cpus,
+        heavy_cpus=effective_heavy_cpus,
+        memory_mib=effective_memory_mib,
+        heavy_memory_mib=effective_heavy_memory_mib,
+    )
 
 
 IsolatedWorkspaceMergeStatus = Literal["pending", "merged", "pending_retry"]

@@ -23,7 +23,8 @@ from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.artifact import ArtifactState
 from app.core.enums.model import ModelCapability
 from app.core.enums.run import RunEventType, RunState
-from app.core.enums.tool import BuiltinCapability
+from app.core.enums.tool import BuiltinCapability, CapabilityOperation, CapabilityResource
+from app.core.security import build_execution_principal_from_run
 from app.core.settings import AppSettings, ArtifactStorageSettings, CodeSandboxSettings
 from app.core.tenant import tenant_scope
 from app.models.agent import AgentConfig
@@ -34,25 +35,50 @@ from app.models.run import AgentRun, AgentRunEvent
 from app.models.session import AgentSession
 from app.models.tenant import Tenant, TenantMember
 from app.services.artifacts.blob import BlobIntegrityError, write_bytes_blob
+from app.services.auth.delegation import (
+    Capability,
+    ToolAuthorizationDecision,
+    ToolBinding,
+    sandbox_capability,
+)
 from app.services.harness.state import HarnessState
 from app.services.runtime.attempts import attempt_from_run, claim_run
 from app.services.runtime.finalization import complete_run
 from app.services.runtime.lifecycle import create_run
 from app.services.runtime.steps import save_step_snapshot
 from app.services.sandbox.backends.bwrap import LocalBwrapBackend
+from app.services.sandbox.compute import (
+    ComputeExecRequest,
+    ComputeExecResult,
+    ComputeInstanceStatus,
+    SandboxConfigurationError,
+)
 from app.services.sandbox.lifecycle import SandboxSessionManager
+from app.services.sandbox.mounts import BackendCapabilities, MountPlan, ProvisioningIdentity
+from app.services.sandbox.storage import LocalWorkspaceStorageAdapter, WorkspacePathLockRegistry
 from app.services.sandbox.workspace import (
     SandboxWorkspaceBackend,
     SandboxWorkspaceCapability,
     wrap_run_workspace,
 )
-from app.services.tools.bindings import ToolContext, active_tool_context, make_worker_tool_resolver
+from app.services.tools.bindings import (
+    ToolContext,
+    active_tool_context,
+    bind_tool_context,
+    make_worker_tool_resolver,
+)
 from app.services.tools.builtin import workspace as workspace_tools
+from app.services.tools.builtin.code_execution import CodeExecutionToolSource, code_execution_tool
 from app.services.tools.builtin.workspace import (
     WorkspaceToolSource,
     commit_completed_isolated_workspace_outputs,
     present_files_tool,
     publish_workspace_output_deliverables,
+)
+from app.services.tools.definitions import (
+    AuthorizedInvocation,
+    ExecutionBudget,
+    ToolExecutionRuntime,
 )
 from app.services.tools.invocation import run_governed_tool_call
 from tests.support.models import invoke_tool
@@ -730,6 +756,373 @@ async def test_p1_10_shared_publish_quota_ssot_enforced_by_present_files_and_aut
                 )
             assert sorted(a.filename for a in ready_arts2) == ["first.txt", "third_ok.txt"]
             assert sum(int(a.byte_size or 0) for a in ready_arts2) == 44
+    finally:
+        await manager.aclose()
+        await engine.dispose()
+
+
+class _SpyComputeInstance:
+    def __init__(self, instance_id: str, mount_plan: MountPlan, root_dir: Path) -> None:
+        self.instance_id = instance_id
+        self.mount_plan = mount_plan
+        self.root_dir = root_dir
+        self.exec_requests: list[ComputeExecRequest] = []
+        self.destroyed = False
+
+    async def execute(self, request: ComputeExecRequest) -> ComputeExecResult:
+        self.exec_requests.append(request)
+        return ComputeExecResult(
+            exit_code=0,
+            stdout="ok\n",
+            stderr="",
+            stdout_truncated=False,
+            stderr_truncated=False,
+            duration_ms=5,
+        )
+
+    async def cancel(self, execution_id: str | None = None) -> bool:
+        del execution_id
+        return False
+
+    async def inspect(self) -> ComputeInstanceStatus:
+        return ComputeInstanceStatus(
+            instance_id=self.instance_id,
+            backend_name="spy",
+            state="stopped" if self.destroyed else "running",
+            workspace_readonly=self.mount_plan.workspace_mount.read_only,
+            network_deny=self.mount_plan.network_deny,
+            has_persistent_workspace=True,
+        )
+
+    async def destroy(self) -> None:
+        self.destroyed = True
+
+
+class _SpyComputeBackend:
+    backend_name = "spy"
+    supports_background_commands = False
+    supports_persistent_workspace_volumes = True
+    supports_native_skill_mounts = False
+
+    def __init__(self, ws_root: Path) -> None:
+        self._ws_root = ws_root
+        self.provisioned_plans: list[MountPlan] = []
+        self.instances: dict[str, _SpyComputeInstance] = {}
+        self.all_exec_requests: list[ComputeExecRequest] = []
+
+    @property
+    def capabilities(self) -> BackendCapabilities:
+        return BackendCapabilities(
+            backend_name=self.backend_name,
+            supports_readonly_workspace=True,
+            supports_readonly_input=True,
+            supports_network_deny=True,
+            supports_native_skill_mounts=False,
+            supports_persistent_workspace_volumes=True,
+            supports_background_commands=False,
+            supports_pid_isolation=True,
+            supports_resource_limits=True,
+            supports_mount_plan=True,
+        )
+
+    def resolve_workspace_host_dir(self, scope_key: str) -> Path:
+        from app.services.sandbox.mounts import scope_workspace_subpath
+
+        d = self._ws_root / scope_workspace_subpath(scope_key)
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    async def provision(
+        self,
+        mount_plan: MountPlan,
+        identity: ProvisioningIdentity | None = None,
+        *,
+        ttl_seconds: int = 1800,
+    ) -> _SpyComputeInstance:
+        del identity, ttl_seconds
+        self.provisioned_plans.append(mount_plan)
+        sid = f"spy-{len(self.provisioned_plans)}"
+        root_dir = self.resolve_workspace_host_dir(mount_plan.scope_key)
+        inst = _SpyComputeInstance(sid, mount_plan, root_dir)
+        orig_exec = inst.execute
+
+        async def _capture_exec(req: ComputeExecRequest) -> ComputeExecResult:
+            self.all_exec_requests.append(req)
+            return await orig_exec(req)
+
+        inst.execute = _capture_exec  # type: ignore[method-assign]
+        self.instances[sid] = inst
+        return inst
+
+    async def connect(self, instance_id: str) -> _SpyComputeInstance | None:
+        return self.instances.get(instance_id)
+
+    def open_workspace_storage(
+        self,
+        instance: Any,
+        *,
+        scope_key: str | None = None,
+        lock_registry: WorkspacePathLockRegistry | None = None,
+    ) -> LocalWorkspaceStorageAdapter:
+        ws_dir = self.resolve_workspace_host_dir(scope_key or instance.mount_plan.scope_key)
+        return LocalWorkspaceStorageAdapter(
+            scope_key=scope_key or instance.mount_plan.scope_key,
+            workspace_dir=ws_dir,
+            workspace_readonly=instance.mount_plan.workspace_mount.read_only,
+            lock_registry=lock_registry,
+        )
+
+    async def aclose(self) -> None:
+        self.instances.clear()
+
+
+@pytest.mark.slow
+@pytest.mark.anyio
+async def test_p1_11_sandbox_capability_constraints_propagate_to_compute_provision_and_execute(
+    tmp_path: Path,
+) -> None:
+    """P1-11 回归：AuthorizedInvocation / Tenant 沙箱能力约束（timeout_seconds/max_timeout_seconds 与 network_enabled=False）
+    必须严格求交并透传至实际 ComputeBackend.provision(mount_plan) 与 ComputeInstance.execute(request)：
+    1) 经真实 CodeExecutionToolSource + make_worker_tool_resolver + run_governed_tool_call 调用 execute_python，
+       租户收窄后的 timeout=11s、network_enabled=False、cpu=0.5、mem=256MiB 实际生效于 provision 与 execute；
+    2) 经 AuthorizedInvocation 传入更窄约束（timeout_seconds=7 / allow_network=False）时，execute_python 与 Shell
+       的 run_command 均实际收到收窄后的 timeout_seconds 与 network_deny=True；
+    3) 若已复用网络放通的缓存实例，但新调用收紧为 network_enabled=False，必须 fail-closed 拒绝执行。
+    """
+    engine = create_test_sqlite_engine(tmp_path / "p1-11-sandbox.db")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    settings, ws_root = _make_settings(tmp_path, sandbox_timeout=120, network_deny=False)
+    spy_backend = _SpyComputeBackend(ws_root)
+    manager = SandboxSessionManager(backend=spy_backend, settings=settings, owns_backend=False)
+
+    try:
+        with tenant_scope(1):
+            await _seed_base(
+                sessions,
+                governance_policy={
+                    "sandbox_network_enabled": False,
+                    "sandbox_max_timeout_seconds": 11,
+                    "sandbox_max_cpu_cores": 0.5,
+                    "sandbox_max_memory_mb": 256,
+                },
+            )
+            run = await _seed_run(
+                sessions,
+                thread_id="t-root",
+                workspace_mode=AgentWorkspaceMode.SHARED.value,
+                tool_timeout_seconds=90,
+            )
+
+            resolver = make_worker_tool_resolver(
+                sessions,
+                sources=(WorkspaceToolSource(), CodeExecutionToolSource()),
+                sandbox_manager=manager,
+                settings=settings,
+            )
+            async with sessions() as db:
+                resolved = await resolver(db, run)
+
+            # 1) 真实生产装配：CodeExecutionToolSource 产生的 execute_python + run_governed_tool_call
+            py_spec = resolved.tool_specs["execute_python"]
+            py_tool = next(t for t in resolved.tools if t.name == "execute_python")
+            orig_py_fn = py_tool.function
+            sem = asyncio.Semaphore(2)
+
+            async def _py_handler(args_dict: dict[str, Any]) -> Any:
+                from pydantic_ai.tools import RunContext
+                from pydantic_ai.usage import RunUsage
+
+                bound_ctx = active_tool_context()
+                assert bound_ctx is not None
+                rc: Any = RunContext(deps=bound_ctx, model=None, usage=RunUsage())  # type: ignore[arg-type]
+                return await orig_py_fn(rc, **args_dict)
+
+            out_raw = await run_governed_tool_call(
+                sessions=sessions,
+                run_id=run.id,
+                owner_id=1,
+                lease_token=run.lease_token or "",
+                settings=settings,
+                call=ToolCallPart(
+                    tool_name="execute_python",
+                    args={"code": "print('hello')"},
+                    tool_call_id="call-py-1",
+                ),
+                args={"code": "print('hello')"},
+                handler=_py_handler,
+                spec=py_spec,
+                active_skill_allowed=None,
+                managed_tool_names=frozenset(resolved.tool_specs.keys()),
+                session_allowed_names=frozenset(),
+                approved_call_ids=set(),
+                tool_call_semaphore=sem,
+                tool_timeout_seconds=90,
+                batch_size=1,
+                action_batch_size=1,
+                control_plane=False,
+            )
+            assert json.loads(str(out_raw))["exit_code"] == 0
+            assert len(spy_backend.provisioned_plans) == 1
+            plan_1 = spy_backend.provisioned_plans[0]
+            assert plan_1.network_deny is True
+            assert plan_1.require_network_deny_enforcement is True
+            assert plan_1.limits.timeout_seconds == 11
+            assert plan_1.limits.cpus == 0.5
+            assert plan_1.limits.memory_mib == 256
+            assert len(spy_backend.all_exec_requests) == 1
+            assert spy_backend.all_exec_requests[0].language == "python"
+            assert spy_backend.all_exec_requests[0].timeout_seconds == 11
+
+            # 2) Shell 能力与 SandboxWorkspaceBackend._run_command 同样遵循收窄约束 + 实时 AuthorizedInvocation 收窄
+            ws_cap = next(cap for cap in resolved.capabilities if isinstance(cap, SandboxWorkspaceCapability))
+            # 即使调用方传入 timeout=60，也不得突破收窄上限 11s
+            await ws_cap.workspace.run("echo hi", shell=True, timeout=60)
+            assert spy_backend.all_exec_requests[-1].language == "bash"
+            assert spy_backend.all_exec_requests[-1].timeout_seconds == 11
+
+            # 若活跃 ToolContext 的 AuthorizedInvocation 进一步收窄为 timeout_seconds=5，run_command 实际传给 compute.execute 的超时为 5s
+            tight_inv = AuthorizedInvocation(
+                invocation_id="inv-shell-tight",
+                principal=build_execution_principal_from_run(run),
+                capability=Capability.of(
+                    CapabilityResource.SANDBOX,
+                    CapabilityOperation.EXECUTE,
+                    timeout_seconds=5,
+                    allow_network=False,
+                ),
+                verified_binding=ToolBinding(
+                    tool_name="run_command",
+                    decision=ToolAuthorizationDecision(outcome=py_spec.decision.outcome, reason=py_spec.decision.reason),
+                ),
+                execution_budget=ExecutionBudget(timeout_seconds=90),
+                decision=py_spec.decision,
+            )
+            bound_shell_ctx = ToolContext(
+                sessions=sessions,
+                run_id=run.id,
+                owner_id=1,
+                lease_token=run.lease_token or "",
+                settings=settings,
+                sandbox_manager=manager,
+                runtime=ToolExecutionRuntime(authorized_invocation=tight_inv),
+            )
+            with bind_tool_context(bound_shell_ctx):
+                await ws_cap.workspace.run("echo tight", shell=True, timeout=60)
+            assert spy_backend.all_exec_requests[-1].timeout_seconds == 5
+
+            # 3) 另一独立运行：租户允许外网、平台允许外网，首次以 network_enabled=True 创建并缓存实例；
+            #    随后调用通过 AuthorizedInvocation 收紧为 network_enabled=False -> 必须 fail-closed 拒绝复用到可出网实例！
+            async with sessions.begin() as db:
+                t = await db.get(Tenant, 1)
+                assert t is not None
+                t.governance_policy = {"sandbox_network_enabled": True, "sandbox_max_timeout_seconds": 60}
+
+            run_net = await _seed_run(
+                sessions,
+                parent_run_id=run.id,
+                workspace_mode=AgentWorkspaceMode.ISOLATED.value,
+                tool_timeout_seconds=60,
+            )
+            open_inv = AuthorizedInvocation(
+                invocation_id="inv-py-open",
+                principal=build_execution_principal_from_run(run_net),
+                capability=sandbox_capability(network_enabled=True, max_timeout_seconds=25),
+                verified_binding=ToolBinding(
+                    tool_name="execute_python",
+                    decision=ToolAuthorizationDecision(outcome=py_spec.decision.outcome, reason=py_spec.decision.reason),
+                ),
+                execution_budget=ExecutionBudget(timeout_seconds=60),
+                decision=py_spec.decision,
+            )
+            open_ctx = ToolContext(
+                sessions=sessions,
+                run_id=run_net.id,
+                owner_id=1,
+                lease_token=run_net.lease_token or "",
+                settings=settings,
+                sandbox_manager=manager,
+                runtime=ToolExecutionRuntime(authorized_invocation=open_inv),
+            )
+            py_direct = code_execution_tool(open_ctx)
+            with bind_tool_context(open_ctx):
+                await invoke_tool(py_direct, open_ctx, {"code": "print(1)", "input_artifact_ids": None})
+            assert spy_backend.provisioned_plans[-1].network_deny is False
+            assert spy_backend.all_exec_requests[-1].timeout_seconds == 25
+
+            # 同一 run_net 已有 network_deny=False 活跃实例时，若新调用能力收紧为 network_enabled=False -> fail-closed
+            deny_inv = AuthorizedInvocation(
+                invocation_id="inv-py-deny",
+                principal=build_execution_principal_from_run(run_net),
+                capability=sandbox_capability(network_enabled=False, max_timeout_seconds=7),
+                verified_binding=ToolBinding(
+                    tool_name="execute_python",
+                    decision=ToolAuthorizationDecision(outcome=py_spec.decision.outcome, reason=py_spec.decision.reason),
+                ),
+                execution_budget=ExecutionBudget(timeout_seconds=60),
+                decision=py_spec.decision,
+            )
+            deny_ctx = ToolContext(
+                sessions=sessions,
+                run_id=run_net.id,
+                owner_id=1,
+                lease_token=run_net.lease_token or "",
+                settings=settings,
+                sandbox_manager=manager,
+                runtime=ToolExecutionRuntime(authorized_invocation=deny_inv),
+            )
+            with bind_tool_context(deny_ctx):
+                with pytest.raises(SandboxConfigurationError, match="network_enabled=False"):
+                    await invoke_tool(py_direct, deny_ctx, {"code": "print(2)", "input_artifact_ids": None})
+
+            # 对全新的 isolated 运行直接以 allow_network=False + timeout_seconds=7 发起 -> 正常创建 network_deny=True 实例且 timeout=7s
+            run_fresh_deny = await _seed_run(
+                sessions,
+                parent_run_id=run.id,
+                workspace_mode=AgentWorkspaceMode.ISOLATED.value,
+                tool_timeout_seconds=60,
+            )
+            fresh_inv = AuthorizedInvocation(
+                invocation_id="inv-py-fresh",
+                principal=build_execution_principal_from_run(run_fresh_deny),
+                capability=Capability.of(
+                    CapabilityResource.SANDBOX,
+                    CapabilityOperation.EXECUTE,
+                    timeout_seconds=7,
+                    allow_network=False,
+                ),
+                verified_binding=ToolBinding(
+                    tool_name="execute_python",
+                    decision=ToolAuthorizationDecision(outcome=py_spec.decision.outcome, reason=py_spec.decision.reason),
+                ),
+                execution_budget=ExecutionBudget(timeout_seconds=60),
+                decision=py_spec.decision,
+            )
+            fresh_ctx = ToolContext(
+                sessions=sessions,
+                run_id=run_fresh_deny.id,
+                owner_id=1,
+                lease_token=run_fresh_deny.lease_token or "",
+                settings=settings,
+                sandbox_manager=manager,
+                runtime=ToolExecutionRuntime(authorized_invocation=fresh_inv),
+            )
+            py_fresh = code_execution_tool(fresh_ctx)
+            with bind_tool_context(fresh_ctx):
+                await invoke_tool(py_fresh, fresh_ctx, {"code": "print(3)", "input_artifact_ids": None})
+            assert spy_backend.provisioned_plans[-1].network_deny is True
+            assert spy_backend.all_exec_requests[-1].timeout_seconds == 7
+
+            # 验证 CodeExecutionToolSource.capabilities 的 Shell default_timeout 与收窄上限一致
+            async with sessions.begin() as db:
+                t_check = await db.get(Tenant, 1)
+                assert t_check is not None
+                t_check.governance_policy = {"sandbox_network_enabled": False, "sandbox_max_timeout_seconds": 13}
+            async with sessions() as db:
+                resolved_shell = await resolver(db, run)
+            from pydantic_ai_harness import Shell
+
+            shell_cap = next(c for c in resolved_shell.capabilities if isinstance(c, Shell))
+            assert shell_cap.default_timeout == 13.0
     finally:
         await manager.aclose()
         await engine.dispose()

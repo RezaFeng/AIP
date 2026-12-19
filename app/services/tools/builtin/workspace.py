@@ -1,7 +1,7 @@
 import asyncio
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 from pathlib import Path, PurePosixPath
 import tempfile
@@ -62,7 +62,9 @@ from app.services.sandbox.mounts import (
     MAX_WORKSPACE_IMAGE_BYTES,
     IsolatedWorkspaceCommitResult,
     MountPlan,
+    SandboxExecutionConstraints,
     SandboxExecutionError,
+    narrow_code_sandbox_settings,
     normalize_workspace_relpath,
     resolve_effective_workspace_mode,
     resolve_mount_plan,
@@ -82,6 +84,7 @@ from app.services.tools.bindings import (
     ToolContext,
     ToolSourceContext,
     ToolSpec,
+    active_tool_context,
     build_tool_spec,
     make_native_tool,
     supports_tools,
@@ -107,20 +110,112 @@ def is_readonly_workspace_run(run: AgentRun, *, delegation_workspace_mode: str |
     )
 
 
-def _policy_effective_workspace_mode_ceiling(context: ToolSourceContext) -> str | None:
-    facts = context.policy_facts
-    if facts is None:
-        return None
-    ceiling = facts.delegation_workspace_mode
-    for layer in (facts.tenant_capabilities, facts.principal_capabilities, facts.delegation_capability_constraints):
-        for cap in layer:
-            if cap.resource == CapabilityResource.WORKSPACE:
-                mode = cap.constraint_map().get("workspace_mode")
-                if mode == AgentWorkspaceMode.READONLY.value:
-                    return AgentWorkspaceMode.READONLY.value
-                if isinstance(mode, str) and ceiling is None:
-                    ceiling = mode
-    return ceiling
+def _narrow_sandbox_constraints_from_capability(
+    cap: Capability,
+    *,
+    timeout_seconds: int,
+    network_enabled: bool,
+    max_cpu_cores: float,
+    max_memory_mb: int,
+    workspace_mode: str | None,
+) -> tuple[int, bool, float, int, str | None]:
+    cmap = cap.constraint_map()
+    if cap.resource in (CapabilityResource.WORKSPACE, CapabilityResource.SANDBOX):
+        raw_ws = cmap.get("workspace_mode")
+        if isinstance(raw_ws, str) and raw_ws.strip():
+            workspace_mode = (
+                raw_ws.strip()
+                if workspace_mode is None
+                else resolve_effective_workspace_mode(workspace_mode, delegation_workspace_mode=raw_ws.strip())
+            )
+    if cap.resource != CapabilityResource.SANDBOX:
+        return timeout_seconds, network_enabled, max_cpu_cores, max_memory_mb, workspace_mode
+    for timeout_key in ("max_timeout_seconds", "timeout_seconds"):
+        raw_timeout = cmap.get(timeout_key)
+        if isinstance(raw_timeout, int) and not isinstance(raw_timeout, bool) and raw_timeout > 0:
+            timeout_seconds = min(timeout_seconds, raw_timeout)
+    for net_key in ("network_enabled", "allow_network"):
+        raw_net = cmap.get(net_key)
+        if isinstance(raw_net, bool):
+            network_enabled = network_enabled and raw_net
+    raw_cpu = cmap.get("max_cpu_cores")
+    if isinstance(raw_cpu, (int, float)) and not isinstance(raw_cpu, bool) and float(raw_cpu) > 0:
+        max_cpu_cores = min(max_cpu_cores, float(raw_cpu))
+    raw_mem = cmap.get("max_memory_mb")
+    if isinstance(raw_mem, int) and not isinstance(raw_mem, bool) and raw_mem > 0:
+        max_memory_mb = min(max_memory_mb, raw_mem)
+    return timeout_seconds, network_enabled, max_cpu_cores, max_memory_mb, workspace_mode
+
+
+def resolve_effective_sandbox_constraints(
+    *,
+    settings: AppSettings,
+    run: AgentRun | None = None,
+    authorized_invocation: AuthorizedInvocation | None = None,
+    policy_facts: ToolPolicyFacts | None = None,
+) -> SandboxExecutionConstraints:
+    """单源解析沙箱执行约束（配置上限 ∩ 运行超时 ∩ 租户/主体/委托能力层 ∩ AuthorizedInvocation）。"""
+    timeout_seconds = max(1, int(settings.code_sandbox.timeout_seconds))
+    if run is not None:
+        run_timeout = getattr(run, "tool_timeout_seconds", None)
+        if isinstance(run_timeout, int) and not isinstance(run_timeout, bool) and run_timeout > 0:
+            timeout_seconds = min(timeout_seconds, run_timeout)
+    network_enabled = not bool(settings.code_sandbox.enable_network_deny_policy)
+    max_cpu_cores = float(settings.code_sandbox.cpus)
+    max_memory_mb = int(settings.code_sandbox.memory_mib)
+    workspace_mode: str | None = policy_facts.delegation_workspace_mode if policy_facts is not None else None
+
+    if policy_facts is not None:
+        for layer in (
+            policy_facts.platform_capabilities,
+            policy_facts.tenant_capabilities,
+            policy_facts.principal_capabilities,
+            policy_facts.delegation_capability_constraints,
+        ):
+            for cap in layer:
+                timeout_seconds, network_enabled, max_cpu_cores, max_memory_mb, workspace_mode = (
+                    _narrow_sandbox_constraints_from_capability(
+                        cap,
+                        timeout_seconds=timeout_seconds,
+                        network_enabled=network_enabled,
+                        max_cpu_cores=max_cpu_cores,
+                        max_memory_mb=max_memory_mb,
+                        workspace_mode=workspace_mode,
+                    )
+                )
+        if (
+            policy_facts.sandbox_max_cpu_cores is not None
+            and float(policy_facts.sandbox_max_cpu_cores) > 0
+        ):
+            max_cpu_cores = min(max_cpu_cores, float(policy_facts.sandbox_max_cpu_cores))
+        if (
+            policy_facts.sandbox_max_memory_mb is not None
+            and int(policy_facts.sandbox_max_memory_mb) > 0
+        ):
+            max_memory_mb = min(max_memory_mb, int(policy_facts.sandbox_max_memory_mb))
+
+    if authorized_invocation is not None:
+        timeout_seconds, network_enabled, max_cpu_cores, max_memory_mb, workspace_mode = (
+            _narrow_sandbox_constraints_from_capability(
+                authorized_invocation.capability,
+                timeout_seconds=timeout_seconds,
+                network_enabled=network_enabled,
+                max_cpu_cores=max_cpu_cores,
+                max_memory_mb=max_memory_mb,
+                workspace_mode=workspace_mode,
+            )
+        )
+        budget_timeout = getattr(authorized_invocation.execution_budget, "timeout_seconds", None)
+        if isinstance(budget_timeout, int) and not isinstance(budget_timeout, bool) and budget_timeout > 0:
+            timeout_seconds = min(timeout_seconds, budget_timeout)
+
+    return SandboxExecutionConstraints(
+        timeout_seconds=timeout_seconds,
+        network_enabled=network_enabled,
+        max_cpu_cores=max_cpu_cores,
+        max_memory_mb=max_memory_mb,
+        workspace_mode=workspace_mode,
+    )
 
 
 def resolve_tool_mount_plan(
@@ -130,11 +225,18 @@ def resolve_tool_mount_plan(
     scope: SandboxScope | None = None,
 ) -> MountPlan:
     """从 ToolSourceContext 构造唯一 MountPlan，保证工作区工具授权、代码执行工具授权与底层挂载一致。"""
-    delegation_ws = _policy_effective_workspace_mode_ceiling(context)
+    constraints = resolve_effective_sandbox_constraints(
+        settings=context.settings,
+        run=run,
+        policy_facts=context.policy_facts,
+    )
+    delegation_ws = constraints.workspace_mode
+    narrowed_cs = narrow_code_sandbox_settings(context.settings.code_sandbox, constraints)
+    narrowed_settings = replace(context.settings, code_sandbox=narrowed_cs)
     if context.sandbox_manager is not None:
         return context.sandbox_manager.resolve_run_mount_plan(
             run,
-            context.settings,
+            narrowed_settings,
             delegation_workspace_mode=delegation_ws,
             scope=scope,
         )
@@ -144,9 +246,9 @@ def resolve_tool_mount_plan(
         scope_key=resolved_scope.scope_key,
         workspace_mode=getattr(run, "workspace_mode", None),
         delegation_workspace_mode=delegation_ws,
-        settings=context.settings.code_sandbox,
+        settings=narrowed_cs,
         workspace_source_scope_key=resolved_scope.readonly_source_scope_key,
-        run_timeout_seconds=getattr(run, "tool_timeout_seconds", None),
+        run_timeout_seconds=constraints.timeout_seconds,
         persistent=resolved_scope.persistent,
         has_parent_fork=resolved_scope.parent_scope_key is not None,
     )
@@ -1075,6 +1177,16 @@ class WorkspaceToolSource:
         plan = resolve_tool_mount_plan(run, context=context, scope=scope_chain[-1])
         readonly = plan.workspace_mount.read_only
         supports_vision = ModelCapability.VISION in effective_capabilities(context.model)
+        def _live_runtime_constraints() -> SandboxExecutionConstraints | None:
+            active_ctx = active_tool_context()
+            if active_ctx is None or active_ctx.runtime.authorized_invocation is None:
+                return None
+            return resolve_effective_sandbox_constraints(
+                settings=active_ctx.settings,
+                run=run,
+                authorized_invocation=active_ctx.runtime.authorized_invocation,
+            )
+
         backend = SandboxWorkspaceBackend(
             manager=context.sandbox_manager,
             sessions=context.sessions,
@@ -1084,6 +1196,7 @@ class WorkspaceToolSource:
             mount_plan=plan,
             scope=scope_chain[-1],
             ancestor_scopes=scope_chain[:-1],
+            runtime_constraints_provider=_live_runtime_constraints,
         )
         skill_path_authority = await resolve_run_skill_path_authority(db, run)
         workspace = wrap_run_workspace(
