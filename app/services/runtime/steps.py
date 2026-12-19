@@ -72,6 +72,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql import ColumnElement
 
 from app.core.context_budget import (
+    DEFAULT_COMPACTION_POLICY,
     DEFAULT_CONTEXT_WINDOW,
     ContextAssemblyReport,
     ContextFragment,
@@ -79,6 +80,7 @@ from app.core.context_budget import (
     ContextVisibilityScope,
 )
 from app.core.enums.common import MessageRole
+from app.core.enums.model import ModelCallRole
 from app.core.enums.run import (
     InterruptKind,
     RunExecutionPhase,
@@ -181,6 +183,7 @@ from app.services.runtime.attempts import (
     reserve_root_model_call,
     resolve_root_run_id,
     settle_root_model_usage,
+    settle_root_step,
 )
 from app.services.runtime.contracts import (
     STEP_CURSOR_VERSION as STEP_CURSOR_VERSION,
@@ -300,15 +303,34 @@ async def commit_run_step(
     output_tokens_delta: int = 0,
     reasoning_tokens_delta: int = 0,
     rollup_root_usage: bool = True,
+    root_model_calls_delta: int | None = None,
+    root_total_tokens_delta: int | None = None,
+    reasoning_steps_delta: int | None = None,
 ) -> int:
     """按 AttemptRef + 前驱 checkpoint_id 原子推进步骤指针、用量计数与引导消息确认；CAS 失败抛出 RunConflictError 回滚全事务。"""
     if not snapshot_id or not attempt.token:
         raise RunConflictError("运行执行世代围栏或检查点无效")
     ts = now or shanghai_now(naive=True)
     ack_set = {item for item in ack_steer_ids if item}
-    should_rollup_root = rollup_root_usage and (model_calls_delta > 0 or total_tokens_delta > 0)
+    eff_root_calls = (
+        max(0, model_calls_delta if root_model_calls_delta is None else int(root_model_calls_delta))
+        if rollup_root_usage
+        else 0
+    )
+    eff_root_tokens = (
+        max(0, total_tokens_delta if root_total_tokens_delta is None else int(root_total_tokens_delta))
+        if rollup_root_usage
+        else 0
+    )
+    eff_root_steps = (
+        max(0, int(reasoning_steps_delta))
+        if reasoning_steps_delta is not None
+        else (1 if (model_calls_delta > 0 or total_tokens_delta > 0) else 0)
+    )
+    should_rollup_usage = eff_root_calls > 0 or eff_root_tokens > 0
+    should_rollup_steps = eff_root_steps > 0
     prelocked_root: AgentRun | None = None
-    if should_rollup_root:
+    if should_rollup_usage or should_rollup_steps:
         root_id = await resolve_root_run_id(db, attempt.run_id)
         if root_id != attempt.run_id and root_id < attempt.run_id:
             prelocked_root = await db.scalar(
@@ -353,14 +375,22 @@ async def commit_run_step(
         result = await db.execute(update(AgentRun).where(*base_where).values(**values).execution_options(synchronize_session=False))
         if result.rowcount != 1:
             raise RunConflictError("运行执行世代围栏或前驱检查点已失效，拒绝提交步骤")
-        if should_rollup_root:
+        if should_rollup_usage:
             await settle_root_model_usage(
                 db,
                 run_id=attempt.run_id,
-                op_id=f"step:{attempt.run_id}:{snapshot_id}",
-                model_calls=model_calls_delta,
-                total_tokens=total_tokens_delta,
-                steps=1,
+                op_id=f"step_usage:{attempt.run_id}:{snapshot_id}",
+                model_calls=eff_root_calls,
+                total_tokens=eff_root_tokens,
+                role=ModelCallRole.SUBAGENT.value if prelocked_root is not None else ModelCallRole.PRIMARY.value,
+                locked_root=prelocked_root,
+            )
+        if should_rollup_steps:
+            await settle_root_step(
+                db,
+                run_id=attempt.run_id,
+                step_op_id=f"step:{attempt.run_id}:{snapshot_id}",
+                steps=eff_root_steps,
                 locked_root=prelocked_root,
             )
         return 0
@@ -386,14 +416,22 @@ async def commit_run_step(
             where_clauses.append(AgentRun.version == current_version)
         result = await db.execute(update(AgentRun).where(*where_clauses).values(**values).execution_options(synchronize_session=False))
         if result.rowcount == 1:
-            if should_rollup_root:
+            if should_rollup_usage:
                 await settle_root_model_usage(
                     db,
                     run_id=attempt.run_id,
-                    op_id=f"step:{attempt.run_id}:{snapshot_id}",
-                    model_calls=model_calls_delta,
-                    total_tokens=total_tokens_delta,
-                    steps=1,
+                    op_id=f"step_usage:{attempt.run_id}:{snapshot_id}",
+                    model_calls=eff_root_calls,
+                    total_tokens=eff_root_tokens,
+                    role=ModelCallRole.SUBAGENT.value if prelocked_root is not None else ModelCallRole.PRIMARY.value,
+                    locked_root=prelocked_root,
+                )
+            if should_rollup_steps:
+                await settle_root_step(
+                    db,
+                    run_id=attempt.run_id,
+                    step_op_id=f"step:{attempt.run_id}:{snapshot_id}",
+                    steps=eff_root_steps,
                     locked_root=prelocked_root,
                 )
             return removed
@@ -1547,7 +1585,8 @@ class HarnessDeps:
     preview_only: bool = False
     fenced: bool = False
     model_call_seq: int = 0
-    root_model_usage_settled: bool = False
+    wire_settled_model_calls: int = 0
+    wire_settled_total_tokens: int = 0
     _approval_batch: tuple[int, frozenset[str], frozenset[str]] | None = None
     _approval_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
@@ -1603,19 +1642,100 @@ class HarnessDeps:
         return None
 
 
-class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
-    """工具定义稳定排序、/steer 与 inbox 冻结、L0-L5 单遍预算装配与首包前重试能力。"""
+_IN_CONTEXT_COMPACTION_SIGNATURE = InContextCompaction().instruction[:48]
 
-    def __init__(self) -> None:
-        self._active_deps: HarnessDeps | None = None
+
+def _is_in_context_compaction_request(messages: Sequence[ModelMessage]) -> bool:
+    """识别 InContextCompaction 借用主对话模型发起的摘要记录生成请求，避免注入 steering/inbox 并按压缩角色记账。"""
+    if not messages or not _IN_CONTEXT_COMPACTION_SIGNATURE:
+        return False
+    last = messages[-1]
+    if not isinstance(last, ModelRequest):
+        return False
+    for part in last.parts:
+        if isinstance(part, UserPromptPart) and isinstance(part.content, str) and _IN_CONTEXT_COMPACTION_SIGNATURE in part.content:
+            return True
+    return False
+
+
+class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
+    """工具定义稳定排序、/steer 与 inbox 冻结、L0-L5 单遍预算装配、主模型与压缩模型统一预算准入及结算能力。"""
+
+    def __init__(self, deps: HarnessDeps | None = None) -> None:
+        self._active_deps: HarnessDeps | None = deps
+        self._next_wire_call_role: str | None = None
+
+    def _primary_role_for_deps(self) -> str:
+        deps = self._active_deps
+        if deps is not None and deps.run_config.parent_run_id:
+            return ModelCallRole.SUBAGENT.value
+        return ModelCallRole.PRIMARY.value
+
+    async def _assemble_primary_or_compaction_wire(self, messages: list[ModelMessage]) -> list[ModelMessage]:
+        if _is_in_context_compaction_request(messages):
+            self._next_wire_call_role = ModelCallRole.COMPACTION_SUMMARY.value
+            return messages
+        self._next_wire_call_role = self._primary_role_for_deps()
+        return await self.assemble_wire_messages(messages)
+
+    async def _reserve_primary_or_in_context_budget(
+        self,
+        estimated_input_tokens: int = 0,
+        requested_max_output_tokens: int | None = None,
+    ) -> tuple[str | None, int | None]:
+        role = self._next_wire_call_role or self._primary_role_for_deps()
+        self._next_wire_call_role = None
+        return await self.reserve_root_model_budget(
+            estimated_input_tokens,
+            requested_max_output_tokens,
+            role=role,
+        )
 
     def get_wrapper_model(self, model: Model) -> Model:
         return WireBudgetEnforcingModel(
             model,
-            assemble_wire=self.assemble_wire_messages,
+            assemble_wire=self._assemble_primary_or_compaction_wire,
             estimate_input_tokens=self.estimate_wire_input_tokens,
-            on_before_request=self.reserve_root_model_budget,
-            on_after_request=lambda op_id, tokens: self.settle_root_model_budget(op_id, model_calls=1, total_tokens=tokens),
+            on_before_request=self._reserve_primary_or_in_context_budget,
+            on_after_request=lambda op_id, tokens: self.settle_root_model_budget(
+                op_id,
+                model_calls=1,
+                total_tokens=tokens,
+            ),
+            on_request_failed=self.release_root_model_budget,
+        )
+
+    def wrap_compaction_model(self, summary_model: Model) -> Model:
+        """将显式配置的摘要模型或继承主模型的压缩器接入同一根任务预算准入、输出钳制与分角色结算治理。"""
+
+        async def _passthrough_summary_wire(messages: list[ModelMessage]) -> list[ModelMessage]:
+            return messages
+
+        def _estimate_summary_tokens(
+            wire_messages: list[ModelMessage],
+            model_request_parameters: ModelRequestParameters,
+        ) -> int:
+            return estimate_wire_request_input_tokens(
+                wire_messages,
+                system_prompt="",
+                model_request_parameters=model_request_parameters,
+            )
+
+        return WireBudgetEnforcingModel(
+            summary_model,
+            assemble_wire=_passthrough_summary_wire,
+            estimate_input_tokens=_estimate_summary_tokens,
+            on_before_request=lambda est_in, req_out: self.reserve_root_model_budget(
+                est_in,
+                req_out,
+                role=ModelCallRole.COMPACTION_SUMMARY.value,
+            ),
+            on_after_request=lambda op_id, tokens: self.settle_root_model_budget(
+                op_id,
+                model_calls=1,
+                total_tokens=tokens,
+                role=ModelCallRole.COMPACTION_SUMMARY.value,
+            ),
             on_request_failed=self.release_root_model_budget,
         )
 
@@ -1691,13 +1811,16 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
         self,
         estimated_input_tokens: int = 0,
         requested_max_output_tokens: int | None = None,
+        *,
+        role: str | None = None,
     ) -> tuple[str | None, int | None]:
         """发包前向所属根任务预留 1 次模型调用配额并校验 input+output Token 上限；返回 `(op_id, clamped_max_output)`。"""
         deps = self._active_deps
         if deps is None or deps.preview_only or not deps.attempt.token:
             return None, None
+        eff_role = str(role or self._primary_role_for_deps()).strip() or ModelCallRole.PRIMARY.value
         deps.model_call_seq += 1
-        op_id = f"model:{deps.run_config.run_id}:{deps.attempt.token}:{deps.model_call_seq}"
+        op_id = f"model:{eff_role}:{deps.run_config.run_id}:{deps.attempt.token}:{deps.model_call_seq}"
         est_in = max(0, int(estimated_input_tokens))
         req_out = (
             int(requested_max_output_tokens)
@@ -1712,6 +1835,7 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
                 calls=1,
                 estimated_input_tokens=est_in,
                 requested_max_output_tokens=req_out,
+                role=eff_role,
             )
         if not ok:
             detail = (
@@ -1727,20 +1851,31 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
                 clamped_max_output = max(1, reserved_total - est_in)
         return op_id, clamped_max_output
 
-    async def settle_root_model_budget(self, op_id: str | None, *, model_calls: int, total_tokens: int) -> None:
-        """单次模型调用结束后按 op_id 立即幂等结算至根任务预算（跨父子运行与跨 Attempt 生效）。"""
+    async def settle_root_model_budget(
+        self,
+        op_id: str | None,
+        *,
+        model_calls: int,
+        total_tokens: int,
+        role: str | None = None,
+    ) -> None:
+        """单次模型调用结束后按 op_id 立即幂等结算至根任务预算（跨父子运行、摘要压缩与跨 Attempt 生效）。"""
         deps = self._active_deps
         if deps is None or op_id is None:
             return
+        calls_val = max(0, int(model_calls))
+        tok_val = max(0, int(total_tokens))
         async with deps.sessions.begin() as db:
             await settle_root_model_usage(
                 db,
                 run_id=deps.run_config.run_id,
                 op_id=op_id,
-                model_calls=model_calls,
-                total_tokens=total_tokens,
+                model_calls=calls_val,
+                total_tokens=tok_val,
+                role=role,
             )
-        deps.root_model_usage_settled = True
+        deps.wire_settled_model_calls += calls_val
+        deps.wire_settled_total_tokens += tok_val
 
     async def release_root_model_budget(self, op_id: str) -> None:
         """模型调用异常中止未产出响应时归还预留的模型调用额度。"""
@@ -2181,12 +2316,36 @@ async def run_harness_loop(
 ) -> LoopOutcome:
     """基于纯 AgentDriver 适配器与统一外层 1C 提交循环的薄层 Harness 步骤推进引擎。"""
     cfg, state, tb = deps.run_config, deps.state, deps.resolved_toolset
-    trigger_tokens, target_tokens = cfg.compaction_thresholds()
-    keep_tokens = cfg.compaction_keep_tokens()
+    default_unknown_win = deps.settings.run.unknown_model_context_window
+    compaction_policy = DEFAULT_COMPACTION_POLICY
+    trigger_tokens, target_tokens = cfg.effective_compaction_thresholds(
+        default_window=default_unknown_win,
+        policy=compaction_policy,
+    )
+    keep_tokens = cfg.effective_compaction_keep_tokens(
+        default_window=default_unknown_win,
+        policy=compaction_policy,
+    )
+    clamp_part_tokens = cfg.compaction_clamp_part_tokens(
+        default_window=default_unknown_win,
+        policy=compaction_policy,
+    )
+    compact_on_request_min = cfg.compaction_on_request_min_tokens(
+        default_window=default_unknown_win,
+        policy=compaction_policy,
+    )
+    clear_tool_min = cfg.compaction_clear_tool_min_tokens(
+        default_window=default_unknown_win,
+        policy=compaction_policy,
+    )
     extra_caps = tuple(getattr(tb, "capabilities", ()) or ())
     extra_toolsets = tuple(getattr(tb, "extra_toolsets", ()) or ())
+    context_cap = ContextAndSteeringCapability(deps)
+    governed_summary_model = context_cap.wrap_compaction_model(
+        deps.summary_model if deps.summary_model is not None else model
+    )
     summarizer = SummarizingCompaction(
-        model=deps.summary_model,
+        model=governed_summary_model,
         keep_tokens=keep_tokens,
         keep_user_messages=True,
         incremental=True,
@@ -2204,24 +2363,16 @@ async def run_harness_loop(
     compaction_tiers: list[AbstractCapability[Any]] = [
         _CollapseStaleAttachments(),
         DeduplicateFileReads(file_key=workspace_file_key),
-        ClearToolResults(keep_turns=4, min_clear_tokens=2_000),
+        ClearToolResults(keep_turns=compaction_policy.clear_tool_keep_turns, min_clear_tokens=clear_tool_min),
         semantic_compactor,
     ]
-    tiered_compaction = (
-        _AdaptiveTieredCompaction(tiers=compaction_tiers, target_tokens=target_tokens)
-        if target_tokens is not None
-        else _AdaptiveTieredCompaction(tiers=compaction_tiers, target_fraction=0.55)
-    )
-    threshold_cap = (
-        CompactionThreshold(tokens=trigger_tokens)
-        if trigger_tokens is not None
-        else CompactionThreshold(fraction=0.80, context_window=DEFAULT_CONTEXT_WINDOW)
-    )
+    tiered_compaction = _AdaptiveTieredCompaction(tiers=compaction_tiers, target_tokens=target_tokens)
+    threshold_cap = CompactionThreshold(tokens=trigger_tokens)
     capabilities: list[AbstractCapability[Any]] = [
         *extra_caps,
-        ClampOversizedMessages(max_part_tokens=_CLAMP_MAX_PART_TOKENS),
+        ClampOversizedMessages(max_part_tokens=clamp_part_tokens),
         threshold_cap,
-        CompactOnRequest(min_tokens=16_000, max_per_run=None),
+        CompactOnRequest(min_tokens=compact_on_request_min, max_per_run=None),
         tiered_compaction,
         SemanticLivenessCapability(
             window_steps=deps.settings.run.stagnation_window_steps,
@@ -2231,7 +2382,7 @@ async def run_harness_loop(
         ),
         _make_loop_capability(),
         WrapUpAtLimits(),
-        ContextAndSteeringCapability(),
+        context_cap,
         ToolGovernanceCapability(),
     ]
     if tb.deferred_tool_names:
@@ -2263,6 +2414,8 @@ async def run_harness_loop(
     last_cp_id, step_index, snapshot_meta = parent_checkpoint_id, initial_step_index, cfg.snapshot_metadata()
     run_checkpoint_id: str | None = initial_run_checkpoint_id
     recorded_usage = [0, 0, 0, 0, 0, 0, 0]
+    accounted_wire_calls = 0
+    accounted_wire_tokens = 0
     prior_cursor = state.cursor if isinstance(state.cursor, dict) else {}
     acked_steer_total = max(0, int(prior_cursor.get("acked_steer_count") or 0))
     acked_inbox_seq = max(0, int(prior_cursor.get("acked_inbox_seq") or 0))
@@ -2324,7 +2477,15 @@ async def run_harness_loop(
         )
 
     async def _flush_usage(db: AsyncSession, usage: Any) -> None:
+        nonlocal accounted_wire_calls, accounted_wire_tokens
         d_req, d_tool, d_tok, d_in, d_cached, d_out, d_reason = _compute_usage_deltas(usage)
+        wire_calls_delta = max(0, deps.wire_settled_model_calls - accounted_wire_calls)
+        wire_tokens_delta = max(0, deps.wire_settled_total_tokens - accounted_wire_tokens)
+        if deps.lease_token:
+            d_req = max(d_req, wire_calls_delta)
+            d_tok = max(d_tok, wire_tokens_delta)
+        residual_root_calls = max(0, d_req - wire_calls_delta)
+        residual_root_tokens = max(0, d_tok - wire_tokens_delta)
         if d_req or d_tool or d_tok or d_in or d_cached or d_out or d_reason:
             await record_run_usage(
                 db,
@@ -2338,10 +2499,10 @@ async def run_harness_loop(
                 cached_input_tokens_delta=d_cached,
                 output_tokens_delta=d_out,
                 reasoning_tokens_delta=d_reason,
-                rollup_root_usage=not deps.root_model_usage_settled,
+                rollup_root_usage=(residual_root_calls > 0 or residual_root_tokens > 0),
             )
-            if d_req or d_tok:
-                deps.root_model_usage_settled = False
+            accounted_wire_calls += min(wire_calls_delta, d_req)
+            accounted_wire_tokens += min(wire_tokens_delta, d_tok)
             recorded_usage[0] += d_req
             recorded_usage[1] += d_tool
             recorded_usage[2] += d_tok
@@ -2361,10 +2522,18 @@ async def run_harness_loop(
         ack_inbox_ids: Sequence[str] = (),
         planned_actions: Sequence[PlannedToolActionInput] = (),
     ) -> str:
-        nonlocal last_cp_id, run_checkpoint_id, step_index, step_commit_failed
+        nonlocal last_cp_id, run_checkpoint_id, step_index, step_commit_failed, accounted_wire_calls, accounted_wire_tokens
         next_step = step_index + 1
         pre_items = await prepare_serialized_messages(state)
         d_req, d_tool, d_tok, d_in, d_cached, d_out, d_reason = _compute_usage_deltas(usage)
+        wire_calls_delta = max(0, deps.wire_settled_model_calls - accounted_wire_calls)
+        wire_tokens_delta = max(0, deps.wire_settled_total_tokens - accounted_wire_tokens)
+        if deps.lease_token and node_name == "model":
+            d_req = max(d_req, wire_calls_delta)
+            d_tok = max(d_tok, wire_tokens_delta)
+        residual_root_calls = max(0, d_req - wire_calls_delta)
+        residual_root_tokens = max(0, d_tok - wire_tokens_delta)
+        step_inc = 1 if node_name == "model" else 0
         committed_action_ids: dict[str, str] = {}
 
         try:
@@ -2426,10 +2595,11 @@ async def run_harness_loop(
                         cached_input_tokens_delta=d_cached,
                         output_tokens_delta=d_out,
                         reasoning_tokens_delta=d_reason,
-                        rollup_root_usage=not deps.root_model_usage_settled,
+                        rollup_root_usage=(residual_root_calls > 0 or residual_root_tokens > 0),
+                        root_model_calls_delta=residual_root_calls,
+                        root_total_tokens_delta=residual_root_tokens,
+                        reasoning_steps_delta=step_inc,
                     )
-                    if d_req or d_tok:
-                        deps.root_model_usage_settled = False
                     if acked_count > 0 and acked_steer_items and (source_listeners := iter_run_source_extraction_listeners()):
                         current_run = await db.get(AgentRun, cfg.run_id)
                         sources = [
@@ -2459,6 +2629,9 @@ async def run_harness_loop(
             deps.fenced = True
             raise
         step_index = next_step
+        if deps.attempt.token and (wire_calls_delta or wire_tokens_delta):
+            accounted_wire_calls += min(wire_calls_delta, d_req)
+            accounted_wire_tokens += min(wire_tokens_delta, d_tok)
         recorded_usage[0] += d_req
         recorded_usage[1] += d_tool
         recorded_usage[2] += d_tok
@@ -2635,7 +2808,11 @@ async def run_harness_loop(
         raise
     finally:
         with suppress(asyncio.CancelledError, Exception):
-            if active_usage is not None and not step_commit_failed and not isinstance(close_err, RunConflictError):
+            has_unflushed_wire = (
+                deps.wire_settled_model_calls > accounted_wire_calls
+                or deps.wire_settled_total_tokens > accounted_wire_tokens
+            )
+            if (active_usage is not None or has_unflushed_wire) and not step_commit_failed and not isinstance(close_err, RunConflictError):
                 async with deps.sessions.begin() as db:
                     await _flush_usage(db, active_usage)
         with suppress(asyncio.CancelledError, Exception):

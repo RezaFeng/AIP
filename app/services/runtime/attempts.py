@@ -1101,6 +1101,7 @@ async def reserve_root_model_call(
     reserve_tokens: int | None = None,
     estimated_input_tokens: int = 0,
     requested_max_output_tokens: int | None = None,
+    role: str = "primary",
     locked_root: AgentRun | None = None,
 ) -> tuple[bool, str | None, RootUsageBudgetTracker | None]:
     """在根运行行锁（PG FOR UPDATE / SQLite CAS）下原子检查根任务累计模型调用与在途 input+output Token 预算并按 op_id 预留本次调用额度。"""
@@ -1147,6 +1148,7 @@ async def reserve_root_model_call(
                 calls=calls,
                 reserve_tokens=eff_reserve,
                 run_id=run_id,
+                role=role,
             )
             if not ok:
                 return False, reason, tracker
@@ -1189,6 +1191,7 @@ async def reserve_root_model_call(
         calls=calls,
         reserve_tokens=eff_reserve,
         run_id=run_id,
+        role=role,
     )
     if ok:
         root.root_budget_state = tracker.to_dict()
@@ -1204,9 +1207,10 @@ async def settle_root_model_usage(
     model_calls: int = 0,
     total_tokens: int = 0,
     steps: int = 0,
+    role: str | None = None,
     locked_root: AgentRun | None = None,
 ) -> RootUsageBudgetTracker | None:
-    """在根运行行锁下按 op_id 幂等汇总父/子运行模型调用次数、Token 消耗与步骤数；若 op_id 由旧根持有则精准冲抵清理。"""
+    """在根运行行锁下按 op_id 幂等汇总父/子运行与摘要压缩的模型调用次数、Token 消耗与步骤数；若 op_id 由旧根持有则精准冲抵清理。"""
     if locked_root is not None:
         root = locked_root
     else:
@@ -1232,7 +1236,32 @@ async def settle_root_model_usage(
         model_calls=model_calls,
         total_tokens=total_tokens,
         steps=steps,
+        role=role,
     )
+    root.root_budget_state = tracker.to_dict()
+    await db.flush()
+    return tracker
+
+
+async def settle_root_step(
+    db: AsyncSession,
+    *,
+    run_id: str,
+    step_op_id: str,
+    steps: int = 1,
+    locked_root: AgentRun | None = None,
+) -> RootUsageBudgetTracker | None:
+    """在步骤检查点落盘事务内按 step_op_id 独立幂等结算 Agent 推理步数（与模型请求/Token 提前结算正交解耦）。"""
+    if steps <= 0:
+        return None
+    if locked_root is not None:
+        root = locked_root
+    else:
+        root, _current = await _lock_run_and_verified_root(db, run_id=run_id)
+    if root is None:
+        return None
+    tracker = RootUsageBudgetTracker.from_dict(root.root_budget_state, default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS)
+    tracker.settle_step(step_op_id, steps=steps)
     root.root_budget_state = tracker.to_dict()
     await db.flush()
     return tracker

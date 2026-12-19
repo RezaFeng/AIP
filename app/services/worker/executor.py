@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.concurrency import qos_lane_for_run
 from app.core.enums.governance import ResourceType
+from app.core.enums.model import ModelCallRole
 from app.core.settings import AppSettings
 from app.core.tenant import tenant_scope
 from app.models.agent import AgentConfig
@@ -163,6 +164,11 @@ async def resolve_stored_model(
         employee_no=employee_no or None,
         org_code=org_code or None,
         qos_lane=qos_lane_for_run(run),
+        call_role=(
+            ModelCallRole.SUBAGENT.value
+            if run.parent_run_id is not None
+            else ModelCallRole.PRIMARY.value
+        ),
     )
     return build_chat_model(
         model,

@@ -17,7 +17,7 @@ import httpx
 from app.core.concurrency import QoSLane
 from app.core.credentials import decrypt_provider_credentials
 from app.core.custom_exception import CustomException
-from app.core.enums.model import ProviderAuthType
+from app.core.enums.model import ModelCallRole, ProviderAuthType
 from app.core.registry import PluginRegistry
 from app.services.providers.dialects import validate_headers
 
@@ -37,6 +37,7 @@ class RequestContext:
     employee_no: str | None = None
     org_code: str | None = None
     qos_lane: QoSLane = QoSLane.P0_INTERACTIVE
+    call_role: str = ModelCallRole.PRIMARY.value
 
 
 class AuthSigner(Protocol):

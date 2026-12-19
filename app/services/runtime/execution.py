@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.concurrency import QoSLane
 from app.core.enums.common import MessageRole
-from app.core.enums.model import ModelCapability, ModelDefaultSlot, ModelThinkingMode
+from app.core.enums.model import ModelCallRole, ModelCapability, ModelDefaultSlot, ModelThinkingMode
 from app.core.enums.run import InterruptKind, RunModelFailureReason, RunRuntimeFailureReason, RunState
 from app.core.security import build_execution_principal_from_run
 from app.core.settings import AppSettings
@@ -41,7 +41,7 @@ from app.services.providers.availability import (
     record_model_availability,
     resolve_default_model,
 )
-from app.services.providers.dialects import resolve_effective_context_window
+from app.services.providers.dialects import resolve_model_capabilities
 from app.services.providers.gateway import RequestContext, build_chat_model
 from app.services.runtime.attempts import (
     AttemptRef,
@@ -134,6 +134,7 @@ async def _resolve_default_summary_model(
             trace_id=run.trace_id,
             tenant_id=run.tenant_id,
             qos_lane=QoSLane.P2_BACKGROUND,
+            call_role=ModelCallRole.COMPACTION_SUMMARY.value,
         ),
         redis_enabled=redis_enabled,
     )
@@ -247,15 +248,21 @@ async def prepare_run_context(
     context_contributions = []
     summary_model: Model | None = None
     session_allowed_names: frozenset[str] = frozenset()
-    effective_window = (
-        resolve_effective_context_window(
+    resolved_model_caps = (
+        resolve_model_capabilities(
             explicit_context_window=catalog_model.context_window,
+            probed_context_window=getattr(catalog_model, "probed_context_window", None),
             standard_model=catalog_model.standard_model,
             external_id=catalog_model.external_id,
+            max_output_tokens=catalog_model.max_output_tokens,
+            unknown_fallback_window=active_settings.run.unknown_model_context_window,
         )
         if catalog_model is not None
-        else None
+        else resolve_model_capabilities(
+            unknown_fallback_window=active_settings.run.unknown_model_context_window,
+        )
     )
+    effective_window = resolved_model_caps.effective_context_window
     try:
         async with sessions() as db:
             toolset = await resolve_run_toolset(db, sessions, run, lease_token, resolve_tools, resume=resume, settings=active_settings)
@@ -297,6 +304,7 @@ async def prepare_run_context(
         tool_specs=toolset.tool_specs,
         extra_tool_names=tuple(toolset.tool_specs),
         context_window=effective_window,
+        context_window_source=resolved_model_caps.source.value,
         model_name=catalog_model.display_name if catalog_model is not None else None,
         model_external_id=catalog_model.external_id if catalog_model is not None else None,
         recursion_limit=None,

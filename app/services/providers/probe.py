@@ -14,10 +14,10 @@ from pydantic_ai.messages import ModelRequest
 from pydantic_ai.models import Model
 from pydantic_ai.settings import ModelSettings
 
-from app.core.enums.model import ModelKind, ModelProbeFailure
+from app.core.enums.model import ModelCallRole, ModelKind, ModelProbeFailure
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.schemas.provider import ConnectionTestOut, ModelTestOut
-from app.services.providers.auth import AuthSigner
+from app.services.providers.auth import AuthSigner, RequestContext
 from app.services.providers.client_pool import TransportProfile, get_provider_client_pool
 from app.services.providers.dialects import (
     ModelCircuitOpenError, ProviderConnectionError, ProviderStatusError, ProviderTimeoutError, public_reasoning_text,
@@ -194,7 +194,11 @@ async def probe_model(
             if not rr.results:
                 failure = ModelProbeFailure.INVALID_RESPONSE
         else:
-            active_chat = chat_model or build_chat_model(targets=[active_target], max_output_tokens=_CHAT_PING_MAX_TOKENS)
+            active_chat = chat_model or build_chat_model(
+                targets=[active_target],
+                max_output_tokens=_CHAT_PING_MAX_TOKENS,
+                request_context=RequestContext(call_role=ModelCallRole.ADMIN_PROBE.value),
+            )
             async with asyncio.timeout(float(max(active_target.first_token_timeout_seconds, 30) + 5)):
                 response = await model_request(
                     active_chat,

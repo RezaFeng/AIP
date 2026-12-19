@@ -1083,8 +1083,21 @@ class RootUsageBudgetTracker:
     reserved_tokens_by_op: dict[str, int] = field(default_factory=dict)
     settled_tokens_by_op: dict[str, int] = field(default_factory=dict)
     model_op_run_ids: dict[str, str] = field(default_factory=dict)
+    model_op_roles: dict[str, str] = field(default_factory=dict)
+    settled_model_calls_by_role: dict[str, int] = field(default_factory=dict)
+    settled_tokens_by_role: dict[str, int] = field(default_factory=dict)
     settled_steps: int = 0
     settled_steps_by_op: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def settled_subagent_spawns(self) -> int:
+        """根任务树已结算的子代理派生次数（五维计量独立视图）。"""
+        return sum(max(0, int(v)) for k, v in self.settled_by_action.items() if k.startswith("subagent:"))
+
+    @property
+    def settled_tool_actions(self) -> int:
+        """根任务树已结算的副作用/工具动作次数（五维计量独立视图，不含子代理派生）。"""
+        return max(0, self.settled_actions - self.settled_subagent_spawns)
 
     @property
     def committed_and_reserved(self) -> int:
@@ -1173,10 +1186,12 @@ class RootUsageBudgetTracker:
         *,
         reserve_tokens: int = 0,
         run_id: str | None = None,
+        role: str = "primary",
     ) -> tuple[bool, str | None]:
-        """按 op_id 幂等预留根任务模型调用与在途 Token 额度，防止并发请求超发越过 max_total_tokens。"""
+        """按 op_id 幂等预留根任务模型调用与在途 Token 额度（含主模型、摘要压缩、子代理与重试），防止并发请求超发。"""
         units = max(0, int(calls))
         eff_reserve_tokens = max(0, int(reserve_tokens))
+        clean_role = str(role or "primary").strip() or "primary"
         if (
             op_id in self.reserved_model_calls_by_op
             or op_id in self.reserved_tokens_by_op
@@ -1184,6 +1199,8 @@ class RootUsageBudgetTracker:
         ):
             if run_id and op_id not in self.settled_model_calls_by_op:
                 self.model_op_run_ids.setdefault(op_id, str(run_id))
+            if op_id not in self.settled_model_calls_by_op:
+                self.model_op_roles.setdefault(op_id, clean_role)
             return True, None
         if self.max_total_tokens is not None:
             if self.committed_and_reserved_tokens >= self.max_total_tokens:
@@ -1197,8 +1214,10 @@ class RootUsageBudgetTracker:
             self.reserved_model_calls_by_op[op_id] = units
         if eff_reserve_tokens > 0:
             self.reserved_tokens_by_op[op_id] = eff_reserve_tokens
-        if (units > 0 or eff_reserve_tokens > 0) and run_id:
-            self.model_op_run_ids[op_id] = str(run_id)
+        if units > 0 or eff_reserve_tokens > 0:
+            self.model_op_roles[op_id] = clean_role
+            if run_id:
+                self.model_op_run_ids[op_id] = str(run_id)
         return True, None
 
     def settle_model_usage(
@@ -1208,22 +1227,33 @@ class RootUsageBudgetTracker:
         model_calls: int = 0,
         total_tokens: int = 0,
         steps: int = 0,
+        role: str | None = None,
     ) -> None:
-        """按 op_id 幂等结算根任务累计模型调用次数、Token 消耗与步骤数，并释放对应在途预留额度。"""
+        """按 op_id 幂等结算根任务累计模型调用次数与 Token 消耗（按角色分列明细），并释放对应在途预留额度。"""
         self.reserved_model_calls_by_op.pop(op_id, None)
         self.reserved_tokens_by_op.pop(op_id, None)
         self.model_op_run_ids.pop(op_id, None)
+        stored_role = self.model_op_roles.pop(op_id, None)
+        eff_role = str(role or stored_role or "primary").strip() or "primary"
         calls = max(0, int(model_calls))
         tokens = max(0, int(total_tokens))
         step_inc = max(0, int(steps))
         if calls > 0 and op_id not in self.settled_model_calls_by_op:
             self.settled_model_calls_by_op[op_id] = calls
             self.settled_model_calls += calls
+            self.settled_model_calls_by_role[eff_role] = int(self.settled_model_calls_by_role.get(eff_role, 0)) + calls
         if tokens > 0 and op_id not in self.settled_tokens_by_op:
             self.settled_tokens_by_op[op_id] = tokens
             self.settled_total_tokens += tokens
-        if step_inc > 0 and op_id not in self.settled_steps_by_op:
-            self.settled_steps_by_op[op_id] = step_inc
+            self.settled_tokens_by_role[eff_role] = int(self.settled_tokens_by_role.get(eff_role, 0)) + tokens
+        if step_inc > 0:
+            self.settle_step(op_id, steps=step_inc)
+
+    def settle_step(self, step_op_id: str, *, steps: int = 1) -> None:
+        """按步骤检查点业务身份 step_op_id 独立幂等结算 Agent 推理步数（与模型请求提前结算完全正交）。"""
+        step_inc = max(0, int(steps))
+        if step_inc > 0 and step_op_id not in self.settled_steps_by_op:
+            self.settled_steps_by_op[step_op_id] = step_inc
             self.settled_steps += step_inc
 
     def release_model_call(self, op_id: str) -> None:
@@ -1231,6 +1261,7 @@ class RootUsageBudgetTracker:
         self.reserved_model_calls_by_op.pop(op_id, None)
         self.reserved_tokens_by_op.pop(op_id, None)
         self.model_op_run_ids.pop(op_id, None)
+        self.model_op_roles.pop(op_id, None)
 
     def holds_model_op(self, op_id: str) -> bool:
         return op_id in self.reserved_model_calls_by_op or op_id in self.reserved_tokens_by_op
@@ -1264,9 +1295,10 @@ class RootUsageBudgetTracker:
         if owner_run_id and owner_run_id in run_id_set:
             return owner_run_id
         if op_id.startswith("model:"):
-            parts = op_id.split(":", 2)
-            if len(parts) >= 2 and parts[1] in run_id_set:
-                return parts[1]
+            parts = op_id.split(":")
+            for seg in parts[1:3]:
+                if seg in run_id_set:
+                    return seg
         return None
 
     def collect_run_reservations(
@@ -1307,6 +1339,7 @@ class RootUsageBudgetTracker:
         reserved_model_calls: dict[str, int] = {}
         reserved_tokens: dict[str, int] = {}
         model_owners: dict[str, str] = {}
+        model_roles: dict[str, str] = {}
         for op_id in set(self.reserved_model_calls_by_op) | set(self.reserved_tokens_by_op):
             owner = self._model_op_belongs_to_runs(op_id, self.model_op_run_ids.get(op_id), run_id_set)
             if owner is not None:
@@ -1315,6 +1348,8 @@ class RootUsageBudgetTracker:
                 if op_id in self.reserved_tokens_by_op:
                     reserved_tokens[op_id] = int(self.reserved_tokens_by_op[op_id])
                 model_owners[op_id] = owner
+                if op_id in self.model_op_roles:
+                    model_roles[op_id] = self.model_op_roles[op_id]
 
         return {
             "reserved_actions": reserved_actions,
@@ -1323,6 +1358,7 @@ class RootUsageBudgetTracker:
             "reserved_model_calls": reserved_model_calls,
             "reserved_tokens": reserved_tokens,
             "model_owners": model_owners,
+            "model_roles": model_roles,
         }
 
     def can_accept_transferred_reservations(self, bundle: dict[str, Any]) -> tuple[bool, str | None]:
@@ -1370,11 +1406,13 @@ class RootUsageBudgetTracker:
             self.reserved_model_calls_by_op.pop(op_id, None)
             self.reserved_tokens_by_op.pop(op_id, None)
             self.model_op_run_ids.pop(op_id, None)
+            self.model_op_roles.pop(op_id, None)
 
     def apply_transferred_reservations(self, bundle: dict[str, Any]) -> None:
         """在目标根登记已通过容量预检的迁入在途预留（幂等，不重复累计已存在键）。"""
         action_owners: dict[str, str] = bundle.get("action_owners") or {}
         model_owners: dict[str, str] = bundle.get("model_owners") or {}
+        model_roles: dict[str, str] = bundle.get("model_roles") or {}
         for act_id, units in (bundle.get("reserved_actions") or {}).items():
             if int(units) <= 0:
                 continue
@@ -1397,6 +1435,8 @@ class RootUsageBudgetTracker:
                 self.reserved_model_calls_by_op[op_id] = int(calls)
                 if op_id in model_owners:
                     self.model_op_run_ids[op_id] = model_owners[op_id]
+                if op_id in model_roles:
+                    self.model_op_roles[op_id] = model_roles[op_id]
         for op_id, tokens in (bundle.get("reserved_tokens") or {}).items():
             if int(tokens) <= 0:
                 continue
@@ -1404,12 +1444,16 @@ class RootUsageBudgetTracker:
                 self.reserved_tokens_by_op[op_id] = int(tokens)
                 if op_id in model_owners:
                     self.model_op_run_ids[op_id] = model_owners[op_id]
+                if op_id in model_roles:
+                    self.model_op_roles[op_id] = model_roles[op_id]
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "v": 2,
             "max_total_actions": int(self.max_total_actions),
             "settled_actions": int(self.settled_actions),
+            "settled_tool_actions": int(self.settled_tool_actions),
+            "settled_subagent_spawns": int(self.settled_subagent_spawns),
             "reserved_by_action": {str(k): int(v) for k, v in self.reserved_by_action.items() if int(v) > 0},
             "unknown_pending_by_action": {str(k): int(v) for k, v in self.unknown_pending_by_action.items() if int(v) > 0},
             "settled_by_action": {str(k): int(v) for k, v in self.settled_by_action.items()},
@@ -1420,15 +1464,22 @@ class RootUsageBudgetTracker:
             },
             "max_model_calls": int(self.max_model_calls) if self.max_model_calls is not None else None,
             "settled_model_calls": int(self.settled_model_calls),
+            "settled_model_calls_by_role": {str(k): int(v) for k, v in self.settled_model_calls_by_role.items() if int(v) > 0},
             "reserved_model_calls_by_op": {str(k): int(v) for k, v in self.reserved_model_calls_by_op.items() if int(v) > 0},
             "settled_model_calls_by_op": {str(k): int(v) for k, v in self.settled_model_calls_by_op.items() if int(v) > 0},
             "max_total_tokens": int(self.max_total_tokens) if self.max_total_tokens is not None else None,
             "settled_total_tokens": int(self.settled_total_tokens),
+            "settled_tokens_by_role": {str(k): int(v) for k, v in self.settled_tokens_by_role.items() if int(v) > 0},
             "reserved_tokens_by_op": {str(k): int(v) for k, v in self.reserved_tokens_by_op.items() if int(v) > 0},
             "settled_tokens_by_op": {str(k): int(v) for k, v in self.settled_tokens_by_op.items() if int(v) > 0},
             "model_op_run_ids": {
                 str(k): str(v)
                 for k, v in self.model_op_run_ids.items()
+                if (k in self.reserved_model_calls_by_op or k in self.reserved_tokens_by_op) and str(v)
+            },
+            "model_op_roles": {
+                str(k): str(v)
+                for k, v in self.model_op_roles.items()
                 if (k in self.reserved_model_calls_by_op or k in self.reserved_tokens_by_op) and str(v)
             },
             "in_flight_model_ops": self.in_flight_model_ops,
@@ -1496,6 +1547,12 @@ class RootUsageBudgetTracker:
             if isinstance(model_runs_raw, dict)
             else {}
         )
+        model_roles_raw = raw.get("model_op_roles")
+        model_op_roles = (
+            {str(k): str(v) for k, v in model_roles_raw.items() if isinstance(k, str) and isinstance(v, str) and v}
+            if isinstance(model_roles_raw, dict)
+            else {}
+        )
         in_flight_raw = raw.get("in_flight_model_ops")
         if isinstance(in_flight_raw, dict):
             for op_id, item in in_flight_raw.items():
@@ -1507,6 +1564,8 @@ class RootUsageBudgetTracker:
                     res_tokens[op_id] = int(item["reserved_tokens"])
                 if op_id not in model_op_run_ids and isinstance(item.get("run_id"), str) and item["run_id"]:
                     model_op_run_ids[op_id] = str(item["run_id"])
+                if op_id not in model_op_roles and isinstance(item.get("role"), str) and item["role"]:
+                    model_op_roles[op_id] = str(item["role"])
         set_calls_raw = raw.get("settled_model_calls_by_op")
         set_calls = (
             {str(k): max(0, int(v)) for k, v in set_calls_raw.items() if isinstance(k, str) and int(v) > 0}
@@ -1517,6 +1576,12 @@ class RootUsageBudgetTracker:
             max(0, int(raw.get("settled_model_calls") or 0)),
             sum(set_calls.values()),
         )
+        calls_by_role_raw = raw.get("settled_model_calls_by_role")
+        settled_model_calls_by_role = (
+            {str(k): max(0, int(v)) for k, v in calls_by_role_raw.items() if isinstance(k, str) and int(v) > 0}
+            if isinstance(calls_by_role_raw, dict)
+            else {}
+        )
         set_tokens_raw = raw.get("settled_tokens_by_op")
         set_tokens = (
             {str(k): max(0, int(v)) for k, v in set_tokens_raw.items() if isinstance(k, str) and int(v) > 0}
@@ -1526,6 +1591,12 @@ class RootUsageBudgetTracker:
         settled_total_tokens = max(
             max(0, int(raw.get("settled_total_tokens") or 0)),
             sum(set_tokens.values()),
+        )
+        tokens_by_role_raw = raw.get("settled_tokens_by_role")
+        settled_tokens_by_role = (
+            {str(k): max(0, int(v)) for k, v in tokens_by_role_raw.items() if isinstance(k, str) and int(v) > 0}
+            if isinstance(tokens_by_role_raw, dict)
+            else {}
         )
         set_steps_raw = raw.get("settled_steps_by_op")
         set_steps = (
@@ -1553,6 +1624,9 @@ class RootUsageBudgetTracker:
             reserved_tokens_by_op=res_tokens,
             settled_tokens_by_op=set_tokens,
             model_op_run_ids=model_op_run_ids,
+            model_op_roles=model_op_roles,
+            settled_model_calls_by_role=settled_model_calls_by_role,
+            settled_tokens_by_role=settled_tokens_by_role,
             settled_steps=settled_steps,
             settled_steps_by_op=set_steps,
         )

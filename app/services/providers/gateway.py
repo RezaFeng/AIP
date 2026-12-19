@@ -38,7 +38,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.concurrency import QoSLane as QoSLane
 from app.core.custom_exception import CustomException
-from app.core.enums.model import ModelCapability, ModelKind, ModelThinkingMode, ProviderKind
+from app.core.enums.model import ModelCallRole, ModelCapability, ModelKind, ModelThinkingMode, ProviderKind
 from app.core.lifespan import register_shutdown_hook
 from app.core.registry import PluginSlot
 from app.core.security import RequestActorContext
@@ -76,6 +76,37 @@ _DEFAULT_PROFILE = OpenAIModelProfile(
     supports_tools=True, supports_text_output=True, supports_json_schema_output=True,
     supports_json_object_output=True, supports_image_input=True, default_structured_output_mode="native",
 )
+
+_GATEWAY_ROLE_USAGE: dict[str, dict[str, int]] = {}
+
+
+def record_gateway_role_usage(
+    role: str | None,
+    *,
+    calls: int = 1,
+    failed: bool = False,
+    total_tokens: int = 0,
+) -> None:
+    """按模型调用业务角色记录网关层真实发包计数、失败次数与消耗 Token（统一可观测台账）。"""
+    key = str(role or ModelCallRole.PRIMARY.value).strip() or ModelCallRole.PRIMARY.value
+    bucket = _GATEWAY_ROLE_USAGE.setdefault(
+        key,
+        {"calls": 0, "failed_calls": 0, "total_tokens": 0},
+    )
+    bucket["calls"] += max(0, int(calls))
+    if failed:
+        bucket["failed_calls"] += max(0, int(calls))
+    bucket["total_tokens"] += max(0, int(total_tokens))
+
+
+def get_gateway_role_usage_snapshot() -> dict[str, dict[str, int]]:
+    """返回网关按调用角色累计的物理请求与 Token 快照副本。"""
+    return {k: dict(v) for k, v in _GATEWAY_ROLE_USAGE.items()}
+
+
+def reset_gateway_role_usage_snapshot() -> None:
+    """清空进程内网关角色计量快照（供隔离测试断言使用）。"""
+    _GATEWAY_ROLE_USAGE.clear()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1152,12 +1183,33 @@ class GatewayModel(Model):
                     try:
                         response, ttft_ms = await self._invoke_target_once(target, messages, settings_map, model_request_parameters)
                     except FAILOVER_EXCEPTIONS as exc:
+                        record_gateway_role_usage(
+                            self.request_context.call_role if self.request_context is not None else ModelCallRole.PRIMARY.value,
+                            calls=1,
+                            failed=True,
+                        )
                         last_error = exc
                         if await _failover_or_cooldown(exc, target, remaining, slot, redis_enabled=self.redis_enabled):
                             continue
                         if idx > 0:
                             _mark_flag(exc, "_gateway_failed_over")
                         raise
+                    except BaseException:
+                        record_gateway_role_usage(
+                            self.request_context.call_role if self.request_context is not None else ModelCallRole.PRIMARY.value,
+                            calls=1,
+                            failed=True,
+                        )
+                        raise
+                    req_tokens = int(getattr(response.usage, "total_tokens", 0) or 0) or (
+                        int(getattr(response.usage, "input_tokens", 0) or 0) + int(getattr(response.usage, "output_tokens", 0) or 0)
+                    )
+                    record_gateway_role_usage(
+                        self.request_context.call_role if self.request_context is not None else ModelCallRole.PRIMARY.value,
+                        calls=1,
+                        failed=False,
+                        total_tokens=req_tokens,
+                    )
                     slot.succeeded = True
                     await registry.record_success(
                         target.model_id,
@@ -1194,9 +1246,21 @@ class GatewayModel(Model):
         if not candidates:
             raise CustomException(status_code=409, custom_code=10005, detail="当前模型无可用的推理通道")
         streamed = GatewayStreamedResponse(model_request_parameters, self, list(messages), settings_map, candidates)
+        role_label = self.request_context.call_role if self.request_context is not None else ModelCallRole.PRIMARY.value
+        stream_failed = False
         try:
             yield streamed
+        except BaseException:
+            stream_failed = True
+            raise
         finally:
+            stream_tokens = 0
+            with suppress(Exception):
+                u = streamed.usage()
+                stream_tokens = int(getattr(u, "total_tokens", 0) or 0) or (
+                    int(getattr(u, "input_tokens", 0) or 0) + int(getattr(u, "output_tokens", 0) or 0)
+                )
+            record_gateway_role_usage(role_label, calls=1, failed=stream_failed, total_tokens=stream_tokens)
             await streamed.aclose()
 
 

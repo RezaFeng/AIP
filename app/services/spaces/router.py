@@ -21,7 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, a
 
 from app.core.context_budget import ProportionalContextBudgeter, pack_items_within_budget
 from app.core.custom_exception import CustomException
-from app.core.enums.model import ModelCapability, ModelDefaultSlot, ModelThinkingMode
+from app.core.enums.model import ModelCallRole, ModelCapability, ModelDefaultSlot, ModelThinkingMode
 from app.core.enums.run import RunState
 from app.core.enums.space import SpaceAutoRespondMode, SpaceSenderType
 from app.core.registry import PluginSlot
@@ -44,7 +44,7 @@ from app.services.providers.availability import (
     effective_capabilities,
     resolve_default_model,
 )
-from app.services.providers.gateway import build_chat_model
+from app.services.providers.gateway import RequestContext, build_chat_model
 from app.services.runtime.lifecycle import TERMINAL_STATES
 from app.services.sessions.service import (
     SpaceTopicSessionSummary,
@@ -345,6 +345,10 @@ def _build_router_model_and_output(
         temperature=0.0 if t_mode == ModelThinkingMode.DISABLED else None,
         max_output_tokens=1024,
         thinking_mode=t_mode,
+        request_context=RequestContext(
+            tenant_id=getattr(router_model, "tenant_id", None),
+            call_role=ModelCallRole.SPACE_ROUTER.value,
+        ),
         redis_enabled=redis_enabled,
     )
     output_type: Any = (

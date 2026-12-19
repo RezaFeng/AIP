@@ -343,6 +343,7 @@ async def create_run(
                     project_instructions = parent_row[2]
     if not resolved_trace_id:
         resolved_trace_id = new_trace_id()
+    default_root_actions = max(1, int(effective_run_settings.default_root_max_total_actions or DEFAULT_ROOT_MAX_TOTAL_ACTIONS))
     eff_root_actions = (
         root_max_total_actions if root_max_total_actions is not None else effective_run_settings.root_max_total_actions
     )
@@ -357,12 +358,13 @@ async def create_run(
         eff_root_actions is not None
         or eff_root_model_calls is not None
         or eff_root_tokens is not None
+        or default_root_actions != DEFAULT_ROOT_MAX_TOTAL_ACTIONS
     ):
         initial_root_budget_state = RootUsageBudgetTracker(
             max_total_actions=(
                 max(1, int(eff_root_actions))
                 if eff_root_actions is not None
-                else DEFAULT_ROOT_MAX_TOTAL_ACTIONS
+                else default_root_actions
             ),
             max_model_calls=max(1, int(eff_root_model_calls)) if eff_root_model_calls is not None else None,
             max_total_tokens=max(1, int(eff_root_tokens)) if eff_root_tokens is not None else None,
