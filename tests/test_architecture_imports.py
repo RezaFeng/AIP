@@ -1376,7 +1376,7 @@ def test_all_plugin_register_entrypoints_are_frozen_after_startup() -> None:
                         handwritten_frozen.append(f"{rel}:{node.lineno} -> {target.id}")
     assert not handwritten_frozen, "禁止在 app/core/registry.py 之外手写局部 _FROZEN 标志:\n" + "\n".join(handwritten_frozen)
 
-    # 2. 扫描全仓所有 def register_* 与配置型 def set_* 函数：禁止绕过 PluginRegistry / PluginSlot 直接写裸全局 dict 或 global 槽位
+    # 2. 扫描全仓所有 def register_* 与配置型 def set_* / configure_* 函数：禁止绕过 PluginRegistry / PluginSlot 直接写裸全局容器或 global 槽位
     non_plugin_register_fns = {
         "register_exception_handlers",
         "register_worker",
@@ -1384,6 +1384,7 @@ def test_all_plugin_register_entrypoints_are_frozen_after_startup() -> None:
         "register_run_sources_for_extraction",
         "register_space_message_for_extraction",
         "set_user_password",
+        "configure_telemetry",
     }
     bare_mutations: list[str] = []
     discovered_register_modules: set[str] = set()
@@ -1395,7 +1396,7 @@ def test_all_plugin_register_entrypoints_are_frozen_after_startup() -> None:
             if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
             is_plugin_mutator = node.name.startswith("register_") or (
-                rel.parts[:2] == ("app", "services") and node.name.startswith("set_")
+                rel.parts[:2] == ("app", "services") and node.name.startswith(("set_", "configure_"))
             )
             if not is_plugin_mutator or node.name in non_plugin_register_fns:
                 continue
@@ -1438,12 +1439,15 @@ def test_all_plugin_register_entrypoints_are_frozen_after_startup() -> None:
         "spaces.hooks.max_input_bytes",
         "sessions.delegation.max_parallel_subagents",
         "sessions.delegation.artifact_settings",
+        "memory.service.runtime",
     ):
         assert required_container in containers, f"缺少关键单源插件容器登记: {required_container}"
 
     # 3. 冻结后所有已登记容器与代表性高频/历史漏冻入口（含带配置副作用的插件入口）均必须先拦截再抛 RuntimeError，不得产生任何半途修改
     from app.services.agents.service import register_agent_deleted_listener, unregister_agent_deleted_listener
     from app.services.automations.tool_source import register_space_automation_tool_bridge
+    from app.services.memory.hooks import register_memory_plugins
+    from app.services.memory.service import configure_memory_runtime, memory_runtime_or_none
     from app.services.projects.hooks import get_project_max_input_bytes, register_project_plugins, set_project_max_input_bytes
     from app.services.sessions.delegation import get_max_parallel_subagents, set_max_parallel_subagents
     from app.services.spaces.hooks import get_space_max_input_bytes, register_space_plugins, set_space_max_input_bytes
@@ -1452,6 +1456,7 @@ def test_all_plugin_register_entrypoints_are_frozen_after_startup() -> None:
     before_project_max = get_project_max_input_bytes()
     before_space_max = get_space_max_input_bytes()
     before_parallel_sub = get_max_parallel_subagents()
+    before_memory_rt = memory_runtime_or_none()
     try:
         freeze_plugin_registries()
         assert is_plugin_registries_frozen()
@@ -1475,6 +1480,8 @@ def test_all_plugin_register_entrypoints_are_frozen_after_startup() -> None:
             lambda: register_space_plugins(redis_enabled=True, max_input_bytes=1),
             lambda: set_space_max_input_bytes(1),
             lambda: set_max_parallel_subagents(99),
+            lambda: configure_memory_runtime(object()),  # type: ignore[arg-type]
+            lambda: register_memory_plugins(object()),  # type: ignore[arg-type]
         ):
             try:
                 fn()
@@ -1485,6 +1492,7 @@ def test_all_plugin_register_entrypoints_are_frozen_after_startup() -> None:
         assert get_project_max_input_bytes() == before_project_max
         assert get_space_max_input_bytes() == before_space_max
         assert get_max_parallel_subagents() == before_parallel_sub
+        assert memory_runtime_or_none() is before_memory_rt
     finally:
         if not was_frozen:
             unfreeze_plugin_registries()
