@@ -5,7 +5,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from contextlib import suppress
 from datetime import datetime, timedelta
 from hashlib import sha256
 import json
@@ -28,8 +27,9 @@ from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.model import ModelThinkingMode
 from app.core.enums.run import RunExecutionMode, RunState, RunTriggerSource
 from app.core.enums.tool import BuiltinCapability
+from app.core.security import has_tenant_membership_records, is_active_tenant_member
 from app.core.settings import ArtifactStorageSettings, McpSettings, RunRuntimeSettings, WorkerSettings
-from app.core.tenant import system_cross_tenant_scope, tenant_scope
+from app.core.tenant import TenantScopeMode, get_tenant_scope, system_cross_tenant_scope, tenant_scope
 from app.db.session import AsyncSessionLocal
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
@@ -46,8 +46,15 @@ from app.services.agents.service import (
     render_agent_prompt,
     resolve_direct_agent_workspace_mode,
 )
+from app.services.artifacts.access import (
+    filter_accessible_artifacts,
+    get_owned_artifact,
+    load_owned_ready_artifacts_map,
+)
+from app.services.artifacts.codecs import ArtifactNotFoundError
 from app.services.artifacts.context import link_existing_artifacts_to_run_message
 from app.services.artifacts.store import save_inbox_overflow_artifact
+from app.services.auth.identity import audit as record_audit_event
 from app.services.harness.context import assemble_model_request_context, compute_l1_goal_token_budget
 from app.services.harness.prompts import build_system_prompt
 from app.services.projects.service import get_owned_project_summary
@@ -224,9 +231,120 @@ async def enqueue_session_inbox_event(
     return event
 
 
-def format_inbox_event_summary(event: SessionInboxEvent) -> str:
+def _collect_event_artifact_refs(ev: SessionInboxEvent) -> list[str]:
+    refs: list[str] = []
+    overflow_id = str(getattr(ev, "overflow_artifact_id", None) or "").strip()
+    if overflow_id:
+        refs.append(overflow_id)
+    payload = ev.payload if isinstance(ev.payload, Mapping) else {}
+    for key in ("full_output_artifact_id", "overflow_artifact_id"):
+        val = str(payload.get(key) or "").strip()
+        if val:
+            refs.append(val)
+    raw_arts = payload.get("artifacts")
+    if isinstance(raw_arts, list):
+        for item in raw_arts:
+            if isinstance(item, Mapping):
+                aid = str(item.get("artifact_id") or "").strip()
+                if aid:
+                    refs.append(aid)
+    return refs
+
+
+async def _verify_and_sanitize_inbox_event_artifacts(
+    db: AsyncSession,
+    *,
+    events: Sequence[SessionInboxEvent],
+    actor_id: int,
+    tenant_id: int,
+) -> tuple[dict[str, dict[str, Any]], dict[str, str | None], set[str]]:
+    """投递前按当前租户与主体实时复核收件箱事件引用的全部 Artifact 权限，剥离已删除/过期/撤销/跨租户指针。"""
+    all_ref_ids: list[str] = []
+    for ev in events:
+        all_ref_ids.extend(_collect_event_artifact_refs(ev))
+    unique_ref_ids = list(dict.fromkeys(all_ref_ids))
+
+    allowed_ids: set[str] = set()
+    if unique_ref_ids:
+        with tenant_scope(int(tenant_id)):
+            owned_map = await load_owned_ready_artifacts_map(db, actor_id, unique_ref_ids)
+            same_tenant_owned = [art for art in owned_map.values() if int(art.tenant_id) == int(tenant_id)]
+            if same_tenant_owned:
+                allowed_ids.update(
+                    await filter_accessible_artifacts(
+                        db,
+                        actor_id,
+                        same_tenant_owned,
+                        check_run=True,
+                        check_validity=True,
+                    )
+                )
+            for ref_id in unique_ref_ids:
+                if ref_id in allowed_ids or ref_id in owned_map:
+                    continue
+                try:
+                    shared_art = await get_owned_artifact(db, ref_id, actor_id, check_run=True)
+                except ArtifactNotFoundError:
+                    continue
+                if int(shared_art.tenant_id) == int(tenant_id):
+                    allowed_ids.add(shared_art.id)
+
+    sanitized_payloads: dict[str, dict[str, Any]] = {}
+    verified_overflow_ids: dict[str, str | None] = {}
+    revoked_ids: set[str] = set()
+
+    for ev in events:
+        raw_overflow = str(getattr(ev, "overflow_artifact_id", None) or "").strip() or None
+        if raw_overflow is not None and raw_overflow not in allowed_ids:
+            revoked_ids.add(raw_overflow)
+            verified_overflow_ids[ev.id] = None
+        else:
+            verified_overflow_ids[ev.id] = raw_overflow
+
+        orig_payload = dict(ev.payload) if isinstance(ev.payload, Mapping) else {}
+        sanitized = dict(orig_payload)
+        redacted_count = 0
+
+        full_id = str(sanitized.get("full_output_artifact_id") or "").strip()
+        if full_id and full_id not in allowed_ids:
+            revoked_ids.add(full_id)
+            sanitized.pop("full_output_artifact_id", None)
+            sanitized.pop("full_output_filename", None)
+            redacted_count += 1
+
+        payload_overflow = str(sanitized.get("overflow_artifact_id") or "").strip()
+        if payload_overflow and payload_overflow not in allowed_ids:
+            revoked_ids.add(payload_overflow)
+            sanitized.pop("overflow_artifact_id", None)
+            redacted_count += 1
+
+        raw_arts = sanitized.get("artifacts")
+        if isinstance(raw_arts, list):
+            kept_arts: list[Any] = []
+            for item in raw_arts:
+                if isinstance(item, Mapping):
+                    aid = str(item.get("artifact_id") or "").strip()
+                    if aid and aid not in allowed_ids:
+                        revoked_ids.add(aid)
+                        redacted_count += 1
+                        continue
+                kept_arts.append(item)
+            sanitized["artifacts"] = kept_arts
+
+        if redacted_count > 0:
+            sanitized["redacted_artifact_refs"] = redacted_count
+        sanitized_payloads[ev.id] = sanitized
+
+    return sanitized_payloads, verified_overflow_ids, revoked_ids
+
+
+def format_inbox_event_summary(
+    event: SessionInboxEvent,
+    *,
+    payload_override: Mapping[str, Any] | None = None,
+) -> str:
     """将单条收件箱事件无损格式化为人类与模型均易读的结构化摘要文本（保留全文/交付物指针与 100% 交付物清单）。"""
-    payload = event.payload if isinstance(event.payload, dict) else {}
+    payload = payload_override if payload_override is not None else (event.payload if isinstance(event.payload, dict) else {})
     kind = event.source_kind
     src_id = event.source_run_id or str(payload.get("run_id") or "")
     label = str(payload.get("name") or payload.get("task") or payload.get("topic_title") or "后台任务").strip()
@@ -268,6 +386,9 @@ def format_inbox_event_summary(event: SessionInboxEvent) -> str:
         ]
         if art_parts:
             lines.append("产出交付物：" + "、".join(art_parts))
+    redacted_refs = int(payload.get("redacted_artifact_refs") or 0)
+    if redacted_refs > 0:
+        lines.append(f"安全提示：已自动省略 {redacted_refs} 个已失效或无权访问的产物引用。")
     return "\n".join(lines)
 
 
@@ -278,10 +399,17 @@ def _inbox_wakeup_header_lines(count: int) -> list[str]:
     ]
 
 
-def _format_inbox_event_block(index: int, ev: SessionInboxEvent, *, include_raw_json: bool = True) -> str:
-    block_lines = [f"{index}. {format_inbox_event_summary(ev)}"]
-    if include_raw_json and ev.payload:
-        raw_json = json.dumps(ev.payload, ensure_ascii=False)
+def _format_inbox_event_block(
+    index: int,
+    ev: SessionInboxEvent,
+    *,
+    include_raw_json: bool = True,
+    payload_override: Mapping[str, Any] | None = None,
+) -> str:
+    effective_payload = payload_override if payload_override is not None else ev.payload
+    block_lines = [f"{index}. {format_inbox_event_summary(ev, payload_override=payload_override)}"]
+    if include_raw_json and effective_payload:
+        raw_json = json.dumps(effective_payload, ensure_ascii=False)
         block_lines.append(f"   结构化载荷：{raw_json}")
     return "\n".join(block_lines)
 
@@ -293,6 +421,9 @@ def _format_compact_oversized_event_block(
     max_block_chars: int,
     max_block_tokens: int | None = None,
     overflow_ref: Mapping[str, Any] | None = None,
+    payload_override: Mapping[str, Any] | None = None,
+    overflow_artifact_id_override: str | None = None,
+    has_overflow_override: bool = False,
 ) -> str:
     """当首条事件自身超出单次运行输入字符或 Token 预算时，生成携带完整落盘产物引用的紧凑信封块并严格压入双预算上限。"""
     eff_max_chars = max(32, int(max_block_chars))
@@ -316,27 +447,32 @@ def _format_compact_oversized_event_block(
         return cur
 
     overflow_line: str | None = None
+    eff_overflow_id = (
+        overflow_artifact_id_override
+        if has_overflow_override
+        else getattr(ev, "overflow_artifact_id", None)
+    )
     if overflow_ref is not None and overflow_ref.get("artifact_id"):
         o_id = str(overflow_ref["artifact_id"])
         o_name = str(overflow_ref.get("filename") or f"inbox-event-{ev.id[:12]}.md")
         overflow_line = f"完整事件载荷已无损落盘：{o_name}（artifact_id={o_id}，可通过 /input/{o_name} 或产物读取接口查阅全文）"
-    elif getattr(ev, "overflow_artifact_id", None):
-        o_id = str(ev.overflow_artifact_id)
+    elif eff_overflow_id:
+        o_id = str(eff_overflow_id)
         o_name = f"inbox-event-{ev.id[:12]}.md"
         overflow_line = f"完整事件载荷已无损落盘：{o_name}（artifact_id={o_id}，可通过 /input/{o_name} 或产物读取接口查阅全文）"
 
     if overflow_line is None:
-        without_raw = _format_inbox_event_block(index, ev, include_raw_json=False)
+        without_raw = _format_inbox_event_block(index, ev, include_raw_json=False, payload_override=payload_override)
         if _fits(without_raw):
             return without_raw
 
-    payload = ev.payload if isinstance(ev.payload, dict) else {}
-    summary_lines = format_inbox_event_summary(ev).splitlines()
+    payload = payload_override if payload_override is not None else (ev.payload if isinstance(ev.payload, dict) else {})
+    summary_lines = format_inbox_event_summary(ev, payload_override=payload_override).splitlines()
     header = summary_lines[0] if summary_lines else f"[外部事件信号:{ev.source_kind}]"
     pointer_lines = [
         line
         for line in summary_lines[1:]
-        if line.startswith(("完整输出交付物：", "产出交付物："))
+        if line.startswith(("完整输出交付物：", "产出交付物：", "安全提示："))
     ]
     if overflow_line and overflow_line not in pointer_lines:
         pointer_lines.insert(0, overflow_line)
@@ -396,6 +532,8 @@ def pack_inbox_wakeup_events(
     max_tokens: int | None = None,
     max_chars: int = MAX_RUN_INPUT_CHARS,
     overflow_refs_by_event_id: Mapping[str, Mapping[str, Any]] | None = None,
+    sanitized_payloads_by_event_id: Mapping[str, Mapping[str, Any]] | None = None,
+    verified_overflow_ids_by_event_id: Mapping[str, str | None] | None = None,
 ) -> tuple[list[SessionInboxEvent], list[SessionInboxEvent], str]:
     """按统一上下文 Token 预算与协议字符上限（MAX_RUN_INPUT_CHARS）严格按 FIFO 整条装填收件箱事件；
     首条事件超预算时无损指向已转存产物引用并压入双上限，后续事件严格延后至下一波次。
@@ -417,7 +555,12 @@ def pack_inbox_wakeup_events(
     for idx, ev in enumerate(events):
         new_count = len(selected) + 1
         header_base_len = len(_inbox_wakeup_header_lines(new_count)[0]) + 1 + new_count
-        block = _format_inbox_event_block(new_count, ev)
+        payload_override = (
+            sanitized_payloads_by_event_id.get(ev.id)
+            if sanitized_payloads_by_event_id is not None
+            else None
+        )
+        block = _format_inbox_event_block(new_count, ev, payload_override=payload_override)
         block_tokens = estimate_tokens(block) + 8
         candidate_chars = header_base_len + blocks_char_sum + len(block)
 
@@ -437,12 +580,24 @@ def pack_inbox_wakeup_events(
                 else None
             )
             overflow_ref = overflow_refs_by_event_id.get(ev.id) if overflow_refs_by_event_id is not None else None
+            has_overflow_override = (
+                verified_overflow_ids_by_event_id is not None
+                and ev.id in verified_overflow_ids_by_event_id
+            )
+            overflow_override_val = (
+                verified_overflow_ids_by_event_id.get(ev.id)
+                if has_overflow_override and verified_overflow_ids_by_event_id is not None
+                else None
+            )
             block = _format_compact_oversized_event_block(
                 1,
                 ev,
                 max_block_chars=max_first_block_chars,
                 max_block_tokens=max_first_block_tokens,
                 overflow_ref=overflow_ref,
+                payload_override=payload_override,
+                overflow_artifact_id_override=overflow_override_val,
+                has_overflow_override=has_overflow_override,
             )
             selected.append(ev)
             selected_blocks.append(block)
@@ -469,6 +624,7 @@ async def peek_running_inbox_events(db: AsyncSession, run: AgentRun) -> list[dic
             await db.scalars(
                 select(SessionInboxEvent)
                 .where(
+                    SessionInboxEvent.tenant_id == int(run.tenant_id),
                     SessionInboxEvent.thread_id == run.thread_id,
                     SessionInboxEvent.session_id == run.session_id,
                     SessionInboxEvent.state == INBOX_STATE_PENDING,
@@ -498,6 +654,12 @@ async def peek_running_inbox_events(db: AsyncSession, run: AgentRun) -> list[dic
         pending_rows = [ev for ev in pending_rows if int(ev.cancel_epoch or 0) >= effective_floor]
         if not pending_rows:
             return []
+    sanitized_payloads, _, _ = await _verify_and_sanitize_inbox_event_artifacts(
+        db,
+        events=pending_rows,
+        actor_id=int(run.owner_id),
+        tenant_id=int(run.tenant_id),
+    )
     return [
         {
             "id": ev.id,
@@ -505,8 +667,8 @@ async def peek_running_inbox_events(db: AsyncSession, run: AgentRun) -> list[dic
             "source_run_id": ev.source_run_id,
             "session_id": ev.session_id,
             "thread_id": ev.thread_id,
-            "payload": dict(ev.payload or {}),
-            "summary": format_inbox_event_summary(ev),
+            "payload": dict(sanitized_payloads.get(ev.id) or {}),
+            "summary": format_inbox_event_summary(ev, payload_override=sanitized_payloads.get(ev.id)),
             "created_at": (ev.create_time or now).isoformat(),
         }
         for ev in pending_rows
@@ -678,6 +840,7 @@ async def reconcile_dispatched_inbox_events_on_run_state(
         or 0
     )
     requeued = False
+    dead_lettered_ids: list[str] = []
     failure_label = str(run.failure_code or state)[:120]
     for ev in dispatched_rows:
         if int(ev.cancel_epoch or 0) < current_session_epoch:
@@ -693,6 +856,7 @@ async def reconcile_dispatched_inbox_events_on_run_state(
             ev.lease_expires_at = None
             ev.last_error = f"唤醒运行 {run.id} 终止({failure_label})，累计尝试 {attempts} 次后转入 dead_letter"[:512]
             ev.update_time = now
+            dead_lettered_ids.append(ev.id)
         else:
             backoff_s = min(30.0, float(2 ** max(0, attempts - 1)))
             ev.state = INBOX_STATE_PENDING
@@ -703,10 +867,218 @@ async def reconcile_dispatched_inbox_events_on_run_state(
             ev.last_error = f"唤醒运行 {run.id} 未完成首步即终止({failure_label})，第 {attempts} 次自动重投递"[:512]
             ev.update_time = now
             requeued = True
+    if dead_lettered_ids:
+        record_audit_event(
+            db,
+            "inbox_event_dead_lettered",
+            actor_id=int(run.owner_id),
+            target_id=int(run.owner_id),
+            tenant_id=int(run.tenant_id),
+            resource_type="session_inbox",
+            resource_id=run.session_id,
+            details={
+                "event_ids": dead_lettered_ids,
+                "run_id": run.id,
+                "failure_label": failure_label,
+                "count": len(dead_lettered_ids),
+            },
+        )
     await db.flush()
     if requeued:
         queue_worker_wakeup(db, SESSION_INBOX_WAKEUP_REASON)
     queue_blackboard_revision(db, session_id=run.session_id, project_id=run.project_id)
+
+
+async def list_dead_letter_inbox_events(
+    db: AsyncSession,
+    *,
+    tenant_id: int,
+    owner_id: int,
+    session_id: str | None = None,
+    limit: int = INBOX_MAX_BATCH_SIZE,
+) -> list[SessionInboxEvent]:
+    """按严格 (tenant_id, owner_id) 作用域查询可审计的死信收件箱事件列表。"""
+    scope = get_tenant_scope()
+    if scope.mode == TenantScopeMode.TENANT and scope.tenant_id != int(tenant_id):
+        raise PermissionError("禁止跨租户查询死信收件箱事件")
+
+    async def _query() -> list[SessionInboxEvent]:
+        conds: list[Any] = [
+            SessionInboxEvent.tenant_id == int(tenant_id),
+            SessionInboxEvent.owner_id == int(owner_id),
+            SessionInboxEvent.state == INBOX_STATE_DEAD_LETTER,
+            SessionInboxEvent.is_deleted == 0,
+        ]
+        if session_id is not None and session_id.strip():
+            conds.append(SessionInboxEvent.session_id == session_id.strip())
+        return list(
+            (
+                await db.scalars(
+                    select(SessionInboxEvent)
+                    .where(*conds)
+                    .order_by(SessionInboxEvent.create_time.asc(), SessionInboxEvent.id.asc())
+                    .limit(max(1, min(INBOX_MAX_BATCH_SIZE, int(limit))))
+                )
+            ).all()
+        )
+
+    if scope.mode == TenantScopeMode.UNSET:
+        with tenant_scope(int(tenant_id)):
+            return await _query()
+    return await _query()
+
+
+async def replay_dead_letter_inbox_events(
+    db: AsyncSession,
+    *,
+    tenant_id: int,
+    owner_id: int,
+    actor_id: int | None = None,
+    session_id: str | None = None,
+    event_ids: Sequence[str] | None = None,
+    reason: str | None = None,
+    coalesce_seconds: float = 0.0,
+    now: datetime | None = None,
+    limit: int = INBOX_MAX_BATCH_SIZE,
+) -> list[SessionInboxEvent]:
+    """在严格租户/所有者作用域与活跃主体校验下受控重放死信收件箱事件（dead_letter -> pending，清零 delivery_attempts 并记录审计事件）。"""
+    resolved_tenant_id = int(tenant_id)
+    resolved_owner_id = int(owner_id)
+    resolved_actor_id = int(actor_id if actor_id is not None else owner_id)
+    scope = get_tenant_scope()
+    if scope.mode == TenantScopeMode.TENANT and scope.tenant_id != resolved_tenant_id:
+        raise PermissionError("禁止跨租户重放死信收件箱事件")
+
+    async def _do_replay() -> list[SessionInboxEvent]:
+        current_time = now or shanghai_now(naive=True)
+        owner_row = await db.get(Admin, resolved_owner_id)
+        if owner_row is None or owner_row.status != 1 or owner_row.is_deleted != 0:
+            raise PermissionError("会话所有者账号已停用或不存在，禁止重放死信事件")
+        if await has_tenant_membership_records(db, resolved_tenant_id):
+            if not await is_active_tenant_member(db, resolved_tenant_id, resolved_owner_id):
+                raise PermissionError("会话所有者或所属租户未激活或已停用，禁止重放死信事件")
+            if resolved_actor_id != resolved_owner_id and not await is_active_tenant_member(
+                db, resolved_tenant_id, resolved_actor_id
+            ):
+                raise PermissionError("操作者在当前租户中未激活或已停用，禁止重放死信事件")
+
+        conds: list[Any] = [
+            SessionInboxEvent.tenant_id == resolved_tenant_id,
+            SessionInboxEvent.owner_id == resolved_owner_id,
+            SessionInboxEvent.state == INBOX_STATE_DEAD_LETTER,
+            SessionInboxEvent.is_deleted == 0,
+        ]
+        if session_id is not None and session_id.strip():
+            conds.append(SessionInboxEvent.session_id == session_id.strip())
+        if event_ids is not None:
+            cleaned_ids = [str(eid).strip() for eid in dict.fromkeys(event_ids) if isinstance(eid, str) and eid.strip()]
+            if not cleaned_ids:
+                return []
+            conds.append(SessionInboxEvent.id.in_(cleaned_ids))
+
+        stmt = (
+            select(SessionInboxEvent)
+            .where(*conds)
+            .order_by(SessionInboxEvent.create_time.asc(), SessionInboxEvent.id.asc())
+            .limit(max(1, min(INBOX_MAX_BATCH_SIZE, int(limit))))
+        )
+        bind = db.get_bind()
+        if bind is not None and bind.dialect.name == "postgresql":
+            stmt = stmt.with_for_update(skip_locked=True)
+        candidates = list((await db.scalars(stmt)).all())
+        if not candidates:
+            return []
+
+        session_ids = sorted({ev.session_id for ev in candidates})
+        sessions_by_id = {
+            sess.id: sess
+            for sess in (
+                await db.scalars(
+                    select(AgentSession).where(
+                        AgentSession.id.in_(session_ids),
+                        AgentSession.tenant_id == resolved_tenant_id,
+                        AgentSession.owner_id == resolved_owner_id,
+                        AgentSession.is_deleted == 0,
+                    )
+                )
+            ).all()
+        }
+
+        target_due = current_time + timedelta(seconds=max(0.0, float(coalesce_seconds)))
+        replayed: list[SessionInboxEvent] = []
+        touched_sessions: set[str] = set()
+        for ev in candidates:
+            sess = sessions_by_id.get(ev.session_id)
+            if sess is None or sess.archived:
+                continue
+            if int(ev.cancel_epoch or 0) < int(sess.cancel_epoch or 0):
+                continue
+            res = await db.execute(
+                update(SessionInboxEvent)
+                .where(
+                    SessionInboxEvent.id == ev.id,
+                    SessionInboxEvent.tenant_id == resolved_tenant_id,
+                    SessionInboxEvent.owner_id == resolved_owner_id,
+                    SessionInboxEvent.state == INBOX_STATE_DEAD_LETTER,
+                    SessionInboxEvent.is_deleted == 0,
+                )
+                .values(
+                    state=INBOX_STATE_PENDING,
+                    delivery_attempts=0,
+                    due_at=target_due,
+                    consumed_by_run_id=None,
+                    lease_token=None,
+                    lease_expires_at=None,
+                    last_error=None,
+                    update_time=current_time,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            if res.rowcount == 1:
+                ev.state = INBOX_STATE_PENDING
+                ev.delivery_attempts = 0
+                ev.due_at = target_due
+                ev.consumed_by_run_id = None
+                ev.lease_token = None
+                ev.lease_expires_at = None
+                ev.last_error = None
+                ev.update_time = current_time
+                replayed.append(ev)
+                touched_sessions.add(ev.session_id)
+
+        if not replayed:
+            return []
+
+        audit_resource_id = (
+            session_id.strip()
+            if session_id and session_id.strip()
+            else (next(iter(touched_sessions)) if len(touched_sessions) == 1 else "batch")
+        )
+        record_audit_event(
+            db,
+            "inbox_dead_letter_replayed",
+            actor_id=resolved_actor_id,
+            target_id=resolved_owner_id,
+            tenant_id=resolved_tenant_id,
+            resource_type="session_inbox",
+            resource_id=audit_resource_id,
+            details={
+                "event_ids": [ev.id for ev in replayed],
+                "session_ids": sorted(touched_sessions),
+                "replayed_count": len(replayed),
+                "reason": str(reason or "operator_replay")[:256],
+            },
+        )
+        queue_worker_wakeup(db, SESSION_INBOX_WAKEUP_REASON)
+        for sid in sorted(touched_sessions):
+            queue_blackboard_revision(db, session_id=sid)
+        await db.flush()
+        return replayed
+
+    if scope.mode == TenantScopeMode.UNSET:
+        with tenant_scope(resolved_tenant_id):
+            return await _do_replay()
+    return await _do_replay()
 
 
 async def consume_running_inbox_events(db: AsyncSession, run: AgentRun) -> list[dict[str, Any]]:
@@ -1055,6 +1427,14 @@ async def execute_session_inbox_wakeup(
                 await _mark_claimed_batch(db, batch, state=INBOX_STATE_EXPIRED, now=now)
                 return None
 
+            if int(session.tenant_id) != int(batch.tenant_id):
+                await _mark_claimed_batch(db, batch, state=INBOX_STATE_EXPIRED, now=now)
+                return None
+            if not await is_active_tenant_member(db, batch.tenant_id, actor.id):
+                if await has_tenant_membership_records(db, batch.tenant_id):
+                    await _mark_claimed_batch(db, batch, state=INBOX_STATE_EXPIRED, now=now)
+                    return None
+
             agent: AgentConfig | None = None
             if session.space_id is not None and session.agent_id is None:
                 agent = None
@@ -1168,6 +1548,16 @@ async def execute_session_inbox_wakeup(
                         last_error=err_msg,
                         now=now,
                     )
+                    record_audit_event(
+                        db,
+                        "inbox_event_dead_lettered",
+                        actor_id=actor.id,
+                        target_id=actor.id,
+                        tenant_id=batch.tenant_id,
+                        resource_type="session_inbox",
+                        resource_id=session.id,
+                        details={"event_ids": exhausted_ids, "reason": err_msg, "count": len(exhausted_ids)},
+                    )
                 if retry_ids:
                     await _mark_claimed_batch(
                         db,
@@ -1181,18 +1571,50 @@ async def execute_session_inbox_wakeup(
                     )
                 return None
 
+            # 恢复/唤醒前实时复核所有引用产物与 overflow_artifact_id 的所有者/租户权限，严禁向信封或消息泄露已失效/跨租户产物
+            sanitized_payloads, verified_overflow_ids, revoked_artifact_ids = await _verify_and_sanitize_inbox_event_artifacts(
+                db,
+                events=events,
+                actor_id=actor.id,
+                tenant_id=batch.tenant_id,
+            )
+            if revoked_artifact_ids:
+                for ev in events:
+                    if ev.overflow_artifact_id and verified_overflow_ids.get(ev.id) is None:
+                        ev.overflow_artifact_id = None
+                record_audit_event(
+                    db,
+                    "inbox_artifact_ref_redacted",
+                    actor_id=actor.id,
+                    target_id=actor.id,
+                    tenant_id=batch.tenant_id,
+                    resource_type="session_inbox",
+                    resource_id=session.id,
+                    details={
+                        "event_ids": [ev.id for ev in events],
+                        "redacted_artifact_ids": sorted(revoked_artifact_ids),
+                    },
+                )
+
             overflow_refs: dict[str, dict[str, Any]] = {}
             first_ev = events[0]
-            first_full_block = _format_inbox_event_block(1, first_ev, include_raw_json=True)
+            first_sanitized_payload = sanitized_payloads.get(first_ev.id) or {}
+            first_verified_overflow = verified_overflow_ids.get(first_ev.id)
+            first_full_block = _format_inbox_event_block(
+                1,
+                first_ev,
+                include_raw_json=True,
+                payload_override=first_sanitized_payload,
+            )
             first_header_len = len(_inbox_wakeup_header_lines(1)[0]) + 2
             first_exceeds = (
                 (estimate_tokens(first_full_block) + 72 > envelope_token_budget)
                 or (first_header_len + len(first_full_block) > MAX_RUN_INPUT_CHARS)
             )
             if first_exceeds:
-                existing_full_art_id = str((first_ev.payload or {}).get("full_output_artifact_id") or "").strip()
-                existing_full_name = str((first_ev.payload or {}).get("full_output_filename") or "").strip()
-                if existing_full_art_id and not first_ev.overflow_artifact_id:
+                existing_full_art_id = str(first_sanitized_payload.get("full_output_artifact_id") or "").strip()
+                existing_full_name = str(first_sanitized_payload.get("full_output_filename") or "").strip()
+                if existing_full_art_id and not first_verified_overflow:
                     overflow_refs[first_ev.id] = {
                         "artifact_id": existing_full_art_id,
                         "filename": existing_full_name or f"subagent-{existing_full_art_id[:12]}.md",
@@ -1205,10 +1627,12 @@ async def execute_session_inbox_wakeup(
                             owner_id=actor.id,
                             text=first_full_block,
                             run_id=first_ev.source_run_id,
-                            existing_artifact_id=first_ev.overflow_artifact_id,
+                            existing_artifact_id=first_verified_overflow,
                             settings=active_artifact_settings,
                         )
-                        first_ev.overflow_artifact_id = str(spilled["artifact_id"])
+                        spilled_id = str(spilled["artifact_id"])
+                        first_ev.overflow_artifact_id = spilled_id
+                        verified_overflow_ids[first_ev.id] = spilled_id
                         overflow_refs[first_ev.id] = spilled
                     except Exception as exc:
                         logger.opt(exception=exc).warning(
@@ -1232,6 +1656,8 @@ async def execute_session_inbox_wakeup(
                 max_tokens=envelope_token_budget,
                 max_chars=MAX_RUN_INPUT_CHARS,
                 overflow_refs_by_event_id=overflow_refs,
+                sanitized_payloads_by_event_id=sanitized_payloads,
+                verified_overflow_ids_by_event_id=verified_overflow_ids,
             )
 
             # 生成引用信封后再次通过统一 L0-L5 上下文预算装配器执行硬验证，确保 100% 可装入目标模型窗口
@@ -1265,6 +1691,16 @@ async def execute_session_inbox_wakeup(
                         last_error=str(exc),
                         now=now,
                     )
+                    record_audit_event(
+                        db,
+                        "inbox_event_dead_lettered",
+                        actor_id=actor.id,
+                        target_id=actor.id,
+                        tenant_id=batch.tenant_id,
+                        resource_type="session_inbox",
+                        resource_id=session.id,
+                        details={"event_ids": exhausted_ids, "reason": str(exc)[:256], "count": len(exhausted_ids)},
+                    )
                 if retry_ids:
                     await _mark_claimed_batch(
                         db,
@@ -1289,7 +1725,20 @@ async def execute_session_inbox_wakeup(
 
             max_attempt_no = max((int(ev.delivery_attempts or 0) for ev in delivered_events), default=0)
             batch_hash = sha256(",".join(sorted(ev.id for ev in delivered_events)).encode("utf-8")).hexdigest()[:22]
-            request_key = f"inbox:{session.thread_id[:24]}:{batch_hash}:a{max_attempt_no}"
+            base_request_key = f"inbox:{session.thread_id[:24]}:{batch_hash}:a{max_attempt_no}"
+            request_key = base_request_key
+            for replay_idx in range(1, 33):
+                prior_run = await db.scalar(
+                    select(AgentRun).where(
+                        AgentRun.owner_id == actor.id,
+                        AgentRun.request_key == request_key,
+                    )
+                )
+                if prior_run is None or (prior_run.is_deleted == 0 and prior_run.state not in TERMINAL_STATES):
+                    break
+                request_key = f"{base_request_key}:r{replay_idx}"
+            else:
+                request_key = f"{base_request_key}:r{uuid4().hex[:8]}"
 
             try:
                 created_run = await create_run(
@@ -1365,18 +1814,25 @@ async def execute_session_inbox_wakeup(
                 )
 
             overflow_artifact_ids = [
-                str(ev.overflow_artifact_id)
+                str(verified_overflow_ids[ev.id])
                 for ev in delivered_events
-                if getattr(ev, "overflow_artifact_id", None)
+                if verified_overflow_ids.get(ev.id)
             ]
             if overflow_artifact_ids:
-                with suppress(Exception):
+                try:
                     await link_existing_artifacts_to_run_message(
                         db,
                         run_id=created_run.id,
                         owner_id=actor.id,
                         artifact_ids=overflow_artifact_ids,
                         include_in_context=False,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "绑定已核验溢出产物至唤醒运行失败 run_id={} artifact_ids={} err={}",
+                        created_run.id,
+                        overflow_artifact_ids,
+                        type(exc).__name__,
                     )
 
             await _mark_claimed_batch(

@@ -50,7 +50,7 @@ from app.models.base import shanghai_now
 from app.models.run import AgentRun, AgentRunEvent
 from app.models.sandbox import WorkspaceMergeIntent
 from app.services.artifacts.access import load_owned_ready_artifacts_map
-from app.services.artifacts.blob import open_blob_stream, read_blob
+from app.services.artifacts.blob import BlobIntegrityError, open_blob_stream, read_blob
 from app.services.artifacts.store import list_run_ready_deliverables_by_source
 from app.services.sandbox.compute import ComputeExecRequest
 from app.services.sandbox.lifecycle import (
@@ -75,7 +75,6 @@ from app.services.sandbox.mounts import (
     SandboxSkillMount,
     WorkspaceCommitResult,
     build_isolated_merge_metadata,
-    current_sandbox_node_id,
     intersect_sandbox_execution_constraints,
     narrow_code_sandbox_settings,
     normalize_input_relpath,
@@ -85,15 +84,15 @@ from app.services.sandbox.mounts import (
     resolve_mount_plan,
 )
 from app.services.sandbox.storage import (
+    MERGE_STALE_SECONDS,
     LocalPosixWorkspaceStorage,
     StorageRoot,
     WorkspacePathLockRegistry,
     WorkspaceStorage,
     commit_deliverable_blobs_to_parent_workspace,
-    compute_workspace_manifest_sync,
     list_local_skill_dir_sync,
     open_local_skill_file_sync,
-    read_workspace_meta_sync,
+    read_workspace_commit_snapshot_sync,
     stat_local_skill_entry_sync,
 )
 
@@ -163,7 +162,7 @@ MERGE_INTENT_STATE_PENDING = "pending"
 MERGE_INTENT_STATE_MERGING = "merging"
 MERGE_INTENT_STATE_RETRYABLE = "retryable"
 MERGE_INTENT_STATE_MERGED = "merged"
-_MERGE_STALE_SECONDS = 120
+_MERGE_STALE_SECONDS = MERGE_STALE_SECONDS
 
 
 def _canonical_merge_checkpoint_key(checkpoint_id: str | None) -> str:
@@ -586,7 +585,9 @@ async def load_committed_run_deliverable_blobs(
         art_id = str(meta.get("artifact_id") or "")
         art = artifacts_by_id.get(art_id)
         if art is None or not art.storage_key or not art.sha256:
-            continue
+            raise BlobIntegrityError(
+                f"子运行交付物元数据不可用或缺失存储指针（run_id={run_id}, artifact_id={art_id or 'unknown'}, path={source_path}）"
+            )
         try:
             clean_rel = normalize_workspace_relpath(source_path, allow_root=False, strip_prefix=True)
         except ValueError:
@@ -636,7 +637,7 @@ async def commit_isolated_run_deliverables_to_parent(
     """
     active = settings if settings is not None else AppSettings()
 
-    async def _claim_or_short_circuit_intent() -> tuple[
+    async def _preflight_load() -> tuple[
         AgentRun | None,
         AgentRun | None,
         SandboxScope | None,
@@ -644,22 +645,21 @@ async def commit_isolated_run_deliverables_to_parent(
         list[CommittedDeliverableBlob],
         list[str],
         IsolatedWorkspaceCommitResult | None,
-        str | None,
     ]:
-        async with sessions.begin() as db:
+        async with sessions() as db:
             now = shanghai_now(naive=True)
             child = await db.get(AgentRun, run_id)
             if child is None or child.is_deleted != 0:
-                return None, None, None, None, [], [], None, None
+                return None, None, None, None, [], [], None
             if (
                 child.parent_run_id is None
                 or child.workspace_mode != AgentWorkspaceMode.ISOLATED.value
                 or child.space_id is not None
             ):
-                return child, None, None, None, [], [], None, None
+                return child, None, None, None, [], [], None
             parent = await db.get(AgentRun, child.parent_run_id)
             if parent is None or parent.is_deleted != 0 or int(child.tenant_id) != int(parent.tenant_id):
-                return child, None, None, None, [], [], None, None
+                return child, None, None, None, [], [], None
             c_scope = await resolve_sandbox_scope_from_db(db, child)
             p_scope = await resolve_sandbox_scope_from_db(db, parent)
             blobs, skipped = await load_committed_run_deliverable_blobs(
@@ -669,9 +669,9 @@ async def commit_isolated_run_deliverables_to_parent(
                 declared_output_paths=declared_output_paths,
             )
             if child.state != RunState.COMPLETED:
-                return child, parent, c_scope, p_scope, blobs, skipped, None, None
+                return child, parent, c_scope, p_scope, blobs, skipped, None
             if expected_checkpoint_id is not None and child.checkpoint_id != expected_checkpoint_id:
-                return child, parent, c_scope, p_scope, blobs, skipped, None, None
+                return child, parent, c_scope, p_scope, blobs, skipped, None
             eff_epoch = expected_lease_epoch
             if attempt is not None:
                 if (
@@ -679,18 +679,12 @@ async def commit_isolated_run_deliverables_to_parent(
                     or attempt.tenant_id != int(child.tenant_id)
                     or int(child.lease_epoch or 0) != attempt.epoch
                 ):
-                    return child, parent, c_scope, p_scope, blobs, skipped, None, None
+                    return child, parent, c_scope, p_scope, blobs, skipped, None
                 eff_epoch = attempt.epoch
             elif eff_epoch is not None and int(child.lease_epoch or 0) != int(eff_epoch):
-                return child, parent, c_scope, p_scope, blobs, skipped, None, None
+                return child, parent, c_scope, p_scope, blobs, skipped, None
 
             ckpt_key = _canonical_merge_checkpoint_key(child.checkpoint_id)
-            await ensure_workspace_merge_intent_in_tx(
-                db,
-                child,
-                declared_output_paths=declared_output_paths or [b.source_path for b in blobs],
-                now=now,
-            )
             intent = await db.scalar(
                 select(WorkspaceMergeIntent)
                 .where(
@@ -698,12 +692,11 @@ async def commit_isolated_run_deliverables_to_parent(
                     WorkspaceMergeIntent.checkpoint_id == ckpt_key,
                     WorkspaceMergeIntent.is_deleted == 0,
                 )
-                .with_for_update()
+                .limit(1)
             )
             if intent is not None:
-                # 终态幂等短路：相同业务提交身份已达 MERGED 时直接返回持久化结果，零重复写盘、零递增版本
                 if intent.state == MERGE_INTENT_STATE_MERGED:
-                    return child, parent, c_scope, p_scope, blobs, skipped, _intent_to_commit_result(intent), None
+                    return child, parent, c_scope, p_scope, blobs, skipped, _intent_to_commit_result(intent)
                 stale_cutoff = now - timedelta(seconds=_MERGE_STALE_SECONDS)
                 if (
                     intent.state == MERGE_INTENT_STATE_MERGING
@@ -725,30 +718,14 @@ async def commit_isolated_run_deliverables_to_parent(
                             committed=False,
                             merge_status="merging",
                         ),
-                        None,
                     )
-                claim_token = str(uuid4())
-                intent.state = MERGE_INTENT_STATE_MERGING
-                intent.merge_attempt_token = claim_token
-                intent.merging_started_at = now
-                intent.attempts = max(0, int(intent.attempts or 0)) + 1
-                if declared_output_paths:
-                    intent.declared_output_paths = [str(p) for p in declared_output_paths if isinstance(p, str)]
-                intent.version = max(1, int(intent.version or 1)) + 1
-                intent.update_time = now
-                await db.flush()
-                return child, parent, c_scope, p_scope, blobs, skipped, None, claim_token
-            return child, parent, c_scope, p_scope, blobs, skipped, None, None
+            return child, parent, c_scope, p_scope, blobs, skipped, None
 
     if get_tenant_scope().mode == TenantScopeMode.UNSET:
         with system_cross_tenant_scope("sandbox_commit_isolated_deliverables"):
-            child_run, parent_run, scope, parent_scope, blobs, skipped_paths, short_circuit, attempt_token = (
-                await _claim_or_short_circuit_intent()
-            )
+            child_run, parent_run, scope, parent_scope, blobs, skipped_paths, short_circuit = await _preflight_load()
     else:
-        child_run, parent_run, scope, parent_scope, blobs, skipped_paths, short_circuit, attempt_token = (
-            await _claim_or_short_circuit_intent()
-        )
+        child_run, parent_run, scope, parent_scope, blobs, skipped_paths, short_circuit = await _preflight_load()
 
     if short_circuit is not None:
         return short_circuit
@@ -810,6 +787,154 @@ async def commit_isolated_run_deliverables_to_parent(
             committed=False,
         )
 
+    target_parent_scope_key: str | None = None
+    effective_parent_scope: SandboxScope | None = None
+    active_manager: SandboxSessionManager | None = None
+    parent_dir: Path | None = None
+    child_dir: Path | None = None
+
+    if blobs:
+        target_parent_scope_key = scope.parent_scope_key or parent_scope.readonly_source_scope_key or parent_scope.scope_key
+        if not target_parent_scope_key or target_parent_scope_key == scope.scope_key:
+            return IsolatedWorkspaceCommitResult(
+                run_id=child_run.id,
+                parent_run_id=child_run.parent_run_id,
+                committed_paths=(),
+                skipped_paths=tuple(skipped_paths),
+                committed=False,
+            )
+
+        active_manager = (
+            manager
+            if manager is not None
+            else SandboxSessionManager(
+                backend=get_shared_sandbox_backend(active),
+                settings=active,
+                owns_backend=False,
+            )
+        )
+        resolver = getattr(active_manager.backend, "resolve_workspace_host_dir", None)
+        if not callable(resolver):
+            return IsolatedWorkspaceCommitResult(
+                run_id=child_run.id,
+                parent_run_id=child_run.parent_run_id,
+                committed_paths=(),
+                skipped_paths=tuple(skipped_paths),
+                committed=False,
+            )
+        parent_dir_raw = resolver(target_parent_scope_key)
+        child_dir_raw = resolver(scope.scope_key)
+        if not isinstance(parent_dir_raw, Path):
+            return IsolatedWorkspaceCommitResult(
+                run_id=child_run.id,
+                parent_run_id=child_run.parent_run_id,
+                committed_paths=(),
+                skipped_paths=tuple(skipped_paths),
+                committed=False,
+            )
+        parent_dir = parent_dir_raw
+        child_dir = child_dir_raw if isinstance(child_dir_raw, Path) else None
+        effective_parent_scope = (
+            replace(parent_scope, scope_key=target_parent_scope_key, workspace_readonly=False)
+            if (parent_scope.scope_key != target_parent_scope_key or parent_scope.workspace_readonly)
+            else parent_scope
+        )
+        # 在将 WorkspaceMergeIntent 推进为 MERGING 以及任何 staging mkdir 之前，先严格核验父持久卷可恢复性
+        try:
+            with tenant_scope(effective_parent_scope.tenant_id):
+                await active_manager.verify_persistent_volume_recoverable(
+                    sessions,
+                    effective_parent_scope,
+                    allow_snapshot_restore=False,
+                )
+        except Exception as exc:
+            with suppress(Exception):
+                await mark_isolated_workspace_merge_pending_retry(
+                    sessions,
+                    child_run.id,
+                    parent_run_id=child_run.parent_run_id,
+                    checkpoint_id=child_run.checkpoint_id,
+                    lease_epoch=int(child_run.lease_epoch or 0),
+                    declared_output_paths=declared_output_paths or [b.source_path for b in blobs],
+                    error=exc,
+                    expected_attempt_token=None,
+                )
+            raise
+
+    async def _claim_intent_for_merge() -> tuple[IsolatedWorkspaceCommitResult | None, str | None]:
+        async with sessions.begin() as db:
+            now = shanghai_now(naive=True)
+            child = await db.get(AgentRun, child_run.id)
+            if child is None or child.is_deleted != 0 or child.state != RunState.COMPLETED:
+                return (
+                    IsolatedWorkspaceCommitResult(
+                        run_id=child_run.id,
+                        parent_run_id=child_run.parent_run_id,
+                        committed_paths=(),
+                        skipped_paths=tuple(skipped_paths),
+                        committed=False,
+                    ),
+                    None,
+                )
+            ckpt_key = _canonical_merge_checkpoint_key(child.checkpoint_id)
+            await ensure_workspace_merge_intent_in_tx(
+                db,
+                child,
+                declared_output_paths=declared_output_paths or [b.source_path for b in blobs],
+                now=now,
+            )
+            intent = await db.scalar(
+                select(WorkspaceMergeIntent)
+                .where(
+                    WorkspaceMergeIntent.child_run_id == child.id,
+                    WorkspaceMergeIntent.checkpoint_id == ckpt_key,
+                    WorkspaceMergeIntent.is_deleted == 0,
+                )
+                .with_for_update()
+            )
+            if intent is None:
+                return None, None
+            # 终态幂等短路：相同业务提交身份已达 MERGED 时直接返回持久化结果，零重复写盘、零递增版本
+            if intent.state == MERGE_INTENT_STATE_MERGED:
+                return _intent_to_commit_result(intent), None
+            stale_cutoff = now - timedelta(seconds=_MERGE_STALE_SECONDS)
+            if (
+                intent.state == MERGE_INTENT_STATE_MERGING
+                and intent.merging_started_at is not None
+                and intent.merging_started_at > stale_cutoff
+            ):
+                return (
+                    IsolatedWorkspaceCommitResult(
+                        run_id=child.id,
+                        parent_run_id=child.parent_run_id,
+                        committed_paths=(),
+                        skipped_paths=tuple(skipped_paths),
+                        committed=False,
+                        merge_status="merging",
+                    ),
+                    None,
+                )
+            claim_token = str(uuid4())
+            intent.state = MERGE_INTENT_STATE_MERGING
+            intent.merge_attempt_token = claim_token
+            intent.merging_started_at = now
+            intent.attempts = max(0, int(intent.attempts or 0)) + 1
+            if declared_output_paths:
+                intent.declared_output_paths = [str(p) for p in declared_output_paths if isinstance(p, str)]
+            intent.version = max(1, int(intent.version or 1)) + 1
+            intent.update_time = now
+            await db.flush()
+            return None, claim_token
+
+    if get_tenant_scope().mode == TenantScopeMode.UNSET:
+        with system_cross_tenant_scope("sandbox_commit_isolated_deliverables"):
+            claimed_short_circuit, attempt_token = await _claim_intent_for_merge()
+    else:
+        claimed_short_circuit, attempt_token = await _claim_intent_for_merge()
+
+    if claimed_short_circuit is not None:
+        return claimed_short_circuit
+
     if not blobs:
         await persist_isolated_workspace_merge_state(
             sessions,
@@ -837,45 +962,10 @@ async def commit_isolated_run_deliverables_to_parent(
             merge_status="merged",
         )
 
-    target_parent_scope_key = scope.parent_scope_key or parent_scope.readonly_source_scope_key or parent_scope.scope_key
-    if not target_parent_scope_key or target_parent_scope_key == scope.scope_key:
-        return IsolatedWorkspaceCommitResult(
-            run_id=child_run.id,
-            parent_run_id=child_run.parent_run_id,
-            committed_paths=(),
-            skipped_paths=tuple(skipped_paths),
-            committed=False,
-        )
-
-    active_manager = (
-        manager
-        if manager is not None
-        else SandboxSessionManager(
-            backend=get_shared_sandbox_backend(active),
-            settings=active,
-            owns_backend=False,
-        )
-    )
-    resolver = getattr(active_manager.backend, "resolve_workspace_host_dir", None)
-    if not callable(resolver):
-        return IsolatedWorkspaceCommitResult(
-            run_id=child_run.id,
-            parent_run_id=child_run.parent_run_id,
-            committed_paths=(),
-            skipped_paths=tuple(skipped_paths),
-            committed=False,
-        )
-    parent_dir = resolver(target_parent_scope_key)
-    child_dir_raw = resolver(scope.scope_key)
-    child_dir = child_dir_raw if isinstance(child_dir_raw, Path) else None
-    if not isinstance(parent_dir, Path):
-        return IsolatedWorkspaceCommitResult(
-            run_id=child_run.id,
-            parent_run_id=child_run.parent_run_id,
-            committed_paths=(),
-            skipped_paths=tuple(skipped_paths),
-            committed=False,
-        )
+    assert target_parent_scope_key is not None
+    assert effective_parent_scope is not None
+    assert active_manager is not None
+    assert parent_dir is not None
 
     try:
         result = await commit_deliverable_blobs_to_parent_workspace(
@@ -888,6 +978,7 @@ async def commit_isolated_run_deliverables_to_parent(
             lock_registry=active_manager.path_lock_registry,
             deliverables=blobs,
             skipped_paths=skipped_paths,
+            checkpoint_id=child_run.checkpoint_id,
             conflict_policy=conflict_policy,
             expected_parent_base_version=expected_parent_base_version,
             max_workspace_bytes=active.code_sandbox.workspace_max_bytes,
@@ -895,17 +986,9 @@ async def commit_isolated_run_deliverables_to_parent(
             artifact_settings=active.artifact,
         )
         if result.committed:
-            parent_meta = await asyncio.to_thread(read_workspace_meta_sync, parent_dir)
-            parent_manifest, parent_outputs = await asyncio.to_thread(compute_workspace_manifest_sync, parent_dir)
-            commit_res = WorkspaceCommitResult(
-                version=max(1, int(result.parent_version or parent_meta.get("version") or 1)),
-                manifest_sha256=result.parent_manifest_sha256 or parent_manifest,
-                output_paths=parent_outputs,
-                node_id=current_sandbox_node_id(),
-            )
-            with suppress(Exception):
-                with tenant_scope(scope.tenant_id):
-                    await active_manager.ensure_storage_lease(sessions, parent_scope, commit_result=commit_res)
+            commit_res = await asyncio.to_thread(read_workspace_commit_snapshot_sync, parent_dir)
+            with tenant_scope(effective_parent_scope.tenant_id):
+                await active_manager.ensure_storage_lease(sessions, effective_parent_scope, commit_result=commit_res)
         await persist_isolated_workspace_merge_state(
             sessions,
             child_run.id,

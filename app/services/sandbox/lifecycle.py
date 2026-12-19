@@ -1,7 +1,7 @@
 import asyncio
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 import hashlib
 import os
@@ -83,6 +83,7 @@ from app.services.sandbox.storage import (
     commit_isolated_workspace_outputs_to_parent,
     compute_workspace_manifest_sync,
     fork_workspace_from_parent,
+    read_workspace_commit_snapshot_sync,
     read_workspace_meta_sync,
     sync_workspace_meta_sync,
 )
@@ -1026,8 +1027,13 @@ class SandboxSessionManager:
         ws_dir = resolver(scope.scope_key)
         if not isinstance(ws_dir, Path):
             return True
-        async with sessions() as db:
-            lease = await db.scalar(select(SandboxLease).where(SandboxLease.scope_key == scope.scope_key))
+        if get_tenant_scope().mode == TenantScopeMode.UNSET:
+            with tenant_scope(scope.tenant_id):
+                async with sessions() as db:
+                    lease = await db.scalar(select(SandboxLease).where(SandboxLease.scope_key == scope.scope_key))
+        else:
+            async with sessions() as db:
+                lease = await db.scalar(select(SandboxLease).where(SandboxLease.scope_key == scope.scope_key))
         if lease is None or lease.state == SandboxLeaseState.DESTROYED:
             return True
         committed_ver = int(getattr(lease, "workspace_version", 0) or 0)
@@ -1214,6 +1220,17 @@ class SandboxSessionManager:
             )
 
         active = settings if settings is not None else self._settings
+        effective_parent_scope = (
+            replace(parent_scope, scope_key=target_parent_scope_key, workspace_readonly=False)
+            if (parent_scope.scope_key != target_parent_scope_key or parent_scope.workspace_readonly)
+            else parent_scope
+        )
+        with tenant_scope(effective_parent_scope.tenant_id):
+            await self.verify_persistent_volume_recoverable(
+                sessions,
+                effective_parent_scope,
+                allow_snapshot_restore=False,
+            )
         if committed_deliverables is not None:
             blob_rels: set[str] = set()
             for blob in committed_deliverables:
@@ -1242,6 +1259,7 @@ class SandboxSessionManager:
                 lock_registry=self._path_locks,
                 deliverables=committed_deliverables,
                 skipped_paths=skipped_paths,
+                checkpoint_id=child_run.checkpoint_id,
                 conflict_policy=conflict_policy,
                 expected_parent_base_version=expected_parent_base_version,
                 max_workspace_bytes=active.code_sandbox.workspace_max_bytes,
@@ -1272,17 +1290,9 @@ class SandboxSessionManager:
                 max_workspace_files=active.code_sandbox.workspace_max_files,
             )
         if result.committed:
-            parent_meta = await asyncio.to_thread(read_workspace_meta_sync, parent_dir)
-            parent_manifest, parent_outputs = await asyncio.to_thread(compute_workspace_manifest_sync, parent_dir)
-            commit_res = WorkspaceCommitResult(
-                version=max(1, int(result.parent_version or parent_meta.get("version") or 1)),
-                manifest_sha256=result.parent_manifest_sha256 or parent_manifest,
-                output_paths=parent_outputs,
-                node_id=current_sandbox_node_id(),
-            )
-            with suppress(Exception):
-                with tenant_scope(scope.tenant_id):
-                    await self.ensure_storage_lease(sessions, parent_scope, commit_result=commit_res)
+            commit_res = await asyncio.to_thread(read_workspace_commit_snapshot_sync, parent_dir)
+            with tenant_scope(effective_parent_scope.tenant_id):
+                await self.ensure_storage_lease(sessions, effective_parent_scope, commit_result=commit_res)
         return result
 
     @asynccontextmanager
@@ -1723,7 +1733,10 @@ class SandboxSessionManager:
                                     archive_bytes = await asyncio.to_thread(rebuilt_workspace_file.read_bytes)
                                     await created_storage.import_snapshot_tar(archive_bytes)
                             except Exception as exc:
-                                logger.warning("重建沙箱恢复工作区失败 scope={} err={}", scope.scope_key, type(exc).__name__)
+                                logger.warning("重建沙箱恢复工作区失败，拒绝激活空工作区 scope={} err={}", scope.scope_key, type(exc).__name__)
+                                raise WorkspaceUnrecoverableError(
+                                    f"重建沙箱恢复工作区失败（拒绝激活空工作区）：{type(exc).__name__}"
+                                ) from exc
                             finally:
                                 with suppress(OSError):
                                     await asyncio.to_thread(rebuilt_workspace_file.unlink, True)
@@ -1732,7 +1745,10 @@ class SandboxSessionManager:
                             try:
                                 await created_storage.import_snapshot_tar(rebuilt_workspace_archive)
                             except Exception as exc:
-                                logger.warning("重建沙箱恢复工作区失败 scope={} err={}", scope.scope_key, type(exc).__name__)
+                                logger.warning("重建沙箱恢复工作区失败，拒绝激活空工作区 scope={} err={}", scope.scope_key, type(exc).__name__)
+                                raise WorkspaceUnrecoverableError(
+                                    f"重建沙箱恢复工作区失败（拒绝激活空工作区）：{type(exc).__name__}"
+                                ) from exc
                         elif snapshot_key:
                             ws_host_dir = created_storage.workspace_dir
                             need_restore = (

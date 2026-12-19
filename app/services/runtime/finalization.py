@@ -799,29 +799,10 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
                     settings=ctx.settings,
                 )
             except Exception as exc:
-                if (
-                    final_result.parent_run_id is not None
-                    and final_result.workspace_mode == AgentWorkspaceMode.ISOLATED.value
-                    and final_result.space_id is None
-                ):
-                    try:
-                        await workspace_tools.mark_isolated_workspace_merge_pending_retry(
-                            ctx.sessions,
-                            ctx.run_id,
-                            parent_run_id=final_result.parent_run_id,
-                            checkpoint_id=outcome.checkpoint_id,
-                            lease_epoch=ctx.attempt.epoch,
-                            declared_output_paths=declared_output_paths,
-                            error=exc,
-                        )
-                    except Exception as mark_exc:
-                        logger.opt(exception=mark_exc).warning(
-                            "写入隔离子代理 pending_retry 状态失败 run_id={} err={}",
-                            ctx.run_id,
-                            type(mark_exc).__name__,
-                        )
+                # commit_isolated_run_deliverables_to_parent 已在内部持 expected_attempt_token 推进 retryable，
+                # 且 complete_run 已持久化 WorkspaceMergeIntent(pending)，此处严禁无令牌二次调用以免重记尝试次数或覆盖在途合并
                 logger.opt(exception=exc).warning(
-                    "隔离子代理终态输出提交至父工作区失败，已标记 pending_retry 待重试 run_id={} checkpoint_id={} err={}",
+                    "隔离子代理终态输出提交至父工作区失败，由 WorkspaceMergeIntent 重试对账接管 run_id={} checkpoint_id={} err={}",
                     ctx.run_id,
                     outcome.checkpoint_id,
                     type(exc).__name__,

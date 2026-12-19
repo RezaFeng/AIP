@@ -17,6 +17,7 @@ import re
 import shutil
 import stat
 import tarfile
+import time
 from typing import Any, Literal, Protocol, runtime_checkable
 from uuid import uuid4
 
@@ -117,7 +118,96 @@ _COPY_CHUNK_BYTES = 65536
 FORK_MANIFEST_FILENAME = ".yp-fork-manifest.json"
 WORKSPACE_META_FILENAME = ".yp-workspace-meta.json"
 WORKSPACE_LOCK_FILENAME = ".yp-workspace.lock"
+MERGE_STALE_SECONDS = 120
+_MAX_APPLIED_MERGE_INTENTS = 256
+_MERGE_STAGING_PREFIXES = (".yp-merge-staging-", ".yp-merge-stage-")
 _CONFLICT_TAG_RE = re.compile(r"[^a-zA-Z0-9_-]")
+
+
+def canonical_merge_intent_key(run_id: str, checkpoint_id: str | None = None) -> str:
+    """生成 (child_run_id, checkpoint_id) 对应的稳定磁盘回执键。"""
+    cleaned_run = (run_id or "").strip()
+    cleaned_ckpt = (checkpoint_id or "").strip()[:128] or "__completed__"
+    return f"{cleaned_run}:{cleaned_ckpt}"
+
+
+def _sanitize_applied_merge_intents(raw: Any) -> dict[str, dict[str, Any]]:
+    if not isinstance(raw, Mapping):
+        return {}
+    cleaned: dict[str, dict[str, Any]] = {}
+    for raw_key, val in raw.items():
+        if not isinstance(raw_key, str) or not raw_key.strip() or not isinstance(val, Mapping):
+            continue
+        raw_merged = val.get("merged_paths")
+        merged_paths = [str(p) for p in raw_merged if isinstance(p, str)] if isinstance(raw_merged, list) else []
+        raw_conflicts = val.get("conflict_paths")
+        conflict_paths: list[list[str]] = []
+        if isinstance(raw_conflicts, list):
+            for pair in raw_conflicts:
+                if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+                    conflict_paths.append([str(pair[0]), str(pair[1])])
+        raw_skipped = val.get("skipped_paths")
+        skipped_paths = [str(p) for p in raw_skipped if isinstance(p, str)] if isinstance(raw_skipped, list) else []
+        raw_artifacts = val.get("artifact_ids")
+        artifact_ids = [str(a) for a in raw_artifacts if isinstance(a, str)] if isinstance(raw_artifacts, list) else []
+        cleaned[raw_key] = {
+            "merged_paths": merged_paths,
+            "conflict_paths": conflict_paths,
+            "skipped_paths": skipped_paths,
+            "artifact_ids": artifact_ids,
+            "parent_version": max(0, int(val.get("parent_version") or 0)),
+            "manifest_sha256": str(val.get("manifest_sha256") or ""),
+            "committed": bool(val.get("committed")),
+            "recorded_at_ns": max(0, int(val.get("recorded_at_ns") or 0)),
+        }
+    if len(cleaned) > _MAX_APPLIED_MERGE_INTENTS:
+        ordered_keys = sorted(
+            cleaned,
+            key=lambda k: (int(cleaned[k].get("recorded_at_ns") or 0), k),
+        )
+        for stale_key in ordered_keys[: len(cleaned) - _MAX_APPLIED_MERGE_INTENTS]:
+            cleaned.pop(stale_key, None)
+    return cleaned
+
+
+def _receipt_to_commit_result(
+    receipt: Mapping[str, Any],
+    *,
+    run_id: str,
+    parent_run_id: str | None,
+    fallback_skipped: Sequence[str] = (),
+    fallback_artifact_ids: Sequence[str] = (),
+) -> IsolatedWorkspaceCommitResult:
+    raw_conflicts = receipt.get("conflict_paths")
+    conflicts_tuple = tuple(
+        (str(pair[0]), str(pair[1]))
+        for pair in (raw_conflicts if isinstance(raw_conflicts, list) else ())
+        if isinstance(pair, (list, tuple)) and len(pair) >= 2
+    )
+    raw_skipped = receipt.get("skipped_paths")
+    skipped_tuple = (
+        tuple(str(p) for p in raw_skipped if isinstance(p, str))
+        if isinstance(raw_skipped, list) and raw_skipped
+        else tuple(sorted(set(fallback_skipped)))
+    )
+    raw_artifacts = receipt.get("artifact_ids")
+    artifacts_tuple = (
+        tuple(str(a) for a in raw_artifacts if isinstance(a, str))
+        if isinstance(raw_artifacts, list) and raw_artifacts
+        else tuple(fallback_artifact_ids)
+    )
+    return IsolatedWorkspaceCommitResult(
+        run_id=run_id,
+        parent_run_id=parent_run_id,
+        committed_paths=tuple(str(p) for p in (receipt.get("merged_paths") or ()) if isinstance(p, str)),
+        conflict_paths=conflicts_tuple,
+        skipped_paths=skipped_tuple,
+        parent_version=int(receipt.get("parent_version") or 0),
+        parent_manifest_sha256=str(receipt.get("manifest_sha256") or ""),
+        committed=bool(receipt.get("committed")),
+        artifact_ids=artifacts_tuple,
+        merge_status="merged",
+    )
 
 
 class WorkspacePathLockRegistry:
@@ -217,17 +307,24 @@ def _workspace_exclusive_flock(ws_root: Path):
 
 def read_workspace_meta_sync(workspace_dir: Path) -> dict[str, Any]:
     """读取工作区已提交版本元数据（不存在时返回 version=0 默认结构）。"""
+    empty: dict[str, Any] = {
+        "version": 0,
+        "node_id": None,
+        "manifest_sha256": "",
+        "output_paths": [],
+        "applied_merge_intents": {},
+    }
     if workspace_dir.is_symlink() or not workspace_dir.is_dir():
-        return {"version": 0, "node_id": None, "manifest_sha256": "", "output_paths": []}
+        return empty
     meta_path = workspace_dir.resolve() / WORKSPACE_META_FILENAME
     if not meta_path.is_file() or meta_path.is_symlink():
-        return {"version": 0, "node_id": None, "manifest_sha256": "", "output_paths": []}
+        return empty
     try:
         raw = json.loads(meta_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {"version": 0, "node_id": None, "manifest_sha256": "", "output_paths": []}
+        return empty
     if not isinstance(raw, dict):
-        return {"version": 0, "node_id": None, "manifest_sha256": "", "output_paths": []}
+        return empty
     raw_outputs = raw.get("output_paths")
     outputs = [str(p) for p in raw_outputs if isinstance(p, str)] if isinstance(raw_outputs, list) else []
     return {
@@ -235,6 +332,7 @@ def read_workspace_meta_sync(workspace_dir: Path) -> dict[str, Any]:
         "node_id": str(raw["node_id"]) if raw.get("node_id") else None,
         "manifest_sha256": str(raw.get("manifest_sha256") or ""),
         "output_paths": sorted(set(outputs)),
+        "applied_merge_intents": _sanitize_applied_merge_intents(raw.get("applied_merge_intents")),
     }
 
 
@@ -309,6 +407,20 @@ def _assert_expected_base_version(meta: dict[str, Any], expected_base_version: i
     return actual
 
 
+def read_workspace_commit_snapshot_sync(workspace_dir: Path) -> WorkspaceCommitResult:
+    """在跨进程排他锁下读取与当前磁盘内容一致的 (version, manifest_sha256, output_paths, node_id) 提交快照。"""
+    ws_root = _ensure_workspace_root_sync(workspace_dir)
+    with _workspace_exclusive_flock(ws_root):
+        meta = read_workspace_meta_sync(ws_root)
+        manifest_sha, output_paths = compute_workspace_manifest_sync(ws_root)
+        return WorkspaceCommitResult(
+            version=max(1, int(meta.get("version") or 0)),
+            manifest_sha256=manifest_sha,
+            output_paths=output_paths,
+            node_id=str(meta.get("node_id") or "") or current_sandbox_node_id(),
+        )
+
+
 def sync_workspace_meta_sync(
     workspace_dir: Path,
     *,
@@ -333,6 +445,7 @@ def sync_workspace_meta_sync(
                 "node_id": node_id or current_sandbox_node_id(),
                 "manifest_sha256": str(manifest_sha256 or ""),
                 "output_paths": resolved_outputs,
+                "applied_merge_intents": _sanitize_applied_merge_intents(existing.get("applied_merge_intents")),
             },
         )
 
@@ -361,6 +474,7 @@ def _bump_workspace_meta_after_mutation(
         # 未经 commit 的内容变更必须清空旧 manifest_sha256，防止旧摘要冒充新版本
         "manifest_sha256": "",
         "output_paths": sorted(outputs),
+        "applied_merge_intents": _sanitize_applied_merge_intents(meta.get("applied_merge_intents")),
     }
     _write_workspace_meta_sync(ws_root, updated)
     return next_version
@@ -743,6 +857,7 @@ class LocalPosixWorkspaceStorage:
                             "node_id": resolved_node,
                             "manifest_sha256": manifest_sha,
                             "output_paths": list(output_paths),
+                            "applied_merge_intents": _sanitize_applied_merge_intents(meta.get("applied_merge_intents")),
                         },
                     )
                     return WorkspaceCommitResult(
@@ -1226,38 +1341,6 @@ class WorkspaceSyncResult:
     conflict_paths: list[tuple[str, str]]
 
 
-def _read_file_hash_and_bytes_sync(root: Path, clean_rel: str) -> tuple[str, bytes] | None:
-    if root.is_symlink() or not root.is_dir():
-        return None
-    parts = clean_rel.split("/")
-    try:
-        parent_fd = _open_dir_nofollow(root, parts[:-1], create=False)
-    except (FileNotFoundError, NotADirectoryError):
-        return None
-    try:
-        try:
-            fd = os.open(parts[-1], _READ_FLAGS, dir_fd=parent_fd)
-        except FileNotFoundError:
-            return None
-        except OSError as exc:
-            if exc.errno in (errno.ELOOP, errno.EISDIR):
-                return None
-            raise
-    finally:
-        os.close(parent_fd)
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            return None
-        with os.fdopen(fd, "rb") as stream:
-            fd = -1
-            data = stream.read()
-        return hashlib.sha256(data).hexdigest(), data
-    finally:
-        if fd >= 0:
-            os.close(fd)
-
-
 _MERGE_STREAM_CHUNK_BYTES = 64 * 1024
 
 
@@ -1484,6 +1567,7 @@ async def _commit_staged_entries_to_parent_workspace(
     staged_entries: Sequence[_StagedDeliverableFile],
     skipped: Sequence[str],
     artifact_ids: Sequence[str] = (),
+    checkpoint_id: str | None = None,
     conflict_policy: Literal["save_conflict_copy", "reject"] = "save_conflict_copy",
     expected_parent_base_version: int | None = None,
     max_workspace_bytes: int = MAX_WORKSPACE_BYTES,
@@ -1502,6 +1586,7 @@ async def _commit_staged_entries_to_parent_workspace(
             merge_status="merged",
         )
 
+    intent_key = canonical_merge_intent_key(run_id, checkpoint_id)
     safe_tag = _CONFLICT_TAG_RE.sub("", thread_id)[:8] or "sub"
     lock_paths: list[str] = ["__workspace_commit__"]
     for entry in staged_entries:
@@ -1512,10 +1597,28 @@ async def _commit_staged_entries_to_parent_workspace(
 
     async with lock_registry.acquire_many(parent_scope_key, lock_paths):
 
-        def _commit_all() -> tuple[list[str], list[tuple[str, str]], int, str, bool]:
+        def _commit_all() -> tuple[IsolatedWorkspaceCommitResult | None, list[str], list[tuple[str, str]], int, str, bool]:
             parent_root = _ensure_workspace_root_sync(parent_dir)
             with _workspace_exclusive_flock(parent_root):
                 parent_meta = read_workspace_meta_sync(parent_root)
+                applied_receipts = _sanitize_applied_merge_intents(parent_meta.get("applied_merge_intents"))
+                existing_receipt = applied_receipts.get(intent_key)
+                if existing_receipt is not None:
+                    return (
+                        _receipt_to_commit_result(
+                            existing_receipt,
+                            run_id=run_id,
+                            parent_run_id=parent_run_id,
+                            fallback_skipped=skipped,
+                            fallback_artifact_ids=artifact_ids,
+                        ),
+                        [],
+                        [],
+                        int(existing_receipt.get("parent_version") or 0),
+                        str(existing_receipt.get("manifest_sha256") or ""),
+                        False,
+                    )
+
                 actual_version = _assert_expected_base_version(parent_meta, expected_parent_base_version)
 
                 # 第一阶段：流式哈希预分类所有候选文件，reject 模式下发现冲突立即原子中止、零写入父目录
@@ -1600,7 +1703,19 @@ async def _commit_staged_entries_to_parent_workspace(
 
                 manifest_sha, output_paths = compute_workspace_manifest_sync(parent_root)
                 next_version = (actual_version + 1) if mutated else actual_version
-                if mutated:
+                committed_flag = bool(mutated and (merged or conflicts))
+                applied_receipts[intent_key] = {
+                    "merged_paths": list(merged),
+                    "conflict_paths": [[src, dst] for src, dst in conflicts],
+                    "skipped_paths": sorted(set(skipped)),
+                    "artifact_ids": [str(a) for a in artifact_ids],
+                    "parent_version": next_version,
+                    "manifest_sha256": manifest_sha,
+                    "committed": committed_flag,
+                    "recorded_at_ns": time.time_ns(),
+                }
+                bounded_receipts = _sanitize_applied_merge_intents(applied_receipts)
+                if mutated or merged or conflicts:
                     _write_workspace_meta_sync(
                         parent_root,
                         {
@@ -1608,11 +1723,14 @@ async def _commit_staged_entries_to_parent_workspace(
                             "node_id": parent_meta.get("node_id") or current_sandbox_node_id(),
                             "manifest_sha256": manifest_sha,
                             "output_paths": list(output_paths),
+                            "applied_merge_intents": bounded_receipts,
                         },
                     )
-                return merged, conflicts, next_version, manifest_sha, mutated
+                return None, merged, conflicts, next_version, manifest_sha, mutated
 
-        merged_paths, conflict_paths, parent_ver, parent_manifest, did_mutate = await asyncio.to_thread(_commit_all)
+        receipt_result, merged_paths, conflict_paths, parent_ver, parent_manifest, did_mutate = await asyncio.to_thread(_commit_all)
+        if receipt_result is not None:
+            return receipt_result
 
     if did_mutate and merged_paths and child_dir is not None and child_dir.is_dir() and not child_dir.is_symlink():
         with suppress(OSError):
@@ -1632,11 +1750,96 @@ async def _commit_staged_entries_to_parent_workspace(
     )
 
 
+def _sweep_stale_merge_staging_dirs_locked(
+    ws_root: Path,
+    *,
+    stale_seconds: float = MERGE_STALE_SECONDS,
+    now_ts: float | None = None,
+    exclude_name: str | None = None,
+) -> int:
+    """在已持有 _workspace_exclusive_flock 的前提下清扫超过 stale_seconds 的遗留合并暂存目录。"""
+    cutoff = (now_ts if now_ts is not None else time.time()) - max(0.0, float(stale_seconds))
+    swept = 0
+    root_fd = os.open(os.fspath(ws_root), _DIR_FLAGS)
+    try:
+        with os.scandir(root_fd) as scan:
+            candidates = list(scan)
+        for item in candidates:
+            name = item.name
+            if name == exclude_name or not name.startswith(_MERGE_STAGING_PREFIXES):
+                continue
+            try:
+                st = os.lstat(name, dir_fd=root_fd)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                continue
+            if st.st_mtime <= cutoff:
+                with suppress(OSError, ValueError):
+                    _remove_dir_recursive_nofollow_sync(root_fd, name)
+                    swept += 1
+    finally:
+        os.close(root_fd)
+    return swept
+
+
+def sweep_stale_merge_staging_dirs_sync(
+    workspace_dir: Path,
+    *,
+    stale_seconds: float = MERGE_STALE_SECONDS,
+    now_ts: float | None = None,
+) -> int:
+    """在跨进程排他锁下清扫父工作区中因 SIGKILL 残留的过期 `.yp-merge-staging-*` / `.yp-merge-stage-*` 目录。"""
+    if workspace_dir.is_symlink() or not workspace_dir.is_dir():
+        return 0
+    ws_root = workspace_dir.resolve()
+    with _workspace_exclusive_flock(ws_root):
+        return _sweep_stale_merge_staging_dirs_locked(
+            ws_root,
+            stale_seconds=stale_seconds,
+            now_ts=now_ts,
+        )
+
+
+def _lookup_applied_merge_receipt_sync(
+    parent_dir: Path,
+    *,
+    run_id: str,
+    parent_run_id: str | None,
+    checkpoint_id: str | None,
+    skipped_paths: Sequence[str],
+    artifact_ids: Sequence[str],
+) -> IsolatedWorkspaceCommitResult | None:
+    """仅当父目录已存在时在排他锁下读取磁盘合并回执；命中时零 mkdir、零重复读 S3、零写盘短路返回。"""
+    if parent_dir.is_symlink() or not parent_dir.is_dir():
+        return None
+    ws_root = parent_dir.resolve()
+    intent_key = canonical_merge_intent_key(run_id, checkpoint_id)
+    with _workspace_exclusive_flock(ws_root):
+        meta = read_workspace_meta_sync(ws_root)
+        receipt = _sanitize_applied_merge_intents(meta.get("applied_merge_intents")).get(intent_key)
+        if receipt is None:
+            return None
+        return _receipt_to_commit_result(
+            receipt,
+            run_id=run_id,
+            parent_run_id=parent_run_id,
+            fallback_skipped=skipped_paths,
+            fallback_artifact_ids=artifact_ids,
+        )
+
+
 def _prepare_merge_staging_dir_sync(parent_dir: Path) -> tuple[Path, str]:
     parent_root = _ensure_workspace_root_sync(parent_dir)
     staging_name = f".yp-merge-staging-{uuid4().hex[:16]}"
-    staging_fd = _open_dir_nofollow(parent_root, [staging_name], create=True)
-    os.close(staging_fd)
+    with _workspace_exclusive_flock(parent_root):
+        _sweep_stale_merge_staging_dirs_locked(
+            parent_root,
+            stale_seconds=MERGE_STALE_SECONDS,
+            exclude_name=staging_name,
+        )
+        staging_fd = _open_dir_nofollow(parent_root, [staging_name], create=True)
+        os.close(staging_fd)
     return parent_root / staging_name, staging_name
 
 
@@ -1656,6 +1859,7 @@ async def commit_deliverable_blobs_to_parent_workspace(
     lock_registry: WorkspacePathLockRegistry,
     deliverables: Sequence[CommittedDeliverableBlob],
     skipped_paths: Sequence[str] = (),
+    checkpoint_id: str | None = None,
     conflict_policy: Literal["save_conflict_copy", "reject"] = "save_conflict_copy",
     expected_parent_base_version: int | None = None,
     max_workspace_bytes: int = MAX_WORKSPACE_BYTES,
@@ -1666,6 +1870,7 @@ async def commit_deliverable_blobs_to_parent_workspace(
 
     - 严禁读取可变子工作区磁盘文件正文（仅在子目录仍存在时可选读取只读 `.yp-fork-manifest.json` 辅助三方冲突判定）。
     - 即使子代理在暂存/发布后篡改或删除了工作区磁盘文件，父工作区仍只接收经 `artifact.sha256` 校验的不可变正式字节。
+    - 崩溃边界幂等：若磁盘 `.yp-workspace-meta.json` 已持久化 `(run_id, checkpoint_id)` 回执，直接短路返回而不产生冲突副本或二次升版。
     """
     if not deliverables:
         return IsolatedWorkspaceCommitResult(
@@ -1722,6 +1927,18 @@ async def commit_deliverable_blobs_to_parent_workspace(
             merge_status="merged",
         )
 
+    fast_receipt = await asyncio.to_thread(
+        _lookup_applied_merge_receipt_sync,
+        parent_dir,
+        run_id=run_id,
+        parent_run_id=parent_run_id,
+        checkpoint_id=checkpoint_id,
+        skipped_paths=skipped,
+        artifact_ids=[b.artifact_id for b in normalized_blobs],
+    )
+    if fast_receipt is not None:
+        return fast_receipt
+
     manifest: dict[str, dict[str, int | str]] = {}
     if child_dir is not None and child_dir.is_dir() and not child_dir.is_symlink():
         manifest = await asyncio.to_thread(_load_fork_manifest_sync, child_dir.resolve())
@@ -1754,6 +1971,7 @@ async def commit_deliverable_blobs_to_parent_workspace(
             staged_entries=staged_entries,
             skipped=skipped,
             artifact_ids=committed_artifact_ids,
+            checkpoint_id=checkpoint_id,
             conflict_policy=conflict_policy,
             expected_parent_base_version=expected_parent_base_version,
             max_workspace_bytes=max_workspace_bytes,
@@ -2386,6 +2604,7 @@ class LocalWorkspaceStorageAdapter:
 
 __all__ = [
     "FORK_MANIFEST_FILENAME",
+    "MERGE_STALE_SECONDS",
     "WORKSPACE_LOCK_FILENAME",
     "WORKSPACE_META_FILENAME",
     "LocalPosixWorkspaceStorage",
@@ -2394,13 +2613,16 @@ __all__ = [
     "WorkspacePathLockRegistry",
     "WorkspaceStorage",
     "WorkspaceSyncResult",
+    "canonical_merge_intent_key",
     "commit_deliverable_blobs_to_parent_workspace",
     "commit_isolated_workspace_outputs_to_parent",
     "compute_workspace_manifest_sync",
     "fork_workspace_from_parent",
     "list_local_skill_dir_sync",
     "open_local_skill_file_sync",
+    "read_workspace_commit_snapshot_sync",
     "read_workspace_meta_sync",
     "stat_local_skill_entry_sync",
+    "sweep_stale_merge_staging_dirs_sync",
     "sync_workspace_meta_sync",
 ]

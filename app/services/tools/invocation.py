@@ -17,7 +17,7 @@ from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ModelRetry, T
 from pydantic_ai.messages import ToolCallPart, ToolReturn, ToolReturnPart
 from pydantic_ai.tool_manager import ToolRetryError
 from pydantic_ai.tools import ToolDenied
-from sqlalchemy import exists, select, update
+from sqlalchemy import and_, exists, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.run import (
@@ -239,6 +239,14 @@ def build_reconciliation_action_item(act: RunToolAction) -> dict[str, Any]:
     }
 
 
+_TERMINAL_RUN_STATES_FOR_ACTION_GUARD: tuple[RunState, ...] = (
+    RunState.COMPLETED,
+    RunState.FAILED,
+    RunState.CANCELLED,
+    RunState.TIMED_OUT,
+)
+
+
 async def list_run_blocking_unknown_actions(
     db: AsyncSession,
     *,
@@ -260,6 +268,60 @@ async def list_run_blocking_unknown_actions(
             )
         ).all()
     )
+
+
+async def list_thread_blocking_unknown_actions(
+    db: AsyncSession,
+    *,
+    tenant_id: int,
+    run_id: str,
+    thread_id: str | None = None,
+) -> list[RunToolAction]:
+    """列出当前运行内所有 UNKNOWN 操作，以及同一 thread_id 下历史运行遗留的未核对 UNKNOWN / 终态 DISPATCHING 操作。"""
+    same_run_rows = await list_run_blocking_unknown_actions(
+        db,
+        tenant_id=tenant_id,
+        run_id=run_id,
+    )
+    cleaned_thread = (thread_id or "").strip()
+    if not cleaned_thread:
+        return same_run_rows
+    prior_rows = list(
+        (
+            await db.scalars(
+                select(RunToolAction)
+                .join(AgentRun, AgentRun.id == RunToolAction.run_id)
+                .where(
+                    RunToolAction.tenant_id == int(tenant_id),
+                    RunToolAction.run_id != run_id,
+                    RunToolAction.is_deleted == 0,
+                    AgentRun.tenant_id == int(tenant_id),
+                    AgentRun.thread_id == cleaned_thread,
+                    AgentRun.is_deleted == 0,
+                    or_(
+                        RunToolAction.state == ToolActionState.UNKNOWN.value,
+                        and_(
+                            RunToolAction.state == ToolActionState.DISPATCHING.value,
+                            AgentRun.state.in_(_TERMINAL_RUN_STATES_FOR_ACTION_GUARD),
+                        ),
+                    ),
+                )
+                .order_by(RunToolAction.create_time.asc(), RunToolAction.step_seq.asc())
+                .execution_options(populate_existing=True)
+            )
+        ).all()
+    )
+    seen_ids = {row.id for row in same_run_rows}
+    combined = list(same_run_rows)
+    for row in prior_rows:
+        if row.id in seen_ids:
+            continue
+        # 跨运行仅阻断尚未完成人工对账确认的 UNKNOWN 或终态遗留 DISPATCHING
+        if row.state == ToolActionState.UNKNOWN.value and is_action_reconciled(row):
+            continue
+        seen_ids.add(row.id)
+        combined.append(row)
+    return combined
 
 
 async def list_run_unresolved_actions(
@@ -626,6 +688,22 @@ async def acquire_action_dispatch(
         raise RunConflictError("目标工具操作记录不存在")
     if action.state not in (ToolActionState.PREPARED.value, ToolActionState.AUTHORIZED.value):
         raise RunConflictError(f"工具操作记录当前状态为 {action.state}，禁止重复派发")
+    if action.effect == ToolEffect.WRITE.value:
+        blocking_unknowns = await list_thread_blocking_unknown_actions(
+            db,
+            tenant_id=attempt.tenant_id,
+            run_id=attempt.run_id,
+            thread_id=_run.thread_id,
+        )
+        for pending_act in blocking_unknowns:
+            if (
+                pending_act.id != action.id
+                and pending_act.tool_name == action.tool_name
+                and pending_act.args_digest == action.args_digest
+            ):
+                raise RunConflictError(
+                    f"存在未核对或未决的外部副作用操作（action_id={pending_act.id}），核对确认前禁止重复派发"
+                )
     budget_ok, budget_tracker = await get_action_budget_authority().reserve_root_budget_action(
         db,
         run_id=attempt.run_id,
@@ -747,6 +825,11 @@ async def complete_action_dispatch(
             values["external_receipt"] = merged_receipt
         if result_ref is not None:
             values["result_ref"] = dict(result_ref)
+        run_fence_predicates = (
+            *attempt_fencing_predicates(AgentRun, attempt),
+            AgentRun.state == RunState.RUNNING,
+            AgentRun.is_deleted == 0,
+        )
         res = await db.execute(
             update(RunToolAction)
             .where(
@@ -756,6 +839,7 @@ async def complete_action_dispatch(
                 RunToolAction.dispatch_epoch == attempt.epoch,
                 RunToolAction.dispatch_attempt_token == attempt.token,
                 RunToolAction.version == action.version,
+                exists(select(1).where(*run_fence_predicates)),
             )
             .values(**values)
             .execution_options(synchronize_session=False)
@@ -1320,6 +1404,7 @@ async def _execute_governed_call(
     short_circuit_found = False
     short_circuit_value: Any = None
     cached_unknown_block = False
+    blocking_unknown_action_id: str | None = action_id
     cached_failed_message: str | None = None
     root_budget_error_payload: str | None = None
     async with sessions.begin() as db:
@@ -1342,6 +1427,7 @@ async def _execute_governed_call(
             if action_id is not None and lease_token
             else None
         )
+        cached_unknown_closed_by_id: str | None = None
         existing_action: RunToolAction | None = None
         if action_id is not None:
             existing_action = await db.get(RunToolAction, action_id)
@@ -1355,7 +1441,14 @@ async def _execute_governed_call(
                     short_circuit_found = True
                     short_circuit_value = ToolDenied(str((existing_action.result_ref or {}).get("content") or "该操作已被拒绝，未执行。"))
                 elif existing_action.state == ToolActionState.UNKNOWN.value:
+                    if is_action_reconciled(existing_action):
+                        cached_unknown_closed_by_id = existing_action.id
+                    else:
+                        cached_unknown_block = True
+                        blocking_unknown_action_id = existing_action.id
+                elif existing_action.state == ToolActionState.DISPATCHING.value:
                     cached_unknown_block = True
+                    blocking_unknown_action_id = existing_action.id
                 elif (
                     existing_action.state == ToolActionState.FAILED.value
                     and existing_action.failure_disposition == ToolFailureDisposition.REMOTE_PERSISTENT_FAILURE.value
@@ -1377,9 +1470,27 @@ async def _execute_governed_call(
                     and candidate_attempt is not None
                 ):
                     await reset_not_sent_action_for_retry(db, action_id, attempt=candidate_attempt)
-        cached_unknown_closed_by_id: str | None = None
-        if not short_circuit_found and not cached_unknown_block and cached_failed_message is None and auth_effect == ToolEffect.WRITE:
-            blocking_unknowns = await list_run_blocking_unknown_actions(db, tenant_id=int(run.tenant_id), run_id=run_id)
+
+        async def _apply_blocking_unknown_guard() -> None:
+            nonlocal cached_unknown_block, cached_unknown_closed_by_id, blocking_unknown_action_id
+            if (
+                short_circuit_found
+                or cached_unknown_block
+                or cached_unknown_closed_by_id is not None
+                or cached_failed_message is not None
+            ):
+                return
+            is_write_action = auth_effect == ToolEffect.WRITE or (
+                existing_action is not None and existing_action.effect == ToolEffect.WRITE.value
+            )
+            if not is_write_action:
+                return
+            blocking_unknowns = await list_thread_blocking_unknown_actions(
+                db,
+                tenant_id=int(run.tenant_id),
+                run_id=run_id,
+                thread_id=run.thread_id,
+            )
             for pending_act in blocking_unknowns:
                 if (
                     pending_act.id != action_id
@@ -1414,9 +1525,35 @@ async def _execute_governed_call(
                             )
                     else:
                         cached_unknown_block = True
+                        blocking_unknown_action_id = pending_act.id
+                        if existing_action is not None and existing_action.id != pending_act.id:
+                            await apply_action_approval_decision(
+                                db,
+                                existing_action.id,
+                                tenant_id=int(run.tenant_id),
+                                approved=False,
+                                auth_ref=f"policy:blocked_by_unknown:{pending_act.id}",
+                                result_ref={
+                                    "content": json.dumps(
+                                        {
+                                            "error": RunCallFailure.EXECUTION_ERROR.value,
+                                            "delivery_uncertain": True,
+                                            "action_id": pending_act.id,
+                                            "message": (
+                                                f"写操作 {display_name} 存在尚未完成人工核对的 UNKNOWN 记录"
+                                                f"（action_id={pending_act.id}），已阻断重复执行。"
+                                            ),
+                                            "retryable": False,
+                                        },
+                                        ensure_ascii=False,
+                                    )
+                                },
+                            )
                     break
+
+        await _apply_blocking_unknown_guard()
+        resource_fact: ResourceAuthorizationFact | None = None
         if not short_circuit_found and not cached_unknown_block and cached_unknown_closed_by_id is None and cached_failed_message is None:
-            resource_fact: ResourceAuthorizationFact | None = None
             if spec is not None and spec.binding.resource_type:
                 fact_resolver = get_resource_fact_resolver(spec.binding.resource_type)
                 if fact_resolver is not None:
@@ -1441,6 +1578,10 @@ async def _execute_governed_call(
                     if resource_fact.call_timeout is not None:
                         call_timeout = resource_fact.call_timeout
                     verified_snapshot = resource_fact.verified_snapshot
+            # 若动态资源解析将操作升级为 WRITE，再次执行 UNKNOWN 阻断守卫
+            await _apply_blocking_unknown_guard()
+
+        if not short_circuit_found and not cached_unknown_block and cached_unknown_closed_by_id is None and cached_failed_message is None:
 
             if spec is not None:
                 effective_defn = (
@@ -1672,7 +1813,7 @@ async def _execute_governed_call(
                 {
                     "error": RunCallFailure.EXECUTION_ERROR.value,
                     "delivery_uncertain": True,
-                    "action_id": action_id,
+                    "action_id": blocking_unknown_action_id,
                     "message": f"写操作 {display_name} 结果尚不确定（UNKNOWN），已阻断自动重试，请人工核对后再处理。",
                     "retryable": False,
                 },
