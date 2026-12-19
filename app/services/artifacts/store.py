@@ -230,7 +230,7 @@ async def _enforce_run_deliverable_limits_in_tx(
     max_file_count: int | None = None,
     exclude_artifact_id: str | None = None,
 ) -> None:
-    """在已持配额锁与 AgentRun 行锁的数据库提交事务内，终审租户/主体/委托能力收窄后的交付物单文件、总大小与文件数量配额。"""
+    """在已按统一锁序（AgentRun 行锁 -> 配额咨询锁 -> Artifact 行锁）加锁的提交事务内，终审交付物单文件、总大小与文件数量配额。"""
     if max_single_bytes is not None and single_file_bytes > int(max_single_bytes):
         raise ArtifactQuotaExceededError(f"交付文件超过能力单文件大小配额上限（{int(max_single_bytes)} B）")
     if max_total_bytes is None and max_file_count is None:
@@ -1411,8 +1411,8 @@ async def _stage_generated_artifact_core(
         replaced_storage_key = None
         purged_storage_keys: list[str] = []
         async with sessions.begin() as db:
-            # 统一锁顺序：配额咨询锁 -> AgentRun 行锁 -> Artifact 行锁
-            await _lock_owner_quota(db, owner_id)
+            # 统一无环锁序（与 complete_run -> promote_pending_run_artifacts 完全一致，消除 PostgreSQL AB-BA 死锁）：
+            # AgentRun(run_id) 行锁 -> artifact_quota:<owner_id> 事务咨询锁 -> Artifact 行锁
             run = await db.scalar(select(AgentRun).where(AgentRun.id == run_id).with_for_update())
             now = shanghai_now(naive=True)
             if (
@@ -1424,6 +1424,7 @@ async def _stage_generated_artifact_core(
                 or (expected_lease_epoch is not None and int(run.lease_epoch or 0) != expected_lease_epoch)
             ):
                 raise ArtifactValidationError("运行授权已失效")
+            await _lock_owner_quota(db, owner_id)
             fenced_epoch = int(expected_lease_epoch) if expected_lease_epoch is not None else int(run.lease_epoch or 0)
             fenced_attempt = AttemptRef(
                 tenant_id=int(run.tenant_id),
@@ -2166,6 +2167,7 @@ async def promote_pending_run_artifacts(
     max_total_bytes: int | None = None,
     max_file_count: int | None = None,
 ) -> None:
+    # 统一无环锁序：complete_run 已先持 AgentRun(run.id) 行锁，此处再持 artifact_quota:<owner_id> 咨询锁 -> Artifact 行锁
     await _lock_owner_quota(db, run.owner_id)
     pending = list(
         (

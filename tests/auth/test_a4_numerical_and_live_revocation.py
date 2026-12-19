@@ -48,6 +48,7 @@ from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionTool,
 from app.models.run import AgentRun, AgentRunEvent
 from app.models.session import AgentSession
 from app.models.tenant import Tenant, TenantMember
+from app.services.artifacts import store as artifact_store
 from app.services.artifacts.codecs import ArtifactQuotaExceededError
 from app.services.artifacts.store import (
     build_publication_key,
@@ -79,7 +80,9 @@ from app.services.mcp.tool_source import (
     resolve_mcp_tool_facts,
 )
 from app.services.runtime.attempts import claim_run
+from app.services.runtime.finalization import complete_run
 from app.services.runtime.lifecycle import create_run
+from app.core.execution import attempt_from_run
 from app.services.tools.bindings import ToolContext, ToolSourceContext, bind_tool_context
 from app.services.tools.builtin.workspace import ArtifactPublishLimits
 from app.services.tools.definitions import ToolNotSentError
@@ -1144,3 +1147,97 @@ def test_numerical_governance_ssot_invariants() -> None:
     assert sched.aging_step_seconds == 180.0
     assert sched.background_min_share_interval == 8
     assert sched.max_service_credit == 16
+
+
+@pytest.mark.anyio
+async def test_stage_and_promote_share_acyclic_agent_run_before_owner_quota_lock_order(
+    tmp_path: Path,
+    fake_s3: InMemoryS3Client,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """防 PostgreSQL AB-BA 死锁回归：stage_generated_artifact 与 complete_run->promote_pending_run_artifacts
+    必须严格遵循同一无环锁序 `AgentRun(run_id) -> artifact_quota:<owner_id> -> Artifact rows`。
+    """
+    from sqlalchemy import event as sa_event
+
+    engine = create_test_sqlite_engine(tmp_path / "a4-lock-order.db")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    art_settings = ArtifactStorageSettings(s3_bucket="test-a4-lock", s3_prefix="y-point/artifacts/")
+    fake_s3.create_bucket(Bucket=art_settings.s3_bucket)
+    trace: list[str] = []
+
+    def _before_cursor_execute(_conn: Any, _cursor: Any, statement: str, _params: Any, _ctx: Any, _execmany: Any) -> None:
+        normalized = " ".join(statement.lower().split())
+        if "yp_agent_run" in normalized and (
+            normalized.startswith("update yp_agent_run") or "from yp_agent_run" in normalized
+        ):
+            if "where yp_agent_run.id =" in normalized and "yp_agent_run_event" not in normalized:
+                trace.append("agent_run")
+        elif "from yp_artifact" in normalized and "yp_artifact.run_id =" in normalized and "yp_artifact.state =" in normalized:
+            trace.append("artifact_rows")
+
+    orig_lock_owner_quota = artifact_store._lock_owner_quota
+
+    async def _traced_lock_owner_quota(db: Any, owner_id: int) -> None:
+        trace.append(f"owner_quota:{owner_id}")
+        await orig_lock_owner_quota(db, owner_id)
+
+    monkeypatch.setattr(artifact_store, "_lock_owner_quota", _traced_lock_owner_quota)
+    sa_event.listen(engine.sync_engine, "before_cursor_execute", _before_cursor_execute)
+
+    try:
+        with tenant_scope(1):
+            await _seed_tenant_and_users(sessions)
+            async with sessions.begin() as db:
+                run = await create_run(
+                    db,
+                    2,
+                    thread_id="th-a4",
+                    session_id="sess-a4",
+                    agent_system_prompt="",
+                    agent_max_output_tokens=None,
+                    input_text="lock order test",
+                )
+                claimed = await claim_run(db, run.id, worker_id="w-a4-lock")
+                assert claimed is not None
+
+            # 1) 验证 stage_generated_artifact 的加锁顺序：AgentRun -> owner_quota -> Artifact
+            trace.clear()
+            staged = await stage_generated_artifact(
+                sessions,
+                claimed.id,
+                2,
+                claimed.lease_token or "",
+                "lock_check.txt",
+                b"lock-order-ok",
+                publish_ready=False,
+                replace_pending=True,
+                source_path="output/lock_check.txt",
+                checkpoint_id="ckpt-lock-1",
+                expected_lease_epoch=int(claimed.lease_epoch or 0),
+                settings=art_settings,
+            )
+            assert staged.state == ArtifactState.PENDING
+            assert "agent_run" in trace and "owner_quota:2" in trace
+            first_run_lock = trace.index("agent_run")
+            first_quota_lock = trace.index("owner_quota:2")
+            assert first_run_lock < first_quota_lock, f"stage_generated_artifact 锁序反转: {trace}"
+
+            # 2) 验证 complete_run -> promote_pending_run_artifacts 的加锁顺序：AgentRun -> owner_quota -> Artifact
+            trace.clear()
+            async with sessions.begin() as db:
+                await complete_run(
+                    db,
+                    claimed.id,
+                    attempt_from_run(claimed),
+                    final_text="done",
+                    artifact_settings=art_settings,
+                )
+            assert "agent_run" in trace and "owner_quota:2" in trace and "artifact_rows" in trace
+            promote_run_idx = trace.index("agent_run")
+            promote_quota_idx = trace.index("owner_quota:2")
+            promote_art_idx = trace.index("artifact_rows", promote_quota_idx)
+            assert promote_run_idx < promote_quota_idx < promote_art_idx, f"complete_run 锁序异常: {trace}"
+    finally:
+        sa_event.remove(engine.sync_engine, "before_cursor_execute", _before_cursor_execute)
+        await engine.dispose()
