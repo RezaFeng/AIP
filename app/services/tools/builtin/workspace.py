@@ -651,19 +651,23 @@ async def _publish_single_workspace_file(
     same_run_ready_by_source: dict[str, dict[str, Any]] = {}
     if same_run_ready_map:
         for (sp, _sha), item_meta in same_run_ready_map.items():
-            same_run_ready_by_source.setdefault(sp, item_meta)
-    if source_path in same_run_ready_by_source:
-        # 本轮已通过 present_files 显式发布过同路径 READY 交付物：
-        # 无论后续可变磁盘是否被静默改写，终态自动扫描均幂等复用已发布正式交付物，严禁再暂存一份未批准的覆写副本。
-        return dict(same_run_ready_by_source[source_path])
+            # 按创建时间升序遍历，保留同一 source_path 的最新显式 READY 交付物
+            same_run_ready_by_source[sp] = item_meta
 
     async with _open_publishable_file(workspace, capability, workspace_path, max_bytes=max_bytes) as readable_path:
         precomputed_stat: tuple[int, str] | None = None
         need_hash_check = bool(
-            prior_source_paths and prior_digests and source_path in prior_source_paths
+            (prior_source_paths and prior_digests and source_path in prior_source_paths)
+            or (source_path in same_run_ready_by_source)
         )
         if need_hash_check:
             precomputed_stat = await asyncio.to_thread(hash_local_file, readable_path)
+            if same_run_ready_map and (source_path, precomputed_stat[1]) in same_run_ready_map:
+                return dict(same_run_ready_map[(source_path, precomputed_stat[1])])
+            if source_path in same_run_ready_by_source:
+                # 本轮已通过 present_files 显式发布过同路径 READY 交付物，且后续可变磁盘内容发生漂移：
+                # 幂等复用最新显式发布的正式交付物，严禁再暂存一份未批准的覆写副本。
+                return dict(same_run_ready_by_source[source_path])
             if prior_digests and (source_path, precomputed_stat[1]) in prior_digests:
                 return None
         artifact = await stage_generated_artifact_from_path(

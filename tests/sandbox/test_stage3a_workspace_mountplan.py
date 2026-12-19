@@ -452,7 +452,28 @@ async def test_workspace_storage_only_move_commit_version_conflict_and_isolated_
     assert await parent_ws.read_bytes("/workspace/output/report.md") == b"base-draft"
     assert not await parent_ws.exists("/workspace/output/cancelled.md")
 
-    # sub1 / sub2 进入 COMPLETED 终态后再显式提交声明输出：sub1 提交成功，sub2 同名并发冲突另存不丢数据
+    # sub1 / sub2 先发布不可变交付物并进入 COMPLETED 终态，再显式提交声明输出：sub1 提交成功，sub2 同名并发冲突另存不丢数据
+    from app.models.run import AgentRunEventSequence
+    from app.services.artifacts.store import stage_generated_artifact
+
+    async with sessions.begin() as db:
+        for sid, tok in ((sub1.id, "tok-sub-1"), (sub2.id, "tok-sub-2")):
+            row = await db.get(AgentRun, sid)
+            assert row is not None
+            row.lease_token = tok
+            db.add(AgentRunEventSequence(run_id=sid, latest_seq=0))
+    for sub_run, tok, payload in ((sub1, "tok-sub-1", b"sub1-version"), (sub2, "tok-sub-2", b"sub2-version")):
+        await stage_generated_artifact(
+            sessions,
+            sub_run.id,
+            1,
+            tok,
+            "report.md",
+            payload,
+            publish_ready=True,
+            source_path="output/report.md",
+            settings=settings.artifact,
+        )
     async with sessions.begin() as db:
         for sid in (sub1.id, sub2.id):
             row = await db.get(AgentRun, sid)
