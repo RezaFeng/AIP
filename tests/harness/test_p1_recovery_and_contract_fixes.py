@@ -31,6 +31,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from app.core.config import get_config
 from app.core.enums.common import UserRole
+from app.core.enums.mcp import McpTransport
 from app.core.enums.run import (
     InterruptDecision,
     InterruptKind,
@@ -43,6 +44,7 @@ from app.core.enums.tool import (
     RecoveryPolicy,
     SessionApprovalScope,
     ToolActionDomain,
+    ToolApprovalMode,
     ToolAuthOutcome,
     ToolAuthReason,
     ToolEffect,
@@ -53,6 +55,7 @@ from app.core.settings import AppSettings
 from app.core.tenant import tenant_scope
 from app.models.auth import Admin
 from app.models.base import Base, shanghai_now
+from app.models.mcp import McpConnection, McpConnectionTool, RunMcpTool
 from app.models.run import AgentRun, RunInterrupt, RunToolAction
 from app.models.session import AgentSession
 from app.services.auth.approvals import (
@@ -74,10 +77,18 @@ from app.services.runtime.attempts import (
     load_root_budget_tracker,
     reserve_root_budget_action,
 )
-from app.services.runtime.contracts import CursorPhase, RootBudgetExceededError, RunConflictError, StepCursor
+from app.services.runtime.contracts import (
+    CursorPhase,
+    RootBudgetExceededError,
+    RunConflictError,
+    StepCursor,
+    get_delegation_deliveries_builder,
+    register_delegation_deliveries_builder,
+)
 from app.services.runtime.execution import execute_text_run
 from app.services.runtime.finalization import complete_run, finalize_run
 from app.services.runtime.interrupts import (
+    StagnationAlertInterruptHandler,
     ToolReconciliationInterruptHandler,
     compute_approval_interrupt_expiry,
     persist_interrupt,
@@ -96,9 +107,11 @@ from app.services.tools.invocation import (
     build_reconciliation_action_item,
     complete_action_dispatch,
     list_run_non_settled_actions,
+    mark_action_waiting_approval,
     mark_dispatching_action_unknown,
     prepare_planned_tool_actions,
     run_governed_tool_call,
+    settle_unstarted_action,
 )
 from tests.support.models import ScriptedChatModel, ai_text, resolved_toolset
 from tests.support.v2 import TestUserSpec, create_test_sqlite_engine, v2_test_env
@@ -1353,3 +1366,510 @@ async def test_ag_ui_tool_reconciliation_frame_refresh_and_reject_approval_fallb
                 assert settled is not None and settled.state == ToolActionState.SUCCEEDED.value
                 assert json.dumps(settled.external_receipt or {}, ensure_ascii=False).find("BANK-TX-888") >= 0
                 assert await list_run_non_settled_actions(db, tenant_id=1, run_id=run_id) == []
+
+
+# ---------------------------------------------------------------------------
+# 新增深度回归：P1-09 无条件 binding 校验 + guidance 不截断 + P1-03 PG16 接管围栏 + P1-08 统一构建器
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_stagnation_alert_guidance_not_truncated_at_4000_chars() -> None:
+    """P1-09 伴随修复：停滞告警人工 guidance 不再静默截断 [:4000]，完整保留用户指导。"""
+    handler = StagnationAlertInterruptHandler()
+    intr = RunInterrupt(
+        id="intr-stag-long",
+        run_id="run-stag-long",
+        owner_id=1,
+        checkpoint_id="cp-stag-long",
+        kind=InterruptKind.STAGNATION_ALERT,
+        payload={"code": "zero_progress_window", "reason": "停滞"},
+        state=InterruptState.PENDING,
+    )
+    run = AgentRun(id="run-stag-long", tenant_id=1, owner_id=1, thread_id="th-stag", state=RunState.INTERRUPTED)
+    long_guidance = "请按以下完整清单排查：" + ("A" * 5200)
+    next_state, resolution, _grant, cancel_run = await handler.validate_and_resolve(
+        None,  # type: ignore[arg-type]
+        run,
+        intr,
+        InterruptDecision.APPROVE.value,
+        decisions=None,
+        answer={"guidance": f"  {long_guidance}  "},
+        scope=SessionApprovalScope.ONCE,
+        run_settings=AppSettings().run,
+    )
+    assert next_state == InterruptState.RESOLVED
+    assert cancel_run is False
+    assert resolution["guidance"] == long_guidance
+    assert len(resolution["guidance"]) > 5200
+
+
+@pytest.mark.slow
+@pytest.mark.anyio
+async def test_p1_09_http_resolve_rejects_missing_malformed_expired_binding_once_and_tool(tmp_path: Path) -> None:
+    """P1-09 彻底收口（真实 HTTP + MCP 会话放行候选）：
+    去除 if 'binding' in action 旁路后，缺失 binding、畸形 binding、过期 binding 在 scope=once / tool / all 下均必须返回 409：
+    - RunInterrupt 保持 PENDING；
+    - AgentRun.version 不变；
+    - AgentSession.approval_policy 保持 None（零会话授权写入）；
+    - 补齐合法未过期 binding 后 scope=tool 返回 200 并持久化会话授权。
+    """
+    async with v2_test_env(
+        tmp_path,
+        db_name="p1-09-unconditional-binding.db",
+        users=(TestUserSpec(id=1, username="p109-strict", role=UserRole.ADMIN),),
+        seed_default_model=True,
+        seed_default_agent=True,
+    ) as env:
+        headers = env.auth("p109-strict")
+        sess = (await env.client.post("/api/v2/sessions", headers=headers, json={"title": "P1-09 无条件绑定校验"})).json()
+        session_id = sess["id"]
+        tool_name = "mcp_50_create_invoice"
+
+        with tenant_scope(1):
+            async with env.sessions.begin() as db:
+                conn = McpConnection(
+                    id=50,
+                    tenant_id=1,
+                    owner_id=1,
+                    name="Billing",
+                    version=1,
+                    config={"transport": McpTransport.STREAMABLE_HTTP.value, "url": "https://billing.example.com/mcp"},
+                    enabled=True,
+                    share_credentials=True,
+                    approval_mode=ToolApprovalMode.CONTROLLED_WRITE.value,
+                    is_deleted=0,
+                    status=1,
+                )
+                db.add(conn)
+                db.add(
+                    McpConnectionTool(
+                        id=500,
+                        connection_id=50,
+                        remote_name="create_invoice",
+                        description="创建发票",
+                        input_schema={"type": "object", "properties": {}},
+                        input_schema_hash="inv-hash-v1",
+                        effect=ToolEffect.WRITE.value,
+                        enabled=True,
+                        is_deleted=0,
+                        status=1,
+                    )
+                )
+                run = await create_run(
+                    db,
+                    1,
+                    session_id=session_id,
+                    thread_id=sess["thread_id"],
+                    agent_system_prompt="sys",
+                    agent_max_output_tokens=1024,
+                    input_text="无条件绑定校验",
+                )
+                claimed = await claim_run(db, run.id)
+                db.add(
+                    RunMcpTool(
+                        run_id=claimed.id,
+                        connection_id=50,
+                        connection_tool_id=500,
+                        remote_name="create_invoice",
+                        display_name="Billing · create_invoice",
+                        description="创建发票",
+                        input_schema_hash="inv-hash-v1",
+                        effect=ToolEffect.WRITE.value,
+                        requires_approval=True,
+                        approval_policy={"access_tier": "controlled_write", "outcome": "require_approval", "requires_approval": True},
+                        is_deleted=0,
+                        status=1,
+                    )
+                )
+                principal = build_execution_principal_from_run(claimed)
+                spec = build_tool_spec(
+                    AuthToolDefinition(
+                        name=tool_name,
+                        effect=ToolEffect.WRITE,
+                        recovery=RecoveryPolicy.MANUAL,
+                        action_domain=ToolActionDomain.EXTERNAL_CONNECTOR,
+                        default_requires_approval=True,
+                    ),
+                    factory=None,
+                    enabled=lambda _r: True,
+                    run=claimed,
+                    resource_type="mcp_connection",
+                    resource_id="50",
+                    published_version=1,
+                    binding_version="mcp:50:v1:inv-hash-v1",
+                    credential_ref="mcp_conn:50:actor:1",
+                )
+                valid_binding = build_action_binding_payload(spec, principal=principal, args={"amount": 100})
+                intr = await persist_interrupt(
+                    db,
+                    claimed.id,
+                    attempt_from_run(claimed),
+                    "cp-strict-1",
+                    InterruptKind.TOOL_APPROVAL,
+                    {"actions": [{"name": tool_name, "call_id": "call-inv-1", "binding": valid_binding}]},
+                    ttl_seconds=600,
+                    run_settings=AppSettings().run,
+                )
+                run_id, intr_id = claimed.id, intr.id
+                initial_run_version = int(claimed.version)
+
+        malformed_bad_digest = {**valid_binding, "args_digest": "z" * 64}
+        malformed_wrong_tool = {**valid_binding, "tool_name": "mcp_50_other_tool"}
+        expired_binding = {**valid_binding, "expires_at": (shanghai_now() - timedelta(seconds=15)).isoformat()}
+
+        tampered_actions_cases = [
+            ("missing_binding", [{"name": tool_name, "call_id": "call-inv-1"}]),
+            ("none_binding", [{"name": tool_name, "call_id": "call-inv-1", "binding": None}]),
+            ("malformed_digest", [{"name": tool_name, "call_id": "call-inv-1", "binding": malformed_bad_digest}]),
+            ("malformed_tool_mismatch", [{"name": tool_name, "call_id": "call-inv-1", "binding": malformed_wrong_tool}]),
+            ("expired_binding", [{"name": tool_name, "call_id": "call-inv-1", "binding": expired_binding}]),
+        ]
+
+        for label, tampered_actions in tampered_actions_cases:
+            with tenant_scope(1):
+                async with env.sessions.begin() as db:
+                    row = await db.get(RunInterrupt, intr_id)
+                    assert row is not None
+                    row.payload = {"actions": tampered_actions}
+
+            for scope_val in ("once", "tool"):
+                resp = await env.client.post(
+                    f"/api/v2/runs/{run_id}/interrupts/{intr_id}/resolve",
+                    headers=headers,
+                    json={"kind": "tool_approval", "decision": "approve", "scope": scope_val},
+                )
+                assert resp.status_code == 409, f"case={label} scope={scope_val} 应返回 409，实际 {resp.status_code}: {resp.text}"
+
+            with tenant_scope(1):
+                async with env.sessions() as db:
+                    row = await db.get(RunInterrupt, intr_id)
+                    run_row = await db.get(AgentRun, run_id)
+                    sess_row = await db.get(AgentSession, session_id)
+                    assert row is not None and row.state == InterruptState.PENDING
+                    assert run_row is not None and int(run_row.version) == initial_run_version
+                    assert sess_row is not None and sess_row.approval_policy is None
+                    assert int(sess_row.approval_policy_version or 0) == 1
+
+        # 恢复合法未过期 binding 后，scope=tool 应正常通过并写入会话放行策略
+        with tenant_scope(1):
+            async with env.sessions.begin() as db:
+                row = await db.get(RunInterrupt, intr_id)
+                assert row is not None
+                row.payload = {"actions": [{"name": tool_name, "call_id": "call-inv-1", "binding": valid_binding}]}
+
+        ok_resp = await env.client.post(
+            f"/api/v2/runs/{run_id}/interrupts/{intr_id}/resolve",
+            headers=headers,
+            json={"kind": "tool_approval", "decision": "approve", "scope": "tool"},
+        )
+        assert ok_resp.status_code == 200, ok_resp.text
+        assert ok_resp.json()["state"] == InterruptState.RESOLVED.value
+        with tenant_scope(1):
+            async with env.sessions() as db:
+                sess_after = await db.get(AgentSession, session_id)
+                assert sess_after is not None and isinstance(sess_after.approval_policy, dict)
+                assert int(sess_after.approval_policy_version or 0) == 2
+
+
+@pytest.mark.slow
+@pytest.mark.anyio
+async def test_p1_03_pg16_dual_connection_stale_worker_settle_unstarted_fenced_after_takeover() -> None:
+    """P1-03 验收（真实隔离 PG16 127.0.0.1:15433 双连接接管竞争）：
+    1) Worker A 认领运行并读取 PREPARED 动作（version=1），根预算预留已占位；
+    2) Worker B 接管运行（lease_epoch 推进）并将同一动作推进至 WAITING_APPROVAL（version=2）；
+    3) 失权 Worker A 晚到调用 settle_unstarted_action -> 必须抛出 RunConflictError，动作维持 WAITING_APPROVAL，Worker B 预留根预算零误释放；
+    4) 持权 Worker B 携带过期 expected_states/expected_version 返回 False 且不误释放预算；携带准确状态与版本时成功结算并释放预留。
+    """
+    db_name = f"yp_p103_fencing_{uuid4().hex[:10]}"
+    urls = _pg_urls(db_name)
+    if urls is None:
+        pytest.skip("当前环境未配置 PostgreSQL 连接，跳过 P1-03 PG16 双连接验证")
+    admin_url, test_url = urls
+    admin_engine = create_async_engine(admin_url, isolation_level="AUTOCOMMIT")
+    async with admin_engine.connect() as conn:
+        await conn.execute(text(f'CREATE DATABASE "{db_name}" TEMPLATE template0 ENCODING \'UTF8\''))
+    test_engine = create_async_engine(test_url)
+    sessions = async_sessionmaker(test_engine, expire_on_commit=False, class_=AsyncSession)
+    try:
+        async with test_engine.begin() as conn:
+            await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+            await conn.run_sync(Base.metadata.create_all)
+
+        with tenant_scope(1):
+            async with sessions.begin() as db:
+                db.add(Admin(id=1, username="p103-pg-user", password="x", role=UserRole.ADMIN))
+                run = await create_run(db, 1, input_text="P1-03 PG16 接管围栏")
+                claimed_a = await claim_run(db, run.id, worker_id="worker-A")
+                attempt_a = attempt_from_run(claimed_a)
+                await initialize_root_budget(db, claimed_a.id, max_total_actions=5)
+                acts = await prepare_planned_tool_actions(
+                    db,
+                    tenant_id=attempt_a.tenant_id,
+                    run_id=claimed_a.id,
+                    committed_step_id="step-p103-1",
+                    items=[
+                        PlannedToolActionInput(
+                            step_seq=0,
+                            tool_call_id="call-p103-race",
+                            tool_name="mcp_7_create_ticket",
+                            tool_version="v1",
+                            args_digest="e" * 64,
+                            effect=ToolEffect.WRITE.value,
+                            recovery=RecoveryPolicy.MANUAL.value,
+                        )
+                    ],
+                )
+                act_id = acts[0].id
+                act_v1_state = acts[0].state
+                act_v1_ver = int(acts[0].version)
+                ok_res, _ = await reserve_root_budget_action(
+                    db,
+                    run_id=claimed_a.id,
+                    action_id=f"tool_action:{act_id}",
+                    units=1,
+                )
+                assert ok_res is True
+
+            # 双连接交错：连接 B 接管并推进动作到 WAITING_APPROVAL，连接 A 以旧 Attempt 晚到尝试 settle_unstarted_action
+            b_took_over = asyncio.Event()
+            a_observed_prepared = asyncio.Event()
+
+            async def _worker_a_stale_settle() -> None:
+                async with sessions() as db_a:
+                    seen = await db_a.get(RunToolAction, act_id)
+                    assert seen is not None and seen.state == ToolActionState.PREPARED.value
+                    a_observed_prepared.set()
+                await b_took_over.wait()
+                with pytest.raises(RunConflictError):
+                    async with sessions.begin() as db_a2:
+                        await settle_unstarted_action(
+                            db_a2,
+                            act_id,
+                            tenant_id=attempt_a.tenant_id,
+                            attempt=attempt_a,
+                            outcome=ToolActionState.FAILED,
+                            failure_disposition=ToolFailureDisposition.NOT_SENT,
+                            result_ref={"error": "tool_unavailable"},
+                            expected_states=(act_v1_state,),
+                            expected_version=act_v1_ver,
+                        )
+
+            attempt_b_holder: dict[str, Any] = {}
+
+            async def _worker_b_takeover() -> None:
+                await a_observed_prepared.wait()
+                async with sessions.begin() as db_b:
+                    row = await db_b.get(AgentRun, run.id)
+                    assert row is not None
+                    row.state = RunState.QUEUED
+                    row.worker_id = None
+                    row.lease_token = None
+                    row.lease_expires_at = None
+                async with sessions.begin() as db_b2:
+                    claimed_b = await claim_run(db_b2, run.id, worker_id="worker-B")
+                    attempt_b = attempt_from_run(claimed_b)
+                    assert attempt_b.epoch > attempt_a.epoch
+                    attempt_b_holder["attempt"] = attempt_b
+                    moved = await mark_action_waiting_approval(
+                        db_b2,
+                        act_id,
+                        tenant_id=attempt_b.tenant_id,
+                        interrupt_id="intr-worker-b",
+                    )
+                    assert moved is True
+                b_took_over.set()
+
+            await asyncio.gather(_worker_a_stale_settle(), _worker_b_takeover())
+
+            # 校验最终 DB 业务结果：动作保持 WAITING_APPROVAL，Worker B 预留根预算完好无损
+            async with sessions() as db:
+                act_after_race = await db.get(RunToolAction, act_id)
+                assert act_after_race is not None
+                assert act_after_race.state == ToolActionState.WAITING_APPROVAL.value
+                assert int(act_after_race.version) == act_v1_ver + 1
+                tracker = await load_root_budget_tracker(db, run_id=run.id)
+                assert tracker is not None
+                assert tracker.reserved_by_action.get(f"tool_action:{act_id}") == 1
+                assert tracker.committed_and_reserved == 1
+
+            # 同 Attempt 下过期状态/版本 CAS 也不误改不误释
+            attempt_b = attempt_b_holder["attempt"]
+            async with sessions.begin() as db:
+                stale_cas = await settle_unstarted_action(
+                    db,
+                    act_id,
+                    tenant_id=attempt_b.tenant_id,
+                    attempt=attempt_b,
+                    outcome=ToolActionState.FAILED,
+                    expected_states=(ToolActionState.PREPARED.value,),
+                    expected_version=act_v1_ver,
+                )
+                assert stale_cas is False
+            async with sessions() as db:
+                tracker_mid = await load_root_budget_tracker(db, run_id=run.id)
+                assert tracker_mid is not None and tracker_mid.reserved_by_action.get(f"tool_action:{act_id}") == 1
+
+            # 正确 Attempt + 当前状态与版本 -> 原子结算并释放根预算
+            async with sessions.begin() as db:
+                settled_ok = await settle_unstarted_action(
+                    db,
+                    act_id,
+                    tenant_id=attempt_b.tenant_id,
+                    attempt=attempt_b,
+                    outcome=ToolActionState.FAILED,
+                    failure_disposition=ToolFailureDisposition.NOT_SENT,
+                    result_ref={"error": "cancelled_by_owner"},
+                    expected_states=(ToolActionState.WAITING_APPROVAL.value,),
+                    expected_version=act_v1_ver + 1,
+                )
+                assert settled_ok is True
+            async with sessions() as db:
+                act_final = await db.get(RunToolAction, act_id)
+                assert act_final is not None and act_final.state == ToolActionState.FAILED.value
+                tracker_final = await load_root_budget_tracker(db, run_id=run.id)
+                assert tracker_final is not None and tracker_final.reserved_by_action == {}
+                assert tracker_final.committed_and_reserved == 0
+    finally:
+        await test_engine.dispose()
+        async with admin_engine.connect() as conn:
+            await conn.execute(
+                text("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = :db_name AND pid <> pg_backend_pid()"),
+                {"db_name": db_name},
+            )
+            await conn.execute(text(f'DROP DATABASE IF EXISTS "{db_name}"'))
+        await admin_engine.dispose()
+
+
+@pytest.mark.slow
+@pytest.mark.anyio
+async def test_p1_08_crash_recovery_uses_registered_delegation_deliveries_builder(tmp_path: Path) -> None:
+    """P1-08 验收：子任务在父任务崩溃恢复前已终态时，recovery.py 必须调用已注册的 DelegationDeliveriesBuilder
+    产出完整交付物字段（artifacts / full_output_artifact_id / truncated），与正常委派唤醒完全一致。
+    """
+    engine = create_test_sqlite_engine(tmp_path / "p1-08-builder.db")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    prev_builder = get_delegation_deliveries_builder()
+    builder_calls: list[dict[str, Any]] = []
+
+    async def _custom_deliveries_builder(db: AsyncSession, children: Any, *, artifact_settings: Any = None) -> list[dict[str, Any]]:
+        del db
+        builder_calls.append({"child_ids": [c.id for c in children], "has_artifact_settings": artifact_settings is not None})
+        return [
+            {
+                "run_id": c.id,
+                "thread_id": c.thread_id,
+                "agent_id": c.agent_id,
+                "name": c.display_name or "子代理",
+                "task": c.display_name or "",
+                "state": str(c.state),
+                "answer": "统一构建器精简摘要",
+                "artifacts": [{"artifact_id": "art-deliv-1", "filename": "report.pdf"}],
+                "full_output_artifact_id": "art-full-text-99",
+                "truncated": True,
+            }
+            for c in children
+        ]
+
+    register_delegation_deliveries_builder(_custom_deliveries_builder)
+    try:
+        register_delegation_plugins()
+        with tenant_scope(1):
+            async with sessions.begin() as db:
+                db.add(Admin(id=1, username="p108-builder-u", password="x", role=UserRole.ADMIN))
+                parent = await create_run(db, 1, input_text="崩溃恢复复用统一构建器")
+                claimed_parent = await claim_run(db, parent.id, worker_id="w-p108-b")
+                att = attempt_from_run(claimed_parent)
+                child = await create_run(db, 1, parent_run_id=parent.id, display_name="报告专员", input_text="生成长报告")
+                claimed_child = await claim_run(db, child.id, worker_id="w-p108-c")
+                await complete_run(db, claimed_child.id, attempt_from_run(claimed_child), final_text="原始超长输出")
+
+                tc = ToolCallPart(tool_name="delegate_to_agent", args={"instruction": "生成长报告"}, tool_call_id="call-p108-b")
+                st = HarnessState(
+                    messages=[ModelRequest(parts=[UserPromptPart(content="崩溃恢复复用统一构建器")]), ModelResponse(parts=[tc])],
+                    cursor=StepCursor(phase=CursorPhase.TOOL_PLANNED).to_dict(),
+                )
+                snap = await save_step_snapshot(
+                    db,
+                    thread_id=claimed_parent.thread_id,
+                    run_id=claimed_parent.id,
+                    owner_id=1,
+                    node_name="model",
+                    step_index=1,
+                    state=st,
+                    tenant_id=int(claimed_parent.tenant_id),
+                )
+                acts = await prepare_planned_tool_actions(
+                    db,
+                    tenant_id=int(claimed_parent.tenant_id),
+                    run_id=claimed_parent.id,
+                    committed_step_id=snap.id,
+                    items=[
+                        PlannedToolActionInput(0, "call-p108-b", "delegate_to_agent", "v1", "1" * 64, ToolEffect.WRITE.value, RecoveryPolicy.MANUAL.value)
+                    ],
+                )
+                await acquire_action_dispatch(db, acts[0].id, attempt=att, auth_ref="policy:allow")
+                await complete_action_dispatch(
+                    db,
+                    acts[0].id,
+                    attempt=att,
+                    outcome=ToolActionState.SUCCEEDED,
+                    external_receipt={"kind": "delegation", "child_run_ids": [child.id], "tool_name": "delegate_to_agent"},
+                    result_ref={"deferred": "CallDeferred", "requires_wait_interrupt": True},
+                )
+                await commit_run_step(db, att, snapshot_id=snap.id, expected_prev_checkpoint_id=None)
+                claimed_parent.state = RunState.QUEUED
+                claimed_parent.worker_id = None
+                claimed_parent.lease_token = None
+                claimed_parent.lease_expires_at = None
+
+            del_spec = build_tool_spec(
+                AuthToolDefinition(
+                    name="delegate_to_agent",
+                    effect=ToolEffect.WRITE,
+                    recovery=RecoveryPolicy.MANUAL,
+                    action_domain=ToolActionDomain.ORCHESTRATION_DISPATCH,
+                ),
+                factory=None,
+                enabled=lambda _r: True,
+                require_active_on_resolve=False,
+            )
+
+            async def _forbid_repeat(instruction: str = "") -> str:
+                raise AssertionError(f"不应重复派发: {instruction}")
+
+            async def _resolve_tools(_db: Any, _r: AgentRun) -> Any:
+                built = finalize_resolved_toolset(
+                    tools=[Tool(_forbid_repeat, name="delegate_to_agent", takes_ctx=False)],
+                    interrupt_on={},
+                    settings=AppSettings(),
+                    tool_specs={"delegate_to_agent": del_spec},
+                )
+                assert not isinstance(built, str)
+                return built
+
+            model = ScriptedChatModel(responses=[ai_text("已收到带产物引用的子任务交付")])
+            done = await execute_text_run(
+                sessions,
+                parent.id,
+                model,
+                resolve_tools=_resolve_tools,
+                settings=AppSettings(),
+            )
+            assert done.state == RunState.COMPLETED
+            assert builder_calls == [{"child_ids": [child.id], "has_artifact_settings": True}]
+            seen_returns = [
+                part.content
+                for req in model.seen_messages[0]
+                if isinstance(req, ModelRequest)
+                for part in req.parts
+                if isinstance(part, ToolReturnPart)
+            ]
+            assert len(seen_returns) == 1
+            text_return = str(seen_returns[0])
+            assert "art-deliv-1" in text_return
+            assert "art-full-text-99" in text_return
+            assert "统一构建器精简摘要" in text_return
+    finally:
+        register_delegation_deliveries_builder(prev_builder)
+        await engine.dispose()

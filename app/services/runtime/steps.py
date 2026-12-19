@@ -2361,6 +2361,7 @@ async def run_harness_loop(
                             db,
                             pending_action_id,
                             tenant_id=deps.attempt.tenant_id,
+                            attempt=deps.attempt,
                             outcome=ToolActionState.FAILED,
                             failure_disposition=ToolFailureDisposition.NOT_SENT,
                             result_ref={

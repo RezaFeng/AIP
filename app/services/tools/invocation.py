@@ -17,7 +17,7 @@ from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ModelRetry, T
 from pydantic_ai.messages import ToolCallPart, ToolReturn, ToolReturnPart
 from pydantic_ai.tool_manager import ToolRetryError
 from pydantic_ai.tools import ToolDenied
-from sqlalchemy import select, update
+from sqlalchemy import exists, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.run import (
@@ -321,14 +321,40 @@ async def settle_unstarted_action(
     action_id: str,
     *,
     tenant_id: int,
+    attempt: AttemptRef,
     outcome: ToolActionState,
     failure_disposition: ToolFailureDisposition | None = None,
     auth_ref: str | None = None,
     result_ref: Mapping[str, Any] | None = None,
+    expected_states: Sequence[str] = UNSTARTED_ACTION_STATES,
+    expected_version: int | None = None,
 ) -> bool:
-    """将尚未进入派发阶段（PREPARED / WAITING_APPROVAL / AUTHORIZED）的已入账动作显式结算为终态（FAILED + NOT_SENT 或 REJECTED）并释放已占预留额度。"""
+    """在 Attempt 租约围栏与状态/版本 CAS 保护下，将尚未进入派发阶段（PREPARED / WAITING_APPROVAL / AUTHORIZED）的
+    已入账动作显式结算为终态（FAILED + NOT_SENT 或 REJECTED）并仅在原子更新成功时释放已占预留额度。
+    若当前 Attempt 已失权（运行已被其他 Worker 接管或进入非运行态），必须抛出 RunConflictError 且严禁释放根预算。
+    """
     if outcome not in (ToolActionState.FAILED, ToolActionState.REJECTED):
         raise ValueError(f"未发出动作仅允许结算为 FAILED 或 REJECTED：{outcome}")
+    if int(tenant_id) != attempt.tenant_id:
+        raise RunConflictError("执行权租户与工具动作台账租户不一致，拒绝结算")
+    allowed_states = tuple(state for state in expected_states if state in UNSTARTED_ACTION_STATES)
+    if not allowed_states:
+        return False
+
+    run_fence_predicates = (
+        *attempt_fencing_predicates(AgentRun, attempt),
+        AgentRun.state.in_((RunState.RUNNING, RunState.CANCEL_REQUESTED)),
+        AgentRun.is_deleted == 0,
+    )
+    fenced_run = await db.scalar(
+        select(AgentRun)
+        .where(*run_fence_predicates)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if fenced_run is None:
+        raise RunConflictError("执行器租约已失效或运行已被接管，拒绝结算未发出工具动作")
+
     resolved_disposition = (
         (failure_disposition or ToolFailureDisposition.NOT_SENT).value
         if outcome == ToolActionState.FAILED
@@ -339,18 +365,23 @@ async def settle_unstarted_action(
         .where(
             RunToolAction.id == action_id,
             RunToolAction.tenant_id == int(tenant_id),
+            RunToolAction.run_id == attempt.run_id,
             RunToolAction.is_deleted == 0,
         )
         .execution_options(populate_existing=True)
     )
-    if action is None or action.state not in UNSTARTED_ACTION_STATES:
+    if action is None or action.state not in allowed_states:
         return False
+    target_version = expected_version if expected_version is not None else action.version
+    if action.version != target_version:
+        return False
+
     now = shanghai_now(naive=True)
     values: dict[str, Any] = {
         "state": outcome.value,
         "failure_disposition": resolved_disposition,
         "finished_at": now,
-        "version": action.version + 1,
+        "version": target_version + 1,
         "update_time": now,
     }
     if auth_ref is not None:
@@ -362,13 +393,23 @@ async def settle_unstarted_action(
         .where(
             RunToolAction.id == action.id,
             RunToolAction.tenant_id == int(tenant_id),
-            RunToolAction.state.in_(UNSTARTED_ACTION_STATES),
-            RunToolAction.version == action.version,
+            RunToolAction.run_id == attempt.run_id,
+            RunToolAction.is_deleted == 0,
+            RunToolAction.state.in_(allowed_states),
+            RunToolAction.version == target_version,
+            exists(select(1).where(*run_fence_predicates)),
         )
         .values(**values)
         .execution_options(synchronize_session=False)
     )
     if res.rowcount != 1:
+        still_owned = await db.scalar(
+            select(AgentRun.id)
+            .where(*run_fence_predicates)
+            .execution_options(populate_existing=True)
+        )
+        if still_owned is None:
+            raise RunConflictError("执行器租约已失效或运行已被接管，拒绝结算未发出工具动作")
         return False
     await get_action_budget_authority().release_root_budget_action(
         db,
@@ -1189,16 +1230,24 @@ async def _execute_governed_call(
         auth_ref: str | None = None,
         result_ref: Mapping[str, Any] | None = None,
     ) -> None:
-        if action_id is None:
+        if action_id is None or not lease_token:
             return
         with suppress(Exception):
             async with sessions.begin() as pre_db:
                 pre_run = await pre_db.get(AgentRun, run_id)
                 if pre_run is not None:
+                    pre_attempt = AttemptRef(
+                        run_id=pre_run.id,
+                        tenant_id=int(pre_run.tenant_id),
+                        worker_id=pre_run.worker_id,
+                        epoch=int(pre_run.lease_epoch or 0),
+                        token=lease_token,
+                    )
                     await settle_unstarted_action(
                         pre_db,
                         action_id,
                         tenant_id=int(pre_run.tenant_id),
+                        attempt=pre_attempt,
                         outcome=outcome,
                         failure_disposition=ToolFailureDisposition.NOT_SENT if outcome == ToolActionState.FAILED else None,
                         auth_ref=auth_ref,
@@ -1521,11 +1570,12 @@ async def _execute_governed_call(
                     )
                     is not None
                 )
-                if existing_action is not None and args_error is not None:
+                if existing_action is not None and candidate_attempt is not None and args_error is not None:
                     await settle_unstarted_action(
                         db,
                         existing_action.id,
                         tenant_id=int(run.tenant_id),
+                        attempt=candidate_attempt,
                         outcome=ToolActionState.FAILED,
                         failure_disposition=ToolFailureDisposition.NOT_SENT,
                         result_ref={"error": ToolFeedbackFailure.INVALID_ARGUMENTS, "content": args_error.message},
@@ -1559,17 +1609,19 @@ async def _execute_governed_call(
                             db,
                             existing_action.id,
                             tenant_id=int(run.tenant_id),
+                            attempt=candidate_attempt,
                             outcome=ToolActionState.FAILED,
                             failure_disposition=ToolFailureDisposition.NOT_SENT,
                             result_ref={"error": "root_budget_exceeded", "content": root_budget_error_payload},
                         )
                     else:
                         dispatched_attempt = candidate_attempt
-            elif existing_action is not None:
+            elif existing_action is not None and candidate_attempt is not None:
                 await settle_unstarted_action(
                     db,
                     existing_action.id,
                     tenant_id=int(run.tenant_id),
+                    attempt=candidate_attempt,
                     outcome=ToolActionState.REJECTED,
                     auth_ref=f"policy:{denied_decision.reason.value}",
                     result_ref={"content": build_auth_denial_json(denied_decision, display_name)},
