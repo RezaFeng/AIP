@@ -7,21 +7,27 @@
 
 from __future__ import annotations
 
+import asyncio
 from decimal import Decimal
+import json
 from pathlib import Path
 from typing import Any
 
+from pydantic_ai.exceptions import ToolFailed
+from pydantic_ai.messages import ToolCallPart
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.enums.agent import AgentWorkspaceMode
+from app.core.enums.artifact import ArtifactState
 from app.core.enums.model import ModelCapability
 from app.core.enums.run import RunEventType, RunState
 from app.core.enums.tool import BuiltinCapability
 from app.core.settings import AppSettings, ArtifactStorageSettings, CodeSandboxSettings
 from app.core.tenant import tenant_scope
 from app.models.agent import AgentConfig
+from app.models.artifact import Artifact
 from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, AgentRunEvent
@@ -40,13 +46,15 @@ from app.services.sandbox.workspace import (
     SandboxWorkspaceCapability,
     wrap_run_workspace,
 )
-from app.services.tools.bindings import ToolContext
+from app.services.tools.bindings import ToolContext, active_tool_context, make_worker_tool_resolver
 from app.services.tools.builtin import workspace as workspace_tools
 from app.services.tools.builtin.workspace import (
+    WorkspaceToolSource,
     commit_completed_isolated_workspace_outputs,
     present_files_tool,
     publish_workspace_output_deliverables,
 )
+from app.services.tools.invocation import run_governed_tool_call
 from tests.support.models import invoke_tool
 from tests.support.v2 import create_test_sqlite_engine
 
@@ -539,6 +547,189 @@ async def test_p1_01_transient_parent_merge_failure_records_pending_retry_and_re
                 assert ev_c is not None and isinstance(ev_c.details, dict)
                 assert ev_c.details["isolated_workspace_merge"]["status"] == "pending_retry"
                 assert "BlobIntegrityError" in str(ev_c.details["isolated_workspace_merge"]["last_error"])
+    finally:
+        await manager.aclose()
+        await engine.dispose()
+
+
+@pytest.mark.slow
+@pytest.mark.anyio
+async def test_p1_10_shared_publish_quota_ssot_enforced_by_present_files_and_auto_scan(
+    tmp_path: Path,
+) -> None:
+    """P1-10 回归：显式 present_files 与终态自动扫描 publish_workspace_output_deliverables 共用同一配额 SSOT：
+    1) 收窄租户配额（单文件 32 B、总额 48 B、文件数 2）后，64 B 的 /workspace/output/oversized.txt
+       被显式 present_files 拒绝，且终态自动扫描同样拒绝将其晋升为 READY；
+    2) 终态自动扫描同样严格拦截超出 max_total_bytes 与 max_file_count 的文件；
+    3) 同轮先经 present_files 发布 28 B 文件后，终态自动扫描幂等复用已发布文件（不重复计费），
+       但拦截令累计超过 48 B 的新文件、放行未超额的小文件。
+    """
+    engine = create_test_sqlite_engine(tmp_path / "p1-10-ssot.db")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    settings, _ws_root = _make_settings(tmp_path, max_file_bytes=10 * 1024 * 1024)
+    backend = LocalBwrapBackend(settings.code_sandbox, allow_unsafe_fallback=True)
+    backend._bwrap_mode = "none"
+    manager = SandboxSessionManager(backend=backend, settings=settings, owns_backend=False)
+
+    try:
+        with tenant_scope(1):
+            await _seed_base(
+                sessions,
+                quota_policy={
+                    "artifact_max_file_bytes": 32,
+                    "artifact_max_total_bytes": 48,
+                    "artifact_max_file_count": 2,
+                },
+            )
+            run = await _seed_run(sessions, thread_id="t-root", workspace_mode=AgentWorkspaceMode.SHARED.value)
+
+            resolver = make_worker_tool_resolver(
+                sessions,
+                sources=(WorkspaceToolSource(),),
+                sandbox_manager=manager,
+                settings=settings,
+            )
+            async with sessions() as db:
+                resolved = await resolver(db, run)
+            present_spec = resolved.tool_specs["present_files"]
+            present_tool = next(t for t in resolved.tools if t.name == "present_files")
+            orig_handler = present_tool.function
+            sem = asyncio.Semaphore(2)
+
+            be = SandboxWorkspaceBackend(manager=manager, sessions=sessions, run=run, settings=settings)
+            ws = wrap_run_workspace(be)
+            cap = SandboxWorkspaceCapability(ws, backend=be)
+
+            await ws.write_bytes("/workspace/output/oversized.txt", b"x" * 64)
+            await ws.write_bytes("/workspace/output/a_ok1.txt", b"a" * 24)
+            await ws.write_bytes("/workspace/output/b_over_total.txt", b"b" * 30)
+            await ws.write_bytes("/workspace/output/c_ok2.txt", b"c" * 16)
+            await ws.write_bytes("/workspace/output/d_over_count.txt", b"d" * 4)
+
+            async def _invoke_present(call_id: str, paths: list[str]) -> Any:
+                async def _handler(args_dict: dict[str, Any]) -> Any:
+                    from pydantic_ai.tools import RunContext
+                    from pydantic_ai.usage import RunUsage
+
+                    bound_ctx = active_tool_context()
+                    assert bound_ctx is not None
+                    rc: Any = RunContext(deps=bound_ctx, model=None, usage=RunUsage())  # type: ignore[arg-type]
+                    return await orig_handler(rc, **args_dict)
+
+                return await run_governed_tool_call(
+                    sessions=sessions,
+                    run_id=run.id,
+                    owner_id=1,
+                    lease_token=run.lease_token or "",
+                    settings=settings,
+                    call=ToolCallPart(tool_name="present_files", args={"paths": paths}, tool_call_id=call_id),
+                    args={"paths": paths},
+                    handler=_handler,
+                    spec=present_spec,
+                    active_skill_allowed=None,
+                    managed_tool_names=frozenset(resolved.tool_specs.keys()),
+                    session_allowed_names=frozenset(),
+                    approved_call_ids=set(),
+                    tool_call_semaphore=sem,
+                    tool_timeout_seconds=30,
+                    batch_size=1,
+                    action_batch_size=1,
+                    control_plane=False,
+                )
+
+            # 1) 显式 present_files 拒绝 64 B 超额文件
+            with pytest.raises(ToolFailed, match="超过单交付物大小上限"):
+                await _invoke_present("call-over-64", ["/workspace/output/oversized.txt"])
+
+            # 2) 终态自动扫描同样走同一配额 SSOT：拒绝 oversized.txt / b_over_total.txt / d_over_count.txt
+            skipped: list[dict[str, Any]] = []
+            staged = await publish_workspace_output_deliverables(
+                sessions,
+                run,
+                run.lease_token or "",
+                [cap],
+                settings=settings,
+                skipped_out=skipped,
+                publish_ready=False,
+                replace_pending=True,
+            )
+            await _complete_run_with_snapshot(sessions, run, settings)
+
+            staged_names = sorted(item["filename"] for item in staged)
+            assert staged_names == ["a_ok1.txt", "c_ok2.txt"]
+            skipped_by_name = {item["filename"]: item["reason"] for item in skipped}
+            assert "oversized.txt" in skipped_by_name and "单交付物大小上限" in skipped_by_name["oversized.txt"]
+            assert "b_over_total.txt" in skipped_by_name and "总大小" in skipped_by_name["b_over_total.txt"]
+            assert "d_over_count.txt" in skipped_by_name and "数量" in skipped_by_name["d_over_count.txt"]
+
+            async with sessions() as db:
+                ready_arts = list(
+                    (
+                        await db.scalars(
+                            select(Artifact).where(
+                                Artifact.run_id == run.id,
+                                Artifact.state == ArtifactState.READY,
+                                Artifact.is_deleted == 0,
+                            )
+                        )
+                    ).all()
+                )
+            assert sorted(a.filename for a in ready_arts) == ["a_ok1.txt", "c_ok2.txt"]
+            assert sum(int(a.byte_size or 0) for a in ready_arts) == 40
+
+            # 3) 跨入口累计：同轮显式 present_files 发 28 B，终态自动扫描复用不重复计费，并拒绝使总额超 48 B 的新文件
+            run2 = await _seed_run(sessions, thread_id="t-root", workspace_mode=AgentWorkspaceMode.SHARED.value)
+            be2 = SandboxWorkspaceBackend(manager=manager, sessions=sessions, run=run2, settings=settings)
+            ws2 = wrap_run_workspace(be2)
+            cap2 = SandboxWorkspaceCapability(ws2, backend=be2)
+            # 清理前一轮遗留的 /workspace/output 文件，仅保留本轮测试文件
+            for existing_entry in await ws2.list_dir("/workspace/output"):
+                await ws2.remove(existing_entry.path)
+            await ws2.write_bytes("/workspace/output/first.txt", b"1" * 28)
+            await ws2.write_bytes("/workspace/output/second_over.txt", b"2" * 24)
+            await ws2.write_bytes("/workspace/output/third_ok.txt", b"3" * 16)
+
+            tctx2 = ToolContext(
+                sessions=sessions,
+                run_id=run2.id,
+                owner_id=1,
+                lease_token=run2.lease_token or "",
+                settings=settings,
+                sandbox_manager=manager,
+            )
+            pres2 = present_files_tool(tctx2)
+            pres2_out = json.loads(await invoke_tool(pres2, tctx2, {"paths": ["/workspace/output/first.txt"]}))
+            assert [item["filename"] for item in pres2_out["published"]] == ["first.txt"]
+
+            skipped2: list[dict[str, Any]] = []
+            staged2 = await publish_workspace_output_deliverables(
+                sessions,
+                run2,
+                run2.lease_token or "",
+                [cap2],
+                settings=settings,
+                skipped_out=skipped2,
+                publish_ready=False,
+                replace_pending=True,
+            )
+            await _complete_run_with_snapshot(sessions, run2, settings)
+
+            assert sorted(item["filename"] for item in staged2) == ["first.txt", "third_ok.txt"]
+            assert [item["filename"] for item in skipped2] == ["second_over.txt"]
+            async with sessions() as db:
+                ready_arts2 = list(
+                    (
+                        await db.scalars(
+                            select(Artifact).where(
+                                Artifact.run_id == run2.id,
+                                Artifact.state == ArtifactState.READY,
+                                Artifact.is_deleted == 0,
+                            )
+                        )
+                    ).all()
+                )
+            assert sorted(a.filename for a in ready_arts2) == ["first.txt", "third_ok.txt"]
+            assert sum(int(a.byte_size or 0) for a in ready_arts2) == 44
     finally:
         await manager.aclose()
         await engine.dispose()

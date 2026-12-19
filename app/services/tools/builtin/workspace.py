@@ -1,6 +1,7 @@
 import asyncio
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 import json
 from pathlib import Path, PurePosixPath
 import tempfile
@@ -28,6 +29,7 @@ from app.core.enums.tool import (
     ToolEffect,
 )
 from app.core.settings import AppSettings
+from app.core.tenant import TenantScopeMode, get_tenant_scope, tenant_scope
 from app.models.run import AgentRun
 from app.services.artifacts.codecs import (
     ArtifactValidationError,
@@ -40,9 +42,16 @@ from app.services.artifacts.store import (
     list_run_ready_deliverables_by_source,
     stage_generated_artifact_from_path,
 )
-from app.services.auth.delegation import ToolDefinition, artifact_capability
+from app.services.auth.authorization import resolve_run_policy_facts
+from app.services.auth.delegation import (
+    Capability,
+    ToolDefinition,
+    ToolPolicyFacts,
+    artifact_capability,
+)
 from app.services.providers.availability import effective_capabilities
 from app.core.execution import AttemptRef
+from app.services.tools.definitions import AuthorizedInvocation
 from app.services.sandbox.lifecycle import (
     SandboxScope,
     SandboxSessionManager,
@@ -371,6 +380,137 @@ def _format_size_limit(max_bytes: int) -> str:
     return f"{max_bytes} B"
 
 
+@dataclass(frozen=True, slots=True)
+class ArtifactPublishLimits:
+    """交付物发布配额单一真相源（同时约束显式 present_files 与终态自动扫描 publish_workspace_output_deliverables）。"""
+
+    max_single_bytes: int
+    max_total_bytes: int | None = None
+    max_file_count: int | None = None
+
+
+def _narrow_artifact_publish_limits_from_capability(
+    cap: Capability,
+    *,
+    max_single: int,
+    max_total: int | None,
+    max_count: int | None,
+) -> tuple[int, int | None, int | None]:
+    if cap.resource != CapabilityResource.ARTIFACT or cap.operation != CapabilityOperation.PUBLISH:
+        return max_single, max_total, max_count
+    cmap = cap.constraint_map()
+    raw_file = cmap.get("max_file_bytes")
+    if isinstance(raw_file, int) and not isinstance(raw_file, bool):
+        max_single = min(max_single, max(0, raw_file))
+    raw_total = cmap.get("max_total_bytes")
+    if isinstance(raw_total, int) and not isinstance(raw_total, bool):
+        clamped_total = max(0, raw_total)
+        max_total = clamped_total if max_total is None else min(max_total, clamped_total)
+    raw_count = cmap.get("max_file_count")
+    if isinstance(raw_count, int) and not isinstance(raw_count, bool):
+        clamped_count = max(0, raw_count)
+        max_count = clamped_count if max_count is None else min(max_count, clamped_count)
+    return max_single, max_total, max_count
+
+
+async def resolve_effective_artifact_publish_limits(
+    sessions: async_sessionmaker[AsyncSession],
+    run: AgentRun,
+    *,
+    settings: AppSettings | None = None,
+    authorized_invocation: AuthorizedInvocation | None = None,
+    policy_facts: ToolPolicyFacts | None = None,
+) -> ArtifactPublishLimits:
+    """单源解析当前运行的交付物发布配额上限（平台配置 ∩ 租户策略 ∩ 主体授权 ∩ 委托链 ∩ 调用能力）。"""
+    active = settings if settings is not None else AppSettings()
+    max_single = max(0, int(generated_max_bytes(active.artifact)))
+    max_total: int | None = max(0, int(active.artifact.owner_max_bytes)) if active.artifact.owner_max_bytes > 0 else None
+    max_count: int | None = max(0, int(active.artifact.owner_max_files)) if active.artifact.owner_max_files > 0 else None
+
+    if authorized_invocation is not None:
+        max_single, max_total, max_count = _narrow_artifact_publish_limits_from_capability(
+            authorized_invocation.capability,
+            max_single=max_single,
+            max_total=max_total,
+            max_count=max_count,
+        )
+
+    effective_facts = policy_facts
+    if effective_facts is None and authorized_invocation is None:
+        async def _load_facts() -> ToolPolicyFacts:
+            async with sessions() as db:
+                return await resolve_run_policy_facts(db, run, settings=active, skip_agent_access=True)
+
+        try:
+            if get_tenant_scope().mode == TenantScopeMode.UNSET:
+                with tenant_scope(int(run.tenant_id)):
+                    effective_facts = await _load_facts()
+            else:
+                effective_facts = await _load_facts()
+        except Exception as exc:
+            logger.opt(exception=exc).warning(
+                "解析交付物发布策略事实失败，退回平台配置上限 run_id={} err={}",
+                run.id,
+                type(exc).__name__,
+            )
+
+    if effective_facts is not None:
+        for layer in (
+            effective_facts.platform_capabilities,
+            effective_facts.tenant_capabilities,
+            effective_facts.principal_capabilities,
+            effective_facts.delegation_capability_constraints,
+        ):
+            for cap in layer:
+                max_single, max_total, max_count = _narrow_artifact_publish_limits_from_capability(
+                    cap,
+                    max_single=max_single,
+                    max_total=max_total,
+                    max_count=max_count,
+                )
+        if effective_facts.artifact_max_file_bytes is not None:
+            max_single = min(max_single, max(0, int(effective_facts.artifact_max_file_bytes)))
+        if effective_facts.artifact_max_total_bytes is not None:
+            clamped = max(0, int(effective_facts.artifact_max_total_bytes))
+            max_total = clamped if max_total is None else min(max_total, clamped)
+
+    return ArtifactPublishLimits(
+        max_single_bytes=max_single,
+        max_total_bytes=max_total,
+        max_file_count=max_count,
+    )
+
+
+def _check_artifact_publish_quota(
+    limits: ArtifactPublishLimits,
+    *,
+    file_bytes: int | None,
+    cumulative_bytes: int,
+    cumulative_count: int,
+) -> str | None:
+    """校验单个候选交付物是否违反已解析的发布配额（单文件 / 总额 / 数量）。"""
+    if file_bytes is not None and int(file_bytes) > limits.max_single_bytes:
+        return f"超过单交付物大小上限（{_format_size_limit(limits.max_single_bytes)}）"
+    if limits.max_total_bytes is not None and file_bytes is not None and cumulative_bytes + int(file_bytes) > limits.max_total_bytes:
+        return f"超过交付物总大小能力配额上限（{_format_size_limit(limits.max_total_bytes)}）"
+    if limits.max_file_count is not None and cumulative_count + 1 > limits.max_file_count:
+        return f"超过交付物数量能力配额上限（{limits.max_file_count}）"
+    return None
+
+
+def _effective_single_file_cap(
+    limits: ArtifactPublishLimits,
+    *,
+    cumulative_bytes: int,
+    already_published_in_run: bool,
+) -> int:
+    """结合单文件上限与剩余总字节配额计算流式读取上限，防止未知大小文件绕过总额上限。"""
+    cap = limits.max_single_bytes
+    if not already_published_in_run and limits.max_total_bytes is not None:
+        cap = min(cap, max(0, limits.max_total_bytes - cumulative_bytes))
+    return cap
+
+
 async def _publish_single_workspace_file(
     sessions: async_sessionmaker[AsyncSession],
     run: AgentRun,
@@ -519,6 +659,7 @@ async def publish_workspace_output_deliverables(
     checkpoint_id: str | None = None,
     fail_on_unrecoverable: bool = False,
     expected_output_written: bool = False,
+    policy_facts: ToolPolicyFacts | None = None,
 ) -> list[dict[str, Any]]:
     """扫描 /workspace/output/ 并将有效最终交付物暂存（PENDING）或发布（READY）；故障转移后对持久化工作区自动重挂，对已丢失临时工作区失败关闭。"""
     if is_readonly_workspace_run(run) or not lease_token:
@@ -558,8 +699,18 @@ async def publish_workspace_output_deliverables(
     except Exception as exc:
         logger.opt(exception=exc).warning("查询历史交付物摘要失败，降级为跳过跨轮去重 run_id={} err={}", run.id, type(exc).__name__)
     prior_source_paths = {sp for sp, _ in prior_digests}
+    same_run_ready_sources = {sp for sp, _ in same_run_ready_map}
 
     active = settings if settings is not None else AppSettings()
+    publish_limits = await resolve_effective_artifact_publish_limits(
+        sessions,
+        run,
+        settings=active,
+        policy_facts=policy_facts,
+    )
+    cumulative_bytes = sum(int(item.get("byte_size") or 0) for item in same_run_ready_map.values())
+    cumulative_count = len(same_run_ready_map)
+
     used_names: set[str] = set()
     published: list[dict[str, Any]] = []
     output_prefix = f"{WORKSPACE_OUTPUT_DIR}/"
@@ -582,6 +733,18 @@ async def publish_workspace_output_deliverables(
         rel_under_output = entry.path[len(output_prefix) :]
         source_path = f"output/{rel_under_output}"
         delivery_name = _unique_delivery_filename(rel_under_output, used_names)
+        already_published_in_run = source_path in same_run_ready_sources
+        if not already_published_in_run:
+            quota_err = _check_artifact_publish_quota(
+                publish_limits,
+                file_bytes=entry.size,
+                cumulative_bytes=cumulative_bytes,
+                cumulative_count=cumulative_count,
+            )
+            if quota_err is not None:
+                logger.warning("自动发布工作区交付物触发能力配额上限 run_id={} path={} reason={}", run.id, entry.path, quota_err)
+                _record_skipped(entry, entry.size, quota_err)
+                continue
         try:
             item = await _publish_single_workspace_file(
                 sessions,
@@ -600,6 +763,11 @@ async def publish_workspace_output_deliverables(
                 prior_source_paths=prior_source_paths,
                 prior_digests=prior_digests,
                 same_run_ready_map=same_run_ready_map,
+                max_file_bytes_override=_effective_single_file_cap(
+                    publish_limits,
+                    cumulative_bytes=cumulative_bytes,
+                    already_published_in_run=already_published_in_run,
+                ),
             )
         except ArtifactValidationError as exc:
             logger.warning("自动发布工作区交付物校验失败 run_id={} path={} reason={}", run.id, entry.path, exc)
@@ -620,6 +788,9 @@ async def publish_workspace_output_deliverables(
         if item is None:
             logger.debug("跳过与历史已完成轮次内容一致的交付物 run_id={} path={}", run.id, entry.path)
             continue
+        if not already_published_in_run:
+            cumulative_bytes += int(item.get("byte_size") or 0)
+            cumulative_count += 1
         published.append(item)
     if publish_ready and isolated_workspace and run.space_id is None and published:
         declared_paths = [str(item["source_path"]) for item in published if item.get("source_path")]
@@ -753,28 +924,17 @@ def present_files_tool(context: ToolContext) -> Tool[Any]:
             raise ModelRetry("当前工作区为只读模式，无法发布交付文件")
 
         auth_inv = ctx.runtime.authorized_invocation
-        cap_max_file_bytes: int | None = None
-        cap_max_total_bytes: int | None = None
-        cap_max_file_count: int | None = None
-        if (
-            auth_inv is not None
-            and auth_inv.capability.resource == CapabilityResource.ARTIFACT
-            and auth_inv.capability.operation == CapabilityOperation.PUBLISH
-        ):
-            cap_constraints = auth_inv.capability.constraint_map()
-            raw_max_file = cap_constraints.get("max_file_bytes")
-            if isinstance(raw_max_file, int) and not isinstance(raw_max_file, bool):
-                cap_max_file_bytes = max(0, raw_max_file)
-            raw_max_total = cap_constraints.get("max_total_bytes")
-            if isinstance(raw_max_total, int) and not isinstance(raw_max_total, bool):
-                cap_max_total_bytes = max(0, raw_max_total)
-            raw_max_count = cap_constraints.get("max_file_count")
-            if isinstance(raw_max_count, int) and not isinstance(raw_max_count, bool):
-                cap_max_file_count = max(0, raw_max_count)
+        publish_limits = await resolve_effective_artifact_publish_limits(
+            ctx.sessions,
+            run,
+            settings=ctx.settings,
+            authorized_invocation=auth_inv,
+        )
 
         existing_ready_bytes = 0
         existing_ready_count = 0
-        if cap_max_total_bytes is not None or cap_max_file_count is not None:
+        existing_ready_sources: set[str] = set()
+        if publish_limits.max_total_bytes is not None or publish_limits.max_file_count is not None:
             async with ctx.sessions() as db:
                 existing_ready = await list_run_ready_deliverables_by_source(
                     db,
@@ -783,6 +943,7 @@ def present_files_tool(context: ToolContext) -> Tool[Any]:
                 )
             existing_ready_bytes = sum(int(item.get("byte_size") or 0) for item in existing_ready.values())
             existing_ready_count = len(existing_ready)
+            existing_ready_sources = {sp for sp, _ in existing_ready}
 
         raw_paths = args.get("paths") or []
         seen_relpaths: set[str] = set()
@@ -821,38 +982,17 @@ def present_files_tool(context: ToolContext) -> Tool[Any]:
                 failed.append({"path": workspace_path, "reason": f"不支持发布目录：{rel_posix}"})
                 continue
 
-            if cap_max_file_count is not None and cumulative_count + 1 > cap_max_file_count:
-                failed.append(
-                    {
-                        "path": workspace_path,
-                        "reason": f"超过交付物数量能力配额上限（{cap_max_file_count}）",
-                    }
+            already_in_run = rel_posix in existing_ready_sources
+            if not already_in_run:
+                quota_err = _check_artifact_publish_quota(
+                    publish_limits,
+                    file_bytes=entry.size,
+                    cumulative_bytes=cumulative_bytes,
+                    cumulative_count=cumulative_count,
                 )
-                continue
-            if (
-                cap_max_file_bytes is not None
-                and entry.size is not None
-                and int(entry.size) > cap_max_file_bytes
-            ):
-                failed.append(
-                    {
-                        "path": workspace_path,
-                        "reason": f"超过单交付物大小上限（{_format_size_limit(cap_max_file_bytes)}）",
-                    }
-                )
-                continue
-            if (
-                cap_max_total_bytes is not None
-                and entry.size is not None
-                and cumulative_bytes + int(entry.size) > cap_max_total_bytes
-            ):
-                failed.append(
-                    {
-                        "path": workspace_path,
-                        "reason": f"超过交付物总大小能力配额上限（{_format_size_limit(cap_max_total_bytes)}）",
-                    }
-                )
-                continue
+                if quota_err is not None:
+                    failed.append({"path": workspace_path, "reason": quota_err})
+                    continue
 
             try:
                 stable_action_id = ctx.runtime.action_id or ctx.active_call_id
@@ -868,7 +1008,11 @@ def present_files_tool(context: ToolContext) -> Tool[Any]:
                     known_size=entry.size,
                     active=ctx.settings,
                     action_id=stable_action_id,
-                    max_file_bytes_override=cap_max_file_bytes,
+                    max_file_bytes_override=_effective_single_file_cap(
+                        publish_limits,
+                        cumulative_bytes=cumulative_bytes,
+                        already_published_in_run=already_in_run,
+                    ),
                 )
             except ArtifactValidationError as exc:
                 reason = str(exc)
@@ -885,8 +1029,10 @@ def present_files_tool(context: ToolContext) -> Tool[Any]:
                 continue
 
             if item is not None:
-                cumulative_bytes += int(item.get("byte_size") or 0)
-                cumulative_count += 1
+                if not already_in_run:
+                    cumulative_bytes += int(item.get("byte_size") or 0)
+                    cumulative_count += 1
+                    existing_ready_sources.add(rel_posix)
                 published.append({**item, "workspace_path": workspace_path})
 
         if not published and failed:
