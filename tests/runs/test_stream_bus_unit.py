@@ -8,7 +8,7 @@ from uuid import uuid4
 import pytest
 from redis.exceptions import RedisError
 
-import app.services.runs.streaming.bus as bus_module
+import app.services.runtime.streaming.bus as bus_module
 
 
 class _FakePubSub:

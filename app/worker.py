@@ -41,7 +41,7 @@ def configure_worker_logging() -> None:
 if __name__ == "__main__" and not {"-h", "--help"}.intersection(sys.argv[1:]):
     configure_worker_logging()
 
-from app.assembly import assemble_plugins
+from app.composition import assemble_plugins
 from app.db.redis_client import close_redis_connection_pool, create_redis_connection_pool
 from app.db.session import AsyncSessionLocal, close_db, engine
 from app.services.artifacts.store import prune_artifacts
@@ -63,19 +63,18 @@ from app.services.memory.service import (
 from app.services.providers.gateway import (
     invalidate_provider_client,
     invalidate_provider_client_sync,
-    register_provider_authority_sessions,
     shutdown_provider_gateway,
     sync_provider_pool_versions_from_db,
 )
-from app.services.runs.interrupts import resolve_due_timer_interrupts
-from app.services.runs.lifecycle import (
+from app.services.runtime.interrupts import resolve_due_timer_interrupts
+from app.services.runtime.lifecycle import (
     PostCommitSignals,
     expire_interrupts,
     expire_queued_runs,
     flush_post_commit_signals,
     pop_post_commit_signals,
 )
-from app.services.sandbox.sessions import (
+from app.services.sandbox.lifecycle import (
     SandboxSessionManager,
     get_shared_sandbox_backend,
     hibernate_expired_sandboxes,
@@ -91,7 +90,7 @@ from app.services.sessions.inbox import (
 )
 from app.services.spaces.router import SPACE_ROUTING_WAKEUP_REASON, claim_due_space_routing_job
 from app.services.spaces.routing_executor import execute_space_routing_job
-from app.services.tools.assembly import make_worker_tool_resolver
+from app.services.tools.bindings import make_worker_tool_resolver
 from app.services.worker.maintenance import (
     MaintenanceTask,
     load_memory_reconcile_cursor,
@@ -100,7 +99,7 @@ from app.services.worker.maintenance import (
     save_memory_reconcile_cursor,
 )
 from app.services.worker.monitor import prune_worker_heartbeats
-from app.services.worker.runtime import JobSpec, WorkerRuntime, run_worker_once
+from app.services.worker.scheduler import JobSpec, WorkerRuntime, run_worker_once
 
 
 def _register_worker_plugins(app_settings: AppSettings | None = None) -> MemoryDeps:
@@ -514,7 +513,6 @@ async def _serve(
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, _on_signal, sig)
 
-    register_provider_authority_sessions(AsyncSessionLocal)
     try:
         if config.REDIS_ENABLED:
             try:
@@ -536,7 +534,6 @@ async def _serve(
         if terminating_signal == signal.SIGTERM:
             raise SystemExit(128 + signal.SIGTERM)
     finally:
-        register_provider_authority_sessions(None)
         try:
             try:
                 await close_redis_connection_pool()

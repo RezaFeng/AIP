@@ -22,7 +22,7 @@ from app.models.base import shanghai_now
 from app.models.run import AgentRun
 from app.models.space import CollabMessage, CollabSpace, CollabSpaceMember
 from app.schemas.space import SpaceMemberUpdateIn
-from app.services.runs.streaming.bus import WorkerWakeupSubscription
+from app.services.runtime.streaming.bus import WorkerWakeupSubscription
 from app.services.sessions.service import create_space_topic_session
 from app.services.spaces import router as space_router
 from app.services.spaces.router import (
@@ -44,7 +44,7 @@ from app.services.spaces.service import (
     update_space_member_role,
 )
 from app.services.spaces.routing_executor import execute_space_routing_job
-from app.services.worker.runtime import BackgroundJobPool, JobSpec
+from app.services.worker.scheduler import BackgroundJobPool, JobSpec
 from tests.support.v2 import TestUserSpec, v2_test_env
 
 pytestmark = [pytest.mark.anyio]

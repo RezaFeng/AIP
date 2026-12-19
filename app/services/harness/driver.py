@@ -50,8 +50,7 @@ from app.services.harness.decisions import (
     is_tracked_side_effect_tool,
 )
 from app.services.harness.state import ModelExecutionTimeout, ModelProviderTimeout
-from app.services.providers.dialects import ModelRetryWindowExpired, classify_model_failure
-from app.services.runs.recovery import CursorPhase
+from app.core.enums.run import CursorPhase
 
 
 def verify_pydantic_ai_driver_contract() -> None:
@@ -219,6 +218,8 @@ class AgentDriver:
         make_planned_action: Callable[..., Any],
         on_tool_executing: Callable[[], Awaitable[None]] | None = None,
         make_fenced_error: Callable[[str], Exception] | None = None,
+        retry_window_expired_types: tuple[type[BaseException], ...] = (),
+        classify_failure: Callable[[BaseException], tuple[str, int | None]] | None = None,
     ) -> None:
         verify_pydantic_ai_driver_contract()
         self._agent = agent
@@ -238,6 +239,8 @@ class AgentDriver:
         self._make_planned_action = make_planned_action
         self._on_tool_executing = on_tool_executing
         self._make_fenced_error = make_fenced_error or RuntimeError
+        self._retry_window_expired_types = retry_window_expired_types
+        self._classify_failure = classify_failure
         self._stack = AsyncExitStack()
         self._agent_run: Any = None
         self._node: Any = None
@@ -438,7 +441,11 @@ class AgentDriver:
                         )
                     except TimeoutError as exc:
                         elapsed = round((time.perf_counter() - started) * 1000)
-                        if not model_deadline.expired() and not isinstance(exc, ModelRetryWindowExpired):
+                        is_retry_expired = (
+                            bool(self._retry_window_expired_types and isinstance(exc, self._retry_window_expired_types))
+                            or type(exc).__name__ == "ModelRetryWindowExpired"
+                        )
+                        if not model_deadline.expired() and not is_retry_expired:
                             logger.warning(
                                 "模型上游读取超时 run_id={} timeout={} elapsed_ms={} causes={}",
                                 cfg.run_id,
@@ -453,7 +460,7 @@ class AgentDriver:
                         raise
                     except Exception as exc:
                         elapsed = round((time.perf_counter() - started) * 1000)
-                        reason, _ = classify_model_failure(exc)
+                        reason, _ = self._classify_failure(exc) if self._classify_failure is not None else ("unknown", None)
                         if reason == "runtime_error":
                             logger.opt(exception=exc).error(
                                 "模型调用阶段发生内部异常 run_id={} elapsed_ms={} err={} causes={}",

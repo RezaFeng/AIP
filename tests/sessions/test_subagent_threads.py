@@ -18,20 +18,23 @@ from app.models.artifact import Artifact
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun, AgentRunMessage
 from app.services.artifacts.blob import read_blob
-from app.services.harness.engine import execute_text_run
-from app.services.runs.events import append_ag_ui_events
-from app.services.runs.lifecycle import claim_run, complete_run, create_run, enqueue_run_steering, attempt_from_run
+from app.services.runtime.execution import execute_text_run
+from app.services.runtime.attempts import append_ag_ui_events
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.finalization import complete_run
+from app.services.runtime.lifecycle import (
+    create_run,
+    enqueue_run_steering,
+    attempt_from_run,
+)
 from app.services.sessions.delegation import (
     DELIVERY_INLINE_MAX_CHARS,
     make_send_message_to_subagent_tool,
     provide_session_subagent_context,
     set_delegation_artifact_settings,
 )
-from app.services.tools.execution import (
-    build_tool_event_preview,
-    summarize_tool_call_activity,
-)
-from app.services.tools.registry import ToolContext
+from app.services.tools.definitions import build_tool_event_preview, summarize_tool_call_activity
+from app.services.tools.bindings import ToolContext
 from tests.support.ag_ui import validate_frames
 from tests.support.models import ScriptedChatModel, ai_text, extract_all_text, invoke_tool
 from tests.sessions._helpers import session_test_env

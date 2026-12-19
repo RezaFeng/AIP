@@ -25,9 +25,9 @@ from app.services.projects.tool_source import (
     ProjectToolSource,
     make_project_approval_preview_provider,
 )
-from app.services.runs.hooks import iter_run_context_providers
-from app.services.runs.lifecycle import create_run
-from app.services.tools.registry import ToolContext, ToolSourceContext
+from app.services.runtime.contracts import iter_run_context_providers
+from app.services.runtime.lifecycle import create_run
+from app.services.tools.bindings import ToolContext, ToolSourceContext
 from tests.support.artifacts import presigned_upload_file
 from tests.support.models import invoke_tool
 from tests.support.v2 import TestUserSpec, seed_model, v2_test_env

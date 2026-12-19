@@ -20,6 +20,7 @@ from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 from loguru import logger
 
+from app.core.registry import PluginRegistry
 from app.core.settings import ArtifactStorageSettings
 
 DEFAULT_BLOB_NAMESPACE = "artifacts"
@@ -38,22 +39,7 @@ _VERIFIED_S3_ETAGS: OrderedDict[tuple[int, str, str, str, int], str] = OrderedDi
 _VERIFIED_S3_ETAGS_MAX = 2048
 
 BlobGcReferenceProvider = Callable[[Any, list[str]], Awaitable[set[str]]]
-_BLOB_GC_PROVIDERS: dict[str, BlobGcReferenceProvider] = {}
-_BLOB_GC_REGISTRY_FROZEN: bool = False
-
-
-def freeze_blob_gc_registry() -> None:
-    global _BLOB_GC_REGISTRY_FROZEN
-    _BLOB_GC_REGISTRY_FROZEN = True
-
-
-def unfreeze_blob_gc_registry() -> None:
-    global _BLOB_GC_REGISTRY_FROZEN
-    _BLOB_GC_REGISTRY_FROZEN = False
-
-
-def is_blob_gc_registry_frozen() -> bool:
-    return _BLOB_GC_REGISTRY_FROZEN
+_BLOB_GC_PROVIDERS: PluginRegistry[str, BlobGcReferenceProvider] = PluginRegistry("artifacts.blob.gc_providers")
 
 
 class BlobError(RuntimeError):
@@ -89,25 +75,21 @@ class BlobStreamHandle:
 
 
 def register_blob_gc_provider(namespace: str, provider: BlobGcReferenceProvider) -> None:
-    if _BLOB_GC_REGISTRY_FROZEN:
-        raise RuntimeError("blob gc registry is frozen")
     if namespace not in ALLOWED_BLOB_NAMESPACES or namespace in {
         DEFAULT_BLOB_NAMESPACE,
         STAGING_BLOB_NAMESPACE,
         DERIVED_BLOB_NAMESPACE,
     }:
         raise ValueError(f"不支持注册 GC 引用提供者的命名空间：{namespace}")
-    _BLOB_GC_PROVIDERS[namespace] = provider
+    _BLOB_GC_PROVIDERS.register(namespace, provider)
 
 
 def unregister_blob_gc_provider(namespace: str) -> None:
-    if _BLOB_GC_REGISTRY_FROZEN:
-        raise RuntimeError("blob gc registry is frozen")
-    _BLOB_GC_PROVIDERS.pop(namespace, None)
+    _BLOB_GC_PROVIDERS.unregister(namespace)
 
 
 def iter_blob_gc_providers() -> tuple[tuple[str, BlobGcReferenceProvider], ...]:
-    return tuple(_BLOB_GC_PROVIDERS.items())
+    return _BLOB_GC_PROVIDERS.items()
 
 
 def clear_s3_client_cache() -> None:

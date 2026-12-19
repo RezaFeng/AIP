@@ -19,12 +19,12 @@ from app.models.provider import ModelCatalog
 from app.models.run import AgentRun, AgentRunMessage
 from app.models.space import CollabSpace
 from app.services.automations.tool_source import AutomationToolSource
-from app.services.harness.engine import execute_text_run
+from app.services.runtime.execution import execute_text_run
 from app.services.sessions.workspace_tasks import WorkspaceTaskToolSource
 from app.services.spaces.router import flush_pending_space_routing_tasks
-from app.services.tools.assembly import make_worker_tool_resolver
-from app.services.tools.registry import ToolSourceContext
-from app.services.worker.queue import DatabaseRunQueue
+from app.services.tools.bindings import make_worker_tool_resolver
+from app.services.tools.bindings import ToolSourceContext
+from app.services.worker.admission import DatabaseRunQueue
 from tests.spaces._helpers import publish_to_tenant
 from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls
 from tests.support.v2 import TestUserSpec, v2_test_env

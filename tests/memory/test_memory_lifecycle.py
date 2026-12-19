@@ -52,7 +52,7 @@ from app.services.memory.service import (
     revise_memory_item,
     save_memory_from_run,
 )
-from app.services.runs.hooks import iter_run_completion_hooks, iter_run_source_extraction_listeners
+from app.services.runtime.contracts import iter_run_completion_hooks, iter_run_source_extraction_listeners
 from tests.memory.support import OWNER, PROJECT_1, SPACE_1, StubEmbedder, StubExtractor, item_of, memory_test_env
 
 ACTOR = MemoryActor(tenant_id=1, user_id=OWNER)

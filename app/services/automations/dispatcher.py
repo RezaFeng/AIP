@@ -30,6 +30,7 @@ from app.core.enums.automation import (
 from app.core.enums.common import MessageRole
 from app.core.enums.run import InterruptKind, RunState
 from app.core.security import is_active_tenant_member
+from app.core.registry import PluginRegistry, PluginSlot
 from app.core.settings import AppSettings, AutomationSettings
 from app.core.tenant import system_cross_tenant_scope, tenant_scope
 from app.db.redis_client import get_redis_pool
@@ -67,7 +68,7 @@ from app.services.projects.service import (
 )
 from app.core.enums.tool import ToolAuthReason
 from app.core.security import has_tenant_membership_records
-from app.services.runs.hooks import (
+from app.services.runtime.contracts import (
     ContextDocumentItem,
     RunContextContribution,
     register_interrupt_persisted_listener,
@@ -76,13 +77,13 @@ from app.services.runs.hooks import (
     register_run_execution_policy,
     register_run_state_listener,
 )
-from app.services.runs.lifecycle import TERMINAL_STATES, RunConflictError
-from app.services.runs.streaming.bus import notify_worker_wakeup
+from app.services.runtime.lifecycle import TERMINAL_STATES, RunConflictError
+from app.services.runtime.streaming.bus import notify_worker_wakeup
 from app.services.sessions.execution import create_session_run
 from app.services.sessions.service import create_automation_session, sync_automation_session_project
-from app.services.tools.approval import register_approval_policy_store, register_approval_preview_provider
-from app.services.tools.authorization import DomainExecutionFact, register_run_execution_fact_provider
-from app.services.tools.registry import register_tool_source
+from app.services.auth.approvals import register_approval_policy_store, register_approval_preview_provider
+from app.services.auth.authorization import DomainExecutionFact, register_run_execution_fact_provider
+from app.services.tools.bindings import register_tool_source
 from app.services.automations.tool_source import (
     CREATE_AUTOMATION_ENTRY,
     DELETE_AUTOMATION_ENTRY,
@@ -145,54 +146,32 @@ SpaceAutomationObserver = Callable[
 ]
 PostCommitDrainer = Callable[[AsyncSession, bool], Awaitable[None]]
 
-_SPACE_AUTOMATION_LAUNCHER: SpaceAutomationRunLauncher | None = None
-_SPACE_AUTOMATION_OBSERVERS: dict[str, SpaceAutomationObserver] = {}
-_POST_COMMIT_DRAINERS: dict[str, PostCommitDrainer] = {}
-_AUTOMATION_REGISTRIES_FROZEN: bool = False
+_SPACE_AUTOMATION_LAUNCHER: PluginSlot[SpaceAutomationRunLauncher] = PluginSlot(
+    "automations.dispatcher.space_automation_launcher"
+)
+_SPACE_AUTOMATION_OBSERVERS: PluginRegistry[str, SpaceAutomationObserver] = PluginRegistry(
+    "automations.dispatcher.space_automation_observers"
+)
+_POST_COMMIT_DRAINERS: PluginRegistry[str, PostCommitDrainer] = PluginRegistry(
+    "automations.dispatcher.post_commit_drainers"
+)
 _DISPATCH_MAX_CONCURRENCY = 8
 
 
-def _require_automation_registries_mutable() -> None:
-    if _AUTOMATION_REGISTRIES_FROZEN:
-        raise RuntimeError("自动化域扩展注册表已冻结，禁止在装配完成后动态修改")
-
-
-def freeze_automation_registries() -> None:
-    """冻结自动化域协作空间启动器、观测器与提交后排空器注册表。"""
-    global _AUTOMATION_REGISTRIES_FROZEN
-    _AUTOMATION_REGISTRIES_FROZEN = True
-
-
-def unfreeze_automation_registries() -> None:
-    """解冻自动化域扩展注册表（仅供受控测试重置使用）。"""
-    global _AUTOMATION_REGISTRIES_FROZEN
-    _AUTOMATION_REGISTRIES_FROZEN = False
-
-
-def is_automation_registries_frozen() -> bool:
-    """返回自动化域扩展注册表是否已冻结。"""
-    return _AUTOMATION_REGISTRIES_FROZEN
-
-
 def register_space_automation_launcher(launcher: SpaceAutomationRunLauncher | None) -> None:
-    _require_automation_registries_mutable()
-    global _SPACE_AUTOMATION_LAUNCHER
-    _SPACE_AUTOMATION_LAUNCHER = launcher
+    _SPACE_AUTOMATION_LAUNCHER.set(launcher)
 
 
 def register_space_automation_observer(name: str, observer: SpaceAutomationObserver) -> None:
-    _require_automation_registries_mutable()
-    _SPACE_AUTOMATION_OBSERVERS[name] = observer
+    _SPACE_AUTOMATION_OBSERVERS.register(name, observer)
 
 
 def unregister_space_automation_observer(name: str) -> None:
-    _require_automation_registries_mutable()
-    _SPACE_AUTOMATION_OBSERVERS.pop(name, None)
+    _SPACE_AUTOMATION_OBSERVERS.unregister(name)
 
 
 def register_post_commit_drainer(name: str, drainer: PostCommitDrainer) -> None:
-    _require_automation_registries_mutable()
-    _POST_COMMIT_DRAINERS[name] = drainer
+    _POST_COMMIT_DRAINERS.register(name, drainer)
 
 
 async def _drain_post_commit(db: AsyncSession, *, redis_enabled: bool) -> None:
@@ -470,7 +449,8 @@ async def _launch_dispatch_run(
     auto_policy = automation.approval_policy
 
     if auto_space_id is not None:
-        if _SPACE_AUTOMATION_LAUNCHER is None:
+        launcher = _SPACE_AUTOMATION_LAUNCHER.get()
+        if launcher is None:
             raise CustomException(status_code=503, error_code="SPACE_LAUNCHER_UNAVAILABLE", detail="协作空间自动任务执行器未注册")
         spec = SpaceAutomationLaunchSpec(
             automation_id=auto_id,
@@ -483,7 +463,7 @@ async def _launch_dispatch_run(
             session_mode=automation.session_mode,
             dedicated_session_id=existing_dedicated,
         )
-        run = await _SPACE_AUTOMATION_LAUNCHER(db, spec, owner, prompt_text, request_key, settings)
+        run = await launcher(db, spec, owner, prompt_text, request_key, settings)
         session_id = run.session_id
     else:
         if existing_dedicated:

@@ -17,13 +17,13 @@ from app.models.run import AgentRun
 from app.services.agents.service import can_execute_run_agent, is_agent_published, project_agent_for_consumer
 from app.services.auth.grants import GrantPrincipalContext, has_resource_grant, resolve_principal_context
 from app.services.auth.tenants import get_tenant_caller_identity, get_tenant_max_model_concurrency
-from app.services.harness.engine import ModelResolver, execute_text_run
+from app.services.runtime.execution import ModelResolver, execute_text_run
 from app.services.providers.availability import check_model_eligibility
 from app.services.providers.gateway import RequestContext, build_chat_model, resolve_model_targets
-from app.services.runs.lifecycle import RunConflictError
-from app.services.tools.registry import ToolResolver
-from app.services.worker.lease import BatchLeaseManager, make_single_run_cancel_watcher
-from app.services.worker.queue import ClaimedRun, claim_next_run
+from app.services.runtime.lifecycle import RunConflictError
+from app.services.tools.bindings import ToolResolver
+from app.services.worker.admission import BatchLeaseManager, make_single_run_cancel_watcher
+from app.services.worker.admission import ClaimedRun, claim_next_run
 
 
 async def _is_model_authorized_for_ctx(

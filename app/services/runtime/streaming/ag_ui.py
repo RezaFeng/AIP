@@ -44,7 +44,7 @@ from app.core.enums.run import InterruptKind, InterruptState, RunState, describe
 from app.core.enums.tool import SessionApprovalScope
 from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage, RunInterrupt
 from app.services.providers.availability import MODEL_AVAILABILITY_MESSAGES
-from app.services.runs.events import (
+from app.services.runtime.attempts import (
     RunningEventDraft,
     STANDARD_AG_UI_EVENT_TYPES,
     append_running_events,
@@ -53,10 +53,10 @@ from app.services.runs.events import (
     max_ag_ui_seq,
     replay_ag_ui_frames,
 )
-from app.services.runs.hooks import register_run_state_listener
-from app.services.runs.interrupts import interrupt_output
-from app.services.runs.lifecycle import TERMINAL_STATES, AttemptRef, RunConflictError, RunNotFoundError, queue_run_notification
-from app.services.runs.streaming.bus import buffered_tail_seq, publish_ag_ui_frame
+from app.services.runtime.contracts import register_run_state_listener
+from app.services.runtime.interrupts import interrupt_output
+from app.services.runtime.attempts import TERMINAL_STATES, AttemptRef, RunConflictError, RunNotFoundError, queue_run_notification
+from app.services.runtime.streaming.bus import buffered_tail_seq, publish_ag_ui_frame
 
 EVENT_ADAPTER = TypeAdapter(Event)
 _COALESCE_EVENT_TYPES = frozenset(

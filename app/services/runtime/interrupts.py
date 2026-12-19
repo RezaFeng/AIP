@@ -1,5 +1,5 @@
 from collections.abc import Mapping, Set as AbstractSet
-from datetime import datetime
+from contextlib import suppress
 import json
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo
@@ -16,14 +16,32 @@ from pydantic_ai_harness.ask_user import (
 from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums.run import InterruptDecision, InterruptKind, InterruptState, RunState
+from app.core.enums.run import InterruptDecision, InterruptKind, InterruptState, RunEventType, RunState
+from app.core.registry import PluginRegistry, assert_plugin_registries_mutable
+from app.core.security import build_execution_principal_from_run
 from app.core.enums.tool import SessionApprovalScope
 from app.core.settings import RunRuntimeSettings
 from app.models.base import shanghai_now
-from app.models.run import AgentRun, RunInterrupt
+from app.models.run import AgentRun, AgentRunEvent, RunInterrupt
 from app.schemas.run import InterruptOut
-from app.services.runs.hooks import RunAccessDecision, iter_interrupt_persisted_listeners, iter_interrupt_resolved_listeners
-from app.services.runs.lifecycle import (
+from app.services.artifacts.store import resolve_owned_artifact_names
+from app.services.auth.approvals import (
+    ApprovalPolicyConflictError,
+    ApprovedActionEvidence,
+    prepare_session_grant,
+    register_session_grant_event_recorder,
+    save_session_grant,
+    verify_action_approval_evidence,
+)
+from app.services.auth.authorization import resolve_run_policy_facts
+from app.services.runtime.attempts import allocate_event_sequences
+from app.services.runtime.contracts import (
+    RunAccessDecision,
+    iter_interrupt_persisted_listeners,
+    iter_interrupt_resolved_listeners,
+    parse_shanghai_naive_datetime as parse_shanghai_naive_datetime,
+)
+from app.services.runtime.lifecycle import (
     AttemptRef,
     RunConflictError,
     RunNotFoundError,
@@ -33,31 +51,10 @@ from app.services.runs.lifecycle import (
     queue_worker_wakeup,
     transition_run_state,
 )
-from app.services.runs.tool_actions import reconcile_unknown_action
+from app.services.tools.bindings import register_deferred_resume_formatter
+from app.services.tools.invocation import reconcile_unknown_action
 
 _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
-
-
-def parse_shanghai_naive_datetime(raw: Any) -> datetime | None:
-    """将 ISO 8601 字符串或 datetime 规范化为东八区无时区 datetime，便于与数据库 ShanghaiDateTime 对齐。"""
-    if raw is None:
-        return None
-    if isinstance(raw, datetime):
-        return raw.astimezone(_SHANGHAI_TZ).replace(tzinfo=None) if raw.tzinfo is not None else raw
-    if not isinstance(raw, str):
-        return None
-    cleaned = raw.strip()
-    if not cleaned:
-        return None
-    if cleaned.endswith(("Z", "z")):
-        cleaned = cleaned[:-1] + "+00:00"
-    try:
-        parsed = datetime.fromisoformat(cleaned)
-    except ValueError:
-        return None
-    if parsed.tzinfo is not None:
-        return parsed.astimezone(_SHANGHAI_TZ).replace(tzinfo=None)
-    return parsed
 
 
 class InterruptHandler(Protocol):
@@ -873,50 +870,27 @@ def format_stagnation_alert_resume_result(payload: Mapping[str, Any], resolution
     )
 
 
-_INTERRUPT_HANDLERS: dict[InterruptKind, InterruptHandler] = {}
-_INTERRUPT_HANDLERS_FROZEN: bool = False
-
-
-def _require_interrupt_handlers_mutable() -> None:
-    if _INTERRUPT_HANDLERS_FROZEN:
-        raise RuntimeError("运行中断处理器注册表已冻结，禁止在装配完成后动态修改")
-
-
-def freeze_interrupt_handler_registry() -> None:
-    """冻结运行中断处理器注册表。"""
-    global _INTERRUPT_HANDLERS_FROZEN
-    _INTERRUPT_HANDLERS_FROZEN = True
-
-
-def unfreeze_interrupt_handler_registry() -> None:
-    """解冻运行中断处理器注册表（仅供受控测试重置使用）。"""
-    global _INTERRUPT_HANDLERS_FROZEN
-    _INTERRUPT_HANDLERS_FROZEN = False
-
-
-def is_interrupt_handler_registry_frozen() -> bool:
-    """返回运行中断处理器注册表是否已冻结。"""
-    return _INTERRUPT_HANDLERS_FROZEN
+_INTERRUPT_HANDLERS: PluginRegistry[InterruptKind, InterruptHandler] = PluginRegistry(
+    "runtime.interrupts.handlers"
+)
 
 
 def register_interrupt_handler(handler: InterruptHandler) -> None:
-    _require_interrupt_handlers_mutable()
-    _INTERRUPT_HANDLERS[handler.kind] = handler
+    assert_plugin_registries_mutable()
+    _INTERRUPT_HANDLERS.register(handler.kind, handler)
 
 
-def unregister_interrupt_handler(kind: str | InterruptKind) -> None:
-    _require_interrupt_handlers_mutable()
-    _INTERRUPT_HANDLERS.pop(InterruptKind(kind), None)
+def unregister_interrupt_handler(kind: InterruptKind | str) -> None:
+    _INTERRUPT_HANDLERS.unregister(InterruptKind(kind))
 
 
 def clear_interrupt_handlers() -> None:
-    _require_interrupt_handlers_mutable()
     _INTERRUPT_HANDLERS.clear()
 
 
 def snapshot_interrupt_handlers() -> tuple[str, ...]:
-    """返回当前已注册中断处理器类型键的确定性顺序快照。"""
-    return tuple(kind.value for kind in _INTERRUPT_HANDLERS)
+    """返回当前已注册中断处理器类型的确定性顺序快照。"""
+    return tuple(kind.value for kind in _INTERRUPT_HANDLERS.keys())
 
 
 def get_interrupt_handler(kind: str | InterruptKind) -> InterruptHandler:
@@ -1117,14 +1091,172 @@ class ToolReconciliationInterruptHandler:
         return None
 
 
+async def _record_session_grant_event(db: AsyncSession, run: AgentRun, details: dict[str, Any]) -> None:
+    seq = await allocate_event_sequences(db, run.id, 1)
+    db.add(
+        AgentRunEvent(
+            run_id=run.id,
+            sequence=seq,
+            protocol_version=1,
+            event_type=RunEventType.APPROVAL_POLICY_CHANGED,
+            state=run.state,
+            details=details,
+        )
+    )
+
+
+def _normalize_actions(raw_actions: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_actions, list) or not raw_actions or len(raw_actions) > 20:
+        raise ValueError("无效的审批动作列表")
+    out: list[dict[str, Any]] = []
+    for raw in raw_actions:
+        if not isinstance(raw, dict) or not (isinstance(raw.get("name"), str) and raw["name"]) or not (isinstance(raw.get("call_id"), str) and raw["call_id"]):
+            raise ValueError("审批动作缺少有效的工具名称或调用 ID")
+        extra = {
+            k: raw[k]
+            for k in ("preview", "display_name", "call_kind", "resource_id", "connection_id", "remote_name", "binding", "action_id")
+            if raw.get(k) is not None
+        }
+        out.append({"name": raw["name"], "call_id": raw["call_id"], **extra})
+    return out
+
+
+class ToolApprovalInterruptHandler:
+    kind = InterruptKind.TOOL_APPROVAL
+
+    async def prepare_payload(self, db: AsyncSession, run_id: str, checkpoint_id: str, raw_payload: dict) -> dict:
+        del db, run_id, checkpoint_id
+        return {"actions": _normalize_actions(raw_payload.get("actions"))}
+
+    def event_details(self, interrupt_id: str, payload: dict, expires_at: str | None) -> dict:
+        return {"version": 1, "kind": self.kind.value, "interrupt_id": interrupt_id, "expires_at": expires_at, "actions": payload.get("actions") or []}
+
+    async def enrich_output(self, db: AsyncSession, run: AgentRun, data: dict, owner_id: int, *, run_settings: RunRuntimeSettings) -> dict:
+        actions = list((data.get("payload") or {}).get("actions") or [])
+        candidate_scopes = (SessionApprovalScope.TOOL,) if run.space_id is not None else (SessionApprovalScope.TOOL, SessionApprovalScope.ALL)
+        for scope in candidate_scopes:
+            with suppress(ValueError):
+                await prepare_session_grant(db, run, actions, scope, run_settings=run_settings)
+                data["allowed_scopes"].append(scope)
+        rids = [a["resource_id"] for a in actions if a.get("resource_id") is not None]
+        names = await resolve_owned_artifact_names(db, owner_id, rids) if rids else {}
+        data["payload"] = {"actions": [{**a, "resource_name": names[a["resource_id"]]} if a.get("resource_id") in names else dict(a) for a in actions]}
+        return data
+
+    async def validate_and_resolve(
+        self,
+        db: AsyncSession,
+        run: AgentRun,
+        interrupt: RunInterrupt,
+        decision: str,
+        *,
+        decisions: list[dict] | None,
+        answer: dict | None,
+        scope: SessionApprovalScope,
+        run_settings: RunRuntimeSettings,
+    ) -> tuple[InterruptState, dict, dict, bool]:
+        if decision == InterruptDecision.ANSWER or answer is not None:
+            raise ValueError("工具审批不支持提交提问回答")
+        if scope != SessionApprovalScope.ONCE and decision != InterruptDecision.APPROVE:
+            raise ValueError("会话放行只能附带在明确批准本次全部动作的决定中")
+        actions, valid_dec = list((interrupt.payload or {}).get("actions") or []), {"approve", "reject", "stop"}
+        if decision == InterruptDecision.RESOLVE:
+            if not (
+                isinstance(decisions, list)
+                and len(decisions) == len(actions)
+                and all(
+                    isinstance(i, dict) and set(i) == {"call_id", "decision"} and i["call_id"] == a.get("call_id") and i["decision"] in valid_dec
+                    for i, a in zip(decisions, actions, strict=True)
+                )
+            ):
+                raise ValueError("逐项决定必须完整且按调用 ID 与顺序绑定")
+            resolved = [i["decision"] for i in decisions]
+        elif decisions is not None:
+            raise ValueError("只有 resolve 可以携带逐项决定")
+        else:
+            resolved = ["approve" if decision == InterruptDecision.APPROVE else "reject"] * len(actions)
+        stop = decision in {InterruptDecision.REJECT, InterruptDecision.STOP} or "stop" in resolved
+        grant = await prepare_session_grant(db, run, actions, scope, run_settings=run_settings)
+        return (InterruptState.CANCELLED if stop else InterruptState.RESOLVED), {"decision": decision, "decisions": resolved, "scope": str(scope)}, grant, stop
+
+    async def apply_resolution(self, db: AsyncSession, run: AgentRun, grant: dict) -> None:
+        try:
+            await save_session_grant(db, run, grant)
+        except ApprovalPolicyConflictError as exc:
+            raise RunConflictError(str(exc)) from exc
+
+    async def verify_checkpoint(
+        self,
+        db: AsyncSession,
+        run: AgentRun,
+        interrupt: RunInterrupt,
+        checkpoint_id: str,
+        kind: InterruptKind,
+        raw_payload: dict,
+        *,
+        interrupt_allowed_names: AbstractSet[str],
+    ) -> bool:
+        if (
+            kind != self.kind
+            or interrupt.state != InterruptState.RESOLVED
+            or interrupt.owner_id != run.owner_id
+            or interrupt.run_id != run.id
+            or interrupt.checkpoint_id != checkpoint_id
+            or checkpoint_id != run.checkpoint_id
+        ):
+            return False
+        if db is not None:
+            facts = await resolve_run_policy_facts(db, run)
+            if not facts.principal_active:
+                return False
+            principal = facts.principal
+        else:
+            principal = build_execution_principal_from_run(run)
+        with suppress(ValueError):
+            actual, saved = _normalize_actions(raw_payload.get("actions")), list((interrupt.payload or {}).get("actions") or [])
+            if len(actual) != len(saved):
+                return False
+            for a, s in zip(actual, saved, strict=True):
+                if a["call_id"] != s.get("call_id") or a["name"] != s.get("name") or a["name"] not in interrupt_allowed_names:
+                    return False
+                saved_ev = ApprovedActionEvidence.from_binding_dict(interrupt.id, a["call_id"], s.get("binding"))
+                actual_ev = ApprovedActionEvidence.from_binding_dict(interrupt.id, a["call_id"], a.get("binding"))
+                if saved_ev is None or actual_ev is None:
+                    return False
+                if saved_ev != actual_ev:
+                    return False
+                if saved_ev.tool_name != a["name"]:
+                    return False
+                if not verify_action_approval_evidence(
+                    saved_ev,
+                    spec=None,
+                    principal=principal,
+                    args_digest=actual_ev.args_digest,
+                ):
+                    return False
+            return True
+        return False
+
+    async def before_resume(self, db: AsyncSession, run: AgentRun, interrupt: RunInterrupt, *, lease_token: str) -> None:
+        del db, run, interrupt, lease_token
+
+
+def register_tool_approval_interrupt_handler() -> None:
+    register_interrupt_handler(ToolApprovalInterruptHandler())
+
+
 def register_builtin_interrupt_handlers() -> None:
-    """显式幂等注册运行核心内置中断处理器（仅由 app/assembly.py 统一装配调用）。"""
     register_interrupt_handler(UserQuestionInterruptHandler())
     register_interrupt_handler(DelegationInterruptHandler())
     register_interrupt_handler(TimerInterruptHandler())
     register_interrupt_handler(ExternalEventInterruptHandler())
     register_interrupt_handler(StagnationAlertInterruptHandler())
     register_interrupt_handler(ToolReconciliationInterruptHandler())
+    register_interrupt_handler(ToolApprovalInterruptHandler())
+    register_session_grant_event_recorder(_record_session_grant_event)
+    register_deferred_resume_formatter(InterruptKind.TIMER, format_timer_resume_result)
+    register_deferred_resume_formatter(InterruptKind.EXTERNAL_EVENT, format_external_event_resume_result)
+    register_deferred_resume_formatter(InterruptKind.STAGNATION_ALERT, format_stagnation_alert_resume_result)
 
 
 async def persist_interrupt(

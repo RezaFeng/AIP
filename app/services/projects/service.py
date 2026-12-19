@@ -13,6 +13,7 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.custom_exception import CustomException
+from app.core.registry import PluginRegistry, assert_plugin_registries_mutable
 from app.core.settings import AppSettings, ArtifactStorageSettings, RunRuntimeSettings
 from app.models.agent import AgentConfig
 from app.models.base import shanghai_now
@@ -24,8 +25,8 @@ from app.services.agents.service import agent_requires_tools, load_invokable_age
 from app.services.auth.identity import audit
 from app.services.projects.files import release_all_project_files_on_delete, require_owned_project
 from app.services.providers.availability import check_model_eligibility
-from app.services.runs.lifecycle import TERMINAL_STATES
-from app.services.sandbox.sessions import destroy_scope_sandbox
+from app.services.runtime.lifecycle import TERMINAL_STATES
+from app.services.sandbox.lifecycle import destroy_scope_sandbox
 
 MAX_PROJECT_INSTRUCTIONS_CHARS = 16384
 
@@ -46,49 +47,30 @@ ProjectCountsProvider = Callable[[AsyncSession, int, Sequence[str]], Awaitable[d
 ProjectCountKind = Literal["sessions", "automations"]
 
 _PROJECT_COUNT_KINDS: frozenset[str] = frozenset({"sessions", "automations"})
-_PROJECT_ARCHIVE_LISTENERS: dict[str, ProjectArchiveListener] = {}
-_PROJECT_DELETE_LISTENERS: dict[str, ProjectDeleteListener] = {}
-_PROJECT_COUNTS_PROVIDERS: dict[ProjectCountKind, ProjectCountsProvider] = {}
-_PROJECT_REGISTRIES_FROZEN: bool = False
-
-
-def _require_project_registries_mutable() -> None:
-    if _PROJECT_REGISTRIES_FROZEN:
-        raise RuntimeError("项目域扩展注册表已冻结，禁止在装配完成后动态修改")
-
-
-def freeze_project_registries() -> None:
-    """冻结项目域生命周期监听器与计数提供方注册表。"""
-    global _PROJECT_REGISTRIES_FROZEN
-    _PROJECT_REGISTRIES_FROZEN = True
-
-
-def unfreeze_project_registries() -> None:
-    """解冻项目域扩展注册表（仅供受控测试重置使用）。"""
-    global _PROJECT_REGISTRIES_FROZEN
-    _PROJECT_REGISTRIES_FROZEN = False
-
-
-def is_project_registries_frozen() -> bool:
-    """返回项目域扩展注册表是否已冻结。"""
-    return _PROJECT_REGISTRIES_FROZEN
+_PROJECT_ARCHIVE_LISTENERS: PluginRegistry[str, ProjectArchiveListener] = PluginRegistry(
+    "projects.service.archive_listeners"
+)
+_PROJECT_DELETE_LISTENERS: PluginRegistry[str, ProjectDeleteListener] = PluginRegistry(
+    "projects.service.delete_listeners"
+)
+_PROJECT_COUNTS_PROVIDERS: PluginRegistry[ProjectCountKind, ProjectCountsProvider] = PluginRegistry(
+    "projects.service.counts_providers"
+)
 
 
 def register_project_archive_listener(name: str, listener: ProjectArchiveListener) -> None:
-    _require_project_registries_mutable()
-    _PROJECT_ARCHIVE_LISTENERS[name] = listener
+    _PROJECT_ARCHIVE_LISTENERS.register(name, listener)
 
 
 def register_project_delete_listener(name: str, listener: ProjectDeleteListener) -> None:
-    _require_project_registries_mutable()
-    _PROJECT_DELETE_LISTENERS[name] = listener
+    _PROJECT_DELETE_LISTENERS.register(name, listener)
 
 
 def register_project_counts_provider(name: ProjectCountKind, provider: ProjectCountsProvider) -> None:
-    _require_project_registries_mutable()
+    assert_plugin_registries_mutable()
     if name not in _PROJECT_COUNT_KINDS:
         raise ValueError(f"未知的项目计数提供方类型：{name!r}")
-    _PROJECT_COUNTS_PROVIDERS[name] = provider
+    _PROJECT_COUNTS_PROVIDERS.register(name, provider)
 
 
 async def get_owned_project_summary(

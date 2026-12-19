@@ -248,12 +248,17 @@ async def test_capability_overrides_respected_across_all_six_sites(
     from app.services.agents.service import create_agent_config, update_agent_config
     from app.services.artifacts.blob import write_bytes_blob
     from app.services.mcp.tool_source import McpToolSource
-    from app.services.runs.lifecycle import claim_run, create_run
-    from app.services.sandbox.contract import MAX_WORKSPACE_IMAGE_BYTES
+    from app.services.runtime.attempts import claim_run
+    from app.services.runtime.lifecycle import create_run
+    from app.services.sandbox.mounts import MAX_WORKSPACE_IMAGE_BYTES
     from app.services.sessions.execution import create_session_run
     from app.services.sessions.service import create_agent_session
     from app.services.tools.builtin.workspace import WorkspaceToolSource
-    from app.services.tools.registry import ToolContext, ToolRegistry, ToolSourceContext
+    from app.services.tools.bindings import (
+        ToolContext,
+        ToolRegistry,
+        ToolSourceContext,
+    )
     from tests.support.artifacts import StaticCodeSandbox
 
     async with v2_test_env(
@@ -459,8 +464,8 @@ async def test_capability_overrides_respected_across_all_six_sites(
 
             return Tool(_noop, name="cap_probe", takes_ctx=False)
 
-        from app.services.tools.authorization import ToolDefinition
-        from app.services.tools.registry import build_tool_spec
+        from app.services.auth.authorization import ToolDefinition
+        from app.services.tools.bindings import build_tool_spec
 
         registry = ToolRegistry()
         registry.register(

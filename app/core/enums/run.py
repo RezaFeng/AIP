@@ -291,3 +291,14 @@ class ToolFailureDisposition(StrEnum):
     NOT_SENT = "not_sent"
     REMOTE_PERSISTENT_FAILURE = "remote_persistent_failure"
     UNCERTAIN = "uncertain"
+
+
+class CursorPhase(StrEnum):
+    """步骤恢复游标阶段，持久化在 RunStepSnapshot.state_json["cursor"] 中。"""
+
+    BEFORE_MODEL = "before_model"
+    TOOL_PLANNED = "tool_planned"
+    WAITING = "waiting"
+    CANDIDATE_OUTPUT = "candidate_output"
+    COMPLETED = "completed"
+    TERMINAL = "terminal"

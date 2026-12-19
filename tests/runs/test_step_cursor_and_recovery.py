@@ -19,7 +19,7 @@ from app.core.enums.tool import RecoveryPolicy, ToolEffect
 from app.core.settings import AppSettings
 from app.models.auth import Admin
 from app.models.run import AgentRun, RunInterrupt, RunStepSnapshot, RunWorkerHeartbeat
-from app.services.harness.context import (
+from app.services.runtime.steps import (
     STEP_CURSOR_VERSION,
     CursorPhase,
     HarnessState,
@@ -28,18 +28,17 @@ from app.services.harness.context import (
     decode_step_cursor,
     save_step_snapshot,
 )
-from app.services.harness.engine import execute_text_run
-from app.services.runs.interrupts import resolve_interrupt
-from app.services.runs.lifecycle import (
+from app.services.runtime.execution import execute_text_run
+from app.services.runtime.interrupts import resolve_interrupt
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.lifecycle import (
     attempt_from_run,
-    claim_run,
-    commit_run_step,
     create_run,
     db_shanghai_now,
-    decide_orphan_recovery,
-    recover_orphaned_run,
     resume_interrupted_run,
 )
+from app.services.runtime.recovery import decide_orphan_recovery, recover_orphaned_run
+from app.services.runtime.steps import commit_run_step
 from app.services.worker.monitor import register_worker
 from tests.support.models import ScriptedChatModel, make_test_tool, resolved_toolset
 from tests.support.v2 import create_test_sqlite_engine
@@ -480,7 +479,10 @@ async def test_inbox_atomic_ack_on_step_commit_and_preserved_on_model_crash(tmp_
     """调用链 1：模型调用前仅只读窥视收件箱；模型异常崩溃不提前消费；恢复后步骤提交成功才原子消费并推进 acked_inbox_seq。"""
     from app.core.settings import RunRuntimeSettings
     from app.models.session import AgentSession, SessionInboxEvent
-    from app.services.runs.hooks import register_run_inbox_ack_provider, register_run_inbox_delivery_provider
+    from app.services.runtime.contracts import (
+        register_run_inbox_ack_provider,
+        register_run_inbox_delivery_provider,
+    )
     from app.services.sessions.inbox import (
         INBOX_STATE_CONSUMED,
         INBOX_STATE_PENDING,
@@ -564,7 +566,10 @@ async def test_inbox_atomic_ack_on_step_commit_and_preserved_on_model_crash(tmp_
             assert model_snap is not None
             assert decode_step_cursor(model_snap).acked_inbox_seq == 1
     finally:
-        from app.services.runs.hooks import unregister_run_inbox_ack_provider, unregister_run_inbox_delivery_provider
+        from app.services.runtime.contracts import (
+            unregister_run_inbox_ack_provider,
+            unregister_run_inbox_delivery_provider,
+        )
 
         unregister_run_inbox_delivery_provider("test_inbox_atomic")
         unregister_run_inbox_ack_provider("test_inbox_atomic")
@@ -579,8 +584,8 @@ async def test_failed_step_cas_skips_finally_usage_flush_and_cumulative_request_
     """调用链 2 & 4a：步骤提交 CAS 冲突时 finally 不再重复刷用量；跨故障转移累计 request_limit 严格封顶。"""
     from app.core.enums.run import RunRuntimeFailureReason
     from app.core.settings import RunRuntimeSettings
-    import app.services.harness.loop as loop_mod
-    from app.services.runs.lifecycle import RunConflictError
+    import app.services.runtime.steps as loop_mod
+    from app.services.runtime.lifecycle import RunConflictError
 
     engine = create_test_sqlite_engine(tmp_path / "usage-budget.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
@@ -654,7 +659,7 @@ async def test_failed_step_cas_skips_finally_usage_flush_and_cumulative_request_
 async def test_prior_history_loads_only_committed_or_seed_snapshot_never_uncommitted(tmp_path: Path) -> None:
     """调用链 4b：主会话 committed_checkpoint_id 为空时绝不回退加载未提交步骤快照；0 轮时允许加载 seed 快照。"""
     from app.models.session import AgentSession
-    from app.services.harness.context import load_prior_committed_snapshot
+    from app.services.runtime.steps import load_prior_committed_snapshot
 
     engine = create_test_sqlite_engine(tmp_path / "committed-only.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)

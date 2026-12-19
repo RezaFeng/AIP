@@ -18,6 +18,7 @@ from app.core.enums.automation import (
     AutomationSessionMode,
     AutomationTriggerType,
 )
+from app.core.registry import PluginSlot
 from app.core.enums.run import RunCallKind
 from app.core.enums.tool import RecoveryPolicy, ToolActionDomain, ToolEffect
 from app.core.settings import AutomationSettings
@@ -38,8 +39,8 @@ from app.services.automations.service import (
     update_automation,
 )
 from app.services.automations.spec import DEFAULT_TIMEZONE, build_automation_tool_preview
-from app.services.tools.authorization import ToolDefinition
-from app.services.tools.registry import (
+from app.services.auth.authorization import ToolDefinition
+from app.services.tools.bindings import (
     ToolCatalogEntry,
     ToolContext,
     ToolSourceContext,
@@ -111,19 +112,21 @@ class SpaceAutomationToolBridge(Protocol):
     ) -> None: ...
 
 
-_SPACE_AUTOMATION_TOOL_BRIDGE: SpaceAutomationToolBridge | None = None
+_SPACE_AUTOMATION_TOOL_BRIDGE: PluginSlot[SpaceAutomationToolBridge] = PluginSlot(
+    "automations.tool_source.space_automation_tool_bridge"
+)
 
 
 def register_space_automation_tool_bridge(bridge: SpaceAutomationToolBridge | None) -> None:
     """由 spaces 域注册协作空间自动化工具桥接器。"""
-    global _SPACE_AUTOMATION_TOOL_BRIDGE
-    _SPACE_AUTOMATION_TOOL_BRIDGE = bridge
+    _SPACE_AUTOMATION_TOOL_BRIDGE.set(bridge)
 
 
 def _require_space_bridge() -> SpaceAutomationToolBridge:
-    if _SPACE_AUTOMATION_TOOL_BRIDGE is None:
+    bridge = _SPACE_AUTOMATION_TOOL_BRIDGE.get()
+    if bridge is None:
         raise ModelRetry("协作空间自动化服务尚未初始化，暂不可用")
-    return _SPACE_AUTOMATION_TOOL_BRIDGE
+    return bridge
 
 
 def _space_detail_path(space_id: str) -> str:

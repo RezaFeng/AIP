@@ -30,16 +30,18 @@ from app.services.automations.dispatcher import (
     register_automation_plugins,
     register_space_automation_launcher,
 )
-from app.services.harness.engine import execute_text_run
+from app.services.runtime.execution import execute_text_run
 from app.services.mcp.bindings import mcp_model_tool_name
-from app.services.runs.interrupts import persist_interrupt
-from app.services.runs.lifecycle import claim_run, fail_run, attempt_from_run
+from app.services.runtime.interrupts import persist_interrupt
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.finalization import fail_run
+from app.services.runtime.lifecycle import attempt_from_run
 from app.services.sessions.service import create_space_topic_session
 from app.services.sessions.workspace_tasks import _make_dispatch_workspace_task_tool
 from app.services.spaces.automations import _validate_space_automation_agent, launch_space_automation_run
 from app.services.spaces.streaming import drain_space_events, queue_space_event
-from app.services.tools.assembly import make_worker_tool_resolver
-from app.services.tools.registry import ToolContext
+from app.services.tools.bindings import make_worker_tool_resolver
+from app.services.tools.bindings import ToolContext
 from tests.spaces._helpers import publish_to_tenant
 from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls
 from tests.support.v2 import TestUserSpec, v2_test_env

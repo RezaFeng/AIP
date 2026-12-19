@@ -37,15 +37,19 @@ from app.models.run import AgentRun
 from app.models.space import CollabSpace, CollabSpaceMember
 from app.models.tenant import TenantMember
 from app.services.mcp.policy import McpApprovalConstraint, mcp_approval_policy, mcp_tool_callability
-from app.services.tools import registry as tools_registry
-from app.services.tools.authorization import (
+from app.services.tools import bindings as tools_registry
+from app.services.auth.authorization import (
     ToolAuthorizationDecision,
     ToolPolicyFacts,
     compose_tool_authorization,
     resolve_run_policy_facts,
 )
-from app.services.tools.call_runner import run_governed_tool_call
-from app.services.tools.registry import ToolBinding, ToolDefinition, ToolSpec
+from app.services.tools.invocation import run_governed_tool_call
+from app.services.tools.bindings import (
+    ToolBinding,
+    ToolDefinition,
+    ToolSpec,
+)
 from tests.support.v2 import TestUserSpec, v2_test_env
 
 

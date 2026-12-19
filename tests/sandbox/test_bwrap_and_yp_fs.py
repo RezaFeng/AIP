@@ -14,16 +14,16 @@ import tarfile
 import pytest
 
 from app.core.settings import CodeSandboxSettings
-from app.services.sandbox.bwrap import LocalBwrapBackend
-from app.services.sandbox.contract import (
+from app.services.sandbox.backends.bwrap import LocalBwrapBackend
+from app.services.sandbox.compute import ComputeExecRequest
+from app.services.sandbox.mounts import (
     MAX_WORKSPACE_BYTES,
     MAX_WORKSPACE_FILES,
-    ComputeExecRequest,
     extract_safe_tar_gz,
     resolve_mount_plan,
     validate_sandbox_relpath,
 )
-from app.services.sandbox.sessions import SandboxConfigurationError
+from app.services.sandbox.lifecycle import SandboxConfigurationError
 from tests.support.paths import REPO_ROOT
 
 
@@ -117,7 +117,7 @@ async def test_real_bwrap_provider_stateless_python_bash_and_snapshot_roundtrip(
 @pytest.mark.anyio
 async def test_bwrap_backend_fail_closed_when_full_isolation_unavailable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """bwrap 完整命名空间不可用时默认 fail-closed 拒绝降级裸宿主机，显式 allow_unsafe_fallback=True 才允许。"""
-    monkeypatch.setattr("app.services.sandbox.bwrap._probe_bwrap_mode", lambda _bin: "none")
+    monkeypatch.setattr("app.services.sandbox.backends.bwrap._probe_bwrap_mode", lambda _bin: "none")
 
     settings = CodeSandboxSettings(backend="bwrap", storage_dir=str(tmp_path / "sbx"))
     strict_backend = LocalBwrapBackend(settings)

@@ -37,8 +37,8 @@ from app.services.artifacts.store import list_session_files_overview
 from app.services.auth.grants import load_effective_grants, resolve_principal_context
 from app.services.projects.files import load_active_project_file_items
 from app.services.projects.service import get_project_names_map
-from app.services.runs.hooks import register_run_blackboard_provider
-from app.services.runs.lifecycle import TERMINAL_STATES
+from app.services.runtime.contracts import register_run_blackboard_provider
+from app.services.runtime.lifecycle import TERMINAL_STATES
 from app.services.sessions.delegation import compute_unseen_async_runs_for_main
 from app.services.sessions.inbox import (
     INBOX_STATE_CLAIMED,

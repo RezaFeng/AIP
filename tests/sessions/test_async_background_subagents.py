@@ -15,10 +15,16 @@ from app.core.enums.run import InterruptKind, InterruptState, RunExecutionMode, 
 from app.models.artifact import Artifact
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun, AgentRunMessage, RunInterrupt, RunStepSnapshot
-from app.services.harness.engine import execute_text_run
-from app.services.runs.interrupts import persist_interrupt
-from app.services.runs.lifecycle import RunConflictError, claim_run, complete_run, create_run, attempt_from_run
-from app.services.runs.streaming.ag_ui import load_ag_ui_frames
+from app.services.runtime.execution import execute_text_run
+from app.services.runtime.interrupts import persist_interrupt
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.finalization import complete_run
+from app.services.runtime.lifecycle import (
+    RunConflictError,
+    create_run,
+    attempt_from_run,
+)
+from app.services.runtime.streaming.ag_ui import load_ag_ui_frames
 from app.services.sessions.delegation import (
     _resolve_child_workspace_mode,
     get_max_parallel_subagents,
@@ -30,8 +36,8 @@ from app.services.sessions.delegation import (
     set_max_parallel_subagents,
     subagent_dispatch_blocked_predicate,
 )
-from app.services.tools.assembly import make_worker_tool_resolver
-from app.services.tools.registry import ToolContext
+from app.services.tools.bindings import make_worker_tool_resolver
+from app.services.tools.bindings import ToolContext
 from tests.support.ag_ui import validate_frames
 from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls, extract_all_text, invoke_tool
 from tests.sessions._helpers import session_test_env

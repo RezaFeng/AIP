@@ -20,20 +20,20 @@ from app.core.settings import AppSettings
 from app.models.auth import Admin
 from app.models.run import AgentRun, RunInterrupt, RunStepSnapshot
 from app.models.session import AgentSession
-from app.services.harness.context import HarnessState, RuntimeRunConfig
-from app.services.harness.engine import execute_text_run
-from app.services.harness.loop import (
+from app.services.runtime.steps import HarnessState, RuntimeRunConfig
+from app.services.runtime.execution import execute_text_run
+from app.services.runtime.steps import (
     HarnessDeps,
     _build_deferred_tool_results,
     fork_checkpoint_state,
     load_latest_thread_snapshot,
     load_snapshot_messages,
 )
-from app.services.runs.interrupts import resolve_interrupt
-from app.services.runs.lifecycle import AttemptRef, create_run
-from app.services.tools.assembly import finalize_resolved_toolset
-from app.services.tools.authorization import ToolAuthorizationDecision, ToolDefinition
-from app.services.tools.registry import build_tool_spec, make_native_tool
+from app.services.runtime.interrupts import resolve_interrupt
+from app.services.runtime.lifecycle import AttemptRef, create_run
+from app.services.tools.bindings import finalize_resolved_toolset
+from app.services.auth.authorization import ToolAuthorizationDecision, ToolDefinition
+from app.services.tools.bindings import build_tool_spec, make_native_tool
 from tests.support.models import (
     ScriptedChatModel,
     TestModel,
@@ -375,7 +375,7 @@ async def test_approval_reject_or_stop_blocks_held_call_ids_with_tool_denied(tmp
             settings=AppSettings(),
             tool_timeout_seconds=30,
         )
-        from app.services.tools.approval import build_action_binding_payload
+        from app.services.auth.approvals import build_action_binding_payload
 
         pending = {"kind": InterruptKind.TOOL_APPROVAL.value, "held_call_ids": ["call-held-1"]}
         assert dummy_deps.principal is not None

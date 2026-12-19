@@ -36,7 +36,13 @@ from opensandbox.pool_types import AcquirePolicy, PoolCreationSpec
 from app.core.enums.run import RunCallFailure
 from app.core.settings import CodeSandboxSettings
 from app.db.redis_client import get_redis_pool
-from app.services.sandbox.contract import (
+from app.services.sandbox.compute import (
+    ComputeExecRequest,
+    ComputeInstance,
+    ComputeInstanceStatus,
+    SandboxExecResult,
+)
+from app.services.sandbox.mounts import (
     MAX_CODE_BYTES,
     MAX_COMMAND_BYTES,
     MAX_STDERR_BYTES,
@@ -44,14 +50,10 @@ from app.services.sandbox.contract import (
     MAX_WORKSPACE_BYTES,
     MAX_WORKSPACE_FILES,
     BackendCapabilities,
-    ComputeExecRequest,
-    ComputeInstance,
-    ComputeInstanceStatus,
     MountPlan,
     ProvisioningIdentity,
     SandboxCommandTimeoutError,
     SandboxConfigurationError,
-    SandboxExecResult,
     SandboxExecutionError,
     SandboxFileEntry,
     SandboxSkillMount,

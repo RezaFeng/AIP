@@ -25,16 +25,18 @@ from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, AgentRunEvent, RunInterrupt, RunStepSnapshot
 from app.models.session import AgentSession
-from app.services.harness.engine import execute_text_run
-from app.services.runs.interrupts import resolve_interrupt
-from app.services.runs.lifecycle import claim_run, complete_run, create_run, enqueue_run_steering, attempt_from_run
-from app.services.tools.assembly import (
-    STATIC_DYNAMIC_TOOL_THRESHOLD,
-    RunPlanStore,
-    _NativePlanningToolSource,
-    finalize_resolved_toolset,
+from app.services.runtime.execution import execute_text_run
+from app.services.runtime.interrupts import resolve_interrupt
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.finalization import complete_run
+from app.services.runtime.lifecycle import (
+    create_run,
+    enqueue_run_steering,
+    attempt_from_run,
 )
-from app.services.tools.registry import ToolSourceContext
+from app.services.tools.bindings import STATIC_DYNAMIC_TOOL_THRESHOLD, finalize_resolved_toolset
+from app.services.tools.execution import RunPlanStore, _NativePlanningToolSource
+from app.services.tools.bindings import ToolSourceContext
 from tests.support.models import (
     ScriptedChatModel,
     ai_text,

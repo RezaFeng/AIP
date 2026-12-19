@@ -29,23 +29,24 @@ from app.core.enums.tool import (
 )
 from app.core.settings import AppSettings, RunRuntimeSettings
 from app.models.run import AgentRun, RunInterrupt
-from app.services.harness.engine import execute_text_run
-from app.services.runs.lifecycle import RunConflictError, claim_run, create_run
+from app.services.runtime.execution import execute_text_run
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.lifecycle import RunConflictError, create_run
 from app.services.sandbox.workspace import SandboxWorkspaceCapability
-from app.services.tools.approval import (
-    ToolApprovalInterruptHandler,
+from app.services.auth.approvals import (
     register_approval_policy_store,
     register_session_grant_provider,
     unregister_approval_policy_store,
 )
-from app.services.tools.assembly import (
+from app.services.runtime.interrupts import ToolApprovalInterruptHandler
+from app.services.tools.bindings import (
     TOOL_OUTPUT_FALLBACK_TRUNCATE_CHARS,
     TOOL_OUTPUT_SPILL_OVER_TOKENS,
     _build_tool_output_limits,
     _TruncateOnlyToolOutputLimits,
 )
-from app.services.tools.call_runner import run_governed_tool_call
-from app.services.tools.execution import (
+from app.services.tools.invocation import run_governed_tool_call
+from app.services.tools.definitions import (
     ToolArgumentsError,
     ToolCapacityError,
     ToolNotSentError,
@@ -55,7 +56,7 @@ from app.services.tools.execution import (
     tool_execution_slot,
     validate_tool_arguments,
 )
-from app.services.worker.lease import make_single_run_cancel_watcher
+from app.services.worker.admission import make_single_run_cancel_watcher
 from tests.support.models import (
     ScriptedChatModel,
     ai_text,
@@ -312,9 +313,9 @@ async def test_uncertain_write_timeout_revokes_session_grant_and_raises_tool_fai
                 )
     finally:
         unregister_approval_policy_store(store_name)
-        from app.services.tools import approval as _approval_mod
+        from app.services.auth.approvals import unregister_session_grant_provider
 
-        _approval_mod._SESSION_GRANT_PROVIDERS.pop(provider_name, None)
+        unregister_session_grant_provider(provider_name)
 
 
 class _FakeRedis:
@@ -589,7 +590,7 @@ async def test_run_governed_tool_call_converts_capacity_timeout_to_model_retry(t
 async def test_pure_db_tool_approval_interrupt_matching(tmp_path: Path) -> None:
     """验证 ToolApprovalInterruptHandler 基于纯 DB 字段与动作绑定精确匹配，且缺少关键绑定的旧证据会被拒绝。"""
     from app.core.security import build_execution_principal_from_run
-    from app.services.tools.approval import build_action_binding_payload
+    from app.services.auth.approvals import build_action_binding_payload
 
     handler = ToolApprovalInterruptHandler()
     run = AgentRun(id="run-1", tenant_id=1, owner_id=7, thread_id="t-1", checkpoint_id="cp-1")
@@ -725,7 +726,7 @@ async def test_tool_output_limits_spill_and_truncate(tmp_path: Path) -> None:
             return ai_text("已处理截断输出")
 
         async def resolve_tools(_db, _run):
-            from app.services.tools.assembly import finalize_resolved_toolset
+            from app.services.tools.bindings import finalize_resolved_toolset
 
             fin = finalize_resolved_toolset(
                 tools=[big_tool],
@@ -750,7 +751,7 @@ async def test_tool_output_limits_spill_and_truncate(tmp_path: Path) -> None:
 @pytest.mark.anyio
 async def test_read_file_exempt_while_cjk_tool_output_spills_or_truncates(tmp_path: Path) -> None:
     """验证 read_file 走 per_tool=() 免被二次截断，而普通工具中文超限输出按 over_tokens 触发截断。"""
-    from app.services.tools.assembly import TOOL_OUTPUT_FALLBACK_TRUNCATE_CHARS, finalize_resolved_toolset
+    from app.services.tools.bindings import TOOL_OUTPUT_FALLBACK_TRUNCATE_CHARS, finalize_resolved_toolset
 
     async with v2_test_env(
         tmp_path,
@@ -811,7 +812,7 @@ def test_load_capability_unknown_id_classifies_as_invalid_arguments() -> None:
     """load_capability ID 不存在等参数纠偏类 ModelRetry 应归类为 invalid_arguments 而非 execution_error。"""
     from pydantic_ai.exceptions import ModelRetry
 
-    from app.services.tools.execution import tool_exception_failure
+    from app.services.tools.definitions import tool_exception_failure
 
     exc = ModelRetry("No capability found with id 'equipment-supervision'. Available capability ids: 'equipment-fault-work-supervision'.")
     assert tool_exception_failure(exc) == RunCallFailure.INVALID_ARGUMENTS

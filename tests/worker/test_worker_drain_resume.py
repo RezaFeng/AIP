@@ -14,19 +14,21 @@ from app.core.enums.run import RunRuntimeFailureReason, RunState, describe_run_f
 from app.core.settings import AppSettings
 from app.models.base import shanghai_now
 from app.models.run import AgentRun
-from app.services.harness.engine import execute_text_run
-from app.services.runs.lifecycle import (
-    attempt_from_run,
-    MAX_DRAIN_REQUEUE_COUNT,
+from app.services.runtime.execution import execute_text_run
+from app.services.runtime.attempts import (
     claim_run,
     count_drain_requeues,
-    create_run,
     requeue_run_for_drain,
 )
-from app.services.runs.streaming.ag_ui import load_ag_ui_frames
-from app.services.tools.assembly import finalize_resolved_toolset
+from app.services.runtime.lifecycle import (
+    attempt_from_run,
+    MAX_DRAIN_REQUEUE_COUNT,
+    create_run,
+)
+from app.services.runtime.streaming.ag_ui import load_ag_ui_frames
+from app.services.tools.bindings import finalize_resolved_toolset
 from app.services.worker.monitor import count_active_workers, register_worker, stop_worker, touch_worker
-from app.services.worker.queue import claim_next_run
+from app.services.worker.admission import claim_next_run
 from tests.support.models import (
     ScriptedChatModel,
     ai_text,

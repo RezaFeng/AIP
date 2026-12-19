@@ -67,7 +67,7 @@ uv run ruff format --check app docker/preflight.py docker/healthcheck.py migrati
 | API v2 全局契约与错误协议 | `tests/test_api_v2_contracts.py` |
 | 认证、用户与 Agent 管理 | `tests/auth/`、`tests/agents/` |
 | 私有产物纯 S3 存储、`ensure_s3_bucket`、流式下载、切片与多模态上下文 | `tests/artifacts/` |
-| 部署编排（含 `rustfs`、每容器 `tmpfs` 隔离）、`docker/preflight.py` 角色/S3 预检、`docker/healthcheck.py`、`app/assembly.py` 与 12-Factor 配置 | `tests/ops/` |
+| 部署编排（含 `rustfs`、每容器 `tmpfs` 隔离）、`docker/preflight.py` 角色/S3 预检、`docker/healthcheck.py`、`app/composition.py` 与 12-Factor 配置 | `tests/ops/` |
 | Harness 执行循环、分级压缩、循环检测、Planning 与 AskUser | `tests/harness/` |
 | 原生 MCPToolset 连接、共享授权与调用治理 | `tests/mcp/` |
 | 供应商网关、分布式并发限流、熔断与轻探活 | `tests/providers/` |

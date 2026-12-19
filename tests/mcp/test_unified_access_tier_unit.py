@@ -34,7 +34,7 @@ from app.models.run import AgentRun
 from app.services.mcp.bindings import _catalog_schema_hash, load_run_mcp_tool, mcp_model_tool_name, snapshot_run_mcp_tools
 from app.services.mcp.policy import McpApprovalConstraint, cancel_affected_mcp_runs, mcp_approval_policy, mcp_tool_callability
 from app.services.mcp.tool_source import McpToolSource, _mcp_session_grant_candidates, mcp_session_grant_token
-from app.services.tools.registry import ToolSourceContext
+from app.services.tools.bindings import ToolSourceContext
 from tests.support.v2 import TestUserSpec, v2_test_env
 
 

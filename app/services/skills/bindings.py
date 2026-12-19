@@ -26,7 +26,7 @@ from app.services.auth.grants import (
     principal_context_from_actor,
     resolve_principal_context,
 )
-from app.services.sandbox.contract import SandboxSkillMount
+from app.services.sandbox.mounts import SandboxSkillMount
 from app.services.skills.registry import ensure_version_package_dir, resolve_skill_layered_max_version
 
 _AUTO_TENANT: object = object()

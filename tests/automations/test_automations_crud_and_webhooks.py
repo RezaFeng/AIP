@@ -22,10 +22,10 @@ from app.models.run import AgentRun
 import app.services.automations.dispatcher as automation_dispatcher
 from app.services.automations.spec import compute_hmac_signature
 from app.services.automations.tool_source import AutomationToolSource
-from app.services.runs.lifecycle import claim_run
-import app.services.runs.lifecycle as runs_lifecycle
-from app.services.tools.assembly import _NativeAskUserToolSource
-from app.services.tools.registry import ToolContext, ToolSourceContext
+from app.services.runtime.attempts import claim_run
+import app.services.runtime.lifecycle as runs_lifecycle
+from app.services.tools.execution import _NativeAskUserToolSource
+from app.services.tools.bindings import ToolContext, ToolSourceContext
 from tests.support.models import invoke_tool
 from tests.support.v2 import v2_test_env
 

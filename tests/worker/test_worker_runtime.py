@@ -174,7 +174,7 @@ async def test_worker_wakeup_subscription_wakes_without_idle_sleep() -> None:
     """验证 WorkerWakeupSubscription 在收到 notify_worker_wakeup 后立即唤醒，无需等待完整 idle_seconds。"""
     import asyncio
     import time
-    from app.services.runs.streaming.bus import WorkerWakeupSubscription, notify_worker_wakeup
+    from app.services.runtime.streaming.bus import WorkerWakeupSubscription, notify_worker_wakeup
 
     async with WorkerWakeupSubscription(redis_enabled=False) as sub:
 
@@ -194,8 +194,12 @@ async def test_worker_wakeup_subscription_wakes_without_idle_sleep() -> None:
 async def test_drain_run_notifications_only_wakes_worker_on_claimable_events(tmp_path: Path) -> None:
     """验证普通流事件通知不会触发唤醒风暴，仅新排队/中断可恢复等信号按需唤醒 Worker。"""
     from sqlalchemy.ext.asyncio import async_sessionmaker
-    from app.services.runs.lifecycle import drain_run_notifications, queue_run_notification, queue_worker_wakeup
-    from app.services.runs.streaming.bus import WorkerWakeupSubscription
+    from app.services.runtime.lifecycle import (
+        drain_run_notifications,
+        queue_run_notification,
+        queue_worker_wakeup,
+    )
+    from app.services.runtime.streaming.bus import WorkerWakeupSubscription
 
     engine = create_test_sqlite_engine(tmp_path / "wakeup-filter.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
@@ -221,7 +225,7 @@ async def test_drain_run_notifications_only_wakes_worker_on_claimable_events(tmp
 async def test_worker_wakeup_subscription_single_redis_reader_loop(monkeypatch) -> None:
     """验证 Redis 模式下仅启动一条长驻后台 XREAD 协程，每次 wait 不反复新建/取消 XREAD 任务。"""
     import asyncio
-    from app.services.runs.streaming import bus
+    from app.services.runtime.streaming import bus
 
     class FakeAsyncRedis:
         def __init__(self) -> None:
@@ -279,10 +283,15 @@ async def test_batch_lease_manager_renews_without_version_bump_and_cancels_realt
     from app.core.enums.common import UserRole
     from app.models.auth import Admin
     from app.models.run import AgentRun
-    from app.services.runs.lifecycle import claim_run, create_run, drain_run_notifications, request_cancel
-    from app.services.runs.streaming.bus import WorkerWakeupSubscription
+    from app.services.runtime.attempts import claim_run
+    from app.services.runtime.lifecycle import (
+        create_run,
+        drain_run_notifications,
+        request_cancel,
+    )
+    from app.services.runtime.streaming.bus import WorkerWakeupSubscription
     from app.services.auth.tenants import enroll_tenant_member, ensure_default_tenant
-    from app.services.worker.lease import BatchLeaseManager
+    from app.services.worker.admission import BatchLeaseManager
 
     engine = create_test_sqlite_engine(tmp_path / "batch-lease.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
@@ -432,8 +441,9 @@ async def test_reconcile_expired_tool_bound_run_and_promote_artifacts(tmp_path: 
     from app.models.base import shanghai_now
     from app.models.run import AgentRun, RunStepSnapshot
     from app.services.artifacts.store import register_artifact_plugins
-    from app.services.harness.engine import execute_text_run
-    from app.services.runs.lifecycle import claim_run, create_run
+    from app.services.runtime.execution import execute_text_run
+    from app.services.runtime.attempts import claim_run
+    from app.services.runtime.lifecycle import create_run
     from app.services.worker.maintenance import reconcile_and_recover_expired_runs
     from tests.support.models import ScriptedChatModel
 
@@ -503,7 +513,7 @@ async def test_worker_runtime_two_phase_graceful_drain(tmp_path: Path) -> None:
     from sqlalchemy.ext.asyncio import async_sessionmaker
     from app.core.settings import AppSettings, WorkerSettings
     from app.models.run import RunWorkerHeartbeat
-    from app.services.worker.runtime import JobSpec, WorkerRuntime
+    from app.services.worker.scheduler import JobSpec, WorkerRuntime
 
     engine = create_test_sqlite_engine(tmp_path / "drain.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
@@ -560,7 +570,7 @@ async def test_worker_runtime_two_phase_graceful_drain(tmp_path: Path) -> None:
 @pytest.mark.anyio
 async def test_wakeup_channels_are_isolated_across_workloads() -> None:
     """验证独立 WakeupChannel 互不抢占信号：eval_queued 仅唤醒评测通道，session_run_created 仅唤醒运行通道。"""
-    from app.services.runs.streaming.bus import WorkerWakeupSubscription, notify_worker_wakeup
+    from app.services.runtime.streaming.bus import WorkerWakeupSubscription, notify_worker_wakeup
 
     async with WorkerWakeupSubscription(redis_enabled=False) as sub:
         run_ch = sub.channel(exclude_reasons={"eval_queued"})

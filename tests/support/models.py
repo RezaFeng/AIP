@@ -22,8 +22,14 @@ from pydantic_ai.usage import RequestUsage, RunUsage
 
 from app.core.enums.tool import RecoveryPolicy, ToolActionDomain, ToolAuthOutcome, ToolAuthReason, ToolEffect
 from app.services.providers.dialects import ProviderConnectionError
-from app.services.tools.authorization import ToolAuthorizationDecision, ToolDefinition
-from app.services.tools.registry import ResolvedToolset, ToolSpec, bind_tool_context, build_tool_spec, make_native_tool
+from app.services.auth.authorization import ToolAuthorizationDecision, ToolDefinition
+from app.services.tools.bindings import (
+    ResolvedToolset,
+    ToolSpec,
+    bind_tool_context,
+    build_tool_spec,
+    make_native_tool,
+)
 
 ReplyHandler = Callable[[list[ModelMessage], ModelSettings | None, ModelRequestParameters], ModelResponse | Awaitable[ModelResponse]]
 ScriptedReply = ModelResponse | BaseException | ReplyHandler

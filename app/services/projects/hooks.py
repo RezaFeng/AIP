@@ -16,6 +16,7 @@ from app.core.enums.artifact import ArtifactVisibility, WorkspaceFileSource
 from app.core.enums.common import MessageRole
 from app.core.enums.run import RunExecutionMode, RunState
 from app.core.enums.tool import ToolAuthReason
+from app.core.registry import PluginSlot
 from app.core.settings import ArtifactStorageSettings, CodeSandboxSettings
 from app.models.base import shanghai_now
 from app.models.project import Project, ProjectFile
@@ -54,17 +55,18 @@ from app.services.projects.tool_source import (
     ProjectToolSource,
     make_project_approval_preview_provider,
 )
-from app.services.runs.hooks import (
+from app.services.runtime.contracts import (
     ContextDocumentItem,
     RunContextContribution,
     register_run_completion_hook,
     register_run_context_provider,
     register_run_execution_policy,
 )
-from app.services.runs.lifecycle import TERMINAL_STATES, list_child_runs, queue_blackboard_revision
-from app.services.tools.approval import register_approval_preview_provider
-from app.services.tools.authorization import DomainExecutionFact, register_run_execution_fact_provider
-from app.services.tools.registry import register_tool_source
+from app.services.runtime.lifecycle import TERMINAL_STATES, queue_blackboard_revision
+from app.services.runtime.supervision import list_child_runs
+from app.services.auth.approvals import register_approval_preview_provider
+from app.services.auth.authorization import DomainExecutionFact, register_run_execution_fact_provider
+from app.services.tools.bindings import register_tool_source
 
 PROJECT_PLUGIN_NAME = "projects"
 
@@ -83,7 +85,9 @@ class ProjectSessionDigestUpdater(Protocol):
     ) -> None: ...
 
 
-_PROJECT_SESSION_DIGEST_UPDATER: ProjectSessionDigestUpdater | None = None
+_PROJECT_SESSION_DIGEST_UPDATER: PluginSlot[ProjectSessionDigestUpdater] = PluginSlot(
+    "projects.hooks.session_digest_updater"
+)
 _PROJECT_MAX_INPUT_BYTES: int = CodeSandboxSettings().max_input_bytes
 
 
@@ -99,14 +103,12 @@ def get_project_max_input_bytes() -> int:
 
 def register_project_session_digest_updater(updater: ProjectSessionDigestUpdater) -> None:
     """注册项目会话滚动摘要持久化回调（由会话域或启动装配层挂载 `update_session_reply_digest`）。"""
-    global _PROJECT_SESSION_DIGEST_UPDATER
-    _PROJECT_SESSION_DIGEST_UPDATER = updater
+    _PROJECT_SESSION_DIGEST_UPDATER.set(updater)
 
 
 def unregister_project_session_digest_updater() -> None:
     """注销项目会话滚动摘要持久化回调。"""
-    global _PROJECT_SESSION_DIGEST_UPDATER
-    _PROJECT_SESSION_DIGEST_UPDATER = None
+    _PROJECT_SESSION_DIGEST_UPDATER.clear()
 
 
 async def _load_project_peer_active_lines(
@@ -489,7 +491,8 @@ async def _project_run_completion_hook(
         source_type=source_type,
         ordered_runs=[*sync_children, run],
     )
-    if run.session_id and _PROJECT_SESSION_DIGEST_UPDATER is not None:
+    project_digest_updater = _PROJECT_SESSION_DIGEST_UPDATER.get()
+    if run.session_id and project_digest_updater is not None:
         msg_rows = (
             await db.execute(
                 select(AgentRunMessage.role, AgentRunMessage.content).where(
@@ -513,7 +516,7 @@ async def _project_run_completion_hook(
                 updated_at=completed_at,
             )
             reply_preview = " ".join(assistant_answer.strip().split())[:200] or None
-            await _PROJECT_SESSION_DIGEST_UPDATER(
+            await project_digest_updater(
                 db,
                 run.session_id,
                 reply_seq=None,

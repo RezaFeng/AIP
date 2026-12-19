@@ -29,16 +29,16 @@ from app.models.sandbox import SandboxLease
 from app.models.session import AgentSession
 from app.services.artifacts.access import resolve_sandbox_input_artifacts
 from app.services.artifacts.blob import write_bytes_blob
-from app.services.runs.lifecycle import claim_run, create_run
-from app.services.sandbox.bwrap import LocalBwrapBackend
-from app.services.sandbox.contract import (
-    ComputeInstanceStatus,
-    SandboxExecResult,
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.lifecycle import create_run
+from app.services.sandbox.backends.bwrap import LocalBwrapBackend
+from app.services.sandbox.compute import ComputeInstanceStatus, SandboxExecResult
+from app.services.sandbox.mounts import (
     SandboxSkillMount,
     resolve_mount_plan,
     scope_workspace_subpath,
 )
-from app.services.sandbox.sessions import (
+from app.services.sandbox.lifecycle import (
     SandboxSessionManager,
     destroy_scope_sandbox,
     prune_local_tool_directories,
@@ -48,7 +48,7 @@ from app.services.sandbox.sessions import (
 from app.services.sandbox.storage import FORK_MANIFEST_FILENAME, LocalPosixWorkspaceStorage, WorkspacePathLockRegistry
 from app.services.sandbox.workspace import SandboxWorkspaceBackend, SandboxWorkspaceCapability, wrap_run_workspace
 from app.services.tools.builtin.workspace import move_workspace_file_tool, publish_workspace_output_deliverables
-from app.services.tools.registry import ToolContext
+from app.services.tools.bindings import ToolContext
 from tests.support.artifacts import InMemorySandboxFiles
 from tests.support.models import invoke_tool
 from tests.support.v2 import create_test_sqlite_engine
@@ -103,7 +103,7 @@ class _CountingVolumeBackend:
 
     @property
     def capabilities(self):
-        from app.services.sandbox.contract import BackendCapabilities
+        from app.services.sandbox.mounts import BackendCapabilities
 
         return BackendCapabilities(
             backend_name=self.backend_name,

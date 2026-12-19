@@ -25,9 +25,9 @@ from app.services.memory.service import (
     resolve_run_access_plan,
     save_memory_from_run,
 )
-from app.services.runs.streaming.bus import notify_worker_wakeup
-from app.services.tools.authorization import ToolDefinition
-from app.services.tools.registry import (
+from app.services.runtime.streaming.bus import notify_worker_wakeup
+from app.services.auth.authorization import ToolDefinition
+from app.services.tools.bindings import (
     ToolCatalogEntry,
     ToolContext,
     ToolSourceContext,

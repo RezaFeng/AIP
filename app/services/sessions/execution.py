@@ -42,7 +42,7 @@ from app.services.artifacts.context import (
 )
 from app.services.projects.service import ProjectSummary, get_owned_project_summary, touch_project_activity
 from app.services.providers.availability import check_model_eligibility, effective_capabilities
-from app.services.runs.lifecycle import (
+from app.services.runtime.lifecycle import (
     TERMINAL_STATES,
     RunConflictError,
     SubmissionLookupStatus,
@@ -50,8 +50,8 @@ from app.services.runs.lifecycle import (
     get_event_seq,
     lookup_run_by_request_key,
 )
-from app.services.runs.queries import load_run_user_message_and_attachments
-from app.services.runs.streaming.bus import notify_run_event, notify_worker_wakeup
+from app.services.runtime.queries import load_run_user_message_and_attachments
+from app.services.runtime.streaming.bus import notify_run_event, notify_worker_wakeup
 from app.services.sessions.delegation import detach_delegation_for_new_main_run
 from app.services.sessions.inbox import INBOX_STATE_CLAIMED, INBOX_STATE_EXPIRED, INBOX_STATE_PENDING
 from app.services.sessions.service import (
@@ -61,7 +61,7 @@ from app.services.sessions.service import (
     validate_session_model,
 )
 from app.services.skills.bindings import snapshot_run_skills
-from app.services.tools.registry import snapshot_run_tools
+from app.services.tools.bindings import snapshot_run_tools
 
 
 def _auto_title(message: str) -> str:

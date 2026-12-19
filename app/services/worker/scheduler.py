@@ -25,10 +25,14 @@ from app.core.settings import (
 from app.core.tenant import unset_tenant_scope
 from app.db.session import create_control_plane_sessionmaker
 from app.models.run import AgentRun
-from app.services.runs.streaming.bus import ProviderInvalidateCallback, WakeupChannel, WorkerWakeupSubscription
-from app.services.tools.registry import ToolResolver
+from app.services.runtime.streaming.bus import (
+    ProviderInvalidateCallback,
+    WakeupChannel,
+    WorkerWakeupSubscription,
+)
+from app.services.tools.bindings import ToolResolver
 from app.services.worker.executor import dispatch_next_run, execute_claimed_run
-from app.services.worker.lease import BatchLeaseManager
+from app.services.worker.admission import BatchLeaseManager, ClaimedRun, DatabaseRunQueue, RunQueue
 from app.services.worker.maintenance import MaintenanceScheduler, MaintenanceTask
 from app.services.worker.monitor import (
     WorkerHeartbeatThread,
@@ -36,7 +40,6 @@ from app.services.worker.monitor import (
     stop_worker,
     touch_worker,
 )
-from app.services.worker.queue import ClaimedRun, DatabaseRunQueue, RunQueue
 
 
 def _atomic_write_text(path: Path, content: str) -> None:

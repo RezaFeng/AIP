@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 import json
 from typing import Any, Literal
 
-from app.core.enums.agent import AgentWorkspaceMode
+from app.core.enums.agent import AgentWorkspaceMode, resolve_effective_workspace_mode
 from app.core.enums.automation import AutomationApprovalPolicy
 from app.core.enums.mcp import McpApprovalConstraint
 from app.core.enums.run import RunCallKind
@@ -27,7 +27,6 @@ from app.core.enums.tool import (
 )
 from app.core.security import ExecutionPrincipal
 from app.core.settings import AppSettings
-from app.services.sandbox.contract import resolve_effective_workspace_mode
 
 HARD_APPROVAL_CONSTRAINTS: frozenset[str] = frozenset(
     {

@@ -34,13 +34,15 @@ from pydantic_ai.workspaces import (
 )
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.core.registry import PluginSlot
 from app.core.settings import AppSettings
 from app.models.run import AgentRun
 from app.services.artifacts.blob import open_blob_stream, read_blob
-from app.services.sandbox.contract import (
+from app.services.sandbox.compute import ComputeExecRequest
+from app.services.sandbox.lifecycle import ManagedSandboxHandle, SandboxSessionManager, resolve_sandbox_scope
+from app.services.sandbox.mounts import (
     MAX_WORKSPACE_TEXT_BYTES,
     BackendCapabilities,
-    ComputeExecRequest,
     IsolatedWorkspaceCommitResult,
     MountPlan,
     SandboxFileEntry,
@@ -51,7 +53,6 @@ from app.services.sandbox.contract import (
     normalize_workspace_relpath,
     resolve_mount_plan,
 )
-from app.services.sandbox.sessions import ManagedSandboxHandle, SandboxSessionManager, resolve_sandbox_scope
 from app.services.sandbox.storage import (
     LocalPosixWorkspaceStorage,
     StorageRoot,
@@ -68,38 +69,21 @@ _INPUT_STREAM_CHUNK_BYTES = 65536
 VirtualRoot = Literal["root", "workspace", "input", "skills"]
 AuthorityLevel = Literal["operator", "user", "none"]
 SkillAuthorityLoader = Callable[[AsyncSession, AgentRun], Awaitable[Mapping[str, AuthorityLevel]]]
-_SKILL_AUTHORITY_LOADER: SkillAuthorityLoader | None = None
-_WORKSPACE_REGISTRIES_FROZEN: bool = False
-
-
-def freeze_workspace_registries() -> None:
-    global _WORKSPACE_REGISTRIES_FROZEN
-    _WORKSPACE_REGISTRIES_FROZEN = True
-
-
-def unfreeze_workspace_registries() -> None:
-    global _WORKSPACE_REGISTRIES_FROZEN
-    _WORKSPACE_REGISTRIES_FROZEN = False
-
-
-def is_workspace_registries_frozen() -> bool:
-    return _WORKSPACE_REGISTRIES_FROZEN
+_SKILL_AUTHORITY_LOADER: PluginSlot[SkillAuthorityLoader] = PluginSlot("sandbox.workspace.skill_authority_loader")
 
 
 def register_skill_authority_loader(loader: SkillAuthorityLoader) -> None:
-    if _WORKSPACE_REGISTRIES_FROZEN:
-        raise RuntimeError("workspace registries are frozen")
-    global _SKILL_AUTHORITY_LOADER
-    _SKILL_AUTHORITY_LOADER = loader
+    _SKILL_AUTHORITY_LOADER.set(loader)
 
 
 async def resolve_run_skill_path_authority(
     db: AsyncSession,
     run: AgentRun,
 ) -> dict[str, AuthorityLevel]:
-    if _SKILL_AUTHORITY_LOADER is None:
+    loader = _SKILL_AUTHORITY_LOADER.get()
+    if loader is None:
         return {}
-    return dict(await _SKILL_AUTHORITY_LOADER(db, run))
+    return dict(await loader(db, run))
 
 
 _ROOT_PREFIXES: tuple[tuple[str, VirtualRoot], ...] = (

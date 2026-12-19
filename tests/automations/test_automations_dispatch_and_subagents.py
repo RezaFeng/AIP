@@ -26,11 +26,17 @@ from app.services.automations.dispatcher import (
     dispatch_due_automations,
 )
 from app.services.automations.service import AutomationApprovalPolicyStore
-from app.services.runs.interrupts import persist_interrupt
-from app.services.runs.lifecycle import claim_run, complete_run, fail_run, request_cancel, transition_run_state, attempt_from_run
+from app.services.runtime.interrupts import persist_interrupt
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.finalization import complete_run, fail_run
+from app.services.runtime.lifecycle import (
+    request_cancel,
+    transition_run_state,
+    attempt_from_run,
+)
 from app.services.sessions.delegation import _spawn_child_run
-from app.services.tools.assembly import _NativeAskUserToolSource
-from app.services.tools.registry import ToolSourceContext
+from app.services.tools.execution import _NativeAskUserToolSource
+from app.services.tools.bindings import ToolSourceContext
 from tests.support.v2 import v2_test_env
 
 

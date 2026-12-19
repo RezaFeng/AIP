@@ -39,7 +39,7 @@ from app.services.artifacts.access import load_accessible_artifacts_by_ids
 from app.services.artifacts.codecs import ArtifactError
 from app.services.artifacts.context import uploaded_artifacts
 from app.services.artifacts.store import save_deliverable_text
-from app.services.runs.lifecycle import (
+from app.services.runtime.lifecycle import (
     TERMINAL_STATES,
     PostCommitSignals,
     RunConflictError,
@@ -50,10 +50,10 @@ from app.services.runs.lifecycle import (
     queue_worker_wakeup,
     request_cancel,
 )
-from app.services.runs.queries import load_run_user_message_and_attachments
-from app.services.runs.streaming.sse import bump_blackboard_revision
-from app.services.tools.authorization import ToolDefinition
-from app.services.tools.registry import (
+from app.services.runtime.queries import load_run_user_message_and_attachments
+from app.services.runtime.streaming.sse import bump_blackboard_revision
+from app.services.auth.authorization import ToolDefinition
+from app.services.tools.bindings import (
     ToolCatalogEntry,
     ToolContext,
     ToolSpec,

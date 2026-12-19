@@ -24,13 +24,13 @@ from app.core.settings import ArtifactStorageSettings
 from app.core.tenant import tenant_scope
 from app.models.base import shanghai_now
 from app.models.run import RunStepSnapshot, ThreadMessageChunk
-from app.services.harness.context import (
+from app.services.runtime.steps import (
     HarnessState,
     fork_checkpoint_state,
     load_snapshot_messages,
     save_step_snapshot,
 )
-from app.services.runs.lifecycle import create_run
+from app.services.runtime.lifecycle import create_run
 from app.services.worker import maintenance as maint_module
 from app.services.worker.maintenance import (
     load_snapshot_prune_cursor,

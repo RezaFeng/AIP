@@ -14,11 +14,9 @@ from app.core.enums.tool import BuiltinCapability, RecoveryPolicy, ToolActionDom
 from app.core.settings import AppSettings
 from app.models.run import AgentRun
 from app.services.artifacts.access import normalize_extra_input_ids
-from app.services.sandbox.contract import ComputeExecRequest, SandboxConfigurationError, SandboxExecutionError
-from app.services.tools.authorization import ToolDefinition
-from app.services.tools.builtin.workspace import is_readonly_workspace_run, resolve_tool_mount_plan
-from app.services.tools.execution import effective_tool_timeout
-from app.services.tools.registry import (
+from app.services.auth.delegation import ToolDefinition
+from app.services.sandbox.compute import ComputeExecRequest, SandboxConfigurationError, SandboxExecutionError
+from app.services.tools.bindings import (
     ToolCatalogEntry,
     ToolContext,
     ToolSourceContext,
@@ -27,6 +25,8 @@ from app.services.tools.registry import (
     make_native_tool,
     supports_tools,
 )
+from app.services.tools.builtin.workspace import is_readonly_workspace_run, resolve_tool_mount_plan
+from app.services.tools.definitions import effective_tool_timeout
 
 _EXECUTE_PYTHON_ENTRY = ToolCatalogEntry(
     model_name="execute_python",

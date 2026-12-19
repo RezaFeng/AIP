@@ -45,23 +45,23 @@ from app.schemas.blackboard import (
     render_blackboard_topics_markdown,
     safe_interrupt_kind,
 )
-from app.services.runs.events import append_ag_ui_events
-from app.services.runs.hooks import (
+from app.services.runtime.attempts import append_ag_ui_events
+from app.services.runtime.contracts import (
     iter_run_blackboard_providers,
     iter_run_context_providers,
     register_run_blackboard_provider,
     unregister_run_blackboard_provider,
 )
-from app.services.runs.lifecycle import (
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.finalization import complete_run
+from app.services.runtime.lifecycle import (
     attempt_from_run,
-    claim_run,
-    complete_run,
     create_run,
-    record_run_usage,
     transition_run_state,
 )
-from app.services.runs.streaming.bus import notify_run_event
-from app.services.runs.streaming.sse import (
+from app.services.runtime.steps import record_run_usage
+from app.services.runtime.streaming.bus import notify_run_event
+from app.services.runtime.streaming.sse import (
     bump_blackboard_revision,
     get_blackboard_revision,
     register_blackboard_revision_hooks,

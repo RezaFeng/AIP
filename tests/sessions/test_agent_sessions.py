@@ -11,7 +11,7 @@ from app.core.enums.common import UserRole
 from app.core.enums.tool import SessionApprovalMode
 from app.core.tenant import tenant_scope
 from app.models.session import AgentSession
-from app.services.harness.engine import execute_text_run
+from app.services.runtime.execution import execute_text_run
 from app.services.sessions import protocol as session_protocol
 from tests.support.ag_ui import _submission_stream
 from tests.support.models import ScriptedChatModel, ai_text

@@ -55,7 +55,7 @@ from app.services.memory.service import (
 )
 from app.services.memory.tool_source import MemoryToolSource
 from app.services.projects.service import register_project_archive_listener, register_project_delete_listener
-from app.services.runs.hooks import (
+from app.services.runtime.contracts import (
     RunSourceRecord,
     register_run_source_extraction_listener,
     register_run_state_listener,
@@ -64,8 +64,8 @@ from app.services.runs.hooks import (
     unregister_run_state_listener,
     unregister_wire_request_enricher,
 )
-from app.services.runs.interrupts import format_ask_user_resolution_text
-from app.services.runs.lifecycle import TERMINAL_STATES, queue_worker_wakeup
+from app.services.runtime.interrupts import format_ask_user_resolution_text
+from app.services.runtime.lifecycle import TERMINAL_STATES, queue_worker_wakeup
 from app.services.spaces.timeline import (
     load_space_messages_by_ids,
     register_space_lifecycle_listener,
@@ -75,7 +75,7 @@ from app.services.spaces.timeline import (
     unregister_space_message_created_listener,
     unregister_space_message_withdrawn_listener,
 )
-from app.services.tools.registry import register_tool_source, unregister_tool_source
+from app.services.tools.bindings import register_tool_source, unregister_tool_source
 
 MEMORY_PLUGIN_NAME = "memory"
 

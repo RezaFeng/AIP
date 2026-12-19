@@ -36,9 +36,13 @@ from app.services.artifacts.store import (
     read_artifact_slice,
     stage_generated_artifact,
 )
-from app.services.runs.lifecycle import AttemptRef, acknowledge_cancel, request_cancel
-from app.services.sandbox.bwrap import LocalBwrapBackend
-from app.services.sandbox.sessions import SandboxSessionManager
+from app.services.runtime.lifecycle import (
+    AttemptRef,
+    acknowledge_cancel,
+    request_cancel,
+)
+from app.services.sandbox.backends.bwrap import LocalBwrapBackend
+from app.services.sandbox.lifecycle import SandboxSessionManager
 from app.services.sandbox.workspace import SandboxWorkspaceBackend, SandboxWorkspaceCapability, wrap_run_workspace
 from app.services.tools.builtin.workspace import publish_workspace_output_deliverables
 from tests.support.artifacts import parse_presigned_s3_url, put_presigned_upload

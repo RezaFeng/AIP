@@ -44,7 +44,9 @@ from app.services.artifacts.store import (
     prune_artifacts,
     stage_generated_artifact,
 )
-from app.services.runs.lifecycle import claim_run, complete_run, create_run, attempt_from_run
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.finalization import complete_run
+from app.services.runtime.lifecycle import create_run, attempt_from_run
 from tests.support.artifacts import save_test_upload as save_upload, seed_ready_generated_artifact as publish_generated_artifact
 from tests.support.s3 import ORIGINAL_GET_S3_CLIENT, InMemoryS3Client
 from tests.support.v2 import create_test_sqlite_engine

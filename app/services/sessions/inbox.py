@@ -39,8 +39,11 @@ from app.services.agents.service import (
     resolve_direct_agent_workspace_mode,
 )
 from app.services.projects.service import get_owned_project_summary
-from app.services.runs.hooks import register_run_inbox_ack_provider, register_run_inbox_delivery_provider
-from app.services.runs.lifecycle import (
+from app.services.runtime.contracts import (
+    register_run_inbox_ack_provider,
+    register_run_inbox_delivery_provider,
+)
+from app.services.runtime.lifecycle import (
     TERMINAL_STATES,
     PostCommitSignals,
     RunConflictError,
@@ -51,10 +54,10 @@ from app.services.runs.lifecycle import (
     queue_run_notification,
     queue_worker_wakeup,
 )
-from app.services.runs.streaming.sse import bump_blackboard_revision
+from app.services.runtime.streaming.sse import bump_blackboard_revision
 from app.services.sessions.service import effective_session_model, is_delegated_subagent_run, validate_session_model
 from app.services.skills.bindings import snapshot_run_skills
-from app.services.tools.registry import snapshot_run_tools
+from app.services.tools.bindings import snapshot_run_tools
 
 SESSION_INBOX_WAKEUP_REASON = "session_inbox_due"
 INBOX_PLUGIN_NAME = "sessions_inbox"

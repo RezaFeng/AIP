@@ -18,11 +18,13 @@ from app.core.security import utc_now
 from app.models.auth import Admin, AuthSession
 from app.models.run import AgentRun, RunInterrupt, RunStepSnapshot
 from app.services.artifacts.store import stage_generated_artifact
-from app.services.harness.engine import execute_text_run
-from app.services.runs.interrupts import persist_interrupt
-from app.services.runs.lifecycle import claim_run, complete_run, create_run, attempt_from_run
-import app.services.runs.streaming.bus as bus_module
-import app.services.runs.streaming.sse as sse_module
+from app.services.runtime.execution import execute_text_run
+from app.services.runtime.interrupts import persist_interrupt
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.finalization import complete_run
+from app.services.runtime.lifecycle import create_run, attempt_from_run
+import app.services.runtime.streaming.bus as bus_module
+import app.services.runtime.streaming.sse as sse_module
 from tests.support.ag_ui import VALIDATOR, extract_protocol_frames, parse_sse_frames
 from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls, extract_all_text, make_test_tool, resolved_toolset
 from tests.support.v2 import TestUserSpec, v2_test_env
@@ -433,8 +435,11 @@ async def test_complete_run_refusal_summary_reports_real_tool_call_count_and_pur
     import app.core.enums.tool as tool_enums
     from app.core.enums.run import InterruptKind, RunCallFailure, RunEventType
     from app.models.run import AgentRunMessage
-    from app.services.runs.interrupts import persist_interrupt, resolve_interrupt
-    from app.services.runs.lifecycle import claim_run, complete_run, create_run, fail_run, record_run_usage
+    from app.services.runtime.interrupts import persist_interrupt, resolve_interrupt
+    from app.services.runtime.attempts import claim_run
+    from app.services.runtime.finalization import complete_run, fail_run
+    from app.services.runtime.lifecycle import create_run
+    from app.services.runtime.steps import record_run_usage
 
     # 已删除的死枚举与脚本枚举不得存在
     assert not hasattr(tool_enums, "ScriptLanguage")

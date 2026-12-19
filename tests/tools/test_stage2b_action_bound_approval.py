@@ -31,20 +31,26 @@ from app.models.mcp import McpConnection, McpConnectionTool, RunMcpTool
 from app.models.project import Project
 from app.models.run import AgentRun, RunInterrupt
 from app.models.session import AgentSession
-from app.services.harness.engine import execute_text_run
+from app.services.runtime.execution import execute_text_run
 from app.services.mcp.tool_source import mcp_session_grant_token
-from app.services.runs.interrupts import persist_interrupt, resolve_interrupt
-from app.services.runs.lifecycle import RunConflictError, attempt_from_run, claim_run, create_run, request_cancel
-from app.services.tools.approval import (
+from app.services.runtime.interrupts import persist_interrupt, resolve_interrupt
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.lifecycle import (
+    RunConflictError,
+    attempt_from_run,
+    create_run,
+    request_cancel,
+)
+from app.services.auth.approvals import (
     ApprovedActionEvidence,
     allowed_session_tools,
     build_action_binding_payload,
     canonicalize_tool_arguments,
     verify_action_approval_evidence,
 )
-from app.services.tools.authorization import ToolAuthorizationDecision, ToolDefinition
-from app.services.tools.call_runner import run_governed_tool_call
-from app.services.tools.registry import build_tool_spec
+from app.services.auth.authorization import ToolAuthorizationDecision, ToolDefinition
+from app.services.tools.invocation import run_governed_tool_call
+from app.services.tools.bindings import build_tool_spec
 from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls, make_test_tool, resolved_toolset
 from tests.support.v2 import TestUserSpec, v2_test_env
 

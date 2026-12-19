@@ -33,8 +33,10 @@ from app.services.artifacts.store import (
     list_run_ready_deliverables_by_source,
     stage_generated_artifact_from_path,
 )
+from app.services.auth.delegation import ToolDefinition
 from app.services.providers.availability import effective_capabilities
-from app.services.sandbox.contract import (
+from app.services.sandbox.lifecycle import SandboxSessionManager, resolve_sandbox_scope
+from app.services.sandbox.mounts import (
     MAX_WORKSPACE_IMAGE_BYTES,
     MountPlan,
     SandboxExecutionError,
@@ -42,15 +44,13 @@ from app.services.sandbox.contract import (
     resolve_effective_workspace_mode,
     resolve_mount_plan,
 )
-from app.services.sandbox.sessions import SandboxSessionManager, resolve_sandbox_scope
 from app.services.sandbox.workspace import (
     SandboxWorkspaceBackend,
     SandboxWorkspaceCapability,
     resolve_run_skill_path_authority,
     wrap_run_workspace,
 )
-from app.services.tools.authorization import ToolDefinition
-from app.services.tools.registry import (
+from app.services.tools.bindings import (
     ToolCatalogEntry,
     ToolContext,
     ToolSourceContext,

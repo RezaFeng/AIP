@@ -27,30 +27,37 @@ from app.models.base import Base
 from app.models.mcp import McpConnection, McpUserCredential, RunMcpTool
 from app.models.run import AgentRun, RunInterrupt, RunToolAction
 from app.models.session import AgentSession
-from app.services.harness.engine import execute_text_run
-from app.services.harness.loop import CursorPhase, HarnessState, StepCursor
-from app.services.harness.context import save_step_snapshot
+from app.services.runtime.execution import execute_text_run
+from app.services.runtime.steps import (
+    CursorPhase,
+    HarnessState,
+    StepCursor,
+)
+from app.services.runtime.steps import save_step_snapshot
 from app.services.mcp.tool_source import build_mcp_credential_ref, mcp_session_grant_token
-from app.services.runs.interrupts import resolve_interrupt
-from app.services.runs.lifecycle import (
+from app.services.runtime.interrupts import resolve_interrupt
+from app.services.runtime.attempts import claim_run, initialize_root_budget, load_root_budget_tracker
+from app.services.runtime.lifecycle import (
     RunConflictError,
     attempt_from_run,
-    claim_run,
-    commit_run_step,
     create_run,
-    initialize_root_budget,
-    load_root_budget_tracker,
     request_cancel,
 )
-from app.services.runs.tool_actions import (
+from app.services.runtime.steps import commit_run_step
+from app.services.tools.invocation import (
     PlannedToolActionInput,
     acquire_action_dispatch,
     list_run_unresolved_actions,
     prepare_planned_tool_actions,
 )
-from app.services.tools.approval import canonicalize_tool_arguments, is_session_tool_allowed, prepare_session_grant, save_session_grant
+from app.services.auth.approvals import (
+    canonicalize_tool_arguments,
+    is_session_tool_allowed,
+    prepare_session_grant,
+    save_session_grant,
+)
 from app.services.tools.builtin.code_execution import CodeExecutionToolSource
-from app.services.tools.registry import ToolSourceContext
+from app.services.tools.bindings import ToolSourceContext
 from tests.support.models import ScriptedChatModel, make_test_tool, resolved_toolset
 from tests.support.v2 import create_test_sqlite_engine
 
@@ -236,7 +243,7 @@ async def test_2_p1_02_write_mode_execute_python_is_manual_and_failover_never_do
             run_id = run.id
             await db.flush()
             src = CodeExecutionToolSource()
-            from app.services.tools.authorization import resolve_run_policy_facts
+            from app.services.auth.authorization import resolve_run_policy_facts
 
             ctx = ToolSourceContext(
                 sessions=sessions,

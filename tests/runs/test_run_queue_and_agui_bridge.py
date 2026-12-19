@@ -29,31 +29,30 @@ from app.models.auth import Admin
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, AgentRunEventSequence, AgentRunMessage, RunInterrupt
-from app.services.runs import hooks as run_hooks
-from app.services.runs.hooks import (
+from app.services.runtime import contracts as run_hooks
+from app.services.runtime.contracts import (
     register_run_claim_guard,
     register_run_dispatch_filter,
     register_run_state_listener,
 )
-from app.services.runs.interrupts import persist_interrupt, resolve_interrupt
-from app.services.runs.lifecycle import (
+from app.services.runtime.interrupts import persist_interrupt, resolve_interrupt
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.finalization import complete_run, fail_run
+from app.services.runtime.lifecycle import (
     attempt_from_run,
     RunConflictError,
-    claim_run,
-    complete_run,
     create_run,
-    fail_run,
     request_cancel,
     resume_interrupted_run,
 )
-from app.services.runs.streaming.ag_ui import (
+from app.services.runtime.streaming.ag_ui import (
     AGUIEventBridge,
     load_ag_ui_frames,
     register_ag_ui_delivery_hook,
 )
 from app.services.sessions.delegation import register_delegation_plugins, set_max_parallel_subagents
 from app.services.sessions.execution import create_session_run
-from app.services.worker.queue import DatabaseRunQueue, claim_next_run
+from app.services.worker.admission import DatabaseRunQueue, claim_next_run
 from tests.support.ag_ui import validate_frames
 from tests.support.v2 import create_test_sqlite_engine
 
@@ -176,7 +175,7 @@ async def test_database_run_queue_batch_order_affinity_and_policy(tmp_path: Path
             ]
             assert await queue.claim_batch(2, include_approved=True) == []
         finally:
-            run_hooks._RUN_DISPATCH_FILTERS.pop("test_block_owner_2", None)
+            run_hooks.unregister_run_dispatch_filter("test_block_owner_2")
     finally:
         await engine.dispose()
 
@@ -284,9 +283,9 @@ async def test_custom_run_hooks_intercept_lifecycle_and_dispatch(tmp_path: Path)
         assert (kept.id, RunState.INTERRUPTED) in seen_states
         assert skipped.id != kept.id
     finally:
-        run_hooks._RUN_CLAIM_GUARDS.pop("test_custom", None)
-        run_hooks._RUN_STATE_LISTENERS.pop("test_custom", None)
-        run_hooks._RUN_DISPATCH_FILTERS.pop("test_custom", None)
+        run_hooks.unregister_run_claim_guard("test_custom")
+        run_hooks.unregister_run_state_listener("test_custom")
+        run_hooks.unregister_run_dispatch_filter("test_custom")
         await engine.dispose()
 
 

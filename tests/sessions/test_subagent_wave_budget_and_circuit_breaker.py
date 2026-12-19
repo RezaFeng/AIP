@@ -28,12 +28,12 @@ from app.core.enums.tool import BuiltinCapability
 from app.models.base import shanghai_now
 from app.models.run import AgentRun, RunInterrupt
 from app.models.session import AgentSession, SessionInboxEvent
-from app.services.runs.interrupts import persist_interrupt
-from app.services.runs.lifecycle import (
+from app.services.runtime.interrupts import persist_interrupt
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.finalization import complete_run
+from app.services.runtime.lifecycle import (
     attempt_from_run,
     RunConflictError,
-    claim_run,
-    complete_run,
     create_run,
     request_cancel_by_system,
     transition_run_state,
@@ -70,8 +70,8 @@ from app.services.sessions.subagent_tools import (
     DelegateToAgentIn,
     MapSubagentsIn,
 )
-from app.services.tools.registry import ToolContext
-from app.services.worker.queue import (
+from app.services.tools.bindings import ToolContext
+from app.services.worker.admission import (
     DatabaseRunQueue,
     claim_next_run,
     subagent_slot_container_key,

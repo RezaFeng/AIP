@@ -30,14 +30,14 @@ from app.schemas.run import (
     ToolReconciliationResolveIn,
 )
 from app.services.artifacts.store import list_run_generated_artifacts
-from app.services.runs.interrupts import (
+from app.services.runtime.interrupts import (
     get_visible_run_interrupt_output,
     interrupt_output,
     list_visible_run_interrupts_output,
     resolve_external_event_interrupt,
     resolve_interrupt_by_id,
 )
-from app.services.runs.lifecycle import (
+from app.services.runtime.lifecycle import (
     RunConflictError,
     RunNotFoundError,
     TERMINAL_STATES,
@@ -47,14 +47,18 @@ from app.services.runs.lifecycle import (
     request_cancel,
     update_queued_run_by_actor,
 )
-from app.services.runs.queries import (
+from app.services.runtime.queries import (
     extract_evaluation_sample,
     list_run_children_with_interrupts,
     list_run_steps,
     list_user_runs,
     read_run_detail,
 )
-from app.services.runs.streaming.sse import build_run_stream, bump_blackboard_revision, get_authorized_run
+from app.services.runtime.streaming.sse import (
+    build_run_stream,
+    bump_blackboard_revision,
+    get_authorized_run,
+)
 from app.services.sessions.service import fork_run_step_from_snapshot
 
 router = APIRouter(prefix="/runs", tags=["runs"])

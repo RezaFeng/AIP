@@ -167,6 +167,33 @@ class ContextVisibilityScope:
 
 
 @dataclass(frozen=True, slots=True)
+class ContextDocumentItem:
+    """运行上下文贡献的单条文档片段（纯值对象，供 harness 与 runtime 零耦合共享）。"""
+
+    source: str
+    content: str
+    title: str | None = None
+    metadata: dict[str, object] | None = None
+    fragment_id: str | None = None
+    source_version: str | None = None
+    visibility_scope: str | None = None
+    layer: str | None = None
+    estimated_tokens: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RunContextContribution:
+    """领域上下文提供方返回的分组不可信参考文档贡献。"""
+
+    header: str
+    documents: tuple[ContextDocumentItem, ...]
+    guidance: str | None = None
+    layer: str = "L4"
+    visibility_scope: str | None = None
+    source_version: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ContextFragment:
     """统一上下文来源片段契约：携带稳定 ID、可见范围、来源版本与估算成本。"""
 

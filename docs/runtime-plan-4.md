@@ -12,7 +12,7 @@
 
 ## 4A · 把 SDK 节点限制在一个适配器内
 
-**依赖 2D**。`app/services/harness/loop.py` 的 `run_harness_loop` 从 1171 行开始，模型事件、工具流、审批恢复、快照交错，1570 行读取 `node._next_node`。从 `app/services/harness/engine.py` 追到 `app/services/tools/call_runner.py` 和 `app/services/providers/gateway.py`。先画出当前每个 SDK 回调实际产生副作用的位置。
+**依赖 2D**。`app/services/runtime/steps.py` 的 `run_harness_loop` 从 1171 行开始，模型事件、工具流、审批恢复、快照交错，1570 行读取 `node._next_node`。从 `app/services/runtime/execution.py` 追到 `app/services/tools/invocation.py` 和 `app/services/providers/gateway.py`。先画出当前每个 SDK 回调实际产生副作用的位置。
 
 - [x] 在 Harness 领域内做最小 `AgentDriver`。一次推进接收已提交游标、原生消息、允许展示的工具定义、剩余预算及本次输入。产出 `StepDecision`，按请求模型、请求工具、等待、提议完成、终止区分。保留原生消息部分、调用 ID、用量和错误类型。流式文本只是预览，终态由 1D 写入。
 - [x] 先以录制的脱敏序列替换节点分支。优先采用 SDK 公开迭代或延迟工具接口。若当前固定版本缺少公开能力，私有访问只保留在适配器内一处，缺失即返回可诊断错误，附版本契约测试。禁止从拼接文本猜测下一步。
@@ -53,11 +53,11 @@
 
 ## 4D · 在认领和派发边界执行容量规则
 
-**依赖 1A、4C**。`app/services/worker/queue.py` 的 `subagent_slot_container_key` 和 `delegation.py` 的 `subagent_slot_key` 表达相近作用域。`guard_subagent_claim_slot` 已执行最终检查。`app/services/automations/dispatcher.py` 中定时、两种手动和 Webhook 入口检查条件不同，971 行计数与随后的派发之间需要并发验证。
+**依赖 1A、4C**。`app/services/worker/admission.py` 的 `subagent_slot_container_key` 和 `delegation.py` 的 `subagent_slot_key` 表达相近作用域。`guard_subagent_claim_slot` 已执行最终检查。`app/services/automations/dispatcher.py` 中定时、两种手动和 Webhook 入口检查条件不同，971 行计数与随后的派发之间需要并发验证。
 
 - [x] 将作用域计算和占用状态集合各收口一次。候选排序可使用近似快照，最终判断在 1B 认领事务内重读。保留已有 PG 槽位保护。列出所有获取锁的路径，统一按作用域从大到小、同层按稳定 ID 排序，避免先锁 Run 再反向锁容器。SQLite 单独验证可支持的串行语义。
 - [x] 分开执行槽、模型和工具瞬时并发、根任务累计消耗。执行槽随等待、终态和租约接管结算，外部调用结束释放并发。累计步数、调用次数和消耗跨 Attempt 保留。并行子任务先预留上限再按操作身份结算，未知调用保留待核对额度。复用 `app/core/concurrency.py`，明确哪些限制仅在进程内有效。
-- [x] `app/services/worker/runtime.py` 管理拉取、排空和维护节奏，`app/services/worker/executor.py` 管理一次执行，`app/services/worker/lease.py` 负责续期，`app/services/worker/monitor.py` 只提交超时观测。统一交由 1B、1D 判断执行权和终态。停机先停认领，再限时排空和交还，避免关闭资源后回调继续写入。
+- [x] `app/services/worker/scheduler.py` 管理拉取、排空和维护节奏，`app/services/worker/executor.py` 管理一次执行，`app/services/worker/admission.py` 负责续期，`app/services/worker/monitor.py` 只提交超时观测。统一交由 1B、1D 判断执行权和终态。停机先停认领，再限时排空和交还，避免关闭资源后回调继续写入。
 - [x] 所有自动化入口共用短事务。按自动化身份串行化准入，锁内先复查 1A 重送，再检查重叠策略、计数并保存派发与 Run。锁外做签名、解析和外部 I/O。保留定时重叠跳过、复用会话繁忙 409 和 Webhook 限额 429。手动新会话是否共享同一限额需在实现 PR 写明对已有调用方的影响，单独确认行为变更。
 
 **验收与回退**　在 PG 用屏障同步两个 Worker 和不同投递键，剩一槽时至多成功一次，同键重送返回原派发。验证不同租户不互阻、父等待释放后子可运行、持续高优先级到达下的排队时间、Worker 停机时续期和旧写拒绝。提交锁等待、队列年龄、利用率和预算差异。出现争用先降低拉取并发，保留最终准入检查和累计消耗记录。

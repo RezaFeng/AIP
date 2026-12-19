@@ -32,13 +32,15 @@ from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage, Ru
 from app.models.session import AgentSession, SessionInboxEvent
 from app.schemas.run import RunOut
 from app.schemas.task_list import TaskListSnapshotOut, prepare_inherited_task_list
-from app.services.runs.interrupts import (
+from app.services.runtime.interrupts import (
     interrupt_output,
     persist_interrupt,
     resolve_due_timer_interrupts,
 )
-from app.services.runs.lifecycle import claim_run, complete_run, create_run, attempt_from_run
-from app.services.tools.execution import ToolArgumentsError
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.finalization import complete_run
+from app.services.runtime.lifecycle import create_run, attempt_from_run
+from app.services.tools.definitions import ToolArgumentsError
 from app.services.sessions.delegation import (
     DELEGATE_TO_AGENT_TOOL,
     MAP_SUBAGENTS_TOOL,
@@ -71,12 +73,12 @@ from app.services.sessions.workspace_tasks import (
     _make_dispatch_workspace_task_tool,
     register_workspace_task_plugins,
 )
-from app.services.tools.assembly import (
+from app.services.tools.execution import (
     PLANNING_TOOL_DESCRIPTIONS,
     RunPlanStore,
     make_sleep_execution_tool,
 )
-from app.services.tools.registry import ToolContext, format_deferred_resume_result
+from app.services.tools.bindings import ToolContext, format_deferred_resume_result
 from tests.sessions._helpers import session_test_env
 from tests.support.models import invoke_tool
 from tests.support.v2 import TestUserSpec, v2_test_env

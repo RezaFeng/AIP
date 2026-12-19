@@ -34,7 +34,7 @@ from app.services.mcp.connections import (
     unbind_connection_user,
     update_owned_connection,
 )
-from app.services.runs.lifecycle import drain_run_notifications
+from app.services.runtime.lifecycle import drain_run_notifications
 
 router = APIRouter(prefix="/mcp-connections", tags=["mcp-connections"])
 

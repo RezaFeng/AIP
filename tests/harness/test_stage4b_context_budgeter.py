@@ -32,8 +32,8 @@ from app.core.enums.run import RunState
 from app.core.settings import AppSettings
 from app.models.run import AgentRun
 from app.services.harness.context import assemble_model_request_context
-from app.services.harness.engine import execute_text_run
-from app.services.runs.lifecycle import create_run, enqueue_run_steering
+from app.services.runtime.execution import execute_text_run
+from app.services.runtime.lifecycle import create_run, enqueue_run_steering
 from tests.support.models import ScriptedChatModel, extract_all_text
 from tests.support.v2 import TestUserSpec, v2_test_env
 

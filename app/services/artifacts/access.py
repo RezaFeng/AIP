@@ -17,6 +17,7 @@ from app.core.enums.run import RunState
 from app.core.settings import ArtifactStorageSettings
 from app.core.tenant import require_current_tenant_id
 from app.models.agent import AgentConfig
+from app.core.registry import PluginRegistry
 from app.models.artifact import Artifact
 from app.models.base import shanghai_now
 from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage
@@ -33,59 +34,33 @@ _ScopedItemT = TypeVar("_ScopedItemT")
 ArtifactAccessProvider = Callable[[AsyncSession, int, Sequence[str]], Awaitable[set[str]]]
 RunArtifactAccessProvider = Callable[[AsyncSession, AgentRun, int], Awaitable[bool | None]]
 ScopedArtifactIdsProvider = Callable[[AsyncSession, AgentRun], Awaitable[list[str] | None]]
-_ARTIFACT_ACCESS_PROVIDERS: dict[str, ArtifactAccessProvider] = {}
-_RUN_ARTIFACT_ACCESS_PROVIDERS: dict[str, RunArtifactAccessProvider] = {}
-_SCOPED_ARTIFACT_IDS_PROVIDERS: dict[str, ScopedArtifactIdsProvider] = {}
-_ACCESS_REGISTRIES_FROZEN: bool = False
-
-
-def _assert_access_registries_mutable() -> None:
-    if _ACCESS_REGISTRIES_FROZEN:
-        raise RuntimeError("artifact access registries are frozen")
-
-
-def freeze_artifact_access_registries() -> None:
-    global _ACCESS_REGISTRIES_FROZEN
-    _ACCESS_REGISTRIES_FROZEN = True
-
-
-def unfreeze_artifact_access_registries() -> None:
-    global _ACCESS_REGISTRIES_FROZEN
-    _ACCESS_REGISTRIES_FROZEN = False
-
-
-def is_artifact_access_registries_frozen() -> bool:
-    return _ACCESS_REGISTRIES_FROZEN
+_ARTIFACT_ACCESS_PROVIDERS: PluginRegistry[str, ArtifactAccessProvider] = PluginRegistry("artifacts.access.artifact_access_providers")
+_RUN_ARTIFACT_ACCESS_PROVIDERS: PluginRegistry[str, RunArtifactAccessProvider] = PluginRegistry("artifacts.access.run_artifact_access_providers")
+_SCOPED_ARTIFACT_IDS_PROVIDERS: PluginRegistry[str, ScopedArtifactIdsProvider] = PluginRegistry("artifacts.access.scoped_artifact_ids_providers")
 
 
 def register_artifact_access_provider(name: str, provider: ArtifactAccessProvider) -> None:
-    _assert_access_registries_mutable()
-    _ARTIFACT_ACCESS_PROVIDERS[name] = provider
+    _ARTIFACT_ACCESS_PROVIDERS.register(name, provider)
 
 
 def unregister_artifact_access_provider(name: str) -> None:
-    _assert_access_registries_mutable()
-    _ARTIFACT_ACCESS_PROVIDERS.pop(name, None)
+    _ARTIFACT_ACCESS_PROVIDERS.unregister(name)
 
 
 def register_run_artifact_access_provider(name: str, provider: RunArtifactAccessProvider) -> None:
-    _assert_access_registries_mutable()
-    _RUN_ARTIFACT_ACCESS_PROVIDERS[name] = provider
+    _RUN_ARTIFACT_ACCESS_PROVIDERS.register(name, provider)
 
 
 def unregister_run_artifact_access_provider(name: str) -> None:
-    _assert_access_registries_mutable()
-    _RUN_ARTIFACT_ACCESS_PROVIDERS.pop(name, None)
+    _RUN_ARTIFACT_ACCESS_PROVIDERS.unregister(name)
 
 
 def register_scoped_artifact_ids_provider(name: str, provider: ScopedArtifactIdsProvider) -> None:
-    _assert_access_registries_mutable()
-    _SCOPED_ARTIFACT_IDS_PROVIDERS[name] = provider
+    _SCOPED_ARTIFACT_IDS_PROVIDERS.register(name, provider)
 
 
 def unregister_scoped_artifact_ids_provider(name: str) -> None:
-    _assert_access_registries_mutable()
-    _SCOPED_ARTIFACT_IDS_PROVIDERS.pop(name, None)
+    _SCOPED_ARTIFACT_IDS_PROVIDERS.unregister(name)
 
 
 async def load_scoped_artifact_ids(db: AsyncSession, run: AgentRun) -> list[str] | None:

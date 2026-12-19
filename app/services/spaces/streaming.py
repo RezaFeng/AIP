@@ -17,8 +17,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.custom_exception import CustomException
 from app.models.auth import Admin
 from app.models.space import CollabMessage, CollabSpace, CollabSpaceMember
-from app.services.runs.streaming.bus import LiveStreamSubscription, current_stream_tail, publish_stream_entry
-from app.services.runs.streaming.sse import SSE_AUTH_RECHECK_SECONDS, verify_auth_session
+from app.services.runtime.streaming.bus import (
+    LiveStreamSubscription,
+    current_stream_tail,
+    publish_stream_entry,
+)
+from app.services.runtime.streaming.sse import SSE_AUTH_RECHECK_SECONDS, verify_auth_session
 
 SPACE_SSE_HEARTBEAT_SECONDS = 10.0
 SPACE_SSE_MAX_IDLE_SECONDS = 60.0

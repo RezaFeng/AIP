@@ -31,35 +31,38 @@ from app.models.sandbox import SandboxLease
 from app.models.session import AgentSession
 from app.services.artifacts.blob import write_bytes_blob
 from app.services.artifacts.codecs import generated_max_bytes
-from app.services.harness.engine import execute_text_run
-from app.services.runs.lifecycle import claim_run, create_run
-from app.services.sandbox.bwrap import LocalBwrapBackend
-from app.services.sandbox.contract import (
+from app.services.runtime.execution import execute_text_run
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.lifecycle import create_run
+from app.services.sandbox.backends.bwrap import LocalBwrapBackend
+from app.services.sandbox.compute import (
     ComputeBackend,
     ComputeInstance,
     ComputeInstanceStatus,
-    SandboxCommandTimeoutError,
     SandboxExecResult,
+)
+from app.services.sandbox.mounts import (
+    SandboxCommandTimeoutError,
     SandboxExecutionError,
     resolve_mount_plan,
     scope_workspace_subpath,
 )
-from app.services.sandbox.opensandbox import OpenSandboxBackend, _OpenSandboxRemoteWorkspaceStorage
-from app.services.sandbox.sessions import (
+from app.services.sandbox.backends.opensandbox import OpenSandboxBackend, _OpenSandboxRemoteWorkspaceStorage
+from app.services.sandbox.lifecycle import (
     SandboxSessionManager,
     hibernate_expired_sandboxes,
     prune_local_tool_directories,
 )
 from app.services.sandbox.workspace import SandboxWorkspaceBackend, SandboxWorkspaceCapability, wrap_run_workspace
-from app.services.tools.assembly import make_worker_tool_resolver
+from app.services.tools.bindings import make_worker_tool_resolver
 from app.services.tools.builtin.code_execution import code_execution_tool
 from app.services.tools.builtin.workspace import (
     delete_workspace_file_tool,
     move_workspace_file_tool,
     publish_workspace_output_deliverables,
 )
-from app.services.tools.call_runner import tool_error_content
-from app.services.tools.registry import ToolContext
+from app.services.tools.invocation import tool_error_content
+from app.services.tools.bindings import ToolContext
 from tests.support.artifacts import StaticCodeSandbox
 from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls, extract_tool_returns, invoke_tool
 from tests.support.sandbox import InMemorySandboxFiles
@@ -88,7 +91,7 @@ async def test_opensandbox_persistent_workspace_volume_mount_and_skip_workspace_
         captured_create.update(kwargs)
         return _FakeSandbox()
 
-    monkeypatch.setattr("app.services.sandbox.opensandbox.Sandbox.create", _fake_create)
+    monkeypatch.setattr("app.services.sandbox.backends.opensandbox.Sandbox.create", _fake_create)
     ws_root = tmp_path / "workspaces"
     backend = OpenSandboxBackend(
         CodeSandboxSettings(
@@ -185,7 +188,7 @@ class _PersistentVolumeFakeBackend:
 
     @property
     def capabilities(self):
-        from app.services.sandbox.contract import BackendCapabilities
+        from app.services.sandbox.mounts import BackendCapabilities
 
         return BackendCapabilities(
             backend_name=self.backend_name,

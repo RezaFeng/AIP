@@ -4,7 +4,7 @@
 
 ## 2A · 从资源事实生成一次明确授权决策
 
-**依赖 0B**。从 `app/core/security.py`、`app/services/auth/grants.py`、`app/services/tools/registry.py`、`app/services/tools/call_runner.py`、`app/services/mcp/bindings.py` 和 `app/services/mcp/tool_source.py` 起步。复用现有 ResourceGrant、已发布快照和实际凭据解析能力。
+**依赖 0B**。从 `app/core/security.py`、`app/services/auth/grants.py`、`app/services/tools/bindings.py`、`app/services/tools/invocation.py`、`app/services/mcp/bindings.py` 和 `app/services/mcp/tool_source.py` 起步。复用现有 ResourceGrant、已发布快照和实际凭据解析能力。
 
 - [x] 建立不可变 `ExecutionPrincipal`，明确租户、发起人、有效执行主体、受托 Agent、委托链、来源和资源范围。服务端从已认证上下文及持久化授权生成。所有者、发布者、成员、实际凭据主体分别记录。禁止从模型参数推断执行身份。
 - [x] 把 `ToolSpec` 中固有信息归入 Definition，把资源身份、发布版本、凭据引用和约束放入 Binding，实际调用消费授权结果。保留展示、搜索与预算所需信息，逐个核对 `staged`、`policy_verified`、`write_blocked`、`respects_access_tier` 的业务用途，迁完调用方后删除重复决策分支。
@@ -22,7 +22,7 @@
 
 ## 2B · 将人工确认绑定到具体动作
 
-**依赖 2A**。检查 `app/services/tools/approval.py`、`app/services/runs/interrupts.py`、`app/services/automations/dispatcher.py` 和空间审批策略。资源发布审批和运行时动作审批保留各自生命周期。
+**依赖 2A**。检查 `app/services/auth/approvals.py`、`app/services/runtime/interrupts.py`、`app/services/automations/dispatcher.py` 和空间审批策略。资源发布审批和运行时动作审批保留各自生命周期。
 
 1. 把规范化后的工具身份、绑定版本、目标资源、执行主体、租户、动作范围、有效期与参数摘要绑定到单次决议。校验与实际执行对同一份规范化参数进行。重用已有中断 ID、检查点和版本控制。大参数仅保存受控引用与摘要。
 2. 会话批授权显式表示允许的工具版本、主体、资源及边界。每次生成单次执行证据时复核范围。禁止按展示名、旧别名、模型 call ID 单独放行。自动批准只在策略允许的范围内免除人工确认。
@@ -32,7 +32,7 @@
 
 ## 2C · 为有副作用的操作建立 Invocation
 
-**依赖 0C、1C、2B**。从 `app/models/run.py`、`app/services/harness/loop.py`、`app/services/tools/call_runner.py`、`app/services/tools/execution.py` 追踪首次派发到结果入库。先覆盖可改变外部状态的工具、文件发布和创建子任务。纯计算与安全读取复用现有步骤结果。
+**依赖 0C、1C、2B**。从 `app/models/run.py`、`app/services/runtime/steps.py`、`app/services/tools/invocation.py`、`app/services/tools/execution.py` 追踪首次派发到结果入库。先覆盖可改变外部状态的工具、文件发布和创建子任务。纯计算与安全读取复用现有步骤结果。
 
 **存储契约**　以 `(tenant_id, run_id, 已提交计划步骤 ID, 计划内序号)` 唯一约束业务动作。记录稳定 invocation ID、工具与版本、参数摘要、授权引用、effect、recovery、状态、派发世代、外部收据、结果引用、时间和版本。重复尝试沿用同一 ID，同参数重复的两个有意动作依靠序号区分。模型 call ID 和事件 ID 用于关联。对恢复查询建索引并补齐租户策略。按实际 head 新增迁移，不更改历史迁移。
 
@@ -50,7 +50,7 @@ CAS 只保护本地派发权。迟到的旧 Attempt 可提供待核实收据，�
 
 ## 2D · 按实际操作结果决定恢复
 
-**依赖 1D、2C**。将 `app/services/harness/engine.py` 中最后一条消息的整批写操作推断替换为逐项恢复。复用 `app/core/enums/tool.py` 的 RecoveryPolicy。明确适配器能够证明的重试保证。
+**依赖 1D、2C**。将 `app/services/runtime/execution.py` 中最后一条消息的整批写操作推断替换为逐项恢复。复用 `app/core/enums/tool.py` 的 RecoveryPolicy。明确适配器能够证明的重试保证。
 
 | 操作证据 | 处理 |
 |---|---|

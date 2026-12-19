@@ -19,6 +19,7 @@ from app.core.enums.governance import GranteeType, ResourceType
 from app.core.enums.model import ModelCapability
 from app.core.enums.run import InterruptKind, RunState, RunTriggerSource, describe_run_failure
 from app.core.enums.tool import BuiltinCapability, ToolApprovalMode, ToolAuthReason
+from app.core.registry import PluginSlot
 from app.core.security import has_tenant_membership_records, is_active_tenant_member
 from app.core.enums.space import (
     SpaceFileSource,
@@ -65,7 +66,7 @@ from app.services.automations.service import pause_space_automations_by_agents, 
 from app.services.automations.tool_source import register_space_automation_tool_bridge
 from app.services.mcp.bindings import list_authorized_agent_mcp_summaries
 from app.services.providers.availability import effective_capabilities
-from app.services.runs.hooks import (
+from app.services.runtime.contracts import (
     ContextDocumentItem,
     RunContextContribution,
     RunContextUnavailableError,
@@ -79,16 +80,15 @@ from app.services.runs.hooks import (
     register_run_execution_policy,
     register_run_state_listener,
 )
-from app.services.runs.lifecycle import (
+from app.services.runtime.lifecycle import (
     TERMINAL_STATES,
     RunConflictError,
     RunNotFoundError,
-    bind_run_delivery_target,
-    list_child_runs,
     queue_run_notification,
     queue_worker_wakeup,
     request_cancel_by_system,
 )
+from app.services.runtime.supervision import bind_run_delivery_target, list_child_runs
 from app.services.sessions.delegation import SpaceDelegationTarget, register_space_delegation_provider
 from app.services.sessions.service import create_space_topic_session, get_space_topic_session
 from app.services.sessions.workspace_tasks import register_space_workspace_adapter
@@ -125,8 +125,8 @@ from app.services.spaces.service import (
     resolve_space_target_access_tier,
     update_space_last_message_metadata,
 )
-from app.services.tools.authorization import DomainExecutionFact, register_run_execution_fact_provider
-from app.services.tools.registry import register_run_access_tier_provider
+from app.services.auth.authorization import DomainExecutionFact, register_run_execution_fact_provider
+from app.services.tools.bindings import register_run_access_tier_provider
 from app.services.spaces.streaming import drain_space_events, queue_space_event
 from app.services.spaces.timeline import (
     build_space_run_request_key,
@@ -139,7 +139,11 @@ from app.services.spaces.timeline import (
 SPACE_PLUGIN_NAME = "collab_spaces"
 _CONTEXT_MESSAGE_MAX_CHARS = 3000
 _TIMELINE_PAGE_SIZE = 128
-_space_redis_enabled = False
+_SPACE_REDIS_ENABLED: PluginSlot[bool] = PluginSlot("spaces.hooks.redis_enabled", default=False)
+
+
+def _is_space_redis_enabled() -> bool:
+    return bool(_SPACE_REDIS_ENABLED.get())
 
 
 class SessionDigestUpdater(Protocol):
@@ -156,19 +160,17 @@ class SessionDigestUpdater(Protocol):
     ) -> None: ...
 
 
-_SESSION_DIGEST_UPDATER: SessionDigestUpdater | None = None
+_SESSION_DIGEST_UPDATER: PluginSlot[SessionDigestUpdater] = PluginSlot("spaces.hooks.session_digest_updater")
 
 
 def register_session_digest_updater(updater: SessionDigestUpdater) -> None:
     """注册会话话题摘要持久化回调（由会话域或启动装配层挂载 `update_session_reply_digest`）。"""
-    global _SESSION_DIGEST_UPDATER
-    _SESSION_DIGEST_UPDATER = updater
+    _SESSION_DIGEST_UPDATER.set(updater)
 
 
 def unregister_session_digest_updater() -> None:
     """注销会话话题摘要持久化回调。"""
-    global _SESSION_DIGEST_UPDATER
-    _SESSION_DIGEST_UPDATER = None
+    _SESSION_DIGEST_UPDATER.clear()
 
 
 async def _space_run_access_tier_provider(db: AsyncSession, run: AgentRun) -> str | None:
@@ -707,7 +709,7 @@ async def _space_run_completion_hook(
                 run.space_id,
                 "blackboard.updated",
                 payload={"run_id": run.id, "session_id": run.session_id, "reason": "file_archived"},
-                redis_enabled=_space_redis_enabled,
+                redis_enabled=_is_space_redis_enabled(),
             )
         return
     existing = await db.scalar(
@@ -809,7 +811,8 @@ async def _space_run_completion_hook(
         await pin_artifacts_retention_by_ids(db, artifact_ids)
 
     await update_space_last_message_metadata(db, run.space_id, seq=seq, preview=answer, message_at=completed_at)
-    if run.session_id and _SESSION_DIGEST_UPDATER is not None:
+    digest_updater = _SESSION_DIGEST_UPDATER.get()
+    if run.session_id and digest_updater is not None:
         user_goal = await db.scalar(
             select(AgentRunMessage.content).where(
                 AgentRunMessage.run_id == run.id,
@@ -824,20 +827,20 @@ async def _space_run_completion_hook(
             updated_at=completed_at,
         )
         reply_preview = " ".join(answer.strip().split())[:200] or None
-        await _SESSION_DIGEST_UPDATER(
+        await digest_updater(
             db,
             run.session_id,
             reply_seq=seq,
             reply_preview=reply_preview,
             topic_digest=topic_digest,
         )
-    if archive_items or (run.session_id and _SESSION_DIGEST_UPDATER is not None):
+    if archive_items or (run.session_id and digest_updater is not None):
         queue_space_event(
             db,
             run.space_id,
             "blackboard.updated",
             payload={"run_id": run.id, "session_id": run.session_id, "seq": seq, "reason": "run_completed"},
-            redis_enabled=_space_redis_enabled,
+            redis_enabled=_is_space_redis_enabled(),
         )
     await db.flush()
 
@@ -905,14 +908,14 @@ async def _space_run_state_listener(db: AsyncSession, run: AgentRun, state: str,
             "session_id": run.session_id,
             "failure_code": run.failure_code,
         },
-        redis_enabled=_space_redis_enabled,
+        redis_enabled=_is_space_redis_enabled(),
     )
     if (state == RunState.COMPLETED or emitted_failure_msg) and run.parent_run_id is None and run.automation_id is None:
         queue_space_event(
             db,
             run.space_id,
             "message.created",
-            redis_enabled=_space_redis_enabled,
+            redis_enabled=_is_space_redis_enabled(),
         )
     if state == RunState.COMPLETED and run.parent_run_id is not None and run.automation_id is None:
         late_file_events = (db.info.get("_space_late_child_file_events") or {}).pop(run.id, ())
@@ -922,7 +925,7 @@ async def _space_run_state_listener(db: AsyncSession, run: AgentRun, state: str,
                 run.space_id,
                 "file.updated",
                 payload=file_payload,
-                redis_enabled=_space_redis_enabled,
+                redis_enabled=_is_space_redis_enabled(),
             )
 
 
@@ -941,7 +944,7 @@ async def _space_queued_run_updated_listener(db: AsyncSession, run: AgentRun) ->
             "session_id": run.session_id,
             "updated_queued": True,
         },
-        redis_enabled=_space_redis_enabled,
+        redis_enabled=_is_space_redis_enabled(),
     )
 
 
@@ -960,7 +963,7 @@ async def _space_interrupt_persisted_listener(db: AsyncSession, interrupt: RunIn
             "kind": str(interrupt.kind),
             "state": str(interrupt.state),
         },
-        redis_enabled=_space_redis_enabled,
+        redis_enabled=_is_space_redis_enabled(),
     )
 
 
@@ -978,7 +981,7 @@ async def _space_interrupt_resolved_listener(db: AsyncSession, run: AgentRun, in
             "kind": str(interrupt.kind),
             "state": str(interrupt.state),
         },
-        redis_enabled=_space_redis_enabled,
+        redis_enabled=_is_space_redis_enabled(),
     )
 
 
@@ -1526,7 +1529,7 @@ async def _on_tenant_member_deactivated(db: AsyncSession, tenant_id: int, user_i
             space_id,
             "member.updated",
             payload={"action": "member_deactivated", "user_id": user_id, "affected_agent_ids": affected_agent_ids},
-            redis_enabled=_space_redis_enabled,
+            redis_enabled=_is_space_redis_enabled(),
         )
 
 
@@ -1603,14 +1606,13 @@ async def _on_space_grant_revoked(
             sa.space_id,
             "member.updated",
             payload={"action": "agent_grant_revoked", "agent_id": agent_id},
-            redis_enabled=_space_redis_enabled,
+            redis_enabled=_is_space_redis_enabled(),
         )
 
 
 def register_space_plugins(*, redis_enabled: bool = False) -> None:
     """幂等注册协作空间域全部解耦扩展钩子（API 与 Worker 对称调用）。"""
-    global _space_redis_enabled
-    _space_redis_enabled = bool(redis_enabled)
+    _SPACE_REDIS_ENABLED.set(bool(redis_enabled))
     register_member_lifecycle_listener(SPACE_PLUGIN_NAME, _on_tenant_member_deactivated)
     register_grantee_validator(GranteeType.COLLAB_SPACE.value, _validate_collab_space_grantee)
     register_grant_revoked_listener(SPACE_PLUGIN_NAME, _on_space_grant_revoked)
@@ -1633,7 +1635,7 @@ def register_space_plugins(*, redis_enabled: bool = False) -> None:
     )
     register_agent_deleted_listener(SPACE_PLUGIN_NAME, _on_agent_deleted)
     register_space_automation_launcher(launch_space_automation_run)
-    register_space_automation_observer(SPACE_PLUGIN_NAME, make_space_automation_observer(redis_enabled=_space_redis_enabled))
+    register_space_automation_observer(SPACE_PLUGIN_NAME, make_space_automation_observer(redis_enabled=_is_space_redis_enabled()))
 
     async def _drain_space_after_dispatch(db: AsyncSession, redis_enabled: bool) -> None:
         await drain_space_events(db, redis_enabled=redis_enabled)

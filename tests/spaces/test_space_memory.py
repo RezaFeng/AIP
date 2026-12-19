@@ -47,7 +47,7 @@ from app.services.memory.service import (
     review_memory_proposal,
 )
 from app.services.projects.service import update_project
-from app.services.runs.hooks import (
+from app.services.runtime.contracts import (
     RunSourceRecord,
     iter_run_source_extraction_listeners,
     iter_wire_request_enrichers,

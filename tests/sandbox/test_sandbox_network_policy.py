@@ -9,10 +9,10 @@ import yaml
 
 from app.core.config import BaseConfig
 from app.core.settings import AppSettings, CodeSandboxSettings
-from app.services.sandbox.bwrap import LocalBwrapComputeInstance, _BwrapMountState
-from app.services.sandbox.opensandbox import OpenSandboxBackend
+from app.services.sandbox.backends.bwrap import LocalBwrapComputeInstance, _BwrapMountState
+from app.services.sandbox.backends.opensandbox import OpenSandboxBackend
 from app.services.tools.builtin.code_execution import code_execution_tool
-from app.services.tools.registry import ToolContext
+from app.services.tools.bindings import ToolContext
 from tests.support.artifacts import StaticCodeSandbox
 from tests.support.paths import REPO_ROOT
 

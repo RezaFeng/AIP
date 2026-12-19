@@ -23,7 +23,7 @@ from uuid import uuid4
 from loguru import logger
 from pydantic_ai.workspaces import FileEntry
 
-from app.services.sandbox.contract import (
+from app.services.sandbox.mounts import (
     MAX_WORKSPACE_BYTES,
     MAX_WORKSPACE_FILES,
     IsolatedWorkspaceCommitResult,

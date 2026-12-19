@@ -86,20 +86,39 @@ def test_purified_backend_architecture_invariants() -> None:
         "local_run.py",
         "Dockerfile",
         "docker-compose.yml",
+        "app/assembly.py",
         "app/utils",
         "app/core/redaction.py",
         "app/api/v2/ag_ui.py",
         "app/services/observability",
+        "app/services/runs",
+        "app/services/harness/loop.py",
+        "app/services/harness/engine.py",
+        "app/services/tools/policy.py",
+        "app/services/tools/authorization.py",
+        "app/services/tools/approval.py",
+        "app/services/tools/registry.py",
+        "app/services/tools/call_runner.py",
+        "app/services/tools/assembly.py",
         "app/services/tools/user_tools.py",
         "app/services/tools/builtin/tool_results.py",
         "app/services/tools/builtin/session_files.py",
+        "app/services/sandbox/contract.py",
+        "app/services/sandbox/sessions.py",
+        "app/services/sandbox/bwrap.py",
+        "app/services/sandbox/opensandbox.py",
         "app/services/sandbox/script_runner.py",
         "app/services/sandbox/grep_kernel.py",
+        "app/services/worker/runtime.py",
+        "app/services/worker/queue.py",
+        "app/services/worker/lease.py",
         "tests/observability",
     ):
         assert not (REPO_ROOT / removed_rel).exists(), f"已清理目录或文件不应存在: {removed_rel}"
 
     assert (REPO_ROOT / "docker" / "docker-compose.yml").is_file()
+    assert (APP_ROOT / "composition.py").is_file()
+    assert (APP_ROOT / "core" / "registry.py").is_file()
     assert (APP_ROOT / "core" / "concurrency.py").is_file()
     assert (APP_ROOT / "core" / "telemetry.py").is_file()
 
@@ -171,53 +190,34 @@ def test_app_never_imports_pydantic_ai_test_models() -> None:
 
 
 def test_run_core_and_worker_boundaries() -> None:
+    runtime_dir = APP_ROOT / "services" / "runtime"
+    _assert_empty_init(runtime_dir / "__init__.py")
+    _assert_empty_init(runtime_dir / "streaming" / "__init__.py")
     _assert_no_forbidden_imports(
-        APP_ROOT / "services" / "runs",
+        runtime_dir,
         (
-            "app.services.harness",
             "app.services.sessions",
             "app.services.orchestration",
             "app.services.worker",
-            "app.services.tools",
             "app.services.mcp",
             "app.services.skills",
-            "app.services.artifacts",
-            "app.services.sandbox",
             "app.services.spaces",
             "app.services.projects",
+            "app.services.automations",
+            "app.services.memory",
             "app.models.orchestration",
             "app.models.session",
             "app.models.space",
             "app.models.project",
+            "app.models.automation",
             "app.models.mcp",
             "app.models.skill",
             "app.models.artifact",
+            "app.models.memory",
         ),
     )
 
-    recovery_path = APP_ROOT / "services" / "runs" / "recovery.py"
-    assert recovery_path.is_file(), "缺少纯领域恢复决策模块 app/services/runs/recovery.py"
-    recovery_forbidden = (
-        "sqlalchemy",
-        "app.db",
-        "app.models",
-        "app.services.harness",
-        "app.services.tools",
-        "app.services.worker",
-        "app.services.sandbox",
-        "app.services.artifacts",
-        "app.services.spaces",
-        "app.services.projects",
-        "app.services.automations",
-        "app.services.sessions",
-    )
-    recovery_hits = [
-        f"app/services/runs/recovery.py:{lineno} -> {mod}"
-        for lineno, mod in _imported_modules(recovery_path)
-        if any(mod == prefix or mod.startswith(f"{prefix}.") for prefix in recovery_forbidden)
-    ]
-    assert not recovery_hits, "app/services/runs/recovery.py 必须保持零数据库与零外部副作用依赖:\n" + "\n".join(recovery_hits)
-
+    assert not (APP_ROOT / "services" / "runs").exists(), "旧版 app/services/runs 目录应已完全迁入 app/services/runtime"
     assert not (APP_ROOT / "tasks").exists(), "旧版 app/tasks 目录应已彻底清理"
     assert not (APP_ROOT / "cli").exists(), "旧版 app/cli 目录应已收口为 app/worker.py 与 app/ops.py"
 
@@ -241,14 +241,13 @@ def test_worker_stays_pure_and_encapsulated() -> None:
     files = {p.name for p in worker_dir.glob("*.py")}
     expected = {
         "__init__.py",
-        "queue.py",
-        "lease.py",
+        "scheduler.py",
+        "admission.py",
         "executor.py",
-        "maintenance.py",
         "monitor.py",
-        "runtime.py",
+        "maintenance.py",
     }
-    assert files == expected, f"app/services/worker/ 仅允许 6 个平铺领域模块: {files ^ expected}"
+    assert files == expected, f"app/services/worker/ 仅允许 5 个平铺领域模块: {files ^ expected}"
     _assert_no_forbidden_imports(
         worker_dir,
         (
@@ -537,7 +536,7 @@ def test_services_organized_into_domain_subpackages() -> None:
         "memory",
         "projects",
         "providers",
-        "runs",
+        "runtime",
         "sandbox",
         "sessions",
         "skills",
@@ -603,18 +602,18 @@ def test_domain_internal_boundaries() -> None:
         (
             "sandbox",
             {
-                "app.services.sandbox.bwrap",
-                "app.services.sandbox.opensandbox",
+                "app.services.sandbox.backends",
+                "app.services.sandbox.backends.bwrap",
+                "app.services.sandbox.backends.opensandbox",
             },
         ),
         (
             "worker",
             {
-                "app.services.worker.queue",
-                "app.services.worker.lease",
+                "app.services.worker.admission",
                 "app.services.worker.executor",
                 "app.services.worker.maintenance",
-                "app.services.worker.runtime",
+                "app.services.worker.scheduler",
             },
         ),
     )
@@ -676,9 +675,24 @@ def test_providers_stays_pure_and_encapsulated() -> None:
 
 
 def test_tools_domain_and_api_boundaries() -> None:
+    tools_dir = APP_ROOT / "services" / "tools"
+    subdirs = {p.name for p in tools_dir.iterdir() if p.is_dir() and p.name != "__pycache__"}
+    assert subdirs == {"builtin"}, f"app/services/tools/ 仅允许 builtin 子包: {subdirs}"
+    files = {p.name for p in tools_dir.glob("*.py")}
+    expected = {"__init__.py", "definitions.py", "bindings.py", "invocation.py", "execution.py"}
+    assert files == expected, f"app/services/tools/ 仅允许 4 个平铺领域模块: {files ^ expected}"
+    builtin_files = {p.name for p in (tools_dir / "builtin").glob("*.py")}
+    assert builtin_files == {"__init__.py", "workspace.py", "code_execution.py"}, (
+        f"app/services/tools/builtin/ 模块集合异常: {builtin_files}"
+    )
+
     _assert_no_forbidden_imports(
-        APP_ROOT / "services" / "tools",
+        tools_dir,
         (
+            "app.services.agents",
+            "app.services.harness",
+            "app.services.worker",
+            "app.services.sessions",
             "app.services.orchestration",
             "app.models.orchestration",
             "app.models.session",
@@ -690,6 +704,19 @@ def test_tools_domain_and_api_boundaries() -> None:
             "app.models.space",
             "app.services.projects",
             "app.models.project",
+            "app.services.automations",
+            "app.models.automation",
+            "app.services.memory",
+            "app.models.memory",
+            "app.services.runtime.lifecycle",
+            "app.services.runtime.supervision",
+            "app.services.runtime.steps",
+            "app.services.runtime.recovery",
+            "app.services.runtime.finalization",
+            "app.services.runtime.execution",
+            "app.services.runtime.interrupts",
+            "app.services.runtime.queries",
+            "app.services.runtime.streaming",
         ),
     )
     assert not (APP_ROOT / "api" / "v2" / "tools.py").exists(), "app/api/v2/tools.py 已并入 platform.py"
@@ -700,6 +727,21 @@ def test_tools_domain_and_api_boundaries() -> None:
         if mod == "app.services.mcp" or mod.startswith("app.services.mcp.")
     ]
     assert not api_hits, "app/api/v2/platform.py 禁止直接依赖 mcp 域:\n" + "\n".join(api_hits)
+
+
+def test_sandbox_stays_pure_and_encapsulated() -> None:
+    sandbox_dir = APP_ROOT / "services" / "sandbox"
+    subdirs = {p.name for p in sandbox_dir.iterdir() if p.is_dir() and p.name != "__pycache__"}
+    assert subdirs == {"backends"}, f"app/services/sandbox/ 仅允许 backends 子包: {subdirs}"
+    _assert_empty_init(sandbox_dir / "__init__.py")
+    _assert_empty_init(sandbox_dir / "backends" / "__init__.py")
+    files = {p.name for p in sandbox_dir.glob("*.py")}
+    expected = {"__init__.py", "compute.py", "mounts.py", "storage.py", "workspace.py", "lifecycle.py"}
+    assert files == expected, f"app/services/sandbox/ 仅允许 5 个平铺领域模块: {files ^ expected}"
+    backend_files = {p.name for p in (sandbox_dir / "backends").glob("*.py")}
+    assert backend_files == {"__init__.py", "bwrap.py", "opensandbox.py"}, (
+        f"app/services/sandbox/backends/ 模块集合异常: {backend_files}"
+    )
 
 
 def test_mcp_stays_pure_and_encapsulated() -> None:
@@ -725,7 +767,7 @@ def test_mcp_stays_pure_and_encapsulated() -> None:
         ),
     )
     client_path = mcp_dir / "client.py"
-    client_forbidden = ("sqlalchemy", "app.models", "app.services.runs", "app.services.harness")
+    client_forbidden = ("sqlalchemy", "app.models", "app.services.runtime", "app.services.harness")
     client_hits = [
         f"app/services/mcp/client.py:{lineno} -> {mod}"
         for lineno, mod in _imported_modules(client_path)
@@ -794,62 +836,33 @@ def test_harness_stays_pure_and_decoupled() -> None:
     harness_dir = APP_ROOT / "services" / "harness"
     subdirs = [p.name for p in harness_dir.iterdir() if p.is_dir() and p.name != "__pycache__"]
     assert not subdirs, f"app/services/harness/ 禁止子目录: {subdirs}"
+    _assert_empty_init(harness_dir / "__init__.py")
     files = {p.name for p in harness_dir.glob("*.py")}
     expected = {
         "__init__.py",
         "prompts.py",
         "state.py",
         "decisions.py",
-        "driver.py",
         "context.py",
-        "loop.py",
-        "engine.py",
+        "driver.py",
     }
-    assert files == expected, f"app/services/harness/ 仅允许登记的内核模块: {files ^ expected}"
-    _assert_no_forbidden_imports(
-        harness_dir,
-        (
-            "app.services.sessions",
-            "app.services.orchestration",
-            "app.models.session",
-            "app.models.orchestration",
-            "app.models.auth",
-            "app.services.worker",
-            "app.services.mcp",
-            "app.services.skills",
-            "app.services.spaces",
-            "app.models.space",
-            "app.services.projects",
-            "app.models.project",
-            "app.models.automation",
-        ),
-    )
+    assert files == expected, f"app/services/harness/ 仅允许 5 个纯推理内核模块: {files ^ expected}"
 
-    pure_modules = ("prompts.py", "state.py", "decisions.py", "driver.py")
     pure_forbidden = (
         "sqlalchemy",
         "app.db",
-        "app.db.redis_client",
         "app.models",
-        "app.models.sandbox",
-        "app.models.space",
-        "app.models.project",
-        "app.models.automation",
-        "app.services.artifacts",
-        "app.services.sandbox",
-        "app.services.spaces",
-        "app.services.projects",
-        "app.services.automations",
-        "app.services.sessions",
-        "app.services.worker",
     )
     pure_violations: list[str] = []
-    for mod_file in pure_modules:
-        mod_path = harness_dir / mod_file
+    for mod_path in sorted(harness_dir.glob("*.py")):
+        if mod_path.name == "__init__.py":
+            continue
         for lineno, mod_name in _imported_modules(mod_path):
             if any(mod_name == prefix or mod_name.startswith(f"{prefix}.") for prefix in pure_forbidden):
-                pure_violations.append(f"app/services/harness/{mod_file}:{lineno} -> {mod_name}")
-    assert not pure_violations, "Harness 纯推理模块禁止导入 DB/Redis/ORM/业务副作用域:\n" + "\n".join(pure_violations)
+                pure_violations.append(f"app/services/harness/{mod_path.name}:{lineno} -> {mod_name}")
+            elif mod_name.startswith("app.services.") and not mod_name.startswith("app.services.harness."):
+                pure_violations.append(f"app/services/harness/{mod_path.name}:{lineno} -> {mod_name}")
+    assert not pure_violations, "Harness 纯推理模块禁止导入 DB/ORM 或任何其他 app.services 域:\n" + "\n".join(pure_violations)
 
 
 def test_foundation_service_domains_never_depend_upward() -> None:
@@ -877,7 +890,7 @@ def test_foundation_service_domains_never_depend_upward() -> None:
     _assert_no_forbidden_imports(
         services_dir / "providers",
         (
-            "app.services.runs",
+            "app.services.runtime",
             "app.services.harness",
             "app.services.worker",
             "app.services.sessions",
@@ -899,7 +912,7 @@ def test_foundation_service_domains_never_depend_upward() -> None:
         (
             "app.services.auth",
             "app.services.providers",
-            "app.services.runs",
+            "app.services.runtime",
             "app.services.harness",
             "app.services.worker",
             "app.services.sessions",
@@ -1319,10 +1332,129 @@ def test_markdown_pointers_and_domain_lists_stay_valid() -> None:
 
     for doc_rel in ("CONTRIBUTING.md", "docs/architecture.md"):
         doc_text = (REPO_ROOT / doc_rel).read_text(encoding="utf-8")
-        for retired in ("knowledge", "runtime"):
+        for retired in ("knowledge", "runs"):
             if f"`{retired}`" in doc_text:
                 violations.append(f"{doc_rel}: 引用了已退役业务域 `{retired}`")
+        for dead_ref in ("app/services/runs", "app/assembly.py"):
+            if dead_ref in doc_text:
+                violations.append(f"{doc_rel}: 引用了已退役路径 `{dead_ref}`")
     assert not violations, "文档指针或业务域真相源校验失败:\n" + "\n".join(violations)
+
+
+def test_all_plugin_register_entrypoints_are_frozen_after_startup() -> None:
+    """AST + 运行期双保险：全仓所有插件注册入口必须经 app/core/registry.py 单源基座登记并在启动冻结后拒绝修改。"""
+    from app.core.registry import (
+        FROZEN_REGISTRY_ERROR,
+        PluginRegistry,
+        PluginSlot,
+        freeze_plugin_registries,
+        is_plugin_registries_frozen,
+        list_plugin_containers,
+        unfreeze_plugin_registries,
+    )
+
+    # 1. 禁止任何模块在 app/core/registry.py 之外手写 _..._FROZEN 局部冻结样板
+    handwritten_frozen: list[str] = []
+    for path in sorted(APP_ROOT.rglob("*.py")):
+        rel = path.relative_to(REPO_ROOT)
+        if rel == Path("app/core/registry.py"):
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in tree.body:
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id.endswith("_FROZEN"):
+                handwritten_frozen.append(f"{rel}:{node.lineno} -> {node.target.id}")
+            elif isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id.endswith("_FROZEN"):
+                        handwritten_frozen.append(f"{rel}:{node.lineno} -> {target.id}")
+    assert not handwritten_frozen, "禁止在 app/core/registry.py 之外手写局部 _FROZEN 标志:\n" + "\n".join(handwritten_frozen)
+
+    # 2. 扫描全仓所有 def register_* 函数：禁止绕过 PluginRegistry / PluginSlot 直接写裸全局 dict 或 global 槽位
+    non_plugin_register_fns = {
+        "register_exception_handlers",
+        "register_worker",
+        "register_wait_dependencies",
+        "register_run_sources_for_extraction",
+        "register_space_message_for_extraction",
+    }
+    bare_mutations: list[str] = []
+    discovered_register_modules: set[str] = set()
+    for path in sorted(APP_ROOT.rglob("*.py")):
+        rel = path.relative_to(REPO_ROOT)
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        mod_name = "app." + ".".join(path.relative_to(APP_ROOT).with_suffix("").parts)
+        for node in tree.body:
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if not node.name.startswith("register_") or node.name in non_plugin_register_fns:
+                continue
+            discovered_register_modules.add(mod_name)
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Global):
+                    bare_mutations.append(f"{rel}:{sub.lineno} {node.name} 使用 global 修改裸槽位 {sub.names}")
+                elif isinstance(sub, ast.Subscript) and isinstance(sub.ctx, ast.Store):
+                    bare_mutations.append(f"{rel}:{sub.lineno} {node.name} 直接下标写入裸全局字典")
+    assert not bare_mutations, "发现绕过 app/core/registry.py 的裸可变全局注册表:\n" + "\n".join(bare_mutations)
+    assert len(discovered_register_modules) >= 20, f"扫描到的 register_* 模块数量过少: {len(discovered_register_modules)}"
+
+    # 导入所有包含 register_* 的模块以确保全部 PluginRegistry / PluginSlot 已登记到唯一目录
+    for mod_name in sorted(discovered_register_modules):
+        importlib.import_module(mod_name)
+
+    containers = list_plugin_containers()
+    assert len(containers) >= 40, f"全局唯一目录登记的插件容器数量过少: {len(containers)}"
+    for required_container in (
+        "agents.service.agent_deleted_listeners",
+        "automations.tool_source.space_automation_tool_bridge",
+        "automations.service.space_automation_context_lookup",
+        "artifacts.codecs.document_ocr_hook",
+        "providers.auth.custom_hmac_signers",
+        "providers.catalog.invalidation_broadcaster",
+        "providers.gateway.authority_sessions",
+        "core.lifespan.startup_hooks",
+        "runtime.contracts.run_state_listeners",
+        "runtime.interrupts.handlers",
+        "auth.authorization.run_execution_fact_providers",
+        "auth.approvals.policy_stores",
+        "tools.bindings.tool_sources",
+        "sandbox.lifecycle.skill_mount_loader",
+        "sandbox.workspace.skill_authority_loader",
+    ):
+        assert required_container in containers, f"缺少关键单源插件容器登记: {required_container}"
+
+    # 3. 冻结后所有已登记容器与代表性高频/历史漏冻入口均必须直接抛 RuntimeError
+    from app.services.agents.service import register_agent_deleted_listener, unregister_agent_deleted_listener
+    from app.services.automations.tool_source import register_space_automation_tool_bridge
+
+    was_frozen = is_plugin_registries_frozen()
+    try:
+        freeze_plugin_registries()
+        assert is_plugin_registries_frozen()
+
+        # 验证临时新建容器同样受全局冻结态约束
+        reg: PluginRegistry[str, int] = PluginRegistry("__test_ephemeral_registry__")
+        slot: PluginSlot[int] = PluginSlot("__test_ephemeral_slot__")
+        for fn in (
+            lambda: reg.register("k", 1),
+            lambda: reg.unregister("k"),
+            lambda: reg.clear(),
+            lambda: reg.restore({}),
+            lambda: slot.set(1),
+            lambda: slot.clear(),
+            lambda: slot.restore(None),
+            lambda: register_agent_deleted_listener("__frozen_probe__", lambda *_a: None),  # type: ignore[arg-type]
+            lambda: unregister_agent_deleted_listener("__frozen_probe__"),
+            lambda: register_space_automation_tool_bridge(None),
+        ):
+            try:
+                fn()
+            except RuntimeError as exc:
+                assert FROZEN_REGISTRY_ERROR in str(exc)
+            else:
+                raise AssertionError("冻结状态下修改插件注册表未抛出 RuntimeError")
+    finally:
+        if not was_frozen:
+            unfreeze_plugin_registries()
 
 
 def test_schemas_and_models_have_chinese_metadata() -> None:

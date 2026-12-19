@@ -9,131 +9,48 @@ from typing import Literal
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.concurrency import QoSLane
-from app.core.lifespan import freeze_lifespan_hooks, is_lifespan_hooks_frozen, unfreeze_lifespan_hooks
+from app.core.registry import (
+    freeze_plugin_registries as freeze_plugin_registries,
+    is_plugin_registries_frozen as is_plugin_registries_frozen,
+    list_plugin_containers as list_plugin_containers,
+    unfreeze_plugin_registries as unfreeze_plugin_registries,
+)
 from app.core.settings import AppSettings
 from app.services.agents.service import register_agent_governance_plugins
-from app.services.artifacts.store import (
-    freeze_artifact_registries,
-    is_artifact_registries_frozen,
-    register_artifact_plugins,
-    unfreeze_artifact_registries,
-)
-from app.services.auth.hooks import (
-    freeze_auth_hook_registries,
-    is_auth_hook_registries_frozen,
-    unfreeze_auth_hook_registries,
-)
-from app.services.automations.dispatcher import (
-    freeze_automation_registries,
-    is_automation_registries_frozen,
-    register_automation_plugins,
-    unfreeze_automation_registries,
-)
-from app.services.harness.context import register_harness_run_state_listeners
+from app.services.artifacts.store import register_artifact_plugins
+from app.services.automations.dispatcher import register_automation_plugins
 from app.services.mcp.tool_source import register_mcp_tool_source
 from app.services.memory.extractor import build_default_memory_model_resolver
 from app.services.memory.hooks import build_memory_deps, build_memory_runtime_settings, register_memory_plugins
-from app.services.memory.jobs import (
-    freeze_memory_source_loader_registry,
-    is_memory_source_loader_registry_frozen,
-    unfreeze_memory_source_loader_registry,
-)
 from app.services.memory.policy import register_builtin_scope_adapters
-from app.services.memory.protocols import (
-    freeze_memory_protocol_registries,
-    is_memory_protocol_registries_frozen,
-    unfreeze_memory_protocol_registries,
-)
 from app.services.memory.service import MemoryDeps
 from app.services.projects.hooks import register_project_plugins, register_project_session_digest_updater
-from app.services.projects.service import (
-    freeze_project_registries,
-    is_project_registries_frozen,
-    unfreeze_project_registries,
+from app.services.providers.catalog import (
+    register_provider_governance_plugins,
+    register_provider_invalidation_broadcaster,
 )
-from app.services.providers.catalog import register_provider_governance_plugins, register_provider_invalidation_broadcaster
-from app.services.providers.gateway import RequestContext, register_provider_lifecycle
-from app.services.runs.hooks import (
-    freeze_run_hook_registries,
-    is_run_hook_registries_frozen,
-    unfreeze_run_hook_registries,
+from app.services.providers.gateway import (
+    RequestContext,
+    register_provider_authority_sessions,
+    register_provider_lifecycle,
 )
-from app.services.runs.interrupts import (
-    freeze_interrupt_handler_registry,
-    is_interrupt_handler_registry_frozen,
-    register_builtin_interrupt_handlers,
-    unfreeze_interrupt_handler_registry,
-)
-from app.services.runs.streaming.ag_ui import register_ag_ui_delivery_hook
-from app.services.runs.streaming.bus import (
-    freeze_stream_bus_registries,
-    is_stream_bus_registries_frozen,
-    notify_provider_invalidation,
-    register_stream_bus_lifecycle,
-    unfreeze_stream_bus_registries,
-)
-from app.services.sandbox.sessions import (
-    freeze_sandbox_registries,
-    is_sandbox_registries_frozen,
-    register_sandbox_plugins,
-    unfreeze_sandbox_registries,
-)
-from app.services.sandbox.workspace import (
-    freeze_workspace_registries,
-    is_workspace_registries_frozen,
-    unfreeze_workspace_registries,
-)
+from app.services.runtime.interrupts import register_builtin_interrupt_handlers
+from app.services.runtime.steps import register_harness_run_state_listeners
+from app.services.runtime.streaming.ag_ui import register_ag_ui_delivery_hook
+from app.services.runtime.streaming.bus import notify_provider_invalidation, register_stream_bus_lifecycle
+from app.services.sandbox.lifecycle import register_sandbox_plugins
 from app.services.sessions.blackboard import register_session_blackboard_plugin
 from app.services.sessions.delegation import (
-    freeze_delegation_registries,
-    is_delegation_registries_frozen,
     register_delegation_plugins,
     set_delegation_artifact_settings,
     set_max_parallel_subagents,
-    unfreeze_delegation_registries,
 )
 from app.services.sessions.service import register_session_plugins, update_session_reply_digest
-from app.services.sessions.workspace_tasks import (
-    freeze_workspace_task_registries,
-    is_workspace_task_registries_frozen,
-    register_workspace_task_plugins,
-    unfreeze_workspace_task_registries,
-)
+from app.services.sessions.workspace_tasks import register_workspace_task_plugins
 from app.services.skills.tool_source import register_skill_tool_sources
 from app.services.spaces.hooks import register_session_digest_updater, register_space_plugins
-from app.services.spaces.router import (
-    freeze_space_routing_registry,
-    is_space_routing_registry_frozen,
-    unfreeze_space_routing_registry,
-)
 from app.services.spaces.routing_executor import register_space_routing_plugins
-from app.services.spaces.service import (
-    freeze_space_lifecycle_registry,
-    is_space_lifecycle_registry_frozen,
-    unfreeze_space_lifecycle_registry,
-)
-from app.services.spaces.timeline import (
-    freeze_space_timeline_registries,
-    is_space_timeline_registries_frozen,
-    unfreeze_space_timeline_registries,
-)
-from app.services.tools.approval import (
-    freeze_approval_registries,
-    is_approval_registries_frozen,
-    register_tool_approval_interrupt_handler,
-    unfreeze_approval_registries,
-)
-from app.services.tools.assembly import register_builtin_tool_sources
-from app.services.tools.authorization import (
-    freeze_authorization_registries,
-    is_authorization_registries_frozen,
-    unfreeze_authorization_registries,
-)
-from app.services.tools.registry import (
-    freeze_tool_registries,
-    is_tool_registries_frozen,
-    unfreeze_tool_registries,
-)
+from app.services.tools.execution import register_builtin_tool_sources
 
 AssemblyRole = Literal["api", "worker", "test"]
 
@@ -148,7 +65,6 @@ CORE_PLUGIN_ORDER: tuple[str, ...] = (
     "skills",
     "mcp",
     "ag_ui_delivery",
-    "tool_approval_interrupt",
     "memory_scope_adapters",
     "space_routing",
     "agent_governance",
@@ -164,89 +80,6 @@ WORKSPACE_DOMAIN_PLUGIN_ORDER: tuple[str, ...] = (
     "projects",
     "project_session_digest_updater",
 )
-
-_PLUGIN_REGISTRIES_FROZEN: bool = False
-
-
-def freeze_plugin_registries() -> None:
-    """统一冻结全仓全局插件注册表，冻结后任何 register_* / unregister_* / clear_* 变更均直接抛 RuntimeError。"""
-    global _PLUGIN_REGISTRIES_FROZEN
-    freeze_lifespan_hooks()
-    freeze_run_hook_registries()
-    freeze_interrupt_handler_registry()
-    freeze_stream_bus_registries()
-    freeze_auth_hook_registries()
-    freeze_memory_protocol_registries()
-    freeze_memory_source_loader_registry()
-    freeze_space_lifecycle_registry()
-    freeze_space_timeline_registries()
-    freeze_space_routing_registry()
-    freeze_project_registries()
-    freeze_automation_registries()
-    freeze_delegation_registries()
-    freeze_workspace_task_registries()
-    freeze_tool_registries()
-    freeze_approval_registries()
-    freeze_authorization_registries()
-    freeze_artifact_registries()
-    freeze_sandbox_registries()
-    freeze_workspace_registries()
-    _PLUGIN_REGISTRIES_FROZEN = True
-
-
-def unfreeze_plugin_registries() -> None:
-    """统一解冻全仓全局插件注册表（仅供受控测试夹具打桩与重置使用）。"""
-    global _PLUGIN_REGISTRIES_FROZEN
-    unfreeze_lifespan_hooks()
-    unfreeze_run_hook_registries()
-    unfreeze_interrupt_handler_registry()
-    unfreeze_stream_bus_registries()
-    unfreeze_auth_hook_registries()
-    unfreeze_memory_protocol_registries()
-    unfreeze_memory_source_loader_registry()
-    unfreeze_space_lifecycle_registry()
-    unfreeze_space_timeline_registries()
-    unfreeze_space_routing_registry()
-    unfreeze_project_registries()
-    unfreeze_automation_registries()
-    unfreeze_delegation_registries()
-    unfreeze_workspace_task_registries()
-    unfreeze_tool_registries()
-    unfreeze_approval_registries()
-    unfreeze_authorization_registries()
-    unfreeze_artifact_registries()
-    unfreeze_sandbox_registries()
-    unfreeze_workspace_registries()
-    _PLUGIN_REGISTRIES_FROZEN = False
-
-
-def is_plugin_registries_frozen() -> bool:
-    """返回全仓插件注册表是否处于冻结态。"""
-    return all(
-        (
-            _PLUGIN_REGISTRIES_FROZEN,
-            is_lifespan_hooks_frozen(),
-            is_run_hook_registries_frozen(),
-            is_interrupt_handler_registry_frozen(),
-            is_stream_bus_registries_frozen(),
-            is_auth_hook_registries_frozen(),
-            is_memory_protocol_registries_frozen(),
-            is_memory_source_loader_registry_frozen(),
-            is_space_lifecycle_registry_frozen(),
-            is_space_timeline_registries_frozen(),
-            is_space_routing_registry_frozen(),
-            is_project_registries_frozen(),
-            is_automation_registries_frozen(),
-            is_delegation_registries_frozen(),
-            is_workspace_task_registries_frozen(),
-            is_tool_registries_frozen(),
-            is_approval_registries_frozen(),
-            is_authorization_registries_frozen(),
-            is_artifact_registries_frozen(),
-            is_sandbox_registries_frozen(),
-            is_workspace_registries_frozen(),
-        )
-    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -325,8 +158,6 @@ def assemble_plugins(
     registered.append("mcp")
     register_ag_ui_delivery_hook()
     registered.append("ag_ui_delivery")
-    register_tool_approval_interrupt_handler()
-    registered.append("tool_approval_interrupt")
     register_builtin_scope_adapters()
     registered.append("memory_scope_adapters")
     register_space_routing_plugins()
@@ -335,6 +166,8 @@ def assemble_plugins(
     registered.append("agent_governance")
     register_provider_governance_plugins()
     register_provider_invalidation_broadcaster(notify_provider_invalidation)
+    if sessions is not None:
+        register_provider_authority_sessions(sessions)
     registered.append("provider_governance")
 
     # 2) 运行态工作区/协作/自动化插件（API / Worker 默认启用；Test 按需启用）

@@ -16,9 +16,9 @@ from app.models.base import shanghai_now
 from app.models.run import AgentRun, AgentRunMessage, RunStepSnapshot
 from app.models.session import AgentSession
 from app.services.artifacts.store import stage_generated_artifact
-from app.services.harness.context import load_latest_thread_snapshot
-from app.services.harness.engine import execute_text_run
-from app.services.runs.lifecycle import claim_run
+from app.services.runtime.steps import load_latest_thread_snapshot
+from app.services.runtime.execution import execute_text_run
+from app.services.runtime.attempts import claim_run
 from tests.support.artifacts import presigned_upload_file
 from tests.support.models import ScriptedChatModel, ai_text
 from tests.support.v2 import TestUserSpec, v2_test_env

@@ -4,7 +4,7 @@ import asyncio
 from pathlib import Path
 from typing import Literal
 
-from app.services.sandbox.contract import (
+from app.services.sandbox.mounts import (
     SandboxFileEntry,
     build_safe_tar_gz,
     extract_safe_tar_gz,

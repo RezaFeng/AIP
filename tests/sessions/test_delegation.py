@@ -20,9 +20,20 @@ from app.models.run import AgentRun, RunInterrupt
 from app.models.sandbox import SandboxLease
 from app.models.skill import RunSkill
 from app.services.agents.service import ensure_system_default_agent
-from app.services.harness.engine import execute_text_run
-from app.services.runs.lifecycle import RunConflictError, claim_run, complete_run, create_run, drain_run_notifications, attempt_from_run
-from app.services.sandbox.sessions import SandboxSessionManager, destroy_scope_sandbox, resolve_sandbox_scope
+from app.services.runtime.execution import execute_text_run
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.finalization import complete_run
+from app.services.runtime.lifecycle import (
+    RunConflictError,
+    create_run,
+    drain_run_notifications,
+    attempt_from_run,
+)
+from app.services.sandbox.lifecycle import (
+    SandboxSessionManager,
+    destroy_scope_sandbox,
+    resolve_sandbox_scope,
+)
 from app.services.sessions import delegation as delegation_mod
 from app.services.sessions.delegation import (
     DelegationToolSource,
@@ -34,10 +45,10 @@ from app.services.sessions.delegation import (
 from app.services.skills.package import pack_package_zip
 from app.services.skills.registry import import_skill_zip
 from app.services.skills.tool_source import register_skill_tool_sources
-from app.services.tools.assembly import make_worker_tool_resolver
+from app.services.tools.bindings import make_worker_tool_resolver
 from app.services.tools.builtin.code_execution import CodeExecutionToolSource
 from app.services.tools.builtin.workspace import WorkspaceToolSource, is_readonly_workspace_run
-from app.services.tools.registry import ToolSourceContext
+from app.services.tools.bindings import ToolSourceContext
 from tests.support.ag_ui import environment, submit_agent_run
 from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls, extract_all_text
 from tests.support.v2 import create_test_sqlite_engine, v2_test_env

@@ -25,16 +25,16 @@ from app.models.base import shanghai_now
 from app.models.run import AgentRun
 from app.models.sandbox import SandboxLease
 from app.models.session import AgentSession
-from app.services.runs.lifecycle import claim_run, create_run
-from app.services.sandbox.contract import (
-    ComputeInstanceStatus,
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.lifecycle import create_run
+from app.services.sandbox.compute import ComputeInstanceStatus, SandboxExecResult
+from app.services.sandbox.mounts import (
     ProvisioningIdentity,
-    SandboxExecResult,
     SandboxExecutionError,
     resolve_mount_plan,
 )
-from app.services.sandbox.opensandbox import OpenSandboxBackend
-from app.services.sandbox.sessions import (
+from app.services.sandbox.backends.opensandbox import OpenSandboxBackend
+from app.services.sandbox.lifecycle import (
     SandboxSessionManager,
     destroy_scope_sandbox,
     reconcile_orphan_sandboxes,
@@ -84,13 +84,13 @@ class _LedgerFakeBackend:
         self.killed_remote_ids: list[str] = []
 
     def resolve_workspace_host_dir(self, scope_key: str) -> Path:
-        from app.services.sandbox.contract import scope_workspace_subpath
+        from app.services.sandbox.mounts import scope_workspace_subpath
 
         return self._ws_root / scope_workspace_subpath(scope_key)
 
     @property
     def capabilities(self):
-        from app.services.sandbox.contract import BackendCapabilities
+        from app.services.sandbox.mounts import BackendCapabilities
 
         return BackendCapabilities(
             backend_name=self.backend_name,
@@ -428,7 +428,7 @@ async def test_opensandbox_cold_start_semaphore_metadata_and_warm_pool_governanc
         finally:
             in_flight -= 1
 
-    monkeypatch.setattr("app.services.sandbox.opensandbox.Sandbox.create", _slow_create)
+    monkeypatch.setattr("app.services.sandbox.backends.opensandbox.Sandbox.create", _slow_create)
     cs_vol = CodeSandboxSettings(
         backend="opensandbox",
         service_url="http://sandbox:8090",

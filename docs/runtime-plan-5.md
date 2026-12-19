@@ -4,7 +4,7 @@
 
 ## 5A · 分开事实提交、通知和 SSE 回放
 
-`54f4544` 将收件箱屏障与 SSE 收尾放在同一轮修改中。沿 `app/services/runs/lifecycle.py` 的 `PostCommitSignals`、`app/services/runs/streaming/bus.py`、`app/services/runs/streaming/sse.py` 的 `RunStreamTracker`、`sync_tracker_events`、`build_run_stream` 和 `app/services/runs/streaming/ag_ui.py` 追踪终态。核对 `app/services/sessions/inbox.py`、`app/services/projects/hooks.py`、`app/services/spaces/streaming.py` 的修订号更新时点。
+`54f4544` 将收件箱屏障与 SSE 收尾放在同一轮修改中。沿 `app/services/runtime/lifecycle.py` 的 `PostCommitSignals`、`app/services/runtime/streaming/bus.py`、`app/services/runtime/streaming/sse.py` 的 `RunStreamTracker`、`sync_tracker_events`、`build_run_stream` 和 `app/services/runtime/streaming/ag_ui.py` 追踪终态。核对 `app/services/sessions/inbox.py`、`app/services/projects/hooks.py`、`app/services/spaces/streaming.py` 的修订号更新时点。
 
 - [x] 列出每类事件的权威记录、游标范围、可见主体及重建来源。需要可靠投递的业务意图随领域事务落库。已能从事件或状态重建的提示复用提交后通知。回滚清空待发信号，通知丢失可从数据库追赶，避免为每个推送再建一张表。
 - [x] `build_run_stream` 只管理连接、权限复核、心跳和关闭。提取可独立测试的回放状态转换，输入已授权的有序帧、断线位置和当前终态，输出待发送帧、各来源新位置与关闭判断。父子流使用各自位置，保留外部事件名、ID 编码和恢复参数。
@@ -52,7 +52,7 @@
 
 ## 5F · 让每个 Worker 独立报告健康状态
 
-`docker/docker-compose.yml` 将同一服务的副本挂载到同名临时卷，Worker 共用健康文件路径。`docker/preflight.py` 清理 `yp-*`，`app/services/worker/runtime.py` 写入和删除健康文件。结合 `docker/healthcheck.py` 核对扩容与滚动重启行为。这是多副本共享卷条件下的风险。
+`docker/docker-compose.yml` 将同一服务的副本挂载到同名临时卷，Worker 共用健康文件路径。`docker/preflight.py` 清理 `yp-*`，`app/services/worker/scheduler.py` 写入和删除健康文件。结合 `docker/healthcheck.py` 核对扩容与滚动重启行为。这是多副本共享卷条件下的风险。
 
 - [x] 为各容器配置独立运行目录，健康文件携带本实例身份并与本实例心跳匹配。清理限制在当前实例拥有的命名空间。保留有意共享的成果和工作区存储，先列明卷用途再变更挂载，核对非 root 权限、大小限制与沙箱执行要求。
 - [x] 区分存活、就绪、排空。4D 停止认领后撤销就绪，待资源归还后仅删除自己的标识。对照 `.env.example` 与 `app/core/config.py` 给出默认值和覆盖方式。复用 0C 的角色探针，分别核验迁移身份、API 和 Worker 的实际权限。
@@ -61,7 +61,7 @@
 
 ## 5G · 收口装配并删除过渡路径
 
-对比 `app/main.py`、`app/worker.py` 的 `_register_worker_plugins`、`tests/conftest.py` 与 `app/services/runs/hooks.py`。`docs/testing.md` 第 9 行仍描述单一初始迁移，基线已有 `migrations/versions/012_long_task_supervision_lease_epoch_and_sandbox_ledger.py`。实施前重新读取实际迁移头。
+对比 `app/main.py`、`app/worker.py` 的 `_register_worker_plugins`、`tests/conftest.py` 与 `app/services/runtime/contracts.py`。`docs/testing.md` 第 9 行仍描述单一初始迁移，基线已有 `migrations/versions/012_long_task_supervision_lease_epoch_and_sandbox_ledger.py`。实施前重新读取实际迁移头。
 
 - [x] 列出 API、Worker、测试共同注册项和仅当前角色需要的项。用现有装配入口共享确定顺序，显式传入设置和依赖。保留角色差异，禁止服务通过导入应用入口完成注册。检查重复启动、关闭、测试重置与插件重复注册。
 - [x] 逐项核对阶段 1–4 的剩余旧读写路径和迁移标记，给出在途 Run、等待审批、旧沙箱、旧对象引用及历史客户端的存量查询。确认已经排空或迁移后删除过渡分支。仍需读取的历史格式保留单向读取与明确退出条件。

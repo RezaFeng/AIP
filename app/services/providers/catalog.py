@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.credentials import decrypt_provider_credentials, encrypt_provider_credentials
 from app.core.custom_exception import CustomException
+from app.core.registry import PluginSlot
 from app.core.enums.governance import (
     ApprovalTicketState,
     AssetOwnerScope,
@@ -1060,13 +1061,14 @@ async def get_provider_references(
 
 
 ProviderInvalidationBroadcaster = Callable[..., Awaitable[None]]
-_PROVIDER_INVALIDATION_BROADCASTER: ProviderInvalidationBroadcaster | None = None
+_PROVIDER_INVALIDATION_BROADCASTER: PluginSlot[ProviderInvalidationBroadcaster] = PluginSlot(
+    "providers.catalog.invalidation_broadcaster"
+)
 
 
 def register_provider_invalidation_broadcaster(broadcaster: ProviderInvalidationBroadcaster | None) -> None:
-    """注册跨进程供应商失效/撤销广播回调（由 assembly 装配，保持 providers -> runs 零反向依赖）。"""
-    global _PROVIDER_INVALIDATION_BROADCASTER
-    _PROVIDER_INVALIDATION_BROADCASTER = broadcaster
+    """注册跨进程供应商失效/撤销广播回调（由 composition 装配，保持 providers -> runtime 零反向依赖）。"""
+    _PROVIDER_INVALIDATION_BROADCASTER.set(broadcaster)
 
 
 async def _invalidate_and_broadcast_provider(
@@ -1083,7 +1085,7 @@ async def _invalidate_and_broadcast_provider(
         reason=reason,
         revoked_version=revoked_version,
     )
-    broadcaster = _PROVIDER_INVALIDATION_BROADCASTER
+    broadcaster = _PROVIDER_INVALIDATION_BROADCASTER.get()
     if broadcaster is not None:
         with suppress(Exception):
             await broadcaster(

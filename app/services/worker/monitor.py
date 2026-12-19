@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from app.core.settings import WorkerSettings
 from app.core.tenant import system_cross_tenant_scope
 from app.models.run import RunWorkerHeartbeat
-from app.services.runs.lifecycle import db_shanghai_now
+from app.services.runtime.attempts import db_shanghai_now
 
 DEFAULT_WORKER_STALE_SECONDS = WorkerSettings().stale_seconds
 WORKER_STALE_SECONDS = DEFAULT_WORKER_STALE_SECONDS

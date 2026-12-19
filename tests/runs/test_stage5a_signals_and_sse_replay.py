@@ -14,11 +14,11 @@ from app.core.enums.run import InterruptKind, RunExecutionMode, RunState
 from app.core.security import utc_now
 from app.core.tenant import tenant_scope
 from app.models.auth import Admin, AuthSession
-from app.services.runs.events import append_system_ag_ui_events
-from app.services.runs.lifecycle import (
+from app.services.runtime.attempts import append_system_ag_ui_events
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.finalization import complete_run
+from app.services.runtime.lifecycle import (
     attempt_from_run,
-    claim_run,
-    complete_run,
     create_run,
     drain_run_notifications,
     pop_post_commit_signals,
@@ -27,9 +27,9 @@ from app.services.runs.lifecycle import (
     queue_run_notification,
     queue_worker_wakeup,
 )
-from app.services.runs.streaming import bus as bus_module
-from app.services.runs.streaming import sse as sse_module
-from app.services.runs.streaming.sse import (
+from app.services.runtime.streaming import bus as bus_module
+from app.services.runtime.streaming import sse as sse_module
+from app.services.runtime.streaming.sse import (
     ReplaySourceCursor,
     ReplaySourceSnapshot,
     ReplayState,

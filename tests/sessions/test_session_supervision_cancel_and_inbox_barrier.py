@@ -27,11 +27,11 @@ from app.models.base import shanghai_now
 from app.models.run import AgentRun, RunInterrupt
 from app.models.session import AgentSession, SessionInboxEvent
 from app.models.space import CollabMessage, CollabSpace, CollabSpaceMember
-from app.services.runs.events import append_ag_ui_events
-from app.services.runs.lifecycle import (
+from app.services.runtime.attempts import append_ag_ui_events
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.finalization import complete_run
+from app.services.runtime.lifecycle import (
     attempt_from_run,
-    claim_run,
-    complete_run,
     create_run,
     pop_post_commit_signals,
     transition_run_state,
@@ -126,7 +126,7 @@ async def test_session_cancel_endpoint_cancels_full_supervision_tree_and_expires
         del redis_enabled
         cancel_signals.append(run_id)
 
-    monkeypatch.setattr("app.services.runs.lifecycle.notify_run_cancel", _capture_cancel)
+    monkeypatch.setattr("app.services.runtime.attempts.notify_run_cancel", _capture_cancel)
 
     async with session_test_env(tmp_path, _USERS) as env:
         owner_headers = env.auth("sup-owner")
@@ -463,7 +463,7 @@ async def test_inbox_execute_wakeup_within_tenant_scope_and_120s_worker_lease(
         scope = get_tenant_scope()
         observed_scopes.append((scope.mode, scope.tenant_id))
 
-    monkeypatch.setattr("app.services.runs.lifecycle.notify_run_event", _spy_notify_run_event)
+    monkeypatch.setattr("app.services.runtime.attempts.notify_run_event", _spy_notify_run_event)
 
     async with session_test_env(tmp_path, _USERS) as env:
         owner_headers = env.auth("sup-owner")

@@ -25,8 +25,13 @@ from app.core.settings import AppSettings
 from app.core.tenant import tenant_scope
 from app.db import session as _db_session_hooks  # noqa: F401
 from app.models.run import AgentRun, RunToolAction
-from app.services.runs.lifecycle import RunConflictError, attempt_from_run, claim_run, create_run
-from app.services.runs.tool_actions import (
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.lifecycle import (
+    RunConflictError,
+    attempt_from_run,
+    create_run,
+)
+from app.services.tools.invocation import (
     PlannedToolActionInput,
     acquire_action_dispatch,
     apply_action_approval_decision,
@@ -35,10 +40,10 @@ from app.services.runs.tool_actions import (
     mark_action_waiting_approval,
     prepare_planned_tool_actions,
 )
-from app.services.tools.authorization import ToolDefinition
-from app.services.tools.call_runner import run_governed_tool_call
-from app.services.tools.execution import RemoteToolError, ToolNotSentError
-from app.services.tools.registry import active_tool_context, build_tool_spec
+from app.services.auth.authorization import ToolDefinition
+from app.services.tools.invocation import run_governed_tool_call
+from app.services.tools.definitions import RemoteToolError, ToolNotSentError
+from app.services.tools.bindings import active_tool_context, build_tool_spec
 from tests.support.migrations import run_alembic_cmd
 from tests.support.v2 import TestUserSpec, v2_test_env
 

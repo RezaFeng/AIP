@@ -24,6 +24,7 @@ from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelCapability
 from app.core.enums.run import RunCallKind, RunEventType, RunExecutionMode, RunState, RunTriggerSource
 from app.core.enums.tool import RecoveryPolicy, ToolActionDomain, ToolEffect
+from app.core.registry import PluginSlot
 from app.core.settings import McpSettings, RunRuntimeSettings
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
@@ -51,18 +52,17 @@ from app.services.artifacts.context import filter_vision_context_ids, save_run_a
 from app.services.artifacts.store import list_ready_deliverables_by_runs
 from app.services.projects.service import get_owned_project_summary, touch_project_activity
 from app.services.providers.availability import effective_capabilities
-from app.services.runs.hooks import (
+from app.services.runtime.contracts import (
     ContextDocumentItem,
     RunContextContribution,
     register_run_context_provider,
     register_run_state_listener,
 )
-from app.services.runs.lifecycle import (
+from app.services.runtime.lifecycle import (
     TERMINAL_STATES,
     PostCommitSignals,
     RunConflictError,
     RunNotFoundError,
-    bind_run_delivery_target,
     create_run,
     flush_post_commit_signals,
     pop_post_commit_signals,
@@ -71,7 +71,8 @@ from app.services.runs.lifecycle import (
     request_cancel,
     update_queued_run_by_actor,
 )
-from app.services.runs.queries import load_run_user_message_and_attachments
+from app.services.runtime.supervision import bind_run_delivery_target
+from app.services.runtime.queries import load_run_user_message_and_attachments
 from app.services.sessions.blackboard import build_session_blackboard_out
 from app.services.sessions.delegation import load_delegatable_roster, transfer_pending_delivery_targets
 from app.services.sessions.inbox import INBOX_SOURCE_WORKSPACE_TASK_TERMINAL, enqueue_session_inbox_event
@@ -81,8 +82,8 @@ from app.services.sessions.service import (
     validate_session_model,
 )
 from app.services.skills.bindings import snapshot_run_skills
-from app.services.tools.authorization import ToolDefinition
-from app.services.tools.registry import (
+from app.services.auth.authorization import ToolDefinition
+from app.services.tools.bindings import (
     ToolCatalogEntry,
     ToolContext,
     ToolSourceContext,
@@ -226,38 +227,19 @@ class SpaceWorkspaceAdapter(Protocol):
     ) -> list[dict[str, Any]]: ...
 
 
-_SPACE_WORKSPACE_ADAPTER: SpaceWorkspaceAdapter | None = None
-_WORKSPACE_TASK_REGISTRIES_FROZEN: bool = False
-
-
-def freeze_workspace_task_registries() -> None:
-    """冻结工作区任务适配器注册表。"""
-    global _WORKSPACE_TASK_REGISTRIES_FROZEN
-    _WORKSPACE_TASK_REGISTRIES_FROZEN = True
-
-
-def unfreeze_workspace_task_registries() -> None:
-    """解冻工作区任务适配器注册表（仅供受控测试重置使用）。"""
-    global _WORKSPACE_TASK_REGISTRIES_FROZEN
-    _WORKSPACE_TASK_REGISTRIES_FROZEN = False
-
-
-def is_workspace_task_registries_frozen() -> bool:
-    """返回工作区任务适配器注册表是否已冻结。"""
-    return _WORKSPACE_TASK_REGISTRIES_FROZEN
+_SPACE_WORKSPACE_ADAPTER: PluginSlot[SpaceWorkspaceAdapter] = PluginSlot(
+    "sessions.workspace_tasks.space_workspace_adapter"
+)
 
 
 def register_space_workspace_adapter(adapter: SpaceWorkspaceAdapter | None) -> None:
     """注册或替换协作空间工作区适配器（由 spaces/hooks.py 在装配期调用）。"""
-    if _WORKSPACE_TASK_REGISTRIES_FROZEN:
-        raise RuntimeError("工作区任务适配器注册表已冻结，禁止在装配完成后动态修改")
-    global _SPACE_WORKSPACE_ADAPTER
-    _SPACE_WORKSPACE_ADAPTER = adapter
+    _SPACE_WORKSPACE_ADAPTER.set(adapter)
 
 
 def get_space_workspace_adapter() -> SpaceWorkspaceAdapter | None:
     """获取当前已注册的协作空间工作区适配器。"""
-    return _SPACE_WORKSPACE_ADAPTER
+    return _SPACE_WORKSPACE_ADAPTER.get()
 
 
 WORKSPACE_TASK_PROMPT_FRAGMENT = (
@@ -515,7 +497,7 @@ def _make_dispatch_workspace_task_tool(context: ToolContext) -> Tool[Any]:
                     origin_cancel_epoch = int(origin_session_row.cancel_epoch or 0)
 
             if current_run.space_id is not None and current_run.agent_id is None:
-                adapter = _SPACE_WORKSPACE_ADAPTER
+                adapter = _SPACE_WORKSPACE_ADAPTER.get()
                 if adapter is None:
                     raise ModelRetry("协作空间工作区适配器未就绪，无法派发空间任务")
                 actor_id = int(current_run.triggered_by_user_id or current_run.owner_id)
@@ -1292,7 +1274,7 @@ def _make_handoff_to_agent_tool(context: ToolContext) -> Tool[Any]:
             )
 
             if ro_run.space_id is not None:
-                adapter = _SPACE_WORKSPACE_ADAPTER
+                adapter = _SPACE_WORKSPACE_ADAPTER.get()
                 if adapter is None:
                     raise ModelRetry("协作空间工作区适配器未就绪，无法发起空间受控转交")
                 actor_id = int(ro_run.triggered_by_user_id or ro_run.owner_id)
@@ -1362,7 +1344,7 @@ def _make_handoff_to_agent_tool(context: ToolContext) -> Tool[Any]:
                 )
 
             if current_run.space_id is not None:
-                adapter = _SPACE_WORKSPACE_ADAPTER
+                adapter = _SPACE_WORKSPACE_ADAPTER.get()
                 if adapter is None:
                     raise ModelRetry("协作空间工作区适配器未就绪，无法发起空间受控转交")
                 assert matched is not None
@@ -1604,10 +1586,11 @@ class HandoffToolSource:
             return ()
 
         if run.space_id is not None:
-            if _SPACE_WORKSPACE_ADAPTER is None:
+            adapter = _SPACE_WORKSPACE_ADAPTER.get()
+            if adapter is None:
                 return ()
             actor_id = int(run.triggered_by_user_id or run.owner_id)
-            targets = await _SPACE_WORKSPACE_ADAPTER.list_handoff_targets(
+            targets = await adapter.list_handoff_targets(
                 db,
                 space_id=run.space_id,
                 exclude_agent_id=run.agent_id,

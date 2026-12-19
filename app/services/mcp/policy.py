@@ -37,8 +37,13 @@ from app.services.auth.hooks import (
     register_grant_revoked_listener,
     register_grant_target_validator,
 )
-from app.services.runs.lifecycle import TERMINAL_STATES, RunConflictError, RunNotFoundError, request_cancel_by_system
-from app.services.tools.policy import (
+from app.services.runtime.lifecycle import (
+    TERMINAL_STATES,
+    RunConflictError,
+    RunNotFoundError,
+    request_cancel_by_system,
+)
+from app.services.auth.delegation import (
     ToolDefinition,
     ToolPolicyFacts,
     compose_tool_authorization,

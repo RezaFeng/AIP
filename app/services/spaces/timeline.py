@@ -18,6 +18,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
+from app.core.registry import PluginRegistry
 from app.core.enums.model import ModelCapability, ModelDefaultSlot, ModelThinkingMode
 from app.core.enums.run import InterruptKind, InterruptState, RunExecutionMode, RunState, RunTriggerSource, describe_run_failure
 from app.core.enums.space import (
@@ -66,14 +67,14 @@ from app.services.artifacts.access import load_ready_artifact_ids_set
 from app.services.artifacts.context import check_context_files, save_run_attachments
 from app.services.artifacts.store import pin_artifacts_retention_by_ids
 from app.services.providers.availability import check_model_eligibility, effective_capabilities, resolve_default_model
-from app.services.runs.hooks import RunAccessDecision
-from app.services.runs.lifecycle import (
+from app.services.runtime.contracts import RunAccessDecision
+from app.services.runtime.lifecycle import (
     TERMINAL_STATES,
     RunConflictError,
     create_run,
     pop_post_commit_signals,
 )
-from app.services.runs.streaming.bus import notify_worker_wakeup
+from app.services.runtime.streaming.bus import notify_worker_wakeup
 from app.services.sessions.service import (
     SpaceTopicSessionSummary,
     create_space_topic_session,
@@ -114,7 +115,7 @@ from app.services.spaces.service import (
     update_space_last_message_metadata,
 )
 from app.services.spaces.streaming import build_space_event_stream, drain_space_events, queue_space_event
-from app.services.tools.registry import snapshot_run_tools
+from app.services.tools.bindings import snapshot_run_tools
 
 
 _HUMAN_WAIT_INTERRUPT_KINDS: tuple[str, ...] = tuple(HUMAN_WAIT_INTERRUPT_KINDS)
@@ -157,43 +158,22 @@ class SpaceMessageWithdrawnListener(Protocol):
     ) -> None: ...
 
 
-_SPACE_MESSAGE_CREATED_LISTENERS: dict[str, SpaceMessageCreatedListener] = {}
-_SPACE_MESSAGE_WITHDRAWN_LISTENERS: dict[str, SpaceMessageWithdrawnListener] = {}
-_SPACE_TIMELINE_FROZEN: bool = False
-
-
-def _require_space_timeline_mutable() -> None:
-    if _SPACE_TIMELINE_FROZEN:
-        raise RuntimeError("协作空间消息时间线监听器注册表已冻结，禁止在装配完成后动态修改")
-
-
-def freeze_space_timeline_registries() -> None:
-    """冻结协作空间消息创建/撤回监听器注册表。"""
-    global _SPACE_TIMELINE_FROZEN
-    _SPACE_TIMELINE_FROZEN = True
-
-
-def unfreeze_space_timeline_registries() -> None:
-    """解冻协作空间消息时间线监听器注册表（仅供受控测试重置使用）。"""
-    global _SPACE_TIMELINE_FROZEN
-    _SPACE_TIMELINE_FROZEN = False
-
-
-def is_space_timeline_registries_frozen() -> bool:
-    """返回协作空间消息时间线监听器注册表是否已冻结。"""
-    return _SPACE_TIMELINE_FROZEN
+_SPACE_MESSAGE_CREATED_LISTENERS: PluginRegistry[str, SpaceMessageCreatedListener] = PluginRegistry(
+    "spaces.timeline.message_created_listeners"
+)
+_SPACE_MESSAGE_WITHDRAWN_LISTENERS: PluginRegistry[str, SpaceMessageWithdrawnListener] = PluginRegistry(
+    "spaces.timeline.message_withdrawn_listeners"
+)
 
 
 def register_space_message_created_listener(name: str, listener: SpaceMessageCreatedListener) -> None:
     """注册协作空间人类消息入库同事务监听器（依赖倒置，零反向导入）。"""
-    _require_space_timeline_mutable()
-    _SPACE_MESSAGE_CREATED_LISTENERS[name] = listener
+    _SPACE_MESSAGE_CREATED_LISTENERS.register(name, listener)
 
 
 def unregister_space_message_created_listener(name: str) -> None:
     """注销协作空间消息创建监听器。"""
-    _require_space_timeline_mutable()
-    _SPACE_MESSAGE_CREATED_LISTENERS.pop(name, None)
+    _SPACE_MESSAGE_CREATED_LISTENERS.unregister(name)
 
 
 async def notify_space_message_created(
@@ -205,7 +185,7 @@ async def notify_space_message_created(
     seq: int,
     agent_id: int | None = None,
 ) -> None:
-    for listener in tuple(_SPACE_MESSAGE_CREATED_LISTENERS.values()):
+    for listener in _SPACE_MESSAGE_CREATED_LISTENERS.values():
         await listener(
             db,
             tenant_id=tenant_id,
@@ -218,14 +198,12 @@ async def notify_space_message_created(
 
 def register_space_message_withdrawn_listener(name: str, listener: SpaceMessageWithdrawnListener) -> None:
     """注册协作空间消息撤回同事务监听器（供记忆域级联失效证据与索引）。"""
-    _require_space_timeline_mutable()
-    _SPACE_MESSAGE_WITHDRAWN_LISTENERS[name] = listener
+    _SPACE_MESSAGE_WITHDRAWN_LISTENERS.register(name, listener)
 
 
 def unregister_space_message_withdrawn_listener(name: str) -> None:
     """注销协作空间消息撤回监听器。"""
-    _require_space_timeline_mutable()
-    _SPACE_MESSAGE_WITHDRAWN_LISTENERS.pop(name, None)
+    _SPACE_MESSAGE_WITHDRAWN_LISTENERS.unregister(name)
 
 
 async def notify_space_message_withdrawn(
@@ -235,7 +213,7 @@ async def notify_space_message_withdrawn(
     space_id: str,
     message_id: str,
 ) -> None:
-    for listener in tuple(_SPACE_MESSAGE_WITHDRAWN_LISTENERS.values()):
+    for listener in _SPACE_MESSAGE_WITHDRAWN_LISTENERS.values():
         await listener(
             db,
             tenant_id=tenant_id,

@@ -29,6 +29,7 @@ from app.core.enums.run import (
     SessionSubmissionReason,
 )
 from app.core.enums.tool import BuiltinCapability
+from app.core.registry import PluginSlot, assert_plugin_registries_mutable
 from app.core.settings import ArtifactStorageSettings, McpSettings, RunRuntimeSettings
 from app.core.tenant import require_current_tenant_id
 from app.models.agent import AgentConfig
@@ -64,7 +65,7 @@ from app.services.providers.availability import (
     list_eligible_text_models,
     resolve_default_model,
 )
-from app.services.runs.hooks import (
+from app.services.runtime.contracts import (
     ContextDocumentItem,
     RunContextContribution,
     evaluate_run_access,
@@ -75,32 +76,36 @@ from app.services.runs.hooks import (
     register_run_dispatch_filter,
     register_run_state_listener,
 )
-from app.services.runs.lifecycle import (
+from app.services.runtime.attempts import (
+    release_root_budget_action,
+    reserve_root_budget_action,
+    resolve_root_run_id,
+    settle_root_budget_action,
+)
+from app.services.runtime.finalization import detach_interrupted_run
+from app.services.runtime.lifecycle import (
     TERMINAL_STATES,
     RootBudgetExceededError,
     RunConflictError,
     RunNotFoundError,
     SubmissionLookupStatus,
     create_run,
-    detach_interrupted_run,
     get_event_seq,
-    list_child_runs,
     lookup_run_by_request_key,
     queue_blackboard_revision,
     queue_run_notification,
     queue_worker_wakeup,
-    release_root_budget_action,
     request_cancel_by_system,
-    reserve_root_budget_action,
+)
+from app.services.runtime.supervision import (
+    list_child_runs,
     set_run_execution_mode,
     transfer_supervised_runs_on_handoff,
     update_run_wait_dependencies,
-    resolve_root_run_id,
-    settle_root_budget_action,
 )
-from app.services.runs.queries import load_run_user_message_and_attachments
-from app.services.runs.streaming.bus import notify_run_event, notify_worker_wakeup
-from app.services.runs.streaming.sse import bump_blackboard_revision
+from app.services.runtime.queries import load_run_user_message_and_attachments
+from app.services.runtime.streaming.bus import notify_run_event, notify_worker_wakeup
+from app.services.runtime.streaming.sse import bump_blackboard_revision
 from app.services.sessions.inbox import (
     INBOX_SOURCE_SUBAGENT_BLOCKED,
     INBOX_SOURCE_SUBAGENT_TERMINAL,
@@ -144,8 +149,8 @@ from app.services.sessions.subagent_tools import (
     format_delegation_resume_result,
 )
 from app.services.skills.bindings import copy_run_skills, list_authorized_agent_skill_summaries, snapshot_run_skills
-from app.services.tools.assembly import link_run_task_metadata
-from app.services.tools.registry import (
+from app.services.tools.execution import link_run_task_metadata
+from app.services.tools.bindings import (
     ToolContext,
     register_deferred_resume_formatter,
     register_tool_source,
@@ -510,26 +515,12 @@ class SpaceDelegationTarget:
 
 SpaceDelegationRosterProvider = Callable[[AsyncSession, AgentRun], Awaitable[list[dict] | None]]
 SpaceDelegationTargetResolver = Callable[[AsyncSession, AgentRun, int], Awaitable[SpaceDelegationTarget | None]]
-_SPACE_DELEGATION_ROSTER_PROVIDER: SpaceDelegationRosterProvider | None = None
-_SPACE_DELEGATION_TARGET_RESOLVER: SpaceDelegationTargetResolver | None = None
-_DELEGATION_REGISTRIES_FROZEN: bool = False
-
-
-def freeze_delegation_registries() -> None:
-    """冻结委派域空间提供方注册表。"""
-    global _DELEGATION_REGISTRIES_FROZEN
-    _DELEGATION_REGISTRIES_FROZEN = True
-
-
-def unfreeze_delegation_registries() -> None:
-    """解冻委派域空间提供方注册表（仅供受控测试重置使用）。"""
-    global _DELEGATION_REGISTRIES_FROZEN
-    _DELEGATION_REGISTRIES_FROZEN = False
-
-
-def is_delegation_registries_frozen() -> bool:
-    """返回委派域空间提供方注册表是否已冻结。"""
-    return _DELEGATION_REGISTRIES_FROZEN
+_SPACE_DELEGATION_ROSTER_PROVIDER: PluginSlot[SpaceDelegationRosterProvider] = PluginSlot(
+    "sessions.delegation.space_roster_provider"
+)
+_SPACE_DELEGATION_TARGET_RESOLVER: PluginSlot[SpaceDelegationTargetResolver] = PluginSlot(
+    "sessions.delegation.space_target_resolver"
+)
 
 
 def register_space_delegation_provider(
@@ -537,11 +528,9 @@ def register_space_delegation_provider(
     roster_provider: SpaceDelegationRosterProvider,
     target_resolver: SpaceDelegationTargetResolver,
 ) -> None:
-    if _DELEGATION_REGISTRIES_FROZEN:
-        raise RuntimeError("委派域空间提供方注册表已冻结，禁止在装配完成后动态修改")
-    global _SPACE_DELEGATION_ROSTER_PROVIDER, _SPACE_DELEGATION_TARGET_RESOLVER
-    _SPACE_DELEGATION_ROSTER_PROVIDER = roster_provider
-    _SPACE_DELEGATION_TARGET_RESOLVER = target_resolver
+    assert_plugin_registries_mutable()
+    _SPACE_DELEGATION_ROSTER_PROVIDER.set(roster_provider)
+    _SPACE_DELEGATION_TARGET_RESOLVER.set(target_resolver)
 
 
 _ARTIFACT_HTTP_ERRORS = ((ArtifactNotFoundError, 404, 10002), (ArtifactConflictError, 409, 10005), (ArtifactTooLargeError, 413, 10005))
@@ -1324,8 +1313,9 @@ async def _spawn_child_run(
     if parent.workspace_mode == AgentWorkspaceMode.READONLY.value and workspace_mode != AgentWorkspaceMode.READONLY.value:
         raise ModelRetry("只读模式的父子代理禁止为下级子代理提权至可写工作区")
     space_target: SpaceDelegationTarget | None = None
-    if parent.space_id is not None and specialist is not None and _SPACE_DELEGATION_TARGET_RESOLVER is not None:
-        space_target = await _SPACE_DELEGATION_TARGET_RESOLVER(db, parent, specialist.id)
+    target_resolver = _SPACE_DELEGATION_TARGET_RESOLVER.get()
+    if parent.space_id is not None and specialist is not None and target_resolver is not None:
+        space_target = await target_resolver(db, parent, specialist.id)
         if space_target is None:
             raise ModelRetry(f"成员「{specialist.name}」未在当前协作空间启用，无法委派")
         workspace_mode = space_target.workspace_mode
@@ -1700,10 +1690,11 @@ async def _resolve_delegation_scope(
     mentioned_set = set(mentioned)
     allow_ad_hoc = True
     if run.space_id is not None:
+        roster_provider = _SPACE_DELEGATION_ROSTER_PROVIDER.get()
         if run.agent_id is None:
             if not has_delegation_cap:
                 return None
-            space_roster = (await _SPACE_DELEGATION_ROSTER_PROVIDER(db, run) if _SPACE_DELEGATION_ROSTER_PROVIDER is not None else []) or []
+            space_roster = (await roster_provider(db, run) if roster_provider is not None else []) or []
             roster = [
                 item
                 for item in space_roster
@@ -1715,9 +1706,9 @@ async def _resolve_delegation_scope(
             ]
             allow_ad_hoc = True
         else:
-            if _SPACE_DELEGATION_ROSTER_PROVIDER is None:
+            if roster_provider is None:
                 return None
-            space_roster = await _SPACE_DELEGATION_ROSTER_PROVIDER(db, run)
+            space_roster = await roster_provider(db, run)
             if not space_roster:
                 return None
             roster = [

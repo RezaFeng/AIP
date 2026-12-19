@@ -28,6 +28,7 @@ from openpyxl import load_workbook
 from PIL import Image, UnidentifiedImageError
 import pymupdf
 
+from app.core.registry import PluginSlot
 from app.core.settings import MAX_UPLOAD_FILES, ArtifactStorageSettings
 
 # ── 统一领域异常体系（零 HTTP 框架耦合） ──
@@ -287,16 +288,15 @@ def context_max_bytes(settings: ArtifactStorageSettings | None = None) -> int:
 # ── 可插拔 OCR 钩子（零耦合 providers） ──
 
 DocumentOcrHook = Callable[[bytes, str], Awaitable[str | None]]
-_DOCUMENT_OCR_HOOK: DocumentOcrHook | None = None
+_DOCUMENT_OCR_HOOK: PluginSlot[DocumentOcrHook] = PluginSlot("artifacts.codecs.document_ocr_hook")
 
 
 def register_document_ocr_hook(hook: DocumentOcrHook | None) -> None:
-    global _DOCUMENT_OCR_HOOK
-    _DOCUMENT_OCR_HOOK = hook
+    _DOCUMENT_OCR_HOOK.set(hook)
 
 
 def get_document_ocr_hook() -> DocumentOcrHook | None:
-    return _DOCUMENT_OCR_HOOK
+    return _DOCUMENT_OCR_HOOK.get()
 
 
 # ── 纯数据结构 ──

@@ -12,6 +12,7 @@ import weakref
 from redis.exceptions import RedisError
 
 from app.core.lifespan import register_shutdown_hook
+from app.core.registry import PluginSlot, assert_plugin_registries_mutable
 from app.db.redis_client import get_redis_pool
 
 
@@ -45,31 +46,12 @@ _TAIL_SCAN_COUNT = 8
 
 BlackboardRevisionGetter = Callable[[str, str | None], Awaitable[int]]
 BlackboardRevisionBumper = Callable[[str, str | None], Awaitable[int]]
-_BLACKBOARD_REVISION_GETTER: BlackboardRevisionGetter | None = None
-_BLACKBOARD_REVISION_BUMPER: BlackboardRevisionBumper | None = None
-_STREAM_BUS_REGISTRIES_FROZEN: bool = False
-
-
-def _require_stream_bus_registries_mutable() -> None:
-    if _STREAM_BUS_REGISTRIES_FROZEN:
-        raise RuntimeError("事件流总线钩子注册表已冻结，禁止在装配完成后动态修改")
-
-
-def freeze_stream_bus_registries() -> None:
-    """冻结事件流总线黑板修订覆写钩子注册表。"""
-    global _STREAM_BUS_REGISTRIES_FROZEN
-    _STREAM_BUS_REGISTRIES_FROZEN = True
-
-
-def unfreeze_stream_bus_registries() -> None:
-    """解冻事件流总线黑板修订覆写钩子注册表（仅供受控测试重置使用）。"""
-    global _STREAM_BUS_REGISTRIES_FROZEN
-    _STREAM_BUS_REGISTRIES_FROZEN = False
-
-
-def is_stream_bus_registries_frozen() -> bool:
-    """返回事件流总线钩子注册表是否已冻结。"""
-    return _STREAM_BUS_REGISTRIES_FROZEN
+_BLACKBOARD_REVISION_GETTER: PluginSlot[BlackboardRevisionGetter] = PluginSlot(
+    "runtime.streaming.bus.blackboard_revision_getter"
+)
+_BLACKBOARD_REVISION_BUMPER: PluginSlot[BlackboardRevisionBumper] = PluginSlot(
+    "runtime.streaming.bus.blackboard_revision_bumper"
+)
 
 
 def register_blackboard_revision_hooks(
@@ -78,18 +60,16 @@ def register_blackboard_revision_hooks(
     bumper: BlackboardRevisionBumper,
 ) -> None:
     """注册外部黑板修订号覆写钩子（供测试或自定义扩展覆盖默认跨进程总线实现）。"""
-    _require_stream_bus_registries_mutable()
-    global _BLACKBOARD_REVISION_GETTER, _BLACKBOARD_REVISION_BUMPER
-    _BLACKBOARD_REVISION_GETTER = getter
-    _BLACKBOARD_REVISION_BUMPER = bumper
+    assert_plugin_registries_mutable()
+    _BLACKBOARD_REVISION_GETTER.set(getter)
+    _BLACKBOARD_REVISION_BUMPER.set(bumper)
 
 
 def unregister_blackboard_revision_hooks() -> None:
     """注销外部黑板修订号覆写钩子，恢复默认跨进程总线实现。"""
-    _require_stream_bus_registries_mutable()
-    global _BLACKBOARD_REVISION_GETTER, _BLACKBOARD_REVISION_BUMPER
-    _BLACKBOARD_REVISION_GETTER = None
-    _BLACKBOARD_REVISION_BUMPER = None
+    assert_plugin_registries_mutable()
+    _BLACKBOARD_REVISION_GETTER.clear()
+    _BLACKBOARD_REVISION_BUMPER.clear()
 
 
 def blackboard_scope_keys(session_id: str | None, project_id: str | None) -> tuple[str, ...]:
@@ -592,9 +572,10 @@ async def bump_blackboard_scopes(
     keys = blackboard_scope_keys(session_id, project_id)
     if not keys:
         return 0
-    if _BLACKBOARD_REVISION_BUMPER is not None:
+    bumper = _BLACKBOARD_REVISION_BUMPER.get()
+    if bumper is not None:
         try:
-            return int(await _BLACKBOARD_REVISION_BUMPER(session_id or "", project_id))
+            return int(await bumper(session_id or "", project_id))
         except Exception:
             pass
     latest = 0
@@ -614,9 +595,10 @@ async def get_blackboard_scopes_revision(
     keys = blackboard_scope_keys(session_id, project_id)
     if not keys:
         return 0
-    if _BLACKBOARD_REVISION_GETTER is not None:
+    getter = _BLACKBOARD_REVISION_GETTER.get()
+    if getter is not None:
         try:
-            remote = int(await _BLACKBOARD_REVISION_GETTER(session_id or "", project_id))
+            remote = int(await getter(session_id or "", project_id))
             if remote >= 0:
                 return remote
         except Exception:

@@ -31,21 +31,22 @@ from app.models.run import AgentRun
 from app.models.sandbox import SandboxLease
 from app.models.session import AgentSession
 from app.services.artifacts.blob import SANDBOX_BLOB_NAMESPACE, read_blob
-from app.services.runs.lifecycle import claim_run, complete_run, create_run, attempt_from_run
-from app.services.sandbox.contract import (
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.finalization import complete_run
+from app.services.runtime.lifecycle import create_run, attempt_from_run
+from app.services.sandbox.compute import ComputeInstanceStatus, SandboxExecResult
+from app.services.sandbox.mounts import (
     MAX_WORKSPACE_BYTES,
     MAX_WORKSPACE_FILES,
-    ComputeInstanceStatus,
-    SandboxExecResult,
     SandboxSkillMount,
     WorkspaceUnrecoverableError,
     build_safe_tar_gz,
     extract_safe_tar_gz,
     resolve_mount_plan,
 )
-from app.services.sandbox.opensandbox import OpenSandboxBackend, _OpenSandboxRemoteWorkspaceStorage
-import app.services.sandbox.sessions as sandbox_sessions_module
-from app.services.sandbox.sessions import (
+from app.services.sandbox.backends.opensandbox import OpenSandboxBackend, _OpenSandboxRemoteWorkspaceStorage
+import app.services.sandbox.lifecycle as sandbox_sessions_module
+from app.services.sandbox.lifecycle import (
     SandboxExecutionError,
     SandboxSessionManager,
     destroy_scope_sandbox,
@@ -58,7 +59,7 @@ from app.services.tools.builtin.workspace import (
     delete_workspace_file_tool,
     publish_workspace_output_deliverables,
 )
-from app.services.tools.registry import ToolContext
+from app.services.tools.bindings import ToolContext
 from tests.support.models import invoke_tool
 from tests.support.paths import REPO_ROOT
 from tests.support.sandbox import InMemorySandboxFiles
@@ -147,7 +148,7 @@ class _InMemorySandboxBackend:
 
     @property
     def capabilities(self):
-        from app.services.sandbox.contract import BackendCapabilities
+        from app.services.sandbox.mounts import BackendCapabilities
 
         return BackendCapabilities(
             backend_name=self.backend_name,
@@ -423,14 +424,14 @@ async def test_opensandbox_connect_distinguishes_missing_vs_transient_error(monk
         del args, kwargs
         raise SandboxApiException("not found", status_code=404)
 
-    monkeypatch.setattr("app.services.sandbox.opensandbox.Sandbox.connect", _raise_404)
+    monkeypatch.setattr("app.services.sandbox.backends.opensandbox.Sandbox.connect", _raise_404)
     assert await provider.connect("sbx-gone") is None
 
     async def _raise_503(*args, **kwargs):
         del args, kwargs
         raise SandboxApiException("service unavailable", status_code=503)
 
-    monkeypatch.setattr("app.services.sandbox.opensandbox.Sandbox.connect", _raise_503)
+    monkeypatch.setattr("app.services.sandbox.backends.opensandbox.Sandbox.connect", _raise_503)
     with pytest.raises(SandboxExecutionError):
         await provider.connect("sbx-blip")
 
@@ -581,7 +582,7 @@ async def test_opensandbox_ensure_pool_is_single_flight_under_concurrency(monkey
             del graceful
             self.shutdown_calls += 1
 
-    monkeypatch.setattr("app.services.sandbox.opensandbox.SandboxPoolAsync", _FakePool)
+    monkeypatch.setattr("app.services.sandbox.backends.opensandbox.SandboxPoolAsync", _FakePool)
 
     backend = OpenSandboxBackend(
         CodeSandboxSettings(service_url="http://127.0.0.1:18090", warm_pool_max_idle=1),
@@ -905,7 +906,7 @@ async def test_sessions_streaming_hibernate_restore_and_rebuild_cleans_tmp_files
     async def _fake_skill_loader(_sessions, _run_id, _owner_id, _settings):
         return list(current_mounts)
 
-    monkeypatch.setattr(sandbox_sessions_module, "_SANDBOX_SKILL_MOUNT_LOADER", _fake_skill_loader)
+    monkeypatch.setattr(sandbox_sessions_module._SANDBOX_SKILL_MOUNT_LOADER, "_value", _fake_skill_loader)
 
     try:
         run1 = await _new_claimed_run(sessions, "s-conv", "stream hibernate")

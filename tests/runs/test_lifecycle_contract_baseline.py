@@ -20,8 +20,8 @@ from app.core.enums.tool import RecoveryPolicy, ToolEffect
 from app.models.artifact import Artifact
 from app.models.run import AgentRun, AgentRunMessage, RunInterrupt
 from app.services.artifacts.store import save_deliverable_text
-from app.services.harness.engine import execute_text_run
-from app.services.worker.lease import make_single_run_cancel_watcher
+from app.services.runtime.execution import execute_text_run
+from app.services.worker.admission import make_single_run_cancel_watcher
 from tests.support.ag_ui import VALIDATOR, extract_protocol_frames, parse_sse_frames
 from tests.support.models import (
     ScriptedChatModel,

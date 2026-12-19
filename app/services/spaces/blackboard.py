@@ -46,8 +46,8 @@ from app.services.agents.service import format_specialist_roster_line, normalize
 from app.services.artifacts.access import load_accessible_artifacts_by_ids, safe_input_filename
 from app.services.artifacts.codecs import ArtifactNotFoundError
 from app.services.mcp.bindings import list_authorized_agent_mcp_summaries
-from app.services.runs.hooks import ContextDocumentItem
-from app.services.runs.lifecycle import TERMINAL_STATES
+from app.services.runtime.contracts import ContextDocumentItem
+from app.services.runtime.lifecycle import TERMINAL_STATES
 from app.services.sessions.service import (
     SpaceTopicSessionSummary,
     get_space_topic_sessions_by_ids,

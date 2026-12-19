@@ -21,15 +21,12 @@ from app.models.auth import Admin
 from app.models.sandbox import SandboxLease
 from app.models.session import AgentSession
 from app.models.skill import Skill, SkillVersion
-from app.services.runs.lifecycle import claim_run, create_run
-from app.services.sandbox.contract import (
-    ComputeInstanceStatus,
-    SandboxExecResult,
-    SandboxSkillMount,
-    resolve_mount_plan,
-)
-from app.services.sandbox.opensandbox import OpenSandboxBackend, _sanitize_metadata_label
-from app.services.sandbox.sessions import (
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.lifecycle import create_run
+from app.services.sandbox.compute import ComputeInstanceStatus, SandboxExecResult
+from app.services.sandbox.mounts import SandboxSkillMount, resolve_mount_plan
+from app.services.sandbox.backends.opensandbox import OpenSandboxBackend, _sanitize_metadata_label
+from app.services.sandbox.lifecycle import (
     SandboxSessionManager,
     prune_local_tool_directories,
     register_referenced_skill_hash_loader,
@@ -142,7 +139,7 @@ class _NativeMountFakeBackend:
 
     @property
     def capabilities(self):
-        from app.services.sandbox.contract import BackendCapabilities
+        from app.services.sandbox.mounts import BackendCapabilities
 
         return BackendCapabilities(
             backend_name=self.backend_name,
@@ -205,9 +202,9 @@ async def test_session_manager_native_skill_mounts_zero_copy_and_rebuild_on_chan
     async def _loader(_sessions, _run_id: str, _owner_id: int, _settings: AppSettings) -> list[SandboxSkillMount]:
         return list(current_mounts)
 
-    from app.services.sandbox import sessions as sessions_mod
+    from app.services.sandbox import lifecycle as sessions_mod
 
-    prev_loader = sessions_mod._SANDBOX_SKILL_MOUNT_LOADER
+    prev_loader = sessions_mod._SANDBOX_SKILL_MOUNT_LOADER.capture()
     register_sandbox_skill_mount_loader(_loader)
     backend = _NativeMountFakeBackend()
     manager = SandboxSessionManager(backend=backend, settings=settings)
@@ -241,7 +238,7 @@ async def test_session_manager_native_skill_mounts_zero_copy_and_rebuild_on_chan
         assert [m.content_hash for m in backend.created[1][0].skill_mounts] == ["2" * 64]
         assert await handle2.storage.read_bytes("report.txt") == b"keep-me"
     finally:
-        sessions_mod._SANDBOX_SKILL_MOUNT_LOADER = prev_loader
+        sessions_mod._SANDBOX_SKILL_MOUNT_LOADER.restore(prev_loader)
         await manager.aclose()
         await engine.dispose()
 
@@ -288,7 +285,7 @@ async def test_opensandbox_create_passes_sanitized_scope_metadata(monkeypatch: p
         captured.update(kwargs)
         return _FakeSandbox()
 
-    monkeypatch.setattr("app.services.sandbox.opensandbox.Sandbox.create", _fake_create)
+    monkeypatch.setattr("app.services.sandbox.backends.opensandbox.Sandbox.create", _fake_create)
     backend = OpenSandboxBackend(
         CodeSandboxSettings(
             backend="opensandbox",
@@ -333,7 +330,7 @@ async def test_prune_local_tool_directories_uses_mark_and_sweep_for_cas_skills(
     tmp_path: Path,
 ) -> None:
     """CAS Skill 目录应按可达性保护：保留活跃 Skill/在用沙箱挂载，仅清理无引用废弃包与 .tmp-* 残留。"""
-    import app.services.sandbox.sessions as sessions_mod
+    import app.services.sandbox.lifecycle as sessions_mod
 
     engine = create_test_sqlite_engine(tmp_path / "cas_gc.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
@@ -408,7 +405,7 @@ async def test_prune_local_tool_directories_uses_mark_and_sweep_for_cas_skills(
     settings = CodeSandboxSettings(storage_dir=str(storage_dir), resource_grace_seconds=60)
     try:
         # 1) 未注册 skill loader 时的 fail-safe：仅清理 .tmp-*，不误删任何 64 位 CAS 目录
-        monkeypatch.setattr(sessions_mod, "_REFERENCED_SKILL_HASH_LOADER", None)
+        monkeypatch.setattr(sessions_mod._REFERENCED_SKILL_HASH_LOADER, "_value", None)
         res_unregistered = await prune_local_tool_directories(sessions, settings=settings)
         assert res_unregistered["directories"] == 1
         assert not dirs["tmp_crash"].exists()

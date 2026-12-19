@@ -70,14 +70,11 @@ from app.services.mcp.policy import (
     user_credential_record,
 )
 from app.services.providers.availability import effective_capabilities
-from app.services.runs.events import append_running_event
-from app.services.runs.lifecycle import attempt_from_run
-from app.services.runs.streaming.bus import notify_run_event
-from app.services.tools.approval import (
-    SESSION_GRANT_SCHEMA_VERSION,
-    register_session_grant_provider,
-)
-from app.services.tools.authorization import (
+from app.services.runtime.attempts import append_running_event
+from app.services.runtime.lifecycle import attempt_from_run
+from app.services.runtime.streaming.bus import notify_run_event
+from app.services.auth.approvals import SESSION_GRANT_SCHEMA_VERSION, register_session_grant_provider
+from app.services.auth.authorization import (
     ResourceAuthorizationFact,
     ToolAuthorizationDecision,
     ToolBinding,
@@ -89,7 +86,7 @@ from app.services.tools.authorization import (
     register_resource_fact_resolver,
     tighten_authorization_decisions,
 )
-from app.services.tools.execution import (
+from app.services.tools.definitions import (
     RemoteCallTimeoutError,
     RemoteToolError,
     ToolArgumentsError,
@@ -99,7 +96,7 @@ from app.services.tools.execution import (
     redact_sensitive_value,
     validate_tool_arguments,
 )
-from app.services.tools.registry import (
+from app.services.tools.bindings import (
     READ_ONLY_DESCRIPTION_SUFFIX,
     ToolCatalogEntry,
     ToolContext,

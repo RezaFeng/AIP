@@ -49,29 +49,34 @@ from app.services.auth.identity import audit_execution_principal, resolve_run_ex
 from app.services.mcp.bindings import _catalog_schema_hash, mcp_model_tool_name
 from app.services.mcp.policy import StoredMcpPolicy, mcp_approval_policy
 from app.services.mcp.tool_source import McpToolSource
-from app.services.runs.lifecycle import (
+from app.services.runtime.attempts import claim_run, initialize_root_budget, load_root_budget_tracker
+from app.services.runtime.lifecycle import (
     AttemptRef,
     RunConflictError,
     attempt_from_run,
-    claim_run,
     create_run,
-    initialize_root_budget,
-    load_root_budget_tracker,
 )
-from app.services.runs.tool_actions import PlannedToolActionInput, prepare_planned_tool_actions
-from app.services.tools.approval import (
+from app.services.tools.invocation import PlannedToolActionInput, prepare_planned_tool_actions
+from app.core.registry import (
+    freeze_plugin_registries as freeze_approval_registries,
+    is_plugin_registries_frozen as is_approval_registries_frozen,
+    unfreeze_plugin_registries as unfreeze_approval_registries,
+)
+from app.services.auth.approvals import (
     DEFAULT_ACTION_APPROVAL_TTL_SECONDS,
     ApprovedActionEvidence,
     build_action_binding_payload,
     canonicalize_tool_arguments,
-    freeze_approval_registries,
-    is_approval_registries_frozen,
     register_approval_preview_provider,
-    unfreeze_approval_registries,
     verify_action_approval_evidence,
 )
-from app.services.tools.assembly import link_run_task_metadata
-from app.services.tools.authorization import (
+from app.services.tools.execution import link_run_task_metadata
+from app.core.registry import (
+    freeze_plugin_registries as freeze_authorization_registries,
+    is_plugin_registries_frozen as is_authorization_registries_frozen,
+    unfreeze_plugin_registries as unfreeze_authorization_registries,
+)
+from app.services.auth.authorization import (
     ToolDefinition,
     ToolPolicyFacts,
     ToolSearchMetadata,
@@ -79,30 +84,29 @@ from app.services.tools.authorization import (
     artifact_capability,
     automation_capability,
     compose_tool_authorization,
-    freeze_authorization_registries,
     intersect_capabilities,
     intersect_capability_layers,
-    is_authorization_registries_frozen,
     mcp_capability,
     memory_capability,
     register_run_access_tier_provider,
     sandbox_capability,
-    unfreeze_authorization_registries,
     unregister_run_access_tier_provider,
     workspace_capability,
 )
-from app.services.tools.call_runner import run_governed_tool_call
+from app.services.tools.invocation import run_governed_tool_call
 from app.services.tools.execution import AuthorizedInvocation
-from app.services.tools.registry import (
+from app.core.registry import (
+    freeze_plugin_registries as freeze_tool_registries,
+    is_plugin_registries_frozen as is_tool_registries_frozen,
+    unfreeze_plugin_registries as unfreeze_tool_registries,
+)
+from app.services.tools.bindings import (
     ToolCatalogEntry,
     ToolSourceContext,
     ToolSpec,
     active_tool_context,
     build_tool_spec,
-    freeze_tool_registries,
-    is_tool_registries_frozen,
     register_catalog_entry,
-    unfreeze_tool_registries,
 )
 from tests.support.v2 import TestUserSpec, v2_test_env
 

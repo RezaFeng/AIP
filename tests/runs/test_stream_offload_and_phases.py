@@ -25,29 +25,29 @@ from app.core.enums.run import InterruptKind, InterruptState, RunExecutionPhase,
 from app.models.auth import Admin
 from app.models.run import AgentRunEvent, AgentRunMessage
 from app.schemas.run import RunOut
-from app.services.runs.events import (
+from app.services.runtime.attempts import (
     STANDARD_AG_UI_EVENT_TYPES,
     load_ag_ui_frames_by_runs,
     max_ag_ui_seq,
     max_ag_ui_seqs_batch,
     replay_ag_ui_frames,
 )
-from app.services.runs.lifecycle import (
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.finalization import complete_run
+from app.services.runtime.lifecycle import (
     attempt_from_run,
     acknowledge_cancel,
     allocate_event_sequences,
-    claim_run,
-    complete_run,
     create_interrupt_request,
     create_run,
     pause_for_interrupt,
     request_cancel,
     resume_interrupted_run,
-    set_run_execution_phase,
 )
-from app.services.runs.streaming import bus as bus_module
-from app.services.runs.streaming import sse as sse_module
-from app.services.runs.streaming.ag_ui import (
+from app.services.runtime.steps import set_run_execution_phase
+from app.services.runtime.streaming import bus as bus_module
+from app.services.runtime.streaming import sse as sse_module
+from app.services.runtime.streaming.ag_ui import (
     AGUIEventBridge,
     load_ag_ui_frames,
     register_ag_ui_delivery_hook,

@@ -30,7 +30,7 @@ from app.services.memory.store_pg import (
     MemoryDeps,
     enqueue_embedding_key_rebuilds,
 )
-from app.services.runs.streaming.bus import notify_worker_wakeup
+from app.services.runtime.streaming.bus import notify_worker_wakeup
 
 
 def recall_budget_tokens(context_window: int | None, settings: MemoryRuntimeSettings) -> int:

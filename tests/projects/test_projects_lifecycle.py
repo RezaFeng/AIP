@@ -16,7 +16,7 @@ from app.models.project import Project
 from app.models.skill import AgentSkill
 from app.services.artifacts.blob import commit_temp_blob
 from app.services.artifacts.store import prune_artifacts
-from app.services.harness.engine import execute_text_run
+from app.services.runtime.execution import execute_text_run
 from app.services.projects.hooks import register_project_plugins
 from tests.support.artifacts import presigned_upload_file
 from tests.support.models import ScriptedChatModel, ai_text

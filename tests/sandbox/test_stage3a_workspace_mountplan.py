@@ -27,8 +27,8 @@ from app.core.settings import AppSettings, CodeSandboxSettings
 from app.models.auth import Admin
 from app.models.run import AgentRun
 from app.models.sandbox import SandboxLease
-from app.services.sandbox.bwrap import LocalBwrapBackend
-from app.services.sandbox.contract import (
+from app.services.sandbox.backends.bwrap import LocalBwrapBackend
+from app.services.sandbox.mounts import (
     WORKSPACE_MODE_MATRIX,
     SandboxConfigurationError,
     WorkspaceUnrecoverableError,
@@ -37,13 +37,17 @@ from app.services.sandbox.contract import (
     resolve_mount_plan,
     scope_workspace_subpath,
 )
-from app.services.sandbox.opensandbox import OpenSandboxBackend
-from app.services.sandbox.sessions import SandboxSessionManager, resolve_sandbox_scope
+from app.services.sandbox.backends.opensandbox import OpenSandboxBackend
+from app.services.sandbox.lifecycle import SandboxSessionManager, resolve_sandbox_scope
 from app.services.sandbox.workspace import SandboxWorkspaceBackend, SandboxWorkspaceCapability, wrap_run_workspace
-from app.services.tools.authorization import ToolDefinition, ToolPolicyFacts, compose_tool_authorization
+from app.services.auth.authorization import (
+    ToolDefinition,
+    ToolPolicyFacts,
+    compose_tool_authorization,
+)
 from app.services.tools.builtin.code_execution import CodeExecutionToolSource
 from app.services.tools.builtin.workspace import WorkspaceToolSource
-from app.services.tools.registry import ToolSourceContext
+from app.services.tools.bindings import ToolSourceContext
 from tests.support.v2 import create_test_sqlite_engine
 
 
@@ -228,7 +232,7 @@ async def test_mount_plan_dual_backend_contract_readonly_input_and_network_fail_
         created_remotes.append(remote)
         return remote
 
-    monkeypatch.setattr("app.services.sandbox.opensandbox.Sandbox.create", _fake_osb_create)
+    monkeypatch.setattr("app.services.sandbox.backends.opensandbox.Sandbox.create", _fake_osb_create)
     osb_backend = OpenSandboxBackend(osb_settings, supports_network_deny=True)
     osb_inst = await osb_backend.provision(plan_ro, ttl_seconds=300)
     osb_store = osb_backend.open_workspace_storage(osb_inst)

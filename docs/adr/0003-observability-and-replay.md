@@ -1,6 +1,6 @@
 # 0003: Native Pydantic AI OTLP Telemetry and Thin Run Replay (Supersedes Legacy Custom Span Domain)
 
-**Status**: Superseded by native Pydantic AI OpenTelemetry (`app/core/telemetry.py`) + thin `runs` replay endpoints (`app/services/runs/queries.py`).
+**Status**: Superseded by native Pydantic AI OpenTelemetry (`app/core/telemetry.py`) + thin `runs` replay endpoints (`app/services/runtime/queries.py`).
 
 ## Context & Architectural Evolution
 
@@ -10,7 +10,7 @@ An earlier iteration of Y-Point built a custom database-backed observability dom
    - Configured via standard `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_SERVICE_NAME`, and `OTEL_EXPORTER_OTLP_TIMEOUT_SECONDS` (zero overhead when endpoint is unset).
    - Calls `Agent.instrument_all(InstrumentationSettings(..., version=5, use_aggregated_usage_attribute_names=True))` and propagates W3C `TraceContext` across workers via `run_trace_context(trace_id, parent_run_id)` so main runs and delegated subagents share one unified trace tree.
    - Pairs out of the box with offline **Arize Phoenix** (`docker compose --env-file .env -f docker/docker-compose.yml --profile observability up -d`, listening on `:6006`) or any standard OTLP collector without maintaining bespoke span tables or dashboards.
-2. **Thin Owner-Only Step Fork & Evaluation Extraction (`app/services/runs/queries.py` & `app/api/v2/runs.py`)**:
+2. **Thin Owner-Only Step Fork & Evaluation Extraction (`app/services/runtime/queries.py` & `app/api/v2/runs.py`)**:
    - `GET /api/v2/runs/{run_id}/steps`: lists persisted single-DB `RunStepSnapshot` checkpoints and `forkable` state for the run owner.
    - `POST /api/v2/runs/{run_id}/steps/{step_id}/fork`: idempotently forks any closed step snapshot into a new independent `AgentSession` via `fork_run_step_from_snapshot` (`app/services/sessions/service.py`).
    - `POST /api/v2/runs/{run_id}/to-evaluation-sample`: extracts unredacted `(question, reference_answer, expected_contains)` samples directly from `AgentRunMessage` for the run owner.

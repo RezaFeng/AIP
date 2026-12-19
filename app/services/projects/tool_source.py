@@ -21,8 +21,8 @@ from app.services.artifacts.access import find_readable_session_file
 from app.services.auth.identity import audit
 from app.services.projects.files import bind_project_files, find_owned_project
 from app.services.projects.service import MAX_PROJECT_INSTRUCTIONS_CHARS
-from app.services.tools.authorization import ToolDefinition
-from app.services.tools.registry import (
+from app.services.auth.authorization import ToolDefinition
+from app.services.tools.bindings import (
     ToolCatalogEntry,
     ToolContext,
     ToolSourceContext,

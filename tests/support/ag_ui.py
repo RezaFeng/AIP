@@ -27,8 +27,8 @@ from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.session import AgentSession
 from app.services.auth.rbac import ensure_builtin_roles
 from app.services.auth.tenants import enroll_tenant_member, ensure_default_tenant
-from app.services.runs.lifecycle import get_owned_run
-from app.services.runs.streaming.ag_ui import EVENT_ADAPTER, load_ag_ui_frames
+from app.services.runtime.lifecycle import get_owned_run
+from app.services.runtime.streaming.ag_ui import EVENT_ADAPTER, load_ag_ui_frames
 from tests.support.paths import FIXTURES_DIR
 from tests.support.v2 import cached_password_hash, create_test_sqlite_engine
 

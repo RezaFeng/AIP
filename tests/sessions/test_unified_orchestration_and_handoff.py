@@ -19,7 +19,9 @@ from app.models.provider import ModelCatalog
 from app.models.run import AgentRun
 from app.models.session import AgentSession
 from app.services.agents.service import format_specialist_roster_line
-from app.services.runs.lifecycle import claim_run, complete_run, create_run, attempt_from_run
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.finalization import complete_run
+from app.services.runtime.lifecycle import create_run, attempt_from_run
 from app.services.sessions.delegation import DelegationToolSource
 from app.services.sessions.workspace_tasks import (
     HandoffToolSource,
@@ -27,8 +29,8 @@ from app.services.sessions.workspace_tasks import (
     get_space_workspace_adapter,
     register_space_workspace_adapter,
 )
-from app.services.runs.hooks import iter_run_context_providers
-from app.services.tools.registry import ToolContext, ToolSourceContext
+from app.services.runtime.contracts import iter_run_context_providers
+from app.services.tools.bindings import ToolContext, ToolSourceContext
 from tests.support.models import invoke_tool
 from tests.sessions._helpers import session_test_env
 from tests.support.v2 import TestUserSpec, seed_model

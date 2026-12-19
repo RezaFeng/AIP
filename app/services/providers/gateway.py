@@ -40,6 +40,7 @@ from app.core.concurrency import QoSLane as QoSLane
 from app.core.custom_exception import CustomException
 from app.core.enums.model import ModelCapability, ModelKind, ModelThinkingMode, ProviderKind
 from app.core.lifespan import register_shutdown_hook
+from app.core.registry import PluginSlot
 from app.core.security import RequestActorContext
 from app.core.tenant import TenantScopeMode, get_tenant_scope, system_cross_tenant_scope
 from app.models.provider import ModelCatalog, ProviderConnection
@@ -1432,15 +1433,16 @@ async def invalidate_provider_client(
     )
 
 
-_PROVIDER_AUTHORITY_SESSIONS: async_sessionmaker[AsyncSession] | None = None
+_PROVIDER_AUTHORITY_SESSIONS: PluginSlot[async_sessionmaker[AsyncSession]] = PluginSlot(
+    "providers.gateway.authority_sessions"
+)
 
 
 def register_provider_authority_sessions(
     sessions: async_sessionmaker[AsyncSession] | None,
 ) -> None:
-    """注册用于供应商版本权威校验的异步会话工厂（由 API/Worker 运行态生命周期注册与清理）。"""
-    global _PROVIDER_AUTHORITY_SESSIONS
-    _PROVIDER_AUTHORITY_SESSIONS = sessions
+    """注册用于供应商版本权威校验的异步会话工厂（由装配入口注册）。"""
+    _PROVIDER_AUTHORITY_SESSIONS.set(sessions)
 
 
 async def verify_provider_target_fresh(
@@ -1450,7 +1452,7 @@ async def verify_provider_target_fresh(
     sessions: async_sessionmaker[AsyncSession] | None = None,
 ) -> None:
     """借用连接前对照数据库权威版本/状态校验目标；即使 Redis 控制流断连漏播也能立即阻断旧版本并推进连接池水位。"""
-    session_factory = sessions if sessions is not None else _PROVIDER_AUTHORITY_SESSIONS
+    session_factory = sessions if sessions is not None else _PROVIDER_AUTHORITY_SESSIONS.get()
     if session_factory is None or int(provider_id) <= 0:
         return
     with system_cross_tenant_scope("verify_provider_target_fresh"):
@@ -1555,5 +1557,4 @@ async def sync_provider_pool_versions_from_db(
 
 
 async def shutdown_provider_gateway() -> None:
-    register_provider_authority_sessions(None)
     await close_all_provider_clients()

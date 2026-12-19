@@ -27,15 +27,15 @@ from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, AgentRunMessage, RunInterrupt
-from app.services.harness.context import (
+from app.services.runtime.steps import (
     HarnessState,
     RuntimeRunConfig,
     load_latest_thread_snapshot,
     load_snapshot_messages,
     save_step_snapshot,
 )
-from app.services.harness.engine import _resolve_default_summary_model, execute_text_run
-from app.services.runs.hooks import (
+from app.services.runtime.execution import _resolve_default_summary_model, execute_text_run
+from app.services.runtime.contracts import (
     register_run_inbox_delivery_provider,
     register_run_source_extraction_listener,
     register_wire_request_enricher,
@@ -43,8 +43,14 @@ from app.services.runs.hooks import (
     unregister_run_source_extraction_listener,
     unregister_wire_request_enricher,
 )
-from app.services.runs.interrupts import resolve_interrupt
-from app.services.runs.lifecycle import claim_run, create_interrupt_request, create_run, enqueue_run_steering, attempt_from_run
+from app.services.runtime.interrupts import resolve_interrupt
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.lifecycle import (
+    create_interrupt_request,
+    create_run,
+    enqueue_run_steering,
+    attempt_from_run,
+)
 from tests.support.models import (
     ScriptedChatModel,
     ai_text,

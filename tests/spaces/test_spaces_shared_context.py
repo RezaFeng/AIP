@@ -22,15 +22,16 @@ from app.models.run import AgentRun
 from app.models.sandbox import SandboxLease
 from app.models.space import CollabFile
 from app.services.artifacts.access import resolve_sandbox_input_artifacts
-from app.services.harness.engine import execute_text_run
+from app.services.runtime.execution import execute_text_run
 from app.services.mcp.bindings import mcp_model_tool_name
-from app.services.runs.hooks import iter_run_context_providers
-from app.services.runs.interrupts import persist_interrupt
-from app.services.runs.lifecycle import attempt_from_run, claim_run
-from app.services.sandbox.contract import SandboxExecResult
-from app.services.sandbox.sessions import hibernate_expired_sandboxes, resolve_sandbox_scope
+from app.services.runtime.contracts import iter_run_context_providers
+from app.services.runtime.interrupts import persist_interrupt
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.lifecycle import attempt_from_run
+from app.services.sandbox.compute import SandboxExecResult
+from app.services.sandbox.lifecycle import hibernate_expired_sandboxes, resolve_sandbox_scope
 from app.services.spaces.hooks import _space_run_context_provider
-from app.services.worker.queue import DatabaseRunQueue
+from app.services.worker.admission import DatabaseRunQueue
 from tests.spaces._helpers import publish_to_tenant
 from tests.support.artifacts import StaticCodeSandbox, presigned_upload_file
 from tests.support.models import ScriptedChatModel, ai_text
@@ -354,7 +355,7 @@ async def test_space_context_newest_first_24k_trim_watermark_and_approval_all_bl
         assert steer_resp.status_code == 200, steer_resp.text
 
         async with env.sessions.begin() as db:
-            from app.services.harness.context import HarnessState, save_step_snapshot
+            from app.services.runtime.steps import HarnessState, save_step_snapshot
 
             snap = await save_step_snapshot(
                 db,

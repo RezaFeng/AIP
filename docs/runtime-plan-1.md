@@ -17,7 +17,7 @@
 
 ## 1B · 将执行权集中到 Attempt
 
-**依赖 0B**。从 `app/services/runs/lifecycle.py` 的 `transition_run_state`、`claim_run`、`resume_interrupted_run` 入手，追踪 `app/services/worker/queue.py`、`app/services/worker/lease.py`、`app/services/worker/monitor.py`、`app/services/harness/loop.py` 和 `app/services/runs/events.py`。
+**依赖 0B**。从 `app/services/runtime/lifecycle.py` 的 `transition_run_state`、`claim_run`、`resume_interrupted_run` 入手，追踪 `app/services/worker/admission.py`、`app/services/worker/admission.py`、`app/services/worker/monitor.py`、`app/services/runtime/steps.py` 和 `app/services/runtime/attempts.py`。
 
 先以现有 Run 列承载当前执行权。定义不可变的 `AttemptRef(tenant_id, run_id, worker_id, epoch, token)`，认领时一次生成，贯穿步骤提交、工具准入、控制写入、暂停与结束。历史记录先复用状态事件。暂不引入第二份活跃 Attempt 表。
 
@@ -58,7 +58,7 @@
 
 ## 1D · 正常执行与故障补偿共享最终结果
 
-**依赖 1C**。`app/services/harness/engine.py` 的 `finalize_run`、运行域 `complete_run`、`complete_expired_run` 与 Worker `reconcile_and_recover_expired_runs` 目前分别解释终态。`app/services/sessions/delegation.py` 的 `guard_mentioned_agents_delegated` 可用于构造反例。
+**依赖 1C**。`app/services/runtime/execution.py` 的 `finalize_run`、运行域 `complete_run`、`complete_expired_run` 与 Worker `reconcile_and_recover_expired_runs` 目前分别解释终态。`app/services/sessions/delegation.py` 的 `guard_mentioned_agents_delegated` 可用于构造反例。
 
 1. 持久化候选回答与完成检查进度，统一委派守卫、纠正预算、人工拒绝说明和未决操作检查。已消费的纠正轮次必须可恢复。业务守卫不得因故障跳过或无限重试。
 2. 在数据库事务外准备交付清单。按 Run、候选检查点和产物逻辑身份重复执行可复用。3C 实施前复用现有发布内核，工作数据不可恢复时记录失败或明确缺失，禁止凭文本伪造完整交付。

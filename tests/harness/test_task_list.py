@@ -18,13 +18,19 @@ from app.schemas.task_list import (
     reconcile_task_list_for_terminal_state,
     validate_task_dag,
 )
-from app.services.harness.engine import execute_text_run
-from app.services.runs.lifecycle import claim_run, create_run, fail_run, get_event_seq, timeout_run, attempt_from_run
-from app.services.tools.assembly import (
+from app.services.runtime.execution import execute_text_run
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.finalization import fail_run, timeout_run
+from app.services.runtime.lifecycle import (
+    create_run,
+    get_event_seq,
+    attempt_from_run,
+)
+from app.services.tools.bindings import make_worker_tool_resolver
+from app.services.tools.execution import (
     RunPlanStore,
     _NativePlanningToolSource,
     link_run_task_metadata,
-    make_worker_tool_resolver,
 )
 from tests.support.ag_ui import environment
 from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls, extract_tool_returns

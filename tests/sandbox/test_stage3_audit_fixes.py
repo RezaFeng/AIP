@@ -35,15 +35,15 @@ from app.services.projects.hooks import (
     register_project_plugins,
     set_project_max_input_bytes,
 )
-from app.services.runs.lifecycle import create_run
-from app.services.sandbox.contract import (
+from app.services.runtime.lifecycle import create_run
+from app.services.sandbox.mounts import (
     BackendCapabilities,
     SandboxExecutionError,
     WorkspaceUnrecoverableError,
     current_sandbox_node_id,
 )
-import app.services.sandbox.sessions as sandbox_sessions_mod
-from app.services.sandbox.sessions import (
+import app.services.sandbox.lifecycle as sandbox_sessions_mod
+from app.services.sandbox.lifecycle import (
     SandboxScope,
     SandboxSessionManager,
     _hibernate_single_lease,
@@ -80,7 +80,7 @@ class _FakeRemoteInstance:
         return False
 
     async def inspect(self) -> Any:
-        from app.services.sandbox.contract import ComputeInstanceStatus
+        from app.services.sandbox.compute import ComputeInstanceStatus
 
         return ComputeInstanceStatus(self.instance_id, "opensandbox", "stopped" if self.destroyed else "running")
 

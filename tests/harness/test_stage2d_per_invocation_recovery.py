@@ -25,30 +25,30 @@ from app.core.enums.tool import RecoveryPolicy, ToolEffect
 from app.core.settings import AppSettings
 from app.models.base import shanghai_now
 from app.models.run import AgentRun, RunInterrupt, RunToolAction, RunWorkerHeartbeat
-from app.services.harness.context import HarnessState, save_step_snapshot
-from app.services.harness.engine import execute_text_run
-from app.services.runs.interrupts import resolve_interrupt_by_id
-from app.services.runs.lifecycle import (
+from app.services.runtime.steps import HarnessState, save_step_snapshot
+from app.services.runtime.execution import execute_text_run
+from app.services.runtime.interrupts import resolve_interrupt_by_id
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.lifecycle import (
     STEP_CURSOR_VERSION,
     CursorPhase,
     RunConflictError,
     StepCursor,
     attempt_from_run,
-    claim_run,
-    commit_run_step,
     create_run,
-    recover_orphaned_run,
     request_cancel,
 )
-from app.services.runs.tool_actions import (
+from app.services.runtime.recovery import recover_orphaned_run
+from app.services.runtime.steps import commit_run_step
+from app.services.tools.invocation import (
     PlannedToolActionInput,
     acquire_action_dispatch,
     apply_action_approval_decision,
     complete_action_dispatch,
     prepare_planned_tool_actions,
 )
-from app.services.tools.approval import canonicalize_tool_arguments
-from app.services.tools.registry import active_tool_context
+from app.services.auth.approvals import canonicalize_tool_arguments
+from app.services.tools.bindings import active_tool_context
 from app.services.worker.monitor import register_worker
 from tests.support.models import ScriptedChatModel, make_test_tool, resolved_toolset
 from tests.support.v2 import TestUserSpec, v2_test_env

@@ -18,6 +18,7 @@ from app.core.concurrency import QoSLane
 from app.core.credentials import decrypt_provider_credentials
 from app.core.custom_exception import CustomException
 from app.core.enums.model import ProviderAuthType
+from app.core.registry import PluginRegistry
 from app.services.providers.dialects import validate_headers
 
 
@@ -54,12 +55,12 @@ class AuthSigner(Protocol):
 
 
 HmacSignerFactory = Callable[[Mapping[str, Any], Mapping[str, Any]], AuthSigner]
-_CUSTOM_HMAC_SIGNERS: dict[str, HmacSignerFactory] = {}
+_CUSTOM_HMAC_SIGNERS: PluginRegistry[str, HmacSignerFactory] = PluginRegistry("providers.auth.custom_hmac_signers")
 
 
 def register_hmac_signer(profile_name: str, factory: HmacSignerFactory) -> None:
     """注册定制 HMAC/AK-SK 签名插件（企业规范到位后无需改核心网关代码）。"""
-    _CUSTOM_HMAC_SIGNERS[profile_name.strip().lower()] = factory
+    _CUSTOM_HMAC_SIGNERS.register(profile_name.strip().lower(), factory)
 
 
 def _sanitize_header_value(value: Any) -> str | None:

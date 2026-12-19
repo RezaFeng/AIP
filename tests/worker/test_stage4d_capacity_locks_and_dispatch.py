@@ -49,23 +49,23 @@ from app.services.automations.dispatcher import (
     trigger_automation_webhook,
 )
 from app.services.automations.spec import hash_webhook_secret
-from app.services.runs.interrupts import persist_interrupt
-from app.services.runs.lifecycle import (
+from app.services.runtime.interrupts import persist_interrupt
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.finalization import complete_run
+from app.services.runtime.lifecycle import (
     RunConflictError,
     attempt_from_run,
-    claim_run,
-    complete_run,
     create_run,
-    recover_orphaned_run,
 )
+from app.services.runtime.recovery import recover_orphaned_run
 from app.services.sessions.delegation import (
     SUBAGENT_SLOT_ACTIVE_STATES as DELEGATION_SLOT_STATES,
     register_delegation_plugins,
     set_max_parallel_subagents,
     subagent_slot_key,
 )
-from app.services.worker.lease import BatchLeaseManager
-from app.services.worker.queue import (
+from app.services.worker.admission import BatchLeaseManager
+from app.services.worker.admission import (
     SUBAGENT_SLOT_ACTIVE_STATES as WORKER_SLOT_STATES,
     DatabaseRunQueue,
     subagent_slot_container_key,

@@ -20,7 +20,7 @@ from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart, Tool
 from app.core.enums.model import ModelOutputLimitReason
 from app.core.enums.tool import RecoveryPolicy, ToolEffect
 from app.services.harness.state import HarnessState
-from app.services.runs.recovery import CursorPhase
+from app.core.enums.run import CursorPhase
 
 PLAN_TOOL_NAMES = frozenset({"write_plan", "update_plan", "manage_plan"})
 EDIT_TOOL_NAMES = frozenset({"write_file", "edit_file", "replace_file", "patch_file", "str_replace", "apply_patch"})

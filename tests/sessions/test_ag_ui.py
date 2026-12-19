@@ -10,10 +10,11 @@ import pytest
 
 from app.core.enums.run import InterruptKind, RunState
 from app.models.run import AgentRun
-from app.services.harness.engine import execute_text_run
-from app.services.runs.interrupts import persist_interrupt
-from app.services.runs.lifecycle import claim_run, attempt_from_run
-from app.services.runs.streaming.ag_ui import load_ag_ui_frames
+from app.services.runtime.execution import execute_text_run
+from app.services.runtime.interrupts import persist_interrupt
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.lifecycle import attempt_from_run
+from app.services.runtime.streaming.ag_ui import load_ag_ui_frames
 from app.services.sessions import protocol as session_protocol
 from tests.support.ag_ui import VALIDATOR, _submission_stream, environment, validate_frames
 from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls, make_test_tool, resolved_toolset
@@ -206,7 +207,7 @@ async def test_build_ag_ui_interrupt_and_sse_emit_allowed_scopes(tmp_path: Path)
     from app.models.mcp import McpConnection, McpConnectionTool, RunMcpTool
     from app.models.run import RunInterrupt
     from app.services.mcp.bindings import compute_mcp_schema_hash, mcp_model_tool_name
-    from app.services.runs.streaming.ag_ui import build_ag_ui_interrupt
+    from app.services.runtime.streaming.ag_ui import build_ag_ui_interrupt
 
     # 1. 纯单元：显式传入、payload 回退与默认 ["once"] 兜底
     sample_intr = RunInterrupt(

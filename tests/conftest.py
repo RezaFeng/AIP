@@ -11,7 +11,7 @@ from sqlalchemy.engine import Engine
 logger.remove()
 logger.add(sys.stderr, level="WARNING")
 
-from app.assembly import assemble_plugins, is_plugin_registries_frozen, unfreeze_plugin_registries  # noqa: E402
+from app.composition import assemble_plugins, is_plugin_registries_frozen, unfreeze_plugin_registries  # noqa: E402
 from app.core.config import get_config  # noqa: E402
 from app.core.settings import ArtifactStorageSettings  # noqa: E402
 from app.core.tenant import tenant_scope  # noqa: E402

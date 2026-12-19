@@ -14,8 +14,8 @@ from app.core.enums.common import UserRole
 from app.core.enums.run import RunState
 from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionTool
 from app.models.run import AgentRun
-from app.services.runs.lifecycle import claim_run
-from app.services.worker.lease import BatchLeaseManager
+from app.services.runtime.attempts import claim_run
+from app.services.worker.admission import BatchLeaseManager
 from tests.spaces._helpers import publish_to_tenant
 from tests.support.artifacts import presigned_upload_file
 from tests.support.v2 import TestUserSpec, v2_test_env

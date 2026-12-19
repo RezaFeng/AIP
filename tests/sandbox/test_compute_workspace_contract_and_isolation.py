@@ -26,34 +26,41 @@ from app.services.agents.service import (
     normalize_delegation_card,
     resolve_direct_agent_workspace_mode,
 )
-from app.services.runs.lifecycle import claim_run, create_run
-from app.services.sandbox.bwrap import LocalBwrapBackend, LocalBwrapComputeInstance
-from app.services.sandbox.contract import (
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.lifecycle import create_run
+from app.services.sandbox.backends.bwrap import LocalBwrapBackend, LocalBwrapComputeInstance
+from app.services.sandbox.compute import (
     ComputeBackend,
     ComputeExecRequest,
     ComputeInstance,
     ComputeInstanceStatus,
+)
+from app.services.sandbox.mounts import (
     ProvisioningIdentity,
     WorkspaceOutputConflictError,
     WorkspaceVersionConflictError,
     resolve_mount_plan,
 )
-from app.services.sandbox.opensandbox import OpenSandboxBackend, OpenSandboxComputeInstance
-from app.services.sandbox.sessions import (
+from app.services.sandbox.backends.opensandbox import OpenSandboxBackend, OpenSandboxComputeInstance
+from app.core.registry import (
+    freeze_plugin_registries as freeze_sandbox_registries,
+    is_plugin_registries_frozen as is_sandbox_registries_frozen,
+    unfreeze_plugin_registries as unfreeze_sandbox_registries,
+)
+from app.services.sandbox.lifecycle import (
     SandboxSessionManager,
-    freeze_sandbox_registries,
-    is_sandbox_registries_frozen,
     register_referenced_skill_hash_loader,
     register_sandbox_skill_mount_loader,
-    unfreeze_sandbox_registries,
+)
+from app.core.registry import (
+    freeze_plugin_registries as freeze_workspace_registries,
+    is_plugin_registries_frozen as is_workspace_registries_frozen,
+    unfreeze_plugin_registries as unfreeze_workspace_registries,
 )
 from app.services.sandbox.storage import WorkspaceStorage
 from app.services.sandbox.workspace import (
     SandboxWorkspaceBackend,
-    freeze_workspace_registries,
-    is_workspace_registries_frozen,
     register_skill_authority_loader,
-    unfreeze_workspace_registries,
     wrap_run_workspace,
 )
 from tests.support.v2 import create_test_sqlite_engine
@@ -215,7 +222,7 @@ async def test_bwrap_and_opensandbox_five_action_compute_parity(
         del args, kwargs
         return _FakeSdkSandbox()
 
-    monkeypatch.setattr("app.services.sandbox.opensandbox.Sandbox.create", _fake_osb_create)
+    monkeypatch.setattr("app.services.sandbox.backends.opensandbox.Sandbox.create", _fake_osb_create)
     osb_cs = CodeSandboxSettings(
         backend="opensandbox",
         service_url="http://127.0.0.1:8080",
@@ -439,35 +446,35 @@ async def test_close_run_never_implicitly_syncs_and_explicit_commit_validates_ma
 
 def test_sandbox_and_workspace_registries_freeze_and_unfreeze() -> None:
     """sandbox 与 workspace 插件注册表冻结后拒绝修改，解冻后恢复可注册。"""
-    import app.services.sandbox.sessions as sessions_mod
+    import app.services.sandbox.lifecycle as sessions_mod
     import app.services.sandbox.workspace as workspace_mod
 
-    prev_mount = sessions_mod._SANDBOX_SKILL_MOUNT_LOADER
-    prev_hash = sessions_mod._REFERENCED_SKILL_HASH_LOADER
-    prev_auth = workspace_mod._SKILL_AUTHORITY_LOADER
+    prev_mount = sessions_mod._SANDBOX_SKILL_MOUNT_LOADER.capture()
+    prev_hash = sessions_mod._REFERENCED_SKILL_HASH_LOADER.capture()
+    prev_auth = workspace_mod._SKILL_AUTHORITY_LOADER.capture()
     try:
         freeze_sandbox_registries()
         freeze_workspace_registries()
         assert is_sandbox_registries_frozen() is True
         assert is_workspace_registries_frozen() is True
 
-        with pytest.raises(RuntimeError, match="frozen"):
-            register_sandbox_skill_mount_loader(prev_mount)  # type: ignore[arg-type]
-        with pytest.raises(RuntimeError, match="frozen"):
-            register_referenced_skill_hash_loader(prev_hash)  # type: ignore[arg-type]
-        with pytest.raises(RuntimeError, match="frozen"):
-            register_skill_authority_loader(prev_auth)  # type: ignore[arg-type]
+        with pytest.raises(RuntimeError, match="已冻结"):
+            register_sandbox_skill_mount_loader(prev_mount)
+        with pytest.raises(RuntimeError, match="已冻结"):
+            register_referenced_skill_hash_loader(prev_hash)
+        with pytest.raises(RuntimeError, match="已冻结"):
+            register_skill_authority_loader(prev_auth)
 
         unfreeze_sandbox_registries()
         unfreeze_workspace_registries()
         assert is_sandbox_registries_frozen() is False
         assert is_workspace_registries_frozen() is False
-        register_sandbox_skill_mount_loader(prev_mount)  # type: ignore[arg-type]
-        register_referenced_skill_hash_loader(prev_hash)  # type: ignore[arg-type]
-        register_skill_authority_loader(prev_auth)  # type: ignore[arg-type]
+        register_sandbox_skill_mount_loader(prev_mount)
+        register_referenced_skill_hash_loader(prev_hash)
+        register_skill_authority_loader(prev_auth)
     finally:
         unfreeze_sandbox_registries()
         unfreeze_workspace_registries()
-        sessions_mod._SANDBOX_SKILL_MOUNT_LOADER = prev_mount
-        sessions_mod._REFERENCED_SKILL_HASH_LOADER = prev_hash
-        workspace_mod._SKILL_AUTHORITY_LOADER = prev_auth
+        sessions_mod._SANDBOX_SKILL_MOUNT_LOADER.restore(prev_mount)
+        sessions_mod._REFERENCED_SKILL_HASH_LOADER.restore(prev_hash)
+        workspace_mod._SKILL_AUTHORITY_LOADER.restore(prev_auth)

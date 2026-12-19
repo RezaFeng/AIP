@@ -22,18 +22,18 @@ from app.models.base import shanghai_now
 from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage
 from app.models.sandbox import SandboxLease
 from app.models.session import AgentSession
-from app.services.runs.lifecycle import claim_run, create_run
-from app.services.sandbox.contract import (
-    ComputeInstanceStatus,
-    SandboxExecResult,
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.lifecycle import create_run
+from app.services.sandbox.compute import ComputeInstanceStatus, SandboxExecResult
+from app.services.sandbox.mounts import (
     SandboxResourceSpec,
     SandboxSkillMount,
     resolve_mount_plan,
     resolve_sandbox_resource_spec,
 )
 from tests.support.sandbox import InMemoryWorkspaceStorage
-from app.services.sandbox.opensandbox import OpenSandboxBackend
-from app.services.sandbox.sessions import (
+from app.services.sandbox.backends.opensandbox import OpenSandboxBackend
+from app.services.sandbox.lifecycle import (
     SandboxSessionManager,
     _backend_cache_key,
     register_sandbox_skill_mount_loader,
@@ -112,7 +112,7 @@ async def test_opensandbox_backend_uses_warm_pool_for_standard_and_bypasses_for_
         create_calls.append({"image": image, **kwargs})
         return direct_sandbox
 
-    monkeypatch.setattr("app.services.sandbox.opensandbox.Sandbox.create", fake_sandbox_create)
+    monkeypatch.setattr("app.services.sandbox.backends.opensandbox.Sandbox.create", fake_sandbox_create)
 
     std_plan = resolve_mount_plan(
         tenant_id=1,
@@ -178,7 +178,7 @@ class _RecordingSandboxBackend:
 
     @property
     def capabilities(self):
-        from app.services.sandbox.contract import BackendCapabilities
+        from app.services.sandbox.mounts import BackendCapabilities
 
         return BackendCapabilities(
             backend_name=self.backend_name,
@@ -397,7 +397,7 @@ async def test_acquire_resolves_inputs_once_and_rebuild_does_not_over_evict(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """acquire_for_run 仅查询一次输入附件，且原生 Skill 挂载重建排除自身 scope 避免误驱逐空闲容器。"""
-    from app.services.sandbox import sessions as sessions_mod
+    from app.services.sandbox import lifecycle as sessions_mod
 
     engine, sessions = await _make_session_db(tmp_path)
     backend = _RecordingSandboxBackend()
@@ -425,7 +425,7 @@ async def test_acquire_resolves_inputs_once_and_rebuild_does_not_over_evict(
     async def _loader(_sessions, _run_id: str, _owner_id: int, _settings: AppSettings) -> list[SandboxSkillMount]:
         return list(current_mounts)
 
-    prev_loader = sessions_mod._SANDBOX_SKILL_MOUNT_LOADER
+    prev_loader = sessions_mod._SANDBOX_SKILL_MOUNT_LOADER.capture()
     register_sandbox_skill_mount_loader(_loader)
     try:
         run_a = await _create_claimed_run(sessions, session_id="s-rebuild-a")
@@ -456,6 +456,6 @@ async def test_acquire_resolves_inputs_once_and_rebuild_does_not_over_evict(
             idle_lease = await db.scalar(select(SandboxLease).where(SandboxLease.session_id == "s-idle-b"))
             assert idle_lease is not None and idle_lease.state == SandboxLeaseState.ACTIVE
     finally:
-        sessions_mod._SANDBOX_SKILL_MOUNT_LOADER = prev_loader
+        sessions_mod._SANDBOX_SKILL_MOUNT_LOADER.restore(prev_loader)
         await manager.aclose()
         await engine.dispose()

@@ -20,13 +20,13 @@ from app.models.provider import ModelCatalog
 from app.models.run import AgentRun
 from app.models.sandbox import SandboxLease
 from app.services.harness.prompts import build_system_prompt
-from app.services.runs.lifecycle import create_run
-from app.services.sandbox.bwrap import LocalBwrapBackend, _probe_bwrap_mode
-from app.services.sandbox.contract import (
+from app.services.runtime.lifecycle import create_run
+from app.services.sandbox.backends.bwrap import LocalBwrapBackend, _probe_bwrap_mode
+from app.services.sandbox.compute import SandboxExecResult
+from app.services.sandbox.mounts import (
     MAX_STDERR_BYTES,
     MAX_STDOUT_BYTES,
     SandboxCommandTimeoutError,
-    SandboxExecResult,
     SandboxFileEntry,
     normalize_input_relpath,
     normalize_skill_relpath,
@@ -34,8 +34,8 @@ from app.services.sandbox.contract import (
     resolve_mount_plan,
     scope_workspace_subpath,
 )
-from app.services.sandbox.opensandbox import OpenSandboxBackend
-from app.services.sandbox.sessions import (
+from app.services.sandbox.backends.opensandbox import OpenSandboxBackend
+from app.services.sandbox.lifecycle import (
     ManagedSandboxHandle,
     SandboxSessionManager,
     _is_lease_busy,
@@ -48,11 +48,15 @@ from app.services.sandbox.workspace import (
     parse_sandbox_virtual_path,
     wrap_run_workspace,
 )
-from app.services.tools.assembly import TOOL_OUTPUT_SPILL_OVER_TOKENS, _build_tool_output_limits
+from app.services.tools.bindings import TOOL_OUTPUT_SPILL_OVER_TOKENS, _build_tool_output_limits
 from app.services.tools.builtin.code_execution import CodeExecutionToolSource, code_execution_tool
 from app.services.tools.builtin.workspace import WorkspaceToolSource
-from app.services.tools.call_runner import tool_error_content
-from app.services.tools.registry import ToolContext, ToolSourceContext, prompt_groups_for_tool_names
+from app.services.tools.invocation import tool_error_content
+from app.services.tools.bindings import (
+    ToolContext,
+    ToolSourceContext,
+    prompt_groups_for_tool_names,
+)
 from tests.support.artifacts import StaticCodeSandbox
 from tests.support.v2 import TestUserSpec, seed_model, v2_test_env
 
@@ -600,7 +604,7 @@ async def test_opensandbox_readonly_workspace_mounts_ro_volume_and_blocks_writes
         captured["volumes"] = kwargs.get("volumes")
         return _FakeSandbox()
 
-    monkeypatch.setattr("app.services.sandbox.opensandbox.Sandbox.create", _fake_create)
+    monkeypatch.setattr("app.services.sandbox.backends.opensandbox.Sandbox.create", _fake_create)
 
     source_scope = "t1:u1:session:s-parent"
     ro_plan = resolve_mount_plan(

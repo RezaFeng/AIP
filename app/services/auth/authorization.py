@@ -19,12 +19,11 @@ from app.core.enums.tool import (
     ToolEffect,
     narrow_access_tier,
 )
+from app.core.registry import PluginRegistry
 from app.core.security import build_execution_principal_from_run
 from app.core.settings import AppSettings
 from app.models.run import AgentRun
-from app.services.agents.service import can_execute_run_agent
-from app.services.auth.identity import resolve_run_execution_principal
-from app.services.tools.policy import (
+from app.services.auth.delegation import (
     HARD_APPROVAL_CONSTRAINTS,
     Capability,
     ToolAuthorizationDecision,
@@ -48,6 +47,7 @@ from app.services.tools.policy import (
     tighten_authorization_decisions,
     workspace_capability,
 )
+from app.services.auth.identity import resolve_run_execution_principal
 
 __all__ = [
     "HARD_APPROVAL_CONSTRAINTS",
@@ -66,15 +66,14 @@ __all__ = [
     "artifact_capability",
     "automation_capability",
     "build_auth_denial_json",
+    "check_run_agent_execution_allowed",
     "compose_tool_authorization",
     "evaluate_required_capability",
-    "freeze_authorization_registries",
     "get_resource_fact_resolver",
     "infer_tool_capability",
     "intersect_capabilities",
     "intersect_capability_constraints",
     "intersect_capability_layers",
-    "is_authorization_registries_frozen",
     "mcp_capability",
     "memory_capability",
     "register_resource_fact_resolver",
@@ -84,7 +83,6 @@ __all__ = [
     "resolve_run_policy_facts",
     "sandbox_capability",
     "tighten_authorization_decisions",
-    "unfreeze_authorization_registries",
     "unregister_resource_fact_resolver",
     "unregister_run_access_tier_provider",
     "unregister_run_execution_fact_provider",
@@ -155,65 +153,54 @@ class ToolResourceFactResolver(Protocol):
     ) -> ResourceAuthorizationFact: ...
 
 
-_RUN_ACCESS_TIER_PROVIDERS: dict[str, RunAccessTierProvider] = {}
-_RUN_EXECUTION_FACT_PROVIDERS: dict[str, RunExecutionFactProvider] = {}
-_RESOURCE_FACT_RESOLVERS: dict[str, ToolResourceFactResolver] = {}
-_AUTHORIZATION_REGISTRIES_FROZEN: bool = False
-
-
-def _ensure_authorization_registries_mutable() -> None:
-    if _AUTHORIZATION_REGISTRIES_FROZEN:
-        raise RuntimeError("工具授权注册表已冻结，禁止在运行时修改")
-
-
-def freeze_authorization_registries() -> None:
-    """冻结授权域全局注册表（启动装配完成后调用）。"""
-    global _AUTHORIZATION_REGISTRIES_FROZEN
-    _AUTHORIZATION_REGISTRIES_FROZEN = True
-
-
-def unfreeze_authorization_registries() -> None:
-    """解冻授权域全局注册表（仅供受控测试夹具重置使用）。"""
-    global _AUTHORIZATION_REGISTRIES_FROZEN
-    _AUTHORIZATION_REGISTRIES_FROZEN = False
-
-
-def is_authorization_registries_frozen() -> bool:
-    return _AUTHORIZATION_REGISTRIES_FROZEN
+_RUN_ACCESS_TIER_PROVIDERS: PluginRegistry[str, RunAccessTierProvider] = PluginRegistry(
+    "auth.authorization.run_access_tier_providers"
+)
+_RUN_EXECUTION_FACT_PROVIDERS: PluginRegistry[str, RunExecutionFactProvider] = PluginRegistry(
+    "auth.authorization.run_execution_fact_providers"
+)
+_RESOURCE_FACT_RESOLVERS: PluginRegistry[str, ToolResourceFactResolver] = PluginRegistry(
+    "auth.authorization.resource_fact_resolvers"
+)
 
 
 def register_run_access_tier_provider(name: str, provider: RunAccessTierProvider) -> None:
-    _ensure_authorization_registries_mutable()
-    _RUN_ACCESS_TIER_PROVIDERS[name] = provider
+    _RUN_ACCESS_TIER_PROVIDERS.register(name, provider)
 
 
 def unregister_run_access_tier_provider(name: str) -> None:
-    _ensure_authorization_registries_mutable()
-    _RUN_ACCESS_TIER_PROVIDERS.pop(name, None)
+    _RUN_ACCESS_TIER_PROVIDERS.unregister(name)
 
 
 def register_run_execution_fact_provider(name: str, provider: RunExecutionFactProvider) -> None:
-    _ensure_authorization_registries_mutable()
-    _RUN_EXECUTION_FACT_PROVIDERS[name] = provider
+    _RUN_EXECUTION_FACT_PROVIDERS.register(name, provider)
 
 
 def unregister_run_execution_fact_provider(name: str) -> None:
-    _ensure_authorization_registries_mutable()
-    _RUN_EXECUTION_FACT_PROVIDERS.pop(name, None)
+    _RUN_EXECUTION_FACT_PROVIDERS.unregister(name)
 
 
 def register_resource_fact_resolver(resource_type: str, resolver: ToolResourceFactResolver) -> None:
-    _ensure_authorization_registries_mutable()
-    _RESOURCE_FACT_RESOLVERS[resource_type] = resolver
+    _RESOURCE_FACT_RESOLVERS.register(resource_type, resolver)
 
 
 def unregister_resource_fact_resolver(resource_type: str) -> None:
-    _ensure_authorization_registries_mutable()
-    _RESOURCE_FACT_RESOLVERS.pop(resource_type, None)
+    _RESOURCE_FACT_RESOLVERS.unregister(resource_type)
 
 
 def get_resource_fact_resolver(resource_type: str) -> ToolResourceFactResolver | None:
     return _RESOURCE_FACT_RESOLVERS.get(resource_type)
+
+
+async def check_run_agent_execution_allowed(db: AsyncSession, run: AgentRun) -> bool:
+    """复核已注册的智能体执行授权事实提供方（由 agents 域注入，确保 auth 零反向依赖）。"""
+    provider = _RUN_EXECUTION_FACT_PROVIDERS.get("agent_access")
+    if provider is None:
+        return True
+    fact = await provider(db, run)
+    if fact is None:
+        return True
+    return bool(fact.allowed)
 
 
 async def resolve_run_access_tier(db: AsyncSession, run: AgentRun) -> str | None:
@@ -341,10 +328,19 @@ async def resolve_run_policy_facts(
             platform_capabilities=platform_caps,
         )
 
-    # 3. 批量汇聚各业务域执行事实（project / space / automation 等）
+    # 3. 批量汇聚各业务域执行事实（先评估 project / space / automation 域边界，再核验 agent_access）
     domain_tiers: list[str] = []
     delegator_user_id = principal.delegator_user_id
-    for provider in tuple(_RUN_EXECUTION_FACT_PROVIDERS.values()):
+    ordered_providers = [
+        (name, provider)
+        for name, provider in _RUN_EXECUTION_FACT_PROVIDERS.items()
+        if name != "agent_access"
+    ]
+    if not skip_agent_access:
+        agent_provider = _RUN_EXECUTION_FACT_PROVIDERS.get("agent_access")
+        if agent_provider is not None:
+            ordered_providers.append(("agent_access", agent_provider))
+    for _provider_name, provider in ordered_providers:
         fact = await provider(db, run)
         if fact is None:
             continue
@@ -369,18 +365,7 @@ async def resolve_run_policy_facts(
             delegator_user_id=delegator_user_id,
         )
 
-    # 4. 校验智能体执行授权（撤销/停用/未发布）
-    if not skip_agent_access and not await can_execute_run_agent(db, run):
-        return ToolPolicyFacts(
-            principal=principal,
-            principal_active=False,
-            principal_denial_reason=ToolAuthReason.AGENT_REVOKED,
-            principal_denial_message="关联智能体不可用或执行授权已撤销",
-            force_approval=force_approval,
-            platform_capabilities=platform_caps,
-        )
-
-    # 5. 解析当前运行作用域档位与父运行委托档位/能力上限
+    # 4. 解析当前运行作用域档位与父运行委托档位/能力上限
     scope_tier = await resolve_run_access_tier(db, run)
     if domain_tiers:
         candidates = [t for t in (*domain_tiers, scope_tier) if t is not None]

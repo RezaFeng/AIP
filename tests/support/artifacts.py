@@ -133,7 +133,7 @@ class _StaticComputeInstance:
         self._destroyed = False
 
     async def execute(self, request: Any):
-        from app.services.sandbox.contract import SandboxExecResult
+        from app.services.sandbox.compute import SandboxExecResult
 
         if request.language == "bash":
             return SandboxExecResult(
@@ -171,7 +171,7 @@ class _StaticComputeInstance:
         return False
 
     async def inspect(self):
-        from app.services.sandbox.contract import ComputeInstanceStatus
+        from app.services.sandbox.compute import ComputeInstanceStatus
 
         return ComputeInstanceStatus(
             instance_id=self.instance_id,
@@ -191,7 +191,7 @@ class StaticCodeSandbox:
 
     @property
     def capabilities(self):
-        from app.services.sandbox.contract import BackendCapabilities
+        from app.services.sandbox.mounts import BackendCapabilities
 
         return BackendCapabilities(
             backend_name=self.backend_name,
@@ -240,7 +240,7 @@ class StaticCodeSandbox:
         self._storages.clear()
 
     def manager(self, settings=None):
-        from app.services.sandbox.sessions import SandboxSessionManager
+        from app.services.sandbox.lifecycle import SandboxSessionManager
 
         return SandboxSessionManager(backend=self, settings=settings)
 
@@ -382,7 +382,7 @@ async def seed_ready_generated_artifact(
     from app.models.run import AgentRun, AgentRunEvent
     from app.services.artifacts.blob import write_bytes_blob
     from app.services.artifacts.codecs import GENERATED_MEDIA_TYPES
-    from app.services.runs.lifecycle import allocate_event_sequences
+    from app.services.runtime.lifecycle import allocate_event_sequences
 
     key = uuid4().hex
     await write_bytes_blob(key, content, settings=settings)

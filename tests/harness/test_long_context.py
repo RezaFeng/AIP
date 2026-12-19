@@ -40,15 +40,15 @@ from app.models.run import AgentRunMessage
 from app.models.session import AgentSession
 from app.models.space import CollabSpace, CollabSpaceAgent, CollabSpaceMember
 from app.services.artifacts.context import save_run_attachments
-from app.services.harness.context import RuntimeRunConfig
-from app.services.harness.engine import execute_text_run
+from app.services.runtime.steps import RuntimeRunConfig
+from app.services.runtime.execution import execute_text_run
 from app.services.harness.decisions import workspace_file_key as _workspace_file_key
-from app.services.harness.loop import _AdaptiveTieredCompaction, _CollapseStaleAttachments
+from app.services.runtime.steps import _AdaptiveTieredCompaction, _CollapseStaleAttachments
 from app.services.providers.dialects import ProviderContextOverflowError
 from app.services.providers.gateway import build_chat_model
-from app.services.runs.lifecycle import create_run
-from app.services.tools.assembly import finalize_resolved_toolset
-from app.services.tools.registry import ResolvedToolset
+from app.services.runtime.lifecycle import create_run
+from app.services.tools.bindings import finalize_resolved_toolset
+from app.services.tools.bindings import ResolvedToolset
 from tests.support.artifacts import save_test_upload
 from tests.support.models import (
     ScriptedChatModel,

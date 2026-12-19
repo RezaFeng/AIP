@@ -18,8 +18,8 @@ from app.core.enums.common import UserRole
 from app.core.enums.run import RunState
 from app.models.auth import Admin
 from app.models.run import RunStepSnapshot, ThreadMessageChunk
-from app.services.harness.engine import execute_text_run
-from app.services.runs.lifecycle import create_run
+from app.services.runtime.execution import execute_text_run
+from app.services.runtime.lifecycle import create_run
 from tests.support.models import (
     ScriptedChatModel,
     ai_text,

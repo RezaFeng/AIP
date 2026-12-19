@@ -23,8 +23,10 @@ from app.core.settings import AppSettings, RunRuntimeSettings
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun, RunInterrupt
 from app.models.session import AgentSession, SessionInboxEvent
-from app.services.runs.interrupts import persist_interrupt
-from app.services.runs.lifecycle import attempt_from_run, claim_run, complete_run
+from app.services.runtime.interrupts import persist_interrupt
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.finalization import complete_run
+from app.services.runtime.lifecycle import attempt_from_run
 from app.services.sessions.delegation import (
     DelegationToolSource,
     MapSubagentsToolSource,
@@ -42,10 +44,10 @@ from app.services.sessions.workspace_tasks import (
     WorkspaceTaskToolSource,
     register_workspace_task_plugins,
 )
-from app.services.tools.authorization import resolve_run_policy_facts
+from app.services.auth.authorization import resolve_run_policy_facts
 from app.services.tools.execution import ToolExecutionRuntime
-from app.services.tools.registry import ToolContext, ToolSourceContext
-from app.services.worker.queue import DatabaseRunQueue
+from app.services.tools.bindings import ToolContext, ToolSourceContext
+from app.services.worker.admission import DatabaseRunQueue
 from tests.sessions._helpers import session_test_env
 from tests.support.models import invoke_tool
 from tests.support.v2 import TestUserSpec, seed_model

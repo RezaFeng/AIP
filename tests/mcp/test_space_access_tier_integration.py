@@ -29,9 +29,13 @@ from app.services.mcp.bindings import _catalog_schema_hash, load_run_mcp_tool, l
 import app.services.mcp.tool_source as mcp_ts_mod
 from app.services.mcp.tool_source import McpToolSource, mcp_session_grant_token
 from app.services.spaces.timeline import compute_space_run_access
-from app.services.tools.assembly import make_worker_tool_resolver
-from app.services.tools.call_runner import run_governed_tool_call
-from app.services.tools.registry import READ_ONLY_DESCRIPTION_SUFFIX, ToolSourceContext, resolve_run_access_tier
+from app.services.tools.bindings import make_worker_tool_resolver
+from app.services.tools.invocation import run_governed_tool_call
+from app.services.tools.bindings import (
+    READ_ONLY_DESCRIPTION_SUFFIX,
+    ToolSourceContext,
+    resolve_run_access_tier,
+)
 from tests.support.v2 import TestUserSpec, v2_test_env
 
 
@@ -407,8 +411,8 @@ async def test_p0_midrun_space_tightening_subagent_inheritance_and_automation_gu
             return "executed"
 
         from app.core.enums.tool import ToolActionDomain
-        from app.services.tools.authorization import ToolDefinition
-        from app.services.tools.registry import build_tool_spec
+        from app.services.auth.authorization import ToolDefinition
+        from app.services.tools.bindings import build_tool_spec
 
         builtin_write_spec = build_tool_spec(
             ToolDefinition(

@@ -27,8 +27,8 @@ from app.schemas.blackboard import HUMAN_WAIT_INTERRUPT_KINDS
 from app.services.artifacts.access import load_accessible_artifacts_by_ids
 from app.services.artifacts.codecs import ArtifactNotFoundError
 from app.services.providers.availability import effective_capabilities
-from app.services.runs.lifecycle import RunConflictError
-from app.services.runs.streaming.bus import notify_worker_wakeup
+from app.services.runtime.lifecycle import RunConflictError
+from app.services.runtime.streaming.bus import notify_worker_wakeup
 from app.services.sessions.service import (
     SpaceTopicSessionSummary,
     create_space_topic_session,

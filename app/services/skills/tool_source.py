@@ -23,7 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.enums.run import RunCallKind
 from app.core.enums.tool import RecoveryPolicy, ToolActionDomain, ToolEffect
 from app.models.run import AgentRun
-from app.services.sandbox.sessions import (
+from app.services.sandbox.lifecycle import (
     register_referenced_skill_hash_loader,
     register_sandbox_skill_mount_loader,
 )
@@ -36,8 +36,8 @@ from app.services.skills.bindings import (
     load_run_mounted_skill_dirs,
     load_sandbox_skill_mounts,
 )
-from app.services.tools.authorization import ToolDefinition
-from app.services.tools.registry import (
+from app.services.auth.authorization import ToolDefinition
+from app.services.tools.bindings import (
     ToolCatalogEntry,
     ToolSourceContext,
     ToolSpec,

@@ -130,7 +130,7 @@ from app.services.memory.store_pg import (
     suppress_item_evidence,
     verify_recallable_items,
 )
-from app.services.runs.streaming.bus import notify_worker_wakeup
+from app.services.runtime.streaming.bus import notify_worker_wakeup
 
 __all__ = [
     "DEFAULT_SCOPE_SETTINGS",

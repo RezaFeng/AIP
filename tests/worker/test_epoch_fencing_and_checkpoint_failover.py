@@ -24,31 +24,37 @@ from app.models.auth import Admin
 from app.models.base import shanghai_now
 from app.models.run import AgentRun, AgentRunEvent, RunStepSnapshot, RunWorkerHeartbeat, ThreadMessageChunk
 from app.models.session import AgentSession
-from app.services.harness.context import HarnessState, save_step_snapshot
-from app.services.harness.engine import execute_text_run
+from app.services.runtime.steps import HarnessState, save_step_snapshot
+from app.services.runtime.execution import execute_text_run
 from app.services.harness.decisions import (
     is_error_tool_return,
     normalize_error_signature,
     stable_digest,
 )
-from app.services.runs.events import RunningEventDraft, append_running_events, persist_run_task_list
-from app.services.runs.hooks import register_session_supervision_cancel_hook, unregister_session_supervision_cancel_hook
-from app.services.runs.lifecycle import (
+from app.services.runtime.attempts import (
+    RunningEventDraft,
+    append_running_events,
+    persist_run_task_list,
+)
+from app.services.runtime.contracts import (
+    register_session_supervision_cancel_hook,
+    unregister_session_supervision_cancel_hook,
+)
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.finalization import complete_run
+from app.services.runtime.lifecycle import (
     attempt_from_run,
     PostCommitSignals,
     RunConflictError,
-    claim_run,
-    complete_run,
     create_run,
     flush_post_commit_signals,
     peek_run_steering,
-    record_run_usage,
     request_cancel,
-    set_run_execution_phase,
 )
-from app.services.runs.streaming import bus
-from app.services.tools.registry import ToolContext
-from app.services.worker.lease import BatchLeaseManager
+from app.services.runtime.steps import record_run_usage, set_run_execution_phase
+from app.services.runtime.streaming import bus
+from app.services.tools.bindings import ToolContext
+from app.services.worker.admission import BatchLeaseManager
 from app.services.worker.maintenance import reconcile_and_recover_expired_runs
 from app.services.worker.monitor import WorkerHeartbeatThread, register_worker, stop_worker
 from tests.support.v2 import create_test_sqlite_engine

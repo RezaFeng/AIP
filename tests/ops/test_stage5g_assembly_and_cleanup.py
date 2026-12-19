@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from app.assembly import (
+from app.composition import (
     CORE_PLUGIN_ORDER,
     WORKSPACE_DOMAIN_PLUGIN_ORDER,
     assemble_plugins,
@@ -31,7 +31,7 @@ from app.services.automations.dispatcher import register_post_commit_drainer
 from app.services.memory.jobs import register_memory_source_loader
 from app.services.memory.protocols import register_write_policy_plugin
 from app.services.projects.service import register_project_archive_listener
-from app.services.runs.hooks import (
+from app.services.runtime.contracts import (
     capture_run_hook_registries,
     clear_run_hook_registrations,
     register_run_state_listener,
@@ -39,12 +39,12 @@ from app.services.runs.hooks import (
     snapshot_run_hook_registrations,
     unregister_run_state_listener,
 )
-from app.services.runs.interrupts import (
+from app.services.runtime.interrupts import (
     clear_interrupt_handlers,
     register_builtin_interrupt_handlers,
     snapshot_interrupt_handlers,
 )
-from app.services.runs.streaming.bus import unregister_blackboard_revision_hooks
+from app.services.runtime.streaming.bus import unregister_blackboard_revision_hooks
 from app.services.sessions.delegation import register_space_delegation_provider
 from app.services.sessions.workspace_tasks import register_space_workspace_adapter
 from app.services.spaces.router import register_space_routing_executor
@@ -220,17 +220,17 @@ def test_plugin_registries_freeze_blocks_all_post_startup_mutations() -> None:
 
 
 def test_migrated_service_modules_have_zero_import_time_register_calls() -> None:
-    """校验已迁移模块在导入期顶层零隐式 register_* 调用，全部由 app/assembly.py 显式装配。"""
+    """校验已迁移模块在导入期顶层零隐式 register_* 调用，全部由 app/composition.py 显式装配。"""
     checked_paths = (
         ROOT / "app/services/harness/context.py",
         ROOT / "app/services/memory/policy.py",
-        ROOT / "app/services/runs/interrupts.py",
-        ROOT / "app/services/runs/streaming/ag_ui.py",
-        ROOT / "app/services/runs/streaming/bus.py",
+        ROOT / "app/services/runtime/interrupts.py",
+        ROOT / "app/services/runtime/streaming/ag_ui.py",
+        ROOT / "app/services/runtime/streaming/bus.py",
         ROOT / "app/services/sessions/delegation.py",
         ROOT / "app/services/spaces/routing_executor.py",
-        ROOT / "app/services/tools/approval.py",
-        ROOT / "app/services/tools/assembly.py",
+        ROOT / "app/services/auth/approvals.py",
+        ROOT / "app/services/tools/execution.py",
     )
     violations: list[str] = []
     for path in checked_paths:
@@ -269,8 +269,8 @@ async def test_lifespan_hooks_repeated_registration_is_idempotent() -> None:
 
 
 def test_services_never_import_app_entrypoints_or_assembly() -> None:
-    """禁止任何 app/services/** 模块反向导入 app.main、app.worker 或 app.assembly。"""
-    forbidden = {"app.main", "app.worker", "app.assembly"}
+    """禁止任何 app/services/** 模块反向导入 app.main、app.worker 或 app.composition。"""
+    forbidden = {"app.main", "app.worker", "app.composition"}
     violations: list[str] = []
     for path in sorted((ROOT / "app" / "services").rglob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))

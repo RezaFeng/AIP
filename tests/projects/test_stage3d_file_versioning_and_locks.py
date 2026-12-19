@@ -36,7 +36,9 @@ from app.services.artifacts.store import (
 from app.services.projects.files import bind_project_files, remove_project_file
 from app.services.projects.hooks import _project_run_completion_hook, register_project_plugins
 from app.services.projects.service import delete_project
-from app.services.runs.lifecycle import attempt_from_run, claim_run, complete_run, create_run
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.finalization import complete_run
+from app.services.runtime.lifecycle import attempt_from_run, create_run
 from app.services.spaces.files import (
     archive_artifact_to_space,
     attach_space_files,

@@ -19,9 +19,11 @@ from app.models.agent import AgentConfig
 from app.models.artifact import Artifact
 from app.models.run import AgentRun, AgentRunEventSequence, AgentRunMessage, RunInterrupt
 from app.models.space import CollabFile, CollabMessage, CollabSpace
-from app.services.harness.engine import execute_text_run
-from app.services.runs.lifecycle import claim_run, complete_run, attempt_from_run
-from app.services.runs.streaming.bus import LiveStreamSubscription, current_stream_tail
+from app.services.runtime.execution import execute_text_run
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.finalization import complete_run
+from app.services.runtime.lifecycle import attempt_from_run
+from app.services.runtime.streaming.bus import LiveStreamSubscription, current_stream_tail
 from app.services.sessions.service import create_space_topic_session
 from app.services.spaces.hooks import (
     _SpaceWorkspaceAdapterImpl,
@@ -37,8 +39,8 @@ from app.services.spaces.timeline import (
     list_space_runs,
     resolve_space_execution_target,
 )
-from app.services.tools.assembly import make_worker_tool_resolver
-from app.services.worker.queue import DatabaseRunQueue
+from app.services.tools.bindings import make_worker_tool_resolver
+from app.services.worker.admission import DatabaseRunQueue
 from tests.spaces._helpers import publish_to_tenant
 from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls
 from tests.support.v2 import TestUserSpec, v2_test_env

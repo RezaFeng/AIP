@@ -36,7 +36,7 @@
 
 **边界**　只改测试调用方与必要的测试替身。`d34fa03` 改为取消监督，`67fb1f1` 将波次校验前移到动态 Schema。先用现有测试重现以下契约错位。
 
-- [x] 对照 `app/services/worker/lease.py`、`app/services/harness/engine.py`，更新 `tests/tools/test_execution_and_recovery.py` 中旧 watcher 导入及旧参数。保留取消、超时、授权撤销和结果未知的原始断言。
+- [x] 对照 `app/services/worker/admission.py`、`app/services/runtime/execution.py`，更新 `tests/tools/test_execution_and_recovery.py` 中旧 watcher 导入及旧参数。保留取消、超时、授权撤销和结果未知的原始断言。
 - [x] 更新 `tests/spaces/test_spaces_core_and_governance.py` 对 BatchLeaseManager 的构造。验证不仅构造成功，还能在空间授权撤销后触发对应运行的取消。
 - [x] 更新 `tests/sessions/test_reactive_inbox_and_dag.py` 的超限断言。校验结构化错误类型、`/tasks`、`too_long`、合法边界可执行，超限无子 Run。避免固定匹配翻译文本。
 - [x] 清除这三处已失效的接口引用。不得补回旧生产接口、跳过测试或放宽断言。其他历史类型诊断记录基线，单独处理。

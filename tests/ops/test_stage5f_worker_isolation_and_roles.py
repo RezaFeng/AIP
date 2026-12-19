@@ -22,7 +22,7 @@ from app.db.session import probe_pg_service_role
 from app.models.base import Base
 from app.models.run import DistributedLease, RunWorkerHeartbeat
 from app.services.worker.maintenance import try_acquire_or_renew_lease
-from app.services.worker.runtime import WorkerRuntime, read_worker_health_marker
+from app.services.worker.scheduler import WorkerRuntime, read_worker_health_marker
 
 ROOT = Path(__file__).resolve().parents[2]
 

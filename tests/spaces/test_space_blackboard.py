@@ -29,11 +29,9 @@ from app.services.projects.hooks import (
     register_project_session_digest_updater,
     unregister_project_session_digest_updater,
 )
-from app.services.runs.hooks import (
-    iter_run_completion_hooks,
-    iter_run_context_providers,
-)
-from app.services.runs.lifecycle import claim_run, create_run
+from app.services.runtime.contracts import iter_run_completion_hooks, iter_run_context_providers
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.lifecycle import create_run
 from app.services.sessions.service import (
     SpaceTopicSessionSummary,
     create_space_topic_session,
@@ -56,7 +54,7 @@ from app.services.spaces.router import (
 )
 from app.services.spaces.service import allocate_space_seq
 from app.services.spaces.timeline import dispatch_ambient_space_targets
-from app.services.worker.queue import DatabaseRunQueue
+from app.services.worker.admission import DatabaseRunQueue
 from tests.spaces._helpers import publish_to_tenant
 from tests.support.v2 import TestUserSpec, v2_test_env
 

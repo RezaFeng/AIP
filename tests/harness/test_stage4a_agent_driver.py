@@ -18,24 +18,35 @@ from app.core.enums.run import InterruptKind, RunModelFailureReason, RunState
 from app.core.enums.tool import RecoveryPolicy, ToolEffect
 from app.core.settings import AppSettings
 from app.models.run import RunInterrupt, RunStepSnapshot, RunToolAction
-from app.services.harness.context import CursorPhase, HarnessState, RuntimeRunConfig, load_snapshot_messages
-from app.services.harness.engine import execute_text_run
-import app.services.harness.loop as loop_mod
+from app.services.runtime.steps import (
+    CursorPhase,
+    HarnessState,
+    RuntimeRunConfig,
+    load_snapshot_messages,
+)
+from app.services.runtime.execution import execute_text_run
+import app.services.runtime.steps as loop_mod
 from app.services.harness.driver import order_tool_return_parts as _order_tool_return_parts
-from app.services.harness.loop import (
-    HarnessDeps,
+from app.services.harness.decisions import (
     PreviewToolExecutionBlockedError,
-    RecordedAgentDriver,
     SDKAdapterContractError,
     StepBudget,
     StepDecision,
     StepDecisionKind,
+)
+from app.services.harness.driver import (
+    RecordedAgentDriver,
     resolve_sdk_next_node,
-    run_harness_loop,
     verify_pydantic_ai_driver_contract,
 )
-from app.services.runs.interrupts import resolve_interrupt_by_id
-from app.services.runs.lifecycle import RunConflictError, attempt_from_run, claim_run, create_run
+from app.services.runtime.steps import HarnessDeps, run_harness_loop
+from app.services.runtime.interrupts import resolve_interrupt_by_id
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.lifecycle import (
+    RunConflictError,
+    attempt_from_run,
+    create_run,
+)
 from tests.support.models import ScriptedChatModel, make_test_tool, resolved_toolset
 from tests.support.v2 import TestUserSpec, v2_test_env
 
@@ -50,7 +61,7 @@ def test_sdk_driver_contract_and_no_private_next_node_access() -> None:
 
     harness_dir = Path(__file__).resolve().parents[2] / "app" / "services" / "harness"
     py_files = sorted(p.name for p in harness_dir.glob("*.py"))
-    assert py_files == ["__init__.py", "context.py", "decisions.py", "driver.py", "engine.py", "loop.py", "prompts.py", "state.py"]
+    assert py_files == ["__init__.py", "context.py", "decisions.py", "driver.py", "prompts.py", "state.py"]
 
     hits: list[str] = []
     for path in harness_dir.glob("*.py"):

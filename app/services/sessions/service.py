@@ -41,7 +41,11 @@ from app.services.agents.service import (
 )
 from app.services.artifacts.store import list_ready_deliverables_by_runs
 from app.services.auth.identity import audit
-from app.services.harness.context import fork_checkpoint_state, load_latest_thread_snapshot, load_step_snapshot
+from app.services.runtime.steps import (
+    fork_checkpoint_state,
+    load_latest_thread_snapshot,
+    load_step_snapshot,
+)
 from app.services.projects.service import (
     ProjectSummary,
     get_owned_project_summary,
@@ -51,23 +55,25 @@ from app.services.projects.service import (
     touch_project_activity,
 )
 from app.services.providers.availability import check_model_eligibility, list_eligible_text_models
-from app.services.runs.hooks import (
+from app.services.runtime.contracts import (
     evaluate_run_access,
     register_checkpoint_pointer_store,
     register_run_completion_hook,
     register_session_supervision_cancel_hook,
 )
-from app.services.runs.lifecycle import (
+from app.services.runtime.lifecycle import (
     TERMINAL_STATES,
-    cancel_session_runs_batch,
     drain_run_notifications,
-    list_child_runs,
     queue_blackboard_revision,
+)
+from app.services.runtime.supervision import (
+    cancel_session_runs_batch,
+    list_child_runs,
     soft_delete_runs_batch,
 )
-from app.services.runs.streaming.sse import bump_blackboard_revision
-from app.services.sandbox.sessions import destroy_scope_sandbox
-from app.services.tools.approval import (
+from app.services.runtime.streaming.sse import bump_blackboard_revision
+from app.services.sandbox.lifecycle import destroy_scope_sandbox
+from app.services.auth.approvals import (
     build_revoked_policy,
     register_approval_policy_store,
     session_policy_output,

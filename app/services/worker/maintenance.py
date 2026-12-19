@@ -24,16 +24,17 @@ from app.core.settings import ArtifactStorageSettings, WorkerSettings
 from app.core.tenant import system_cross_tenant_scope, tenant_scope
 from app.models.base import Base, shanghai_now
 from app.models.run import AgentRun, DistributedLease, RunStepSnapshot, ThreadMessageChunk
-from app.services.harness.context import load_snapshot_messages, serialize_messages
-from app.services.runs.lifecycle import (
+from app.services.harness.state import serialize_messages
+from app.services.runtime.steps import load_snapshot_messages
+from app.services.runtime.attempts import build_orphaned_run_candidates_query
+from app.services.runtime.lifecycle import (
     TERMINAL_STATES,
     PostCommitSignals,
-    build_orphaned_run_candidates_query,
     db_shanghai_now,
     flush_post_commit_signals,
     pop_post_commit_signals,
-    recover_orphaned_run,
 )
+from app.services.runtime.recovery import recover_orphaned_run
 
 CLUSTER_LEADER_LEASE_KEY = "maint:leader"
 SNAPSHOT_GC_CURSOR_KEY = "maint:cursor:snapshot_gc"

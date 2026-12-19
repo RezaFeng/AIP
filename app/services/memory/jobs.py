@@ -15,6 +15,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.common import MessageRole
+from app.core.registry import PluginRegistry
 from app.core.enums.memory import (
     MemoryIndexOperation,
     MemoryItemOrigin,
@@ -60,47 +61,22 @@ from app.services.memory.store_pg import (
     scope_setting,
     valid_evidence_item_ids,
 )
-from app.services.runs.streaming.bus import notify_worker_wakeup
+from app.services.runtime.streaming.bus import notify_worker_wakeup
 
 _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
 MemorySourceLoader = Callable[[AsyncSession, Sequence[Mapping[str, Any]]], Awaitable[list[ExtractionSourceSnippet]]]
-_SOURCE_LOADERS: dict[str, MemorySourceLoader] = {}
-_SOURCE_LOADERS_FROZEN: bool = False
-
-
-def _require_source_loaders_mutable() -> None:
-    if _SOURCE_LOADERS_FROZEN:
-        raise RuntimeError("记忆来源加载器注册表已冻结，禁止在装配完成后动态修改")
-
-
-def freeze_memory_source_loader_registry() -> None:
-    """冻结记忆来源加载器注册表。"""
-    global _SOURCE_LOADERS_FROZEN
-    _SOURCE_LOADERS_FROZEN = True
-
-
-def unfreeze_memory_source_loader_registry() -> None:
-    """解冻记忆来源加载器注册表（仅供受控测试重置使用）。"""
-    global _SOURCE_LOADERS_FROZEN
-    _SOURCE_LOADERS_FROZEN = False
-
-
-def is_memory_source_loader_registry_frozen() -> bool:
-    """返回记忆来源加载器注册表是否已冻结。"""
-    return _SOURCE_LOADERS_FROZEN
+_SOURCE_LOADERS: PluginRegistry[str, MemorySourceLoader] = PluginRegistry("memory.jobs.source_loaders")
 
 
 def register_memory_source_loader(source_type: str, loader: MemorySourceLoader) -> None:
     """由来源所属领域注册窄接口：按强类型引用加载仍有效的人类来源片段（撤回或删除的来源不返回）。"""
-    _require_source_loaders_mutable()
-    _SOURCE_LOADERS[source_type] = loader
+    _SOURCE_LOADERS.register(source_type, loader)
 
 
 def unregister_memory_source_loader(source_type: str) -> None:
     """注销指定来源类型的记忆来源加载器。"""
-    _require_source_loaders_mutable()
-    _SOURCE_LOADERS.pop(source_type, None)
+    _SOURCE_LOADERS.unregister(source_type)
 
 
 def get_memory_source_loader(source_type: str) -> MemorySourceLoader | None:

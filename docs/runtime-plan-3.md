@@ -4,7 +4,7 @@
 
 ## 3A · 工作数据与挂载计划
 
-**依赖 2A**。对照 `app/services/sandbox/contract.py` 的 `SandboxInstance`、`app/services/sandbox/sessions.py` 的 `resolve_sandbox_scope`、`app/services/sandbox/storage.py`、`app/services/sandbox/workspace.py` 及 `app/services/artifacts/access.py`。
+**依赖 2A**。对照 `app/services/sandbox/mounts.py` 的 `SandboxInstance`、`app/services/sandbox/lifecycle.py` 的 `resolve_sandbox_scope`、`app/services/sandbox/storage.py`、`app/services/sandbox/workspace.py` 及 `app/services/artifacts/access.py`。
 
 | 对象 | 权威事实 | 允许的变化 |
 |---|---|---|
@@ -22,7 +22,7 @@
 
 ## 3B · 创建、激活、回滚和回收使用同一资源身份
 
-**依赖 1B、3A，迁移依赖 0C**。`d380d0e` 引入预写租约。核对 `app/models/sandbox.py`、`app/services/sandbox/sessions.py` 的 `_reserve_provisioning_lease`、`_activate_provisioning_lease`、`_rollback_provisioning_lease`、`reconcile_orphan_sandboxes` 和 `app/services/sandbox/opensandbox.py` 的 `cleanup_provisioning_leak`。
+**依赖 1B、3A，迁移依赖 0C**。`d380d0e` 引入预写租约。核对 `app/models/sandbox.py`、`app/services/sandbox/lifecycle.py` 的 `_reserve_provisioning_lease`、`_activate_provisioning_lease`、`_rollback_provisioning_lease`、`reconcile_orphan_sandboxes` 和 `app/services/sandbox/backends/opensandbox.py` 的 `cleanup_provisioning_leak`。
 
 1. 短事务保留租约和唯一创建代次。将部署归属、租约 ID 与本次创建标识绑定远端资源；若标识具有认证意义，仅透传不可逆摘要。预热池领取也必须形成可核对的归属。
 2. 在事务外创建。激活时复核同一代次、当前 Attempt 和远端实例 ID。区分用于创建的临时 token 和激活后仍需保留的资源代次。禁止激活后因后续清理异常而销毁已生效实例。

@@ -42,8 +42,8 @@ from app.services.providers.gateway import (
     sync_provider_pool_versions_from_db,
     verify_provider_target_fresh,
 )
-from app.services.runs.streaming.bus import WorkerWakeupSubscription, notify_provider_invalidation
-from app.services.sandbox.sessions import SandboxSessionManager
+from app.services.runtime.streaming.bus import WorkerWakeupSubscription, notify_provider_invalidation
+from app.services.sandbox.lifecycle import SandboxSessionManager
 from app.worker import _build_maintenance_tasks, run_periodic_memory_reconcile_tick
 from tests.support.v2 import create_test_sqlite_engine
 

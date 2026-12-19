@@ -48,7 +48,7 @@ from app.services.sessions.service import (
     serialize_session_out,
     update_agent_session,
 )
-from app.services.tools.approval import session_policy_output
+from app.services.auth.approvals import session_policy_output
 
 router = APIRouter(prefix="/sessions", tags=["sessions"])
 

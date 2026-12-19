@@ -15,20 +15,22 @@ import time
 from uuid import uuid4
 
 from app.core.settings import CodeSandboxSettings, resolve_sandbox_root
-from app.services.sandbox.contract import (
+from app.services.sandbox.compute import (
+    ComputeExecRequest,
+    ComputeInstance,
+    ComputeInstanceStatus,
+    SandboxExecResult,
+)
+from app.services.sandbox.mounts import (
     MAX_CODE_BYTES,
     MAX_COMMAND_BYTES,
     MAX_STDERR_BYTES,
     MAX_STDOUT_BYTES,
     MAX_WORKSPACE_BYTES,
     BackendCapabilities,
-    ComputeExecRequest,
-    ComputeInstance,
-    ComputeInstanceStatus,
     MountPlan,
     ProvisioningIdentity,
     SandboxConfigurationError,
-    SandboxExecResult,
     SandboxSkillMount,
     remove_tree,
     scope_workspace_subpath,

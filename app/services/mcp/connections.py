@@ -66,7 +66,7 @@ from app.services.mcp.policy import (
     project_mcp_connection_for_consumer,
     user_credential_record,
 )
-from app.services.tools.execution import ToolCapacityError, tool_execution_slot
+from app.services.tools.definitions import ToolCapacityError, tool_execution_slot
 
 
 def serialize_connection_tool(item: McpConnectionTool) -> dict:

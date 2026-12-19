@@ -14,21 +14,21 @@ from app.core.enums.space import SpaceMemberRole
 from app.models.base import shanghai_now
 from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage
 from app.models.space import CollabSpace, CollabSpaceMember
-from app.services.runs.hooks import (
+from app.services.runtime.contracts import (
     register_queued_run_updated_listener,
     unregister_queued_run_updated_listener,
 )
-from app.services.runs.lifecycle import (
+from app.services.runtime.finalization import complete_run
+from app.services.runtime.lifecycle import (
     RunConflictError,
     attempt_from_run,
-    complete_run,
     create_run,
-    list_child_runs,
     pop_post_commit_signals,
     transition_run_state,
 )
-from app.services.runs.queries import list_run_children_with_interrupts, load_run_presentation
-from app.services.worker.queue import DatabaseRunQueue
+from app.services.runtime.supervision import list_child_runs
+from app.services.runtime.queries import list_run_children_with_interrupts, load_run_presentation
+from app.services.worker.admission import DatabaseRunQueue
 from tests.support.v2 import TestUserSpec, v2_test_env
 
 _USERS = (

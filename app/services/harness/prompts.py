@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import json
 from typing import Any
@@ -9,7 +9,44 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 
-from app.services.tools.registry import prompt_groups_for_tool_names
+_BUILTIN_TOOL_PROMPT_GROUPS: dict[str, str] = {
+    "write_plan": "task_list",
+    "read_plan": "task_list",
+    "add_task": "task_list",
+    "update_task_status": "task_list",
+    "update_task_statuses": "task_list",
+    "remove_task": "task_list",
+    "delegate_to_agent": "delegation",
+    "map_subagents": "delegation",
+    "await_subagents": "delegation",
+    "read_file": "sandbox",
+    "write_file": "sandbox",
+    "edit_file": "sandbox",
+    "list_files": "sandbox",
+    "grep": "sandbox",
+    "list_directory": "sandbox",
+    "run_command": "sandbox",
+    "execute_python": "sandbox",
+    "present_files": "sandbox",
+    "delete_workspace_file": "sandbox",
+    "move_workspace_file": "sandbox",
+    "start_command": "sandbox_background",
+    "check_command": "sandbox_background",
+    "stop_command": "sandbox_background",
+    "search_tools": "progressive_loading",
+    "load_capability": "progressive_loading",
+    "read_skill_file": "progressive_loading",
+}
+
+
+def _default_prompt_groups_for_tool_names(tool_names: Sequence[str]) -> tuple[str, ...]:
+    groups: list[str] = []
+    for name in tool_names:
+        group = _BUILTIN_TOOL_PROMPT_GROUPS.get(name)
+        if group and group not in groups:
+            groups.append(group)
+    return tuple(groups)
+
 
 MAX_DEFERRED_TOOL_CATALOG_NAMES = 40
 
@@ -239,6 +276,7 @@ def build_system_prompt(
     project_instructions: str | None = None,
     tool_names: Sequence[str] = (),
     tool_prompt_groups: Sequence[str] = (),
+    tool_prompt_group_resolver: Callable[[Sequence[str]], Sequence[str]] | None = None,
     tool_prompt_fragments: Sequence[str] = (),
     deferred_tool_names: Sequence[str] = (),
     model_id: int | None = None,
@@ -246,7 +284,11 @@ def build_system_prompt(
     model_external_id: str | None = None,
     current_date: str | None = None,
 ) -> str:
-    resolved_groups = tuple(tool_prompt_groups) if tool_prompt_groups else prompt_groups_for_tool_names(tool_names)
+    resolved_groups = (
+        tuple(tool_prompt_groups)
+        if tool_prompt_groups
+        else tuple(tool_prompt_group_resolver(tool_names) if tool_prompt_group_resolver is not None else _default_prompt_groups_for_tool_names(tool_names))
+    )
     sections: list[str] = [
         AGENT_INTRO_SECTION,
         SYSTEM_SECTION,

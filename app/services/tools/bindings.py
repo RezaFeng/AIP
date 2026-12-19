@@ -5,12 +5,14 @@ from dataclasses import dataclass, field, replace
 import re
 from typing import Any, Literal, Protocol, runtime_checkable
 
+from loguru import logger
 from pydantic import BaseModel, ValidationError as PydanticValidationError
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import BinaryContent, ToolReturn
 from pydantic_ai.tools import RunContext, Tool
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 from pydantic_ai_harness import FileSystem, Shell
+from pydantic_ai_harness.tool_output_limits import Band, Spill, ToolOutputLimits, Truncate, WorkspaceOverflowStore
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.model import ModelCapability
@@ -22,16 +24,15 @@ from app.core.enums.tool import (
     ToolAuthReason,
     ToolEffect,
     ToolKind,
+    ToolSchemaMode,
 )
+from app.core.registry import PluginRegistry
 from app.core.security import ExecutionPrincipal, build_execution_principal_from_run
 from app.core.settings import AppSettings, McpSettings
 from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun
-from app.services.agents.service import can_execute_run_agent
-from app.services.providers.availability import effective_capabilities
-from app.services.sandbox.sessions import SandboxSessionManager
-from app.services.tools.authorization import (
+from app.services.auth.authorization import (
     RunAccessTierProvider,
     ToolAuthorizationDecision,
     ToolBinding,
@@ -39,28 +40,31 @@ from app.services.tools.authorization import (
     ToolPolicyFacts,
     ToolSearchMetadata,
     build_auth_denial_json,
+    check_run_agent_execution_allowed,
     compose_tool_authorization,
     register_run_access_tier_provider,
     resolve_run_access_tier,
+    resolve_run_policy_facts,
     unregister_run_access_tier_provider,
 )
-from app.services.tools.execution import (
+from app.services.providers.availability import effective_capabilities
+from app.services.sandbox.lifecycle import SandboxSessionManager
+from app.services.sandbox.workspace import SandboxWorkspaceCapability
+from app.services.tools.definitions import (
+    READ_ONLY_DESCRIPTION_SUFFIX,
+    RESERVED_TOOL_NAMES,
+    ToolCatalogEntry,
     ToolExecutionRuntime,
+    build_read_only_refusal_json as build_read_only_refusal_json,
     format_pydantic_validation_error,
+    supports_tools as supports_tools,
 )
 
-RESERVED_TOOL_NAMES = frozenset({"search_tools"})
-READ_ONLY_DESCRIPTION_SUFFIX = "[当前仅只读权限，写操作不可执行]"
-
-
-def build_read_only_refusal_json(tool_label: str) -> str:
-    return build_auth_denial_json(
-        ToolAuthorizationDecision(
-            outcome=ToolAuthOutcome.DENY,
-            reason=ToolAuthReason.READ_ONLY_PERMISSION,
-        ),
-        tool_label,
-    )
+STATIC_DYNAMIC_TOOL_THRESHOLD = 20
+TOOL_OUTPUT_SPILL_OVER_TOKENS = 10_000
+TOOL_OUTPUT_SPILL_PREVIEW_CHARS = 3_000
+TOOL_OUTPUT_FALLBACK_TRUNCATE_CHARS = 32_000
+DEFAULT_TOOL_MAX_RETRIES = 100
 
 ToolContent = str | Sequence[str | BinaryContent]
 ToolExecutionOutput = str | Sequence[str | BinaryContent] | ToolReturn[Any]
@@ -79,20 +83,6 @@ def bind_tool_context(ctx: "ToolContext") -> Generator[None, None, None]:
         yield
     finally:
         _ACTIVE_TOOL_CONTEXT.reset(token)
-
-
-def supports_tools(model: ModelCatalog | None) -> bool:
-    return model is not None and ModelCapability.TOOLS in effective_capabilities(model)
-
-
-@dataclass(frozen=True, slots=True)
-class ToolCatalogEntry:
-    model_name: str
-    display_name: str
-    description: str
-    tier: Literal["system", "capability"]
-    capability_key: str | None = None
-    prompt_group: str | None = None
 
 
 @dataclass(frozen=True)
@@ -145,7 +135,7 @@ class ToolContext:
             or owner.is_deleted != 0
         ):
             return None
-        if not skip_agent_access and not await can_execute_run_agent(db, resolved):
+        if not skip_agent_access and not await check_run_agent_execution_allowed(db, resolved):
             return None
         if resolved.model_id is not None:
             model = await db.get(ModelCatalog, resolved.model_id)
@@ -486,34 +476,13 @@ class RunToolSnapshotter(Protocol):
         override_bindings: Sequence[Mapping[str, Any]] | None = None,
     ) -> Awaitable[Any]: ...
 
-_BUILTIN_TOOL_SOURCES: dict[str, ToolSource] = {}
-_STATIC_CATALOG_ENTRIES: dict[str, ToolCatalogEntry] = {}
-_TOOL_SOURCES: dict[str, ToolSource] = {}
-_DEFERRED_RESUME_FORMATTERS: dict[InterruptKind, DeferredResumeFormatter] = {}
-_RUN_TOOL_SNAPSHOTTERS: dict[str, RunToolSnapshotter] = {}
-_TOOL_REGISTRIES_FROZEN: bool = False
-
-
-def _ensure_tool_registries_mutable() -> None:
-    if _TOOL_REGISTRIES_FROZEN:
-        raise RuntimeError("工具注册表已冻结，禁止在运行时修改")
-
-
-def freeze_tool_registries() -> None:
-    """冻结工具域全局注册表（启动装配完成后调用）。"""
-    global _TOOL_REGISTRIES_FROZEN
-    _TOOL_REGISTRIES_FROZEN = True
-
-
-def unfreeze_tool_registries() -> None:
-    """解冻工具域全局注册表（仅供受控测试夹具重置使用）。"""
-    global _TOOL_REGISTRIES_FROZEN
-    _TOOL_REGISTRIES_FROZEN = False
-
-
-def is_tool_registries_frozen() -> bool:
-    return _TOOL_REGISTRIES_FROZEN
-
+_BUILTIN_TOOL_SOURCES: PluginRegistry[str, ToolSource] = PluginRegistry("tools.bindings.builtin_tool_sources")
+_STATIC_CATALOG_ENTRIES: PluginRegistry[str, ToolCatalogEntry] = PluginRegistry("tools.bindings.static_catalog_entries")
+_TOOL_SOURCES: PluginRegistry[str, ToolSource] = PluginRegistry("tools.bindings.tool_sources")
+_DEFERRED_RESUME_FORMATTERS: PluginRegistry[InterruptKind, DeferredResumeFormatter] = PluginRegistry(
+    "tools.bindings.deferred_resume_formatters"
+)
+_RUN_TOOL_SNAPSHOTTERS: PluginRegistry[str, RunToolSnapshotter] = PluginRegistry("tools.bindings.run_tool_snapshotters")
 
 __all_reexports__ = (
     RunAccessTierProvider,
@@ -524,13 +493,11 @@ __all_reexports__ = (
 
 
 def register_run_tool_snapshotter(name: str, snapshotter: RunToolSnapshotter) -> None:
-    _ensure_tool_registries_mutable()
-    _RUN_TOOL_SNAPSHOTTERS[name] = snapshotter
+    _RUN_TOOL_SNAPSHOTTERS.register(name, snapshotter)
 
 
 def unregister_run_tool_snapshotter(name: str) -> None:
-    _ensure_tool_registries_mutable()
-    _RUN_TOOL_SNAPSHOTTERS.pop(name, None)
+    _RUN_TOOL_SNAPSHOTTERS.unregister(name)
 
 
 async def snapshot_run_tools(
@@ -545,7 +512,7 @@ async def snapshot_run_tools(
     public_shared_only: bool = False,
     override_bindings: Sequence[Mapping[str, Any]] | None = None,
 ) -> None:
-    for snapshotter in tuple(_RUN_TOOL_SNAPSHOTTERS.values()):
+    for snapshotter in _RUN_TOOL_SNAPSHOTTERS.values():
         await snapshotter(
             db,
             run_id,
@@ -560,8 +527,7 @@ async def snapshot_run_tools(
 
 
 def register_deferred_resume_formatter(kind: InterruptKind, formatter: DeferredResumeFormatter) -> None:
-    _ensure_tool_registries_mutable()
-    _DEFERRED_RESUME_FORMATTERS[kind] = formatter
+    _DEFERRED_RESUME_FORMATTERS.register(kind, formatter)
 
 
 def format_deferred_resume_result(
@@ -576,33 +542,29 @@ def format_deferred_resume_result(
 
 
 def register_builtin_tool_source(name: str, source: ToolSource) -> None:
-    _ensure_tool_registries_mutable()
-    _BUILTIN_TOOL_SOURCES[name] = source
+    _BUILTIN_TOOL_SOURCES.register(name, source)
 
 
 def iter_builtin_tool_sources() -> tuple[ToolSource, ...]:
-    return tuple(_BUILTIN_TOOL_SOURCES.values())
+    return _BUILTIN_TOOL_SOURCES.values()
 
 
 def register_catalog_entry(entry: ToolCatalogEntry) -> None:
-    _ensure_tool_registries_mutable()
-    _STATIC_CATALOG_ENTRIES[entry.model_name] = entry
+    _STATIC_CATALOG_ENTRIES.register(entry.model_name, entry)
 
 
 def register_tool_source(name: str, source: ToolSource) -> None:
-    _ensure_tool_registries_mutable()
-    _TOOL_SOURCES[name] = source
+    _TOOL_SOURCES.register(name, source)
 
 
 def unregister_tool_source(name: str) -> None:
-    _ensure_tool_registries_mutable()
-    _TOOL_SOURCES.pop(name, None)
+    _TOOL_SOURCES.unregister(name)
 
 
 def iter_tool_sources(overrides: Mapping[str, ToolSource] | None = None) -> tuple[ToolSource, ...]:
     if not overrides:
-        return tuple(_TOOL_SOURCES.values())
-    merged = dict(_TOOL_SOURCES)
+        return _TOOL_SOURCES.values()
+    merged = _TOOL_SOURCES.snapshot()
     merged.update(overrides)
     return tuple(merged.values())
 
@@ -754,3 +716,281 @@ class ToolRegistry:
             else:
                 tools.append(tool_obj)
         return tools, {spec.name: True for spec in selected if spec.decision.requires_approval}
+
+
+class _TruncateOnlyToolOutputLimits(ToolOutputLimits[Any]):
+    """无独立可写工作区时仅做有界截断，不向模型暴露无底层存储支撑的 read_tool_result 工具。"""
+
+    def get_toolset(self) -> None:
+        return None
+
+
+def _build_tool_output_limits(capabilities: Sequence[AbstractCapability[Any]]) -> ToolOutputLimits[Any]:
+    has_writable_workspace = any(
+        isinstance(cap, SandboxWorkspaceCapability) and cap.is_writable for cap in capabilities
+    )
+    if has_writable_workspace:
+        return ToolOutputLimits(
+            over_tokens=True,
+            bands=[
+                Band(
+                    over=TOOL_OUTPUT_SPILL_OVER_TOKENS,
+                    action=Spill(
+                        preview_chars=TOOL_OUTPUT_SPILL_PREVIEW_CHARS,
+                        then=Truncate(max_chars=TOOL_OUTPUT_FALLBACK_TRUNCATE_CHARS),
+                    ),
+                )
+            ],
+            per_tool={"read_file": ()},
+            store=WorkspaceOverflowStore(),
+        )
+    return _TruncateOnlyToolOutputLimits(
+        over_tokens=True,
+        bands=[
+            Band(
+                over=TOOL_OUTPUT_SPILL_OVER_TOKENS,
+                action=Truncate(max_chars=TOOL_OUTPUT_FALLBACK_TRUNCATE_CHARS),
+            )
+        ],
+        per_tool={"read_file": ()},
+    )
+
+
+def _fallback_tool_spec(tool_obj: Tool[Any], *, requires_approval: bool = False) -> ToolSpec:
+    meta = tool_obj.metadata if isinstance(tool_obj.metadata, Mapping) else {}
+    needs_approval = bool(requires_approval or meta.get("requires_approval") or tool_obj.requires_approval)
+    defn = ToolDefinition(
+        name=tool_obj.name,
+        effect=ToolEffect.READ,
+        recovery=RecoveryPolicy.SAFE,
+        display_name=tool_obj.name,
+        control_plane=bool(meta.get("control_plane", False)),
+        exclusive_scope=meta.get("exclusive_scope"),
+        defer_schema=bool(tool_obj.defer_loading),
+        action_domain=ToolActionDomain.CONTROL_PLANE if bool(meta.get("control_plane", False)) else ToolActionDomain.PERSISTENT_ACTION,
+        default_requires_approval=needs_approval,
+    )
+    decision = ToolAuthorizationDecision(
+        outcome=ToolAuthOutcome.REQUIRE_APPROVAL if needs_approval else ToolAuthOutcome.ALLOW,
+        reason=ToolAuthReason.APPROVAL_REQUIRED if needs_approval else ToolAuthReason.ALLOWED,
+        source="fallback",
+    )
+    return build_tool_spec(
+        defn,
+        factory=lambda _ctx, _t=tool_obj: _t,
+        enabled=lambda _run: True,
+        decision=decision,
+    )
+
+
+def collect_tool_specs(
+    tools: Sequence[Tool[Any]],
+    existing_specs: Mapping[str, ToolSpec] | None = None,
+    interrupt_on: Mapping[str, bool] | None = None,
+) -> dict[str, ToolSpec]:
+    specs: dict[str, ToolSpec] = dict(existing_specs) if existing_specs is not None else {}
+    for item in tools:
+        if item.name not in specs:
+            specs[item.name] = _fallback_tool_spec(
+                item,
+                requires_approval=bool(interrupt_on and interrupt_on.get(item.name)),
+            )
+    return specs
+
+
+def _dynamic_candidate_names(tool_specs: Mapping[str, ToolSpec]) -> frozenset[str]:
+    return frozenset(name for name, spec in tool_specs.items() if spec.defer_schema)
+
+
+def _should_use_dynamic_loading(tool_specs: Mapping[str, ToolSpec], settings: AppSettings) -> bool:
+    candidates = _dynamic_candidate_names(tool_specs)
+    return (
+        settings.mcp.tool_schema_mode == ToolSchemaMode.DYNAMIC
+        or len(candidates) > STATIC_DYNAMIC_TOOL_THRESHOLD
+    )
+
+
+def finalize_resolved_toolset(
+    *,
+    tools: list[Tool[Any]],
+    interrupt_on: dict[str, bool],
+    settings: AppSettings,
+    tool_specs: Mapping[str, ToolSpec] | None = None,
+    extra_toolsets: Sequence[AbstractToolset[Any]] = (),
+    capabilities: Sequence[AbstractCapability[Any]] = (),
+) -> ResolvedToolset | str:
+    tool_names = [item.name for item in tools]
+    resolved_specs = collect_tool_specs(tools, existing_specs=tool_specs, interrupt_on=interrupt_on)
+    all_names = set(tool_names) | set(resolved_specs)
+    if len(tool_names) != len(set(tool_names)) or (all_names & RESERVED_TOOL_NAMES):
+        return "runtime_error"
+    if not set(interrupt_on) <= all_names:
+        return "runtime_error"
+
+    dynamic_candidates = _dynamic_candidate_names(resolved_specs)
+    use_dynamic = _should_use_dynamic_loading(resolved_specs, settings)
+    deferred_tool_names = dynamic_candidates if use_dynamic else frozenset()
+
+    final_tools: list[Tool[Any]] = []
+    for item in tools:
+        spec = resolved_specs[item.name]
+        is_deferred = item.name in deferred_tool_names
+        final_tools.append(
+            replace(
+                item,
+                defer_loading=is_deferred,
+                sequential=spec.control_plane or item.sequential,
+                requires_approval=False,
+                metadata={
+                    **(item.metadata or {}),
+                    "control_plane": spec.control_plane,
+                    "exclusive_scope": spec.exclusive_scope,
+                    "requires_approval": spec.decision.requires_approval,
+                },
+            )
+        )
+
+    final_tools.sort(key=lambda item: item.name)
+    toolset = FunctionToolset(tools=final_tools, max_retries=DEFAULT_TOOL_MAX_RETRIES)
+
+    existing_names = all_names | reserved_tool_names()
+    aliases: dict[str, str] = {}
+    for spec in resolved_specs.values():
+        if spec.alias_names:
+            primary_alias = spec.alias_names[0]
+            if spec.name in existing_names and primary_alias not in existing_names and primary_alias not in aliases:
+                aliases[primary_alias] = spec.name
+    final_capabilities = list(capabilities)
+    if not any(isinstance(cap, ToolOutputLimits) for cap in final_capabilities):
+        final_capabilities.append(_build_tool_output_limits(final_capabilities))
+    return ResolvedToolset(
+        toolset=toolset,
+        extra_toolsets=tuple(extra_toolsets),
+        capabilities=tuple(final_capabilities),
+        tools=final_tools,
+        tool_specs=resolved_specs,
+        interrupt_on=interrupt_on,
+        deferred_tool_names=deferred_tool_names,
+        aliases=aliases,
+    )
+
+
+async def resolve_run_toolset(
+    db: AsyncSession,
+    sessions: async_sessionmaker[AsyncSession],
+    run: AgentRun,
+    lease_token: str,
+    resolve_tools: ToolResolver | None,
+    *,
+    resume: bool,
+    settings: AppSettings,
+) -> ResolvedToolset | str:
+    if resolve_tools is not None:
+        try:
+            resolved = await resolve_tools(db, run)
+        except Exception as exc:
+            logger.warning("解析运行工具集失败 run_id={} error_type={}", run.id, type(exc).__name__)
+            return "runtime_error"
+        if resume and not (resolved.tools or resolved.extra_toolsets or resolved.capabilities):
+            return "runtime_error"
+        return resolved
+    return finalize_resolved_toolset(
+        tools=[],
+        interrupt_on={},
+        settings=settings,
+    )
+
+
+class WorkerToolResolver:
+    def __init__(
+        self,
+        sessions: async_sessionmaker[AsyncSession],
+        *,
+        sources: Sequence[ToolSource] | None = None,
+        source_overrides: Mapping[str, ToolSource] | None = None,
+        sandbox_manager: SandboxSessionManager | None = None,
+        settings: AppSettings | None = None,
+    ) -> None:
+        self._sessions = sessions
+        self._sources = sources
+        self._source_overrides = dict(source_overrides) if source_overrides else None
+        self._settings = settings if settings is not None else AppSettings()
+        self._sandbox_manager = sandbox_manager if sandbox_manager is not None else SandboxSessionManager(settings=self._settings)
+
+    def _active_sources(self) -> tuple[ToolSource, ...]:
+        if self._sources is not None:
+            return tuple(self._sources)
+        return (*iter_builtin_tool_sources(), *iter_tool_sources(overrides=self._source_overrides))
+
+    async def __call__(self, db: AsyncSession, run: AgentRun) -> ResolvedToolset:
+        model = await db.get(ModelCatalog, run.model_id) if run.model_id is not None else None
+        policy_facts = await resolve_run_policy_facts(db, run, settings=self._settings, skip_agent_access=True)
+        source_context = ToolSourceContext(
+            sessions=self._sessions,
+            model=model,
+            sandbox_manager=self._sandbox_manager,
+            settings=self._settings,
+            access_tier=policy_facts.scope_access_tier,
+            policy_facts=policy_facts,
+        )
+        registry = ToolRegistry()
+        active_sources = self._active_sources()
+        for source in active_sources:
+            for spec in await source.specs(db, run, context=source_context):
+                registry.register(spec)
+        tools, interrupt_on = await registry.resolve(
+            db,
+            run,
+            self._sessions,
+            settings=self._settings,
+            sandbox_manager=self._sandbox_manager,
+            model=model,
+            principal=policy_facts.principal,
+        )
+        use_dynamic = _should_use_dynamic_loading(registry.specs, self._settings)
+        extra_toolsets: list[AbstractToolset[Any]] = []
+        capabilities: list[AbstractCapability[Any]] = []
+        for source in active_sources:
+            if isinstance(source, CapabilityToolSource):
+                capabilities.extend(await source.capabilities(db, run, context=source_context))
+            if isinstance(source, ExtraToolsetSource):
+                extra_toolsets.extend(
+                    await source.extra_toolsets(db, run, context=source_context, defer_loading=use_dynamic)
+                )
+        finalized = finalize_resolved_toolset(
+            tools=tools,
+            interrupt_on=interrupt_on,
+            settings=self._settings,
+            tool_specs=registry.specs,
+            extra_toolsets=extra_toolsets,
+            capabilities=capabilities,
+        )
+        if isinstance(finalized, str):
+            raise ValueError(finalized)
+        return finalized
+
+    async def close_run(self, run_id: str) -> None:
+        try:
+            for source in self._active_sources():
+                if isinstance(source, RunSessionCloseAware):
+                    await source.close_run(run_id)
+        finally:
+            if self._sandbox_manager is not None:
+                await self._sandbox_manager.close_run(run_id)
+
+
+def make_worker_tool_resolver(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    sources: Sequence[ToolSource] | None = None,
+    source_overrides: Mapping[str, ToolSource] | None = None,
+    sandbox_manager: SandboxSessionManager | None = None,
+    settings: AppSettings | None = None,
+) -> WorkerToolResolver:
+    return WorkerToolResolver(
+        sessions,
+        sources=sources,
+        source_overrides=source_overrides,
+        sandbox_manager=sandbox_manager,
+        settings=settings,
+    )

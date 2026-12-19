@@ -19,10 +19,10 @@ from app.models.run import AgentRun, AgentRunMessage
 from app.models.session import AgentSession
 from app.models.space import CollabSpace, CollabSpaceMember
 from app.schemas.run import RunOut, compute_run_elapsed_ms
-from app.services.runs.lifecycle import (
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.finalization import complete_run
+from app.services.runtime.lifecycle import (
     attempt_from_run,
-    claim_run,
-    complete_run,
     create_run,
     transition_run_state,
 )

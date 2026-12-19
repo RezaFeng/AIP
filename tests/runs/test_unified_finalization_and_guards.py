@@ -21,17 +21,23 @@ from app.models.auth import Admin
 from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage, RunInterrupt, RunStepSnapshot, RunWorkerHeartbeat
 from app.models.session import AgentSession
 from app.services.artifacts.store import register_artifact_plugins
-from app.services.harness import engine as harness_engine
-from app.services.harness.context import CursorPhase, HarnessState, StepCursor, save_step_snapshot
-from app.services.harness.engine import execute_text_run
-from app.services.runs.lifecycle import (
+from app.services.runtime import execution as runtime_execution
+from app.services.runtime import finalization as harness_engine
+from app.services.runtime.steps import (
+    CursorPhase,
+    HarnessState,
+    StepCursor,
+    save_step_snapshot,
+)
+from app.services.runtime.execution import execute_text_run
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.lifecycle import (
     attempt_from_run,
-    claim_run,
-    commit_run_step,
     create_run,
     db_shanghai_now,
     request_cancel,
 )
+from app.services.runtime.steps import commit_run_step
 from app.services.sessions.service import register_session_plugins
 from app.services.worker.maintenance import reconcile_and_recover_expired_runs
 from app.services.worker.monitor import register_worker
@@ -70,7 +76,7 @@ async def test_failover_candidate_runs_completion_guard_and_respects_retry_budge
             return "你尚未委派用户 @ 提及的专家子代理，请先补充委派后再给出最终答复。"
         return None
 
-    monkeypatch.setattr(harness_engine, "iter_run_completion_guards", lambda: (_delegation_guard,))
+    monkeypatch.setattr(runtime_execution, "iter_run_completion_guards", lambda: (_delegation_guard,))
     try:
         await _seed_user_and_session(sessions, session_id="sess-guard-1", thread_id="th-guard-1")
         # 场景 A：候选回答尚未过守卫（guard_checked=False, retries=0）-> 崩溃后经维护回队 -> 新 Worker 必须执行守卫并纠偏 1 轮
@@ -130,7 +136,7 @@ async def test_failover_candidate_runs_completion_guard_and_respects_retry_budge
         async def _always_nag(_db, _run) -> str | None:
             return "仍然要求重试"
 
-        monkeypatch.setattr(harness_engine, "iter_run_completion_guards", lambda: (_always_nag,))
+        monkeypatch.setattr(runtime_execution, "iter_run_completion_guards", lambda: (_always_nag,))
         await _seed_user_and_session(sessions, session_id="sess-guard-2", thread_id="th-guard-2")
         async with sessions.begin() as db:
             await register_worker(db, "w-crash-budget", max_concurrency=2)
@@ -197,8 +203,8 @@ async def test_four_fault_points_produce_identical_final_outcome(
 
     from app.core.enums.tool import RecoveryPolicy, ToolEffect
     from app.core.settings import ArtifactStorageSettings, CodeSandboxSettings
-    from app.services.runs.hooks import register_run_completion_hook, unregister_run_completion_hook
-    from app.services.sandbox.sessions import SandboxSessionManager
+    from app.services.runtime.contracts import register_run_completion_hook, unregister_run_completion_hook
+    from app.services.sandbox.lifecycle import SandboxSessionManager
     from app.services.sandbox.workspace import SandboxWorkspaceBackend, SandboxWorkspaceCapability, wrap_run_workspace
     from tests.support.models import make_test_tool, resolved_toolset
 
@@ -231,7 +237,7 @@ async def test_four_fault_points_produce_identical_final_outcome(
 
         hook_name = f"stage1d_observer_{mode}"
         register_run_completion_hook(hook_name, _downstream_hook)
-        monkeypatch.setattr(harness_engine, "iter_run_completion_guards", lambda: (_real_guard,))
+        monkeypatch.setattr(runtime_execution, "iter_run_completion_guards", lambda: (_real_guard,))
 
         async def _resolve_tools(_db, target_run):
             backend = SandboxWorkspaceBackend(manager=manager, sessions=sessions, run=target_run, settings=settings)
@@ -564,7 +570,7 @@ async def test_cancel_wins_race_during_finalize_run(
 ) -> None:
     """finalize_run 在数据库事务外准备交付物期间若收到取消请求，短事务复核必须让取消胜出，禁止再写最终回答或推进会话指针。"""
     register_session_plugins()
-    monkeypatch.setattr(harness_engine, "iter_run_completion_guards", lambda: ())
+    monkeypatch.setattr(runtime_execution, "iter_run_completion_guards", lambda: ())
     engine = create_test_sqlite_engine(tmp_path / "stage1d-cancel-race.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     try:
@@ -609,14 +615,14 @@ async def test_deliverable_never_ready_when_cancel_wins_and_unrecoverable_worksp
 ) -> None:
     """调用链 3：取消在 finalize_run 胜出时交付物保持 PENDING 绝不提前公开 READY；工作区不可恢复时失败关闭（runtime_error）。"""
     from app.core.settings import ArtifactStorageSettings, CodeSandboxSettings
-    from app.services.sandbox.sessions import SandboxSessionManager
+    from app.services.sandbox.lifecycle import SandboxSessionManager
     from app.services.sandbox.workspace import SandboxWorkspaceBackend, SandboxWorkspaceCapability, wrap_run_workspace
     from app.services.tools.builtin.workspace import UnrecoverableWorkspaceDeliverableError
-    from app.services.tools.registry import ResolvedToolset
+    from app.services.tools.bindings import ResolvedToolset
 
     register_artifact_plugins()
     register_session_plugins()
-    monkeypatch.setattr(harness_engine, "iter_run_completion_guards", lambda: ())
+    monkeypatch.setattr(runtime_execution, "iter_run_completion_guards", lambda: ())
 
     engine = create_test_sqlite_engine(tmp_path / "stage1d-twophase.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)

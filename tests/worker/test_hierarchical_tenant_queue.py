@@ -21,9 +21,10 @@ from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun
 from app.services.auth.tenants import enroll_tenant_member, ensure_default_tenant
 from app.services.providers.gateway import GatewayModel
-from app.services.runs.lifecycle import claim_run, create_run
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.lifecycle import create_run
 from app.services.worker.executor import resolve_stored_model
-from app.services.worker.queue import DatabaseRunQueue
+from app.services.worker.admission import DatabaseRunQueue
 from tests.support.v2 import create_test_sqlite_engine
 
 

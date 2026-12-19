@@ -21,20 +21,19 @@ from app.models.base import shanghai_now
 from app.models.run import AgentRun
 from app.models.sandbox import SandboxLease
 from app.services.artifacts.blob import SANDBOX_BLOB_NAMESPACE, write_bytes_blob
-from app.services.sandbox.contract import (
+from app.services.sandbox.compute import ComputeInstanceStatus, SandboxExecResult
+from app.services.sandbox.mounts import (
     BackendCapabilities,
-    ComputeInstanceStatus,
     MountPlan,
     ProvisioningIdentity,
     SandboxConfigurationError,
-    SandboxExecResult,
     SandboxExecutionError,
     WorkspaceUnrecoverableError,
     build_safe_tar_gz,
     resolve_mount_plan,
 )
-from app.services.sandbox.opensandbox import OpenSandboxBackend
-from app.services.sandbox.sessions import (
+from app.services.sandbox.backends.opensandbox import OpenSandboxBackend
+from app.services.sandbox.lifecycle import (
     SandboxSessionManager,
     _hibernate_single_lease,
     reconcile_orphan_sandboxes,
@@ -373,7 +372,7 @@ async def test_post_activation_cleanup_error_never_destroys_activated_instance_a
         delete_called["count"] += 1
         raise RuntimeError("transient S3 delete failure")
 
-    monkeypatch.setattr("app.services.sandbox.sessions.delete_blob", _boom_delete_blob)
+    monkeypatch.setattr("app.services.sandbox.lifecycle.delete_blob", _boom_delete_blob)
     handle = await mgr.acquire_for_run(sessions, run_ok, settings, hydrate=False)
     assert delete_called["count"] == 1
     assert handle.compute.instance_id in backend.remote_entries
@@ -622,7 +621,7 @@ async def test_tenant_switch_rejected_hibernate_verifies_digest_and_restore_fail
                 last_active_at=shanghai_now(naive=True),
             )
         )
-    from app.services.sandbox.sessions import SandboxScope
+    from app.services.sandbox.lifecycle import SandboxScope
 
     with pytest.raises(SandboxExecutionError) as exc_info:
         await mgr._reserve_provisioning_lease(
@@ -648,7 +647,7 @@ async def test_tenant_switch_rejected_hibernate_verifies_digest_and_restore_fail
     async def _fail_verify(*args: Any, **kwargs: Any) -> None:
         raise ValueError("digest mismatch")
 
-    monkeypatch.setattr("app.services.sandbox.sessions.verify_blob_integrity", _fail_verify)
+    monkeypatch.setattr("app.services.sandbox.lifecycle.verify_blob_integrity", _fail_verify)
     outcome = await _hibernate_single_lease(
         sessions,
         lease_id=handle.lease_id,

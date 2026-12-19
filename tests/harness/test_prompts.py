@@ -23,10 +23,15 @@ from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.memory import MemoryItem
 from app.models.run import AgentRun
-from app.services.harness.context import HarnessState, RuntimeRunConfig, assemble_model_request_context
-from app.services.harness.engine import execute_text_run
-from app.services.harness.loop import ContextAndSteeringCapability, HarnessDeps, ToolGovernanceCapability
-from app.services.runs.lifecycle import AttemptRef
+from app.services.harness.context import assemble_model_request_context
+from app.services.runtime.steps import HarnessState, RuntimeRunConfig
+from app.services.runtime.execution import execute_text_run
+from app.services.runtime.steps import (
+    ContextAndSteeringCapability,
+    HarnessDeps,
+    ToolGovernanceCapability,
+)
+from app.services.runtime.lifecycle import AttemptRef
 from app.services.harness.prompts import (
     MAX_DEFERRED_TOOL_CATALOG_NAMES,
     UntrustedDocument,
@@ -38,8 +43,8 @@ from app.services.harness.prompts import (
 from app.services.memory.hooks import MemoryWireRequestEnricher
 from app.services.memory.protocols import ScopeKey
 from app.services.memory.service import drain_memory_jobs
-from app.services.runs.lifecycle import create_run
-from app.services.tools.assembly import finalize_resolved_toolset
+from app.services.runtime.lifecycle import create_run
+from app.services.tools.bindings import finalize_resolved_toolset
 from tests.memory.support import OWNER, memory_test_env
 from tests.support.models import ScriptedChatModel, ai_text, make_test_tool, resolved_toolset
 from tests.support.v2 import cached_password_hash, create_test_sqlite_engine
@@ -165,8 +170,8 @@ async def test_native_planning_tool_source_uses_chinese_descriptions_without_eng
     from app.core.settings import AppSettings
     from app.models.provider import ModelCatalog
     from app.models.run import AgentRun
-    from app.services.tools.assembly import PLANNING_TOOL_DESCRIPTIONS, _NativePlanningToolSource
-    from app.services.tools.registry import ToolSourceContext
+    from app.services.tools.execution import PLANNING_TOOL_DESCRIPTIONS, _NativePlanningToolSource
+    from app.services.tools.bindings import ToolSourceContext
 
     source = _NativePlanningToolSource()
     run = AgentRun(id="run-plan-zh", owner_id=1, thread_id="t-plan-zh", model_id=1)

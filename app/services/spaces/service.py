@@ -31,6 +31,7 @@ from app.core.enums.space import (
     resolve_space_approval_policy,
 )
 from app.core.enums.tool import ACCESS_TIER_RANK, BuiltinCapability, ToolApprovalMode
+from app.core.registry import PluginRegistry
 from app.core.security import is_active_tenant_member
 from app.core.settings import ArtifactStorageSettings
 from app.core.tenant import require_current_tenant_id
@@ -82,7 +83,7 @@ from app.services.mcp.bindings import (
     validate_agent_mcp_connections,
 )
 from app.services.providers.availability import effective_capabilities
-from app.services.runs.lifecycle import (
+from app.services.runtime.lifecycle import (
     TERMINAL_STATES,
     drain_run_notifications,
     queue_run_notification,
@@ -115,42 +116,19 @@ class SpaceLifecycleListener(Protocol):
     ) -> None: ...
 
 
-_SPACE_LIFECYCLE_LISTENERS: dict[str, SpaceLifecycleListener] = {}
-_SPACE_LIFECYCLE_FROZEN: bool = False
-
-
-def _require_space_lifecycle_mutable() -> None:
-    if _SPACE_LIFECYCLE_FROZEN:
-        raise RuntimeError("协作空间生命周期钩子注册表已冻结，禁止在装配完成后动态修改")
-
-
-def freeze_space_lifecycle_registry() -> None:
-    """冻结协作空间生命周期监听器注册表。"""
-    global _SPACE_LIFECYCLE_FROZEN
-    _SPACE_LIFECYCLE_FROZEN = True
-
-
-def unfreeze_space_lifecycle_registry() -> None:
-    """解冻协作空间生命周期监听器注册表（仅供受控测试重置使用）。"""
-    global _SPACE_LIFECYCLE_FROZEN
-    _SPACE_LIFECYCLE_FROZEN = False
-
-
-def is_space_lifecycle_registry_frozen() -> bool:
-    """返回协作空间生命周期监听器注册表是否已冻结。"""
-    return _SPACE_LIFECYCLE_FROZEN
+_SPACE_LIFECYCLE_LISTENERS: PluginRegistry[str, SpaceLifecycleListener] = PluginRegistry(
+    "spaces.service.lifecycle_listeners"
+)
 
 
 def register_space_lifecycle_listener(name: str, listener: SpaceLifecycleListener) -> None:
     """注册协作空间归档/删除生命周期监听器（供记忆域即时取消空间范围可见性）。"""
-    _require_space_lifecycle_mutable()
-    _SPACE_LIFECYCLE_LISTENERS[name] = listener
+    _SPACE_LIFECYCLE_LISTENERS.register(name, listener)
 
 
 def unregister_space_lifecycle_listener(name: str) -> None:
     """注销协作空间生命周期监听器。"""
-    _require_space_lifecycle_mutable()
-    _SPACE_LIFECYCLE_LISTENERS.pop(name, None)
+    _SPACE_LIFECYCLE_LISTENERS.unregister(name)
 
 
 async def notify_space_lifecycle(

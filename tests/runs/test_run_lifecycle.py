@@ -15,29 +15,28 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from app.core.enums.run import InterruptKind, InterruptState, RunEventType, RunState
 from app.models.base import shanghai_now
 from app.models.run import AgentRun, AgentRunEvent, AgentRunEventSequence, RunInterrupt, RunStepSnapshot
-from app.services.runs.events import append_ag_ui_events, replay_ag_ui_events
-from app.services.runs.interrupts import persist_interrupt, resolve_interrupt
-import app.services.runs.lifecycle as run_manager_module
-from app.services.runs.lifecycle import (
+from app.services.runtime.attempts import append_ag_ui_events, replay_ag_ui_events
+from app.services.runtime.interrupts import persist_interrupt, resolve_interrupt
+import app.services.runtime.lifecycle as run_manager_module
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.finalization import complete_run
+from app.services.runtime.lifecycle import (
     AttemptRef,
     RunConflictError,
     RunNotFoundError,
     acknowledge_cancel,
     attempt_from_run,
-    claim_run,
-    commit_run_step,
-    complete_run,
     create_run,
     expire_interrupts,
     expire_queued_runs,
     get_event_seq,
     get_owned_run,
-    record_run_usage,
-    recover_expired_runs,
     request_cancel,
     resume_interrupted_run,
 )
-from app.services.runs.streaming.ag_ui import load_ag_ui_frames, register_ag_ui_delivery_hook
+from app.services.runtime.recovery import recover_expired_runs
+from app.services.runtime.steps import commit_run_step, record_run_usage
+from app.services.runtime.streaming.ag_ui import load_ag_ui_frames, register_ag_ui_delivery_hook
 from tests.support.ag_ui import validate_frames
 from tests.support.v2 import create_test_sqlite_engine
 

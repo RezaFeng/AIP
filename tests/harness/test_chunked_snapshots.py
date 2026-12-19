@@ -23,19 +23,18 @@ from app.models.auth import Admin
 from app.models.base import shanghai_now
 from app.models.run import RunStepSnapshot, ThreadMessageChunk
 from app.models.session import AgentSession
-from app.services.harness import context as harness_context
-from app.services.harness.context import (
-    HarnessState,
+from app.services.runtime import steps as harness_context
+from app.services.harness.state import HarnessState, resolve_snapshot_messages, serialize_messages
+from app.services.runtime.steps import (
     fork_checkpoint_state,
     load_snapshot_messages,
-    resolve_snapshot_messages,
     save_step_snapshot,
-    serialize_messages,
 )
-from app.services.harness.engine import execute_text_run
-from app.services.runs.hooks import RunSourceRecord
-from app.services.runs.interrupts import format_ask_user_resolution_text
-from app.services.runs.lifecycle import claim_run, create_run
+from app.services.runtime.execution import execute_text_run
+from app.services.runtime.contracts import RunSourceRecord
+from app.services.runtime.interrupts import format_ask_user_resolution_text
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.lifecycle import create_run
 from app.services.worker import maintenance as worker_maintenance
 from app.services.worker.maintenance import prune_terminal_step_snapshots, reconcile_and_recover_expired_runs
 from tests.support.models import (

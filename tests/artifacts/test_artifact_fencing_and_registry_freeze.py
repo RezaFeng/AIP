@@ -14,36 +14,39 @@ from app.core.settings import ArtifactStorageSettings
 from app.models.artifact import Artifact
 from app.models.auth import Admin
 from app.models.run import AgentRun
-from app.services.runs.lifecycle import claim_run, create_run
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.lifecycle import create_run
+from app.core.registry import (
+    freeze_plugin_registries as freeze_artifact_access_registries,
+    freeze_plugin_registries as freeze_artifact_registries,
+    freeze_plugin_registries as freeze_artifact_retention_registry,
+    freeze_plugin_registries as freeze_blob_gc_registry,
+    is_plugin_registries_frozen as is_artifact_access_registries_frozen,
+    is_plugin_registries_frozen as is_artifact_registries_frozen,
+    is_plugin_registries_frozen as is_artifact_retention_registry_frozen,
+    is_plugin_registries_frozen as is_blob_gc_registry_frozen,
+    unfreeze_plugin_registries as unfreeze_artifact_access_registries,
+    unfreeze_plugin_registries as unfreeze_artifact_registries,
+    unfreeze_plugin_registries as unfreeze_artifact_retention_registry,
+    unfreeze_plugin_registries as unfreeze_blob_gc_registry,
+)
 from app.services.artifacts.access import (
-    freeze_artifact_access_registries,
-    is_artifact_access_registries_frozen,
     register_artifact_access_provider,
     register_run_artifact_access_provider,
     register_scoped_artifact_ids_provider,
-    unfreeze_artifact_access_registries,
     unregister_artifact_access_provider,
     unregister_run_artifact_access_provider,
     unregister_scoped_artifact_ids_provider,
 )
 from app.services.artifacts.blob import (
     SANDBOX_BLOB_NAMESPACE,
-    freeze_blob_gc_registry,
-    is_blob_gc_registry_frozen,
     register_blob_gc_provider,
-    unfreeze_blob_gc_registry,
     unregister_blob_gc_provider,
 )
 from app.services.artifacts.codecs import ArtifactValidationError
 from app.services.artifacts.store import (
-    freeze_artifact_registries,
-    freeze_artifact_retention_registry,
-    is_artifact_registries_frozen,
-    is_artifact_retention_registry_frozen,
     register_artifact_retention_provider,
     stage_generated_artifact,
-    unfreeze_artifact_registries,
-    unfreeze_artifact_retention_registry,
     unregister_artifact_retention_provider,
 )
 from tests.support.v2 import create_test_sqlite_engine
@@ -122,34 +125,34 @@ def test_artifact_registries_freeze_and_unfreeze() -> None:
         assert is_artifact_retention_registry_frozen() is True
         assert is_artifact_registries_frozen() is True
 
-        with pytest.raises(RuntimeError, match="frozen"):
+        with pytest.raises(RuntimeError, match="已冻结"):
             register_artifact_access_provider("t", _dummy_provider)
-        with pytest.raises(RuntimeError, match="frozen"):
+        with pytest.raises(RuntimeError, match="已冻结"):
             unregister_artifact_access_provider("t")
-        with pytest.raises(RuntimeError, match="frozen"):
+        with pytest.raises(RuntimeError, match="已冻结"):
             register_run_artifact_access_provider("t", _dummy_provider)
-        with pytest.raises(RuntimeError, match="frozen"):
+        with pytest.raises(RuntimeError, match="已冻结"):
             unregister_run_artifact_access_provider("t")
-        with pytest.raises(RuntimeError, match="frozen"):
+        with pytest.raises(RuntimeError, match="已冻结"):
             register_scoped_artifact_ids_provider("t", _dummy_provider)
-        with pytest.raises(RuntimeError, match="frozen"):
+        with pytest.raises(RuntimeError, match="已冻结"):
             unregister_scoped_artifact_ids_provider("t")
-        with pytest.raises(RuntimeError, match="frozen"):
+        with pytest.raises(RuntimeError, match="已冻结"):
             register_blob_gc_provider(SANDBOX_BLOB_NAMESPACE, _dummy_provider)
-        with pytest.raises(RuntimeError, match="frozen"):
+        with pytest.raises(RuntimeError, match="已冻结"):
             unregister_blob_gc_provider(SANDBOX_BLOB_NAMESPACE)
-        with pytest.raises(RuntimeError, match="frozen"):
+        with pytest.raises(RuntimeError, match="已冻结"):
             register_artifact_retention_provider("t", _dummy_provider)
-        with pytest.raises(RuntimeError, match="frozen"):
+        with pytest.raises(RuntimeError, match="已冻结"):
             unregister_artifact_retention_provider("t")
 
         unfreeze_artifact_registries()
         assert is_artifact_registries_frozen() is False
 
-        # 单模块粒度冻结/解冻验证
+        # 统一单源冻结/解冻入口验证
         freeze_artifact_access_registries()
         assert is_artifact_access_registries_frozen() is True
-        assert is_artifact_registries_frozen() is False
+        assert is_artifact_registries_frozen() is True
         unfreeze_artifact_access_registries()
 
         freeze_blob_gc_registry()

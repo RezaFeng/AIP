@@ -1,4 +1,9 @@
-from collections.abc import Mapping, Sequence
+# -*- coding: utf-8 -*-
+"""沙箱挂载计划、工作区模式策略矩阵、节点亲和性契约与安全路径/归档工具。"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
 from dataclasses import dataclass
 import hashlib
 import io
@@ -7,9 +12,13 @@ from pathlib import Path
 import shutil
 import socket
 import tarfile
-from typing import Literal, Protocol, runtime_checkable
+from typing import Literal
 
-from app.core.enums.agent import AgentWorkspaceMode
+from app.core.enums.agent import (
+    AgentWorkspaceMode as AgentWorkspaceMode,
+    WorkspaceModeLiteral as WorkspaceModeLiteral,
+    resolve_effective_workspace_mode as resolve_effective_workspace_mode,
+)
 from app.core.enums.run import RunCallFailure
 from app.core.settings import CodeSandboxSettings
 
@@ -74,6 +83,15 @@ class WorkspaceUnrecoverableError(SandboxExecutionError):
         super().__init__(RunCallFailure.REMOTE_ERROR, message)
 
 
+class SandboxCommandTimeoutError(TimeoutError):
+    """沙箱命令超时异常，携带已流式捕获的部分标准输出与错误输出。"""
+
+    def __init__(self, message: str = "沙箱命令执行超时", *, stdout: str = "", stderr: str = "") -> None:
+        super().__init__(message)
+        self.stdout = stdout
+        self.stderr = stderr
+
+
 def current_sandbox_node_id() -> str:
     """返回当前工作节点的持久化卷亲和标识（优先 Y_POINT_NODE_ID，默认宿主机名）。"""
     explicit = os.environ.get("Y_POINT_NODE_ID", "").strip()
@@ -130,15 +148,6 @@ class ProvisioningIdentity:
             "y_point_generation": str(self.generation),
             "y_point_marker": self.creation_marker,
         }
-
-
-class SandboxCommandTimeoutError(TimeoutError):
-    """沙箱命令超时异常，携带已流式捕获的部分标准输出与错误输出。"""
-
-    def __init__(self, message: str = "沙箱命令执行超时", *, stdout: str = "", stderr: str = "") -> None:
-        super().__init__(message)
-        self.stdout = stdout
-        self.stderr = stderr
 
 
 def normalize_workspace_relpath(raw_path: str, *, allow_root: bool = False, strip_prefix: bool = True) -> str:
@@ -202,16 +211,6 @@ class SandboxFileEntry:
     path: str
     byte_size: int
     mtime_ns: int = 0
-
-
-@dataclass(frozen=True, slots=True)
-class SandboxExecResult:
-    exit_code: int
-    stdout: str
-    stderr: str
-    stdout_truncated: bool
-    stderr_truncated: bool
-    duration_ms: int
 
 
 def validate_sandbox_relpath(relative_path: str) -> str:
@@ -281,50 +280,6 @@ def extract_safe_tar_gz(archive_bytes: bytes) -> dict[str, bytes]:
     return extracted
 
 
-ComputeLanguage = Literal["python", "bash"]
-
-
-@dataclass(frozen=True, slots=True)
-class ComputeExecRequest:
-    """单次纯计算执行请求（仅携带计算动作参数，不耦合文件存储与快照语义）。"""
-
-    language: ComputeLanguage
-    source: str
-    cwd: str = "/workspace"
-    timeout_seconds: int = 60
-    env: Mapping[str, str] | None = None
-    execution_id: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class ComputeInstanceStatus:
-    """纯计算实例活性与隔离规格巡检快照（ComputeInstance.inspect() 返回值）。"""
-
-    instance_id: str
-    backend_name: str
-    state: Literal["running", "stopped", "unknown"]
-    workspace_readonly: bool = False
-    network_deny: bool = False
-    provisioning_generation: int | None = None
-    creation_marker: str | None = None
-    has_persistent_workspace: bool = False
-
-
-@runtime_checkable
-class ComputeInstance(Protocol):
-    """纯计算资源契约：仅暴露 execute / cancel / inspect / destroy 四个核心计算动作。"""
-
-    instance_id: str
-
-    async def execute(self, request: ComputeExecRequest) -> SandboxExecResult: ...
-
-    async def cancel(self, execution_id: str | None = None) -> bool: ...
-
-    async def inspect(self) -> ComputeInstanceStatus: ...
-
-    async def destroy(self) -> None: ...
-
-
 @dataclass(frozen=True, slots=True)
 class SandboxSkillMount:
     """只读 Skill CAS 目录挂载描述符（用于 OpenSandbox 原生 Volume / Bwrap --ro-bind 零拷贝挂载）。"""
@@ -344,7 +299,6 @@ class SandboxResourceSpec:
     memory_mib: int
 
 
-WorkspaceModeLiteral = Literal["shared", "isolated", "readonly"]
 WorkspaceRecoverySource = Literal["local_volume", "snapshot_blob", "parent_fork", "ephemeral"]
 
 
@@ -404,27 +358,6 @@ WORKSPACE_MODE_MATRIX: dict[WorkspaceModeLiteral, WorkspaceModePolicy] = {
 }
 
 
-def resolve_effective_workspace_mode(
-    run_workspace_mode: str | None,
-    *,
-    delegation_workspace_mode: str | None = None,
-) -> WorkspaceModeLiteral:
-    """统一求值有效工作区模式：任何 readonly 约束或未知值均 fail-closed 收紧为 readonly。"""
-    raw_run = str(run_workspace_mode or AgentWorkspaceMode.SHARED.value).strip().lower()
-    raw_del = str(delegation_workspace_mode).strip().lower() if delegation_workspace_mode is not None else None
-    valid = {AgentWorkspaceMode.SHARED.value, AgentWorkspaceMode.ISOLATED.value, AgentWorkspaceMode.READONLY.value}
-    if raw_run not in valid:
-        return "readonly"
-    if raw_del is not None:
-        if raw_del not in valid or raw_del == AgentWorkspaceMode.READONLY.value:
-            return "readonly"
-    if raw_run == AgentWorkspaceMode.READONLY.value:
-        return "readonly"
-    if raw_run == AgentWorkspaceMode.ISOLATED.value:
-        return "isolated"
-    return "shared"
-
-
 @dataclass(frozen=True, slots=True)
 class MountEntry:
     """单个挂载点声明（源、目标、读写权限与容量约束）。"""
@@ -435,6 +368,9 @@ class MountEntry:
     read_only: bool
     max_bytes: int | None = None
     max_files: int | None = None
+
+
+MountSpec = MountEntry
 
 
 @dataclass(frozen=True, slots=True)
@@ -670,26 +606,3 @@ def validate_mount_plan_against_capabilities(plan: MountPlan, capabilities: Back
         raise SandboxConfigurationError(
             f"沙箱后端 {capabilities.backend_name} 无法满足无外网隔离约束（network_deny=True），拒绝启动"
         )
-
-
-@runtime_checkable
-class ComputeBackend(Protocol):
-    """纯计算后端契约：以 provision(mount_plan, identity) -> ComputeInstance 为核心创建入口（共 5 个核心计算动作）。"""
-
-    backend_name: str
-    supports_background_commands: bool
-
-    @property
-    def capabilities(self) -> BackendCapabilities: ...
-
-    async def provision(
-        self,
-        mount_plan: MountPlan,
-        identity: ProvisioningIdentity | None = None,
-        *,
-        ttl_seconds: int = 1800,
-    ) -> ComputeInstance: ...
-
-    async def connect(self, instance_id: str) -> ComputeInstance | None: ...
-
-    async def aclose(self) -> None: ...

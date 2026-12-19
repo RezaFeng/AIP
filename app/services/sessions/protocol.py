@@ -38,11 +38,16 @@ from app.schemas.run import RunOut, compute_run_elapsed_ms
 from app.services.agents.service import can_access_run_agent
 from app.services.artifacts.context import load_message_artifacts, load_message_attachments
 from app.services.artifacts.store import list_session_files_overview
-from app.services.runs.events import load_ag_ui_frames_by_runs
-from app.services.runs.lifecycle import TERMINAL_STATES, drain_run_notifications, get_event_seq, get_event_seqs
-from app.services.runs.queries import load_run_presentation
-from app.services.runs.streaming.bus import notify_run_event
-from app.services.runs.streaming.sse import build_run_stream
+from app.services.runtime.attempts import load_ag_ui_frames_by_runs
+from app.services.runtime.lifecycle import (
+    TERMINAL_STATES,
+    drain_run_notifications,
+    get_event_seq,
+    get_event_seqs,
+)
+from app.services.runtime.queries import load_run_presentation
+from app.services.runtime.streaming.bus import notify_run_event
+from app.services.runtime.streaming.sse import build_run_stream
 from app.services.sessions.blackboard import (
     batch_accessible_run_agents,
     build_session_blackboard_out,
@@ -50,7 +55,7 @@ from app.services.sessions.blackboard import (
 )
 from app.services.sessions.delegation import compute_unseen_async_runs_for_main, create_user_subagent_run
 from app.services.sessions.execution import create_session_run
-from app.services.tools.approval import session_policy_output
+from app.services.auth.approvals import session_policy_output
 
 __all__ = [
     "build_session_blackboard_out",

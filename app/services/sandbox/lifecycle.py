@@ -22,6 +22,7 @@ from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.run import RunCallFailure, RunState
 from app.core.enums.tool import SandboxBackendMode, SandboxLeaseState
 from app.core.lifespan import register_shutdown_hook
+from app.core.registry import PluginSlot
 from app.core.settings import (
     SKILL_PACKAGE_CACHE_SUBDIR,
     AppSettings,
@@ -44,13 +45,16 @@ from app.services.artifacts.blob import (
     verify_blob_integrity,
     write_bytes_blob,
 )
-from app.services.sandbox.bwrap import LocalBwrapBackend
-from app.services.sandbox.contract import (
-    MAX_WORKSPACE_BYTES,
-    BackendCapabilities,
+from app.services.sandbox.backends.bwrap import LocalBwrapBackend
+from app.services.sandbox.backends.opensandbox import OpenSandboxBackend
+from app.services.sandbox.compute import (
     ComputeBackend,
     ComputeExecRequest,
     ComputeInstance,
+)
+from app.services.sandbox.mounts import (
+    MAX_WORKSPACE_BYTES,
+    BackendCapabilities,
     IsolatedWorkspaceCommitResult,
     MountPlan,
     ProvisioningIdentity,
@@ -69,7 +73,6 @@ from app.services.sandbox.contract import (
     scope_workspace_subpath,
     validate_mount_plan_against_capabilities,
 )
-from app.services.sandbox.opensandbox import OpenSandboxBackend
 from app.services.sandbox.storage import (
     WorkspacePathLockRegistry,
     WorkspaceStorage,
@@ -85,14 +88,17 @@ SandboxSkillMountLoader = Callable[
     [async_sessionmaker[AsyncSession], str, int, AppSettings],
     Awaitable[Sequence[SandboxSkillMount]],
 ]
-_SANDBOX_SKILL_MOUNT_LOADER: SandboxSkillMountLoader | None = None
+_SANDBOX_SKILL_MOUNT_LOADER: PluginSlot[SandboxSkillMountLoader] = PluginSlot(
+    "sandbox.lifecycle.skill_mount_loader"
+)
 
 ReferencedSkillHashLoader = Callable[
     [AsyncSession, Sequence[str]],
     Awaitable[set[str]],
 ]
-_REFERENCED_SKILL_HASH_LOADER: ReferencedSkillHashLoader | None = None
-_SANDBOX_REGISTRIES_FROZEN: bool = False
+_REFERENCED_SKILL_HASH_LOADER: PluginSlot[ReferencedSkillHashLoader] = PluginSlot(
+    "sandbox.lifecycle.referenced_skill_hash_loader"
+)
 
 _SHARED_SANDBOX_BACKEND: ComputeBackend | None = None
 _SHARED_SANDBOX_BACKEND_KEY: tuple[object, ...] | None = None
@@ -243,32 +249,12 @@ async def _restore_workspace_snapshot_blob(
     await storage.import_snapshot_tar(archive)
 
 
-def freeze_sandbox_registries() -> None:
-    global _SANDBOX_REGISTRIES_FROZEN
-    _SANDBOX_REGISTRIES_FROZEN = True
-
-
-def unfreeze_sandbox_registries() -> None:
-    global _SANDBOX_REGISTRIES_FROZEN
-    _SANDBOX_REGISTRIES_FROZEN = False
-
-
-def is_sandbox_registries_frozen() -> bool:
-    return _SANDBOX_REGISTRIES_FROZEN
-
-
 def register_sandbox_skill_mount_loader(loader: SandboxSkillMountLoader) -> None:
-    if _SANDBOX_REGISTRIES_FROZEN:
-        raise RuntimeError("sandbox registries are frozen")
-    global _SANDBOX_SKILL_MOUNT_LOADER
-    _SANDBOX_SKILL_MOUNT_LOADER = loader
+    _SANDBOX_SKILL_MOUNT_LOADER.set(loader)
 
 
 def register_referenced_skill_hash_loader(loader: ReferencedSkillHashLoader) -> None:
-    if _SANDBOX_REGISTRIES_FROZEN:
-        raise RuntimeError("sandbox registries are frozen")
-    global _REFERENCED_SKILL_HASH_LOADER
-    _REFERENCED_SKILL_HASH_LOADER = loader
+    _REFERENCED_SKILL_HASH_LOADER.set(loader)
 
 
 def _skill_mount_entries(mounts: Sequence[SandboxSkillMount]) -> dict[str, dict[str, str | int]]:
@@ -718,10 +704,11 @@ class SandboxSessionManager:
         settings: AppSettings | None = None,
     ) -> dict[str, SandboxSkillMount]:
         """零容器解析当前运行激活的只读 /skills 挂载目录映射。"""
-        if _SANDBOX_SKILL_MOUNT_LOADER is None:
+        skill_loader = _SANDBOX_SKILL_MOUNT_LOADER.get()
+        if skill_loader is None:
             return {}
         active_settings = settings if settings is not None else self._settings
-        mounts = await _SANDBOX_SKILL_MOUNT_LOADER(sessions, run.id, run.owner_id, active_settings)
+        mounts = await skill_loader(sessions, run.id, run.owner_id, active_settings)
         return {mount.name: mount for mount in mounts}
 
     def resolve_run_mount_plan(
@@ -1108,9 +1095,10 @@ class SandboxSessionManager:
         caps = require_backend_capabilities(self._backend)
         native_skill_mounts = caps.supports_native_skill_mounts
         persistent_ws_volumes = caps.supports_persistent_workspace_volumes
+        skill_loader = _SANDBOX_SKILL_MOUNT_LOADER.get()
         desired_skill_mounts: list[SandboxSkillMount] = (
-            list(await _SANDBOX_SKILL_MOUNT_LOADER(sessions, run.id, run.owner_id, active_settings))
-            if hydrate and _SANDBOX_SKILL_MOUNT_LOADER is not None
+            list(await skill_loader(sessions, run.id, run.owner_id, active_settings))
+            if hydrate and skill_loader is not None
             else []
         )
         desired_mount_hashes = {f"skill_mount:{m.name}": m.content_hash for m in desired_skill_mounts}
@@ -3012,7 +3000,7 @@ async def prune_local_tool_directories(
     cutoff = time.time() - active.resource_grace_seconds
     sandbox_root = resolve_sandbox_root(active.storage_dir)
     candidate_hashes = await asyncio.to_thread(_list_cached_skill_package_hashes, sandbox_root)
-    hash_loader = _REFERENCED_SKILL_HASH_LOADER
+    hash_loader = _REFERENCED_SKILL_HASH_LOADER.get()
     active_sandbox_ids: set[str] = set()
     mounted_skill_hashes: set[str] = set()
     protected_workspace_subpaths: set[str] = set()
@@ -3068,10 +3056,8 @@ __all__ = [
     "SandboxSessionManager",
     "SandboxSkillMount",
     "destroy_scope_sandbox",
-    "freeze_sandbox_registries",
     "get_shared_sandbox_backend",
     "hibernate_expired_sandboxes",
-    "is_sandbox_registries_frozen",
     "prune_local_tool_directories",
     "reconcile_orphan_sandboxes",
     "register_referenced_skill_hash_loader",
@@ -3081,5 +3067,4 @@ __all__ = [
     "resolve_default_sandbox_backend",
     "resolve_sandbox_scope",
     "shutdown_shared_sandbox_backend",
-    "unfreeze_sandbox_registries",
 ]

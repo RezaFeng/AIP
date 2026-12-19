@@ -12,7 +12,7 @@ from sqlalchemy.exc import OperationalError, ProgrammingError
 
 from app.api import api
 from app.api.health import router as health_router
-from app.assembly import assemble_plugins
+from app.composition import assemble_plugins
 from app.core.config import get_config
 from app.core.exception_handlers import register_exception_handlers
 from app.core.lifespan import lifespan, register_shutdown_hook, register_startup_hook
@@ -23,7 +23,6 @@ from app.db.session import AsyncSessionLocal, engine
 from app.schemas.runtime_limits import HealthLiveOut
 from app.services.auth.rbac import ensure_builtin_roles
 from app.services.auth.tenants import ensure_default_tenant
-from app.services.providers.gateway import register_provider_authority_sessions
 from app.services.skills.package import MAX_PACKAGE_BYTES
 from app.services.skills.registry import MAX_IMPORT_FILES
 
@@ -37,11 +36,6 @@ async def _shutdown_telemetry_runtime() -> None:
 async def _configure_telemetry_runtime() -> None:
     """应用启动阶段初始化 Pydantic AI 原生 OTLP 遥测（未配置端点时零开销关闭）。"""
     configure_telemetry(project_config.to_telemetry_settings())
-
-
-async def _register_provider_authority() -> None:
-    """应用启动阶段绑定供应商版本权威校验会话工厂，确保跨进程配置/密钥变更即使漏播也能即时拦截。"""
-    register_provider_authority_sessions(AsyncSessionLocal)
 
 
 async def _bootstrap_tenant_foundation() -> None:
@@ -58,7 +52,6 @@ async def _bootstrap_tenant_foundation() -> None:
 
 register_shutdown_hook("shutdown_telemetry", _shutdown_telemetry_runtime)
 register_startup_hook("configure_telemetry_runtime", _configure_telemetry_runtime)
-register_startup_hook("provider_authority_sessions", _register_provider_authority)
 register_startup_hook("bootstrap_tenant_foundation", _bootstrap_tenant_foundation)
 
 _api_assembly = assemble_plugins(

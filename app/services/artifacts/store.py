@@ -25,6 +25,7 @@ from app.core.custom_exception import CustomException
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisibility
 from app.core.enums.run import RunEventType, RunState
+from app.core.registry import PluginRegistry
 from app.core.settings import ArtifactStorageSettings
 from app.core.tenant import system_cross_tenant_scope
 import app.db.redis_client as redis_module
@@ -36,10 +37,7 @@ from app.schemas.artifact import ArtifactOut, ArtifactUploadInitOut
 from app.services.artifacts.access import (
     can_read_artifact_run,
     filter_accessible_artifacts,
-    freeze_artifact_access_registries,
     get_owned_artifact,
-    is_artifact_access_registries_frozen,
-    unfreeze_artifact_access_registries,
 )
 from app.services.artifacts.blob import (
     DEFAULT_BLOB_NAMESPACE,
@@ -52,16 +50,13 @@ from app.services.artifacts.blob import (
     commit_temp_blob,
     delete_blob,
     download_blob_to_temp_file,
-    freeze_blob_gc_registry,
     head_blob,
-    is_blob_gc_registry_frozen,
     iter_blob_gc_providers,
     old_blob_batches,
     open_blob_stream,
     presign_upload_put,
     read_blob,
     store_blob,
-    unfreeze_blob_gc_registry,
     verify_blob_integrity,
     write_bytes_blob,
 )
@@ -88,9 +83,14 @@ from app.services.artifacts.context import (
     resolve_agent_names,
 )
 from app.services.artifacts.derived import read_paginated_text
-from app.services.runs.hooks import register_run_completion_hook
-from app.services.runs.lifecycle import TERMINAL_STATES, AttemptRef, allocate_event_sequences, attempt_where_clauses
-from app.services.runs.streaming.bus import notify_run_event
+from app.services.runtime.contracts import register_run_completion_hook
+from app.services.runtime.lifecycle import (
+    TERMINAL_STATES,
+    AttemptRef,
+    allocate_event_sequences,
+    attempt_where_clauses,
+)
+from app.services.runtime.streaming.bus import notify_run_event
 
 ORPHAN_GRACE_SECONDS = 3600
 _PRUNE_REDIS_LOCK_KEY = "yp:lock:artifact_prune"
@@ -2083,55 +2083,18 @@ def compute_effective_latest_bytes(
 
 
 ArtifactRetentionReferenceProvider = Callable[[AsyncSession, Sequence[str]], Awaitable[set[str]]]
-_ARTIFACT_RETENTION_PROVIDERS: dict[str, ArtifactRetentionReferenceProvider] = {}
-_RETENTION_REGISTRY_FROZEN: bool = False
-
-
-def freeze_artifact_retention_registry() -> None:
-    global _RETENTION_REGISTRY_FROZEN
-    _RETENTION_REGISTRY_FROZEN = True
-
-
-def unfreeze_artifact_retention_registry() -> None:
-    global _RETENTION_REGISTRY_FROZEN
-    _RETENTION_REGISTRY_FROZEN = False
-
-
-def is_artifact_retention_registry_frozen() -> bool:
-    return _RETENTION_REGISTRY_FROZEN
-
-
-def freeze_artifact_registries() -> None:
-    freeze_artifact_access_registries()
-    freeze_blob_gc_registry()
-    freeze_artifact_retention_registry()
-
-
-def unfreeze_artifact_registries() -> None:
-    unfreeze_artifact_access_registries()
-    unfreeze_blob_gc_registry()
-    unfreeze_artifact_retention_registry()
-
-
-def is_artifact_registries_frozen() -> bool:
-    return (
-        is_artifact_access_registries_frozen()
-        and is_blob_gc_registry_frozen()
-        and is_artifact_retention_registry_frozen()
-    )
+_ARTIFACT_RETENTION_PROVIDERS: PluginRegistry[str, ArtifactRetentionReferenceProvider] = PluginRegistry(
+    "artifacts.store.retention_providers"
+)
 
 
 def register_artifact_retention_provider(name: str, provider: ArtifactRetentionReferenceProvider) -> None:
     """注册跨域持久引用提供方（如 projects / spaces），用于引用计数保留期释放判定。"""
-    if _RETENTION_REGISTRY_FROZEN:
-        raise RuntimeError("artifact retention registry is frozen")
-    _ARTIFACT_RETENTION_PROVIDERS[name] = provider
+    _ARTIFACT_RETENTION_PROVIDERS.register(name, provider)
 
 
 def unregister_artifact_retention_provider(name: str) -> None:
-    if _RETENTION_REGISTRY_FROZEN:
-        raise RuntimeError("artifact retention registry is frozen")
-    _ARTIFACT_RETENTION_PROVIDERS.pop(name, None)
+    _ARTIFACT_RETENTION_PROVIDERS.unregister(name)
 
 
 async def find_retained_artifact_ids(db: AsyncSession, artifact_ids: Sequence[str]) -> set[str]:
@@ -2140,7 +2103,7 @@ async def find_retained_artifact_ids(db: AsyncSession, artifact_ids: Sequence[st
     if not ordered or not _ARTIFACT_RETENTION_PROVIDERS:
         return set()
     retained: set[str] = set()
-    for provider in tuple(_ARTIFACT_RETENTION_PROVIDERS.values()):
+    for provider in _ARTIFACT_RETENTION_PROVIDERS.values():
         found = await provider(db, ordered)
         if found:
             retained.update(found)

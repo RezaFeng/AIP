@@ -26,7 +26,8 @@ from app.core.enums.governance import (
     ResourceType,
 )
 from app.core.enums.model import ModelCapability, ModelThinkingMode
-from app.core.enums.tool import BuiltinCapability
+from app.core.enums.tool import BuiltinCapability, ToolAuthReason
+from app.core.registry import PluginRegistry
 from app.core.security import RequestActorContext
 from app.core.tenant import require_current_tenant_id, system_cross_tenant_scope
 from app.models.agent import AgentConfig
@@ -45,6 +46,7 @@ from app.schemas.agent import (
     DefaultAgentSummaryOut,
 )
 from app.services.auth.approvals import list_approval_tickets
+from app.services.auth.authorization import DomainExecutionFact, register_run_execution_fact_provider
 from app.services.auth.grants import (
     GrantPrincipalContext,
     authorized_resource_ids_subquery,
@@ -72,8 +74,8 @@ from app.services.mcp.bindings import (
     validate_agent_mcp_connections,
 )
 from app.services.providers.availability import check_model_eligibility, effective_capabilities
-from app.services.runs.hooks import evaluate_run_execution_allowed
-from app.services.runs.lifecycle import TERMINAL_STATES, request_cancel
+from app.services.runtime.contracts import evaluate_run_execution_allowed
+from app.services.runtime.lifecycle import TERMINAL_STATES, request_cancel
 from app.services.skills.bindings import (
     batch_agent_skill_bindings,
     has_active_agent_skills,
@@ -94,7 +96,7 @@ SYSTEM_DEFAULT_AGENT_PERSONA_PROMPT = (
 
 _SYSTEM_DEFAULT_ID_CACHE: dict[tuple[int, int, int], int] = {}
 AgentDeletedListener = Callable[[AsyncSession, int], Awaitable[None]]
-_AGENT_DELETED_LISTENERS: dict[str, AgentDeletedListener] = {}
+_AGENT_DELETED_LISTENERS: PluginRegistry[str, AgentDeletedListener] = PluginRegistry("agents.service.agent_deleted_listeners")
 
 ALLOWED_PROMPT_VARIABLES: frozenset[str] = frozenset({"current_date", "user_name", "agent_name"})
 
@@ -529,7 +531,11 @@ async def can_execute_run_agent(db: AsyncSession, run: AgentRun) -> bool:
 
 
 def register_agent_deleted_listener(name: str, listener: AgentDeletedListener) -> None:
-    _AGENT_DELETED_LISTENERS[name] = listener
+    _AGENT_DELETED_LISTENERS.register(name, listener)
+
+
+def unregister_agent_deleted_listener(name: str) -> None:
+    _AGENT_DELETED_LISTENERS.unregister(name)
 
 
 async def _pending_agent_ticket_ids(
@@ -1771,7 +1777,18 @@ class AgentPublicationAdapter:
         return warnings
 
 
+async def _agent_execution_fact_provider(db: AsyncSession, run: AgentRun) -> DomainExecutionFact | None:
+    if not await can_execute_run_agent(db, run):
+        return DomainExecutionFact(
+            allowed=False,
+            denial_reason=ToolAuthReason.AGENT_REVOKED,
+            denial_message="关联智能体不可用或执行授权已撤销",
+        )
+    return DomainExecutionFact(allowed=True)
+
+
 def register_agent_governance_plugins() -> None:
-    """注册智能体域的资源授权目标校验钩子与发布生命周期适配器（API 与 Worker 对称调用）。"""
+    """注册智能体域的资源授权目标校验钩子、发布生命周期适配器与执行授权事实提供方（API 与 Worker 对称调用）。"""
     register_grant_target_validator(ResourceType.AGENT.value, _validate_agent_grant_target)
     register_asset_publication_adapter(ResourceType.AGENT.value, AgentPublicationAdapter())
+    register_run_execution_fact_provider("agent_access", _agent_execution_fact_provider)
