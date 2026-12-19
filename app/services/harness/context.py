@@ -17,6 +17,7 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    SystemPromptPart,
     TextPart,
     ThinkingPart,
     ToolCallPart,
@@ -25,6 +26,7 @@ from pydantic_ai.messages import (
 )
 
 from app.core.context_budget import (
+    DEFAULT_CONTEXT_WINDOW,
     ContextAssemblyReport,
     ContextBudgetExceededError,
     ContextFragment,
@@ -118,6 +120,49 @@ def _estimate_message_tokens(msg: ModelMessage) -> tuple[int, int]:
         text_toks += pt
         img_toks += pi
     return text_toks, img_toks
+
+
+def estimate_wire_request_input_tokens(
+    messages: Sequence[ModelMessage],
+    *,
+    system_prompt: str = "",
+    model_request_parameters: Any = None,
+) -> int:
+    """在真实出站模型调用边界估算完整输入 Token（覆盖系统指令、消息正文、多模态图片与有效工具 Schema）。"""
+    seen_instructions: set[str] = set()
+    sys_tokens = 0
+    has_wire_instructions = False
+
+    if model_request_parameters is not None:
+        for part in getattr(model_request_parameters, "instruction_parts", None) or ():
+            text = str(getattr(part, "content", "") or "")
+            if text and text not in seen_instructions:
+                seen_instructions.add(text)
+                sys_tokens += estimate_tokens(text)
+                has_wire_instructions = True
+
+    msg_tokens = 0
+    for msg in messages:
+        if isinstance(msg, ModelRequest):
+            inst = getattr(msg, "instructions", None)
+            if isinstance(inst, str) and inst and inst not in seen_instructions:
+                seen_instructions.add(inst)
+                sys_tokens += estimate_tokens(inst)
+                has_wire_instructions = True
+            if any(isinstance(p, SystemPromptPart) for p in msg.parts):
+                has_wire_instructions = True
+        mt, mi = _estimate_message_tokens(msg)
+        msg_tokens += mt + mi
+
+    if not has_wire_instructions and system_prompt:
+        sys_tokens += estimate_tokens(system_prompt)
+
+    tool_defs: list[Any] = []
+    if model_request_parameters is not None:
+        tool_defs.extend(getattr(model_request_parameters, "function_tools", None) or ())
+        tool_defs.extend(getattr(model_request_parameters, "output_tools", None) or ())
+    tool_tokens = estimate_tool_schemas_tokens(tool_defs) if tool_defs else 0
+    return sys_tokens + msg_tokens + tool_tokens
 
 
 @dataclass(slots=True)
@@ -425,8 +470,7 @@ def assemble_model_request_context(
     """
     scope = visibility_scope or ContextVisibilityScope()
     strict_window = (context_window is not None and int(context_window) > 0) if enforce_window is None else bool(enforce_window)
-    budgeter = ProportionalContextBudgeter()
-    effective_window = int(context_window) if (context_window is not None and int(context_window) > 0) else budgeter.default_window
+    effective_window = int(context_window) if (context_window is not None and int(context_window) > 0) else DEFAULT_CONTEXT_WINDOW
     if max_output_tokens is not None and max_output_tokens > 0:
         output_reserve = min(int(max_output_tokens), max(1, effective_window // 2))
     else:
@@ -609,19 +653,15 @@ def assemble_model_request_context(
         layer_used["L3"] += cost
         layer_kept_cnt["L3"] += 1
 
-    alloc = budgeter.allocate(context_window=context_window)
     layer_budget_start[ContextLayer.L4.value] = remaining
-    l4_budget_cap = remaining if strict_window else max(remaining, alloc.blackboard_tokens + alloc.timeline_tokens)
-    l4_rem = l4_budget_cap
     for idx, unit in enumerate(eligible_units):
         if unit.layer != ContextLayer.L4:
             continue
         cost = unit.total_tokens + len(unit.messages) * _SERIALIZATION_PER_MSG_TOKENS
-        if strict_window and cost > l4_rem:
+        if cost > remaining:
             dropped.append(DroppedFragmentRecord(unit.unit_id, ContextLayer.L4.value, "budget_exceeded", cost, unit.source_version))
             continue
         kept_unit_indices.add(idx)
-        l4_rem = max(0, l4_rem - cost)
         remaining = max(0, remaining - cost)
         layer_used["L4"] += cost
         layer_kept_cnt["L4"] += 1
@@ -629,27 +669,23 @@ def assemble_model_request_context(
         if frag.layer != ContextLayer.L4:
             continue
         cost = frag.token_cost() + _MESSAGE_FRAMING_TOKENS + _SERIALIZATION_PER_MSG_TOKENS
-        if cost > l4_rem:
+        if cost > remaining:
             dropped.append(DroppedFragmentRecord(frag.fragment_id, ContextLayer.L4.value, "budget_exceeded", cost, frag.source_version))
             continue
         kept_l4_frags.append(frag)
-        l4_rem = max(0, l4_rem - cost)
         remaining = max(0, remaining - cost)
         layer_used["L4"] += cost
         layer_kept_cnt["L4"] += 1
 
-    l5_budget_cap = min(remaining, alloc.memory_tokens) if strict_window else alloc.memory_tokens
-    layer_budget_start[ContextLayer.L5.value] = l5_budget_cap
-    l5_rem = l5_budget_cap
+    layer_budget_start[ContextLayer.L5.value] = remaining
     for idx, unit in enumerate(eligible_units):
         if unit.layer != ContextLayer.L5:
             continue
         cost = unit.total_tokens + len(unit.messages) * _SERIALIZATION_PER_MSG_TOKENS
-        if strict_window and cost > remaining:
+        if cost > remaining:
             dropped.append(DroppedFragmentRecord(unit.unit_id, ContextLayer.L5.value, "budget_exceeded", cost, unit.source_version))
             continue
         kept_unit_indices.add(idx)
-        l5_rem = max(0, l5_rem - cost)
         remaining = max(0, remaining - cost)
         layer_used["L5"] += cost
         layer_kept_cnt["L5"] += 1
@@ -657,11 +693,10 @@ def assemble_model_request_context(
         if frag.layer != ContextLayer.L5:
             continue
         cost = frag.token_cost() + _MESSAGE_FRAMING_TOKENS + _SERIALIZATION_PER_MSG_TOKENS
-        if cost > l5_rem:
+        if cost > remaining:
             dropped.append(DroppedFragmentRecord(frag.fragment_id, ContextLayer.L5.value, "budget_exceeded", cost, frag.source_version))
             continue
         kept_l5_frags.append(frag)
-        l5_rem = max(0, l5_rem - cost)
         remaining = max(0, remaining - cost)
         layer_used["L5"] += cost
         layer_kept_cnt["L5"] += 1

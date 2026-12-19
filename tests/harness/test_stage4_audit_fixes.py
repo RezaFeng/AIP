@@ -376,7 +376,7 @@ async def test_r9_child_subagents_rollup_model_calls_and_tokens_into_root_budget
         async with sessions.begin() as db:
             db.add(Admin(id=1, username="s4-r9", password="x", role=UserRole.ADMIN))
             root = await create_run(db, 1, agent_system_prompt="", agent_max_output_tokens=None, input_text="根任务")
-            await initialize_root_budget(db, root.id, max_total_actions=10, max_model_calls=2, max_total_tokens=1500)
+            await initialize_root_budget(db, root.id, max_total_actions=10, max_model_calls=2, max_total_tokens=10_000)
             c1 = await create_run(db, 1, parent_run_id=root.id, agent_system_prompt="", agent_max_output_tokens=None, input_text="子任务1")
             c2 = await create_run(db, 1, parent_run_id=root.id, agent_system_prompt="", agent_max_output_tokens=None, input_text="子任务2")
             c3 = await create_run(db, 1, parent_run_id=root.id, agent_system_prompt="", agent_max_output_tokens=None, input_text="子任务3")
@@ -412,15 +412,15 @@ async def test_r9_child_subagents_rollup_model_calls_and_tokens_into_root_budget
         assert res3.state == RunState.FAILED
         assert calls_seen == []
 
-        # 另验证 Token 上限阻断：新根 max_model_calls=10, max_total_tokens=900；子 A 消耗 1000 后，子 B 立即被阻断
+        # 另验证 Token 上限阻断：新根 max_model_calls=10, max_total_tokens=3000；子 A 消耗 3100 后，子 B 立即被阻断
         async with sessions.begin() as db:
             root_tok = await create_run(db, 1, agent_system_prompt="", agent_max_output_tokens=None, input_text="Token上限根")
-            await initialize_root_budget(db, root_tok.id, max_total_actions=10, max_model_calls=10, max_total_tokens=900)
+            await initialize_root_budget(db, root_tok.id, max_total_actions=10, max_model_calls=10, max_total_tokens=3000)
             ct1 = await create_run(db, 1, parent_run_id=root_tok.id, agent_system_prompt="", agent_max_output_tokens=None, input_text="大Token子1")
             ct2 = await create_run(db, 1, parent_run_id=root_tok.id, agent_system_prompt="", agent_max_output_tokens=None, input_text="大Token子2")
             ct1_id, ct2_id = ct1.id, ct2.id
 
-        r_ct1 = await execute_text_run(sessions, ct1_id, _MeteredModel("ct1", RequestUsage(input_tokens=700, output_tokens=300)))
+        r_ct1 = await execute_text_run(sessions, ct1_id, _MeteredModel("ct1", RequestUsage(input_tokens=2800, output_tokens=300)))
         assert r_ct1.state == RunState.COMPLETED
         calls_seen.clear()
         r_ct2 = await execute_text_run(sessions, ct2_id, _MeteredModel("ct2", RequestUsage(input_tokens=10, output_tokens=10)))

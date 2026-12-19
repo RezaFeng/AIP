@@ -13,7 +13,7 @@ import json
 import re
 from typing import Any, TypeVar
 
-DEFAULT_CONTEXT_WINDOW = 8192
+DEFAULT_CONTEXT_WINDOW = 128_000
 MIN_SECTION_TOKENS = 64
 
 _CJK_CHAR_RE = re.compile(r"[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]")

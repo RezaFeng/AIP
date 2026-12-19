@@ -1046,20 +1046,46 @@ def _compute_effective_token_reservation(
     *,
     reserve_tokens: int | None,
     agent_max_output_tokens: int | None,
-) -> int:
+    estimated_input_tokens: int = 0,
+    requested_max_output_tokens: int | None = None,
+) -> tuple[int, int | None, bool]:
+    """计算本次模型调用应预留的总 Token（输入估算 + 封顶输出）与出站 `max_tokens` 封顶值。
+
+    返回 `(reserve_total_tokens, clamped_max_output_tokens, budget_exhausted)`：
+    - 当配置了 `max_total_tokens` 且剩余额度不足以容纳 `estimated_input_tokens + >=1` 输出 Token 时，
+      直接返回 `budget_exhausted=True` 在发包前阻断，彻底防止输入+输出组合超发。
+    """
     if reserve_tokens is not None:
-        return max(0, int(reserve_tokens))
+        return max(0, int(reserve_tokens)), None, False
     if tracker.max_total_tokens is None:
-        return 0
+        return 0, None, False
     rem = tracker.remaining_tokens or 0
-    if rem <= 0:
-        return 1
-    if agent_max_output_tokens is not None and int(agent_max_output_tokens) > 0:
-        capped_out = min(int(agent_max_output_tokens), tracker.max_total_tokens)
+    est_in = max(0, int(estimated_input_tokens))
+    if rem <= 0 or (est_in > 0 and rem <= est_in):
+        return max(1, est_in + 1), None, True
+    avail_for_output = rem - est_in
+    req_out = (
+        int(requested_max_output_tokens)
+        if requested_max_output_tokens is not None and int(requested_max_output_tokens) > 0
+        else (
+            int(agent_max_output_tokens)
+            if agent_max_output_tokens is not None and int(agent_max_output_tokens) > 0
+            else None
+        )
+    )
+    if req_out is not None:
+        capped_out = min(req_out, tracker.max_total_tokens)
         if tracker.in_flight_reserved_tokens > 0:
-            return capped_out
-        return min(capped_out, rem)
-    return rem
+            if est_in + capped_out > rem:
+                return est_in + capped_out, None, True
+            clamped_out = capped_out
+        else:
+            clamped_out = min(capped_out, avail_for_output)
+    else:
+        clamped_out = avail_for_output
+    if clamped_out <= 0:
+        return max(1, est_in + 1), None, True
+    return est_in + clamped_out, clamped_out, False
 
 
 async def reserve_root_model_call(
@@ -1069,9 +1095,11 @@ async def reserve_root_model_call(
     op_id: str,
     calls: int = 1,
     reserve_tokens: int | None = None,
+    estimated_input_tokens: int = 0,
+    requested_max_output_tokens: int | None = None,
     locked_root: AgentRun | None = None,
 ) -> tuple[bool, str | None, RootUsageBudgetTracker | None]:
-    """在根运行行锁（PG FOR UPDATE / SQLite CAS）下原子检查根任务累计模型调用与在途 Token 预算并按 op_id 预留本次调用额度。"""
+    """在根运行行锁（PG FOR UPDATE / SQLite CAS）下原子检查根任务累计模型调用与在途 input+output Token 预算并按 op_id 预留本次调用额度。"""
     if locked_root is None and _is_sqlite_session(db):
         for _ in range(8):
             root_id = await resolve_root_run_id(db, run_id)
@@ -1089,16 +1117,27 @@ async def reserve_root_model_call(
             current_run = root if root.id == run_id else await db.get(AgentRun, run_id)
             raw_dict = json.loads(prev_text) if isinstance(prev_text, str) and prev_text else None
             tracker = RootUsageBudgetTracker.from_dict(raw_dict, default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS)
-            effective_max_output = (
-                current_run.agent_max_output_tokens
-                if current_run is not None and current_run.agent_max_output_tokens is not None
-                else root.agent_max_output_tokens
-            )
-            eff_reserve = _compute_effective_token_reservation(
-                tracker,
-                reserve_tokens=reserve_tokens,
-                agent_max_output_tokens=effective_max_output,
-            )
+            if (
+                op_id not in tracker.reserved_model_calls_by_op
+                and op_id not in tracker.reserved_tokens_by_op
+                and op_id not in tracker.settled_model_calls_by_op
+            ):
+                effective_max_output = (
+                    current_run.agent_max_output_tokens
+                    if current_run is not None and current_run.agent_max_output_tokens is not None
+                    else root.agent_max_output_tokens
+                )
+                eff_reserve, _clamped_out, exhausted = _compute_effective_token_reservation(
+                    tracker,
+                    reserve_tokens=reserve_tokens,
+                    agent_max_output_tokens=effective_max_output,
+                    estimated_input_tokens=estimated_input_tokens,
+                    requested_max_output_tokens=requested_max_output_tokens,
+                )
+                if exhausted:
+                    return False, "root_tokens_budget_exceeded", tracker
+            else:
+                eff_reserve = 0
             ok, reason = tracker.reserve_model_call(
                 op_id,
                 calls=calls,
@@ -1120,16 +1159,27 @@ async def reserve_root_model_call(
     if root is None:
         return True, None, None
     tracker = RootUsageBudgetTracker.from_dict(root.root_budget_state, default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS)
-    effective_max_output = (
-        current_run.agent_max_output_tokens
-        if current_run is not None and current_run.agent_max_output_tokens is not None
-        else root.agent_max_output_tokens
-    )
-    eff_reserve = _compute_effective_token_reservation(
-        tracker,
-        reserve_tokens=reserve_tokens,
-        agent_max_output_tokens=effective_max_output,
-    )
+    if (
+        op_id not in tracker.reserved_model_calls_by_op
+        and op_id not in tracker.reserved_tokens_by_op
+        and op_id not in tracker.settled_model_calls_by_op
+    ):
+        effective_max_output = (
+            current_run.agent_max_output_tokens
+            if current_run is not None and current_run.agent_max_output_tokens is not None
+            else root.agent_max_output_tokens
+        )
+        eff_reserve, _clamped_out, exhausted = _compute_effective_token_reservation(
+            tracker,
+            reserve_tokens=reserve_tokens,
+            agent_max_output_tokens=effective_max_output,
+            estimated_input_tokens=estimated_input_tokens,
+            requested_max_output_tokens=requested_max_output_tokens,
+        )
+        if exhausted:
+            return False, "root_tokens_budget_exceeded", tracker
+    else:
+        eff_reserve = 0
     ok, reason = tracker.reserve_model_call(
         op_id,
         calls=calls,
