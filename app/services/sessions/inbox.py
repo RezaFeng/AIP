@@ -957,10 +957,12 @@ async def execute_session_inbox_wakeup(
     sessions: async_sessionmaker[AsyncSession] = AsyncSessionLocal,
     mcp_settings: McpSettings | None = None,
     run_settings: RunRuntimeSettings | None = None,
+    artifact_settings: ArtifactStorageSettings | None = None,
     redis_enabled: bool = False,
 ) -> AgentRun | None:
     """在 tenant_scope 下将同批收件箱事件打包成信封并派生 trigger_source='reactive_wakeup' 续接主运行。"""
     active_run_settings = run_settings or RunRuntimeSettings()
+    active_artifact_settings = artifact_settings or ArtifactStorageSettings()
     signals = PostCommitSignals()
     created_run: AgentRun | None = None
     project_id: str | None = None
@@ -1204,7 +1206,7 @@ async def execute_session_inbox_wakeup(
                             text=first_full_block,
                             run_id=first_ev.source_run_id,
                             existing_artifact_id=first_ev.overflow_artifact_id,
-                            settings=ArtifactStorageSettings(),
+                            settings=active_artifact_settings,
                         )
                         first_ev.overflow_artifact_id = str(spilled["artifact_id"])
                         overflow_refs[first_ev.id] = spilled

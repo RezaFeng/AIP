@@ -65,7 +65,7 @@ from tests.support.models import (
     make_test_tool,
     resolved_toolset,
 )
-from tests.support.v2 import TestUserSpec, v2_test_env
+from tests.support.v2 import TestUserSpec, seed_model, v2_test_env
 
 
 def test_argument_feedback_is_bounded_and_contains_no_values() -> None:
@@ -760,7 +760,8 @@ async def test_read_file_exempt_while_cjk_tool_output_spills_or_truncates(tmp_pa
         login_users=False,
     ) as env:
         async with env.sessions.begin() as db:
-            run = await create_run(db, 1, input_text="验证免截断与中文截断")
+            seed_model(db, model_id=1, context_window=128_000)
+            run = await create_run(db, 1, model_id=1, input_text="验证免截断与中文截断")
 
         read_payload = "施工方案正文行\n" * 3500
         other_payload = "核查日志明细行\n" * 5000

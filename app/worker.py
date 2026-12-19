@@ -430,6 +430,7 @@ async def _serve(
                 sessions=AsyncSessionLocal,
                 mcp_settings=app_settings.mcp,
                 run_settings=app_settings.run,
+                artifact_settings=app_settings.artifact,
                 redis_enabled=app_settings.run.redis_enabled,
             ),
             concurrency=4,

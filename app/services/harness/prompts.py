@@ -270,7 +270,7 @@ def format_deferred_tools_section(
     )
 
 
-_SMALL_WINDOW_COMPACT_THRESHOLD = 8192
+_SMALL_WINDOW_COMPACT_THRESHOLD = 4096
 
 
 def _build_compact_small_window_sections(prompt_groups: Sequence[str]) -> list[str]:

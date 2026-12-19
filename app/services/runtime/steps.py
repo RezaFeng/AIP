@@ -1253,7 +1253,8 @@ class _AdaptiveTieredCompaction(TieredCompaction[Any]):
                 self.tokenizer,
                 model_request_parameters=request.conversation_request.parameters,
             )
-            return max(4_000, min(base_target, int(baseline * 0.55)))
+            min_floor = min(base_target, 512)
+            return max(min_floor, min(base_target, int(baseline * DEFAULT_COMPACTION_POLICY.target_ratio)))
         return base_target
 
     async def compact_history(self, ctx: AgentRunContext[Any], request: CompactionRequest) -> CompactionResult | None:
@@ -1752,11 +1753,37 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
             model_request_parameters=model_request_parameters,
         )
 
+    @staticmethod
+    def _strip_schema_docstrings(node: Any) -> Any:
+        if isinstance(node, Mapping):
+            return {
+                str(k): ContextAndSteeringCapability._strip_schema_docstrings(v)
+                for k, v in node.items()
+                if str(k) not in ("description", "title", "examples")
+            }
+        if isinstance(node, list):
+            return [ContextAndSteeringCapability._strip_schema_docstrings(item) for item in node]
+        return node
+
+    @classmethod
+    def _compact_tool_def_for_small_window(cls, td: ToolDefinition) -> ToolDefinition:
+        raw_desc = (td.description or "").strip()
+        short_desc = raw_desc.split("。")[0].split("\n")[0][:36] if raw_desc else ""
+        compact_schema = cls._strip_schema_docstrings(td.parameters_json_schema)
+        return replace(
+            td,
+            description=short_desc,
+            parameters_json_schema=compact_schema if isinstance(compact_schema, dict) else td.parameters_json_schema,
+        )
+
     async def prepare_tools(self, ctx: AgentRunContext[HarnessDeps], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
         deps = ctx.deps
         # 保持 Tier-0 工具定义集合在运行期内稳定有序且只读不变，避免盘中删工具破坏前缀 KV Cache；
-        # 实时权限收紧与技能白名单限制统一在执行期经 compose_tool_authorization 拦截。
+        # 当模型上下文窗口 <= 4096 时自动瘦身工具 Schema 描述元数据，防止 20+ 工具 Schema 挤爆极小窗口 L0 预算。
         ordered_defs = sorted(tool_defs, key=lambda td: td.name)
+        win = deps.run_config.context_window
+        if win is not None and 0 < int(win) <= 4096:
+            ordered_defs = [self._compact_tool_def_for_small_window(td) for td in ordered_defs]
         deps.current_tool_definitions = ordered_defs
         return ordered_defs
 

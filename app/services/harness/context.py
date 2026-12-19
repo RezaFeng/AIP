@@ -201,6 +201,8 @@ def _is_external_context_message(msg: ModelMessage) -> tuple[bool, ContextLayer]
         return False, ContextLayer.L3
     meta = msg.metadata if isinstance(msg.metadata, Mapping) else {}
     raw_layer = str(meta.get("context_layer") or meta.get("layer") or "").upper()
+    if raw_layer == "L2":
+        return True, ContextLayer.L2
     if raw_layer == "L4":
         return True, ContextLayer.L4
     if raw_layer == "L5" or meta.get("memory_reference"):

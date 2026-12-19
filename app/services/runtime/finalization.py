@@ -230,6 +230,13 @@ async def complete_run(
     await _append_delivery(db, completed, effective_final_text, isolated_workspace_merge=initial_merge_state)
     for listener in iter_run_state_listeners():
         await listener(db, completed, RunState.COMPLETED, completed_at)
+    if (
+        completed.parent_run_id is not None
+        and completed.workspace_mode == AgentWorkspaceMode.ISOLATED.value
+        and completed.space_id is None
+        and completed.checkpoint_id
+    ):
+        await ensure_workspace_merge_intent_in_tx(db, completed, now=completed_at)
     return completed
 
 

@@ -271,6 +271,20 @@ async def ensure_workspace_merge_intent_in_tx(
         )
         .with_for_update()
     )
+    if existing is None and ckpt_key != "__completed__":
+        placeholder = await db.scalar(
+            select(WorkspaceMergeIntent)
+            .where(
+                WorkspaceMergeIntent.child_run_id == child_run.id,
+                WorkspaceMergeIntent.checkpoint_id == "__completed__",
+                WorkspaceMergeIntent.is_deleted == 0,
+            )
+            .with_for_update()
+        )
+        if placeholder is not None:
+            placeholder.checkpoint_id = ckpt_key
+            await db.flush()
+            existing = placeholder
     if existing is not None:
         if declared_output_paths and not existing.declared_output_paths and existing.state != MERGE_INTENT_STATE_MERGED:
             existing.declared_output_paths = [str(p) for p in declared_output_paths if isinstance(p, str)]
@@ -423,6 +437,20 @@ async def persist_isolated_workspace_merge_state(
                 )
                 .with_for_update()
             )
+            if intent is None and ckpt_key != "__completed__":
+                placeholder = await db.scalar(
+                    select(WorkspaceMergeIntent)
+                    .where(
+                        WorkspaceMergeIntent.child_run_id == run_id,
+                        WorkspaceMergeIntent.checkpoint_id == "__completed__",
+                        WorkspaceMergeIntent.is_deleted == 0,
+                    )
+                    .with_for_update()
+                )
+                if placeholder is not None:
+                    placeholder.checkpoint_id = ckpt_key
+                    await db.flush()
+                    intent = placeholder
             if intent is None and child is not None and child.state == RunState.COMPLETED:
                 await ensure_workspace_merge_intent_in_tx(
                     db,

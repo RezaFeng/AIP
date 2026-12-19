@@ -1184,7 +1184,7 @@ class GatewayModel(Model):
                         response, ttft_ms = await self._invoke_target_once(target, messages, settings_map, model_request_parameters)
                     except FAILOVER_EXCEPTIONS as exc:
                         record_gateway_role_usage(
-                            self.request_context.call_role if self.request_context is not None else ModelCallRole.PRIMARY.value,
+                            self._request_context.call_role if self._request_context is not None else ModelCallRole.PRIMARY.value,
                             calls=1,
                             failed=True,
                         )
@@ -1196,7 +1196,7 @@ class GatewayModel(Model):
                         raise
                     except BaseException:
                         record_gateway_role_usage(
-                            self.request_context.call_role if self.request_context is not None else ModelCallRole.PRIMARY.value,
+                            self._request_context.call_role if self._request_context is not None else ModelCallRole.PRIMARY.value,
                             calls=1,
                             failed=True,
                         )
@@ -1205,7 +1205,7 @@ class GatewayModel(Model):
                         int(getattr(response.usage, "input_tokens", 0) or 0) + int(getattr(response.usage, "output_tokens", 0) or 0)
                     )
                     record_gateway_role_usage(
-                        self.request_context.call_role if self.request_context is not None else ModelCallRole.PRIMARY.value,
+                        self._request_context.call_role if self._request_context is not None else ModelCallRole.PRIMARY.value,
                         calls=1,
                         failed=False,
                         total_tokens=req_tokens,
@@ -1246,7 +1246,7 @@ class GatewayModel(Model):
         if not candidates:
             raise CustomException(status_code=409, custom_code=10005, detail="当前模型无可用的推理通道")
         streamed = GatewayStreamedResponse(model_request_parameters, self, list(messages), settings_map, candidates)
-        role_label = self.request_context.call_role if self.request_context is not None else ModelCallRole.PRIMARY.value
+        role_label = self._request_context.call_role if self._request_context is not None else ModelCallRole.PRIMARY.value
         stream_failed = False
         try:
             yield streamed
