@@ -19,9 +19,10 @@ from app.models.run import AgentRun, AgentRunMessage
 from app.models.session import AgentSession
 from app.models.space import CollabSpace, CollabSpaceMember
 from app.schemas.run import RunOut, compute_run_elapsed_ms
-from app.services.runs.lifecycle import (
-    claim_run,
-    complete_run,
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.finalization import complete_run
+from app.services.runtime.lifecycle import (
+    attempt_from_run,
     create_run,
     transition_run_state,
 )
@@ -119,7 +120,7 @@ def test_lifecycle_records_first_started_at_and_preserves_across_resume() -> Non
             completed = await complete_run(
                 db_session,
                 resumed.id,
-                lease_token=resumed.lease_token or "",
+                attempt=attempt_from_run(resumed),
                 final_text="完成",
             )
             assert completed.started_at == first_started_at

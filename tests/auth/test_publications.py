@@ -167,7 +167,7 @@ class _FakePublicationAdapter:
 def _save_and_restore_adapters():
     import app.services.auth.hooks as _hooks
 
-    saved = dict(_hooks._asset_publication_adapters)
+    saved = _hooks._asset_publication_adapters.capture()
     return _hooks, saved
 
 
@@ -449,8 +449,7 @@ async def test_platform_cross_tenant_grant_owner_view_revoke_and_display_enrichm
             revoke_plat = await env.client.post(f"/api/v2/governance/grants/{plat_grant_id}/revoke", headers=h_owner)
             assert revoke_plat.status_code == 403
     finally:
-        hooks_mod._asset_publication_adapters.clear()
-        hooks_mod._asset_publication_adapters.update(saved_adapters)
+        hooks_mod._asset_publication_adapters.restore(saved_adapters)
 
 
 @pytest.mark.anyio
@@ -1109,5 +1108,4 @@ async def test_publication_direct_vs_approval_multi_target_toctou_and_unpublish(
             items = list_resp.json()["items"]
             assert any(item["resource_id"] == 904 and item["resource_name"] == "租户微调专用模型" and item["requester_name"] == "alice" for item in items)
     finally:
-        hooks_mod._asset_publication_adapters.clear()
-        hooks_mod._asset_publication_adapters.update(saved_adapters)
+        hooks_mod._asset_publication_adapters.restore(saved_adapters)

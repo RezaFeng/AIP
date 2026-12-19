@@ -35,10 +35,11 @@ from app.services.mcp.tool_source import (
     _mcp_session_grant_candidates,
     mcp_session_grant_token,
 )
+from app.services.runtime.attempts import claim_run
 from app.services.spaces.router import AmbientTargetDecision, build_space_blackboard_snapshot
 from app.services.spaces.timeline import dispatch_ambient_space_targets
 from app.services.sessions.workspace_tasks import _make_dispatch_workspace_task_tool
-from app.services.tools.registry import ToolContext, bind_tool_context
+from app.services.tools.bindings import ToolContext, bind_tool_context
 from tests.spaces._helpers import publish_to_tenant
 from tests.support.v2 import TestUserSpec, v2_test_env
 
@@ -742,11 +743,13 @@ async def test_dispatch_space_task_via_assistant_preserves_caller_identity(
         assistant_run_id = asst_resp.json()["runs"][0]["run_id"]
 
         # 群助手调用 dispatch_workspace_task 派发给产品经理
+        async with env.sessions.begin() as db:
+            claimed_asst = await claim_run(db, assistant_run_id)
         ctx = ToolContext(
             env.sessions,
             assistant_run_id,
             _ALICE_ID,
-            "lease-test",
+            claimed_asst.lease_token or "",
             settings=AppSettings(),
         )
         dispatch_tool = _make_dispatch_workspace_task_tool(ctx)

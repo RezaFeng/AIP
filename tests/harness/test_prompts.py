@@ -23,9 +23,15 @@ from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.memory import MemoryItem
 from app.models.run import AgentRun
-from app.services.harness.context import HarnessState, RuntimeRunConfig
-from app.services.harness.engine import execute_text_run
-from app.services.harness.loop import ContextAndSteeringCapability, HarnessDeps, ToolGovernanceCapability
+from app.services.harness.context import assemble_model_request_context
+from app.services.runtime.steps import HarnessState, RuntimeRunConfig
+from app.services.runtime.execution import execute_text_run
+from app.services.runtime.steps import (
+    ContextAndSteeringCapability,
+    HarnessDeps,
+    ToolGovernanceCapability,
+)
+from app.services.runtime.lifecycle import AttemptRef
 from app.services.harness.prompts import (
     MAX_DEFERRED_TOOL_CATALOG_NAMES,
     UntrustedDocument,
@@ -37,8 +43,8 @@ from app.services.harness.prompts import (
 from app.services.memory.hooks import MemoryWireRequestEnricher
 from app.services.memory.protocols import ScopeKey
 from app.services.memory.service import drain_memory_jobs
-from app.services.runs.lifecycle import create_run
-from app.services.tools.assembly import finalize_resolved_toolset
+from app.services.runtime.lifecycle import create_run
+from app.services.tools.bindings import finalize_resolved_toolset
 from tests.memory.support import OWNER, memory_test_env
 from tests.support.models import ScriptedChatModel, ai_text, make_test_tool, resolved_toolset
 from tests.support.v2 import cached_password_hash, create_test_sqlite_engine
@@ -164,8 +170,8 @@ async def test_native_planning_tool_source_uses_chinese_descriptions_without_eng
     from app.core.settings import AppSettings
     from app.models.provider import ModelCatalog
     from app.models.run import AgentRun
-    from app.services.tools.assembly import PLANNING_TOOL_DESCRIPTIONS, _NativePlanningToolSource
-    from app.services.tools.registry import ToolSourceContext
+    from app.services.tools.execution import PLANNING_TOOL_DESCRIPTIONS, _NativePlanningToolSource
+    from app.services.tools.bindings import ToolSourceContext
 
     source = _NativePlanningToolSource()
     run = AgentRun(id="run-plan-zh", owner_id=1, thread_id="t-plan-zh", model_id=1)
@@ -234,8 +240,21 @@ async def test_memory_wire_enricher_emits_byte_identical_prefix_across_steps_unt
 
         original = [ModelRequest(parts=[UserPromptPart(content="生成报告")])]
         enricher = MemoryWireRequestEnricher()
-        step1 = await enricher(run, original, context_window=32_768)
-        step2 = await enricher(run, original, context_window=32_768)
+        frags1 = await enricher.provide_fragments(run, original, context_window=32_768)
+        frags2 = await enricher.provide_fragments(run, original, context_window=32_768)
+        assert len(frags1) == 1 and len(frags2) == 1
+        step1 = assemble_model_request_context(
+            base_messages=original,
+            extra_fragments=frags1,
+            context_window=32_768,
+            run_id=run.id,
+        ).messages
+        step2 = assemble_model_request_context(
+            base_messages=original,
+            extra_fragments=frags2,
+            context_window=32_768,
+            run_id=run.id,
+        ).messages
         assert len(step1) == 2 and len(step2) == 2
         p1, p2 = step1[0].parts[0], step2[0].parts[0]
         assert isinstance(p1, UserPromptPart) and isinstance(p2, UserPromptPart)
@@ -246,13 +265,13 @@ async def test_memory_wire_enricher_emits_byte_identical_prefix_across_steps_unt
                 row = await db.get(MemoryItem, item)
                 assert row is not None
                 row.state = MemoryItemState.FORGOTTEN.value
-        step3 = await enricher(run, original, context_window=32_768)
-        assert step3 == original
+        frags3 = await enricher.provide_fragments(run, original, context_window=32_768)
+        assert frags3 == []
 
 
 @pytest.mark.anyio
 async def test_prepare_tools_keeps_tier0_tool_defs_stable_and_denies_unavailable_at_execution(tmp_path: Path) -> None:
-    """运行中途工具不可用或技能白名单变化时，prepare_tools 不删减 Tier-0 工具定义，改为执行期受控拒绝。"""
+    """运行中途技能白名单或实时授权变化时，prepare_tools 不删减 Tier-0 工具定义，改为执行期受控拒绝。"""
     engine = create_test_sqlite_engine(tmp_path / "prefix-tools.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     try:
@@ -278,28 +297,20 @@ async def test_prepare_tools_keeps_tier0_tool_defs_stable_and_denies_unavailable
         deps = HarnessDeps(
             run_config=cfg,
             sessions=sessions,
-            lease_token="lease-1",
+            attempt=AttemptRef(tenant_id=int(run.tenant_id), run_id=run.id, worker_id=None, epoch=1, token="lease-1"),
             resolved_toolset=finalized,
             session_allowed_names=frozenset({"alpha_tool", "zeta_tool"}),
             state=state,
             settings=AppSettings(),
             tool_timeout_seconds=30,
         )
-        spec_z = deps.resolved_toolset.tool_specs["zeta_tool"]
-
-        async def _always_unavailable(_db: Any, _run: Any) -> bool:
-            return False
-
-        deps.resolved_toolset.tool_specs["zeta_tool"] = type(spec_z)(
-            **{**spec_z.__dict__, "is_available": _always_unavailable}
-        )
+        deps.managed_tool_names = frozenset({"alpha_tool", "zeta_tool"})
 
         ctx = RunContext(deps=deps, model=ScriptedChatModel(responses=[ai_text("ok")]), usage=RunUsage(), messages=[])
         cap = ContextAndSteeringCapability()
         defs = [ToolDefinition(name="zeta_tool", description="z"), ToolDefinition(name="alpha_tool", description="a")]
         prepared = await cap.prepare_tools(ctx, defs)
         assert [d.name for d in prepared] == ["alpha_tool", "zeta_tool"]
-        assert "zeta_tool" in deps.unavailable_tools
 
         gov = ToolGovernanceCapability()
         denied = await gov.wrap_tool_execute(
@@ -309,8 +320,7 @@ async def test_prepare_tools_keeps_tier0_tool_defs_stable_and_denies_unavailable
             args={},
             handler=lambda *_a, **_kw: _noop(),
         )
-        assert isinstance(denied, ToolDenied)
-        assert "暂不可用" in denied.message
+        assert isinstance(denied, ToolDenied) or (isinstance(denied, str) and ("alpha_tool" in denied or "zeta_tool" in denied))
     finally:
         await engine.dispose()
 

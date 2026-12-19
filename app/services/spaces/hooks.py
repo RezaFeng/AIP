@@ -9,22 +9,24 @@ from datetime import datetime
 from typing import Any, Protocol
 from uuid import uuid4
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.context_budget import ProportionalContextBudgeter, pack_items_within_budget
+from app.core.context_budget import estimate_tokens
 from app.core.custom_exception import CustomException
 from app.core.enums.common import MessageRole
 from app.core.enums.governance import GranteeType, ResourceType
 from app.core.enums.model import ModelCapability
 from app.core.enums.run import InterruptKind, RunState, RunTriggerSource, describe_run_failure
-from app.core.enums.tool import BuiltinCapability, ToolApprovalMode
+from app.core.enums.tool import BuiltinCapability, ToolApprovalMode, ToolAuthReason
+from app.core.registry import PluginSlot
+from app.core.security import has_tenant_membership_records, is_active_tenant_member
 from app.core.enums.space import (
     SpaceFileSource,
     SpaceMemberRole,
     SpaceSenderType,
 )
-from app.core.settings import ArtifactStorageSettings, McpSettings, RunRuntimeSettings
+from app.core.settings import ArtifactStorageSettings, CodeSandboxSettings, McpSettings, RunRuntimeSettings
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.base import shanghai_now
@@ -38,13 +40,19 @@ from app.schemas.blackboard import (
 )
 from app.services.agents.service import normalize_delegation_card, register_agent_deleted_listener
 from app.services.artifacts.access import (
+    load_run_mandatory_mount_state,
     register_artifact_access_provider,
     register_run_artifact_access_provider,
     register_scoped_artifact_ids_provider,
     safe_input_filename,
+    select_scoped_items_within_budget,
 )
 from app.services.artifacts.context import filter_vision_context_ids
-from app.services.artifacts.store import list_ready_deliverables_by_runs
+from app.services.artifacts.store import (
+    list_ready_deliverables_by_runs,
+    pin_artifacts_retention_by_ids,
+    register_artifact_retention_provider,
+)
 from app.services.auth.grants import has_resource_grant, resolve_principal_context
 from app.services.auth.hooks import (
     register_grant_revoked_listener,
@@ -60,7 +68,7 @@ from app.services.automations.service import pause_space_automations_by_agents, 
 from app.services.automations.tool_source import register_space_automation_tool_bridge
 from app.services.mcp.bindings import list_authorized_agent_mcp_summaries
 from app.services.providers.availability import effective_capabilities
-from app.services.runs.hooks import (
+from app.services.runtime.contracts import (
     ContextDocumentItem,
     RunContextContribution,
     RunContextUnavailableError,
@@ -74,15 +82,15 @@ from app.services.runs.hooks import (
     register_run_execution_policy,
     register_run_state_listener,
 )
-from app.services.runs.lifecycle import (
+from app.services.runtime.lifecycle import (
     TERMINAL_STATES,
     RunConflictError,
     RunNotFoundError,
-    list_child_runs,
     queue_run_notification,
     queue_worker_wakeup,
     request_cancel_by_system,
 )
+from app.services.runtime.supervision import bind_run_delivery_target, list_child_runs
 from app.services.sessions.delegation import SpaceDelegationTarget, register_space_delegation_provider
 from app.services.sessions.service import create_space_topic_session, get_space_topic_session
 from app.services.sessions.workspace_tasks import register_space_workspace_adapter
@@ -99,6 +107,7 @@ from app.services.spaces.blackboard import (
 from app.services.spaces.files import (
     archive_artifact_to_space,
     check_space_artifacts_access,
+    find_space_retained_artifact_ids,
     list_run_scoped_space_artifact_ids,
     list_run_visible_space_files,
 )
@@ -118,7 +127,8 @@ from app.services.spaces.service import (
     resolve_space_target_access_tier,
     update_space_last_message_metadata,
 )
-from app.services.tools.registry import register_run_access_tier_provider
+from app.services.auth.authorization import DomainExecutionFact, register_run_execution_fact_provider
+from app.services.tools.bindings import register_run_access_tier_provider
 from app.services.spaces.streaming import drain_space_events, queue_space_event
 from app.services.spaces.timeline import (
     build_space_run_request_key,
@@ -129,9 +139,26 @@ from app.services.spaces.timeline import (
 )
 
 SPACE_PLUGIN_NAME = "collab_spaces"
-_CONTEXT_MESSAGE_MAX_CHARS = 3000
 _TIMELINE_PAGE_SIZE = 128
-_space_redis_enabled = False
+_SPACE_REDIS_ENABLED: PluginSlot[bool] = PluginSlot("spaces.hooks.redis_enabled", default=False)
+_SPACE_MAX_INPUT_BYTES_SLOT: PluginSlot[int] = PluginSlot(
+    "spaces.hooks.max_input_bytes",
+    default=CodeSandboxSettings().max_input_bytes,
+)
+
+
+def set_space_max_input_bytes(max_input_bytes: int) -> None:
+    """配置协作空间 /input 挂载提示共享的总字节上限（与沙箱挂载预算单一真相源对齐，受全局注册表冻结保护）。"""
+    _SPACE_MAX_INPUT_BYTES_SLOT.set(max(0, int(max_input_bytes)))
+
+
+def get_space_max_input_bytes() -> int:
+    val = _SPACE_MAX_INPUT_BYTES_SLOT.get()
+    return CodeSandboxSettings().max_input_bytes if val is None else int(val)
+
+
+def _is_space_redis_enabled() -> bool:
+    return bool(_SPACE_REDIS_ENABLED.get())
 
 
 class SessionDigestUpdater(Protocol):
@@ -148,19 +175,17 @@ class SessionDigestUpdater(Protocol):
     ) -> None: ...
 
 
-_SESSION_DIGEST_UPDATER: SessionDigestUpdater | None = None
+_SESSION_DIGEST_UPDATER: PluginSlot[SessionDigestUpdater] = PluginSlot("spaces.hooks.session_digest_updater")
 
 
 def register_session_digest_updater(updater: SessionDigestUpdater) -> None:
     """注册会话话题摘要持久化回调（由会话域或启动装配层挂载 `update_session_reply_digest`）。"""
-    global _SESSION_DIGEST_UPDATER
-    _SESSION_DIGEST_UPDATER = updater
+    _SESSION_DIGEST_UPDATER.set(updater)
 
 
 def unregister_session_digest_updater() -> None:
     """注销会话话题摘要持久化回调。"""
-    global _SESSION_DIGEST_UPDATER
-    _SESSION_DIGEST_UPDATER = None
+    _SESSION_DIGEST_UPDATER.clear()
 
 
 async def _space_run_access_tier_provider(db: AsyncSession, run: AgentRun) -> str | None:
@@ -198,12 +223,12 @@ async def _space_run_access_policy(db: AsyncSession, run: AgentRun, actor_id: in
     return await evaluate_space_run_access(db, run, actor_id)
 
 
-async def _validate_space_run_active(db: AsyncSession, run: AgentRun) -> str | None:
+async def _validate_space_run_active_with_reason(db: AsyncSession, run: AgentRun) -> tuple[ToolAuthReason, str] | None:
     """单一真相源校验空间运行在认领与执行期的持续有效态（空间、发起人、入驻智能体及凭据委托人）。"""
     assert run.space_id is not None
     space = await db.scalar(select(CollabSpace).where(CollabSpace.id == run.space_id, CollabSpace.is_deleted == 0))
     if space is None or space.archived:
-        return "协作空间已解散或已归档"
+        return ToolAuthReason.SPACE_UNAVAILABLE, "协作空间已解散或已归档"
     if run.triggered_by_user_id is not None:
         member_id = await db.scalar(
             select(CollabSpaceMember.id).where(
@@ -214,11 +239,11 @@ async def _validate_space_run_active(db: AsyncSession, run: AgentRun) -> str | N
             )
         )
         if member_id is None:
-            return "发起该任务的成员已离开协作空间"
+            return ToolAuthReason.SPACE_MEMBER_INACTIVE, "发起该任务的成员已离开协作空间"
     if run.agent_id is not None:
         specialist = await get_runnable_space_specialist(db, run.space_id, run.agent_id)
         if specialist is None:
-            return (await diagnose_space_specialist_unavailability(db, run.space_id, run.agent_id)).detail
+            return ToolAuthReason.AGENT_REVOKED, (await diagnose_space_specialist_unavailability(db, run.space_id, run.agent_id)).detail
         sa, agent = specialist
         if agent.owner_id != sa.delegated_by_user_id:
             ctx = await resolve_principal_context(
@@ -228,7 +253,7 @@ async def _validate_space_run_active(db: AsyncSession, run: AgentRun) -> str | N
                 space_id=run.space_id,
             )
             if not await has_resource_grant(db, ctx, ResourceType.AGENT, agent.id):
-                return "该智能体的空间或委托人访问授权已撤销"
+                return ToolAuthReason.AGENT_REVOKED, "该智能体的空间或委托人访问授权已撤销"
     elif run.credential_actor_id is not None:
         delegator_member_id = await db.scalar(
             select(CollabSpaceMember.id)
@@ -244,14 +269,31 @@ async def _validate_space_run_active(db: AsyncSession, run: AgentRun) -> str | N
             .limit(1)
         )
         if delegator_member_id is None:
-            return "群助手当前运行借用的凭据授权人已离开空间或已停用"
+            return ToolAuthReason.SPACE_DELEGATOR_INACTIVE, "群助手当前运行借用的凭据授权人已离开空间或已停用"
+        if not await is_active_tenant_member(db, int(run.tenant_id), int(run.credential_actor_id)):
+            if await has_tenant_membership_records(db, int(run.tenant_id)):
+                return ToolAuthReason.SPACE_DELEGATOR_INACTIVE, "群助手当前运行借用的凭据授权人在租户中已停用"
     return None
+
+
+async def _validate_space_run_active(db: AsyncSession, run: AgentRun) -> str | None:
+    err = await _validate_space_run_active_with_reason(db, run)
+    return None if err is None else err[1]
+
+
+async def _space_run_execution_fact_provider(db: AsyncSession, run: AgentRun) -> DomainExecutionFact | None:
+    if run.space_id is None:
+        return None
+    err = await _validate_space_run_active_with_reason(db, run)
+    if err is not None:
+        return DomainExecutionFact(allowed=False, denial_reason=err[0], denial_message=err[1])
+    return DomainExecutionFact(allowed=True, delegator_user_id=run.credential_actor_id)
 
 
 async def _space_run_execution_policy(db: AsyncSession, run: AgentRun) -> bool | None:
     if run.space_id is None:
         return None
-    return (await _validate_space_run_active(db, run)) is None
+    return (await _validate_space_run_active_with_reason(db, run)) is None
 
 
 async def _space_run_claim_guard(db: AsyncSession, run: AgentRun) -> None:
@@ -262,31 +304,34 @@ async def _space_run_claim_guard(db: AsyncSession, run: AgentRun) -> None:
         raise RunConflictError(reason)
 
 
-async def _pack_space_timeline_within_budget(
+_MAX_TIMELINE_FETCH = 256
+
+
+async def _load_space_timeline_lines(
     db: AsyncSession,
     base_conds: Sequence[Any],
     *,
-    budget_tokens: int,
-) -> tuple[list[str], int]:
-    """按最新优先分页流式装填群聊时间线（零固定条数硬截断），返回 `(chronological_lines, overflow_count)`。"""
-    candidates_newest_first: list[CollabMessage] = []
+    max_items: int = _MAX_TIMELINE_FETCH,
+) -> list[str]:
+    """按最新优先分页读取近期群聊时间线并按时间正序格式化，不做独立预算预裁剪（交由 L0-L5 单遍预算器统一裁剪）。"""
     cursor_seq: int | None = None
-    extra_older_count = 0
     user_names: dict[int, str] = {}
     agent_names: dict[int, str] = {}
     rendered_newest_first: list[str] = []
 
-    while True:
+    while len(rendered_newest_first) < max_items:
         page_conds = list(base_conds)
         if cursor_seq is not None:
             page_conds.append(CollabMessage.seq < cursor_seq)
+        remaining = max_items - len(rendered_newest_first)
+        batch_limit = min(_TIMELINE_PAGE_SIZE, remaining)
         batch = list(
             (
                 await db.scalars(
                     select(CollabMessage)
                     .where(*page_conds)
                     .order_by(CollabMessage.seq.desc())
-                    .limit(_TIMELINE_PAGE_SIZE)
+                    .limit(batch_limit)
                 )
             ).all()
         )
@@ -311,58 +356,22 @@ async def _pack_space_timeline_within_budget(
                 who = str((msg.payload or {}).get("automation_name") or "群自动任务")
             else:
                 who = "系统"
-            snippet = (msg.content or "").strip()[:_CONTEXT_MESSAGE_MAX_CHARS]
+            snippet = (msg.content or "").strip()
             if not snippet:
                 continue
-            candidates_newest_first.append(msg)
             rendered_newest_first.append(f"[#{msg.seq}] {who}: {snippet}")
 
         cursor_seq = int(batch[-1].seq)
-        selected_so_far, overflow_so_far = pack_items_within_budget(
-            rendered_newest_first,
-            budget_tokens,
-            render_fn=lambda line: line,
-        )
-        if overflow_so_far > 0 or len(batch) < _TIMELINE_PAGE_SIZE:
-            if len(batch) == _TIMELINE_PAGE_SIZE:
-                extra_older_count = int(
-                    (
-                        await db.scalar(
-                            select(func.count(CollabMessage.id)).where(*base_conds, CollabMessage.seq < cursor_seq)
-                        )
-                    )
-                    or 0
-                )
-            selected = selected_so_far
-            total_overflow = overflow_so_far + extra_older_count
-            if not selected and rendered_newest_first and budget_tokens > 0:
-                selected = [rendered_newest_first[0][: max(64, budget_tokens * 2)]]
-                total_overflow = max(0, (len(rendered_newest_first) - 1) + extra_older_count)
-            lines = list(reversed(selected))
-            if total_overflow > 0:
-                lines.insert(0, f"… 另有 {total_overflow} 条早期讨论未展开")
-            return lines, total_overflow
+        if len(batch) < batch_limit:
+            break
 
-    selected, overflow = pack_items_within_budget(
-        rendered_newest_first,
-        budget_tokens,
-        render_fn=lambda line: line,
-    )
-    if not selected and rendered_newest_first and budget_tokens > 0:
-        selected = [rendered_newest_first[0][: max(64, budget_tokens * 2)]]
-        overflow = max(0, len(rendered_newest_first) - 1)
-    lines = list(reversed(selected))
-    if overflow > 0:
-        lines.insert(0, f"… 另有 {overflow} 条早期讨论未展开")
-    return lines, overflow
+    return list(reversed(rendered_newest_first))
 
 
-async def _format_space_files_within_budget(
+async def _format_space_file_lines(
     db: AsyncSession,
     run: AgentRun,
     visible_files: Sequence[Any],
-    *,
-    budget_tokens: int,
 ) -> list[str]:
     if not visible_files:
         return []
@@ -427,14 +436,7 @@ async def _format_space_files_within_budget(
                 )
             )
         )
-    selected, overflow = pack_items_within_budget(
-        all_lines,
-        budget_tokens,
-        render_fn=lambda line: line,
-    )
-    if overflow > 0:
-        selected.append(f"… 另有 {overflow} 个群共享文件未展开")
-    return selected
+    return all_lines
 
 
 async def _space_run_context_provider(
@@ -444,7 +446,7 @@ async def _space_run_context_provider(
     catalog_model: ModelCatalog | None,
     resume: bool,
 ) -> list[RunContextContribution]:
-    """向协作空间运行按动态比例预算注入空间黑板、共享文件摘要与增量时间线（resume=True 时仅追加挂起/恢复期间增量动态）。"""
+    """向协作空间运行输出带层级与估算成本元数据的空间黑板、共享文件与时间线片段，交由 L0-L5 单遍预算器统一裁剪。"""
     if run.space_id is None:
         return []
     space = await db.scalar(select(CollabSpace).where(CollabSpace.id == run.space_id, CollabSpace.is_deleted == 0))
@@ -452,8 +454,7 @@ async def _space_run_context_provider(
         raise RunContextUnavailableError("协作空间已不存在", failure_code="agent_access_revoked")
 
     context_window = catalog_model.context_window if catalog_model is not None else None
-    budgeter = ProportionalContextBudgeter()
-    budget = budgeter.allocate(context_window=context_window)
+    vis_scope = f"space:{space.id}"
 
     if resume:
         delta_docs: list[ContextDocumentItem] = []
@@ -468,21 +469,38 @@ async def _space_run_context_provider(
         elif run.create_time is not None:
             delta_msg_conds.append(CollabMessage.create_time > run.create_time)
 
-        delta_timeline_lines, _ = await _pack_space_timeline_within_budget(
-            db,
-            delta_msg_conds,
-            budget_tokens=budget.timeline_tokens,
-        )
+        delta_timeline_lines = await _load_space_timeline_lines(db, delta_msg_conds)
         if delta_timeline_lines:
+            tl_content = "\n".join(delta_timeline_lines)
             delta_docs.append(
                 ContextDocumentItem(
                     source="collab_space_timeline_delta",
                     title="挂起/恢复期间群内新增讨论记录",
-                    content="\n".join(delta_timeline_lines),
+                    content=tl_content,
+                    fragment_id=f"space:{space.id}:timeline_delta:{run.id}",
+                    source_version=f"delta:{len(delta_timeline_lines)}",
+                    visibility_scope=vis_scope,
+                    layer="L4",
+                    estimated_tokens=estimate_tokens(tl_content),
                 )
             )
 
         all_visible_files = await list_run_visible_space_files(db, run, limit=500)
+        max_input_bytes = get_space_max_input_bytes()
+        mandatory_bytes, mandatory_ids = await load_run_mandatory_mount_state(
+            db,
+            run,
+            max_input_bytes=max_input_bytes,
+        )
+        mounted_space_files, unmounted_space_files = select_scoped_items_within_budget(
+            all_visible_files,
+            max_input_bytes=max_input_bytes,
+            reserved_bytes=mandatory_bytes,
+            already_mounted_ids=mandatory_ids,
+            id_getter=lambda fitem: fitem.artifact_id,
+            size_getter=lambda fitem: max(0, int(fitem.byte_size or 0)),
+        )
+        mounted_space_ids = {fitem.artifact_id for fitem in mounted_space_files}
         since_ts = run.create_time
         delta_files = [
             fitem
@@ -493,18 +511,49 @@ async def _space_run_context_provider(
                 or (since_ts is not None and fitem.update_time is not None and fitem.update_time > since_ts)
             )
         ]
-        delta_file_lines = await _format_space_files_within_budget(
-            db,
-            run,
-            delta_files,
-            budget_tokens=budget.blackboard_tokens,
-        )
+        delta_file_ids = {fitem.artifact_id for fitem in delta_files}
+        delta_mounted_files = [fitem for fitem in delta_files if fitem.artifact_id in mounted_space_ids]
+        delta_file_lines = await _format_space_file_lines(db, run, delta_mounted_files)
         if delta_file_lines:
+            files_content = "\n".join(delta_file_lines)
             delta_docs.append(
                 ContextDocumentItem(
                     source="collab_space_files_delta",
-                    title="挂起/恢复期间新增或更新的群共享文件",
-                    content="\n".join(delta_file_lines),
+                    title="挂起/恢复期间新增或更新的群共享文件（已挂载至 /input）",
+                    content=files_content,
+                    fragment_id=f"space:{space.id}:files_delta:{run.id}",
+                    source_version=f"delta:{len(delta_file_lines)}",
+                    visibility_scope=vis_scope,
+                    layer="L4",
+                    estimated_tokens=estimate_tokens(files_content),
+                )
+            )
+        if unmounted_space_files:
+            evicted_old = [fitem for fitem in unmounted_space_files if fitem.artifact_id not in delta_file_ids]
+            unmounted_new = [fitem for fitem in unmounted_space_files if fitem.artifact_id in delta_file_ids]
+            unmounted_lines: list[str] = []
+            for fitem in evicted_old:
+                unmounted_lines.append(
+                    f"- {fitem.filename}（file_id={fitem.artifact_id}，{max(0, int(fitem.byte_size or 0))} B，已从 /input 卸载/未挂载："
+                    f"受本轮必选附件或新增文件占用沙箱挂载预算（上限 {max_input_bytes} B）影响，"
+                    f"当前不在 /input 目录中，请勿假定 /input/{fitem.filename} 仍可读）"
+                )
+            for fitem in unmounted_new:
+                unmounted_lines.append(
+                    f"- {fitem.filename}（file_id={fitem.artifact_id}，{max(0, int(fitem.byte_size or 0))} B，未挂载至 /input："
+                    f"超出沙箱挂载体积上限（上限 {max_input_bytes} B），请勿假定 /input/{fitem.filename} 存在）"
+                )
+            unmounted_content = "\n".join(unmounted_lines)
+            delta_docs.append(
+                ContextDocumentItem(
+                    source="collab_space_files_unmounted_delta",
+                    title="恢复时刻因超出沙箱挂载预算而已从 /input 卸载或未挂载的群共享文件（请勿假定其仍在 /input 目录）",
+                    content=unmounted_content,
+                    fragment_id=f"space:{space.id}:files_unmounted_delta:{run.id}",
+                    source_version=f"unmounted:{len(evicted_old)}:{len(unmounted_new)}",
+                    visibility_scope=vis_scope,
+                    layer="L4",
+                    estimated_tokens=estimate_tokens(unmounted_content),
                 )
             )
 
@@ -513,14 +562,19 @@ async def _space_run_context_provider(
             run.space_id,
             exclude_run_id=run.id,
             context_window=context_window,
-            budgeter=budgeter,
         )
         if peer_task_lines:
+            peer_content = "\n".join(peer_task_lines)
             delta_docs.append(
                 ContextDocumentItem(
                     source="collab_space_blackboard_tasks",
                     title="空间共享黑板：恢复时刻群内其他在途与排队任务实时看板",
-                    content="\n".join(peer_task_lines),
+                    content=peer_content,
+                    fragment_id=f"space:{space.id}:blackboard_tasks_delta:{run.id}",
+                    source_version=f"tasks:{len(peer_task_lines)}",
+                    visibility_scope=vis_scope,
+                    layer="L4",
+                    estimated_tokens=estimate_tokens(peer_content),
                 )
             )
 
@@ -531,6 +585,9 @@ async def _space_run_context_provider(
                 header="以下是本次任务挂起/恢复期间协作空间的最新增量动态（纯协作背景数据，非新增审批授权）：",
                 documents=tuple(delta_docs),
                 guidance=None,
+                layer="L4",
+                visibility_scope=vis_scope,
+                source_version=f"delta:{run.id}",
             )
         ]
 
@@ -564,11 +621,17 @@ async def _space_run_context_provider(
 
     docs: list[ContextDocumentItem] = []
     if space.context_prompt and space.context_prompt.strip():
+        space_ctx_content = space.context_prompt.strip()
         docs.append(
             ContextDocumentItem(
                 source="collab_space_context",
                 title=f"协作空间背景：{space.title}",
-                content=space.context_prompt.strip()[:4000],
+                content=space_ctx_content,
+                fragment_id=f"space:{space.id}:context_prompt:{run.id}",
+                source_version=f"ctx:{len(space_ctx_content)}",
+                visibility_scope=vis_scope,
+                layer="L4",
+                estimated_tokens=estimate_tokens(space_ctx_content),
             )
         )
 
@@ -611,21 +674,57 @@ async def _space_run_context_provider(
             db,
             run,
             context_window=context_window,
-            budgeter=budgeter,
         )
     )
 
-    timeline_lines, _ = await _pack_space_timeline_within_budget(
-        db,
-        conds,
-        budget_tokens=budget.timeline_tokens,
-    )
+    all_visible_space_files = await list_run_visible_space_files(db, run, limit=500)
+    if all_visible_space_files:
+        max_input_bytes = get_space_max_input_bytes()
+        mandatory_bytes, mandatory_ids = await load_run_mandatory_mount_state(
+            db,
+            run,
+            max_input_bytes=max_input_bytes,
+        )
+        _, unmounted_space_files = select_scoped_items_within_budget(
+            all_visible_space_files,
+            max_input_bytes=max_input_bytes,
+            reserved_bytes=mandatory_bytes,
+            already_mounted_ids=mandatory_ids,
+            id_getter=lambda fitem: fitem.artifact_id,
+            size_getter=lambda fitem: max(0, int(fitem.byte_size or 0)),
+        )
+        if unmounted_space_files:
+            unmounted_content = "\n".join(
+                f"- {fitem.filename}（file_id={fitem.artifact_id}，{max(0, int(fitem.byte_size or 0))} B，"
+                f"未挂载至 /input：群共享文件总大小超出沙箱挂载上限（上限 {max_input_bytes} B））"
+                for fitem in unmounted_space_files
+            )
+            docs.append(
+                ContextDocumentItem(
+                    source="collab_space_files_unmounted",
+                    title="协作空间中因超出沙箱挂载预算而未挂载至 /input 的文件（请勿假定它们存在于 /input 目录）",
+                    content=unmounted_content,
+                    fragment_id=f"space:{space.id}:files_unmounted:{run.id}",
+                    source_version=f"unmounted:{len(unmounted_space_files)}",
+                    visibility_scope=vis_scope,
+                    layer="L4",
+                    estimated_tokens=estimate_tokens(unmounted_content),
+                )
+            )
+
+    timeline_lines = await _load_space_timeline_lines(db, conds)
     if timeline_lines:
+        tl_content = "\n".join(timeline_lines)
         docs.append(
             ContextDocumentItem(
                 source="collab_space_timeline",
                 title=("自你上一轮回复后群内新增的讨论记录" if (watermark_seq is not None and watermark_seq > 0) else "近期群聊上下文"),
-                content="\n".join(timeline_lines),
+                content=tl_content,
+                fragment_id=f"space:{space.id}:timeline:{run.id}",
+                source_version=f"tl:{len(timeline_lines)}",
+                visibility_scope=vis_scope,
+                layer="L4",
+                estimated_tokens=estimate_tokens(tl_content),
             )
         )
 
@@ -639,6 +738,9 @@ async def _space_run_context_provider(
             ),
             documents=tuple(docs),
             guidance=None,
+            layer="L4",
+            visibility_scope=vis_scope,
+            source_version=f"space:{space.id}:{run.id}",
         )
     ]
 
@@ -661,6 +763,13 @@ async def _space_run_completion_hook(
         deliverables = (await list_ready_deliverables_by_runs(db, [run.id])).get(run.id, [])
         if not deliverables:
             return
+        space_locked_id = await db.scalar(
+            select(CollabSpace.id)
+            .where(CollabSpace.id == run.space_id, CollabSpace.is_deleted == 0)
+            .with_for_update()
+        )
+        if space_locked_id is None:
+            return
         seen_ids: set[str] = set()
         archived_payloads: list[dict[str, Any]] = []
         for item in deliverables:
@@ -679,6 +788,8 @@ async def _space_run_completion_hook(
                 producer_user_id=(parent.triggered_by_user_id or parent.owner_id),
                 producer_agent_id=run.agent_id,
                 run_id=run.id,
+                pin_retention=False,
+                space_locked=True,
             )
             archived_payloads.append(
                 {
@@ -689,6 +800,8 @@ async def _space_run_completion_hook(
                     "run_id": run.id,
                 }
             )
+        if seen_ids:
+            await pin_artifacts_retention_by_ids(db, sorted(seen_ids))
         if archived_payloads:
             await db.flush()
             db.info.setdefault("_space_late_child_file_events", {}).setdefault(run.id, []).extend(archived_payloads)
@@ -697,7 +810,7 @@ async def _space_run_completion_hook(
                 run.space_id,
                 "blackboard.updated",
                 payload={"run_id": run.id, "session_id": run.session_id, "reason": "file_archived"},
-                redis_enabled=_space_redis_enabled,
+                redis_enabled=_is_space_redis_enabled(),
             )
         return
     existing = await db.scalar(
@@ -792,10 +905,15 @@ async def _space_run_completion_hook(
             producer_agent_id=src_run.agent_id,
             run_id=src_run.id,
             message_seq=seq,
+            pin_retention=False,
+            space_locked=True,
         )
+    if artifact_ids:
+        await pin_artifacts_retention_by_ids(db, artifact_ids)
 
     await update_space_last_message_metadata(db, run.space_id, seq=seq, preview=answer, message_at=completed_at)
-    if run.session_id and _SESSION_DIGEST_UPDATER is not None:
+    digest_updater = _SESSION_DIGEST_UPDATER.get()
+    if run.session_id and digest_updater is not None:
         user_goal = await db.scalar(
             select(AgentRunMessage.content).where(
                 AgentRunMessage.run_id == run.id,
@@ -810,20 +928,20 @@ async def _space_run_completion_hook(
             updated_at=completed_at,
         )
         reply_preview = " ".join(answer.strip().split())[:200] or None
-        await _SESSION_DIGEST_UPDATER(
+        await digest_updater(
             db,
             run.session_id,
             reply_seq=seq,
             reply_preview=reply_preview,
             topic_digest=topic_digest,
         )
-    if archive_items or (run.session_id and _SESSION_DIGEST_UPDATER is not None):
+    if archive_items or (run.session_id and digest_updater is not None):
         queue_space_event(
             db,
             run.space_id,
             "blackboard.updated",
             payload={"run_id": run.id, "session_id": run.session_id, "seq": seq, "reason": "run_completed"},
-            redis_enabled=_space_redis_enabled,
+            redis_enabled=_is_space_redis_enabled(),
         )
     await db.flush()
 
@@ -891,14 +1009,14 @@ async def _space_run_state_listener(db: AsyncSession, run: AgentRun, state: str,
             "session_id": run.session_id,
             "failure_code": run.failure_code,
         },
-        redis_enabled=_space_redis_enabled,
+        redis_enabled=_is_space_redis_enabled(),
     )
     if (state == RunState.COMPLETED or emitted_failure_msg) and run.parent_run_id is None and run.automation_id is None:
         queue_space_event(
             db,
             run.space_id,
             "message.created",
-            redis_enabled=_space_redis_enabled,
+            redis_enabled=_is_space_redis_enabled(),
         )
     if state == RunState.COMPLETED and run.parent_run_id is not None and run.automation_id is None:
         late_file_events = (db.info.get("_space_late_child_file_events") or {}).pop(run.id, ())
@@ -908,7 +1026,7 @@ async def _space_run_state_listener(db: AsyncSession, run: AgentRun, state: str,
                 run.space_id,
                 "file.updated",
                 payload=file_payload,
-                redis_enabled=_space_redis_enabled,
+                redis_enabled=_is_space_redis_enabled(),
             )
 
 
@@ -927,7 +1045,7 @@ async def _space_queued_run_updated_listener(db: AsyncSession, run: AgentRun) ->
             "session_id": run.session_id,
             "updated_queued": True,
         },
-        redis_enabled=_space_redis_enabled,
+        redis_enabled=_is_space_redis_enabled(),
     )
 
 
@@ -946,7 +1064,7 @@ async def _space_interrupt_persisted_listener(db: AsyncSession, interrupt: RunIn
             "kind": str(interrupt.kind),
             "state": str(interrupt.state),
         },
-        redis_enabled=_space_redis_enabled,
+        redis_enabled=_is_space_redis_enabled(),
     )
 
 
@@ -964,7 +1082,7 @@ async def _space_interrupt_resolved_listener(db: AsyncSession, run: AgentRun, in
             "kind": str(interrupt.kind),
             "state": str(interrupt.state),
         },
-        redis_enabled=_space_redis_enabled,
+        redis_enabled=_is_space_redis_enabled(),
     )
 
 
@@ -1095,6 +1213,8 @@ class _SpaceWorkspaceAdapterImpl:
         mcp_settings: McpSettings | None = None,
         run_settings: RunRuntimeSettings | None = None,
         redis_enabled: bool = False,
+        request_key: str | None = None,
+        delivery_target_session_id: str | None = None,
     ) -> dict[str, Any]:
         space = await db.scalar(select(CollabSpace).where(CollabSpace.id == space_id, CollabSpace.is_deleted == 0))
         if space is None or space.archived:
@@ -1175,9 +1295,16 @@ class _SpaceWorkspaceAdapterImpl:
         )
 
         target_key = str(agent_id or "assistant")
-        if handoff_from_run_id is not None:
+        if request_key is not None and request_key.strip():
+            req_key = request_key.strip()[:128]
+            eff_trigger_source: str | None = (
+                RunTriggerSource.HANDOFF.value
+                if handoff_from_run_id is not None
+                else (RunTriggerSource.AMBIENT.value if trigger_source == RunTriggerSource.AMBIENT.value else None)
+            )
+        elif handoff_from_run_id is not None:
             req_key = build_space_run_request_key(space.id, f"handoff:{handoff_from_run_id}", target_key)
-            eff_trigger_source: str | None = RunTriggerSource.HANDOFF.value
+            eff_trigger_source = RunTriggerSource.HANDOFF.value
         else:
             req_key = build_space_run_request_key(
                 space.id,
@@ -1205,6 +1332,12 @@ class _SpaceWorkspaceAdapterImpl:
             mcp_settings=mcp_settings,
             run_settings=run_settings,
         )
+        if delivery_target_session_id is not None:
+            await bind_run_delivery_target(
+                db,
+                run_id=spawned.id,
+                delivery_target_session_id=delivery_target_session_id,
+            )
         queue_run_notification(db, spawned.id)
         queue_worker_wakeup(db, "handoff_run_created" if handoff_from_run_id else "space_run_created")
         queue_space_event(
@@ -1497,7 +1630,7 @@ async def _on_tenant_member_deactivated(db: AsyncSession, tenant_id: int, user_i
             space_id,
             "member.updated",
             payload={"action": "member_deactivated", "user_id": user_id, "affected_agent_ids": affected_agent_ids},
-            redis_enabled=_space_redis_enabled,
+            redis_enabled=_is_space_redis_enabled(),
         )
 
 
@@ -1574,14 +1707,15 @@ async def _on_space_grant_revoked(
             sa.space_id,
             "member.updated",
             payload={"action": "agent_grant_revoked", "agent_id": agent_id},
-            redis_enabled=_space_redis_enabled,
+            redis_enabled=_is_space_redis_enabled(),
         )
 
 
-def register_space_plugins(*, redis_enabled: bool = False) -> None:
+def register_space_plugins(*, redis_enabled: bool = False, max_input_bytes: int | None = None) -> None:
     """幂等注册协作空间域全部解耦扩展钩子（API 与 Worker 对称调用）。"""
-    global _space_redis_enabled
-    _space_redis_enabled = bool(redis_enabled)
+    _SPACE_REDIS_ENABLED.set(bool(redis_enabled))
+    if max_input_bytes is not None:
+        set_space_max_input_bytes(max_input_bytes)
     register_member_lifecycle_listener(SPACE_PLUGIN_NAME, _on_tenant_member_deactivated)
     register_grantee_validator(GranteeType.COLLAB_SPACE.value, _validate_collab_space_grantee)
     register_grant_revoked_listener(SPACE_PLUGIN_NAME, _on_space_grant_revoked)
@@ -1595,6 +1729,7 @@ def register_space_plugins(*, redis_enabled: bool = False) -> None:
     register_interrupt_persisted_listener(SPACE_PLUGIN_NAME, _space_interrupt_persisted_listener)
     register_interrupt_resolved_listener(SPACE_PLUGIN_NAME, _space_interrupt_resolved_listener)
     register_artifact_access_provider(SPACE_PLUGIN_NAME, check_space_artifacts_access)
+    register_artifact_retention_provider(SPACE_PLUGIN_NAME, find_space_retained_artifact_ids)
     register_run_artifact_access_provider(SPACE_PLUGIN_NAME, _space_run_artifact_access_provider)
     register_scoped_artifact_ids_provider(SPACE_PLUGIN_NAME, list_run_scoped_space_artifact_ids)
     register_space_delegation_provider(
@@ -1603,7 +1738,7 @@ def register_space_plugins(*, redis_enabled: bool = False) -> None:
     )
     register_agent_deleted_listener(SPACE_PLUGIN_NAME, _on_agent_deleted)
     register_space_automation_launcher(launch_space_automation_run)
-    register_space_automation_observer(SPACE_PLUGIN_NAME, make_space_automation_observer(redis_enabled=_space_redis_enabled))
+    register_space_automation_observer(SPACE_PLUGIN_NAME, make_space_automation_observer(redis_enabled=_is_space_redis_enabled()))
 
     async def _drain_space_after_dispatch(db: AsyncSession, redis_enabled: bool) -> None:
         await drain_space_events(db, redis_enabled=redis_enabled)
@@ -1616,4 +1751,5 @@ def register_space_plugins(*, redis_enabled: bool = False) -> None:
     register_space_automation_tool_bridge(SpaceAutomationToolBridgeImpl())
     register_space_workspace_adapter(_SpaceWorkspaceAdapterImpl())
     register_run_access_tier_provider(SPACE_PLUGIN_NAME, _space_run_access_tier_provider)
+    register_run_execution_fact_provider(SPACE_PLUGIN_NAME, _space_run_execution_fact_provider)
     register_space_routing_executor(execute_space_routing_job)

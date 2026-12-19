@@ -10,22 +10,41 @@ from loguru import logger
 
 import app.db.redis_client as redis_module
 from app.core.config import get_config
+from app.core.registry import PluginRegistry
 from app.db.redis_client import close_redis_connection_pool, create_redis_connection_pool
 from app.db.session import close_db, init_db
 
 project_config = get_config()
-_STARTUP_HOOKS: dict[str, Callable[[], Awaitable[None]]] = {}
-_SHUTDOWN_HOOKS: dict[str, Callable[[], Awaitable[None]]] = {}
+_STARTUP_HOOKS: PluginRegistry[str, Callable[[], Awaitable[None]]] = PluginRegistry("core.lifespan.startup_hooks")
+_SHUTDOWN_HOOKS: PluginRegistry[str, Callable[[], Awaitable[None]]] = PluginRegistry("core.lifespan.shutdown_hooks")
 
 
 def register_startup_hook(name: str, hook: Callable[[], Awaitable[None]]) -> None:
     """注册应用启动时执行的异步初始化钩子（按名称幂等覆盖）。"""
-    _STARTUP_HOOKS[name] = hook
+    _STARTUP_HOOKS.register(name, hook)
+
+
+def unregister_startup_hook(name: str) -> None:
+    """按名称注销启动钩子。"""
+    _STARTUP_HOOKS.unregister(name)
 
 
 def register_shutdown_hook(name: str, hook: Callable[[], Awaitable[None]]) -> None:
     """注册应用关闭时执行的异步清理钩子（按名称幂等覆盖）。"""
-    _SHUTDOWN_HOOKS[name] = hook
+    _SHUTDOWN_HOOKS.register(name, hook)
+
+
+def unregister_shutdown_hook(name: str) -> None:
+    """按名称注销关闭钩子。"""
+    _SHUTDOWN_HOOKS.unregister(name)
+
+
+def snapshot_lifespan_hooks() -> dict[str, tuple[str, ...]]:
+    """返回当前已注册启动/关闭钩子的确定性顺序快照。"""
+    return {
+        "startup": _STARTUP_HOOKS.keys(),
+        "shutdown": _SHUTDOWN_HOOKS.keys(),
+    }
 
 
 def _log_startup_info() -> None:

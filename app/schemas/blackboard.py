@@ -29,6 +29,7 @@ BlackboardStatusKind = Literal[
 HUMAN_WAIT_INTERRUPT_KINDS: frozenset[str] = frozenset(
     {
         InterruptKind.TOOL_APPROVAL.value,
+        InterruptKind.TOOL_RECONCILIATION.value,
         InterruptKind.USER_QUESTION.value,
         InterruptKind.STAGNATION_ALERT.value,
     }

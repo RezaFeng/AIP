@@ -28,11 +28,12 @@ from app.core.enums.tool import BuiltinCapability
 from app.models.base import shanghai_now
 from app.models.run import AgentRun, RunInterrupt
 from app.models.session import AgentSession, SessionInboxEvent
-from app.services.runs.interrupts import persist_interrupt
-from app.services.runs.lifecycle import (
+from app.services.runtime.interrupts import persist_interrupt
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.finalization import complete_run
+from app.services.runtime.lifecycle import (
+    attempt_from_run,
     RunConflictError,
-    claim_run,
-    complete_run,
     create_run,
     request_cancel_by_system,
     transition_run_state,
@@ -69,8 +70,8 @@ from app.services.sessions.subagent_tools import (
     DelegateToAgentIn,
     MapSubagentsIn,
 )
-from app.services.tools.registry import ToolContext
-from app.services.worker.queue import (
+from app.services.tools.bindings import ToolContext
+from app.services.worker.admission import (
     DatabaseRunQueue,
     claim_next_run,
     subagent_slot_container_key,
@@ -114,13 +115,19 @@ def test_schema_caps_and_prompt_wave_guidance() -> None:
     assert subagent_slot_key("sess-1", "sp-1", "p-1") == f"subagent_slot:{subagent_slot_container_key('sess-1', 'sp-1', 'p-1')}"
     assert subagent_slot_key(None, "sp-1", "p-1") == f"subagent_slot:{subagent_slot_container_key(None, 'sp-1', 'p-1')}"
     assert subagent_slot_key(None, None, "p-1") == f"subagent_slot:{subagent_slot_container_key(None, None, 'p-1')}"
-    assert RunState.INTERRUPTED in SUBAGENT_SLOT_ACTIVE_STATES
+    # 防死锁不变量：INTERRUPTED（等待子任务或人工审批）必须释放执行槽位
+    assert RunState.INTERRUPTED not in SUBAGENT_SLOT_ACTIVE_STATES
+    assert SUBAGENT_SLOT_ACTIVE_STATES == (RunState.RUNNING, RunState.CANCEL_REQUESTED)
 
 
 def test_default_workspace_mode_personal_shared_vs_space_isolated() -> None:
-    # 个人/项目会话：临时子代理默认 shared（无论 enable_code_execution 为 True 或 False）
-    assert _resolve_child_workspace_mode(is_specialist=False, enable_code_execution=True) == AgentWorkspaceMode.SHARED.value
-    assert _resolve_child_workspace_mode(is_specialist=False, enable_code_execution=False) == AgentWorkspaceMode.SHARED.value
+    # 个人/项目会话默认安全隔离：写任务（enable_code_execution=True）默认 isolated，分析型默认 readonly，仅显式请求才 shared
+    assert _resolve_child_workspace_mode(is_specialist=False, enable_code_execution=True) == AgentWorkspaceMode.ISOLATED.value
+    assert _resolve_child_workspace_mode(is_specialist=False, enable_code_execution=False) == AgentWorkspaceMode.READONLY.value
+    assert (
+        _resolve_child_workspace_mode(is_specialist=False, requested_mode=AgentWorkspaceMode.SHARED)
+        == AgentWorkspaceMode.SHARED.value
+    )
     assert (
         _resolve_child_workspace_mode(is_specialist=False, requested_mode=AgentWorkspaceMode.READONLY)
         == AgentWorkspaceMode.READONLY.value
@@ -129,7 +136,11 @@ def test_default_workspace_mode_personal_shared_vs_space_isolated() -> None:
         _resolve_child_workspace_mode(is_specialist=False, requested_mode=AgentWorkspaceMode.ISOLATED)
         == AgentWorkspaceMode.ISOLATED.value
     )
-    # 专职子代理：遵循名片 workspace_mode（默认 shared），readonly 禁止提权
+    # 专职子代理：缺省名片模式默认 isolated，显式名片 shared 在非空间允许，readonly 禁止提权
+    assert (
+        _resolve_child_workspace_mode(is_specialist=True, card_workspace_mode=None)
+        == AgentWorkspaceMode.ISOLATED.value
+    )
     assert (
         _resolve_child_workspace_mode(is_specialist=True, card_workspace_mode=AgentWorkspaceMode.SHARED.value)
         == AgentWorkspaceMode.SHARED.value
@@ -256,7 +267,7 @@ async def test_wave_hard_gate_quotas_and_lightweight_map_subagents(tmp_path: Pat
             res = json.loads(res_raw)
             assert res["background"] is True
             assert len(res["dispatched"]) == 4
-            assert all(item["workspace_mode"] == AgentWorkspaceMode.SHARED.value for item in res["dispatched"])
+            assert all(item["workspace_mode"] == AgentWorkspaceMode.READONLY.value for item in res["dispatched"])
 
         # 3. 第 7 波（第 25 个子代理）命中单主轮上限 24
         with pytest.raises(ModelRetry, match="本轮主运行累计派生子代理数量已达上限"):
@@ -274,7 +285,9 @@ async def test_wave_hard_gate_quotas_and_lightweight_map_subagents(tmp_path: Pat
             sess = await db.get(AgentSession, sess_id)
             assert sess is not None
             sess_thread_id = sess.thread_id
-            await complete_run(db, main_id, lease, final_text="第 1 阶段完成")
+            main_row = await db.get(AgentRun, main_id)
+            assert main_row is not None
+            await complete_run(db, main_id, attempt_from_run(main_row), final_text="第 1 阶段完成")
             wakeup_run = await create_run(
                 db,
                 2,
@@ -326,7 +339,7 @@ async def test_wave_hard_gate_quotas_and_lightweight_map_subagents(tmp_path: Pat
             for mc in (await db.scalars(select(AgentRun).where(AgentRun.parent_run_id == wk_id))).all():
                 mc_c = await claim_run(db, mc.id)
                 assert mc_c.lease_token is not None
-                await complete_run(db, mc.id, mc_c.lease_token, final_text='{"ok": true}')
+                await complete_run(db, mc.id, attempt_from_run(mc_c), final_text='{"ok": true}')
         for w in range(2):
             await invoke_tool(
                 wk_del_tool,
@@ -339,7 +352,9 @@ async def test_wave_hard_gate_quotas_and_lightweight_map_subagents(tmp_path: Pat
 
         # 同窗口内再创建第 3 个 reactive_wakeup 试图派 1 个 -> 触发窗口上限 48（即使该新主轮自身为 0）
         async with env.sessions.begin() as db:
-            await complete_run(db, wk_id, wk_lease, final_text="第 2 阶段完成")
+            wk_row = await db.get(AgentRun, wk_id)
+            assert wk_row is not None
+            await complete_run(db, wk_id, attempt_from_run(wk_row), final_text="第 2 阶段完成")
             wk2 = await create_run(
                 db,
                 2,
@@ -367,7 +382,9 @@ async def test_wave_hard_gate_quotas_and_lightweight_map_subagents(tmp_path: Pat
 
         # 5. 发起新的人类轮次（trigger_source="user"）后，会话窗口配额自动重置
         async with env.sessions.begin() as db:
-            await complete_run(db, wk2_id, wk2_lease, final_text="窗口已满汇报")
+            wk2_row = await db.get(AgentRun, wk2_id)
+            assert wk2_row is not None
+            await complete_run(db, wk2_id, attempt_from_run(wk2_row), final_text="窗口已满汇报")
         new_user_id = (
             await env.client.post(
                 f"/api/v2/sessions/{sess_id}/runs",
@@ -457,7 +474,7 @@ async def test_unified_container_slot_and_interrupted_accounting(tmp_path: Path)
                 )
                 p1_c = await claim_run(db, p1.id)
                 assert p1_c.lease_token is not None
-                await complete_run(db, p1.id, p1_c.lease_token, final_text="p1 done")
+                await complete_run(db, p1.id, attempt_from_run(p1_c), final_text="p1 done")
                 p2 = await create_run(
                     db,
                     2,
@@ -471,9 +488,9 @@ async def test_unified_container_slot_and_interrupted_accounting(tmp_path: Path)
                 )
                 p2_c = await claim_run(db, p2.id)
                 assert p2_c.lease_token is not None
-                await complete_run(db, p2.id, p2_c.lease_token, final_text="p2 done")
+                await complete_run(db, p2.id, attempt_from_run(p2_c), final_text="p2 done")
 
-                # p1 已有 1 个 RUNNING + 1 个 INTERRUPTED（待人工审批），已占满 2 个会话槽位
+                # p1 有 1 个 RUNNING + 1 个 INTERRUPTED（待人工审批）：INTERRUPTED 释放执行槽，仅占 1/2 槽位，避免饥饿死锁
                 c1 = await create_run(db, 2, session_id=sess_id, parent_run_id=p1.id, model_id=1, input_text="c1", request_key="c1")
                 await claim_run(db, c1.id)
                 c2 = await create_run(db, 2, session_id=sess_id, parent_run_id=p1.id, model_id=1, input_text="c2", request_key="c2")
@@ -482,49 +499,53 @@ async def test_unified_container_slot_and_interrupted_accounting(tmp_path: Path)
                 await persist_interrupt(
                     db,
                     c2.id,
-                    c2_c.lease_token,
+                    attempt_from_run(c2_c),
                     "ckpt-c2",
                     InterruptKind.TOOL_APPROVAL,
                     {"actions": [{"call_id": "tc-c2", "name": "execute_python"}]},
                 )
 
-                # p2 新排队 2 个子代理：因同会话已有 1 RUNNING + 1 INTERRUPTED = 2，必须全部被阻塞
+                # p2 新排队 2 个子代理：由于 c2 已进入 INTERRUPTED 释放槽位，c3 必须可立即认领占满第 2 槽，而 c4 应被阻塞
                 c3 = await create_run(db, 2, session_id=sess_id, parent_run_id=p2.id, model_id=1, input_text="c3", request_key="c3")
                 c4 = await create_run(db, 2, session_id=sess_id, parent_run_id=p2.id, model_id=1, input_text="c4", request_key="c4")
-                c2_id, c3_id = c2.id, c3.id
+                c2_id, c3_id, c4_id = c2.id, c3.id, c4.id
 
             queue = DatabaseRunQueue(env.sessions, max_parallel_subagents=2)
-            # 传入可选 worker_id 验证零报错且槽位拦截生效
-            assert await queue.claim_batch(4, include_approved=False, worker_id="worker-test-1") == []
+            # 第 1 批应认领 c3（1 RUNNING + 1 INTERRUPTED -> 1 空槽 -> c3 补位），绝不因 c2 挂起而死锁
+            claimed_batch = await queue.claim_batch(4, include_approved=False, worker_id="worker-test-1")
+            assert [(item.run.id, item.resumed) for item in claimed_batch] == [(c3_id, False)]
+            claimed_c3 = claimed_batch[0].run
+            assert claimed_c3.worker_id == "worker-test-1"
+            assert claimed_c3.lease_expires_at is None
+            assert claimed_c3.lease_epoch >= 1
+            assert claimed_c3.lease_token is not None and claimed_c3.lease_token.startswith(f"{claimed_c3.lease_epoch}:")
 
+            # 此时已有 2 个 RUNNING（c1 + c3），c4 必须被统一槽位守卫与调度过滤器拦截
             async with env.sessions.begin() as db:
-                c3_row = await db.get(AgentRun, c3_id)
-                assert c3_row is not None
+                c4_row = await db.get(AgentRun, c4_id)
+                assert c4_row is not None
                 with pytest.raises(RunConflictError, match="执行槽位已满"):
-                    await guard_subagent_claim_slot(db, c3_row)
+                    await guard_subagent_claim_slot(db, c4_row)
                 blocked_ids = set(
-                    (await db.scalars(select(AgentRun.id).where(AgentRun.id == c3_id, subagent_dispatch_blocked_predicate()))).all()
+                    (await db.scalars(select(AgentRun.id).where(AgentRun.id == c4_id, subagent_dispatch_blocked_predicate()))).all()
                 )
-                assert c3_id in blocked_ids
+                assert c4_id in blocked_ids
 
-                # 批准 c2 的中断：c2 本身应当可被队列认领恢复（不自锁），而 c3/c4 仍被阻塞
+                # 批准 c2 的中断，但在 c1 + c3 均 RUNNING（满 2 槽）时，c2/c4 均须等待空槽
                 intr = await db.scalar(select(RunInterrupt).where(RunInterrupt.run_id == c2_id))
                 assert intr is not None
                 intr.state = InterruptState.RESOLVED
                 intr.resolved_at = shanghai_now(naive=True)
 
+            assert await claim_next_run(env.sessions, include_approved=True, max_parallel_subagents=2, worker_id="w1") is None
+
+            # 完成 c3 释放 1 槽后，已批准的 c2 立即恢复认领
+            async with env.sessions.begin() as db:
+                await complete_run(db, c3_id, attempt_from_run(claimed_c3), final_text="c3 done")
+
             resumed_batch = await queue.claim_batch(4, include_approved=True, worker_id="worker-test-1")
             assert [(item.run.id, item.resumed) for item in resumed_batch] == [(c2_id, True)]
-            # 传入 worker_id 时使用 Worker 级存活 + 单调 lease_epoch 写围栏，不设墙钟 lease_expires_at
-            resumed_run = resumed_batch[0].run
-            assert resumed_run.worker_id == "worker-test-1"
-            assert resumed_run.lease_expires_at is None
-            assert resumed_run.lease_epoch >= 1
-            assert resumed_run.lease_token is not None and resumed_run.lease_token.startswith(f"{resumed_run.lease_epoch}:")
-
-            # claim_next_run 同样支持 worker_id 且在无空槽时返回 None
             assert await claim_next_run(env.sessions, include_approved=True, max_parallel_subagents=2, worker_id="w1") is None
-            del c4
     finally:
         set_max_parallel_subagents(prev_limit)
 
@@ -587,7 +608,7 @@ async def test_circuit_breaker_infra_failure_parent_prune_and_tombstone(tmp_path
         async with env.sessions.begin() as db:
             c2_claimed = await claim_run(db, c2_id)
             assert c2_claimed.lease_token is not None
-            await complete_run(db, c2_id, c2_claimed.lease_token, final_text="ok")
+            await complete_run(db, c2_id, attempt_from_run(c2_claimed), final_text="ok")
             main_row = await db.get(AgentRun, main_id)
             assert main_row is not None
             assert await evaluate_delegation_circuit_breaker(db, main_row) is None
@@ -610,7 +631,7 @@ async def test_circuit_breaker_infra_failure_parent_prune_and_tombstone(tmp_path
             )
         )
         assert followup_res["background"] is True
-        assert followup_res["workspace_mode"] == AgentWorkspaceMode.SHARED.value
+        assert followup_res["workspace_mode"] == AgentWorkspaceMode.ISOLATED.value
         followup_id = followup_res["run_id"]
 
         # 2. 单波次 1/2 基础设施失败 + 1/2 正常完成时不触发熔断；累计 >=2 或整波 100% 基础设施失败触发熔断
@@ -638,13 +659,13 @@ async def test_circuit_breaker_infra_failure_parent_prune_and_tombstone(tmp_path
                 r1,
                 RunState.FAILED,
                 now=shanghai_now(naive=True),
-                lease_token=r1.lease_token,
+                attempt=attempt_from_run(r1),
                 require_lease=True,
                 failure_code="lease_expired",
             )
             r2 = await claim_run(db, f2_id)
             assert r2.lease_token is not None
-            await complete_run(db, f2_id, r2.lease_token, final_text="partial ok")
+            await complete_run(db, f2_id, attempt_from_run(r2), final_text="partial ok")
             main_row = await db.get(AgentRun, main_id)
             assert main_row is not None
             assert await evaluate_delegation_circuit_breaker(db, main_row) is None
@@ -669,7 +690,7 @@ async def test_circuit_breaker_infra_failure_parent_prune_and_tombstone(tmp_path
                 r3,
                 RunState.FAILED,
                 now=shanghai_now(naive=True),
-                lease_token=r3.lease_token,
+                attempt=attempt_from_run(r3),
                 require_lease=True,
                 failure_code=RunRuntimeFailureReason.WORKER_RESTARTED.value,
             )
@@ -810,7 +831,7 @@ async def test_parent_cancelled_cascades_background_and_silences_inbox(tmp_path:
             await persist_interrupt(
                 db,
                 m_wait.id,
-                m_wait_c.lease_token,
+                attempt_from_run(m_wait_c),
                 "ckpt-detach",
                 InterruptKind.DELEGATION,
                 {"child_run_ids": [shared_c.id], "wait_mode": "all"},
@@ -822,7 +843,8 @@ async def test_parent_cancelled_cascades_background_and_silences_inbox(tmp_path:
             assert sc_after is not None
             assert sc_after.execution_mode == RunExecutionMode.BACKGROUND.value
 
-            # 4. 会话取消墓碑（session.cancelled_at）同时触发熔断器与静默墓碑前后台子代理收件箱入队
+            # 4. 会话取消墓碑（cancel_epoch 递增 + cancelled_at）同时触发熔断器与静默旧世代后台子代理收件箱入队
+            sess.cancel_epoch = int(sess.cancel_epoch or 0) + 1
             setattr(sess, "cancelled_at", now + timedelta(seconds=5))
             assert await evaluate_delegation_circuit_breaker(db, m_wait) is not None
             sc_after.state = RunState.COMPLETED

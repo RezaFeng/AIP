@@ -34,14 +34,15 @@ from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RequestUsage
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.concurrency import QoSLane as QoSLane
 from app.core.custom_exception import CustomException
-from app.core.enums.model import ModelCapability, ModelKind, ModelThinkingMode, ProviderKind
+from app.core.enums.model import ModelCallRole, ModelCapability, ModelKind, ModelThinkingMode, ProviderKind
 from app.core.lifespan import register_shutdown_hook
+from app.core.registry import PluginSlot
 from app.core.security import RequestActorContext
-from app.core.tenant import TenantScopeMode, get_tenant_scope
+from app.core.tenant import TenantScopeMode, get_tenant_scope, system_cross_tenant_scope
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.services.auth.grants import (
     GrantPrincipalContext,
@@ -51,7 +52,13 @@ from app.services.auth.grants import (
 from app.services.auth.tenants import get_tenant_max_model_concurrency
 from app.services.providers.auth import ProviderHttpxAuth, RequestContext as RequestContext
 from app.services.providers.availability import effective_capabilities, filter_authorized_model_ids
-from app.services.providers.client_pool import TransportProfile, close_all_provider_clients, get_provider_client_pool
+from app.services.providers.client_pool import (
+    ClientRevokedError,
+    TransportProfile,
+    close_all_provider_clients,
+    credential_fingerprint,
+    get_provider_client_pool,
+)
 from app.services.providers.dialects import (
     DialectProfile, ModelCircuitOpenError, ProviderConnectionError, ProviderContextOverflowError,
     ProviderStatusError, ProviderTimeoutError, allows_sampling_params, build_thinking_payload, is_model_context_overflow,
@@ -69,6 +76,37 @@ _DEFAULT_PROFILE = OpenAIModelProfile(
     supports_tools=True, supports_text_output=True, supports_json_schema_output=True,
     supports_json_object_output=True, supports_image_input=True, default_structured_output_mode="native",
 )
+
+_GATEWAY_ROLE_USAGE: dict[str, dict[str, int]] = {}
+
+
+def record_gateway_role_usage(
+    role: str | None,
+    *,
+    calls: int = 1,
+    failed: bool = False,
+    total_tokens: int = 0,
+) -> None:
+    """按模型调用业务角色记录网关层真实发包计数、失败次数与消耗 Token（统一可观测台账）。"""
+    key = str(role or ModelCallRole.PRIMARY.value).strip() or ModelCallRole.PRIMARY.value
+    bucket = _GATEWAY_ROLE_USAGE.setdefault(
+        key,
+        {"calls": 0, "failed_calls": 0, "total_tokens": 0},
+    )
+    bucket["calls"] += max(0, int(calls))
+    if failed:
+        bucket["failed_calls"] += max(0, int(calls))
+    bucket["total_tokens"] += max(0, int(total_tokens))
+
+
+def get_gateway_role_usage_snapshot() -> dict[str, dict[str, int]]:
+    """返回网关按调用角色累计的物理请求与 Token 快照副本。"""
+    return {k: dict(v) for k, v in _GATEWAY_ROLE_USAGE.items()}
+
+
+def reset_gateway_role_usage_snapshot() -> None:
+    """清空进程内网关角色计量快照（供隔离测试断言使用）。"""
+    _GATEWAY_ROLE_USAGE.clear()
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,10 +134,16 @@ class ModelTarget:
     has_reasoning: bool | None = None
     capabilities: frozenset[str] | None = None
     tenant_max_concurrency: int | None = None
+    provider_version: int = 0
 
     def transport_profile(self) -> TransportProfile:
         return TransportProfile(
-            self.provider_id, self.base_url, self.connect_timeout_seconds, self.first_token_timeout_seconds, self.stream_idle_timeout_seconds
+            self.provider_id,
+            self.base_url,
+            self.connect_timeout_seconds,
+            self.first_token_timeout_seconds,
+            self.stream_idle_timeout_seconds,
+            self.provider_version,
         )
 
     def endpoint_url(self, path: str) -> str:
@@ -152,6 +196,7 @@ def build_model_target(model: ModelCatalog, provider: ProviderConnection) -> Mod
         max_concurrency=getattr(provider, "max_concurrency", None),
         context_window=resolve_effective_context_window(
             explicit_context_window=getattr(model, "context_window", None),
+            probed_context_window=getattr(model, "probed_context_window", None),
             standard_model=getattr(model, "standard_model", None),
             external_id=model.external_id,
         ),
@@ -161,6 +206,7 @@ def build_model_target(model: ModelCatalog, provider: ProviderConnection) -> Mod
         dialect=resolve_dialect(getattr(model, "dialect_config", None)),
         has_reasoning=(ModelCapability.REASONING.value in caps),
         capabilities=caps or None,
+        provider_version=int(getattr(provider, "version", 0) or 0),
     )
 
 
@@ -764,53 +810,93 @@ class GatewayStreamedResponse(StreamedResponse):
         )
 
     async def _stream_target_once(self, target: ModelTarget) -> AsyncIterator[ModelResponseStreamEvent]:
-        delegate = self._gateway.build_delegate_model(target)
+        pool = get_provider_client_pool()
         messages = strip_thinking_for_policy(self._messages, target.dialect.reasoning_history_policy)
         settings = self._gateway.build_target_settings(target, self._model_settings, stream=True)
         started, loop = time.perf_counter(), asyncio.get_running_loop()
         first_deadline, received_any, ttft_ms = loop.time() + float(target.first_token_timeout_seconds), False, None
         self._model_name, self._provider_url, self._provider_name = target.external_id, target.base_url, target.provider_kind
 
-        stream_cm = delegate.request_stream(messages, settings, self._raw_model_request_parameters)
-        try:
-            inner = await asyncio.wait_for(stream_cm.__aenter__(), timeout=max(0.01, first_deadline - loop.time()))
-        except Exception as exc:
-            _reraise_normalized(exc, phase="first_token")
+        await verify_provider_target_fresh(target.provider_id, target.provider_version)
+        async with pool.borrow_openai_client(
+            target.transport_profile(),
+            auth_type=target.auth_type,
+            auth_config=target.auth_config,
+            encrypted_credentials=target.encrypted_credentials,
+            request_context=self._gateway._request_context,
+        ) as lease:
+            assert lease.openai_client is not None
+            delegate = (
+                self._gateway.build_delegate_model(target)
+                if "build_delegate_model" in self._gateway.__dict__
+                else self._gateway.build_delegate_model(target, openai_client=lease.openai_client)
+            )
+            abort_event = asyncio.Event()
+            aborted_reason: list[str] = []
 
-        self._active_inner = inner
-        self.model_request_parameters = inner.model_request_parameters
-        self.__dict__["_parts_manager"] = inner._parts_manager
-        exit_exc: tuple[Any, Any, Any] = (None, None, None)
-        try:
-            if self.cancelled:
+            def _on_abort(reason: str) -> None:
+                aborted_reason.append(reason)
+                abort_event.set()
+
+            lease.register_abort_callback(_on_abort)
+            if abort_event.is_set():
+                raise ClientRevokedError(target.provider_id, aborted_reason[0] if aborted_reason else "revoked")
+
+            stream_cm = delegate.request_stream(messages, settings, self._raw_model_request_parameters)
+            try:
+                inner = await asyncio.wait_for(stream_cm.__aenter__(), timeout=max(0.01, first_deadline - loop.time()))
+            except Exception as exc:
+                if abort_event.is_set():
+                    raise ClientRevokedError(target.provider_id, aborted_reason[0] if aborted_reason else "revoked") from exc
+                _reraise_normalized(exc, phase="first_token")
+
+            self._active_inner = inner
+            self.model_request_parameters = inner.model_request_parameters
+            self.__dict__["_parts_manager"] = inner._parts_manager
+            exit_exc: tuple[Any, Any, Any] = (None, None, None)
+            try:
+                if self.cancelled:
+                    with suppress(Exception):
+                        await inner.cancel()
+                    return
+                it = inner._get_event_iterator()
+                while True:
+                    if abort_event.is_set():
+                        with suppress(Exception):
+                            await inner.cancel()
+                        raise ClientRevokedError(target.provider_id, aborted_reason[0] if aborted_reason else "revoked")
+                    step_timeout = float(target.stream_idle_timeout_seconds) if received_any else max(0.01, first_deadline - loop.time())
+                    try:
+                        event = await asyncio.wait_for(anext(it), timeout=step_timeout)
+                    except StopAsyncIteration:
+                        break
+                    except TimeoutError as exc:
+                        err = ProviderTimeoutError("模型上游响应超时", phase="stream_idle" if received_any else "first_token")
+                        if received_any:
+                            _mark_flag(err, "_gateway_emitted_data")
+                        raise err from exc
+                    if abort_event.is_set():
+                        with suppress(Exception):
+                            await inner.cancel()
+                        raise ClientRevokedError(target.provider_id, aborted_reason[0] if aborted_reason else "revoked")
+                    if not received_any:
+                        received_any, ttft_ms = True, round((time.perf_counter() - started) * 1000)
+                    yield event
+                self._sync_from_inner(inner, target, ttft_ms=ttft_ms if ttft_ms is not None else round((time.perf_counter() - started) * 1000))
+            except ClientRevokedError as exc:
+                exit_exc = (type(exc), exc, exc.__traceback__)
+                raise
+            except BaseException as exc:
+                exit_exc = (type(exc), exc, exc.__traceback__)
+                if abort_event.is_set():
+                    raise ClientRevokedError(target.provider_id, aborted_reason[0] if aborted_reason else "revoked") from exc
+                if isinstance(exc, Exception):
+                    _reraise_normalized(exc, phase="stream_idle" if received_any else "first_token", emitted=received_any)
+                raise
+            finally:
+                self._active_inner = None
                 with suppress(Exception):
-                    await inner.cancel()
-                return
-            it = inner._get_event_iterator()
-            while True:
-                step_timeout = float(target.stream_idle_timeout_seconds) if received_any else max(0.01, first_deadline - loop.time())
-                try:
-                    event = await asyncio.wait_for(anext(it), timeout=step_timeout)
-                except StopAsyncIteration:
-                    break
-                except TimeoutError as exc:
-                    err = ProviderTimeoutError("模型上游响应超时", phase="stream_idle" if received_any else "first_token")
-                    if received_any:
-                        _mark_flag(err, "_gateway_emitted_data")
-                    raise err from exc
-                if not received_any:
-                    received_any, ttft_ms = True, round((time.perf_counter() - started) * 1000)
-                yield event
-            self._sync_from_inner(inner, target, ttft_ms=ttft_ms if ttft_ms is not None else round((time.perf_counter() - started) * 1000))
-        except BaseException as exc:
-            exit_exc = (type(exc), exc, exc.__traceback__)
-            if isinstance(exc, Exception):
-                _reraise_normalized(exc, phase="stream_idle" if received_any else "first_token", emitted=received_any)
-            raise
-        finally:
-            self._active_inner = None
-            with suppress(Exception):
-                await stream_cm.__aexit__(*exit_exc)
+                    await stream_cm.__aexit__(*exit_exc)
 
     async def _get_event_iterator(self) -> AsyncIterator[ModelResponseStreamEvent]:
         registry, last_error = get_resilience_registry(), None
@@ -939,11 +1025,23 @@ class GatewayModel(Model):
 
     def client_for_target(self, target: ModelTarget) -> openai.AsyncOpenAI:
         pool = get_provider_client_pool()
-        signer = pool.get_signer(target.provider_id, target.auth_type, target.auth_config, target.encrypted_credentials)
+        signer = pool.get_signer(
+            target.provider_id,
+            target.auth_type,
+            target.auth_config,
+            target.encrypted_credentials,
+            provider_version=target.provider_version,
+        )
         return pool.get_openai_client(target.transport_profile(), signer, request_context=self._request_context)
 
-    def build_delegate_model(self, target: ModelTarget) -> OpenAIChatModel | OpenAIResponsesModel:
-        provider, profile = OpenAIProvider(openai_client=self.client_for_target(target)), _build_target_profile(target)
+    def build_delegate_model(
+        self,
+        target: ModelTarget,
+        *,
+        openai_client: openai.AsyncOpenAI | None = None,
+    ) -> OpenAIChatModel | OpenAIResponsesModel:
+        client = openai_client if openai_client is not None else self.client_for_target(target)
+        provider, profile = OpenAIProvider(openai_client=client), _build_target_profile(target)
         if target.provider_kind == ProviderKind.OPENAI_RESPONSES:
             return OpenAIResponsesModel(target.external_id, provider=provider, profile=profile)
         return _GatewayOpenAIChatModel(
@@ -1028,13 +1126,29 @@ class GatewayModel(Model):
     async def _invoke_target_once(
         self, target: ModelTarget, messages: Sequence[ModelMessage], model_settings: Mapping[str, Any], params: ModelRequestParameters
     ) -> tuple[ModelResponse, int]:
-        delegate = self.build_delegate_model(target)
+        pool = get_provider_client_pool()
         delegated = strip_thinking_for_policy(messages, target.dialect.reasoning_history_policy)
         settings, started = self.build_target_settings(target, model_settings, stream=False), time.perf_counter()
-        try:
-            response = await asyncio.wait_for(delegate.request(delegated, settings, params), timeout=float(target.first_token_timeout_seconds))
-        except Exception as exc:
-            _reraise_normalized(exc, phase="first_token")
+        await verify_provider_target_fresh(target.provider_id, target.provider_version)
+        async with pool.borrow_openai_client(
+            target.transport_profile(),
+            auth_type=target.auth_type,
+            auth_config=target.auth_config,
+            encrypted_credentials=target.encrypted_credentials,
+            request_context=self._request_context,
+        ) as lease:
+            assert lease.openai_client is not None
+            delegate = (
+                self.build_delegate_model(target)
+                if "build_delegate_model" in self.__dict__
+                else self.build_delegate_model(target, openai_client=lease.openai_client)
+            )
+            try:
+                response = await asyncio.wait_for(delegate.request(delegated, settings, params), timeout=float(target.first_token_timeout_seconds))
+            except Exception as exc:
+                if lease.is_aborted:
+                    raise ClientRevokedError(target.provider_id, lease.abort_reason or "revoked") from exc
+                _reraise_normalized(exc, phase="first_token")
         ttft_ms = round((time.perf_counter() - started) * 1000)
         stamped = _stamp_details(
             response.provider_details, target=target, model_name=response.model_name or target.external_id, usage=response.usage,
@@ -1069,12 +1183,33 @@ class GatewayModel(Model):
                     try:
                         response, ttft_ms = await self._invoke_target_once(target, messages, settings_map, model_request_parameters)
                     except FAILOVER_EXCEPTIONS as exc:
+                        record_gateway_role_usage(
+                            self._request_context.call_role if self._request_context is not None else ModelCallRole.PRIMARY.value,
+                            calls=1,
+                            failed=True,
+                        )
                         last_error = exc
                         if await _failover_or_cooldown(exc, target, remaining, slot, redis_enabled=self.redis_enabled):
                             continue
                         if idx > 0:
                             _mark_flag(exc, "_gateway_failed_over")
                         raise
+                    except BaseException:
+                        record_gateway_role_usage(
+                            self._request_context.call_role if self._request_context is not None else ModelCallRole.PRIMARY.value,
+                            calls=1,
+                            failed=True,
+                        )
+                        raise
+                    req_tokens = int(getattr(response.usage, "total_tokens", 0) or 0) or (
+                        int(getattr(response.usage, "input_tokens", 0) or 0) + int(getattr(response.usage, "output_tokens", 0) or 0)
+                    )
+                    record_gateway_role_usage(
+                        self._request_context.call_role if self._request_context is not None else ModelCallRole.PRIMARY.value,
+                        calls=1,
+                        failed=False,
+                        total_tokens=req_tokens,
+                    )
                     slot.succeeded = True
                     await registry.record_success(
                         target.model_id,
@@ -1111,9 +1246,21 @@ class GatewayModel(Model):
         if not candidates:
             raise CustomException(status_code=409, custom_code=10005, detail="当前模型无可用的推理通道")
         streamed = GatewayStreamedResponse(model_request_parameters, self, list(messages), settings_map, candidates)
+        role_label = self._request_context.call_role if self._request_context is not None else ModelCallRole.PRIMARY.value
+        stream_failed = False
         try:
             yield streamed
+        except BaseException:
+            stream_failed = True
+            raise
         finally:
+            stream_tokens = 0
+            with suppress(Exception):
+                u = streamed.usage
+                stream_tokens = int(getattr(u, "total_tokens", 0) or 0) or (
+                    int(getattr(u, "input_tokens", 0) or 0) + int(getattr(u, "output_tokens", 0) or 0)
+                )
+            record_gateway_role_usage(role_label, calls=1, failed=stream_failed, total_tokens=stream_tokens)
             await streamed.aclose()
 
 
@@ -1181,28 +1328,39 @@ async def embed_texts(
     ) as slot:
         try:
             pool = get_provider_client_pool()
-            signer = pool.get_signer(target.provider_id, target.auth_type, target.auth_config, target.encrypted_credentials)
-            client = pool.get_openai_client(target.transport_profile(), signer, request_context=effective_context)
-            embed_model = OpenAIEmbeddingModel(target.external_id, provider=OpenAIProvider(openai_client=client))
-            all_vectors: list[list[float]] = []
-            total_input, saw_usage = 0, False
-            for batch in batches:
-                try:
-                    res = await asyncio.wait_for(
-                        embed_model.embed(batch, input_type=input_type, settings=embed_settings),
-                        timeout=float(target.first_token_timeout_seconds),
-                    )
-                except Exception as exc:
-                    _reraise_normalized(exc, phase="first_token")
-                if len(res.embeddings) != len(batch):
-                    raise ValueError("Embedding 响应向量数量不匹配")
-                for vec in res.embeddings:
-                    if not vec:
-                        raise ValueError("Embedding 向量格式无效")
-                    all_vectors.append([float(v) for v in vec])
-                if res.usage.has_values() and res.usage.unmeasured_requests == 0:
-                    total_input += res.usage.input_tokens
-                    saw_usage = True
+            await verify_provider_target_fresh(target.provider_id, target.provider_version)
+            async with pool.borrow_openai_client(
+                target.transport_profile(),
+                auth_type=target.auth_type,
+                auth_config=target.auth_config,
+                encrypted_credentials=target.encrypted_credentials,
+                request_context=effective_context,
+            ) as lease:
+                assert lease.openai_client is not None
+                embed_model = OpenAIEmbeddingModel(target.external_id, provider=OpenAIProvider(openai_client=lease.openai_client))
+                all_vectors: list[list[float]] = []
+                total_input, saw_usage = 0, False
+                for batch in batches:
+                    if lease.is_aborted:
+                        raise ClientRevokedError(target.provider_id, lease.abort_reason or "revoked")
+                    try:
+                        res = await asyncio.wait_for(
+                            embed_model.embed(batch, input_type=input_type, settings=embed_settings),
+                            timeout=float(target.first_token_timeout_seconds),
+                        )
+                    except Exception as exc:
+                        if lease.is_aborted:
+                            raise ClientRevokedError(target.provider_id, lease.abort_reason or "revoked") from exc
+                        _reraise_normalized(exc, phase="first_token")
+                    if len(res.embeddings) != len(batch):
+                        raise ValueError("Embedding 响应向量数量不匹配")
+                    for vec in res.embeddings:
+                        if not vec:
+                            raise ValueError("Embedding 向量格式无效")
+                        all_vectors.append([float(v) for v in vec])
+                    if res.usage.has_values() and res.usage.unmeasured_requests == 0:
+                        total_input += res.usage.input_tokens
+                        saw_usage = True
             slot.succeeded = True
             await registry.record_success(
                 target.model_id,
@@ -1242,22 +1400,30 @@ async def rerank_documents(
     ) as slot:
         try:
             pool = get_provider_client_pool()
-            client = pool.get_client(target.transport_profile())
-            signer = pool.get_signer(target.provider_id, target.auth_type, target.auth_config, target.encrypted_credentials)
             payload: dict[str, Any] = {"model": target.external_id, "query": query, "documents": list(documents)}
             if top_n is not None:
                 payload["top_n"] = int(top_n)
-            try:
-                response = await client.post(
-                    target.endpoint_url(target.dialect.rerank_path),
-                    json=payload,
-                    headers={"Accept": "application/json"},
-                    auth=ProviderHttpxAuth(signer, http_client=client, context=effective_context),
-                )
-            except httpx.TimeoutException as exc:
-                raise ProviderTimeoutError("Rerank 请求超时", phase="first_token") from exc
-            except httpx.RequestError as exc:
-                raise ProviderConnectionError("Rerank 连接失败") from exc
+            await verify_provider_target_fresh(target.provider_id, target.provider_version)
+            async with pool.borrow(
+                target.transport_profile(),
+                auth_type=target.auth_type,
+                auth_config=target.auth_config,
+                encrypted_credentials=target.encrypted_credentials,
+            ) as lease:
+                assert lease.signer is not None
+                try:
+                    response = await lease.client.post(
+                        target.endpoint_url(target.dialect.rerank_path),
+                        json=payload,
+                        headers={"Accept": "application/json"},
+                        auth=ProviderHttpxAuth(lease.signer, http_client=lease.client, context=effective_context),
+                    )
+                except httpx.TimeoutException as exc:
+                    raise ProviderTimeoutError("Rerank 请求超时", phase="first_token") from exc
+                except httpx.RequestError as exc:
+                    if lease.is_aborted:
+                        raise ClientRevokedError(target.provider_id, lease.abort_reason or "revoked") from exc
+                    raise ProviderConnectionError("Rerank 连接失败") from exc
             if response.status_code != 200:
                 raise _parse_error_response(response)
             data = response.json()
@@ -1297,6 +1463,180 @@ async def rerank_documents(
 
 def register_provider_lifecycle() -> None:
     register_shutdown_hook("provider_gateway", shutdown_provider_gateway)
+
+
+def invalidate_provider_client_sync(
+    provider_id: int,
+    *,
+    abort_active: bool = False,
+    reason: str = "config_changed",
+    revoked_version: int | None = None,
+) -> int:
+    """同步立即推进本进程供应商连接池撤销水位并退役旧客户端（供跨进程控制流回调零延迟生效）。"""
+    return get_provider_client_pool().invalidate(
+        provider_id,
+        abort_active=abort_active,
+        reason=reason,
+        revoked_version=revoked_version,
+    )
+
+
+async def invalidate_provider_client(
+    provider_id: int,
+    *,
+    abort_active: bool = False,
+    reason: str = "config_changed",
+    revoked_version: int | None = None,
+    drain_timeout_seconds: float | None = None,
+) -> list[Exception]:
+    """异步失效并按需中止/排空本进程指定供应商连接池客户端（对外统一门面，不暴露 client_pool 私有实现）。"""
+    return await get_provider_client_pool().invalidate_async(
+        provider_id,
+        abort_active=abort_active,
+        reason=reason,
+        revoked_version=revoked_version,
+        drain_timeout_seconds=drain_timeout_seconds,
+    )
+
+
+_PROVIDER_AUTHORITY_SESSIONS: PluginSlot[async_sessionmaker[AsyncSession]] = PluginSlot(
+    "providers.gateway.authority_sessions"
+)
+
+
+def register_provider_authority_sessions(
+    sessions: async_sessionmaker[AsyncSession] | None,
+) -> None:
+    """注册用于供应商版本权威校验的异步会话工厂（由装配入口注册）。"""
+    _PROVIDER_AUTHORITY_SESSIONS.set(sessions)
+
+
+async def verify_provider_target_fresh(
+    provider_id: int,
+    provider_version: int,
+    *,
+    sessions: async_sessionmaker[AsyncSession] | None = None,
+) -> None:
+    """借用连接前对照数据库权威版本/状态与凭据指纹对账：
+    - 缺失/停用/删除或凭据已变更：立即中止受影响的旧版本在途流；
+    - 普通配置变更（凭据未变）：立即封禁旧版本新借并推进连接池水位，但允许已在途旧流优雅排空。
+    """
+    session_factory = sessions if sessions is not None else _PROVIDER_AUTHORITY_SESSIONS.get()
+    if session_factory is None or int(provider_id) <= 0:
+        return
+    with system_cross_tenant_scope("verify_provider_target_fresh"):
+        async with session_factory() as db:
+            row = (
+                await db.execute(
+                    select(
+                        ProviderConnection.version,
+                        ProviderConnection.status,
+                        ProviderConnection.is_deleted,
+                        ProviderConnection.auth_type,
+                        ProviderConnection.encrypted_credentials,
+                    ).where(ProviderConnection.id == int(provider_id))
+                )
+            ).one_or_none()
+    pool = get_provider_client_pool()
+    if row is None:
+        await pool.invalidate_async(
+            int(provider_id),
+            abort_active=True,
+            reason="provider_missing",
+            revoked_version=max(0, int(provider_version)),
+        )
+        raise ClientRevokedError(int(provider_id), "provider_missing")
+    db_version = int(row[0] or 0)
+    db_status = int(row[1] or 0)
+    db_deleted = int(row[2] or 0)
+    db_auth_type = row[3]
+    db_encrypted_creds = row[4]
+    if db_deleted != 0 or db_status != 1:
+        reason = "provider_deleted" if db_deleted != 0 else "provider_disabled"
+        await pool.invalidate_async(
+            int(provider_id),
+            abort_active=True,
+            reason=reason,
+            revoked_version=max(db_version, int(provider_version)),
+        )
+        raise ClientRevokedError(int(provider_id), reason)
+    db_fp = credential_fingerprint(db_auth_type, db_encrypted_creds)
+    await pool.reconcile_provider_version_async(
+        int(provider_id),
+        db_version=db_version,
+        db_cred_fingerprint=db_fp,
+        default_abort_reason="provider_version_stale",
+    )
+    if db_version > int(provider_version):
+        pool.invalidate(
+            int(provider_id),
+            abort_active=False,
+            reason="provider_version_stale",
+            revoked_version=max(0, db_version - 1),
+        )
+        raise ClientRevokedError(int(provider_id), "provider_version_stale")
+
+
+async def sync_provider_pool_versions_from_db(
+    sessions: async_sessionmaker[AsyncSession],
+) -> int:
+    """将进程连接池内已缓存/跟踪的所有供应商与数据库权威版本/状态与凭据指纹对账，弥补 Redis 断连、超窗或禁用的漏播。"""
+    pool = get_provider_client_pool()
+    tracked_ids = sorted(pid for pid in pool.tracked_provider_ids() if int(pid) > 0)
+    if not tracked_ids:
+        return 0
+    with system_cross_tenant_scope("sync_provider_pool_versions_from_db"):
+        async with sessions() as db:
+            rows = (
+                await db.execute(
+                    select(
+                        ProviderConnection.id,
+                        ProviderConnection.version,
+                        ProviderConnection.status,
+                        ProviderConnection.is_deleted,
+                        ProviderConnection.auth_type,
+                        ProviderConnection.encrypted_credentials,
+                    ).where(ProviderConnection.id.in_(tracked_ids))
+                )
+            ).all()
+    by_id: dict[int, tuple[int, int, int, str | None, str | None]] = {
+        int(row[0]): (int(row[1] or 0), int(row[2] or 0), int(row[3] or 0), row[4], row[5])
+        for row in rows
+    }
+    invalidated = 0
+    for pid in tracked_ids:
+        known_ver = pool.highest_known_version(pid)
+        rec = by_id.get(pid)
+        if rec is None:
+            await pool.invalidate_async(
+                pid,
+                abort_active=True,
+                reason="provider_missing_db_sync",
+                revoked_version=max(0, known_ver if known_ver is not None else 0),
+            )
+            invalidated += 1
+            continue
+        db_version, db_status, db_deleted, db_auth_type, db_encrypted_creds = rec
+        if db_deleted != 0 or db_status != 1:
+            reason = "provider_deleted_db_sync" if db_deleted != 0 else "provider_disabled_db_sync"
+            await pool.invalidate_async(
+                pid,
+                abort_active=True,
+                reason=reason,
+                revoked_version=max(db_version, known_ver if known_ver is not None else 0),
+            )
+            invalidated += 1
+            continue
+        db_fp = credential_fingerprint(db_auth_type, db_encrypted_creds)
+        reconciled = await pool.reconcile_provider_version_async(
+            pid,
+            db_version=db_version,
+            db_cred_fingerprint=db_fp,
+            default_abort_reason="provider_version_db_sync",
+        )
+        if reconciled > 0:
+            invalidated += 1
+    return invalidated
 
 
 async def shutdown_provider_gateway() -> None:

@@ -1,7 +1,6 @@
 """支柱二 + 配置 SSOT + 拼图 A + DetectLoops 盲区修复全链路测试。"""
 
 import asyncio
-from dataclasses import replace
 from datetime import timedelta
 import json
 from pathlib import Path
@@ -25,26 +24,37 @@ from app.models.auth import Admin
 from app.models.base import shanghai_now
 from app.models.run import AgentRun, AgentRunEvent, RunStepSnapshot, RunWorkerHeartbeat, ThreadMessageChunk
 from app.models.session import AgentSession
-from app.services.harness.context import HarnessState, save_step_snapshot
-from app.services.harness.engine import execute_text_run
-from app.services.harness.loop import _is_error_tool_return, _normalize_error_signature, _stable_digest
-from app.services.runs.events import RunningEventDraft, append_running_events, persist_run_task_list
-from app.services.runs.hooks import register_session_supervision_cancel_hook, unregister_session_supervision_cancel_hook
-from app.services.runs.lifecycle import (
+from app.services.runtime.steps import HarnessState, save_step_snapshot
+from app.services.runtime.execution import execute_text_run
+from app.services.harness.decisions import (
+    is_error_tool_return,
+    normalize_error_signature,
+    stable_digest,
+)
+from app.services.runtime.attempts import (
+    RunningEventDraft,
+    append_running_events,
+    persist_run_task_list,
+)
+from app.services.runtime.contracts import (
+    register_session_supervision_cancel_hook,
+    unregister_session_supervision_cancel_hook,
+)
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.finalization import complete_run
+from app.services.runtime.lifecycle import (
+    attempt_from_run,
     PostCommitSignals,
     RunConflictError,
-    claim_run,
-    complete_run,
     create_run,
     flush_post_commit_signals,
     peek_run_steering,
-    record_run_usage,
     request_cancel,
-    set_run_execution_phase,
 )
-from app.services.runs.streaming import bus
-from app.services.tools.registry import ToolContext
-from app.services.worker.lease import BatchLeaseManager
+from app.services.runtime.steps import record_run_usage, set_run_execution_phase
+from app.services.runtime.streaming import bus
+from app.services.tools.bindings import ToolContext
+from app.services.worker.admission import BatchLeaseManager
 from app.services.worker.maintenance import reconcile_and_recover_expired_runs
 from app.services.worker.monitor import WorkerHeartbeatThread, register_worker, stop_worker
 from tests.support.v2 import create_test_sqlite_engine
@@ -142,6 +152,7 @@ async def test_epoch_fencing_abolishes_wall_clock_and_blocks_stale_snapshots(tmp
             assert claimed.lease_token is not None and claimed.lease_token.startswith("1:")
             assert claimed.lease_expires_at is None
             old_token = claimed.lease_token
+            old_attempt = attempt_from_run(claimed)
             run_id = claimed.id
             thread_id = claimed.thread_id
 
@@ -151,11 +162,11 @@ async def test_epoch_fencing_abolishes_wall_clock_and_blocks_stale_snapshots(tmp
             await db.execute(update(AgentRun).where(AgentRun.id == run_id).values(lease_expires_at=past))
 
         async with sessions.begin() as db:
-            await record_run_usage(db, run_id, old_token, model_calls_delta=1, total_tokens_delta=100)
-            assert await set_run_execution_phase(db, run_id, old_token, RunExecutionPhase.THINKING) is True
-            await append_running_events(db, run_id, old_token, [RunningEventDraft(event_type=RunEventType.TEXT_DELTA, content="ok")])
-            await persist_run_task_list(db, run_id, old_token, {"version": 1, "items": [{"id": "1", "title": "ch1", "status": "in_progress"}]})
-            assert await peek_run_steering(db, run_id, old_token) == []
+            await record_run_usage(db, run_id, old_attempt, model_calls_delta=1, total_tokens_delta=100)
+            assert await set_run_execution_phase(db, run_id, old_attempt, RunExecutionPhase.THINKING) is True
+            await append_running_events(db, run_id, old_attempt, [RunningEventDraft(event_type=RunEventType.TEXT_DELTA, content="ok")])
+            await persist_run_task_list(db, run_id, old_attempt, {"version": 1, "items": [{"id": "1", "title": "ch1", "status": "in_progress"}]})
+            assert await peek_run_steering(db, run_id, old_attempt) == []
             tool_ctx = ToolContext(sessions=sessions, run_id=run_id, owner_id=1, lease_token=old_token)
             assert await tool_ctx.check_active(db, enabled=lambda _r: True) is not None
             snap = await save_step_snapshot(
@@ -225,7 +236,9 @@ async def test_epoch_fencing_abolishes_wall_clock_and_blocks_stale_snapshots(tmp
 
         # 新世代令牌可正常收尾完成
         async with sessions.begin() as db:
-            done = await complete_run(db, run_id, "2:new-epoch-token", final_text="新一代顺利完成")
+            fresh = await db.get(AgentRun, run_id)
+            assert fresh is not None
+            done = await complete_run(db, run_id, attempt_from_run(fresh), final_text="新一代顺利完成")
             assert done.state == RunState.COMPLETED
     finally:
         await engine.dispose()
@@ -354,17 +367,11 @@ async def test_alive_worker_protected_and_dead_worker_checkpoint_failover_with_t
         async def _read_note(path: str = "") -> str:
             return f"read {path}"
 
-        write_tool = make_test_tool("write_note", _write_note)
-        read_tool = make_test_tool("read_note", _read_note)
+        write_tool = make_test_tool("write_note", _write_note, effect=ToolEffect.WRITE, recovery=RecoveryPolicy.MANUAL)
+        read_tool = make_test_tool("read_note", _read_note, effect=ToolEffect.READ, recovery=RecoveryPolicy.SAFE)
 
         async def resolve_mixed_tools(_db, _run):
-            ts = resolved_toolset([write_tool, read_tool])
-            updated_specs = {
-                **ts.tool_specs,
-                "write_note": replace(ts.tool_specs["write_note"], effect=ToolEffect.WRITE, recovery=RecoveryPolicy.MANUAL),
-                "read_note": replace(ts.tool_specs["read_note"], effect=ToolEffect.READ, recovery=RecoveryPolicy.SAFE),
-            }
-            return replace(ts, tool_specs=updated_specs)
+            return resolved_toolset([write_tool, read_tool])
 
         write_model = ScriptedChatModel(responses=[ai_text("已核实状态并完成写入任务")])
         resumed_write = await execute_text_run(sessions, c_write.id, write_model, resolve_tools=resolve_mixed_tools)
@@ -412,7 +419,7 @@ async def test_session_supervision_cancel_hook_and_flush_signals_tenant_safety(t
                 input_text="hi",
             )
             claimed_main = await claim_run(db, main_run.id, worker_id="w-1")
-            await complete_run(db, claimed_main.id, claimed_main.lease_token or "", final_text="done")
+            await complete_run(db, claimed_main.id, attempt_from_run(claimed_main), final_text="done")
 
             child_run = await create_run(
                 db,
@@ -506,7 +513,7 @@ def test_detect_loops_recognizes_json_failed_delegations_and_normalizes_volatile
         content=json.dumps({"ok": False, "circuit_open": True, "error": "circuit tripped"}),
         tool_call_id="c1",
     )
-    assert _is_error_tool_return(p_circuit) is True
+    assert is_error_tool_return(p_circuit) is True
 
     p_all_failed = ToolReturnPart(
         tool_name="delegate_to_agent",
@@ -520,14 +527,14 @@ def test_detect_loops_recognizes_json_failed_delegations_and_normalizes_volatile
         ),
         tool_call_id="c2",
     )
-    assert _is_error_tool_return(p_all_failed) is True
+    assert is_error_tool_return(p_all_failed) is True
 
     p_partial_ok = ToolReturnPart(
         tool_name="delegate_to_agent",
         content=json.dumps({"results": [{"run_id": str(uuid4()), "state": "completed"}]}),
         tool_call_id="c3",
     )
-    assert _is_error_tool_return(p_partial_ok) is False
+    assert is_error_tool_return(p_partial_ok) is False
 
     payload_1 = json.dumps(
         {
@@ -543,8 +550,8 @@ def test_detect_loops_recognizes_json_failed_delegations_and_normalizes_volatile
             "error": "lease_expired",
         }
     )
-    assert _stable_digest(payload_1) == _stable_digest(payload_2)
-    assert _normalize_error_signature("delegate_to_agent", payload_1) == _normalize_error_signature(
+    assert stable_digest(payload_1) == stable_digest(payload_2)
+    assert normalize_error_signature("delegate_to_agent", payload_1) == normalize_error_signature(
         "delegate_to_agent", payload_2
     )
 

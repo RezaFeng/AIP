@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 """验证持久化 /workspace 卷、流式大交付物发布、超时契约、输入水合与工作区文件原语。"""
 
-from collections.abc import Sequence
 from dataclasses import replace
 from decimal import Decimal
 import hashlib
@@ -32,35 +31,38 @@ from app.models.sandbox import SandboxLease
 from app.models.session import AgentSession
 from app.services.artifacts.blob import write_bytes_blob
 from app.services.artifacts.codecs import generated_max_bytes
-from app.services.harness.engine import execute_text_run
-from app.services.runs.lifecycle import claim_run, create_run
-from app.services.sandbox.bwrap import LocalBwrapBackend
-from app.services.sandbox.contract import (
-    SandboxBackend,
-    SandboxCommandTimeoutError,
+from app.services.runtime.execution import execute_text_run
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.lifecycle import create_run
+from app.services.sandbox.backends.bwrap import LocalBwrapBackend
+from app.services.sandbox.compute import (
+    ComputeBackend,
+    ComputeInstance,
+    ComputeInstanceStatus,
     SandboxExecResult,
+)
+from app.services.sandbox.mounts import (
+    SandboxCommandTimeoutError,
     SandboxExecutionError,
-    SandboxInstance,
-    SandboxResourceSpec,
-    SandboxSkillMount,
+    resolve_mount_plan,
     scope_workspace_subpath,
 )
-from app.services.sandbox.opensandbox import OpenSandboxBackend, OpenSandboxInstance
-from app.services.sandbox.sessions import (
+from app.services.sandbox.backends.opensandbox import OpenSandboxBackend, _OpenSandboxRemoteWorkspaceStorage
+from app.services.sandbox.lifecycle import (
     SandboxSessionManager,
     hibernate_expired_sandboxes,
     prune_local_tool_directories,
 )
 from app.services.sandbox.workspace import SandboxWorkspaceBackend, SandboxWorkspaceCapability, wrap_run_workspace
-from app.services.tools.assembly import make_worker_tool_resolver
+from app.services.tools.bindings import make_worker_tool_resolver
 from app.services.tools.builtin.code_execution import code_execution_tool
 from app.services.tools.builtin.workspace import (
     delete_workspace_file_tool,
     move_workspace_file_tool,
     publish_workspace_output_deliverables,
 )
-from app.services.tools.call_runner import tool_error_content
-from app.services.tools.registry import ToolContext
+from app.services.tools.invocation import tool_error_content
+from app.services.tools.bindings import ToolContext
 from tests.support.artifacts import StaticCodeSandbox
 from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls, extract_tool_returns, invoke_tool
 from tests.support.sandbox import InMemorySandboxFiles
@@ -89,7 +91,7 @@ async def test_opensandbox_persistent_workspace_volume_mount_and_skip_workspace_
         captured_create.update(kwargs)
         return _FakeSandbox()
 
-    monkeypatch.setattr("app.services.sandbox.opensandbox.Sandbox.create", _fake_create)
+    monkeypatch.setattr("app.services.sandbox.backends.opensandbox.Sandbox.create", _fake_create)
     ws_root = tmp_path / "workspaces"
     backend = OpenSandboxBackend(
         CodeSandboxSettings(
@@ -102,9 +104,17 @@ async def test_opensandbox_persistent_workspace_volume_mount_and_skip_workspace_
     assert backend.supports_persistent_workspace_volumes is True
 
     scope_key = "t1:u1:session:abc-123"
-    inst = await backend.create_session_sandbox(scope_key=scope_key, ttl_seconds=600)
+    cs = CodeSandboxSettings(
+        backend="opensandbox",
+        service_url="http://sandbox:8090",
+        workspace_volume="y-point-workspaces",
+        workspace_dir=str(ws_root),
+    )
+    plan = resolve_mount_plan(tenant_id=1, scope_key=scope_key, workspace_mode="shared", settings=cs, backend_capabilities=backend.capabilities)
+    inst = await backend.provision(plan, ttl_seconds=600)
+    storage = backend.open_workspace_storage(inst)
     expected_sub = scope_workspace_subpath(scope_key)
-    assert inst.workspace_dir == ws_root / expected_sub
+    assert storage.workspace_dir == ws_root / expected_sub
     assert (ws_root / expected_sub / "output").is_dir()
 
     volumes = captured_create.get("volumes")
@@ -118,65 +128,99 @@ async def test_opensandbox_persistent_workspace_volume_mount_and_skip_workspace_
     assert created_dirs == []
 
 
-class _PersistentVolumeFakeInstance(InMemorySandboxFiles):
-    def __init__(self, sandbox_id: str, workspace_dir: Path, registry: dict[str, "_PersistentVolumeFakeInstance"]) -> None:
-        super().__init__()
-        self.sandbox_id = sandbox_id
-        self.workspace_dir = workspace_dir
-        self._registry = registry
+class _PersistentVolumeFakeStorage(InMemorySandboxFiles):
+    def __init__(self, workspace_dir: Path) -> None:
+        super().__init__(workspace_dir=workspace_dir)
         self.export_tar_calls = 0
         self.import_tar_calls = 0
-        self.destroyed = False
 
-    async def export_workspace_tar(self) -> bytes:
+    async def export_snapshot_tar(self) -> bytes:
         self.export_tar_calls += 1
         return b"tar"
 
-    async def import_workspace_tar(self, archive: bytes) -> None:
+    async def export_snapshot_tar_to_file(self, dest: Path) -> int:
+        self.export_tar_calls += 1
+        dest.write_bytes(b"tar")
+        return 3
+
+    async def import_snapshot_tar(self, archive: bytes) -> None:
         del archive
         self.import_tar_calls += 1
 
-    async def renew(self, ttl_seconds: int) -> None:
-        del ttl_seconds
+
+class _PersistentVolumeFakeInstance:
+    def __init__(self, instance_id: str, workspace_dir: Path, registry: dict[str, "_PersistentVolumeFakeInstance"]) -> None:
+        self.instance_id = instance_id
+        self.workspace_dir = workspace_dir
+        self._registry = registry
+        self.destroyed = False
+
+    async def execute(self, request) -> SandboxExecResult:
+        del request
+        return SandboxExecResult(0, "", "", False, False, 1)
+
+    async def cancel(self, execution_id: str | None = None) -> bool:
+        del execution_id
+        return False
+
+    async def inspect(self) -> ComputeInstanceStatus:
+        return ComputeInstanceStatus(self.instance_id, "opensandbox", "stopped" if self.destroyed else "running")
 
     async def destroy(self) -> None:
         self.destroyed = True
-        self._registry.pop(self.sandbox_id, None)
+        self._registry.pop(self.instance_id, None)
 
 
 class _PersistentVolumeFakeBackend:
     backend_name = "opensandbox"
     supports_native_skill_mounts = True
     supports_persistent_workspace_volumes = True
+    supports_background_commands = True
 
     def __init__(self, ws_root: Path) -> None:
         self.ws_root = ws_root
         self.instances: dict[str, _PersistentVolumeFakeInstance] = {}
-        self.created: list[_PersistentVolumeFakeInstance] = []
+        self.storages: dict[str, _PersistentVolumeFakeStorage] = {}
+        self.created: list[tuple[_PersistentVolumeFakeInstance, _PersistentVolumeFakeStorage]] = []
 
     def resolve_workspace_host_dir(self, scope_key: str) -> Path:
         return self.ws_root / scope_workspace_subpath(scope_key)
 
-    async def create_session_sandbox(
-        self,
-        *,
-        scope_key: str,
-        ttl_seconds: int,
-        skill_mounts: Sequence[SandboxSkillMount] = (),
-        resource_spec: SandboxResourceSpec | None = None,
-    ) -> _PersistentVolumeFakeInstance:
-        del ttl_seconds, skill_mounts, resource_spec
-        ws_dir = self.resolve_workspace_host_dir(scope_key)
+    @property
+    def capabilities(self):
+        from app.services.sandbox.mounts import BackendCapabilities
+
+        return BackendCapabilities(
+            backend_name=self.backend_name,
+            supports_readonly_workspace=True,
+            supports_readonly_input=True,
+            supports_network_deny=True,
+            supports_native_skill_mounts=bool(getattr(self, "supports_native_skill_mounts", False)),
+            supports_persistent_workspace_volumes=True,
+            supports_background_commands=True,
+            supports_pid_isolation=True,
+            supports_resource_limits=True,
+        )
+
+    async def provision(self, mount_plan, identity=None, *, ttl_seconds: int = 1800) -> _PersistentVolumeFakeInstance:
+        del identity, ttl_seconds
+        ws_dir = self.resolve_workspace_host_dir(mount_plan.scope_key)
         (ws_dir / "output").mkdir(parents=True, exist_ok=True)
         sid = f"sbx-pvol-{len(self.created) + 1}"
         inst = _PersistentVolumeFakeInstance(sid, ws_dir, self.instances)
+        storage = _PersistentVolumeFakeStorage(ws_dir)
         self.instances[sid] = inst
-        self.created.append(inst)
+        self.storages[sid] = storage
+        self.created.append((inst, storage))
         return inst
 
-    async def connect_session_sandbox(self, sandbox_id: str) -> _PersistentVolumeFakeInstance | None:
-        inst = self.instances.get(sandbox_id)
+    async def connect(self, instance_id: str) -> _PersistentVolumeFakeInstance | None:
+        inst = self.instances.get(instance_id)
         return None if (inst is None or inst.destroyed) else inst
+
+    def open_workspace_storage(self, instance: _PersistentVolumeFakeInstance, *, scope_key=None, lock_registry=None) -> _PersistentVolumeFakeStorage:
+        del scope_key, lock_registry
+        return self.storages[instance.instance_id]
 
     async def aclose(self) -> None:
         for inst in list(self.instances.values()):
@@ -216,7 +260,7 @@ async def test_persistent_workspace_hibernate_zero_tar_and_orphan_gc(tmp_path: P
             )
             claimed = await claim_run(db, run.id)
         handle = await manager.acquire_for_run(sessions, claimed, settings)
-        assert handle.instance.workspace_dir is not None
+        assert handle.storage.workspace_dir is not None
 
         # 将租约置为已过期且非忙碌（标记 run 完成）以触发休眠
         async with sessions.begin() as db:
@@ -234,19 +278,19 @@ async def test_persistent_workspace_hibernate_zero_tar_and_orphan_gc(tmp_path: P
 
         hib = await hibernate_expired_sandboxes(sessions, backend=backend, settings=settings)
         assert hib["hibernated"] == 1
-        assert backend.created[0].destroyed is True
-        assert backend.created[0].export_tar_calls == 0
+        assert backend.created[0][0].destroyed is True
+        assert backend.created[0][1].export_tar_calls == 0
 
         # 创建超时孤儿工作区目录，验证 GC 保护 HIBERNATED 目录并清理孤儿目录
         orphan_dir = ws_root / ("ws-" + "f" * 32)
         orphan_dir.mkdir(parents=True, exist_ok=True)
         old_ts = time.time() - 3600
         os.utime(orphan_dir, (old_ts, old_ts))
-        os.utime(handle.instance.workspace_dir, (old_ts, old_ts))
+        os.utime(handle.storage.workspace_dir, (old_ts, old_ts))
 
         gc = await prune_local_tool_directories(sessions, settings=settings.code_sandbox)
         assert gc["directories"] == 1
-        assert handle.instance.workspace_dir.exists()
+        assert handle.storage.workspace_dir.exists()
         assert not orphan_dir.exists()
     finally:
         await manager.aclose()
@@ -295,18 +339,18 @@ async def test_streaming_deliverable_over_10mib_and_skipped_out_reporting(
             )
             claimed = await claim_run(db, run.id)
         handle = await manager.acquire_for_run(sessions, claimed, settings)
-        ws_dir = handle.instance.workspace_dir
+        ws_dir = handle.storage.workspace_dir
         assert ws_dir is not None
 
         # 写入一个 11 MiB 合法 CSV（超过旧 10 MiB 硬编码上限，但 <= 12 MiB 配置上限）
         big_csv_bytes = b"col1,col2\n" + (b"a,b\n" * (2_883_584))  # ~11.0 MiB
         (ws_dir / "output" / "big.csv").write_bytes(big_csv_bytes)
-        await handle.instance.write_file("output/big.csv", big_csv_bytes)
+        await handle.storage.write_bytes("output/big.csv", big_csv_bytes)
 
         # 写入一个 13 MiB CSV（超过 12 MiB 上限，应进入 skipped_out）
         huge_csv_bytes = b"col1,col2\n" + (b"a,b\n" * (3_407_872))  # ~13.0 MiB
         (ws_dir / "output" / "huge.csv").write_bytes(huge_csv_bytes)
-        await handle.instance.write_file("output/huge.csv", huge_csv_bytes)
+        await handle.storage.write_bytes("output/huge.csv", huge_csv_bytes)
 
         ws_backend = SandboxWorkspaceBackend(manager=manager, sessions=sessions, run=claimed, settings=settings)
         ws_backend._acquired = True
@@ -341,12 +385,11 @@ async def test_workspace_run_command_clamps_timeout_and_preserves_partial_output
     """run_command 超时必须被夹紧至有效上限，并在超时时透传已捕获的部分 stdout/stderr 与上限秒数。"""
     recorded_timeouts: list[int] = []
 
-    class _TimeoutInstance(InMemorySandboxFiles):
-        sandbox_id = "sbx-to"
+    class _TimeoutInstance:
+        instance_id = "sbx-to"
 
-        async def exec_bash(self, command: str, *, cwd: str = "/workspace", timeout_seconds: int = 30, env=None) -> SandboxExecResult:
-            del command, cwd, env
-            recorded_timeouts.append(timeout_seconds)
+        async def execute(self, request) -> SandboxExecResult:
+            recorded_timeouts.append(request.timeout_seconds)
             raise SandboxCommandTimeoutError("timeout", stdout="line-1\nline-2", stderr="warn-1")
 
     class _TimeoutManager:
@@ -364,7 +407,7 @@ async def test_workspace_run_command_clamps_timeout_and_preserves_partial_output
 
         async def acquire_for_run(self, *args, **kwargs):
             del args, kwargs
-            return type("H", (), {"instance": self._inst})()
+            return type("H", (), {"compute": self._inst, "storage": InMemorySandboxFiles()})()
 
     run = type(
         "R",
@@ -468,28 +511,17 @@ async def test_code_execution_workspace_changed_files_and_input_hydration(tmp_pa
             )
 
         class FakeProvider(StaticCodeSandbox):
-            async def create_session_sandbox(
-                self,
-                *,
-                scope_key: str,
-                ttl_seconds: int,
-                skill_mounts=(),
-                resource_spec: SandboxResourceSpec | None = None,
-            ):
-                inst = await super().create_session_sandbox(
-                    scope_key=scope_key,
-                    ttl_seconds=ttl_seconds,
-                    skill_mounts=skill_mounts,
-                    resource_spec=resource_spec,
-                )
-                orig_exec = inst.exec_python
+            async def provision(self, mount_plan, identity=None, *, ttl_seconds: int = 1800):
+                inst = await super().provision(mount_plan, identity, ttl_seconds=ttl_seconds)
+                storage = self.open_workspace_storage(inst)
+                orig_exec = inst.execute
 
-                async def _exec(code: str, *, timeout_seconds: int):
-                    if "make_chart" in code:
-                        await inst.write_file("output/chart.png", chart_png)
-                    return await orig_exec(code, timeout_seconds=timeout_seconds)
+                async def _exec(request):
+                    if "make_chart" in request.source:
+                        await storage.write_bytes("output/chart.png", chart_png)
+                    return await orig_exec(request)
 
-                inst.exec_python = _exec  # type: ignore[method-assign]
+                inst.execute = _exec  # type: ignore[method-assign]
                 return inst
 
         provider = FakeProvider([SandboxExecResult(0, "generated chart", "", False, False, 25)])
@@ -510,8 +542,8 @@ async def test_code_execution_workspace_changed_files_and_input_hydration(tmp_pa
         assert "output/chart.png" in res["workspace_changed_files"]
         assert [m["filename"] for m in res["mounted_inputs"]] == ["source.csv"]
 
-        inst = next(iter(provider._instances.values()))
-        assert [e.path for e in await inst.list_input_files()] == ["source.csv"]
+        storage = next(iter(provider._storages.values()))
+        assert [e.path for e in await storage.list_entries("input")] == ["source.csv"]
 
         async with sessions.begin() as db:
             art = await db.get(Artifact, "u-upload-1")
@@ -520,7 +552,7 @@ async def test_code_execution_workspace_changed_files_and_input_hydration(tmp_pa
         res2 = json.loads(await invoke_tool(tool_fn, provider_ctx, {"code": "pass"}))
         assert res2["exit_code"] == 0
         assert res2["mounted_inputs"] == []
-        assert await inst.list_input_files() == []
+        assert await storage.list_entries("input") == []
         await manager.aclose()
     finally:
         await engine.dispose()
@@ -532,44 +564,47 @@ async def test_bwrap_sandbox_primitives_input_read_delete_move(tmp_path: Path) -
     if shutil.which("bwrap") is None:
         pytest.skip("bwrap 未安装")
 
-    backend = LocalBwrapBackend(CodeSandboxSettings(backend="bwrap", storage_dir=str(tmp_path / "bwrap-prim")))
-    assert isinstance(backend, SandboxBackend)
-    inst = await backend.create_session_sandbox(scope_key="u1:session:prim", ttl_seconds=120)
-    assert isinstance(inst, SandboxInstance)
+    cs = CodeSandboxSettings(backend="bwrap", storage_dir=str(tmp_path / "bwrap-prim"))
+    backend = LocalBwrapBackend(cs)
+    assert isinstance(backend, ComputeBackend)
+    inst = await backend.provision(
+        resolve_mount_plan(tenant_id=1, scope_key="u1:session:prim", workspace_mode="shared", settings=cs, backend_capabilities=backend.capabilities),
+        ttl_seconds=120,
+    )
+    assert isinstance(inst, ComputeInstance)
+    storage = backend.open_workspace_storage(inst)
     try:
-        await inst.write_input_file("brief.txt", "第一行\n关键指标: 42\n".encode("utf-8"))
-        assert await inst.read_input_file("brief.txt") == "第一行\n关键指标: 42\n".encode("utf-8")
+        await storage.write_input_file("brief.txt", "第一行\n关键指标: 42\n".encode("utf-8"))
+        assert await storage.read_bytes("brief.txt", root="input") == "第一行\n关键指标: 42\n".encode("utf-8")
 
         with pytest.raises(FileNotFoundError):
-            await inst.read_input_file("missing.txt")
+            await storage.read_bytes("missing.txt", root="input")
         for bad_input in ("../secret", "sub/a.txt", ".hidden", ""):
             with pytest.raises(ValueError):
-                await inst.read_input_file(bad_input)
+                await storage.read_bytes(bad_input, root="input")
 
-        await inst.write_file("drafts/a.txt", b"hello-world")
-        await inst.write_file("drafts/sub/keep.txt", b"stay")
-        with pytest.raises(ValueError):
-            await inst.delete_file("drafts/sub")
+        await storage.write_bytes("drafts/a.txt", b"hello-world")
+        await storage.write_bytes("drafts/sub/keep.txt", b"stay")
         with pytest.raises(FileNotFoundError):
-            await inst.delete_file("drafts/missing.txt")
+            await storage.delete_file("drafts/missing.txt")
         with pytest.raises(ValueError):
-            await inst.delete_file("../escape.txt")
+            await storage.delete_file("../escape.txt")
 
-        await inst.delete_file("drafts/a.txt")
+        await storage.delete_file("drafts/a.txt")
         with pytest.raises(FileNotFoundError):
-            await inst.read_file("drafts/a.txt")
+            await storage.read_bytes("drafts/a.txt")
 
-        await inst.write_file("src/report.md", b"report-body")
-        moved_size = await inst.move_file("src/report.md", "archive/2026/final.md")
+        await storage.write_bytes("src/report.md", b"report-body")
+        moved_size = await storage.move_file("src/report.md", "archive/2026/final.md")
         assert moved_size == len(b"report-body")
-        assert await inst.read_file("archive/2026/final.md") == b"report-body"
+        assert await storage.read_bytes("archive/2026/final.md") == b"report-body"
 
-        await inst.write_file("src/v2.md", b"new-version-body")
+        await storage.write_bytes("src/v2.md", b"new-version-body")
         with pytest.raises(ValueError):
-            await inst.move_file("src/v2.md", "archive/2026/final.md", overwrite=False)
-        overwritten_size = await inst.move_file("src/v2.md", "archive/2026/final.md", overwrite=True)
+            await storage.move_file("src/v2.md", "archive/2026/final.md", overwrite=False)
+        overwritten_size = await storage.move_file("src/v2.md", "archive/2026/final.md", overwrite=True)
         assert overwritten_size == len(b"new-version-body")
-        assert await inst.read_file("archive/2026/final.md") == b"new-version-body"
+        assert await storage.read_bytes("archive/2026/final.md") == b"new-version-body"
     finally:
         await inst.destroy()
         await backend.aclose()
@@ -618,8 +653,8 @@ async def test_delete_and_move_workspace_file_tools(tmp_path: Path) -> None:
         ctx = ToolContext(env.sessions, claimed.id, 1, claimed.lease_token or "", settings=settings, sandbox_manager=manager)
         try:
             handle = await manager.acquire_for_run(env.sessions, claimed, settings)
-            await handle.instance.write_file("drafts/temp.md", b"temp content\n")
-            await handle.instance.write_file("drafts/keep.md", b"keep content\n")
+            await handle.storage.write_bytes("drafts/temp.md", b"temp content\n")
+            await handle.storage.write_bytes("drafts/keep.md", b"keep content\n")
 
             deleter = delete_workspace_file_tool(ctx)
             mover = move_workspace_file_tool(ctx)
@@ -642,7 +677,7 @@ async def test_delete_and_move_workspace_file_tools(tmp_path: Path) -> None:
             )
             assert move_res["moved"] is True and move_res["destination_workspace_path"] == "/workspace/final/nested/doc.md"
 
-            await handle.instance.write_file("drafts/v2.md", b"v2 content\n")
+            await handle.storage.write_bytes("drafts/v2.md", b"v2 content\n")
             with pytest.raises(ModelRetry):
                 await invoke_tool(
                     mover,
@@ -775,29 +810,27 @@ async def test_open_readable_file_falls_back_to_sandbox_stream_on_permission_err
 
     copy_calls: list[tuple[str, Path, int | None]] = []
 
-    class _StreamFallbackInstance(InMemorySandboxFiles):
-        sandbox_id = "sbx-stream-fb"
-
+    class _StreamFallbackStorage(InMemorySandboxFiles):
         def __init__(self) -> None:
-            super().__init__()
-            self.workspace_dir = ws_dir
+            super().__init__(workspace_dir=ws_dir)
 
         async def copy_file_to_local(
             self,
             rel_path: str,
             dest: Path,
             *,
+            root: str = "workspace",
             max_bytes: int | None = None,
             chunk_size: int = 65536,
         ) -> int:
-            del chunk_size
+            del root, chunk_size
             copy_calls.append((rel_path, dest, max_bytes))
             if max_bytes is not None and len(payload) > max_bytes:
                 raise ValueError(f"工作区文件超过大小上限（{max_bytes} B）：{rel_path}")
             dest.write_bytes(payload)
             return len(payload)
 
-    inst = _StreamFallbackInstance()
+    storage = _StreamFallbackStorage()
 
     class _FakeManager:
         def __init__(self) -> None:
@@ -813,7 +846,7 @@ async def test_open_readable_file_falls_back_to_sandbox_stream_on_permission_err
 
         async def acquire_for_run(self, *args: object, **kwargs: object) -> object:
             del args, kwargs
-            return type("H", (), {"instance": inst})()
+            return type("H", (), {"compute": type("C", (), {"instance_id": "sbx-stream-fb"})(), "storage": storage})()
 
     run = type(
         "R",
@@ -888,7 +921,7 @@ async def test_opensandbox_copy_file_to_local_streams_chunks_and_enforces_max_by
             deleted_paths.extend(paths)
 
     fake_sandbox = type("FakeSandbox", (), {"id": "sbx-stream-unit", "files": _FakeFiles()})()
-    inst = OpenSandboxInstance(fake_sandbox)  # type: ignore[arg-type]
+    inst = _OpenSandboxRemoteWorkspaceStorage(fake_sandbox)  # type: ignore[arg-type]
 
     async def _fake_run_fs_helper(
         subcmd: str,

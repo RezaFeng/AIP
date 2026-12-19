@@ -57,6 +57,17 @@ class UpstreamRetryOperation(StrEnum):
     SUMMARY = "summary"
 
 
+class ModelCallRole(StrEnum):
+    """统一模型请求治理中的调用业务身份（用于预算归属、防失控熔断与分角色审计）。"""
+
+    PRIMARY = "primary"
+    SUBAGENT = "subagent"
+    COMPACTION_SUMMARY = "compaction_summary"
+    SPACE_ROUTER = "space_router"
+    MEMORY_EXTRACTION = "memory_extraction"
+    ADMIN_PROBE = "admin_probe"
+
+
 class ModelOutputLimitReason(StrEnum):
     """统一大小写后的各推理引擎输出额度耗尽标记。"""
 

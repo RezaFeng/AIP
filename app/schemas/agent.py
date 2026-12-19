@@ -53,9 +53,9 @@ class DelegationCardIn(BaseModel):
         examples=["输出结论摘要、命中条款引用与待确认项清单"],
     )
     workspace_mode: AgentWorkspaceMode = Field(
-        default=AgentWorkspaceMode.SHARED,
-        description="作为子代理执行时的工作区模式：shared 共享读写，readonly 只读隔离，isolated 独立隔离读写",
-        examples=["shared", "readonly", "isolated"],
+        default=AgentWorkspaceMode.ISOLATED,
+        description="作为子代理执行时的工作区模式：isolated 独立隔离读写（默认），readonly 只读隔离，shared 显式共享读写",
+        examples=["isolated", "readonly", "shared"],
     )
 
 

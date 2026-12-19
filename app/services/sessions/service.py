@@ -1,15 +1,16 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
-from pydantic_ai.messages import ModelResponse
-from sqlalchemy import func, or_, select, update
+from pydantic_ai.messages import ModelMessage, ModelResponse
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.core.context_budget import ContextFragment, ContextLayer, DEFAULT_CONTEXT_WINDOW, estimate_tokens
 from app.core.custom_exception import CustomException
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.artifact import ArtifactVisibility
@@ -30,6 +31,7 @@ from app.schemas.agent_session import (
     SessionUpdateIn,
 )
 from app.schemas.blackboard import build_topic_digest_payload
+from app.schemas.task_list import merge_session_task_ledger, render_task_ledger_l2_anchor
 from app.services.agents.service import (
     agent_requires_tools,
     can_invoke_agent,
@@ -41,7 +43,11 @@ from app.services.agents.service import (
 )
 from app.services.artifacts.store import list_ready_deliverables_by_runs
 from app.services.auth.identity import audit
-from app.services.harness.context import fork_checkpoint_state, load_latest_thread_snapshot, load_step_snapshot
+from app.services.runtime.steps import (
+    fork_checkpoint_state,
+    load_latest_thread_snapshot,
+    load_step_snapshot,
+)
 from app.services.projects.service import (
     ProjectSummary,
     get_owned_project_summary,
@@ -51,24 +57,27 @@ from app.services.projects.service import (
     touch_project_activity,
 )
 from app.services.providers.availability import check_model_eligibility, list_eligible_text_models
-from app.services.runs.hooks import (
+from app.services.runtime.contracts import (
     evaluate_run_access,
     register_checkpoint_pointer_store,
     register_run_completion_hook,
     register_session_supervision_cancel_hook,
+    register_task_ledger_sync_hook,
+    register_wire_request_enricher,
 )
-from app.services.runs.lifecycle import (
+from app.services.runtime.lifecycle import (
     TERMINAL_STATES,
-    RunConflictError,
     drain_run_notifications,
-    list_child_runs,
-    queue_run_cancel_signal,
-    queue_run_notification,
-    transition_run_state,
+    queue_blackboard_revision,
 )
-from app.services.runs.streaming.sse import bump_blackboard_revision
-from app.services.sandbox.sessions import destroy_scope_sandbox
-from app.services.tools.approval import (
+from app.services.runtime.supervision import (
+    cancel_session_runs_batch,
+    list_child_runs,
+    soft_delete_runs_batch,
+)
+from app.services.runtime.streaming.sse import bump_blackboard_revision
+from app.services.sandbox.lifecycle import destroy_scope_sandbox
+from app.services.auth.approvals import (
     build_revoked_policy,
     register_approval_policy_store,
     session_policy_output,
@@ -229,7 +238,7 @@ async def update_session_reply_digest(
                 .values(topic_digest_json=normalized_digest)
                 .execution_options(synchronize_session="fetch")
             )
-        await bump_blackboard_revision(session_id=cleaned_sid)
+        queue_blackboard_revision(db, session_id=cleaned_sid)
         return
 
     values: dict[str, Any] = {}
@@ -245,7 +254,7 @@ async def update_session_reply_digest(
         .values(**values)
         .execution_options(synchronize_session="fetch")
     )
-    await bump_blackboard_revision(session_id=cleaned_sid)
+    queue_blackboard_revision(db, session_id=cleaned_sid)
 
 
 async def list_space_topic_sessions(
@@ -307,9 +316,24 @@ async def archive_space_topic_sessions(
     return int(result.rowcount or 0)
 
 
+def is_delegated_subagent_run(run: AgentRun) -> bool:
+    """判定运行是否为委派子任务（含转交至空闲会话后与旧父解绑但保留同会话 delivery_target_session_id 的后台子任务，排除跨会话工作区任务）。"""
+    if run.parent_run_id is not None:
+        return True
+    if run.delivery_target_session_id is None:
+        return False
+    if run.delivery_target_session_id != run.session_id:
+        return False
+    req_key = run.request_key or ""
+    return not req_key.startswith(("ws_task:", "space:"))
+
+
+_is_delegated_subagent_run = is_delegated_subagent_run
+
+
 class _SessionCheckpointPointerStore:
     async def read(self, db: AsyncSession, run: AgentRun) -> str | None:
-        if run.session_id is None or run.parent_run_id is not None:
+        if run.session_id is None or _is_delegated_subagent_run(run):
             return None
         session = await db.get(AgentSession, run.session_id)
         if session is not None and session.thread_id == run.thread_id:
@@ -317,7 +341,7 @@ class _SessionCheckpointPointerStore:
         return None
 
     async def write(self, db: AsyncSession, run: AgentRun, checkpoint_id: str) -> None:
-        if run.session_id is None or run.parent_run_id is not None or not checkpoint_id:
+        if run.session_id is None or _is_delegated_subagent_run(run) or not checkpoint_id:
             return
         session = await db.get(AgentSession, run.session_id)
         if session is not None and session.thread_id == run.thread_id and session.committed_checkpoint_id != checkpoint_id:
@@ -388,7 +412,7 @@ class _SessionApprovalPolicyStore:
         if session.space_id is not None:
             if run.space_id != session.space_id:
                 return None
-            if run.parent_run_id is None and session.agent_id != run.agent_id:
+            if not _is_delegated_subagent_run(run) and session.agent_id != run.agent_id:
                 return None
         elif session.owner_id != run.owner_id or run.space_id is not None:
             return None
@@ -574,6 +598,76 @@ async def _personal_session_run_completion_hook(
     await db.flush()
 
 
+async def _sync_session_task_ledger_hook(
+    db: AsyncSession,
+    run_id: str,
+    snapshot: Mapping[str, Any],
+) -> None:
+    """将主运行 AgentRun.task_list 实时归并到会话级长期任务档案 AgentSession.task_ledger_json。"""
+    run = await db.get(AgentRun, run_id)
+    if run is None or run.session_id is None or run.parent_run_id is not None or run.is_deleted != 0:
+        return
+    session = await db.scalar(
+        select(AgentSession).where(
+            AgentSession.id == run.session_id,
+            AgentSession.is_deleted == 0,
+        )
+    )
+    if session is None:
+        return
+    merged = merge_session_task_ledger(
+        session.task_ledger_json if isinstance(session.task_ledger_json, Mapping) else None,
+        snapshot,
+    )
+    if merged is not None:
+        session.task_ledger_json = merged
+        await db.flush()
+
+
+class _SessionTaskLedgerWireEnricher:
+    """以 L2 锚点向出站模型请求注入独立于消息历史的持久化任务进度档案（跨多轮 L3 压缩保持目标与进度不丢失）。"""
+
+    async def provide_fragments(
+        self,
+        run: AgentRun,
+        messages: Sequence[ModelMessage],
+        *,
+        context_window: int | None,
+    ) -> list[ContextFragment]:
+        del messages
+        if not isinstance(run.task_list, Mapping):
+            return []
+        effective_window = (
+            int(context_window)
+            if context_window is not None and int(context_window) > 0
+            else DEFAULT_CONTEXT_WINDOW
+        )
+        anchor_budget = min(768, max(160, int(effective_window * 0.12)))
+        rendered = render_task_ledger_l2_anchor(run.task_list, max_tokens=anchor_budget)
+        if not rendered:
+            return []
+        rev = int(run.task_list.get("revision") or 1)
+        scope_id = run.session_id or run.id
+        return [
+            ContextFragment(
+                fragment_id=f"task_ledger:{scope_id}",
+                layer=ContextLayer.L2,
+                source_type="task_ledger",
+                content=rendered,
+                visibility_scope=f"tenant:{int(run.tenant_id)}",
+                source_version=f"r{rev}",
+                estimated_tokens=estimate_tokens(rendered),
+                source_id=str(scope_id),
+                label="持久化任务进度档案",
+                header="以下是当前任务独立持久化的目标、约束、计划进度、关键决策与证据档案（L2 状态锚点，供续跑对齐）：",
+                metadata={"run_id": run.id, "revision": rev},
+            )
+        ]
+
+
+_SESSION_TASK_LEDGER_WIRE_ENRICHER = _SessionTaskLedgerWireEnricher()
+
+
 def register_session_plugins() -> None:
     register_checkpoint_pointer_store(SESSION_PLUGIN_NAME, _SessionCheckpointPointerStore())
     register_approval_policy_store(SESSION_PLUGIN_NAME, _SessionApprovalPolicyStore())
@@ -581,6 +675,8 @@ def register_session_plugins() -> None:
     register_project_delete_listener(SESSION_PLUGIN_NAME, _on_project_deleted)
     register_run_completion_hook(SESSION_PLUGIN_NAME, _personal_session_run_completion_hook)
     register_session_supervision_cancel_hook(SESSION_PLUGIN_NAME, cancel_session_supervision_tree_by_id)
+    register_task_ledger_sync_hook(SESSION_PLUGIN_NAME, _sync_session_task_ledger_hook)
+    register_wire_request_enricher(SESSION_PLUGIN_NAME, _SESSION_TASK_LEDGER_WIRE_ENRICHER)
 
 
 def session_model_conflict(reason: SessionModelReason, detail: str, *, version: int | None = None) -> CustomException:
@@ -1170,7 +1266,6 @@ async def cancel_session_supervision_tree(
 
     current_time = now or shanghai_now(naive=True)
     grace_seconds = max(1, int((worker_settings or WorkerSettings()).cancel_grace_seconds))
-    cancel_deadline = current_time + timedelta(seconds=grace_seconds)
 
     locked_session.cancel_epoch = int(locked_session.cancel_epoch or 0) + 1
     locked_session.cancelled_at = current_time
@@ -1181,7 +1276,7 @@ async def cancel_session_supervision_tree(
         update(SessionInboxEvent)
         .where(
             SessionInboxEvent.session_id == locked_session.id,
-            SessionInboxEvent.state.in_(("pending", "claimed")),
+            SessionInboxEvent.state.in_(("pending", "claimed", "dispatched")),
             SessionInboxEvent.is_deleted == 0,
         )
         .values(
@@ -1199,7 +1294,13 @@ async def cancel_session_supervision_tree(
             await db.scalars(
                 select(AgentRun)
                 .where(
-                    AgentRun.session_id == locked_session.id,
+                    or_(
+                        AgentRun.session_id == locked_session.id,
+                        and_(
+                            AgentRun.parent_run_id.is_not(None),
+                            AgentRun.delivery_target_session_id == locked_session.id,
+                        ),
+                    ),
                     AgentRun.is_deleted == 0,
                     AgentRun.state.not_in(TERMINAL_STATES),
                 )
@@ -1219,69 +1320,20 @@ async def cancel_session_supervision_tree(
             .execution_options(synchronize_session=False)
         )
 
-    main_runs = [item for item in active_runs if item.parent_run_id is None]
-    subagent_runs = [item for item in active_runs if item.parent_run_id is not None]
-    cancelled_main_run_ids: list[str] = []
-    cancelled_subagent_run_ids: list[str] = []
-    active_cancelling_count = 0
-
-    for target_run in (*subagent_runs, *main_runs):
-        is_main = target_run.parent_run_id is None
-        bucket = cancelled_main_run_ids if is_main else cancelled_subagent_run_ids
-        for _ in range(5):
-            if target_run.state in TERMINAL_STATES:
-                break
-            if target_run.state == RunState.CANCEL_REQUESTED:
-                if target_run.cancel_deadline_at is None:
-                    target_run.cancel_deadline_at = cancel_deadline
-                    await db.flush()
-                queue_run_cancel_signal(db, target_run.id)
-                queue_run_notification(db, target_run.id, terminal=False)
-                bucket.append(target_run.id)
-                active_cancelling_count += 1
-                break
-            if target_run.state == RunState.RUNNING:
-                try:
-                    updated = await transition_run_state(
-                        db,
-                        target_run,
-                        RunState.CANCEL_REQUESTED,
-                        now=current_time,
-                        cancel_grace_seconds=grace_seconds,
-                    )
-                except RunConflictError:
-                    await db.refresh(target_run)
-                    continue
-                queue_run_cancel_signal(db, updated.id)
-                queue_run_notification(db, updated.id, terminal=False)
-                bucket.append(updated.id)
-                active_cancelling_count += 1
-                break
-            # QUEUED / INTERRUPTED 直接落入 CANCELLED 终态
-            await db.execute(
-                update(RunInterrupt)
-                .where(
-                    RunInterrupt.run_id == target_run.id,
-                    RunInterrupt.state == InterruptState.PENDING,
-                    RunInterrupt.is_deleted == 0,
-                )
-                .values(state=InterruptState.CANCELLED, resolved_by=actor_id, resolved_at=current_time)
-                .execution_options(synchronize_session=False)
-            )
-            try:
-                updated = await transition_run_state(
-                    db,
-                    target_run,
-                    RunState.CANCELLED,
-                    now=current_time,
-                    failure_code="user_cancelled",
-                )
-            except RunConflictError:
-                await db.refresh(target_run)
-                continue
-            queue_run_notification(db, updated.id, terminal=True)
-            bucket.append(updated.id)
-            break
+    main_runs = [item for item in active_runs if not _is_delegated_subagent_run(item)]
+    subagent_runs = [item for item in active_runs if _is_delegated_subagent_run(item)]
+    cancel_res = await cancel_session_runs_batch(
+        db,
+        main_runs=main_runs,
+        subagent_runs=subagent_runs,
+        actor_id=actor_id,
+        now=current_time,
+        cancel_grace_seconds=grace_seconds,
+        failure_code="user_cancelled",
+    )
+    cancelled_main_run_ids = list(cancel_res.cancelled_main_run_ids)
+    cancelled_subagent_run_ids = list(cancel_res.cancelled_subagent_run_ids)
+    active_cancelling_count = int(cancel_res.active_cancelling_count)
 
     audit(
         db,
@@ -1333,7 +1385,7 @@ async def cancel_session_supervision_tree_by_id(
         actor_id=actor_id,
         trigger_run_id=trigger_run_id,
     )
-    await bump_blackboard_revision(session_id=session.id, project_id=session.project_id)
+    queue_blackboard_revision(db, session_id=session.id, project_id=session.project_id)
 
 
 async def cancel_agent_session_runs(
@@ -1536,12 +1588,7 @@ async def rewind_agent_session(
     rewound_child_ids = [item.id for item in rewound_child_rows]
     all_rewound_run_ids = [*rewound_root_ids, *rewound_child_ids]
 
-    await db.execute(
-        update(AgentRun)
-        .where(AgentRun.id.in_(all_rewound_run_ids), AgentRun.is_deleted == 0)
-        .values(is_deleted=1)
-        .execution_options(synchronize_session=False)
-    )
+    await soft_delete_runs_batch(db, run_ids=all_rewound_run_ids)
     await db.execute(
         update(AgentRunMessage)
         .where(AgentRunMessage.run_id.in_(all_rewound_run_ids), AgentRunMessage.is_deleted == 0)
@@ -1573,9 +1620,9 @@ async def rewind_agent_session(
             if snap is not None:
                 restored_checkpoint_id = snap.id
                 break
-    if restored_checkpoint_id is None:
-        latest_snap = await load_latest_thread_snapshot(db, session.thread_id)
-        restored_checkpoint_id = latest_snap.id if latest_snap is not None else None
+    if restored_checkpoint_id is None and not kept_root_runs:
+        seed_snap = await load_latest_thread_snapshot(db, session.thread_id, node_names=("seed",))
+        restored_checkpoint_id = seed_snap.id if seed_snap is not None else None
 
     result = await db.execute(
         update(AgentSession)

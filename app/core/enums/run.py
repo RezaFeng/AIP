@@ -204,6 +204,7 @@ class RunEventType(StrEnum):
 
 class InterruptKind(StrEnum):
     TOOL_APPROVAL = "tool_approval"
+    TOOL_RECONCILIATION = "tool_reconciliation"
     USER_QUESTION = "user_question"
     DELEGATION = "delegation"
     TIMER = "timer"
@@ -235,6 +236,7 @@ class SessionSubmissionReason(StrEnum):
     """会话提交在幂等校验和并发写入时的冲突原因。"""
 
     REQUEST_CONFLICT = "request_conflict"
+    REQUEST_WITHDRAWN = "request_withdrawn"
     SUBMISSION_CONFLICT = "submission_conflict"
 
 
@@ -268,3 +270,35 @@ class TaskItemStatus(StrEnum):
     COMPLETED = "completed"
     FAILED = "failed"
     SKIPPED = "skipped"
+
+
+class ToolActionState(StrEnum):
+    """有副作用工具操作记录的五边界状态机。"""
+
+    PREPARED = "prepared"
+    WAITING_APPROVAL = "waiting_approval"
+    AUTHORIZED = "authorized"
+    REJECTED = "rejected"
+    DISPATCHING = "dispatching"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    UNKNOWN = "unknown"
+
+
+class ToolFailureDisposition(StrEnum):
+    """工具执行失败或异常的副作用归因分类。"""
+
+    NOT_SENT = "not_sent"
+    REMOTE_PERSISTENT_FAILURE = "remote_persistent_failure"
+    UNCERTAIN = "uncertain"
+
+
+class CursorPhase(StrEnum):
+    """步骤恢复游标阶段，持久化在 RunStepSnapshot.state_json["cursor"] 中。"""
+
+    BEFORE_MODEL = "before_model"
+    TOOL_PLANNED = "tool_planned"
+    WAITING = "waiting"
+    CANDIDATE_OUTPUT = "candidate_output"
+    COMPLETED = "completed"
+    TERMINAL = "terminal"

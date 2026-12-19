@@ -14,10 +14,10 @@ import zipfile
 
 from fastapi import UploadFile
 from loguru import logger
-from sqlalchemy import func, or_, select, tuple_
+from sqlalchemy import and_, case, func, or_, select, tuple_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import defer
+from sqlalchemy.orm import aliased, defer
 
 from app.core.custom_exception import CustomException
 from app.core.enums.common import Visibility
@@ -47,14 +47,15 @@ from app.services.artifacts.store import (
 from app.services.auth.approvals import list_approval_tickets
 from app.services.auth.grants import (
     GrantPrincipalContext,
-    authorized_resource_ids_subquery,
     compute_share_scopes,
     list_resource_grants,
     load_effective_grants,
     principal_context_from_actor,
+    public_visibility_filter,
     resolve_principal_context,
     resolve_skill_max_approved_version,
     revoke_all_grants_for_resource,
+    skill_grant_caps_subquery,
 )
 from app.services.auth.hooks import (
     AssetPublicationMeta,
@@ -927,6 +928,10 @@ async def read_skill_file_payload(
     return raw, dict(entry)
 
 
+def _sql_min_int(left: Any, right: Any) -> Any:
+    return case((left < right, left), else_=right)
+
+
 async def list_visible_skills_page(
     db: AsyncSession,
     actor_id: int,
@@ -939,109 +944,168 @@ async def list_visible_skills_page(
     page_size: int = 20,
     actor: RequestActorContext | None = None,
 ) -> dict[str, Any]:
+    """权限过滤后 SQL 分页返回可见 Skill：单谓词共享总数与页内 (id, effective_version)，仅对当前页批量加载详情。"""
     ctx = await _resolve_skill_ctx(db, actor_id, actor=actor)
-    granted_subq = authorized_resource_ids_subquery(ctx, ResourceType.SKILL)
-    conditions = [
-        Skill.is_deleted == 0,
-        Skill.current_version >= 1,
-        or_(
-            Skill.owner_id == actor_id,
-            Skill.id.in_(granted_subq) & Skill.enabled.is_(True) & Skill.published_version.is_not(None),
-        ),
-    ]
+    bind = db.get_bind()
+    dialect_name = bind.dialect.name if bind is not None else "sqlite"
+
+    grant_caps = skill_grant_caps_subquery(ctx, dialect_name=dialect_name)
+    pub_ver = aliased(SkillVersion)
+    eff_ver_row = aliased(SkillVersion)
+
+    published_cap = _sql_min_int(Skill.published_version, Skill.current_version)
+    has_scripts = func.coalesce(pub_ver.has_scripts, False).is_(True)
+    has_tenant_grant = func.coalesce(grant_caps.c.has_tenant_grant, 0) == 1
+    tenant_unbounded = func.coalesce(grant_caps.c.tenant_unbounded, 0) == 1
+    tenant_max_ver = grant_caps.c.tenant_max_ver
+    has_platform_grant = func.coalesce(grant_caps.c.has_platform_grant, 0) == 1
+    platform_unbounded = func.coalesce(grant_caps.c.platform_unbounded, 0) == 1
+    platform_max_ver = grant_caps.c.platform_max_ver
+    has_any_tenant_cfg = func.coalesce(grant_caps.c.has_any_tenant_layer_config, 0) == 1
+
+    tenant_best = case(
+        (and_(has_tenant_grant, ~has_scripts, tenant_unbounded), published_cap),
+        (and_(has_tenant_grant, tenant_max_ver.is_not(None), tenant_max_ver >= 1), _sql_min_int(published_cap, tenant_max_ver)),
+        else_=None,
+    )
+    platform_best = case(
+        (and_(has_platform_grant, ~has_scripts, platform_unbounded), published_cap),
+        (and_(has_platform_grant, platform_max_ver.is_not(None), platform_max_ver >= 1), _sql_min_int(published_cap, platform_max_ver)),
+        else_=None,
+    )
+    platform_final = case(
+        (platform_best.is_(None), None),
+        (~has_any_tenant_cfg, platform_best),
+        (~has_tenant_grant, None),
+        (and_(tenant_max_ver.is_not(None), tenant_max_ver >= 1), _sql_min_int(platform_best, tenant_max_ver)),
+        else_=platform_best,
+    )
+
+    non_owner_eligible = and_(
+        Skill.enabled.is_(True),
+        Skill.published_version.is_not(None),
+        Skill.published_version >= 1,
+    )
+    eff_ver_expr = case(
+        (Skill.owner_id == actor_id, Skill.current_version),
+        (and_(non_owner_eligible, Skill.tenant_id.is_not(None)), tenant_best),
+        (and_(non_owner_eligible, Skill.tenant_id.is_(None)), platform_final),
+        else_=None,
+    )
+
+    visible_base = (
+        select(
+            Skill.id.label("id"),
+            Skill.name.label("name"),
+            Skill.description.label("skill_description"),
+            Skill.category.label("category"),
+            Skill.enabled.label("enabled"),
+            eff_ver_expr.label("eff_ver"),
+        )
+        .select_from(Skill)
+        .outerjoin(
+            pub_ver,
+            and_(pub_ver.skill_id == Skill.id, pub_ver.version == Skill.published_version),
+        )
+        .outerjoin(grant_caps, grant_caps.c.resource_id == Skill.id)
+        .where(
+            Skill.is_deleted == 0,
+            Skill.current_version >= 1,
+            or_(Skill.owner_id == actor_id, non_owner_eligible),
+        )
+        .subquery()
+    )
+
+    conditions: list[Any] = [visible_base.c.eff_ver.is_not(None)]
     if category is not None and category.strip():
-        conditions.append(Skill.category == category.strip())
+        conditions.append(visible_base.c.category == category.strip())
     if enabled is not None:
-        conditions.append(Skill.enabled.is_(enabled))
+        conditions.append(visible_base.c.enabled.is_(enabled))
+    if visibility is not None:
+        conditions.append(
+            public_visibility_filter(
+                ResourceType.SKILL,
+                visible_base.c.id,
+                is_public=(str(visibility) == Visibility.PUBLIC.value),
+            )
+        )
     tokens = _tokenize_query(query)
     if tokens:
+        eff_desc = func.coalesce(eff_ver_row.description, visible_base.c.skill_description, "")
         token_clauses = [
             or_(
-                Skill.name.ilike(f"%{token}%"),
-                Skill.description.ilike(f"%{token}%"),
-                Skill.category.ilike(f"%{token}%"),
+                func.lower(func.coalesce(visible_base.c.name, "")).contains(token, autoescape=True),
+                func.lower(eff_desc).contains(token, autoescape=True),
+                func.lower(func.coalesce(visible_base.c.category, "")).contains(token, autoescape=True),
             )
             for token in tokens
         ]
         conditions.append(or_(*token_clauses))
 
-    all_rows = list((await db.scalars(select(Skill).where(*conditions).order_by(Skill.id.desc()))).all())
-    if not all_rows:
-        return {"items": [], "total": 0, "page": page, "page_size": page_size}
-    all_ids = [item.id for item in all_rows]
-    scopes = await compute_share_scopes(db, resource_type=ResourceType.SKILL, resource_ids=all_ids)
-    pending_map = await _pending_skill_ticket_ids(db, actor)
-    non_owned_ids = [item.id for item in all_rows if item.owner_id != actor_id]
-    grants_by_skill: dict[int, list[Any]] = {}
-    if non_owned_ids:
-        effective_grants = await load_effective_grants(db, ctx, ResourceType.SKILL, non_owned_ids)
-        for grant in effective_grants:
-            grants_by_skill.setdefault(int(grant.resource_id), []).append(grant)
+    filtered_from = visible_base.outerjoin(
+        eff_ver_row,
+        and_(eff_ver_row.skill_id == visible_base.c.id, eff_ver_row.version == visible_base.c.eff_ver),
+    )
 
-    target_pairs: list[tuple[int, int]] = []
-    for item in all_rows:
-        if item.owner_id == actor_id:
-            target_pairs.append((item.id, int(item.current_version)))
-        elif item.published_version is not None and int(item.published_version) >= 1:
-            target_pairs.append((item.id, int(item.published_version)))
-    current_versions = (
+    total = int(
+        await db.scalar(select(func.count(visible_base.c.id)).select_from(filtered_from).where(*conditions)) or 0
+    )
+    offset = max(0, (page - 1) * page_size)
+    if total == 0 or offset >= total:
+        return {"items": [], "total": total, "page": page, "page_size": page_size}
+
+    page_pairs = [
+        (int(sid), int(ver))
+        for sid, ver in (
+            await db.execute(
+                select(visible_base.c.id, visible_base.c.eff_ver)
+                .select_from(filtered_from)
+                .where(*conditions)
+                .order_by(visible_base.c.id.desc())
+                .offset(offset)
+                .limit(page_size)
+            )
+        ).all()
+    ]
+    if not page_pairs:
+        return {"items": [], "total": total, "page": page, "page_size": page_size}
+
+    page_ids = [sid for sid, _ver in page_pairs]
+    skills_map = {
+        int(row.id): row
+        for row in (await db.scalars(select(Skill).where(Skill.id.in_(page_ids)))).all()
+    }
+    versions_rows = (
         await db.scalars(
             select(SkillVersion)
             .options(defer(SkillVersion.manifest))
-            .where(tuple_(SkillVersion.skill_id, SkillVersion.version).in_(list(dict.fromkeys(target_pairs))))
+            .where(tuple_(SkillVersion.skill_id, SkillVersion.version).in_(page_pairs))
         )
-    ).all() if target_pairs else []
-    current_ver_map = {(v.skill_id, v.version): v for v in current_versions}
+    ).all()
+    version_map = {(int(v.skill_id), int(v.version)): v for v in versions_rows}
+    scopes = await compute_share_scopes(db, resource_type=ResourceType.SKILL, resource_ids=page_ids)
+    pending_map = await _pending_skill_ticket_ids(db, actor)
 
-    filtered: list[tuple[Skill, int, str, str]] = []
-    for item in all_rows:
-        vis, share_scope = scopes.get(item.id, (Visibility.PRIVATE.value, "private"))
-        if visibility is not None and vis != str(visibility):
+    items_out: list[dict[str, Any]] = []
+    for sid, eff_ver in page_pairs:
+        item = skills_map.get(sid)
+        if item is None:
             continue
-        if item.owner_id == actor_id:
-            eff_ver: int | None = int(item.current_version)
-        else:
-            if item.published_version is None or int(item.published_version) < 1:
-                continue
-            pub_obj = current_ver_map.get((item.id, int(item.published_version)))
-            eff_ver = await resolve_skill_layered_max_version(
-                db,
-                ctx,
-                item,
-                grants_by_skill.get(item.id, ()),
-                has_scripts=bool(pub_obj.has_scripts) if pub_obj is not None else False,
-            )
-            if eff_ver is None:
-                continue
-        filtered.append((item, eff_ver, vis, share_scope))
-
-    total = len(filtered)
-    page_rows = filtered[(page - 1) * page_size : page * page_size]
-    needed_pairs = [(item.id, eff_ver) for item, eff_ver, _vis, _sc in page_rows if (item.id, eff_ver) not in current_ver_map]
-    if needed_pairs:
-        extra_versions = (
-            await db.scalars(
-                select(SkillVersion)
-                .options(defer(SkillVersion.manifest))
-                .where(tuple_(SkillVersion.skill_id, SkillVersion.version).in_(needed_pairs))
-            )
-        ).all()
-        for v in extra_versions:
-            current_ver_map[(v.skill_id, v.version)] = v
-
-    return {
-        "items": [
+        vis, share_scope = scopes.get(sid, (Visibility.PRIVATE.value, "private"))
+        items_out.append(
             serialize_skill_output(
                 item,
-                current_ver_map.get((item.id, eff_ver)),
+                version_map.get((sid, eff_ver)),
                 readonly=item.owner_id != actor_id,
                 visibility=vis,
                 share_scope=share_scope,
-                pending_ticket_id=pending_map.get(item.id),
+                pending_ticket_id=pending_map.get(sid),
                 actor=actor,
             )
-            for item, eff_ver, vis, share_scope in page_rows
-        ],
+        )
+
+    return {
+        "items": items_out,
         "total": total,
         "page": page,
         "page_size": page_size,

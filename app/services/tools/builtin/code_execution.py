@@ -1,5 +1,6 @@
 import asyncio
 from collections.abc import Sequence
+from dataclasses import replace
 import json
 from typing import Any
 
@@ -10,21 +11,32 @@ from pydantic_ai.tools import Tool
 from pydantic_ai_harness import Shell
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums.tool import BuiltinCapability, RecoveryPolicy, SandboxBackendMode, ToolEffect
+from app.core.enums.tool import BuiltinCapability, RecoveryPolicy, ToolActionDomain, ToolEffect
 from app.core.settings import AppSettings
+from app.core.tenant import TenantScopeMode, get_tenant_scope, tenant_scope
 from app.models.run import AgentRun
 from app.services.artifacts.access import normalize_extra_input_ids
-from app.services.sandbox.contract import SandboxConfigurationError, SandboxExecutionError
-from app.services.tools.builtin.workspace import is_readonly_workspace_run
-from app.services.tools.execution import effective_tool_timeout
-from app.services.tools.registry import (
+from app.services.auth.authorization import resolve_run_policy_facts
+from app.services.auth.delegation import ToolDefinition, ToolPolicyFacts
+from app.services.sandbox.compute import ComputeExecRequest, SandboxConfigurationError, SandboxExecutionError
+from app.services.sandbox.lifecycle import assert_compute_network_deny_satisfied
+from app.services.sandbox.mounts import narrow_code_sandbox_settings
+from app.services.tools.bindings import (
     ToolCatalogEntry,
     ToolContext,
     ToolSourceContext,
     ToolSpec,
+    active_tool_context,
+    build_tool_spec,
     make_native_tool,
     supports_tools,
 )
+from app.services.tools.builtin.workspace import (
+    is_readonly_workspace_run,
+    resolve_effective_sandbox_constraints,
+    resolve_tool_mount_plan,
+)
+from app.services.tools.definitions import effective_tool_timeout
 
 _EXECUTE_PYTHON_ENTRY = ToolCatalogEntry(
     model_name="execute_python",
@@ -84,22 +96,6 @@ def _code_execution_enabled(run: AgentRun, settings: AppSettings) -> bool:
     return settings.code_sandbox.enabled and BuiltinCapability.CODE_EXECUTION.value in (run.agent_builtin_capabilities or ())
 
 
-def _supports_background_commands(context: ToolSourceContext) -> bool:
-    if context.sandbox_manager is not None:
-        backend = getattr(context.sandbox_manager, "backend", None)
-        if backend is not None:
-            explicit = getattr(backend, "supports_background_commands", None)
-            if explicit is not None:
-                return bool(explicit)
-            return getattr(backend, "backend_name", "") != SandboxBackendMode.BWRAP.value
-    mode = (context.settings.code_sandbox.backend or SandboxBackendMode.AUTO).strip().lower()
-    if mode == SandboxBackendMode.BWRAP.value:
-        return False
-    if mode == SandboxBackendMode.AUTO.value and not context.settings.code_sandbox.service_url.strip():
-        return False
-    return True
-
-
 class _ExecutePythonArgs(BaseModel):
     code: str = Field(description="待在会话沙箱中执行的完整 Python 代码（如需跨调用保留中间结果，请写入 /workspace 文件）")
     input_artifact_ids: list[str] | None = Field(
@@ -109,7 +105,12 @@ class _ExecutePythonArgs(BaseModel):
     )
 
 
-def code_execution_tool(context: ToolContext, *, readonly: bool = False) -> Tool[Any]:
+def code_execution_tool(
+    context: ToolContext,
+    *,
+    readonly: bool = False,
+    network_deny: bool | None = None,
+) -> Tool[Any]:
     manager = context.require_sandbox_manager()
 
     async def execute_python(ctx: ToolContext, args: dict[str, Any]) -> str:
@@ -122,6 +123,12 @@ def code_execution_tool(context: ToolContext, *, readonly: bool = False) -> Tool
         except ValueError as exc:
             raise ModelRetry(str(exc)) from None
 
+        bound_ctx = active_tool_context()
+        auth_inv = ctx.runtime.authorized_invocation
+        if auth_inv is None and bound_ctx is not None:
+            auth_inv = bound_ctx.runtime.authorized_invocation
+
+        policy_facts: ToolPolicyFacts | None = None
         async with ctx.sessions() as db:
             if ctx.runtime.active_run_verified:
                 run = await db.get(AgentRun, ctx.run_id)
@@ -132,32 +139,61 @@ def code_execution_tool(context: ToolContext, *, readonly: bool = False) -> Tool
                     db,
                     enabled=lambda current: current.id == ctx.run_id and BuiltinCapability.CODE_EXECUTION.value in (current.agent_builtin_capabilities or ()),
                 )
+            if auth_inv is None:
+                if get_tenant_scope().mode == TenantScopeMode.UNSET:
+                    with tenant_scope(int(run.tenant_id)):
+                        policy_facts = await resolve_run_policy_facts(db, run, settings=active_settings, skip_agent_access=True)
+                else:
+                    policy_facts = await resolve_run_policy_facts(db, run, settings=active_settings, skip_agent_access=True)
+
+        constraints = resolve_effective_sandbox_constraints(
+            settings=active_settings,
+            run=run,
+            authorized_invocation=auth_inv,
+            policy_facts=policy_facts,
+        )
+        effective_cs = narrow_code_sandbox_settings(active_settings.code_sandbox, constraints)
+        effective_settings = replace(active_settings, code_sandbox=effective_cs)
         timeout_seconds = effective_tool_timeout(
             run.tool_timeout_seconds,
             timeout_cap=_code_sandbox_timeout_cap,
-            settings=active_settings,
+            settings=effective_settings,
         )
+        if constraints.timeout_seconds is not None and constraints.timeout_seconds > 0:
+            timeout_seconds = min(timeout_seconds, int(constraints.timeout_seconds))
+
         try:
             handle = await active_manager.acquire_for_run(
                 ctx.sessions,
                 run,
-                active_settings,
+                effective_settings,
                 extra_input_ids=extra_ids,
+                delegation_workspace_mode=constraints.workspace_mode,
             )
         except (SandboxExecutionError, SandboxConfigurationError):
             raise
         except ValueError as exc:
             raise ModelRetry(str(exc)) from None
 
-        is_readonly = is_readonly_workspace_run(run)
+        if effective_cs.enable_network_deny_policy:
+            await assert_compute_network_deny_satisfied(handle.compute)
+
+        is_readonly = is_readonly_workspace_run(run, delegation_workspace_mode=constraints.workspace_mode)
         before_files = (
             {}
             if is_readonly
-            else {item.path: (item.byte_size, item.mtime_ns) for item in await handle.instance.list_files()}
+            else {item.path: (item.byte_size, item.mtime_ns) for item in await handle.storage.list_entries("workspace")}
         )
         try:
             async with asyncio.timeout(timeout_seconds + 5):
-                execution = await handle.instance.exec_python(code, timeout_seconds=timeout_seconds)
+                execution = await handle.compute.execute(
+                    ComputeExecRequest(
+                        language="python",
+                        source=code,
+                        cwd="/workspace",
+                        timeout_seconds=timeout_seconds,
+                    )
+                )
         except (SandboxExecutionError, SandboxConfigurationError):
             raise
         except ValueError as exc:
@@ -165,7 +201,7 @@ def code_execution_tool(context: ToolContext, *, readonly: bool = False) -> Tool
         if is_readonly:
             workspace_changed_files: list[str] = []
         else:
-            after_files = {item.path: (item.byte_size, item.mtime_ns) for item in await handle.instance.list_files()}
+            after_files = {item.path: (item.byte_size, item.mtime_ns) for item in await handle.storage.list_entries("workspace")}
             workspace_changed_files = sorted(rel_path for rel_path, sig in after_files.items() if before_files.get(rel_path) != sig)
 
         payload: dict[str, object] = {
@@ -182,9 +218,14 @@ def code_execution_tool(context: ToolContext, *, readonly: bool = False) -> Tool
             payload["mounted_inputs_total"] = len(handle.mounted_inputs)
         return json.dumps(payload, ensure_ascii=False)
 
+    effective_network_deny = (
+        bool(network_deny)
+        if network_deny is not None
+        else bool(context.settings.code_sandbox.enable_network_deny_policy)
+    )
     network_desc = (
         "无外网沙箱"
-        if context.settings.code_sandbox.enable_network_deny_policy
+        if effective_network_deny
         else "沙箱（遵循部署宿主机网络与 DNS 策略）"
     )
     workspace_tail = (
@@ -216,16 +257,13 @@ class CodeExecutionToolSource:
     )
 
     async def capabilities(self, _db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[AbstractCapability[Any]]:
-        if not supports_tools(context.model) or not _code_execution_enabled(run, context.settings) or is_readonly_workspace_run(run):
+        if not supports_tools(context.model) or not _code_execution_enabled(run, context.settings):
             return ()
-        timeout = float(
-            effective_tool_timeout(
-                run.tool_timeout_seconds,
-                timeout_cap=_code_sandbox_timeout_cap,
-                settings=context.settings,
-            )
-        )
-        shell_entries = _SHELL_TOOL_ENTRIES if _supports_background_commands(context) else (_RUN_COMMAND_ENTRY,)
+        plan = resolve_tool_mount_plan(run, context=context)
+        if not plan.allow_shell_tools:
+            return ()
+        timeout = float(plan.limits.timeout_seconds)
+        shell_entries = _SHELL_TOOL_ENTRIES if plan.allow_background_commands else (_RUN_COMMAND_ENTRY,)
         return (
             Shell(
                 tools=tuple(entry.model_name for entry in shell_entries),
@@ -238,47 +276,62 @@ class CodeExecutionToolSource:
     async def specs(self, _db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
         if not supports_tools(context.model) or not _code_execution_enabled(run, context.settings):
             return ()
-        readonly = is_readonly_workspace_run(run)
+        plan = resolve_tool_mount_plan(run, context=context)
+        readonly = plan.workspace_mount.read_only
         py_effect = (
             ToolEffect.READ
-            if (readonly and context.settings.code_sandbox.enable_network_deny_policy)
+            if (readonly and plan.network_deny)
             else ToolEffect.WRITE
         )
         specs: list[ToolSpec] = [
-            ToolSpec(
-                name=_EXECUTE_PYTHON_ENTRY.model_name,
-                factory=(lambda ctx: code_execution_tool(ctx, readonly=True)) if readonly else code_execution_tool,
+            build_tool_spec(
+                ToolDefinition(
+                    name=_EXECUTE_PYTHON_ENTRY.model_name,
+                    effect=py_effect,
+                    recovery=RecoveryPolicy.SAFE if py_effect == ToolEffect.READ else RecoveryPolicy.MANUAL,
+                    display_name=_EXECUTE_PYTHON_ENTRY.display_name,
+                    prompt_group=_EXECUTE_PYTHON_ENTRY.prompt_group,
+                    timeout_cap=_code_sandbox_timeout_cap,
+                    uses_execution_slot=True,
+                    action_domain=ToolActionDomain.EPHEMERAL_SANDBOX,
+                ),
+                factory=lambda ctx, _ro=readonly, _nd=plan.network_deny: code_execution_tool(
+                    ctx,
+                    readonly=_ro,
+                    network_deny=_nd,
+                ),
                 enabled=lambda current: current.model_id is not None and BuiltinCapability.CODE_EXECUTION.value in (current.agent_builtin_capabilities or ()),
-                requires_approval=False,
-                effect=py_effect,
-                recovery=RecoveryPolicy.IDEMPOTENT,
-                staged=True,
-                display_name=_EXECUTE_PYTHON_ENTRY.display_name,
-                prompt_group=_EXECUTE_PYTHON_ENTRY.prompt_group,
-                timeout_cap=_code_sandbox_timeout_cap,
-                uses_execution_slot=True,
+                run=run,
+                facts=context.policy_facts,
+                resource_type="sandbox",
+                resource_id=run.id,
             ),
         ]
-        if not readonly:
-            shell_entries = _SHELL_TOOL_ENTRIES if _supports_background_commands(context) else (_RUN_COMMAND_ENTRY,)
+        if plan.allow_shell_tools:
+            shell_entries = _SHELL_TOOL_ENTRIES if plan.allow_background_commands else (_RUN_COMMAND_ENTRY,)
             for entry in shell_entries:
                 is_check = entry.model_name == "check_command"
                 specs.append(
-                    ToolSpec(
-                        name=entry.model_name,
+                    build_tool_spec(
+                        ToolDefinition(
+                            name=entry.model_name,
+                            effect=ToolEffect.READ if is_check else ToolEffect.WRITE,
+                            recovery=RecoveryPolicy.SAFE if is_check else RecoveryPolicy.MANUAL,
+                            display_name=entry.display_name,
+                            prompt_group=entry.prompt_group,
+                            timeout_cap=_code_sandbox_timeout_cap,
+                            uses_execution_slot=True,
+                            action_domain=ToolActionDomain.EPHEMERAL_SANDBOX,
+                        ),
                         factory=None,
                         enabled=lambda current: (
                             current.model_id is not None and BuiltinCapability.CODE_EXECUTION.value in (current.agent_builtin_capabilities or ())
                         ),
-                        requires_approval=False,
-                        effect=ToolEffect.READ if is_check else ToolEffect.WRITE,
-                        recovery=RecoveryPolicy.SAFE if is_check else RecoveryPolicy.IDEMPOTENT,
-                        staged=True,
-                        display_name=entry.display_name,
-                        prompt_group=entry.prompt_group,
-                        timeout_cap=_code_sandbox_timeout_cap,
+                        run=run,
+                        facts=context.policy_facts,
+                        resource_type="sandbox",
+                        resource_id=run.id,
                         require_active_on_resolve=False,
-                        uses_execution_slot=True,
                     ),
                 )
         return tuple(specs)

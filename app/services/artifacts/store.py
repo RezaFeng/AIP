@@ -4,14 +4,14 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence, Set as AbstractSet
+from collections.abc import Awaitable, Callable, Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import hashlib
 from pathlib import Path
 import re
 import tempfile
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from botocore.exceptions import BotoCoreError, ClientError
@@ -25,6 +25,7 @@ from app.core.custom_exception import CustomException
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisibility
 from app.core.enums.run import RunEventType, RunState
+from app.core.registry import PluginRegistry
 from app.core.settings import ArtifactStorageSettings
 from app.core.tenant import system_cross_tenant_scope
 import app.db.redis_client as redis_module
@@ -40,6 +41,7 @@ from app.services.artifacts.access import (
 )
 from app.services.artifacts.blob import (
     DEFAULT_BLOB_NAMESPACE,
+    STAGING_BLOB_NAMESPACE,
     BlobError,
     BlobIntegrityError,
     BlobNotFoundError,
@@ -81,9 +83,12 @@ from app.services.artifacts.context import (
     resolve_agent_names,
 )
 from app.services.artifacts.derived import read_paginated_text
-from app.services.runs.hooks import register_run_completion_hook
-from app.services.runs.lifecycle import TERMINAL_STATES, allocate_event_sequences
-from app.services.runs.streaming.bus import notify_run_event
+from app.core.execution import (
+    TERMINAL_STATES,
+    AttemptRef,
+    attempt_fencing_predicates,
+    get_run_event_sink,
+)
 
 ORPHAN_GRACE_SECONDS = 3600
 _PRUNE_REDIS_LOCK_KEY = "yp:lock:artifact_prune"
@@ -176,31 +181,115 @@ async def enforce_owner_quota(
         raise ArtifactQuotaExceededError("文件数量或存储容量超过用户配额")
 
 
+async def _enforce_run_deliverable_limits_in_tx(
+    db: AsyncSession,
+    *,
+    run_id: str,
+    owner_id: int,
+    single_file_bytes: int,
+    add_count: int,
+    add_bytes: int,
+    max_single_bytes: int | None = None,
+    max_total_bytes: int | None = None,
+    max_file_count: int | None = None,
+    exclude_artifact_id: str | None = None,
+) -> None:
+    """在已持配额锁与 AgentRun 行锁的数据库提交事务内，终审租户/主体/委托能力收窄后的交付物单文件、总大小与文件数量配额。"""
+    if max_single_bytes is not None and single_file_bytes > int(max_single_bytes):
+        raise ArtifactQuotaExceededError(f"交付文件超过能力单文件大小配额上限（{int(max_single_bytes)} B）")
+    if max_total_bytes is None and max_file_count is None:
+        return
+    now = shanghai_now(naive=True)
+    conds: list[Any] = [
+        Artifact.run_id == run_id,
+        Artifact.owner_id == owner_id,
+        Artifact.source == ArtifactOrigin.GENERATED,
+        Artifact.visibility == ArtifactVisibility.DELIVERABLE.value,
+        Artifact.state.in_((ArtifactState.READY, ArtifactState.PENDING)),
+        Artifact.status == 1,
+        Artifact.is_deleted == 0,
+        or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
+    ]
+    if exclude_artifact_id is not None:
+        conds.append(Artifact.id != exclude_artifact_id)
+    row = (
+        await db.execute(
+            select(
+                func.count(Artifact.id),
+                func.coalesce(func.sum(Artifact.byte_size), 0),
+            ).where(*conds)
+        )
+    ).one()
+    live_count = int(row[0] or 0)
+    live_bytes = int(row[1] or 0)
+    if max_file_count is not None and live_count + add_count > int(max_file_count):
+        raise ArtifactQuotaExceededError(f"本轮累计交付文件数超过配额上限（上限 {int(max_file_count)} 个）")
+    if max_total_bytes is not None and live_bytes + add_bytes > int(max_total_bytes):
+        raise ArtifactQuotaExceededError(f"本轮累计交付物总大小超过配额上限（上限 {int(max_total_bytes)} B）")
+
+
 async def _cleanup_uncommitted_blob(
     key: str,
     *,
+    namespace: str = DEFAULT_BLOB_NAMESPACE,
     settings: ArtifactStorageSettings | None = None,
 ) -> None:
     try:
-        await delete_blob(key, settings=settings)
+        await delete_blob(key, namespace=namespace, settings=settings)
     except Exception as exc:
         logger.warning("未提交文件的对象清理失败：{}", type(exc).__name__)
 
 
-# ── S3 预签名两阶段直传（init / PUT / complete） ──
+def build_publication_key(
+    filename: str,
+    *,
+    action_id: str | None = None,
+    checkpoint_id: str | None = None,
+    source_path: str | None = None,
+) -> str:
+    """统一显式交付、自动交付与兼容入口的幂等发布键：稳定业务动作 ID / 候选检查点 + 逻辑文件名。"""
+    clean_action = (action_id or "").strip()
+    if clean_action:
+        name_hash = hashlib.sha256(filename.encode("utf-8")).hexdigest()[:32]
+        return f"explicit:{clean_action[:36]}:{name_hash}"
+    clean_ckpt = (checkpoint_id or "").strip()
+    if clean_ckpt:
+        logical = (source_path or filename).strip()
+        logical_hash = hashlib.sha256(logical.encode("utf-8")).hexdigest()[:32]
+        return f"auto:{clean_ckpt[:36]}:{logical_hash}"
+    return "model-file-" + hashlib.sha256(filename.encode("utf-8")).hexdigest()
+
+
+# ── S3 预签名两阶段直传（init 指向可写 staging / complete 校验字节后提交不可变正式对象） ──
 
 
 async def _abort_pending_upload(
     db: AsyncSession,
-    item: Artifact,
+    artifact_id: str,
+    owner_id: int,
     *,
+    staging_key: str,
+    formal_key: str | None = None,
     settings: ArtifactStorageSettings,
 ) -> None:
-    storage_key = item.storage_key
-    item.state = ArtifactState.DELETED
-    item.is_deleted = 1
+    """在统一锁顺序下中止仍处于 PENDING 的上传行并清理暂存/未提交正式对象（绝不伤害已被并发胜者提交的 READY 对象）。"""
+    await _lock_owner_quota(db, owner_id)
+    locked = await db.scalar(
+        select(Artifact)
+        .where(Artifact.id == artifact_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    aborted = False
+    if locked is not None and locked.owner_id == owner_id and locked.state == ArtifactState.PENDING:
+        locked.state = ArtifactState.DELETED
+        locked.is_deleted = 1
+        aborted = True
     await db.commit()
-    await _cleanup_uncommitted_blob(storage_key, settings=settings)
+    if formal_key:
+        await _cleanup_uncommitted_blob(formal_key, namespace=DEFAULT_BLOB_NAMESPACE, settings=settings)
+    if aborted:
+        await _cleanup_uncommitted_blob(staging_key, namespace=STAGING_BLOB_NAMESPACE, settings=settings)
 
 
 async def _init_artifact_upload_core(
@@ -227,7 +316,7 @@ async def _init_artifact_upload_core(
     now = shanghai_now(naive=True)
     expires_at = now + timedelta(seconds=active.upload_presign_ttl_seconds)
     artifact_id = str(uuid4())
-    storage_key = uuid4().hex
+    staging_key = uuid4().hex
     endpoint = (
         active.s3_public_endpoint_url.strip().rstrip("/")
         or public_origin.strip().rstrip("/")
@@ -244,7 +333,7 @@ async def _init_artifact_upload_core(
             media_type=effective_content_type,
             byte_size=byte_size,
             sha256="0" * 64,
-            storage_key=storage_key,
+            storage_key=staging_key,
             source=ArtifactOrigin.UPLOAD,
             state=ArtifactState.PENDING,
             is_deleted=0,
@@ -254,10 +343,11 @@ async def _init_artifact_upload_core(
         db.add(artifact)
         await db.flush()
         upload_url, headers = presign_upload_put(
-            storage_key,
+            staging_key,
             content_type=effective_content_type,
             expires_in=active.upload_presign_ttl_seconds,
             public_endpoint_url=endpoint,
+            namespace=STAGING_BLOB_NAMESPACE,
             settings=active,
         )
         await db.commit()
@@ -291,92 +381,208 @@ async def _complete_artifact_upload_core(
         or item.status != 1
         or item.is_deleted != 0
     ):
+        await db.rollback()
         raise ArtifactNotFoundError("文件不存在")
 
     now = shanghai_now(naive=True)
     if item.state == ArtifactState.READY:
         if item.expires_at is not None and item.expires_at <= now:
+            await db.rollback()
             raise ArtifactNotFoundError("文件不存在")
-        return ArtifactOut.model_validate(item).model_dump(mode="json")
+        payload = ArtifactOut.model_validate(item).model_dump(mode="json")
+        await db.rollback()
+        return payload
     if item.state != ArtifactState.PENDING or (item.expires_at is not None and item.expires_at <= now):
+        await db.rollback()
         raise ArtifactValidationError("上传会话已过期，请重新发起上传")
 
-    limit = upload_limit_for_filename(item.filename, active)
+    staging_key = item.storage_key
+    filename = item.filename
+    # 结束只读快照事务，确保所有暂存读取、字节校验与不可变正式对象写入都在数据库事务外执行
+    await db.rollback()
+
+    limit = upload_limit_for_filename(filename, active)
     try:
-        actual_size = await head_blob(item.storage_key, settings=active)
+        actual_size = await head_blob(staging_key, namespace=STAGING_BLOB_NAMESPACE, settings=active)
     except BlobNotFoundError:
         raise ArtifactValidationError("文件尚未上传至对象存储") from None
     if actual_size <= 0:
-        await _abort_pending_upload(db, item, settings=active)
+        await _abort_pending_upload(db, artifact_id, owner_id, staging_key=staging_key, settings=active)
         raise ArtifactValidationError("文件不能为空")
     if actual_size > limit:
-        await _abort_pending_upload(db, item, settings=active)
+        await _abort_pending_upload(db, artifact_id, owner_id, staging_key=staging_key, settings=active)
         raise ArtifactTooLargeError(f"单个文件超过 {limit / (1024 * 1024):g} MiB")
 
+    formal_key = uuid4().hex
+    formal_uploaded = False
     staged_temp_path: Path | None = None
     try:
         try:
-            staged = await download_blob_to_temp_file(item.storage_key, max_bytes=limit, settings=active)
+            staged = await download_blob_to_temp_file(
+                staging_key,
+                max_bytes=limit,
+                namespace=STAGING_BLOB_NAMESPACE,
+                settings=active,
+            )
         except BlobNotFoundError:
             raise ArtifactValidationError("文件尚未上传至对象存储") from None
         except BlobTooLargeError as exc:
-            await _abort_pending_upload(db, item, settings=active)
+            await _abort_pending_upload(db, artifact_id, owner_id, staging_key=staging_key, settings=active)
             raise ArtifactTooLargeError(str(exc)) from None
 
         staged_temp_path = staged.temp_path
         if staged.byte_size <= 0:
-            await _abort_pending_upload(db, item, settings=active)
+            await _abort_pending_upload(db, artifact_id, owner_id, staging_key=staging_key, settings=active)
             raise ArtifactValidationError("文件不能为空")
 
         try:
             media_type = await asyncio.to_thread(
                 validate_file,
                 staged.temp_path,
-                item.filename,
+                filename,
                 max_image_bytes=image_upload_max_bytes(active),
             )
         except ArtifactError:
-            await _abort_pending_upload(db, item, settings=active)
+            await _abort_pending_upload(db, artifact_id, owner_id, staging_key=staging_key, settings=active)
             raise
+
+        # 按已下载并通过校验的同一份字节提交服务端不可变正式对象（绝不对可变暂存键先验后复制）
+        await commit_temp_blob(
+            staged.temp_path,
+            formal_key,
+            namespace=DEFAULT_BLOB_NAMESPACE,
+            settings=active,
+        )
+        staged_temp_path = None
+        formal_uploaded = True
     finally:
         if staged_temp_path is not None:
             await asyncio.to_thread(staged_temp_path.unlink, True)
 
     if active.retention_days < 1:
+        if formal_uploaded:
+            await _cleanup_uncommitted_blob(formal_key, namespace=DEFAULT_BLOB_NAMESPACE, settings=active)
         raise ArtifactValidationError("文件保留天数必须大于零")
 
-    locked_item = await db.scalar(select(Artifact).where(Artifact.id == artifact_id).with_for_update())
-    if (
-        locked_item is None
-        or locked_item.owner_id != owner_id
-        or locked_item.source != ArtifactOrigin.UPLOAD
-        or locked_item.status != 1
-        or locked_item.is_deleted != 0
-    ):
-        raise ArtifactNotFoundError("文件不存在")
-    if locked_item.state == ArtifactState.READY:
-        return ArtifactOut.model_validate(locked_item).model_dump(mode="json")
-    if locked_item.state != ArtifactState.PENDING:
-        raise ArtifactValidationError("上传会话已过期，请重新发起上传")
-
-    delta_bytes = max(0, staged.byte_size - int(locked_item.byte_size or 0))
+    # 短事务内按统一锁顺序（配额咨询锁 -> Artifact 行锁）复核状态、有效期、归属与配额差额
+    winner_payload: dict[str, Any] | None = None
+    committed = False
     try:
-        await enforce_owner_quota(db, owner_id, add_count=0, add_bytes=delta_bytes, settings=active)
-    except ArtifactQuotaExceededError:
-        await db.rollback()
-        refreshed = await db.get(Artifact, artifact_id)
-        if refreshed is not None and refreshed.state == ArtifactState.PENDING:
-            await _abort_pending_upload(db, refreshed, settings=active)
+        await _lock_owner_quota(db, owner_id)
+        locked_item = await db.scalar(
+            select(Artifact)
+            .where(Artifact.id == artifact_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        commit_now = shanghai_now(naive=True)
+        if (
+            locked_item is None
+            or locked_item.owner_id != owner_id
+            or locked_item.source != ArtifactOrigin.UPLOAD
+            or locked_item.status != 1
+            or locked_item.is_deleted != 0
+        ):
+            await db.rollback()
+            await _cleanup_uncommitted_blob(formal_key, namespace=DEFAULT_BLOB_NAMESPACE, settings=active)
+            raise ArtifactNotFoundError("文件不存在")
+
+        # 并发 complete 失败者复用已提交结果，绝不重复扣费，也绝不删除胜者的正式对象
+        if locked_item.state == ArtifactState.READY:
+            winner_payload = ArtifactOut.model_validate(locked_item).model_dump(mode="json")
+            winner_key = locked_item.storage_key
+            await db.rollback()
+            if formal_uploaded and formal_key != winner_key:
+                await _cleanup_uncommitted_blob(formal_key, namespace=DEFAULT_BLOB_NAMESPACE, settings=active)
+            return winner_payload
+
+        if locked_item.state != ArtifactState.PENDING or (
+            locked_item.expires_at is not None and locked_item.expires_at <= commit_now
+        ):
+            await db.rollback()
+            if formal_uploaded:
+                await _cleanup_uncommitted_blob(formal_key, namespace=DEFAULT_BLOB_NAMESPACE, settings=active)
+            raise ArtifactValidationError("上传会话已过期，请重新发起上传")
+
+        delta_bytes = max(0, staged.byte_size - int(locked_item.byte_size or 0))
+        if delta_bytes > 0:
+            try:
+                await enforce_owner_quota(db, owner_id, add_count=0, add_bytes=delta_bytes, settings=active)
+            except ArtifactQuotaExceededError:
+                await db.rollback()
+                await _abort_pending_upload(
+                    db,
+                    artifact_id,
+                    owner_id,
+                    staging_key=staging_key,
+                    formal_key=formal_key if formal_uploaded else None,
+                    settings=active,
+                )
+                raise
+
+        cas_result = await db.execute(
+            update(Artifact)
+            .where(
+                Artifact.id == artifact_id,
+                Artifact.owner_id == owner_id,
+                Artifact.state == ArtifactState.PENDING,
+                Artifact.is_deleted == 0,
+            )
+            .values(
+                storage_key=formal_key,
+                byte_size=staged.byte_size,
+                sha256=staged.sha256,
+                media_type=media_type,
+                state=ArtifactState.READY,
+                expires_at=commit_now + timedelta(days=active.retention_days),
+                update_time=commit_now,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        if cas_result.rowcount != 1:
+            await db.rollback()
+            raced = await db.scalar(
+                select(Artifact)
+                .where(Artifact.id == artifact_id)
+                .execution_options(populate_existing=True)
+            )
+            if (
+                raced is not None
+                and raced.owner_id == owner_id
+                and raced.state == ArtifactState.READY
+                and raced.is_deleted == 0
+                and raced.status == 1
+            ):
+                winner_payload = ArtifactOut.model_validate(raced).model_dump(mode="json")
+                winner_key = raced.storage_key
+                await db.rollback()
+                if formal_uploaded and formal_key != winner_key:
+                    await _cleanup_uncommitted_blob(formal_key, namespace=DEFAULT_BLOB_NAMESPACE, settings=active)
+                return winner_payload
+            if formal_uploaded:
+                await _cleanup_uncommitted_blob(formal_key, namespace=DEFAULT_BLOB_NAMESPACE, settings=active)
+            raise ArtifactValidationError("上传会话已过期，请重新发起上传")
+
+        await db.commit()
+        committed = True
+    except BaseException:
+        if not committed and winner_payload is None:
+            await db.rollback()
+            if formal_uploaded:
+                await _cleanup_uncommitted_blob(formal_key, namespace=DEFAULT_BLOB_NAMESPACE, settings=active)
         raise
 
-    locked_item.byte_size = staged.byte_size
-    locked_item.sha256 = staged.sha256
-    locked_item.media_type = media_type
-    locked_item.state = ArtifactState.READY
-    locked_item.expires_at = shanghai_now(naive=True) + timedelta(days=active.retention_days)
-    await db.commit()
-    await db.refresh(locked_item)
-    return ArtifactOut.model_validate(locked_item).model_dump(mode="json")
+    committed_item = await db.scalar(
+        select(Artifact)
+        .where(Artifact.id == artifact_id)
+        .execution_options(populate_existing=True)
+    )
+    assert committed_item is not None
+    winner_payload = ArtifactOut.model_validate(committed_item).model_dump(mode="json")
+
+    # 提交后尽力清理暂存对象（若此时崩溃或失败，可重入 GC 将回收未被引用的 staging 对象）
+    await _cleanup_uncommitted_blob(staging_key, namespace=STAGING_BLOB_NAMESPACE, settings=active)
+    return winner_payload
 
 
 # ── 薄路由门面（HTTP v1/v2 共用） ──
@@ -1035,6 +1241,47 @@ async def list_published_deliverable_digests(
     return {(row.source_path, row.sha256) for row in rows if row.source_path and row.sha256}
 
 
+async def list_run_ready_deliverables_by_source(
+    db: AsyncSession,
+    *,
+    run_id: str,
+    owner_id: int,
+) -> dict[tuple[str, str], dict[str, Any]]:
+    """查询本轮已显式发布为 READY 的交付物 (source_path, sha256) -> 句柄映射，供自动收尾幂等复用。"""
+    now = shanghai_now(naive=True)
+    rows = list(
+        (
+            await db.scalars(
+                select(Artifact)
+                .where(
+                    Artifact.run_id == run_id,
+                    Artifact.owner_id == owner_id,
+                    Artifact.source == ArtifactOrigin.GENERATED,
+                    Artifact.state == ArtifactState.READY,
+                    Artifact.visibility == ArtifactVisibility.DELIVERABLE.value,
+                    Artifact.source_path.is_not(None),
+                    Artifact.status == 1,
+                    Artifact.is_deleted == 0,
+                    or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
+                )
+                .order_by(Artifact.create_time.asc(), Artifact.id.asc())
+            )
+        ).all()
+    )
+    result: dict[tuple[str, str], dict[str, Any]] = {}
+    for art in rows:
+        if art.source_path and art.sha256:
+            result[(art.source_path, art.sha256)] = {
+                "artifact_id": art.id,
+                "filename": art.filename,
+                "media_type": art.media_type,
+                "byte_size": int(art.byte_size or 0),
+                "visibility": art.visibility or ArtifactVisibility.DELIVERABLE.value,
+                "source_path": art.source_path,
+            }
+    return result
+
+
 async def _stage_generated_artifact_core(
     sessions: async_sessionmaker[AsyncSession],
     run_id: str,
@@ -1050,16 +1297,31 @@ async def _stage_generated_artifact_core(
     replace_pending: bool = False,
     visibility: ArtifactVisibility = ArtifactVisibility.DELIVERABLE,
     source_path: str | None = None,
+    action_id: str | None = None,
+    checkpoint_id: str | None = None,
+    expected_lease_epoch: int | None = None,
+    max_single_bytes: int | None = None,
+    max_total_bytes: int | None = None,
+    max_file_count: int | None = None,
     settings: ArtifactStorageSettings | None = None,
     redis_enabled: bool = False,
 ) -> Artifact:
     active = settings if settings is not None else ArtifactStorageSettings()
     limit = generated_max_bytes(active)
+    if max_single_bytes is not None:
+        limit = min(limit, max(0, int(max_single_bytes)))
     if not is_generated_filename_allowed(filename) or len(filename) > 120:
         raise ArtifactValidationError("生成文件格式不支持或文件名超过 120 字符")
     if byte_size <= 0 or byte_size > limit:
+        if max_single_bytes is not None and byte_size > max(0, int(max_single_bytes)):
+            raise ArtifactQuotaExceededError(f"交付文件超过单文件大小配额上限（{int(max_single_bytes)} B）")
         raise ArtifactValidationError(f"生成文件为空或超过 {limit // (1024 * 1024)} MiB")
-    publication_key = "model-file-" + hashlib.sha256(filename.encode("utf-8")).hexdigest()
+    publication_key = build_publication_key(
+        filename,
+        action_id=action_id,
+        checkpoint_id=checkpoint_id,
+        source_path=source_path,
+    )
     immediate_ready = publish_ready
 
     async def existing_artifact() -> Artifact | None:
@@ -1082,7 +1344,7 @@ async def _stage_generated_artifact_core(
         if (
             existing.sha256 == digest
             and existing.filename == filename
-            and existing.state == target_state
+            and (existing.state == target_state or (not immediate_ready and existing.state == ArtifactState.READY))
             and existing.visibility == visibility.value
             and (source_path is None or existing.source_path == source_path)
         ):
@@ -1096,6 +1358,7 @@ async def _stage_generated_artifact_core(
 
     key = uuid4().hex
     remote_attempted = False
+    committed = False
     try:
         try:
             media_type = await asyncio.to_thread(validate_file, source_file_path, filename, generated=True)
@@ -1111,46 +1374,101 @@ async def _stage_generated_artifact_core(
         published_sequence = None
         replaced_storage_key = None
         async with sessions.begin() as db:
+            # 统一锁顺序：配额咨询锁 -> AgentRun 行锁 -> Artifact 行锁
+            await _lock_owner_quota(db, owner_id)
             run = await db.scalar(select(AgentRun).where(AgentRun.id == run_id).with_for_update())
             now = shanghai_now(naive=True)
             if (
                 run is None
+                or run.tenant_id is None
                 or run.owner_id != owner_id
                 or run.state != RunState.RUNNING
                 or run.lease_token != lease_token
+                or (expected_lease_epoch is not None and int(run.lease_epoch or 0) != expected_lease_epoch)
             ):
                 raise ArtifactValidationError("运行授权已失效")
-            current_existing = (
-                await db.scalar(select(Artifact).where(Artifact.run_id == run_id, Artifact.publication_key == publication_key).with_for_update())
-                if replace_pending
-                else None
+            fenced_epoch = int(expected_lease_epoch) if expected_lease_epoch is not None else int(run.lease_epoch or 0)
+            fenced_attempt = AttemptRef(
+                tenant_id=int(run.tenant_id),
+                run_id=run.id,
+                worker_id=run.worker_id,
+                epoch=fenced_epoch,
+                token=lease_token,
+            )
+            current_existing = await db.scalar(
+                select(Artifact)
+                .where(Artifact.run_id == run_id, Artifact.publication_key == publication_key)
+                .with_for_update()
             )
             if current_existing is not None:
                 if (
-                    current_existing.owner_id != owner_id
-                    or current_existing.state != ArtifactState.PENDING
-                    or current_existing.filename != filename
-                    or current_existing.is_deleted != 0
-                    or current_existing.status != 1
+                    current_existing.owner_id == owner_id
+                    and current_existing.is_deleted == 0
+                    and current_existing.status == 1
+                    and current_existing.sha256 == digest
+                    and current_existing.filename == filename
+                    and (
+                        current_existing.state == target_state
+                        or (not immediate_ready and current_existing.state == ArtifactState.READY)
+                    )
+                    and current_existing.visibility == visibility.value
                 ):
+                    # 并发重入胜者已提交：复用胜者结果并清理己方未提交对象
+                    replaced_storage_key = key
+                    artifact = current_existing
+                elif (
+                    replace_pending
+                    and current_existing.owner_id == owner_id
+                    and current_existing.state == ArtifactState.PENDING
+                    and target_state == ArtifactState.PENDING
+                    and current_existing.filename == filename
+                    and current_existing.is_deleted == 0
+                    and current_existing.status == 1
+                ):
+                    delta_bytes = byte_size - current_existing.byte_size
+                    if delta_bytes > 0:
+                        await enforce_owner_quota(db, owner_id, add_count=0, add_bytes=delta_bytes, settings=active)
+                    if visibility == ArtifactVisibility.DELIVERABLE:
+                        await _enforce_run_deliverable_limits_in_tx(
+                            db,
+                            run_id=run_id,
+                            owner_id=owner_id,
+                            single_file_bytes=byte_size,
+                            add_count=0,
+                            add_bytes=byte_size,
+                            max_single_bytes=max_single_bytes,
+                            max_total_bytes=max_total_bytes,
+                            max_file_count=max_file_count,
+                            exclude_artifact_id=current_existing.id,
+                        )
+                    replaced_storage_key = current_existing.storage_key
+                    current_existing.media_type = media_type
+                    current_existing.byte_size = byte_size
+                    current_existing.sha256 = digest
+                    current_existing.storage_key = key
+                    current_existing.visibility = visibility.value
+                    if source_path is not None:
+                        current_existing.source_path = source_path
+                    current_existing.expires_at = now + timedelta(hours=1)
+                    artifact = current_existing
+                else:
                     raise ArtifactValidationError("同名生成文件内容冲突")
-                delta_bytes = byte_size - current_existing.byte_size
-                if delta_bytes > 0:
-                    await enforce_owner_quota(db, owner_id, add_count=0, add_bytes=delta_bytes, settings=active)
-                replaced_storage_key = current_existing.storage_key
-                current_existing.media_type = media_type
-                current_existing.byte_size = byte_size
-                current_existing.sha256 = digest
-                current_existing.storage_key = key
-                current_existing.visibility = visibility.value
-                if source_path is not None:
-                    current_existing.source_path = source_path
-                current_existing.expires_at = now + timedelta(hours=1)
-                artifact = current_existing
             else:
                 if publish_ready and active.retention_days < 1:
                     raise ArtifactValidationError("文件保留期限配置不允许继续保存")
                 await enforce_owner_quota(db, owner_id, add_count=1, add_bytes=byte_size, settings=active)
+                if visibility == ArtifactVisibility.DELIVERABLE:
+                    await _enforce_run_deliverable_limits_in_tx(
+                        db,
+                        run_id=run_id,
+                        owner_id=owner_id,
+                        single_file_bytes=byte_size,
+                        add_count=1,
+                        add_bytes=byte_size,
+                        max_single_bytes=max_single_bytes,
+                        max_total_bytes=max_total_bytes,
+                        max_file_count=max_file_count,
+                    )
                 artifact = Artifact(
                     id=str(uuid4()),
                     owner_id=owner_id,
@@ -1171,47 +1489,48 @@ async def _stage_generated_artifact_core(
                 )
                 db.add(artifact)
                 await db.flush()
-            if immediate_ready:
-                updated = await db.execute(
-                    update(AgentRun)
-                    .where(
-                        AgentRun.id == run_id,
-                        AgentRun.state == RunState.RUNNING,
-                        AgentRun.lease_token == lease_token,
-                        AgentRun.version == run.version,
+                if immediate_ready:
+                    updated = await db.execute(
+                        update(AgentRun)
+                        .where(
+                            *attempt_fencing_predicates(AgentRun, fenced_attempt),
+                            AgentRun.state == RunState.RUNNING,
+                            AgentRun.version == run.version,
+                        )
+                        .values(version=run.version + 1)
+                        .execution_options(synchronize_session=False)
                     )
-                    .values(version=run.version + 1)
-                    .execution_options(synchronize_session=False)
-                )
-                if updated.rowcount != 1:
-                    raise ArtifactValidationError("运行或结果发布竞争，交付物尚未发布")
-                published_sequence = await allocate_event_sequences(db, run_id, 1)
-                db.add(
-                    AgentRunEvent(
-                        run_id=run_id,
-                        sequence=published_sequence,
-                        protocol_version=1,
-                        event_type=RunEventType.ARTIFACT_PUBLISHED,
-                        state=RunState.RUNNING,
-                        artifact_id=artifact.id,
+                    if updated.rowcount != 1:
+                        raise ArtifactValidationError("运行或结果发布竞争，交付物尚未发布")
+                    published_sequence = await get_run_event_sink().allocate_event_sequences(db, run_id, 1)
+                    db.add(
+                        AgentRunEvent(
+                            run_id=run_id,
+                            sequence=published_sequence,
+                            protocol_version=1,
+                            event_type=RunEventType.ARTIFACT_PUBLISHED,
+                            state=RunState.RUNNING,
+                            artifact_id=artifact.id,
+                        )
                     )
-                )
-        if replaced_storage_key is not None and replaced_storage_key != key:
-            await _cleanup_uncommitted_blob(replaced_storage_key, settings=active)
-        if published_sequence is not None:
-            await notify_run_event(run_id, published_sequence, redis_enabled=redis_enabled)
-        return artifact
+        committed = True
     except IntegrityError:
-        if remote_attempted:
+        if remote_attempted and not committed:
             await _cleanup_uncommitted_blob(key, settings=active)
         existing = await existing_artifact()
         if existing is not None and existing.sha256 == digest and existing.filename == filename and existing.state == target_state:
             return existing
         raise ArtifactValidationError("同名生成文件内容冲突") from None
     except BaseException:
-        if remote_attempted:
+        if remote_attempted and not committed:
             await _cleanup_uncommitted_blob(key, settings=active)
         raise
+
+    if replaced_storage_key is not None and replaced_storage_key != artifact.storage_key:
+        await _cleanup_uncommitted_blob(replaced_storage_key, settings=active)
+    if published_sequence is not None:
+        await get_run_event_sink().notify_run_event(run_id, published_sequence, redis_enabled=redis_enabled)
+    return artifact
 
 
 async def stage_generated_artifact(
@@ -1226,12 +1545,22 @@ async def stage_generated_artifact(
     replace_pending: bool = False,
     visibility: ArtifactVisibility = ArtifactVisibility.DELIVERABLE,
     source_path: str | None = None,
+    action_id: str | None = None,
+    checkpoint_id: str | None = None,
+    expected_lease_epoch: int | None = None,
+    max_single_bytes: int | None = None,
+    max_total_bytes: int | None = None,
+    max_file_count: int | None = None,
     settings: ArtifactStorageSettings | None = None,
     redis_enabled: bool = False,
 ) -> Artifact:
     active = settings if settings is not None else ArtifactStorageSettings()
     limit = generated_max_bytes(active)
+    if max_single_bytes is not None:
+        limit = min(limit, max(0, int(max_single_bytes)))
     if not data or len(data) > limit:
+        if max_single_bytes is not None and len(data) > max(0, int(max_single_bytes)):
+            raise ArtifactQuotaExceededError(f"交付文件超过单文件大小配额上限（{int(max_single_bytes)} B）")
         raise ArtifactValidationError(f"生成文件为空或超过 {limit // (1024 * 1024)} MiB")
     digest = hashlib.sha256(data).hexdigest()
 
@@ -1261,6 +1590,12 @@ async def stage_generated_artifact(
             replace_pending=replace_pending,
             visibility=visibility,
             source_path=source_path,
+            action_id=action_id,
+            checkpoint_id=checkpoint_id,
+            expected_lease_epoch=expected_lease_epoch,
+            max_single_bytes=max_single_bytes,
+            max_total_bytes=max_total_bytes,
+            max_file_count=max_file_count,
             settings=active,
             redis_enabled=redis_enabled,
         )
@@ -1281,7 +1616,13 @@ async def stage_generated_artifact_from_path(
     replace_pending: bool = False,
     visibility: ArtifactVisibility = ArtifactVisibility.DELIVERABLE,
     source_path: str | None = None,
+    action_id: str | None = None,
+    checkpoint_id: str | None = None,
+    expected_lease_epoch: int | None = None,
     precomputed_stat: tuple[int, str] | None = None,
+    max_single_bytes: int | None = None,
+    max_total_bytes: int | None = None,
+    max_file_count: int | None = None,
     settings: ArtifactStorageSettings | None = None,
     redis_enabled: bool = False,
 ) -> Artifact:
@@ -1290,13 +1631,19 @@ async def stage_generated_artifact_from_path(
     if file_path.is_symlink() or not file_path.is_file():
         raise ArtifactValidationError("交付文件不存在或不是常规文件")
     limit = generated_max_bytes(active)
+    if max_single_bytes is not None:
+        limit = min(limit, max(0, int(max_single_bytes)))
     if precomputed_stat is not None:
         byte_size, digest = precomputed_stat
         if byte_size <= 0 or byte_size > limit:
+            if max_single_bytes is not None and byte_size > max(0, int(max_single_bytes)):
+                raise ArtifactQuotaExceededError(f"交付文件超过单文件大小配额上限（{int(max_single_bytes)} B）")
             raise ArtifactValidationError(f"生成文件为空或超过 {limit // (1024 * 1024)} MiB")
     else:
         stat_size = file_path.stat().st_size
         if stat_size <= 0 or stat_size > limit:
+            if max_single_bytes is not None and stat_size > max(0, int(max_single_bytes)):
+                raise ArtifactQuotaExceededError(f"交付文件超过单文件大小配额上限（{int(max_single_bytes)} B）")
             raise ArtifactValidationError(f"生成文件为空或超过 {limit // (1024 * 1024)} MiB")
         byte_size, digest = await asyncio.to_thread(_hash_and_stat_file, file_path)
     return await _stage_generated_artifact_core(
@@ -1313,6 +1660,12 @@ async def stage_generated_artifact_from_path(
         replace_pending=replace_pending,
         visibility=visibility,
         source_path=source_path,
+        action_id=action_id,
+        checkpoint_id=checkpoint_id,
+        expected_lease_epoch=expected_lease_epoch,
+        max_single_bytes=max_single_bytes,
+        max_total_bytes=max_total_bytes,
+        max_file_count=max_file_count,
         settings=active,
         redis_enabled=redis_enabled,
     )
@@ -1612,6 +1965,96 @@ async def save_deliverable_text(
     }
 
 
+async def save_inbox_overflow_artifact(
+    db: AsyncSession,
+    *,
+    event_id: str,
+    owner_id: int,
+    text: str,
+    run_id: str | None = None,
+    existing_artifact_id: str | None = None,
+    filename: str | None = None,
+    settings: ArtifactStorageSettings | None = None,
+) -> dict[str, Any]:
+    """将超大单条收件箱事件完整载荷幂等落盘为不可变只读产物，供主运行按需检索全文。"""
+    active = settings if settings is not None else ArtifactStorageSettings()
+    if existing_artifact_id:
+        found = await db.scalar(
+            select(Artifact).where(
+                Artifact.id == existing_artifact_id,
+                Artifact.owner_id == owner_id,
+                Artifact.state == ArtifactState.READY,
+                Artifact.is_deleted == 0,
+            )
+        )
+        if found is not None:
+            return {
+                "artifact_id": found.id,
+                "filename": found.filename,
+                "media_type": found.media_type,
+                "byte_size": int(found.byte_size or 0),
+                "visibility": found.visibility or ArtifactVisibility.INTERNAL.value,
+            }
+    clean_name = (filename or f"inbox-event-{event_id[:12]}.md").strip()[:255]
+    publication_key = "inbox-overflow-" + hashlib.sha256(str(event_id).encode("utf-8")).hexdigest()[:48]
+    if run_id is not None:
+        by_pub = await db.scalar(
+            select(Artifact).where(
+                Artifact.run_id == run_id,
+                Artifact.publication_key == publication_key,
+                Artifact.is_deleted == 0,
+            )
+        )
+        if by_pub is not None:
+            return {
+                "artifact_id": by_pub.id,
+                "filename": by_pub.filename,
+                "media_type": by_pub.media_type,
+                "byte_size": int(by_pub.byte_size or 0),
+                "visibility": by_pub.visibility or ArtifactVisibility.INTERNAL.value,
+            }
+    limit = generated_max_bytes(active)
+    data = text.encode("utf-8")
+    if not data or len(data) > limit:
+        raise ArtifactValidationError(f"收件箱事件转存文本为空或超过 {limit // (1024 * 1024)} MiB")
+    digest = hashlib.sha256(data).hexdigest()
+    key = uuid4().hex
+    try:
+        await write_bytes_blob(key, data, settings=active)
+        async with db.begin_nested():
+            await enforce_owner_quota(db, owner_id, add_count=1, add_bytes=len(data), settings=active)
+            now = shanghai_now(naive=True)
+            artifact = Artifact(
+                id=str(uuid4()),
+                owner_id=owner_id,
+                run_id=run_id,
+                publication_key=publication_key,
+                filename=clean_name,
+                media_type="text/markdown",
+                byte_size=len(data),
+                sha256=digest,
+                storage_key=key,
+                source=ArtifactOrigin.GENERATED,
+                visibility=ArtifactVisibility.INTERNAL.value,
+                state=ArtifactState.READY,
+                expires_at=now + timedelta(days=max(1, active.retention_days)),
+                is_deleted=0,
+                status=1,
+            )
+            db.add(artifact)
+            await db.flush()
+    except BaseException:
+        await _cleanup_uncommitted_blob(key, settings=active)
+        raise
+    return {
+        "artifact_id": artifact.id,
+        "filename": artifact.filename,
+        "media_type": artifact.media_type,
+        "byte_size": int(artifact.byte_size or 0),
+        "visibility": artifact.visibility or ArtifactVisibility.INTERNAL.value,
+    }
+
+
 # ── Run 完成原子晋升钩子（彻底解除 runs/lifecycle -> Artifact 侵入） ──
 
 
@@ -1622,21 +2065,85 @@ async def promote_pending_run_artifacts(
     *,
     artifact_settings: ArtifactStorageSettings | None = None,
 ) -> None:
-    pending = (
-        await db.scalars(
-            select(Artifact)
-            .where(Artifact.run_id == run.id, Artifact.source == ArtifactOrigin.GENERATED, Artifact.state == ArtifactState.PENDING)
-            .order_by(Artifact.create_time, Artifact.id),
-        )
-    ).all()
+    pending = list(
+        (
+            await db.scalars(
+                select(Artifact)
+                .where(
+                    Artifact.run_id == run.id,
+                    Artifact.source == ArtifactOrigin.GENERATED,
+                    Artifact.state == ArtifactState.PENDING,
+                    Artifact.is_deleted == 0,
+                )
+                .order_by(Artifact.create_time, Artifact.id),
+            )
+        ).all()
+    )
     if not pending:
         return
     retention_days = (artifact_settings or ArtifactStorageSettings()).retention_days
     if retention_days < 1:
         raise ValueError("文件保留天数必须大于零")
+
+    ready_filenames = {
+        str(name)
+        for name in (
+            await db.scalars(
+                select(Artifact.filename).where(
+                    Artifact.run_id == run.id,
+                    Artifact.source == ArtifactOrigin.GENERATED,
+                    Artifact.state == ArtifactState.READY,
+                    Artifact.is_deleted == 0,
+                )
+            )
+        ).all()
+        if name
+    }
+
+    winning_auto_prefix = f"auto:{run.checkpoint_id[:36]}:" if run.checkpoint_id else None
+    canonical_pending: list[Artifact] = []
+    legacy_pending: list[Artifact] = []
+    superseded: list[Artifact] = []
+
+    for artifact in pending:
+        pub_key = str(artifact.publication_key or "")
+        if pub_key.startswith("auto:"):
+            if winning_auto_prefix is not None and not pub_key.startswith(winning_auto_prefix):
+                superseded.append(artifact)
+            else:
+                canonical_pending.append(artifact)
+        elif pub_key.startswith("model-file-"):
+            legacy_pending.append(artifact)
+        else:
+            canonical_pending.append(artifact)
+
+    covered_filenames = set(ready_filenames) | {str(a.filename) for a in canonical_pending if a.filename}
+    to_promote: list[Artifact] = list(canonical_pending)
+
+    # 跨版本兼容排空：旧格式 model-file-* PENDING 若已被规范 auto:/explicit: 或既有 READY 同名交付物覆盖，一律作废不重复晋升；
+    # 若无规范副本则按文件名去重保留最新一条晋升，绝不无差别晋升双份 READY 交付物。
+    legacy_by_name: dict[str, list[Artifact]] = {}
+    for artifact in legacy_pending:
+        fname = str(artifact.filename or "")
+        if fname and fname in covered_filenames:
+            superseded.append(artifact)
+        else:
+            legacy_by_name.setdefault(fname, []).append(artifact)
+    for group in legacy_by_name.values():
+        superseded.extend(group[:-1])
+        to_promote.append(group[-1])
+
+    for stale in superseded:
+        stale.state = ArtifactState.DELETED
+        stale.is_deleted = 1
+
+    if not to_promote:
+        await db.flush()
+        return
+
     expires_at = completed_at + timedelta(days=retention_days)
-    start_seq = await allocate_event_sequences(db, run.id, len(pending))
-    for offset, artifact in enumerate(pending):
+    start_seq = await get_run_event_sink().allocate_event_sequences(db, run.id, len(to_promote))
+    for offset, artifact in enumerate(to_promote):
         artifact.state = ArtifactState.READY
         artifact.expires_at = expires_at
         db.add(
@@ -1653,7 +2160,144 @@ async def promote_pending_run_artifacts(
 
 
 def register_artifact_plugins() -> None:
-    register_run_completion_hook("artifacts_promotion", promote_pending_run_artifacts)
+    """交付物领域钩子在 composition 层通过 register_run_completion_hook 单向装配，本入口保留幂等契约。"""
+    return None
+
+
+# ── 项目与空间共用文件版本演进、有效字节预算与跨域持久引用保留策略（Stage 3D 单一真相源） ──
+
+
+@dataclass(frozen=True, slots=True)
+class FileVersionEntry:
+    """项目文件或空间文件的不可变版本链快照条目（纯领域输入）。"""
+
+    id: str
+    artifact_id: str
+    filename: str
+    version_no: int
+    is_latest: bool
+    byte_size: int
+    removed: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class FileVersionArchivePlan:
+    """同名文件归档/绑定纯计算决策（保证单调版本号、唯一 is_latest 与幂等去重）。"""
+
+    action: Literal["noop", "promote_existing", "restore_existing", "insert_new"]
+    target_id: str | None
+    demote_ids: tuple[str, ...]
+    next_version_no: int
+
+
+def plan_file_version_archive(
+    existing_entries: Sequence[FileVersionEntry],
+    *,
+    artifact_id: str,
+    filename: str,
+    reuse_removed_row: bool = True,
+) -> FileVersionArchivePlan:
+    """纯函数：计算归档指定 artifact_id/filename 时的版本演进计划。"""
+    same_artifact = [entry for entry in existing_entries if entry.artifact_id == artifact_id]
+    active_same_artifact = next((entry for entry in same_artifact if not entry.removed), None)
+    if active_same_artifact is not None:
+        if active_same_artifact.is_latest:
+            return FileVersionArchivePlan(
+                action="noop",
+                target_id=active_same_artifact.id,
+                demote_ids=(),
+                next_version_no=active_same_artifact.version_no,
+            )
+        same_name_rows = [entry for entry in existing_entries if entry.filename == active_same_artifact.filename]
+        max_ver = max((entry.version_no for entry in same_name_rows), default=0)
+        demote = tuple(
+            entry.id
+            for entry in same_name_rows
+            if entry.is_latest and not entry.removed and entry.id != active_same_artifact.id
+        )
+        return FileVersionArchivePlan(
+            action="promote_existing",
+            target_id=active_same_artifact.id,
+            demote_ids=demote,
+            next_version_no=max_ver + 1,
+        )
+
+    removed_same_artifact = next((entry for entry in same_artifact if entry.removed), None) if reuse_removed_row else None
+    same_name_rows = [entry for entry in existing_entries if entry.filename == filename]
+    max_ver = max((entry.version_no for entry in same_name_rows), default=0)
+    demote = tuple(entry.id for entry in same_name_rows if entry.is_latest and not entry.removed)
+    if removed_same_artifact is not None:
+        return FileVersionArchivePlan(
+            action="restore_existing",
+            target_id=removed_same_artifact.id,
+            demote_ids=demote,
+            next_version_no=max_ver + 1,
+        )
+    return FileVersionArchivePlan(
+        action="insert_new",
+        target_id=None,
+        demote_ids=demote,
+        next_version_no=max_ver + 1,
+    )
+
+
+def plan_file_version_remove(
+    existing_entries: Sequence[FileVersionEntry],
+    *,
+    target_id: str,
+) -> str | None:
+    """纯函数：移除目标版本后，若其为当前最新版本则选出应回退为 is_latest 的上一有效版本 ID。"""
+    target = next((entry for entry in existing_entries if entry.id == target_id and not entry.removed), None)
+    if target is None or not target.is_latest:
+        return None
+    candidates = [
+        entry
+        for entry in existing_entries
+        if entry.filename == target.filename and entry.id != target.id and not entry.removed
+    ]
+    if not candidates:
+        return None
+    candidates.sort(key=lambda entry: (entry.version_no, entry.id), reverse=True)
+    return candidates[0].id
+
+
+def compute_effective_latest_bytes(
+    active_latest_by_filename: Mapping[str, int],
+    incoming_by_filename: Mapping[str, int],
+) -> int:
+    """纯函数：计算同名覆盖/归档/挂载后的有效最新版本总字节预算。"""
+    merged: dict[str, int] = {name: max(0, int(size)) for name, size in active_latest_by_filename.items()}
+    for name, size in incoming_by_filename.items():
+        merged[name] = max(0, int(size))
+    return sum(merged.values())
+
+
+ArtifactRetentionReferenceProvider = Callable[[AsyncSession, Sequence[str]], Awaitable[set[str]]]
+_ARTIFACT_RETENTION_PROVIDERS: PluginRegistry[str, ArtifactRetentionReferenceProvider] = PluginRegistry(
+    "artifacts.store.retention_providers"
+)
+
+
+def register_artifact_retention_provider(name: str, provider: ArtifactRetentionReferenceProvider) -> None:
+    """注册跨域持久引用提供方（如 projects / spaces），用于引用计数保留期释放判定。"""
+    _ARTIFACT_RETENTION_PROVIDERS.register(name, provider)
+
+
+def unregister_artifact_retention_provider(name: str) -> None:
+    _ARTIFACT_RETENTION_PROVIDERS.unregister(name)
+
+
+async def find_retained_artifact_ids(db: AsyncSession, artifact_ids: Sequence[str]) -> set[str]:
+    """查询全部已注册跨域持久引用提供方，返回仍被任一项目或空间引用的 Artifact ID 并集。"""
+    ordered = sorted({aid for aid in artifact_ids if isinstance(aid, str) and aid})
+    if not ordered or not _ARTIFACT_RETENTION_PROVIDERS:
+        return set()
+    retained: set[str] = set()
+    for provider in _ARTIFACT_RETENTION_PROVIDERS.values():
+        found = await provider(db, ordered)
+        if found:
+            retained.update(found)
+    return retained
 
 
 async def pin_artifacts_retention(
@@ -1661,17 +2305,21 @@ async def pin_artifacts_retention(
     owner_id: int,
     artifact_ids: Sequence[str],
 ) -> list[Artifact]:
-    """校验归属与有效性后，将指定产物设为永久保留（expires_at=None）并按去重输入顺序返回。"""
+    """校验归属与有效性后，按排序后的 Artifact ID 顺序加锁并将指定产物设为永久保留（expires_at=None）。"""
     ordered = list(dict.fromkeys(aid for aid in artifact_ids if aid))
     if not ordered:
         return []
+    sorted_ids = sorted(ordered)
     rows = list(
         (
             await db.scalars(
-                select(Artifact).where(
-                    Artifact.id.in_(ordered),
+                select(Artifact)
+                .where(
+                    Artifact.id.in_(sorted_ids),
                     Artifact.owner_id == owner_id,
                 )
+                .order_by(Artifact.id.asc())
+                .with_for_update()
             )
         ).all()
     )
@@ -1686,7 +2334,7 @@ async def pin_artifacts_retention(
     if len(by_id) != len(ordered):
         raise ArtifactNotFoundError("文件不存在")
     pinned = [by_id[aid] for aid in ordered]
-    to_pin_ids = [item.id for item in pinned if item.expires_at is not None]
+    to_pin_ids = sorted(item.id for item in pinned if item.expires_at is not None)
     if to_pin_ids:
         await db.execute(
             update(Artifact)
@@ -1703,29 +2351,83 @@ async def pin_artifacts_retention(
     return pinned
 
 
+async def pin_artifacts_retention_by_ids(
+    db: AsyncSession,
+    artifact_ids: Sequence[str],
+) -> set[str]:
+    """供跨成员协作空间在归档 READY 产物时按排序 ID 锁定并置为永久保留（expires_at=None），返回实际固定的 ID 集合。"""
+    sorted_ids = sorted({aid for aid in artifact_ids if isinstance(aid, str) and aid})
+    if not sorted_ids:
+        return set()
+    now = shanghai_now(naive=True)
+    rows = list(
+        (
+            await db.scalars(
+                select(Artifact)
+                .where(
+                    Artifact.id.in_(sorted_ids),
+                    Artifact.state == ArtifactState.READY,
+                    Artifact.status == 1,
+                    Artifact.is_deleted == 0,
+                    or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
+                )
+                .order_by(Artifact.id.asc())
+                .with_for_update()
+            )
+        ).all()
+    )
+    to_pin = sorted(item.id for item in rows if item.expires_at is not None)
+    if to_pin:
+        await db.execute(
+            update(Artifact)
+            .where(Artifact.id.in_(to_pin))
+            .values(expires_at=None)
+            .execution_options(synchronize_session=False)
+        )
+        for item in rows:
+            if item.expires_at is not None:
+                set_committed_value(item, "expires_at", None)
+    return {item.id for item in rows}
+
+
 async def release_artifacts_retention(
     db: AsyncSession,
-    owner_id: int,
+    owner_id: int | None,
     artifact_ids: Sequence[str],
     *,
     still_retained_ids: AbstractSet[str] = frozenset(),
     settings: ArtifactStorageSettings | None = None,
 ) -> None:
-    """为不再被其他工作区保留的自有产物恢复标准过期时间。"""
-    release_ids = [aid for aid in dict.fromkeys(artifact_ids) if aid and aid not in still_retained_ids]
-    if not release_ids:
+    """在跨项目与协作空间全部持久引用均释放后，按排序 Artifact ID 顺序加锁并安全恢复标准过期时间。"""
+    candidate_ids = sorted(
+        {aid for aid in artifact_ids if isinstance(aid, str) and aid and aid not in still_retained_ids}
+    )
+    if not candidate_ids:
+        return
+    # 先按排序 Artifact ID 加行级锁，再复核跨域持久引用计数，确保与并发 pin_artifacts_retention* 严格可线性化且不破坏全局锁序
+    lock_conds: list[Any] = [
+        Artifact.id.in_(candidate_ids),
+        Artifact.is_deleted == 0,
+        Artifact.state == ArtifactState.READY,
+        Artifact.expires_at.is_(None),
+    ]
+    if owner_id is not None:
+        lock_conds.append(Artifact.owner_id == owner_id)
+    locked_rows = list(
+        (await db.scalars(select(Artifact).where(*lock_conds).order_by(Artifact.id.asc()).with_for_update())).all()
+    )
+    if not locked_rows:
+        return
+    locked_ids = [row.id for row in locked_rows]
+    provider_retained = await find_retained_artifact_ids(db, locked_ids)
+    target_ids = [aid for aid in locked_ids if aid not in provider_retained]
+    if not target_ids:
         return
     active = settings if settings is not None else ArtifactStorageSettings()
     restored_expires_at = shanghai_now(naive=True) + timedelta(days=max(1, active.retention_days))
     await db.execute(
         update(Artifact)
-        .where(
-            Artifact.id.in_(release_ids),
-            Artifact.owner_id == owner_id,
-            Artifact.is_deleted == 0,
-            Artifact.state == ArtifactState.READY,
-            Artifact.expires_at.is_(None),
-        )
+        .where(Artifact.id.in_(target_ids))
         .values(expires_at=restored_expires_at)
         .execution_options(synchronize_session="fetch")
     )
@@ -1773,6 +2475,7 @@ async def prune_artifacts(
         with system_cross_tenant_scope("artifact_gc"):
             now = shanghai_now(naive=True)
             active_run_ids_subquery = select(AgentRun.id).where(AgentRun.state.not_in(TERMINAL_STATES))
+            expired_targets: list[tuple[str, str, str]] = []
             async with sessions.begin() as db:
                 expired = list(
                     (
@@ -1799,15 +2502,20 @@ async def prune_artifacts(
                     ).all()
                 )
                 for item in expired:
+                    expired_targets.append((item.storage_key, str(item.state), str(item.source)))
                     item.state = ArtifactState.DELETED
                     item.is_deleted = 1
-            for item in expired:
-                await delete_blob(item.storage_key, settings=settings)
+            for storage_key, prev_state, source in expired_targets:
+                if prev_state == ArtifactState.PENDING and source == ArtifactOrigin.UPLOAD:
+                    await delete_blob(storage_key, namespace=STAGING_BLOB_NAMESPACE, settings=settings)
+                    await delete_blob(storage_key, namespace=DEFAULT_BLOB_NAMESPACE, settings=settings)
+                else:
+                    await delete_blob(storage_key, namespace=DEFAULT_BLOB_NAMESPACE, settings=settings)
 
             orphaned = 0
             before = shanghai_now() - timedelta(seconds=ORPHAN_GRACE_SECONDS)
 
-            # 1. 主命名空间 artifacts S3 孤儿扫描（跨全租户核验引用，严禁误删其他租户对象）
+            # 1. 主命名空间 artifacts S3 孤儿扫描（回收未提交正式对象；跨全租户核验引用，严禁误删其他租户对象）
             async for old_keys in old_blob_batches(before=before, batch_size=limit, namespace=DEFAULT_BLOB_NAMESPACE, settings=settings):
                 async with sessions() as db:
                     referenced = (
@@ -1831,7 +2539,32 @@ async def prune_artifacts(
                         if orphaned >= limit:
                             return len(expired), orphaned
 
-            # 2. 扩展命名空间（如 sandbox_snapshots）S3 孤儿扫描
+            # 2. 暂存命名空间 staging S3 孤儿扫描（回收过期暂存与提交后残留的 staging 对象，保留在途 PENDING 上传）
+            async for old_keys in old_blob_batches(before=before, batch_size=limit, namespace=STAGING_BLOB_NAMESPACE, settings=settings):
+                async with sessions() as db:
+                    referenced_staging = (
+                        set(
+                            (
+                                await db.scalars(
+                                    select(Artifact.storage_key).where(
+                                        Artifact.storage_key.in_(old_keys),
+                                        Artifact.state == ArtifactState.PENDING,
+                                        Artifact.source == ArtifactOrigin.UPLOAD,
+                                    )
+                                )
+                            ).all()
+                        )
+                        if old_keys
+                        else set()
+                    )
+                for key in old_keys:
+                    if key not in referenced_staging:
+                        await delete_blob(key, namespace=STAGING_BLOB_NAMESPACE, settings=settings)
+                        orphaned += 1
+                        if orphaned >= limit:
+                            return len(expired), orphaned
+
+            # 3. 扩展命名空间（如 sandbox_snapshots）S3 孤儿扫描
             for ns, provider in iter_blob_gc_providers():
                 async for old_keys in old_blob_batches(before=before, batch_size=limit, namespace=ns, settings=settings):
                     async with sessions() as db:

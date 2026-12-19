@@ -16,13 +16,15 @@ from app.models.project import Project
 from app.models.skill import AgentSkill
 from app.services.artifacts.blob import commit_temp_blob
 from app.services.artifacts.store import prune_artifacts
-from app.services.harness.engine import execute_text_run
+from app.services.runtime.execution import execute_text_run
 from app.services.projects.hooks import register_project_plugins
 from tests.support.artifacts import presigned_upload_file
 from tests.support.models import ScriptedChatModel, ai_text
 from tests.support.v2 import TestUserSpec, seed_model, v2_test_env
 
-register_project_plugins()
+@pytest.fixture(autouse=True)
+def _register_project_test_plugins() -> None:
+    register_project_plugins()
 
 
 async def _seed_ready_artifact(

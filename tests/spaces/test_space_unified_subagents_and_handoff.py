@@ -19,9 +19,11 @@ from app.models.agent import AgentConfig
 from app.models.artifact import Artifact
 from app.models.run import AgentRun, AgentRunEventSequence, AgentRunMessage, RunInterrupt
 from app.models.space import CollabFile, CollabMessage, CollabSpace
-from app.services.harness.engine import execute_text_run
-from app.services.runs.lifecycle import claim_run, complete_run
-from app.services.runs.streaming.bus import LiveStreamSubscription, current_stream_tail
+from app.services.runtime.execution import execute_text_run
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.finalization import complete_run
+from app.services.runtime.lifecycle import attempt_from_run
+from app.services.runtime.streaming.bus import LiveStreamSubscription, current_stream_tail
 from app.services.sessions.service import create_space_topic_session
 from app.services.spaces.hooks import (
     _SpaceWorkspaceAdapterImpl,
@@ -37,8 +39,8 @@ from app.services.spaces.timeline import (
     list_space_runs,
     resolve_space_execution_target,
 )
-from app.services.tools.assembly import make_worker_tool_resolver
-from app.services.worker.queue import DatabaseRunQueue
+from app.services.tools.bindings import make_worker_tool_resolver
+from app.services.worker.admission import DatabaseRunQueue
 from tests.spaces._helpers import publish_to_tenant
 from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls
 from tests.support.v2 import TestUserSpec, v2_test_env
@@ -268,7 +270,7 @@ async def test_space_assistant_subagent_tree_approval_bubbling_and_deliverable_a
                 )
             )
             await db.flush()
-            await complete_run(db, parent_run_id, claimed_parent.lease_token or "")
+            await complete_run(db, parent_run_id, attempt_from_run(claimed_parent))
 
         # 验证群消息仅落盘父运行 1 条回复且包含子代理交付物 artifact_id，且已归档入群文件库
         msgs = (await client.get(f"/api/v2/spaces/{space_id}/messages", headers=alice_h)).json()["items"]
@@ -806,7 +808,7 @@ async def test_active_only_retains_completed_parent_with_active_child_and_late_c
                 await db.flush()
                 claimed_child = await claim_run(db, child_run_id)
                 assert claimed_child is not None
-                await complete_run(db, child_run_id, claimed_child.lease_token or "", checkpoint_id=str(uuid4()))
+                await complete_run(db, child_run_id, attempt_from_run(claimed_child))
                 await db.commit()
                 await drain_space_events(db, redis_enabled=False)
             sse_entries = await sub.read(timeout=1.0)

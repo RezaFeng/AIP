@@ -11,23 +11,34 @@ from sqlalchemy.engine import Engine
 logger.remove()
 logger.add(sys.stderr, level="WARNING")
 
+from app.composition import assemble_plugins, is_plugin_registries_frozen, unfreeze_plugin_registries  # noqa: E402
 from app.core.config import get_config  # noqa: E402
 from app.core.settings import ArtifactStorageSettings  # noqa: E402
 from app.core.tenant import tenant_scope  # noqa: E402
 import app.services.artifacts.blob as _blob_module  # noqa: E402
 import app.services.artifacts.derived as _derived_module  # noqa: E402
-from app.services.agents.service import register_agent_governance_plugins  # noqa: E402
-from app.services.artifacts.store import register_artifact_plugins  # noqa: E402
-from app.services.mcp.tool_source import register_mcp_tool_source  # noqa: E402
-from app.services.providers.catalog import register_provider_governance_plugins  # noqa: E402
-from app.services.runs.streaming.ag_ui import register_ag_ui_delivery_hook  # noqa: E402
-from app.services.sandbox.sessions import register_sandbox_plugins  # noqa: E402
-from app.services.sessions.delegation import register_delegation_plugins  # noqa: E402
-from app.services.sessions.service import register_session_plugins  # noqa: E402
-from app.services.skills.tool_source import register_skill_tool_sources  # noqa: E402
-from app.services.tools.approval import register_tool_approval_interrupt_handler  # noqa: E402
-from app.services.tools.assembly import register_builtin_tool_sources  # noqa: E402
 from tests.support.s3 import InMemoryS3Client  # noqa: E402
+
+
+def pytest_collectstart() -> None:
+    """收集阶段保护：防止前序测试模块顶层导入 app.main 触发生产冻结后阻塞后续测试模块收集。"""
+    if is_plugin_registries_frozen():
+        unfreeze_plugin_registries()
+
+
+def pytest_collectreport() -> None:
+    if is_plugin_registries_frozen():
+        unfreeze_plugin_registries()
+
+
+@pytest.fixture(autouse=True)
+def _ensure_test_registries_mutable() -> Iterator[None]:
+    """受控测试解冻夹具：确保导入 app.main 或主动测试冻结后，单测仍可安全打桩与重置，并在用例结束时恢复可写。"""
+    if is_plugin_registries_frozen():
+        unfreeze_plugin_registries()
+    yield
+    if is_plugin_registries_frozen():
+        unfreeze_plugin_registries()
 
 
 @pytest.fixture(autouse=True)
@@ -78,17 +89,7 @@ def _fast_bcrypt_gensalt(rounds: int = 4, prefix: bytes = b"2b") -> bytes:
 
 bcrypt.gensalt = _fast_bcrypt_gensalt
 
-register_builtin_tool_sources()
-register_artifact_plugins()
-register_sandbox_plugins()
-register_session_plugins()
-register_delegation_plugins()
-register_skill_tool_sources()
-register_mcp_tool_source()
-register_agent_governance_plugins()
-register_provider_governance_plugins()
-register_ag_ui_delivery_hook()
-register_tool_approval_interrupt_handler()
+assemble_plugins(role="test")
 
 _cfg = get_config()
 if not _cfg.CREDENTIAL_ENCRYPTION_KEY:

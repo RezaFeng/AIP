@@ -139,6 +139,11 @@ class AgentRun(CustomBaseModel):
     )
     require_mcp_approval: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, comment="本轮使用者要求所有 MCP 调用均审批")
     tool_call_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0", comment="已开始的工具调用次数")
+    root_budget_state: Mapped[dict | None] = mapped_column(
+        JSON(none_as_null=True),
+        nullable=True,
+        comment="根任务跨尝试累计预算账本快照（settled/reserved/unknown_pending/settled_actions）",
+    )
     thread_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True, comment="检查点线程 ID")
     active_thread_id: Mapped[str | None] = mapped_column(String(36), nullable=True, comment="未结束运行占用的检查点线程 ID")
     request_key: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="用户提交幂等键")
@@ -181,6 +186,26 @@ class AgentRun(CustomBaseModel):
         ShanghaiDateTime(),
         nullable=True,
         comment="进入 cancel_requested 后的受控清理宽限截止时间",
+    )
+    cancel_epoch: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+        comment="运行创建时继承的作用域取消世代号（早于会话当前 cancel_epoch 的迟到交付自动静默）",
+    )
+    delivery_target_session_id: Mapped[str | None] = mapped_column(
+        String(36),
+        nullable=True,
+        index=True,
+        comment="异步子任务与受控转交的显式结果投递目标会话 ID；空值回退所属 session_id",
+    )
+    wait_dependency_ids: Mapped[list[str]] = mapped_column(
+        JSON,
+        nullable=False,
+        default=list,
+        server_default="[]",
+        comment="当前运行显式等待依赖的上游运行 ID 列表（多等待 DAG，创建时拒绝成环）",
     )
     lease_token: Mapped[str | None] = mapped_column(String(36), nullable=True, comment="执行器租约令牌")
     lease_expires_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="执行器租约到期时间")
@@ -241,7 +266,7 @@ class AgentRunEvent(CustomBaseModel):
     ag_ui_chunks: Mapped[dict | None] = mapped_column(
         JSON,
         nullable=True,
-        comment="折叠增量块切片元数据，格式 {\"start\": 起始帧序号, \"lens\": [分片字符长度, ...]}",
+        comment='折叠增量块切片元数据，格式 {"start": 起始帧序号, "lens": [分片字符长度, ...]}',
     )
 
 
@@ -438,7 +463,7 @@ class RunStepSnapshot(CustomBaseModel):
         comment="步骤运行状态快照（摘要、延迟工具、技能状态、任务清单与防死循环状态）",
     )
     pending_interrupt_json: Mapped[dict | None] = mapped_column(
-        JSON,
+        JSON(none_as_null=True),
         nullable=True,
         comment="待恢复中断结构化载荷（非空表示运行挂起于此检查点）",
     )
@@ -469,3 +494,74 @@ class ThreadMessageChunk(CustomBaseModel):
     message_json: Mapped[str] = mapped_column(Text, nullable=False, comment="序列化后的单条或批次 Pydantic AI 消息 JSON")
     byte_size: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0", comment="消息分块 UTF-8 字节大小")
     content_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="消息分块内容 SHA-256 摘要")
+
+
+class RunToolAction(CustomBaseModel):
+    """有副作用工具操作台账：以 (tenant_id, run_id, committed_step_id, step_seq) 唯一约束并驱动五边界状态机与逐项恢复。"""
+
+    __table_name__ = "run_tool_action"
+    __tenant_scope__ = "strict"
+    __enable_auto_id__ = False
+    __table_args__ = (
+        UniqueConstraint(
+            "tenant_id",
+            "run_id",
+            "committed_step_id",
+            "step_seq",
+            name="uq_yp_run_tool_action_step_seq",
+        ),
+        Index("ix_yp_run_tool_action_run_step", "run_id", "committed_step_id", "step_seq"),
+        Index("ix_yp_run_tool_action_tenant_state", "tenant_id", "state", "update_time"),
+        Index("ix_yp_run_tool_action_run_call", "run_id", "tool_call_id"),
+        {
+            "comment": "有副作用工具操作记录表",
+        },
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, comment="稳定业务操作记录 ID（幂等键）")
+    tenant_id: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", index=True, comment="所属租户 ID")
+    run_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True, comment="所属运行 ID")
+    committed_step_id: Mapped[str] = mapped_column(String(64), nullable=False, comment="已提交计划步骤快照 ID")
+    step_seq: Mapped[int] = mapped_column(Integer, nullable=False, comment="计划步骤内动作序号（区分同参多次有意动作）")
+    tool_call_id: Mapped[str] = mapped_column(String(128), nullable=False, comment="模型工具调用关联 ID")
+    event_id: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="关联运行事件 ID 或序号标识")
+    tool_name: Mapped[str] = mapped_column(String(128), nullable=False, comment="规范化工具名称")
+    tool_version: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="工具绑定版本标识")
+    args_digest: Mapped[str] = mapped_column(String(64), nullable=False, comment="规范化入参 SHA-256 摘要")
+    auth_ref: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="授权决策或人工审批证据引用标识")
+    effect: Mapped[str] = mapped_column(String(16), nullable=False, comment="工具副作用类型：read / write")
+    recovery: Mapped[str] = mapped_column(String(16), nullable=False, comment="工具恢复策略：safe / idempotent / compensated / manual")
+    state: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        default="prepared",
+        server_default="prepared",
+        comment="操作状态机：prepared / waiting_approval / authorized / rejected / dispatching / succeeded / failed / unknown",
+    )
+    failure_disposition: Mapped[str | None] = mapped_column(
+        String(32),
+        nullable=True,
+        comment="失败归因分类：not_sent（确认未发送）/ remote_persistent_failure（远端持久失败）/ uncertain（不确定）",
+    )
+    dispatch_epoch: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+        comment="取得本地派发权的执行世代号（与 AgentRun.lease_epoch 对齐）",
+    )
+    dispatch_worker_id: Mapped[str | None] = mapped_column(String(36), nullable=True, comment="取得本地派发权的 Worker 实例 ID")
+    dispatch_attempt_token: Mapped[str | None] = mapped_column(String(36), nullable=True, comment="取得本地派发权的执行租约令牌")
+    external_receipt: Mapped[dict | None] = mapped_column(
+        JSON(none_as_null=True),
+        nullable=True,
+        comment="外部系统回执、幂等收据或迟到旧尝试提交的待核实证据",
+    )
+    result_ref: Mapped[dict | None] = mapped_column(
+        JSON(none_as_null=True),
+        nullable=True,
+        comment="结果载荷或产物引用快照（供恢复重放按序补齐协议消息）",
+    )
+    dispatched_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="原子转入 dispatching 发起 I/O 前的时间")
+    finished_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="进入终态或完成人工对账的时间")
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", comment="并发 CAS 乐观锁版本号")

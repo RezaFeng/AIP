@@ -38,8 +38,12 @@ from app.services.mcp.tool_source import (
     _mcp_session_grant_candidates,
     mcp_session_grant_token,
 )
-from app.services.tools.execution import RemoteToolError
-from app.services.tools.registry import ToolContext, ToolSourceContext, bind_tool_context
+from app.services.tools.definitions import RemoteToolError
+from app.services.tools.bindings import (
+    ToolContext,
+    ToolSourceContext,
+    bind_tool_context,
+)
 from tests.mcp._helpers import database, free_port, running
 
 

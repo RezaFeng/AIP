@@ -47,7 +47,7 @@ from app.services.memory.service import (
     review_memory_proposal,
 )
 from app.services.projects.service import update_project
-from app.services.runs.hooks import (
+from app.services.runtime.contracts import (
     RunSourceRecord,
     iter_run_source_extraction_listeners,
     iter_wire_request_enrichers,
@@ -139,10 +139,22 @@ async def test_space_memory_end_to_end_extract_withdraw_invalidation_and_wire_en
                     child_run = await db.get(AgentRun, child_run_id)
                     assert space_run is not None and child_run is not None
 
+            from app.services.harness.context import assemble_model_request_context
+
             original_msgs = [ModelRequest(parts=[UserPromptPart(content="华东区月度对账口径是什么")])]
             enricher = get_memory_wire_request_enricher()
-            enriched_space = await enricher(space_run, original_msgs, context_window=32_768)
-            enriched_child = await enricher(child_run, original_msgs, context_window=32_768)
+            space_frags = await enricher.provide_fragments(space_run, original_msgs, context_window=32_768)
+            child_frags = await enricher.provide_fragments(child_run, original_msgs, context_window=32_768)
+            enriched_space = assemble_model_request_context(
+                base_messages=original_msgs,
+                extra_fragments=space_frags,
+                context_window=32_768,
+            ).messages
+            enriched_child = assemble_model_request_context(
+                base_messages=original_msgs,
+                extra_fragments=child_frags,
+                context_window=32_768,
+            ).messages
 
             assert len(original_msgs) == 1  # 原消息列表绝不被污染
             assert len(enriched_space) == 2 and enriched_space[-1] is original_msgs[-1]
@@ -165,8 +177,14 @@ async def test_space_memory_end_to_end_extract_withdraw_invalidation_and_wire_en
 
             recalled_after = await recall_for_run(m.deps, space_run_id, tenant_id=1, query="华东区月度对账口径", context_window=32_768)
             assert recalled_after.items == ()
-            reused_after = await enricher(space_run, original_msgs, context_window=32_768)
-            assert reused_after == original_msgs
+            frags_after = await enricher.provide_fragments(space_run, original_msgs, context_window=32_768)
+            assert frags_after == []
+            reused_after = assemble_model_request_context(
+                base_messages=original_msgs,
+                extra_fragments=frags_after,
+                context_window=32_768,
+            ).messages
+            assert list(reused_after) == original_msgs
 
             # 6) 验证 RunSourceExtractionListener 与强类型分流来源解析器覆盖用户输入、/steer 与 AskUser
             personal_run_id = await m.make_run(agent_id=None, session_id=str(uuid4()))

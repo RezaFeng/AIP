@@ -1,35 +1,22 @@
 # -*- coding: utf-8 -*-
-"""数据库迁移与模型结构一致性测试：验证全量迁移链（001..010）升级、降级往返与零漂移。"""
+"""数据库迁移与模型结构一致性测试：验证全量迁移链（001..019）线性无分叉、升级降级往返与零漂移。"""
 
-import os
 from pathlib import Path
 import sqlite3
-import subprocess
-import sys
 
+from alembic.config import Config
+from alembic.script import ScriptDirectory
 import pytest
 import sqlalchemy as sa
 
-pytestmark = pytest.mark.slow
+from tests.support.migrations import run_alembic_cmd, sqlite_alembic_env
+from tests.support.paths import REPO_ROOT
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+pytestmark = pytest.mark.slow
 
 
 def _run_alembic(db_path: Path, *args: str) -> None:
-    env = {
-        **os.environ,
-        "DB_BACKEND": "sqlite",
-        "SQLITE_DATABASE": str(db_path),
-    }
-    res = subprocess.run(
-        [sys.executable, "-m", "alembic", *args],
-        cwd=REPO_ROOT,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert res.returncode == 0, f"alembic {' '.join(args)} failed:\n{res.stdout}\n{res.stderr}"
+    run_alembic_cmd(sqlite_alembic_env(db_path), *args)
 
 
 def test_single_initial_migration_roundtrip_and_zero_drift(tmp_path: Path) -> None:
@@ -46,7 +33,23 @@ def test_single_initial_migration_roundtrip_and_zero_drift(tmp_path: Path) -> No
         "008_backfill_space_inherit_defaults.py",
         "009_memory_pgvector_hnsw.py",
         "010_add_agent_run_started_at.py",
+        "011_pydantic_ai_profiles_skill_auto_and_asset_publications.py",
+        "012_long_task_supervision_lease_epoch_and_sandbox_ledger.py",
+        "013_normalize_snapshot_pending_interrupt_sql_null.py",
+        "014_repair_rls_missed_backfills_and_pg_comments.py",
+        "015_add_run_tool_action_ledger.py",
+        "016_sandbox_workspace_version_and_affinity.py",
+        "017_sandbox_provisioning_identity_and_reclaim.py",
+        "018_stage4c_cancel_epoch_and_task_relations.py",
+        "019_webhook_payload_digest_and_root_budget.py",
     ], f"迁移文件列表不匹配: {version_files}"
+
+    alembic_cfg = Config(str(REPO_ROOT / "alembic.ini"))
+    script_dir = ScriptDirectory.from_config(alembic_cfg)
+    heads = script_dir.get_heads()
+    assert heads == ["019"], f"迁移链应为单一 head ['019']，实际: {heads}"
+    revisions = [rev.revision for rev in reversed(list(script_dir.walk_revisions("base", "heads")))]
+    assert revisions == [f"{idx:03d}" for idx in range(1, 20)], f"迁移链存在缺口或分叉: {revisions}"
 
     db_path = tmp_path / "schema-001-roundtrip.db"
 
@@ -104,6 +107,7 @@ def test_single_initial_migration_roundtrip_and_zero_drift(tmp_path: Path) -> No
             "yp_run_mcp_tool",
             "yp_run_skill",
             "yp_run_step_snapshot",
+            "yp_run_tool_action",
             "yp_run_worker_heartbeat",
             "yp_sandbox_lease",
             "yp_session_inbox_event",
@@ -114,7 +118,7 @@ def test_single_initial_migration_roundtrip_and_zero_drift(tmp_path: Path) -> No
             "yp_thread_message_chunk",
         }
         business_tables = tables - {"alembic_version"}
-        assert len(business_tables) == 54, f"业务表应精确收口为 54 张，实际 {len(business_tables)}: {sorted(business_tables)}"
+        assert len(business_tables) == 55, f"业务表应精确收口为 55 张，实际 {len(business_tables)}: {sorted(business_tables)}"
         assert business_tables == expected_business_tables, f"业务表集合漂移: {business_tables ^ expected_business_tables}"
 
         # 已彻底删除的过渡/过度设计表不得存在
@@ -165,6 +169,35 @@ def test_single_initial_migration_roundtrip_and_zero_drift(tmp_path: Path) -> No
             "ix_yp_run_step_snapshot_run_step",
         } <= snapshot_idxs
 
+        # 有副作用工具操作台账关键列与索引
+        action_cols = {col["name"] for col in inspector.get_columns("yp_run_tool_action")}
+        assert {
+            "id",
+            "tenant_id",
+            "run_id",
+            "committed_step_id",
+            "step_seq",
+            "tool_call_id",
+            "tool_name",
+            "tool_version",
+            "args_digest",
+            "auth_ref",
+            "effect",
+            "recovery",
+            "state",
+            "failure_disposition",
+            "dispatch_epoch",
+            "external_receipt",
+            "result_ref",
+            "version",
+        } <= action_cols
+        action_idxs = {idx["name"] for idx in inspector.get_indexes("yp_run_tool_action")}
+        assert {
+            "ix_yp_run_tool_action_run_step",
+            "ix_yp_run_tool_action_tenant_state",
+            "ix_yp_run_tool_action_run_call",
+        } <= action_idxs
+
         # 已删除列不得存在，只读统计计数列必须保留
         interrupt_cols = {col["name"] for col in inspector.get_columns("yp_run_interrupt")}
         assert "graph_interrupt_id" not in interrupt_cols
@@ -190,10 +223,36 @@ def test_single_initial_migration_roundtrip_and_zero_drift(tmp_path: Path) -> No
 
         agent_cols = {col["name"] for col in inspector.get_columns("yp_agent_config")}
         assert not ({"max_model_calls", "max_tool_calls", "max_total_tokens", "published_revision", "prompt_version"} & agent_cols)
+        assert {"published_version", "published_snapshot"} <= agent_cols
+
+        model_cols = {col["name"] for col in inspector.get_columns("yp_model_catalog")}
+        assert {"published_version", "published_snapshot"} <= model_cols
+        mcp_cols = {col["name"] for col in inspector.get_columns("yp_mcp_connection")}
+        assert {"published_version", "published_snapshot"} <= mcp_cols
+        skill_cols = {col["name"] for col in inspector.get_columns("yp_skill")}
+        assert "published_version" in skill_cols
+        agent_skill_cols = {col["name"]: col for col in inspector.get_columns("yp_agent_skill")}
+        assert agent_skill_cols["skill_version"]["nullable"] is True
 
         run_cols = {col["name"] for col in inspector.get_columns("yp_agent_run")}
         assert not ({"max_model_calls", "max_tool_calls", "max_total_tokens", "prompt_version"} & run_cols)
-        assert {"model_call_count", "tool_call_count", "reported_total_tokens"} <= run_cols
+        assert {
+            "model_call_count",
+            "tool_call_count",
+            "reported_total_tokens",
+            "worker_id",
+            "lease_epoch",
+            "recovery_attempt",
+            "cancel_deadline_at",
+        } <= run_cols
+        run_idxs = {idx["name"] for idx in inspector.get_indexes("yp_agent_run")}
+        assert {"ix_yp_agent_run_worker_id", "ix_yp_agent_run_state_worker_id"} <= run_idxs
+
+        session_cols = {col["name"] for col in inspector.get_columns("yp_agent_session")}
+        assert {"cancel_epoch", "cancelled_at"} <= session_cols
+
+        sandbox_cols = {col["name"] for col in inspector.get_columns("yp_sandbox_lease")}
+        assert {"provisioning_token", "provisioning_started_at"} <= sandbox_cols
 
         automation_cols = {col["name"] for col in inspector.get_columns("yp_automation")}
         assert not ({"max_model_calls", "max_tool_calls", "max_total_tokens"} & automation_cols)
@@ -205,10 +264,7 @@ def test_single_initial_migration_roundtrip_and_zero_drift(tmp_path: Path) -> No
 
     _run_alembic(db_path, "downgrade", "base")
     with sqlite3.connect(db_path) as conn:
-        remaining = {
-            row[0]
-            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name != 'alembic_version'")
-        }
+        remaining = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name != 'alembic_version'")}
         assert not remaining, f"downgrade base 后仍有残留业务表: {remaining}"
 
     _run_alembic(db_path, "upgrade", "head")

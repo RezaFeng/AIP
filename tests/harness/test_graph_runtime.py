@@ -25,16 +25,18 @@ from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, AgentRunEvent, RunInterrupt, RunStepSnapshot
 from app.models.session import AgentSession
-from app.services.harness.engine import execute_text_run
-from app.services.runs.interrupts import resolve_interrupt
-from app.services.runs.lifecycle import claim_run, complete_run, create_run, enqueue_run_steering
-from app.services.tools.assembly import (
-    STATIC_DYNAMIC_TOOL_THRESHOLD,
-    RunPlanStore,
-    _NativePlanningToolSource,
-    finalize_resolved_toolset,
+from app.services.runtime.execution import execute_text_run
+from app.services.runtime.interrupts import resolve_interrupt
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.finalization import complete_run
+from app.services.runtime.lifecycle import (
+    create_run,
+    enqueue_run_steering,
+    attempt_from_run,
 )
-from app.services.tools.registry import ToolSourceContext
+from app.services.tools.bindings import STATIC_DYNAMIC_TOOL_THRESHOLD, finalize_resolved_toolset
+from app.services.tools.execution import RunPlanStore, _NativePlanningToolSource
+from app.services.tools.bindings import ToolSourceContext
 from tests.support.models import (
     ScriptedChatModel,
     ai_text,
@@ -108,7 +110,7 @@ async def test_control_plane_planning_runs_before_sibling_approval_interrupt(tmp
             plan_store = RunPlanStore(
                 sessions,
                 active_run.id,
-                active_run.lease_token or "",
+                attempt_from_run(active_run),
                 initial_snapshot=active_run.task_list if isinstance(active_run.task_list, dict) else None,
             )
 
@@ -466,14 +468,15 @@ async def test_native_detect_loops_strike_one_nudges_and_strike_two_fails(tmp_pa
         assert ok.state == RunState.COMPLETED
         assert not any("[系统防死循环提醒]" in extract_all_text(step) for step in await_model.seen_messages)
 
-        # 4) ABABAB 二步交替震荡触发 DetectLoops 并终止为 doom_loop_detected
+        # 4) ABABAB 二步交替震荡触发 DetectLoops 并终止为 doom_loop_detected（拉高停滞滑窗以独立验证 DetectLoops）
         osc_model = ScriptedChatModel(
             responses=[
                 ai_tool_calls([{"id": f"o{i}", "name": "tool_a" if i % 2 else "tool_b", "args": {"key": "k"}}])
-                for i in range(1, 10)
+                for i in range(1, 12)
             ],
         )
-        osc_failed = await execute_text_run(sessions, r_osc.id, osc_model, resolve_tools=resolve_tools)
+        osc_settings = AppSettings(run=RunRuntimeSettings(stagnation_window_steps=20, stagnation_strike2_window_steps=20))
+        osc_failed = await execute_text_run(sessions, r_osc.id, osc_model, resolve_tools=resolve_tools, settings=osc_settings)
         assert osc_failed.state == RunState.FAILED
         assert osc_failed.failure_code == RunRuntimeFailureReason.DOOM_LOOP
     finally:
@@ -522,7 +525,7 @@ async def test_mid_flight_run_steering_api_and_durable_ack(tmp_path: Path) -> No
                 agent_config_version=1, agent_system_prompt="", agent_temperature=Decimal("1"), agent_max_output_tokens=1024,
             )
             claimed_done = await claim_run(db, done_run.id)
-            await complete_run(db, claimed_done.id, claimed_done.lease_token or "", final_text="done", checkpoint_id="cp-done")
+            await complete_run(db, claimed_done.id, attempt_from_run(claimed_done), final_text="done")
             fail_run_row = await create_run(
                 db, 1, input_text="fail with steering", agent_id=1, model_id=1,
                 agent_config_version=1, agent_system_prompt="", agent_temperature=Decimal("1"), agent_max_output_tokens=1024,

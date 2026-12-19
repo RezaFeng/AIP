@@ -27,16 +27,17 @@ from app.schemas.run import (
     RunSteerOut,
     RunStepListOut,
     ToolApprovalResolveIn,
+    ToolReconciliationResolveIn,
 )
 from app.services.artifacts.store import list_run_generated_artifacts
-from app.services.runs.interrupts import (
+from app.services.runtime.interrupts import (
     get_visible_run_interrupt_output,
     interrupt_output,
     list_visible_run_interrupts_output,
     resolve_external_event_interrupt,
     resolve_interrupt_by_id,
 )
-from app.services.runs.lifecycle import (
+from app.services.runtime.lifecycle import (
     RunConflictError,
     RunNotFoundError,
     TERMINAL_STATES,
@@ -46,14 +47,18 @@ from app.services.runs.lifecycle import (
     request_cancel,
     update_queued_run_by_actor,
 )
-from app.services.runs.queries import (
+from app.services.runtime.queries import (
     extract_evaluation_sample,
     list_run_children_with_interrupts,
     list_run_steps,
     list_user_runs,
     read_run_detail,
 )
-from app.services.runs.streaming.sse import build_run_stream, bump_blackboard_revision, get_authorized_run
+from app.services.runtime.streaming.sse import (
+    build_run_stream,
+    bump_blackboard_revision,
+    get_authorized_run,
+)
 from app.services.sessions.service import fork_run_step_from_snapshot
 
 router = APIRouter(prefix="/runs", tags=["runs"])
@@ -395,6 +400,22 @@ async def resolve_run_interrupt_route(
                 decision=body.decision,
                 decisions=[item.model_dump(mode="json") for item in body.decisions] if body.decisions is not None else None,
                 scope=body.scope,
+                run_settings=run_settings,
+            )
+        elif isinstance(body, ToolReconciliationResolveIn):
+            reconcile_answer = (
+                {"reconciliations": [item.model_dump(mode="json") for item in body.reconciliations]}
+                if body.reconciliations is not None
+                else body.answer
+            )
+            row = await resolve_interrupt_by_id(
+                db,
+                run_id=run_id,
+                interrupt_id=interrupt_id,
+                owner_id=actor.id,
+                kind=body.kind,
+                decision=body.decision,
+                answer=reconcile_answer,
                 run_settings=run_settings,
             )
         else:

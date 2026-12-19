@@ -17,6 +17,7 @@ from app.core.enums.artifact import ArtifactVisibility
 from app.core.enums.common import UserRole
 from app.core.enums.model import ModelDefaultSlot
 from app.core.enums.run import InterruptKind, RunState
+from app.core.security import build_execution_principal_from_run
 from app.core.settings import AppSettings, AutomationSettings
 from app.models.auth import Admin
 from app.models.automation import Automation
@@ -25,21 +26,24 @@ from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionTool
 from app.models.provider import ModelDefaultSlotBinding
 from app.models.run import AgentRun
 from app.services.artifacts.store import stage_generated_artifact
+from app.services.auth.approvals import build_action_binding_payload
 from app.services.automations.dispatcher import (
     dispatch_due_automations,
     register_automation_plugins,
     register_space_automation_launcher,
 )
-from app.services.harness.engine import execute_text_run
+from app.services.runtime.execution import execute_text_run
 from app.services.mcp.bindings import mcp_model_tool_name
-from app.services.runs.interrupts import persist_interrupt
-from app.services.runs.lifecycle import claim_run, fail_run
+from app.services.runtime.interrupts import persist_interrupt
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.finalization import fail_run
+from app.services.runtime.lifecycle import attempt_from_run
 from app.services.sessions.service import create_space_topic_session
 from app.services.sessions.workspace_tasks import _make_dispatch_workspace_task_tool
 from app.services.spaces.automations import _validate_space_automation_agent, launch_space_automation_run
 from app.services.spaces.streaming import drain_space_events, queue_space_event
-from app.services.tools.assembly import make_worker_tool_resolver
-from app.services.tools.registry import ToolContext
+from app.services.tools.bindings import make_worker_tool_resolver
+from app.services.tools.bindings import ToolContext
 from tests.spaces._helpers import publish_to_tenant
 from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls
 from tests.support.v2 import TestUserSpec, v2_test_env
@@ -224,14 +228,28 @@ async def test_space_automation_lifecycle_broadcasts_artifacts_and_personal_isol
         async with env.sessions.begin() as db:
             claimed = await claim_run(db, run_id)
             assert claimed.lease_token is not None
-            lease_tok = claimed.lease_token
+            pub_tool_name = mcp_model_tool_name(conn_id, "publish_report")
             interrupt = await persist_interrupt(
                 db,
                 run_id,
-                lease_tok,
+                attempt_from_run(claimed),
                 "cp-auto-1",
                 InterruptKind.TOOL_APPROVAL,
-                {"actions": [{"call_id": "call-auto-1", "name": mcp_model_tool_name(conn_id, "publish_report"), "arguments": {}}]},
+                {
+                    "actions": [
+                        {
+                            "call_id": "call-auto-1",
+                            "name": pub_tool_name,
+                            "arguments": {},
+                            "binding": build_action_binding_payload(
+                                None,
+                                principal=build_execution_principal_from_run(claimed),
+                                args={},
+                                tool_name=pub_tool_name,
+                            ),
+                        }
+                    ]
+                },
             )
             int_id = interrupt.id
 
@@ -366,7 +384,7 @@ async def test_space_automation_schedule_failure_circuit_breaker_and_summary_bad
                 async with env.sessions.begin() as db:
                     claimed = await claim_run(db, latest_run_id)
                     assert claimed.lease_token is not None
-                    await fail_run(db, latest_run_id, claimed.lease_token, failure_code="model_error")
+                    await fail_run(db, latest_run_id, attempt_from_run(claimed), failure_code="model_error")
 
             # 自动任务已熔断暂停，空间摘要 failed_automation_count == 1，群时间线收到 paused 告警卡片
             auto_now = (await client.get(f"/api/v2/spaces/{space_id}/automations/{auto_id}", headers=alice_h)).json()
@@ -921,10 +939,12 @@ async def test_automation_session_isolation_and_disabled_delegator_validation(tm
         )
         assert m_ok.status_code == 201
         run_id = m_ok.json()["runs"][0]["run_id"]
+        async with env.sessions.begin() as db:
+            claimed_space_run = await claim_run(db, run_id)
         tool_ctx = ToolContext(
             run_id=run_id,
             owner_id=1,
-            lease_token="test-lease",
+            lease_token=claimed_space_run.lease_token or "",
             sessions=env.sessions,
             settings=AppSettings(),
         )

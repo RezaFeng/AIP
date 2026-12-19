@@ -17,14 +17,14 @@
 
 ### SSE 事件与鉴权
 
-[AG-UI 适配器](../app/services/runs/streaming/ag_ui.py) 输出 `@ag-ui/core` 1.0 事件。平台扩展事件分为四类（均不占用 AG-UI 帧序号 `sequence`）。
+[AG-UI 适配器](../app/services/runtime/streaming/ag_ui.py) 输出 `@ag-ui/core` 1.0 事件。平台扩展事件分为四类（均不占用 AG-UI 帧序号 `sequence`）。
 
 - `y-point.run-state` 与 `y-point.subagent-state` 通知主、子运行状态、细粒度 `execution_phase`、`active_interrupt_kind`、DAG `task_list`（含 `parent_id`/`depends_on`/`assigned_run_ids`/`deliverable_artifact_ids`）与分项 Token（`reported_input_tokens`/`reported_cached_input_tokens`/`reported_output_tokens`/`reported_reasoning_tokens`）变化。
 - `y-point.subagent-frame` 封装子运行的 AG-UI 帧。
 - `y-point.resource` 与 `y-point.subagent-resource` 通知正式交付物发布。
-- `y-point.blackboard` 在主运行流初始同步及黑板修订号变更时由 [会话黑板服务](../app/services/sessions/blackboard.py)（经 `RunBlackboardProvider`）生成并按 `fingerprint` 去重推送；[事件总线](../app/services/runs/streaming/bus.py) 维护跨进程黑板修订号，空闲轮询周期修订号未变时直接短路跳过查库。
+- `y-point.blackboard` 在主运行流初始同步及黑板修订号变更时由 [会话黑板服务](../app/services/sessions/blackboard.py)（经 `RunBlackboardProvider`）生成并按 `fingerprint` 去重推送；[事件总线](../app/services/runtime/streaming/bus.py) 维护跨进程黑板修订号，空闲轮询周期修订号未变时直接短路跳过查库。
 
-[事件总线](../app/services/runs/streaming/bus.py) 在单机模式使用进程内通知与环形缓冲；启用 Redis 后通过共享 Pub/Sub 与 Redis Stream 承载高频增量帧（`TEXT_MESSAGE_CONTENT`、`REASONING_MESSAGE_CONTENT`、`TOOL_CALL_ARGS`），并提供 $O(1)$ 尾部游标与跨进程黑板修订号计数，仅在结构边界将完整折叠块连同切片元数据（`ag_ui_seq`/`ag_ui_chunks`）一次性落盘。[运行事件](../app/services/runs/events.py) 与 [SSE 订阅](../app/services/runs/streaming/sse.py) 在重连时按 `after+1` 严格连续展开帧号，无损兼容历史逐行事件。
+[事件总线](../app/services/runtime/streaming/bus.py) 在单机模式使用进程内通知与环形缓冲；启用 Redis 后通过共享 Pub/Sub 与 Redis Stream 承载高频增量帧（`TEXT_MESSAGE_CONTENT`、`REASONING_MESSAGE_CONTENT`、`TOOL_CALL_ARGS`），并提供 $O(1)$ 尾部游标与跨进程黑板修订号计数，仅在结构边界将完整折叠块连同切片元数据（`ag_ui_seq`/`ag_ui_chunks`）一次性落盘。[运行事件](../app/services/runtime/attempts.py) 与 [SSE 订阅](../app/services/runtime/streaming/sse.py) 在重连时按 `after+1` 严格连续展开帧号，无损兼容历史逐行事件。
 
 ## 排队、执行与恢复
 
@@ -32,7 +32,7 @@
 
 Worker 通过数据库租约认领和续租，队列按 `handoff > P0 > P1 > P2` 优先级与同层 `tenant_id -> owner_id -> parent_run_id` 层次公平调度。`Agent.iter()` 每步新增消息以不可变分块写入 `yp_thread_message_chunk`，`yp_run_step_snapshot` 仅存 `message_refs_json` 索引与控制状态，随运行、中断和会话检查点在同一数据库事务提交；超期终态中间快照由 `prune_terminal_step_snapshots` 定期回收。
 
-[执行循环](../app/services/harness/loop.py) 取消固定步数硬截断，使用 `ClampOversizedMessages`、`TieredCompaction` 与 [比例上下文预算器](../app/core/context_budget.py) 动态分配注入区；`SemanticLivenessCapability` 追踪进展指纹，首次连续空转注入自省换路提示，再次空转安全挂起为 `stagnation_alert` 中断等待确认；`before_model_request` 在压缩完成后消费运行态收件箱事件并经 `WireRequestEnricher` 仅向出站副本注入记忆参考（绝不污染快照）。`record_run_usage` 同步累加 `reported_input_tokens`、`reported_cached_input_tokens`、`reported_output_tokens` 与 `reported_reasoning_tokens`。
+[执行循环](../app/services/runtime/steps.py) 取消固定步数硬截断，使用 `ClampOversizedMessages`、`TieredCompaction` 与 [比例上下文预算器](../app/core/context_budget.py) 动态分配注入区；`SemanticLivenessCapability` 追踪进展指纹，首次连续空转注入自省换路提示，再次空转安全挂起为 `stagnation_alert` 中断等待确认；`before_model_request` 在压缩完成后消费运行态收件箱事件并经 `WireRequestEnricher` 仅向出站副本注入记忆参考（绝不污染快照）。`record_run_usage` 同步累加 `reported_input_tokens`、`reported_cached_input_tokens`、`reported_output_tokens` 与 `reported_reasoning_tokens`。
 
 ## 人工干预
 

@@ -21,10 +21,12 @@ from app.models.auth import Admin
 from app.models.sandbox import SandboxLease
 from app.models.session import AgentSession
 from app.models.skill import Skill, SkillVersion
-from app.services.runs.lifecycle import claim_run, create_run
-from app.services.sandbox.contract import SandboxResourceSpec, SandboxSkillMount, build_safe_tar_gz, extract_safe_tar_gz
-from app.services.sandbox.opensandbox import OpenSandboxBackend, _sanitize_metadata_label
-from app.services.sandbox.sessions import (
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.lifecycle import create_run
+from app.services.sandbox.compute import ComputeInstanceStatus, SandboxExecResult
+from app.services.sandbox.mounts import SandboxSkillMount, resolve_mount_plan
+from app.services.sandbox.backends.opensandbox import OpenSandboxBackend, _sanitize_metadata_label
+from app.services.sandbox.lifecycle import (
     SandboxSessionManager,
     prune_local_tool_directories,
     register_referenced_skill_hash_loader,
@@ -92,59 +94,82 @@ def test_opensandbox_backend_builds_readonly_pvc_subpath_volumes(tmp_path: Path)
     assert no_vol_backend._build_skill_volumes(mounts) == []
 
 
-class _NativeMountFakeInstance(InMemorySandboxFiles):
-    def __init__(self, sandbox_id: str, registry: dict[str, "_NativeMountFakeInstance"], skill_mounts: Sequence[SandboxSkillMount]) -> None:
+class _NativeMountFakeStorage(InMemorySandboxFiles):
+    def __init__(self) -> None:
         super().__init__()
-        self.sandbox_id = sandbox_id
-        self._registry = registry
-        self.skill_mounts = list(skill_mounts)
         self.write_skill_calls = 0
-        self.destroyed = False
 
     async def write_skill_file(self, rel_path: str, data: bytes) -> int:
         self.write_skill_calls += 1
         return await super().write_skill_file(rel_path, data)
 
-    async def export_workspace_tar(self) -> bytes:
-        return build_safe_tar_gz(self.files)
 
-    async def import_workspace_tar(self, archive: bytes) -> None:
-        self.files.update(extract_safe_tar_gz(archive))
+class _NativeMountFakeInstance:
+    def __init__(self, instance_id: str, registry: dict[str, "_NativeMountFakeInstance"], skill_mounts: Sequence[SandboxSkillMount]) -> None:
+        self.instance_id = instance_id
+        self._registry = registry
+        self.skill_mounts = list(skill_mounts)
+        self.destroyed = False
 
-    async def renew(self, ttl_seconds: int) -> None:
-        del ttl_seconds
+    async def execute(self, request) -> SandboxExecResult:
+        del request
+        return SandboxExecResult(0, "", "", False, False, 1)
+
+    async def cancel(self, execution_id: str | None = None) -> bool:
+        del execution_id
+        return False
+
+    async def inspect(self) -> ComputeInstanceStatus:
+        return ComputeInstanceStatus(self.instance_id, "opensandbox", "stopped" if self.destroyed else "running")
 
     async def destroy(self) -> None:
         self.destroyed = True
-        self._registry.pop(self.sandbox_id, None)
+        self._registry.pop(self.instance_id, None)
 
 
 class _NativeMountFakeBackend:
     backend_name = "opensandbox"
     supports_native_skill_mounts = True
+    supports_background_commands = True
 
     def __init__(self) -> None:
         self.instances: dict[str, _NativeMountFakeInstance] = {}
-        self.created: list[_NativeMountFakeInstance] = []
+        self.storages: dict[str, _NativeMountFakeStorage] = {}
+        self.created: list[tuple[_NativeMountFakeInstance, _NativeMountFakeStorage]] = []
 
-    async def create_session_sandbox(
-        self,
-        *,
-        scope_key: str,
-        ttl_seconds: int,
-        skill_mounts: Sequence[SandboxSkillMount] = (),
-        resource_spec: SandboxResourceSpec | None = None,
-    ) -> _NativeMountFakeInstance:
-        del scope_key, ttl_seconds, resource_spec
+    @property
+    def capabilities(self):
+        from app.services.sandbox.mounts import BackendCapabilities
+
+        return BackendCapabilities(
+            backend_name=self.backend_name,
+            supports_readonly_workspace=True,
+            supports_readonly_input=True,
+            supports_network_deny=True,
+            supports_native_skill_mounts=True,
+            supports_persistent_workspace_volumes=False,
+            supports_background_commands=True,
+            supports_pid_isolation=True,
+            supports_resource_limits=True,
+        )
+
+    async def provision(self, mount_plan, identity=None, *, ttl_seconds: int = 1800) -> _NativeMountFakeInstance:
+        del identity, ttl_seconds
         sid = f"sbx-native-{len(self.created) + 1}"
-        inst = _NativeMountFakeInstance(sid, self.instances, skill_mounts)
+        inst = _NativeMountFakeInstance(sid, self.instances, mount_plan.skill_mounts)
+        storage = _NativeMountFakeStorage()
         self.instances[sid] = inst
-        self.created.append(inst)
+        self.storages[sid] = storage
+        self.created.append((inst, storage))
         return inst
 
-    async def connect_session_sandbox(self, sandbox_id: str) -> _NativeMountFakeInstance | None:
-        inst = self.instances.get(sandbox_id)
+    async def connect(self, instance_id: str) -> _NativeMountFakeInstance | None:
+        inst = self.instances.get(instance_id)
         return None if (inst is None or inst.destroyed) else inst
+
+    def open_workspace_storage(self, instance: _NativeMountFakeInstance, *, scope_key=None, lock_registry=None) -> _NativeMountFakeStorage:
+        del scope_key, lock_registry
+        return self.storages[instance.instance_id]
 
     async def aclose(self) -> None:
         for inst in list(self.instances.values()):
@@ -177,9 +202,9 @@ async def test_session_manager_native_skill_mounts_zero_copy_and_rebuild_on_chan
     async def _loader(_sessions, _run_id: str, _owner_id: int, _settings: AppSettings) -> list[SandboxSkillMount]:
         return list(current_mounts)
 
-    from app.services.sandbox import sessions as sessions_mod
+    from app.services.sandbox import lifecycle as sessions_mod
 
-    prev_loader = sessions_mod._SANDBOX_SKILL_MOUNT_LOADER
+    prev_loader = sessions_mod._SANDBOX_SKILL_MOUNT_LOADER.capture()
     register_sandbox_skill_mount_loader(_loader)
     backend = _NativeMountFakeBackend()
     manager = SandboxSessionManager(backend=backend, settings=settings)
@@ -193,13 +218,13 @@ async def test_session_manager_native_skill_mounts_zero_copy_and_rebuild_on_chan
 
         handle1 = await manager.acquire_for_run(sessions, claimed1, settings)
         assert len(backend.created) == 1
-        assert backend.created[0].write_skill_calls == 0
-        assert [m.content_hash for m in backend.created[0].skill_mounts] == ["1" * 64]
-        await handle1.instance.write_file("report.txt", b"keep-me")
+        assert backend.created[0][1].write_skill_calls == 0
+        assert [m.content_hash for m in backend.created[0][0].skill_mounts] == ["1" * 64]
+        await handle1.storage.write_bytes("report.txt", b"keep-me")
 
         # 同一 Skill 指纹再次获取：直接复用热沙箱，不重建
         handle1_again = await manager.acquire_for_run(sessions, claimed1, settings)
-        assert handle1_again.instance.sandbox_id == handle1.instance.sandbox_id
+        assert handle1_again.compute.instance_id == handle1.compute.instance_id
         assert len(backend.created) == 1
 
         # Skill 升级至新版本：自动导出 /workspace -> 重建带新卷的沙箱 -> 恢复 /workspace
@@ -208,12 +233,12 @@ async def test_session_manager_native_skill_mounts_zero_copy_and_rebuild_on_chan
         ]
         handle2 = await manager.acquire_for_run(sessions, claimed1, settings)
         assert len(backend.created) == 2
-        assert backend.created[0].destroyed is True
-        assert backend.created[1].write_skill_calls == 0
-        assert [m.content_hash for m in backend.created[1].skill_mounts] == ["2" * 64]
-        assert await handle2.instance.read_file("report.txt") == b"keep-me"
+        assert backend.created[0][0].destroyed is True
+        assert backend.created[1][1].write_skill_calls == 0
+        assert [m.content_hash for m in backend.created[1][0].skill_mounts] == ["2" * 64]
+        assert await handle2.storage.read_bytes("report.txt") == b"keep-me"
     finally:
-        sessions_mod._SANDBOX_SKILL_MOUNT_LOADER = prev_loader
+        sessions_mod._SANDBOX_SKILL_MOUNT_LOADER.restore(prev_loader)
         await manager.aclose()
         await engine.dispose()
 
@@ -260,7 +285,7 @@ async def test_opensandbox_create_passes_sanitized_scope_metadata(monkeypatch: p
         captured.update(kwargs)
         return _FakeSandbox()
 
-    monkeypatch.setattr("app.services.sandbox.opensandbox.Sandbox.create", _fake_create)
+    monkeypatch.setattr("app.services.sandbox.backends.opensandbox.Sandbox.create", _fake_create)
     backend = OpenSandboxBackend(
         CodeSandboxSettings(
             backend="opensandbox",
@@ -275,8 +300,21 @@ async def test_opensandbox_create_passes_sanitized_scope_metadata(monkeypatch: p
         volume_sub_path=f"packages/{'a' * 64}",
     )
     scope_key = "t1:u1:session:83d1780c-3402-48c5-b281-e45c1e93d372"
-    inst = await backend.create_session_sandbox(scope_key=scope_key, ttl_seconds=600, skill_mounts=[mount])
-    assert inst.sandbox_id == "sbx-meta-1"
+    cs = CodeSandboxSettings(
+        backend="opensandbox",
+        service_url="http://sandbox:8090",
+        skill_cache_volume="y-point-skill-cache",
+    )
+    plan = resolve_mount_plan(
+        tenant_id=1,
+        scope_key=scope_key,
+        workspace_mode="shared",
+        settings=cs,
+        skill_mounts=[mount],
+        backend_capabilities=backend.capabilities,
+    )
+    inst = await backend.provision(plan, ttl_seconds=600)
+    assert inst.instance_id == "sbx-meta-1"
     meta = captured.get("metadata")
     assert isinstance(meta, dict)
     label = meta.get("y_point_scope")
@@ -292,7 +330,7 @@ async def test_prune_local_tool_directories_uses_mark_and_sweep_for_cas_skills(
     tmp_path: Path,
 ) -> None:
     """CAS Skill 目录应按可达性保护：保留活跃 Skill/在用沙箱挂载，仅清理无引用废弃包与 .tmp-* 残留。"""
-    import app.services.sandbox.sessions as sessions_mod
+    import app.services.sandbox.lifecycle as sessions_mod
 
     engine = create_test_sqlite_engine(tmp_path / "cas_gc.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
@@ -367,7 +405,7 @@ async def test_prune_local_tool_directories_uses_mark_and_sweep_for_cas_skills(
     settings = CodeSandboxSettings(storage_dir=str(storage_dir), resource_grace_seconds=60)
     try:
         # 1) 未注册 skill loader 时的 fail-safe：仅清理 .tmp-*，不误删任何 64 位 CAS 目录
-        monkeypatch.setattr(sessions_mod, "_REFERENCED_SKILL_HASH_LOADER", None)
+        monkeypatch.setattr(sessions_mod._REFERENCED_SKILL_HASH_LOADER, "_value", None)
         res_unregistered = await prune_local_tool_directories(sessions, settings=settings)
         assert res_unregistered["directories"] == 1
         assert not dirs["tmp_crash"].exists()

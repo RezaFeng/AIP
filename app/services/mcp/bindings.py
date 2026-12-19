@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.custom_exception import CustomException
 from app.core.enums.governance import GranteeType, ResourceType
 from app.core.enums.mcp import McpSelectionMode, McpUserBindingMode
-from app.core.enums.tool import ToolApprovalMode, ToolEffect, narrow_access_tier
+from app.core.enums.tool import ToolApprovalMode, ToolAuthOutcome, ToolEffect, narrow_access_tier
 from app.core.settings import McpSettings
 from app.core.tenant import require_current_tenant_id, system_cross_tenant_scope
 from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionTool, McpUserCredential, RunMcpTool
@@ -38,11 +38,13 @@ _AUTO_TENANT = object()
 
 @dataclass(frozen=True, slots=True)
 class ResolvedRunMcpTool:
-    """校验通过后的运行态 MCP 工具解析结果（含从连接目录还原的入参 Schema）。"""
+    """校验通过后的运行态 MCP 工具解析结果（含从连接目录还原的入参 Schema 与授权事实）。"""
 
     row: RunMcpTool
     connection: McpConnection
     input_schema: dict[str, Any]
+    grant_access_tier: str | None = None
+    effective_effect: ToolEffect | None = None
 
 
 def _catalog_schema_hash(tool: McpConnectionTool) -> str:
@@ -793,6 +795,7 @@ async def _validate_run_mcp_tool(
     has_user_secret: bool | object = _UNSET,
     catalog_tool: McpConnectionTool | None | object = _UNSET,
     live_scope_tier: str | None | object = _UNSET,
+    allow_policy_tightening: bool = False,
 ) -> ResolvedRunMcpTool:
     raw_connection: McpConnection | None = (
         await db.get(McpConnection, row.connection_id) if connection is _UNSET else (connection if isinstance(connection, McpConnection) else None)
@@ -892,12 +895,18 @@ async def _validate_run_mcp_tool(
         require_all=bool(active_run and active_run.require_mcp_approval),
         settings=settings,
     )
-    if (not stored.write_blocked and policy["write_blocked"]) or (row.requires_approval is False and policy["requires_approval"]):
+    if not allow_policy_tightening and (
+        policy.get("source") == "invalid_policy"
+        or (not stored.is_denied and policy.get("outcome") == ToolAuthOutcome.DENY.value)
+        or (row.requires_approval is False and policy["requires_approval"])
+    ):
         raise CustomException(status_code=409, custom_code=10005, detail="MCP 审批策略已收紧，请重新提交运行")
     return ResolvedRunMcpTool(
         row=row,
         connection=resolved_connection,
         input_schema=dict(resolved_catalog.input_schema) if isinstance(resolved_catalog.input_schema, dict) else {},
+        grant_access_tier=decision.get("grant_access_tier"),
+        effective_effect=ToolEffect(effective_effect),
     )
 
 
@@ -970,6 +979,7 @@ async def load_run_mcp_tool(
     run: AgentRun | None = None,
     settings: McpSettings | None = None,
     live_scope_tier: str | None = None,
+    allow_policy_tightening: bool = False,
 ) -> ResolvedRunMcpTool:
     row = await db.scalar(
         select(RunMcpTool).where(
@@ -980,7 +990,15 @@ async def load_run_mcp_tool(
     )
     if row is None:
         raise CustomException(status_code=409, custom_code=10005, detail="MCP 工具授权已失效")
-    return await _validate_run_mcp_tool(db, row, actor_id, run=run, settings=settings, live_scope_tier=live_scope_tier)
+    return await _validate_run_mcp_tool(
+        db,
+        row,
+        actor_id,
+        run=run,
+        settings=settings,
+        live_scope_tier=live_scope_tier,
+        allow_policy_tightening=allow_policy_tightening,
+    )
 
 
 async def has_non_public_shared_run_mcp_connection(db: AsyncSession, run_id: str) -> bool:

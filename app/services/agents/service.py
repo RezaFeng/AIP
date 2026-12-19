@@ -9,7 +9,8 @@ import json
 import re
 from typing import Any
 
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import and_, case, cast, func, or_, select, update
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -25,7 +26,8 @@ from app.core.enums.governance import (
     ResourceType,
 )
 from app.core.enums.model import ModelCapability, ModelThinkingMode
-from app.core.enums.tool import BuiltinCapability
+from app.core.enums.tool import BuiltinCapability, ToolAuthReason
+from app.core.registry import PluginRegistry
 from app.core.security import RequestActorContext
 from app.core.tenant import require_current_tenant_id, system_cross_tenant_scope
 from app.models.agent import AgentConfig
@@ -44,11 +46,13 @@ from app.schemas.agent import (
     DefaultAgentSummaryOut,
 )
 from app.services.auth.approvals import list_approval_tickets
+from app.services.auth.authorization import DomainExecutionFact, register_run_execution_fact_provider
 from app.services.auth.grants import (
     GrantPrincipalContext,
     authorized_resource_ids_subquery,
     compute_share_scopes,
     has_resource_grant,
+    layered_resource_access_filter,
     list_resource_grants,
     load_effective_grants,
     principal_context_from_actor,
@@ -70,8 +74,8 @@ from app.services.mcp.bindings import (
     validate_agent_mcp_connections,
 )
 from app.services.providers.availability import check_model_eligibility, effective_capabilities
-from app.services.runs.hooks import evaluate_run_execution_allowed
-from app.services.runs.lifecycle import TERMINAL_STATES, request_cancel
+from app.services.runtime.contracts import evaluate_run_execution_allowed
+from app.services.runtime.lifecycle import TERMINAL_STATES, request_cancel
 from app.services.skills.bindings import (
     batch_agent_skill_bindings,
     has_active_agent_skills,
@@ -92,7 +96,7 @@ SYSTEM_DEFAULT_AGENT_PERSONA_PROMPT = (
 
 _SYSTEM_DEFAULT_ID_CACHE: dict[tuple[int, int, int], int] = {}
 AgentDeletedListener = Callable[[AsyncSession, int], Awaitable[None]]
-_AGENT_DELETED_LISTENERS: dict[str, AgentDeletedListener] = {}
+_AGENT_DELETED_LISTENERS: PluginRegistry[str, AgentDeletedListener] = PluginRegistry("agents.service.agent_deleted_listeners")
 
 ALLOWED_PROMPT_VARIABLES: frozenset[str] = frozenset({"current_date", "user_name", "agent_name"})
 
@@ -102,7 +106,7 @@ DEFAULT_DELEGATION_CARD: dict[str, Any] = {
     "non_goals": None,
     "input_hint": None,
     "output_contract": None,
-    "workspace_mode": AgentWorkspaceMode.SHARED.value,
+    "workspace_mode": AgentWorkspaceMode.ISOLATED.value,
 }
 
 _VAR_PATTERN = re.compile(r"\{\{\s*([a-zA-Z_][a-zA-Z0-9_]{0,63})\s*\}\}")
@@ -123,8 +127,8 @@ def normalize_delegation_card(raw: Mapping[str, Any] | None) -> dict[str, Any]:
     mode_raw = str(source.get("delegation_mode") or AgentDelegationMode.AUTO_ROUTABLE.value).strip()
     delegation_mode = mode_raw if mode_raw in _VALID_MODES else AgentDelegationMode.AUTO_ROUTABLE.value
 
-    ws_raw = str(source.get("workspace_mode") or AgentWorkspaceMode.SHARED.value).strip()
-    workspace_mode = ws_raw if ws_raw in _VALID_WORKSPACE_MODES else AgentWorkspaceMode.SHARED.value
+    ws_raw = str(source.get("workspace_mode") or AgentWorkspaceMode.ISOLATED.value).strip()
+    workspace_mode = ws_raw if ws_raw in _VALID_WORKSPACE_MODES else AgentWorkspaceMode.ISOLATED.value
 
     return {
         "delegation_mode": delegation_mode,
@@ -138,6 +142,8 @@ def normalize_delegation_card(raw: Mapping[str, Any] | None) -> dict[str, Any]:
 
 def resolve_direct_agent_workspace_mode(agent: AgentConfig, *, owner_id: int) -> str:
     """解析用户直聊或受控转交目标专职智能体的工作区隔离模式。"""
+    if getattr(agent, "is_system_default", False):
+        return AgentWorkspaceMode.SHARED.value
     mode = normalize_delegation_card(agent.delegation_card)["workspace_mode"]
     if mode in (AgentWorkspaceMode.READONLY.value, AgentWorkspaceMode.ISOLATED.value):
         return mode
@@ -525,7 +531,11 @@ async def can_execute_run_agent(db: AsyncSession, run: AgentRun) -> bool:
 
 
 def register_agent_deleted_listener(name: str, listener: AgentDeletedListener) -> None:
-    _AGENT_DELETED_LISTENERS[name] = listener
+    _AGENT_DELETED_LISTENERS.register(name, listener)
+
+
+def unregister_agent_deleted_listener(name: str) -> None:
+    _AGENT_DELETED_LISTENERS.unregister(name)
 
 
 async def _pending_agent_ticket_ids(
@@ -804,7 +814,12 @@ async def ensure_system_default_agent(
                     BuiltinCapability.CODE_EXECUTION.value,
                     BuiltinCapability.SUBAGENT_DELEGATION.value,
                 ],
-                delegation_card=normalize_delegation_card({"delegation_mode": AgentDelegationMode.DISABLED.value}),
+                delegation_card=normalize_delegation_card(
+                    {
+                        "delegation_mode": AgentDelegationMode.DISABLED.value,
+                        "workspace_mode": AgentWorkspaceMode.SHARED.value,
+                    }
+                ),
                 prompt_variables=[],
                 version=1,
                 is_deleted=0,
@@ -1031,6 +1046,52 @@ async def create_agent_config(
     return await serialize_agent(db, agent, actor_id=actor_id, actor=actor)
 
 
+def _agent_snapshot_has_key(key: str, dialect_name: str) -> Any:
+    if dialect_name == "postgresql":
+        return func.jsonb_exists(cast(AgentConfig.published_snapshot, JSONB), key)
+    return func.json_type(AgentConfig.published_snapshot, f"$.{key}").is_not(None)
+
+
+def _agent_effective_columns(actor_id: int, dialect_name: str) -> tuple[Any, Any, Any, Any, Any]:
+    """构造调用方可见口径的 Agent SQL 投影表达式（所有者看草稿，非所有者看发布快照）。"""
+    is_owner = AgentConfig.owner_id == actor_id
+    snap = AgentConfig.published_snapshot
+
+    eff_name = case(
+        (is_owner, AgentConfig.name),
+        else_=func.coalesce(func.nullif(snap["name"].as_string(), ""), AgentConfig.name),
+    )
+    eff_desc = case(
+        (is_owner, AgentConfig.description),
+        (_agent_snapshot_has_key("description", dialect_name), snap["description"].as_string()),
+        else_=AgentConfig.description,
+    )
+    eff_category = case(
+        (is_owner, AgentConfig.category),
+        (_agent_snapshot_has_key("category", dialect_name), snap["category"].as_string()),
+        else_=AgentConfig.category,
+    )
+    snap_enabled = func.coalesce(snap["enabled"].as_boolean(), True)
+    eff_enabled = case(
+        (is_owner, AgentConfig.enabled),
+        else_=and_(AgentConfig.enabled.is_(True), snap_enabled.is_(True)),
+    )
+    draft_mode = func.coalesce(
+        func.trim(AgentConfig.delegation_card["delegation_mode"].as_string()),
+        AgentDelegationMode.AUTO_ROUTABLE.value,
+    )
+    snap_mode = func.coalesce(
+        func.trim(snap[("delegation_card", "delegation_mode")].as_string()),
+        AgentDelegationMode.AUTO_ROUTABLE.value,
+    )
+    eff_mode = case(
+        (is_owner, draft_mode),
+        (_agent_snapshot_has_key("delegation_card", dialect_name), snap_mode),
+        else_=draft_mode,
+    )
+    return eff_name, eff_desc, eff_category, eff_enabled, eff_mode
+
+
 async def list_owned_agents(
     db: AsyncSession,
     actor_id: int,
@@ -1044,17 +1105,24 @@ async def list_owned_agents(
     scope: str = "mine",
     actor: RequestActorContext | None = None,
 ) -> AgentPageOut:
-    """分页返回专职 Agent 配置（mine 仅本人创建；public 已发布且获授权可用；usable 本人或已发布获授权可用）。"""
+    """权限过滤后 SQL 分页返回 Agent 配置：总数与页内 ID 复用同一谓词，仅对当前页批量装配详情。"""
     ctx = await _resolve_agent_ctx(db, actor_id, actor=actor)
-    granted_subq = authorized_resource_ids_subquery(ctx, ResourceType.AGENT)
+    bind = db.get_bind()
+    dialect_name = bind.dialect.name if bind is not None else "sqlite"
+
+    eff_name, eff_desc, eff_category, eff_enabled, eff_mode = _agent_effective_columns(actor_id, dialect_name)
+    layered_auth = layered_resource_access_filter(ctx, ResourceType.AGENT, AgentConfig.id, AgentConfig.tenant_id)
+    snap_enabled_true = func.coalesce(AgentConfig.published_snapshot["enabled"].as_boolean(), True).is_(True)
     published_granted = and_(
-        AgentConfig.id.in_(granted_subq),
+        layered_auth,
         AgentConfig.enabled.is_(True),
         AgentConfig.published_version.is_not(None),
         AgentConfig.published_snapshot.is_not(None),
+        or_(AgentConfig.owner_id == actor_id, snap_enabled_true),
     )
+
     if scope == "public":
-        scope_cond = published_granted
+        scope_cond: Any = published_granted
     elif scope == "usable":
         await ensure_user_default_agent(db, actor_id)
         scope_cond = or_(
@@ -1063,7 +1131,8 @@ async def list_owned_agents(
         )
     else:
         scope_cond = AgentConfig.owner_id == actor_id
-    conditions = [
+
+    conditions: list[Any] = [
         scope_cond,
         AgentConfig.space_id.is_(None),
         AgentConfig.is_deleted == 0,
@@ -1071,60 +1140,56 @@ async def list_owned_agents(
     if scope != "usable":
         conditions.append(AgentConfig.is_system_default.is_(False))
 
+    q_lower = q.strip().lower() if q and q.strip() else None
+    cat_filter = category.strip() if category and category.strip() else None
+    if q_lower is not None:
+        conditions.append(
+            or_(
+                func.lower(func.coalesce(eff_name, "")).contains(q_lower, autoescape=True),
+                func.lower(func.coalesce(eff_desc, "")).contains(q_lower, autoescape=True),
+            )
+        )
+    if cat_filter is not None:
+        conditions.append(eff_category == cat_filter)
+    if enabled is not None:
+        conditions.append(eff_enabled.is_(enabled))
+    if delegatable is not None:
+        is_delegatable = and_(
+            eff_enabled.is_(True),
+            func.coalesce(eff_mode, AgentDelegationMode.AUTO_ROUTABLE.value) != AgentDelegationMode.DISABLED.value,
+        )
+        conditions.append(is_delegatable if delegatable else ~is_delegatable)
+
+    total = int(await db.scalar(select(func.count(AgentConfig.id)).where(*conditions)) or 0)
+    offset = max(0, (page - 1) * page_size)
+    if total == 0 or offset >= total:
+        return AgentPageOut(items=[], total=total, page=page, page_size=page_size)
+
     order_clauses = (
-        (AgentConfig.name, AgentConfig.id)
+        (eff_name.asc(), AgentConfig.id.asc())
         if delegatable is not None
         else (AgentConfig.is_system_default.desc(), AgentConfig.id.desc())
     )
-    raw_candidates = list((await db.scalars(select(AgentConfig).where(*conditions).order_by(*order_clauses))).all())
-    if not raw_candidates:
-        return AgentPageOut(items=[], total=0, page=page, page_size=page_size)
+    page_ids = [
+        int(aid)
+        for aid in (
+            await db.scalars(
+                select(AgentConfig.id)
+                .where(*conditions)
+                .order_by(*order_clauses)
+                .offset(offset)
+                .limit(page_size)
+            )
+        ).all()
+    ]
+    if not page_ids:
+        return AgentPageOut(items=[], total=total, page=page, page_size=page_size)
 
-    non_owned_ids = [a.id for a in raw_candidates if a.owner_id != actor_id]
-    grants_by_agent: dict[int, list[Any]] = {}
-    if non_owned_ids:
-        for grant in await load_effective_grants(db, ctx, ResourceType.AGENT, non_owned_ids):
-            grants_by_agent.setdefault(int(grant.resource_id), []).append(grant)
-
-    q_lower = q.strip().lower() if q and q.strip() else None
-    cat_filter = category.strip() if category and category.strip() else None
-
-    filtered_pairs: list[tuple[AgentConfig, AgentConfig]] = []
-    for raw_agent in raw_candidates:
-        is_owner = raw_agent.owner_id == actor_id
-        if is_owner:
-            eff_agent = raw_agent
-        else:
-            if not is_agent_published(raw_agent):
-                continue
-            if not await has_layered_agent_access(db, ctx, raw_agent, effective_grants=grants_by_agent.get(raw_agent.id, ())):
-                continue
-            eff_agent = project_agent_for_consumer(raw_agent, is_owner=False)
-            if not eff_agent.enabled:
-                continue
-
-        if q_lower is not None:
-            haystack_name = (eff_agent.name or "").lower()
-            haystack_desc = (eff_agent.description or "").lower()
-            if q_lower not in haystack_name and q_lower not in haystack_desc:
-                continue
-        if cat_filter is not None and eff_agent.category != cat_filter:
-            continue
-        if enabled is not None and bool(eff_agent.enabled) != enabled:
-            continue
-        if delegatable is not None:
-            mode = normalize_delegation_card(eff_agent.delegation_card)["delegation_mode"]
-            is_delegatable = bool(eff_agent.enabled) and mode != AgentDelegationMode.DISABLED.value
-            if is_delegatable != delegatable:
-                continue
-        filtered_pairs.append((raw_agent, eff_agent))
-
-    if delegatable is not None:
-        filtered_pairs.sort(key=lambda pair: (pair[1].name, pair[1].id))
-
-    total = len(filtered_pairs)
-    sliced_pairs = filtered_pairs[(page - 1) * page_size : page * page_size]
-    sliced_raw = [raw for raw, _eff in sliced_pairs]
+    loaded_rows = {
+        int(row.id): row
+        for row in (await db.scalars(select(AgentConfig).where(AgentConfig.id.in_(page_ids)))).all()
+    }
+    sliced_raw = [loaded_rows[aid] for aid in page_ids if aid in loaded_rows]
     serialized_dicts = await serialize_agents_batch(db, sliced_raw, actor_id=actor_id, actor=actor)
 
     if delegatable is None:
@@ -1135,14 +1200,24 @@ async def list_owned_agents(
             page_size=page_size,
         )
 
-    model_ids = [eff.default_model_id for _raw, eff in sliced_pairs if eff.default_model_id is not None]
-    models_map = {m.id: m for m in (await db.scalars(select(ModelCatalog).where(ModelCatalog.id.in_(model_ids)))).all()} if model_ids else {}
+    sliced_eff = [
+        raw if raw.owner_id == actor_id else project_agent_for_consumer(raw, is_owner=False)
+        for raw in sliced_raw
+    ]
+    model_ids = [eff.default_model_id for eff in sliced_eff if eff.default_model_id is not None]
+    models_map = (
+        {m.id: m for m in (await db.scalars(select(ModelCatalog).where(ModelCatalog.id.in_(model_ids)))).all()}
+        if model_ids
+        else {}
+    )
     provider_ids = sorted({m.provider_id for m in models_map.values() if m.provider_id})
     providers_map = (
-        {p.id: p for p in (await db.scalars(select(ProviderConnection).where(ProviderConnection.id.in_(provider_ids)))).all()} if provider_ids else {}
+        {p.id: p for p in (await db.scalars(select(ProviderConnection).where(ProviderConnection.id.in_(provider_ids)))).all()}
+        if provider_ids
+        else {}
     )
     out_items: list[AgentOut] = []
-    for (_raw, eff_agent), data in zip(sliced_pairs, serialized_dicts, strict=True):
+    for eff_agent, data in zip(sliced_eff, serialized_dicts, strict=True):
         if eff_agent.default_model_id is None:
             data["selectable"] = True
             data["notice"] = None
@@ -1702,7 +1777,18 @@ class AgentPublicationAdapter:
         return warnings
 
 
+async def _agent_execution_fact_provider(db: AsyncSession, run: AgentRun) -> DomainExecutionFact | None:
+    if not await can_execute_run_agent(db, run):
+        return DomainExecutionFact(
+            allowed=False,
+            denial_reason=ToolAuthReason.AGENT_REVOKED,
+            denial_message="关联智能体不可用或执行授权已撤销",
+        )
+    return DomainExecutionFact(allowed=True)
+
+
 def register_agent_governance_plugins() -> None:
-    """注册智能体域的资源授权目标校验钩子与发布生命周期适配器（API 与 Worker 对称调用）。"""
+    """注册智能体域的资源授权目标校验钩子、发布生命周期适配器与执行授权事实提供方（API 与 Worker 对称调用）。"""
     register_grant_target_validator(ResourceType.AGENT.value, _validate_agent_grant_target)
     register_asset_publication_adapter(ResourceType.AGENT.value, AgentPublicationAdapter())
+    register_run_execution_fact_provider("agent_access", _agent_execution_fact_provider)

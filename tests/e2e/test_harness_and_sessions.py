@@ -8,8 +8,8 @@ from uuid import uuid4
 import pytest
 
 from app.core.enums.run import RunState
-from app.services.runs.streaming.ag_ui import load_ag_ui_frames
-from app.services.tools.assembly import make_worker_tool_resolver
+from app.services.runtime.streaming.ag_ui import load_ag_ui_frames
+from app.services.tools.bindings import make_worker_tool_resolver
 from app.services.worker.executor import dispatch_next_run
 from tests.support.ag_ui import VALIDATOR, environment, submit_agent_run, validate_frames
 from tests.support.models import (

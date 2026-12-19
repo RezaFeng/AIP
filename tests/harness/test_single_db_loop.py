@@ -15,24 +15,25 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.enums.common import UserRole
 from app.core.enums.run import InterruptDecision, InterruptKind, InterruptState, RunState
-from app.core.enums.tool import RecoveryPolicy, ToolEffect
+from app.core.enums.tool import RecoveryPolicy, ToolActionDomain, ToolAuthOutcome, ToolAuthReason, ToolEffect
 from app.core.settings import AppSettings
 from app.models.auth import Admin
 from app.models.run import AgentRun, RunInterrupt, RunStepSnapshot
 from app.models.session import AgentSession
-from app.services.harness.context import HarnessState, RuntimeRunConfig
-from app.services.harness.engine import execute_text_run
-from app.services.harness.loop import (
+from app.services.runtime.steps import HarnessState, RuntimeRunConfig
+from app.services.runtime.execution import execute_text_run
+from app.services.runtime.steps import (
     HarnessDeps,
     _build_deferred_tool_results,
     fork_checkpoint_state,
     load_latest_thread_snapshot,
     load_snapshot_messages,
 )
-from app.services.runs.interrupts import resolve_interrupt
-from app.services.runs.lifecycle import create_run
-from app.services.tools.assembly import finalize_resolved_toolset
-from app.services.tools.registry import ToolSpec, make_native_tool
+from app.services.runtime.interrupts import resolve_interrupt
+from app.services.runtime.lifecycle import AttemptRef, create_run
+from app.services.tools.bindings import finalize_resolved_toolset
+from app.services.auth.authorization import ToolAuthorizationDecision, ToolDefinition
+from app.services.tools.bindings import build_tool_spec, make_native_tool
 from tests.support.models import (
     ScriptedChatModel,
     TestModel,
@@ -138,15 +139,17 @@ async def test_native_ask_user_deferred_zero_replay_resume(tmp_path: Path) -> No
     """验证原生 pydantic_ai_harness.AskUser(answerer=None) 的 ask_user_question 单库挂起与零重放恢复。"""
     engine, sessions = await _make_sessions(tmp_path, "deferred-ask-user.db")
     try:
-        ask_spec = ToolSpec(
-            name=ASK_USER_TOOL_NAME,
+        ask_spec = build_tool_spec(
+            ToolDefinition(
+                name=ASK_USER_TOOL_NAME,
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.SAFE,
+                exclusive_scope="turn",
+                uses_execution_slot=False,
+                action_domain=ToolActionDomain.CONTROL_PLANE,
+            ),
             factory=None,
             enabled=lambda _run: True,
-            requires_approval=False,
-            effect=ToolEffect.READ,
-            recovery=RecoveryPolicy.SAFE,
-            exclusive_scope="turn",
-            uses_execution_slot=False,
             require_active_on_resolve=False,
         )
 
@@ -262,8 +265,14 @@ async def test_tool_approval_mixed_control_and_action_zero_replay_resume(tmp_pat
             sibling_calls.append(target)
             return f"READ_CHECK:{target}"
 
-        control_spec = ToolSpec(
-            name="record_control_plan",
+        control_spec = build_tool_spec(
+            ToolDefinition(
+                name="record_control_plan",
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.SAFE,
+                control_plane=True,
+                action_domain=ToolActionDomain.CONTROL_PLANE,
+            ),
             factory=lambda ctx: make_native_tool(
                 name="record_control_plan",
                 description="记录控制面计划",
@@ -273,13 +282,15 @@ async def test_tool_approval_mixed_control_and_action_zero_replay_resume(tmp_pat
                 base_context=ctx,
             ),
             enabled=lambda _run: True,
-            requires_approval=False,
-            effect=ToolEffect.READ,
-            recovery=RecoveryPolicy.SAFE,
-            control_plane=True,
         )
-        risky_spec = ToolSpec(
-            name="deploy_release",
+        risky_spec = build_tool_spec(
+            ToolDefinition(
+                name="deploy_release",
+                effect=ToolEffect.WRITE,
+                recovery=RecoveryPolicy.MANUAL,
+                action_domain=ToolActionDomain.PERSISTENT_ACTION,
+                default_requires_approval=True,
+            ),
             factory=lambda ctx: make_native_tool(
                 name="deploy_release",
                 description="执行高风险发布",
@@ -288,9 +299,11 @@ async def test_tool_approval_mixed_control_and_action_zero_replay_resume(tmp_pat
                 base_context=ctx,
             ),
             enabled=lambda _run: True,
-            requires_approval=True,
-            effect=ToolEffect.WRITE,
-            recovery=RecoveryPolicy.MANUAL,
+            decision=ToolAuthorizationDecision(
+                outcome=ToolAuthOutcome.REQUIRE_APPROVAL,
+                reason=ToolAuthReason.APPROVAL_REQUIRED,
+                source="test",
+            ),
         )
         sibling_tool = make_test_tool("check_release_health", run_sibling, args_model=_RiskyArgs)
 
@@ -355,15 +368,19 @@ async def test_approval_reject_or_stop_blocks_held_call_ids_with_tool_denied(tmp
         dummy_deps = HarnessDeps(
             run_config=RuntimeRunConfig(run_id="r1", owner_id=1, thread_id="t1", model_id=1, tool_names=()),
             sessions=sessions,
-            lease_token="lease",
+            attempt=AttemptRef(tenant_id=1, run_id="r1", worker_id=None, epoch=1, token="lease"),
             resolved_toolset=resolved_toolset([]),
             session_allowed_names=frozenset(),
             state=HarnessState(),
             settings=AppSettings(),
             tool_timeout_seconds=30,
         )
+        from app.services.auth.approvals import build_action_binding_payload
+
         pending = {"kind": InterruptKind.TOOL_APPROVAL.value, "held_call_ids": ["call-held-1"]}
-        payload = {"actions": [{"name": "deploy_release", "call_id": "call-risky-1"}]}
+        assert dummy_deps.principal is not None
+        risky_binding = build_action_binding_payload(None, principal=dummy_deps.principal, args={}, tool_name="deploy_release")
+        payload = {"actions": [{"name": "deploy_release", "call_id": "call-risky-1", "binding": risky_binding}]}
 
         for decision, raw_decisions, expect_denied in (
             ("approve", ["approve"], False),

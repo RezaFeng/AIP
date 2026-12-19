@@ -615,4 +615,5 @@ class SpaceFileOut(BaseModel):
     run_id: str | None = Field(default=None, description="关联运行 ID", examples=[None])
     message_seq: int | None = Field(default=None, description="关联消息序号", examples=[6, None])
     change_summary: str | None = Field(default=None, description="本版本变更摘要", examples=["更新 12 月华东区负荷明细", None])
+    available: bool = Field(default=True, description="底层对象存储产物是否仍处于有效可下载与可挂载状态", examples=[True, False])
     created_at: UtcDatetime = Field(description="创建时间（UTC）", examples=["2026-12-13T00:00:00Z"])

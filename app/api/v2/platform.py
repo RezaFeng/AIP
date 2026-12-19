@@ -17,7 +17,7 @@ from app.schemas.runtime_limits import BuiltinCapabilityOut, RuntimeLimitsOut
 from app.services.agents.service import get_default_agent_summary, update_default_agent_config
 from app.services.artifacts.codecs import MAX_FILES, context_max_bytes, image_upload_max_bytes, upload_max_bytes
 from app.services.auth.identity import list_audit_events
-from app.services.tools.registry import list_builtin_capabilities
+from app.services.tools.bindings import list_builtin_capabilities
 
 router = APIRouter(prefix="/platform", tags=["platform"])
 tools_catalog_router = APIRouter(tags=["tools"])

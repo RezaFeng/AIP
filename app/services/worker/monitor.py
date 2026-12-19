@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from app.core.settings import WorkerSettings
 from app.core.tenant import system_cross_tenant_scope
 from app.models.run import RunWorkerHeartbeat
-from app.services.runs.lifecycle import db_shanghai_now
+from app.services.runtime.attempts import db_shanghai_now
 
 DEFAULT_WORKER_STALE_SECONDS = WorkerSettings().stale_seconds
 WORKER_STALE_SECONDS = DEFAULT_WORKER_STALE_SECONDS
@@ -32,17 +32,28 @@ async def register_worker(
 ) -> None:
     now = await db_shanghai_now(db)
     resolved_host = (hostname or socket.gethostname() or "")[:128] or None
-    db.add(
-        RunWorkerHeartbeat(
-            id=worker_id,
-            started_at=now,
-            last_seen_at=now,
-            hostname=resolved_host,
-            max_concurrency=max(1, int(max_concurrency)),
-            active_runs=0,
-            draining=False,
+    concurrency = max(1, int(max_concurrency))
+    existing = await db.get(RunWorkerHeartbeat, worker_id)
+    if existing is not None:
+        existing.started_at = now
+        existing.last_seen_at = now
+        existing.stopped_at = None
+        existing.hostname = resolved_host
+        existing.max_concurrency = concurrency
+        existing.active_runs = 0
+        existing.draining = False
+    else:
+        db.add(
+            RunWorkerHeartbeat(
+                id=worker_id,
+                started_at=now,
+                last_seen_at=now,
+                hostname=resolved_host,
+                max_concurrency=concurrency,
+                active_runs=0,
+                draining=False,
+            )
         )
-    )
     await db.flush()
 
 

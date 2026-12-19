@@ -13,11 +13,12 @@ from uuid import uuid4
 from fastapi import Request
 from fastapi.responses import StreamingResponse
 from loguru import logger
-from sqlalchemy import exists, func, or_, select, update
+from sqlalchemy import exists, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
+from app.core.registry import PluginRegistry
 from app.core.enums.model import ModelCapability, ModelDefaultSlot, ModelThinkingMode
 from app.core.enums.run import InterruptKind, InterruptState, RunExecutionMode, RunState, RunTriggerSource, describe_run_failure
 from app.core.enums.space import (
@@ -62,16 +63,18 @@ from app.services.artifacts.codecs import (
     ArtifactNotFoundError,
     ArtifactTooLargeError,
 )
+from app.services.artifacts.access import load_ready_artifact_ids_set
 from app.services.artifacts.context import check_context_files, save_run_attachments
+from app.services.artifacts.store import pin_artifacts_retention_by_ids
 from app.services.providers.availability import check_model_eligibility, effective_capabilities, resolve_default_model
-from app.services.runs.hooks import RunAccessDecision
-from app.services.runs.lifecycle import (
+from app.services.runtime.contracts import RunAccessDecision
+from app.services.runtime.lifecycle import (
     TERMINAL_STATES,
     RunConflictError,
     create_run,
     pop_post_commit_signals,
 )
-from app.services.runs.streaming.bus import notify_worker_wakeup
+from app.services.runtime.streaming.bus import notify_worker_wakeup
 from app.services.sessions.service import (
     SpaceTopicSessionSummary,
     create_space_topic_session,
@@ -112,7 +115,7 @@ from app.services.spaces.service import (
     update_space_last_message_metadata,
 )
 from app.services.spaces.streaming import build_space_event_stream, drain_space_events, queue_space_event
-from app.services.tools.registry import snapshot_run_tools
+from app.services.tools.bindings import snapshot_run_tools
 
 
 _HUMAN_WAIT_INTERRUPT_KINDS: tuple[str, ...] = tuple(HUMAN_WAIT_INTERRUPT_KINDS)
@@ -155,18 +158,22 @@ class SpaceMessageWithdrawnListener(Protocol):
     ) -> None: ...
 
 
-_SPACE_MESSAGE_CREATED_LISTENERS: dict[str, SpaceMessageCreatedListener] = {}
-_SPACE_MESSAGE_WITHDRAWN_LISTENERS: dict[str, SpaceMessageWithdrawnListener] = {}
+_SPACE_MESSAGE_CREATED_LISTENERS: PluginRegistry[str, SpaceMessageCreatedListener] = PluginRegistry(
+    "spaces.timeline.message_created_listeners"
+)
+_SPACE_MESSAGE_WITHDRAWN_LISTENERS: PluginRegistry[str, SpaceMessageWithdrawnListener] = PluginRegistry(
+    "spaces.timeline.message_withdrawn_listeners"
+)
 
 
 def register_space_message_created_listener(name: str, listener: SpaceMessageCreatedListener) -> None:
     """注册协作空间人类消息入库同事务监听器（依赖倒置，零反向导入）。"""
-    _SPACE_MESSAGE_CREATED_LISTENERS[name] = listener
+    _SPACE_MESSAGE_CREATED_LISTENERS.register(name, listener)
 
 
 def unregister_space_message_created_listener(name: str) -> None:
     """注销协作空间消息创建监听器。"""
-    _SPACE_MESSAGE_CREATED_LISTENERS.pop(name, None)
+    _SPACE_MESSAGE_CREATED_LISTENERS.unregister(name)
 
 
 async def notify_space_message_created(
@@ -178,7 +185,7 @@ async def notify_space_message_created(
     seq: int,
     agent_id: int | None = None,
 ) -> None:
-    for listener in tuple(_SPACE_MESSAGE_CREATED_LISTENERS.values()):
+    for listener in _SPACE_MESSAGE_CREATED_LISTENERS.values():
         await listener(
             db,
             tenant_id=tenant_id,
@@ -191,12 +198,12 @@ async def notify_space_message_created(
 
 def register_space_message_withdrawn_listener(name: str, listener: SpaceMessageWithdrawnListener) -> None:
     """注册协作空间消息撤回同事务监听器（供记忆域级联失效证据与索引）。"""
-    _SPACE_MESSAGE_WITHDRAWN_LISTENERS[name] = listener
+    _SPACE_MESSAGE_WITHDRAWN_LISTENERS.register(name, listener)
 
 
 def unregister_space_message_withdrawn_listener(name: str) -> None:
     """注销协作空间消息撤回监听器。"""
-    _SPACE_MESSAGE_WITHDRAWN_LISTENERS.pop(name, None)
+    _SPACE_MESSAGE_WITHDRAWN_LISTENERS.unregister(name)
 
 
 async def notify_space_message_withdrawn(
@@ -206,7 +213,7 @@ async def notify_space_message_withdrawn(
     space_id: str,
     message_id: str,
 ) -> None:
-    for listener in tuple(_SPACE_MESSAGE_WITHDRAWN_LISTENERS.values()):
+    for listener in _SPACE_MESSAGE_WITHDRAWN_LISTENERS.values():
         await listener(
             db,
             tenant_id=tenant_id,
@@ -700,22 +707,25 @@ async def _serialize_space_runs(
         )
     ).all():
         pending_interrupts.setdefault(str(rid), (str(iid), str(kind)))
-    file_counts = {
-        str(rid): int(cnt)
-        for rid, cnt in (
-            await db.execute(
-                select(CollabFile.run_id, func.count(CollabFile.id))
-                .where(
-                    CollabFile.space_id == space_id,
-                    CollabFile.run_id.in_(all_run_ids),
-                    CollabFile.removed_at.is_(None),
-                    CollabFile.is_deleted == 0,
-                )
-                .group_by(CollabFile.run_id)
+    raw_run_files = (
+        await db.execute(
+            select(CollabFile.run_id, CollabFile.artifact_id).where(
+                CollabFile.space_id == space_id,
+                CollabFile.run_id.in_(all_run_ids),
+                CollabFile.removed_at.is_(None),
+                CollabFile.is_deleted == 0,
             )
-        ).all()
-        if rid is not None
-    }
+        )
+    ).all()
+    ready_file_artifact_ids = await load_ready_artifact_ids_set(
+        db,
+        [str(aid) for _rid, aid in raw_run_files if aid],
+    )
+    file_counts: dict[str, int] = {}
+    for rid, aid in raw_run_files:
+        if rid is not None and str(aid) in ready_file_artifact_ids:
+            key = str(rid)
+            file_counts[key] = file_counts.get(key, 0) + 1
 
     active_member_ids = {
         int(uid)
@@ -946,6 +956,7 @@ async def launch_space_task_run(
     display_name_override: str | None = None,
     automation_id: str | None = None,
     automation_approval_policy: str | None = None,
+    delivery_target_session_id: str | None = None,
     mcp_settings: McpSettings | None = None,
     run_settings: RunRuntimeSettings | None = None,
 ) -> AgentRun:
@@ -1017,6 +1028,8 @@ async def launch_space_task_run(
             triggered_by_user_id=actor_id,
             credential_actor_id=eff_cred_actor_id,
             trigger_message_seq=trigger_message_seq,
+            cancel_epoch=int(getattr(topic_session, "cancel_epoch", 0) or 0),
+            delivery_target_session_id=delivery_target_session_id,
             allow_thread_queue=allow_thread_queue,
             run_settings=active_run_settings,
         )
@@ -1095,6 +1108,8 @@ async def launch_space_task_run(
             triggered_by_user_id=actor_id,
             credential_actor_id=cred_actor_id,
             trigger_message_seq=trigger_message_seq,
+            cancel_epoch=int(getattr(topic_session, "cancel_epoch", 0) or 0),
+            delivery_target_session_id=delivery_target_session_id,
             allow_thread_queue=allow_thread_queue,
             run_settings=active_run_settings,
         )
@@ -1338,73 +1353,18 @@ async def dispatch_ambient_space_targets(
     return spawned
 
 
-async def post_space_message(
+async def _select_space_message_participants(
     db: AsyncSession,
-    space_id: str,
-    actor: Admin,
+    space: CollabSpace,
     body: SpaceMessageCreateIn,
     *,
-    idempotency_key: str,
-    artifact_settings: ArtifactStorageSettings | None = None,
-    mcp_settings: McpSettings | None = None,
-    run_settings: RunRuntimeSettings | None = None,
-    redis_enabled: bool = False,
-) -> SpaceMessageCreateOut:
-    """发送群消息并按结构化 @ 列表并发唤醒目标（无 @ 且开启 smart_assist 时 0 延迟提交后后台触发智能感知路由）。"""
-    space, member = await get_active_space_and_member(db, space_id, actor.id)
-    if space.archived:
-        raise CustomException(status_code=409, custom_code=10005, detail="协作空间已归档，无法发送消息")
-
-    # 基于唯一部分索引 uq_yp_collab_message_idem 的幂等重放检查与载荷冲突校验
-    prev = await db.scalar(
-        select(CollabMessage).where(
-            CollabMessage.space_id == space_id,
-            CollabMessage.sender_user_id == actor.id,
-            CollabMessage.idempotency_key == idempotency_key,
-            CollabMessage.is_deleted == 0,
-        )
-    )
-    if prev is not None:
-        if prev.content != body.content:
-            raise CustomException(status_code=409, error_code="IDEMPOTENCY_CONFLICT", detail="相同幂等键提交了不同的消息内容")
-        prior_runs = list(
-            (
-                await db.scalars(
-                    select(AgentRun)
-                    .where(
-                        AgentRun.space_id == space_id,
-                        AgentRun.trigger_message_seq == prev.seq,
-                        AgentRun.parent_run_id.is_(None),
-                        AgentRun.is_deleted == 0,
-                    )
-                    .order_by(AgentRun.create_time.asc(), AgentRun.id.asc())
-                )
-            ).all()
-        )
-        return SpaceMessageCreateOut(
-            message=(await serialize_space_messages(db, [prev]))[0],
-            runs=await _serialize_space_runs(db, space, member, prior_runs),
-        )
-
-    replied_msg: CollabMessage | None = None
-    if body.reply_to_seq is not None:
-        replied_msg = await db.scalar(
-            select(CollabMessage).where(
-                CollabMessage.space_id == space_id,
-                CollabMessage.seq == body.reply_to_seq,
-                CollabMessage.is_deleted == 0,
-            )
-        )
-        if replied_msg is None:
-            raise CustomException(status_code=404, custom_code=10002, detail="引用的群消息不存在")
-
-    try:
-        artifacts = await load_accessible_artifacts_by_ids(db, actor.id, body.artifact_ids)
-    except ArtifactNotFoundError as exc:
-        raise CustomException(status_code=404, custom_code=10002, detail=str(exc)) from None
-    context_ids = set(body.context_artifact_ids)
-
-    # 仅处理结构化 mentions（彻底移除正文子串 @ 模糊扫描兜底）
+    artifacts: Sequence[Any],
+    context_ids: set[str],
+    replied_msg: CollabMessage | None,
+    artifact_settings: ArtifactStorageSettings | None,
+) -> tuple[list[dict[str, Any]], list[int], list[_ResolvedTarget], bool]:
+    """阶段 A（参与者选择）：仅基于结构化 mentions 与引用回复解析目标用户与可执行智能体清单，不做建 Run 写操作。"""
+    space_id = space.id
     mentions: list[dict[str, Any]] = []
     valid_mentioned_user_ids: list[int] = []
     if body.mention_user_ids:
@@ -1536,8 +1496,18 @@ async def post_space_message(
 
     if body.session_id and len(resolved_targets) > 1:
         raise CustomException(status_code=400, custom_code=10006, detail="显式指定 session_id 时仅支持单目标唤醒")
+    return mentions, valid_mentioned_user_ids, resolved_targets, suppress_ambient
 
-    # Phase 1：零外部 I/O 确定性快速路径规划；需路由模型判定空闲话题归属的目标留待落库后后台并发路由
+
+async def _plan_space_message_routes(
+    db: AsyncSession,
+    space: CollabSpace,
+    body: SpaceMessageCreateIn,
+    *,
+    resolved_targets: Sequence[_ResolvedTarget],
+    replied_msg: CollabMessage | None,
+) -> tuple[list[tuple[_ResolvedTarget, PlannedTopicRoute]], list[_ResolvedTarget]]:
+    """阶段 B（消息路由规划）：零外部 I/O 确定性快速路径规划，将需模型路由的目标分流至异步队列。"""
     immediate_routes: list[tuple[_ResolvedTarget, PlannedTopicRoute]] = []
     deferred_targets: list[_ResolvedTarget] = []
     for target in resolved_targets:
@@ -1554,8 +1524,166 @@ async def post_space_message(
             immediate_routes.append((target, deterministic))
         else:
             deferred_targets.append(target)
+    return immediate_routes, deferred_targets
 
-    # Phase 2：快速原子写入阶段（申请消息序号、落库消息、物化会话与运行）
+
+async def _launch_space_message_runs(
+    db: AsyncSession,
+    space: CollabSpace,
+    actor: Admin,
+    body: SpaceMessageCreateIn,
+    *,
+    user_msg: CollabMessage,
+    msg_seq: int,
+    idempotency_key: str,
+    actor_display: str,
+    resolved_targets: Sequence[_ResolvedTarget],
+    immediate_routes: Sequence[tuple[_ResolvedTarget, PlannedTopicRoute]],
+    artifacts: Sequence[Any],
+    mcp_settings: McpSettings | None,
+    run_settings: RunRuntimeSettings | None,
+    redis_enabled: bool,
+) -> list[AgentRun]:
+    """阶段 C（同事务创建任务运行）：沿用同一创建事务物化话题会话并经由 launch_space_task_run 创建 Run。"""
+    space_id = space.id
+    spawned_runs: list[AgentRun] = []
+    for target, plan in immediate_routes:
+        topic_session = plan.existing_session or await create_space_topic_session(
+            db,
+            space_id=space_id,
+            creator_id=actor.id,
+            agent_id=target.agent_id,
+            model_id=target.model.id,
+            title=plan.topic_title,
+        )
+        topic_title = topic_session.title
+        target_key = "assistant" if target.agent_id is None else str(target.agent_id)
+        req_key = build_space_run_request_key(space_id, idempotency_key, target_key)
+        run = await launch_space_task_run(
+            db,
+            space,
+            target=target.target,
+            actor_id=actor.id,
+            actor_display_name=actor_display,
+            input_text=body.content,
+            request_key=req_key,
+            topic_session=topic_session,
+            allow_thread_queue=plan.allow_thread_queue,
+            trigger_message_seq=msg_seq,
+            artifacts=artifacts,
+            context_artifact_ids=target.context_artifact_ids,
+            extra_skill_ids=body.skill_ids,
+            require_mcp_approval=body.require_mcp_approval,
+            thinking_mode_override=body.thinking_mode,
+            mcp_settings=mcp_settings,
+            run_settings=run_settings,
+        )
+        spawned_runs.append(run)
+        if len(resolved_targets) == 1:
+            user_msg.session_id = topic_session.id
+            user_msg.thread_id = topic_session.thread_id
+            user_msg.payload = {**(user_msg.payload or {}), "session_id": topic_session.id, "topic_title": topic_title}
+        queue_space_event(
+            db,
+            space_id,
+            "run.state",
+            payload={
+                "run_id": run.id,
+                "state": run.state,
+                "agent_id": run.agent_id,
+                "session_id": topic_session.id,
+                "topic_title": topic_title,
+                "trigger_message_seq": msg_seq,
+            },
+            redis_enabled=redis_enabled,
+        )
+    return spawned_runs
+
+
+async def post_space_message(
+    db: AsyncSession,
+    space_id: str,
+    actor: Admin,
+    body: SpaceMessageCreateIn,
+    *,
+    idempotency_key: str,
+    artifact_settings: ArtifactStorageSettings | None = None,
+    mcp_settings: McpSettings | None = None,
+    run_settings: RunRuntimeSettings | None = None,
+    redis_enabled: bool = False,
+) -> SpaceMessageCreateOut:
+    """发送群消息：在同一创建事务内依次执行参与者选择、确定性消息路由规划、消息落盘与任务运行创建。"""
+    space, member = await get_active_space_and_member(db, space_id, actor.id)
+    if space.archived:
+        raise CustomException(status_code=409, custom_code=10005, detail="协作空间已归档，无法发送消息")
+
+    # 基于唯一部分索引 uq_yp_collab_message_idem 的幂等重放检查与载荷冲突校验
+    prev = await db.scalar(
+        select(CollabMessage).where(
+            CollabMessage.space_id == space_id,
+            CollabMessage.sender_user_id == actor.id,
+            CollabMessage.idempotency_key == idempotency_key,
+            CollabMessage.is_deleted == 0,
+        )
+    )
+    if prev is not None:
+        if prev.content != body.content:
+            raise CustomException(status_code=409, error_code="IDEMPOTENCY_CONFLICT", detail="相同幂等键提交了不同的消息内容")
+        prior_runs = list(
+            (
+                await db.scalars(
+                    select(AgentRun)
+                    .where(
+                        AgentRun.space_id == space_id,
+                        AgentRun.trigger_message_seq == prev.seq,
+                        AgentRun.parent_run_id.is_(None),
+                        AgentRun.is_deleted == 0,
+                    )
+                    .order_by(AgentRun.create_time.asc(), AgentRun.id.asc())
+                )
+            ).all()
+        )
+        return SpaceMessageCreateOut(
+            message=(await serialize_space_messages(db, [prev]))[0],
+            runs=await _serialize_space_runs(db, space, member, prior_runs),
+        )
+
+    replied_msg: CollabMessage | None = None
+    if body.reply_to_seq is not None:
+        replied_msg = await db.scalar(
+            select(CollabMessage).where(
+                CollabMessage.space_id == space_id,
+                CollabMessage.seq == body.reply_to_seq,
+                CollabMessage.is_deleted == 0,
+            )
+        )
+        if replied_msg is None:
+            raise CustomException(status_code=404, custom_code=10002, detail="引用的群消息不存在")
+
+    try:
+        artifacts = await load_accessible_artifacts_by_ids(db, actor.id, body.artifact_ids)
+    except ArtifactNotFoundError as exc:
+        raise CustomException(status_code=404, custom_code=10002, detail=str(exc)) from None
+    context_ids = set(body.context_artifact_ids)
+
+    mentions, valid_mentioned_user_ids, resolved_targets, suppress_ambient = await _select_space_message_participants(
+        db,
+        space,
+        body,
+        artifacts=artifacts,
+        context_ids=context_ids,
+        replied_msg=replied_msg,
+        artifact_settings=artifact_settings,
+    )
+    immediate_routes, deferred_targets = await _plan_space_message_routes(
+        db,
+        space,
+        body,
+        resolved_targets=resolved_targets,
+        replied_msg=replied_msg,
+    )
+
+    # 原子写入阶段（申请消息序号、落库消息、同事务物化会话与创建运行）
     msg_seq = await allocate_space_seq(db, space_id, 1)
     now = shanghai_now(naive=True)
     msg_payload: dict[str, Any] = {}
@@ -1629,60 +1757,29 @@ async def post_space_message(
             source_type=SpaceFileSource.USER_UPLOAD,
             producer_user_id=actor.id,
             message_seq=msg_seq,
+            pin_retention=False,
+            space_locked=True,
         )
+    if artifacts:
+        await pin_artifacts_retention_by_ids(db, [art.id for art in artifacts])
 
-    spawned_runs: list[AgentRun] = []
     actor_display = (actor.nickname or actor.username or f"用户#{actor.id}").strip()
-    for target, plan in immediate_routes:
-        topic_session = plan.existing_session or await create_space_topic_session(
-            db,
-            space_id=space_id,
-            creator_id=actor.id,
-            agent_id=target.agent_id,
-            model_id=target.model.id,
-            title=plan.topic_title,
-        )
-        topic_title = topic_session.title
-        target_key = "assistant" if target.agent_id is None else str(target.agent_id)
-        req_key = build_space_run_request_key(space_id, idempotency_key, target_key)
-        run = await launch_space_task_run(
-            db,
-            space,
-            target=target.target,
-            actor_id=actor.id,
-            actor_display_name=actor_display,
-            input_text=body.content,
-            request_key=req_key,
-            topic_session=topic_session,
-            allow_thread_queue=plan.allow_thread_queue,
-            trigger_message_seq=msg_seq,
-            artifacts=artifacts,
-            context_artifact_ids=target.context_artifact_ids,
-            extra_skill_ids=body.skill_ids,
-            require_mcp_approval=body.require_mcp_approval,
-            thinking_mode_override=body.thinking_mode,
-            mcp_settings=mcp_settings,
-            run_settings=run_settings,
-        )
-        spawned_runs.append(run)
-        if len(resolved_targets) == 1:
-            user_msg.session_id = topic_session.id
-            user_msg.thread_id = topic_session.thread_id
-            user_msg.payload = {**(user_msg.payload or {}), "session_id": topic_session.id, "topic_title": topic_title}
-        queue_space_event(
-            db,
-            space_id,
-            "run.state",
-            payload={
-                "run_id": run.id,
-                "state": run.state,
-                "agent_id": run.agent_id,
-                "session_id": topic_session.id,
-                "topic_title": topic_title,
-                "trigger_message_seq": msg_seq,
-            },
-            redis_enabled=redis_enabled,
-        )
+    spawned_runs = await _launch_space_message_runs(
+        db,
+        space,
+        actor,
+        body,
+        user_msg=user_msg,
+        msg_seq=msg_seq,
+        idempotency_key=idempotency_key,
+        actor_display=actor_display,
+        resolved_targets=resolved_targets,
+        immediate_routes=immediate_routes,
+        artifacts=artifacts,
+        mcp_settings=mcp_settings,
+        run_settings=run_settings,
+        redis_enabled=redis_enabled,
+    )
 
     routing_enqueued = False
     if deferred_targets:

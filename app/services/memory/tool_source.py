@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.enums.run import RunCallKind
-from app.core.enums.tool import RecoveryPolicy, ToolEffect
+from app.core.enums.tool import RecoveryPolicy, ToolActionDomain, ToolEffect
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun
 from app.services.memory.service import (
@@ -25,14 +25,15 @@ from app.services.memory.service import (
     resolve_run_access_plan,
     save_memory_from_run,
 )
-from app.services.runs.streaming.bus import notify_worker_wakeup
-from app.services.tools.registry import (
+from app.services.runtime.streaming.bus import notify_worker_wakeup
+from app.services.auth.authorization import ToolDefinition
+from app.services.tools.bindings import (
     ToolCatalogEntry,
     ToolContext,
     ToolSourceContext,
     ToolSpec,
+    build_tool_spec,
     make_native_tool,
-    resolve_builtin_write_policy,
     resolve_run_access_tier,
     supports_tools,
 )
@@ -180,38 +181,47 @@ class MemoryToolSource:
         plan = await resolve_run_access_plan(db, run, settings=deps.settings)
         if not plan.enabled:
             return ()
+        tier = context.access_tier if context.access_tier is not None else await resolve_run_access_tier(db, run)
+        resource_id = run.space_id or run.project_id or str(run.owner_id)
         specs: list[ToolSpec] = [
-            ToolSpec(
-                name=SEARCH_MEMORY_ENTRY.model_name,
+            build_tool_spec(
+                ToolDefinition(
+                    name=SEARCH_MEMORY_ENTRY.model_name,
+                    effect=ToolEffect.READ,
+                    recovery=RecoveryPolicy.SAFE,
+                    call_kind=RunCallKind.TOOL,
+                    display_name=SEARCH_MEMORY_ENTRY.display_name,
+                    prompt_fragment=MEMORY_PROMPT_FRAGMENT,
+                    action_domain=ToolActionDomain.PERSISTENT_ACTION,
+                ),
                 factory=_make_search_tool,
                 enabled=lambda current: current.id == run.id,
-                requires_approval=False,
-                effect=ToolEffect.READ,
-                recovery=RecoveryPolicy.SAFE,
-                call_kind=RunCallKind.TOOL,
-                display_name=SEARCH_MEMORY_ENTRY.display_name,
-                prompt_fragment=MEMORY_PROMPT_FRAGMENT,
+                run=run,
+                facts=context.policy_facts,
+                access_tier=tier,
+                resource_type="memory",
+                resource_id=resource_id,
             )
         ]
         if plan.can_write and run.parent_run_id is None and run.automation_id is None:
-            tier = context.access_tier if context.access_tier is not None else await resolve_run_access_tier(db, run)
-            write_blocked, requires_approval, policy_verified = resolve_builtin_write_policy(
-                tier,
-                default_requires_approval=False,
-                default_policy_verified=True,
-            )
             specs.append(
-                ToolSpec(
-                    name=SAVE_MEMORY_ENTRY.model_name,
+                build_tool_spec(
+                    ToolDefinition(
+                        name=SAVE_MEMORY_ENTRY.model_name,
+                        effect=ToolEffect.WRITE,
+                        recovery=RecoveryPolicy.IDEMPOTENT,
+                        call_kind=RunCallKind.TOOL,
+                        display_name=SAVE_MEMORY_ENTRY.display_name,
+                        action_domain=ToolActionDomain.PERSISTENT_ACTION,
+                        default_requires_approval=False,
+                    ),
                     factory=_make_save_tool,
                     enabled=lambda current: current.id == run.id,
-                    requires_approval=requires_approval,
-                    policy_verified=policy_verified,
-                    write_blocked=write_blocked,
-                    effect=ToolEffect.WRITE,
-                    recovery=RecoveryPolicy.IDEMPOTENT,
-                    call_kind=RunCallKind.TOOL,
-                    display_name=SAVE_MEMORY_ENTRY.display_name,
+                    run=run,
+                    facts=context.policy_facts,
+                    access_tier=tier,
+                    resource_type="memory",
+                    resource_id=resource_id,
                 )
             )
         return tuple(specs)

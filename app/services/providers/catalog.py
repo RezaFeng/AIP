@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """内网与云端供应商连接、逻辑模型目录、多槽位默认模型、引用盘点迁移与治理发布适配器领域服务（v2）。"""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import suppress
 import hashlib
 import json
 from typing import Any, Literal
@@ -13,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.credentials import decrypt_provider_credentials, encrypt_provider_credentials
 from app.core.custom_exception import CustomException
+from app.core.registry import PluginSlot
 from app.core.enums.governance import (
     ApprovalTicketState,
     AssetOwnerScope,
@@ -1058,6 +1060,43 @@ async def get_provider_references(
     )
 
 
+ProviderInvalidationBroadcaster = Callable[..., Awaitable[None]]
+_PROVIDER_INVALIDATION_BROADCASTER: PluginSlot[ProviderInvalidationBroadcaster] = PluginSlot(
+    "providers.catalog.invalidation_broadcaster"
+)
+
+
+def register_provider_invalidation_broadcaster(broadcaster: ProviderInvalidationBroadcaster | None) -> None:
+    """注册跨进程供应商失效/撤销广播回调（由 composition 装配，保持 providers -> runtime 零反向依赖）。"""
+    _PROVIDER_INVALIDATION_BROADCASTER.set(broadcaster)
+
+
+async def _invalidate_and_broadcast_provider(
+    provider_id: int,
+    *,
+    abort_active: bool,
+    reason: str,
+    revoked_version: int | None = None,
+    redis_enabled: bool = False,
+) -> None:
+    await get_provider_client_pool().invalidate_async(
+        provider_id,
+        abort_active=abort_active,
+        reason=reason,
+        revoked_version=revoked_version,
+    )
+    broadcaster = _PROVIDER_INVALIDATION_BROADCASTER.get()
+    if broadcaster is not None:
+        with suppress(Exception):
+            await broadcaster(
+                provider_id=provider_id,
+                abort_active=abort_active,
+                reason=reason,
+                revoked_version=revoked_version,
+                redis_enabled=redis_enabled,
+            )
+
+
 async def update_provider(
     db: AsyncSession,
     provider_id: int,
@@ -1066,6 +1105,7 @@ async def update_provider(
     *,
     expected_version: int,
     actor: RequestActorContext | None = None,
+    redis_enabled: bool = False,
 ) -> ProviderOut:
     provider = await get_provider_or_404(db, provider_id)
     _require_can_mutate_asset(provider.tenant_id, actor, asset_label="推理通道")
@@ -1189,7 +1229,16 @@ async def update_provider(
     else:
         await _persist()
 
-    get_provider_client_pool().invalidate(provider.id)
+    abort_active = bool(creds_changed or provider.status == 0)
+    reason = "credentials_revoked" if abort_active else "config_changed"
+    revoked_version: int = int(provider.version) if provider.status == 0 else max(0, int(provider.version) - 1)
+    await _invalidate_and_broadcast_provider(
+        provider.id,
+        abort_active=abort_active,
+        reason=reason,
+        revoked_version=revoked_version,
+        redis_enabled=redis_enabled,
+    )
     return _serialize_provider(provider, actor=actor)
 
 
@@ -1201,6 +1250,7 @@ async def deactivate_provider(
     *,
     expected_version: int,
     actor: RequestActorContext | None = None,
+    redis_enabled: bool = False,
 ) -> ProviderDeactivateOut:
     """单事务原子迁移全部通道下模型引用并停用供应商连接。"""
     provider = await get_provider_or_404(db, provider_id)
@@ -1267,7 +1317,13 @@ async def deactivate_provider(
     else:
         audit(db, "provider.deactivated", actor_id=actor_id, target_id=provider.id)
         await commit_catalog(db)
-    get_provider_client_pool().invalidate(provider.id)
+    await _invalidate_and_broadcast_provider(
+        provider.id,
+        abort_active=True,
+        reason="provider_deactivated",
+        revoked_version=int(provider.version),
+        redis_enabled=redis_enabled,
+    )
     return ProviderDeactivateOut(
         provider_id=provider.id,
         status=0,
@@ -1286,6 +1342,7 @@ async def delete_provider(
     *,
     expected_version: int,
     actor: RequestActorContext | None = None,
+    redis_enabled: bool = False,
 ) -> None:
     provider = await get_provider_or_404(db, provider_id)
     _require_can_mutate_asset(provider.tenant_id, actor, asset_label="推理通道")
@@ -1307,7 +1364,13 @@ async def delete_provider(
     else:
         audit(db, "provider.deleted", actor_id=actor_id, target_id=provider.id)
         await db.commit()
-    get_provider_client_pool().invalidate(provider.id)
+    await _invalidate_and_broadcast_provider(
+        provider.id,
+        abort_active=True,
+        reason="provider_deleted",
+        revoked_version=int(provider.version),
+        redis_enabled=redis_enabled,
+    )
 
 
 async def test_provider_connection(
@@ -1322,6 +1385,22 @@ async def test_provider_connection(
     provider_snapshot = _snapshot_provider(provider)
     await db.rollback()
     result = await probe_provider(provider_snapshot)
+    if result.model_context_windows:
+        existing_rows = list(
+            (
+                await db.scalars(
+                    select(ModelCatalog).where(
+                        ModelCatalog.provider_id == provider_id,
+                        ModelCatalog.external_id.in_(list(result.model_context_windows.keys())),
+                        ModelCatalog.is_deleted == 0,
+                    )
+                )
+            ).all()
+        )
+        for row in existing_rows:
+            detected_cw = result.model_context_windows.get(row.external_id)
+            if detected_cw is not None and detected_cw > 0 and row.probed_context_window != detected_cw:
+                row.probed_context_window = detected_cw
     audit(db, "provider.tested", actor_id=actor_id, target_id=provider_id)
     await db.commit()
     return result
@@ -1340,15 +1419,26 @@ async def discover_provider_models(
     probe = await probe_provider(provider_snapshot)
     existing_ids: set[str] = set()
     if probe.models:
-        existing_ids = set(
-            await db.scalars(
-                select(ModelCatalog.external_id).where(
-                    ModelCatalog.provider_id == provider_id,
-                    ModelCatalog.external_id.in_(probe.models),
-                    ModelCatalog.is_deleted == 0,
+        existing_rows = list(
+            (
+                await db.scalars(
+                    select(ModelCatalog).where(
+                        ModelCatalog.provider_id == provider_id,
+                        ModelCatalog.external_id.in_(probe.models),
+                        ModelCatalog.is_deleted == 0,
+                    )
                 )
-            )
+            ).all()
         )
+        dirty_probed = False
+        for row in existing_rows:
+            existing_ids.add(row.external_id)
+            detected_cw = probe.model_context_windows.get(row.external_id)
+            if detected_cw is not None and detected_cw > 0 and row.probed_context_window != detected_cw:
+                row.probed_context_window = detected_cw
+                dirty_probed = True
+        if dirty_probed:
+            await db.commit()
     items: list[DiscoveredModelOut] = []
     for model_id in probe.models:
         items.append(
@@ -1356,6 +1446,7 @@ async def discover_provider_models(
                 external_id=model_id,
                 display_name=probe.model_names.get(model_id, model_id)[:128],
                 inferred_kind=infer_model_kind(model_id),
+                detected_context_window=probe.model_context_windows.get(model_id),
                 already_added=model_id in existing_ids,
             )
         )
@@ -1511,9 +1602,11 @@ async def _serialize_models_batch(
             availability_failure=model.availability_failure,
             availability_checked_at=model.availability_checked_at,
             context_window=model.context_window,
+            probed_context_window=getattr(model, "probed_context_window", None),
             standard_model=model.standard_model,
             effective_context_window=resolve_effective_context_window(
                 explicit_context_window=model.context_window,
+                probed_context_window=getattr(model, "probed_context_window", None),
                 standard_model=model.standard_model,
                 external_id=model.external_id,
             ),

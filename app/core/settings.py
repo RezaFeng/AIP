@@ -1,5 +1,9 @@
 from dataclasses import dataclass, field
+import json
+import os
 from pathlib import Path
+import re
+from typing import Any
 
 from app.core.enums.tool import ToolSchemaMode
 
@@ -61,6 +65,16 @@ class CodeSandboxSettings:
     resource_grace_seconds: int = 300
     resource_reconcile_seconds: int = 60
 
+    @property
+    def platform_max_cpus(self) -> float:
+        """平台沙箱实例绝对 CPU 上限（取标准档与高配档上界，避免标准档隐式覆盖高配档）。"""
+        return max(float(self.cpus), float(self.heavy_cpus))
+
+    @property
+    def platform_max_memory_mib(self) -> int:
+        """平台沙箱实例绝对内存上限（取标准档与高配档上界，避免标准档隐式覆盖高配档）。"""
+        return max(int(self.memory_mib), int(self.heavy_memory_mib))
+
 
 @dataclass(frozen=True, slots=True)
 class McpSettings:
@@ -109,6 +123,12 @@ class RunRuntimeSettings:
     max_map_items_per_call: int = 24
     max_subagents_per_turn: int = 24
     max_subagents_per_session_window: int = 48
+    max_delegation_depth: int = 2
+    unknown_model_context_window: int = 32768
+    default_root_max_total_actions: int = 200
+    root_max_total_actions: int | None = None
+    root_max_model_calls: int | None = None
+    root_max_total_tokens: int | None = None
     stagnation_window_steps: int = 4
     stagnation_strike2_window_steps: int = 3
     stagnation_error_collision_threshold: int = 3
@@ -138,6 +158,8 @@ class WorkerSettings:
     maintenance_lease_seconds: int = 45
     snapshot_retention_days: int = 7
     snapshot_archive_to_s3: bool = False
+    runtime_dir: str = ""
+    instance_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,7 +192,7 @@ class MemorySettings:
 
     enabled: bool = True
     recall_budget_ratio: float = 0.05
-    default_context_window: int = 8192
+    default_context_window: int = 32768
     search_depth: int = 8
     index_generation: str = "g1"
     query_timeout_seconds: float = 0.3
@@ -204,3 +226,86 @@ def resolve_sandbox_root(storage_dir: str | Path = ".run-private/tool-sandbox") 
     if not root.is_absolute():
         return BASE_DIR / root
     return root
+
+
+_SAFE_WORKER_INSTANCE_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def sanitize_worker_instance_id(raw: str) -> str:
+    """将 Worker 实例标识清洗为安全的单层目录/文件名片段（纯标准库，供探针与预检零开销复用）。"""
+    cleaned = _SAFE_WORKER_INSTANCE_RE.sub("-", (raw or "").strip()).strip("-.")
+    return cleaned[:64] if cleaned else f"worker-{os.getpid()}"
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerRuntimePaths:
+    """单个 Worker 实例隔离的运行命名空间（健康文件、就绪标记与专属临时目录）。"""
+
+    instance_id: str
+    instance_dir: Path | None
+    tmp_dir: Path | None
+    health_file: Path | None
+    readiness_file: Path | None
+
+
+def resolve_worker_runtime_paths(
+    *,
+    worker_id: str,
+    runtime_dir: Path | str | None = None,
+    health_file: Path | str | None = None,
+    instance_id: str | None = None,
+) -> WorkerRuntimePaths:
+    """计算当前 Worker 独占的健康标识、就绪标记与临时目录路径，杜绝多副本共享目录互相覆盖。"""
+    resolved_instance = sanitize_worker_instance_id(instance_id or worker_id)
+    raw_runtime = str(runtime_dir).strip() if runtime_dir is not None else ""
+    raw_health = str(health_file).strip() if health_file is not None else ""
+
+    if raw_runtime:
+        inst_dir = Path(raw_runtime) / f"instance-{resolved_instance}"
+        tmp_dir = inst_dir / "tmp"
+        resolved_health = Path(raw_health) if raw_health else (inst_dir / "health.json")
+        resolved_ready = inst_dir / "ready"
+        return WorkerRuntimePaths(
+            instance_id=resolved_instance,
+            instance_dir=inst_dir,
+            tmp_dir=tmp_dir,
+            health_file=resolved_health,
+            readiness_file=resolved_ready,
+        )
+
+    if raw_health:
+        hf = Path(raw_health)
+        return WorkerRuntimePaths(
+            instance_id=resolved_instance,
+            instance_dir=None,
+            tmp_dir=None,
+            health_file=hf,
+            readiness_file=hf.parent / f".{resolved_instance}.ready",
+        )
+
+    return WorkerRuntimePaths(
+        instance_id=resolved_instance,
+        instance_dir=None,
+        tmp_dir=None,
+        health_file=None,
+        readiness_file=None,
+    )
+
+
+def read_worker_health_marker(path: Path) -> dict[str, Any] | None:
+    """解析 Worker 健康标记文件（兼容新版 JSON 与旧版纯 UUID 文本）。"""
+    try:
+        raw = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    if raw.startswith("{"):
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict) and isinstance(parsed.get("worker_id"), str) and parsed["worker_id"].strip():
+                return parsed
+        except ValueError:
+            return None
+        return None
+    return {"worker_id": raw, "state": "ready"}

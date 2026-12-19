@@ -29,8 +29,8 @@ from app.services.mcp.bindings import (
 )
 from app.services.mcp.client import build_mcp_toolset, resolve_auth_material
 from app.services.mcp.tool_source import McpToolSource, deliver_mcp_mapped_result
-from app.services.tools.execution import RemoteToolError
-from app.services.tools.registry import ToolContext, ToolSourceContext
+from app.services.tools.definitions import RemoteToolError
+from app.services.tools.bindings import ToolContext, ToolSourceContext
 from tests.support.v2 import TestUserSpec, seed_model, v2_test_env
 
 

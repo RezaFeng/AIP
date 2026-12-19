@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
 """AG-UI 协议提交、隔离 HTTP/数据库测试环境与官方 Schema 校验夹具。"""
 
+from collections.abc import Sequence
 from contextlib import asynccontextmanager
 import json
 from pathlib import Path
 import re
+from typing import Any
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -25,8 +27,8 @@ from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.session import AgentSession
 from app.services.auth.rbac import ensure_builtin_roles
 from app.services.auth.tenants import enroll_tenant_member, ensure_default_tenant
-from app.services.runs.lifecycle import get_owned_run
-from app.services.runs.streaming.ag_ui import EVENT_ADAPTER, load_ag_ui_frames
+from app.services.runtime.lifecycle import get_owned_run
+from app.services.runtime.streaming.ag_ui import EVENT_ADAPTER, load_ag_ui_frames
 from tests.support.paths import FIXTURES_DIR
 from tests.support.v2 import cached_password_hash, create_test_sqlite_engine
 
@@ -43,9 +45,49 @@ def validate_frames(frames: list[dict]) -> list[dict]:
     return [frame["event"] for frame in frames]
 
 
-def sse_events(text: str) -> list[dict]:
-    """读取 SSE 数据帧，忽略注释和项目命名资源通知。"""
-    return [json.loads(line[6:]) for line in text.splitlines() if line.startswith("data: ")]
+def parse_sse_frames(body: str) -> list[tuple[str | None, str | None, dict[str, Any]]]:
+    """解析 SSE 原始文本为 `(event_id, event_name, payload)` 列表；未命名协议帧的 `event_name` 为 None。"""
+    frames: list[tuple[str | None, str | None, dict[str, Any]]] = []
+    cur_id: str | None = None
+    cur_event: str | None = None
+    cur_data: list[str] = []
+    for line in body.splitlines():
+        if not line:
+            if cur_data:
+                frames.append((cur_id, cur_event, json.loads("\n".join(cur_data))))
+                cur_id, cur_event, cur_data = None, None, []
+            continue
+        if line.startswith(":"):
+            continue
+        if line.startswith("id:"):
+            cur_id = line.split(":", 1)[1].strip()
+        elif line.startswith("event:"):
+            cur_event = line.split(":", 1)[1].strip()
+        elif line.startswith("data:"):
+            cur_data.append(line.split(":", 1)[1].lstrip(" "))
+    if cur_data:
+        frames.append((cur_id, cur_event, json.loads("\n".join(cur_data))))
+    return frames
+
+
+def extract_protocol_frames(
+    frames: Sequence[tuple[str | None, str | None, dict[str, Any]]],
+    run_id: str,
+) -> list[tuple[int, dict[str, Any]]]:
+    """严格提取标准 AG-UI 协议帧：对需要游标的协议帧拒绝缺失或错误 ID，绝不静默过滤。"""
+    protocol: list[tuple[int, dict[str, Any]]] = []
+    for event_id, event_name, payload in frames:
+        if event_name is None:
+            assert event_id is not None, f"AG-UI 协议帧缺少游标 id: {payload!r}"
+            prefix, sep, seq_str = event_id.rpartition(":")
+            assert sep == ":" and prefix == run_id and seq_str.isdecimal() and int(seq_str) >= 1, (
+                f"AG-UI 协议帧游标格式或 run_id 不合法: expected '{run_id}:<pos_int>', got {event_id!r}"
+            )
+            protocol.append((int(seq_str), payload))
+        else:
+            assert event_name.startswith("y-point."), f"未知 SSE 命名事件: {event_name!r}"
+            assert event_id is None, f"命名侧信道事件 {event_name!r} 不应携带协议游标 id={event_id!r}"
+    return protocol
 
 
 @asynccontextmanager
@@ -174,10 +216,7 @@ async def _submission_stream(run_id, request, actor, db, **kwargs):
     after = kwargs.get("after", 0)
     frames = await load_ag_ui_frames(db, run.id, after=after)
     encoder = EventEncoder()
-    content = "".join(
-        f"id: {run_id}:{frame['sequence']}\n" + encoder.encode(EVENT_ADAPTER.validate_python(frame["event"]))
-        for frame in frames
-    )
+    content = "".join(f"id: {run_id}:{frame['sequence']}\n" + encoder.encode(EVENT_ADAPTER.validate_python(frame["event"])) for frame in frames)
     return StreamingResponse(iter([content]), media_type="text/event-stream")
 
 

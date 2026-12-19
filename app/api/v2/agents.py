@@ -30,7 +30,7 @@ from app.services.agents.service import (
     update_agent_config,
     upgrade_agent_bindings,
 )
-from app.services.runs.lifecycle import drain_run_notifications
+from app.services.runtime.lifecycle import drain_run_notifications
 
 router = APIRouter(prefix="/agents", tags=["agents"])
 

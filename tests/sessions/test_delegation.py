@@ -20,9 +20,21 @@ from app.models.run import AgentRun, RunInterrupt
 from app.models.sandbox import SandboxLease
 from app.models.skill import RunSkill
 from app.services.agents.service import ensure_system_default_agent
-from app.services.harness.engine import execute_text_run
-from app.services.runs.lifecycle import RunConflictError, claim_run, complete_run, create_run, drain_run_notifications
-from app.services.sandbox.sessions import SandboxSessionManager, destroy_scope_sandbox, resolve_sandbox_scope
+from app.services.runtime.execution import execute_text_run
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.finalization import complete_run
+from app.services.runtime.lifecycle import (
+    RunConflictError,
+    attempt_from_run,
+    create_run,
+    flush_post_commit_signals,
+    pop_post_commit_signals,
+)
+from app.services.sandbox.lifecycle import (
+    SandboxSessionManager,
+    destroy_scope_sandbox,
+    resolve_sandbox_scope,
+)
 from app.services.sessions import delegation as delegation_mod
 from app.services.sessions.delegation import (
     DelegationToolSource,
@@ -34,10 +46,10 @@ from app.services.sessions.delegation import (
 from app.services.skills.package import pack_package_zip
 from app.services.skills.registry import import_skill_zip
 from app.services.skills.tool_source import register_skill_tool_sources
-from app.services.tools.assembly import make_worker_tool_resolver
+from app.services.tools.bindings import make_worker_tool_resolver
 from app.services.tools.builtin.code_execution import CodeExecutionToolSource
 from app.services.tools.builtin.workspace import WorkspaceToolSource, is_readonly_workspace_run
-from app.services.tools.registry import ToolSourceContext
+from app.services.tools.bindings import ToolSourceContext
 from tests.support.ag_ui import environment, submit_agent_run
 from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls, extract_all_text
 from tests.support.v2 import create_test_sqlite_engine, v2_test_env
@@ -65,6 +77,9 @@ async def test_advisory_locks_slot_guard_and_reconcile_pending_delegations(tmp_p
         async def scalar(self, *_args, **_kwargs):
             return RunState.COMPLETED
 
+        async def get(self, *_args, **_kwargs):
+            return None
+
     await delegation_mod._resolve_ready_delegation(PgFakeDb(), "parent-x", delegation_mod.shanghai_now(naive=True))  # type: ignore[arg-type]
     assert len(executed_locks) == 1
     assert "pg_advisory_xact_lock" in executed_locks[0][0]
@@ -77,7 +92,7 @@ async def test_advisory_locks_slot_guard_and_reconcile_pending_delegations(tmp_p
             return 0
 
     await guard_subagent_claim_slot(PgSlotFakeDb(), AgentRun(id="child-1", owner_id=1, parent_run_id="parent-x", thread_id="t1"))  # type: ignore[arg-type]
-    assert executed_locks[0][1] == {"lock_key": "subagent_slot:parent-x"}
+    assert executed_locks[0][1] == {"lock_key": "subagent_slot:parent:parent-x"}
 
     # 2. guard_subagent_claim_slot 严格拦截超额并发
     prev_limit = get_max_parallel_subagents()
@@ -108,9 +123,9 @@ async def test_advisory_locks_slot_guard_and_reconcile_pending_delegations(tmp_p
 
             # 3. reconcile_pending_delegations 补偿唤醒孤立卡住的 INTERRUPTED 父运行
             async with sessions.begin() as db:
-                await complete_run(db, c1.id, c1.lease_token, final_text="c1 done", checkpoint_id="cp-c1")
+                await complete_run(db, c1.id, attempt_from_run(c1), final_text="c1 done")
                 c2 = await claim_run(db, c2.id)
-                await complete_run(db, c2.id, c2.lease_token, final_text="c2 done", checkpoint_id="cp-c2")
+                await complete_run(db, c2.id, attempt_from_run(c2), final_text="c2 done")
                 parent_row = await db.get(AgentRun, parent.id)
                 assert parent_row is not None
                 parent_row.state = RunState.INTERRUPTED
@@ -130,11 +145,10 @@ async def test_advisory_locks_slot_guard_and_reconcile_pending_delegations(tmp_p
             async with sessions.begin() as db:
                 resolved = await reconcile_pending_delegations(db)
                 assert resolved == 1
-                notifications = dict(db.info.pop("_pending_run_notifications", {}))
-            assert parent.id in notifications
+                signals = pop_post_commit_signals(db)
+            assert parent.id in signals.notifications
+            await flush_post_commit_signals(sessions, signals, redis_enabled=False)
             async with sessions() as db:
-                db.info["_pending_run_notifications"] = notifications
-                await drain_run_notifications(db, redis_enabled=False)
                 fixed_int = await db.get(RunInterrupt, "int-stuck-1")
                 assert fixed_int is not None
                 assert fixed_int.state == InterruptState.RESOLVED
@@ -261,14 +275,14 @@ async def test_first_class_subagent_parity_readonly_code_exec_isolated_scope_and
         text_only_adhoc = by_name["纯文本调研员"]
         ro_specialist = by_name["sp-ro"]
 
-        assert full_adhoc["workspace_mode"] == AgentWorkspaceMode.SHARED.value
+        assert full_adhoc["workspace_mode"] == AgentWorkspaceMode.ISOLATED.value
         assert BuiltinCapability.CODE_EXECUTION.value in full_adhoc["agent_builtin_capabilities"]
         assert BuiltinCapability.SUBAGENT_DELEGATION.value not in full_adhoc["agent_builtin_capabilities"]
 
         assert ro_code_adhoc["workspace_mode"] == AgentWorkspaceMode.READONLY.value
         assert BuiltinCapability.CODE_EXECUTION.value in ro_code_adhoc["agent_builtin_capabilities"]
 
-        assert text_only_adhoc["workspace_mode"] == AgentWorkspaceMode.SHARED.value
+        assert text_only_adhoc["workspace_mode"] == AgentWorkspaceMode.READONLY.value
         assert BuiltinCapability.CODE_EXECUTION.value not in text_only_adhoc["agent_builtin_capabilities"]
 
         assert ro_specialist["workspace_mode"] == AgentWorkspaceMode.READONLY.value
@@ -347,12 +361,12 @@ async def test_first_class_subagent_parity_readonly_code_exec_isolated_scope_and
             h_main = await mgr.acquire_for_run(sessions, main_run, settings=settings)
             h_a = await mgr.acquire_for_run(sessions, c_a, settings=settings)
             h_b = await mgr.acquire_for_run(sessions, c_b, settings=settings)
-            await h_a.instance.write_file("only_a.txt", b"secret-a")
-            assert (await h_a.instance.read_file("only_a.txt")) == b"secret-a"
-            assert "only_a.txt" not in {e.path for e in await h_b.instance.list_files()}
-            assert "only_a.txt" not in {e.path for e in await h_main.instance.list_files()}
-            assert "iso-skill/SKILL.md" in {e.path for e in await h_a.instance.list_skill_files()}
-            assert "iso-skill/SKILL.md" not in {e.path for e in await h_b.instance.list_skill_files()}
+            await h_a.storage.write_bytes("only_a.txt", b"secret-a")
+            assert (await h_a.storage.read_bytes("only_a.txt")) == b"secret-a"
+            assert "only_a.txt" not in {e.path for e in await h_b.storage.list_entries("workspace")}
+            assert "only_a.txt" not in {e.path for e in await h_main.storage.list_entries("workspace")}
+            assert "iso-skill/SKILL.md" in {e.path for e in await h_a.storage.list_entries("skills")}
+            assert "iso-skill/SKILL.md" not in {e.path for e in await h_b.storage.list_entries("skills")}
 
             # 3. destroy_scope_sandbox 对 session_id 进行全量级联清理（包含主租约和所有 :sub:* 租约）
             async with sessions() as db:
@@ -424,7 +438,7 @@ async def test_long_horizon_await_any_cancel_send_message_and_already_done_await
         assert len(children) == 2
         child_a = next(c for c in children if c["display_name"] == "极速探索者")
         child_b = next(c for c in children if c["display_name"] == "深度分析者")
-        assert child_a["workspace_mode"] == AgentWorkspaceMode.SHARED.value
+        assert child_a["workspace_mode"] == AgentWorkspaceMode.ISOLATED.value
         assert child_a["execution_mode"] == RunExecutionMode.BACKGROUND.value
 
         # 执行完 child_a -> wait='any' 立即唤醒父运行，并带回 pending_run_ids=[child_b]
@@ -478,7 +492,7 @@ async def test_long_horizon_await_any_cancel_send_message_and_already_done_await
         assert b_now["state"] == RunState.CANCELLED
         followup_a = next(c for c in all_children if c["id"] not in {child_a["id"], child_b["id"]})
         assert followup_a["display_name"] == "极速探索者"
-        assert followup_a["workspace_mode"] == AgentWorkspaceMode.SHARED.value
+        assert followup_a["workspace_mode"] == AgentWorkspaceMode.ISOLATED.value
 
         # 执行 followup_a 并检验其复用同一 thread_id 与上一轮完整记忆
         async with sessions() as db:

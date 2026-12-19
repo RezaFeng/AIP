@@ -15,6 +15,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.common import MessageRole
+from app.core.registry import PluginRegistry
 from app.core.enums.memory import (
     MemoryIndexOperation,
     MemoryItemOrigin,
@@ -27,9 +28,9 @@ from app.core.enums.memory import (
     MemorySourceType,
     MemorySuppressionReason,
 )
-from app.core.tenant import tenant_scope
+from app.core.tenant import system_cross_tenant_scope, tenant_scope
 from app.models.base import shanghai_now
-from app.models.memory import MemoryEvidence, MemoryItem, MemoryJob, MemoryScope
+from app.models.memory import MemoryEvidence, MemoryItem, MemoryJob, MemoryProjection, MemoryScope
 from app.models.run import AgentRun, AgentRunMessage
 from app.services.memory.policy import resolve_run_access_plan, write_memory
 from app.services.memory.protocols import (
@@ -51,22 +52,31 @@ from app.services.memory.store_pg import (
     MemoryDeps,
     MemoryWriteCommand,
     MemoryWriteResult,
+    ProjectionDriftReport,
     claim_digest,
     enqueue_memory_job,
+    enqueue_projection_repair_jobs,
+    find_projection_drift_chunk,
     get_or_create_scope,
     scope_setting,
+    valid_evidence_item_ids,
 )
-from app.services.runs.streaming.bus import notify_worker_wakeup
+from app.services.runtime.streaming.bus import notify_worker_wakeup
 
 _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
 MemorySourceLoader = Callable[[AsyncSession, Sequence[Mapping[str, Any]]], Awaitable[list[ExtractionSourceSnippet]]]
-_SOURCE_LOADERS: dict[str, MemorySourceLoader] = {}
+_SOURCE_LOADERS: PluginRegistry[str, MemorySourceLoader] = PluginRegistry("memory.jobs.source_loaders")
 
 
 def register_memory_source_loader(source_type: str, loader: MemorySourceLoader) -> None:
     """由来源所属领域注册窄接口：按强类型引用加载仍有效的人类来源片段（撤回或删除的来源不返回）。"""
-    _SOURCE_LOADERS[source_type] = loader
+    _SOURCE_LOADERS.register(source_type, loader)
+
+
+def unregister_memory_source_loader(source_type: str) -> None:
+    """注销指定来源类型的记忆来源加载器。"""
+    _SOURCE_LOADERS.unregister(source_type)
 
 
 def get_memory_source_loader(source_type: str) -> MemorySourceLoader | None:
@@ -438,8 +448,8 @@ async def execute_memory_index_job(deps: MemoryDeps, claim: MemoryJobClaim, work
 
             scope_delete_specs: list[tuple[MemoryJobClaim, ProjectionDeleteSpec]] = []
             item_delete_groups: dict[tuple[int | None, str | None], tuple[list[MemoryJobClaim], list[int]]] = {}
-            skipped_claims: list[MemoryJobClaim] = []
-            upsert_entries: list[tuple[MemoryJobClaim, MemoryItem, str, str]] = []
+            skipped_claims: list[tuple[MemoryJobClaim, str]] = []
+            upsert_entries: list[tuple[MemoryJobClaim, MemoryItem, str, str, str | None]] = []
 
             for c, job, payload in loaded_jobs:
                 op = payload.get("op")
@@ -460,11 +470,19 @@ async def execute_memory_index_job(deps: MemoryDeps, claim: MemoryJobClaim, work
                         ids_list.append(int(job.item_id))
                     continue
                 generation = str(payload.get("generation") or deps.settings.index_generation)
-                if item.state != MemoryItemState.ACTIVE.value or int(item.revision) != int(payload.get("revision") or 0):
-                    skipped_claims.append(c)
+                expected_rev = int(payload.get("revision") or 0)
+                if item.is_deleted != 0 or item.state != MemoryItemState.ACTIVE.value:
+                    group_key = (int(item.scope_id), generation)
+                    claims_list, ids_list = item_delete_groups.setdefault(group_key, ([], []))
+                    claims_list.append(c)
+                    ids_list.append(int(item.id))
                     continue
+                if int(item.revision) != expected_rev:
+                    skipped_claims.append((c, "revision_superseded"))
+                    continue
+                expected_ek = str(payload["expected_embedding_key"]) if payload.get("expected_embedding_key") else None
                 search_text = deps.index.build_search_text(subject=item.subject, content=item.content, applies_when=item.applies_when)
-                upsert_entries.append((c, item, generation, search_text))
+                upsert_entries.append((c, item, generation, search_text, expected_ek))
 
             # 1) 执行范围级删除
             for _c, spec in scope_delete_specs:
@@ -478,7 +496,8 @@ async def execute_memory_index_job(deps: MemoryDeps, claim: MemoryJobClaim, work
                         ProjectionDeleteSpec(tenant_id=claim.tenant_id, scope_id=sid, item_ids=unique_ids, index_generation=gen)
                     )
 
-            # 3) 微批向量化 + 批量 upsert_projections
+            # 3) 微批向量化 -> 写入前条件复核源版本/模型代际/审核删除状态/有效证据 -> 条件写入 + 并发删除防复活复核
+            verified_upsert_claims: list[MemoryJobClaim] = []
             if upsert_entries:
                 models = await resolve_models(deps, claim.tenant_id, background=True)
                 vectors: tuple[tuple[float, ...], ...] | None = None
@@ -489,36 +508,113 @@ async def execute_memory_index_job(deps: MemoryDeps, claim: MemoryJobClaim, work
                     if len(batch.vectors) == len(upsert_entries):
                         vectors = batch.vectors
                         embedding_key = batch.embedding_key
-                records = [
-                    MemoryProjectionRecord(
-                        tenant_id=claim.tenant_id,
-                        scope_id=int(item.scope_id),
-                        item_id=int(item.id),
-                        revision=int(item.revision),
-                        index_generation=generation,
-                        search_text=search_text,
-                        embedding=vectors[idx] if vectors is not None else None,
-                        embedding_key=embedding_key if vectors is not None else None,
-                    )
-                    for idx, (_c, item, generation, search_text) in enumerate(upsert_entries)
-                ]
-                await deps.index.upsert_projections(records)
 
-                # 复核写入期间是否被遗忘/失效，防止旧投影复活
-                check_ids = sorted({int(item.id) for _c, item, _g, _t in upsert_entries})
+                # 向量生成完成后，先检查当前活跃模型代际，再批量复核源条目版本/状态/作用域归档/有效证据
+                current_models = await resolve_models(deps, claim.tenant_id, background=True)
+                current_model_key: str | None = None
+                if current_models.embedder is not None:
+                    raw_mk = getattr(current_models.embedder, "embedding_key", None)
+                    if isinstance(raw_mk, str) and raw_mk:
+                        current_model_key = raw_mk
+
+                check_ids = sorted({int(item.id) for _c, item, _g, _t, _ek in upsert_entries})
                 async with deps.sessions() as db:
-                    state_rows = (
-                        await db.execute(
-                            select(MemoryItem.id, MemoryItem.scope_id, MemoryItem.state).where(
-                                MemoryItem.tenant_id == claim.tenant_id,
-                                MemoryItem.id.in_(check_ids),
+                    live_items = {
+                        int(row.id): row
+                        for row in (
+                            await db.scalars(
+                                select(MemoryItem).where(
+                                    MemoryItem.tenant_id == claim.tenant_id,
+                                    MemoryItem.id.in_(check_ids),
+                                )
                             )
-                        )
-                    ).all()
+                        ).all()
+                    }
+                    scope_ids_needed = sorted({int(item.scope_id) for item in live_items.values()})
+                    live_scopes = (
+                        {
+                            int(s.id): s
+                            for s in (
+                                await db.scalars(
+                                    select(MemoryScope).where(
+                                        MemoryScope.tenant_id == claim.tenant_id,
+                                        MemoryScope.id.in_(scope_ids_needed),
+                                    )
+                                )
+                            ).all()
+                        }
+                        if scope_ids_needed
+                        else {}
+                    )
+                    evidence_ok = await valid_evidence_item_ids(db, claim.tenant_id, check_ids)
+
+                records: list[MemoryProjectionRecord] = []
                 revoked_by_scope: dict[int, list[int]] = {}
-                for row_id, row_scope_id, row_state in state_rows:
-                    if row_state != MemoryItemState.ACTIVE.value:
-                        revoked_by_scope.setdefault(int(row_scope_id), []).append(int(row_id))
+                written_entries: list[tuple[MemoryJobClaim, MemoryItem]] = []
+                for idx, (c, item, generation, search_text, expected_ek) in enumerate(upsert_entries):
+                    iid = int(item.id)
+                    live_item = live_items.get(iid)
+                    live_scope = live_scopes.get(int(live_item.scope_id)) if live_item is not None else None
+                    if (
+                        live_item is None
+                        or live_item.is_deleted != 0
+                        or live_item.state != MemoryItemState.ACTIVE.value
+                        or live_scope is None
+                        or live_scope.is_deleted != 0
+                        or live_scope.archived
+                        or iid not in evidence_ok
+                    ):
+                        revoked_by_scope.setdefault(int(item.scope_id), []).append(iid)
+                        skipped_claims.append((c, "source_unavailable"))
+                        continue
+                    if int(live_item.revision) != int(item.revision) or int(live_item.scope_id) != int(item.scope_id):
+                        skipped_claims.append((c, "revision_superseded"))
+                        continue
+                    if expected_ek is not None and embedding_key is not None and embedding_key != expected_ek:
+                        skipped_claims.append((c, "model_superseded"))
+                        continue
+                    if current_model_key is not None and embedding_key is not None and embedding_key != current_model_key:
+                        skipped_claims.append((c, "model_superseded"))
+                        continue
+                    records.append(
+                        MemoryProjectionRecord(
+                            tenant_id=claim.tenant_id,
+                            scope_id=int(live_item.scope_id),
+                            item_id=iid,
+                            revision=int(live_item.revision),
+                            index_generation=generation,
+                            search_text=search_text,
+                            embedding=vectors[idx] if vectors is not None else None,
+                            embedding_key=embedding_key if vectors is not None else None,
+                        )
+                    )
+                    written_entries.append((c, live_item))
+
+                if records:
+                    await deps.index.upsert_projections(records)
+                    # 写入后复核写入窗口内是否发生并发删除/遗忘/撤回，确保已删除条目永不复活
+                    written_ids = sorted({int(item.id) for _c, item in written_entries})
+                    async with deps.sessions() as db:
+                        post_rows = (
+                            await db.execute(
+                                select(MemoryItem.id, MemoryItem.scope_id, MemoryItem.state, MemoryItem.is_deleted).where(
+                                    MemoryItem.tenant_id == claim.tenant_id,
+                                    MemoryItem.id.in_(written_ids),
+                                )
+                            )
+                        ).all()
+                        post_ev = await valid_evidence_item_ids(db, claim.tenant_id, written_ids)
+                    seen_post_ids: set[int] = set()
+                    for row_id, row_scope_id, row_state, row_deleted in post_rows:
+                        rid = int(row_id)
+                        seen_post_ids.add(rid)
+                        if row_deleted != 0 or row_state != MemoryItemState.ACTIVE.value or rid not in post_ev:
+                            revoked_by_scope.setdefault(int(row_scope_id), []).append(rid)
+                    for _c, item in written_entries:
+                        if int(item.id) not in seen_post_ids:
+                            revoked_by_scope.setdefault(int(item.scope_id), []).append(int(item.id))
+                    verified_upsert_claims.extend(c for c, _item in written_entries)
+
                 for r_scope_id, r_ids in revoked_by_scope.items():
                     await deps.index.delete_projections(
                         ProjectionDeleteSpec(tenant_id=claim.tenant_id, scope_id=r_scope_id, item_ids=tuple(sorted(set(r_ids))))
@@ -526,8 +622,8 @@ async def execute_memory_index_job(deps: MemoryDeps, claim: MemoryJobClaim, work
 
             # 4) 单事务结算全部批次任务
             async with deps.sessions.begin() as db:
-                for c in skipped_claims:
-                    await queue.settle_job(db, c, MemoryJobState.SKIPPED, error="revision_superseded")
+                for c, skip_reason in skipped_claims:
+                    await queue.settle_job(db, c, MemoryJobState.SKIPPED, error=skip_reason)
                     settled_ids.add(c.job_id)
                 for c, _spec in scope_delete_specs:
                     await queue.settle_job(db, c, MemoryJobState.DONE)
@@ -536,7 +632,7 @@ async def execute_memory_index_job(deps: MemoryDeps, claim: MemoryJobClaim, work
                     for c in claims_list:
                         await queue.settle_job(db, c, MemoryJobState.DONE)
                         settled_ids.add(c.job_id)
-                for c, _item, _g, _t in upsert_entries:
+                for c in verified_upsert_claims:
                     await queue.settle_job(db, c, MemoryJobState.DONE)
                     settled_ids.add(c.job_id)
         return len(loaded_jobs)
@@ -550,29 +646,168 @@ async def execute_memory_index_job(deps: MemoryDeps, claim: MemoryJobClaim, work
         return 0
 
 
-async def rebuild_memory_index(deps: MemoryDeps, tenant_id: int, *, generation: str) -> int:
-    """为新索引代号按主键回填全部生效条目的投影任务（检索插件热切换或向量模型升级）。"""
-    created = 0
+async def list_memory_reconcile_tenant_ids(
+    deps: MemoryDeps,
+    *,
+    after_tenant_id: int = 0,
+    limit: int = 20,
+) -> list[int]:
+    """跨租户分页发现存在记忆条目或投影的租户 ID（升序），供 Worker 周期巡检按游标轮询。"""
+    cap = max(1, min(int(limit), 100))
+    with system_cross_tenant_scope("memory_reconcile_tenants"):
+        async with deps.sessions() as db:
+            item_tenants = list(
+                (
+                    await db.scalars(
+                        select(MemoryItem.tenant_id)
+                        .where(MemoryItem.tenant_id > int(after_tenant_id), MemoryItem.is_deleted == 0)
+                        .distinct()
+                        .order_by(MemoryItem.tenant_id.asc())
+                        .limit(cap)
+                    )
+                ).all()
+            )
+            proj_tenants = list(
+                (
+                    await db.scalars(
+                        select(MemoryProjection.tenant_id)
+                        .where(MemoryProjection.tenant_id > int(after_tenant_id), MemoryProjection.is_deleted == 0)
+                        .distinct()
+                        .order_by(MemoryProjection.tenant_id.asc())
+                        .limit(cap)
+                    )
+                ).all()
+            )
+    merged = sorted({int(t) for t in (*item_tenants, *proj_tenants) if t is not None})
+    return merged[:cap]
+
+
+async def reconcile_memory_projections(
+    deps: MemoryDeps,
+    tenant_id: int,
+    *,
+    scope_ids: Sequence[int] | None = None,
+    generation: str | None = None,
+    active_embedding_key: str | None = None,
+    chunk_size: int = 100,
+    max_chunks: int = 20,
+    after_item_id: int = 0,
+    after_projection_id: int = 0,
+    dry_run: bool = False,
+) -> ProjectionDriftReport:
+    """从源条目与投影双向按稳定主键分段对账：发现缺行、版本落后、模型不符、空向量与孤儿投影，支持仅观测（dry_run）或可重复修复入队。"""
+    resolved_gen = generation or deps.settings.index_generation
+    resolved_ek = active_embedding_key
+    if resolved_ek is None:
+        models = await resolve_models(deps, tenant_id, background=True)
+        if models.embedder is not None:
+            raw_key = getattr(models.embedder, "embedding_key", None)
+            if isinstance(raw_key, str) and raw_key:
+                resolved_ek = raw_key
+            else:
+                try:
+                    probe = await models.embedder.embed(["probe"], input_type="document")
+                    resolved_ek = probe.embedding_key
+                except Exception as exc:
+                    logger.info("记忆对账探测向量模型失败，按词法/版本/缺行继续对账：{}", type(exc).__name__)
+
+    item_cursor = int(after_item_id)
+    proj_cursor = int(after_projection_id)
+    totals = {
+        "missing": 0,
+        "stale": 0,
+        "mismatch": 0,
+        "null_vec": 0,
+        "orphan": 0,
+        "enq_upserts": 0,
+        "enq_deletes": 0,
+        "coalesced": 0,
+    }
+    has_more_items = True
+    has_more_projs = True
+
     with tenant_scope(tenant_id):
-        async with deps.sessions.begin() as db:
-            items = (
-                await db.scalars(
-                    select(MemoryItem).where(MemoryItem.tenant_id == tenant_id, MemoryItem.state == MemoryItemState.ACTIVE.value).order_by(MemoryItem.id)
-                )
-            ).all()
-            for item in items:
-                before = await enqueue_memory_job(
+        for _ in range(max(1, int(max_chunks))):
+            if not has_more_items and not has_more_projs:
+                break
+            async with deps.sessions.begin() as db:
+                upserts, orphans, chunk_report = await find_projection_drift_chunk(
                     db,
-                    tenant_id=tenant_id,
-                    kind=MemoryJobKind.INDEX,
-                    dedupe_key=f"index:{generation}:{item.id}:r{item.revision}",
-                    scope_id=int(item.scope_id),
-                    item_id=int(item.id),
-                    payload={"op": MemoryIndexOperation.UPSERT.value, "revision": int(item.revision), "generation": generation},
+                    tenant_id,
+                    index_generation=resolved_gen,
+                    active_embedding_key=resolved_ek,
+                    scope_ids=scope_ids,
+                    after_item_id=item_cursor,
+                    after_projection_id=proj_cursor,
+                    chunk_size=chunk_size,
+                    scan_items=has_more_items,
+                    scan_projections=has_more_projs,
                 )
-                created += int(before)
-    await notify_worker_wakeup(MEMORY_INDEX_WAKEUP, redis_enabled=deps.settings.redis_enabled)
-    return created
+                totals["missing"] += chunk_report.missing_count
+                totals["stale"] += chunk_report.stale_count
+                totals["mismatch"] += chunk_report.embedding_mismatch_count
+                totals["null_vec"] += chunk_report.null_vector_count
+                totals["orphan"] += chunk_report.orphan_count
+                item_cursor = max(item_cursor, chunk_report.next_item_cursor)
+                proj_cursor = max(proj_cursor, chunk_report.next_projection_cursor)
+                has_more_items = chunk_report.has_more_items
+                has_more_projs = chunk_report.has_more_projections
+
+                if not dry_run and (upserts or orphans):
+                    enq_u, enq_d, coal = await enqueue_projection_repair_jobs(
+                        db,
+                        tenant_id=tenant_id,
+                        index_generation=resolved_gen,
+                        upsert_items=upserts,
+                        orphan_projections=orphans,
+                        active_embedding_key=resolved_ek,
+                    )
+                    totals["enq_upserts"] += enq_u
+                    totals["enq_deletes"] += enq_d
+                    totals["coalesced"] += coal
+
+    if not dry_run and (totals["enq_upserts"] > 0 or totals["enq_deletes"] > 0):
+        await notify_worker_wakeup(MEMORY_INDEX_WAKEUP, redis_enabled=deps.settings.redis_enabled)
+
+    return ProjectionDriftReport(
+        missing_count=totals["missing"],
+        stale_count=totals["stale"],
+        embedding_mismatch_count=totals["mismatch"],
+        null_vector_count=totals["null_vec"],
+        orphan_count=totals["orphan"],
+        enqueued_upserts=totals["enq_upserts"],
+        enqueued_deletes=totals["enq_deletes"],
+        coalesced_in_flight=totals["coalesced"],
+        next_item_cursor=item_cursor,
+        next_projection_cursor=proj_cursor,
+        has_more_items=has_more_items,
+        has_more_projections=has_more_projs,
+    )
+
+
+async def rebuild_memory_index(deps: MemoryDeps, tenant_id: int, *, generation: str) -> int:
+    """为新索引代号按主键分段循环对账并回填全部生效条目投影任务（不静默截断，支持反复切换与幂等合并）。"""
+    total_enqueued = 0
+    item_cursor = 0
+    proj_cursor = 0
+    while True:
+        report = await reconcile_memory_projections(
+            deps,
+            tenant_id,
+            generation=generation,
+            chunk_size=200,
+            max_chunks=50,
+            after_item_id=item_cursor,
+            after_projection_id=proj_cursor,
+            dry_run=False,
+        )
+        total_enqueued += report.enqueued_upserts + report.enqueued_deletes
+        if not report.has_more_items and not report.has_more_projections:
+            return total_enqueued
+        if report.next_item_cursor == item_cursor and report.next_projection_cursor == proj_cursor:
+            return total_enqueued
+        item_cursor = report.next_item_cursor
+        proj_cursor = report.next_projection_cursor
 
 
 async def drain_memory_jobs(deps: MemoryDeps, *, worker_id: str = "memory-drain") -> int:

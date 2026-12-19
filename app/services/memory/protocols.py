@@ -13,7 +13,9 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Literal, Protocol, runtime_checkable
 
+from app.core.context_budget import DEFAULT_CONTEXT_WINDOW
 from app.core.enums.memory import MemoryItemState, MemoryJobKind, MemoryJobState, MemoryKind, MemoryScopeKind
+from app.core.registry import PluginRegistry, assert_plugin_registries_mutable
 
 ProposalIntent = Literal["create", "revise"]
 
@@ -24,7 +26,7 @@ class MemoryRuntimeSettings:
 
     enabled: bool = True
     recall_budget_ratio: float = 0.05
-    default_context_window: int = 8192
+    default_context_window: int = DEFAULT_CONTEXT_WINDOW
     search_depth: int = 8
     index_generation: str = "g1"
     query_timeout_seconds: float = 0.3
@@ -482,22 +484,25 @@ class NullMemoryModelResolver:
 # 进程内插件注册表（零侵入替换 Index / Extractor / Reranker / ScopeAdapter / WritePolicy）
 # ---------------------------------------------------------------------------
 
-_INDEX_BACKENDS: dict[str, MemoryIndexBackend] = {}
-_PRIMARY_EXTRACTORS: dict[str, MemoryExtractorBackend] = {}
-_SHADOW_EXTRACTORS: dict[str, MemoryExtractorBackend] = {}
-_RERANKERS: dict[str, MemoryRerankerBackend] = {"noop": NoopReranker()}
-_SCOPE_ADAPTERS: dict[str, ScopeContainerAdapter] = {}
-_WRITE_POLICY_PLUGINS: dict[str, WritePolicyPlugin] = {}
+_INDEX_BACKENDS: PluginRegistry[str, MemoryIndexBackend] = PluginRegistry("memory.protocols.index_backends")
+_PRIMARY_EXTRACTORS: PluginRegistry[str, MemoryExtractorBackend] = PluginRegistry("memory.protocols.primary_extractors")
+_SHADOW_EXTRACTORS: PluginRegistry[str, MemoryExtractorBackend] = PluginRegistry("memory.protocols.shadow_extractors")
+_RERANKERS: PluginRegistry[str, MemoryRerankerBackend] = PluginRegistry(
+    "memory.protocols.rerankers",
+    initial={"noop": NoopReranker()},
+)
+_SCOPE_ADAPTERS: PluginRegistry[str, ScopeContainerAdapter] = PluginRegistry("memory.protocols.scope_adapters")
+_WRITE_POLICY_PLUGINS: PluginRegistry[str, WritePolicyPlugin] = PluginRegistry("memory.protocols.write_policy_plugins")
 
 
 def register_memory_index_backend(name: str, backend: MemoryIndexBackend) -> None:
     """幂等注册检索索引插件。"""
-    _INDEX_BACKENDS[name] = backend
+    _INDEX_BACKENDS.register(name, backend)
 
 
 def unregister_memory_index_backend(name: str) -> None:
     """注销检索索引插件。"""
-    _INDEX_BACKENDS.pop(name, None)
+    _INDEX_BACKENDS.unregister(name)
 
 
 def has_memory_index_backend(name: str) -> bool:
@@ -515,12 +520,12 @@ def get_memory_index_backend(name: str) -> MemoryIndexBackend:
 
 def register_memory_extractor(name: str, backend: MemoryExtractorBackend) -> None:
     """幂等注册主记忆提炼插件（可按名称热替换默认 PydanticAI 提炼器）。"""
-    _PRIMARY_EXTRACTORS[name] = backend
+    _PRIMARY_EXTRACTORS.register(name, backend)
 
 
 def unregister_memory_extractor(name: str) -> None:
     """注销主记忆提炼插件。"""
-    _PRIMARY_EXTRACTORS.pop(name, None)
+    _PRIMARY_EXTRACTORS.unregister(name)
 
 
 def get_memory_extractor(name: str | None = None) -> MemoryExtractorBackend | None:
@@ -532,28 +537,29 @@ def get_memory_extractor(name: str | None = None) -> MemoryExtractorBackend | No
 
 def register_shadow_memory_extractor(name: str, backend: MemoryExtractorBackend) -> None:
     """注册影子提炼插件：与主插件对相同来源并行评测，结果只记录计数，无落库权。"""
-    _SHADOW_EXTRACTORS[name] = backend
+    _SHADOW_EXTRACTORS.register(name, backend)
 
 
 def unregister_shadow_memory_extractor(name: str) -> None:
     """注销影子提炼插件。"""
-    _SHADOW_EXTRACTORS.pop(name, None)
+    _SHADOW_EXTRACTORS.unregister(name)
 
 
 def iter_shadow_memory_extractors() -> tuple[MemoryExtractorBackend, ...]:
     """列出全部影子提炼插件。"""
-    return tuple(_SHADOW_EXTRACTORS.values())
+    return _SHADOW_EXTRACTORS.values()
 
 
 def register_memory_reranker(name: str, backend: MemoryRerankerBackend) -> None:
     """注册重排插件。"""
-    _RERANKERS[name] = backend
+    _RERANKERS.register(name, backend)
 
 
 def unregister_memory_reranker(name: str) -> None:
     """注销重排插件（保留内置 noop）。"""
+    assert_plugin_registries_mutable()
     if name != "noop":
-        _RERANKERS.pop(name, None)
+        _RERANKERS.unregister(name)
 
 
 def has_memory_reranker(name: str) -> bool:
@@ -571,12 +577,13 @@ def get_memory_reranker(name: str) -> MemoryRerankerBackend:
 
 def register_scope_container_adapter(adapter: ScopeContainerAdapter) -> None:
     """幂等注册范围容器适配器。"""
-    _SCOPE_ADAPTERS[adapter.scope_kind] = adapter
+    assert_plugin_registries_mutable()
+    _SCOPE_ADAPTERS.register(adapter.scope_kind, adapter)
 
 
 def unregister_scope_container_adapter(scope_kind: str) -> None:
     """注销范围容器适配器。"""
-    _SCOPE_ADAPTERS.pop(scope_kind, None)
+    _SCOPE_ADAPTERS.unregister(scope_kind)
 
 
 def get_scope_container_adapter(scope_kind: str) -> ScopeContainerAdapter | None:
@@ -586,19 +593,20 @@ def get_scope_container_adapter(scope_kind: str) -> ScopeContainerAdapter | None
 
 def iter_scope_container_adapters() -> tuple[ScopeContainerAdapter, ...]:
     """列出全部已注册范围容器适配器。"""
-    return tuple(_SCOPE_ADAPTERS.values())
+    return _SCOPE_ADAPTERS.values()
 
 
 def register_write_policy_plugin(plugin: WritePolicyPlugin) -> None:
     """幂等注册写入门禁插件（按注册顺序执行）。"""
-    _WRITE_POLICY_PLUGINS[plugin.name] = plugin
+    assert_plugin_registries_mutable()
+    _WRITE_POLICY_PLUGINS.register(plugin.name, plugin)
 
 
 def unregister_write_policy_plugin(name: str) -> None:
     """注销写入门禁插件。"""
-    _WRITE_POLICY_PLUGINS.pop(name, None)
+    _WRITE_POLICY_PLUGINS.unregister(name)
 
 
 def iter_write_policy_plugins() -> tuple[WritePolicyPlugin, ...]:
     """列出全部已注册写入门禁插件。"""
-    return tuple(_WRITE_POLICY_PLUGINS.values())
+    return _WRITE_POLICY_PLUGINS.values()

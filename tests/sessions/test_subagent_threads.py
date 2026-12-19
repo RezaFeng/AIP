@@ -18,20 +18,23 @@ from app.models.artifact import Artifact
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun, AgentRunMessage
 from app.services.artifacts.blob import read_blob
-from app.services.harness.engine import execute_text_run
-from app.services.runs.events import append_ag_ui_events
-from app.services.runs.lifecycle import claim_run, complete_run, create_run, enqueue_run_steering
+from app.services.runtime.execution import execute_text_run
+from app.services.runtime.attempts import append_ag_ui_events
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.finalization import complete_run
+from app.services.runtime.lifecycle import (
+    create_run,
+    enqueue_run_steering,
+    attempt_from_run,
+)
 from app.services.sessions.delegation import (
     DELIVERY_INLINE_MAX_CHARS,
     make_send_message_to_subagent_tool,
     provide_session_subagent_context,
     set_delegation_artifact_settings,
 )
-from app.services.tools.execution import (
-    build_tool_event_preview,
-    summarize_tool_call_activity,
-)
-from app.services.tools.registry import ToolContext
+from app.services.tools.definitions import build_tool_event_preview, summarize_tool_call_activity
+from app.services.tools.bindings import ToolContext
 from tests.support.ag_ui import validate_frames
 from tests.support.models import ScriptedChatModel, ai_text, extract_all_text, invoke_tool
 from tests.sessions._helpers import session_test_env
@@ -103,7 +106,7 @@ async def test_subagent_threads_read_apis_and_ag_ui_1_0_frames(tmp_path: Path) -
             await append_ag_ui_events(
                 db,
                 child1.id,
-                child1.lease_token,
+                attempt_from_run(child1),
                 [
                     {"type": EventType.RUN_STARTED.value, "threadId": session_id, "runId": child1.id},
                     {"type": EventType.REASONING_START.value, "messageId": "r-1"},
@@ -121,7 +124,7 @@ async def test_subagent_threads_read_apis_and_ag_ui_1_0_frames(tmp_path: Path) -
                 ],
             )
             await enqueue_run_steering(db, child1.id, 2, "补充核查争议解决条款")
-            await complete_run(db, child1.id, child1.lease_token, final_text="已核查违约金与争议解决条款。")
+            await complete_run(db, child1.id, attempt_from_run(child1), final_text="已核查违约金与争议解决条款。")
 
             child2 = await create_run(
                 db,
@@ -137,7 +140,7 @@ async def test_subagent_threads_read_apis_and_ag_ui_1_0_frames(tmp_path: Path) -
             )
             child2 = await claim_run(db, child2.id)
             assert child2.lease_token is not None
-            await complete_run(db, child2.id, child2.lease_token, final_text="不可抗力条款合规。")
+            await complete_run(db, child2.id, attempt_from_run(child2), final_text="不可抗力条款合规。")
 
         # 1. 列表按 thread_id 聚合
         list_resp = await client.get(f"/api/v2/sessions/{session_id}/subagents", headers=owner_headers)
@@ -226,7 +229,7 @@ async def test_user_direct_subagent_run_validation_idempotency_and_checkpoint_me
 
         # 结束主控第 1 轮
         async with env.sessions.begin() as db:
-            await complete_run(db, main1_id, main1.lease_token, final_text="首轮汇总完成。")
+            await complete_run(db, main1_id, attempt_from_run(main1), final_text="首轮汇总完成。")
 
         # 主控空闲后，用户直接向子代理发第 2 轮（校验幂等重放、幂等冲突与并发忙碌拦截）
         idem_key = str(uuid4())
@@ -326,9 +329,9 @@ async def test_cross_turn_lead_send_message_to_subagent_reuses_thread(tmp_path: 
             child_iso = await claim_run(db, child1_id)
             child_shared = await claim_run(db, child_shared.id)
             assert child_iso.lease_token and child_shared.lease_token
-            await complete_run(db, child1_id, child_iso.lease_token, final_text="初版审计结论：发现 2 处异常。")
-            await complete_run(db, child_shared.id, child_shared.lease_token, final_text="共享区整理完毕。")
-            await complete_run(db, main1_id, main1.lease_token, final_text="首轮汇总完毕。")
+            await complete_run(db, child1_id, attempt_from_run(child_iso), final_text="初版审计结论：发现 2 处异常。")
+            await complete_run(db, child_shared.id, attempt_from_run(child_shared), final_text="共享区整理完毕。")
+            await complete_run(db, main1_id, attempt_from_run(main1), final_text="首轮汇总完毕。")
 
         # 开启主控第 2 轮，验证跨父轮 send_message_to_subagent(thread_id=..., background=True)
         main2_resp = await client.post(
@@ -428,7 +431,7 @@ async def test_lead_run_auto_receives_session_subagent_context(tmp_path: Path) -
             shared_thread_id = child1.thread_id
             child1 = await claim_run(db, child1.id)
             assert child1.lease_token is not None
-            await complete_run(db, child1.id, child1.lease_token, final_text="违约金上限 20%。")
+            await complete_run(db, child1.id, attempt_from_run(child1), final_text="违约金上限 20%。")
 
             child2 = await create_run(
                 db,
@@ -444,7 +447,7 @@ async def test_lead_run_auto_receives_session_subagent_context(tmp_path: Path) -
             )
             child2 = await claim_run(db, child2.id)
             assert child2.lease_token is not None
-            await complete_run(db, child2.id, child2.lease_token, final_text="已确认滞纳金条款：按日万分之三计算。")
+            await complete_run(db, child2.id, attempt_from_run(child2), final_text="已确认滞纳金条款：按日万分之三计算。")
 
             long_middle = "详细条款逐条核对说明。" * 180
             child3_answer = f"综合核对背景。\n{long_middle}\n最终修订结论：违约金上限下调至 15%，滞纳金按日万分之三计算。"
@@ -463,7 +466,7 @@ async def test_lead_run_auto_receives_session_subagent_context(tmp_path: Path) -
             )
             child3 = await claim_run(db, child3.id)
             assert child3.lease_token is not None
-            await complete_run(db, child3.id, child3.lease_token, final_text=child3_answer)
+            await complete_run(db, child3.id, attempt_from_run(child3), final_text=child3_answer)
             deliverable_id = str(uuid4())
             db.add(
                 Artifact(
@@ -481,7 +484,7 @@ async def test_lead_run_auto_receives_session_subagent_context(tmp_path: Path) -
                     is_deleted=0,
                 )
             )
-            await complete_run(db, main1_id, main1.lease_token, final_text="第 1 轮汇总完成。")
+            await complete_run(db, main1_id, attempt_from_run(main1), final_text="第 1 轮汇总完成。")
 
         main2_resp = await client.post(
             f"/api/v2/sessions/{session_id}/runs",
@@ -561,7 +564,7 @@ async def test_subagent_delta_context_persists_lossless_deliverable_when_over_16
                 shared_thread_id = child1.thread_id
                 child1 = await claim_run(db, child1.id)
                 assert child1.lease_token is not None
-                await complete_run(db, child1.id, child1.lease_token, final_text="初版架构分析。")
+                await complete_run(db, child1.id, attempt_from_run(child1), final_text="初版架构分析。")
 
                 huge_body = "中间详尽分析段落与数据明细。\n" * 1600
                 oversized_answer = f"开头核心概述：系统需按事件驱动解耦。\n\n{huge_body}\n\n结尾最终拍板结论：优先落地三阶段灰度方案。"
@@ -581,8 +584,8 @@ async def test_subagent_delta_context_persists_lossless_deliverable_when_over_16
                 child2_id = child2.id
                 child2 = await claim_run(db, child2_id)
                 assert child2.lease_token is not None
-                await complete_run(db, child2_id, child2.lease_token, final_text=oversized_answer)
-                await complete_run(db, main1_id, main1.lease_token, final_text="首轮完成。")
+                await complete_run(db, child2_id, attempt_from_run(child2), final_text=oversized_answer)
+                await complete_run(db, main1_id, attempt_from_run(main1), final_text="首轮完成。")
 
             main2_resp = await client.post(
                 f"/api/v2/sessions/{session_id}/runs",
@@ -620,3 +623,91 @@ async def test_subagent_delta_context_persists_lossless_deliverable_when_over_16
                 assert raw_out.decode("utf-8") == oversized_answer
     finally:
         set_delegation_artifact_settings(None)
+
+
+@pytest.mark.anyio
+async def test_subagent_submission_thinking_mode_conflict_and_post_rollback_scalar_safety(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """调用链 5：子代理直聊同幂等键不同 thinking_mode 显式返回 409；并发 IntegrityError 回滚后不触碰已过期 ORM 关系安全重试或返回 409。"""
+    from sqlalchemy.exc import IntegrityError
+
+    from app.core.enums.model import ModelThinkingMode
+    from app.core.enums.run import SessionSubmissionReason
+    from app.services.sessions import delegation as delegation_mod
+
+    async with session_test_env(tmp_path, _USERS) as env:
+        client = env.client
+        owner_headers = env.auth("sub-owner")
+
+        created = await client.post("/api/v2/sessions", headers=owner_headers, json={"title": "子代理冲突与回滚测试"})
+        assert created.status_code == 201
+        session_id = created.json()["id"]
+        main_resp = await client.post(
+            f"/api/v2/sessions/{session_id}/runs",
+            headers={**owner_headers, "Idempotency-Key": str(uuid4())},
+            json={"input_text": "主轮"},
+        )
+        assert main_resp.status_code == 201
+        main_id = main_resp.json()["id"]
+
+        async with env.sessions.begin() as db:
+            m = await claim_run(db, main_id)
+            child = await create_run(
+                db,
+                2,
+                session_id=session_id,
+                parent_run_id=main_id,
+                display_name="研究员",
+                model_id=1,
+                input_text="首轮子任务",
+                request_key=f"sub-init-{uuid4().hex[:8]}",
+            )
+            sub_thread_id = child.thread_id
+            c = await claim_run(db, child.id)
+            await complete_run(db, c.id, attempt_from_run(c), final_text="首轮子任务完成")
+            await complete_run(db, m.id, attempt_from_run(m), final_text="主轮完成")
+
+        # 1) 同一 Idempotency-Key 同 thinking_mode 幂等重放，不同 thinking_mode 显式 409 REQUEST_CONFLICT
+        idem_key = f"sub-think-{uuid4().hex[:8]}"
+        r1 = await client.post(
+            f"/api/v2/sessions/{session_id}/subagents/{sub_thread_id}/runs",
+            headers={**owner_headers, "Idempotency-Key": idem_key},
+            json={"input_text": "继续深挖", "thinking_mode": ModelThinkingMode.AUTO.value},
+        )
+        assert r1.status_code == 201, r1.text
+        first_run_id = r1.json()["id"]
+
+        r_replay = await client.post(
+            f"/api/v2/sessions/{session_id}/subagents/{sub_thread_id}/runs",
+            headers={**owner_headers, "Idempotency-Key": idem_key},
+            json={"input_text": "继续深挖", "thinking_mode": ModelThinkingMode.AUTO.value},
+        )
+        assert r_replay.status_code == 201, r_replay.text
+        assert r_replay.json()["id"] == first_run_id
+
+        r_conflict = await client.post(
+            f"/api/v2/sessions/{session_id}/subagents/{sub_thread_id}/runs",
+            headers={**owner_headers, "Idempotency-Key": idem_key},
+            json={"input_text": "继续深挖", "thinking_mode": ModelThinkingMode.DISABLED.value},
+        )
+        assert r_conflict.status_code == 409, r_conflict.text
+        assert r_conflict.json()["data"]["reason"] == SessionSubmissionReason.REQUEST_CONFLICT
+
+        # 2) 模拟 _spawn_child_run 并发触发 IntegrityError -> rollback 后使用缓存标量重试查询，不抛 MissingGreenlet，返回 409 SUBMISSION_CONFLICT
+        async with env.sessions.begin() as db:
+            first_c = await claim_run(db, first_run_id)
+            await complete_run(db, first_c.id, attempt_from_run(first_c), final_text="结束")
+
+        async def _boom_integrity(*_args, **_kwargs):
+            raise IntegrityError("INSERT", {}, Exception("unique constraint"))
+
+        monkeypatch.setattr(delegation_mod, "_spawn_child_run", _boom_integrity)
+        r_race = await client.post(
+            f"/api/v2/sessions/{session_id}/subagents/{sub_thread_id}/runs",
+            headers={**owner_headers, "Idempotency-Key": f"sub-race-{uuid4().hex[:8]}"},
+            json={"input_text": "并发提交", "thinking_mode": ModelThinkingMode.AUTO.value},
+        )
+        assert r_race.status_code == 409, r_race.text
+        assert r_race.json()["data"]["reason"] == SessionSubmissionReason.SUBMISSION_CONFLICT

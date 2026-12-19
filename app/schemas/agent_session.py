@@ -5,6 +5,7 @@ from typing import Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StringConstraints, model_validator
 
+from app.core.context_budget import MAX_RUN_INPUT_CHARS
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.artifact import ArtifactOrigin, ArtifactVisibility
 from app.core.enums.common import MessageRole
@@ -173,7 +174,7 @@ class SessionRunSubmitIn(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    input_text: str = Field(min_length=1, max_length=32768, description="本轮用户输入", examples=["请总结需求"])
+    input_text: str = Field(min_length=1, max_length=MAX_RUN_INPUT_CHARS, description="本轮用户输入", examples=["请总结需求"])
     model_id: PositiveId | None = Field(default=None, description="预期会话模型 ID（仅校验，不隐式切换）", examples=[1, None])
     require_mcp_approval: bool = Field(default=False, strict=True, description="本轮要求所有 MCP 工具审批", examples=[False])
     artifact_ids: list[ArtifactId] = Field(default_factory=list, max_length=MAX_UPLOAD_FILES, description="本轮引用的已上传私有文件 ID", examples=[[]])
@@ -210,7 +211,12 @@ class SubagentRunSubmitIn(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    input_text: str = Field(min_length=1, max_length=32768, description="发送给子代理的本轮补充指令或提问内容", examples=["请顺便核查不可抗力条款"])
+    input_text: str = Field(
+        min_length=1,
+        max_length=MAX_RUN_INPUT_CHARS,
+        description="发送给子代理的本轮补充指令或提问内容",
+        examples=["请顺便核查不可抗力条款"],
+    )
     require_mcp_approval: bool = Field(default=False, strict=True, description="本轮是否要求所有 MCP 调用均审批", examples=[False])
     artifact_ids: list[ArtifactId] = Field(default_factory=list, max_length=MAX_UPLOAD_FILES, description="本轮引用的已上传私有文件 ID", examples=[[]])
     context_artifact_ids: list[ArtifactId] = Field(default_factory=list, max_length=MAX_UPLOAD_FILES, description="进入本轮模型上下文的附件 ID", examples=[[]])

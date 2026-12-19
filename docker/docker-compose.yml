@@ -35,11 +35,11 @@ x-server: &server
     REDIS_PORT: ${YPOINT_DOCKER_REDIS_PORT:-6379}
     ARTIFACT_S3_ENDPOINT_URL: ${DOCKER_ARTIFACT_S3_ENDPOINT_URL:-http://rustfs:9000}
     WORKER_LOG_STDOUT: "true"
-    WORKER_HEALTH_FILE: /tmp/y-point-worker-id
     SANDBOX_STORAGE_DIR: /var/cache/y-point-sandbox
     SANDBOX_SKILL_CACHE_VOLUME: ${SANDBOX_SKILL_CACHE_VOLUME:-y-point-skill-cache}
     SANDBOX_WORKSPACE_VOLUME: ${SANDBOX_WORKSPACE_VOLUME:-y-point-workspaces}
     SANDBOX_WORKSPACE_DIR: /var/lib/y-point-workspaces
+  # 仅挂载跨副本有意共享的持久化资产卷；/tmp 运行与健康命名空间由各服务以独立 tmpfs 隔离
   volumes:
     - skill-cache:/var/cache/y-point-sandbox
     - workspace-volumes:/var/lib/y-point-workspaces
@@ -165,7 +165,9 @@ services:
     volumes:
       - skill-cache:/var/cache/y-point-sandbox
       - workspace-volumes:/var/lib/y-point-workspaces
-      - api-tmp:/tmp
+    # 每容器独立临时目录（非 root 10001:10001 可写，大小有界），避免多副本共享 /tmp 互相覆盖
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=256m,mode=1777
     ports:
       - "${YPOINT_BIND_IP:-127.0.0.1}:${YPOINT_HTTP_PORT:-18080}:8000"
     restart: unless-stopped
@@ -186,10 +188,26 @@ services:
   worker:
     <<: *server
     command: [ python, -m, app.worker ]
+    environment:
+      DB_BACKEND: postgresql
+      POSTGRESQL_HOSTNAME: ${YPOINT_DOCKER_DB_HOST:-db}
+      POSTGRESQL_PORT: ${YPOINT_DOCKER_DB_PORT:-5432}
+      REDIS_ENABLED: "true"
+      REDIS_HOST: ${YPOINT_DOCKER_REDIS_HOST:-redis}
+      REDIS_PORT: ${YPOINT_DOCKER_REDIS_PORT:-6379}
+      ARTIFACT_S3_ENDPOINT_URL: ${DOCKER_ARTIFACT_S3_ENDPOINT_URL:-http://rustfs:9000}
+      WORKER_LOG_STDOUT: "true"
+      WORKER_RUNTIME_DIR: /tmp/yp-worker-runtime
+      SANDBOX_STORAGE_DIR: /var/cache/y-point-sandbox
+      SANDBOX_SKILL_CACHE_VOLUME: ${SANDBOX_SKILL_CACHE_VOLUME:-y-point-skill-cache}
+      SANDBOX_WORKSPACE_VOLUME: ${SANDBOX_WORKSPACE_VOLUME:-y-point-workspaces}
+      SANDBOX_WORKSPACE_DIR: /var/lib/y-point-workspaces
     volumes:
       - skill-cache:/var/cache/y-point-sandbox
       - workspace-volumes:/var/lib/y-point-workspaces
-      - worker-tmp:/tmp
+    # 每 Worker 副本独立 tmpfs：隔离健康文件、就绪标记与临时文件，支持多副本扩容与滚动重启
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=512m,mode=1777
     restart: unless-stopped
     depends_on:
       migrate:
@@ -263,12 +281,14 @@ networks:
     driver_opts:
       com.docker.network.bridge.enable_icc: "false"
 
+# 卷用途清单：
+# - postgres-data / redis-data / rustfs-data / phoenix-data：基础有状态数据卷
+# - skill-cache / workspace-volumes：API、Worker 与沙箱间有意共享的只读 Skill 缓存与工作区卷
+# - /tmp：不再使用共享命名卷，改为各容器独立 tmpfs 挂载
 volumes:
   postgres-data:
   redis-data:
   rustfs-data:
-  api-tmp:
-  worker-tmp:
   skill-cache:
     name: ${SANDBOX_SKILL_CACHE_VOLUME:-y-point-skill-cache}
   workspace-volumes:

@@ -31,14 +31,16 @@ from app.core.enums.space import (
     resolve_space_approval_policy,
 )
 from app.core.enums.tool import ACCESS_TIER_RANK, BuiltinCapability, ToolApprovalMode
+from app.core.registry import PluginRegistry
 from app.core.security import is_active_tenant_member
+from app.core.settings import ArtifactStorageSettings
 from app.core.tenant import require_current_tenant_id
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun, RunInterrupt
-from app.models.space import CollabMessage, CollabSpace, CollabSpaceAgent, CollabSpaceMember
+from app.models.space import CollabFile, CollabMessage, CollabSpace, CollabSpaceAgent, CollabSpaceMember
 from app.schemas.agent import AgentMcpConnectionIn
 from app.schemas.space import (
     SpaceAgentAttachIn,
@@ -57,6 +59,7 @@ from app.schemas.space import (
     SpaceSessionOut,
     SpaceUpdateIn,
 )
+from app.services.artifacts.store import release_artifacts_retention
 from app.services.agents.service import (
     extract_published_agent_mcp_connections,
     has_layered_agent_access,
@@ -80,7 +83,7 @@ from app.services.mcp.bindings import (
     validate_agent_mcp_connections,
 )
 from app.services.providers.availability import effective_capabilities
-from app.services.runs.lifecycle import (
+from app.services.runtime.lifecycle import (
     TERMINAL_STATES,
     drain_run_notifications,
     queue_run_notification,
@@ -113,17 +116,19 @@ class SpaceLifecycleListener(Protocol):
     ) -> None: ...
 
 
-_SPACE_LIFECYCLE_LISTENERS: dict[str, SpaceLifecycleListener] = {}
+_SPACE_LIFECYCLE_LISTENERS: PluginRegistry[str, SpaceLifecycleListener] = PluginRegistry(
+    "spaces.service.lifecycle_listeners"
+)
 
 
 def register_space_lifecycle_listener(name: str, listener: SpaceLifecycleListener) -> None:
     """注册协作空间归档/删除生命周期监听器（供记忆域即时取消空间范围可见性）。"""
-    _SPACE_LIFECYCLE_LISTENERS[name] = listener
+    _SPACE_LIFECYCLE_LISTENERS.register(name, listener)
 
 
 def unregister_space_lifecycle_listener(name: str) -> None:
     """注销协作空间生命周期监听器。"""
-    _SPACE_LIFECYCLE_LISTENERS.pop(name, None)
+    _SPACE_LIFECYCLE_LISTENERS.unregister(name)
 
 
 async def notify_space_lifecycle(
@@ -1150,37 +1155,99 @@ async def delete_space(
     *,
     expected_version: int,
     redis_enabled: bool = False,
+    artifact_settings: ArtifactStorageSettings | None = None,
 ) -> None:
-    """群主软删除/解散协作空间，级联取消空间内在途运行并即时通知订阅流断流。"""
+    """群主软删除/解散协作空间：按 AgentRun -> CollabSpace -> CollabFile -> Artifact 锁序取消在途运行并释放群文件保留期。"""
     space, member = await get_active_space_and_member(db, space_id, actor_id)
     require_space_owner(member)
-    res = await db.execute(
-        update(CollabSpace)
-        .where(CollabSpace.id == space_id, CollabSpace.is_deleted == 0, CollabSpace.version == expected_version)
-        .values(is_deleted=1, version=CollabSpace.version + 1, update_time=shanghai_now(naive=True))
-        .execution_options(synchronize_session=False)
-    )
-    if res.rowcount != 1:
+    if space.version != expected_version:
         raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="协作空间版本已变化，请刷新后重试")
-    await db.execute(
-        update(AgentConfig)
-        .where(AgentConfig.space_id == space_id, AgentConfig.is_deleted == 0)
-        .values(is_deleted=1, update_time=shanghai_now(naive=True))
-        .execution_options(synchronize_session=False)
-    )
+
     active_runs = list(
         (
             await db.scalars(
-                select(AgentRun).where(
+                select(AgentRun)
+                .where(
                     AgentRun.space_id == space_id,
                     AgentRun.state.not_in(TERMINAL_STATES),
                 )
+                .order_by(AgentRun.id.asc())
             )
         ).all()
     )
     for run in active_runs:
         cancelled = await request_cancel_by_system(db, run.id)
         queue_run_notification(db, cancelled.id, terminal=(cancelled.state in TERMINAL_STATES))
+
+    locked_space = await db.scalar(
+        select(CollabSpace)
+        .where(CollabSpace.id == space_id, CollabSpace.is_deleted == 0)
+        .with_for_update()
+    )
+    if locked_space is None:
+        await db.rollback()
+        raise CustomException(status_code=404, custom_code=10002, detail="协作空间不存在")
+    now = shanghai_now(naive=True)
+    res = await db.execute(
+        update(CollabSpace)
+        .where(CollabSpace.id == space_id, CollabSpace.is_deleted == 0, CollabSpace.version == expected_version)
+        .values(is_deleted=1, version=CollabSpace.version + 1, update_time=now)
+        .execution_options(synchronize_session=False)
+    )
+    if res.rowcount != 1:
+        await db.rollback()
+        raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="协作空间版本已变化，请刷新后重试")
+    await db.execute(
+        update(AgentConfig)
+        .where(AgentConfig.space_id == space_id, AgentConfig.is_deleted == 0)
+        .values(is_deleted=1, update_time=now)
+        .execution_options(synchronize_session=False)
+    )
+    space_artifact_ids = list(
+        (
+            await db.scalars(
+                select(CollabFile.artifact_id).where(
+                    CollabFile.space_id == space_id,
+                    CollabFile.removed_at.is_(None),
+                    CollabFile.is_deleted == 0,
+                )
+            )
+        ).all()
+    )
+    if space_artifact_ids:
+        await db.execute(
+            update(CollabFile)
+            .where(
+                CollabFile.space_id == space_id,
+                CollabFile.removed_at.is_(None),
+                CollabFile.is_deleted == 0,
+            )
+            .values(is_deleted=1, is_latest=False, removed_at=now, removed_by_user_id=actor_id)
+            .execution_options(synchronize_session=False)
+        )
+        await db.flush()
+        still_space_retained = set(
+            (
+                await db.scalars(
+                    select(CollabFile.artifact_id)
+                    .join(CollabSpace, CollabSpace.id == CollabFile.space_id)
+                    .where(
+                        CollabFile.artifact_id.in_(space_artifact_ids),
+                        CollabFile.space_id != space_id,
+                        CollabFile.removed_at.is_(None),
+                        CollabFile.is_deleted == 0,
+                        CollabSpace.is_deleted == 0,
+                    )
+                )
+            ).all()
+        )
+        await release_artifacts_retention(
+            db,
+            None,
+            space_artifact_ids,
+            still_retained_ids=still_space_retained,
+            settings=artifact_settings,
+        )
     audit(db, "space.deleted", actor_id=actor_id, target_id=None, subject=space.id)
     await notify_space_lifecycle(
         db,

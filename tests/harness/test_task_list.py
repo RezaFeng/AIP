@@ -18,13 +18,19 @@ from app.schemas.task_list import (
     reconcile_task_list_for_terminal_state,
     validate_task_dag,
 )
-from app.services.harness.engine import execute_text_run
-from app.services.runs.lifecycle import claim_run, create_run, fail_run, get_event_seq, timeout_run
-from app.services.tools.assembly import (
+from app.services.runtime.execution import execute_text_run
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.finalization import fail_run, timeout_run
+from app.services.runtime.lifecycle import (
+    create_run,
+    get_event_seq,
+    attempt_from_run,
+)
+from app.services.tools.bindings import make_worker_tool_resolver
+from app.services.tools.execution import (
     RunPlanStore,
     _NativePlanningToolSource,
     link_run_task_metadata,
-    make_worker_tool_resolver,
 )
 from tests.support.ag_ui import environment
 from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls, extract_tool_returns
@@ -101,7 +107,7 @@ async def test_run_plan_store_crud_and_db_persistence(tmp_path: Path) -> None:
             )
             claimed = await claim_run(db, run.id)
 
-        store = RunPlanStore(sessions, claimed.id, claimed.lease_token or "")
+        store = RunPlanStore(sessions, claimed.id, attempt_from_run(claimed))
         await store.set_items(
             [
                 PlanItem(id="s1", content="读取数据", status=TaskStatus.completed),
@@ -277,10 +283,10 @@ async def test_native_planning_end_to_end_reconciliation_and_cross_run_inheritan
                 agent_config_version=1, agent_system_prompt="", agent_temperature=0.1, model_id=1,
             )
             c_to = await claim_run(db, r_to.id)
-        store_to = RunPlanStore(sessions, c_to.id, c_to.lease_token or "")
+        store_to = RunPlanStore(sessions, c_to.id, attempt_from_run(c_to))
         await store_to.set_items([PlanItem(id="1", content="耗时步骤", status=TaskStatus.in_progress)])
         async with sessions.begin() as db:
-            await timeout_run(db, c_to.id, c_to.lease_token or "", "execution_timeout")
+            await timeout_run(db, c_to.id, attempt_from_run(c_to), "execution_timeout")
             refreshed_to = await db.get(AgentRun, c_to.id)
             assert refreshed_to is not None and refreshed_to.task_list is not None
             assert refreshed_to.task_list["items"][0]["status"] == "failed"
@@ -291,10 +297,10 @@ async def test_native_planning_end_to_end_reconciliation_and_cross_run_inheritan
                 agent_config_version=1, agent_system_prompt="", agent_temperature=0.1, model_id=1,
             )
             c_fl = await claim_run(db, r_fl.id)
-        store_fl = RunPlanStore(sessions, c_fl.id, c_fl.lease_token or "")
+        store_fl = RunPlanStore(sessions, c_fl.id, attempt_from_run(c_fl))
         await store_fl.set_items([PlanItem(id="1", content="待办步骤", status=TaskStatus.pending)])
         async with sessions.begin() as db:
-            await fail_run(db, c_fl.id, c_fl.lease_token or "", "model_error")
+            await fail_run(db, c_fl.id, attempt_from_run(c_fl), "model_error")
             refreshed_fl = await db.get(AgentRun, c_fl.id)
             assert refreshed_fl is not None and refreshed_fl.task_list is not None
             assert refreshed_fl.task_list["items"][0]["status"] == "failed"
@@ -367,7 +373,7 @@ async def test_run_plan_store_dag_guards_cleanup_and_concurrent_lost_update_prev
             )
             claimed = await claim_run(db, run.id)
 
-        store = RunPlanStore(sessions, claimed.id, claimed.lease_token or "")
+        store = RunPlanStore(sessions, claimed.id, attempt_from_run(claimed))
         with pytest.raises(ModelRetry, match="有向环路"):
             await store.set_items(
                 [
@@ -399,7 +405,7 @@ async def test_run_plan_store_dag_guards_cleanup_and_concurrent_lost_update_prev
             assert changed is True
 
         # 模拟外部/跨进程直接向数据库追加新元数据（内存 store 未感知）
-        stale_store = RunPlanStore(sessions, claimed.id, claimed.lease_token or "")
+        stale_store = RunPlanStore(sessions, claimed.id, attempt_from_run(claimed))
         stale_store._items = await store.get_items()
         stale_store._item_meta = {}  # 故意置空内存元数据模拟陈旧缓存
         stale_store._revision = 1

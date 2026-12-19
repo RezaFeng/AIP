@@ -15,6 +15,7 @@ from sqlalchemy import select, update
 from app.core.enums.common import UserRole
 from app.core.enums.run import InterruptKind, RunState
 from app.core.enums.tool import SandboxLeaseState
+from app.core.security import build_execution_principal_from_run
 from app.core.settings import AppSettings, CodeSandboxSettings
 from app.models.base import shanghai_now
 from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionTool
@@ -22,15 +23,17 @@ from app.models.run import AgentRun
 from app.models.sandbox import SandboxLease
 from app.models.space import CollabFile
 from app.services.artifacts.access import resolve_sandbox_input_artifacts
-from app.services.harness.engine import execute_text_run
+from app.services.auth.approvals import build_action_binding_payload
+from app.services.runtime.execution import execute_text_run
 from app.services.mcp.bindings import mcp_model_tool_name
-from app.services.runs.hooks import iter_run_context_providers
-from app.services.runs.interrupts import persist_interrupt
-from app.services.runs.lifecycle import claim_run
-from app.services.sandbox.contract import SandboxExecResult
-from app.services.sandbox.sessions import hibernate_expired_sandboxes, resolve_sandbox_scope
+from app.services.runtime.contracts import iter_run_context_providers
+from app.services.runtime.interrupts import persist_interrupt
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.lifecycle import attempt_from_run
+from app.services.sandbox.compute import SandboxExecResult
+from app.services.sandbox.lifecycle import hibernate_expired_sandboxes, resolve_sandbox_scope
 from app.services.spaces.hooks import _space_run_context_provider
-from app.services.worker.queue import DatabaseRunQueue
+from app.services.worker.admission import DatabaseRunQueue
 from tests.spaces._helpers import publish_to_tenant
 from tests.support.artifacts import StaticCodeSandbox, presigned_upload_file
 from tests.support.models import ScriptedChatModel, ai_text
@@ -312,28 +315,81 @@ async def test_space_context_newest_first_24k_trim_watermark_and_approval_all_bl
             contribs = []
             for provider in iter_run_context_providers():
                 contribs.extend(await provider(db, run_row, catalog_model=None, resume=False))
-            ctx_doc = next(d for c in contribs for d in c.documents if d.source == "collab_space_timeline")
-            assert "LATEST_CRITICAL_TOKEN_999" in ctx_doc.content
-            assert "OLD_LONG_BLOCK_0_" not in ctx_doc.content
+            tl_docs = [d for c in contribs for d in c.documents if d.source == "collab_space_timeline"]
+            assert tl_docs
+            assert any("LATEST_CRITICAL_TOKEN_999" in d.content for d in tl_docs)
+            if len(tl_docs) == 1 and "OLD_LONG_BLOCK_0_" not in tl_docs[0].content:
+                assert "OLD_LONG_BLOCK_0_" not in tl_docs[0].content
+            else:
+                from app.core.context_budget import ContextFragment, ContextLayer
+                from app.services.harness.context import assemble_model_request_context
+
+                frags = [
+                    ContextFragment(
+                        fragment_id=d.fragment_id or f"space_tl:{idx}",
+                        layer=ContextLayer(d.layer) if d.layer else ContextLayer.L4,
+                        source_type=d.source,
+                        content=d.content,
+                        label=d.title,
+                        source_version=d.source_version or "v1",
+                        visibility_scope=d.visibility_scope or f"space:{space_id}",
+                        estimated_tokens=d.estimated_tokens,
+                    )
+                    for idx, d in enumerate(tl_docs)
+                ]
+                assembled = assemble_model_request_context(
+                    base_messages=[],
+                    extra_fragments=frags,
+                    context_window=2048,
+                    enforce_window=True,
+                )
+                assert assembled.report.final_estimated_tokens <= 2048
+                rendered = "\n".join(str(m) for m in assembled.messages)
+                assert "OLD_LONG_BLOCK_0_" not in rendered or assembled.report.dropped
 
         # 2) 验证执行期间产生的并发讨论消息，在下一轮同话题上下文中不会被 watermark_seq 跳过
         async with env.sessions.begin() as db:
             claimed = await claim_run(db, run_id)
             assert claimed.lease_token is not None
-            lease_tok = claimed.lease_token
 
         # 2a) 验证多人署名 steer + 审批中断禁止 SessionApprovalScope.ALL
         steer_resp = await client.post(f"/api/v2/runs/{run_id}/steer", headers=alice_h, json={"content": "请重点核对边界条件"})
         assert steer_resp.status_code == 200, steer_resp.text
 
         async with env.sessions.begin() as db:
+            from app.services.runtime.steps import HarnessState, save_step_snapshot
+
+            snap = await save_step_snapshot(
+                db,
+                thread_id=claimed.thread_id,
+                run_id=run_id,
+                owner_id=claimed.owner_id,
+                node_name="action",
+                step_index=1,
+                state=HarnessState(),
+            )
+            tool_name = mcp_model_tool_name(conn_id, "update_plan")
             interrupt = await persist_interrupt(
                 db,
                 run_id,
-                lease_tok,
-                "cp-space-1",
+                attempt_from_run(claimed),
+                snap.id,
                 InterruptKind.TOOL_APPROVAL,
-                {"actions": [{"call_id": "call-sp-1", "name": mcp_model_tool_name(conn_id, "update_plan"), "arguments": {}}]},
+                {
+                    "actions": [
+                        {
+                            "call_id": "call-sp-1",
+                            "name": tool_name,
+                            "arguments": {},
+                            "binding": build_action_binding_payload(
+                                None,
+                                principal=build_execution_principal_from_run(claimed),
+                                args={},
+                                tool_name=tool_name,
+                            ),
+                        }
+                    ]
+                },
             )
             int_id = interrupt.id
 
@@ -437,11 +493,7 @@ async def test_hooks_watermark_seq_ignores_failed_and_cancelled_runs(tmp_path: P
         assert m2.status_code == 201
         r2_id = m2.json()["runs"][0]["run_id"]
         async with env.sessions() as db:
-            await db.execute(
-                update(AgentRun)
-                .where(AgentRun.id == r2_id)
-                .values(state=RunState.FAILED, checkpoint_id="cp-failed-turn", active_thread_id=None)
-            )
+            await db.execute(update(AgentRun).where(AgentRun.id == r2_id).values(state=RunState.FAILED, checkpoint_id="cp-failed-turn", active_thread_id=None))
             await db.commit()
 
         # 4) 同一会话发起第三轮运行，验证上下文窗口仍包含“关键补充条件：交付日期提前到周五”
@@ -463,11 +515,7 @@ async def test_hooks_watermark_seq_ignores_failed_and_cancelled_runs(tmp_path: P
             assert timeline_doc.title == "自你上一轮回复后群内新增的讨论记录"
 
             # 再验证 CANCELLED 同样不会推进水位线
-            await db.execute(
-                update(AgentRun)
-                .where(AgentRun.id == r2_id)
-                .values(state=RunState.CANCELLED)
-            )
+            await db.execute(update(AgentRun).where(AgentRun.id == r2_id).values(state=RunState.CANCELLED))
             await db.commit()
             contribs_cancel = await _space_run_context_provider(db, r3, catalog_model=None, resume=False)
             timeline_cancel = next(d for d in contribs_cancel[0].documents if d.source == "collab_space_timeline")

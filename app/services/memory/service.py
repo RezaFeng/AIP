@@ -30,6 +30,7 @@ from app.core.enums.memory import (
     MemorySuppressionReason,
     ProjectMemoryMode,
 )
+from app.core.registry import PluginSlot
 from app.core.tenant import tenant_scope
 from app.models.agent import AgentConfig
 from app.models.base import shanghai_now
@@ -61,7 +62,9 @@ from app.services.memory.jobs import (
     execute_memory_extract_job,
     execute_memory_index_job,
     get_memory_source_loader,
+    list_memory_reconcile_tenant_ids,
     rebuild_memory_index,
+    reconcile_memory_projections,
     register_memory_source_loader,
     register_run_sources_for_extraction,
     register_space_message_for_extraction,
@@ -128,7 +131,7 @@ from app.services.memory.store_pg import (
     suppress_item_evidence,
     verify_recallable_items,
 )
-from app.services.runs.streaming.bus import notify_worker_wakeup
+from app.services.runtime.streaming.bus import notify_worker_wakeup
 
 __all__ = [
     "DEFAULT_SCOPE_SETTINGS",
@@ -184,6 +187,7 @@ __all__ = [
     "invalidate_memory_sources",
     "list_memory_items",
     "load_scopes",
+    "list_memory_reconcile_tenant_ids",
     "memory_runtime_or_none",
     "on_run_messages_deleted",
     "on_space_message_withdrawn",
@@ -193,6 +197,7 @@ __all__ = [
     "recall_budget_tokens",
     "recall_for_run",
     "recall_in_scopes",
+    "reconcile_memory_projections",
     "register_memory_source_loader",
     "register_run_sources_for_extraction",
     "register_space_message_for_extraction",
@@ -216,26 +221,28 @@ __all__ = [
 # 运行时句柄
 # ---------------------------------------------------------------------------
 
-_RUNTIME: list[MemoryDeps] = []
+_RUNTIME_SLOT: PluginSlot[MemoryDeps] = PluginSlot("memory.service.runtime")
 
 
 def configure_memory_runtime(deps: MemoryDeps) -> None:
-    """登记当前进程的记忆运行时（API 与 Worker 对称调用；重复调用即热切换插件）。"""
-    _RUNTIME[:] = [deps]
+    """登记当前进程的记忆运行时（API 与 Worker 对称调用；统一经 PluginSlot 受全局注册表冻结态保护）。"""
+    _RUNTIME_SLOT.set(deps)
 
 
 def get_memory_runtime() -> MemoryDeps:
     """获取当前进程记忆运行时；未装配或已关闭时返回 503。"""
-    if not _RUNTIME or not _RUNTIME[0].settings.enabled:
+    runtime = _RUNTIME_SLOT.get()
+    if runtime is None or not runtime.settings.enabled:
         raise CustomException(status_code=503, error_code="MEMORY_DISABLED", detail="记忆功能未启用")
-    return _RUNTIME[0]
+    return runtime
 
 
 def memory_runtime_or_none() -> MemoryDeps | None:
     """获取已启用的记忆运行时，未装配或关闭时返回 None。"""
-    if not _RUNTIME or not _RUNTIME[0].settings.enabled:
+    runtime = _RUNTIME_SLOT.get()
+    if runtime is None or not runtime.settings.enabled:
         return None
-    return _RUNTIME[0]
+    return runtime
 
 
 def _generation() -> str:

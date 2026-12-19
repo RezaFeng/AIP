@@ -6,11 +6,11 @@ Y-Point 的 API 和 Worker 独立运行。外部前端 `nashu-aip` 和其他客�
 
 ## 核心业务闭环
 
-1. **接收请求**　[FastAPI 入口](../app/main.py) 注册中间件、异常处理器与路由。`app/api/v2/` 负责 HTTP 契约、鉴权和响应，业务决策交给领域服务。
-2. **创建运行**　[运行生命周期](../app/services/runs/lifecycle.py) 创建 `AgentRun`，按线程控制排队。API 可以直接返回运行信息，也可以保持 SSE 连接。
-3. **认领与执行**　[Worker 入口](../app/worker.py) 启动执行器。Worker 通过数据库租约认领任务，装配模型、上下文与工具，再由 [Harness](../app/services/harness/engine.py) 推进 `Agent.iter()`。
-4. **保存与恢复**　每步新增的不可变消息按 `(tenant_id, thread_id, chunk_seq)` 增量写入 `yp_thread_message_chunk`，`RunStepSnapshot` 通过 `message_refs_json` 引用分块，消除长程运行 $O(N^2)$ 写放大；终态运行超期中间快照由 Worker 冷热分层 GC 回收。需要人工确认、定时休眠（`timer`）、外部信号（`external_event`）或语义停滞确认（`stagnation_alert`）时保存 `RunInterrupt` 并释放执行槽位。
-5. **交付结果**　高频流式增量推入流缓冲（Redis Stream / 本地环形缓冲），结构边界一次性折叠落盘并按严格连续帧号回放，客户端通过 [事件流](../app/services/runs/streaming/) 接收模型输出和细粒度执行阶段变化。正式文件由产物服务发布，项目或空间按作用域归档并自动生成语义变更摘要。
+1. **接收请求**　[FastAPI 入口](../app/main.py) 与 [Worker 入口](../app/worker.py) 均通过 [统一插件装配](../app/composition.py) 按固定顺序幂等注册共享域插件（彻底消除模块导入期隐式 `register_*` 副作用），隔离角色专属生命周期钩子，并在 `api` / `worker` 启动装配完成后经 [单一真相源注册表](../app/core/registry.py) 自动冻结全仓插件注册表（`freeze_plugin_registries` 拦截启动后动态修改，`test` 角色与受控夹具支持解冻打桩）。`app/api/v2/` 负责 HTTP 契约、鉴权和响应，业务决策交给领域服务。
+2. **创建运行**　[运行生命周期](../app/services/runtime/lifecycle.py) 在域事务内持久化业务事实并通过事务作用域 `PostCommitSignals` 暂存唤醒/流/黑板通知（回滚即清空，丢失可由数据库恢复）。API 可以直接返回运行信息，也可以保持 SSE 连接。
+3. **认领与执行**　[Worker 入口](../app/worker.py) 启动独立隔离命名空间的执行器（按实例写入健康与就绪标记，排空时立即撤销就绪并保持存活）。Worker 通过数据库租约认领任务，装配模型、上下文与工具，再由 [Runtime 执行器](../app/services/runtime/execution.py) 驱动纯推理 [Harness](../app/services/harness/driver.py) 推进 `Agent.iter()`。
+4. **保存与恢复**　每步新增的不可变消息按 `(tenant_id, thread_id, chunk_seq)` 增量写入 `yp_thread_message_chunk`，`RunStepSnapshot` 通过 `message_refs_json` 引用分块，消除长程运行 $O(N^2)$ 写放大；终态运行超期中间快照由 Worker 按 `(sort_ts, id)` 持久游标推进冷热分层 GC（锁外归档、短事务与分叉统一锁序复核后删除）。需要人工确认、定时休眠（`timer`）、外部信号（`external_event`）或语义停滞确认（`stagnation_alert`）时保存 `RunInterrupt` 并释放执行槽位。
+5. **交付结果**　高频流式增量推入流缓冲（Redis Stream / 本地环形缓冲），结构边界一次性折叠落盘并按纯状态机回放严格连续帧号（先订阅后读高水位去重、父子游标独立、慢消费有界断连），客户端通过 [事件流](../app/services/runtime/streaming/) 接收模型输出和细粒度执行阶段变化。正式文件由产物服务发布，项目或空间按作用域归档并自动生成语义变更摘要。
 
 提交、重连、取消与分叉的客户端操作见 [Run、会话与实时恢复](runs-and-sessions.md)。
 
@@ -20,16 +20,16 @@ Y-Point 的 API 和 Worker 独立运行。外部前端 `nashu-aip` 和其他客�
 
 | 服务域 | 先查这里 | 职责 |
 | --- | --- | --- |
-| [auth](../app/services/auth/) | 登录失败、凭据过期 | 账号、浏览器会话与 Bearer 身份 |
+| [auth](../app/services/auth/) | 登录失败、授权与审批 | 身份、资源授权、能力委托、统一策略决策与审批（零跨服务依赖） |
 | [agents](../app/services/agents/) | 助手配置、能力绑定 | 个人主控和专职 Agent 的配置与可见性 |
 | [providers](../app/services/providers/) | 模型请求失败、限流 | 供应商连接、模型目录、三车道 QoS 自适应背压与分项 Token 用量 |
-| [sessions](../app/services/sessions/) | 历史、委派、黑板、收件箱、转交 | 会话、反应式收件箱、协作黑板（`blackboard.py`）、DAG 委派/批处理工具（`subagent_tools.py`）与工作区任务工具 |
-| [runs](../app/services/runs/) | 排队、审批、休眠、重连 | 运行生命周期、执行阶段投影、中断与流式卸载回放 |
-| [worker](../app/services/worker/) | 任务未执行、进程退出 | 层次公平队列认领、租约续期、后台作业池与快照 GC |
-| [harness](../app/services/harness/) | 模型上下文、停滞、工具循环 | 提示词、增量消息分块、比例预算、语义停滞告警与出站增强 |
-| [tools](../app/services/tools/) | 工具暴露、调用结果 | 内置工具、执行策略和调用处理 |
+| [sessions](../app/services/sessions/) | 历史、委派、黑板、收件箱、转交 | 会话、反应式收件箱、协作黑板（`blackboard.py`）、有界多级监督树委派/批处理（`delegation.py`/`subagent_tools.py`，默认安全隔离工作区、`INTERRUPTED` 释放槽位防死锁）与跨会话工作区任务编排（`workspace_tasks.py`） |
+| [runtime](../app/services/runtime/) | 排队、审批、休眠、恢复、重连 | 唯一运行内核：契约、Attempt CAS、生命周期、监督、步骤提交、恢复决策、终态提交、中断与流式回放 |
+| [worker](../app/services/worker/) | 任务未执行、进程退出 | 调度器（`scheduler.py`）、准入队列与租约（`admission.py`）、执行器、心跳监控与维护 GC |
+| [harness](../app/services/harness/) | 模型上下文、停滞、推理决策 | 纯推理内核（5 文件，零 DB/ORM）：提示词、状态编解码、L0-L5 上下文构建、决策策略与 SDK 适配驱动 |
+| [tools](../app/services/tools/) | 工具暴露、副作用台账、调用结果 | 工具定义、绑定解析、外部副作用台账与受控调用（`invocation.py`）、内置执行源与 `builtin/` |
 | [mcp](../app/services/mcp/) | 远端工具、授权 | 连接、用户绑定和读写策略 |
-| [sandbox](../app/services/sandbox/) | 代码执行、工作区恢复 | bwrap、OpenSandbox、租约与快照 |
+| [sandbox](../app/services/sandbox/) | 代码执行、工作区恢复 | 计算契约、挂载计划、持久化存储、工作区、生命周期与受保护 `backends/` |
 | [skills](../app/services/skills/) | 技能发布和加载 | 不可变包、版本与挂载 |
 | [artifacts](../app/services/artifacts/) | 附件、下载与交付物 | 访问控制、内容提取与私有对象存储 |
 | [projects](../app/services/projects/) | 个人项目 | 跨会话动态黑板、文件版本摘要与任务联动 |
@@ -37,7 +37,9 @@ Y-Point 的 API 和 Worker 独立运行。外部前端 `nashu-aip` 和其他客�
 | [automations](../app/services/automations/) | 定时或 Webhook 未触发 | 调度、派发、无人值守审批与收件箱 |
 | [memory](../app/services/memory/) | 记忆召回、提炼、审核、遗忘 | 多租户五维长期记忆（`store_pg.py`/`policy.py`/`recall.py`/`jobs.py`）、可拔插原生 PG `vector` HNSW+GIN 双路 RRF 检索与出站副本注入 |
 
-领域服务不得反向导入 API。运行核心通过 [hooks](../app/services/runs/hooks.py) 接收领域扩展，例如 [空间钩子](../app/services/spaces/hooks.py) 提供访问策略、上下文和完成后的归档。模块白名单、禁止导入方向及依赖环检查由架构测试维护。
+领域服务不得反向导入 API。运行核心通过 [contracts](../app/services/runtime/contracts.py) 接收领域扩展，例如 [空间钩子](../app/services/spaces/hooks.py) 提供访问策略、上下文和完成后的归档；所有域注册表统一托管在 [app/core/registry.py](../app/core/registry.py)，在 [统一插件装配](../app/composition.py) 完成 `api` / `worker` 装配后自动冻结，启动后任何未授权动态增删均立即抛 `RuntimeError`。模块白名单、禁止导入方向及依赖环检查由 [架构测试](../tests/test_architecture_imports.py) 维护。
+
+> **架构演进与守卫更新记录（第十三章物理目录对齐）**：按 [codex 重构建议](codex重构建议.md) 第十三章完成全仓服务物理目录重整（统一入口收敛至 `app/composition.py`、`app/services/runtime/` 收口唯一运行内核、`app/services/harness/` 纯推理 5 文件零 DB/ORM、`app/services/auth/` 零跨服务依赖、`app/core/registry.py` 单源注册表自动冻结，且所有 `__init__.py` 保持空白零旧壳重导出），并经人类明确授权同步更新 [tests/test_architecture_imports.py](../tests/test_architecture_imports.py) 的域清单、无环 DAG 及启动后全量注册表冻结守卫。
 
 ## 核心对象与数据关系
 
@@ -45,3 +47,38 @@ Y-Point 的 API 和 Worker 独立运行。外部前端 `nashu-aip` 和其他客�
 - **个人与共享范围**　[项目](projects.md) 在同一用户的会话间共享资料。[空间](spaces.md) 按成员授权共享时间线，每个话题拥有独立会话。自动化专属会话与人工话题隔离。
 - **事务与存储**　生产使用 PostgreSQL，本地开发与测试可用 SQLite。迁移入口见 [数据库迁移与测试](testing.md)。运行步骤、决议与会话检查点同库提交。[附件和交付物](artifacts.md)、技能包与沙箱休眠快照使用 S3 对象存储。
 - **通知与遥测**　多实例 SSE 通过 Redis 共享唤醒通知，单进程可用内存总线。可选 OTLP 追踪用于排查执行过程，运行恢复依赖数据库检查点。选型见 [ADR-0003](adr/0003-observability-and-replay.md)。
+- **模型客户端与记忆投影**　[供应商网关](../app/services/providers/gateway.py) 与客户端池按传输配置和供应商版本引用计数借用底层连接，普通变更排空在途流后关闭，密钥撤销立即中止受影响调用；[记忆服务](../app/services/memory/jobs.py) 以源记录驱动分块对账修复向量投影并做条件回写，在线召回仅记录有界修复提示。
+- **鉴权后 SQL 分页**　Agent 与 Skill 目录列表在 SQL 层统一完成多租户/多授权去重、草稿与发布版本选择、计数与稳定排序，仅对当前页批量装配详情。
+
+## 升级链、故障处置与回滚兼容矩阵
+
+### 迁移升级链与可执行校验
+
+真实升级链由 `migrations/versions/001_initial.py` 顺序推进至 `migrations/versions/019_webhook_payload_digest_and_root_budget.py`，结构、RLS 与往返升降级由可执行门禁持续验证，不依赖手工计数：
+
+- `uv run alembic heads` / `uv run alembic check`
+- `uv run pytest -q tests/db/test_migration_upgrades_and_pg_rls.py`
+- `uv run pytest -q tests/test_architecture_imports.py`
+- `docker/preflight.py`（通过 `YPOINT_SERVICE_ROLE=migrate|api|worker` 校验数据库最小权限与非 `SUPERUSER`/`BYPASSRLS` 约束）
+
+### 故障处置顺序
+
+1. **止损隔离**：若出现重复执行、越权可见、凭证泄漏或恢复点异常，先暂停对应自动化派发或清理任务，撤销受损 Worker 就绪态（发送 `SIGTERM` 进入排空，或撤销密钥触发客户端池主动中止），避免强杀破坏在途租约与现场证据。
+2. **保留证据**：采集数据库运行状态、心跳/租约表、事件序列与 S3 归档对象元数据，确认受影响租户与 Run 范围。
+3. **验证并回退**：优先按阶段边界回退至最后兼容版本，回退顺序遵循“先缩容排空 Worker，再切回 API/Worker 镜像，保留业务库与工作区卷”，不重新启用已撤销凭证。
+
+### 回滚兼容矩阵与单向历史读取退出判据
+
+| 能力域 | 来源模块与版本格式 | Fail-Closed 规则 | 退出存量 SQL 判据 |
+| --- | --- | --- | --- |
+| 运行步骤游标与快照 | `app/services/runtime/contracts.py`（`decode_step_cursor_payload`）与 `app/services/runtime/steps.py`：新写一律落盘 `message_refs_json` 与 `state_json.cursor`（`version = 1`）；历史缺失 `cursor` 时单向兼容推导初始阶段 | 存在 `cursor` 但 `version != 1`、非映射结构或非法 `phase` 一律抛 `UnsupportedCursorVersionError` 停止推进（绝不静默降级或覆盖快照） | `SELECT count(*) FROM yp_run_step_snapshot WHERE state_json->>'cursor' IS NULL OR (messages_json IS NOT NULL AND messages_json <> '')` 为 `0` |
+| 自动化派发槽位（`slot_key`） | `app/services/automations/dispatcher.py`（`LEGACY_SLOT_COMPAT_ENABLED = True`）：新写一律使用定长摘要 `v1:<source>:<sha256>`；升级窗口单向兼容历史未截断 `manual:`（`<=79` 字符）、`webhook:`（`<100` 字符）与定时 `sched:<iso_seconds>`，并在全局 `AuditEvent`（`resource_id = 'automation_legacy_slot_v1'`）持久化真实兼容窗口起点 | 超长历史截断槽位（`manual:` `>79` / `webhook:` `>=100`）命中歧义前缀时直接返 `409 IDEMPOTENCY_CONFLICT`；未排空或未满 `dispatch_retention_days` 时 `assert_legacy_slot_compat_exit_ready` 阻断关闭兼容层 | `SELECT count(*) FROM yp_automation_dispatch WHERE is_deleted = 0 AND slot_key NOT LIKE 'v1:%'` 为 `0`，且距持久化兼容窗口起点已满 `dispatch_retention_days` 保留窗口 |
+| Webhook 载荷摘要（`webhook_payload_sha256`） | `app/services/automations/spec.py` 与 `dispatcher.py`：共识别四类版本形态——新写统一 `v2:<61-hex>`（带显式顶层类型标签 `json:<type>:` / `raw:`）、显式历史 `v1:<61-hex>`（`["json"\|"text", payload]`）、019 历史无版本 64 位小写 hex（`payload` 原文或紧凑 JSON SHA-256）、以及 pre-019 `NULL` | 1) `v2:` 仅精确匹配 `v2:`（零回退）；2) `v1:` 仅精确匹配 `v1:`；3) 任意未知 `v<N>:` 或损坏格式一律 `409 IDEMPOTENCY_CONFLICT`；4) 历史无版本 64 位 hex 绝不混用两套公式，仅非空 JSON `dict`/`list` 同时满足摘录以 `{\n`/`[\n` 开头匹配且紧凑 JSON 摘要一致时放行 `202`，字符串/原始文本/标量/空容器一律 `409`；5) `NULL` 行遇截断或达 32KB 上限直接 `409`，仅非空 JSON `dict`/`list` 摘录完全一致或双空体放行，其余一律 `409` | `SELECT count(*) FROM yp_automation_dispatch WHERE is_deleted = 0 AND trigger_source = 'webhook' AND (webhook_payload_sha256 IS NULL OR webhook_payload_sha256 NOT LIKE 'v2:%')` 为 `0` |
+| 跨会话工作区任务投递（`ws_task_notify:`） | `app/services/sessions/workspace_tasks.py`（`LEGACY_WORKSPACE_TASK_DELIVERY_COMPAT_ENABLED = True`）：新派发一律写入 `AgentRun.delivery_target_session_id` 与初始事件 `origin_cancel_epoch`；升级窗口单向兼容历史 `request_key LIKE 'ws_task_notify:<session_uuid>:%'` | 仅在目标会话 UUID 合法、同租户且归属同空间/项目、且 `cancel_epoch` 未推进时投递；格式非法、跨租户/越域或已取消代次一律 fail-closed 跳过投递 | `SELECT count(*) FROM yp_agent_run WHERE is_deleted = 0 AND parent_run_id IS NULL AND delivery_target_session_id IS NULL AND request_key LIKE 'ws_task_notify:%' AND state NOT IN ('completed','failed','cancelled','timed_out')` 为 `0` |
+| AG-UI 事件回放 | `app/services/runtime/streaming/ag_ui.py`：新写一律落盘连续 `ag_ui_seq`；保留 `ag_ui_seq IS NULL` 单向历史读取 | 重连游标越界或帧序列缺失时回退数据库权威重放，绝不跳过已提交事件 | `SELECT count(*) FROM yp_agent_run_event WHERE ag_ui_seq IS NULL` 为 `0` |
+| 沙箱工作区迁移 | `app/services/sandbox/lifecycle.py`（`SandboxSessionManager`）：持久化工作区卷按代次与节点亲和激活，保留旧 S3 休眠快照一次性迁入持久卷 | 节点亲和或卷代次校验不通过时拒绝跨节点复用旧目录 | `SELECT count(*) FROM yp_sandbox_lease WHERE snapshot_storage_key IS NOT NULL AND workspace_node_id IS NOT NULL` 为 `0` |
+| Worker 隔离目录与探针 | `app/worker.py`（`read_worker_health_marker`）：新写统一 JSON 健康标记，保留单行旧 UUID 健康文本单向读取 | 解析失败或心跳超时按不健康处理并阻断就绪探针 | 待全量 Worker 副本完成滚动重启为 JSON 标记后即可移除旧文本读取分支 |
+
+### 外部前端联动追踪项（`nashu-aip`）
+
+- **`tool_reconciliation` 专用人工核对卡片**（追踪位置：`nashu-aip` `src/features/chat/reply.ts:965`）：当前后端已完整下发 `RUN_FINISHED(outcome=interrupt, reason='tool_reconciliation')` 与结构化 `actions`（含 `allowed_outcomes: ["confirm_succeeded", "confirm_not_executed", "close_unresolved"]`），且后端 `ToolReconciliationInterruptHandler` 已激活严格 `422` 守卫（拒绝普通 `tool_approval` / `approve` / `decisions` 回退载荷并保持 `UNKNOWN` 台账不变）；外部前端仓库待在 `src/features/chat/reply.ts:965` 补齐专用 `tool_reconciliation` 核对交互卡片以替换当前通用审批卡片回退路径。

@@ -21,7 +21,7 @@ from app.services.auth.hooks import get_asset_publication_adapter
 from app.services.skills.package import pack_package_zip, unpack_package_zip
 from app.services.skills.registry import MAX_IMPORT_FILES
 from app.services.skills.tool_source import SkillToolSource, _MountedSkillPackagesBackend
-from app.services.tools.registry import ToolSourceContext
+from app.services.tools.bindings import ToolSourceContext
 from tests.support.v2 import TestUserSpec, seed_model, v2_test_env
 
 

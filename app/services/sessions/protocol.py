@@ -38,11 +38,16 @@ from app.schemas.run import RunOut, compute_run_elapsed_ms
 from app.services.agents.service import can_access_run_agent
 from app.services.artifacts.context import load_message_artifacts, load_message_attachments
 from app.services.artifacts.store import list_session_files_overview
-from app.services.runs.events import load_ag_ui_frames_by_runs
-from app.services.runs.lifecycle import TERMINAL_STATES, drain_run_notifications, get_event_seq, get_event_seqs
-from app.services.runs.queries import load_run_presentation
-from app.services.runs.streaming.bus import notify_run_event
-from app.services.runs.streaming.sse import build_run_stream
+from app.services.runtime.attempts import load_ag_ui_frames_by_runs
+from app.services.runtime.lifecycle import (
+    TERMINAL_STATES,
+    drain_run_notifications,
+    get_event_seq,
+    get_event_seqs,
+)
+from app.services.runtime.queries import load_run_presentation
+from app.services.runtime.streaming.bus import notify_run_event
+from app.services.runtime.streaming.sse import build_run_stream
 from app.services.sessions.blackboard import (
     batch_accessible_run_agents,
     build_session_blackboard_out,
@@ -50,9 +55,10 @@ from app.services.sessions.blackboard import (
 )
 from app.services.sessions.delegation import compute_unseen_async_runs_for_main, create_user_subagent_run
 from app.services.sessions.execution import create_session_run
-from app.services.tools.approval import session_policy_output
+from app.services.auth.approvals import session_policy_output
 
 __all__ = [
+    "RESERVED_CLIENT_REQUEST_KEY_PREFIXES",
     "build_session_blackboard_out",
     "inherited_messages",
     "list_session_files",
@@ -63,7 +69,32 @@ __all__ = [
     "register_session_blackboard_plugin",
     "submit_session_run",
     "submit_subagent_run",
+    "validate_client_request_key",
 ]
+
+RESERVED_CLIENT_REQUEST_KEY_PREFIXES: tuple[str, ...] = (
+    "ws_task_notify:",
+    "ws_task:",
+    "sub:",
+    "submsg:",
+    "map:",
+    "handoff:",
+    "auto:",
+    "inbox:",
+)
+
+
+def validate_client_request_key(request_key: str) -> str:
+    """校验外部 HTTP 客户端传入的 Idempotency-Key / request_key，禁止仿冒内部系统保留前缀。"""
+    cleaned = (request_key or "").strip()
+    lowered = cleaned.lower()
+    if any(lowered.startswith(prefix) for prefix in RESERVED_CLIENT_REQUEST_KEY_PREFIXES):
+        raise CustomException(
+            status_code=422,
+            custom_code=10006,
+            detail="Idempotency-Key / request_key 不允许使用系统保留内部前缀",
+        )
+    return cleaned
 
 
 async def inherited_messages(db: AsyncSession, session_id: str, owner_id: int) -> list[dict]:
@@ -697,9 +728,10 @@ async def submit_session_run(
     redis_enabled: bool = False,
 ) -> StreamingResponse | RunOut:
     """领域原生对话提交：Accept: text/event-stream 直接开 SSE 流，否则返回 RunOut。"""
+    validated_key = validate_client_request_key(idempotency_key)
     draft = SessionRunCreateIn(
         **body.model_dump(),
-        request_key=idempotency_key,
+        request_key=validated_key,
         expected_session_version=expected_session_version,
     )
     run = await create_session_run(
@@ -748,13 +780,14 @@ async def submit_subagent_run(
     redis_enabled: bool = False,
 ) -> StreamingResponse | RunOut:
     """用户在子代理线程内直接发起新一轮对话：Accept: text/event-stream 直接开 SSE 流，否则返回 RunOut。"""
+    validated_key = validate_client_request_key(idempotency_key)
     run = await create_user_subagent_run(
         db,
         session,
         thread_id,
         body,
         actor,
-        idempotency_key=idempotency_key,
+        idempotency_key=validated_key,
         artifact_settings=artifact_settings,
         mcp_settings=mcp_settings,
         run_settings=run_settings,

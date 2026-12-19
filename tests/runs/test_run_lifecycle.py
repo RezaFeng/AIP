@@ -13,29 +13,32 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.enums.run import InterruptKind, InterruptState, RunEventType, RunState
+from app.core.security import build_execution_principal_from_run
 from app.models.base import shanghai_now
-from app.models.run import AgentRun, AgentRunEvent, AgentRunEventSequence, RunInterrupt
-from app.services.runs.events import append_ag_ui_events, replay_ag_ui_events
-from app.services.runs.interrupts import persist_interrupt, resolve_interrupt
-import app.services.runs.lifecycle as run_manager_module
-from app.services.runs.lifecycle import (
+from app.models.run import AgentRun, AgentRunEvent, AgentRunEventSequence, RunInterrupt, RunStepSnapshot
+from app.services.auth.approvals import build_action_binding_payload
+from app.services.runtime.attempts import append_ag_ui_events, replay_ag_ui_events
+from app.services.runtime.interrupts import persist_interrupt, resolve_interrupt
+import app.services.runtime.lifecycle as run_manager_module
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.finalization import complete_run
+from app.services.runtime.lifecycle import (
+    AttemptRef,
     RunConflictError,
     RunNotFoundError,
     acknowledge_cancel,
-    claim_run,
-    complete_run,
+    attempt_from_run,
     create_run,
     expire_interrupts,
     expire_queued_runs,
     get_event_seq,
     get_owned_run,
-    heartbeat_run,
-    record_run_usage,
-    recover_expired_runs,
     request_cancel,
     resume_interrupted_run,
 )
-from app.services.runs.streaming.ag_ui import load_ag_ui_frames, register_ag_ui_delivery_hook
+from app.services.runtime.recovery import recover_expired_runs
+from app.services.runtime.steps import commit_run_step, record_run_usage
+from app.services.runtime.streaming.ag_ui import load_ag_ui_frames, register_ag_ui_delivery_hook
 from tests.support.ag_ui import validate_frames
 from tests.support.v2 import create_test_sqlite_engine
 
@@ -72,40 +75,69 @@ async def test_run_lifecycle_and_replay(tmp_path: Path) -> None:
                 await get_owned_run(db, run_id, 2)
             claimed = await claim_run(db, run_id)
             token = claimed.lease_token
+            attempt = attempt_from_run(claimed)
+            wrong_attempt = AttemptRef(tenant_id=attempt.tenant_id, run_id=run_id, worker_id=attempt.worker_id, epoch=attempt.epoch, token="wrong-token")
             assert token and claimed.state == "running"
             with pytest.raises(RunConflictError):
                 await claim_run(db, run_id)
             with pytest.raises(RunConflictError):
-                await complete_run(db, run_id, "wrong-token")
+                await complete_run(db, run_id, wrong_attempt)
             with pytest.raises(RunConflictError):
                 await append_ag_ui_events(
                     db,
                     run_id,
-                    "wrong-token",
+                    wrong_attempt,
                     [{"type": EventType.TEXT_MESSAGE_CONTENT.value, "messageId": "m-1", "delta": "private"}],
                 )
-            heartbeat = await heartbeat_run(db, run_id, token)
-            assert heartbeat.version == claimed.version
-            assert heartbeat.heartbeat_at is not None
             await persist_interrupt(
                 db,
                 run_id,
-                token,
+                attempt,
                 "checkpoint-1",
                 InterruptKind.TOOL_APPROVAL,
-                {"actions": [{"name": "search", "call_id": "call-search-1"}]},
+                {
+                    "actions": [
+                        {
+                            "name": "search",
+                            "call_id": "call-search-1",
+                            "binding": build_action_binding_payload(
+                                None,
+                                principal=build_execution_principal_from_run(claimed),
+                                args={},
+                                tool_name="search",
+                            ),
+                        }
+                    ]
+                },
             )
             paused = await get_owned_run(db, run_id, 1)
             assert paused.state == "interrupted" and paused.lease_token is None
             with pytest.raises(RunConflictError):
-                await complete_run(db, run_id, token)
+                await complete_run(db, run_id, attempt)
         async with sessions.begin() as db:
             with pytest.raises(RunConflictError):
                 await resume_interrupted_run(db, run_id)
             assert (await resolve_interrupt(db, run_id, 1, "approve")).state == InterruptState.RESOLVED
             resumed = await resume_interrupted_run(db, run_id)
             assert resumed.thread_id == first.thread_id and resumed.lease_token != token
-            completed = await complete_run(db, run_id, resumed.lease_token, checkpoint_id="checkpoint-2", final_text="完成")
+            resumed_attempt = attempt_from_run(resumed)
+            db.add(
+                RunStepSnapshot(
+                    id="checkpoint-2",
+                    tenant_id=resumed_attempt.tenant_id,
+                    thread_id=resumed.thread_id,
+                    run_id=run_id,
+                    owner_id=1,
+                    node_name="model",
+                    step_index=1,
+                    messages_json="[]",
+                    message_refs_json=[],
+                    state_json={},
+                )
+            )
+            await commit_run_step(db, resumed_attempt, snapshot_id="checkpoint-2", expected_prev_checkpoint_id="checkpoint-1")
+            await db.refresh(resumed)
+            completed = await complete_run(db, run_id, resumed_attempt, checkpoint_id="checkpoint-2", final_text="完成")
             assert completed.state == "completed" and completed.checkpoint_id == "checkpoint-2"
             assert completed.active_thread_id is None
         async with sessions.begin() as db:
@@ -113,10 +145,7 @@ async def test_run_lifecycle_and_replay(tmp_path: Path) -> None:
             assert [ev.state for ev in state_evs] == ["queued", "running", "interrupted", "running", "completed"]
             frames = await load_ag_ui_frames(db, run_id)
             validated = validate_frames(frames)
-            assert any(
-                ev["type"] == "RUN_FINISHED" and ev.get("outcome", {}).get("type") == "interrupt"
-                for ev in validated
-            )
+            assert any(ev["type"] == "RUN_FINISHED" and ev.get("outcome", {}).get("type") == "interrupt" for ev in validated)
             assert validated[-1]["type"] == "RUN_FINISHED"
             assert validated[-1]["outcome"] == {"type": "success"}
             last_seq = frames[-1]["sequence"]
@@ -127,38 +156,6 @@ async def test_run_lifecycle_and_replay(tmp_path: Path) -> None:
             assert next_run.active_thread_id == first.thread_id
             with pytest.raises(RunConflictError):
                 await create_run(db, 2, thread_id=first.thread_id)
-    finally:
-        await engine.dispose()
-
-
-@pytest.mark.slow
-@pytest.mark.anyio
-async def test_heartbeat_survives_concurrent_ag_ui_event(tmp_path: Path) -> None:
-    """AG-UI 流式事件推进序号后，有效租约仍应能够无冲突续期且不递增 AgentRun.version。"""
-    engine = create_test_sqlite_engine(tmp_path / "heartbeat-race.db")
-    sessions = async_sessionmaker(engine, expire_on_commit=False)
-    try:
-        async with sessions.begin() as db:
-            run = await create_run(db, 1, input_text="race")
-        async with sessions.begin() as db:
-            claimed = await claim_run(db, run.id)
-            token = claimed.lease_token
-        async with sessions() as watcher_db:
-            stale = await watcher_db.get(AgentRun, run.id)
-            assert stale is not None and stale.version == 1
-            async with sessions.begin() as stream_db:
-                await append_ag_ui_events(
-                    stream_db,
-                    run.id,
-                    token,
-                    [{"type": EventType.TEXT_MESSAGE_CONTENT.value, "messageId": "m-1", "delta": "hello"}],
-                )
-            renewed = await heartbeat_run(watcher_db, run.id, token)
-            assert renewed.version == stale.version
-            assert renewed.lease_token == token
-            assert renewed.heartbeat_at is not None
-            assert await get_event_seq(watcher_db, run.id) == 3
-            await watcher_db.commit()
     finally:
         await engine.dispose()
 
@@ -201,18 +198,17 @@ async def test_run_cancel_and_expired_lease(tmp_path: Path) -> None:
             active = await create_run(db, 1)
             lost = await create_run(db, 1)
             assert (await request_cancel(db, queued.id, 1)).state == "cancelled"
-            active_token = (await claim_run(db, active.id)).lease_token
-            lost_token = (await claim_run(db, lost.id)).lease_token
-            assert active_token and lost_token
+            active_attempt = attempt_from_run(await claim_run(db, active.id))
+            lost_attempt = attempt_from_run(await claim_run(db, lost.id))
             assert (await request_cancel(db, active.id, 1)).state == "cancel_requested"
-            assert (await acknowledge_cancel(db, active.id, active_token)).state == "cancelled"
+            assert (await acknowledge_cancel(db, active.id, active_attempt)).state == "cancelled"
         async with sessions.begin() as db:
             await db.execute(update(AgentRun).where(AgentRun.id == lost.id).values(lease_expires_at=shanghai_now(naive=True) - timedelta(seconds=1)))
         async with sessions.begin() as db:
             assert await recover_expired_runs(db, max_recovery_attempts=0) == 1
             assert (await get_owned_run(db, lost.id, 1)).failure_code == "lease_expired"
             with pytest.raises(RunConflictError):
-                await complete_run(db, lost.id, lost_token)
+                await complete_run(db, lost.id, lost_attempt)
             state_evs = await _state_events(db, lost.id)
             assert [ev.state for ev in state_evs] == ["queued", "running", "failed"]
             assert state_evs[-1].failure_code == "lease_expired"
@@ -297,15 +293,14 @@ async def test_concurrent_ag_ui_tool_events(tmp_path: Path) -> None:
     try:
         async with sessions.begin() as db:
             run = await create_run(db, 1)
-            token = (await claim_run(db, run.id)).lease_token
-            assert token
+            attempt = attempt_from_run(await claim_run(db, run.id))
 
         async def publish(idx: int) -> None:
             async with sessions.begin() as db:
                 await append_ag_ui_events(
                     db,
                     run.id,
-                    token,
+                    attempt,
                     [
                         {
                             "type": EventType.TOOL_CALL_START.value,
@@ -317,14 +312,15 @@ async def test_concurrent_ag_ui_tool_events(tmp_path: Path) -> None:
 
         await asyncio.gather(*(publish(i) for i in range(5)))
         async with sessions.begin() as db:
+            wrong_attempt = AttemptRef(tenant_id=attempt.tenant_id, run_id=run.id, worker_id=attempt.worker_id, epoch=attempt.epoch, token="wrong-token")
             with pytest.raises(RunConflictError):
                 await append_ag_ui_events(
                     db,
                     run.id,
-                    "wrong-token",
+                    wrong_attempt,
                     [{"type": EventType.TOOL_CALL_END.value, "toolCallId": "call-bad"}],
                 )
-            await complete_run(db, run.id, token)
+            await complete_run(db, run.id, attempt)
         async with sessions() as db:
             ag_rows = await replay_ag_ui_events(db, run.id)
             tool_starts = [row for row in ag_rows if row.event_type == EventType.TOOL_CALL_START.value]
@@ -344,8 +340,7 @@ async def test_streaming_events_and_record_run_usage_do_not_conflict(tmp_path: P
     try:
         async with sessions.begin() as db:
             run = await create_run(db, 1)
-            token = (await claim_run(db, run.id)).lease_token
-            assert token
+            attempt = attempt_from_run(await claim_run(db, run.id))
             start_version = (await db.get(AgentRun, run.id)).version
 
         async def emit_batch(index: int) -> None:
@@ -353,7 +348,7 @@ async def test_streaming_events_and_record_run_usage_do_not_conflict(tmp_path: P
                 await append_ag_ui_events(
                     db,
                     run.id,
-                    token,
+                    attempt,
                     [
                         {"type": EventType.TEXT_MESSAGE_CONTENT.value, "messageId": "m-1", "delta": f"p{index}-1"},
                         {"type": EventType.TEXT_MESSAGE_CONTENT.value, "messageId": "m-1", "delta": f"p{index}-2"},
@@ -361,16 +356,12 @@ async def test_streaming_events_and_record_run_usage_do_not_conflict(tmp_path: P
                     ],
                 )
 
-        async def bump_heartbeat() -> None:
-            async with sessions.begin() as db:
-                await heartbeat_run(db, run.id, token)
-
         async def accumulate_usage() -> None:
             async with sessions.begin() as db:
                 await record_run_usage(
                     db,
                     run.id,
-                    token,
+                    attempt,
                     model_calls_delta=1,
                     tool_calls_delta=2,
                     total_tokens_delta=150,
@@ -378,7 +369,6 @@ async def test_streaming_events_and_record_run_usage_do_not_conflict(tmp_path: P
 
         await asyncio.gather(
             *(emit_batch(i) for i in range(4)),
-            *(bump_heartbeat() for _ in range(2)),
             *(accumulate_usage() for _ in range(3)),
         )
         async with sessions() as db:
@@ -407,11 +397,11 @@ async def test_approval_expiry(tmp_path: Path) -> None:
     try:
         async with sessions.begin() as db:
             run = await create_run(db, 1)
-            token = (await claim_run(db, run.id)).lease_token
+            attempt = attempt_from_run(await claim_run(db, run.id))
             interrupt = await persist_interrupt(
                 db,
                 run.id,
-                token,
+                attempt,
                 "checkpoint-1",
                 InterruptKind.TOOL_APPROVAL,
                 {"actions": [{"name": "search", "call_id": "call-exp-1"}]},
@@ -434,20 +424,21 @@ async def test_approval_expiry(tmp_path: Path) -> None:
 @pytest.mark.slow
 @pytest.mark.anyio
 async def test_approval_wait_has_no_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """用户长时间未决定时保持待审批，且之后仍可批准并恢复。"""
+    """提问中断无默认超时上限（长时间未决仍可回答并恢复），工具审批中断同步绑定有效期并在有效期内可批准恢复。"""
     engine = create_test_sqlite_engine(tmp_path / "approval-no-deadline.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     try:
         async with sessions.begin() as db:
             run = await create_run(db, 1, require_mcp_approval=True)
-            token = (await claim_run(db, run.id)).lease_token
+            claimed = await claim_run(db, run.id)
+            attempt = attempt_from_run(claimed)
             interrupt = await persist_interrupt(
                 db,
                 run.id,
-                token,
+                attempt,
                 "checkpoint-no-deadline",
-                InterruptKind.TOOL_APPROVAL,
-                {"actions": [{"name": "mcp:search", "call_id": "call-nodl-1"}]},
+                InterruptKind.USER_QUESTION,
+                {"question": "请确认执行方案", "options": [{"label": "同意"}, {"label": "拒绝"}]},
             )
             run_id, interrupt_id = run.id, interrupt.id
         future = shanghai_now(naive=True) + timedelta(days=365)
@@ -458,7 +449,7 @@ async def test_approval_wait_has_no_deadline(tmp_path: Path, monkeypatch: pytest
             pending = await db.get(RunInterrupt, interrupt_id)
             assert waiting is not None and waiting.state == RunState.INTERRUPTED
             assert pending is not None and pending.state == InterruptState.PENDING and pending.expires_at is None
-            await resolve_interrupt(db, run_id, 1, "approve")
+            await resolve_interrupt(db, run_id, 1, "answer", answer={"selected": ["同意"]})
             resumed = await resume_interrupted_run(db, run_id)
             assert resumed.state == RunState.RUNNING
     finally:

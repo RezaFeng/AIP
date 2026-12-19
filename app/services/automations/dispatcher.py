@@ -7,12 +7,14 @@ import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from hashlib import sha256
 import json
+import re
 from typing import Any
 from uuid import uuid4
 
 from loguru import logger
-from sqlalchemy import case, delete, func, select, update
+from sqlalchemy import case, delete, func, select, text, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -29,11 +31,12 @@ from app.core.enums.automation import (
 from app.core.enums.common import MessageRole
 from app.core.enums.run import InterruptKind, RunState
 from app.core.security import is_active_tenant_member
+from app.core.registry import PluginRegistry, PluginSlot
 from app.core.settings import AppSettings, AutomationSettings
 from app.core.tenant import system_cross_tenant_scope, tenant_scope
 from app.db.redis_client import get_redis_pool
 from app.models.agent import AgentConfig
-from app.models.auth import Admin
+from app.models.auth import Admin, AuditEvent
 from app.models.automation import Automation, AutomationDispatch
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog
@@ -51,10 +54,18 @@ from app.services.automations.service import (
     webhook_auth_settings,
 )
 from app.services.automations.spec import (
+    MAX_WEBHOOK_EXCERPT_BYTES,
+    WEBHOOK_EXCERPT_TRUNCATED_MARKER,
+    WEBHOOK_PAYLOAD_DIGEST_V1_PREFIX,
+    WEBHOOK_PAYLOAD_DIGEST_V2_PREFIX,
     compute_next_run_at,
+    compute_unversioned_json_webhook_payload_digest,
+    compute_v1_webhook_payload_digest,
+    compute_webhook_payload_digest,
     format_webhook_payload_excerpt,
     verify_bearer_token,
     verify_hmac_signature,
+    webhook_payload_type_tag,
 )
 from app.services.projects.service import (
     get_owned_project_summary,
@@ -62,20 +73,24 @@ from app.services.projects.service import (
     register_project_counts_provider,
     register_project_delete_listener,
 )
-from app.services.runs.hooks import (
+from app.core.enums.tool import ToolAuthReason
+from app.core.security import has_tenant_membership_records
+from app.services.runtime.contracts import (
     ContextDocumentItem,
     RunContextContribution,
     register_interrupt_persisted_listener,
     register_interrupt_resolved_listener,
     register_run_context_provider,
+    register_run_execution_policy,
     register_run_state_listener,
 )
-from app.services.runs.lifecycle import TERMINAL_STATES, RunConflictError
-from app.services.runs.streaming.bus import notify_worker_wakeup
+from app.services.runtime.lifecycle import TERMINAL_STATES, RunConflictError
+from app.services.runtime.streaming.bus import notify_worker_wakeup
 from app.services.sessions.execution import create_session_run
 from app.services.sessions.service import create_automation_session, sync_automation_session_project
-from app.services.tools.approval import register_approval_policy_store, register_approval_preview_provider
-from app.services.tools.registry import register_tool_source
+from app.services.auth.approvals import register_approval_policy_store, register_approval_preview_provider
+from app.services.auth.authorization import DomainExecutionFact, register_run_execution_fact_provider
+from app.services.tools.bindings import register_tool_source
 from app.services.automations.tool_source import (
     CREATE_AUTOMATION_ENTRY,
     DELETE_AUTOMATION_ENTRY,
@@ -86,6 +101,13 @@ from app.services.automations.tool_source import (
 )
 
 AUTOMATION_PLUGIN_NAME = "automations"
+# 有界升级窗口旧槽位兼容开关（退出判据：记录真实兼容窗口起点且超过 dispatch_retention_days 保留期、同时 count_legacy_automation_dispatches(db) == 0 后方可关闭）
+LEGACY_SLOT_COMPAT_ENABLED = True
+LEGACY_SLOT_COMPAT_WINDOW_KEY = "automation_legacy_slot_v1"
+_LEGACY_SLOT_COMPAT_AUDIT_ACTION = "automation.legacy_slot_compat_window_started"
+_LEGACY_SLOT_COMPAT_RESOURCE_TYPE = "compat_window"
+_LEGACY_MANUAL_UNTRUNCATED_MAX_LEN = 79  # len("auto:") + 36 + len(":manual:") == 49; 128 - 49 == 79
+_LEGACY_WEBHOOK_UNTRUNCATED_MAX_LEN = 100  # 升级前 webhook 槽位为 f"webhook:{delivery[:100]}"
 
 
 @dataclass(frozen=True)
@@ -134,27 +156,32 @@ SpaceAutomationObserver = Callable[
 ]
 PostCommitDrainer = Callable[[AsyncSession, bool], Awaitable[None]]
 
-_SPACE_AUTOMATION_LAUNCHER: SpaceAutomationRunLauncher | None = None
-_SPACE_AUTOMATION_OBSERVERS: dict[str, SpaceAutomationObserver] = {}
-_POST_COMMIT_DRAINERS: dict[str, PostCommitDrainer] = {}
+_SPACE_AUTOMATION_LAUNCHER: PluginSlot[SpaceAutomationRunLauncher] = PluginSlot(
+    "automations.dispatcher.space_automation_launcher"
+)
+_SPACE_AUTOMATION_OBSERVERS: PluginRegistry[str, SpaceAutomationObserver] = PluginRegistry(
+    "automations.dispatcher.space_automation_observers"
+)
+_POST_COMMIT_DRAINERS: PluginRegistry[str, PostCommitDrainer] = PluginRegistry(
+    "automations.dispatcher.post_commit_drainers"
+)
 _DISPATCH_MAX_CONCURRENCY = 8
 
 
 def register_space_automation_launcher(launcher: SpaceAutomationRunLauncher | None) -> None:
-    global _SPACE_AUTOMATION_LAUNCHER
-    _SPACE_AUTOMATION_LAUNCHER = launcher
+    _SPACE_AUTOMATION_LAUNCHER.set(launcher)
 
 
 def register_space_automation_observer(name: str, observer: SpaceAutomationObserver) -> None:
-    _SPACE_AUTOMATION_OBSERVERS[name] = observer
+    _SPACE_AUTOMATION_OBSERVERS.register(name, observer)
 
 
 def unregister_space_automation_observer(name: str) -> None:
-    _SPACE_AUTOMATION_OBSERVERS.pop(name, None)
+    _SPACE_AUTOMATION_OBSERVERS.unregister(name)
 
 
 def register_post_commit_drainer(name: str, drainer: PostCommitDrainer) -> None:
-    _POST_COMMIT_DRAINERS[name] = drainer
+    _POST_COMMIT_DRAINERS.register(name, drainer)
 
 
 async def _drain_post_commit(db: AsyncSession, *, redis_enabled: bool) -> None:
@@ -185,6 +212,370 @@ async def _count_active_runs_for_automation(db: AsyncSession, automation_id: str
     return int(count or 0)
 
 
+def derive_automation_dispatch_keys(
+    *,
+    tenant_id: int,
+    automation_id: str,
+    trigger_source: AutomationDispatchSource,
+    delivery_identity: str,
+) -> tuple[str, str]:
+    """按带版本规范化元组生成定长无截断的自动化派发 slot_key 与 Run request_key（均 <= 76 字符）。"""
+    canonical = json.dumps(
+        ["v1", int(tenant_id), str(automation_id), trigger_source.value, delivery_identity],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    slot_digest = sha256(f"slot:{canonical}".encode("utf-8")).hexdigest()
+    run_digest = sha256(f"run:{canonical}".encode("utf-8")).hexdigest()
+    return f"v1:{trigger_source.value}:{slot_digest}", f"auto:v1:{run_digest}"
+
+
+async def count_legacy_automation_dispatches(db: AsyncSession) -> int:
+    """统计仍存留的非 v1 历史槽位派发记录数（供升级窗口退出门禁核查）。"""
+    cnt = await db.scalar(
+        select(func.count(AutomationDispatch.id)).where(
+            AutomationDispatch.is_deleted == 0,
+            ~AutomationDispatch.slot_key.like("v1:%"),
+        )
+    )
+    return int(cnt or 0)
+
+
+async def _load_legacy_slot_compat_window_start(db: AsyncSession) -> datetime | None:
+    """只读查询已持久化的旧槽位兼容窗口起点时间戳（跨重启持久保存于全局系统审计记录）。"""
+    with system_cross_tenant_scope("automation_legacy_slot_compat_window_read"):
+        row = await db.scalar(
+            select(AuditEvent.create_time)
+            .where(
+                AuditEvent.tenant_id.is_(None),
+                AuditEvent.action == _LEGACY_SLOT_COMPAT_AUDIT_ACTION,
+                AuditEvent.resource_type == _LEGACY_SLOT_COMPAT_RESOURCE_TYPE,
+                AuditEvent.resource_id == LEGACY_SLOT_COMPAT_WINDOW_KEY,
+                AuditEvent.is_deleted == 0,
+            )
+            .order_by(AuditEvent.create_time.asc(), AuditEvent.id.asc())
+            .limit(1)
+        )
+    return row
+
+
+async def ensure_legacy_slot_compat_window_start(
+    db: AsyncSession,
+    *,
+    now: datetime | None = None,
+) -> datetime:
+    """持久化或读取旧槽位兼容窗口的真实起点时间戳（写入全局系统 AuditEvent，跨重启不丢失）。"""
+    existing = await _load_legacy_slot_compat_window_start(db)
+    if existing is not None:
+        return existing
+    current = now or shanghai_now(naive=True)
+    with system_cross_tenant_scope("automation_legacy_slot_compat_window_init"):
+        marker = AuditEvent(
+            tenant_id=None,
+            actor_id=None,
+            target_id=None,
+            action=_LEGACY_SLOT_COMPAT_AUDIT_ACTION,
+            resource_type=_LEGACY_SLOT_COMPAT_RESOURCE_TYPE,
+            resource_id=LEGACY_SLOT_COMPAT_WINDOW_KEY,
+            details={"compat_enabled_since": current.isoformat()},
+            create_time=current,
+            is_deleted=0,
+            status=1,
+        )
+        db.add(marker)
+        await db.flush()
+    return current
+
+
+async def check_legacy_slot_compat_exit_gate(
+    db: AsyncSession,
+    *,
+    retention_days: int = 90,
+    compat_since: datetime | None = None,
+    compat_enabled_since: datetime | None = None,
+    now: datetime | None = None,
+) -> tuple[bool, int, datetime | None]:
+    """核查旧槽位兼容层是否满足退出门禁：要求非 v1 存量为 0、存在真实兼容窗口起点且已满 dispatch_retention_days 保留窗口。"""
+    legacy_count = await count_legacy_automation_dispatches(db)
+    latest_legacy_at = await db.scalar(
+        select(func.max(AutomationDispatch.triggered_at)).where(
+            AutomationDispatch.is_deleted == 0,
+            ~AutomationDispatch.slot_key.like("v1:%"),
+        )
+    )
+    if legacy_count > 0:
+        return False, legacy_count, latest_legacy_at
+    effective_since = compat_since if compat_since is not None else compat_enabled_since
+    if effective_since is None:
+        effective_since = await _load_legacy_slot_compat_window_start(db)
+    if effective_since is None:
+        return False, 0, None
+    current = now or shanghai_now(naive=True)
+    cutoff = current - timedelta(days=max(1, int(retention_days)))
+    if latest_legacy_at is not None and latest_legacy_at >= cutoff:
+        return False, 0, latest_legacy_at
+    if effective_since >= cutoff:
+        return False, 0, effective_since
+    return True, 0, effective_since
+
+
+async def assert_legacy_slot_compat_exit_ready(
+    db: AsyncSession,
+    *,
+    retention_days: int = 90,
+    compat_since: datetime | None = None,
+    compat_enabled_since: datetime | None = None,
+    now: datetime | None = None,
+) -> tuple[bool, int, datetime | None]:
+    """强门禁：存量非 v1 记录不为零、未记录真实兼容窗口起点或未满保留窗口时禁止关闭 LEGACY_SLOT_COMPAT_ENABLED。"""
+    ready, legacy_count, baseline_at = await check_legacy_slot_compat_exit_gate(
+        db,
+        retention_days=retention_days,
+        compat_since=compat_since,
+        compat_enabled_since=compat_enabled_since,
+        now=now,
+    )
+    if not ready:
+        if legacy_count > 0:
+            raise RuntimeError(
+                f"禁止关闭旧槽位兼容读取：仍存在 {legacy_count} 条非 v1 历史派发记录"
+                f"（最近记录时间={baseline_at.isoformat() if baseline_at else 'none'}，"
+                f"保留窗口={retention_days} 天）"
+            )
+        if baseline_at is None:
+            raise RuntimeError(
+                f"禁止关闭旧槽位兼容读取：尚未记录真实兼容窗口起点时间戳，无法证明已满 {retention_days} 天保留窗口"
+            )
+        raise RuntimeError(
+            f"禁止关闭旧槽位兼容读取：保留窗口尚未满期"
+            f"（基线时间={baseline_at.isoformat()}，"
+            f"保留窗口={retention_days} 天）"
+        )
+    return ready, legacy_count, baseline_at
+
+
+_VERSIONED_WEBHOOK_DIGEST_RE = re.compile(r"^v\d+:")
+_LOWER_HEX_64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _excerpt_is_truncated_or_capped(excerpt: str | None) -> bool:
+    if not isinstance(excerpt, str):
+        return False
+    return excerpt.endswith(WEBHOOK_EXCERPT_TRUNCATED_MARKER) or len(excerpt.encode("utf-8")) >= MAX_WEBHOOK_EXCERPT_BYTES
+
+
+def _excerpt_matches_container(
+    existing_excerpt: str | None,
+    expected_excerpt: str | None,
+    *,
+    expected_payload_type: str | None,
+    allow_truncated_prefix: bool,
+) -> bool:
+    """校验历史摘录是否可唯一证明与非空 JSON dict/list 等价（必须以 `{\\n` 或 `[\\n` 开头）。"""
+    if not isinstance(existing_excerpt, str) or not existing_excerpt or not isinstance(expected_excerpt, str):
+        return False
+    if expected_payload_type == "json:object":
+        if not existing_excerpt.startswith("{\n"):
+            return False
+    elif expected_payload_type == "json:array":
+        if not existing_excerpt.startswith("[\n"):
+            return False
+    else:
+        return False
+    if existing_excerpt == expected_excerpt:
+        return True
+    if not allow_truncated_prefix:
+        return False
+    ex_body = (
+        existing_excerpt[: -len(WEBHOOK_EXCERPT_TRUNCATED_MARKER)]
+        if existing_excerpt.endswith(WEBHOOK_EXCERPT_TRUNCATED_MARKER)
+        else existing_excerpt
+    )
+    exp_body = (
+        expected_excerpt[: -len(WEBHOOK_EXCERPT_TRUNCATED_MARKER)]
+        if expected_excerpt.endswith(WEBHOOK_EXCERPT_TRUNCATED_MARKER)
+        else expected_excerpt
+    )
+    return (
+        _excerpt_is_truncated_or_capped(existing_excerpt) or _excerpt_is_truncated_or_capped(expected_excerpt)
+    ) and ex_body == exp_body
+
+
+def _assert_webhook_payload_matches(
+    existing: AutomationDispatch,
+    *,
+    expected_webhook_sha256: str | None,
+    expected_webhook_excerpt: str | None,
+    expected_v1_sha256: str | None = None,
+    expected_unversioned_json_sha256: str | None = None,
+    expected_payload_type: str | None = None,
+) -> None:
+    """按显式版本化完整载荷摘要校验 Webhook 幂等一致性（v2: 零回退、v1: 单向、未知版本与歧义历史格式一律 fail-closed 409）。"""
+    stored_sha = existing.webhook_payload_sha256
+    if stored_sha is not None:
+        if expected_webhook_sha256 is None:
+            matched = False
+        elif stored_sha.startswith(WEBHOOK_PAYLOAD_DIGEST_V2_PREFIX):
+            matched = stored_sha == expected_webhook_sha256
+        elif stored_sha.startswith(WEBHOOK_PAYLOAD_DIGEST_V1_PREFIX):
+            matched = expected_v1_sha256 is not None and stored_sha == expected_v1_sha256
+        elif _VERSIONED_WEBHOOK_DIGEST_RE.match(stored_sha):
+            matched = False
+        elif _LOWER_HEX_64_RE.fullmatch(stored_sha):
+            matched = (
+                expected_unversioned_json_sha256 is not None
+                and stored_sha == expected_unversioned_json_sha256
+                and _excerpt_matches_container(
+                    existing.webhook_payload_excerpt,
+                    expected_webhook_excerpt,
+                    expected_payload_type=expected_payload_type,
+                    allow_truncated_prefix=True,
+                )
+            )
+        else:
+            matched = False
+    else:
+        existing_excerpt = existing.webhook_payload_excerpt
+        if _excerpt_is_truncated_or_capped(existing_excerpt) or _excerpt_is_truncated_or_capped(expected_webhook_excerpt):
+            raise CustomException(
+                status_code=409,
+                error_code="IDEMPOTENCY_CONFLICT",
+                detail="历史 Webhook 载荷摘录已达截断上限且缺少完整摘要，无法证明与本次载荷等价，请更换投递 ID",
+            )
+        if existing_excerpt is None and expected_webhook_excerpt is None:
+            matched = True
+        else:
+            matched = _excerpt_matches_container(
+                existing_excerpt,
+                expected_webhook_excerpt,
+                expected_payload_type=expected_payload_type,
+                allow_truncated_prefix=False,
+            )
+    if not matched:
+        raise CustomException(
+            status_code=409,
+            error_code="IDEMPOTENCY_CONFLICT",
+            detail="同一 Webhook 投递 ID 的载荷与首次派发不一致",
+        )
+
+
+async def resolve_existing_automation_dispatch(
+    db: AsyncSession,
+    *,
+    automation_id: str,
+    trigger_source: AutomationDispatchSource,
+    delivery_identity: str,
+    slot_key: str,
+    has_explicit_delivery_id: bool = True,
+    expected_webhook_excerpt: str | None = None,
+    expected_webhook_sha256: str | None = None,
+    expected_v1_sha256: str | None = None,
+    expected_unversioned_json_sha256: str | None = None,
+    expected_payload_type: str | None = None,
+) -> AutomationDispatch | None:
+    """按规范 v1 槽位查找既有派发，并在有界升级窗口内安全识别可证明等价的旧槽位：
+    - 新写入恒使用 v1 摘要槽位；
+    - 完整未截断旧槽位复用原派发与原 Run；
+    - 发生截断歧义的旧槽位显式抛出 409，绝不盲目复用或重发；
+    - Webhook 同投递 ID 异载荷按显式版本化完整内容摘要（截断前）显式抛出 409。
+    """
+    existing = await db.scalar(
+        select(AutomationDispatch).where(
+            AutomationDispatch.automation_id == automation_id,
+            AutomationDispatch.slot_key == slot_key,
+        )
+    )
+    if existing is not None:
+        if trigger_source == AutomationDispatchSource.WEBHOOK and has_explicit_delivery_id:
+            _assert_webhook_payload_matches(
+                existing,
+                expected_webhook_sha256=expected_webhook_sha256,
+                expected_webhook_excerpt=expected_webhook_excerpt,
+                expected_v1_sha256=expected_v1_sha256,
+                expected_unversioned_json_sha256=expected_unversioned_json_sha256,
+                expected_payload_type=expected_payload_type,
+            )
+        return existing
+
+    if not LEGACY_SLOT_COMPAT_ENABLED:
+        return None
+
+    if trigger_source == AutomationDispatchSource.MANUAL:
+        if len(delivery_identity) <= _LEGACY_MANUAL_UNTRUNCATED_MAX_LEN:
+            legacy_slot = f"manual:{delivery_identity}"
+            legacy = await db.scalar(
+                select(AutomationDispatch).where(
+                    AutomationDispatch.automation_id == automation_id,
+                    AutomationDispatch.slot_key == legacy_slot,
+                )
+            )
+            if legacy is not None:
+                return legacy
+        else:
+            truncated_candidates = {
+                f"manual:{delivery_identity}"[:128],
+                f"manual:{delivery_identity[:_LEGACY_MANUAL_UNTRUNCATED_MAX_LEN]}",
+            }
+            ambiguous = await db.scalar(
+                select(AutomationDispatch.id).where(
+                    AutomationDispatch.automation_id == automation_id,
+                    AutomationDispatch.slot_key.in_(truncated_candidates),
+                )
+            )
+            if ambiguous is not None:
+                raise CustomException(
+                    status_code=409,
+                    error_code="IDEMPOTENCY_CONFLICT",
+                    detail="存在无法证明等价的历史截断手动幂等键，请更换新的 Idempotency-Key 后重试",
+                )
+    elif trigger_source == AutomationDispatchSource.WEBHOOK and has_explicit_delivery_id:
+        if len(delivery_identity) < _LEGACY_WEBHOOK_UNTRUNCATED_MAX_LEN:
+            legacy_slot = f"webhook:{delivery_identity}"
+            legacy = await db.scalar(
+                select(AutomationDispatch).where(
+                    AutomationDispatch.automation_id == automation_id,
+                    AutomationDispatch.slot_key == legacy_slot,
+                )
+            )
+            if legacy is not None:
+                _assert_webhook_payload_matches(
+                    legacy,
+                    expected_webhook_sha256=expected_webhook_sha256,
+                    expected_webhook_excerpt=expected_webhook_excerpt,
+                    expected_v1_sha256=expected_v1_sha256,
+                    expected_unversioned_json_sha256=expected_unversioned_json_sha256,
+                    expected_payload_type=expected_payload_type,
+                )
+                return legacy
+        else:
+            truncated_slot = f"webhook:{delivery_identity[:_LEGACY_WEBHOOK_UNTRUNCATED_MAX_LEN]}"
+            ambiguous = await db.scalar(
+                select(AutomationDispatch.id).where(
+                    AutomationDispatch.automation_id == automation_id,
+                    AutomationDispatch.slot_key == truncated_slot,
+                )
+            )
+            if ambiguous is not None:
+                raise CustomException(
+                    status_code=409,
+                    error_code="IDEMPOTENCY_CONFLICT",
+                    detail="存在无法证明等价的历史截断 Webhook 投递 ID，请使用新投递 ID 重试",
+                )
+    elif trigger_source == AutomationDispatchSource.SCHEDULE:
+        # 升级前基线（eafa8815）真实写入的旧定时槽位格式为 `sched:{scheduled_at.isoformat(timespec="seconds")}`
+        legacy_slot = f"sched:{delivery_identity}"
+        legacy = await db.scalar(
+            select(AutomationDispatch).where(
+                AutomationDispatch.automation_id == automation_id,
+                AutomationDispatch.slot_key == legacy_slot,
+            )
+        )
+        if legacy is not None:
+            return legacy
+
+    return None
+
+
 async def _launch_dispatch_run(
     db: AsyncSession,
     automation: Automation,
@@ -192,9 +583,11 @@ async def _launch_dispatch_run(
     *,
     trigger_source: AutomationDispatchSource,
     slot_key: str,
+    request_key: str,
     scheduled_at: datetime | None,
     prompt_text: str,
     webhook_payload_excerpt: str | None = None,
+    webhook_payload_sha256: str | None = None,
     settings: AppSettings,
 ) -> AutomationDispatch:
     now = shanghai_now(naive=True)
@@ -207,10 +600,10 @@ async def _launch_dispatch_run(
     auto_model_id = automation.model_id
     auto_name = automation.name
     auto_policy = automation.approval_policy
-    request_key = f"auto:{auto_id}:{slot_key}"[:128]
 
     if auto_space_id is not None:
-        if _SPACE_AUTOMATION_LAUNCHER is None:
+        launcher = _SPACE_AUTOMATION_LAUNCHER.get()
+        if launcher is None:
             raise CustomException(status_code=503, error_code="SPACE_LAUNCHER_UNAVAILABLE", detail="协作空间自动任务执行器未注册")
         spec = SpaceAutomationLaunchSpec(
             automation_id=auto_id,
@@ -223,7 +616,7 @@ async def _launch_dispatch_run(
             session_mode=automation.session_mode,
             dedicated_session_id=existing_dedicated,
         )
-        run = await _SPACE_AUTOMATION_LAUNCHER(db, spec, owner, prompt_text, request_key, settings)
+        run = await launcher(db, spec, owner, prompt_text, request_key, settings)
         session_id = run.session_id
     else:
         if existing_dedicated:
@@ -274,6 +667,7 @@ async def _launch_dispatch_run(
         session_id=session_id,
         run_id=run.id,
         webhook_payload_excerpt=webhook_payload_excerpt,
+        webhook_payload_sha256=webhook_payload_sha256,
         is_read=False,
     )
     db.add(dispatch)
@@ -366,9 +760,7 @@ async def _pause_for_unavailable_project(
 ) -> AutomationDispatch:
     is_deleted = exc.status_code == 404
     automation.state = AutomationState.PAUSED.value
-    automation.pause_reason = (
-        AutomationPauseReason.PROJECT_DELETED.value if is_deleted else AutomationPauseReason.PROJECT_ARCHIVED.value
-    )
+    automation.pause_reason = AutomationPauseReason.PROJECT_DELETED.value if is_deleted else AutomationPauseReason.PROJECT_ARCHIVED.value
     automation.next_run_at = None
     if is_deleted:
         automation.project_id = None
@@ -380,9 +772,7 @@ async def _pause_for_unavailable_project(
         scheduled_at=scheduled_at,
         state=AutomationDispatchState.SKIPPED,
         reason_code="project_deleted" if is_deleted else "project_archived",
-        error_message=(
-            "所属项目工作区已删除，自动化已自动暂停" if is_deleted else "所属项目工作区已归档，自动化已自动暂停"
-        ),
+        error_message=("所属项目工作区已删除，自动化已自动暂停" if is_deleted else "所属项目工作区已归档，自动化已自动暂停"),
         mark_unread=True,
     )
 
@@ -399,10 +789,7 @@ async def _record_schedule_dispatch_failure(
 ) -> AutomationDispatch:
     """统一记录定时派发失败、递增连续失败计数并按策略触发熔断暂停（含空间告警播报）。"""
     automation.consecutive_failures = int(automation.consecutive_failures or 0) + 1
-    if (
-        automation.trigger_type == AutomationTriggerType.ONCE.value
-        or automation.consecutive_failures >= auto_cfg.max_consecutive_failures
-    ):
+    if automation.trigger_type == AutomationTriggerType.ONCE.value or automation.consecutive_failures >= auto_cfg.max_consecutive_failures:
         automation.state = AutomationState.PAUSED.value
         automation.pause_reason = AutomationPauseReason.CONSECUTIVE_FAILURES.value
         automation.next_run_at = None
@@ -417,6 +804,113 @@ async def _record_schedule_dispatch_failure(
         error_message=error_message,
         mark_unread=True,
     )
+
+
+async def _acquire_automation_admission_lock(db: AsyncSession, automation_id: str) -> None:
+    """按自动化身份获取串行准入锁（遵循全局锁序 AUTOMATION -> SESSION -> RUN，杜绝并发计数 TOCTOU）。"""
+    bind = db.get_bind()
+    if bind is not None and bind.dialect.name == "postgresql":
+        await db.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
+            {"lock_key": f"automation:{automation_id}"},
+        )
+        await db.scalar(select(Automation.id).where(Automation.id == automation_id).with_for_update())
+
+
+async def _admit_serialized_automation_dispatch(
+    db: AsyncSession,
+    *,
+    automation: Automation,
+    owner: Admin,
+    trigger_source: AutomationDispatchSource,
+    delivery_identity: str,
+    slot_key: str,
+    request_key: str,
+    scheduled_at: datetime | None,
+    prompt_text: str,
+    settings: AppSettings,
+    has_explicit_delivery_id: bool = True,
+    webhook_payload_excerpt: str | None = None,
+    webhook_payload_sha256: str | None = None,
+    webhook_v1_sha256: str | None = None,
+    webhook_unversioned_json_sha256: str | None = None,
+    webhook_payload_type: str | None = None,
+    busy_detail: str = "专属会话仍有未结束的运行，请等待结束后再试跑",
+) -> tuple[AutomationDispatch, bool]:
+    """统一自动化准入短事务入口（定时、手动、空间手动、Webhook 四路共享）。
+
+    锁内固定顺序：1) 按自动化身份串行化 -> 2) 复查 1A 幂等重送 -> 3) Webhook 限额/重叠策略/在途计数检查 -> 4) 原子持久化 Dispatch 与 Run。
+    """
+    await _acquire_automation_admission_lock(db, automation.id)
+
+    # 1) 锁内复查 1A 幂等重送：重复投递键直接返回原派发，不额外计入限流或重复建 Run
+    existing = await resolve_existing_automation_dispatch(
+        db,
+        automation_id=automation.id,
+        trigger_source=trigger_source,
+        delivery_identity=delivery_identity,
+        slot_key=slot_key,
+        has_explicit_delivery_id=has_explicit_delivery_id,
+        expected_webhook_excerpt=webhook_payload_excerpt,
+        expected_webhook_sha256=webhook_payload_sha256,
+        expected_v1_sha256=webhook_v1_sha256,
+        expected_unversioned_json_sha256=webhook_unversioned_json_sha256,
+        expected_payload_type=webhook_payload_type,
+    )
+    if existing is not None:
+        return existing, True
+
+    auto_cfg = settings.automation
+    # 2) Webhook 限额校验置于串行锁内，防止并发请求同时越过每分钟上限
+    if trigger_source == AutomationDispatchSource.WEBHOOK:
+        await _check_webhook_rate_limit(
+            db,
+            automation.id,
+            max_per_minute=auto_cfg.webhook_max_per_minute,
+            redis_enabled=settings.run.redis_enabled,
+        )
+
+    # 3) 权威重读当前在途运行数并执行重叠/并发准入规则
+    active_runs = await _count_active_runs_for_automation(db, automation.id)
+    if trigger_source == AutomationDispatchSource.SCHEDULE:
+        if active_runs > 0:
+            skipped = await _record_non_run_dispatch(
+                db,
+                automation,
+                trigger_source=AutomationDispatchSource.SCHEDULE,
+                slot_key=slot_key,
+                scheduled_at=scheduled_at,
+                state=AutomationDispatchState.SKIPPED,
+                reason_code="previous_run_active",
+                error_message="上一次自动化运行尚未结束，已按策略跳过本次时间槽",
+                mark_unread=False,
+            )
+            return skipped, False
+    elif trigger_source == AutomationDispatchSource.MANUAL:
+        if automation.session_mode == AutomationSessionMode.REUSE.value and active_runs > 0:
+            raise CustomException(status_code=409, error_code="AUTOMATION_BUSY", detail=busy_detail)
+    elif trigger_source == AutomationDispatchSource.WEBHOOK:
+        if automation.session_mode == AutomationSessionMode.REUSE.value and active_runs > 0:
+            raise CustomException(status_code=409, error_code="AUTOMATION_BUSY", detail="专属会话当前正在运行，请稍后重试")
+        if active_runs >= auto_cfg.max_concurrent_runs:
+            raise CustomException(status_code=429, error_code="AUTOMATION_CONCURRENCY_LIMIT", detail="该自动化当前并发运行数已达上限，请稍后重试")
+
+    # 4) 原子持久化派发记录与 AgentRun
+    dispatch = await _launch_dispatch_run(
+        db,
+        automation,
+        owner,
+        trigger_source=trigger_source,
+        slot_key=slot_key,
+        request_key=request_key,
+        scheduled_at=scheduled_at,
+        prompt_text=prompt_text,
+        webhook_payload_excerpt=webhook_payload_excerpt,
+        webhook_payload_sha256=webhook_payload_sha256,
+        settings=settings,
+    )
+    return dispatch, False
+
 
 async def _dispatch_one_due_automation(
     sessions: async_sessionmaker[AsyncSession],
@@ -433,6 +927,8 @@ async def _dispatch_one_due_automation(
         with tenant_scope(int(automation_tenant_id)):
             async with sessions() as db:
                 async with db.begin():
+                    # 统一锁顺序：先按自动化身份获取事务咨询锁再锁 yp_automation 行，避免与 Webhook/手动入口形成 AB-BA 死锁
+                    await _acquire_automation_admission_lock(db, automation_id)
                     item_now = shanghai_now(naive=True)
                     automation = await db.get(Automation, automation_id, populate_existing=True)
                     if (
@@ -445,10 +941,23 @@ async def _dispatch_one_due_automation(
                         return 0, None
 
                     scheduled_at = automation.next_run_at
-                    slot_key = f"sched:{scheduled_at.isoformat(timespec='seconds')}"
+                    sched_identity = scheduled_at.isoformat(timespec="seconds")
+                    slot_key, request_key = derive_automation_dispatch_keys(
+                        tenant_id=automation.tenant_id,
+                        automation_id=automation.id,
+                        trigger_source=AutomationDispatchSource.SCHEDULE,
+                        delivery_identity=sched_identity,
+                    )
+                    existing_sched = await resolve_existing_automation_dispatch(
+                        db,
+                        automation_id=automation.id,
+                        trigger_source=AutomationDispatchSource.SCHEDULE,
+                        delivery_identity=sched_identity,
+                        slot_key=slot_key,
+                    )
                     expected_version = automation.version
 
-                    # 计算下个计划时间点（一次性任务推进后置空）
+                    # 计算下个计划时间点（一次性任务推进后置空）；即使命中既有/旧槽位去重，也必须推进 next_run_at 避免调度卡死
                     if automation.trigger_type == AutomationTriggerType.ONCE.value:
                         next_after = None
                     else:
@@ -456,7 +965,7 @@ async def _dispatch_one_due_automation(
                             automation.trigger_type,
                             automation.trigger_config or {},
                             automation.timezone,
-                            after_dt=item_now,
+                            after_dt=max(item_now, scheduled_at),
                         )
 
                     # CAS 占用本次推进权，防止主备切换瞬间并发推进
@@ -476,6 +985,8 @@ async def _dispatch_one_due_automation(
                     # 同步内存副本，省去无意义的 db.refresh SELECT 往返
                     automation.next_run_at = next_after
                     automation.version = expected_version + 1
+                    if existing_sched is not None:
+                        return 0, None
 
                     # 校验所属用户状态及租户成员身份
                     owner = await db.get(Admin, automation.owner_id)
@@ -530,9 +1041,7 @@ async def _dispatch_one_due_automation(
                     # 检查 Misfire 宽限窗口
                     delay_seconds = (item_now - scheduled_at).total_seconds()
                     grace = (
-                        auto_cfg.once_misfire_grace_seconds
-                        if automation.trigger_type == AutomationTriggerType.ONCE.value
-                        else auto_cfg.misfire_grace_seconds
+                        auto_cfg.once_misfire_grace_seconds if automation.trigger_type == AutomationTriggerType.ONCE.value else auto_cfg.misfire_grace_seconds
                     )
                     if delay_seconds > grace:
                         if automation.trigger_type == AutomationTriggerType.ONCE.value:
@@ -550,35 +1059,24 @@ async def _dispatch_one_due_automation(
                             )
                         return 0, None
 
-                    # 检查重叠运行：时间类触发默认 skip 防堆积
-                    if await _count_active_runs_for_automation(db, automation.id) > 0:
-                        await _record_non_run_dispatch(
-                            db,
-                            automation,
-                            trigger_source=AutomationDispatchSource.SCHEDULE,
-                            slot_key=slot_key,
-                            scheduled_at=scheduled_at,
-                            state=AutomationDispatchState.SKIPPED,
-                            reason_code="previous_run_active",
-                            error_message="上一次自动化运行尚未结束，已按策略跳过本次时间槽",
-                            mark_unread=False,
-                        )
-                        return 0, None
-
+                    # 通过统一串行准入入口复查 1A 重送、检查重叠跳过并原子落库 Dispatch 与 Run
                     try:
                         async with db.begin_nested():
-                            await _launch_dispatch_run(
+                            sched_dispatch, sched_dedup = await _admit_serialized_automation_dispatch(
                                 db,
-                                automation,
-                                owner,
+                                automation=automation,
+                                owner=owner,
                                 trigger_source=AutomationDispatchSource.SCHEDULE,
+                                delivery_identity=sched_identity,
                                 slot_key=slot_key,
+                                request_key=request_key,
                                 scheduled_at=scheduled_at,
                                 prompt_text=automation.prompt,
                                 settings=active_settings,
                             )
-                        wake_channel = "space_run_created" if automation.space_id is not None else "session_run_created"
-                        dispatched = 1
+                        if not sched_dedup and sched_dispatch.dispatch_state != AutomationDispatchState.SKIPPED.value:
+                            wake_channel = "space_run_created" if automation.space_id is not None else "session_run_created"
+                            dispatched = 1
                     except RunConflictError:
                         await _record_non_run_dispatch(
                             db,
@@ -690,6 +1188,62 @@ async def dispatch_due_automations(
     return dispatched_runs
 
 
+async def _execute_manual_automation_trigger(
+    db: AsyncSession,
+    *,
+    automation: Automation,
+    owner: Admin,
+    idempotency_key: str,
+    settings: AppSettings,
+    busy_detail: str,
+    conflict_detail: str,
+    wake_channel: str,
+) -> AutomationDispatchOut:
+    """个人与空间手动试跑的单一串行准入实现（消除重复手动入口逻辑）。"""
+    auto_id = automation.id
+    auto_name = automation.name
+    slot_key, request_key = derive_automation_dispatch_keys(
+        tenant_id=automation.tenant_id,
+        automation_id=auto_id,
+        trigger_source=AutomationDispatchSource.MANUAL,
+        delivery_identity=idempotency_key,
+    )
+    try:
+        dispatch, deduplicated = await _admit_serialized_automation_dispatch(
+            db,
+            automation=automation,
+            owner=owner,
+            trigger_source=AutomationDispatchSource.MANUAL,
+            delivery_identity=idempotency_key,
+            slot_key=slot_key,
+            request_key=request_key,
+            scheduled_at=None,
+            prompt_text=automation.prompt,
+            settings=settings,
+            busy_detail=busy_detail,
+        )
+        if deduplicated:
+            return serialize_dispatch(dispatch, automation_name=auto_name)
+        await db.commit()
+    except (IntegrityError, RunConflictError) as exc:
+        await db.rollback()
+        existing = await resolve_existing_automation_dispatch(
+            db,
+            automation_id=auto_id,
+            trigger_source=AutomationDispatchSource.MANUAL,
+            delivery_identity=idempotency_key,
+            slot_key=slot_key,
+        )
+        if existing is not None:
+            return serialize_dispatch(existing, automation_name=auto_name)
+        if isinstance(exc, RunConflictError):
+            raise CustomException(status_code=409, error_code="AUTOMATION_BUSY", detail=conflict_detail) from None
+        raise
+    await _drain_post_commit(db, redis_enabled=settings.run.redis_enabled)
+    await notify_worker_wakeup(wake_channel, redis_enabled=settings.run.redis_enabled)
+    return serialize_dispatch(dispatch, automation_name=auto_name)
+
+
 async def trigger_automation_manual(
     db: AsyncSession,
     automation_id: str,
@@ -701,53 +1255,18 @@ async def trigger_automation_manual(
     """手动立即试跑（不影响原定 next_run_at 节奏）。"""
     active_settings = settings or AppSettings()
     automation = await get_owned_automation(db, automation_id, actor.id)
-    auto_id = automation.id
-    auto_name = automation.name
-    slot_key = f"manual:{idempotency_key}"
-
-    existing = await db.scalar(
-        select(AutomationDispatch).where(
-            AutomationDispatch.automation_id == auto_id,
-            AutomationDispatch.slot_key == slot_key,
-        )
-    )
-    if existing is not None:
-        return serialize_dispatch(existing, automation_name=auto_name)
-
     if automation.project_id is not None:
         await get_owned_project_summary(db, automation.project_id, actor.id, require_unarchived=True)
-
-    if automation.session_mode == AutomationSessionMode.REUSE.value and await _count_active_runs_for_automation(db, auto_id) > 0:
-        raise CustomException(status_code=409, error_code="AUTOMATION_BUSY", detail="专属会话仍有未结束的运行，请等待结束后再试跑")
-
-    try:
-        dispatch = await _launch_dispatch_run(
-            db,
-            automation,
-            actor,
-            trigger_source=AutomationDispatchSource.MANUAL,
-            slot_key=slot_key,
-            scheduled_at=None,
-            prompt_text=automation.prompt,
-            settings=active_settings,
-        )
-        await db.commit()
-    except (IntegrityError, RunConflictError) as exc:
-        await db.rollback()
-        existing = await db.scalar(
-            select(AutomationDispatch).where(
-                AutomationDispatch.automation_id == auto_id,
-                AutomationDispatch.slot_key == slot_key,
-            )
-        )
-        if existing is not None:
-            return serialize_dispatch(existing, automation_name=auto_name)
-        if isinstance(exc, RunConflictError):
-            raise CustomException(status_code=409, error_code="AUTOMATION_BUSY", detail="专属会话当前正在运行，请稍后重试") from None
-        raise
-    await _drain_post_commit(db, redis_enabled=active_settings.run.redis_enabled)
-    await notify_worker_wakeup("session_run_created", redis_enabled=active_settings.run.redis_enabled)
-    return serialize_dispatch(dispatch, automation_name=auto_name)
+    return await _execute_manual_automation_trigger(
+        db,
+        automation=automation,
+        owner=actor,
+        idempotency_key=idempotency_key,
+        settings=active_settings,
+        busy_detail="专属会话仍有未结束的运行，请等待结束后再试跑",
+        conflict_detail="专属会话当前正在运行，请稍后重试",
+        wake_channel="session_run_created",
+    )
 
 
 async def trigger_space_automation_manual(
@@ -773,50 +1292,16 @@ async def trigger_space_automation_manual(
     owner = await db.get(Admin, automation.owner_id)
     if owner is None or owner.status != 1 or owner.is_deleted != 0:
         raise CustomException(status_code=403, error_code="OWNER_INACTIVE", detail="自动化所属用户不可用")
-    auto_id = automation.id
-    auto_name = automation.name
-    slot_key = f"manual:{idempotency_key}"
-
-    existing = await db.scalar(
-        select(AutomationDispatch).where(
-            AutomationDispatch.automation_id == auto_id,
-            AutomationDispatch.slot_key == slot_key,
-        )
+    return await _execute_manual_automation_trigger(
+        db,
+        automation=automation,
+        owner=owner,
+        idempotency_key=idempotency_key,
+        settings=active_settings,
+        busy_detail="专属会话仍有未结束的运行，请等待结束后再试跑",
+        conflict_detail="专属线程当前正在运行，请稍后重试",
+        wake_channel="space_run_created",
     )
-    if existing is not None:
-        return serialize_dispatch(existing, automation_name=auto_name)
-
-    if automation.session_mode == AutomationSessionMode.REUSE.value and await _count_active_runs_for_automation(db, auto_id) > 0:
-        raise CustomException(status_code=409, error_code="AUTOMATION_BUSY", detail="专属会话仍有未结束的运行，请等待结束后再试跑")
-
-    try:
-        dispatch = await _launch_dispatch_run(
-            db,
-            automation,
-            owner,
-            trigger_source=AutomationDispatchSource.MANUAL,
-            slot_key=slot_key,
-            scheduled_at=None,
-            prompt_text=automation.prompt,
-            settings=active_settings,
-        )
-        await db.commit()
-    except (IntegrityError, RunConflictError) as exc:
-        await db.rollback()
-        existing = await db.scalar(
-            select(AutomationDispatch).where(
-                AutomationDispatch.automation_id == auto_id,
-                AutomationDispatch.slot_key == slot_key,
-            )
-        )
-        if existing is not None:
-            return serialize_dispatch(existing, automation_name=auto_name)
-        if isinstance(exc, RunConflictError):
-            raise CustomException(status_code=409, error_code="AUTOMATION_BUSY", detail="专属线程当前正在运行，请稍后重试") from None
-        raise
-    await _drain_post_commit(db, redis_enabled=active_settings.run.redis_enabled)
-    await notify_worker_wakeup("space_run_created", redis_enabled=active_settings.run.redis_enabled)
-    return serialize_dispatch(dispatch, automation_name=auto_name)
 
 
 async def _check_webhook_rate_limit(
@@ -911,24 +1396,47 @@ async def trigger_automation_webhook(
             raise CustomException(status_code=409, error_code="AUTOMATION_NOT_ACTIVE", detail="该自动化当前处于暂停或已结束状态")
 
         owner = await db.get(Admin, automation.owner_id)
-        if (
-            owner is None
-            or owner.status != 1
-            or owner.is_deleted != 0
-            or not await is_active_tenant_member(db, automation.tenant_id, automation.owner_id)
-        ):
+        if owner is None or owner.status != 1 or owner.is_deleted != 0 or not await is_active_tenant_member(db, automation.tenant_id, automation.owner_id):
             raise CustomException(status_code=403, error_code="OWNER_INACTIVE", detail="自动化所属用户不可用")
 
-        delivery_id = (
-            lower_headers.get("idempotency-key") or lower_headers.get("x-delivery-id") or lower_headers.get("x-github-delivery") or str(uuid4())
-        ).strip()[:100]
-        slot_key = f"webhook:{delivery_id}"
+        raw_delivery = (lower_headers.get("idempotency-key") or lower_headers.get("x-delivery-id") or lower_headers.get("x-github-delivery") or "").strip()
+        has_explicit_delivery_id = bool(raw_delivery)
+        delivery_identity = raw_delivery if has_explicit_delivery_id else f"anon:{uuid4()}"
+        slot_key, request_key = derive_automation_dispatch_keys(
+            tenant_id=automation.tenant_id,
+            automation_id=automation.id,
+            trigger_source=AutomationDispatchSource.WEBHOOK,
+            delivery_identity=delivery_identity,
+        )
 
-        existing = await db.scalar(
-            select(AutomationDispatch).where(
-                AutomationDispatch.automation_id == automation.id,
-                AutomationDispatch.slot_key == slot_key,
-            )
+        parsed_payload: Any = {}
+        is_raw_text = False
+        if raw_body.strip():
+            try:
+                parsed_payload = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                parsed_payload = raw_body.decode("utf-8", errors="replace")
+                is_raw_text = True
+        excerpt = format_webhook_payload_excerpt(parsed_payload) if raw_body.strip() else None
+        payload_sha256 = compute_webhook_payload_digest(parsed_payload, is_raw_text=is_raw_text) if raw_body.strip() else None
+        payload_v1_sha256 = compute_v1_webhook_payload_digest(parsed_payload, is_raw_text=is_raw_text) if raw_body.strip() else None
+        payload_unversioned_json_sha256 = (
+            compute_unversioned_json_webhook_payload_digest(parsed_payload, is_raw_text=is_raw_text) if raw_body.strip() else None
+        )
+        payload_type = webhook_payload_type_tag(parsed_payload, is_raw_text=is_raw_text) if raw_body.strip() else None
+
+        existing = await resolve_existing_automation_dispatch(
+            db,
+            automation_id=automation.id,
+            trigger_source=AutomationDispatchSource.WEBHOOK,
+            delivery_identity=delivery_identity,
+            slot_key=slot_key,
+            has_explicit_delivery_id=has_explicit_delivery_id,
+            expected_webhook_excerpt=excerpt,
+            expected_webhook_sha256=payload_sha256,
+            expected_v1_sha256=payload_v1_sha256,
+            expected_unversioned_json_sha256=payload_unversioned_json_sha256,
+            expected_payload_type=payload_type,
         )
         if existing is not None:
             return WebhookTriggerAcceptedOut(
@@ -961,50 +1469,51 @@ async def trigger_automation_webhook(
                     )
                 raise
 
-        await _check_webhook_rate_limit(
-            db,
-            automation.id,
-            max_per_minute=auto_cfg.webhook_max_per_minute,
-            redis_enabled=active_settings.run.redis_enabled,
-        )
-
-        active_runs = await _count_active_runs_for_automation(db, automation.id)
-        if automation.session_mode == AutomationSessionMode.REUSE.value and active_runs > 0:
-            raise CustomException(status_code=409, error_code="AUTOMATION_BUSY", detail="专属会话当前正在运行，请稍后重试")
-        if active_runs >= auto_cfg.max_concurrent_runs:
-            raise CustomException(status_code=429, error_code="AUTOMATION_CONCURRENCY_LIMIT", detail="该自动化当前并发运行数已达上限，请稍后重试")
-
-        parsed_payload: Any = {}
-        if raw_body.strip():
-            try:
-                parsed_payload = json.loads(raw_body.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                parsed_payload = raw_body.decode("utf-8", errors="replace")
-
-        excerpt = format_webhook_payload_excerpt(parsed_payload) if raw_body.strip() else None
         auto_id = automation.id
         is_space = automation.space_id is not None
 
         try:
-            dispatch = await _launch_dispatch_run(
+            dispatch, deduplicated = await _admit_serialized_automation_dispatch(
                 db,
-                automation,
-                owner,
+                automation=automation,
+                owner=owner,
                 trigger_source=AutomationDispatchSource.WEBHOOK,
+                delivery_identity=delivery_identity,
                 slot_key=slot_key,
+                request_key=request_key,
                 scheduled_at=None,
                 prompt_text=automation.prompt,
-                webhook_payload_excerpt=excerpt,
                 settings=active_settings,
+                has_explicit_delivery_id=has_explicit_delivery_id,
+                webhook_payload_excerpt=excerpt,
+                webhook_payload_sha256=payload_sha256,
+                webhook_v1_sha256=payload_v1_sha256,
+                webhook_unversioned_json_sha256=payload_unversioned_json_sha256,
+                webhook_payload_type=payload_type,
             )
+            if deduplicated:
+                return WebhookTriggerAcceptedOut(
+                    dispatch_id=dispatch.id,
+                    automation_id=dispatch.automation_id,
+                    run_id=dispatch.run_id,
+                    dispatch_state=AutomationDispatchState(dispatch.dispatch_state),
+                    deduplicated=True,
+                )
             await db.commit()
         except (IntegrityError, RunConflictError) as exc:
             await db.rollback()
-            existing = await db.scalar(
-                select(AutomationDispatch).where(
-                    AutomationDispatch.automation_id == auto_id,
-                    AutomationDispatch.slot_key == slot_key,
-                )
+            existing = await resolve_existing_automation_dispatch(
+                db,
+                automation_id=auto_id,
+                trigger_source=AutomationDispatchSource.WEBHOOK,
+                delivery_identity=delivery_identity,
+                slot_key=slot_key,
+                has_explicit_delivery_id=has_explicit_delivery_id,
+                expected_webhook_excerpt=excerpt,
+                expected_webhook_sha256=payload_sha256,
+                expected_v1_sha256=payload_v1_sha256,
+                expected_unversioned_json_sha256=payload_unversioned_json_sha256,
+                expected_payload_type=payload_type,
             )
             if existing is not None:
                 return WebhookTriggerAcceptedOut(
@@ -1309,7 +1818,25 @@ async def prune_automation_dispatches(
                     AutomationDispatch.triggered_at < cutoff,
                 )
             )
-            return int(result.rowcount or 0)
+            pruned = int(result.rowcount or 0)
+            compat_start = await ensure_legacy_slot_compat_window_start(db)
+            exit_ready, remaining_legacy, _ = await check_legacy_slot_compat_exit_gate(
+                db,
+                retention_days=retention_days,
+                compat_since=compat_start,
+            )
+            if remaining_legacy > 0:
+                logger.info(
+                    "自动化旧槽位兼容退出门禁尚未满足：存留 {} 条非 v1 历史派发记录（保留窗口={} 天）",
+                    remaining_legacy,
+                    retention_days,
+                )
+            elif pruned > 0 and exit_ready and LEGACY_SLOT_COMPAT_ENABLED:
+                logger.info(
+                    "自动化旧槽位兼容退出门禁已满足（非 v1 存量=0，保留窗口={} 天），可在后续发布安全关闭兼容层",
+                    retention_days,
+                )
+            return pruned
 
 
 async def _count_project_automations(
@@ -1404,6 +1931,38 @@ async def _on_tenant_member_deactivated(db: AsyncSession, tenant_id: int, user_i
     )
 
 
+async def _automation_run_execution_fact_provider(db: AsyncSession, run: AgentRun) -> DomainExecutionFact | None:
+    if run.automation_id is None:
+        return None
+    auto = await db.get(Automation, run.automation_id)
+    if auto is None or auto.is_deleted != 0:
+        return DomainExecutionFact(
+            allowed=False,
+            denial_reason=ToolAuthReason.RESOURCE_UNBOUND,
+            denial_message="所属自动化规则不存在或已删除",
+        )
+    owner = await db.get(Admin, auto.owner_id)
+    if owner is None or owner.is_deleted != 0 or owner.status != 1:
+        return DomainExecutionFact(
+            allowed=False,
+            denial_reason=ToolAuthReason.AUTOMATION_OWNER_INACTIVE,
+            denial_message="自动化规则所有者账号已停用",
+        )
+    if not await is_active_tenant_member(db, int(run.tenant_id), int(auto.owner_id)):
+        if await has_tenant_membership_records(db, int(run.tenant_id)):
+            return DomainExecutionFact(
+                allowed=False,
+                denial_reason=ToolAuthReason.AUTOMATION_OWNER_INACTIVE,
+                denial_message="自动化规则所有者在当前租户中已停用",
+            )
+    return DomainExecutionFact(allowed=True)
+
+
+async def _automation_run_execution_policy(db: AsyncSession, run: AgentRun) -> bool | None:
+    fact = await _automation_run_execution_fact_provider(db, run)
+    return None if fact is None else fact.allowed
+
+
 def register_automation_plugins(*, settings: AutomationSettings | None = None) -> None:
     """将自动化领域的所有插件单向注册到工具、审批、运行、项目工作区、成员生命周期与智能体钩子。"""
     max_failures = max(1, int((settings or AutomationSettings()).max_consecutive_failures))
@@ -1417,6 +1976,8 @@ def register_automation_plugins(*, settings: AutomationSettings | None = None) -
     register_interrupt_persisted_listener(AUTOMATION_PLUGIN_NAME, _on_interrupt_persisted)
     register_interrupt_resolved_listener(AUTOMATION_PLUGIN_NAME, _on_interrupt_resolved)
     register_run_context_provider(AUTOMATION_PLUGIN_NAME, _automation_run_context_provider)
+    register_run_execution_policy(AUTOMATION_PLUGIN_NAME, _automation_run_execution_policy)
+    register_run_execution_fact_provider(AUTOMATION_PLUGIN_NAME, _automation_run_execution_fact_provider)
     register_tool_source(AUTOMATION_PLUGIN_NAME, AutomationToolSource())
     for entry in (
         CREATE_AUTOMATION_ENTRY,

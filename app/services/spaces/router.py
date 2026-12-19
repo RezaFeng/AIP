@@ -21,9 +21,10 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, a
 
 from app.core.context_budget import ProportionalContextBudgeter, pack_items_within_budget
 from app.core.custom_exception import CustomException
-from app.core.enums.model import ModelCapability, ModelDefaultSlot, ModelThinkingMode
+from app.core.enums.model import ModelCallRole, ModelCapability, ModelDefaultSlot, ModelThinkingMode
 from app.core.enums.run import RunState
 from app.core.enums.space import SpaceAutoRespondMode, SpaceSenderType
+from app.core.registry import PluginSlot
 from app.core.settings import WorkerSettings
 from app.core.tenant import TenantScopeMode, get_tenant_scope, system_cross_tenant_scope, tenant_scope
 from app.db.session import AsyncSessionLocal
@@ -43,8 +44,8 @@ from app.services.providers.availability import (
     effective_capabilities,
     resolve_default_model,
 )
-from app.services.providers.gateway import build_chat_model
-from app.services.runs.lifecycle import TERMINAL_STATES
+from app.services.providers.gateway import RequestContext, build_chat_model
+from app.services.runtime.lifecycle import TERMINAL_STATES
 from app.services.sessions.service import (
     SpaceTopicSessionSummary,
     get_space_topic_session,
@@ -152,14 +153,13 @@ class SpaceRoutingClaim:
 
 
 SpaceRoutingExecutorFn = Callable[..., Awaitable[Any]]
-_SPACE_ROUTING_EXECUTOR: SpaceRoutingExecutorFn | None = None
+_SPACE_ROUTING_EXECUTOR: PluginSlot[SpaceRoutingExecutorFn] = PluginSlot("spaces.router.routing_executor")
 _LAST_ROUTING_ENGINE_REF: weakref.ref[AsyncEngine] | None = None
 
 
 def register_space_routing_executor(executor: SpaceRoutingExecutorFn) -> None:
-    """由 timeline 模块登记持久化路由执行器，供测试辅助排空函数无环调用。"""
-    global _SPACE_ROUTING_EXECUTOR
-    _SPACE_ROUTING_EXECUTOR = executor
+    """由装配入口登记持久化路由执行器，供测试辅助排空函数无环调用。"""
+    _SPACE_ROUTING_EXECUTOR.set(executor)
 
 
 def remember_space_routing_bind(db: AsyncSession) -> None:
@@ -345,6 +345,10 @@ def _build_router_model_and_output(
         temperature=0.0 if t_mode == ModelThinkingMode.DISABLED else None,
         max_output_tokens=1024,
         thinking_mode=t_mode,
+        request_context=RequestContext(
+            tenant_id=getattr(router_model, "tenant_id", None),
+            call_role=ModelCallRole.SPACE_ROUTER.value,
+        ),
         redis_enabled=redis_enabled,
     )
     output_type: Any = (
@@ -1431,7 +1435,8 @@ async def flush_pending_space_routing_tasks(
     redis_enabled: bool = False,
 ) -> int:
     """同步循环排空数据库中到期/待处理的持久化空间路由作业（供集成测试确定性驱动）。"""
-    if _SPACE_ROUTING_EXECUTOR is None:
+    executor = _SPACE_ROUTING_EXECUTOR.get()
+    if executor is None:
         return 0
     target_sessions = _resolve_flush_session_factory(sessions)
     processed = 0
@@ -1444,7 +1449,7 @@ async def flush_pending_space_routing_tasks(
         )
         if claim is None:
             break
-        await _SPACE_ROUTING_EXECUTOR(
+        await executor(
             claim,
             worker_id,
             sessions=target_sessions,

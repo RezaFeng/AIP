@@ -19,8 +19,12 @@ from app.core.enums.run import RunState, RunTriggerSource
 from app.core.enums.space import SpaceSenderType
 from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage
 from app.models.space import CollabMessage, CollabSpace, CollabSpaceAgent
-from app.services.harness.engine import execute_text_run
-from app.services.runs.streaming.bus import LiveStreamSubscription, WorkerWakeupSubscription, current_stream_tail
+from app.services.runtime.execution import execute_text_run
+from app.services.runtime.streaming.bus import (
+    LiveStreamSubscription,
+    WorkerWakeupSubscription,
+    current_stream_tail,
+)
 from app.services.sessions.service import create_space_topic_session
 from app.services.spaces import router as space_router
 from app.services.spaces.hooks import _space_run_context_provider
@@ -34,7 +38,7 @@ from app.services.spaces.routing_executor import execute_space_routing_job
 from app.services.spaces.service import allocate_space_seq
 from app.services.spaces.streaming import space_stream_key
 from app.services.spaces.timeline import dispatch_ambient_space_targets
-from app.services.worker.runtime import BackgroundJobPool, JobSpec
+from app.services.worker.scheduler import BackgroundJobPool, JobSpec
 from tests.spaces._helpers import publish_to_tenant
 from tests.support.artifacts import presigned_upload_file
 from tests.support.models import ScriptedChatModel, ai_text

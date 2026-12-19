@@ -20,21 +20,22 @@ from app.models.provider import ModelCatalog
 from app.models.run import AgentRun
 from app.models.sandbox import SandboxLease
 from app.services.harness.prompts import build_system_prompt
-from app.services.runs.lifecycle import create_run
-from app.services.sandbox.bwrap import LocalBwrapBackend, _probe_bwrap_mode
-from app.services.sandbox.contract import (
+from app.services.runtime.lifecycle import create_run
+from app.services.sandbox.backends.bwrap import LocalBwrapBackend, _probe_bwrap_mode
+from app.services.sandbox.compute import SandboxExecResult
+from app.services.sandbox.mounts import (
     MAX_STDERR_BYTES,
     MAX_STDOUT_BYTES,
     SandboxCommandTimeoutError,
-    SandboxExecResult,
     SandboxFileEntry,
     normalize_input_relpath,
     normalize_skill_relpath,
     normalize_workspace_relpath,
+    resolve_mount_plan,
     scope_workspace_subpath,
 )
-from app.services.sandbox.opensandbox import OpenSandboxBackend
-from app.services.sandbox.sessions import (
+from app.services.sandbox.backends.opensandbox import OpenSandboxBackend
+from app.services.sandbox.lifecycle import (
     ManagedSandboxHandle,
     SandboxSessionManager,
     _is_lease_busy,
@@ -47,11 +48,15 @@ from app.services.sandbox.workspace import (
     parse_sandbox_virtual_path,
     wrap_run_workspace,
 )
-from app.services.tools.assembly import TOOL_OUTPUT_SPILL_OVER_TOKENS, _build_tool_output_limits
+from app.services.tools.bindings import TOOL_OUTPUT_SPILL_OVER_TOKENS, _build_tool_output_limits
 from app.services.tools.builtin.code_execution import CodeExecutionToolSource, code_execution_tool
 from app.services.tools.builtin.workspace import WorkspaceToolSource
-from app.services.tools.call_runner import tool_error_content
-from app.services.tools.registry import ToolContext, ToolSourceContext, prompt_groups_for_tool_names
+from app.services.tools.invocation import tool_error_content
+from app.services.tools.bindings import (
+    ToolContext,
+    ToolSourceContext,
+    prompt_groups_for_tool_names,
+)
 from tests.support.artifacts import StaticCodeSandbox
 from tests.support.v2 import TestUserSpec, seed_model, v2_test_env
 
@@ -107,8 +112,8 @@ async def test_authority_workspace_and_readonly_workspace_isolation(tmp_path: Pa
 
             backend = SandboxWorkspaceBackend(manager=manager, sessions=env.sessions, run=loaded_run, settings=settings)
             handle = await manager.acquire_for_run(env.sessions, loaded_run, settings, hydrate=False)
-            await handle.instance.write_input_file("brief.txt", b"user-upload")
-            await handle.instance.write_skill_file("audit/SKILL.md", b"operator-skill")
+            await handle.storage.write_input_file("brief.txt", b"user-upload")
+            await handle.storage.write_skill_file("audit/SKILL.md", b"operator-skill")
 
             # 1) 读写模式：AuthorityWorkspace 包装 + 默认 /skills 为 user 级权威 + 支持按目录提升 operator + 拒绝写 /input 与 /skills
             rw_ws = wrap_run_workspace(backend, readonly=False)
@@ -330,7 +335,9 @@ async def test_workspace_backend_caches_handle_and_uses_o1_stat(tmp_path: Path) 
         async with env.sessions.begin() as db:
             run = await create_run(db, 1, input_text="验证缓存")
 
-        class _FakeInstance:
+        class _FakeStorage:
+            workspace_dir = None
+
             def __init__(self) -> None:
                 self.stat_calls = 0
                 self.list_calls = 0
@@ -341,15 +348,17 @@ async def test_workspace_backend_caches_handle_and_uses_o1_stat(tmp_path: Path) 
                     return (False, 42)
                 return None
 
-            async def list_files(self) -> list[SandboxFileEntry]:
+            async def list_entries(self, root: str = "workspace") -> list[SandboxFileEntry]:
+                del root
                 self.list_calls += 1
                 return [SandboxFileEntry(path="plan.json", byte_size=42)]
 
-        fake_instance = _FakeInstance()
+        fake_storage = _FakeStorage()
         handle = ManagedSandboxHandle(
             lease_id=1,
             scope=resolve_sandbox_scope(run),
-            instance=fake_instance,  # type: ignore[arg-type]
+            compute=SimpleNamespace(instance_id="fake-1"),  # type: ignore[arg-type]
+            storage=fake_storage,  # type: ignore[arg-type]
             synced_inputs={},
         )
 
@@ -383,8 +392,8 @@ async def test_workspace_backend_caches_handle_and_uses_o1_stat(tmp_path: Path) 
         assert st.is_dir is False and st.size == 42
         assert await backend.exists("/workspace/missing.json") is False
         assert mgr.acquire_calls == 1
-        assert fake_instance.stat_calls == 3
-        assert fake_instance.list_calls == 0
+        assert fake_storage.stat_calls == 3
+        assert fake_storage.list_calls == 0
 
         mgr._skill_rev += 1
         assert await backend.exists("/workspace/plan.json") is True
@@ -595,29 +604,33 @@ async def test_opensandbox_readonly_workspace_mounts_ro_volume_and_blocks_writes
         captured["volumes"] = kwargs.get("volumes")
         return _FakeSandbox()
 
-    monkeypatch.setattr("app.services.sandbox.opensandbox.Sandbox.create", _fake_create)
+    monkeypatch.setattr("app.services.sandbox.backends.opensandbox.Sandbox.create", _fake_create)
 
     source_scope = "t1:u1:session:s-parent"
-    inst = await backend.create_session_sandbox(
+    ro_plan = resolve_mount_plan(
+        tenant_id=1,
         scope_key="t1:ro:run-ro-1",
-        ttl_seconds=300,
-        workspace_readonly=True,
+        workspace_mode="readonly",
         workspace_source_scope_key=source_scope,
+        settings=settings,
+        backend_capabilities=backend.capabilities,
     )
+    inst = await backend.provision(ro_plan, ttl_seconds=300)
+    storage = backend.open_workspace_storage(inst)
     vols = captured["volumes"]
     assert isinstance(vols, list) and len(vols) == 1
     assert vols[0].mount_path == "/workspace"
     assert vols[0].read_only is True
     assert vols[0].sub_path == scope_workspace_subpath(source_scope)
-    assert inst.workspace_dir == ws_root / scope_workspace_subpath(source_scope)
-    assert not (inst.workspace_dir / "output").exists()
+    assert storage.workspace_dir == ws_root / scope_workspace_subpath(source_scope)
+    assert not (storage.workspace_dir / "output").exists()
 
     with pytest.raises(PermissionError):
-        await inst.write_file("a.txt", b"x")
+        await storage.write_bytes("a.txt", b"x")
     with pytest.raises(PermissionError):
-        await inst.delete_file("a.txt")
+        await storage.delete_file("a.txt")
     with pytest.raises(PermissionError):
-        await inst.move_file("a.txt", "b.txt")
+        await storage.move_file("a.txt", "b.txt")
 
 
 @pytest.mark.anyio
@@ -735,9 +748,9 @@ async def test_bwrap_timeout_error_omits_start_command_hint() -> None:
     """bwrap 后端超时报错与 tool_error_content(has_background_commands=False) 不得误导模型调用 start_command。"""
 
     class _BwrapTimeoutInst:
-        sandbox_id = "bwrap-to"
+        instance_id = "bwrap-to"
 
-        async def exec_bash(self, *_args, **_kwargs) -> SandboxExecResult:
+        async def execute(self, *_args, **_kwargs) -> SandboxExecResult:
             raise SandboxCommandTimeoutError("timeout", stdout="part", stderr="")
 
     class _BwrapFakeMgr:
@@ -750,7 +763,7 @@ async def test_bwrap_timeout_error_omits_start_command_hint() -> None:
             return 0
 
         async def acquire_for_run(self, *_args, **_kwargs):
-            return SimpleNamespace(instance=_BwrapTimeoutInst())
+            return SimpleNamespace(compute=_BwrapTimeoutInst(), storage=SimpleNamespace(workspace_dir=None))
 
     run = SimpleNamespace(
         id="r-bwrap-to",

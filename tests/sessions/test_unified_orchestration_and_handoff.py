@@ -19,7 +19,9 @@ from app.models.provider import ModelCatalog
 from app.models.run import AgentRun
 from app.models.session import AgentSession
 from app.services.agents.service import format_specialist_roster_line
-from app.services.runs.lifecycle import claim_run, complete_run, create_run
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.finalization import complete_run
+from app.services.runtime.lifecycle import create_run, attempt_from_run
 from app.services.sessions.delegation import DelegationToolSource
 from app.services.sessions.workspace_tasks import (
     HandoffToolSource,
@@ -27,8 +29,8 @@ from app.services.sessions.workspace_tasks import (
     get_space_workspace_adapter,
     register_space_workspace_adapter,
 )
-from app.services.runs.hooks import iter_run_context_providers
-from app.services.tools.registry import ToolContext, ToolSourceContext
+from app.services.runtime.contracts import iter_run_context_providers
+from app.services.tools.bindings import ToolContext, ToolSourceContext
 from tests.support.models import invoke_tool
 from tests.sessions._helpers import session_test_env
 from tests.support.v2 import TestUserSpec, seed_model
@@ -129,7 +131,7 @@ async def test_personal_session_auto_fifo_queue_no_409(tmp_path: Path) -> None:
         # 第一轮完成后，第二轮可被认领执行
         async with env.sessions.begin() as db:
             assert claimed1.lease_token is not None
-            await complete_run(db, run1_id, claimed1.lease_token, final_text="第一轮答复")
+            await complete_run(db, run1_id, attempt_from_run(claimed1), final_text="第一轮答复")
             claimed2 = await claim_run(db, run2_id)
             assert claimed2.state == RunState.RUNNING
 
@@ -242,7 +244,7 @@ async def test_personal_direct_single_mention_and_vision_guard(tmp_path: Path) -
         async with env.sessions.begin() as db:
             r = await claim_run(db, direct_run_id)
             assert r.lease_token is not None
-            await complete_run(db, direct_run_id, r.lease_token, final_text="法务审查已完成。")
+            await complete_run(db, direct_run_id, attempt_from_run(r), final_text="法务审查已完成。")
 
         plain_resp = await client.post(
             f"/api/v2/sessions/{session_id}/runs",
@@ -371,16 +373,19 @@ async def test_workspace_tasks_project_mode_and_blackboard(tmp_path: Path) -> No
                     for doc in c.documents:
                         if doc.source == "project_blackboard":
                             blackboard_docs.append(doc)
-            assert len(blackboard_docs) == 1
-            assert bg_run_id in blackboard_docs[0].content
-            assert "已完成 1/2" in blackboard_docs[0].content
-            assert "竞品定价调研" in blackboard_docs[0].content
+            assert len(blackboard_docs) == 2
+            assert all(doc.layer == "L4" and doc.fragment_id and doc.visibility_scope == f"project:{project_id}" for doc in blackboard_docs)
+            combined_bb = "\n\n".join(doc.content for doc in blackboard_docs)
+            assert bg_run_id in combined_bb
+            assert "已完成 1/2" in combined_bb
+            assert "竞品定价调研" in combined_bb
 
         bb_http = await client.get(f"/api/v2/sessions/{session_id}/blackboard", headers=headers)
         assert bb_http.status_code == 200
         bb_json = bb_http.json()
         assert bb_json["topic_digest"] is None
-        assert blackboard_docs[0].content in bb_json["rendered_prompt"]
+        for doc in blackboard_docs:
+            assert doc.content in bb_json["rendered_prompt"]
 
         # 4. 列出工作区任务 & 取消排队任务
         list_tool = spec_by_name["list_workspace_tasks"].factory(tool_ctx)
@@ -444,6 +449,7 @@ async def test_handoff_to_agent_one_hop_limit_and_message_lineage(tmp_path: Path
             run1 = await claim_run(db, run1_id)
             assert run1.lease_token is not None
             lease1 = run1.lease_token
+            attempt1 = attempt_from_run(run1)
             model = await db.get(ModelCatalog, 1)
             assert model is not None
             specs = await HandoffToolSource().specs(
@@ -478,7 +484,7 @@ async def test_handoff_to_agent_one_hop_limit_and_message_lineage(tmp_path: Path
 
         # 完成第一轮后，接棒运行不可再次挂载 handoff_to_agent（严格限深 1 跳）
         async with env.sessions.begin() as db:
-            await complete_run(db, run1_id, lease1, final_text="已转交财务专员为您处理。")
+            await complete_run(db, run1_id, attempt1, final_text="已转交财务专员为您处理。")
             handoff_run = await claim_run(db, handoff_run_id)
             assert handoff_run.trigger_source == RunTriggerSource.HANDOFF.value
             assert handoff_run.handoff_from_run_id == run1_id
@@ -492,7 +498,7 @@ async def test_handoff_to_agent_one_hop_limit_and_message_lineage(tmp_path: Path
             )
             assert second_hop_specs == ()
             assert handoff_run.lease_token is not None
-            await complete_run(db, handoff_run_id, handoff_run.lease_token, final_text="已为您核算增值税进项税额。")
+            await complete_run(db, handoff_run_id, attempt_from_run(handoff_run), final_text="已为您核算增值税进项税额。")
 
         # 会话消息列表准确填充 handoff 血缘字段
         msgs_resp = await client.get(f"/api/v2/sessions/{session_id}/messages", headers=headers)
@@ -608,9 +614,10 @@ async def test_space_assistant_delegation_ad_hoc_and_ambient_restrictions(tmp_pa
                     "update_queued_workspace_task",
                     "cancel_workspace_task",
                 }
-                assert ws_by_name["dispatch_workspace_task"].write_blocked is False
-                assert ws_by_name["update_queued_workspace_task"].write_blocked is True
-                assert ws_by_name["cancel_workspace_task"].write_blocked is True
+                assert ws_by_name["list_workspace_tasks"].decision.is_denied is False
+                assert ws_by_name["dispatch_workspace_task"].decision.is_denied is True
+                assert ws_by_name["update_queued_workspace_task"].decision.is_denied is True
+                assert ws_by_name["cancel_workspace_task"].decision.is_denied is True
 
                 # 3. 空间子代理禁止显式 shared 工作区
                 del_ctx = ToolContext(sessions=env.sessions, run_id=claimed.id, owner_id=2, lease_token=claimed.lease_token)

@@ -12,7 +12,8 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 import uvicorn
 
 from app.models.auth import Admin
-from app.services.runs.lifecycle import claim_run, create_run
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.lifecycle import create_run
 from tests.support.v2 import create_test_sqlite_engine
 
 

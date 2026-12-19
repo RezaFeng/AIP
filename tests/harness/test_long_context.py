@@ -40,14 +40,15 @@ from app.models.run import AgentRunMessage
 from app.models.session import AgentSession
 from app.models.space import CollabSpace, CollabSpaceAgent, CollabSpaceMember
 from app.services.artifacts.context import save_run_attachments
-from app.services.harness.context import RuntimeRunConfig
-from app.services.harness.engine import execute_text_run
-from app.services.harness.loop import _AdaptiveTieredCompaction, _CollapseStaleAttachments, _workspace_file_key
+from app.services.runtime.steps import RuntimeRunConfig
+from app.services.runtime.execution import execute_text_run
+from app.services.harness.decisions import workspace_file_key as _workspace_file_key
+from app.services.runtime.steps import _AdaptiveTieredCompaction, _CollapseStaleAttachments
 from app.services.providers.dialects import ProviderContextOverflowError
 from app.services.providers.gateway import build_chat_model
-from app.services.runs.lifecycle import create_run
-from app.services.tools.assembly import finalize_resolved_toolset
-from app.services.tools.registry import ResolvedToolset
+from app.services.runtime.lifecycle import create_run
+from app.services.tools.bindings import finalize_resolved_toolset
+from app.services.tools.bindings import ResolvedToolset
 from tests.support.artifacts import save_test_upload
 from tests.support.models import (
     ScriptedChatModel,
@@ -275,11 +276,11 @@ async def test_clamp_oversized_messages_and_deduplicate_file_reads_in_loop(tmp_p
             db.add(
                 ModelCatalog(
                     id=2, provider_id=1, external_id="small-dedup", display_name="SmallDedup",
-                    capability_overrides={"text": True, "tools": True}, context_window=4096,
+                    capability_overrides={"text": True, "tools": True}, context_window=5120,
                     creator_id=1, published_version=1, status=1, is_deleted=0,
                 )
             )
-            run_dedup = await create_run(db, 1, model_id=2, input_text="读取两次同一文件")
+            run_dedup = await create_run(db, 1, model_id=2, agent_max_output_tokens=512, input_text="读取两次同一文件")
 
         dedup_model = ScriptedChatModel(
             responses=[

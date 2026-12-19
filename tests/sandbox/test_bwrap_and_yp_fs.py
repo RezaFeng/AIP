@@ -14,14 +14,16 @@ import tarfile
 import pytest
 
 from app.core.settings import CodeSandboxSettings
-from app.services.sandbox.bwrap import LocalBwrapBackend
-from app.services.sandbox.contract import (
+from app.services.sandbox.backends.bwrap import LocalBwrapBackend
+from app.services.sandbox.compute import ComputeExecRequest
+from app.services.sandbox.mounts import (
     MAX_WORKSPACE_BYTES,
     MAX_WORKSPACE_FILES,
     extract_safe_tar_gz,
+    resolve_mount_plan,
     validate_sandbox_relpath,
 )
-from app.services.sandbox.sessions import SandboxConfigurationError
+from app.services.sandbox.lifecycle import SandboxConfigurationError
 from tests.support.paths import REPO_ROOT
 
 
@@ -30,67 +32,83 @@ async def test_real_bwrap_provider_stateless_python_bash_and_snapshot_roundtrip(
     if shutil.which("bwrap") is None:
         pytest.skip("bwrap 未安装")
 
-    provider = LocalBwrapBackend(
-        CodeSandboxSettings(
-            backend="bwrap",
-            storage_dir=str(tmp_path / "sandbox"),
-        )
+    cs = CodeSandboxSettings(
+        backend="bwrap",
+        storage_dir=str(tmp_path / "sandbox"),
     )
-    inst1 = await provider.create_session_sandbox(scope_key="u1:session:bwrap-test", ttl_seconds=120)
+    provider = LocalBwrapBackend(cs)
+    plan1 = resolve_mount_plan(tenant_id=1, scope_key="u1:session:bwrap-test", workspace_mode="shared", settings=cs)
+    inst1 = await provider.provision(plan1, ttl_seconds=120)
+    store1 = provider.open_workspace_storage(inst1)
     try:
-        await inst1.write_file("drafts/note.txt", b"hello-bwrap")
-        await inst1.write_input_file("brief.txt", b"readonly-data")
-        assert [e.path for e in await inst1.list_input_files()] == ["brief.txt"]
-        assert all("brief.txt" not in entry.path for entry in await inst1.list_files())
+        await store1.write_bytes("drafts/note.txt", b"hello-bwrap")
+        await store1.write_input_file("brief.txt", b"readonly-data")
+        assert [e.path for e in await store1.list_entries("input")] == ["brief.txt"]
+        assert all("brief.txt" not in entry.path for entry in await store1.list_entries("workspace"))
 
-        py1 = await inst1.exec_python(
-            "import os\nfrom pathlib import Path\n"
-            "assert Path('/input/brief.txt').read_text() == 'readonly-data'\n"
-            "try:\n    Path('/input/hack.txt').write_text('x')\n"
-            "    raise AssertionError('/input must be read-only')\n"
-            "except OSError:\n    pass\n"
-            "os.makedirs('figs', exist_ok=True)\nstate_val = 7 * 6\n"
-            "open('figs/v.txt', 'w').write(str(state_val))\nprint('VAL', state_val)\n",
-            timeout_seconds=15,
+        py1 = await inst1.execute(
+            ComputeExecRequest(
+                language="python",
+                source=(
+                    "import os\nfrom pathlib import Path\n"
+                    "assert Path('/input/brief.txt').read_text() == 'readonly-data'\n"
+                    "try:\n    Path('/input/hack.txt').write_text('x')\n"
+                    "    raise AssertionError('/input must be read-only')\n"
+                    "except OSError:\n    pass\n"
+                    "os.makedirs('figs', exist_ok=True)\nstate_val = 7 * 6\n"
+                    "open('figs/v.txt', 'w').write(str(state_val))\nprint('VAL', state_val)\n"
+                ),
+                timeout_seconds=15,
+            )
         )
         assert py1.exit_code == 0, py1.stderr
         assert "VAL 42" in py1.stdout
 
-        py2 = await inst1.exec_python(
-            "from pathlib import Path\n"
-            "assert 'state_val' not in globals(), 'stateless python must not leak globals'\n"
-            "print('AGAIN', Path('figs/v.txt').read_text().strip())\n",
-            timeout_seconds=15,
+        py2 = await inst1.execute(
+            ComputeExecRequest(
+                language="python",
+                source=(
+                    "from pathlib import Path\n"
+                    "assert 'state_val' not in globals(), 'stateless python must not leak globals'\n"
+                    "print('AGAIN', Path('figs/v.txt').read_text().strip())\n"
+                ),
+                timeout_seconds=15,
+            )
         )
         assert py2.exit_code == 0, py2.stderr
         assert "AGAIN 42" in py2.stdout
 
-        b1 = await inst1.exec_bash(
-            "cat drafts/note.txt && cat /input/brief.txt && cp figs/v.txt /workspace/result.txt",
-            timeout_seconds=15,
+        b1 = await inst1.execute(
+            ComputeExecRequest(
+                language="bash",
+                source="cat drafts/note.txt && cat /input/brief.txt && cp figs/v.txt /workspace/result.txt",
+                timeout_seconds=15,
+            )
         )
         assert b1.exit_code == 0, b1.stderr
         assert "hello-bwrap" in b1.stdout and "readonly-data" in b1.stdout
-        assert await inst1.read_file("result.txt") == b"42"
+        assert await store1.read_bytes("result.txt") == b"42"
 
-        assert (await inst1.exec_bash("echo nope > /input/nope.txt", timeout_seconds=15)).exit_code != 0
-        assert (await inst1.exec_bash("touch /ctrl/pwn", timeout_seconds=15)).exit_code != 0
+        assert (await inst1.execute(ComputeExecRequest(language="bash", source="echo nope > /input/nope.txt", timeout_seconds=15))).exit_code != 0
+        assert (await inst1.execute(ComputeExecRequest(language="bash", source="touch /ctrl/pwn", timeout_seconds=15))).exit_code != 0
 
-        archive = await inst1.export_workspace_tar()
+        archive = await store1.export_snapshot_tar()
         assert len(archive) > 0
 
-        await inst1.delete_input_file("brief.txt")
-        assert await inst1.list_input_files() == []
+        await store1.delete_input_file("brief.txt")
+        assert await store1.list_entries("input") == []
     finally:
         await inst1.destroy()
 
-    inst2 = await provider.create_session_sandbox(scope_key="u1:session:bwrap-test-2", ttl_seconds=120)
+    plan2 = resolve_mount_plan(tenant_id=1, scope_key="u1:session:bwrap-test-2", workspace_mode="shared", settings=cs)
+    inst2 = await provider.provision(plan2, ttl_seconds=120)
+    store2 = provider.open_workspace_storage(inst2)
     try:
-        await inst2.import_workspace_tar(archive)
-        assert await inst2.read_file("drafts/note.txt") == b"hello-bwrap"
-        assert await inst2.read_file("figs/v.txt") == b"42"
-        assert await inst2.read_file("result.txt") == b"42"
-        assert await inst2.list_input_files() == []
+        await store2.import_snapshot_tar(archive)
+        assert await store2.read_bytes("drafts/note.txt") == b"hello-bwrap"
+        assert await store2.read_bytes("figs/v.txt") == b"42"
+        assert await store2.read_bytes("result.txt") == b"42"
+        assert await store2.list_entries("input") == []
     finally:
         await inst2.destroy()
         await provider.aclose()
@@ -99,18 +117,24 @@ async def test_real_bwrap_provider_stateless_python_bash_and_snapshot_roundtrip(
 @pytest.mark.anyio
 async def test_bwrap_backend_fail_closed_when_full_isolation_unavailable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """bwrap 完整命名空间不可用时默认 fail-closed 拒绝降级裸宿主机，显式 allow_unsafe_fallback=True 才允许。"""
-    monkeypatch.setattr("app.services.sandbox.bwrap._probe_bwrap_mode", lambda _bin: "none")
+    monkeypatch.setattr("app.services.sandbox.backends.bwrap._probe_bwrap_mode", lambda _bin: "none")
 
     settings = CodeSandboxSettings(backend="bwrap", storage_dir=str(tmp_path / "sbx"))
     strict_backend = LocalBwrapBackend(settings)
     assert not hasattr(strict_backend, "run_ephemeral_command")
     with pytest.raises(SandboxConfigurationError):
-        await strict_backend.create_session_sandbox(scope_key="u1:session:fail-closed", ttl_seconds=60)
+        await strict_backend.provision(
+            resolve_mount_plan(tenant_id=1, scope_key="u1:session:fail-closed", workspace_mode="shared", settings=settings),
+            ttl_seconds=60,
+        )
 
     unsafe_backend = LocalBwrapBackend(settings, allow_unsafe_fallback=True)
-    inst = await unsafe_backend.create_session_sandbox(scope_key="u1:session:opt-in", ttl_seconds=60)
+    inst = await unsafe_backend.provision(
+        resolve_mount_plan(tenant_id=1, scope_key="u1:session:opt-in", workspace_mode="shared", settings=settings),
+        ttl_seconds=60,
+    )
     try:
-        res = await inst.exec_python("print('opt-in-ok')", timeout_seconds=10)
+        res = await inst.execute(ComputeExecRequest(language="python", source="print('opt-in-ok')", timeout_seconds=10))
         assert res.exit_code == 0 and "opt-in-ok" in res.stdout
     finally:
         await unsafe_backend.aclose()
@@ -118,18 +142,26 @@ async def test_bwrap_backend_fail_closed_when_full_isolation_unavailable(tmp_pat
 
 @pytest.mark.anyio
 async def test_bwrap_parallel_exec_python_calls_do_not_race(tmp_path: Path) -> None:
-    """无状态单次子进程模型下，同一沙箱内并发多次 exec_python 互不串扰。"""
+    """无状态单次子进程模型下，同一沙箱内并发多次 execute(python) 互不串扰。"""
     if shutil.which("bwrap") is None:
         pytest.skip("bwrap 未安装")
 
-    backend = LocalBwrapBackend(CodeSandboxSettings(backend="bwrap", storage_dir=str(tmp_path / "sbx")))
-    inst = await backend.create_session_sandbox(scope_key="u1:session:parallel-py", ttl_seconds=60)
+    cs = CodeSandboxSettings(backend="bwrap", storage_dir=str(tmp_path / "sbx"))
+    backend = LocalBwrapBackend(cs)
+    inst = await backend.provision(
+        resolve_mount_plan(tenant_id=1, scope_key="u1:session:parallel-py", workspace_mode="shared", settings=cs),
+        ttl_seconds=60,
+    )
+    store = backend.open_workspace_storage(inst)
     try:
         results = await asyncio.gather(
             *(
-                inst.exec_python(
-                    f"from pathlib import Path\nPath('out_{idx}.txt').write_text('v{idx}')\nprint('OK-{idx}')",
-                    timeout_seconds=15,
+                inst.execute(
+                    ComputeExecRequest(
+                        language="python",
+                        source=f"from pathlib import Path\nPath('out_{idx}.txt').write_text('v{idx}')\nprint('OK-{idx}')",
+                        timeout_seconds=15,
+                    )
                 )
                 for idx in range(4)
             )
@@ -137,7 +169,7 @@ async def test_bwrap_parallel_exec_python_calls_do_not_race(tmp_path: Path) -> N
         for idx, res in enumerate(results):
             assert res.exit_code == 0, res.stderr
             assert f"OK-{idx}" in res.stdout
-            assert await inst.read_file(f"out_{idx}.txt") == f"v{idx}".encode()
+            assert await store.read_bytes(f"out_{idx}.txt") == f"v{idx}".encode()
     finally:
         await backend.aclose()
 
@@ -269,25 +301,30 @@ def test_tar_extract_and_yp_fs_preserve_hidden_files_and_reject_absolute_or_inte
 
 @pytest.mark.anyio
 async def test_bwrap_aclose_preserves_persistent_workspace_and_validates_sandbox_id(tmp_path: Path) -> None:
-    """LocalBwrapBackend.aclose() 保留持久化会话工作区目录，仅清理临时目录；connect 拒绝非法 sandbox_id。"""
+    """LocalBwrapBackend.aclose() 保留持久化会话工作区目录，仅清理临时目录；connect 拒绝非法 instance_id。"""
     if shutil.which("bwrap") is None:
         pytest.skip("bwrap 未安装")
 
-    backend = LocalBwrapBackend(CodeSandboxSettings(backend="bwrap", storage_dir=str(tmp_path / "sbx")))
-    inst = await backend.create_session_sandbox(scope_key="u1:session:keep", ttl_seconds=60)
-    await inst.write_file("keep.txt", b"do-not-delete")
-    sid = inst.sandbox_id
-    root_dir = inst.root_dir
-    assert await backend.connect_session_sandbox("../../etc") is None
-    assert await backend.connect_session_sandbox("not-a-bwrap-id") is None
+    cs = CodeSandboxSettings(backend="bwrap", storage_dir=str(tmp_path / "sbx"))
+    backend = LocalBwrapBackend(cs)
+    inst = await backend.provision(
+        resolve_mount_plan(tenant_id=1, scope_key="u1:session:keep", workspace_mode="shared", settings=cs),
+        ttl_seconds=60,
+    )
+    store = backend.open_workspace_storage(inst)
+    await store.write_bytes("keep.txt", b"do-not-delete")
+    sid = inst.instance_id
+    root_dir = inst._state.root_dir
+    assert await backend.connect("../../etc") is None
+    assert await backend.connect("not-a-bwrap-id") is None
 
     await backend.aclose()
     assert root_dir.is_dir()
     assert (root_dir / "workspace" / "keep.txt").read_bytes() == b"do-not-delete"
 
-    reconnected = await backend.connect_session_sandbox(sid)
+    reconnected = await backend.connect(sid)
     assert reconnected is not None
-    assert await reconnected.read_file("keep.txt") == b"do-not-delete"
+    assert await backend.open_workspace_storage(reconnected).read_bytes("keep.txt") == b"do-not-delete"
     await reconnected.destroy()
 
 
@@ -298,39 +335,46 @@ def test_workspace_quota_constants_raised_to_1gib_and_5000_files() -> None:
 
 
 @pytest.mark.anyio
-async def test_bwrap_streaming_tar_file_roundtrip_and_safety(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """LocalBwrapInstance 流式文件导出/恢复支持多块大文件、忽略软链并强制校验路径与容量上限。"""
-    backend = LocalBwrapBackend(
-        CodeSandboxSettings(backend="bwrap", storage_dir=str(tmp_path / "sbx")),
-        allow_unsafe_fallback=True,
+async def test_bwrap_streaming_tar_file_roundtrip_and_safety(tmp_path: Path) -> None:
+    """LocalWorkspaceStorageAdapter 流式文件导出/恢复支持多块大文件、忽略软链并强制校验路径与容量上限。"""
+    cs = CodeSandboxSettings(backend="bwrap", storage_dir=str(tmp_path / "sbx"))
+    backend = LocalBwrapBackend(cs, allow_unsafe_fallback=True)
+    inst1 = await backend.provision(
+        resolve_mount_plan(tenant_id=1, scope_key="u1:session:stream-1", workspace_mode="shared", settings=cs),
+        ttl_seconds=60,
     )
-    inst1 = await backend.create_session_sandbox(scope_key="u1:session:stream-1", ttl_seconds=60)
-    inst2 = await backend.create_session_sandbox(scope_key="u1:session:stream-2", ttl_seconds=60)
+    inst2 = await backend.provision(
+        resolve_mount_plan(tenant_id=1, scope_key="u1:session:stream-2", workspace_mode="shared", settings=cs),
+        ttl_seconds=60,
+    )
+    store1 = backend.open_workspace_storage(inst1)
+    store2 = backend.open_workspace_storage(inst2)
+    assert store1.workspace_dir is not None and store2.workspace_dir is not None
     try:
         big_payload = (b"0123456789abcdef" * 8192) + b"tail-marker"  # > 128 KiB (多块 64 KiB 流式读取)
-        await inst1.write_file("drafts/note.txt", b"hello-stream")
-        await inst1.write_file(".env", b"TOKEN=safe\n")
-        await inst1.write_file("bins/chunked.bin", big_payload)
+        await store1.write_bytes("drafts/note.txt", b"hello-stream")
+        await store1.write_bytes(".env", b"TOKEN=safe\n")
+        await store1.write_bytes("bins/chunked.bin", big_payload)
         secret = tmp_path / "outside.txt"
         secret.write_bytes(b"SECRET")
-        (inst1.workspace_dir / "escape.link").symlink_to(secret)
+        (store1.workspace_dir / "escape.link").symlink_to(secret)
 
         export_file = tmp_path / "workspace-export.tar.gz"
-        written = await inst1.export_workspace_tar_to_file(export_file)
+        written = await store1.export_snapshot_tar_to_file(export_file)
         assert written > 0
         assert written == export_file.stat().st_size
 
-        await inst2.import_workspace_tar_from_file(export_file)
-        assert await inst2.read_file("drafts/note.txt") == b"hello-stream"
-        assert await inst2.read_file(".env") == b"TOKEN=safe\n"
-        assert await inst2.read_file("bins/chunked.bin") == big_payload
-        assert not (inst2.workspace_dir / "escape.link").exists()
+        await store2.import_snapshot_tar_from_file(export_file)
+        assert await store2.read_bytes("drafts/note.txt") == b"hello-stream"
+        assert await store2.read_bytes(".env") == b"TOKEN=safe\n"
+        assert await store2.read_bytes("bins/chunked.bin") == big_payload
+        assert not (store2.workspace_dir / "escape.link").exists()
 
         # 不存在或 0 字节文件应静默跳过
-        await inst2.import_workspace_tar_from_file(tmp_path / "missing.tar.gz")
+        await store2.import_snapshot_tar_from_file(tmp_path / "missing.tar.gz")
         empty_file = tmp_path / "empty.tar.gz"
         empty_file.write_bytes(b"")
-        await inst2.import_workspace_tar_from_file(empty_file)
+        await store2.import_snapshot_tar_from_file(empty_file)
 
         # 拒绝包含软链或非法路径的恶意 tar
         sym_tar = tmp_path / "sym.tar.gz"
@@ -340,7 +384,7 @@ async def test_bwrap_streaming_tar_file_roundtrip_and_safety(tmp_path: Path, mon
             info.linkname = "/etc/passwd"
             tf.addfile(info)
         with pytest.raises(ValueError):
-            await inst2.import_workspace_tar_from_file(sym_tar)
+            await store2.import_snapshot_tar_from_file(sym_tar)
 
         for bad_name in ("/etc/passwd", "../escape.txt", ".yp-internal"):
             bad_tar = tmp_path / f"bad-{abs(hash(bad_name))}.tar.gz"
@@ -349,22 +393,25 @@ async def test_bwrap_streaming_tar_file_roundtrip_and_safety(tmp_path: Path, mon
                 info.size = 1
                 tf.addfile(info, io.BytesIO(b"x"))
             with pytest.raises(ValueError):
-                await inst2.import_workspace_tar_from_file(bad_tar)
+                await store2.import_snapshot_tar_from_file(bad_tar)
 
         # 超容量与超文件数限制应拒绝导出/导入且不残留临时文件
-        monkeypatch.setattr("app.services.sandbox.bwrap.MAX_WORKSPACE_BYTES", 32)
+        store1._max_workspace_bytes = 32
+        store2._max_workspace_bytes = 32
         with pytest.raises(ValueError):
-            await inst1.export_workspace_tar_to_file(tmp_path / "too-big.tar.gz")
+            await store1.export_snapshot_tar_to_file(tmp_path / "too-big.tar.gz")
         with pytest.raises(ValueError):
-            await inst2.import_workspace_tar_from_file(export_file)
-        assert not list(inst2.workspace_dir.rglob(".yp-tmp-*"))
+            await store2.import_snapshot_tar_from_file(export_file)
+        assert not list(store2.workspace_dir.rglob(".yp-tmp-*"))
 
-        monkeypatch.setattr("app.services.sandbox.bwrap.MAX_WORKSPACE_BYTES", 1024**3)
-        monkeypatch.setattr("app.services.sandbox.bwrap.MAX_WORKSPACE_FILES", 1)
+        store1._max_workspace_bytes = 1024**3
+        store2._max_workspace_bytes = 1024**3
+        store1._max_workspace_files = 1
+        store2._max_workspace_files = 1
         with pytest.raises(ValueError):
-            await inst1.export_workspace_tar_to_file(tmp_path / "too-many.tar.gz")
+            await store1.export_snapshot_tar_to_file(tmp_path / "too-many.tar.gz")
         with pytest.raises(ValueError):
-            await inst2.import_workspace_tar_from_file(export_file)
+            await store2.import_snapshot_tar_from_file(export_file)
     finally:
         await inst1.destroy()
         await inst2.destroy()

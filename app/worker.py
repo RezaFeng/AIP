@@ -13,7 +13,6 @@ import sys
 
 from loguru import logger
 
-from app.core.concurrency import QoSLane
 from app.core.config import BASE_DIR, BaseConfig, get_config, normalize_env, resolve_env_files
 from app.core.settings import AppSettings
 from app.core.telemetry import configure_telemetry, shutdown_telemetry
@@ -42,18 +41,14 @@ def configure_worker_logging() -> None:
 if __name__ == "__main__" and not {"-h", "--help"}.intersection(sys.argv[1:]):
     configure_worker_logging()
 
+from app.composition import assemble_plugins
 from app.db.redis_client import close_redis_connection_pool, create_redis_connection_pool
 from app.db.session import AsyncSessionLocal, close_db, engine
-from app.services.agents.service import register_agent_governance_plugins
-from app.services.artifacts.store import prune_artifacts, register_artifact_plugins
+from app.services.artifacts.store import prune_artifacts
 from app.services.automations.dispatcher import (
     dispatch_due_automations,
     prune_automation_dispatches,
-    register_automation_plugins,
 )
-from app.services.mcp.tool_source import register_mcp_tool_source
-from app.services.memory.extractor import build_default_memory_model_resolver
-from app.services.memory.hooks import build_memory_deps, build_memory_runtime_settings, register_memory_plugins
 from app.services.memory.service import (
     MEMORY_EXTRACT_WAKEUP,
     MEMORY_INDEX_WAKEUP,
@@ -62,103 +57,129 @@ from app.services.memory.service import (
     claim_memory_index_job,
     execute_memory_extract_job,
     execute_memory_index_job,
+    list_memory_reconcile_tenant_ids,
+    reconcile_memory_projections,
 )
-from app.services.projects.hooks import register_project_plugins, register_project_session_digest_updater
-from app.services.providers.catalog import register_provider_governance_plugins
-from app.services.providers.gateway import RequestContext, shutdown_provider_gateway
-from app.services.runs.interrupts import resolve_due_timer_interrupts
-from app.services.runs.lifecycle import (
+from app.services.providers.gateway import (
+    invalidate_provider_client,
+    invalidate_provider_client_sync,
+    shutdown_provider_gateway,
+    sync_provider_pool_versions_from_db,
+)
+from app.services.runtime.interrupts import resolve_due_timer_interrupts
+from app.services.runtime.lifecycle import (
     PostCommitSignals,
     expire_interrupts,
     expire_queued_runs,
     flush_post_commit_signals,
     pop_post_commit_signals,
 )
-from app.services.runs.streaming.ag_ui import register_ag_ui_delivery_hook
-from app.services.sandbox.sessions import (
+from app.services.sandbox.lifecycle import (
     SandboxSessionManager,
     get_shared_sandbox_backend,
     hibernate_expired_sandboxes,
     prune_local_tool_directories,
     reconcile_orphan_sandboxes,
-    register_sandbox_plugins,
     shutdown_shared_sandbox_backend,
 )
-from app.services.sessions.blackboard import register_session_blackboard_plugin
-from app.services.sessions.delegation import (
-    reconcile_pending_delegations,
-    register_delegation_plugins,
-    set_delegation_artifact_settings,
-    set_max_parallel_subagents,
-)
+from app.services.sandbox.workspace import reconcile_pending_isolated_workspace_commits
+from app.services.sessions.delegation import reconcile_pending_delegations
 from app.services.sessions.inbox import (
     SESSION_INBOX_WAKEUP_REASON,
     claim_due_session_inbox_batch,
     execute_session_inbox_wakeup,
 )
-from app.services.sessions.service import register_session_plugins, update_session_reply_digest
-from app.services.sessions.workspace_tasks import register_workspace_task_plugins
-from app.services.skills.tool_source import register_skill_tool_sources
-from app.services.spaces.hooks import register_session_digest_updater, register_space_plugins
 from app.services.spaces.router import SPACE_ROUTING_WAKEUP_REASON, claim_due_space_routing_job
 from app.services.spaces.routing_executor import execute_space_routing_job
-from app.services.tools.approval import register_tool_approval_interrupt_handler
-from app.services.tools.assembly import make_worker_tool_resolver, register_builtin_tool_sources
-from app.services.worker.maintenance import MaintenanceTask, prune_terminal_step_snapshots, reconcile_and_recover_expired_runs
+from app.services.tools.bindings import make_worker_tool_resolver
+from app.services.worker.maintenance import (
+    MaintenanceTask,
+    load_memory_reconcile_cursor,
+    prune_terminal_step_snapshots,
+    reconcile_and_recover_expired_runs,
+    save_memory_reconcile_cursor,
+)
 from app.services.worker.monitor import prune_worker_heartbeats
-from app.services.worker.runtime import JobSpec, WorkerRuntime, run_worker_once
-
-
-def _build_worker_memory_deps(app_settings: AppSettings) -> MemoryDeps:
-    mem = app_settings.memory
-    redis_enabled = app_settings.run.redis_enabled
-    return build_memory_deps(
-        AsyncSessionLocal,
-        dialect_name=engine.dialect.name,
-        settings=build_memory_runtime_settings(mem, redis_enabled=redis_enabled),
-        model_resolver=build_default_memory_model_resolver(
-            AsyncSessionLocal,
-            redis_enabled=redis_enabled,
-            rerank_enabled=mem.rerank_enabled,
-            interactive_context=lambda tid: RequestContext(tenant_id=tid, qos_lane=QoSLane.P0_INTERACTIVE),
-            background_context=lambda tid: RequestContext(tenant_id=tid, qos_lane=QoSLane.P2_BACKGROUND),
-        ),
-    )
+from app.services.worker.scheduler import JobSpec, WorkerRuntime, run_worker_once
 
 
 def _register_worker_plugins(app_settings: AppSettings | None = None) -> MemoryDeps:
-    """幂等装配独立 Worker 所需的全部业务域插件（与 app.main 保持对称）。"""
-    effective = app_settings if app_settings is not None else AppSettings()
-    if app_settings is not None:
-        set_max_parallel_subagents(app_settings.run.max_parallel_subagents)
-        set_delegation_artifact_settings(app_settings.artifact)
-    register_builtin_tool_sources()
-    register_artifact_plugins()
-    register_sandbox_plugins()
-    register_session_plugins()
-    register_session_blackboard_plugin()
-    register_delegation_plugins()
-    register_workspace_task_plugins()
-    register_skill_tool_sources()
-    register_mcp_tool_source()
-    register_ag_ui_delivery_hook()
-    register_tool_approval_interrupt_handler()
-    register_automation_plugins(settings=app_settings.automation if app_settings is not None else None)
-    register_space_plugins(redis_enabled=app_settings.run.redis_enabled if app_settings is not None else False)
-    register_session_digest_updater(update_session_reply_digest)
-    register_project_plugins()
-    register_project_session_digest_updater(update_session_reply_digest)
-    register_agent_governance_plugins()
-    register_provider_governance_plugins()
-    memory_deps = _build_worker_memory_deps(effective)
-    register_memory_plugins(memory_deps)
-    return memory_deps
+    """委托统一装配入口幂等注册独立 Worker 所需的全部业务域插件（与 app.main 共享确定顺序）。"""
+    assembled = assemble_plugins(
+        role="worker",
+        settings=app_settings,
+        sessions=AsyncSessionLocal,
+        dialect_name=engine.dialect.name,
+    )
+    assert assembled.memory_deps is not None
+    return assembled.memory_deps
+
+
+async def run_periodic_memory_reconcile_tick(
+    memory_deps: MemoryDeps,
+    *,
+    max_tenants_per_tick: int = 5,
+    chunk_size: int = 100,
+    max_chunks_per_tenant: int = 5,
+) -> dict[str, int]:
+    """集群级有界周期巡检：按持久化 (tenant_id, item_cursor, proj_cursor) 游标分批巡检所有租户记忆投影漂移并入队修复。"""
+    cur_tenant_id, item_cursor, proj_cursor = await load_memory_reconcile_cursor(memory_deps.sessions)
+    summary = {"tenants_scanned": 0, "enqueued_upserts": 0, "enqueued_deletes": 0, "coalesced": 0}
+    tenants_left = max(1, int(max_tenants_per_tick))
+
+    while tenants_left > 0:
+        if cur_tenant_id <= 0:
+            batch_tenants = await list_memory_reconcile_tenant_ids(memory_deps, after_tenant_id=0, limit=tenants_left)
+            if not batch_tenants:
+                await save_memory_reconcile_cursor(memory_deps.sessions, None)
+                break
+            cur_tenant_id = batch_tenants[0]
+            item_cursor = 0
+            proj_cursor = 0
+
+        report = await reconcile_memory_projections(
+            memory_deps,
+            cur_tenant_id,
+            chunk_size=chunk_size,
+            max_chunks=max_chunks_per_tenant,
+            after_item_id=item_cursor,
+            after_projection_id=proj_cursor,
+            dry_run=False,
+        )
+        summary["tenants_scanned"] += 1
+        summary["enqueued_upserts"] += report.enqueued_upserts
+        summary["enqueued_deletes"] += report.enqueued_deletes
+        summary["coalesced"] += report.coalesced_in_flight
+        tenants_left -= 1
+
+        if report.has_more_items or report.has_more_projections:
+            next_item = report.next_item_cursor
+            next_proj = report.next_projection_cursor
+            if next_item == item_cursor and next_proj == proj_cursor:
+                # 防御游标停滞：直接推进至下一租户
+                pass
+            else:
+                await save_memory_reconcile_cursor(memory_deps.sessions, (cur_tenant_id, next_item, next_proj))
+                return summary
+
+        next_tenants = await list_memory_reconcile_tenant_ids(memory_deps, after_tenant_id=cur_tenant_id, limit=1)
+        if not next_tenants:
+            # 本轮全集群巡检完成，回绕游标至起点等待下个周期
+            await save_memory_reconcile_cursor(memory_deps.sessions, None)
+            return summary
+        cur_tenant_id = next_tenants[0]
+        item_cursor = 0
+        proj_cursor = 0
+        await save_memory_reconcile_cursor(memory_deps.sessions, (cur_tenant_id, 0, 0))
+
+    return summary
 
 
 def _build_maintenance_tasks(
     *,
     settings: AppSettings,
     sandbox_manager: SandboxSessionManager,
+    memory_deps: MemoryDeps | None = None,
 ) -> list[MaintenanceTask]:
     redis_enabled = settings.run.redis_enabled
 
@@ -248,7 +269,19 @@ def _build_maintenance_tasks(
         if local["directories"]:
             logger.info("本地工具临时目录清理完成：{}", local["directories"])
 
-    return [
+    async def _maintain_isolated_workspace_merges() -> None:
+        reconciled = await reconcile_pending_isolated_workspace_commits(
+            AsyncSessionLocal,
+            settings=settings,
+            include_pending=True,
+            respect_retry_schedule=True,
+            limit=32,
+        )
+        if reconciled:
+            merged_cnt = sum(1 for item in reconciled if item.merge_status == "merged")
+            logger.info("后台隔离子工作区合并补偿完成：处理={} 成功={}", len(reconciled), merged_cnt)
+
+    tasks = [
         MaintenanceTask(
             name="runs_lifecycle",
             scope="cluster",
@@ -288,7 +321,50 @@ def _build_maintenance_tasks(
             timeout_seconds=60.0,
             handler=_maintain_local_dirs,
         ),
+        MaintenanceTask(
+            name="isolated_workspace_merges",
+            scope="local",
+            interval_seconds=10.0,
+            timeout_seconds=45.0,
+            handler=_maintain_isolated_workspace_merges,
+            run_on_start=True,
+            run_in_once=True,
+        ),
+        MaintenanceTask(
+            name="provider_pool_version_sync",
+            scope="local",
+            interval_seconds=15.0,
+            timeout_seconds=15.0,
+            handler=lambda: _maintain_provider_pool_versions(),
+            run_on_start=False,
+            run_in_once=False,
+        ),
     ]
+    if settings.memory.enabled and memory_deps is not None:
+        bound_memory_deps = memory_deps
+
+        async def _maintain_memory_projections() -> None:
+            summary = await run_periodic_memory_reconcile_tick(bound_memory_deps)
+            if summary["enqueued_upserts"] or summary["enqueued_deletes"]:
+                logger.info("记忆投影周期对账修复入队完成：{}", summary)
+
+        tasks.append(
+            MaintenanceTask(
+                name="memory_projections_reconcile",
+                scope="cluster",
+                interval_seconds=300.0,
+                timeout_seconds=120.0,
+                handler=_maintain_memory_projections,
+                run_on_start=False,
+                run_in_once=True,
+            )
+        )
+    async def _maintain_provider_pool_versions() -> None:
+        invalidated = await sync_provider_pool_versions_from_db(AsyncSessionLocal)
+        if invalidated > 0:
+            logger.info("供应商连接池数据库权威版本对账已失效 {} 个供应商", invalidated)
+
+    return tasks
 
 
 async def _serve(
@@ -313,6 +389,8 @@ async def _serve(
         owns_backend=False,
     )
     health_file = Path(config.WORKER_HEALTH_FILE) if config.WORKER_HEALTH_FILE and not once else None
+    runtime_dir = Path(config.WORKER_RUNTIME_DIR) if config.WORKER_RUNTIME_DIR and not once else None
+    worker_instance_id = config.WORKER_INSTANCE_ID.strip() or None
     resolve_tools = make_worker_tool_resolver(
         AsyncSessionLocal,
         sandbox_manager=sandbox_manager,
@@ -352,6 +430,7 @@ async def _serve(
                 sessions=AsyncSessionLocal,
                 mcp_settings=app_settings.mcp,
                 run_settings=app_settings.run,
+                artifact_settings=app_settings.artifact,
                 redis_enabled=app_settings.run.redis_enabled,
             ),
             concurrency=4,
@@ -394,7 +473,39 @@ async def _serve(
     maintenance_tasks = _build_maintenance_tasks(
         settings=app_settings,
         sandbox_manager=sandbox_manager,
+        memory_deps=memory_deps,
     )
+
+    bg_provider_invalidation_tasks: set[asyncio.Task[object]] = set()
+
+    def _on_provider_invalidate(
+        provider_id: int,
+        abort_active: bool,
+        reason: str,
+        revoked_version: int | None,
+    ) -> None:
+        # 同步先推进本进程连接池撤销水位并退役旧客户端，再异步关闭受影响连接
+        invalidate_provider_client_sync(
+            provider_id,
+            abort_active=abort_active,
+            reason=reason,
+            revoked_version=revoked_version,
+        )
+        task = asyncio.create_task(
+            invalidate_provider_client(
+                provider_id,
+                abort_active=abort_active,
+                reason=reason,
+                revoked_version=revoked_version,
+            )
+        )
+        bg_provider_invalidation_tasks.add(task)
+        task.add_done_callback(bg_provider_invalidation_tasks.discard)
+
+    def _on_control_resync() -> None:
+        task = asyncio.create_task(sync_provider_pool_versions_from_db(AsyncSessionLocal))
+        bg_provider_invalidation_tasks.add(task)
+        task.add_done_callback(bg_provider_invalidation_tasks.discard)
 
     runtime: WorkerRuntime | None = None
     if not once:
@@ -405,9 +516,13 @@ async def _serve(
             idle_seconds=idle_seconds,
             heartbeat_seconds=effective_heartbeat_seconds,
             health_file=health_file,
+            runtime_dir=runtime_dir,
+            worker_id=worker_instance_id,
             job_specs=job_specs,
             maintenance_tasks=maintenance_tasks,
             on_shutdown=shutdown_hooks,
+            on_provider_invalidate=_on_provider_invalidate,
+            on_control_resync=_on_control_resync,
         )
 
     def _on_signal(signum: int) -> None:

@@ -13,6 +13,7 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.custom_exception import CustomException
+from app.core.registry import PluginRegistry, assert_plugin_registries_mutable
 from app.core.settings import AppSettings, ArtifactStorageSettings, RunRuntimeSettings
 from app.models.agent import AgentConfig
 from app.models.base import shanghai_now
@@ -24,8 +25,8 @@ from app.services.agents.service import agent_requires_tools, load_invokable_age
 from app.services.auth.identity import audit
 from app.services.projects.files import release_all_project_files_on_delete, require_owned_project
 from app.services.providers.availability import check_model_eligibility
-from app.services.runs.lifecycle import TERMINAL_STATES
-from app.services.sandbox.sessions import destroy_scope_sandbox
+from app.services.runtime.lifecycle import TERMINAL_STATES
+from app.services.sandbox.lifecycle import destroy_scope_sandbox
 
 MAX_PROJECT_INSTRUCTIONS_CHARS = 16384
 
@@ -46,23 +47,30 @@ ProjectCountsProvider = Callable[[AsyncSession, int, Sequence[str]], Awaitable[d
 ProjectCountKind = Literal["sessions", "automations"]
 
 _PROJECT_COUNT_KINDS: frozenset[str] = frozenset({"sessions", "automations"})
-_PROJECT_ARCHIVE_LISTENERS: dict[str, ProjectArchiveListener] = {}
-_PROJECT_DELETE_LISTENERS: dict[str, ProjectDeleteListener] = {}
-_PROJECT_COUNTS_PROVIDERS: dict[ProjectCountKind, ProjectCountsProvider] = {}
+_PROJECT_ARCHIVE_LISTENERS: PluginRegistry[str, ProjectArchiveListener] = PluginRegistry(
+    "projects.service.archive_listeners"
+)
+_PROJECT_DELETE_LISTENERS: PluginRegistry[str, ProjectDeleteListener] = PluginRegistry(
+    "projects.service.delete_listeners"
+)
+_PROJECT_COUNTS_PROVIDERS: PluginRegistry[ProjectCountKind, ProjectCountsProvider] = PluginRegistry(
+    "projects.service.counts_providers"
+)
 
 
 def register_project_archive_listener(name: str, listener: ProjectArchiveListener) -> None:
-    _PROJECT_ARCHIVE_LISTENERS[name] = listener
+    _PROJECT_ARCHIVE_LISTENERS.register(name, listener)
 
 
 def register_project_delete_listener(name: str, listener: ProjectDeleteListener) -> None:
-    _PROJECT_DELETE_LISTENERS[name] = listener
+    _PROJECT_DELETE_LISTENERS.register(name, listener)
 
 
 def register_project_counts_provider(name: ProjectCountKind, provider: ProjectCountsProvider) -> None:
+    assert_plugin_registries_mutable()
     if name not in _PROJECT_COUNT_KINDS:
         raise ValueError(f"未知的项目计数提供方类型：{name!r}")
-    _PROJECT_COUNTS_PROVIDERS[name] = provider
+    _PROJECT_COUNTS_PROVIDERS.register(name, provider)
 
 
 async def get_owned_project_summary(
@@ -502,8 +510,8 @@ async def delete_project(
     sandbox_sessions: async_sessionmaker[AsyncSession] | None = None,
     app_settings: AppSettings | None = None,
 ) -> None:
-    """软删除项目工作区，释放共享文件保留期、联动清理关联域并尽力销毁被删会话的沙箱。"""
-    project = await require_owned_project(db, project_id, owner_id)
+    """软删除项目工作区，按 Project -> ProjectFile -> Artifact 统一锁序释放共享文件保留期、联动清理关联域并尽力销毁被删会话的沙箱。"""
+    project = await require_owned_project(db, project_id, owner_id, for_update=True)
     if project.version != expected_version:
         raise CustomException(
             status_code=412,

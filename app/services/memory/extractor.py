@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, Literal
 
@@ -19,7 +19,7 @@ from pydantic_ai.models import Model
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.memory import MemoryKind
-from app.core.enums.model import ModelCapability, ModelDefaultSlot, ModelThinkingMode
+from app.core.enums.model import ModelCallRole, ModelCapability, ModelDefaultSlot, ModelThinkingMode
 from app.core.tenant import tenant_scope
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.services.harness.prompts import UntrustedDocument, wrap_untrusted_documents
@@ -146,6 +146,13 @@ class GatewayMemoryEmbedder:
     request_context: RequestContext
     redis_enabled: bool = False
 
+    @property
+    def embedding_key(self) -> str | None:
+        dims = self.target.embedding_dimensions
+        if dims is not None and int(dims) > 0:
+            return f"m{self.target.model_id}:d{int(dims)}"
+        return None
+
     async def embed(self, texts: Sequence[str], *, input_type: Literal["query", "document"]) -> EmbeddingBatch:
         result = await embed_texts(
             self.target,
@@ -238,13 +245,15 @@ class PlatformMemoryModelResolver:
         target = build_model_target(model, provider)
         structured = ModelCapability.STRUCTURED_OUTPUT.value in effective_capabilities(model)
 
+        extraction_ctx = replace(context, call_role=ModelCallRole.MEMORY_EXTRACTION.value)
+
         def factory() -> Model:
             return build_chat_model(
                 targets=(target,),
                 temperature=0.0,
                 max_output_tokens=self.extraction_max_output_tokens,
                 thinking_mode=ModelThinkingMode.DISABLED.value,
-                request_context=context,
+                request_context=extraction_ctx,
                 redis_enabled=self.redis_enabled,
             )
 

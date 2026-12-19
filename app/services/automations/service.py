@@ -25,6 +25,7 @@ from app.core.enums.automation import (
 )
 from app.core.enums.run import InterruptKind, InterruptState
 from app.core.enums.tool import SessionApprovalMode
+from app.core.registry import PluginSlot, assert_plugin_registries_mutable
 from app.core.settings import AutomationSettings
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
@@ -71,7 +72,7 @@ from app.services.projects.service import (
     touch_project_activity,
 )
 from app.services.providers.availability import check_model_eligibility
-from app.services.runs.lifecycle import (
+from app.services.runtime.lifecycle import (
     TERMINAL_STATES,
     RunConflictError,
     RunNotFoundError,
@@ -79,15 +80,19 @@ from app.services.runs.lifecycle import (
     queue_run_notification,
     request_cancel_by_system,
 )
-from app.services.tools.approval import build_revoked_policy, serialize_policy_tools
+from app.services.auth.approvals import build_revoked_policy, serialize_policy_tools
 
 WEBHOOK_CALLBACK_PREFIX = "/api/v2/automations/webhooks"
 
 SpaceAutomationContextLookup = Callable[[AsyncSession, Sequence[str], int | None], Awaitable[dict[str, tuple[str, bool]]]]
 SpaceMemberIdsLookup = Callable[[AsyncSession, int], Awaitable[list[str]]]
 
-_SPACE_AUTOMATION_CONTEXT_LOOKUP: SpaceAutomationContextLookup | None = None
-_SPACE_MEMBER_IDS_LOOKUP: SpaceMemberIdsLookup | None = None
+_SPACE_AUTOMATION_CONTEXT_LOOKUP: PluginSlot[SpaceAutomationContextLookup] = PluginSlot(
+    "automations.service.space_automation_context_lookup"
+)
+_SPACE_MEMBER_IDS_LOOKUP: PluginSlot[SpaceMemberIdsLookup] = PluginSlot(
+    "automations.service.space_member_ids_lookup"
+)
 
 
 def register_space_automation_context_provider(
@@ -96,9 +101,9 @@ def register_space_automation_context_provider(
     member_ids_lookup: SpaceMemberIdsLookup | None,
 ) -> None:
     """由 spaces 域注册只读空间元信息与成员空间列表查询回调，保持 automations 域零反向依赖。"""
-    global _SPACE_AUTOMATION_CONTEXT_LOOKUP, _SPACE_MEMBER_IDS_LOOKUP
-    _SPACE_AUTOMATION_CONTEXT_LOOKUP = context_lookup
-    _SPACE_MEMBER_IDS_LOOKUP = member_ids_lookup
+    assert_plugin_registries_mutable()
+    _SPACE_AUTOMATION_CONTEXT_LOOKUP.set(context_lookup)
+    _SPACE_MEMBER_IDS_LOOKUP.set(member_ids_lookup)
 
 
 def _serialize_standing_grants(automation: Automation) -> AutomationStandingGrantsOut:
@@ -296,8 +301,9 @@ async def serialize_automations_batch(
 
     space_ids = sorted({str(item.space_id) for item in rows if item.space_id is not None})
     space_ctx: dict[str, tuple[str, bool]] = {}
-    if space_ids and _SPACE_AUTOMATION_CONTEXT_LOOKUP is not None:
-        space_ctx = await _SPACE_AUTOMATION_CONTEXT_LOOKUP(db, space_ids, actor_id)
+    ctx_lookup = _SPACE_AUTOMATION_CONTEXT_LOOKUP.get()
+    if space_ids and ctx_lookup is not None:
+        space_ctx = await ctx_lookup(db, space_ids, actor_id)
 
     project_ids_by_owner: dict[int, list[str]] = {}
     for item in rows:
@@ -592,7 +598,8 @@ async def list_automations(
     if scope == "personal":
         conditions.extend([Automation.owner_id == owner_id, Automation.space_id.is_(None)])
     else:
-        member_space_ids = await _SPACE_MEMBER_IDS_LOOKUP(db, owner_id) if _SPACE_MEMBER_IDS_LOOKUP is not None else []
+        member_lookup = _SPACE_MEMBER_IDS_LOOKUP.get()
+        member_space_ids = await member_lookup(db, owner_id) if member_lookup is not None else []
         if space_id is not None:
             member_space_ids = [sid for sid in member_space_ids if sid == space_id]
         if scope == "space":

@@ -427,13 +427,68 @@ def verify_hmac_signature(
     return hmac.compare_digest(sig.lower(), expected.lower())
 
 
+WEBHOOK_EXCERPT_TRUNCATED_MARKER = "\n...（载荷过长，已安全截断）"
+WEBHOOK_PAYLOAD_DIGEST_V1_PREFIX = "v1:"
+WEBHOOK_PAYLOAD_DIGEST_V2_PREFIX = "v2:"
+_WEBHOOK_PAYLOAD_DIGEST_HASH_LEN = 61  # 3 字节版本前缀 + 61 字节 hex = 64 字符（适配 String(64)，零表结构迁移）
+
+
+def webhook_payload_type_tag(payload: Any, *, is_raw_text: bool = False) -> str:
+    """返回 Webhook 载荷的确定性顶层类型标签（json:object / json:array / json:string / json:number / json:boolean / json:null / raw）。"""
+    if is_raw_text:
+        return "raw"
+    if payload is None:
+        return "json:null"
+    if isinstance(payload, bool):
+        return "json:boolean"
+    if isinstance(payload, (int, float)):
+        return "json:number"
+    if isinstance(payload, str):
+        return "json:string"
+    if isinstance(payload, list):
+        return "json:array"
+    if isinstance(payload, dict):
+        return "json:object"
+    return "json:other"
+
+
+def canonicalize_webhook_payload(payload: Any, *, is_raw_text: bool = False) -> str:
+    """构造带显式顶层类型前缀的规范化载荷文本，彻底隔离 json:object、json:string、json:boolean/number 与 raw 文本。"""
+    if is_raw_text:
+        return f"raw:{payload!s}"
+    type_tag = webhook_payload_type_tag(payload, is_raw_text=False)
+    canonical_json = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return f"{type_tag}:{canonical_json}"
+
+
+def compute_webhook_payload_digest(payload: Any, *, is_raw_text: bool = False) -> str:
+    """在展示截断前对完整 Webhook 载荷计算带显式 v2: 版本前缀与顶层类型信封的规范化摘要（定长 64 字符）。"""
+    canonical = canonicalize_webhook_payload(payload, is_raw_text=is_raw_text)
+    return f"{WEBHOOK_PAYLOAD_DIGEST_V2_PREFIX}{hashlib.sha256(canonical.encode('utf-8')).hexdigest()[:_WEBHOOK_PAYLOAD_DIGEST_HASH_LEN]}"
+
+
+def compute_v1_webhook_payload_digest(payload: Any, *, is_raw_text: bool = False) -> str:
+    """计算带显式 v1: 版本前缀的历史信封摘要（定长 64 字符，仅用于 v1: 存量行单向比对）。"""
+    v1_envelope: list[Any] = ["text", str(payload)] if is_raw_text else ["json", payload]
+    v1_canonical = json.dumps(v1_envelope, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return f"{WEBHOOK_PAYLOAD_DIGEST_V1_PREFIX}{hashlib.sha256(v1_canonical.encode('utf-8')).hexdigest()[:_WEBHOOK_PAYLOAD_DIGEST_HASH_LEN]}"
+
+
+def compute_unversioned_json_webhook_payload_digest(payload: Any, *, is_raw_text: bool = False) -> str | None:
+    """仅对可借摘录唯一证型的非空 JSON dict/list 计算历史 019 无版本 64 位小写 hex 摘要；其余类型一律返回 None。"""
+    if is_raw_text or not isinstance(payload, (dict, list)) or len(payload) == 0:
+        return None
+    unprefixed = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(unprefixed.encode("utf-8")).hexdigest()
+
+
 def format_webhook_payload_excerpt(payload: Any, *, max_bytes: int = MAX_WEBHOOK_EXCERPT_BYTES) -> str:
     raw = json.dumps(payload, ensure_ascii=False, indent=2) if not isinstance(payload, str) else payload
     encoded = raw.encode("utf-8")
     if len(encoded) <= max_bytes:
         return raw
     truncated = encoded[:max_bytes].decode("utf-8", errors="ignore")
-    return f"{truncated}\n...（载荷过长，已安全截断）"
+    return f"{truncated}{WEBHOOK_EXCERPT_TRUNCATED_MARKER}"
 
 
 def build_automation_tool_preview(tool_name: str, arguments: dict[str, Any]) -> dict[str, str]:

@@ -51,14 +51,14 @@ def isolated_auth_hooks() -> Iterator[None]:
         _auth_hooks._approval_webhook_listeners,
         _auth_hooks._asset_publication_adapters,
     )
-    snapshots = [dict(reg) for reg in registries]
+    snapshots = [reg.capture() for reg in registries]
     _auth_hooks.clear_auth_hooks()
     try:
         yield
     finally:
         _auth_hooks.clear_auth_hooks()
         for reg, snap in zip(registries, snapshots, strict=True):
-            reg.update(snap)
+            reg.restore(snap)
 
 
 def seed_model(

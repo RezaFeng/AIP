@@ -22,10 +22,18 @@ from app.models.base import shanghai_now
 from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage
 from app.models.sandbox import SandboxLease
 from app.models.session import AgentSession
-from app.services.runs.lifecycle import claim_run, create_run
-from app.services.sandbox.contract import SandboxResourceSpec, SandboxSkillMount, resolve_sandbox_resource_spec
-from app.services.sandbox.opensandbox import OpenSandboxBackend
-from app.services.sandbox.sessions import (
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.lifecycle import create_run
+from app.services.sandbox.compute import ComputeInstanceStatus, SandboxExecResult
+from app.services.sandbox.mounts import (
+    SandboxResourceSpec,
+    SandboxSkillMount,
+    resolve_mount_plan,
+    resolve_sandbox_resource_spec,
+)
+from tests.support.sandbox import InMemoryWorkspaceStorage
+from app.services.sandbox.backends.opensandbox import OpenSandboxBackend
+from app.services.sandbox.lifecycle import (
     SandboxSessionManager,
     _backend_cache_key,
     register_sandbox_skill_mount_loader,
@@ -104,45 +112,53 @@ async def test_opensandbox_backend_uses_warm_pool_for_standard_and_bypasses_for_
         create_calls.append({"image": image, **kwargs})
         return direct_sandbox
 
-    monkeypatch.setattr("app.services.sandbox.opensandbox.Sandbox.create", fake_sandbox_create)
+    monkeypatch.setattr("app.services.sandbox.backends.opensandbox.Sandbox.create", fake_sandbox_create)
 
-    std_spec = SandboxResourceSpec(profile="standard", cpus=2.0, memory_mib=2048)
-    std_inst = await backend.create_session_sandbox(
+    std_plan = resolve_mount_plan(
+        tenant_id=1,
         scope_key="u1:session:s-std",
-        ttl_seconds=600,
-        resource_spec=std_spec,
+        workspace_mode="shared",
+        settings=settings,
+        input_bytes=0,
+        backend_capabilities=backend.capabilities,
     )
-    assert std_inst.sandbox_id == "sb-pool-1"
+    std_inst = await backend.provision(std_plan, ttl_seconds=600)
+    assert std_inst.instance_id == "sb-pool-1"
     ensure_pool_mock.assert_awaited_once_with(image=settings.image, cpus=2.0, memory_mib=2048)
     assert create_calls == []
 
     ensure_pool_mock.reset_mock()
-    heavy_spec = SandboxResourceSpec(profile="heavy", cpus=4.0, memory_mib=4096)
-    heavy_inst = await backend.create_session_sandbox(
+    heavy_plan = resolve_mount_plan(
+        tenant_id=1,
         scope_key="u1:session:s-heavy",
-        ttl_seconds=600,
-        resource_spec=heavy_spec,
+        workspace_mode="shared",
+        settings=settings,
+        input_bytes=settings.heavy_input_threshold_bytes,
+        backend_capabilities=backend.capabilities,
     )
-    assert heavy_inst.sandbox_id == "sb-heavy-1"
+    heavy_inst = await backend.provision(heavy_plan, ttl_seconds=600)
+    assert heavy_inst.instance_id == "sb-heavy-1"
     ensure_pool_mock.assert_not_called()
     assert len(create_calls) == 1
     assert create_calls[0]["resource"] == {"cpu": "4.0", "memory": "4096Mi"}
 
 
-class _RecordingSandboxInstance:
-    def __init__(self, sandbox_id: str, scope_key: str) -> None:
-        self.sandbox_id = sandbox_id
+class _RecordingComputeInstance:
+    def __init__(self, instance_id: str, scope_key: str) -> None:
+        self.instance_id = instance_id
         self.scope_key = scope_key
         self.destroyed = False
 
-    async def renew(self, ttl_seconds: int) -> None:
-        del ttl_seconds
+    async def execute(self, request) -> SandboxExecResult:
+        del request
+        return SandboxExecResult(0, "", "", False, False, 1)
 
-    async def export_workspace_tar(self) -> bytes:
-        return b""
+    async def cancel(self, execution_id: str | None = None) -> bool:
+        del execution_id
+        return False
 
-    async def import_workspace_tar(self, archive_bytes: bytes) -> None:
-        del archive_bytes
+    async def inspect(self) -> ComputeInstanceStatus:
+        return ComputeInstanceStatus(self.instance_id, "recording", "stopped" if self.destroyed else "running")
 
     async def destroy(self) -> None:
         self.destroyed = True
@@ -152,33 +168,49 @@ class _RecordingSandboxBackend:
     backend_name = "recording"
     supports_native_skill_mounts = False
     supports_persistent_workspace_volumes = False
+    supports_background_commands = True
 
     def __init__(self) -> None:
         self.created_specs: list[tuple[str, SandboxResourceSpec | None]] = []
-        self.instances: dict[str, _RecordingSandboxInstance] = {}
+        self.instances: dict[str, _RecordingComputeInstance] = {}
+        self.storages: dict[str, InMemoryWorkspaceStorage] = {}
         self._seq = 0
 
-    async def create_session_sandbox(
-        self,
-        *,
-        scope_key: str,
-        ttl_seconds: int,
-        skill_mounts=(),
-        resource_spec: SandboxResourceSpec | None = None,
-    ) -> _RecordingSandboxInstance:
-        del ttl_seconds, skill_mounts
+    @property
+    def capabilities(self):
+        from app.services.sandbox.mounts import BackendCapabilities
+
+        return BackendCapabilities(
+            backend_name=self.backend_name,
+            supports_readonly_workspace=True,
+            supports_readonly_input=True,
+            supports_network_deny=True,
+            supports_native_skill_mounts=self.supports_native_skill_mounts,
+            supports_persistent_workspace_volumes=False,
+            supports_background_commands=True,
+            supports_pid_isolation=True,
+            supports_resource_limits=True,
+        )
+
+    async def provision(self, mount_plan, identity=None, *, ttl_seconds: int = 1800) -> _RecordingComputeInstance:
+        del identity, ttl_seconds
         self._seq += 1
         sid = f"rec-{self._seq}"
-        inst = _RecordingSandboxInstance(sid, scope_key)
+        inst = _RecordingComputeInstance(sid, mount_plan.scope_key)
         self.instances[sid] = inst
-        self.created_specs.append((scope_key, resource_spec))
+        self.storages[sid] = InMemoryWorkspaceStorage()
+        self.created_specs.append((mount_plan.scope_key, mount_plan.resource_spec))
         return inst
 
-    async def connect_session_sandbox(self, sandbox_id: str) -> _RecordingSandboxInstance | None:
-        inst = self.instances.get(sandbox_id)
+    async def connect(self, instance_id: str) -> _RecordingComputeInstance | None:
+        inst = self.instances.get(instance_id)
         if inst is None or inst.destroyed:
             return None
         return inst
+
+    def open_workspace_storage(self, instance: _RecordingComputeInstance, *, scope_key=None, lock_registry=None) -> InMemoryWorkspaceStorage:
+        del scope_key, lock_registry
+        return self.storages.setdefault(instance.instance_id, InMemoryWorkspaceStorage())
 
     async def aclose(self) -> None:
         return None
@@ -292,7 +324,7 @@ async def test_session_manager_evicts_oldest_idle_lease_on_max_active_containers
             ("sb-old", "u1:session:s-old-idle"),
             ("sb-new", "u1:session:s-new-idle"),
         ]:
-            backend.instances[sid] = _RecordingSandboxInstance(sid, scope_key)
+            backend.instances[sid] = _RecordingComputeInstance(sid, scope_key)
 
         async with sessions.begin() as db:
             # 将两个空闲租约对应的 run 标记为已完成，s-busy 保持 RUNNING
@@ -365,7 +397,7 @@ async def test_acquire_resolves_inputs_once_and_rebuild_does_not_over_evict(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """acquire_for_run 仅查询一次输入附件，且原生 Skill 挂载重建排除自身 scope 避免误驱逐空闲容器。"""
-    from app.services.sandbox import sessions as sessions_mod
+    from app.services.sandbox import lifecycle as sessions_mod
 
     engine, sessions = await _make_session_db(tmp_path)
     backend = _RecordingSandboxBackend()
@@ -393,7 +425,7 @@ async def test_acquire_resolves_inputs_once_and_rebuild_does_not_over_evict(
     async def _loader(_sessions, _run_id: str, _owner_id: int, _settings: AppSettings) -> list[SandboxSkillMount]:
         return list(current_mounts)
 
-    prev_loader = sessions_mod._SANDBOX_SKILL_MOUNT_LOADER
+    prev_loader = sessions_mod._SANDBOX_SKILL_MOUNT_LOADER.capture()
     register_sandbox_skill_mount_loader(_loader)
     try:
         run_a = await _create_claimed_run(sessions, session_id="s-rebuild-a")
@@ -424,6 +456,6 @@ async def test_acquire_resolves_inputs_once_and_rebuild_does_not_over_evict(
             idle_lease = await db.scalar(select(SandboxLease).where(SandboxLease.session_id == "s-idle-b"))
             assert idle_lease is not None and idle_lease.state == SandboxLeaseState.ACTIVE
     finally:
-        sessions_mod._SANDBOX_SKILL_MOUNT_LOADER = prev_loader
+        sessions_mod._SANDBOX_SKILL_MOUNT_LOADER.restore(prev_loader)
         await manager.aclose()
         await engine.dispose()

@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import hashlib
 import secrets
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 import jwt
@@ -17,12 +17,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
+from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.common import UserRole
 from app.core.enums.governance import PermissionCode, RoleSubjectType, TenantMemberStatus
 from app.core.tenant import system_cross_tenant_scope, tenant_scope
 from app.db.session import get_db_session
 from app.models.auth import Admin, AuthSession
 from app.models.governance import Role, RoleBinding
+from app.models.run import AgentRun
 from app.models.tenant import MemberOrgAffiliation, OrgUnit, Tenant, TenantMember
 
 ACCESS_TOKEN_SECONDS = 7 * 24 * 60 * 60
@@ -62,6 +64,154 @@ class RequestActorContext:
             if allowed_paths:
                 return any(target_org_path.startswith(prefix) for prefix in allowed_paths)
         return False
+
+
+@dataclass(frozen=True, slots=True)
+class PrincipalResourceScope:
+    """执行主体可触及的不可变资源作用域（服务端唯一真相源，禁止从模型入参推导）。"""
+
+    scope_kind: Literal["personal", "project", "space", "automation", "subagent"]
+    space_id: str | None = None
+    project_id: str | None = None
+    session_id: str | None = None
+    automation_id: str | None = None
+    parent_run_id: str | None = None
+    workspace_mode: str = AgentWorkspaceMode.SHARED.value
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionPrincipal:
+    """不可变运行时执行主体：清晰区分发起人、有效执行主体、所有者、发布者、成员与实际凭据主体。"""
+
+    tenant_id: int
+    initiator_user_id: int
+    effective_principal_id: int
+    run_owner_id: int
+    delegated_agent_id: int | None
+    delegation_chain: tuple[str, ...]
+    trigger_source: str
+    resource_scope: PrincipalResourceScope
+    credential_actor_id: int | None = None
+    publisher_user_id: int | None = None
+    space_member_id: int | None = None
+    delegator_user_id: int | None = None
+    automation_approval_policy: str | None = None
+    require_mcp_approval: bool = False
+
+    def credential_subject_for(self, *, per_user: bool) -> int:
+        """按连接身份模式解析实际凭据主体：per-user 严格使用发起人，静态连接使用有效执行主体（绝不回退到发布者个人凭据）。"""
+        if per_user:
+            return self.initiator_user_id
+        if self.credential_actor_id is not None:
+            return self.credential_actor_id
+        return self.effective_principal_id
+
+    @property
+    def delegation_depth(self) -> int:
+        """当前执行主体在委派链中的深度（根运行为 0，直接子运行为 1）。"""
+        return max(0, len(self.delegation_chain) - 1)
+
+    def to_audit_context(self) -> dict[str, Any]:
+        """生成无明文凭据的结构化审计上下文，回答谁发起、谁授权、使用谁的凭据、操作什么资源。"""
+        return {
+            "tenant_id": self.tenant_id,
+            "initiator_user_id": self.initiator_user_id,
+            "effective_principal_id": self.effective_principal_id,
+            "run_owner_id": self.run_owner_id,
+            "credential_actor_id": self.credential_actor_id,
+            "delegated_agent_id": self.delegated_agent_id,
+            "publisher_user_id": self.publisher_user_id,
+            "space_member_id": self.space_member_id,
+            "delegator_user_id": self.delegator_user_id,
+            "trigger_source": self.trigger_source,
+            "scope_kind": self.resource_scope.scope_kind,
+            "space_id": self.resource_scope.space_id,
+            "project_id": self.resource_scope.project_id,
+            "session_id": self.resource_scope.session_id,
+            "automation_id": self.resource_scope.automation_id,
+            "parent_run_id": self.resource_scope.parent_run_id,
+            "workspace_mode": self.resource_scope.workspace_mode,
+            "delegation_chain": list(self.delegation_chain),
+            "delegation_depth": self.delegation_depth,
+            "principal_fingerprint": self.fingerprint(),
+        }
+
+    def fingerprint(self) -> str:
+        """生成用于审批与操作记录绑定的稳定主体指纹（不含任何敏感凭据）。"""
+        raw = (
+            f"t={self.tenant_id}|init={self.initiator_user_id}|eff={self.effective_principal_id}"
+            f"|own={self.run_owner_id}|cred={self.credential_actor_id}|agent={self.delegated_agent_id}"
+            f"|src={self.trigger_source}|kind={self.resource_scope.scope_kind}"
+            f"|sp={self.resource_scope.space_id or ''}|pj={self.resource_scope.project_id or ''}"
+            f"|auto={self.resource_scope.automation_id or ''}|par={self.resource_scope.parent_run_id or ''}"
+        )
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+def build_execution_principal_from_run(
+    run: AgentRun,
+    *,
+    delegation_chain: tuple[str, ...] | None = None,
+    publisher_user_id: int | None = None,
+    delegator_user_id: int | None = None,
+) -> ExecutionPrincipal:
+    """严格从服务端持久化 AgentRun 记录构造不可变 ExecutionPrincipal（绝不消费模型参数）。"""
+    tenant_id = int(run.tenant_id) if run.tenant_id is not None else 1
+    run_owner_id = int(run.owner_id) if run.owner_id is not None else 0
+    initiator_user_id = int(run.triggered_by_user_id) if run.triggered_by_user_id is not None else run_owner_id
+    cred_actor_id = int(run.credential_actor_id) if run.credential_actor_id is not None else None
+    effective_principal_id = cred_actor_id if cred_actor_id is not None else run_owner_id
+
+    if run.parent_run_id is not None or run.handoff_from_run_id is not None:
+        scope_kind: Literal["personal", "project", "space", "automation", "subagent"] = "subagent"
+    elif run.automation_id is not None:
+        scope_kind = "automation"
+    elif run.space_id is not None:
+        scope_kind = "space"
+    elif run.project_id is not None:
+        scope_kind = "project"
+    else:
+        scope_kind = "personal"
+
+    if delegation_chain is not None:
+        chain = tuple(str(hop) for hop in delegation_chain if hop)
+    else:
+        hops: list[str] = []
+        if run.parent_run_id:
+            hops.append(str(run.parent_run_id))
+        if run.handoff_from_run_id and str(run.handoff_from_run_id) not in hops:
+            hops.append(str(run.handoff_from_run_id))
+        if run.id:
+            hops.append(str(run.id))
+        chain = tuple(hops)
+
+    resolved_delegator = delegator_user_id if delegator_user_id is not None else cred_actor_id
+    space_member_id = int(run.triggered_by_user_id) if (run.space_id is not None and run.triggered_by_user_id is not None) else None
+
+    return ExecutionPrincipal(
+        tenant_id=tenant_id,
+        initiator_user_id=initiator_user_id,
+        effective_principal_id=effective_principal_id,
+        run_owner_id=run_owner_id,
+        delegated_agent_id=int(run.agent_id) if run.agent_id is not None else None,
+        delegation_chain=chain,
+        trigger_source=str(run.trigger_source or "user"),
+        resource_scope=PrincipalResourceScope(
+            scope_kind=scope_kind,
+            space_id=run.space_id,
+            project_id=run.project_id,
+            session_id=run.session_id,
+            automation_id=run.automation_id,
+            parent_run_id=run.parent_run_id,
+            workspace_mode=str(run.workspace_mode or AgentWorkspaceMode.SHARED.value),
+        ),
+        credential_actor_id=cred_actor_id,
+        publisher_user_id=int(publisher_user_id) if publisher_user_id is not None else None,
+        space_member_id=space_member_id,
+        delegator_user_id=int(resolved_delegator) if resolved_delegator is not None else None,
+        automation_approval_policy=run.automation_approval_policy,
+        require_mcp_approval=bool(run.require_mcp_approval),
+    )
 
 
 def utc_now() -> datetime:
@@ -141,6 +291,13 @@ async def is_active_tenant_member(db: AsyncSession, tenant_id: int, user_id: int
             )
             .limit(1)
         )
+    return row is not None
+
+
+async def has_tenant_membership_records(db: AsyncSession, tenant_id: int) -> bool:
+    """检查指定租户是否已存在租户成员记录（用于区分停用成员与极简未建租户表单元场景）。"""
+    with tenant_scope(tenant_id):
+        row = await db.scalar(select(TenantMember.id).where(TenantMember.tenant_id == tenant_id).limit(1))
     return row is not None
 
 

@@ -4,8 +4,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Sequence
-from contextlib import asynccontextmanager, suppress
+from collections.abc import AsyncGenerator, Mapping, Sequence
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass
 import errno
 import fcntl
@@ -14,18 +14,99 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import stat
+import tarfile
+from typing import Any, Literal, Protocol, runtime_checkable
 from uuid import uuid4
 
 from loguru import logger
 from pydantic_ai.workspaces import FileEntry
 
-from app.services.sandbox.contract import (
+from app.core.settings import ArtifactStorageSettings
+from app.services.artifacts.blob import BlobIntegrityError, open_blob_stream
+from app.services.sandbox.mounts import (
     MAX_WORKSPACE_BYTES,
     MAX_WORKSPACE_FILES,
+    CommittedDeliverableBlob,
+    IsolatedWorkspaceCommitResult,
+    SandboxFileEntry,
+    SandboxSkillMount,
+    WorkspaceCommitResult,
+    WorkspaceOutputConflictError,
+    WorkspaceQuotaExceededError,
+    WorkspaceVersionConflictError,
+    build_safe_tar_gz,
+    current_sandbox_node_id,
+    extract_safe_tar_gz,
     normalize_skill_relpath,
     normalize_workspace_relpath,
+    validate_input_filename,
+    validate_sandbox_relpath,
+    validate_skill_relpath,
 )
+
+StorageRoot = Literal["workspace", "input", "skills"]
+
+
+@runtime_checkable
+class WorkspaceStorage(Protocol):
+    """统一工作区存储契约（承载目录/文件读写移删、输入与技能只读挂载及快照归档，彻底解耦于纯计算实例 ComputeInstance）。"""
+
+    workspace_dir: Path | None
+
+    async def list_entries(self, root: StorageRoot = "workspace") -> list[SandboxFileEntry]: ...
+
+    async def stat_entry(self, root: StorageRoot, rel_path: str) -> tuple[bool, int | None] | None: ...
+
+    async def read_bytes(self, rel_path: str, *, root: StorageRoot = "workspace", max_bytes: int | None = None) -> bytes: ...
+
+    async def copy_file_to_local(
+        self,
+        rel_path: str,
+        dest: Path,
+        *,
+        root: StorageRoot = "workspace",
+        max_bytes: int | None = None,
+    ) -> int: ...
+
+    async def write_bytes(
+        self,
+        rel_path: str,
+        data: bytes,
+        *,
+        append: bool = False,
+        expected_base_version: int | None = None,
+    ) -> int: ...
+
+    async def make_dir(self, rel_path: str) -> None: ...
+
+    async def delete_file(self, rel_path: str, *, expected_base_version: int | None = None) -> None: ...
+
+    async def move_file(
+        self,
+        src_rel_path: str,
+        dst_rel_path: str,
+        *,
+        overwrite: bool = False,
+        expected_base_version: int | None = None,
+    ) -> int: ...
+
+    async def write_input_file(self, filename: str, data: bytes) -> int: ...
+
+    async def delete_input_file(self, filename: str) -> None: ...
+
+    async def write_skill_file(self, rel_path: str, data: bytes) -> int: ...
+
+    async def delete_skill_file(self, rel_path: str) -> None: ...
+
+    async def export_snapshot_tar_to_file(self, dest: Path) -> int: ...
+
+    async def import_snapshot_tar_from_file(self, src: Path) -> None: ...
+
+    async def export_snapshot_tar(self) -> bytes: ...
+
+    async def import_snapshot_tar(self, archive: bytes) -> None: ...
 
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
 _READ_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
@@ -34,6 +115,8 @@ _FICLONE = 0x40049409  # Linux ioctl(FICLONE) CoW reflink
 _COPY_CHUNK_BYTES = 65536
 
 FORK_MANIFEST_FILENAME = ".yp-fork-manifest.json"
+WORKSPACE_META_FILENAME = ".yp-workspace-meta.json"
+WORKSPACE_LOCK_FILENAME = ".yp-workspace.lock"
 _CONFLICT_TAG_RE = re.compile(r"[^a-zA-Z0-9_-]")
 
 
@@ -110,6 +193,177 @@ def _ensure_workspace_root_sync(workspace_dir: Path) -> Path:
         with suppress(PermissionError):
             os.chmod(output_dir, 0o777)
     return workspace_dir.resolve()
+
+
+@contextmanager
+def _workspace_exclusive_flock(ws_root: Path):
+    """跨进程文件排他锁，保护工作区基础版本检查、原子提交与多进程并发写。"""
+    lock_path = ws_root / WORKSPACE_LOCK_FILENAME
+    if lock_path.is_symlink():
+        raise ValueError("工作区锁文件不允许为符号链接")
+    fd = os.open(os.fspath(lock_path), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o666)
+    try:
+        with suppress(PermissionError, OSError):
+            os.fchmod(fd, 0o666)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            with suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def read_workspace_meta_sync(workspace_dir: Path) -> dict[str, Any]:
+    """读取工作区已提交版本元数据（不存在时返回 version=0 默认结构）。"""
+    if workspace_dir.is_symlink() or not workspace_dir.is_dir():
+        return {"version": 0, "node_id": None, "manifest_sha256": "", "output_paths": []}
+    meta_path = workspace_dir.resolve() / WORKSPACE_META_FILENAME
+    if not meta_path.is_file() or meta_path.is_symlink():
+        return {"version": 0, "node_id": None, "manifest_sha256": "", "output_paths": []}
+    try:
+        raw = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"version": 0, "node_id": None, "manifest_sha256": "", "output_paths": []}
+    if not isinstance(raw, dict):
+        return {"version": 0, "node_id": None, "manifest_sha256": "", "output_paths": []}
+    raw_outputs = raw.get("output_paths")
+    outputs = [str(p) for p in raw_outputs if isinstance(p, str)] if isinstance(raw_outputs, list) else []
+    return {
+        "version": max(0, int(raw.get("version") or 0)),
+        "node_id": str(raw["node_id"]) if raw.get("node_id") else None,
+        "manifest_sha256": str(raw.get("manifest_sha256") or ""),
+        "output_paths": sorted(set(outputs)),
+    }
+
+
+def _write_workspace_meta_sync(ws_root: Path, meta: dict[str, Any]) -> None:
+    encoded = json.dumps(meta, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    root_fd = os.open(os.fspath(ws_root), _DIR_FLAGS)
+    try:
+        tmp_name = f".yp-tmp-meta-{uuid4().hex}"
+        tmp_fd = os.open(tmp_name, _WRITE_EXCL_FLAGS, 0o644, dir_fd=root_fd)
+        try:
+            with os.fdopen(tmp_fd, "wb") as stream:
+                tmp_fd = -1
+                stream.write(encoded)
+                stream.flush()
+                os.fchmod(stream.fileno(), 0o644)
+            os.replace(tmp_name, WORKSPACE_META_FILENAME, src_dir_fd=root_fd, dst_dir_fd=root_fd)
+        except BaseException:
+            if tmp_fd >= 0:
+                os.close(tmp_fd)
+            with suppress(OSError):
+                os.unlink(tmp_name, dir_fd=root_fd)
+            raise
+    finally:
+        os.close(root_fd)
+
+
+def compute_workspace_manifest_sync(workspace_dir: Path) -> tuple[str, tuple[str, ...]]:
+    """计算工作区全部常规文件的确定性内容清单 SHA-256 及 /workspace/output 路径列表。"""
+    if workspace_dir.is_symlink() or not workspace_dir.is_dir():
+        return hashlib.sha256(b"").hexdigest(), ()
+    ws_root = workspace_dir.resolve()
+    digest = hashlib.sha256()
+    output_paths: list[str] = []
+    entries: list[tuple[str, str, int]] = []
+    for dirpath, dirnames, filenames in os.walk(ws_root, followlinks=False):
+        dirnames[:] = [
+            d
+            for d in sorted(dirnames)
+            if not d.startswith(".yp-") and d != ".pydantic-ai-harness" and not os.path.islink(os.path.join(dirpath, d))
+        ]
+        for fname in sorted(filenames):
+            if fname.startswith(".yp-"):
+                continue
+            full = Path(dirpath) / fname
+            if full.is_symlink():
+                continue
+            rel = full.relative_to(ws_root).as_posix()
+            try:
+                clean_rel = normalize_workspace_relpath(rel, allow_root=False, strip_prefix=False)
+            except ValueError:
+                continue
+            loaded = _stream_file_hash_and_size_sync(ws_root, clean_rel)
+            if loaded is None:
+                continue
+            file_sha, byte_len = loaded
+            entries.append((clean_rel, file_sha, byte_len))
+            if clean_rel.startswith("output/"):
+                output_paths.append(clean_rel)
+    for rel, file_sha, size in sorted(entries):
+        digest.update(f"{rel}:{size}:{file_sha}\n".encode("utf-8"))
+    return digest.hexdigest(), tuple(sorted(set(output_paths)))
+
+
+def _assert_expected_base_version(meta: dict[str, Any], expected_base_version: int | None) -> int:
+    actual = max(0, int(meta.get("version") or 0))
+    if expected_base_version is not None and actual != expected_base_version:
+        raise WorkspaceVersionConflictError(
+            f"工作区基础版本冲突：期望版本 v{expected_base_version}，当前已提交版本为 v{actual}",
+            expected_version=expected_base_version,
+            actual_version=actual,
+        )
+    return actual
+
+
+def sync_workspace_meta_sync(
+    workspace_dir: Path,
+    *,
+    version: int,
+    node_id: str | None = None,
+    manifest_sha256: str = "",
+    output_paths: Sequence[str] | None = None,
+) -> None:
+    """将工作区元数据与账本已确认版本、节点归属及清单摘要同步落盘。"""
+    ws_root = _ensure_workspace_root_sync(workspace_dir)
+    with _workspace_exclusive_flock(ws_root):
+        existing = read_workspace_meta_sync(ws_root)
+        resolved_outputs = (
+            sorted({str(p) for p in output_paths if isinstance(p, str)})
+            if output_paths is not None
+            else list(existing.get("output_paths") or ())
+        )
+        _write_workspace_meta_sync(
+            ws_root,
+            {
+                "version": max(0, int(version)),
+                "node_id": node_id or current_sandbox_node_id(),
+                "manifest_sha256": str(manifest_sha256 or ""),
+                "output_paths": resolved_outputs,
+            },
+        )
+
+
+def _bump_workspace_meta_after_mutation(
+    ws_root: Path,
+    meta: dict[str, Any],
+    *,
+    added_output: str | None = None,
+    removed_output: str | None = None,
+    removed_prefix: str | None = None,
+    node_id: str | None = None,
+) -> int:
+    next_version = max(0, int(meta.get("version") or 0)) + 1
+    outputs: set[str] = {str(p) for p in (meta.get("output_paths") or ()) if isinstance(p, str)}
+    if removed_output:
+        outputs.discard(removed_output)
+    if removed_prefix:
+        prefix = f"{removed_prefix}/"
+        outputs = {p for p in outputs if p != removed_prefix and not p.startswith(prefix)}
+    if added_output and added_output.startswith("output/"):
+        outputs.add(added_output)
+    updated = {
+        "version": next_version,
+        "node_id": node_id or meta.get("node_id") or current_sandbox_node_id(),
+        # 未经 commit 的内容变更必须清空旧 manifest_sha256，防止旧摘要冒充新版本
+        "manifest_sha256": "",
+        "output_paths": sorted(outputs),
+    }
+    _write_workspace_meta_sync(ws_root, updated)
+    return next_version
 
 
 def _open_dir_nofollow(base_dir: Path, dir_parts: Sequence[str], *, create: bool = False) -> int:
@@ -458,17 +712,78 @@ class LocalPosixWorkspaceStorage:
         resolved = await asyncio.to_thread(_probe)
         yield resolved
 
-    async def write_bytes(self, rel_path: str, data: bytes) -> int:
+    async def read_metadata(self) -> dict[str, Any]:
+        return await asyncio.to_thread(read_workspace_meta_sync, self._workspace_dir)
+
+    async def read_version(self) -> int:
+        meta = await self.read_metadata()
+        return int(meta["version"])
+
+    async def commit(
+        self,
+        *,
+        expected_base_version: int | None = None,
+        node_id: str | None = None,
+    ) -> WorkspaceCommitResult:
+        """在跨进程排他锁下检查基础版本、计算确定性内容清单摘要并推进已提交版本号。"""
+        async with self._lock_registry.acquire(self._scope_key, "__workspace_commit__"):
+
+            def _do() -> WorkspaceCommitResult:
+                ws_root = _ensure_workspace_root_sync(self._workspace_dir)
+                with _workspace_exclusive_flock(ws_root):
+                    meta = read_workspace_meta_sync(ws_root)
+                    actual_version = _assert_expected_base_version(meta, expected_base_version)
+                    manifest_sha, output_paths = compute_workspace_manifest_sync(ws_root)
+                    next_version = actual_version + 1
+                    resolved_node = node_id or current_sandbox_node_id()
+                    _write_workspace_meta_sync(
+                        ws_root,
+                        {
+                            "version": next_version,
+                            "node_id": resolved_node,
+                            "manifest_sha256": manifest_sha,
+                            "output_paths": list(output_paths),
+                        },
+                    )
+                    return WorkspaceCommitResult(
+                        version=next_version,
+                        manifest_sha256=manifest_sha,
+                        output_paths=output_paths,
+                        node_id=resolved_node,
+                    )
+
+            return await asyncio.to_thread(_do)
+
+    async def write_bytes(
+        self,
+        rel_path: str,
+        data: bytes,
+        *,
+        expected_base_version: int | None = None,
+    ) -> int:
         clean = normalize_workspace_relpath(rel_path, allow_root=False, strip_prefix=True)
         async with self._lock_registry.acquire(self._scope_key, clean):
-            return await asyncio.to_thread(
-                _atomic_write_in_dir_sync,
-                self._workspace_dir,
-                clean,
-                data,
-                max_workspace_bytes=self._max_workspace_bytes,
-                max_workspace_files=self._max_workspace_files,
-            )
+
+            def _do() -> int:
+                ws_root = _ensure_workspace_root_sync(self._workspace_dir)
+                with _workspace_exclusive_flock(ws_root):
+                    meta = read_workspace_meta_sync(ws_root)
+                    _assert_expected_base_version(meta, expected_base_version)
+                    size = _atomic_write_in_dir_sync(
+                        ws_root,
+                        clean,
+                        data,
+                        max_workspace_bytes=self._max_workspace_bytes,
+                        max_workspace_files=self._max_workspace_files,
+                    )
+                    _bump_workspace_meta_after_mutation(
+                        ws_root,
+                        meta,
+                        added_output=clean if clean.startswith("output/") else None,
+                    )
+                    return size
+
+            return await asyncio.to_thread(_do)
 
     async def make_dir(self, rel_path: str) -> None:
         clean = normalize_workspace_relpath(rel_path, allow_root=True, strip_prefix=True)
@@ -479,12 +794,18 @@ class LocalPosixWorkspaceStorage:
 
             def _do() -> None:
                 ws_root = _ensure_workspace_root_sync(self._workspace_dir)
-                fd = _open_dir_nofollow(ws_root, clean.split("/"), create=True)
-                os.close(fd)
+                with _workspace_exclusive_flock(ws_root):
+                    fd = _open_dir_nofollow(ws_root, clean.split("/"), create=True)
+                    os.close(fd)
 
             await asyncio.to_thread(_do)
 
-    async def remove(self, rel_path: str) -> None:
+    async def remove(
+        self,
+        rel_path: str,
+        *,
+        expected_base_version: int | None = None,
+    ) -> None:
         clean = normalize_workspace_relpath(rel_path, allow_root=False, strip_prefix=True)
         async with self._lock_registry.acquire(self._scope_key, clean):
 
@@ -494,31 +815,42 @@ class LocalPosixWorkspaceStorage:
                 if not self._workspace_dir.exists():
                     raise FileNotFoundError(f"/workspace/{clean}")
                 ws_root = self._workspace_dir.resolve()
-                parts = clean.split("/")
-                dir_parts, leaf = parts[:-1], parts[-1]
-                try:
-                    parent_fd = _open_dir_nofollow(ws_root, dir_parts, create=False)
-                except (FileNotFoundError, NotADirectoryError):
-                    raise FileNotFoundError(f"/workspace/{clean}") from None
-                try:
+                with _workspace_exclusive_flock(ws_root):
+                    meta = read_workspace_meta_sync(ws_root)
+                    _assert_expected_base_version(meta, expected_base_version)
+                    parts = clean.split("/")
+                    dir_parts, leaf = parts[:-1], parts[-1]
                     try:
-                        st = os.lstat(leaf, dir_fd=parent_fd)
-                    except FileNotFoundError:
+                        parent_fd = _open_dir_nofollow(ws_root, dir_parts, create=False)
+                    except (FileNotFoundError, NotADirectoryError):
                         raise FileNotFoundError(f"/workspace/{clean}") from None
-                    if stat.S_ISLNK(st.st_mode):
-                        raise ValueError(f"不允许删除符号链接路径：{clean}")
-                    if stat.S_ISDIR(st.st_mode):
-                        _remove_dir_recursive_nofollow_sync(parent_fd, leaf)
-                        return
-                    if not stat.S_ISREG(st.st_mode):
-                        raise ValueError(f"目标不是常规文件：{clean}")
-                    os.unlink(leaf, dir_fd=parent_fd)
-                finally:
-                    os.close(parent_fd)
+                    try:
+                        try:
+                            st = os.lstat(leaf, dir_fd=parent_fd)
+                        except FileNotFoundError:
+                            raise FileNotFoundError(f"/workspace/{clean}") from None
+                        if stat.S_ISLNK(st.st_mode):
+                            raise ValueError(f"不允许删除符号链接路径：{clean}")
+                        if stat.S_ISDIR(st.st_mode):
+                            _remove_dir_recursive_nofollow_sync(parent_fd, leaf)
+                        elif stat.S_ISREG(st.st_mode):
+                            os.unlink(leaf, dir_fd=parent_fd)
+                        else:
+                            raise ValueError(f"目标不是常规文件：{clean}")
+                    finally:
+                        os.close(parent_fd)
+                    _bump_workspace_meta_after_mutation(ws_root, meta, removed_prefix=clean)
 
             await asyncio.to_thread(_do)
 
-    async def move(self, src_rel: str, dst_rel: str, *, overwrite: bool = True) -> int:
+    async def move(
+        self,
+        src_rel: str,
+        dst_rel: str,
+        *,
+        overwrite: bool = True,
+        expected_base_version: int | None = None,
+    ) -> int:
         src_clean = normalize_workspace_relpath(src_rel, allow_root=False, strip_prefix=True)
         dst_clean = normalize_workspace_relpath(dst_rel, allow_root=False, strip_prefix=True)
         if src_clean == dst_clean:
@@ -531,48 +863,58 @@ class LocalPosixWorkspaceStorage:
                 if not self._workspace_dir.exists():
                     raise FileNotFoundError(f"/workspace/{src_clean}")
                 ws_root = self._workspace_dir.resolve()
-                src_parts = src_clean.split("/")
-                dst_parts = dst_clean.split("/")
-                try:
-                    src_parent_fd = _open_dir_nofollow(ws_root, src_parts[:-1], create=False)
-                except (FileNotFoundError, NotADirectoryError):
-                    raise FileNotFoundError(f"/workspace/{src_clean}") from None
-                try:
+                with _workspace_exclusive_flock(ws_root):
+                    meta = read_workspace_meta_sync(ws_root)
+                    _assert_expected_base_version(meta, expected_base_version)
+                    src_parts = src_clean.split("/")
+                    dst_parts = dst_clean.split("/")
                     try:
-                        src_st = os.lstat(src_parts[-1], dir_fd=src_parent_fd)
-                    except FileNotFoundError:
+                        src_parent_fd = _open_dir_nofollow(ws_root, src_parts[:-1], create=False)
+                    except (FileNotFoundError, NotADirectoryError):
                         raise FileNotFoundError(f"/workspace/{src_clean}") from None
-                    if stat.S_ISLNK(src_st.st_mode):
-                        raise ValueError(f"不允许移动符号链接路径：{src_clean}")
-                    if stat.S_ISDIR(src_st.st_mode):
-                        raise ValueError(f"不允许移动目录：{src_clean}")
-                    if not stat.S_ISREG(src_st.st_mode):
-                        raise ValueError(f"源路径不是常规文件：{src_clean}")
-
-                    dst_parent_fd = _open_dir_nofollow(ws_root, dst_parts[:-1], create=True)
                     try:
                         try:
-                            dst_st = os.lstat(dst_parts[-1], dir_fd=dst_parent_fd)
-                            if stat.S_ISLNK(dst_st.st_mode):
-                                raise ValueError(f"不允许覆盖符号链接路径：{dst_clean}")
-                            if stat.S_ISDIR(dst_st.st_mode):
-                                raise ValueError(f"目标路径已存在同名目录：{dst_clean}")
-                            if not overwrite:
-                                raise ValueError(f"目标文件已存在：{dst_clean}")
+                            src_st = os.lstat(src_parts[-1], dir_fd=src_parent_fd)
                         except FileNotFoundError:
-                            pass
-                        os.replace(
-                            src_parts[-1],
-                            dst_parts[-1],
-                            src_dir_fd=src_parent_fd,
-                            dst_dir_fd=dst_parent_fd,
-                        )
-                        os.chmod(dst_parts[-1], 0o644, dir_fd=dst_parent_fd)
-                        return int(os.lstat(dst_parts[-1], dir_fd=dst_parent_fd).st_size)
+                            raise FileNotFoundError(f"/workspace/{src_clean}") from None
+                        if stat.S_ISLNK(src_st.st_mode):
+                            raise ValueError(f"不允许移动符号链接路径：{src_clean}")
+                        if stat.S_ISDIR(src_st.st_mode):
+                            raise ValueError(f"不允许移动目录：{src_clean}")
+                        if not stat.S_ISREG(src_st.st_mode):
+                            raise ValueError(f"源路径不是常规文件：{src_clean}")
+
+                        dst_parent_fd = _open_dir_nofollow(ws_root, dst_parts[:-1], create=True)
+                        try:
+                            try:
+                                dst_st = os.lstat(dst_parts[-1], dir_fd=dst_parent_fd)
+                                if stat.S_ISLNK(dst_st.st_mode):
+                                    raise ValueError(f"不允许覆盖符号链接路径：{dst_clean}")
+                                if stat.S_ISDIR(dst_st.st_mode):
+                                    raise ValueError(f"目标路径已存在同名目录：{dst_clean}")
+                                if not overwrite:
+                                    raise ValueError(f"目标文件已存在：{dst_clean}")
+                            except FileNotFoundError:
+                                pass
+                            os.replace(
+                                src_parts[-1],
+                                dst_parts[-1],
+                                src_dir_fd=src_parent_fd,
+                                dst_dir_fd=dst_parent_fd,
+                            )
+                            os.chmod(dst_parts[-1], 0o644, dir_fd=dst_parent_fd)
+                            moved_size = int(os.lstat(dst_parts[-1], dir_fd=dst_parent_fd).st_size)
+                        finally:
+                            os.close(dst_parent_fd)
                     finally:
-                        os.close(dst_parent_fd)
-                finally:
-                    os.close(src_parent_fd)
+                        os.close(src_parent_fd)
+                    _bump_workspace_meta_after_mutation(
+                        ws_root,
+                        meta,
+                        added_output=dst_clean if dst_clean.startswith("output/") else None,
+                        removed_output=src_clean,
+                    )
+                    return moved_size
 
             return await asyncio.to_thread(_do)
 
@@ -916,12 +1258,97 @@ def _read_file_hash_and_bytes_sync(root: Path, clean_rel: str) -> tuple[str, byt
             os.close(fd)
 
 
-def _scan_child_changes_sync(child_dir: Path) -> tuple[dict[str, dict[str, int | str]], list[tuple[str, str, bytes]]]:
+_MERGE_STREAM_CHUNK_BYTES = 64 * 1024
+
+
+def _stream_file_hash_and_size_sync(root: Path, clean_rel: str) -> tuple[str, int] | None:
+    """以 O_NOFOLLOW + 64KiB 有界内存块增量计算常规文件的 (sha256, byte_size)，避免大文件全量读入内存。"""
+    if root.is_symlink() or not root.is_dir():
+        return None
+    parts = clean_rel.split("/")
+    try:
+        parent_fd = _open_dir_nofollow(root, parts[:-1], create=False)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    try:
+        try:
+            fd = os.open(parts[-1], _READ_FLAGS, dir_fd=parent_fd)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.EISDIR):
+                return None
+            raise
+    finally:
+        os.close(parent_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        digest = hashlib.sha256()
+        total = 0
+        with os.fdopen(fd, "rb") as stream:
+            fd = -1
+            while True:
+                chunk = stream.read(_MERGE_STREAM_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total += len(chunk)
+                digest.update(chunk)
+        return digest.hexdigest(), total
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _count_workspace_usage_sync(root: Path) -> tuple[int, int]:
+    """扫描当前工作区已有常规文件数与总字节数（仅 stat 元数据，零正文内存读取）。"""
+    if root.is_symlink() or not root.is_dir():
+        return 0, 0
+    ws_root = root.resolve()
+    files_cnt = 0
+    bytes_sum = 0
+    for dirpath, dirnames, filenames in os.walk(ws_root, followlinks=False):
+        dirnames[:] = [
+            d
+            for d in sorted(dirnames)
+            if not d.startswith(".yp-") and d != ".pydantic-ai-harness" and not os.path.islink(os.path.join(dirpath, d))
+        ]
+        for fname in sorted(filenames):
+            if fname.startswith(".yp-"):
+                continue
+            full = Path(dirpath) / fname
+            if full.is_symlink():
+                continue
+            with suppress(OSError):
+                st = full.lstat()
+                if stat.S_ISREG(st.st_mode):
+                    files_cnt += 1
+                    bytes_sum += int(st.st_size)
+    return files_cnt, bytes_sum
+
+
+@dataclass(frozen=True, slots=True)
+class _StagedDeliverableFile:
+    rel_path: str
+    sha256: str
+    byte_size: int
+    staged_name: str
+
+
+def _scan_child_changes_to_staging_sync(
+    child_dir: Path,
+    staging_dir_fd: int,
+    allowed_rels: set[str],
+) -> tuple[dict[str, dict[str, int | str]], list[_StagedDeliverableFile], set[str]]:
+    """流式扫描子工作区已声明变更并以 64KiB 分块拷贝至父工作区同卷 staging 目录（零全文件 bytes 驻留内存）。"""
     if child_dir.is_symlink() or not child_dir.is_dir():
-        return {}, []
+        return {}, [], set()
     child_root = child_dir.resolve()
     manifest = _load_fork_manifest_sync(child_root)
-    changes: list[tuple[str, str, bytes]] = []
+    staged: list[_StagedDeliverableFile] = []
+    seen_other_changed: set[str] = set()
+    seq = 0
     for dirpath, dirnames, filenames in os.walk(child_root, followlinks=False):
         dirnames[:] = [
             d
@@ -939,103 +1366,1041 @@ def _scan_child_changes_sync(child_dir: Path) -> tuple[dict[str, dict[str, int |
                 clean_rel = normalize_workspace_relpath(rel, allow_root=False, strip_prefix=False)
             except ValueError:
                 continue
-            loaded = _read_file_hash_and_bytes_sync(child_root, clean_rel)
+            loaded = _stream_file_hash_and_size_sync(child_root, clean_rel)
             if loaded is None:
                 continue
-            sha_hex, data = loaded
+            sha_hex, byte_size = loaded
             base_entry = manifest.get(clean_rel)
             if base_entry is not None and base_entry.get("sha256") == sha_hex:
                 continue
-            changes.append((clean_rel, sha_hex, data))
-    return manifest, changes
+            if clean_rel not in allowed_rels:
+                seen_other_changed.add(clean_rel)
+                continue
+            parts = clean_rel.split("/")
+            src_parent_fd = _open_dir_nofollow(child_root, parts[:-1], create=False)
+            try:
+                src_fd = os.open(parts[-1], _READ_FLAGS, dir_fd=src_parent_fd)
+            finally:
+                os.close(src_parent_fd)
+            try:
+                seq += 1
+                staged_name = f"child-{seq:04d}-{uuid4().hex[:8]}.part"
+                dst_fd = os.open(staged_name, _WRITE_EXCL_FLAGS, 0o644, dir_fd=staging_dir_fd)
+                try:
+                    copied_sha, copied_size = _copy_fd_with_reflink_sync(src_fd, dst_fd)
+                    os.fchmod(dst_fd, 0o644)
+                finally:
+                    os.close(dst_fd)
+                if copied_sha != sha_hex or copied_size != byte_size:
+                    with suppress(OSError):
+                        os.unlink(staged_name, dir_fd=staging_dir_fd)
+                    raise BlobIntegrityError(f"子工作区文件 {clean_rel} 暂存期间发生并发漂移")
+                staged.append(
+                    _StagedDeliverableFile(
+                        rel_path=clean_rel,
+                        sha256=copied_sha,
+                        byte_size=copied_size,
+                        staged_name=staged_name,
+                    )
+                )
+            finally:
+                os.close(src_fd)
+    return manifest, staged, seen_other_changed
 
 
-async def sync_isolated_workspace_to_parent(
+async def _stream_verified_deliverable_blob_to_staging(
+    blob: CommittedDeliverableBlob,
     *,
+    staging_dir: Path,
+    staged_name: str,
+    max_bytes: int,
+    artifact_settings: ArtifactStorageSettings | None = None,
+) -> _StagedDeliverableFile:
+    """以 64KiB 有界内存块从不可变对象存储流式写入同卷临时文件，同时增量核验 byte_size 与 SHA-256。"""
+    expected_size = int(blob.byte_size)
+    if expected_size <= 0 or expected_size > max_bytes:
+        raise BlobIntegrityError(f"交付物 {blob.source_path} 大小超出允许范围（{expected_size} B）")
+    stream = await open_blob_stream(
+        blob.storage_key,
+        chunk_size=_MERGE_STREAM_CHUNK_BYTES,
+        expected_sha256=blob.sha256,
+        expected_size=expected_size,
+        max_bytes=max_bytes,
+        settings=artifact_settings,
+    )
+    staged_path = staging_dir / staged_name
+    digest = hashlib.sha256()
+    total = 0
+    aclose = getattr(stream.chunks, "aclose", None)
+
+    def _open_staged():
+        fd = os.open(str(staged_path), _WRITE_EXCL_FLAGS, 0o644)
+        return os.fdopen(fd, "wb")
+
+    out_stream = await asyncio.to_thread(_open_staged)
+    try:
+        async for chunk in stream.chunks:
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > max_bytes or total > expected_size:
+                raise BlobIntegrityError(f"交付物 {blob.source_path} 流式字节数超出预期")
+            digest.update(chunk)
+            await asyncio.to_thread(out_stream.write, chunk)
+        await asyncio.to_thread(out_stream.flush)
+    except BaseException:
+        with suppress(Exception):
+            await asyncio.to_thread(out_stream.close)
+        await asyncio.to_thread(staged_path.unlink, True)
+        raise
+    finally:
+        with suppress(Exception):
+            await asyncio.to_thread(out_stream.close)
+        if callable(aclose):
+            with suppress(Exception):
+                await aclose()
+    if total != expected_size or digest.hexdigest() != blob.sha256:
+        await asyncio.to_thread(staged_path.unlink, True)
+        raise BlobIntegrityError(f"交付物 {blob.source_path} 流式摘要与已提交 SHA-256 不一致")
+    return _StagedDeliverableFile(
+        rel_path=blob.source_path,
+        sha256=blob.sha256,
+        byte_size=total,
+        staged_name=staged_name,
+    )
+
+
+async def _commit_staged_entries_to_parent_workspace(
+    *,
+    run_id: str,
+    parent_run_id: str | None,
+    parent_scope_key: str,
+    parent_dir: Path,
+    child_dir: Path | None,
+    staging_dir_name: str,
+    thread_id: str,
+    lock_registry: WorkspacePathLockRegistry,
+    manifest: dict[str, dict[str, int | str]],
+    staged_entries: Sequence[_StagedDeliverableFile],
+    skipped: Sequence[str],
+    artifact_ids: Sequence[str] = (),
+    conflict_policy: Literal["save_conflict_copy", "reject"] = "save_conflict_copy",
+    expected_parent_base_version: int | None = None,
+    max_workspace_bytes: int = MAX_WORKSPACE_BYTES,
+    max_workspace_files: int = MAX_WORKSPACE_FILES,
+) -> IsolatedWorkspaceCommitResult:
+    """将已核验落盘的同卷临时文件清单在父工作区排他锁下原子 os.replace 合入父目录（峰值内存 O(chunk_size)）。"""
+    if not staged_entries:
+        return IsolatedWorkspaceCommitResult(
+            run_id=run_id,
+            parent_run_id=parent_run_id,
+            committed_paths=(),
+            conflict_paths=(),
+            skipped_paths=tuple(sorted(set(skipped))),
+            committed=False,
+            artifact_ids=tuple(artifact_ids),
+            merge_status="merged",
+        )
+
+    safe_tag = _CONFLICT_TAG_RE.sub("", thread_id)[:8] or "sub"
+    lock_paths: list[str] = ["__workspace_commit__"]
+    for entry in staged_entries:
+        lock_paths.append(entry.rel_path)
+        lock_paths.append(f"output/conflict-{safe_tag}/{entry.rel_path}")
+
+    updated_manifest = dict(manifest)
+
+    async with lock_registry.acquire_many(parent_scope_key, lock_paths):
+
+        def _commit_all() -> tuple[list[str], list[tuple[str, str]], int, str, bool]:
+            parent_root = _ensure_workspace_root_sync(parent_dir)
+            with _workspace_exclusive_flock(parent_root):
+                parent_meta = read_workspace_meta_sync(parent_root)
+                actual_version = _assert_expected_base_version(parent_meta, expected_parent_base_version)
+
+                # 第一阶段：流式哈希预分类所有候选文件，reject 模式下发现冲突立即原子中止、零写入父目录
+                planned: list[tuple[bool, _StagedDeliverableFile, str, tuple[str, int] | None]] = []
+                detected_conflicts: list[str] = []
+                for entry in staged_entries:
+                    rel = entry.rel_path
+                    conflict_rel = f"output/conflict-{safe_tag}/{rel}"
+                    parent_existing = _stream_file_hash_and_size_sync(parent_root, rel)
+                    base_entry = manifest.get(rel)
+                    if parent_existing is None:
+                        planned.append((True, entry, rel, None))
+                    else:
+                        parent_sha, _ = parent_existing
+                        if parent_sha == entry.sha256:
+                            planned.append((True, entry, rel, parent_existing))
+                        elif rel.startswith("output/") and base_entry is not None and base_entry.get("sha256") == parent_sha:
+                            planned.append((True, entry, rel, parent_existing))
+                        else:
+                            detected_conflicts.append(rel)
+                            conflict_existing = _stream_file_hash_and_size_sync(parent_root, conflict_rel)
+                            planned.append((False, entry, conflict_rel, conflict_existing))
+
+                if detected_conflicts and conflict_policy == "reject":
+                    raise WorkspaceOutputConflictError(
+                        f"隔离子工作区提交检测到 {len(detected_conflicts)} 个写写冲突：{', '.join(detected_conflicts[:5])}",
+                        conflict_paths=detected_conflicts,
+                    )
+
+                # 第二阶段：批次容量预检（任何单文件或整批合并超出工作区配额前零修改中止）
+                cur_files, cur_bytes = _count_workspace_usage_sync(parent_root)
+                net_add_files = 0
+                net_add_bytes = 0
+                for _is_clean, entry, _target_rel, target_existing in planned:
+                    if target_existing is None:
+                        net_add_files += 1
+                        net_add_bytes += entry.byte_size
+                    elif target_existing[0] != entry.sha256:
+                        net_add_bytes += entry.byte_size - int(target_existing[1])
+                if cur_files + net_add_files > max_workspace_files:
+                    raise WorkspaceQuotaExceededError(f"工作区文件总数超过上限（{max_workspace_files}）")
+                if cur_bytes + net_add_bytes > max_workspace_bytes:
+                    raise WorkspaceQuotaExceededError(f"工作区总容量超过上限（{max_workspace_bytes} B）")
+
+                # 第三阶段：同卷 O_NOFOLLOW 目录句柄下原子 os.replace 落位（零内存拷贝）
+                staging_fd = _open_dir_nofollow(parent_root, [staging_dir_name], create=False)
+                merged: list[str] = []
+                conflicts: list[tuple[str, str]] = []
+                mutated = False
+                try:
+                    for is_clean, entry, target_rel, target_existing in planned:
+                        if target_existing is None or target_existing[0] != entry.sha256:
+                            parts = target_rel.split("/")
+                            dst_parent_fd = _open_dir_nofollow(parent_root, parts[:-1], create=True)
+                            try:
+                                os.replace(
+                                    entry.staged_name,
+                                    parts[-1],
+                                    src_dir_fd=staging_fd,
+                                    dst_dir_fd=dst_parent_fd,
+                                )
+                                mutated = True
+                            finally:
+                                os.close(dst_parent_fd)
+                        if is_clean:
+                            merged.append(target_rel)
+                            updated_manifest[entry.rel_path] = {
+                                "size": entry.byte_size,
+                                "mtime_ns": 0,
+                                "sha256": entry.sha256,
+                            }
+                        else:
+                            conflicts.append((entry.rel_path, target_rel))
+                            logger.warning(
+                                "隔离子代理工作区显式提交检测到写写冲突，已另存冲突副本 parent_scope={} src={} conflict={}",
+                                parent_scope_key,
+                                entry.rel_path,
+                                target_rel,
+                            )
+                finally:
+                    os.close(staging_fd)
+
+                manifest_sha, output_paths = compute_workspace_manifest_sync(parent_root)
+                next_version = (actual_version + 1) if mutated else actual_version
+                if mutated:
+                    _write_workspace_meta_sync(
+                        parent_root,
+                        {
+                            "version": next_version,
+                            "node_id": parent_meta.get("node_id") or current_sandbox_node_id(),
+                            "manifest_sha256": manifest_sha,
+                            "output_paths": list(output_paths),
+                        },
+                    )
+                return merged, conflicts, next_version, manifest_sha, mutated
+
+        merged_paths, conflict_paths, parent_ver, parent_manifest, did_mutate = await asyncio.to_thread(_commit_all)
+
+    if did_mutate and merged_paths and child_dir is not None and child_dir.is_dir() and not child_dir.is_symlink():
+        with suppress(OSError):
+            await asyncio.to_thread(_write_fork_manifest_sync, child_dir.resolve(), updated_manifest)
+
+    return IsolatedWorkspaceCommitResult(
+        run_id=run_id,
+        parent_run_id=parent_run_id,
+        committed_paths=tuple(merged_paths),
+        conflict_paths=tuple(conflict_paths),
+        skipped_paths=tuple(sorted(set(skipped))),
+        parent_version=parent_ver,
+        parent_manifest_sha256=parent_manifest,
+        committed=bool(did_mutate and (merged_paths or conflict_paths)),
+        artifact_ids=tuple(artifact_ids),
+        merge_status="merged",
+    )
+
+
+def _prepare_merge_staging_dir_sync(parent_dir: Path) -> tuple[Path, str]:
+    parent_root = _ensure_workspace_root_sync(parent_dir)
+    staging_name = f".yp-merge-staging-{uuid4().hex[:16]}"
+    staging_fd = _open_dir_nofollow(parent_root, [staging_name], create=True)
+    os.close(staging_fd)
+    return parent_root / staging_name, staging_name
+
+
+def _cleanup_merge_staging_dir_sync(staging_dir: Path) -> None:
+    if staging_dir.exists() and not staging_dir.is_symlink():
+        shutil.rmtree(staging_dir, ignore_errors=True)
+
+
+async def commit_deliverable_blobs_to_parent_workspace(
+    *,
+    run_id: str,
+    parent_run_id: str | None,
+    parent_scope_key: str,
+    parent_dir: Path,
+    child_dir: Path | None,
+    thread_id: str,
+    lock_registry: WorkspacePathLockRegistry,
+    deliverables: Sequence[CommittedDeliverableBlob],
+    skipped_paths: Sequence[str] = (),
+    conflict_policy: Literal["save_conflict_copy", "reject"] = "save_conflict_copy",
+    expected_parent_base_version: int | None = None,
+    max_workspace_bytes: int = MAX_WORKSPACE_BYTES,
+    max_workspace_files: int = MAX_WORKSPACE_FILES,
+    artifact_settings: ArtifactStorageSettings | None = None,
+) -> IsolatedWorkspaceCommitResult:
+    """以子运行已提交的不可变 READY Artifact 对象存储为唯一真相源，流式核验 SHA-256 后原子落盘至父工作区。
+
+    - 严禁读取可变子工作区磁盘文件正文（仅在子目录仍存在时可选读取只读 `.yp-fork-manifest.json` 辅助三方冲突判定）。
+    - 即使子代理在暂存/发布后篡改或删除了工作区磁盘文件，父工作区仍只接收经 `artifact.sha256` 校验的不可变正式字节。
+    """
+    if not deliverables:
+        return IsolatedWorkspaceCommitResult(
+            run_id=run_id,
+            parent_run_id=parent_run_id,
+            committed_paths=(),
+            conflict_paths=(),
+            skipped_paths=tuple(sorted(set(skipped_paths))),
+            committed=False,
+            artifact_ids=(),
+            merge_status="merged",
+        )
+
+    normalized_blobs: list[CommittedDeliverableBlob] = []
+    skipped = list(skipped_paths)
+    seen_rels: set[str] = set()
+    batch_total_bytes = 0
+    for blob in deliverables:
+        try:
+            clean_rel = normalize_workspace_relpath(blob.source_path, allow_root=False, strip_prefix=True)
+        except ValueError:
+            skipped.append(blob.source_path)
+            continue
+        if clean_rel in seen_rels:
+            continue
+        seen_rels.add(clean_rel)
+        expected_size = int(blob.byte_size)
+        if expected_size <= 0 or expected_size > max_workspace_bytes:
+            raise BlobIntegrityError(f"交付物 {clean_rel} 大小超出允许范围（{expected_size} B）")
+        batch_total_bytes += expected_size
+        normalized_blobs.append(
+            CommittedDeliverableBlob(
+                artifact_id=blob.artifact_id,
+                source_path=clean_rel,
+                storage_key=blob.storage_key,
+                sha256=blob.sha256,
+                byte_size=expected_size,
+            )
+        )
+
+    if len(normalized_blobs) > max_workspace_files:
+        raise WorkspaceQuotaExceededError(f"单批交付文件数量超过工作区文件数上限（{max_workspace_files}）")
+    if batch_total_bytes > max_workspace_bytes:
+        raise WorkspaceQuotaExceededError(f"单批交付总大小超过工作区容量上限（{max_workspace_bytes} B）")
+    if not normalized_blobs:
+        return IsolatedWorkspaceCommitResult(
+            run_id=run_id,
+            parent_run_id=parent_run_id,
+            committed_paths=(),
+            conflict_paths=(),
+            skipped_paths=tuple(sorted(set(skipped))),
+            committed=False,
+            artifact_ids=(),
+            merge_status="merged",
+        )
+
+    manifest: dict[str, dict[str, int | str]] = {}
+    if child_dir is not None and child_dir.is_dir() and not child_dir.is_symlink():
+        manifest = await asyncio.to_thread(_load_fork_manifest_sync, child_dir.resolve())
+
+    staging_dir, staging_dir_name = await asyncio.to_thread(_prepare_merge_staging_dir_sync, parent_dir)
+    try:
+        staged_entries: list[_StagedDeliverableFile] = []
+        committed_artifact_ids: list[str] = []
+        for idx, blob in enumerate(normalized_blobs, start=1):
+            staged_entry = await _stream_verified_deliverable_blob_to_staging(
+                blob,
+                staging_dir=staging_dir,
+                staged_name=f"blob-{idx:04d}-{uuid4().hex[:8]}.part",
+                max_bytes=max_workspace_bytes,
+                artifact_settings=artifact_settings,
+            )
+            staged_entries.append(staged_entry)
+            committed_artifact_ids.append(blob.artifact_id)
+
+        return await _commit_staged_entries_to_parent_workspace(
+            run_id=run_id,
+            parent_run_id=parent_run_id,
+            parent_scope_key=parent_scope_key,
+            parent_dir=parent_dir,
+            child_dir=child_dir,
+            staging_dir_name=staging_dir_name,
+            thread_id=thread_id,
+            lock_registry=lock_registry,
+            manifest=manifest,
+            staged_entries=staged_entries,
+            skipped=skipped,
+            artifact_ids=committed_artifact_ids,
+            conflict_policy=conflict_policy,
+            expected_parent_base_version=expected_parent_base_version,
+            max_workspace_bytes=max_workspace_bytes,
+            max_workspace_files=max_workspace_files,
+        )
+    finally:
+        await asyncio.to_thread(_cleanup_merge_staging_dir_sync, staging_dir)
+
+
+async def commit_isolated_workspace_outputs_to_parent(
+    *,
+    run_id: str,
+    parent_run_id: str | None,
     parent_scope_key: str,
     parent_dir: Path,
     child_dir: Path,
     thread_id: str,
     lock_registry: WorkspacePathLockRegistry,
+    declared_output_paths: Sequence[str],
+    allowed_published_paths: Sequence[str] = (),
+    conflict_policy: Literal["save_conflict_copy", "reject"] = "save_conflict_copy",
+    expected_parent_base_version: int | None = None,
     max_workspace_bytes: int = MAX_WORKSPACE_BYTES,
     max_workspace_files: int = MAX_WORKSPACE_FILES,
-) -> WorkspaceSyncResult:
-    """将 isolated 子代理工作区相对 .yp-fork-manifest.json 的新增/变更文件原子回流至父工作区（写写冲突另存副本）。"""
-    manifest, changes = await asyncio.to_thread(_scan_child_changes_sync, child_dir)
-    if not changes:
-        return WorkspaceSyncResult(merged_paths=[], conflict_paths=[])
+    committed_deliverables: Sequence[CommittedDeliverableBlob] | None = None,
+    artifact_settings: ArtifactStorageSettings | None = None,
+) -> IsolatedWorkspaceCommitResult:
+    """显式将 isolated 子工作区已声明的有效交付输出经清单与冲突校验提交至父工作区。
 
-    merged: list[str] = []
-    conflicts: list[tuple[str, str]] = []
-    safe_tag = _CONFLICT_TAG_RE.sub("", thread_id)[:8] or "sub"
-    updated_manifest = dict(manifest)
+    - 若提供 `committed_deliverables`，直接走不可变对象存储流式核验路径（绝不读取可变子目录磁盘）。
+    - 严禁默认合并全目录差异：必须显式提供非空 `declared_output_paths`；空清单直接返回 0 提交。
+    - 仅允许提交位于 `output/...` 下的交付物或 `allowed_published_paths`（该运行通过 `present_files` 显式发布的产物路径）；
+      其余未声明临时文件或对父工作区继承文件的原地修改一律记入 `skipped_paths` 且禁止写回父目录。
+    - `conflict_policy="reject"` 在单把父工作区排他锁下先完成全量冲突预检，任一写写冲突直接抛 `WorkspaceOutputConflictError` 且零污染父目录。
+    - `conflict_policy="save_conflict_copy"` 将写写冲突另存至 `output/conflict-<tag>/<rel>`，绝不静默覆盖父工作区文件。
+    """
+    if committed_deliverables is not None:
+        return await commit_deliverable_blobs_to_parent_workspace(
+            run_id=run_id,
+            parent_run_id=parent_run_id,
+            parent_scope_key=parent_scope_key,
+            parent_dir=parent_dir,
+            child_dir=child_dir,
+            thread_id=thread_id,
+            lock_registry=lock_registry,
+            deliverables=committed_deliverables,
+            conflict_policy=conflict_policy,
+            expected_parent_base_version=expected_parent_base_version,
+            max_workspace_bytes=max_workspace_bytes,
+            max_workspace_files=max_workspace_files,
+            artifact_settings=artifact_settings,
+        )
 
-    for rel, child_sha, data in changes:
-        conflict_rel = f"output/conflict-{safe_tag}/{rel}"
-        async with lock_registry.acquire_many(parent_scope_key, (rel, conflict_rel)):
+    if not declared_output_paths:
+        return IsolatedWorkspaceCommitResult(
+            run_id=run_id,
+            parent_run_id=parent_run_id,
+            committed_paths=(),
+            conflict_paths=(),
+            skipped_paths=(),
+            committed=False,
+        )
 
-            def _apply_one() -> tuple[bool, str]:
-                parent_root = _ensure_workspace_root_sync(parent_dir)
-                parent_existing = _read_file_hash_and_bytes_sync(parent_root, rel)
-                base_entry = manifest.get(rel)
-                if parent_existing is None:
-                    _atomic_write_in_dir_sync(
-                        parent_root,
-                        rel,
-                        data,
-                        max_workspace_bytes=max_workspace_bytes,
-                        max_workspace_files=max_workspace_files,
+    normalized_allowed_published: set[str] = set()
+    for raw_pub in allowed_published_paths:
+        try:
+            normalized_allowed_published.add(normalize_workspace_relpath(raw_pub, allow_root=False, strip_prefix=True))
+        except ValueError:
+            continue
+
+    normalized_declared: set[str] = set()
+    skipped: list[str] = []
+    for raw_path in declared_output_paths:
+        clean = normalize_workspace_relpath(raw_path, allow_root=False, strip_prefix=True)
+        if clean.startswith("output/") or clean in normalized_allowed_published:
+            normalized_declared.add(clean)
+        else:
+            skipped.append(clean)
+
+    if not normalized_declared:
+        return IsolatedWorkspaceCommitResult(
+            run_id=run_id,
+            parent_run_id=parent_run_id,
+            committed_paths=(),
+            conflict_paths=(),
+            skipped_paths=tuple(sorted(set(skipped))),
+            committed=False,
+        )
+
+    staging_dir, staging_dir_name = await asyncio.to_thread(_prepare_merge_staging_dir_sync, parent_dir)
+    try:
+        def _stage_disk() -> tuple[dict[str, dict[str, int | str]], list[_StagedDeliverableFile], set[str]]:
+            parent_root = _ensure_workspace_root_sync(parent_dir)
+            s_fd = _open_dir_nofollow(parent_root, [staging_dir_name], create=False)
+            try:
+                return _scan_child_changes_to_staging_sync(child_dir, s_fd, normalized_declared)
+            finally:
+                os.close(s_fd)
+
+        manifest, staged_entries, other_changed = await asyncio.to_thread(_stage_disk)
+        skipped.extend(sorted(other_changed))
+        staged_rels = {item.rel_path for item in staged_entries}
+        for declared in sorted(normalized_declared):
+            if declared not in staged_rels:
+                skipped.append(declared)
+
+        return await _commit_staged_entries_to_parent_workspace(
+            run_id=run_id,
+            parent_run_id=parent_run_id,
+            parent_scope_key=parent_scope_key,
+            parent_dir=parent_dir,
+            child_dir=child_dir,
+            staging_dir_name=staging_dir_name,
+            thread_id=thread_id,
+            lock_registry=lock_registry,
+            manifest=manifest,
+            staged_entries=staged_entries,
+            skipped=skipped,
+            conflict_policy=conflict_policy,
+            expected_parent_base_version=expected_parent_base_version,
+            max_workspace_bytes=max_workspace_bytes,
+            max_workspace_files=max_workspace_files,
+        )
+    finally:
+        await asyncio.to_thread(_cleanup_merge_staging_dir_sync, staging_dir)
+
+
+class LocalWorkspaceStorageAdapter:
+    """面向本地 POSIX 目录（如 bwrap 或本地持久卷）的统一 WorkspaceStorage 适配器。"""
+
+    def __init__(
+        self,
+        *,
+        scope_key: str,
+        workspace_dir: Path,
+        inputs_dir: Path | None = None,
+        skills_dir: Path | None = None,
+        skill_mounts: Mapping[str, Path] | Sequence[SandboxSkillMount] = (),
+        workspace_readonly: bool = False,
+        max_workspace_bytes: int = MAX_WORKSPACE_BYTES,
+        max_workspace_files: int = MAX_WORKSPACE_FILES,
+        lock_registry: WorkspacePathLockRegistry | None = None,
+    ) -> None:
+        self._scope_key = scope_key
+        self.workspace_dir: Path | None = workspace_dir
+        self._inputs_dir = inputs_dir
+        self._skills_dir = skills_dir
+        if isinstance(skill_mounts, Mapping):
+            self._skill_mounts: dict[str, Path] = {k: v.resolve() for k, v in skill_mounts.items()}
+        else:
+            self._skill_mounts = {m.name: m.host_dir.resolve() for m in skill_mounts}
+        self._workspace_readonly = workspace_readonly
+        self._max_workspace_bytes = max(1, int(max_workspace_bytes))
+        self._max_workspace_files = max(1, int(max_workspace_files))
+        self._lock_registry = lock_registry or WorkspacePathLockRegistry()
+        self._posix = LocalPosixWorkspaceStorage(
+            scope_key=scope_key,
+            workspace_dir=workspace_dir,
+            max_workspace_bytes=self._max_workspace_bytes,
+            max_workspace_files=self._max_workspace_files,
+            lock_registry=self._lock_registry,
+        )
+
+    def _list_workspace_sync(self) -> list[SandboxFileEntry]:
+        if self.workspace_dir is None or self.workspace_dir.is_symlink() or not self.workspace_dir.is_dir():
+            return []
+        items: list[SandboxFileEntry] = []
+        base = self.workspace_dir.resolve()
+        for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+            dirnames[:] = [
+                d
+                for d in sorted(dirnames)
+                if not d.startswith(".yp-") and d != ".pydantic-ai-harness" and not (Path(dirpath) / d).is_symlink()
+            ]
+            for fname in sorted(filenames):
+                if fname.startswith(".yp-"):
+                    continue
+                full = Path(dirpath) / fname
+                if full.is_symlink():
+                    continue
+                try:
+                    st = full.lstat()
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    items.append(
+                        SandboxFileEntry(
+                            path=full.relative_to(base).as_posix(),
+                            byte_size=int(st.st_size),
+                            mtime_ns=int(st.st_mtime_ns),
+                        )
                     )
-                    return True, rel
-                parent_sha, _ = parent_existing
-                if parent_sha == child_sha:
-                    return True, rel
-                if base_entry is not None and base_entry.get("sha256") == parent_sha:
-                    _atomic_write_in_dir_sync(
-                        parent_root,
-                        rel,
-                        data,
-                        max_workspace_bytes=max_workspace_bytes,
-                        max_workspace_files=max_workspace_files,
-                    )
-                    return True, rel
-                _atomic_write_in_dir_sync(
-                    parent_root,
-                    conflict_rel,
-                    data,
-                    max_workspace_bytes=max_workspace_bytes,
-                    max_workspace_files=max_workspace_files,
-                )
-                return False, conflict_rel
+        return items
 
-            is_merged, target_rel = await asyncio.to_thread(_apply_one)
-            if is_merged:
-                merged.append(target_rel)
-                updated_manifest[rel] = {"size": len(data), "mtime_ns": 0, "sha256": child_sha}
+    def _list_inputs_sync(self) -> list[SandboxFileEntry]:
+        if self._inputs_dir is None or not self._inputs_dir.is_dir() or self._inputs_dir.is_symlink():
+            return []
+        items: list[SandboxFileEntry] = []
+        for entry in sorted(self._inputs_dir.iterdir(), key=lambda p: p.name):
+            if entry.name.startswith(".") or entry.is_symlink():
+                continue
+            try:
+                st = entry.lstat()
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                items.append(SandboxFileEntry(path=entry.name, byte_size=int(st.st_size), mtime_ns=int(st.st_mtime_ns)))
+        return items
+
+    def _list_skills_sync(self) -> list[SandboxFileEntry]:
+        by_path: dict[str, SandboxFileEntry] = {}
+        if self._skills_dir is not None and self._skills_dir.is_dir() and not self._skills_dir.is_symlink():
+            base = self._skills_dir.resolve()
+            for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+                dirnames[:] = [
+                    d for d in sorted(dirnames) if not d.startswith(".") and not (Path(dirpath) / d).is_symlink()
+                ]
+                for fname in sorted(filenames):
+                    if fname.startswith("."):
+                        continue
+                    full = Path(dirpath) / fname
+                    if full.is_symlink():
+                        continue
+                    try:
+                        st = full.lstat()
+                    except FileNotFoundError:
+                        continue
+                    if stat.S_ISREG(st.st_mode):
+                        rel = full.relative_to(base).as_posix()
+                        by_path[rel] = SandboxFileEntry(path=rel, byte_size=int(st.st_size), mtime_ns=int(st.st_mtime_ns))
+        for skill_name, mount_base in sorted(self._skill_mounts.items()):
+            if not mount_base.is_dir():
+                continue
+            for dirpath, dirnames, filenames in os.walk(mount_base, followlinks=False):
+                dirnames[:] = [
+                    d for d in sorted(dirnames) if not d.startswith(".") and not (Path(dirpath) / d).is_symlink()
+                ]
+                for fname in sorted(filenames):
+                    if fname.startswith("."):
+                        continue
+                    full = Path(dirpath) / fname
+                    if full.is_symlink():
+                        continue
+                    try:
+                        st = full.lstat()
+                    except FileNotFoundError:
+                        continue
+                    if stat.S_ISREG(st.st_mode):
+                        rel = f"{skill_name}/{full.relative_to(mount_base).as_posix()}"
+                        by_path[rel] = SandboxFileEntry(path=rel, byte_size=int(st.st_size), mtime_ns=int(st.st_mtime_ns))
+        return [by_path[k] for k in sorted(by_path)]
+
+    async def list_entries(self, root: StorageRoot = "workspace") -> list[SandboxFileEntry]:
+        if root == "workspace":
+            return await asyncio.to_thread(self._list_workspace_sync)
+        if root == "input":
+            return await asyncio.to_thread(self._list_inputs_sync)
+        if root == "skills":
+            return await asyncio.to_thread(self._list_skills_sync)
+        return []
+
+    async def stat_entry(self, root: StorageRoot, rel_path: str) -> tuple[bool, int | None] | None:
+        if root == "workspace":
+            try:
+                entry = await self._posix.stat(rel_path)
+                return (entry.is_dir, entry.size)
+            except (FileNotFoundError, ValueError):
+                return None
+
+        def _do() -> tuple[bool, int | None] | None:
+            if root == "skills":
+                parts = [p for p in rel_path.split("/") if p]
+                if parts and parts[0] in self._skill_mounts:
+                    mount_base = self._skill_mounts[parts[0]]
+                    sub = "/".join(parts[1:])
+                    entry = stat_local_skill_entry_sync(mount_base, parts[0], sub)
+                    if entry is not None:
+                        return (entry.is_dir, entry.size)
+                base = self._skills_dir
             else:
-                conflicts.append((rel, target_rel))
-                logger.warning(
-                    "隔离子代理工作区回流写写冲突，已另存冲突副本 parent_scope={} src={} conflict={}",
-                    parent_scope_key,
+                base = self._inputs_dir
+            if base is None or not base.is_dir() or base.is_symlink():
+                return None
+            resolved_base = base.resolve()
+            current = resolved_base
+            for part in rel_path.split("/"):
+                if not part or part in {".", ".."} or part.startswith(".yp-"):
+                    return None
+                candidate = current / part
+                if candidate.is_symlink():
+                    return None
+                current = candidate
+            if not current.exists():
+                return None
+            resolved = current.resolve()
+            if not resolved.is_relative_to(resolved_base) or resolved == resolved_base:
+                return None
+            if current.is_dir():
+                return (True, None)
+            if current.is_file():
+                return (False, int(current.lstat().st_size))
+            return None
+
+        return await asyncio.to_thread(_do)
+
+    async def read_bytes(
+        self,
+        rel_path: str,
+        *,
+        root: StorageRoot = "workspace",
+        max_bytes: int | None = None,
+    ) -> bytes:
+        if root == "workspace":
+            return await self._posix.read_bytes(rel_path, max_bytes=max_bytes)
+
+        def _do() -> bytes:
+            if root == "input":
+                clean = validate_input_filename(rel_path)
+                if self._inputs_dir is None:
+                    raise FileNotFoundError(f"输入文件不存在：{clean}")
+                base = self._inputs_dir.resolve()
+                target = base / clean
+                if target.is_symlink():
+                    raise ValueError("不允许读取符号链接输入文件")
+                resolved = target.resolve()
+                if not resolved.is_relative_to(base) or resolved == base or not resolved.is_file():
+                    raise FileNotFoundError(f"输入文件不存在：{clean}")
+                data = resolved.read_bytes()
+            else:
+                clean = validate_skill_relpath(rel_path)
+                parts = clean.split("/", 1)
+                if len(parts) == 2 and parts[0] in self._skill_mounts:
+                    leaf_fd, _ = open_local_skill_file_sync(
+                        self._skill_mounts[parts[0]],
+                        parts[0],
+                        parts[1],
+                        max_bytes=max_bytes,
+                    )
+                    with os.fdopen(leaf_fd, "rb") as stream:
+                        return stream.read()
+                if self._skills_dir is None:
+                    raise FileNotFoundError(f"技能文件不存在：{rel_path}")
+                base = self._skills_dir.resolve()
+                current = base
+                for part in clean.split("/"):
+                    candidate = current / part
+                    if candidate.is_symlink():
+                        raise ValueError("不允许访问或写入符号链接技能路径")
+                    current = candidate
+                resolved = current.resolve()
+                if not resolved.is_relative_to(base) or resolved == base or not resolved.is_file():
+                    raise FileNotFoundError(f"技能文件不存在：{rel_path}")
+                data = resolved.read_bytes()
+            if max_bytes is not None and len(data) > max_bytes:
+                raise ValueError(f"文件超过大小上限（{max_bytes} B）：{rel_path}")
+            return data
+
+        return await asyncio.to_thread(_do)
+
+    async def copy_file_to_local(
+        self,
+        rel_path: str,
+        dest: Path,
+        *,
+        root: StorageRoot = "workspace",
+        max_bytes: int | None = None,
+    ) -> int:
+        if root == "workspace":
+            async with self._posix.open_readable_file(rel_path, max_bytes=max_bytes) as src_path:
+                await asyncio.to_thread(shutil.copyfile, src_path, dest)
+                return int((await asyncio.to_thread(dest.stat)).st_size)
+        data = await self.read_bytes(rel_path, root=root, max_bytes=max_bytes)
+        await asyncio.to_thread(dest.write_bytes, data)
+        return len(data)
+
+    async def write_bytes(
+        self,
+        rel_path: str,
+        data: bytes,
+        *,
+        append: bool = False,
+        expected_base_version: int | None = None,
+    ) -> int:
+        if self._workspace_readonly:
+            raise PermissionError("当前沙箱工作区为只读模式，禁止写入")
+        if append:
+            try:
+                existing = await self._posix.read_bytes(rel_path)
+            except FileNotFoundError:
+                existing = b""
+            data = existing + data
+        return await self._posix.write_bytes(rel_path, data, expected_base_version=expected_base_version)
+
+    async def make_dir(self, rel_path: str) -> None:
+        if self._workspace_readonly:
+            raise PermissionError("当前沙箱工作区为只读模式，禁止写入")
+        await self._posix.make_dir(rel_path)
+
+    async def delete_file(self, rel_path: str, *, expected_base_version: int | None = None) -> None:
+        if self._workspace_readonly:
+            raise PermissionError("当前沙箱工作区为只读模式，禁止写入")
+        await self._posix.remove(rel_path, expected_base_version=expected_base_version)
+
+    async def move_file(
+        self,
+        src_rel_path: str,
+        dst_rel_path: str,
+        *,
+        overwrite: bool = False,
+        expected_base_version: int | None = None,
+    ) -> int:
+        if self._workspace_readonly:
+            raise PermissionError("当前沙箱工作区为只读模式，禁止写入")
+        return await self._posix.move(
+            src_rel_path,
+            dst_rel_path,
+            overwrite=overwrite,
+            expected_base_version=expected_base_version,
+        )
+
+    async def write_input_file(self, filename: str, data: bytes) -> int:
+        clean = validate_input_filename(filename)
+        if self._inputs_dir is None:
+            raise ValueError("当前本地存储适配器未配置 /input 目录")
+
+        def _do() -> int:
+            assert self._inputs_dir is not None
+            self._inputs_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+            target = self._inputs_dir / clean
+            if target.is_symlink():
+                raise ValueError("不允许写入符号链接输入文件")
+            if target.exists():
+                with suppress(OSError):
+                    os.chmod(target, 0o600)
+                target.unlink(missing_ok=True)
+            target.write_bytes(data)
+            os.chmod(target, 0o444)
+            return len(data)
+
+        return await asyncio.to_thread(_do)
+
+    async def delete_input_file(self, filename: str) -> None:
+        clean = validate_input_filename(filename)
+        if self._inputs_dir is None:
+            return
+
+        def _do() -> None:
+            assert self._inputs_dir is not None
+            target = self._inputs_dir / clean
+            if target.exists() or target.is_symlink():
+                with suppress(OSError):
+                    os.chmod(target, 0o600)
+                target.unlink(missing_ok=True)
+
+        await asyncio.to_thread(_do)
+
+    async def write_skill_file(self, rel_path: str, data: bytes) -> int:
+        clean = validate_skill_relpath(rel_path)
+        if self._skills_dir is None:
+            raise ValueError("当前本地存储适配器未配置 /skills 目录")
+
+        def _do() -> int:
+            assert self._skills_dir is not None
+            self._skills_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+            base = self._skills_dir.resolve()
+            current = base
+            for part in clean.split("/"):
+                candidate = current / part
+                if candidate.is_symlink():
+                    raise ValueError("不允许访问或写入符号链接技能路径")
+                current = candidate
+            resolved = current.resolve()
+            if not resolved.is_relative_to(base) or resolved == base:
+                raise ValueError("目标路径超出 /skills 允许边界")
+            resolved.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+            if resolved.exists():
+                with suppress(OSError):
+                    os.chmod(resolved, 0o600)
+                resolved.unlink(missing_ok=True)
+            resolved.write_bytes(data)
+            os.chmod(resolved, 0o444)
+            return len(data)
+
+        return await asyncio.to_thread(_do)
+
+    async def delete_skill_file(self, rel_path: str) -> None:
+        clean = validate_skill_relpath(rel_path)
+        if self._skills_dir is None:
+            return
+
+        def _do() -> None:
+            assert self._skills_dir is not None
+            base = self._skills_dir.resolve()
+            target = base / clean
+            if target.exists() or target.is_symlink():
+                with suppress(OSError):
+                    os.chmod(target, 0o600)
+                target.unlink(missing_ok=True)
+            parent = target.parent
+            while parent != base and parent.is_relative_to(base):
+                try:
+                    parent.rmdir()
+                except OSError:
+                    break
+                parent = parent.parent
+
+        await asyncio.to_thread(_do)
+
+    async def export_snapshot_tar_to_file(self, dest: Path) -> int:
+        def _do() -> int:
+            if self.workspace_dir is None or not self.workspace_dir.is_dir():
+                return 0
+            base = self.workspace_dir.resolve()
+            count = 0
+            total = 0
+            with tarfile.open(dest, "w:gz") as archive:
+                for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+                    dirnames[:] = [
+                        d
+                        for d in sorted(dirnames)
+                        if not d.startswith(".yp-") and not (Path(dirpath) / d).is_symlink()
+                    ]
+                    for fname in sorted(filenames):
+                        if fname.startswith(".yp-"):
+                            continue
+                        full = Path(dirpath) / fname
+                        if full.is_symlink():
+                            continue
+                        rel = validate_sandbox_relpath(full.relative_to(base).as_posix())
+                        try:
+                            fd = os.open(full, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                        except OSError:
+                            continue
+                        try:
+                            st = os.fstat(fd)
+                            if not stat.S_ISREG(st.st_mode):
+                                continue
+                            count += 1
+                            total += int(st.st_size)
+                            if count > self._max_workspace_files or total > self._max_workspace_bytes:
+                                raise ValueError("工作区快照超过文件数量或容量上限")
+                            info = tarfile.TarInfo(name=rel)
+                            info.size = int(st.st_size)
+                            info.mode = 0o644
+                            with os.fdopen(fd, "rb") as stream:
+                                fd = -1
+                                archive.addfile(info, stream)
+                        finally:
+                            if fd >= 0:
+                                os.close(fd)
+            return int(dest.stat().st_size)
+
+        return await asyncio.to_thread(_do)
+
+    async def import_snapshot_tar_from_file(self, src: Path) -> None:
+        def _do() -> None:
+            if self.workspace_dir is None:
+                return
+            try:
+                if not src.is_file() or src.stat().st_size <= 0:
+                    return
+            except OSError:
+                return
+            ws_root = _ensure_workspace_root_sync(self.workspace_dir)
+            count = 0
+            total = 0
+            with tarfile.open(src, "r:gz") as archive:
+                for member in archive:
+                    if member.isdir():
+                        continue
+                    if not member.isfile() or member.issym() or member.islnk():
+                        raise ValueError(f"快照包含不允许的条目类型：{member.name}")
+                    raw_name = member.name
+                    while raw_name.startswith("./"):
+                        raw_name = raw_name[2:]
+                    if not raw_name or raw_name.startswith("/") or raw_name.startswith("\\"):
+                        raise ValueError(f"快照路径非法：{member.name}")
+                    clean = validate_sandbox_relpath(raw_name)
+                    if member.size < 0 or member.size > self._max_workspace_bytes:
+                        raise ValueError(f"快照文件体积非法：{clean}")
+                    count += 1
+                    if count > self._max_workspace_files:
+                        raise ValueError("工作区快照超过安全恢复容量上限")
+                    stream = archive.extractfile(member)
+                    if stream is None:
+                        continue
+                    data = stream.read(self._max_workspace_bytes - total + 1)
+                    total += len(data)
+                    if total > self._max_workspace_bytes:
+                        raise ValueError("工作区快照超过安全恢复容量上限")
+                    _atomic_write_in_dir_sync(
+                        ws_root,
+                        clean,
+                        data,
+                        max_workspace_bytes=self._max_workspace_bytes,
+                        max_workspace_files=self._max_workspace_files,
+                    )
+
+        await asyncio.to_thread(_do)
+
+    async def export_snapshot_tar(self) -> bytes:
+        def _do() -> bytes:
+            if self.workspace_dir is None or not self.workspace_dir.is_dir():
+                return build_safe_tar_gz({})
+            files: dict[str, bytes] = {}
+            for entry in self._list_workspace_sync():
+                files[entry.path] = (self.workspace_dir / entry.path).read_bytes()
+            return build_safe_tar_gz(files)
+
+        return await asyncio.to_thread(_do)
+
+    async def import_snapshot_tar(self, archive: bytes) -> None:
+        if not archive or self.workspace_dir is None:
+            return
+
+        def _do() -> None:
+            assert self.workspace_dir is not None
+            ws_root = _ensure_workspace_root_sync(self.workspace_dir)
+            for rel, content in extract_safe_tar_gz(archive).items():
+                _atomic_write_in_dir_sync(
+                    ws_root,
                     rel,
-                    target_rel,
+                    content,
+                    max_workspace_bytes=self._max_workspace_bytes,
+                    max_workspace_files=self._max_workspace_files,
                 )
 
-    if merged and child_dir.is_dir() and not child_dir.is_symlink():
-        with suppress(OSError):
-            await asyncio.to_thread(_write_fork_manifest_sync, child_dir.resolve(), updated_manifest)
-
-    return WorkspaceSyncResult(merged_paths=merged, conflict_paths=conflicts)
+        await asyncio.to_thread(_do)
 
 
 __all__ = [
     "FORK_MANIFEST_FILENAME",
+    "WORKSPACE_LOCK_FILENAME",
+    "WORKSPACE_META_FILENAME",
     "LocalPosixWorkspaceStorage",
+    "LocalWorkspaceStorageAdapter",
+    "StorageRoot",
     "WorkspacePathLockRegistry",
+    "WorkspaceStorage",
     "WorkspaceSyncResult",
+    "commit_deliverable_blobs_to_parent_workspace",
+    "commit_isolated_workspace_outputs_to_parent",
+    "compute_workspace_manifest_sync",
     "fork_workspace_from_parent",
     "list_local_skill_dir_sync",
     "open_local_skill_file_sync",
+    "read_workspace_meta_sync",
     "stat_local_skill_entry_sync",
-    "sync_isolated_workspace_to_parent",
+    "sync_workspace_meta_sync",
 ]

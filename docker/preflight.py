@@ -3,12 +3,14 @@
 # @Author  : yangyuexiong
 # @File    : preflight.py
 
-"""启动容器前校验生产密钥、S3 对象存储配置并确保目标存储桶就绪，不输出凭据。"""
+"""启动容器前校验生产密钥、S3 对象存储、数据库角色最小权限，并仅清理本实例命名空间临时文件。"""
 
+import asyncio
 import os
 from pathlib import Path
 import shutil
 import sys
+from typing import Literal
 from urllib.parse import urlsplit
 import urllib.request
 
@@ -16,8 +18,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from botocore.exceptions import BotoCoreError, ClientError  # noqa: E402
 from cryptography.fernet import Fernet  # noqa: E402
+from sqlalchemy.ext.asyncio import create_async_engine  # noqa: E402
 
 from app.core.config import get_config  # noqa: E402
+from app.core.settings import sanitize_worker_instance_id  # noqa: E402
+from app.db.session import PgRoleProbeResult, probe_pg_service_role  # noqa: E402
 from app.services.artifacts.blob import ensure_s3_bucket  # noqa: E402
 
 _WEAK_S3_CREDENTIALS = frozenset({"rustfsadmin", "minioadmin", "change-me", "changeme", "admin", "password"})
@@ -43,19 +48,69 @@ def _normalize_cors_origins(raw_origins) -> list[str]:
     return origins
 
 
-def _cleanup_stale_tmp_files(tmp_dir: Path | None = None) -> None:
-    """启动预检时安全清理持久化 /tmp 卷中可能残留的 yp-* 临时文件。"""
+def _cleanup_stale_tmp_files(
+    tmp_dir: Path | None = None,
+    *,
+    runtime_dir: Path | None = None,
+    instance_id: str | None = None,
+) -> list[Path]:
+    """仅清理当前实例拥有的命名空间内残留临时文件，绝不跨副本清理共享目录中的其他实例文件。"""
+    removed: list[Path] = []
+    resolved_runtime = runtime_dir
+    if resolved_runtime is None:
+        raw_rt = (os.environ.get("WORKER_RUNTIME_DIR") or "").strip()
+        if raw_rt:
+            resolved_runtime = Path(raw_rt)
+
+    resolved_instance = (instance_id or os.environ.get("WORKER_INSTANCE_ID") or "").strip()
+    if resolved_runtime is not None:
+        # 多副本保护：仅当明确绑定本实例身份时才清理 instance-<id>/tmp，绝不清扫整个共享 runtime_dir
+        if not resolved_instance:
+            return removed
+        safe_id = sanitize_worker_instance_id(resolved_instance)
+        own_tmp = resolved_runtime / f"instance-{safe_id}" / "tmp"
+        if own_tmp.is_dir():
+            for entry in own_tmp.iterdir():
+                try:
+                    if entry.is_symlink() or entry.is_file():
+                        entry.unlink(missing_ok=True)
+                        removed.append(entry)
+                    elif entry.is_dir():
+                        shutil.rmtree(entry, ignore_errors=True)
+                        removed.append(entry)
+                except OSError:
+                    pass
+        return removed
+
     root = tmp_dir if tmp_dir is not None else Path(os.environ.get("TMPDIR") or "/tmp")
     if not root.is_dir():
-        return
-    for entry in root.glob("yp-*"):
+        return removed
+    pattern = f"yp-{sanitize_worker_instance_id(resolved_instance)}-*" if resolved_instance else "yp-*"
+    for entry in root.glob(pattern):
         try:
             if entry.is_symlink() or entry.is_file():
                 entry.unlink(missing_ok=True)
+                removed.append(entry)
             elif entry.is_dir():
                 shutil.rmtree(entry, ignore_errors=True)
+                removed.append(entry)
         except OSError:
             pass
+    return removed
+
+
+async def verify_database_role(
+    database_url: str,
+    *,
+    service_role: Literal["migrate", "api", "worker"],
+) -> PgRoleProbeResult:
+    """复用 PostgreSQL 三角色最小权限探针，校验 migrate / api / worker 实际数据库身份。"""
+    engine = create_async_engine(database_url, pool_pre_ping=True)
+    try:
+        async with engine.connect() as conn:
+            return await probe_pg_service_role(conn, service_role=service_role)
+    finally:
+        await engine.dispose()
 
 
 def _validate_s3_storage(config) -> None:
@@ -87,15 +142,7 @@ def _validate_s3_storage(config) -> None:
 
 
 def main() -> None:
-    """
-    拒绝不完整的部署配置，并自动检查/创建对象存储桶。
-    检查项要求：
-    - 运行环境：使用 production 或 staging，并关闭 DEBUG
-    - JWT 密钥：长度至少 32 个字符，拒绝示例值
-    - 供应商凭据加密密钥：符合 Fernet 密钥格式
-    - 对象存储：配置有效的 S3 Bucket/Endpoint/凭据（拒绝 rustfsadmin 等弱密钥）并确保桶存在
-    - 独立沙箱：当部署要求启用沙箱时，检查 SANDBOX_SERVICE_URL 配置与 OpenSandbox 服务健康状态
-    """
+    """拒绝不完整的部署配置，校验对象存储桶与可选数据库角色权限，并仅清理本实例临时命名空间。"""
     config = get_config()
     if config.DEBUG or config.ENV_NAME not in {"production", "staging"}:
         raise SystemExit("部署容器要求 DEBUG=False，ENV 为 production 或 staging")
@@ -106,7 +153,25 @@ def main() -> None:
     except (ValueError, TypeError):
         raise SystemExit("部署必须配置有效的 CREDENTIAL_ENCRYPTION_KEY") from None
     _validate_s3_storage(config)
-    _cleanup_stale_tmp_files()
+
+    runtime_dir = Path(config.WORKER_RUNTIME_DIR) if config.WORKER_RUNTIME_DIR.strip() else None
+    instance_id = config.WORKER_INSTANCE_ID.strip() or (os.environ.get("HOSTNAME") or "").strip() or None
+    _cleanup_stale_tmp_files(runtime_dir=runtime_dir, instance_id=instance_id)
+
+    service_role = (os.getenv("YPOINT_SERVICE_ROLE") or "").strip().lower()
+    if service_role in {"migrate", "api", "worker"} and config.database_url.startswith("postgresql"):
+        try:
+            probe = asyncio.run(
+                asyncio.wait_for(
+                    verify_database_role(config.database_url, service_role=service_role),  # type: ignore[arg-type]
+                    timeout=10,
+                )
+            )
+        except Exception as exc:
+            raise SystemExit(f"数据库角色权限探针执行失败：{type(exc).__name__}") from None
+        if not probe.ok:
+            raise SystemExit("数据库角色权限不符合安全边界：" + "；".join(probe.violations))
+
     if os.getenv("YPOINT_SANDBOX_REQUIRED") == "1":
         service_url = (config.SANDBOX_SERVICE_URL or "").strip()
         if not service_url:

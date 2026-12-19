@@ -21,7 +21,7 @@ from app.core.credentials import decrypt_credentials
 from app.core.enums.mcp import McpAuthType, McpTransport, McpUserBindingMode
 from app.core.enums.run import RunCallFailure
 from app.core.settings import McpSettings
-from app.services.tools.execution import ToolNotSentError
+from app.services.tools.definitions import ToolNotSentError
 
 _SHARED_SSL_CONTEXT = ssl.create_default_context()
 _HEADER_NAME_RE = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]{1,64}")

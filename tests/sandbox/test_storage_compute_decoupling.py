@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
 from decimal import Decimal
 import hashlib
 import os
@@ -30,15 +29,16 @@ from app.models.sandbox import SandboxLease
 from app.models.session import AgentSession
 from app.services.artifacts.access import resolve_sandbox_input_artifacts
 from app.services.artifacts.blob import write_bytes_blob
-from app.services.runs.lifecycle import claim_run, create_run
-from app.services.sandbox.bwrap import LocalBwrapBackend
-from app.services.sandbox.contract import (
-    SandboxExecResult,
-    SandboxResourceSpec,
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.lifecycle import create_run
+from app.services.sandbox.backends.bwrap import LocalBwrapBackend
+from app.services.sandbox.compute import ComputeInstanceStatus, SandboxExecResult
+from app.services.sandbox.mounts import (
     SandboxSkillMount,
+    resolve_mount_plan,
     scope_workspace_subpath,
 )
-from app.services.sandbox.sessions import (
+from app.services.sandbox.lifecycle import (
     SandboxSessionManager,
     destroy_scope_sandbox,
     prune_local_tool_directories,
@@ -48,87 +48,97 @@ from app.services.sandbox.sessions import (
 from app.services.sandbox.storage import FORK_MANIFEST_FILENAME, LocalPosixWorkspaceStorage, WorkspacePathLockRegistry
 from app.services.sandbox.workspace import SandboxWorkspaceBackend, SandboxWorkspaceCapability, wrap_run_workspace
 from app.services.tools.builtin.workspace import move_workspace_file_tool, publish_workspace_output_deliverables
-from app.services.tools.registry import ToolContext
+from app.services.tools.bindings import ToolContext
 from tests.support.artifacts import InMemorySandboxFiles
 from tests.support.models import invoke_tool
 from tests.support.v2 import create_test_sqlite_engine
 
 
-class _CountingVolumeInstance(InMemorySandboxFiles):
-    def __init__(self, sandbox_id: str, workspace_dir: Path, registry: dict[str, "_CountingVolumeInstance"]) -> None:
-        super().__init__()
-        self.sandbox_id = sandbox_id
+class _CountingVolumeInstance:
+    def __init__(self, instance_id: str, workspace_dir: Path, registry: dict[str, "_CountingVolumeInstance"]) -> None:
+        self.instance_id = instance_id
         self.workspace_dir = workspace_dir
         self._registry = registry
         self.destroyed = False
         self.exec_commands: list[str] = []
 
-    async def exec_bash(
-        self,
-        command: str,
-        *,
-        cwd: str = "/workspace",
-        timeout_seconds: int,
-        env: dict[str, str] | None = None,
-    ) -> SandboxExecResult:
-        del cwd, timeout_seconds, env
-        self.exec_commands.append(command)
+    async def execute(self, request) -> SandboxExecResult:
+        self.exec_commands.append(request.source)
         return SandboxExecResult(
             exit_code=0,
-            stdout=f"ran:{command}",
+            stdout=f"ran:{request.source}",
             stderr="",
             stdout_truncated=False,
             stderr_truncated=False,
             duration_ms=1,
         )
 
-    async def renew(self, ttl_seconds: int) -> None:
-        del ttl_seconds
+    async def cancel(self, execution_id: str | None = None) -> bool:
+        del execution_id
+        return False
+
+    async def inspect(self) -> ComputeInstanceStatus:
+        return ComputeInstanceStatus(self.instance_id, "opensandbox", "stopped" if self.destroyed else "running")
 
     async def destroy(self) -> None:
         self.destroyed = True
-        self._registry.pop(self.sandbox_id, None)
+        self._registry.pop(self.instance_id, None)
 
 
 class _CountingVolumeBackend:
     backend_name = "opensandbox"
     supports_native_skill_mounts = True
     supports_persistent_workspace_volumes = True
+    supports_background_commands = True
 
     def __init__(self, ws_root: Path) -> None:
         self._ws_root = ws_root
         self._seq = 0
         self.create_calls: list[tuple[str, int | None]] = []
         self.instances: dict[str, _CountingVolumeInstance] = {}
+        self.storages: dict[str, InMemorySandboxFiles] = {}
 
     def resolve_workspace_host_dir(self, scope_key: str) -> Path:
         return self._ws_root / scope_workspace_subpath(scope_key)
 
-    async def create_session_sandbox(
-        self,
-        *,
-        scope_key: str,
-        ttl_seconds: int,
-        skill_mounts: Sequence[SandboxSkillMount] = (),
-        resource_spec: SandboxResourceSpec | None = None,
-        lease_id: int | None = None,
-    ) -> _CountingVolumeInstance:
-        del ttl_seconds, skill_mounts, resource_spec
+    @property
+    def capabilities(self):
+        from app.services.sandbox.mounts import BackendCapabilities
+
+        return BackendCapabilities(
+            backend_name=self.backend_name,
+            supports_readonly_workspace=True,
+            supports_readonly_input=True,
+            supports_network_deny=True,
+            supports_native_skill_mounts=True,
+            supports_persistent_workspace_volumes=True,
+            supports_background_commands=True,
+            supports_pid_isolation=True,
+            supports_resource_limits=True,
+        )
+
+    async def provision(self, mount_plan, identity=None, *, ttl_seconds: int = 1800) -> _CountingVolumeInstance:
+        del ttl_seconds
         self._seq += 1
         sid = f"sbx-cnt-{self._seq}"
-        ws_dir = self.resolve_workspace_host_dir(scope_key)
+        ws_dir = self.resolve_workspace_host_dir(mount_plan.scope_key)
         ws_dir.mkdir(parents=True, exist_ok=True)
         (ws_dir / "output").mkdir(parents=True, exist_ok=True)
         inst = _CountingVolumeInstance(sid, ws_dir, self.instances)
         self.instances[sid] = inst
-        self.create_calls.append((scope_key, lease_id))
+        self.storages[sid] = InMemorySandboxFiles(workspace_dir=ws_dir)
+        self.create_calls.append((mount_plan.scope_key, identity.lease_id if identity is not None else None))
         return inst
 
-    async def connect_session_sandbox(self, sandbox_id: str) -> _CountingVolumeInstance | None:
-        inst = self.instances.get(sandbox_id)
+    async def connect(self, instance_id: str) -> _CountingVolumeInstance | None:
+        inst = self.instances.get(instance_id)
         if inst is None or inst.destroyed:
             return None
         return inst
+
+    def open_workspace_storage(self, instance: _CountingVolumeInstance, *, scope_key=None, lock_registry=None) -> InMemorySandboxFiles:
+        del scope_key, lock_registry
+        return self.storages[instance.instance_id]
 
     async def aclose(self) -> None:
         return None
@@ -498,6 +508,7 @@ async def test_isolated_subagent_fork_from_parent_and_conflict_safe_merge(tmp_pa
         parent_ws = wrap_run_workspace(parent_backend)
         await parent_ws.write_bytes("/workspace/book/00-outline.md", b"# Parent Outline\n")
         await parent_ws.write_bytes("/workspace/book/shared.md", b"v0-baseline")
+        await parent_ws.write_bytes("/workspace/output/summary.md", b"v0-summary")
 
         child = await _create_run_in_session(
             sessions,
@@ -518,24 +529,38 @@ async def test_isolated_subagent_fork_from_parent_and_conflict_safe_merge(tmp_pa
         child_host_dir = ws_root / scope_workspace_subpath(child_scope.scope_key)
         assert (child_host_dir / FORK_MANIFEST_FILENAME).is_file()
 
-        # 子代理新增章节 + 改写 shared.md
-        await child_ws.write_bytes("/workspace/book/chapters/ch01.md", b"# Chapter 1\nDone")
-        await child_ws.write_bytes("/workspace/book/shared.md", b"v1-from-child")
+        # 子代理新增受控输出 + 改写 output/summary.md + 改写继承的 book/shared.md（不得污染父目录）
+        await child_ws.write_bytes("/workspace/output/ch01.md", b"# Chapter 1\nDone")
+        await child_ws.write_bytes("/workspace/output/summary.md", b"v1-from-child")
+        await child_ws.write_bytes("/workspace/book/shared.md", b"child-should-not-overwrite")
 
-        # 父代理在 fork 后同时改写了 shared.md（触发写写冲突）
-        await parent_ws.write_bytes("/workspace/book/shared.md", b"v1-from-parent")
+        # 父代理在 fork 后同时改写了 output/summary.md（触发写写冲突）
+        await parent_ws.write_bytes("/workspace/output/summary.md", b"v1-from-parent")
 
-        # 标记子代理 COMPLETED 并收尾回流
+        # 标记子代理 COMPLETED：close_run 绝不隐式自动回写父工作区，必须显式调用 commit_isolated_workspace_outputs
         async with sessions.begin() as db:
             child_row = await db.get(AgentRun, child.id)
             assert child_row is not None
             child_row.state = RunState.COMPLETED
         await manager.close_run(child.id)
+        assert not await parent_ws.exists("/workspace/output/ch01.md")
 
-        # 验证父工作区：新增章节自动合并，shared.md 未被静默覆盖，冲突副本落盘 /workspace/output/conflict-...
-        assert await parent_ws.read_bytes("/workspace/book/chapters/ch01.md") == b"# Chapter 1\nDone"
-        assert await parent_ws.read_bytes("/workspace/book/shared.md") == b"v1-from-parent"
-        conflict_path = f"/workspace/output/conflict-{child.thread_id[:8]}/book/shared.md"
+        commit_res = await manager.commit_isolated_workspace_outputs(
+            child.id,
+            parent.id,
+            sessions=sessions,
+            declared_output_paths=["output/ch01.md", "output/summary.md"],
+            settings=settings,
+        )
+        assert commit_res.committed is True
+        assert "output/ch01.md" in commit_res.committed_paths
+        assert "book/shared.md" in commit_res.skipped_paths
+
+        # 验证父工作区：新增输出显式合并，output/summary.md 未被静默覆盖、冲突副本落盘，继承的 book/shared.md 仍保持原值
+        assert await parent_ws.read_bytes("/workspace/output/ch01.md") == b"# Chapter 1\nDone"
+        assert await parent_ws.read_bytes("/workspace/output/summary.md") == b"v1-from-parent"
+        assert await parent_ws.read_bytes("/workspace/book/shared.md") == b"v0-baseline"
+        conflict_path = f"/workspace/output/conflict-{child.thread_id[:8]}/output/summary.md"
         assert await parent_ws.read_bytes(conflict_path) == b"v1-from-child"
         assert backend.create_calls == []
     finally:
@@ -547,25 +572,28 @@ async def test_isolated_subagent_fork_from_parent_and_conflict_safe_merge(tmp_pa
 async def test_bwrap_supports_persistent_workspace_volumes(tmp_path: Path) -> None:
     """LocalBwrapBackend 配置 workspace_dir 后支持持久化工作区子目录，实例销毁后工作区文件保留。"""
     ws_root = tmp_path / "bwrap-ws"
-    backend = LocalBwrapBackend(
-        CodeSandboxSettings(
-            backend="bwrap",
-            storage_dir=str(tmp_path / "bwrap-cache"),
-            workspace_dir=str(ws_root),
-        ),
-        allow_unsafe_fallback=True,
+    cs = CodeSandboxSettings(
+        backend="bwrap",
+        storage_dir=str(tmp_path / "bwrap-cache"),
+        workspace_dir=str(ws_root),
     )
+    backend = LocalBwrapBackend(cs, allow_unsafe_fallback=True)
     scope_key = "t1:u1:session:bwrap-persist"
     assert backend.supports_persistent_workspace_volumes is True
     expected_dir = ws_root / scope_workspace_subpath(scope_key)
     assert backend.resolve_workspace_host_dir(scope_key) == expected_dir
 
-    inst = await backend.create_session_sandbox(scope_key=scope_key, ttl_seconds=60, lease_id=42)
-    assert inst.workspace_dir == expected_dir
-    await inst.write_file("notes.txt", b"persist-me")
+    inst = await backend.provision(
+        resolve_mount_plan(tenant_id=1, scope_key=scope_key, workspace_mode="shared", settings=cs, backend_capabilities=backend.capabilities),
+        ttl_seconds=60,
+    )
+    storage = backend.open_workspace_storage(inst)
+    assert storage.workspace_dir == expected_dir
+    await storage.write_bytes("notes.txt", b"persist-me")
+    root_dir = inst._state.root_dir
     await inst.destroy()
 
-    assert not inst.root_dir.exists()
+    assert not root_dir.exists()
     assert (expected_dir / "notes.txt").read_bytes() == b"persist-me"
 
 

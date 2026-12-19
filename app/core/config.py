@@ -149,7 +149,21 @@ class BaseConfig(BaseSettings):
     WORKER_LOG_FILE: str = ".logs/worker.log"
     WORKER_LOG_MAX_BYTES: int = Field(default=50 * 1024 * 1024, gt=0, description="worker 日志文件容量上限，单位字节", examples=[52428800])
     WORKER_LOG_STDOUT: bool = Field(default=False, description="容器部署直接输出标准流，由容器日志驱动控制容量", examples=[True])
-    WORKER_HEALTH_FILE: str = Field(default="", description="当前 worker 心跳标识文件，留空不写入，容器探针逐进程核对", examples=["/tmp/y-point-worker-id"])
+    WORKER_HEALTH_FILE: str = Field(
+        default="",
+        description="当前 worker 健康标识文件显式覆盖路径（留空时若配置 WORKER_RUNTIME_DIR 则按实例自动隔离生成）",
+        examples=["/tmp/yp-worker-runtime/instance-worker-1/health.json"],
+    )
+    WORKER_RUNTIME_DIR: str = Field(
+        default="",
+        description="Worker 实例级隔离运行目录根路径（每个副本独立创建 instance-<id>/health.json、ready 与 tmp 命名空间）",
+        examples=["/tmp/yp-worker-runtime"],
+    )
+    WORKER_INSTANCE_ID: str = Field(
+        default="",
+        description="Worker 实例稳定身份标识（留空时依次取 HOSTNAME 或随机 UUID，用于隔离健康文件与清理命名空间）",
+        examples=["worker-replica-1"],
+    )
     WORKER_RUN_CONCURRENCY: int = Field(default=10, ge=1, description="单个 Worker 同时执行的对话运行上限", examples=[4, 1])
     WORKER_DRAIN_SECONDS: int = Field(default=75, ge=1, le=600, description="Worker 收到停机信号后等待存量任务自然排空的秒数", examples=[75])
     WORKER_HEARTBEAT_SECONDS: float = Field(
@@ -179,6 +193,48 @@ class BaseConfig(BaseSettings):
     )
     MAX_SUBAGENTS_PER_TURN: int = Field(default=24, ge=1, le=128, description="单个顶层主 Run 跨波次累计允许派生的子代理总数上限", examples=[24])
     MAX_SUBAGENTS_PER_SESSION_WINDOW: int = Field(default=48, ge=1, le=256, description="单次人类用户轮次窗口同会话累计子代理配额上限", examples=[48])
+    MAX_DELEGATION_DEPTH: int = Field(
+        default=2,
+        ge=1,
+        le=5,
+        description="任务监督树允许的最大子代理嵌套委派深度（1 表示仅主控可委派；默认 2 允许获授委派能力的子代理继续向下委派一级）",
+        examples=[2],
+    )
+    UNKNOWN_MODEL_CONTEXT_WINDOW: int = Field(
+        default=32768,
+        ge=2048,
+        le=2_000_000,
+        description="模型未显式声明且探测/标准目录均未知时的全系统统一保守上下文窗口基线（Token 数）",
+        examples=[32768],
+    )
+    RUN_DEFAULT_ROOT_MAX_TOTAL_ACTIONS: int = Field(
+        default=200,
+        ge=1,
+        le=100_000,
+        description="未单独指定根任务动作配额时的平台默认累计工具/子代理动作防失控熔断上限",
+        examples=[200, 500],
+    )
+    RUN_ROOT_MAX_TOTAL_ACTIONS: int | None = Field(
+        default=None,
+        ge=1,
+        le=100_000,
+        description="根任务跨子代理与跨重试累计工具/子代理动作预算上限；留空使用运行内默认上限",
+        examples=[200, None],
+    )
+    RUN_ROOT_MAX_MODEL_CALLS: int | None = Field(
+        default=None,
+        ge=1,
+        le=100_000,
+        description="根任务跨子代理与跨重试累计模型调用次数上限；留空表示不设根级模型调用次数封顶",
+        examples=[64, None],
+    )
+    RUN_ROOT_MAX_TOTAL_TOKENS: int | None = Field(
+        default=None,
+        ge=1,
+        le=100_000_000,
+        description="根任务跨子代理与跨重试累计 Token 消耗上限；留空表示不设根级 Token 封顶",
+        examples=[500000, None],
+    )
     STAGNATION_WINDOW_STEPS: int = Field(default=4, ge=2, le=50, description="语义停滞检测首次滑窗步数阈值", examples=[4])
     STAGNATION_STRIKE2_WINDOW_STEPS: int = Field(default=3, ge=2, le=50, description="语义停滞二次触发滑窗步数阈值", examples=[3])
     STAGNATION_ERROR_COLLISION_THRESHOLD: int = Field(default=3, ge=2, le=20, description="语义停滞同类错误连续碰撞次数阈值", examples=[3])
@@ -362,7 +418,12 @@ class BaseConfig(BaseSettings):
 
     MEMORY_ENABLED: bool = Field(default=True, description="是否启用多租户五维长期记忆子系统", examples=[True])
     MEMORY_RECALL_BUDGET_RATIO: float = Field(default=0.05, gt=0.0, le=1.0, description="单轮召回记忆占模型上下文窗口的动态预算比例", examples=[0.05])
-    MEMORY_DEFAULT_CONTEXT_WINDOW: int = Field(default=8192, gt=0, description="模型上下文窗口未知时用于计算记忆召回预算的保守默认窗口", examples=[8192])
+    MEMORY_DEFAULT_CONTEXT_WINDOW: int = Field(
+        default=32768,
+        gt=0,
+        description="模型上下文窗口未知时用于计算记忆召回预算的保守默认窗口（与全系统未知窗口基线对齐）",
+        examples=[32768],
+    )
     MEMORY_SEARCH_DEPTH: int = Field(default=8, ge=1, le=100, description="记忆双路 RRF 检索候选深度", examples=[8])
     MEMORY_INDEX_GENERATION: str = Field(default="g1", min_length=1, max_length=64, description="记忆检索派生投影当前索引代号", examples=["g1"])
     MEMORY_QUERY_TIMEOUT_SECONDS: float = Field(default=0.3, gt=0.0, le=30.0, description="在线召回检索超时秒数", examples=[0.3])
@@ -570,6 +631,12 @@ class BaseConfig(BaseSettings):
             max_map_items_per_call=self.MAX_MAP_ITEMS_PER_CALL,
             max_subagents_per_turn=self.MAX_SUBAGENTS_PER_TURN,
             max_subagents_per_session_window=self.MAX_SUBAGENTS_PER_SESSION_WINDOW,
+            max_delegation_depth=self.MAX_DELEGATION_DEPTH,
+            unknown_model_context_window=self.UNKNOWN_MODEL_CONTEXT_WINDOW,
+            default_root_max_total_actions=self.RUN_DEFAULT_ROOT_MAX_TOTAL_ACTIONS,
+            root_max_total_actions=self.RUN_ROOT_MAX_TOTAL_ACTIONS,
+            root_max_model_calls=self.RUN_ROOT_MAX_MODEL_CALLS,
+            root_max_total_tokens=self.RUN_ROOT_MAX_TOTAL_TOKENS,
             stagnation_window_steps=self.STAGNATION_WINDOW_STEPS,
             stagnation_strike2_window_steps=self.STAGNATION_STRIKE2_WINDOW_STEPS,
             stagnation_error_collision_threshold=self.STAGNATION_ERROR_COLLISION_THRESHOLD,
@@ -594,6 +661,8 @@ class BaseConfig(BaseSettings):
             maintenance_lease_seconds=self.WORKER_MAINTENANCE_LEASE_SECONDS,
             snapshot_retention_days=self.WORKER_SNAPSHOT_RETENTION_DAYS,
             snapshot_archive_to_s3=self.WORKER_SNAPSHOT_ARCHIVE_TO_S3,
+            runtime_dir=self.WORKER_RUNTIME_DIR,
+            instance_id=self.WORKER_INSTANCE_ID,
         )
 
     def to_automation_settings(self) -> AutomationSettings:

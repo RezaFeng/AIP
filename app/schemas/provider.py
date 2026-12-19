@@ -238,6 +238,11 @@ class ModelOut(BaseModel):
     availability_failure: str | None = Field(default=None, description="最近确认的模型访问故障", examples=[None])
     availability_checked_at: UtcDatetime | None = Field(default=None, description="最近模型访问状态核验时间（UTC）", examples=["2026-12-10T10:00:00Z"])
     context_window: int | None = Field(default=None, description="上下文窗口大小（Token 数）", examples=[131072])
+    probed_context_window: int | None = Field(
+        default=None,
+        description="最近一次上游探测自动识别的上下文窗口（Token 数）",
+        examples=[32768, None],
+    )
     standard_model: str | None = Field(
         default=None,
         description="手动映射的标准模型标识（如 openai:gpt-5）",
@@ -331,6 +336,11 @@ class DiscoveredModelOut(BaseModel):
     external_id: str = Field(description="上游返回的模型 ID", examples=["Qwen3-32B"])
     display_name: str = Field(description="建议的模型显示名称", examples=["Qwen3-32B"])
     inferred_kind: ModelKind = Field(default=ModelKind.CHAT, description="按名称推断的模态类别", examples=["chat"])
+    detected_context_window: int | None = Field(
+        default=None,
+        description="上游 /models 返回的上下文窗口长度（如 vLLM max_model_len）",
+        examples=[32768, None],
+    )
     already_added: bool = Field(description="该模型是否已录入目录", examples=[False])
 
 
@@ -354,6 +364,11 @@ class ConnectionTestOut(BaseModel):
     model_count: int | None = Field(default=None, description="上游返回的模型数量", examples=[3])
     models: list[str] = Field(default_factory=list, description="上游返回的模型 ID 列表", examples=[["Qwen3-32B"]])
     model_names: dict[str, str] = Field(default_factory=dict, description="上游提供的模型显示名称", examples=[{"Qwen3-32B": "Qwen3 32B"}])
+    model_context_windows: dict[str, int] = Field(
+        default_factory=dict,
+        description="上游返回的各模型上下文窗口大小（max_model_len / context_length）",
+        examples=[{"Qwen3-32B": 32768}],
+    )
     failure: Literal["authentication", "rate_limit", "model_list_unavailable", "timeout", "network", "upstream", "invalid_response"] | None = Field(
         default=None,
         description="连接失败原因",

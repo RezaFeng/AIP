@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from contextlib import suppress
 from datetime import datetime, timedelta
 from hashlib import sha256
 import json
@@ -12,16 +13,22 @@ from typing import Any
 from uuid import uuid4
 
 from loguru import logger
+from pydantic_ai.messages import ModelRequest, UserPromptPart
 from sqlalchemy import and_, exists, not_, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.core.context_budget import (
+    ContextBudgetExceededError,
+    MAX_RUN_INPUT_CHARS,
+    estimate_tokens,
+)
 from app.core.custom_exception import CustomException
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.model import ModelThinkingMode
 from app.core.enums.run import RunExecutionMode, RunState, RunTriggerSource
 from app.core.enums.tool import BuiltinCapability
-from app.core.settings import McpSettings, RunRuntimeSettings, WorkerSettings
+from app.core.settings import ArtifactStorageSettings, McpSettings, RunRuntimeSettings, WorkerSettings
 from app.core.tenant import system_cross_tenant_scope, tenant_scope
 from app.db.session import AsyncSessionLocal
 from app.models.agent import AgentConfig
@@ -29,6 +36,7 @@ from app.models.auth import Admin
 from app.models.base import shanghai_now
 from app.models.run import AgentRun
 from app.models.session import AgentSession, SessionInboxEvent
+from app.schemas.task_list import prepare_inherited_task_list
 from app.services.agents.service import (
     can_invoke_agent,
     ensure_user_default_agent,
@@ -38,30 +46,44 @@ from app.services.agents.service import (
     render_agent_prompt,
     resolve_direct_agent_workspace_mode,
 )
+from app.services.artifacts.context import link_existing_artifacts_to_run_message
+from app.services.artifacts.store import save_inbox_overflow_artifact
+from app.services.harness.context import assemble_model_request_context, compute_l1_goal_token_budget
+from app.services.harness.prompts import build_system_prompt
 from app.services.projects.service import get_owned_project_summary
-from app.services.runs.hooks import register_run_inbox_delivery_provider
-from app.services.runs.lifecycle import (
+from app.services.providers.dialects import resolve_model_capabilities
+from app.services.runtime.contracts import (
+    register_run_inbox_ack_provider,
+    register_run_inbox_delivery_provider,
+    register_run_state_listener,
+)
+from app.services.runtime.lifecycle import (
     TERMINAL_STATES,
     PostCommitSignals,
     RunConflictError,
     create_run,
     flush_post_commit_signals,
     pop_post_commit_signals,
+    queue_blackboard_revision,
     queue_run_notification,
     queue_worker_wakeup,
 )
-from app.services.runs.streaming.sse import bump_blackboard_revision
-from app.services.sessions.service import effective_session_model, validate_session_model
+from app.services.runtime.streaming.sse import bump_blackboard_revision
+from app.services.sessions.service import effective_session_model, is_delegated_subagent_run, validate_session_model
 from app.services.skills.bindings import snapshot_run_skills
-from app.services.tools.registry import snapshot_run_tools
+from app.services.tools.bindings import snapshot_run_tools
 
 SESSION_INBOX_WAKEUP_REASON = "session_inbox_due"
 INBOX_PLUGIN_NAME = "sessions_inbox"
 
 INBOX_STATE_PENDING = "pending"
 INBOX_STATE_CLAIMED = "claimed"
+INBOX_STATE_DISPATCHED = "dispatched"
 INBOX_STATE_CONSUMED = "consumed"
+INBOX_STATE_DEAD_LETTER = "dead_letter"
 INBOX_STATE_EXPIRED = "expired"
+
+INBOX_MAX_DELIVERY_ATTEMPTS = 3
 
 INBOX_SOURCE_SUBAGENT_TERMINAL = "subagent_terminal"
 INBOX_SOURCE_SUBAGENT_BLOCKED = "subagent_blocked"
@@ -71,7 +93,6 @@ INBOX_SOURCE_EXTERNAL_SIGNAL = "external_signal"
 INBOX_DEFAULT_COALESCE_SECONDS = 2.5
 INBOX_CLAIM_LEASE_SECONDS = WorkerSettings().job_lease_seconds
 INBOX_MAX_BATCH_SIZE = 50
-_MAX_ENVELOPE_CHARS = 28_000
 
 
 def _build_inbox_lease_token(worker_id: str) -> str:
@@ -106,9 +127,10 @@ async def enqueue_session_inbox_event(
     payload: Mapping[str, Any],
     space_id: str | None = None,
     coalesce_seconds: float = INBOX_DEFAULT_COALESCE_SECONDS,
+    source_cancel_epoch: int | None = None,
     now: datetime | None = None,
 ) -> SessionInboxEvent | None:
-    """幂等写入会话收件箱事件，并将同 thread_id 未消费 pending 事件的 due_at 微调至防抖窗末尾以合并唤醒。"""
+    """幂等写入会话收件箱事件，继承来源作用域 cancel_epoch 并严格按世代拦截旧取消墓碑前迟到投递。"""
     cleaned_sid = (session_id or "").strip()
     cleaned_tid = (thread_id or "").strip()
     cleaned_kind = (source_kind or "").strip()[:32]
@@ -119,21 +141,27 @@ async def enqueue_session_inbox_event(
         return None
 
     current_time = now or shanghai_now(naive=True)
-    if cleaned_kind in (INBOX_SOURCE_SUBAGENT_TERMINAL, INBOX_SOURCE_SUBAGENT_BLOCKED):
-        session_cancelled_at = await db.scalar(
-            select(AgentSession.cancelled_at).where(
-                AgentSession.id == cleaned_sid,
-                AgentSession.is_deleted == 0,
+    current_session_epoch = int(
+        (
+            await db.scalar(
+                select(AgentSession.cancel_epoch).where(
+                    AgentSession.id == cleaned_sid,
+                    AgentSession.is_deleted == 0,
+                )
             )
         )
-        if session_cancelled_at is not None:
-            origin_time: datetime | None = None
-            if cleaned_src_run is not None:
-                origin_time = await db.scalar(
-                    select(AgentRun.create_time).where(AgentRun.id == cleaned_src_run)
-                )
-            if (origin_time or current_time) <= session_cancelled_at:
-                return None
+        or 0
+    )
+    if source_cancel_epoch is not None:
+        effective_epoch = max(0, int(source_cancel_epoch))
+    elif cleaned_src_run is not None:
+        raw_src_epoch = await db.scalar(select(AgentRun.cancel_epoch).where(AgentRun.id == cleaned_src_run))
+        effective_epoch = int(raw_src_epoch) if raw_src_epoch is not None else current_session_epoch
+    else:
+        effective_epoch = current_session_epoch
+
+    if effective_epoch < current_session_epoch:
+        return None
 
     if cleaned_src_run is not None:
         existing = await db.scalar(
@@ -159,6 +187,7 @@ async def enqueue_session_inbox_event(
         payload=dict(payload),
         state=INBOX_STATE_PENDING,
         due_at=target_due,
+        cancel_epoch=effective_epoch,
         is_deleted=0,
         status=1,
     )
@@ -191,18 +220,26 @@ async def enqueue_session_inbox_event(
         .execution_options(synchronize_session=False)
     )
     queue_worker_wakeup(db, SESSION_INBOX_WAKEUP_REASON)
-    await bump_blackboard_revision(session_id=cleaned_sid)
+    queue_blackboard_revision(db, session_id=cleaned_sid)
     return event
 
 
 def format_inbox_event_summary(event: SessionInboxEvent) -> str:
-    """将单条收件箱事件格式化为人类与模型均易读的结构化摘要文本。"""
+    """将单条收件箱事件无损格式化为人类与模型均易读的结构化摘要文本（保留全文/交付物指针与 100% 交付物清单）。"""
     payload = event.payload if isinstance(event.payload, dict) else {}
     kind = event.source_kind
     src_id = event.source_run_id or str(payload.get("run_id") or "")
     label = str(payload.get("name") or payload.get("task") or payload.get("topic_title") or "后台任务").strip()
     state = str(payload.get("state") or "").strip()
-    preview = str(payload.get("answer_preview") or payload.get("summary") or payload.get("reason") or "").strip()
+    answer = str(
+        payload.get("answer")
+        or payload.get("answer_preview")
+        or payload.get("summary")
+        or payload.get("reason")
+        or ""
+    ).strip()
+    full_art_id = str(payload.get("full_output_artifact_id") or "").strip()
+    full_art_name = str(payload.get("full_output_filename") or "").strip()
     artifacts = payload.get("artifacts") if isinstance(payload.get("artifacts"), list) else []
 
     if kind == INBOX_SOURCE_SUBAGENT_TERMINAL:
@@ -217,12 +254,16 @@ def format_inbox_event_summary(event: SessionInboxEvent) -> str:
         header = f"[外部事件信号:{kind}] {label}" + (f" (run_id={src_id})" if src_id else "")
 
     lines = [header]
-    if preview:
-        lines.append(f"摘要：{preview[:1200]}")
+    if answer:
+        lines.append(f"答复内容：\n{answer}")
+    if full_art_id:
+        lines.append(
+            f"完整输出交付物：{full_art_name or full_art_id}（artifact_id={full_art_id}，可通过 /input/{full_art_name or full_art_id} 或产物读取接口查阅全文）"
+        )
     if artifacts:
         art_parts = [
             f"{a.get('filename', 'file')}(artifact_id={a.get('artifact_id', '')})"
-            for a in artifacts[:8]
+            for a in artifacts
             if isinstance(a, Mapping)
         ]
         if art_parts:
@@ -230,27 +271,197 @@ def format_inbox_event_summary(event: SessionInboxEvent) -> str:
     return "\n".join(lines)
 
 
-def format_inbox_wakeup_envelope(events: Sequence[SessionInboxEvent]) -> str:
-    """将同波次合并认领的多条收件箱事件封装为结构化续接信封，供自动派生的 reactive_wakeup 主运行直接消费。"""
-    lines = [
-        f"[系统反应式收件箱合并唤醒] 共收到 {len(events)} 条已到达的异步事件，请综合以下最新进展向用户汇报或推进后续计划：",
+def _inbox_wakeup_header_lines(count: int) -> list[str]:
+    return [
+        f"[系统反应式收件箱合并唤醒] 共收到 {count} 条已到达的异步事件，请综合以下最新进展向用户汇报或推进后续计划：",
         "",
     ]
+
+
+def _format_inbox_event_block(index: int, ev: SessionInboxEvent, *, include_raw_json: bool = True) -> str:
+    block_lines = [f"{index}. {format_inbox_event_summary(ev)}"]
+    if include_raw_json and ev.payload:
+        raw_json = json.dumps(ev.payload, ensure_ascii=False)
+        block_lines.append(f"   结构化载荷：{raw_json}")
+    return "\n".join(block_lines)
+
+
+def _format_compact_oversized_event_block(
+    index: int,
+    ev: SessionInboxEvent,
+    *,
+    max_block_chars: int,
+    max_block_tokens: int | None = None,
+    overflow_ref: Mapping[str, Any] | None = None,
+) -> str:
+    """当首条事件自身超出单次运行输入字符或 Token 预算时，生成携带完整落盘产物引用的紧凑信封块并严格压入双预算上限。"""
+    eff_max_chars = max(32, int(max_block_chars))
+    eff_max_tokens = max(24, int(max_block_tokens)) if max_block_tokens is not None and max_block_tokens > 0 else None
+
+    def _fits(candidate: str) -> bool:
+        if len(candidate) > eff_max_chars:
+            return False
+        if eff_max_tokens is not None and estimate_tokens(candidate) > eff_max_tokens:
+            return False
+        return True
+
+    def _shrink_to_limits(text: str) -> str:
+        cur = text[:eff_max_chars]
+        if eff_max_tokens is None:
+            return cur
+        while cur and estimate_tokens(cur) > eff_max_tokens:
+            excess_ratio = eff_max_tokens / max(1, estimate_tokens(cur))
+            next_len = min(len(cur) - 1, max(1, int(len(cur) * excess_ratio * 0.90)))
+            cur = cur[:next_len]
+        return cur
+
+    overflow_line: str | None = None
+    if overflow_ref is not None and overflow_ref.get("artifact_id"):
+        o_id = str(overflow_ref["artifact_id"])
+        o_name = str(overflow_ref.get("filename") or f"inbox-event-{ev.id[:12]}.md")
+        overflow_line = f"完整事件载荷已无损落盘：{o_name}（artifact_id={o_id}，可通过 /input/{o_name} 或产物读取接口查阅全文）"
+    elif getattr(ev, "overflow_artifact_id", None):
+        o_id = str(ev.overflow_artifact_id)
+        o_name = f"inbox-event-{ev.id[:12]}.md"
+        overflow_line = f"完整事件载荷已无损落盘：{o_name}（artifact_id={o_id}，可通过 /input/{o_name} 或产物读取接口查阅全文）"
+
+    if overflow_line is None:
+        without_raw = _format_inbox_event_block(index, ev, include_raw_json=False)
+        if _fits(without_raw):
+            return without_raw
+
+    payload = ev.payload if isinstance(ev.payload, dict) else {}
+    summary_lines = format_inbox_event_summary(ev).splitlines()
+    header = summary_lines[0] if summary_lines else f"[外部事件信号:{ev.source_kind}]"
+    pointer_lines = [
+        line
+        for line in summary_lines[1:]
+        if line.startswith(("完整输出交付物：", "产出交付物："))
+    ]
+    if overflow_line and overflow_line not in pointer_lines:
+        pointer_lines.insert(0, overflow_line)
+
+    base_parts = [f"{index}. {header}", *pointer_lines]
+    base_text = "\n".join(base_parts)
+    if not _fits(base_text):
+        # 优先保证 artifact_id 引用指针不被截断
+        compact_header = f"{index}. {header[:96]}"
+        min_parts = [compact_header, *(pointer_lines[:2])]
+        min_text = "\n".join(min_parts)
+        return _shrink_to_limits(min_text)
+
+    answer = str(
+        payload.get("answer")
+        or payload.get("answer_preview")
+        or payload.get("summary")
+        or payload.get("reason")
+        or ""
+    ).strip()
+    if not answer:
+        return base_text
+
+    notice = "\n...[单条事件正文超出当前模型窗口预算，完整内容已无损落盘，请按上述交付物指针查阅全文]...\n"
+    prefix = "答复内容：\n"
+    upper_chars = min(eff_max_chars - len(base_text), len(answer) + len(prefix) + len(notice) + 2)
+    if upper_chars <= len(prefix) + len(notice) + 16:
+        return base_text
+
+    lo, hi = 16, max(16, min(len(answer), upper_chars - len(prefix) - len(notice) - 2))
+    best = base_text
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        head_len = mid // 2
+        tail_len = mid - head_len
+        compacted_answer = f"{answer[:head_len]}{notice}{answer[-tail_len:]}" if tail_len > 0 else answer[:head_len]
+        cand = "\n".join([f"{index}. {header}", f"{prefix}{compacted_answer}", *pointer_lines])
+        if _fits(cand):
+            best = cand
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best
+
+
+def format_inbox_wakeup_envelope(events: Sequence[SessionInboxEvent]) -> str:
+    """将同波次合并认领的多条收件箱事件无损封装为结构化续接信封，严禁半截破坏 JSON 或硬截断。"""
+    lines = _inbox_wakeup_header_lines(len(events))
     for idx, ev in enumerate(events, start=1):
-        lines.append(f"{idx}. {format_inbox_event_summary(ev)}")
-        if ev.payload:
-            raw_json = json.dumps(ev.payload, ensure_ascii=False)
-            if len(raw_json) <= 1500:
-                lines.append(f"   结构化载荷：{raw_json}")
-    text = "\n".join(lines)
-    if len(text) > _MAX_ENVELOPE_CHARS:
-        return text[: _MAX_ENVELOPE_CHARS - 32] + "\n...[收件箱事件过长已截断]"
-    return text
+        lines.append(_format_inbox_event_block(idx, ev))
+    return "\n".join(lines)
 
 
-async def consume_running_inbox_events(db: AsyncSession, run: AgentRun) -> list[dict[str, Any]]:
-    """RunInboxDeliveryProvider：主运行处于 RUNNING 时，在下一步推理前原子消费该 thread_id 所有到期 pending 事件。"""
-    if run.parent_run_id is not None or run.session_id is None or run.state != RunState.RUNNING:
+def pack_inbox_wakeup_events(
+    events: Sequence[SessionInboxEvent],
+    *,
+    max_tokens: int | None = None,
+    max_chars: int = MAX_RUN_INPUT_CHARS,
+    overflow_refs_by_event_id: Mapping[str, Mapping[str, Any]] | None = None,
+) -> tuple[list[SessionInboxEvent], list[SessionInboxEvent], str]:
+    """按统一上下文 Token 预算与协议字符上限（MAX_RUN_INPUT_CHARS）严格按 FIFO 整条装填收件箱事件；
+    首条事件超预算时无损指向已转存产物引用并压入双上限，后续事件严格延后至下一波次。
+    """
+    if not events:
+        return [], [], ""
+
+    token_limit = int(max_tokens) if (max_tokens is not None and max_tokens > 0) else None
+    char_limit = max(1, int(max_chars)) if max_chars > 0 else MAX_RUN_INPUT_CHARS
+
+    selected: list[SessionInboxEvent] = []
+    selected_blocks: list[str] = []
+    deferred: list[SessionInboxEvent] = []
+    header_lines_1 = _inbox_wakeup_header_lines(1)
+    header_overhead = max(32, estimate_tokens("\n".join(header_lines_1)) + 8)
+    used_tokens = header_overhead
+    blocks_char_sum = 0
+
+    for idx, ev in enumerate(events):
+        new_count = len(selected) + 1
+        header_base_len = len(_inbox_wakeup_header_lines(new_count)[0]) + 1 + new_count
+        block = _format_inbox_event_block(new_count, ev)
+        block_tokens = estimate_tokens(block) + 8
+        candidate_chars = header_base_len + blocks_char_sum + len(block)
+
+        exceeds_tokens = token_limit is not None and (used_tokens + block_tokens > token_limit)
+        exceeds_chars = candidate_chars > char_limit
+
+        if selected and (exceeds_tokens or exceeds_chars):
+            # 严格 FIFO：一旦出现放不下的事件，当前事件及全部后续事件整批延后至下一波次
+            deferred.extend(events[idx:])
+            break
+
+        if not selected and (exceeds_tokens or exceeds_chars):
+            max_first_block_chars = max(32, char_limit - header_base_len)
+            max_first_block_tokens = (
+                max(24, token_limit - header_overhead - 8)
+                if token_limit is not None
+                else None
+            )
+            overflow_ref = overflow_refs_by_event_id.get(ev.id) if overflow_refs_by_event_id is not None else None
+            block = _format_compact_oversized_event_block(
+                1,
+                ev,
+                max_block_chars=max_first_block_chars,
+                max_block_tokens=max_first_block_tokens,
+                overflow_ref=overflow_ref,
+            )
+            selected.append(ev)
+            selected_blocks.append(block)
+            if idx + 1 < len(events):
+                deferred.extend(events[idx + 1 :])
+            break
+
+        selected.append(ev)
+        selected_blocks.append(block)
+        used_tokens += block_tokens
+        blocks_char_sum += len(block)
+
+    envelope = "\n".join([*_inbox_wakeup_header_lines(len(selected)), *selected_blocks])
+    return selected, deferred, envelope
+
+
+async def peek_running_inbox_events(db: AsyncSession, run: AgentRun) -> list[dict[str, Any]]:
+    """RunInboxDeliveryProvider（只读）：主运行处于 RUNNING 时，在模型调用前只读窥视到期 pending 事件，绝不在模型调用前落库消费。"""
+    if is_delegated_subagent_run(run) or run.session_id is None or run.state != RunState.RUNNING:
         return []
     now = shanghai_now(naive=True)
     pending_rows = list(
@@ -271,51 +482,74 @@ async def consume_running_inbox_events(db: AsyncSession, run: AgentRun) -> list[
     )
     if not pending_rows:
         return []
-    session_cancelled_at = await db.scalar(
-        select(AgentSession.cancelled_at).where(
-            AgentSession.id == run.session_id,
-            AgentSession.is_deleted == 0,
-        )
-    )
-    if session_cancelled_at is not None:
-        stale_ids = [
-            ev.id
-            for ev in pending_rows
-            if ev.create_time is not None and ev.create_time <= session_cancelled_at
-        ]
-        if stale_ids:
-            await db.execute(
-                update(SessionInboxEvent)
-                .where(
-                    SessionInboxEvent.id.in_(stale_ids),
-                    SessionInboxEvent.state == INBOX_STATE_PENDING,
-                    SessionInboxEvent.is_deleted == 0,
+    current_session_epoch = int(
+        (
+            await db.scalar(
+                select(AgentSession.cancel_epoch).where(
+                    AgentSession.id == run.session_id,
+                    AgentSession.is_deleted == 0,
                 )
-                .values(
-                    state=INBOX_STATE_EXPIRED,
-                    lease_token=None,
-                    lease_expires_at=None,
-                    update_time=now,
-                )
-                .execution_options(synchronize_session=False)
             )
-            stale_set = set(stale_ids)
-            pending_rows = [ev for ev in pending_rows if ev.id not in stale_set]
-            if not pending_rows:
-                return []
-    candidate_ids = [ev.id for ev in pending_rows]
-    consumed_ids = set(
+        )
+        or 0
+    )
+    effective_floor = max(current_session_epoch, int(run.cancel_epoch or 0))
+    if effective_floor > 0:
+        pending_rows = [ev for ev in pending_rows if int(ev.cancel_epoch or 0) >= effective_floor]
+        if not pending_rows:
+            return []
+    return [
+        {
+            "id": ev.id,
+            "source_kind": ev.source_kind,
+            "source_run_id": ev.source_run_id,
+            "session_id": ev.session_id,
+            "thread_id": ev.thread_id,
+            "payload": dict(ev.payload or {}),
+            "summary": format_inbox_event_summary(ev),
+            "created_at": (ev.create_time or now).isoformat(),
+        }
+        for ev in pending_rows
+    ]
+
+
+async def _expire_pre_tombstone_pending_inbox_events(
+    db: AsyncSession,
+    run: AgentRun,
+    *,
+    now: datetime,
+) -> int:
+    """在写事务内将低于会话当前 cancel_epoch 世代的到期 pending 收件箱事件原子过期。"""
+    if is_delegated_subagent_run(run) or run.session_id is None:
+        return 0
+    current_session_epoch = int(
+        (
+            await db.scalar(
+                select(AgentSession.cancel_epoch).where(
+                    AgentSession.id == run.session_id,
+                    AgentSession.is_deleted == 0,
+                )
+            )
+        )
+        or 0
+    )
+    effective_floor = max(current_session_epoch, int(run.cancel_epoch or 0))
+    if effective_floor <= 0:
+        return 0
+    expired_ids = list(
         (
             await db.scalars(
                 update(SessionInboxEvent)
                 .where(
-                    SessionInboxEvent.id.in_(candidate_ids),
+                    SessionInboxEvent.thread_id == run.thread_id,
+                    SessionInboxEvent.session_id == run.session_id,
                     SessionInboxEvent.state == INBOX_STATE_PENDING,
                     SessionInboxEvent.is_deleted == 0,
+                    SessionInboxEvent.due_at <= now,
+                    SessionInboxEvent.cancel_epoch < effective_floor,
                 )
                 .values(
-                    state=INBOX_STATE_CONSUMED,
-                    consumed_by_run_id=run.id,
+                    state=INBOX_STATE_EXPIRED,
                     lease_token=None,
                     lease_expires_at=None,
                     update_time=now,
@@ -325,26 +559,161 @@ async def consume_running_inbox_events(db: AsyncSession, run: AgentRun) -> list[
             )
         ).all()
     )
-    if not consumed_ids:
-        return []
-    delivered: list[dict[str, Any]] = []
-    for ev in pending_rows:
-        if ev.id not in consumed_ids:
-            continue
-        delivered.append(
-            {
-                "id": ev.id,
-                "source_kind": ev.source_kind,
-                "source_run_id": ev.source_run_id,
-                "session_id": ev.session_id,
-                "thread_id": ev.thread_id,
-                "payload": dict(ev.payload or {}),
-                "summary": format_inbox_event_summary(ev),
-                "created_at": (ev.create_time or now).isoformat(),
-            }
+    return len(expired_ids)
+
+
+async def ack_running_inbox_events(db: AsyncSession, run: AgentRun, event_ids: Sequence[str]) -> int:
+    """RunInboxAckProvider：与首个模型步骤提交同事务原子确认唤醒投递（dispatched -> consumed）及运行期直投（pending -> consumed）收件箱事件。"""
+    if is_delegated_subagent_run(run) or run.session_id is None:
+        return 0
+    now = shanghai_now(naive=True)
+    expired_count = await _expire_pre_tombstone_pending_inbox_events(db, run, now=now)
+    dispatched_confirmed = list(
+        (
+            await db.scalars(
+                update(SessionInboxEvent)
+                .where(
+                    SessionInboxEvent.consumed_by_run_id == run.id,
+                    SessionInboxEvent.session_id == run.session_id,
+                    SessionInboxEvent.state == INBOX_STATE_DISPATCHED,
+                    SessionInboxEvent.is_deleted == 0,
+                )
+                .values(
+                    state=INBOX_STATE_CONSUMED,
+                    lease_token=None,
+                    lease_expires_at=None,
+                    last_error=None,
+                    update_time=now,
+                )
+                .returning(SessionInboxEvent.id)
+                .execution_options(synchronize_session=False)
+            )
+        ).all()
+    )
+    target_ids = [eid for eid in dict.fromkeys(event_ids) if eid]
+    consumed_ids: list[str] = []
+    if target_ids:
+        consumed_ids = list(
+            (
+                await db.scalars(
+                    update(SessionInboxEvent)
+                    .where(
+                        SessionInboxEvent.id.in_(target_ids),
+                        SessionInboxEvent.thread_id == run.thread_id,
+                        SessionInboxEvent.session_id == run.session_id,
+                        SessionInboxEvent.state == INBOX_STATE_PENDING,
+                        SessionInboxEvent.is_deleted == 0,
+                    )
+                    .values(
+                        state=INBOX_STATE_CONSUMED,
+                        consumed_by_run_id=run.id,
+                        lease_token=None,
+                        lease_expires_at=None,
+                        last_error=None,
+                        update_time=now,
+                    )
+                    .returning(SessionInboxEvent.id)
+                    .execution_options(synchronize_session=False)
+                )
+            ).all()
         )
-    await bump_blackboard_revision(session_id=run.session_id, project_id=run.project_id)
-    return delivered
+    total_confirmed = len(dispatched_confirmed) + len(consumed_ids)
+    if total_confirmed > 0 or expired_count > 0:
+        queue_blackboard_revision(db, session_id=run.session_id, project_id=run.project_id)
+    return total_confirmed
+
+
+async def reconcile_dispatched_inbox_events_on_run_state(
+    db: AsyncSession,
+    run: AgentRun,
+    state: str,
+    now: datetime,
+) -> None:
+    """RunStateListener：绑定了 dispatched 收件箱事件的唤醒运行进入终态时，成功补确认为 consumed，未完成首步失败则自动重试或转入 dead_letter。"""
+    if state not in TERMINAL_STATES or run.session_id is None:
+        return
+    dispatched_rows = list(
+        (
+            await db.scalars(
+                select(SessionInboxEvent).where(
+                    SessionInboxEvent.consumed_by_run_id == run.id,
+                    SessionInboxEvent.session_id == run.session_id,
+                    SessionInboxEvent.state == INBOX_STATE_DISPATCHED,
+                    SessionInboxEvent.is_deleted == 0,
+                )
+            )
+        ).all()
+    )
+    if not dispatched_rows:
+        return
+
+    if state == RunState.COMPLETED.value or state == RunState.COMPLETED:
+        await db.execute(
+            update(SessionInboxEvent)
+            .where(
+                SessionInboxEvent.id.in_([ev.id for ev in dispatched_rows]),
+                SessionInboxEvent.state == INBOX_STATE_DISPATCHED,
+            )
+            .values(
+                state=INBOX_STATE_CONSUMED,
+                lease_token=None,
+                lease_expires_at=None,
+                last_error=None,
+                update_time=now,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        queue_blackboard_revision(db, session_id=run.session_id, project_id=run.project_id)
+        return
+
+    current_session_epoch = int(
+        (
+            await db.scalar(
+                select(AgentSession.cancel_epoch).where(
+                    AgentSession.id == run.session_id,
+                    AgentSession.is_deleted == 0,
+                )
+            )
+        )
+        or 0
+    )
+    requeued = False
+    failure_label = str(run.failure_code or state)[:120]
+    for ev in dispatched_rows:
+        if int(ev.cancel_epoch or 0) < current_session_epoch:
+            ev.state = INBOX_STATE_EXPIRED
+            ev.lease_token = None
+            ev.lease_expires_at = None
+            ev.update_time = now
+            continue
+        attempts = max(1, int(ev.delivery_attempts or 1))
+        if attempts >= INBOX_MAX_DELIVERY_ATTEMPTS:
+            ev.state = INBOX_STATE_DEAD_LETTER
+            ev.lease_token = None
+            ev.lease_expires_at = None
+            ev.last_error = f"唤醒运行 {run.id} 终止({failure_label})，累计尝试 {attempts} 次后转入 dead_letter"[:512]
+            ev.update_time = now
+        else:
+            backoff_s = min(30.0, float(2 ** max(0, attempts - 1)))
+            ev.state = INBOX_STATE_PENDING
+            ev.consumed_by_run_id = None
+            ev.lease_token = None
+            ev.lease_expires_at = None
+            ev.due_at = now + timedelta(seconds=backoff_s)
+            ev.last_error = f"唤醒运行 {run.id} 未完成首步即终止({failure_label})，第 {attempts} 次自动重投递"[:512]
+            ev.update_time = now
+            requeued = True
+    await db.flush()
+    if requeued:
+        queue_worker_wakeup(db, SESSION_INBOX_WAKEUP_REASON)
+    queue_blackboard_revision(db, session_id=run.session_id, project_id=run.project_id)
+
+
+async def consume_running_inbox_events(db: AsyncSession, run: AgentRun) -> list[dict[str, Any]]:
+    """组合只读窥视与原子确认（供独立调用方/测试使用；主循环使用 peek + step-commit 同事务 ack）。"""
+    items = await peek_running_inbox_events(db, run)
+    acked = await ack_running_inbox_events(db, run, [str(item["id"]) for item in items])
+    return items if (items and acked > 0) else []
 
 
 async def claim_due_session_inbox_batch(
@@ -506,8 +875,14 @@ async def _mark_claimed_batch(
     state: str,
     consumed_by_run_id: str | None = None,
     retry_delay_seconds: float | None = None,
+    increment_delivery_attempts: bool = False,
+    last_error: str | None = None,
+    event_ids: Sequence[str] | None = None,
     now: datetime,
 ) -> None:
+    target_ids = tuple(event_ids) if event_ids is not None else batch.event_ids
+    if not target_ids:
+        return
     values: dict[str, Any] = {
         "state": state,
         "lease_token": None,
@@ -516,12 +891,18 @@ async def _mark_claimed_batch(
     }
     if consumed_by_run_id is not None:
         values["consumed_by_run_id"] = consumed_by_run_id
+    elif state == INBOX_STATE_PENDING:
+        values["consumed_by_run_id"] = None
     if retry_delay_seconds is not None:
         values["due_at"] = now + timedelta(seconds=max(0.0, float(retry_delay_seconds)))
+    if increment_delivery_attempts:
+        values["delivery_attempts"] = SessionInboxEvent.delivery_attempts + 1
+    if last_error is not None:
+        values["last_error"] = str(last_error)[:512]
     await db.execute(
         update(SessionInboxEvent)
         .where(
-            SessionInboxEvent.id.in_(batch.event_ids),
+            SessionInboxEvent.id.in_(target_ids),
             SessionInboxEvent.state == INBOX_STATE_CLAIMED,
             SessionInboxEvent.lease_token == batch.lease_token,
             SessionInboxEvent.is_deleted == 0,
@@ -531,6 +912,44 @@ async def _mark_claimed_batch(
     )
 
 
+def _estimate_wakeup_prompt_and_tool_tokens(
+    *,
+    run_system_prompt: str | None,
+    project_instructions: str | None,
+    run_capabilities: Sequence[str],
+    model_id: int | None,
+    model_name: str | None,
+    model_external_id: str | None,
+    current_date: str,
+    context_window: int,
+) -> tuple[str, int]:
+    """按实际运行时 build_system_prompt 与启用能力估算唤醒运行 L0 系统指令与工具 Schema 开销，消除与 Harness 装配的预算偏差。"""
+    caps = set(run_capabilities or ())
+    groups: list[str] = ["task_list"]
+    # task_list 6 个基础计划工具 Schema 保守估算
+    est_tool_tokens = 560
+    if BuiltinCapability.CODE_EXECUTION.value in caps:
+        groups.extend(["sandbox", "sandbox_background"])
+        est_tool_tokens += 1150
+    if BuiltinCapability.SUBAGENT_DELEGATION.value in caps:
+        groups.append("delegation")
+        est_tool_tokens += 460
+    if context_window <= 8192:
+        # 小窗口模型上保守覆盖内置工具 Schema 峰值，确保 L1 预算绝不侵入 L0
+        est_tool_tokens = min(est_tool_tokens, max(512, context_window // 3))
+    static_prompt = build_system_prompt(
+        agent_instructions=run_system_prompt,
+        project_instructions=project_instructions,
+        tool_prompt_groups=tuple(groups),
+        model_id=model_id,
+        model_name=model_name,
+        model_external_id=model_external_id,
+        current_date=current_date,
+        context_window=context_window,
+    )
+    return static_prompt, est_tool_tokens
+
+
 async def execute_session_inbox_wakeup(
     batch: SessionInboxBatchClaim,
     worker_id: str,
@@ -538,10 +957,12 @@ async def execute_session_inbox_wakeup(
     sessions: async_sessionmaker[AsyncSession] = AsyncSessionLocal,
     mcp_settings: McpSettings | None = None,
     run_settings: RunRuntimeSettings | None = None,
+    artifact_settings: ArtifactStorageSettings | None = None,
     redis_enabled: bool = False,
 ) -> AgentRun | None:
     """在 tenant_scope 下将同批收件箱事件打包成信封并派生 trigger_source='reactive_wakeup' 续接主运行。"""
     active_run_settings = run_settings or RunRuntimeSettings()
+    active_artifact_settings = artifact_settings or ArtifactStorageSettings()
     signals = PostCommitSignals()
     created_run: AgentRun | None = None
     project_id: str | None = None
@@ -578,17 +999,14 @@ async def execute_session_inbox_wakeup(
 
             stale_ids: list[str] = []
             valid_events: list[SessionInboxEvent] = []
+            current_session_epoch = int(session.cancel_epoch or 0)
             for ev in events:
                 is_cancelled_subagent = (
                     ev.source_kind == INBOX_SOURCE_SUBAGENT_TERMINAL
                     and str((ev.payload or {}).get("state") or "").strip().lower() == RunState.CANCELLED.value
                 )
-                is_before_tombstone = (
-                    session.cancelled_at is not None
-                    and ev.create_time is not None
-                    and ev.create_time <= session.cancelled_at
-                )
-                if is_cancelled_subagent or is_before_tombstone:
+                is_stale_epoch = int(ev.cancel_epoch or 0) < current_session_epoch
+                if is_cancelled_subagent or is_stale_epoch:
                     stale_ids.append(ev.id)
                 else:
                     valid_events.append(ev)
@@ -710,9 +1128,168 @@ async def execute_session_inbox_wakeup(
                 run_model_timeout = active_run_settings.agent_default_model_timeout_seconds
                 run_tool_timeout = active_run_settings.agent_default_tool_timeout_seconds
 
-            envelope = format_inbox_wakeup_envelope(events)
-            batch_hash = sha256(",".join(sorted(ev.id for ev in events)).encode("utf-8")).hexdigest()[:24]
-            request_key = f"inbox:{session.thread_id[:24]}:{batch_hash}"
+            model_caps = resolve_model_capabilities(
+                explicit_context_window=model.context_window,
+                probed_context_window=getattr(model, "probed_context_window", None),
+                standard_model=model.standard_model,
+                external_id=model.external_id,
+                max_output_tokens=model.max_output_tokens,
+                unknown_fallback_window=active_run_settings.unknown_model_context_window,
+            )
+            effective_window = model_caps.effective_context_window
+            static_prompt, est_tool_tokens = _estimate_wakeup_prompt_and_tool_tokens(
+                run_system_prompt=run_system_prompt,
+                project_instructions=project_instructions,
+                run_capabilities=run_capabilities,
+                model_id=model.id,
+                model_name=model.display_name,
+                model_external_id=model.external_id,
+                current_date=now.strftime("%Y-%m-%d"),
+                context_window=effective_window,
+            )
+            hard_l1_budget, envelope_token_budget = compute_l1_goal_token_budget(
+                context_window=effective_window,
+                max_output_tokens=run_max_output_tokens,
+                system_prompt=static_prompt,
+                estimated_tool_schema_tokens=est_tool_tokens,
+                default_window=active_run_settings.unknown_model_context_window,
+            )
+            if hard_l1_budget < 64 or envelope_token_budget < 48:
+                err_msg = f"L0 系统指令与工具开销超出模型窗口({effective_window})，无法构建有效收件箱唤醒请求"
+                exhausted_ids = [ev.id for ev in events if int(ev.delivery_attempts or 0) + 1 >= INBOX_MAX_DELIVERY_ATTEMPTS]
+                retry_ids = [ev.id for ev in events if ev.id not in set(exhausted_ids)]
+                if exhausted_ids:
+                    await _mark_claimed_batch(
+                        db,
+                        batch,
+                        event_ids=exhausted_ids,
+                        state=INBOX_STATE_DEAD_LETTER,
+                        increment_delivery_attempts=True,
+                        last_error=err_msg,
+                        now=now,
+                    )
+                if retry_ids:
+                    await _mark_claimed_batch(
+                        db,
+                        batch,
+                        event_ids=retry_ids,
+                        state=INBOX_STATE_PENDING,
+                        retry_delay_seconds=5.0,
+                        increment_delivery_attempts=True,
+                        last_error=err_msg,
+                        now=now,
+                    )
+                return None
+
+            overflow_refs: dict[str, dict[str, Any]] = {}
+            first_ev = events[0]
+            first_full_block = _format_inbox_event_block(1, first_ev, include_raw_json=True)
+            first_header_len = len(_inbox_wakeup_header_lines(1)[0]) + 2
+            first_exceeds = (
+                (estimate_tokens(first_full_block) + 72 > envelope_token_budget)
+                or (first_header_len + len(first_full_block) > MAX_RUN_INPUT_CHARS)
+            )
+            if first_exceeds:
+                existing_full_art_id = str((first_ev.payload or {}).get("full_output_artifact_id") or "").strip()
+                existing_full_name = str((first_ev.payload or {}).get("full_output_filename") or "").strip()
+                if existing_full_art_id and not first_ev.overflow_artifact_id:
+                    overflow_refs[first_ev.id] = {
+                        "artifact_id": existing_full_art_id,
+                        "filename": existing_full_name or f"subagent-{existing_full_art_id[:12]}.md",
+                    }
+                else:
+                    try:
+                        spilled = await save_inbox_overflow_artifact(
+                            db,
+                            event_id=first_ev.id,
+                            owner_id=actor.id,
+                            text=first_full_block,
+                            run_id=first_ev.source_run_id,
+                            existing_artifact_id=first_ev.overflow_artifact_id,
+                            settings=active_artifact_settings,
+                        )
+                        first_ev.overflow_artifact_id = str(spilled["artifact_id"])
+                        overflow_refs[first_ev.id] = spilled
+                    except Exception as exc:
+                        logger.opt(exception=exc).warning(
+                            "超大收件箱事件完整内容转存产物失败，退回 pending 等待重试 event_id={} err={}",
+                            first_ev.id,
+                            type(exc).__name__,
+                        )
+                        await _mark_claimed_batch(
+                            db,
+                            batch,
+                            state=INBOX_STATE_PENDING,
+                            retry_delay_seconds=2.0,
+                            increment_delivery_attempts=True,
+                            last_error=f"超大事件转存失败: {type(exc).__name__}",
+                            now=now,
+                        )
+                        return None
+
+            delivered_events, deferred_events, envelope = pack_inbox_wakeup_events(
+                events,
+                max_tokens=envelope_token_budget,
+                max_chars=MAX_RUN_INPUT_CHARS,
+                overflow_refs_by_event_id=overflow_refs,
+            )
+
+            # 生成引用信封后再次通过统一 L0-L5 上下文预算装配器执行硬验证，确保 100% 可装入目标模型窗口
+            try:
+                effective_verifying_window = max(512, effective_window - est_tool_tokens)
+                assemble_model_request_context(
+                    base_messages=[ModelRequest(parts=[UserPromptPart(content=envelope)])],
+                    system_prompt=static_prompt,
+                    context_window=effective_verifying_window,
+                    max_output_tokens=min(int(run_max_output_tokens), effective_verifying_window // 2)
+                    if (run_max_output_tokens is not None and run_max_output_tokens > 0)
+                    else min(4096, max(1, effective_window // 4)),
+                    enforce_window=True,
+                )
+            except ContextBudgetExceededError as exc:
+                logger.warning(
+                    "收件箱引用信封二次上下文预算校验未通过，退回 pending/dead_letter session_id={} window={} reason={}",
+                    session.id,
+                    effective_window,
+                    exc,
+                )
+                exhausted_ids = [ev.id for ev in delivered_events if int(ev.delivery_attempts or 0) + 1 >= INBOX_MAX_DELIVERY_ATTEMPTS]
+                retry_ids = [ev.id for ev in delivered_events if ev.id not in set(exhausted_ids)]
+                if exhausted_ids:
+                    await _mark_claimed_batch(
+                        db,
+                        batch,
+                        event_ids=exhausted_ids,
+                        state=INBOX_STATE_DEAD_LETTER,
+                        increment_delivery_attempts=True,
+                        last_error=str(exc),
+                        now=now,
+                    )
+                if retry_ids:
+                    await _mark_claimed_batch(
+                        db,
+                        batch,
+                        event_ids=retry_ids,
+                        state=INBOX_STATE_PENDING,
+                        retry_delay_seconds=3.0,
+                        increment_delivery_attempts=True,
+                        last_error=str(exc),
+                        now=now,
+                    )
+                if deferred_events:
+                    await _mark_claimed_batch(
+                        db,
+                        batch,
+                        event_ids=[ev.id for ev in deferred_events],
+                        state=INBOX_STATE_PENDING,
+                        retry_delay_seconds=0.0,
+                        now=now,
+                    )
+                return None
+
+            max_attempt_no = max((int(ev.delivery_attempts or 0) for ev in delivered_events), default=0)
+            batch_hash = sha256(",".join(sorted(ev.id for ev in delivered_events)).encode("utf-8")).hexdigest()[:22]
+            request_key = f"inbox:{session.thread_id[:24]}:{batch_hash}:a{max_attempt_no}"
 
             try:
                 created_run = await create_run(
@@ -738,11 +1315,17 @@ async def execute_session_inbox_wakeup(
                     space_id=session.space_id,
                     project_id=project_id,
                     project_instructions=project_instructions,
+                    cancel_epoch=current_session_epoch,
                     run_settings=active_run_settings,
                 )
             except RunConflictError:
                 await _mark_claimed_batch(db, batch, state=INBOX_STATE_PENDING, retry_delay_seconds=1.0, now=now)
                 return None
+
+            if created_run.task_list is None and isinstance(session.task_ledger_json, dict):
+                seeded_ledger = prepare_inherited_task_list(session.task_ledger_json, RunState.COMPLETED)
+                if seeded_ledger is not None:
+                    created_run.task_list = seeded_ledger
 
             if agent is not None:
                 is_shared_agent = agent.owner_id != actor.id
@@ -765,23 +1348,51 @@ async def execute_session_inbox_wakeup(
                     override_bindings=pub_mcp_conns,
                 )
 
+            overflow_artifact_ids = [
+                str(ev.overflow_artifact_id)
+                for ev in delivered_events
+                if getattr(ev, "overflow_artifact_id", None)
+            ]
+            if overflow_artifact_ids:
+                with suppress(Exception):
+                    await link_existing_artifacts_to_run_message(
+                        db,
+                        run_id=created_run.id,
+                        owner_id=actor.id,
+                        artifact_ids=overflow_artifact_ids,
+                        include_in_context=False,
+                    )
+
             await _mark_claimed_batch(
                 db,
                 batch,
-                state=INBOX_STATE_CONSUMED,
+                event_ids=[ev.id for ev in delivered_events],
+                state=INBOX_STATE_DISPATCHED,
                 consumed_by_run_id=created_run.id,
+                increment_delivery_attempts=True,
                 now=now,
             )
+            if deferred_events:
+                await _mark_claimed_batch(
+                    db,
+                    batch,
+                    event_ids=[ev.id for ev in deferred_events],
+                    state=INBOX_STATE_PENDING,
+                    retry_delay_seconds=0.0,
+                    now=now,
+                )
             queue_run_notification(db, created_run.id)
             queue_worker_wakeup(db, "reactive_wakeup_created")
             signals = pop_post_commit_signals(db)
 
-        await bump_blackboard_revision(session_id=batch.session_id, project_id=project_id)
+        await bump_blackboard_revision(session_id=batch.session_id, project_id=project_id, redis_enabled=redis_enabled)
         if signals:
             await flush_post_commit_signals(sessions, signals, redis_enabled=redis_enabled)
     return created_run
 
 
 def register_inbox_plugins() -> None:
-    """幂等注册会话反应式收件箱运行态直投消费提供方。"""
-    register_run_inbox_delivery_provider(INBOX_PLUGIN_NAME, consume_running_inbox_events)
+    """幂等注册会话反应式收件箱运行态直投消费提供方与唤醒投递终态对账监听器。"""
+    register_run_inbox_delivery_provider(INBOX_PLUGIN_NAME, peek_running_inbox_events)
+    register_run_inbox_ack_provider(INBOX_PLUGIN_NAME, ack_running_inbox_events)
+    register_run_state_listener(INBOX_PLUGIN_NAME, reconcile_dispatched_inbox_events_on_run_state)

@@ -7,20 +7,23 @@ from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 import hashlib
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.context_budget import ProportionalContextBudgeter, pack_items_within_budget
+from app.core.context_budget import (
+    ContextFragment,
+    ContextLayer,
+    estimate_tokens,
+)
 from app.core.enums.common import MessageRole
 from app.core.enums.memory import MemoryLearningMode, MemoryScopeKind, MemorySourceType
 from app.core.enums.run import InterruptKind, InterruptState, RunEventType
 from app.core.settings import AppSettings, MemorySettings
 from app.core.tenant import require_current_tenant_id
 from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage, RunInterrupt
-from app.services.harness.prompts import UntrustedDocument, build_untrusted_context_message
 from app.services.memory.index_pg import MemoryIndexDeps, build_same_database_memory_index
 from app.services.memory.protocols import (
     ExtractionSourceSnippet,
@@ -52,7 +55,7 @@ from app.services.memory.service import (
 )
 from app.services.memory.tool_source import MemoryToolSource
 from app.services.projects.service import register_project_archive_listener, register_project_delete_listener
-from app.services.runs.hooks import (
+from app.services.runtime.contracts import (
     RunSourceRecord,
     register_run_source_extraction_listener,
     register_run_state_listener,
@@ -61,8 +64,8 @@ from app.services.runs.hooks import (
     unregister_run_state_listener,
     unregister_wire_request_enricher,
 )
-from app.services.runs.interrupts import format_ask_user_resolution_text
-from app.services.runs.lifecycle import TERMINAL_STATES, queue_worker_wakeup
+from app.services.runtime.interrupts import format_ask_user_resolution_text
+from app.services.runtime.lifecycle import TERMINAL_STATES, queue_worker_wakeup
 from app.services.spaces.timeline import (
     load_space_messages_by_ids,
     register_space_lifecycle_listener,
@@ -72,7 +75,7 @@ from app.services.spaces.timeline import (
     unregister_space_message_created_listener,
     unregister_space_message_withdrawn_listener,
 )
-from app.services.tools.registry import register_tool_source, unregister_tool_source
+from app.services.tools.bindings import register_tool_source, unregister_tool_source
 
 MEMORY_PLUGIN_NAME = "memory"
 
@@ -578,19 +581,21 @@ class MemoryWireRequestEnricher:
         """运行结束后释放候选缓存。"""
         self._pins.pop(run_id, None)
 
-    async def __call__(self, run: AgentRun, messages: Sequence[ModelMessage], *, context_window: int | None) -> list[ModelMessage]:
-        out = list(messages)
+    async def provide_fragments(
+        self,
+        run: AgentRun,
+        messages: Sequence[ModelMessage],
+        *,
+        context_window: int | None,
+    ) -> list[ContextFragment]:
+        """产出带稳定 ID、可见范围、来源版本与估算成本的 L5 记忆片段，由 Harness 单遍装配器统一预算裁剪。"""
         deps = memory_runtime_or_none()
         if deps is None:
-            return out
-        position, query = _last_user_prompt_text(out)
+            return []
+        position, query = _last_user_prompt_text(messages)
         if position is None or not query.strip():
-            return out
-        budgeter = ProportionalContextBudgeter(
-            memory_ratio=deps.settings.recall_budget_ratio,
-            default_window=deps.settings.default_context_window,
-        )
-        allocation = budgeter.allocate(context_window=context_window)
+            return []
+        effective_window = int(context_window) if (context_window is not None and int(context_window) > 0) else deps.settings.default_context_window
         tenant_id = int(run.tenant_id)
         cached = self._pins.get(run.id)
         if cached is not None and cached[0] == query:
@@ -601,47 +606,39 @@ class MemoryWireRequestEnricher:
                 run.id,
                 tenant_id=tenant_id,
                 query=query,
-                context_window=allocation.effective_window,
+                context_window=effective_window,
             )
         self._pins[run.id] = (query, result)
         self._pins.move_to_end(run.id)
         while len(self._pins) > self._max_cached_runs:
             self._pins.popitem(last=False)
         if not result.items:
-            return out
-        rendered_cache: dict[int, str] = {}
-
-        def _render_memory_item(m: Any) -> str:
-            key = id(m)
-            line = rendered_cache.get(key)
-            if line is None:
-                line = f"- (memory_id={m.item_id}, r{m.revision}, {m.scope_kind}) {format_memory_line(m.kind, m.subject, m.content, m.applies_when)}"
-                rendered_cache[key] = line
-            return line
-
-        packed_items, overflow = pack_items_within_budget(
-            result.items,
-            allocation.memory_tokens,
-            render_fn=_render_memory_item,
-        )
-        if not packed_items:
-            return out
-        rendered_lines = [_render_memory_item(m) for m in packed_items]
-        if overflow > 0:
-            rendered_lines.append(f"… 另有 {overflow} 条已召回记忆受预算限制未展开")
-        items_sig = "|".join(f"{m.item_id}:{m.revision}" for m in packed_items)
-        boundary_token = hashlib.sha256(f"{run.id}:{items_sig}".encode("utf-8")).hexdigest()[:32]
-        message = build_untrusted_context_message(
-            [UntrustedDocument(source_type="memory", content="\n".join(rendered_lines), label="长期记忆参考")],
-            header=MEMORY_REFERENCE_HEADER,
-            guidance=MEMORY_REFERENCE_GUIDANCE,
-            token=boundary_token,
-            metadata={"memory_reference": True, "memory_item_ids": [m.item_id for m in packed_items]},
-        )
-        if message is None:
-            return out
-        out.insert(position, message)
-        return out
+            return []
+        fragments: list[ContextFragment] = []
+        for m in result.items:
+            line = f"- (memory_id={m.item_id}, r{m.revision}, {m.scope_kind}) {format_memory_line(m.kind, m.subject, m.content, m.applies_when)}"
+            fragments.append(
+                ContextFragment(
+                    fragment_id=f"memory:{m.item_id}",
+                    layer=ContextLayer.L5,
+                    source_type="memory",
+                    content=line,
+                    visibility_scope=f"tenant:{tenant_id}",
+                    source_version=f"r{m.revision}",
+                    estimated_tokens=estimate_tokens(line),
+                    source_id=str(m.item_id),
+                    label="长期记忆参考",
+                    header=MEMORY_REFERENCE_HEADER,
+                    guidance=MEMORY_REFERENCE_GUIDANCE,
+                    metadata={
+                        "memory_item_id": m.item_id,
+                        "revision": m.revision,
+                        "scope_kind": m.scope_kind,
+                        "run_id": run.id,
+                    },
+                )
+            )
+        return fragments
 
 
 _WIRE_REQUEST_ENRICHER = MemoryWireRequestEnricher()
@@ -674,7 +671,7 @@ def register_memory_plugins(deps: MemoryDeps) -> None:
         return
     register_tool_source(MEMORY_PLUGIN_NAME, MemoryToolSource())
     register_run_state_listener(MEMORY_PLUGIN_NAME, _memory_run_state_listener)
-    register_wire_request_enricher(MEMORY_PLUGIN_NAME, _WIRE_REQUEST_ENRICHER)
+    register_wire_request_enricher(MEMORY_PLUGIN_NAME, cast(Any, _WIRE_REQUEST_ENRICHER))
     register_run_source_extraction_listener(MEMORY_PLUGIN_NAME, _memory_run_source_extraction_listener)
     register_memory_source_loader(MemorySourceType.SPACE_MESSAGE.value, load_space_message_sources)
     register_memory_source_loader(MemorySourceType.RUN_MESSAGE.value, load_run_message_sources)

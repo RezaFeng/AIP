@@ -49,7 +49,7 @@ from app.services.artifacts.context import (
 )
 import app.services.artifacts.derived as derived_module
 from app.services.artifacts.derived import clear_derived_l1_cache, get_or_extract_document
-from app.services.runs.lifecycle import create_run
+from app.services.runtime.lifecycle import create_run
 from tests.support.artifacts import build_docx_bytes, build_pptx_bytes, save_test_upload
 from tests.support.s3 import InMemoryS3Client
 from tests.support.v2 import cached_password_hash, create_test_sqlite_engine

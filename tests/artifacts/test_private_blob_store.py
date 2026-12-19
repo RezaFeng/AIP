@@ -44,7 +44,9 @@ from app.services.artifacts.store import (
     prune_artifacts,
     stage_generated_artifact,
 )
-from app.services.runs.lifecycle import claim_run, complete_run, create_run
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.finalization import complete_run
+from app.services.runtime.lifecycle import create_run, attempt_from_run
 from tests.support.artifacts import save_test_upload as save_upload, seed_ready_generated_artifact as publish_generated_artifact
 from tests.support.s3 import ORIGINAL_GET_S3_CLIENT, InMemoryS3Client
 from tests.support.v2 import create_test_sqlite_engine
@@ -89,7 +91,7 @@ async def test_s3_artifact_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyP
             db.add(uploaded)
             run = await create_run(db, 1, input_text="生成产物")
             claimed = await claim_run(db, run.id)
-            await complete_run(db, run.id, claimed.lease_token, final_text="完成")
+            await complete_run(db, run.id, attempt_from_run(claimed), final_text="完成")
         async with sessions() as db:
             response = await artifact_api.download_artifact_route(
                 uploaded.id,

@@ -37,12 +37,13 @@ from app.services.artifacts.store import list_session_files_overview
 from app.services.auth.grants import load_effective_grants, resolve_principal_context
 from app.services.projects.files import load_active_project_file_items
 from app.services.projects.service import get_project_names_map
-from app.services.runs.hooks import register_run_blackboard_provider
-from app.services.runs.lifecycle import TERMINAL_STATES
+from app.services.runtime.contracts import register_run_blackboard_provider
+from app.services.runtime.lifecycle import TERMINAL_STATES
 from app.services.sessions.delegation import compute_unseen_async_runs_for_main
 from app.services.sessions.inbox import (
     INBOX_STATE_CLAIMED,
     INBOX_STATE_CONSUMED,
+    INBOX_STATE_DISPATCHED,
     INBOX_STATE_PENDING,
     format_inbox_event_summary,
 )
@@ -305,7 +306,7 @@ async def build_session_blackboard_out(
             )
             .where(
                 SessionInboxEvent.session_id == session.id,
-                SessionInboxEvent.state.in_((INBOX_STATE_PENDING, INBOX_STATE_CLAIMED)),
+                SessionInboxEvent.state.in_((INBOX_STATE_PENDING, INBOX_STATE_CLAIMED, INBOX_STATE_DISPATCHED)),
                 SessionInboxEvent.is_deleted == 0,
             )
             .order_by(SessionInboxEvent.create_time.desc(), SessionInboxEvent.id.desc())

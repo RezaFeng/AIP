@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -26,14 +25,16 @@ from app.models.base import shanghai_now
 from app.models.run import AgentRun
 from app.models.sandbox import SandboxLease
 from app.models.session import AgentSession
-from app.services.runs.lifecycle import claim_run, create_run
-from app.services.sandbox.contract import (
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.lifecycle import create_run
+from app.services.sandbox.compute import ComputeInstanceStatus, SandboxExecResult
+from app.services.sandbox.mounts import (
+    ProvisioningIdentity,
     SandboxExecutionError,
-    SandboxResourceSpec,
-    SandboxSkillMount,
+    resolve_mount_plan,
 )
-from app.services.sandbox.opensandbox import OpenSandboxBackend
-from app.services.sandbox.sessions import (
+from app.services.sandbox.backends.opensandbox import OpenSandboxBackend
+from app.services.sandbox.lifecycle import (
     SandboxSessionManager,
     destroy_scope_sandbox,
     reconcile_orphan_sandboxes,
@@ -43,69 +44,99 @@ from tests.support.artifacts import InMemorySandboxFiles
 from tests.support.v2 import create_test_sqlite_engine
 
 
-class _LedgerFakeInstance(InMemorySandboxFiles):
-    def __init__(self, sandbox_id: str, registry: dict[str, "_LedgerFakeInstance"]) -> None:
-        super().__init__()
-        self.sandbox_id = sandbox_id
+class _LedgerFakeInstance:
+    def __init__(self, instance_id: str, registry: dict[str, "_LedgerFakeInstance"]) -> None:
+        self.instance_id = instance_id
         self._registry = registry
         self.destroyed = False
 
-    async def renew(self, ttl_seconds: int) -> None:
-        del ttl_seconds
+    async def execute(self, request) -> SandboxExecResult:
+        del request
+        return SandboxExecResult(0, "", "", False, False, 1)
+
+    async def cancel(self, execution_id: str | None = None) -> bool:
+        del execution_id
+        return False
+
+    async def inspect(self) -> ComputeInstanceStatus:
+        return ComputeInstanceStatus(self.instance_id, "opensandbox", "stopped" if self.destroyed else "running")
 
     async def destroy(self) -> None:
         self.destroyed = True
-        self._registry.pop(self.sandbox_id, None)
+        self._registry.pop(self.instance_id, None)
 
 
 class _LedgerFakeBackend:
     backend_name = "opensandbox"
     supports_native_skill_mounts = False
     supports_persistent_workspace_volumes = True
+    supports_background_commands = True
 
     def __init__(self, *, ws_root: Path, on_create=None) -> None:
         self._ws_root = ws_root
         self._on_create = on_create
         self._seq = 0
         self.instances: dict[str, _LedgerFakeInstance] = {}
+        self.storages: dict[str, InMemorySandboxFiles] = {}
         self.created_lease_ids: list[int | None] = []
         self.cleanup_calls: list[tuple[int | None, str]] = []
         self.remote_sandboxes: list[dict] = []
         self.killed_remote_ids: list[str] = []
 
     def resolve_workspace_host_dir(self, scope_key: str) -> Path:
-        from app.services.sandbox.contract import scope_workspace_subpath
+        from app.services.sandbox.mounts import scope_workspace_subpath
 
         return self._ws_root / scope_workspace_subpath(scope_key)
 
-    async def create_session_sandbox(
-        self,
-        *,
-        scope_key: str,
-        ttl_seconds: int,
-        skill_mounts: Sequence[SandboxSkillMount] = (),
-        resource_spec: SandboxResourceSpec | None = None,
-        lease_id: int | None = None,
-    ) -> _LedgerFakeInstance:
-        del ttl_seconds, skill_mounts, resource_spec
+    @property
+    def capabilities(self):
+        from app.services.sandbox.mounts import BackendCapabilities
+
+        return BackendCapabilities(
+            backend_name=self.backend_name,
+            supports_readonly_workspace=True,
+            supports_readonly_input=True,
+            supports_network_deny=True,
+            supports_native_skill_mounts=bool(self.supports_native_skill_mounts),
+            supports_persistent_workspace_volumes=bool(self.supports_persistent_workspace_volumes),
+            supports_background_commands=True,
+            supports_pid_isolation=True,
+            supports_resource_limits=True,
+        )
+
+    async def provision(self, mount_plan, identity=None, *, ttl_seconds: int = 1800) -> _LedgerFakeInstance:
+        del ttl_seconds
+        lease_id = identity.lease_id if identity is not None else None
         self.created_lease_ids.append(lease_id)
         if self._on_create is not None:
-            await self._on_create(scope_key=scope_key, lease_id=lease_id)
+            await self._on_create(scope_key=mount_plan.scope_key, lease_id=lease_id)
         self._seq += 1
         sid = f"sbx-led-{self._seq}"
         inst = _LedgerFakeInstance(sid, self.instances)
         self.instances[sid] = inst
+        self.storages[sid] = InMemorySandboxFiles(workspace_dir=self.resolve_workspace_host_dir(mount_plan.scope_key))
         return inst
 
-    async def connect_session_sandbox(self, sandbox_id: str) -> _LedgerFakeInstance | None:
-        inst = self.instances.get(sandbox_id)
+    async def connect(self, instance_id: str) -> _LedgerFakeInstance | None:
+        inst = self.instances.get(instance_id)
         if inst is None or inst.destroyed:
             return None
         return inst
 
-    async def cleanup_provisioning_leak(self, *, lease_id: int | None, scope_key: str) -> int:
-        self.cleanup_calls.append((lease_id, scope_key))
-        return 1
+    def open_workspace_storage(self, instance: _LedgerFakeInstance, *, scope_key=None, lock_registry=None) -> InMemorySandboxFiles:
+        del scope_key, lock_registry
+        return self.storages[instance.instance_id]
+
+    async def cleanup_provisioning_leak(
+        self,
+        *,
+        identity=None,
+        active_sandbox_id: str | None = None,
+    ) -> dict[str, int]:
+        del active_sandbox_id
+        if identity is not None:
+            self.cleanup_calls.append((identity.lease_id, identity.scope_key))
+        return {"killed": 1}
 
     async def list_managed_sandboxes(self) -> list[dict]:
         return list(self.remote_sandboxes)
@@ -230,8 +261,8 @@ async def test_write_ahead_provisioning_and_hard_admission_rejects_when_full(tmp
         )
 
         handle_b = await manager.acquire_for_run(sessions, run_b, settings, hydrate=False)
-        assert handle_b.instance.sandbox_id == "sbx-led-2"
-        assert handle_a.instance.destroyed is True
+        assert handle_b.compute.instance_id == "sbx-led-2"
+        assert handle_a.compute.destroyed is True
     finally:
         await manager.aclose()
         await engine.dispose()
@@ -346,7 +377,7 @@ async def test_isolated_ephemeral_compute_destroyed_immediately_on_close_run(tmp
             row.state = RunState.FAILED
         await manager.close_run(child.id)
 
-        assert child_handle.instance.destroyed is True
+        assert child_handle.compute.destroyed is True
         async with sessions() as db:
             child_lease = await db.get(SandboxLease, child_handle.lease_id)
             assert child_lease is not None
@@ -360,7 +391,7 @@ async def test_isolated_ephemeral_compute_destroyed_immediately_on_close_run(tmp
             assert row is not None
             row.state = RunState.COMPLETED
         await manager.close_run(parent.id)
-        assert parent_handle.instance.destroyed is False
+        assert parent_handle.compute.destroyed is False
         async with sessions() as db:
             parent_lease = await db.get(SandboxLease, parent_handle.lease_id)
             assert parent_lease is not None and parent_lease.state == SandboxLeaseState.ACTIVE
@@ -397,7 +428,7 @@ async def test_opensandbox_cold_start_semaphore_metadata_and_warm_pool_governanc
         finally:
             in_flight -= 1
 
-    monkeypatch.setattr("app.services.sandbox.opensandbox.Sandbox.create", _slow_create)
+    monkeypatch.setattr("app.services.sandbox.backends.opensandbox.Sandbox.create", _slow_create)
     cs_vol = CodeSandboxSettings(
         backend="opensandbox",
         service_url="http://sandbox:8090",
@@ -410,7 +441,24 @@ async def test_opensandbox_cold_start_semaphore_metadata_and_warm_pool_governanc
 
     await asyncio.gather(
         *(
-            backend_vol.create_session_sandbox(scope_key=f"t1:u1:session:s-{i}", ttl_seconds=300, lease_id=100 + i)
+            backend_vol.provision(
+                resolve_mount_plan(
+                    tenant_id=1,
+                    scope_key=f"t1:u1:session:s-{i}",
+                    workspace_mode="shared",
+                    settings=cs_vol,
+                    backend_capabilities=backend_vol.capabilities,
+                ),
+                ProvisioningIdentity(
+                    deployment_id=backend_vol.deployment_id,
+                    tenant_id=1,
+                    lease_id=100 + i,
+                    generation=1,
+                    creation_marker=f"m{i:031d}",
+                    scope_key=f"t1:u1:session:s-{i}",
+                ),
+                ttl_seconds=300,
+            )
             for i in range(5)
         )
     )
@@ -450,12 +498,23 @@ async def test_opensandbox_cold_start_semaphore_metadata_and_warm_pool_governanc
     )
     assert spec_with_meta.metadata == {"y_point_managed": "1", "y_point_pool": "y-point-pool-1"}
 
-    inst = await backend_novol.create_session_sandbox(
+    warm_plan = resolve_mount_plan(
+        tenant_id=1,
         scope_key="t1:u1:session:warm-1",
-        ttl_seconds=300,
-        lease_id=777,
+        workspace_mode="shared",
+        settings=cs_novol,
+        backend_capabilities=backend_novol.capabilities,
     )
-    assert inst.sandbox_id == "sbx-warm-1"
+    warm_ident = ProvisioningIdentity(
+        deployment_id=backend_novol.deployment_id,
+        tenant_id=1,
+        lease_id=777,
+        generation=1,
+        creation_marker="w" * 32,
+        scope_key="t1:u1:session:warm-1",
+    )
+    inst = await backend_novol.provision(warm_plan, warm_ident, ttl_seconds=300)
+    assert inst.instance_id == "sbx-warm-1"
     assert len(patched) == 1
     assert patched[0]["y_point_managed"] == "1"
     assert patched[0]["y_point_lease_id"] == "777"
@@ -662,8 +721,8 @@ async def test_multi_tenant_sandbox_lease_preserves_tenant_id_across_full_lifecy
             assert child_scope.tenant_id == 2
             child_dir = backend.resolve_workspace_host_dir(child_scope.scope_key)
             assert child_dir is not None
-            child_dir.mkdir(parents=True, exist_ok=True)
-            (child_dir / "t2-note.md").write_text("from tenant 2 child", encoding="utf-8")
+            (child_dir / "output").mkdir(parents=True, exist_ok=True)
+            (child_dir / "output" / "t2-note.md").write_text("from tenant 2 child", encoding="utf-8")
             manager.register_storage_run(child_run, sessions=sessions, settings=settings, scope=child_scope)
             async with sessions.begin() as db:
                 row = await db.get(AgentRun, child_run.id)
@@ -671,11 +730,22 @@ async def test_multi_tenant_sandbox_lease_preserves_tenant_id_across_full_lifecy
                 row.state = RunState.COMPLETED
 
         with unset_tenant_scope():
+            # close_run 绝不隐式回写父工作区；显式 commit_isolated_workspace_outputs 在 UNSET 作用域下也能按子运行 tenant_id=2 正确提交并登记父租约
             await manager.close_run(child_run.id)
+            parent_dir = backend.resolve_workspace_host_dir(parent_scope.scope_key)
+            assert parent_dir is not None
+            assert not (parent_dir / "output" / "t2-note.md").exists()
 
-        parent_dir = backend.resolve_workspace_host_dir(parent_scope.scope_key)
-        assert parent_dir is not None
-        assert (parent_dir / "t2-note.md").read_text(encoding="utf-8") == "from tenant 2 child"
+            commit_res = await manager.commit_isolated_workspace_outputs(
+                child_run.id,
+                parent_run.id,
+                sessions=sessions,
+                declared_output_paths=["output/t2-note.md"],
+                settings=settings,
+            )
+            assert commit_res.committed is True
+
+        assert (parent_dir / "output" / "t2-note.md").read_text(encoding="utf-8") == "from tenant 2 child"
 
         # 4) 在 tenant_scope(2) 下销毁会话沙箱可精确命中并清理该租约
         await manager.close_run(parent_run.id)

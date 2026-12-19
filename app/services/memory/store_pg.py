@@ -12,7 +12,7 @@ import re
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, exists, func, insert, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -224,7 +224,17 @@ async def verify_recallable_items(
         return {}
     rows = (
         await db.scalars(
-            select(MemoryItem).where(
+            select(MemoryItem)
+            .join(
+                MemoryScope,
+                and_(
+                    MemoryScope.tenant_id == MemoryItem.tenant_id,
+                    MemoryScope.id == MemoryItem.scope_id,
+                    MemoryScope.archived.is_(False),
+                    MemoryScope.is_deleted == 0,
+                ),
+            )
+            .where(
                 MemoryItem.tenant_id == tenant_id,
                 MemoryItem.id.in_(list(wanted)),
                 MemoryItem.scope_id.in_(list(allowed)),
@@ -430,6 +440,75 @@ async def serialize_items(db: AsyncSession, items: Sequence[MemoryItem], scopes:
     return out
 
 
+def normalize_dedupe_key(dedupe_key: str) -> str:
+    """规范化业务幂等去重键：超长时使用完整输入 SHA-256 摘要，禁止简单前缀截断。"""
+    if len(dedupe_key) <= 191:
+        return dedupe_key
+    digest = hashlib.sha256(dedupe_key.encode("utf-8")).hexdigest()
+    return f"{dedupe_key[:120]}:sha:{digest}"
+
+
+def repair_target_digest(
+    *,
+    tenant_id: int,
+    op: str,
+    generation: str,
+    scope_id: int | None,
+    item_id: int | None,
+    revision: int | None,
+    embedding_key: str | None,
+) -> str:
+    """对修复目标完整元组计算稳定 SHA-256 摘要（无截断碰撞）。"""
+    raw = json.dumps(
+        [tenant_id, op, generation, scope_id, item_id, revision, embedding_key],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectionDriftCandidate:
+    """单条待修复记忆投影偏差条目。"""
+
+    item_id: int
+    scope_id: int
+    revision: int
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class OrphanProjectionCandidate:
+    """单条多余孤儿投影条目（源已失效/删除/归档）。"""
+
+    projection_id: int
+    scope_id: int
+    item_id: int
+    index_generation: str
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectionDriftReport:
+    """记忆投影对账偏差统计与有界游标推进结果。"""
+
+    missing_count: int = 0
+    stale_count: int = 0
+    embedding_mismatch_count: int = 0
+    null_vector_count: int = 0
+    orphan_count: int = 0
+    enqueued_upserts: int = 0
+    enqueued_deletes: int = 0
+    coalesced_in_flight: int = 0
+    next_item_cursor: int = 0
+    next_projection_cursor: int = 0
+    has_more_items: bool = False
+    has_more_projections: bool = False
+
+    @property
+    def total_drift(self) -> int:
+        return self.missing_count + self.stale_count + self.embedding_mismatch_count + self.null_vector_count + self.orphan_count
+
+
 async def enqueue_memory_job(
     db: AsyncSession,
     *,
@@ -442,8 +521,8 @@ async def enqueue_memory_job(
     policy_version: int | None = None,
     due_at: datetime | None = None,
 ) -> bool:
-    """同事务幂等入队（按租户内去重键），返回是否新建。"""
-    normalized_key = dedupe_key[:191]
+    """业务写入/提炼同事务幂等入队（按租户内完整去重键永久判重），返回是否新建。"""
+    normalized_key = normalize_dedupe_key(dedupe_key)
     existing = await db.scalar(select(MemoryJob.id).where(MemoryJob.tenant_id == tenant_id, MemoryJob.dedupe_key == normalized_key))
     if existing is not None:
         return False
@@ -598,6 +677,368 @@ async def archive_container_scopes(
     return scope_ids
 
 
+def _source_drift_predicate(
+    active_embedding_key: str | None,
+    *,
+    check_pg_vector: bool = False,
+) -> Any:
+    drift_clauses: list[Any] = [
+        MemoryProjection.id.is_(None),
+        MemoryProjection.revision != MemoryItem.revision,
+        MemoryProjection.scope_id != MemoryItem.scope_id,
+    ]
+    if active_embedding_key:
+        drift_clauses.extend(
+            [
+                MemoryProjection.embedding_key.is_(None),
+                MemoryProjection.embedding_json.is_(None),
+                MemoryProjection.embedding_key != active_embedding_key,
+            ]
+        )
+        if check_pg_vector:
+            drift_clauses.append(MemoryProjection.embedding.is_(None))
+    return or_(*drift_clauses)
+
+
+async def find_projection_drift_chunk(
+    db: AsyncSession,
+    tenant_id: int,
+    *,
+    index_generation: str,
+    active_embedding_key: str | None = None,
+    scope_ids: Sequence[int] | None = None,
+    after_item_id: int = 0,
+    after_projection_id: int = 0,
+    chunk_size: int = 100,
+    scan_items: bool = True,
+    scan_projections: bool = True,
+) -> tuple[list[ProjectionDriftCandidate], list[OrphanProjectionCandidate], ProjectionDriftReport]:
+    """从可索引源条目出发左连接投影（并反向检查多余/证据已撤回投影），按稳定主键分段发现全部偏差。"""
+    limit = max(1, min(int(chunk_size), 500))
+    scope_filter = [int(s) for s in scope_ids] if scope_ids is not None else None
+    if scope_filter is not None and not scope_filter:
+        return [], [], ProjectionDriftReport()
+
+    upserts: list[ProjectionDriftCandidate] = []
+    missing_count = stale_count = mismatch_count = null_vec_count = 0
+    next_item_cursor = int(after_item_id)
+    has_more_items = False
+
+    if scan_items:
+        bind = db.get_bind()
+        is_pg = bool(bind is not None and bind.dialect.name == "postgresql")
+        src_conds: list[Any] = [
+            MemoryItem.tenant_id == tenant_id,
+            MemoryItem.state == MemoryItemState.ACTIVE.value,
+            MemoryItem.is_deleted == 0,
+            MemoryItem.id > int(after_item_id),
+        ]
+        if scope_filter is not None:
+            src_conds.append(MemoryItem.scope_id.in_(scope_filter))
+
+        src_stmt = (
+            select(
+                MemoryItem.id,
+                MemoryItem.scope_id,
+                MemoryItem.revision,
+                MemoryProjection.id.label("proj_id"),
+                MemoryProjection.scope_id.label("proj_scope_id"),
+                MemoryProjection.revision.label("proj_revision"),
+                MemoryProjection.embedding_key.label("proj_embedding_key"),
+                MemoryProjection.embedding_json.label("proj_embedding_json"),
+                MemoryProjection.embedding.is_(None).label("proj_vec_is_null"),
+            )
+            .join(
+                MemoryScope,
+                and_(
+                    MemoryScope.tenant_id == MemoryItem.tenant_id,
+                    MemoryScope.id == MemoryItem.scope_id,
+                    MemoryScope.archived.is_(False),
+                    MemoryScope.is_deleted == 0,
+                ),
+            )
+            .outerjoin(
+                MemoryProjection,
+                and_(
+                    MemoryProjection.tenant_id == MemoryItem.tenant_id,
+                    MemoryProjection.item_id == MemoryItem.id,
+                    MemoryProjection.index_generation == index_generation,
+                    MemoryProjection.is_deleted == 0,
+                ),
+            )
+            .where(*src_conds, _source_drift_predicate(active_embedding_key, check_pg_vector=is_pg))
+            .order_by(MemoryItem.id.asc())
+            .limit(limit + 1)
+        )
+        src_rows = list((await db.execute(src_stmt)).all())
+        has_more_items = len(src_rows) > limit
+        if has_more_items:
+            src_rows = src_rows[:limit]
+
+        evidence_ok = await valid_evidence_item_ids(db, tenant_id, [int(r.id) for r in src_rows]) if src_rows else set()
+        for row in src_rows:
+            iid = int(row.id)
+            next_item_cursor = max(next_item_cursor, iid)
+            if iid not in evidence_ok:
+                continue
+            if row.proj_id is None:
+                reason = "missing"
+                missing_count += 1
+            elif int(row.proj_revision) != int(row.revision) or int(row.proj_scope_id) != int(row.scope_id):
+                reason = "stale_revision"
+                stale_count += 1
+            elif active_embedding_key and (
+                row.proj_embedding_key is None
+                or row.proj_embedding_json is None
+                or (is_pg and bool(row.proj_vec_is_null))
+            ):
+                reason = "null_vector"
+                null_vec_count += 1
+            else:
+                reason = "embedding_mismatch"
+                mismatch_count += 1
+            upserts.append(
+                ProjectionDriftCandidate(
+                    item_id=iid,
+                    scope_id=int(row.scope_id),
+                    revision=int(row.revision),
+                    reason=reason,
+                )
+            )
+
+    orphans: list[OrphanProjectionCandidate] = []
+    next_projection_cursor = int(after_projection_id)
+    has_more_projections = False
+
+    if scan_projections:
+        orphan_conds: list[Any] = [
+            MemoryProjection.tenant_id == tenant_id,
+            MemoryProjection.index_generation == index_generation,
+            MemoryProjection.is_deleted == 0,
+            MemoryProjection.id > int(after_projection_id),
+        ]
+        if scope_filter is not None:
+            orphan_conds.append(MemoryProjection.scope_id.in_(scope_filter))
+        has_valid_evidence = exists(
+            select(1).where(
+                MemoryEvidence.tenant_id == MemoryProjection.tenant_id,
+                MemoryEvidence.item_id == MemoryProjection.item_id,
+                MemoryEvidence.source_state == MemorySourceState.VALID.value,
+                MemoryEvidence.suppressed.is_(False),
+                MemoryEvidence.is_deleted == 0,
+            )
+        )
+        orphan_stmt = (
+            select(
+                MemoryProjection.id,
+                MemoryProjection.scope_id,
+                MemoryProjection.item_id,
+                MemoryProjection.index_generation,
+            )
+            .outerjoin(
+                MemoryItem,
+                and_(
+                    MemoryItem.tenant_id == MemoryProjection.tenant_id,
+                    MemoryItem.id == MemoryProjection.item_id,
+                ),
+            )
+            .outerjoin(
+                MemoryScope,
+                and_(
+                    MemoryScope.tenant_id == MemoryProjection.tenant_id,
+                    MemoryScope.id == MemoryProjection.scope_id,
+                ),
+            )
+            .where(
+                *orphan_conds,
+                or_(
+                    MemoryItem.id.is_(None),
+                    MemoryItem.is_deleted != 0,
+                    MemoryItem.state != MemoryItemState.ACTIVE.value,
+                    MemoryScope.id.is_(None),
+                    MemoryScope.is_deleted != 0,
+                    MemoryScope.archived.is_(True),
+                    ~has_valid_evidence,
+                ),
+            )
+            .order_by(MemoryProjection.id.asc())
+            .limit(limit + 1)
+        )
+        orphan_rows = list((await db.execute(orphan_stmt)).all())
+        has_more_projections = len(orphan_rows) > limit
+        if has_more_projections:
+            orphan_rows = orphan_rows[:limit]
+        for row in orphan_rows:
+            pid = int(row.id)
+            next_projection_cursor = max(next_projection_cursor, pid)
+            orphans.append(
+                OrphanProjectionCandidate(
+                    projection_id=pid,
+                    scope_id=int(row.scope_id),
+                    item_id=int(row.item_id),
+                    index_generation=str(row.index_generation),
+                )
+            )
+
+    report = ProjectionDriftReport(
+        missing_count=missing_count,
+        stale_count=stale_count,
+        embedding_mismatch_count=mismatch_count,
+        null_vector_count=null_vec_count,
+        orphan_count=len(orphans),
+        next_item_cursor=next_item_cursor,
+        next_projection_cursor=next_projection_cursor,
+        has_more_items=has_more_items,
+        has_more_projections=has_more_projections,
+    )
+    return upserts, orphans, report
+
+
+async def enqueue_projection_repair_jobs(
+    db: AsyncSession,
+    *,
+    tenant_id: int,
+    index_generation: str,
+    upsert_items: Sequence[ProjectionDriftCandidate] = (),
+    orphan_projections: Sequence[OrphanProjectionCandidate] = (),
+    active_embedding_key: str | None = None,
+) -> tuple[int, int, int]:
+    """批量查在途修复集合并合并同目标在途任务，保留已结束审计记录，支持 A -> B -> A 反复修复。"""
+    target_item_ids = sorted(
+        {*(c.item_id for c in upsert_items), *(o.item_id for o in orphan_projections)}
+    )
+    if not target_item_ids:
+        return 0, 0, 0
+
+    in_flight_rows = (
+        await db.execute(
+            select(MemoryJob.item_id, MemoryJob.scope_id, MemoryJob.payload).where(
+                MemoryJob.tenant_id == tenant_id,
+                MemoryJob.kind == MemoryJobKind.INDEX.value,
+                MemoryJob.state.in_((MemoryJobState.PENDING.value, MemoryJobState.CLAIMED.value)),
+                MemoryJob.item_id.in_(target_item_ids),
+            )
+        )
+    ).all()
+
+    in_flight_targets: set[str] = set()
+    for row_item_id, row_scope_id, row_payload in in_flight_rows:
+        payload = row_payload if isinstance(row_payload, Mapping) else {}
+        existing_digest = payload.get("repair_target")
+        if isinstance(existing_digest, str) and existing_digest:
+            in_flight_targets.add(existing_digest)
+        else:
+            op = str(payload.get("op") or MemoryIndexOperation.UPSERT.value)
+            gen = str(payload.get("generation") or index_generation)
+            rev = int(payload["revision"]) if payload.get("revision") is not None else None
+            ek = str(payload["expected_embedding_key"]) if payload.get("expected_embedding_key") else None
+            sid = int(payload["scope_id"]) if payload.get("scope_id") is not None else (int(row_scope_id) if row_scope_id is not None else None)
+            in_flight_targets.add(
+                repair_target_digest(
+                    tenant_id=tenant_id,
+                    op=op,
+                    generation=gen,
+                    scope_id=sid,
+                    item_id=int(row_item_id) if row_item_id is not None else None,
+                    revision=rev,
+                    embedding_key=ek,
+                )
+            )
+
+    now = shanghai_now(naive=True)
+    new_job_rows: list[dict[str, Any]] = []
+    upserts_enqueued = 0
+    deletes_enqueued = 0
+    coalesced = 0
+
+    for cand in upsert_items:
+        target = repair_target_digest(
+            tenant_id=tenant_id,
+            op=MemoryIndexOperation.UPSERT.value,
+            generation=index_generation,
+            scope_id=cand.scope_id,
+            item_id=cand.item_id,
+            revision=cand.revision,
+            embedding_key=active_embedding_key,
+        )
+        if target in in_flight_targets:
+            coalesced += 1
+            continue
+        in_flight_targets.add(target)
+        payload: dict[str, Any] = {
+            "op": MemoryIndexOperation.UPSERT.value,
+            "revision": cand.revision,
+            "generation": index_generation,
+            "scope_id": cand.scope_id,
+            "repair_target": target,
+            "repair_reason": cand.reason,
+        }
+        if active_embedding_key is not None:
+            payload["expected_embedding_key"] = active_embedding_key
+        new_job_rows.append(
+            {
+                "tenant_id": tenant_id,
+                "kind": MemoryJobKind.INDEX.value,
+                "scope_id": cand.scope_id,
+                "item_id": cand.item_id,
+                "payload": payload,
+                "dedupe_key": f"repair:u:{target[:32]}:{uuid4().hex[:12]}",
+                "state": MemoryJobState.PENDING.value,
+                "attempts": 0,
+                "due_at": now,
+                "create_time": now,
+                "update_time": now,
+                "is_deleted": 0,
+                "status": 1,
+            }
+        )
+        upserts_enqueued += 1
+
+    for orphan in orphan_projections:
+        target = repair_target_digest(
+            tenant_id=tenant_id,
+            op=MemoryIndexOperation.DELETE.value,
+            generation=orphan.index_generation,
+            scope_id=orphan.scope_id,
+            item_id=orphan.item_id,
+            revision=None,
+            embedding_key=None,
+        )
+        if target in in_flight_targets:
+            coalesced += 1
+            continue
+        in_flight_targets.add(target)
+        new_job_rows.append(
+            {
+                "tenant_id": tenant_id,
+                "kind": MemoryJobKind.INDEX.value,
+                "scope_id": orphan.scope_id,
+                "item_id": orphan.item_id,
+                "payload": {
+                    "op": MemoryIndexOperation.DELETE.value,
+                    "generation": orphan.index_generation,
+                    "scope_id": orphan.scope_id,
+                    "repair_target": target,
+                    "repair_reason": "orphan_projection",
+                },
+                "dedupe_key": f"repair:d:{target[:32]}:{uuid4().hex[:12]}",
+                "state": MemoryJobState.PENDING.value,
+                "attempts": 0,
+                "due_at": now,
+                "create_time": now,
+                "update_time": now,
+                "is_deleted": 0,
+                "status": 1,
+            }
+        )
+        deletes_enqueued += 1
+
+    if new_job_rows:
+        await db.execute(insert(MemoryJob), new_job_rows)
+        await db.flush()
+    return upserts_enqueued, deletes_enqueued, coalesced
+
+
 async def has_embedding_key_mismatch(
     db: AsyncSession,
     tenant_id: int,
@@ -606,20 +1047,35 @@ async def has_embedding_key_mismatch(
     index_generation: str,
     active_embedding_key: str,
 ) -> bool:
-    """检测范围内是否存在与当前活跃 embedding_key 不匹配的派生投影（含空向量）。"""
+    """从可索引源条目左连接投影探测缺行、版本落后、空向量或模型不匹配（单条 LIMIT 1 常数开销）。"""
     if not scope_ids or not active_embedding_key:
         return False
     hit = await db.scalar(
-        select(MemoryProjection.id)
-        .where(
-            MemoryProjection.tenant_id == tenant_id,
-            MemoryProjection.index_generation == index_generation,
-            MemoryProjection.scope_id.in_(list(scope_ids)),
-            MemoryProjection.is_deleted == 0,
-            or_(
-                MemoryProjection.embedding_key.is_(None),
-                MemoryProjection.embedding_key != active_embedding_key,
+        select(MemoryItem.id)
+        .join(
+            MemoryScope,
+            and_(
+                MemoryScope.tenant_id == MemoryItem.tenant_id,
+                MemoryScope.id == MemoryItem.scope_id,
+                MemoryScope.archived.is_(False),
+                MemoryScope.is_deleted == 0,
             ),
+        )
+        .outerjoin(
+            MemoryProjection,
+            and_(
+                MemoryProjection.tenant_id == MemoryItem.tenant_id,
+                MemoryProjection.item_id == MemoryItem.id,
+                MemoryProjection.index_generation == index_generation,
+                MemoryProjection.is_deleted == 0,
+            ),
+        )
+        .where(
+            MemoryItem.tenant_id == tenant_id,
+            MemoryItem.scope_id.in_(list(scope_ids)),
+            MemoryItem.state == MemoryItemState.ACTIVE.value,
+            MemoryItem.is_deleted == 0,
+            _source_drift_predicate(active_embedding_key),
         )
         .limit(1)
     )
@@ -633,27 +1089,28 @@ async def enqueue_embedding_key_rebuilds(
     *,
     index_generation: str,
     active_embedding_key: str,
+    max_items: int = 16,
 ) -> int:
-    """为范围内缺失或 embedding_key 漂移的生效条目异步登记补建索引任务（按 embedding_key 幂等去重）。"""
+    """在线召回有界修复提示：按稳定主键上限批量探测缺失/漂移条目并合并在途任务（SQL 次数常数级）。"""
     if not scope_ids or not active_embedding_key:
         return 0
-    items = (
-        await db.scalars(
-            select(MemoryItem)
-            .where(
-                MemoryItem.tenant_id == tenant_id,
-                MemoryItem.scope_id.in_(list(scope_ids)),
-                MemoryItem.state == MemoryItemState.ACTIVE.value,
-                MemoryItem.is_deleted == 0,
-            )
-            .order_by(MemoryItem.id)
-        )
-    ).all()
-    created = 0
-    for item in items:
-        if await enqueue_index_upsert(db, item, generation=index_generation, dedupe_suffix=f"ek:{active_embedding_key}"):
-            created += 1
-    return created
+    upserts, orphans, _report = await find_projection_drift_chunk(
+        db,
+        tenant_id,
+        index_generation=index_generation,
+        active_embedding_key=active_embedding_key,
+        scope_ids=scope_ids,
+        chunk_size=max(1, int(max_items)),
+    )
+    enq_upserts, enq_deletes, _coalesced = await enqueue_projection_repair_jobs(
+        db,
+        tenant_id=tenant_id,
+        index_generation=index_generation,
+        upsert_items=upserts,
+        orphan_projections=orphans,
+        active_embedding_key=active_embedding_key,
+    )
+    return enq_upserts + enq_deletes
 
 
 class PgMemoryStore:

@@ -15,10 +15,16 @@ from app.core.enums.run import InterruptKind, InterruptState, RunExecutionMode, 
 from app.models.artifact import Artifact
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun, AgentRunMessage, RunInterrupt, RunStepSnapshot
-from app.services.harness.engine import execute_text_run
-from app.services.runs.interrupts import persist_interrupt
-from app.services.runs.lifecycle import RunConflictError, claim_run, complete_run, create_run
-from app.services.runs.streaming.ag_ui import load_ag_ui_frames
+from app.services.runtime.execution import execute_text_run
+from app.services.runtime.interrupts import persist_interrupt
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.finalization import complete_run
+from app.services.runtime.lifecycle import (
+    RunConflictError,
+    create_run,
+    attempt_from_run,
+)
+from app.services.runtime.streaming.ag_ui import load_ag_ui_frames
 from app.services.sessions.delegation import (
     _resolve_child_workspace_mode,
     get_max_parallel_subagents,
@@ -30,8 +36,8 @@ from app.services.sessions.delegation import (
     set_max_parallel_subagents,
     subagent_dispatch_blocked_predicate,
 )
-from app.services.tools.assembly import make_worker_tool_resolver
-from app.services.tools.registry import ToolContext
+from app.services.tools.bindings import make_worker_tool_resolver
+from app.services.tools.bindings import ToolContext
 from tests.support.ag_ui import validate_frames
 from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls, extract_all_text, invoke_tool
 from tests.sessions._helpers import session_test_env
@@ -73,7 +79,7 @@ async def test_background_delegation_detached_and_main_can_continue(tmp_path: Pa
             allow_ad_hoc=True,
         )
 
-        # 1. background=True 在个人会话中允许并默认使用 shared 工作区且立即返回，不中断主运行
+        # 1. background=True 在个人会话中允许并默认使用 isolated 安全隔离工作区且立即返回，不中断主运行
         dispatched_raw = await invoke_tool(
             tool,
             del_ctx,
@@ -83,7 +89,7 @@ async def test_background_delegation_detached_and_main_can_continue(tmp_path: Pa
                     {
                         "role": "市场调研员",
                         "task": "后台竞品分析",
-                        "instruction": "在共享工作区整理竞品对比报告",
+                        "instruction": "在隔离工作区整理竞品对比报告",
                         "enable_code_execution": True,
                     }
                 ],
@@ -93,7 +99,7 @@ async def test_background_delegation_detached_and_main_can_continue(tmp_path: Pa
         assert dispatched["background"] is True
         assert len(dispatched["dispatched"]) == 1
         bg_child_id = dispatched["dispatched"][0]["run_id"]
-        assert dispatched["dispatched"][0]["workspace_mode"] == AgentWorkspaceMode.SHARED.value
+        assert dispatched["dispatched"][0]["workspace_mode"] == AgentWorkspaceMode.ISOLATED.value
         assert dispatched["dispatched"][0]["execution_mode"] == RunExecutionMode.BACKGROUND.value
 
         # 3. 后台子代理不阻塞主运行完成，主运行 COMPLETED 后不级联取消后台子代理
@@ -102,7 +108,7 @@ async def test_background_delegation_detached_and_main_can_continue(tmp_path: Pa
             assert main1_row is not None
             guard_msg = await guard_mentioned_agents_delegated(db, main1_row)
             assert guard_msg is None
-            await complete_run(db, main1_id, main1_lease, final_text="已派发后台竞品分析，你可以继续问其他问题。")
+            await complete_run(db, main1_id, attempt_from_run(main1_row), final_text="已派发后台竞品分析，你可以继续问其他问题。")
 
         async with env.sessions() as db:
             bg_row = await db.get(AgentRun, bg_child_id)
@@ -124,7 +130,7 @@ async def test_background_delegation_detached_and_main_can_continue(tmp_path: Pa
         async with env.sessions.begin() as db:
             main2 = await claim_run(db, main2_id)
             assert main2.lease_token is not None
-            await complete_run(db, main2_id, main2.lease_token, final_text="定价策略讨论完成。")
+            await complete_run(db, main2_id, attempt_from_run(main2), final_text="定价策略讨论完成。")
             await create_run(
                 db,
                 2,
@@ -211,7 +217,7 @@ async def test_background_subagent_context_sync_and_cross_turn_control(tmp_path:
             bg_cancel_id = bg_cancel.id
             bg_done_id = bg_done.id
             bg_done_thread_id = bg_done.thread_id
-            await complete_run(db, main1_id, main1.lease_token, final_text="已启动两个后台任务。")
+            await complete_run(db, main1_id, attempt_from_run(main1), final_text="已启动两个后台任务。")
 
             # 子代理自身不注入兄弟上下文（仅主控接收会话级子代理状态）
             assert await provide_session_subagent_context(db, bg_done, catalog_model=None, resume=False) == []
@@ -267,7 +273,7 @@ async def test_background_subagent_context_sync_and_cross_turn_control(tmp_path:
                     storage_key=f"generated/{deliverable_id}",
                 )
             )
-            await complete_run(db, bg_done_id, bg_done_claimed.lease_token, final_text="后台竞品调研已完成，核心结论已写入报告。")
+            await complete_run(db, bg_done_id, attempt_from_run(bg_done_claimed), final_text="后台竞品调研已完成，核心结论已写入报告。")
 
         # 3. 检查 API：isolated 子代理即便在 main2 活跃时仍可直聊（can_send_message=True），且暴露真实待同步计数与交付物
         threads_resp = await client.get(f"/api/v2/sessions/{session_id}/subagents", headers=owner_headers)
@@ -290,7 +296,9 @@ async def test_background_subagent_context_sync_and_cross_turn_control(tmp_path:
 
         # 4. 完成 main2，再发起 main3：main3 自动收到 bg_done 的完整答复与产物句柄；main3 完成后 pending_main_sync_count 归零
         async with env.sessions.begin() as db:
-            await complete_run(db, main2_id, main2_lease, final_text="已取消第一个后台任务。")
+            main2_row = await db.get(AgentRun, main2_id)
+            assert main2_row is not None
+            await complete_run(db, main2_id, attempt_from_run(main2_row), final_text="已取消第一个后台任务。")
 
         main3_resp = await client.post(
             f"/api/v2/sessions/{session_id}/runs",
@@ -315,7 +323,7 @@ async def test_background_subagent_context_sync_and_cross_turn_control(tmp_path:
                 "后台竞品调研已完成" in d.content and "竞品调研报告.md" in d.content and deliverable_id in d.content
                 for d in delta_docs
             )
-            await complete_run(db, main3_id, main3.lease_token, final_text="已基于竞品调研报告给出最终建议。")
+            await complete_run(db, main3_id, attempt_from_run(main3), final_text="已基于竞品调研报告给出最终建议。")
 
         after_resp = await client.get(f"/api/v2/sessions/{session_id}/subagents", headers=owner_headers)
         assert after_resp.status_code == 200
@@ -360,7 +368,7 @@ async def test_session_level_subagent_claim_slot_guard(tmp_path: Path) -> None:
                     request_key=f"slot-c1-{uuid4().hex[:8]}",
                 )
                 await claim_run(db, child_from_m1.id)
-                await complete_run(db, main1_id, main1.lease_token, final_text="轮次1结束。")
+                await complete_run(db, main1_id, attempt_from_run(main1), final_text="轮次1结束。")
 
             main2_resp = await client.post(
                 f"/api/v2/sessions/{session_id}/runs",
@@ -546,7 +554,7 @@ async def test_detach_waiting_delegation_on_new_main_message_and_heal_checkpoint
         async with env.sessions.begin() as db:
             claimed_child = await claim_run(db, child_id)
             assert claimed_child.lease_token is not None
-            await complete_run(db, child_id, claimed_child.lease_token, final_text="番茄时钟产品规划最终稿已完成。")
+            await complete_run(db, child_id, attempt_from_run(claimed_child), final_text="番茄时钟产品规划最终稿已完成。")
 
         sub_resp = await client.get(f"/api/v2/sessions/{session_id}/subagents", headers=owner_headers)
         assert sub_resp.status_code == 200
@@ -603,7 +611,7 @@ async def test_human_interrupt_and_shared_child_not_detached_on_new_message(tmp_
             await persist_interrupt(
                 db,
                 main1_id,
-                m1.lease_token,
+                attempt_from_run(m1),
                 "cp-human-1",
                 kind=InterruptKind.USER_QUESTION,
                 raw_payload={
@@ -663,8 +671,7 @@ async def test_active_shared_child_blocks_queued_main_run_until_terminal(tmp_pat
             claimed_child = await claim_run(db, shared_child.id)
             assert claimed_child.lease_token is not None
             child_id = claimed_child.id
-            child_lease = claimed_child.lease_token
-            await complete_run(db, main1_id, m1.lease_token, final_text="主运行已收尾，共享子代理仍在运行。")
+            await complete_run(db, main1_id, attempt_from_run(m1), final_text="主运行已收尾，共享子代理仍在运行。")
 
         main2_resp = await client.post(
             f"/api/v2/sessions/{session_id}/runs",
@@ -692,7 +699,9 @@ async def test_active_shared_child_blocks_queued_main_run_until_terminal(tmp_pat
             assert main2 is not None
             await guard_subagent_claim_slot(db, main2)
 
-            await complete_run(db, child_id, child_lease, final_text="共享工作区子代理已完成。")
+            child_row = await db.get(AgentRun, child_id)
+            assert child_row is not None
+            await complete_run(db, child_id, attempt_from_run(child_row), final_text="共享工作区子代理已完成。")
 
         async with env.sessions.begin() as db:
             blocked_after = set(

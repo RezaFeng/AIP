@@ -2,14 +2,44 @@
 """Alembic 异步迁移环境入口（PostgreSQL / SQLite）。"""
 
 import asyncio
+from collections.abc import Callable
 from logging.config import fileConfig
+from typing import Any
 
 from alembic import context
+from alembic.operations import ops as alembic_ops
+import sqlalchemy as sa
+from sqlalchemy.dialects.postgresql import base as pg_base
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.core.config import get_config
 import app.models  # noqa: F401 - registers all models with Base.metadata
 from app.models.base import Base
+from app.models.memory import PgVectorType
+from migrations.helpers import enable_pg_bypass_rls, missing_pg_extension_indexes, verified_pg_extension_indexes
+
+# 向 PostgreSQL 方言反射表注册原生 pgvector 类型，确保 alembic check 能够校验 embedding 列类型而非跳过未知类型。
+_pg_ischema_names: dict[str, Any] = pg_base.ischema_names  # type: ignore[assignment]
+_pg_ischema_names.setdefault("vector", PgVectorType)
+
+
+def _make_include_object(connection: sa.Connection) -> Callable[[sa.schema.SchemaItem, str | None, str, bool, object], bool]:
+    """仅在 PostgreSQL 上排除经系统目录逐项核验合法的 5 个扩展原生索引；任何方言错配或同名异构索引一律不排除。"""
+    is_pg = connection.dialect.name == "postgresql"
+    cached_verified: frozenset[tuple[str, str]] | None = None
+
+    def _include_object(object_: sa.schema.SchemaItem, name: str | None, type_: str, reflected: bool, compare_to: object) -> bool:
+        nonlocal cached_verified
+        if not is_pg:
+            return True
+        if type_ == "index" and reflected and compare_to is None and name is not None and getattr(getattr(object_, "table", None), "name", None) is not None:
+            if cached_verified is None:
+                cached_verified = verified_pg_extension_indexes(connection)
+            if (object_.table.name, name) in cached_verified:
+                return False
+        return True
+
+    return _include_object
 
 
 config = context.config
@@ -33,10 +63,45 @@ def run_migrations_offline() -> None:
         context.run_migrations()
 
 
-def run_sync_migrations(connection) -> None:
+def _make_process_revision_directives(connection: sa.Connection) -> Callable[[Any, Any, list[Any]], None]:
+    """在 PostgreSQL autogenerate / alembic check 阶段校验全部预期扩展索引是否存在且有效，杜绝完全缺失时漏检。"""
+    is_pg = connection.dialect.name == "postgresql"
+
+    def _process_revision_directives(_context: Any, _revision: Any, directives: list[Any]) -> None:
+        if not is_pg or not directives:
+            return
+        missing = missing_pg_extension_indexes(connection)
+        if not missing:
+            return
+        script = directives[0]
+        upgrade_ops = getattr(script, "upgrade_ops", None)
+        if upgrade_ops is None:
+            return
+        for spec in missing:
+            upgrade_ops.ops.append(
+                alembic_ops.CreateIndexOp(
+                    spec.index_name,
+                    spec.table_name,
+                    [sa.text(spec.key_expr)],
+                    unique=False,
+                    postgresql_using=spec.access_method,
+                    postgresql_where=sa.text(spec.predicate) if spec.predicate else None,
+                )
+            )
+
+    return _process_revision_directives
+
+
+def run_sync_migrations(connection: sa.Connection) -> None:
     """使用已提供的数据库连接在事务中执行迁移。"""
-    context.configure(connection=connection, target_metadata=target_metadata)
+    context.configure(
+        connection=connection,
+        target_metadata=target_metadata,
+        include_object=_make_include_object(connection),
+        process_revision_directives=_make_process_revision_directives(connection),
+    )
     with context.begin_transaction():
+        enable_pg_bypass_rls(connection)
         context.run_migrations()
 
 

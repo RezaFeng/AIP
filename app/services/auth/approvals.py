@@ -1,15 +1,23 @@
 # -*- coding: utf-8 -*-
 """企业治理双轨组织冒泡审批状态机（LCA 计算、空心组织上浮、SoD 反自审、终审原子授信与 OA Webhook）。"""
 
-from collections.abc import Sequence
-from datetime import datetime
-from typing import Any
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import suppress
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+import hashlib
+import json
+import re
+from typing import Any, Protocol
+from urllib.parse import urlsplit
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
+from app.core.enums.automation import AutomationApprovalPolicy
 from app.core.enums.governance import (
     ApprovalTicketKind,
     ApprovalTicketState,
@@ -20,10 +28,14 @@ from app.core.enums.governance import (
     RoleSubjectType,
     TenantMemberStatus,
 )
-from app.core.security import RequestActorContext, parse_org_path_ids
+from app.core.enums.tool import SessionApprovalMode, SessionApprovalScope
+from app.core.registry import PluginRegistry, PluginSlot
+from app.core.security import ExecutionPrincipal, RequestActorContext, parse_org_path_ids
+from app.core.settings import RunRuntimeSettings
 from app.models.auth import Admin, AuditEvent
 from app.models.base import shanghai_now
 from app.models.governance import ApprovalTicket, ResourceGrant, Role, RoleBinding
+from app.models.run import AgentRun
 from app.models.tenant import MemberOrgAffiliation, OrgUnit, TenantMember
 from app.schemas.governance import ApprovalTicketOut
 from app.services.auth.grants import (
@@ -40,19 +52,48 @@ from app.services.auth.hooks import (
     unregister_approval_webhook_listener,
     validate_grant_target,
 )
+from app.services.auth.identity import audit
 
 __all__ = [
+    "DEFAULT_ACTION_APPROVAL_TTL_SECONDS",
+    "LARGE_ARGS_REF_THRESHOLD_BYTES",
+    "SESSION_GRANT_SCHEMA_VERSION",
+    "ApprovalPolicyConflictError",
+    "ApprovalPolicyStore",
+    "ApprovedActionEvidence",
+    "SessionGrantEventRecorder",
+    "allowed_session_tools",
+    "approval_preview",
     "approve_ticket",
+    "build_action_binding_payload",
+    "build_revoked_policy",
     "cancel_ticket",
+    "canonicalize_tool_arguments",
     "compute_lca_org_path",
     "create_approval_ticket",
     "enrich_approval_tickets",
     "get_approval_ticket",
+    "is_automation_auto_approved",
+    "is_session_tool_allowed",
     "list_approval_tickets",
+    "prepare_session_grant",
     "preview_approval_chain",
+    "register_approval_policy_store",
+    "register_approval_preview_provider",
     "register_approval_webhook_listener",
+    "register_session_grant_event_recorder",
+    "register_session_grant_provider",
     "reject_ticket",
+    "revoke_session_tool_grant",
+    "save_session_grant",
+    "serialize_policy_tools",
+    "session_policy_output",
+    "unregister_approval_policy_store",
     "unregister_approval_webhook_listener",
+    "unregister_session_grant_provider",
+    "validate_action_binding_expiry",
+    "validate_approved_action_binding",
+    "verify_action_approval_evidence",
 ]
 
 _OUTBOUND_KINDS: frozenset[str] = frozenset(
@@ -1177,3 +1218,524 @@ async def enrich_approval_tickets(
             )
         )
     return outputs
+
+
+# ---------------------------------------------------------------------------
+# 运行时单动作绑定审批证据与 v2 会话放行策略（零反向依赖 runtime / tools / artifacts）
+# ---------------------------------------------------------------------------
+
+LARGE_ARGS_REF_THRESHOLD_BYTES = 16_384
+SESSION_GRANT_SCHEMA_VERSION = 2
+DEFAULT_ACTION_APPROVAL_TTL_SECONDS = 24 * 3600
+_SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+
+
+class ApprovalPolicyConflictError(RuntimeError):
+    """会话审批放行策略存储不可用或版本冲突异常。"""
+
+
+def _canonical_json_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {str(k): _canonical_json_value(value[k]) for k in sorted(value.keys(), key=lambda x: str(x))}
+    if isinstance(value, (list, tuple)):
+        return [_canonical_json_value(item) for item in value]
+    return value
+
+
+def canonicalize_tool_arguments(args: Mapping[str, Any] | None) -> tuple[dict[str, Any], str, int]:
+    """将工具入参规范化为确定性字典，并返回 `(normalized_args, sha256_hex, utf8_byte_size)`。"""
+    normalized = _canonical_json_value(args if isinstance(args, Mapping) else {})
+    assert isinstance(normalized, dict)
+    encoded = json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    return normalized, hashlib.sha256(encoded).hexdigest(), len(encoded)
+
+
+def build_action_binding_payload(
+    spec: Any | None,
+    *,
+    principal: ExecutionPrincipal,
+    args: Mapping[str, Any] | None,
+    tool_name: str | None = None,
+    expires_at: str | datetime | None = None,
+    ttl_seconds: int | None = DEFAULT_ACTION_APPROVAL_TTL_SECONDS,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """为单次人工审批动作生成完整的不可篡改绑定载荷（大参数仅保存受控引用与 SHA-256 摘要，并默认填充明确 expires_at）。"""
+    _, args_digest, args_bytes = canonicalize_tool_arguments(args)
+    canonical_name = str(spec.name if spec is not None else (tool_name or "")).strip()
+    call_kind = str(spec.call_kind.value if spec is not None else "tool")
+    binding = spec.binding if spec is not None else None
+    decision = spec.decision if spec is not None else None
+    resource_type = binding.resource_type if binding is not None else None
+    resource_id = binding.resource_id if binding is not None else None
+    binding_version = (
+        binding.binding_version
+        if (binding is not None and binding.binding_version)
+        else f"{resource_type or 'builtin'}:{canonical_name}:v1"
+    )
+    credential_ref = (
+        binding.credential_ref
+        if (binding is not None and binding.credential_ref is not None)
+        else f"principal:{principal.effective_principal_id}"
+    )
+    policy_version = decision.policy_version if decision is not None else "v1"
+    scope = principal.resource_scope
+    action_scope = (
+        f"{scope.scope_kind}:{scope.space_id or scope.project_id or scope.automation_id or scope.parent_run_id or principal.run_owner_id}"
+    )
+    if isinstance(expires_at, datetime):
+        resolved_expires_at = expires_at.isoformat()
+    elif isinstance(expires_at, str) and expires_at.strip():
+        resolved_expires_at = expires_at.strip()
+    else:
+        effective_ttl = DEFAULT_ACTION_APPROVAL_TTL_SECONDS if ttl_seconds is None else int(ttl_seconds)
+        if effective_ttl <= 0:
+            raise ValueError("审批动作绑定有效期 ttl_seconds 必须为正整数")
+        base_now = now if now is not None else shanghai_now()
+        resolved_expires_at = (base_now + timedelta(seconds=effective_ttl)).isoformat()
+    payload: dict[str, Any] = {
+        "version": 1,
+        "tool_name": canonical_name,
+        "tool_identity": f"{call_kind}:{canonical_name}",
+        "binding_version": binding_version,
+        "resource_type": resource_type,
+        "resource_id": resource_id,
+        "tenant_id": principal.tenant_id,
+        "principal_fingerprint": principal.fingerprint(),
+        "credential_ref": credential_ref,
+        "action_scope": action_scope,
+        "policy_version": policy_version,
+        "args_digest": args_digest,
+        "args_bytes": args_bytes,
+        "args_ref": f"sha256:{args_digest}",
+        "expires_at": resolved_expires_at,
+    }
+    return payload
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovedActionEvidence:
+    """单次人工批准绑定的不可变执行证据。"""
+
+    interrupt_id: str
+    call_id: str
+    tool_name: str
+    binding_version: str
+    resource_type: str | None
+    resource_id: str | None
+    tenant_id: int
+    principal_fingerprint: str
+    credential_ref: str | None
+    action_scope: str
+    policy_version: str
+    args_digest: str
+    expires_at: str | None = None
+
+    @classmethod
+    def from_binding_dict(cls, interrupt_id: str, call_id: str, raw: Any) -> "ApprovedActionEvidence | None":
+        if not isinstance(raw, Mapping):
+            return None
+        tool_name = raw.get("tool_name")
+        binding_version = raw.get("binding_version")
+        tenant_id = raw.get("tenant_id")
+        principal_fp = raw.get("principal_fingerprint")
+        action_scope = raw.get("action_scope")
+        args_digest = raw.get("args_digest")
+        if (
+            not isinstance(tool_name, str)
+            or not tool_name.strip()
+            or not isinstance(binding_version, str)
+            or not binding_version.strip()
+            or isinstance(tenant_id, bool)
+            or not isinstance(tenant_id, int)
+            or not isinstance(principal_fp, str)
+            or not principal_fp.strip()
+            or not isinstance(action_scope, str)
+            or not action_scope.strip()
+            or not isinstance(args_digest, str)
+            or not re.fullmatch(r"[0-9a-fA-F]{64}", args_digest.strip())
+        ):
+            return None
+        return cls(
+            interrupt_id=str(interrupt_id),
+            call_id=str(call_id),
+            tool_name=tool_name.strip(),
+            binding_version=binding_version.strip(),
+            resource_type=str(raw["resource_type"]) if raw.get("resource_type") is not None else None,
+            resource_id=str(raw["resource_id"]) if raw.get("resource_id") is not None else None,
+            tenant_id=int(tenant_id),
+            principal_fingerprint=principal_fp.strip(),
+            credential_ref=str(raw["credential_ref"]) if raw.get("credential_ref") is not None else None,
+            action_scope=action_scope.strip(),
+            policy_version=str(raw.get("policy_version") or "v1"),
+            args_digest=args_digest.strip(),
+            expires_at=str(raw["expires_at"]) if raw.get("expires_at") is not None else None,
+        )
+
+
+def validate_action_binding_expiry(
+    binding: Any,
+    *,
+    now: datetime | None = None,
+) -> bool:
+    """校验审批动作绑定载荷是否包含合法且未过期的 expires_at（缺字段、格式错误或已过期均返回 False）。"""
+    if not isinstance(binding, Mapping):
+        return False
+    raw_exp = binding.get("expires_at")
+    if not isinstance(raw_exp, str) or not raw_exp.strip():
+        return False
+    try:
+        cleaned = raw_exp.strip()
+        exp_str = cleaned[:-1] + "+00:00" if cleaned.endswith(("Z", "z")) else cleaned
+        exp_dt = datetime.fromisoformat(exp_str)
+        cur = now if now is not None else shanghai_now()
+        if exp_dt.tzinfo is None:
+            exp_dt = exp_dt.replace(tzinfo=_SHANGHAI_TZ)
+        if cur.tzinfo is None:
+            cur = cur.replace(tzinfo=_SHANGHAI_TZ)
+        return exp_dt > cur
+    except ValueError:
+        return False
+
+
+def validate_approved_action_binding(
+    interrupt_id: str,
+    action: Any,
+    *,
+    expected_tenant_id: int | None = None,
+    now: datetime | None = None,
+) -> ApprovedActionEvidence | None:
+    """无条件校验审批动作的 binding 证据完整性、身份/参数摘要一致性与有效期；任何缺失或损坏均返回 None。"""
+    if not isinstance(action, Mapping):
+        return None
+    action_name = str(action.get("name") or "").strip()
+    call_id = str(action.get("call_id") or "").strip()
+    binding = action.get("binding")
+    if not action_name or not isinstance(binding, Mapping):
+        return None
+    evidence = ApprovedActionEvidence.from_binding_dict(interrupt_id, call_id, binding)
+    if evidence is None:
+        return None
+    if evidence.tool_name != action_name:
+        return None
+    if expected_tenant_id is not None and evidence.tenant_id != int(expected_tenant_id):
+        return None
+    action_args_digest = action.get("args_digest")
+    if isinstance(action_args_digest, str) and action_args_digest.strip() and action_args_digest.strip() != evidence.args_digest:
+        return None
+    raw_args_ref = binding.get("args_ref")
+    if isinstance(raw_args_ref, str) and raw_args_ref.strip().startswith("sha256:"):
+        if raw_args_ref.strip()[len("sha256:") :] != evidence.args_digest:
+            return None
+    if not validate_action_binding_expiry(binding, now=now):
+        return None
+    return evidence
+
+
+def verify_action_approval_evidence(
+    evidence: ApprovedActionEvidence,
+    *,
+    spec: Any | None,
+    principal: ExecutionPrincipal,
+    args_digest: str,
+    now: datetime | None = None,
+) -> bool:
+    """将人工批准证据与当前实时工具绑定、执行主体和规范化参数摘要做精确核对。"""
+    if evidence.tenant_id != principal.tenant_id:
+        return False
+    if evidence.principal_fingerprint != principal.fingerprint():
+        return False
+    if evidence.args_digest != args_digest:
+        return False
+    scope = principal.resource_scope
+    expected_scope = (
+        f"{scope.scope_kind}:{scope.space_id or scope.project_id or scope.automation_id or scope.parent_run_id or principal.run_owner_id}"
+    )
+    if evidence.action_scope != expected_scope:
+        return False
+    if spec is not None:
+        if evidence.tool_name != spec.name:
+            return False
+        live_binding = spec.binding
+        expected_bver = live_binding.binding_version or f"{live_binding.resource_type or 'builtin'}:{spec.name}:v1"
+        if evidence.binding_version != expected_bver:
+            return False
+        if evidence.resource_type != live_binding.resource_type or evidence.resource_id != live_binding.resource_id:
+            return False
+        expected_cred = live_binding.credential_ref if live_binding.credential_ref is not None else f"principal:{principal.effective_principal_id}"
+        if evidence.credential_ref != expected_cred:
+            return False
+    return validate_action_binding_expiry({"expires_at": evidence.expires_at}, now=now)
+
+
+_GrantFn = Callable[[AsyncSession, AgentRun, RunRuntimeSettings], Awaitable[dict[str, dict]]]
+_Settings = RunRuntimeSettings | None
+SessionGrantEventRecorder = Callable[[AsyncSession, AgentRun, dict[str, Any]], Awaitable[None]]
+
+
+class ApprovalPolicyStore(Protocol):
+    async def read(self, db: AsyncSession, run: AgentRun) -> tuple[str, dict | None, int] | None: ...
+    async def write(self, db: AsyncSession, run: AgentRun, scope_id: str, expected_version: int, policy: dict) -> bool: ...
+
+
+_SESSION_GRANT_PROVIDERS: PluginRegistry[str, _GrantFn] = PluginRegistry("auth.approvals.session_grant_providers")
+_APPROVAL_POLICY_STORES: PluginRegistry[str, ApprovalPolicyStore] = PluginRegistry("auth.approvals.policy_stores")
+_APPROVAL_PREVIEW_PROVIDERS: PluginRegistry[str, Callable[[dict], dict]] = PluginRegistry(
+    "auth.approvals.preview_providers"
+)
+_SESSION_GRANT_EVENT_RECORDER: PluginSlot[SessionGrantEventRecorder] = PluginSlot(
+    "auth.approvals.session_grant_event_recorder"
+)
+
+
+def register_approval_preview_provider(tool_name: str, provider: Callable[[dict], dict]) -> None:
+    _APPROVAL_PREVIEW_PROVIDERS.register(tool_name, provider)
+
+
+def register_approval_policy_store(name: str, store: ApprovalPolicyStore) -> None:
+    _APPROVAL_POLICY_STORES.register(name, store)
+
+
+def unregister_approval_policy_store(name: str) -> None:
+    _APPROVAL_POLICY_STORES.unregister(name)
+
+
+def register_session_grant_provider(name: str, provider: _GrantFn) -> None:
+    _SESSION_GRANT_PROVIDERS.register(name, provider)
+
+
+def unregister_session_grant_provider(name: str) -> None:
+    _SESSION_GRANT_PROVIDERS.unregister(name)
+
+
+def register_session_grant_event_recorder(recorder: SessionGrantEventRecorder | None) -> None:
+    """由 runtime 域注册会话放行策略变更事件写入回调，保持 auth 零反向依赖 runtime。"""
+    _SESSION_GRANT_EVENT_RECORDER.set(recorder)
+
+
+def _grant_key(i: dict) -> tuple[Any, ...]:
+    return (
+        i.get("resource_type") or "mcp",
+        i.get("resource_id") if i.get("resource_id") is not None else i.get("connection_id"),
+        i.get("tool_name") or i.get("remote_name"),
+    )
+
+
+def _is_valid_v2_session_grant(item: Any) -> bool:
+    """校验持久化会话放行记录是否具备完整的显式工具版本、主体、资源与边界绑定（拒绝缺字段旧证据）。"""
+    if not isinstance(item, Mapping):
+        return False
+    if item.get("grant_schema_version") != SESSION_GRANT_SCHEMA_VERSION:
+        return False
+    boundary = item.get("boundary")
+    return bool(
+        isinstance(item.get("tool_name"), str)
+        and item["tool_name"].strip()
+        and isinstance(item.get("binding_version"), str)
+        and item["binding_version"].strip()
+        and isinstance(item.get("principal_fingerprint"), str)
+        and item["principal_fingerprint"].strip()
+        and isinstance(item.get("resource_type"), str)
+        and item["resource_type"].strip()
+        and item.get("resource_id") is not None
+        and not isinstance(item.get("tenant_id"), bool)
+        and isinstance(item.get("tenant_id"), int)
+        and isinstance(boundary, Mapping)
+        and isinstance(boundary.get("scope_kind"), str)
+    )
+
+
+def _session_grant_matches_candidate(saved_item: Mapping[str, Any], candidate: Mapping[str, Any]) -> bool:
+    """严格按规范化工具名、绑定版本、主体指纹、租户、凭据引用、资源与边界匹配，禁止按展示名/别名单独放行。"""
+    if not _is_valid_v2_session_grant(saved_item) or not _is_valid_v2_session_grant(candidate):
+        return False
+    keys = (
+        "grant_schema_version",
+        "tool_name",
+        "binding_version",
+        "resource_type",
+        "resource_id",
+        "tenant_id",
+        "principal_fingerprint",
+        "credential_ref",
+        "boundary",
+    )
+    return all(saved_item.get(k) == candidate.get(k) for k in keys)
+
+
+async def _candidates(db: AsyncSession, run: AgentRun, active: RunRuntimeSettings) -> dict[str, dict]:
+    if run.require_mcp_approval or active.force_tool_approval:
+        return {}
+    out: dict[str, dict] = {}
+    for fn in _SESSION_GRANT_PROVIDERS.values():
+        out.update(await fn(db, run, active))
+    return out
+
+
+async def _load_policy(db: AsyncSession, run: AgentRun) -> tuple[str, str, dict | None, int] | None:
+    for name, store in _APPROVAL_POLICY_STORES.items():
+        if (found := await store.read(db, run)) is not None:
+            return name, found[0], found[1], found[2]
+    return None
+
+
+def is_automation_auto_approved(run: AgentRun | None, *, run_settings: _Settings = None) -> bool:
+    active = run_settings or RunRuntimeSettings()
+    return bool(
+        run
+        and run.automation_id is not None
+        and not run.require_mcp_approval
+        and not active.force_tool_approval
+        and run.automation_approval_policy == AutomationApprovalPolicy.AUTO_APPROVE.value
+    )
+
+
+async def allowed_session_tools(db: AsyncSession, run: AgentRun, *, run_settings: _Settings = None) -> dict[str, dict]:
+    active = run_settings or RunRuntimeSettings()
+    candidates = await _candidates(db, run, active)
+    if is_automation_auto_approved(run, run_settings=active):
+        return candidates
+    policy = ((await _load_policy(db, run)) or (None, None, None, 0))[2] or {}
+    mode = policy.get("mode")
+    if mode not in (SessionApprovalMode.ALLOW_TOOLS, SessionApprovalMode.ALLOW_ALL) or (
+        mode == SessionApprovalMode.ALLOW_ALL and (run.space_id is not None or not active.session_allow_all)
+    ):
+        return {}
+    saved = [item for item in (policy.get("tools") or ()) if _is_valid_v2_session_grant(item)]
+    return {
+        name: token
+        for name, token in candidates.items()
+        if any(_session_grant_matches_candidate(item, token) for item in saved)
+    }
+
+
+async def is_session_tool_allowed(
+    db: AsyncSession,
+    run: AgentRun,
+    tool_name: str,
+    *,
+    token: dict | None = None,
+    run_settings: _Settings = None,
+) -> bool:
+    allowed = await allowed_session_tools(db, run, run_settings=run_settings)
+    if tool_name not in allowed:
+        return False
+    return _session_grant_matches_candidate(allowed[tool_name], token) if token is not None else True
+
+
+async def prepare_session_grant(
+    db: AsyncSession,
+    run: AgentRun,
+    actions: list[dict],
+    scope: SessionApprovalScope,
+    *,
+    run_settings: _Settings = None,
+) -> dict:
+    if scope == SessionApprovalScope.ONCE:
+        return {}
+    if not actions:
+        raise ValueError("本次审批含不可会话放行的工具或强制审批约束")
+    now_aware = shanghai_now()
+    for action in actions:
+        if (
+            validate_approved_action_binding(
+                "",
+                action,
+                expected_tenant_id=int(run.tenant_id),
+                now=now_aware,
+            )
+            is None
+        ):
+            raise ApprovalPolicyConflictError("审批动作绑定缺失、结构无效或已过期，禁止写入会话放行授权")
+    active = run_settings or RunRuntimeSettings()
+    if (record := await _load_policy(db, run)) is None:
+        raise ValueError("当前运行没有可授权的活动会话")
+    store_name, scope_id, raw_existing, version = record
+    if scope == SessionApprovalScope.ALL and (run.space_id is not None or not active.session_allow_all):
+        raise ValueError("协作空间任务不允许全部允许" if run.space_id is not None else "部署不允许本对话全部允许")
+    candidates, names = await _candidates(db, run, active), {a["name"] for a in actions if isinstance(a.get("name"), str)}
+    if not actions or not names or any(a.get("name") not in candidates for a in actions):
+        raise ValueError("本次审批含不可会话放行的工具或强制审批约束")
+    if scope == SessionApprovalScope.TOOL and len(names) != 1:
+        raise ValueError("本对话允许此工具仅接受同一工具的审批动作")
+    selected = list(candidates.values()) if scope == SessionApprovalScope.ALL else [candidates[next(iter(names))]]
+    existing = {} if (raw_existing or {}).get("mode") == SessionApprovalMode.ALLOW_ALL and not active.session_allow_all else (raw_existing or {})
+    merged = {_grant_key(item): item for item in (*existing.get("tools", ()), *selected)}
+    is_all = scope == SessionApprovalScope.ALL or existing.get("mode") == SessionApprovalMode.ALLOW_ALL
+    policy = {"mode": SessionApprovalMode.ALLOW_ALL if is_all else SessionApprovalMode.ALLOW_TOOLS, "tools": list(merged.values())}
+    return {"store_name": store_name, "session_id": scope_id, "version": version, "policy": policy}
+
+
+async def save_session_grant(db: AsyncSession, run: AgentRun, grant: dict) -> None:
+    if (store := _APPROVAL_POLICY_STORES.get(grant.get("store_name", ""))) is None:
+        raise ApprovalPolicyConflictError("会话放行策略存储不可用")
+    if not await store.write(db, run, grant["session_id"], grant["version"], grant["policy"]):
+        raise ApprovalPolicyConflictError("会话放行策略已变化，请刷新后重试")
+    tools = grant["policy"]["tools"]
+    tools_desc = [f"{i['connection_id']}:{i['remote_name']}" for i in tools if i.get("connection_id") is not None]
+    details = {"mode": grant["policy"]["mode"], "tools": tools_desc, "policy_version": grant["version"] + 1}
+    event_recorder = _SESSION_GRANT_EVENT_RECORDER.get()
+    if event_recorder is not None:
+        await event_recorder(db, run, details)
+    audit(db, "session.approval_policy_changed", actor_id=run.owner_id, target_id=None, subject=grant["session_id"])
+
+
+async def revoke_session_tool_grant(db: AsyncSession, run: AgentRun, tool_name: str, *, run_settings: _Settings = None) -> bool:
+    if (record := await _load_policy(db, run)) is None or (store := _APPROVAL_POLICY_STORES.get(record[0])) is None:
+        return False
+    token = (await _candidates(db, run, run_settings or RunRuntimeSettings())).get(tool_name)
+    saved = list((record[2] or {}).get("tools") or ())
+    left = [i for i in saved if _grant_key(i) != _grant_key(token)] if token is not None else saved
+    if len(left) == len(saved):
+        return False
+    return await store.write(db, run, record[1], record[3], {"mode": SessionApprovalMode.ALLOW_TOOLS if left else SessionApprovalMode.ASK, "tools": left})
+
+
+def serialize_policy_tools(policy: dict | None) -> list[dict[str, Any]]:
+    return [
+        {
+            "tool_id": i.get("connection_tool_id"),
+            "tool_version": i.get("connection_version"),
+            "connection_id": i.get("connection_id"),
+            "remote_name": i.get("remote_name"),
+            "name": str(i.get("name") or i.get("remote_name") or ""),
+        }
+        for i in (policy or {}).get("tools", ())
+        if isinstance(i, dict)
+    ]
+
+
+def session_policy_output(holder: Any, *, run_settings: _Settings = None) -> dict:
+    active, policy = run_settings or RunRuntimeSettings(), holder.approval_policy or {}
+    return {
+        "mode": policy.get("mode", SessionApprovalMode.ASK),
+        "version": holder.approval_policy_version,
+        "tools": serialize_policy_tools(policy),
+        "allow_all_available": active.session_allow_all and not active.force_tool_approval,
+        "force_approval": active.force_tool_approval,
+    }
+
+
+def build_revoked_policy(current_policy: dict | None, tool_id: int | None = None) -> dict:
+    remaining = [i for i in (current_policy or {}).get("tools", ()) if (i.get("connection_tool_id") or i.get("tool_id")) != tool_id] if tool_id else []
+    return {"mode": (current_policy or {}).get("mode", SessionApprovalMode.ALLOW_TOOLS) if remaining else SessionApprovalMode.ASK, "tools": remaining}
+
+
+def approval_preview(arguments: dict, *, tool_name: str | None = None) -> dict:
+    if tool_name and (preview_provider := _APPROVAL_PREVIEW_PROVIDERS.get(tool_name)) is not None:
+        with suppress(Exception):
+            if isinstance(custom := preview_provider(arguments), dict) and custom:
+                return custom
+    preview, id_keys = {}, {"id", "order_id", "project_id", "record_id", "ticket_id", "artifact_id"}
+    for k, v in arguments.items():
+        if k in {"count", "limit", "quantity", "offset", "page"} and type(v) is int and 0 <= v <= 1_000_000:
+            preview[k] = v
+        elif k in id_keys and isinstance(v, (str, int)) and re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", str(v)):
+            preview[k] = str(v)
+        elif k in {"ids", "order_ids", "record_ids"} and isinstance(v, list):
+            preview[f"{k}_count"] = len(v)
+        elif k == "url" and isinstance(v, str):
+            with suppress(ValueError):
+                if (parts := urlsplit(v)).scheme in {"http", "https"} and parts.hostname:
+                    preview["target_host"] = parts.hostname[:128]
+    return preview

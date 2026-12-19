@@ -26,6 +26,11 @@ from pydantic_ai.profiles._family import vendor_family_model_profile
 from pydantic_ai.profiles.openai import OpenAIModelProfile, openai_model_profile
 from pydantic_ai.providers.vllm import VLLMProvider
 
+from app.core.context_budget import (
+    ContextWindowSource,
+    DEFAULT_CONTEXT_WINDOW,
+    ResolvedModelCapabilities,
+)
 from app.core.custom_exception import CustomException
 from app.core.enums.model import ModelCapability, ModelKind, ModelThinkingMode, ProviderKind
 from app.core.enums.run import RunModelFailureReason
@@ -231,19 +236,81 @@ def _auto_resolve_context_window(external_id: str) -> int | None:
 def resolve_effective_context_window(
     *,
     explicit_context_window: int | None,
+    probed_context_window: int | None = None,
     standard_model: str | None = None,
     external_id: str | None = None,
 ) -> int | None:
-    """四级 SSOT 上下文窗口解析：手动显式值 > 手动标准模型映射 > external_id 自动识别 > None（交由原生溢出自愈）。"""
-    if isinstance(explicit_context_window, int) and explicit_context_window > 0:
-        return explicit_context_window
+    """已知目录上下文窗口解析：管理员显式值 > 上游 /models 探测值 > 手动标准模型映射 > external_id 标准目录识别 > None。"""
+    if isinstance(explicit_context_window, int) and not isinstance(explicit_context_window, bool) and explicit_context_window > 0:
+        return int(explicit_context_window)
+    if isinstance(probed_context_window, int) and not isinstance(probed_context_window, bool) and probed_context_window > 0:
+        return int(probed_context_window)
     if standard_model:
         spec = get_standard_model(standard_model)
-        if spec is not None and spec.context_window is not None:
-            return spec.context_window
+        if spec is not None and spec.context_window is not None and spec.context_window > 0:
+            return int(spec.context_window)
     if isinstance(external_id, str) and external_id.strip():
-        return _auto_resolve_context_window(external_id)
+        resolved = _auto_resolve_context_window(external_id)
+        if resolved is not None and resolved > 0:
+            return int(resolved)
     return None
+
+
+def resolve_model_capabilities(
+    *,
+    explicit_context_window: int | None = None,
+    probed_context_window: int | None = None,
+    standard_model: str | None = None,
+    external_id: str | None = None,
+    max_output_tokens: int | None = None,
+    unknown_fallback_window: int = DEFAULT_CONTEXT_WINDOW,
+) -> ResolvedModelCapabilities:
+    """全系统单一模型能力事实解析：显式配置 > 上游探测 > 标准目录映射 > 平台可配置保守基线（默认 32,768 并开启严格窗口保护）。"""
+    declared = (
+        int(explicit_context_window)
+        if isinstance(explicit_context_window, int) and not isinstance(explicit_context_window, bool) and explicit_context_window > 0
+        else None
+    )
+    probed = (
+        int(probed_context_window)
+        if isinstance(probed_context_window, int) and not isinstance(probed_context_window, bool) and probed_context_window > 0
+        else None
+    )
+    catalog_win: int | None = None
+    if standard_model:
+        spec = get_standard_model(standard_model)
+        if spec is not None and spec.context_window is not None and spec.context_window > 0:
+            catalog_win = int(spec.context_window)
+    if catalog_win is None and isinstance(external_id, str) and external_id.strip():
+        auto_win = _auto_resolve_context_window(external_id)
+        if auto_win is not None and auto_win > 0:
+            catalog_win = int(auto_win)
+
+    eff_max_out = (
+        int(max_output_tokens)
+        if isinstance(max_output_tokens, int) and not isinstance(max_output_tokens, bool) and max_output_tokens > 0
+        else None
+    )
+    fallback = max(2048, int(unknown_fallback_window or DEFAULT_CONTEXT_WINDOW))
+
+    if declared is not None:
+        eff_win, src = declared, ContextWindowSource.DECLARED
+    elif probed is not None:
+        eff_win, src = probed, ContextWindowSource.PROBED
+    elif catalog_win is not None:
+        eff_win, src = catalog_win, ContextWindowSource.STANDARD_CATALOG
+    else:
+        eff_win, src = fallback, ContextWindowSource.UNKNOWN_FALLBACK
+
+    return ResolvedModelCapabilities(
+        effective_context_window=eff_win,
+        source=src,
+        declared_context_window=declared,
+        probed_context_window=probed,
+        catalog_context_window=catalog_win,
+        max_output_tokens=eff_max_out,
+        strict_window=True,
+    )
 
 
 class ModelRetryWindowExpired(TimeoutError, ProviderError):

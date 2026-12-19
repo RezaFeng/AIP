@@ -17,6 +17,7 @@ from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, AgentRunMessage, RunInterrupt
 from app.models.session import AgentSession, SessionInboxEvent
 from app.schemas.agent_session import SessionRunCreateIn
+from app.schemas.task_list import prepare_inherited_task_list
 from app.services.agents.service import (
     agent_requires_tools,
     can_invoke_agent,
@@ -42,11 +43,23 @@ from app.services.artifacts.context import (
 )
 from app.services.projects.service import ProjectSummary, get_owned_project_summary, touch_project_activity
 from app.services.providers.availability import check_model_eligibility, effective_capabilities
-from app.services.runs.lifecycle import TERMINAL_STATES, RunConflictError, create_run, get_event_seq
-from app.services.runs.queries import load_run_user_message_and_attachments
-from app.services.runs.streaming.bus import notify_run_event, notify_worker_wakeup
+from app.services.runtime.lifecycle import (
+    TERMINAL_STATES,
+    RunConflictError,
+    SubmissionLookupStatus,
+    create_run,
+    get_event_seq,
+    lookup_run_by_request_key,
+)
+from app.services.runtime.queries import load_run_user_message_and_attachments
+from app.services.runtime.streaming.bus import notify_run_event, notify_worker_wakeup
 from app.services.sessions.delegation import detach_delegation_for_new_main_run
-from app.services.sessions.inbox import INBOX_STATE_CLAIMED, INBOX_STATE_EXPIRED, INBOX_STATE_PENDING
+from app.services.sessions.inbox import (
+    INBOX_STATE_CLAIMED,
+    INBOX_STATE_DISPATCHED,
+    INBOX_STATE_EXPIRED,
+    INBOX_STATE_PENDING,
+)
 from app.services.sessions.service import (
     effective_session_model,
     get_visible_session,
@@ -54,7 +67,8 @@ from app.services.sessions.service import (
     validate_session_model,
 )
 from app.services.skills.bindings import snapshot_run_skills
-from app.services.tools.registry import snapshot_run_tools
+from app.services.tools.bindings import snapshot_run_tools
+
 
 def _auto_title(message: str) -> str:
     cleaned = " ".join(message.strip().split())
@@ -62,37 +76,43 @@ def _auto_title(message: str) -> str:
 
 
 async def matching_retry(db: AsyncSession, owner_id: int, session_id: str, body: SessionRunCreateIn) -> AgentRun | None:
-    run = await db.scalar(select(AgentRun).where(AgentRun.owner_id == owner_id, AgentRun.request_key == body.request_key))
-    if run is None:
+    async def _is_equivalent(run: AgentRun) -> bool:
+        message, saved_references = await load_run_user_message_and_attachments(db, run.id)
+        saved_artifacts = [item.artifact_id for item in saved_references]
+        saved_context = {item.artifact_id for item in saved_references if item.included_in_context}
+        is_direct_single_match = len(body.mentioned_agent_ids) == 1 and run.agent_id == body.mentioned_agent_ids[0] and not run.mentioned_agent_ids
+        mentions_match = is_direct_single_match or ([int(item) for item in (run.mentioned_agent_ids or ())] == body.mentioned_agent_ids)
+        model_match = is_direct_single_match or body.model_id is None or run.model_id == body.model_id
+        return not (
+            run.session_id != session_id
+            or not model_match
+            or message is None
+            or message.content != body.input_text
+            or run.require_mcp_approval != body.require_mcp_approval
+            or (body.thinking_mode is not None and run.agent_thinking_mode != body.thinking_mode.value)
+            or not mentions_match
+            or saved_artifacts != body.artifact_ids
+            or saved_context != set(body.context_artifact_ids)
+        )
+
+    lookup = await lookup_run_by_request_key(db, owner_id=owner_id, request_key=body.request_key, is_equivalent=_is_equivalent)
+    if lookup.status == SubmissionLookupStatus.NEW:
         return None
-    message, saved_references = await load_run_user_message_and_attachments(db, run.id)
-    saved_artifacts = [item.artifact_id for item in saved_references]
-    saved_context = {item.artifact_id for item in saved_references if item.included_in_context}
-    is_direct_single_match = (
-        len(body.mentioned_agent_ids) == 1
-        and run.agent_id == body.mentioned_agent_ids[0]
-        and not run.mentioned_agent_ids
-    )
-    mentions_match = is_direct_single_match or ([int(item) for item in (run.mentioned_agent_ids or ())] == body.mentioned_agent_ids)
-    model_match = is_direct_single_match or body.model_id is None or run.model_id == body.model_id
-    if (
-        run.session_id != session_id
-        or not model_match
-        or message is None
-        or message.content != body.input_text
-        or run.require_mcp_approval != body.require_mcp_approval
-        or (body.thinking_mode is not None and run.agent_thinking_mode != body.thinking_mode.value)
-        or not mentions_match
-        or saved_artifacts != body.artifact_ids
-        or saved_context != set(body.context_artifact_ids)
-    ):
+    if lookup.status == SubmissionLookupStatus.WITHDRAWN:
+        raise CustomException(
+            status_code=409,
+            custom_code=10005,
+            detail="该提交键对应的运行已撤销，请使用新的幂等键提交",
+            data={"reason": SessionSubmissionReason.REQUEST_WITHDRAWN},
+        )
+    if lookup.status == SubmissionLookupStatus.CONFLICT:
         raise CustomException(
             status_code=409,
             custom_code=10005,
             detail="同一提交键的会话、模型、输入、附件或产物设置不一致",
             data={"reason": SessionSubmissionReason.REQUEST_CONFLICT},
         )
-    return run
+    return lookup.run
 
 
 async def _resolve_direct_mentioned_specialist(
@@ -182,16 +202,10 @@ async def _validate_mentioned_agents(
         projected_agents.append(target_agent)
 
     explicit_model_ids = sorted({a.default_model_id for a in projected_agents if a.default_model_id is not None})
-    models_map = (
-        {m.id: m for m in (await db.scalars(select(ModelCatalog).where(ModelCatalog.id.in_(explicit_model_ids)))).all()}
-        if explicit_model_ids
-        else {}
-    )
+    models_map = {m.id: m for m in (await db.scalars(select(ModelCatalog).where(ModelCatalog.id.in_(explicit_model_ids)))).all()} if explicit_model_ids else {}
     provider_ids = sorted({m.provider_id for m in models_map.values() if m.provider_id})
     providers_map = (
-        {p.id: p for p in (await db.scalars(select(ProviderConnection).where(ProviderConnection.id.in_(provider_ids)))).all()}
-        if provider_ids
-        else {}
+        {p.id: p for p in (await db.scalars(select(ProviderConnection).where(ProviderConnection.id.in_(provider_ids)))).all()} if provider_ids else {}
     )
 
     for target_agent in projected_agents:
@@ -388,15 +402,16 @@ async def create_session_run(
         if claim.rowcount != 1:
             raise RunConflictError("会话已变化")
 
-        if session.cancelled_at is not None:
-            # 用户开启新对话轮次时清理早于上次取消墓碑的残余收件箱事件，防止旧取消批次干扰新轮次
+        current_cancel_epoch = int(session.cancel_epoch or 0)
+        if current_cancel_epoch > 0:
+            # 用户开启新对话轮次时严格按作用域 cancel_epoch 清理旧世代残余收件箱事件（不再依赖时间戳比较）
             await db.execute(
                 update(SessionInboxEvent)
                 .where(
                     SessionInboxEvent.session_id == session_id,
-                    SessionInboxEvent.state.in_((INBOX_STATE_PENDING, INBOX_STATE_CLAIMED)),
+                    SessionInboxEvent.state.in_((INBOX_STATE_PENDING, INBOX_STATE_CLAIMED, INBOX_STATE_DISPATCHED)),
                     SessionInboxEvent.is_deleted == 0,
-                    SessionInboxEvent.create_time <= session.cancelled_at,
+                    SessionInboxEvent.cancel_epoch < current_cancel_epoch,
                 )
                 .values(
                     state=INBOX_STATE_EXPIRED,
@@ -447,7 +462,18 @@ async def create_session_run(
         elif active_mains:
             allow_thread_queue = True
 
-        run = await create_run(db, owner_id, **options, allow_thread_queue=allow_thread_queue, run_settings=active_run)
+        run = await create_run(
+            db,
+            owner_id,
+            **options,
+            cancel_epoch=current_cancel_epoch,
+            allow_thread_queue=allow_thread_queue,
+            run_settings=active_run,
+        )
+        if run.task_list is None and isinstance(session.task_ledger_json, dict):
+            seeded_ledger = prepare_inherited_task_list(session.task_ledger_json, RunState.COMPLETED)
+            if seeded_ledger is not None:
+                run.task_list = seeded_ledger
         run.ag_ui_run_id = protocol_run_id
         if protocol_user_message_id is not None:
             user_message = await db.scalar(select(AgentRunMessage).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == MessageRole.USER))

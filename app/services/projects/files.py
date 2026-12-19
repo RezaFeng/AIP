@@ -3,11 +3,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping, Sequence, Set as AbstractSet
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import func, select, text, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
@@ -20,10 +20,18 @@ from app.models.base import shanghai_now
 from app.models.project import Project, ProjectFile
 from app.models.run import AgentRunMessage
 from app.schemas.project import ProjectFileOut
-from app.services.artifacts.access import load_owned_ready_artifacts_map, safe_input_filename
+from app.services.artifacts.access import (
+    load_owned_ready_artifacts_map,
+    safe_input_filename,
+    select_scoped_items_within_budget,
+)
 from app.services.artifacts.codecs import ArtifactNotFoundError
 from app.services.artifacts.store import (
+    FileVersionEntry,
+    compute_effective_latest_bytes,
     pin_artifacts_retention,
+    plan_file_version_archive,
+    plan_file_version_remove,
     release_artifacts_retention,
 )
 from app.services.auth.identity import audit
@@ -65,25 +73,45 @@ async def require_owned_project(
     return project
 
 
-async def _lock_project_files(db: AsyncSession, project_id: str) -> None:
-    """在 PostgreSQL 下使用事务级咨询锁串行化同项目文件版本与 is_latest 维护；SQLite 单写事务天然串行。"""
-    bind = db.get_bind()
-    if bind is not None and bind.dialect.name == "postgresql":
-        await db.execute(
-            text("SELECT pg_advisory_xact_lock(hashtext('project_file:' || :project_id))"),
-            {"project_id": project_id},
-        )
-
-
-async def _next_version_no(db: AsyncSession, project_id: str, filename: str) -> int:
-    current = await db.scalar(
-        select(func.max(ProjectFile.version_no)).where(
-            ProjectFile.project_id == project_id,
-            ProjectFile.filename == filename,
-            ProjectFile.is_deleted == 0,
-        )
+async def _lock_project_row(db: AsyncSession, project_id: str) -> None:
+    """统一全局锁序入口：以 Project 行级锁串行化项目文件版本链与保留期变更（替代独立咨询锁，避免 ABBA 死锁）。"""
+    await db.scalar(
+        select(Project.id)
+        .where(Project.id == project_id, Project.is_deleted == 0)
+        .with_for_update()
     )
-    return int(current or 0) + 1
+
+
+async def find_project_retained_artifact_ids(db: AsyncSession, artifact_ids: Sequence[str]) -> set[str]:
+    """查询仍被任意未删除项目工作区活跃引用的 Artifact ID 集合（供跨域引用计数保留期释放调用）。"""
+    unique_ids = sorted({aid for aid in artifact_ids if isinstance(aid, str) and aid})
+    if not unique_ids:
+        return set()
+    rows = (
+        await db.scalars(
+            select(ProjectFile.artifact_id)
+            .join(Project, Project.id == ProjectFile.project_id)
+            .where(
+                ProjectFile.artifact_id.in_(unique_ids),
+                ProjectFile.removed_at.is_(None),
+                ProjectFile.is_deleted == 0,
+                Project.is_deleted == 0,
+            )
+        )
+    ).all()
+    return {str(aid) for aid in rows}
+
+
+def _to_project_version_entry(row: ProjectFile) -> FileVersionEntry:
+    return FileVersionEntry(
+        id=row.id,
+        artifact_id=row.artifact_id,
+        filename=row.filename,
+        version_no=int(row.version_no),
+        is_latest=bool(row.is_latest),
+        byte_size=int(row.byte_size),
+        removed=row.removed_at is not None,
+    )
 
 
 async def _next_position(db: AsyncSession, project_id: str) -> int:
@@ -235,54 +263,56 @@ async def archive_artifact_to_project(
     change_summary: str | None = None,
     position: int | None = None,
     pin_retention: bool = True,
+    project_locked: bool = False,
 ) -> ProjectFile:
-    """在项目文件锁保护下将 READY 产物归档入项目工作区，锁定保留期并原子维护同名版本链与 is_latest。"""
-    await _lock_project_files(db, project_id)
-    if pin_retention:
-        await pin_artifacts_retention(db, owner_id, [artifact_id])
+    """在统一 Project -> ProjectFile -> Artifact 锁序下将 READY 产物归档入项目工作区，原子维护同名版本链与保留期。"""
+    if not project_locked:
+        await _lock_project_row(db, project_id)
 
-    existing = await db.scalar(
-        select(ProjectFile).where(
-            ProjectFile.project_id == project_id,
-            ProjectFile.artifact_id == artifact_id,
-            ProjectFile.removed_at.is_(None),
-            ProjectFile.is_deleted == 0,
-        )
-    )
-    if existing is not None:
-        if existing.is_latest:
-            if note is not None:
-                existing.note = note
-            if change_summary is not None:
-                existing.change_summary = " ".join(change_summary.strip().split())[:200] or None
-            elif not existing.change_summary:
-                existing.change_summary = await _resolve_project_change_summary(
-                    db,
-                    explicit_summary=None,
-                    filename=existing.filename,
-                    version_no=int(existing.version_no),
-                    source_type=source_type,
-                    run_id=run_id or existing.run_id,
+    relevant_rows = list(
+        (
+            await db.scalars(
+                select(ProjectFile).where(
+                    ProjectFile.project_id == project_id,
+                    ProjectFile.is_deleted == 0,
+                    or_(
+                        ProjectFile.filename == filename,
+                        ProjectFile.artifact_id == artifact_id,
+                    ),
                 )
-            await db.flush()
-            return existing
-
-        # 重新固定/绑定已存在的历史活跃版本为最新：降级同名当前最新版并递增版本号
-        await db.execute(
-            update(ProjectFile)
-            .where(
-                ProjectFile.project_id == project_id,
-                ProjectFile.filename == existing.filename,
-                ProjectFile.is_latest.is_(True),
-                ProjectFile.removed_at.is_(None),
-                ProjectFile.is_deleted == 0,
             )
-            .values(is_latest=False)
-            .execution_options(synchronize_session="fetch")
+        ).all()
+    )
+    # 若该 artifact 此前以不同 filename 存在活跃记录，补齐其原 filename 的版本链快照以确保版本递增准确
+    active_same_art = next(
+        (row for row in relevant_rows if row.artifact_id == artifact_id and row.removed_at is None),
+        None,
+    )
+    if active_same_art is not None and active_same_art.filename != filename:
+        extra_rows = list(
+            (
+                await db.scalars(
+                    select(ProjectFile).where(
+                        ProjectFile.project_id == project_id,
+                        ProjectFile.filename == active_same_art.filename,
+                        ProjectFile.is_deleted == 0,
+                    )
+                )
+            ).all()
         )
-        next_ver = await _next_version_no(db, project_id, existing.filename)
-        existing.is_latest = True
-        existing.version_no = next_ver
+        seen_ids = {row.id for row in relevant_rows}
+        relevant_rows.extend(row for row in extra_rows if row.id not in seen_ids)
+
+    rows_by_id = {row.id: row for row in relevant_rows}
+    plan = plan_file_version_archive(
+        [_to_project_version_entry(row) for row in relevant_rows],
+        artifact_id=artifact_id,
+        filename=filename,
+        reuse_removed_row=False,
+    )
+
+    if plan.action == "noop" and plan.target_id is not None:
+        existing = rows_by_id[plan.target_id]
         if note is not None:
             existing.note = note
         if change_summary is not None:
@@ -292,33 +322,52 @@ async def archive_artifact_to_project(
                 db,
                 explicit_summary=None,
                 filename=existing.filename,
-                version_no=next_ver,
+                version_no=int(existing.version_no),
+                source_type=source_type,
+                run_id=run_id or existing.run_id,
+            )
+        await db.flush()
+        if pin_retention:
+            await pin_artifacts_retention(db, owner_id, [artifact_id])
+        return existing
+
+    if plan.demote_ids:
+        await db.execute(
+            update(ProjectFile)
+            .where(ProjectFile.id.in_(plan.demote_ids))
+            .values(is_latest=False)
+            .execution_options(synchronize_session="fetch")
+        )
+
+    if plan.action == "promote_existing" and plan.target_id is not None:
+        existing = rows_by_id[plan.target_id]
+        existing.is_latest = True
+        existing.version_no = plan.next_version_no
+        if note is not None:
+            existing.note = note
+        if change_summary is not None:
+            existing.change_summary = " ".join(change_summary.strip().split())[:200] or None
+        elif not existing.change_summary:
+            existing.change_summary = await _resolve_project_change_summary(
+                db,
+                explicit_summary=None,
+                filename=existing.filename,
+                version_no=plan.next_version_no,
                 source_type=source_type,
                 run_id=run_id or existing.run_id,
             )
         existing.update_time = shanghai_now(naive=True)
         await db.flush()
+        if pin_retention:
+            await pin_artifacts_retention(db, owner_id, [artifact_id])
         return existing
 
-    await db.execute(
-        update(ProjectFile)
-        .where(
-            ProjectFile.project_id == project_id,
-            ProjectFile.filename == filename,
-            ProjectFile.is_latest.is_(True),
-            ProjectFile.removed_at.is_(None),
-            ProjectFile.is_deleted == 0,
-        )
-        .values(is_latest=False)
-        .execution_options(synchronize_session="fetch")
-    )
-    version_no = await _next_version_no(db, project_id, filename)
     pos = position if position is not None else await _next_position(db, project_id)
     resolved_summary = await _resolve_project_change_summary(
         db,
         explicit_summary=change_summary,
         filename=filename,
-        version_no=version_no,
+        version_no=plan.next_version_no,
         source_type=source_type,
         run_id=run_id,
     )
@@ -330,7 +379,7 @@ async def archive_artifact_to_project(
         filename=filename,
         media_type=media_type,
         byte_size=int(byte_size),
-        version_no=version_no,
+        version_no=plan.next_version_no,
         is_latest=True,
         source_type=source_type.value,
         producer_agent_id=producer_agent_id,
@@ -344,6 +393,8 @@ async def archive_artifact_to_project(
     )
     db.add(record)
     await db.flush()
+    if pin_retention:
+        await pin_artifacts_retention(db, owner_id, [artifact_id])
     return record
 
 
@@ -480,15 +531,14 @@ async def bind_project_files(
         require_unarchived=True,
         archived_detail="项目工作区已归档，无法修改共享文件",
     )
-    await _lock_project_files(db, project_id)
     ordered_ids = list(dict.fromkeys(aid.strip() for aid in artifact_ids if aid.strip()))
     if not ordered_ids:
         raise CustomException(status_code=422, custom_code=10004, detail="至少需要指定一个有效文件")
 
-    try:
-        pinned_artifacts = await pin_artifacts_retention(db, owner_id, ordered_ids)
-    except ArtifactNotFoundError as exc:
-        raise CustomException(status_code=404, custom_code=10002, detail=str(exc)) from None
+    artifacts_map = await load_owned_ready_artifacts_map(db, owner_id, ordered_ids)
+    if len(artifacts_map) != len(ordered_ids):
+        raise CustomException(status_code=404, custom_code=10002, detail="文件不存在")
+    ordered_artifacts = [artifacts_map[aid] for aid in ordered_ids]
 
     active_latest_rows = list(
         (
@@ -503,17 +553,18 @@ async def bind_project_files(
             )
         ).all()
     )
-    bytes_by_filename: dict[str, int] = {row.filename: int(row.byte_size) for row in active_latest_rows}
-    for art in pinned_artifacts:
-        bytes_by_filename[art.filename] = int(art.byte_size)
-    if sum(bytes_by_filename.values()) > max_input_bytes:
+    effective_bytes = compute_effective_latest_bytes(
+        {row.filename: int(row.byte_size) for row in active_latest_rows},
+        {art.filename: int(art.byte_size) for art in ordered_artifacts},
+    )
+    if effective_bytes > max_input_bytes:
         raise CustomException(
             status_code=409,
             custom_code=10005,
             detail="项目工作区共享文件总大小超过沙箱挂载上限",
         )
 
-    for art in pinned_artifacts:
+    for art in ordered_artifacts:
         resolved_source = (
             source_type
             if source_type is not None
@@ -536,7 +587,13 @@ async def bind_project_files(
             note=note,
             change_summary=change_summary,
             pin_retention=False,
+            project_locked=True,
         )
+
+    try:
+        await pin_artifacts_retention(db, owner_id, ordered_ids)
+    except ArtifactNotFoundError as exc:
+        raise CustomException(status_code=404, custom_code=10002, detail=str(exc)) from None
 
     project.last_activity_at = shanghai_now(naive=True)
     project.version += 1
@@ -556,7 +613,7 @@ async def remove_project_file(
     *,
     artifact_settings: ArtifactStorageSettings | None = None,
 ) -> None:
-    """从项目工作区移除共享文件，回退最新版本并安全释放保留期。"""
+    """从项目工作区移除共享文件，回退最新版本并按跨域引用计数安全释放保留期。"""
     project = await require_owned_project(
         db,
         project_id,
@@ -565,7 +622,6 @@ async def remove_project_file(
         require_unarchived=True,
         archived_detail="项目工作区已归档，无法修改共享文件",
     )
-    await _lock_project_files(db, project_id)
     target = await db.scalar(
         select(ProjectFile).where(
             ProjectFile.project_id == project_id,
@@ -578,45 +634,36 @@ async def remove_project_file(
     if target is None:
         raise CustomException(status_code=404, custom_code=10002, detail="项目共享文件不存在")
 
+    same_name_rows = list(
+        (
+            await db.scalars(
+                select(ProjectFile).where(
+                    ProjectFile.project_id == project_id,
+                    ProjectFile.owner_id == owner_id,
+                    ProjectFile.filename == target.filename,
+                    ProjectFile.removed_at.is_(None),
+                    ProjectFile.is_deleted == 0,
+                )
+            )
+        ).all()
+    )
+    fallback_id = plan_file_version_remove(
+        [_to_project_version_entry(row) for row in same_name_rows],
+        target_id=target.id,
+    )
+
     now = shanghai_now(naive=True)
-    was_latest = bool(target.is_latest)
     removed_artifact_id = target.artifact_id
     target.removed_at = now
     target.is_latest = False
+    if fallback_id is not None:
+        for row in same_name_rows:
+            if row.id == fallback_id:
+                row.is_latest = True
+                break
     await db.flush()
 
-    if was_latest:
-        prev_latest = await db.scalar(
-            select(ProjectFile)
-            .where(
-                ProjectFile.project_id == project_id,
-                ProjectFile.owner_id == owner_id,
-                ProjectFile.filename == target.filename,
-                ProjectFile.id != target.id,
-                ProjectFile.removed_at.is_(None),
-                ProjectFile.is_deleted == 0,
-            )
-            .order_by(ProjectFile.version_no.desc(), ProjectFile.id.desc())
-            .limit(1)
-        )
-        if prev_latest is not None:
-            prev_latest.is_latest = True
-            await db.flush()
-
-    other_ref = await db.scalar(
-        select(ProjectFile.artifact_id)
-        .join(Project, Project.id == ProjectFile.project_id)
-        .where(
-            ProjectFile.owner_id == owner_id,
-            ProjectFile.artifact_id == removed_artifact_id,
-            ProjectFile.id != target.id,
-            ProjectFile.removed_at.is_(None),
-            ProjectFile.is_deleted == 0,
-            Project.is_deleted == 0,
-        )
-        .limit(1)
-    )
-    still_retained = frozenset({removed_artifact_id}) if other_ref is not None else frozenset()
+    still_retained = await find_project_retained_artifact_ids(db, [removed_artifact_id])
     await release_artifacts_retention(
         db,
         owner_id,
@@ -638,7 +685,7 @@ async def release_all_project_files_on_delete(
     *,
     artifact_settings: ArtifactStorageSettings | None = None,
 ) -> None:
-    """软删除项目时解绑全部活跃共享文件并按跨项目引用计数安全释放保留期。"""
+    """软删除项目时解绑全部活跃共享文件并按跨项目/跨空间引用计数安全释放保留期。"""
     artifact_ids = list(
         (
             await db.scalars(
@@ -666,29 +713,33 @@ async def release_all_project_files_on_delete(
         .values(is_deleted=1, is_latest=False, removed_at=now)
         .execution_options(synchronize_session=False)
     )
+    await db.flush()
 
-    still_retained = set(
-        (
-            await db.scalars(
-                select(ProjectFile.artifact_id)
-                .join(Project, Project.id == ProjectFile.project_id)
-                .where(
-                    ProjectFile.owner_id == owner_id,
-                    ProjectFile.artifact_id.in_(artifact_ids),
-                    ProjectFile.project_id != project_id,
-                    ProjectFile.removed_at.is_(None),
-                    ProjectFile.is_deleted == 0,
-                    Project.is_deleted == 0,
-                )
-            )
-        ).all()
-    )
+    still_retained = await find_project_retained_artifact_ids(db, artifact_ids)
     await release_artifacts_retention(
         db,
         owner_id,
         artifact_ids,
         still_retained_ids=still_retained,
         settings=artifact_settings,
+    )
+
+
+def partition_project_files_by_mount_budget(
+    items: Sequence[ProjectFileOut],
+    max_input_bytes: int,
+    *,
+    reserved_bytes: int = 0,
+    already_mounted_ids: AbstractSet[str] = frozenset(),
+) -> tuple[list[ProjectFileOut], list[ProjectFileOut]]:
+    """委托 artifacts.access 单一真相源，按扣除必挂附件预算后的可用空间划分实际挂载与超额未挂载的项目共享文件。"""
+    return select_scoped_items_within_budget(
+        items,
+        max_input_bytes=max_input_bytes,
+        reserved_bytes=reserved_bytes,
+        already_mounted_ids=already_mounted_ids,
+        id_getter=lambda item: item.artifact_id,
+        size_getter=lambda item: int(item.byte_size),
     )
 
 

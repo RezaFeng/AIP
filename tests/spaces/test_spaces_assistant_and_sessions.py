@@ -19,12 +19,12 @@ from app.models.provider import ModelCatalog
 from app.models.run import AgentRun, AgentRunMessage
 from app.models.space import CollabSpace
 from app.services.automations.tool_source import AutomationToolSource
-from app.services.harness.engine import execute_text_run
+from app.services.runtime.execution import execute_text_run
 from app.services.sessions.workspace_tasks import WorkspaceTaskToolSource
 from app.services.spaces.router import flush_pending_space_routing_tasks
-from app.services.tools.assembly import make_worker_tool_resolver
-from app.services.tools.registry import ToolSourceContext
-from app.services.worker.queue import DatabaseRunQueue
+from app.services.tools.bindings import make_worker_tool_resolver
+from app.services.tools.bindings import ToolSourceContext
+from app.services.worker.admission import DatabaseRunQueue
 from tests.spaces._helpers import publish_to_tenant
 from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls
 from tests.support.v2 import TestUserSpec, v2_test_env
@@ -531,8 +531,9 @@ async def test_space_assistant_entity_config_isolation_skills_mcp_ambient_and_gr
             )
             amb_by_name = {r.remote_name: r for r in amb_mcp_rows}
             assert set(amb_by_name) == {"search_kb", "create_ticket"}
-            assert (amb_by_name["search_kb"].approval_policy or {}).get("write_blocked") is False
-            assert (amb_by_name["create_ticket"].approval_policy or {}).get("write_blocked") is True
+            assert (amb_by_name["search_kb"].approval_policy or {}).get("outcome") == "allow"
+            assert (amb_by_name["create_ticket"].approval_policy or {}).get("outcome") == "deny"
+            assert (amb_by_name["create_ticket"].approval_policy or {}).get("reason") == "read_only_permission"
             assert amb_by_name["create_ticket"].requires_approval is False
 
         # 5) 授权管理员 Bob 退群后：群助手永不停用，标黄提示 credential_healthy=False，Carol 再次 @群助手 优雅降级保留公开 Skill、跳过 Bob 私有 Skill 与私有 MCP
@@ -761,7 +762,7 @@ async def test_space_task_tool_rbac_and_ambient_trigger_guards(tmp_path: Path):
                 "update_queued_workspace_task",
                 "cancel_workspace_task",
             ]
-            assert all(not s.write_blocked for s in space_specs)
+            assert all(not s.decision.is_denied for s in space_specs)
 
             auto_specs = await AutomationToolSource().specs(db, ambient_run, context=ctx_src)
             assert [s.name for s in auto_specs] == [
@@ -771,9 +772,9 @@ async def test_space_task_tool_rbac_and_ambient_trigger_guards(tmp_path: Path):
                 "toggle_automation",
                 "delete_automation",
             ]
-            assert all(s.requires_approval and not s.write_blocked for s in auto_specs if s.name != "list_automations")
+            assert all(s.requires_approval and not s.decision.is_denied for s in auto_specs if s.name != "list_automations")
 
-            # 将空间智能感知档位收紧为 read_only 后：V1 保留全部工具，写工具标记 write_blocked=True，直接调用返回拒绝 JSON
+            # 将空间智能感知档位收紧为 read_only 后：V1 保留全部工具，写工具决策为 DENY，直接调用返回拒绝 JSON
             sp = await db.get(CollabSpace, space_id)
             assert sp is not None
             sp.ambient_access_tier = "read_only"
@@ -781,13 +782,14 @@ async def test_space_task_tool_rbac_and_ambient_trigger_guards(tmp_path: Path):
 
             ro_space_specs = await WorkspaceTaskToolSource().specs(db, ambient_run, context=ctx_src)
             ro_space_by_name = {s.name: s for s in ro_space_specs}
-            assert ro_space_by_name["dispatch_workspace_task"].write_blocked is False
-            assert ro_space_by_name["update_queued_workspace_task"].write_blocked is True
-            assert ro_space_by_name["cancel_workspace_task"].write_blocked is True
+            assert ro_space_by_name["list_workspace_tasks"].decision.is_denied is False
+            assert ro_space_by_name["dispatch_workspace_task"].decision.is_denied is True
+            assert ro_space_by_name["update_queued_workspace_task"].decision.is_denied is True
+            assert ro_space_by_name["cancel_workspace_task"].decision.is_denied is True
 
             ro_auto_specs = await AutomationToolSource().specs(db, ambient_run, context=ctx_src)
             assert all(
-                s.write_blocked and not s.requires_approval for s in ro_auto_specs if s.name != "list_automations"
+                s.decision.is_denied and not s.requires_approval for s in ro_auto_specs if s.name != "list_automations"
             )
 
             # 通过真实 WorkerToolResolver 装配后调用只读拦截写工具，返回 read_only_permission JSON

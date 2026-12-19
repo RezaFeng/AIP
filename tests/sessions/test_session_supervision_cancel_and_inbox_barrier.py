@@ -27,10 +27,11 @@ from app.models.base import shanghai_now
 from app.models.run import AgentRun, RunInterrupt
 from app.models.session import AgentSession, SessionInboxEvent
 from app.models.space import CollabMessage, CollabSpace, CollabSpaceMember
-from app.services.runs.events import append_ag_ui_events
-from app.services.runs.lifecycle import (
-    claim_run,
-    complete_run,
+from app.services.runtime.attempts import append_ag_ui_events
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.finalization import complete_run
+from app.services.runtime.lifecycle import (
+    attempt_from_run,
     create_run,
     pop_post_commit_signals,
     transition_run_state,
@@ -125,7 +126,7 @@ async def test_session_cancel_endpoint_cancels_full_supervision_tree_and_expires
         del redis_enabled
         cancel_signals.append(run_id)
 
-    monkeypatch.setattr("app.services.runs.lifecycle.notify_run_cancel", _capture_cancel)
+    monkeypatch.setattr("app.services.runtime.attempts.notify_run_cancel", _capture_cancel)
 
     async with session_test_env(tmp_path, _USERS) as env:
         owner_headers = env.auth("sup-owner")
@@ -149,7 +150,7 @@ async def test_session_cancel_endpoint_cancels_full_supervision_tree_and_expires
                 )
                 done_main = await claim_run(db, done_main.id)
                 assert done_main.lease_token is not None
-                await complete_run(db, done_main.id, done_main.lease_token, final_text="已完成")
+                await complete_run(db, done_main.id, attempt_from_run(done_main), final_text="已完成")
 
                 # 2. 运行中的主运行 + 一个排队中的后续主运行
                 running_main = await _create_main_run(
@@ -462,7 +463,7 @@ async def test_inbox_execute_wakeup_within_tenant_scope_and_120s_worker_lease(
         scope = get_tenant_scope()
         observed_scopes.append((scope.mode, scope.tenant_id))
 
-    monkeypatch.setattr("app.services.runs.lifecycle.notify_run_event", _spy_notify_run_event)
+    monkeypatch.setattr("app.services.runtime.attempts.notify_run_event", _spy_notify_run_event)
 
     async with session_test_env(tmp_path, _USERS) as env:
         owner_headers = env.auth("sup-owner")
@@ -528,7 +529,7 @@ async def test_inbox_barrier_drain_holds_until_all_background_subagents_finish_o
                 )
                 main_run = await claim_run(db, main_run.id)
                 assert main_run.lease_token is not None
-                await complete_run(db, main_run.id, main_run.lease_token, final_text="已派发后台章节任务")
+                await complete_run(db, main_run.id, attempt_from_run(main_run), final_text="已派发后台章节任务")
 
                 bg1 = await create_run(
                     db,
@@ -567,7 +568,7 @@ async def test_inbox_barrier_drain_holds_until_all_background_subagents_finish_o
                 # bg1 完成并写入收件箱，但 bg2(RUNNING) 与 bg3(QUEUED) 仍在途
                 bg1 = await claim_run(db, bg1.id)
                 assert bg1.lease_token is not None
-                await complete_run(db, bg1.id, bg1.lease_token, final_text="第 1 章完成")
+                await complete_run(db, bg1.id, attempt_from_run(bg1), final_text="第 1 章完成")
                 bg2 = await claim_run(db, bg2.id)
                 await enqueue_session_inbox_event(
                     db,
@@ -588,7 +589,7 @@ async def test_inbox_barrier_drain_holds_until_all_background_subagents_finish_o
         async with env.sessions.begin() as db:
             with tenant_scope(1):
                 assert bg2.lease_token is not None
-                await complete_run(db, bg2.id, bg2.lease_token, final_text="第 2 章完成")
+                await complete_run(db, bg2.id, attempt_from_run(bg2), final_text="第 2 章完成")
                 await enqueue_session_inbox_event(
                     db,
                     session_id=session_id,
@@ -607,7 +608,7 @@ async def test_inbox_barrier_drain_holds_until_all_background_subagents_finish_o
             with tenant_scope(1):
                 bg3 = await claim_run(db, bg3.id)
                 assert bg3.lease_token is not None
-                await complete_run(db, bg3.id, bg3.lease_token, final_text="第 3 章完成")
+                await complete_run(db, bg3.id, attempt_from_run(bg3), final_text="第 3 章完成")
                 await enqueue_session_inbox_event(
                     db,
                     session_id=session_id,
@@ -632,7 +633,7 @@ async def test_inbox_barrier_drain_holds_until_all_background_subagents_finish_o
             with tenant_scope(1):
                 wakeup_claimed = await claim_run(db, wakeup.id)
                 assert wakeup_claimed.lease_token is not None
-                await complete_run(db, wakeup_claimed.id, wakeup_claimed.lease_token, final_text="第一轮汇报完成")
+                await complete_run(db, wakeup_claimed.id, attempt_from_run(wakeup_claimed), final_text="第一轮汇报完成")
 
                 bg_still_queued = await create_run(
                     db,
@@ -750,6 +751,7 @@ async def test_cancelled_subagent_and_tombstone_silenced_and_new_user_turn_clear
                     state=INBOX_STATE_PENDING,
                     due_at=t_after,
                     create_time=t_after,
+                    cancel_epoch=1,
                 )
                 db.add_all([stale_ev2, fresh_ev])
 
@@ -814,10 +816,10 @@ async def test_sse_parent_terminal_closes_immediately_with_detached_background_s
                 await append_ag_ui_events(
                     db,
                     parent.id,
-                    parent.lease_token,
+                    attempt_from_run(parent),
                     [{"type": "RUN_STARTED", "threadId": thread_id, "runId": parent.id}],
                 )
-                await complete_run(db, parent.id, parent.lease_token, final_text="主任务已完成，后台任务继续。")
+                await complete_run(db, parent.id, attempt_from_run(parent), final_text="主任务已完成，后台任务继续。")
 
                 bg_child = await create_run(
                     db,

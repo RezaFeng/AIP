@@ -15,22 +15,30 @@ from app.core.enums.automation import (
     AutomationState,
 )
 from app.core.enums.run import InterruptKind, RunExecutionMode, RunState, RunTriggerSource
+from app.core.security import build_execution_principal_from_run
 from app.core.settings import AppSettings, AutomationSettings
 from app.models.session import AgentSession
 from app.models.automation import Automation, AutomationDispatch
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun
+from app.services.auth.approvals import build_action_binding_payload
 from app.services.automations.dispatcher import (
     _count_active_runs_for_automation,
     dispatch_due_automations,
 )
 from app.services.automations.service import AutomationApprovalPolicyStore
-from app.services.runs.interrupts import persist_interrupt
-from app.services.runs.lifecycle import claim_run, complete_run, fail_run, request_cancel, transition_run_state
+from app.services.runtime.interrupts import persist_interrupt
+from app.services.runtime.attempts import claim_run
+from app.services.runtime.finalization import complete_run, fail_run
+from app.services.runtime.lifecycle import (
+    request_cancel,
+    transition_run_state,
+    attempt_from_run,
+)
 from app.services.sessions.delegation import _spawn_child_run
-from app.services.tools.assembly import _NativeAskUserToolSource
-from app.services.tools.registry import ToolSourceContext
+from app.services.tools.execution import _NativeAskUserToolSource
+from app.services.tools.bindings import ToolSourceContext
 from tests.support.v2 import v2_test_env
 
 
@@ -167,7 +175,7 @@ async def test_consecutive_failure_circuit_breaker_standing_grants_and_session_p
         async with env.sessions.begin() as db:
             claimed = await claim_run(db, manual_trig.json()["run_id"])
             assert claimed is not None and claimed.lease_token
-            await fail_run(db, claimed.id, claimed.lease_token, "model_error")
+            await fail_run(db, claimed.id, attempt_from_run(claimed), "model_error")
         async with env.sessions() as db:
             auto = await db.get(Automation, auto_id)
             assert auto is not None
@@ -194,7 +202,7 @@ async def test_consecutive_failure_circuit_breaker_standing_grants_and_session_p
             async with env.sessions.begin() as db:
                 claimed = await claim_run(db, run_id)
                 assert claimed is not None and claimed.lease_token
-                await fail_run(db, run_id, claimed.lease_token, "model_error")
+                await fail_run(db, run_id, attempt_from_run(claimed), "model_error")
 
         async with env.sessions() as db:
             auto = await db.get(Automation, auto_id)
@@ -298,7 +306,7 @@ async def test_once_manual_run_preserves_schedule_delegation_governance_and_dedu
             await persist_interrupt(
                 db,
                 claimed.id,
-                claimed.lease_token,
+                attempt_from_run(claimed),
                 "cp-del-1",
                 InterruptKind.DELEGATION,
                 {"child_run_ids": [child_run.id], "wait_mode": "all"},
@@ -320,7 +328,7 @@ async def test_once_manual_run_preserves_schedule_delegation_governance_and_dedu
             await persist_interrupt(
                 db,
                 run_obj.id,
-                "lease-approval",
+                attempt_from_run(run_obj),
                 "cp-app-1",
                 InterruptKind.TOOL_APPROVAL,
                 {"actions": [{"call_id": "call-send-email-1", "name": "send_email"}]},
@@ -340,7 +348,7 @@ async def test_once_manual_run_preserves_schedule_delegation_governance_and_dedu
             run_obj.lease_token = "lease-done"
             run_obj.lease_expires_at = shanghai_now(naive=True) + timedelta(minutes=5)
             await db.flush()
-            await complete_run(db, run_obj.id, "lease-done", final_text="试跑成功")
+            await complete_run(db, run_obj.id, attempt_from_run(run_obj), final_text="试跑成功")
 
         detail_after_manual = (await env.client.get(f"/api/v2/automations/{auto_id}", headers=headers)).json()
         assert detail_after_manual["state"] == "active"
@@ -364,7 +372,7 @@ async def test_once_manual_run_preserves_schedule_delegation_governance_and_dedu
         async with env.sessions.begin() as db:
             claimed_sched = await claim_run(db, sched_run_id)
             assert claimed_sched is not None and claimed_sched.lease_token
-            await complete_run(db, claimed_sched.id, claimed_sched.lease_token, final_text="正式完成")
+            await complete_run(db, claimed_sched.id, attempt_from_run(claimed_sched), final_text="正式完成")
 
         completed_detail = await env.client.get(f"/api/v2/automations/{auto_id}", headers=headers)
         assert completed_detail.json()["state"] == "completed"
@@ -502,7 +510,7 @@ async def test_subagent_approval_inbox_targeting_and_immediate_reconcile(tmp_pat
             await persist_interrupt(
                 db,
                 root.id,
-                root.lease_token,
+                attempt_from_run(root),
                 "cp-root-del",
                 InterruptKind.DELEGATION,
                 {"child_run_ids": [child1.id, child2.id], "wait_mode": "all"},
@@ -513,18 +521,44 @@ async def test_subagent_approval_inbox_targeting_and_immediate_reconcile(tmp_pat
             int1 = await persist_interrupt(
                 db,
                 c1.id,
-                c1.lease_token,
+                attempt_from_run(c1),
                 "cp-c1",
                 InterruptKind.TOOL_APPROVAL,
-                {"actions": [{"call_id": "call-a1", "name": "send_email"}]},
+                {
+                    "actions": [
+                        {
+                            "call_id": "call-a1",
+                            "name": "send_email",
+                            "binding": build_action_binding_payload(
+                                None,
+                                principal=build_execution_principal_from_run(c1),
+                                args={},
+                                tool_name="send_email",
+                            ),
+                        }
+                    ]
+                },
             )
             int2 = await persist_interrupt(
                 db,
                 c2.id,
-                c2.lease_token,
+                attempt_from_run(c2),
                 "cp-c2",
                 InterruptKind.TOOL_APPROVAL,
-                {"actions": [{"call_id": "call-a2", "name": "post_slack"}]},
+                {
+                    "actions": [
+                        {
+                            "call_id": "call-a2",
+                            "name": "post_slack",
+                            "binding": build_action_binding_payload(
+                                None,
+                                principal=build_execution_principal_from_run(c2),
+                                args={},
+                                tool_name="post_slack",
+                            ),
+                        }
+                    ]
+                },
             )
             child1_id, child2_id = c1.id, c2.id
             int1_id, int2_id = int1.id, int2.id
