@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import ColumnElement
 
 from app.core.concurrency import DEFAULT_ROOT_MAX_TOTAL_ACTIONS, RootUsageBudgetTracker
+from app.core.context_budget import MAX_RUN_INPUT_CHARS
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelThinkingMode
@@ -211,7 +212,7 @@ async def create_run(
             raise ValueError("会话运行缺少配置快照")
         if agent_id is not None and (agent_config_version is None or agent_temperature is None):
             raise ValueError("会话运行缺少智能体配置快照")
-    if input_text is not None and (not input_text.strip() or len(input_text) > 32768):
+    if input_text is not None and (not input_text.strip() or len(input_text) > MAX_RUN_INPUT_CHARS):
         raise ValueError("用户输入为空或超过长度限制")
     agent_thinking_mode = ModelThinkingMode(agent_thinking_mode)
     normalized_workspace_mode = AgentWorkspaceMode(workspace_mode).value
@@ -434,7 +435,7 @@ async def update_queued_run_input(
     expected_version: int | None = None,
 ) -> AgentRun:
     """原子更新排队中（QUEUED）运行的用户输入（CAS 版本号递增）；若已被认领或版本变化则抛出 RunConflictError。"""
-    if not input_text or not input_text.strip() or len(input_text) > 32768:
+    if not input_text or not input_text.strip() or len(input_text) > MAX_RUN_INPUT_CHARS:
         raise ValueError("用户输入为空或超过长度限制")
     conditions = [AgentRun.id == run_id, AgentRun.state == RunState.QUEUED]
     if expected_version is not None:
@@ -840,8 +841,8 @@ async def enqueue_run_steering(
 ) -> tuple[AgentRun, dict[str, object]]:
     """向未结束的运行任务追加用户中途引导指令（通过 version 乐观锁防并发丢消息，支持空间多人署名引导）。"""
     cleaned = content.strip() if isinstance(content, str) else ""
-    if not cleaned or len(cleaned) > 32768:
-        raise ValueError("引导消息不能为空且不能超过 32768 字符")
+    if not cleaned or len(cleaned) > MAX_RUN_INPUT_CHARS:
+        raise ValueError(f"引导消息不能为空且不能超过 {MAX_RUN_INPUT_CHARS} 字符")
     run, decision = await get_accessible_run(db, run_id, owner_id)
     if not decision.can_steer:
         raise PermissionError(decision.denial_reason or "当前用户无权向该运行追加引导指令")

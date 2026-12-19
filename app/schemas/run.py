@@ -6,6 +6,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.core.context_budget import MAX_RUN_INPUT_CHARS
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.model import ModelThinkingMode
 from app.core.enums.run import InterruptKind, InterruptState, RunExecutionMode, RunExecutionPhase, RunState, RunTriggerSource
@@ -191,7 +192,7 @@ class RunQueuedUpdateIn(BaseModel):
 
     input_text: str = Field(
         min_length=1,
-        max_length=32768,
+        max_length=MAX_RUN_INPUT_CHARS,
         description="修改后的排队运行用户输入正文",
         examples=["请改为汇总华南区 2026 年 Q4 营收明细"],
     )
@@ -202,7 +203,7 @@ class RunSteerIn(BaseModel):
 
     content: str = Field(
         min_length=1,
-        max_length=32768,
+        max_length=MAX_RUN_INPUT_CHARS,
         description="运行中途追加的用户引导或纠偏指令正文",
         examples=["请重点核对 2026 年 Q4 华东区数据"],
     )

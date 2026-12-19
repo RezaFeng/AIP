@@ -495,8 +495,8 @@ async def test_p1_06_input_plus_output_accounting_and_outbound_max_tokens_clampi
     from pydantic_ai.usage import RequestUsage
 
     from app.services.harness.context import estimate_wire_request_input_tokens
+    from app.services.harness.driver import WireBudgetEnforcingModel
     from app.services.runtime.attempts import release_root_model_call
-    from app.services.runtime.steps import _WireBudgetEnforcingModel
 
     engine = create_test_sqlite_engine(tmp_path / "p1-06-wire-clamp.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
@@ -587,7 +587,7 @@ async def test_p1_06_input_plus_output_accounting_and_outbound_max_tokens_clampi
 
         seq_counter = {"n": 0}
 
-        def _make_enforcing(target_run_id: str) -> _WireBudgetEnforcingModel:
+        def _make_enforcing(target_run_id: str) -> WireBudgetEnforcingModel:
             async def _before(est_in: int, req_out: int | None) -> tuple[str | None, int | None]:
                 seq_counter["n"] += 1
                 op_id = f"wire:{target_run_id}:{seq_counter['n']}"
@@ -617,7 +617,7 @@ async def test_p1_06_input_plus_output_accounting_and_outbound_max_tokens_clampi
                 async with sessions.begin() as db:
                     await release_root_model_call(db, run_id=target_run_id, op_id=op_id)
 
-            return _WireBudgetEnforcingModel(
+            return WireBudgetEnforcingModel(
                 _RecordingModel(),
                 assemble_wire=lambda msgs: asyncio.sleep(0, result=msgs),
                 estimate_input_tokens=lambda msgs, params: estimate_wire_request_input_tokens(

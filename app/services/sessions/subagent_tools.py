@@ -18,6 +18,7 @@ from pydantic_ai.tools import Tool
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.context_budget import MAX_RUN_INPUT_CHARS
 from app.core.custom_exception import CustomException
 from app.core.enums.agent import AgentDelegationMode, AgentWorkspaceMode
 from app.core.enums.run import (
@@ -68,7 +69,7 @@ CANCEL_SUBAGENT_TOOL = "cancel_subagent"
 MAP_SUBAGENTS_TOOL = "map_subagents"
 
 ROSTER_PROMPT_LIMIT = 20
-MAX_CHILD_INPUT_CHARS = 256_000
+MAX_CHILD_INPUT_CHARS = MAX_RUN_INPUT_CHARS
 DEFAULT_MAX_SUBAGENTS_PER_WAVE = RunRuntimeSettings().max_subagents_per_wave
 DEFAULT_MAX_MAP_ITEMS_PER_CALL = RunRuntimeSettings().max_map_items_per_call
 DEFAULT_MAX_PARALLEL_SUBAGENTS = RunRuntimeSettings().max_parallel_subagents

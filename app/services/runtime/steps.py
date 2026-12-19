@@ -4,14 +4,14 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
-from contextlib import asynccontextmanager, suppress
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 import json
 import random
 from types import EllipsisType
-from typing import Any, cast
+from typing import Any
 from uuid import uuid4
 
 from loguru import logger
@@ -48,9 +48,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters, StreamedResponse
-from pydantic_ai.models.wrapper import WrapperModel
-from pydantic_ai.settings import ModelSettings
+from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_harness import (
     ClampOversizedMessages,
@@ -74,6 +72,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql import ColumnElement
 
 from app.core.context_budget import (
+    DEFAULT_CONTEXT_WINDOW,
     ContextAssemblyReport,
     ContextFragment,
     ContextLayer,
@@ -137,8 +136,8 @@ from app.services.harness.decisions import (
 from app.services.harness.driver import (
     AgentDriver,
     RecordedAgentDriver,
+    WireBudgetEnforcingModel,
     coalesce_request_metadata,
-    extract_response_total_tokens,
 )
 from app.services.harness.prompts import build_system_prompt
 from app.services.harness.state import (
@@ -1604,105 +1603,6 @@ class HarnessDeps:
         return None
 
 
-class _WireBudgetEnforcingModel(WrapperModel):
-    """在所有内置能力（含压缩）执行完毕后的真实发包边界，执行 L0-L5 装配、input+output 根预算预留与出站 max_tokens 封顶。"""
-
-    def __init__(
-        self,
-        wrapped: Model,
-        *,
-        assemble_wire: Callable[[list[ModelMessage]], Awaitable[list[ModelMessage]]],
-        estimate_input_tokens: Callable[[list[ModelMessage], ModelRequestParameters], int],
-        on_before_request: Callable[[int, int | None], Awaitable[tuple[str | None, int | None]]] | None = None,
-        on_after_request: Callable[[str, int], Awaitable[None]] | None = None,
-        on_request_failed: Callable[[str], Awaitable[None]] | None = None,
-    ) -> None:
-        super().__init__(wrapped)
-        self._assemble_wire = assemble_wire
-        self._estimate_input_tokens = estimate_input_tokens
-        self._on_before_request = on_before_request
-        self._on_after_request = on_after_request
-        self._on_request_failed = on_request_failed
-
-    async def _enforce(
-        self,
-        messages: list[ModelMessage],
-        model_settings: ModelSettings | None,
-        model_request_parameters: ModelRequestParameters,
-    ) -> tuple[list[ModelMessage], ModelSettings | None, str | None]:
-        wire_messages = await self._assemble_wire(messages)
-        estimated_input = max(0, int(self._estimate_input_tokens(wire_messages, model_request_parameters)))
-        raw_req_max = model_settings.get("max_tokens") if isinstance(model_settings, Mapping) else None
-        requested_max_output = (
-            int(raw_req_max) if isinstance(raw_req_max, int) and not isinstance(raw_req_max, bool) and raw_req_max > 0 else None
-        )
-        op_id: str | None = None
-        clamped_max_output: int | None = None
-        if self._on_before_request is not None:
-            op_id, clamped_max_output = await self._on_before_request(estimated_input, requested_max_output)
-        effective_settings: ModelSettings | None = model_settings
-        if clamped_max_output is not None and clamped_max_output > 0:
-            merged: dict[str, Any] = dict(model_settings) if isinstance(model_settings, Mapping) else {}
-            merged["max_tokens"] = (
-                min(requested_max_output, clamped_max_output) if requested_max_output is not None else clamped_max_output
-            )
-            effective_settings = cast(ModelSettings, merged)
-        return wire_messages, effective_settings, op_id
-
-    async def request(
-        self,
-        messages: list[ModelMessage],
-        model_settings: ModelSettings | None,
-        model_request_parameters: ModelRequestParameters,
-    ) -> ModelResponse:
-        wire_messages, effective_settings, op_id = await self._enforce(messages, model_settings, model_request_parameters)
-        try:
-            response = await self.wrapped.request(wire_messages, effective_settings, model_request_parameters)
-        except BaseException:
-            if op_id is not None and self._on_request_failed is not None:
-                await self._on_request_failed(op_id)
-            raise
-        if op_id is not None and self._on_after_request is not None:
-            await self._on_after_request(op_id, extract_response_total_tokens(getattr(response, "usage", None)))
-        return response
-
-    @asynccontextmanager
-    async def request_stream(
-        self,
-        messages: list[ModelMessage],
-        model_settings: ModelSettings | None,
-        model_request_parameters: ModelRequestParameters,
-        run_context: Any = None,
-    ) -> AsyncGenerator[StreamedResponse, None]:
-        wire_messages, effective_settings, op_id = await self._enforce(messages, model_settings, model_request_parameters)
-        stream_ref: StreamedResponse | None = None
-        failed = False
-        try:
-            async with self.wrapped.request_stream(
-                wire_messages, effective_settings, model_request_parameters, run_context
-            ) as stream:
-                stream_ref = stream
-                yield stream
-        except BaseException:
-            failed = True
-            if op_id is not None and self._on_request_failed is not None:
-                await self._on_request_failed(op_id)
-            raise
-        finally:
-            if not failed and op_id is not None and self._on_after_request is not None:
-                usage_obj: Any = None
-                if stream_ref is not None:
-                    get_fn = getattr(stream_ref, "get", None)
-                    if callable(get_fn):
-                        with suppress(Exception):
-                            final_resp = get_fn()
-                            usage_obj = getattr(final_resp, "usage", None)
-                    if usage_obj is None:
-                        usage_fn = getattr(stream_ref, "usage", None)
-                        usage_obj = usage_fn() if callable(usage_fn) else usage_fn
-                await self._on_after_request(op_id, extract_response_total_tokens(usage_obj))
-
-
 class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
     """工具定义稳定排序、/steer 与 inbox 冻结、L0-L5 单遍预算装配与首包前重试能力。"""
 
@@ -1710,7 +1610,7 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
         self._active_deps: HarnessDeps | None = None
 
     def get_wrapper_model(self, model: Model) -> Model:
-        return _WireBudgetEnforcingModel(
+        return WireBudgetEnforcingModel(
             model,
             assemble_wire=self.assemble_wire_messages,
             estimate_input_tokens=self.estimate_wire_input_tokens,
@@ -2312,7 +2212,11 @@ async def run_harness_loop(
         if target_tokens is not None
         else _AdaptiveTieredCompaction(tiers=compaction_tiers, target_fraction=0.55)
     )
-    threshold_cap = CompactionThreshold(tokens=trigger_tokens) if trigger_tokens is not None else CompactionThreshold(fraction=0.80)
+    threshold_cap = (
+        CompactionThreshold(tokens=trigger_tokens)
+        if trigger_tokens is not None
+        else CompactionThreshold(fraction=0.80, context_window=DEFAULT_CONTEXT_WINDOW)
+    )
     capabilities: list[AbstractCapability[Any]] = [
         *extra_caps,
         ClampOversizedMessages(max_part_tokens=_CLAMP_MAX_PART_TOKENS),
