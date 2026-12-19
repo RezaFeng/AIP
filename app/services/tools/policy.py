@@ -1,0 +1,1060 @@
+# -*- coding: utf-8 -*-
+"""纯领域工具权限模型、细粒度 Capability 求交引擎与统一策略组合规则（零数据库与上层业务依赖）。"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
+import json
+from typing import Any, Literal
+
+from app.core.enums.agent import AgentWorkspaceMode
+from app.core.enums.automation import AutomationApprovalPolicy
+from app.core.enums.mcp import McpApprovalConstraint
+from app.core.enums.run import RunCallKind
+from app.core.enums.tool import (
+    ACCESS_TIER_RANK,
+    CapabilityOperation,
+    CapabilityResource,
+    RecoveryPolicy,
+    ToolActionDomain,
+    ToolApprovalMode,
+    ToolAuthOutcome,
+    ToolAuthReason,
+    ToolEffect,
+    ToolKind,
+    narrow_access_tier,
+)
+from app.core.security import ExecutionPrincipal
+from app.core.settings import AppSettings
+from app.services.sandbox.contract import resolve_effective_workspace_mode
+
+HARD_APPROVAL_CONSTRAINTS: frozenset[str] = frozenset(
+    {
+        McpApprovalConstraint.UNTRUSTED_TOOL.value,
+        McpApprovalConstraint.CALLER.value,
+        McpApprovalConstraint.DEPLOYMENT.value,
+        ToolAuthReason.UNCONFIRMED_WRITE.value,
+    }
+)
+
+_AUTOMATION_POLICY_RANK: dict[str, int] = {
+    AutomationApprovalPolicy.AUTO_APPROVE.value: 0,
+    AutomationApprovalPolicy.WAIT_APPROVAL.value: 1,
+    AutomationApprovalPolicy.DENY_UNAPPROVED.value: 2,
+}
+
+_WORKSPACE_MODE_RANK: dict[str, int] = {
+    AgentWorkspaceMode.READONLY.value: 0,
+    AgentWorkspaceMode.ISOLATED.value: 1,
+    AgentWorkspaceMode.SHARED.value: 2,
+}
+
+
+def _narrow_workspace_mode(a: str, b: str) -> str:
+    sa, sb = str(a), str(b)
+    if sa not in _WORKSPACE_MODE_RANK or sb not in _WORKSPACE_MODE_RANK:
+        return AgentWorkspaceMode.READONLY.value
+    return sa if _WORKSPACE_MODE_RANK[sa] <= _WORKSPACE_MODE_RANK[sb] else sb
+
+_BOOL_ALLOW_KEYS: frozenset[str] = frozenset({"network_enabled", "allow_credentials", "writable"})
+_BOOL_RESTRICT_KEYS: frozenset[str] = frozenset({"require_human_approval", "readonly", "per_user_identity"})
+_NUMERIC_MIN_KEYS: frozenset[str] = frozenset(
+    {
+        "max_cpu_cores",
+        "max_memory_mb",
+        "max_timeout_seconds",
+        "max_file_bytes",
+        "max_total_bytes",
+        "max_file_count",
+        "max_depth",
+        "max_subagent_budget",
+    }
+)
+_SET_INTERSECT_KEYS: frozenset[str] = frozenset(
+    {
+        "allowed_tools",
+        "allowed_target_agent_ids",
+        "allowed_builtin_capabilities",
+        "allowed_scopes",
+    }
+)
+_EXACT_MATCH_KEYS: frozenset[str] = frozenset({"tenant_id", "connection_id", "scope_id"})
+
+
+def _freeze_constraint_value(value: Any) -> Any:
+    if isinstance(value, (set, frozenset)):
+        items = [_freeze_constraint_value(v) for v in value]
+        return tuple(sorted(items, key=lambda x: str(x)))
+    if isinstance(value, (list, tuple)):
+        items = [_freeze_constraint_value(v) for v in value]
+        return tuple(items)
+    if isinstance(value, Mapping):
+        return tuple((str(k), _freeze_constraint_value(value[k])) for k in sorted(value.keys(), key=str))
+    return value
+
+
+def _normalize_path_prefix(path: str) -> str:
+    cleaned = "/" + "/".join(part for part in str(path).strip().split("/") if part and part != ".")
+    return cleaned if cleaned else "/"
+
+
+def _path_is_within(child: str, parent: str) -> bool:
+    c = _normalize_path_prefix(child)
+    p = _normalize_path_prefix(parent)
+    return p == "/" or c == p or c.startswith(p + "/")
+
+
+def _intersect_path_allowlists(a: Sequence[str], b: Sequence[str]) -> tuple[str, ...]:
+    norm_a = tuple(dict.fromkeys(_normalize_path_prefix(p) for p in a if str(p).strip()))
+    norm_b = tuple(dict.fromkeys(_normalize_path_prefix(p) for p in b if str(p).strip()))
+    kept: list[str] = []
+    for pa in norm_a:
+        if any(_path_is_within(pa, pb) for pb in norm_b):
+            kept.append(pa)
+    for pb in norm_b:
+        if any(_path_is_within(pb, pa) for pa in norm_a) and pb not in kept:
+            kept.append(pb)
+    return tuple(sorted(set(kept)))
+
+
+@dataclass(frozen=True, slots=True)
+class Capability:
+    """不可变细粒度权限能力：`Capability(resource, operation, constraints)`。"""
+
+    resource: CapabilityResource
+    operation: CapabilityOperation
+    constraints: tuple[tuple[str, Any], ...] = ()
+
+    @classmethod
+    def of(
+        cls,
+        resource: CapabilityResource | str,
+        operation: CapabilityOperation | str,
+        **constraints: Any,
+    ) -> Capability:
+        res = resource if isinstance(resource, CapabilityResource) else CapabilityResource(str(resource))
+        op = operation if isinstance(operation, CapabilityOperation) else CapabilityOperation(str(operation))
+        items: list[tuple[str, Any]] = []
+        for key in sorted(constraints.keys()):
+            val = constraints[key]
+            if val is None:
+                continue
+            if key == "allowed_paths" and isinstance(val, Sequence) and not isinstance(val, (str, bytes)):
+                frozen = tuple(sorted(set(_normalize_path_prefix(str(p)) for p in val if str(p).strip())))
+            else:
+                frozen = _freeze_constraint_value(val)
+            items.append((key, frozen))
+        return cls(resource=res, operation=op, constraints=tuple(items))
+
+    def constraint_map(self) -> dict[str, Any]:
+        return dict(self.constraints)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "resource": self.resource.value,
+            "operation": self.operation.value,
+            "constraints": {k: (list(v) if isinstance(v, tuple) else v) for k, v in self.constraints},
+        }
+
+
+def workspace_capability(
+    operation: CapabilityOperation = CapabilityOperation.READ,
+    *,
+    workspace_mode: str | None = None,
+    allowed_paths: Sequence[str] | None = None,
+    scope_id: str | None = None,
+) -> Capability:
+    return Capability.of(
+        CapabilityResource.WORKSPACE,
+        operation,
+        workspace_mode=workspace_mode,
+        allowed_paths=allowed_paths,
+        scope_id=scope_id,
+    )
+
+
+def sandbox_capability(
+    *,
+    network_enabled: bool | None = None,
+    max_cpu_cores: float | None = None,
+    max_memory_mb: int | None = None,
+    max_timeout_seconds: int | None = None,
+    workspace_mode: str | None = None,
+) -> Capability:
+    return Capability.of(
+        CapabilityResource.SANDBOX,
+        CapabilityOperation.EXECUTE,
+        network_enabled=network_enabled,
+        max_cpu_cores=max_cpu_cores,
+        max_memory_mb=max_memory_mb,
+        max_timeout_seconds=max_timeout_seconds,
+        workspace_mode=workspace_mode,
+    )
+
+
+def artifact_capability(
+    operation: CapabilityOperation = CapabilityOperation.PUBLISH,
+    *,
+    max_file_bytes: int | None = None,
+    max_total_bytes: int | None = None,
+    max_file_count: int | None = None,
+) -> Capability:
+    return Capability.of(
+        CapabilityResource.ARTIFACT,
+        operation,
+        max_file_bytes=max_file_bytes,
+        max_total_bytes=max_total_bytes,
+        max_file_count=max_file_count,
+    )
+
+
+def mcp_capability(
+    *,
+    connection_id: str | None = None,
+    allowed_tools: Sequence[str] | None = None,
+    allow_credentials: bool | None = None,
+    per_user_identity: bool | None = None,
+) -> Capability:
+    return Capability.of(
+        CapabilityResource.MCP,
+        CapabilityOperation.INVOKE,
+        connection_id=connection_id,
+        allowed_tools=tuple(sorted(set(str(t) for t in allowed_tools))) if allowed_tools is not None else None,
+        allow_credentials=allow_credentials,
+        per_user_identity=per_user_identity,
+    )
+
+
+def agent_delegation_capability(
+    *,
+    max_depth: int | None = None,
+    allowed_target_agent_ids: Sequence[int] | None = None,
+    allowed_builtin_capabilities: Sequence[str] | None = None,
+    max_subagent_budget: int | None = None,
+) -> Capability:
+    return Capability.of(
+        CapabilityResource.AGENT,
+        CapabilityOperation.DELEGATE,
+        max_depth=max_depth,
+        allowed_target_agent_ids=(
+            tuple(sorted(set(int(a) for a in allowed_target_agent_ids)))
+            if allowed_target_agent_ids is not None
+            else None
+        ),
+        allowed_builtin_capabilities=(
+            tuple(sorted(set(str(c) for c in allowed_builtin_capabilities)))
+            if allowed_builtin_capabilities is not None
+            else None
+        ),
+        max_subagent_budget=max_subagent_budget,
+    )
+
+
+def memory_capability(
+    operation: CapabilityOperation = CapabilityOperation.READ,
+    *,
+    tenant_id: int | None = None,
+    allowed_scopes: Sequence[str] | None = None,
+) -> Capability:
+    return Capability.of(
+        CapabilityResource.MEMORY,
+        operation,
+        tenant_id=tenant_id,
+        allowed_scopes=tuple(sorted(set(str(s) for s in allowed_scopes))) if allowed_scopes is not None else None,
+    )
+
+
+def automation_capability(
+    operation: CapabilityOperation = CapabilityOperation.CREATE,
+    *,
+    approval_policy: str | None = None,
+    require_human_approval: bool | None = None,
+) -> Capability:
+    return Capability.of(
+        CapabilityResource.AUTOMATION,
+        operation,
+        approval_policy=approval_policy,
+        require_human_approval=require_human_approval,
+    )
+
+
+def intersect_capability_constraints(
+    a: Mapping[str, Any],
+    b: Mapping[str, Any],
+) -> tuple[dict[str, Any] | None, ToolAuthReason | None, str]:
+    """对两组能力约束求单调收紧交集；冲突或交集为空时返回 `(None, reason, message)`。"""
+    merged: dict[str, Any] = {}
+    all_keys = sorted(set(a.keys()) | set(b.keys()))
+    for key in all_keys:
+        in_a = key in a and a[key] is not None
+        in_b = key in b and b[key] is not None
+        if not in_a and not in_b:
+            continue
+        if in_a and not in_b:
+            merged[key] = a[key]
+            continue
+        if in_b and not in_a:
+            merged[key] = b[key]
+            continue
+        va, vb = a[key], b[key]
+        if key in _BOOL_ALLOW_KEYS:
+            merged[key] = bool(va) and bool(vb)
+        elif key in _BOOL_RESTRICT_KEYS:
+            merged[key] = bool(va) or bool(vb)
+        elif key in _NUMERIC_MIN_KEYS:
+            lower = min(va, vb)
+            if lower < 0:
+                return None, ToolAuthReason.CAPABILITY_DENIED, f"能力约束 {key} 配额不足"
+            merged[key] = lower
+        elif key == "allowed_paths":
+            seq_a = va if isinstance(va, Sequence) and not isinstance(va, (str, bytes)) else (str(va),)
+            seq_b = vb if isinstance(vb, Sequence) and not isinstance(vb, (str, bytes)) else (str(vb),)
+            overlap = _intersect_path_allowlists(seq_a, seq_b)
+            if not overlap:
+                return None, ToolAuthReason.CAPABILITY_DENIED, "工作区路径能力交集为空"
+            merged[key] = overlap
+        elif key in _SET_INTERSECT_KEYS:
+            set_a = set(va) if isinstance(va, Sequence) and not isinstance(va, (str, bytes)) else {va}
+            set_b = set(vb) if isinstance(vb, Sequence) and not isinstance(vb, (str, bytes)) else {vb}
+            overlap = tuple(sorted(set_a & set_b, key=str))
+            if not overlap:
+                return None, ToolAuthReason.CAPABILITY_DENIED, f"能力白名单 {key} 交集为空"
+            merged[key] = overlap
+        elif key == "workspace_mode":
+            merged[key] = _narrow_workspace_mode(str(va), str(vb))
+        elif key == "access_tier":
+            merged[key] = narrow_access_tier(str(va), str(vb))
+        elif key == "approval_policy":
+            sa, sb = str(va), str(vb)
+            if sa not in _AUTOMATION_POLICY_RANK or sb not in _AUTOMATION_POLICY_RANK:
+                return None, ToolAuthReason.INVALID_POLICY, "自动化审批策略约束无效"
+            merged[key] = sa if _AUTOMATION_POLICY_RANK[sa] >= _AUTOMATION_POLICY_RANK[sb] else sb
+        elif key in _EXACT_MATCH_KEYS:
+            if va != vb:
+                reason = ToolAuthReason.TENANT_MISMATCH if key == "tenant_id" else ToolAuthReason.CAPABILITY_DENIED
+                return None, reason, f"能力作用域约束 {key} 不匹配"
+            merged[key] = va
+        else:
+            if va != vb:
+                return None, ToolAuthReason.CAPABILITY_DENIED, f"能力约束 {key} 冲突"
+            merged[key] = va
+    return merged, None, ""
+
+
+def intersect_capabilities(base: Capability, other: Capability) -> Capability | None:
+    """对同一 `(resource, operation)` 的两条能力求交集；不兼容或交集为空返回 `None`。"""
+    if base.resource != other.resource or base.operation != other.operation:
+        return None
+    merged, reason, _ = intersect_capability_constraints(base.constraint_map(), other.constraint_map())
+    if merged is None or reason is not None:
+        return None
+    return Capability.of(base.resource, base.operation, **merged)
+
+
+def intersect_capability_layers(*layers: Sequence[Capability] | None) -> tuple[Capability, ...]:
+    """按层级（平台上限 ∩ 租户策略 ∩ 主体授权 ∩ 任务/委托上限）对多组能力列表求交集。"""
+    active_layers = [tuple(layer) for layer in layers if layer]
+    if not active_layers:
+        return ()
+    current: list[Capability] = list(active_layers[0])
+    for layer in active_layers[1:]:
+        by_resource: dict[CapabilityResource, list[Capability]] = {}
+        for cap in layer:
+            by_resource.setdefault(cap.resource, []).append(cap)
+        next_caps: list[Capability] = []
+        for cap in current:
+            candidates = by_resource.get(cap.resource)
+            if not candidates:
+                next_caps.append(cap)
+                continue
+            for other in candidates:
+                if other.operation == cap.operation:
+                    inter = intersect_capabilities(cap, other)
+                    if inter is not None and inter not in next_caps:
+                        next_caps.append(inter)
+        current = next_caps
+    return tuple(current)
+
+
+def evaluate_required_capability(
+    required: Capability,
+    *layers: Sequence[Capability] | None,
+    delegation_depth: int = 0,
+) -> tuple[Capability | None, ToolAuthReason | None, str]:
+    """校验工具所需能力在所有策略层交集后是否仍有效，返回 `(effective_capability, denial_reason, message)`。"""
+    current = required
+    for layer in layers:
+        if not layer:
+            continue
+        same_resource = [cap for cap in layer if cap.resource == current.resource]
+        if not same_resource:
+            continue
+        same_op = [cap for cap in same_resource if cap.operation == current.operation]
+        if not same_op:
+            return (
+                None,
+                ToolAuthReason.CAPABILITY_DENIED,
+                f"当前权限层未授予 {current.resource.value}:{current.operation.value} 能力",
+            )
+        matched: Capability | None = None
+        last_reason: ToolAuthReason | None = None
+        last_message = ""
+        for candidate in same_op:
+            merged, reason, msg = intersect_capability_constraints(current.constraint_map(), candidate.constraint_map())
+            if merged is not None and reason is None:
+                matched = Capability.of(current.resource, current.operation, **merged)
+                break
+            last_reason = reason
+            last_message = msg
+        if matched is None:
+            return (
+                None,
+                last_reason or ToolAuthReason.CAPABILITY_DENIED,
+                last_message or f"能力 {current.resource.value}:{current.operation.value} 约束交集为空",
+            )
+        current = matched
+
+    cmap = current.constraint_map()
+    if current.resource == CapabilityResource.WORKSPACE and current.operation == CapabilityOperation.WRITE:
+        if cmap.get("workspace_mode") == AgentWorkspaceMode.READONLY.value or cmap.get("readonly") is True or cmap.get("writable") is False:
+            return None, ToolAuthReason.READONLY_WORKSPACE, "当前工作区处于只读模式（readonly），禁止执行写操作"
+    if current.resource == CapabilityResource.MCP and cmap.get("allow_credentials") is False:
+        return None, ToolAuthReason.CREDENTIALS_UNAVAILABLE, "MCP 能力未授权使用凭据"
+    if current.resource == CapabilityResource.AGENT and current.operation == CapabilityOperation.DELEGATE:
+        max_depth = cmap.get("max_depth")
+        if isinstance(max_depth, int) and delegation_depth >= max_depth:
+            return (
+                None,
+                ToolAuthReason.DELEGATION_DEPTH_EXCEEDED,
+                f"当前委派深度（{delegation_depth}）已达到最大允许深度（{max_depth}），禁止继续向下委派",
+            )
+    return current, None, ""
+
+
+@dataclass(frozen=True, slots=True)
+class ToolSearchMetadata:
+    raw_name: str = ""
+    tool_id: int | None = None
+    tool_version: int | None = None
+    connection_id: int | None = None
+    remote_name: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ToolDefinition:
+    """工具固有定义（与具体运行/资源实例无关，仅描述工具本质属性）。"""
+
+    name: str
+    effect: ToolEffect
+    recovery: RecoveryPolicy
+    call_kind: RunCallKind = RunCallKind.TOOL
+    tool_kind: ToolKind | None = None
+    display_name: str | None = None
+    prompt_fragment: str | None = None
+    prompt_group: str | None = None
+    defer_schema: bool = False
+    consumes_tool_budget: bool = True
+    uses_execution_slot: bool = True
+    control_plane: bool = False
+    exclusive_scope: Literal["turn", "action"] | None = None
+    timeout_cap: Callable[[AppSettings], int] | None = None
+    search_metadata: ToolSearchMetadata | None = None
+    alias_names: tuple[str, ...] = ()
+    action_domain: ToolActionDomain = ToolActionDomain.PERSISTENT_ACTION
+    default_requires_approval: bool = False
+    capability: Capability | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ToolAuthorizationDecision:
+    """统一单点工具授权决策结果（允许 / 拒绝 / 需审批 + 有效能力、约束、凭据引用与策略版本）。"""
+
+    outcome: ToolAuthOutcome
+    reason: ToolAuthReason
+    constraints: tuple[str, ...] = ()
+    policy_version: str = "v1"
+    effective_tier: str | None = None
+    source: str = "policy"
+    message: str = ""
+    effective_capabilities: tuple[Capability, ...] = ()
+    effective_constraints: tuple[tuple[str, Any], ...] = ()
+    credential_ref: str | None = None
+    audit_context: tuple[tuple[str, Any], ...] = ()
+
+    @property
+    def is_allowed(self) -> bool:
+        return self.outcome == ToolAuthOutcome.ALLOW
+
+    @property
+    def is_denied(self) -> bool:
+        return self.outcome == ToolAuthOutcome.DENY
+
+    @property
+    def requires_approval(self) -> bool:
+        return self.outcome == ToolAuthOutcome.REQUIRE_APPROVAL
+
+
+@dataclass(frozen=True, slots=True)
+class ToolBinding:
+    """工具资源绑定（承载资源身份、发布版本、凭据引用、约束与当前授权决策，绝不保存明文凭据）。"""
+
+    tool_name: str
+    decision: ToolAuthorizationDecision
+    resource_type: str | None = None
+    resource_id: str | None = None
+    published_version: int | None = None
+    binding_version: str | None = None
+    credential_ref: str | None = None
+    constraints: tuple[str, ...] = ()
+    tool_id: int | None = None
+    schema_hash: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ToolPolicyFacts:
+    """单次运行/装配或派发期批量拉取的主体、层级能力上限与策略事实快照。"""
+
+    principal: ExecutionPrincipal
+    principal_active: bool = True
+    principal_denial_reason: ToolAuthReason | None = None
+    principal_denial_message: str = ""
+    tenant_ceiling: str | None = None
+    scope_access_tier: str | None = None
+    delegation_ceiling_tier: str | None = None
+    delegation_workspace_mode: str | None = None
+    delegation_capabilities: frozenset[str] | None = None
+    force_approval: bool = False
+    policy_version: str = "v1"
+    platform_capabilities: tuple[Capability, ...] = ()
+    tenant_capabilities: tuple[Capability, ...] = ()
+    principal_capabilities: tuple[Capability, ...] = ()
+    delegation_capability_constraints: tuple[Capability, ...] = ()
+    max_delegation_depth: int | None = None
+    sandbox_network_enabled: bool = False
+    sandbox_max_cpu_cores: float | None = None
+    sandbox_max_memory_mb: int | None = None
+    artifact_max_file_bytes: int | None = None
+    artifact_max_total_bytes: int | None = None
+
+
+def infer_tool_capability(
+    definition: ToolDefinition,
+    *,
+    principal: ExecutionPrincipal,
+    facts: ToolPolicyFacts,
+    resource_capability: Capability | None = None,
+) -> Capability:
+    """基于 ToolDefinition 与资源事实推导工具所需细粒度 Capability。"""
+    if definition.capability is not None:
+        base = definition.capability
+    elif definition.tool_kind == ToolKind.MCP or definition.action_domain == ToolActionDomain.EXTERNAL_CONNECTOR:
+        conn_id = (
+            str(definition.search_metadata.connection_id)
+            if definition.search_metadata is not None and definition.search_metadata.connection_id is not None
+            else None
+        )
+        remote_name = (
+            definition.search_metadata.remote_name
+            if definition.search_metadata is not None and definition.search_metadata.remote_name
+            else definition.name
+        )
+        base = mcp_capability(connection_id=conn_id, allowed_tools=(remote_name,), allow_credentials=True)
+    elif definition.action_domain == ToolActionDomain.CONTROL_PLANE:
+        base = Capability.of(CapabilityResource.CONTROL_PLANE, CapabilityOperation.MANAGE)
+    elif definition.action_domain == ToolActionDomain.ORCHESTRATION_DISPATCH:
+        base = agent_delegation_capability(max_depth=facts.max_delegation_depth)
+    elif definition.action_domain == ToolActionDomain.EPHEMERAL_SANDBOX:
+        effective_ws_mode = resolve_effective_workspace_mode(
+            principal.resource_scope.workspace_mode,
+            delegation_workspace_mode=facts.delegation_workspace_mode,
+        )
+        if definition.name in {"execute_python", "run_command", "execute_bash", "start_command", "check_command", "stop_command"}:
+            base = sandbox_capability(
+                network_enabled=facts.sandbox_network_enabled,
+                max_cpu_cores=facts.sandbox_max_cpu_cores,
+                max_memory_mb=facts.sandbox_max_memory_mb,
+                workspace_mode=effective_ws_mode,
+            )
+        else:
+            op = CapabilityOperation.WRITE if definition.effect == ToolEffect.WRITE else CapabilityOperation.READ
+            scope_id = (
+                principal.resource_scope.project_id
+                or principal.resource_scope.space_id
+                or principal.resource_scope.session_id
+            )
+            base = workspace_capability(op, workspace_mode=effective_ws_mode, scope_id=scope_id)
+    elif definition.name in {"present_files", "publish_artifact"}:
+        base = artifact_capability(
+            CapabilityOperation.PUBLISH,
+            max_file_bytes=facts.artifact_max_file_bytes,
+            max_total_bytes=facts.artifact_max_total_bytes,
+        )
+    elif "memory" in definition.name:
+        op = CapabilityOperation.WRITE if definition.effect == ToolEffect.WRITE else CapabilityOperation.READ
+        base = memory_capability(op, tenant_id=principal.tenant_id)
+    elif "automation" in definition.name:
+        op = CapabilityOperation.CREATE if definition.effect == ToolEffect.WRITE else CapabilityOperation.READ
+        base = automation_capability(
+            op,
+            approval_policy=principal.automation_approval_policy,
+        )
+    else:
+        op = CapabilityOperation.WRITE if definition.effect == ToolEffect.WRITE else CapabilityOperation.READ
+        effective_ws_mode = resolve_effective_workspace_mode(
+            principal.resource_scope.workspace_mode,
+            delegation_workspace_mode=facts.delegation_workspace_mode,
+        )
+        base = workspace_capability(op, workspace_mode=effective_ws_mode)
+
+    if resource_capability is not None and resource_capability.resource == base.resource and resource_capability.operation == base.operation:
+        merged, reason, _ = intersect_capability_constraints(base.constraint_map(), resource_capability.constraint_map())
+        if merged is not None and reason is None:
+            return Capability.of(base.resource, base.operation, **merged)
+    return base
+
+
+def _normalize_optional_tier(raw: str | None) -> tuple[str | None, bool]:
+    """规范化可选权限档位，返回 `(concrete_tier, is_invalid)`；遇到未知值绝不降级放行。"""
+    if raw is None:
+        return None, False
+    val = str(raw)
+    if val == ToolApprovalMode.INHERIT.value:
+        return None, False
+    if val not in ACCESS_TIER_RANK:
+        return None, True
+    return val, False
+
+
+def _freeze_audit_context(principal: ExecutionPrincipal) -> tuple[tuple[str, Any], ...]:
+    raw = principal.to_audit_context()
+    return tuple((k, _freeze_constraint_value(raw[k])) for k in sorted(raw.keys()))
+
+
+def compose_tool_authorization(
+    definition: ToolDefinition,
+    *,
+    principal: ExecutionPrincipal,
+    facts: ToolPolicyFacts,
+    resource_valid: bool = True,
+    resource_denial_reason: ToolAuthReason | None = None,
+    resource_denial_message: str = "",
+    resource_published: bool = True,
+    credentials_available: bool = True,
+    resource_ceiling_tier: str | None = None,
+    grant_access_tier: str | None = None,
+    binding_access_tier: str | None = None,
+    extra_constraints: Sequence[str] = (),
+    require_all: bool = False,
+    policy_version: str | None = None,
+    credential_ref: str | None = None,
+    resource_capability: Capability | None = None,
+) -> ToolAuthorizationDecision:
+    """单一真相源策略组合（覆盖内置工具与 MCP 工具）：
+    1) 先校验有效执行权、资源有效性、发布态、凭据与工作区只读约束（fail-closed）；
+    2) 再求平台上限、租户策略、主体授权、绑定档位、任务作用域、委托链上限的 `access_tier` 与细粒度 `Capability` 交集；
+    3) 最后结合审批约束与无人值守自动化边界产出唯一 `ALLOW | DENY | REQUIRE_APPROVAL` 决策。
+    """
+    ver = policy_version or facts.policy_version or "v1"
+    resolved_cred_ref = credential_ref if credential_ref is not None else f"principal:{principal.effective_principal_id}"
+    audit_ctx = _freeze_audit_context(principal)
+
+    # --- 1. 有效执行权与资源有效性（无论读/写一律 fail-closed） ---
+    if not facts.principal_active:
+        return ToolAuthorizationDecision(
+            outcome=ToolAuthOutcome.DENY,
+            reason=facts.principal_denial_reason or ToolAuthReason.PRINCIPAL_INACTIVE,
+            policy_version=ver,
+            source="principal",
+            message=facts.principal_denial_message or "执行主体或所属作用域授权已失效",
+            credential_ref=resolved_cred_ref,
+            audit_context=audit_ctx,
+        )
+    if not resource_valid:
+        return ToolAuthorizationDecision(
+            outcome=ToolAuthOutcome.DENY,
+            reason=resource_denial_reason or ToolAuthReason.RESOURCE_UNBOUND,
+            policy_version=ver,
+            source="resource",
+            message=resource_denial_message or "目标资源不可用或已解绑",
+            credential_ref=resolved_cred_ref,
+            audit_context=audit_ctx,
+        )
+    if not resource_published:
+        return ToolAuthorizationDecision(
+            outcome=ToolAuthOutcome.DENY,
+            reason=ToolAuthReason.RESOURCE_UNPUBLISHED,
+            policy_version=ver,
+            source="resource",
+            message="目标资源尚未发布或已下架",
+            credential_ref=resolved_cred_ref,
+            audit_context=audit_ctx,
+        )
+    if not credentials_available:
+        return ToolAuthorizationDecision(
+            outcome=ToolAuthOutcome.DENY,
+            reason=ToolAuthReason.CREDENTIALS_UNAVAILABLE,
+            policy_version=ver,
+            source="credentials",
+            message="缺少有效的工具执行凭据或未授权借用凭据",
+            credential_ref=resolved_cred_ref,
+            audit_context=audit_ctx,
+        )
+
+    # 工作区只读硬边界：与 MountPlan 共用 resolve_effective_workspace_mode 决策，对沙箱写工具无条件拒绝
+    if (
+        definition.action_domain == ToolActionDomain.EPHEMERAL_SANDBOX
+        and definition.effect == ToolEffect.WRITE
+        and resolve_effective_workspace_mode(
+            principal.resource_scope.workspace_mode,
+            delegation_workspace_mode=facts.delegation_workspace_mode,
+        )
+        == AgentWorkspaceMode.READONLY.value
+    ):
+        return ToolAuthorizationDecision(
+            outcome=ToolAuthOutcome.DENY,
+            reason=ToolAuthReason.READONLY_WORKSPACE,
+            constraints=(ToolAuthReason.READONLY_WORKSPACE.value,),
+            policy_version=ver,
+            effective_tier=ToolApprovalMode.READ_ONLY.value,
+            source="workspace",
+            message="当前工作区处于只读模式（readonly），禁止执行写操作",
+            credential_ref=resolved_cred_ref,
+            audit_context=audit_ctx,
+        )
+
+    # --- 2. 交集求值（任何非法档位对读写均 fail-closed 为 DENY） ---
+    tier_inputs: tuple[tuple[str, str | None], ...] = (
+        ("tenant", facts.tenant_ceiling),
+        ("connection", resource_ceiling_tier),
+        ("grant", grant_access_tier),
+        ("agent", binding_access_tier),
+        ("space", facts.scope_access_tier),
+        ("delegation", facts.delegation_ceiling_tier),
+    )
+    effective_tier: str | None = None
+    tightest_source = "policy"
+    for source_name, raw_tier in tier_inputs:
+        concrete, invalid = _normalize_optional_tier(raw_tier)
+        if invalid:
+            return ToolAuthorizationDecision(
+                outcome=ToolAuthOutcome.DENY,
+                reason=ToolAuthReason.INVALID_POLICY,
+                policy_version=ver,
+                effective_tier=None,
+                source="invalid_policy",
+                message="检测到非法权限档位配置，已按 fail-closed 拒绝执行",
+                credential_ref=resolved_cred_ref,
+                audit_context=audit_ctx,
+            )
+        if concrete is not None and (
+            effective_tier is None or ACCESS_TIER_RANK[concrete] < ACCESS_TIER_RANK[effective_tier]
+        ):
+            effective_tier = concrete
+            tightest_source = source_name
+
+    # --- 2.5 细粒度 Capability 层级求交（平台上限 ∩ 租户策略 ∩ 主体授权 ∩ 委托链上限 ∩ 资源事实） ---
+    required_cap = infer_tool_capability(
+        definition,
+        principal=principal,
+        facts=facts,
+        resource_capability=resource_capability,
+    )
+    resource_layer: tuple[Capability, ...] = (resource_capability,) if resource_capability is not None else ()
+    effective_cap, cap_denial_reason, cap_denial_msg = evaluate_required_capability(
+        required_cap,
+        facts.platform_capabilities,
+        facts.tenant_capabilities,
+        facts.principal_capabilities,
+        facts.delegation_capability_constraints,
+        resource_layer,
+        delegation_depth=principal.delegation_depth,
+    )
+    if effective_cap is None or cap_denial_reason is not None:
+        return ToolAuthorizationDecision(
+            outcome=ToolAuthOutcome.DENY,
+            reason=cap_denial_reason or ToolAuthReason.CAPABILITY_DENIED,
+            policy_version=ver,
+            effective_tier=effective_tier,
+            source="capability",
+            message=cap_denial_msg or "细粒度能力交集校验未通过，禁止执行",
+            credential_ref=resolved_cred_ref,
+            audit_context=audit_ctx,
+        )
+    effective_caps: tuple[Capability, ...] = (effective_cap,)
+    effective_cap_constraints = effective_cap.constraints
+    cap_constraint_map = effective_cap.constraint_map()
+
+    # 控制面工具（只读编排/计划/提问/休眠）在主体/资源与能力有效时直接放行
+    if definition.action_domain == ToolActionDomain.CONTROL_PLANE:
+        return ToolAuthorizationDecision(
+            outcome=ToolAuthOutcome.ALLOW,
+            reason=ToolAuthReason.ALLOWED,
+            policy_version=ver,
+            effective_tier=effective_tier,
+            source=tightest_source,
+            effective_capabilities=effective_caps,
+            effective_constraints=effective_cap_constraints,
+            credential_ref=resolved_cred_ref,
+            audit_context=audit_ctx,
+        )
+
+    # 沙箱暂存执行/文件写工具仅受工作区只读边界与细粒度沙箱能力约束，不受外部连接器/空间外发档位阻断
+    if definition.action_domain == ToolActionDomain.EPHEMERAL_SANDBOX:
+        return ToolAuthorizationDecision(
+            outcome=ToolAuthOutcome.ALLOW,
+            reason=ToolAuthReason.ALLOWED,
+            policy_version=ver,
+            effective_tier=effective_tier,
+            source="workspace",
+            effective_capabilities=effective_caps,
+            effective_constraints=effective_cap_constraints,
+            credential_ref=resolved_cred_ref,
+            audit_context=audit_ctx,
+        )
+
+    # --- 3. 读写分流、审批约束与无人值守自动化边界 ---
+    constraints_list: list[str] = []
+    for item in extra_constraints:
+        text = str(item).strip()
+        if text and text not in constraints_list:
+            constraints_list.append(text)
+    if require_all and McpApprovalConstraint.CALLER.value not in constraints_list:
+        constraints_list.append(McpApprovalConstraint.CALLER.value)
+    if cap_constraint_map.get("require_human_approval") is True and McpApprovalConstraint.CALLER.value not in constraints_list:
+        constraints_list.append(McpApprovalConstraint.CALLER.value)
+    if facts.force_approval and definition.action_domain == ToolActionDomain.EXTERNAL_CONNECTOR:
+        if McpApprovalConstraint.DEPLOYMENT.value not in constraints_list:
+            constraints_list.append(McpApprovalConstraint.DEPLOYMENT.value)
+    constraints = tuple(constraints_list)
+
+    # ORCHESTRATION_DISPATCH：WRITE 工具在 effective_tier == READ_ONLY 时必须拒绝（修复只读越权）；
+    # 其余有效档位下若无显式审批/硬约束则直接放行。
+    if definition.action_domain == ToolActionDomain.ORCHESTRATION_DISPATCH:
+        if definition.effect == ToolEffect.WRITE and effective_tier == ToolApprovalMode.READ_ONLY.value:
+            return ToolAuthorizationDecision(
+                outcome=ToolAuthOutcome.DENY,
+                reason=ToolAuthReason.READ_ONLY_PERMISSION,
+                constraints=constraints,
+                policy_version=ver,
+                effective_tier=effective_tier,
+                source=tightest_source,
+                message="当前运行处于只读权限（read_only），禁止执行编排写操作",
+                effective_capabilities=effective_caps,
+                effective_constraints=effective_cap_constraints,
+                credential_ref=resolved_cred_ref,
+                audit_context=audit_ctx,
+            )
+        if definition.effect == ToolEffect.READ or (
+            not definition.default_requires_approval
+            and not any(c in HARD_APPROVAL_CONSTRAINTS for c in constraints)
+        ):
+            return ToolAuthorizationDecision(
+                outcome=ToolAuthOutcome.ALLOW,
+                reason=ToolAuthReason.ALLOWED,
+                constraints=constraints,
+                policy_version=ver,
+                effective_tier=effective_tier,
+                source=tightest_source,
+                effective_capabilities=effective_caps,
+                effective_constraints=effective_cap_constraints,
+                credential_ref=resolved_cred_ref,
+                audit_context=audit_ctx,
+            )
+
+    if definition.effect == ToolEffect.READ:
+        if definition.action_domain == ToolActionDomain.EXTERNAL_CONNECTOR and (require_all or facts.force_approval):
+            if principal.automation_approval_policy == AutomationApprovalPolicy.AUTO_APPROVE.value:
+                return ToolAuthorizationDecision(
+                    outcome=ToolAuthOutcome.DENY,
+                    reason=ToolAuthReason.UNATTENDED_POLICY_EXCEEDS_GRANT,
+                    constraints=constraints,
+                    policy_version=ver,
+                    effective_tier=effective_tier,
+                    source="automation",
+                    message="自动化无人值守自动放行策略超出当前强制审批授权边界",
+                    effective_capabilities=effective_caps,
+                    effective_constraints=effective_cap_constraints,
+                    credential_ref=resolved_cred_ref,
+                    audit_context=audit_ctx,
+                )
+            if principal.automation_approval_policy == AutomationApprovalPolicy.DENY_UNAPPROVED.value:
+                return ToolAuthorizationDecision(
+                    outcome=ToolAuthOutcome.DENY,
+                    reason=ToolAuthReason.DENY_UNAPPROVED,
+                    constraints=constraints,
+                    policy_version=ver,
+                    effective_tier=effective_tier,
+                    source="automation",
+                    message="当前自动化为严格无人工审批模式，拒绝需审批工具",
+                    effective_capabilities=effective_caps,
+                    effective_constraints=effective_cap_constraints,
+                    credential_ref=resolved_cred_ref,
+                    audit_context=audit_ctx,
+                )
+            return ToolAuthorizationDecision(
+                outcome=ToolAuthOutcome.REQUIRE_APPROVAL,
+                reason=ToolAuthReason.APPROVAL_REQUIRED,
+                constraints=constraints,
+                policy_version=ver,
+                effective_tier=effective_tier,
+                source=tightest_source,
+                effective_capabilities=effective_caps,
+                effective_constraints=effective_cap_constraints,
+                credential_ref=resolved_cred_ref,
+                audit_context=audit_ctx,
+            )
+        return ToolAuthorizationDecision(
+            outcome=ToolAuthOutcome.ALLOW,
+            reason=ToolAuthReason.ALLOWED,
+            constraints=constraints,
+            policy_version=ver,
+            effective_tier=effective_tier,
+            source=tightest_source,
+            effective_capabilities=effective_caps,
+            effective_constraints=effective_cap_constraints,
+            credential_ref=resolved_cred_ref,
+            audit_context=audit_ctx,
+        )
+
+    # WRITE 工具：交集为 read_only 时拒绝
+    if effective_tier == ToolApprovalMode.READ_ONLY.value:
+        return ToolAuthorizationDecision(
+            outcome=ToolAuthOutcome.DENY,
+            reason=ToolAuthReason.READ_ONLY_PERMISSION,
+            constraints=constraints,
+            policy_version=ver,
+            effective_tier=effective_tier,
+            source=tightest_source,
+            message="当前运行处于只读权限（read_only），禁止执行写操作",
+            effective_capabilities=effective_caps,
+            effective_constraints=effective_cap_constraints,
+            credential_ref=resolved_cred_ref,
+            audit_context=audit_ctx,
+        )
+
+    has_hard_constraint = any(c in HARD_APPROVAL_CONSTRAINTS for c in constraints)
+    if effective_tier == ToolApprovalMode.CONTROLLED_WRITE.value:
+        needs_approval = (
+            True
+            if definition.action_domain == ToolActionDomain.EXTERNAL_CONNECTOR
+            else bool(definition.default_requires_approval or has_hard_constraint)
+        )
+    elif effective_tier == ToolApprovalMode.AUTO_APPROVE.value:
+        needs_approval = has_hard_constraint
+    else:
+        needs_approval = bool(definition.default_requires_approval or has_hard_constraint)
+
+    # 无人值守自动化策略校核：
+    # - auto_approve 绝不可突破硬约束或显式收紧的 grant/space/connection/delegation 授权上限；
+    # - deny_unapproved 对任何仍需审批的写操作直接拒绝。
+    effective_auto_policy = (
+        str(cap_constraint_map["approval_policy"])
+        if cap_constraint_map.get("approval_policy") is not None
+        else principal.automation_approval_policy
+    )
+    if principal.resource_scope.automation_id is not None or cap_constraint_map.get("approval_policy") is not None:
+        if effective_auto_policy == AutomationApprovalPolicy.AUTO_APPROVE.value:
+            exceeds_grant = has_hard_constraint or effective_tier == ToolApprovalMode.CONTROLLED_WRITE.value
+            if exceeds_grant:
+                return ToolAuthorizationDecision(
+                    outcome=ToolAuthOutcome.DENY,
+                    reason=ToolAuthReason.UNATTENDED_POLICY_EXCEEDS_GRANT,
+                    constraints=constraints,
+                    policy_version=ver,
+                    effective_tier=effective_tier,
+                    source="automation",
+                    message="自动化无人值守自动放行策略超出当前有效授权范围",
+                    effective_capabilities=effective_caps,
+                    effective_constraints=effective_cap_constraints,
+                    credential_ref=resolved_cred_ref,
+                    audit_context=audit_ctx,
+                )
+            needs_approval = False
+        elif effective_auto_policy == AutomationApprovalPolicy.DENY_UNAPPROVED.value and needs_approval:
+            return ToolAuthorizationDecision(
+                outcome=ToolAuthOutcome.DENY,
+                reason=ToolAuthReason.DENY_UNAPPROVED,
+                constraints=constraints,
+                policy_version=ver,
+                effective_tier=effective_tier,
+                source="automation",
+                message="自动化策略为 deny_unapproved，未预先放行的写操作已拒绝",
+                effective_capabilities=effective_caps,
+                effective_constraints=effective_cap_constraints,
+                credential_ref=resolved_cred_ref,
+                audit_context=audit_ctx,
+            )
+
+    if needs_approval:
+        return ToolAuthorizationDecision(
+            outcome=ToolAuthOutcome.REQUIRE_APPROVAL,
+            reason=ToolAuthReason.APPROVAL_REQUIRED,
+            constraints=constraints,
+            policy_version=ver,
+            effective_tier=effective_tier,
+            source=tightest_source,
+            effective_capabilities=effective_caps,
+            effective_constraints=effective_cap_constraints,
+            credential_ref=resolved_cred_ref,
+            audit_context=audit_ctx,
+        )
+    return ToolAuthorizationDecision(
+        outcome=ToolAuthOutcome.ALLOW,
+        reason=ToolAuthReason.ALLOWED,
+        constraints=constraints,
+        policy_version=ver,
+        effective_tier=effective_tier,
+        source=tightest_source,
+        effective_capabilities=effective_caps,
+        effective_constraints=effective_cap_constraints,
+        credential_ref=resolved_cred_ref,
+        audit_context=audit_ctx,
+    )
+
+
+def tighten_authorization_decisions(
+    base: ToolAuthorizationDecision,
+    live: ToolAuthorizationDecision,
+) -> ToolAuthorizationDecision:
+    """运行期实时策略变更只能单调收紧，绝不允许扩权（DENY > REQUIRE_APPROVAL > ALLOW）。"""
+    rank = {
+        ToolAuthOutcome.ALLOW: 0,
+        ToolAuthOutcome.REQUIRE_APPROVAL: 1,
+        ToolAuthOutcome.DENY: 2,
+    }
+    if rank[live.outcome] >= rank[base.outcome]:
+        return live
+    merged_caps = (
+        intersect_capability_layers(base.effective_capabilities, live.effective_capabilities)
+        if base.effective_capabilities and live.effective_capabilities
+        else (base.effective_capabilities or live.effective_capabilities)
+    )
+    return replace(base, effective_capabilities=merged_caps)
+
+
+def build_auth_denial_json(decision: ToolAuthorizationDecision, tool_label: str) -> str:
+    """将统一授权拒绝决策序列化为模型可读的结构化拒绝载荷（不含任何敏感凭据）。"""
+    if decision.reason == ToolAuthReason.READ_ONLY_PERMISSION:
+        return json.dumps(
+            {
+                "blocked": True,
+                "reason": ToolAuthReason.READ_ONLY_PERMISSION.value,
+                "tool": tool_label,
+                "message": (
+                    "当前运行处于只读权限（read_only），禁止执行写操作。"
+                    "请告知用户当前为只读权限，如需执行请管理员将群/智能体或 MCP 连接权限调整为人工审批或自动审批。"
+                ),
+            },
+            ensure_ascii=False,
+        )
+    return json.dumps(
+        {
+            "blocked": True,
+            "reason": decision.reason.value,
+            "tool": tool_label,
+            "policy_version": decision.policy_version,
+            "message": decision.message or f"工具 {tool_label} 未通过授权校验（{decision.reason.value}），禁止执行。",
+        },
+        ensure_ascii=False,
+    )

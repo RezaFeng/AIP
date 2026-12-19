@@ -1,12 +1,13 @@
 from collections.abc import Awaitable, Callable, Mapping, Set as AbstractSet
 from contextlib import suppress
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 import hashlib
 import json
 import re
 from typing import Any, Protocol
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -25,6 +26,8 @@ from app.services.tools.authorization import resolve_run_policy_facts
 
 LARGE_ARGS_REF_THRESHOLD_BYTES = 16_384
 SESSION_GRANT_SCHEMA_VERSION = 2
+DEFAULT_ACTION_APPROVAL_TTL_SECONDS = 24 * 3600
+_SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
 
 def _canonical_json_value(value: Any) -> Any:
@@ -49,9 +52,11 @@ def build_action_binding_payload(
     principal: ExecutionPrincipal,
     args: Mapping[str, Any] | None,
     tool_name: str | None = None,
-    expires_at: str | None = None,
+    expires_at: str | datetime | None = None,
+    ttl_seconds: int | None = DEFAULT_ACTION_APPROVAL_TTL_SECONDS,
+    now: datetime | None = None,
 ) -> dict[str, Any]:
-    """为单次人工审批动作生成完整的不可篡改绑定载荷（大参数仅保存受控引用与 SHA-256 摘要）。"""
+    """为单次人工审批动作生成完整的不可篡改绑定载荷（大参数仅保存受控引用与 SHA-256 摘要，并默认填充明确 expires_at）。"""
     _, args_digest, args_bytes = canonicalize_tool_arguments(args)
     canonical_name = str(spec.name if spec is not None else (tool_name or "")).strip()
     call_kind = str(spec.call_kind.value if spec is not None else "tool")
@@ -74,6 +79,16 @@ def build_action_binding_payload(
     action_scope = (
         f"{scope.scope_kind}:{scope.space_id or scope.project_id or scope.automation_id or scope.parent_run_id or principal.run_owner_id}"
     )
+    if isinstance(expires_at, datetime):
+        resolved_expires_at = expires_at.isoformat()
+    elif isinstance(expires_at, str) and expires_at.strip():
+        resolved_expires_at = expires_at.strip()
+    else:
+        effective_ttl = DEFAULT_ACTION_APPROVAL_TTL_SECONDS if ttl_seconds is None else int(ttl_seconds)
+        if effective_ttl <= 0:
+            raise ValueError("审批动作绑定有效期 ttl_seconds 必须为正整数")
+        base_now = now if now is not None else shanghai_now()
+        resolved_expires_at = (base_now + timedelta(seconds=effective_ttl)).isoformat()
     payload: dict[str, Any] = {
         "version": 1,
         "tool_name": canonical_name,
@@ -89,9 +104,8 @@ def build_action_binding_payload(
         "args_digest": args_digest,
         "args_bytes": args_bytes,
         "args_ref": f"sha256:{args_digest}",
+        "expires_at": resolved_expires_at,
     }
-    if expires_at is not None:
-        payload["expires_at"] = expires_at
     return payload
 
 
@@ -188,19 +202,21 @@ def verify_action_approval_evidence(
         expected_cred = live_binding.credential_ref if live_binding.credential_ref is not None else f"principal:{principal.effective_principal_id}"
         if evidence.credential_ref != expected_cred:
             return False
-    if evidence.expires_at is not None:
-        try:
-            exp_str = evidence.expires_at[:-1] + "+00:00" if evidence.expires_at.endswith(("Z", "z")) else evidence.expires_at
-            exp_dt = datetime.fromisoformat(exp_str)
-            cur = now or shanghai_now()
-            if exp_dt.tzinfo is None and cur.tzinfo is not None:
-                cur = cur.replace(tzinfo=None)
-            elif exp_dt.tzinfo is not None and cur.tzinfo is None:
-                exp_dt = exp_dt.replace(tzinfo=None)
-            if exp_dt <= cur:
-                return False
-        except ValueError:
+    if evidence.expires_at is None or not evidence.expires_at.strip():
+        return False
+    try:
+        raw_exp = evidence.expires_at.strip()
+        exp_str = raw_exp[:-1] + "+00:00" if raw_exp.endswith(("Z", "z")) else raw_exp
+        exp_dt = datetime.fromisoformat(exp_str)
+        cur = now if now is not None else shanghai_now()
+        if exp_dt.tzinfo is None:
+            exp_dt = exp_dt.replace(tzinfo=_SHANGHAI_TZ)
+        if cur.tzinfo is None:
+            cur = cur.replace(tzinfo=_SHANGHAI_TZ)
+        if exp_dt <= cur:
             return False
+    except ValueError:
+        return False
     return True
 
 _GrantFn = Callable[[AsyncSession, AgentRun, RunRuntimeSettings], Awaitable[dict[str, dict]]]
@@ -208,6 +224,28 @@ _Settings = RunRuntimeSettings | None
 _SESSION_GRANT_PROVIDERS: dict[str, _GrantFn] = {}
 _APPROVAL_POLICY_STORES: dict[str, "ApprovalPolicyStore"] = {}
 _APPROVAL_PREVIEW_PROVIDERS: dict[str, Callable[[dict], dict]] = {}
+_APPROVAL_REGISTRIES_FROZEN: bool = False
+
+
+def _ensure_approval_registries_mutable() -> None:
+    if _APPROVAL_REGISTRIES_FROZEN:
+        raise RuntimeError("审批注册表已冻结，禁止在运行时修改")
+
+
+def freeze_approval_registries() -> None:
+    """冻结审批域全局注册表（启动装配完成后调用）。"""
+    global _APPROVAL_REGISTRIES_FROZEN
+    _APPROVAL_REGISTRIES_FROZEN = True
+
+
+def unfreeze_approval_registries() -> None:
+    """解冻审批域全局注册表（仅供受控测试夹具重置使用）。"""
+    global _APPROVAL_REGISTRIES_FROZEN
+    _APPROVAL_REGISTRIES_FROZEN = False
+
+
+def is_approval_registries_frozen() -> bool:
+    return _APPROVAL_REGISTRIES_FROZEN
 
 
 class ApprovalPolicyStore(Protocol):
@@ -216,18 +254,22 @@ class ApprovalPolicyStore(Protocol):
 
 
 def register_approval_preview_provider(tool_name: str, provider: Callable[[dict], dict]) -> None:
+    _ensure_approval_registries_mutable()
     _APPROVAL_PREVIEW_PROVIDERS[tool_name] = provider
 
 
 def register_approval_policy_store(name: str, store: ApprovalPolicyStore) -> None:
+    _ensure_approval_registries_mutable()
     _APPROVAL_POLICY_STORES[name] = store
 
 
 def unregister_approval_policy_store(name: str) -> None:
+    _ensure_approval_registries_mutable()
     _APPROVAL_POLICY_STORES.pop(name, None)
 
 
 def register_session_grant_provider(name: str, provider: _GrantFn) -> None:
+    _ensure_approval_registries_mutable()
     _SESSION_GRANT_PROVIDERS[name] = provider
 
 
@@ -564,6 +606,3 @@ class ToolApprovalInterruptHandler:
 
 def register_tool_approval_interrupt_handler() -> None:
     register_interrupt_handler(ToolApprovalInterruptHandler())
-
-
-register_tool_approval_interrupt_handler()

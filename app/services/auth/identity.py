@@ -1,9 +1,12 @@
 # -*- coding: utf-8 -*-
 """身份认证、浏览器会话、用户目录、账号生命周期与全局审计领域服务。"""
 
+from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 import hashlib
 from hmac import compare_digest
+from typing import Any
 from uuid import uuid4
 
 from sqlalchemy import func, or_, select, text, update
@@ -20,6 +23,9 @@ from app.core.security import (
     ACCESS_TOKEN_SECONDS,
     BROWSER_ACCESS_TOKEN_SECONDS,
     REFRESH_DAYS,
+    ExecutionPrincipal,
+    build_execution_principal_from_run,
+    has_tenant_membership_records,
     is_active_tenant_member,
     make_access_token,
     new_refresh_token,
@@ -29,6 +35,7 @@ from app.core.security import (
 )
 from app.core.tenant import TenantScopeMode, get_tenant_scope, system_cross_tenant_scope, tenant_scope
 from app.models.auth import Admin, AuditEvent, AuthAttempt, AuthSession
+from app.models.run import AgentRun
 from app.models.tenant import Tenant, TenantMember
 from app.schemas.auth import (
     AuditEventPageOut,
@@ -829,4 +836,82 @@ async def list_audit_events(
         items=[AuditOut.model_validate(item) for item in page_items],
         next_cursor=next_cursor,
         has_more=has_more,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class PrincipalVerificationResult:
+    """运行期执行主体的权威解析与活跃状态核验结果（复用 app.core.security.ExecutionPrincipal SSOT）。"""
+
+    principal: ExecutionPrincipal
+    active: bool
+    inactive_reason: str | None = None
+    inactive_message: str = ""
+
+
+async def resolve_run_execution_principal(
+    db: AsyncSession,
+    run: AgentRun,
+    *,
+    delegation_chain: tuple[str, ...] | None = None,
+    publisher_user_id: int | None = None,
+    delegator_user_id: int | None = None,
+) -> PrincipalVerificationResult:
+    """权威解析并实时复核 AgentRun 对应的不可变 ExecutionPrincipal（账号与租户成员活跃态）。"""
+    principal = build_execution_principal_from_run(
+        run,
+        delegation_chain=delegation_chain,
+        publisher_user_id=publisher_user_id,
+        delegator_user_id=delegator_user_id,
+    )
+    inactive_reason = (
+        "automation_owner_inactive"
+        if run.automation_id is not None
+        else (
+            "space_delegator_inactive"
+            if run.space_id is not None and run.credential_actor_id is not None
+            else "principal_inactive"
+        )
+    )
+    effective_user = await db.get(Admin, principal.effective_principal_id)
+    if effective_user is None or effective_user.is_deleted != 0 or effective_user.status != 1:
+        return PrincipalVerificationResult(
+            principal=principal,
+            active=False,
+            inactive_reason=inactive_reason,
+            inactive_message="执行主体账号已停用或不存在",
+        )
+    if not await is_active_tenant_member(db, principal.tenant_id, principal.effective_principal_id):
+        if await has_tenant_membership_records(db, principal.tenant_id):
+            return PrincipalVerificationResult(
+                principal=principal,
+                active=False,
+                inactive_reason=inactive_reason,
+                inactive_message="执行主体在当前租户中未激活或已停用",
+            )
+    return PrincipalVerificationResult(principal=principal, active=True)
+
+
+def audit_execution_principal(
+    db: AsyncSession,
+    *,
+    action: str,
+    principal: ExecutionPrincipal,
+    resource_type: str | None = None,
+    resource_id: str | None = None,
+    details: Mapping[str, Any] | None = None,
+) -> None:
+    """以 ExecutionPrincipal 为唯一真相源记录包含完整主体链路的无凭据审计事件。"""
+    merged_details = principal.to_audit_context()
+    if details:
+        merged_details.update(dict(details))
+    audit(
+        db,
+        action,
+        actor_id=principal.initiator_user_id,
+        target_id=principal.effective_principal_id,
+        tenant_id=principal.tenant_id,
+        resource_type=resource_type,
+        resource_id=resource_id,
+        details=merged_details,
     )

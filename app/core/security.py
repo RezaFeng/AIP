@@ -106,6 +106,36 @@ class ExecutionPrincipal:
             return self.credential_actor_id
         return self.effective_principal_id
 
+    @property
+    def delegation_depth(self) -> int:
+        """当前执行主体在委派链中的深度（根运行为 0，直接子运行为 1）。"""
+        return max(0, len(self.delegation_chain) - 1)
+
+    def to_audit_context(self) -> dict[str, Any]:
+        """生成无明文凭据的结构化审计上下文，回答谁发起、谁授权、使用谁的凭据、操作什么资源。"""
+        return {
+            "tenant_id": self.tenant_id,
+            "initiator_user_id": self.initiator_user_id,
+            "effective_principal_id": self.effective_principal_id,
+            "run_owner_id": self.run_owner_id,
+            "credential_actor_id": self.credential_actor_id,
+            "delegated_agent_id": self.delegated_agent_id,
+            "publisher_user_id": self.publisher_user_id,
+            "space_member_id": self.space_member_id,
+            "delegator_user_id": self.delegator_user_id,
+            "trigger_source": self.trigger_source,
+            "scope_kind": self.resource_scope.scope_kind,
+            "space_id": self.resource_scope.space_id,
+            "project_id": self.resource_scope.project_id,
+            "session_id": self.resource_scope.session_id,
+            "automation_id": self.resource_scope.automation_id,
+            "parent_run_id": self.resource_scope.parent_run_id,
+            "workspace_mode": self.resource_scope.workspace_mode,
+            "delegation_chain": list(self.delegation_chain),
+            "delegation_depth": self.delegation_depth,
+            "principal_fingerprint": self.fingerprint(),
+        }
+
     def fingerprint(self) -> str:
         """生成用于审批与操作记录绑定的稳定主体指纹（不含任何敏感凭据）。"""
         raw = (

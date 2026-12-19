@@ -1,7 +1,7 @@
 import asyncio
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import islice
 import json
 import re
@@ -18,8 +18,14 @@ from pydantic_ai.messages import BinaryContent
 from app.core.concurrency import ConcurrencyLimitExceeded, DistributedConcurrencyLimiter
 from app.core.enums.run import RunCallFailure, RunCallKind
 from app.core.enums.tool import ToolEffect, ToolFeedbackFailure, ToolKind, ToolLeaseKind
+from app.core.security import ExecutionPrincipal
 from app.core.settings import AppSettings, RunRuntimeSettings
 from app.services.sandbox.contract import SandboxConfigurationError, SandboxExecutionError
+from app.services.tools.policy import (
+    Capability,
+    ToolAuthorizationDecision,
+    ToolBinding,
+)
 
 DEFAULT_REDACT_PLACEHOLDER = "[已脱敏]"
 _KEY_NORM_RE = re.compile(r"[^a-z0-9]")
@@ -502,11 +508,59 @@ def record_tool_execution_metric(
 
 
 @dataclass(frozen=True, slots=True)
+class ExecutionBudget:
+    """单次已授权工具调用的执行资源预算约束。"""
+
+    timeout_seconds: int
+    max_retries: int = 0
+    consumes_tool_budget: bool = True
+    uses_execution_slot: bool = True
+    max_output_bytes: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AuthorizedInvocation:
+    """已通过统一授权入口核验的不可变工具调用上下文（工具执行层只消费已核验结果，不推导上层策略）。"""
+
+    invocation_id: str
+    principal: ExecutionPrincipal
+    capability: Capability
+    verified_binding: ToolBinding
+    execution_budget: ExecutionBudget
+    decision: ToolAuthorizationDecision
+    action_id: str | None = None
+    tool_call_id: str | None = None
+    args_digest: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ToolExecutionRuntime:
     tool_call_id: str | None = None
     verified_snapshot: Any = None
     active_run_verified: bool = False
     action_id: str | None = None
+    authorized_invocation: AuthorizedInvocation | None = None
+    _deferred_receipt_slot: list[dict[str, Any]] = field(
+        default_factory=list,
+        repr=False,
+        compare=False,
+        hash=False,
+    )
+
+    def record_deferred_side_effect_receipt(self, receipt: Mapping[str, Any]) -> None:
+        """在提交持久外部副作用后、抛出 CallDeferred 前登记回执，确保 RunToolAction 结算为 SUCCEEDED 而非 FAILED + NOT_SENT。"""
+        if not isinstance(receipt, Mapping) or not receipt:
+            raise ValueError("deferred side-effect receipt 必须为非空映射")
+        merged = dict(self._deferred_receipt_slot[0]) if self._deferred_receipt_slot else {}
+        merged.update(dict(receipt))
+        if self._deferred_receipt_slot:
+            self._deferred_receipt_slot[0] = merged
+        else:
+            self._deferred_receipt_slot.append(merged)
+
+    def deferred_side_effect_receipt(self) -> dict[str, Any] | None:
+        """返回本轮工具执行已登记的延迟副作用回执副本（无则返回 None）。"""
+        return dict(self._deferred_receipt_slot[0]) if self._deferred_receipt_slot else None
 
 
 class ToolCapacityError(ValueError):

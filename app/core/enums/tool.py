@@ -83,6 +83,34 @@ class ToolAuthReason(StrEnum):
     DENY_UNAPPROVED = "deny_unapproved"
     UNCONFIRMED_WRITE = "unconfirmed_write"
     SKILL_DISALLOWED = "skill_disallowed"
+    CAPABILITY_DENIED = "capability_denied"
+    DELEGATION_DEPTH_EXCEEDED = "delegation_depth_exceeded"
+
+
+class CapabilityResource(StrEnum):
+    """细粒度能力模型覆盖的资源域。"""
+
+    WORKSPACE = "workspace"
+    SANDBOX = "sandbox"
+    ARTIFACT = "artifact"
+    MCP = "mcp"
+    AGENT = "agent"
+    MEMORY = "memory"
+    AUTOMATION = "automation"
+    CONTROL_PLANE = "control_plane"
+
+
+class CapabilityOperation(StrEnum):
+    """细粒度能力模型覆盖的操作动词。"""
+
+    READ = "read"
+    WRITE = "write"
+    EXECUTE = "execute"
+    PUBLISH = "publish"
+    INVOKE = "invoke"
+    DELEGATE = "delegate"
+    CREATE = "create"
+    MANAGE = "manage"
 
 
 class ToolActionDomain(StrEnum):

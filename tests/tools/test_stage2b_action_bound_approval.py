@@ -223,7 +223,7 @@ async def test_session_grant_requires_explicit_binding_and_rejects_legacy_or_ali
                 input_schema_hash="hash-v1",
                 effect=ToolEffect.WRITE.value,
                 requires_approval=True,
-                approval_policy={"access_tier": "controlled_write", "write_blocked": False, "requires_approval": True},
+                approval_policy={"access_tier": "controlled_write", "outcome": "require_approval", "requires_approval": True},
                 is_deleted=0,
                 status=1,
             )

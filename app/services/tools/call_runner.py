@@ -1,6 +1,7 @@
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
+from dataclasses import replace
 import json
 import time
 from typing import Any
@@ -14,7 +15,14 @@ from pydantic_ai.tools import ToolDenied
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.run import RunCallFailure, RunCallKind, ToolActionState, ToolFailureDisposition, call_failure_message
-from app.core.enums.tool import ToolEffect, ToolFeedbackFailure, ToolKind
+from app.core.enums.tool import (
+    CapabilityOperation,
+    CapabilityResource,
+    ToolAuthOutcome,
+    ToolAuthReason,
+    ToolEffect,
+    ToolFeedbackFailure,
+)
 from app.core.security import ExecutionPrincipal
 from app.core.settings import AppSettings
 from app.models.run import AgentRun, RunToolAction
@@ -30,17 +38,25 @@ from app.services.runs.tool_actions import (
 from app.services.tools.approval import (
     ApprovedActionEvidence,
     canonicalize_tool_arguments,
+    is_session_tool_allowed,
     revoke_session_tool_grant,
     verify_action_approval_evidence,
 )
 from app.services.tools.authorization import (
+    Capability,
+    ResourceAuthorizationFact,
     ToolAuthorizationDecision,
+    ToolBinding,
     build_auth_denial_json,
     compose_tool_authorization,
+    get_resource_fact_resolver,
+    infer_tool_capability,
     resolve_run_policy_facts,
     tighten_authorization_decisions,
 )
 from app.services.tools.execution import (
+    AuthorizedInvocation,
+    ExecutionBudget,
     RemoteCallTimeoutError,
     RemoteToolError,
     ScriptInputToolError,
@@ -292,6 +308,9 @@ async def _execute_governed_call(
     owner_id = 0
 
     denied_decision: ToolAuthorizationDecision | None = None
+    effective_decision: ToolAuthorizationDecision | None = None
+    verified_binding: ToolBinding | None = None
+    authorized_capability: Capability | None = None
     execution_principal: ExecutionPrincipal | None = None
     dispatched_attempt: AttemptRef | None = None
     short_circuit_found = False
@@ -392,27 +411,162 @@ async def _execute_governed_call(
                         cached_unknown_block = True
                     break
         if not short_circuit_found and not cached_unknown_block and cached_unknown_closed_by_id is None and cached_failed_message is None:
+            resource_fact: ResourceAuthorizationFact | None = None
+            if spec is not None and spec.binding.resource_type:
+                fact_resolver = get_resource_fact_resolver(spec.binding.resource_type)
+                if fact_resolver is not None:
+                    resource_fact = await fact_resolver(
+                        db,
+                        run,
+                        spec,
+                        facts=facts,
+                        settings=settings,
+                        tool_call_id=tool_call_id,
+                        request_call_id=call_id,
+                        lease_token=lease_token,
+                        session_allowed_names=session_allowed_names,
+                        approved_call_ids=approved_call_ids,
+                    )
+                    if resource_fact.call_kind is not None:
+                        call_kind = resource_fact.call_kind
+                    if resource_fact.effective_effect is not None:
+                        auth_effect = resource_fact.effective_effect
+                    if resource_fact.display_name is not None:
+                        display_name = resource_fact.display_name
+                    if resource_fact.call_timeout is not None:
+                        call_timeout = resource_fact.call_timeout
+                    verified_snapshot = resource_fact.verified_snapshot
+
             if spec is not None:
-                if spec.decision.is_denied:
-                    denied_decision = spec.decision
-                elif spec.tool_kind != ToolKind.MCP:
+                effective_defn = (
+                    replace(spec.definition, effect=resource_fact.effective_effect)
+                    if resource_fact is not None and resource_fact.effective_effect is not None
+                    else spec.definition
+                )
+                if resource_fact is not None:
                     live_decision = compose_tool_authorization(
-                        spec.definition,
+                        effective_defn,
                         principal=facts.principal,
                         facts=facts,
+                        resource_valid=resource_fact.resource_valid,
+                        resource_denial_reason=resource_fact.resource_denial_reason,
+                        resource_denial_message=resource_fact.resource_denial_message,
+                        resource_published=resource_fact.resource_published,
+                        credentials_available=resource_fact.credentials_available,
+                        resource_ceiling_tier=resource_fact.resource_ceiling_tier,
+                        grant_access_tier=resource_fact.grant_access_tier,
+                        binding_access_tier=resource_fact.binding_access_tier,
+                        extra_constraints=resource_fact.extra_constraints,
+                        require_all=resource_fact.require_all,
+                        policy_version=resource_fact.policy_version,
+                        credential_ref=resource_fact.credential_ref or spec.binding.credential_ref,
+                        resource_capability=resource_fact.resource_capability,
                     )
-                    effective_decision = tighten_authorization_decisions(spec.decision, live_decision)
-                    if effective_decision.is_denied:
-                        denied_decision = effective_decision
+                else:
+                    live_decision = compose_tool_authorization(
+                        effective_defn,
+                        principal=facts.principal,
+                        facts=facts,
+                        credential_ref=spec.binding.credential_ref,
+                    )
+                effective_decision = tighten_authorization_decisions(spec.decision, live_decision)
+                verified_binding = replace(
+                    spec.binding,
+                    decision=effective_decision,
+                    binding_version=(
+                        resource_fact.binding_version
+                        if resource_fact is not None and resource_fact.binding_version is not None
+                        else spec.binding.binding_version
+                    ),
+                    published_version=(
+                        resource_fact.published_version
+                        if resource_fact is not None and resource_fact.published_version is not None
+                        else spec.binding.published_version
+                    ),
+                    credential_ref=(
+                        resource_fact.credential_ref
+                        if resource_fact is not None and resource_fact.credential_ref is not None
+                        else (effective_decision.credential_ref or spec.binding.credential_ref)
+                    ),
+                    constraints=effective_decision.constraints,
+                )
+                authorized_capability = (
+                    effective_decision.effective_capabilities[0]
+                    if effective_decision.effective_capabilities
+                    else infer_tool_capability(
+                        effective_defn,
+                        principal=facts.principal,
+                        facts=facts,
+                        resource_capability=resource_fact.resource_capability if resource_fact is not None else None,
+                    )
+                )
+                if effective_decision.is_denied:
+                    denied_decision = effective_decision
+                elif spec.decision.is_allowed and effective_decision.requires_approval:
+                    has_explicit_approval = (
+                        (approved_evidence is not None and call_id in approved_evidence)
+                        or call_id in approved_call_ids
+                    )
+                    session_ok = False
+                    if not has_explicit_approval and tool_name in session_allowed_names:
+                        if resource_fact is not None:
+                            session_ok = bool(
+                                resource_fact.session_grant_token is not None
+                                and await is_session_tool_allowed(
+                                    db,
+                                    run,
+                                    tool_name,
+                                    token=dict(resource_fact.session_grant_token),
+                                    run_settings=settings.run,
+                                )
+                            )
+                        else:
+                            session_ok = await is_session_tool_allowed(db, run, tool_name, run_settings=settings.run)
+                    if not has_explicit_approval and not session_ok:
+                        denied_decision = ToolAuthorizationDecision(
+                            outcome=ToolAuthOutcome.DENY,
+                            reason=ToolAuthReason.APPROVAL_REQUIRED,
+                            constraints=effective_decision.constraints,
+                            policy_version=effective_decision.policy_version,
+                            effective_tier=effective_decision.effective_tier,
+                            source=effective_decision.source,
+                            message="工具审批策略已在运行期间收紧，需人工确认后方可执行",
+                            effective_capabilities=effective_decision.effective_capabilities,
+                            effective_constraints=effective_decision.effective_constraints,
+                            credential_ref=effective_decision.credential_ref,
+                            audit_context=effective_decision.audit_context,
+                        )
+
             if denied_decision is None and approved_evidence is not None and call_id in approved_evidence:
                 evidence = approved_evidence[call_id]
+                verify_spec = replace(spec, binding=verified_binding) if (spec is not None and verified_binding is not None) else spec
                 if not verify_action_approval_evidence(
                     evidence,
-                    spec=spec,
+                    spec=verify_spec,
                     principal=facts.principal,
                     args_digest=args_digest,
                 ):
-                    raise PermissionError("审批绑定校验失败：工具版本、凭据、主体或规范化参数已变化，请重新确认")
+                    raise PermissionError("审批绑定校验失败：工具版本、凭据、主体、有效期或规范化参数已变化，请重新确认")
+
+            if (
+                denied_decision is None
+                and resource_fact is not None
+                and tool_name in session_allowed_names
+                and call_id not in approved_call_ids
+            ):
+                if resource_fact.session_grant_token is None or not await is_session_tool_allowed(
+                    db,
+                    run,
+                    tool_name,
+                    token=dict(resource_fact.session_grant_token),
+                    run_settings=settings.run,
+                ):
+                    raise PermissionError("会话放行已撤销或策略已变化，请重新确认工具调用")
+                if not lease_token or run.lease_token != lease_token:
+                    raise RunConflictError("执行器租约已失效")
+                if resource_fact.on_session_grant_allowed is not None:
+                    await resource_fact.on_session_grant_allowed(db, run, tool_call_id)
+
             if denied_decision is None:
                 active_run_verified = (
                     await ToolContext(
@@ -430,26 +584,11 @@ async def _execute_governed_call(
                     )
                     is not None
                 )
-                if spec is not None and spec.authorize_call is not None:
-                    auth = await spec.authorize_call(
-                        db,
-                        run,
-                        tool_call_id,
-                        call_id,
-                        lease_token,
-                        session_allowed_names,
-                        approved_call_ids,
-                    )
-                    call_kind = auth.call_kind
-                    auth_effect = auth.effect
-                    if auth.display_name is not None:
-                        display_name = auth.display_name
-                    if auth.call_timeout is not None:
-                        call_timeout = auth.call_timeout
-                    verified_snapshot = auth.verified_snapshot
                 if existing_action is not None and candidate_attempt is not None and args_error is None:
                     if approved_evidence is not None and call_id in approved_evidence:
                         dispatch_auth_ref = f"interrupt:{approved_evidence[call_id].interrupt_id}"
+                    elif effective_decision is not None:
+                        dispatch_auth_ref = f"policy:{effective_decision.reason.value}"
                     elif spec is not None:
                         dispatch_auth_ref = f"policy:{spec.decision.reason.value}"
                     else:
@@ -531,14 +670,52 @@ async def _execute_governed_call(
             )
         return build_auth_denial_json(denied_decision, display_name)
 
+    tool_runtime: ToolExecutionRuntime | None = None
     try:
         if args_error is not None:
             raise args_error
+        authorized_invocation: AuthorizedInvocation | None = None
+        if execution_principal is not None:
+            final_decision = effective_decision or (
+                spec.decision
+                if spec is not None
+                else ToolAuthorizationDecision(outcome=ToolAuthOutcome.ALLOW, reason=ToolAuthReason.ALLOWED)
+            )
+            final_binding = verified_binding or (
+                spec.binding
+                if spec is not None
+                else ToolBinding(
+                    tool_name=tool_name,
+                    decision=final_decision,
+                    credential_ref=f"principal:{execution_principal.effective_principal_id}",
+                )
+            )
+            final_capability = authorized_capability or Capability.of(
+                CapabilityResource.WORKSPACE,
+                CapabilityOperation.WRITE if auth_effect == ToolEffect.WRITE else CapabilityOperation.READ,
+            )
+            authorized_invocation = AuthorizedInvocation(
+                invocation_id=action_id or tool_call_id,
+                principal=execution_principal,
+                capability=final_capability,
+                verified_binding=final_binding,
+                execution_budget=ExecutionBudget(
+                    timeout_seconds=call_timeout,
+                    consumes_tool_budget=spec.consumes_tool_budget if spec is not None else True,
+                    uses_execution_slot=spec.uses_execution_slot if spec is not None else True,
+                    max_output_bytes=settings.mcp.result_max_bytes if spec is not None and spec.call_kind == RunCallKind.MCP else None,
+                ),
+                decision=final_decision,
+                action_id=action_id,
+                tool_call_id=tool_call_id,
+                args_digest=args_digest,
+            )
         tool_runtime = ToolExecutionRuntime(
             tool_call_id=tool_call_id,
             verified_snapshot=verified_snapshot,
             active_run_verified=active_run_verified,
             action_id=action_id,
+            authorized_invocation=authorized_invocation,
         )
         invoke_ctx = ToolContext(
             sessions,
@@ -557,18 +734,41 @@ async def _execute_governed_call(
                 timeout=outer_timeout,
             )
     except (CallDeferred, ApprovalRequired) as deferred_exc:
-        # 延迟中断（如 ask_user / approval / timer）未发生外部写副作用，必须立即收口 DISPATCHING 并释放根预算预留，避免遗留僵尸未决记录
+        # 延迟中断分类结算：
+        # 1) 若工具已落库外部副作用并登记回执（如同步委派已创建子 AgentRun 后抛 CallDeferred），必须结算为 SUCCEEDED 并记录 external_receipt；
+        # 2) 若确无外部写副作用（如 ask_user / sleep_execution / approval），结算为 FAILED + NOT_SENT 并释放根预算预留。
         if action_id is not None and dispatched_attempt is not None:
+            deferred_receipt: dict[str, Any] | None = None
+            if isinstance(deferred_exc, CallDeferred):
+                if tool_runtime is not None:
+                    deferred_receipt = tool_runtime.deferred_side_effect_receipt()
+                if deferred_receipt is None and isinstance(deferred_exc.metadata, Mapping):
+                    meta_receipt = deferred_exc.metadata.get("side_effect_receipt")
+                    if isinstance(meta_receipt, Mapping) and meta_receipt:
+                        deferred_receipt = dict(meta_receipt)
             with suppress(Exception):
                 async with sessions.begin() as db:
-                    await complete_action_dispatch(
-                        db,
-                        action_id,
-                        attempt=dispatched_attempt,
-                        outcome=ToolActionState.FAILED,
-                        failure_disposition=ToolFailureDisposition.NOT_SENT,
-                        result_ref={"deferred": type(deferred_exc).__name__},
-                    )
+                    if deferred_receipt is not None:
+                        await complete_action_dispatch(
+                            db,
+                            action_id,
+                            attempt=dispatched_attempt,
+                            outcome=ToolActionState.SUCCEEDED,
+                            external_receipt=deferred_receipt,
+                            result_ref={
+                                "deferred": type(deferred_exc).__name__,
+                                "receipt": deferred_receipt,
+                            },
+                        )
+                    else:
+                        await complete_action_dispatch(
+                            db,
+                            action_id,
+                            attempt=dispatched_attempt,
+                            outcome=ToolActionState.FAILED,
+                            failure_disposition=ToolFailureDisposition.NOT_SENT,
+                            result_ref={"deferred": type(deferred_exc).__name__},
+                        )
         raise
     except BaseException as exc:
         unwrapped: BaseException = (
@@ -734,20 +934,6 @@ async def _execute_governed_call(
             )
         if not committed:
             raise RunConflictError("工具操作结果提交时执行租约已失效")
-    if spec is not None and spec.on_result is not None:
-        async with sessions.begin() as db:
-            hook_part = (
-                raw_output
-                if isinstance(raw_output, ToolReturnPart)
-                else ToolReturnPart(
-                    tool_name=tool_name,
-                    content=result_content,
-                    tool_call_id=call_id,
-                    metadata=result_artifact,
-                    outcome=result_outcome,  # type: ignore[arg-type]
-                )
-            )
-            await spec.on_result(db, None, tool_call_id, hook_part)
     if spec is not None:
         record_tool_execution_metric(
             tool_name=tool_name,

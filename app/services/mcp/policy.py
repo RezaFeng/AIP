@@ -13,15 +13,18 @@ from app.core.enums.common import Visibility
 from app.core.enums.governance import GranteeType, ResourceType
 from app.core.enums.mcp import McpApprovalConstraint, McpSelectionMode, McpTransport, McpUserBindingMode
 from app.core.enums.tool import (
-    ACCESS_TIER_RANK,
+    RecoveryPolicy,
+    ToolActionDomain,
     ToolApprovalMode,
     ToolAuthOutcome,
     ToolAuthReason,
     ToolBlockReason,
     ToolCallability,
     ToolEffect,
+    ToolKind,
     narrow_access_tier,
 )
+from app.core.security import ExecutionPrincipal, PrincipalResourceScope
 from app.core.settings import McpSettings
 from app.core.tenant import system_cross_tenant_scope
 from app.models.base import shanghai_now
@@ -35,6 +38,11 @@ from app.services.auth.hooks import (
     register_grant_target_validator,
 )
 from app.services.runs.lifecycle import TERMINAL_STATES, RunConflictError, RunNotFoundError, request_cancel_by_system
+from app.services.tools.policy import (
+    ToolDefinition,
+    ToolPolicyFacts,
+    compose_tool_authorization,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,13 +50,20 @@ class StoredMcpPolicy:
     access_tier: str
     binding_mode: str
     scope_access_tier: str | None
-    write_blocked: bool
     source: str
     grant_access_tier: str | None = None
     outcome: ToolAuthOutcome = ToolAuthOutcome.ALLOW
     reason: ToolAuthReason = ToolAuthReason.ALLOWED
     constraints: tuple[str, ...] = ()
     policy_version: str = "v1"
+
+    @property
+    def is_denied(self) -> bool:
+        return self.outcome == ToolAuthOutcome.DENY
+
+    @property
+    def requires_approval(self) -> bool:
+        return self.outcome == ToolAuthOutcome.REQUIRE_APPROVAL
 
 
 def parse_stored_mcp_policy(raw: Mapping[str, Any] | None) -> StoredMcpPolicy:
@@ -60,12 +75,12 @@ def parse_stored_mcp_policy(raw: Mapping[str, Any] | None) -> StoredMcpPolicy:
     scope_access_tier = str(raw_scope) if raw_scope is not None else None
     raw_grant = data.get("grant_access_tier")
     grant_access_tier = str(raw_grant) if raw_grant is not None else None
-    write_blocked = bool(data.get("write_blocked"))
     source = str(data.get("source") or "connection")
+    legacy_write_blocked = bool(data.get("write_blocked"))
     raw_outcome = data.get("outcome")
     if isinstance(raw_outcome, str) and raw_outcome in set(ToolAuthOutcome):
         outcome = ToolAuthOutcome(raw_outcome)
-    elif source == "invalid_policy" or write_blocked:
+    elif source == "invalid_policy" or legacy_write_blocked:
         outcome = ToolAuthOutcome.DENY
     elif bool(data.get("requires_approval")):
         outcome = ToolAuthOutcome.REQUIRE_APPROVAL
@@ -76,7 +91,7 @@ def parse_stored_mcp_policy(raw: Mapping[str, Any] | None) -> StoredMcpPolicy:
         reason = ToolAuthReason(raw_reason)
     elif source == "invalid_policy":
         reason = ToolAuthReason.INVALID_POLICY
-    elif write_blocked:
+    elif legacy_write_blocked or outcome == ToolAuthOutcome.DENY:
         reason = ToolAuthReason.READ_ONLY_PERMISSION
     elif outcome == ToolAuthOutcome.REQUIRE_APPROVAL:
         reason = ToolAuthReason.APPROVAL_REQUIRED
@@ -89,7 +104,6 @@ def parse_stored_mcp_policy(raw: Mapping[str, Any] | None) -> StoredMcpPolicy:
         access_tier=access_tier,
         binding_mode=binding_mode,
         scope_access_tier=scope_access_tier,
-        write_blocked=write_blocked,
         source=source,
         grant_access_tier=grant_access_tier,
         outcome=outcome,
@@ -397,92 +411,93 @@ def mcp_approval_policy(
     scope_access_tier: str | None = None,
     require_all: bool = False,
     settings: McpSettings | None = None,
+    principal: ExecutionPrincipal | None = None,
+    facts: ToolPolicyFacts | None = None,
 ) -> dict:
+    """将 MCP 连接策略与主体事实统一委托给 compose_tool_authorization 产出唯一决策快照（消除双轨授权与 write_blocked 布尔传递）。"""
     active = settings or McpSettings()
     conn_mode = str(connection.approval_mode or "")
     raw_grant = str(grant_access_tier) if grant_access_tier is not None else None
     raw_binding = str(binding_approval_mode or ToolApprovalMode.INHERIT.value)
     raw_scope = str(scope_access_tier) if scope_access_tier is not None else None
+    resolved_effect = ToolEffect.READ if effect == ToolEffect.READ else ToolEffect.WRITE
 
-    invalid = conn_mode not in ACCESS_TIER_RANK
-    grant_concrete: str | None = None
-    if raw_grant is not None and raw_grant != ToolApprovalMode.INHERIT.value:
-        if raw_grant not in ACCESS_TIER_RANK:
-            invalid = True
-        else:
-            grant_concrete = raw_grant
-    bind_concrete: str | None = None
-    if raw_binding != ToolApprovalMode.INHERIT.value:
-        if raw_binding not in ACCESS_TIER_RANK:
-            invalid = True
-        else:
-            bind_concrete = raw_binding
-    scope_concrete: str | None = None
-    if raw_scope is not None and raw_scope != ToolApprovalMode.INHERIT.value:
-        if raw_scope not in ACCESS_TIER_RANK:
-            invalid = True
-        else:
-            scope_concrete = raw_scope
+    extra_constraints: list[str] = []
+    if actor_id != connection.owner_id and resolved_effect == ToolEffect.WRITE and not is_per_user_identity_connection(connection):
+        extra_constraints.append(McpApprovalConstraint.UNTRUSTED_TOOL.value)
 
-    readonly = effect == ToolEffect.READ
-    constraints: list[str] = []
-    if invalid:
-        effective_tier = ToolApprovalMode.READ_ONLY.value
-        source = "invalid_policy"
-        write_blocked = not readonly
-        required = False
-        outcome = ToolAuthOutcome.DENY.value
-        reason = ToolAuthReason.INVALID_POLICY.value
+    if facts is not None:
+        effective_principal = principal or facts.principal
+        effective_facts = ToolPolicyFacts(
+            principal=effective_principal,
+            principal_active=facts.principal_active,
+            principal_denial_reason=facts.principal_denial_reason,
+            principal_denial_message=facts.principal_denial_message,
+            tenant_ceiling=facts.tenant_ceiling,
+            scope_access_tier=raw_scope if raw_scope is not None else facts.scope_access_tier,
+            delegation_ceiling_tier=facts.delegation_ceiling_tier,
+            delegation_workspace_mode=facts.delegation_workspace_mode,
+            delegation_capabilities=facts.delegation_capabilities,
+            force_approval=bool(facts.force_approval or active.force_approval),
+            policy_version=f"mcp:{connection.id}:v{connection.version}",
+            platform_capabilities=facts.platform_capabilities,
+            tenant_capabilities=facts.tenant_capabilities,
+            principal_capabilities=facts.principal_capabilities,
+            delegation_capability_constraints=facts.delegation_capability_constraints,
+            max_delegation_depth=facts.max_delegation_depth,
+        )
     else:
-        effective_tier = conn_mode
-        source = "connection"
-        if grant_concrete is not None and ACCESS_TIER_RANK[grant_concrete] < ACCESS_TIER_RANK[effective_tier]:
-            effective_tier = grant_concrete
-            source = "grant"
-        if bind_concrete is not None and ACCESS_TIER_RANK[bind_concrete] < ACCESS_TIER_RANK[effective_tier]:
-            effective_tier = bind_concrete
-            source = "agent"
-        if scope_concrete is not None and ACCESS_TIER_RANK[scope_concrete] < ACCESS_TIER_RANK[effective_tier]:
-            effective_tier = scope_concrete
-            source = "space"
+        effective_principal = principal or ExecutionPrincipal(
+            tenant_id=int(getattr(connection, "tenant_id", None) or 1),
+            initiator_user_id=actor_id,
+            effective_principal_id=actor_id,
+            run_owner_id=actor_id,
+            delegated_agent_id=None,
+            delegation_chain=(),
+            trigger_source="user",
+            resource_scope=PrincipalResourceScope(scope_kind="personal"),
+            require_mcp_approval=bool(require_all),
+        )
+        effective_facts = ToolPolicyFacts(
+            principal=effective_principal,
+            scope_access_tier=raw_scope,
+            force_approval=bool(active.force_approval),
+            policy_version=f"mcp:{connection.id}:v{connection.version}",
+        )
 
-        write_blocked = effective_tier == ToolApprovalMode.READ_ONLY.value and not readonly
-        required = effective_tier == ToolApprovalMode.CONTROLLED_WRITE.value and not readonly
-        if actor_id != connection.owner_id and not readonly and not is_per_user_identity_connection(connection):
-            constraints.append(McpApprovalConstraint.UNTRUSTED_TOOL)
-            if not write_blocked:
-                required = True
-        if require_all:
-            constraints.append(McpApprovalConstraint.CALLER)
-            if not write_blocked:
-                required = True
-        if active.force_approval:
-            constraints.append(McpApprovalConstraint.DEPLOYMENT)
-            if not write_blocked:
-                required = True
-        if write_blocked:
-            outcome = ToolAuthOutcome.DENY.value
-            reason = ToolAuthReason.READ_ONLY_PERMISSION.value
-        elif required:
-            outcome = ToolAuthOutcome.REQUIRE_APPROVAL.value
-            reason = ToolAuthReason.APPROVAL_REQUIRED.value
-        else:
-            outcome = ToolAuthOutcome.ALLOW.value
-            reason = ToolAuthReason.ALLOWED.value
+    defn = ToolDefinition(
+        name=f"mcp_{connection.id}_tool",
+        effect=resolved_effect,
+        recovery=RecoveryPolicy.SAFE if resolved_effect == ToolEffect.READ else RecoveryPolicy.MANUAL,
+        tool_kind=ToolKind.MCP,
+        action_domain=ToolActionDomain.EXTERNAL_CONNECTOR,
+    )
+    # 连接器 approval_mode 必须为合法具体档位（禁止 inherit 或非法字符串）
+    resource_ceiling_invalid = not conn_mode or conn_mode == ToolApprovalMode.INHERIT.value
+    decision = compose_tool_authorization(
+        defn,
+        principal=effective_principal,
+        facts=effective_facts,
+        resource_ceiling_tier="__invalid__" if resource_ceiling_invalid else conn_mode,
+        grant_access_tier=raw_grant,
+        binding_access_tier=raw_binding,
+        extra_constraints=extra_constraints,
+        require_all=require_all,
+        policy_version=f"mcp:{connection.id}:v{connection.version}",
+    )
     return {
-        "schema_version": 4,
-        "outcome": outcome,
-        "reason": reason,
-        "policy_version": f"mcp:{connection.id}:v{connection.version}",
-        "access_tier": effective_tier,
+        "schema_version": 5,
+        "outcome": decision.outcome.value,
+        "reason": decision.reason.value,
+        "policy_version": decision.policy_version,
+        "access_tier": decision.effective_tier or ToolApprovalMode.READ_ONLY.value,
         "grant_access_tier": raw_grant,
         "binding_mode": raw_binding,
         "scope_access_tier": raw_scope,
-        "source": source,
+        "source": decision.source,
         "connection_policy_version": connection.version,
-        "write_blocked": bool(write_blocked),
-        "requires_approval": bool(required),
-        "constraints": constraints,
+        "requires_approval": decision.requires_approval,
+        "constraints": list(decision.constraints),
     }
 
 
@@ -539,7 +554,7 @@ def mcp_tool_callability(
         require_all=require_all,
         settings=settings,
     )
-    if policy.get("outcome") == ToolAuthOutcome.DENY.value or policy["write_blocked"]:
+    if policy.get("outcome") == ToolAuthOutcome.DENY.value:
         is_invalid = policy.get("reason") == ToolAuthReason.INVALID_POLICY.value
         return {
             "status": ToolCallability.BLOCKED,
@@ -608,9 +623,9 @@ async def cancel_affected_mcp_runs(
                 require_all=run.require_mcp_approval,
                 settings=settings,
             )
-            newly_blocked = (not stored.write_blocked) and bool(policy["write_blocked"])
+            newly_denied = (not stored.is_denied) and policy.get("outcome") == ToolAuthOutcome.DENY.value
             newly_approval = (not fixed.requires_approval) and bool(policy["requires_approval"])
-            if not (newly_blocked or newly_approval):
+            if not (newly_denied or newly_approval):
                 continue
         with suppress(RunNotFoundError, RunConflictError):
             await request_cancel_by_system(db, run.id)

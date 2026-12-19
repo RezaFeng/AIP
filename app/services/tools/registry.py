@@ -7,7 +7,7 @@ from typing import Any, Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ValidationError as PydanticValidationError
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.messages import BinaryContent, ToolReturn, ToolReturnPart
+from pydantic_ai.messages import BinaryContent, ToolReturn
 from pydantic_ai.tools import RunContext, Tool
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 from pydantic_ai_harness import FileSystem, Shell
@@ -15,7 +15,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.model import ModelCapability
 from app.core.enums.run import InterruptKind, RunCallKind, RunState
-from app.core.enums.skill import SkillActivityPhase
 from app.core.enums.tool import (
     RecoveryPolicy,
     ToolActionDomain,
@@ -165,16 +164,6 @@ class ToolContext:
 
 
 @dataclass(frozen=True, slots=True)
-class ToolCallAuthResult:
-    call_kind: RunCallKind = RunCallKind.TOOL
-    display_name: str | None = None
-    skill_phase: SkillActivityPhase | None = None
-    call_timeout: int | None = None
-    effect: ToolEffect = ToolEffect.READ
-    verified_snapshot: Any = None
-
-
-@dataclass(frozen=True, slots=True)
 class ControlStateContext:
     run_id: str
     allowed_names: frozenset[str] = frozenset()
@@ -183,15 +172,6 @@ class ControlStateContext:
 
 
 ToolHandler = Callable[[ToolContext, dict[str, Any]], Awaitable[ToolExecutionOutput]]
-ToolCallAuthorizer = Callable[
-    [AsyncSession, AgentRun, str, str, str, frozenset[str] | set[str], frozenset[str] | set[str]],
-    Awaitable[ToolCallAuthResult],
-]
-ToolResultHook = Callable[[AsyncSession, ToolContext | None, str, ToolReturnPart], Awaitable[None]]
-ControlStateExtractor = Callable[
-    [ControlStateContext, ToolReturn[Any] | ToolReturnPart, Mapping[str, Any]],
-    dict[str, Any],
-]
 DeferredResumeFormatter = Callable[[Mapping[str, Any], Mapping[str, Any]], str]
 
 
@@ -291,10 +271,16 @@ class ToolSpec:
     factory: Callable[[ToolContext], Tool[Any]] | None
     enabled: Callable[[AgentRun], bool]
     require_active_on_resolve: bool = True
-    is_available: Callable[[AsyncSession, AgentRun], Awaitable[bool]] | None = None
-    authorize_call: ToolCallAuthorizer | None = None
-    on_result: ToolResultHook | None = None
-    extract_control_state: ControlStateExtractor | None = None
+
+    @property
+    def is_available(self) -> Callable[[AsyncSession, AgentRun], Awaitable[bool]] | None:
+        """极简只读过渡属性，待 harness/loop.py 同步清理后移除。"""
+        return None
+
+    @property
+    def extract_control_state(self) -> Callable[..., dict[str, Any]] | None:
+        """极简只读过渡属性，待 harness/loop.py 同步清理后移除。"""
+        return None
 
     @property
     def name(self) -> str:
@@ -394,10 +380,6 @@ def build_tool_spec(
     schema_hash: str | None = None,
     decision: ToolAuthorizationDecision | None = None,
     require_active_on_resolve: bool = True,
-    is_available: Callable[[AsyncSession, AgentRun], Awaitable[bool]] | None = None,
-    authorize_call: ToolCallAuthorizer | None = None,
-    on_result: ToolResultHook | None = None,
-    extract_control_state: ControlStateExtractor | None = None,
 ) -> ToolSpec:
     """基于固有 ToolDefinition 与批量策略事实构造单一决策绑定的 ToolSpec。"""
     if decision is None:
@@ -447,10 +429,6 @@ def build_tool_spec(
         factory=factory,
         enabled=enabled,
         require_active_on_resolve=require_active_on_resolve,
-        is_available=is_available,
-        authorize_call=authorize_call,
-        on_result=on_result,
-        extract_control_state=extract_control_state,
     )
 
 
@@ -523,6 +501,29 @@ _STATIC_CATALOG_ENTRIES: dict[str, ToolCatalogEntry] = {}
 _TOOL_SOURCES: dict[str, ToolSource] = {}
 _DEFERRED_RESUME_FORMATTERS: dict[InterruptKind, DeferredResumeFormatter] = {}
 _RUN_TOOL_SNAPSHOTTERS: dict[str, RunToolSnapshotter] = {}
+_TOOL_REGISTRIES_FROZEN: bool = False
+
+
+def _ensure_tool_registries_mutable() -> None:
+    if _TOOL_REGISTRIES_FROZEN:
+        raise RuntimeError("工具注册表已冻结，禁止在运行时修改")
+
+
+def freeze_tool_registries() -> None:
+    """冻结工具域全局注册表（启动装配完成后调用）。"""
+    global _TOOL_REGISTRIES_FROZEN
+    _TOOL_REGISTRIES_FROZEN = True
+
+
+def unfreeze_tool_registries() -> None:
+    """解冻工具域全局注册表（仅供受控测试夹具重置使用）。"""
+    global _TOOL_REGISTRIES_FROZEN
+    _TOOL_REGISTRIES_FROZEN = False
+
+
+def is_tool_registries_frozen() -> bool:
+    return _TOOL_REGISTRIES_FROZEN
+
 
 __all_reexports__ = (
     RunAccessTierProvider,
@@ -533,10 +534,12 @@ __all_reexports__ = (
 
 
 def register_run_tool_snapshotter(name: str, snapshotter: RunToolSnapshotter) -> None:
+    _ensure_tool_registries_mutable()
     _RUN_TOOL_SNAPSHOTTERS[name] = snapshotter
 
 
 def unregister_run_tool_snapshotter(name: str) -> None:
+    _ensure_tool_registries_mutable()
     _RUN_TOOL_SNAPSHOTTERS.pop(name, None)
 
 
@@ -567,6 +570,7 @@ async def snapshot_run_tools(
 
 
 def register_deferred_resume_formatter(kind: InterruptKind, formatter: DeferredResumeFormatter) -> None:
+    _ensure_tool_registries_mutable()
     _DEFERRED_RESUME_FORMATTERS[kind] = formatter
 
 
@@ -582,6 +586,7 @@ def format_deferred_resume_result(
 
 
 def register_builtin_tool_source(name: str, source: ToolSource) -> None:
+    _ensure_tool_registries_mutable()
     _BUILTIN_TOOL_SOURCES[name] = source
 
 
@@ -590,14 +595,17 @@ def iter_builtin_tool_sources() -> tuple[ToolSource, ...]:
 
 
 def register_catalog_entry(entry: ToolCatalogEntry) -> None:
+    _ensure_tool_registries_mutable()
     _STATIC_CATALOG_ENTRIES[entry.model_name] = entry
 
 
 def register_tool_source(name: str, source: ToolSource) -> None:
+    _ensure_tool_registries_mutable()
     _TOOL_SOURCES[name] = source
 
 
 def unregister_tool_source(name: str) -> None:
+    _ensure_tool_registries_mutable()
     _TOOL_SOURCES.pop(name, None)
 
 

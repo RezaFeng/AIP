@@ -20,7 +20,7 @@ from pydantic_ai_harness.tool_output_limits import Band, Spill, ToolOutputLimits
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.enums.run import InterruptKind, RunCallKind, TaskItemStatus
+from app.core.enums.run import InterruptKind, RunCallKind, RunState, TaskItemStatus
 from app.core.enums.tool import RecoveryPolicy, ToolActionDomain, ToolAuthOutcome, ToolAuthReason, ToolEffect, ToolSchemaMode
 from app.core.settings import AppSettings
 from app.models.base import shanghai_now
@@ -28,7 +28,7 @@ from app.models.provider import ModelCatalog
 from app.models.run import AgentRun
 from app.schemas.task_list import validate_task_dag
 from app.services.runs.events import persist_run_task_list
-from app.services.runs.lifecycle import AttemptRef, attempt_from_run
+from app.services.runs.lifecycle import AttemptRef, RunConflictError, attempt_from_run
 from app.services.runs.interrupts import (
     format_external_event_resume_result,
     format_stagnation_alert_resume_result,
@@ -479,8 +479,15 @@ async def link_run_task_metadata(
     item_id: str,
     assigned_run_id: str | None = None,
     deliverable_artifact_ids: Sequence[str] = (),
+    attempt: AttemptRef | None = None,
 ) -> bool:
-    """并发安全地向 AgentRun.task_list 指定任务项合并子运行与交付物元数据，并同步刷新本进程活跃 RunPlanStore。"""
+    """并发安全地向 AgentRun.task_list 指定任务项合并子运行与交付物元数据，并同步刷新本进程活跃 RunPlanStore。
+
+    写围栏规则：
+    - 运行态（RUNNING）或显式传入 `attempt` 时，统一经 `persist_run_task_list` 以 `AttemptRef` 租约围栏写入并落盘事件；
+    - 挂起等待子任务（INTERRUPTED/QUEUED 且无活跃租约）时，严格使用 `(id, tenant_id, state, lease_epoch, lease_token IS NULL, version)` CAS 围栏；
+    - 终态或无有效租约的 RUNNING 拒绝旁路覆写。
+    """
     cleaned_item_id = (item_id or "").strip()
     new_runs = [assigned_run_id.strip()] if isinstance(assigned_run_id, str) and assigned_run_id.strip() else []
     new_arts = RunPlanStore._clean_str_list(deliverable_artifact_ids)
@@ -532,12 +539,31 @@ async def link_run_task_metadata(
         "revision": int(run.task_list.get("revision") or 0) + 1,
         "items": raw_items,
     }
-    await db.execute(
-        update(AgentRun)
-        .where(AgentRun.id == run.id, AgentRun.is_deleted == 0)
-        .values(task_list=updated)
-        .execution_options(synchronize_session=False)
-    )
+    if attempt is not None:
+        await persist_run_task_list(db, run.id, attempt, updated)
+    elif run.state == RunState.RUNNING and run.lease_token:
+        await persist_run_task_list(db, run.id, attempt_from_run(run), updated)
+    elif run.state in (RunState.INTERRUPTED, RunState.QUEUED) and not run.lease_token:
+        expected_version = int(run.version or 1)
+        result = await db.execute(
+            update(AgentRun)
+            .where(
+                AgentRun.id == run.id,
+                AgentRun.tenant_id == int(run.tenant_id),
+                AgentRun.state == run.state,
+                AgentRun.lease_epoch == int(run.lease_epoch or 0),
+                AgentRun.lease_token.is_(None),
+                AgentRun.version == expected_version,
+                AgentRun.is_deleted == 0,
+            )
+            .values(task_list=updated, version=expected_version + 1)
+            .execution_options(synchronize_session=False)
+        )
+        if result.rowcount != 1:
+            raise RunConflictError("运行状态或租约世代已变更，拒绝更新任务清单元数据")
+        run.version = expected_version + 1
+    else:
+        return False
     run.task_list = updated
     if active_store is not None:
         active_store.merge_item_metadata(
@@ -799,9 +825,6 @@ def register_builtin_tool_sources() -> None:
     register_builtin_tool_source("sleep_execution", _SleepExecutionToolSource())
     register_builtin_tool_source("code_execution", CodeExecutionToolSource())
     register_sleep_and_stagnation_formatters()
-
-
-register_sleep_and_stagnation_formatters()
 
 
 def _fallback_tool_spec(tool_obj: Tool[Any], *, requires_approval: bool = False) -> ToolSpec:

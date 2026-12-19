@@ -18,6 +18,8 @@ from app.core.enums.mcp import McpSelectionMode, McpTransport, McpUserBindingMod
 from app.core.enums.space import SpaceAgentAccessTier, SpaceAmbientAccessTier, resolve_space_access_tier
 from app.core.enums.tool import (
     ToolApprovalMode,
+    ToolAuthOutcome,
+    ToolAuthReason,
     ToolBlockReason,
     ToolCallability,
     ToolEffect,
@@ -121,7 +123,9 @@ def test_mcp_approval_policy_monotonic_and_security_floor() -> None:
         scope_access_tier=ToolApprovalMode.AUTO_APPROVE.value,
     )
     assert p_ro["access_tier"] == "read_only"
-    assert p_ro["write_blocked"] is True
+    assert "write_blocked" not in p_ro
+    assert p_ro["outcome"] == ToolAuthOutcome.DENY.value
+    assert p_ro["reason"] == ToolAuthReason.READ_ONLY_PERMISSION.value
     assert p_ro["requires_approval"] is False
     assert p_ro["source"] == "connection"
 
@@ -132,7 +136,7 @@ def test_mcp_approval_policy_monotonic_and_security_floor() -> None:
         actor_id=1,
         scope_access_tier=ToolApprovalMode.READ_ONLY.value,
     )
-    assert p_ro_read["write_blocked"] is False
+    assert p_ro_read["outcome"] == ToolAuthOutcome.ALLOW.value
     assert p_ro_read["requires_approval"] is False
 
     # L1 auto_approve + L2 inherit + 群 controlled_write -> controlled_write（需审批）
@@ -145,18 +149,18 @@ def test_mcp_approval_policy_monotonic_and_security_floor() -> None:
         scope_access_tier=ToolApprovalMode.CONTROLLED_WRITE.value,
     )
     assert p_cw["access_tier"] == "controlled_write"
-    assert p_cw["write_blocked"] is False
+    assert p_cw["outcome"] == ToolAuthOutcome.REQUIRE_APPROVAL.value
     assert p_cw["requires_approval"] is True
     assert p_cw["source"] == "space"
 
-    # 安全底线：跨用户借用静态凭据在 auto_approve 下收紧为需审批，但 read_only 下保持 write_blocked 且不弹审批
+    # 安全底线：跨用户借用静态凭据在 auto_approve 下收紧为需审批，但 read_only 下保持 DENY 且不弹审批
     p_untrusted_auto = mcp_approval_policy(
         conn_auto,
         effect=ToolEffect.WRITE.value,
         actor_id=2,
         scope_access_tier=ToolApprovalMode.AUTO_APPROVE.value,
     )
-    assert p_untrusted_auto["write_blocked"] is False
+    assert p_untrusted_auto["outcome"] == ToolAuthOutcome.REQUIRE_APPROVAL.value
     assert p_untrusted_auto["requires_approval"] is True
     assert McpApprovalConstraint.UNTRUSTED_TOOL in p_untrusted_auto["constraints"]
 
@@ -167,10 +171,11 @@ def test_mcp_approval_policy_monotonic_and_security_floor() -> None:
         require_all=True,
         settings=McpSettings(force_approval=True),
     )
-    assert p_untrusted_ro["write_blocked"] is True
+    assert p_untrusted_ro["outcome"] == ToolAuthOutcome.DENY.value
+    assert p_untrusted_ro["reason"] == ToolAuthReason.READ_ONLY_PERMISSION.value
     assert p_untrusted_ro["requires_approval"] is False
 
-    # mcp_tool_callability 在 write_blocked 下返回 BLOCKED / ACCESS_DENIED
+    # mcp_tool_callability 在 DENY 下返回 BLOCKED / ACCESS_DENIED
     callability = mcp_tool_callability(conn_ro, _tool(effect=ToolEffect.WRITE.value), actor_id=1)
     assert callability["status"] == ToolCallability.BLOCKED
     assert callability["reason"] == ToolBlockReason.ACCESS_DENIED
@@ -261,7 +266,7 @@ async def test_v1_readonly_visibility_interception_and_midrun_tightening(tmp_pat
             await db.flush()
             conn_id = conn.id
 
-            # 1) read_only 快照：读写工具全部保留（V1），写工具 write_blocked=True 且 requires_approval=False
+            # 1) read_only 快照：读写工具全部保留（V1），写工具 outcome=deny + reason=read_only_permission 且 requires_approval=False
             ro_rows = await snapshot_run_mcp_tools(
                 db,
                 run_ro.id,
@@ -271,11 +276,12 @@ async def test_v1_readonly_visibility_interception_and_midrun_tightening(tmp_pat
             )
             ro_by_name = {r.remote_name: r for r in ro_rows}
             assert set(ro_by_name) == {"list_items", "update_item"}
-            assert (ro_by_name["list_items"].approval_policy or {}).get("write_blocked") is False
-            assert (ro_by_name["update_item"].approval_policy or {}).get("write_blocked") is True
+            assert (ro_by_name["list_items"].approval_policy or {}).get("outcome") == ToolAuthOutcome.ALLOW.value
+            assert (ro_by_name["update_item"].approval_policy or {}).get("outcome") == ToolAuthOutcome.DENY.value
+            assert (ro_by_name["update_item"].approval_policy or {}).get("reason") == ToolAuthReason.READ_ONLY_PERMISSION.value
             assert ro_by_name["update_item"].requires_approval is False
 
-            # 2) controlled_write 快照：写工具 requires_approval=True, write_blocked=False
+            # 2) controlled_write 快照：写工具 requires_approval=True, outcome=require_approval
             cw_rows = await snapshot_run_mcp_tools(
                 db,
                 run_cw.id,
@@ -285,7 +291,7 @@ async def test_v1_readonly_visibility_interception_and_midrun_tightening(tmp_pat
             )
             cw_by_name = {r.remote_name: r for r in cw_rows}
             assert cw_by_name["update_item"].requires_approval is True
-            assert (cw_by_name["update_item"].approval_policy or {}).get("write_blocked") is False
+            assert (cw_by_name["update_item"].approval_policy or {}).get("outcome") == ToolAuthOutcome.REQUIRE_APPROVAL.value
 
         # 3) 验证 McpToolSource 描述追加只读提示且 process_tool_call 直接拦截写工具而不请求远端
         source = McpToolSource()
