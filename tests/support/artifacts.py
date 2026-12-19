@@ -124,29 +124,39 @@ class RecordedInput:
     content: bytes
 
 
-class _StaticSandboxInstance(InMemorySandboxFiles):
-    def __init__(self, provider: "StaticCodeSandbox", sandbox_id: str) -> None:
-        super().__init__()
+class _StaticComputeInstance:
+    def __init__(self, provider: "StaticCodeSandbox", instance_id: str, storage: InMemorySandboxFiles) -> None:
         self._provider = provider
-        self.sandbox_id = sandbox_id
-        self.context_id: str | None = f"ctx-{sandbox_id}"
+        self.instance_id = instance_id
+        self._storage = storage
+        self.context_id: str | None = f"ctx-{instance_id}"
+        self._destroyed = False
 
-    async def exec_python(self, code: str, *, timeout_seconds: int):
+    async def execute(self, request: Any):
         from app.services.sandbox.contract import SandboxExecResult
 
+        if request.language == "bash":
+            return SandboxExecResult(
+                exit_code=0,
+                stdout="",
+                stderr="",
+                stdout_truncated=False,
+                stderr_truncated=False,
+                duration_ms=5,
+            )
         input_files = [
             RecordedInput(filename=name, content=raw)
-            for name, raw in sorted(self.inputs.items())
+            for name, raw in sorted(self._storage.inputs.items())
         ]
-        self._provider.calls.append((code, input_files))
+        self._provider.calls.append((request.source, input_files))
         item = self._provider._responses.pop(0) if len(self._provider._responses) > 1 else self._provider._responses[0]
         if callable(item):
-            item = item(code, input_files)
+            item = item(request.source, input_files)
         if isinstance(item, SandboxExecResult):
             return item
         if isinstance(item, dict):
             for rel_path, raw in item.items():
-                self.files[rel_path] = raw
+                self._storage.files[rel_path] = raw
         return SandboxExecResult(
             exit_code=0,
             stdout="ok\n",
@@ -156,35 +166,23 @@ class _StaticSandboxInstance(InMemorySandboxFiles):
             duration_ms=10,
         )
 
-    async def exec_bash(self, command: str, *, cwd: str = "/workspace", timeout_seconds: int, env=None):
-        from app.services.sandbox.contract import SandboxExecResult
+    async def cancel(self, execution_id: str | None = None) -> bool:
+        del execution_id
+        return False
 
-        return SandboxExecResult(
-            exit_code=0,
-            stdout="",
-            stderr="",
-            stdout_truncated=False,
-            stderr_truncated=False,
-            duration_ms=5,
+    async def inspect(self):
+        from app.services.sandbox.contract import ComputeInstanceStatus
+
+        return ComputeInstanceStatus(
+            instance_id=self.instance_id,
+            backend_name=self._provider.backend_name,
+            state="stopped" if self._destroyed else "running",
         )
 
-    async def grep_files(self, query):
-        from app.services.sandbox.grep_kernel import grep_bytes_map
-
-        target = self.inputs if query.root == "input" else self.skills if query.root == "skills" else self.files
-        return grep_bytes_map(target, query)
-
-    async def export_workspace_tar(self) -> bytes:
-        return b""
-
-    async def import_workspace_tar(self, archive: bytes) -> None:
-        return None
-
-    async def renew(self, ttl_seconds: int) -> None:
-        return None
-
     async def destroy(self) -> None:
-        self._provider._instances.pop(self.sandbox_id, None)
+        self._destroyed = True
+        self._provider._instances.pop(self.instance_id, None)
+        self._provider._storages.pop(self.instance_id, None)
 
 
 class StaticCodeSandbox:
@@ -210,33 +208,36 @@ class StaticCodeSandbox:
     def __init__(self, responses: Sequence[Any]) -> None:
         self._responses = list(responses)
         self.calls: list[tuple[str, list[Any]]] = []
-        self._instances: dict[str, _StaticSandboxInstance] = {}
+        self._instances: dict[str, _StaticComputeInstance] = {}
+        self._storages: dict[str, InMemorySandboxFiles] = {}
         self._counter = 0
 
-    async def create_session_sandbox(
+    async def provision(
         self,
+        mount_plan: Any,
+        identity: Any = None,
         *,
-        scope_key: str,
-        ttl_seconds: int,
-        skill_mounts: Sequence[Any] = (),
-        resource_spec: Any = None,
-        lease_id: int | None = None,
-        workspace_readonly: bool = False,
-        workspace_source_scope_key: str | None = None,
-        mount_plan: Any = None,
-        **_extra: Any,
-    ) -> _StaticSandboxInstance:
-        del scope_key, ttl_seconds, skill_mounts, resource_spec, lease_id, workspace_readonly, workspace_source_scope_key, mount_plan, _extra
+        ttl_seconds: int = 1800,
+    ) -> _StaticComputeInstance:
+        del mount_plan, identity, ttl_seconds
         self._counter += 1
-        inst = _StaticSandboxInstance(self, f"static-{self._counter}")
-        self._instances[inst.sandbox_id] = inst
+        sid = f"static-{self._counter}"
+        storage = InMemorySandboxFiles()
+        inst = _StaticComputeInstance(self, sid, storage)
+        self._instances[sid] = inst
+        self._storages[sid] = storage
         return inst
 
-    async def connect_session_sandbox(self, sandbox_id: str) -> _StaticSandboxInstance | None:
-        return self._instances.get(sandbox_id)
+    async def connect(self, instance_id: str) -> _StaticComputeInstance | None:
+        return self._instances.get(instance_id)
+
+    def open_workspace_storage(self, instance: Any, *, scope_key: str | None = None, lock_registry: Any = None):
+        del scope_key, lock_registry
+        return self._storages[instance.instance_id]
 
     async def aclose(self) -> None:
         self._instances.clear()
+        self._storages.clear()
 
     def manager(self, settings=None):
         from app.services.sandbox.sessions import SandboxSessionManager

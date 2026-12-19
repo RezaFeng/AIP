@@ -104,7 +104,7 @@ DEFAULT_DELEGATION_CARD: dict[str, Any] = {
     "non_goals": None,
     "input_hint": None,
     "output_contract": None,
-    "workspace_mode": AgentWorkspaceMode.SHARED.value,
+    "workspace_mode": AgentWorkspaceMode.ISOLATED.value,
 }
 
 _VAR_PATTERN = re.compile(r"\{\{\s*([a-zA-Z_][a-zA-Z0-9_]{0,63})\s*\}\}")
@@ -125,8 +125,8 @@ def normalize_delegation_card(raw: Mapping[str, Any] | None) -> dict[str, Any]:
     mode_raw = str(source.get("delegation_mode") or AgentDelegationMode.AUTO_ROUTABLE.value).strip()
     delegation_mode = mode_raw if mode_raw in _VALID_MODES else AgentDelegationMode.AUTO_ROUTABLE.value
 
-    ws_raw = str(source.get("workspace_mode") or AgentWorkspaceMode.SHARED.value).strip()
-    workspace_mode = ws_raw if ws_raw in _VALID_WORKSPACE_MODES else AgentWorkspaceMode.SHARED.value
+    ws_raw = str(source.get("workspace_mode") or AgentWorkspaceMode.ISOLATED.value).strip()
+    workspace_mode = ws_raw if ws_raw in _VALID_WORKSPACE_MODES else AgentWorkspaceMode.ISOLATED.value
 
     return {
         "delegation_mode": delegation_mode,
@@ -140,6 +140,8 @@ def normalize_delegation_card(raw: Mapping[str, Any] | None) -> dict[str, Any]:
 
 def resolve_direct_agent_workspace_mode(agent: AgentConfig, *, owner_id: int) -> str:
     """解析用户直聊或受控转交目标专职智能体的工作区隔离模式。"""
+    if getattr(agent, "is_system_default", False):
+        return AgentWorkspaceMode.SHARED.value
     mode = normalize_delegation_card(agent.delegation_card)["workspace_mode"]
     if mode in (AgentWorkspaceMode.READONLY.value, AgentWorkspaceMode.ISOLATED.value):
         return mode
@@ -806,7 +808,12 @@ async def ensure_system_default_agent(
                     BuiltinCapability.CODE_EXECUTION.value,
                     BuiltinCapability.SUBAGENT_DELEGATION.value,
                 ],
-                delegation_card=normalize_delegation_card({"delegation_mode": AgentDelegationMode.DISABLED.value}),
+                delegation_card=normalize_delegation_card(
+                    {
+                        "delegation_mode": AgentDelegationMode.DISABLED.value,
+                        "workspace_mode": AgentWorkspaceMode.SHARED.value,
+                    }
+                ),
                 prompt_variables=[],
                 version=1,
                 is_deleted=0,

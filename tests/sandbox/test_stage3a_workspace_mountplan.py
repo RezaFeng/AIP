@@ -180,19 +180,17 @@ async def test_mount_plan_dual_backend_contract_readonly_input_and_network_fail_
         network_deny_override=True,
     )
     with pytest.raises(SandboxConfigurationError, match="无外网隔离约束"):
-        await bwrap_degraded.create_session_sandbox(
-            scope_key=plan_net_deny.scope_key,
+        await bwrap_degraded.provision(
+            plan_net_deny,
             ttl_seconds=300,
-            mount_plan=plan_net_deny,
         )
 
     # 2. OpenSandbox 声明 supports_network_deny=False 时同样 fail-closed 拒绝同一 MountPlan
     osb_no_net = OpenSandboxBackend(osb_settings, supports_network_deny=False)
     with pytest.raises(SandboxConfigurationError, match="无外网隔离约束"):
-        await osb_no_net.create_session_sandbox(
-            scope_key=plan_net_deny.scope_key,
+        await osb_no_net.provision(
+            plan_net_deny,
             ttl_seconds=300,
-            mount_plan=plan_net_deny,
         )
 
     # 3. 同一只读 MountPlan（network_deny=False 以便离线测试）在两后端均强制只读拒写且 /input 不可覆盖
@@ -213,17 +211,14 @@ async def test_mount_plan_dual_backend_contract_readonly_input_and_network_fail_
     assert plan_ro.allow_deliverable_publish is False
 
     # 3a. bwrap 后端接收同一 MountPlan 并拒绝写/删/移
-    bwrap_inst = await bwrap_degraded.create_session_sandbox(
-        scope_key=plan_ro.scope_key,
-        ttl_seconds=300,
-        mount_plan=plan_ro,
-    )
+    bwrap_inst = await bwrap_degraded.provision(plan_ro, ttl_seconds=300)
+    bwrap_store = bwrap_degraded.open_workspace_storage(bwrap_inst)
     with pytest.raises(PermissionError, match="只读"):
-        await bwrap_inst.write_file("a.txt", b"denied")
+        await bwrap_store.write_bytes("a.txt", b"denied")
     with pytest.raises(PermissionError, match="只读"):
-        await bwrap_inst.delete_file("a.txt")
+        await bwrap_store.delete_file("a.txt")
     with pytest.raises(PermissionError, match="只读"):
-        await bwrap_inst.move_file("a.txt", "b.txt")
+        await bwrap_store.move_file("a.txt", "b.txt")
 
     # 3b. OpenSandbox 后端接收同一 MountPlan，挂载 read_only=True 卷且拒绝写/删/移
     created_remotes: list[_FakeOpenSandboxRemote] = []
@@ -235,25 +230,22 @@ async def test_mount_plan_dual_backend_contract_readonly_input_and_network_fail_
 
     monkeypatch.setattr("app.services.sandbox.opensandbox.Sandbox.create", _fake_osb_create)
     osb_backend = OpenSandboxBackend(osb_settings, supports_network_deny=True)
-    osb_inst = await osb_backend.create_session_sandbox(
-        scope_key=plan_ro.scope_key,
-        ttl_seconds=300,
-        mount_plan=plan_ro,
-    )
+    osb_inst = await osb_backend.provision(plan_ro, ttl_seconds=300)
+    osb_store = osb_backend.open_workspace_storage(osb_inst)
     assert len(created_remotes) == 1
     volumes = created_remotes[0].create_kwargs["volumes"]
     assert volumes is not None and volumes[0].mount_path == "/workspace" and volumes[0].read_only is True
     with pytest.raises(PermissionError, match="只读"):
-        await osb_inst.write_file("a.txt", b"denied")
+        await osb_store.write_bytes("a.txt", b"denied")
     with pytest.raises(PermissionError, match="只读"):
-        await osb_inst.delete_file("a.txt")
+        await osb_store.delete_file("a.txt")
     with pytest.raises(PermissionError, match="只读"):
-        await osb_inst.move_file("a.txt", "b.txt")
+        await osb_store.move_file("a.txt", "b.txt")
 
-    # 3c. 无卷模式下 OpenSandbox seal_workspace_readonly 失败时必须 fail-closed（不得吞异常）
+    # 3c. 无卷模式下 OpenSandbox seal_readonly_workspace 失败时必须 fail-closed（不得吞异常）
     created_remotes[0].seal_exit_code = 1
     with pytest.raises(SandboxConfigurationError, match="只读 /workspace 隔离"):
-        await osb_inst.seal_workspace_readonly()
+        await osb_backend.seal_readonly_workspace(osb_inst)
 
 
 @pytest.mark.anyio
@@ -264,10 +256,10 @@ async def test_backend_without_explicit_capabilities_is_rejected_without_signatu
         backend_name = "legacy-undeclared"
         supports_background_commands = False
 
-        async def create_session_sandbox(self, *, scope_key: str, ttl_seconds: int) -> Any:
+        async def provision(self, mount_plan: Any, identity: Any = None, *, ttl_seconds: int = 1800) -> Any:
             raise AssertionError("不应该调用未声明能力的后端")
 
-        async def connect_session_sandbox(self, sandbox_id: str) -> Any:
+        async def connect(self, instance_id: str) -> Any:
             return None
 
         async def aclose(self) -> None:
@@ -388,9 +380,9 @@ async def test_workspace_storage_only_move_commit_version_conflict_and_isolated_
             self._bwrap_mode = "none"
             self.compute_creations = 0
 
-        async def create_session_sandbox(self, **kwargs: Any) -> Any:
+        async def provision(self, mount_plan: Any, identity: Any = None, *, ttl_seconds: int = 1800) -> Any:
             self.compute_creations += 1
-            return await super().create_session_sandbox(**kwargs)
+            return await super().provision(mount_plan, identity, ttl_seconds=ttl_seconds)
 
     backend = _ZeroComputeSpyBackend()
     manager = SandboxSessionManager(backend=backend, settings=settings, owns_backend=False)
@@ -456,10 +448,10 @@ async def test_workspace_storage_only_move_commit_version_conflict_and_isolated_
     assert await parent_ws.read_bytes("/workspace/output/report.md") == b"base-draft"
     assert not await parent_ws.exists("/workspace/output/cancelled.md")
 
-    # sub1 提交回流 -> 父工作区可见 sub1 版本；sub2 同名并发回流 -> 冲突另存不丢数据
-    await sub1_be.sync_isolated_to_parent(sessions)
+    # sub1 显式提交 -> 父工作区可见 sub1 版本；sub2 同名并发显式提交 -> 冲突另存不丢数据
+    await sub1_be.commit_isolated_outputs(sessions)
     assert await parent_ws.read_bytes("/workspace/output/report.md") == b"sub1-version"
-    await sub2_be.sync_isolated_to_parent(sessions)
+    await sub2_be.commit_isolated_outputs(sessions)
     assert await parent_ws.read_bytes("/workspace/output/report.md") == b"sub1-version"
     parent_outputs = [e.path for e in await parent_ws.list_dir("/workspace/output")]
     assert any("conflict-" in p for p in parent_outputs)
@@ -513,13 +505,13 @@ async def test_compute_instance_replacement_and_cross_node_unrecoverable_volume(
     assert commit_a.node_id == "node-a"
 
     handle1 = await mgr_a.acquire_for_run(sessions, run, settings_a, hydrate=False)
-    first_sid = handle1.instance.sandbox_id
+    first_sid = handle1.compute.instance_id
     # 模拟旧计算实例崩溃销毁后由新实例替换
-    await handle1.instance.destroy()
+    await handle1.compute.destroy()
     await mgr_a.close_run(run.id)
     handle2 = await mgr_a.acquire_for_run(sessions, run, settings_a, hydrate=False)
-    assert handle2.instance.sandbox_id != first_sid
-    assert await handle2.instance.read_file("output/result.txt") == b"committed-on-node-a"
+    assert handle2.compute.instance_id != first_sid
+    assert await handle2.storage.read_bytes("output/result.txt") == b"committed-on-node-a"
     await mgr_a.close_run(run.id)
 
     # 2. 切换至 Node B（空本地卷目录、无休眠快照）：拒绝以空目录覆盖旧版本，明确报告不可恢复

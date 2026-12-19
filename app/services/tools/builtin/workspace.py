@@ -380,7 +380,7 @@ async def _publish_single_workspace_file(
             source_path=source_path,
             action_id=action_id,
             checkpoint_id=checkpoint_id,
-            expected_lease_epoch=int(getattr(run, "lease_epoch", 0) or 0) if getattr(run, "lease_epoch", None) else None,
+            expected_lease_epoch=int(getattr(run, "lease_epoch", 0) or 0),
             precomputed_stat=precomputed_stat,
             settings=active.artifact,
             redis_enabled=active.run.redis_enabled,
@@ -434,10 +434,10 @@ async def publish_workspace_output_deliverables(
     isolated_workspace = run.parent_run_id is not None and run.workspace_mode == AgentWorkspaceMode.ISOLATED.value
     if isolated_workspace and run.space_id is None and capability is not None:
         try:
-            await capability.sync_isolated_to_parent(sessions)
+            await capability.commit_isolated_outputs(sessions)
         except Exception as exc:
             logger.opt(exception=exc).warning(
-                "隔离子代理终态增量回流至父工作区失败 run_id={} err={}",
+                "隔离子代理终态显式提交输出至父工作区失败 run_id={} err={}",
                 run.id,
                 type(exc).__name__,
             )

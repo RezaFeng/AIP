@@ -9,7 +9,7 @@ import yaml
 
 from app.core.config import BaseConfig
 from app.core.settings import AppSettings, CodeSandboxSettings
-from app.services.sandbox.bwrap import LocalBwrapInstance
+from app.services.sandbox.bwrap import LocalBwrapComputeInstance, _BwrapMountState
 from app.services.sandbox.opensandbox import OpenSandboxBackend
 from app.services.tools.builtin.code_execution import code_execution_tool
 from app.services.tools.registry import ToolContext
@@ -36,25 +36,53 @@ def test_sandbox_network_policy_defaults_to_follow_host_and_allows_strict_deny()
 
 def test_bwrap_unshare_net_tracks_network_deny_flag(tmp_path: Path) -> None:
     """bwrap 实例仅在 network_deny=True 时追加 --unshare-net，默认共享宿主机网络与 DNS。"""
-    allow_inst = LocalBwrapInstance(
+    allow_root = tmp_path / "allow"
+    allow_inst = LocalBwrapComputeInstance(
         "bwrap-allow",
-        tmp_path / "allow",
+        _BwrapMountState(
+            scope_key="allow",
+            root_dir=allow_root,
+            workspace_dir=allow_root / "workspace",
+            inputs_dir=allow_root / "input",
+            skills_dir=allow_root / "skills",
+            ctrl_dir=allow_root / "ctrl",
+            skill_mounts={},
+            workspace_readonly=False,
+            network_deny=False,
+            max_workspace_bytes=1024 * 1024,
+            max_workspace_files=100,
+            max_open_files=512,
+            has_persistent_workspace=False,
+        ),
         bwrap_bin="/usr/bin/bwrap",
         bwrap_mode="full",
         registry={},
-        network_deny=False,
     )
     allow_cmd, _ = allow_inst._wrap_command(["/bin/true"], cwd_inside="/workspace")
     assert "--unshare-net" not in allow_cmd
     assert "--unshare-pid" in allow_cmd
 
-    deny_inst = LocalBwrapInstance(
+    deny_root = tmp_path / "deny"
+    deny_inst = LocalBwrapComputeInstance(
         "bwrap-deny",
-        tmp_path / "deny",
+        _BwrapMountState(
+            scope_key="deny",
+            root_dir=deny_root,
+            workspace_dir=deny_root / "workspace",
+            inputs_dir=deny_root / "input",
+            skills_dir=deny_root / "skills",
+            ctrl_dir=deny_root / "ctrl",
+            skill_mounts={},
+            workspace_readonly=False,
+            network_deny=True,
+            max_workspace_bytes=1024 * 1024,
+            max_workspace_files=100,
+            max_open_files=512,
+            has_persistent_workspace=False,
+        ),
         bwrap_bin="/usr/bin/bwrap",
         bwrap_mode="full",
         registry={},
-        network_deny=True,
     )
     deny_cmd, _ = deny_inst._wrap_command(["/bin/true"], cwd_inside="/workspace")
     assert "--unshare-net" in deny_cmd

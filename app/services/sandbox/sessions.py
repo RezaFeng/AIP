@@ -48,12 +48,14 @@ from app.services.sandbox.bwrap import LocalBwrapBackend
 from app.services.sandbox.contract import (
     MAX_WORKSPACE_BYTES,
     BackendCapabilities,
+    ComputeBackend,
+    ComputeExecRequest,
+    ComputeInstance,
+    IsolatedWorkspaceCommitResult,
     MountPlan,
     ProvisioningIdentity,
-    SandboxBackend,
     SandboxConfigurationError,
     SandboxExecutionError,
-    SandboxInstance,
     SandboxResourceSpec,
     SandboxSkillMount,
     WorkspaceCommitResult,
@@ -70,11 +72,11 @@ from app.services.sandbox.contract import (
 from app.services.sandbox.opensandbox import OpenSandboxBackend
 from app.services.sandbox.storage import (
     WorkspacePathLockRegistry,
-    WorkspaceSyncResult,
+    WorkspaceStorage,
+    commit_isolated_workspace_outputs_to_parent,
     compute_workspace_manifest_sync,
     fork_workspace_from_parent,
     read_workspace_meta_sync,
-    sync_isolated_workspace_to_parent,
     sync_workspace_meta_sync,
 )
 
@@ -90,10 +92,11 @@ ReferencedSkillHashLoader = Callable[
     Awaitable[set[str]],
 ]
 _REFERENCED_SKILL_HASH_LOADER: ReferencedSkillHashLoader | None = None
+_SANDBOX_REGISTRIES_FROZEN: bool = False
 
-_SHARED_SANDBOX_BACKEND: SandboxBackend | None = None
+_SHARED_SANDBOX_BACKEND: ComputeBackend | None = None
 _SHARED_SANDBOX_BACKEND_KEY: tuple[object, ...] | None = None
-_RETIRED_SANDBOX_BACKENDS: list[SandboxBackend] = []
+_RETIRED_SANDBOX_BACKENDS: list[ComputeBackend] = []
 
 LEASE_RENEW_THROTTLE_SECONDS = 60.0
 _REDIS_SCOPE_LOCK_TTL_SECONDS = 120
@@ -126,8 +129,8 @@ def _snapshot_file_size_sync(path: Path) -> int:
         return 0
 
 
-async def _export_workspace_for_rebuild(instance: SandboxInstance) -> tuple[Path | None, bytes | None]:
-    export_to_file: Any = getattr(instance, "export_workspace_tar_to_file", None)
+async def _export_workspace_for_rebuild(storage: WorkspaceStorage) -> tuple[Path | None, bytes | None]:
+    export_to_file: Any = getattr(storage, "export_snapshot_tar_to_file", None)
     if callable(export_to_file):
         tmp_path = await asyncio.to_thread(_new_snapshot_temp_path)
         try:
@@ -141,16 +144,16 @@ async def _export_workspace_for_rebuild(instance: SandboxInstance) -> tuple[Path
         with suppress(OSError):
             await asyncio.to_thread(tmp_path.unlink, True)
         return None, None
-    archive = await instance.export_workspace_tar()
+    archive = await storage.export_snapshot_tar()
     return None, archive or None
 
 
 async def _export_workspace_snapshot_to_blob(
-    instance: SandboxInstance,
+    storage: WorkspaceStorage,
     *,
     settings: AppSettings,
 ) -> tuple[str | None, str | None, int]:
-    export_to_file: Any = getattr(instance, "export_workspace_tar_to_file", None)
+    export_to_file: Any = getattr(storage, "export_snapshot_tar_to_file", None)
     if callable(export_to_file):
         tmp_path = await asyncio.to_thread(_new_snapshot_temp_path)
         try:
@@ -170,7 +173,7 @@ async def _export_workspace_snapshot_to_blob(
             with suppress(OSError):
                 await asyncio.to_thread(tmp_path.unlink, True)
 
-    archive = await instance.export_workspace_tar()
+    archive = await storage.export_snapshot_tar()
     if not archive:
         return None, None, 0
     snap_key = uuid4().hex
@@ -186,14 +189,14 @@ async def _export_workspace_snapshot_to_blob(
 
 
 async def _restore_workspace_snapshot_blob(
-    instance: SandboxInstance,
+    storage: WorkspaceStorage,
     *,
     snapshot_key: str,
     snapshot_sha: str | None,
     max_bytes: int,
     settings: AppSettings,
 ) -> None:
-    import_from_file: Any = getattr(instance, "import_workspace_tar_from_file", None)
+    import_from_file: Any = getattr(storage, "import_snapshot_tar_from_file", None)
     if callable(import_from_file):
         tmp_path = await asyncio.to_thread(_new_snapshot_temp_path)
         try:
@@ -237,15 +240,33 @@ async def _restore_workspace_snapshot_blob(
     )
     if snapshot_sha and hashlib.sha256(archive).hexdigest() != snapshot_sha:
         raise ValueError("休眠工作区快照完整性校验失败")
-    await instance.import_workspace_tar(archive)
+    await storage.import_snapshot_tar(archive)
+
+
+def freeze_sandbox_registries() -> None:
+    global _SANDBOX_REGISTRIES_FROZEN
+    _SANDBOX_REGISTRIES_FROZEN = True
+
+
+def unfreeze_sandbox_registries() -> None:
+    global _SANDBOX_REGISTRIES_FROZEN
+    _SANDBOX_REGISTRIES_FROZEN = False
+
+
+def is_sandbox_registries_frozen() -> bool:
+    return _SANDBOX_REGISTRIES_FROZEN
 
 
 def register_sandbox_skill_mount_loader(loader: SandboxSkillMountLoader) -> None:
+    if _SANDBOX_REGISTRIES_FROZEN:
+        raise RuntimeError("sandbox registries are frozen")
     global _SANDBOX_SKILL_MOUNT_LOADER
     _SANDBOX_SKILL_MOUNT_LOADER = loader
 
 
 def register_referenced_skill_hash_loader(loader: ReferencedSkillHashLoader) -> None:
+    if _SANDBOX_REGISTRIES_FROZEN:
+        raise RuntimeError("sandbox registries are frozen")
     global _REFERENCED_SKILL_HASH_LOADER
     _REFERENCED_SKILL_HASH_LOADER = loader
 
@@ -338,15 +359,38 @@ def _has_workspace_files(ws_dir: Path | None) -> bool:
     return False
 
 
-def _attach_workspace_dir(backend: SandboxBackend, instance: SandboxInstance, scope_key: str) -> None:
-    if getattr(instance, "workspace_dir", None) is not None:
-        return
-    resolver = getattr(backend, "resolve_workspace_host_dir", None)
-    if callable(resolver):
-        ws_dir = resolver(scope_key)
-        if isinstance(ws_dir, Path):
-            with suppress(AttributeError):
-                setattr(instance, "workspace_dir", ws_dir)
+def _open_backend_storage(
+    backend: ComputeBackend,
+    instance: ComputeInstance,
+    *,
+    scope_key: str | None = None,
+    lock_registry: WorkspacePathLockRegistry | None = None,
+) -> WorkspaceStorage:
+    opener = getattr(backend, "open_workspace_storage", None)
+    if callable(opener):
+        return opener(instance, scope_key=scope_key, lock_registry=lock_registry)
+    raise SandboxConfigurationError(
+        f"计算后端 {getattr(backend, 'backend_name', type(backend).__name__)} 未提供 WorkspaceStorage 存储适配器"
+    )
+
+
+async def _renew_backend_instance(backend: ComputeBackend, instance: ComputeInstance, ttl_seconds: int) -> None:
+    renewer = getattr(backend, "renew_instance", None)
+    if callable(renewer):
+        await renewer(instance, ttl_seconds)
+
+
+async def _release_backend_client(backend: ComputeBackend, instance: ComputeInstance) -> None:
+    releaser = getattr(backend, "release_instance_client", None)
+    if callable(releaser):
+        with suppress(Exception):
+            await releaser(instance)
+
+
+async def _seal_backend_readonly(backend: ComputeBackend, instance: ComputeInstance) -> None:
+    sealer = getattr(backend, "seal_readonly_workspace", None)
+    if callable(sealer):
+        await sealer(instance)
 
 
 def _walk_skill_mount_files(mounts: Sequence[SandboxSkillMount]) -> list[tuple[str, str, int, bytes]]:
@@ -375,7 +419,7 @@ def _walk_skill_mount_files(mounts: Sequence[SandboxSkillMount]) -> list[tuple[s
     return files
 
 
-def resolve_default_sandbox_backend(settings: AppSettings) -> SandboxBackend:
+def resolve_default_sandbox_backend(settings: AppSettings) -> ComputeBackend:
     mode = (settings.code_sandbox.backend or SandboxBackendMode.AUTO).strip().lower()
     if mode == SandboxBackendMode.OPENSANDBOX or (mode == SandboxBackendMode.AUTO and bool(settings.code_sandbox.service_url.strip())):
         return OpenSandboxBackend(
@@ -408,7 +452,7 @@ def _backend_cache_key(settings: AppSettings) -> tuple[object, ...]:
     )
 
 
-def get_shared_sandbox_backend(settings: AppSettings) -> SandboxBackend:
+def get_shared_sandbox_backend(settings: AppSettings) -> ComputeBackend:
     global _SHARED_SANDBOX_BACKEND, _SHARED_SANDBOX_BACKEND_KEY
     key = _backend_cache_key(settings)
     if _SHARED_SANDBOX_BACKEND is not None and _SHARED_SANDBOX_BACKEND_KEY == key:
@@ -422,7 +466,7 @@ def get_shared_sandbox_backend(settings: AppSettings) -> SandboxBackend:
 
 async def shutdown_shared_sandbox_backend() -> None:
     global _SHARED_SANDBOX_BACKEND, _SHARED_SANDBOX_BACKEND_KEY
-    backends: list[SandboxBackend] = []
+    backends: list[ComputeBackend] = []
     if _SHARED_SANDBOX_BACKEND is not None:
         backends.append(_SHARED_SANDBOX_BACKEND)
         _SHARED_SANDBOX_BACKEND = None
@@ -433,13 +477,6 @@ async def shutdown_shared_sandbox_backend() -> None:
     for backend in backends:
         with suppress(Exception):
             await backend.aclose()
-
-
-async def _close_client_if_supported(instance: SandboxInstance) -> None:
-    close_client = getattr(instance, "close_client", None)
-    if callable(close_client):
-        with suppress(Exception):
-            await close_client()
 
 
 def _safe_scope_token(raw: str) -> str:
@@ -468,7 +505,8 @@ class SandboxScope:
 class ManagedSandboxHandle:
     lease_id: int
     scope: SandboxScope
-    instance: SandboxInstance
+    compute: ComputeInstance
+    storage: WorkspaceStorage
     synced_inputs: dict[str, dict[str, str | int]]
     mounted_inputs: list[dict[str, str | int]] = field(default_factory=list)
     last_renewed_at: float = 0.0
@@ -572,7 +610,7 @@ def _is_persistent_scope_key(scope_key: str, session_id: str | None) -> bool:
     return ":thread:" in scope_key or ":sub:" in scope_key
 
 
-def require_backend_capabilities(backend: SandboxBackend) -> BackendCapabilities:
+def require_backend_capabilities(backend: ComputeBackend) -> BackendCapabilities:
     """获取后端显式声明的能力契约；拒绝任何未声明能力的后端（禁止签名探测悄悄降级）。"""
     caps = getattr(backend, "capabilities", None)
     if not isinstance(caps, BackendCapabilities):
@@ -582,26 +620,19 @@ def require_backend_capabilities(backend: SandboxBackend) -> BackendCapabilities
     return caps
 
 
-async def _create_backend_sandbox(
-    backend: SandboxBackend,
+async def _create_backend_compute(
+    backend: ComputeBackend,
     *,
     mount_plan: MountPlan,
     ttl_seconds: int,
-    lease_id: int | None,
     provisioning_identity: ProvisioningIdentity | None = None,
-) -> SandboxInstance:
+) -> ComputeInstance:
     caps = require_backend_capabilities(backend)
     validate_mount_plan_against_capabilities(mount_plan, caps)
-    return await backend.create_session_sandbox(
-        scope_key=mount_plan.scope_key,
+    return await backend.provision(
+        mount_plan,
+        provisioning_identity,
         ttl_seconds=ttl_seconds,
-        skill_mounts=mount_plan.skill_mounts,
-        resource_spec=mount_plan.resource_spec,
-        lease_id=lease_id,
-        workspace_readonly=mount_plan.workspace_mount.read_only,
-        workspace_source_scope_key=mount_plan.workspace_source_scope_key,
-        mount_plan=mount_plan,
-        provisioning_identity=provisioning_identity,
     )
 
 
@@ -619,7 +650,7 @@ class SandboxSessionManager:
     def __init__(
         self,
         *,
-        backend: SandboxBackend | None = None,
+        backend: ComputeBackend | None = None,
         settings: AppSettings | None = None,
         owns_backend: bool = True,
     ) -> None:
@@ -627,7 +658,7 @@ class SandboxSessionManager:
         self._backend = backend if backend is not None else resolve_default_sandbox_backend(self._settings)
         self._owns_backend = owns_backend
         # 句柄严格绑定在活跃 Run 上：close_run 释放本地 HTTP 客户端，不保留跨 Run 永久连接池缓存
-        self._ephemeral_instances: dict[str, SandboxInstance] = {}
+        self._ephemeral_instances: dict[str, ComputeInstance] = {}
         self._run_handles: dict[str, ManagedSandboxHandle] = {}
         self._run_contexts: dict[str, tuple[async_sessionmaker[AsyncSession], AppSettings, SandboxScope, AgentRun]] = {}
         self._run_skill_revision: dict[str, int] = {}
@@ -882,37 +913,95 @@ class SandboxSessionManager:
         )
         return child_dir
 
-    async def sync_isolated_run_to_parent(
+    async def commit_isolated_workspace_outputs(
         self,
-        run: AgentRun,
+        run_id: str,
+        parent_run_id: str,
         *,
-        sessions: async_sessionmaker[AsyncSession] | None = None,
+        sessions: async_sessionmaker[AsyncSession],
+        declared_output_paths: Sequence[str] | None = None,
+        conflict_policy: Literal["save_conflict_copy", "reject"] = "save_conflict_copy",
+        expected_parent_base_version: int | None = None,
+        require_completed: bool = False,
         settings: AppSettings | None = None,
-    ) -> WorkspaceSyncResult | None:
-        """将个人/项目会话下已完成的 isolated 子代理工作区增量变更回流至父工作区。"""
-        if run.parent_run_id is None or run.workspace_mode != AgentWorkspaceMode.ISOLATED.value or run.space_id is not None:
-            return None
-        scope = resolve_sandbox_scope(run)
+    ) -> IsolatedWorkspaceCommitResult:
+        """显式将 isolated 子任务声明/产出的有效输出经状态、清单与冲突校验合入父工作区（绝不在取消、失败或普通资源释放时污染父工作区）。"""
+        if get_tenant_scope().mode == TenantScopeMode.UNSET:
+            with system_cross_tenant_scope("sandbox_commit_isolated"):
+                async with sessions() as db:
+                    child_run = await db.get(AgentRun, run_id)
+                    parent_run = await db.get(AgentRun, parent_run_id)
+        else:
+            async with sessions() as db:
+                child_run = await db.get(AgentRun, run_id)
+                parent_run = await db.get(AgentRun, parent_run_id)
+
+        if (
+            child_run is None
+            or parent_run is None
+            or child_run.parent_run_id != parent_run_id
+            or int(child_run.tenant_id) != int(parent_run.tenant_id)
+            or child_run.workspace_mode != AgentWorkspaceMode.ISOLATED.value
+            or child_run.space_id is not None
+        ):
+            return IsolatedWorkspaceCommitResult(
+                run_id=run_id,
+                parent_run_id=parent_run_id,
+                committed_paths=(),
+                committed=False,
+            )
+
+        allowed_states = (RunState.COMPLETED,) if require_completed else (RunState.RUNNING, RunState.COMPLETED)
+        if child_run.state not in allowed_states:
+            return IsolatedWorkspaceCommitResult(
+                run_id=run_id,
+                parent_run_id=parent_run_id,
+                committed_paths=(),
+                committed=False,
+            )
+
+        scope = resolve_sandbox_scope(child_run)
         if not scope.parent_scope_key:
-            return None
+            return IsolatedWorkspaceCommitResult(
+                run_id=run_id,
+                parent_run_id=parent_run_id,
+                committed_paths=(),
+                committed=False,
+            )
         resolver = getattr(self._backend, "resolve_workspace_host_dir", None)
         if not callable(resolver):
-            return None
+            return IsolatedWorkspaceCommitResult(
+                run_id=run_id,
+                parent_run_id=parent_run_id,
+                committed_paths=(),
+                committed=False,
+            )
         parent_dir = resolver(scope.parent_scope_key)
         child_dir = resolver(scope.scope_key)
         if not isinstance(parent_dir, Path) or not isinstance(child_dir, Path) or not child_dir.is_dir():
-            return None
+            return IsolatedWorkspaceCommitResult(
+                run_id=run_id,
+                parent_run_id=parent_run_id,
+                committed_paths=(),
+                committed=False,
+            )
+
         active = settings if settings is not None else self._settings
-        result = await sync_isolated_workspace_to_parent(
+        result = await commit_isolated_workspace_outputs_to_parent(
+            run_id=child_run.id,
+            parent_run_id=parent_run_id,
             parent_scope_key=scope.parent_scope_key,
             parent_dir=parent_dir,
             child_dir=child_dir,
-            thread_id=run.thread_id,
+            thread_id=child_run.thread_id,
             lock_registry=self._path_locks,
+            declared_output_paths=declared_output_paths,
+            conflict_policy=conflict_policy,
+            expected_parent_base_version=expected_parent_base_version,
             max_workspace_bytes=active.code_sandbox.workspace_max_bytes,
             max_workspace_files=active.code_sandbox.workspace_max_files,
         )
-        if sessions is not None and (result.merged_paths or result.conflict_paths):
+        if result.committed:
             parent_scope = SandboxScope(
                 scope_key=scope.parent_scope_key,
                 owner_id=scope.owner_id,
@@ -923,8 +1012,8 @@ class SandboxSessionManager:
             parent_meta = await asyncio.to_thread(read_workspace_meta_sync, parent_dir)
             parent_manifest, parent_outputs = await asyncio.to_thread(compute_workspace_manifest_sync, parent_dir)
             commit_res = WorkspaceCommitResult(
-                version=max(1, int(parent_meta.get("version") or 1)),
-                manifest_sha256=parent_manifest,
+                version=max(1, int(result.parent_version or parent_meta.get("version") or 1)),
+                manifest_sha256=result.parent_manifest_sha256 or parent_manifest,
                 output_paths=parent_outputs,
                 node_id=current_sandbox_node_id(),
             )
@@ -998,7 +1087,7 @@ class SandboxSessionManager:
         return self._run_skill_revision.get(run_id, 0)
 
     @property
-    def backend(self) -> SandboxBackend:
+    def backend(self) -> ComputeBackend:
         return self._backend
 
     async def acquire_for_run(
@@ -1060,29 +1149,29 @@ class SandboxSessionManager:
                     # 轻量核对 DB 租约活性，避免外部销毁会话后继续复用失效句柄
                     async with sessions() as db:
                         row = (await db.execute(select(SandboxLease.state, SandboxLease.sandbox_id).where(SandboxLease.id == cached_handle.lease_id))).first()
-                    if row is None or row[0] != SandboxLeaseState.ACTIVE or row[1] != cached_handle.instance.sandbox_id:
+                    if row is None or row[0] != SandboxLeaseState.ACTIVE or row[1] != cached_handle.compute.instance_id:
                         self._run_handles.pop(run.id, None)
-                        await _close_client_if_supported(cached_handle.instance)
+                        await _release_backend_client(self._backend, cached_handle.compute)
                         cached_handle = None
                     elif native_skill_mounts and hydrate and _extract_mounted_skill_hashes(cached_handle.synced_inputs) != desired_mount_hashes:
                         if not persistent_ws_volumes:
                             with suppress(Exception):
                                 rebuilt_workspace_file, rebuilt_workspace_archive = await _export_workspace_for_rebuild(
-                                    cached_handle.instance
+                                    cached_handle.storage
                                 )
                         with suppress(Exception):
-                            await cached_handle.instance.destroy()
+                            await cached_handle.compute.destroy()
                         self._run_handles.pop(run.id, None)
                         cached_handle = None
                     elif now_mono - cached_handle.last_renewed_at >= LEASE_RENEW_THROTTLE_SECONDS:
                         try:
-                            await cached_handle.instance.renew(ttl_seconds)
+                            await _renew_backend_instance(self._backend, cached_handle.compute, ttl_seconds)
                             now = shanghai_now(naive=True)
                             await self._touch_active_lease(sessions, cached_handle.lease_id, now, now + timedelta(seconds=ttl_seconds))
                             cached_handle.last_renewed_at = now_mono
                         except Exception:
                             self._run_handles.pop(run.id, None)
-                            await _close_client_if_supported(cached_handle.instance)
+                            await _release_backend_client(self._backend, cached_handle.compute)
                             cached_handle = None
                     if cached_handle is not None:
                         if hydrate:
@@ -1163,30 +1252,33 @@ class SandboxSessionManager:
                 snapshot_sha = lease.snapshot_sha256 if lease is not None else None
                 synced_inputs = dict(lease.synced_inputs or {}) if lease is not None and lease.state == SandboxLeaseState.ACTIVE else {}
 
-                instance: SandboxInstance | None = None
+                compute: ComputeInstance | None = None
+                storage: WorkspaceStorage | None = None
+                effective_ws_scope = scope.readonly_source_scope_key or scope.scope_key
                 if existing_id and rebuilt_workspace_archive is None and rebuilt_workspace_file is None:
-                    instance = await self._backend.connect_session_sandbox(existing_id)
-                    if instance is not None:
+                    compute = await self._backend.connect(existing_id)
+                    if compute is not None:
+                        storage = _open_backend_storage(
+                            self._backend,
+                            compute,
+                            scope_key=effective_ws_scope,
+                            lock_registry=self._path_locks,
+                        )
                         if native_skill_mounts and hydrate and _extract_mounted_skill_hashes(synced_inputs) != desired_mount_hashes:
                             if not persistent_ws_volumes:
                                 with suppress(Exception):
                                     rebuilt_workspace_file, rebuilt_workspace_archive = await _export_workspace_for_rebuild(
-                                        instance
+                                        storage
                                     )
                             with suppress(Exception):
-                                await instance.destroy()
-                            instance = None
+                                await compute.destroy()
+                            compute = None
+                            storage = None
                         else:
-                            if persistent_ws_volumes:
-                                _attach_workspace_dir(
-                                    self._backend,
-                                    instance,
-                                    scope.readonly_source_scope_key or scope.scope_key,
-                                )
                             with suppress(Exception):
-                                await instance.renew(ttl_seconds)
+                                await _renew_backend_instance(self._backend, compute, ttl_seconds)
 
-                if instance is None:
+                if compute is None:
                     synced_inputs = _skill_mount_entries(desired_skill_mounts) if native_skill_mounts else {}
                     resource_spec: SandboxResourceSpec = effective_mount_plan.resource_spec
                     local_volume_valid = True
@@ -1229,27 +1321,33 @@ class SandboxSessionManager:
                         resource_spec.memory_mib,
                         run_input_bytes,
                     )
-                    created_instance: SandboxInstance | None = None
+                    created_compute: ComputeInstance | None = None
+                    created_storage: WorkspaceStorage | None = None
                     migrated_legacy_snapshot = False
                     restored_local_manifest: str | None = None
                     activated = False
                     try:
-                        # 阶段 2：在 DB 事务外按统一 MountPlan + ProvisioningIdentity 创建计算实例
-                        created_instance = await _create_backend_sandbox(
+                        # 阶段 2：在 DB 事务外按统一 MountPlan + ProvisioningIdentity 创建纯计算实例
+                        created_compute = await _create_backend_compute(
                             self._backend,
                             mount_plan=effective_mount_plan,
                             ttl_seconds=ttl_seconds,
-                            lease_id=reserved_lease_id,
                             provisioning_identity=prov_identity,
+                        )
+                        created_storage = _open_backend_storage(
+                            self._backend,
+                            created_compute,
+                            scope_key=effective_ws_scope,
+                            lock_registry=self._path_locks,
                         )
                         if rebuilt_workspace_file is not None:
                             try:
-                                import_from_file: Any = getattr(created_instance, "import_workspace_tar_from_file", None)
+                                import_from_file: Any = getattr(created_storage, "import_snapshot_tar_from_file", None)
                                 if callable(import_from_file):
                                     await import_from_file(rebuilt_workspace_file)
                                 else:
                                     archive_bytes = await asyncio.to_thread(rebuilt_workspace_file.read_bytes)
-                                    await created_instance.import_workspace_tar(archive_bytes)
+                                    await created_storage.import_snapshot_tar(archive_bytes)
                             except Exception as exc:
                                 logger.warning("重建沙箱恢复工作区失败 scope={} err={}", scope.scope_key, type(exc).__name__)
                             finally:
@@ -1258,11 +1356,11 @@ class SandboxSessionManager:
                                 rebuilt_workspace_file = None
                         elif rebuilt_workspace_archive:
                             try:
-                                await created_instance.import_workspace_tar(rebuilt_workspace_archive)
+                                await created_storage.import_snapshot_tar(rebuilt_workspace_archive)
                             except Exception as exc:
                                 logger.warning("重建沙箱恢复工作区失败 scope={} err={}", scope.scope_key, type(exc).__name__)
                         elif snapshot_key:
-                            ws_host_dir = getattr(created_instance, "workspace_dir", None)
+                            ws_host_dir = created_storage.workspace_dir
                             need_restore = (
                                 (not persistent_ws_volumes)
                                 or (not local_volume_valid)
@@ -1278,7 +1376,7 @@ class SandboxSessionManager:
                                     if persistent_ws_volumes and isinstance(ws_host_dir, Path):
                                         await asyncio.to_thread(_clear_workspace_dir_contents_sync, ws_host_dir)
                                     await _restore_workspace_snapshot_blob(
-                                        created_instance,
+                                        created_storage,
                                         snapshot_key=snapshot_key,
                                         snapshot_sha=snapshot_sha,
                                         max_bytes=max(MAX_WORKSPACE_BYTES, active_settings.code_sandbox.workspace_max_bytes),
@@ -1307,9 +1405,7 @@ class SandboxSessionManager:
                                     ) from None
 
                         if scope.workspace_readonly and not persistent_ws_volumes:
-                            seal_fn = getattr(created_instance, "seal_workspace_readonly", None)
-                            if callable(seal_fn):
-                                await seal_fn()
+                            await _seal_backend_readonly(self._backend, created_compute)
 
                         # 阶段 3：短事务 CAS 激活 PROVISIONING -> ACTIVE（复核同代次、当前 Attempt 与远端实例 ID）
                         now = shanghai_now(naive=True)
@@ -1320,7 +1416,8 @@ class SandboxSessionManager:
                             prov_token=prov_token,
                             identity=prov_identity,
                             run=run,
-                            instance=created_instance,
+                            compute=created_compute,
+                            has_workspace_dir=created_storage.workspace_dir is not None,
                             synced_inputs=synced_inputs,
                             now=now,
                             expires_at=expires_at,
@@ -1330,7 +1427,8 @@ class SandboxSessionManager:
                                 RunCallFailure.REMOTE_ERROR,
                                 "会话沙箱预创建租约 CAS 激活冲突，已销毁孤儿实例",
                             )
-                        instance = created_instance
+                        compute = created_compute
+                        storage = created_storage
                         lease_id = reserved_lease_id
                     except BaseException:
                         if not activated:
@@ -1342,7 +1440,7 @@ class SandboxSessionManager:
                                         prov_token=prov_token,
                                         identity=prov_identity,
                                         scope=scope,
-                                        instance=created_instance,
+                                        compute=created_compute,
                                         settings=active_settings,
                                     )
                                 )
@@ -1385,18 +1483,20 @@ class SandboxSessionManager:
                     lease_id = await self._persist_active_lease(
                         sessions,
                         scope=scope,
-                        instance=instance,
+                        compute=compute,
                         synced_inputs=synced_inputs,
                         now=now,
                         expires_at=expires_at,
                     )
 
+                assert storage is not None
                 if not scope.persistent:
-                    self._ephemeral_instances[run.id] = instance
+                    self._ephemeral_instances[run.id] = compute
                 handle = ManagedSandboxHandle(
                     lease_id=lease_id,
                     scope=scope,
-                    instance=instance,
+                    compute=compute,
+                    storage=storage,
                     synced_inputs=synced_inputs,
                     last_renewed_at=now_mono,
                 )
@@ -1431,17 +1531,23 @@ class SandboxSessionManager:
         if parent_lease is None:
             return None, None
         if parent_lease.state == SandboxLeaseState.ACTIVE and parent_lease.sandbox_id:
-            parent_inst = None
+            parent_compute = None
             with suppress(Exception):
-                parent_inst = await self._backend.connect_session_sandbox(parent_lease.sandbox_id)
-            if parent_inst is not None:
+                parent_compute = await self._backend.connect(parent_lease.sandbox_id)
+            if parent_compute is not None:
                 try:
-                    return await _export_workspace_for_rebuild(parent_inst)
+                    parent_storage = _open_backend_storage(
+                        self._backend,
+                        parent_compute,
+                        scope_key=parent_scope_key,
+                        lock_registry=self._path_locks,
+                    )
+                    return await _export_workspace_for_rebuild(parent_storage)
                 except Exception as exc:
                     logger.warning("无卷模式克隆父活跃工作区失败 parent={} err={}", parent_scope_key, type(exc).__name__)
                     return None, None
                 finally:
-                    await _close_client_if_supported(parent_inst)
+                    await _release_backend_client(self._backend, parent_compute)
         if parent_lease.snapshot_storage_key:
             with suppress(Exception):
                 archive = await read_blob(
@@ -1621,13 +1727,14 @@ class SandboxSessionManager:
         prov_token: str,
         identity: ProvisioningIdentity,
         run: AgentRun | None,
-        instance: SandboxInstance,
+        compute: ComputeInstance,
+        has_workspace_dir: bool,
         synced_inputs: dict[str, dict[str, str | int]],
         now: datetime,
         expires_at: datetime,
     ) -> bool:
         """短事务 CAS 激活：复核同一代次、临时握手令牌、不可逆归属摘要、远端实例 ID 与活跃 Attempt 写围栏。"""
-        remote_sid = str(getattr(instance, "sandbox_id", "") or "").strip()
+        remote_sid = str(getattr(compute, "instance_id", "") or "").strip()
         if not remote_sid:
             return False
         with system_cross_tenant_scope("sandbox_activate"):
@@ -1665,7 +1772,7 @@ class SandboxSessionManager:
                 lease.synced_inputs = synced_inputs
                 lease.last_active_at = now
                 lease.idle_expires_at = expires_at
-                if getattr(instance, "workspace_dir", None) is not None:
+                if has_workspace_dir:
                     lease.workspace_node_id = current_sandbox_node_id()
                 return True
 
@@ -1677,7 +1784,7 @@ class SandboxSessionManager:
         prov_token: str,
         identity: ProvisioningIdentity,
         scope: SandboxScope,
-        instance: SandboxInstance | None,
+        compute: ComputeInstance | None,
         settings: AppSettings,
     ) -> None:
         """失败尝试回滚：先短事务核对并更新账本（不持行锁做远端 I/O），再仅销毁可证明由本次代次创建且未合法激活的实例。"""
@@ -1711,9 +1818,9 @@ class SandboxSessionManager:
                     elif lease.state in (SandboxLeaseState.ACTIVE, SandboxLeaseState.HIBERNATING):
                         ledger_active_sid = lease.sandbox_id
                         if (
-                            instance is not None
+                            compute is not None
                             and lease.state == SandboxLeaseState.ACTIVE
-                            and lease.sandbox_id == instance.sandbox_id
+                            and lease.sandbox_id == compute.instance_id
                             and int(lease.provisioning_generation or 0) == identity.generation
                             and lease.resource_marker == identity.creation_marker
                         ):
@@ -1722,10 +1829,10 @@ class SandboxSessionManager:
         # 严格在数据库事务外执行远端销毁，绝不持行锁做远端 I/O
         if was_legitimately_activated:
             return
-        if instance is not None:
-            if not ledger_active_sid or instance.sandbox_id != ledger_active_sid:
+        if compute is not None:
+            if not ledger_active_sid or compute.instance_id != ledger_active_sid:
                 with suppress(Exception):
-                    await instance.destroy()
+                    await compute.destroy()
             return
 
         cleanup_fn = getattr(self._backend, "cleanup_provisioning_leak", None)
@@ -1797,7 +1904,7 @@ class SandboxSessionManager:
                 if old_key.startswith(("skill:", "skill_mount:")):
                     continue
                 if old_key not in desired_names:
-                    await handle.instance.delete_input_file(old_key)
+                    await handle.storage.delete_input_file(old_key)
                     del new_synced[old_key]
                     changed = True
 
@@ -1818,7 +1925,7 @@ class SandboxSessionManager:
                 raise ValueError(f"读取输入文件 {item.filename} 失败") from None
             if len(blob) != item.byte_size or hashlib.sha256(blob).hexdigest() != item.sha256:
                 raise ValueError(f"输入文件 {item.filename} 完整性校验失败")
-            await handle.instance.write_input_file(safe_name, blob)
+            await handle.storage.write_input_file(safe_name, blob)
             new_synced[safe_name] = {
                 "artifact_id": item.id,
                 "sha256": item.sha256,
@@ -1837,7 +1944,7 @@ class SandboxSessionManager:
                     if old_key.startswith("skill:") and old_key not in desired_skill_keys:
                         stale_rel = old_key.removeprefix("skill:")
                         with suppress(FileNotFoundError, ValueError, OSError):
-                            await handle.instance.delete_skill_file(stale_rel)
+                            await handle.storage.delete_skill_file(stale_rel)
                         del new_synced[old_key]
                         changed = True
 
@@ -1855,7 +1962,7 @@ class SandboxSessionManager:
 
                 async def _write_one(rel: str, data: bytes) -> None:
                     async with sem:
-                        await handle.instance.write_skill_file(rel, data)
+                        await handle.storage.write_skill_file(rel, data)
 
                 await asyncio.gather(*(_write_one(rel, data) for _, rel, _, _, data in pending_files))
                 for sync_key, _, digest, size, _ in pending_files:
@@ -1892,7 +1999,7 @@ class SandboxSessionManager:
         sessions: async_sessionmaker[AsyncSession],
         *,
         scope: SandboxScope,
-        instance: SandboxInstance,
+        compute: ComputeInstance,
         synced_inputs: dict[str, dict[str, str | int]],
         now,
         expires_at,
@@ -1908,7 +2015,7 @@ class SandboxSessionManager:
                             owner_id=scope.owner_id,
                             session_id=scope.session_id,
                             provider=self._backend.backend_name,
-                            sandbox_id=instance.sandbox_id,
+                            sandbox_id=compute.instance_id,
                             state=SandboxLeaseState.ACTIVE,
                             synced_inputs=synced_inputs,
                             last_active_at=now,
@@ -1918,7 +2025,7 @@ class SandboxSessionManager:
                         await db.flush()
                     else:
                         lease.provider = self._backend.backend_name
-                        lease.sandbox_id = instance.sandbox_id
+                        lease.sandbox_id = compute.instance_id
                         lease.state = SandboxLeaseState.ACTIVE
                         lease.synced_inputs = synced_inputs
                         lease.last_active_at = now
@@ -1950,29 +2057,11 @@ class SandboxSessionManager:
         return final_synced
 
     async def close_run(self, run_id: str) -> None:
+        """释放单次运行持有的计算句柄与临时计算资源；绝不隐式向父工作区回写任何未显式提交的数据。"""
         handle = self._run_handles.pop(run_id, None)
         self._run_skill_revision.pop(run_id, None)
         ephemeral = self._ephemeral_instances.pop(run_id, None)
         run_ctx = self._run_contexts.pop(run_id, None)
-
-        if run_ctx is not None:
-            sessions_factory, active_settings, scope, run = run_ctx
-            if scope.parent_scope_key is not None and run.space_id is None:
-                with suppress(Exception):
-                    if get_tenant_scope().mode == TenantScopeMode.UNSET:
-                        with system_cross_tenant_scope("sandbox_close_sync"):
-                            async with sessions_factory() as db:
-                                latest = await db.get(AgentRun, run.id)
-                    else:
-                        async with sessions_factory() as db:
-                            latest = await db.get(AgentRun, run.id)
-                    if latest is not None and latest.state == RunState.COMPLETED:
-                        with tenant_scope(int(latest.tenant_id)):
-                            await self.sync_isolated_run_to_parent(
-                                latest,
-                                sessions=sessions_factory,
-                                settings=active_settings,
-                            )
 
         if ephemeral is not None:
             destroyed_via_lease = False
@@ -1987,7 +2076,8 @@ class SandboxSessionManager:
                             settings=active_settings,
                             require_expired_before=None,
                             exclude_run_id=run_id,
-                            instance_hint=ephemeral,
+                            compute_hint=ephemeral,
+                            storage_hint=handle.storage,
                         )
                         destroyed_via_lease = outcome in {"hibernated", "destroyed"}
             if not destroyed_via_lease:
@@ -2012,29 +2102,30 @@ class SandboxSessionManager:
                                 settings=active_settings,
                                 require_expired_before=None,
                                 exclude_run_id=run_id,
-                                instance_hint=handle.instance,
+                                compute_hint=handle.compute,
+                                storage_hint=handle.storage,
                             )
                     if outcome in {"hibernated", "destroyed"}:
                         return
-            await _close_client_if_supported(handle.instance)
+            await _release_backend_client(self._backend, handle.compute)
 
     async def aclose(self) -> None:
         handles = list(self._run_handles.values())
         self._run_handles.clear()
         self._run_contexts.clear()
         self._run_skill_revision.clear()
-        ephemeral_ids = {inst.sandbox_id for inst in self._ephemeral_instances.values()}
+        ephemeral_ids = {inst.instance_id for inst in self._ephemeral_instances.values()}
         for inst in list(self._ephemeral_instances.values()):
             with suppress(Exception):
                 await inst.destroy()
         self._ephemeral_instances.clear()
         closed_ids: set[str] = set()
         for handle in handles:
-            sid = handle.instance.sandbox_id
+            sid = handle.compute.instance_id
             if sid in ephemeral_ids or sid in closed_ids:
                 continue
             closed_ids.add(sid)
-            await _close_client_if_supported(handle.instance)
+            await _release_backend_client(self._backend, handle.compute)
         if self._owns_backend:
             await self._backend.aclose()
 
@@ -2119,12 +2210,13 @@ async def _hibernate_single_lease(
     sessions: async_sessionmaker[AsyncSession],
     *,
     lease_id: int,
-    backend: SandboxBackend,
+    backend: ComputeBackend,
     settings: AppSettings,
     require_expired_before: datetime | None = None,
     allow_stale_hibernating_before: datetime | None = None,
     exclude_run_id: str | None = None,
-    instance_hint: SandboxInstance | None = None,
+    compute_hint: ComputeInstance | None = None,
+    storage_hint: WorkspaceStorage | None = None,
 ) -> Literal["hibernated", "destroyed", "skipped_busy", "export_failed", "skipped"]:
     """单一受守卫休眠与超时 HIBERNATING 接管结算路径：先取 reclaim_token 校验可恢复性，再释放计算实例并 CAS 结算。"""
     claimed_scope: str | None = None
@@ -2174,12 +2266,14 @@ async def _hibernate_single_lease(
     snapshot_persisted_in_db = False
     persistent_ws_volumes = bool(getattr(backend, "supports_persistent_workspace_volumes", False))
     if claimed_sandbox_id:
-        inst: SandboxInstance | None = None
-        if instance_hint is not None and instance_hint.sandbox_id == claimed_sandbox_id:
-            inst = instance_hint
+        compute: ComputeInstance | None = None
+        storage: WorkspaceStorage | None = None
+        if compute_hint is not None and compute_hint.instance_id == claimed_sandbox_id:
+            compute = compute_hint
+            storage = storage_hint
         else:
             try:
-                inst = await backend.connect_session_sandbox(claimed_sandbox_id)
+                compute = await backend.connect(claimed_sandbox_id)
             except Exception as exc:
                 export_failed = True
                 logger.warning(
@@ -2187,11 +2281,12 @@ async def _hibernate_single_lease(
                     claimed_scope,
                     type(exc).__name__,
                 )
-        if inst is not None:
+        if compute is not None:
             if claimed_persistent and not persistent_ws_volumes:
                 try:
+                    active_storage = storage or _open_backend_storage(backend, compute, scope_key=claimed_scope)
                     new_snapshot_key, new_snapshot_sha, new_snapshot_bytes = await _export_workspace_snapshot_to_blob(
-                        inst,
+                        active_storage,
                         settings=settings,
                     )
                     if new_snapshot_key and new_snapshot_sha and new_snapshot_bytes > 0:
@@ -2260,7 +2355,7 @@ async def _hibernate_single_lease(
                                 output_paths=verified_outputs,
                             )
             if export_failed:
-                await _close_client_if_supported(inst)
+                await _release_backend_client(backend, compute)
             else:
                 # 写前预提交（WAL）：销毁远端实例前必须先按 (reclaim_token, provisioning_generation) CAS 持久化已验证的快照/版本引用，
                 # 确保销毁后进程崩溃时接管方仍可从账本定位最新快照，同时阻止已失权的旧回收方误删实例或误删唯一快照。
@@ -2288,7 +2383,7 @@ async def _hibernate_single_lease(
                                 if verified_node_id:
                                     row.workspace_node_id = verified_node_id
                 if not pre_destroy_cas_ok:
-                    await _close_client_if_supported(inst)
+                    await _release_backend_client(backend, compute)
                     if new_snapshot_key and not snapshot_persisted_in_db:
                         with suppress(Exception):
                             await delete_blob(
@@ -2298,7 +2393,7 @@ async def _hibernate_single_lease(
                             )
                     return "skipped"
                 with suppress(Exception):
-                    await inst.destroy()
+                    await compute.destroy()
 
     if export_failed:
         async with sessions.begin() as db:
@@ -2368,7 +2463,7 @@ async def _hibernate_single_lease(
 async def hibernate_expired_sandboxes(
     sessions: async_sessionmaker[AsyncSession],
     *,
-    backend: SandboxBackend,
+    backend: ComputeBackend,
     settings: AppSettings,
     limit: int = 32,
 ) -> dict[str, int]:
@@ -2436,7 +2531,7 @@ async def hibernate_expired_sandboxes(
 async def reconcile_orphan_sandboxes(
     sessions: async_sessionmaker[AsyncSession],
     *,
-    backend: SandboxBackend,
+    backend: ComputeBackend,
     settings: AppSettings,
 ) -> dict[str, int]:
     """控制面对账 GC：以最新账本核对资源身份，先取条件回收权再在事务外幂等销毁并结算。"""
@@ -2733,7 +2828,7 @@ async def destroy_scope_sandbox(
     *,
     owner_id: int,
     session_id: str | None = None,
-    backend: SandboxBackend | None = None,
+    backend: ComputeBackend | None = None,
     settings: AppSettings | None = None,
 ) -> None:
     if not session_id:
@@ -2780,19 +2875,22 @@ async def destroy_scope_sandbox(
     ws_dir_root = active_settings.code_sandbox.workspace_dir.strip()
     for lease_scope_key, sandbox_id, snapshot_key in destroyed_targets:
         if sandbox_id:
-            inst = None
+            compute = None
             with suppress(Exception):
-                inst = await active_backend.connect_session_sandbox(sandbox_id)
-            if inst is not None:
+                compute = await active_backend.connect(sandbox_id)
+            if compute is not None:
                 if persistent_ws_volumes:
                     with suppress(Exception):
-                        await inst.exec_bash(
-                            "rm -rf /workspace/* /workspace/.[!.]* /workspace/..?*",
-                            cwd="/workspace",
-                            timeout_seconds=15,
+                        await compute.execute(
+                            ComputeExecRequest(
+                                language="bash",
+                                source="rm -rf /workspace/* /workspace/.[!.]* /workspace/..?*",
+                                cwd="/workspace",
+                                timeout_seconds=15,
+                            )
                         )
                 with suppress(Exception):
-                    await inst.destroy()
+                    await compute.destroy()
         if ws_dir_root:
             ws_dir = Path(ws_dir_root).expanduser() / scope_workspace_subpath(lease_scope_key)
             if ws_dir.is_dir() and not ws_dir.is_symlink():
@@ -2970,8 +3068,10 @@ __all__ = [
     "SandboxSessionManager",
     "SandboxSkillMount",
     "destroy_scope_sandbox",
+    "freeze_sandbox_registries",
     "get_shared_sandbox_backend",
     "hibernate_expired_sandboxes",
+    "is_sandbox_registries_frozen",
     "prune_local_tool_directories",
     "reconcile_orphan_sandboxes",
     "register_referenced_skill_hash_loader",
@@ -2981,4 +3081,5 @@ __all__ = [
     "resolve_default_sandbox_backend",
     "resolve_sandbox_scope",
     "shutdown_shared_sandbox_backend",
+    "unfreeze_sandbox_registries",
 ]

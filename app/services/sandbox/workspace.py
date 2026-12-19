@@ -40,9 +40,10 @@ from app.services.artifacts.blob import open_blob_stream, read_blob
 from app.services.sandbox.contract import (
     MAX_WORKSPACE_TEXT_BYTES,
     BackendCapabilities,
+    ComputeExecRequest,
+    IsolatedWorkspaceCommitResult,
     MountPlan,
     SandboxFileEntry,
-    SandboxInstance,
     SandboxSkillMount,
     WorkspaceCommitResult,
     normalize_input_relpath,
@@ -53,7 +54,9 @@ from app.services.sandbox.contract import (
 from app.services.sandbox.sessions import ManagedSandboxHandle, SandboxSessionManager, resolve_sandbox_scope
 from app.services.sandbox.storage import (
     LocalPosixWorkspaceStorage,
+    StorageRoot,
     WorkspacePathLockRegistry,
+    WorkspaceStorage,
     list_local_skill_dir_sync,
     open_local_skill_file_sync,
     stat_local_skill_entry_sync,
@@ -66,9 +69,26 @@ VirtualRoot = Literal["root", "workspace", "input", "skills"]
 AuthorityLevel = Literal["operator", "user", "none"]
 SkillAuthorityLoader = Callable[[AsyncSession, AgentRun], Awaitable[Mapping[str, AuthorityLevel]]]
 _SKILL_AUTHORITY_LOADER: SkillAuthorityLoader | None = None
+_WORKSPACE_REGISTRIES_FROZEN: bool = False
+
+
+def freeze_workspace_registries() -> None:
+    global _WORKSPACE_REGISTRIES_FROZEN
+    _WORKSPACE_REGISTRIES_FROZEN = True
+
+
+def unfreeze_workspace_registries() -> None:
+    global _WORKSPACE_REGISTRIES_FROZEN
+    _WORKSPACE_REGISTRIES_FROZEN = False
+
+
+def is_workspace_registries_frozen() -> bool:
+    return _WORKSPACE_REGISTRIES_FROZEN
 
 
 def register_skill_authority_loader(loader: SkillAuthorityLoader) -> None:
+    if _WORKSPACE_REGISTRIES_FROZEN:
+        raise RuntimeError("workspace registries are frozen")
     global _SKILL_AUTHORITY_LOADER
     _SKILL_AUTHORITY_LOADER = loader
 
@@ -214,7 +234,7 @@ class SandboxWorkspaceBackend(
     @property
     def local_workspace_dir(self) -> Path | None:
         if self._cached_handle is not None:
-            ws_dir = getattr(self._cached_handle.instance, "workspace_dir", None)
+            ws_dir = self._cached_handle.storage.workspace_dir
             if isinstance(ws_dir, Path):
                 return ws_dir
         resolver = getattr(self._manager.backend, "resolve_workspace_host_dir", None)
@@ -309,8 +329,8 @@ class SandboxWorkspaceBackend(
             self._recorded_output_paths.update(result.output_paths)
             await self._mark_storage_touched(commit_result=result)
             return result
-        instance = await self._instance()
-        entries = await instance.list_files()
+        handle = await self._acquire_handle()
+        entries = await handle.storage.list_entries("workspace")
         digest = hashlib.sha256()
         outputs: list[str] = []
         for entry in sorted(entries, key=lambda item: item.path):
@@ -325,10 +345,34 @@ class SandboxWorkspaceBackend(
             node_id=self._mount_plan.node_affinity,
         )
 
-    async def sync_isolated_to_parent(self, sessions: async_sessionmaker[AsyncSession] | None = None) -> None:
-        sync_fn = getattr(self._manager, "sync_isolated_run_to_parent", None)
-        if callable(sync_fn):
-            await sync_fn(self._run, sessions=sessions or self._sessions, settings=self._settings)
+    async def commit_isolated_outputs(
+        self,
+        sessions: async_sessionmaker[AsyncSession] | None = None,
+        *,
+        declared_output_paths: Sequence[str] | None = None,
+        conflict_policy: Literal["save_conflict_copy", "reject"] = "save_conflict_copy",
+        expected_parent_base_version: int | None = None,
+        require_completed: bool = False,
+    ) -> IsolatedWorkspaceCommitResult | None:
+        parent_run_id = getattr(self._run, "parent_run_id", None)
+        if not parent_run_id:
+            return None
+        commit_fn = getattr(self._manager, "commit_isolated_workspace_outputs", None)
+        if not callable(commit_fn):
+            return None
+        active_sessions = sessions or self._sessions
+        if active_sessions is None:
+            return None
+        return await commit_fn(
+            self._run.id,
+            parent_run_id,
+            sessions=active_sessions,
+            declared_output_paths=declared_output_paths,
+            conflict_policy=conflict_policy,
+            expected_parent_base_version=expected_parent_base_version,
+            require_completed=require_completed,
+            settings=self._settings,
+        )
 
     async def _resolve_virtual_inputs(self) -> dict[str, Any] | None:
         if self._sessions is None:
@@ -360,7 +404,7 @@ class SandboxWorkspaceBackend(
             return resolved
         return None
 
-    async def _instance(self) -> SandboxInstance:
+    async def _acquire_handle(self) -> ManagedSandboxHandle:
         now_mono = time.monotonic()
         skill_rev = self._manager.run_skill_revision(self._run.id)
         if (
@@ -369,7 +413,7 @@ class SandboxWorkspaceBackend(
             and (now_mono - self._cached_at) < _HANDLE_CACHE_TTL_SECONDS
             and skill_rev == self._cached_skill_revision
         ):
-            return self._cached_handle.instance
+            return self._cached_handle
         handle = await self._manager.acquire_for_run(
             self._sessions,
             self._run,
@@ -380,20 +424,20 @@ class SandboxWorkspaceBackend(
         self._cached_handle = handle
         self._cached_at = time.monotonic()
         self._cached_skill_revision = self._manager.run_skill_revision(self._run.id)
-        return handle.instance
+        return handle
 
-    async def _entries_for(self, instance: SandboxInstance, root: VirtualRoot) -> list[SandboxFileEntry]:
-        if root == "workspace":
-            return await instance.list_files()
-        if root == "input":
-            return await instance.list_input_files()
-        if root == "skills":
-            return await instance.list_skill_files()
+    async def _remote_storage(self) -> WorkspaceStorage:
+        return (await self._acquire_handle()).storage
+
+    async def _entries_for(self, storage: WorkspaceStorage, root: VirtualRoot) -> list[SandboxFileEntry]:
+        if root in ("workspace", "input", "skills"):
+            return await storage.list_entries(root)
         return []
 
-    def _local_dir_exists(self, instance: SandboxInstance, root: VirtualRoot, rel: str) -> bool:
-        attr = "workspace_dir" if root == "workspace" else "inputs_dir" if root == "input" else "skills_dir"
-        base = getattr(instance, attr, None)
+    def _local_dir_exists(self, storage: WorkspaceStorage, root: VirtualRoot, rel: str) -> bool:
+        if root != "workspace":
+            return False
+        base = storage.workspace_dir
         if not isinstance(base, Path):
             return False
         candidate = base / rel if rel else base
@@ -405,15 +449,12 @@ class SandboxWorkspaceBackend(
             raw = f"/workspace/{raw}"
         return posixpath.normpath(raw)
 
-    async def _stat_via_instance(self, instance: SandboxInstance, root: VirtualRoot, rel: str) -> tuple[bool, int | None] | None:
-        stat_fn = getattr(instance, "stat_entry", None)
-        if callable(stat_fn):
-            try:
-                return await stat_fn(root, rel)
-            except Exception:
-                self._invalidate_handle_cache()
-                raise
-        return None
+    async def _stat_via_storage(self, storage: WorkspaceStorage, root: StorageRoot, rel: str) -> tuple[bool, int | None] | None:
+        try:
+            return await storage.stat_entry(root, rel)
+        except Exception:
+            self._invalidate_handle_cache()
+            raise
 
     async def _read_virtual_input_bytes(self, rel: str, art: Any, *, max_bytes: int | None = None) -> bytes:
         limit = self._settings.code_sandbox.max_input_bytes
@@ -522,16 +563,16 @@ class SandboxWorkspaceBackend(
                 if mount is None and not self._has_active_compute_sandbox():
                     return False
 
-        instance = await self._instance()
-        if callable(getattr(instance, "stat_entry", None)):
-            if await self._stat_via_instance(instance, root, rel) is not None:
+        remote = await self._remote_storage()
+        if callable(getattr(remote, "stat_entry", None)):
+            if await self._stat_via_storage(remote, root, rel) is not None:
                 return True
-            return self._local_dir_exists(instance, root, rel)
-        entries = await self._entries_for(instance, root)
+            return self._local_dir_exists(remote, root, rel)
+        entries = await self._entries_for(remote, root)
         prefix = f"{rel}/"
         if any(e.path == rel or e.path.startswith(prefix) for e in entries):
             return True
-        return self._local_dir_exists(instance, root, rel)
+        return self._local_dir_exists(remote, root, rel)
 
     async def stat(self, path: str) -> FileEntry:
         try:
@@ -581,9 +622,9 @@ class SandboxWorkspaceBackend(
                 if mount is None and not self._has_active_compute_sandbox():
                     raise FileNotFoundError(path)
 
-        instance = await self._instance()
-        if callable(getattr(instance, "stat_entry", None)):
-            direct = await self._stat_via_instance(instance, root, rel)
+        remote = await self._remote_storage()
+        if callable(getattr(remote, "stat_entry", None)):
+            direct = await self._stat_via_storage(remote, root, rel)
             if direct is not None:
                 is_dir, size = direct
                 return FileEntry(
@@ -592,10 +633,10 @@ class SandboxWorkspaceBackend(
                     is_dir=is_dir,
                     size=None if is_dir else size,
                 )
-            if (root == "workspace" and rel in self._known_dirs) or self._local_dir_exists(instance, root, rel):
+            if (root == "workspace" and rel in self._known_dirs) or self._local_dir_exists(remote, root, rel):
                 return FileEntry(name=PurePosixPath(rel).name, path=f"/{root}/{rel}", is_dir=True, size=None)
             raise FileNotFoundError(path)
-        entries = await self._entries_for(instance, root)
+        entries = await self._entries_for(remote, root)
         for entry in entries:
             if entry.path == rel:
                 return FileEntry(
@@ -605,7 +646,7 @@ class SandboxWorkspaceBackend(
                     size=entry.byte_size,
                 )
         prefix = f"{rel}/"
-        if (root == "workspace" and rel in self._known_dirs) or any(e.path.startswith(prefix) for e in entries) or self._local_dir_exists(instance, root, rel):
+        if (root == "workspace" and rel in self._known_dirs) or any(e.path.startswith(prefix) for e in entries) or self._local_dir_exists(remote, root, rel):
             return FileEntry(name=PurePosixPath(rel).name, path=f"/{root}/{rel}", is_dir=True, size=None)
         raise FileNotFoundError(path)
 
@@ -670,8 +711,8 @@ class SandboxWorkspaceBackend(
                     if mount is None and not self._has_active_compute_sandbox():
                         raise FileNotFoundError(path)
 
-        instance = await self._instance()
-        entries = await self._entries_for(instance, root)
+        remote = await self._remote_storage()
+        entries = await self._entries_for(remote, root)
         prefix = f"{rel}/" if rel else ""
         if rel:
             if any(e.path == rel for e in entries):
@@ -679,7 +720,7 @@ class SandboxWorkspaceBackend(
             has_children = (
                 any(e.path.startswith(prefix) for e in entries)
                 or (root == "workspace" and rel in self._known_dirs)
-                or self._local_dir_exists(instance, root, rel)
+                or self._local_dir_exists(remote, root, rel)
             )
             if not has_children:
                 raise FileNotFoundError(path)
@@ -746,12 +787,8 @@ class SandboxWorkspaceBackend(
                 if mount is None and not self._has_active_compute_sandbox():
                     raise FileNotFoundError(path)
 
-        instance = await self._instance()
-        if root == "input":
-            return await instance.read_input_file(rel)
-        if root == "skills":
-            return await instance.read_skill_file(rel)
-        return await instance.read_file(rel)
+        remote = await self._remote_storage()
+        return await remote.read_bytes(rel, root=root)
 
     @asynccontextmanager
     async def open_readable_file(
@@ -812,22 +849,10 @@ class SandboxWorkspaceBackend(
                 if mount is None and not self._has_active_compute_sandbox():
                     raise FileNotFoundError(path)
 
-        instance = await self._instance()
+        remote = await self._remote_storage()
         tmp_path = await asyncio.to_thread(_create_temp_read_file, Path(rel).suffix)
         try:
-            copy_fn = getattr(instance, "copy_file_to_local", None)
-            if root == "workspace" and callable(copy_fn):
-                await copy_fn(rel, tmp_path, max_bytes=max_bytes)
-            else:
-                if root == "input":
-                    data = await instance.read_input_file(rel)
-                elif root == "skills":
-                    data = await instance.read_skill_file(rel)
-                else:
-                    data = await instance.read_file(rel)
-                if max_bytes is not None and len(data) > max_bytes:
-                    raise ValueError(f"工作区文件超过大小上限（{max_bytes} B）：{rel}")
-                await asyncio.to_thread(tmp_path.write_bytes, data)
+            await remote.copy_file_to_local(rel, tmp_path, root=root, max_bytes=max_bytes)
             yield tmp_path
         finally:
             await asyncio.to_thread(tmp_path.unlink, missing_ok=True)
@@ -850,8 +875,8 @@ class SandboxWorkspaceBackend(
             await storage.write_bytes(rel, data, expected_base_version=expected_base_version)
             await self._mark_storage_touched()
         else:
-            instance = await self._instance()
-            await instance.write_file(rel, data, append=False)
+            remote = await self._remote_storage()
+            await remote.write_bytes(rel, data, append=False, expected_base_version=expected_base_version)
         if rel.startswith("output/"):
             self._recorded_output_paths.add(rel)
         if "/" in rel:
@@ -879,12 +904,8 @@ class SandboxWorkspaceBackend(
             await self._mark_storage_touched()
             return
 
-        instance = await self._instance()
-        ws_dir = getattr(instance, "workspace_dir", None)
-        if isinstance(ws_dir, Path) and self._manager.backend.backend_name == "bwrap":
-            await asyncio.to_thread((ws_dir / rel).mkdir, mode=0o755, parents=True, exist_ok=True)
-        else:
-            await instance.exec_bash(f"mkdir -p -- {shlex.quote(f'/workspace/{rel}')}", cwd="/workspace", timeout_seconds=10)
+        remote = await self._remote_storage()
+        await remote.make_dir(rel)
 
     async def remove(self, path: str, *, expected_base_version: int | None = None) -> None:
         root, rel = parse_sandbox_virtual_path(path)
@@ -906,19 +927,19 @@ class SandboxWorkspaceBackend(
             self._recorded_output_paths = {p for p in self._recorded_output_paths if p != rel and not p.startswith(prefix)}
             return
 
-        instance = await self._instance()
+        remote = await self._remote_storage()
         try:
-            await instance.delete_file(rel)
+            await remote.delete_file(rel, expected_base_version=expected_base_version)
             self._recorded_output_paths.discard(rel)
             return
         except (FileNotFoundError, ValueError):
-            entries = await instance.list_files()
+            entries = await remote.list_entries("workspace")
             prefix = f"{rel}/"
             nested = [e.path for e in entries if e.path.startswith(prefix)]
-            if not nested and rel not in self._known_dirs and not self._local_dir_exists(instance, "workspace", rel):
+            if not nested and rel not in self._known_dirs and not self._local_dir_exists(remote, "workspace", rel):
                 raise FileNotFoundError(path) from None
             for child in nested:
-                await instance.delete_file(child)
+                await remote.delete_file(child)
             self._known_dirs = {d for d in self._known_dirs if d != rel and not d.startswith(prefix)}
             self._recorded_output_paths = {p for p in self._recorded_output_paths if p != rel and not p.startswith(prefix)}
 
@@ -946,8 +967,8 @@ class SandboxWorkspaceBackend(
             await storage.move(src_rel, dst_rel, overwrite=overwrite, expected_base_version=expected_base_version)
             await self._mark_storage_touched()
         else:
-            instance = await self._instance()
-            await instance.move_file(src_rel, dst_rel, overwrite=overwrite)
+            remote = await self._remote_storage()
+            await remote.move_file(src_rel, dst_rel, overwrite=overwrite, expected_base_version=expected_base_version)
         self._recorded_output_paths.discard(src_rel)
         if dst_rel.startswith("output/"):
             self._recorded_output_paths.add(dst_rel)
@@ -987,13 +1008,16 @@ class SandboxWorkspaceBackend(
         sandbox_cap = max(1, int(self._settings.code_sandbox.timeout_seconds))
         max_timeout = min(max(1, int(run_timeout)), sandbox_cap) if isinstance(run_timeout, int) and run_timeout > 0 else sandbox_cap
         eff_timeout = min(max(1, int(timeout)), max_timeout) if timeout is not None else max_timeout
-        instance = await self._instance()
+        handle = await self._acquire_handle()
         try:
-            res = await instance.exec_bash(
-                cmdline,
-                cwd=safe_cwd,
-                timeout_seconds=eff_timeout,
-                env=dict(env) if env else None,
+            res = await handle.compute.execute(
+                ComputeExecRequest(
+                    language="bash",
+                    source=cmdline,
+                    cwd=safe_cwd,
+                    timeout_seconds=eff_timeout,
+                    env=dict(env) if env else None,
+                )
             )
         except TimeoutError as exc:
             partial_stdout = str(getattr(exc, "stdout", "") or "")
@@ -1108,9 +1132,24 @@ class SandboxWorkspaceCapability(AbstractCapability[Any]):
             return 0
         return await self._backend.committed_version()
 
-    async def sync_isolated_to_parent(self, sessions: async_sessionmaker[AsyncSession] | None = None) -> None:
-        if self._backend is not None:
-            await self._backend.sync_isolated_to_parent(sessions)
+    async def commit_isolated_outputs(
+        self,
+        sessions: async_sessionmaker[AsyncSession] | None = None,
+        *,
+        declared_output_paths: Sequence[str] | None = None,
+        conflict_policy: Literal["save_conflict_copy", "reject"] = "save_conflict_copy",
+        expected_parent_base_version: int | None = None,
+        require_completed: bool = False,
+    ) -> IsolatedWorkspaceCommitResult | None:
+        if self._backend is None:
+            return None
+        return await self._backend.commit_isolated_outputs(
+            sessions,
+            declared_output_paths=declared_output_paths,
+            conflict_policy=conflict_policy,
+            expected_parent_base_version=expected_parent_base_version,
+            require_completed=require_completed,
+        )
 
     @asynccontextmanager
     async def open_readable_file(

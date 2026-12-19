@@ -64,29 +64,47 @@ def _make_sample_tar(filename: str, content: bytes) -> bytes:
 
 
 class _FakeRemoteInstance:
-    def __init__(self, sandbox_id: str, *, export_bytes: bytes | None = None, fail_export: bool = False) -> None:
-        self.sandbox_id = sandbox_id
+    def __init__(self, instance_id: str, *, export_bytes: bytes | None = None, fail_export: bool = False) -> None:
+        self.instance_id = instance_id
         self.export_bytes = export_bytes
         self.fail_export = fail_export
         self.destroyed = False
         self.exported_calls = 0
 
-    async def export_workspace_tar(self) -> bytes:
-        self.exported_calls += 1
-        if self.fail_export:
-            raise RuntimeError("remote export timeout")
-        return self.export_bytes or b""
+    async def execute(self, request: Any) -> Any:
+        del request
+        raise NotImplementedError
+
+    async def cancel(self, execution_id: str | None = None) -> bool:
+        del execution_id
+        return False
+
+    async def inspect(self) -> Any:
+        from app.services.sandbox.contract import ComputeInstanceStatus
+
+        return ComputeInstanceStatus(self.instance_id, "opensandbox", "stopped" if self.destroyed else "running")
 
     async def destroy(self) -> None:
         self.destroyed = True
 
-    async def close(self) -> None:
-        return None
+
+class _FakeRemoteStorage:
+    workspace_dir: Path | None = None
+
+    def __init__(self, inst: _FakeRemoteInstance) -> None:
+        self._inst = inst
+
+    async def export_snapshot_tar(self) -> bytes:
+        self._inst.exported_calls += 1
+        if self._inst.fail_export:
+            raise RuntimeError("remote export timeout")
+        return self._inst.export_bytes or b""
 
 
 class _FakeRemoteBackend:
     backend_name = "opensandbox"
     supports_persistent_workspace_volumes = False
+    supports_background_commands = True
     capabilities = BackendCapabilities(
         backend_name="opensandbox",
         supports_readonly_workspace=True,
@@ -102,8 +120,12 @@ class _FakeRemoteBackend:
     def __init__(self, instances: dict[str, _FakeRemoteInstance]) -> None:
         self._instances = instances
 
-    async def connect_session_sandbox(self, sandbox_id: str) -> Any:
-        return self._instances.get(sandbox_id)
+    async def connect(self, instance_id: str) -> Any:
+        return self._instances.get(instance_id)
+
+    def open_workspace_storage(self, instance: _FakeRemoteInstance, *, scope_key: str | None = None, lock_registry: Any = None) -> Any:
+        del scope_key, lock_registry
+        return _FakeRemoteStorage(instance)
 
 
 class _FakeLocalVolumeBackend:

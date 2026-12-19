@@ -35,14 +35,15 @@ from app.services.runs.lifecycle import claim_run, complete_run, create_run, att
 from app.services.sandbox.contract import (
     MAX_WORKSPACE_BYTES,
     MAX_WORKSPACE_FILES,
+    ComputeInstanceStatus,
     SandboxExecResult,
-    SandboxResourceSpec,
     SandboxSkillMount,
     WorkspaceUnrecoverableError,
     build_safe_tar_gz,
     extract_safe_tar_gz,
+    resolve_mount_plan,
 )
-from app.services.sandbox.opensandbox import OpenSandboxBackend, OpenSandboxInstance
+from app.services.sandbox.opensandbox import OpenSandboxBackend, _OpenSandboxRemoteWorkspaceStorage
 import app.services.sandbox.sessions as sandbox_sessions_module
 from app.services.sandbox.sessions import (
     SandboxExecutionError,
@@ -64,57 +65,54 @@ from tests.support.sandbox import InMemorySandboxFiles
 from tests.support.v2 import create_test_sqlite_engine
 
 
-class _InMemorySandboxInstance(InMemorySandboxFiles):
-    def __init__(self, sandbox_id: str, provider_registry: dict[str, "_InMemorySandboxInstance"]) -> None:
-        super().__init__()
-        self.sandbox_id = sandbox_id
+class _InMemoryComputeInstance:
+    def __init__(
+        self,
+        instance_id: str,
+        provider_registry: dict[str, "_InMemoryComputeInstance"],
+        storage: InMemorySandboxFiles,
+    ) -> None:
+        self.instance_id = instance_id
+        self._storage = storage
         self.py_ns: dict[str, object] = {}
         self.destroyed = False
         self.renewed_count = 0
         self._registry = provider_registry
 
-    async def exec_python(self, code: str, *, timeout_seconds: int) -> SandboxExecResult:
-        del timeout_seconds
-        stdout_lines: list[str] = []
+    async def execute(self, request) -> SandboxExecResult:
+        if request.language == "python":
+            stdout_lines: list[str] = []
 
-        def fake_print(*args: object) -> None:
-            stdout_lines.append(" ".join(str(a) for a in args))
+            def fake_print(*args: object) -> None:
+                stdout_lines.append(" ".join(str(a) for a in args))
 
-        def write_ws(rel: str, text: str) -> None:
-            self.files[rel] = text.encode("utf-8")
+            def write_ws(rel: str, text: str) -> None:
+                self._storage.files[rel] = text.encode("utf-8")
 
-        def read_ws(rel: str) -> str:
-            return self.files[rel].decode("utf-8")
+            def read_ws(rel: str) -> str:
+                return self._storage.files[rel].decode("utf-8")
 
-        self.py_ns["print"] = fake_print
-        self.py_ns["write_ws"] = write_ws
-        self.py_ns["read_ws"] = read_ws
-        exec(compile(code, "<test-python>", "exec"), self.py_ns, self.py_ns)
-        return SandboxExecResult(
-            exit_code=0,
-            stdout="\n".join(stdout_lines),
-            stderr="",
-            stdout_truncated=False,
-            stderr_truncated=False,
-            duration_ms=5,
-        )
+            self.py_ns["print"] = fake_print
+            self.py_ns["write_ws"] = write_ws
+            self.py_ns["read_ws"] = read_ws
+            exec(compile(request.source, "<test-python>", "exec"), self.py_ns, self.py_ns)
+            return SandboxExecResult(
+                exit_code=0,
+                stdout="\n".join(stdout_lines),
+                stderr="",
+                stdout_truncated=False,
+                stderr_truncated=False,
+                duration_ms=5,
+            )
 
-    async def exec_bash(
-        self,
-        command: str,
-        *,
-        cwd: str = "/workspace",
-        timeout_seconds: int,
-        env: dict[str, str] | None = None,
-    ) -> SandboxExecResult:
-        del cwd, timeout_seconds, env
+        command = request.source
         if command.startswith("WRITE_WS:"):
             _, rel, text = command.split(":", 2)
-            self.files[rel] = text.encode("utf-8")
+            self._storage.files[rel] = text.encode("utf-8")
             stdout = f"wrote {rel}"
         elif command.startswith("CAT:"):
             rel = command.split(":", 1)[1].strip()
-            stdout = self.files[rel].decode("utf-8")
+            stdout = self._storage.files[rel].decode("utf-8")
         else:
             stdout = f"ran:{command}"
         return SandboxExecResult(
@@ -126,39 +124,25 @@ class _InMemorySandboxInstance(InMemorySandboxFiles):
             duration_ms=4,
         )
 
-    async def delete_file(self, rel_path: str) -> None:
-        if rel_path not in self.files:
-            raise FileNotFoundError(rel_path)
-        del self.files[rel_path]
+    async def cancel(self, execution_id: str | None = None) -> bool:
+        del execution_id
+        return False
 
-    async def move_file(self, src_rel_path: str, dst_rel_path: str, *, overwrite: bool = False) -> int:
-        if src_rel_path not in self.files:
-            raise FileNotFoundError(src_rel_path)
-        if dst_rel_path in self.files and not overwrite:
-            raise ValueError(f"目标文件已存在：{dst_rel_path}")
-        self.files[dst_rel_path] = self.files.pop(src_rel_path)
-        return len(self.files[dst_rel_path])
-
-    async def export_workspace_tar(self) -> bytes:
-        return build_safe_tar_gz(dict(self.files))
-
-    async def import_workspace_tar(self, archive: bytes) -> None:
-        self.files.update(extract_safe_tar_gz(archive))
-
-    async def renew(self, ttl_seconds: int) -> None:
-        del ttl_seconds
-        self.renewed_count += 1
+    async def inspect(self) -> ComputeInstanceStatus:
+        return ComputeInstanceStatus(self.instance_id, "opensandbox", "stopped" if self.destroyed else "running")
 
     async def destroy(self) -> None:
         self.destroyed = True
-        self._registry.pop(self.sandbox_id, None)
+        self._registry.pop(self.instance_id, None)
 
 
 class _InMemorySandboxBackend:
     backend_name = "opensandbox"
+    supports_background_commands = True
 
     def __init__(self) -> None:
-        self.instances: dict[str, _InMemorySandboxInstance] = {}
+        self.instances: dict[str, _InMemoryComputeInstance] = {}
+        self.storages: dict[str, InMemorySandboxFiles] = {}
         self.created_ids: list[str] = []
 
     @property
@@ -177,31 +161,29 @@ class _InMemorySandboxBackend:
             supports_resource_limits=True,
         )
 
-    async def create_session_sandbox(
-        self,
-        *,
-        scope_key: str,
-        ttl_seconds: int,
-        skill_mounts=(),
-        resource_spec: SandboxResourceSpec | None = None,
-        lease_id: int | None = None,
-        workspace_readonly: bool = False,
-        workspace_source_scope_key: str | None = None,
-        mount_plan=None,
-        **_extra,
-    ) -> _InMemorySandboxInstance:
-        del scope_key, ttl_seconds, skill_mounts, resource_spec, lease_id, workspace_readonly, workspace_source_scope_key, mount_plan, _extra
+    async def provision(self, mount_plan, identity=None, *, ttl_seconds: int = 1800) -> _InMemoryComputeInstance:
+        del mount_plan, identity, ttl_seconds
         sid = f"sbx-{len(self.created_ids) + 1}"
-        inst = _InMemorySandboxInstance(sid, self.instances)
+        storage = InMemorySandboxFiles()
+        inst = _InMemoryComputeInstance(sid, self.instances, storage)
         self.instances[sid] = inst
+        self.storages[sid] = storage
         self.created_ids.append(sid)
         return inst
 
-    async def connect_session_sandbox(self, sandbox_id: str) -> _InMemorySandboxInstance | None:
-        inst = self.instances.get(sandbox_id)
+    async def connect(self, instance_id: str) -> _InMemoryComputeInstance | None:
+        inst = self.instances.get(instance_id)
         if inst is None or inst.destroyed:
             return None
         return inst
+
+    def open_workspace_storage(self, instance: _InMemoryComputeInstance, *, scope_key=None, lock_registry=None) -> InMemorySandboxFiles:
+        del scope_key, lock_registry
+        return self.storages[instance.instance_id]
+
+    async def renew_instance(self, instance: _InMemoryComputeInstance, ttl_seconds: int) -> None:
+        del ttl_seconds
+        instance.renewed_count += 1
 
     async def aclose(self) -> None:
         for inst in list(self.instances.values()):
@@ -442,7 +424,7 @@ async def test_opensandbox_connect_distinguishes_missing_vs_transient_error(monk
         raise SandboxApiException("not found", status_code=404)
 
     monkeypatch.setattr("app.services.sandbox.opensandbox.Sandbox.connect", _raise_404)
-    assert await provider.connect_session_sandbox("sbx-gone") is None
+    assert await provider.connect("sbx-gone") is None
 
     async def _raise_503(*args, **kwargs):
         del args, kwargs
@@ -450,7 +432,7 @@ async def test_opensandbox_connect_distinguishes_missing_vs_transient_error(monk
 
     monkeypatch.setattr("app.services.sandbox.opensandbox.Sandbox.connect", _raise_503)
     with pytest.raises(SandboxExecutionError):
-        await provider.connect_session_sandbox("sbx-blip")
+        await provider.connect("sbx-blip")
 
 
 @pytest.mark.anyio
@@ -478,13 +460,13 @@ async def test_sandbox_manager_caches_run_handle_and_throttles_renew(tmp_path: P
         h2 = await manager.acquire_for_run(sessions, claimed, settings)
         assert h1 is h2
         assert len(backend.created_ids) == 1
-        assert backend.instances[h1.instance.sandbox_id].renewed_count == 0
+        assert backend.instances[h1.compute.instance_id].renewed_count == 0
 
         await manager.close_run(claimed.id)
         h3 = await manager.acquire_for_run(sessions, claimed, settings)
         assert h3 is not h1
-        assert h3.instance.sandbox_id == h1.instance.sandbox_id
-        assert backend.instances[h1.instance.sandbox_id].renewed_count == 1
+        assert h3.compute.instance_id == h1.compute.instance_id
+        assert backend.instances[h1.compute.instance_id].renewed_count == 1
     finally:
         await manager.aclose()
         await engine.dispose()
@@ -541,18 +523,18 @@ async def test_hibernate_cas_state_and_scope_lock_refcount_cleanup(tmp_path: Pat
 
         handle = await manager.acquire_for_run(sessions, claimed, settings)
         assert manager._scope_locks == {}
-        await handle.instance.write_file("memo.txt", b"persist-me")
+        await handle.storage.write_bytes("memo.txt", b"persist-me")
 
-        orig_export = handle.instance.export_workspace_tar
+        orig_export_file = handle.storage.export_snapshot_tar_to_file
 
-        async def _spy_export() -> bytes:
+        async def _spy_export_file(dest: Path) -> int:
             async with sessions() as db:
                 row = await db.get(SandboxLease, handle.lease_id)
                 assert row is not None
                 observed_states_during_export.append(row.state.value if hasattr(row.state, "value") else str(row.state))
-            return await orig_export()
+            return await orig_export_file(dest)
 
-        handle.instance.export_workspace_tar = _spy_export  # type: ignore[method-assign]
+        handle.storage.export_snapshot_tar_to_file = _spy_export_file  # type: ignore[method-assign]
 
         async with sessions.begin() as db:
             db_run = await db.get(AgentRun, claimed.id)
@@ -640,7 +622,15 @@ async def test_hibernate_recovers_stale_hibernating_and_protects_active_non_sess
             claimed = await claim_run(db, run.id)
 
         handle = await manager.acquire_for_run(sessions, claimed, settings)
-        stale_inst = await backend.create_session_sandbox(scope_key="u1:session:stale-hib", ttl_seconds=60)
+        stale_plan = resolve_mount_plan(
+            tenant_id=1,
+            scope_key="u1:session:stale-hib",
+            workspace_mode="shared",
+            settings=settings.code_sandbox,
+            backend_capabilities=backend.capabilities,
+        )
+        stale_inst = await backend.provision(stale_plan, ttl_seconds=60)
+        await backend.open_workspace_storage(stale_inst).write_bytes("stale.txt", b"stale-data")
         async with sessions.begin() as db:
             lease = await db.get(SandboxLease, handle.lease_id)
             assert lease is not None
@@ -651,7 +641,7 @@ async def test_hibernate_recovers_stale_hibernating_and_protects_active_non_sess
                 owner_id=1,
                 session_id="s-stale",
                 provider="opensandbox",
-                sandbox_id=stale_inst.sandbox_id,
+                sandbox_id=stale_inst.instance_id,
                 state=SandboxLeaseState.HIBERNATING,
                 snapshot_storage_key="keep-old-snap",
                 update_time=shanghai_now(naive=True) - timedelta(minutes=10),
@@ -705,10 +695,10 @@ async def test_hibernate_preserves_active_container_when_export_fails(tmp_path: 
 
         handle = await manager.acquire_for_run(sessions, claimed, settings)
 
-        async def _boom_export() -> bytes:
+        async def _boom_export_file(_dest: Path) -> int:
             raise RuntimeError("S3 unavailable")
 
-        handle.instance.export_workspace_tar = _boom_export  # type: ignore[method-assign]
+        handle.storage.export_snapshot_tar_to_file = _boom_export_file  # type: ignore[method-assign]
 
         async with sessions.begin() as db:
             db_run = await db.get(AgentRun, claimed.id)
@@ -721,13 +711,13 @@ async def test_hibernate_preserves_active_container_when_export_fails(tmp_path: 
         result = await hibernate_expired_sandboxes(sessions, backend=backend, settings=settings)
         assert result["export_failed"] == 1
         assert result["hibernated"] == 0
-        assert handle.instance.destroyed is False
+        assert handle.compute.destroyed is False
 
         async with sessions() as db:
             lease = await db.get(SandboxLease, handle.lease_id)
             assert lease is not None
             assert lease.state == SandboxLeaseState.ACTIVE
-            assert lease.sandbox_id == handle.instance.sandbox_id
+            assert lease.sandbox_id == handle.compute.instance_id
             assert lease.idle_expires_at is not None and lease.idle_expires_at > shanghai_now(naive=True)
     finally:
         await manager.aclose()
@@ -783,7 +773,7 @@ async def test_opensandbox_instance_streaming_tar_to_and_from_file(tmp_path: Pat
                 remote_files.pop(p, None)
 
     fake_sandbox = SimpleNamespace(id="sbx-stream-unit", files=_FakeFiles())
-    inst = OpenSandboxInstance(fake_sandbox, max_workspace_bytes=128, max_workspace_files=50)  # type: ignore[arg-type]
+    inst = _OpenSandboxRemoteWorkspaceStorage(fake_sandbox, max_workspace_bytes=128, max_workspace_files=50)  # type: ignore[arg-type]
 
     payload_archive = b"FAKE-TAR-GZ-STREAM-" * 5  # 95 bytes <= 128
 
@@ -805,7 +795,7 @@ async def test_opensandbox_instance_streaming_tar_to_and_from_file(tmp_path: Pat
     inst._run_fs_helper = _fake_run_fs_helper  # type: ignore[method-assign]
 
     dest = tmp_path / "exported.tar.gz"
-    total = await inst.export_workspace_tar_to_file(dest)
+    total = await inst.export_snapshot_tar_to_file(dest)
     assert total == len(payload_archive)
     assert dest.read_bytes() == payload_archive
     assert export_stream_closed == [True]
@@ -815,7 +805,7 @@ async def test_opensandbox_instance_streaming_tar_to_and_from_file(tmp_path: Pat
     # 超容量流式导出应中止并清理远端临时归档与关闭流
     payload_archive = b"X" * 200
     with pytest.raises(ValueError):
-        await inst.export_workspace_tar_to_file(tmp_path / "oversized.tar.gz")
+        await inst.export_snapshot_tar_to_file(tmp_path / "oversized.tar.gz")
     assert len(export_stream_closed) == 2
     assert len(deleted_paths) == 2 and not remote_files
 
@@ -823,27 +813,27 @@ async def test_opensandbox_instance_streaming_tar_to_and_from_file(tmp_path: Pat
     payload_archive = b"FAKE-TAR-GZ-STREAM-" * 5
     raise_on_read_stream = True
     with pytest.raises(SandboxExecutionError) as exc_info:
-        await inst.export_workspace_tar_to_file(tmp_path / "err.tar.gz")
+        await inst.export_snapshot_tar_to_file(tmp_path / "err.tar.gz")
     assert exc_info.value.failure_code == RunCallFailure.REMOTE_ERROR
     assert len(deleted_paths) == 3
     raise_on_read_stream = False
 
     # 导入：不存在或空文件直接返回，不调用 write_file 或 _run_fs_helper
     calls_before = len(helper_calls)
-    await inst.import_workspace_tar_from_file(tmp_path / "does-not-exist.tar.gz")
+    await inst.import_snapshot_tar_from_file(tmp_path / "does-not-exist.tar.gz")
     zero_file = tmp_path / "zero.tar.gz"
     zero_file.write_bytes(b"")
-    await inst.import_workspace_tar_from_file(zero_file)
+    await inst.import_snapshot_tar_from_file(zero_file)
     assert len(helper_calls) == calls_before
 
     # 导入：以二进制 IOBase 流式上传，并在关闭流后执行 import_tar，结束后清理远端 tmp
-    await inst.import_workspace_tar_from_file(dest)
+    await inst.import_snapshot_tar_from_file(dest)
     assert stream_closed_before_import_helper == [True]
     assert len(deleted_paths) == 4 and not remote_files
 
     raise_on_write_file = True
     with pytest.raises(SandboxExecutionError) as imp_exc:
-        await inst.import_workspace_tar_from_file(dest)
+        await inst.import_snapshot_tar_from_file(dest)
     assert imp_exc.value.failure_code == RunCallFailure.REMOTE_ERROR
     assert len(deleted_paths) == 5
 
@@ -854,7 +844,7 @@ async def test_sessions_streaming_hibernate_restore_and_rebuild_cleans_tmp_files
     monkeypatch: pytest.MonkeyPatch,
     fake_s3,
 ) -> None:
-    """sessions.py 对支持流式文件接口的实例优先走 /tmp 流式休眠/恢复/重建，并在 finally 确定性清理临时文件。"""
+    """sessions.py 对支持流式文件接口的存储适配器优先走 /tmp 流式休眠/恢复/重建，并在 finally 确定性清理临时文件。"""
     snap_tmp_dir = tmp_path / "snap-tmp"
     snap_tmp_dir.mkdir(parents=True, exist_ok=True)
     created_tmp_paths: list[Path] = []
@@ -867,49 +857,39 @@ async def test_sessions_streaming_hibernate_restore_and_rebuild_cleans_tmp_files
 
     monkeypatch.setattr(sandbox_sessions_module, "_new_snapshot_temp_path", _tracked_temp_path)
 
-    class _StreamingSandboxInstance(_InMemorySandboxInstance):
-        def __init__(self, sandbox_id: str, provider_registry: dict[str, _InMemorySandboxInstance]) -> None:
-            super().__init__(sandbox_id, provider_registry)
+    class _StreamingStorage(InMemorySandboxFiles):
+        def __init__(self) -> None:
+            super().__init__()
             self.export_file_calls = 0
             self.import_file_calls = 0
 
-        async def export_workspace_tar(self) -> bytes:
-            raise AssertionError("应优先调用 export_workspace_tar_to_file 而非整包内存导出")
+        async def export_snapshot_tar(self) -> bytes:
+            raise AssertionError("应优先调用 export_snapshot_tar_to_file 而非整包内存导出")
 
-        async def import_workspace_tar(self, archive: bytes) -> None:
+        async def import_snapshot_tar(self, archive: bytes) -> None:
             del archive
-            raise AssertionError("应优先调用 import_workspace_tar_from_file 而非整包内存导入")
+            raise AssertionError("应优先调用 import_snapshot_tar_from_file 而非整包内存导入")
 
-        async def export_workspace_tar_to_file(self, dest: Path) -> int:
+        async def export_snapshot_tar_to_file(self, dest: Path) -> int:
             self.export_file_calls += 1
             raw = build_safe_tar_gz(dict(self.files))
             dest.write_bytes(raw)
             return len(raw)
 
-        async def import_workspace_tar_from_file(self, src: Path) -> None:
+        async def import_snapshot_tar_from_file(self, src: Path) -> None:
             self.import_file_calls += 1
             self.files.update(extract_safe_tar_gz(src.read_bytes()))
 
     class _StreamingBackend(_InMemorySandboxBackend):
         supports_native_skill_mounts = True
 
-        async def create_session_sandbox(
-            self,
-            *,
-            scope_key: str,
-            ttl_seconds: int,
-            skill_mounts=(),
-            resource_spec: SandboxResourceSpec | None = None,
-            lease_id: int | None = None,
-            workspace_readonly: bool = False,
-            workspace_source_scope_key: str | None = None,
-            mount_plan=None,
-            **_extra,
-        ) -> _StreamingSandboxInstance:
-            del scope_key, ttl_seconds, skill_mounts, resource_spec, lease_id, workspace_readonly, workspace_source_scope_key, mount_plan, _extra
+        async def provision(self, mount_plan, identity=None, *, ttl_seconds: int = 1800) -> _InMemoryComputeInstance:
+            del mount_plan, identity, ttl_seconds
             sid = f"sbx-stream-{len(self.created_ids) + 1}"
-            inst = _StreamingSandboxInstance(sid, self.instances)
+            storage = _StreamingStorage()
+            inst = _InMemoryComputeInstance(sid, self.instances, storage)
             self.instances[sid] = inst
+            self.storages[sid] = storage
             self.created_ids.append(sid)
             return inst
 
@@ -930,7 +910,7 @@ async def test_sessions_streaming_hibernate_restore_and_rebuild_cleans_tmp_files
     try:
         run1 = await _new_claimed_run(sessions, "s-conv", "stream hibernate")
         h1 = await manager.acquire_for_run(sessions, run1, settings)
-        await h1.instance.write_file("report/summary.txt", b"streamed-content")
+        await h1.storage.write_bytes("report/summary.txt", b"streamed-content")
 
         # 1) 触发技能挂载变化，验证重建路径走流式文件导出/恢复并清理 /tmp
         current_mounts.append(
@@ -942,10 +922,10 @@ async def test_sessions_streaming_hibernate_restore_and_rebuild_cleans_tmp_files
             )
         )
         h1_rebuilt = await manager.acquire_for_run(sessions, run1, settings)
-        assert h1_rebuilt.instance.sandbox_id != h1.instance.sandbox_id
-        assert h1.instance.export_file_calls == 1  # type: ignore[attr-defined]
-        assert h1_rebuilt.instance.import_file_calls == 1  # type: ignore[attr-defined]
-        assert await h1_rebuilt.instance.read_file("report/summary.txt") == b"streamed-content"
+        assert h1_rebuilt.compute.instance_id != h1.compute.instance_id
+        assert h1.storage.export_file_calls == 1  # type: ignore[attr-defined]
+        assert h1_rebuilt.storage.import_file_calls == 1  # type: ignore[attr-defined]
+        assert await h1_rebuilt.storage.read_bytes("report/summary.txt") == b"streamed-content"
         assert list(snap_tmp_dir.iterdir()) == []
 
         # 2) 完成运行并休眠，验证流式导出 -> store_blob -> 清理 /tmp
@@ -963,7 +943,7 @@ async def test_sessions_streaming_hibernate_restore_and_rebuild_cleans_tmp_files
 
         swept = await hibernate_expired_sandboxes(sessions, backend=backend, settings=settings)
         assert swept["hibernated"] == 1
-        assert h1_rebuilt.instance.export_file_calls == 1  # type: ignore[attr-defined]
+        assert h1_rebuilt.storage.export_file_calls == 1  # type: ignore[attr-defined]
         assert list(snap_tmp_dir.iterdir()) == []
 
         async with sessions() as db:
@@ -981,11 +961,11 @@ async def test_sessions_streaming_hibernate_restore_and_rebuild_cleans_tmp_files
             assert lease.snapshot_sha256 == hashlib.sha256(stored).hexdigest()
             saved_snap_key = lease.snapshot_storage_key
 
-        # 3) 新一轮运行恢复休眠快照，验证 open_blob_stream -> /tmp -> import_workspace_tar_from_file -> 清理 /tmp
+        # 3) 新一轮运行恢复休眠快照，验证 open_blob_stream -> /tmp -> import_snapshot_tar_from_file -> 清理 /tmp
         run2 = await _new_claimed_run(sessions, "s-conv", "stream restore")
         h2 = await manager.acquire_for_run(sessions, run2, settings)
-        assert h2.instance.import_file_calls == 1  # type: ignore[attr-defined]
-        assert await h2.instance.read_file("report/summary.txt") == b"streamed-content"
+        assert h2.storage.import_file_calls == 1  # type: ignore[attr-defined]
+        assert await h2.storage.read_bytes("report/summary.txt") == b"streamed-content"
         assert list(snap_tmp_dir.iterdir()) == []
         assert len(created_tmp_paths) >= 3
         assert all(not p.exists() for p in created_tmp_paths)

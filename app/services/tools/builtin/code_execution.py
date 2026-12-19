@@ -14,7 +14,7 @@ from app.core.enums.tool import BuiltinCapability, RecoveryPolicy, ToolActionDom
 from app.core.settings import AppSettings
 from app.models.run import AgentRun
 from app.services.artifacts.access import normalize_extra_input_ids
-from app.services.sandbox.contract import SandboxConfigurationError, SandboxExecutionError
+from app.services.sandbox.contract import ComputeExecRequest, SandboxConfigurationError, SandboxExecutionError
 from app.services.tools.authorization import ToolDefinition
 from app.services.tools.builtin.workspace import is_readonly_workspace_run, resolve_tool_mount_plan
 from app.services.tools.execution import effective_tool_timeout
@@ -139,11 +139,18 @@ def code_execution_tool(context: ToolContext, *, readonly: bool = False) -> Tool
         before_files = (
             {}
             if is_readonly
-            else {item.path: (item.byte_size, item.mtime_ns) for item in await handle.instance.list_files()}
+            else {item.path: (item.byte_size, item.mtime_ns) for item in await handle.storage.list_entries("workspace")}
         )
         try:
             async with asyncio.timeout(timeout_seconds + 5):
-                execution = await handle.instance.exec_python(code, timeout_seconds=timeout_seconds)
+                execution = await handle.compute.execute(
+                    ComputeExecRequest(
+                        language="python",
+                        source=code,
+                        cwd="/workspace",
+                        timeout_seconds=timeout_seconds,
+                    )
+                )
         except (SandboxExecutionError, SandboxConfigurationError):
             raise
         except ValueError as exc:
@@ -151,7 +158,7 @@ def code_execution_tool(context: ToolContext, *, readonly: bool = False) -> Tool
         if is_readonly:
             workspace_changed_files: list[str] = []
         else:
-            after_files = {item.path: (item.byte_size, item.mtime_ns) for item in await handle.instance.list_files()}
+            after_files = {item.path: (item.byte_size, item.mtime_ns) for item in await handle.storage.list_entries("workspace")}
             workspace_changed_files = sorted(rel_path for rel_path, sig in after_files.items() if before_files.get(rel_path) != sig)
 
         payload: dict[str, object] = {

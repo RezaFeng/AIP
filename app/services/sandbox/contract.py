@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
 import io
@@ -57,6 +57,14 @@ class WorkspaceVersionConflictError(ValueError):
         super().__init__(message)
         self.expected_version = expected_version
         self.actual_version = actual_version
+
+
+class WorkspaceOutputConflictError(ValueError):
+    """隔离子工作区显式提交输出至父工作区时检测到写写冲突（拒绝静默覆盖父工作区文件）。"""
+
+    def __init__(self, message: str, *, conflict_paths: Sequence[str]) -> None:
+        super().__init__(message)
+        self.conflict_paths = tuple(conflict_paths)
 
 
 class WorkspaceUnrecoverableError(SandboxExecutionError):
@@ -273,52 +281,46 @@ def extract_safe_tar_gz(archive_bytes: bytes) -> dict[str, bytes]:
     return extracted
 
 
+ComputeLanguage = Literal["python", "bash"]
+
+
+@dataclass(frozen=True, slots=True)
+class ComputeExecRequest:
+    """单次纯计算执行请求（仅携带计算动作参数，不耦合文件存储与快照语义）。"""
+
+    language: ComputeLanguage
+    source: str
+    cwd: str = "/workspace"
+    timeout_seconds: int = 60
+    env: Mapping[str, str] | None = None
+    execution_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ComputeInstanceStatus:
+    """纯计算实例活性与隔离规格巡检快照（ComputeInstance.inspect() 返回值）。"""
+
+    instance_id: str
+    backend_name: str
+    state: Literal["running", "stopped", "unknown"]
+    workspace_readonly: bool = False
+    network_deny: bool = False
+    provisioning_generation: int | None = None
+    creation_marker: str | None = None
+    has_persistent_workspace: bool = False
+
+
 @runtime_checkable
-class SandboxInstance(Protocol):
-    sandbox_id: str
+class ComputeInstance(Protocol):
+    """纯计算资源契约：仅暴露 execute / cancel / inspect / destroy 四个核心计算动作。"""
 
-    async def exec_python(self, code: str, *, timeout_seconds: int) -> SandboxExecResult: ...
+    instance_id: str
 
-    async def exec_bash(
-        self,
-        command: str,
-        *,
-        cwd: str = "/workspace",
-        timeout_seconds: int,
-        env: dict[str, str] | None = None,
-    ) -> SandboxExecResult: ...
+    async def execute(self, request: ComputeExecRequest) -> SandboxExecResult: ...
 
-    async def write_file(self, rel_path: str, data: bytes, *, append: bool = False) -> int: ...
+    async def cancel(self, execution_id: str | None = None) -> bool: ...
 
-    async def read_file(self, rel_path: str) -> bytes: ...
-
-    async def delete_file(self, rel_path: str) -> None: ...
-
-    async def move_file(self, src_rel_path: str, dst_rel_path: str, *, overwrite: bool = False) -> int: ...
-
-    async def list_files(self) -> list[SandboxFileEntry]: ...
-
-    async def write_input_file(self, filename: str, data: bytes) -> int: ...
-
-    async def read_input_file(self, filename: str) -> bytes: ...
-
-    async def delete_input_file(self, filename: str) -> None: ...
-
-    async def list_input_files(self) -> list[SandboxFileEntry]: ...
-
-    async def write_skill_file(self, rel_path: str, data: bytes) -> int: ...
-
-    async def read_skill_file(self, rel_path: str) -> bytes: ...
-
-    async def delete_skill_file(self, rel_path: str) -> None: ...
-
-    async def list_skill_files(self) -> list[SandboxFileEntry]: ...
-
-    async def export_workspace_tar(self) -> bytes: ...
-
-    async def import_workspace_tar(self, archive: bytes) -> None: ...
-
-    async def renew(self, ttl_seconds: int) -> None: ...
+    async def inspect(self) -> ComputeInstanceStatus: ...
 
     async def destroy(self) -> None: ...
 
@@ -503,6 +505,20 @@ class WorkspaceCommitResult:
     node_id: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class IsolatedWorkspaceCommitResult:
+    """隔离子工作区经显式清单与冲突校验提交至父工作区的结果摘要。"""
+
+    run_id: str
+    parent_run_id: str | None
+    committed_paths: tuple[str, ...]
+    conflict_paths: tuple[tuple[str, str], ...] = ()
+    skipped_paths: tuple[str, ...] = ()
+    parent_version: int | None = None
+    parent_manifest_sha256: str | None = None
+    committed: bool = False
+
+
 def resolve_sandbox_resource_spec(
     settings: CodeSandboxSettings,
     *,
@@ -657,27 +673,23 @@ def validate_mount_plan_against_capabilities(plan: MountPlan, capabilities: Back
 
 
 @runtime_checkable
-class SandboxBackend(Protocol):
+class ComputeBackend(Protocol):
+    """纯计算后端契约：以 provision(mount_plan, identity) -> ComputeInstance 为核心创建入口（共 5 个核心计算动作）。"""
+
     backend_name: str
     supports_background_commands: bool
 
     @property
     def capabilities(self) -> BackendCapabilities: ...
 
-    async def create_session_sandbox(
+    async def provision(
         self,
+        mount_plan: MountPlan,
+        identity: ProvisioningIdentity | None = None,
         *,
-        scope_key: str,
-        ttl_seconds: int,
-        skill_mounts: Sequence[SandboxSkillMount] = (),
-        resource_spec: SandboxResourceSpec | None = None,
-        lease_id: int | None = None,
-        workspace_readonly: bool = False,
-        workspace_source_scope_key: str | None = None,
-        mount_plan: MountPlan | None = None,
-        provisioning_identity: ProvisioningIdentity | None = None,
-    ) -> SandboxInstance: ...
+        ttl_seconds: int = 1800,
+    ) -> ComputeInstance: ...
 
-    async def connect_session_sandbox(self, sandbox_id: str) -> SandboxInstance | None: ...
+    async def connect(self, instance_id: str) -> ComputeInstance | None: ...
 
     async def aclose(self) -> None: ...

@@ -1,14 +1,16 @@
+from __future__ import annotations
+
 import asyncio
 from collections.abc import Sequence
+from contextlib import aclosing, suppress
+from datetime import timedelta
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import shlex
 import time
-from contextlib import aclosing, suppress
-from datetime import timedelta
-from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -42,6 +44,9 @@ from app.services.sandbox.contract import (
     MAX_WORKSPACE_BYTES,
     MAX_WORKSPACE_FILES,
     BackendCapabilities,
+    ComputeExecRequest,
+    ComputeInstance,
+    ComputeInstanceStatus,
     MountPlan,
     ProvisioningIdentity,
     SandboxCommandTimeoutError,
@@ -49,7 +54,6 @@ from app.services.sandbox.contract import (
     SandboxExecResult,
     SandboxExecutionError,
     SandboxFileEntry,
-    SandboxResourceSpec,
     SandboxSkillMount,
     current_deployment_id,
     scope_workspace_subpath,
@@ -59,6 +63,7 @@ from app.services.sandbox.contract import (
     validate_sandbox_relpath,
     validate_skill_relpath,
 )
+from app.services.sandbox.storage import StorageRoot, WorkspacePathLockRegistry, WorkspaceStorage
 
 
 SANDBOX_KEEPALIVE_ENTRYPOINT = ["sleep", "infinity"]
@@ -156,6 +161,8 @@ async def _run_command_with_interrupt(
     *,
     opts: RunCommandOpts,
     wait_timeout: int,
+    exec_registry: dict[str, str] | None = None,
+    exec_key: str | None = None,
 ) -> Execution:
     exec_id_holder: list[str | None] = [None]
     stdout_chunks: list[str] = []
@@ -166,7 +173,10 @@ async def _run_command_with_interrupt(
     async def _on_init(init_event: Any) -> None:
         exec_id = getattr(init_event, "id", None)
         if exec_id:
-            exec_id_holder[0] = str(exec_id)
+            sid = str(exec_id)
+            exec_id_holder[0] = sid
+            if exec_registry is not None and exec_key is not None:
+                exec_registry[exec_key] = sid
 
     async def _on_stdout(msg: Any) -> None:
         nonlocal stdout_len
@@ -211,9 +221,14 @@ async def _run_command_with_interrupt(
             with suppress(Exception):
                 await asyncio.wait_for(sandbox.commands.interrupt(exec_id), timeout=2)
         raise
+    finally:
+        if exec_registry is not None and exec_key is not None:
+            exec_registry.pop(exec_key, None)
 
 
-class OpenSandboxInstance:
+class OpenSandboxComputeInstance:
+    """OpenSandbox 纯计算实例（严格仅暴露 execute / cancel / inspect / destroy 四个核心方法，零文件/快照存储混合接口）。"""
+
     def __init__(
         self,
         sandbox: Sandbox,
@@ -222,37 +237,175 @@ class OpenSandboxInstance:
         max_workspace_bytes: int = MAX_WORKSPACE_BYTES,
         max_workspace_files: int = MAX_WORKSPACE_FILES,
         workspace_readonly: bool = False,
+        network_deny: bool = False,
         mount_plan: MountPlan | None = None,
         provisioning_identity: ProvisioningIdentity | None = None,
     ) -> None:
         self._sandbox = sandbox
-        self.sandbox_id = sandbox.id
+        self.instance_id: str = str(sandbox.id)
+        self._workspace_dir: Path | None = workspace_dir
+        self._max_workspace_bytes = max(1, int(max_workspace_bytes))
+        self._max_workspace_files = max(1, int(max_workspace_files))
+        self._workspace_readonly = workspace_readonly
+        self._network_deny = network_deny
+        self._mount_plan = mount_plan
+        self._provisioning_identity = provisioning_identity
+        self._active_exec_ids: dict[str, str] = {}
+        self._destroyed = False
+
+    async def execute(self, request: ComputeExecRequest) -> SandboxExecResult:
+        if request.timeout_seconds <= 0:
+            raise ValueError("执行超时配置无效")
+        exec_key = request.execution_id or uuid4().hex
+        started = time.perf_counter()
+
+        if request.language == "python":
+            if not isinstance(request.source, str) or not request.source.strip():
+                raise ValueError("待执行的 Python 代码不能为空")
+            if len(request.source.encode("utf-8")) > MAX_CODE_BYTES:
+                raise ValueError("Python 代码不能超过 64 KiB")
+            cell_path = f"/tmp/.yp-cell-{uuid4().hex}.py"
+            safe_cwd = self._normalize_cwd(request.cwd)
+            try:
+                await self._sandbox.files.write_file(cell_path, request.source.encode("utf-8"), mode=600)
+                execution = await _run_command_with_interrupt(
+                    self._sandbox,
+                    shlex.join(["python", "-B", cell_path]),
+                    opts=RunCommandOpts(
+                        working_directory=safe_cwd,
+                        timeout=timedelta(seconds=request.timeout_seconds),
+                        envs=dict(request.env) if request.env else None,
+                    ),
+                    wait_timeout=request.timeout_seconds + 2,
+                    exec_registry=self._active_exec_ids,
+                    exec_key=exec_key,
+                )
+            except TimeoutError:
+                raise
+            except SandboxException as exc:
+                raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, f"沙箱代码执行失败：{exc}") from None
+            finally:
+                with suppress(Exception):
+                    await self._sandbox.files.delete_files([cell_path])
+        elif request.language == "bash":
+            if not isinstance(request.source, str) or not request.source.strip():
+                raise ValueError("待执行的 Bash 命令不能为空")
+            if len(request.source.encode("utf-8")) > MAX_COMMAND_BYTES:
+                raise ValueError("Bash 命令不能超过 16 KiB")
+            safe_cwd = self._normalize_cwd(request.cwd)
+            try:
+                execution = await _run_command_with_interrupt(
+                    self._sandbox,
+                    request.source,
+                    opts=RunCommandOpts(
+                        working_directory=safe_cwd,
+                        timeout=timedelta(seconds=request.timeout_seconds),
+                        envs=dict(request.env) if request.env else None,
+                    ),
+                    wait_timeout=request.timeout_seconds + 2,
+                    exec_registry=self._active_exec_ids,
+                    exec_key=exec_key,
+                )
+            except TimeoutError:
+                raise
+            except SandboxException as exc:
+                raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, f"沙箱命令执行失败：{exc}") from None
+        else:
+            raise ValueError(f"不支持的计算执行语言：{request.language}")
+
+        duration_ms = max(1, int((time.perf_counter() - started) * 1000))
+        exit_code, raw_out, raw_err = _format_execution_streams(execution)
+        stdout, stdout_trunc = truncate_text(raw_out, MAX_STDOUT_BYTES)
+        stderr, stderr_trunc = truncate_text(raw_err, MAX_STDERR_BYTES)
+        return SandboxExecResult(
+            exit_code=exit_code,
+            stdout=stdout,
+            stderr=stderr,
+            stdout_truncated=stdout_trunc,
+            stderr_truncated=stderr_trunc,
+            duration_ms=duration_ms,
+        )
+
+    def _normalize_cwd(self, raw_cwd: str) -> str:
+        cleaned = (raw_cwd or "/workspace").strip()
+        if not cleaned or cleaned in {".", "/workspace", "/workspace/"}:
+            return "/workspace"
+        rel = validate_sandbox_relpath(
+            cleaned.removeprefix("/workspace/") if cleaned.startswith("/workspace/") else cleaned
+        )
+        return f"/workspace/{rel}"
+
+    async def cancel(self, execution_id: str | None = None) -> bool:
+        targets: list[str] = []
+        if execution_id is not None:
+            mapped = self._active_exec_ids.get(execution_id)
+            targets.append(mapped or execution_id)
+        else:
+            targets.extend(self._active_exec_ids.values())
+        if not targets:
+            return False
+        cancelled_any = False
+        for remote_exec_id in targets:
+            try:
+                await asyncio.wait_for(self._sandbox.commands.interrupt(remote_exec_id), timeout=2)
+                cancelled_any = True
+            except Exception:
+                continue
+        return cancelled_any
+
+    async def inspect(self) -> ComputeInstanceStatus:
+        state: Any = "stopped" if self._destroyed else "running"
+        if not self._destroyed:
+            get_info = getattr(self._sandbox, "get_info", None)
+            if callable(get_info):
+                try:
+                    info = await get_info()
+                    raw_state = str(getattr(getattr(info, "status", None), "state", "") or "").upper()
+                    if raw_state in {"TERMINATED", "KILLED", "STOPPED", "EXPIRED"}:
+                        state = "stopped"
+                    elif raw_state:
+                        state = "running"
+                except Exception as exc:
+                    state = "stopped" if _is_sandbox_missing_error(exc) else "unknown"
+        ident = self._provisioning_identity
+        return ComputeInstanceStatus(
+            instance_id=self.instance_id,
+            backend_name="opensandbox",
+            state=state,
+            workspace_readonly=self._workspace_readonly,
+            network_deny=self._network_deny,
+            provisioning_generation=ident.generation if ident is not None else None,
+            creation_marker=ident.creation_marker if ident is not None else None,
+            has_persistent_workspace=self._workspace_dir is not None,
+        )
+
+    async def destroy(self) -> None:
+        self._destroyed = True
+        with suppress(Exception):
+            await self.cancel(None)
+        with suppress(Exception):
+            await self._sandbox.kill()
+        with suppress(Exception):
+            await self._sandbox.close()
+
+
+class _OpenSandboxRemoteWorkspaceStorage:
+    """无共享宿主机卷模式下的私有远端文件传输适配器（仅实现 WorkspaceStorage，不对计算实例或工具层暴露容器文件方法）。"""
+
+    def __init__(
+        self,
+        sandbox: Sandbox,
+        *,
+        workspace_dir: Path | None = None,
+        max_workspace_bytes: int = MAX_WORKSPACE_BYTES,
+        max_workspace_files: int = MAX_WORKSPACE_FILES,
+        workspace_readonly: bool = False,
+    ) -> None:
+        self._sandbox = sandbox
         self.workspace_dir: Path | None = workspace_dir
         self._max_workspace_bytes = max(1, int(max_workspace_bytes))
         self._max_workspace_files = max(1, int(max_workspace_files))
         self._workspace_readonly = workspace_readonly
-        self.mount_plan = mount_plan
-        self.provisioning_identity = provisioning_identity
-
-    async def seal_workspace_readonly(self) -> None:
-        """在无共享卷的临时只读容器内强制将 /workspace 置为只读权限；失败时 fail-closed 拒绝继续运行。"""
-        try:
-            execution = await _run_command_with_interrupt(
-                self._sandbox,
-                "chmod -R a-w /workspace",
-                opts=RunCommandOpts(
-                    working_directory="/workspace",
-                    timeout=timedelta(seconds=10),
-                ),
-                wait_timeout=12,
-            )
-            exit_code, _, stderr = _format_execution_streams(execution)
-        except Exception as exc:
-            raise SandboxConfigurationError(f"无法在远端沙箱施加只读 /workspace 隔离：{type(exc).__name__}") from None
-        if exit_code != 0:
-            raise SandboxConfigurationError(
-                f"无法在远端沙箱施加只读 /workspace 隔离（exit={exit_code}）：{stderr.strip()}"
-            )
 
     async def _run_fs_helper(
         self,
@@ -305,122 +458,6 @@ class OpenSandboxInstance:
             raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, message)
         return payload
 
-    async def exec_python(self, code: str, *, timeout_seconds: int) -> SandboxExecResult:
-        if not isinstance(code, str) or not code.strip():
-            raise ValueError("待执行的 Python 代码不能为空")
-        if len(code.encode("utf-8")) > MAX_CODE_BYTES:
-            raise ValueError("Python 代码不能超过 64 KiB")
-        if timeout_seconds <= 0:
-            raise ValueError("代码执行超时配置无效")
-        started = time.perf_counter()
-        cell_path = f"/tmp/.yp-cell-{uuid4().hex}.py"
-        try:
-            await self._sandbox.files.write_file(cell_path, code.encode("utf-8"), mode=600)
-            execution = await _run_command_with_interrupt(
-                self._sandbox,
-                shlex.join(["python", "-B", cell_path]),
-                opts=RunCommandOpts(
-                    working_directory="/workspace",
-                    timeout=timedelta(seconds=timeout_seconds),
-                ),
-                wait_timeout=timeout_seconds + 2,
-            )
-        except TimeoutError:
-            raise
-        except SandboxException as exc:
-            raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, f"沙箱代码执行失败：{exc}") from None
-        finally:
-            with suppress(Exception):
-                await self._sandbox.files.delete_files([cell_path])
-        duration_ms = max(1, int((time.perf_counter() - started) * 1000))
-        exit_code, raw_out, raw_err = _format_execution_streams(execution)
-        stdout, stdout_trunc = truncate_text(raw_out, MAX_STDOUT_BYTES)
-        stderr, stderr_trunc = truncate_text(raw_err, MAX_STDERR_BYTES)
-        return SandboxExecResult(
-            exit_code=exit_code,
-            stdout=stdout,
-            stderr=stderr,
-            stdout_truncated=stdout_trunc,
-            stderr_truncated=stderr_trunc,
-            duration_ms=duration_ms,
-        )
-
-    async def exec_bash(
-        self,
-        command: str,
-        *,
-        cwd: str = "/workspace",
-        timeout_seconds: int,
-        env: dict[str, str] | None = None,
-    ) -> SandboxExecResult:
-        if not isinstance(command, str) or not command.strip():
-            raise ValueError("待执行的 Bash 命令不能为空")
-        if len(command.encode("utf-8")) > MAX_COMMAND_BYTES:
-            raise ValueError("Bash 命令不能超过 16 KiB")
-        if timeout_seconds <= 0:
-            raise ValueError("命令执行超时配置无效")
-        safe_cwd = "/workspace"
-        cleaned_cwd = (cwd or "/workspace").strip()
-        if cleaned_cwd and cleaned_cwd not in {".", "/workspace", "/workspace/"}:
-            if cleaned_cwd.startswith("/workspace/"):
-                rel = validate_sandbox_relpath(cleaned_cwd.removeprefix("/workspace/"))
-            else:
-                rel = validate_sandbox_relpath(cleaned_cwd)
-            safe_cwd = f"/workspace/{rel}"
-        started = time.perf_counter()
-        try:
-            execution = await _run_command_with_interrupt(
-                self._sandbox,
-                command,
-                opts=RunCommandOpts(
-                    working_directory=safe_cwd,
-                    timeout=timedelta(seconds=timeout_seconds),
-                    envs=env or None,
-                ),
-                wait_timeout=timeout_seconds + 2,
-            )
-        except TimeoutError:
-            raise
-        except SandboxException as exc:
-            raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, f"沙箱命令执行失败：{exc}") from None
-        duration_ms = max(1, int((time.perf_counter() - started) * 1000))
-        exit_code, raw_out, raw_err = _format_execution_streams(execution)
-        stdout, stdout_trunc = truncate_text(raw_out, MAX_STDOUT_BYTES)
-        stderr, stderr_trunc = truncate_text(raw_err, MAX_STDERR_BYTES)
-        return SandboxExecResult(
-            exit_code=exit_code,
-            stdout=stdout,
-            stderr=stderr,
-            stdout_truncated=stdout_trunc,
-            stderr_truncated=stderr_trunc,
-            duration_ms=duration_ms,
-        )
-
-    async def write_file(self, rel_path: str, data: bytes, *, append: bool = False) -> int:
-        if self._workspace_readonly:
-            raise PermissionError("当前沙箱工作区为只读模式，禁止写入")
-        clean = validate_sandbox_relpath(rel_path)
-        if len(data) > self._max_workspace_bytes:
-            raise ValueError(f"工作区文件超过 {self._max_workspace_bytes} 字节限制")
-        stage_path = f"/tmp/.yp-stage-{uuid4().hex}"
-        try:
-            await self._sandbox.files.write_file(stage_path, data, mode=600)
-            payload = await self._run_fs_helper(
-                "write",
-                clean,
-                stage_path,
-                "1" if append else "0",
-                str(self._max_workspace_files),
-                str(self._max_workspace_bytes),
-                action_label="沙箱写入文件",
-            )
-            return int(payload["byte_size"])
-        except SandboxException as exc:
-            raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, f"沙箱写入文件失败：{exc}") from None
-        finally:
-            with suppress(Exception):
-                await self._sandbox.files.delete_files([stage_path])
-
     async def _atomic_read(self, root_name: str, clean_rel: str, *, action_label: str) -> bytes:
         stage_path = f"/tmp/.yp-read-{uuid4().hex}"
         try:
@@ -444,18 +481,96 @@ class OpenSandboxInstance:
             with suppress(Exception):
                 await self._sandbox.files.delete_files([stage_path])
 
-    async def read_file(self, rel_path: str) -> bytes:
-        clean = validate_sandbox_relpath(rel_path)
-        return await self._atomic_read("workspace", clean, action_label="沙箱读取文件")
+    async def list_entries(self, root: StorageRoot = "workspace") -> list[SandboxFileEntry]:
+        if root == "input":
+            try:
+                entries = await self._sandbox.files.list_directory(DirectoryListEntry(path="/input", depth=1))
+            except SandboxException as exc:
+                if _is_sandbox_missing_error(exc):
+                    return []
+                raise
+            items: list[SandboxFileEntry] = []
+            for entry in entries:
+                name = Path(entry.path).name
+                if not name or name.startswith(".") or entry.entry_type != "file":
+                    continue
+                items.append(SandboxFileEntry(path=name, byte_size=int(entry.size), mtime_ns=_entry_mtime_ns(entry)))
+            items.sort(key=lambda item: item.path)
+            return items
+
+        search_root = "/skills" if root == "skills" else "/workspace"
+        prefix = f"{search_root}/"
+        try:
+            entries = await self._sandbox.files.search(SearchEntry(path=search_root, pattern="*"))
+        except SandboxException as exc:
+            if _is_sandbox_missing_error(exc):
+                return []
+            raise
+        items = []
+        for entry in entries:
+            if entry.entry_type != "file" or not entry.path.startswith(prefix):
+                continue
+            rel = entry.path[len(prefix) :]
+            parts = rel.split("/")
+            if root == "skills":
+                if not rel or any(part.startswith(".") for part in parts):
+                    continue
+            else:
+                if not rel or any(part.startswith(".yp-") or part == ".pydantic-ai-harness" for part in parts):
+                    continue
+            items.append(SandboxFileEntry(path=rel, byte_size=int(entry.size), mtime_ns=_entry_mtime_ns(entry)))
+        items.sort(key=lambda item: item.path)
+        return items
+
+    async def stat_entry(self, root: StorageRoot, rel_path: str) -> tuple[bool, int | None] | None:
+        if root not in ("workspace", "input", "skills") or not rel_path:
+            return None
+        abs_path = f"/{root}/{rel_path}"
+        try:
+            info_map = await self._sandbox.files.get_file_info([abs_path])
+        except SandboxException as exc:
+            if _is_sandbox_missing_error(exc):
+                return None
+            raise
+        info = info_map.get(abs_path)
+        if info is None:
+            return None
+        entry_type = getattr(info, "entry_type", None) or getattr(info, "type", None)
+        if entry_type == "directory" or getattr(info, "is_dir", False):
+            return (True, None)
+        size = getattr(info, "size", None)
+        return (False, int(size) if size is not None else None)
+
+    async def read_bytes(
+        self,
+        rel_path: str,
+        *,
+        root: StorageRoot = "workspace",
+        max_bytes: int | None = None,
+    ) -> bytes:
+        if root == "input":
+            data = await self._atomic_read("input", validate_input_filename(rel_path), action_label="沙箱读取输入文件")
+        elif root == "skills":
+            data = await self._atomic_read("skills", validate_skill_relpath(rel_path), action_label="沙箱读取技能文件")
+        else:
+            data = await self._atomic_read("workspace", validate_sandbox_relpath(rel_path), action_label="沙箱读取文件")
+        if max_bytes is not None and len(data) > max_bytes:
+            raise ValueError(f"工作区文件超过大小上限（{max_bytes} B）：{rel_path}")
+        return data
 
     async def copy_file_to_local(
         self,
         rel_path: str,
         dest: Path,
         *,
+        root: StorageRoot = "workspace",
         max_bytes: int | None = None,
         chunk_size: int = 65536,
     ) -> int:
+        if root != "workspace":
+            data = await self.read_bytes(rel_path, root=root, max_bytes=max_bytes)
+            await asyncio.to_thread(dest.write_bytes, data)
+            return len(data)
         clean = validate_sandbox_relpath(rel_path)
         stage_path = f"/tmp/.yp-read-{uuid4().hex}"
         try:
@@ -486,33 +601,64 @@ class OpenSandboxInstance:
             with suppress(Exception):
                 await self._sandbox.files.delete_files([stage_path])
 
-    async def stat_entry(self, root: str, rel: str) -> tuple[bool, int | None] | None:
-        """通过单路径 get_file_info 探测元信息，避免 exists/stat 退化为全量递归 search。"""
-        if root not in ("workspace", "input", "skills") or not rel:
-            return None
-        abs_path = f"/{root}/{rel}"
+    async def write_bytes(
+        self,
+        rel_path: str,
+        data: bytes,
+        *,
+        append: bool = False,
+        expected_base_version: int | None = None,
+    ) -> int:
+        del expected_base_version
+        if self._workspace_readonly:
+            raise PermissionError("当前沙箱工作区为只读模式，禁止写入")
+        clean = validate_sandbox_relpath(rel_path)
+        if len(data) > self._max_workspace_bytes:
+            raise ValueError(f"工作区文件超过 {self._max_workspace_bytes} 字节限制")
+        stage_path = f"/tmp/.yp-stage-{uuid4().hex}"
         try:
-            info_map = await self._sandbox.files.get_file_info([abs_path])
+            await self._sandbox.files.write_file(stage_path, data, mode=600)
+            payload = await self._run_fs_helper(
+                "write",
+                clean,
+                stage_path,
+                "1" if append else "0",
+                str(self._max_workspace_files),
+                str(self._max_workspace_bytes),
+                action_label="沙箱写入文件",
+            )
+            return int(payload["byte_size"])
         except SandboxException as exc:
-            if _is_sandbox_missing_error(exc):
-                return None
-            raise
-        info = info_map.get(abs_path)
-        if info is None:
-            return None
-        entry_type = getattr(info, "entry_type", None) or getattr(info, "type", None)
-        if entry_type == "directory" or getattr(info, "is_dir", False):
-            return (True, None)
-        size = getattr(info, "size", None)
-        return (False, int(size) if size is not None else None)
+            raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, f"沙箱写入文件失败：{exc}") from None
+        finally:
+            with suppress(Exception):
+                await self._sandbox.files.delete_files([stage_path])
 
-    async def delete_file(self, rel_path: str) -> None:
+    async def make_dir(self, rel_path: str) -> None:
+        if self._workspace_readonly:
+            raise PermissionError("当前沙箱工作区为只读模式，禁止写入")
+        clean = validate_sandbox_relpath(rel_path)
+        try:
+            await self._sandbox.files.create_directories([WriteEntry(path=f"/workspace/{clean}", mode=755)])
+        except SandboxException as exc:
+            raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, f"沙箱创建目录失败：{exc}") from None
+
+    async def delete_file(self, rel_path: str, *, expected_base_version: int | None = None) -> None:
+        del expected_base_version
         if self._workspace_readonly:
             raise PermissionError("当前沙箱工作区为只读模式，禁止写入")
         clean = validate_sandbox_relpath(rel_path)
         await self._run_fs_helper("delete", clean, action_label="沙箱删除文件")
 
-    async def move_file(self, src_rel_path: str, dst_rel_path: str, *, overwrite: bool = False) -> int:
+    async def move_file(
+        self,
+        src_rel_path: str,
+        dst_rel_path: str,
+        *,
+        overwrite: bool = False,
+        expected_base_version: int | None = None,
+    ) -> int:
+        del expected_base_version
         if self._workspace_readonly:
             raise PermissionError("当前沙箱工作区为只读模式，禁止写入")
         src_clean = validate_sandbox_relpath(src_rel_path)
@@ -528,91 +674,25 @@ class OpenSandboxInstance:
         )
         return int(payload["byte_size"])
 
-    async def list_files(self) -> list[SandboxFileEntry]:
-        try:
-            entries = await self._sandbox.files.search(SearchEntry(path="/workspace", pattern="*"))
-        except SandboxException as exc:
-            if _is_sandbox_missing_error(exc):
-                return []
-            raise
-        items: list[SandboxFileEntry] = []
-        prefix = "/workspace/"
-        for entry in entries:
-            if entry.entry_type != "file":
-                continue
-            if not entry.path.startswith(prefix):
-                continue
-            rel = entry.path[len(prefix) :]
-            parts = rel.split("/")
-            if not rel or any(part.startswith(".yp-") or part == ".pydantic-ai-harness" for part in parts):
-                continue
-            items.append(SandboxFileEntry(path=rel, byte_size=int(entry.size), mtime_ns=_entry_mtime_ns(entry)))
-        items.sort(key=lambda item: item.path)
-        return items
-
     async def write_input_file(self, filename: str, data: bytes) -> int:
         clean = validate_input_filename(filename)
         return await self._atomic_write_ro("input", clean, data, action_label="沙箱写入输入文件")
-
-    async def read_input_file(self, filename: str) -> bytes:
-        clean = validate_input_filename(filename)
-        return await self._atomic_read("input", clean, action_label="沙箱读取输入文件")
 
     async def delete_input_file(self, filename: str) -> None:
         clean = validate_input_filename(filename)
         with suppress(Exception):
             await self._sandbox.files.delete_files([f"/input/{clean}"])
 
-    async def list_input_files(self) -> list[SandboxFileEntry]:
-        try:
-            entries = await self._sandbox.files.list_directory(DirectoryListEntry(path="/input", depth=1))
-        except SandboxException as exc:
-            if _is_sandbox_missing_error(exc):
-                return []
-            raise
-        items: list[SandboxFileEntry] = []
-        for entry in entries:
-            name = Path(entry.path).name
-            if not name or name.startswith(".") or entry.entry_type != "file":
-                continue
-            items.append(SandboxFileEntry(path=name, byte_size=int(entry.size), mtime_ns=_entry_mtime_ns(entry)))
-        items.sort(key=lambda item: item.path)
-        return items
-
     async def write_skill_file(self, rel_path: str, data: bytes) -> int:
         clean = validate_skill_relpath(rel_path)
         return await self._atomic_write_ro("skills", clean, data, action_label="沙箱写入技能文件")
-
-    async def read_skill_file(self, rel_path: str) -> bytes:
-        clean = validate_skill_relpath(rel_path)
-        return await self._atomic_read("skills", clean, action_label="沙箱读取技能文件")
 
     async def delete_skill_file(self, rel_path: str) -> None:
         clean = validate_skill_relpath(rel_path)
         with suppress(Exception):
             await self._sandbox.files.delete_files([f"/skills/{clean}"])
 
-    async def list_skill_files(self) -> list[SandboxFileEntry]:
-        try:
-            entries = await self._sandbox.files.search(SearchEntry(path="/skills", pattern="*"))
-        except SandboxException as exc:
-            if _is_sandbox_missing_error(exc):
-                return []
-            raise
-        items: list[SandboxFileEntry] = []
-        prefix = "/skills/"
-        for entry in entries:
-            if entry.entry_type != "file" or not entry.path.startswith(prefix):
-                continue
-            rel = entry.path[len(prefix) :]
-            parts = rel.split("/")
-            if not rel or any(part.startswith(".") for part in parts):
-                continue
-            items.append(SandboxFileEntry(path=rel, byte_size=int(entry.size), mtime_ns=_entry_mtime_ns(entry)))
-        items.sort(key=lambda item: item.path)
-        return items
-
-    async def export_workspace_tar_to_file(self, dest: Path) -> int:
+    async def export_snapshot_tar_to_file(self, dest: Path) -> int:
         tmp_archive = f"/tmp/.yp-ws-{uuid4().hex}.tar.gz"
         try:
             await self._run_fs_helper(
@@ -640,7 +720,7 @@ class OpenSandboxInstance:
             with suppress(Exception):
                 await self._sandbox.files.delete_files([tmp_archive])
 
-    async def import_workspace_tar_from_file(self, src: Path) -> None:
+    async def import_snapshot_tar_from_file(self, src: Path) -> None:
         def _file_size_or_zero(path: Path) -> int:
             try:
                 if not path.is_file():
@@ -668,7 +748,7 @@ class OpenSandboxInstance:
             with suppress(Exception):
                 await self._sandbox.files.delete_files([tmp_archive])
 
-    async def export_workspace_tar(self) -> bytes:
+    async def export_snapshot_tar(self) -> bytes:
         tmp_archive = f"/tmp/.yp-ws-{uuid4().hex}.tar.gz"
         try:
             await self._run_fs_helper(
@@ -685,7 +765,7 @@ class OpenSandboxInstance:
             with suppress(Exception):
                 await self._sandbox.files.delete_files([tmp_archive])
 
-    async def import_workspace_tar(self, archive: bytes) -> None:
+    async def import_snapshot_tar(self, archive: bytes) -> None:
         if not archive:
             return
         tmp_archive = f"/tmp/.yp-ws-{uuid4().hex}.tar.gz"
@@ -703,20 +783,6 @@ class OpenSandboxInstance:
         finally:
             with suppress(Exception):
                 await self._sandbox.files.delete_files([tmp_archive])
-
-    async def renew(self, ttl_seconds: int) -> None:
-        await self._sandbox.renew(timedelta(seconds=max(60, ttl_seconds)))
-
-    async def close_client(self) -> None:
-        """仅关闭本地 HTTP 客户端连接池，保留远端会话容器。"""
-        with suppress(Exception):
-            await self._sandbox.close()
-
-    async def destroy(self) -> None:
-        with suppress(Exception):
-            await self._sandbox.kill()
-        with suppress(Exception):
-            await self._sandbox.close()
 
 
 class OpenSandboxBackend:
@@ -909,54 +975,35 @@ class OpenSandboxBackend:
             )
         return volumes
 
-    async def create_session_sandbox(
+    async def provision(
         self,
+        mount_plan: MountPlan,
+        identity: ProvisioningIdentity | None = None,
         *,
-        scope_key: str,
-        ttl_seconds: int,
-        skill_mounts: Sequence[SandboxSkillMount] = (),
-        resource_spec: SandboxResourceSpec | None = None,
-        lease_id: int | None = None,
-        workspace_readonly: bool = False,
-        workspace_source_scope_key: str | None = None,
-        mount_plan: MountPlan | None = None,
-        provisioning_identity: ProvisioningIdentity | None = None,
-    ) -> OpenSandboxInstance:
-        if mount_plan is not None:
-            validate_mount_plan_against_capabilities(mount_plan, self.capabilities)
-            eff_readonly = mount_plan.workspace_mount.read_only
-            eff_network_deny = mount_plan.network_deny
-            eff_skill_mounts: Sequence[SandboxSkillMount] = mount_plan.skill_mounts or skill_mounts
-            eff_source_scope = mount_plan.workspace_source_scope_key or workspace_source_scope_key
-            eff_spec = mount_plan.resource_spec
-            eff_max_bytes = mount_plan.limits.max_workspace_bytes
-            eff_max_files = mount_plan.limits.max_workspace_files
-        else:
-            eff_readonly = workspace_readonly
-            eff_network_deny = self._settings.enable_network_deny_policy
-            eff_skill_mounts = skill_mounts
-            eff_source_scope = workspace_source_scope_key
-            eff_spec = resource_spec
-            eff_max_bytes = self._settings.workspace_max_bytes
-            eff_max_files = self._settings.workspace_max_files
-            if eff_network_deny and not self._supports_network_deny:
-                raise SandboxConfigurationError(
-                    "沙箱后端 opensandbox 无法满足无外网隔离约束（network_deny=True），拒绝启动"
-                )
+        ttl_seconds: int = 1800,
+    ) -> OpenSandboxComputeInstance:
+        validate_mount_plan_against_capabilities(mount_plan, self.capabilities)
+        eff_readonly = mount_plan.workspace_mount.read_only
+        eff_network_deny = mount_plan.network_deny
+        eff_skill_mounts: Sequence[SandboxSkillMount] = mount_plan.skill_mounts
+        eff_source_scope = mount_plan.workspace_source_scope_key or mount_plan.scope_key
+        eff_spec = mount_plan.resource_spec
+        eff_max_bytes = mount_plan.limits.max_workspace_bytes
+        eff_max_files = mount_plan.limits.max_workspace_files
+
         timeout = timedelta(seconds=max(120, ttl_seconds))
-        eff_cpus = eff_spec.cpus if eff_spec is not None else self._settings.cpus
-        eff_memory_mib = eff_spec.memory_mib if eff_spec is not None else self._settings.memory_mib
+        eff_cpus = eff_spec.cpus
+        eff_memory_mib = eff_spec.memory_mib
         use_warm_pool = (
-            (eff_spec is None or eff_spec.profile == "standard")
+            eff_spec.profile == "standard"
             and eff_network_deny == self._settings.enable_network_deny_policy
         )
         volumes: list[Volume] = []
         ws_dir: Path | None = None
         if self.supports_persistent_workspace_volumes:
-            ws_scope_key = eff_source_scope or scope_key
             ws_dir, ws_sub_path = await asyncio.to_thread(
                 self._prepare_workspace_host_dir,
-                ws_scope_key,
+                eff_source_scope,
                 read_only=eff_readonly,
             )
             volumes.append(self._build_workspace_volume(ws_sub_path, read_only=eff_readonly))
@@ -970,16 +1017,15 @@ class OpenSandboxBackend:
             if (not volumes and use_warm_pool)
             else None
         )
-        sanitized_scope = _sanitize_metadata_label(scope_key)
-        lease_id_str = str(lease_id) if lease_id is not None else ""
-        if provisioning_identity is not None:
-            remote_meta = provisioning_identity.remote_metadata(sanitized_scope=sanitized_scope)
+        sanitized_scope = _sanitize_metadata_label(mount_plan.scope_key)
+        if identity is not None:
+            remote_meta = identity.remote_metadata(sanitized_scope=sanitized_scope)
         else:
             remote_meta = {
                 "y_point_managed": "1",
                 "y_point_deployment": self._deployment_id,
                 "y_point_scope": sanitized_scope,
-                "y_point_lease_id": lease_id_str,
+                "y_point_lease_id": "",
             }
         sandbox: Sandbox | None = None
         try:
@@ -990,7 +1036,7 @@ class OpenSandboxBackend:
                 )
                 patch_meta = getattr(sandbox, "patch_metadata", None)
                 if not callable(patch_meta):
-                    if provisioning_identity is not None:
+                    if identity is not None:
                         raise SandboxConfigurationError("预热池实例不支持 patch_metadata 归属绑定，拒绝领取")
                 else:
                     await patch_meta({**remote_meta, "y_point_pool": ""})
@@ -1027,14 +1073,15 @@ class OpenSandboxBackend:
                 if ws_dir is None:
                     dirs_to_create.insert(0, WriteEntry(path="/workspace", mode=755))
                 await sandbox.files.create_directories(dirs_to_create)
-            return OpenSandboxInstance(
+            return OpenSandboxComputeInstance(
                 sandbox,
                 workspace_dir=ws_dir,
                 max_workspace_bytes=eff_max_bytes,
                 max_workspace_files=eff_max_files,
                 workspace_readonly=eff_readonly,
+                network_deny=eff_network_deny,
                 mount_plan=mount_plan,
-                provisioning_identity=provisioning_identity,
+                provisioning_identity=identity,
             )
         except BaseException as exc:
             if sandbox is not None:
@@ -1045,6 +1092,79 @@ class OpenSandboxBackend:
             if isinstance(exc, asyncio.CancelledError):
                 raise
             raise SandboxConfigurationError(f"独立 OpenSandbox 会话沙箱创建失败：{exc}") from None
+
+    async def connect(self, instance_id: str) -> OpenSandboxComputeInstance | None:
+        try:
+            sandbox = await Sandbox.connect(
+                instance_id,
+                connection_config=self._connection_config,
+                connect_timeout=timedelta(seconds=10),
+            )
+            return OpenSandboxComputeInstance(
+                sandbox,
+                max_workspace_bytes=self._settings.workspace_max_bytes,
+                max_workspace_files=self._settings.workspace_max_files,
+            )
+        except Exception as exc:
+            if _is_sandbox_missing_error(exc):
+                return None
+            raise SandboxExecutionError(RunCallFailure.CONNECTION_FAILED, f"连接会话沙箱失败：{exc}") from None
+
+    def open_workspace_storage(
+        self,
+        instance: ComputeInstance,
+        *,
+        scope_key: str | None = None,
+        lock_registry: WorkspacePathLockRegistry | None = None,
+    ) -> WorkspaceStorage:
+        """为 OpenSandboxComputeInstance 返回后端私有存储适配器（不向 ComputeInstance 暴露文件方法）。"""
+        del lock_registry
+        if not isinstance(instance, OpenSandboxComputeInstance):
+            raise TypeError(f"期望 OpenSandboxComputeInstance，收到 {type(instance).__name__}")
+        ws_dir = instance._workspace_dir
+        if ws_dir is None and scope_key and self.supports_persistent_workspace_volumes:
+            ws_dir = self.resolve_workspace_host_dir(scope_key)
+            instance._workspace_dir = ws_dir
+        return _OpenSandboxRemoteWorkspaceStorage(
+            instance._sandbox,
+            workspace_dir=ws_dir,
+            max_workspace_bytes=instance._max_workspace_bytes,
+            max_workspace_files=instance._max_workspace_files,
+            workspace_readonly=instance._workspace_readonly,
+        )
+
+    async def renew_instance(self, instance: ComputeInstance, ttl_seconds: int) -> None:
+        if not isinstance(instance, OpenSandboxComputeInstance):
+            raise TypeError(f"期望 OpenSandboxComputeInstance，收到 {type(instance).__name__}")
+        await instance._sandbox.renew(timedelta(seconds=max(60, ttl_seconds)))
+
+    async def release_instance_client(self, instance: ComputeInstance) -> None:
+        """仅关闭本地 HTTP 客户端连接池，保留远端会话容器。"""
+        if isinstance(instance, OpenSandboxComputeInstance):
+            with suppress(Exception):
+                await instance._sandbox.close()
+
+    async def seal_readonly_workspace(self, instance: ComputeInstance) -> None:
+        """在无共享卷的临时只读容器内强制将 /workspace 置为只读权限；失败时 fail-closed 拒绝继续运行。"""
+        if not isinstance(instance, OpenSandboxComputeInstance):
+            raise TypeError(f"期望 OpenSandboxComputeInstance，收到 {type(instance).__name__}")
+        try:
+            execution = await _run_command_with_interrupt(
+                instance._sandbox,
+                "chmod -R a-w /workspace",
+                opts=RunCommandOpts(
+                    working_directory="/workspace",
+                    timeout=timedelta(seconds=10),
+                ),
+                wait_timeout=12,
+            )
+            exit_code, _, stderr = _format_execution_streams(execution)
+        except Exception as exc:
+            raise SandboxConfigurationError(f"无法在远端沙箱施加只读 /workspace 隔离：{type(exc).__name__}") from None
+        if exit_code != 0:
+            raise SandboxConfigurationError(
+                f"无法在远端沙箱施加只读 /workspace 隔离（exit={exit_code}）：{stderr.strip()}"
+            )
 
     async def list_managed_sandboxes(self) -> list[dict[str, Any]]:
         """通过 SandboxManager.create(self._connection_config).list_sandbox_infos 拉取 y_point_managed='1' 的全部远端沙箱实例摘要。"""
@@ -1194,23 +1314,6 @@ class OpenSandboxBackend:
                 logger.warning("查杀预创建泄漏沙箱失败 sid={} gen={} err={}", sid, target_gen, type(exc).__name__)
         return report
 
-    async def connect_session_sandbox(self, sandbox_id: str) -> OpenSandboxInstance | None:
-        try:
-            sandbox = await Sandbox.connect(
-                sandbox_id,
-                connection_config=self._connection_config,
-                connect_timeout=timedelta(seconds=10),
-            )
-            return OpenSandboxInstance(
-                sandbox,
-                max_workspace_bytes=self._settings.workspace_max_bytes,
-                max_workspace_files=self._settings.workspace_max_files,
-            )
-        except Exception as exc:
-            if _is_sandbox_missing_error(exc):
-                return None
-            raise SandboxExecutionError(RunCallFailure.CONNECTION_FAILED, f"连接会话沙箱失败：{exc}") from None
-
     async def aclose(self) -> None:
         async with self._pool_init_lock:
             entries = [(key, pool, self._pool_is_in_memory.get(key, False)) for key, pool in self._pools.items()]
@@ -1222,3 +1325,11 @@ class OpenSandboxBackend:
                     await pool.release_all_idle_parallel()
             with suppress(Exception):
                 await pool.shutdown(graceful=False)
+
+
+__all__ = [
+    "OpenSandboxBackend",
+    "OpenSandboxComputeInstance",
+    "SANDBOX_FS_HELPER",
+    "SANDBOX_KEEPALIVE_ENTRYPOINT",
+]

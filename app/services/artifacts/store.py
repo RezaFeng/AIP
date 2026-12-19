@@ -36,7 +36,10 @@ from app.schemas.artifact import ArtifactOut, ArtifactUploadInitOut
 from app.services.artifacts.access import (
     can_read_artifact_run,
     filter_accessible_artifacts,
+    freeze_artifact_access_registries,
     get_owned_artifact,
+    is_artifact_access_registries_frozen,
+    unfreeze_artifact_access_registries,
 )
 from app.services.artifacts.blob import (
     DEFAULT_BLOB_NAMESPACE,
@@ -49,13 +52,16 @@ from app.services.artifacts.blob import (
     commit_temp_blob,
     delete_blob,
     download_blob_to_temp_file,
+    freeze_blob_gc_registry,
     head_blob,
+    is_blob_gc_registry_frozen,
     iter_blob_gc_providers,
     old_blob_batches,
     open_blob_stream,
     presign_upload_put,
     read_blob,
     store_blob,
+    unfreeze_blob_gc_registry,
     verify_blob_integrity,
     write_bytes_blob,
 )
@@ -83,7 +89,7 @@ from app.services.artifacts.context import (
 )
 from app.services.artifacts.derived import read_paginated_text
 from app.services.runs.hooks import register_run_completion_hook
-from app.services.runs.lifecycle import TERMINAL_STATES, allocate_event_sequences
+from app.services.runs.lifecycle import TERMINAL_STATES, AttemptRef, allocate_event_sequences, attempt_where_clauses
 from app.services.runs.streaming.bus import notify_run_event
 
 ORPHAN_GRACE_SECONDS = 3600
@@ -1322,12 +1328,21 @@ async def _stage_generated_artifact_core(
             now = shanghai_now(naive=True)
             if (
                 run is None
+                or run.tenant_id is None
                 or run.owner_id != owner_id
                 or run.state != RunState.RUNNING
                 or run.lease_token != lease_token
                 or (expected_lease_epoch is not None and int(run.lease_epoch or 0) != expected_lease_epoch)
             ):
                 raise ArtifactValidationError("运行授权已失效")
+            fenced_epoch = int(expected_lease_epoch) if expected_lease_epoch is not None else int(run.lease_epoch or 0)
+            fenced_attempt = AttemptRef(
+                tenant_id=int(run.tenant_id),
+                run_id=run.id,
+                worker_id=run.worker_id,
+                epoch=fenced_epoch,
+                token=lease_token,
+            )
             current_existing = await db.scalar(
                 select(Artifact)
                 .where(Artifact.run_id == run_id, Artifact.publication_key == publication_key)
@@ -1401,9 +1416,8 @@ async def _stage_generated_artifact_core(
                     updated = await db.execute(
                         update(AgentRun)
                         .where(
-                            AgentRun.id == run_id,
+                            *attempt_where_clauses(fenced_attempt),
                             AgentRun.state == RunState.RUNNING,
-                            AgentRun.lease_token == lease_token,
                             AgentRun.version == run.version,
                         )
                         .values(version=run.version + 1)
@@ -2070,14 +2084,53 @@ def compute_effective_latest_bytes(
 
 ArtifactRetentionReferenceProvider = Callable[[AsyncSession, Sequence[str]], Awaitable[set[str]]]
 _ARTIFACT_RETENTION_PROVIDERS: dict[str, ArtifactRetentionReferenceProvider] = {}
+_RETENTION_REGISTRY_FROZEN: bool = False
+
+
+def freeze_artifact_retention_registry() -> None:
+    global _RETENTION_REGISTRY_FROZEN
+    _RETENTION_REGISTRY_FROZEN = True
+
+
+def unfreeze_artifact_retention_registry() -> None:
+    global _RETENTION_REGISTRY_FROZEN
+    _RETENTION_REGISTRY_FROZEN = False
+
+
+def is_artifact_retention_registry_frozen() -> bool:
+    return _RETENTION_REGISTRY_FROZEN
+
+
+def freeze_artifact_registries() -> None:
+    freeze_artifact_access_registries()
+    freeze_blob_gc_registry()
+    freeze_artifact_retention_registry()
+
+
+def unfreeze_artifact_registries() -> None:
+    unfreeze_artifact_access_registries()
+    unfreeze_blob_gc_registry()
+    unfreeze_artifact_retention_registry()
+
+
+def is_artifact_registries_frozen() -> bool:
+    return (
+        is_artifact_access_registries_frozen()
+        and is_blob_gc_registry_frozen()
+        and is_artifact_retention_registry_frozen()
+    )
 
 
 def register_artifact_retention_provider(name: str, provider: ArtifactRetentionReferenceProvider) -> None:
     """注册跨域持久引用提供方（如 projects / spaces），用于引用计数保留期释放判定。"""
+    if _RETENTION_REGISTRY_FROZEN:
+        raise RuntimeError("artifact retention registry is frozen")
     _ARTIFACT_RETENTION_PROVIDERS[name] = provider
 
 
 def unregister_artifact_retention_provider(name: str) -> None:
+    if _RETENTION_REGISTRY_FROZEN:
+        raise RuntimeError("artifact retention registry is frozen")
     _ARTIFACT_RETENTION_PROVIDERS.pop(name, None)
 
 

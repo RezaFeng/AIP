@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -24,15 +23,15 @@ from app.models.sandbox import SandboxLease
 from app.services.artifacts.blob import SANDBOX_BLOB_NAMESPACE, write_bytes_blob
 from app.services.sandbox.contract import (
     BackendCapabilities,
+    ComputeInstanceStatus,
     MountPlan,
     ProvisioningIdentity,
     SandboxConfigurationError,
+    SandboxExecResult,
     SandboxExecutionError,
-    SandboxResourceSpec,
-    SandboxSkillMount,
     WorkspaceUnrecoverableError,
     build_safe_tar_gz,
-    extract_safe_tar_gz,
+    resolve_mount_plan,
 )
 from app.services.sandbox.opensandbox import OpenSandboxBackend
 from app.services.sandbox.sessions import (
@@ -45,27 +44,28 @@ from tests.support.artifacts import InMemorySandboxFiles
 from tests.support.v2 import create_test_sqlite_engine
 
 
-class _ControlledRemoteInstance(InMemorySandboxFiles):
-    def __init__(self, sandbox_id: str, backend: "_ControlledRemoteBackend", metadata: dict[str, str]) -> None:
-        super().__init__()
-        self.sandbox_id = sandbox_id
+class _ControlledRemoteInstance:
+    def __init__(self, instance_id: str, backend: "_ControlledRemoteBackend", metadata: dict[str, str]) -> None:
+        self.instance_id = instance_id
         self._backend = backend
         self.metadata = dict(metadata)
         self.destroyed = False
 
-    async def export_workspace_tar(self) -> bytes:
-        return build_safe_tar_gz(dict(self.files))
+    async def execute(self, request) -> SandboxExecResult:
+        del request
+        return SandboxExecResult(0, "", "", False, False, 1)
 
-    async def import_workspace_tar(self, archive: bytes) -> None:
-        self.files.update(extract_safe_tar_gz(archive))
+    async def cancel(self, execution_id: str | None = None) -> bool:
+        del execution_id
+        return False
 
-    async def renew(self, ttl_seconds: int) -> None:
-        del ttl_seconds
+    async def inspect(self) -> ComputeInstanceStatus:
+        return ComputeInstanceStatus(self.instance_id, "opensandbox", "stopped" if self.destroyed else "running")
 
     async def destroy(self) -> None:
         self.destroyed = True
-        self._backend.remote_entries.pop(self.sandbox_id, None)
-        self._backend.destroyed_ids.append(self.sandbox_id)
+        self._backend.remote_entries.pop(self.instance_id, None)
+        self._backend.destroyed_ids.append(self.instance_id)
 
 
 @dataclass
@@ -75,6 +75,7 @@ class _RemoteEntry:
     created_at: datetime
     metadata: dict[str, str]
     instance: _ControlledRemoteInstance | None = None
+    storage: InMemorySandboxFiles | None = None
 
 
 class _ControlledRemoteBackend:
@@ -109,44 +110,48 @@ class _ControlledRemoteBackend:
             supports_resource_limits=True,
         )
 
-    async def create_session_sandbox(
+    async def provision(
         self,
+        mount_plan: MountPlan,
+        identity: ProvisioningIdentity | None = None,
         *,
-        scope_key: str,
-        ttl_seconds: int,
-        skill_mounts: Sequence[SandboxSkillMount] = (),
-        resource_spec: SandboxResourceSpec | None = None,
-        lease_id: int | None = None,
-        workspace_readonly: bool = False,
-        workspace_source_scope_key: str | None = None,
-        mount_plan: MountPlan | None = None,
-        provisioning_identity: ProvisioningIdentity | None = None,
+        ttl_seconds: int = 1800,
     ) -> _ControlledRemoteInstance:
-        del ttl_seconds, skill_mounts, resource_spec, lease_id, workspace_readonly, workspace_source_scope_key, mount_plan
+        del ttl_seconds
         self._seq += 1
         sid = f"sbx-ctrl-{self._seq}"
+        scope_key = mount_plan.scope_key
         meta = (
-            provisioning_identity.remote_metadata(sanitized_scope=scope_key)
-            if provisioning_identity is not None
+            identity.remote_metadata(sanitized_scope=scope_key)
+            if identity is not None
             else {"y_point_managed": "1", "y_point_deployment": self.deployment_id, "y_point_scope": scope_key}
         )
         inst = _ControlledRemoteInstance(sid, self, meta)
+        storage = InMemorySandboxFiles()
         self.remote_entries[sid] = _RemoteEntry(
             id=sid,
             state="RUNNING",
             created_at=datetime.now(timezone.utc),
             metadata=dict(meta),
             instance=inst,
+            storage=storage,
         )
         if self.on_create is not None:
-            await self.on_create(sid=sid, identity=provisioning_identity, instance=inst)
+            await self.on_create(sid=sid, identity=identity, instance=inst)
         return inst
 
-    async def connect_session_sandbox(self, sandbox_id: str) -> _ControlledRemoteInstance | None:
-        entry = self.remote_entries.get(sandbox_id)
+    async def connect(self, instance_id: str) -> _ControlledRemoteInstance | None:
+        entry = self.remote_entries.get(instance_id)
         if entry is None or entry.state in {"TERMINATED", "KILLED"}:
             return None
         return entry.instance
+
+    def open_workspace_storage(self, instance: _ControlledRemoteInstance, *, scope_key=None, lock_registry=None) -> InMemorySandboxFiles:
+        del scope_key, lock_registry
+        entry = self.remote_entries.get(instance.instance_id)
+        if entry is not None and entry.storage is not None:
+            return entry.storage
+        return InMemorySandboxFiles()
 
     async def list_managed_sandboxes(self) -> list[dict[str, Any]]:
         return [
@@ -247,13 +252,15 @@ async def test_attempt_a_timeout_b_reuses_row_and_activates_delayed_a_cleanup_le
             raise TimeoutError("client timed out before receiving sandbox id")
 
     backend.on_create = _a_timeout_after_remote_created
+    plan_a = resolve_mount_plan(
+        tenant_id=1,
+        scope_key=scope.scope_key,
+        workspace_mode="shared",
+        settings=settings.code_sandbox,
+        backend_capabilities=backend.capabilities,
+    )
     with pytest.raises(TimeoutError):
-        await backend.create_session_sandbox(
-            scope_key=scope.scope_key,
-            ttl_seconds=300,
-            lease_id=lease_id_a,
-            provisioning_identity=identity_a,
-        )
+        await backend.provision(plan_a, identity_a, ttl_seconds=300)
     a_leaked_sid = a_leaked_sid_holder[0]
     assert a_leaked_sid in backend.remote_entries
 
@@ -266,7 +273,7 @@ async def test_attempt_a_timeout_b_reuses_row_and_activates_delayed_a_cleanup_le
 
     handle_b = await mgr_b.acquire_for_run(sessions, run_b, settings, hydrate=False)
     assert handle_b.lease_id == lease_id_a
-    b_active_sid = handle_b.instance.sandbox_id
+    b_active_sid = handle_b.compute.instance_id
     assert b_active_sid != a_leaked_sid
     async with sessions() as db:
         row = await db.get(SandboxLease, lease_id_a)
@@ -277,14 +284,14 @@ async def test_attempt_a_timeout_b_reuses_row_and_activates_delayed_a_cleanup_le
         assert row.provisioning_token is None  # 临时 token 已清除
         assert row.resource_marker is not None  # 持久化资源标记仍保留
 
-    # 4. A 延迟回滚清理触发（instance=None，靠 cleanup_provisioning_leak 扫描远端）
+    # 4. A 延迟回滚清理触发（compute=None，靠 cleanup_provisioning_leak 扫描远端）
     await mgr_a._rollback_provisioning_lease(
         sessions,
         lease_id=lease_id_a,
         prov_token=prov_tok_a,
         identity=identity_a,
         scope=scope,
-        instance=None,
+        compute=None,
         settings=settings,
     )
 
@@ -292,8 +299,8 @@ async def test_attempt_a_timeout_b_reuses_row_and_activates_delayed_a_cleanup_le
     assert a_leaked_sid in backend.killed_remote_ids
     assert b_active_sid not in backend.killed_remote_ids
     assert b_active_sid in backend.remote_entries
-    assert await handle_b.instance.write_file("still_alive.txt", b"ok-b") == 4
-    assert await handle_b.instance.read_file("still_alive.txt") == b"ok-b"
+    assert await handle_b.storage.write_bytes("still_alive.txt", b"ok-b") == 4
+    assert await handle_b.storage.read_bytes("still_alive.txt") == b"ok-b"
     await engine.dispose()
 
 
@@ -369,11 +376,11 @@ async def test_post_activation_cleanup_error_never_destroys_activated_instance_a
     monkeypatch.setattr("app.services.sandbox.sessions.delete_blob", _boom_delete_blob)
     handle = await mgr.acquire_for_run(sessions, run_ok, settings, hydrate=False)
     assert delete_called["count"] == 1
-    assert handle.instance.sandbox_id in backend.remote_entries
-    assert await handle.instance.read_file("hello.txt") == b"from-snap"
+    assert handle.compute.instance_id in backend.remote_entries
+    assert await handle.storage.read_bytes("hello.txt") == b"from-snap"
     async with sessions() as db:
         lease = await db.get(SandboxLease, handle.lease_id)
-        assert lease is not None and lease.state == SandboxLeaseState.ACTIVE and lease.sandbox_id == handle.instance.sandbox_id
+        assert lease is not None and lease.state == SandboxLeaseState.ACTIVE and lease.sandbox_id == handle.compute.instance_id
     await engine.dispose()
 
 
@@ -552,13 +559,15 @@ async def test_warm_pool_claim_binds_verifiable_ownership_and_fails_closed_if_un
         return _FakePoolOk()
 
     monkeypatch.setattr(backend, "_ensure_pool", _fake_ensure_pool)
-    inst = await backend.create_session_sandbox(
+    pool_plan = resolve_mount_plan(
+        tenant_id=1,
         scope_key=identity.scope_key,
-        ttl_seconds=300,
-        lease_id=identity.lease_id,
-        provisioning_identity=identity,
+        workspace_mode="shared",
+        settings=settings,
+        backend_capabilities=backend.capabilities,
     )
-    assert inst.sandbox_id == "pool-sbx-1"
+    inst = await backend.provision(pool_plan, identity, ttl_seconds=300)
+    assert inst.instance_id == "pool-sbx-1"
     assert len(patched) == 1
     assert patched[0]["y_point_deployment"] == "dep-pool"
     assert patched[0]["y_point_lease_id"] == "99"
@@ -578,12 +587,7 @@ async def test_warm_pool_claim_binds_verifiable_ownership_and_fails_closed_if_un
 
     monkeypatch.setattr(backend, "_ensure_pool", _fake_ensure_pool_bad)
     with pytest.raises(SandboxConfigurationError, match="归属绑定"):
-        await backend.create_session_sandbox(
-            scope_key=identity.scope_key,
-            ttl_seconds=300,
-            lease_id=identity.lease_id,
-            provisioning_identity=identity,
-        )
+        await backend.provision(pool_plan, identity, ttl_seconds=300)
     assert "pool-sbx-bad" in killed
 
 
@@ -639,7 +643,7 @@ async def test_tenant_switch_rejected_hibernate_verifies_digest_and_restore_fail
     async with sessions.begin() as db:
         db.add(run)
     handle = await mgr.acquire_for_run(sessions, run, settings, hydrate=False)
-    await handle.instance.write_file("important.txt", b"precious-data")
+    await handle.storage.write_bytes("important.txt", b"precious-data")
 
     async def _fail_verify(*args: Any, **kwargs: Any) -> None:
         raise ValueError("digest mismatch")
@@ -651,10 +655,11 @@ async def test_tenant_switch_rejected_hibernate_verifies_digest_and_restore_fail
         backend=backend,
         settings=settings,
         exclude_run_id=run.id,
-        instance_hint=handle.instance,
+        compute_hint=handle.compute,
+        storage_hint=handle.storage,
     )
     assert outcome == "export_failed"
-    assert handle.instance.sandbox_id in backend.remote_entries
+    assert handle.compute.instance_id in backend.remote_entries
     async with sessions() as db:
         lease = await db.get(SandboxLease, handle.lease_id)
         assert lease is not None and lease.state == SandboxLeaseState.ACTIVE
