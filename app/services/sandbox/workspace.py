@@ -1430,13 +1430,11 @@ class SandboxWorkspaceBackend(
         sessions: async_sessionmaker[AsyncSession] | None = None,
         *,
         declared_output_paths: Sequence[str] = (),
-        allowed_published_paths: Sequence[str] = (),
         conflict_policy: Literal["save_conflict_copy", "reject"] = "save_conflict_copy",
         expected_parent_base_version: int | None = None,
         expected_checkpoint_id: str | None = None,
         expected_lease_epoch: int | None = None,
     ) -> IsolatedWorkspaceCommitResult | None:
-        del allowed_published_paths
         parent_run_id = getattr(self._run, "parent_run_id", None)
         if not parent_run_id:
             return None
@@ -2300,7 +2298,6 @@ class SandboxWorkspaceCapability(AbstractCapability[Any]):
         sessions: async_sessionmaker[AsyncSession] | None = None,
         *,
         declared_output_paths: Sequence[str] = (),
-        allowed_published_paths: Sequence[str] = (),
         conflict_policy: Literal["save_conflict_copy", "reject"] = "save_conflict_copy",
         expected_parent_base_version: int | None = None,
         expected_checkpoint_id: str | None = None,
@@ -2311,7 +2308,6 @@ class SandboxWorkspaceCapability(AbstractCapability[Any]):
         return await self._backend.commit_isolated_outputs(
             sessions,
             declared_output_paths=declared_output_paths,
-            allowed_published_paths=allowed_published_paths,
             conflict_policy=conflict_policy,
             expected_parent_base_version=expected_parent_base_version,
             expected_checkpoint_id=expected_checkpoint_id,

@@ -1098,7 +1098,6 @@ _DENY_UNAPPROVED_MESSAGE = (
     "当前自动化配置为严格无人工审批模式（deny_unapproved），未预先授予常驻放行权限的写操作已自动拦截；请勿重试该写操作，直接基于已有只读信息汇总结果。"
 )
 _IN_RESPONSE_LOOP_PATTERNS = frozenset({"repeated_thinking", "repeated_stream_text", "repeated_tool_args", "repeated_parallel_call"})
-_CLAMP_MAX_PART_TOKENS = 50_000
 _COMPACT_CONTEXT_TOOL_NAME = "compact_context"
 _MAX_SEEN_RESULT_HASHES = 512
 _MAX_RECENT_EDITS_PER_TARGET = 8
