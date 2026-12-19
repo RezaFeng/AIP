@@ -395,6 +395,18 @@ async def test_p1_12_multilevel_isolated_tree_forks_and_commits_to_direct_parent
             assert await gc_ws.read_bytes("/workspace/mid_context.md") == b"from-mid-parent"
             await gc_ws.write_bytes("/workspace/output/gc_deliverable.md", b"grandchild-result")
 
+            # 按生产收尾顺序先以 publish_ready=False 暂存不可变交付物，再经 complete_run 原子晋升 READY
+            staged_gc = await publish_workspace_output_deliverables(
+                sessions,
+                grandchild,
+                grandchild.lease_token or "",
+                [gc_cap],
+                settings=settings,
+                publish_ready=False,
+                replace_pending=True,
+            )
+            assert [item["source_path"] for item in staged_gc] == ["output/gc_deliverable.md"]
+
             # 孙任务成功完成并提交输出 -> 仅写入中间父工作区，绝不穿透到根工作区
             gc_attempt = attempt_from_run(grandchild)
             async with sessions.begin() as db:

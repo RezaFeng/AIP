@@ -26,6 +26,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.context_budget import ContextBudgetExceededError
+from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.common import MessageRole
 from app.core.enums.run import (
     InterruptKind,
@@ -85,6 +86,7 @@ from app.services.runtime.steps import (
     save_step_snapshot,
     set_run_execution_phase,
 )
+from app.services.sandbox.mounts import build_isolated_merge_metadata
 import app.services.tools.builtin.workspace as workspace_tools
 from app.services.tools.builtin.workspace import (
     UnrecoverableWorkspaceDeliverableError,
@@ -99,8 +101,20 @@ from app.services.tools.invocation import (
 )
 
 
-async def _append_delivery(db: AsyncSession, run: AgentRun, final_text: str | None) -> None:
+async def _append_delivery(
+    db: AsyncSession,
+    run: AgentRun,
+    final_text: str | None,
+    *,
+    isolated_workspace_merge: dict[str, Any] | None = None,
+) -> None:
     seq = await allocate_event_sequences(db, run.id, 1)
+    details: dict[str, Any] = {
+        "version": 1,
+        "final_text": final_text,
+    }
+    if isolated_workspace_merge is not None:
+        details["isolated_workspace_merge"] = isolated_workspace_merge
     db.add(
         AgentRunEvent(
             run_id=run.id,
@@ -108,10 +122,7 @@ async def _append_delivery(db: AsyncSession, run: AgentRun, final_text: str | No
             protocol_version=1,
             event_type=RunEventType.DELIVERY_COMPLETED,
             state=RunState.COMPLETED,
-            details={
-                "version": 1,
-                "final_text": final_text,
-            },
+            details=details,
         ),
     )
     await db.flush()
@@ -196,7 +207,20 @@ async def complete_run(
         await hook(db, completed, completed_at, artifact_settings=artifact_settings)
     if effective_checkpoint_id:
         await write_committed_checkpoint(db, completed, effective_checkpoint_id)
-    await _append_delivery(db, completed, effective_final_text)
+    initial_merge_state: dict[str, Any] | None = None
+    if (
+        completed.parent_run_id is not None
+        and completed.workspace_mode == AgentWorkspaceMode.ISOLATED.value
+        and completed.space_id is None
+    ):
+        initial_merge_state = build_isolated_merge_metadata(
+            status="pending",
+            parent_run_id=completed.parent_run_id,
+            checkpoint_id=completed.checkpoint_id,
+            lease_epoch=int(completed.lease_epoch or 0),
+            updated_at=completed_at.isoformat(),
+        )
+    await _append_delivery(db, completed, effective_final_text, isolated_workspace_merge=initial_merge_state)
     for listener in iter_run_state_listeners():
         await listener(db, completed, RunState.COMPLETED, completed_at)
     return completed
@@ -761,8 +785,32 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
                     settings=ctx.settings,
                 )
             except Exception as exc:
+                if (
+                    final_result.parent_run_id is not None
+                    and final_result.workspace_mode == AgentWorkspaceMode.ISOLATED.value
+                    and final_result.space_id is None
+                ):
+                    try:
+                        async with ctx.sessions() as check_db:
+                            current_merge = await workspace_tools.read_isolated_workspace_merge_state(check_db, ctx.run_id)
+                        if current_merge is None or current_merge.get("status") != "pending_retry":
+                            await workspace_tools.mark_isolated_workspace_merge_pending_retry(
+                                ctx.sessions,
+                                ctx.run_id,
+                                parent_run_id=final_result.parent_run_id,
+                                checkpoint_id=outcome.checkpoint_id,
+                                lease_epoch=ctx.attempt.epoch,
+                                declared_output_paths=declared_output_paths,
+                                error=exc,
+                            )
+                    except Exception as mark_exc:
+                        logger.opt(exception=mark_exc).warning(
+                            "写入隔离子代理 pending_retry 状态失败 run_id={} err={}",
+                            ctx.run_id,
+                            type(mark_exc).__name__,
+                        )
                 logger.opt(exception=exc).warning(
-                    "隔离子代理终态输出提交至父工作区失败 run_id={} checkpoint_id={} err={}",
+                    "隔离子代理终态输出提交至父工作区失败，已标记 pending_retry 待重试 run_id={} checkpoint_id={} err={}",
                     ctx.run_id,
                     outcome.checkpoint_id,
                     type(exc).__name__,

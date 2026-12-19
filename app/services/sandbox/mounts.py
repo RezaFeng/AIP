@@ -12,7 +12,7 @@ from pathlib import Path
 import shutil
 import socket
 import tarfile
-from typing import Literal
+from typing import Any, Literal
 
 from app.core.enums.agent import (
     AgentWorkspaceMode as AgentWorkspaceMode,
@@ -442,6 +442,57 @@ class WorkspaceCommitResult:
 
 
 @dataclass(frozen=True, slots=True)
+class CommittedDeliverableBlob:
+    """已提交不可变 READY 交付物快照描述符（隔离子工作区合并至父工作区的唯一内容真相源）。"""
+
+    artifact_id: str
+    source_path: str
+    storage_key: str
+    sha256: str
+    byte_size: int
+
+
+IsolatedWorkspaceMergeStatus = Literal["pending", "merged", "pending_retry"]
+
+
+def build_isolated_merge_metadata(
+    *,
+    status: IsolatedWorkspaceMergeStatus,
+    parent_run_id: str | None,
+    checkpoint_id: str | None = None,
+    lease_epoch: int | None = None,
+    merged_paths: Sequence[str] = (),
+    conflict_paths: Sequence[tuple[str, str] | Sequence[str]] = (),
+    artifact_ids: Sequence[str] = (),
+    declared_output_paths: Sequence[str] = (),
+    parent_version: int | None = None,
+    attempts: int = 0,
+    last_error: str | None = None,
+    updated_at: str | None = None,
+) -> dict[str, Any]:
+    """构造隔离子工作区父目录合并状态元数据（供 DELIVERY_COMPLETED 事件持久化与故障恢复重试）。"""
+    normalized_conflicts = [
+        [str(pair[0]), str(pair[1])]
+        for pair in conflict_paths
+        if len(pair) >= 2
+    ]
+    return {
+        "status": status,
+        "parent_run_id": parent_run_id,
+        "checkpoint_id": checkpoint_id,
+        "lease_epoch": int(lease_epoch) if lease_epoch is not None else None,
+        "merged_paths": [str(p) for p in merged_paths],
+        "conflict_paths": normalized_conflicts,
+        "artifact_ids": [str(aid) for aid in artifact_ids],
+        "declared_output_paths": [str(p) for p in declared_output_paths],
+        "parent_version": int(parent_version) if parent_version is not None else None,
+        "attempts": max(0, int(attempts)),
+        "last_error": str(last_error)[:500] if last_error else None,
+        "updated_at": updated_at,
+    }
+
+
+@dataclass(frozen=True, slots=True)
 class IsolatedWorkspaceCommitResult:
     """隔离子工作区经显式清单与冲突校验提交至父工作区的结果摘要。"""
 
@@ -453,6 +504,9 @@ class IsolatedWorkspaceCommitResult:
     parent_version: int | None = None
     parent_manifest_sha256: str | None = None
     committed: bool = False
+    artifact_ids: tuple[str, ...] = ()
+    merge_status: Literal["merged", "pending", "pending_retry", "skipped"] = "skipped"
+    last_error: str | None = None
 
 
 def resolve_sandbox_resource_spec(

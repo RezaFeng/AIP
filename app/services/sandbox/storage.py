@@ -23,9 +23,12 @@ from uuid import uuid4
 from loguru import logger
 from pydantic_ai.workspaces import FileEntry
 
+from app.core.settings import ArtifactStorageSettings
+from app.services.artifacts.blob import BlobIntegrityError, open_blob_stream
 from app.services.sandbox.mounts import (
     MAX_WORKSPACE_BYTES,
     MAX_WORKSPACE_FILES,
+    CommittedDeliverableBlob,
     IsolatedWorkspaceCommitResult,
     SandboxFileEntry,
     SandboxSkillMount,
@@ -1288,78 +1291,64 @@ def _scan_child_changes_sync(child_dir: Path) -> tuple[dict[str, dict[str, int |
     return manifest, changes
 
 
-async def commit_isolated_workspace_outputs_to_parent(
+async def _stream_verified_deliverable_blob(
+    blob: CommittedDeliverableBlob,
+    *,
+    max_bytes: int,
+    artifact_settings: ArtifactStorageSettings | None = None,
+) -> bytes:
+    """从不可变对象存储流式读取已提交交付物并逐块复核 byte_size 与 SHA-256（绝不读取可变子工作区磁盘）。"""
+    expected_size = int(blob.byte_size)
+    if expected_size <= 0 or expected_size > max_bytes:
+        raise BlobIntegrityError(f"交付物 {blob.source_path} 大小超出允许范围（{expected_size} B）")
+    stream = await open_blob_stream(
+        blob.storage_key,
+        expected_sha256=blob.sha256,
+        expected_size=expected_size,
+        max_bytes=max_bytes,
+        settings=artifact_settings,
+    )
+    chunks: list[bytes] = []
+    digest = hashlib.sha256()
+    total = 0
+    aclose = getattr(stream.chunks, "aclose", None)
+    try:
+        async for chunk in stream.chunks:
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > max_bytes or total > expected_size:
+                raise BlobIntegrityError(f"交付物 {blob.source_path} 流式字节数超出预期")
+            digest.update(chunk)
+            chunks.append(chunk)
+    finally:
+        if callable(aclose):
+            with suppress(Exception):
+                await aclose()
+    if total != expected_size or digest.hexdigest() != blob.sha256:
+        raise BlobIntegrityError(f"交付物 {blob.source_path} 流式摘要与已提交 SHA-256 不一致")
+    return b"".join(chunks)
+
+
+async def _commit_verified_entries_to_parent_workspace(
     *,
     run_id: str,
     parent_run_id: str | None,
     parent_scope_key: str,
     parent_dir: Path,
-    child_dir: Path,
+    child_dir: Path | None,
     thread_id: str,
     lock_registry: WorkspacePathLockRegistry,
-    declared_output_paths: Sequence[str],
-    allowed_published_paths: Sequence[str] = (),
+    manifest: dict[str, dict[str, int | str]],
+    selected_changes: Sequence[tuple[str, str, bytes]],
+    skipped: Sequence[str],
+    artifact_ids: Sequence[str] = (),
     conflict_policy: Literal["save_conflict_copy", "reject"] = "save_conflict_copy",
     expected_parent_base_version: int | None = None,
     max_workspace_bytes: int = MAX_WORKSPACE_BYTES,
     max_workspace_files: int = MAX_WORKSPACE_FILES,
 ) -> IsolatedWorkspaceCommitResult:
-    """显式将 isolated 子工作区已声明的有效交付输出经清单与冲突校验提交至父工作区。
-
-    - 严禁默认合并全目录差异：必须显式提供非空 `declared_output_paths`；空清单直接返回 0 提交。
-    - 仅允许提交位于 `output/...` 下的交付物或 `allowed_published_paths`（该运行通过 `present_files` 显式发布的产物路径）；
-      其余未声明临时文件或对父工作区继承文件的原地修改一律记入 `skipped_paths` 且禁止写回父目录。
-    - `conflict_policy="reject"` 在单把父工作区排他锁下先完成全量冲突预检，任一写写冲突直接抛 `WorkspaceOutputConflictError` 且零污染父目录。
-    - `conflict_policy="save_conflict_copy"` 将写写冲突另存至 `output/conflict-<tag>/<rel>`，绝不静默覆盖父工作区文件。
-    """
-    if not declared_output_paths:
-        return IsolatedWorkspaceCommitResult(
-            run_id=run_id,
-            parent_run_id=parent_run_id,
-            committed_paths=(),
-            conflict_paths=(),
-            skipped_paths=(),
-            committed=False,
-        )
-
-    normalized_allowed_published: set[str] = set()
-    for raw_pub in allowed_published_paths:
-        try:
-            normalized_allowed_published.add(normalize_workspace_relpath(raw_pub, allow_root=False, strip_prefix=True))
-        except ValueError:
-            continue
-
-    normalized_declared: set[str] = set()
-    skipped: list[str] = []
-    for raw_path in declared_output_paths:
-        clean = normalize_workspace_relpath(raw_path, allow_root=False, strip_prefix=True)
-        if clean.startswith("output/") or clean in normalized_allowed_published:
-            normalized_declared.add(clean)
-        else:
-            skipped.append(clean)
-
-    if not normalized_declared:
-        return IsolatedWorkspaceCommitResult(
-            run_id=run_id,
-            parent_run_id=parent_run_id,
-            committed_paths=(),
-            conflict_paths=(),
-            skipped_paths=tuple(sorted(set(skipped))),
-            committed=False,
-        )
-
-    manifest, all_changes = await asyncio.to_thread(_scan_child_changes_sync, child_dir)
-    selected_changes: list[tuple[str, str, bytes]] = []
-    changed_by_rel = {rel: (rel, sha, data) for rel, sha, data in all_changes}
-    for rel, sha, data in all_changes:
-        if rel in normalized_declared:
-            selected_changes.append((rel, sha, data))
-        else:
-            skipped.append(rel)
-    for declared in sorted(normalized_declared):
-        if declared not in changed_by_rel:
-            skipped.append(declared)
-
+    """将已核验的 `(rel_path, sha256, bytes)` 清单在父工作区排他锁下原子合入父目录（单一真相源合并内核）。"""
     if not selected_changes:
         return IsolatedWorkspaceCommitResult(
             run_id=run_id,
@@ -1368,6 +1357,8 @@ async def commit_isolated_workspace_outputs_to_parent(
             conflict_paths=(),
             skipped_paths=tuple(sorted(set(skipped))),
             committed=False,
+            artifact_ids=tuple(artifact_ids),
+            merge_status="merged",
         )
 
     safe_tag = _CONFLICT_TAG_RE.sub("", thread_id)[:8] or "sub"
@@ -1451,7 +1442,7 @@ async def commit_isolated_workspace_outputs_to_parent(
 
         merged_paths, conflict_paths, parent_ver, parent_manifest = await asyncio.to_thread(_commit_all)
 
-    if merged_paths and child_dir.is_dir() and not child_dir.is_symlink():
+    if merged_paths and child_dir is not None and child_dir.is_dir() and not child_dir.is_symlink():
         with suppress(OSError):
             await asyncio.to_thread(_write_fork_manifest_sync, child_dir.resolve(), updated_manifest)
 
@@ -1464,6 +1455,196 @@ async def commit_isolated_workspace_outputs_to_parent(
         parent_version=parent_ver,
         parent_manifest_sha256=parent_manifest,
         committed=bool(merged_paths or conflict_paths),
+        artifact_ids=tuple(artifact_ids),
+        merge_status="merged",
+    )
+
+
+async def commit_deliverable_blobs_to_parent_workspace(
+    *,
+    run_id: str,
+    parent_run_id: str | None,
+    parent_scope_key: str,
+    parent_dir: Path,
+    child_dir: Path | None,
+    thread_id: str,
+    lock_registry: WorkspacePathLockRegistry,
+    deliverables: Sequence[CommittedDeliverableBlob],
+    skipped_paths: Sequence[str] = (),
+    conflict_policy: Literal["save_conflict_copy", "reject"] = "save_conflict_copy",
+    expected_parent_base_version: int | None = None,
+    max_workspace_bytes: int = MAX_WORKSPACE_BYTES,
+    max_workspace_files: int = MAX_WORKSPACE_FILES,
+    artifact_settings: ArtifactStorageSettings | None = None,
+) -> IsolatedWorkspaceCommitResult:
+    """以子运行已提交的不可变 READY Artifact 对象存储为唯一真相源，流式核验 SHA-256 后原子落盘至父工作区。
+
+    - 严禁读取可变子工作区磁盘文件正文（仅在子目录仍存在时可选读取只读 `.yp-fork-manifest.json` 辅助三方冲突判定）。
+    - 即使子代理在暂存/发布后篡改或删除了工作区磁盘文件，父工作区仍只接收经 `artifact.sha256` 校验的不可变正式字节。
+    """
+    if not deliverables:
+        return IsolatedWorkspaceCommitResult(
+            run_id=run_id,
+            parent_run_id=parent_run_id,
+            committed_paths=(),
+            conflict_paths=(),
+            skipped_paths=tuple(sorted(set(skipped_paths))),
+            committed=False,
+            artifact_ids=(),
+            merge_status="merged",
+        )
+
+    manifest: dict[str, dict[str, int | str]] = {}
+    if child_dir is not None and child_dir.is_dir() and not child_dir.is_symlink():
+        manifest = await asyncio.to_thread(_load_fork_manifest_sync, child_dir.resolve())
+
+    selected_changes: list[tuple[str, str, bytes]] = []
+    committed_artifact_ids: list[str] = []
+    skipped = list(skipped_paths)
+    seen_rels: set[str] = set()
+    for blob in deliverables:
+        try:
+            clean_rel = normalize_workspace_relpath(blob.source_path, allow_root=False, strip_prefix=True)
+        except ValueError:
+            skipped.append(blob.source_path)
+            continue
+        if clean_rel in seen_rels:
+            continue
+        seen_rels.add(clean_rel)
+        verified_bytes = await _stream_verified_deliverable_blob(
+            blob,
+            max_bytes=max_workspace_bytes,
+            artifact_settings=artifact_settings,
+        )
+        selected_changes.append((clean_rel, blob.sha256, verified_bytes))
+        committed_artifact_ids.append(blob.artifact_id)
+
+    return await _commit_verified_entries_to_parent_workspace(
+        run_id=run_id,
+        parent_run_id=parent_run_id,
+        parent_scope_key=parent_scope_key,
+        parent_dir=parent_dir,
+        child_dir=child_dir,
+        thread_id=thread_id,
+        lock_registry=lock_registry,
+        manifest=manifest,
+        selected_changes=selected_changes,
+        skipped=skipped,
+        artifact_ids=committed_artifact_ids,
+        conflict_policy=conflict_policy,
+        expected_parent_base_version=expected_parent_base_version,
+        max_workspace_bytes=max_workspace_bytes,
+        max_workspace_files=max_workspace_files,
+    )
+
+
+async def commit_isolated_workspace_outputs_to_parent(
+    *,
+    run_id: str,
+    parent_run_id: str | None,
+    parent_scope_key: str,
+    parent_dir: Path,
+    child_dir: Path,
+    thread_id: str,
+    lock_registry: WorkspacePathLockRegistry,
+    declared_output_paths: Sequence[str],
+    allowed_published_paths: Sequence[str] = (),
+    conflict_policy: Literal["save_conflict_copy", "reject"] = "save_conflict_copy",
+    expected_parent_base_version: int | None = None,
+    max_workspace_bytes: int = MAX_WORKSPACE_BYTES,
+    max_workspace_files: int = MAX_WORKSPACE_FILES,
+    committed_deliverables: Sequence[CommittedDeliverableBlob] | None = None,
+    artifact_settings: ArtifactStorageSettings | None = None,
+) -> IsolatedWorkspaceCommitResult:
+    """显式将 isolated 子工作区已声明的有效交付输出经清单与冲突校验提交至父工作区。
+
+    - 若提供 `committed_deliverables`，直接走不可变对象存储流式核验路径（绝不读取可变子目录磁盘）。
+    - 严禁默认合并全目录差异：必须显式提供非空 `declared_output_paths`；空清单直接返回 0 提交。
+    - 仅允许提交位于 `output/...` 下的交付物或 `allowed_published_paths`（该运行通过 `present_files` 显式发布的产物路径）；
+      其余未声明临时文件或对父工作区继承文件的原地修改一律记入 `skipped_paths` 且禁止写回父目录。
+    - `conflict_policy="reject"` 在单把父工作区排他锁下先完成全量冲突预检，任一写写冲突直接抛 `WorkspaceOutputConflictError` 且零污染父目录。
+    - `conflict_policy="save_conflict_copy"` 将写写冲突另存至 `output/conflict-<tag>/<rel>`，绝不静默覆盖父工作区文件。
+    """
+    if committed_deliverables is not None:
+        return await commit_deliverable_blobs_to_parent_workspace(
+            run_id=run_id,
+            parent_run_id=parent_run_id,
+            parent_scope_key=parent_scope_key,
+            parent_dir=parent_dir,
+            child_dir=child_dir,
+            thread_id=thread_id,
+            lock_registry=lock_registry,
+            deliverables=committed_deliverables,
+            conflict_policy=conflict_policy,
+            expected_parent_base_version=expected_parent_base_version,
+            max_workspace_bytes=max_workspace_bytes,
+            max_workspace_files=max_workspace_files,
+            artifact_settings=artifact_settings,
+        )
+
+    if not declared_output_paths:
+        return IsolatedWorkspaceCommitResult(
+            run_id=run_id,
+            parent_run_id=parent_run_id,
+            committed_paths=(),
+            conflict_paths=(),
+            skipped_paths=(),
+            committed=False,
+        )
+
+    normalized_allowed_published: set[str] = set()
+    for raw_pub in allowed_published_paths:
+        try:
+            normalized_allowed_published.add(normalize_workspace_relpath(raw_pub, allow_root=False, strip_prefix=True))
+        except ValueError:
+            continue
+
+    normalized_declared: set[str] = set()
+    skipped: list[str] = []
+    for raw_path in declared_output_paths:
+        clean = normalize_workspace_relpath(raw_path, allow_root=False, strip_prefix=True)
+        if clean.startswith("output/") or clean in normalized_allowed_published:
+            normalized_declared.add(clean)
+        else:
+            skipped.append(clean)
+
+    if not normalized_declared:
+        return IsolatedWorkspaceCommitResult(
+            run_id=run_id,
+            parent_run_id=parent_run_id,
+            committed_paths=(),
+            conflict_paths=(),
+            skipped_paths=tuple(sorted(set(skipped))),
+            committed=False,
+        )
+
+    manifest, all_changes = await asyncio.to_thread(_scan_child_changes_sync, child_dir)
+    selected_changes: list[tuple[str, str, bytes]] = []
+    changed_by_rel = {rel: (rel, sha, data) for rel, sha, data in all_changes}
+    for rel, sha, data in all_changes:
+        if rel in normalized_declared:
+            selected_changes.append((rel, sha, data))
+        else:
+            skipped.append(rel)
+    for declared in sorted(normalized_declared):
+        if declared not in changed_by_rel:
+            skipped.append(declared)
+
+    return await _commit_verified_entries_to_parent_workspace(
+        run_id=run_id,
+        parent_run_id=parent_run_id,
+        parent_scope_key=parent_scope_key,
+        parent_dir=parent_dir,
+        child_dir=child_dir,
+        thread_id=thread_id,
+        lock_registry=lock_registry,
+        manifest=manifest,
+        selected_changes=selected_changes,
+        skipped=skipped,
+        conflict_policy=conflict_policy,
+        expected_parent_base_version=expected_parent_base_version,
+        max_workspace_bytes=max_workspace_bytes,
+        max_workspace_files=max_workspace_files,
     )
 
 
@@ -1980,6 +2161,7 @@ __all__ = [
     "WorkspacePathLockRegistry",
     "WorkspaceStorage",
     "WorkspaceSyncResult",
+    "commit_deliverable_blobs_to_parent_workspace",
     "commit_isolated_workspace_outputs_to_parent",
     "compute_workspace_manifest_sync",
     "fork_workspace_from_parent",

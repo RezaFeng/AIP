@@ -19,7 +19,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.artifact import ArtifactVisibility
 from app.core.enums.model import ModelCapability
-from app.core.enums.run import RunState
 from app.core.enums.tool import (
     BuiltinCapability,
     CapabilityOperation,
@@ -29,7 +28,6 @@ from app.core.enums.tool import (
     ToolEffect,
 )
 from app.core.settings import AppSettings
-from app.core.tenant import TenantScopeMode, get_tenant_scope, system_cross_tenant_scope
 from app.models.run import AgentRun
 from app.services.artifacts.codecs import (
     ArtifactValidationError,
@@ -48,7 +46,6 @@ from app.core.execution import AttemptRef
 from app.services.sandbox.lifecycle import (
     SandboxScope,
     SandboxSessionManager,
-    get_shared_sandbox_backend,
     resolve_sandbox_scope,
     resolve_sandbox_scope_chain_from_db,
 )
@@ -64,6 +61,10 @@ from app.services.sandbox.mounts import (
 from app.services.sandbox.workspace import (
     SandboxWorkspaceBackend,
     SandboxWorkspaceCapability,
+    commit_isolated_run_deliverables_to_parent,
+    mark_isolated_workspace_merge_pending_retry as mark_isolated_workspace_merge_pending_retry,
+    read_isolated_workspace_merge_state as read_isolated_workspace_merge_state,
+    reconcile_pending_isolated_workspace_commits as reconcile_pending_isolated_workspace_commits,
     resolve_run_skill_path_authority,
     wrap_run_workspace,
 )
@@ -405,16 +406,22 @@ async def _publish_single_workspace_file(
         if known_size > max_bytes:
             raise ArtifactValidationError(f"超过单交付物大小上限（{_format_size_limit(max_bytes)}）")
 
+    same_run_ready_by_source: dict[str, dict[str, Any]] = {}
+    if same_run_ready_map:
+        for (sp, _sha), item_meta in same_run_ready_map.items():
+            same_run_ready_by_source.setdefault(sp, item_meta)
+    if source_path in same_run_ready_by_source:
+        # 本轮已通过 present_files 显式发布过同路径 READY 交付物：
+        # 无论后续可变磁盘是否被静默改写，终态自动扫描均幂等复用已发布正式交付物，严禁再暂存一份未批准的覆写副本。
+        return dict(same_run_ready_by_source[source_path])
+
     async with _open_publishable_file(workspace, capability, workspace_path, max_bytes=max_bytes) as readable_path:
         precomputed_stat: tuple[int, str] | None = None
         need_hash_check = bool(
-            (prior_source_paths and prior_digests and source_path in prior_source_paths)
-            or (same_run_ready_map and any(sp == source_path for sp, _ in same_run_ready_map))
+            prior_source_paths and prior_digests and source_path in prior_source_paths
         )
         if need_hash_check:
             precomputed_stat = await asyncio.to_thread(hash_local_file, readable_path)
-            if same_run_ready_map and (source_path, precomputed_stat[1]) in same_run_ready_map:
-                return dict(same_run_ready_map[(source_path, precomputed_stat[1])])
             if prior_digests and (source_path, precomputed_stat[1]) in prior_digests:
                 return None
         artifact = await stage_generated_artifact_from_path(
@@ -469,118 +476,21 @@ async def commit_completed_isolated_workspace_outputs(
     conflict_policy: Literal["save_conflict_copy", "reject"] = "save_conflict_copy",
     expected_lease_epoch: int | None = None,
 ) -> IsolatedWorkspaceCommitResult | None:
-    """隔离子工作区唯一受控终态输出合并入口：仅在 Run 已原子落盘 COMPLETED 且检查点与执行代次匹配时提交已声明输出至直接父工作区。
-
-    - 非 isolated 非空间子任务直接返回 None。
-    - 任何 RUNNING、CANCEL_REQUESTED、CANCELLED、FAILED、检查点不匹配或失权 Attempt 均返回 committed=False（对父目录零污染）。
-    - 自动合并本次运行通过 `present_files` 已发布的 READY 交付物 `source_path`；合并后声明清单为空时直接返回 0 提交。
+    """隔离子工作区唯一受控终态输出合并入口：仅在 Run 已原子落盘 COMPLETED 且检查点与执行代次匹配时，
+    从已提交的不可变 READY 交付物对象存储流式核验 SHA-256 并合入直接父工作区（绝不重读可变子工作区磁盘）。
     """
-    async def _load_run_and_published() -> tuple[AgentRun | None, list[str]]:
-        async with sessions() as db:
-            current = await db.get(AgentRun, run_id)
-            if current is None or current.is_deleted != 0:
-                return None, []
-            ready_map = await list_run_ready_deliverables_by_source(
-                db,
-                run_id=current.id,
-                owner_id=current.owner_id,
-            )
-            published_sources = sorted({sp for sp, _ in ready_map.keys() if sp})
-            return current, published_sources
-
-    if get_tenant_scope().mode == TenantScopeMode.UNSET:
-        with system_cross_tenant_scope("workspace_commit_completed_isolated"):
-            run, published_sources = await _load_run_and_published()
-    else:
-        run, published_sources = await _load_run_and_published()
-
-    if (
-        run is None
-        or run.parent_run_id is None
-        or run.workspace_mode != AgentWorkspaceMode.ISOLATED.value
-        or run.space_id is not None
-    ):
-        return None
-
-    if run.state != RunState.COMPLETED:
-        return IsolatedWorkspaceCommitResult(
-            run_id=run_id,
-            parent_run_id=run.parent_run_id,
-            committed_paths=(),
-            committed=False,
-        )
-    if expected_checkpoint_id is not None and run.checkpoint_id != expected_checkpoint_id:
-        return IsolatedWorkspaceCommitResult(
-            run_id=run_id,
-            parent_run_id=run.parent_run_id,
-            committed_paths=(),
-            committed=False,
-        )
-    effective_lease_epoch: int | None = expected_lease_epoch
-    if attempt is not None:
-        if (
-            attempt.run_id != run.id
-            or attempt.tenant_id != int(run.tenant_id)
-            or int(run.lease_epoch or 0) != attempt.epoch
-        ):
-            return IsolatedWorkspaceCommitResult(
-                run_id=run_id,
-                parent_run_id=run.parent_run_id,
-                committed_paths=(),
-                committed=False,
-            )
-        effective_lease_epoch = attempt.epoch
-    elif effective_lease_epoch is not None and int(run.lease_epoch or 0) != int(effective_lease_epoch):
-        return IsolatedWorkspaceCommitResult(
-            run_id=run_id,
-            parent_run_id=run.parent_run_id,
-            committed_paths=(),
-            committed=False,
-        )
-
-    merged_declared = list(
-        dict.fromkeys(
-            [
-                *(str(p) for p in declared_output_paths if isinstance(p, str) and p.strip()),
-                *published_sources,
-            ]
-        )
-    )
-    if not merged_declared:
-        return IsolatedWorkspaceCommitResult(
-            run_id=run_id,
-            parent_run_id=run.parent_run_id,
-            committed_paths=(),
-            committed=False,
-        )
-
     cap = _extract_workspace_capability(workspace_or_caps)
-    if cap is not None:
-        return await cap.commit_isolated_outputs(
-            sessions,
-            declared_output_paths=merged_declared,
-            allowed_published_paths=published_sources,
-            conflict_policy=conflict_policy,
-            expected_checkpoint_id=expected_checkpoint_id,
-            expected_lease_epoch=effective_lease_epoch,
-        )
-
-    active = settings if settings is not None else AppSettings()
-    manager = SandboxSessionManager(
-        backend=get_shared_sandbox_backend(active),
-        settings=active,
-        owns_backend=False,
-    )
-    return await manager.commit_isolated_workspace_outputs(
-        run.id,
-        run.parent_run_id,
-        sessions=sessions,
-        declared_output_paths=merged_declared,
-        allowed_published_paths=published_sources,
-        conflict_policy=conflict_policy,
+    manager = cap.manager if cap is not None else None
+    return await commit_isolated_run_deliverables_to_parent(
+        sessions,
+        run_id,
+        manager=manager,
         expected_checkpoint_id=expected_checkpoint_id,
-        expected_lease_epoch=effective_lease_epoch,
-        settings=active,
+        declared_output_paths=declared_output_paths,
+        attempt=attempt,
+        settings=settings,
+        conflict_policy=conflict_policy,
+        expected_lease_epoch=expected_lease_epoch,
     )
 
 
