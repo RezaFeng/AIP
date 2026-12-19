@@ -53,7 +53,12 @@ from app.services.runtime.lifecycle import (
 from app.services.runtime.queries import load_run_user_message_and_attachments
 from app.services.runtime.streaming.bus import notify_run_event, notify_worker_wakeup
 from app.services.sessions.delegation import detach_delegation_for_new_main_run
-from app.services.sessions.inbox import INBOX_STATE_CLAIMED, INBOX_STATE_EXPIRED, INBOX_STATE_PENDING
+from app.services.sessions.inbox import (
+    INBOX_STATE_CLAIMED,
+    INBOX_STATE_DISPATCHED,
+    INBOX_STATE_EXPIRED,
+    INBOX_STATE_PENDING,
+)
 from app.services.sessions.service import (
     effective_session_model,
     get_visible_session,
@@ -403,7 +408,7 @@ async def create_session_run(
                 update(SessionInboxEvent)
                 .where(
                     SessionInboxEvent.session_id == session_id,
-                    SessionInboxEvent.state.in_((INBOX_STATE_PENDING, INBOX_STATE_CLAIMED)),
+                    SessionInboxEvent.state.in_((INBOX_STATE_PENDING, INBOX_STATE_CLAIMED, INBOX_STATE_DISPATCHED)),
                     SessionInboxEvent.is_deleted == 0,
                     SessionInboxEvent.cancel_epoch < current_cancel_epoch,
                 )

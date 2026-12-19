@@ -60,6 +60,7 @@ from app.services.sessions.inbox import (
     INBOX_SOURCE_SUBAGENT_TERMINAL,
     INBOX_SOURCE_WORKSPACE_TASK_TERMINAL,
     INBOX_STATE_CONSUMED,
+    INBOX_STATE_DISPATCHED,
     INBOX_STATE_PENDING,
     claim_due_session_inbox_batch,
     enqueue_session_inbox_event,
@@ -704,7 +705,7 @@ async def test_canonical_lossless_delivery_builder_spills_large_answers_and_inbo
         async with env.sessions() as db:
             ev1_after = await db.get(SessionInboxEvent, ev1_id)
             ev2_after = await db.get(SessionInboxEvent, ev2_id)
-            assert ev1_after is not None and ev1_after.state == INBOX_STATE_CONSUMED
+            assert ev1_after is not None and ev1_after.state == INBOX_STATE_DISPATCHED
             assert ev1_after.consumed_by_run_id == wakeup_run.id
             # 第 2 条超出窗口未装入，必须回退 PENDING 留待下一轮投递，绝不丢失或提前确认！
             assert ev2_after is not None and ev2_after.state == INBOX_STATE_PENDING
@@ -999,18 +1000,18 @@ async def test_inbox_wakeup_enforces_max_run_input_chars_strict_fifo_and_oversiz
                     )
                 ).all()
             }
-            consumed_prefix = [eid for eid in ordered_ids if rows_after_w1[eid].state == INBOX_STATE_CONSUMED]
+            dispatched_prefix = [eid for eid in ordered_ids if rows_after_w1[eid].state == INBOX_STATE_DISPATCHED]
             pending_suffix = [eid for eid in ordered_ids if rows_after_w1[eid].state == INBOX_STATE_PENDING]
-            assert 1 <= len(consumed_prefix) < len(ordered_ids)
+            assert 1 <= len(dispatched_prefix) < len(ordered_ids)
             assert len(pending_suffix) >= 1
-            # 严格 FIFO 切分：consumed 必须是精确前缀，pending 必须是精确后缀
-            assert consumed_prefix + pending_suffix == ordered_ids
-            for eid in consumed_prefix:
+            # 严格 FIFO 切分：投递绑定阶段必须是 dispatched 精确前缀（尚未被模型执行前绝不提前标为 consumed），pending 必须是精确后缀
+            assert dispatched_prefix + pending_suffix == ordered_ids
+            for eid in dispatched_prefix:
                 assert rows_after_w1[eid].consumed_by_run_id == wave_1_run.id
             for eid in pending_suffix:
                 assert rows_after_w1[eid].consumed_by_run_id is None
 
-        # 完成第 1 波次主运行，第 2 波次无缝消费剩余 FIFO 后缀
+        # 完成第 1 波次主运行（触发终态确认 dispatched -> consumed），第 2 波次无缝消费剩余 FIFO 后缀
         async with env.sessions.begin() as db:
             w1_claimed = await claim_run(db, wave_1_run.id, worker_id="w-inbox-256k-exec1")
             await complete_run(db, w1_claimed.id, attempt_from_run(w1_claimed), final_text="第一波已处理")
@@ -1019,6 +1020,10 @@ async def test_inbox_wakeup_enforces_max_run_input_chars_strict_fifo_and_oversiz
         assert batch_2 is not None and list(batch_2.event_ids) == pending_suffix
         wave_2_run = await execute_session_inbox_wakeup(batch_2, "w-inbox-256k-2", sessions=env.sessions)
         assert wave_2_run is not None
+
+        async with env.sessions.begin() as db:
+            w2_claimed = await claim_run(db, wave_2_run.id, worker_id="w-inbox-256k-exec2")
+            await complete_run(db, w2_claimed.id, attempt_from_run(w2_claimed), final_text="第二波已处理")
 
         async with env.sessions() as db:
             remaining_pending = list(

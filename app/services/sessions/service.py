@@ -1200,7 +1200,7 @@ async def cancel_session_supervision_tree(
         update(SessionInboxEvent)
         .where(
             SessionInboxEvent.session_id == locked_session.id,
-            SessionInboxEvent.state.in_(("pending", "claimed")),
+            SessionInboxEvent.state.in_(("pending", "claimed", "dispatched")),
             SessionInboxEvent.is_deleted == 0,
         )
         .values(

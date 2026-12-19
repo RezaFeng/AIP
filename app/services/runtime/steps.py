@@ -1624,6 +1624,7 @@ class HarnessDeps:
             model_name=cfg.model_name,
             model_external_id=cfg.model_external_id,
             current_date=shanghai_now().strftime("%Y-%m-%d"),
+            context_window=cfg.context_window,
         )
 
     @property

@@ -89,6 +89,69 @@ async def save_run_attachments(db: AsyncSession, run_id: str, artifacts: list[Ar
     )
 
 
+async def link_existing_artifacts_to_run_message(
+    db: AsyncSession,
+    *,
+    run_id: str,
+    owner_id: int,
+    artifact_ids: Sequence[str],
+    include_in_context: bool = False,
+) -> int:
+    """将已持久化的只读/交付产物（如超大收件箱转存文件）绑定至目标运行的首条消息，使其自动挂载到沙箱只读 /input 目录。"""
+    unique_ids = list(dict.fromkeys(str(aid).strip() for aid in artifact_ids if isinstance(aid, str) and str(aid).strip()))
+    if not unique_ids:
+        return 0
+    message_id = await db.scalar(
+        select(AgentRunMessage.id)
+        .where(AgentRunMessage.run_id == run_id, AgentRunMessage.role == MessageRole.USER)
+        .order_by(AgentRunMessage.id.asc())
+        .limit(1)
+    )
+    if message_id is None:
+        return 0
+    existing_attached = set(
+        (
+            await db.scalars(
+                select(AgentMessageAttachment.artifact_id).where(AgentMessageAttachment.message_id == message_id)
+            )
+        ).all()
+    )
+    rows = list(
+        (
+            await db.scalars(
+                select(Artifact).where(
+                    Artifact.id.in_(unique_ids),
+                    Artifact.owner_id == owner_id,
+                    Artifact.state == ArtifactState.READY,
+                    Artifact.is_deleted == 0,
+                )
+            )
+        ).all()
+    )
+    by_id = {row.id: row for row in rows}
+    start_pos = len(existing_attached)
+    added = 0
+    for item_id in unique_ids:
+        if item_id in existing_attached or item_id not in by_id:
+            continue
+        art = by_id[item_id]
+        db.add(
+            AgentMessageAttachment(
+                message_id=message_id,
+                artifact_id=art.id,
+                position=start_pos + added,
+                filename=art.filename,
+                media_type=art.media_type,
+                byte_size=int(art.byte_size or 0),
+                included_in_context=bool(include_in_context),
+            )
+        )
+        added += 1
+    if added > 0:
+        await db.flush()
+    return added
+
+
 def filter_vision_context_ids(
     supports_vision: bool,
     artifacts: Sequence[Artifact],

@@ -1864,6 +1864,96 @@ async def save_deliverable_text(
     }
 
 
+async def save_inbox_overflow_artifact(
+    db: AsyncSession,
+    *,
+    event_id: str,
+    owner_id: int,
+    text: str,
+    run_id: str | None = None,
+    existing_artifact_id: str | None = None,
+    filename: str | None = None,
+    settings: ArtifactStorageSettings | None = None,
+) -> dict[str, Any]:
+    """将超大单条收件箱事件完整载荷幂等落盘为不可变只读产物，供主运行按需检索全文。"""
+    active = settings if settings is not None else ArtifactStorageSettings()
+    if existing_artifact_id:
+        found = await db.scalar(
+            select(Artifact).where(
+                Artifact.id == existing_artifact_id,
+                Artifact.owner_id == owner_id,
+                Artifact.state == ArtifactState.READY,
+                Artifact.is_deleted == 0,
+            )
+        )
+        if found is not None:
+            return {
+                "artifact_id": found.id,
+                "filename": found.filename,
+                "media_type": found.media_type,
+                "byte_size": int(found.byte_size or 0),
+                "visibility": found.visibility or ArtifactVisibility.INTERNAL.value,
+            }
+    clean_name = (filename or f"inbox-event-{event_id[:12]}.md").strip()[:255]
+    publication_key = "inbox-overflow-" + hashlib.sha256(str(event_id).encode("utf-8")).hexdigest()[:48]
+    if run_id is not None:
+        by_pub = await db.scalar(
+            select(Artifact).where(
+                Artifact.run_id == run_id,
+                Artifact.publication_key == publication_key,
+                Artifact.is_deleted == 0,
+            )
+        )
+        if by_pub is not None:
+            return {
+                "artifact_id": by_pub.id,
+                "filename": by_pub.filename,
+                "media_type": by_pub.media_type,
+                "byte_size": int(by_pub.byte_size or 0),
+                "visibility": by_pub.visibility or ArtifactVisibility.INTERNAL.value,
+            }
+    limit = generated_max_bytes(active)
+    data = text.encode("utf-8")
+    if not data or len(data) > limit:
+        raise ArtifactValidationError(f"收件箱事件转存文本为空或超过 {limit // (1024 * 1024)} MiB")
+    digest = hashlib.sha256(data).hexdigest()
+    key = uuid4().hex
+    try:
+        await write_bytes_blob(key, data, settings=active)
+        async with db.begin_nested():
+            await enforce_owner_quota(db, owner_id, add_count=1, add_bytes=len(data), settings=active)
+            now = shanghai_now(naive=True)
+            artifact = Artifact(
+                id=str(uuid4()),
+                owner_id=owner_id,
+                run_id=run_id,
+                publication_key=publication_key,
+                filename=clean_name,
+                media_type="text/markdown",
+                byte_size=len(data),
+                sha256=digest,
+                storage_key=key,
+                source=ArtifactOrigin.GENERATED,
+                visibility=ArtifactVisibility.INTERNAL.value,
+                state=ArtifactState.READY,
+                expires_at=now + timedelta(days=max(1, active.retention_days)),
+                is_deleted=0,
+                status=1,
+            )
+            db.add(artifact)
+            await db.flush()
+    except BaseException:
+        await _cleanup_uncommitted_blob(key, settings=active)
+        raise
+    return {
+        "artifact_id": artifact.id,
+        "filename": artifact.filename,
+        "media_type": artifact.media_type,
+        "byte_size": int(artifact.byte_size or 0),
+        "visibility": artifact.visibility or ArtifactVisibility.INTERNAL.value,
+    }
+
+
 # ── Run 完成原子晋升钩子（彻底解除 runs/lifecycle -> Artifact 侵入） ──
 
 

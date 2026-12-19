@@ -113,6 +113,7 @@ from app.services.sessions.inbox import (
     INBOX_SOURCE_SUBAGENT_BLOCKED,
     INBOX_SOURCE_SUBAGENT_TERMINAL,
     INBOX_STATE_CLAIMED,
+    INBOX_STATE_DISPATCHED,
     INBOX_STATE_EXPIRED,
     INBOX_STATE_PENDING,
     enqueue_session_inbox_event,
@@ -2254,7 +2255,7 @@ async def on_delegation_run_state_changed(db: AsyncSession, run: AgentRun, state
                         update(SessionInboxEvent)
                         .where(
                             SessionInboxEvent.session_id == run.session_id,
-                            SessionInboxEvent.state.in_((INBOX_STATE_PENDING, INBOX_STATE_CLAIMED)),
+                            SessionInboxEvent.state.in_((INBOX_STATE_PENDING, INBOX_STATE_CLAIMED, INBOX_STATE_DISPATCHED)),
                             SessionInboxEvent.is_deleted == 0,
                         )
                         .values(

@@ -56,6 +56,7 @@ from app.services.sessions.inbox import (
     INBOX_SOURCE_SUBAGENT_TERMINAL,
     INBOX_SOURCE_WORKSPACE_TASK_TERMINAL,
     INBOX_STATE_CONSUMED,
+    INBOX_STATE_DISPATCHED,
     INBOX_STATE_PENDING,
     claim_due_session_inbox_batch,
     consume_running_inbox_events,
@@ -186,7 +187,7 @@ async def test_reactive_inbox_coalesce_wakeup_and_running_direct_delivery(tmp_pa
 
         async with env.sessions() as db:
             ev_after = list((await db.scalars(select(SessionInboxEvent).where(SessionInboxEvent.session_id == session_id))).all())
-            assert all(e.state == INBOX_STATE_CONSUMED and e.consumed_by_run_id == wakeup_run.id for e in ev_after)
+            assert all(e.state == INBOX_STATE_DISPATCHED and e.consumed_by_run_id == wakeup_run.id for e in ev_after)
             msg = await db.scalar(select(AgentRunMessage).where(AgentRunMessage.run_id == wakeup_run.id))
             assert msg is not None
             assert "Alpha" in msg.content and "Beta" in msg.content
