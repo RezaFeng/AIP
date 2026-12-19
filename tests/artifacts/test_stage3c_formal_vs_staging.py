@@ -500,7 +500,9 @@ async def test_post_commit_error_never_deletes_committed_ready_formal_blob(
     async def _boom_notify(*args: Any, **kwargs: Any) -> None:
         raise RuntimeError("simulated redis notify failure")
 
-    monkeypatch.setattr("app.services.artifacts.store.notify_run_event", _boom_notify)
+    from app.core.execution import get_run_event_sink
+
+    monkeypatch.setattr(get_run_event_sink(), "notify_run_event", _boom_notify)
     with pytest.raises(RuntimeError, match="simulated redis notify failure"):
         await stage_generated_artifact(
             sessions,

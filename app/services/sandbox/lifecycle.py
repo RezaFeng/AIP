@@ -618,6 +618,14 @@ def _base_sandbox_scope(
     )
 
 
+def _uses_session_persistent_workspace_clause() -> Any:
+    """根运行（parent_run_id IS NULL）以及非 isolated 子运行共享所属会话持久沙箱；仅 isolated 子运行拥有独立 :sub: 工作区。"""
+    return or_(
+        AgentRun.parent_run_id.is_(None),
+        AgentRun.workspace_mode != AgentWorkspaceMode.ISOLATED.value,
+    )
+
+
 def resolve_sandbox_scope(
     run: AgentRun,
     *,
@@ -2087,7 +2095,7 @@ class SandboxSessionManager:
                     if (is_isolated_sub or not handle.scope.session_id)
                     else (
                         AgentRun.session_id == handle.scope.session_id,
-                        AgentRun.workspace_mode != AgentWorkspaceMode.ISOLATED.value,
+                        _uses_session_persistent_workspace_clause(),
                     )
                 )
                 async with sessions() as db:
@@ -2373,7 +2381,7 @@ async def _is_lease_busy(
             select(AgentRun.id)
             .where(
                 AgentRun.session_id == lease.session_id,
-                AgentRun.workspace_mode != AgentWorkspaceMode.ISOLATED.value,
+                _uses_session_persistent_workspace_clause(),
                 AgentRun.state.in_(active_states),
                 *extra_conds,
             )
