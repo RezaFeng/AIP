@@ -190,7 +190,11 @@ def attempt_from_run(run: AgentRun) -> AttemptRef:
     )
 
 
-def decode_step_cursor(snapshot: RunStepSnapshot) -> StepCursor:
+def decode_step_cursor(
+    snapshot: RunStepSnapshot,
+    *,
+    legacy_has_trailing_tool_calls: bool = False,
+) -> StepCursor:
     """单一游标解码器：存在 cursor 时严格校验版本（未知版本失败关闭）；
     缺失 cursor 时仅保留单向历史读取（退出判据：`SELECT count(*) FROM yp_run_step_snapshot WHERE state_json->>'cursor' IS NULL` 归零后移除）。
     """
@@ -198,6 +202,7 @@ def decode_step_cursor(snapshot: RunStepSnapshot) -> StepCursor:
         snapshot.state_json if isinstance(snapshot.state_json, Mapping) else None,
         node_name=snapshot.node_name,
         pending_interrupt_json=snapshot.pending_interrupt_json if isinstance(snapshot.pending_interrupt_json, Mapping) else None,
+        legacy_has_trailing_tool_calls=legacy_has_trailing_tool_calls,
     )
 
 

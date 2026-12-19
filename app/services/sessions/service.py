@@ -1,7 +1,7 @@
 from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
@@ -57,16 +57,13 @@ from app.services.runs.hooks import (
     register_run_completion_hook,
     register_session_supervision_cancel_hook,
 )
-import app.services.runs.lifecycle as _runs_lifecycle
 from app.services.runs.lifecycle import (
     TERMINAL_STATES,
-    RunConflictError,
+    cancel_session_runs_batch,
     drain_run_notifications,
     list_child_runs,
     queue_blackboard_revision,
-    queue_run_cancel_signal,
-    queue_run_notification,
-    transition_run_state,
+    soft_delete_runs_batch,
 )
 from app.services.runs.streaming.sse import bump_blackboard_revision
 from app.services.sandbox.sessions import destroy_scope_sandbox
@@ -1187,7 +1184,6 @@ async def cancel_session_supervision_tree(
 
     current_time = now or shanghai_now(naive=True)
     grace_seconds = max(1, int((worker_settings or WorkerSettings()).cancel_grace_seconds))
-    cancel_deadline = current_time + timedelta(seconds=grace_seconds)
 
     locked_session.cancel_epoch = int(locked_session.cancel_epoch or 0) + 1
     locked_session.cancelled_at = current_time
@@ -1244,86 +1240,18 @@ async def cancel_session_supervision_tree(
 
     main_runs = [item for item in active_runs if not _is_delegated_subagent_run(item)]
     subagent_runs = [item for item in active_runs if _is_delegated_subagent_run(item)]
-    batch_cancel_fn = getattr(_runs_lifecycle, "cancel_session_runs_batch", None)
-    if callable(batch_cancel_fn):
-        cancel_res = await batch_cancel_fn(
-            db,
-            main_runs=main_runs,
-            subagent_runs=subagent_runs,
-            actor_id=actor_id,
-            now=current_time,
-            cancel_grace_seconds=grace_seconds,
-            failure_code="user_cancelled",
-        )
-        cancelled_main_run_ids = list(cancel_res.cancelled_main_run_ids)
-        cancelled_subagent_run_ids = list(cancel_res.cancelled_subagent_run_ids)
-        active_cancelling_count = int(cancel_res.active_cancelling_count)
-    else:
-        cancelled_main_run_ids = []
-        cancelled_subagent_run_ids = []
-        active_cancelling_count = 0
-
-        for target_run in (*subagent_runs, *main_runs):
-            is_main = not _is_delegated_subagent_run(target_run)
-            bucket = cancelled_main_run_ids if is_main else cancelled_subagent_run_ids
-            for _ in range(5):
-                if target_run.state == RunState.CANCELLED:
-                    if target_run.id not in bucket:
-                        bucket.append(target_run.id)
-                    break
-                if target_run.state in TERMINAL_STATES:
-                    break
-                if target_run.state == RunState.CANCEL_REQUESTED:
-                    if target_run.cancel_deadline_at is None:
-                        target_run.cancel_deadline_at = cancel_deadline
-                        await db.flush()
-                    queue_run_cancel_signal(db, target_run.id)
-                    queue_run_notification(db, target_run.id, terminal=False)
-                    bucket.append(target_run.id)
-                    active_cancelling_count += 1
-                    break
-                if target_run.state == RunState.RUNNING:
-                    try:
-                        updated = await transition_run_state(
-                            db,
-                            target_run,
-                            RunState.CANCEL_REQUESTED,
-                            now=current_time,
-                            cancel_grace_seconds=grace_seconds,
-                        )
-                    except RunConflictError:
-                        await db.refresh(target_run)
-                        continue
-                    queue_run_cancel_signal(db, updated.id)
-                    queue_run_notification(db, updated.id, terminal=False)
-                    bucket.append(updated.id)
-                    active_cancelling_count += 1
-                    break
-                # QUEUED / INTERRUPTED 直接落入 CANCELLED 终态
-                await db.execute(
-                    update(RunInterrupt)
-                    .where(
-                        RunInterrupt.run_id == target_run.id,
-                        RunInterrupt.state == InterruptState.PENDING,
-                        RunInterrupt.is_deleted == 0,
-                    )
-                    .values(state=InterruptState.CANCELLED, resolved_by=actor_id, resolved_at=current_time)
-                    .execution_options(synchronize_session=False)
-                )
-                try:
-                    updated = await transition_run_state(
-                        db,
-                        target_run,
-                        RunState.CANCELLED,
-                        now=current_time,
-                        failure_code="user_cancelled",
-                    )
-                except RunConflictError:
-                    await db.refresh(target_run)
-                    continue
-                queue_run_notification(db, updated.id, terminal=True)
-                bucket.append(updated.id)
-                break
+    cancel_res = await cancel_session_runs_batch(
+        db,
+        main_runs=main_runs,
+        subagent_runs=subagent_runs,
+        actor_id=actor_id,
+        now=current_time,
+        cancel_grace_seconds=grace_seconds,
+        failure_code="user_cancelled",
+    )
+    cancelled_main_run_ids = list(cancel_res.cancelled_main_run_ids)
+    cancelled_subagent_run_ids = list(cancel_res.cancelled_subagent_run_ids)
+    active_cancelling_count = int(cancel_res.active_cancelling_count)
 
     audit(
         db,
@@ -1578,16 +1506,7 @@ async def rewind_agent_session(
     rewound_child_ids = [item.id for item in rewound_child_rows]
     all_rewound_run_ids = [*rewound_root_ids, *rewound_child_ids]
 
-    soft_delete_fn = getattr(_runs_lifecycle, "soft_delete_runs_batch", None)
-    if callable(soft_delete_fn):
-        await soft_delete_fn(db, run_ids=all_rewound_run_ids)
-    else:
-        await db.execute(
-            update(AgentRun)
-            .where(AgentRun.id.in_(all_rewound_run_ids), AgentRun.is_deleted == 0)
-            .values(is_deleted=1)
-            .execution_options(synchronize_session=False)
-        )
+    await soft_delete_runs_batch(db, run_ids=all_rewound_run_ids)
     await db.execute(
         update(AgentRunMessage)
         .where(AgentRunMessage.run_id.in_(all_rewound_run_ids), AgentRunMessage.is_deleted == 0)

@@ -12,8 +12,12 @@ from app.core.concurrency import QoSLane
 from app.core.lifespan import freeze_lifespan_hooks, is_lifespan_hooks_frozen, unfreeze_lifespan_hooks
 from app.core.settings import AppSettings
 from app.services.agents.service import register_agent_governance_plugins
-import app.services.artifacts.store as _artifacts_store_mod
-from app.services.artifacts.store import register_artifact_plugins
+from app.services.artifacts.store import (
+    freeze_artifact_registries,
+    is_artifact_registries_frozen,
+    register_artifact_plugins,
+    unfreeze_artifact_registries,
+)
 from app.services.auth.hooks import (
     freeze_auth_hook_registries,
     is_auth_hook_registries_frozen,
@@ -25,7 +29,7 @@ from app.services.automations.dispatcher import (
     register_automation_plugins,
     unfreeze_automation_registries,
 )
-import app.services.harness.context as _harness_context_mod
+from app.services.harness.context import register_harness_run_state_listeners
 from app.services.mcp.tool_source import register_mcp_tool_source
 from app.services.memory.extractor import build_default_memory_model_resolver
 from app.services.memory.hooks import build_memory_deps, build_memory_runtime_settings, register_memory_plugins
@@ -68,9 +72,17 @@ from app.services.runs.streaming.bus import (
     register_stream_bus_lifecycle,
     unfreeze_stream_bus_registries,
 )
-import app.services.sandbox.sessions as _sandbox_sessions_mod
-from app.services.sandbox.sessions import register_sandbox_plugins
-import app.services.sandbox.workspace as _sandbox_workspace_mod
+from app.services.sandbox.sessions import (
+    freeze_sandbox_registries,
+    is_sandbox_registries_frozen,
+    register_sandbox_plugins,
+    unfreeze_sandbox_registries,
+)
+from app.services.sandbox.workspace import (
+    freeze_workspace_registries,
+    is_workspace_registries_frozen,
+    unfreeze_workspace_registries,
+)
 from app.services.sessions.blackboard import register_session_blackboard_plugin
 from app.services.sessions.delegation import (
     freeze_delegation_registries,
@@ -105,11 +117,23 @@ from app.services.spaces.timeline import (
     is_space_timeline_registries_frozen,
     unfreeze_space_timeline_registries,
 )
-import app.services.tools.approval as _tools_approval_mod
-from app.services.tools.approval import register_tool_approval_interrupt_handler
+from app.services.tools.approval import (
+    freeze_approval_registries,
+    is_approval_registries_frozen,
+    register_tool_approval_interrupt_handler,
+    unfreeze_approval_registries,
+)
 from app.services.tools.assembly import register_builtin_tool_sources
-import app.services.tools.authorization as _tools_authorization_mod
-import app.services.tools.registry as _tools_registry_mod
+from app.services.tools.authorization import (
+    freeze_authorization_registries,
+    is_authorization_registries_frozen,
+    unfreeze_authorization_registries,
+)
+from app.services.tools.registry import (
+    freeze_tool_registries,
+    is_tool_registries_frozen,
+    unfreeze_tool_registries,
+)
 
 AssemblyRole = Literal["api", "worker", "test"]
 
@@ -144,18 +168,6 @@ WORKSPACE_DOMAIN_PLUGIN_ORDER: tuple[str, ...] = (
 _PLUGIN_REGISTRIES_FROZEN: bool = False
 
 
-def _iter_peer_registry_controls() -> tuple[tuple[object, str, str, str], ...]:
-    """收集跨分支工具/产物/沙箱域可选暴露的冻结控制三元组 (module, freeze_fn, unfreeze_fn, is_frozen_fn)。"""
-    return (
-        (_tools_registry_mod, "freeze_tool_registries", "unfreeze_tool_registries", "is_tool_registries_frozen"),
-        (_tools_approval_mod, "freeze_approval_registries", "unfreeze_approval_registries", "is_approval_registries_frozen"),
-        (_tools_authorization_mod, "freeze_authorization_registries", "unfreeze_authorization_registries", "is_authorization_registries_frozen"),
-        (_artifacts_store_mod, "freeze_artifact_registries", "unfreeze_artifact_registries", "is_artifact_registries_frozen"),
-        (_sandbox_sessions_mod, "freeze_sandbox_registries", "unfreeze_sandbox_registries", "is_sandbox_registries_frozen"),
-        (_sandbox_workspace_mod, "freeze_workspace_registries", "unfreeze_workspace_registries", "is_workspace_registries_frozen"),
-    )
-
-
 def freeze_plugin_registries() -> None:
     """统一冻结全仓全局插件注册表，冻结后任何 register_* / unregister_* / clear_* 变更均直接抛 RuntimeError。"""
     global _PLUGIN_REGISTRIES_FROZEN
@@ -173,10 +185,12 @@ def freeze_plugin_registries() -> None:
     freeze_automation_registries()
     freeze_delegation_registries()
     freeze_workspace_task_registries()
-    for mod, freeze_name, _unfreeze_name, _check_name in _iter_peer_registry_controls():
-        fn = getattr(mod, freeze_name, None)
-        if callable(fn):
-            fn()
+    freeze_tool_registries()
+    freeze_approval_registries()
+    freeze_authorization_registries()
+    freeze_artifact_registries()
+    freeze_sandbox_registries()
+    freeze_workspace_registries()
     _PLUGIN_REGISTRIES_FROZEN = True
 
 
@@ -197,16 +211,18 @@ def unfreeze_plugin_registries() -> None:
     unfreeze_automation_registries()
     unfreeze_delegation_registries()
     unfreeze_workspace_task_registries()
-    for mod, _freeze_name, unfreeze_name, _check_name in _iter_peer_registry_controls():
-        fn = getattr(mod, unfreeze_name, None)
-        if callable(fn):
-            fn()
+    unfreeze_tool_registries()
+    unfreeze_approval_registries()
+    unfreeze_authorization_registries()
+    unfreeze_artifact_registries()
+    unfreeze_sandbox_registries()
+    unfreeze_workspace_registries()
     _PLUGIN_REGISTRIES_FROZEN = False
 
 
 def is_plugin_registries_frozen() -> bool:
     """返回全仓插件注册表是否处于冻结态。"""
-    core_frozen = all(
+    return all(
         (
             _PLUGIN_REGISTRIES_FROZEN,
             is_lifespan_hooks_frozen(),
@@ -223,15 +239,14 @@ def is_plugin_registries_frozen() -> bool:
             is_automation_registries_frozen(),
             is_delegation_registries_frozen(),
             is_workspace_task_registries_frozen(),
+            is_tool_registries_frozen(),
+            is_approval_registries_frozen(),
+            is_authorization_registries_frozen(),
+            is_artifact_registries_frozen(),
+            is_sandbox_registries_frozen(),
+            is_workspace_registries_frozen(),
         )
     )
-    if not core_frozen:
-        return False
-    for mod, _freeze_name, _unfreeze_name, check_name in _iter_peer_registry_controls():
-        check_fn = getattr(mod, check_name, None)
-        if callable(check_fn) and not bool(check_fn()):
-            return False
-    return True
 
 
 @dataclass(frozen=True, slots=True)
@@ -294,9 +309,7 @@ def assemble_plugins(
     registered.append("builtin_interrupt_handlers")
     register_builtin_tool_sources()
     registered.append("builtin_tool_sources")
-    harness_listener_reg = getattr(_harness_context_mod, "register_harness_run_state_listeners", None)
-    if callable(harness_listener_reg):
-        harness_listener_reg()
+    register_harness_run_state_listeners()
     registered.append("harness_run_state")
     register_artifact_plugins()
     registered.append("artifacts")

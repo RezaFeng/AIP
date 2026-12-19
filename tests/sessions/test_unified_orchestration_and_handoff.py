@@ -612,7 +612,8 @@ async def test_space_assistant_delegation_ad_hoc_and_ambient_restrictions(tmp_pa
                     "update_queued_workspace_task",
                     "cancel_workspace_task",
                 }
-                assert ws_by_name["dispatch_workspace_task"].decision.is_denied is False
+                assert ws_by_name["list_workspace_tasks"].decision.is_denied is False
+                assert ws_by_name["dispatch_workspace_task"].decision.is_denied is True
                 assert ws_by_name["update_queued_workspace_task"].decision.is_denied is True
                 assert ws_by_name["cancel_workspace_task"].decision.is_denied is True
 

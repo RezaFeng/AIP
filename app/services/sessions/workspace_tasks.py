@@ -57,12 +57,12 @@ from app.services.runs.hooks import (
     register_run_context_provider,
     register_run_state_listener,
 )
-import app.services.runs.lifecycle as _runs_lifecycle
 from app.services.runs.lifecycle import (
     TERMINAL_STATES,
     PostCommitSignals,
     RunConflictError,
     RunNotFoundError,
+    bind_run_delivery_target,
     create_run,
     flush_post_commit_signals,
     pop_post_commit_signals,
@@ -134,21 +134,12 @@ async def _bind_workspace_task_delivery_credential(
     request_key: str | None = None,
 ) -> None:
     """将跨会话完成通知目标持久化到 AgentRun.delivery_target_session_id，并在初始事件元数据绑定派发时刻 origin_cancel_epoch。"""
-    bind_fn = getattr(_runs_lifecycle, "bind_run_delivery_target", None)
-    if callable(bind_fn):
-        await bind_fn(
-            db,
-            run_id=spawned_run_id,
-            delivery_target_session_id=origin_session_id,
-            request_key=request_key,
-        )
-    else:
-        spawned_row = await db.get(AgentRun, spawned_run_id)
-        if spawned_row is not None:
-            spawned_row.delivery_target_session_id = origin_session_id
-            if request_key is not None:
-                spawned_row.request_key = request_key
-            await db.flush()
+    await bind_run_delivery_target(
+        db,
+        run_id=spawned_run_id,
+        delivery_target_session_id=origin_session_id,
+        request_key=request_key,
+    )
 
     initial_event = await db.scalar(
         select(AgentRunEvent)
@@ -597,19 +588,12 @@ def _make_dispatch_workspace_task_tool(context: ToolContext) -> Tool[Any]:
                                 request_key=None if supports_request_key else task_request_key,
                             )
                         elif has_deterministic_key and not supports_request_key:
-                            bind_fn = getattr(_runs_lifecycle, "bind_run_delivery_target", None)
-                            if callable(bind_fn):
-                                await bind_fn(
-                                    db,
-                                    run_id=spawned_id,
-                                    delivery_target_session_id=None,
-                                    request_key=task_request_key,
-                                )
-                            else:
-                                spawned_space_run = await db.get(AgentRun, spawned_id)
-                                if spawned_space_run is not None:
-                                    spawned_space_run.request_key = task_request_key
-                                    await db.flush()
+                            await bind_run_delivery_target(
+                                db,
+                                run_id=spawned_id,
+                                delivery_target_session_id=None,
+                                request_key=task_request_key,
+                            )
                     signals = pop_post_commit_signals(db)
                     payload = {**result, "notify_on_complete": notify_on_complete}
             elif current_run.project_id is not None and current_run.space_id is None:

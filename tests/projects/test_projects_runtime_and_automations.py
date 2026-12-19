@@ -32,7 +32,9 @@ from tests.support.artifacts import presigned_upload_file
 from tests.support.models import invoke_tool
 from tests.support.v2 import TestUserSpec, seed_model, v2_test_env
 
-register_project_plugins()
+@pytest.fixture(autouse=True)
+def _register_project_test_plugins() -> None:
+    register_project_plugins()
 
 
 @pytest.mark.anyio

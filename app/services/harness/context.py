@@ -553,6 +553,7 @@ async def fork_checkpoint_state(
         node_name="seed",
         step_index=0,
         state=cloned,
+        parent_checkpoint_id=source_checkpoint_id,
         metadata={"forked_from_thread_id": source_thread_id, "forked_from_checkpoint_id": source_checkpoint_id},
         tenant_id=snap.tenant_id,
     )

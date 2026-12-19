@@ -26,7 +26,11 @@ from app.models.run import AgentRun, AgentRunEvent, RunStepSnapshot, RunWorkerHe
 from app.models.session import AgentSession
 from app.services.harness.context import HarnessState, save_step_snapshot
 from app.services.harness.engine import execute_text_run
-from app.services.harness.loop import _is_error_tool_return, _normalize_error_signature, _stable_digest
+from app.services.harness.decisions import (
+    is_error_tool_return,
+    normalize_error_signature,
+    stable_digest,
+)
 from app.services.runs.events import RunningEventDraft, append_running_events, persist_run_task_list
 from app.services.runs.hooks import register_session_supervision_cancel_hook, unregister_session_supervision_cancel_hook
 from app.services.runs.lifecycle import (
@@ -503,7 +507,7 @@ def test_detect_loops_recognizes_json_failed_delegations_and_normalizes_volatile
         content=json.dumps({"ok": False, "circuit_open": True, "error": "circuit tripped"}),
         tool_call_id="c1",
     )
-    assert _is_error_tool_return(p_circuit) is True
+    assert is_error_tool_return(p_circuit) is True
 
     p_all_failed = ToolReturnPart(
         tool_name="delegate_to_agent",
@@ -517,14 +521,14 @@ def test_detect_loops_recognizes_json_failed_delegations_and_normalizes_volatile
         ),
         tool_call_id="c2",
     )
-    assert _is_error_tool_return(p_all_failed) is True
+    assert is_error_tool_return(p_all_failed) is True
 
     p_partial_ok = ToolReturnPart(
         tool_name="delegate_to_agent",
         content=json.dumps({"results": [{"run_id": str(uuid4()), "state": "completed"}]}),
         tool_call_id="c3",
     )
-    assert _is_error_tool_return(p_partial_ok) is False
+    assert is_error_tool_return(p_partial_ok) is False
 
     payload_1 = json.dumps(
         {
@@ -540,8 +544,8 @@ def test_detect_loops_recognizes_json_failed_delegations_and_normalizes_volatile
             "error": "lease_expired",
         }
     )
-    assert _stable_digest(payload_1) == _stable_digest(payload_2)
-    assert _normalize_error_signature("delegate_to_agent", payload_1) == _normalize_error_signature(
+    assert stable_digest(payload_1) == stable_digest(payload_2)
+    assert normalize_error_signature("delegate_to_agent", payload_1) == normalize_error_signature(
         "delegate_to_agent", payload_2
     )
 

@@ -75,7 +75,6 @@ from app.services.runs.hooks import (
     register_run_dispatch_filter,
     register_run_state_listener,
 )
-import app.services.runs.lifecycle as _runs_lifecycle
 from app.services.runs.lifecycle import (
     TERMINAL_STATES,
     RootBudgetExceededError,
@@ -93,6 +92,9 @@ from app.services.runs.lifecycle import (
     release_root_budget_action,
     request_cancel_by_system,
     reserve_root_budget_action,
+    set_run_execution_mode,
+    transfer_supervised_runs_on_handoff,
+    update_run_wait_dependencies,
     resolve_root_run_id,
     settle_root_budget_action,
 )
@@ -333,13 +335,7 @@ async def register_wait_dependencies(
                 edges.setdefault(intr.run_id, set()).update(child_ids)
 
     validate_wait_dependencies_acyclic(edges, waiter_run_id, normalized)
-    update_deps_fn = getattr(_runs_lifecycle, "update_run_wait_dependencies", None)
-    if callable(update_deps_fn):
-        return list(await update_deps_fn(db, run_id=waiter_run_id, dependency_ids=normalized, merge=True))
-    merged = list(dict.fromkeys([*(waiter.wait_dependency_ids or ()), *normalized]))
-    waiter.wait_dependency_ids = merged
-    await db.flush()
-    return merged
+    return list(await update_run_wait_dependencies(db, run_id=waiter_run_id, dependency_ids=normalized, merge=True))
 
 
 async def transfer_pending_delivery_targets(
@@ -427,47 +423,16 @@ async def transfer_pending_delivery_targets(
                 )
             ).all()
         ]
-        transfer_fn = getattr(_runs_lifecycle, "transfer_supervised_runs_on_handoff", None)
-        if callable(transfer_fn):
-            moved = int(
-                await transfer_fn(
-                    db,
-                    descendant_ids=descendant_ids,
-                    direct_child_ids=direct_child_ids,
-                    target_session_id=target_session_id,
-                    target_cancel_epoch=target_epoch,
-                    target_parent_run_id=effective_target_run_id,
-                )
+        moved = int(
+            await transfer_supervised_runs_on_handoff(
+                db,
+                descendant_ids=descendant_ids,
+                direct_child_ids=direct_child_ids,
+                target_session_id=target_session_id,
+                target_cancel_epoch=target_epoch,
+                target_parent_run_id=effective_target_run_id,
             )
-        else:
-            child_res = await db.execute(
-                update(AgentRun)
-                .where(
-                    AgentRun.id.in_(descendant_ids),
-                    AgentRun.is_deleted == 0,
-                    AgentRun.state.not_in(TERMINAL_STATES),
-                )
-                .values(
-                    session_id=target_session_id,
-                    delivery_target_session_id=target_session_id,
-                    execution_mode=RunExecutionMode.BACKGROUND.value,
-                    cancel_epoch=target_epoch,
-                )
-                .execution_options(synchronize_session=False)
-            )
-            moved = int(child_res.rowcount or 0)
-            # 原子转移直接活跃子任务的监督责任（parent_run_id -> 目标接棒运行或剥离旧父），彻底切断旧父的结果/交付物/根预算归属
-            if direct_child_ids:
-                await db.execute(
-                    update(AgentRun)
-                    .where(
-                        AgentRun.id.in_(direct_child_ids),
-                        AgentRun.is_deleted == 0,
-                        AgentRun.state.not_in(TERMINAL_STATES),
-                    )
-                    .values(parent_run_id=effective_target_run_id)
-                    .execution_options(synchronize_session=False)
-                )
+        )
         # 迁移活跃子任务的根预算预留归属：释放旧根占额并记入新目标根
         if active_descendant_ids:
             new_root_id = (
@@ -2018,16 +1983,7 @@ async def detach_delegation_for_new_main_run(db: AsyncSession, session: AgentSes
     active = [c for c in children if c.state not in TERMINAL_STATES]
     now = shanghai_now(naive=True)
     if children:
-        set_mode_fn = getattr(_runs_lifecycle, "set_run_execution_mode", None)
-        if callable(set_mode_fn):
-            await set_mode_fn(db, execution_mode=RunExecutionMode.BACKGROUND, parent_run_id=waiting.id)
-        else:
-            await db.execute(
-                update(AgentRun)
-                .where(AgentRun.parent_run_id == waiting.id, AgentRun.is_deleted == 0)
-                .values(execution_mode=RunExecutionMode.BACKGROUND.value)
-                .execution_options(synchronize_session=False)
-            )
+        await set_run_execution_mode(db, execution_mode=RunExecutionMode.BACKGROUND, parent_run_id=waiting.id)
         for child in children:
             child.execution_mode = RunExecutionMode.BACKGROUND.value
     intr.state, intr.resolved_at, intr.resolution = InterruptState.CANCELLED, now, {"decision": "detach", "reason": "user_continued_chat"}

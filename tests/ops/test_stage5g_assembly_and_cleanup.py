@@ -222,12 +222,15 @@ def test_plugin_registries_freeze_blocks_all_post_startup_mutations() -> None:
 def test_migrated_service_modules_have_zero_import_time_register_calls() -> None:
     """校验已迁移模块在导入期顶层零隐式 register_* 调用，全部由 app/assembly.py 显式装配。"""
     checked_paths = (
+        ROOT / "app/services/harness/context.py",
         ROOT / "app/services/memory/policy.py",
         ROOT / "app/services/runs/interrupts.py",
         ROOT / "app/services/runs/streaming/ag_ui.py",
         ROOT / "app/services/runs/streaming/bus.py",
         ROOT / "app/services/sessions/delegation.py",
         ROOT / "app/services/spaces/routing_executor.py",
+        ROOT / "app/services/tools/approval.py",
+        ROOT / "app/services/tools/assembly.py",
     )
     violations: list[str] = []
     for path in checked_paths:

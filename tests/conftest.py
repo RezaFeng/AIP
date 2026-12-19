@@ -20,6 +20,17 @@ import app.services.artifacts.derived as _derived_module  # noqa: E402
 from tests.support.s3 import InMemoryS3Client  # noqa: E402
 
 
+def pytest_collectstart() -> None:
+    """收集阶段保护：防止前序测试模块顶层导入 app.main 触发生产冻结后阻塞后续测试模块收集。"""
+    if is_plugin_registries_frozen():
+        unfreeze_plugin_registries()
+
+
+def pytest_collectreport() -> None:
+    if is_plugin_registries_frozen():
+        unfreeze_plugin_registries()
+
+
 @pytest.fixture(autouse=True)
 def _ensure_test_registries_mutable() -> Iterator[None]:
     """受控测试解冻夹具：确保导入 app.main 或主动测试冻结后，单测仍可安全打桩与重置，并在用例结束时恢复可写。"""

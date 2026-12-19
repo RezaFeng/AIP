@@ -273,16 +273,6 @@ class ToolSpec:
     require_active_on_resolve: bool = True
 
     @property
-    def is_available(self) -> Callable[[AsyncSession, AgentRun], Awaitable[bool]] | None:
-        """极简只读过渡属性，待 harness/loop.py 同步清理后移除。"""
-        return None
-
-    @property
-    def extract_control_state(self) -> Callable[..., dict[str, Any]] | None:
-        """极简只读过渡属性，待 harness/loop.py 同步清理后移除。"""
-        return None
-
-    @property
     def name(self) -> str:
         return self.definition.name
 

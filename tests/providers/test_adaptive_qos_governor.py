@@ -413,8 +413,9 @@ async def test_client_pool_httpx_response_hook_observes_success_and_error_rateli
     pool = ProviderClientPool()
     profile = TransportProfile(provider_id=55, base_url="http://10.20.0.1/v1")
     client = pool.get_client(profile)
-    # 保持 _build_http_client 注入的 event_hooks["response"]，仅替换传输层为 MockTransport
+    # 保持 _build_http_client 注入的 event_hooks["response"]，仅替换传输层为 MockTransport（清空环境变量代理 mounts）
     client._transport = httpx.MockTransport(handler)
+    client._mounts.clear()
     try:
         # 1. 成功 200 响应携带低水位 remaining=10/100 -> 立即进入恢复期，P2 退避，P0 放行
         resp1 = await client.get("http://10.20.0.1/v1/models")

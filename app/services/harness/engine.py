@@ -1603,7 +1603,7 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
                     redis_enabled=ctx.settings.run.redis_enabled,
                 )
             try:
-                decoded_cursor = decode_step_cursor(drain_snap)
+                decode_step_cursor(drain_snap)
             except UnsupportedCursorVersionError:
                 return await finish_interrupted(
                     ctx.sessions,
@@ -1613,6 +1613,14 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
                     redis_enabled=ctx.settings.run.redis_enabled,
                 )
             drain_state = await load_harness_state(db, drain_snap)
+            decoded_cursor = decode_step_cursor(
+                drain_snap,
+                legacy_has_trailing_tool_calls=bool(
+                    drain_state.messages
+                    and isinstance(drain_state.messages[-1], ModelResponse)
+                    and drain_state.messages[-1].tool_calls
+                ),
+            )
         if drain_snap is not None and drain_state is not None:
             recovery_decision = decide_recovery(
                 ctx.run.state,

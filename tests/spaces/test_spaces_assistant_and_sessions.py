@@ -782,7 +782,8 @@ async def test_space_task_tool_rbac_and_ambient_trigger_guards(tmp_path: Path):
 
             ro_space_specs = await WorkspaceTaskToolSource().specs(db, ambient_run, context=ctx_src)
             ro_space_by_name = {s.name: s for s in ro_space_specs}
-            assert ro_space_by_name["dispatch_workspace_task"].decision.is_denied is False
+            assert ro_space_by_name["list_workspace_tasks"].decision.is_denied is False
+            assert ro_space_by_name["dispatch_workspace_task"].decision.is_denied is True
             assert ro_space_by_name["update_queued_workspace_task"].decision.is_denied is True
             assert ro_space_by_name["cancel_workspace_task"].decision.is_denied is True
 
