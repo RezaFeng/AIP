@@ -13,7 +13,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from pydantic_ai.exceptions import ToolFailed
+from pydantic_ai.exceptions import ModelRetry, ToolFailed
 from pydantic_ai.messages import ToolCallPart
 import pytest
 from sqlalchemy import select
@@ -23,7 +23,7 @@ from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.artifact import ArtifactState
 from app.core.enums.model import ModelCapability
 from app.core.enums.run import RunEventType, RunState
-from app.core.enums.tool import BuiltinCapability, CapabilityOperation, CapabilityResource
+from app.core.enums.tool import BuiltinCapability, CapabilityOperation, CapabilityResource, SandboxLeaseState
 from app.core.security import build_execution_principal_from_run
 from app.core.settings import AppSettings, ArtifactStorageSettings, CodeSandboxSettings
 from app.core.tenant import tenant_scope
@@ -32,6 +32,7 @@ from app.models.artifact import Artifact
 from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, AgentRunEvent
+from app.models.sandbox import SandboxLease
 from app.models.session import AgentSession
 from app.models.tenant import Tenant, TenantMember
 from app.services.artifacts.blob import BlobIntegrityError, write_bytes_blob
@@ -54,11 +55,17 @@ from app.services.sandbox.compute import (
     SandboxConfigurationError,
 )
 from app.services.sandbox.lifecycle import SandboxSessionManager
-from app.services.sandbox.mounts import BackendCapabilities, MountPlan, ProvisioningIdentity
+from app.services.sandbox.mounts import (
+    BackendCapabilities,
+    CommittedDeliverableBlob,
+    MountPlan,
+    ProvisioningIdentity,
+)
 from app.services.sandbox.storage import LocalWorkspaceStorageAdapter, WorkspacePathLockRegistry
 from app.services.sandbox.workspace import (
     SandboxWorkspaceBackend,
     SandboxWorkspaceCapability,
+    load_committed_run_deliverable_blobs,
     wrap_run_workspace,
 )
 from app.services.tools.bindings import (
@@ -74,6 +81,7 @@ from app.services.tools.builtin.workspace import (
     commit_completed_isolated_workspace_outputs,
     present_files_tool,
     publish_workspace_output_deliverables,
+    resolve_effective_artifact_publish_limits,
 )
 from app.services.tools.definitions import (
     AuthorizedInvocation,
@@ -1123,6 +1131,439 @@ async def test_p1_11_sandbox_capability_constraints_propagate_to_compute_provisi
 
             shell_cap = next(c for c in resolved_shell.capabilities if isinstance(c, Shell))
             assert shell_cap.default_timeout == 13.0
+    finally:
+        await manager.aclose()
+        await engine.dispose()
+
+
+@pytest.mark.slow
+@pytest.mark.anyio
+async def test_adv_defect1_reused_db_active_session_sandbox_fails_closed_on_network_deny(
+    tmp_path: Path,
+) -> None:
+    """对抗回归（Defect #1 / P1-11）：
+    Run 1 在持久化会话 S 中以 network_enabled=True 创建容器 C1（network_deny=False）并释放进程内 run 句柄，
+    但 DB 中 SandboxLease(scope_key=..., state=ACTIVE, sandbox_id=C1) 保持活跃。
+    随后策略收紧为 network_enabled=False，Run 2 在同一会话 S 中调用 execute_python 与 run_command：
+    即便 manager.has_active_run(run2.id) 为 False，也必须在 acquire_for_run 与工具入口双层 fail-closed
+    抛 SandboxConfigurationError，且对 C1 零命令执行。
+    """
+    engine = create_test_sqlite_engine(tmp_path / "adv-defect1-net.db")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    settings, ws_root = _make_settings(tmp_path, sandbox_timeout=60, network_deny=False)
+    spy_backend = _SpyComputeBackend(ws_root)
+    manager = SandboxSessionManager(backend=spy_backend, settings=settings, owns_backend=False)
+
+    try:
+        with tenant_scope(1):
+            await _seed_base(
+                sessions,
+                governance_policy={"sandbox_network_enabled": True, "sandbox_max_timeout_seconds": 60},
+            )
+            run1 = await _seed_run(sessions, thread_id="t-root", workspace_mode=AgentWorkspaceMode.SHARED.value)
+
+            ctx1 = ToolContext(
+                sessions=sessions,
+                run_id=run1.id,
+                owner_id=1,
+                lease_token=run1.lease_token or "",
+                settings=settings,
+                sandbox_manager=manager,
+            )
+            py1 = code_execution_tool(ctx1)
+            out1 = json.loads(await invoke_tool(py1, ctx1, {"code": "print('run1')", "input_artifact_ids": None}))
+            assert out1["exit_code"] == 0
+            assert len(spy_backend.provisioned_plans) == 1
+            assert spy_backend.provisioned_plans[0].network_deny is False
+            c1 = spy_backend.instances["spy-1"]
+            assert len(c1.exec_requests) == 1
+
+            # 释放 Run 1 进程内句柄（持久化会话沙箱容器 C1 与 DB ACTIVE 租约保留）
+            await manager.close_run(run1.id)
+            assert not manager.has_active_run(run1.id)
+            async with sessions() as db:
+                lease = await db.scalar(select(SandboxLease).where(SandboxLease.session_id == "s-reg"))
+                assert lease is not None
+                assert lease.state == SandboxLeaseState.ACTIVE
+                assert lease.sandbox_id == c1.instance_id
+
+            # 策略收紧为 network_enabled=False，且完成 Run 1 后启动同会话 Run 2
+            await _complete_run_with_snapshot(sessions, run1, settings)
+            async with sessions.begin() as db:
+                tenant = await db.get(Tenant, 1)
+                assert tenant is not None
+                tenant.governance_policy = {"sandbox_network_enabled": False, "sandbox_max_timeout_seconds": 30}
+
+            run2 = await _seed_run(sessions, thread_id="t-root", workspace_mode=AgentWorkspaceMode.SHARED.value)
+            assert not manager.has_active_run(run2.id)
+
+            # 1) execute_python 必须 fail-closed 抛 SandboxConfigurationError 且 C1 零新增执行
+            ctx2 = ToolContext(
+                sessions=sessions,
+                run_id=run2.id,
+                owner_id=1,
+                lease_token=run2.lease_token or "",
+                settings=settings,
+                sandbox_manager=manager,
+            )
+            py2 = code_execution_tool(ctx2)
+            with pytest.raises(SandboxConfigurationError, match="network_enabled=False"):
+                await invoke_tool(py2, ctx2, {"code": "print('must-not-run')", "input_artifact_ids": None})
+            assert len(c1.exec_requests) == 1
+            assert not manager.has_active_run(run2.id)
+
+            # 2) run_command（经 SandboxWorkspaceBackend.run）同样必须 fail-closed 且 C1 零新增执行
+            resolver = make_worker_tool_resolver(
+                sessions,
+                sources=(WorkspaceToolSource(), CodeExecutionToolSource()),
+                sandbox_manager=manager,
+                settings=settings,
+            )
+            async with sessions() as db:
+                resolved2 = await resolver(db, run2)
+            ws_cap2 = next(cap for cap in resolved2.capabilities if isinstance(cap, SandboxWorkspaceCapability))
+            with pytest.raises(SandboxConfigurationError, match="network_enabled=False"):
+                await ws_cap2.workspace.run("echo must-not-run", shell=True)
+            assert len(c1.exec_requests) == 1
+            assert not manager.has_active_run(run2.id)
+    finally:
+        await manager.aclose()
+        await engine.dispose()
+
+
+@pytest.mark.slow
+@pytest.mark.anyio
+async def test_adv_defect2_present_files_republish_quota_bypass_aliases_and_fail_closed_policy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """对抗回归（Defect #2 / P1-10 / P1-11）：
+    1) max_single_bytes=1000, max_total_bytes=1000, max_files=2 别名约束生效并求交取最小；
+    2) Call 1 发布 a.txt(10 B) + b.txt(900 B) = 910 B (count=2)；
+       原内容重复 present_files(a.txt) 幂等复用既有 Artifact（+0 行/+0 字节）；
+       覆写 a.txt 为 900 B 后 Call 2（新 action_id）必须被总大小/数量配额拒绝，零第 3 行插入；
+       覆写 a.txt 为同体积 10 B 新内容后 Call 3 也因新摘要需新增行而被文件数上限拒绝；
+    3) resolve_effective_artifact_publish_limits 策略事实加载失败时必须 fail-closed 抛错，不得静默退回宽平台上限。
+    """
+    engine = create_test_sqlite_engine(tmp_path / "adv-defect2-quota.db")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    settings, _ws_root = _make_settings(tmp_path, max_file_bytes=10 * 1024 * 1024)
+    backend = LocalBwrapBackend(settings.code_sandbox, allow_unsafe_fallback=True)
+    backend._bwrap_mode = "none"
+    manager = SandboxSessionManager(backend=backend, settings=settings, owns_backend=False)
+
+    try:
+        with tenant_scope(1):
+            await _seed_base(sessions)
+            run = await _seed_run(sessions, thread_id="t-root", workspace_mode=AgentWorkspaceMode.SHARED.value)
+
+            # 1) 验证 max_single_bytes 与 max_files 别名及与 max_file_bytes/max_file_count 求交取最小
+            alias_cap = Capability.of(
+                CapabilityResource.ARTIFACT,
+                CapabilityOperation.PUBLISH,
+                max_single_bytes=1000,
+                max_total_bytes=1000,
+                max_files=2,
+            )
+            alias_inv = AuthorizedInvocation(
+                invocation_id="inv-alias",
+                principal=build_execution_principal_from_run(run),
+                capability=alias_cap,
+                verified_binding=ToolBinding(
+                    tool_name="present_files",
+                    decision=ToolAuthorizationDecision(outcome="allow", reason="test"),  # type: ignore[arg-type]
+                ),
+                execution_budget=ExecutionBudget(timeout_seconds=30),
+                decision=ToolAuthorizationDecision(outcome="allow", reason="test"),  # type: ignore[arg-type]
+            )
+            resolved_limits = await resolve_effective_artifact_publish_limits(
+                sessions,
+                run,
+                settings=settings,
+                authorized_invocation=alias_inv,
+            )
+            assert resolved_limits.max_single_bytes == 1000
+            assert resolved_limits.max_total_bytes == 1000
+            assert resolved_limits.max_file_count == 2
+
+            both_keys_inv = AuthorizedInvocation(
+                invocation_id="inv-both",
+                principal=build_execution_principal_from_run(run),
+                capability=Capability.of(
+                    CapabilityResource.ARTIFACT,
+                    CapabilityOperation.PUBLISH,
+                    max_file_bytes=800,
+                    max_single_bytes=400,
+                    max_file_count=5,
+                    max_files=2,
+                    max_total_bytes=1200,
+                ),
+                verified_binding=alias_inv.verified_binding,
+                execution_budget=alias_inv.execution_budget,
+                decision=alias_inv.decision,
+            )
+            narrowed_both = await resolve_effective_artifact_publish_limits(
+                sessions,
+                run,
+                settings=settings,
+                authorized_invocation=both_keys_inv,
+            )
+            assert narrowed_both.max_single_bytes == 400
+            assert narrowed_both.max_file_count == 2
+            assert narrowed_both.max_total_bytes == 1200
+
+            # 2) 反例复现：Call 1 发布 a.txt(10 B) + b.txt(900 B) = 910 B, count=2
+            be = SandboxWorkspaceBackend(manager=manager, sessions=sessions, run=run, settings=settings)
+            ws = wrap_run_workspace(be)
+            await ws.write_bytes("/workspace/output/a.txt", b"a" * 10)
+            await ws.write_bytes("/workspace/output/b.txt", b"b" * 900)
+
+            def _make_ctx(action_id: str) -> ToolContext:
+                return ToolContext(
+                    sessions=sessions,
+                    run_id=run.id,
+                    owner_id=1,
+                    lease_token=run.lease_token or "",
+                    settings=settings,
+                    sandbox_manager=manager,
+                    runtime=ToolExecutionRuntime(authorized_invocation=alias_inv, action_id=action_id),
+                )
+
+            ctx_c1 = _make_ctx("c1")
+            presenter = present_files_tool(ctx_c1)
+            out_c1 = json.loads(
+                await invoke_tool(
+                    presenter,
+                    ctx_c1,
+                    {"paths": ["/workspace/output/a.txt", "/workspace/output/b.txt"]},
+                )
+            )
+            assert sorted(item["filename"] for item in out_c1["published"]) == ["a.txt", "b.txt"]
+            a_v1_id = next(item["artifact_id"] for item in out_c1["published"] if item["filename"] == "a.txt")
+
+            # 同内容重复调用（即便换 action_id）：精准 (source_path, sha256) 幂等复用，不新增行、不超额
+            ctx_idem = _make_ctx("c1-idem")
+            out_idem = json.loads(await invoke_tool(presenter, ctx_idem, {"paths": ["/workspace/output/a.txt"]}))
+            assert len(out_idem["published"]) == 1
+            assert out_idem["published"][0]["artifact_id"] == a_v1_id
+
+            # 覆写 a.txt 为 900 B（新摘要）并调用 Call 2 (action_id="c2") -> 必须被配额拒绝
+            await ws.write_bytes("/workspace/output/a.txt", b"A" * 900)
+            ctx_c2 = _make_ctx("c2")
+            with pytest.raises(ModelRetry, match="总大小|数量"):
+                await invoke_tool(presenter, ctx_c2, {"paths": ["/workspace/output/a.txt"]})
+
+            # 覆写 a.txt 为与 v1 同体积 10 B 的新内容（不同 sha256）并调用 Call 3 -> 需新增第 3 行，被数量上限拒绝
+            await ws.write_bytes("/workspace/output/a.txt", b"Z" * 10)
+            ctx_c3 = _make_ctx("c3")
+            with pytest.raises(ModelRetry, match="数量"):
+                await invoke_tool(presenter, ctx_c3, {"paths": ["/workspace/output/a.txt"]})
+
+            async with sessions() as db:
+                ready_arts = list(
+                    (
+                        await db.scalars(
+                            select(Artifact).where(
+                                Artifact.run_id == run.id,
+                                Artifact.state == ArtifactState.READY,
+                                Artifact.is_deleted == 0,
+                            )
+                        )
+                    ).all()
+                )
+            assert len(ready_arts) == 2
+            assert sum(int(a.byte_size or 0) for a in ready_arts) == 910
+
+            # 3) fail-closed：resolve_run_policy_facts 异常时禁止静默退回宽平台配额
+            async def _boom_facts(*_args: Any, **_kwargs: Any) -> Any:
+                raise RuntimeError("policy database unreachable")
+
+            monkeypatch.setattr(workspace_tools, "resolve_run_policy_facts", _boom_facts)
+            with pytest.raises(RuntimeError, match="policy database unreachable"):
+                await resolve_effective_artifact_publish_limits(sessions, run, settings=settings)
+    finally:
+        await manager.aclose()
+        await engine.dispose()
+
+
+@pytest.mark.slow
+@pytest.mark.anyio
+async def test_adv_defect4_pending_crash_same_session_reconcile_python_and_manager_blob_commit(
+    tmp_path: Path,
+) -> None:
+    """对抗回归（Defect #4 / P1-01）：
+    1) complete_run 后进程崩溃导致 DELIVERY_COMPLETED 停留在 status="pending"（lease_token=None）：
+       父工作区下次访问自动将 "pending" 对账合入为 "merged"（读取不可变已提交字节，不受磁盘篡改影响）；
+    2) Run 1 的后台隔离子代理（pending / pending_retry）在 Run 1 完成后，同会话 Run 2 执行 execute_python
+       或工作区读取时自动对账合入会话工作区，且不误合并深层孙代理（目标作用域严格匹配）；
+    3) SandboxSessionManager.commit_isolated_workspace_outputs 支持 committed_deliverables，
+       即使子目录已删除仍按不可变对象存储校验并落盘至父工作区。
+    """
+    engine = create_test_sqlite_engine(tmp_path / "adv-defect4-reconcile.db")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    settings, ws_root = _make_settings(tmp_path, sandbox_timeout=60, network_deny=False)
+    spy_backend = _SpyComputeBackend(ws_root)
+    manager = SandboxSessionManager(backend=spy_backend, settings=settings, owns_backend=False)
+
+    try:
+        with tenant_scope(1):
+            await _seed_base(sessions)
+            run1 = await _seed_run(sessions, thread_id="t-root", workspace_mode=AgentWorkspaceMode.SHARED.value)
+            run1_be = SandboxWorkspaceBackend(manager=manager, sessions=sessions, run=run1, settings=settings)
+            run1_ws = wrap_run_workspace(run1_be)
+            await run1_ws.write_bytes("/workspace/root.md", b"root-init")
+            await run1_be.commit()
+
+            async def _create_crashed_pending_child(
+                parent_run: AgentRun,
+                filename: str,
+                payload: bytes,
+            ) -> tuple[AgentRun, SandboxWorkspaceBackend]:
+                child = await _seed_run(
+                    sessions,
+                    parent_run_id=parent_run.id,
+                    workspace_mode=AgentWorkspaceMode.ISOLATED.value,
+                )
+                c_be = SandboxWorkspaceBackend(manager=manager, sessions=sessions, run=child, settings=settings)
+                c_ws = wrap_run_workspace(c_be)
+                c_cap = SandboxWorkspaceCapability(c_ws, backend=c_be)
+                await c_ws.write_bytes(f"/workspace/output/{filename}", payload)
+                await publish_workspace_output_deliverables(
+                    sessions,
+                    child,
+                    child.lease_token or "",
+                    [c_cap],
+                    settings=settings,
+                    publish_ready=False,
+                    replace_pending=True,
+                )
+                await c_ws.write_bytes(f"/workspace/output/{filename}", b"DIRTY-DISK-MUTATION")
+                await _complete_run_with_snapshot(sessions, child, settings)
+                return child, c_be
+
+            # --- 场景 1：complete_run 后崩溃留在 status="pending"，父工作区直接读取自动对账恢复 ---
+            child_crash, _ = await _create_crashed_pending_child(run1, "crash_pending.md", b"crash-safe-bytes")
+            async with sessions() as db:
+                c_row = await db.get(AgentRun, child_crash.id)
+                assert c_row is not None and c_row.state == RunState.COMPLETED and c_row.lease_token is None
+                ev = await db.scalar(
+                    select(AgentRunEvent).where(
+                        AgentRunEvent.run_id == child_crash.id,
+                        AgentRunEvent.event_type == RunEventType.DELIVERY_COMPLETED,
+                    )
+                )
+                assert ev is not None and isinstance(ev.details, dict)
+                assert ev.details["isolated_workspace_merge"]["status"] == "pending"
+
+            assert await run1_ws.read_bytes("/workspace/output/crash_pending.md") == b"crash-safe-bytes"
+            async with sessions() as db:
+                ev_after = await db.scalar(
+                    select(AgentRunEvent).where(
+                        AgentRunEvent.run_id == child_crash.id,
+                        AgentRunEvent.event_type == RunEventType.DELIVERY_COMPLETED,
+                    )
+                )
+                assert ev_after is not None and isinstance(ev_after.details, dict)
+                assert ev_after.details["isolated_workspace_merge"]["status"] == "merged"
+
+            # --- 场景 2：Run 1 的后台隔离子代理（pending + pending_retry）在同会话 Run 2 执行 execute_python 时对账 ---
+            bg_pending, _ = await _create_crashed_pending_child(run1, "bg_from_run1_pending.md", b"bg-pending-payload")
+            bg_retry, _ = await _create_crashed_pending_child(run1, "bg_from_run1_retry.md", b"bg-retry-payload")
+            await workspace_tools.mark_isolated_workspace_merge_pending_retry(
+                sessions,
+                bg_retry.id,
+                parent_run_id=run1.id,
+                checkpoint_id=bg_retry.checkpoint_id,
+                lease_epoch=int(bg_retry.lease_epoch or 0),
+                declared_output_paths=["output/bg_from_run1_retry.md"],
+                error="simulated background merge failure",
+            )
+            # 深层孙代理（目标父作用域为 bg_pending 的隔离子工作区，而非根会话工作区）不得被 Run 2 误合入根工作区
+            grandchild, _ = await _create_crashed_pending_child(bg_pending, "grandchild_only.md", b"grandchild-secret")
+
+            await _complete_run_with_snapshot(sessions, run1, settings)
+            run2 = await _seed_run(sessions, thread_id="t-root", workspace_mode=AgentWorkspaceMode.SHARED.value)
+            assert run2.id != run1.id
+
+            # Run 2 直接调用 execute_python（未先走 SandboxWorkspaceBackend）：必须在 acquire 前对账合入
+            py_ctx2 = ToolContext(
+                sessions=sessions,
+                run_id=run2.id,
+                owner_id=1,
+                lease_token=run2.lease_token or "",
+                settings=settings,
+                sandbox_manager=manager,
+            )
+            py_tool2 = code_execution_tool(py_ctx2)
+            py_out = json.loads(await invoke_tool(py_tool2, py_ctx2, {"code": "print('check')", "input_artifact_ids": None}))
+            assert py_out["exit_code"] == 0
+
+            run2_ws_dir = spy_backend.resolve_workspace_host_dir("t1:u1:session:s-reg")
+            assert (run2_ws_dir / "output" / "bg_from_run1_pending.md").read_bytes() == b"bg-pending-payload"
+            assert (run2_ws_dir / "output" / "bg_from_run1_retry.md").read_bytes() == b"bg-retry-payload"
+            assert not (run2_ws_dir / "output" / "grandchild_only.md").exists()
+
+            # 同会话 Run 2 通过工作区读取也能对账 Run 1 后续完成的后台子代理
+            bg_read, _ = await _create_crashed_pending_child(run1, "bg_from_run1_ws_read.md", b"bg-ws-read-payload")
+            run2_be = SandboxWorkspaceBackend(manager=manager, sessions=sessions, run=run2, settings=settings)
+            run2_ws = wrap_run_workspace(run2_be)
+            assert await run2_ws.read_bytes("/workspace/output/bg_from_run1_ws_read.md") == b"bg-ws-read-payload"
+            async with sessions() as db:
+                ev_bg_read = await db.scalar(
+                    select(AgentRunEvent).where(
+                        AgentRunEvent.run_id == bg_read.id,
+                        AgentRunEvent.event_type == RunEventType.DELIVERY_COMPLETED,
+                    )
+                )
+                assert ev_bg_read is not None and isinstance(ev_bg_read.details, dict)
+                assert ev_bg_read.details["isolated_workspace_merge"]["status"] == "merged"
+
+            # --- 场景 3：SandboxSessionManager.commit_isolated_workspace_outputs 直接接收 committed_deliverables ---
+            child_direct, child_direct_be = await _create_crashed_pending_child(
+                run2,
+                "manager_blob_direct.md",
+                b"immutable-manager-blob",
+            )
+            async with sessions() as db:
+                blobs, _ = await load_committed_run_deliverable_blobs(
+                    db,
+                    run_id=child_direct.id,
+                    owner_id=1,
+                )
+            direct_blobs = [b for b in blobs if b.source_path == "output/manager_blob_direct.md"]
+            assert len(direct_blobs) == 1
+            assert isinstance(direct_blobs[0], CommittedDeliverableBlob)
+
+            # 删除子目录后，直接调用 manager.commit_isolated_workspace_outputs(committed_deliverables=direct_blobs) 仍成功落盘不可变对象
+            child_dir = child_direct_be.local_workspace_dir
+            assert child_dir is not None and child_dir.is_dir()
+            import shutil
+
+            shutil.rmtree(child_dir)
+            assert not child_dir.exists()
+
+            direct_res = await manager.commit_isolated_workspace_outputs(
+                child_direct.id,
+                run2.id,
+                sessions=sessions,
+                committed_deliverables=direct_blobs,
+                expected_checkpoint_id=child_direct.checkpoint_id,
+                expected_lease_epoch=int(child_direct.lease_epoch or 0),
+                settings=settings,
+            )
+            assert direct_res.committed is True
+            assert direct_res.committed_paths == ("output/manager_blob_direct.md",)
+            assert (run2_ws_dir / "output" / "manager_blob_direct.md").read_bytes() == b"immutable-manager-blob"
+            # 确认孙代理仍未被合入根工作区，保持 pending（等待其直接父 bg_pending 处理）
+            async with sessions() as db:
+                ev_gc = await db.scalar(
+                    select(AgentRunEvent).where(
+                        AgentRunEvent.run_id == grandchild.id,
+                        AgentRunEvent.event_type == RunEventType.DELIVERY_COMPLETED,
+                    )
+                )
+                assert ev_gc is not None and isinstance(ev_gc.details, dict)
+                assert ev_gc.details["isolated_workspace_merge"]["status"] == "pending"
     finally:
         await manager.aclose()
         await engine.dispose()

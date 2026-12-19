@@ -1,5 +1,6 @@
 import asyncio
 from collections.abc import Sequence
+from contextlib import suppress
 from dataclasses import replace
 import json
 from typing import Any
@@ -19,6 +20,7 @@ from app.services.artifacts.access import normalize_extra_input_ids
 from app.services.auth.authorization import resolve_run_policy_facts
 from app.services.auth.delegation import ToolDefinition, ToolPolicyFacts
 from app.services.sandbox.compute import ComputeExecRequest, SandboxConfigurationError, SandboxExecutionError
+from app.services.sandbox.lifecycle import assert_compute_network_deny_satisfied
 from app.services.sandbox.mounts import narrow_code_sandbox_settings
 from app.services.tools.bindings import (
     ToolCatalogEntry,
@@ -32,6 +34,7 @@ from app.services.tools.bindings import (
 )
 from app.services.tools.builtin.workspace import (
     is_readonly_workspace_run,
+    reconcile_pending_isolated_workspace_commits,
     resolve_effective_sandbox_constraints,
     resolve_tool_mount_plan,
 )
@@ -161,7 +164,16 @@ def code_execution_tool(
         if constraints.timeout_seconds is not None and constraints.timeout_seconds > 0:
             timeout_seconds = min(timeout_seconds, int(constraints.timeout_seconds))
 
-        was_active = active_manager.has_active_run(run.id)
+        if run.space_id is None:
+            with suppress(Exception):
+                await reconcile_pending_isolated_workspace_commits(
+                    ctx.sessions,
+                    parent_run=run,
+                    manager=active_manager,
+                    settings=active_settings,
+                    include_pending=True,
+                )
+
         try:
             handle = await active_manager.acquire_for_run(
                 ctx.sessions,
@@ -175,14 +187,8 @@ def code_execution_tool(
         except ValueError as exc:
             raise ModelRetry(str(exc)) from None
 
-        if was_active and effective_cs.enable_network_deny_policy:
-            inspect_fn = getattr(handle.compute, "inspect", None)
-            if callable(inspect_fn):
-                status = await inspect_fn()
-                if not bool(getattr(status, "network_deny", False)):
-                    raise SandboxConfigurationError(
-                        "当前沙箱实例不满足无外网能力约束（network_enabled=False），拒绝执行"
-                    )
+        if effective_cs.enable_network_deny_policy:
+            await assert_compute_network_deny_satisfied(handle.compute)
 
         is_readonly = is_readonly_workspace_run(run, delegation_workspace_mode=constraints.workspace_mode)
         before_files = (

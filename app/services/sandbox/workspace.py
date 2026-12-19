@@ -34,7 +34,7 @@ from pydantic_ai.workspaces import (
     WorkspaceRef,
     WorkspaceTimeoutError,
 )
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.agent import AgentWorkspaceMode
@@ -48,11 +48,12 @@ from app.models.run import AgentRun, AgentRunEvent
 from app.services.artifacts.access import load_owned_ready_artifacts_map
 from app.services.artifacts.blob import open_blob_stream, read_blob
 from app.services.artifacts.store import list_run_ready_deliverables_by_source
-from app.services.sandbox.compute import ComputeExecRequest, SandboxConfigurationError
+from app.services.sandbox.compute import ComputeExecRequest
 from app.services.sandbox.lifecycle import (
     ManagedSandboxHandle,
     SandboxScope,
     SandboxSessionManager,
+    assert_compute_network_deny_satisfied,
     get_shared_sandbox_backend,
     resolve_sandbox_scope,
     resolve_sandbox_scope_chain_for_run,
@@ -560,34 +561,95 @@ async def reconcile_pending_isolated_workspace_commits(
     sessions: async_sessionmaker[AsyncSession],
     *,
     parent_run_id: str | None = None,
+    parent_run: AgentRun | None = None,
+    parent_scope_key: str | None = None,
+    session_id: str | None = None,
     run_id: str | None = None,
     manager: SandboxSessionManager | None = None,
     settings: AppSettings | None = None,
     include_pending: bool = True,
     conflict_policy: Literal["save_conflict_copy", "reject"] = "save_conflict_copy",
 ) -> list[IsolatedWorkspaceCommitResult]:
-    """对账并重试尚未合入父工作区的已完成隔离子运行（pending_retry / pending -> merged）。"""
+    """对账并重试尚未合入父工作区的已完成隔离子运行（pending_retry / pending -> merged）。
+
+    - 仅选择已原子提交 `COMPLETED` 且 `lease_token IS NULL` 的隔离子运行；
+    - 当提供 `parent_run`（且使用会话持久化工作区）时，同时扫描直接子运行与同会话内以当前工作区为目标父作用域的历史未合入隔离子运行。
+    """
     target_statuses = {"pending_retry", "pending"} if include_pending else {"pending_retry"}
 
     async def _find_candidates() -> list[tuple[AgentRun, dict[str, Any]]]:
         async with sessions() as db:
+            eff_parent_run_id = parent_run_id or (parent_run.id if parent_run is not None else None)
+            eff_session_id = session_id
+            eff_tenant_id: int | None = None
+            eff_owner_id: int | None = None
+            effective_target_scope_key = parent_scope_key
+
+            if parent_run is not None:
+                if effective_target_scope_key is None:
+                    resolved_parent_scope = await resolve_sandbox_scope_from_db(db, parent_run)
+                    effective_target_scope_key = (
+                        resolved_parent_scope.readonly_source_scope_key or resolved_parent_scope.scope_key
+                    )
+                uses_session_persistent_ws = bool(
+                    parent_run.session_id is not None
+                    and parent_run.space_id is None
+                    and (
+                        parent_run.parent_run_id is None
+                        or parent_run.workspace_mode != AgentWorkspaceMode.ISOLATED.value
+                    )
+                )
+                if eff_session_id is None and uses_session_persistent_ws:
+                    eff_session_id = parent_run.session_id
+                    eff_tenant_id = int(parent_run.tenant_id)
+                    eff_owner_id = int(parent_run.owner_id)
+
             conds: list[Any] = [
                 AgentRun.state == RunState.COMPLETED,
+                AgentRun.lease_token.is_(None),
                 AgentRun.workspace_mode == AgentWorkspaceMode.ISOLATED.value,
                 AgentRun.space_id.is_(None),
                 AgentRun.parent_run_id.is_not(None),
                 AgentRun.is_deleted == 0,
             ]
-            if parent_run_id is not None:
-                conds.append(AgentRun.parent_run_id == parent_run_id)
             if run_id is not None:
                 conds.append(AgentRun.id == run_id)
+            elif eff_parent_run_id is not None and eff_session_id is not None:
+                session_conds: list[Any] = [
+                    AgentRun.session_id == eff_session_id,
+                    AgentRun.parent_run_id.is_not(None),
+                ]
+                if eff_tenant_id is not None:
+                    session_conds.append(AgentRun.tenant_id == eff_tenant_id)
+                if eff_owner_id is not None:
+                    session_conds.append(AgentRun.owner_id == eff_owner_id)
+                conds.append(
+                    or_(
+                        AgentRun.parent_run_id == eff_parent_run_id,
+                        and_(*session_conds),
+                    )
+                )
+            elif eff_parent_run_id is not None:
+                conds.append(AgentRun.parent_run_id == eff_parent_run_id)
+            elif eff_session_id is not None:
+                conds.append(AgentRun.session_id == eff_session_id)
+
             children = list((await db.scalars(select(AgentRun).where(*conds).order_by(AgentRun.finished_at.asc(), AgentRun.id.asc()))).all())
             pending: list[tuple[AgentRun, dict[str, Any]]] = []
             for child in children:
                 state = await read_isolated_workspace_merge_state(db, child.id)
-                if state is not None and state.get("status") in target_statuses:
-                    pending.append((child, state))
+                if state is None or state.get("status") not in target_statuses:
+                    continue
+                if effective_target_scope_key is not None:
+                    child_scope = await resolve_sandbox_scope_from_db(db, child)
+                    child_target_parent_scope = child_scope.parent_scope_key
+                    if not child_target_parent_scope and child.parent_run_id:
+                        child_parent = await db.get(AgentRun, child.parent_run_id)
+                        if child_parent is not None:
+                            child_target_parent_scope = (await resolve_sandbox_scope_from_db(db, child_parent)).scope_key
+                    if child_target_parent_scope != effective_target_scope_key:
+                        continue
+                pending.append((child, state))
             return pending
 
     if get_tenant_scope().mode == TenantScopeMode.UNSET:
@@ -917,16 +979,19 @@ class SandboxWorkspaceBackend(
         )
 
     async def _reconcile_pending_child_merges_if_needed(self) -> None:
-        """在父工作区挂载或读取前，自动对账处于 pending_retry 的已完成隔离子运行交付物。"""
+        """在父工作区挂载或读取前，自动对账处于 pending / pending_retry 的已完成隔离子运行交付物。"""
         if self._sessions is None or self._run.space_id is not None:
             return
+        await self._ensure_scope_resolved()
+        target_scope_key = self._scope.readonly_source_scope_key or self._scope.scope_key
         with suppress(Exception):
             await reconcile_pending_isolated_workspace_commits(
                 self._sessions,
-                parent_run_id=self._run.id,
+                parent_run=self._run,
+                parent_scope_key=target_scope_key,
                 manager=self._manager,
                 settings=self._settings,
-                include_pending=False,
+                include_pending=True,
             )
 
     async def _resolve_virtual_inputs(self) -> dict[str, Any] | None:
@@ -997,29 +1062,16 @@ class SandboxWorkspaceBackend(
         ):
             handle = self._cached_handle
             if eff_cs.enable_network_deny_policy:
-                inspect_fn = getattr(handle.compute, "inspect", None)
-                if callable(inspect_fn):
-                    status = await inspect_fn()
-                    if not bool(getattr(status, "network_deny", False)):
-                        raise SandboxConfigurationError(
-                            "当前沙箱实例不满足无外网能力约束（network_enabled=False），拒绝执行"
-                        )
+                await assert_compute_network_deny_satisfied(handle.compute)
             return handle
-        was_active = self._manager.has_active_run(self._run.id)
         handle = await self._manager.acquire_for_run(
             self._sessions,
             self._run,
             eff_settings,
             delegation_workspace_mode=eff_delegation_ws,
         )
-        if was_active and eff_cs.enable_network_deny_policy:
-            inspect_fn = getattr(handle.compute, "inspect", None)
-            if callable(inspect_fn):
-                status = await inspect_fn()
-                if not bool(getattr(status, "network_deny", False)):
-                    raise SandboxConfigurationError(
-                        "当前沙箱实例不满足无外网能力约束（network_enabled=False），拒绝执行"
-                    )
+        if eff_cs.enable_network_deny_policy:
+            await assert_compute_network_deny_satisfied(handle.compute)
         self._acquired = True
         self._cached_handle = handle
         self._cached_at = time.monotonic()

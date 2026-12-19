@@ -55,6 +55,7 @@ from app.services.sandbox.compute import (
 from app.services.sandbox.mounts import (
     MAX_WORKSPACE_BYTES,
     BackendCapabilities,
+    CommittedDeliverableBlob,
     IsolatedWorkspaceCommitResult,
     MountPlan,
     ProvisioningIdentity,
@@ -67,6 +68,7 @@ from app.services.sandbox.mounts import (
     build_creation_marker,
     current_deployment_id,
     current_sandbox_node_id,
+    normalize_workspace_relpath,
     remove_tree,
     resolve_effective_workspace_mode,
     resolve_mount_plan,
@@ -76,6 +78,7 @@ from app.services.sandbox.mounts import (
 from app.services.sandbox.storage import (
     WorkspacePathLockRegistry,
     WorkspaceStorage,
+    commit_deliverable_blobs_to_parent_workspace,
     commit_isolated_workspace_outputs_to_parent,
     compute_workspace_manifest_sync,
     fork_workspace_from_parent,
@@ -768,6 +771,20 @@ def require_backend_capabilities(backend: ComputeBackend) -> BackendCapabilities
     return caps
 
 
+async def assert_compute_network_deny_satisfied(compute: ComputeInstance) -> None:
+    """核验计算沙箱实例确实处于无外网隔离状态；不支持核验或未启用无外网时失败关闭。"""
+    inspect_fn = getattr(compute, "inspect", None)
+    if not callable(inspect_fn):
+        raise SandboxConfigurationError(
+            "当前沙箱实例不支持网络策略核验（network_enabled=False），拒绝执行"
+        )
+    status = await inspect_fn()
+    if not bool(getattr(status, "network_deny", False)):
+        raise SandboxConfigurationError(
+            "当前沙箱实例不满足无外网能力约束（network_enabled=False），拒绝执行"
+        )
+
+
 async def _create_backend_compute(
     backend: ComputeBackend,
     *,
@@ -1085,6 +1102,7 @@ class SandboxSessionManager:
         sessions: async_sessionmaker[AsyncSession],
         declared_output_paths: Sequence[str] = (),
         allowed_published_paths: Sequence[str] = (),
+        committed_deliverables: Sequence[CommittedDeliverableBlob] | None = None,
         conflict_policy: Literal["save_conflict_copy", "reject"] = "save_conflict_copy",
         expected_parent_base_version: int | None = None,
         expected_checkpoint_id: str | None = None,
@@ -1093,10 +1111,12 @@ class SandboxSessionManager:
     ) -> IsolatedWorkspaceCommitResult:
         """显式将已进入 COMPLETED 终态的 isolated 子任务声明输出经检查点、代次、清单与冲突校验合入直接父工作区。
 
-        严禁对 RUNNING、CANCEL_REQUESTED、CANCELLED、FAILED、失权 Attempt 或检查点不匹配的运行提交任何文件；
-        空声明清单直接返回 0 提交，绝不默认合入全目录差异。
+        - 若提供 `committed_deliverables`，直接转发至 `commit_deliverable_blobs_to_parent_workspace`，
+          以不可变 READY 交付物对象存储为唯一真相源（绝不回读可变子工作区磁盘）。
+        - 严禁对 RUNNING、CANCEL_REQUESTED、CANCELLED、FAILED、失权 Attempt 或检查点不匹配的运行提交任何文件；
+          空声明清单直接返回 0 提交，绝不默认合入全目录差异。
         """
-        if not declared_output_paths:
+        if committed_deliverables is None and not declared_output_paths:
             return IsolatedWorkspaceCommitResult(
                 run_id=run_id,
                 parent_run_id=parent_run_id,
@@ -1183,7 +1203,7 @@ class SandboxSessionManager:
             )
         parent_dir = resolver(target_parent_scope_key)
         child_dir = resolver(scope.scope_key)
-        if not isinstance(parent_dir, Path) or not isinstance(child_dir, Path) or not child_dir.is_dir():
+        if not isinstance(parent_dir, Path):
             return IsolatedWorkspaceCommitResult(
                 run_id=run_id,
                 parent_run_id=parent_run_id,
@@ -1192,21 +1212,63 @@ class SandboxSessionManager:
             )
 
         active = settings if settings is not None else self._settings
-        result = await commit_isolated_workspace_outputs_to_parent(
-            run_id=child_run.id,
-            parent_run_id=parent_run_id,
-            parent_scope_key=target_parent_scope_key,
-            parent_dir=parent_dir,
-            child_dir=child_dir,
-            thread_id=child_run.thread_id,
-            lock_registry=self._path_locks,
-            declared_output_paths=declared_output_paths,
-            allowed_published_paths=allowed_published_paths,
-            conflict_policy=conflict_policy,
-            expected_parent_base_version=expected_parent_base_version,
-            max_workspace_bytes=active.code_sandbox.workspace_max_bytes,
-            max_workspace_files=active.code_sandbox.workspace_max_files,
-        )
+        if committed_deliverables is not None:
+            blob_rels: set[str] = set()
+            for blob in committed_deliverables:
+                try:
+                    blob_rels.add(normalize_workspace_relpath(blob.source_path, allow_root=False, strip_prefix=True))
+                except ValueError:
+                    continue
+            skipped_paths: list[str] = []
+            for raw_declared in declared_output_paths:
+                if not isinstance(raw_declared, str) or not raw_declared.strip():
+                    continue
+                try:
+                    clean_declared = normalize_workspace_relpath(raw_declared, allow_root=False, strip_prefix=True)
+                except ValueError:
+                    skipped_paths.append(raw_declared)
+                    continue
+                if clean_declared not in blob_rels:
+                    skipped_paths.append(clean_declared)
+            result = await commit_deliverable_blobs_to_parent_workspace(
+                run_id=child_run.id,
+                parent_run_id=parent_run_id,
+                parent_scope_key=target_parent_scope_key,
+                parent_dir=parent_dir,
+                child_dir=child_dir if isinstance(child_dir, Path) else None,
+                thread_id=child_run.thread_id,
+                lock_registry=self._path_locks,
+                deliverables=committed_deliverables,
+                skipped_paths=skipped_paths,
+                conflict_policy=conflict_policy,
+                expected_parent_base_version=expected_parent_base_version,
+                max_workspace_bytes=active.code_sandbox.workspace_max_bytes,
+                max_workspace_files=active.code_sandbox.workspace_max_files,
+                artifact_settings=active.artifact,
+            )
+        else:
+            if not isinstance(child_dir, Path) or not child_dir.is_dir():
+                return IsolatedWorkspaceCommitResult(
+                    run_id=run_id,
+                    parent_run_id=parent_run_id,
+                    committed_paths=(),
+                    committed=False,
+                )
+            result = await commit_isolated_workspace_outputs_to_parent(
+                run_id=child_run.id,
+                parent_run_id=parent_run_id,
+                parent_scope_key=target_parent_scope_key,
+                parent_dir=parent_dir,
+                child_dir=child_dir,
+                thread_id=child_run.thread_id,
+                lock_registry=self._path_locks,
+                declared_output_paths=declared_output_paths,
+                allowed_published_paths=allowed_published_paths,
+                conflict_policy=conflict_policy,
+                expected_parent_base_version=expected_parent_base_version,
+                max_workspace_bytes=active.code_sandbox.workspace_max_bytes,
+                max_workspace_files=active.code_sandbox.workspace_max_files,
+            )
         if result.committed:
             parent_meta = await asyncio.to_thread(read_workspace_meta_sync, parent_dir)
             parent_manifest, parent_outputs = await asyncio.to_thread(compute_workspace_manifest_sync, parent_dir)
@@ -1346,6 +1408,9 @@ class SandboxSessionManager:
             )
         )
         validate_mount_plan_against_capabilities(effective_mount_plan, caps)
+        require_network_deny = bool(
+            effective_mount_plan.network_deny or active_settings.code_sandbox.enable_network_deny_policy
+        )
         rebuilt_workspace_archive: bytes | None = None
         rebuilt_workspace_file: Path | None = None
 
@@ -1381,6 +1446,8 @@ class SandboxSessionManager:
                             await _release_backend_client(self._backend, cached_handle.compute)
                             cached_handle = None
                     if cached_handle is not None:
+                        if require_network_deny:
+                            await assert_compute_network_deny_satisfied(cached_handle.compute)
                         if hydrate:
                             await self._hydrate_handle(
                                 sessions,
@@ -1465,6 +1532,12 @@ class SandboxSessionManager:
                 if existing_id and rebuilt_workspace_archive is None and rebuilt_workspace_file is None:
                     compute = await self._backend.connect(existing_id)
                     if compute is not None:
+                        if require_network_deny:
+                            try:
+                                await assert_compute_network_deny_satisfied(compute)
+                            except BaseException:
+                                await _release_backend_client(self._backend, compute)
+                                raise
                         storage = _open_backend_storage(
                             self._backend,
                             compute,
