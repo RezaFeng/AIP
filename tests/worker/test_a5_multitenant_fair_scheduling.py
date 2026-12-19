@@ -498,13 +498,13 @@ async def test_scan_state_candidates_interactive_flood_surfaces_lower_tier_witho
                 event.remove(engine.sync_engine, "before_cursor_execute", _before_exec)
             assert len(batch) == 1
             claimed_ids.append(batch[0].run.id)
-            async with sessions.begin() as db:
-                with tenant_scope(batch[0].run.tenant_id):
+            with tenant_scope(batch[0].run.tenant_id):
+                async with sessions.begin() as db:
                     await complete_run(db, batch[0].run.id, attempt_from_run(batch[0].run), final_text="ok")
 
         # 确认补扫直接使 P2/低优任务进入候选池并被认领（至少 1 条为 P1/P2）
-        async with sessions() as db:
-            with tenant_scope(2):
+        with tenant_scope(2):
+            async with sessions() as db:
                 refreshed_t2_p2 = await db.get(AgentRun, t2_p2.id)
                 assert refreshed_t2_p2 is not None
         assert len(captured) >= 4
@@ -524,8 +524,8 @@ async def test_scan_state_candidates_interactive_flood_surfaces_lower_tier_witho
             assert len(batch) == 1
             if batch[0].run.id == t2_p2.id:
                 t2_claimed = True
-            async with sessions.begin() as db:
-                with tenant_scope(batch[0].run.tenant_id):
+            with tenant_scope(batch[0].run.tenant_id):
+                async with sessions.begin() as db:
                     await complete_run(db, batch[0].run.id, attempt_from_run(batch[0].run), final_text="ok")
         assert t2_claimed, "30 条 P0 与 20 条 P1 洪峰后的租户 2 后台任务必须被补扫并得到调度"
     finally:
