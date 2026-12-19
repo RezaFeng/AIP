@@ -9,26 +9,33 @@ from pathlib import Path
 from typing import Any
 
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
+from pydantic_ai.usage import RequestUsage
 import pytest
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from app.core.concurrency import RootUsageBudgetTracker
+from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisibility
 from app.core.enums.common import UserRole
 from app.core.enums.run import RunExecutionMode, RunState, ToolActionState
 from app.core.enums.tool import RecoveryPolicy, ToolEffect
+from app.models.artifact import Artifact
 from app.models.auth import Admin
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun
-from app.models.session import AgentSession
+from app.models.session import AgentSession, SessionInboxEvent
 from app.services.harness.engine import execute_text_run
 from app.services.runs.lifecycle import (
     RootBudgetExceededError,
     attempt_from_run,
     claim_run,
+    complete_run,
     create_run,
     initialize_root_budget,
     load_root_budget_tracker,
     reserve_root_budget_action,
     settle_root_budget_action,
+    settle_root_model_usage,
 )
 from app.services.runs.tool_actions import (
     PlannedToolActionInput,
@@ -37,12 +44,35 @@ from app.services.runs.tool_actions import (
     prepare_planned_tool_actions,
     reconcile_unknown_action,
 )
-from app.services.sessions.delegation import transfer_pending_delivery_targets
+from app.services.sessions.delegation import register_delegation_plugins, transfer_pending_delivery_targets
+from app.services.sessions.inbox import INBOX_SOURCE_SUBAGENT_TERMINAL
 from app.services.sessions.service import cancel_session_supervision_tree
 from tests.support.models import ScriptedChatModel
 from tests.support.v2 import create_test_sqlite_engine
 
 
+def test_r9_root_usage_budget_tracker_pure_model_calls_tokens_and_idempotency() -> None:
+    """R9 纯函数单测：RootUsageBudgetTracker 同时核算动作、模型调用次数与 Token 上限，并按操作身份严格幂等。"""
+    tracker = RootUsageBudgetTracker(max_total_actions=5, max_model_calls=2, max_total_tokens=1000)
+    assert tracker.reserve_model_call("op-1") == (True, None)
+    assert tracker.reserve_model_call("op-1") == (True, None)  # 幂等
+    assert tracker.reserve_model_call("op-2") == (True, None)
+    assert tracker.reserve_model_call("op-3") == (False, "root_model_calls_budget_exceeded")
+    tracker.settle_model_usage("op-1", model_calls=1, total_tokens=600)
+    tracker.settle_model_usage("op-1", model_calls=1, total_tokens=600)  # 重复结算幂等
+    assert tracker.settled_model_calls == 1
+    assert tracker.settled_total_tokens == 600
+    tracker.settle_model_usage("op-2", model_calls=1, total_tokens=500)
+    assert tracker.settled_total_tokens == 1100
+    assert tracker.reserve_model_call("op-4") == (False, "root_tokens_budget_exceeded")
+    roundtrip = RootUsageBudgetTracker.from_dict(tracker.to_dict())
+    assert roundtrip.settled_model_calls == 2
+    assert roundtrip.settled_total_tokens == 1100
+    assert roundtrip.max_model_calls == 2
+    assert roundtrip.max_total_tokens == 1000
+
+
+@pytest.mark.slow
 @pytest.mark.anyio
 async def test_4_p1_01_root_usage_budget_persisted_cas_takeover_idempotent_and_unknown_hold(tmp_path: Path) -> None:
     """4-P1-01 + S-04：RootUsageBudgetTracker 接入真实工具派发/结算/核对路径，支持并发争抢最后 1 份配额、接管保留用量、幂等结算与 UNKNOWN 占额。"""
@@ -192,6 +222,7 @@ async def test_4_p1_01_root_usage_budget_persisted_cas_takeover_idempotent_and_u
         await engine.dispose()
 
 
+@pytest.mark.slow
 @pytest.mark.anyio
 async def test_4_p1_02_real_model_request_never_exceeds_small_context_window(tmp_path: Path) -> None:
     """4-P1-02：经真实 execute_text_run / ContextAndSteeringCapability 出站边界，1024 窗口绝不把 ~9152 Token 超窗请求放行给模型。"""
@@ -241,6 +272,7 @@ async def test_4_p1_02_real_model_request_never_exceeds_small_context_window(tmp
         await engine.dispose()
 
 
+@pytest.mark.slow
 @pytest.mark.anyio
 async def test_4_p1_03_handoff_transfers_supervision_tree_to_target_session(tmp_path: Path) -> None:
     """4-P1-03：受控转交后取消源会话不得误杀已转交子代理，取消目标会话必须正确联级取消已转交子代理（含多级后代）。"""
@@ -328,5 +360,201 @@ async def test_4_p1_03_handoff_transfers_supervision_tree_to_target_session(tmp_
             gc_after_b = await db.get(AgentRun, gc_id)
             assert c_after_b is not None and c_after_b.state == RunState.CANCELLED
             assert gc_after_b is not None and gc_after_b.state == RunState.CANCELLED
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.slow
+@pytest.mark.anyio
+async def test_r9_child_subagents_rollup_model_calls_and_tokens_into_root_budget(tmp_path: Path) -> None:
+    """R9：多个子任务跨 Attempt 消耗的模型调用次数与 Token 必须汇总计入根任务持久化预算并在超限时阻断发包。"""
+    engine = create_test_sqlite_engine(tmp_path / "stage4-r9-budget.db")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with sessions.begin() as db:
+            db.add(Admin(id=1, username="s4-r9", password="x", role=UserRole.ADMIN))
+            root = await create_run(db, 1, agent_system_prompt="", agent_max_output_tokens=None, input_text="根任务")
+            await initialize_root_budget(db, root.id, max_total_actions=10, max_model_calls=2, max_total_tokens=1500)
+            c1 = await create_run(db, 1, parent_run_id=root.id, agent_system_prompt="", agent_max_output_tokens=None, input_text="子任务1")
+            c2 = await create_run(db, 1, parent_run_id=root.id, agent_system_prompt="", agent_max_output_tokens=None, input_text="子任务2")
+            c3 = await create_run(db, 1, parent_run_id=root.id, agent_system_prompt="", agent_max_output_tokens=None, input_text="子任务3")
+            root_id, c1_id, c2_id, c3_id = root.id, c1.id, c2.id, c3.id
+
+        calls_seen: list[str] = []
+
+        class _MeteredModel(ScriptedChatModel):
+            def __init__(self, label: str, usage: RequestUsage) -> None:
+                super().__init__(responses=[ModelResponse(parts=[TextPart(content=f"done-{label}")], usage=usage)])
+                self._label = label
+
+            async def request(self, messages: list[ModelMessage], model_settings: Any, model_request_parameters: Any) -> ModelResponse:
+                calls_seen.append(self._label)
+                return await super().request(messages, model_settings, model_request_parameters)
+
+        res1 = await execute_text_run(sessions, c1_id, _MeteredModel("c1", RequestUsage(input_tokens=400, output_tokens=200)))
+        assert res1.state == RunState.COMPLETED
+        res2 = await execute_text_run(sessions, c2_id, _MeteredModel("c2", RequestUsage(input_tokens=450, output_tokens=150)))
+        assert res2.state == RunState.COMPLETED
+
+        async with sessions() as db:
+            tracker = await load_root_budget_tracker(db, run_id=root_id)
+            assert tracker is not None
+            assert tracker.settled_model_calls == 2
+            assert tracker.settled_total_tokens == 1200
+            # 同操作重复结算必须严格幂等
+            await settle_root_model_usage(db, run_id=c1_id, op_id="idem-check", model_calls=0, total_tokens=0)
+
+        # 子任务 3 尝试第 3 次模型调用 -> 必须在发包前被根任务 max_model_calls=2 阻断，底层模型 0 次收到请求
+        calls_seen.clear()
+        res3 = await execute_text_run(sessions, c3_id, _MeteredModel("c3", RequestUsage(input_tokens=100, output_tokens=50)))
+        assert res3.state == RunState.FAILED
+        assert calls_seen == []
+
+        # 另验证 Token 上限阻断：新根 max_model_calls=10, max_total_tokens=900；子 A 消耗 1000 后，子 B 立即被阻断
+        async with sessions.begin() as db:
+            root_tok = await create_run(db, 1, agent_system_prompt="", agent_max_output_tokens=None, input_text="Token上限根")
+            await initialize_root_budget(db, root_tok.id, max_total_actions=10, max_model_calls=10, max_total_tokens=900)
+            ct1 = await create_run(db, 1, parent_run_id=root_tok.id, agent_system_prompt="", agent_max_output_tokens=None, input_text="大Token子1")
+            ct2 = await create_run(db, 1, parent_run_id=root_tok.id, agent_system_prompt="", agent_max_output_tokens=None, input_text="大Token子2")
+            ct1_id, ct2_id = ct1.id, ct2.id
+
+        r_ct1 = await execute_text_run(sessions, ct1_id, _MeteredModel("ct1", RequestUsage(input_tokens=700, output_tokens=300)))
+        assert r_ct1.state == RunState.COMPLETED
+        calls_seen.clear()
+        r_ct2 = await execute_text_run(sessions, ct2_id, _MeteredModel("ct2", RequestUsage(input_tokens=10, output_tokens=10)))
+        assert r_ct2.state == RunState.FAILED
+        assert calls_seen == []
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.slow
+@pytest.mark.anyio
+async def test_r10_handoff_transfers_parent_run_id_deliverables_and_root_budget(tmp_path: Path) -> None:
+    """R10：受控转交必须同步迁移 parent_run_id 与根预算归属，子任务完成后交付物、收件箱与根预算全部归属目标会话/运行，旧父不再收到结果或预算扣减。"""
+    register_delegation_plugins()
+    engine = create_test_sqlite_engine(tmp_path / "stage4-r10-handoff.db")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with sessions.begin() as db:
+            db.add(Admin(id=1, username="s4-r10", password="x", role=UserRole.ADMIN))
+            sess_a = AgentSession(id="sess-r10-A", owner_id=1, thread_id="th-r10-A", title="旧会话 A", cancel_epoch=1)
+            sess_b = AgentSession(id="sess-r10-B", owner_id=1, thread_id="th-r10-B", title="新会话 B", cancel_epoch=2)
+            db.add_all([sess_a, sess_b])
+            await db.flush()
+
+            src_run = await create_run(
+                db,
+                1,
+                session_id=sess_a.id,
+                thread_id=sess_a.thread_id,
+                agent_system_prompt="",
+                agent_max_output_tokens=None,
+                input_text="旧父任务",
+                cancel_epoch=1,
+            )
+            await initialize_root_budget(db, src_run.id, max_total_actions=5)
+            child_run = await create_run(
+                db,
+                1,
+                session_id=sess_a.id,
+                parent_run_id=src_run.id,
+                execution_mode=RunExecutionMode.BACKGROUND.value,
+                agent_system_prompt="",
+                agent_max_output_tokens=None,
+                input_text="在途子任务",
+                cancel_epoch=1,
+            )
+            await reserve_root_budget_action(db, run_id=src_run.id, action_id=f"subagent:{child_run.id}", units=1)
+
+            # 创建转交接棒的目标运行（挂在 sess_b）
+            target_run = await create_run(
+                db,
+                1,
+                session_id=sess_b.id,
+                thread_id=sess_b.thread_id,
+                agent_system_prompt="",
+                agent_max_output_tokens=None,
+                input_text="接棒目标主任务",
+                cancel_epoch=2,
+            )
+            await initialize_root_budget(db, target_run.id, max_total_actions=5)
+            src_id, child_id, target_id = src_run.id, child_run.id, target_run.id
+
+            moved = await transfer_pending_delivery_targets(
+                db,
+                source_run_id=src_id,
+                target_session_id=sess_b.id,
+                target_thread_id=sess_b.thread_id,
+                target_run_id=target_id,
+            )
+            assert moved == 1
+
+        # 校验 parent_run_id、session_id、delivery_target_session_id 与根预算归属均已原子迁移至 target_run
+        async with sessions() as db:
+            moved_child = await db.get(AgentRun, child_id)
+            assert moved_child is not None
+            assert moved_child.parent_run_id == target_id
+            assert moved_child.session_id == sess_b.id
+            assert moved_child.delivery_target_session_id == sess_b.id
+            assert moved_child.cancel_epoch == 2
+
+            old_tracker = await load_root_budget_tracker(db, run_id=src_id)
+            new_tracker = await load_root_budget_tracker(db, run_id=target_id)
+            assert old_tracker is not None and old_tracker.committed_and_reserved == 0
+            assert new_tracker is not None and f"subagent:{child_id}" in new_tracker.reserved_by_action
+
+        # 子任务产出交付物并完成 -> 结果、收件箱与根预算结算只能落在 target_run / sess_b，旧父零污染
+        async with sessions.begin() as db:
+            db.add(
+                Artifact(
+                    id="art-r10-deliv",
+                    tenant_id=1,
+                    owner_id=1,
+                    run_id=child_id,
+                    filename="report.md",
+                    media_type="text/markdown",
+                    byte_size=128,
+                    sha256="f" * 64,
+                    storage_key="k-r10",
+                    source=ArtifactOrigin.GENERATED,
+                    state=ArtifactState.READY,
+                    visibility=ArtifactVisibility.DELIVERABLE.value,
+                )
+            )
+            claimed_child = await claim_run(db, child_id, worker_id="w-r10")
+            assert claimed_child is not None
+            await complete_run(db, child_id, attempt_from_run(claimed_child), final_text="子任务完成")
+
+        async with sessions() as db:
+            inbox_b = list(
+                (
+                    await db.scalars(
+                        select(SessionInboxEvent).where(
+                            SessionInboxEvent.session_id == sess_b.id,
+                            SessionInboxEvent.source_run_id == child_id,
+                            SessionInboxEvent.source_kind == INBOX_SOURCE_SUBAGENT_TERMINAL,
+                        )
+                    )
+                ).all()
+            )
+            inbox_a = list(
+                (
+                    await db.scalars(
+                        select(SessionInboxEvent).where(
+                            SessionInboxEvent.session_id == sess_a.id,
+                            SessionInboxEvent.source_run_id == child_id,
+                        )
+                    )
+                ).all()
+            )
+            assert len(inbox_b) == 1
+            assert inbox_b[0].payload.get("parent_run_id") == target_id
+            assert inbox_a == []
+
+            old_tracker_final = await load_root_budget_tracker(db, run_id=src_id)
+            new_tracker_final = await load_root_budget_tracker(db, run_id=target_id)
+            assert old_tracker_final is not None and old_tracker_final.settled_actions == 0
+            assert new_tracker_final is not None and new_tracker_final.settled_actions == 1
     finally:
         await engine.dispose()

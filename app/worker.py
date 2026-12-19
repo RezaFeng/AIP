@@ -63,7 +63,9 @@ from app.services.memory.service import (
 from app.services.providers.gateway import (
     invalidate_provider_client,
     invalidate_provider_client_sync,
+    register_provider_authority_sessions,
     shutdown_provider_gateway,
+    sync_provider_pool_versions_from_db,
 )
 from app.services.runs.interrupts import resolve_due_timer_interrupts
 from app.services.runs.lifecycle import (
@@ -307,6 +309,15 @@ def _build_maintenance_tasks(
             timeout_seconds=60.0,
             handler=_maintain_local_dirs,
         ),
+        MaintenanceTask(
+            name="provider_pool_version_sync",
+            scope="local",
+            interval_seconds=15.0,
+            timeout_seconds=15.0,
+            handler=lambda: _maintain_provider_pool_versions(),
+            run_on_start=False,
+            run_in_once=False,
+        ),
     ]
     if settings.memory.enabled and memory_deps is not None:
         bound_memory_deps = memory_deps
@@ -327,6 +338,11 @@ def _build_maintenance_tasks(
                 run_in_once=True,
             )
         )
+    async def _maintain_provider_pool_versions() -> None:
+        invalidated = await sync_provider_pool_versions_from_db(AsyncSessionLocal)
+        if invalidated > 0:
+            logger.info("供应商连接池数据库权威版本对账已失效 {} 个供应商", invalidated)
+
     return tasks
 
 
@@ -464,6 +480,11 @@ async def _serve(
         bg_provider_invalidation_tasks.add(task)
         task.add_done_callback(bg_provider_invalidation_tasks.discard)
 
+    def _on_control_resync() -> None:
+        task = asyncio.create_task(sync_provider_pool_versions_from_db(AsyncSessionLocal))
+        bg_provider_invalidation_tasks.add(task)
+        task.add_done_callback(bg_provider_invalidation_tasks.discard)
+
     runtime: WorkerRuntime | None = None
     if not once:
         runtime = WorkerRuntime(
@@ -479,6 +500,7 @@ async def _serve(
             maintenance_tasks=maintenance_tasks,
             on_shutdown=shutdown_hooks,
             on_provider_invalidate=_on_provider_invalidate,
+            on_control_resync=_on_control_resync,
         )
 
     def _on_signal(signum: int) -> None:
@@ -492,6 +514,7 @@ async def _serve(
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, _on_signal, sig)
 
+    register_provider_authority_sessions(AsyncSessionLocal)
     try:
         if config.REDIS_ENABLED:
             try:
@@ -513,6 +536,7 @@ async def _serve(
         if terminating_signal == signal.SIGTERM:
             raise SystemExit(128 + signal.SIGTERM)
     finally:
+        register_provider_authority_sessions(None)
         try:
             try:
                 await close_redis_connection_pool()

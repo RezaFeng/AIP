@@ -1099,6 +1099,7 @@ class SandboxSessionManager:
 
                 lease: SandboxLease | None = None
                 wait_deadline = time.monotonic() + _HIBERNATING_WAIT_SECONDS
+                stale_retry_count = 0
                 provisioning_stale_seconds = max(
                     30,
                     int(active_settings.code_sandbox.provisioning_stale_seconds),
@@ -1123,6 +1124,18 @@ class SandboxSessionManager:
                                     RunCallFailure.REMOTE_ERROR,
                                     "会话沙箱超时休眠快照保存失败，已保留原实例以防数据丢失，请稍后重试",
                                 )
+                            if recovery_outcome in ("hibernated", "destroyed"):
+                                continue
+                            # skipped_busy / skipped：严格遵守等待期限与指数退避，杜绝高频查库空转
+                            remaining_wait = wait_deadline - time.monotonic()
+                            if remaining_wait <= 0:
+                                raise SandboxExecutionError(
+                                    RunCallFailure.REMOTE_ERROR,
+                                    "会话沙箱正忙于其他活跃运行或休眠接管，请稍后重试",
+                                )
+                            backoff = min(remaining_wait, min(1.0, 0.15 * (2 ** min(stale_retry_count, 3))))
+                            stale_retry_count += 1
+                            await asyncio.sleep(backoff)
                             continue
                         if time.monotonic() < wait_deadline:
                             await asyncio.sleep(0.15)
@@ -2158,6 +2171,7 @@ async def _hibernate_single_lease(
     verified_manifest_sha: str | None = None
     verified_node_id: str | None = None
     export_failed = False
+    snapshot_persisted_in_db = False
     persistent_ws_volumes = bool(getattr(backend, "supports_persistent_workspace_volumes", False))
     if claimed_sandbox_id:
         inst: SandboxInstance | None = None
@@ -2248,6 +2262,41 @@ async def _hibernate_single_lease(
             if export_failed:
                 await _close_client_if_supported(inst)
             else:
+                # 写前预提交（WAL）：销毁远端实例前必须先按 (reclaim_token, provisioning_generation) CAS 持久化已验证的快照/版本引用，
+                # 确保销毁后进程崩溃时接管方仍可从账本定位最新快照，同时阻止已失权的旧回收方误删实例或误删唯一快照。
+                pre_destroy_cas_ok = True
+                if new_snapshot_key or verified_version is not None:
+                    async with sessions.begin() as db:
+                        row = await db.scalar(select(SandboxLease).where(SandboxLease.id == lease_id).with_for_update())
+                        if (
+                            row is None
+                            or row.state != SandboxLeaseState.HIBERNATING
+                            or row.reclaim_token != reclaim_tok
+                            or int(row.provisioning_generation or 0) != claimed_generation
+                        ):
+                            pre_destroy_cas_ok = False
+                        else:
+                            if new_snapshot_key:
+                                row.snapshot_storage_key = new_snapshot_key
+                                row.snapshot_sha256 = new_snapshot_sha
+                                row.snapshot_bytes = new_snapshot_bytes
+                                snapshot_persisted_in_db = True
+                            if verified_version is not None and verified_version >= int(row.workspace_version or 0):
+                                row.workspace_version = verified_version
+                                if verified_manifest_sha:
+                                    row.workspace_manifest_sha256 = verified_manifest_sha
+                                if verified_node_id:
+                                    row.workspace_node_id = verified_node_id
+                if not pre_destroy_cas_ok:
+                    await _close_client_if_supported(inst)
+                    if new_snapshot_key and not snapshot_persisted_in_db:
+                        with suppress(Exception):
+                            await delete_blob(
+                                new_snapshot_key,
+                                namespace=SANDBOX_BLOB_NAMESPACE,
+                                settings=settings.artifact,
+                            )
+                    return "skipped"
                 with suppress(Exception):
                     await inst.destroy()
 
@@ -2285,10 +2334,11 @@ async def _hibernate_single_lease(
             row.resource_marker = None
             row.reclaim_token = None
             row.reclaim_started_at = None
-            if new_snapshot_key:
+            if new_snapshot_key and not snapshot_persisted_in_db:
                 row.snapshot_storage_key = new_snapshot_key
                 row.snapshot_sha256 = new_snapshot_sha
                 row.snapshot_bytes = new_snapshot_bytes
+                snapshot_persisted_in_db = True
             if verified_version is not None and verified_version >= int(row.workspace_version or 0):
                 row.workspace_version = verified_version
                 if verified_manifest_sha:
@@ -2296,7 +2346,8 @@ async def _hibernate_single_lease(
                 if verified_node_id:
                     row.workspace_node_id = verified_node_id
     if cas_lost:
-        if new_snapshot_key:
+        # 若新快照已通过写前预提交写入账本，绝不可误删该唯一可用快照；仅清理从未落账的孤立临时对象
+        if new_snapshot_key and not snapshot_persisted_in_db:
             with suppress(Exception):
                 await delete_blob(
                     new_snapshot_key,

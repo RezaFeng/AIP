@@ -427,12 +427,16 @@ def verify_hmac_signature(
     return hmac.compare_digest(sig.lower(), expected.lower())
 
 
-def compute_webhook_payload_digest(payload: Any) -> str:
-    """在展示截断前对完整 Webhook 载荷计算规范化 SHA-256 摘要，杜绝 32 KiB 后尾部差异被误判等价。"""
-    if isinstance(payload, str):
-        canonical = payload
-    else:
-        canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+WEBHOOK_EXCERPT_TRUNCATED_MARKER = "\n...（载荷过长，已安全截断）"
+
+
+def compute_webhook_payload_digest(payload: Any, *, is_raw_text: bool = False) -> str:
+    """在展示截断前对完整 Webhook 载荷计算保留类型边界的规范化 SHA-256 摘要：
+    - 合法 JSON 值（对象、数组、字符串、数字、布尔、null）以 ["json", value] 规范序列化，保留 JSON 类型不与裸文本碰撞；
+    - 非 JSON 原始文本以 ["text", raw_str] 序列化，与 JSON 字符串显式区分。
+    """
+    envelope: list[Any] = ["text", str(payload)] if is_raw_text else ["json", payload]
+    canonical = json.dumps(envelope, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
@@ -442,7 +446,7 @@ def format_webhook_payload_excerpt(payload: Any, *, max_bytes: int = MAX_WEBHOOK
     if len(encoded) <= max_bytes:
         return raw
     truncated = encoded[:max_bytes].decode("utf-8", errors="ignore")
-    return f"{truncated}\n...（载荷过长，已安全截断）"
+    return f"{truncated}{WEBHOOK_EXCERPT_TRUNCATED_MARKER}"
 
 
 def build_automation_tool_preview(tool_name: str, arguments: dict[str, Any]) -> dict[str, str]:

@@ -1230,6 +1230,7 @@ def _make_handoff_to_agent_tool(context: ToolContext) -> Tool[Any]:
                         source_run_id=current_run.id,
                         target_session_id=str(dispatched["session_id"]),
                         target_thread_id=str(dispatched["thread_id"]) if isinstance(dispatched.get("thread_id"), str) else None,
+                        target_run_id=str(dispatched["run_id"]) if isinstance(dispatched.get("run_id"), str) else None,
                     )
                 signals = pop_post_commit_signals(db)
                 payload = {
@@ -1348,6 +1349,7 @@ def _make_handoff_to_agent_tool(context: ToolContext) -> Tool[Any]:
                     source_run_id=current_run.id,
                     target_session_id=session.id,
                     target_thread_id=session.thread_id,
+                    target_run_id=spawned.id,
                 )
 
                 is_shared_target = target_agent.owner_id != owner_id

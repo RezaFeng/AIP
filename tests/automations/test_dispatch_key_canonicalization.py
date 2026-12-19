@@ -3,17 +3,31 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 
 from app.core.enums.automation import AutomationDispatchSource
 from app.core.enums.common import UserRole
 from app.core.enums.run import RunState
-from app.models.automation import AutomationDispatch
+from app.core.settings import AppSettings
+from app.models.automation import Automation, AutomationDispatch
+from app.models.base import shanghai_now
 from app.models.run import AgentRun
-from app.services.automations.dispatcher import derive_automation_dispatch_keys
+import app.services.automations.dispatcher as auto_dispatcher
+from app.services.automations.dispatcher import (
+    assert_legacy_slot_compat_exit_ready,
+    check_legacy_slot_compat_exit_gate,
+    count_legacy_automation_dispatches,
+    derive_automation_dispatch_keys,
+    dispatch_due_automations,
+)
+from app.services.automations.spec import (
+    WEBHOOK_EXCERPT_TRUNCATED_MARKER,
+    compute_webhook_payload_digest,
+)
 from tests.support.v2 import TestUserSpec, seed_model, v2_test_env
 
 
@@ -171,8 +185,6 @@ async def test_legacy_slot_upgrade_safety_webhook_full_digest_and_drained_exit_g
     3) Webhook 超长载荷（相同 32,776 字节前缀、尾部字段不同）按截断前完整摘要判定，必返回 409；
     4) 独立验证已排空环境（count_legacy_automation_dispatches == 0 且显式关闭开关）下的退出门禁。
     """
-    from app.services.automations import dispatcher as auto_dispatcher
-
     async with v2_test_env(
         tmp_path,
         db_name="p1-01-p1-02-canonical.db",
@@ -322,8 +334,91 @@ async def test_legacy_slot_upgrade_safety_webhook_full_digest_and_drained_exit_g
         )
         assert wh_big_tail_diff.status_code == 409, wh_big_tail_diff.text
 
-        # 5) 定时旧槽位（schedule:{iso}）与并发冲突回退复用
-        sched_identity = "2026-12-19T09:00:00+08:00"
+        # 4b) R5：pre-019 历史截断记录（webhook_payload_sha256 IS NULL 且摘要以截断标记结尾）绝不可在尾部变化时误判 202 deduplicated=true
+        wh_pre019 = await client.post(
+            webhook_path,
+            headers={"Authorization": f"Bearer {webhook_secret}", "X-Delivery-Id": "wh-pre019-trunc-01"},
+            json={"padding": long_prefix, "tail_event": "v1"},
+        )
+        assert wh_pre019.status_code == 202, wh_pre019.text
+        async with env.sessions.begin() as db:
+            await db.execute(
+                update(AutomationDispatch)
+                .where(AutomationDispatch.id == wh_pre019.json()["dispatch_id"])
+                .values(webhook_payload_sha256=None)
+            )
+            await db.execute(
+                update(AgentRun)
+                .where(AgentRun.id == wh_pre019.json()["run_id"])
+                .values(state=RunState.COMPLETED.value, active_thread_id=None)
+            )
+            row_pre019 = await db.get(AutomationDispatch, wh_pre019.json()["dispatch_id"])
+            assert row_pre019 is not None
+            assert (row_pre019.webhook_payload_excerpt or "").endswith(WEBHOOK_EXCERPT_TRUNCATED_MARKER)
+        wh_pre019_tail_diff = await client.post(
+            webhook_path,
+            headers={"Authorization": f"Bearer {webhook_secret}", "X-Delivery-Id": "wh-pre019-trunc-01"},
+            json={"padding": long_prefix, "tail_event": "v2"},
+        )
+        assert wh_pre019_tail_diff.status_code == 409, wh_pre019_tail_diff.text
+
+        # 4c) R5：JSON 对象 {"a":1} vs JSON 字符串 "{\"a\":1}" vs text/plain 原始文本绝不可摘要碰撞
+        assert compute_webhook_payload_digest({"a": 1}) != compute_webhook_payload_digest('{"a":1}')
+        assert compute_webhook_payload_digest("hello") != compute_webhook_payload_digest("hello", is_raw_text=True)
+
+        wh_obj = await client.post(
+            webhook_path,
+            headers={"Authorization": f"Bearer {webhook_secret}", "X-Delivery-Id": "wh-type-collision-01"},
+            json={"a": 1},
+        )
+        assert wh_obj.status_code == 202, wh_obj.text
+        async with env.sessions.begin() as db:
+            await db.execute(
+                update(AgentRun)
+                .where(AgentRun.id == wh_obj.json()["run_id"])
+                .values(state=RunState.COMPLETED.value, active_thread_id=None)
+            )
+        wh_str_same_chars = await client.post(
+            webhook_path,
+            headers={
+                "Authorization": f"Bearer {webhook_secret}",
+                "X-Delivery-Id": "wh-type-collision-01",
+                "Content-Type": "application/json",
+            },
+            content=b'"{\\"a\\":1}"',
+        )
+        assert wh_str_same_chars.status_code == 409, wh_str_same_chars.text
+
+        wh_json_str = await client.post(
+            webhook_path,
+            headers={
+                "Authorization": f"Bearer {webhook_secret}",
+                "X-Delivery-Id": "wh-type-collision-02",
+                "Content-Type": "application/json",
+            },
+            content=b'"hello"',
+        )
+        assert wh_json_str.status_code == 202, wh_json_str.text
+        async with env.sessions.begin() as db:
+            await db.execute(
+                update(AgentRun)
+                .where(AgentRun.id == wh_json_str.json()["run_id"])
+                .values(state=RunState.COMPLETED.value, active_thread_id=None)
+            )
+        wh_raw_text = await client.post(
+            webhook_path,
+            headers={
+                "Authorization": f"Bearer {webhook_secret}",
+                "X-Delivery-Id": "wh-type-collision-02",
+                "Content-Type": "text/plain",
+            },
+            content=b"hello",
+        )
+        assert wh_raw_text.status_code == 409, wh_raw_text.text
+
+        # 5) R4：真实 eafa8815 旧定时槽位（sched:{iso_seconds}）命中去重，且 dispatch_due_automations 仍推进 next_run_at 不重复建 Run
+        due_at = (shanghai_now(naive=True) - timedelta(seconds=10)).replace(microsecond=0)
+        sched_identity = due_at.isoformat(timespec="seconds")
         sched_v1_slot, _ = derive_automation_dispatch_keys(
             tenant_id=1,
             automation_id=auto_id,
@@ -331,6 +426,12 @@ async def test_legacy_slot_upgrade_safety_webhook_full_digest_and_drained_exit_g
             delivery_identity=sched_identity,
         )
         async with env.sessions.begin() as db:
+            auto_row = await db.get(Automation, auto_id)
+            assert auto_row is not None
+            auto_row.trigger_type = "cron"
+            auto_row.trigger_config = {"expression": "0 9 * * *"}
+            auto_row.state = "active"
+            auto_row.next_run_at = due_at
             db.add(
                 AutomationDispatch(
                     id="disp-legacy-sched-1",
@@ -338,7 +439,7 @@ async def test_legacy_slot_upgrade_safety_webhook_full_digest_and_drained_exit_g
                     automation_id=auto_id,
                     owner_id=1,
                     trigger_source=AutomationDispatchSource.SCHEDULE.value,
-                    slot_key=f"schedule:{sched_identity}",
+                    slot_key=f"sched:{sched_identity}",
                     dispatch_state="completed",
                     run_id=first_run_id,
                 )
@@ -352,8 +453,89 @@ async def test_legacy_slot_upgrade_safety_webhook_full_digest_and_drained_exit_g
                 slot_key=sched_v1_slot,
             )
             assert matched_sched is not None and matched_sched.id == "disp-legacy-sched-1"
+            before_dispatches = len(
+                list((await db.scalars(select(AutomationDispatch).where(AutomationDispatch.automation_id == auto_id))).all())
+            )
+            before_runs = len(
+                list((await db.scalars(select(AgentRun).where(AgentRun.automation_id == auto_id))).all())
+            )
 
-        # 6) 独立验证已排空环境：显式关闭 LEGACY_SLOT_COMPAT_ENABLED 后不再读取历史非 v1 槽位
+        dispatched_count = await dispatch_due_automations(
+            env.sessions,
+            settings=AppSettings(),
+        )
+        assert dispatched_count == 0
+        async with env.sessions() as db:
+            after_dispatches = len(
+                list((await db.scalars(select(AutomationDispatch).where(AutomationDispatch.automation_id == auto_id))).all())
+            )
+            after_runs = len(
+                list((await db.scalars(select(AgentRun).where(AgentRun.automation_id == auto_id))).all())
+            )
+            auto_after = await db.get(Automation, auto_id)
+            assert auto_after is not None
+            assert after_dispatches == before_dispatches
+            assert after_runs == before_runs
+            assert auto_after.next_run_at is not None and auto_after.next_run_at > due_at
+
+        # 6) Std-1：真实退出门禁——存在历史旧槽位行或未满保留窗时必须阻断退出，仅排空且满窗后允许关闭兼容读路径
+        compat_since = datetime(2026, 12, 1, 0, 0, 0)
+        async with env.sessions() as db:
+            legacy_cnt = await count_legacy_automation_dispatches(db)
+            assert legacy_cnt >= 1
+            gate_ready, gate_legacy_cnt, _latest_at = await check_legacy_slot_compat_exit_gate(
+                db,
+                retention_days=30,
+                compat_since=compat_since,
+                now=compat_since + timedelta(days=45),
+            )
+            assert gate_ready is False
+            assert gate_legacy_cnt == legacy_cnt
+            with pytest.raises(RuntimeError, match="仍存在"):
+                await assert_legacy_slot_compat_exit_ready(
+                    db,
+                    retention_days=30,
+                    compat_since=compat_since,
+                    now=compat_since + timedelta(days=45),
+                )
+
+        # 清理全部非 v1 历史行后：未满保留窗仍不可退出；满保留窗后方可通过门禁
+        async with env.sessions.begin() as db:
+            await db.execute(
+                delete(AutomationDispatch).where(AutomationDispatch.slot_key.not_like("v1:%"))
+            )
+        async with env.sessions() as db:
+            assert await count_legacy_automation_dispatches(db) == 0
+            with pytest.raises(RuntimeError, match="保留窗口尚未满期"):
+                await assert_legacy_slot_compat_exit_ready(
+                    db,
+                    retention_days=30,
+                    compat_since=compat_since,
+                    now=compat_since + timedelta(days=10),
+                )
+            ready_ok, ready_cnt, _ = await assert_legacy_slot_compat_exit_ready(
+                db,
+                retention_days=30,
+                compat_since=compat_since,
+                now=compat_since + timedelta(days=31),
+            )
+            assert ready_ok is True
+            assert ready_cnt == 0
+
+        # 通过门禁后关闭开关：不再读取历史非 v1 槽位
+        async with env.sessions.begin() as db:
+            db.add(
+                AutomationDispatch(
+                    id="disp-legacy-sched-post-gate",
+                    tenant_id=1,
+                    automation_id=auto_id,
+                    owner_id=1,
+                    trigger_source=AutomationDispatchSource.SCHEDULE.value,
+                    slot_key=f"sched:{sched_identity}",
+                    dispatch_state="completed",
+                    run_id=first_run_id,
+                )
+            )
         monkeypatch.setattr(auto_dispatcher, "LEGACY_SLOT_COMPAT_ENABLED", False)
         async with env.sessions() as db:
             assert (

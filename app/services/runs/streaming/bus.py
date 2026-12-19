@@ -241,12 +241,15 @@ class WorkerWakeupSubscription:
         redis_enabled: bool = False,
         on_cancel: Callable[[str], None] | None = None,
         on_provider_invalidate: ProviderInvalidateCallback | None = None,
+        on_control_resync: Callable[[], None] | None = None,
         reconnect_base_seconds: float = _WAKEUP_RECONNECT_BASE_SECONDS,
         reconnect_max_seconds: float = _WAKEUP_RECONNECT_MAX_SECONDS,
     ) -> None:
         self._redis_enabled = redis_enabled
         self._on_cancel = on_cancel
         self._on_provider_invalidate = on_provider_invalidate
+        self._on_control_resync = on_control_resync
+        self._connected_once = False
         self._redis = None
         self._redis_cursor = "$"
         self._control_cursor = "$"
@@ -290,6 +293,11 @@ class WorkerWakeupSubscription:
         if self._on_provider_invalidate is not None:
             with suppress(Exception):
                 self._on_provider_invalidate(provider_id, abort_active, reason, revoked_version)
+
+    def _dispatch_control_resync(self) -> None:
+        if self._on_control_resync is not None:
+            with suppress(Exception):
+                self._on_control_resync()
 
     def _handle_control_fields(self, entry_id: str, fields: dict) -> None:
         action = _decode_field(fields, "action")
@@ -354,9 +362,13 @@ class WorkerWakeupSubscription:
             redis.xrevrange(WORKER_CONTROL_STREAM_KEY, "+", "-", count=_CONTROL_BACKFILL_SCAN_COUNT),
             timeout=0.3,
         )
+        is_reconnect = self._connected_once
+        backfill_possibly_truncated = False
         if ctrl_entries:
             self._control_cursor = _decode_stream_id(ctrl_entries[0][0])
             cutoff_ms = int(time.time() * 1000) - _CONTROL_RECONNECT_BACKFILL_MS
+            if len(ctrl_entries) >= _CONTROL_BACKFILL_SCAN_COUNT:
+                backfill_possibly_truncated = True
             for raw_id, fields in reversed(ctrl_entries):
                 entry_id = _decode_stream_id(raw_id)
                 action = _decode_field(fields, "action")
@@ -364,9 +376,13 @@ class WorkerWakeupSubscription:
                     continue
                 entry_ts = self._extract_entry_ts_ms(entry_id, fields)
                 if entry_ts is not None and entry_ts < cutoff_ms:
+                    backfill_possibly_truncated = True
                     continue
                 self._handle_control_fields(entry_id, fields)
         self._redis = redis
+        self._connected_once = True
+        if is_reconnect or backfill_possibly_truncated:
+            self._dispatch_control_resync()
         return True
 
     async def _redis_reader_loop(self) -> None:

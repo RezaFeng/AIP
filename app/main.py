@@ -23,6 +23,7 @@ from app.db.session import AsyncSessionLocal, engine
 from app.schemas.runtime_limits import HealthLiveOut
 from app.services.auth.rbac import ensure_builtin_roles
 from app.services.auth.tenants import ensure_default_tenant
+from app.services.providers.gateway import register_provider_authority_sessions
 from app.services.skills.package import MAX_PACKAGE_BYTES
 from app.services.skills.registry import MAX_IMPORT_FILES
 
@@ -46,7 +47,13 @@ async def _configure_telemetry_runtime() -> None:
     configure_telemetry(project_config.to_telemetry_settings())
 
 
+async def _register_provider_authority() -> None:
+    """应用启动阶段绑定供应商版本权威校验会话工厂，确保跨进程配置/密钥变更即使漏播也能即时拦截。"""
+    register_provider_authority_sessions(AsyncSessionLocal)
+
+
 register_startup_hook("configure_telemetry_runtime", _configure_telemetry_runtime)
+register_startup_hook("provider_authority_sessions", _register_provider_authority)
 
 
 async def _bootstrap_tenant_foundation() -> None:

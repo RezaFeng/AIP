@@ -92,6 +92,7 @@ from app.services.runs.lifecycle import (
     release_root_budget_action,
     request_cancel_by_system,
     reserve_root_budget_action,
+    resolve_root_run_id,
     settle_root_budget_action,
 )
 from app.services.runs.queries import load_run_user_message_and_attachments
@@ -342,8 +343,12 @@ async def transfer_pending_delivery_targets(
     source_run_id: str,
     target_session_id: str,
     target_thread_id: str | None = None,
+    target_run_id: str | None = None,
 ) -> int:
-    """受控转交时在 delegation 串行锁与短写事务内原子迁移在途子任务监督归属（session_id + delivery_target_session_id）、未消费收件箱事件及目标取消纪元。"""
+    """受控转交时在 delegation 串行锁与短写事务内原子迁移在途子任务责任与监督树。
+
+    同步更新 parent_run_id、session_id、delivery_target_session_id、根预算归属、未消费收件箱事件及目标取消纪元。
+    """
     now = shanghai_now(naive=True)
     await _acquire_pg_advisory_lock(db, f"delegation:{source_run_id}")
     target_session = await db.scalar(
@@ -355,12 +360,35 @@ async def transfer_pending_delivery_targets(
         .with_for_update()
     )
     target_epoch = int((target_session.cancel_epoch if target_session is not None else 0) or 0)
+    resolved_target_thread_id = target_thread_id or (
+        str(target_session.thread_id) if target_session is not None and target_session.thread_id else None
+    )
 
-    # 递归收集 source_run_id 下全部活跃后代子任务，避免多级子代理残留在旧会话监督树下
+    effective_target_run_id: str | None = target_run_id if (target_run_id and target_run_id != source_run_id) else None
+    if effective_target_run_id is None:
+        inferred_target_run_id = await db.scalar(
+            select(AgentRun.id)
+            .where(
+                AgentRun.session_id == target_session_id,
+                AgentRun.parent_run_id.is_(None),
+                AgentRun.id != source_run_id,
+                AgentRun.is_deleted == 0,
+                AgentRun.state.not_in(TERMINAL_STATES),
+            )
+            .order_by(AgentRun.create_time.desc(), AgentRun.id.desc())
+            .limit(1)
+        )
+        if inferred_target_run_id is not None:
+            effective_target_run_id = str(inferred_target_run_id)
+
+    old_root_id = await resolve_root_run_id(db, source_run_id)
+
+    # 递归收集 source_run_id 下全部活跃后代子任务，避免多级子代理残留在旧父/旧会话监督树下
+    direct_child_ids: list[str] = []
     descendant_ids: list[str] = []
     frontier = [source_run_id]
     seen = {source_run_id}
-    for _ in range(8):
+    for depth in range(8):
         if not frontier:
             break
         batch = list(
@@ -375,11 +403,25 @@ async def transfer_pending_delivery_targets(
         )
         next_frontier = [str(rid) for rid in batch if str(rid) not in seen]
         seen.update(next_frontier)
+        if depth == 0:
+            direct_child_ids.extend(next_frontier)
         descendant_ids.extend(next_frontier)
         frontier = next_frontier
 
     moved = 0
     if descendant_ids:
+        active_descendant_ids = [
+            str(rid)
+            for rid in (
+                await db.scalars(
+                    select(AgentRun.id).where(
+                        AgentRun.id.in_(descendant_ids),
+                        AgentRun.is_deleted == 0,
+                        AgentRun.state.not_in(TERMINAL_STATES),
+                    )
+                )
+            ).all()
+        ]
         child_res = await db.execute(
             update(AgentRun)
             .where(
@@ -396,22 +438,53 @@ async def transfer_pending_delivery_targets(
             .execution_options(synchronize_session=False)
         )
         moved = int(child_res.rowcount or 0)
-        if target_thread_id:
+        # 原子转移直接活跃子任务的监督责任（parent_run_id -> 目标接棒运行或剥离旧父），彻底切断旧父的结果/交付物/根预算归属
+        if direct_child_ids:
             await db.execute(
-                update(SessionInboxEvent)
+                update(AgentRun)
                 .where(
-                    SessionInboxEvent.source_run_id.in_(descendant_ids),
-                    SessionInboxEvent.state == INBOX_STATE_PENDING,
-                    SessionInboxEvent.is_deleted == 0,
+                    AgentRun.id.in_(direct_child_ids),
+                    AgentRun.is_deleted == 0,
+                    AgentRun.state.not_in(TERMINAL_STATES),
                 )
-                .values(
-                    session_id=target_session_id,
-                    thread_id=target_thread_id,
-                    cancel_epoch=target_epoch,
-                    update_time=now,
-                )
+                .values(parent_run_id=effective_target_run_id)
                 .execution_options(synchronize_session=False)
             )
+        # 迁移活跃子任务的根预算预留归属：释放旧根占额并记入新目标根
+        if active_descendant_ids:
+            new_root_id = (
+                await resolve_root_run_id(db, effective_target_run_id)
+                if effective_target_run_id is not None
+                else None
+            )
+            if new_root_id != old_root_id:
+                for desc_id in active_descendant_ids:
+                    action_key = f"subagent:{desc_id}"
+                    await release_root_budget_action(db, run_id=old_root_id, action_id=action_key)
+                    if new_root_id is not None:
+                        await reserve_root_budget_action(
+                            db,
+                            run_id=new_root_id,
+                            action_id=action_key,
+                            units=1,
+                        )
+        inbox_values: dict[str, Any] = {
+            "session_id": target_session_id,
+            "cancel_epoch": target_epoch,
+            "update_time": now,
+        }
+        if resolved_target_thread_id:
+            inbox_values["thread_id"] = resolved_target_thread_id
+        await db.execute(
+            update(SessionInboxEvent)
+            .where(
+                SessionInboxEvent.source_run_id.in_(descendant_ids),
+                SessionInboxEvent.state == INBOX_STATE_PENDING,
+                SessionInboxEvent.is_deleted == 0,
+            )
+            .values(**inbox_values)
+            .execution_options(synchronize_session=False)
+        )
     await db.execute(
         update(RunInterrupt)
         .where(
@@ -423,7 +496,11 @@ async def transfer_pending_delivery_targets(
         .values(
             state=InterruptState.CANCELLED,
             resolved_at=now,
-            resolution={"decision": "handoff_transferred", "target_session_id": target_session_id},
+            resolution={
+                "decision": "handoff_transferred",
+                "target_session_id": target_session_id,
+                "target_run_id": effective_target_run_id,
+            },
         )
         .execution_options(synchronize_session=False)
     )
@@ -1928,6 +2005,7 @@ async def _notify_waiting_session_parents(db: AsyncSession, child: AgentRun, now
 
 
 async def on_delegation_run_state_changed(db: AsyncSession, run: AgentRun, state: str, now: datetime) -> None:
+    is_delegated_child = run.parent_run_id is not None or run.delivery_target_session_id is not None
     if state in TERMINAL_STATES and run.parent_run_id is not None:
         if state == RunState.CANCELLED and int(run.model_call_count or 0) == 0 and int(run.tool_call_count or 0) == 0:
             await release_root_budget_action(db, run_id=run.id, action_id=f"subagent:{run.id}")
@@ -1936,7 +2014,7 @@ async def on_delegation_run_state_changed(db: AsyncSession, run: AgentRun, state
     if run.session_id is None and run.space_id is None:
         return
     if state in TERMINAL_STATES:
-        if run.parent_run_id is None:
+        if not is_delegated_child:
             if state == RunState.CANCELLED:
                 cascade_conds = [
                     _same_run_container_clause(run),
@@ -1996,12 +2074,12 @@ async def on_delegation_run_state_changed(db: AsyncSession, run: AgentRun, state
         await _enqueue_background_subagent_inbox(db, run, source_kind=INBOX_SOURCE_SUBAGENT_TERMINAL, now=now)
         queue_blackboard_revision(db, session_id=run.session_id, project_id=run.project_id)
         return
-    if state == RunState.INTERRUPTED and run.parent_run_id is not None and run.active_interrupt_kind in _HUMAN_WAITING_INTERRUPT_KINDS:
+    if state == RunState.INTERRUPTED and is_delegated_child and run.active_interrupt_kind in _HUMAN_WAITING_INTERRUPT_KINDS:
         await _notify_waiting_session_parents(db, run, now)
         await _enqueue_background_subagent_inbox(db, run, source_kind=INBOX_SOURCE_SUBAGENT_BLOCKED, now=now)
         queue_blackboard_revision(db, session_id=run.session_id, project_id=run.project_id)
         return
-    if run.parent_run_id is not None:
+    if is_delegated_child:
         queue_blackboard_revision(db, session_id=run.session_id, project_id=run.project_id)
 
 
@@ -2012,7 +2090,7 @@ async def on_delegation_interrupt_persisted(db: AsyncSession, interrupt: RunInte
         return
     if str(interrupt.kind) in _HUMAN_WAITING_INTERRUPT_KINDS and interrupt.state == InterruptState.PENDING:
         child = await db.get(AgentRun, interrupt.run_id)
-        if child is not None and child.parent_run_id is not None:
+        if child is not None and (child.parent_run_id is not None or child.delivery_target_session_id is not None):
             await _notify_waiting_session_parents(db, child, now)
             await _enqueue_background_subagent_inbox(
                 db,

@@ -1229,9 +1229,7 @@ async def update_provider(
 
     abort_active = bool(creds_changed or provider.status == 0)
     reason = "credentials_revoked" if abort_active else "config_changed"
-    revoked_version: int | None = (
-        int(provider.version) if provider.status == 0 else (int(provider.version) - 1 if abort_active else None)
-    )
+    revoked_version: int = int(provider.version) if provider.status == 0 else max(0, int(provider.version) - 1)
     await _invalidate_and_broadcast_provider(
         provider.id,
         abort_active=abort_active,

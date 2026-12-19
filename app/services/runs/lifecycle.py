@@ -722,12 +722,24 @@ async def commit_run_step(
     cached_input_tokens_delta: int = 0,
     output_tokens_delta: int = 0,
     reasoning_tokens_delta: int = 0,
+    rollup_root_usage: bool = True,
 ) -> int:
     """按 AttemptRef + 前驱 checkpoint_id 原子推进步骤指针、用量计数与引导消息确认；CAS 失败抛出 RunConflictError 回滚全事务。"""
     if not snapshot_id or not attempt.token:
         raise RunConflictError("运行执行世代围栏或检查点无效")
     ts = now or shanghai_now(naive=True)
     ack_set = {item for item in ack_steer_ids if item}
+    should_rollup_root = rollup_root_usage and (model_calls_delta > 0 or total_tokens_delta > 0)
+    prelocked_root: AgentRun | None = None
+    if should_rollup_root:
+        root_id = await resolve_root_run_id(db, attempt.run_id)
+        if root_id != attempt.run_id and root_id < attempt.run_id:
+            prelocked_root = await db.scalar(
+                select(AgentRun)
+                .where(AgentRun.id == root_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
     usage_values: dict[str, Any] = {}
     if model_calls_delta > 0:
         usage_values["model_call_count"] = AgentRun.model_call_count + model_calls_delta
@@ -764,6 +776,16 @@ async def commit_run_step(
         result = await db.execute(update(AgentRun).where(*base_where).values(**values).execution_options(synchronize_session=False))
         if result.rowcount != 1:
             raise RunConflictError("运行执行世代围栏或前驱检查点已失效，拒绝提交步骤")
+        if should_rollup_root:
+            await settle_root_model_usage(
+                db,
+                run_id=attempt.run_id,
+                op_id=f"step:{attempt.run_id}:{snapshot_id}",
+                model_calls=model_calls_delta,
+                total_tokens=total_tokens_delta,
+                steps=1,
+                locked_root=prelocked_root,
+            )
         return 0
 
     for _ in range(5):
@@ -787,6 +809,16 @@ async def commit_run_step(
             where_clauses.append(AgentRun.version == current_version)
         result = await db.execute(update(AgentRun).where(*where_clauses).values(**values).execution_options(synchronize_session=False))
         if result.rowcount == 1:
+            if should_rollup_root:
+                await settle_root_model_usage(
+                    db,
+                    run_id=attempt.run_id,
+                    op_id=f"step:{attempt.run_id}:{snapshot_id}",
+                    model_calls=model_calls_delta,
+                    total_tokens=total_tokens_delta,
+                    steps=1,
+                    locked_root=prelocked_root,
+                )
             return removed
         if removed == 0:
             raise RunConflictError("运行执行世代围栏或前驱检查点已失效，拒绝提交步骤")
@@ -806,8 +838,10 @@ async def record_run_usage(
     cached_input_tokens_delta: int = 0,
     output_tokens_delta: int = 0,
     reasoning_tokens_delta: int = 0,
+    rollup_root_usage: bool = True,
+    usage_op_id: str | None = None,
 ) -> None:
-    """在步骤快照或终态落盘同一事务内轻量累加只读统计计数与分项 Token（零按调用数据库锁）。"""
+    """在步骤快照或终态落盘同一事务内轻量累加只读统计计数与分项 Token，并按操作身份汇总至根任务预算。"""
     if attempt.run_id != run_id:
         raise RunConflictError("执行器租约已失效")
     if (
@@ -820,6 +854,17 @@ async def record_run_usage(
         and reasoning_tokens_delta <= 0
     ):
         return
+    should_rollup_root = rollup_root_usage and (model_calls_delta > 0 or total_tokens_delta > 0)
+    prelocked_root: AgentRun | None = None
+    if should_rollup_root:
+        root_id = await resolve_root_run_id(db, run_id)
+        if root_id != run_id and root_id < run_id:
+            prelocked_root = await db.scalar(
+                select(AgentRun)
+                .where(AgentRun.id == root_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
     values: dict[str, Any] = {}
     if model_calls_delta > 0:
         values["model_call_count"] = AgentRun.model_call_count + model_calls_delta
@@ -841,12 +886,21 @@ async def record_run_usage(
     ]
     if not isinstance(expected_checkpoint_id, EllipsisType):
         where_clauses.append(AgentRun.checkpoint_id.is_(None) if expected_checkpoint_id is None else AgentRun.checkpoint_id == expected_checkpoint_id)
-    await db.execute(
+    res = await db.execute(
         update(AgentRun)
         .where(*where_clauses)
         .values(**values)
         .execution_options(synchronize_session=False)
     )
+    if should_rollup_root and int(res.rowcount or 0) == 1:
+        await settle_root_model_usage(
+            db,
+            run_id=run_id,
+            op_id=usage_op_id or f"usage:{run_id}:{attempt.token}:{uuid4().hex}",
+            model_calls=model_calls_delta,
+            total_tokens=total_tokens_delta,
+            locked_root=prelocked_root,
+        )
 
 
 async def set_run_execution_phase(
@@ -2268,17 +2322,30 @@ async def initialize_root_budget(
     db: AsyncSession,
     root_run_id: str,
     *,
-    max_total_actions: int,
+    max_total_actions: int | None = None,
+    max_model_calls: int | None = None,
+    max_total_tokens: int | None = None,
 ) -> RootUsageBudgetTracker:
     """显式初始化或调整根任务的持久化配额上限（保留已有累计结算、预留与 UNKNOWN 待核对占用）。"""
-    root = await db.scalar(select(AgentRun).where(AgentRun.id == root_run_id).with_for_update())
+    root = await db.scalar(
+        select(AgentRun)
+        .where(AgentRun.id == root_run_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
     if root is None:
         raise RunNotFoundError("根运行不存在")
+    default_actions = int(max_total_actions) if max_total_actions is not None else DEFAULT_ROOT_MAX_TOTAL_ACTIONS
     tracker = RootUsageBudgetTracker.from_dict(
         root.root_budget_state,
-        default_max_total_actions=max_total_actions,
+        default_max_total_actions=default_actions,
     )
-    tracker.max_total_actions = max(1, int(max_total_actions))
+    if max_total_actions is not None:
+        tracker.max_total_actions = max(1, int(max_total_actions))
+    if max_model_calls is not None:
+        tracker.max_model_calls = max(1, int(max_model_calls))
+    if max_total_tokens is not None:
+        tracker.max_total_tokens = max(1, int(max_total_tokens))
     root.root_budget_state = tracker.to_dict()
     await db.flush()
     return tracker
@@ -2302,15 +2369,19 @@ async def reserve_root_budget_action(
     action_id: str,
     units: int = 1,
     max_total_actions: int | None = None,
+    locked_root: AgentRun | None = None,
 ) -> tuple[bool, RootUsageBudgetTracker]:
     """在根运行行锁（FOR UPDATE）下原子校验并预留根任务操作配额，阻止多 Worker 并发超发。"""
-    root_id = await resolve_root_run_id(db, run_id)
-    root = await db.scalar(
-        select(AgentRun)
-        .where(AgentRun.id == root_id)
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    )
+    if locked_root is not None:
+        root = locked_root
+    else:
+        root_id = await resolve_root_run_id(db, run_id)
+        root = await db.scalar(
+            select(AgentRun)
+            .where(AgentRun.id == root_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
     if root is None:
         raise RunNotFoundError("根运行不存在")
     default_max = int(max_total_actions) if max_total_actions is not None else DEFAULT_ROOT_MAX_TOTAL_ACTIONS
@@ -2365,6 +2436,93 @@ async def release_root_budget_action(
         return None
     tracker = RootUsageBudgetTracker.from_dict(root.root_budget_state, default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS)
     tracker.release(action_id)
+    root.root_budget_state = tracker.to_dict()
+    await db.flush()
+    return tracker
+
+
+async def reserve_root_model_call(
+    db: AsyncSession,
+    *,
+    run_id: str,
+    op_id: str,
+    calls: int = 1,
+    locked_root: AgentRun | None = None,
+) -> tuple[bool, str | None, RootUsageBudgetTracker | None]:
+    """在根运行行锁（FOR UPDATE）下原子检查根任务累计模型调用与 Token 预算并按 op_id 预留本次调用额度。"""
+    if locked_root is not None:
+        root = locked_root
+    else:
+        root_id = await resolve_root_run_id(db, run_id)
+        root = await db.scalar(
+            select(AgentRun)
+            .where(AgentRun.id == root_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    if root is None:
+        return True, None, None
+    tracker = RootUsageBudgetTracker.from_dict(root.root_budget_state, default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS)
+    ok, reason = tracker.reserve_model_call(op_id, calls=calls)
+    if ok:
+        root.root_budget_state = tracker.to_dict()
+        await db.flush()
+    return ok, reason, tracker
+
+
+async def settle_root_model_usage(
+    db: AsyncSession,
+    *,
+    run_id: str,
+    op_id: str,
+    model_calls: int = 0,
+    total_tokens: int = 0,
+    steps: int = 0,
+    locked_root: AgentRun | None = None,
+) -> RootUsageBudgetTracker | None:
+    """在根运行行锁下按 op_id 幂等汇总父/子运行模型调用次数、Token 消耗与步骤数到根任务预算。"""
+    if locked_root is not None:
+        root = locked_root
+    else:
+        root_id = await resolve_root_run_id(db, run_id)
+        root = await db.scalar(
+            select(AgentRun)
+            .where(AgentRun.id == root_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    if root is None:
+        return None
+    tracker = RootUsageBudgetTracker.from_dict(root.root_budget_state, default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS)
+    tracker.settle_model_usage(
+        op_id,
+        model_calls=model_calls,
+        total_tokens=total_tokens,
+        steps=steps,
+    )
+    root.root_budget_state = tracker.to_dict()
+    await db.flush()
+    return tracker
+
+
+async def release_root_model_call(
+    db: AsyncSession,
+    *,
+    run_id: str,
+    op_id: str,
+) -> RootUsageBudgetTracker | None:
+    """在根运行行锁下释放未完成的模型调用预留额度。"""
+    root_id = await resolve_root_run_id(db, run_id)
+    root = await db.scalar(
+        select(AgentRun)
+        .where(AgentRun.id == root_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if root is None:
+        return None
+    tracker = RootUsageBudgetTracker.from_dict(root.root_budget_state, default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS)
+    tracker.release_model_call(op_id)
     root.root_budget_state = tracker.to_dict()
     await db.flush()
     return tracker

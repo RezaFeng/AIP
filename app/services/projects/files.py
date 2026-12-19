@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping, Sequence, Set as AbstractSet
 from typing import Any
 from uuid import uuid4
 
@@ -20,7 +20,11 @@ from app.models.base import shanghai_now
 from app.models.project import Project, ProjectFile
 from app.models.run import AgentRunMessage
 from app.schemas.project import ProjectFileOut
-from app.services.artifacts.access import load_owned_ready_artifacts_map, safe_input_filename
+from app.services.artifacts.access import (
+    load_owned_ready_artifacts_map,
+    safe_input_filename,
+    select_scoped_items_within_budget,
+)
 from app.services.artifacts.codecs import ArtifactNotFoundError
 from app.services.artifacts.store import (
     FileVersionEntry,
@@ -724,20 +728,19 @@ async def release_all_project_files_on_delete(
 def partition_project_files_by_mount_budget(
     items: Sequence[ProjectFileOut],
     max_input_bytes: int,
+    *,
+    reserved_bytes: int = 0,
+    already_mounted_ids: AbstractSet[str] = frozenset(),
 ) -> tuple[list[ProjectFileOut], list[ProjectFileOut]]:
-    """按与 resolve_sandbox_input_artifacts 一致的顺序与总字节预算，划分实际挂载至 /input 与超额未挂载的项目共享文件。"""
-    limit = max(0, int(max_input_bytes))
-    mounted: list[ProjectFileOut] = []
-    unmounted: list[ProjectFileOut] = []
-    running_bytes = 0
-    for item in items:
-        size = max(0, int(item.byte_size))
-        if size <= limit and running_bytes + size <= limit:
-            mounted.append(item)
-            running_bytes += size
-        else:
-            unmounted.append(item)
-    return mounted, unmounted
+    """委托 artifacts.access 单一真相源，按扣除必挂附件预算后的可用空间划分实际挂载与超额未挂载的项目共享文件。"""
+    return select_scoped_items_within_budget(
+        items,
+        max_input_bytes=max_input_bytes,
+        reserved_bytes=reserved_bytes,
+        already_mounted_ids=already_mounted_ids,
+        id_getter=lambda item: item.artifact_id,
+        size_getter=lambda item: int(item.byte_size),
+    )
 
 
 async def load_project_active_artifact_ids(

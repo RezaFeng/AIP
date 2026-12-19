@@ -121,7 +121,10 @@ from app.services.runs.lifecycle import (
     peek_run_steering,
     pop_post_commit_signals,
     record_run_usage,
+    release_root_model_call,
+    reserve_root_model_call,
     set_run_execution_phase,
+    settle_root_model_usage,
 )
 from app.services.runs.streaming.ag_ui import AGUIEventBridge
 from app.services.runs.tool_actions import (
@@ -974,6 +977,8 @@ class HarnessDeps:
     last_context_report: ContextAssemblyReport | None = None
     preview_only: bool = False
     fenced: bool = False
+    model_call_seq: int = 0
+    root_model_usage_settled: bool = False
     _approval_batch: tuple[int, frozenset[str], frozenset[str]] | None = None
     _approval_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
@@ -1034,8 +1039,17 @@ class HarnessDeps:
         return None
 
 
+def _extract_response_total_tokens(usage_obj: Any) -> int:
+    if usage_obj is None:
+        return 0
+    total = int(getattr(usage_obj, "total_tokens", 0) or 0)
+    if total > 0:
+        return total
+    return int(getattr(usage_obj, "input_tokens", 0) or 0) + int(getattr(usage_obj, "output_tokens", 0) or 0)
+
+
 class _WireBudgetEnforcingModel(WrapperModel):
-    """位于压缩（CompactionThreshold / TieredCompaction）之后、真实底层模型发包之前的出站预算装配与硬窗口守门包装器。"""
+    """位于压缩（CompactionThreshold / TieredCompaction）之后、真实底层模型发包之前的出站预算装配、硬窗口与根预算守门包装器。"""
 
     def __init__(self, wrapped: Model, *, capability: "ContextAndSteeringCapability") -> None:
         super().__init__(wrapped)
@@ -1048,7 +1062,17 @@ class _WireBudgetEnforcingModel(WrapperModel):
         model_request_parameters: ModelRequestParameters,
     ) -> ModelResponse:
         wire = await self._capability.assemble_wire_messages(messages)
-        return await self.wrapped.request(wire, model_settings, model_request_parameters)
+        op_id = await self._capability.reserve_root_model_budget()
+        completed = False
+        try:
+            response = await self.wrapped.request(wire, model_settings, model_request_parameters)
+            completed = True
+            tokens = _extract_response_total_tokens(getattr(response, "usage", None))
+            await self._capability.settle_root_model_budget(op_id, model_calls=1, total_tokens=tokens)
+            return response
+        finally:
+            if not completed and op_id is not None:
+                await self._capability.release_root_model_budget(op_id)
 
     @asynccontextmanager
     async def request_stream(
@@ -1059,8 +1083,26 @@ class _WireBudgetEnforcingModel(WrapperModel):
         run_context: AgentRunContext[Any] | None = None,
     ) -> AsyncGenerator[StreamedResponse, None]:
         wire = await self._capability.assemble_wire_messages(messages)
-        async with self.wrapped.request_stream(wire, model_settings, model_request_parameters, run_context) as response_stream:
-            yield response_stream
+        op_id = await self._capability.reserve_root_model_budget()
+        completed = False
+        try:
+            async with self.wrapped.request_stream(wire, model_settings, model_request_parameters, run_context) as response_stream:
+                yield response_stream
+                completed = True
+                usage_obj: Any = None
+                get_fn = getattr(response_stream, "get", None)
+                if callable(get_fn):
+                    with suppress(Exception):
+                        final_resp = get_fn()
+                        usage_obj = getattr(final_resp, "usage", None)
+                if usage_obj is None:
+                    raw_usage = getattr(response_stream, "usage", None)
+                    usage_obj = raw_usage() if callable(raw_usage) else raw_usage
+                tokens = _extract_response_total_tokens(usage_obj)
+                await self._capability.settle_root_model_budget(op_id, model_calls=1, total_tokens=tokens)
+        finally:
+            if not completed and op_id is not None:
+                await self._capability.release_root_model_budget(op_id)
 
 
 class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
@@ -1138,6 +1180,57 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
         ):
             raise ModelRetryWindowExpired("模型重试窗口已过期")
         return request_context
+
+    async def reserve_root_model_budget(self) -> str | None:
+        """发包前向所属根任务预留 1 次模型调用配额并校验 Token 上限；超限时拒绝调用模型。"""
+        deps = self._active_deps
+        if deps is None or deps.preview_only or not deps.attempt.token:
+            return None
+        deps.model_call_seq += 1
+        op_id = f"model:{deps.run_config.run_id}:{deps.attempt.token}:{deps.model_call_seq}"
+        async with deps.sessions.begin() as db:
+            ok, reason, _tracker = await reserve_root_model_call(
+                db,
+                run_id=deps.run_config.run_id,
+                op_id=op_id,
+                calls=1,
+            )
+        if not ok:
+            detail = (
+                "根任务累计 Token 预算已达上限"
+                if reason == "root_tokens_budget_exceeded"
+                else "根任务累计模型调用次数已达上限"
+            )
+            raise UsageLimitExceeded(detail)
+        return op_id
+
+    async def settle_root_model_budget(self, op_id: str | None, *, model_calls: int, total_tokens: int) -> None:
+        """单次模型调用结束后按 op_id 立即幂等结算至根任务预算（跨父子运行与跨 Attempt 生效）。"""
+        deps = self._active_deps
+        if deps is None or op_id is None:
+            return
+        async with deps.sessions.begin() as db:
+            await settle_root_model_usage(
+                db,
+                run_id=deps.run_config.run_id,
+                op_id=op_id,
+                model_calls=model_calls,
+                total_tokens=total_tokens,
+            )
+        deps.root_model_usage_settled = True
+
+    async def release_root_model_budget(self, op_id: str) -> None:
+        """模型调用异常中止未产出响应时归还预留的模型调用额度。"""
+        deps = self._active_deps
+        if deps is None:
+            return
+        with suppress(Exception):
+            async with deps.sessions.begin() as db:
+                await release_root_model_call(
+                    db,
+                    run_id=deps.run_config.run_id,
+                    op_id=op_id,
+                )
 
     async def assemble_wire_messages(self, messages: list[ModelMessage]) -> list[ModelMessage]:
         """在压缩完成后的最终发包边界执行 L0-L5 单遍预算装配、冻结输入渲染、legacy_enrichers 与硬窗口守门。"""
@@ -1226,7 +1319,6 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
             existing_msg_ids=existing_ids,
             run_id=cfg.run_id,
             enforce_window=(True if cfg.context_window is not None and int(cfg.context_window) > 0 else None),
-            trim_l3_on_wire=True,
         )
         deps.last_context_report = assembled.report
 
@@ -1256,7 +1348,6 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
                     visibility_scope=visibility_scope,
                     run_id=cfg.run_id,
                     enforce_window=True,
-                    trim_l3_on_wire=True,
                 )
                 deps.last_context_report = rechecked.report
                 wire = list(rechecked.messages)
@@ -2086,7 +2177,10 @@ async def run_harness_loop(
                 cached_input_tokens_delta=d_cached,
                 output_tokens_delta=d_out,
                 reasoning_tokens_delta=d_reason,
+                rollup_root_usage=not deps.root_model_usage_settled,
             )
+            if d_req or d_tok:
+                deps.root_model_usage_settled = False
             recorded_usage[0] += d_req
             recorded_usage[1] += d_tool
             recorded_usage[2] += d_tok
@@ -2162,7 +2256,10 @@ async def run_harness_loop(
                         cached_input_tokens_delta=d_cached,
                         output_tokens_delta=d_out,
                         reasoning_tokens_delta=d_reason,
+                        rollup_root_usage=not deps.root_model_usage_settled,
                     )
+                    if d_req or d_tok:
+                        deps.root_model_usage_settled = False
                     if acked_count > 0 and acked_steer_items and (source_listeners := iter_run_source_extraction_listeners()):
                         current_run = await db.get(AgentRun, cfg.run_id)
                         sources = [

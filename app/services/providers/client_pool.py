@@ -230,12 +230,17 @@ class ProviderClientPool:
         if revoked is not None and int(provider_version) <= revoked[0]:
             raise ClientRevokedError(provider_id, revoked[1])
 
-    def _record_revoked_version(self, provider_id: int, version: int, reason: str) -> None:
+    def _record_revoked_version(
+        self,
+        provider_id: int,
+        version: int,
+        reason: str,
+        *,
+        overwrite_same: bool = False,
+    ) -> None:
         prev = self._revoked_upto_version.get(provider_id)
-        if prev is None or int(version) > prev[0]:
+        if prev is None or int(version) > prev[0] or (overwrite_same and int(version) == prev[0]):
             self._revoked_upto_version[provider_id] = (int(version), reason)
-        elif int(version) == prev[0]:
-            self._revoked_upto_version[provider_id] = (prev[0], reason)
 
     def _highest_known_version(self, provider_id: int) -> int | None:
         versions: list[int] = []
@@ -249,6 +254,17 @@ class ProviderClientPool:
             if entry.provider_id == provider_id:
                 versions.append(int(entry.provider_version))
         return max(versions) if versions else None
+
+    def highest_known_version(self, provider_id: int) -> int | None:
+        """返回本池当前已知的指定供应商最高版本号（含活跃、签名器与待排空实例）。"""
+        return self._highest_known_version(provider_id)
+
+    def tracked_provider_ids(self) -> set[int]:
+        """返回本池当前缓存或跟踪的全部供应商 ID 集合（用于控制面断连后的 DB 权威对账）。"""
+        ids = set(self._clients.keys()) | set(self._signers.keys()) | set(self._revoked_upto_version.keys())
+        for entry in self._retired:
+            ids.add(entry.provider_id)
+        return ids
 
     @property
     def active_entry_count(self) -> int:
@@ -514,12 +530,18 @@ class ProviderClientPool:
         reason: str = "config_changed",
         revoked_version: int | None = None,
     ) -> int:
-        """同步失效指定供应商缓存：立即阻止旧版本新借用；如 abort_active=True 或指定 revoked_version 则单调推进撤销版本水位。"""
+        """同步失效指定供应商缓存：无论 abort_active 真假均单调推进最低可新借用版本水位，阻止旧版本被再次借用或签名；
+        abort_active=False 仅允许已在途旧租约平滑排空，abort_active=True 同时立即中止在途旧租约。"""
         effective_revoked_ver = revoked_version
-        if abort_active and effective_revoked_ver is None:
+        if effective_revoked_ver is None:
             effective_revoked_ver = self._highest_known_version(provider_id)
         if effective_revoked_ver is not None:
-            self._record_revoked_version(provider_id, effective_revoked_ver, reason)
+            self._record_revoked_version(
+                provider_id,
+                effective_revoked_ver,
+                reason,
+                overwrite_same=abort_active,
+            )
 
         existing_signer = self._signers.get(provider_id)
         if existing_signer is not None and (effective_revoked_ver is None or existing_signer[0] <= effective_revoked_ver):

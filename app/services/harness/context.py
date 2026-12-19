@@ -1199,7 +1199,6 @@ def assemble_model_request_context(
     existing_msg_ids: frozenset[str] = frozenset(),
     run_id: str | None = None,
     enforce_window: bool | None = None,
-    trim_l3_on_wire: bool = True,
 ) -> AssembledModelRequest:
     """请求边界单遍 L0-L5 上下文预算装配器。
 

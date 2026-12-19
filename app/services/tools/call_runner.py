@@ -23,7 +23,8 @@ from app.services.runs.tool_actions import (
     acquire_action_dispatch,
     apply_action_approval_decision,
     complete_action_dispatch,
-    list_run_unresolved_actions,
+    is_action_reconciled,
+    list_run_blocking_unknown_actions,
     reset_not_sent_action_for_retry,
 )
 from app.services.tools.approval import (
@@ -352,18 +353,45 @@ async def _execute_governed_call(
                     and candidate_attempt is not None
                 ):
                     await reset_not_sent_action_for_retry(db, action_id, attempt=candidate_attempt)
+        cached_unknown_closed_by_id: str | None = None
         if not short_circuit_found and not cached_unknown_block and cached_failed_message is None and auth_effect == ToolEffect.WRITE:
-            unresolved_actions = await list_run_unresolved_actions(db, tenant_id=int(run.tenant_id), run_id=run_id)
-            for pending_act in unresolved_actions:
+            blocking_unknowns = await list_run_blocking_unknown_actions(db, tenant_id=int(run.tenant_id), run_id=run_id)
+            for pending_act in blocking_unknowns:
                 if (
-                    pending_act.state == ToolActionState.UNKNOWN.value
-                    and pending_act.id != action_id
+                    pending_act.id != action_id
                     and pending_act.tool_name == tool_name
                     and pending_act.args_digest == args_digest
                 ):
-                    cached_unknown_block = True
+                    if is_action_reconciled(pending_act):
+                        # 人工已选择 close_unresolved：保留禁止自动重发事实，将本次重复尝试收口为 DENIED，允许模型正常向用户说明结果而不新增第二个 UNKNOWN
+                        cached_unknown_closed_by_id = pending_act.id
+                        if existing_action is not None:
+                            await apply_action_approval_decision(
+                                db,
+                                existing_action.id,
+                                tenant_id=int(run.tenant_id),
+                                approved=False,
+                                auth_ref=f"policy:closed_unresolved:{pending_act.id}",
+                                result_ref={
+                                    "content": json.dumps(
+                                        {
+                                            "error": "closed_unresolved_retry_blocked",
+                                            "delivery_uncertain": True,
+                                            "prior_action_id": pending_act.id,
+                                            "message": (
+                                                f"写操作 {display_name} 先前调用已按未解决（close_unresolved）结束，"
+                                                "未经人工显式确认风险重做前禁止自动重发，请直接向用户说明未决结果。"
+                                            ),
+                                            "retryable": False,
+                                        },
+                                        ensure_ascii=False,
+                                    )
+                                },
+                            )
+                    else:
+                        cached_unknown_block = True
                     break
-        if not short_circuit_found and not cached_unknown_block and cached_failed_message is None:
+        if not short_circuit_found and not cached_unknown_block and cached_unknown_closed_by_id is None and cached_failed_message is None:
             if spec is not None:
                 if spec.decision.is_denied:
                     denied_decision = spec.decision
@@ -457,6 +485,22 @@ async def _execute_governed_call(
 
     if short_circuit_found:
         return short_circuit_value
+    if cached_unknown_closed_by_id is not None:
+        raise ToolFailed(
+            json.dumps(
+                {
+                    "error": "closed_unresolved_retry_blocked",
+                    "delivery_uncertain": True,
+                    "prior_action_id": cached_unknown_closed_by_id,
+                    "message": (
+                        f"写操作 {display_name} 先前调用已按未解决（close_unresolved）结束，"
+                        "未经人工显式确认风险重做前禁止自动重发，请直接向用户说明未决结果。"
+                    ),
+                    "retryable": False,
+                },
+                ensure_ascii=False,
+            )
+        )
     if cached_unknown_block:
         raise ToolFailed(
             json.dumps(

@@ -29,7 +29,10 @@ from app.schemas.blackboard import (
 )
 from app.schemas.project import ProjectFileOut
 from app.services.agents.service import register_agent_deleted_listener
-from app.services.artifacts.access import register_scoped_artifact_ids_provider
+from app.services.artifacts.access import (
+    load_run_mandatory_mount_state,
+    register_scoped_artifact_ids_provider,
+)
 from app.services.artifacts.store import (
     compute_effective_latest_bytes,
     list_ready_deliverables_by_runs,
@@ -206,9 +209,17 @@ async def _project_run_context_provider(
                 if (ctime is not None and ctime > since_ts) or (utime is not None and utime > since_ts)
             }
         file_items = await load_active_project_file_items(db, run.project_id, run.owner_id)
+        max_input_bytes = get_project_max_input_bytes()
+        mandatory_bytes, mandatory_ids = await load_run_mandatory_mount_state(
+            db,
+            run,
+            max_input_bytes=max_input_bytes,
+        )
         mounted_items, unmounted_items = partition_project_files_by_mount_budget(
             file_items,
-            get_project_max_input_bytes(),
+            max_input_bytes,
+            reserved_bytes=mandatory_bytes,
+            already_mounted_ids=mandatory_ids,
         )
         mounted_delta = [item for item in mounted_items if item.id in updated_file_ids]
         unmounted_delta = [item for item in unmounted_items if item.id in updated_file_ids]
@@ -271,9 +282,17 @@ async def _project_run_context_provider(
     file_items = await load_active_project_file_items(db, run.project_id, run.owner_id)
     if not file_items:
         return []
+    max_input_bytes = get_project_max_input_bytes()
+    mandatory_bytes, mandatory_ids = await load_run_mandatory_mount_state(
+        db,
+        run,
+        max_input_bytes=max_input_bytes,
+    )
     mounted_items, unmounted_items = partition_project_files_by_mount_budget(
         file_items,
-        get_project_max_input_bytes(),
+        max_input_bytes,
+        reserved_bytes=mandatory_bytes,
+        already_mounted_ids=mandatory_ids,
     )
     docs: list[ContextDocumentItem] = []
     version_sig = ",".join(f"{item.id}:v{getattr(item, 'version', 1)}" for item in file_items[:16])

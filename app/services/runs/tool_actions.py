@@ -20,6 +20,7 @@ from app.services.runs.lifecycle import (
     RunConflictError,
     release_root_budget_action,
     reserve_root_budget_action,
+    resolve_root_run_id,
     settle_root_budget_action,
 )
 
@@ -154,6 +155,29 @@ def build_reconciliation_action_item(act: RunToolAction) -> dict[str, Any]:
     }
 
 
+async def list_run_blocking_unknown_actions(
+    db: AsyncSession,
+    *,
+    tenant_id: int,
+    run_id: str,
+) -> list[RunToolAction]:
+    """列出运行内所有处于 UNKNOWN 状态的写操作记录（含未核对与人工 close_unresolved），均禁止自动重复派发。"""
+    return list(
+        (
+            await db.scalars(
+                select(RunToolAction)
+                .where(
+                    RunToolAction.tenant_id == int(tenant_id),
+                    RunToolAction.run_id == run_id,
+                    RunToolAction.state == ToolActionState.UNKNOWN.value,
+                    RunToolAction.is_deleted == 0,
+                )
+                .order_by(RunToolAction.create_time.asc(), RunToolAction.step_seq.asc())
+            )
+        ).all()
+    )
+
+
 async def list_run_unresolved_actions(
     db: AsyncSession,
     *,
@@ -262,9 +286,24 @@ async def acquire_action_dispatch(
     attempt: AttemptRef,
     auth_ref: str | None = None,
 ) -> RunToolAction:
-    """边界 3（发送前 CAS）：复核 Run 仍在 RUNNING 且 Attempt 有效，原子占领本地派发权转入 DISPATCHING。"""
-    run = await db.get(AgentRun, attempt.run_id)
-    if not _run_matches_attempt(run, attempt):
+    """边界 3（发送前 CAS）：按确定锁序锁定根 Run、当前 Run 与 Action，复核仍在 RUNNING 且 Attempt 有效，再原子预留预算并转入 DISPATCHING。"""
+    root_id = await resolve_root_run_id(db, attempt.run_id)
+    lock_ids = sorted({root_id, attempt.run_id})
+    locked_runs = list(
+        (
+            await db.scalars(
+                select(AgentRun)
+                .where(AgentRun.id.in_(lock_ids))
+                .order_by(AgentRun.id.asc())
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).all()
+    )
+    runs_by_id = {r.id: r for r in locked_runs}
+    run = runs_by_id.get(attempt.run_id)
+    root_run = runs_by_id.get(root_id)
+    if not _run_matches_attempt(run, attempt) or root_run is None:
         raise RunConflictError("运行已取消或执行世代已变更，拒绝取得本地派发权")
     action = await db.scalar(
         select(RunToolAction)
@@ -274,6 +313,7 @@ async def acquire_action_dispatch(
             RunToolAction.run_id == attempt.run_id,
             RunToolAction.is_deleted == 0,
         )
+        .with_for_update()
         .execution_options(populate_existing=True)
     )
     if action is None:
@@ -285,6 +325,7 @@ async def acquire_action_dispatch(
         run_id=attempt.run_id,
         action_id=f"tool_action:{action.id}",
         units=1,
+        locked_root=root_run,
     )
     if not budget_ok:
         raise RootBudgetExceededError(

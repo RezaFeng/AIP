@@ -1058,11 +1058,11 @@ DEFAULT_ROOT_MAX_TOTAL_ACTIONS = 200
 
 @dataclass(slots=True)
 class RootUsageBudgetTracker:
-    """根任务累计用量与并行子动作预留/结算核算器（与执行槽、瞬时并发完全分离）。
+    """根任务累计用量与并行子动作/模型调用/Token 预留结算核算器（与执行槽、瞬时并发完全分离）。
 
-    - 累计步数、调用数与 Token 消耗跨 Attempt 持久保留（持久化在根 AgentRun.root_budget_state）；
-    - 并行子任务/副作用动作按 action_id 先预留上限再结算；
-    - 同一 action_id 重复结算严格幂等，不重复扣减；
+    - 累计步数、工具/子代理动作、模型调用次数与 Token 消耗跨 Attempt 及子任务树持久保留（持久化在根 AgentRun.root_budget_state）；
+    - 并行子任务/副作用动作/模型调用按操作身份先预留上限再结算；
+    - 同一操作身份重复结算严格幂等，不重复扣减；
     - 处于 UNKNOWN 状态的动作保留待核对预留额度，直至 2D 人工核对结清。
     """
 
@@ -1071,6 +1071,15 @@ class RootUsageBudgetTracker:
     reserved_by_action: dict[str, int] = field(default_factory=dict)
     unknown_pending_by_action: dict[str, int] = field(default_factory=dict)
     settled_by_action: dict[str, int] = field(default_factory=dict)
+    max_model_calls: int | None = None
+    settled_model_calls: int = 0
+    reserved_model_calls_by_op: dict[str, int] = field(default_factory=dict)
+    settled_model_calls_by_op: dict[str, int] = field(default_factory=dict)
+    max_total_tokens: int | None = None
+    settled_total_tokens: int = 0
+    settled_tokens_by_op: dict[str, int] = field(default_factory=dict)
+    settled_steps: int = 0
+    settled_steps_by_op: dict[str, int] = field(default_factory=dict)
 
     @property
     def committed_and_reserved(self) -> int:
@@ -1080,8 +1089,24 @@ class RootUsageBudgetTracker:
     def remaining(self) -> int:
         return max(0, self.max_total_actions - self.committed_and_reserved)
 
+    @property
+    def committed_and_reserved_model_calls(self) -> int:
+        return self.settled_model_calls + sum(self.reserved_model_calls_by_op.values())
+
+    @property
+    def remaining_model_calls(self) -> int | None:
+        if self.max_model_calls is None:
+            return None
+        return max(0, self.max_model_calls - self.committed_and_reserved_model_calls)
+
+    @property
+    def remaining_tokens(self) -> int | None:
+        if self.max_total_tokens is None:
+            return None
+        return max(0, self.max_total_tokens - self.settled_total_tokens)
+
     def reserve(self, action_id: str, units: int = 1) -> bool:
-        """按 action_id 幂等预留配额；超限时返回 False。"""
+        """按 action_id 幂等预留动作配额；超限时返回 False。"""
         if units <= 0:
             return True
         if action_id in self.reserved_by_action or action_id in self.unknown_pending_by_action or action_id in self.settled_by_action:
@@ -1092,7 +1117,7 @@ class RootUsageBudgetTracker:
         return True
 
     def settle(self, action_id: str, *, actual_units: int, unknown: bool = False) -> None:
-        """按 action_id 幂等结算实际消耗；若动作进入 UNKNOWN 则保留待核对额度直至核对结束。"""
+        """按 action_id 幂等结算实际动作消耗；若动作进入 UNKNOWN 则保留待核对额度直至核对结束。"""
         if action_id in self.settled_by_action:
             return
         reserved = self.reserved_by_action.pop(action_id, 0)
@@ -1105,18 +1130,68 @@ class RootUsageBudgetTracker:
         self.settled_actions += final_units
 
     def release(self, action_id: str) -> None:
-        """释放未实际发生或启动前取消的预留配额（不计入已结算消费，允许后续新动作重新申请）。"""
+        """释放未实际发生或启动前取消的预留动作配额（不计入已结算消费，允许后续新动作重新申请）。"""
         self.reserved_by_action.pop(action_id, None)
         self.unknown_pending_by_action.pop(action_id, None)
 
+    def reserve_model_call(self, op_id: str, calls: int = 1) -> tuple[bool, str | None]:
+        """按 op_id 幂等预留根任务模型调用额度，并同步检查根任务 Token 上限。"""
+        units = max(0, int(calls))
+        if op_id in self.reserved_model_calls_by_op or op_id in self.settled_model_calls_by_op:
+            return True, None
+        if self.max_total_tokens is not None and self.settled_total_tokens >= self.max_total_tokens:
+            return False, "root_tokens_budget_exceeded"
+        if units > 0 and self.max_model_calls is not None:
+            if self.committed_and_reserved_model_calls + units > self.max_model_calls:
+                return False, "root_model_calls_budget_exceeded"
+        if units > 0:
+            self.reserved_model_calls_by_op[op_id] = units
+        return True, None
+
+    def settle_model_usage(
+        self,
+        op_id: str,
+        *,
+        model_calls: int = 0,
+        total_tokens: int = 0,
+        steps: int = 0,
+    ) -> None:
+        """按 op_id 幂等结算根任务累计模型调用次数、Token 消耗与步骤数（父子任务与跨 Attempt 统一汇总）。"""
+        self.reserved_model_calls_by_op.pop(op_id, None)
+        calls = max(0, int(model_calls))
+        tokens = max(0, int(total_tokens))
+        step_inc = max(0, int(steps))
+        if calls > 0 and op_id not in self.settled_model_calls_by_op:
+            self.settled_model_calls_by_op[op_id] = calls
+            self.settled_model_calls += calls
+        if tokens > 0 and op_id not in self.settled_tokens_by_op:
+            self.settled_tokens_by_op[op_id] = tokens
+            self.settled_total_tokens += tokens
+        if step_inc > 0 and op_id not in self.settled_steps_by_op:
+            self.settled_steps_by_op[op_id] = step_inc
+            self.settled_steps += step_inc
+
+    def release_model_call(self, op_id: str) -> None:
+        """释放未完成或发包前中止的模型调用预留额度。"""
+        self.reserved_model_calls_by_op.pop(op_id, None)
+
     def to_dict(self) -> dict[str, Any]:
         return {
-            "v": 1,
+            "v": 2,
             "max_total_actions": int(self.max_total_actions),
             "settled_actions": int(self.settled_actions),
             "reserved_by_action": {str(k): int(v) for k, v in self.reserved_by_action.items() if int(v) > 0},
             "unknown_pending_by_action": {str(k): int(v) for k, v in self.unknown_pending_by_action.items() if int(v) > 0},
             "settled_by_action": {str(k): int(v) for k, v in self.settled_by_action.items()},
+            "max_model_calls": int(self.max_model_calls) if self.max_model_calls is not None else None,
+            "settled_model_calls": int(self.settled_model_calls),
+            "reserved_model_calls_by_op": {str(k): int(v) for k, v in self.reserved_model_calls_by_op.items() if int(v) > 0},
+            "settled_model_calls_by_op": {str(k): int(v) for k, v in self.settled_model_calls_by_op.items() if int(v) > 0},
+            "max_total_tokens": int(self.max_total_tokens) if self.max_total_tokens is not None else None,
+            "settled_total_tokens": int(self.settled_total_tokens),
+            "settled_tokens_by_op": {str(k): int(v) for k, v in self.settled_tokens_by_op.items() if int(v) > 0},
+            "settled_steps": int(self.settled_steps),
+            "settled_steps_by_op": {str(k): int(v) for k, v in self.settled_steps_by_op.items() if int(v) > 0},
         }
 
     @classmethod
@@ -1151,10 +1226,59 @@ class RootUsageBudgetTracker:
             max(0, int(raw.get("settled_actions") or 0)),
             sum(max(0, v) for v in settled_map.values()),
         )
+        raw_max_calls = raw.get("max_model_calls")
+        max_model_calls = max(1, int(raw_max_calls)) if raw_max_calls is not None else None
+        raw_max_tokens = raw.get("max_total_tokens")
+        max_total_tokens = max(1, int(raw_max_tokens)) if raw_max_tokens is not None else None
+        res_calls_raw = raw.get("reserved_model_calls_by_op")
+        res_calls = (
+            {str(k): max(0, int(v)) for k, v in res_calls_raw.items() if isinstance(k, str) and int(v) > 0}
+            if isinstance(res_calls_raw, dict)
+            else {}
+        )
+        set_calls_raw = raw.get("settled_model_calls_by_op")
+        set_calls = (
+            {str(k): max(0, int(v)) for k, v in set_calls_raw.items() if isinstance(k, str) and int(v) > 0}
+            if isinstance(set_calls_raw, dict)
+            else {}
+        )
+        settled_model_calls = max(
+            max(0, int(raw.get("settled_model_calls") or 0)),
+            sum(set_calls.values()),
+        )
+        set_tokens_raw = raw.get("settled_tokens_by_op")
+        set_tokens = (
+            {str(k): max(0, int(v)) for k, v in set_tokens_raw.items() if isinstance(k, str) and int(v) > 0}
+            if isinstance(set_tokens_raw, dict)
+            else {}
+        )
+        settled_total_tokens = max(
+            max(0, int(raw.get("settled_total_tokens") or 0)),
+            sum(set_tokens.values()),
+        )
+        set_steps_raw = raw.get("settled_steps_by_op")
+        set_steps = (
+            {str(k): max(0, int(v)) for k, v in set_steps_raw.items() if isinstance(k, str) and int(v) > 0}
+            if isinstance(set_steps_raw, dict)
+            else {}
+        )
+        settled_steps = max(
+            max(0, int(raw.get("settled_steps") or 0)),
+            sum(set_steps.values()),
+        )
         return cls(
             max_total_actions=max_total,
             settled_actions=settled_total,
             reserved_by_action=reserved,
             unknown_pending_by_action=unknown_pending,
             settled_by_action=settled_map,
+            max_model_calls=max_model_calls,
+            settled_model_calls=settled_model_calls,
+            reserved_model_calls_by_op=res_calls,
+            settled_model_calls_by_op=set_calls,
+            max_total_tokens=max_total_tokens,
+            settled_total_tokens=settled_total_tokens,
+            settled_tokens_by_op=set_tokens,
+            settled_steps=settled_steps,
+            settled_steps_by_op=set_steps,
         )

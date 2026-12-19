@@ -308,9 +308,14 @@ async def archive_space_topic_sessions(
     return int(result.rowcount or 0)
 
 
+def _is_delegated_subagent_run(run: AgentRun) -> bool:
+    """判定运行是否为委派子任务（含转交至空闲会话后与旧父解绑但保留 delivery_target_session_id 的后台子任务）。"""
+    return run.parent_run_id is not None or run.delivery_target_session_id is not None
+
+
 class _SessionCheckpointPointerStore:
     async def read(self, db: AsyncSession, run: AgentRun) -> str | None:
-        if run.session_id is None or run.parent_run_id is not None:
+        if run.session_id is None or _is_delegated_subagent_run(run):
             return None
         session = await db.get(AgentSession, run.session_id)
         if session is not None and session.thread_id == run.thread_id:
@@ -318,7 +323,7 @@ class _SessionCheckpointPointerStore:
         return None
 
     async def write(self, db: AsyncSession, run: AgentRun, checkpoint_id: str) -> None:
-        if run.session_id is None or run.parent_run_id is not None or not checkpoint_id:
+        if run.session_id is None or _is_delegated_subagent_run(run) or not checkpoint_id:
             return
         session = await db.get(AgentSession, run.session_id)
         if session is not None and session.thread_id == run.thread_id and session.committed_checkpoint_id != checkpoint_id:
@@ -389,7 +394,7 @@ class _SessionApprovalPolicyStore:
         if session.space_id is not None:
             if run.space_id != session.space_id:
                 return None
-            if run.parent_run_id is None and session.agent_id != run.agent_id:
+            if not _is_delegated_subagent_run(run) and session.agent_id != run.agent_id:
                 return None
         elif session.owner_id != run.owner_id or run.space_id is not None:
             return None
@@ -1226,14 +1231,14 @@ async def cancel_session_supervision_tree(
             .execution_options(synchronize_session=False)
         )
 
-    main_runs = [item for item in active_runs if item.parent_run_id is None]
-    subagent_runs = [item for item in active_runs if item.parent_run_id is not None]
+    main_runs = [item for item in active_runs if not _is_delegated_subagent_run(item)]
+    subagent_runs = [item for item in active_runs if _is_delegated_subagent_run(item)]
     cancelled_main_run_ids: list[str] = []
     cancelled_subagent_run_ids: list[str] = []
     active_cancelling_count = 0
 
     for target_run in (*subagent_runs, *main_runs):
-        is_main = target_run.parent_run_id is None
+        is_main = not _is_delegated_subagent_run(target_run)
         bucket = cancelled_main_run_ids if is_main else cancelled_subagent_run_ids
         for _ in range(5):
             if target_run.state == RunState.CANCELLED:

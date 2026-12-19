@@ -34,14 +34,14 @@ from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RequestUsage
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.concurrency import QoSLane as QoSLane
 from app.core.custom_exception import CustomException
 from app.core.enums.model import ModelCapability, ModelKind, ModelThinkingMode, ProviderKind
 from app.core.lifespan import register_shutdown_hook
 from app.core.security import RequestActorContext
-from app.core.tenant import TenantScopeMode, get_tenant_scope
+from app.core.tenant import TenantScopeMode, get_tenant_scope, system_cross_tenant_scope
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.services.auth.grants import (
     GrantPrincipalContext,
@@ -783,6 +783,7 @@ class GatewayStreamedResponse(StreamedResponse):
         first_deadline, received_any, ttft_ms = loop.time() + float(target.first_token_timeout_seconds), False, None
         self._model_name, self._provider_url, self._provider_name = target.external_id, target.base_url, target.provider_kind
 
+        await verify_provider_target_fresh(target.provider_id, target.provider_version)
         async with pool.borrow_openai_client(
             target.transport_profile(),
             auth_type=target.auth_type,
@@ -1094,6 +1095,7 @@ class GatewayModel(Model):
         pool = get_provider_client_pool()
         delegated = strip_thinking_for_policy(messages, target.dialect.reasoning_history_policy)
         settings, started = self.build_target_settings(target, model_settings, stream=False), time.perf_counter()
+        await verify_provider_target_fresh(target.provider_id, target.provider_version)
         async with pool.borrow_openai_client(
             target.transport_profile(),
             auth_type=target.auth_type,
@@ -1259,6 +1261,7 @@ async def embed_texts(
     ) as slot:
         try:
             pool = get_provider_client_pool()
+            await verify_provider_target_fresh(target.provider_id, target.provider_version)
             async with pool.borrow_openai_client(
                 target.transport_profile(),
                 auth_type=target.auth_type,
@@ -1333,6 +1336,7 @@ async def rerank_documents(
             payload: dict[str, Any] = {"model": target.external_id, "query": query, "documents": list(documents)}
             if top_n is not None:
                 payload["top_n"] = int(top_n)
+            await verify_provider_target_fresh(target.provider_id, target.provider_version)
             async with pool.borrow(
                 target.transport_profile(),
                 auth_type=target.auth_type,
@@ -1428,5 +1432,128 @@ async def invalidate_provider_client(
     )
 
 
+_PROVIDER_AUTHORITY_SESSIONS: async_sessionmaker[AsyncSession] | None = None
+
+
+def register_provider_authority_sessions(
+    sessions: async_sessionmaker[AsyncSession] | None,
+) -> None:
+    """注册用于供应商版本权威校验的异步会话工厂（由 API/Worker 运行态生命周期注册与清理）。"""
+    global _PROVIDER_AUTHORITY_SESSIONS
+    _PROVIDER_AUTHORITY_SESSIONS = sessions
+
+
+async def verify_provider_target_fresh(
+    provider_id: int,
+    provider_version: int,
+    *,
+    sessions: async_sessionmaker[AsyncSession] | None = None,
+) -> None:
+    """借用连接前对照数据库权威版本/状态校验目标；即使 Redis 控制流断连漏播也能立即阻断旧版本并推进连接池水位。"""
+    session_factory = sessions if sessions is not None else _PROVIDER_AUTHORITY_SESSIONS
+    if session_factory is None or int(provider_id) <= 0:
+        return
+    with system_cross_tenant_scope("verify_provider_target_fresh"):
+        async with session_factory() as db:
+            row = (
+                await db.execute(
+                    select(
+                        ProviderConnection.version,
+                        ProviderConnection.status,
+                        ProviderConnection.is_deleted,
+                    ).where(ProviderConnection.id == int(provider_id))
+                )
+            ).one_or_none()
+    pool = get_provider_client_pool()
+    if row is None:
+        await pool.invalidate_async(
+            int(provider_id),
+            abort_active=True,
+            reason="provider_missing",
+            revoked_version=max(0, int(provider_version)),
+        )
+        raise ClientRevokedError(int(provider_id), "provider_missing")
+    db_version = int(row[0] or 0)
+    db_status = int(row[1] or 0)
+    db_deleted = int(row[2] or 0)
+    if db_deleted != 0 or db_status != 1:
+        reason = "provider_deleted" if db_deleted != 0 else "provider_disabled"
+        await pool.invalidate_async(
+            int(provider_id),
+            abort_active=True,
+            reason=reason,
+            revoked_version=max(db_version, int(provider_version)),
+        )
+        raise ClientRevokedError(int(provider_id), reason)
+    if db_version > int(provider_version):
+        await pool.invalidate_async(
+            int(provider_id),
+            abort_active=True,
+            reason="provider_version_stale",
+            revoked_version=max(0, db_version - 1),
+        )
+        raise ClientRevokedError(int(provider_id), "provider_version_stale")
+
+
+async def sync_provider_pool_versions_from_db(
+    sessions: async_sessionmaker[AsyncSession],
+) -> int:
+    """将进程连接池内已缓存/跟踪的所有供应商与数据库权威版本/状态对账，弥补 Redis 断连、超窗或禁用的漏播。"""
+    pool = get_provider_client_pool()
+    tracked_ids = sorted(pid for pid in pool.tracked_provider_ids() if int(pid) > 0)
+    if not tracked_ids:
+        return 0
+    with system_cross_tenant_scope("sync_provider_pool_versions_from_db"):
+        async with sessions() as db:
+            rows = (
+                await db.execute(
+                    select(
+                        ProviderConnection.id,
+                        ProviderConnection.version,
+                        ProviderConnection.status,
+                        ProviderConnection.is_deleted,
+                    ).where(ProviderConnection.id.in_(tracked_ids))
+                )
+            ).all()
+    by_id: dict[int, tuple[int, int, int]] = {
+        int(row[0]): (int(row[1] or 0), int(row[2] or 0), int(row[3] or 0))
+        for row in rows
+    }
+    invalidated = 0
+    for pid in tracked_ids:
+        known_ver = pool.highest_known_version(pid)
+        rec = by_id.get(pid)
+        if rec is None:
+            await pool.invalidate_async(
+                pid,
+                abort_active=True,
+                reason="provider_missing_db_sync",
+                revoked_version=max(0, known_ver if known_ver is not None else 0),
+            )
+            invalidated += 1
+            continue
+        db_version, db_status, db_deleted = rec
+        if db_deleted != 0 or db_status != 1:
+            reason = "provider_deleted_db_sync" if db_deleted != 0 else "provider_disabled_db_sync"
+            await pool.invalidate_async(
+                pid,
+                abort_active=True,
+                reason=reason,
+                revoked_version=max(db_version, known_ver if known_ver is not None else 0),
+            )
+            invalidated += 1
+            continue
+        if known_ver is not None and db_version > known_ver:
+            await pool.invalidate_async(
+                pid,
+                abort_active=True,
+                reason="provider_version_db_sync",
+                revoked_version=max(0, db_version - 1),
+            )
+            invalidated += 1
+    return invalidated
+
+
 async def shutdown_provider_gateway() -> None:
+    register_provider_authority_sessions(None)
     await close_all_provider_clients()

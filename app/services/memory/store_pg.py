@@ -677,7 +677,11 @@ async def archive_container_scopes(
     return scope_ids
 
 
-def _source_drift_predicate(active_embedding_key: str | None) -> Any:
+def _source_drift_predicate(
+    active_embedding_key: str | None,
+    *,
+    check_pg_vector: bool = False,
+) -> Any:
     drift_clauses: list[Any] = [
         MemoryProjection.id.is_(None),
         MemoryProjection.revision != MemoryItem.revision,
@@ -691,6 +695,8 @@ def _source_drift_predicate(active_embedding_key: str | None) -> Any:
                 MemoryProjection.embedding_key != active_embedding_key,
             ]
         )
+        if check_pg_vector:
+            drift_clauses.append(MemoryProjection.embedding.is_(None))
     return or_(*drift_clauses)
 
 
@@ -719,6 +725,8 @@ async def find_projection_drift_chunk(
     has_more_items = False
 
     if scan_items:
+        bind = db.get_bind()
+        is_pg = bool(bind is not None and bind.dialect.name == "postgresql")
         src_conds: list[Any] = [
             MemoryItem.tenant_id == tenant_id,
             MemoryItem.state == MemoryItemState.ACTIVE.value,
@@ -738,6 +746,7 @@ async def find_projection_drift_chunk(
                 MemoryProjection.revision.label("proj_revision"),
                 MemoryProjection.embedding_key.label("proj_embedding_key"),
                 MemoryProjection.embedding_json.label("proj_embedding_json"),
+                MemoryProjection.embedding.is_(None).label("proj_vec_is_null"),
             )
             .join(
                 MemoryScope,
@@ -757,7 +766,7 @@ async def find_projection_drift_chunk(
                     MemoryProjection.is_deleted == 0,
                 ),
             )
-            .where(*src_conds, _source_drift_predicate(active_embedding_key))
+            .where(*src_conds, _source_drift_predicate(active_embedding_key, check_pg_vector=is_pg))
             .order_by(MemoryItem.id.asc())
             .limit(limit + 1)
         )
@@ -778,7 +787,11 @@ async def find_projection_drift_chunk(
             elif int(row.proj_revision) != int(row.revision) or int(row.proj_scope_id) != int(row.scope_id):
                 reason = "stale_revision"
                 stale_count += 1
-            elif active_embedding_key and (row.proj_embedding_key is None or row.proj_embedding_json is None):
+            elif active_embedding_key and (
+                row.proj_embedding_key is None
+                or row.proj_embedding_json is None
+                or (is_pg and bool(row.proj_vec_is_null))
+            ):
                 reason = "null_vector"
                 null_vec_count += 1
             else:

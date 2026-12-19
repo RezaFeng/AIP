@@ -11,18 +11,22 @@ import tarfile
 from typing import Any
 
 import pytest
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisibility, WorkspaceFileSource
-from app.core.enums.common import UserRole
+from app.core.enums.common import MessageRole, UserRole
 from app.core.enums.tool import SandboxLeaseState
 from app.core.settings import AppSettings, ArtifactStorageSettings, CodeSandboxSettings
 from app.models.artifact import Artifact
 from app.models.auth import Admin
 from app.models.base import shanghai_now
 from app.models.project import Project
+from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage
 from app.models.sandbox import SandboxLease
-from app.services.artifacts.access import resolve_sandbox_input_artifacts
+from app.models.session import AgentSession
+from app.services.artifacts.access import resolve_sandbox_input_artifacts, select_scoped_items_within_budget
+from app.services.artifacts.blob import SANDBOX_BLOB_NAMESPACE, read_blob
 from app.services.projects.files import archive_artifact_to_project, load_active_project_file_items
 from app.services.projects.hooks import (
     _project_run_completion_hook,
@@ -33,10 +37,19 @@ from app.services.projects.hooks import (
 )
 from app.services.runs.lifecycle import create_run
 from app.services.sandbox.contract import (
+    BackendCapabilities,
+    SandboxExecutionError,
     WorkspaceUnrecoverableError,
     current_sandbox_node_id,
 )
-from app.services.sandbox.sessions import SandboxScope, SandboxSessionManager, hibernate_expired_sandboxes
+import app.services.sandbox.sessions as sandbox_sessions_mod
+from app.services.sandbox.sessions import (
+    SandboxScope,
+    SandboxSessionManager,
+    _hibernate_single_lease,
+    hibernate_expired_sandboxes,
+    resolve_sandbox_scope,
+)
 from app.services.sandbox.storage import compute_workspace_manifest_sync, sync_workspace_meta_sync
 from tests.support.v2 import create_test_sqlite_engine
 
@@ -74,6 +87,17 @@ class _FakeRemoteInstance:
 class _FakeRemoteBackend:
     backend_name = "opensandbox"
     supports_persistent_workspace_volumes = False
+    capabilities = BackendCapabilities(
+        backend_name="opensandbox",
+        supports_readonly_workspace=True,
+        supports_readonly_input=True,
+        supports_network_deny=True,
+        supports_background_commands=True,
+        supports_pid_isolation=True,
+        supports_resource_limits=True,
+        supports_native_skill_mounts=False,
+        supports_persistent_workspace_volumes=False,
+    )
 
     def __init__(self, instances: dict[str, _FakeRemoteInstance]) -> None:
         self._instances = instances
@@ -94,6 +118,22 @@ class _FakeLocalVolumeBackend:
         return self._root_dir / safe
 
 
+def test_std2_select_scoped_items_within_budget_ssot_deducts_mandatory_and_dedups() -> None:
+    """Std-2 纯函数单测：/input 预算划分单一真相源扣除必挂附件字节且不重复计费已直挂项目文件。"""
+    items = [("p1", 9 * 1024 * 1024), ("p2", 2 * 1024 * 1024), ("att1", 3 * 1024 * 1024)]
+    mounted, unmounted = select_scoped_items_within_budget(
+        items,
+        max_input_bytes=10 * 1024 * 1024,
+        reserved_bytes=3 * 1024 * 1024,
+        already_mounted_ids={"att1"},
+        id_getter=lambda x: x[0],
+        size_getter=lambda x: x[1],
+    )
+    assert [x[0] for x in mounted] == ["p2", "att1"]
+    assert [x[0] for x in unmounted] == ["p1"]
+
+
+@pytest.mark.slow
 @pytest.mark.anyio
 async def test_3_p1_01_stale_hibernating_remote_preserves_sole_copy_and_exports_before_destroy(tmp_path: Path) -> None:
     """3-P1-01 + S-03：远端非持久后端超时 HIBERNATING 回收必须走统一受守卫路径，导出失败保留唯一实例，导出成功校验后才销毁并清空回收标记。"""
@@ -174,6 +214,7 @@ async def test_3_p1_01_stale_hibernating_remote_preserves_sole_copy_and_exports_
         await engine.dispose()
 
 
+@pytest.mark.slow
 @pytest.mark.anyio
 async def test_3_p1_02_stale_nonempty_local_volume_rejected_before_write_preserving_ledger(tmp_path: Path) -> None:
     """3-P1-02：节点 B 上存在非空但旧版本（v2）本地卷时，对照账本节点 A 的 v5 记录必须在首次写入前立即拒绝且不得改写账本。"""
@@ -247,6 +288,7 @@ async def test_3_p1_02_stale_nonempty_local_volume_rejected_before_write_preserv
         await engine.dispose()
 
 
+@pytest.mark.slow
 @pytest.mark.anyio
 async def test_3_p2_03_project_auto_archive_and_context_match_max_input_bytes(tmp_path: Path) -> None:
     """3-P2-03：项目自动归档遵守 max_input_bytes 预算，且模型可见共享文件清单与实际 /input 挂载集合严格一致。"""
@@ -383,6 +425,305 @@ async def test_3_p2_03_project_auto_archive_and_context_match_max_input_bytes(tm
             for fname in {"base_9m.bin", "fit_512k.csv", "oversize_2m.bin"} - mounted_names:
                 assert fname not in mounted_doc.content
                 assert fname in unmounted_doc.content
+
+        # R8 + Std-2：10 MiB 限额下带 3 MiB 必挂消息附件 + 9 MiB 项目文件 -> 实际挂载不含 9 MiB，模型上下文亦必须标记为未挂载
+        async with sessions.begin() as db:
+            proj2 = Project(id="proj-budget-r8", tenant_id=1, owner_id=1, name="R8必挂附件扣除项目")
+            db.add(proj2)
+            art_proj_9m = Artifact(
+                id="art-r8-proj-9m",
+                tenant_id=1,
+                owner_id=1,
+                filename="shared_9m.parquet",
+                media_type="application/octet-stream",
+                byte_size=9 * 1024 * 1024,
+                sha256="d" * 64,
+                storage_key="k-r8-9m",
+                source=ArtifactOrigin.UPLOAD,
+                state=ArtifactState.READY,
+                visibility=ArtifactVisibility.DELIVERABLE.value,
+            )
+            art_att_3m = Artifact(
+                id="art-r8-att-3m",
+                tenant_id=1,
+                owner_id=1,
+                filename="user_upload_3m.csv",
+                media_type="text/csv",
+                byte_size=3 * 1024 * 1024,
+                sha256="e" * 64,
+                storage_key="k-r8-3m",
+                source=ArtifactOrigin.UPLOAD,
+                state=ArtifactState.READY,
+                visibility=ArtifactVisibility.INTERNAL.value,
+            )
+            db.add_all([art_proj_9m, art_att_3m])
+            await db.flush()
+            await archive_artifact_to_project(
+                db,
+                project_id=proj2.id,
+                owner_id=1,
+                artifact_id=art_proj_9m.id,
+                filename=art_proj_9m.filename,
+                media_type=art_proj_9m.media_type,
+                byte_size=art_proj_9m.byte_size,
+                source_type=WorkspaceFileSource.USER_UPLOAD,
+                pin_retention=False,
+                project_locked=True,
+            )
+            r8_run = await create_run(
+                db,
+                1,
+                project_id=proj2.id,
+                agent_system_prompt="",
+                agent_max_output_tokens=None,
+                input_text="带 3MiB 必挂附件读取项目文件",
+            )
+            msg = await db.scalar(
+                select(AgentRunMessage).where(
+                    AgentRunMessage.run_id == r8_run.id,
+                    AgentRunMessage.role == MessageRole.USER.value,
+                )
+            )
+            assert msg is not None
+            db.add(
+                AgentMessageAttachment(
+                    tenant_id=1,
+                    message_id=msg.id,
+                    artifact_id=art_att_3m.id,
+                    position=0,
+                    filename=art_att_3m.filename,
+                    media_type=art_att_3m.media_type,
+                    byte_size=art_att_3m.byte_size,
+                )
+            )
+            r8_run_id = r8_run.id
+
+        async with sessions() as db:
+            loaded_r8 = await db.get(AgentRun, r8_run_id)
+            assert loaded_r8 is not None
+            r8_mounted = await resolve_sandbox_input_artifacts(sessions, loaded_r8, max_input_bytes=limit_10m)
+            r8_mounted_names = {a.filename for _n, a in r8_mounted}
+            assert r8_mounted_names == {"user_upload_3m.csv"}
+            assert "shared_9m.parquet" not in r8_mounted_names
+
+            r8_contribs = await _project_run_context_provider(db, loaded_r8, catalog_model=None, resume=False)
+            assert len(r8_contribs) == 1
+            r8_docs = {doc.source: doc for doc in r8_contribs[0].documents}
+            assert "project_files" not in r8_docs
+            assert "project_files_unmounted" in r8_docs
+            assert "shared_9m.parquet" in r8_docs["project_files_unmounted"].content
     finally:
         set_project_max_input_bytes(prev_limit)
+        await engine.dispose()
+
+
+@pytest.mark.slow
+@pytest.mark.anyio
+async def test_r3_crash_after_destroy_preserves_wal_snapshot_and_late_cas_never_deletes(tmp_path: Path) -> None:
+    """R3：_hibernate_single_lease 必须在 destroy() 前将已校验快照 WAL 落库；destroy() 后崩溃可由接管恢复最新文件，迟到 CAS 失利绝不可删除已落库快照。"""
+    engine = create_test_sqlite_engine(tmp_path / "stage3-r3-wal.db")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    settings = AppSettings(
+        artifact=ArtifactStorageSettings(),
+        code_sandbox=CodeSandboxSettings(enabled=True, storage_dir=str(tmp_path / "sbx")),
+    )
+    try:
+        stale_ts = shanghai_now(naive=True) - timedelta(seconds=600)
+        async with sessions.begin() as db:
+            db.add(Admin(id=1, username="s3-r3", password="x", role=UserRole.ADMIN))
+            lease = SandboxLease(
+                tenant_id=1,
+                scope_key="session:sess-r3-crash",
+                owner_id=1,
+                session_id="sess-r3-crash",
+                provider="opensandbox",
+                sandbox_id="remote-r3-1",
+                state=SandboxLeaseState.ACTIVE,
+                provisioning_generation=4,
+                snapshot_storage_key=None,
+                workspace_version=0,
+                last_active_at=stale_ts,
+                idle_expires_at=stale_ts,
+            )
+            db.add(lease)
+            await db.flush()
+            lease_id = lease.id
+
+        # 1) 在 destroy() 之后立刻注入进程崩溃异常（模拟 destroy 后、最终 DB 结算前 SIGKILL 宕机）
+        tar_payload = _make_sample_tar("output/latest.txt", b"wal-protected-content")
+        wal_seen_before_destroy: list[str | None] = []
+
+        class _SimulatedProcessCrash(BaseException):
+            pass
+
+        class _CrashAfterDestroyInstance(_FakeRemoteInstance):
+            async def destroy(self) -> None:
+                async with sessions() as check_db:
+                    row = await check_db.get(SandboxLease, lease_id)
+                    wal_seen_before_destroy.append(row.snapshot_storage_key if row is not None else None)
+                self.destroyed = True
+                raise _SimulatedProcessCrash("simulated worker crash right after destroy()")
+
+        crash_inst = _CrashAfterDestroyInstance("remote-r3-1", export_bytes=tar_payload)
+        backend_crash = _FakeRemoteBackend({"remote-r3-1": crash_inst})
+        with pytest.raises(_SimulatedProcessCrash, match="simulated worker crash"):
+            await _hibernate_single_lease(
+                sessions,
+                lease_id=lease_id,
+                backend=backend_crash,
+                settings=settings,
+            )
+        assert crash_inst.destroyed is True
+        # 关键断言：destroy() 执行前，已校验快照引用已经 WAL 写入 DB！
+        assert len(wal_seen_before_destroy) == 1 and wal_seen_before_destroy[0] is not None
+        persisted_key = wal_seen_before_destroy[0]
+
+        # 2) 崩溃后远端容器已不存在，超时接管必须看到 WAL 快照并完整结算为可恢复 HIBERNATED（绝不可出现空 snapshot_storage_key）
+        async with sessions.begin() as db:
+            row = await db.get(SandboxLease, lease_id)
+            assert row is not None
+            row.reclaim_started_at = stale_ts
+
+        empty_backend = _FakeRemoteBackend({})
+        counts = await hibernate_expired_sandboxes(sessions, backend=empty_backend, settings=settings)
+        assert counts["recovered_hibernating"] == 1
+        async with sessions() as db:
+            settled = await db.get(SandboxLease, lease_id)
+            assert settled is not None
+            assert settled.state == SandboxLeaseState.HIBERNATED
+            assert settled.sandbox_id is None
+            assert settled.snapshot_storage_key == persisted_key
+            assert settled.workspace_version == 1
+        # 对象存储中的 WAL 快照文件必须完好可读
+        blob_bytes = await read_blob(
+            persisted_key,
+            max_bytes=1024 * 1024,
+            namespace=SANDBOX_BLOB_NAMESPACE,
+            settings=settings.artifact,
+        )
+        assert blob_bytes == tar_payload
+
+        # 3) 迟到 Worker 在 destroy() 后失去最终结算 CAS（另一接管方已推进 reclaim_token）：绝不可删除已 WAL 落库的唯一快照！
+        async with sessions.begin() as db:
+            row = await db.get(SandboxLease, lease_id)
+            assert row is not None
+            row.state = SandboxLeaseState.ACTIVE
+            row.sandbox_id = "remote-r3-2"
+            row.provisioning_generation = 5
+            row.last_active_at = stale_ts
+            row.idle_expires_at = stale_ts
+
+        tar_v2 = _make_sample_tar("output/v2.txt", b"v2-wal-must-survive-cas-loss")
+
+        class _StealTokenOnDestroyInstance(_FakeRemoteInstance):
+            async def destroy(self) -> None:
+                self.destroyed = True
+                # 模拟 destroy() 完成瞬间，另一接管方抢先换掉了 reclaim_token（导致本 Worker 最终结算 CAS 失利）
+                async with sessions.begin() as hijack_db:
+                    hijacked = await hijack_db.get(SandboxLease, lease_id)
+                    assert hijacked is not None
+                    hijacked.reclaim_token = "other-worker-took-over"
+
+        steal_inst = _StealTokenOnDestroyInstance("remote-r3-2", export_bytes=tar_v2)
+        outcome = await _hibernate_single_lease(
+            sessions,
+            lease_id=lease_id,
+            backend=_FakeRemoteBackend({"remote-r3-2": steal_inst}),
+            settings=settings,
+        )
+        assert outcome == "skipped"
+        async with sessions() as db:
+            row_after = await db.get(SandboxLease, lease_id)
+            assert row_after is not None and row_after.snapshot_storage_key is not None
+            surviving_key = row_after.snapshot_storage_key
+        assert (
+            await read_blob(
+                surviving_key,
+                max_bytes=1024 * 1024,
+                namespace=SANDBOX_BLOB_NAMESPACE,
+                settings=settings.artifact,
+            )
+            == tar_v2
+        )
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_r7_ensure_sandbox_stale_hibernating_busy_respects_deadline_without_hot_loop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R7：ensure_sandbox 遇到超时 HIBERNATING 返回 skipped_busy 时必须执行退避并受 wait_deadline 约束，绝不无界自旋热循环。"""
+    engine = create_test_sqlite_engine(tmp_path / "stage3-r7.db")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    settings = AppSettings(
+        artifact=ArtifactStorageSettings(),
+        code_sandbox=CodeSandboxSettings(enabled=True, storage_dir=str(tmp_path / "sbx")),
+    )
+    try:
+        stale_ts = shanghai_now(naive=True) - timedelta(seconds=600)
+        async with sessions.begin() as db:
+            db.add(Admin(id=1, username="s3-r7", password="x", role=UserRole.ADMIN))
+            db.add(AgentSession(id="sess-r7-busy", owner_id=1, thread_id="th-r7-busy", title="R7 会话"))
+            await db.flush()
+            r7_run = await create_run(
+                db,
+                1,
+                session_id="sess-r7-busy",
+                thread_id="th-r7-busy",
+                agent_system_prompt="",
+                agent_max_output_tokens=None,
+                input_text="R7 busy loop guard",
+            )
+            r7_scope = resolve_sandbox_scope(r7_run)
+            db.add(
+                SandboxLease(
+                    tenant_id=1,
+                    scope_key=r7_scope.scope_key,
+                    owner_id=1,
+                    session_id="sess-r7-busy",
+                    provider="opensandbox",
+                    sandbox_id="remote-r7",
+                    state=SandboxLeaseState.HIBERNATING,
+                    provisioning_generation=2,
+                    reclaim_token="busy-worker-token",
+                    reclaim_started_at=stale_ts,
+                )
+            )
+            r7_run_id = r7_run.id
+
+        async with sessions() as db:
+            loaded_r7_run = await db.get(AgentRun, r7_run_id)
+            assert loaded_r7_run is not None
+
+        hib_calls = 0
+
+        async def _always_busy(*_args: Any, **_kwargs: Any) -> str:
+            nonlocal hib_calls
+            hib_calls += 1
+            return "skipped_busy"
+
+        fake_clock = [100.0]
+        sleep_calls: list[float] = []
+
+        def _fake_monotonic() -> float:
+            return fake_clock[0]
+
+        async def _fake_sleep(delay: float) -> None:
+            sleep_calls.append(float(delay))
+            fake_clock[0] += float(delay) + 5.0
+
+        monkeypatch.setattr(sandbox_sessions_mod, "_hibernate_single_lease", _always_busy)
+        monkeypatch.setattr(sandbox_sessions_mod.time, "monotonic", _fake_monotonic)
+        monkeypatch.setattr(sandbox_sessions_mod.asyncio, "sleep", _fake_sleep)
+
+        mgr = SandboxSessionManager(backend=_FakeRemoteBackend({}), settings=settings)
+        with pytest.raises(SandboxExecutionError, match="休眠接管"):
+            await mgr.acquire_for_run(sessions, loaded_r7_run, hydrate=False)
+        assert 1 <= hib_calls <= 10
+        assert len(sleep_calls) >= 2
+        assert all(0.0 < d <= 1.0 for d in sleep_calls)
+        assert sleep_calls[-1] >= sleep_calls[0]
+    finally:
         await engine.dispose()

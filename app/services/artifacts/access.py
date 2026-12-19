@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping, Sequence, Set as AbstractSet
+from datetime import datetime
 from pathlib import Path
+from typing import TypeVar
 
 from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -26,6 +28,7 @@ from app.services.artifacts.codecs import (
 )
 
 MAX_EXTRA_INPUT_ARTIFACTS = 10
+_ScopedItemT = TypeVar("_ScopedItemT")
 
 ArtifactAccessProvider = Callable[[AsyncSession, int, Sequence[str]], Awaitable[set[str]]]
 RunArtifactAccessProvider = Callable[[AsyncSession, AgentRun, int], Awaitable[bool | None]]
@@ -457,40 +460,69 @@ async def _find_readable_session_files_batch(
     return found
 
 
-async def resolve_sandbox_input_artifacts(
-    sessions: async_sessionmaker[AsyncSession],
+def select_scoped_items_within_budget(
+    items: Sequence[_ScopedItemT],
+    *,
+    max_input_bytes: int,
+    reserved_bytes: int = 0,
+    already_mounted_ids: AbstractSet[str] = frozenset(),
+    id_getter: Callable[[_ScopedItemT], str],
+    size_getter: Callable[[_ScopedItemT], int],
+) -> tuple[list[_ScopedItemT], list[_ScopedItemT]]:
+    """沙箱 /input 共享作用域文件挂载预算单一真相源：在扣除必挂附件预算后按顺序划分可挂载与超额未挂载项。"""
+    limit = max(0, int(max_input_bytes))
+    running_bytes = max(0, int(reserved_bytes))
+    mounted: list[_ScopedItemT] = []
+    unmounted: list[_ScopedItemT] = []
+    seen_ids: set[str] = set(already_mounted_ids)
+    for item in items:
+        item_id = id_getter(item)
+        if item_id in already_mounted_ids:
+            mounted.append(item)
+            continue
+        if item_id in seen_ids:
+            continue
+        size = max(0, int(size_getter(item)))
+        if size <= limit and running_bytes + size <= limit:
+            seen_ids.add(item_id)
+            mounted.append(item)
+            running_bytes += size
+        else:
+            unmounted.append(item)
+    return mounted, unmounted
+
+
+async def _load_run_current_uploads(
+    db: AsyncSession,
     run: AgentRun,
     *,
     max_input_bytes: int,
-    extra_input_ids: Sequence[str] = (),
-) -> list[tuple[str, Artifact]]:
-    """零 N+1 批量解析并排序当前沙箱应挂载到 /input 的只读文件列表。"""
-    requested_extra = normalize_extra_input_ids(extra_input_ids)
-    now = shanghai_now(naive=True)
-    ordered_artifacts: list[Artifact] = []
-    seen_ids: set[str] = set()
-
-    async with sessions() as db:
-        if run.space_id is not None:
-            raw_attached = (
-                await db.scalars(
-                    select(Artifact)
-                    .join(AgentMessageAttachment, AgentMessageAttachment.artifact_id == Artifact.id)
-                    .join(AgentRunMessage, AgentRunMessage.id == AgentMessageAttachment.message_id)
-                    .where(
-                        AgentRunMessage.run_id == run.id,
-                        Artifact.state == ArtifactState.READY,
-                        Artifact.status == 1,
-                        Artifact.is_deleted == 0,
-                        Artifact.byte_size <= max_input_bytes,
-                    )
-                    .order_by(AgentMessageAttachment.position),
+    now: datetime,
+) -> list[Artifact]:
+    """加载本轮对话消息直接附加的有效 READY 必挂附件（按消息附件位置排序去重）。"""
+    if run.space_id is not None:
+        raw_attached = (
+            await db.scalars(
+                select(Artifact)
+                .join(AgentMessageAttachment, AgentMessageAttachment.artifact_id == Artifact.id)
+                .join(AgentRunMessage, AgentRunMessage.id == AgentMessageAttachment.message_id)
+                .where(
+                    AgentRunMessage.run_id == run.id,
+                    Artifact.state == ArtifactState.READY,
+                    Artifact.status == 1,
+                    Artifact.is_deleted == 0,
+                    Artifact.byte_size <= max_input_bytes,
                 )
-            ).all()
-            allowed_attached = await filter_accessible_artifacts(db, run.owner_id, raw_attached, check_run=False, check_validity=True)
-            current_uploads = [item for item in raw_attached if item.id in allowed_attached]
-        else:
-            current_uploads = (
+                .order_by(AgentMessageAttachment.position),
+            )
+        ).all()
+        allowed_attached = await filter_accessible_artifacts(
+            db, run.owner_id, raw_attached, check_run=False, check_validity=True
+        )
+        current_uploads = [item for item in raw_attached if item.id in allowed_attached]
+    else:
+        current_uploads = list(
+            (
                 await db.scalars(
                     select(Artifact)
                     .join(AgentMessageAttachment, AgentMessageAttachment.artifact_id == Artifact.id)
@@ -506,12 +538,60 @@ async def resolve_sandbox_input_artifacts(
                     .order_by(AgentMessageAttachment.position),
                 )
             ).all()
+        )
+    deduped: list[Artifact] = []
+    seen_ids: set[str] = set()
+    for item in current_uploads:
+        if item.expires_at is not None and item.expires_at <= now:
+            continue
+        if item.id not in seen_ids:
+            seen_ids.add(item.id)
+            deduped.append(item)
+    return deduped
+
+
+async def load_run_mandatory_mount_state(
+    db: AsyncSession,
+    run: AgentRun,
+    *,
+    max_input_bytes: int,
+) -> tuple[int, set[str]]:
+    """计算本轮必挂附件已占用的 /input 字节数与附件 ID 集合，供上下文提示与实际挂载共用同一真相源。"""
+    now = shanghai_now(naive=True)
+    current_uploads = await _load_run_current_uploads(
+        db,
+        run,
+        max_input_bytes=max(0, int(max_input_bytes)),
+        now=now,
+    )
+    mandatory_bytes = sum(max(0, int(item.byte_size)) for item in current_uploads)
+    mandatory_ids = {item.id for item in current_uploads}
+    return mandatory_bytes, mandatory_ids
+
+
+async def resolve_sandbox_input_artifacts(
+    sessions: async_sessionmaker[AsyncSession],
+    run: AgentRun,
+    *,
+    max_input_bytes: int,
+    extra_input_ids: Sequence[str] = (),
+) -> list[tuple[str, Artifact]]:
+    """零 N+1 批量解析并排序当前沙箱应挂载到 /input 的只读文件列表。"""
+    requested_extra = normalize_extra_input_ids(extra_input_ids)
+    now = shanghai_now(naive=True)
+    ordered_artifacts: list[Artifact] = []
+    seen_ids: set[str] = set()
+
+    async with sessions() as db:
+        current_uploads = await _load_run_current_uploads(
+            db,
+            run,
+            max_input_bytes=max_input_bytes,
+            now=now,
+        )
         for item in current_uploads:
-            if item.expires_at is not None and item.expires_at <= now:
-                continue
-            if item.id not in seen_ids:
-                seen_ids.add(item.id)
-                ordered_artifacts.append(item)
+            seen_ids.add(item.id)
+            ordered_artifacts.append(item)
 
         scope = session_file_run_scope(run)
         scoped_ids = await load_scoped_artifact_ids(db, run)
@@ -573,11 +653,17 @@ async def resolve_sandbox_input_artifacts(
                     )
                 ).all()
                 scoped_by_id = {item.id: item for item in scoped_rows}
-                for aid in scoped_candidates:
-                    item = scoped_by_id.get(aid)
-                    if item is None or item.id in seen_ids:
-                        continue
-                    if running_bytes + item.byte_size <= max_input_bytes:
+                ordered_scoped = [scoped_by_id[aid] for aid in scoped_candidates if aid in scoped_by_id]
+                mounted_scoped, _unmounted = select_scoped_items_within_budget(
+                    ordered_scoped,
+                    max_input_bytes=max_input_bytes,
+                    reserved_bytes=running_bytes,
+                    already_mounted_ids=seen_ids,
+                    id_getter=lambda art: art.id,
+                    size_getter=lambda art: int(art.byte_size),
+                )
+                for item in mounted_scoped:
+                    if item.id not in seen_ids:
                         seen_ids.add(item.id)
                         ordered_artifacts.append(item)
                         running_bytes += item.byte_size

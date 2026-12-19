@@ -193,6 +193,7 @@ class WorkerRuntime:
         maintenance_tasks: Sequence[MaintenanceTask] = (),
         on_shutdown: Sequence[Callable[[], Awaitable[None]]] = (),
         on_provider_invalidate: ProviderInvalidateCallback | None = None,
+        on_control_resync: Callable[[], None] | None = None,
         worker_id: str | None = None,
         control_sessionmaker_factory: Callable[[], tuple[AsyncEngine, async_sessionmaker[AsyncSession]] | None] | None = None,
     ) -> None:
@@ -212,6 +213,7 @@ class WorkerRuntime:
         self._maintenance_tasks = tuple(maintenance_tasks)
         self._on_shutdown = tuple(on_shutdown)
         self._on_provider_invalidate = on_provider_invalidate
+        self._on_control_resync = on_control_resync
         self.worker_id = worker_id or (settings.worker.instance_id.strip() or str(uuid4()))
         resolved_runtime_dir = runtime_dir if runtime_dir is not None else (Path(settings.worker.runtime_dir) if settings.worker.runtime_dir.strip() else None)
         self._paths = resolve_worker_runtime_paths(
@@ -445,6 +447,7 @@ class WorkerRuntime:
                 redis_enabled=self._settings.run.redis_enabled,
                 on_cancel=lambda rid: (lease_manager.cancel_run(rid), None)[1],
                 on_provider_invalidate=self._on_provider_invalidate,
+                on_control_resync=self._on_control_resync,
             ) as wakeup:
                 lease_manager.start()
                 scheduler = MaintenanceScheduler(

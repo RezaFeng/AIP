@@ -52,7 +52,7 @@ Y-Point 的 API 和 Worker 独立运行。外部前端 `nashu-aip` 和其他客�
 
 ### 迁移升级链与可执行校验
 
-真实升级链由 `migrations/versions/001_initial.py` 顺序推进至 `migrations/versions/018_stage4c_cancel_epoch_and_task_relations.py`，结构、RLS 与往返升降级由可执行门禁持续验证，不依赖手工计数：
+真实升级链由 `migrations/versions/001_initial.py` 顺序推进至 `migrations/versions/019_webhook_payload_digest_and_root_budget.py`，结构、RLS 与往返升降级由可执行门禁持续验证，不依赖手工计数：
 
 - `uv run alembic heads` / `uv run alembic check`
 - `uv run pytest -q tests/db/test_migration_upgrades_and_pg_rls.py`
@@ -69,7 +69,7 @@ Y-Point 的 API 和 Worker 独立运行。外部前端 `nashu-aip` 和其他客�
 
 | 能力域 | 升级/回滚策略 | 保留的单向历史读取及退出存量查询 |
 | --- | --- | --- |
-| 自动化派发槽位 | 已彻底移除 `LEGACY_SLOT_COMPAT_ENABLED` 过渡分支，全量使用规范 `v1:` 槽位 | 无旧读路径；上线前确认 `SELECT count(*) FROM yp_automation_dispatch WHERE slot_key NOT LIKE 'v1:%'` 为 0 |
+| 自动化派发槽位 | 新写一律使用规范 `v1:` 摘要槽位；升级窗口内保留有界单向旧槽位兼容读取（`LEGACY_SLOT_COMPAT_ENABLED = True`），覆盖 `manual:`、`webhook:` 与真实历史定时前缀 `sched:` | 由 `check_legacy_slot_compat_exit_gate` / `assert_legacy_slot_compat_exit_ready` 与 `prune_automation_dispatches` 持续巡检；退出判据：`SELECT count(*) FROM yp_automation_dispatch WHERE is_deleted = 0 AND slot_key NOT LIKE 'v1:%'` 为 0 且超过 `dispatch_retention_days` 保留窗口后方可关闭兼容层 |
 | 运行步骤游标与快照 | 新写一律写入 `message_refs_json` 与 `state_json.cursor`，回收按 `(sort_ts, id)` 游标推进 | `decode_step_cursor` 与快照读取保留单向历史读取；退出判据：`SELECT count(*) FROM yp_run_step_snapshot WHERE state_json->>'cursor' IS NULL OR (messages_json IS NOT NULL AND messages_json <> '')` 为 0 |
 | AG-UI 事件回放 | 新写一律落盘连续 `ag_ui_seq` | `replay_ag_ui_frames` 保留 `ag_ui_seq IS NULL` 单向历史读取；退出判据：`SELECT count(*) FROM yp_agent_run_event WHERE ag_ui_seq IS NULL` 为 0 |
 | 沙箱工作区迁移 | 持久化工作区卷按代次与节点亲和激活，孤儿对账按控制面账本回收 | `SandboxSessionManager` 保留旧 S3 休眠快照一次性迁入持久卷；退出判据：`SELECT count(*) FROM yp_sandbox_lease WHERE snapshot_storage_key IS NOT NULL AND workspace_node_id IS NOT NULL` 为 0 |
