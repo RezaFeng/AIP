@@ -4,11 +4,12 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import timedelta
 import json
 import re
 from typing import Any
+from uuid import uuid4
 import weakref
 from zoneinfo import ZoneInfo
 
@@ -24,11 +25,16 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.run import InterruptKind, RunCallKind, RunState, TaskItemStatus
 from app.core.enums.tool import RecoveryPolicy, ToolActionDomain, ToolEffect
+from app.core.registry import PluginSlot
 from app.models.base import shanghai_now
 from app.models.run import AgentRun
 from app.schemas.task_list import (
+    TASK_LIFECYCLE_STATUSES,
     extract_task_ledger_context,
+    get_session_task_record,
     merge_task_ledger_context,
+    prepare_resumed_task_list,
+    rebuild_session_task_ledger_from_runs,
     validate_task_dag,
 )
 from app.services.auth.delegation import ToolDefinition, ToolSearchMetadata
@@ -124,8 +130,52 @@ _PUBLIC_TO_PLAN_STATUS: dict[str, TaskStatus] = {
     TaskItemStatus.IN_PROGRESS.value: TaskStatus.in_progress,
     TaskItemStatus.COMPLETED.value: TaskStatus.completed,
     TaskItemStatus.SKIPPED.value: TaskStatus.cancelled,
+    TaskItemStatus.CANCELLED.value: TaskStatus.cancelled,
     TaskItemStatus.FAILED.value: TaskStatus.pending,
 }
+
+
+SessionTaskArchiveLoader = Callable[[AsyncSession, str, str], Awaitable[dict[str, Any] | None]]
+_SESSION_TASK_ARCHIVE_LOADER: PluginSlot[SessionTaskArchiveLoader] = PluginSlot(
+    "tools.execution.session_task_archive_loader"
+)
+
+
+def register_session_task_archive_loader(loader: SessionTaskArchiveLoader | None) -> None:
+    """注册会话多目标任务档案按 task_id 读取器（由 sessions 域在启动装配期注入）。"""
+    _SESSION_TASK_ARCHIVE_LOADER.set(loader)
+
+
+async def _load_archived_task_record_for_run(
+    db: AsyncSession,
+    run: AgentRun,
+    task_id: str,
+) -> dict[str, Any] | None:
+    cleaned_tid = (task_id or "").strip()
+    if not cleaned_tid:
+        return None
+    loader = _SESSION_TASK_ARCHIVE_LOADER.get()
+    if loader is not None and run.session_id:
+        loaded = await loader(db, run.session_id, cleaned_tid)
+        if loaded is not None:
+            return loaded
+    # 回退：从同会话/同线程的历史主运行 AgentRun.task_list 重建档案并按 task_id 定位
+    filters = [AgentRun.is_deleted == 0, AgentRun.parent_run_id.is_(None)]
+    if run.session_id:
+        filters.append(AgentRun.session_id == run.session_id)
+    else:
+        filters.append(AgentRun.thread_id == run.thread_id)
+    prior_runs = list(
+        (
+            await db.scalars(
+                select(AgentRun).where(*filters).order_by(AgentRun.create_time.asc(), AgentRun.id.asc())
+            )
+        ).all()
+    )
+    rebuilt = rebuild_session_task_ledger_from_runs(
+        [(item.id, item.task_list if isinstance(item.task_list, dict) else None, item.state) for item in prior_runs]
+    )
+    return get_session_task_record(rebuilt, cleaned_tid)
 
 
 _ACTIVE_PLAN_STORES: weakref.WeakValueDictionary[str, "RunPlanStore"] = weakref.WeakValueDictionary()
@@ -160,13 +210,48 @@ class RunPlanStore:
         self._attempt: AttemptRef | None = attempt
         self._redis_enabled = redis_enabled
         self._revision = int(initial_snapshot.get("revision") or 0) if isinstance(initial_snapshot, dict) else 0
+        raw_tid = initial_snapshot.get("task_id") if isinstance(initial_snapshot, dict) else None
+        self._task_id: str = (
+            raw_tid.strip()
+            if isinstance(raw_tid, str) and raw_tid.strip()
+            else (f"task-{run_id}" if run_id else f"task-{uuid4().hex[:12]}")
+        )
+        raw_tstatus = initial_snapshot.get("task_status") if isinstance(initial_snapshot, dict) else None
+        self._task_status: str = (
+            raw_tstatus.strip().lower()
+            if isinstance(raw_tstatus, str) and raw_tstatus.strip().lower() in TASK_LIFECYCLE_STATUSES
+            else "active"
+        )
         self._item_meta: dict[str, dict[str, list[str]]] = self._extract_item_meta(initial_snapshot)
+        self._preserved_statuses: dict[str, str] = self._extract_preserved_statuses(initial_snapshot)
         self._context: dict[str, Any] = extract_task_ledger_context(initial_snapshot)
         self._items: list[PlanItem] = self._hydrate(initial_snapshot)
         # 单 Run 进程内串行锁：防止同一轮模型并发调用 update_task_status 等计划工具时乱序覆盖 revision / task_list。
         self._lock = asyncio.Lock()
         if run_id:
             _ACTIVE_PLAN_STORES[run_id] = self
+
+    @property
+    def task_id(self) -> str:
+        return self._task_id
+
+    @property
+    def task_status(self) -> str:
+        return self._task_status
+
+    @staticmethod
+    def _extract_preserved_statuses(snapshot: dict[str, Any] | None) -> dict[str, str]:
+        if not isinstance(snapshot, dict) or not isinstance(snapshot.get("items"), list):
+            return {}
+        preserved: dict[str, str] = {}
+        for idx, raw in enumerate(snapshot["items"], start=1):
+            if not isinstance(raw, dict):
+                continue
+            item_id = str(raw.get("id") or idx).strip() or str(idx)
+            status = str(raw.get("status") or "").strip()
+            if status in (TaskItemStatus.CANCELLED.value, TaskItemStatus.FAILED.value):
+                preserved[item_id] = status
+        return preserved
 
     @staticmethod
     def _validate_dag_or_retry(items: Sequence[PlanItem]) -> None:
@@ -254,12 +339,45 @@ class RunPlanStore:
         if not isinstance(snapshot, dict):
             return
         self._revision = int(snapshot.get("revision") or self._revision)
+        raw_tid = snapshot.get("task_id")
+        if isinstance(raw_tid, str) and raw_tid.strip():
+            self._task_id = raw_tid.strip()
+        raw_tstatus = snapshot.get("task_status")
+        if isinstance(raw_tstatus, str) and raw_tstatus.strip().lower() in TASK_LIFECYCLE_STATUSES:
+            self._task_status = raw_tstatus.strip().lower()
         self._item_meta = self._extract_item_meta(snapshot)
+        self._preserved_statuses = self._extract_preserved_statuses(snapshot)
         self._context = merge_task_ledger_context(self._context, snapshot)
         self._items = self._hydrate(snapshot)
 
     def get_context(self) -> dict[str, Any]:
         return extract_task_ledger_context(self._context)
+
+    def _apply_context_patch(
+        self,
+        *,
+        objective: str | None = None,
+        constraints: Sequence[str] | None = None,
+        acceptance_criteria: Sequence[str] | None = None,
+        decisions: Sequence[str] | None = None,
+        evidence: Sequence[Mapping[str, Any]] | None = None,
+    ) -> None:
+        patch: dict[str, Any] = {}
+        if objective is not None and objective.strip():
+            patch["objective"] = objective.strip()
+        if constraints is not None:
+            patch["constraints"] = self._clean_str_list(constraints)
+        if acceptance_criteria is not None:
+            patch["acceptance_criteria"] = self._clean_str_list(acceptance_criteria)
+        if decisions is not None:
+            patch["decisions"] = self._clean_str_list(decisions)
+        if evidence is not None:
+            patch["evidence"] = list(evidence)
+        self._context = merge_task_ledger_context(self._context, patch)
+        if constraints is not None and not patch["constraints"]:
+            self._context.pop("constraints", None)
+        if acceptance_criteria is not None and not patch["acceptance_criteria"]:
+            self._context.pop("acceptance_criteria", None)
 
     async def update_context(
         self,
@@ -272,23 +390,73 @@ class RunPlanStore:
     ) -> dict[str, Any]:
         """更新独立于消息历史的长期任务目标、业务约束、验收条件、已确认决策与证据引用。"""
         async with self._lock:
-            patch: dict[str, Any] = {}
-            if objective is not None and objective.strip():
-                patch["objective"] = objective.strip()
-            if constraints is not None:
-                patch["constraints"] = self._clean_str_list(constraints)
-            if acceptance_criteria is not None:
-                patch["acceptance_criteria"] = self._clean_str_list(acceptance_criteria)
-            if decisions is not None:
-                patch["decisions"] = self._clean_str_list(decisions)
-            if evidence is not None:
-                patch["evidence"] = list(evidence)
-            self._context = merge_task_ledger_context(self._context, patch)
-            if constraints is not None and not patch["constraints"]:
-                self._context.pop("constraints", None)
-            if acceptance_criteria is not None and not patch["acceptance_criteria"]:
-                self._context.pop("acceptance_criteria", None)
+            self._apply_context_patch(
+                objective=objective,
+                constraints=constraints,
+                acceptance_criteria=acceptance_criteria,
+                decisions=decisions,
+                evidence=evidence,
+            )
             await self._persist()
+            return self.get_context()
+
+    async def start_new_task(
+        self,
+        *,
+        task_id: str | None = None,
+        objective: str | None = None,
+        constraints: Sequence[str] | None = None,
+        acceptance_criteria: Sequence[str] | None = None,
+        decisions: Sequence[str] | None = None,
+        evidence: Sequence[Mapping[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """显式开启全新独立任务，清空当前运行内存中的旧任务计划与上下文并分配新的 task_id。"""
+        async with self._lock:
+            self._task_id = (task_id or "").strip() or f"task-{uuid4().hex[:12]}"
+            self._task_status = "active"
+            self._items = []
+            self._item_meta = {}
+            self._preserved_statuses = {}
+            self._context = {}
+            self._apply_context_patch(
+                objective=objective,
+                constraints=constraints,
+                acceptance_criteria=acceptance_criteria,
+                decisions=decisions,
+                evidence=evidence,
+            )
+            await self._persist(replace_context=True)
+            return self.get_context()
+
+    async def restore_task_snapshot(
+        self,
+        resumed_snapshot: Mapping[str, Any],
+        *,
+        objective: str | None = None,
+        constraints: Sequence[str] | None = None,
+        acceptance_criteria: Sequence[str] | None = None,
+        decisions: Sequence[str] | None = None,
+        evidence: Sequence[Mapping[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """将已准备好的历史任务恢复快照完整装载到当前运行并同步落库。"""
+        async with self._lock:
+            snap_dict = dict(resumed_snapshot)
+            raw_tid = snap_dict.get("task_id")
+            if isinstance(raw_tid, str) and raw_tid.strip():
+                self._task_id = raw_tid.strip()
+            self._task_status = "active"
+            self._items = self._hydrate(snap_dict)
+            self._item_meta = self._extract_item_meta(snap_dict)
+            self._preserved_statuses = self._extract_preserved_statuses(snap_dict)
+            self._context = extract_task_ledger_context(snap_dict)
+            self._apply_context_patch(
+                objective=objective,
+                constraints=constraints,
+                acceptance_criteria=acceptance_criteria,
+                decisions=decisions,
+                evidence=evidence,
+            )
+            await self._persist(replace_context=True)
             return self.get_context()
 
     def get_item_metadata(self, item_id: str) -> dict[str, list[str]]:
@@ -324,17 +492,24 @@ class RunPlanStore:
         deliverables = self._clean_str_list(
             getattr(item, "deliverable_artifact_ids", None) or meta.get("deliverable_artifact_ids")
         )
+        preserved = self._preserved_statuses.get(item.id)
+        if preserved == TaskItemStatus.CANCELLED.value and item.status == TaskStatus.cancelled:
+            public_status = TaskItemStatus.CANCELLED.value
+        elif preserved == TaskItemStatus.FAILED.value and item.status == TaskStatus.pending:
+            public_status = TaskItemStatus.FAILED.value
+        else:
+            public_status = _PLAN_TO_PUBLIC_STATUS.get(item.status, TaskItemStatus.PENDING.value)
         return {
             "id": item.id,
             "title": item.content,
-            "status": _PLAN_TO_PUBLIC_STATUS.get(item.status, TaskItemStatus.PENDING.value),
+            "status": public_status,
             "parent_id": item.parent_id,
             "depends_on": list(item.depends_on or ()),
             "assigned_run_ids": assigned,
             "deliverable_artifact_ids": deliverables,
         }
 
-    async def _persist(self) -> None:
+    async def _persist(self, *, replace_context: bool = False) -> None:
         if self._attempt is None or not self._attempt.token:
             return
         async with self._sessions.begin() as db:
@@ -344,7 +519,13 @@ class RunPlanStore:
                 stmt = stmt.with_for_update()
             current_run = await db.scalar(stmt)
             db_snapshot = current_run.task_list if (current_run is not None and isinstance(current_run.task_list, dict)) else None
-            db_meta = self._extract_item_meta(db_snapshot)
+            db_task_id = db_snapshot.get("task_id") if isinstance(db_snapshot, dict) else None
+            same_task_in_db = (
+                not replace_context
+                and db_snapshot is not None
+                and (not isinstance(db_task_id, str) or not db_task_id.strip() or db_task_id.strip() == self._task_id)
+            )
+            db_meta = self._extract_item_meta(db_snapshot) if same_task_in_db else {}
             db_revision = int(db_snapshot.get("revision") or 0) if db_snapshot is not None else 0
 
             # 行锁下与数据库最新 assigned_run_ids / deliverable_artifact_ids 并集保留，彻底根除并发 Lost Update
@@ -364,11 +545,14 @@ class RunPlanStore:
                         "deliverable_artifact_ids": deliverables,
                     }
             self._item_meta = merged_meta
-            self._context = merge_task_ledger_context(db_snapshot, self._context)
+            if same_task_in_db:
+                self._context = merge_task_ledger_context(db_snapshot, self._context)
             next_revision = max(self._revision, db_revision) + 1
             snapshot = {
                 "version": 1,
                 "revision": next_revision,
+                "task_id": self._task_id,
+                "task_status": self._task_status,
                 "items": [self._serialize_item(item) for item in self._items],
                 **self._context,
             }
@@ -386,6 +570,7 @@ class RunPlanStore:
             self._items = candidates
             valid_ids = {item.id for item in self._items}
             self._item_meta = {k: v for k, v in self._item_meta.items() if k in valid_ids}
+            self._preserved_statuses = {}
             await self._persist()
 
     async def get_item(self, item_id: str) -> PlanItem | None:
@@ -421,6 +606,7 @@ class RunPlanStore:
                 candidate.content = content
             if status is not None:
                 candidate.status = status
+                self._preserved_statuses.pop(item_id, None)
             if active_form is not None:
                 candidate.active_form = active_form
             if parent_id is not None:
@@ -440,6 +626,7 @@ class RunPlanStore:
                 if item.id == item_id:
                     self._items.pop(index)
                     self._item_meta.pop(item_id, None)
+                    self._preserved_statuses.pop(item_id, None)
                     for remaining in self._items:
                         if remaining.parent_id == item_id:
                             remaining.parent_id = None
@@ -600,16 +787,35 @@ class _UpdateTaskContextArgs(BaseModel):
         max_length=16,
         description="新增的关键证据与交付物引用（自动去重归并）",
     )
+    resume_task_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=128,
+        description="显式恢复本会话任务档案中指定 task_id 的历史任务（还原目标、约束、决策、证据与未完成 DAG 步骤）",
+    )
+    start_new_task: bool = Field(
+        default=False,
+        description="设为 true 时暂停当前任务并开启全新独立任务（分配新 task_id 并清空旧任务计划与上下文）",
+    )
 
 
 def make_update_task_context_tool(context: ToolContext) -> Tool[Any]:
     async def update_task_context(ctx: ToolContext, args: dict[str, Any]) -> str:
+        raw_resume_id = args.get("resume_task_id")
+        resume_task_id = raw_resume_id.strip() if isinstance(raw_resume_id, str) and raw_resume_id.strip() else None
+        start_new_task = bool(args.get("start_new_task", False))
+        if resume_task_id is not None and start_new_task:
+            raise ModelRetry("resume_task_id 与 start_new_task 不能同时指定")
+
         store = get_active_plan_store(ctx.run_id)
-        if store is None:
+        current: AgentRun | None = None
+        if store is None or resume_task_id is not None:
             async with ctx.sessions() as db:
                 current = await db.get(AgentRun, ctx.run_id)
             if current is None:
                 raise ModelRetry("当前运行不存在，无法更新长期任务档案")
+        if store is None:
+            assert current is not None
             store = RunPlanStore(
                 ctx.sessions,
                 ctx.run_id,
@@ -617,12 +823,67 @@ def make_update_task_context_tool(context: ToolContext) -> Tool[Any]:
                 initial_snapshot=current.task_list if isinstance(current.task_list, dict) else None,
                 redis_enabled=ctx.settings.run.redis_enabled,
             )
+
         raw_evidence = args.get("evidence")
         ev_dicts = (
             [item.model_dump(exclude_none=True) if isinstance(item, BaseModel) else dict(item) for item in raw_evidence]
             if isinstance(raw_evidence, list)
             else None
         )
+
+        if resume_task_id is not None:
+            assert current is not None
+            async with ctx.sessions() as db:
+                archived_record = await _load_archived_task_record_for_run(db, current, resume_task_id)
+            if archived_record is None:
+                raise ModelRetry(f"未在当前会话任务档案中找到 task_id={resume_task_id!r} 对应的历史任务")
+            resumed_snapshot = prepare_resumed_task_list(archived_record)
+            if resumed_snapshot is None:
+                raise ModelRetry(f"历史任务 task_id={resume_task_id!r} 无可恢复的内容")
+            updated_ctx = await store.restore_task_snapshot(
+                resumed_snapshot,
+                objective=args.get("objective"),
+                constraints=args.get("constraints"),
+                acceptance_criteria=args.get("acceptance_criteria"),
+                decisions=args.get("decisions"),
+                evidence=ev_dicts,
+            )
+            restored_items = [
+                {"id": it.id, "title": it.content, "status": _PLAN_TO_PUBLIC_STATUS.get(it.status, TaskItemStatus.PENDING.value)}
+                for it in await store.get_items()
+            ]
+            return json.dumps(
+                {
+                    "ok": True,
+                    "resumed": True,
+                    "task_id": store.task_id,
+                    "task_status": store.task_status,
+                    "task_context": updated_ctx,
+                    "items": restored_items,
+                },
+                ensure_ascii=False,
+            )
+
+        if start_new_task:
+            updated_ctx = await store.start_new_task(
+                objective=args.get("objective"),
+                constraints=args.get("constraints"),
+                acceptance_criteria=args.get("acceptance_criteria"),
+                decisions=args.get("decisions"),
+                evidence=ev_dicts,
+            )
+            return json.dumps(
+                {
+                    "ok": True,
+                    "started_new_task": True,
+                    "task_id": store.task_id,
+                    "task_status": store.task_status,
+                    "task_context": updated_ctx,
+                    "items": [],
+                },
+                ensure_ascii=False,
+            )
+
         updated_ctx = await store.update_context(
             objective=args.get("objective"),
             constraints=args.get("constraints"),
@@ -630,11 +891,20 @@ def make_update_task_context_tool(context: ToolContext) -> Tool[Any]:
             decisions=args.get("decisions"),
             evidence=ev_dicts,
         )
-        return json.dumps({"ok": True, "task_context": updated_ctx}, ensure_ascii=False)
+        return json.dumps(
+            {
+                "ok": True,
+                "task_id": store.task_id,
+                "task_status": store.task_status,
+                "task_context": updated_ctx,
+            },
+            ensure_ascii=False,
+        )
 
     desc = (
         "记录或增量更新独立于对话消息历史的长期任务进度档案（最终目标 objective、业务约束 constraints、"
-        "验收条件 acceptance_criteria、已确认决策 decisions、关键证据与交付物引用 evidence）。"
+        "验收条件 acceptance_criteria、已确认决策 decisions、关键证据与交付物引用 evidence），"
+        "亦支持通过 resume_task_id 显式恢复会话历史任务档案或通过 start_new_task=true 开启全新独立任务。"
         "写入后自动沉淀至会话持久化账本并以 L2 锚点常驻上下文，跨多轮压缩与异步唤醒不丢失。"
     )
     return make_native_tool(

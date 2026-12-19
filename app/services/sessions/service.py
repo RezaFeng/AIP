@@ -31,7 +31,13 @@ from app.schemas.agent_session import (
     SessionUpdateIn,
 )
 from app.schemas.blackboard import build_topic_digest_payload
-from app.schemas.task_list import merge_session_task_ledger, render_task_ledger_l2_anchor
+from app.schemas.task_list import (
+    get_session_task_record,
+    mark_session_active_task_cancelled,
+    merge_session_task_ledger,
+    rebuild_session_task_ledger_from_runs,
+    render_task_ledger_l2_anchor,
+)
 from app.services.agents.service import (
     agent_requires_tools,
     can_invoke_agent,
@@ -61,6 +67,7 @@ from app.services.runtime.contracts import (
     evaluate_run_access,
     register_checkpoint_pointer_store,
     register_run_completion_hook,
+    register_run_state_listener,
     register_session_supervision_cancel_hook,
     register_task_ledger_sync_hook,
     register_wire_request_enricher,
@@ -82,6 +89,7 @@ from app.services.auth.approvals import (
     register_approval_policy_store,
     session_policy_output,
 )
+from app.services.tools.execution import register_session_task_archive_loader
 
 MAX_HANDOFF_TURNS = 100
 SESSION_PLUGIN_NAME = "sessions"
@@ -603,7 +611,7 @@ async def _sync_session_task_ledger_hook(
     run_id: str,
     snapshot: Mapping[str, Any],
 ) -> None:
-    """将主运行 AgentRun.task_list 实时归并到会话级长期任务档案 AgentSession.task_ledger_json。"""
+    """将主运行 AgentRun.task_list 实时归并到会话级 v2 多目标任务档案 AgentSession.task_ledger_json。"""
     run = await db.get(AgentRun, run_id)
     if run is None or run.session_id is None or run.parent_run_id is not None or run.is_deleted != 0:
         return
@@ -615,13 +623,85 @@ async def _sync_session_task_ledger_hook(
     )
     if session is None:
         return
+    terminal_state = run.state if run.state in TERMINAL_STATES else None
     merged = merge_session_task_ledger(
         session.task_ledger_json if isinstance(session.task_ledger_json, Mapping) else None,
         snapshot,
+        run_state=terminal_state,
+        run_id=run.id,
     )
     if merged is not None:
         session.task_ledger_json = merged
         await db.flush()
+
+
+async def _reconcile_session_task_ledger_on_run_state(
+    db: AsyncSession,
+    run: AgentRun,
+    state: str,
+    now: datetime,
+) -> None:
+    """主运行进入 CANCELLED 终态且未携带 task_list 时，兜底将会话当前活跃任务标为 cancelled 并清空 active_task_id。"""
+    del now
+    if run.parent_run_id is not None or run.session_id is None or run.is_deleted != 0:
+        return
+    if state != RunState.CANCELLED.value and state != RunState.CANCELLED:
+        return
+    if isinstance(run.task_list, dict):
+        return
+    session = await db.scalar(
+        select(AgentSession).where(
+            AgentSession.id == run.session_id,
+            AgentSession.is_deleted == 0,
+        )
+    )
+    if session is None or not isinstance(session.task_ledger_json, Mapping):
+        return
+    updated = mark_session_active_task_cancelled(session.task_ledger_json)
+    if updated != session.task_ledger_json:
+        session.task_ledger_json = updated
+        await db.flush()
+
+
+async def load_session_task_archive_record(
+    db: AsyncSession,
+    session_id: str,
+    task_id: str,
+) -> dict[str, Any] | None:
+    """按 task_id 读取会话多目标任务档案记录；若账本尚未涵盖则从历史主运行 AgentRun.task_list 确定性重建回退。"""
+    cleaned_sid = (session_id or "").strip()
+    cleaned_tid = (task_id or "").strip()
+    if not cleaned_sid or not cleaned_tid:
+        return None
+    session = await db.scalar(
+        select(AgentSession).where(
+            AgentSession.id == cleaned_sid,
+            AgentSession.is_deleted == 0,
+        )
+    )
+    if session is None:
+        return None
+    if isinstance(session.task_ledger_json, Mapping):
+        found = get_session_task_record(session.task_ledger_json, cleaned_tid)
+        if found is not None:
+            return found
+    prior_runs = list(
+        (
+            await db.scalars(
+                select(AgentRun)
+                .where(
+                    AgentRun.session_id == cleaned_sid,
+                    AgentRun.parent_run_id.is_(None),
+                    AgentRun.is_deleted == 0,
+                )
+                .order_by(AgentRun.create_time.asc(), AgentRun.id.asc())
+            )
+        ).all()
+    )
+    rebuilt = rebuild_session_task_ledger_from_runs(
+        [(item.id, item.task_list if isinstance(item.task_list, dict) else None, item.state) for item in prior_runs]
+    )
+    return get_session_task_record(rebuilt, cleaned_tid)
 
 
 class _SessionTaskLedgerWireEnricher:
@@ -674,8 +754,10 @@ def register_session_plugins() -> None:
     register_project_counts_provider(SESSION_PLUGIN_NAME, _count_project_sessions)
     register_project_delete_listener(SESSION_PLUGIN_NAME, _on_project_deleted)
     register_run_completion_hook(SESSION_PLUGIN_NAME, _personal_session_run_completion_hook)
+    register_run_state_listener(SESSION_PLUGIN_NAME, _reconcile_session_task_ledger_on_run_state)
     register_session_supervision_cancel_hook(SESSION_PLUGIN_NAME, cancel_session_supervision_tree_by_id)
     register_task_ledger_sync_hook(SESSION_PLUGIN_NAME, _sync_session_task_ledger_hook)
+    register_session_task_archive_loader(load_session_task_archive_record)
     register_wire_request_enricher(SESSION_PLUGIN_NAME, _SESSION_TASK_LEDGER_WIRE_ENRICHER)
 
 
@@ -1270,6 +1352,8 @@ async def cancel_session_supervision_tree(
     locked_session.cancel_epoch = int(locked_session.cancel_epoch or 0) + 1
     locked_session.cancelled_at = current_time
     locked_session.version = int(locked_session.version or 1) + 1
+    if isinstance(locked_session.task_ledger_json, Mapping):
+        locked_session.task_ledger_json = mark_session_active_task_cancelled(locked_session.task_ledger_json)
     await db.flush()
 
     inbox_res = await db.execute(
@@ -1624,6 +1708,10 @@ async def rewind_agent_session(
         seed_snap = await load_latest_thread_snapshot(db, session.thread_id, node_names=("seed",))
         restored_checkpoint_id = seed_snap.id if seed_snap is not None else None
 
+    rebuilt_ledger = rebuild_session_task_ledger_from_runs(
+        [(item.id, item.task_list if isinstance(item.task_list, dict) else None, item.state) for item in kept_root_runs]
+    )
+
     result = await db.execute(
         update(AgentSession)
         .where(
@@ -1636,6 +1724,7 @@ async def rewind_agent_session(
             committed_checkpoint_id=restored_checkpoint_id,
             last_reply_preview=None,
             topic_digest_json=None,
+            task_ledger_json=rebuilt_ledger,
             version=AgentSession.version + 1,
         )
         .execution_options(synchronize_session=False)

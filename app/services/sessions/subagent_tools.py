@@ -159,6 +159,13 @@ class DelegationTaskIn(BaseModel):
         default="inherit",
         description="模型分档路由：inherit 继承默认、fast 优先轻量/摘要模型、balanced 优先均衡模型、reasoning 优先推理模型。",
     )
+    plan_item_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=64,
+        description="可选；显式绑定的父运行任务清单步骤 ID（对应 write_plan/read_plan 中的 id），用于稳定绑定子代理与交付物回流。",
+        examples=["step-1", None],
+    )
 
     @model_validator(mode="after")
     def _validate_target(self) -> DelegationTaskIn:
@@ -166,6 +173,9 @@ class DelegationTaskIn(BaseModel):
             raise ValueError("临时动态子代理（agent_id 为空）必须提供 role 角色名")
         if self.agent_id is not None and (self.role or self.system_prompt):
             raise ValueError("委派系统已建专职 Agent 时不需要提供 role 或 system_prompt")
+        if self.plan_item_id is not None:
+            cleaned_pid = self.plan_item_id.strip()
+            self.plan_item_id = cleaned_pid or None
         return self
 
 
@@ -241,11 +251,21 @@ class MapSubagentsIn(BaseModel):
         default=None,
         description="可选；与 items 一一对应的输入产物 ID 二维列表，按条目挂载至对应子代理 /input/。",
     )
+    plan_item_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=64,
+        description="可选；显式绑定的父运行任务清单步骤 ID，用于将批处理子代理稳定关联至对应计划项。",
+        examples=["step-batch-1", None],
+    )
 
     @model_validator(mode="after")
     def _validate_artifacts_length(self) -> MapSubagentsIn:
         if self.input_artifact_ids_by_item is not None and len(self.input_artifact_ids_by_item) != len(self.items):
             raise ValueError("input_artifact_ids_by_item 长度必须与 items 保持一致")
+        if self.plan_item_id is not None:
+            cleaned_pid = self.plan_item_id.strip()
+            self.plan_item_id = cleaned_pid or None
         return self
 
 
@@ -299,7 +319,10 @@ class SubagentToolDeps:
     append_readonly_workspace_note: Callable[[str], str]
     format_child_input: Callable[..., str]
     spawn_child_run: Callable[..., Awaitable[AgentRun]]
-    link_subagent_runs_to_parent_task_list: Callable[[AsyncSession, AgentRun, Sequence[tuple[str, str]]], Awaitable[None]]
+    link_subagent_runs_to_parent_task_list: Callable[
+        [AsyncSession, AgentRun, Sequence[tuple[str, str | None, str] | tuple[str, str]]],
+        Awaitable[None],
+    ]
     same_run_container_clause: Callable[[AgentRun], Any]
     build_child_deliveries: Callable[..., Awaitable[list[dict[str, Any]]]]
     can_access_subagent: Callable[..., Awaitable[tuple[bool, str | None]]]
@@ -869,7 +892,10 @@ def build_delegation_tool(
                     await deps.link_subagent_runs_to_parent_task_list(
                         db,
                         parent,
-                        [(child.id, item.task or child.display_name or "") for child, item in zip(dispatched, tasks, strict=False)],
+                        [
+                            (child.id, item.plan_item_id, item.task or child.display_name or "")
+                            for child, item in zip(dispatched, tasks, strict=False)
+                        ],
                     )
                     if not background and deps.register_wait_dependencies is not None:
                         try:
@@ -913,7 +939,7 @@ def build_delegation_tool(
     desc = (
         f"委派一个或多个子代理并行执行独立异构/探索型子任务（专职 agent_id 或临时子代理；单次最多 {max_wave} 个，"
         "若属于大批量同构确定性任务请直接调用 map_subagents 由服务端滑动窗口执行；"
-        "agent_id / role / task / instruction / input_artifact_ids / output_schema / model_tier 均属于 tasks[i] 字段，禁止放顶层）。"
+        "agent_id / role / task / instruction / plan_item_id / input_artifact_ids / output_schema / model_tier 均属于 tasks[i] 字段，禁止放顶层）。"
         "分析型/无代码执行默认 readonly，生成型/写任务默认 isolated，仅显式请求共享写入时传 shared；支持 wait='all'|'any' 与 background=True 后台反应式唤醒。"
     )
     return make_native_tool(
@@ -1242,6 +1268,10 @@ def build_map_subagents_tool(
         )
         output_schema: dict[str, Any] | None = args.get("output_schema")
         artifact_ids_by_item: list[list[str]] | None = args.get("input_artifact_ids_by_item")
+        raw_plan_item_id = args.get("plan_item_id")
+        map_plan_item_id: str | None = (
+            raw_plan_item_id.strip() if isinstance(raw_plan_item_id, str) and raw_plan_item_id.strip() else None
+        )
 
         if output_schema is not None:
             try:
@@ -1423,7 +1453,7 @@ def build_map_subagents_tool(
                     await deps.link_subagent_runs_to_parent_task_list(
                         db,
                         parent,
-                        [(child.id, child.display_name or role) for child in dispatched],
+                        [(child.id, map_plan_item_id, child.display_name or role) for child in dispatched],
                     )
                     if deps.register_wait_dependencies is not None:
                         try:

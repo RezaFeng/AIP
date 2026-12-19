@@ -186,6 +186,19 @@ class SessionRunSubmitIn(BaseModel):
     )
     skill_ids: list[PositiveId] = Field(default_factory=list, max_length=32, description="本轮临时挂载的 Skill ID 列表", examples=[[]])
     mentioned_agent_ids: list[PositiveId] = Field(default_factory=list, max_length=8, description="本轮显式 @ 指定的专职智能体 ID 列表", examples=[[]])
+    resume_task_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=128,
+        description="显式恢复本会话任务档案中的指定历史任务 ID（自动还原目标、约束、决策、证据与未完成 DAG 步骤）",
+        examples=["task-550e8400e29b", None],
+    )
+    start_new_task: bool = Field(
+        default=False,
+        strict=True,
+        description="设为 true 时显式开启全新独立任务，不继承会话中尚未结束的旧任务上下文",
+        examples=[False, True],
+    )
 
     @model_validator(mode="after")
     def _validate_attachments_and_dedupe(self) -> "SessionRunSubmitIn":
@@ -194,6 +207,13 @@ class SessionRunSubmitIn(BaseModel):
         context_set = set(self.context_artifact_ids)
         if len(context_set) != len(self.context_artifact_ids) or not context_set <= set(self.artifact_ids):
             raise ValueError("模型上下文附件必须是未重复的消息附件")
+        if self.resume_task_id is not None:
+            cleaned_tid = self.resume_task_id.strip()
+            if not cleaned_tid:
+                raise ValueError("resume_task_id 不能为空白字符串")
+            self.resume_task_id = cleaned_tid
+            if self.start_new_task:
+                raise ValueError("resume_task_id 与 start_new_task 不能同时指定")
         self.skill_ids = list(dict.fromkeys(self.skill_ids))
         self.mentioned_agent_ids = list(dict.fromkeys(self.mentioned_agent_ids))
         return self

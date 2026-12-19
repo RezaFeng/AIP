@@ -15,6 +15,7 @@ from app.schemas.run import RunOut
 from app.schemas.task_list import (
     TaskListSnapshotOut,
     prepare_inherited_task_list,
+    prepare_resumed_task_list,
     reconcile_task_list_for_terminal_state,
     validate_task_dag,
 )
@@ -65,7 +66,8 @@ def test_task_list_terminal_reconciliation_and_inheritance() -> None:
 
     reconciled_cancel, changed_cancel = reconcile_task_list_for_terminal_state(snapshot, RunState.CANCELLED)
     assert changed_cancel is True and reconciled_cancel is not None
-    assert [item["status"] for item in reconciled_cancel["items"]] == ["completed", "skipped", "pending", "skipped"]
+    assert [item["status"] for item in reconciled_cancel["items"]] == ["completed", "cancelled", "pending", "skipped"]
+    assert reconciled_cancel["task_status"] == "cancelled"
 
     unchanged, changed_running = reconcile_task_list_for_terminal_state(snapshot, RunState.RUNNING)
     assert changed_running is False and unchanged == snapshot
@@ -82,18 +84,20 @@ def test_task_list_terminal_reconciliation_and_inheritance() -> None:
 
     inherited_fail = prepare_inherited_task_list(reconciled_fail, RunState.FAILED)
     assert inherited_fail is not None and inherited_fail["revision"] == 1
-    assert [item["status"] for item in inherited_fail["items"]] == ["completed", "in_progress", "pending", "pending"]
+    assert [item["status"] for item in inherited_fail["items"]] == ["completed", "in_progress", "pending", "skipped"]
 
-    inherited_cancel = prepare_inherited_task_list(reconciled_cancel, RunState.CANCELLED)
-    assert inherited_cancel is not None
-    assert [item["status"] for item in inherited_cancel["items"]] == ["completed", "in_progress", "pending", "pending"]
+    # 已取消运行不得默认自动继承复活，仅在显式恢复时按 DAG 依赖重新激活 cancelled/pending 并保持 completed/skipped 不变
+    assert prepare_inherited_task_list(reconciled_cancel, RunState.CANCELLED) is None
+    resumed_cancel = prepare_resumed_task_list(reconciled_cancel)
+    assert resumed_cancel is not None and resumed_cancel["task_status"] == "active"
+    assert [item["status"] for item in resumed_cancel["items"]] == ["completed", "in_progress", "pending", "skipped"]
 
     inherited_partial = prepare_inherited_task_list(reconciled_done, RunState.COMPLETED)
     assert inherited_partial is not None
     assert [item["status"] for item in inherited_partial["items"]] == ["completed", "completed", "in_progress", "skipped"]
 
     dto = TaskListSnapshotOut.model_validate(reconciled_done)
-    assert dto.revision == 4 and len(dto.items) == 4
+    assert dto.revision == 4 and len(dto.items) == 4 and dto.task_status == "active"
 
 
 @pytest.mark.anyio

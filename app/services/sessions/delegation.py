@@ -571,27 +571,44 @@ def _clean_task_str_list(raw: Any) -> list[str]:
     return list(dict.fromkeys(str(item).strip() for item in raw if isinstance(item, str) and str(item).strip()))
 
 
-def _match_parent_task_item_index(items: Sequence[dict[str, Any]], *, title_hint: str | None = None) -> int | None:
-    """按标题匹配或唯一 in_progress 规则定位父运行 task_list 中的目标任务项索引。"""
+def _match_parent_task_item_index(
+    items: Sequence[dict[str, Any]],
+    *,
+    plan_item_id: str | None = None,
+    title_hint: str | None = None,
+) -> int | None:
+    """严格按显式 plan_item_id 精确匹配，或仅在无歧义时按完整标题唯一精确匹配（严禁子串模糊匹配）。"""
+    cleaned_id = (plan_item_id or "").strip()
+    if cleaned_id:
+        for idx, item in enumerate(items):
+            item_id = str(item.get("id") or (idx + 1)).strip() or str(idx + 1)
+            if item_id == cleaned_id:
+                return idx
+        return None
+
     hint = " ".join((title_hint or "").strip().lower().split())
-    finished_states = {"completed", "skipped"}
-    if hint:
-        for idx, item in enumerate(items):
-            title = " ".join(str(item.get("title") or "").strip().lower().split())
-            if title and str(item.get("status") or "") not in finished_states and title == hint:
-                return idx
-        if len(hint) >= 2:
-            for idx, item in enumerate(items):
-                title = " ".join(str(item.get("title") or "").strip().lower().split())
-                if len(title) >= 2 and str(item.get("status") or "") not in finished_states and (hint in title or title in hint):
-                    return idx
-        for idx, item in enumerate(items):
-            title = " ".join(str(item.get("title") or "").strip().lower().split())
-            if title and title == hint:
-                return idx
-    in_progress_indices = [idx for idx, item in enumerate(items) if str(item.get("status") or "") == "in_progress"]
-    if len(in_progress_indices) == 1:
-        return in_progress_indices[0]
+    if not hint:
+        return None
+
+    finished_states = {"completed", "skipped", "cancelled"}
+    unfinished_exact = [
+        idx
+        for idx, item in enumerate(items)
+        if str(item.get("status") or "") not in finished_states
+        and " ".join(str(item.get("title") or "").strip().lower().split()) == hint
+    ]
+    if len(unfinished_exact) == 1:
+        return unfinished_exact[0]
+    if len(unfinished_exact) > 1:
+        return None
+
+    all_exact = [
+        idx
+        for idx, item in enumerate(items)
+        if " ".join(str(item.get("title") or "").strip().lower().split()) == hint
+    ]
+    if len(all_exact) == 1:
+        return all_exact[0]
     return None
 
 
@@ -599,9 +616,9 @@ async def _link_parent_task_metadata(
     db: AsyncSession,
     parent_run_id: str,
     *,
-    assigned_run_bindings: Sequence[tuple[str, str]] = (),
+    assigned_run_bindings: Sequence[tuple[str, str | None, str] | tuple[str, str]] = (),
     deliverable_child_run_id: str | None = None,
-    deliverable_title_hint: str | None = None,
+    deliverable_plan_item_id: str | None = None,
     deliverable_artifact_ids: Sequence[str] = (),
     parent_instance: AgentRun | None = None,
 ) -> bool:
@@ -624,11 +641,20 @@ async def _link_parent_task_metadata(
         return str(raw_items[idx].get("id") or (idx + 1)).strip() or str(idx + 1)
 
     changed = False
-    for child_run_id, title_hint in assigned_run_bindings:
+    for binding in assigned_run_bindings:
+        if len(binding) == 3:
+            child_run_id, explicit_plan_item_id, title_hint = binding
+        else:
+            child_run_id, title_hint = binding
+            explicit_plan_item_id = None
         cleaned_rid = (child_run_id or "").strip()
         if not cleaned_rid:
             continue
-        idx = _match_parent_task_item_index(raw_items, title_hint=title_hint)
+        idx = _match_parent_task_item_index(
+            raw_items,
+            plan_item_id=explicit_plan_item_id,
+            title_hint=title_hint,
+        )
         if idx is None:
             continue
         linked = await link_run_task_metadata(
@@ -645,19 +671,18 @@ async def _link_parent_task_metadata(
 
     cleaned_arts = list(dict.fromkeys(str(aid).strip() for aid in deliverable_artifact_ids if str(aid).strip()))
     if cleaned_arts:
-        target_indices = (
-            [
+        target_indices: list[int] = []
+        cleaned_deliv_pid = (deliverable_plan_item_id or "").strip()
+        if cleaned_deliv_pid:
+            matched_idx = _match_parent_task_item_index(raw_items, plan_item_id=cleaned_deliv_pid)
+            if matched_idx is not None:
+                target_indices = [matched_idx]
+        elif deliverable_child_run_id:
+            target_indices = [
                 idx
                 for idx, item in enumerate(raw_items)
-                if deliverable_child_run_id and deliverable_child_run_id in _clean_task_str_list(item.get("assigned_run_ids"))
+                if deliverable_child_run_id in _clean_task_str_list(item.get("assigned_run_ids"))
             ]
-            if deliverable_child_run_id
-            else []
-        )
-        if not target_indices:
-            matched = _match_parent_task_item_index(raw_items, title_hint=deliverable_title_hint)
-            if matched is not None:
-                target_indices = [matched]
         for idx in target_indices:
             linked = await link_run_task_metadata(
                 db,
@@ -681,7 +706,7 @@ async def _link_parent_task_metadata(
 async def _link_subagent_runs_to_parent_task_list(
     db: AsyncSession,
     parent: AgentRun,
-    bindings: Sequence[tuple[str, str]],
+    bindings: Sequence[tuple[str, str | None, str] | tuple[str, str]],
 ) -> None:
     """将新派生的子运行 ID 绑定回父运行 task_list 对应任务项的 assigned_run_ids。"""
     await _link_parent_task_metadata(
@@ -693,7 +718,7 @@ async def _link_subagent_runs_to_parent_task_list(
 
 
 async def _link_subagent_deliverables_to_parent_task_list(db: AsyncSession, child: AgentRun) -> None:
-    """子运行完成且产出交付物时，将 artifact_id 回流写入父运行 task_list 对应项的 deliverable_artifact_ids。"""
+    """子运行完成且产出交付物时，严格按 assigned_run_ids 绑定关系将 artifact_id 回流写入父运行 task_list 对应项。"""
     if child.parent_run_id is None or child.state != RunState.COMPLETED:
         return
     deliverables = (await list_ready_deliverables_by_runs(db, [child.id])).get(child.id, [])
@@ -706,7 +731,6 @@ async def _link_subagent_deliverables_to_parent_task_list(db: AsyncSession, chil
         db,
         child.parent_run_id,
         deliverable_child_run_id=child.id,
-        deliverable_title_hint=child.display_name,
         deliverable_artifact_ids=artifact_ids,
     )
 

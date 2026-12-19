@@ -270,6 +270,7 @@ class TaskItemStatus(StrEnum):
     COMPLETED = "completed"
     FAILED = "failed"
     SKIPPED = "skipped"
+    CANCELLED = "cancelled"
 
 
 class ToolActionState(StrEnum):

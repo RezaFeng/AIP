@@ -1323,9 +1323,25 @@ async def execute_session_inbox_wakeup(
                 return None
 
             if created_run.task_list is None and isinstance(session.task_ledger_json, dict):
-                seeded_ledger = prepare_inherited_task_list(session.task_ledger_json, RunState.COMPLETED)
-                if seeded_ledger is not None:
-                    created_run.task_list = seeded_ledger
+                prior_main_state = await db.scalar(
+                    select(AgentRun.state)
+                    .where(
+                        AgentRun.session_id == session.id,
+                        AgentRun.parent_run_id.is_(None),
+                        AgentRun.id != created_run.id,
+                        AgentRun.is_deleted == 0,
+                        AgentRun.state.in_(TERMINAL_STATES),
+                    )
+                    .order_by(AgentRun.create_time.desc(), AgentRun.id.desc())
+                    .limit(1)
+                )
+                if prior_main_state != RunState.CANCELLED:
+                    seeded_ledger = prepare_inherited_task_list(
+                        session.task_ledger_json,
+                        prior_main_state or RunState.COMPLETED,
+                    )
+                    if seeded_ledger is not None:
+                        created_run.task_list = seeded_ledger
 
             if agent is not None:
                 is_shared_agent = agent.owner_id != actor.id

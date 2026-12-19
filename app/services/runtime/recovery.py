@@ -2053,16 +2053,17 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
                             )
                         ],
                     )
-    prior_task_list = prior_run.task_list if prior_run is not None else None
-    prior_state = prior_run.state if prior_run is not None else RunState.COMPLETED
-    inherited_task_list = prepare_inherited_task_list(prior_task_list, prior_state)
-    if inherited_task_list is not None:
-        if isinstance(ctx.run.task_list, dict):
-            inherited_task_list = ctx.run.task_list
-        else:
+    if isinstance(ctx.run.task_list, dict):
+        inherited_task_list: dict[str, Any] | None = ctx.run.task_list
+    else:
+        prior_task_list = prior_run.task_list if prior_run is not None else None
+        prior_state = prior_run.state if prior_run is not None else RunState.COMPLETED
+        inherited_task_list = prepare_inherited_task_list(prior_task_list, prior_state)
+        if inherited_task_list is not None:
             async with ctx.sessions.begin() as db:
                 await persist_run_task_list(db, ctx.run_id, ctx.attempt, inherited_task_list)
             await notify_run_event(ctx.run_id, redis_enabled=ctx.settings.run.redis_enabled)
+    if inherited_task_list is not None:
         for cap in ctx.resolved_toolset.capabilities:
             if isinstance(cap, Planning) and isinstance(cap.store, RunPlanStore):
                 cap.store.hydrate_snapshot(inherited_task_list)

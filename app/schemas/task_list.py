@@ -1,29 +1,26 @@
-"""运行期动态任务清单对外 DTO 与跨轮继承/终态收敛纯函数（配合原生 pydantic_ai_harness.Planning 使用）。"""
+"""运行期动态任务清单对外 DTO、多目标会话任务档案（v2）与跨轮继承/终态收敛纯函数（配合原生 pydantic_ai_harness.Planning 使用）。"""
 
 from collections import deque
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
 from app.core.context_budget import estimate_tokens
 from app.core.enums.run import RunState, TaskItemStatus
 
+TaskLifecycleStatus = Literal["active", "paused", "completed", "cancelled", "failed", "archived"]
+
+TASK_LIFECYCLE_STATUSES: frozenset[str] = frozenset(
+    {"active", "paused", "completed", "cancelled", "failed", "archived"}
+)
+
 _TERMINAL_IN_PROGRESS_STATUS: dict[RunState, TaskItemStatus] = {
     RunState.COMPLETED: TaskItemStatus.COMPLETED,
     RunState.FAILED: TaskItemStatus.FAILED,
     RunState.TIMED_OUT: TaskItemStatus.FAILED,
-    RunState.CANCELLED: TaskItemStatus.SKIPPED,
+    RunState.CANCELLED: TaskItemStatus.CANCELLED,
 }
-
-_INCOMPLETE_RUN_STATES = frozenset(
-    {
-        RunState.CANCELLED,
-        RunState.FAILED,
-        RunState.TIMED_OUT,
-        RunState.INTERRUPTED,
-    }
-)
 
 _SATISFIED_DEPENDENCY_STATUSES = frozenset(
     {
@@ -32,11 +29,44 @@ _SATISFIED_DEPENDENCY_STATUSES = frozenset(
     }
 )
 
+_AUTO_INHERIT_UNFINISHED_STATUSES = frozenset(
+    {
+        TaskItemStatus.IN_PROGRESS.value,
+        TaskItemStatus.PENDING.value,
+        TaskItemStatus.FAILED.value,
+    }
+)
+
+_EXPLICIT_RESUME_UNFINISHED_STATUSES = frozenset(
+    {
+        TaskItemStatus.IN_PROGRESS.value,
+        TaskItemStatus.PENDING.value,
+        TaskItemStatus.FAILED.value,
+        TaskItemStatus.CANCELLED.value,
+    }
+)
+
+_NON_AUTO_INHERITABLE_TASK_STATUSES = frozenset({"cancelled", "completed", "archived"})
+
 
 def _clean_str_list(raw: Any) -> list[str]:
     if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
         return []
     return list(dict.fromkeys(item.strip() for item in raw if isinstance(item, str) and item.strip()))
+
+
+def _clean_task_id(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    return cleaned[:128] if cleaned else None
+
+
+def _clean_task_status(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip().lower()
+    return cleaned if cleaned in TASK_LIFECYCLE_STATUSES else None
 
 
 def _extract_dag_fields(item: Any) -> tuple[str, str | None, list[str]]:
@@ -144,6 +174,16 @@ class TaskListItemOut(BaseModel):
 class TaskListSnapshotOut(BaseModel):
     version: int = Field(default=1, description="任务清单结构版本", examples=[1])
     revision: int = Field(..., ge=1, description="单调递增修订序号", examples=[2])
+    task_id: str | None = Field(
+        default=None,
+        description="长期任务唯一标识，用于在会话多目标任务档案中追踪与显式恢复指定任务",
+        examples=["task-550e8400e29b", None],
+    )
+    task_status: TaskLifecycleStatus | None = Field(
+        default=None,
+        description="长期任务生命周期状态（active|paused|completed|cancelled|failed|archived）",
+        examples=["active", "cancelled", None],
+    )
     items: list[TaskListItemOut] = Field(
         default_factory=list,
         description="有序任务项列表",
@@ -261,37 +301,395 @@ def merge_task_ledger_context(
     return merged
 
 
+def _is_v2_session_ledger(raw: Mapping[str, Any] | None) -> bool:
+    return isinstance(raw, Mapping) and int(raw.get("version") or 0) == 2 and isinstance(raw.get("tasks"), Mapping)
+
+
+def _infer_task_status_from_snapshot(
+    items: Sequence[Mapping[str, Any]],
+    *,
+    explicit_status: str | None = None,
+    run_state: RunState | None = None,
+) -> str:
+    if run_state == RunState.CANCELLED:
+        return "cancelled"
+    if run_state in (RunState.FAILED, RunState.TIMED_OUT):
+        return "failed"
+    if run_state == RunState.COMPLETED:
+        if explicit_status in ("cancelled", "archived"):
+            return explicit_status
+        if items:
+            has_unfinished = any(
+                str(item.get("status") or TaskItemStatus.PENDING.value) in _EXPLICIT_RESUME_UNFINISHED_STATUSES
+                for item in items
+            )
+            return "active" if has_unfinished else "completed"
+        if explicit_status == "completed":
+            return "completed"
+        return "active"
+    if explicit_status in TASK_LIFECYCLE_STATUSES:
+        return explicit_status
+    if items:
+        statuses = {str(item.get("status") or TaskItemStatus.PENDING.value) for item in items}
+        if TaskItemStatus.CANCELLED.value in statuses and not (statuses & _AUTO_INHERIT_UNFINISHED_STATUSES):
+            return "cancelled"
+        if statuses <= _SATISFIED_DEPENDENCY_STATUSES:
+            return "completed"
+    return "active"
+
+
+def _record_to_run_snapshot(task_id: str, record: Mapping[str, Any]) -> dict[str, Any]:
+    raw_items = record.get("items")
+    items = [dict(item) for item in raw_items if isinstance(item, Mapping)] if isinstance(raw_items, list) else []
+    status = _clean_task_status(record.get("status") or record.get("task_status")) or "active"
+    rev = max(1, int(record.get("revision") or 1))
+    ctx = extract_task_ledger_context(record)
+    return {
+        "version": 1,
+        "revision": rev,
+        "task_id": task_id,
+        "task_status": status,
+        "items": items,
+        **ctx,
+    }
+
+
+def _build_v2_ledger(
+    tasks: dict[str, dict[str, Any]],
+    active_task_id: str | None,
+) -> dict[str, Any] | None:
+    if not tasks:
+        return None
+    resolved_active = active_task_id if (active_task_id is not None and active_task_id in tasks) else None
+    ledger: dict[str, Any] = {
+        "version": 2,
+        "active_task_id": resolved_active,
+        "tasks": tasks,
+    }
+    if resolved_active is not None:
+        active_record = tasks[resolved_active]
+        active_snap = _record_to_run_snapshot(resolved_active, active_record)
+        ledger["task_id"] = active_snap["task_id"]
+        ledger["task_status"] = active_snap["task_status"]
+        ledger["revision"] = active_snap["revision"]
+        ledger["items"] = active_snap["items"]
+        for key in ("objective", "constraints", "acceptance_criteria", "decisions", "evidence"):
+            if key in active_snap:
+                ledger[key] = active_snap[key]
+    return ledger
+
+
+def build_fresh_task_snapshot(task_id: str) -> dict[str, Any]:
+    """构造全新空任务快照（用于 start_new_task 显式隔离旧任务上下文，阻断自动继承）。"""
+    cleaned = _clean_task_id(task_id) or "task-new"
+    return {
+        "version": 1,
+        "revision": 1,
+        "task_id": cleaned,
+        "task_status": "active",
+        "items": [],
+    }
+
+
+def normalize_session_task_ledger(raw_ledger: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """将 v1 或 v2 格式的 AgentSession.task_ledger_json 统一规范化为 v2 多目标任务档案结构。"""
+    if not isinstance(raw_ledger, Mapping) or not raw_ledger:
+        return None
+
+    if _is_v2_session_ledger(raw_ledger):
+        raw_tasks = raw_ledger.get("tasks")
+        assert isinstance(raw_tasks, Mapping)
+        tasks: dict[str, dict[str, Any]] = {}
+        for raw_tid, raw_rec in raw_tasks.items():
+            tid = _clean_task_id(raw_tid)
+            if tid is None or not isinstance(raw_rec, Mapping):
+                continue
+            raw_items = raw_rec.get("items")
+            items = [dict(it) for it in raw_items if isinstance(it, Mapping)] if isinstance(raw_items, list) else []
+            ctx = extract_task_ledger_context(raw_rec)
+            status = _infer_task_status_from_snapshot(
+                items,
+                explicit_status=_clean_task_status(raw_rec.get("status") or raw_rec.get("task_status")),
+            )
+            entry: dict[str, Any] = {
+                "task_id": tid,
+                "status": status,
+                "revision": max(1, int(raw_rec.get("revision") or 1)),
+                "items": items,
+                **ctx,
+            }
+            if isinstance(raw_rec.get("last_run_id"), str) and raw_rec["last_run_id"].strip():
+                entry["last_run_id"] = raw_rec["last_run_id"].strip()
+            tasks[tid] = entry
+        active_id = _clean_task_id(raw_ledger.get("active_task_id"))
+        if active_id is not None and active_id in tasks:
+            if tasks[active_id]["status"] in _NON_AUTO_INHERITABLE_TASK_STATUSES:
+                active_id = None
+        else:
+            active_id = None
+        return _build_v2_ledger(tasks, active_id)
+
+    # 兼容 v1 平铺结构：无缝提升为 v2 单任务记录
+    raw_items = raw_ledger.get("items")
+    items = [dict(it) for it in raw_items if isinstance(it, Mapping)] if isinstance(raw_items, list) else []
+    ctx = extract_task_ledger_context(raw_ledger)
+    if not items and not ctx:
+        return None
+    tid = _clean_task_id(raw_ledger.get("task_id")) or "legacy-task-1"
+    status = _infer_task_status_from_snapshot(
+        items,
+        explicit_status=_clean_task_status(raw_ledger.get("task_status") or raw_ledger.get("status")),
+    )
+    record: dict[str, Any] = {
+        "task_id": tid,
+        "status": status,
+        "revision": max(1, int(raw_ledger.get("revision") or 1)),
+        "items": items,
+        **ctx,
+    }
+    active_id = tid if status in ("active", "failed") else None
+    return _build_v2_ledger({tid: record}, active_id)
+
+
+def get_session_task_record(raw_ledger: Mapping[str, Any] | None, task_id: str) -> dict[str, Any] | None:
+    """从 v1/v2 会话任务档案中按 task_id 读取指定任务的标准快照（不存在返回 None）。"""
+    cleaned_tid = _clean_task_id(task_id)
+    if cleaned_tid is None:
+        return None
+    v2 = normalize_session_task_ledger(raw_ledger)
+    if v2 is None:
+        return None
+    record = v2["tasks"].get(cleaned_tid)
+    if not isinstance(record, Mapping):
+        return None
+    return _record_to_run_snapshot(cleaned_tid, record)
+
+
+def get_active_session_task_record(raw_ledger: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """从 v1/v2 会话任务档案中读取当前活跃任务的标准快照（无活跃任务返回 None）。"""
+    v2 = normalize_session_task_ledger(raw_ledger)
+    if v2 is None:
+        return None
+    active_id = v2.get("active_task_id")
+    if not isinstance(active_id, str) or active_id not in v2["tasks"]:
+        return None
+    return _record_to_run_snapshot(active_id, v2["tasks"][active_id])
+
+
+def mark_session_active_task_cancelled(existing_ledger: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """将当前活跃任务标为 cancelled 并清空 active_task_id（保留全部历史任务供显式恢复）。"""
+    v2 = normalize_session_task_ledger(existing_ledger)
+    if v2 is None:
+        return None
+    tasks = {tid: dict(rec) for tid, rec in v2["tasks"].items()}
+    active_id = v2.get("active_task_id")
+    if isinstance(active_id, str) and active_id in tasks:
+        rec = dict(tasks[active_id])
+        raw_items = rec.get("items")
+        if isinstance(raw_items, list):
+            updated_items = [
+                {**it, "status": TaskItemStatus.CANCELLED.value}
+                if isinstance(it, Mapping) and it.get("status") == TaskItemStatus.IN_PROGRESS.value
+                else dict(it)
+                for it in raw_items
+                if isinstance(it, Mapping)
+            ]
+            rec["items"] = updated_items
+        rec["status"] = "cancelled"
+        rec["revision"] = max(1, int(rec.get("revision") or 1)) + 1
+        tasks[active_id] = rec
+    return _build_v2_ledger(tasks, None)
+
+
+def pause_session_active_task(existing_ledger: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """暂停当前活跃任务并清空 active_task_id（用于 start_new_task 开启全新任务）。"""
+    v2 = normalize_session_task_ledger(existing_ledger)
+    if v2 is None:
+        return None
+    tasks = {tid: dict(rec) for tid, rec in v2["tasks"].items()}
+    active_id = v2.get("active_task_id")
+    if isinstance(active_id, str) and active_id in tasks:
+        rec = dict(tasks[active_id])
+        if rec.get("status") == "active":
+            rec["status"] = "paused"
+        tasks[active_id] = rec
+    return _build_v2_ledger(tasks, None)
+
+
+def activate_session_task(
+    existing_ledger: Mapping[str, Any] | None,
+    task_id: str,
+    resumed_snapshot: Mapping[str, Any],
+    *,
+    run_id: str | None = None,
+) -> dict[str, Any] | None:
+    """将指定历史任务恢复为当前活跃任务（若存在其他活跃任务则先标为 paused）。"""
+    cleaned_tid = _clean_task_id(task_id)
+    if cleaned_tid is None:
+        return normalize_session_task_ledger(existing_ledger)
+    v2 = normalize_session_task_ledger(existing_ledger)
+    tasks: dict[str, dict[str, Any]] = {tid: dict(rec) for tid, rec in v2["tasks"].items()} if v2 is not None else {}
+    prev_active = v2.get("active_task_id") if v2 is not None else None
+    if isinstance(prev_active, str) and prev_active != cleaned_tid and prev_active in tasks:
+        if tasks[prev_active].get("status") == "active":
+            tasks[prev_active] = {**tasks[prev_active], "status": "paused"}
+    raw_items = resumed_snapshot.get("items")
+    items = [dict(it) for it in raw_items if isinstance(it, Mapping)] if isinstance(raw_items, list) else []
+    ctx = extract_task_ledger_context(resumed_snapshot)
+    prev_rev = int(tasks[cleaned_tid].get("revision") or 0) if cleaned_tid in tasks else 0
+    cur_rev = int(resumed_snapshot.get("revision") or 0)
+    record: dict[str, Any] = {
+        "task_id": cleaned_tid,
+        "status": "active",
+        "revision": max(1, prev_rev, cur_rev),
+        "items": items,
+        **ctx,
+    }
+    if run_id:
+        record["last_run_id"] = run_id
+    elif cleaned_tid in tasks and tasks[cleaned_tid].get("last_run_id"):
+        record["last_run_id"] = tasks[cleaned_tid]["last_run_id"]
+    tasks[cleaned_tid] = record
+    return _build_v2_ledger(tasks, cleaned_tid)
+
+
 def merge_session_task_ledger(
     existing_ledger: Mapping[str, Any] | None,
     latest_snapshot: Mapping[str, Any] | None,
+    *,
+    run_state: RunState | str | None = None,
+    run_id: str | None = None,
+    replace_context: bool = False,
 ) -> dict[str, Any] | None:
-    """将单轮 AgentRun.task_list 归并至会话级持久化档案 AgentSession.task_ledger_json。"""
+    """将单轮 AgentRun.task_list 归并至会话级 v2 多目标任务档案 AgentSession.task_ledger_json。"""
+    parsed_state: RunState | None = None
+    if run_state is not None:
+        try:
+            parsed_state = RunState(run_state)
+        except ValueError:
+            parsed_state = None
+
+    v2 = normalize_session_task_ledger(existing_ledger)
+
     if not isinstance(latest_snapshot, Mapping):
-        return dict(existing_ledger) if isinstance(existing_ledger, Mapping) else None
-    merged_ctx = merge_task_ledger_context(existing_ledger, latest_snapshot)
-    raw_latest_items = latest_snapshot.get("items")
+        if parsed_state == RunState.CANCELLED:
+            return mark_session_active_task_cancelled(v2)
+        return v2
+
+    # 若调用方误传 v2 顶层账本，解包其当前活跃任务快照
+    effective_snapshot: Mapping[str, Any] = latest_snapshot
+    if _is_v2_session_ledger(latest_snapshot):
+        active_snap = get_active_session_task_record(latest_snapshot)
+        if active_snap is None:
+            return mark_session_active_task_cancelled(v2) if parsed_state == RunState.CANCELLED else v2
+        effective_snapshot = active_snap
+
+    tasks: dict[str, dict[str, Any]] = {tid: dict(rec) for tid, rec in v2["tasks"].items()} if v2 is not None else {}
+    existing_active_id = v2.get("active_task_id") if v2 is not None else None
+
+    target_task_id = (
+        _clean_task_id(effective_snapshot.get("task_id"))
+        or (existing_active_id if isinstance(existing_active_id, str) else None)
+        or (f"task-{run_id}" if isinstance(run_id, str) and run_id.strip() else "task-default")
+    )
+
+    prev_record = tasks.get(target_task_id)
+    merged_ctx = (
+        extract_task_ledger_context(effective_snapshot)
+        if replace_context
+        else merge_task_ledger_context(prev_record, effective_snapshot)
+    )
+    raw_latest_items = effective_snapshot.get("items")
     latest_items = (
         [dict(item) for item in raw_latest_items if isinstance(item, Mapping)]
         if isinstance(raw_latest_items, list)
         else []
     )
-    raw_existing_items = existing_ledger.get("items") if isinstance(existing_ledger, Mapping) else None
-    existing_items = (
-        [dict(item) for item in raw_existing_items if isinstance(item, Mapping)]
-        if isinstance(raw_existing_items, list)
+    raw_prev_items = prev_record.get("items") if isinstance(prev_record, Mapping) else None
+    prev_items = (
+        [dict(item) for item in raw_prev_items if isinstance(item, Mapping)]
+        if isinstance(raw_prev_items, list)
         else []
     )
-    final_items = latest_items if latest_items else existing_items
-    if not final_items and not merged_ctx:
-        return None
-    prev_rev = int(existing_ledger.get("revision") or 0) if isinstance(existing_ledger, Mapping) else 0
-    cur_rev = int(latest_snapshot.get("revision") or 0)
-    return {
-        "version": 1,
+    final_items = latest_items if (latest_items or replace_context or prev_record is None) else prev_items
+
+    if not final_items and not merged_ctx and prev_record is None:
+        if parsed_state == RunState.CANCELLED:
+            return mark_session_active_task_cancelled(v2)
+        if (
+            isinstance(existing_active_id, str)
+            and existing_active_id != target_task_id
+            and _clean_task_id(effective_snapshot.get("task_id")) is not None
+        ):
+            return pause_session_active_task(v2)
+        return v2
+
+    explicit_status = _clean_task_status(effective_snapshot.get("task_status") or effective_snapshot.get("status"))
+    next_status = _infer_task_status_from_snapshot(
+        final_items,
+        explicit_status=explicit_status,
+        run_state=parsed_state,
+    )
+
+    if (
+        isinstance(existing_active_id, str)
+        and existing_active_id != target_task_id
+        and existing_active_id in tasks
+        and tasks[existing_active_id].get("status") == "active"
+        and next_status == "active"
+    ):
+        tasks[existing_active_id] = {**tasks[existing_active_id], "status": "paused"}
+
+    prev_rev = int(prev_record.get("revision") or 0) if isinstance(prev_record, Mapping) else 0
+    cur_rev = int(effective_snapshot.get("revision") or 0)
+    record: dict[str, Any] = {
+        "task_id": target_task_id,
+        "status": next_status,
         "revision": max(1, prev_rev, cur_rev),
         "items": final_items,
         **merged_ctx,
     }
+    if isinstance(run_id, str) and run_id.strip():
+        record["last_run_id"] = run_id.strip()
+    elif isinstance(prev_record, Mapping) and isinstance(prev_record.get("last_run_id"), str):
+        record["last_run_id"] = prev_record["last_run_id"]
+    tasks[target_task_id] = record
+
+    if next_status in ("cancelled", "completed", "archived", "paused"):
+        next_active_id: str | None = (
+            None if (existing_active_id is None or existing_active_id == target_task_id) else existing_active_id
+        )
+    else:
+        next_active_id = target_task_id
+
+    return _build_v2_ledger(tasks, next_active_id)
+
+
+def rebuild_session_task_ledger_from_runs(
+    runs: Sequence[tuple[str, Mapping[str, Any] | None, RunState | str]],
+) -> dict[str, Any] | None:
+    """从按时间正序排列的 (run_id, task_list, run_state) 序列确定性重建 v2 会话多目标任务档案。"""
+    ledger: dict[str, Any] | None = None
+    for run_id, task_list, run_state in runs:
+        try:
+            parsed_state: RunState | None = RunState(run_state)
+        except ValueError:
+            parsed_state = None
+        if isinstance(task_list, Mapping):
+            raw_items = task_list.get("items")
+            has_items = isinstance(raw_items, list) and len(raw_items) > 0
+            has_ctx = has_task_ledger_context(task_list)
+            if has_items or has_ctx:
+                ledger = merge_session_task_ledger(
+                    ledger,
+                    task_list,
+                    run_state=parsed_state,
+                    run_id=run_id,
+                )
+                continue
+        if parsed_state == RunState.CANCELLED and ledger is not None:
+            ledger = mark_session_active_task_cancelled(ledger)
+    return ledger
 
 
 def _normalize_inherited_item(raw_item: Mapping[str, Any], index: int, status_value: str) -> dict[str, Any]:
@@ -316,37 +714,66 @@ def _normalize_inherited_item(raw_item: Mapping[str, Any], index: int, status_va
 
 
 def prepare_inherited_task_list(
-    snapshot: dict[str, Any] | None,
+    snapshot: Mapping[str, Any] | None,
     previous_state: RunState | str | None = None,
+    *,
+    explicit_resume: bool = False,
 ) -> dict[str, Any] | None:
-    if not isinstance(snapshot, dict):
+    """准备跨轮继承或显式恢复的任务清单快照。
+
+    规则：
+    - 默认自动继承（explicit_resume=False）：严禁复活已取消（CANCELLED）或已全部完成/归档的任务，
+      且仅将 pending/in_progress/failed 视为未完成（绝不复活 skipped 或 cancelled）；
+    - 显式恢复（explicit_resume=True）：完整恢复目标、约束、验收条件、决策、证据与 DAG 步骤，
+      按前置依赖重新激活 cancelled/failed/pending/in_progress 项，同时保持 completed/skipped 原样不动。
+    """
+    if not isinstance(snapshot, Mapping):
         return None
-    ledger_ctx = extract_task_ledger_context(snapshot)
-    raw_items = snapshot.get("items")
-    items = [item for item in raw_items if isinstance(item, dict)] if isinstance(raw_items, list) else []
-    if not items:
-        if not ledger_ctx:
+
+    effective_snapshot: Mapping[str, Any] = snapshot
+    if _is_v2_session_ledger(snapshot):
+        active_snap = get_active_session_task_record(snapshot)
+        if active_snap is None:
             return None
-        return {"version": 1, "revision": 1, "items": [], **ledger_ctx}
+        effective_snapshot = active_snap
+
     try:
         prev = RunState(previous_state) if previous_state is not None else None
     except ValueError:
         prev = None
-    unfinished = {TaskItemStatus.IN_PROGRESS.value, TaskItemStatus.PENDING.value, TaskItemStatus.FAILED.value}
-    if prev in _INCOMPLETE_RUN_STATES:
-        unfinished.add(TaskItemStatus.SKIPPED.value)
-    if not any(item.get("status") in unfinished for item in items):
+
+    snap_status = _clean_task_status(effective_snapshot.get("task_status") or effective_snapshot.get("status"))
+    if not explicit_resume:
+        if prev == RunState.CANCELLED or snap_status in _NON_AUTO_INHERITABLE_TASK_STATUSES:
+            return None
+
+    task_id = _clean_task_id(effective_snapshot.get("task_id"))
+    task_meta: dict[str, Any] = {"task_status": "active"}
+    if task_id is not None:
+        task_meta["task_id"] = task_id
+
+    ledger_ctx = extract_task_ledger_context(effective_snapshot)
+    raw_items = effective_snapshot.get("items")
+    items = [item for item in raw_items if isinstance(item, Mapping)] if isinstance(raw_items, list) else []
+    if not items:
         if not ledger_ctx:
             return None
-        preserved_items = [
-            _normalize_inherited_item(
-                item,
-                index,
-                str(item.get("status") or TaskItemStatus.COMPLETED.value),
-            )
-            for index, item in enumerate(items, start=1)
-        ]
-        return {"version": 1, "revision": 1, "items": preserved_items, **ledger_ctx}
+        return {"version": 1, "revision": 1, **task_meta, "items": [], **ledger_ctx}
+
+    unfinished = _EXPLICIT_RESUME_UNFINISHED_STATUSES if explicit_resume else _AUTO_INHERIT_UNFINISHED_STATUSES
+    if not any(str(item.get("status") or TaskItemStatus.PENDING.value) in unfinished for item in items):
+        if explicit_resume:
+            preserved_items = [
+                _normalize_inherited_item(
+                    item,
+                    index,
+                    str(item.get("status") or TaskItemStatus.COMPLETED.value),
+                )
+                for index, item in enumerate(items, start=1)
+            ]
+            return {"version": 1, "revision": 1, **task_meta, "items": preserved_items, **ledger_ctx}
+        return None
+
     inherited: list[dict[str, Any]] = []
     preliminary_status_by_id: dict[str, str] = {}
     unfinished_flags: list[bool] = []
@@ -367,7 +794,12 @@ def prepare_inherited_task_list(
         if all(preliminary_status_by_id.get(dep_id) in _SATISFIED_DEPENDENCY_STATUSES for dep_id in deps):
             entry["status"] = TaskItemStatus.IN_PROGRESS.value
             break
-    return {"version": 1, "revision": 1, "items": inherited, **ledger_ctx}
+    return {"version": 1, "revision": 1, **task_meta, "items": inherited, **ledger_ctx}
+
+
+def prepare_resumed_task_list(snapshot: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """显式恢复指定历史任务：保留 completed/skipped 项，按 DAG 依赖重新激活 cancelled/failed/pending 项。"""
+    return prepare_inherited_task_list(snapshot, explicit_resume=True)
 
 
 def reconcile_task_list_for_terminal_state(
@@ -399,27 +831,47 @@ def reconcile_task_list_for_terminal_state(
                 reconciled_items[index] = {**item, "status": TaskItemStatus.FAILED.value}
                 changed = True
                 break
+
+    next_task_status = _infer_task_status_from_snapshot(
+        reconciled_items,
+        explicit_status=_clean_task_status(snapshot.get("task_status")),
+        run_state=target_run_state,
+    )
+    if snapshot.get("task_status") != next_task_status:
+        changed = True
+
     if not changed:
         return snapshot, False
-    return {**snapshot, "revision": int(snapshot.get("revision") or 0) + 1, "items": reconciled_items}, True
+    return {
+        **snapshot,
+        "revision": int(snapshot.get("revision") or 0) + 1,
+        "task_status": next_task_status,
+        "items": reconciled_items,
+    }, True
 
 
 def summarize_task_list_progress(raw_task_list: Any, *, max_in_progress: int = 2) -> str:
-    """将运行期任务清单快照压缩为简短进度摘要文本。"""
-    if not isinstance(raw_task_list, dict):
+    """将运行期任务清单快照压缩为简短进度摘要文本（仅 COMPLETED 计入已完成 X/N，区分取消/跳过/失败/进行中）。"""
+    if not isinstance(raw_task_list, Mapping):
         return ""
-    items = raw_task_list.get("items")
+    effective: Mapping[str, Any] = raw_task_list
+    if _is_v2_session_ledger(raw_task_list):
+        active = get_active_session_task_record(raw_task_list)
+        if active is None:
+            return ""
+        effective = active
+    items = effective.get("items")
     if not isinstance(items, list) or not items:
         return ""
-    valid_items = [item for item in items if isinstance(item, dict)]
+    valid_items = [item for item in items if isinstance(item, Mapping)]
     if not valid_items:
         return ""
     total = len(valid_items)
-    done = sum(
-        1
-        for item in valid_items
-        if item.get("status") in (TaskItemStatus.COMPLETED.value, TaskItemStatus.SKIPPED.value)
-    )
+    done = sum(1 for item in valid_items if item.get("status") == TaskItemStatus.COMPLETED.value)
+    failed = sum(1 for item in valid_items if item.get("status") == TaskItemStatus.FAILED.value)
+    cancelled = sum(1 for item in valid_items if item.get("status") == TaskItemStatus.CANCELLED.value)
+    skipped = sum(1 for item in valid_items if item.get("status") == TaskItemStatus.SKIPPED.value)
+
     in_prog: list[str] = []
     limit = max(0, int(max_in_progress))
     if limit > 0:
@@ -430,7 +882,17 @@ def summarize_task_list_progress(raw_task_list: Any, *, max_in_progress: int = 2
                     in_prog.append(title)
                 if len(in_prog) >= limit:
                     break
-    return f"已完成 {done}/{total}" + (f"（进行中：{'；'.join(in_prog)}）" if in_prog else "")
+
+    details: list[str] = []
+    if in_prog:
+        details.append(f"进行中：{'；'.join(in_prog)}")
+    if failed:
+        details.append(f"失败 {failed}")
+    if cancelled:
+        details.append(f"已取消 {cancelled}")
+    if skipped:
+        details.append(f"已跳过 {skipped}")
+    return f"已完成 {done}/{total}" + (f"（{'，'.join(details)}）" if details else "")
 
 
 def render_task_ledger_l2_anchor(
@@ -441,15 +903,30 @@ def render_task_ledger_l2_anchor(
     """将持久化任务进度档案渲染为容量有界的 L2 锚点文本（不受 L3 消息压缩淘汰，支撑跨数十轮长周期目标保持）。"""
     if not isinstance(snapshot, Mapping):
         return None
-    ctx = extract_task_ledger_context(snapshot)
-    raw_items = snapshot.get("items")
+    effective: Mapping[str, Any] = snapshot
+    if _is_v2_session_ledger(snapshot):
+        active = get_active_session_task_record(snapshot)
+        if active is None:
+            return None
+        effective = active
+
+    task_status = _clean_task_status(effective.get("task_status") or effective.get("status"))
+    if task_status in ("cancelled", "archived"):
+        return None
+
+    ctx = extract_task_ledger_context(effective)
+    raw_items = effective.get("items")
     items = [item for item in raw_items if isinstance(item, Mapping)] if isinstance(raw_items, list) else []
     if not ctx and not items:
         return None
 
+    task_id = _clean_task_id(effective.get("task_id"))
     budget = max(160, int(max_tokens))
     sections: list[str] = ["<task_progress_ledger>"]
 
+    if task_id is not None:
+        status_suffix = f"（状态：{task_status}）" if task_status else ""
+        sections.append(f"任务标识：{task_id}{status_suffix}")
     if "objective" in ctx:
         sections.append(f"最终目标：{ctx['objective'][:400]}")
     if "constraints" in ctx:
@@ -460,13 +937,15 @@ def render_task_ledger_l2_anchor(
         sections.append(f"验收条件：{joined}")
 
     if items:
-        completed_items = [
-            it for it in items if str(it.get("status") or "") in (TaskItemStatus.COMPLETED.value, TaskItemStatus.SKIPPED.value)
-        ]
+        completed_items = [it for it in items if str(it.get("status") or "") == TaskItemStatus.COMPLETED.value]
+        skipped_items = [it for it in items if str(it.get("status") or "") == TaskItemStatus.SKIPPED.value]
         active_items = [
-            it for it in items if str(it.get("status") or "") not in (TaskItemStatus.COMPLETED.value, TaskItemStatus.SKIPPED.value)
+            it
+            for it in items
+            if str(it.get("status") or "") not in (TaskItemStatus.COMPLETED.value, TaskItemStatus.SKIPPED.value)
         ]
-        sections.append(f"计划进度：已完成 {len(completed_items)}/{len(items)}，待完成 {len(active_items)}")
+        progress_text = summarize_task_list_progress({"items": items}, max_in_progress=3)
+        sections.append(f"计划进度：{progress_text}，待完成 {len(active_items)}")
         if completed_items:
             recent_done = completed_items[-6:]
             prefix = f"（仅列最近 {len(recent_done)} 项）" if len(completed_items) > len(recent_done) else ""
@@ -480,6 +959,9 @@ def render_task_ledger_l2_anchor(
                 for it in recent_done
             ]
             sections.append(f"已完成事项{prefix}：\n" + "\n".join(done_lines))
+        if skipped_items:
+            skip_lines = [f"  - [{it.get('id')}] (skipped) {str(it.get('title') or '')[:80]}" for it in skipped_items[-4:]]
+            sections.append("已跳过事项：\n" + "\n".join(skip_lines))
         if active_items:
             shown_active = active_items[:12]
             active_lines = []
@@ -517,6 +999,8 @@ def render_task_ledger_l2_anchor(
 
     # 超出小窗口比例上限时优雅折叠详情，始终完整保留最终目标、关键约束与进度计数
     compact_lines = ["<task_progress_ledger>"]
+    if task_id is not None:
+        compact_lines.append(f"任务标识：{task_id}")
     if "objective" in ctx:
         compact_lines.append(f"最终目标：{ctx['objective'][:220]}")
     if "constraints" in ctx:
