@@ -18,11 +18,12 @@ from app.core.enums.tool import ToolEffect, ToolFeedbackFailure, ToolKind
 from app.core.security import ExecutionPrincipal
 from app.core.settings import AppSettings
 from app.models.run import AgentRun, RunToolAction
-from app.services.runs.lifecycle import AttemptRef, RunConflictError
+from app.services.runs.lifecycle import AttemptRef, RootBudgetExceededError, RunConflictError
 from app.services.runs.tool_actions import (
     acquire_action_dispatch,
     apply_action_approval_decision,
     complete_action_dispatch,
+    list_run_unresolved_actions,
     reset_not_sent_action_for_retry,
 )
 from app.services.tools.approval import (
@@ -351,6 +352,17 @@ async def _execute_governed_call(
                     and candidate_attempt is not None
                 ):
                     await reset_not_sent_action_for_retry(db, action_id, attempt=candidate_attempt)
+        if not short_circuit_found and not cached_unknown_block and cached_failed_message is None and auth_effect == ToolEffect.WRITE:
+            unresolved_actions = await list_run_unresolved_actions(db, tenant_id=int(run.tenant_id), run_id=run_id)
+            for pending_act in unresolved_actions:
+                if (
+                    pending_act.state == ToolActionState.UNKNOWN.value
+                    and pending_act.id != action_id
+                    and pending_act.tool_name == tool_name
+                    and pending_act.args_digest == args_digest
+                ):
+                    cached_unknown_block = True
+                    break
         if not short_circuit_found and not cached_unknown_block and cached_failed_message is None:
             if spec is not None:
                 if spec.decision.is_denied:
@@ -414,12 +426,24 @@ async def _execute_governed_call(
                         dispatch_auth_ref = f"policy:{spec.decision.reason.value}"
                     else:
                         dispatch_auth_ref = "policy:allow"
-                    await acquire_action_dispatch(
-                        db,
-                        existing_action.id,
-                        attempt=candidate_attempt,
-                        auth_ref=dispatch_auth_ref,
-                    )
+                    try:
+                        await acquire_action_dispatch(
+                            db,
+                            existing_action.id,
+                            attempt=candidate_attempt,
+                            auth_ref=dispatch_auth_ref,
+                        )
+                    except RootBudgetExceededError as exc:
+                        raise ToolFailed(
+                            json.dumps(
+                                {
+                                    "error": "root_budget_exceeded",
+                                    "message": str(exc),
+                                    "retryable": False,
+                                },
+                                ensure_ascii=False,
+                            )
+                        ) from None
                     dispatched_attempt = candidate_attempt
             elif existing_action is not None:
                 await apply_action_approval_decision(
@@ -488,7 +512,19 @@ async def _execute_governed_call(
                 handler(args_dict),
                 timeout=outer_timeout,
             )
-    except (CallDeferred, ApprovalRequired):
+    except (CallDeferred, ApprovalRequired) as deferred_exc:
+        # 延迟中断（如 ask_user / approval / timer）未发生外部写副作用，必须立即收口 DISPATCHING 并释放根预算预留，避免遗留僵尸未决记录
+        if action_id is not None and dispatched_attempt is not None:
+            with suppress(Exception):
+                async with sessions.begin() as db:
+                    await complete_action_dispatch(
+                        db,
+                        action_id,
+                        attempt=dispatched_attempt,
+                        outcome=ToolActionState.FAILED,
+                        failure_disposition=ToolFailureDisposition.NOT_SENT,
+                        result_ref={"deferred": type(deferred_exc).__name__},
+                    )
         raise
     except BaseException as exc:
         unwrapped: BaseException = (

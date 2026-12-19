@@ -347,6 +347,7 @@ async def test_idempotency_integrity_error_fallback_no_missing_greenlet(
             scheduled_at,
             prompt_text,
             webhook_payload_excerpt=None,
+            webhook_payload_sha256=None,
             settings,
         ):
             del owner, request_key, scheduled_at, prompt_text, settings
@@ -362,6 +363,7 @@ async def test_idempotency_integrity_error_fallback_no_missing_greenlet(
                         triggered_at=shanghai_now(naive=True),
                         dispatch_state=AutomationDispatchState.DISPATCHED.value,
                         webhook_payload_excerpt=webhook_payload_excerpt,
+                        webhook_payload_sha256=webhook_payload_sha256,
                         is_read=False,
                     )
                 )

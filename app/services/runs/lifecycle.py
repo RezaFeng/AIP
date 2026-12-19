@@ -11,6 +11,7 @@ from sqlalchemy import and_, event, exists, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql import ColumnElement, Select
 
+from app.core.concurrency import DEFAULT_ROOT_MAX_TOTAL_ACTIONS, RootUsageBudgetTracker
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelThinkingMode
@@ -2242,3 +2243,128 @@ async def peek_run_steering(db: AsyncSession, run_id: str, attempt: AttemptRef) 
     if not raw:
         return []
     return [item for item in raw if isinstance(item, dict) and isinstance(item.get("id"), str) and isinstance(item.get("content"), str)]
+
+
+class RootBudgetExceededError(ValueError):
+    """根任务累计动作配额已耗尽（含已结算、预留中与 UNKNOWN 待核对占用）。"""
+
+
+async def resolve_root_run_id(db: AsyncSession, run_id: str) -> str:
+    """沿 parent_run_id 链向上定位根运行 ID（防环上限 16 跳）。"""
+    current_id = run_id
+    visited: set[str] = set()
+    for _ in range(16):
+        if current_id in visited:
+            break
+        visited.add(current_id)
+        parent_id = await db.scalar(select(AgentRun.parent_run_id).where(AgentRun.id == current_id))
+        if not parent_id:
+            return current_id
+        current_id = str(parent_id)
+    return current_id
+
+
+async def initialize_root_budget(
+    db: AsyncSession,
+    root_run_id: str,
+    *,
+    max_total_actions: int,
+) -> RootUsageBudgetTracker:
+    """显式初始化或调整根任务的持久化配额上限（保留已有累计结算、预留与 UNKNOWN 待核对占用）。"""
+    root = await db.scalar(select(AgentRun).where(AgentRun.id == root_run_id).with_for_update())
+    if root is None:
+        raise RunNotFoundError("根运行不存在")
+    tracker = RootUsageBudgetTracker.from_dict(
+        root.root_budget_state,
+        default_max_total_actions=max_total_actions,
+    )
+    tracker.max_total_actions = max(1, int(max_total_actions))
+    root.root_budget_state = tracker.to_dict()
+    await db.flush()
+    return tracker
+
+
+async def load_root_budget_tracker(db: AsyncSession, *, run_id: str) -> RootUsageBudgetTracker | None:
+    """只读加载所属根任务的累计预算核算器快照。"""
+    root_id = await resolve_root_run_id(db, run_id)
+    raw = await db.scalar(select(AgentRun.root_budget_state).where(AgentRun.id == root_id))
+    if raw is None:
+        exists = await db.scalar(select(AgentRun.id).where(AgentRun.id == root_id))
+        if exists is None:
+            return None
+    return RootUsageBudgetTracker.from_dict(raw, default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS)
+
+
+async def reserve_root_budget_action(
+    db: AsyncSession,
+    *,
+    run_id: str,
+    action_id: str,
+    units: int = 1,
+    max_total_actions: int | None = None,
+) -> tuple[bool, RootUsageBudgetTracker]:
+    """在根运行行锁（FOR UPDATE）下原子校验并预留根任务操作配额，阻止多 Worker 并发超发。"""
+    root_id = await resolve_root_run_id(db, run_id)
+    root = await db.scalar(
+        select(AgentRun)
+        .where(AgentRun.id == root_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if root is None:
+        raise RunNotFoundError("根运行不存在")
+    default_max = int(max_total_actions) if max_total_actions is not None else DEFAULT_ROOT_MAX_TOTAL_ACTIONS
+    tracker = RootUsageBudgetTracker.from_dict(root.root_budget_state, default_max_total_actions=default_max)
+    ok = tracker.reserve(action_id, units=units)
+    if ok:
+        root.root_budget_state = tracker.to_dict()
+        await db.flush()
+    return ok, tracker
+
+
+async def settle_root_budget_action(
+    db: AsyncSession,
+    *,
+    run_id: str,
+    action_id: str,
+    actual_units: int = 1,
+    unknown: bool = False,
+) -> RootUsageBudgetTracker | None:
+    """在根运行行锁下按 action_id 幂等结算实际用量，或在 UNKNOWN 时持续保留待核对额度。"""
+    root_id = await resolve_root_run_id(db, run_id)
+    root = await db.scalar(
+        select(AgentRun)
+        .where(AgentRun.id == root_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if root is None:
+        return None
+    tracker = RootUsageBudgetTracker.from_dict(root.root_budget_state, default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS)
+    tracker.settle(action_id, actual_units=actual_units, unknown=unknown)
+    root.root_budget_state = tracker.to_dict()
+    await db.flush()
+    return tracker
+
+
+async def release_root_budget_action(
+    db: AsyncSession,
+    *,
+    run_id: str,
+    action_id: str,
+) -> RootUsageBudgetTracker | None:
+    """在根运行行锁下释放未实际发出的预留配额（如 NOT_SENT 失败或取消前回收）。"""
+    root_id = await resolve_root_run_id(db, run_id)
+    root = await db.scalar(
+        select(AgentRun)
+        .where(AgentRun.id == root_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if root is None:
+        return None
+    tracker = RootUsageBudgetTracker.from_dict(root.root_budget_state, default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS)
+    tracker.release(action_id)
+    root.root_budget_state = tracker.to_dict()
+    await db.flush()
+    return tracker

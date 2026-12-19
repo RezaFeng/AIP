@@ -1394,5 +1394,39 @@ def register_provider_lifecycle() -> None:
     register_shutdown_hook("provider_gateway", shutdown_provider_gateway)
 
 
+def invalidate_provider_client_sync(
+    provider_id: int,
+    *,
+    abort_active: bool = False,
+    reason: str = "config_changed",
+    revoked_version: int | None = None,
+) -> int:
+    """同步立即推进本进程供应商连接池撤销水位并退役旧客户端（供跨进程控制流回调零延迟生效）。"""
+    return get_provider_client_pool().invalidate(
+        provider_id,
+        abort_active=abort_active,
+        reason=reason,
+        revoked_version=revoked_version,
+    )
+
+
+async def invalidate_provider_client(
+    provider_id: int,
+    *,
+    abort_active: bool = False,
+    reason: str = "config_changed",
+    revoked_version: int | None = None,
+    drain_timeout_seconds: float | None = None,
+) -> list[Exception]:
+    """异步失效并按需中止/排空本进程指定供应商连接池客户端（对外统一门面，不暴露 client_pool 私有实现）。"""
+    return await get_provider_client_pool().invalidate_async(
+        provider_id,
+        abort_active=abort_active,
+        reason=reason,
+        revoked_version=revoked_version,
+        drain_timeout_seconds=drain_timeout_seconds,
+    )
+
+
 async def shutdown_provider_gateway() -> None:
     await close_all_provider_clients()

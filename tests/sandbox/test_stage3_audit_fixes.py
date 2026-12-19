@@ -1,0 +1,388 @@
+# -*- coding: utf-8 -*-
+"""阶段 3 联合复审回归：3-P1-01/S-03（远端超时 HIBERNATING 保底导出不误删）、
+3-P1-02（本地非空旧卷版本/摘要/节点门禁）、3-P2-03（项目自动归档与 /input 挂载预算一致）。"""
+
+from __future__ import annotations
+
+from datetime import timedelta
+import io
+from pathlib import Path
+import tarfile
+from typing import Any
+
+import pytest
+from sqlalchemy.ext.asyncio import async_sessionmaker
+
+from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisibility, WorkspaceFileSource
+from app.core.enums.common import UserRole
+from app.core.enums.tool import SandboxLeaseState
+from app.core.settings import AppSettings, ArtifactStorageSettings, CodeSandboxSettings
+from app.models.artifact import Artifact
+from app.models.auth import Admin
+from app.models.base import shanghai_now
+from app.models.project import Project
+from app.models.sandbox import SandboxLease
+from app.services.artifacts.access import resolve_sandbox_input_artifacts
+from app.services.projects.files import archive_artifact_to_project, load_active_project_file_items
+from app.services.projects.hooks import (
+    _project_run_completion_hook,
+    _project_run_context_provider,
+    get_project_max_input_bytes,
+    register_project_plugins,
+    set_project_max_input_bytes,
+)
+from app.services.runs.lifecycle import create_run
+from app.services.sandbox.contract import (
+    WorkspaceUnrecoverableError,
+    current_sandbox_node_id,
+)
+from app.services.sandbox.sessions import SandboxScope, SandboxSessionManager, hibernate_expired_sandboxes
+from app.services.sandbox.storage import compute_workspace_manifest_sync, sync_workspace_meta_sync
+from tests.support.v2 import create_test_sqlite_engine
+
+
+def _make_sample_tar(filename: str, content: bytes) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        info = tarfile.TarInfo(name=filename)
+        info.size = len(content)
+        tf.addfile(info, io.BytesIO(content))
+    return buf.getvalue()
+
+
+class _FakeRemoteInstance:
+    def __init__(self, sandbox_id: str, *, export_bytes: bytes | None = None, fail_export: bool = False) -> None:
+        self.sandbox_id = sandbox_id
+        self.export_bytes = export_bytes
+        self.fail_export = fail_export
+        self.destroyed = False
+        self.exported_calls = 0
+
+    async def export_workspace_tar(self) -> bytes:
+        self.exported_calls += 1
+        if self.fail_export:
+            raise RuntimeError("remote export timeout")
+        return self.export_bytes or b""
+
+    async def destroy(self) -> None:
+        self.destroyed = True
+
+    async def close(self) -> None:
+        return None
+
+
+class _FakeRemoteBackend:
+    backend_name = "opensandbox"
+    supports_persistent_workspace_volumes = False
+
+    def __init__(self, instances: dict[str, _FakeRemoteInstance]) -> None:
+        self._instances = instances
+
+    async def connect_session_sandbox(self, sandbox_id: str) -> Any:
+        return self._instances.get(sandbox_id)
+
+
+class _FakeLocalVolumeBackend:
+    backend_name = "bwrap"
+    supports_persistent_workspace_volumes = True
+
+    def __init__(self, root_dir: Path) -> None:
+        self._root_dir = root_dir
+
+    def resolve_workspace_host_dir(self, scope_key: str) -> Path:
+        safe = scope_key.replace(":", "_")
+        return self._root_dir / safe
+
+
+@pytest.mark.anyio
+async def test_3_p1_01_stale_hibernating_remote_preserves_sole_copy_and_exports_before_destroy(tmp_path: Path) -> None:
+    """3-P1-01 + S-03：远端非持久后端超时 HIBERNATING 回收必须走统一受守卫路径，导出失败保留唯一实例，导出成功校验后才销毁并清空回收标记。"""
+    engine = create_test_sqlite_engine(tmp_path / "stage3-p1-01.db")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    settings = AppSettings(
+        artifact=ArtifactStorageSettings(),
+        code_sandbox=CodeSandboxSettings(enabled=True, storage_dir=str(tmp_path / "sbx")),
+    )
+    try:
+        stale_ts = shanghai_now(naive=True) - timedelta(seconds=600)
+        async with sessions.begin() as db:
+            db.add(Admin(id=1, username="s3-u1", password="x", role=UserRole.ADMIN))
+            lease = SandboxLease(
+                tenant_id=1,
+                scope_key="session:sess-remote-1",
+                owner_id=1,
+                session_id="sess-remote-1",
+                provider="opensandbox",
+                sandbox_id="remote-sbx-1",
+                state=SandboxLeaseState.HIBERNATING,
+                provisioning_generation=3,
+                reclaim_token="crashed-worker-token",
+                reclaim_started_at=stale_ts,
+                resource_marker="marker-gen-3",
+                snapshot_storage_key=None,
+                workspace_version=0,
+            )
+            db.add(lease)
+            await db.flush()
+            lease_id = lease.id
+
+        # 1) 导出失败场景：绝不可调用 destroy()，必须保留唯一远端工作拷贝并回滚至 ACTIVE，同时清空残留 reclaim_token
+        failing_inst = _FakeRemoteInstance("remote-sbx-1", fail_export=True)
+        backend_fail = _FakeRemoteBackend({"remote-sbx-1": failing_inst})
+        counts_fail = await hibernate_expired_sandboxes(sessions, backend=backend_fail, settings=settings)
+        assert counts_fail["export_failed"] == 1
+        assert counts_fail["recovered_hibernating"] == 0
+        assert failing_inst.exported_calls == 1
+        assert failing_inst.destroyed is False
+        async with sessions() as db:
+            refreshed = await db.get(SandboxLease, lease_id)
+            assert refreshed is not None
+            assert refreshed.state == SandboxLeaseState.ACTIVE
+            assert refreshed.sandbox_id == "remote-sbx-1"
+            assert refreshed.reclaim_token is None
+            assert refreshed.reclaim_started_at is None
+
+        # 2) 重新置为超时 HIBERNATING，但这次导出成功：必须先导出并校验快照再销毁实例，且结算后清空全部回收与资源标记
+        async with sessions.begin() as db:
+            row = await db.get(SandboxLease, lease_id)
+            assert row is not None
+            row.state = SandboxLeaseState.HIBERNATING
+            row.reclaim_token = "crashed-worker-token-2"
+            row.reclaim_started_at = stale_ts
+            row.resource_marker = "marker-gen-3"
+
+        tar_payload = _make_sample_tar("output/final.txt", b"sole-working-copy")
+        ok_inst = _FakeRemoteInstance("remote-sbx-1", export_bytes=tar_payload, fail_export=False)
+        backend_ok = _FakeRemoteBackend({"remote-sbx-1": ok_inst})
+        counts_ok = await hibernate_expired_sandboxes(sessions, backend=backend_ok, settings=settings)
+        assert counts_ok["recovered_hibernating"] == 1
+        assert counts_ok["export_failed"] == 0
+        assert ok_inst.exported_calls == 1
+        assert ok_inst.destroyed is True
+        async with sessions() as db:
+            settled = await db.get(SandboxLease, lease_id)
+            assert settled is not None
+            assert settled.state == SandboxLeaseState.HIBERNATED
+            assert settled.sandbox_id is None
+            assert settled.snapshot_storage_key is not None
+            assert settled.snapshot_sha256 is not None
+            assert settled.workspace_version == 1
+            assert settled.reclaim_token is None
+            assert settled.reclaim_started_at is None
+            assert settled.resource_marker is None
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_3_p1_02_stale_nonempty_local_volume_rejected_before_write_preserving_ledger(tmp_path: Path) -> None:
+    """3-P1-02：节点 B 上存在非空但旧版本（v2）本地卷时，对照账本节点 A 的 v5 记录必须在首次写入前立即拒绝且不得改写账本。"""
+    engine = create_test_sqlite_engine(tmp_path / "stage3-p1-02.db")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    ws_root = tmp_path / "workspaces"
+    backend = _FakeLocalVolumeBackend(ws_root)
+    settings = AppSettings(code_sandbox=CodeSandboxSettings(enabled=True))
+    mgr = SandboxSessionManager(backend=backend, settings=settings)
+    scope = SandboxScope(
+        scope_key="session:sess-local-stale",
+        owner_id=1,
+        tenant_id=1,
+        session_id="sess-local-stale",
+        persistent=True,
+    )
+    try:
+        # 准备节点 B 上残留的非空旧版本 v2 本地目录
+        ws_dir = backend.resolve_workspace_host_dir(scope.scope_key)
+        ws_dir.mkdir(parents=True, exist_ok=True)
+        (ws_dir / "old_v2.txt").write_text("stale content from v2", encoding="utf-8")
+        v2_manifest, _ = compute_workspace_manifest_sync(ws_dir)
+        sync_workspace_meta_sync(ws_dir, version=2, node_id="node-B", manifest_sha256=v2_manifest)
+
+        # DB 账本记录节点 A 已提交到 v5 且无远端快照
+        async with sessions.begin() as db:
+            db.add(Admin(id=1, username="s3-u2", password="x", role=UserRole.ADMIN))
+            lease = SandboxLease(
+                tenant_id=1,
+                scope_key=scope.scope_key,
+                owner_id=1,
+                session_id="sess-local-stale",
+                provider="bwrap",
+                sandbox_id=None,
+                state=SandboxLeaseState.HIBERNATED,
+                workspace_version=5,
+                workspace_node_id="node-A",
+                workspace_manifest_sha256="sha-v5-committed-authoritative",
+                snapshot_storage_key=None,
+            )
+            db.add(lease)
+            await db.flush()
+            lease_id = lease.id
+
+        # 1) verify_persistent_volume_recoverable 必须拒绝非空旧卷（禁止 has_local_files 绕过）
+        with pytest.raises(WorkspaceUnrecoverableError):
+            await mgr.verify_persistent_volume_recoverable(sessions, scope)
+
+        # 2) ensure_storage_lease 也绝不可用 max() 吞掉版本倒退或改写节点/摘要
+        with pytest.raises(WorkspaceUnrecoverableError):
+            await mgr.ensure_storage_lease(sessions, scope)
+
+        # 3) DB 账本必须保持原样（v5 / node-A / sha-v5 未被污染）
+        async with sessions() as db:
+            intact = await db.get(SandboxLease, lease_id)
+            assert intact is not None
+            assert intact.workspace_version == 5
+            assert intact.workspace_node_id == "node-A"
+            assert intact.workspace_manifest_sha256 == "sha-v5-committed-authoritative"
+
+        # 4) 同节点、同版本 v5 但磁盘内容被篡改（manifest 不匹配）也必须拒绝
+        cur_node = current_sandbox_node_id()
+        sync_workspace_meta_sync(ws_dir, version=5, node_id=cur_node, manifest_sha256=v2_manifest)
+        async with sessions.begin() as db:
+            row = await db.get(SandboxLease, lease_id)
+            assert row is not None
+            row.workspace_node_id = cur_node
+        with pytest.raises(WorkspaceUnrecoverableError):
+            await mgr.verify_persistent_volume_recoverable(sessions, scope)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_3_p2_03_project_auto_archive_and_context_match_max_input_bytes(tmp_path: Path) -> None:
+    """3-P2-03：项目自动归档遵守 max_input_bytes 预算，且模型可见共享文件清单与实际 /input 挂载集合严格一致。"""
+    engine = create_test_sqlite_engine(tmp_path / "stage3-p2-03.db")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    prev_limit = get_project_max_input_bytes()
+    limit_10m = 10 * 1024 * 1024
+    register_project_plugins(max_input_bytes=limit_10m)
+    try:
+        async with sessions.begin() as db:
+            db.add(Admin(id=1, username="s3-u3", password="x", role=UserRole.ADMIN))
+            proj = Project(id="proj-budget-1", tenant_id=1, owner_id=1, name="预算一致性项目")
+            db.add(proj)
+            await db.flush()
+
+            # 先归档 1 个 9 MiB 活跃项目文件
+            art_9m = Artifact(
+                id="art-9m",
+                tenant_id=1,
+                owner_id=1,
+                filename="base_9m.bin",
+                media_type="application/octet-stream",
+                byte_size=9 * 1024 * 1024,
+                sha256="a" * 64,
+                storage_key="k-9m",
+                source=ArtifactOrigin.UPLOAD,
+                state=ArtifactState.READY,
+                visibility=ArtifactVisibility.DELIVERABLE.value,
+            )
+            db.add(art_9m)
+            await db.flush()
+            await archive_artifact_to_project(
+                db,
+                project_id=proj.id,
+                owner_id=1,
+                artifact_id=art_9m.id,
+                filename=art_9m.filename,
+                media_type=art_9m.media_type,
+                byte_size=art_9m.byte_size,
+                source_type=WorkspaceFileSource.USER_UPLOAD,
+                pin_retention=False,
+                project_locked=True,
+            )
+
+            # 创建一轮运行，产出 1 个 2 MiB（超预算）与 1 个 512 KiB（预算内）READY 交付物
+            run = await create_run(
+                db,
+                1,
+                project_id=proj.id,
+                agent_system_prompt="",
+                agent_max_output_tokens=None,
+                input_text="生成两个交付物",
+            )
+            art_2m = Artifact(
+                id="art-2m",
+                tenant_id=1,
+                owner_id=1,
+                run_id=run.id,
+                filename="oversize_2m.bin",
+                media_type="application/octet-stream",
+                byte_size=2 * 1024 * 1024,
+                sha256="b" * 64,
+                storage_key="k-2m",
+                source=ArtifactOrigin.GENERATED,
+                state=ArtifactState.READY,
+                visibility=ArtifactVisibility.DELIVERABLE.value,
+            )
+            art_512k = Artifact(
+                id="art-512k",
+                tenant_id=1,
+                owner_id=1,
+                run_id=run.id,
+                filename="fit_512k.csv",
+                media_type="text/csv",
+                byte_size=512 * 1024,
+                sha256="c" * 64,
+                storage_key="k-512k",
+                source=ArtifactOrigin.GENERATED,
+                state=ArtifactState.READY,
+                visibility=ArtifactVisibility.DELIVERABLE.value,
+            )
+            db.add_all([art_2m, art_512k])
+            await db.flush()
+
+            await _project_run_completion_hook(db, run, shanghai_now(naive=True))
+
+            active_items = await load_active_project_file_items(db, proj.id, 1)
+            active_names = {item.filename for item in active_items}
+            assert active_names == {"base_9m.bin", "fit_512k.csv"}
+            assert "oversize_2m.bin" not in active_names
+
+            # 即使历史原因（或运维调低 max_input_bytes 后）项目库内已存在超额文件，模型上下文也绝不可谎称超额文件已挂载在 /input
+            await archive_artifact_to_project(
+                db,
+                project_id=proj.id,
+                owner_id=1,
+                artifact_id=art_2m.id,
+                filename=art_2m.filename,
+                media_type=art_2m.media_type,
+                byte_size=art_2m.byte_size,
+                source_type=WorkspaceFileSource.AGENT_GENERATED,
+                run_id=run.id,
+                pin_retention=False,
+                project_locked=True,
+            )
+            next_run = await create_run(
+                db,
+                1,
+                project_id=proj.id,
+                agent_system_prompt="",
+                agent_max_output_tokens=None,
+                input_text="下一轮读取项目文件",
+            )
+            next_run_id = next_run.id
+
+        # 事务提交后对比 resolve_sandbox_input_artifacts（实际挂载）与 _project_run_context_provider（模型可见清单）
+        async with sessions() as db:
+            loaded_next_run = await db.get(type(next_run), next_run_id)
+            assert loaded_next_run is not None
+            mounted_artifacts = await resolve_sandbox_input_artifacts(sessions, loaded_next_run, max_input_bytes=limit_10m)
+            mounted_names = {a.filename for _mount_name, a in mounted_artifacts}
+
+            contributions = await _project_run_context_provider(db, loaded_next_run, catalog_model=None, resume=False)
+            assert len(contributions) == 1
+            docs_by_source = {doc.source: doc for doc in contributions[0].documents}
+            mounted_doc = docs_by_source.get("project_files")
+            unmounted_doc = docs_by_source.get("project_files_unmounted")
+            assert mounted_doc is not None
+            assert unmounted_doc is not None
+            assert len(mounted_names) > 0
+            assert len({"base_9m.bin", "fit_512k.csv", "oversize_2m.bin"} - mounted_names) > 0
+            for fname in mounted_names:
+                assert fname in mounted_doc.content
+            for fname in {"base_9m.bin", "fit_512k.csv", "oversize_2m.bin"} - mounted_names:
+                assert fname not in mounted_doc.content
+                assert fname in unmounted_doc.content
+    finally:
+        set_project_max_input_bytes(prev_limit)
+        await engine.dispose()

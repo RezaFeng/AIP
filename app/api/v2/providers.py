@@ -4,6 +4,7 @@
 from fastapi import APIRouter, Body, Depends, Query, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_config
 from app.core.enums.governance import PermissionCode
 from app.core.http import require_if_match, set_etag
 from app.core.security import RequestActorContext, require_permission
@@ -107,7 +108,15 @@ async def update_provider_route(
     actor: RequestActorContext = Depends(require_permission(PermissionCode.PROVIDER_MANAGE)),
     db: AsyncSession = Depends(get_db_session),
 ) -> ProviderOut:
-    out = await update_provider(db, provider_id, actor.user_id, body, expected_version=expected_version, actor=actor)
+    out = await update_provider(
+        db,
+        provider_id,
+        actor.user_id,
+        body,
+        expected_version=expected_version,
+        actor=actor,
+        redis_enabled=get_config().REDIS_ENABLED,
+    )
     set_etag(response, out.version)
     return out
 
@@ -120,7 +129,15 @@ async def deactivate_provider_route(
     actor: RequestActorContext = Depends(require_permission(PermissionCode.PROVIDER_MANAGE)),
     db: AsyncSession = Depends(get_db_session),
 ) -> ProviderDeactivateOut:
-    return await deactivate_provider(db, provider_id, actor.user_id, body, expected_version=expected_version, actor=actor)
+    return await deactivate_provider(
+        db,
+        provider_id,
+        actor.user_id,
+        body,
+        expected_version=expected_version,
+        actor=actor,
+        redis_enabled=get_config().REDIS_ENABLED,
+    )
 
 
 @router.post("/{provider_id}/delete", status_code=204, response_class=Response, summary="删除模型供应商连接")
@@ -130,7 +147,14 @@ async def delete_provider_route(
     actor: RequestActorContext = Depends(require_permission(PermissionCode.PROVIDER_MANAGE)),
     db: AsyncSession = Depends(get_db_session),
 ) -> Response:
-    await delete_provider(db, provider_id, actor.user_id, expected_version=expected_version, actor=actor)
+    await delete_provider(
+        db,
+        provider_id,
+        actor.user_id,
+        expected_version=expected_version,
+        actor=actor,
+        redis_enabled=get_config().REDIS_ENABLED,
+    )
     return Response(status_code=204)
 
 

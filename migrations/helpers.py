@@ -144,8 +144,11 @@ def verified_pg_extension_indexes(bind: sa.Connection) -> frozenset[tuple[str, s
 
 
 def expected_pg_extension_indexes(bind: sa.Connection) -> frozenset[tuple[str, str]]:
-    """返回当前 PostgreSQL 实例应存在的全部原生扩展索引集合（按 halfvec 可用性包含 3072 维索引）。"""
+    """返回当前 PostgreSQL 实例应存在的全部原生扩展索引集合（按表存在性与 halfvec 可用性判定）。"""
     if bind.dialect.name != "postgresql":
+        return frozenset()
+    has_table = bind.execute(sa.text("SELECT to_regclass('yp_memory_projection') IS NOT NULL")).scalar_one()
+    if not has_table:
         return frozenset()
     expected: set[tuple[str, str]] = set()
     for spec in PG_EXTENSION_INDEX_SPECS:
@@ -155,6 +158,12 @@ def expected_pg_extension_indexes(bind: sa.Connection) -> frozenset[tuple[str, s
                 continue
         expected.add((spec.table_name, spec.index_name))
     return frozenset(expected)
+
+
+def missing_pg_extension_indexes(bind: sa.Connection) -> list[PgNativeIndexSpec]:
+    """返回当前 PostgreSQL 实例缺失或目录签名不合法的原生扩展索引定义列表（供 alembic check 拦截）。"""
+    missing_keys = sorted(expected_pg_extension_indexes(bind) - verified_pg_extension_indexes(bind))
+    return [_PG_EXTENSION_SPEC_BY_KEY[key] for key in missing_keys]
 
 
 def inspect_unprovable_space_defaults(bind: sa.Connection) -> dict[int, dict[str, list[dict[str, Any]]]]:

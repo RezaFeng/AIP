@@ -18,9 +18,10 @@ from app.services.memory.extractor import build_default_memory_model_resolver
 from app.services.memory.hooks import build_memory_deps, build_memory_runtime_settings, register_memory_plugins
 from app.services.memory.service import MemoryDeps
 from app.services.projects.hooks import register_project_plugins, register_project_session_digest_updater
-from app.services.providers.catalog import register_provider_governance_plugins
+from app.services.providers.catalog import register_provider_governance_plugins, register_provider_invalidation_broadcaster
 from app.services.providers.gateway import RequestContext, register_provider_lifecycle
 from app.services.runs.streaming.ag_ui import register_ag_ui_delivery_hook
+from app.services.runs.streaming.bus import notify_provider_invalidation
 from app.services.sandbox.sessions import register_sandbox_plugins
 from app.services.sessions.blackboard import register_session_blackboard_plugin
 from app.services.sessions.delegation import (
@@ -137,6 +138,7 @@ def assemble_plugins(
     register_agent_governance_plugins()
     registered.append("agent_governance")
     register_provider_governance_plugins()
+    register_provider_invalidation_broadcaster(notify_provider_invalidation)
     registered.append("provider_governance")
 
     # 2) 运行态工作区/协作/自动化插件（API / Worker 默认启用；Test 按需启用）
@@ -152,7 +154,7 @@ def assemble_plugins(
         registered.append("spaces")
         register_session_digest_updater(update_session_reply_digest)
         registered.append("space_session_digest_updater")
-        register_project_plugins()
+        register_project_plugins(max_input_bytes=effective.code_sandbox.max_input_bytes)
         registered.append("projects")
         register_project_session_digest_updater(update_session_reply_digest)
         registered.append("project_session_digest_updater")

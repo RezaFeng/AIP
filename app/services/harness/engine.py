@@ -127,6 +127,8 @@ from app.services.runs.streaming.ag_ui import AGUIEventBridge
 from app.services.runs.streaming.bus import notify_run_event
 from app.services.runs.tool_actions import (
     IDEMPOTENT_DEDUP_WINDOW_SECONDS,
+    build_reconciliation_action_item,
+    list_run_unresolved_actions,
     list_step_tool_actions,
     mark_action_waiting_approval,
     mark_dispatching_action_unknown,
@@ -688,21 +690,6 @@ def _find_tool_object(toolset: ResolvedToolset, name: str) -> Any | None:
     return None
 
 
-def _build_reconciliation_action_item(act: RunToolAction) -> dict[str, Any]:
-    return {
-        "action_id": act.id,
-        "call_id": act.tool_call_id,
-        "tool_name": act.tool_name,
-        "step_seq": int(act.step_seq),
-        "tool_version": act.tool_version,
-        "args_digest": act.args_digest,
-        "recovery": act.recovery,
-        "dispatch_epoch": int(act.dispatch_epoch or 0),
-        "dispatched_at": act.dispatched_at.isoformat() if act.dispatched_at is not None else None,
-        "external_receipt": dict(act.external_receipt) if isinstance(act.external_receipt, Mapping) else None,
-    }
-
-
 async def _pause_recovery_interrupt(
     ctx: RunExecutionContext,
     *,
@@ -947,14 +934,19 @@ async def _recover_planned_tool_step(
             retry_items.append((tc, spec, act.id, already_authorized))
         elif act.state == ToolActionState.DISPATCHING.value:
             recovery_mode = act.recovery or (spec.recovery.value if spec is not None else RecoveryPolicy.MANUAL.value)
+            live_allows_idempotent = spec is not None and spec.definition.recovery == RecoveryPolicy.IDEMPOTENT
             within_dedup_window = (
                 act.dispatched_at is not None and (now - act.dispatched_at).total_seconds() <= IDEMPOTENT_DEDUP_WINDOW_SECONDS
             )
-            if recovery_mode == RecoveryPolicy.IDEMPOTENT.value and within_dedup_window:
+            if recovery_mode == RecoveryPolicy.IDEMPOTENT.value and live_allows_idempotent and within_dedup_window:
                 idempotent_to_reopen.append(act.id)
                 retry_items.append((tc, spec, act.id, True))
             else:
-                reason = "idempotent_dedup_window_expired" if recovery_mode == RecoveryPolicy.IDEMPOTENT.value else "worker_failover_uncertain"
+                reason = (
+                    "idempotent_dedup_window_expired"
+                    if (recovery_mode == RecoveryPolicy.IDEMPOTENT.value and live_allows_idempotent)
+                    else "worker_failover_uncertain"
+                )
                 dispatching_to_unknown.append((act.id, reason))
                 unknown_actions.append(act)
         elif act.state == ToolActionState.UNKNOWN.value:
@@ -987,7 +979,7 @@ async def _recover_planned_tool_step(
             ]
         raw_payload = {
             "committed_step_id": source_step_id,
-            "actions": [_build_reconciliation_action_item(act) for act in refreshed_unknowns],
+            "actions": [build_reconciliation_action_item(act) for act in refreshed_unknowns],
         }
         return await _pause_recovery_interrupt(
             ctx,
@@ -1157,7 +1149,7 @@ async def _recover_planned_tool_step(
         if retry_unknowns:
             raw_payload = {
                 "committed_step_id": source_step_id,
-                "actions": [_build_reconciliation_action_item(act) for act in retry_unknowns],
+                "actions": [build_reconciliation_action_item(act) for act in retry_unknowns],
             }
             return await _pause_recovery_interrupt(
                 ctx,
@@ -1790,6 +1782,58 @@ async def run_loop(
 
 
 async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentRun:
+    # 0. 终态收尾硬门禁：若仍存在未核对的 DISPATCHING / UNKNOWN 操作，禁止宣告 COMPLETED，转人工核对中断
+    async with ctx.sessions() as db:
+        unresolved_actions = await list_run_unresolved_actions(
+            db,
+            tenant_id=ctx.attempt.tenant_id,
+            run_id=ctx.run_id,
+        )
+    if unresolved_actions:
+        source_step_id = str(unresolved_actions[0].committed_step_id or outcome.checkpoint_id or "")
+        raw_payload = {
+            "committed_step_id": source_step_id,
+            "actions": [build_reconciliation_action_item(act) for act in unresolved_actions],
+        }
+        pending = {"kind": InterruptKind.TOOL_RECONCILIATION.value, "committed_step_id": source_step_id, "raw_payload": raw_payload}
+        outcome.state.cursor = StepCursor(
+            phase=CursorPhase.WAITING,
+            wait_interrupt_kind=InterruptKind.TOOL_RECONCILIATION.value,
+            completion_guard_retries=outcome.state.completion_guard_retries,
+        ).to_dict()
+        signals = PostCommitSignals()
+        async with ctx.sessions.begin() as db:
+            snap = await save_step_snapshot(
+                db,
+                thread_id=ctx.thread_id,
+                run_id=ctx.run_id,
+                owner_id=ctx.run.owner_id,
+                node_name="action",
+                step_index=outcome.step_index + 1,
+                state=outcome.state,
+                lease_token=ctx.lease_token,
+                parent_checkpoint_id=outcome.checkpoint_id,
+                pending_interrupt=pending,
+                metadata=ctx.runtime_config.snapshot_metadata(),
+                tenant_id=ctx.attempt.tenant_id,
+            )
+            await persist_interrupt(
+                db,
+                ctx.run_id,
+                ctx.attempt,
+                snap.id,
+                InterruptKind.TOOL_RECONCILIATION,
+                raw_payload,
+                run_settings=ctx.settings.run,
+            )
+            paused_run = await db.get(AgentRun, ctx.run_id)
+            signals = pop_post_commit_signals(db)
+        await notify_run_event(ctx.run_id, redis_enabled=ctx.settings.run.redis_enabled)
+        if signals:
+            await flush_post_commit_signals(ctx.sessions, signals, redis_enabled=ctx.settings.run.redis_enabled)
+        assert paused_run is not None
+        return paused_run
+
     final_text = (outcome.messages[-1].text or "") if outcome.messages and isinstance(outcome.messages[-1], ModelResponse) else ""
     if not final_text.strip():
         return await finish_interrupted(

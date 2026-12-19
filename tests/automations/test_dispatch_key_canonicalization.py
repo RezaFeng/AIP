@@ -161,11 +161,21 @@ async def test_automation_manual_long_keys_80_and_128_produce_distinct_runs_and_
 
 
 @pytest.mark.anyio
-async def test_canonical_v1_slot_idempotency_webhook_payload_conflict_and_legacy_compat_removed(tmp_path: Path) -> None:
-    """阶段 5G 收口回归：规范 v1 槽位保持幂等复用与 Webhook 同投递 ID 异载荷 409；过渡期旧槽位兼容分支已彻底移除。"""
+async def test_legacy_slot_upgrade_safety_webhook_full_digest_and_drained_exit_gate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """1-P1-01 / 1-P1-02 / S-01 回归：
+    1) 升级窗口内：可证明未截断的旧槽位（手动、空间手动、Webhook、定时）必复用原派发与 Run，绝不产生第二个 Run；
+    2) 发生截断歧义的旧槽位（手动 >79 / Webhook >=100）必返回 409；
+    3) Webhook 超长载荷（相同 32,776 字节前缀、尾部字段不同）按截断前完整摘要判定，必返回 409；
+    4) 独立验证已排空环境（count_legacy_automation_dispatches == 0 且显式关闭开关）下的退出门禁。
+    """
+    from app.services.automations import dispatcher as auto_dispatcher
+
     async with v2_test_env(
         tmp_path,
-        db_name="p1-01-canonical.db",
+        db_name="p1-01-p1-02-canonical.db",
         users=(TestUserSpec(id=1, username="auto-p101-user", role=UserRole.ADMIN),),
         seed=_seed,
         seed_default_agent=True,
@@ -199,36 +209,58 @@ async def test_canonical_v1_slot_idempotency_webhook_payload_conflict_and_legacy
         webhook_path = created.json()["webhook"]["callback_path"]
         webhook_secret = created.json()["webhook_secret"]
 
-        # 1) 规范 v1 手动幂等键：同键重送复用同一派发与 Run
-        r1 = await client.post(f"/api/v2/automations/{auto_id}/trigger", headers={**headers, "Idempotency-Key": "canonical-key-31"})
+        # 1) 旧版手动短键（manual:prior-key-31）已完成释放槽位后重送同一 Idempotency-Key -> 必复用原派发与 Run
+        r1 = await client.post(f"/api/v2/automations/{auto_id}/trigger", headers={**headers, "Idempotency-Key": "prior-key-31"})
         assert r1.status_code == 202, r1.text
         first_dispatch_id = r1.json()["id"]
         first_run_id = r1.json()["run_id"]
         async with env.sessions.begin() as db:
+            await db.execute(update(AutomationDispatch).where(AutomationDispatch.id == first_dispatch_id).values(slot_key="manual:prior-key-31"))
             await db.execute(
-                update(AgentRun).where(AgentRun.id == first_run_id).values(state=RunState.COMPLETED.value, active_thread_id=None)
+                update(AgentRun)
+                .where(AgentRun.id == first_run_id)
+                .values(request_key=f"auto:{auto_id}:manual:prior-key-31", state=RunState.COMPLETED.value, active_thread_id=None)
             )
-        r2 = await client.post(f"/api/v2/automations/{auto_id}/trigger", headers={**headers, "Idempotency-Key": "canonical-key-31"})
+            assert await auto_dispatcher.count_legacy_automation_dispatches(db) == 1
+
+        r2 = await client.post(f"/api/v2/automations/{auto_id}/trigger", headers={**headers, "Idempotency-Key": "prior-key-31"})
         assert r2.status_code == 202, r2.text
         assert r2.json()["id"] == first_dispatch_id
         assert r2.json()["run_id"] == first_run_id
+        async with env.sessions() as db:
+            manual_count = len(list((await db.scalars(select(AutomationDispatch).where(AutomationDispatch.automation_id == auto_id))).all()))
+            assert manual_count == 1
 
-        # 2) Webhook 规范 v1 槽位：同投递 ID 同载荷复用，异载荷显式 409 IDEMPOTENCY_CONFLICT
+        # 2) 旧版手动超长截断键（>79 字符前缀碰撞）-> 必返回 409，绝不盲目复用或重发
+        prefix_80 = "m" * 80
+        r_long = await client.post(f"/api/v2/automations/{auto_id}/trigger", headers={**headers, "Idempotency-Key": prefix_80 + "-a"})
+        assert r_long.status_code == 202, r_long.text
+        async with env.sessions.begin() as db:
+            await db.execute(
+                update(AutomationDispatch).where(AutomationDispatch.id == r_long.json()["id"]).values(slot_key=f"manual:{prefix_80[:79]}")
+            )
+            await db.execute(
+                update(AgentRun).where(AgentRun.id == r_long.json()["run_id"]).values(state=RunState.COMPLETED.value, active_thread_id=None)
+            )
+        r_long_conflict = await client.post(f"/api/v2/automations/{auto_id}/trigger", headers={**headers, "Idempotency-Key": prefix_80 + "-b"})
+        assert r_long_conflict.status_code == 409, r_long_conflict.text
+
+        # 3) Webhook 旧版短键复用 + 同键异载荷 409 + 截断 >=100 字符 409
         wh1 = await client.post(
             webhook_path,
-            headers={"Authorization": f"Bearer {webhook_secret}", "X-Delivery-Id": "wh-canonical-01"},
+            headers={"Authorization": f"Bearer {webhook_secret}", "X-Delivery-Id": "wh-legacy-short"},
             json={"event": "order.created", "amount": 100},
         )
         assert wh1.status_code == 202, wh1.text
+        wh1_dispatch_id = wh1.json()["dispatch_id"]
         wh1_run_id = wh1.json()["run_id"]
         async with env.sessions.begin() as db:
-            await db.execute(
-                update(AgentRun).where(AgentRun.id == wh1_run_id).values(state=RunState.COMPLETED.value, active_thread_id=None)
-            )
+            await db.execute(update(AutomationDispatch).where(AutomationDispatch.id == wh1_dispatch_id).values(slot_key="webhook:wh-legacy-short"))
+            await db.execute(update(AgentRun).where(AgentRun.id == wh1_run_id).values(state=RunState.COMPLETED.value, active_thread_id=None))
 
         wh_same = await client.post(
             webhook_path,
-            headers={"Authorization": f"Bearer {webhook_secret}", "X-Delivery-Id": "wh-canonical-01"},
+            headers={"Authorization": f"Bearer {webhook_secret}", "X-Delivery-Id": "wh-legacy-short"},
             json={"event": "order.created", "amount": 100},
         )
         assert wh_same.status_code == 202, wh_same.text
@@ -237,16 +269,100 @@ async def test_canonical_v1_slot_idempotency_webhook_payload_conflict_and_legacy
 
         wh_diff = await client.post(
             webhook_path,
-            headers={"Authorization": f"Bearer {webhook_secret}", "X-Delivery-Id": "wh-canonical-01"},
+            headers={"Authorization": f"Bearer {webhook_secret}", "X-Delivery-Id": "wh-legacy-short"},
             json={"event": "order.created", "amount": 999},
         )
         assert wh_diff.status_code == 409, wh_diff.text
 
-        # 3) 确认过渡期旧槽位兼容分支已移除：非 v1: 历史槽位不再被新建请求匹配
+        prefix_100 = "t" * 100
+        wh_long = await client.post(
+            webhook_path,
+            headers={"Authorization": f"Bearer {webhook_secret}", "X-Delivery-Id": prefix_100 + "-a"},
+            json={"event": "long"},
+        )
+        assert wh_long.status_code == 202, wh_long.text
         async with env.sessions.begin() as db:
             await db.execute(
-                update(AutomationDispatch).where(AutomationDispatch.id == first_dispatch_id).values(slot_key="manual:legacy-only-row")
+                update(AutomationDispatch).where(AutomationDispatch.id == wh_long.json()["dispatch_id"]).values(slot_key=f"webhook:{prefix_100}")
             )
-        r3 = await client.post(f"/api/v2/automations/{auto_id}/trigger", headers={**headers, "Idempotency-Key": "legacy-only-row"})
-        assert r3.status_code == 202, r3.text
-        assert r3.json()["id"] != first_dispatch_id
+            await db.execute(
+                update(AgentRun).where(AgentRun.id == wh_long.json()["run_id"]).values(state=RunState.COMPLETED.value, active_thread_id=None)
+            )
+        wh_ambiguous = await client.post(
+            webhook_path,
+            headers={"Authorization": f"Bearer {webhook_secret}", "X-Delivery-Id": prefix_100 + "-b"},
+            json={"event": "long"},
+        )
+        assert wh_ambiguous.status_code == 409, wh_ambiguous.text
+
+        # 4) 1-P1-02：相同 32,776 字节前缀、仅改变末尾事件字段的超长 Webhook 载荷 -> 必按截断前完整摘要返回 409
+        long_prefix = "x" * 32776
+        wh_big_1 = await client.post(
+            webhook_path,
+            headers={"Authorization": f"Bearer {webhook_secret}", "X-Delivery-Id": "wh-big-tail-01"},
+            json={"padding": long_prefix, "tail_event": "order.paid"},
+        )
+        assert wh_big_1.status_code == 202, wh_big_1.text
+        async with env.sessions.begin() as db:
+            await db.execute(
+                update(AgentRun).where(AgentRun.id == wh_big_1.json()["run_id"]).values(state=RunState.COMPLETED.value, active_thread_id=None)
+            )
+        wh_big_same = await client.post(
+            webhook_path,
+            headers={"Authorization": f"Bearer {webhook_secret}", "X-Delivery-Id": "wh-big-tail-01"},
+            json={"padding": long_prefix, "tail_event": "order.paid"},
+        )
+        assert wh_big_same.status_code == 202 and wh_big_same.json()["deduplicated"] is True
+        assert wh_big_same.json()["run_id"] == wh_big_1.json()["run_id"]
+
+        wh_big_tail_diff = await client.post(
+            webhook_path,
+            headers={"Authorization": f"Bearer {webhook_secret}", "X-Delivery-Id": "wh-big-tail-01"},
+            json={"padding": long_prefix, "tail_event": "order.refunded"},
+        )
+        assert wh_big_tail_diff.status_code == 409, wh_big_tail_diff.text
+
+        # 5) 定时旧槽位（schedule:{iso}）与并发冲突回退复用
+        sched_identity = "2026-12-19T09:00:00+08:00"
+        sched_v1_slot, _ = derive_automation_dispatch_keys(
+            tenant_id=1,
+            automation_id=auto_id,
+            trigger_source=AutomationDispatchSource.SCHEDULE,
+            delivery_identity=sched_identity,
+        )
+        async with env.sessions.begin() as db:
+            db.add(
+                AutomationDispatch(
+                    id="disp-legacy-sched-1",
+                    tenant_id=1,
+                    automation_id=auto_id,
+                    owner_id=1,
+                    trigger_source=AutomationDispatchSource.SCHEDULE.value,
+                    slot_key=f"schedule:{sched_identity}",
+                    dispatch_state="completed",
+                    run_id=first_run_id,
+                )
+            )
+        async with env.sessions() as db:
+            matched_sched = await auto_dispatcher.resolve_existing_automation_dispatch(
+                db,
+                automation_id=auto_id,
+                trigger_source=AutomationDispatchSource.SCHEDULE,
+                delivery_identity=sched_identity,
+                slot_key=sched_v1_slot,
+            )
+            assert matched_sched is not None and matched_sched.id == "disp-legacy-sched-1"
+
+        # 6) 独立验证已排空环境：显式关闭 LEGACY_SLOT_COMPAT_ENABLED 后不再读取历史非 v1 槽位
+        monkeypatch.setattr(auto_dispatcher, "LEGACY_SLOT_COMPAT_ENABLED", False)
+        async with env.sessions() as db:
+            assert (
+                await auto_dispatcher.resolve_existing_automation_dispatch(
+                    db,
+                    automation_id=auto_id,
+                    trigger_source=AutomationDispatchSource.SCHEDULE,
+                    delivery_identity=sched_identity,
+                    slot_key=sched_v1_slot,
+                )
+                is None
+            )

@@ -345,6 +345,7 @@ async def test_four_fault_points_produce_identical_final_outcome(
                         settings=settings,
                         publish_ready=False,
                         replace_pending=True,
+                        checkpoint_id=snap.id,
                     )
                     assert len(staged) == 1
                 async with sessions.begin() as db:
@@ -444,6 +445,116 @@ async def test_four_fault_points_produce_identical_final_outcome(
     assert before_guard == normal
     assert after_deliverable == normal
     assert before_notify == normal
+
+
+@pytest.mark.anyio
+async def test_legacy_model_file_pending_superseded_by_canonical_candidate_no_duplicate_ready(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """1-P1-03：跨版本升级场景中若残留旧格式 model-file-* PENDING 交付物，恢复阶段再暂存规范 auto:{ckpt}:* 后仅晋升一份 READY 与一条事件。"""
+    from app.core.enums.artifact import ArtifactOrigin, ArtifactVisibility
+    from app.services.artifacts.store import build_publication_key, promote_pending_run_artifacts
+
+    engine = create_test_sqlite_engine(tmp_path / "stage1d-legacy-pending.db")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        await _seed_user_and_session(sessions, session_id="sess-leg", thread_id="th-leg")
+        async with sessions.begin() as db:
+            run = await create_run(
+                db,
+                1,
+                thread_id="th-leg",
+                session_id="sess-leg",
+                agent_system_prompt="",
+                agent_max_output_tokens=None,
+                input_text="跨版本恢复",
+            )
+            run.checkpoint_id = "ckpt-winning-12345"
+            run.state = RunState.COMPLETED
+            now = await db_shanghai_now(db)
+            # 1) 旧格式 model-file-* PENDING
+            db.add(
+                Artifact(
+                    id="art-legacy-pending",
+                    owner_id=1,
+                    run_id=run.id,
+                    filename="report.md",
+                    media_type="text/markdown",
+                    byte_size=32,
+                    sha256="a" * 64,
+                    storage_key="runs/legacy/report.md",
+                    source=ArtifactOrigin.GENERATED,
+                    visibility=ArtifactVisibility.DELIVERABLE.value,
+                    publication_key=build_publication_key("report.md"),
+                    state=ArtifactState.PENDING,
+                    is_deleted=0,
+                    status=1,
+                )
+            )
+            # 2) 过时候选检查点的 auto:<stale>:* PENDING
+            db.add(
+                Artifact(
+                    id="art-stale-ckpt-pending",
+                    owner_id=1,
+                    run_id=run.id,
+                    filename="stale.md",
+                    media_type="text/markdown",
+                    byte_size=16,
+                    sha256="b" * 64,
+                    storage_key="runs/stale/stale.md",
+                    source=ArtifactOrigin.GENERATED,
+                    visibility=ArtifactVisibility.DELIVERABLE.value,
+                    publication_key=build_publication_key("stale.md", checkpoint_id="ckpt-old-99999"),
+                    state=ArtifactState.PENDING,
+                    is_deleted=0,
+                    status=1,
+                )
+            )
+            # 3) 规范获胜候选检查点 auto:<winning>:* PENDING（同名 report.md）
+            db.add(
+                Artifact(
+                    id="art-canonical-pending",
+                    owner_id=1,
+                    run_id=run.id,
+                    filename="report.md",
+                    media_type="text/markdown",
+                    byte_size=32,
+                    sha256="a" * 64,
+                    storage_key="runs/canonical/report.md",
+                    source=ArtifactOrigin.GENERATED,
+                    visibility=ArtifactVisibility.DELIVERABLE.value,
+                    publication_key=build_publication_key("report.md", checkpoint_id=run.checkpoint_id, source_path="/workspace/output/report.md"),
+                    state=ArtifactState.PENDING,
+                    is_deleted=0,
+                    status=1,
+                )
+            )
+            await db.flush()
+            await promote_pending_run_artifacts(db, run, now)
+
+        async with sessions() as db:
+            ready_arts = list(
+                (await db.scalars(select(Artifact).where(Artifact.run_id == run.id, Artifact.state == ArtifactState.READY, Artifact.is_deleted == 0))).all()
+            )
+            pub_events = list(
+                (
+                    await db.scalars(
+                        select(AgentRunEvent).where(
+                            AgentRunEvent.run_id == run.id,
+                            AgentRunEvent.event_type == RunEventType.ARTIFACT_PUBLISHED,
+                        )
+                    )
+                ).all()
+            )
+            legacy_row = await db.get(Artifact, "art-legacy-pending")
+            stale_row = await db.get(Artifact, "art-stale-ckpt-pending")
+            assert [a.id for a in ready_arts] == ["art-canonical-pending"]
+            assert len(pub_events) == 1 and pub_events[0].artifact_id == "art-canonical-pending"
+            assert legacy_row is not None and legacy_row.state == ArtifactState.DELETED and legacy_row.is_deleted == 1
+            assert stale_row is not None and stale_row.state == ArtifactState.DELETED and stale_row.is_deleted == 1
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.anyio

@@ -721,6 +721,25 @@ async def release_all_project_files_on_delete(
     )
 
 
+def partition_project_files_by_mount_budget(
+    items: Sequence[ProjectFileOut],
+    max_input_bytes: int,
+) -> tuple[list[ProjectFileOut], list[ProjectFileOut]]:
+    """按与 resolve_sandbox_input_artifacts 一致的顺序与总字节预算，划分实际挂载至 /input 与超额未挂载的项目共享文件。"""
+    limit = max(0, int(max_input_bytes))
+    mounted: list[ProjectFileOut] = []
+    unmounted: list[ProjectFileOut] = []
+    running_bytes = 0
+    for item in items:
+        size = max(0, int(item.byte_size))
+        if size <= limit and running_bytes + size <= limit:
+            mounted.append(item)
+            running_bytes += size
+        else:
+            unmounted.append(item)
+    return mounted, unmounted
+
+
 async def load_project_active_artifact_ids(
     db: AsyncSession,
     project_id: str,

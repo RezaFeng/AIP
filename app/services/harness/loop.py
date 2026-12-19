@@ -1,6 +1,6 @@
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping, Sequence
-from contextlib import AsyncExitStack, suppress
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 import hashlib
@@ -48,7 +48,9 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models import Model, ModelRequestContext
+from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters, StreamedResponse
+from pydantic_ai.models.wrapper import WrapperModel
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_harness import (
     ClampOversizedMessages,
@@ -77,7 +79,7 @@ from app.core.context_budget import (
 )
 from app.core.enums.automation import AutomationApprovalPolicy
 from app.core.enums.model import ModelOutputLimitReason
-from app.core.enums.run import InterruptKind, RunExecutionPhase
+from app.core.enums.run import InterruptKind, RunExecutionPhase, ToolActionState
 from app.core.enums.tool import RecoveryPolicy, ToolApprovalMode, ToolEffect, ToolKind
 from app.core.security import ExecutionPrincipal, build_execution_principal_from_run
 from app.core.settings import AppSettings
@@ -125,6 +127,8 @@ from app.services.runs.streaming.ag_ui import AGUIEventBridge
 from app.services.runs.tool_actions import (
     PlannedToolActionInput,
     apply_action_approval_decision,
+    build_reconciliation_action_item,
+    list_run_unresolved_actions,
     prepare_planned_tool_actions,
 )
 from app.services.tools.approval import (
@@ -1030,8 +1034,43 @@ class HarnessDeps:
         return None
 
 
+class _WireBudgetEnforcingModel(WrapperModel):
+    """位于压缩（CompactionThreshold / TieredCompaction）之后、真实底层模型发包之前的出站预算装配与硬窗口守门包装器。"""
+
+    def __init__(self, wrapped: Model, *, capability: "ContextAndSteeringCapability") -> None:
+        super().__init__(wrapped)
+        self._capability = capability
+
+    async def request(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+    ) -> ModelResponse:
+        wire = await self._capability.assemble_wire_messages(messages)
+        return await self.wrapped.request(wire, model_settings, model_request_parameters)
+
+    @asynccontextmanager
+    async def request_stream(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+        run_context: AgentRunContext[Any] | None = None,
+    ) -> AsyncGenerator[StreamedResponse, None]:
+        wire = await self._capability.assemble_wire_messages(messages)
+        async with self.wrapped.request_stream(wire, model_settings, model_request_parameters, run_context) as response_stream:
+            yield response_stream
+
+
 class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
-    """工具可见性过滤、/steer 注入、跨轮思考清理、首包前重试与输出校验能力。"""
+    """工具可见性过滤、/steer 注入、跨轮思考清理、首包前重试与出站硬窗口校验能力。"""
+
+    def __init__(self) -> None:
+        self._active_deps: HarnessDeps | None = None
+
+    def get_wrapper_model(self, model: Model) -> Model:
+        return _WireBudgetEnforcingModel(model, capability=self)
 
     async def prepare_tools(self, ctx: AgentRunContext[HarnessDeps], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
         deps, specs = ctx.deps, ctx.deps.resolved_toolset.tool_specs
@@ -1052,11 +1091,12 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
 
     async def before_model_request(self, ctx: AgentRunContext[HarnessDeps], request_context: ModelRequestContext) -> ModelRequestContext:
         deps, cfg = ctx.deps, ctx.deps.run_config
+        self._active_deps = deps
         inbox_providers = iter_run_inbox_delivery_providers()
-        wire_enrichers = iter_wire_request_enrichers()
-        current_run: AgentRun | None = None
 
-        # 1) 在步骤起点冻结本步可见的 steering 与 inbox 输入集合；步内重试复用冻结集，新到输入留给下一步
+        # 1) 在步骤起点冻结本步可见的 steering 与 inbox 输入集合；步内重试复用冻结集，新到输入留给下一步。
+        # 此处保留完整历史消息交给 CompactionThreshold / TieredCompaction 完成语义摘要与文件去重，
+        # 最终出站预算装配与硬窗口守门在 _WireBudgetEnforcingModel（压缩完成后的真实发包边界）执行。
         if deps.frozen_step_number != deps.current_model_step:
             frozen_steers: list[dict[str, Any]] = []
             if deps.attempt.token:
@@ -1078,9 +1118,38 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
             deps.frozen_step_steers = frozen_steers
             deps.frozen_step_inbox = frozen_inbox
 
+        await _sync_execution_phase(deps, RunExecutionPhase.THINKING)
+        now_mono = asyncio.get_running_loop().time()
+        retry_until = now_mono + MODEL_RETRY_WINDOW_SECONDS
+        if deps.current_step_deadline is not None:
+            retry_until = min(retry_until, deps.current_step_deadline)
+        deps.current_step_retry_until = retry_until
+        return request_context
+
+    async def prepare_model_request(self, ctx: AgentRunContext[HarnessDeps], request_context: ModelRequestContext) -> ModelRequestContext:
+        deps = ctx.deps
+        self._active_deps = deps
+        if deps.fenced:
+            raise RunConflictError("运行已失去执行权，停止发起新的模型请求")
+        now_mono = asyncio.get_running_loop().time()
+        if request_context.attempt > 1 and (
+            now_mono >= deps.current_step_retry_until
+            or (deps.current_step_deadline is not None and now_mono >= deps.current_step_deadline)
+        ):
+            raise ModelRetryWindowExpired("模型重试窗口已过期")
+        return request_context
+
+    async def assemble_wire_messages(self, messages: list[ModelMessage]) -> list[ModelMessage]:
+        """在压缩完成后的最终发包边界执行 L0-L5 单遍预算装配、冻结输入渲染、legacy_enrichers 与硬窗口守门。"""
+        deps = self._active_deps
+        if deps is None:
+            return messages
+        cfg = deps.run_config
+        wire_enrichers = iter_wire_request_enrichers()
+        current_run: AgentRun | None = None
         existing_ids = frozenset(
             str(m.metadata["msg_id"])
-            for m in (*deps.state.messages, *request_context.messages)
+            for m in (*deps.state.messages, *messages)
             if isinstance(m, ModelRequest) and isinstance(m.metadata, dict) and isinstance(m.metadata.get("msg_id"), str)
         )
         tenant_scope = f"tenant:{deps.attempt.tenant_id}"
@@ -1118,15 +1187,13 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
                 )
             )
 
-        # 2) 收集支持片段协议的出站来源（如 L5 记忆），交由单遍装配器统一预算与渲染；兼容自定义出站回调
-        base_for_assembly = sanitize_messages_for_model([*request_context.messages, *deps.pending_resume_context_messages])
+        base_for_assembly = sanitize_messages_for_model([*messages, *deps.pending_resume_context_messages])
         extra_fragments: list[ContextFragment] = []
         legacy_enrichers: list[Any] = []
         if wire_enrichers:
-            if current_run is None:
-                with suppress(Exception):
-                    async with deps.sessions() as db:
-                        current_run = await db.get(AgentRun, cfg.run_id)
+            with suppress(Exception):
+                async with deps.sessions() as db:
+                    current_run = await db.get(AgentRun, cfg.run_id)
             if current_run is not None:
                 for enricher in wire_enrichers:
                     provide_fn = getattr(enricher, "provide_fragments", None)
@@ -1158,11 +1225,11 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
             visibility_scope=visibility_scope,
             existing_msg_ids=existing_ids,
             run_id=cfg.run_id,
-            trim_l3_on_wire=False,
+            enforce_window=(True if cfg.context_window is not None and int(cfg.context_window) > 0 else None),
+            trim_l3_on_wire=True,
         )
         deps.last_context_report = assembled.report
 
-        # 3) 仅记录实际送达模型的 steering/inbox ID，确保 1C 提交时只确认实际送达的输入
         delivered_steer_set = set(assembled.delivered_steer_ids)
         deps.pending_steer_ids = list(assembled.delivered_steer_ids)
         deps.pending_steer_items = [dict(item) for item in deps.frozen_step_steers if item.get("id") in delivered_steer_set]
@@ -1179,25 +1246,22 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
                         wire = list(enriched)
                 except Exception as exc:
                     logger.warning("出站请求增强回调失败 run_id={} error_type={}", cfg.run_id, type(exc).__name__)
+            if cfg.context_window is not None and int(cfg.context_window) > 0:
+                rechecked = assemble_model_request_context(
+                    base_messages=wire,
+                    system_prompt=deps.static_system_prompt,
+                    tool_definitions=deps.current_tool_definitions,
+                    context_window=cfg.context_window,
+                    max_output_tokens=cfg.max_output_tokens,
+                    visibility_scope=visibility_scope,
+                    run_id=cfg.run_id,
+                    enforce_window=True,
+                    trim_l3_on_wire=True,
+                )
+                deps.last_context_report = rechecked.report
+                wire = list(rechecked.messages)
 
-        await _sync_execution_phase(deps, RunExecutionPhase.THINKING)
-        now_mono = asyncio.get_running_loop().time()
-        retry_until = now_mono + MODEL_RETRY_WINDOW_SECONDS
-        if deps.current_step_deadline is not None:
-            retry_until = min(retry_until, deps.current_step_deadline)
-        deps.current_step_retry_until = retry_until
-        return replace(request_context, messages=_coalesce_request_metadata(wire))
-
-    async def prepare_model_request(self, ctx: AgentRunContext[HarnessDeps], request_context: ModelRequestContext) -> ModelRequestContext:
-        if ctx.deps.fenced:
-            raise RunConflictError("运行已失去执行权，停止发起新的模型请求")
-        now_mono = asyncio.get_running_loop().time()
-        if request_context.attempt > 1 and (
-            now_mono >= ctx.deps.current_step_retry_until
-            or (ctx.deps.current_step_deadline is not None and now_mono >= ctx.deps.current_step_deadline)
-        ):
-            raise ModelRetryWindowExpired("模型重试窗口已过期")
-        return request_context
+        return _coalesce_request_metadata(wire)
 
     async def on_model_request_error(self, ctx: AgentRunContext[HarnessDeps], *, request_context: ModelRequestContext, error: Exception) -> ModelResponse:
         deps = ctx.deps
@@ -2254,6 +2318,30 @@ async def run_harness_loop(
                         step_index=step_index + 1,
                         paused_interrupt=decision.paused_interrupt,
                     )
+                if decision.commit_node_name == "action":
+                    async with deps.sessions() as db:
+                        unresolved_actions = await list_run_unresolved_actions(
+                            db,
+                            tenant_id=deps.attempt.tenant_id,
+                            run_id=cfg.run_id,
+                        )
+                    unknown_actions = [act for act in unresolved_actions if act.state == ToolActionState.UNKNOWN.value]
+                    if unknown_actions:
+                        source_step_id = str(unknown_actions[0].committed_step_id or last_cp_id or "")
+                        return LoopOutcome(
+                            checkpoint_id=last_cp_id,
+                            messages=list(state.messages),
+                            state=state,
+                            step_index=step_index + 1,
+                            paused_interrupt={
+                                "kind": InterruptKind.TOOL_RECONCILIATION.value,
+                                "committed_step_id": source_step_id,
+                                "raw_payload": {
+                                    "committed_step_id": source_step_id,
+                                    "actions": [build_reconciliation_action_item(act) for act in unknown_actions],
+                                },
+                            },
+                        )
                 await _commit_step_decision(decision)
                 if decision.kind == StepDecisionKind.PROPOSE_COMPLETE and decision.guard_checked:
                     return LoopOutcome(

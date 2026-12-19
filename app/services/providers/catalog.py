@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """内网与云端供应商连接、逻辑模型目录、多槽位默认模型、引用盘点迁移与治理发布适配器领域服务（v2）。"""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import suppress
 import hashlib
 import json
 from typing import Any, Literal
@@ -1058,6 +1059,42 @@ async def get_provider_references(
     )
 
 
+ProviderInvalidationBroadcaster = Callable[..., Awaitable[None]]
+_PROVIDER_INVALIDATION_BROADCASTER: ProviderInvalidationBroadcaster | None = None
+
+
+def register_provider_invalidation_broadcaster(broadcaster: ProviderInvalidationBroadcaster | None) -> None:
+    """注册跨进程供应商失效/撤销广播回调（由 assembly 装配，保持 providers -> runs 零反向依赖）。"""
+    global _PROVIDER_INVALIDATION_BROADCASTER
+    _PROVIDER_INVALIDATION_BROADCASTER = broadcaster
+
+
+async def _invalidate_and_broadcast_provider(
+    provider_id: int,
+    *,
+    abort_active: bool,
+    reason: str,
+    revoked_version: int | None = None,
+    redis_enabled: bool = False,
+) -> None:
+    await get_provider_client_pool().invalidate_async(
+        provider_id,
+        abort_active=abort_active,
+        reason=reason,
+        revoked_version=revoked_version,
+    )
+    broadcaster = _PROVIDER_INVALIDATION_BROADCASTER
+    if broadcaster is not None:
+        with suppress(Exception):
+            await broadcaster(
+                provider_id=provider_id,
+                abort_active=abort_active,
+                reason=reason,
+                revoked_version=revoked_version,
+                redis_enabled=redis_enabled,
+            )
+
+
 async def update_provider(
     db: AsyncSession,
     provider_id: int,
@@ -1066,6 +1103,7 @@ async def update_provider(
     *,
     expected_version: int,
     actor: RequestActorContext | None = None,
+    redis_enabled: bool = False,
 ) -> ProviderOut:
     provider = await get_provider_or_404(db, provider_id)
     _require_can_mutate_asset(provider.tenant_id, actor, asset_label="推理通道")
@@ -1190,10 +1228,16 @@ async def update_provider(
         await _persist()
 
     abort_active = bool(creds_changed or provider.status == 0)
-    await get_provider_client_pool().invalidate_async(
+    reason = "credentials_revoked" if abort_active else "config_changed"
+    revoked_version: int | None = (
+        int(provider.version) if provider.status == 0 else (int(provider.version) - 1 if abort_active else None)
+    )
+    await _invalidate_and_broadcast_provider(
         provider.id,
         abort_active=abort_active,
-        reason="credentials_revoked" if abort_active else "config_changed",
+        reason=reason,
+        revoked_version=revoked_version,
+        redis_enabled=redis_enabled,
     )
     return _serialize_provider(provider, actor=actor)
 
@@ -1206,6 +1250,7 @@ async def deactivate_provider(
     *,
     expected_version: int,
     actor: RequestActorContext | None = None,
+    redis_enabled: bool = False,
 ) -> ProviderDeactivateOut:
     """单事务原子迁移全部通道下模型引用并停用供应商连接。"""
     provider = await get_provider_or_404(db, provider_id)
@@ -1272,10 +1317,12 @@ async def deactivate_provider(
     else:
         audit(db, "provider.deactivated", actor_id=actor_id, target_id=provider.id)
         await commit_catalog(db)
-    await get_provider_client_pool().invalidate_async(
+    await _invalidate_and_broadcast_provider(
         provider.id,
         abort_active=True,
         reason="provider_deactivated",
+        revoked_version=int(provider.version),
+        redis_enabled=redis_enabled,
     )
     return ProviderDeactivateOut(
         provider_id=provider.id,
@@ -1295,6 +1342,7 @@ async def delete_provider(
     *,
     expected_version: int,
     actor: RequestActorContext | None = None,
+    redis_enabled: bool = False,
 ) -> None:
     provider = await get_provider_or_404(db, provider_id)
     _require_can_mutate_asset(provider.tenant_id, actor, asset_label="推理通道")
@@ -1316,10 +1364,12 @@ async def delete_provider(
     else:
         audit(db, "provider.deleted", actor_id=actor_id, target_id=provider.id)
         await db.commit()
-    await get_provider_client_pool().invalidate_async(
+    await _invalidate_and_broadcast_provider(
         provider.id,
         abort_active=True,
         reason="provider_deleted",
+        revoked_version=int(provider.version),
+        redis_enabled=redis_enabled,
     )
 
 

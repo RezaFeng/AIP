@@ -146,6 +146,13 @@ class GatewayMemoryEmbedder:
     request_context: RequestContext
     redis_enabled: bool = False
 
+    @property
+    def embedding_key(self) -> str | None:
+        dims = self.target.embedding_dimensions
+        if dims is not None and int(dims) > 0:
+            return f"m{self.target.model_id}:d{int(dims)}"
+        return None
+
     async def embed(self, texts: Sequence[str], *, input_type: Literal["query", "document"]) -> EmbeddingBatch:
         result = await embed_texts(
             self.target,

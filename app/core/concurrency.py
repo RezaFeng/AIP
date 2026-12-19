@@ -1053,12 +1053,16 @@ CAPACITY_LOCK_ORDER_SPEC: dict[str, dict[str, str]] = {
 }
 
 
+DEFAULT_ROOT_MAX_TOTAL_ACTIONS = 200
+
+
 @dataclass(slots=True)
 class RootUsageBudgetTracker:
     """根任务累计用量与并行子动作预留/结算核算器（与执行槽、瞬时并发完全分离）。
 
-    - 累计步数、调用数与 Token 消耗跨 Attempt 持久保留；
+    - 累计步数、调用数与 Token 消耗跨 Attempt 持久保留（持久化在根 AgentRun.root_budget_state）；
     - 并行子任务/副作用动作按 action_id 先预留上限再结算；
+    - 同一 action_id 重复结算严格幂等，不重复扣减；
     - 处于 UNKNOWN 状态的动作保留待核对预留额度，直至 2D 人工核对结清。
     """
 
@@ -1066,6 +1070,7 @@ class RootUsageBudgetTracker:
     settled_actions: int = 0
     reserved_by_action: dict[str, int] = field(default_factory=dict)
     unknown_pending_by_action: dict[str, int] = field(default_factory=dict)
+    settled_by_action: dict[str, int] = field(default_factory=dict)
 
     @property
     def committed_and_reserved(self) -> int:
@@ -1079,18 +1084,77 @@ class RootUsageBudgetTracker:
         """按 action_id 幂等预留配额；超限时返回 False。"""
         if units <= 0:
             return True
-        if action_id in self.reserved_by_action or action_id in self.unknown_pending_by_action:
+        if action_id in self.reserved_by_action or action_id in self.unknown_pending_by_action or action_id in self.settled_by_action:
             return True
         if self.committed_and_reserved + units > self.max_total_actions:
             return False
-        self.reserved_by_action[action_id] = units
+        self.reserved_by_action[action_id] = int(units)
         return True
 
     def settle(self, action_id: str, *, actual_units: int, unknown: bool = False) -> None:
-        """按 action_id 结算实际消耗；若动作进入 UNKNOWN 则保留待核对额度直至核对结束。"""
+        """按 action_id 幂等结算实际消耗；若动作进入 UNKNOWN 则保留待核对额度直至核对结束。"""
+        if action_id in self.settled_by_action:
+            return
         reserved = self.reserved_by_action.pop(action_id, 0)
         if unknown:
-            self.unknown_pending_by_action[action_id] = max(reserved, max(1, actual_units))
+            self.unknown_pending_by_action[action_id] = max(reserved, max(1, int(actual_units)))
             return
         self.unknown_pending_by_action.pop(action_id, None)
-        self.settled_actions += max(0, actual_units)
+        final_units = max(0, int(actual_units))
+        self.settled_by_action[action_id] = final_units
+        self.settled_actions += final_units
+
+    def release(self, action_id: str) -> None:
+        """释放未实际发生或启动前取消的预留配额（不计入已结算消费，允许后续新动作重新申请）。"""
+        self.reserved_by_action.pop(action_id, None)
+        self.unknown_pending_by_action.pop(action_id, None)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "v": 1,
+            "max_total_actions": int(self.max_total_actions),
+            "settled_actions": int(self.settled_actions),
+            "reserved_by_action": {str(k): int(v) for k, v in self.reserved_by_action.items() if int(v) > 0},
+            "unknown_pending_by_action": {str(k): int(v) for k, v in self.unknown_pending_by_action.items() if int(v) > 0},
+            "settled_by_action": {str(k): int(v) for k, v in self.settled_by_action.items()},
+        }
+
+    @classmethod
+    def from_dict(
+        cls,
+        raw: dict[str, Any] | None,
+        *,
+        default_max_total_actions: int = DEFAULT_ROOT_MAX_TOTAL_ACTIONS,
+    ) -> "RootUsageBudgetTracker":
+        if not isinstance(raw, dict):
+            return cls(max_total_actions=max(1, int(default_max_total_actions)))
+        max_total = max(1, int(raw.get("max_total_actions") or default_max_total_actions))
+        reserved_raw = raw.get("reserved_by_action")
+        unknown_raw = raw.get("unknown_pending_by_action")
+        settled_map_raw = raw.get("settled_by_action")
+        reserved = (
+            {str(k): max(0, int(v)) for k, v in reserved_raw.items() if isinstance(k, str) and int(v) > 0}
+            if isinstance(reserved_raw, dict)
+            else {}
+        )
+        unknown_pending = (
+            {str(k): max(0, int(v)) for k, v in unknown_raw.items() if isinstance(k, str) and int(v) > 0}
+            if isinstance(unknown_raw, dict)
+            else {}
+        )
+        settled_map = (
+            {str(k): max(0, int(v)) for k, v in settled_map_raw.items() if isinstance(k, str)}
+            if isinstance(settled_map_raw, dict)
+            else {}
+        )
+        settled_total = max(
+            max(0, int(raw.get("settled_actions") or 0)),
+            sum(max(0, v) for v in settled_map.values()),
+        )
+        return cls(
+            max_total_actions=max_total,
+            settled_actions=settled_total,
+            reserved_by_action=reserved,
+            unknown_pending_by_action=unknown_pending,
+            settled_by_action=settled_map,
+        )

@@ -27,9 +27,9 @@ from app.core.enums.memory import (
     MemorySourceType,
     MemorySuppressionReason,
 )
-from app.core.tenant import tenant_scope
+from app.core.tenant import system_cross_tenant_scope, tenant_scope
 from app.models.base import shanghai_now
-from app.models.memory import MemoryEvidence, MemoryItem, MemoryJob, MemoryScope
+from app.models.memory import MemoryEvidence, MemoryItem, MemoryJob, MemoryProjection, MemoryScope
 from app.models.run import AgentRun, AgentRunMessage
 from app.services.memory.policy import resolve_run_access_plan, write_memory
 from app.services.memory.protocols import (
@@ -640,6 +640,42 @@ async def execute_memory_index_job(deps: MemoryDeps, claim: MemoryJobClaim, work
         return 0
 
 
+async def list_memory_reconcile_tenant_ids(
+    deps: MemoryDeps,
+    *,
+    after_tenant_id: int = 0,
+    limit: int = 20,
+) -> list[int]:
+    """跨租户分页发现存在记忆条目或投影的租户 ID（升序），供 Worker 周期巡检按游标轮询。"""
+    cap = max(1, min(int(limit), 100))
+    with system_cross_tenant_scope("memory_reconcile_tenants"):
+        async with deps.sessions() as db:
+            item_tenants = list(
+                (
+                    await db.scalars(
+                        select(MemoryItem.tenant_id)
+                        .where(MemoryItem.tenant_id > int(after_tenant_id), MemoryItem.is_deleted == 0)
+                        .distinct()
+                        .order_by(MemoryItem.tenant_id.asc())
+                        .limit(cap)
+                    )
+                ).all()
+            )
+            proj_tenants = list(
+                (
+                    await db.scalars(
+                        select(MemoryProjection.tenant_id)
+                        .where(MemoryProjection.tenant_id > int(after_tenant_id), MemoryProjection.is_deleted == 0)
+                        .distinct()
+                        .order_by(MemoryProjection.tenant_id.asc())
+                        .limit(cap)
+                    )
+                ).all()
+            )
+    merged = sorted({int(t) for t in (*item_tenants, *proj_tenants) if t is not None})
+    return merged[:cap]
+
+
 async def reconcile_memory_projections(
     deps: MemoryDeps,
     tenant_id: int,
@@ -698,6 +734,8 @@ async def reconcile_memory_projections(
                     after_item_id=item_cursor,
                     after_projection_id=proj_cursor,
                     chunk_size=chunk_size,
+                    scan_items=has_more_items,
+                    scan_projections=has_more_projs,
                 )
                 totals["missing"] += chunk_report.missing_count
                 totals["stale"] += chunk_report.stale_count
@@ -742,16 +780,28 @@ async def reconcile_memory_projections(
 
 
 async def rebuild_memory_index(deps: MemoryDeps, tenant_id: int, *, generation: str) -> int:
-    """为新索引代号按主键分段对账并回填生效条目投影任务（支持反复切换与幂等合并）。"""
-    report = await reconcile_memory_projections(
-        deps,
-        tenant_id,
-        generation=generation,
-        chunk_size=200,
-        max_chunks=500,
-        dry_run=False,
-    )
-    return report.enqueued_upserts + report.enqueued_deletes
+    """为新索引代号按主键分段循环对账并回填全部生效条目投影任务（不静默截断，支持反复切换与幂等合并）。"""
+    total_enqueued = 0
+    item_cursor = 0
+    proj_cursor = 0
+    while True:
+        report = await reconcile_memory_projections(
+            deps,
+            tenant_id,
+            generation=generation,
+            chunk_size=200,
+            max_chunks=50,
+            after_item_id=item_cursor,
+            after_projection_id=proj_cursor,
+            dry_run=False,
+        )
+        total_enqueued += report.enqueued_upserts + report.enqueued_deletes
+        if not report.has_more_items and not report.has_more_projections:
+            return total_enqueued
+        if report.next_item_cursor == item_cursor and report.next_projection_cursor == proj_cursor:
+            return total_enqueued
+        item_cursor = report.next_item_cursor
+        proj_cursor = report.next_projection_cursor
 
 
 async def drain_memory_jobs(deps: MemoryDeps, *, worker_id: str = "memory-drain") -> int:

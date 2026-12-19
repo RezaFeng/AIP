@@ -77,6 +77,7 @@ from app.services.runs.hooks import (
 )
 from app.services.runs.lifecycle import (
     TERMINAL_STATES,
+    RootBudgetExceededError,
     RunConflictError,
     RunNotFoundError,
     SubmissionLookupStatus,
@@ -88,7 +89,10 @@ from app.services.runs.lifecycle import (
     queue_blackboard_revision,
     queue_run_notification,
     queue_worker_wakeup,
+    release_root_budget_action,
     request_cancel_by_system,
+    reserve_root_budget_action,
+    settle_root_budget_action,
 )
 from app.services.runs.queries import load_run_user_message_and_attachments
 from app.services.runs.streaming.bus import notify_run_event, notify_worker_wakeup
@@ -339,51 +343,64 @@ async def transfer_pending_delivery_targets(
     target_session_id: str,
     target_thread_id: str | None = None,
 ) -> int:
-    """受控转交时在 delegation 串行锁与短写事务内原子迁移待投递子任务、未消费收件箱事件及目标取消纪元，阻断旧父恢复抢收。"""
+    """受控转交时在 delegation 串行锁与短写事务内原子迁移在途子任务监督归属（session_id + delivery_target_session_id）、未消费收件箱事件及目标取消纪元。"""
     now = shanghai_now(naive=True)
     await _acquire_pg_advisory_lock(db, f"delegation:{source_run_id}")
-    target_epoch = int(
-        (
-            await db.scalar(
-                select(AgentSession.cancel_epoch).where(
-                    AgentSession.id == target_session_id,
-                    AgentSession.is_deleted == 0,
-                )
-            )
-        )
-        or 0
-    )
-    child_res = await db.execute(
-        update(AgentRun)
+    target_session = await db.scalar(
+        select(AgentSession)
         .where(
-            AgentRun.parent_run_id == source_run_id,
-            AgentRun.is_deleted == 0,
-            AgentRun.state.not_in(TERMINAL_STATES),
+            AgentSession.id == target_session_id,
+            AgentSession.is_deleted == 0,
         )
-        .values(
-            delivery_target_session_id=target_session_id,
-            execution_mode=RunExecutionMode.BACKGROUND.value,
-            cancel_epoch=target_epoch,
-        )
-        .execution_options(synchronize_session=False)
+        .with_for_update()
     )
-    moved = int(child_res.rowcount or 0)
-    if target_thread_id:
-        child_ids = list(
+    target_epoch = int((target_session.cancel_epoch if target_session is not None else 0) or 0)
+
+    # 递归收集 source_run_id 下全部活跃后代子任务，避免多级子代理残留在旧会话监督树下
+    descendant_ids: list[str] = []
+    frontier = [source_run_id]
+    seen = {source_run_id}
+    for _ in range(8):
+        if not frontier:
+            break
+        batch = list(
             (
                 await db.scalars(
                     select(AgentRun.id).where(
-                        AgentRun.parent_run_id == source_run_id,
+                        AgentRun.parent_run_id.in_(frontier),
                         AgentRun.is_deleted == 0,
                     )
                 )
             ).all()
         )
-        if child_ids:
+        next_frontier = [str(rid) for rid in batch if str(rid) not in seen]
+        seen.update(next_frontier)
+        descendant_ids.extend(next_frontier)
+        frontier = next_frontier
+
+    moved = 0
+    if descendant_ids:
+        child_res = await db.execute(
+            update(AgentRun)
+            .where(
+                AgentRun.id.in_(descendant_ids),
+                AgentRun.is_deleted == 0,
+                AgentRun.state.not_in(TERMINAL_STATES),
+            )
+            .values(
+                session_id=target_session_id,
+                delivery_target_session_id=target_session_id,
+                execution_mode=RunExecutionMode.BACKGROUND.value,
+                cancel_epoch=target_epoch,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        moved = int(child_res.rowcount or 0)
+        if target_thread_id:
             await db.execute(
                 update(SessionInboxEvent)
                 .where(
-                    SessionInboxEvent.source_run_id.in_(child_ids),
+                    SessionInboxEvent.source_run_id.in_(descendant_ids),
                     SessionInboxEvent.state == INBOX_STATE_PENDING,
                     SessionInboxEvent.is_deleted == 0,
                 )
@@ -1270,6 +1287,16 @@ async def _spawn_child_run(
         delivery_target_session_id=(parent.delivery_target_session_id or parent.session_id),
         **cfg,
     )
+    budget_ok, budget_tracker = await reserve_root_budget_action(
+        db,
+        run_id=parent.id,
+        action_id=f"subagent:{run.id}",
+        units=1,
+    )
+    if not budget_ok:
+        raise RootBudgetExceededError(
+            f"根任务累计操作配额已耗尽（{budget_tracker.committed_and_reserved}/{budget_tracker.max_total_actions}），拒绝派发新子代理"
+        )
     if specialist is not None:
         is_shared_spec = specialist.owner_id != cred_actor_id
         pub_skill_ids = extract_published_agent_skill_ids(specialist) if is_shared_spec else None
@@ -1901,6 +1928,11 @@ async def _notify_waiting_session_parents(db: AsyncSession, child: AgentRun, now
 
 
 async def on_delegation_run_state_changed(db: AsyncSession, run: AgentRun, state: str, now: datetime) -> None:
+    if state in TERMINAL_STATES and run.parent_run_id is not None:
+        if state == RunState.CANCELLED and int(run.model_call_count or 0) == 0 and int(run.tool_call_count or 0) == 0:
+            await release_root_budget_action(db, run_id=run.id, action_id=f"subagent:{run.id}")
+        else:
+            await settle_root_budget_action(db, run_id=run.id, action_id=f"subagent:{run.id}", actual_units=1, unknown=False)
     if run.session_id is None and run.space_id is None:
         return
     if state in TERMINAL_STATES:
@@ -1913,6 +1945,13 @@ async def on_delegation_run_state_changed(db: AsyncSession, run: AgentRun, state
                     AgentRun.state.not_in(TERMINAL_STATES),
                     AgentRun.state != RunState.CANCEL_REQUESTED,
                 ]
+                if run.session_id is not None:
+                    cascade_conds.append(
+                        or_(
+                            AgentRun.delivery_target_session_id.is_(None),
+                            AgentRun.delivery_target_session_id == run.session_id,
+                        )
+                    )
                 cascade_children = list((await db.scalars(select(AgentRun).where(*cascade_conds))).all())
                 for child in cascade_children:
                     try:

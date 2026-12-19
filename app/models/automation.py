@@ -122,6 +122,7 @@ class AutomationDispatch(CustomBaseModel):
     session_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="关联执行的会话 ID")
     run_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="关联执行的标准 Run ID")
     webhook_payload_excerpt: Mapped[str | None] = mapped_column(Text, nullable=True, comment="Inbound Webhook 脱敏隔离后的载荷文本快照")
+    webhook_payload_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="Inbound Webhook 截断前规范化完整载荷 SHA-256 摘要")
     result_summary: Mapped[str | None] = mapped_column(String(1024), nullable=True, comment="助手最终输出摘要（用于站内收件箱快速预览）")
     broadcast_message_seq: Mapped[int | None] = mapped_column(BigInteger, nullable=True, comment="空间自动任务在群时间线关联播报的消息序号")
     is_read: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false(), comment="用户在自动化收件箱是否已读")

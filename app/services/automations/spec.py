@@ -427,6 +427,15 @@ def verify_hmac_signature(
     return hmac.compare_digest(sig.lower(), expected.lower())
 
 
+def compute_webhook_payload_digest(payload: Any) -> str:
+    """在展示截断前对完整 Webhook 载荷计算规范化 SHA-256 摘要，杜绝 32 KiB 后尾部差异被误判等价。"""
+    if isinstance(payload, str):
+        canonical = payload
+    else:
+        canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def format_webhook_payload_excerpt(payload: Any, *, max_bytes: int = MAX_WEBHOOK_EXCERPT_BYTES) -> str:
     raw = json.dumps(payload, ensure_ascii=False, indent=2) if not isinstance(payload, str) else payload
     encoded = raw.encode("utf-8")

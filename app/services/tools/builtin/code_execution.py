@@ -233,7 +233,7 @@ class CodeExecutionToolSource:
                 ToolDefinition(
                     name=_EXECUTE_PYTHON_ENTRY.model_name,
                     effect=py_effect,
-                    recovery=RecoveryPolicy.IDEMPOTENT,
+                    recovery=RecoveryPolicy.SAFE if py_effect == ToolEffect.READ else RecoveryPolicy.MANUAL,
                     display_name=_EXECUTE_PYTHON_ENTRY.display_name,
                     prompt_group=_EXECUTE_PYTHON_ENTRY.prompt_group,
                     timeout_cap=_code_sandbox_timeout_cap,
@@ -257,7 +257,7 @@ class CodeExecutionToolSource:
                         ToolDefinition(
                             name=entry.model_name,
                             effect=ToolEffect.READ if is_check else ToolEffect.WRITE,
-                            recovery=RecoveryPolicy.SAFE if is_check else RecoveryPolicy.IDEMPOTENT,
+                            recovery=RecoveryPolicy.SAFE if is_check else RecoveryPolicy.MANUAL,
                             display_name=entry.display_name,
                             prompt_group=entry.prompt_group,
                             timeout_cap=_code_sandbox_timeout_cap,

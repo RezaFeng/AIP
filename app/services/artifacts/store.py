@@ -1862,21 +1862,85 @@ async def promote_pending_run_artifacts(
     *,
     artifact_settings: ArtifactStorageSettings | None = None,
 ) -> None:
-    pending = (
-        await db.scalars(
-            select(Artifact)
-            .where(Artifact.run_id == run.id, Artifact.source == ArtifactOrigin.GENERATED, Artifact.state == ArtifactState.PENDING)
-            .order_by(Artifact.create_time, Artifact.id),
-        )
-    ).all()
+    pending = list(
+        (
+            await db.scalars(
+                select(Artifact)
+                .where(
+                    Artifact.run_id == run.id,
+                    Artifact.source == ArtifactOrigin.GENERATED,
+                    Artifact.state == ArtifactState.PENDING,
+                    Artifact.is_deleted == 0,
+                )
+                .order_by(Artifact.create_time, Artifact.id),
+            )
+        ).all()
+    )
     if not pending:
         return
     retention_days = (artifact_settings or ArtifactStorageSettings()).retention_days
     if retention_days < 1:
         raise ValueError("文件保留天数必须大于零")
+
+    ready_filenames = {
+        str(name)
+        for name in (
+            await db.scalars(
+                select(Artifact.filename).where(
+                    Artifact.run_id == run.id,
+                    Artifact.source == ArtifactOrigin.GENERATED,
+                    Artifact.state == ArtifactState.READY,
+                    Artifact.is_deleted == 0,
+                )
+            )
+        ).all()
+        if name
+    }
+
+    winning_auto_prefix = f"auto:{run.checkpoint_id[:36]}:" if run.checkpoint_id else None
+    canonical_pending: list[Artifact] = []
+    legacy_pending: list[Artifact] = []
+    superseded: list[Artifact] = []
+
+    for artifact in pending:
+        pub_key = str(artifact.publication_key or "")
+        if pub_key.startswith("auto:"):
+            if winning_auto_prefix is not None and not pub_key.startswith(winning_auto_prefix):
+                superseded.append(artifact)
+            else:
+                canonical_pending.append(artifact)
+        elif pub_key.startswith("model-file-"):
+            legacy_pending.append(artifact)
+        else:
+            canonical_pending.append(artifact)
+
+    covered_filenames = set(ready_filenames) | {str(a.filename) for a in canonical_pending if a.filename}
+    to_promote: list[Artifact] = list(canonical_pending)
+
+    # 跨版本兼容排空：旧格式 model-file-* PENDING 若已被规范 auto:/explicit: 或既有 READY 同名交付物覆盖，一律作废不重复晋升；
+    # 若无规范副本则按文件名去重保留最新一条晋升，绝不无差别晋升双份 READY 交付物。
+    legacy_by_name: dict[str, list[Artifact]] = {}
+    for artifact in legacy_pending:
+        fname = str(artifact.filename or "")
+        if fname and fname in covered_filenames:
+            superseded.append(artifact)
+        else:
+            legacy_by_name.setdefault(fname, []).append(artifact)
+    for group in legacy_by_name.values():
+        superseded.extend(group[:-1])
+        to_promote.append(group[-1])
+
+    for stale in superseded:
+        stale.state = ArtifactState.DELETED
+        stale.is_deleted = 1
+
+    if not to_promote:
+        await db.flush()
+        return
+
     expires_at = completed_at + timedelta(days=retention_days)
-    start_seq = await allocate_event_sequences(db, run.id, len(pending))
-    for offset, artifact in enumerate(pending):
+    start_seq = await allocate_event_sequences(db, run.id, len(to_promote))
+    for offset, artifact in enumerate(to_promote):
         artifact.state = ArtifactState.READY
         artifact.expires_at = expires_at
         db.add(

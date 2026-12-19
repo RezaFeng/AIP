@@ -6,7 +6,7 @@ from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from pydantic_ai.messages import ModelResponse
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -1200,7 +1200,13 @@ async def cancel_session_supervision_tree(
             await db.scalars(
                 select(AgentRun)
                 .where(
-                    AgentRun.session_id == locked_session.id,
+                    or_(
+                        AgentRun.delivery_target_session_id == locked_session.id,
+                        and_(
+                            AgentRun.delivery_target_session_id.is_(None),
+                            AgentRun.session_id == locked_session.id,
+                        ),
+                    ),
                     AgentRun.is_deleted == 0,
                     AgentRun.state.not_in(TERMINAL_STATES),
                 )
@@ -1230,6 +1236,10 @@ async def cancel_session_supervision_tree(
         is_main = target_run.parent_run_id is None
         bucket = cancelled_main_run_ids if is_main else cancelled_subagent_run_ids
         for _ in range(5):
+            if target_run.state == RunState.CANCELLED:
+                if target_run.id not in bucket:
+                    bucket.append(target_run.id)
+                break
             if target_run.state in TERMINAL_STATES:
                 break
             if target_run.state == RunState.CANCEL_REQUESTED:

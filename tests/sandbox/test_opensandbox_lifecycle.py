@@ -672,7 +672,10 @@ async def test_hibernate_recovers_stale_hibernating_and_protects_active_non_sess
             assert recovered is not None
             assert recovered.state == SandboxLeaseState.HIBERNATED
             assert recovered.sandbox_id is None
-            assert recovered.snapshot_storage_key == "keep-old-snap"
+            # 超时 HIBERNATING 统一经受守卫导出路径回收：活跃容器的最新状态已先导出并校验为新快照，且回收标记已清空
+            assert recovered.snapshot_storage_key is not None
+            assert recovered.reclaim_token is None
+            assert recovered.reclaim_started_at is None
     finally:
         await manager.aclose()
         await engine.dispose()

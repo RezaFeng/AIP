@@ -232,6 +232,34 @@ def _assert_expected_base_version(meta: dict[str, Any], expected_base_version: i
     return actual
 
 
+def sync_workspace_meta_sync(
+    workspace_dir: Path,
+    *,
+    version: int,
+    node_id: str | None = None,
+    manifest_sha256: str = "",
+    output_paths: Sequence[str] | None = None,
+) -> None:
+    """将工作区元数据与账本已确认版本、节点归属及清单摘要同步落盘。"""
+    ws_root = _ensure_workspace_root_sync(workspace_dir)
+    with _workspace_exclusive_flock(ws_root):
+        existing = read_workspace_meta_sync(ws_root)
+        resolved_outputs = (
+            sorted({str(p) for p in output_paths if isinstance(p, str)})
+            if output_paths is not None
+            else list(existing.get("output_paths") or ())
+        )
+        _write_workspace_meta_sync(
+            ws_root,
+            {
+                "version": max(0, int(version)),
+                "node_id": node_id or current_sandbox_node_id(),
+                "manifest_sha256": str(manifest_sha256 or ""),
+                "output_paths": resolved_outputs,
+            },
+        )
+
+
 def _bump_workspace_meta_after_mutation(
     ws_root: Path,
     meta: dict[str, Any],
@@ -253,7 +281,8 @@ def _bump_workspace_meta_after_mutation(
     updated = {
         "version": next_version,
         "node_id": node_id or meta.get("node_id") or current_sandbox_node_id(),
-        "manifest_sha256": str(meta.get("manifest_sha256") or ""),
+        # 未经 commit 的内容变更必须清空旧 manifest_sha256，防止旧摘要冒充新版本
+        "manifest_sha256": "",
         "output_paths": sorted(outputs),
     }
     _write_workspace_meta_sync(ws_root, updated)

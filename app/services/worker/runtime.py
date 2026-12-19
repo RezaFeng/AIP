@@ -25,7 +25,7 @@ from app.core.settings import (
 from app.core.tenant import unset_tenant_scope
 from app.db.session import create_control_plane_sessionmaker
 from app.models.run import AgentRun
-from app.services.runs.streaming.bus import WakeupChannel, WorkerWakeupSubscription
+from app.services.runs.streaming.bus import ProviderInvalidateCallback, WakeupChannel, WorkerWakeupSubscription
 from app.services.tools.registry import ToolResolver
 from app.services.worker.executor import dispatch_next_run, execute_claimed_run
 from app.services.worker.lease import BatchLeaseManager
@@ -192,6 +192,7 @@ class WorkerRuntime:
         job_specs: Sequence[JobSpec] = (),
         maintenance_tasks: Sequence[MaintenanceTask] = (),
         on_shutdown: Sequence[Callable[[], Awaitable[None]]] = (),
+        on_provider_invalidate: ProviderInvalidateCallback | None = None,
         worker_id: str | None = None,
         control_sessionmaker_factory: Callable[[], tuple[AsyncEngine, async_sessionmaker[AsyncSession]] | None] | None = None,
     ) -> None:
@@ -210,6 +211,7 @@ class WorkerRuntime:
         self._job_specs = tuple(job_specs)
         self._maintenance_tasks = tuple(maintenance_tasks)
         self._on_shutdown = tuple(on_shutdown)
+        self._on_provider_invalidate = on_provider_invalidate
         self.worker_id = worker_id or (settings.worker.instance_id.strip() or str(uuid4()))
         resolved_runtime_dir = runtime_dir if runtime_dir is not None else (Path(settings.worker.runtime_dir) if settings.worker.runtime_dir.strip() else None)
         self._paths = resolve_worker_runtime_paths(
@@ -442,6 +444,7 @@ class WorkerRuntime:
             async with WorkerWakeupSubscription(
                 redis_enabled=self._settings.run.redis_enabled,
                 on_cancel=lambda rid: (lease_manager.cancel_run(rid), None)[1],
+                on_provider_invalidate=self._on_provider_invalidate,
             ) as wakeup:
                 lease_manager.start()
                 scheduler = MaintenanceScheduler(

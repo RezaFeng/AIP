@@ -1600,13 +1600,25 @@ async def save_connection_user_secret(
                 )
             )
     else:
-        record.encrypted_user_credentials = candidate
-        record.version += 1
-        if candidate is None:
-            record.is_deleted = record.id
-            record.status = 0
-        else:
-            record.status = 1
+        prev_version = int(record.version or 1)
+        new_is_deleted = record.id if candidate is None else 0
+        new_status = 0 if candidate is None else 1
+        cas_res = await db.execute(
+            update(McpUserCredential)
+            .where(
+                McpUserCredential.id == record.id,
+                McpUserCredential.version == prev_version,
+                McpUserCredential.is_deleted == 0,
+            )
+            .values(
+                encrypted_user_credentials=candidate,
+                version=prev_version + 1,
+                is_deleted=new_is_deleted,
+                status=new_status,
+            )
+        )
+        if cas_res.rowcount != 1:
+            raise CustomException(status_code=409, error_code="CONCURRENT_MODIFICATION", detail="个人凭据已并发更新，请刷新后重试")
 
     await cancel_affected_mcp_runs(db, item, user_id=actor_id)
     audit(db, "mcp_connection.user_secret_updated", actor_id=actor_id, target_id=item.id)

@@ -36,6 +36,8 @@ _LOCAL_WAKEUP_SEQ = 0
 _LOCAL_WAKEUP_REASON_SEQS: dict[str, int] = {}
 _LOCAL_WAKEUP_LISTENERS: set[Callable[[str], None]] = set()
 _LOCAL_CANCEL_LISTENERS: set[Callable[[str], None]] = set()
+ProviderInvalidateCallback = Callable[[int, bool, str, int | None], None]
+_LOCAL_PROVIDER_INVALIDATE_LISTENERS: set[ProviderInvalidateCallback] = set()
 _BLACKBOARD_REV_TTL_SECONDS = 3600
 _LOCAL_BLACKBOARD_MAX_ENTRIES = 4096
 _LOCAL_BLACKBOARD_REVISIONS: OrderedDict[str, tuple[int, float]] = OrderedDict()
@@ -125,6 +127,44 @@ async def notify_run_cancel(run_id: str, *, redis_enabled: bool = False) -> None
             pass
 
 
+async def notify_provider_invalidation(
+    *,
+    provider_id: int,
+    abort_active: bool = False,
+    reason: str = "config_changed",
+    revoked_version: int | None = None,
+    redis_enabled: bool = False,
+) -> None:
+    """向本进程及跨进程 Worker 广播供应商凭据撤销/配置失效控制指令（进程内回调 + Redis 控制流双路径）。"""
+    pid = int(provider_id)
+    for listener in list(_LOCAL_PROVIDER_INVALIDATE_LISTENERS):
+        with suppress(Exception):
+            listener(pid, bool(abort_active), reason, revoked_version)
+    if redis_enabled:
+        fields: dict[Any, Any] = {
+            "action": "provider_invalidate",
+            "provider_id": str(pid),
+            "abort_active": "1" if abort_active else "0",
+            "reason": reason,
+            "ts": str(int(time.time() * 1000)),
+        }
+        if revoked_version is not None:
+            fields["revoked_version"] = str(int(revoked_version))
+        try:
+            redis = await get_redis_pool()
+            await asyncio.wait_for(
+                redis.xadd(
+                    WORKER_CONTROL_STREAM_KEY,
+                    fields,
+                    maxlen=_CONTROL_STREAM_MAXLEN,
+                    approximate=True,
+                ),
+                timeout=0.3,
+            )
+        except (RedisError, RuntimeError, TimeoutError, OSError):
+            pass
+
+
 def _decode_field(raw_fields: dict, name: str) -> str | None:
     raw = raw_fields.get(name.encode("ascii")) if name.encode("ascii") in raw_fields else raw_fields.get(name)
     if raw is None:
@@ -200,11 +240,13 @@ class WorkerWakeupSubscription:
         *,
         redis_enabled: bool = False,
         on_cancel: Callable[[str], None] | None = None,
+        on_provider_invalidate: ProviderInvalidateCallback | None = None,
         reconnect_base_seconds: float = _WAKEUP_RECONNECT_BASE_SECONDS,
         reconnect_max_seconds: float = _WAKEUP_RECONNECT_MAX_SECONDS,
     ) -> None:
         self._redis_enabled = redis_enabled
         self._on_cancel = on_cancel
+        self._on_provider_invalidate = on_provider_invalidate
         self._redis = None
         self._redis_cursor = "$"
         self._control_cursor = "$"
@@ -237,6 +279,44 @@ class WorkerWakeupSubscription:
         if self._on_cancel is not None and run_id:
             with suppress(Exception):
                 self._on_cancel(run_id)
+
+    def _dispatch_provider_invalidate(
+        self,
+        provider_id: int,
+        abort_active: bool,
+        reason: str,
+        revoked_version: int | None,
+    ) -> None:
+        if self._on_provider_invalidate is not None:
+            with suppress(Exception):
+                self._on_provider_invalidate(provider_id, abort_active, reason, revoked_version)
+
+    def _handle_control_fields(self, entry_id: str, fields: dict) -> None:
+        action = _decode_field(fields, "action")
+        if action == "cancel":
+            if not self._remember_control_id(entry_id):
+                return
+            run_id = _decode_field(fields, "run_id")
+            if run_id:
+                self._dispatch_cancel(run_id)
+        elif action == "provider_invalidate":
+            if not self._remember_control_id(entry_id):
+                return
+            raw_pid = _decode_field(fields, "provider_id")
+            if not raw_pid:
+                return
+            try:
+                pid = int(raw_pid)
+            except ValueError:
+                return
+            abort_active = _decode_field(fields, "abort_active") in ("1", "true", "True")
+            reason = _decode_field(fields, "reason") or "config_changed"
+            raw_rev = _decode_field(fields, "revoked_version")
+            rev_ver: int | None = None
+            if raw_rev is not None and raw_rev != "":
+                with suppress(ValueError):
+                    rev_ver = int(raw_rev)
+            self._dispatch_provider_invalidate(pid, abort_active, reason, rev_ver)
 
     def _remember_control_id(self, stream_id: str) -> bool:
         """去重记录已投递的控制流条目 ID；返回 True 表示新条目，False 表示已处理过。"""
@@ -279,16 +359,13 @@ class WorkerWakeupSubscription:
             cutoff_ms = int(time.time() * 1000) - _CONTROL_RECONNECT_BACKFILL_MS
             for raw_id, fields in reversed(ctrl_entries):
                 entry_id = _decode_stream_id(raw_id)
-                if _decode_field(fields, "action") != "cancel":
+                action = _decode_field(fields, "action")
+                if action not in ("cancel", "provider_invalidate"):
                     continue
                 entry_ts = self._extract_entry_ts_ms(entry_id, fields)
                 if entry_ts is not None and entry_ts < cutoff_ms:
                     continue
-                if not self._remember_control_id(entry_id):
-                    continue
-                run_id = _decode_field(fields, "run_id")
-                if run_id:
-                    self._dispatch_cancel(run_id)
+                self._handle_control_fields(entry_id, fields)
         self._redis = redis
         return True
 
@@ -328,10 +405,7 @@ class WorkerWakeupSubscription:
                         self._control_cursor = _decode_stream_id(entries[-1][0])
                         for raw_id, fields in entries:
                             entry_id = _decode_stream_id(raw_id)
-                            if _decode_field(fields, "action") == "cancel" and self._remember_control_id(entry_id):
-                                run_id = _decode_field(fields, "run_id")
-                                if run_id:
-                                    self._dispatch_cancel(run_id)
+                            self._handle_control_fields(entry_id, fields)
                     else:
                         self._redis_cursor = _decode_stream_id(entries[-1][0])
                         for _raw_id, fields in entries:
@@ -350,6 +424,7 @@ class WorkerWakeupSubscription:
         self._closed = False
         _LOCAL_WAKEUP_LISTENERS.add(self._notify_channels)
         _LOCAL_CANCEL_LISTENERS.add(self._dispatch_cancel)
+        _LOCAL_PROVIDER_INVALIDATE_LISTENERS.add(self._dispatch_provider_invalidate)
         if self._redis_enabled:
             with suppress(RedisError, RuntimeError, TimeoutError, OSError):
                 await self._connect_and_sync_redis()
@@ -361,6 +436,7 @@ class WorkerWakeupSubscription:
         self._closed = True
         _LOCAL_WAKEUP_LISTENERS.discard(self._notify_channels)
         _LOCAL_CANCEL_LISTENERS.discard(self._dispatch_cancel)
+        _LOCAL_PROVIDER_INVALIDATE_LISTENERS.discard(self._dispatch_provider_invalidate)
         if self._reader_task is not None:
             self._reader_task.cancel()
             with suppress(asyncio.CancelledError):

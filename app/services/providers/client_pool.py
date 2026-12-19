@@ -220,9 +220,35 @@ class ProviderClientPool:
     def __init__(self, *, client_factory: Callable[[TransportProfile], httpx.AsyncClient] | None = None) -> None:
         self._client_factory = client_factory or _build_http_client
         self._clients: dict[int, _ManagedClientEntry] = {}
-        self._signers: dict[int, tuple[str, AuthSigner]] = {}
+        self._signers: dict[int, tuple[int, str, AuthSigner]] = {}
         self._retired: list[_ManagedClientEntry] = []
+        self._revoked_upto_version: dict[int, tuple[int, str]] = {}
         self._shutting_down: bool = False
+
+    def _assert_version_not_revoked(self, provider_id: int, provider_version: int) -> None:
+        revoked = self._revoked_upto_version.get(provider_id)
+        if revoked is not None and int(provider_version) <= revoked[0]:
+            raise ClientRevokedError(provider_id, revoked[1])
+
+    def _record_revoked_version(self, provider_id: int, version: int, reason: str) -> None:
+        prev = self._revoked_upto_version.get(provider_id)
+        if prev is None or int(version) > prev[0]:
+            self._revoked_upto_version[provider_id] = (int(version), reason)
+        elif int(version) == prev[0]:
+            self._revoked_upto_version[provider_id] = (prev[0], reason)
+
+    def _highest_known_version(self, provider_id: int) -> int | None:
+        versions: list[int] = []
+        cur = self._clients.get(provider_id)
+        if cur is not None:
+            versions.append(int(cur.provider_version))
+        signer = self._signers.get(provider_id)
+        if signer is not None:
+            versions.append(int(signer[0]))
+        for entry in self._retired:
+            if entry.provider_id == provider_id:
+                versions.append(int(entry.provider_version))
+        return max(versions) if versions else None
 
     @property
     def active_entry_count(self) -> int:
@@ -278,7 +304,7 @@ class ProviderClientPool:
         finally:
             entry.closed = True
             entry.closing = False
-            if entry in self._retired:
+            if entry.active_leases == 0 and entry in self._retired:
                 self._retired.remove(entry)
         return err
 
@@ -296,12 +322,16 @@ class ProviderClientPool:
             entry.active_leases -= 1
         if entry.active_leases == 0:
             entry.zero_event.set()
-            if entry.retired and not entry.closed:
-                await self._close_entry(entry)
+            if entry.retired:
+                if not entry.closed:
+                    await self._close_entry(entry)
+                elif entry in self._retired:
+                    self._retired.remove(entry)
 
     def _acquire_entry(self, profile: TransportProfile) -> _ManagedClientEntry:
         if self._shutting_down:
             raise ClientPoolShutdownError("模型客户端连接池正在停机排空，拒绝新的借用")
+        self._assert_version_not_revoked(profile.provider_id, profile.provider_version)
         digest = profile.digest()
         existing = self._clients.get(profile.provider_id)
         if (
@@ -313,6 +343,14 @@ class ProviderClientPool:
             and not existing.client.is_closed
         ):
             return existing
+        # 防止陈旧版本覆盖已缓存的更新版本客户端
+        if (
+            existing is not None
+            and not existing.retired
+            and not existing.closed
+            and int(profile.provider_version) < int(existing.provider_version)
+        ):
+            raise ClientRevokedError(profile.provider_id, "stale_provider_version")
         # 先构造新客户端：初始化失败时保留旧状态，绝不泄漏或破坏在途连接
         client = self._client_factory(profile)
         new_entry = _ManagedClientEntry(
@@ -339,12 +377,15 @@ class ProviderClientPool:
         *,
         provider_version: int = 0,
     ) -> AuthSigner:
+        self._assert_version_not_revoked(provider_id, provider_version)
         digest = _signer_digest(provider_version, auth_type, auth_config, encrypted_credentials)
         existing = self._signers.get(provider_id)
-        if existing is not None and existing[0] == digest:
-            return existing[1]
+        if existing is not None and existing[0] == int(provider_version) and existing[1] == digest:
+            return existing[2]
+        if existing is not None and int(provider_version) < existing[0]:
+            raise ClientRevokedError(provider_id, "stale_provider_version")
         signer = build_auth_signer(auth_type, auth_config, encrypted_credentials)
-        self._signers[provider_id] = (digest, signer)
+        self._signers[provider_id] = (int(provider_version), digest, signer)
         return signer
 
     def get_openai_client(
@@ -428,6 +469,9 @@ class ProviderClientPool:
         try:
             # 清理任何因先前切换留下的零引用退役客户端（纳入 try/finally 保护，避免清理期间被取消泄漏引用计数）
             await self._close_idle_retired()
+            if entry.abort_reason is not None:
+                raise ClientRevokedError(profile.provider_id, entry.abort_reason)
+            self._assert_version_not_revoked(profile.provider_id, profile.provider_version)
             yield lease
         finally:
             await asyncio.shield(lease.release())
@@ -468,18 +512,31 @@ class ProviderClientPool:
         *,
         abort_active: bool = False,
         reason: str = "config_changed",
+        revoked_version: int | None = None,
     ) -> int:
-        """同步失效指定供应商缓存：立即阻止旧版本新借用；如 abort_active=True 则主动中止在途调用。"""
-        self._signers.pop(provider_id, None)
+        """同步失效指定供应商缓存：立即阻止旧版本新借用；如 abort_active=True 或指定 revoked_version 则单调推进撤销版本水位。"""
+        effective_revoked_ver = revoked_version
+        if abort_active and effective_revoked_ver is None:
+            effective_revoked_ver = self._highest_known_version(provider_id)
+        if effective_revoked_ver is not None:
+            self._record_revoked_version(provider_id, effective_revoked_ver, reason)
+
+        existing_signer = self._signers.get(provider_id)
+        if existing_signer is not None and (effective_revoked_ver is None or existing_signer[0] <= effective_revoked_ver):
+            self._signers.pop(provider_id, None)
+
         retired_count = 0
-        removed = self._clients.pop(provider_id, None)
+        removed = self._clients.get(provider_id)
         if removed is not None and not removed.closed:
-            self._retire_entry(removed, abort_active=abort_active, reason=reason)
-            retired_count += 1
+            if effective_revoked_ver is None or int(removed.provider_version) <= effective_revoked_ver:
+                self._clients.pop(provider_id, None)
+                self._retire_entry(removed, abort_active=abort_active, reason=reason)
+                retired_count += 1
         if abort_active:
             for entry in list(self._retired):
                 if entry.provider_id == provider_id and not entry.closed:
-                    self._retire_entry(entry, abort_active=True, reason=reason)
+                    if effective_revoked_ver is None or int(entry.provider_version) <= effective_revoked_ver:
+                        self._retire_entry(entry, abort_active=True, reason=reason)
         return retired_count
 
     async def invalidate_async(
@@ -488,14 +545,28 @@ class ProviderClientPool:
         *,
         abort_active: bool = False,
         reason: str = "config_changed",
+        revoked_version: int | None = None,
         drain_timeout_seconds: float | None = None,
     ) -> list[Exception]:
-        """异步失效指定供应商：立即阻断新借用，立即关闭零引用退役实例，并按需等待或强制关闭受影响实例。"""
-        self.invalidate(provider_id, abort_active=abort_active, reason=reason)
+        """异步失效指定供应商：立即阻断旧版本新借用，立即关闭零引用退役实例，并按需等待或强制关闭受影响实例。"""
+        self.invalidate(
+            provider_id,
+            abort_active=abort_active,
+            reason=reason,
+            revoked_version=revoked_version,
+        )
         errors = await self._close_idle_retired()
         if abort_active:
             # 凭据立即撤销：除通知回调外，立即关闭仍在途的旧客户端底层连接，确保撤销后不再继续使用旧凭证
-            targets = [e for e in list(self._retired) if e.provider_id == provider_id and not e.closed]
+            revoked = self._revoked_upto_version.get(provider_id)
+            cutoff_ver = revoked[0] if revoked is not None else revoked_version
+            targets = [
+                e
+                for e in list(self._retired)
+                if e.provider_id == provider_id
+                and not e.closed
+                and (cutoff_ver is None or int(e.provider_version) <= cutoff_ver)
+            ]
             for entry in targets:
                 err = await self._close_entry(entry)
                 if err is not None:
@@ -563,6 +634,7 @@ class ProviderClientPool:
                 if err is not None:
                     errors.append(err)
             self._retired.clear()
+            self._revoked_upto_version.clear()
         finally:
             self._shutting_down = False
         return errors

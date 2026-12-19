@@ -6,15 +6,17 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Protocol
 
+from loguru import logger
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.services.auth.identity import audit
 from app.core.context_budget import ProportionalContextBudgeter, pack_items_within_budget
 from app.core.enums.artifact import ArtifactVisibility, WorkspaceFileSource
 from app.core.enums.common import MessageRole
 from app.core.enums.run import RunExecutionMode, RunState
 from app.core.enums.tool import ToolAuthReason
-from app.core.settings import ArtifactStorageSettings
+from app.core.settings import ArtifactStorageSettings, CodeSandboxSettings
 from app.models.base import shanghai_now
 from app.models.project import Project, ProjectFile
 from app.models.provider import ModelCatalog
@@ -29,6 +31,7 @@ from app.schemas.project import ProjectFileOut
 from app.services.agents.service import register_agent_deleted_listener
 from app.services.artifacts.access import register_scoped_artifact_ids_provider
 from app.services.artifacts.store import (
+    compute_effective_latest_bytes,
     list_ready_deliverables_by_runs,
     pin_artifacts_retention,
     register_artifact_retention_provider,
@@ -39,6 +42,7 @@ from app.services.projects.files import (
     find_project_retained_artifact_ids,
     load_active_project_file_items,
     load_project_active_artifact_ids,
+    partition_project_files_by_mount_budget,
 )
 from app.services.projects.service import clear_deleted_agent_from_projects
 from app.services.projects.tool_source import (
@@ -77,6 +81,17 @@ class ProjectSessionDigestUpdater(Protocol):
 
 
 _PROJECT_SESSION_DIGEST_UPDATER: ProjectSessionDigestUpdater | None = None
+_PROJECT_MAX_INPUT_BYTES: int = CodeSandboxSettings().max_input_bytes
+
+
+def set_project_max_input_bytes(max_input_bytes: int) -> None:
+    """配置项目工作区自动归档与 /input 挂载提示共享的总字节上限（单一真相源）。"""
+    global _PROJECT_MAX_INPUT_BYTES
+    _PROJECT_MAX_INPUT_BYTES = max(0, int(max_input_bytes))
+
+
+def get_project_max_input_bytes() -> int:
+    return _PROJECT_MAX_INPUT_BYTES
 
 
 def register_project_session_digest_updater(updater: ProjectSessionDigestUpdater) -> None:
@@ -191,9 +206,14 @@ async def _project_run_context_provider(
                 if (ctime is not None and ctime > since_ts) or (utime is not None and utime > since_ts)
             }
         file_items = await load_active_project_file_items(db, run.project_id, run.owner_id)
-        delta_items = [item for item in file_items if item.id in updated_file_ids]
-        if delta_items:
-            all_delta_lines = [_format_project_file_entry(item) for item in delta_items]
+        mounted_items, unmounted_items = partition_project_files_by_mount_budget(
+            file_items,
+            get_project_max_input_bytes(),
+        )
+        mounted_delta = [item for item in mounted_items if item.id in updated_file_ids]
+        unmounted_delta = [item for item in unmounted_items if item.id in updated_file_ids]
+        if mounted_delta:
+            all_delta_lines = [_format_project_file_entry(item) for item in mounted_delta]
             selected_files, file_overflow = pack_items_within_budget(
                 all_delta_lines,
                 budget.blackboard_tokens,
@@ -204,8 +224,20 @@ async def _project_run_context_provider(
             delta_docs.append(
                 ContextDocumentItem(
                     source="project_files_delta",
-                    title="挂起/恢复期间项目工作区新增或更新的共享参考文件",
+                    title="挂起/恢复期间项目工作区新增或更新的共享参考文件（已挂载至 /input）",
                     content="\n".join(selected_files),
+                )
+            )
+        if unmounted_delta:
+            unmounted_lines = [
+                f"- {item.filename}（{item.byte_size} B，未挂载至 /input：超出沙箱挂载体积上限）"
+                for item in unmounted_delta[:16]
+            ]
+            delta_docs.append(
+                ContextDocumentItem(
+                    source="project_files_unmounted_delta",
+                    title="挂起/恢复期间未挂载至 /input 的超额项目文件",
+                    content="\n".join(unmounted_lines),
                 )
             )
         peer_lines = await _load_project_peer_active_lines(
@@ -232,37 +264,64 @@ async def _project_run_context_provider(
                 guidance="以上为挂起/恢复期间项目工作区的新增共享文件与在途任务变化，请结合最新状态继续执行。",
                 layer="L4",
                 visibility_scope=f"project:{project.id}",
-                source_version=f"delta:{len(delta_items)}",
+                source_version=f"delta:{len(mounted_delta) + len(unmounted_delta)}",
             )
         ]
 
     file_items = await load_active_project_file_items(db, run.project_id, run.owner_id)
     if not file_items:
         return []
-    all_lines = [_format_project_file_entry(item) for item in file_items]
-    lines, overflow = pack_items_within_budget(
-        all_lines,
-        budget.blackboard_tokens,
-        render_fn=lambda line: line,
+    mounted_items, unmounted_items = partition_project_files_by_mount_budget(
+        file_items,
+        get_project_max_input_bytes(),
     )
-    if overflow > 0:
-        lines.append(f"… 另有 {overflow} 个项目共享文件未展开")
+    docs: list[ContextDocumentItem] = []
     version_sig = ",".join(f"{item.id}:v{getattr(item, 'version', 1)}" for item in file_items[:16])
+    if mounted_items:
+        all_lines = [_format_project_file_entry(item) for item in mounted_items]
+        lines, overflow = pack_items_within_budget(
+            all_lines,
+            budget.blackboard_tokens,
+            render_fn=lambda line: line,
+        )
+        if overflow > 0:
+            lines.append(f"… 另有 {overflow} 个项目共享文件未展开")
+        docs.append(
+            ContextDocumentItem(
+                source="project_files",
+                title="项目工作区共享参考文件（已自动挂载至只读 /input 目录，按需使用 read_file 或代码沙箱读取）",
+                content="\n".join(lines),
+                fragment_id=f"project:{project.id}:files",
+                source_version=version_sig or "v1",
+                visibility_scope=f"project:{project.id}",
+                layer="L4",
+            )
+        )
+    if unmounted_items:
+        unmounted_lines = [
+            f"- {item.filename}（file_id={item.artifact_id}，{item.byte_size} B，未挂载至 /input：项目共享文件总大小超出沙箱挂载上限）"
+            for item in unmounted_items[:16]
+        ]
+        if len(unmounted_items) > 16:
+            unmounted_lines.append(f"… 另有 {len(unmounted_items) - 16} 个超额未挂载文件")
+        docs.append(
+            ContextDocumentItem(
+                source="project_files_unmounted",
+                title="项目工作区中因超出沙箱挂载预算而未挂载至 /input 的文件（请勿假定它们存在于 /input 目录）",
+                content="\n".join(unmounted_lines),
+                fragment_id=f"project:{project.id}:files_unmounted",
+                source_version=version_sig or "v1",
+                visibility_scope=f"project:{project.id}",
+                layer="L4",
+            )
+        )
+    if not docs:
+        return []
     return [
         RunContextContribution(
             header=f"项目工作区共享文件（{project.name}）",
-            documents=(
-                ContextDocumentItem(
-                    source="project_files",
-                    title="项目工作区共享参考文件（已自动挂载至只读 /input 目录，按需使用 read_file 或代码沙箱读取）",
-                    content="\n".join(lines),
-                    fragment_id=f"project:{project.id}:files",
-                    source_version=version_sig or "v1",
-                    visibility_scope=f"project:{project.id}",
-                    layer="L4",
-                ),
-            ),
-            guidance="以上为当前项目工作区挂载的共享参考文件索引，请按需读取具体内容，无需一次性全量展开。",
+            documents=tuple(docs),
+            guidance="以上为当前项目工作区实际挂载至 /input 的共享参考文件索引（及超额未挂载说明），请仅对已挂载文件访问 /input 路径。",
             layer="L4",
             visibility_scope=f"project:{project.id}",
             source_version=version_sig or "v1",
@@ -278,10 +337,27 @@ async def _archive_runs_deliverables(
     fallback_agent_id: int | None,
     source_type: WorkspaceFileSource,
     ordered_runs: list[AgentRun],
+    max_input_bytes: int | None = None,
 ) -> list[str]:
     deliverables_map = await list_ready_deliverables_by_runs(db, [item.id for item in ordered_runs])
     if not deliverables_map:
         return []
+
+    budget_limit = get_project_max_input_bytes() if max_input_bytes is None else max(0, int(max_input_bytes))
+    active_latest_rows = list(
+        (
+            await db.scalars(
+                select(ProjectFile).where(
+                    ProjectFile.project_id == project.id,
+                    ProjectFile.owner_id == owner_id,
+                    ProjectFile.is_latest.is_(True),
+                    ProjectFile.removed_at.is_(None),
+                    ProjectFile.is_deleted == 0,
+                )
+            )
+        ).all()
+    )
+    effective_by_filename: dict[str, int] = {row.filename: int(row.byte_size) for row in active_latest_rows}
 
     archived_filenames: list[str] = []
     archived_artifact_ids: list[str] = []
@@ -293,6 +369,26 @@ async def _archive_runs_deliverables(
             if not artifact_id:
                 continue
             filename = str(item["filename"])
+            byte_size = max(0, int(item.get("byte_size") or 0))
+            next_effective_bytes = compute_effective_latest_bytes(effective_by_filename, {filename: byte_size})
+            if next_effective_bytes > budget_limit:
+                logger.warning(
+                    "跳过超预算交付物自动归档 project_id={} run_id={} filename={} byte_size={} projected_total={} limit={}",
+                    project.id,
+                    source_run.id,
+                    filename,
+                    byte_size,
+                    next_effective_bytes,
+                    budget_limit,
+                )
+                audit(
+                    db,
+                    "project.deliverable_archive_skipped_budget",
+                    actor_id=owner_id,
+                    target_id=None,
+                    subject=project.id,
+                )
+                continue
             await archive_artifact_to_project(
                 db,
                 project_id=project.id,
@@ -300,13 +396,14 @@ async def _archive_runs_deliverables(
                 artifact_id=artifact_id,
                 filename=filename,
                 media_type=str(item.get("media_type") or "application/octet-stream"),
-                byte_size=int(item.get("byte_size") or 0),
+                byte_size=byte_size,
                 source_type=source_type,
                 producer_agent_id=source_run.agent_id if source_run.agent_id is not None else fallback_agent_id,
                 run_id=source_run.id,
                 pin_retention=False,
                 project_locked=True,
             )
+            effective_by_filename[filename] = byte_size
             archived_filenames.append(filename)
             archived_artifact_ids.append(artifact_id)
 
@@ -428,8 +525,10 @@ async def _project_run_execution_policy(db: AsyncSession, run: AgentRun) -> bool
     return None if fact is None else fact.allowed
 
 
-def register_project_plugins() -> None:
+def register_project_plugins(*, max_input_bytes: int | None = None) -> None:
     """幂等注册项目工作区域全部解耦扩展钩子（API 与 Worker 对称调用）。"""
+    if max_input_bytes is not None:
+        set_project_max_input_bytes(max_input_bytes)
     register_agent_deleted_listener(PROJECT_PLUGIN_NAME, clear_deleted_agent_from_projects)
     register_scoped_artifact_ids_provider(PROJECT_PLUGIN_NAME, _load_project_scoped_artifact_ids)
     register_artifact_retention_provider(PROJECT_PLUGIN_NAME, find_project_retained_artifact_ids)

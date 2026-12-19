@@ -158,9 +158,8 @@ def test_services_never_import_app_entrypoints_or_assembly() -> None:
     assert not violations, f"发现领域服务反向导入应用入口: {violations}"
 
 
-def test_stage5g_transitional_legacy_slot_compat_is_removed() -> None:
-    """验证阶段 1-4 过渡开关 LEGACY_SLOT_COMPAT_ENABLED 已彻底删除。"""
-    assert not hasattr(automations_dispatcher, "LEGACY_SLOT_COMPAT_ENABLED")
-    assert not hasattr(automations_dispatcher, "_LEGACY_MANUAL_UNTRUNCATED_MAX_LEN")
-    assert not hasattr(automations_dispatcher, "_LEGACY_WEBHOOK_UNTRUNCATED_MAX_LEN")
+def test_stage5g_legacy_slot_compat_guarded_by_drain_gate() -> None:
+    """验证升级期旧槽位键兼容路径由可验证排空门禁（count_legacy_automation_dispatches）显式守卫，未排空前不得静默失效。"""
+    assert getattr(automations_dispatcher, "LEGACY_SLOT_COMPAT_ENABLED", False) is True
+    assert callable(getattr(automations_dispatcher, "count_legacy_automation_dispatches", None))
     _: Any = automations_dispatcher.resolve_existing_automation_dispatch

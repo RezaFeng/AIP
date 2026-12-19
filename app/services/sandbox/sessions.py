@@ -75,6 +75,7 @@ from app.services.sandbox.storage import (
     fork_workspace_from_parent,
     read_workspace_meta_sync,
     sync_isolated_workspace_to_parent,
+    sync_workspace_meta_sync,
 )
 
 
@@ -261,6 +262,66 @@ def _extract_mounted_skill_hashes(synced_inputs: Mapping[str, Any]) -> dict[str,
             if isinstance(digest, str):
                 result[key] = digest
     return result
+
+
+def _validate_local_volume_against_ledger_sync(
+    ws_dir: Path | None,
+    *,
+    committed_ver: int,
+    recorded_node: str | None,
+    recorded_manifest: str | None,
+    cur_node: str,
+    check_manifest: bool = True,
+) -> tuple[bool, str | None, int, str]:
+    """核验本地持久卷是否满足账本已提交版本、节点亲和性与内容清单摘要，禁止凭目录非空短接放行。"""
+    if ws_dir is None:
+        if committed_ver > 0 or recorded_node:
+            return False, "缺少本地工作区卷目录", 0, ""
+        return True, None, 0, ""
+    local_meta = read_workspace_meta_sync(ws_dir)
+    local_ver = int(local_meta.get("version") or 0)
+    local_node = str(local_meta.get("node_id") or "").strip() or None
+    local_meta_manifest = str(local_meta.get("manifest_sha256") or "").strip()
+    if committed_ver <= 0 and not recorded_node and not recorded_manifest:
+        actual_manifest = local_meta_manifest
+        return True, None, local_ver, actual_manifest
+    if committed_ver > 0 and local_ver < committed_ver:
+        return (
+            False,
+            f"本地持久卷版本 v{local_ver} 落后于账本已提交版本 v{committed_ver}",
+            local_ver,
+            local_meta_manifest,
+        )
+    if recorded_node and recorded_node != cur_node and local_node != recorded_node:
+        return (
+            False,
+            f"本地持久卷节点归属不一致（账本节点={recorded_node}，本地元数据节点={local_node or 'unknown'}，当前节点={cur_node}）",
+            local_ver,
+            local_meta_manifest,
+        )
+    actual_manifest = local_meta_manifest
+    if check_manifest and recorded_manifest and local_ver == committed_ver:
+        actual_manifest, _ = compute_workspace_manifest_sync(ws_dir)
+        if actual_manifest != recorded_manifest or (local_meta_manifest and local_meta_manifest != recorded_manifest):
+            return (
+                False,
+                f"本地持久卷内容清单摘要与账本不匹配（期望={recorded_manifest[:12]}，实际={actual_manifest[:12]}）",
+                local_ver,
+                actual_manifest,
+            )
+    return True, None, local_ver, actual_manifest
+
+
+def _clear_workspace_dir_contents_sync(ws_dir: Path) -> None:
+    """在用远端快照覆盖旧本地卷前清空残留旧文件，保留目录本身。"""
+    if ws_dir.is_symlink() or not ws_dir.is_dir():
+        return
+    for entry in ws_dir.iterdir():
+        if entry.is_symlink() or entry.is_file():
+            with suppress(OSError):
+                entry.unlink(missing_ok=True)
+        elif entry.is_dir():
+            remove_tree(entry)
 
 
 def _has_workspace_files(ws_dir: Path | None) -> bool:
@@ -684,7 +745,7 @@ class SandboxSessionManager:
                 ws_dir = resolver(scope.scope_key)
                 if isinstance(ws_dir, Path):
                     meta = await asyncio.to_thread(read_workspace_meta_sync, ws_dir)
-                    local_version = max(1, int(meta.get("version") or 0))
+                    local_version = int(meta.get("version") or 0)
                     if meta.get("manifest_sha256"):
                         local_manifest = str(meta["manifest_sha256"])
                     if meta.get("node_id"):
@@ -706,7 +767,7 @@ class SandboxSessionManager:
                             state=SandboxLeaseState.HIBERNATED,
                             last_active_at=now,
                             idle_expires_at=None,
-                            workspace_version=int(local_version or 1),
+                            workspace_version=int(local_version or 0),
                             workspace_node_id=node_id,
                             workspace_manifest_sha256=local_manifest or None,
                         )
@@ -721,20 +782,24 @@ class SandboxSessionManager:
                         lease.last_active_at = now
                         lease.idle_expires_at = None
                         if local_version is not None:
-                            lease.workspace_version = max(int(lease.workspace_version or 0), int(local_version))
+                            lease.workspace_version = int(local_version)
                         if node_id is not None:
                             lease.workspace_node_id = node_id
-                        if local_manifest:
-                            lease.workspace_manifest_sha256 = local_manifest
+                        lease.workspace_manifest_sha256 = local_manifest or None
                     else:
+                        recorded_ver = int(lease.workspace_version or 0)
+                        if recorded_ver > 0 and (local_version is None or int(local_version) < recorded_ver):
+                            raise WorkspaceUnrecoverableError(
+                                f"持久化工作区 {scope.scope_key} 账本拒绝版本回退：账本版本 v{recorded_ver}，"
+                                f"本地待写入版本 v{0 if local_version is None else int(local_version)}，拒绝覆盖账本"
+                            )
                         if lease.state == SandboxLeaseState.HIBERNATED:
                             lease.last_active_at = now
                         if local_version is not None:
-                            lease.workspace_version = max(int(lease.workspace_version or 0), int(local_version))
+                            lease.workspace_version = int(local_version)
                         if node_id is not None:
                             lease.workspace_node_id = node_id
-                        if local_manifest:
-                            lease.workspace_manifest_sha256 = local_manifest
+                        lease.workspace_manifest_sha256 = local_manifest or None
                     return int(lease.id)
             except IntegrityError:
                 continue
@@ -744,40 +809,54 @@ class SandboxSessionManager:
         self,
         sessions: async_sessionmaker[AsyncSession],
         scope: SandboxScope,
-    ) -> None:
-        """校验本地持久化卷节点亲和性与恢复来源：若账本已有已提交版本但当前节点缺少本地卷且无快照，立即报不可恢复。"""
+        *,
+        allow_snapshot_restore: bool = False,
+    ) -> bool:
+        """校验本地持久化卷版本、节点亲和性与内容摘要：未通过校验且无合法恢复来源时立即报不可恢复。
+
+        返回 True 表示本地持久卷已直接满足账本契约，False 表示本地卷落后/不一致但存在远端快照可供恢复（仅 allow_snapshot_restore=True 时允许）。
+        """
         if not scope.persistent or scope.workspace_readonly:
-            return
+            return True
         if not bool(getattr(self._backend, "supports_persistent_workspace_volumes", False)):
-            return
+            return True
         resolver = getattr(self._backend, "resolve_workspace_host_dir", None)
         if not callable(resolver):
-            return
+            return True
         ws_dir = resolver(scope.scope_key)
         if not isinstance(ws_dir, Path):
-            return
+            return True
         async with sessions() as db:
             lease = await db.scalar(select(SandboxLease).where(SandboxLease.scope_key == scope.scope_key))
         if lease is None or lease.state == SandboxLeaseState.DESTROYED:
-            return
+            return True
         committed_ver = int(getattr(lease, "workspace_version", 0) or 0)
         recorded_node = getattr(lease, "workspace_node_id", None)
+        recorded_manifest = getattr(lease, "workspace_manifest_sha256", None)
         snapshot_key = lease.snapshot_storage_key
-        if committed_ver <= 0 and not recorded_node:
-            return
-        has_local_files = await asyncio.to_thread(_has_workspace_files, ws_dir)
-        local_meta = await asyncio.to_thread(read_workspace_meta_sync, ws_dir)
-        local_ver = int(local_meta.get("version") or 0)
-        if has_local_files or local_ver >= max(1, committed_ver):
-            return
-        if snapshot_key:
-            return
+        if committed_ver <= 0 and not recorded_node and not recorded_manifest:
+            return True
         cur_node = current_sandbox_node_id()
-        if committed_ver > 0 or (recorded_node and recorded_node != cur_node):
-            raise WorkspaceUnrecoverableError(
-                f"持久化工作区 {scope.scope_key} 不可恢复：账本记录版本 v{committed_ver}"
-                f"（归属节点 {recorded_node or 'unknown'}），当前节点 {cur_node} 缺少本地卷且无可用快照，拒绝以空目录覆盖旧版本"
-            )
+        # 仅在静态休眠态强制比对全量文件摘要；活跃态容器可能正在执行写入但仍严格校验版本与节点归属
+        check_manifest = lease.state == SandboxLeaseState.HIBERNATED
+        valid, reason, _local_ver, _local_manifest = await asyncio.to_thread(
+            _validate_local_volume_against_ledger_sync,
+            ws_dir,
+            committed_ver=committed_ver,
+            recorded_node=recorded_node,
+            recorded_manifest=recorded_manifest,
+            cur_node=cur_node,
+            check_manifest=check_manifest,
+        )
+        if valid:
+            return True
+        if allow_snapshot_restore and snapshot_key:
+            return False
+        raise WorkspaceUnrecoverableError(
+            f"持久化工作区 {scope.scope_key} 不可恢复：{reason or '本地卷与账本不一致'}"
+            f"（账本版本 v{committed_ver}，归属节点 {recorded_node or 'unknown'}，当前节点 {cur_node}），"
+            "拒绝使用过期本地目录或空目录覆盖已提交版本"
+        )
 
     async def ensure_isolated_workspace_forked(
         self,
@@ -1029,8 +1108,22 @@ class SandboxSessionManager:
                         lease = await db.scalar(select(SandboxLease).where(SandboxLease.scope_key == scope.scope_key))
                     if lease is not None and lease.state == SandboxLeaseState.HIBERNATING:
                         stale_before = shanghai_now(naive=True) - timedelta(seconds=_HIBERNATING_STALE_SECONDS)
-                        if lease.update_time is not None and lease.update_time <= stale_before:
-                            break
+                        reclaim_ts = lease.reclaim_started_at or lease.update_time
+                        if reclaim_ts is not None and reclaim_ts <= stale_before:
+                            recovery_outcome = await _hibernate_single_lease(
+                                sessions,
+                                lease_id=lease.id,
+                                backend=self._backend,
+                                settings=active_settings,
+                                exclude_run_id=run.id,
+                                allow_stale_hibernating_before=stale_before,
+                            )
+                            if recovery_outcome == "export_failed":
+                                raise SandboxExecutionError(
+                                    RunCallFailure.REMOTE_ERROR,
+                                    "会话沙箱超时休眠快照保存失败，已保留原实例以防数据丢失，请稍后重试",
+                                )
+                            continue
                         if time.monotonic() < wait_deadline:
                             await asyncio.sleep(0.15)
                             continue
@@ -1083,8 +1176,13 @@ class SandboxSessionManager:
                 if instance is None:
                     synced_inputs = _skill_mount_entries(desired_skill_mounts) if native_skill_mounts else {}
                     resource_spec: SandboxResourceSpec = effective_mount_plan.resource_spec
+                    local_volume_valid = True
                     if persistent_ws_volumes and scope.persistent and not scope.workspace_readonly:
-                        await self.verify_persistent_volume_recoverable(sessions, scope)
+                        local_volume_valid = await self.verify_persistent_volume_recoverable(
+                            sessions,
+                            scope,
+                            allow_snapshot_restore=True,
+                        )
                     if scope.parent_scope_key and persistent_ws_volumes:
                         await self.ensure_isolated_workspace_forked(scope, active_settings)
                     elif (
@@ -1120,6 +1218,7 @@ class SandboxSessionManager:
                     )
                     created_instance: SandboxInstance | None = None
                     migrated_legacy_snapshot = False
+                    restored_local_manifest: str | None = None
                     activated = False
                     try:
                         # 阶段 2：在 DB 事务外按统一 MountPlan + ProvisioningIdentity 创建计算实例
@@ -1151,11 +1250,20 @@ class SandboxSessionManager:
                                 logger.warning("重建沙箱恢复工作区失败 scope={} err={}", scope.scope_key, type(exc).__name__)
                         elif snapshot_key:
                             ws_host_dir = getattr(created_instance, "workspace_dir", None)
-                            need_restore = (not persistent_ws_volumes) or (
-                                not await asyncio.to_thread(_has_workspace_files, ws_host_dir if isinstance(ws_host_dir, Path) else None)
+                            need_restore = (
+                                (not persistent_ws_volumes)
+                                or (not local_volume_valid)
+                                or (
+                                    not await asyncio.to_thread(
+                                        _has_workspace_files,
+                                        ws_host_dir if isinstance(ws_host_dir, Path) else None,
+                                    )
+                                )
                             )
                             if need_restore:
                                 try:
+                                    if persistent_ws_volumes and isinstance(ws_host_dir, Path):
+                                        await asyncio.to_thread(_clear_workspace_dir_contents_sync, ws_host_dir)
                                     await _restore_workspace_snapshot_blob(
                                         created_instance,
                                         snapshot_key=snapshot_key,
@@ -1163,6 +1271,21 @@ class SandboxSessionManager:
                                         max_bytes=max(MAX_WORKSPACE_BYTES, active_settings.code_sandbox.workspace_max_bytes),
                                         settings=active_settings,
                                     )
+                                    if persistent_ws_volumes and isinstance(ws_host_dir, Path):
+                                        restored_manifest, restored_outputs = await asyncio.to_thread(
+                                            compute_workspace_manifest_sync,
+                                            ws_host_dir,
+                                        )
+                                        restored_ver = max(1, int(getattr(lease, "workspace_version", 0) or 0))
+                                        await asyncio.to_thread(
+                                            sync_workspace_meta_sync,
+                                            ws_host_dir,
+                                            version=restored_ver,
+                                            node_id=current_sandbox_node_id(),
+                                            manifest_sha256=restored_manifest,
+                                            output_paths=restored_outputs,
+                                        )
+                                        restored_local_manifest = restored_manifest
                                     migrated_legacy_snapshot = persistent_ws_volumes
                                 except Exception as exc:
                                     logger.warning("恢复工作区快照失败，保留旧快照并中止激活 scope={} err={}", scope.scope_key, type(exc).__name__)
@@ -1228,6 +1351,8 @@ class SandboxSessionManager:
                                     lease_row.snapshot_bytes = 0
                                     if persistent_ws_volumes:
                                         lease_row.workspace_node_id = current_sandbox_node_id()
+                                        if restored_local_manifest:
+                                            lease_row.workspace_manifest_sha256 = restored_local_manifest
                         except Exception as exc:
                             logger.warning(
                                 "激活后清理旧快照元数据失败（已保留生效实例） lease_id={} err={}",
@@ -1984,23 +2109,33 @@ async def _hibernate_single_lease(
     backend: SandboxBackend,
     settings: AppSettings,
     require_expired_before: datetime | None = None,
+    allow_stale_hibernating_before: datetime | None = None,
     exclude_run_id: str | None = None,
     instance_hint: SandboxInstance | None = None,
 ) -> Literal["hibernated", "destroyed", "skipped_busy", "export_failed", "skipped"]:
-    # 原子 CAS 抢占 ACTIVE -> HIBERNATING + 条件回收权 reclaim_token，休眠前必须校验数据版本与摘要后再释放计算资源
+    """单一受守卫休眠与超时 HIBERNATING 接管结算路径：先取 reclaim_token 校验可恢复性，再释放计算实例并 CAS 结算。"""
     claimed_scope: str | None = None
     claimed_persistent = False
     claimed_sandbox_id: str | None = None
     claimed_generation = 0
     claimed_workspace_version = 0
+    claimed_workspace_node: str | None = None
+    claimed_workspace_manifest: str | None = None
     old_snapshot_key: str | None = None
     reclaim_tok = uuid4().hex
     claim_now = shanghai_now(naive=True)
     async with sessions.begin() as db:
         row = await db.scalar(select(SandboxLease).where(SandboxLease.id == lease_id).with_for_update())
-        if row is None or row.state != SandboxLeaseState.ACTIVE:
+        if row is None:
             return "skipped"
-        if require_expired_before is not None and (row.idle_expires_at is None or row.idle_expires_at > require_expired_before):
+        if row.state == SandboxLeaseState.ACTIVE:
+            if require_expired_before is not None and (row.idle_expires_at is None or row.idle_expires_at > require_expired_before):
+                return "skipped"
+        elif allow_stale_hibernating_before is not None and row.state == SandboxLeaseState.HIBERNATING:
+            reclaim_ts = row.reclaim_started_at or row.update_time
+            if reclaim_ts is None or reclaim_ts > allow_stale_hibernating_before:
+                return "skipped"
+        else:
             return "skipped"
         if await _is_lease_busy(db, row, exclude_run_id=exclude_run_id):
             return "skipped_busy"
@@ -2012,6 +2147,8 @@ async def _hibernate_single_lease(
         claimed_sandbox_id = row.sandbox_id
         claimed_generation = int(row.provisioning_generation or 0)
         claimed_workspace_version = int(row.workspace_version or 0)
+        claimed_workspace_node = getattr(row, "workspace_node_id", None)
+        claimed_workspace_manifest = getattr(row, "workspace_manifest_sha256", None)
         old_snapshot_key = row.snapshot_storage_key
 
     new_snapshot_key: str | None = None
@@ -2019,6 +2156,7 @@ async def _hibernate_single_lease(
     new_snapshot_bytes = 0
     verified_version: int | None = None
     verified_manifest_sha: str | None = None
+    verified_node_id: str | None = None
     export_failed = False
     persistent_ws_volumes = bool(getattr(backend, "supports_persistent_workspace_volumes", False))
     if claimed_sandbox_id:
@@ -2052,6 +2190,9 @@ async def _hibernate_single_lease(
                         )
                         verified_version = max(1, claimed_workspace_version + 1)
                         verified_manifest_sha = new_snapshot_sha
+                    elif claimed_workspace_version > 0 and not old_snapshot_key:
+                        # 账本存在历史版本且无可用旧快照，但导出为空，无法证明持久数据可恢复，拒绝销毁唯一实例
+                        raise WorkspaceUnrecoverableError("休眠导出快照为空且无可用历史快照，拒绝销毁计算实例")
                 except Exception as exc:
                     export_failed = True
                     if new_snapshot_key:
@@ -2073,20 +2214,37 @@ async def _hibernate_single_lease(
                 resolver = getattr(backend, "resolve_workspace_host_dir", None)
                 ws_dir = resolver(claimed_scope) if (claimed_scope and callable(resolver)) else None
                 if isinstance(ws_dir, Path):
-                    local_meta = await asyncio.to_thread(read_workspace_meta_sync, ws_dir)
-                    local_ver = int(local_meta.get("version") or 0)
-                    has_files = await asyncio.to_thread(_has_workspace_files, ws_dir)
-                    if claimed_workspace_version > 0 and not has_files and local_ver < claimed_workspace_version:
+                    cur_node = current_sandbox_node_id()
+                    valid, reason, local_ver, _local_manifest = await asyncio.to_thread(
+                        _validate_local_volume_against_ledger_sync,
+                        ws_dir,
+                        committed_ver=claimed_workspace_version,
+                        recorded_node=claimed_workspace_node,
+                        recorded_manifest=claimed_workspace_manifest,
+                        cur_node=cur_node,
+                        check_manifest=False,
+                    )
+                    if not valid:
                         export_failed = True
                         logger.warning(
-                            "休眠前校验本地持久卷版本失败（期望>=v{} 实际=v{}），保留计算实例 scope={}",
-                            claimed_workspace_version,
-                            local_ver,
+                            "休眠前校验本地持久卷失败（{}），保留计算实例 scope={}",
+                            reason,
                             claimed_scope,
                         )
                     else:
-                        verified_manifest_sha, _ = await asyncio.to_thread(compute_workspace_manifest_sync, ws_dir)
-                        verified_version = max(claimed_workspace_version, local_ver)
+                        verified_manifest_sha, verified_outputs = await asyncio.to_thread(compute_workspace_manifest_sync, ws_dir)
+                        has_files = await asyncio.to_thread(_has_workspace_files, ws_dir)
+                        verified_version = local_ver if local_ver > 0 else (1 if has_files else claimed_workspace_version)
+                        verified_node_id = cur_node
+                        if verified_version > 0:
+                            await asyncio.to_thread(
+                                sync_workspace_meta_sync,
+                                ws_dir,
+                                version=verified_version,
+                                node_id=cur_node,
+                                manifest_sha256=verified_manifest_sha,
+                                output_paths=verified_outputs,
+                            )
             if export_failed:
                 await _close_client_if_supported(inst)
             else:
@@ -2131,10 +2289,12 @@ async def _hibernate_single_lease(
                 row.snapshot_storage_key = new_snapshot_key
                 row.snapshot_sha256 = new_snapshot_sha
                 row.snapshot_bytes = new_snapshot_bytes
-            if verified_version is not None:
-                row.workspace_version = max(int(row.workspace_version or 0), verified_version)
-            if verified_manifest_sha:
-                row.workspace_manifest_sha256 = verified_manifest_sha
+            if verified_version is not None and verified_version >= int(row.workspace_version or 0):
+                row.workspace_version = verified_version
+                if verified_manifest_sha:
+                    row.workspace_manifest_sha256 = verified_manifest_sha
+                if verified_node_id:
+                    row.workspace_node_id = verified_node_id
     if cas_lost:
         if new_snapshot_key:
             with suppress(Exception):
@@ -2166,15 +2326,16 @@ async def hibernate_expired_sandboxes(
     counts = {"hibernated": 0, "destroyed": 0, "skipped_busy": 0, "recovered_hibernating": 0, "export_failed": 0}
     with system_cross_tenant_scope("sandbox_hibernate"):
         async with sessions() as db:
+            stale_ts_col = func.coalesce(SandboxLease.reclaim_started_at, SandboxLease.update_time)
             stale_hibernating_ids = list(
                 (
                     await db.scalars(
                         select(SandboxLease.id)
                         .where(
                             SandboxLease.state == SandboxLeaseState.HIBERNATING,
-                            SandboxLease.update_time <= stale_hibernating_before,
+                            stale_ts_col <= stale_hibernating_before,
                         )
-                        .order_by(SandboxLease.update_time)
+                        .order_by(stale_ts_col)
                         .limit(limit)
                     )
                 ).all()
@@ -2194,33 +2355,19 @@ async def hibernate_expired_sandboxes(
                 ).all()
             )
 
-        # 自愈回收上次 Worker 崩溃遗留的超时 HIBERNATING 租约
+        # 统一经由 _hibernate_single_lease 接管超时 HIBERNATING 租约：导出并核验可恢复性后再销毁实例与 CAS 结算
         for lease_id in stale_hibernating_ids:
-            stale_sandbox_id: str | None = None
-            stale_persistent = False
-            async with sessions.begin() as db:
-                row = await db.scalar(select(SandboxLease).where(SandboxLease.id == lease_id).with_for_update())
-                if row is None or row.state != SandboxLeaseState.HIBERNATING or row.update_time > stale_hibernating_before:
-                    continue
-                stale_sandbox_id = row.sandbox_id
-                stale_persistent = _is_persistent_scope_key(row.scope_key, row.session_id)
-            if stale_sandbox_id:
-                inst = None
-                with suppress(Exception):
-                    inst = await backend.connect_session_sandbox(stale_sandbox_id)
-                if inst is not None:
-                    with suppress(Exception):
-                        await inst.destroy()
-            target_state = SandboxLeaseState.HIBERNATED if stale_persistent else SandboxLeaseState.DESTROYED
-            async with sessions.begin() as db:
-                row = await db.scalar(select(SandboxLease).where(SandboxLease.id == lease_id).with_for_update())
-                if row is None or row.state != SandboxLeaseState.HIBERNATING:
-                    continue
-                row.state = target_state
-                row.sandbox_id = None
-                row.synced_inputs = None
-                row.idle_expires_at = None
-            counts["recovered_hibernating"] += 1
+            outcome = await _hibernate_single_lease(
+                sessions,
+                lease_id=lease_id,
+                backend=backend,
+                settings=settings,
+                allow_stale_hibernating_before=stale_hibernating_before,
+            )
+            if outcome in ("hibernated", "destroyed"):
+                counts["recovered_hibernating"] += 1
+            elif outcome != "skipped":
+                counts[outcome] += 1
 
         for lease_id in candidate_ids:
             outcome = await _hibernate_single_lease(

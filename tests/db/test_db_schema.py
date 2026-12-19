@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
-"""数据库迁移与模型结构一致性测试：验证全量迁移链（001..015）升级、降级往返与零漂移。"""
+"""数据库迁移与模型结构一致性测试：验证全量迁移链（001..019）线性无分叉、升级降级往返与零漂移。"""
 
 from pathlib import Path
 import sqlite3
 
+from alembic.config import Config
+from alembic.script import ScriptDirectory
 import pytest
 import sqlalchemy as sa
 
@@ -36,7 +38,18 @@ def test_single_initial_migration_roundtrip_and_zero_drift(tmp_path: Path) -> No
         "013_normalize_snapshot_pending_interrupt_sql_null.py",
         "014_repair_rls_missed_backfills_and_pg_comments.py",
         "015_add_run_tool_action_ledger.py",
+        "016_sandbox_workspace_version_and_affinity.py",
+        "017_sandbox_provisioning_identity_and_reclaim.py",
+        "018_stage4c_cancel_epoch_and_task_relations.py",
+        "019_webhook_payload_digest_and_root_budget.py",
     ], f"迁移文件列表不匹配: {version_files}"
+
+    alembic_cfg = Config(str(REPO_ROOT / "alembic.ini"))
+    script_dir = ScriptDirectory.from_config(alembic_cfg)
+    heads = script_dir.get_heads()
+    assert heads == ["019"], f"迁移链应为单一 head ['019']，实际: {heads}"
+    revisions = [rev.revision for rev in reversed(list(script_dir.walk_revisions("base", "heads")))]
+    assert revisions == [f"{idx:03d}" for idx in range(1, 20)], f"迁移链存在缺口或分叉: {revisions}"
 
     db_path = tmp_path / "schema-001-roundtrip.db"
 

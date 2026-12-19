@@ -53,6 +53,7 @@ from app.services.automations.service import (
 )
 from app.services.automations.spec import (
     compute_next_run_at,
+    compute_webhook_payload_digest,
     format_webhook_payload_excerpt,
     verify_bearer_token,
     verify_hmac_signature,
@@ -91,6 +92,10 @@ from app.services.automations.tool_source import (
 )
 
 AUTOMATION_PLUGIN_NAME = "automations"
+# 有界升级窗口旧槽位兼容开关（退出判据：超过 dispatch_retention_days 保留期且 count_legacy_automation_dispatches(db) == 0 后方可关闭）
+LEGACY_SLOT_COMPAT_ENABLED = True
+_LEGACY_MANUAL_UNTRUNCATED_MAX_LEN = 79  # len("auto:") + 36 + len(":manual:") == 49; 128 - 49 == 79
+_LEGACY_WEBHOOK_UNTRUNCATED_MAX_LEN = 100  # 升级前 webhook 槽位为 f"webhook:{delivery[:100]}"
 
 
 @dataclass(frozen=True)
@@ -208,6 +213,36 @@ def derive_automation_dispatch_keys(
     return f"v1:{trigger_source.value}:{slot_digest}", f"auto:v1:{run_digest}"
 
 
+async def count_legacy_automation_dispatches(db: AsyncSession) -> int:
+    """统计仍存留的非 v1 历史槽位派发记录数（供升级窗口退出门禁核查）。"""
+    cnt = await db.scalar(
+        select(func.count(AutomationDispatch.id)).where(
+            AutomationDispatch.is_deleted == 0,
+            ~AutomationDispatch.slot_key.like("v1:%"),
+        )
+    )
+    return int(cnt or 0)
+
+
+def _assert_webhook_payload_matches(
+    existing: AutomationDispatch,
+    *,
+    expected_webhook_sha256: str | None,
+    expected_webhook_excerpt: str | None,
+) -> None:
+    """按完整载荷 SHA-256 摘要校验 Webhook 幂等一致性；仅对无摘要的 019 前历史行回退比较展示摘录。"""
+    if existing.webhook_payload_sha256 is not None:
+        matched = existing.webhook_payload_sha256 == expected_webhook_sha256
+    else:
+        matched = existing.webhook_payload_excerpt == expected_webhook_excerpt
+    if not matched:
+        raise CustomException(
+            status_code=409,
+            error_code="IDEMPOTENCY_CONFLICT",
+            detail="同一 Webhook 投递 ID 的载荷与首次派发不一致",
+        )
+
+
 async def resolve_existing_automation_dispatch(
     db: AsyncSession,
     *,
@@ -217,25 +252,102 @@ async def resolve_existing_automation_dispatch(
     slot_key: str,
     has_explicit_delivery_id: bool = True,
     expected_webhook_excerpt: str | None = None,
+    expected_webhook_sha256: str | None = None,
 ) -> AutomationDispatch | None:
-    """按规范 v1 幂等槽位查找既有自动化派发；Webhook 同投递 ID 异载荷显式抛出 409。"""
-    del delivery_identity
+    """按规范 v1 槽位查找既有派发，并在有界升级窗口内安全识别可证明等价的旧槽位：
+    - 新写入恒使用 v1 摘要槽位；
+    - 完整未截断旧槽位复用原派发与原 Run；
+    - 发生截断歧义的旧槽位显式抛出 409，绝不盲目复用或重发；
+    - Webhook 同投递 ID 异载荷按完整内容摘要（截断前）显式抛出 409。
+    """
     existing = await db.scalar(
         select(AutomationDispatch).where(
             AutomationDispatch.automation_id == automation_id,
             AutomationDispatch.slot_key == slot_key,
         )
     )
-    if existing is None:
-        return None
-    if trigger_source == AutomationDispatchSource.WEBHOOK and has_explicit_delivery_id:
-        if existing.webhook_payload_excerpt != expected_webhook_excerpt:
-            raise CustomException(
-                status_code=409,
-                error_code="IDEMPOTENCY_CONFLICT",
-                detail="同一 Webhook 投递 ID 的载荷与首次派发不一致",
+    if existing is not None:
+        if trigger_source == AutomationDispatchSource.WEBHOOK and has_explicit_delivery_id:
+            _assert_webhook_payload_matches(
+                existing,
+                expected_webhook_sha256=expected_webhook_sha256,
+                expected_webhook_excerpt=expected_webhook_excerpt,
             )
-    return existing
+        return existing
+
+    if not LEGACY_SLOT_COMPAT_ENABLED:
+        return None
+
+    if trigger_source == AutomationDispatchSource.MANUAL:
+        if len(delivery_identity) <= _LEGACY_MANUAL_UNTRUNCATED_MAX_LEN:
+            legacy_slot = f"manual:{delivery_identity}"
+            legacy = await db.scalar(
+                select(AutomationDispatch).where(
+                    AutomationDispatch.automation_id == automation_id,
+                    AutomationDispatch.slot_key == legacy_slot,
+                )
+            )
+            if legacy is not None:
+                return legacy
+        else:
+            truncated_candidates = {
+                f"manual:{delivery_identity}"[:128],
+                f"manual:{delivery_identity[:_LEGACY_MANUAL_UNTRUNCATED_MAX_LEN]}",
+            }
+            ambiguous = await db.scalar(
+                select(AutomationDispatch.id).where(
+                    AutomationDispatch.automation_id == automation_id,
+                    AutomationDispatch.slot_key.in_(truncated_candidates),
+                )
+            )
+            if ambiguous is not None:
+                raise CustomException(
+                    status_code=409,
+                    error_code="IDEMPOTENCY_CONFLICT",
+                    detail="存在无法证明等价的历史截断手动幂等键，请更换新的 Idempotency-Key 后重试",
+                )
+    elif trigger_source == AutomationDispatchSource.WEBHOOK and has_explicit_delivery_id:
+        if len(delivery_identity) < _LEGACY_WEBHOOK_UNTRUNCATED_MAX_LEN:
+            legacy_slot = f"webhook:{delivery_identity}"
+            legacy = await db.scalar(
+                select(AutomationDispatch).where(
+                    AutomationDispatch.automation_id == automation_id,
+                    AutomationDispatch.slot_key == legacy_slot,
+                )
+            )
+            if legacy is not None:
+                _assert_webhook_payload_matches(
+                    legacy,
+                    expected_webhook_sha256=expected_webhook_sha256,
+                    expected_webhook_excerpt=expected_webhook_excerpt,
+                )
+                return legacy
+        else:
+            truncated_slot = f"webhook:{delivery_identity[:_LEGACY_WEBHOOK_UNTRUNCATED_MAX_LEN]}"
+            ambiguous = await db.scalar(
+                select(AutomationDispatch.id).where(
+                    AutomationDispatch.automation_id == automation_id,
+                    AutomationDispatch.slot_key == truncated_slot,
+                )
+            )
+            if ambiguous is not None:
+                raise CustomException(
+                    status_code=409,
+                    error_code="IDEMPOTENCY_CONFLICT",
+                    detail="存在无法证明等价的历史截断 Webhook 投递 ID，请使用新投递 ID 重试",
+                )
+    elif trigger_source == AutomationDispatchSource.SCHEDULE:
+        legacy_slot = f"schedule:{delivery_identity}"
+        legacy = await db.scalar(
+            select(AutomationDispatch).where(
+                AutomationDispatch.automation_id == automation_id,
+                AutomationDispatch.slot_key == legacy_slot,
+            )
+        )
+        if legacy is not None:
+            return legacy
+
+    return None
 
 
 async def _launch_dispatch_run(
@@ -249,6 +361,7 @@ async def _launch_dispatch_run(
     scheduled_at: datetime | None,
     prompt_text: str,
     webhook_payload_excerpt: str | None = None,
+    webhook_payload_sha256: str | None = None,
     settings: AppSettings,
 ) -> AutomationDispatch:
     now = shanghai_now(naive=True)
@@ -327,6 +440,7 @@ async def _launch_dispatch_run(
         session_id=session_id,
         run_id=run.id,
         webhook_payload_excerpt=webhook_payload_excerpt,
+        webhook_payload_sha256=webhook_payload_sha256,
         is_read=False,
     )
     db.add(dispatch)
@@ -490,6 +604,7 @@ async def _admit_serialized_automation_dispatch(
     settings: AppSettings,
     has_explicit_delivery_id: bool = True,
     webhook_payload_excerpt: str | None = None,
+    webhook_payload_sha256: str | None = None,
     busy_detail: str = "专属会话仍有未结束的运行，请等待结束后再试跑",
 ) -> tuple[AutomationDispatch, bool]:
     """统一自动化准入短事务入口（定时、手动、空间手动、Webhook 四路共享）。
@@ -507,6 +622,7 @@ async def _admit_serialized_automation_dispatch(
         slot_key=slot_key,
         has_explicit_delivery_id=has_explicit_delivery_id,
         expected_webhook_excerpt=webhook_payload_excerpt,
+        expected_webhook_sha256=webhook_payload_sha256,
     )
     if existing is not None:
         return existing, True
@@ -557,6 +673,7 @@ async def _admit_serialized_automation_dispatch(
         scheduled_at=scheduled_at,
         prompt_text=prompt_text,
         webhook_payload_excerpt=webhook_payload_excerpt,
+        webhook_payload_sha256=webhook_payload_sha256,
         settings=settings,
     )
     return dispatch, False
@@ -1068,6 +1185,7 @@ async def trigger_automation_webhook(
             except (UnicodeDecodeError, json.JSONDecodeError):
                 parsed_payload = raw_body.decode("utf-8", errors="replace")
         excerpt = format_webhook_payload_excerpt(parsed_payload) if raw_body.strip() else None
+        payload_sha256 = compute_webhook_payload_digest(parsed_payload) if raw_body.strip() else None
 
         existing = await resolve_existing_automation_dispatch(
             db,
@@ -1077,6 +1195,7 @@ async def trigger_automation_webhook(
             slot_key=slot_key,
             has_explicit_delivery_id=has_explicit_delivery_id,
             expected_webhook_excerpt=excerpt,
+            expected_webhook_sha256=payload_sha256,
         )
         if existing is not None:
             return WebhookTriggerAcceptedOut(
@@ -1126,6 +1245,7 @@ async def trigger_automation_webhook(
                 settings=active_settings,
                 has_explicit_delivery_id=has_explicit_delivery_id,
                 webhook_payload_excerpt=excerpt,
+                webhook_payload_sha256=payload_sha256,
             )
             if deduplicated:
                 return WebhookTriggerAcceptedOut(
@@ -1146,6 +1266,7 @@ async def trigger_automation_webhook(
                 slot_key=slot_key,
                 has_explicit_delivery_id=has_explicit_delivery_id,
                 expected_webhook_excerpt=excerpt,
+                expected_webhook_sha256=payload_sha256,
             )
             if existing is not None:
                 return WebhookTriggerAcceptedOut(

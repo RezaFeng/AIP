@@ -12,7 +12,7 @@ import re
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import and_, func, insert, or_, select, update
+from sqlalchemy import and_, exists, func, insert, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -704,151 +704,168 @@ async def find_projection_drift_chunk(
     after_item_id: int = 0,
     after_projection_id: int = 0,
     chunk_size: int = 100,
+    scan_items: bool = True,
+    scan_projections: bool = True,
 ) -> tuple[list[ProjectionDriftCandidate], list[OrphanProjectionCandidate], ProjectionDriftReport]:
-    """从可索引源条目出发左连接投影（并反向检查多余投影），按稳定主键分段发现全部偏差。"""
+    """从可索引源条目出发左连接投影（并反向检查多余/证据已撤回投影），按稳定主键分段发现全部偏差。"""
     limit = max(1, min(int(chunk_size), 500))
     scope_filter = [int(s) for s in scope_ids] if scope_ids is not None else None
     if scope_filter is not None and not scope_filter:
         return [], [], ProjectionDriftReport()
 
-    src_conds: list[Any] = [
-        MemoryItem.tenant_id == tenant_id,
-        MemoryItem.state == MemoryItemState.ACTIVE.value,
-        MemoryItem.is_deleted == 0,
-        MemoryItem.id > int(after_item_id),
-    ]
-    if scope_filter is not None:
-        src_conds.append(MemoryItem.scope_id.in_(scope_filter))
-
-    src_stmt = (
-        select(
-            MemoryItem.id,
-            MemoryItem.scope_id,
-            MemoryItem.revision,
-            MemoryProjection.id.label("proj_id"),
-            MemoryProjection.scope_id.label("proj_scope_id"),
-            MemoryProjection.revision.label("proj_revision"),
-            MemoryProjection.embedding_key.label("proj_embedding_key"),
-            MemoryProjection.embedding_json.label("proj_embedding_json"),
-        )
-        .join(
-            MemoryScope,
-            and_(
-                MemoryScope.tenant_id == MemoryItem.tenant_id,
-                MemoryScope.id == MemoryItem.scope_id,
-                MemoryScope.archived.is_(False),
-                MemoryScope.is_deleted == 0,
-            ),
-        )
-        .outerjoin(
-            MemoryProjection,
-            and_(
-                MemoryProjection.tenant_id == MemoryItem.tenant_id,
-                MemoryProjection.item_id == MemoryItem.id,
-                MemoryProjection.index_generation == index_generation,
-                MemoryProjection.is_deleted == 0,
-            ),
-        )
-        .where(*src_conds, _source_drift_predicate(active_embedding_key))
-        .order_by(MemoryItem.id.asc())
-        .limit(limit + 1)
-    )
-    src_rows = list((await db.execute(src_stmt)).all())
-    has_more_items = len(src_rows) > limit
-    if has_more_items:
-        src_rows = src_rows[:limit]
-
-    evidence_ok = await valid_evidence_item_ids(db, tenant_id, [int(r.id) for r in src_rows]) if src_rows else set()
     upserts: list[ProjectionDriftCandidate] = []
     missing_count = stale_count = mismatch_count = null_vec_count = 0
     next_item_cursor = int(after_item_id)
-    for row in src_rows:
-        iid = int(row.id)
-        next_item_cursor = max(next_item_cursor, iid)
-        if iid not in evidence_ok:
-            continue
-        if row.proj_id is None:
-            reason = "missing"
-            missing_count += 1
-        elif int(row.proj_revision) != int(row.revision) or int(row.proj_scope_id) != int(row.scope_id):
-            reason = "stale_revision"
-            stale_count += 1
-        elif active_embedding_key and (row.proj_embedding_key is None or row.proj_embedding_json is None):
-            reason = "null_vector"
-            null_vec_count += 1
-        else:
-            reason = "embedding_mismatch"
-            mismatch_count += 1
-        upserts.append(
-            ProjectionDriftCandidate(
-                item_id=iid,
-                scope_id=int(row.scope_id),
-                revision=int(row.revision),
-                reason=reason,
-            )
-        )
+    has_more_items = False
 
-    orphan_conds: list[Any] = [
-        MemoryProjection.tenant_id == tenant_id,
-        MemoryProjection.index_generation == index_generation,
-        MemoryProjection.is_deleted == 0,
-        MemoryProjection.id > int(after_projection_id),
-    ]
-    if scope_filter is not None:
-        orphan_conds.append(MemoryProjection.scope_id.in_(scope_filter))
-    orphan_stmt = (
-        select(
-            MemoryProjection.id,
-            MemoryProjection.scope_id,
-            MemoryProjection.item_id,
-            MemoryProjection.index_generation,
+    if scan_items:
+        src_conds: list[Any] = [
+            MemoryItem.tenant_id == tenant_id,
+            MemoryItem.state == MemoryItemState.ACTIVE.value,
+            MemoryItem.is_deleted == 0,
+            MemoryItem.id > int(after_item_id),
+        ]
+        if scope_filter is not None:
+            src_conds.append(MemoryItem.scope_id.in_(scope_filter))
+
+        src_stmt = (
+            select(
+                MemoryItem.id,
+                MemoryItem.scope_id,
+                MemoryItem.revision,
+                MemoryProjection.id.label("proj_id"),
+                MemoryProjection.scope_id.label("proj_scope_id"),
+                MemoryProjection.revision.label("proj_revision"),
+                MemoryProjection.embedding_key.label("proj_embedding_key"),
+                MemoryProjection.embedding_json.label("proj_embedding_json"),
+            )
+            .join(
+                MemoryScope,
+                and_(
+                    MemoryScope.tenant_id == MemoryItem.tenant_id,
+                    MemoryScope.id == MemoryItem.scope_id,
+                    MemoryScope.archived.is_(False),
+                    MemoryScope.is_deleted == 0,
+                ),
+            )
+            .outerjoin(
+                MemoryProjection,
+                and_(
+                    MemoryProjection.tenant_id == MemoryItem.tenant_id,
+                    MemoryProjection.item_id == MemoryItem.id,
+                    MemoryProjection.index_generation == index_generation,
+                    MemoryProjection.is_deleted == 0,
+                ),
+            )
+            .where(*src_conds, _source_drift_predicate(active_embedding_key))
+            .order_by(MemoryItem.id.asc())
+            .limit(limit + 1)
         )
-        .outerjoin(
-            MemoryItem,
-            and_(
-                MemoryItem.tenant_id == MemoryProjection.tenant_id,
-                MemoryItem.id == MemoryProjection.item_id,
-            ),
-        )
-        .outerjoin(
-            MemoryScope,
-            and_(
-                MemoryScope.tenant_id == MemoryProjection.tenant_id,
-                MemoryScope.id == MemoryProjection.scope_id,
-            ),
-        )
-        .where(
-            *orphan_conds,
-            or_(
-                MemoryItem.id.is_(None),
-                MemoryItem.is_deleted != 0,
-                MemoryItem.state != MemoryItemState.ACTIVE.value,
-                MemoryScope.id.is_(None),
-                MemoryScope.is_deleted != 0,
-                MemoryScope.archived.is_(True),
-            ),
-        )
-        .order_by(MemoryProjection.id.asc())
-        .limit(limit + 1)
-    )
-    orphan_rows = list((await db.execute(orphan_stmt)).all())
-    has_more_projections = len(orphan_rows) > limit
-    if has_more_projections:
-        orphan_rows = orphan_rows[:limit]
+        src_rows = list((await db.execute(src_stmt)).all())
+        has_more_items = len(src_rows) > limit
+        if has_more_items:
+            src_rows = src_rows[:limit]
+
+        evidence_ok = await valid_evidence_item_ids(db, tenant_id, [int(r.id) for r in src_rows]) if src_rows else set()
+        for row in src_rows:
+            iid = int(row.id)
+            next_item_cursor = max(next_item_cursor, iid)
+            if iid not in evidence_ok:
+                continue
+            if row.proj_id is None:
+                reason = "missing"
+                missing_count += 1
+            elif int(row.proj_revision) != int(row.revision) or int(row.proj_scope_id) != int(row.scope_id):
+                reason = "stale_revision"
+                stale_count += 1
+            elif active_embedding_key and (row.proj_embedding_key is None or row.proj_embedding_json is None):
+                reason = "null_vector"
+                null_vec_count += 1
+            else:
+                reason = "embedding_mismatch"
+                mismatch_count += 1
+            upserts.append(
+                ProjectionDriftCandidate(
+                    item_id=iid,
+                    scope_id=int(row.scope_id),
+                    revision=int(row.revision),
+                    reason=reason,
+                )
+            )
 
     orphans: list[OrphanProjectionCandidate] = []
     next_projection_cursor = int(after_projection_id)
-    for row in orphan_rows:
-        pid = int(row.id)
-        next_projection_cursor = max(next_projection_cursor, pid)
-        orphans.append(
-            OrphanProjectionCandidate(
-                projection_id=pid,
-                scope_id=int(row.scope_id),
-                item_id=int(row.item_id),
-                index_generation=str(row.index_generation),
+    has_more_projections = False
+
+    if scan_projections:
+        orphan_conds: list[Any] = [
+            MemoryProjection.tenant_id == tenant_id,
+            MemoryProjection.index_generation == index_generation,
+            MemoryProjection.is_deleted == 0,
+            MemoryProjection.id > int(after_projection_id),
+        ]
+        if scope_filter is not None:
+            orphan_conds.append(MemoryProjection.scope_id.in_(scope_filter))
+        has_valid_evidence = exists(
+            select(1).where(
+                MemoryEvidence.tenant_id == MemoryProjection.tenant_id,
+                MemoryEvidence.item_id == MemoryProjection.item_id,
+                MemoryEvidence.source_state == MemorySourceState.VALID.value,
+                MemoryEvidence.suppressed.is_(False),
+                MemoryEvidence.is_deleted == 0,
             )
         )
+        orphan_stmt = (
+            select(
+                MemoryProjection.id,
+                MemoryProjection.scope_id,
+                MemoryProjection.item_id,
+                MemoryProjection.index_generation,
+            )
+            .outerjoin(
+                MemoryItem,
+                and_(
+                    MemoryItem.tenant_id == MemoryProjection.tenant_id,
+                    MemoryItem.id == MemoryProjection.item_id,
+                ),
+            )
+            .outerjoin(
+                MemoryScope,
+                and_(
+                    MemoryScope.tenant_id == MemoryProjection.tenant_id,
+                    MemoryScope.id == MemoryProjection.scope_id,
+                ),
+            )
+            .where(
+                *orphan_conds,
+                or_(
+                    MemoryItem.id.is_(None),
+                    MemoryItem.is_deleted != 0,
+                    MemoryItem.state != MemoryItemState.ACTIVE.value,
+                    MemoryScope.id.is_(None),
+                    MemoryScope.is_deleted != 0,
+                    MemoryScope.archived.is_(True),
+                    ~has_valid_evidence,
+                ),
+            )
+            .order_by(MemoryProjection.id.asc())
+            .limit(limit + 1)
+        )
+        orphan_rows = list((await db.execute(orphan_stmt)).all())
+        has_more_projections = len(orphan_rows) > limit
+        if has_more_projections:
+            orphan_rows = orphan_rows[:limit]
+        for row in orphan_rows:
+            pid = int(row.id)
+            next_projection_cursor = max(next_projection_cursor, pid)
+            orphans.append(
+                OrphanProjectionCandidate(
+                    projection_id=pid,
+                    scope_id=int(row.scope_id),
+                    item_id=int(row.item_id),
+                    index_generation=str(row.index_generation),
+                )
+            )
 
     report = ProjectionDriftReport(
         missing_count=missing_count,

@@ -34,7 +34,7 @@ from app.core.security import build_execution_principal_from_run
 from app.core.settings import AppSettings, McpSettings, RunRuntimeSettings
 from app.core.tenant import require_current_tenant_id
 from app.models.auth import Admin
-from app.models.mcp import McpConnection, RunMcpTool
+from app.models.mcp import McpConnection, McpUserCredential, RunMcpTool
 from app.models.run import AgentRun
 from app.services.auth.grants import load_effective_grants, resolve_principal_context
 from app.services.auth.sso import get_valid_upstream_4a_token
@@ -328,6 +328,39 @@ async def deliver_mcp_mapped_result(
         )
 
 
+def build_mcp_credential_ref(
+    connection_id: int,
+    actor_id: int,
+    *,
+    user_credential: McpUserCredential | None = None,
+) -> str:
+    """单一真相源拼接 MCP 非敏感凭据身份引用（Binding 与会话放行共用，绑定个人凭据记录 ID 与版本防换绑/删建继承）。"""
+    if user_credential is not None:
+        return f"mcp_conn:{connection_id}:actor:{actor_id}:ucred:{user_credential.id}:v{int(user_credential.version)}"
+    return f"mcp_conn:{connection_id}:actor:{actor_id}:ucred:none"
+
+
+async def _load_active_user_credentials(
+    db: AsyncSession,
+    pairs: set[tuple[int, int]],
+) -> dict[tuple[int, int], McpUserCredential]:
+    """批量加载 (connection_id, user_id) 对应的活跃个人凭据记录。"""
+    if not pairs:
+        return {}
+    conn_ids = {cid for cid, _ in pairs}
+    user_ids = {uid for _, uid in pairs}
+    rows = (
+        await db.scalars(
+            select(McpUserCredential).where(
+                McpUserCredential.connection_id.in_(conn_ids),
+                McpUserCredential.user_id.in_(user_ids),
+                McpUserCredential.is_deleted == 0,
+            )
+        )
+    ).all()
+    return {(int(r.connection_id), int(r.user_id)): r for r in rows if (int(r.connection_id), int(r.user_id)) in pairs}
+
+
 async def authorize_mcp_tool_call(
     db: AsyncSession,
     run: AgentRun,
@@ -358,8 +391,22 @@ async def authorize_mcp_tool_call(
     except Exception as exc:
         raise PermissionError("MCP 工具授权已失效") from exc
     tool_name = mcp_model_tool_name(row.connection_id, row.remote_name)
+    conn_actor_id = effective_mcp_actor_for_connection(run, connection)
+    user_cred_map = (
+        await _load_active_user_credentials(db, {(int(connection.id), int(conn_actor_id))})
+        if is_per_user_identity_connection(connection)
+        else {}
+    )
+    active_user_cred = user_cred_map.get((int(connection.id), int(conn_actor_id)))
     if tool_name in session_allowed_names and request_call_id not in approved_call_ids:
-        grant_token = mcp_session_grant_token(run, row, connection, active.run, live_scope_tier=live_scope_tier)
+        grant_token = mcp_session_grant_token(
+            run,
+            row,
+            connection,
+            active.run,
+            live_scope_tier=live_scope_tier,
+            user_credential=active_user_cred,
+        )
         if grant_token is None or not await is_session_tool_allowed(db, run, tool_name, token=grant_token, run_settings=active.run):
             raise PermissionError("会话放行已撤销或策略已变化，请重新确认工具调用")
         if not lease_token or run.lease_token != lease_token:
@@ -430,6 +477,12 @@ class McpToolSource:
         items = await self._load_items(db, run, context)
         if not items:
             return ()
+        per_user_pairs = {
+            (int(item.row.connection_id), int(effective_mcp_actor_for_connection(run, item.connection)))
+            for item in items
+            if is_per_user_identity_connection(item.connection)
+        }
+        user_creds_by_pair = await _load_active_user_credentials(db, per_user_pairs)
         result: list[ToolSpec] = []
         for item in items:
             row = item.row
@@ -466,6 +519,7 @@ class McpToolSource:
             effect = ToolEffect(row.effect)
             stored_policy = parse_stored_mcp_policy(row.approval_policy)
             conn_actor = effective_mcp_actor_for_connection(run, item.connection)
+            user_cred = user_creds_by_pair.get((int(row.connection_id), int(conn_actor)))
             decision = ToolAuthorizationDecision(
                 outcome=stored_policy.outcome,
                 reason=stored_policy.reason,
@@ -500,7 +554,7 @@ class McpToolSource:
                 resource_id=str(row.connection_id),
                 published_version=int(item.connection.version),
                 binding_version=f"mcp:{row.connection_id}:v{item.connection.version}:{row.input_schema_hash[:12]}",
-                credential_ref=f"mcp_conn:{row.connection_id}:actor:{conn_actor}",
+                credential_ref=build_mcp_credential_ref(row.connection_id, conn_actor, user_credential=user_cred),
                 constraints=stored_policy.constraints,
                 tool_id=row.connection_tool_id,
                 schema_hash=row.input_schema_hash,
@@ -797,6 +851,7 @@ def mcp_session_grant_token(
     *,
     live_scope_tier: str | None = None,
     live_grant_tier: str | None = None,
+    user_credential: McpUserCredential | None = None,
 ) -> dict | None:
     active = run_settings or RunRuntimeSettings()
     if run.require_mcp_approval or active.force_tool_approval:
@@ -839,7 +894,7 @@ def mcp_session_grant_token(
         "resource_id": str(connection.id),
         "tenant_id": principal.tenant_id,
         "principal_fingerprint": principal.fingerprint(),
-        "credential_ref": f"mcp_conn:{connection.id}:actor:{actor_id}",
+        "credential_ref": build_mcp_credential_ref(connection.id, actor_id, user_credential=user_credential),
         "boundary": {
             "scope_kind": principal.resource_scope.scope_kind,
             "space_id": principal.resource_scope.space_id,
@@ -896,6 +951,12 @@ async def _mcp_session_grant_candidates(
                 layered = await filter_layered_mcp_grants(db, ctx, conn_obj, rlist)
                 if layered:
                     grants_by_pair[(cid, conn_actor)] = layered
+    per_user_pairs = {
+        (int(raw_connection.id), int(effective_mcp_actor_for_connection(run, raw_connection)))
+        for _row, raw_connection in rows
+        if is_per_user_identity_connection(raw_connection)
+    }
+    user_creds_by_pair = await _load_active_user_credentials(db, per_user_pairs)
     result: dict[str, dict] = {}
     for row, raw_connection in rows:
         conn_actor = effective_mcp_actor_for_connection(run, raw_connection)
@@ -922,6 +983,7 @@ async def _mcp_session_grant_candidates(
             run_settings,
             live_scope_tier=live_scope_tier,
             live_grant_tier=live_grant_tier,
+            user_credential=user_creds_by_pair.get((int(connection.id), int(conn_actor))),
         )
         if token is not None:
             result[mcp_model_tool_name(row.connection_id, row.remote_name)] = token

@@ -14,7 +14,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.enums.run import RunState, ToolActionState, ToolFailureDisposition
 from app.models.base import shanghai_now
 from app.models.run import AgentRun, RunToolAction
-from app.services.runs.lifecycle import AttemptRef, RunConflictError
+from app.services.runs.lifecycle import (
+    AttemptRef,
+    RootBudgetExceededError,
+    RunConflictError,
+    release_root_budget_action,
+    reserve_root_budget_action,
+    settle_root_budget_action,
+)
 
 SETTLED_ACTION_STATES: frozenset[str] = frozenset(
     {
@@ -125,14 +132,36 @@ async def list_step_tool_actions(
     )
 
 
+def is_action_reconciled(action: RunToolAction) -> bool:
+    """判断 UNKNOWN 操作是否已由人工完成核对终结（含 close_unresolved）。"""
+    receipt = action.external_receipt
+    return isinstance(receipt, Mapping) and isinstance(receipt.get("reconciliation"), Mapping) and bool(receipt["reconciliation"].get("outcome"))
+
+
+def build_reconciliation_action_item(act: RunToolAction) -> dict[str, Any]:
+    """将待核对 RunToolAction 投影为标准 TOOL_RECONCILIATION 中断条目（正常执行/接管/恢复共用 SSOT）。"""
+    return {
+        "action_id": act.id,
+        "call_id": act.tool_call_id,
+        "tool_name": act.tool_name,
+        "step_seq": int(act.step_seq),
+        "tool_version": act.tool_version,
+        "args_digest": act.args_digest,
+        "recovery": act.recovery,
+        "dispatch_epoch": int(act.dispatch_epoch or 0),
+        "dispatched_at": act.dispatched_at.isoformat() if act.dispatched_at is not None else None,
+        "external_receipt": dict(act.external_receipt) if isinstance(act.external_receipt, Mapping) else None,
+    }
+
+
 async def list_run_unresolved_actions(
     db: AsyncSession,
     *,
     tenant_id: int,
     run_id: str,
 ) -> list[RunToolAction]:
-    """列出运行内尚未确认终态的 DISPATCHING / UNKNOWN 操作记录。"""
-    return list(
+    """列出运行内尚未完成人工核对确认终态的 DISPATCHING / UNKNOWN 操作记录。"""
+    rows = list(
         (
             await db.scalars(
                 select(RunToolAction)
@@ -147,6 +176,7 @@ async def list_run_unresolved_actions(
             )
         ).all()
     )
+    return [row for row in rows if not is_action_reconciled(row)]
 
 
 async def mark_action_waiting_approval(
@@ -250,6 +280,16 @@ async def acquire_action_dispatch(
         raise RunConflictError("目标工具操作记录不存在")
     if action.state not in (ToolActionState.PREPARED.value, ToolActionState.AUTHORIZED.value):
         raise RunConflictError(f"工具操作记录当前状态为 {action.state}，禁止重复派发")
+    budget_ok, budget_tracker = await reserve_root_budget_action(
+        db,
+        run_id=attempt.run_id,
+        action_id=f"tool_action:{action.id}",
+        units=1,
+    )
+    if not budget_ok:
+        raise RootBudgetExceededError(
+            f"根任务累计操作配额已耗尽（已用/预留/待核对 {budget_tracker.committed_and_reserved}/{budget_tracker.max_total_actions}），拒绝继续派发工具操作"
+        )
     now = shanghai_now(naive=True)
     values: dict[str, Any] = {
         "state": ToolActionState.DISPATCHING.value,
@@ -375,6 +415,13 @@ async def complete_action_dispatch(
         )
         if res.rowcount == 1:
             await db.refresh(action)
+            budget_key = f"tool_action:{action.id}"
+            if outcome == ToolActionState.UNKNOWN:
+                await settle_root_budget_action(db, run_id=action.run_id, action_id=budget_key, actual_units=1, unknown=True)
+            elif outcome == ToolActionState.FAILED and failure_disposition == ToolFailureDisposition.NOT_SENT:
+                await release_root_budget_action(db, run_id=action.run_id, action_id=budget_key)
+            else:
+                await settle_root_budget_action(db, run_id=action.run_id, action_id=budget_key, actual_units=1, unknown=False)
             return action, True
 
     # 迟到旧 Attempt：绝不改写已定态或当前 Run，仅在 DISPATCHING/UNKNOWN 下安全追加待核实收据供人工核对
@@ -481,7 +528,16 @@ async def mark_dispatching_action_unknown(
         )
         .execution_options(synchronize_session=False)
     )
-    return res.rowcount == 1
+    if res.rowcount == 1:
+        await settle_root_budget_action(
+            db,
+            run_id=action.run_id,
+            action_id=f"tool_action:{action.id}",
+            actual_units=1,
+            unknown=True,
+        )
+        return True
+    return False
 
 
 async def reconcile_unknown_action(
@@ -621,6 +677,11 @@ async def reconcile_unknown_action(
     )
     if res.rowcount != 1:
         raise RunConflictError("工具操作对账并发冲突，状态已被更新")
+    budget_key = f"tool_action:{action.id}"
+    if normalized_outcome == "confirm_not_executed":
+        await settle_root_budget_action(db, run_id=action.run_id, action_id=budget_key, actual_units=0, unknown=False)
+    else:
+        await settle_root_budget_action(db, run_id=action.run_id, action_id=budget_key, actual_units=1, unknown=False)
     await db.flush()
     await db.refresh(action)
     return action, superseded_row

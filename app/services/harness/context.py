@@ -1268,8 +1268,9 @@ def assemble_model_request_context(
     filtered_extra = _filter_dedupe(extra_fragments)
 
     # 3) 校验 L0 是否超出窗口（工具 Schema 占满窗口或极小窗口必须可解释失败）
-    enforce_required_cap = strict_window and (enforce_window is True or trim_l3_on_wire)
-    hard_required_cap = available_input if enforce_window is True else effective_window
+    # 只要处于 strict_window（配置了有效 context_window 且未显式关闭），最终窗口上限一律强制生效，杜绝超窗请求透传到模型。
+    enforce_required_cap = strict_window
+    hard_required_cap = available_input
     remaining = max(0, available_input - (system_tokens + tool_schema_tokens))
     if strict_window and (system_tokens + tool_schema_tokens) > available_input:
         report = ContextAssemblyReport(
@@ -1385,13 +1386,13 @@ def assemble_model_request_context(
         layer_used[target_layer.value] += cost
         layer_kept_cnt[target_layer.value] += 1
 
-    # L3: 近期历史与已验证摘要（从最新完整轮次倒序装填；若外层已由 TieredCompaction 接管历史压缩则保留整轮以触发摘要压缩）
+    # L3: 近期历史与已验证摘要（从最新完整轮次倒序装填；strict_window 下超预算即按最旧整轮裁剪，绝不超窗透传）
     layer_budget_start[ContextLayer.L3.value] = remaining
     l3_indices = [idx for idx, u in enumerate(eligible_units) if u.layer == ContextLayer.L3]
     for idx in reversed(l3_indices):
         unit = eligible_units[idx]
         cost = unit.total_tokens + len(unit.messages) * _SERIALIZATION_PER_MSG_TOKENS
-        if strict_window and trim_l3_on_wire and cost > remaining:
+        if strict_window and cost > remaining:
             dropped.append(DroppedFragmentRecord(unit.unit_id, ContextLayer.L3.value, "budget_exceeded", cost, unit.source_version))
             continue
         kept_unit_indices.add(idx)
@@ -1506,7 +1507,7 @@ def assemble_model_request_context(
             kept_unit_indices.remove(shed_idx)
             u = eligible_units[shed_idx]
             dropped.append(DroppedFragmentRecord(u.unit_id, ContextLayer.L4.value, "final_reestimate_exceeded", u.total_tokens, u.source_version))
-        elif trim_l3_on_wire and any(eligible_units[idx].layer == ContextLayer.L3 for idx in kept_unit_indices):
+        elif any(eligible_units[idx].layer == ContextLayer.L3 for idx in kept_unit_indices):
             shed_idx = next(idx for idx in sorted(kept_unit_indices) if eligible_units[idx].layer == ContextLayer.L3)
             kept_unit_indices.remove(shed_idx)
             u = eligible_units[shed_idx]
@@ -1580,9 +1581,7 @@ def assemble_model_request_context(
         dropped=tuple(dropped),
     )
 
-    if strict_window and (enforce_window is True) and final_estimated > max_total_allowed:
-        raise ContextBudgetExceededError("最终重估（含工具 Schema、图片与序列化开销）超出模型可用输入窗口", report=report)
-    if strict_window and enforce_window is None and trim_l3_on_wire and final_estimated > effective_window:
+    if strict_window and final_estimated > max_total_allowed:
         raise ContextBudgetExceededError("最终重估（含工具 Schema、图片与序列化开销）超出模型可用输入窗口", report=report)
 
     logger.info(

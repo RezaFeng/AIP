@@ -275,11 +275,11 @@ async def test_clamp_oversized_messages_and_deduplicate_file_reads_in_loop(tmp_p
             db.add(
                 ModelCatalog(
                     id=2, provider_id=1, external_id="small-dedup", display_name="SmallDedup",
-                    capability_overrides={"text": True, "tools": True}, context_window=4096,
+                    capability_overrides={"text": True, "tools": True}, context_window=5120,
                     creator_id=1, published_version=1, status=1, is_deleted=0,
                 )
             )
-            run_dedup = await create_run(db, 1, model_id=2, input_text="读取两次同一文件")
+            run_dedup = await create_run(db, 1, model_id=2, agent_max_output_tokens=512, input_text="读取两次同一文件")
 
         dedup_model = ScriptedChatModel(
             responses=[
