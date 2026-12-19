@@ -16,7 +16,7 @@ from sqlalchemy import and_, exists, not_, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.context_budget import DEFAULT_CONTEXT_WINDOW, estimate_tokens
+from app.core.context_budget import DEFAULT_CONTEXT_WINDOW, MAX_RUN_INPUT_CHARS, estimate_tokens
 from app.core.custom_exception import CustomException
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.model import ModelThinkingMode
@@ -254,20 +254,66 @@ def format_inbox_event_summary(event: SessionInboxEvent) -> str:
     return "\n".join(lines)
 
 
-def _format_inbox_event_block(index: int, ev: SessionInboxEvent) -> str:
+def _inbox_wakeup_header_lines(count: int) -> list[str]:
+    return [
+        f"[系统反应式收件箱合并唤醒] 共收到 {count} 条已到达的异步事件，请综合以下最新进展向用户汇报或推进后续计划：",
+        "",
+    ]
+
+
+def _format_inbox_event_block(index: int, ev: SessionInboxEvent, *, include_raw_json: bool = True) -> str:
     block_lines = [f"{index}. {format_inbox_event_summary(ev)}"]
-    if ev.payload:
+    if include_raw_json and ev.payload:
         raw_json = json.dumps(ev.payload, ensure_ascii=False)
         block_lines.append(f"   结构化载荷：{raw_json}")
     return "\n".join(block_lines)
 
 
+def _format_compact_oversized_event_block(index: int, ev: SessionInboxEvent, *, max_block_chars: int) -> str:
+    """当首条事件自身超出单次运行输入上限时，优先省去重复结构化 JSON 载荷并保留完整交付物指针，避免卡死收件箱队列。"""
+    without_raw = _format_inbox_event_block(index, ev, include_raw_json=False)
+    if len(without_raw) <= max_block_chars:
+        return without_raw
+
+    payload = ev.payload if isinstance(ev.payload, dict) else {}
+    summary_lines = format_inbox_event_summary(ev).splitlines()
+    header = summary_lines[0] if summary_lines else f"[外部事件信号:{ev.source_kind}]"
+    pointer_lines = [
+        line
+        for line in summary_lines[1:]
+        if line.startswith(("完整输出交付物：", "产出交付物："))
+    ]
+    base_parts = [f"{index}. {header}", *pointer_lines]
+    base_text = "\n".join(base_parts)
+    if len(base_text) >= max_block_chars:
+        return base_text[:max_block_chars]
+
+    answer = str(
+        payload.get("answer")
+        or payload.get("answer_preview")
+        or payload.get("summary")
+        or payload.get("reason")
+        or ""
+    ).strip()
+    if not answer:
+        return base_text
+
+    notice = "\n...[单条事件正文超出运行输入上限，已保留首尾摘要，请通过上述交付物指针查阅全文]...\n"
+    prefix = "答复内容：\n"
+    extra_sep = 1  # newline before answer section
+    avail_for_answer = max_block_chars - len(base_text) - extra_sep - len(prefix) - len(notice)
+    if avail_for_answer <= 32:
+        return base_text
+    head_len = avail_for_answer // 2
+    tail_len = avail_for_answer - head_len
+    compacted_answer = f"{answer[:head_len]}{notice}{answer[-tail_len:]}" if tail_len > 0 else answer[:head_len]
+    assembled = "\n".join([f"{index}. {header}", f"{prefix}{compacted_answer}", *pointer_lines])
+    return assembled[:max_block_chars]
+
+
 def format_inbox_wakeup_envelope(events: Sequence[SessionInboxEvent]) -> str:
     """将同波次合并认领的多条收件箱事件无损封装为结构化续接信封，严禁半截破坏 JSON 或硬截断。"""
-    lines = [
-        f"[系统反应式收件箱合并唤醒] 共收到 {len(events)} 条已到达的异步事件，请综合以下最新进展向用户汇报或推进后续计划：",
-        "",
-    ]
+    lines = _inbox_wakeup_header_lines(len(events))
     for idx, ev in enumerate(events, start=1):
         lines.append(_format_inbox_event_block(idx, ev))
     return "\n".join(lines)
@@ -277,27 +323,51 @@ def pack_inbox_wakeup_events(
     events: Sequence[SessionInboxEvent],
     *,
     max_tokens: int | None = None,
+    max_chars: int = MAX_RUN_INPUT_CHARS,
 ) -> tuple[list[SessionInboxEvent], list[SessionInboxEvent], str]:
-    """按上下文容量预算整条装填收件箱事件；超出容量时将剩余未确认事件留待下一轮投递，绝不截断破坏结构化载荷。"""
+    """按上下文 Token 与单次运行最大字符上限（MAX_RUN_INPUT_CHARS）严格按 FIFO 整条装填收件箱事件；
+    超出任一上限时立即停止并将当前及后续全部未确认事件留待下一轮投递，绝不乱序越过或截断破坏 JSON。
+    """
     if not events:
         return [], [], ""
-    if max_tokens is None or max_tokens <= 0:
-        selected = list(events)
-        return selected, [], format_inbox_wakeup_envelope(selected)
+
+    token_limit = int(max_tokens) if (max_tokens is not None and max_tokens > 0) else None
+    char_limit = max(1, int(max_chars)) if max_chars > 0 else MAX_RUN_INPUT_CHARS
 
     selected: list[SessionInboxEvent] = []
+    selected_blocks: list[str] = []
     deferred: list[SessionInboxEvent] = []
     header_overhead = 64
     used_tokens = header_overhead
-    for ev in events:
-        block = _format_inbox_event_block(len(selected) + 1, ev)
+    blocks_char_sum = 0
+
+    for idx, ev in enumerate(events):
+        new_count = len(selected) + 1
+        header_base_len = len(_inbox_wakeup_header_lines(new_count)[0]) + 1 + new_count
+        block = _format_inbox_event_block(new_count, ev)
         block_tokens = estimate_tokens(block) + 8
-        if selected and used_tokens + block_tokens > max_tokens:
-            deferred.append(ev)
-            continue
+        candidate_chars = header_base_len + blocks_char_sum + len(block)
+
+        exceeds_tokens = token_limit is not None and (used_tokens + block_tokens > token_limit)
+        exceeds_chars = candidate_chars > char_limit
+
+        if selected and (exceeds_tokens or exceeds_chars):
+            # 严格 FIFO：一旦出现放不下的事件，当前事件及全部后续事件整批延后至下一波次
+            deferred.extend(events[idx:])
+            break
+
+        if not selected and exceeds_chars:
+            max_first_block_chars = max(1, char_limit - header_base_len)
+            block = _format_compact_oversized_event_block(1, ev, max_block_chars=max_first_block_chars)
+            block_tokens = estimate_tokens(block) + 8
+
         selected.append(ev)
+        selected_blocks.append(block)
         used_tokens += block_tokens
-    return selected, deferred, format_inbox_wakeup_envelope(selected)
+        blocks_char_sum += len(block)
+
+    envelope = "\n".join([*_inbox_wakeup_header_lines(len(selected)), *selected_blocks])
+    return selected, deferred, envelope
 
 
 async def peek_running_inbox_events(db: AsyncSession, run: AgentRun) -> list[dict[str, Any]]:
@@ -824,6 +894,7 @@ async def execute_session_inbox_wakeup(
             delivered_events, deferred_events, envelope = pack_inbox_wakeup_events(
                 events,
                 max_tokens=envelope_token_budget,
+                max_chars=MAX_RUN_INPUT_CHARS,
             )
             batch_hash = sha256(",".join(sorted(ev.id for ev in delivered_events)).encode("utf-8")).hexdigest()[:24]
             request_key = f"inbox:{session.thread_id[:24]}:{batch_hash}"

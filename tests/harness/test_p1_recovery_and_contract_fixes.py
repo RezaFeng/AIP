@@ -30,6 +30,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.core.config import get_config
+from app.core.enums.artifact import ArtifactState
 from app.core.enums.common import UserRole
 from app.core.enums.mcp import McpTransport
 from app.core.enums.run import (
@@ -51,13 +52,15 @@ from app.core.enums.tool import (
     ToolKind,
 )
 from app.core.security import build_execution_principal_from_run
-from app.core.settings import AppSettings
+from app.core.settings import AppSettings, ArtifactStorageSettings
 from app.core.tenant import tenant_scope
+from app.models.artifact import Artifact
 from app.models.auth import Admin
 from app.models.base import Base, shanghai_now
 from app.models.mcp import McpConnection, McpConnectionTool, RunMcpTool
 from app.models.run import AgentRun, RunInterrupt, RunToolAction
 from app.models.session import AgentSession
+from app.services.artifacts.blob import read_blob
 from app.services.auth.approvals import (
     ApprovalPolicyConflictError,
     build_action_binding_payload,
@@ -96,7 +99,11 @@ from app.services.runtime.interrupts import (
 from app.services.runtime.lifecycle import create_run, request_cancel
 from app.services.runtime.steps import RunExecutionContext, commit_run_step, save_step_snapshot
 from app.services.runtime.streaming.ag_ui import build_ag_ui_interrupt, load_ag_ui_frames
-from app.services.sessions.delegation import register_delegation_plugins
+from app.services.sessions.delegation import (
+    DELIVERY_INLINE_MAX_CHARS,
+    build_child_deliveries,
+    register_delegation_plugins,
+)
 from app.services.sessions.subagent_tools import defer_delegation
 from app.services.tools import invocation as invocation_mod
 from app.services.tools.bindings import build_tool_spec, finalize_resolved_toolset
@@ -113,6 +120,7 @@ from app.services.tools.invocation import (
     run_governed_tool_call,
     settle_unstarted_action,
 )
+from tests.support.artifacts import seed_ready_generated_artifact
 from tests.support.models import ScriptedChatModel, ai_text, resolved_toolset
 from tests.support.v2 import TestUserSpec, create_test_sqlite_engine, v2_test_env
 
@@ -1743,37 +1751,253 @@ async def test_p1_03_pg16_dual_connection_stale_worker_settle_unstarted_fenced_a
 
 @pytest.mark.slow
 @pytest.mark.anyio
+async def test_p1_03_pg16_dual_connection_child_settle_unstarted_and_dispatch_no_abba_deadlock() -> None:
+    """P1-03 反例回归（真实隔离 PG16 127.0.0.1:15433 双连接 AB-BA 死锁验证）：
+    针对 child.id > root.id 的父子运行，在双连接上同时执行：
+    - 连接 B 先持有 root 行锁，待连接 A 进入 settle_unstarted_action(child, action_1) 后，
+      连接 B 再对 child 执行 acquire_action_dispatch(child, action_2) 并提交；
+    - 随后再执行多轮并发 asyncio.gather(settle_unstarted_action, acquire_action_dispatch)。
+    验证零 PG16 DeadlockDetectedError、动作状态精确、根预算精确回收与扣减。
+    """
+    db_name = f"yp_p103_abba_{uuid4().hex[:10]}"
+    urls = _pg_urls(db_name)
+    if urls is None:
+        pytest.skip("当前环境未配置 PostgreSQL 连接，跳过 P1-03 PG16 AB-BA 死锁验证")
+    admin_url, test_url = urls
+    admin_engine = create_async_engine(admin_url, isolation_level="AUTOCOMMIT")
+    async with admin_engine.connect() as conn:
+        await conn.execute(text(f'CREATE DATABASE "{db_name}" TEMPLATE template0 ENCODING \'UTF8\''))
+    test_engine = create_async_engine(test_url)
+    sessions = async_sessionmaker(test_engine, expire_on_commit=False, class_=AsyncSession)
+    try:
+        async with test_engine.begin() as conn:
+            await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+            await conn.run_sync(Base.metadata.create_all)
+
+        with tenant_scope(1):
+            async with sessions.begin() as db:
+                db.add(Admin(id=1, username="p103-abba-user", password="x", role=UserRole.ADMIN))
+                r1 = await create_run(db, 1, input_text="P1-03 AB-BA 运行 A")
+                r2 = await create_run(db, 1, input_text="P1-03 AB-BA 运行 B")
+                root_run, child_run = (r1, r2) if r1.id < r2.id else (r2, r1)
+                assert child_run.id > root_run.id
+                child_run.parent_run_id = root_run.id
+                await db.flush()
+
+                await claim_run(db, root_run.id, worker_id="w-abba-root")
+                claimed_child = await claim_run(db, child_run.id, worker_id="w-abba-child")
+                child_attempt = attempt_from_run(claimed_child)
+                await initialize_root_budget(db, root_run.id, max_total_actions=10)
+                acts = await prepare_planned_tool_actions(
+                    db,
+                    tenant_id=child_attempt.tenant_id,
+                    run_id=child_run.id,
+                    committed_step_id="step-abba-1",
+                    items=[
+                        PlannedToolActionInput(
+                            step_seq=0,
+                            tool_call_id="call-abba-settle",
+                            tool_name="mcp_1_op_a",
+                            tool_version="v1",
+                            args_digest="a" * 64,
+                            effect=ToolEffect.WRITE.value,
+                            recovery=RecoveryPolicy.MANUAL.value,
+                        ),
+                        PlannedToolActionInput(
+                            step_seq=1,
+                            tool_call_id="call-abba-dispatch",
+                            tool_name="mcp_1_op_b",
+                            tool_version="v1",
+                            args_digest="b" * 64,
+                            effect=ToolEffect.WRITE.value,
+                            recovery=RecoveryPolicy.MANUAL.value,
+                        ),
+                    ],
+                )
+                act_settle_id, act_dispatch_id = acts[0].id, acts[1].id
+                ok_res, _ = await reserve_root_budget_action(
+                    db,
+                    run_id=child_run.id,
+                    action_id=f"tool_action:{act_settle_id}",
+                    units=1,
+                )
+                assert ok_res is True
+                root_id, child_id = root_run.id, child_run.id
+
+            # 1) 确定性 AB-BA 锁序交错：B 先锁 root，待 A 在数据库锁等待后 B 再锁 child 并派发 action_2
+            b_locked_root = asyncio.Event()
+            a_started = asyncio.Event()
+
+            async def _conn_a_settle() -> bool:
+                await b_locked_root.wait()
+                a_started.set()
+                async with sessions.begin() as db_a:
+                    return await settle_unstarted_action(
+                        db_a,
+                        act_settle_id,
+                        tenant_id=child_attempt.tenant_id,
+                        attempt=child_attempt,
+                        outcome=ToolActionState.FAILED,
+                        failure_disposition=ToolFailureDisposition.NOT_SENT,
+                        result_ref={"error": "tool_unavailable"},
+                    )
+
+            async def _conn_b_lock_root_then_dispatch() -> RunToolAction:
+                async with sessions.begin() as db_b:
+                    locked_root = await db_b.scalar(
+                        select(AgentRun)
+                        .where(AgentRun.id == root_id)
+                        .with_for_update()
+                        .execution_options(populate_existing=True)
+                    )
+                    assert locked_root is not None
+                    b_locked_root.set()
+                    await a_started.wait()
+                    # 通过独立连接观察 PG pg_locks，待连接 A 确实进入行锁等待后再在连接 B 上锁 child 执行派发
+                    for _ in range(40):
+                        async with sessions() as db_probe:
+                            waiting_cnt = int(
+                                (
+                                    await db_probe.scalar(
+                                        text(
+                                            "SELECT count(*) FROM pg_locks l "
+                                            "JOIN pg_stat_activity a ON a.pid = l.pid "
+                                            "WHERE a.datname = :db_name AND NOT l.granted"
+                                        ),
+                                        {"db_name": db_name},
+                                    )
+                                )
+                                or 0
+                            )
+                        if waiting_cnt > 0:
+                            break
+                        await asyncio.sleep(0.02)
+                    return await acquire_action_dispatch(
+                        db_b,
+                        act_dispatch_id,
+                        attempt=child_attempt,
+                        auth_ref="policy:allow",
+                    )
+
+            settled_ok, dispatched_action = await asyncio.gather(
+                _conn_a_settle(),
+                _conn_b_lock_root_then_dispatch(),
+            )
+            assert settled_ok is True
+            assert dispatched_action.state == ToolActionState.DISPATCHING.value
+
+            async with sessions() as db:
+                act_1 = await db.get(RunToolAction, act_settle_id)
+                act_2 = await db.get(RunToolAction, act_dispatch_id)
+                assert act_1 is not None and act_1.state == ToolActionState.FAILED.value
+                assert act_2 is not None and act_2.state == ToolActionState.DISPATCHING.value
+                tracker = await load_root_budget_tracker(db, run_id=root_id)
+                assert tracker is not None
+                assert f"tool_action:{act_settle_id}" not in tracker.reserved_by_action
+                assert tracker.reserved_by_action.get(f"tool_action:{act_dispatch_id}") == 1
+                assert tracker.committed_and_reserved == 1
+
+            # 2) 多轮自由并发竞争：settle_unstarted_action 与 acquire_action_dispatch 并发执行零死锁且账务一致
+            for rnd in range(3):
+                async with sessions.begin() as db:
+                    round_acts = await prepare_planned_tool_actions(
+                        db,
+                        tenant_id=child_attempt.tenant_id,
+                        run_id=child_id,
+                        committed_step_id=f"step-abba-rnd-{rnd}",
+                        items=[
+                            PlannedToolActionInput(
+                                step_seq=0,
+                                tool_call_id=f"call-abba-s-{rnd}",
+                                tool_name="mcp_1_op_a",
+                                tool_version="v1",
+                                args_digest="c" * 64,
+                                effect=ToolEffect.WRITE.value,
+                                recovery=RecoveryPolicy.MANUAL.value,
+                            ),
+                            PlannedToolActionInput(
+                                step_seq=1,
+                                tool_call_id=f"call-abba-d-{rnd}",
+                                tool_name="mcp_1_op_b",
+                                tool_version="v1",
+                                args_digest="d" * 64,
+                                effect=ToolEffect.WRITE.value,
+                                recovery=RecoveryPolicy.MANUAL.value,
+                            ),
+                        ],
+                    )
+                    r_settle_id, r_dispatch_id = round_acts[0].id, round_acts[1].id
+                    ok_r, _ = await reserve_root_budget_action(
+                        db,
+                        run_id=child_id,
+                        action_id=f"tool_action:{r_settle_id}",
+                        units=1,
+                    )
+                    assert ok_r is True
+
+                async def _race_settle(aid: str = r_settle_id) -> bool:
+                    async with sessions.begin() as db_s:
+                        return await settle_unstarted_action(
+                            db_s,
+                            aid,
+                            tenant_id=child_attempt.tenant_id,
+                            attempt=child_attempt,
+                            outcome=ToolActionState.FAILED,
+                            failure_disposition=ToolFailureDisposition.NOT_SENT,
+                        )
+
+                async def _race_dispatch(aid: str = r_dispatch_id) -> RunToolAction:
+                    async with sessions.begin() as db_d:
+                        return await acquire_action_dispatch(
+                            db_d,
+                            aid,
+                            attempt=child_attempt,
+                            auth_ref="policy:allow",
+                        )
+
+                r_ok, r_disp = await asyncio.gather(_race_settle(), _race_dispatch())
+                assert r_ok is True
+                assert r_disp.state == ToolActionState.DISPATCHING.value
+
+            async with sessions() as db:
+                final_tracker = await load_root_budget_tracker(db, run_id=root_id)
+                assert final_tracker is not None
+                # 1 个确定性阶段派发 + 3 轮并发派发 = 4 个 DISPATCHING 预留，所有 settle 均已释放
+                assert final_tracker.committed_and_reserved == 4
+    finally:
+        await test_engine.dispose()
+        async with admin_engine.connect() as conn:
+            await conn.execute(
+                text(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                    "WHERE datname = :db_name AND pid <> pg_backend_pid()"
+                ),
+                {"db_name": db_name},
+            )
+            await conn.execute(text(f'DROP DATABASE IF EXISTS "{db_name}"'))
+        await admin_engine.dispose()
+
+
+@pytest.mark.slow
+@pytest.mark.anyio
 async def test_p1_08_crash_recovery_uses_registered_delegation_deliveries_builder(tmp_path: Path) -> None:
-    """P1-08 验收：子任务在父任务崩溃恢复前已终态时，recovery.py 必须调用已注册的 DelegationDeliveriesBuilder
-    产出完整交付物字段（artifacts / full_output_artifact_id / truncated），与正常委派唤醒完全一致。
+    """P1-08 验收：子任务在父任务崩溃恢复前已终态时，recovery.py 必须调用 register_delegation_plugins()
+    注册的真实 build_child_deliveries 单一真相源，对 >16k 长答复无损落盘并产出完整交付物字段
+    （artifacts / full_output_artifact_id / truncated=True），与正常委派唤醒完全一致。
     """
     engine = create_test_sqlite_engine(tmp_path / "p1-08-builder.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     prev_builder = get_delegation_deliveries_builder()
-    builder_calls: list[dict[str, Any]] = []
+    art_settings = ArtifactStorageSettings(s3_bucket="y-point")
+    app_settings = AppSettings(artifact=art_settings)
 
-    async def _custom_deliveries_builder(db: AsyncSession, children: Any, *, artifact_settings: Any = None) -> list[dict[str, Any]]:
-        del db
-        builder_calls.append({"child_ids": [c.id for c in children], "has_artifact_settings": artifact_settings is not None})
-        return [
-            {
-                "run_id": c.id,
-                "thread_id": c.thread_id,
-                "agent_id": c.agent_id,
-                "name": c.display_name or "子代理",
-                "task": c.display_name or "",
-                "state": str(c.state),
-                "answer": "统一构建器精简摘要",
-                "artifacts": [{"artifact_id": "art-deliv-1", "filename": "report.pdf"}],
-                "full_output_artifact_id": "art-full-text-99",
-                "truncated": True,
-            }
-            for c in children
-        ]
-
-    register_delegation_deliveries_builder(_custom_deliveries_builder)
     try:
         register_delegation_plugins()
+        assert get_delegation_deliveries_builder() is build_child_deliveries
+
+        long_child_answer = "RECOVERY-START-" + ("深度研究报告完整段落数据。" * 1700) + "-RECOVERY-END"
+        assert len(long_child_answer) > DELIVERY_INLINE_MAX_CHARS
+
         with tenant_scope(1):
             async with sessions.begin() as db:
                 db.add(Admin(id=1, username="p108-builder-u", password="x", role=UserRole.ADMIN))
@@ -1781,8 +2005,20 @@ async def test_p1_08_crash_recovery_uses_registered_delegation_deliveries_builde
                 claimed_parent = await claim_run(db, parent.id, worker_id="w-p108-b")
                 att = attempt_from_run(claimed_parent)
                 child = await create_run(db, 1, parent_run_id=parent.id, display_name="报告专员", input_text="生成长报告")
-                claimed_child = await claim_run(db, child.id, worker_id="w-p108-c")
-                await complete_run(db, claimed_child.id, attempt_from_run(claimed_child), final_text="原始超长输出")
+                child_id = child.id
+
+            await seed_ready_generated_artifact(
+                sessions,
+                child_id,
+                "p108-report-pub",
+                "report.pdf",
+                b"%PDF-1.4 p108 recovery artifact",
+                settings=art_settings,
+            )
+
+            async with sessions.begin() as db:
+                claimed_child = await claim_run(db, child_id, worker_id="w-p108-c")
+                await complete_run(db, claimed_child.id, attempt_from_run(claimed_child), final_text=long_child_answer)
 
                 tc = ToolCallPart(tool_name="delegate_to_agent", args={"instruction": "生成长报告"}, tool_call_id="call-p108-b")
                 st = HarnessState(
@@ -1814,14 +2050,16 @@ async def test_p1_08_crash_recovery_uses_registered_delegation_deliveries_builde
                     acts[0].id,
                     attempt=att,
                     outcome=ToolActionState.SUCCEEDED,
-                    external_receipt={"kind": "delegation", "child_run_ids": [child.id], "tool_name": "delegate_to_agent"},
+                    external_receipt={"kind": "delegation", "child_run_ids": [child_id], "tool_name": "delegate_to_agent"},
                     result_ref={"deferred": "CallDeferred", "requires_wait_interrupt": True},
                 )
                 await commit_run_step(db, att, snapshot_id=snap.id, expected_prev_checkpoint_id=None)
-                claimed_parent.state = RunState.QUEUED
-                claimed_parent.worker_id = None
-                claimed_parent.lease_token = None
-                claimed_parent.lease_expires_at = None
+                parent_row = await db.get(AgentRun, parent.id)
+                assert parent_row is not None
+                parent_row.state = RunState.QUEUED
+                parent_row.worker_id = None
+                parent_row.lease_token = None
+                parent_row.lease_expires_at = None
 
             del_spec = build_tool_spec(
                 AuthToolDefinition(
@@ -1842,22 +2080,21 @@ async def test_p1_08_crash_recovery_uses_registered_delegation_deliveries_builde
                 built = finalize_resolved_toolset(
                     tools=[Tool(_forbid_repeat, name="delegate_to_agent", takes_ctx=False)],
                     interrupt_on={},
-                    settings=AppSettings(),
+                    settings=app_settings,
                     tool_specs={"delegate_to_agent": del_spec},
                 )
                 assert not isinstance(built, str)
                 return built
 
-            model = ScriptedChatModel(responses=[ai_text("已收到带产物引用的子任务交付")])
+            model = ScriptedChatModel(responses=[ai_text("已收到真实构建器产出的带产物引用交付")])
             done = await execute_text_run(
                 sessions,
                 parent.id,
                 model,
                 resolve_tools=_resolve_tools,
-                settings=AppSettings(),
+                settings=app_settings,
             )
             assert done.state == RunState.COMPLETED
-            assert builder_calls == [{"child_ids": [child.id], "has_artifact_settings": True}]
             seen_returns = [
                 part.content
                 for req in model.seen_messages[0]
@@ -1866,10 +2103,25 @@ async def test_p1_08_crash_recovery_uses_registered_delegation_deliveries_builde
                 if isinstance(part, ToolReturnPart)
             ]
             assert len(seen_returns) == 1
-            text_return = str(seen_returns[0])
-            assert "art-deliv-1" in text_return
-            assert "art-full-text-99" in text_return
-            assert "统一构建器精简摘要" in text_return
+            payload = json.loads(str(seen_returns[0]))
+            results = payload["results"] if isinstance(payload, dict) else payload
+            assert isinstance(results, list) and len(results) == 1
+            entry = results[0]
+            assert entry["run_id"] == child_id
+            assert entry["truncated"] is True
+            assert "RECOVERY-START-" in entry["answer"]
+            assert "-RECOVERY-END" in entry["answer"]
+            full_art_id = entry["full_output_artifact_id"]
+            assert full_art_id
+            filenames = {a["filename"] for a in entry["artifacts"]}
+            assert "report.pdf" in filenames
+            assert entry["full_output_filename"] in filenames
+
+            async with sessions() as db:
+                spilled_art = await db.get(Artifact, full_art_id)
+                assert spilled_art is not None and spilled_art.state == ArtifactState.READY
+                spilled_bytes = await read_blob(spilled_art.storage_key, max_bytes=1024 * 1024, settings=art_settings)
+                assert spilled_bytes.decode("utf-8") == long_child_answer
     finally:
         register_delegation_deliveries_builder(prev_builder)
         await engine.dispose()

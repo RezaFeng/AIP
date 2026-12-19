@@ -80,6 +80,7 @@ RESERVED_CLIENT_REQUEST_KEY_PREFIXES: tuple[str, ...] = (
     "map:",
     "handoff:",
     "auto:",
+    "inbox:",
 )
 
 

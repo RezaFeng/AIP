@@ -828,3 +828,47 @@ async def test_p1_10_present_files_dynamic_tenant_relaxation_capped_and_tighteni
     finally:
         await manager.aclose()
         await engine.dispose()
+
+
+def test_p1_10_tighten_authorization_decisions_intersects_constraints_even_with_single_merged_capability() -> None:
+    """P1-10 加固单测：当一侧 effective_capabilities 为空但携带非空 effective_constraints 时，
+    即使 len(merged_caps) == 1，tighten_authorization_decisions 也必须将双方 effective_constraints 交集收紧
+    并同步反映到 merged_caps[0] 与只读/冲突 fail-closed 判定上。
+    """
+    base_cap = artifact_capability(max_file_bytes=4096, max_total_bytes=8192)
+    base = ToolAuthorizationDecision(
+        outcome=ToolAuthOutcome.ALLOW,
+        reason=ToolAuthReason.ALLOWED,
+        effective_capabilities=(base_cap,),
+        effective_constraints=base_cap.constraints,
+    )
+    live_capless_tighter = ToolAuthorizationDecision(
+        outcome=ToolAuthOutcome.ALLOW,
+        reason=ToolAuthReason.ALLOWED,
+        effective_capabilities=(),
+        effective_constraints=(("max_file_bytes", 512), ("max_total_bytes", 2048)),
+    )
+    tightened = tighten_authorization_decisions(base, live_capless_tighter)
+    assert tightened.outcome == ToolAuthOutcome.ALLOW
+    assert dict(tightened.effective_constraints)["max_file_bytes"] == 512
+    assert dict(tightened.effective_constraints)["max_total_bytes"] == 2048
+    assert len(tightened.effective_capabilities) == 1
+    assert tightened.effective_capabilities[0].constraint_map()["max_file_bytes"] == 512
+
+    # 反向场景：base 无 capability 但带只读约束，live 带 WORKSPACE:WRITE(shared) -> 必须交集后 fail-closed 拒绝
+    base_readonly_constraint = ToolAuthorizationDecision(
+        outcome=ToolAuthOutcome.ALLOW,
+        reason=ToolAuthReason.ALLOWED,
+        effective_capabilities=(),
+        effective_constraints=(("workspace_mode", AgentWorkspaceMode.READONLY.value),),
+    )
+    live_write_cap = workspace_capability(CapabilityOperation.WRITE, workspace_mode=AgentWorkspaceMode.SHARED.value)
+    live_write = ToolAuthorizationDecision(
+        outcome=ToolAuthOutcome.ALLOW,
+        reason=ToolAuthReason.ALLOWED,
+        effective_capabilities=(live_write_cap,),
+        effective_constraints=live_write_cap.constraints,
+    )
+    denied = tighten_authorization_decisions(base_readonly_constraint, live_write)
+    assert denied.outcome == ToolAuthOutcome.DENY
+    assert denied.reason == ToolAuthReason.READONLY_WORKSPACE

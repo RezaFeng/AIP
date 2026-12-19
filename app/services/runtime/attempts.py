@@ -1021,9 +1021,13 @@ async def release_root_budget_action(
     *,
     run_id: str,
     action_id: str,
+    locked_root: AgentRun | None = None,
 ) -> RootUsageBudgetTracker | None:
     """在根运行行锁下释放未实际发出的预留配额（如 NOT_SENT 失败或取消前回收）。"""
-    root, _current = await _lock_run_and_verified_root(db, run_id=run_id)
+    if locked_root is not None:
+        root: AgentRun | None = locked_root
+    else:
+        root, _current = await _lock_run_and_verified_root(db, run_id=run_id)
     if root is None:
         return None
     tracker = RootUsageBudgetTracker.from_dict(root.root_budget_state, default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS)

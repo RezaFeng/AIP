@@ -658,7 +658,7 @@ def assemble_model_request_context(
         if unit.layer != ContextLayer.L4:
             continue
         cost = unit.total_tokens + len(unit.messages) * _SERIALIZATION_PER_MSG_TOKENS
-        if cost > remaining:
+        if strict_window and cost > remaining:
             dropped.append(DroppedFragmentRecord(unit.unit_id, ContextLayer.L4.value, "budget_exceeded", cost, unit.source_version))
             continue
         kept_unit_indices.add(idx)
@@ -669,7 +669,7 @@ def assemble_model_request_context(
         if frag.layer != ContextLayer.L4:
             continue
         cost = frag.token_cost() + _MESSAGE_FRAMING_TOKENS + _SERIALIZATION_PER_MSG_TOKENS
-        if cost > remaining:
+        if strict_window and cost > remaining:
             dropped.append(DroppedFragmentRecord(frag.fragment_id, ContextLayer.L4.value, "budget_exceeded", cost, frag.source_version))
             continue
         kept_l4_frags.append(frag)
@@ -682,7 +682,7 @@ def assemble_model_request_context(
         if unit.layer != ContextLayer.L5:
             continue
         cost = unit.total_tokens + len(unit.messages) * _SERIALIZATION_PER_MSG_TOKENS
-        if cost > remaining:
+        if strict_window and cost > remaining:
             dropped.append(DroppedFragmentRecord(unit.unit_id, ContextLayer.L5.value, "budget_exceeded", cost, unit.source_version))
             continue
         kept_unit_indices.add(idx)
@@ -693,7 +693,7 @@ def assemble_model_request_context(
         if frag.layer != ContextLayer.L5:
             continue
         cost = frag.token_cost() + _MESSAGE_FRAMING_TOKENS + _SERIALIZATION_PER_MSG_TOKENS
-        if cost > remaining:
+        if strict_window and cost > remaining:
             dropped.append(DroppedFragmentRecord(frag.fragment_id, ContextLayer.L5.value, "budget_exceeded", cost, frag.source_version))
             continue
         kept_l5_frags.append(frag)

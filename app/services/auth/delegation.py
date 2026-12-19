@@ -1076,22 +1076,30 @@ def tighten_authorization_decisions(
     else:
         merged_caps = base.effective_capabilities or live.effective_capabilities
 
-    if len(merged_caps) == 1:
-        merged_cap_constraints: tuple[tuple[str, Any], ...] = merged_caps[0].constraints
-    elif base.effective_constraints and live.effective_constraints:
-        inter_map, inter_reason, inter_msg = intersect_capability_constraints(
-            dict(base.effective_constraints),
-            dict(live.effective_constraints),
-        )
-        if inter_map is None or inter_reason is not None:
-            capability_conflict = True
-            capability_conflict_reason = inter_reason or ToolAuthReason.CAPABILITY_DENIED
-            capability_conflict_message = inter_msg or capability_conflict_message
-            merged_cap_constraints = ()
-        else:
-            merged_cap_constraints = tuple((k, inter_map[k]) for k in sorted(inter_map.keys()))
-    else:
-        merged_cap_constraints = base.effective_constraints or live.effective_constraints
+    constraint_sources: list[dict[str, Any]] = []
+    if len(merged_caps) == 1 and merged_caps[0].constraints:
+        constraint_sources.append(dict(merged_caps[0].constraints))
+    if base.effective_constraints:
+        constraint_sources.append(dict(base.effective_constraints))
+    if live.effective_constraints:
+        constraint_sources.append(dict(live.effective_constraints))
+
+    merged_cap_constraints: tuple[tuple[str, Any], ...] = ()
+    if not capability_conflict and constraint_sources:
+        acc_map: dict[str, Any] = constraint_sources[0]
+        for next_map in constraint_sources[1:]:
+            inter_map, inter_reason, inter_msg = intersect_capability_constraints(acc_map, next_map)
+            if inter_map is None or inter_reason is not None:
+                capability_conflict = True
+                capability_conflict_reason = inter_reason or ToolAuthReason.CAPABILITY_DENIED
+                capability_conflict_message = inter_msg or capability_conflict_message
+                acc_map = {}
+                break
+            acc_map = inter_map
+        if not capability_conflict:
+            merged_cap_constraints = tuple((k, _freeze_constraint_value(acc_map[k])) for k in sorted(acc_map.keys()))
+            if len(merged_caps) == 1:
+                merged_caps = (replace(merged_caps[0], constraints=merged_cap_constraints),)
 
     if winner.outcome != ToolAuthOutcome.DENY:
         if invalid_tier:

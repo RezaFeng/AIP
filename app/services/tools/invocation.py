@@ -346,14 +346,13 @@ async def settle_unstarted_action(
         AgentRun.state.in_((RunState.RUNNING, RunState.CANCEL_REQUESTED)),
         AgentRun.is_deleted == 0,
     )
-    fenced_run = await db.scalar(
-        select(AgentRun)
-        .where(*run_fence_predicates)
-        .with_for_update()
-        .execution_options(populate_existing=True)
+    _fenced_run, root_run = await _lock_fenced_run_and_verified_root(
+        db,
+        attempt=attempt,
+        allowed_states=(RunState.RUNNING, RunState.CANCEL_REQUESTED),
+        fence_error_message="执行器租约已失效或运行已被接管，拒绝结算未发出工具动作",
+        handoff_conflict_message="监督根并发转交持续冲突，拒绝结算未发出工具动作",
     )
-    if fenced_run is None:
-        raise RunConflictError("执行器租约已失效或运行已被接管，拒绝结算未发出工具动作")
 
     resolved_disposition = (
         (failure_disposition or ToolFailureDisposition.NOT_SENT).value
@@ -415,6 +414,7 @@ async def settle_unstarted_action(
         db,
         run_id=action.run_id,
         action_id=f"tool_action:{action.id}",
+        locked_root=root_run,
     )
     return True
 
@@ -482,11 +482,16 @@ async def apply_action_approval_decision(
     return res.rowcount == 1
 
 
-def _run_matches_attempt(run: AgentRun | None, attempt: AttemptRef) -> bool:
+def _run_matches_attempt(
+    run: AgentRun | None,
+    attempt: AttemptRef,
+    *,
+    allowed_states: tuple[RunState, ...] = (RunState.RUNNING,),
+) -> bool:
     return bool(
         run is not None
         and run.is_deleted == 0
-        and run.state == RunState.RUNNING
+        and run.state in allowed_states
         and int(run.tenant_id) == attempt.tenant_id
         and run.id == attempt.run_id
         and run.worker_id == attempt.worker_id
@@ -512,18 +517,15 @@ async def _resolve_lineage_ids(db: AsyncSession, run_id: str) -> list[str]:
     return chain
 
 
-async def acquire_action_dispatch(
+async def _lock_fenced_run_and_verified_root(
     db: AsyncSession,
-    action_id: str,
     *,
     attempt: AttemptRef,
-    auth_ref: str | None = None,
-) -> RunToolAction:
-    """边界 3（发送前 CAS）：按升序锁序锁定完整监督链与当前 Run，锁内复核监督根一致（防并发转交 TOCTOU）、
-    仍在 RUNNING 且 Attempt 有效，再原子预留新根预算并转入 DISPATCHING。
-    """
-    run: AgentRun | None = None
-    root_run: AgentRun | None = None
+    allowed_states: tuple[RunState, ...],
+    fence_error_message: str,
+    handoff_conflict_message: str,
+) -> tuple[AgentRun, AgentRun]:
+    """按升序 AgentRun.id 锁定完整监督链并在 SAVEPOINT 内复核五元组 Attempt 围栏与监督根一致，杜绝 AB-BA 死锁与并发转交 TOCTOU。"""
     for _ in range(8):
         lineage_ids = await _resolve_lineage_ids(db, attempt.run_id)
         candidate_root_id = lineage_ids[-1]
@@ -543,19 +545,19 @@ async def acquire_action_dispatch(
             )
             runs_by_id = {r.id: r for r in locked_runs}
             current_run = runs_by_id.get(attempt.run_id)
-            if not _run_matches_attempt(current_run, attempt):
+            if not _run_matches_attempt(current_run, attempt, allowed_states=allowed_states):
                 await sp.rollback()
-                raise RunConflictError("运行已取消或执行世代已变更，拒绝取得本地派发权")
+                raise RunConflictError(fence_error_message)
             fenced_id = await db.scalar(
                 select(AgentRun.id).where(
                     *attempt_fencing_predicates(AgentRun, attempt),
-                    AgentRun.state == RunState.RUNNING,
+                    AgentRun.state.in_(allowed_states),
                     AgentRun.is_deleted == 0,
                 )
             )
             if fenced_id is None:
                 await sp.rollback()
-                raise RunConflictError("运行已取消或执行世代已变更，拒绝取得本地派发权")
+                raise RunConflictError(fence_error_message)
             # 锁内复核当前真实监督根及完整父链是否均处于本次锁集内且根未发生变化（防 PG16 并发转交跨连接 TOCTOU）
             budget_authority = get_action_budget_authority()
             actual_root_id = await budget_authority.resolve_root_run_id(db, attempt.run_id)
@@ -580,18 +582,35 @@ async def acquire_action_dispatch(
                 # 监督根已因并发转交变更：回滚子事务释放旧锁序，下一轮按最新监督根升序加锁，杜绝反向加锁死锁
                 await sp.rollback()
                 continue
-            run = current_run
+            assert current_run is not None
             root_run = runs_by_id[actual_root_id]
             await sp.commit()
-            break
+            return current_run, root_run
         except BaseException:
             if sp.is_active:
                 await sp.rollback()
             raise
-    else:
-        raise RunConflictError("监督根并发转交持续冲突，拒绝取得本地派发权")
+    raise RunConflictError(handoff_conflict_message)
 
-    assert run is not None and root_run is not None
+
+async def acquire_action_dispatch(
+    db: AsyncSession,
+    action_id: str,
+    *,
+    attempt: AttemptRef,
+    auth_ref: str | None = None,
+) -> RunToolAction:
+    """边界 3（发送前 CAS）：按升序锁序锁定完整监督链与当前 Run，锁内复核监督根一致（防并发转交 TOCTOU）、
+    仍在 RUNNING 且 Attempt 有效，再原子预留新根预算并转入 DISPATCHING。
+    """
+    _run, root_run = await _lock_fenced_run_and_verified_root(
+        db,
+        attempt=attempt,
+        allowed_states=(RunState.RUNNING,),
+        fence_error_message="运行已取消或执行世代已变更，拒绝取得本地派发权",
+        handoff_conflict_message="监督根并发转交持续冲突，拒绝取得本地派发权",
+    )
+
     action = await db.scalar(
         select(RunToolAction)
         .where(

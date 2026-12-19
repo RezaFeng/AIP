@@ -157,6 +157,7 @@ class ActionBudgetAuthorityPort(Protocol):
         *,
         run_id: str,
         action_id: str,
+        locked_root: Any = None,
     ) -> RootUsageBudgetTracker | None: ...
 
 

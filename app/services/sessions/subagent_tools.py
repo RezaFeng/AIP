@@ -373,9 +373,11 @@ async def _enforce_subagent_quotas(
         )
     effective_run = run_settings if run_settings is not None else RunRuntimeSettings()
     max_per_turn = max(1, int(effective_run.max_subagents_per_turn))
-    if capability_max_subagent_budget is not None:
-        max_per_turn = min(max_per_turn, max(0, int(capability_max_subagent_budget)))
     max_per_window = max(1, int(effective_run.max_subagents_per_session_window))
+    if capability_max_subagent_budget is not None:
+        cap_budget = max(0, int(capability_max_subagent_budget))
+        max_per_turn = min(max_per_turn, cap_budget)
+        max_per_window = min(max_per_window, cap_budget)
 
     turn_spawned = int(
         await db.scalar(
