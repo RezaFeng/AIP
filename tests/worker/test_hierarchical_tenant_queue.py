@@ -220,10 +220,10 @@ async def test_backlog_flood_surfaces_other_tenant_and_p0_without_index_regressi
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     try:
         base = shanghai_now(naive=True)
-        # 租户 1 灌入 25 条 P2 自动化洪峰（超过 limit=2 对应的 scan_limit=10）
+        # 租户 1 灌入 40 条 P2 自动化洪峰（超过默认 FairSchedulingPolicy.min_scan_window=32）
         with tenant_scope(1):
             async with sessions.begin() as db:
-                for idx in range(25):
+                for idx in range(40):
                     r = await create_run(db, owner_id=1, input_text=f"flood-{idx}", automation_id="auto-flood")
                     r.create_time = base + timedelta(seconds=idx + 1)
         # 租户 2 在队尾提交 1 条 P0 交互任务

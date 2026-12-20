@@ -13,7 +13,7 @@ import pytest
 from sqlalchemy import func, select, update
 
 from app.core.custom_exception import CustomException
-from app.core.enums.run import RunEventType, RunState, SessionSubmissionReason
+from app.core.enums.run import RunEventType, RunState, SessionSubmissionReason, TaskIntentKind as CoreTaskIntentKind
 from app.models.auth import Admin
 from app.models.run import AgentRun, AgentRunEvent
 from app.models.session import AgentSession
@@ -32,7 +32,10 @@ from tests.support.v2 import v2_test_env
 
 
 def test_issue46_canonical_task_intent_and_single_enum_statuses() -> None:
-    """验收 1：CanonicalTaskIntent 规范化语义等价与互斥校验，以及 TASK_LIFECYCLE_STATUSES 单一枚举派生。"""
+    """验收 1：CanonicalTaskIntent 规范化语义等价与互斥校验、TaskIntentKind 枚举分层归位及 TASK_LIFECYCLE_STATUSES 单一枚举派生。"""
+    assert TaskIntentKind is CoreTaskIntentKind
+    assert TaskIntentKind.__module__ == "app.core.enums.run"
+
     sub_omitted = SessionRunSubmitIn(input_text="继续处理")
     sub_explicit_false = SessionRunSubmitIn(input_text="继续处理", start_new_task=False)
     sub_start_new = SessionRunSubmitIn(input_text="新建任务", start_new_task=True)
@@ -299,31 +302,58 @@ async def test_issue46_bidirectional_conflict_pairs_zero_side_effects_and_legacy
         assert r4.status_code == 201
         await _assert_conflict("k-res-b", {"input_text": "恢复文案B", "resume_task_id": "task-A"})
 
-        # 历史无 submitted_task_intent 旧记录保守单向兼容验证
+        # 历史无 submitted_task_intent 旧记录保守单向兼容验证（details=None 与 details 缺少该键均属 MISSING）
         legacy_run_id = r2.json()["id"]
-        async with env.sessions.begin() as db:
-            await db.execute(
-                update(AgentRunEvent)
-                .where(AgentRunEvent.run_id == legacy_run_id, AgentRunEvent.sequence == 1)
-                .values(details=None)
-            )
-        async with env.sessions() as db:
-            matched_legacy_new = await matching_retry(
-                db,
-                1,
-                session_id,
-                SessionRunCreateIn(input_text="新开任务文案", start_new_task=True, request_key="k-new"),
-            )
-            assert matched_legacy_new is not None and matched_legacy_new.id == legacy_run_id
-            with pytest.raises(CustomException) as exc_info:
-                await matching_retry(
+        for legacy_details in (None, {"legacy_meta": "pre-issue46"}):
+            async with env.sessions.begin() as db:
+                await db.execute(
+                    update(AgentRunEvent)
+                    .where(AgentRunEvent.run_id == legacy_run_id, AgentRunEvent.sequence == 1)
+                    .values(details=legacy_details)
+                )
+            async with env.sessions() as db:
+                matched_legacy_new = await matching_retry(
                     db,
                     1,
                     session_id,
-                    SessionRunCreateIn(input_text="新开任务文案", start_new_task=False, request_key="k-new"),
+                    SessionRunCreateIn(input_text="新开任务文案", start_new_task=True, request_key="k-new"),
                 )
-            assert exc_info.value.status_code == 409
-            assert (exc_info.value.data or {}).get("reason") == SessionSubmissionReason.REQUEST_CONFLICT
+                assert matched_legacy_new is not None and matched_legacy_new.id == legacy_run_id
+                with pytest.raises(CustomException) as exc_info:
+                    await matching_retry(
+                        db,
+                        1,
+                        session_id,
+                        SessionRunCreateIn(input_text="新开任务文案", start_new_task=False, request_key="k-new"),
+                    )
+                assert exc_info.value.status_code == 409
+                assert (exc_info.value.data or {}).get("reason") == SessionSubmissionReason.REQUEST_CONFLICT
+
+        # 损坏的 submitted_task_intent 必须 fail-closed 返 409 REQUEST_CONFLICT，严禁降级到 _matches_legacy_task_intent！
+        # 注意 legacy_run_id 的 run.task_list.task_id == f"task-{legacy_run_id}"，若错误降级到旧逻辑会放行 start_new_task=True。
+        corrupted_details_cases: list[Any] = [
+            {"submitted_task_intent": None},
+            {"submitted_task_intent": "start_new"},
+            {"submitted_task_intent": ["start_new"]},
+            {"submitted_task_intent": {"mode": "garbage"}},
+            {"submitted_task_intent": {"mode": "resume"}},
+            {"submitted_task_intent": {"mode": "resume", "resume_task_id": "   "}},
+            {"submitted_task_intent": {"mode": "resume", "resume_task_id": 123}},
+            {"submitted_task_intent": {"mode": "continue", "resume_task_id": "task-A"}},
+            {"submitted_task_intent": {"mode": "continue", "resume_task_id": ""}},
+            {"submitted_task_intent": {"mode": "start_new", "extra": "unexpected"}},
+            ["corrupted-non-dict-details"],
+        ]
+        for corrupted_details in corrupted_details_cases:
+            async with env.sessions.begin() as db:
+                await db.execute(
+                    update(AgentRunEvent)
+                    .where(AgentRunEvent.run_id == legacy_run_id, AgentRunEvent.sequence == 1)
+                    .values(details=corrupted_details)
+                )
+            # 通过完整 HTTP 端点与 matching_retry 双向验证均 fail-closed 返 409，绝不降级放行
+            await _assert_conflict("k-new", {"input_text": "新开任务文案", "start_new_task": True})
+            await _assert_conflict("k-new", {"input_text": "新开任务文案", "start_new_task": False})
 
 
 @pytest.mark.anyio

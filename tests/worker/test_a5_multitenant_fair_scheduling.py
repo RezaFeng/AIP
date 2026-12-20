@@ -25,7 +25,6 @@ from app.services.runtime.lifecycle import attempt_from_run, create_run
 from app.services.worker.admission import (
     DatabaseRunQueue,
     FairSchedulingPolicy,
-    RunningLoadSnapshot,
 )
 from tests.support.v2 import create_test_sqlite_engine
 
@@ -115,6 +114,14 @@ def test_fair_scheduling_policy_defaults_and_validation() -> None:
     assert default_policy.aging_step_seconds * 3 <= 540.0
     assert default_policy.background_min_share_interval == 8
     assert default_policy.max_service_credit >= default_policy.background_min_share_interval
+    assert default_policy.per_tenant_interleave_burst == 2
+    assert default_policy.scan_multiplier == 4
+    assert default_policy.min_scan_window == 32
+    assert default_policy.max_scan_window == 256
+    assert default_policy.resolve_scan_limit(1) == 32
+    assert default_policy.resolve_scan_limit(4) == 32
+    assert default_policy.resolve_scan_limit(16) == 64
+    assert default_policy.resolve_scan_limit(100) == 256
 
     with pytest.raises(ValueError, match="aging_step_seconds"):
         FairSchedulingPolicy(aging_step_seconds=0.0)
@@ -128,10 +135,19 @@ def test_fair_scheduling_policy_defaults_and_validation() -> None:
         FairSchedulingPolicy(max_tracked_owners=0)
     with pytest.raises(ValueError, match="max_tenant_backlog_probes"):
         FairSchedulingPolicy(max_tenant_backlog_probes=0)
+    with pytest.raises(ValueError, match="per_tenant_interleave_burst"):
+        FairSchedulingPolicy(per_tenant_interleave_burst=0)
+    with pytest.raises(ValueError, match="scan_multiplier"):
+        FairSchedulingPolicy(scan_multiplier=0)
+    with pytest.raises(ValueError, match="min_scan_window"):
+        FairSchedulingPolicy(min_scan_window=0)
+    with pytest.raises(ValueError, match="max_scan_window"):
+        FairSchedulingPolicy(min_scan_window=64, max_scan_window=32)
 
 
-def test_issue39_starvation_reproduction_aged_1h_background_vs_continuous_interactive() -> None:
-    """复现 Review/Issue #39：旧版严格层级令等待 1 小时的租户 B 得 0/100 槽；新版老化晋升后立即可得槽且零饿死。"""
+@pytest.mark.anyio
+async def test_issue39_starvation_reproduction_aged_1h_background_vs_continuous_interactive(tmp_path: Path) -> None:
+    """复现 Review/Issue #39：旧版严格层级令等待 1 小时的租户 B 得 0/100 槽；新版生产 claim_batch 老化晋升后立即可得槽且零饿死。"""
     base_now = shanghai_now(naive=True)
 
     # 1. 基线复现：旧版严格 for tier in (0, 1, 2, 3) 给租户 B 0/100 槽
@@ -158,192 +174,264 @@ def test_issue39_starvation_reproduction_aged_1h_background_vs_continuous_intera
             baseline_b_slots += 1
     assert baseline_b_slots == 0, f"旧版严格层级基线应当复现 0/100 饿死，实际={baseline_b_slots}"
 
-    # 2. 新版调度器：单个等待 1 小时的租户 B 后台任务在第 1 轮立即晋升至有效 Tier 0 并被认领
-    current_time = [base_now]
-    queue = DatabaseRunQueue(MagicMock(), clock=lambda: current_time[0])
-    tenant_b_single = _make_synthetic_run(
-        "tenant-b-bg-aged-1h-new",
-        tenant_id=2,
-        owner_id=201,
-        create_time=base_now - timedelta(hours=1),
-        execution_mode=RunExecutionMode.BACKGROUND.value,
-        trigger_source=RunTriggerSource.DELEGATION.value,
-        parent_run_id="parent-b",
-    )
-    single_b_claimed_round: int | None = None
-    for round_idx in range(100):
-        current_time[0] = base_now + timedelta(seconds=round_idx)
-        tenant_a_p0 = _make_synthetic_run(
-            f"new-a-p0-{round_idx}",
-            tenant_id=1,
-            owner_id=101,
-            create_time=current_time[0],
+    # 2. 新版生产调度器：单个等待 1 小时的租户 B 后台任务在第 1 轮立即晋升至有效 Tier 0 并被认领
+    engine_single = create_test_sqlite_engine(tmp_path / "issue39-aged-single.db")
+    sessions_single = async_sessionmaker(engine_single, expire_on_commit=False)
+    try:
+        current_time = [base_now]
+        queue = DatabaseRunQueue(sessions_single, clock=lambda: current_time[0])
+        with tenant_scope(2):
+            async with sessions_single.begin() as db:
+                parent_b = await create_run(db, owner_id=200, input_text="parent-b")
+                parent_b.state = RunState.INTERRUPTED
+                bg_single = await create_run(
+                    db,
+                    owner_id=201,
+                    parent_run_id=parent_b.id,
+                    execution_mode=RunExecutionMode.BACKGROUND.value,
+                    trigger_source=RunTriggerSource.DELEGATION.value,
+                    input_text="tenant-b-bg-aged-1h-new",
+                )
+                bg_single.create_time = base_now - timedelta(hours=1)
+        single_b_claimed_round: int | None = None
+        for round_idx in range(100):
+            current_time[0] = base_now + timedelta(seconds=round_idx)
+            with tenant_scope(1):
+                async with sessions_single.begin() as db:
+                    r_a = await create_run(db, owner_id=101, input_text=f"new-a-p0-{round_idx}")
+                    r_a.create_time = current_time[0]
+            batch = await queue.claim_batch(1, include_approved=False)
+            assert len(batch) == 1
+            if batch[0].run.tenant_id == 2:
+                single_b_claimed_round = round_idx
+            with tenant_scope(batch[0].run.tenant_id):
+                async with sessions_single.begin() as db:
+                    await complete_run(db, batch[0].run.id, attempt_from_run(batch[0].run), final_text="ok")
+        assert single_b_claimed_round == 0, f"等待 1 小时的后台任务应在第 1 轮立即获选，实际第 {single_b_claimed_round} 轮"
+    finally:
+        await engine_single.dispose()
+
+    # 3. 新版生产调度器：租户 B 持续有等待 1 小时的后台积压（20 条），租户 A 连续 100 轮新交互到达
+    engine_stream = create_test_sqlite_engine(tmp_path / "issue39-aged-stream.db")
+    sessions_stream = async_sessionmaker(engine_stream, expire_on_commit=False)
+    try:
+        current_time = [base_now]
+        queue_stream = DatabaseRunQueue(sessions_stream, clock=lambda: current_time[0])
+        b_backlog_ids: set[str] = set()
+        with tenant_scope(2):
+            async with sessions_stream.begin() as db:
+                parent_b2 = await create_run(db, owner_id=200, input_text="parent-b-stream")
+                parent_b2.state = RunState.INTERRUPTED
+                for i in range(20):
+                    r_bg = await create_run(
+                        db,
+                        owner_id=201,
+                        parent_run_id=parent_b2.id,
+                        execution_mode=RunExecutionMode.BACKGROUND.value,
+                        trigger_source=RunTriggerSource.DELEGATION.value,
+                        input_text=f"tenant-b-aged-bg-{i}",
+                    )
+                    r_bg.create_time = base_now - timedelta(hours=1) + timedelta(seconds=i)
+                    b_backlog_ids.add(r_bg.id)
+        stream_counts: Counter[int] = Counter()
+        for round_idx in range(100):
+            current_time[0] = base_now + timedelta(seconds=round_idx)
+            with tenant_scope(1):
+                async with sessions_stream.begin() as db:
+                    r_a = await create_run(db, owner_id=101, input_text=f"stream-a-p0-{round_idx}")
+                    r_a.create_time = current_time[0]
+            batch = await queue_stream.claim_batch(1, include_approved=False)
+            assert len(batch) == 1
+            picked = batch[0].run
+            stream_counts[picked.tenant_id] += 1
+            b_backlog_ids.discard(picked.id)
+            with tenant_scope(picked.tenant_id):
+                async with sessions_stream.begin() as db:
+                    await complete_run(db, picked.id, attempt_from_run(picked), final_text="ok")
+
+        assert not b_backlog_ids, f"租户 B 20 条老化 1 小时的后台任务应在 100 轮内全部消化完毕，剩余={len(b_backlog_ids)}"
+        assert stream_counts[2] == 20
+        assert stream_counts[1] == 80
+        logger.info(
+            "[A5-Issue39-Aged1h] baseline_b=0/100 new_single_b_round={} stream_b={}/100 stream_a={}/100",
+            single_b_claimed_round,
+            stream_counts[2],
+            stream_counts[1],
         )
-        pool = [tenant_a_p0] + ([tenant_b_single] if single_b_claimed_round is None else [])
-        chosen = queue._fair_select_candidates(pool, limit=1, now=current_time[0])
-        assert len(chosen) == 1
-        if chosen[0].tenant_id == 2:
-            single_b_claimed_round = round_idx
-    assert single_b_claimed_round == 0, f"等待 1 小时的后台任务应在第 1 轮立即获选，实际第 {single_b_claimed_round} 轮"
-
-    # 3. 新版调度器：租户 B 持续有等待 1 小时的后台积压（例如 20 条），租户 A 连续 100 轮新交互到达
-    queue_stream = DatabaseRunQueue(MagicMock(), clock=lambda: current_time[0])
-    b_backlog = deque(
-        _make_synthetic_run(
-            f"tenant-b-aged-bg-{i}",
-            tenant_id=2,
-            owner_id=201,
-            create_time=base_now - timedelta(hours=1) + timedelta(seconds=i),
-            execution_mode=RunExecutionMode.BACKGROUND.value,
-            trigger_source=RunTriggerSource.DELEGATION.value,
-            parent_run_id="parent-b",
-        )
-        for i in range(20)
-    )
-    stream_counts: Counter[int] = Counter()
-    for round_idx in range(100):
-        current_time[0] = base_now + timedelta(seconds=round_idx)
-        tenant_a_p0 = _make_synthetic_run(
-            f"stream-a-p0-{round_idx}",
-            tenant_id=1,
-            owner_id=101,
-            create_time=current_time[0],
-        )
-        pool = [tenant_a_p0, *b_backlog]
-        chosen = queue_stream._fair_select_candidates(pool, limit=1, now=current_time[0])
-        picked = chosen[0]
-        stream_counts[picked.tenant_id] += 1
-        if picked.tenant_id == 2:
-            b_backlog.remove(picked)
-
-    assert not b_backlog, f"租户 B 20 条老化 1 小时的后台任务应在 100 轮内全部消化完毕，剩余={len(b_backlog)}"
-    assert stream_counts[2] == 20
-    assert stream_counts[1] == 80
-    logger.info(
-        "[A5-Issue39-Aged1h] baseline_b=0/100 new_single_b_round={} stream_b={}/100 stream_a={}/100",
-        single_b_claimed_round,
-        stream_counts[2],
-        stream_counts[1],
-    )
+    finally:
+        await engine_stream.dispose()
 
 
-def test_fresh_background_guaranteed_min_share_before_aging_100_rounds_1_slot() -> None:
+@pytest.mark.anyio
+async def test_fresh_background_guaranteed_min_share_before_aging_100_rounds_1_slot(tmp_path: Path) -> None:
     """即使租户 B 的后台任务刚刚入队（远未达到 180s 老化阈值），在 100 轮单槽连续交互洪峰下仍获得保底服务份额。"""
-    base_now = shanghai_now(naive=True)
-    policy = FairSchedulingPolicy(aging_step_seconds=180.0, background_min_share_interval=8)
-    queue = DatabaseRunQueue(MagicMock(), policy=policy)
+    engine = create_test_sqlite_engine(tmp_path / "a5-fresh-100r.db")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        base_now = shanghai_now(naive=True)
+        now_box = [base_now]
+        policy = FairSchedulingPolicy(aging_step_seconds=180.0, background_min_share_interval=8)
+        queue = DatabaseRunQueue(sessions, policy=policy, clock=lambda: now_box[0])
 
-    b_selected_rounds: list[int] = []
-    a_selected_rounds: list[int] = []
-    b_wait_rounds: list[float] = []
-    b_enqueued_round = 0
-    b_seq = 0
+        with tenant_scope(2):
+            async with sessions.begin() as db:
+                parent_b = await create_run(db, owner_id=200, input_text="parent-fresh-b")
+                parent_b.state = RunState.INTERRUPTED
+                parent_b_id = parent_b.id
 
-    for round_idx in range(100):
-        # 仅推进 1 秒/轮（总计 100s < 180s 老化步长），纯粹验证跨调用保底低优份额
-        round_now = base_now + timedelta(seconds=round_idx)
-        tenant_a_p0 = _make_synthetic_run(
-            f"fresh-a-p0-{round_idx}",
-            tenant_id=1,
-            owner_id=101,
-            create_time=round_now,
+        b_selected_rounds: list[int] = []
+        a_selected_rounds: list[int] = []
+        b_wait_rounds: list[float] = []
+        b_enqueued_round = 0
+        b_active_id: str | None = None
+        b_seq = 0
+
+        for round_idx in range(100):
+            # 仅推进 1 秒/轮（总计 100s < 180s 老化步长），纯粹验证跨调用保底低优份额
+            now_box[0] = base_now + timedelta(seconds=round_idx)
+            with tenant_scope(1):
+                async with sessions.begin() as db:
+                    r_a = await create_run(db, owner_id=101, input_text=f"fresh-a-p0-{round_idx}")
+                    r_a.create_time = now_box[0]
+            if b_active_id is None:
+                with tenant_scope(2):
+                    async with sessions.begin() as db:
+                        r_b = await create_run(
+                            db,
+                            owner_id=201,
+                            parent_run_id=parent_b_id,
+                            execution_mode=RunExecutionMode.BACKGROUND.value,
+                            trigger_source=RunTriggerSource.DELEGATION.value,
+                            input_text=f"fresh-b-bg-{b_seq}",
+                        )
+                        r_b.create_time = base_now + timedelta(seconds=b_enqueued_round)
+                        b_active_id = r_b.id
+
+            batch = await queue.claim_batch(1, include_approved=False)
+            assert len(batch) == 1
+            picked = batch[0].run
+            if picked.tenant_id == 2:
+                b_selected_rounds.append(round_idx)
+                b_wait_rounds.append(float(round_idx - b_enqueued_round))
+                b_seq += 1
+                b_enqueued_round = round_idx + 1
+                b_active_id = None
+            else:
+                a_selected_rounds.append(round_idx)
+            with tenant_scope(picked.tenant_id):
+                async with sessions.begin() as db:
+                    await complete_run(db, picked.id, attempt_from_run(picked), final_text="ok")
+
+        expected_min_b = 100 // policy.background_min_share_interval
+        assert len(b_selected_rounds) >= expected_min_b, (
+            f"未达到低优保底份额：actual={len(b_selected_rounds)} expected>={expected_min_b}"
         )
-        tenant_b_bg = _make_synthetic_run(
-            f"fresh-b-bg-{b_seq}",
-            tenant_id=2,
-            owner_id=201,
-            create_time=base_now + timedelta(seconds=b_enqueued_round),
-            execution_mode=RunExecutionMode.BACKGROUND.value,
-            trigger_source=RunTriggerSource.DELEGATION.value,
-            parent_run_id="parent-b",
+        assert len(a_selected_rounds) >= 80, f"交互响应份额不得退化：a_slots={len(a_selected_rounds)}"
+        assert max(b_wait_rounds) <= policy.background_min_share_interval - 1
+        logger.info(
+            "[A5-Fresh-1Slot-100R] tenant_a={}/100 ({:.1%}) tenant_b={}/100 ({:.1%}) "
+            "b_wait_rounds_max={:.1f} p95={:.1f} p99={:.1f}",
+            len(a_selected_rounds),
+            len(a_selected_rounds) / 100.0,
+            len(b_selected_rounds),
+            len(b_selected_rounds) / 100.0,
+            max(b_wait_rounds),
+            _percentile(b_wait_rounds, 0.95),
+            _percentile(b_wait_rounds, 0.99),
         )
-        pool = [tenant_a_p0, tenant_b_bg]
-        chosen = queue._fair_select_candidates(pool, limit=1, now=round_now)
-        assert len(chosen) == 1
-        queue.record_committed_claims(chosen, pool_rows=pool, now=round_now)
-        if chosen[0].tenant_id == 2:
-            b_selected_rounds.append(round_idx)
-            b_wait_rounds.append(float(round_idx - b_enqueued_round))
-            b_seq += 1
-            b_enqueued_round = round_idx + 1
-        else:
-            a_selected_rounds.append(round_idx)
-
-    expected_min_b = 100 // policy.background_min_share_interval
-    assert len(b_selected_rounds) >= expected_min_b, (
-        f"未达到低优保底份额：actual={len(b_selected_rounds)} expected>={expected_min_b}"
-    )
-    assert len(a_selected_rounds) >= 80, f"交互响应份额不得退化：a_slots={len(a_selected_rounds)}"
-    assert max(b_wait_rounds) <= policy.background_min_share_interval - 1
-    logger.info(
-        "[A5-Fresh-1Slot-100R] tenant_a={}/100 ({:.1%}) tenant_b={}/100 ({:.1%}) "
-        "b_wait_rounds_max={:.1f} p95={:.1f} p99={:.1f}",
-        len(a_selected_rounds),
-        len(a_selected_rounds) / 100.0,
-        len(b_selected_rounds),
-        len(b_selected_rounds) / 100.0,
-        max(b_wait_rounds),
-        _percentile(b_wait_rounds, 0.95),
-        _percentile(b_wait_rounds, 0.99),
-    )
+    finally:
+        await engine.dispose()
 
 
-def test_wait_time_aging_thresholds_and_approved_resume_uses_update_time() -> None:
+@pytest.mark.anyio
+async def test_wait_time_aging_thresholds_and_approved_resume_uses_update_time(tmp_path: Path) -> None:
     """验证老化阶梯（180s/360s/540s）、时区兼容，以及 INTERRUPTED 审批恢复按 update_time 计算等待时长。"""
-    base_now = shanghai_now(naive=True)
-    policy = FairSchedulingPolicy(aging_step_seconds=180.0, background_min_share_interval=8)
-    queue = DatabaseRunQueue(MagicMock(), policy=policy)
+    engine = create_test_sqlite_engine(tmp_path / "a5-aging-thresholds.db")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        base_now = shanghai_now(naive=True)
+        policy = FairSchedulingPolicy(aging_step_seconds=180.0, background_min_share_interval=8)
+        queue = DatabaseRunQueue(sessions, policy=policy, clock=lambda: base_now.replace(tzinfo=TZ))
 
-    # 1. INTERRUPTED 审批恢复：创建于 2 小时前，但 5 秒前刚审批通过 -> update_time=now-5s，不误晋升
-    just_approved_p2 = _make_synthetic_run(
-        "resume-just-approved-p2",
-        tenant_id=2,
-        owner_id=201,
-        state=RunState.INTERRUPTED,
-        create_time=base_now - timedelta(hours=2),
-        update_time=base_now - timedelta(seconds=5),
-        automation_id="auto-1",
-    )
-    # 2. INTERRUPTED 审批恢复：创建于 2 小时前，10 分钟前已审批通过 -> update_time=now-600s >= 540s，晋升至 Tier 0
-    aged_approved_p2 = _make_synthetic_run(
-        "resume-aged-approved-p2",
-        tenant_id=3,
-        owner_id=301,
-        state=RunState.INTERRUPTED,
-        create_time=base_now - timedelta(hours=2),
-        update_time=base_now - timedelta(seconds=600),
-        automation_id="auto-2",
-    )
-    # 3. 新鲜 P0 交互任务（含带时区 datetime，验证兼容不报 TypeError）
-    fresh_p0_aware = _make_synthetic_run(
-        "fresh-p0-aware",
-        tenant_id=1,
-        owner_id=101,
-        create_time=(base_now - timedelta(seconds=2)).replace(tzinfo=TZ),
-    )
-    # 4. 等待 200s 的 P2 后台任务（晋升 1 档：Tier 3 -> Tier 2）
-    aged_1step_p2 = _make_synthetic_run(
-        "aged-1step-p2",
-        tenant_id=4,
-        owner_id=401,
-        create_time=base_now - timedelta(seconds=200),
-        automation_id="auto-3",
-    )
+        # 1. INTERRUPTED 审批恢复：创建于 2 小时前，但 5 秒前刚审批通过 -> update_time=now-5s，不误晋升
+        with tenant_scope(2):
+            async with sessions.begin() as db:
+                r1 = await create_run(db, owner_id=201, automation_id="auto-1", input_text="resume-just-approved-p2")
+                c1 = await claim_run(db, r1.id, lease_seconds=60)
+                c1.state = RunState.INTERRUPTED
+                c1.checkpoint_id = "cp-just-approved"
+                c1.lease_token = None
+                c1.lease_expires_at = None
+                c1.create_time = base_now - timedelta(hours=2)
+                c1.update_time = base_now - timedelta(seconds=5)
+                db.add(
+                    RunInterrupt(
+                        id="intr-just-approved",
+                        tenant_id=2,
+                        run_id=c1.id,
+                        owner_id=201,
+                        checkpoint_id="cp-just-approved",
+                        kind=InterruptKind.TOOL_APPROVAL,
+                        state=InterruptState.RESOLVED,
+                        payload={},
+                        resolution={"approved": True},
+                    )
+                )
+                just_approved_id = c1.id
 
-    selected = queue._fair_select_candidates(
-        [just_approved_p2, aged_approved_p2, fresh_p0_aware, aged_1step_p2],
-        limit=4,
-        now=base_now.replace(tzinfo=TZ),
-    )
-    assert [r.id for r in selected] == [
-        aged_approved_p2.id,
-        fresh_p0_aware.id,
-        aged_1step_p2.id,
-        just_approved_p2.id,
-    ]
+        # 2. INTERRUPTED 审批恢复：创建于 2 小时前，10 分钟前已审批通过 -> update_time=now-600s >= 540s，晋升至 Tier 0
+        with tenant_scope(3):
+            async with sessions.begin() as db:
+                r2 = await create_run(db, owner_id=301, automation_id="auto-2", input_text="resume-aged-approved-p2")
+                c2 = await claim_run(db, r2.id, lease_seconds=60)
+                c2.state = RunState.INTERRUPTED
+                c2.checkpoint_id = "cp-aged-approved"
+                c2.lease_token = None
+                c2.lease_expires_at = None
+                c2.create_time = base_now - timedelta(hours=2)
+                c2.update_time = base_now - timedelta(seconds=600)
+                db.add(
+                    RunInterrupt(
+                        id="intr-aged-approved",
+                        tenant_id=3,
+                        run_id=c2.id,
+                        owner_id=301,
+                        checkpoint_id="cp-aged-approved",
+                        kind=InterruptKind.TOOL_APPROVAL,
+                        state=InterruptState.RESOLVED,
+                        payload={},
+                        resolution={"approved": True},
+                    )
+                )
+                aged_approved_id = c2.id
+
+        # 3. 新鲜 P0 交互任务
+        with tenant_scope(1):
+            async with sessions.begin() as db:
+                r3 = await create_run(db, owner_id=101, input_text="fresh-p0-aware")
+                r3.create_time = base_now - timedelta(seconds=2)
+                fresh_p0_id = r3.id
+
+        # 4. 等待 200s 的 P2 后台任务（晋升 1 档：Tier 3 -> Tier 2）
+        with tenant_scope(4):
+            async with sessions.begin() as db:
+                r4 = await create_run(db, owner_id=401, automation_id="auto-3", input_text="aged-1step-p2")
+                r4.create_time = base_now - timedelta(seconds=200)
+                aged_1step_id = r4.id
+
+        selected = await queue.claim_batch(4, include_approved=True)
+        assert [c.run.id for c in selected] == [
+            aged_approved_id,
+            fresh_p0_id,
+            aged_1step_id,
+            just_approved_id,
+        ]
+    finally:
+        await engine.dispose()
 
 
-def test_unified_cross_tier_tenant_owner_load_and_bounded_state() -> None:
+@pytest.mark.anyio
+async def test_unified_cross_tier_tenant_owner_load_and_bounded_state(tmp_path: Path) -> None:
     """验证跨层统一 tenant_load/owner_load、防单租户跨优先级垄断、跨层容器限额剪枝与内存严格有界。"""
     base_now = shanghai_now(naive=True)
     policy = FairSchedulingPolicy(
@@ -353,98 +441,177 @@ def test_unified_cross_tier_tenant_owner_load_and_bounded_state() -> None:
         max_tracked_tenants=4,
         max_tracked_owners=6,
     )
-    queue = DatabaseRunQueue(MagicMock(), max_parallel_subagents=1, policy=policy)
 
     # 场景 1：租户 1 连续吃掉 3 个 P0 槽后，第 4 个保底低优槽必须优先分给租户 2 的 P2，不能被租户 1 自己的 P2 再次垄断
-    t1_p2 = _make_synthetic_run("t1-p2", tenant_id=1, owner_id=11, create_time=base_now - timedelta(seconds=30), automation_id="a1")
-    t2_p2 = _make_synthetic_run("t2-p2", tenant_id=2, owner_id=21, create_time=base_now - timedelta(seconds=10), automation_id="a2")
-    for idx in range(3):
-        t1_p0 = _make_synthetic_run(f"t1-p0-{idx}", tenant_id=1, owner_id=11, create_time=base_now + timedelta(seconds=idx))
-        round_pool = [t1_p0, t1_p2, t2_p2]
-        round_now = base_now + timedelta(seconds=idx)
-        picked = queue._fair_select_candidates(round_pool, limit=1, now=round_now)
-        assert picked[0].id == t1_p0.id
-        queue.record_committed_claims(picked, pool_rows=round_pool, now=round_now)
+    engine1 = create_test_sqlite_engine(tmp_path / "a5-unified-s1.db")
+    sessions1 = async_sessionmaker(engine1, expire_on_commit=False)
+    try:
+        now1 = [base_now]
+        queue = DatabaseRunQueue(sessions1, max_parallel_subagents=1, policy=policy, clock=lambda: now1[0])
+        with tenant_scope(1):
+            async with sessions1.begin() as db:
+                t1_p2 = await create_run(db, owner_id=11, automation_id="a1", input_text="t1-p2")
+                t1_p2.create_time = base_now - timedelta(seconds=30)
+        with tenant_scope(2):
+            async with sessions1.begin() as db:
+                t2_p2 = await create_run(db, owner_id=21, automation_id="a2", input_text="t2-p2")
+                t2_p2.create_time = base_now - timedelta(seconds=10)
+        for idx in range(3):
+            now1[0] = base_now + timedelta(seconds=idx)
+            with tenant_scope(1):
+                async with sessions1.begin() as db:
+                    t1_p0 = await create_run(db, owner_id=11, input_text=f"t1-p0-{idx}")
+                    t1_p0.create_time = now1[0]
+            picked = await queue.claim_batch(1, include_approved=False)
+            assert [c.run.id for c in picked] == [t1_p0.id]
+            with tenant_scope(1):
+                async with sessions1.begin() as db:
+                    await complete_run(db, t1_p0.id, attempt_from_run(picked[0].run), final_text="ok")
 
-    t1_p0_4 = _make_synthetic_run("t1-p0-3", tenant_id=1, owner_id=11, create_time=base_now + timedelta(seconds=3))
-    picked_4 = queue._fair_select_candidates([t1_p0_4, t1_p2, t2_p2], limit=1, now=base_now + timedelta(seconds=3))
-    assert picked_4[0].id == t2_p2.id, "租户 1 已占用 3 槽交互，第 4 槽保底低优必须优先服务租户 2"
+        now1[0] = base_now + timedelta(seconds=3)
+        with tenant_scope(1):
+            async with sessions1.begin() as db:
+                t1_p0_4 = await create_run(db, owner_id=11, input_text="t1-p0-3")
+                t1_p0_4.create_time = now1[0]
+        picked_4 = await queue.claim_batch(1, include_approved=False)
+        assert [c.run.id for c in picked_4] == [t2_p2.id], "租户 1 已占用 3 槽交互，第 4 槽保底低优必须优先服务租户 2"
+    finally:
+        await engine1.dispose()
 
     # 场景 2：多槽（limit=4）下，租户 1 有 2 条 RUNNING 在途 + 2 条 P0 排队，租户 2 有 2 条老化晋升至 Tier 1 的 P2 排队
     # 统一 tenant_load 应优先给在途负载为 0 的租户 2，直到与租户 1 持平
-    queue_multi = DatabaseRunQueue(MagicMock(), max_parallel_subagents=4, policy=policy)
-    running = RunningLoadSnapshot(by_tenant={1: 2}, by_owner={(1, 11): 2}, by_container={})
-    pool_mixed = [
-        _make_synthetic_run("m-t1-p0-1", tenant_id=1, owner_id=11, create_time=base_now - timedelta(seconds=5)),
-        _make_synthetic_run("m-t1-p0-2", tenant_id=1, owner_id=11, create_time=base_now - timedelta(seconds=4)),
-        _make_synthetic_run("m-t2-p2-aged-1", tenant_id=2, owner_id=21, create_time=base_now - timedelta(seconds=370), automation_id="a-b1"),
-        _make_synthetic_run("m-t2-p2-aged-2", tenant_id=2, owner_id=21, create_time=base_now - timedelta(seconds=365), automation_id="a-b2"),
-    ]
-    batch4 = queue_multi._fair_select_candidates(pool_mixed, limit=4, running_load=running, now=base_now)
-    assert [r.id for r in batch4[:2]] == ["m-t2-p2-aged-1", "m-t2-p2-aged-2"]
-    assert set(r.id for r in batch4[2:]) == {"m-t1-p0-1", "m-t1-p0-2"}
+    engine2 = create_test_sqlite_engine(tmp_path / "a5-unified-s2.db")
+    sessions2 = async_sessionmaker(engine2, expire_on_commit=False)
+    try:
+        queue_multi = DatabaseRunQueue(sessions2, max_parallel_subagents=4, policy=policy, clock=lambda: base_now)
+        with tenant_scope(1):
+            async with sessions2.begin() as db:
+                for idx in range(2):
+                    inflight = await create_run(db, owner_id=11, input_text=f"inflight-{idx}")
+                    await claim_run(db, inflight.id, lease_seconds=60)
+                m_t1_1 = await create_run(db, owner_id=11, input_text="m-t1-p0-1")
+                m_t1_1.create_time = base_now - timedelta(seconds=5)
+                m_t1_2 = await create_run(db, owner_id=11, input_text="m-t1-p0-2")
+                m_t1_2.create_time = base_now - timedelta(seconds=4)
+        with tenant_scope(2):
+            async with sessions2.begin() as db:
+                m_t2_1 = await create_run(db, owner_id=21, automation_id="a-b1", input_text="m-t2-p2-aged-1")
+                m_t2_1.create_time = base_now - timedelta(seconds=370)
+                m_t2_2 = await create_run(db, owner_id=21, automation_id="a-b2", input_text="m-t2-p2-aged-2")
+                m_t2_2.create_time = base_now - timedelta(seconds=365)
+        batch4 = await queue_multi.claim_batch(4, include_approved=False)
+        assert [c.run.id for c in batch4[:2]] == [m_t2_1.id, m_t2_2.id]
+        assert {c.run.id for c in batch4[2:]} == {m_t1_1.id, m_t1_2.id}
+    finally:
+        await engine2.dispose()
 
     # 场景 3：跨有效层级容器限额剪枝（同一容器 max_parallel_subagents=1：P1 占满后同容器 QUEUED P2 被剪枝，但 INTERRUPTED 审批恢复不受 QUEUED 上限拦截）
-    queue_cap = DatabaseRunQueue(MagicMock(), max_parallel_subagents=1, policy=policy)
-    c_p1 = _make_synthetic_run(
-        "cap-p1-queued",
-        tenant_id=5,
-        owner_id=51,
-        session_id="sess-cap",
-        parent_run_id="parent-cap",
-        execution_mode=RunExecutionMode.SYNC.value,
-        trigger_source=RunTriggerSource.DELEGATION.value,
-        create_time=base_now,
-    )
-    c_p2_queued = _make_synthetic_run(
-        "cap-p2-queued",
-        tenant_id=5,
-        owner_id=51,
-        session_id="sess-cap",
-        parent_run_id="parent-cap",
-        execution_mode=RunExecutionMode.BACKGROUND.value,
-        trigger_source=RunTriggerSource.DELEGATION.value,
-        create_time=base_now - timedelta(seconds=10),
-    )
-    c_p2_resume = _make_synthetic_run(
-        "cap-p2-resume",
-        tenant_id=5,
-        owner_id=51,
-        session_id="sess-cap",
-        parent_run_id="parent-cap",
-        state=RunState.INTERRUPTED,
-        execution_mode=RunExecutionMode.BACKGROUND.value,
-        trigger_source=RunTriggerSource.DELEGATION.value,
-        create_time=base_now - timedelta(seconds=5),
-        update_time=base_now - timedelta(seconds=5),
-    )
-    picked_cap = queue_cap._fair_select_candidates([c_p1, c_p2_queued, c_p2_resume], limit=3, now=base_now)
-    picked_cap_ids = [r.id for r in picked_cap]
-    assert c_p1.id in picked_cap_ids
-    assert c_p2_resume.id in picked_cap_ids
-    assert c_p2_queued.id not in picked_cap_ids, "同容器已达 max_parallel_subagents 上限时不得超额认领跨层 QUEUED 子代理"
+    engine3 = create_test_sqlite_engine(tmp_path / "a5-unified-s3.db")
+    sessions3 = async_sessionmaker(engine3, expire_on_commit=False)
+    try:
+        queue_cap = DatabaseRunQueue(sessions3, max_parallel_subagents=1, policy=policy, clock=lambda: base_now)
+        with tenant_scope(5):
+            async with sessions3.begin() as db:
+                parent_cap = await create_run(db, owner_id=51, input_text="parent-cap")
+                parent_cap.state = RunState.INTERRUPTED
+                c_p1 = await create_run(
+                    db,
+                    owner_id=51,
+                    parent_run_id=parent_cap.id,
+                    execution_mode=RunExecutionMode.SYNC.value,
+                    trigger_source=RunTriggerSource.DELEGATION.value,
+                    input_text="cap-p1-queued",
+                )
+                c_p1.create_time = base_now
+                c_p2_queued = await create_run(
+                    db,
+                    owner_id=51,
+                    parent_run_id=parent_cap.id,
+                    execution_mode=RunExecutionMode.BACKGROUND.value,
+                    trigger_source=RunTriggerSource.DELEGATION.value,
+                    input_text="cap-p2-queued",
+                )
+                c_p2_queued.create_time = base_now - timedelta(seconds=10)
+                c_p2_raw = await create_run(
+                    db,
+                    owner_id=51,
+                    parent_run_id=parent_cap.id,
+                    execution_mode=RunExecutionMode.BACKGROUND.value,
+                    trigger_source=RunTriggerSource.DELEGATION.value,
+                    input_text="cap-p2-resume",
+                )
+                c_p2_resume = await claim_run(db, c_p2_raw.id, lease_seconds=60)
+                c_p2_resume.state = RunState.INTERRUPTED
+                c_p2_resume.checkpoint_id = "cp-cap-resume"
+                c_p2_resume.lease_token = None
+                c_p2_resume.lease_expires_at = None
+                c_p2_resume.create_time = base_now - timedelta(seconds=5)
+                c_p2_resume.update_time = base_now - timedelta(seconds=5)
+                db.add(
+                    RunInterrupt(
+                        id="intr-cap-resume",
+                        tenant_id=5,
+                        run_id=c_p2_resume.id,
+                        owner_id=51,
+                        checkpoint_id="cp-cap-resume",
+                        kind=InterruptKind.TOOL_APPROVAL,
+                        state=InterruptState.RESOLVED,
+                        payload={},
+                        resolution={"approved": True},
+                    )
+                )
+        picked_cap = await queue_cap.claim_batch(3, include_approved=True)
+        picked_cap_ids = [c.run.id for c in picked_cap]
+        assert c_p1.id in picked_cap_ids
+        assert c_p2_resume.id in picked_cap_ids
+        assert c_p2_queued.id not in picked_cap_ids, "同容器已达 max_parallel_subagents 上限时不得超额认领跨层 QUEUED 子代理"
+    finally:
+        await engine3.dispose()
 
     # 场景 4：无竞争空载不囤积额度 + 多租户/多用户虚拟服务状态严格有界
-    queue_bound = DatabaseRunQueue(MagicMock(), policy=policy)
-    for idx in range(30):
-        solo = _make_synthetic_run(f"solo-{idx}", tenant_id=1, owner_id=10, create_time=base_now + timedelta(seconds=idx))
-        solo_picked = queue_bound._fair_select_candidates([solo], limit=1, now=base_now + timedelta(seconds=idx))
-        queue_bound.record_committed_claims(solo_picked, pool_rows=[solo], now=base_now + timedelta(seconds=idx))
-    assert queue_bound._tenant_vservice == {}, "单租户无竞争运行后不得残留虚拟服务额度"
-    assert queue_bound._owner_vservice == {}
+    engine4 = create_test_sqlite_engine(tmp_path / "a5-unified-s4.db")
+    sessions4 = async_sessionmaker(engine4, expire_on_commit=False)
+    try:
+        now4 = [base_now]
+        queue_bound = DatabaseRunQueue(sessions4, policy=policy, clock=lambda: now4[0])
+        for idx in range(12):
+            now4[0] = base_now + timedelta(seconds=idx)
+            with tenant_scope(1):
+                async with sessions4.begin() as db:
+                    solo = await create_run(db, owner_id=10, input_text=f"solo-{idx}")
+                    solo.create_time = now4[0]
+            solo_picked = await queue_bound.claim_batch(1, include_approved=False)
+            assert [c.run.id for c in solo_picked] == [solo.id]
+            with tenant_scope(1):
+                async with sessions4.begin() as db:
+                    await complete_run(db, solo.id, attempt_from_run(solo_picked[0].run), final_text="ok")
+        assert queue_bound._tenant_vservice == {}, "单租户无竞争运行后不得残留虚拟服务额度"
+        assert queue_bound._owner_vservice == {}
 
-    # 12 个租户与多用户轮番竞争，验证字典容量受 max_tracked_tenants / max_tracked_owners 硬上限约束
-    for round_idx in range(40):
-        t_a = (round_idx % 12) + 1
-        t_b = ((round_idx + 1) % 12) + 1
-        r1 = _make_synthetic_run(f"b-r1-{round_idx}", tenant_id=t_a, owner_id=t_a * 10 + (round_idx % 3), create_time=base_now)
-        r2 = _make_synthetic_run(f"b-r2-{round_idx}", tenant_id=t_b, owner_id=t_b * 10 + (round_idx % 3), create_time=base_now)
-        r3 = _make_synthetic_run(f"b-r3-{round_idx}", tenant_id=t_a, owner_id=t_a * 10 + ((round_idx + 1) % 3), create_time=base_now)
-        round_pool = [r1, r2, r3]
-        picked_bound = queue_bound._fair_select_candidates(round_pool, limit=1, now=base_now)
-        queue_bound.record_committed_claims(picked_bound, pool_rows=round_pool, now=base_now)
-        assert len(queue_bound._tenant_vservice) <= policy.max_tracked_tenants
-        assert len(queue_bound._owner_vservice) <= policy.max_tracked_owners
+        # 12 个租户与多用户轮番竞争，验证字典容量受 max_tracked_tenants / max_tracked_owners 硬上限约束
+        now4[0] = base_now + timedelta(seconds=30)
+        for round_idx in range(36):
+            t_a = (round_idx % 12) + 1
+            t_b = ((round_idx + 1) % 12) + 1
+            with tenant_scope(t_a):
+                async with sessions4.begin() as db:
+                    r1 = await create_run(db, owner_id=t_a * 10 + (round_idx % 3), input_text=f"b-r1-{round_idx}")
+                    r1.create_time = now4[0]
+                    r3 = await create_run(db, owner_id=t_a * 10 + ((round_idx + 1) % 3), input_text=f"b-r3-{round_idx}")
+                    r3.create_time = now4[0]
+            with tenant_scope(t_b):
+                async with sessions4.begin() as db:
+                    r2 = await create_run(db, owner_id=t_b * 10 + (round_idx % 3), input_text=f"b-r2-{round_idx}")
+                    r2.create_time = now4[0]
+            picked_bound = await queue_bound.claim_batch(1, include_approved=False)
+            assert len(picked_bound) == 1
+            assert len(queue_bound._tenant_vservice) <= policy.max_tracked_tenants
+            assert len(queue_bound._owner_vservice) <= policy.max_tracked_owners
+            with tenant_scope(picked_bound[0].run.tenant_id):
+                async with sessions4.begin() as db:
+                    await complete_run(db, picked_bound[0].run.id, attempt_from_run(picked_bound[0].run), final_text="ok")
+    finally:
+        await engine4.dispose()
 
 
 @pytest.mark.anyio

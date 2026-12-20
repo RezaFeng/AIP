@@ -1,4 +1,5 @@
 from collections.abc import Mapping
+from enum import StrEnum
 from typing import Any
 
 from sqlalchemy import select, update
@@ -9,7 +10,7 @@ from app.core.custom_exception import CustomException
 from app.core.enums.agent import AgentDelegationMode, AgentWorkspaceMode
 from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelCapability
-from app.core.enums.run import InterruptKind, InterruptState, RunState, SessionModelReason, SessionSubmissionReason
+from app.core.enums.run import InterruptKind, InterruptState, RunState, SessionModelReason, SessionSubmissionReason, TaskIntentKind
 from app.core.settings import ArtifactStorageSettings, McpSettings, RunRuntimeSettings
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
@@ -17,7 +18,7 @@ from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage, RunInterrupt
 from app.models.session import AgentSession, SessionInboxEvent
-from app.schemas.agent_session import CanonicalTaskIntent, SessionRunCreateIn, TaskIntentKind
+from app.schemas.agent_session import CanonicalTaskIntent, SessionRunCreateIn
 from app.schemas.task_list import (
     activate_session_task,
     build_fresh_task_snapshot,
@@ -84,6 +85,28 @@ def _auto_title(message: str) -> str:
     return cleaned[:40] if cleaned else "新对话"
 
 
+class _SavedTaskIntentState(StrEnum):
+    """sequence=1 事件中 submitted_task_intent 的三态解析结果。"""
+
+    MISSING = "missing"
+    VALID = "valid"
+    CORRUPTED = "corrupted"
+
+
+def _parse_saved_task_intent(seq1_details: Any) -> tuple[_SavedTaskIntentState, CanonicalTaskIntent | None]:
+    """显式区分历史缺失、新记录合法与新记录损坏三态，损坏记录一律 fail-closed 禁止降级到旧记录推断。"""
+    if seq1_details is None:
+        return _SavedTaskIntentState.MISSING, None
+    if not isinstance(seq1_details, Mapping):
+        return _SavedTaskIntentState.CORRUPTED, None
+    if "submitted_task_intent" not in seq1_details:
+        return _SavedTaskIntentState.MISSING, None
+    parsed = CanonicalTaskIntent.from_event_dict(seq1_details["submitted_task_intent"])
+    if parsed is None:
+        return _SavedTaskIntentState.CORRUPTED, None
+    return _SavedTaskIntentState.VALID, parsed
+
+
 def _matches_legacy_task_intent(run: AgentRun, incoming_intent: CanonicalTaskIntent) -> bool:
     """历史无 sequence=1 `submitted_task_intent` 旧记录的保守单向兼容判据。
 
@@ -120,16 +143,13 @@ async def matching_retry(db: AsyncSession, owner_id: int, session_id: str, body:
                 AgentRunEvent.is_deleted == 0,
             )
         )
-        saved_intent = (
-            CanonicalTaskIntent.from_event_dict(seq1_details.get("submitted_task_intent"))
-            if isinstance(seq1_details, Mapping)
-            else None
-        )
-        intent_match = (
-            saved_intent == incoming_intent
-            if saved_intent is not None
-            else _matches_legacy_task_intent(run, incoming_intent)
-        )
+        intent_state, saved_intent = _parse_saved_task_intent(seq1_details)
+        if intent_state == _SavedTaskIntentState.VALID:
+            intent_match = saved_intent == incoming_intent
+        elif intent_state == _SavedTaskIntentState.MISSING:
+            intent_match = _matches_legacy_task_intent(run, incoming_intent)
+        else:
+            intent_match = False
         return not (
             run.session_id != session_id
             or not model_match

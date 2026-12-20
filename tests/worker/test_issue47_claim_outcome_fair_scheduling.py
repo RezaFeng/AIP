@@ -49,6 +49,7 @@ from app.services.worker.admission import (
     FairSchedulingMetricsSnapshot,
     FairSchedulingPolicy,
     RunningLoadSnapshot,
+    _LiveFairScheduler,
 )
 from tests.support.v2 import create_test_sqlite_engine
 
@@ -108,11 +109,14 @@ def _pg_urls(db_name: str) -> tuple[str, str] | None:
     )
 
 
-def test_issue47_fair_select_candidates_is_100_percent_pure_without_side_effects() -> None:
-    """验证 _fair_select_candidates 与 _plan_claim_candidates 为 100% 无副作用纯规划函数。"""
+def test_issue47_live_scheduler_and_scoring_are_pure_without_test_only_wrappers() -> None:
+    """验证 Phase 1 评分与 Phase 2 局部调度器 100% 无副作用，且已移除仅供测试调用的包装方法。"""
     base = shanghai_now(naive=True)
     policy = FairSchedulingPolicy(aging_step_seconds=180.0, background_min_share_interval=8)
     queue = DatabaseRunQueue(MagicMock(), max_parallel_subagents=4, policy=policy)
+
+    assert not hasattr(queue, "_fair_select_candidates")
+    assert not hasattr(queue, "record_committed_claims")
 
     pool = [
         _make_synthetic_run(f"p0-{i}", tenant_id=1, owner_id=101, create_time=base + timedelta(seconds=i))
@@ -135,13 +139,37 @@ def test_issue47_fair_select_candidates_is_100_percent_pure_without_side_effects
     before_owner_vs = dict(queue._owner_vservice)
     before_snap = queue.metrics_snapshot()
 
-    # 连续规划 20 次（含多槽 limit=10 触发批内局部第 8 槽保底递推），队列实例状态必须纹丝不动
-    first_batch = queue._fair_select_candidates(pool, limit=10, now=base + timedelta(seconds=15))
+    def _simulate_batch(limit: int) -> list[str]:
+        scored = queue._score_candidates(pool, running_load=RunningLoadSnapshot(), now_dt=base + timedelta(seconds=15))
+        scheduler = _LiveFairScheduler(
+            scored,
+            running_load=RunningLoadSnapshot(),
+            tier_wait_streak=queue._tier_wait_streak,
+            tenant_vservice=queue._tenant_vservice,
+            owner_vservice=queue._owner_vservice,
+            max_parallel_subagents=4,
+            policy=policy,
+        )
+        picked_ids: list[str] = []
+        while len(picked_ids) < limit:
+            target = scheduler.next_target_tier()
+            if target is None:
+                break
+            tier, _ = target
+            cands = scheduler.rank_tier_candidates(tier)
+            assert cands
+            chosen = cands[0]
+            scheduler.remove_candidate(chosen)
+            scheduler.record_claimed(chosen)
+            picked_ids.append(str(chosen.row.id))
+        return picked_ids
+
+    # 连续模拟 20 次（含多槽 limit=10 触发批内动态第 8 槽保底递推），队列实例状态必须纹丝不动
+    first_batch = _simulate_batch(10)
     assert len(first_batch) == 10
-    assert any(r.tenant_id == 2 for r in first_batch), "批内多槽局部模拟仍须正确在第 8 槽规划低优保底"
+    assert any(rid.startswith("bg-") for rid in first_batch), "批内多槽动态调度仍须在第 8 槽选中低优保底"
     for _ in range(20):
-        repeated = queue._fair_select_candidates(pool, limit=10, now=base + timedelta(seconds=15))
-        assert [r.id for r in repeated] == [r.id for r in first_batch]
+        assert _simulate_batch(10) == first_batch
 
     assert queue._tier_wait_streak == before_streak
     assert queue._tenant_vservice == before_tenant_vs
@@ -781,40 +809,74 @@ async def test_issue47_worker_restart_cold_start_and_over_capacity_eviction_regr
                 break
         assert got_t3_slot is not None and got_t3_slot <= policy.background_min_share_interval
 
-        # --- 超追踪容量淘汰回归 ---
-        tight_policy = FairSchedulingPolicy(
-            aging_step_seconds=180.0,
-            background_min_share_interval=8,
-            max_service_credit=8,
-            max_tracked_tenants=4,
-            max_tracked_owners=6,
-        )
-        evict_q = DatabaseRunQueue(MagicMock(), policy=tight_policy)
+        # --- 超追踪容量淘汰回归（走真实生产 claim_batch 入口）---
+        evict_engine = create_test_sqlite_engine(tmp_path / "issue47-eviction-bounded.db")
+        evict_sessions = async_sessionmaker(evict_engine, expire_on_commit=False)
+        try:
+            tight_policy = FairSchedulingPolicy(
+                aging_step_seconds=180.0,
+                background_min_share_interval=8,
+                max_service_credit=8,
+                max_tracked_tenants=4,
+                max_tracked_owners=6,
+            )
+            evict_q = DatabaseRunQueue(evict_sessions, policy=tight_policy, clock=lambda: base)
 
-        # 先让重度租户 1 累计较高虚拟服务欠账（例如 6 点）
-        for idx in range(6):
-            r_heavy = _make_synthetic_run(f"heavy-1-{idx}", tenant_id=1, owner_id=10, create_time=base)
-            r_peer = _make_synthetic_run(f"peer-2-{idx}", tenant_id=2, owner_id=20, create_time=base)
-            evict_q.record_committed_claims([r_heavy], pool_rows=[r_heavy, r_peer], now=base)
-        assert evict_q._tenant_vservice.get(1, 0) == 6
+            # 先让重度租户 1（P0）在租户 2（P2 排队竞争）在场时连续认领 6 槽，累计 6 点虚拟服务欠账
+            with tenant_scope(2):
+                async with evict_sessions.begin() as db:
+                    r_peer_bg = await create_run(db, owner_id=20, automation_id="peer-bg", input_text="peer-2-bg")
+                    r_peer_bg.create_time = base
+            for idx in range(6):
+                with tenant_scope(1):
+                    async with evict_sessions.begin() as db:
+                        r_heavy = await create_run(db, owner_id=10, input_text=f"heavy-1-{idx}")
+                        r_heavy.create_time = base + timedelta(seconds=idx)
+                batch_h = await evict_q.claim_batch(1, include_approved=False, worker_id="w-evict")
+                assert len(batch_h) == 1 and batch_h[0].run.tenant_id == 1
+                with tenant_scope(1):
+                    async with evict_sessions.begin() as db:
+                        await complete_run(db, batch_h[0].run.id, attempt_from_run(batch_h[0].run), final_text="ok")
+            assert evict_q._tenant_vservice.get(1, 0) == 6
 
-        # 随后让 12 个不同轻度租户轮番竞争（每租户仅 1 点服务），触发超 max_tracked_tenants=4 淘汰
-        for tid in range(3, 15):
-            r_cur = _make_synthetic_run(f"light-{tid}-a", tenant_id=tid, owner_id=tid * 10 + 1, create_time=base)
-            r_cur2 = _make_synthetic_run(f"light-{tid}-b", tenant_id=tid, owner_id=tid * 10 + 2, create_time=base)
-            r_other = _make_synthetic_run(f"light-other-{tid}", tenant_id=tid + 100, owner_id=(tid + 100) * 10, create_time=base)
-            evict_q.record_committed_claims([r_cur], pool_rows=[r_cur, r_cur2, r_other], now=base)
-            snap_e = evict_q.metrics_snapshot()
-            assert len(snap_e.tracked_tenant_vservice) <= tight_policy.max_tracked_tenants
-            assert snap_e.tracked_owner_vservice_count <= tight_policy.max_tracked_owners
-            assert len(snap_e.claimed_by_tenant) <= tight_policy.max_tracked_tenants
-            assert all(v <= tight_policy.max_service_credit for v in snap_e.tracked_tenant_vservice.values())
+            # 撤销租户 2 的陪跑任务，让 12 组轻度租户轮番竞争（每租户仅 1 点服务），触发超 max_tracked_tenants=4 淘汰
+            with tenant_scope(2):
+                async with evict_sessions.begin() as db:
+                    await request_cancel_by_system(db, r_peer_bg.id)
 
-        final_snap = evict_q.metrics_snapshot()
-        assert final_snap.vservice_tenant_evictions_total > 0
-        assert final_snap.vservice_owner_evictions_total > 0
-        # 优先淘汰低欠账非活跃租户，重度租户 1 的高欠账记录仍被保留
-        assert final_snap.tracked_tenant_vservice.get(1, 0) == 6
+            for tid in range(3, 15):
+                with tenant_scope(tid):
+                    async with evict_sessions.begin() as db:
+                        r_cur = await create_run(db, owner_id=tid * 10 + 1, input_text=f"light-{tid}-a")
+                        r_cur.create_time = base
+                        r_cur2 = await create_run(db, owner_id=tid * 10 + 2, input_text=f"light-{tid}-b")
+                        r_cur2.create_time = base + timedelta(seconds=1)
+                with tenant_scope(tid + 100):
+                    async with evict_sessions.begin() as db:
+                        r_other = await create_run(db, owner_id=(tid + 100) * 10, input_text=f"light-other-{tid}")
+                        r_other.create_time = base + timedelta(seconds=2)
+                batch_l = await evict_q.claim_batch(1, include_approved=False, worker_id="w-evict")
+                assert len(batch_l) == 1 and batch_l[0].run.tenant_id == tid
+                with tenant_scope(tid):
+                    async with evict_sessions.begin() as db:
+                        await complete_run(db, batch_l[0].run.id, attempt_from_run(batch_l[0].run), final_text="ok")
+                        await request_cancel_by_system(db, r_cur2.id)
+                with tenant_scope(tid + 100):
+                    async with evict_sessions.begin() as db:
+                        await request_cancel_by_system(db, r_other.id)
+                snap_e = evict_q.metrics_snapshot()
+                assert len(snap_e.tracked_tenant_vservice) <= tight_policy.max_tracked_tenants
+                assert snap_e.tracked_owner_vservice_count <= tight_policy.max_tracked_owners
+                assert len(snap_e.claimed_by_tenant) <= tight_policy.max_tracked_tenants
+                assert all(v <= tight_policy.max_service_credit for v in snap_e.tracked_tenant_vservice.values())
+
+            final_snap = evict_q.metrics_snapshot()
+            assert final_snap.vservice_tenant_evictions_total > 0
+            assert final_snap.vservice_owner_evictions_total > 0
+            # 优先淘汰低欠账非活跃租户，重度租户 1 的高欠账记录仍被保留
+            assert final_snap.tracked_tenant_vservice.get(1, 0) == 6
+        finally:
+            await evict_engine.dispose()
     finally:
         await engine.dispose()
 
@@ -1187,3 +1249,196 @@ async def test_pg16_issue47_dual_worker_barrier_competition_zero_double_claim_an
             )
             await conn.execute(text(f'DROP DATABASE IF EXISTS "{db_name}"'))
         await admin_engine.dispose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("conflict_count", [12, 16])
+async def test_issue47_probe7_multislot_partial_conflict_17bg_claims_bg17_as_8th_actual_claim(
+    tmp_path: Path,
+    conflict_count: int,
+) -> None:
+    """回归 Probe 7：7 次连续 P0 后（streak=7），池内存在 20 条更早 P0 + 17 条 BG（bg1..bg17），
+    4 槽 claim_batch 中 bg1..bg{conflict_count}（覆盖 12 冲突与超越旧 16 上限的 16 冲突）全部冲突、
+    仅 bg17（及未冲突后缀）可认领时，第 8 个实际成功认领必须为 BG（当 bg1..bg16 均冲突时严格为 bg17），
+    随后同批其余 3 槽再公平认领 P0，绝不允许预规划的 Slot 2..4 P0 抢占第 8 槽！
+    """
+    engine = create_test_sqlite_engine(tmp_path / f"issue47-probe7-c{conflict_count}.db")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        base = shanghai_now(naive=True)
+        now_box = [base]
+        policy = FairSchedulingPolicy(aging_step_seconds=180.0, background_min_share_interval=8)
+        queue = DatabaseRunQueue(sessions, max_parallel_subagents=8, policy=policy, clock=lambda: now_box[0])
+
+        # 预置 17 条 BG（bg1..bg17），时间戳刻意晚于即将入队的 P0 洪峰，同时验证饥饿层补扫窗口不受首轮 P0 遮蔽
+        bg_ids: list[str] = []
+        with tenant_scope(2):
+            async with sessions.begin() as db:
+                for idx in range(1, 18):
+                    r = await create_run(
+                        db,
+                        owner_id=201,
+                        automation_id=f"auto-probe7-{idx}",
+                        input_text=f"bg-{idx}",
+                    )
+                    r.create_time = base + timedelta(seconds=60 + idx)
+                    bg_ids.append(r.id)
+
+        # 前 7 轮：连续 7 次成功认领 P0（streak[3] 严格达到 7）
+        for idx in range(7):
+            now_box[0] = base + timedelta(seconds=idx)
+            with tenant_scope(1):
+                async with sessions.begin() as db:
+                    p0 = await create_run(db, owner_id=101, input_text=f"probe7-p0-warmup-{idx}")
+                    p0.create_time = now_box[0]
+            batch = await queue.claim_batch(1, include_approved=False, worker_id="w-probe7")
+            assert len(batch) == 1 and batch[0].run.tenant_id == 1
+            with tenant_scope(1):
+                async with sessions.begin() as db:
+                    await complete_run(db, batch[0].run.id, attempt_from_run(batch[0].run), final_text="ok")
+
+        assert queue._tier_wait_streak[3] == 7
+
+        # 入队 20 条更早的 P0 交互任务，使首轮 primary_rows(32) 仅装得下 20 P0 + bg1..bg12，验证饥饿层补扫把 bg13..bg17 带入池中
+        now_box[0] = base + timedelta(seconds=90)
+        p0_flood_ids: list[str] = []
+        with tenant_scope(1):
+            async with sessions.begin() as db:
+                for idx in range(20):
+                    p0 = await create_run(db, owner_id=101, input_text=f"probe7-p0-flood-{idx}")
+                    p0.create_time = base + timedelta(seconds=20 + idx)
+                    p0_flood_ids.append(p0.id)
+
+        # Phase 1 读取在途负载后、Phase 2 尝试认领前，让前 conflict_count 条 BG 全部发生真实冲突；
+        # 若 conflict_count==12，再取消 bg13..bg16 以确保唯一可认领的低优任务正是第 17 条 bg17
+        conflict_targets = bg_ids[:16] if conflict_count == 16 else [*bg_ids[:12], *bg_ids[12:16]]
+        bg17_id = bg_ids[16]
+        orig_load = queue._load_running_load
+        injected = False
+
+        async def _inject_bg_conflicts(db: Any) -> Any:
+            nonlocal injected
+            snap = await orig_load(db)
+            if not injected:
+                injected = True
+                with tenant_scope(2):
+                    async with sessions.begin() as ext_db:
+                        for idx_c, target_id in enumerate(conflict_targets):
+                            if idx_c < conflict_count:
+                                await claim_run(ext_db, target_id, worker_id="w-rival-probe7")
+                            else:
+                                await request_cancel_by_system(ext_db, target_id)
+            return snap
+
+        queue._load_running_load = _inject_bg_conflicts  # type: ignore[method-assign]
+        try:
+            batch_4 = await queue.claim_batch(4, include_approved=False, worker_id="w-probe7")
+        finally:
+            queue._load_running_load = orig_load  # type: ignore[method-assign]
+
+        # 核心断言：第 8 个实际认领（batch_4[0]）必须是 bg17，随后 3 槽才是 P0，绝不允许 P0 抢占第 8 槽！
+        assert len(batch_4) == 4
+        assert batch_4[0].run.id == bg17_id, (
+            f"第 8 个实际认领必须是 bg17 ({bg17_id})，实际={batch_4[0].run.id} (batch={[c.run.id for c in batch_4]})"
+        )
+        assert all(c.run.id in p0_flood_ids for c in batch_4[1:])
+        snap = queue.metrics_snapshot()
+        assert snap.claimed_total == 11
+        assert snap.conflict_skips_total == len(conflict_targets)
+        assert snap.claimed_by_tenant == {1: 10, 2: 1}
+        assert snap.claimed_by_base_tier[3] == 1
+        assert queue._tier_wait_streak[3] == 0
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_issue47_all_scanned_bg_conflict_when_starving_claims_zero_p0_runs(tmp_path: Path) -> None:
+    """回归 Probe 7 全冲突边界：streak=7 时 4 槽 claim_batch 中全部已扫描 BG 候选均冲突时，
+    本批必须返回 0 条（绝不让任何 P0 抢占第 8 槽），streak 保持 7；随后新鲜 BG 入队后下一批立即兑现给该 BG。
+    """
+    engine = create_test_sqlite_engine(tmp_path / "issue47-all-bg-conflict.db")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        base = shanghai_now(naive=True)
+        now_box = [base]
+        policy = FairSchedulingPolicy(aging_step_seconds=180.0, background_min_share_interval=8)
+        queue = DatabaseRunQueue(sessions, max_parallel_subagents=8, policy=policy, clock=lambda: now_box[0])
+
+        bg_ids: list[str] = []
+        with tenant_scope(2):
+            async with sessions.begin() as db:
+                for idx in range(1, 18):
+                    r = await create_run(
+                        db,
+                        owner_id=201,
+                        automation_id=f"auto-all-conflict-{idx}",
+                        input_text=f"all-conflict-bg-{idx}",
+                    )
+                    r.create_time = base + timedelta(seconds=60 + idx)
+                    bg_ids.append(r.id)
+
+        for idx in range(7):
+            now_box[0] = base + timedelta(seconds=idx)
+            with tenant_scope(1):
+                async with sessions.begin() as db:
+                    p0 = await create_run(db, owner_id=101, input_text=f"ac-p0-warmup-{idx}")
+                    p0.create_time = now_box[0]
+            b = await queue.claim_batch(1, include_approved=False, worker_id="w-ac")
+            assert len(b) == 1 and b[0].run.tenant_id == 1
+            with tenant_scope(1):
+                async with sessions.begin() as db:
+                    await complete_run(db, b[0].run.id, attempt_from_run(b[0].run), final_text="ok")
+
+        assert queue._tier_wait_streak[3] == 7
+
+        now_box[0] = base + timedelta(seconds=90)
+        p0_ids: list[str] = []
+        with tenant_scope(1):
+            async with sessions.begin() as db:
+                for idx in range(5):
+                    p0 = await create_run(db, owner_id=101, input_text=f"ac-p0-ready-{idx}")
+                    p0.create_time = base + timedelta(seconds=20 + idx)
+                    p0_ids.append(p0.id)
+
+        orig_load = queue._load_running_load
+        injected = False
+
+        async def _steal_all_bgs(db: Any) -> Any:
+            nonlocal injected
+            snap = await orig_load(db)
+            if not injected:
+                injected = True
+                with tenant_scope(2):
+                    async with sessions.begin() as ext_db:
+                        for target_id in bg_ids:
+                            await claim_run(ext_db, target_id, worker_id="w-rival-all")
+            return snap
+
+        queue._load_running_load = _steal_all_bgs  # type: ignore[method-assign]
+        try:
+            empty_batch = await queue.claim_batch(4, include_approved=False, worker_id="w-ac")
+        finally:
+            queue._load_running_load = orig_load  # type: ignore[method-assign]
+
+        # 关键断言：0 条 P0 被抢占认领，streak 严格保持 7，且全部 17 次冲突记入 conflict_skips_total
+        assert empty_batch == [], f"全部扫描 BG 冲突时严禁任何 P0 抢占第 8 槽，实际={[c.run.id for c in empty_batch]}"
+        assert queue._tier_wait_streak[3] == 7
+        snap_mid = queue.metrics_snapshot()
+        assert snap_mid.claimed_total == 7
+        assert snap_mid.conflict_skips_total == 17
+        assert snap_mid.claimed_by_tenant == {1: 7}
+
+        # 新鲜 BG-18 入队后，下一批 4 槽认领必须立刻在第 1 槽（总第 8 槽）兑现给 BG-18，再继续认领 3 条 P0
+        with tenant_scope(2):
+            async with sessions.begin() as db:
+                bg18 = await create_run(db, owner_id=201, automation_id="auto-all-conflict-18", input_text="bg-18-fresh")
+                bg18.create_time = now_box[0]
+
+        next_batch = await queue.claim_batch(4, include_approved=False, worker_id="w-ac")
+        assert len(next_batch) == 4
+        assert next_batch[0].run.id == bg18.id
+        assert all(c.run.id in p0_ids for c in next_batch[1:])
+        assert queue.metrics_snapshot().claimed_by_tenant == {1: 10, 2: 1}
+    finally:
+        await engine.dispose()

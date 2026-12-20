@@ -2,17 +2,22 @@
 """统一对话会话、原生提交与消息游标分页接口契约（v2）。"""
 
 from collections.abc import Mapping
-from enum import StrEnum
 from typing import Annotated, Any
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, StringConstraints, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, StringConstraints, ValidationError, model_validator
 
 from app.core.context_budget import MAX_RUN_INPUT_CHARS
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.artifact import ArtifactOrigin, ArtifactVisibility
 from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelThinkingMode
-from app.core.enums.run import InterruptKind, RunExecutionMode, RunState, RunTriggerSource
+from app.core.enums.run import (
+    InterruptKind,
+    RunExecutionMode,
+    RunState,
+    RunTriggerSource,
+    TaskIntentKind as TaskIntentKind,
+)
 from app.core.enums.tool import SessionApprovalMode
 from app.core.http import UtcDatetime
 from app.core.settings import MAX_UPLOAD_FILES
@@ -171,14 +176,6 @@ class SessionRewindOut(BaseModel):
     )
 
 
-class TaskIntentKind(StrEnum):
-    """会话提交任务操作意图的规范化类别（唯一派生源）。"""
-
-    CONTINUE = "continue"
-    START_NEW = "start_new"
-    RESUME = "resume"
-
-
 class CanonicalTaskIntent(BaseModel):
     """规范化会话任务操作意图，用于提交幂等契约固化与重放冲突核验。"""
 
@@ -228,20 +225,15 @@ class CanonicalTaskIntent(BaseModel):
 
     @classmethod
     def from_event_dict(cls, raw: Any) -> "CanonicalTaskIntent | None":
-        if not isinstance(raw, Mapping):
+        if not isinstance(raw, Mapping) or not all(isinstance(k, str) for k in raw):
             return None
-        raw_mode = raw.get("mode")
-        if not isinstance(raw_mode, str):
+        if "mode" not in raw or not isinstance(raw["mode"], str):
+            return None
+        if "resume_task_id" in raw and raw["resume_task_id"] is not None and not isinstance(raw["resume_task_id"], str):
             return None
         try:
-            mode = TaskIntentKind(raw_mode.strip().lower())
-        except ValueError:
-            return None
-        raw_tid = raw.get("resume_task_id")
-        tid = raw_tid.strip() if isinstance(raw_tid, str) and raw_tid.strip() else None
-        try:
-            return cls(mode=mode, resume_task_id=tid)
-        except ValueError:
+            return cls.model_validate(dict(raw))
+        except ValidationError:
             return None
 
 

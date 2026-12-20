@@ -240,6 +240,14 @@ class SessionSubmissionReason(StrEnum):
     SUBMISSION_CONFLICT = "submission_conflict"
 
 
+class TaskIntentKind(StrEnum):
+    """会话提交任务操作意图的规范化类别（唯一派生源）。"""
+
+    CONTINUE = "continue"
+    START_NEW = "start_new"
+    RESUME = "resume"
+
+
 class AgUiConflictReason(StrEnum):
     """AG-UI 协议输入与服务器公开历史的冲突原因。"""
 
