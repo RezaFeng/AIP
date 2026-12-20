@@ -500,6 +500,10 @@ def tool_exception_failure(error: BaseException) -> RunCallFailure:
     if isinstance(error, ScriptInputToolError):
         return RunCallFailure.INPUT_REJECTED
     if isinstance(error, ModelRetry):
+        if isinstance(error.__cause__, PermissionError):
+            return RunCallFailure.PERMISSION_DENIED
+        if isinstance(error.__cause__, (ValueError, FileNotFoundError, NotADirectoryError, IsADirectoryError)):
+            return RunCallFailure.INVALID_ARGUMENTS
         msg = (error.message or "").strip()
         if (
             msg.startswith(("No capability found with id ", "Load the skill "))

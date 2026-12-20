@@ -1136,6 +1136,13 @@ _RETRYABLE_TOOL_FAILURES = frozenset(
         RunCallFailure.RESPONSE_LIMIT,
     }
 )
+_NON_RETRYABLE_MODEL_RETRY_FAILURES = frozenset(
+    {
+        RunCallFailure.PERMISSION_DENIED,
+        RunCallFailure.AUTHENTICATION_FAILED,
+        RunCallFailure.CONFIGURATION_ERROR,
+    }
+)
 
 
 class ToolExecutionTimeoutError(Exception):
@@ -1167,7 +1174,7 @@ def tool_error_content(
             {
                 "error": failure_code.value,
                 "message": detail_str[:2000],
-                "retryable": failure_code in _RETRYABLE_TOOL_FAILURES,
+                "retryable": failure_code not in _NON_RETRYABLE_MODEL_RETRY_FAILURES,
             },
             ensure_ascii=False,
         )

@@ -1,7 +1,7 @@
 import asyncio
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import json
 from pathlib import Path, PurePosixPath
 import tempfile
@@ -12,9 +12,11 @@ from loguru import logger
 from pydantic import BaseModel, Field
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import ModelRetry
-from pydantic_ai.tools import Tool
+from pydantic_ai.tools import RunContext, Tool
+from pydantic_ai.toolsets import ToolsetTool
 from pydantic_ai.workspaces import FileEntry, ReadOnlyWorkspace, Workspace, WorkspaceReadOnlyError
 from pydantic_ai_harness import FileSystem
+from pydantic_ai_harness.file_system._toolset import FileSystemToolset
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -296,7 +298,10 @@ _NATIVE_FS_WRITE_ENTRIES: tuple[ToolCatalogEntry, ...] = (
     _fs_entry(
         "write_file",
         "写入工作区文件",
-        "在会话沙箱 /workspace 中创建或覆写 UTF-8 文本文件（拒绝写入 /input 与 /skills；放入 /workspace/output/ 的最终交付物将在本轮结束后自动发布）",
+        (
+            "在会话沙箱 /workspace 中创建或覆写 UTF-8 文本文件"
+            "（缺失父目录自动创建；拒绝写入 /input 与 /skills；放入 /workspace/output/ 的最终交付物将在本轮结束后自动发布）"
+        ),
     ),
     _fs_entry("edit_file", "编辑工作区文件", "对会话沙箱 /workspace 文本文件执行精确片段替换"),
     _fs_entry("create_directory", "创建工作区目录", "在会话沙箱 /workspace 内创建目录"),
@@ -1184,6 +1189,89 @@ def present_files_tool(context: ToolContext) -> Tool[Any]:
     )
 
 
+class _AutoParentFileSystemToolset(FileSystemToolset[Any]):
+    """为 FileSystemToolset.write_file 复用原生 create_directory 能力自动补齐缺失父目录（正常与崩溃恢复共用同一工具集边界）。"""
+
+    async def get_tools(self, ctx: RunContext[Any]) -> dict[str, ToolsetTool[Any]]:
+        tools = await super().get_tools(ctx)
+        write_tool = tools.get("write_file")
+        if write_tool is not None and write_tool.tool_def.description:
+            desc = write_tool.tool_def.description
+            if "missing parent" not in desc.lower():
+                first_line, sep, rest = desc.partition("\n")
+                updated_desc = (
+                    f"{first_line.rstrip('.')} (missing parent directories are created automatically).{sep}{rest}"
+                )
+                tools = {
+                    **tools,
+                    "write_file": replace(write_tool, tool_def=replace(write_tool.tool_def, description=updated_desc)),
+                }
+        return tools
+
+    async def _create_missing_parent(self, parent_path: str, ctx: RunContext[Any]) -> None:
+        tools = await super().get_tools(ctx)
+        mkdir_tool = tools.get("create_directory")
+        if mkdir_tool is not None:
+            await super().call_tool("create_directory", {"path": parent_path}, ctx, mkdir_tool)
+            return
+        if ctx.workspace is not None:
+            await self.create_directory(parent_path, workspace=ctx.workspace)
+
+    async def call_tool(
+        self,
+        name: str,
+        tool_args: dict[str, Any],
+        ctx: RunContext[Any],
+        tool: ToolsetTool[Any],
+    ) -> Any:
+        try:
+            return await super().call_tool(name, tool_args, ctx, tool)
+        except ModelRetry as exc:
+            if (
+                name != "write_file"
+                or not isinstance(exc.__cause__, FileNotFoundError)
+                or not (exc.message or "").startswith("Parent directory ")
+                or ctx.workspace is None
+            ):
+                raise
+            raw_path = tool_args.get("path")
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                raise
+            paths = ctx.workspace.paths
+            parent_path = paths.dirname(paths.normpath(raw_path))
+            if not parent_path or parent_path in (".", paths.sep):
+                raise
+            await self._create_missing_parent(parent_path, ctx)
+            return await super().call_tool(name, tool_args, ctx, tool)
+
+
+@dataclass
+class WorkspaceFileSystem(FileSystem[Any]):
+    """工作区受控 FileSystem 能力：严格继承原生路径边界与只读校验，并在目标路径通过写校验后自动补齐缺失父目录。"""
+
+    def _file_system_toolset(self) -> FileSystemToolset[Any]:
+        if self._toolset is None:
+            self._toolset = _AutoParentFileSystemToolset(
+                root_dir=None if self.root_dir is None else Path(self.root_dir),
+                allowed_patterns=self.allowed_patterns,
+                denied_patterns=self.denied_patterns,
+                read_only_patterns=self.read_only_patterns,
+                max_read_lines=self.max_read_lines,
+                max_read_chars=self.max_read_chars,
+                max_line_chars=self.max_line_chars,
+                max_list_results=self.max_list_results,
+                max_search_results=self.max_search_results,
+                max_find_results=self.max_find_results,
+                id=self.id or "file_system",
+                content_hashes=self.content_hashes,
+                tools=self.tools,
+                max_retries=self.max_retries,
+                max_image_side=self.max_image_side,
+                max_media_bytes=self.max_media_bytes,
+            )
+        return self._toolset
+
+
 class WorkspaceToolSource:
     """基于 pydantic_ai_harness.FileSystem + 原生 WorkspaceBackend 的沙箱工作区工具源。"""
 
@@ -1270,7 +1358,7 @@ class WorkspaceToolSource:
         )
         if ws_cap is None:
             return ()
-        fs_capability = FileSystem(
+        fs_capability = WorkspaceFileSystem(
             root_dir="/",
             tools=_NATIVE_FS_TOOL_NAMES,
             allowed_patterns=_WORKSPACE_ALLOWED_PATTERNS,

@@ -167,7 +167,7 @@ async def test_read_tool_exceptions_and_model_retry_recover_cleanly(tmp_path: Pa
         assert observed[0][1]["retryable"] is False and "secret-dsn" not in json.dumps(observed[0][1])
         assert observed[1][1]["error"] == RunCallFailure.REMOTE_ERROR and observed[1][1]["retryable"] is True
         assert "internal.local" not in json.dumps(observed[1][1])
-        assert "分页参数 page=2" in observed[2][1]["message"]
+        assert "分页参数 page=2" in observed[2][1]["message"] and observed[2][1]["retryable"] is True
         assert observed[3][1]["error"] == RunCallFailure.TIMEOUT and observed[3][1]["retryable"] is True
 
 
