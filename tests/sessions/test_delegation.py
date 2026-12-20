@@ -654,3 +654,112 @@ async def test_reconcile_pending_delegations_sql_is_postgresql_compatible(tmp_pa
     stmt_upper = interrupt_queries[0].upper()
     assert "GROUP BY" in stmt_upper
     assert "SELECT DISTINCT" not in stmt_upper
+
+
+async def test_delegate_to_specialist_without_default_model_inherits_parent_model_while_broken_pinned_fails_closed(
+    tmp_path: Path,
+) -> None:
+    """回归：
+    1) 个人会话中委派 default_model_id=None（跟随会话模型）的专职 AI 员工时，子运行应自动继承父运行模型成功派生；
+    2) 显式绑定了已失效 default_model_id 的专职 AI 员工在个人会话委派时仍必须明确报错，绝不静默偷换模型。
+    """
+    from app.models.agent import AgentConfig
+
+    async with v2_test_env(tmp_path, db_name="deleg-inherit-model.db", seed_default_model=True, seed_default_agent=True) as env:
+        sessions, client, headers = env.sessions, env.client, env.auth("admin")
+        # 1) 创建不绑定固定默认模型（default_model_id=None）的专职 AI 员工
+        spec_inherit = (
+            await client.post(
+                "/api/v2/agents",
+                headers=headers,
+                json={
+                    "name": "输配电生产助手",
+                    "description": "覆冰日报与线路融冰分析",
+                    "system_prompt": "你是输配电生产助手",
+                    "default_model_id": None,
+                    "delegation_card": {"delegation_mode": "auto", "when_to_use": "覆冰分析与日报生成"},
+                },
+            )
+        ).json()
+        inherit_id = spec_inherit["id"]
+        assert spec_inherit["default_model_id"] is None
+
+        # 2) 创建显式绑定了模型 1、随后模型失效（通过改为不存在/停用模型模拟）的专职 AI 员工
+        spec_broken = (
+            await client.post(
+                "/api/v2/agents",
+                headers=headers,
+                json={
+                    "name": "绑定失效模型专职",
+                    "description": "测试失效绑定不静默偷换",
+                    "system_prompt": "你是测试专职",
+                    "default_model_id": 1,
+                    "delegation_card": {"delegation_mode": "auto", "when_to_use": "失效模型校验"},
+                },
+            )
+        ).json()
+        broken_id = spec_broken["id"]
+        async with sessions.begin() as db:
+            row = await db.get(AgentConfig, broken_id)
+            assert row is not None
+            row.default_model_id = 999999
+
+        sess = (await client.post("/api/v2/sessions", headers=headers, json={"title": "生成覆冰日报", "model_id": 1})).json()
+
+        # 场景 A：委派 default_model_id=None 的专职 -> 成功派生并继承父运行模型 model_id=1
+        run1_id = (
+            await submit_agent_run(
+                client,
+                f"/api/v2/sessions/{sess['id']}/runs",
+                json={"input_text": "生成覆冰日报并委派输配电生产助手"},
+                headers=headers,
+            )
+        ).json()["id"]
+        model_ok = ScriptedChatModel(
+            responses=[
+                ai_tool_calls(
+                    [
+                        {
+                            "id": "call-inherit-model",
+                            "name": "delegate_to_agent",
+                            "args": {"tasks": [{"agent_id": inherit_id, "task": "生成覆冰日报", "instruction": "核对可融冰线路"}]},
+                        }
+                    ]
+                )
+            ]
+        )
+        paused = await execute_text_run(sessions, run1_id, model_ok, resolve_tools=make_worker_tool_resolver(sessions))
+        assert paused.state == RunState.INTERRUPTED
+        children = (await client.get(f"/api/v2/runs/{run1_id}/children", headers=headers)).json()
+        assert len(children) == 1
+        assert children[0]["agent_id"] == inherit_id
+        assert children[0]["model_id"] == 1
+
+        # 取消 run1 后测试场景 B：显式绑定了失效模型的专职仍报错拒绝，不静默回退到父运行模型
+        await client.post(f"/api/v2/runs/{run1_id}/cancel", headers=headers)
+        run2_id = (
+            await submit_agent_run(
+                client,
+                f"/api/v2/sessions/{sess['id']}/runs",
+                json={"input_text": "委派绑定失效模型的专职"},
+                headers=headers,
+            )
+        ).json()["id"]
+        model_fail = ScriptedChatModel(
+            responses=[
+                ai_tool_calls(
+                    [
+                        {
+                            "id": "call-broken-pinned",
+                            "name": "delegate_to_agent",
+                            "args": {"tasks": [{"agent_id": broken_id, "task": "测试失效模型", "instruction": "应报错"}]},
+                        }
+                    ]
+                ),
+                ai_text("已收到专职模型不可用提示"),
+            ]
+        )
+        done = await execute_text_run(sessions, run2_id, model_fail, resolve_tools=make_worker_tool_resolver(sessions))
+        assert done.state == RunState.COMPLETED
+        children2 = (await client.get(f"/api/v2/runs/{run2_id}/children", headers=headers)).json()
+        assert children2 == []

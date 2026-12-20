@@ -70,6 +70,7 @@ from app.services.providers.availability import (
     effective_capabilities,
     list_eligible_text_models,
     resolve_default_model,
+    resolve_default_slot_model_id,
 )
 from app.services.runtime.contracts import (
     ContextDocumentItem,
@@ -1125,6 +1126,8 @@ async def _resolve_specialist_model(
     specialist: AgentConfig,
     *,
     fallback_model_id: int | None = None,
+    inherited_model_id: int | None = None,
+    tenant_id: int | None = None,
     as_http: bool = False,
 ) -> ModelCatalog:
     err_prefix = f"成员「{specialist.name}」默认模型当前不可用"
@@ -1141,7 +1144,6 @@ async def _resolve_specialist_model(
         except (ModelRetry, CustomException):
             if fallback_model_id is None or fallback_model_id == specialist.default_model_id:
                 raise
-    if fallback_model_id is not None:
         return await _require_eligible_model(
             db,
             fallback_model_id,
@@ -1150,6 +1152,32 @@ async def _resolve_specialist_model(
             err_prefix=err_prefix,
             as_http=as_http,
         )
+
+    # 专职未绑定固定 default_model_id（跟随当前会话/空间模型）：按 空间默认 -> 续接源/父运行模型 -> 租户/平台 CHAT 默认槽位 顺序继承
+    candidate_ids: list[int] = []
+    for mid in (fallback_model_id, inherited_model_id):
+        if mid is not None and int(mid) not in candidate_ids:
+            candidate_ids.append(int(mid))
+    slot_chat_id = await resolve_default_slot_model_id(db, ModelDefaultSlot.CHAT, tenant_id=tenant_id)
+    if slot_chat_id is not None and int(slot_chat_id) not in candidate_ids:
+        candidate_ids.append(int(slot_chat_id))
+
+    last_exc: Exception | None = None
+    for mid in candidate_ids:
+        try:
+            return await _require_eligible_model(
+                db,
+                mid,
+                max_output_tokens=specialist.max_output_tokens,
+                thinking_mode=specialist.thinking_mode,
+                err_prefix=err_prefix,
+                as_http=as_http,
+            )
+        except (ModelRetry, CustomException) as exc:
+            last_exc = exc
+            continue
+    if last_exc is not None:
+        raise last_exc
     return await _require_eligible_model(
         db,
         None,
@@ -1455,10 +1483,13 @@ async def _spawn_child_run(
         card = normalize_delegation_card(specialist.delegation_card)
         if card["workspace_mode"] == AgentWorkspaceMode.READONLY.value and workspace_mode != AgentWorkspaceMode.READONLY.value:
             raise ModelRetry(f"成员「{specialist.name}」固定为只读模式，禁止提权为可写工作区")
+        src_for_model = source_run or parent
         base_model = await _resolve_specialist_model(
             db,
             specialist,
             fallback_model_id=(space_target.fallback_model_id if space_target is not None else None),
+            inherited_model_id=(src_for_model.model_id or parent.model_id),
+            tenant_id=int(parent.tenant_id),
         )
         model, tier_thinking = await _resolve_model_for_tier(
             db,
