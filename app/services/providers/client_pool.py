@@ -22,7 +22,7 @@ _HTTP2_AVAILABLE = importlib.util.find_spec("h2") is not None
 
 
 class ClientRevokedError(RuntimeError):
-    """当供应商凭据被立即撤销或停用时，主动中止受影响的在途客户端调用并记录原因。"""
+    """供应商凭据撤销、停用或版本过期时中止受影响调用。"""
 
     def __init__(self, provider_id: int, reason: str) -> None:
         self.provider_id = provider_id
@@ -32,6 +32,10 @@ class ClientRevokedError(RuntimeError):
 
 class ClientPoolShutdownError(RuntimeError):
     """连接池已进入停机排空阶段，拒绝新的客户端借用。"""
+
+
+def _json_digest(payload: Mapping[str, Any]) -> str:
+    return sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,104 +48,48 @@ class TransportProfile:
     provider_version: int = 0
 
     def digest(self) -> str:
-        payload = json.dumps(
-            {
-                "base_url": self.base_url,
-                "connect": self.connect_timeout_seconds,
-                "first_token": self.first_token_timeout_seconds,
-                "stream_idle": self.stream_idle_timeout_seconds,
-                "provider_version": self.provider_version,
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-        return sha256(payload.encode("utf-8")).hexdigest()[:16]
+        return _json_digest({
+            "base_url": self.base_url, "connect": self.connect_timeout_seconds,
+            "first_token": self.first_token_timeout_seconds, "stream_idle": self.stream_idle_timeout_seconds,
+            "provider_version": self.provider_version,
+        })
 
     def build_timeout(self, *, read_seconds: float | None = None) -> httpx.Timeout:
-        resolved_read = (
-            float(read_seconds)
-            if read_seconds is not None
-            else float(max(self.first_token_timeout_seconds, self.stream_idle_timeout_seconds))
-        )
-        return httpx.Timeout(
-            connect=float(self.connect_timeout_seconds),
-            read=resolved_read,
-            write=30.0,
-            pool=10.0,
-        )
+        read = float(read_seconds) if read_seconds is not None else float(max(self.first_token_timeout_seconds, self.stream_idle_timeout_seconds))
+        return httpx.Timeout(connect=float(self.connect_timeout_seconds), read=read, write=30.0, pool=10.0)
 
 
-def credential_fingerprint(
-    auth_type: str | None,
-    encrypted_credentials: str | None,
-) -> str:
-    """计算认证方式与加密凭据密文的不可逆指纹，用于漏播对账时区分普通配置变更与凭据撤销/轮换。"""
-    return sha256(
-        json.dumps(
-            {
-                "auth_type": str(auth_type or ""),
-                "creds": str(encrypted_credentials or ""),
-            },
-            sort_keys=True,
-            ensure_ascii=False,
-            separators=(",", ":"),
-        ).encode("utf-8")
-    ).hexdigest()[:16]
+def credential_fingerprint(auth_type: str | None, encrypted_credentials: str | None) -> str:
+    """计算认证方式与加密凭据密文的不可逆指纹，用于漏播对账区分普通变更与凭据撤销。"""
+    return _json_digest({"auth_type": str(auth_type or ""), "creds": str(encrypted_credentials or "")})
 
 
-def _signer_digest(
-    provider_version: int,
-    auth_type: str,
-    auth_config: Mapping[str, Any] | None,
-    encrypted_credentials: str | None,
-) -> str:
-    return sha256(
-        json.dumps(
-            {
-                "provider_version": provider_version,
-                "auth_type": auth_type,
-                "auth_config": dict(auth_config or {}),
-                "creds": encrypted_credentials or "",
-            },
-            sort_keys=True,
-            ensure_ascii=False,
-            separators=(",", ":"),
-        ).encode("utf-8")
-    ).hexdigest()[:16]
+def _signer_digest(provider_version: int, auth_type: str, auth_config: Mapping[str, Any] | None, encrypted_credentials: str | None) -> str:
+    return _json_digest({
+        "provider_version": provider_version, "auth_type": auth_type,
+        "auth_config": dict(auth_config or {}), "creds": encrypted_credentials or "",
+    })
 
 
 def build_rate_limit_response_hook(provider_id: int) -> Callable[[httpx.Response], Awaitable[None]]:
-    """构造 httpx response 事件钩子：统一观测成功与失败响应中的限流头并上报至 resilience 注册表。"""
+    """构造 httpx response 钩子，将成功与失败响应中的限流头统一上报至 resilience 注册表。"""
 
     async def _on_response(response: httpx.Response) -> None:
-        get_resilience_registry().observe_response_headers(
-            provider_id,
-            response.status_code,
-            response.headers,
-        )
+        get_resilience_registry().observe_response_headers(provider_id, response.status_code, response.headers)
 
     return _on_response
 
 
 def _build_http_client(profile: TransportProfile) -> httpx.AsyncClient:
-    limits = httpx.Limits(
-        max_connections=100,
-        max_keepalive_connections=40,
-        keepalive_expiry=60.0,
-    )
+    limits = httpx.Limits(max_connections=100, max_keepalive_connections=40, keepalive_expiry=60.0)
     return httpx.AsyncClient(
-        http2=_HTTP2_AVAILABLE,
-        timeout=profile.build_timeout(),
-        limits=limits,
-        verify=True,
-        follow_redirects=False,
-        trust_env=True,
-        event_hooks={"response": [build_rate_limit_response_hook(profile.provider_id)]},
+        http2=_HTTP2_AVAILABLE, timeout=profile.build_timeout(), limits=limits, verify=True,
+        follow_redirects=False, trust_env=True, event_hooks={"response": [build_rate_limit_response_hook(profile.provider_id)]},
     )
 
 
 class _GatewayAsyncOpenAI(openai.AsyncOpenAI):
-    """复用进程级 httpx 连接池与 ProviderHttpxAuth 签名流水的轻量 AsyncOpenAI 封装。"""
+    """复用进程级 httpx 连接池与 ProviderHttpxAuth 的轻量 AsyncOpenAI 封装。"""
 
     def __init__(self, *, custom_auth: httpx.Auth | None = None, **kwargs: Any) -> None:
         self._gateway_auth = custom_auth
@@ -157,8 +105,6 @@ class _GatewayAsyncOpenAI(openai.AsyncOpenAI):
 
 @dataclass(slots=True)
 class _ManagedClientEntry:
-    """带引用计数与排空信号的受管 HTTP 客户端槽位。"""
-
     provider_id: int
     provider_version: int
     digest: str
@@ -177,28 +123,15 @@ class _ManagedClientEntry:
 
 
 class ClientLease:
-    """覆盖完整调用与响应流生命周期的客户端借用句柄；任意退出路径幂等归还恰好一次。"""
+    """覆盖完整调用与响应流生命周期的客户端借用句柄；任意退出路径幂等归还一次。"""
 
     def __init__(
-        self,
-        pool: "ProviderClientPool",
-        entry: _ManagedClientEntry | None,
-        client: httpx.AsyncClient,
-        *,
-        provider_id: int,
-        provider_version: int,
-        signer: AuthSigner | None = None,
-        openai_client: openai.AsyncOpenAI | None = None,
+        self, pool: "ProviderClientPool", entry: _ManagedClientEntry | None, client: httpx.AsyncClient, *,
+        provider_id: int, provider_version: int, signer: AuthSigner | None = None, openai_client: openai.AsyncOpenAI | None = None,
     ) -> None:
-        self._pool = pool
-        self._entry = entry
-        self.client = client
-        self.provider_id = provider_id
-        self.provider_version = provider_version
-        self.signer = signer
-        self.openai_client = openai_client
-        self._released = False
-        self._cb_token: int | None = None
+        self._pool, self._entry, self.client = pool, entry, client
+        self.provider_id, self.provider_version, self.signer, self.openai_client = provider_id, provider_version, signer, openai_client
+        self._released, self._cb_token = False, None
 
     @property
     def abort_reason(self) -> str | None:
@@ -209,23 +142,19 @@ class ClientLease:
         return self.abort_reason is not None
 
     def register_abort_callback(self, callback: Callable[[str], None]) -> None:
-        """注册凭据立即撤销时的主动中止回调；若槽位已中止则立即触发。"""
         if self._entry is None or self._released:
             return
         if self._entry.abort_reason is not None:
             callback(self._entry.abort_reason)
             return
-        token = id(self)
-        self._cb_token = token
-        self._entry.abort_callbacks[token] = callback
+        self._cb_token = id(self)
+        self._entry.abort_callbacks[self._cb_token] = callback
 
     async def release(self) -> None:
-        """幂等归还客户端借用计数；若槽位已退役且计数归零则同步关闭客户端。"""
         if self._released:
             return
         self._released = True
-        entry = self._entry
-        if entry is None:
+        if (entry := self._entry) is None:
             return
         if self._cb_token is not None:
             entry.abort_callbacks.pop(self._cb_token, None)
@@ -234,7 +163,7 @@ class ClientLease:
 
 
 class ProviderClientPool:
-    """按 (provider_id, provider_version, transport_digest) 引用计数复用连接池与同版本签名器，支持有序排空与立即撤销中止。"""
+    """按 (provider_id, provider_version, transport_digest) 引用计数复用连接池与同版本签名器。"""
 
     def __init__(self, *, client_factory: Callable[[TransportProfile], httpx.AsyncClient] | None = None) -> None:
         self._client_factory = client_factory or _build_http_client
@@ -242,48 +171,27 @@ class ProviderClientPool:
         self._signers: dict[int, tuple[int, str, AuthSigner]] = {}
         self._retired: list[_ManagedClientEntry] = []
         self._revoked_upto_version: dict[int, tuple[int, str]] = {}
-        self._shutting_down: bool = False
+        self._shutting_down = False
 
     def _assert_version_not_revoked(self, provider_id: int, provider_version: int) -> None:
-        revoked = self._revoked_upto_version.get(provider_id)
-        if revoked is not None and int(provider_version) <= revoked[0]:
+        if (revoked := self._revoked_upto_version.get(provider_id)) is not None and int(provider_version) <= revoked[0]:
             raise ClientRevokedError(provider_id, revoked[1])
 
-    def _record_revoked_version(
-        self,
-        provider_id: int,
-        version: int,
-        reason: str,
-        *,
-        overwrite_same: bool = False,
-    ) -> None:
+    def _record_revoked_version(self, provider_id: int, version: int, reason: str, *, overwrite_same: bool = False) -> None:
         prev = self._revoked_upto_version.get(provider_id)
         if prev is None or int(version) > prev[0] or (overwrite_same and int(version) == prev[0]):
             self._revoked_upto_version[provider_id] = (int(version), reason)
 
-    def _highest_known_version(self, provider_id: int) -> int | None:
-        versions: list[int] = []
-        cur = self._clients.get(provider_id)
-        if cur is not None:
+    def highest_known_version(self, provider_id: int) -> int | None:
+        versions = [int(e.provider_version) for e in self._retired if e.provider_id == provider_id]
+        if (cur := self._clients.get(provider_id)) is not None:
             versions.append(int(cur.provider_version))
-        signer = self._signers.get(provider_id)
-        if signer is not None:
+        if (signer := self._signers.get(provider_id)) is not None:
             versions.append(int(signer[0]))
-        for entry in self._retired:
-            if entry.provider_id == provider_id:
-                versions.append(int(entry.provider_version))
         return max(versions) if versions else None
 
-    def highest_known_version(self, provider_id: int) -> int | None:
-        """返回本池当前已知的指定供应商最高版本号（含活跃、签名器与待排空实例）。"""
-        return self._highest_known_version(provider_id)
-
     def tracked_provider_ids(self) -> set[int]:
-        """返回本池当前缓存或跟踪的全部供应商 ID 集合（用于控制面断连后的 DB 权威对账）。"""
-        ids = set(self._clients.keys()) | set(self._signers.keys()) | set(self._revoked_upto_version.keys())
-        for entry in self._retired:
-            ids.add(entry.provider_id)
-        return ids
+        return set(self._clients) | set(self._signers) | set(self._revoked_upto_version) | {e.provider_id for e in self._retired}
 
     @property
     def active_entry_count(self) -> int:
@@ -297,13 +205,9 @@ class ProviderClientPool:
     def total_active_leases(self) -> int:
         return sum(e.active_leases for e in self._clients.values()) + sum(e.active_leases for e in self._retired)
 
-    def _retire_entry(
-        self,
-        entry: _ManagedClientEntry,
-        *,
-        abort_active: bool = False,
-        reason: str = "config_changed",
-    ) -> None:
+    def _retire_entry(self, entry: _ManagedClientEntry, *, abort_active: bool = False, reason: str = "config_changed") -> None:
+        if self._clients.get(entry.provider_id) is entry:
+            self._clients.pop(entry.provider_id, None)
         if not entry.retired:
             entry.retired = True
             self._retired.append(entry)
@@ -311,10 +215,7 @@ class ProviderClientPool:
             entry.abort_reason = reason
             logger.warning(
                 "供应商客户端触发立即中止 provider_id={} version={} active_leases={} reason={}",
-                entry.provider_id,
-                entry.provider_version,
-                entry.active_leases,
-                reason,
+                entry.provider_id, entry.provider_version, entry.active_leases, reason,
             )
             for cb in list(entry.abort_callbacks.values()):
                 with suppress(Exception):
@@ -330,38 +231,17 @@ class ProviderClientPool:
                 await entry.client.aclose()
         except Exception as exc:
             err = exc
-            logger.warning(
-                "关闭退役供应商客户端失败 provider_id={} version={}: {}",
-                entry.provider_id,
-                entry.provider_version,
-                type(exc).__name__,
-            )
+            logger.warning("关闭退役供应商客户端失败 provider_id={} version={}: {}", entry.provider_id, entry.provider_version, type(exc).__name__)
         finally:
-            entry.closed = True
-            entry.closing = False
+            entry.closed, entry.closing = True, False
             if entry.active_leases == 0 and entry in self._retired:
                 self._retired.remove(entry)
         return err
 
-    async def _close_idle_retired(self) -> list[Exception]:
+    async def _close_matching(self, predicate: Callable[[_ManagedClientEntry], bool]) -> list[Exception]:
         errors: list[Exception] = []
-        idle = [entry for entry in list(self._retired) if entry.active_leases == 0 and not entry.closed and not entry.closing]
-        for entry in idle:
-            err = await self._close_entry(entry)
-            if err is not None:
-                errors.append(err)
-        return errors
-
-    async def _close_aborted_retired(self) -> list[Exception]:
-        errors: list[Exception] = []
-        aborted = [
-            entry
-            for entry in list(self._retired)
-            if entry.abort_reason is not None and not entry.closed and not entry.closing
-        ]
-        for entry in aborted:
-            err = await self._close_entry(entry)
-            if err is not None:
+        for entry in [e for e in list(self._retired) if not e.closed and not e.closing and predicate(e)]:
+            if (err := await self._close_entry(entry)) is not None:
                 errors.append(err)
         return errors
 
@@ -376,97 +256,58 @@ class ProviderClientPool:
                 elif entry in self._retired:
                     self._retired.remove(entry)
 
-    def _acquire_entry(
-        self,
-        profile: TransportProfile,
-        *,
-        cred_fingerprint: str | None = None,
-    ) -> _ManagedClientEntry:
+    def _acquire_entry(self, profile: TransportProfile, *, cred_fingerprint: str | None = None) -> _ManagedClientEntry:
         if self._shutting_down:
             raise ClientPoolShutdownError("模型客户端连接池正在停机排空，拒绝新的借用")
         self._assert_version_not_revoked(profile.provider_id, profile.provider_version)
         digest = profile.digest()
         existing = self._clients.get(profile.provider_id)
-        same_creds = (
-            existing is None
-            or cred_fingerprint is None
-            or existing.cred_fingerprint is None
-            or existing.cred_fingerprint == cred_fingerprint
-        )
+        same_creds = existing is None or cred_fingerprint is None or existing.cred_fingerprint is None or existing.cred_fingerprint == cred_fingerprint
         if (
-            existing is not None
-            and not existing.retired
-            and not existing.closed
-            and existing.digest == digest
-            and existing.provider_version == profile.provider_version
-            and same_creds
-            and not existing.client.is_closed
+            existing is not None and not existing.retired and not existing.closed and not existing.client.is_closed
+            and existing.digest == digest and existing.provider_version == profile.provider_version and same_creds
         ):
             if cred_fingerprint is not None and existing.cred_fingerprint is None:
                 existing.cred_fingerprint = cred_fingerprint
             return existing
-        # 防止陈旧版本覆盖已缓存的更新版本客户端
-        if (
-            existing is not None
-            and not existing.retired
-            and not existing.closed
-            and int(profile.provider_version) < int(existing.provider_version)
-        ):
+        if existing is not None and not existing.retired and not existing.closed and int(profile.provider_version) < int(existing.provider_version):
             raise ClientRevokedError(profile.provider_id, "stale_provider_version")
-        # 先构造新客户端：初始化失败时保留旧状态，绝不泄漏或破坏在途连接
-        client = self._client_factory(profile)
-        new_entry = _ManagedClientEntry(
-            provider_id=profile.provider_id,
-            provider_version=profile.provider_version,
-            digest=digest,
-            client=client,
-            cred_fingerprint=cred_fingerprint,
-        )
+        # 先构造新客户端：初始化失败时不破坏在途连接
+        new_entry = _ManagedClientEntry(profile.provider_id, profile.provider_version, digest, self._client_factory(profile), cred_fingerprint=cred_fingerprint)
         self._clients[profile.provider_id] = new_entry
         if existing is not None and not existing.closed:
-            creds_changed = bool(
-                cred_fingerprint is not None
-                and existing.cred_fingerprint is not None
-                and existing.cred_fingerprint != cred_fingerprint
-            )
-            if int(profile.provider_version) > int(existing.provider_version):
-                retire_reason = "credentials_revoked" if creds_changed else "config_changed"
-                self._record_revoked_version(
-                    profile.provider_id,
-                    max(0, int(profile.provider_version) - 1),
-                    retire_reason,
-                    overwrite_same=creds_changed,
-                )
-                self._retire_entry(existing, abort_active=creds_changed, reason=retire_reason)
-                if creds_changed:
-                    for retired in list(self._retired):
-                        if (
-                            retired.provider_id == profile.provider_id
-                            and not retired.closed
-                            and int(retired.provider_version) < int(profile.provider_version)
-                            and (retired.cred_fingerprint is None or retired.cred_fingerprint != cred_fingerprint)
-                        ):
-                            self._retire_entry(retired, abort_active=True, reason="credentials_revoked")
-            else:
-                self._retire_entry(
-                    existing,
-                    abort_active=creds_changed,
-                    reason="credentials_revoked" if creds_changed else "transport_changed",
-                )
+            creds_changed = bool(cred_fingerprint and existing.cred_fingerprint and existing.cred_fingerprint != cred_fingerprint)
+            newer = int(profile.provider_version) > int(existing.provider_version)
+            reason = "credentials_revoked" if creds_changed else ("config_changed" if newer else "transport_changed")
+            if newer:
+                self._record_revoked_version(profile.provider_id, max(0, int(profile.provider_version) - 1), reason, overwrite_same=creds_changed)
+            self._retire_entry(existing, abort_active=creds_changed, reason=reason)
+            if newer and creds_changed:
+                for retired in list(self._retired):
+                    if (
+                        retired.provider_id == profile.provider_id and not retired.closed
+                        and int(retired.provider_version) < int(profile.provider_version)
+                        and (retired.cred_fingerprint is None or retired.cred_fingerprint != cred_fingerprint)
+                    ):
+                        self._retire_entry(retired, abort_active=True, reason="credentials_revoked")
         return new_entry
 
+    def _wrap_openai_client(
+        self, profile: TransportProfile, http_client: httpx.AsyncClient, auth_signer: AuthSigner,
+        request_context: RequestContext | None = None,
+    ) -> openai.AsyncOpenAI:
+        auth_adapter = ProviderHttpxAuth(auth_signer, http_client=http_client, context=request_context)
+        return _GatewayAsyncOpenAI(
+            api_key="", _enforce_credentials=False, base_url=profile.base_url.rstrip("/"),
+            http_client=http_client, timeout=profile.build_timeout(), max_retries=0, custom_auth=auth_adapter,
+        )
+
     def get_client(self, profile: TransportProfile) -> httpx.AsyncClient:
-        """同步获取底层客户端（兼容既有只读/测试桩路径；生产流式调用应使用 borrow / borrow_openai_client）。"""
         return self._acquire_entry(profile).client
 
     def get_signer(
-        self,
-        provider_id: int,
-        auth_type: str,
-        auth_config: Mapping[str, Any] | None,
-        encrypted_credentials: str | None,
-        *,
-        provider_version: int = 0,
+        self, provider_id: int, auth_type: str, auth_config: Mapping[str, Any] | None,
+        encrypted_credentials: str | None, *, provider_version: int = 0,
     ) -> AuthSigner:
         self._assert_version_not_revoked(provider_id, provider_version)
         digest = _signer_digest(provider_version, auth_type, auth_config, encrypted_credentials)
@@ -480,91 +321,38 @@ class ProviderClientPool:
         return signer
 
     def get_openai_client(
-        self,
-        profile: TransportProfile,
-        auth_signer: AuthSigner,
-        *,
-        request_context: RequestContext | None = None,
+        self, profile: TransportProfile, auth_signer: AuthSigner, *, request_context: RequestContext | None = None,
     ) -> openai.AsyncOpenAI:
-        """构造共享底层长连接池与统一签名的轻量 AsyncOpenAI 客户端（max_retries=0，重试由 gateway 控制）。"""
-        http_client = self.get_client(profile)
-        auth_adapter = ProviderHttpxAuth(auth_signer, http_client=http_client, context=request_context)
-        return _GatewayAsyncOpenAI(
-            api_key="",
-            _enforce_credentials=False,
-            base_url=profile.base_url.rstrip("/"),
-            http_client=http_client,
-            timeout=profile.build_timeout(),
-            max_retries=0,
-            custom_auth=auth_adapter,
-        )
+        return self._wrap_openai_client(profile, self.get_client(profile), auth_signer, request_context)
 
     @asynccontextmanager
     async def borrow(
-        self,
-        profile: TransportProfile,
-        *,
-        auth_type: str | None = None,
-        auth_config: Mapping[str, Any] | None = None,
-        encrypted_credentials: str | None = None,
+        self, profile: TransportProfile, *, auth_type: str | None = None,
+        auth_config: Mapping[str, Any] | None = None, encrypted_credentials: str | None = None,
     ) -> AsyncGenerator[ClientLease, None]:
-        """按传输配置与供应商版本引用计数借用客户端与同版本签名器；退出时保证幂等归还一次。"""
         if self._shutting_down:
             raise ClientPoolShutdownError("模型客户端连接池正在停机排空，拒绝新的借用")
-        # 兼容单测在实例上 monkeypatch `pool.get_client` 的场景（不接管外部 mock 客户端关闭权；
-        # 排除 pytest monkeypatch.undo() 回填到 __dict__ 的原始绑定方法，避免污染后续测试）
-        _custom_get_client = self.__dict__.get("get_client")
-        if _custom_get_client is not None and getattr(_custom_get_client, "__func__", None) is not ProviderClientPool.get_client:
+        # 兼容单测 monkeypatch `pool.get_client`
+        custom_get = self.__dict__.get("get_client")
+        if custom_get is not None and getattr(custom_get, "__func__", None) is not ProviderClientPool.get_client:
             signer = (
-                self.get_signer(
-                    profile.provider_id,
-                    auth_type,
-                    auth_config,
-                    encrypted_credentials,
-                    provider_version=profile.provider_version,
-                )
-                if auth_type is not None
-                else None
+                self.get_signer(profile.provider_id, auth_type, auth_config, encrypted_credentials, provider_version=profile.provider_version)
+                if auth_type is not None else None
             )
-            mock_client = self.get_client(profile)
-            lease = ClientLease(
-                self,
-                None,
-                mock_client,
-                provider_id=profile.provider_id,
-                provider_version=profile.provider_version,
-                signer=signer,
-            )
-            yield lease
+            yield ClientLease(self, None, self.get_client(profile), provider_id=profile.provider_id, provider_version=profile.provider_version, signer=signer)
             return
 
         signer: AuthSigner | None = None
         cred_fp: str | None = None
         if auth_type is not None:
-            # 先构建签名器，避免凭据/配置异常导致已增加的客户端引用泄漏
-            signer = self.get_signer(
-                profile.provider_id,
-                auth_type,
-                auth_config,
-                encrypted_credentials,
-                provider_version=profile.provider_version,
-            )
+            signer = self.get_signer(profile.provider_id, auth_type, auth_config, encrypted_credentials, provider_version=profile.provider_version)
             cred_fp = credential_fingerprint(auth_type, encrypted_credentials)
         entry = self._acquire_entry(profile, cred_fingerprint=cred_fp)
         entry.active_leases += 1
         entry.zero_event.clear()
-        lease = ClientLease(
-            self,
-            entry,
-            entry.client,
-            provider_id=profile.provider_id,
-            provider_version=profile.provider_version,
-            signer=signer,
-        )
+        lease = ClientLease(self, entry, entry.client, provider_id=profile.provider_id, provider_version=profile.provider_version, signer=signer)
         try:
-            # 清理零引用退役客户端以及因凭据轮换被立即中止的旧客户端（纳入 try/finally 保护，避免取消泄漏引用计数）
-            await self._close_idle_retired()
-            await self._close_aborted_retired()
+            await self._close_matching(lambda e: e.active_leases == 0 or e.abort_reason is not None)
             if entry.abort_reason is not None:
                 raise ClientRevokedError(profile.provider_id, entry.abort_reason)
             self._assert_version_not_revoked(profile.provider_id, profile.provider_version)
@@ -574,225 +362,110 @@ class ProviderClientPool:
 
     @asynccontextmanager
     async def borrow_openai_client(
-        self,
-        profile: TransportProfile,
-        *,
-        auth_type: str,
-        auth_config: Mapping[str, Any] | None,
-        encrypted_credentials: str | None,
-        request_context: RequestContext | None = None,
+        self, profile: TransportProfile, *, auth_type: str, auth_config: Mapping[str, Any] | None,
+        encrypted_credentials: str | None, request_context: RequestContext | None = None,
     ) -> AsyncGenerator[ClientLease, None]:
-        """借用同版本 HTTP 客户端与签名器并封装轻量 AsyncOpenAI 客户端，覆盖整个请求/响应流。"""
-        async with self.borrow(
-            profile,
-            auth_type=auth_type,
-            auth_config=auth_config,
-            encrypted_credentials=encrypted_credentials,
-        ) as lease:
+        async with self.borrow(profile, auth_type=auth_type, auth_config=auth_config, encrypted_credentials=encrypted_credentials) as lease:
             assert lease.signer is not None
-            auth_adapter = ProviderHttpxAuth(lease.signer, http_client=lease.client, context=request_context)
-            lease.openai_client = _GatewayAsyncOpenAI(
-                api_key="",
-                _enforce_credentials=False,
-                base_url=profile.base_url.rstrip("/"),
-                http_client=lease.client,
-                timeout=profile.build_timeout(),
-                max_retries=0,
-                custom_auth=auth_adapter,
-            )
+            lease.openai_client = self._wrap_openai_client(profile, lease.client, lease.signer, request_context)
             yield lease
 
     def invalidate(
-        self,
-        provider_id: int,
-        *,
-        abort_active: bool = False,
-        reason: str = "config_changed",
-        revoked_version: int | None = None,
+        self, provider_id: int, *, abort_active: bool = False, reason: str = "config_changed", revoked_version: int | None = None,
     ) -> int:
-        """同步失效指定供应商缓存：无论 abort_active 真假均单调推进最低可新借用版本水位，阻止旧版本被再次借用或签名；
-        abort_active=False 仅允许已在途旧租约平滑排空，abort_active=True 同时立即中止在途旧租约。"""
-        effective_revoked_ver = revoked_version
-        if effective_revoked_ver is None:
-            effective_revoked_ver = self._highest_known_version(provider_id)
-        if effective_revoked_ver is not None:
-            self._record_revoked_version(
-                provider_id,
-                effective_revoked_ver,
-                reason,
-                overwrite_same=abort_active,
-            )
-
-        existing_signer = self._signers.get(provider_id)
-        if existing_signer is not None and (effective_revoked_ver is None or existing_signer[0] <= effective_revoked_ver):
+        cutoff = revoked_version if revoked_version is not None else self.highest_known_version(provider_id)
+        if cutoff is not None:
+            self._record_revoked_version(provider_id, cutoff, reason, overwrite_same=abort_active)
+        if (signer := self._signers.get(provider_id)) is not None and (cutoff is None or signer[0] <= cutoff):
             self._signers.pop(provider_id, None)
-
         retired_count = 0
-        removed = self._clients.get(provider_id)
-        if removed is not None and not removed.closed:
-            if effective_revoked_ver is None or int(removed.provider_version) <= effective_revoked_ver:
-                self._clients.pop(provider_id, None)
-                self._retire_entry(removed, abort_active=abort_active, reason=reason)
-                retired_count += 1
+        if (active := self._clients.get(provider_id)) is not None and not active.closed and (cutoff is None or int(active.provider_version) <= cutoff):
+            self._retire_entry(active, abort_active=abort_active, reason=reason)
+            retired_count = 1
         if abort_active:
             for entry in list(self._retired):
-                if entry.provider_id == provider_id and not entry.closed:
-                    if effective_revoked_ver is None or int(entry.provider_version) <= effective_revoked_ver:
-                        self._retire_entry(entry, abort_active=True, reason=reason)
+                if entry.provider_id == provider_id and not entry.closed and (cutoff is None or int(entry.provider_version) <= cutoff):
+                    self._retire_entry(entry, abort_active=True, reason=reason)
         return retired_count
 
     async def invalidate_async(
-        self,
-        provider_id: int,
-        *,
-        abort_active: bool = False,
-        reason: str = "config_changed",
-        revoked_version: int | None = None,
-        drain_timeout_seconds: float | None = None,
+        self, provider_id: int, *, abort_active: bool = False, reason: str = "config_changed",
+        revoked_version: int | None = None, drain_timeout_seconds: float | None = None,
     ) -> list[Exception]:
-        """异步失效指定供应商：立即阻断旧版本新借用，立即关闭零引用退役实例，并按需等待或强制关闭受影响实例。"""
-        self.invalidate(
-            provider_id,
-            abort_active=abort_active,
-            reason=reason,
-            revoked_version=revoked_version,
-        )
-        errors = await self._close_idle_retired()
+        self.invalidate(provider_id, abort_active=abort_active, reason=reason, revoked_version=revoked_version)
+        errors = await self._close_matching(lambda e: e.active_leases == 0)
         if abort_active:
-            # 凭据立即撤销：除通知回调外，立即关闭仍在途的旧客户端底层连接，确保撤销后不再继续使用旧凭证
             revoked = self._revoked_upto_version.get(provider_id)
-            cutoff_ver = revoked[0] if revoked is not None else revoked_version
-            targets = [
-                e
-                for e in list(self._retired)
-                if e.provider_id == provider_id
-                and not e.closed
-                and (cutoff_ver is None or int(e.provider_version) <= cutoff_ver)
-            ]
-            for entry in targets:
-                err = await self._close_entry(entry)
-                if err is not None:
-                    errors.append(err)
-            return errors
-        if drain_timeout_seconds is not None:
+            cutoff = revoked[0] if revoked is not None else revoked_version
+            errors.extend(await self._close_matching(lambda e: e.provider_id == provider_id and (cutoff is None or int(e.provider_version) <= cutoff)))
+        elif drain_timeout_seconds is not None:
             errors.extend(await self.drain_retired(timeout_seconds=drain_timeout_seconds, provider_id=provider_id))
         return errors
 
     async def reconcile_provider_version_async(
-        self,
-        provider_id: int,
-        *,
-        db_version: int,
-        db_cred_fingerprint: str | None,
+        self, provider_id: int, *, db_version: int, db_cred_fingerprint: str | None,
         default_abort_reason: str = "provider_version_db_sync",
     ) -> int:
-        """按数据库权威版本与凭据指纹对账本池所有活跃及待排空槽位：
-        - 凭据未变（普通配置变更）：立即禁止新借旧版本，已活跃旧流保持优雅排空（不抛 ClientRevokedError）；
-        - 凭据变更或旧槽位无凭据指纹（无法证明未变，失败关闭）：立即中止所有旧版本在途流并关闭旧客户端。
-        """
-        cutoff_ver = max(0, int(db_version) - 1)
-        older_entries: list[_ManagedClientEntry] = []
-        active = self._clients.get(provider_id)
-        if active is not None and not active.closed and int(active.provider_version) < int(db_version):
-            older_entries.append(active)
-        for retired in list(self._retired):
-            if retired.provider_id == provider_id and not retired.closed and int(retired.provider_version) < int(db_version):
-                if retired not in older_entries:
-                    older_entries.append(retired)
-
-        existing_signer = self._signers.get(provider_id)
-        stale_signer = existing_signer is not None and int(existing_signer[0]) < int(db_version)
+        """对照 DB 权威版本与凭据指纹对账：凭据未变优雅排空，凭据变更或指纹缺失立即中止。"""
+        cutoff = max(0, int(db_version) - 1)
+        older = [e for e in list(self._retired) if e.provider_id == provider_id and not e.closed and int(e.provider_version) < int(db_version)]
+        if (
+            (active := self._clients.get(provider_id)) is not None
+            and not active.closed
+            and int(active.provider_version) < int(db_version)
+            and active not in older
+        ):
+            older.insert(0, active)
+        stale_signer = (existing_signer := self._signers.get(provider_id)) is not None and int(existing_signer[0]) < int(db_version)
         if stale_signer:
             self._signers.pop(provider_id, None)
-
-        if not older_entries:
-            known_ver = self._highest_known_version(provider_id)
-            if stale_signer or (known_ver is not None and int(db_version) > int(known_ver)):
-                self._record_revoked_version(provider_id, cutoff_ver, "config_changed", overwrite_same=False)
+        if not older:
+            known = self.highest_known_version(provider_id)
+            if stale_signer or (known is not None and int(db_version) > int(known)):
+                self._record_revoked_version(provider_id, cutoff, "config_changed")
                 return 1
             return 0
-
-        must_abort: list[_ManagedClientEntry] = []
-        graceful_drain: list[_ManagedClientEntry] = []
-        explicit_cred_change = False
-        for entry in older_entries:
-            if db_cred_fingerprint is not None and entry.cred_fingerprint is not None:
-                if entry.cred_fingerprint != db_cred_fingerprint:
-                    explicit_cred_change = True
-                    must_abort.append(entry)
-                else:
-                    graceful_drain.append(entry)
+        must_abort, graceful, cred_changed = [], [], False
+        for entry in older:
+            if db_cred_fingerprint is not None and entry.cred_fingerprint is not None and entry.cred_fingerprint == db_cred_fingerprint:
+                graceful.append(entry)
             else:
+                cred_changed = cred_changed or (db_cred_fingerprint is not None and entry.cred_fingerprint is not None)
                 must_abort.append(entry)
-
         if must_abort:
-            reason = "credentials_revoked" if explicit_cred_change else default_abort_reason
-            self._record_revoked_version(provider_id, cutoff_ver, reason, overwrite_same=True)
+            reason = "credentials_revoked" if cred_changed else default_abort_reason
+            self._record_revoked_version(provider_id, cutoff, reason, overwrite_same=True)
             for entry in must_abort:
-                if self._clients.get(provider_id) is entry:
-                    self._clients.pop(provider_id, None)
                 self._retire_entry(entry, abort_active=True, reason=reason)
                 await self._close_entry(entry)
-            for entry in graceful_drain:
-                if self._clients.get(provider_id) is entry:
-                    self._clients.pop(provider_id, None)
-                self._retire_entry(entry, abort_active=False, reason="config_changed")
-            await self._close_idle_retired()
-            return len(must_abort) + len(graceful_drain)
-
-        # 所有旧槽位均验证凭据一致（普通配置变更）：立即封禁旧版本新借，但允许在途旧流自然排空关闭
-        self._record_revoked_version(provider_id, cutoff_ver, "config_changed", overwrite_same=False)
-        for entry in graceful_drain:
-            if self._clients.get(provider_id) is entry:
-                self._clients.pop(provider_id, None)
+        else:
+            self._record_revoked_version(provider_id, cutoff, "config_changed")
+        for entry in graceful:
             self._retire_entry(entry, abort_active=False, reason="config_changed")
-        await self._close_idle_retired()
-        return len(graceful_drain)
+        await self._close_matching(lambda e: e.active_leases == 0)
+        return len(older)
 
-    async def drain_retired(
-        self,
-        *,
-        timeout_seconds: float | None = None,
-        provider_id: int | None = None,
-    ) -> list[Exception]:
-        """等待退役客户端引用归零并关闭；超过期限时主动中止并强制关闭残余实例，收集关闭错误。"""
-        errors: list[Exception] = []
-        errors.extend(await self._close_idle_retired())
-        pending = [
-            entry
-            for entry in list(self._retired)
-            if not entry.closed and (provider_id is None or entry.provider_id == provider_id)
-        ]
-        if not pending:
-            return errors
-        if timeout_seconds is not None and timeout_seconds > 0:
+    async def drain_retired(self, *, timeout_seconds: float | None = None, provider_id: int | None = None) -> list[Exception]:
+        def _match(entry: _ManagedClientEntry) -> bool:
+            return provider_id is None or entry.provider_id == provider_id
+
+        errors = await self._close_matching(lambda e: e.active_leases == 0)
+        pending = [e for e in list(self._retired) if not e.closed and _match(e)]
+        if timeout_seconds is not None and timeout_seconds > 0 and pending:
             deadline = time.monotonic() + float(timeout_seconds)
             for entry in pending:
-                if entry.active_leases == 0 or entry.closed:
-                    continue
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                with suppress(TimeoutError):
-                    await asyncio.wait_for(entry.zero_event.wait(), timeout=remaining)
-            errors.extend(await self._close_idle_retired())
-
-        # 超时或无等待窗口时：仅在指定了 timeout_seconds（表示要求限时排空收尾）时强制中止剩余实例
+                if entry.active_leases > 0 and not entry.closed and (remaining := deadline - time.monotonic()) > 0:
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(entry.zero_event.wait(), timeout=remaining)
+            errors.extend(await self._close_matching(lambda e: e.active_leases == 0))
         if timeout_seconds is not None:
-            still_open = [
-                entry
-                for entry in list(self._retired)
-                if not entry.closed and (provider_id is None or entry.provider_id == provider_id)
-            ]
-            for entry in still_open:
+            for entry in [e for e in list(self._retired) if not e.closed and _match(e)]:
                 self._retire_entry(entry, abort_active=True, reason="drain_timeout")
-                err = await self._close_entry(entry)
-                if err is not None:
+                if (err := await self._close_entry(entry)) is not None:
                     errors.append(err)
         return errors
 
     async def close_all(self, *, drain_timeout_seconds: float = 5.0) -> list[Exception]:
-        """停机排空：先阻止新借用，限时等待在途请求结束，强制关闭残余客户端并收集关闭错误。"""
         self._shutting_down = True
         errors: list[Exception] = []
         try:
@@ -801,11 +474,7 @@ class ProviderClientPool:
                 self._retire_entry(entry, abort_active=False, reason="shutdown")
             self._clients.clear()
             errors.extend(await self.drain_retired(timeout_seconds=max(0.0, float(drain_timeout_seconds))))
-            # 兜底关闭任何剩余项
-            for entry in list(self._retired):
-                err = await self._close_entry(entry)
-                if err is not None:
-                    errors.append(err)
+            errors.extend(await self._close_matching(lambda _e: True))
             self._retired.clear()
             self._revoked_upto_version.clear()
         finally:
@@ -820,12 +489,7 @@ def get_provider_client_pool() -> ProviderClientPool:
     return _POOL
 
 
-def get_openai_client(
-    profile: TransportProfile,
-    auth_signer: AuthSigner,
-    *,
-    request_context: RequestContext | None = None,
-) -> openai.AsyncOpenAI:
+def get_openai_client(profile: TransportProfile, auth_signer: AuthSigner, *, request_context: RequestContext | None = None) -> openai.AsyncOpenAI:
     return _POOL.get_openai_client(profile, auth_signer, request_context=request_context)
 
 

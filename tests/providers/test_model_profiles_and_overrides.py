@@ -76,7 +76,7 @@ def test_resolve_native_model_profile_preserves_explicit_family_false_and_thinki
         thinking_tags=("<reasoning>", "</reasoning>"),
         json_schema_transformer=InlineDefsJsonSchemaTransformer,
     )
-    with patch("app.services.providers.dialects.vendor_family_model_profile", return_value=custom_family):
+    with patch("app.services.providers.dialects.LiteLLMProvider.model_profile", return_value=custom_family):
         resolved = resolve_native_model_profile("custom/restricted-thinker")
     assert resolved["supports_tools"] is False
     assert resolved["supports_image_input"] is False
