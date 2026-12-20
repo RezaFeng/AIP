@@ -1,9 +1,10 @@
 import asyncio
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import hashlib
+import inspect
 import os
 from pathlib import Path
 import re
@@ -55,8 +56,6 @@ from app.services.sandbox.compute import (
 from app.services.sandbox.mounts import (
     MAX_WORKSPACE_BYTES,
     BackendCapabilities,
-    CommittedDeliverableBlob,
-    IsolatedWorkspaceCommitResult,
     MountPlan,
     ProvisionedSandboxContract,
     ProvisioningIdentity,
@@ -69,7 +68,6 @@ from app.services.sandbox.mounts import (
     build_creation_marker,
     current_deployment_id,
     current_sandbox_node_id,
-    normalize_workspace_relpath,
     remove_tree,
     resolve_effective_workspace_mode,
     resolve_mount_plan,
@@ -79,11 +77,8 @@ from app.services.sandbox.mounts import (
 from app.services.sandbox.storage import (
     WorkspacePathLockRegistry,
     WorkspaceStorage,
-    commit_deliverable_blobs_to_parent_workspace,
-    commit_isolated_workspace_outputs_to_parent,
     compute_workspace_manifest_sync,
     fork_workspace_from_parent,
-    read_workspace_commit_snapshot_sync,
     read_workspace_meta_sync,
     sync_workspace_meta_sync,
 )
@@ -350,7 +345,7 @@ def _has_workspace_files(ws_dir: Path | None) -> bool:
     return False
 
 
-def _open_backend_storage(
+def open_backend_storage(
     backend: ComputeBackend,
     instance: ComputeInstance,
     *,
@@ -365,17 +360,23 @@ def _open_backend_storage(
     )
 
 
+_open_backend_storage = open_backend_storage
+
+
 async def _renew_backend_instance(backend: ComputeBackend, instance: ComputeInstance, ttl_seconds: int) -> None:
     renewer = getattr(backend, "renew_instance", None)
     if callable(renewer):
         await renewer(instance, ttl_seconds)
 
 
-async def _release_backend_client(backend: ComputeBackend, instance: ComputeInstance) -> None:
+async def release_backend_client(backend: ComputeBackend, instance: ComputeInstance) -> None:
     releaser = getattr(backend, "release_instance_client", None)
     if callable(releaser):
         with suppress(Exception):
             await releaser(instance)
+
+
+_release_backend_client = release_backend_client
 
 
 async def _seal_backend_readonly(backend: ComputeBackend, instance: ComputeInstance) -> None:
@@ -643,26 +644,45 @@ def resolve_sandbox_scope(
         getattr(run, "workspace_mode", None),
         delegation_workspace_mode=delegation_workspace_mode,
     )
-    if eff_mode != AgentWorkspaceMode.READONLY.value:
-        return base
     tid_prefix = f"t{int(run.tenant_id)}"
-    if run.parent_run_id is not None and parent_scope is not None:
-        ro_source = parent_scope.readonly_source_scope_key or (
-            parent_scope.scope_key if parent_scope.persistent else None
+    if eff_mode == AgentWorkspaceMode.READONLY.value:
+        if run.parent_run_id is not None and parent_scope is not None:
+            ro_source = parent_scope.readonly_source_scope_key or (
+                parent_scope.scope_key if parent_scope.persistent else None
+            )
+        else:
+            ro_source = base.scope_key if base.persistent else None
+        return SandboxScope(
+            scope_key=_safe_scope_token(f"{tid_prefix}:ro:{run.id}"),
+            owner_id=base.owner_id,
+            session_id=base.session_id,
+            persistent=False,
+            tenant_id=base.tenant_id,
+            parent_scope_key=None,
+            ephemeral_compute=True,
+            workspace_readonly=True,
+            readonly_source_scope_key=ro_source,
         )
-    else:
-        ro_source = base.scope_key if base.persistent else None
-    return SandboxScope(
-        scope_key=_safe_scope_token(f"{tid_prefix}:ro:{run.id}"),
-        owner_id=base.owner_id,
-        session_id=base.session_id,
-        persistent=False,
-        tenant_id=base.tenant_id,
-        parent_scope_key=None,
-        ephemeral_compute=True,
-        workspace_readonly=True,
-        readonly_source_scope_key=ro_source,
-    )
+    if eff_mode == AgentWorkspaceMode.ISOLATED.value and (
+        getattr(run, "workspace_mode", None) != AgentWorkspaceMode.ISOLATED.value or run.parent_run_id is None
+    ):
+        if run.parent_run_id is not None and parent_scope is not None:
+            iso_parent = parent_scope.readonly_source_scope_key or (
+                parent_scope.scope_key if parent_scope.persistent else None
+            )
+        else:
+            iso_parent = base.scope_key if base.persistent else None
+        return SandboxScope(
+            scope_key=_safe_scope_token(f"{tid_prefix}:iso:{run.id}"),
+            owner_id=base.owner_id,
+            session_id=base.session_id,
+            persistent=False,
+            tenant_id=base.tenant_id,
+            parent_scope_key=iso_parent,
+            ephemeral_compute=True,
+            workspace_readonly=False,
+        )
+    return base
 
 
 async def resolve_sandbox_scope_chain_from_db(
@@ -757,7 +777,7 @@ async def resolve_sandbox_scope_for_run(
 
 
 def _is_persistent_scope_key(scope_key: str, session_id: str | None) -> bool:
-    if ":ro:" in scope_key or ":run:" in scope_key:
+    if ":ro:" in scope_key or ":iso:" in scope_key or ":run:" in scope_key:
         return False
     if session_id:
         return True
@@ -774,18 +794,52 @@ def require_backend_capabilities(backend: ComputeBackend) -> BackendCapabilities
     return caps
 
 
-async def assert_compute_network_deny_satisfied(compute: ComputeInstance) -> None:
-    """核验计算沙箱实例确实处于无外网隔离状态；不支持核验或未启用无外网时失败关闭。"""
+async def check_compute_network_deny_satisfied(compute: ComputeInstance) -> bool:
+    """核验计算沙箱实例是否满足无外网隔离；不支持 inspect 时 fail-closed 抛异常，支持时返回布尔结果以便策略收紧触发受控重建。"""
     inspect_fn = getattr(compute, "inspect", None)
     if not callable(inspect_fn):
         raise SandboxConfigurationError(
             "当前沙箱实例不支持网络策略核验（network_enabled=False），拒绝执行"
         )
     status = await inspect_fn()
-    if not bool(getattr(status, "network_deny", False)):
+    return bool(getattr(status, "network_deny", False))
+
+
+_check_compute_network_deny_satisfied = check_compute_network_deny_satisfied
+
+
+async def assert_compute_network_deny_satisfied(compute: ComputeInstance) -> None:
+    """核验计算沙箱实例确实处于无外网隔离状态；不支持核验或未启用无外网时失败关闭。"""
+    if not await check_compute_network_deny_satisfied(compute):
         raise SandboxConfigurationError(
             "当前沙箱实例不满足无外网能力约束（network_enabled=False），拒绝执行"
         )
+
+
+async def connect_backend_instance(
+    backend: ComputeBackend,
+    instance_id: str,
+    *,
+    provisioned_contract: ProvisionedSandboxContract | None = None,
+    mount_plan: MountPlan | None = None,
+) -> ComputeInstance | None:
+    """向后兼容调用 ComputeBackend.connect，自动透传 provisioned_contract 与 mount_plan。"""
+    connect_fn = backend.connect
+    try:
+        sig = inspect.signature(connect_fn)
+        params = sig.parameters
+        accepts_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        kwargs: dict[str, Any] = {}
+        if accepts_varkw or "provisioned_contract" in params:
+            kwargs["provisioned_contract"] = provisioned_contract
+        if accepts_varkw or "mount_plan" in params:
+            kwargs["mount_plan"] = mount_plan
+    except (TypeError, ValueError):
+        kwargs = {}
+    return await connect_fn(instance_id, **kwargs)
+
+
+_connect_backend_instance = connect_backend_instance
 
 
 async def _create_backend_compute(
@@ -830,10 +884,15 @@ class SandboxSessionManager:
         self._run_handles: dict[str, ManagedSandboxHandle] = {}
         self._run_contexts: dict[str, tuple[async_sessionmaker[AsyncSession], AppSettings, SandboxScope, AgentRun]] = {}
         self._run_skill_revision: dict[str, int] = {}
+        self._run_recorded_output_paths: dict[str, set[str]] = {}
         # 引用计数的进程内租约锁：最后一个持有者释放后自动 pop，避免长运行进程字典膨胀
         self._scope_locks: dict[str, tuple[asyncio.Lock, int]] = {}
         self._path_locks = WorkspacePathLockRegistry()
         self._admission_lock = asyncio.Lock()
+
+    def recorded_output_paths_for_run(self, run_id: str) -> set[str]:
+        """返回同一 Run 内由 FileSystem 与 move/delete 工具共享的 /workspace/output/ 变更追踪集合。"""
+        return self._run_recorded_output_paths.setdefault(run_id, set())
 
     @property
     def path_lock_registry(self) -> WorkspacePathLockRegistry:
@@ -1102,199 +1161,6 @@ class SandboxSessionManager:
         )
         return child_dir
 
-    async def commit_isolated_workspace_outputs(
-        self,
-        run_id: str,
-        parent_run_id: str,
-        *,
-        sessions: async_sessionmaker[AsyncSession],
-        declared_output_paths: Sequence[str] = (),
-        allowed_published_paths: Sequence[str] = (),
-        committed_deliverables: Sequence[CommittedDeliverableBlob] | None = None,
-        conflict_policy: Literal["save_conflict_copy", "reject"] = "save_conflict_copy",
-        expected_parent_base_version: int | None = None,
-        expected_checkpoint_id: str | None = None,
-        expected_lease_epoch: int | None = None,
-        settings: AppSettings | None = None,
-    ) -> IsolatedWorkspaceCommitResult:
-        """显式将已进入 COMPLETED 终态的 isolated 子任务声明输出经检查点、代次、清单与冲突校验合入直接父工作区。
-
-        - 若提供 `committed_deliverables`，直接转发至 `commit_deliverable_blobs_to_parent_workspace`，
-          以不可变 READY 交付物对象存储为唯一真相源（绝不回读可变子工作区磁盘）。
-        - 严禁对 RUNNING、CANCEL_REQUESTED、CANCELLED、FAILED、失权 Attempt 或检查点不匹配的运行提交任何文件；
-          空声明清单直接返回 0 提交，绝不默认合入全目录差异。
-        """
-        if committed_deliverables is None and not declared_output_paths:
-            return IsolatedWorkspaceCommitResult(
-                run_id=run_id,
-                parent_run_id=parent_run_id,
-                committed_paths=(),
-                committed=False,
-            )
-
-        async def _load_runs_and_scopes(
-            db: AsyncSession,
-        ) -> tuple[AgentRun | None, AgentRun | None, SandboxScope | None, SandboxScope | None]:
-            c_run = await db.get(AgentRun, run_id)
-            p_run = await db.get(AgentRun, parent_run_id)
-            if c_run is None or p_run is None:
-                return c_run, p_run, None, None
-            c_scope = await resolve_sandbox_scope_from_db(db, c_run)
-            p_scope = await resolve_sandbox_scope_from_db(db, p_run)
-            return c_run, p_run, c_scope, p_scope
-
-        if get_tenant_scope().mode == TenantScopeMode.UNSET:
-            with system_cross_tenant_scope("sandbox_commit_isolated"):
-                async with sessions() as db:
-                    child_run, parent_run, scope, parent_scope = await _load_runs_and_scopes(db)
-        else:
-            async with sessions() as db:
-                child_run, parent_run, scope, parent_scope = await _load_runs_and_scopes(db)
-
-        if (
-            child_run is None
-            or parent_run is None
-            or scope is None
-            or parent_scope is None
-            or child_run.is_deleted != 0
-            or parent_run.is_deleted != 0
-            or child_run.parent_run_id != parent_run_id
-            or int(child_run.tenant_id) != int(parent_run.tenant_id)
-            or child_run.workspace_mode != AgentWorkspaceMode.ISOLATED.value
-            or child_run.space_id is not None
-        ):
-            return IsolatedWorkspaceCommitResult(
-                run_id=run_id,
-                parent_run_id=parent_run_id,
-                committed_paths=(),
-                committed=False,
-            )
-
-        # 严格终态门禁：仅允许原子提交后的 COMPLETED 态，并校验检查点与执行代次
-        if child_run.state != RunState.COMPLETED:
-            return IsolatedWorkspaceCommitResult(
-                run_id=run_id,
-                parent_run_id=parent_run_id,
-                committed_paths=(),
-                committed=False,
-            )
-        if expected_checkpoint_id is not None and child_run.checkpoint_id != expected_checkpoint_id:
-            return IsolatedWorkspaceCommitResult(
-                run_id=run_id,
-                parent_run_id=parent_run_id,
-                committed_paths=(),
-                committed=False,
-            )
-        if expected_lease_epoch is not None and int(child_run.lease_epoch or 0) != int(expected_lease_epoch):
-            return IsolatedWorkspaceCommitResult(
-                run_id=run_id,
-                parent_run_id=parent_run_id,
-                committed_paths=(),
-                committed=False,
-            )
-
-        target_parent_scope_key = scope.parent_scope_key or parent_scope.scope_key
-        if not target_parent_scope_key or target_parent_scope_key == scope.scope_key:
-            return IsolatedWorkspaceCommitResult(
-                run_id=run_id,
-                parent_run_id=parent_run_id,
-                committed_paths=(),
-                committed=False,
-            )
-        resolver = getattr(self._backend, "resolve_workspace_host_dir", None)
-        if not callable(resolver):
-            return IsolatedWorkspaceCommitResult(
-                run_id=run_id,
-                parent_run_id=parent_run_id,
-                committed_paths=(),
-                committed=False,
-            )
-        parent_dir = resolver(target_parent_scope_key)
-        child_dir = resolver(scope.scope_key)
-        if not isinstance(parent_dir, Path):
-            return IsolatedWorkspaceCommitResult(
-                run_id=run_id,
-                parent_run_id=parent_run_id,
-                committed_paths=(),
-                committed=False,
-            )
-
-        active = settings if settings is not None else self._settings
-        effective_parent_scope = (
-            replace(parent_scope, scope_key=target_parent_scope_key, workspace_readonly=False)
-            if (parent_scope.scope_key != target_parent_scope_key or parent_scope.workspace_readonly)
-            else parent_scope
-        )
-        with tenant_scope(effective_parent_scope.tenant_id):
-            await self.verify_persistent_volume_recoverable(
-                sessions,
-                effective_parent_scope,
-                allow_snapshot_restore=False,
-            )
-        if committed_deliverables is not None:
-            blob_rels: set[str] = set()
-            for blob in committed_deliverables:
-                try:
-                    blob_rels.add(normalize_workspace_relpath(blob.source_path, allow_root=False, strip_prefix=True))
-                except ValueError:
-                    continue
-            skipped_paths: list[str] = []
-            for raw_declared in declared_output_paths:
-                if not isinstance(raw_declared, str) or not raw_declared.strip():
-                    continue
-                try:
-                    clean_declared = normalize_workspace_relpath(raw_declared, allow_root=False, strip_prefix=True)
-                except ValueError:
-                    skipped_paths.append(raw_declared)
-                    continue
-                if clean_declared not in blob_rels:
-                    skipped_paths.append(clean_declared)
-            result = await commit_deliverable_blobs_to_parent_workspace(
-                run_id=child_run.id,
-                parent_run_id=parent_run_id,
-                parent_scope_key=target_parent_scope_key,
-                parent_dir=parent_dir,
-                child_dir=child_dir if isinstance(child_dir, Path) else None,
-                thread_id=child_run.thread_id,
-                lock_registry=self._path_locks,
-                deliverables=committed_deliverables,
-                skipped_paths=skipped_paths,
-                checkpoint_id=child_run.checkpoint_id,
-                conflict_policy=conflict_policy,
-                expected_parent_base_version=expected_parent_base_version,
-                max_workspace_bytes=active.code_sandbox.workspace_max_bytes,
-                max_workspace_files=active.code_sandbox.workspace_max_files,
-                artifact_settings=active.artifact,
-            )
-        else:
-            if not isinstance(child_dir, Path) or not child_dir.is_dir():
-                return IsolatedWorkspaceCommitResult(
-                    run_id=run_id,
-                    parent_run_id=parent_run_id,
-                    committed_paths=(),
-                    committed=False,
-                )
-            result = await commit_isolated_workspace_outputs_to_parent(
-                run_id=child_run.id,
-                parent_run_id=parent_run_id,
-                parent_scope_key=target_parent_scope_key,
-                parent_dir=parent_dir,
-                child_dir=child_dir,
-                thread_id=child_run.thread_id,
-                lock_registry=self._path_locks,
-                declared_output_paths=declared_output_paths,
-                allowed_published_paths=allowed_published_paths,
-                conflict_policy=conflict_policy,
-                expected_parent_base_version=expected_parent_base_version,
-                max_workspace_bytes=active.code_sandbox.workspace_max_bytes,
-                max_workspace_files=active.code_sandbox.workspace_max_files,
-            )
-        if result.committed:
-            commit_res = await asyncio.to_thread(read_workspace_commit_snapshot_sync, parent_dir)
-            with tenant_scope(effective_parent_scope.tenant_id):
-                await self.ensure_storage_lease(sessions, effective_parent_scope, commit_result=commit_res)
-        return result
-
     @asynccontextmanager
     async def _acquire_scope_lock(self, scope_key: str, *, redis_enabled: bool) -> AsyncGenerator[None, None]:
         lock, refs = self._scope_locks.get(scope_key, (None, 0))
@@ -1437,6 +1303,7 @@ class SandboxSessionManager:
         check_skill_mounts = bool(native_skill_mounts and hydrate)
         rebuilt_workspace_archive: bytes | None = None
         rebuilt_workspace_file: Path | None = None
+        force_rebuild = False
 
         try:
             async with self._acquire_scope_lock(scope.scope_key, redis_enabled=active_settings.run.redis_enabled):
@@ -1458,10 +1325,13 @@ class SandboxSessionManager:
                         await _release_backend_client(self._backend, cached_handle.compute)
                         cached_handle = None
                     else:
-                        if require_network_deny:
-                            await assert_compute_network_deny_satisfied(cached_handle.compute)
                         cached_contract = cached_handle.provisioned_contract or ProvisionedSandboxContract.from_dict(
                             row[2] if isinstance(row[2], Mapping) else None
+                        )
+                        cached_net_ok = (
+                            True
+                            if not require_network_deny
+                            else await _check_compute_network_deny_satisfied(cached_handle.compute)
                         )
                         contract_ok = (
                             cached_contract.is_reusable_for(
@@ -1473,14 +1343,15 @@ class SandboxSessionManager:
                             if cached_contract is not None
                             else (not check_skill_mounts or _extract_mounted_skill_hashes(cached_handle.synced_inputs) == desired_mount_hashes)
                         )
-                        if not contract_ok:
+                        if not contract_ok or not cached_net_ok:
                             logger.info(
-                                "已缓存沙箱实例不满足当前收紧/升级后的执行契约，执行受控重建 scope={} old_cpus={} max_cpus={} old_mem={} max_mem={}",
+                                "已缓存沙箱实例不满足当前收紧/升级后的执行契约，执行受控重建 scope={} old_cpus={} max_cpus={} old_mem={} max_mem={} net_ok={}",
                                 scope.scope_key,
                                 cached_contract.cpus if cached_contract is not None else None,
                                 max_allowed_cpus,
                                 cached_contract.memory_mib if cached_contract is not None else None,
                                 max_allowed_memory_mib,
+                                cached_net_ok,
                             )
                             if not persistent_ws_volumes:
                                 with suppress(Exception):
@@ -1491,6 +1362,7 @@ class SandboxSessionManager:
                                 await cached_handle.compute.destroy()
                             self._run_handles.pop(run.id, None)
                             cached_handle = None
+                            force_rebuild = True
                         elif now_mono - cached_handle.last_renewed_at >= LEASE_RENEW_THROTTLE_SECONDS:
                             try:
                                 await _renew_backend_instance(self._backend, cached_handle.compute, ttl_seconds)
@@ -1584,27 +1456,24 @@ class SandboxSessionManager:
                 storage: WorkspaceStorage | None = None
                 active_contract: ProvisionedSandboxContract = required_contract
                 effective_ws_scope = scope.readonly_source_scope_key or scope.scope_key
-                if existing_id and rebuilt_workspace_archive is None and rebuilt_workspace_file is None:
-                    compute = await self._backend.connect(existing_id)
+                if existing_id and not force_rebuild and rebuilt_workspace_archive is None and rebuilt_workspace_file is None:
+                    existing_contract = ProvisionedSandboxContract.from_dict(
+                        lease.provisioned_contract_json
+                        if lease is not None and isinstance(lease.provisioned_contract_json, Mapping)
+                        else None
+                    )
+                    compute = await _connect_backend_instance(
+                        self._backend,
+                        existing_id,
+                        provisioned_contract=existing_contract,
+                        mount_plan=effective_mount_plan,
+                    )
                     if compute is not None:
-                        if require_network_deny:
-                            try:
-                                await assert_compute_network_deny_satisfied(compute)
-                            except BaseException:
-                                await _release_backend_client(self._backend, compute)
-                                raise
                         storage = _open_backend_storage(
                             self._backend,
                             compute,
                             scope_key=effective_ws_scope,
                             lock_registry=self._path_locks,
-                        )
-                        existing_contract = (
-                            ProvisionedSandboxContract.from_dict(
-                                lease.provisioned_contract_json
-                                if lease is not None and isinstance(lease.provisioned_contract_json, Mapping)
-                                else None
-                            )
                         )
                         if existing_contract is None:
                             inst_plan = getattr(compute, "mount_plan", None)
@@ -1617,6 +1486,15 @@ class SandboxSessionManager:
                                     mount_plan=inst_plan,
                                     skill_mount_hashes=_extract_mounted_skill_hashes(synced_inputs),
                                 )
+                        try:
+                            reconnect_net_ok = (
+                                True
+                                if not require_network_deny
+                                else await _check_compute_network_deny_satisfied(compute)
+                            )
+                        except BaseException:
+                            await _release_backend_client(self._backend, compute)
+                            raise
                         reconnect_ok = (
                             existing_contract.is_reusable_for(
                                 required_contract,
@@ -1633,15 +1511,17 @@ class SandboxSessionManager:
                                 and required_contract.memory_mib <= int(CodeSandboxSettings().memory_mib)
                             )
                         )
-                        if not reconnect_ok:
+                        if not reconnect_ok or not reconnect_net_ok:
                             logger.info(
-                                "重连活跃沙箱不满足收紧/升级后的执行契约，执行受控重建 scope={} lease_id={} old_cpus={} max_cpus={} old_mem={} max_mem={}",
+                                "重连活跃沙箱不满足收紧/升级后的执行契约，执行受控重建 "
+                                "scope={} lease_id={} old_cpus={} max_cpus={} old_mem={} max_mem={} net_ok={}",
                                 scope.scope_key,
                                 lease.id if lease is not None else None,
                                 existing_contract.cpus if existing_contract is not None else None,
                                 max_allowed_cpus,
                                 existing_contract.memory_mib if existing_contract is not None else None,
                                 max_allowed_memory_mib,
+                                reconnect_net_ok,
                             )
                             if not persistent_ws_volumes:
                                 with suppress(Exception):
@@ -1796,6 +1676,8 @@ class SandboxSessionManager:
 
                         if scope.workspace_readonly and not persistent_ws_volumes:
                             await _seal_backend_readonly(self._backend, created_compute)
+                        if require_network_deny:
+                            await assert_compute_network_deny_satisfied(created_compute)
 
                         # 阶段 3：短事务 CAS 激活 PROVISIONING -> ACTIVE（复核同代次、当前 Attempt 与远端实例 ID）
                         now = shanghai_now(naive=True)
@@ -2305,6 +2187,31 @@ class SandboxSessionManager:
                     del new_synced[old_key]
                     changed = True
 
+        # 对复用容器执行 /input 不可变清单摘要校验，阻断容器内 10001 用户 chmod u+w 跨轮污染或注入非法文件
+        needs_reseal = False
+        verify_input_fn = getattr(handle.storage, "verify_input_manifest", None)
+        if callable(verify_input_fn):
+            expected_input_entries = {
+                k: v
+                for k, v in new_synced.items()
+                if not k.startswith(("skill:", "skill_mount:")) and isinstance(v, dict)
+            }
+            if expected_input_entries or desired_inputs:
+                corrupted_names, rogue_names, perms_tampered = await verify_input_fn(expected_input_entries)
+                if rogue_names:
+                    for rogue_name in rogue_names:
+                        with suppress(Exception):
+                            await handle.storage.delete_input_file(rogue_name)
+                    needs_reseal = True
+                if corrupted_names:
+                    for bad_name in corrupted_names:
+                        if bad_name in new_synced:
+                            del new_synced[bad_name]
+                            changed = True
+                    needs_reseal = True
+                if perms_tampered:
+                    needs_reseal = True
+
         mounted_summary: list[dict[str, str | int]] = []
         for safe_name, item in desired_inputs:
             existing = new_synced.get(safe_name)
@@ -2330,6 +2237,12 @@ class SandboxSessionManager:
             }
             changed = True
             mounted_summary.append({"artifact_id": item.id, "filename": safe_name, "path": f"/input/{safe_name}", "byte_size": item.byte_size})
+
+        if needs_reseal:
+            reseal_fn = getattr(handle.storage, "reseal_input_permissions", None)
+            if callable(reseal_fn):
+                with suppress(Exception):
+                    await reseal_fn()
 
         if native_skill_mounts:
             handle.hydrated_skill_revision = current_skill_rev
@@ -2462,6 +2375,7 @@ class SandboxSessionManager:
         """释放单次运行持有的计算句柄与临时计算资源；绝不隐式向父工作区回写任何未显式提交的数据。"""
         handle = self._run_handles.pop(run_id, None)
         self._run_skill_revision.pop(run_id, None)
+        self._run_recorded_output_paths.pop(run_id, None)
         ephemeral = self._ephemeral_instances.pop(run_id, None)
         run_ctx = self._run_contexts.pop(run_id, None)
 
@@ -2516,6 +2430,7 @@ class SandboxSessionManager:
         self._run_handles.clear()
         self._run_contexts.clear()
         self._run_skill_revision.clear()
+        self._run_recorded_output_paths.clear()
         ephemeral_ids = {inst.instance_id for inst in self._ephemeral_instances.values()}
         for inst in list(self._ephemeral_instances.values()):
             with suppress(Exception):

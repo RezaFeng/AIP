@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import aclosing, suppress
 from datetime import timedelta
 import hashlib
@@ -51,6 +51,7 @@ from app.services.sandbox.mounts import (
     MAX_WORKSPACE_FILES,
     BackendCapabilities,
     MountPlan,
+    ProvisionedSandboxContract,
     ProvisioningIdentity,
     SandboxCommandTimeoutError,
     SandboxConfigurationError,
@@ -252,8 +253,60 @@ class OpenSandboxComputeInstance:
         self._network_deny = network_deny
         self._mount_plan = mount_plan
         self._provisioning_identity = provisioning_identity
+        self._sealed_workspace_manifest: str | None = None
         self._active_exec_ids: dict[str, str] = {}
         self._destroyed = False
+
+    async def _compute_readonly_workspace_manifest(self) -> str:
+        script = (
+            "# YP_VERIFY_RO_WS\n"
+            "import hashlib, json, os, stat\n"
+            "h = hashlib.sha256()\n"
+            "base = '/workspace'\n"
+            "st_root = os.lstat(base)\n"
+            "if st_root.st_mode & 0o222:\n"
+            "    h.update(b'WRITABLE_ROOT\\n')\n"
+            "for dp, dns, fns in os.walk(base, followlinks=False):\n"
+            "    dns[:] = sorted(d for d in dns if not d.startswith('.yp-'))\n"
+            "    rel_dp = os.path.relpath(dp, base)\n"
+            "    for d in dns:\n"
+            "        full = os.path.join(dp, d)\n"
+            "        st = os.lstat(full)\n"
+            "        h.update(f'D:{os.path.join(rel_dp, d)}:{st.st_mode & 0o777}\\n'.encode())\n"
+            "    for f in sorted(fns):\n"
+            "        if f.startswith('.yp-'):\n"
+            "            continue\n"
+            "        full = os.path.join(dp, f)\n"
+            "        st = os.lstat(full)\n"
+            "        if stat.S_ISLNK(st.st_mode):\n"
+            "            h.update(f'L:{os.path.join(rel_dp, f)}:{os.readlink(full)}\\n'.encode())\n"
+            "        elif stat.S_ISREG(st.st_mode):\n"
+            "            fh = hashlib.sha256()\n"
+            "            with open(full, 'rb') as fp:\n"
+            "                while chunk := fp.read(65536):\n"
+            "                    fh.update(chunk)\n"
+            "            h.update(f'F:{os.path.join(rel_dp, f)}:{st.st_size}:{st.st_mode & 0o777}:{fh.hexdigest()}\\n'.encode())\n"
+            "print(json.dumps({'manifest': h.hexdigest()}))\n"
+        )
+        execution = await _run_command_with_interrupt(
+            self._sandbox,
+            shlex.join(["python", "-c", script]),
+            opts=RunCommandOpts(working_directory="/workspace", timeout=timedelta(seconds=10)),
+            wait_timeout=12,
+        )
+        exit_code, stdout, stderr = _format_execution_streams(execution)
+        if exit_code != 0:
+            raise SandboxConfigurationError(
+                f"无法校验无卷只读 /workspace 完整性（exit={exit_code}）：{stderr.strip()}"
+            )
+        try:
+            payload = json.loads(stdout.strip().splitlines()[-1])
+            manifest = str(payload.get("manifest") or "").strip()
+        except Exception as exc:
+            raise SandboxConfigurationError(f"无法解析无卷只读 /workspace 清单摘要：{type(exc).__name__}") from None
+        if not manifest:
+            raise SandboxConfigurationError("无卷只读 /workspace 清单摘要为空")
+        return manifest
 
     async def execute(self, request: ComputeExecRequest) -> SandboxExecResult:
         if request.timeout_seconds <= 0:
@@ -316,6 +369,13 @@ class OpenSandboxComputeInstance:
             raise ValueError(f"不支持的计算执行语言：{request.language}")
 
         duration_ms = max(1, int((time.perf_counter() - started) * 1000))
+        if self._workspace_readonly and self._workspace_dir is None and self._sealed_workspace_manifest is not None:
+            current_manifest = await self._compute_readonly_workspace_manifest()
+            if current_manifest != self._sealed_workspace_manifest:
+                await self.destroy()
+                raise SandboxConfigurationError(
+                    "检测到无卷只读 /workspace 权限或内容被篡改，已销毁沙箱并拒绝继续执行"
+                )
         exit_code, raw_out, raw_err = _format_execution_streams(execution)
         stdout, stdout_trunc = truncate_text(raw_out, MAX_STDOUT_BYTES)
         stderr, stderr_trunc = truncate_text(raw_err, MAX_STDERR_BYTES)
@@ -471,12 +531,30 @@ class _OpenSandboxRemoteWorkspaceStorage:
             with suppress(Exception):
                 await self._sandbox.files.delete_files([stage_path])
 
+    async def _chmod_ro_root(self, root_name: str, *, writable: bool) -> None:
+        target = "/input" if root_name in ("input", "/input") else "/skills"
+        if writable:
+            cmd = f"chmod u+w {target}" if target == "/input" else f"chmod -R u+w {target}"
+        else:
+            cmd = f"chmod 0444 {target}/* 2>/dev/null; chmod 0555 {target}" if target == "/input" else f"chmod -R a-w {target}"
+        with suppress(Exception):
+            await _run_command_with_interrupt(
+                self._sandbox,
+                cmd,
+                opts=RunCommandOpts(working_directory="/workspace", timeout=timedelta(seconds=5)),
+                wait_timeout=7,
+            )
+
     async def _atomic_write_ro(self, root_name: str, clean_rel: str, data: bytes, *, action_label: str) -> int:
         stage_path = f"/tmp/.yp-stage-{uuid4().hex}"
         try:
             await self._sandbox.files.write_file(stage_path, data, mode=600)
-            payload = await self._run_fs_helper("write_ro", root_name, clean_rel, stage_path, action_label=action_label)
-            return int(payload["byte_size"])
+            await self._chmod_ro_root(root_name, writable=True)
+            try:
+                payload = await self._run_fs_helper("write_ro", root_name, clean_rel, stage_path, action_label=action_label)
+                return int(payload["byte_size"])
+            finally:
+                await self._chmod_ro_root(root_name, writable=False)
         except SandboxException as exc:
             raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, f"{action_label}失败：{exc}") from None
         finally:
@@ -682,8 +760,82 @@ class _OpenSandboxRemoteWorkspaceStorage:
 
     async def delete_input_file(self, filename: str) -> None:
         clean = validate_input_filename(filename)
-        with suppress(Exception):
-            await self._sandbox.files.delete_files([f"/input/{clean}"])
+        await self._chmod_ro_root("input", writable=True)
+        try:
+            with suppress(Exception):
+                await self._sandbox.files.delete_files([f"/input/{clean}"])
+        finally:
+            await self._chmod_ro_root("input", writable=False)
+
+    async def verify_input_manifest(
+        self,
+        expected_inputs: Mapping[str, Mapping[str, Any]],
+    ) -> tuple[set[str], list[str], bool]:
+        """校验容器内 /input 文件清单摘要与只读权限，阻断 10001 用户 chmod u+w 跨轮污染。"""
+        script = (
+            "import hashlib, json, os, stat\n"
+            "base = '/input'\n"
+            "res = {'dir_writable': False, 'files': {}, 'rogue': []}\n"
+            "try:\n"
+            "    st_dir = os.lstat(base)\n"
+            "    res['dir_writable'] = bool(st_dir.st_mode & 0o222)\n"
+            "    for name in sorted(os.listdir(base)):\n"
+            "        if name.startswith('.'):\n"
+            "            continue\n"
+            "        full = os.path.join(base, name)\n"
+            "        st = os.lstat(full)\n"
+            "        if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):\n"
+            "            res['rogue'].append(name)\n"
+            "            continue\n"
+            "        h = hashlib.sha256()\n"
+            "        with open(full, 'rb') as fp:\n"
+            "            while chunk := fp.read(65536):\n"
+            "                h.update(chunk)\n"
+            "        res['files'][name] = {'size': int(st.st_size), 'sha256': h.hexdigest(), 'writable': bool(st.st_mode & 0o222)}\n"
+            "except FileNotFoundError:\n"
+            "    pass\n"
+            "print(json.dumps(res))\n"
+        )
+        try:
+            execution = await _run_command_with_interrupt(
+                self._sandbox,
+                shlex.join(["python", "-c", script]),
+                opts=RunCommandOpts(working_directory="/workspace", timeout=timedelta(seconds=10)),
+                wait_timeout=12,
+            )
+            exit_code, stdout, _ = _format_execution_streams(execution)
+            if exit_code != 0 or not stdout.strip():
+                return set(expected_inputs.keys()), [], True
+            payload = json.loads(stdout.strip().splitlines()[-1])
+        except Exception:
+            return set(expected_inputs.keys()), [], True
+
+        files_map = payload.get("files") if isinstance(payload, dict) else {}
+        if not isinstance(files_map, dict):
+            files_map = {}
+        rogue_raw = payload.get("rogue") if isinstance(payload, dict) else []
+        rogue: list[str] = [str(x) for x in rogue_raw if isinstance(x, str)] if isinstance(rogue_raw, list) else []
+        perms_tampered = bool(payload.get("dir_writable", False)) if isinstance(payload, dict) else True
+
+        corrupted: set[str] = set()
+        for name, meta in expected_inputs.items():
+            actual = files_map.get(name)
+            if not isinstance(actual, dict):
+                corrupted.add(name)
+                continue
+            if actual.get("writable"):
+                perms_tampered = True
+            if int(actual.get("size", -1)) != int(meta.get("byte_size", -2)) or str(actual.get("sha256", "")) != str(
+                meta.get("sha256", "")
+            ):
+                corrupted.add(name)
+        for name in files_map:
+            if name not in expected_inputs and name not in rogue:
+                rogue.append(str(name))
+        return corrupted, rogue, perms_tampered
+
+    async def reseal_input_permissions(self) -> None:
+        await self._chmod_ro_root("input", writable=False)
 
     async def write_skill_file(self, rel_path: str, data: bytes) -> int:
         clean = validate_skill_relpath(rel_path)
@@ -691,8 +843,12 @@ class _OpenSandboxRemoteWorkspaceStorage:
 
     async def delete_skill_file(self, rel_path: str) -> None:
         clean = validate_skill_relpath(rel_path)
-        with suppress(Exception):
-            await self._sandbox.files.delete_files([f"/skills/{clean}"])
+        await self._chmod_ro_root("skills", writable=True)
+        try:
+            with suppress(Exception):
+                await self._sandbox.files.delete_files([f"/skills/{clean}"])
+        finally:
+            await self._chmod_ro_root("skills", writable=False)
 
     async def export_snapshot_tar_to_file(self, dest: Path) -> int:
         tmp_archive = f"/tmp/.yp-ws-{uuid4().hex}.tar.gz"
@@ -1069,8 +1225,8 @@ class OpenSandboxBackend:
             )
             if not skip_dirs:
                 dirs_to_create = [
-                    WriteEntry(path="/input", mode=755),
-                    WriteEntry(path="/skills", mode=755),
+                    WriteEntry(path="/input", mode=555),
+                    WriteEntry(path="/skills", mode=555),
                 ]
                 if ws_dir is None:
                     dirs_to_create.insert(0, WriteEntry(path="/workspace", mode=755))
@@ -1095,17 +1251,44 @@ class OpenSandboxBackend:
                 raise
             raise SandboxConfigurationError(f"独立 OpenSandbox 会话沙箱创建失败：{exc}") from None
 
-    async def connect(self, instance_id: str) -> OpenSandboxComputeInstance | None:
+    async def connect(
+        self,
+        instance_id: str,
+        *,
+        provisioned_contract: ProvisionedSandboxContract | None = None,
+        mount_plan: MountPlan | None = None,
+    ) -> OpenSandboxComputeInstance | None:
         try:
             sandbox = await Sandbox.connect(
                 instance_id,
                 connection_config=self._connection_config,
                 connect_timeout=timedelta(seconds=10),
             )
+            eff_readonly = bool(provisioned_contract.workspace_readonly) if provisioned_contract is not None else False
+            eff_network_deny = bool(provisioned_contract.network_deny) if provisioned_contract is not None else False
+            eff_max_bytes = (
+                mount_plan.limits.max_workspace_bytes if mount_plan is not None else self._settings.workspace_max_bytes
+            )
+            eff_max_files = (
+                mount_plan.limits.max_workspace_files if mount_plan is not None else self._settings.workspace_max_files
+            )
+            ws_dir: Path | None = None
+            if self.supports_persistent_workspace_volumes:
+                ws_scope = (
+                    (mount_plan.workspace_source_scope_key or mount_plan.scope_key)
+                    if mount_plan is not None
+                    else (provisioned_contract.scope_key if provisioned_contract is not None else None)
+                )
+                if ws_scope:
+                    ws_dir = self.resolve_workspace_host_dir(ws_scope)
             return OpenSandboxComputeInstance(
                 sandbox,
-                max_workspace_bytes=self._settings.workspace_max_bytes,
-                max_workspace_files=self._settings.workspace_max_files,
+                workspace_dir=ws_dir,
+                max_workspace_bytes=eff_max_bytes,
+                max_workspace_files=eff_max_files,
+                workspace_readonly=eff_readonly,
+                network_deny=eff_network_deny,
+                mount_plan=mount_plan if provisioned_contract is not None else None,
             )
         except Exception as exc:
             if _is_sandbox_missing_error(exc):
@@ -1147,7 +1330,7 @@ class OpenSandboxBackend:
                 await instance._sandbox.close()
 
     async def seal_readonly_workspace(self, instance: ComputeInstance) -> None:
-        """在无共享卷的临时只读容器内强制将 /workspace 置为只读权限；失败时 fail-closed 拒绝继续运行。"""
+        """在无共享卷的临时只读容器内强制将 /workspace 置为只读权限并记录不可变清单摘要；失败时 fail-closed 拒绝继续运行。"""
         if not isinstance(instance, OpenSandboxComputeInstance):
             raise TypeError(f"期望 OpenSandboxComputeInstance，收到 {type(instance).__name__}")
         try:
@@ -1160,13 +1343,23 @@ class OpenSandboxBackend:
                 ),
                 wait_timeout=12,
             )
-            exit_code, _, stderr = _format_execution_streams(execution)
+            exit_code, stdout, stderr = _format_execution_streams(execution)
         except Exception as exc:
             raise SandboxConfigurationError(f"无法在远端沙箱施加只读 /workspace 隔离：{type(exc).__name__}") from None
         if exit_code != 0:
             raise SandboxConfigurationError(
                 f"无法在远端沙箱施加只读 /workspace 隔离（exit={exit_code}）：{stderr.strip()}"
             )
+        manifest: str | None = None
+        if stdout.strip():
+            with suppress(Exception):
+                parsed = json.loads(stdout.strip().splitlines()[-1])
+                if isinstance(parsed, dict) and parsed.get("manifest"):
+                    manifest = str(parsed["manifest"]).strip()
+        if not manifest:
+            with suppress(Exception):
+                manifest = await instance._compute_readonly_workspace_manifest()
+        instance._sealed_workspace_manifest = manifest
 
     async def list_managed_sandboxes(self) -> list[dict[str, Any]]:
         """通过 SandboxManager.create(self._connection_config).list_sandbox_infos 拉取 y_point_managed='1' 的全部远端沙箱实例摘要。"""

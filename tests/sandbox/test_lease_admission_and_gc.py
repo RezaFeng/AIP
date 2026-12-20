@@ -6,25 +6,30 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+import hashlib
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.enums.agent import AgentWorkspaceMode
+from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisibility
 from app.core.enums.run import RunCallFailure, RunState
 from app.core.enums.tool import BuiltinCapability, SandboxLeaseState
 from app.core.settings import AppSettings, ArtifactStorageSettings, CodeSandboxSettings
 from app.core.tenant import tenant_scope, unset_tenant_scope
 from app.models.auth import Admin
 from app.models.agent import AgentConfig
+from app.models.artifact import Artifact
 from app.models.base import shanghai_now
 from app.models.run import AgentRun
 from app.models.sandbox import SandboxLease
 from app.models.session import AgentSession
+from app.services.artifacts.blob import write_bytes_blob
 from app.services.runtime.attempts import claim_run
 from app.services.runtime.lifecycle import create_run
 from app.services.sandbox.compute import ComputeInstanceStatus, SandboxExecResult
@@ -40,6 +45,7 @@ from app.services.sandbox.lifecycle import (
     reconcile_orphan_sandboxes,
     resolve_sandbox_scope,
 )
+from app.services.sandbox.workspace import commit_isolated_run_deliverables_to_parent
 from tests.support.artifacts import InMemorySandboxFiles
 from tests.support.v2 import create_test_sqlite_engine
 
@@ -722,28 +728,51 @@ async def test_multi_tenant_sandbox_lease_preserves_tenant_id_across_full_lifecy
             child_dir = backend.resolve_workspace_host_dir(child_scope.scope_key)
             assert child_dir is not None
             (child_dir / "output").mkdir(parents=True, exist_ok=True)
-            (child_dir / "output" / "t2-note.md").write_text("from tenant 2 child", encoding="utf-8")
+            t2_payload = b"from tenant 2 child"
+            (child_dir / "output" / "t2-note.md").write_bytes(t2_payload)
+            t2_key = uuid4().hex
+            await write_bytes_blob(t2_key, t2_payload, settings=settings.artifact)
             manager.register_storage_run(child_run, sessions=sessions, settings=settings, scope=child_scope)
             async with sessions.begin() as db:
+                db.add(
+                    Artifact(
+                        id=str(uuid4()),
+                        tenant_id=2,
+                        owner_id=20,
+                        run_id=child_run.id,
+                        publication_key=f"auto:{child_run.id[:8]}:t2-note",
+                        filename="t2-note.md",
+                        media_type="text/markdown",
+                        byte_size=len(t2_payload),
+                        sha256=hashlib.sha256(t2_payload).hexdigest(),
+                        storage_key=t2_key,
+                        source=ArtifactOrigin.GENERATED,
+                        visibility=ArtifactVisibility.DELIVERABLE.value,
+                        source_path="output/t2-note.md",
+                        state=ArtifactState.READY,
+                        status=1,
+                        is_deleted=0,
+                    )
+                )
                 row = await db.get(AgentRun, child_run.id)
                 assert row is not None
                 row.state = RunState.COMPLETED
 
         with unset_tenant_scope():
-            # close_run 绝不隐式回写父工作区；显式 commit_isolated_workspace_outputs 在 UNSET 作用域下也能按子运行 tenant_id=2 正确提交并登记父租约
+            # close_run 绝不隐式回写父工作区；显式 commit_isolated_run_deliverables_to_parent 在 UNSET 作用域下也能按子运行 tenant_id=2 正确提交并登记父租约
             await manager.close_run(child_run.id)
             parent_dir = backend.resolve_workspace_host_dir(parent_scope.scope_key)
             assert parent_dir is not None
             assert not (parent_dir / "output" / "t2-note.md").exists()
 
-            commit_res = await manager.commit_isolated_workspace_outputs(
+            commit_res = await commit_isolated_run_deliverables_to_parent(
+                sessions,
                 child_run.id,
-                parent_run.id,
-                sessions=sessions,
+                manager=manager,
                 declared_output_paths=["output/t2-note.md"],
                 settings=settings,
             )
-            assert commit_res.committed is True
+            assert commit_res is not None and commit_res.committed is True
 
         assert (parent_dir / "output" / "t2-note.md").read_text(encoding="utf-8") == "from tenant 2 child"
 

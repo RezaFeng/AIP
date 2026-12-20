@@ -29,17 +29,16 @@ def resolve_effective_workspace_mode(
     *,
     delegation_workspace_mode: str | None = None,
 ) -> WorkspaceModeLiteral:
-    """统一求值有效工作区模式：任何 readonly 约束或未知值均 fail-closed 收紧为 readonly。"""
+    """统一求值有效工作区模式：按严格收紧序 READONLY > ISOLATED > SHARED 求值，未知值 fail-closed 收紧为 readonly。"""
     raw_run = str(run_workspace_mode or AgentWorkspaceMode.SHARED.value).strip().lower()
     raw_del = str(delegation_workspace_mode).strip().lower() if delegation_workspace_mode is not None else None
     valid = {AgentWorkspaceMode.SHARED.value, AgentWorkspaceMode.ISOLATED.value, AgentWorkspaceMode.READONLY.value}
     if raw_run not in valid:
         return "readonly"
-    if raw_del is not None:
-        if raw_del not in valid or raw_del == AgentWorkspaceMode.READONLY.value:
-            return "readonly"
-    if raw_run == AgentWorkspaceMode.READONLY.value:
+    if raw_del is not None and raw_del not in valid:
         return "readonly"
-    if raw_run == AgentWorkspaceMode.ISOLATED.value:
+    if raw_run == AgentWorkspaceMode.READONLY.value or raw_del == AgentWorkspaceMode.READONLY.value:
+        return "readonly"
+    if raw_run == AgentWorkspaceMode.ISOLATED.value or raw_del == AgentWorkspaceMode.ISOLATED.value:
         return "isolated"
     return "shared"

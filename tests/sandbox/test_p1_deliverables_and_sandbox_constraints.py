@@ -65,6 +65,7 @@ from app.services.sandbox.storage import LocalWorkspaceStorageAdapter, Workspace
 from app.services.sandbox.workspace import (
     SandboxWorkspaceBackend,
     SandboxWorkspaceCapability,
+    commit_isolated_run_deliverables_to_parent,
     load_committed_run_deliverable_blobs,
     wrap_run_workspace,
 )
@@ -1400,7 +1401,7 @@ async def test_adv_defect4_pending_crash_same_session_reconcile_python_and_manag
        父工作区下次访问自动将 "pending" 对账合入为 "merged"（读取不可变已提交字节，不受磁盘篡改影响）；
     2) Run 1 的后台隔离子代理（pending / pending_retry）在 Run 1 完成后，同会话 Run 2 执行 execute_python
        或工作区读取时自动对账合入会话工作区，且不误合并深层孙代理（目标作用域严格匹配）；
-    3) SandboxSessionManager.commit_isolated_workspace_outputs 支持 committed_deliverables，
+    3) commit_isolated_run_deliverables_to_parent 在子目录已被删除时仍从不可变 READY 交付物对象存储成功合入父工作区，
        即使子目录已删除仍按不可变对象存储校验并落盘至父工作区。
     """
     engine = create_test_sqlite_engine(tmp_path / "adv-defect4-reconcile.db")
@@ -1536,7 +1537,7 @@ async def test_adv_defect4_pending_crash_same_session_reconcile_python_and_manag
                 assert ev_bg_read is not None and isinstance(ev_bg_read.details, dict)
                 assert ev_bg_read.details["isolated_workspace_merge"]["status"] == "merged"
 
-            # --- 场景 3：SandboxSessionManager.commit_isolated_workspace_outputs 直接接收 committed_deliverables ---
+            # --- 场景 3：子目录已删除后，commit_isolated_run_deliverables_to_parent 仍从不可变 READY 对象成功落盘 ---
             child_direct, child_direct_be = await _create_crashed_pending_child(
                 run2,
                 "manager_blob_direct.md",
@@ -1552,7 +1553,7 @@ async def test_adv_defect4_pending_crash_same_session_reconcile_python_and_manag
             assert len(direct_blobs) == 1
             assert isinstance(direct_blobs[0], CommittedDeliverableBlob)
 
-            # 删除子目录后，直接调用 manager.commit_isolated_workspace_outputs(committed_deliverables=direct_blobs) 仍成功落盘不可变对象
+            # 删除子目录后，直接调用 commit_isolated_run_deliverables_to_parent 仍成功落盘不可变对象
             child_dir = child_direct_be.local_workspace_dir
             assert child_dir is not None and child_dir.is_dir()
             import shutil
@@ -1560,16 +1561,15 @@ async def test_adv_defect4_pending_crash_same_session_reconcile_python_and_manag
             shutil.rmtree(child_dir)
             assert not child_dir.exists()
 
-            direct_res = await manager.commit_isolated_workspace_outputs(
+            direct_res = await commit_isolated_run_deliverables_to_parent(
+                sessions,
                 child_direct.id,
-                run2.id,
-                sessions=sessions,
-                committed_deliverables=direct_blobs,
+                manager=manager,
                 expected_checkpoint_id=child_direct.checkpoint_id,
                 expected_lease_epoch=int(child_direct.lease_epoch or 0),
                 settings=settings,
             )
-            assert direct_res.committed is True
+            assert direct_res is not None and direct_res.committed is True
             assert direct_res.committed_paths == ("output/manager_blob_direct.md",)
             assert (run2_ws_dir / "output" / "manager_blob_direct.md").read_bytes() == b"immutable-manager-blob"
             # 确认孙代理仍未被合入根工作区，保持 pending（等待其直接父 bg_pending 处理）

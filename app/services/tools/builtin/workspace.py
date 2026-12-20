@@ -903,14 +903,23 @@ class _PresentFilesArgs(BaseModel):
     )
 
 
-def delete_workspace_file_tool(context: ToolContext) -> Tool[Any]:
+def delete_workspace_file_tool(
+    context: ToolContext,
+    *,
+    shared_capability: SandboxWorkspaceCapability | None = None,
+) -> Tool[Any]:
     manager = context.require_sandbox_manager()
 
     async def delete_workspace_file(ctx: ToolContext, args: dict[str, Any]) -> str:
         active_manager = ctx.sandbox_manager if ctx.sandbox_manager is not None else manager
         rel_posix = _resolve_writable_relpath(args["path"])
         workspace_path = f"/workspace/{rel_posix}"
-        workspace = await _acquire_run_workspace(ctx, active_manager)
+        if shared_capability is not None:
+            async with ctx.sessions() as db:
+                await ctx.require_active(db, enabled=lambda current: current.id == ctx.run_id)
+            workspace = shared_capability.workspace
+        else:
+            workspace = await _acquire_run_workspace(ctx, active_manager)
         try:
             entry = await workspace.stat(workspace_path)
             if entry.is_dir:
@@ -936,7 +945,11 @@ def delete_workspace_file_tool(context: ToolContext) -> Tool[Any]:
     )
 
 
-def move_workspace_file_tool(context: ToolContext) -> Tool[Any]:
+def move_workspace_file_tool(
+    context: ToolContext,
+    *,
+    shared_capability: SandboxWorkspaceCapability | None = None,
+) -> Tool[Any]:
     manager = context.require_sandbox_manager()
 
     async def move_workspace_file(ctx: ToolContext, args: dict[str, Any]) -> str:
@@ -946,7 +959,12 @@ def move_workspace_file_tool(context: ToolContext) -> Tool[Any]:
         src_ws = f"/workspace/{src_rel}"
         dst_ws = f"/workspace/{dst_rel}"
         overwrite = bool(args["overwrite"])
-        workspace = await _acquire_run_workspace(ctx, active_manager)
+        if shared_capability is not None:
+            async with ctx.sessions() as db:
+                await ctx.require_active(db, enabled=lambda current: current.id == ctx.run_id)
+            workspace = shared_capability.workspace
+        else:
+            workspace = await _acquire_run_workspace(ctx, active_manager)
         try:
             src_stat = await workspace.stat(src_ws)
             if src_stat.is_dir:
@@ -1153,16 +1171,29 @@ class WorkspaceToolSource:
         _PRESENT_FILES_ENTRY,
     )
 
-    async def capabilities(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[AbstractCapability[Any]]:
-        if not await has_workspace_file_access(db, run, context=context):
-            return ()
+    async def _get_or_create_workspace_capability(
+        self,
+        db: AsyncSession,
+        run: AgentRun,
+        *,
+        context: ToolSourceContext,
+        scope_chain: Sequence[SandboxScope],
+        plan: MountPlan,
+    ) -> SandboxWorkspaceCapability | None:
         if context.sandbox_manager is None:
-            return ()
+            return None
+        cache_key = f"workspace_capability:{run.id}"
+        cached = context.cache.get(cache_key)
+        if isinstance(cached, SandboxWorkspaceCapability):
+            return cached
         delegation_ws = context.policy_facts.delegation_workspace_mode if context.policy_facts is not None else None
-        scope_chain = await resolve_sandbox_scope_chain_from_db(db, run, delegation_workspace_mode=delegation_ws)
-        plan = resolve_tool_mount_plan(run, context=context, scope=scope_chain[-1])
+        base_constraints = resolve_effective_sandbox_constraints(
+            settings=context.settings,
+            run=run,
+            policy_facts=context.policy_facts,
+        )
         readonly = plan.workspace_mount.read_only
-        supports_vision = ModelCapability.VISION in effective_capabilities(context.model)
+
         def _live_runtime_constraints() -> SandboxExecutionConstraints | None:
             active_ctx = active_tool_context()
             if active_ctx is None or active_ctx.runtime.authorized_invocation is None:
@@ -1171,6 +1202,7 @@ class WorkspaceToolSource:
                 settings=active_ctx.settings,
                 run=run,
                 authorized_invocation=active_ctx.runtime.authorized_invocation,
+                policy_facts=context.policy_facts,
             )
 
         backend = SandboxWorkspaceBackend(
@@ -1182,6 +1214,7 @@ class WorkspaceToolSource:
             mount_plan=plan,
             scope=scope_chain[-1],
             ancestor_scopes=scope_chain[:-1],
+            base_constraints=base_constraints,
             runtime_constraints_provider=_live_runtime_constraints,
         )
         skill_path_authority = await resolve_run_skill_path_authority(db, run)
@@ -1190,6 +1223,29 @@ class WorkspaceToolSource:
             readonly=readonly,
             skill_path_authority=skill_path_authority,
         )
+        cap = SandboxWorkspaceCapability(workspace, backend=backend)
+        context.cache[cache_key] = cap
+        return cap
+
+    async def capabilities(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[AbstractCapability[Any]]:
+        if not await has_workspace_file_access(db, run, context=context):
+            return ()
+        if context.sandbox_manager is None:
+            return ()
+        delegation_ws = context.policy_facts.delegation_workspace_mode if context.policy_facts is not None else None
+        scope_chain = await resolve_sandbox_scope_chain_from_db(db, run, delegation_workspace_mode=delegation_ws)
+        plan = resolve_tool_mount_plan(run, context=context, scope=scope_chain[-1])
+        readonly = plan.workspace_mount.read_only
+        supports_vision = ModelCapability.VISION in effective_capabilities(context.model)
+        ws_cap = await self._get_or_create_workspace_capability(
+            db,
+            run,
+            context=context,
+            scope_chain=scope_chain,
+            plan=plan,
+        )
+        if ws_cap is None:
+            return ()
         fs_capability = FileSystem(
             root_dir="/",
             tools=_NATIVE_FS_TOOL_NAMES,
@@ -1205,7 +1261,7 @@ class WorkspaceToolSource:
             max_find_results=500,
             max_search_results=200,
         )
-        return (SandboxWorkspaceCapability(workspace, backend=backend), fs_capability)
+        return (ws_cap, fs_capability)
 
     async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
         if not await has_workspace_file_access(db, run, context=context):
@@ -1214,6 +1270,13 @@ class WorkspaceToolSource:
         scope_chain = await resolve_sandbox_scope_chain_from_db(db, run, delegation_workspace_mode=delegation_ws)
         plan = resolve_tool_mount_plan(run, context=context, scope=scope_chain[-1])
         readonly = not plan.allow_workspace_write_tools
+        ws_cap = await self._get_or_create_workspace_capability(
+            db,
+            run,
+            context=context,
+            scope_chain=scope_chain,
+            plan=plan,
+        )
         specs: list[ToolSpec] = [
             build_tool_spec(
                 ToolDefinition(
@@ -1270,7 +1333,7 @@ class WorkspaceToolSource:
                         uses_execution_slot=False,
                         action_domain=ToolActionDomain.EPHEMERAL_SANDBOX,
                     ),
-                    factory=delete_workspace_file_tool,
+                    factory=lambda ctx, _cap=ws_cap: delete_workspace_file_tool(ctx, shared_capability=_cap),
                     enabled=lambda current: current.id == run.id,
                     run=run,
                     facts=context.policy_facts,
@@ -1287,7 +1350,7 @@ class WorkspaceToolSource:
                         uses_execution_slot=False,
                         action_domain=ToolActionDomain.EPHEMERAL_SANDBOX,
                     ),
-                    factory=move_workspace_file_tool,
+                    factory=lambda ctx, _cap=ws_cap: move_workspace_file_tool(ctx, shared_capability=_cap),
                     enabled=lambda current: current.id == run.id,
                     run=run,
                     facts=context.policy_facts,

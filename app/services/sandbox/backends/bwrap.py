@@ -29,6 +29,7 @@ from app.services.sandbox.mounts import (
     MAX_WORKSPACE_BYTES,
     BackendCapabilities,
     MountPlan,
+    ProvisionedSandboxContract,
     ProvisioningIdentity,
     SandboxConfigurationError,
     SandboxSkillMount,
@@ -68,7 +69,29 @@ def _build_host_ro_bind_args() -> tuple[str, ...]:
 
 _HOST_RO_BIND_ARGS: tuple[str, ...] = _build_host_ro_bind_args()
 _CHILD_MAX_NOFILE = 512
+_CHILD_MAX_NPROC = 256
+_DEFAULT_TMP_MAX_BYTES = 256 * 1024 * 1024
 _BWRAP_ID_RE = re.compile(r"^bwrap-[0-9a-f]{32}$")
+
+
+def _current_uid_task_count() -> int:
+    """估算当前宿主机同 UID 活跃线程数，避免 Linux per-UID RLIMIT_NPROC 低于宿主已有线程时误伤 bwrap 自身 clone。"""
+    try:
+        uid = os.getuid()
+        total = 0
+        with os.scandir("/proc") as entries:
+            for entry in entries:
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    if entry.stat().st_uid != uid:
+                        continue
+                    total += len(os.listdir(f"/proc/{entry.name}/task"))
+                except OSError:
+                    continue
+        return total
+    except OSError:
+        return 0
 
 
 def _probe_bwrap_mode(bwrap_bin: str | None) -> str:
@@ -78,7 +101,7 @@ def _probe_bwrap_mode(bwrap_bin: str | None) -> str:
     for sysdir in ("/usr", "/bin", "/lib", "/lib64", "/etc"):
         if Path(sysdir).exists():
             cmd.extend(["--ro-bind", sysdir, sysdir])
-    cmd.extend(["--tmpfs", "/tmp", "--proc", "/proc", "--dev", "/dev", "/bin/true"])
+    cmd.extend(["--size", str(_DEFAULT_TMP_MAX_BYTES), "--tmpfs", "/tmp", "--proc", "/proc", "--dev", "/dev", "/bin/true"])
     try:
         res = subprocess.run(cmd, capture_output=True, timeout=5, check=False)
         if res.returncode == 0:
@@ -93,14 +116,19 @@ def _make_rlimit_preexec(
     *,
     max_open_files: int = _CHILD_MAX_NOFILE,
     max_file_bytes: int = MAX_WORKSPACE_BYTES,
+    max_processes: int = _CHILD_MAX_NPROC,
 ) -> Callable[[], None]:
-    # 注意：刻意不设 RLIMIT_AS，因 OpenBLAS/PyMuPDF 虚拟内存映射常超过 1 GiB，设低会直接触发 MemoryError
+    # 注意：刻意不设 RLIMIT_AS，因 OpenBLAS/PyMuPDF 虚拟内存映射常超过 1 GiB，设低会直接触发 MemoryError；
+    # RLIMIT_NPROC 在 Linux 下按真实 UID 全局计数，结合当前 UID 活跃任务数留出受控增量上限以防 fork 炸弹同时不误伤 bwrap 自身。
     cpu_limit = max(1, int(timeout_seconds) + 5)
+    nproc_budget = max(64, int(max_processes))
+    nproc_limit = _current_uid_task_count() + nproc_budget
 
     def _apply_limits() -> None:
         for limit_kind, desired in (
             (resource.RLIMIT_NOFILE, max(64, int(max_open_files))),
             (resource.RLIMIT_FSIZE, max(1024, int(max_file_bytes))),
+            (resource.RLIMIT_NPROC, nproc_limit),
             (resource.RLIMIT_CPU, cpu_limit),
         ):
             with suppress(OSError, ValueError):
@@ -128,6 +156,8 @@ class _BwrapMountState:
     max_workspace_files: int
     max_open_files: int
     has_persistent_workspace: bool
+    max_processes: int = _CHILD_MAX_NPROC
+    tmp_max_bytes: int = _DEFAULT_TMP_MAX_BYTES
     mount_plan: MountPlan | None = None
     provisioning_identity: ProvisioningIdentity | None = None
 
@@ -199,6 +229,8 @@ class LocalBwrapComputeInstance:
         cmd = [self._bwrap_bin, *_bwrap_flags(self._state.network_deny), *_HOST_RO_BIND_ARGS]
         cmd.extend(
             [
+                "--size",
+                str(max(16 * 1024 * 1024, int(self._state.tmp_max_bytes))),
                 "--tmpfs",
                 "/tmp",
                 "--proc",
@@ -279,6 +311,7 @@ class LocalBwrapComputeInstance:
                     request.timeout_seconds,
                     max_open_files=self._state.max_open_files,
                     max_file_bytes=self._state.max_workspace_bytes,
+                    max_processes=self._state.max_processes,
                 ),
             )
             self._active_procs[exec_key] = proc
@@ -387,7 +420,7 @@ class LocalBwrapBackend:
             supports_persistent_workspace_volumes=self.supports_persistent_workspace_volumes,
             supports_background_commands=False,
             supports_pid_isolation=full_ns,
-            supports_resource_limits=True,
+            supports_resource_limits=False,
             supports_mount_plan=True,
         )
 
@@ -422,6 +455,8 @@ class LocalBwrapBackend:
         eff_max_bytes = mount_plan.limits.max_workspace_bytes
         eff_max_files = mount_plan.limits.max_workspace_files
         eff_max_nofile = mount_plan.limits.max_open_files
+        eff_max_nproc = mount_plan.limits.max_processes
+        eff_tmp_max_bytes = mount_plan.limits.tmp_max_bytes
 
         sid = f"bwrap-{uuid4().hex}"
         persistent_ws_dir = self.resolve_workspace_host_dir(eff_source_scope)
@@ -448,6 +483,8 @@ class LocalBwrapBackend:
                 max_workspace_files=eff_max_files,
                 max_open_files=eff_max_nofile,
                 has_persistent_workspace=has_persistent,
+                max_processes=eff_max_nproc,
+                tmp_max_bytes=eff_tmp_max_bytes,
                 mount_plan=mount_plan,
                 provisioning_identity=identity,
             )
@@ -463,7 +500,13 @@ class LocalBwrapBackend:
         self._instances[sid] = inst
         return inst
 
-    async def connect(self, instance_id: str) -> LocalBwrapComputeInstance | None:
+    async def connect(
+        self,
+        instance_id: str,
+        *,
+        provisioned_contract: ProvisionedSandboxContract | None = None,
+        mount_plan: MountPlan | None = None,
+    ) -> LocalBwrapComputeInstance | None:
         mode = await self._ensure_isolation_available()
         if not isinstance(instance_id, str) or not _BWRAP_ID_RE.fullmatch(instance_id):
             return None
@@ -471,24 +514,73 @@ class LocalBwrapBackend:
         if inst is not None and await asyncio.to_thread(inst._state.root_dir.is_dir):
             return inst
 
+        eff_readonly = (
+            bool(provisioned_contract.workspace_readonly)
+            if provisioned_contract is not None
+            else (bool(mount_plan.workspace_mount.read_only) if mount_plan is not None else False)
+        )
+        eff_network_deny = (
+            bool(provisioned_contract.network_deny)
+            if provisioned_contract is not None
+            else (bool(mount_plan.network_deny) if mount_plan is not None else self._settings.enable_network_deny_policy)
+        )
+        eff_scope_key = (
+            provisioned_contract.scope_key
+            if provisioned_contract is not None
+            else (mount_plan.scope_key if mount_plan is not None else instance_id)
+        )
+        eff_source_scope = (
+            (mount_plan.workspace_source_scope_key or mount_plan.scope_key)
+            if mount_plan is not None
+            else (provisioned_contract.scope_key if provisioned_contract is not None else None)
+        )
+        eff_skill_mounts = (
+            {mount.name: mount.host_dir.resolve() for mount in mount_plan.skill_mounts}
+            if mount_plan is not None
+            else {}
+        )
+        eff_max_bytes = (
+            mount_plan.limits.max_workspace_bytes if mount_plan is not None else self._settings.workspace_max_bytes
+        )
+        eff_max_files = (
+            mount_plan.limits.max_workspace_files if mount_plan is not None else self._settings.workspace_max_files
+        )
+        eff_max_nofile = mount_plan.limits.max_open_files if mount_plan is not None else _CHILD_MAX_NOFILE
+        eff_max_nproc = mount_plan.limits.max_processes if mount_plan is not None else _CHILD_MAX_NPROC
+        eff_tmp_max_bytes = (
+            mount_plan.limits.tmp_max_bytes
+            if mount_plan is not None
+            else min(max(64 * 1024 * 1024, int(eff_max_bytes)), 1024 * 1024 * 1024)
+        )
+        persistent_ws_dir = self.resolve_workspace_host_dir(eff_source_scope) if eff_source_scope else None
+
         def _connect_sync() -> LocalBwrapComputeInstance | None:
             base = self._base_root().resolve()
             candidate = base / instance_id
             if candidate.is_dir() and not candidate.is_symlink() and candidate.resolve().is_relative_to(base):
+                effective_ws_dir = persistent_ws_dir
+                has_persistent = effective_ws_dir is not None
+                if eff_readonly and effective_ws_dir is not None and not effective_ws_dir.exists():
+                    effective_ws_dir = None
+                    has_persistent = False
+                ws_dir = effective_ws_dir if effective_ws_dir is not None else (candidate / "workspace")
                 state = _BwrapMountState(
-                    scope_key=instance_id,
+                    scope_key=eff_scope_key,
                     root_dir=candidate,
-                    workspace_dir=candidate / "workspace",
+                    workspace_dir=ws_dir,
                     inputs_dir=candidate / "input",
                     skills_dir=candidate / "skills",
                     ctrl_dir=candidate / "ctrl",
-                    skill_mounts={},
-                    workspace_readonly=False,
-                    network_deny=self._settings.enable_network_deny_policy,
-                    max_workspace_bytes=self._settings.workspace_max_bytes,
-                    max_workspace_files=self._settings.workspace_max_files,
-                    max_open_files=_CHILD_MAX_NOFILE,
-                    has_persistent_workspace=False,
+                    skill_mounts=eff_skill_mounts,
+                    workspace_readonly=eff_readonly,
+                    network_deny=eff_network_deny,
+                    max_workspace_bytes=eff_max_bytes,
+                    max_workspace_files=eff_max_files,
+                    max_open_files=eff_max_nofile,
+                    has_persistent_workspace=has_persistent,
+                    max_processes=eff_max_nproc,
+                    tmp_max_bytes=eff_tmp_max_bytes,
+                    mount_plan=mount_plan if provisioned_contract is not None else None,
                 )
                 return LocalBwrapComputeInstance(
                     instance_id,

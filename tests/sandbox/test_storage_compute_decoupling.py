@@ -46,7 +46,12 @@ from app.services.sandbox.lifecycle import (
     resolve_sandbox_scope,
 )
 from app.services.sandbox.storage import FORK_MANIFEST_FILENAME, LocalPosixWorkspaceStorage, WorkspacePathLockRegistry
-from app.services.sandbox.workspace import SandboxWorkspaceBackend, SandboxWorkspaceCapability, wrap_run_workspace
+from app.services.sandbox.workspace import (
+    SandboxWorkspaceBackend,
+    SandboxWorkspaceCapability,
+    commit_isolated_run_deliverables_to_parent,
+    wrap_run_workspace,
+)
 from app.services.tools.builtin.workspace import move_workspace_file_tool, publish_workspace_output_deliverables
 from app.services.tools.bindings import ToolContext
 from tests.support.artifacts import InMemorySandboxFiles
@@ -537,24 +542,52 @@ async def test_isolated_subagent_fork_from_parent_and_conflict_safe_merge(tmp_pa
         # 父代理在 fork 后同时改写了 output/summary.md（触发写写冲突）
         await parent_ws.write_bytes("/workspace/output/summary.md", b"v1-from-parent")
 
-        # 标记子代理 COMPLETED：close_run 绝不隐式自动回写父工作区，必须显式调用 commit_isolated_workspace_outputs
+        # 标记子代理 COMPLETED：close_run 绝不隐式自动回写父工作区，必须由 WorkspaceMergeIntent 从不可变 READY 交付物显式合并
+        ch01_bytes = b"# Chapter 1\nDone"
+        summary_bytes = b"v1-from-child"
+        ch01_key = uuid4().hex
+        summary_key = uuid4().hex
+        await write_bytes_blob(ch01_key, ch01_bytes, settings=settings.artifact)
+        await write_bytes_blob(summary_key, summary_bytes, settings=settings.artifact)
         async with sessions.begin() as db:
+            for rel, payload, bkey in (
+                ("output/ch01.md", ch01_bytes, ch01_key),
+                ("output/summary.md", summary_bytes, summary_key),
+            ):
+                db.add(
+                    Artifact(
+                        id=str(uuid4()),
+                        owner_id=1,
+                        run_id=child.id,
+                        publication_key=f"auto:{child.id[:8]}:{rel}",
+                        filename=Path(rel).name,
+                        media_type="text/markdown",
+                        byte_size=len(payload),
+                        sha256=hashlib.sha256(payload).hexdigest(),
+                        storage_key=bkey,
+                        source=ArtifactOrigin.GENERATED,
+                        visibility=ArtifactVisibility.DELIVERABLE.value,
+                        source_path=rel,
+                        state=ArtifactState.READY,
+                        status=1,
+                        is_deleted=0,
+                    )
+                )
             child_row = await db.get(AgentRun, child.id)
             assert child_row is not None
             child_row.state = RunState.COMPLETED
         await manager.close_run(child.id)
         assert not await parent_ws.exists("/workspace/output/ch01.md")
 
-        commit_res = await manager.commit_isolated_workspace_outputs(
+        commit_res = await commit_isolated_run_deliverables_to_parent(
+            sessions,
             child.id,
-            parent.id,
-            sessions=sessions,
+            manager=manager,
             declared_output_paths=["output/ch01.md", "output/summary.md"],
             settings=settings,
         )
-        assert commit_res.committed is True
+        assert commit_res is not None and commit_res.committed is True
         assert "output/ch01.md" in commit_res.committed_paths
-        assert "book/shared.md" in commit_res.skipped_paths
 
         # 验证父工作区：新增输出显式合并，output/summary.md 未被静默覆盖、冲突副本落盘，继承的 book/shared.md 仍保持原值
         assert await parent_ws.read_bytes("/workspace/output/ch01.md") == b"# Chapter 1\nDone"

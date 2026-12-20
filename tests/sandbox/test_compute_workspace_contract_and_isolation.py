@@ -5,22 +5,27 @@ from __future__ import annotations
 
 import asyncio
 from decimal import Decimal
+import hashlib
 import inspect
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from uuid import uuid4
 
 import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.enums.agent import AgentWorkspaceMode
+from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisibility
 from app.core.enums.run import RunState
 from app.core.enums.tool import BuiltinCapability
 from app.core.settings import AppSettings, ArtifactStorageSettings, CodeSandboxSettings
 from app.models.agent import AgentConfig
+from app.models.artifact import Artifact
 from app.models.auth import Admin
 from app.models.run import AgentRun
 from app.models.session import AgentSession
+from app.services.artifacts.blob import write_bytes_blob
 from app.services.agents.service import (
     DEFAULT_DELEGATION_CARD,
     normalize_delegation_card,
@@ -60,6 +65,7 @@ from app.core.registry import (
 from app.services.sandbox.storage import WorkspaceStorage
 from app.services.sandbox.workspace import (
     SandboxWorkspaceBackend,
+    commit_isolated_run_deliverables_to_parent,
     register_skill_authority_loader,
     wrap_run_workspace,
 )
@@ -298,14 +304,19 @@ def test_default_delegation_card_workspace_mode_is_isolated_while_system_default
 
 @pytest.mark.slow
 @pytest.mark.anyio
-async def test_close_run_never_implicitly_syncs_and_explicit_commit_validates_manifest_and_conflicts(tmp_path: Path) -> None:
-    """废除 close_run 隐式回写与全目录合并；commit_isolated_workspace_outputs 严格校验 COMPLETED 终态、显式输出清单、基础版本与写写冲突。"""
+async def test_close_run_never_implicitly_syncs_and_explicit_commit_validates_manifest_and_conflicts(
+    tmp_path: Path,
+    fake_s3: Any,
+) -> None:
+    """废除 close_run 隐式回写与全目录合并；WorkspaceMergeIntent 严格校验 COMPLETED 终态、显式输出清单、基础版本与写写冲突。"""
     engine = create_test_sqlite_engine(tmp_path / "explicit-commit.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     ws_root = tmp_path / "workspaces"
     ws_root.mkdir()
+    art_settings = ArtifactStorageSettings(s3_bucket="test-explicit-commit", s3_prefix="y-point/artifacts/")
+    fake_s3.create_bucket(Bucket=art_settings.s3_bucket)
     settings = AppSettings(
-        artifact=ArtifactStorageSettings(),
+        artifact=art_settings,
         code_sandbox=CodeSandboxSettings(
             backend="bwrap",
             storage_dir=str(tmp_path / "bwrap-store"),
@@ -316,6 +327,30 @@ async def test_close_run_never_implicitly_syncs_and_explicit_commit_validates_ma
     backend = LocalBwrapBackend(settings.code_sandbox, allow_unsafe_fallback=True)
     backend._bwrap_mode = "none"
     manager = SandboxSessionManager(backend=backend, settings=settings, owns_backend=False)
+
+    async def _seed_deliverable(run_id: str, rel_path: str, payload: bytes) -> None:
+        key = uuid4().hex
+        await write_bytes_blob(key, payload, settings=art_settings)
+        async with sessions.begin() as db:
+            db.add(
+                Artifact(
+                    id=str(uuid4()),
+                    owner_id=1,
+                    run_id=run_id,
+                    publication_key=f"auto:{run_id[:8]}:{rel_path}",
+                    filename=Path(rel_path).name,
+                    media_type="text/markdown",
+                    byte_size=len(payload),
+                    sha256=hashlib.sha256(payload).hexdigest(),
+                    storage_key=key,
+                    source=ArtifactOrigin.GENERATED,
+                    visibility=ArtifactVisibility.DELIVERABLE.value,
+                    source_path=rel_path,
+                    state=ArtifactState.READY,
+                    status=1,
+                    is_deleted=0,
+                )
+            )
 
     async def _seed_run(
         *,
@@ -362,18 +397,20 @@ async def test_close_run_never_implicitly_syncs_and_explicit_commit_validates_ma
         await child_a_ws.write_bytes("/workspace/output/final.md", b"final-report")
         await child_a_ws.write_bytes("/workspace/shared.md", b"child-a-overwrite-attempt")
         await child_a_ws.write_bytes("/workspace/scratch.tmp", b"temp-noise")
+        await _seed_deliverable(child_a.id, "output/final.md", b"final-report")
 
         # RUNNING 状态严禁向父工作区提交任何文件
-        res_running = await manager.commit_isolated_workspace_outputs(
+        res_running = await commit_isolated_run_deliverables_to_parent(
+            sessions,
             child_a.id,
-            parent.id,
-            sessions=sessions,
+            manager=manager,
             declared_output_paths=["output/final.md"],
+            settings=settings,
         )
-        assert res_running.committed is False
+        assert res_running is not None and res_running.committed is False
         assert not await parent_ws.exists("/workspace/output/final.md")
 
-        # 即使标记 COMPLETED，close_run 绝不能隐式同步任何文件至父工作区；空声明清单也严禁合入全目录
+        # 即使标记 COMPLETED，close_run 绝不能隐式同步任何文件至父工作区
         async with sessions.begin() as db:
             row_a = await db.get(AgentRun, child_a.id)
             assert row_a is not None
@@ -381,35 +418,28 @@ async def test_close_run_never_implicitly_syncs_and_explicit_commit_validates_ma
         await manager.close_run(child_a.id)
         assert not await parent_ws.exists("/workspace/output/final.md")
         assert not await parent_ws.exists("/workspace/scratch.tmp")
-        res_empty = await manager.commit_isolated_workspace_outputs(
-            child_a.id,
-            parent.id,
-            sessions=sessions,
-            declared_output_paths=(),
-        )
-        assert res_empty.committed is False
 
-        # 显式提交（带 declared_output_paths）：仅提交声明输出，未声明临时文件与父目录继承文件原地修改绝不写回父目录
+        # 显式提交（带 declared_output_paths）：校验版本冲突与仅合入不可变 READY 交付物
         with pytest.raises(WorkspaceVersionConflictError):
-            await manager.commit_isolated_workspace_outputs(
+            await commit_isolated_run_deliverables_to_parent(
+                sessions,
                 child_a.id,
-                parent.id,
-                sessions=sessions,
+                manager=manager,
                 declared_output_paths=["output/final.md"],
                 expected_parent_base_version=base_commit.version - 1,
+                settings=settings,
             )
 
-        res_a = await manager.commit_isolated_workspace_outputs(
+        res_a = await commit_isolated_run_deliverables_to_parent(
+            sessions,
             child_a.id,
-            parent.id,
-            sessions=sessions,
+            manager=manager,
             declared_output_paths=["/workspace/output/final.md"],
             expected_parent_base_version=base_commit.version,
+            settings=settings,
         )
-        assert res_a.committed is True
+        assert res_a is not None and res_a.committed is True
         assert res_a.committed_paths == ("output/final.md",)
-        assert "scratch.tmp" in res_a.skipped_paths
-        assert "shared.md" in res_a.skipped_paths
         assert await parent_ws.read_bytes("/workspace/output/final.md") == b"final-report"
         assert await parent_ws.read_bytes("/workspace/shared.md") == b"v0"
         assert not await parent_ws.exists("/workspace/scratch.tmp")
@@ -418,18 +448,20 @@ async def test_close_run_never_implicitly_syncs_and_explicit_commit_validates_ma
         child_b = await _seed_run(parent_run_id=parent.id, workspace_mode=AgentWorkspaceMode.ISOLATED.value)
         child_b_be = SandboxWorkspaceBackend(manager=manager, sessions=sessions, run=child_b, settings=settings)
         await child_b_be.write_bytes("/workspace/output/aborted.md", b"aborted")
+        await _seed_deliverable(child_b.id, "output/aborted.md", b"aborted")
         for bad_state in (RunState.RUNNING, RunState.CANCELLED, RunState.FAILED, RunState.CANCEL_REQUESTED):
             async with sessions.begin() as db:
                 row_b = await db.get(AgentRun, child_b.id)
                 assert row_b is not None
                 row_b.state = bad_state
-            res_b = await manager.commit_isolated_workspace_outputs(
+            res_b = await commit_isolated_run_deliverables_to_parent(
+                sessions,
                 child_b.id,
-                parent.id,
-                sessions=sessions,
+                manager=manager,
                 declared_output_paths=["output/aborted.md"],
+                settings=settings,
             )
-            assert res_b.committed is False
+            assert res_b is not None and res_b.committed is False
             assert not await parent_ws.exists("/workspace/output/aborted.md")
 
         # 3) 子任务 C：受控 output/ 路径写写冲突在 conflict_policy="reject" 下原子拒写、零污染父工作区；同时验证非 output/ 继承文件绝不写回
@@ -440,6 +472,8 @@ async def test_close_run_never_implicitly_syncs_and_explicit_commit_validates_ma
         await child_c_be.write_bytes("/workspace/shared.md", b"child-c-edit")
         await child_c_be.write_bytes("/workspace/output/shared_report.md", b"child-c-report")
         await child_c_be.write_bytes("/workspace/output/clean_c.md", b"clean-c")
+        await _seed_deliverable(child_c.id, "output/shared_report.md", b"child-c-report")
+        await _seed_deliverable(child_c.id, "output/clean_c.md", b"clean-c")
         # 父工作区在 fork 后独立修改 output/shared_report.md
         await parent_ws.write_bytes("/workspace/output/shared_report.md", b"parent-report-edit")
         async with sessions.begin() as db:
@@ -448,12 +482,13 @@ async def test_close_run_never_implicitly_syncs_and_explicit_commit_validates_ma
             row_c.state = RunState.COMPLETED
 
         with pytest.raises(WorkspaceOutputConflictError) as conflict_exc:
-            await manager.commit_isolated_workspace_outputs(
+            await commit_isolated_run_deliverables_to_parent(
+                sessions,
                 child_c.id,
-                parent.id,
-                sessions=sessions,
+                manager=manager,
                 declared_output_paths=["output/shared_report.md", "output/clean_c.md"],
                 conflict_policy="reject",
+                settings=settings,
             )
         assert "output/shared_report.md" in conflict_exc.value.conflict_paths
         # reject 原子性：不仅 output/shared_report.md 未被覆盖，同批 clean_c.md 也未部分写入父工作区
@@ -462,14 +497,15 @@ async def test_close_run_never_implicitly_syncs_and_explicit_commit_validates_ma
         assert not await parent_ws.exists("/workspace/output/clean_c.md")
 
         # 切换 save_conflict_copy：clean_c.md 正常提交，output/shared_report.md 冲突副本落盘 output/conflict-...，shared.md 仍为 v0
-        res_c = await manager.commit_isolated_workspace_outputs(
+        res_c = await commit_isolated_run_deliverables_to_parent(
+            sessions,
             child_c.id,
-            parent.id,
-            sessions=sessions,
+            manager=manager,
             declared_output_paths=["output/shared_report.md", "output/clean_c.md"],
             conflict_policy="save_conflict_copy",
+            settings=settings,
         )
-        assert res_c.committed is True
+        assert res_c is not None and res_c.committed is True
         assert "output/clean_c.md" in res_c.committed_paths
         assert len(res_c.conflict_paths) == 1 and res_c.conflict_paths[0][0] == "output/shared_report.md"
         assert await parent_ws.read_bytes("/workspace/output/shared_report.md") == b"parent-report-edit"

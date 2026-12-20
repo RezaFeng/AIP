@@ -1091,14 +1091,14 @@ async def stage_immutable_package_artifact(
     *,
     settings: ArtifactStorageSettings | None = None,
 ) -> StagedPackageArtifact:
-    """供 skills 域托管不可变版本 ZIP 包，由 artifacts 统一核配额、上传对象存储并构造 Artifact。"""
+    """供 skills 域托管不可变版本 ZIP 包，由 artifacts 统一在锁外上传对象存储、锁内终审配额并构造 Artifact。"""
     active = settings if settings is not None else ArtifactStorageSettings()
-    with db.no_autoflush:
-        await enforce_owner_quota(db, owner_id, add_count=1, add_bytes=len(payload), settings=active)
     key = uuid4().hex
     digest = hashlib.sha256(payload).hexdigest()
     try:
         await write_bytes_blob(key, payload, settings=active)
+        with db.no_autoflush:
+            await enforce_owner_quota(db, owner_id, add_count=1, add_bytes=len(payload), settings=active)
     except BaseException:
         await _cleanup_uncommitted_blob(key, settings=active)
         raise
@@ -1425,6 +1425,18 @@ async def _stage_generated_artifact_core(
             ):
                 raise ArtifactValidationError("运行授权已失效")
             await _lock_owner_quota(db, owner_id)
+            live_limits = (
+                await _resolve_live_artifact_publish_limits_in_tx(
+                    db,
+                    run,
+                    artifact_settings=active,
+                    max_single_bytes=max_single_bytes,
+                    max_total_bytes=max_total_bytes,
+                    max_file_count=max_file_count,
+                )
+                if visibility == ArtifactVisibility.DELIVERABLE
+                else None
+            )
             fenced_epoch = int(expected_lease_epoch) if expected_lease_epoch is not None else int(run.lease_epoch or 0)
             fenced_attempt = AttemptRef(
                 tenant_id=int(run.tenant_id),
@@ -1504,9 +1516,9 @@ async def _stage_generated_artifact_core(
                             single_file_bytes=byte_size,
                             add_count=0,
                             add_bytes=byte_size,
-                            max_single_bytes=max_single_bytes,
-                            max_total_bytes=max_total_bytes,
-                            max_file_count=max_file_count,
+                            max_single_bytes=live_limits.max_single_bytes if live_limits is not None else max_single_bytes,
+                            max_total_bytes=live_limits.max_total_bytes if live_limits is not None else max_total_bytes,
+                            max_file_count=live_limits.max_file_count if live_limits is not None else max_file_count,
                             exclude_artifact_id=current_existing.id,
                         )
                     replaced_storage_key = current_existing.storage_key
@@ -1533,9 +1545,9 @@ async def _stage_generated_artifact_core(
                         single_file_bytes=byte_size,
                         add_count=1,
                         add_bytes=byte_size,
-                        max_single_bytes=max_single_bytes,
-                        max_total_bytes=max_total_bytes,
-                        max_file_count=max_file_count,
+                        max_single_bytes=live_limits.max_single_bytes if live_limits is not None else max_single_bytes,
+                        max_total_bytes=live_limits.max_total_bytes if live_limits is not None else max_total_bytes,
+                        max_file_count=live_limits.max_file_count if live_limits is not None else max_file_count,
                     )
                 artifact = Artifact(
                     id=str(uuid4()),
@@ -2005,9 +2017,19 @@ async def save_deliverable_text(
         raise ArtifactQuotaExceededError(f"交付文件超过能力单文件大小配额上限（{effective_limits.max_single_bytes} B）")
     key = uuid4().hex
     try:
+        # 严格先于 pg_advisory_xact_lock 执行 S3 上传，配额或并发失败时清理孤儿对象
         await write_bytes_blob(key, data, settings=active)
         async with db.begin_nested():
             await enforce_owner_quota(db, owner_id, add_count=1, add_bytes=len(data), settings=active)
+            live_limits = await _resolve_live_artifact_publish_limits_in_tx(
+                db,
+                run_obj,
+                artifact_settings=active,
+                publish_limits=publish_limits,
+                max_single_bytes=max_single_bytes,
+                max_total_bytes=max_total_bytes,
+                max_file_count=max_file_count,
+            )
             await _enforce_run_deliverable_limits_in_tx(
                 db,
                 run_id=run_id,
@@ -2015,9 +2037,9 @@ async def save_deliverable_text(
                 single_file_bytes=len(data),
                 add_count=1,
                 add_bytes=len(data),
-                max_single_bytes=effective_limits.max_single_bytes,
-                max_total_bytes=effective_limits.max_total_bytes,
-                max_file_count=effective_limits.max_file_count,
+                max_single_bytes=live_limits.max_single_bytes,
+                max_total_bytes=live_limits.max_total_bytes,
+                max_file_count=live_limits.max_file_count,
             )
             now = shanghai_now(naive=True)
             artifact = Artifact(

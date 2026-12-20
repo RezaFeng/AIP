@@ -10,6 +10,7 @@ from typing import Literal, Protocol, runtime_checkable
 from app.services.sandbox.mounts import (
     BackendCapabilities,
     MountPlan,
+    ProvisionedSandboxContract as ProvisionedSandboxContract,
     ProvisioningIdentity,
     ResourceLimits as ResourceLimits,
     SandboxCommandTimeoutError as SandboxCommandTimeoutError,
@@ -96,6 +97,12 @@ class ComputeBackend(Protocol):
         ttl_seconds: int = 1800,
     ) -> ComputeInstance: ...
 
-    async def connect(self, instance_id: str) -> ComputeInstance | None: ...
+    async def connect(
+        self,
+        instance_id: str,
+        *,
+        provisioned_contract: ProvisionedSandboxContract | None = None,
+        mount_plan: MountPlan | None = None,
+    ) -> ComputeInstance | None: ...
 
     async def aclose(self) -> None: ...
