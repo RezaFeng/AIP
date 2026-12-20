@@ -1898,34 +1898,6 @@ async def resolve_owned_artifact_names(db: AsyncSession, owner_id: int, artifact
     return {row.id: row.filename for row in rows}
 
 
-async def list_pending_filenames_by_runs(db: AsyncSession, owner_id: int, run_ids: Sequence[str]) -> dict[str, list[str]]:
-    """供 harness/context 查询未完成轮次的暂存交付文件名。"""
-    if not run_ids:
-        return {}
-    rows = (
-        await db.execute(
-            select(Artifact.run_id, Artifact.filename)
-            .where(
-                Artifact.run_id.in_(run_ids),
-                Artifact.owner_id == owner_id,
-                Artifact.source == ArtifactOrigin.GENERATED,
-                Artifact.state == ArtifactState.PENDING,
-                Artifact.status == 1,
-                Artifact.is_deleted == 0,
-            )
-            .order_by(Artifact.create_time, Artifact.id)
-        )
-    ).all()
-    by_run: dict[str, list[str]] = {}
-    for run_id, filename in rows:
-        if run_id is None:
-            continue
-        bucket = by_run.setdefault(run_id, [])
-        if filename not in bucket:
-            bucket.append(filename)
-    return by_run
-
-
 async def list_session_files_overview(
     db: AsyncSession,
     session_id: str,
