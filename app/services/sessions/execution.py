@@ -24,11 +24,8 @@ from app.services.agents.service import (
     agent_requires_tools,
     can_invoke_agent,
     ensure_user_default_agent,
-    extract_published_agent_mcp_connections,
-    extract_published_agent_skill_ids,
     normalize_delegation_card,
     project_agent_for_consumer,
-    render_agent_prompt,
     resolve_direct_agent_workspace_mode,
 )
 from app.services.artifacts.codecs import (
@@ -40,7 +37,6 @@ from app.services.artifacts.codecs import (
 from app.services.artifacts.context import (
     IMAGE_CONTEXT_MEDIA_TYPES,
     check_context_files,
-    save_run_attachments,
     uploaded_artifacts,
 )
 from app.services.projects.service import ProjectSummary, get_owned_project_summary, touch_project_activity
@@ -49,7 +45,6 @@ from app.services.runtime.lifecycle import (
     TERMINAL_STATES,
     RunConflictError,
     SubmissionLookupStatus,
-    create_run,
     lookup_run_by_request_key,
 )
 from app.services.runtime.queries import load_run_user_message_and_attachments
@@ -62,13 +57,13 @@ from app.services.sessions.inbox import (
 )
 from app.services.sessions.service import (
     effective_session_model,
+    format_agent_frozen_prompt,
     get_visible_session,
     load_session_task_archive_record,
     session_model_conflict,
+    spawn_supervised_run,
     validate_session_model,
 )
-from app.services.skills.bindings import snapshot_run_skills
-from app.services.tools.bindings import snapshot_run_tools
 
 
 def _auto_title(message: str) -> str:
@@ -414,39 +409,7 @@ async def create_session_run(
             )
 
     thread_id = session.thread_id
-    frozen_prompt = (
-        render_agent_prompt(
-            run_agent.system_prompt or "",
-            agent_name=run_agent.name,
-            user_name=actor.username,
-            enabled_variables=run_agent.prompt_variables,
-        )
-        if run_agent.prompt_variables
-        else run_agent.system_prompt
-    )
-    options: dict[str, Any] = dict(
-        agent_id=run_agent.id,
-        session_id=session_id,
-        thread_id=thread_id,
-        model_id=run_model.id,
-        input_text=body.input_text,
-        request_key=body.request_key,
-        require_mcp_approval=body.require_mcp_approval,
-        agent_config_version=run_agent.version,
-        agent_system_prompt=frozen_prompt,
-        agent_temperature=run_agent.temperature,
-        agent_max_output_tokens=run_agent.max_output_tokens,
-        agent_thinking_mode=(body.thinking_mode.value if body.thinking_mode is not None else run_agent.thinking_mode),
-        agent_builtin_capabilities=list(run_agent.builtin_capabilities or []),
-        workspace_mode=run_workspace_mode,
-        mentioned_agent_ids=run_mentioned_ids,
-        model_timeout_seconds=run_agent.model_timeout_seconds,
-        tool_timeout_seconds=run_agent.tool_timeout_seconds,
-        automation_id=automation_id,
-        automation_approval_policy=automation_approval_policy,
-        project_id=project.id if project is not None else None,
-        project_instructions=project.instructions if project is not None else None,
-    )
+    frozen_prompt = format_agent_frozen_prompt(run_agent, user_name=actor.username)
 
     session_updates: dict = {
         "version": AgentSession.version + 1,
@@ -515,52 +478,55 @@ async def create_session_run(
         allow_thread_queue = bool(active_mains)
 
         canonical_intent = body.canonical_task_intent()
-        run = await create_run(
+
+        async def _after_create(created_run: AgentRun) -> None:
+            if resumed_task_snapshot is not None and body.resume_task_id is not None:
+                created_run.task_list = resumed_task_snapshot
+            elif body.start_new_task:
+                created_run.task_list = {
+                    "version": 1,
+                    "revision": 1,
+                    "task_id": f"task-{created_run.id}",
+                    "task_status": "active",
+                    "items": [],
+                }
+            created_run.ag_ui_run_id = protocol_run_id
+            if protocol_user_message_id is not None:
+                user_message = await db.scalar(
+                    select(AgentRunMessage).where(AgentRunMessage.run_id == created_run.id, AgentRunMessage.role == MessageRole.USER)
+                )
+                if user_message is not None:
+                    user_message.ag_ui_message_id = protocol_user_message_id
+
+        run = await spawn_supervised_run(
             db,
-            owner_id,
-            **options,
+            actor_id=owner_id,
+            agent=run_agent,
+            model=run_model,
+            session_id=session_id,
+            thread_id=thread_id,
+            input_text=body.input_text,
+            request_key=body.request_key,
+            require_mcp_approval=body.require_mcp_approval,
+            agent_system_prompt=frozen_prompt,
+            agent_thinking_mode=(body.thinking_mode.value if body.thinking_mode is not None else run_agent.thinking_mode),
+            workspace_mode=run_workspace_mode,
+            mentioned_agent_ids=run_mentioned_ids,
+            automation_id=automation_id,
+            automation_approval_policy=automation_approval_policy,
+            project_id=project.id if project is not None else None,
+            project_instructions=project.instructions if project is not None else None,
             cancel_epoch=current_cancel_epoch,
             allow_thread_queue=allow_thread_queue,
             initial_event_details={"submitted_task_intent": canonical_intent.to_event_dict()},
             run_settings=active_run,
-        )
-        if resumed_task_snapshot is not None and body.resume_task_id is not None:
-            run.task_list = resumed_task_snapshot
-        elif body.start_new_task:
-            run.task_list = {
-                "version": 1,
-                "revision": 1,
-                "task_id": f"task-{run.id}",
-                "task_status": "active",
-                "items": [],
-            }
-        run.ag_ui_run_id = protocol_run_id
-        if protocol_user_message_id is not None:
-            user_message = await db.scalar(select(AgentRunMessage).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == MessageRole.USER))
-            if user_message is not None:
-                user_message.ag_ui_message_id = protocol_user_message_id
-        is_shared_consumer = run_agent.owner_id != owner_id
-        pub_skill_ids = extract_published_agent_skill_ids(run_agent) if is_shared_consumer else None
-        pub_mcp_conns = extract_published_agent_mcp_connections(run_agent) if is_shared_consumer else None
-        await snapshot_run_skills(
-            db,
-            run.id,
-            run_agent.id,
-            owner_id,
+            mcp_settings=mcp_settings,
             extra_skill_ids=body.skill_ids,
-            agent_owner_id=run_agent.owner_id,
-            override_skill_ids=pub_skill_ids,
+            artifacts=artifacts,
+            context_artifact_ids=context_ids,
+            filter_vision=False,
+            after_create=_after_create,
         )
-        await snapshot_run_tools(
-            db,
-            run.id,
-            run_agent.id,
-            owner_id,
-            settings=mcp_settings,
-            override_bindings=pub_mcp_conns,
-        )
-        if artifacts:
-            await save_run_attachments(db, run.id, artifacts, context_ids)
         if project is not None:
             await touch_project_activity(db, project.id, owner_id)
         if commit:

@@ -785,7 +785,9 @@ async def test_ephemeral_subagent_copies_skills_only_no_mcp_and_delivery_target_
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """临时动态子代理仅复制技能不继承父运行外部 MCP；容器级在途上限覆盖 delivery_target_session_id。"""
-    from app.services.sessions.delegation import _inherit_run_bindings
+    from app.models.provider import ModelCatalog
+    from app.services.sessions import service as session_service_mod
+    from app.services.sessions.service import spawn_supervised_run
     from app.services.sessions.subagent_tools import _enforce_subagent_quotas
 
     skills_copied: list[tuple[str, str]] = []
@@ -797,8 +799,8 @@ async def test_ephemeral_subagent_copies_skills_only_no_mcp_and_delivery_target_
     def _forbidden_snapshot_tools(*_args, **_kwargs):
         raise AssertionError("临时动态子代理严禁调用 snapshot_run_tools 继承父运行 MCP")
 
-    monkeypatch.setattr(delegation_mod, "copy_run_skills", _fake_copy_skills)
-    monkeypatch.setattr(delegation_mod, "snapshot_run_tools", _forbidden_snapshot_tools)
+    monkeypatch.setattr(session_service_mod, "copy_run_skills", _fake_copy_skills)
+    monkeypatch.setattr(session_service_mod, "snapshot_run_tools", _forbidden_snapshot_tools)
 
     async with session_test_env(tmp_path, _USERS) as env:
         headers = env.auth("wave-owner")
@@ -806,6 +808,8 @@ async def test_ephemeral_subagent_copies_skills_only_no_mcp_and_delivery_target_
         sess_b_obj = (await env.client.post("/api/v2/sessions", headers=headers, json={"title": "目标会话B"})).json()
         sess_a, sess_b = sess_a_obj["id"], sess_b_obj["id"]
         async with env.sessions.begin() as db:
+            model = await db.scalar(select(ModelCatalog).limit(1))
+            assert model is not None
             src_run = await create_run(
                 db,
                 2,
@@ -815,8 +819,18 @@ async def test_ephemeral_subagent_copies_skills_only_no_mcp_and_delivery_target_
                 agent_system_prompt="s",
                 agent_max_output_tokens=None,
             )
-            await _inherit_run_bindings(db, source_run=src_run, target_run_id="child-ephem-1", actor_id=2)
-            assert skills_copied == [(src_run.id, "child-ephem-1")]
+            ephem_child = await spawn_supervised_run(
+                db,
+                actor_id=2,
+                model=model,
+                session_id=sess_a,
+                parent_run_id=src_run.id,
+                thread_id=None,
+                input_text="ephem child",
+                request_key="ephem-test-key",
+                inherit_from_run=src_run,
+            )
+            assert skills_copied == [(src_run.id, ephem_child.id)]
 
             # 在另一会话中创建指向 delivery_target_session_id=sess_a 的在途子运行（达到上限 24）
             parent_b = await create_run(

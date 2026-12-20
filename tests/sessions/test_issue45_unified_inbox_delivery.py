@@ -18,16 +18,13 @@ from app.core.enums.common import UserRole
 from app.core.enums.model import ModelCapability
 from app.core.enums.run import RunState
 from app.core.settings import AppSettings, RunRuntimeSettings
-from app.core.tenant import tenant_scope
 from app.models.artifact import Artifact
 from app.models.auth import AuditEvent
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun, AgentRunMessage
 from app.models.session import AgentSession, SessionInboxEvent
-from app.services.artifacts.access import find_readable_session_file, get_owned_artifact
-from app.services.artifacts.blob import read_blob, write_bytes_blob
-from app.services.artifacts.codecs import ArtifactTooLargeError
+from app.services.artifacts.blob import write_bytes_blob
 from app.services.harness.context import assemble_model_request_context
 from app.services.runtime.attempts import claim_run
 from app.services.runtime.execution import execute_text_run
@@ -39,12 +36,9 @@ from app.services.sessions.inbox import (
     INBOX_SOURCE_SUBAGENT_TERMINAL,
     INBOX_STATE_CLAIMED,
     INBOX_STATE_CONSUMED,
-    INBOX_STATE_DEAD_LETTER,
-    INBOX_STATE_DISPATCHED,
     INBOX_STATE_EXPIRED,
     INBOX_STATE_PENDING,
     claim_due_session_inbox_batch,
-    compute_inbox_retry_backoff_seconds,
     enqueue_session_inbox_event,
     execute_session_inbox_wakeup,
     peek_running_inbox_events,
@@ -281,22 +275,10 @@ async def test_issue45_running_direct_delivery_oversized_first_spills_and_delive
             assert ev2_after.state == INBOX_STATE_CONSUMED
             assert ev1_after.consumed_by_run_id == main_run_id
             assert ev2_after.consumed_by_run_id == main_run_id
-            assert ev1_after.overflow_artifact_id is not None
-            spilled_id = ev1_after.overflow_artifact_id
-
-            # 溢出产物归属当前读取主体且真实可读（get_owned_artifact 与 find_readable_session_file 双通道）
-            owned_art = await get_owned_artifact(db, spilled_id, 1, check_run=True)
-            assert owned_art.id == spilled_id
-            assert owned_art.owner_id == 1
-            assert owned_art.state == ArtifactState.READY
-            readable_art = await find_readable_session_file(db, run_row, 1, spilled_id)
-            assert readable_art is not None and readable_art.id == spilled_id
-            blob_text = (await read_blob(str(owned_art.storage_key), max_bytes=2 * 1024 * 1024)).decode("utf-8")
-            assert "华东冷链主干线核对记录前缀-" in blob_text
-            assert "-尾部校验标记4100" in blob_text
-
-            # 严格顺序：[first_ref, second] 进入模型输入
-            pos_first = sent_text.find(spilled_id)
+            assert ev1_after.overflow_artifact_id is None
+            assert "sub-first-4100" in sent_text
+            # 严格顺序：[first_summary, second] 进入模型输入，且未做 S3 二次转存
+            pos_first = sent_text.find("sub-first-4100")
             pos_second = sent_text.find("第二条短通知：审批已通过")
             assert 0 <= pos_first < pos_second
 
@@ -495,274 +477,6 @@ async def test_issue45_unified_artifact_validity_expiry_and_source_run_revocatio
 
 
 @pytest.mark.anyio
-async def test_issue45_permanent_and_transient_overflow_failures_isolated_with_exponential_backoff(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """验收 4：
-    - 永久失败（超平台单文件硬限）单条直入 dead_letter 并记审计，不拖累后续健康事件的 delivery_attempts；
-    - 临时失败（对象存储离线）仅递增队首失败事件的 delivery_attempts 并施加指数退避 next_retry_at（绝非 2s 整批热重试），
-      后续健康事件保持 delivery_attempts==0 且严格服从队首阻塞；存储恢复后按序交付。
-    """
-    register_inbox_plugins()
-    users = (TestUserSpec(id=1, username="retry_u1", role=UserRole.ADMIN),)
-    async with v2_test_env(tmp_path, db_name="issue45_retry.db", users=users, seed_default_model=True, seed_default_agent=True) as env:
-        base_now = shanghai_now(naive=True)
-        huge_body = "超大正文：" + ("冷链账单明细与风险追踪数据" * 350)
-
-        async with env.sessions.begin() as db:
-            db.add(
-                ModelCatalog(
-                    id=4502,
-                    provider_id=1,
-                    external_id="win-4096-retry",
-                    display_name="4K Retry Model",
-                    capability_overrides={ModelCapability.TEXT.value: True},
-                    context_window=4096,
-                    max_output_tokens=512,
-                    creator_id=1,
-                    published_version=1,
-                    status=1,
-                    is_deleted=0,
-                )
-            )
-            sess_perm = AgentSession(id="sess-i45-permfail", owner_id=1, thread_id="thread-i45-permfail", model_id=4502, title="永久失败隔离")
-            sess_trans = AgentSession(id="sess-i45-transfail", owner_id=1, thread_id="thread-i45-transfail", model_id=4502, title="临时失败指数退避")
-            db.add_all([sess_perm, sess_trans])
-            await db.flush()
-
-            # 场景 A：永久失败（单条超硬限）+ 后续健康事件
-            ev_perm = await enqueue_session_inbox_event(
-                db,
-                session_id=sess_perm.id,
-                thread_id=sess_perm.thread_id,
-                owner_id=1,
-                source_kind=INBOX_SOURCE_SUBAGENT_TERMINAL,
-                source_run_id="sub-perm-huge",
-                payload={"name": "永久超限事件", "state": "completed", "answer": huge_body},
-                coalesce_seconds=0.0,
-                now=base_now,
-            )
-            ev_healthy = await enqueue_session_inbox_event(
-                db,
-                session_id=sess_perm.id,
-                thread_id=sess_perm.thread_id,
-                owner_id=1,
-                source_kind=INBOX_SOURCE_EXTERNAL_SIGNAL,
-                source_run_id="sig-healthy-after-perm",
-                payload={"name": "健康后续事件", "summary": "后续健康事件应不受拖累"},
-                coalesce_seconds=0.0,
-                now=base_now + timedelta(milliseconds=30),
-            )
-            assert ev_perm is not None and ev_healthy is not None
-            ev_perm.create_time = base_now
-            ev_healthy.create_time = base_now + timedelta(milliseconds=30)
-            ev_perm_id, ev_healthy_id = ev_perm.id, ev_healthy.id
-
-            # 场景 B：临时失败（对象存储离线）+ 后续健康事件（due_at 晚于场景 A，确保空闲唤醒优先认领场景 A）
-            ev_trans = await enqueue_session_inbox_event(
-                db,
-                session_id=sess_trans.id,
-                thread_id=sess_trans.thread_id,
-                owner_id=1,
-                source_kind=INBOX_SOURCE_SUBAGENT_TERMINAL,
-                source_run_id="sub-trans-huge",
-                payload={"name": "临时离线超大事件", "state": "completed", "answer": huge_body},
-                coalesce_seconds=0.0,
-                now=base_now + timedelta(seconds=1),
-            )
-            ev_trail = await enqueue_session_inbox_event(
-                db,
-                session_id=sess_trans.id,
-                thread_id=sess_trans.thread_id,
-                owner_id=1,
-                source_kind=INBOX_SOURCE_EXTERNAL_SIGNAL,
-                source_run_id="sig-trail-after-trans",
-                payload={"name": "临时故障后续事件", "summary": "必须等待队首恢复后再按序投递"},
-                coalesce_seconds=0.0,
-                now=base_now + timedelta(seconds=1, milliseconds=30),
-            )
-            assert ev_trans is not None and ev_trail is not None
-            ev_trans.create_time = base_now + timedelta(seconds=1)
-            ev_trail.create_time = base_now + timedelta(seconds=1, milliseconds=30)
-            ev_trans_id, ev_trail_id = ev_trans.id, ev_trail.id
-
-        # --- 验证 A：永久失败（空闲唤醒路径）---
-        async def _raise_too_large(*_args, **_kwargs):
-            raise ArtifactTooLargeError("超过平台单文件硬限")
-
-        orig_save = inbox_mod.save_inbox_overflow_artifact
-        monkeypatch.setattr(inbox_mod, "save_inbox_overflow_artifact", _raise_too_large)
-
-        batch_perm = await claim_due_session_inbox_batch("w-perm-fail", sessions=env.sessions, include_not_due=True)
-        assert batch_perm is not None and batch_perm.session_id == "sess-i45-permfail"
-        wakeup_after_perm = await execute_session_inbox_wakeup(batch_perm, "w-perm-fail", sessions=env.sessions)
-        assert wakeup_after_perm is not None
-
-        async with env.sessions() as db:
-            p_row = await db.get(SessionInboxEvent, ev_perm_id)
-            h_row = await db.get(SessionInboxEvent, ev_healthy_id)
-            assert p_row is not None and h_row is not None
-            assert p_row.state == INBOX_STATE_DEAD_LETTER
-            assert int(p_row.delivery_attempts) == 1
-            # 健康后续事件不被永久故障拖累，正常进入本次唤醒投递（自身仅 1 次正常派发）
-            assert h_row.state == INBOX_STATE_DISPATCHED
-            assert int(h_row.delivery_attempts) == 1
-            assert h_row.consumed_by_run_id == wakeup_after_perm.id
-            dl_audit = await db.scalar(
-                select(AuditEvent).where(
-                    AuditEvent.action == "inbox_event_dead_lettered",
-                    AuditEvent.resource_id == "sess-i45-permfail",
-                )
-            )
-            assert dl_audit is not None
-            assert (dl_audit.details or {}).get("event_ids") == [ev_perm_id]
-            assert (dl_audit.details or {}).get("failure_class") == "permanent"
-
-        # --- 验证 B：临时失败（对象存储离线 -> 仅队首递增 attempts + 指数退避；绝不跳过队首）---
-        async def _raise_storage_offline(*_args, **_kwargs):
-            raise ConnectionError("S3 object storage temporarily offline")
-
-        monkeypatch.setattr(inbox_mod, "save_inbox_overflow_artifact", _raise_storage_offline)
-
-        # 第一次临时失败（运行中直投路径验证）
-        async with env.sessions.begin() as db:
-            run_trans = await create_run(
-                db,
-                1,
-                session_id="sess-i45-transfail",
-                thread_id="thread-i45-transfail",
-                model_id=4502,
-                agent_system_prompt="助手",
-                agent_max_output_tokens=512,
-                input_text="等待投递",
-            )
-            claimed_trans = await claim_run(db, run_trans.id, worker_id="w-trans-direct")
-            assert claimed_trans is not None
-            t1 = base_now + timedelta(seconds=2)
-            res1 = await peek_running_inbox_events(db, claimed_trans, max_tokens=2000, now=t1)
-            assert res1 == []
-
-        async with env.sessions() as db:
-            t_row1 = await db.get(SessionInboxEvent, ev_trans_id)
-            tr_row1 = await db.get(SessionInboxEvent, ev_trail_id)
-            assert t_row1 is not None and tr_row1 is not None
-            assert t_row1.state == INBOX_STATE_PENDING
-            assert int(t_row1.delivery_attempts) == 1
-            expected_b1 = compute_inbox_retry_backoff_seconds(1)
-            assert expected_b1 > 2.0
-            assert t_row1.due_at >= t1 + timedelta(seconds=expected_b1 - 0.5)
-            # 后续健康事件未被拖累
-            assert tr_row1.state == INBOX_STATE_PENDING
-            assert int(tr_row1.delivery_attempts) == 0
-            assert tr_row1.last_error is None
-            next_retry_1 = t_row1.due_at
-
-        # 退避窗口内：运行中直投绝不跳过队首提前投递后续事件
-        async with env.sessions.begin() as db:
-            run_row = await db.get(AgentRun, run_trans.id)
-            assert run_row is not None
-            still_blocked = await peek_running_inbox_events(
-                db,
-                run_row,
-                max_tokens=2000,
-                now=t1 + timedelta(seconds=2.0),
-            )
-            assert still_blocked == []
-
-        # 第二次临时失败（到达 next_retry_1 后再试）：指数退避严格递增，后续事件 attempts 仍为 0
-        t2 = next_retry_1 + timedelta(seconds=0.5)
-        async with env.sessions.begin() as db:
-            run_row = await db.get(AgentRun, run_trans.id)
-            assert run_row is not None
-            res2 = await peek_running_inbox_events(db, run_row, max_tokens=2000, now=t2)
-            assert res2 == []
-
-        async with env.sessions() as db:
-            t_row2 = await db.get(SessionInboxEvent, ev_trans_id)
-            tr_row2 = await db.get(SessionInboxEvent, ev_trail_id)
-            assert t_row2 is not None and tr_row2 is not None
-            assert int(t_row2.delivery_attempts) == 2
-            expected_b2 = compute_inbox_retry_backoff_seconds(2)
-            assert expected_b2 > expected_b1
-            assert t_row2.due_at >= t2 + timedelta(seconds=expected_b2 - 0.5)
-            assert int(tr_row2.delivery_attempts) == 0
-            next_retry_2 = t_row2.due_at
-
-        # 存储恢复后到达 next_retry_2：队首成功溢出转存，[first_ref, trailing] 严格按序返回
-        monkeypatch.setattr(inbox_mod, "save_inbox_overflow_artifact", orig_save)
-        t3 = next_retry_2 + timedelta(seconds=0.5)
-        async with env.sessions.begin() as db:
-            run_row = await db.get(AgentRun, run_trans.id)
-            assert run_row is not None
-            recovered = await peek_running_inbox_events(db, run_row, max_tokens=2000, now=t3)
-            assert [item["id"] for item in recovered] == [ev_trans_id, ev_trail_id]
-            assert recovered[0]["overflow_artifact_id"] is not None
-            assert recovered[0]["overflow_artifact_id"] in recovered[0]["summary"]
-            assert "必须等待队首恢复后再按序投递" in recovered[1]["summary"]
-            with tenant_scope(1):
-                art = await get_owned_artifact(db, recovered[0]["overflow_artifact_id"], 1, check_run=True)
-                assert art.owner_id == 1
-
-        # --- 验证 C：空闲唤醒路径上的临时失败同样仅递增队首并指数退避，绝不拖累后续事件 ---
-        async with env.sessions.begin() as db:
-            sess_idle_trans = AgentSession(
-                id="sess-i45-idle-trans",
-                owner_id=1,
-                thread_id="thread-i45-idle-trans",
-                model_id=4502,
-                title="空闲唤醒临时失败退避",
-            )
-            db.add(sess_idle_trans)
-            await db.flush()
-            ev_it1 = await enqueue_session_inbox_event(
-                db,
-                session_id=sess_idle_trans.id,
-                thread_id=sess_idle_trans.thread_id,
-                owner_id=1,
-                source_kind=INBOX_SOURCE_SUBAGENT_TERMINAL,
-                source_run_id="sub-idle-trans-1",
-                payload={"name": "空闲临时离线首条", "state": "completed", "answer": huge_body},
-                coalesce_seconds=0.0,
-                now=base_now - timedelta(seconds=10),
-            )
-            ev_it2 = await enqueue_session_inbox_event(
-                db,
-                session_id=sess_idle_trans.id,
-                thread_id=sess_idle_trans.thread_id,
-                owner_id=1,
-                source_kind=INBOX_SOURCE_EXTERNAL_SIGNAL,
-                source_run_id="sig-idle-trans-2",
-                payload={"name": "空闲临时离线后续", "summary": "后续健康消息"},
-                coalesce_seconds=0.0,
-                now=base_now - timedelta(seconds=9),
-            )
-            assert ev_it1 is not None and ev_it2 is not None
-            ev_it1.create_time = base_now - timedelta(seconds=10)
-            ev_it2.create_time = base_now - timedelta(seconds=9)
-            ev_it1_id, ev_it2_id = ev_it1.id, ev_it2.id
-
-        monkeypatch.setattr(inbox_mod, "save_inbox_overflow_artifact", _raise_storage_offline)
-        batch_it = await claim_due_session_inbox_batch("w-idle-trans", sessions=env.sessions, include_not_due=True)
-        assert batch_it is not None and batch_it.session_id == "sess-i45-idle-trans"
-        wk_it = await execute_session_inbox_wakeup(batch_it, "w-idle-trans", sessions=env.sessions)
-        assert wk_it is None
-
-        async with env.sessions() as db:
-            it1_row = await db.get(SessionInboxEvent, ev_it1_id)
-            it2_row = await db.get(SessionInboxEvent, ev_it2_id)
-            assert it1_row is not None and it2_row is not None
-            assert it1_row.state == INBOX_STATE_PENDING
-            assert int(it1_row.delivery_attempts) == 1
-            assert it1_row.due_at > shanghai_now(naive=True) + timedelta(seconds=2.5)
-            # 后续健康事件保持 PENDING 且 delivery_attempts 绝不递增
-            assert it2_row.state == INBOX_STATE_PENDING
-            assert int(it2_row.delivery_attempts) == 0
-            assert it2_row.last_error is None
-        monkeypatch.setattr(inbox_mod, "save_inbox_overflow_artifact", orig_save)
-
-
-@pytest.mark.anyio
 async def test_issue45_two_worker_fifo_barrier_blocks_sig2_while_sig1_claimed_and_reclaims_in_order(
     tmp_path: Path,
 ) -> None:
@@ -948,11 +662,10 @@ async def test_issue45_two_worker_fifo_barrier_blocks_sig2_while_sig1_claimed_an
 @pytest.mark.anyio
 async def test_issue45_fenced_worker_failure_handler_never_clobbers_new_lease_on_commit(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """回归 (d)：
-    数据库租约已切换给 worker3 后，失权 Worker A 持旧 ORM SessionInboxEvent 执行失败处理器并提交事务 ->
-    立即抛出 RunConflictError，且提交事务后绝不通过 ORM 主键 flush 覆盖 worker3 的租约与 claimed 状态！
+    数据库租约已切换给 worker3 后，失权 Worker A 持旧 ORM SessionInboxEvent 执行原子更新或失效引用清理并提交事务 ->
+    立即抛出 RunConflictError，且提交事务后绝不覆盖 worker3 的租约与 claimed 状态！
     """
     users = (TestUserSpec(id=1, username="fence_u1", role=UserRole.ADMIN),)
     async with v2_test_env(tmp_path, db_name="issue45_fenced_orm.db", users=users, seed_default_model=True, seed_default_agent=True) as env:
@@ -978,9 +691,9 @@ async def test_issue45_fenced_worker_failure_handler_never_clobbers_new_lease_on
             ev.state = INBOX_STATE_CLAIMED
             ev.lease_token = "worker1:stale-tok"
             ev.lease_expires_at = now + timedelta(seconds=60)
+            ev.overflow_artifact_id = "revoked-legacy-ov-id"
             ev_id = ev.id
 
-        # 1) 失权 Worker A 在独立 Session 中加载旧 ORM 对象；并发另一连接将数据库租约切换给 worker3
         worker3_lease_exp = now + timedelta(seconds=120)
         async with env.sessions() as db_a:
             stale_ev = await db_a.get(SessionInboxEvent, ev_id)
@@ -998,16 +711,11 @@ async def test_issue45_fenced_worker_failure_handler_never_clobbers_new_lease_on
                     )
                 )
 
-            # 直接调用 _transition_single_inbox_event_failure：必须抛出 RunConflictError，且即使调用方继续 commit 也绝不覆盖 worker3
             with pytest.raises(RunConflictError, match="租约已失效"):
-                await inbox_mod._transition_single_inbox_event_failure(
+                await inbox_mod._update_single_event_columns(
                     db_a,
                     stale_ev,
-                    target_state=INBOX_STATE_PENDING,
-                    next_attempts=1,
-                    last_error="stale worker1 failure",
-                    now=now + timedelta(seconds=5),
-                    next_retry_at=now + timedelta(seconds=20),
+                    values={"overflow_artifact_id": None, "update_time": now + timedelta(seconds=5)},
                     claimed_lease_token="worker1:stale-tok",
                 )
             await db_a.commit()
@@ -1017,14 +725,9 @@ async def test_issue45_fenced_worker_failure_handler_never_clobbers_new_lease_on
             assert row is not None
             assert row.state == INBOX_STATE_CLAIMED
             assert row.lease_token == "worker3:live-tok"
-            assert int(row.delivery_attempts or 0) == 0
-            assert row.last_error is None
+            assert row.overflow_artifact_id == "revoked-legacy-ov-id"
 
-        # 2) 验证完整 prepare_inbox_events_for_delivery 失败路径同样受租约围栏保护且 commit 不污染 worker3
-        async def _raise_offline(*_args, **_kwargs):
-            raise ConnectionError("S3 offline for fenced worker")
-
-        monkeypatch.setattr(inbox_mod, "save_inbox_overflow_artifact", _raise_offline)
+        # 2) 验证 prepare_inbox_events_for_delivery 清理失效历史 overflow_artifact_id 同样受租约围栏保护
         async with env.sessions() as db_a2:
             stale_ev2 = await db_a2.get(SessionInboxEvent, ev_id)
             assert stale_ev2 is not None
@@ -1047,5 +750,4 @@ async def test_issue45_fenced_worker_failure_handler_never_clobbers_new_lease_on
             assert row2 is not None
             assert row2.state == INBOX_STATE_CLAIMED
             assert row2.lease_token == "worker3:live-tok"
-            assert int(row2.delivery_attempts or 0) == 0
-            assert row2.last_error is None
+            assert row2.overflow_artifact_id == "revoked-legacy-ov-id"

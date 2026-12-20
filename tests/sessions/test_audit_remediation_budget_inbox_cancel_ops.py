@@ -240,8 +240,8 @@ async def test_inbox_tiny_budget_never_consumes_without_intact_pointer(tmp_path:
                 )
                 if prep_88.ready_items:
                     item = prep_88.ready_items[0]
-                    assert item.overflow_artifact_id is not None
-                    assert f"artifact_id={item.overflow_artifact_id}" in item.summary_text
+                    assert item.overflow_artifact_id is None
+                    assert f"event_id={ev.id}" in item.summary_text or "供应商报价核实" in item.summary_text
                 else:
                     assert len(prep_88.deferred_events) == 1
                     assert prep_88.deferred_events[0].id == ev.id

@@ -9,7 +9,8 @@ from functools import lru_cache
 from hashlib import sha256
 import json
 import re
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
+from uuid import uuid4
 
 import jsonschema
 from pydantic import BaseModel, ConfigDict, Field, create_model, model_validator
@@ -32,23 +33,29 @@ from app.core.enums.run import (
     RunTriggerSource,
 )
 from app.core.enums.tool import BuiltinCapability, RecoveryPolicy, ToolActionDomain, ToolEffect
-from app.core.settings import RunRuntimeSettings
+from app.core.settings import McpSettings, RunRuntimeSettings
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.run import AgentRun, AgentRunEvent
+from app.models.session import AgentSession
+from app.schemas.task_list import summarize_task_list_progress
+from app.services.agents.service import format_specialist_roster_line, normalize_delegation_card
 from app.services.artifacts.access import load_accessible_artifacts_by_ids
 from app.services.artifacts.codecs import ArtifactError
 from app.services.artifacts.context import uploaded_artifacts
 from app.services.runtime.lifecycle import (
     TERMINAL_STATES,
     PostCommitSignals,
+    RootBudgetExceededError,
     RunConflictError,
     RunNotFoundError,
+    attempt_from_run,
     flush_post_commit_signals,
     pop_post_commit_signals,
     queue_run_notification,
     queue_worker_wakeup,
     request_cancel,
+    update_queued_run_by_actor,
 )
 from app.services.runtime.queries import load_run_user_message_and_attachments
 from app.services.runtime.streaming.sse import bump_blackboard_revision
@@ -61,9 +68,12 @@ from app.services.auth.authorization import (
 from app.services.tools.bindings import (
     ToolCatalogEntry,
     ToolContext,
+    ToolSourceContext,
     ToolSpec,
     build_tool_spec,
     make_native_tool,
+    resolve_run_access_tier,
+    supports_tools,
 )
 
 DELEGATE_TO_AGENT_TOOL = "delegate_to_agent"
@@ -1174,5 +1184,1038 @@ class SubagentDelegationToolSource:
                 access_tier=access_tier,
                 effect=ToolEffect.WRITE,
                 exclusive_scope=None,
+            ),
+        )
+
+
+# ── 工作区后台任务与限深 1 跳受控转交工具（合并自已删除的 workspace_tasks.py） ──
+
+WORKSPACE_TASKS_PLUGIN_NAME = "workspace_tasks"
+SPECIALIST_HANDOFF_PLUGIN_NAME = "specialist_handoff"
+
+LIST_WORKSPACE_TASKS_TOOL = "list_workspace_tasks"
+DISPATCH_WORKSPACE_TASK_TOOL = "dispatch_workspace_task"
+UPDATE_QUEUED_WORKSPACE_TASK_TOOL = "update_queued_workspace_task"
+CANCEL_WORKSPACE_TASK_TOOL = "cancel_workspace_task"
+HANDOFF_TO_AGENT_TOOL = "handoff_to_agent"
+
+WORKSPACE_TASK_PROMPT_FRAGMENT = (
+    "## 工作区任务编排工具使用指南\n"
+    f"- `{LIST_WORKSPACE_TASKS_TOOL}`：查看当前工作区（项目或协作空间）的活跃、排队、挂起与近期主任务及开放会话。\n"
+    f"- `{DISPATCH_WORKSPACE_TASK_TOOL}`：在当前工作区异步派发并行后台任务（续接已有会话传 `session_id`，新开独立并行轨道留空并填写 `topic_title`）；"
+    "派发时务必提供自包含任务简报（含目标、背景、相关文件与预期交付）。\n"
+    f"- `{UPDATE_QUEUED_WORKSPACE_TASK_TOOL}`：修改处于 `queued` 排队状态任务的指令正文（已开始执行的任务不可修改）。\n"
+    f"- `{CANCEL_WORKSPACE_TASK_TOOL}`：取消当前工作区中正在排队、运行或挂起待审批的任务（不可取消当前自身运行）。"
+)
+
+LIST_WORKSPACE_TASKS_ENTRY = ToolCatalogEntry(
+    model_name=LIST_WORKSPACE_TASKS_TOOL,
+    display_name="查看工作区任务与会话队列",
+    description="查看当前工作区（项目或协作空间）的活跃、排队、挂起与近期主任务列表及开放会话",
+    tier="system",
+)
+DISPATCH_WORKSPACE_TASK_ENTRY = ToolCatalogEntry(
+    model_name=DISPATCH_WORKSPACE_TASK_TOOL,
+    display_name="派发工作区后台任务",
+    description="在当前工作区中续接或新建独立会话并异步派发后台任务",
+    tier="system",
+)
+UPDATE_QUEUED_WORKSPACE_TASK_ENTRY = ToolCatalogEntry(
+    model_name=UPDATE_QUEUED_WORKSPACE_TASK_TOOL,
+    display_name="修改排队中的工作区任务",
+    description="修改当前工作区中尚未开始执行（queued 状态）的任务指令内容",
+    tier="system",
+)
+CANCEL_WORKSPACE_TASK_ENTRY = ToolCatalogEntry(
+    model_name=CANCEL_WORKSPACE_TASK_TOOL,
+    display_name="取消工作区任务",
+    description="取消当前工作区中正在排队、运行或等待审批的任务",
+    tier="system",
+)
+HANDOFF_TO_AGENT_ENTRY = ToolCatalogEntry(
+    model_name=HANDOFF_TO_AGENT_TOOL,
+    display_name="受控转交其他智能体",
+    description="当用户需求超出当前专职智能体职责或缺少所需工具权限时，限深 1 跳受控转交给主控助手或其他专职智能体",
+    tier="system",
+)
+
+
+class SpaceWorkspaceAdapter(Protocol):
+    """供协作空间域注册的容器适配器协议，使 sessions 域保持零 spaces 依赖。"""
+
+    async def plan_handoff_target(
+        self,
+        db: AsyncSession,
+        *,
+        space_id: str,
+        actor_id: int,
+        target_agent_id: int | None,
+        target_name: str,
+        prompt: str,
+        redis_enabled: bool = False,
+    ) -> dict[str, Any]: ...
+
+    async def dispatch_task(
+        self,
+        db: AsyncSession,
+        *,
+        space_id: str,
+        actor_id: int,
+        actor_name: str,
+        prompt: str,
+        agent_id: int | None,
+        session_id: str | None,
+        topic_title: str | None,
+        trigger_message_seq: int | None,
+        dispatched_by_run_id: str | None,
+        trigger_source: str | None = None,
+        handoff_from_run_id: str | None = None,
+        handoff_reason: str | None = None,
+        handoff_plan: dict[str, Any] | None = None,
+        attachments: Sequence[Any] = (),
+        context_artifact_ids: set[str] | None = None,
+        mcp_settings: McpSettings | None = None,
+        run_settings: RunRuntimeSettings | None = None,
+        redis_enabled: bool = False,
+        request_key: str | None = None,
+        delivery_target_session_id: str | None = None,
+    ) -> dict[str, Any]: ...
+
+    async def list_handoff_targets(
+        self,
+        db: AsyncSession,
+        *,
+        space_id: str,
+        exclude_agent_id: int | None,
+        caller_actor_id: int,
+    ) -> list[dict[str, Any]]: ...
+
+
+class _ListWorkspaceTasksArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    active_only: bool = Field(default=False, description="为 true 时仅列出未结束的活跃与排队任务")
+    limit: int = Field(default=20, ge=1, le=50, description="最多返回的任务条数")
+
+
+class _DispatchWorkspaceTaskArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    prompt: str = Field(min_length=1, max_length=16384, description="下发给目标智能体的自包含任务指令")
+    agent_id: int | None = Field(default=None, gt=0, description="目标专职智能体 ID；留空表示默认主控或群助手")
+    session_id: str | None = Field(default=None, max_length=36, description="可选：续接指定开放会话 ID；留空则新建并行会话")
+    topic_title: str | None = Field(default=None, max_length=64, description="新建会话时的简短中文标题")
+    notify_on_complete: bool = Field(
+        default=False,
+        description="为 true 时，该后台任务进入终态后自动向当前发起会话投递反应式收件箱通知唤醒主控",
+    )
+
+
+class _UpdateQueuedWorkspaceTaskArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str = Field(min_length=1, max_length=36, description="处于 queued 状态的工作区任务运行 ID")
+    input_text: str = Field(min_length=1, max_length=16384, description="修改后的任务指令正文")
+
+
+class _CancelWorkspaceTaskArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str = Field(min_length=1, max_length=36, description="要取消的工作区任务运行 ID")
+
+
+class _HandoffToAgentArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    target: str = Field(
+        min_length=1,
+        max_length=64,
+        description='目标智能体标识："coordinator"（主控/群助手）、"agent:<id>" 或纯数字 "<id>"',
+    )
+    reason: str = Field(min_length=1, max_length=512, description="转交原因说明（说明命中非职责或缺少工具/权限的具体原因）")
+    context_summary: str = Field(
+        default="",
+        max_length=4000,
+        description="可选：已核实的关键上下文、中间结论或文件线索摘要，帮助接棒智能体直接推进",
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceTaskToolDeps:
+    """由 delegation.py 注入的工作区任务与受控转交运行时依赖，保持 subagent_tools.py 零反向导入。"""
+
+    get_space_adapter: Callable[[], SpaceWorkspaceAdapter | None]
+    list_space_topic_sessions: Callable[..., Awaitable[Sequence[Any]]]
+    list_personal_handoff_targets: Callable[..., Awaitable[list[dict[str, Any]]]]
+    enforce_dispatch_depth_and_budget: Callable[..., Awaitable[None]]
+    bind_delivery_credential: Callable[..., Awaitable[None]]
+    record_dispatch_meta: Callable[..., Awaitable[None]]
+    settle_budget_action: Callable[..., Awaitable[Any]]
+    dispatch_project_task: Callable[..., Awaitable[dict[str, Any]]]
+    dispatch_personal_handoff: Callable[..., Awaitable[dict[str, Any]]]
+    transfer_pending_delivery_targets: Callable[..., Awaitable[int]]
+
+
+def _derive_workspace_task_request_key(run_id: str, *, action_id: str | None, tool_call_id: str | None = None) -> str:
+    stable_id = (action_id or "").strip() or (tool_call_id or "").strip()
+    if stable_id:
+        digest = sha256(f"{run_id}:{stable_id}".encode("utf-8")).hexdigest()[:24]
+        return f"ws_task:{run_id}:{digest}"
+    return f"ws_task:{run_id}:{uuid4().hex[:12]}"
+
+
+def _dump_json(payload: dict[str, Any]) -> str:
+    return json.dumps(payload, ensure_ascii=False)
+
+
+async def _load_agent_names_map(db: AsyncSession, agent_ids: Sequence[int | None]) -> dict[int, str]:
+    ids = sorted({int(aid) for aid in agent_ids if aid is not None})
+    if not ids:
+        return {}
+    rows = (await db.execute(select(AgentConfig.id, AgentConfig.name).where(AgentConfig.id.in_(ids)))).all()
+    return {int(row.id): row.name for row in rows}
+
+
+def _workspace_task_target_stmt(current_run: AgentRun, run_id: str):
+    if current_run.space_id is not None:
+        return select(AgentRun).where(
+            AgentRun.id == run_id,
+            AgentRun.space_id == current_run.space_id,
+            AgentRun.parent_run_id.is_(None),
+            AgentRun.is_deleted == 0,
+        )
+    if current_run.project_id is not None:
+        return select(AgentRun).where(
+            AgentRun.id == run_id,
+            AgentRun.project_id == current_run.project_id,
+            AgentRun.owner_id == current_run.owner_id,
+            AgentRun.space_id.is_(None),
+            AgentRun.parent_run_id.is_(None),
+            AgentRun.is_deleted == 0,
+        )
+    return None
+
+
+def _parse_handoff_target(raw_target: str) -> tuple[str, int | None]:
+    cleaned = raw_target.strip()
+    if cleaned.lower() == "coordinator":
+        return "coordinator", None
+    if cleaned.lower().startswith("agent:"):
+        num_str = cleaned[6:].strip()
+        if num_str.isdecimal() and int(num_str) > 0:
+            return f"agent:{int(num_str)}", int(num_str)
+    if cleaned.isdecimal() and int(cleaned) > 0:
+        return f"agent:{int(cleaned)}", int(cleaned)
+    raise ModelRetry('无效的 target 格式，请传 "coordinator"、"agent:<id>" 或正整数 "<id>"')
+
+
+def _format_handoff_prompt(*, source_agent_name: str, reason: str, context_summary: str, original_user_message: str) -> str:
+    parts = [
+        f"[受控转交接棒说明] 本轮请求由专职智能体「{source_agent_name}」受控转交给你处理。",
+        f"转交原因：{reason}",
+    ]
+    if context_summary.strip():
+        parts.append(f"上游已核实上下文摘要：\n{context_summary.strip()}")
+    header = "\n\n".join(parts)
+    rendered = f"{header}\n\n用户原始请求：\n{original_user_message}" if original_user_message else header
+    if len(rendered) > MAX_CHILD_INPUT_CHARS:
+        raise ValueError(f"受控转交完整提示词长度（{len(rendered)} 字符）超过上限（{MAX_CHILD_INPUT_CHARS} 字符），拒绝静默截断")
+    return rendered
+
+
+def _build_handoff_prompt_fragment(agent: AgentConfig, targets: Sequence[dict[str, Any]]) -> str:
+    card = normalize_delegation_card(agent.delegation_card)
+    lines = [
+        "# 专职边界与受控转交协议（handoff_to_agent）",
+        f"你当前以专职智能体「{agent.name}」身份直接应答。",
+    ]
+    if card.get("when_to_use"):
+        lines.append(f"- 你的适用场景：{card['when_to_use']}")
+    if card.get("non_goals"):
+        lines.append(f"- 你的明确非职责（non_goals）：{card['non_goals']}")
+    lines.extend(
+        [
+            "## 何时必须调用 handoff_to_agent",
+            "- 当用户诉求命中你的非职责（non_goals）、明显属于下方其他专职智能体的专业领域，或需要你当前未装备的技能/MCP 工具/权限时，严禁硬答、猜测或编造；",
+            '- 必须调用 `handoff_to_agent(target="coordinator" | "agent:<id>" | "<id>", reason="...", context_summary="...")` '
+            "将任务受控转交，调用成功后向用户简明说明已转交即可。",
+            "- 若需求属于你的职责且你具备所需能力，直接高质量完成回答，不要无故转交。",
+            "<handoff_targets>",
+        ]
+    )
+    for item in targets:
+        lines.append(
+            format_specialist_roster_line(
+                str(item.get("name") or item.get("target") or "智能体"),
+                target_ref=f"target={item['target']}",
+                description=item.get("description"),
+                delegation_card=item.get("delegation_card"),
+                skills=item.get("skills") or (),
+                mcp_tools=item.get("mcp_tools") or (),
+                tools=item.get("tools") or (),
+            )
+        )
+    lines.append("</handoff_targets>")
+    return "\n".join(lines)
+
+
+def _serialize_existing_run_payload(existing_run: AgentRun, existing_sess: AgentSession | None) -> dict[str, Any]:
+    return {
+        "run_id": existing_run.id,
+        "session_id": existing_run.session_id,
+        "thread_id": existing_run.thread_id,
+        "topic_title": existing_sess.title if existing_sess is not None else (existing_run.display_name or ""),
+        "agent_id": existing_run.agent_id,
+        "state": existing_run.state,
+        "notify_on_complete": bool(existing_run.delivery_target_session_id),
+    }
+
+
+def _existing_handoff_payload(existing_handoff: AgentRun) -> dict[str, Any]:
+    return {
+        "handed_off": True,
+        "already_created": True,
+        "run_id": existing_handoff.id,
+        "session_id": existing_handoff.session_id,
+        "thread_id": existing_handoff.thread_id,
+        "target_agent_id": existing_handoff.agent_id,
+        "state": existing_handoff.state,
+    }
+
+
+def _validate_dispatch_lease_and_epoch(
+    ctx: ToolContext,
+    current_run: AgentRun,
+    origin_session_row: AgentSession | None,
+) -> int:
+    if current_run.state != RunState.RUNNING:
+        raise ModelRetry("当前运行已取消或不再处于执行状态，已中止派发工作区任务")
+    try:
+        current_attempt = attempt_from_run(current_run)
+    except RunConflictError:
+        raise ModelRetry("当前运行执行租约已失效，已中止派发工作区任务") from None
+    if not ctx.lease_token or current_attempt.token != ctx.lease_token or int(current_run.owner_id) != int(ctx.owner_id):
+        raise ModelRetry("当前运行执行权或租约令牌不匹配，已中止派发工作区任务")
+    authorized_inv = ctx.runtime.authorized_invocation
+    if authorized_inv is not None:
+        if authorized_inv.decision.is_denied:
+            raise ModelRetry("当前工具调用授权已失效，已中止派发工作区任务")
+        if int(authorized_inv.principal.tenant_id) != current_attempt.tenant_id:
+            raise ModelRetry("当前工具调用租户主体不匹配，已中止派发工作区任务")
+        if int(authorized_inv.principal.run_owner_id) != int(current_run.owner_id):
+            raise ModelRetry("当前工具调用执行主体与运行所有者不匹配，已中止派发工作区任务")
+        if authorized_inv.action_id and ctx.runtime.action_id and authorized_inv.action_id != ctx.runtime.action_id:
+            raise ModelRetry("当前工具调用动作标识与授权凭据不匹配，已中止派发工作区任务")
+        if authorized_inv.tool_call_id and ctx.runtime.tool_call_id and authorized_inv.tool_call_id != ctx.runtime.tool_call_id:
+            raise ModelRetry("当前工具调用标识与授权凭据不匹配，已中止派发工作区任务")
+    run_cancel_epoch = max(0, int(current_run.cancel_epoch or 0))
+    if current_run.session_id is not None:
+        if origin_session_row is None or origin_session_row.is_deleted != 0:
+            raise ModelRetry("发起会话不存在或已删除，已中止派发工作区任务")
+        if max(0, int(origin_session_row.cancel_epoch or 0)) != run_cancel_epoch:
+            raise ModelRetry("当前会话已触发取消且取消世代已递增，已中止派发工作区任务")
+    return run_cancel_epoch
+
+
+def build_list_workspace_tasks_tool(context: ToolContext, *, deps: WorkspaceTaskToolDeps) -> Tool[Any]:
+    async def _run(ctx: ToolContext, args: dict[str, Any]) -> str:
+        active_only = bool(args["active_only"])
+        limit = int(args["limit"])
+        async with ctx.sessions() as db:
+            current_run = await db.get(AgentRun, ctx.run_id)
+            if current_run is None:
+                raise ModelRetry("当前运行不存在")
+
+            is_space = current_run.space_id is not None and current_run.agent_id is None
+            is_project = current_run.project_id is not None and current_run.space_id is None
+            if not (is_space or is_project):
+                raise ModelRetry("当前运行不在项目工作区或协作空间内，无法查询工作区任务")
+
+            if is_space:
+                assert current_run.space_id is not None
+                conds = [AgentRun.space_id == current_run.space_id, AgentRun.parent_run_id.is_(None), AgentRun.is_deleted == 0]
+                raw_sessions = await deps.list_space_topic_sessions(db, current_run.space_id, include_archived=False, limit=20)
+                open_sessions_data = [
+                    {
+                        "session_id": s.id,
+                        "agent_id": s.agent_id,
+                        "agent_name": "群助手" if s.agent_id is None else s.agent_id,
+                        "title": s.title,
+                        "updated_at": s.updated_at.isoformat(),
+                    }
+                    for s in raw_sessions
+                ]
+                session_agent_ids = [s.agent_id for s in raw_sessions]
+                default_label, workspace_kind = "群助手", "space"
+            else:
+                conds = [
+                    AgentRun.project_id == current_run.project_id,
+                    AgentRun.owner_id == current_run.owner_id,
+                    AgentRun.space_id.is_(None),
+                    AgentRun.parent_run_id.is_(None),
+                    AgentRun.is_deleted == 0,
+                ]
+                proj_sessions = list(
+                    (
+                        await db.scalars(
+                            select(AgentSession)
+                            .where(
+                                AgentSession.project_id == current_run.project_id,
+                                AgentSession.owner_id == current_run.owner_id,
+                                AgentSession.space_id.is_(None),
+                                AgentSession.is_deleted == 0,
+                                AgentSession.archived.is_(False),
+                                AgentSession.automation_id.is_(None),
+                            )
+                            .order_by(AgentSession.update_time.desc(), AgentSession.id.desc())
+                            .limit(20)
+                        )
+                    ).all()
+                )
+                open_sessions_data = [
+                    {
+                        "session_id": s.id,
+                        "agent_id": s.agent_id,
+                        "agent_name": "默认主控" if s.agent_id is None else s.agent_id,
+                        "title": s.title,
+                        "updated_at": (s.update_time or s.create_time).isoformat(),
+                    }
+                    for s in proj_sessions
+                ]
+                session_agent_ids = [s.agent_id for s in proj_sessions]
+                default_label, workspace_kind = "默认主控", "project"
+            if active_only:
+                conds.append(AgentRun.state.not_in(TERMINAL_STATES))
+            runs = list((await db.scalars(select(AgentRun).where(*conds).order_by(AgentRun.create_time.desc(), AgentRun.id.desc()).limit(limit))).all())
+            agent_names = await _load_agent_names_map(db, [*(r.agent_id for r in runs), *session_agent_ids])
+            return _dump_json(
+                {
+                    "workspace_kind": workspace_kind,
+                    "tasks": [
+                        {
+                            "run_id": r.id,
+                            "session_id": r.session_id,
+                            "agent_id": r.agent_id,
+                            "agent_name": default_label if r.agent_id is None else agent_names.get(r.agent_id, f"智能体#{r.agent_id}"),
+                            "state": r.state,
+                            "is_current_run": r.id == ctx.run_id,
+                            "task_progress": summarize_task_list_progress(r.task_list) or None,
+                            "created_at": r.create_time.isoformat(),
+                        }
+                        for r in runs
+                    ],
+                    "open_sessions": [
+                        {
+                            **item,
+                            "agent_name": (
+                                default_label if item["agent_id"] is None else agent_names.get(item["agent_id"], f"智能体#{item['agent_id']}")
+                            ),
+                        }
+                        for item in open_sessions_data
+                    ],
+                }
+            )
+
+    return make_native_tool(
+        name=LIST_WORKSPACE_TASKS_ENTRY.model_name,
+        description=LIST_WORKSPACE_TASKS_ENTRY.description,
+        handler=_run,
+        args_model=_ListWorkspaceTasksArgs,
+        base_context=context,
+    )
+
+
+def build_dispatch_workspace_task_tool(context: ToolContext, *, deps: WorkspaceTaskToolDeps) -> Tool[Any]:
+    async def _run(ctx: ToolContext, args: dict[str, Any]) -> str:
+        prompt: str = str(args["prompt"]).strip()
+        target_agent_id: int | None = args["agent_id"]
+        explicit_session_id: str | None = (args["session_id"] or "").strip() or None
+        topic_title: str | None = (args["topic_title"] or "").strip() or None
+        notify_on_complete: bool = bool(args.get("notify_on_complete", False))
+        redis_enabled = bool(ctx.settings.run.redis_enabled) if ctx.settings is not None else False
+        signals = PostCommitSignals()
+        task_request_key = _derive_workspace_task_request_key(
+            ctx.run_id,
+            action_id=ctx.runtime.action_id,
+            tool_call_id=ctx.runtime.tool_call_id or ctx.active_call_id,
+        )
+        has_deterministic_key = bool((ctx.runtime.action_id or "").strip() or (ctx.runtime.tool_call_id or "").strip() or (ctx.active_call_id or "").strip())
+
+        async with ctx.sessions.begin() as db:
+            # 严格遵守全局锁序 SESSION -> RUN：先锁发起会话再锁当前运行
+            peeked_session_id = await db.scalar(select(AgentRun.session_id).where(AgentRun.id == ctx.run_id, AgentRun.is_deleted == 0))
+            origin_session_row: AgentSession | None = None
+            if peeked_session_id is not None:
+                origin_session_row = await db.scalar(
+                    select(AgentSession)
+                    .where(AgentSession.id == peeked_session_id, AgentSession.is_deleted == 0)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            current_run = await db.scalar(
+                select(AgentRun).where(AgentRun.id == ctx.run_id, AgentRun.is_deleted == 0).with_for_update().execution_options(populate_existing=True)
+            )
+            if current_run is None:
+                raise ModelRetry("当前运行不存在")
+            if current_run.session_id is not None and (origin_session_row is None or origin_session_row.id != current_run.session_id):
+                origin_session_row = await db.scalar(
+                    select(AgentSession)
+                    .where(AgentSession.id == current_run.session_id, AgentSession.is_deleted == 0)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+
+            origin_cancel_epoch = _validate_dispatch_lease_and_epoch(ctx, current_run, origin_session_row)
+            origin_session_id = current_run.session_id if (notify_on_complete and current_run.session_id) else None
+            budget_action_id = f"workspace_task:{task_request_key}"
+
+            if current_run.space_id is not None and current_run.agent_id is None:
+                adapter = deps.get_space_adapter()
+                if adapter is None:
+                    raise ModelRetry("协作空间工作区适配器未就绪，无法派发空间任务")
+                actor_id = int(current_run.triggered_by_user_id or current_run.owner_id)
+                existing_space_run = (
+                    await db.scalar(
+                        select(AgentRun).where(
+                            AgentRun.owner_id == actor_id,
+                            AgentRun.request_key == task_request_key,
+                            AgentRun.space_id == current_run.space_id,
+                            AgentRun.is_deleted == 0,
+                        )
+                    )
+                    if has_deterministic_key
+                    else None
+                )
+                if existing_space_run is not None:
+                    existing_sess = await db.get(AgentSession, existing_space_run.session_id) if existing_space_run.session_id else None
+                    payload = _serialize_existing_run_payload(existing_space_run, existing_sess)
+                else:
+                    await deps.enforce_dispatch_depth_and_budget(db, ctx=ctx, current_run=current_run, budget_action_id=budget_action_id)
+                    actor = await db.get(Admin, actor_id)
+                    actor_name = ((actor.nickname or actor.username) if actor is not None else None) or f"用户#{actor_id}"
+                    try:
+                        result = await adapter.dispatch_task(
+                            db,
+                            space_id=current_run.space_id,
+                            actor_id=actor_id,
+                            actor_name=actor_name,
+                            prompt=prompt,
+                            agent_id=target_agent_id,
+                            session_id=explicit_session_id,
+                            topic_title=topic_title,
+                            trigger_message_seq=current_run.trigger_message_seq,
+                            dispatched_by_run_id=ctx.run_id,
+                            trigger_source=(
+                                RunTriggerSource.AMBIENT.value if current_run.trigger_source == RunTriggerSource.AMBIENT.value else None
+                            ),
+                            mcp_settings=ctx.settings.mcp if ctx.settings is not None else None,
+                            run_settings=ctx.settings.run if ctx.settings is not None else None,
+                            redis_enabled=redis_enabled,
+                            request_key=task_request_key,
+                            delivery_target_session_id=origin_session_id,
+                        )
+                    except CustomException as exc:
+                        raise ModelRetry(str(exc.detail)) from None
+                    spawned_id = str(result.get("run_id") or "").strip()
+                    if spawned_id:
+                        if origin_session_id is not None:
+                            await deps.bind_delivery_credential(
+                                db,
+                                spawned_run_id=spawned_id,
+                                origin_session_id=origin_session_id,
+                                origin_cancel_epoch=origin_cancel_epoch,
+                                dispatched_by_run_id=ctx.run_id,
+                            )
+                        else:
+                            await deps.record_dispatch_meta(db, spawned_run_id=spawned_id, dispatched_by_run_id=ctx.run_id)
+                    await deps.settle_budget_action(db, run_id=current_run.id, action_id=budget_action_id, actual_units=1, unknown=False)
+                    payload = {**result, "notify_on_complete": notify_on_complete}
+                signals = pop_post_commit_signals(db)
+            elif current_run.project_id is not None and current_run.space_id is None:
+                owner_id = current_run.owner_id
+                existing_proj_run = (
+                    await db.scalar(
+                        select(AgentRun).where(
+                            AgentRun.owner_id == owner_id,
+                            AgentRun.request_key == task_request_key,
+                            AgentRun.project_id == current_run.project_id,
+                            AgentRun.space_id.is_(None),
+                            AgentRun.is_deleted == 0,
+                        )
+                    )
+                    if has_deterministic_key
+                    else None
+                )
+                if existing_proj_run is not None:
+                    existing_sess = await db.get(AgentSession, existing_proj_run.session_id) if existing_proj_run.session_id else None
+                    payload = _serialize_existing_run_payload(existing_proj_run, existing_sess)
+                else:
+                    await deps.enforce_dispatch_depth_and_budget(db, ctx=ctx, current_run=current_run, budget_action_id=budget_action_id)
+                    payload = await deps.dispatch_project_task(
+                        db,
+                        ctx=ctx,
+                        current_run=current_run,
+                        prompt=prompt,
+                        target_agent_id=target_agent_id,
+                        explicit_session_id=explicit_session_id,
+                        topic_title=topic_title,
+                        task_request_key=task_request_key,
+                        budget_action_id=budget_action_id,
+                        origin_session_id=origin_session_id,
+                        origin_cancel_epoch=origin_cancel_epoch,
+                        notify_on_complete=notify_on_complete,
+                    )
+                signals = pop_post_commit_signals(db)
+            else:
+                raise ModelRetry("当前运行不在项目工作区或协作空间内，无法派发工作区任务")
+
+        if signals:
+            await flush_post_commit_signals(ctx.sessions, signals, redis_enabled=redis_enabled)
+        return _dump_json(payload)
+
+    return make_native_tool(
+        name=DISPATCH_WORKSPACE_TASK_ENTRY.model_name,
+        description=DISPATCH_WORKSPACE_TASK_ENTRY.description,
+        handler=_run,
+        args_model=_DispatchWorkspaceTaskArgs,
+        base_context=context,
+    )
+
+
+def build_update_queued_workspace_task_tool(context: ToolContext) -> Tool[Any]:
+    async def _run(ctx: ToolContext, args: dict[str, Any]) -> str:
+        run_id: str = str(args["run_id"]).strip()
+        input_text: str = str(args["input_text"]).strip()
+        redis_enabled = bool(ctx.settings.run.redis_enabled) if ctx.settings is not None else False
+        signals = PostCommitSignals()
+
+        async with ctx.sessions.begin() as db:
+            current_run = await db.get(AgentRun, ctx.run_id)
+            if current_run is None:
+                raise ModelRetry("当前运行不存在")
+            stmt = _workspace_task_target_stmt(current_run, run_id)
+            if stmt is None:
+                raise ModelRetry("当前运行不在项目工作区或协作空间内")
+            target = await db.scalar(stmt)
+            if target is None:
+                raise ModelRetry(f"未在当前工作区找到任务 {run_id}")
+            actor_id = int(current_run.triggered_by_user_id or current_run.owner_id)
+            try:
+                updated = await update_queued_run_by_actor(db, target.id, actor_id, input_text=input_text)
+            except (PermissionError, RunNotFoundError, RunConflictError) as exc:
+                raise ModelRetry(str(exc)) from None
+            signals = pop_post_commit_signals(db)
+            payload = {"run_id": updated.id, "state": updated.state, "version": updated.version, "updated": True}
+
+        if signals:
+            await flush_post_commit_signals(ctx.sessions, signals, redis_enabled=redis_enabled)
+        return _dump_json(payload)
+
+    return make_native_tool(
+        name=UPDATE_QUEUED_WORKSPACE_TASK_ENTRY.model_name,
+        description=UPDATE_QUEUED_WORKSPACE_TASK_ENTRY.description,
+        handler=_run,
+        args_model=_UpdateQueuedWorkspaceTaskArgs,
+        base_context=context,
+    )
+
+
+def build_cancel_workspace_task_tool(context: ToolContext) -> Tool[Any]:
+    async def _run(ctx: ToolContext, args: dict[str, Any]) -> str:
+        run_id: str = str(args["run_id"]).strip()
+        if run_id == ctx.run_id:
+            raise ModelRetry("不能取消当前正在执行的自身任务")
+        redis_enabled = bool(ctx.settings.run.redis_enabled) if ctx.settings is not None else False
+        signals = PostCommitSignals()
+
+        async with ctx.sessions.begin() as db:
+            current_run = await db.get(AgentRun, ctx.run_id)
+            if current_run is None:
+                raise ModelRetry("当前运行不存在")
+            stmt = _workspace_task_target_stmt(current_run, run_id)
+            if stmt is None:
+                raise ModelRetry("当前运行不在项目工作区或协作空间内")
+            target = await db.scalar(stmt)
+            if target is None:
+                raise ModelRetry(f"未在当前工作区找到任务 {run_id}")
+            actor_id = int(current_run.triggered_by_user_id or current_run.owner_id)
+            try:
+                cancelled = await request_cancel(db, target.id, actor_id)
+            except (PermissionError, RunNotFoundError, RunConflictError) as exc:
+                raise ModelRetry(str(exc)) from None
+            queue_run_notification(db, cancelled.id, terminal=(cancelled.state in TERMINAL_STATES))
+            signals = pop_post_commit_signals(db)
+            payload = {"run_id": cancelled.id, "state": cancelled.state, "cancelled": True}
+
+        if signals:
+            await flush_post_commit_signals(ctx.sessions, signals, redis_enabled=redis_enabled)
+        return _dump_json(payload)
+
+    return make_native_tool(
+        name=CANCEL_WORKSPACE_TASK_ENTRY.model_name,
+        description=CANCEL_WORKSPACE_TASK_ENTRY.description,
+        handler=_run,
+        args_model=_CancelWorkspaceTaskArgs,
+        base_context=context,
+    )
+
+
+def build_handoff_to_agent_tool(context: ToolContext, *, deps: WorkspaceTaskToolDeps) -> Tool[Any]:
+    async def _run(ctx: ToolContext, args: dict[str, Any]) -> str:
+        raw_target = str(args["target"]).strip()
+        reason = str(args["reason"]).strip()[:512]
+        context_summary = str(args.get("context_summary") or "").strip()
+        normalized_target, parsed_agent_id = _parse_handoff_target(raw_target)
+        redis_enabled = bool(ctx.settings.run.redis_enabled) if ctx.settings is not None else False
+        signals = PostCommitSignals()
+
+        matched: dict[str, Any] | None = None
+        handoff_plan: dict[str, Any] | None = None
+        art_ids: list[str] = []
+        ctx_ids: set[str] = set()
+        handoff_prompt = ""
+
+        # Phase 1: 无锁只读预检与外部空间路由决策（持有 AgentRun FOR UPDATE 期间不做外部 LLM HTTP I/O）
+        async with ctx.sessions() as ro_db:
+            ro_run = await ro_db.get(AgentRun, ctx.run_id)
+            if (
+                ro_run is None
+                or ro_run.state != RunState.RUNNING
+                or ro_run.lease_token != ctx.lease_token
+                or ro_run.parent_run_id is not None
+                or ro_run.agent_id is None
+            ):
+                raise ModelRetry("当前运行状态已失效，无法发起受控转交")
+            if ro_run.handoff_from_run_id is not None:
+                raise ModelRetry("受控转交严格限制为 1 跳，接棒运行不允许再次转交")
+            if parsed_agent_id is not None and parsed_agent_id == ro_run.agent_id:
+                raise ModelRetry("不能将任务转交给当前正在执行的智能体自身")
+
+            existing_handoff = await ro_db.scalar(select(AgentRun).where(AgentRun.handoff_from_run_id == ro_run.id, AgentRun.is_deleted == 0))
+            if existing_handoff is not None:
+                return _dump_json(_existing_handoff_payload(existing_handoff))
+
+            source_agent = await ro_db.get(AgentConfig, ro_run.agent_id)
+            if source_agent is None or source_agent.is_system_default:
+                raise ModelRetry("仅直达专职智能体允许发起受控转交")
+
+            orig_msg, orig_atts = await load_run_user_message_and_attachments(ro_db, ro_run.id)
+            art_ids = [a.artifact_id for a in orig_atts]
+            ctx_ids = {a.artifact_id for a in orig_atts if a.included_in_context}
+            handoff_prompt = _format_handoff_prompt(
+                source_agent_name=source_agent.name,
+                reason=reason,
+                context_summary=context_summary,
+                original_user_message=orig_msg.content if orig_msg is not None else "",
+            )
+
+            if ro_run.space_id is not None:
+                adapter = deps.get_space_adapter()
+                if adapter is None:
+                    raise ModelRetry("协作空间工作区适配器未就绪，无法发起空间受控转交")
+                actor_id = int(ro_run.triggered_by_user_id or ro_run.owner_id)
+                allowed_targets = await adapter.list_handoff_targets(
+                    ro_db,
+                    space_id=ro_run.space_id,
+                    exclude_agent_id=ro_run.agent_id,
+                    caller_actor_id=actor_id,
+                )
+                matched = next(
+                    (
+                        item
+                        for item in allowed_targets
+                        if item.get("target") == normalized_target
+                        or (parsed_agent_id is not None and item.get("agent_id") == parsed_agent_id)
+                    ),
+                    None,
+                )
+                if matched is None:
+                    raise ModelRetry(f"目标 {raw_target} 不在当前协作空间的可转交清单中或不可用")
+                try:
+                    handoff_plan = await adapter.plan_handoff_target(
+                        ro_db,
+                        space_id=ro_run.space_id,
+                        actor_id=actor_id,
+                        target_agent_id=matched.get("agent_id"),
+                        target_name=str(matched.get("name") or ""),
+                        prompt=handoff_prompt,
+                        redis_enabled=redis_enabled,
+                    )
+                except CustomException as exc:
+                    raise ModelRetry(str(exc.detail)) from None
+
+        # Phase 2: 毫秒级短写事务
+        async with ctx.sessions.begin() as db:
+            current_run = await db.scalar(select(AgentRun).where(AgentRun.id == ctx.run_id).with_for_update())
+            if (
+                current_run is None
+                or current_run.state != RunState.RUNNING
+                or current_run.lease_token != ctx.lease_token
+                or current_run.parent_run_id is not None
+                or current_run.agent_id is None
+            ):
+                raise ModelRetry("当前运行状态已失效，无法发起受控转交")
+            if current_run.handoff_from_run_id is not None:
+                raise ModelRetry("受控转交严格限制为 1 跳，接棒运行不允许再次转交")
+            if parsed_agent_id is not None and parsed_agent_id == current_run.agent_id:
+                raise ModelRetry("不能将任务转交给当前正在执行的智能体自身")
+
+            existing_handoff = await db.scalar(select(AgentRun).where(AgentRun.handoff_from_run_id == current_run.id, AgentRun.is_deleted == 0))
+            if existing_handoff is not None:
+                return _dump_json(_existing_handoff_payload(existing_handoff))
+
+            if current_run.space_id is not None:
+                adapter = deps.get_space_adapter()
+                if adapter is None:
+                    raise ModelRetry("协作空间工作区适配器未就绪，无法发起空间受控转交")
+                assert matched is not None
+                actor_id = int(current_run.triggered_by_user_id or current_run.owner_id)
+                actor = await db.get(Admin, actor_id)
+                actor_name = ((actor.nickname or actor.username) if actor is not None else None) or f"用户#{actor_id}"
+                try:
+                    loaded_arts = await load_accessible_artifacts_by_ids(db, actor_id, art_ids) if art_ids else []
+                except (CustomException, ArtifactError) as exc:
+                    raise ModelRetry(str(exc.detail if isinstance(exc, CustomException) else exc)) from None
+                try:
+                    dispatched = await adapter.dispatch_task(
+                        db,
+                        space_id=current_run.space_id,
+                        actor_id=actor_id,
+                        actor_name=actor_name,
+                        prompt=handoff_prompt,
+                        agent_id=matched.get("agent_id"),
+                        session_id=None,
+                        topic_title=None,
+                        trigger_message_seq=current_run.trigger_message_seq,
+                        dispatched_by_run_id=current_run.id,
+                        trigger_source=(RunTriggerSource.AMBIENT.value if current_run.trigger_source == RunTriggerSource.AMBIENT.value else None),
+                        handoff_from_run_id=current_run.id,
+                        handoff_reason=reason,
+                        handoff_plan=handoff_plan,
+                        attachments=loaded_arts,
+                        context_artifact_ids=ctx_ids,
+                        mcp_settings=ctx.settings.mcp if ctx.settings is not None else None,
+                        run_settings=ctx.settings.run if ctx.settings is not None else None,
+                        redis_enabled=redis_enabled,
+                    )
+                except CustomException as exc:
+                    raise ModelRetry(str(exc.detail)) from None
+                if isinstance(dispatched.get("session_id"), str) and dispatched["session_id"]:
+                    try:
+                        await deps.transfer_pending_delivery_targets(
+                            db,
+                            source_run_id=current_run.id,
+                            target_session_id=str(dispatched["session_id"]),
+                            target_thread_id=str(dispatched["thread_id"]) if isinstance(dispatched.get("thread_id"), str) else None,
+                            target_run_id=str(dispatched["run_id"]) if isinstance(dispatched.get("run_id"), str) else None,
+                        )
+                    except RootBudgetExceededError as exc:
+                        raise ModelRetry(f"目标根任务配额不足，已拒绝受控转交：{exc}") from None
+                signals = pop_post_commit_signals(db)
+                payload = {
+                    "handed_off": True,
+                    "target": matched.get("target"),
+                    "target_agent_id": dispatched.get("agent_id"),
+                    "target_agent_name": matched.get("name"),
+                    "run_id": dispatched.get("run_id"),
+                    "session_id": dispatched.get("session_id"),
+                    "thread_id": dispatched.get("thread_id"),
+                    "state": dispatched.get("state"),
+                }
+            else:
+                payload = await deps.dispatch_personal_handoff(
+                    db,
+                    ctx=ctx,
+                    current_run=current_run,
+                    normalized_target=normalized_target,
+                    parsed_agent_id=parsed_agent_id,
+                    reason=reason,
+                    handoff_prompt=handoff_prompt,
+                    art_ids=art_ids,
+                    ctx_ids=ctx_ids,
+                )
+                signals = pop_post_commit_signals(db)
+
+        if signals:
+            await flush_post_commit_signals(ctx.sessions, signals, redis_enabled=redis_enabled)
+        return _dump_json(payload)
+
+    return make_native_tool(
+        name=HANDOFF_TO_AGENT_ENTRY.model_name,
+        description=HANDOFF_TO_AGENT_ENTRY.description,
+        handler=_run,
+        args_model=_HandoffToAgentArgs,
+        base_context=context,
+    )
+
+
+class SubagentWorkspaceTaskToolSource:
+    """容器无关的工作区任务编排工具源（单人项目工作区主运行 & 协作空间内置群助手）。"""
+
+    catalog_entries: tuple[ToolCatalogEntry, ...] = (
+        LIST_WORKSPACE_TASKS_ENTRY,
+        DISPATCH_WORKSPACE_TASK_ENTRY,
+        UPDATE_QUEUED_WORKSPACE_TASK_ENTRY,
+        CANCEL_WORKSPACE_TASK_ENTRY,
+    )
+
+    def __init__(self, deps: WorkspaceTaskToolDeps) -> None:
+        self._deps = deps
+
+    async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
+        if not supports_tools(context.model) or run.parent_run_id is not None or run.automation_id is not None:
+            return ()
+        is_project_main = run.project_id is not None and run.space_id is None
+        is_space_assistant = run.space_id is not None and run.agent_id is None
+        if not (is_project_main or is_space_assistant):
+            return ()
+
+        effective_tier = context.access_tier if context.access_tier is not None else await resolve_run_access_tier(db, run)
+        resource_id = run.space_id or run.project_id or run.id
+        deps = self._deps
+        return (
+            build_tool_spec(
+                ToolDefinition(
+                    name=LIST_WORKSPACE_TASKS_ENTRY.model_name,
+                    effect=ToolEffect.READ,
+                    recovery=RecoveryPolicy.SAFE,
+                    call_kind=RunCallKind.TOOL,
+                    display_name=LIST_WORKSPACE_TASKS_ENTRY.display_name,
+                    prompt_fragment=WORKSPACE_TASK_PROMPT_FRAGMENT,
+                    prompt_group="workspace_tasks",
+                    action_domain=ToolActionDomain.PERSISTENT_ACTION,
+                ),
+                factory=lambda tc: build_list_workspace_tasks_tool(tc, deps=deps),
+                enabled=lambda current: current.id == run.id,
+                run=run,
+                facts=context.policy_facts,
+                access_tier=effective_tier,
+                resource_type="workspace_task",
+                resource_id=resource_id,
+            ),
+            build_tool_spec(
+                ToolDefinition(
+                    name=DISPATCH_WORKSPACE_TASK_ENTRY.model_name,
+                    effect=ToolEffect.WRITE,
+                    recovery=RecoveryPolicy.MANUAL,
+                    call_kind=RunCallKind.TOOL,
+                    display_name=DISPATCH_WORKSPACE_TASK_ENTRY.display_name,
+                    action_domain=ToolActionDomain.ORCHESTRATION_DISPATCH,
+                    default_requires_approval=False,
+                ),
+                factory=lambda tc: build_dispatch_workspace_task_tool(tc, deps=deps),
+                enabled=lambda current: current.id == run.id,
+                run=run,
+                facts=context.policy_facts,
+                access_tier=effective_tier,
+                resource_type="workspace_task",
+                resource_id=resource_id,
+            ),
+            build_tool_spec(
+                ToolDefinition(
+                    name=UPDATE_QUEUED_WORKSPACE_TASK_ENTRY.model_name,
+                    effect=ToolEffect.WRITE,
+                    recovery=RecoveryPolicy.MANUAL,
+                    call_kind=RunCallKind.TOOL,
+                    display_name=UPDATE_QUEUED_WORKSPACE_TASK_ENTRY.display_name,
+                    action_domain=ToolActionDomain.PERSISTENT_ACTION,
+                    default_requires_approval=False,
+                ),
+                factory=build_update_queued_workspace_task_tool,
+                enabled=lambda current: current.id == run.id,
+                run=run,
+                facts=context.policy_facts,
+                access_tier=effective_tier,
+                resource_type="workspace_task",
+                resource_id=resource_id,
+            ),
+            build_tool_spec(
+                ToolDefinition(
+                    name=CANCEL_WORKSPACE_TASK_ENTRY.model_name,
+                    effect=ToolEffect.WRITE,
+                    recovery=RecoveryPolicy.MANUAL,
+                    call_kind=RunCallKind.TOOL,
+                    display_name=CANCEL_WORKSPACE_TASK_ENTRY.display_name,
+                    action_domain=ToolActionDomain.PERSISTENT_ACTION,
+                    default_requires_approval=False,
+                ),
+                factory=build_cancel_workspace_task_tool,
+                enabled=lambda current: current.id == run.id,
+                run=run,
+                facts=context.policy_facts,
+                access_tier=effective_tier,
+                resource_type="workspace_task",
+                resource_id=resource_id,
+            ),
+        )
+
+
+class SubagentHandoffToolSource:
+    """直达专职主运行的限深 1 跳受控转交工具源。"""
+
+    catalog_entries: tuple[ToolCatalogEntry, ...] = (HANDOFF_TO_AGENT_ENTRY,)
+
+    def __init__(self, deps: WorkspaceTaskToolDeps) -> None:
+        self._deps = deps
+
+    async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
+        if (
+            not supports_tools(context.model)
+            or run.agent_id is None
+            or run.parent_run_id is not None
+            or run.automation_id is not None
+            or run.handoff_from_run_id is not None
+        ):
+            return ()
+        agent = await db.get(AgentConfig, run.agent_id)
+        if agent is None or agent.is_deleted != 0 or agent.is_system_default:
+            return ()
+
+        if run.space_id is not None:
+            adapter = self._deps.get_space_adapter()
+            if adapter is None:
+                return ()
+            actor_id = int(run.triggered_by_user_id or run.owner_id)
+            targets = await adapter.list_handoff_targets(
+                db,
+                space_id=run.space_id,
+                exclude_agent_id=run.agent_id,
+                caller_actor_id=actor_id,
+            )
+        else:
+            targets = await self._deps.list_personal_handoff_targets(
+                db,
+                owner_id=run.owner_id,
+                exclude_agent_id=run.agent_id,
+            )
+        if not targets:
+            return ()
+
+        effective_tier = context.access_tier if context.access_tier is not None else await resolve_run_access_tier(db, run)
+        fragment = _build_handoff_prompt_fragment(agent, targets)
+        deps = self._deps
+        return (
+            build_tool_spec(
+                ToolDefinition(
+                    name=HANDOFF_TO_AGENT_ENTRY.model_name,
+                    effect=ToolEffect.WRITE,
+                    recovery=RecoveryPolicy.IDEMPOTENT,
+                    call_kind=RunCallKind.TOOL,
+                    display_name=HANDOFF_TO_AGENT_ENTRY.display_name,
+                    prompt_fragment=fragment,
+                    prompt_group="handoff",
+                    consumes_tool_budget=False,
+                    uses_execution_slot=False,
+                    exclusive_scope="turn",
+                    action_domain=ToolActionDomain.PERSISTENT_ACTION,
+                    default_requires_approval=False,
+                ),
+                factory=lambda tc: build_handoff_to_agent_tool(tc, deps=deps),
+                enabled=lambda current: current.id == run.id,
+                run=run,
+                facts=context.policy_facts,
+                access_tier=effective_tier,
+                resource_type="agent",
+                resource_id=str(run.agent_id or ""),
             ),
         )

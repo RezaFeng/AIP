@@ -38,10 +38,7 @@ from app.models.session import AgentSession, SessionInboxEvent
 from app.services.agents.service import (
     can_invoke_agent,
     ensure_user_default_agent,
-    extract_published_agent_mcp_connections,
-    extract_published_agent_skill_ids,
     project_agent_for_consumer,
-    render_agent_prompt,
     resolve_direct_agent_workspace_mode,
 )
 from app.services.artifacts.access import (
@@ -50,15 +47,7 @@ from app.services.artifacts.access import (
     get_owned_artifact,
     load_owned_ready_artifacts_map,
 )
-from app.services.artifacts.codecs import (
-    ArtifactNotFoundError,
-    ArtifactQuotaExceededError,
-    ArtifactTooLargeError,
-    ArtifactUnsupportedMediaError,
-    ArtifactValidationError,
-)
-from app.services.artifacts.context import link_existing_artifacts_to_run_message
-from app.services.artifacts.store import save_inbox_overflow_artifact
+from app.services.artifacts.codecs import ArtifactNotFoundError
 from app.services.auth.identity import audit as record_audit_event
 from app.services.automations.service import get_owned_automation, get_space_automation_record
 from app.services.harness.context import assemble_model_request_context, compute_l1_goal_token_budget
@@ -75,17 +64,20 @@ from app.services.runtime.lifecycle import (
     TERMINAL_STATES,
     PostCommitSignals,
     RunConflictError,
-    create_run,
     flush_post_commit_signals,
     pop_post_commit_signals,
     queue_blackboard_revision,
-    queue_run_notification,
     queue_worker_wakeup,
 )
 from app.services.runtime.streaming.sse import bump_blackboard_revision
-from app.services.sessions.service import effective_session_model, is_delegated_subagent_run, validate_session_model
-from app.services.skills.bindings import list_authorized_agent_skill_summaries, snapshot_run_skills
-from app.services.tools.bindings import snapshot_run_tools
+from app.services.sessions.service import (
+    effective_session_model,
+    format_agent_frozen_prompt,
+    is_delegated_subagent_run,
+    spawn_supervised_run,
+    validate_session_model,
+)
+from app.services.skills.bindings import list_authorized_agent_skill_summaries
 
 SESSION_INBOX_WAKEUP_REASON = "session_inbox_due"
 INBOX_PLUGIN_NAME = "sessions_inbox"
@@ -107,8 +99,6 @@ INBOX_SOURCE_EXTERNAL_SIGNAL = "external_signal"
 INBOX_DEFAULT_COALESCE_SECONDS = 2.5
 INBOX_CLAIM_LEASE_SECONDS = WorkerSettings().job_lease_seconds
 INBOX_MAX_BATCH_SIZE = 50
-INBOX_TRANSIENT_BACKOFF_BASE_SECONDS = 5.0
-INBOX_TRANSIENT_BACKOFF_MAX_SECONDS = 300.0
 
 _REVOKED_SOURCE_RUN_PAYLOAD_KEYS = frozenset(
     {
@@ -180,7 +170,7 @@ class SessionInboxBatchClaim:
 
 @dataclass(frozen=True, slots=True)
 class PreparedInboxDeliveryItem:
-    """经统一权限核验、超大转存与紧凑化后的单条待投递收件箱事件。"""
+    """经统一权限核验与有界摘要格式化后的单条待投递收件箱事件。"""
 
     event: SessionInboxEvent
     sanitized_payload: dict[str, Any]
@@ -201,22 +191,6 @@ class InboxDeliveryPreparationResult:
     transient_next_retry_at: datetime | None
     redacted_artifact_ids: frozenset[str]
     revoked_source_run_ids: frozenset[str]
-
-
-def compute_inbox_retry_backoff_seconds(attempt: int) -> float:
-    """对收件箱临时故障施加有界指数退避（1 -> 5s, 2 -> 10s, 3 -> 20s, 上限 300s）。"""
-    return min(
-        INBOX_TRANSIENT_BACKOFF_MAX_SECONDS,
-        float(INBOX_TRANSIENT_BACKOFF_BASE_SECONDS * (2 ** (max(1, int(attempt)) - 1))),
-    )
-
-
-def _is_permanent_overflow_failure(exc: Exception) -> bool:
-    if isinstance(exc, (ArtifactTooLargeError, ArtifactUnsupportedMediaError)):
-        return True
-    if isinstance(exc, ArtifactQuotaExceededError):
-        return False
-    return isinstance(exc, (ArtifactValidationError, ValueError))
 
 
 def _build_inbox_lease_token(worker_id: str) -> str:
@@ -635,7 +609,7 @@ def _format_compact_oversized_event_block(
     overflow_artifact_id_override: str | None = None,
     has_overflow_override: bool = False,
 ) -> str | None:
-    """首条事件超预算时生成携带完整 `artifact_id=<id>` 指针的紧凑块；连最小完整指针都装不下则返回 None 保持 pending。"""
+    """首条事件超预算时直接生成有界摘要，引用已发布的正式交付物、工作区路径或来源运行（不做 S3 二次转存）。"""
     max_c = max(0, int(max_block_chars))
     max_t = max(0, int(max_block_tokens)) if max_block_tokens is not None else None
 
@@ -646,7 +620,6 @@ def _format_compact_oversized_event_block(
     eff_ov_id = overflow_artifact_id_override if has_overflow_override else getattr(ev, "overflow_artifact_id", None)
     primary_id: str | None = None
     primary_name: str | None = None
-    overflow_line: str | None = None
     if overflow_ref is not None and overflow_ref.get("artifact_id"):
         if o_id := str(overflow_ref["artifact_id"]).strip():
             primary_id = o_id
@@ -655,8 +628,6 @@ def _format_compact_oversized_event_block(
         if o_id := str(eff_ov_id).strip():
             primary_id = o_id
             primary_name = f"inbox-event-{ev.id[:12]}.md"
-    if primary_id and primary_name:
-        overflow_line = f"完整事件载荷已无损落盘：{primary_name}（artifact_id={primary_id}，可通过 /input/{primary_name} 或产物读取接口查阅全文）"
 
     full_art_id = str(payload.get("full_output_artifact_id") or "").strip()
     if primary_id is None and full_art_id:
@@ -665,68 +636,79 @@ def _format_compact_oversized_event_block(
 
     pointer_ids = list(dict.fromkeys(pid for pid in (primary_id, full_art_id) if pid))
 
-    def _has_pointer(text_val: str) -> bool:
-        return bool(pointer_ids) and any(f"artifact_id={pid}" in text_val for pid in pointer_ids)
+    def _has_required_pointer(text_val: str) -> bool:
+        return (not pointer_ids) or any(f"artifact_id={pid}" in text_val for pid in pointer_ids)
 
-    if overflow_line is None:
-        without_raw = _format_inbox_event_block(index, ev, include_raw_json=False, payload_override=payload_override)
-        if _fits(without_raw):
-            return without_raw
-    if not pointer_ids:
-        return None
+    without_raw = _format_inbox_event_block(index, ev, include_raw_json=False, payload_override=payload_override)
+    if _fits(without_raw) and _has_required_pointer(without_raw):
+        return without_raw
 
     summary_lines = format_inbox_event_summary(ev, payload_override=payload_override).splitlines()
     header = summary_lines[0] if summary_lines else f"[外部事件信号:{ev.source_kind}]"
     pointer_lines = [ln for ln in summary_lines[1:] if ln.startswith(("完整输出交付物：", "产出交付物：", "安全提示："))]
-    if overflow_line and overflow_line not in pointer_lines:
-        pointer_lines.insert(0, overflow_line)
+    if eff_ov_id and primary_id == str(eff_ov_id).strip() and primary_name:
+        ov_line = f"历史归档交付物：{primary_name}（artifact_id={primary_id}，可通过 /input/{primary_name} 或产物读取接口查阅全文）"
+        if ov_line not in pointer_lines:
+            pointer_lines.insert(0, ov_line)
+    workspace_path = str(payload.get("workspace_path") or payload.get("output_path") or "").strip()
+    if workspace_path:
+        pointer_lines.append(f"工作区路径：{workspace_path}")
+    src_id = (ev.source_run_id or str(payload.get("run_id") or "")).strip()
 
     base_text = "\n".join([f"{index}. {header}", *pointer_lines])
-    if not (_fits(base_text) and _has_pointer(base_text)):
-        assert primary_id is not None
-        short_ptr = f"artifact_id={primary_id}（/input/{primary_name}）" if primary_name else f"artifact_id={primary_id}"
-        primary_line = pointer_lines[0] if pointer_lines else short_ptr
-        lo_h, hi_h, best_hdr = 0, min(len(header), max_c), None
-        while lo_h <= hi_h:
-            mid_h = (lo_h + hi_h) // 2
-            cand = f"{index}. {header[:mid_h] if mid_h > 0 else f'[{ev.source_kind}]'}\n{primary_line}"
-            if _fits(cand) and _has_pointer(cand):
-                best_hdr, lo_h = cand, mid_h + 1
-            else:
-                hi_h = mid_h - 1
-        if best_hdr is not None:
-            return best_hdr
+    if not (_fits(base_text) and _has_required_pointer(base_text)):
+        if primary_id is not None:
+            short_ptr = f"artifact_id={primary_id}（/input/{primary_name}）" if primary_name else f"artifact_id={primary_id}"
+            primary_line = pointer_lines[0] if pointer_lines else short_ptr
+            lo_h, hi_h, best_hdr = 0, min(len(header), max_c), None
+            while lo_h <= hi_h:
+                mid_h = (lo_h + hi_h) // 2
+                cand = f"{index}. {header[:mid_h] if mid_h > 0 else f'[{ev.source_kind}]'}\n{primary_line}"
+                if _fits(cand) and _has_required_pointer(cand):
+                    best_hdr, lo_h = cand, mid_h + 1
+                else:
+                    hi_h = mid_h - 1
+            if best_hdr is not None:
+                return best_hdr
+            for cand in (
+                f"{index}. [{ev.source_kind}] {primary_name} (artifact_id={primary_id})"
+                if primary_name
+                else f"{index}. [{ev.source_kind}] artifact_id={primary_id}",
+                f"{index}. [{ev.source_kind}] {short_ptr}",
+                f"{index}. [{ev.source_kind}] artifact_id={primary_id}",
+                f"{index}. artifact_id={primary_id}",
+            ):
+                if _fits(cand) and _has_required_pointer(cand):
+                    return cand
+            return None
+        fallback_ref = f"run_id={src_id}" if src_id else f"event_id={ev.id}"
         for cand in (
-            f"{index}. [{ev.source_kind}] {primary_name} (artifact_id={primary_id})"
-            if primary_name
-            else f"{index}. [{ev.source_kind}] artifact_id={primary_id}",
-            f"{index}. [{ev.source_kind}] {short_ptr}",
-            f"{index}. [{ev.source_kind}] artifact_id={primary_id}",
-            f"{index}. artifact_id={primary_id}",
+            f"{index}. [{ev.source_kind}] {fallback_ref}（正文超窗已摘要）",
+            f"{index}. [{ev.source_kind}] {fallback_ref}",
         ):
-            if _fits(cand) and _has_pointer(cand):
+            if _fits(cand):
                 return cand
         return None
 
     answer = _extract_event_answer(payload)
     if not answer:
         return base_text
-    notice = "\n...[单条事件正文超出当前模型窗口预算，完整内容已无损落盘，请按上述交付物指针查阅全文]...\n"
+    ref_hint = f"来源运行 run_id={src_id}" if src_id else (f"工作区路径 {workspace_path}" if workspace_path else "对应正式交付物")
+    notice = f"\n...[正文超出当前模型窗口预算，已输出有界摘要；完整内容请查阅 {ref_hint}]...\n"
     prefix = "答复内容：\n"
     upper = min(max_c - len(base_text), len(answer) + len(prefix) + len(notice) + 2)
     if upper <= len(prefix) + len(notice) + 16:
         return base_text
     label = str(payload.get("name") or payload.get("task") or payload.get("topic_title") or "后台任务").strip()
-    src_id = ev.source_run_id or str(payload.get("run_id") or "") or None
     lo, hi, best = 16, max(16, min(len(answer), upper - len(prefix) - len(notice) - 2)), base_text
     while lo <= hi:
         mid = (lo + hi) // 2
         head_len = mid // 2
         tail_len = mid - head_len
         body = f"{answer[:head_len]}{notice}{answer[-tail_len:]}" if tail_len > 0 else answer[:head_len]
-        wrapped = wrap_untrusted_content(body, source_type=f"inbox:{ev.source_kind}", label=label, run_id=src_id)
+        wrapped = wrap_untrusted_content(body, source_type=f"inbox:{ev.source_kind}", label=label, run_id=src_id or None)
         cand = "\n".join([f"{index}. {header}", f"{prefix}{wrapped}", *pointer_lines])
-        if _fits(cand) and _has_pointer(cand):
+        if _fits(cand) and _has_required_pointer(cand):
             best, lo = cand, mid + 1
         else:
             hi = mid - 1
@@ -871,148 +853,6 @@ async def _update_single_event_columns(
         raise RunConflictError("收件箱事件租约已失效")
 
 
-async def _update_single_inbox_overflow_ref(
-    db: AsyncSession,
-    ev: SessionInboxEvent,
-    *,
-    overflow_artifact_id: str | None,
-    now: datetime,
-    claimed_lease_token: str | None = None,
-) -> None:
-    await _update_single_event_columns(
-        db,
-        ev,
-        values={"overflow_artifact_id": overflow_artifact_id, "update_time": now},
-        claimed_lease_token=claimed_lease_token,
-    )
-
-
-async def _transition_single_inbox_event_failure(
-    db: AsyncSession,
-    ev: SessionInboxEvent,
-    *,
-    target_state: str,
-    next_attempts: int,
-    last_error: str,
-    now: datetime,
-    next_retry_at: datetime | None = None,
-    claimed_lease_token: str | None = None,
-) -> None:
-    """原子更新单条故障收件箱事件状态与重试计数；租约失权（0 行命中）立即抛出 RunConflictError。"""
-    values: dict[str, Any] = {
-        "state": target_state,
-        "delivery_attempts": next_attempts,
-        "consumed_by_run_id": None,
-        "lease_token": None,
-        "lease_expires_at": None,
-        "last_error": last_error[:512],
-        "update_time": now,
-    }
-    if next_retry_at is not None:
-        values["due_at"] = next_retry_at
-    await _update_single_event_columns(db, ev, values=values, claimed_lease_token=claimed_lease_token)
-
-
-async def _bind_overflow_artifacts(
-    db: AsyncSession,
-    *,
-    owner_id: int,
-    run_id: str,
-    artifact_ids: Sequence[str],
-    tenant_id: int | None = None,
-) -> None:
-    if not artifact_ids:
-        return
-
-    async def _do() -> None:
-        owned_map = await load_owned_ready_artifacts_map(db, owner_id, list(artifact_ids))
-        rebound = False
-        for art in owned_map.values():
-            if art.run_id is None:
-                art.run_id = run_id
-                rebound = True
-            elif art.run_id != run_id and (await db.scalar(select(AgentRun.state).where(AgentRun.id == art.run_id))) != RunState.COMPLETED:
-                art.run_id = run_id
-                rebound = True
-        if rebound:
-            await db.flush()
-        try:
-            await link_existing_artifacts_to_run_message(db, run_id=run_id, owner_id=owner_id, artifact_ids=list(artifact_ids), include_in_context=False)
-        except Exception as exc:
-            logger.warning("绑定溢出产物至运行失败 run_id={} artifact_ids={} err={}", run_id, list(artifact_ids), type(exc).__name__)
-
-    if tenant_id is not None:
-        with tenant_scope(int(tenant_id)):
-            await _do()
-    else:
-        await _do()
-
-
-async def _handle_overflow_failure(
-    db: AsyncSession,
-    ev: SessionInboxEvent,
-    exc: Exception,
-    *,
-    actor_id: int,
-    tenant_id: int,
-    session_id: str,
-    current_time: datetime,
-    claimed_lease_token: str | None,
-) -> tuple[bool, datetime | None]:
-    """返回 (is_dead_letter, next_retry_at)。"""
-    next_attempts = int(ev.delivery_attempts or 0) + 1
-    if _is_permanent_overflow_failure(exc):
-        err_msg = f"超大事件永久性转存失败（直接转入 dead_letter）: {type(exc).__name__}: {exc}"
-        failure_class = "permanent"
-    elif next_attempts >= INBOX_MAX_DELIVERY_ATTEMPTS:
-        err_msg = f"超大事件转存连续失败 {next_attempts} 次后转入 dead_letter: {type(exc).__name__}"
-        failure_class = "transient_exhausted"
-    else:
-        backoff_s = compute_inbox_retry_backoff_seconds(next_attempts)
-        next_retry_at = current_time + timedelta(seconds=backoff_s)
-        err_msg = f"超大事件转存临时失败（第 {next_attempts} 次，指数退避 {backoff_s:.1f}s）: {type(exc).__name__}"
-        logger.opt(exception=exc).warning("超大收件箱事件转存临时失败 event_id={} attempts={} backoff_s={}", ev.id, next_attempts, backoff_s)
-        await _transition_single_inbox_event_failure(
-            db,
-            ev,
-            target_state=INBOX_STATE_PENDING,
-            next_attempts=next_attempts,
-            last_error=err_msg,
-            now=current_time,
-            next_retry_at=next_retry_at,
-            claimed_lease_token=claimed_lease_token,
-        )
-        return False, next_retry_at
-
-    logger.warning("超大收件箱事件转入 dead_letter event_id={} class={} err={}", ev.id, failure_class, type(exc).__name__)
-    await _transition_single_inbox_event_failure(
-        db,
-        ev,
-        target_state=INBOX_STATE_DEAD_LETTER,
-        next_attempts=next_attempts,
-        last_error=err_msg,
-        now=current_time,
-        claimed_lease_token=claimed_lease_token,
-    )
-    _audit_inbox(
-        db,
-        "inbox_event_dead_lettered",
-        actor_id=actor_id,
-        tenant_id=tenant_id,
-        resource_id=session_id,
-        details={
-            "event_ids": [ev.id],
-            "reason": err_msg[:256],
-            "failure_class": failure_class,
-            "error_type": type(exc).__name__,
-            "attempts": next_attempts,
-            "count": 1,
-        },
-    )
-    queue_blackboard_revision(db, session_id=session_id)
-    return True, None
-
-
 async def prepare_inbox_events_for_delivery(
     db: AsyncSession,
     *,
@@ -1031,19 +871,24 @@ async def prepare_inbox_events_for_delivery(
     artifact_settings: ArtifactStorageSettings | None = None,
     now: datetime | None = None,
 ) -> InboxDeliveryPreparationResult:
-    """运行中直投与空闲唤醒共用的统一收件箱投递准备管道：权限复核、FIFO 装填、超大转存与分级失败隔离。"""
+    """运行中直投与空闲唤醒共用的统一收件箱投递准备管道：权限复核、FIFO 装填与超长有界摘要（不做 S3 二次转存）。"""
+    del overflow_run_id, artifact_settings
     current_time = now or shanghai_now(naive=True)
     if not events:
         return InboxDeliveryPreparationResult((), (), (), (), None, frozenset(), frozenset())
 
-    active_artifact_settings = artifact_settings or ArtifactStorageSettings()
     sanitized_payloads, verified_overflow_ids, revoked_artifact_ids, revoked_src_ids = await _verify_and_sanitize_inbox_event_artifacts(
         db, events=events, actor_id=int(actor_id), tenant_id=int(tenant_id), now=current_time
     )
     if revoked_artifact_ids or revoked_src_ids:
         for ev in events:
             if ev.overflow_artifact_id and verified_overflow_ids.get(ev.id) is None:
-                await _update_single_inbox_overflow_ref(db, ev, overflow_artifact_id=None, now=current_time, claimed_lease_token=claimed_lease_token)
+                await _update_single_event_columns(
+                    db,
+                    ev,
+                    values={"overflow_artifact_id": None, "update_time": current_time},
+                    claimed_lease_token=claimed_lease_token,
+                )
         _audit_inbox(
             db,
             "inbox_artifact_ref_redacted",
@@ -1063,9 +908,6 @@ async def prepare_inbox_events_for_delivery(
 
     ready: list[PreparedInboxDeliveryItem] = []
     deferred: list[SessionInboxEvent] = []
-    dead_lettered: list[str] = []
-    transient_failed: list[str] = []
-    transient_next_retry: datetime | None = None
 
     for idx, ev in enumerate(events):
         item_pos = len(ready) + 1
@@ -1087,56 +929,12 @@ async def prepare_inbox_events_for_delivery(
         avail_tokens = max(0, token_limit - used_tokens - per_item_overhead_tokens) if token_limit is not None else None
         avail_chars = max(0, char_limit - used_chars - 16)
         full_art_id = str(sanitized_payload.get("full_output_artifact_id") or "").strip()
-        min_probe = f"{item_pos}. artifact_id={full_art_id or verified_ov or ('0' * 36)}"
-        if len(min_probe) > avail_chars or (avail_tokens is not None and estimate_tokens(min_probe) > avail_tokens):
-            deferred.extend(events[idx:])
-            break
-
         overflow_ref: dict[str, Any] | None = None
         if full_art_id and not verified_ov:
             overflow_ref = {
                 "artifact_id": full_art_id,
                 "filename": str(sanitized_payload.get("full_output_filename") or "").strip() or f"subagent-{full_art_id[:12]}.md",
             }
-        else:
-            lossless_block = _format_inbox_event_block(1, ev, include_raw_json=True, payload_override=sanitized_payload)
-            try:
-                with tenant_scope(int(tenant_id)):
-                    spilled = await save_inbox_overflow_artifact(
-                        db,
-                        event_id=ev.id,
-                        owner_id=int(actor_id),
-                        text=lossless_block,
-                        run_id=overflow_run_id,
-                        existing_artifact_id=verified_ov,
-                        settings=active_artifact_settings,
-                    )
-                spilled_id = str(spilled["artifact_id"])
-                await _update_single_inbox_overflow_ref(db, ev, overflow_artifact_id=spilled_id, now=current_time, claimed_lease_token=claimed_lease_token)
-                verified_ov = spilled_id
-                verified_overflow_ids[ev.id] = spilled_id
-                overflow_ref = spilled
-            except RunConflictError:
-                raise
-            except Exception as exc:
-                is_dl, retry_at = await _handle_overflow_failure(
-                    db,
-                    ev,
-                    exc,
-                    actor_id=int(actor_id),
-                    tenant_id=int(tenant_id),
-                    session_id=session_id,
-                    current_time=current_time,
-                    claimed_lease_token=claimed_lease_token,
-                )
-                if is_dl:
-                    dead_lettered.append(ev.id)
-                    continue
-                transient_failed.append(ev.id)
-                transient_next_retry = retry_at
-                deferred.extend(events[idx + 1 :])
-                break
-
         compact_token_cap = min(avail_tokens, max(min(avail_tokens, 160), min(420, avail_tokens // 2))) if avail_tokens is not None else 420
         compact_block = _format_compact_oversized_event_block(
             item_pos,
@@ -1148,16 +946,7 @@ async def prepare_inbox_events_for_delivery(
             overflow_artifact_id_override=verified_ov,
             has_overflow_override=True,
         )
-        auth_ids = tuple(
-            pid
-            for pid in (
-                str(overflow_ref["artifact_id"]).strip() if overflow_ref and overflow_ref.get("artifact_id") else "",
-                str(verified_ov).strip() if verified_ov else "",
-                full_art_id,
-            )
-            if pid
-        )
-        if compact_block is None or not any(f"artifact_id={pid}" in compact_block for pid in auth_ids):
+        if compact_block is None:
             deferred.extend(events[idx:])
             break
         prefix = f"{item_pos}. "
@@ -1169,9 +958,9 @@ async def prepare_inbox_events_for_delivery(
     return InboxDeliveryPreparationResult(
         ready_items=tuple(ready),
         deferred_events=tuple(deferred),
-        dead_lettered_ids=tuple(dead_lettered),
-        transient_failed_ids=tuple(transient_failed),
-        transient_next_retry_at=transient_next_retry,
+        dead_lettered_ids=(),
+        transient_failed_ids=(),
+        transient_next_retry_at=None,
         redacted_artifact_ids=frozenset(revoked_artifact_ids),
         revoked_source_run_ids=frozenset(revoked_src_ids),
     )
@@ -1240,16 +1029,8 @@ async def peek_running_inbox_events(
         max_chars=max_chars,
         include_raw_json=False,
         per_item_overhead_tokens=40,
-        overflow_run_id=run.id,
         artifact_settings=artifact_settings,
         now=current_time,
-    )
-    await _bind_overflow_artifacts(
-        db,
-        owner_id=int(run.owner_id),
-        run_id=run.id,
-        artifact_ids=[item.overflow_artifact_id for item in prep.ready_items if item.overflow_artifact_id],
-        tenant_id=int(run.tenant_id),
     )
     return [
         {
@@ -2143,11 +1924,7 @@ def _build_wakeup_run_config(
     run_settings: RunRuntimeSettings,
 ) -> dict[str, Any]:
     if (agent := target.agent) is not None:
-        prompt = (
-            render_agent_prompt(agent.system_prompt or "", agent_name=agent.name, user_name=actor.username, enabled_variables=agent.prompt_variables)
-            if agent.prompt_variables
-            else (agent.system_prompt or "")
-        )
+        prompt = format_agent_frozen_prompt(agent, user_name=actor.username)
         ws_mode = (
             (target.workspace_mode or AgentWorkspaceMode.ISOLATED.value)
             if session.space_id is not None
@@ -2489,13 +2266,14 @@ async def _execute_session_inbox_wakeup_tx(
                 return None
 
             req_key = await _allocate_wakeup_request_key(db, actor_id=actor.id, thread_id=session.thread_id, events=delivered)
+            binding_agent = target.agent if target.agent is not None else target.space_assistant_agent
             try:
-                created_run = await create_run(
+                created_run = await spawn_supervised_run(
                     db,
-                    actor.id,
+                    actor_id=actor.id,
+                    model=model,
                     session_id=session.id,
                     thread_id=session.thread_id,
-                    model_id=model.id,
                     input_text=envelope,
                     request_key=req_key,
                     trigger_source=RunTriggerSource.REACTIVE_WAKEUP.value,
@@ -2509,56 +2287,30 @@ async def _execute_session_inbox_wakeup_tx(
                     project_instructions=project_instructions,
                     cancel_epoch=epoch,
                     run_settings=active_run_settings,
-                    **run_cfg,
+                    mcp_settings=mcp_settings,
+                    agent_config_version=run_cfg["agent_config_version"],
+                    agent_system_prompt=run_cfg["agent_system_prompt"],
+                    agent_temperature=run_cfg["agent_temperature"],
+                    agent_max_output_tokens=run_cfg["agent_max_output_tokens"],
+                    agent_thinking_mode=run_cfg["agent_thinking_mode"],
+                    agent_builtin_capabilities=run_cfg["agent_builtin_capabilities"],
+                    workspace_mode=run_cfg["workspace_mode"],
+                    model_timeout_seconds=run_cfg["model_timeout_seconds"],
+                    tool_timeout_seconds=run_cfg["tool_timeout_seconds"],
+                    agent=target.agent,
+                    binding_agent=binding_agent,
+                    binding_actor_id=eff_cred_actor_id,
+                    access_tier=target.tool_access_tier,
+                    extra_actor_id=(actor.id if target.agent is None else None),
+                    binding_agent_owner_id=(target.credential_actor_id if target.agent is None else None),
+                    graceful_degrade=(target.agent is None),
+                    public_shared_only=(target.agent is None and target.credential_actor_id is None),
+                    wakeup_reason="reactive_wakeup_created",
                 )
             except RunConflictError:
                 await _mark_claimed_batch(db, batch, state=INBOX_STATE_PENDING, retry_delay_seconds=1.0, now=now)
                 return None
 
-            if target.agent is not None:
-                is_shared = target.agent.owner_id != eff_cred_actor_id
-                await snapshot_run_skills(
-                    db,
-                    created_run.id,
-                    target.agent.id,
-                    eff_cred_actor_id,
-                    agent_owner_id=target.agent.owner_id,
-                    override_skill_ids=extract_published_agent_skill_ids(target.agent) if is_shared else None,
-                )
-                await snapshot_run_tools(
-                    db,
-                    created_run.id,
-                    target.agent.id,
-                    eff_cred_actor_id,
-                    settings=mcp_settings,
-                    access_tier=target.tool_access_tier,
-                    override_bindings=extract_published_agent_mcp_connections(target.agent) if is_shared else None,
-                )
-            elif target.space_assistant_agent is not None:
-                await snapshot_run_skills(
-                    db,
-                    created_run.id,
-                    target.space_assistant_agent.id,
-                    eff_cred_actor_id,
-                    extra_actor_id=actor.id,
-                    agent_owner_id=target.credential_actor_id,
-                    graceful_agent_degrade=True,
-                    agent_public_only=(target.credential_actor_id is None),
-                )
-                await snapshot_run_tools(
-                    db,
-                    created_run.id,
-                    target.space_assistant_agent.id,
-                    eff_cred_actor_id,
-                    settings=mcp_settings,
-                    access_tier=target.tool_access_tier,
-                    graceful_degrade=True,
-                    public_shared_only=(target.credential_actor_id is None),
-                )
-
-            await _bind_overflow_artifacts(
-                db, owner_id=actor.id, run_id=created_run.id, artifact_ids=[item.overflow_artifact_id for item in prep.ready_items if item.overflow_artifact_id]
-            )
             await _mark_claimed_batch(
                 db,
                 batch,
@@ -2571,8 +2323,6 @@ async def _execute_session_inbox_wakeup_tx(
             )
             if deferred:
                 await _mark_claimed_batch(db, batch, event_ids=[ev.id for ev in deferred], state=INBOX_STATE_PENDING, retry_delay_seconds=0.0, now=now)
-            queue_run_notification(db, created_run.id)
-            queue_worker_wakeup(db, "reactive_wakeup_created")
             signals = pop_post_commit_signals(db)
 
         await bump_blackboard_revision(session_id=batch.session_id, project_id=project_id, redis_enabled=redis_enabled)

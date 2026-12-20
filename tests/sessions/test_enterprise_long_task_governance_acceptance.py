@@ -28,7 +28,7 @@ from app.models.run import AgentRun
 from app.models.sandbox import SandboxLease, WorkspaceMergeIntent
 from app.models.session import AgentSession, SessionInboxEvent
 from app.models.tenant import Tenant
-from app.services.artifacts.blob import BlobIntegrityError, read_blob, write_bytes_blob
+from app.services.artifacts.blob import BlobIntegrityError, write_bytes_blob
 from app.services.artifacts.store import stage_generated_artifact
 from app.services.auth.authorization import resolve_run_policy_facts
 from app.services.auth.delegation import (
@@ -395,7 +395,7 @@ async def test_p1_03_oversized_inbox_spills_to_artifact_assembles_4k_and_3phase_
             assert ev1 is not None and ev2 is not None
             ev1_id, ev2_id = ev1.id, ev2.id
 
-        # 第 1 次认领并派生唤醒运行：ev1 必须溢出转存 Artifact 且状态为 DISPATCHED，ev2 仍为 PENDING
+        # 第 1 次认领并派生唤醒运行：ev1 改为有界摘要直投（不做 S3 二次转存）且状态为 DISPATCHED，ev2 仍为 PENDING
         claim1 = await claim_due_session_inbox_batch("worker-1", sessions=env.sessions)
         assert claim1 is not None
         wakeup_run1 = await execute_session_inbox_wakeup(claim1, "worker-1", sessions=env.sessions)
@@ -406,12 +406,8 @@ async def test_p1_03_oversized_inbox_spills_to_artifact_assembles_4k_and_3phase_
             ev2_row = await db.get(SessionInboxEvent, ev2_id)
             assert ev1_row is not None and ev2_row is not None
             assert ev1_row.state == INBOX_STATE_DISPATCHED
-            assert ev1_row.overflow_artifact_id is not None
+            assert ev1_row.overflow_artifact_id is None
             assert ev2_row.state == INBOX_STATE_PENDING
-            spilled_art = await db.get(Artifact, ev1_row.overflow_artifact_id)
-            assert spilled_art is not None and spilled_art.state == ArtifactState.READY
-            spilled_bytes = await read_blob(str(spilled_art.storage_key), max_bytes=2 * 1024 * 1024)
-            assert oversized_summary[:200] in spilled_bytes.decode("utf-8")
 
         # 注入首步模型异常（未提交任何 model step）-> ev1 必须自动回退为 PENDING 等待重投递
         failing_model = ScriptedChatModel(responses=[RuntimeError("provider_503_before_step1")])
