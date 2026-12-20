@@ -4,7 +4,6 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import hashlib
-import inspect
 import os
 from pathlib import Path
 import re
@@ -30,7 +29,7 @@ from app.core.settings import (
     CodeSandboxSettings,
     resolve_sandbox_root,
 )
-from app.core.tenant import TenantScopeMode, get_tenant_scope, system_cross_tenant_scope, tenant_scope
+from app.core.tenant import TenantScopeMode, get_tenant_scope, system_cross_tenant_scope
 from app.db.redis_client import get_redis_pool
 from app.models.base import shanghai_now
 from app.models.run import AgentRun
@@ -48,7 +47,7 @@ from app.services.artifacts.blob import (
 )
 from app.services.sandbox.backends.bwrap import LocalBwrapBackend
 from app.services.sandbox.backends.opensandbox import OpenSandboxBackend
-from app.services.sandbox.compute import ComputeBackend, ComputeExecRequest, ComputeInstance
+from app.services.sandbox.compute import ComputeBackend, ComputeInstance
 from app.services.sandbox.mounts import (
     MAX_WORKSPACE_BYTES,
     BackendCapabilities,
@@ -58,25 +57,18 @@ from app.services.sandbox.mounts import (
     SandboxConfigurationError,
     SandboxExecutionError,
     SandboxSkillMount,
-    WorkspaceCommitResult,
     WorkspaceUnrecoverableError,
     WorkspaceVersionConflictError,
     build_creation_marker,
     current_deployment_id,
-    current_sandbox_node_id,
     remove_tree,
     resolve_effective_workspace_mode,
     resolve_mount_plan,
-    scope_workspace_subpath,
     validate_mount_plan_against_capabilities,
 )
 from app.services.sandbox.storage import (
     WorkspacePathLockRegistry,
     WorkspaceStorage,
-    compute_workspace_manifest_sync,
-    fork_workspace_from_parent,
-    read_workspace_meta_sync,
-    sync_workspace_meta_sync,
 )
 
 SandboxSkillMountLoader = Callable[
@@ -226,72 +218,6 @@ def _extract_mounted_skill_hashes(synced_inputs: Mapping[str, Any]) -> dict[str,
     }
 
 
-def _validate_local_volume_against_ledger_sync(
-    ws_dir: Path | None,
-    *,
-    committed_ver: int,
-    recorded_node: str | None,
-    recorded_manifest: str | None,
-    cur_node: str,
-    check_manifest: bool = True,
-) -> tuple[bool, str | None, int, str]:
-    if ws_dir is None:
-        if committed_ver > 0 or recorded_node:
-            return False, "缺少本地工作区卷目录", 0, ""
-        return True, None, 0, ""
-    local_meta = read_workspace_meta_sync(ws_dir)
-    local_ver = int(local_meta.get("version") or 0)
-    local_node = str(local_meta.get("node_id") or "").strip() or None
-    local_meta_manifest = str(local_meta.get("manifest_sha256") or "").strip()
-    if committed_ver <= 0 and not recorded_node and not recorded_manifest:
-        return True, None, local_ver, local_meta_manifest
-    if committed_ver > 0 and local_ver < committed_ver:
-        return False, f"本地持久卷版本 v{local_ver} 落后于账本已提交版本 v{committed_ver}", local_ver, local_meta_manifest
-    if recorded_node and recorded_node != cur_node and local_node != recorded_node:
-        return (
-            False,
-            f"本地持久卷节点归属不一致（账本节点={recorded_node}，本地元数据节点={local_node or 'unknown'}，当前节点={cur_node}）",
-            local_ver,
-            local_meta_manifest,
-        )
-    actual_manifest = local_meta_manifest
-    if check_manifest and recorded_manifest and local_ver == committed_ver:
-        actual_manifest, _ = compute_workspace_manifest_sync(ws_dir)
-        if actual_manifest != recorded_manifest or (local_meta_manifest and local_meta_manifest != recorded_manifest):
-            return (
-                False,
-                f"本地持久卷内容清单摘要与账本不匹配（期望={recorded_manifest[:12]}，实际={actual_manifest[:12]}）",
-                local_ver,
-                actual_manifest,
-            )
-    return True, None, local_ver, actual_manifest
-
-
-def _clear_workspace_dir_contents_sync(ws_dir: Path) -> None:
-    if ws_dir.is_symlink() or not ws_dir.is_dir():
-        return
-    for entry in ws_dir.iterdir():
-        if entry.is_symlink() or entry.is_file():
-            with suppress(OSError):
-                entry.unlink(missing_ok=True)
-        elif entry.is_dir():
-            remove_tree(entry)
-
-
-def _has_workspace_files(ws_dir: Path | None) -> bool:
-    if ws_dir is None or not ws_dir.is_dir() or ws_dir.is_symlink():
-        return False
-    for entry in ws_dir.iterdir():
-        if entry.name.startswith(".yp-"):
-            continue
-        if entry.name == "output" and entry.is_dir() and not entry.is_symlink():
-            if any(not child.name.startswith(".yp-") for child in entry.iterdir()):
-                return True
-            continue
-        return True
-    return False
-
-
 def open_backend_storage(
     backend: ComputeBackend,
     instance: ComputeInstance,
@@ -365,8 +291,6 @@ def _backend_cache_key(settings: AppSettings) -> tuple[object, ...]:
         cs.image,
         cs.storage_dir,
         cs.skill_cache_volume.strip(),
-        cs.workspace_volume.strip(),
-        cs.workspace_dir.strip(),
         cs.workspace_max_bytes,
         cs.workspace_max_files,
         cs.idle_ttl_seconds,
@@ -660,18 +584,11 @@ async def connect_backend_instance(
     provisioned_contract: ProvisionedSandboxContract | None = None,
     mount_plan: MountPlan | None = None,
 ) -> ComputeInstance | None:
-    connect_fn = backend.connect
-    try:
-        params = inspect.signature(connect_fn).parameters
-        accepts_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-        kwargs: dict[str, Any] = {}
-        if accepts_varkw or "provisioned_contract" in params:
-            kwargs["provisioned_contract"] = provisioned_contract
-        if accepts_varkw or "mount_plan" in params:
-            kwargs["mount_plan"] = mount_plan
-    except (TypeError, ValueError):
-        kwargs = {}
-    return await connect_fn(instance_id, **kwargs)
+    return await backend.connect(
+        instance_id,
+        provisioned_contract=provisioned_contract,
+        mount_plan=mount_plan,
+    )
 
 
 async def _create_backend_compute(
@@ -964,168 +881,6 @@ class SandboxSessionManager:
             network_deny_override=network_deny_override,
         )
 
-    async def ensure_storage_lease(
-        self,
-        sessions: async_sessionmaker[AsyncSession],
-        scope: SandboxScope,
-        *,
-        commit_result: WorkspaceCommitResult | None = None,
-    ) -> int:
-        now = shanghai_now(naive=True)
-        persistent_ws = bool(getattr(self._backend, "supports_persistent_workspace_volumes", False))
-        node_id = (commit_result.node_id if commit_result is not None else None) or (current_sandbox_node_id() if persistent_ws else None)
-        local_version = commit_result.version if commit_result is not None else None
-        local_manifest = commit_result.manifest_sha256 if commit_result is not None else None
-        if local_version is None and persistent_ws:
-            resolver = getattr(self._backend, "resolve_workspace_host_dir", None)
-            ws_dir = resolver(scope.scope_key) if callable(resolver) else None
-            if isinstance(ws_dir, Path):
-                meta = await asyncio.to_thread(read_workspace_meta_sync, ws_dir)
-                local_version = int(meta.get("version") or 0)
-                if meta.get("manifest_sha256"):
-                    local_manifest = str(meta["manifest_sha256"])
-                if meta.get("node_id"):
-                    node_id = str(meta["node_id"])
-        for _ in range(2):
-            try:
-                async with sessions.begin() as db:
-                    lease = await db.scalar(select(SandboxLease).where(SandboxLease.scope_key == scope.scope_key).with_for_update())
-                    if lease is None:
-                        lease = SandboxLease(
-                            tenant_id=scope.tenant_id,
-                            scope_key=scope.scope_key,
-                            owner_id=scope.owner_id,
-                            session_id=scope.session_id,
-                            provider=self._backend.backend_name,
-                            sandbox_id=None,
-                            state=SandboxLeaseState.HIBERNATED,
-                            last_active_at=now,
-                            idle_expires_at=None,
-                            workspace_version=int(local_version or 0),
-                            workspace_node_id=node_id,
-                            workspace_manifest_sha256=local_manifest or None,
-                        )
-                        db.add(lease)
-                        await db.flush()
-                    elif lease.state == SandboxLeaseState.DESTROYED:
-                        lease.provider = self._backend.backend_name
-                        lease.sandbox_id = None
-                        lease.state = SandboxLeaseState.HIBERNATED
-                        lease.provisioning_token = None
-                        lease.provisioning_started_at = None
-                        lease.last_active_at = now
-                        lease.idle_expires_at = None
-                        if local_version is not None:
-                            lease.workspace_version = int(local_version)
-                        if node_id is not None:
-                            lease.workspace_node_id = node_id
-                        lease.workspace_manifest_sha256 = local_manifest or None
-                    else:
-                        recorded_ver = int(lease.workspace_version or 0)
-                        if recorded_ver > 0 and (local_version is None or int(local_version) < recorded_ver):
-                            raise WorkspaceUnrecoverableError(
-                                f"持久化工作区 {scope.scope_key} 账本拒绝版本回退：账本版本 v{recorded_ver}，"
-                                f"本地待写入版本 v{0 if local_version is None else int(local_version)}，拒绝覆盖账本"
-                            )
-                        if lease.state == SandboxLeaseState.HIBERNATED:
-                            lease.last_active_at = now
-                        if local_version is not None and (int(local_version) > recorded_ver or recorded_ver == 0):
-                            lease.workspace_version = int(local_version)
-                            if node_id is not None:
-                                lease.workspace_node_id = node_id
-                            if local_manifest or int(local_version) > recorded_ver:
-                                lease.workspace_manifest_sha256 = local_manifest or None
-                        elif recorded_ver == 0:
-                            if node_id is not None:
-                                lease.workspace_node_id = node_id
-                            if local_manifest:
-                                lease.workspace_manifest_sha256 = local_manifest
-                    return int(lease.id)
-            except IntegrityError:
-                continue
-        raise RuntimeError("登记纯存储平面沙箱账本失败")
-
-    async def verify_persistent_volume_recoverable(
-        self,
-        sessions: async_sessionmaker[AsyncSession],
-        scope: SandboxScope,
-        *,
-        allow_snapshot_restore: bool = False,
-    ) -> bool:
-        """校验本地持久化卷版本、节点亲和性与内容摘要（零磁盘 WAL，以数据库账本为唯一真相源）。"""
-        if not scope.persistent or scope.workspace_readonly:
-            return True
-        if not bool(getattr(self._backend, "supports_persistent_workspace_volumes", False)):
-            return True
-        resolver = getattr(self._backend, "resolve_workspace_host_dir", None)
-        ws_dir = resolver(scope.scope_key) if callable(resolver) else None
-        if not isinstance(ws_dir, Path):
-            return True
-
-        async def _load_lease() -> SandboxLease | None:
-            async with sessions() as db:
-                return await db.scalar(select(SandboxLease).where(SandboxLease.scope_key == scope.scope_key))
-
-        if get_tenant_scope().mode == TenantScopeMode.UNSET:
-            with tenant_scope(scope.tenant_id):
-                lease = await _load_lease()
-        else:
-            lease = await _load_lease()
-        if lease is None or lease.state == SandboxLeaseState.DESTROYED:
-            return True
-        committed_ver = int(getattr(lease, "workspace_version", 0) or 0)
-        recorded_node = getattr(lease, "workspace_node_id", None)
-        recorded_manifest = getattr(lease, "workspace_manifest_sha256", None)
-        if committed_ver <= 0 and not recorded_node and not recorded_manifest:
-            return True
-        cur_node = current_sandbox_node_id()
-        valid, reason, _, _ = await asyncio.to_thread(
-            _validate_local_volume_against_ledger_sync,
-            ws_dir,
-            committed_ver=committed_ver,
-            recorded_node=recorded_node,
-            recorded_manifest=recorded_manifest,
-            cur_node=cur_node,
-            check_manifest=lease.state == SandboxLeaseState.HIBERNATED,
-        )
-        if valid:
-            return True
-        if allow_snapshot_restore and lease.snapshot_storage_key:
-            return False
-        raise WorkspaceUnrecoverableError(
-            f"持久化工作区 {scope.scope_key} 不可恢复：{reason or '本地卷与账本不一致'}"
-            f"（账本版本 v{committed_ver}，归属节点 {recorded_node or 'unknown'}，当前节点 {cur_node}），"
-            "拒绝使用过期本地目录或空目录覆盖已提交版本"
-        )
-
-    async def ensure_isolated_workspace_forked(
-        self,
-        scope: SandboxScope,
-        settings: AppSettings | None = None,
-        *,
-        ancestor_scopes: Sequence[SandboxScope] = (),
-    ) -> Path | None:
-        if not scope.parent_scope_key:
-            return None
-        resolver = getattr(self._backend, "resolve_workspace_host_dir", None)
-        if not callable(resolver):
-            return None
-        active = settings if settings is not None else self._settings
-        for target in (*ancestor_scopes, scope):
-            if not target.parent_scope_key:
-                continue
-            parent_dir = resolver(target.parent_scope_key)
-            child_dir = resolver(target.scope_key)
-            if isinstance(parent_dir, Path) and isinstance(child_dir, Path):
-                await fork_workspace_from_parent(
-                    parent_dir=parent_dir,
-                    child_dir=child_dir,
-                    max_workspace_bytes=active.code_sandbox.workspace_max_bytes,
-                    max_workspace_files=active.code_sandbox.workspace_max_files,
-                )
-        result_dir = resolver(scope.scope_key)
-        return result_dir if isinstance(result_dir, Path) else None
-
     @asynccontextmanager
     async def _acquire_scope_lock(self, scope_key: str, *, redis_enabled: bool) -> AsyncGenerator[None, None]:
         lock, refs = self._scope_locks.get(scope_key, (None, 0))
@@ -1283,10 +1038,8 @@ class SandboxSessionManager:
         now_mono = time.monotonic()
         scope_chain = await resolve_sandbox_scope_chain_for_run(sessions, run, delegation_workspace_mode=delegation_workspace_mode)
         scope = scope_chain[-1]
-        ancestor_scopes = scope_chain[:-1]
         caps = require_backend_capabilities(self._backend)
         native_skill_mounts = caps.supports_native_skill_mounts
-        persistent_ws_volumes = caps.supports_persistent_workspace_volumes
         skill_loader = _SANDBOX_SKILL_MOUNT_LOADER.get()
         desired_skill_mounts: list[SandboxSkillMount] = (
             list(await skill_loader(sessions, run.id, run.owner_id, active_settings))
@@ -1371,7 +1124,7 @@ class SandboxSessionManager:
                             self._run_handles.pop(run.id, None)
                             if self._ephemeral_instances.get(run.id) is cached_handle.compute:
                                 self._ephemeral_instances.pop(run.id, None)
-                            if not persistent_ws_volumes and scope.persistent:
+                            if scope.persistent:
                                 staged_snapshot = await self._export_replace_snapshot(cached_handle.storage, settings=active_settings)
                             old_compute_to_destroy = cached_handle.compute
                             cached_handle = None
@@ -1439,7 +1192,7 @@ class SandboxSessionManager:
                             with suppress(Exception):
                                 await _renew_backend_instance(self._backend, compute, ttl_seconds)
                         else:
-                            if not persistent_ws_volumes and scope.persistent:
+                            if scope.persistent:
                                 try:
                                     staged_snapshot = await self._export_replace_snapshot(reconnected_storage, settings=active_settings)
                                 except BaseException:
@@ -1448,19 +1201,13 @@ class SandboxSessionManager:
                             old_compute_to_destroy = reconnected
                             old_connected_fresh = True
 
-                # 3. 挂载既有工作区存储并创建新计算实例（Write-Ahead 准入 + CAS 激活）
+                # 3. 创建新计算实例并从 S3 快照/父工作区恢复（Write-Ahead 准入 + CAS 激活）
                 if compute is None:
                     synced_inputs = _skill_mount_entries(desired_skill_mounts) if native_skill_mounts else {}
-                    local_volume_valid = True
-                    if persistent_ws_volumes and scope.persistent and not scope.workspace_readonly:
-                        local_volume_valid = await self.verify_persistent_volume_recoverable(sessions, scope, allow_snapshot_restore=True)
 
                     fork_archive: tuple[Path | None, bytes | None] = (None, None)
-                    if scope.parent_scope_key and persistent_ws_volumes:
-                        await self.ensure_isolated_workspace_forked(scope, active_settings, ancestor_scopes=ancestor_scopes)
-                    elif (
+                    if (
                         (scope.parent_scope_key or (scope.workspace_readonly and scope.readonly_source_scope_key))
-                        and not persistent_ws_volumes
                         and not snapshot_key
                         and staged_snapshot is None
                     ):
@@ -1478,8 +1225,6 @@ class SandboxSessionManager:
                         staged_snapshot_persisted = True
 
                     created_compute: ComputeInstance | None = None
-                    migrated_legacy_snapshot = False
-                    restored_manifest: str | None = None
                     activated = False
                     fork_file, fork_bytes = fork_archive
                     try:
@@ -1506,42 +1251,20 @@ class SandboxSessionManager:
                         elif fork_bytes:
                             await created_storage.import_snapshot_tar(fork_bytes)
                         elif restore_key:
-                            ws_host_dir = created_storage.workspace_dir
-                            need_restore = (
-                                (staged_snapshot is not None)
-                                or (not persistent_ws_volumes)
-                                or (not local_volume_valid)
-                                or (not await asyncio.to_thread(_has_workspace_files, ws_host_dir if isinstance(ws_host_dir, Path) else None))
-                            )
-                            if need_restore:
-                                try:
-                                    if persistent_ws_volumes and isinstance(ws_host_dir, Path):
-                                        await asyncio.to_thread(_clear_workspace_dir_contents_sync, ws_host_dir)
-                                    await _restore_workspace_snapshot_blob(
-                                        created_storage,
-                                        snapshot_key=restore_key,
-                                        snapshot_sha=restore_sha,
-                                        max_bytes=max(MAX_WORKSPACE_BYTES, active_settings.code_sandbox.workspace_max_bytes),
-                                        settings=active_settings,
-                                    )
-                                    if persistent_ws_volumes and isinstance(ws_host_dir, Path):
-                                        restored_manifest, restored_outputs = await asyncio.to_thread(compute_workspace_manifest_sync, ws_host_dir)
-                                        restored_ver = max(1, int(getattr(lease, "workspace_version", 0) or 0))
-                                        await asyncio.to_thread(
-                                            sync_workspace_meta_sync,
-                                            ws_host_dir,
-                                            version=restored_ver,
-                                            node_id=current_sandbox_node_id(),
-                                            manifest_sha256=restored_manifest,
-                                            output_paths=restored_outputs,
-                                        )
-                                    migrated_legacy_snapshot = persistent_ws_volumes
-                                except Exception as exc:
-                                    raise WorkspaceUnrecoverableError(
-                                        f"工作区快照恢复失败（已保留旧快照，拒绝激活空工作区）：{type(exc).__name__}"
-                                    ) from None
+                            try:
+                                await _restore_workspace_snapshot_blob(
+                                    created_storage,
+                                    snapshot_key=restore_key,
+                                    snapshot_sha=restore_sha,
+                                    max_bytes=max(MAX_WORKSPACE_BYTES, active_settings.code_sandbox.workspace_max_bytes),
+                                    settings=active_settings,
+                                )
+                            except Exception as exc:
+                                raise WorkspaceUnrecoverableError(
+                                    f"工作区快照恢复失败（已保留旧快照，拒绝激活空工作区）：{type(exc).__name__}"
+                                ) from None
 
-                        if scope.workspace_readonly and not persistent_ws_volumes:
+                        if scope.workspace_readonly:
                             await _seal_backend_readonly(self._backend, created_compute)
                         if require_network_deny:
                             await assert_compute_network_deny_satisfied(created_compute)
@@ -1554,7 +1277,6 @@ class SandboxSessionManager:
                             identity=prov_identity,
                             run=run,
                             compute=created_compute,
-                            has_workspace_dir=created_storage.workspace_dir is not None,
                             synced_inputs=synced_inputs,
                             provisioned_contract=required_contract,
                             now=now,
@@ -1592,11 +1314,7 @@ class SandboxSessionManager:
                         with suppress(Exception):
                             await old_to_kill.destroy()
 
-                    cleanup_key = (
-                        staged_snapshot[0]
-                        if (staged_snapshot is not None and staged_snapshot_persisted)
-                        else (snapshot_key if migrated_legacy_snapshot else None)
-                    )
+                    cleanup_key = staged_snapshot[0] if (staged_snapshot is not None and staged_snapshot_persisted) else None
                     if cleanup_key:
                         cleared = False
                         try:
@@ -1612,17 +1330,13 @@ class SandboxSessionManager:
                                         lease_row.snapshot_storage_key = None
                                         lease_row.snapshot_sha256 = None
                                         lease_row.snapshot_bytes = 0
-                                        if migrated_legacy_snapshot and persistent_ws_volumes:
-                                            lease_row.workspace_node_id = current_sandbox_node_id()
-                                            if restored_manifest:
-                                                lease_row.workspace_manifest_sha256 = restored_manifest
                                         cleared = True
                         except Exception as exc:
                             logger.warning("激活后清理临时快照元数据失败（保留已激活实例） lease_id={} err={}", lease_id, type(exc).__name__)
                         if cleared:
                             with suppress(Exception):
                                 await delete_blob(cleanup_key, namespace=SANDBOX_BLOB_NAMESPACE, settings=active_settings.artifact)
-                            if staged_snapshot is not None and snapshot_key and snapshot_key != cleanup_key:
+                            if snapshot_key and snapshot_key != cleanup_key:
                                 with suppress(Exception):
                                     await delete_blob(snapshot_key, namespace=SANDBOX_BLOB_NAMESPACE, settings=active_settings.artifact)
                 else:
@@ -1865,7 +1579,6 @@ class SandboxSessionManager:
         identity: ProvisioningIdentity,
         run: AgentRun | None,
         compute: ComputeInstance,
-        has_workspace_dir: bool,
         synced_inputs: dict[str, dict[str, str | int]],
         now: datetime,
         expires_at: datetime,
@@ -1908,8 +1621,6 @@ class SandboxSessionManager:
                     lease.provisioned_contract_json = provisioned_contract.to_dict()
                 lease.last_active_at = now
                 lease.idle_expires_at = expires_at
-                if has_workspace_dir:
-                    lease.workspace_node_id = current_sandbox_node_id()
                 return True
 
     async def _rollback_provisioning_lease(
@@ -1924,10 +1635,6 @@ class SandboxSessionManager:
         settings: AppSettings,
     ) -> None:
         del settings
-        persistent_ws = bool(getattr(self._backend, "supports_persistent_workspace_volumes", False))
-        resolver = getattr(self._backend, "resolve_workspace_host_dir", None)
-        ws_dir = resolver(scope.scope_key) if (persistent_ws and callable(resolver)) else None
-        has_local_ws = isinstance(ws_dir, Path) and await asyncio.to_thread(_has_workspace_files, ws_dir)
         ledger_active_sid: str | None = None
         activated = False
         with system_cross_tenant_scope("sandbox_rollback"):
@@ -1939,7 +1646,7 @@ class SandboxSessionManager:
                         and lease.provisioning_token == prov_token
                         and int(lease.provisioning_generation or 0) == identity.generation
                     ):
-                        keep_hibernated = scope.persistent and (bool(lease.snapshot_storage_key) or has_local_ws)
+                        keep_hibernated = scope.persistent and bool(lease.snapshot_storage_key)
                         lease.state = SandboxLeaseState.HIBERNATED if keep_hibernated else SandboxLeaseState.DESTROYED
                         lease.sandbox_id = None
                         lease.provisioning_token = None
@@ -2311,17 +2018,13 @@ async def _hibernate_single_lease(
         claimed_sandbox_id = row.sandbox_id
         claimed_gen = int(row.provisioning_generation or 0)
         claimed_ver = int(row.workspace_version or 0)
-        claimed_node = getattr(row, "workspace_node_id", None)
-        claimed_manifest = getattr(row, "workspace_manifest_sha256", None)
         old_snapshot_key = row.snapshot_storage_key
 
-    persistent_ws = bool(getattr(backend, "supports_persistent_workspace_volumes", False))
     new_snap_key: str | None = None
     new_snap_sha: str | None = None
     new_snap_bytes = 0
     verified_ver: int | None = None
     verified_manifest: str | None = None
-    verified_node: str | None = None
     snapshot_persisted = False
     export_failed = False
 
@@ -2342,8 +2045,6 @@ async def _hibernate_single_lease(
             row.workspace_version = verified_ver
             if verified_manifest:
                 row.workspace_manifest_sha256 = verified_manifest
-            if verified_node:
-                row.workspace_node_id = verified_node
 
     if claimed_sandbox_id:
         compute: ComputeInstance | None = compute_hint if (compute_hint is not None and compute_hint.instance_id == claimed_sandbox_id) else None
@@ -2355,7 +2056,7 @@ async def _hibernate_single_lease(
                 export_failed = True
                 logger.warning("休眠连接会话沙箱失败，保留租约延期重试 scope={} err={}", claimed_scope, type(exc).__name__)
         if compute is not None:
-            if claimed_persistent and not persistent_ws:
+            if claimed_persistent:
                 try:
                     active_storage = storage or open_backend_storage(backend, compute, scope_key=claimed_scope)
                     new_snap_key, new_snap_sha, new_snap_bytes = await _export_workspace_snapshot_to_blob(active_storage, settings=settings)
@@ -2378,37 +2079,6 @@ async def _hibernate_single_lease(
                             await delete_blob(new_snap_key, namespace=SANDBOX_BLOB_NAMESPACE, settings=settings.artifact)
                     new_snap_key, new_snap_sha, new_snap_bytes = None, None, 0
                     logger.warning("休眠导出工作区快照失败，保留活跃容器 scope={} err={}", claimed_scope, type(exc).__name__)
-            elif claimed_persistent and persistent_ws:
-                resolver = getattr(backend, "resolve_workspace_host_dir", None)
-                ws_dir = resolver(claimed_scope) if (claimed_scope and callable(resolver)) else None
-                if isinstance(ws_dir, Path):
-                    cur_node = current_sandbox_node_id()
-                    valid, reason, local_ver, _ = await asyncio.to_thread(
-                        _validate_local_volume_against_ledger_sync,
-                        ws_dir,
-                        committed_ver=claimed_ver,
-                        recorded_node=claimed_node,
-                        recorded_manifest=claimed_manifest,
-                        cur_node=cur_node,
-                        check_manifest=False,
-                    )
-                    if not valid:
-                        export_failed = True
-                        logger.warning("休眠前校验本地持久卷失败（{}），保留计算实例 scope={}", reason, claimed_scope)
-                    else:
-                        verified_manifest, outputs = await asyncio.to_thread(compute_workspace_manifest_sync, ws_dir)
-                        has_files = await asyncio.to_thread(_has_workspace_files, ws_dir)
-                        verified_ver = local_ver if local_ver > 0 else (1 if has_files else claimed_ver)
-                        verified_node = cur_node
-                        if verified_ver > 0:
-                            await asyncio.to_thread(
-                                sync_workspace_meta_sync,
-                                ws_dir,
-                                version=verified_ver,
-                                node_id=cur_node,
-                                manifest_sha256=verified_manifest,
-                                output_paths=outputs,
-                            )
 
             if export_failed:
                 await release_backend_client(backend, compute)
@@ -2545,8 +2215,6 @@ async def reconcile_orphan_sandboxes(
         "skipped_unproven": 0,
         "skipped_claimed": 0,
     }
-    persistent_ws = bool(getattr(backend, "supports_persistent_workspace_volumes", False))
-    resolver = getattr(backend, "resolve_workspace_host_dir", None)
     cleanup_fn = getattr(backend, "cleanup_provisioning_leak", None)
 
     with system_cross_tenant_scope("sandbox_reconcile"):
@@ -2566,7 +2234,6 @@ async def reconcile_orphan_sandboxes(
         for stale_lease_id in stale_prov_ids:
             reclaim_tok = uuid4().hex
             claimed_identity: ProvisioningIdentity | None = None
-            claimed_scope = ""
             claimed_persistent = False
             claimed_gen = 0
             async with sessions.begin() as db:
@@ -2579,7 +2246,6 @@ async def reconcile_orphan_sandboxes(
                     counts["skipped_claimed"] += 1
                     continue
                 row.reclaim_token, row.reclaim_started_at = reclaim_tok, now
-                claimed_scope = row.scope_key
                 claimed_persistent = _is_persistent_scope_key(row.scope_key, row.session_id)
                 claimed_gen = int(row.provisioning_generation or 0)
                 if claimed_gen > 0 and row.resource_marker:
@@ -2587,8 +2253,6 @@ async def reconcile_orphan_sandboxes(
             if claimed_identity is not None and callable(cleanup_fn):
                 with suppress(Exception):
                     await cleanup_fn(identity=claimed_identity, active_sandbox_id=None)
-            ws_dir = resolver(claimed_scope) if (claimed_scope and persistent_ws and callable(resolver)) else None
-            has_local_ws = isinstance(ws_dir, Path) and await asyncio.to_thread(_has_workspace_files, ws_dir)
             async with sessions.begin() as db:
                 row = await db.scalar(select(SandboxLease).where(SandboxLease.id == stale_lease_id).with_for_update())
                 if (
@@ -2598,7 +2262,7 @@ async def reconcile_orphan_sandboxes(
                     or int(row.provisioning_generation or 0) != claimed_gen
                 ):
                     continue
-                keep_hibernated = claimed_persistent and (bool(row.snapshot_storage_key) or has_local_ws)
+                keep_hibernated = claimed_persistent and bool(row.snapshot_storage_key)
                 row.state = SandboxLeaseState.HIBERNATED if keep_hibernated else SandboxLeaseState.DESTROYED
                 row.sandbox_id = None
                 row.provisioning_token = None
@@ -2732,7 +2396,7 @@ async def destroy_scope_sandbox(
     )
     scope_key = _safe_scope_token(raw_key)
     escaped_prefix = f"{_escape_sql_like(scope_key)}:sub:%"
-    targets: list[tuple[str, str | None, str | None]] = []
+    targets: list[tuple[str | None, str | None]] = []
     async with sessions.begin() as db:
         leases = list(
             (
@@ -2754,7 +2418,7 @@ async def destroy_scope_sandbox(
         if not leases:
             return
         for lease in leases:
-            targets.append((lease.scope_key, lease.sandbox_id, lease.snapshot_storage_key))
+            targets.append((lease.sandbox_id, lease.snapshot_storage_key))
             lease.state = SandboxLeaseState.DESTROYED
             lease.sandbox_id = None
             lease.snapshot_storage_key = None
@@ -2763,31 +2427,14 @@ async def destroy_scope_sandbox(
             lease.synced_inputs = None
             lease.idle_expires_at = None
 
-    persistent_ws = bool(getattr(active_backend, "supports_persistent_workspace_volumes", False))
-    ws_root = active_settings.code_sandbox.workspace_dir.strip()
-    for lease_scope, sandbox_id, snapshot_key in targets:
+    for sandbox_id, snapshot_key in targets:
         if sandbox_id:
             compute = None
             with suppress(Exception):
                 compute = await active_backend.connect(sandbox_id)
             if compute is not None:
-                if persistent_ws:
-                    with suppress(Exception):
-                        await compute.execute(
-                            ComputeExecRequest(
-                                language="bash",
-                                source="rm -rf /workspace/* /workspace/.[!.]* /workspace/..?*",
-                                cwd="/workspace",
-                                timeout_seconds=15,
-                            )
-                        )
                 with suppress(Exception):
                     await compute.destroy()
-        if ws_root:
-            ws_dir = Path(ws_root).expanduser() / scope_workspace_subpath(lease_scope)
-            if ws_dir.is_dir() and not ws_dir.is_symlink():
-                with suppress(PermissionError, FileNotFoundError):
-                    await asyncio.to_thread(remove_tree, ws_dir)
         if snapshot_key:
             with suppress(Exception):
                 await delete_blob(snapshot_key, namespace=SANDBOX_BLOB_NAMESPACE, settings=active_settings.artifact)
@@ -2808,7 +2455,6 @@ def _prune_directories(
     *,
     active_sandbox_ids: set[str],
     protected_skill_hashes: set[str],
-    protected_workspace_subpaths: set[str],
     prune_unreferenced_packages: bool,
     cutoff: float,
     settings: CodeSandboxSettings | None = None,
@@ -2835,8 +2481,6 @@ def _prune_directories(
         or (bool(re.fullmatch(r"[a-f0-9]{64}", p.name)) and prune_unreferenced_packages and p.name not in protected_skill_hashes),
     )
     _sweep(sandbox_root / "bwrap-instances", lambda p: p.name.startswith("bwrap-") and p.name not in active_sandbox_ids)
-    if (ws_root := active.workspace_dir.strip()):
-        _sweep(Path(ws_root).expanduser(), lambda p: bool(re.fullmatch(r"ws-[a-f0-9]{32}", p.name)) and p.name not in protected_workspace_subpaths)
     return removed
 
 
@@ -2858,22 +2502,19 @@ async def prune_local_tool_directories(
     hash_loader = _REFERENCED_SKILL_HASH_LOADER.get()
     active_ids: set[str] = set()
     mounted_hashes: set[str] = set()
-    protected_ws: set[str] = set()
     db_hashes: set[str] = set()
     with system_cross_tenant_scope("sandbox_local_dir_gc"):
         async with sessions() as db:
             rows = (
                 await db.execute(
-                    select(SandboxLease.state, SandboxLease.scope_key, SandboxLease.sandbox_id, SandboxLease.synced_inputs).where(
+                    select(SandboxLease.state, SandboxLease.sandbox_id, SandboxLease.synced_inputs).where(
                         SandboxLease.state.in_(
                             (SandboxLeaseState.PROVISIONING, SandboxLeaseState.ACTIVE, SandboxLeaseState.HIBERNATING, SandboxLeaseState.HIBERNATED)
                         )
                     )
                 )
             ).all()
-            for state, lease_scope, sid, synced in rows:
-                if lease_scope:
-                    protected_ws.add(scope_workspace_subpath(lease_scope))
+            for state, sid, synced in rows:
                 if state in (SandboxLeaseState.ACTIVE, SandboxLeaseState.HIBERNATING):
                     if sid is not None:
                         active_ids.add(sid)
@@ -2885,7 +2526,6 @@ async def prune_local_tool_directories(
         _prune_directories,
         active_sandbox_ids=active_ids,
         protected_skill_hashes=mounted_hashes | db_hashes,
-        protected_workspace_subpaths=protected_ws,
         prune_unreferenced_packages=hash_loader is not None,
         cutoff=cutoff,
         settings=active,

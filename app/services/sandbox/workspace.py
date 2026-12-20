@@ -109,14 +109,10 @@ from app.services.sandbox.mounts import (
 )
 from app.services.sandbox.storage import (
     MERGE_STALE_SECONDS,
-    LocalPosixWorkspaceStorage,
     StorageRoot,
-    WorkspacePathLockRegistry,
     WorkspaceStorage,
-    commit_deliverable_blobs_to_parent_workspace,
     list_local_skill_dir_sync,
     open_local_skill_file_sync,
-    read_workspace_commit_snapshot_sync,
     stat_local_skill_entry_sync,
 )
 
@@ -774,7 +770,7 @@ async def load_committed_run_deliverable_blobs(
     return [by_rel[rel] for rel in sorted(by_rel)], sorted(set(skipped))
 
 
-# ── 无持久卷合并（单一内存规划 + 快照先写后提交） ──
+# ── 快照合并（单一内存规划 + 快照先写后提交） ──
 
 
 def _plan_snapshot_merge(
@@ -815,7 +811,7 @@ def _plan_snapshot_merge(
     return merged_files, writes, committed_paths, conflict_pairs, artifact_ids
 
 
-async def _commit_no_volume_merge_atomically(
+async def _commit_snapshot_merge_atomically(
     sessions: async_sessionmaker[AsyncSession],
     *,
     child_run: AgentRun,
@@ -895,7 +891,7 @@ async def _commit_no_volume_merge_atomically(
             )
 
 
-async def _commit_deliverable_blobs_without_persistent_volume(
+async def _commit_deliverable_blobs_via_snapshot(
     sessions: async_sessionmaker[AsyncSession],
     *,
     child_run: AgentRun,
@@ -1046,7 +1042,7 @@ async def _commit_deliverable_blobs_without_persistent_volume(
                     if needs_write:
                         await active_storage.write_bytes(target_rel, data, append=False)
 
-            persisted, commit_res = await _commit_no_volume_merge_atomically(
+            persisted, commit_res = await _commit_snapshot_merge_atomically(
                 sessions,
                 child_run=child_run,
                 parent_scope=parent_scope,
@@ -1217,10 +1213,6 @@ async def commit_isolated_run_deliverables_to_parent(
     target_parent_scope_key: str | None = None
     effective_parent_scope: SandboxScope | None = None
     active_manager: SandboxSessionManager | None = None
-    parent_dir: Path | None = None
-    child_dir: Path | None = None
-    parent_ledger_ver: int | None = None
-    parent_ledger_manifest: str | None = None
 
     if blobs or frozen_expected:
         target_parent_scope_key = scope.parent_scope_key or parent_scope.readonly_source_scope_key or parent_scope.scope_key
@@ -1231,33 +1223,11 @@ async def commit_isolated_run_deliverables_to_parent(
         active_manager = (
             manager if manager is not None else SandboxSessionManager(backend=get_shared_sandbox_backend(active), settings=active, owns_backend=False)
         )
-        resolver = getattr(active_manager.backend, "resolve_workspace_host_dir", None)
-        p_raw = resolver(target_parent_scope_key) if callable(resolver) else None
-        c_raw = resolver(scope.scope_key) if callable(resolver) else None
-        parent_dir = p_raw if isinstance(p_raw, Path) else None
-        child_dir = c_raw if isinstance(c_raw, Path) else None
         effective_parent_scope = (
             replace(parent_scope, scope_key=target_parent_scope_key, workspace_readonly=False)
             if (parent_scope.scope_key != target_parent_scope_key or parent_scope.workspace_readonly)
             else parent_scope
         )
-        if parent_dir is not None:
-            try:
-                with tenant_scope(effective_parent_scope.tenant_id):
-                    await active_manager.verify_persistent_volume_recoverable(sessions, effective_parent_scope, allow_snapshot_restore=False)
-                    async with sessions() as db:
-                        p_lease = await db.scalar(select(SandboxLease).where(SandboxLease.scope_key == target_parent_scope_key))
-                        if p_lease is not None and p_lease.state == SandboxLeaseState.HIBERNATED:
-                            parent_ledger_ver = int(p_lease.workspace_version or 0)
-                            parent_ledger_manifest = p_lease.workspace_manifest_sha256
-            except Exception as exc:
-                await _record_error(
-                    child_run,
-                    exc,
-                    failed=False,
-                    outputs=declared_output_paths or [b.source_path for b in blobs] or [d.path for d in frozen_expected],
-                )
-                raise
 
     if frozen_expected:
         try:
@@ -1339,56 +1309,7 @@ async def commit_isolated_run_deliverables_to_parent(
 
     assert target_parent_scope_key is not None and effective_parent_scope is not None and active_manager is not None
     try:
-        if parent_dir is not None:
-            result = await commit_deliverable_blobs_to_parent_workspace(
-                run_id=child_run.id,
-                parent_run_id=child_run.parent_run_id,
-                parent_scope_key=target_parent_scope_key,
-                parent_dir=parent_dir,
-                child_dir=child_dir,
-                thread_id=child_run.thread_id,
-                lock_registry=active_manager.path_lock_registry,
-                deliverables=blobs,
-                skipped_paths=skipped_paths,
-                conflict_policy=conflict_policy,
-                expected_parent_base_version=expected_parent_base_version,
-                expected_parent_ledger_version=parent_ledger_ver,
-                expected_parent_manifest_sha256=parent_ledger_manifest,
-                max_workspace_bytes=active.code_sandbox.workspace_max_bytes,
-                max_workspace_files=active.code_sandbox.workspace_max_files,
-                artifact_settings=active.artifact,
-            )
-            commit_node_id: str | None = None
-            need_lease_sync = bool(result.committed or (result.parent_version and result.parent_version > int(parent_ledger_ver or 0)))
-            if need_lease_sync:
-                commit_res = await asyncio.to_thread(read_workspace_commit_snapshot_sync, parent_dir)
-                commit_node_id = commit_res.node_id
-                with tenant_scope(effective_parent_scope.tenant_id):
-                    await active_manager.ensure_storage_lease(sessions, effective_parent_scope, commit_result=commit_res)
-            await persist_isolated_workspace_merge_state(
-                sessions,
-                child_run.id,
-                status="merged",
-                intent_id=claimed_intent_id,
-                scope_key=target_parent_scope_key,
-                parent_run_id=child_run.parent_run_id,
-                checkpoint_id=child_run.checkpoint_id,
-                lease_epoch=int(child_run.lease_epoch or 0),
-                merged_paths=result.committed_paths,
-                conflict_paths=result.conflict_paths,
-                skipped_paths=result.skipped_paths,
-                artifact_ids=result.artifact_ids,
-                declared_output_paths=declared_output_paths or [b.source_path for b in blobs],
-                parent_version=result.parent_version,
-                parent_manifest_sha256=result.parent_manifest_sha256,
-                node_id=commit_node_id,
-                create_lease_scope=effective_parent_scope if need_lease_sync else None,
-                lease_provider=active_manager.backend.backend_name if need_lease_sync else None,
-                committed=result.committed,
-                expected_attempt_token=attempt_token,
-            )
-            return result
-        return await _commit_deliverable_blobs_without_persistent_volume(
+        return await _commit_deliverable_blobs_via_snapshot(
             sessions,
             child_run=child_run,
             parent_scope=effective_parent_scope,
@@ -1539,7 +1460,7 @@ async def reconcile_pending_isolated_workspace_commits(
 
 
 class SandboxWorkspaceBackend(WorkspaceBackend, SupportsFilesystem, SupportsCommands, SupportsMove, SupportsRealpath, SupportsRunInDirectory):
-    """将扁平 LocalPosixWorkspaceStorage + bwrap/OpenSandbox 计算后端适配为原生 pydantic_ai WorkspaceBackend。"""
+    """将无卷沙箱工作区（S3 快照 + 远端/本地隔离容器）适配为原生 pydantic_ai WorkspaceBackend。"""
 
     def __init__(
         self,
@@ -1572,15 +1493,9 @@ class SandboxWorkspaceBackend(WorkspaceBackend, SupportsFilesystem, SupportsComm
         shared_outputs_fn = getattr(manager, "recorded_output_paths_for_run", None)
         self._recorded_output_paths: set[str] = shared_outputs_fn(run.id) if callable(shared_outputs_fn) else set()
         self._acquired = False
-        self._storage_touched = False
-        self._storage_lease_ensured = False
-        self._volume_recovery_checked = False
-        self._isolated_fork_ensured = False
         self._cached_handle: ManagedSandboxHandle | None = None
         self._cached_at = 0.0
         self._cached_skill_revision = -1
-        self._storage: LocalPosixWorkspaceStorage | None = None
-        self._storage_dir: Path | None = None
         self._virtual_inputs_cache: dict[str, Any] | None = None
         self._skill_mounts_cache: dict[str, SandboxSkillMount] | None = None
         self._skill_mounts_revision = -1
@@ -1615,8 +1530,6 @@ class SandboxWorkspaceBackend(WorkspaceBackend, SupportsFilesystem, SupportsComm
         ):
             self._scope = resolved
             self._ref = WorkspaceRef(provider=self._manager.backend.backend_name, id=resolved.scope_key)
-            self._storage = None
-            self._storage_dir = None
             if not self._mount_plan_explicit:
                 self._mount_plan = self._build_mount_plan(resolved)
         self._scope_resolved = True
@@ -1640,19 +1553,11 @@ class SandboxWorkspaceBackend(WorkspaceBackend, SupportsFilesystem, SupportsComm
 
     @property
     def was_acquired(self) -> bool:
-        return self._acquired or self._storage_touched or self._manager.has_active_run(self._run.id) or self._manager.has_storage_run(self._run.id)
+        return self._acquired or self._manager.has_active_run(self._run.id) or self._manager.has_storage_run(self._run.id)
 
     @property
     def is_persistent(self) -> bool:
         return self._scope.persistent
-
-    @property
-    def local_workspace_dir(self) -> Path | None:
-        if self._cached_handle is not None and isinstance(self._cached_handle.storage.workspace_dir, Path):
-            return self._cached_handle.storage.workspace_dir
-        resolver = getattr(self._manager.backend, "resolve_workspace_host_dir", None)
-        ws_dir = resolver(self._scope.readonly_source_scope_key or self._scope.scope_key) if callable(resolver) else None
-        return ws_dir if isinstance(ws_dir, Path) else None
 
     async def working_dir(self) -> str:
         return "/workspace"
@@ -1693,63 +1598,12 @@ class SandboxWorkspaceBackend(WorkspaceBackend, SupportsFilesystem, SupportsComm
                 return await _check()
         return await _check()
 
-    def _get_local_storage(self) -> LocalPosixWorkspaceStorage | None:
-        ws_dir = self.local_workspace_dir
-        if ws_dir is None:
-            return None
-        if self._storage is None or self._storage_dir != ws_dir:
-            lock_reg = getattr(self._manager, "path_lock_registry", None)
-            self._storage = LocalPosixWorkspaceStorage(
-                scope_key=self._scope.scope_key,
-                workspace_dir=ws_dir,
-                max_workspace_bytes=self._settings.code_sandbox.workspace_max_bytes,
-                max_workspace_files=self._settings.code_sandbox.workspace_max_files,
-                lock_registry=lock_reg if isinstance(lock_reg, WorkspacePathLockRegistry) else WorkspacePathLockRegistry(),
-            )
-            self._storage_dir = ws_dir
-        return self._storage
-
-    async def _prepare_local_storage(self, *, for_write: bool = False) -> LocalPosixWorkspaceStorage | None:
-        await self._ensure_scope_resolved()
-        storage = self._get_local_storage()
-        if storage is None:
-            return None
-        if for_write and not self._volume_recovery_checked and self._sessions is not None:
-            verify_fn = getattr(self._manager, "verify_persistent_volume_recoverable", None)
-            if callable(verify_fn):
-                await verify_fn(self._sessions, self._scope)
-            self._volume_recovery_checked = True
-        if not self._isolated_fork_ensured and self._scope.parent_scope_key:
-            fork_fn = getattr(self._manager, "ensure_isolated_workspace_forked", None)
-            if callable(fork_fn):
-                await fork_fn(self._scope, self._settings, ancestor_scopes=self._ancestor_scopes)
-            self._isolated_fork_ensured = True
-        return storage
-
-    async def _mark_storage_touched(self, *, commit_result: WorkspaceCommitResult | None = None) -> None:
-        self._storage_touched = True
-        if self._sessions is None:
-            return
-        if callable((reg_fn := getattr(self._manager, "register_storage_run", None))):
-            reg_fn(self._run, sessions=self._sessions, settings=self._settings, scope=self._scope)
-        if not self._storage_lease_ensured or commit_result is not None:
-            if callable((ensure_fn := getattr(self._manager, "ensure_storage_lease", None))):
-                await ensure_fn(self._sessions, self._scope, commit_result=commit_result)
-            self._storage_lease_ensured = True
-
     async def committed_version(self) -> int:
-        storage = await self._prepare_local_storage(for_write=True)
-        return await storage.read_version() if storage is not None else 0
+        return 0
 
     async def commit(self, *, expected_base_version: int | None = None) -> WorkspaceCommitResult:
         if self._mount_plan.workspace_mount.read_only:
             raise WorkspaceReadOnlyError("当前工作区为只读模式，禁止提交修改")
-        storage = await self._prepare_local_storage(for_write=True)
-        if storage is not None:
-            result = await storage.commit(expected_base_version=expected_base_version)
-            self._recorded_output_paths.update(result.output_paths)
-            await self._mark_storage_touched(commit_result=result)
-            return result
         entries = await (await self._acquire_handle()).storage.list_entries("workspace")
         digest = hashlib.sha256()
         outputs: list[str] = []
@@ -1977,8 +1831,6 @@ class SandboxWorkspaceBackend(WorkspaceBackend, SupportsFilesystem, SupportsComm
         if root == "workspace":
             if rel in self._known_dirs:
                 return True
-            if (storage := await self._prepare_local_storage()) is not None:
-                return await storage.exists(rel)
             if not await self._has_materialized_remote_workspace():
                 return False
         elif root == "input":
@@ -2012,13 +1864,6 @@ class SandboxWorkspaceBackend(WorkspaceBackend, SupportsFilesystem, SupportsComm
             return FileEntry(name=root, path=f"/{root}", is_dir=True, size=None)
 
         if root == "workspace":
-            if (storage := await self._prepare_local_storage()) is not None:
-                try:
-                    return await storage.stat(rel)
-                except FileNotFoundError:
-                    if rel in self._known_dirs:
-                        return FileEntry(name=PurePosixPath(rel).name, path=f"/workspace/{rel}", is_dir=True, size=None)
-                    raise FileNotFoundError(path) from None
             if not await self._has_materialized_remote_workspace():
                 if rel in self._known_dirs:
                     return FileEntry(name=PurePosixPath(rel).name, path=f"/workspace/{rel}", is_dir=True, size=None)
@@ -2059,14 +1904,6 @@ class SandboxWorkspaceBackend(WorkspaceBackend, SupportsFilesystem, SupportsComm
         if root == "root":
             return [FileEntry(name=r, path=p, is_dir=True, size=None) for p, r in _ROOT_PREFIXES]
         if root == "workspace":
-            if (storage := await self._prepare_local_storage()) is not None:
-                try:
-                    entries = await storage.list_dir(rel)
-                except FileNotFoundError:
-                    if not (rel and rel in self._known_dirs):
-                        raise FileNotFoundError(path) from None
-                    entries = []
-                return self._merge_known_dirs({e.name: e for e in entries}, rel)
             if not await self._has_materialized_remote_workspace():
                 if rel and rel not in self._known_dirs:
                     raise FileNotFoundError(path)
@@ -2124,13 +1961,7 @@ class SandboxWorkspaceBackend(WorkspaceBackend, SupportsFilesystem, SupportsComm
         if root == "root" or not rel:
             raise IsADirectoryError(path)
         if root == "workspace":
-            if (storage := await self._prepare_local_storage()) is not None:
-                try:
-                    return await storage.read_bytes(rel)
-                except PermissionError:
-                    if not self._has_active_compute_sandbox():
-                        raise
-            elif not await self._has_materialized_remote_workspace():
+            if not await self._has_materialized_remote_workspace():
                 raise FileNotFoundError(path)
         elif root == "input":
             if (v_inputs := await self._resolve_virtual_inputs()) is not None:
@@ -2167,15 +1998,7 @@ class SandboxWorkspaceBackend(WorkspaceBackend, SupportsFilesystem, SupportsComm
         if root == "root" or not rel:
             raise IsADirectoryError(path)
         if root == "workspace":
-            if (storage := await self._prepare_local_storage()) is not None:
-                try:
-                    async with storage.open_readable_file(rel, max_bytes=max_bytes) as local_path:
-                        yield local_path
-                    return
-                except PermissionError:
-                    if not self._has_active_compute_sandbox():
-                        raise
-            elif not await self._has_materialized_remote_workspace():
+            if not await self._has_materialized_remote_workspace():
                 raise FileNotFoundError(path)
         elif root == "input":
             if (v_inputs := await self._resolve_virtual_inputs()) is not None:
@@ -2216,11 +2039,7 @@ class SandboxWorkspaceBackend(WorkspaceBackend, SupportsFilesystem, SupportsComm
             raise IsADirectoryError(path)
         if len(data) > MAX_WORKSPACE_TEXT_BYTES * 8:
             raise ValueError(f"写入文件超出容量上限：{path}")
-        if (storage := await self._prepare_local_storage(for_write=True)) is not None:
-            await storage.write_bytes(rel, data, expected_base_version=expected_base_version)
-            await self._mark_storage_touched()
-        else:
-            await (await self._remote_storage()).write_bytes(rel, data, append=False, expected_base_version=expected_base_version)
+        await (await self._remote_storage()).write_bytes(rel, data, append=False, expected_base_version=expected_base_version)
         if rel.startswith("output/"):
             self._recorded_output_paths.add(rel)
         if "/" in rel and (parent := str(PurePosixPath(rel).parent)) not in ("", "."):
@@ -2233,10 +2052,6 @@ class SandboxWorkspaceBackend(WorkspaceBackend, SupportsFilesystem, SupportsComm
             return
         parts = rel.split("/")
         self._known_dirs.update("/".join(parts[:i]) for i in range(1, len(parts) + 1))
-        if (storage := await self._prepare_local_storage(for_write=True)) is not None:
-            await storage.make_dir(rel)
-            await self._mark_storage_touched()
-            return
         await (await self._remote_storage()).make_dir(rel)
 
     async def remove(self, path: str, *, expected_base_version: int | None = None) -> None:
@@ -2245,12 +2060,6 @@ class SandboxWorkspaceBackend(WorkspaceBackend, SupportsFilesystem, SupportsComm
         if not rel:
             raise ValueError("不允许删除工作区根目录")
         prefix = f"{rel}/"
-        if (storage := await self._prepare_local_storage(for_write=True)) is not None:
-            await storage.remove(rel, expected_base_version=expected_base_version)
-            await self._mark_storage_touched()
-            self._known_dirs = {d for d in self._known_dirs if d != rel and not d.startswith(prefix)}
-            self._recorded_output_paths.difference_update({p for p in self._recorded_output_paths if p == rel or p.startswith(prefix)})
-            return
         remote = await self._remote_storage()
         try:
             await remote.delete_file(rel, expected_base_version=expected_base_version)
@@ -2273,11 +2082,7 @@ class SandboxWorkspaceBackend(WorkspaceBackend, SupportsFilesystem, SupportsComm
             raise WorkspaceReadOnlyError("当前工作区为只读模式，禁止移动文件")
         if not src_rel or not dst_rel:
             raise ValueError("源路径或目标路径不能为根目录")
-        if (storage := await self._prepare_local_storage(for_write=True)) is not None:
-            await storage.move(src_rel, dst_rel, overwrite=overwrite, expected_base_version=expected_base_version)
-            await self._mark_storage_touched()
-        else:
-            await (await self._remote_storage()).move_file(src_rel, dst_rel, overwrite=overwrite, expected_base_version=expected_base_version)
+        await (await self._remote_storage()).move_file(src_rel, dst_rel, overwrite=overwrite, expected_base_version=expected_base_version)
         self._recorded_output_paths.discard(src_rel)
         if dst_rel.startswith("output/"):
             self._recorded_output_paths.add(dst_rel)
@@ -2374,10 +2179,6 @@ class SandboxWorkspaceCapability(AbstractCapability[Any]):
     @property
     def is_persistent(self) -> bool:
         return self._backend.is_persistent if self._backend is not None else True
-
-    @property
-    def local_workspace_dir(self) -> Path | None:
-        return self._backend.local_workspace_dir if self._backend is not None else None
 
     @property
     def mount_plan(self) -> MountPlan | None:

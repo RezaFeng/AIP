@@ -163,7 +163,7 @@ class _NativeMountFakeBackend:
         self.created.append((inst, storage))
         return inst
 
-    async def connect(self, instance_id: str) -> _NativeMountFakeInstance | None:
+    async def connect(self, instance_id: str, **_kw: object) -> _NativeMountFakeInstance | None:
         inst = self.instances.get(instance_id)
         return None if (inst is None or inst.destroyed) else inst
 

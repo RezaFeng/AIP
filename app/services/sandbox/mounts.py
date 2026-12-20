@@ -416,10 +416,10 @@ class BackendCapabilities:
     supports_readonly_input: bool
     supports_network_deny: bool
     supports_native_skill_mounts: bool
-    supports_persistent_workspace_volumes: bool
-    supports_background_commands: bool
-    supports_pid_isolation: bool
-    supports_resource_limits: bool
+    supports_persistent_workspace_volumes: bool = False
+    supports_background_commands: bool = False
+    supports_pid_isolation: bool = False
+    supports_resource_limits: bool = False
     supports_mount_plan: bool = True
 
 
@@ -847,15 +847,8 @@ def resolve_mount_plan(
         else sandbox_cap
     )
     network_deny = bool(settings.enable_network_deny_policy) if network_deny_override is None else bool(network_deny_override)
-    persistent_volumes = bool(
-        backend_capabilities.supports_persistent_workspace_volumes
-        if backend_capabilities is not None
-        else bool(settings.workspace_dir.strip())
-    )
     if not persistent:
         recovery_source: WorkspaceRecoverySource = "ephemeral"
-    elif persistent_volumes:
-        recovery_source = "local_volume"
     elif has_parent_fork:
         recovery_source = "parent_fork"
     else:
@@ -869,7 +862,7 @@ def resolve_mount_plan(
             else (settings.backend.strip().lower() != "bwrap" and bool(settings.service_url.strip()))
         )
     )
-    resolved_node = node_affinity or (current_sandbox_node_id() if persistent_volumes else None)
+    resolved_node = node_affinity
     ws_source = workspace_source_scope_key or scope_key
     limits = ResourceLimits(
         cpus=resource_spec.cpus,

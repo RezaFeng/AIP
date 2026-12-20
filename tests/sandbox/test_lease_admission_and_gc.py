@@ -123,7 +123,7 @@ class _LedgerFakeBackend:
         self.storages[sid] = InMemorySandboxFiles(workspace_dir=self.resolve_workspace_host_dir(mount_plan.scope_key))
         return inst
 
-    async def connect(self, instance_id: str) -> _LedgerFakeInstance | None:
+    async def connect(self, instance_id: str, **_kw: object) -> _LedgerFakeInstance | None:
         inst = self.instances.get(instance_id)
         if inst is None or inst.destroyed:
             return None
@@ -230,8 +230,6 @@ async def test_write_ahead_provisioning_and_hard_admission_rejects_when_full(tmp
         backend="opensandbox",
         service_url="http://sandbox:8090",
         max_active_containers=1,
-        workspace_volume="y-point-workspaces",
-        workspace_dir=str(ws_root),
     )
     settings = AppSettings(artifact=ArtifactStorageSettings(), code_sandbox=cs)
     manager = SandboxSessionManager(backend=backend, settings=settings)
@@ -284,8 +282,6 @@ async def test_provisioning_timeout_and_cancel_rollback_and_cleanup_leak(tmp_pat
         code_sandbox=CodeSandboxSettings(
             backend="opensandbox",
             service_url="http://sandbox:8090",
-            workspace_volume="y-point-workspaces",
-            workspace_dir=str(ws_root),
         ),
     )
 
@@ -355,8 +351,6 @@ async def test_isolated_ephemeral_compute_destroyed_immediately_on_close_run(tmp
         code_sandbox=CodeSandboxSettings(
             backend="opensandbox",
             service_url="http://sandbox:8090",
-            workspace_volume="y-point-workspaces",
-            workspace_dir=str(ws_root),
             idle_ttl_seconds=1200,
         ),
     )
@@ -438,9 +432,7 @@ async def test_opensandbox_cold_start_semaphore_metadata_and_warm_pool_governanc
     cs_vol = CodeSandboxSettings(
         backend="opensandbox",
         service_url="http://sandbox:8090",
-        warm_pool_max_idle=2,
-        workspace_volume="y-point-workspaces",
-        workspace_dir=str(tmp_path / "ws-vol"),
+        warm_pool_max_idle=0,
     )
     backend_vol = OpenSandboxBackend(cs_vol)
     assert await backend_vol._ensure_pool(image=cs_vol.image, cpus=2.0, memory_mib=2048) is None
@@ -474,13 +466,11 @@ async def test_opensandbox_cold_start_semaphore_metadata_and_warm_pool_governanc
         assert meta["y_point_managed"] == "1"
         assert meta["y_point_lease_id"].isdigit()
 
-    # 2) 无共享卷模式：预热池注入 y_point_pool 元数据，认领后 patch_metadata 清空 y_point_pool 并绑定 y_point_lease_id
+    # 2) 无卷统一模式：预热池始终启用，认领后 patch_metadata 清空 y_point_pool 并绑定 y_point_lease_id
     cs_novol = CodeSandboxSettings(
         backend="opensandbox",
         service_url="http://sandbox:8090",
         warm_pool_max_idle=1,
-        workspace_volume="",
-        workspace_dir="",
     )
     backend_novol = OpenSandboxBackend(cs_novol)
     patched: list[dict[str, str | None]] = []
@@ -538,8 +528,6 @@ async def test_reconcile_orphan_sandboxes_recovers_stale_provisioning_and_kills_
         code_sandbox=CodeSandboxSettings(
             backend="opensandbox",
             service_url="http://sandbox:8090",
-            workspace_volume="y-point-workspaces",
-            workspace_dir=str(ws_root),
         ),
     )
     now = shanghai_now(naive=True)
@@ -663,8 +651,6 @@ async def test_multi_tenant_sandbox_lease_preserves_tenant_id_across_full_lifecy
         code_sandbox=CodeSandboxSettings(
             backend="opensandbox",
             service_url="http://sandbox:8090",
-            workspace_volume="y-point-workspaces",
-            workspace_dir=str(ws_root),
             max_active_containers=4,
         ),
     )
@@ -701,12 +687,10 @@ async def test_multi_tenant_sandbox_lease_preserves_tenant_id_across_full_lifecy
                 assert lease.tenant_id == 2
                 assert lease.state == SandboxLeaseState.ACTIVE
 
-            # 2) 同租户二次获取、续期与纯存储态登记幂等不冲突且保留 tenant_id=2
+            # 2) 同租户二次获取、续期幂等不冲突且保留 tenant_id=2
             await manager.save_synced_inputs(sessions, handle.lease_id, {"a.txt": {"size": 1}}, ttl_seconds=120)
-            storage_lease_id = await manager.ensure_storage_lease(sessions, parent_scope)
-            assert storage_lease_id == handle.lease_id
 
-            # 3) isolated 子代理在 tenant_id=2 下写入文件并完成后，在 UNSET 作用域下 close_run 也能正确回流并登记父租约
+            # 3) isolated 子代理在 tenant_id=2 下写入交付物并完成后，在 UNSET 作用域下 close_run 也能正确回流并保留 tenant_id=2
             async with sessions.begin() as db:
                 child_run = await create_run(
                     db,
@@ -725,11 +709,7 @@ async def test_multi_tenant_sandbox_lease_preserves_tenant_id_across_full_lifecy
                 child_run = await claim_run(db, child_run.id)
             child_scope = resolve_sandbox_scope(child_run)
             assert child_scope.tenant_id == 2
-            child_dir = backend.resolve_workspace_host_dir(child_scope.scope_key)
-            assert child_dir is not None
-            (child_dir / "output").mkdir(parents=True, exist_ok=True)
             t2_payload = b"from tenant 2 child"
-            (child_dir / "output" / "t2-note.md").write_bytes(t2_payload)
             t2_key = uuid4().hex
             await write_bytes_blob(t2_key, t2_payload, settings=settings.artifact)
             manager.register_storage_run(child_run, sessions=sessions, settings=settings, scope=child_scope)
@@ -759,11 +739,9 @@ async def test_multi_tenant_sandbox_lease_preserves_tenant_id_across_full_lifecy
                 row.state = RunState.COMPLETED
 
         with unset_tenant_scope():
-            # close_run 绝不隐式回写父工作区；显式 commit_isolated_run_deliverables_to_parent 在 UNSET 作用域下也能按子运行 tenant_id=2 正确提交并登记父租约
+            # close_run 绝不隐式回写父工作区；显式 commit_isolated_run_deliverables_to_parent 在 UNSET 作用域下也能按子运行 tenant_id=2 正确提交
             await manager.close_run(child_run.id)
-            parent_dir = backend.resolve_workspace_host_dir(parent_scope.scope_key)
-            assert parent_dir is not None
-            assert not (parent_dir / "output" / "t2-note.md").exists()
+            assert await handle.storage.list_entries("workspace") == []
 
             commit_res = await commit_isolated_run_deliverables_to_parent(
                 sessions,
@@ -774,7 +752,7 @@ async def test_multi_tenant_sandbox_lease_preserves_tenant_id_across_full_lifecy
             )
             assert commit_res is not None and commit_res.committed is True
 
-        assert (parent_dir / "output" / "t2-note.md").read_text(encoding="utf-8") == "from tenant 2 child"
+        assert await handle.storage.read_bytes("output/t2-note.md") == b"from tenant 2 child"
 
         # 4) 在 tenant_scope(2) 下销毁会话沙箱可精确命中并清理该租约
         await manager.close_run(parent_run.id)

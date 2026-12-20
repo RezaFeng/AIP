@@ -141,7 +141,6 @@ async def test_no_volume_active_merge_survives_abrupt_instance_loss_and_retries_
         service_url="http://sandbox:8090",
         idle_ttl_seconds=600,
         storage_dir=str(tmp_path / "sbx"),
-        workspace_volume="",
         enable_network_deny_policy=False,
     )
     settings = AppSettings(artifact=art_settings, code_sandbox=cs)

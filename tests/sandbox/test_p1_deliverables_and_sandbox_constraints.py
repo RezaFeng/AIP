@@ -61,7 +61,7 @@ from app.services.sandbox.mounts import (
     MountPlan,
     ProvisioningIdentity,
 )
-from app.services.sandbox.storage import LocalWorkspaceStorageAdapter, WorkspacePathLockRegistry
+from app.services.sandbox.storage import LocalPosixWorkspaceStorage, WorkspacePathLockRegistry
 from app.services.sandbox.workspace import (
     SandboxWorkspaceBackend,
     SandboxWorkspaceCapability,
@@ -110,7 +110,6 @@ def _make_settings(
         code_sandbox=CodeSandboxSettings(
             backend="bwrap",
             storage_dir=str(tmp_path / "bwrap-store"),
-            workspace_dir=str(ws_root),
             timeout_seconds=sandbox_timeout,
             enable_network_deny_policy=network_deny,
         ),
@@ -450,12 +449,12 @@ async def test_p1_01_transient_parent_merge_failure_records_pending_retry_and_re
 
             import app.services.sandbox.workspace as sandbox_ws_mod
 
-            orig_commit_blobs = sandbox_ws_mod.commit_deliverable_blobs_to_parent_workspace
+            orig_commit_blobs = sandbox_ws_mod._commit_deliverable_blobs_via_snapshot
 
             async def _fail_once(*_args: Any, **_kwargs: Any) -> Any:
                 raise OSError("parent storage temporarily busy")
 
-            monkeypatch.setattr(sandbox_ws_mod, "commit_deliverable_blobs_to_parent_workspace", _fail_once)
+            monkeypatch.setattr(sandbox_ws_mod, "_commit_deliverable_blobs_via_snapshot", _fail_once)
             with pytest.raises(OSError, match="parent storage temporarily busy"):
                 await commit_completed_isolated_workspace_outputs(
                     sessions,
@@ -483,7 +482,7 @@ async def test_p1_01_transient_parent_merge_failure_records_pending_retry_and_re
                 assert int(merge_meta.get("attempts") or 0) == 1
 
             # 恢复存储后显式调用 reconcile_pending_isolated_workspace_commits
-            monkeypatch.setattr(sandbox_ws_mod, "commit_deliverable_blobs_to_parent_workspace", orig_commit_blobs)
+            monkeypatch.setattr(sandbox_ws_mod, "_commit_deliverable_blobs_via_snapshot", orig_commit_blobs)
             reconciled = await workspace_tools.reconcile_pending_isolated_workspace_commits(
                 sessions,
                 parent_run_id=parent.id,
@@ -532,7 +531,7 @@ async def test_p1_01_transient_parent_merge_failure_records_pending_retry_and_re
                     attempt=attempt_from_run(child_b),
                     settings=settings,
                 )
-            monkeypatch.setattr(sandbox_ws_mod, "commit_deliverable_blobs_to_parent_workspace", orig_commit_blobs)
+            monkeypatch.setattr(sandbox_ws_mod, "_commit_deliverable_blobs_via_snapshot", orig_commit_blobs)
 
             # 普通读取无隐式补偿副作用
             with pytest.raises(FileNotFoundError):
@@ -867,7 +866,7 @@ class _SpyComputeBackend:
         self.instances[sid] = inst
         return inst
 
-    async def connect(self, instance_id: str) -> _SpyComputeInstance | None:
+    async def connect(self, instance_id: str, **_kw: Any) -> _SpyComputeInstance | None:
         return self.instances.get(instance_id)
 
     def open_workspace_storage(
@@ -876,11 +875,11 @@ class _SpyComputeBackend:
         *,
         scope_key: str | None = None,
         lock_registry: WorkspacePathLockRegistry | None = None,
-    ) -> LocalWorkspaceStorageAdapter:
-        ws_dir = self.resolve_workspace_host_dir(scope_key or instance.mount_plan.scope_key)
-        return LocalWorkspaceStorageAdapter(
+    ) -> LocalPosixWorkspaceStorage:
+        ws_dir = instance.mount_plan.scope_key.replace(":", "_")
+        return LocalPosixWorkspaceStorage(
             scope_key=scope_key or instance.mount_plan.scope_key,
-            workspace_dir=ws_dir,
+            workspace_dir=self._ws_root / ws_dir,
             workspace_readonly=instance.mount_plan.workspace_mount.read_only,
             lock_registry=lock_registry,
         )

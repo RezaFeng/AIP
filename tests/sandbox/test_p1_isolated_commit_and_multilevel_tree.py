@@ -61,7 +61,6 @@ def _make_settings(tmp_path: Path, *, max_file_bytes: int = 10 * 1024 * 1024) ->
         code_sandbox=CodeSandboxSettings(
             backend="bwrap",
             storage_dir=str(tmp_path / "bwrap-store"),
-            workspace_dir=str(ws_root),
             enable_network_deny_policy=False,
         ),
     )
@@ -283,9 +282,7 @@ async def test_p1_01_staging_never_pollutes_parent_and_only_completed_declared_o
                 assert completed.state == RunState.COMPLETED
                 cp_id = snap.id
 
-            # 错误检查点与失权 Attempt 均拒绝提交、对父目录零污染（直接检查底层父磁盘，避免 parent_ws.exists 触发自动崩溃对账）
-            parent_local_dir = parent_be.local_workspace_dir
-            assert parent_local_dir is not None
+            # 错误检查点与失权 Attempt 均拒绝提交、对父工作区零污染
             wrong_cp = await commit_completed_isolated_workspace_outputs(
                 sessions,
                 child_ok.id,
@@ -296,7 +293,7 @@ async def test_p1_01_staging_never_pollutes_parent_and_only_completed_declared_o
                 settings=settings,
             )
             assert wrong_cp is not None and wrong_cp.committed is False
-            assert not (parent_local_dir / "output" / "report.md").exists()
+            assert not await parent_ws.exists("/workspace/output/report.md")
 
             stale_attempt = AttemptRef(
                 tenant_id=ok_attempt.tenant_id,
@@ -315,7 +312,7 @@ async def test_p1_01_staging_never_pollutes_parent_and_only_completed_declared_o
                 settings=settings,
             )
             assert wrong_attempt is not None and wrong_attempt.committed is False
-            assert not (parent_local_dir / "output" / "report.md").exists()
+            assert not await parent_ws.exists("/workspace/output/report.md")
 
             # 正确检查点 + 有效 Attempt 终态合并：仅受控输出入父目录，冲突保父原文件，shared.md 仍为 original，无 scratch.tmp
             committed = await commit_completed_isolated_workspace_outputs(

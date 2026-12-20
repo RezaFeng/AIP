@@ -39,18 +39,14 @@ from app.services.runtime.lifecycle import create_run
 from app.services.sandbox.mounts import (
     BackendCapabilities,
     SandboxExecutionError,
-    WorkspaceUnrecoverableError,
-    current_sandbox_node_id,
 )
 import app.services.sandbox.lifecycle as sandbox_sessions_mod
 from app.services.sandbox.lifecycle import (
-    SandboxScope,
     SandboxSessionManager,
     _hibernate_single_lease,
     hibernate_expired_sandboxes,
     resolve_sandbox_scope,
 )
-from app.services.sandbox.storage import compute_workspace_manifest_sync, sync_workspace_meta_sync
 from tests.support.v2 import create_test_sqlite_engine
 
 
@@ -120,7 +116,7 @@ class _FakeRemoteBackend:
     def __init__(self, instances: dict[str, _FakeRemoteInstance]) -> None:
         self._instances = instances
 
-    async def connect(self, instance_id: str) -> Any:
+    async def connect(self, instance_id: str, **_kw: Any) -> Any:
         return self._instances.get(instance_id)
 
     def open_workspace_storage(self, instance: _FakeRemoteInstance, *, scope_key: str | None = None, lock_registry: Any = None) -> Any:
@@ -232,80 +228,6 @@ async def test_3_p1_01_stale_hibernating_remote_preserves_sole_copy_and_exports_
             assert settled.reclaim_token is None
             assert settled.reclaim_started_at is None
             assert settled.resource_marker is None
-    finally:
-        await engine.dispose()
-
-
-@pytest.mark.slow
-@pytest.mark.anyio
-async def test_3_p1_02_stale_nonempty_local_volume_rejected_before_write_preserving_ledger(tmp_path: Path) -> None:
-    """3-P1-02：节点 B 上存在非空但旧版本（v2）本地卷时，对照账本节点 A 的 v5 记录必须在首次写入前立即拒绝且不得改写账本。"""
-    engine = create_test_sqlite_engine(tmp_path / "stage3-p1-02.db")
-    sessions = async_sessionmaker(engine, expire_on_commit=False)
-    ws_root = tmp_path / "workspaces"
-    backend = _FakeLocalVolumeBackend(ws_root)
-    settings = AppSettings(code_sandbox=CodeSandboxSettings(enabled=True))
-    mgr = SandboxSessionManager(backend=backend, settings=settings)
-    scope = SandboxScope(
-        scope_key="session:sess-local-stale",
-        owner_id=1,
-        tenant_id=1,
-        session_id="sess-local-stale",
-        persistent=True,
-    )
-    try:
-        # 准备节点 B 上残留的非空旧版本 v2 本地目录
-        ws_dir = backend.resolve_workspace_host_dir(scope.scope_key)
-        ws_dir.mkdir(parents=True, exist_ok=True)
-        (ws_dir / "old_v2.txt").write_text("stale content from v2", encoding="utf-8")
-        v2_manifest, _ = compute_workspace_manifest_sync(ws_dir)
-        sync_workspace_meta_sync(ws_dir, version=2, node_id="node-B", manifest_sha256=v2_manifest)
-
-        # DB 账本记录节点 A 已提交到 v5 且无远端快照
-        async with sessions.begin() as db:
-            db.add(Admin(id=1, username="s3-u2", password="x", role=UserRole.ADMIN))
-            lease = SandboxLease(
-                tenant_id=1,
-                scope_key=scope.scope_key,
-                owner_id=1,
-                session_id="sess-local-stale",
-                provider="bwrap",
-                sandbox_id=None,
-                state=SandboxLeaseState.HIBERNATED,
-                workspace_version=5,
-                workspace_node_id="node-A",
-                workspace_manifest_sha256="sha-v5-committed-authoritative",
-                snapshot_storage_key=None,
-            )
-            db.add(lease)
-            await db.flush()
-            lease_id = lease.id
-
-        # 1) verify_persistent_volume_recoverable 必须拒绝非空旧卷（禁止 has_local_files 绕过）
-        with pytest.raises(WorkspaceUnrecoverableError):
-            await mgr.verify_persistent_volume_recoverable(sessions, scope)
-
-        # 2) ensure_storage_lease 也绝不可用 max() 吞掉版本倒退或改写节点/摘要
-        with pytest.raises(WorkspaceUnrecoverableError):
-            await mgr.ensure_storage_lease(sessions, scope)
-
-        # 3) DB 账本必须保持原样（v5 / node-A / sha-v5 未被污染）
-        async with sessions() as db:
-            intact = await db.get(SandboxLease, lease_id)
-            assert intact is not None
-            assert intact.workspace_version == 5
-            assert intact.workspace_node_id == "node-A"
-            assert intact.workspace_manifest_sha256 == "sha-v5-committed-authoritative"
-
-        # 4) 同节点、同版本 v5 但磁盘内容被篡改（manifest 不匹配）也必须拒绝
-        cur_node = current_sandbox_node_id()
-        sync_workspace_meta_sync(ws_dir, version=5, node_id=cur_node, manifest_sha256=v2_manifest)
-        async with sessions.begin() as db:
-            row = await db.get(SandboxLease, lease_id)
-            assert row is not None
-            row.workspace_node_id = cur_node
-        with pytest.raises(WorkspaceUnrecoverableError):
-            await mgr.verify_persistent_volume_recoverable(sessions, scope)
     finally:
         await engine.dispose()
 

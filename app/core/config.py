@@ -280,26 +280,16 @@ class BaseConfig(BaseSettings):
         description="OpenSandbox 共享只读 Skill CAS 缓存卷名（Docker Named Volume / K8s PVC claimName）",
         examples=["y-point-skill-cache"],
     )
-    SANDBOX_WORKSPACE_VOLUME: str = Field(
-        default="",
-        description="OpenSandbox 会话持久化工作区卷名（Docker Named Volume / K8s PVC claimName）",
-        examples=["y-point-workspaces"],
-    )
-    SANDBOX_WORKSPACE_DIR: str = Field(
-        default="",
-        description="Worker/API 容器内对应的持久化工作区卷挂载目录，与 SANDBOX_WORKSPACE_VOLUME 配对启用零 tar 持久化工作区",
-        examples=["/var/lib/y-point-workspaces"],
-    )
     SANDBOX_WORKSPACE_MAX_BYTES: int = Field(
         default=1024 * 1024 * 1024,
         gt=0,
-        description="单会话工作区在回退快照或单次写入模式下的总字节上限",
+        description="单会话工作区总字节上限",
         examples=[1073741824],
     )
     SANDBOX_WORKSPACE_MAX_FILES: int = Field(
         default=5000,
         gt=0,
-        description="单会话工作区在回退快照或单次写入模式下的最大文件数上限",
+        description="单会话工作区最大文件数上限",
         examples=[5000],
     )
 
@@ -594,8 +584,6 @@ class BaseConfig(BaseSettings):
             enable_network_deny_policy=self.SANDBOX_NETWORK_DENY_DEFAULT,
             storage_dir=self.SANDBOX_STORAGE_DIR,
             skill_cache_volume=self.SANDBOX_SKILL_CACHE_VOLUME,
-            workspace_volume=self.SANDBOX_WORKSPACE_VOLUME,
-            workspace_dir=self.SANDBOX_WORKSPACE_DIR,
             workspace_max_bytes=self.SANDBOX_WORKSPACE_MAX_BYTES,
             workspace_max_files=self.SANDBOX_WORKSPACE_MAX_FILES,
             resource_grace_seconds=self.TOOL_RESOURCE_GRACE_SECONDS,

@@ -67,12 +67,6 @@ def test_resolve_sandbox_resource_spec_profiles_and_thresholds() -> None:
 
     base_app = AppSettings()
     assert _backend_cache_key(base_app) != _backend_cache_key(
-        AppSettings(code_sandbox=CodeSandboxSettings(workspace_volume="pvc-a"))
-    )
-    assert _backend_cache_key(base_app) != _backend_cache_key(
-        AppSettings(code_sandbox=CodeSandboxSettings(workspace_dir="/tmp/ws-a"))
-    )
-    assert _backend_cache_key(base_app) != _backend_cache_key(
         AppSettings(code_sandbox=CodeSandboxSettings(workspace_max_bytes=1234))
     )
     assert _backend_cache_key(base_app) != _backend_cache_key(
@@ -87,8 +81,6 @@ async def test_opensandbox_backend_uses_warm_pool_for_standard_and_bypasses_for_
         backend="opensandbox",
         service_url="http://127.0.0.1:8080",
         warm_pool_max_idle=1,
-        workspace_volume="",
-        workspace_dir="",
     )
     backend = OpenSandboxBackend(settings)
 
@@ -202,7 +194,7 @@ class _RecordingSandboxBackend:
         self.created_specs.append((mount_plan.scope_key, mount_plan.resource_spec))
         return inst
 
-    async def connect(self, instance_id: str) -> _RecordingComputeInstance | None:
+    async def connect(self, instance_id: str, **_kw: object) -> _RecordingComputeInstance | None:
         inst = self.instances.get(instance_id)
         if inst is None or inst.destroyed:
             return None
