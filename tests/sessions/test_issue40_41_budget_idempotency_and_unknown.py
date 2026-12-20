@@ -20,7 +20,7 @@ from app.core.concurrency import (
     ROOT_BUDGET_LEDGER_VERSION,
     RootUsageBudgetTracker,
 )
-from app.core.config import get_config
+from app.core.config import BaseConfig, get_config
 from app.core.enums.common import UserRole
 from app.core.enums.model import ModelCallRole
 from app.core.enums.run import RunExecutionMode
@@ -1075,21 +1075,35 @@ async def test_issue41_production_settings_max_pending_unknown_backpressure_sqli
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Batch 3 #41 生产配置背压验证：
-    1) `RunRuntimeSettings().max_pending_unknown_model_ops` 默认为 256，校验范围 [1, 100000]，支持环境变量覆盖；
-    2) 生产 `reserve_root_model_call` 无需手调 `initialize_root_budget(..., max_pending_unknown_model_ops=...)`，
-       自动遵循 `RunRuntimeSettings().max_pending_unknown_model_ops` 在达到阈值后拒绝新预留，结清后自动解除。
+    """Batch 3 #41 生产配置 SSOT 背压验证：
+    1) `BaseConfig.RUN_MAX_PENDING_UNKNOWN_MODEL_OPS`（默认 256，校验 [1, 100000]）经 `to_run_runtime_settings()`
+       映射至 `RunRuntimeSettings.max_pending_unknown_model_ops`（`settings.py` 零直接 `os.getenv`）；
+    2) `create_run(..., run_settings=...)` 自动持久化 `max_pending_unknown_model_ops`，无需手调 `initialize_root_budget`，
+       生产 `reserve_root_model_call` 达到阈值后直接拒绝新预留，结清后自动解除；
+    3) `_load_spilled_unknown_ops_for_runs` 对含 `_` 的非 UUID `root_id` 严格精确前缀匹配，防止 SQL `LIKE` 通配符跨根串扰。
     """
+    from pydantic import ValidationError
+
+    from app.services.runtime.attempts import _load_spilled_unknown_ops_for_runs
+
     monkeypatch.delenv("RUN_MAX_PENDING_UNKNOWN_MODEL_OPS", raising=False)
-    monkeypatch.delenv("YPOINT_RUN_MAX_PENDING_UNKNOWN_MODEL_OPS", raising=False)
+    default_cfg = BaseConfig(_env_file=None)  # type: ignore[call-arg]
+    assert default_cfg.RUN_MAX_PENDING_UNKNOWN_MODEL_OPS == 256
+    assert default_cfg.to_run_runtime_settings().max_pending_unknown_model_ops == 256
     assert RunRuntimeSettings().max_pending_unknown_model_ops == 256
 
     for bad_val in (0, -5, 100_001, True):
         with pytest.raises(ValueError):
             RunRuntimeSettings(max_pending_unknown_model_ops=bad_val)  # type: ignore[arg-type]
+    for bad_cfg_val in (0, 100_001):
+        with pytest.raises(ValidationError):
+            BaseConfig(_env_file=None, RUN_MAX_PENDING_UNKNOWN_MODEL_OPS=bad_cfg_val)  # type: ignore[call-arg]
 
     monkeypatch.setenv("RUN_MAX_PENDING_UNKNOWN_MODEL_OPS", "3")
-    assert RunRuntimeSettings().max_pending_unknown_model_ops == 3
+    env_cfg = BaseConfig(_env_file=None)  # type: ignore[call-arg]
+    assert env_cfg.RUN_MAX_PENDING_UNKNOWN_MODEL_OPS == 3
+    run_settings_from_cfg = env_cfg.to_run_runtime_settings()
+    assert run_settings_from_cfg.max_pending_unknown_model_ops == 3
 
     engine = create_test_sqlite_engine(tmp_path / "issue41-prod-backpressure.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
@@ -1106,11 +1120,12 @@ async def test_issue41_production_settings_max_pending_unknown_backpressure_sqli
                     root_max_total_actions=100,
                     root_max_model_calls=50,
                     root_max_total_tokens=10_000,
+                    max_pending_unknown_model_ops=run_settings_from_cfg.max_pending_unknown_model_ops,
                 ),
             )
             root_id = root.id
 
-        # 产生 3 笔 UNKNOWN（触达环境变量配置的 RunRuntimeSettings().max_pending_unknown_model_ops=3）
+        # 产生 3 笔 UNKNOWN（触达 create_run 经 BaseConfig -> RunRuntimeSettings 注入的 max_pending_unknown_model_ops=3）
         async with sessions.begin() as db:
             for seq in range(1, 4):
                 op_id = f"model:primary:{root_id}:1:tokbp:{seq}"
@@ -1122,7 +1137,7 @@ async def test_issue41_production_settings_max_pending_unknown_backpressure_sqli
                     db, run_id=root_id, op_id=op_id, calls=1, estimated_tokens=100
                 )
 
-            # 第 4 笔必须被生产默认 RunRuntimeSettings 背压拦截，且绝不转入 settled
+            # 第 4 笔必须被生产配置背压拦截，且绝不转入 settled
             ok4, reason4, tr4 = await reserve_root_model_call(
                 db, run_id=root_id, op_id=f"model:primary:{root_id}:1:tokbp:4", calls=1, reserve_tokens=100
             )
@@ -1140,6 +1155,50 @@ async def test_issue41_production_settings_max_pending_unknown_backpressure_sqli
                 db, run_id=root_id, op_id=f"model:primary:{root_id}:1:tokbp:4", calls=1, reserve_tokens=100
             )
             assert (ok4_after, reason4_after) == (True, None)
+
+        # 验证 SQL LIKE `_` 通配符防御：root_id="root_a" 绝不误命中 "rootXa:..." 的冷 UNKNOWN 审计行
+        async with sessions.begin() as db:
+            other_op = "model:subagent:child-shared:1:tokx:1"
+            other_res_id, other_sha = _op_audit_resource_id("rootXa", other_op)
+            db.add(
+                AuditEvent(
+                    tenant_id=1,
+                    actor_id=1,
+                    target_id=None,
+                    action=ROOT_BUDGET_OP_UNKNOWN_AUDIT_ACTION,
+                    subject_hash=other_sha,
+                    resource_type=ROOT_BUDGET_OP_AUDIT_RESOURCE_TYPE,
+                    resource_id=other_res_id,
+                    details={
+                        "op_id": other_op,
+                        "root_run_id": "rootXa",
+                        "run_id": "child-shared",
+                        "calls": 1,
+                        "reserved_tokens": 100,
+                        "role": "subagent",
+                        "disposition": "stream_interrupted_unknown",
+                        "active": True,
+                    },
+                    is_deleted=0,
+                    status=1,
+                )
+            )
+            await db.flush()
+            probe_tracker = RootUsageBudgetTracker(
+                max_total_actions=100,
+                spilled_unknown_model_ops_count=1,
+                spilled_unknown_model_calls=1,
+                spilled_unknown_model_tokens=100,
+            )
+            leaked = await _load_spilled_unknown_ops_for_runs(
+                db,
+                tenant_id=1,
+                root_id="root_a",
+                run_ids=["child-shared"],
+                exclude_hot_op_ids=set(),
+                tracker=probe_tracker,
+            )
+            assert leaked == {}
     finally:
         await engine.dispose()
 

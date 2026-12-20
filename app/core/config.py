@@ -235,6 +235,13 @@ class BaseConfig(BaseSettings):
         description="根任务跨子代理与跨重试累计 Token 消耗上限；留空表示不设根级 Token 封顶",
         examples=[500000, None],
     )
+    RUN_MAX_PENDING_UNKNOWN_MODEL_OPS: int = Field(
+        default=256,
+        ge=1,
+        le=100_000,
+        description="根任务允许积压的待结清 UNKNOWN 模型调用笔数上限，触达后触发请求前背压拒绝新预留",
+        examples=[256, 1024],
+    )
     STAGNATION_WINDOW_STEPS: int = Field(default=4, ge=2, le=50, description="语义停滞检测首次滑窗步数阈值", examples=[4])
     STAGNATION_STRIKE2_WINDOW_STEPS: int = Field(default=3, ge=2, le=50, description="语义停滞二次触发滑窗步数阈值", examples=[3])
     STAGNATION_ERROR_COLLISION_THRESHOLD: int = Field(default=3, ge=2, le=20, description="语义停滞同类错误连续碰撞次数阈值", examples=[3])
@@ -637,6 +644,7 @@ class BaseConfig(BaseSettings):
             root_max_total_actions=self.RUN_ROOT_MAX_TOTAL_ACTIONS,
             root_max_model_calls=self.RUN_ROOT_MAX_MODEL_CALLS,
             root_max_total_tokens=self.RUN_ROOT_MAX_TOTAL_TOKENS,
+            max_pending_unknown_model_ops=self.RUN_MAX_PENDING_UNKNOWN_MODEL_OPS,
             stagnation_window_steps=self.STAGNATION_WINDOW_STEPS,
             stagnation_strike2_window_steps=self.STAGNATION_STRIKE2_WINDOW_STEPS,
             stagnation_error_collision_threshold=self.STAGNATION_ERROR_COLLISION_THRESHOLD,

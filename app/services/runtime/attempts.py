@@ -1476,9 +1476,15 @@ async def _load_spilled_unknown_ops_for_runs(
             .order_by(AuditEvent.id.asc())
         )
     ).all()
+    expected_prefix = f"{root_id}:"
     latest_by_op: dict[str, tuple[str, str | None, dict[str, Any]]] = {}
     for _ev_id, resource_id, subject_hash, details in rows:
+        if not isinstance(resource_id, str) or not resource_id.startswith(expected_prefix):
+            continue
         if not isinstance(details, Mapping):
+            continue
+        stored_root_id = details.get("root_run_id")
+        if isinstance(stored_root_id, str) and stored_root_id and stored_root_id != root_id:
             continue
         raw_op = details.get("op_id")
         if not isinstance(raw_op, str) or not raw_op:

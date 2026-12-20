@@ -31,7 +31,7 @@ from app.core.enums.run import (
     RunTriggerSource,
 )
 from app.core.enums.tool import BuiltinCapability
-from app.core.settings import RunRuntimeSettings, WorkerSettings
+from app.core.settings import DEFAULT_MAX_PENDING_UNKNOWN_MODEL_OPS, RunRuntimeSettings, WorkerSettings
 from app.models.base import shanghai_datetime, shanghai_now
 from app.models.run import AgentRun, AgentRunEvent, AgentRunEventSequence, AgentRunMessage, RunInterrupt
 from app.services.runtime.attempts import (
@@ -197,6 +197,7 @@ async def create_run(
     root_max_total_actions: int | None = None,
     root_max_model_calls: int | None = None,
     root_max_total_tokens: int | None = None,
+    root_max_pending_unknown_model_ops: int | None = None,
     initial_event_details: dict[str, Any] | None = None,
     run_settings: RunRuntimeSettings | None = None,
 ) -> AgentRun:
@@ -367,12 +368,19 @@ async def create_run(
     eff_root_tokens = (
         root_max_total_tokens if root_max_total_tokens is not None else effective_run_settings.root_max_total_tokens
     )
+    eff_root_max_pending_unknown = (
+        max(1, int(root_max_pending_unknown_model_ops))
+        if root_max_pending_unknown_model_ops is not None
+        else max(1, int(effective_run_settings.max_pending_unknown_model_ops))
+    )
     initial_root_budget_state: dict[str, Any] | None = None
     if parent_run_id is None and (
         eff_root_actions is not None
         or eff_root_model_calls is not None
         or eff_root_tokens is not None
         or default_root_actions != DEFAULT_ROOT_MAX_TOTAL_ACTIONS
+        or root_max_pending_unknown_model_ops is not None
+        or eff_root_max_pending_unknown != DEFAULT_MAX_PENDING_UNKNOWN_MODEL_OPS
     ):
         initial_root_budget_state = RootUsageBudgetTracker(
             max_total_actions=(
@@ -382,6 +390,7 @@ async def create_run(
             ),
             max_model_calls=max(1, int(eff_root_model_calls)) if eff_root_model_calls is not None else None,
             max_total_tokens=max(1, int(eff_root_tokens)) if eff_root_tokens is not None else None,
+            max_pending_unknown_model_ops=eff_root_max_pending_unknown,
         ).to_dict()
     run = AgentRun(
         id=str(uuid4()),
