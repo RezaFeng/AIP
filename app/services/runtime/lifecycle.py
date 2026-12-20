@@ -197,6 +197,7 @@ async def create_run(
     root_max_total_actions: int | None = None,
     root_max_model_calls: int | None = None,
     root_max_total_tokens: int | None = None,
+    initial_event_details: dict[str, Any] | None = None,
     run_settings: RunRuntimeSettings | None = None,
 ) -> AgentRun:
     if owner_id <= 0 or request_key is not None and (not request_key or len(request_key) > 128):
@@ -290,6 +291,19 @@ async def create_run(
                 )
                 if saved_input != input_text:
                     return False
+            if initial_event_details is not None:
+                saved_details = await db.scalar(
+                    select(AgentRunEvent.details).where(
+                        AgentRunEvent.run_id == existing.id,
+                        AgentRunEvent.sequence == 1,
+                        AgentRunEvent.is_deleted == 0,
+                    ),
+                )
+                if not isinstance(saved_details, dict):
+                    return False
+                for detail_key, expected_val in initial_event_details.items():
+                    if detail_key not in saved_details or saved_details.get(detail_key) != expected_val:
+                        return False
             return True
 
         lookup = await lookup_run_by_request_key(db, owner_id=owner_id, request_key=request_key, is_equivalent=_matches_create_run)
@@ -422,7 +436,16 @@ async def create_run(
     run.active_thread_id = None if allow_thread_queue else run.thread_id
     db.add(run)
     db.add(AgentRunEventSequence(run_id=run.id, latest_seq=1))
-    db.add(AgentRunEvent(run_id=run.id, sequence=1, protocol_version=1, event_type=RunEventType.STATE, state=RunState.QUEUED))
+    db.add(
+        AgentRunEvent(
+            run_id=run.id,
+            sequence=1,
+            protocol_version=1,
+            event_type=RunEventType.STATE,
+            state=RunState.QUEUED,
+            details=(dict(initial_event_details) if initial_event_details is not None else None),
+        )
+    )
     if input_text is not None:
         db.add(AgentRunMessage(run_id=run.id, owner_id=owner_id, role=MessageRole.USER, content=input_text))
     await db.flush()

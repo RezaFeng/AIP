@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """统一对话会话、原生提交与消息游标分页接口契约（v2）。"""
 
+from collections.abc import Mapping
+from enum import StrEnum
 from typing import Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StringConstraints, model_validator
@@ -169,6 +171,80 @@ class SessionRewindOut(BaseModel):
     )
 
 
+class TaskIntentKind(StrEnum):
+    """会话提交任务操作意图的规范化类别（唯一派生源）。"""
+
+    CONTINUE = "continue"
+    START_NEW = "start_new"
+    RESUME = "resume"
+
+
+class CanonicalTaskIntent(BaseModel):
+    """规范化会话任务操作意图，用于提交幂等契约固化与重放冲突核验。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    mode: TaskIntentKind = Field(description="任务操作意图类别：continue / start_new / resume", examples=["continue", "start_new", "resume"])
+    resume_task_id: str | None = Field(
+        default=None,
+        description="仅当 mode=resume 时的目标历史任务 ID",
+        examples=["task-550e8400e29b", None],
+    )
+
+    @model_validator(mode="after")
+    def _validate_mode_and_target(self) -> "CanonicalTaskIntent":
+        if self.mode == TaskIntentKind.RESUME:
+            cleaned = (self.resume_task_id or "").strip()
+            if not cleaned:
+                raise ValueError("mode=resume 时必须提供有效的 resume_task_id")
+            object.__setattr__(self, "resume_task_id", cleaned)
+        elif self.resume_task_id is not None:
+            raise ValueError("非 resume 模式不可携带 resume_task_id")
+        return self
+
+    def to_event_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {"mode": self.mode.value}
+        if self.resume_task_id is not None:
+            payload["resume_task_id"] = self.resume_task_id
+        return payload
+
+    @classmethod
+    def from_submission(
+        cls,
+        *,
+        start_new_task: bool = False,
+        resume_task_id: str | None = None,
+    ) -> "CanonicalTaskIntent":
+        if resume_task_id is not None:
+            cleaned_tid = resume_task_id.strip()
+            if not cleaned_tid:
+                raise ValueError("resume_task_id 不能为空白字符串")
+            if start_new_task:
+                raise ValueError("resume_task_id 与 start_new_task 不能同时指定")
+            return cls(mode=TaskIntentKind.RESUME, resume_task_id=cleaned_tid)
+        if start_new_task:
+            return cls(mode=TaskIntentKind.START_NEW)
+        return cls(mode=TaskIntentKind.CONTINUE)
+
+    @classmethod
+    def from_event_dict(cls, raw: Any) -> "CanonicalTaskIntent | None":
+        if not isinstance(raw, Mapping):
+            return None
+        raw_mode = raw.get("mode")
+        if not isinstance(raw_mode, str):
+            return None
+        try:
+            mode = TaskIntentKind(raw_mode.strip().lower())
+        except ValueError:
+            return None
+        raw_tid = raw.get("resume_task_id")
+        tid = raw_tid.strip() if isinstance(raw_tid, str) and raw_tid.strip() else None
+        try:
+            return cls(mode=mode, resume_task_id=tid)
+        except ValueError:
+            return None
+
+
 class SessionRunSubmitIn(BaseModel):
     """领域原生会话运行提交请求体（幂等键与会话版本通过 Idempotency-Key / If-Match 请求头传递）。"""
 
@@ -207,16 +283,21 @@ class SessionRunSubmitIn(BaseModel):
         context_set = set(self.context_artifact_ids)
         if len(context_set) != len(self.context_artifact_ids) or not context_set <= set(self.artifact_ids):
             raise ValueError("模型上下文附件必须是未重复的消息附件")
-        if self.resume_task_id is not None:
-            cleaned_tid = self.resume_task_id.strip()
-            if not cleaned_tid:
-                raise ValueError("resume_task_id 不能为空白字符串")
-            self.resume_task_id = cleaned_tid
-            if self.start_new_task:
-                raise ValueError("resume_task_id 与 start_new_task 不能同时指定")
+        intent = CanonicalTaskIntent.from_submission(
+            start_new_task=self.start_new_task,
+            resume_task_id=self.resume_task_id,
+        )
+        self.resume_task_id = intent.resume_task_id
         self.skill_ids = list(dict.fromkeys(self.skill_ids))
         self.mentioned_agent_ids = list(dict.fromkeys(self.mentioned_agent_ids))
         return self
+
+    def canonical_task_intent(self) -> CanonicalTaskIntent:
+        """返回该提交请求的规范化任务操作意图（省略 start_new_task 与显式 start_new_task=false 等价为 continue）。"""
+        return CanonicalTaskIntent.from_submission(
+            start_new_task=self.start_new_task,
+            resume_task_id=self.resume_task_id,
+        )
 
 
 class SessionRunCreateIn(SessionRunSubmitIn):

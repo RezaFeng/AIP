@@ -2,18 +2,27 @@
 
 from collections import deque
 from collections.abc import Mapping, Sequence
-from typing import Any, Literal
+from enum import StrEnum
+from typing import Any
 
 from pydantic import BaseModel, Field
 
 from app.core.context_budget import estimate_tokens
 from app.core.enums.run import RunState, TaskItemStatus
 
-TaskLifecycleStatus = Literal["active", "paused", "completed", "cancelled", "failed", "archived"]
 
-TASK_LIFECYCLE_STATUSES: frozenset[str] = frozenset(
-    {"active", "paused", "completed", "cancelled", "failed", "archived"}
-)
+class TaskLifecycleStatus(StrEnum):
+    """长期任务生命周期状态单一真相枚举（供任务档案与 DTO 共同派生）。"""
+
+    ACTIVE = "active"
+    PAUSED = "paused"
+    COMPLETED = "completed"
+    CANCELLED = "cancelled"
+    FAILED = "failed"
+    ARCHIVED = "archived"
+
+
+TASK_LIFECYCLE_STATUSES: frozenset[str] = frozenset(status.value for status in TaskLifecycleStatus)
 
 _TERMINAL_IN_PROGRESS_STATUS: dict[RunState, TaskItemStatus] = {
     RunState.COMPLETED: TaskItemStatus.COMPLETED,
@@ -46,7 +55,13 @@ _EXPLICIT_RESUME_UNFINISHED_STATUSES = frozenset(
     }
 )
 
-_NON_AUTO_INHERITABLE_TASK_STATUSES = frozenset({"cancelled", "completed", "archived"})
+_NON_AUTO_INHERITABLE_TASK_STATUSES = frozenset(
+    {
+        TaskLifecycleStatus.CANCELLED.value,
+        TaskLifecycleStatus.COMPLETED.value,
+        TaskLifecycleStatus.ARCHIVED.value,
+    }
+)
 
 
 def _clean_str_list(raw: Any) -> list[str]:

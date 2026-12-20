@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from typing import Any
 
 from sqlalchemy import select, update
@@ -14,9 +15,9 @@ from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
-from app.models.run import AgentRun, AgentRunMessage, RunInterrupt
+from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage, RunInterrupt
 from app.models.session import AgentSession, SessionInboxEvent
-from app.schemas.agent_session import SessionRunCreateIn
+from app.schemas.agent_session import CanonicalTaskIntent, SessionRunCreateIn, TaskIntentKind
 from app.schemas.task_list import (
     activate_session_task,
     build_fresh_task_snapshot,
@@ -83,7 +84,27 @@ def _auto_title(message: str) -> str:
     return cleaned[:40] if cleaned else "新对话"
 
 
+def _matches_legacy_task_intent(run: AgentRun, incoming_intent: CanonicalTaskIntent) -> bool:
+    """历史无 sequence=1 `submitted_task_intent` 旧记录的保守单向兼容判据。
+
+    - RESUME(T): 仅当 run.task_list.task_id == T 时放行；
+    - START_NEW: 仅当 run.task_list.task_id == f"task-{run.id}"（旧版 start_new_task 确定性标记）时放行；
+    - CONTINUE: 若存在旧版 start_new_task 确定性标记则拒绝，否则保守放行。
+    退出判据：当所有早于 Issue #46 落库、缺少 `sequence=1` `details.submitted_task_intent` 的历史运行
+    离开幂等重放保留窗口后，可直接删除本回退函数并要求强制严格匹配 `submitted_task_intent`。
+    """
+    saved_task_id = run.task_list.get("task_id") if isinstance(run.task_list, Mapping) else None
+    legacy_fresh_marker = f"task-{run.id}"
+    if incoming_intent.mode == TaskIntentKind.RESUME:
+        return isinstance(saved_task_id, str) and saved_task_id == incoming_intent.resume_task_id
+    if incoming_intent.mode == TaskIntentKind.START_NEW:
+        return isinstance(saved_task_id, str) and saved_task_id == legacy_fresh_marker
+    return saved_task_id != legacy_fresh_marker
+
+
 async def matching_retry(db: AsyncSession, owner_id: int, session_id: str, body: SessionRunCreateIn) -> AgentRun | None:
+    incoming_intent = body.canonical_task_intent()
+
     async def _is_equivalent(run: AgentRun) -> bool:
         message, saved_references = await load_run_user_message_and_attachments(db, run.id)
         saved_artifacts = [item.artifact_id for item in saved_references]
@@ -91,6 +112,24 @@ async def matching_retry(db: AsyncSession, owner_id: int, session_id: str, body:
         is_direct_single_match = len(body.mentioned_agent_ids) == 1 and run.agent_id == body.mentioned_agent_ids[0] and not run.mentioned_agent_ids
         mentions_match = is_direct_single_match or ([int(item) for item in (run.mentioned_agent_ids or ())] == body.mentioned_agent_ids)
         model_match = is_direct_single_match or body.model_id is None or run.model_id == body.model_id
+
+        seq1_details = await db.scalar(
+            select(AgentRunEvent.details).where(
+                AgentRunEvent.run_id == run.id,
+                AgentRunEvent.sequence == 1,
+                AgentRunEvent.is_deleted == 0,
+            )
+        )
+        saved_intent = (
+            CanonicalTaskIntent.from_event_dict(seq1_details.get("submitted_task_intent"))
+            if isinstance(seq1_details, Mapping)
+            else None
+        )
+        intent_match = (
+            saved_intent == incoming_intent
+            if saved_intent is not None
+            else _matches_legacy_task_intent(run, incoming_intent)
+        )
         return not (
             run.session_id != session_id
             or not model_match
@@ -99,10 +138,7 @@ async def matching_retry(db: AsyncSession, owner_id: int, session_id: str, body:
             or run.require_mcp_approval != body.require_mcp_approval
             or (body.thinking_mode is not None and run.agent_thinking_mode != body.thinking_mode.value)
             or not mentions_match
-            or (
-                body.resume_task_id is not None
-                and (not isinstance(run.task_list, dict) or run.task_list.get("task_id") != body.resume_task_id)
-            )
+            or not intent_match
             or saved_artifacts != body.artifact_ids
             or saved_context != set(body.context_artifact_ids)
         )
@@ -121,7 +157,7 @@ async def matching_retry(db: AsyncSession, owner_id: int, session_id: str, body:
         raise CustomException(
             status_code=409,
             custom_code=10005,
-            detail="同一提交键的会话、模型、输入、附件或产物设置不一致",
+            detail="同一提交键的会话、模型、输入、附件、产物或任务操作意图设置不一致",
             data={"reason": SessionSubmissionReason.REQUEST_CONFLICT},
         )
     return lookup.run
@@ -491,12 +527,14 @@ async def create_session_run(
         elif active_mains:
             allow_thread_queue = True
 
+        canonical_intent = body.canonical_task_intent()
         run = await create_run(
             db,
             owner_id,
             **options,
             cancel_epoch=current_cancel_epoch,
             allow_thread_queue=allow_thread_queue,
+            initial_event_details={"submitted_task_intent": canonical_intent.to_event_dict()},
             run_settings=active_run,
         )
         updated_session_ledger: dict[str, Any] | None = None
