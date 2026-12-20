@@ -1,6 +1,6 @@
 import asyncio
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import time
 from typing import Any
@@ -149,6 +149,8 @@ async def _load_live_call_auth(
     *,
     run: AgentRun | None = None,
     live: McpConnection | None = None,
+    preloaded_user_cred: McpUserCredential | None = None,
+    user_cred_loaded: bool = False,
 ) -> tuple[McpConnection, McpAuthMaterial, str | None]:
     resolved_live = live if live is not None else await db.get(McpConnection, connection_id)
     if resolved_live is None or resolved_live.is_deleted != 0 or resolved_live.status != 1 or not resolved_live.enabled:
@@ -191,7 +193,7 @@ async def _load_live_call_auth(
     upstream_4a_token: str | None = None
     missing_reason: str | None = None
     if binding_mode == McpUserBindingMode.USER_SECRET.value:
-        cred_row = await user_credential_record(db, connection_id, effective_actor)
+        cred_row = preloaded_user_cred if user_cred_loaded else await user_credential_record(db, connection_id, effective_actor)
         user_enc = cred_row.encrypted_user_credentials if cred_row is not None else None
         if not user_enc:
             missing_reason = "user_secret"
@@ -592,6 +594,8 @@ async def resolve_mcp_tool_facts(
             conn_actor_id,
             run=run,
             live=connection,
+            preloaded_user_cred=active_user_cred,
+            user_cred_loaded=is_per_user_identity_connection(connection),
         )
     except Exception as exc:
         return _denial_fact_from_mcp_error(exc)
@@ -868,18 +872,34 @@ class McpToolSource:
         }
         run_attempt = attempt_from_run(run) if run.lease_token else None
 
+        def _apply_live_auth(live_conn: McpConnection, auth_mat: McpAuthMaterial, missing_reason: str | None) -> dict[str, str]:
+            if missing_reason == "upstream_4a_token":
+                raise PermissionError("当前用户的上游 4A 令牌缺失或已过期，请重新通过 4A 登录")
+            if missing_reason == "user_secret" and progress_state.get("had_user_secret"):
+                raise PermissionError("当前用户的 MCP 个人凭据已撤销或停用，请重新绑定个人凭据后再试")
+            if missing_reason is None and connection_user_binding_mode(live_conn) == McpUserBindingMode.USER_SECRET.value:
+                progress_state["had_user_secret"] = True
+            progress_state["secrets"] = auth_mat.redact_secrets
+            progress_state["bound_headers_fingerprint"] = auth_mat.fingerprint
+            return auth_mat.request_headers
+
         async def resolve_headers(_run_ctx: RunContext[Any]) -> dict[str, str]:
+            active_ctx = active_tool_context()
+            verified = (
+                active_ctx.runtime.verified_snapshot
+                if active_ctx is not None and isinstance(active_ctx.runtime.verified_snapshot, VerifiedMcpToolSnapshot)
+                else None
+            )
+            if (
+                verified is not None
+                and verified.run_id == run.id
+                and verified.connection_id == connection_id
+                and verified.auth is not None
+            ):
+                return _apply_live_auth(verified.connection, verified.auth, verified.missing_user_secret)
             async with sessions() as db:
                 live_conn, fresh, missing_reason = await _load_live_call_auth(db, connection_id, actor_id, run=run)
-                if missing_reason == "upstream_4a_token":
-                    raise PermissionError("当前用户的上游 4A 令牌缺失或已过期，请重新通过 4A 登录")
-                if missing_reason == "user_secret" and progress_state.get("had_user_secret"):
-                    raise PermissionError("当前用户的 MCP 个人凭据已撤销或停用，请重新绑定个人凭据后再试")
-                if missing_reason is None and connection_user_binding_mode(live_conn) == McpUserBindingMode.USER_SECRET.value:
-                    progress_state["had_user_secret"] = True
-                progress_state["secrets"] = fresh.redact_secrets
-                progress_state["bound_headers_fingerprint"] = fresh.fingerprint
-                return fresh.request_headers
+                return _apply_live_auth(live_conn, fresh, missing_reason)
 
         async def on_progress(progress: float, total: float | None, message: str | None) -> None:
             if run_attempt is None or progress_state["count"] >= 20:
@@ -909,6 +929,45 @@ class McpToolSource:
             except Exception:
                 return
 
+        async def _resolve_call_snapshot(
+            ctx: ToolContext,
+            remote_name: str,
+        ) -> tuple[RunMcpTool, dict[str, Any], McpConnection, McpAuthMaterial, str | None]:
+            verified = ctx.runtime.verified_snapshot if isinstance(ctx.runtime.verified_snapshot, VerifiedMcpToolSnapshot) else None
+            if (
+                verified is not None
+                and verified.run_id == run.id
+                and verified.connection_id == connection_id
+                and verified.remote_name == remote_name
+                and verified.auth is not None
+            ):
+                return verified.row, verified.input_schema, verified.connection, verified.auth, verified.missing_user_secret
+            async with sessions() as current_db:
+                if verified is not None and verified.run_id == run.id and verified.connection_id == connection_id and verified.remote_name == remote_name:
+                    live_conn, auth, missing = await _load_live_call_auth(
+                        current_db, connection_id, actor_id, run=run, live=verified.connection
+                    )
+                    return verified.row, verified.input_schema, live_conn, auth, missing
+                current = await ctx.require_active(current_db, enabled=lambda item: item.id == run.id)
+                resolved = await load_run_mcp_tool(
+                    current_db,
+                    run.id,
+                    effective_mcp_actor_id(current),
+                    connection_id,
+                    remote_name,
+                    run=current,
+                    settings=active_settings.mcp,
+                    live_scope_tier=await resolve_run_access_tier(current_db, current),
+                )
+                live_conn, auth, missing = await _load_live_call_auth(
+                    current_db,
+                    connection_id,
+                    effective_mcp_actor_for_connection(current, resolved.connection),
+                    run=current,
+                    live=resolved.connection,
+                )
+                return resolved.row, resolved.input_schema, live_conn, auth, missing
+
         async def process_tool_call(
             _run_ctx: RunContext[Any],
             call_tool: Any,
@@ -925,61 +984,12 @@ class McpToolSource:
                 supports_vision=supports_vision,
             )
             if ctx.supports_vision is None:
-                ctx = ToolContext(
-                    ctx.sessions,
-                    ctx.run_id,
-                    ctx.owner_id,
-                    ctx.lease_token,
-                    settings=ctx.settings,
-                    sandbox_manager=ctx.sandbox_manager,
-                    active_call_id=ctx.active_call_id,
-                    supports_vision=supports_vision,
-                    runtime=ctx.runtime,
-                )
+                ctx = replace(ctx, supports_vision=supports_vision)
             try:
-                verified = ctx.runtime.verified_snapshot if isinstance(ctx.runtime.verified_snapshot, VerifiedMcpToolSnapshot) else None
-                if verified is not None and verified.run_id == run.id and verified.connection_id == connection_id and verified.remote_name == remote_name:
-                    fixed = verified.row
-                    fixed_input_schema = verified.input_schema
-                    if verified.auth is not None:
-                        live_connection = verified.connection
-                        auth = verified.auth
-                        missing_user_secret = verified.missing_user_secret
-                    else:
-                        async with sessions() as current_db:
-                            live_connection, auth, missing_user_secret = await _load_live_call_auth(
-                                current_db,
-                                connection_id,
-                                actor_id,
-                                run=run,
-                                live=verified.connection,
-                            )
-                else:
-                    async with sessions() as current_db:
-                        current = await ctx.require_active(current_db, enabled=lambda item: item.id == run.id)
-                        current_actor_id = effective_mcp_actor_id(current)
-                        resolved = await load_run_mcp_tool(
-                            current_db,
-                            run.id,
-                            current_actor_id,
-                            connection_id,
-                            remote_name,
-                            run=current,
-                            settings=active_settings.mcp,
-                            live_scope_tier=await resolve_run_access_tier(current_db, current),
-                        )
-                        fixed = resolved.row
-                        fixed_input_schema = resolved.input_schema
-                        live_connection, auth, missing_user_secret = await _load_live_call_auth(
-                            current_db,
-                            connection_id,
-                            effective_mcp_actor_for_connection(current, resolved.connection),
-                            run=current,
-                        )
+                fixed, fixed_input_schema, live_connection, auth, missing_user_secret = await _resolve_call_snapshot(ctx, remote_name)
                 if ctx.runtime.authorized_invocation is not None and ctx.runtime.authorized_invocation.decision.is_denied:
                     return build_auth_denial_json(ctx.runtime.authorized_invocation.decision, fixed.display_name)
-                stored_call_policy = parse_stored_mcp_policy(fixed.approval_policy)
-                if stored_call_policy.is_denied:
+                if parse_stored_mcp_policy(fixed.approval_policy).is_denied:
                     return build_read_only_refusal_json(fixed.display_name)
                 if missing_user_secret == "user_secret":
                     raise RemoteToolError(
@@ -1026,8 +1036,8 @@ class McpToolSource:
 
             try:
                 mapped = await call_tool(remote_name, tool_args)
-            except (FastMcpToolError, McpError) as exc:
-                if is_mcp_timeout(exc):
+            except (FastMcpToolError, McpError, TimeoutError, httpx.TimeoutException) as exc:
+                if isinstance(exc, (TimeoutError, httpx.TimeoutException)) or is_mcp_timeout(exc):
                     if not is_read_only:
                         raise TimeoutError("MCP 单次操作超时") from None
                     raise RemoteCallTimeoutError(
@@ -1041,19 +1051,6 @@ class McpToolSource:
                         )
                     ) from None
                 raise _format_remote_error(str(exc), auth.redact_secrets, active_settings.mcp.result_preview_bytes) from None
-            except (TimeoutError, httpx.TimeoutException):
-                if not is_read_only:
-                    raise TimeoutError("MCP 单次操作超时") from None
-                raise RemoteCallTimeoutError(
-                    json.dumps(
-                        {
-                            "error": "tool_timeout",
-                            "message": "只读 MCP 工具单次调用超时，会话保持可用；如需继续可使用新的调用 ID 重试。",
-                            "retryable": True,
-                        },
-                        ensure_ascii=False,
-                    )
-                ) from None
 
             return await deliver_mcp_mapped_result(
                 mapped,

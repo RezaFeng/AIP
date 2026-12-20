@@ -1,5 +1,5 @@
 from collections.abc import Mapping, Sequence
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 import hashlib
 import json
@@ -711,7 +711,7 @@ async def _on_mcp_grant_revoked(
     if tenant_id is None:
         conds.append(McpConnection.tenant_id.is_(None))
     else:
-        conds.append(McpConnection.tenant_id.in_((tenant_id, None)) if False else (McpConnection.tenant_id == tenant_id) | McpConnection.tenant_id.is_(None))
+        conds.append((McpConnection.tenant_id == tenant_id) | McpConnection.tenant_id.is_(None))
     conn = await db.scalar(select(McpConnection).where(*conds))
     if conn is None:
         return
@@ -798,10 +798,7 @@ class McpPublicationAdapter:
         conn.published_version = published_ver
         conn.published_snapshot = effective_snapshot
         conn.published_encrypted_credentials = conn.encrypted_credentials
-        if conn.tenant_id is None:
-            with system_cross_tenant_scope("commit_platform_mcp_publication"):
-                await db.flush()
-        else:
+        with system_cross_tenant_scope("commit_platform_mcp_publication") if conn.tenant_id is None else nullcontext():
             await db.flush()
         return published_ver
 
@@ -821,10 +818,7 @@ class McpPublicationAdapter:
         conn.published_version = None
         conn.published_snapshot = None
         conn.published_encrypted_credentials = None
-        if conn.tenant_id is None:
-            with system_cross_tenant_scope("clear_platform_mcp_publication"):
-                await db.flush()
-        else:
+        with system_cross_tenant_scope("clear_platform_mcp_publication") if conn.tenant_id is None else nullcontext():
             await db.flush()
         await cancel_affected_mcp_runs(db, conn, others_only=True)
 

@@ -841,3 +841,55 @@ async def test_builtin_capabilities_catalog(tmp_path: Path) -> None:
 
         removed = await client.get("/api/v2/script-tools", headers=h1)
         assert removed.status_code == 404
+
+
+@pytest.mark.anyio
+async def test_denied_tools_wrapper_toolset_enforces_metadata_and_refusal() -> None:
+    """finalize_resolved_toolset 通过原生 WrapperToolset 对只读/拒绝工具统一附加提示与拦截调用。"""
+    from pydantic_ai.tools import RunContext
+    from pydantic_ai.toolsets import WrapperToolset
+    from pydantic_ai.usage import RunUsage
+
+    from app.core.enums.tool import ToolAuthOutcome, ToolAuthReason
+    from app.services.auth.authorization import ToolAuthorizationDecision, ToolDefinition
+    from app.services.tools.bindings import build_tool_spec, finalize_resolved_toolset
+    from app.services.tools.definitions import READ_ONLY_DESCRIPTION_SUFFIX
+
+    called = False
+
+    async def write_something() -> str:
+        nonlocal called
+        called = True
+        return "mutated"
+
+    write_tool = make_test_tool("write_something", write_something)
+    denied_spec = build_tool_spec(
+        ToolDefinition(name="write_something", effect=ToolEffect.WRITE, recovery=RecoveryPolicy.IDEMPOTENT),
+        factory=lambda _ctx: write_tool,
+        enabled=lambda _r: True,
+        decision=ToolAuthorizationDecision(
+            outcome=ToolAuthOutcome.DENY,
+            reason=ToolAuthReason.READ_ONLY_PERMISSION,
+        ),
+    )
+    resolved = finalize_resolved_toolset(
+        tools=[write_tool],
+        interrupt_on={},
+        settings=AppSettings(),
+        tool_specs={"write_something": denied_spec},
+    )
+    assert not isinstance(resolved, str)
+    assert isinstance(resolved.toolset, WrapperToolset)
+
+    rctx = RunContext(deps=None, model=ScriptedChatModel(handler=lambda *_: ai_text("ok")), usage=RunUsage())
+    async with resolved.toolset:
+        tools = await resolved.toolset.get_tools(rctx)
+        tool = tools["write_something"]
+        assert READ_ONLY_DESCRIPTION_SUFFIX in (tool.tool_def.description or "")
+        assert (tool.tool_def.metadata or {})["auth_outcome"] == ToolAuthOutcome.DENY.value
+        assert (tool.tool_def.metadata or {})["auth_reason"] == ToolAuthReason.READ_ONLY_PERMISSION.value
+        raw = await resolved.toolset.call_tool("write_something", {}, rctx, tool)
+    assert called is False
+    payload = json.loads(str(raw))
+    assert payload["blocked"] is True
+    assert payload["reason"] == ToolAuthReason.READ_ONLY_PERMISSION.value

@@ -1495,6 +1495,342 @@ async def run_governed_tool_call(
             ) from exc
 
 
+@dataclass
+class _PreflightState:
+    auth_effect: ToolEffect
+    call_kind: RunCallKind
+    display_name: str
+    call_timeout: int
+    blocking_unknown_action_id: str | None = None
+    verified_snapshot: Any = None
+    active_run_verified: bool = False
+    owner_id: int = 0
+    denied_decision: ToolAuthorizationDecision | None = None
+    effective_decision: ToolAuthorizationDecision | None = None
+    verified_binding: ToolBinding | None = None
+    authorized_capability: Capability | None = None
+    execution_principal: ExecutionPrincipal | None = None
+    dispatched_attempt: AttemptRef | None = None
+    direct_budget_action_key: str | None = None
+    short_circuit_found: bool = False
+    short_circuit_value: Any = None
+    cached_unknown_block: bool = False
+    cached_unknown_closed_by_id: str | None = None
+    cached_failed_message: str | None = None
+    root_budget_error_payload: str | None = None
+
+    @property
+    def is_stopped(self) -> bool:
+        return (
+            self.short_circuit_found
+            or self.cached_unknown_block
+            or self.cached_unknown_closed_by_id is not None
+            or self.cached_failed_message is not None
+        )
+
+
+def _parse_call_arguments(args: Mapping[str, Any]) -> tuple[dict[str, Any], str, ToolArgumentsError | None]:
+    if isinstance(args, Mapping):
+        args_dict, args_digest, _ = canonicalize_tool_arguments(args)
+        return args_dict, args_digest, None
+    args_dict, args_digest, _ = canonicalize_tool_arguments({})
+    return (
+        args_dict,
+        args_digest,
+        ToolArgumentsError(
+            json.dumps(
+                {
+                    "error": ToolFeedbackFailure.INVALID_ARGUMENTS,
+                    "message": "工具参数不是合法的 JSON 对象，工具未执行。请检查参数格式并使用新的调用 ID 重试。",
+                    "retryable": True,
+                    "issues": [{"path": "/", "rule": "type"}],
+                    "truncated": False,
+                },
+                ensure_ascii=False,
+            )
+        ),
+    )
+
+
+async def _run_shielded_if_cancelled(unwrapped: BaseException, coro: Awaitable[None]) -> None:
+    if isinstance(unwrapped, asyncio.CancelledError):
+        with suppress(Exception):
+            await asyncio.shield(coro)
+    else:
+        await coro
+
+
+async def _inspect_existing_action(
+    db: AsyncSession,
+    existing_action: RunToolAction,
+    candidate_attempt: AttemptRef | None,
+    state: _PreflightState,
+) -> None:
+    if existing_action.state == ToolActionState.SUCCEEDED.value:
+        state.short_circuit_found = True
+        state.short_circuit_value = (existing_action.result_ref or {}).get("content", "")
+    elif existing_action.state == ToolActionState.REJECTED.value:
+        state.short_circuit_found = True
+        state.short_circuit_value = ToolDenied(str((existing_action.result_ref or {}).get("content") or "该操作已被拒绝，未执行。"))
+    elif existing_action.state == ToolActionState.UNKNOWN.value:
+        if is_action_reconciled(existing_action):
+            state.cached_unknown_closed_by_id = existing_action.id
+        else:
+            state.cached_unknown_block = True
+            state.blocking_unknown_action_id = existing_action.id
+    elif existing_action.state == ToolActionState.DISPATCHING.value:
+        state.cached_unknown_block = True
+        state.blocking_unknown_action_id = existing_action.id
+    elif (
+        existing_action.state == ToolActionState.FAILED.value
+        and existing_action.failure_disposition == ToolFailureDisposition.REMOTE_PERSISTENT_FAILURE.value
+    ):
+        state.cached_failed_message = str(
+            (existing_action.result_ref or {}).get("content")
+            or json.dumps(
+                {
+                    "error": RunCallFailure.REMOTE_ERROR.value,
+                    "message": "远端已确认该操作失败，未重复派发。",
+                    "retryable": False,
+                },
+                ensure_ascii=False,
+            )
+        )
+    elif (
+        existing_action.state == ToolActionState.FAILED.value
+        and existing_action.failure_disposition == ToolFailureDisposition.NOT_SENT.value
+        and candidate_attempt is not None
+    ):
+        await reset_not_sent_action_for_retry(db, existing_action.id, attempt=candidate_attempt)
+
+
+async def _guard_blocking_unknown_write(
+    db: AsyncSession,
+    *,
+    run: AgentRun,
+    action_id: str | None,
+    existing_action: RunToolAction | None,
+    tool_name: str,
+    args_digest: str,
+    state: _PreflightState,
+) -> None:
+    if state.is_stopped:
+        return
+    is_write_action = state.auth_effect == ToolEffect.WRITE or (
+        existing_action is not None and existing_action.effect == ToolEffect.WRITE.value
+    )
+    if not is_write_action:
+        return
+    blocking_unknowns = await list_thread_blocking_unknown_actions(
+        db,
+        tenant_id=int(run.tenant_id),
+        run_id=run.id,
+        thread_id=run.thread_id,
+    )
+    for pending_act in blocking_unknowns:
+        if pending_act.id == action_id or pending_act.tool_name != tool_name or pending_act.args_digest != args_digest:
+            continue
+        is_closed = is_action_reconciled(pending_act)
+        if is_closed:
+            state.cached_unknown_closed_by_id = pending_act.id
+        else:
+            state.cached_unknown_block = True
+            state.blocking_unknown_action_id = pending_act.id
+        if existing_action is not None and existing_action.id != pending_act.id:
+            auth_prefix = "policy:closed_unresolved" if is_closed else "policy:blocked_by_unknown"
+            await apply_action_approval_decision(
+                db,
+                existing_action.id,
+                tenant_id=int(run.tenant_id),
+                approved=False,
+                auth_ref=f"{auth_prefix}:{pending_act.id}",
+                result_ref={
+                    "content": build_blocked_unknown_payload(
+                        state.display_name,
+                        pending_act.id,
+                        closed_unresolved=is_closed,
+                        detailed=not is_closed,
+                    )
+                },
+            )
+        break
+
+
+def _build_authorized_invocation(
+    *,
+    action_id: str | None,
+    tool_call_id: str,
+    tool_name: str,
+    args_digest: str,
+    spec: ToolSpec | None,
+    settings: AppSettings,
+    state: _PreflightState,
+) -> AuthorizedInvocation | None:
+    if state.execution_principal is None:
+        return None
+    final_decision = state.effective_decision or (
+        spec.decision
+        if spec is not None
+        else ToolAuthorizationDecision(outcome=ToolAuthOutcome.ALLOW, reason=ToolAuthReason.ALLOWED)
+    )
+    final_binding = state.verified_binding or (
+        spec.binding
+        if spec is not None
+        else ToolBinding(
+            tool_name=tool_name,
+            decision=final_decision,
+            credential_ref=f"principal:{state.execution_principal.effective_principal_id}",
+        )
+    )
+    final_capability = state.authorized_capability or Capability.of(
+        CapabilityResource.WORKSPACE,
+        CapabilityOperation.WRITE if state.auth_effect == ToolEffect.WRITE else CapabilityOperation.READ,
+    )
+    return AuthorizedInvocation(
+        invocation_id=action_id or tool_call_id,
+        principal=state.execution_principal,
+        capability=final_capability,
+        verified_binding=final_binding,
+        execution_budget=ExecutionBudget(
+            timeout_seconds=state.call_timeout,
+            consumes_tool_budget=spec.consumes_tool_budget if spec is not None else True,
+            uses_execution_slot=spec.uses_execution_slot if spec is not None else True,
+            max_output_bytes=settings.mcp.result_max_bytes if spec is not None and spec.call_kind == RunCallKind.MCP else None,
+        ),
+        decision=final_decision,
+        action_id=action_id,
+        tool_call_id=tool_call_id,
+        args_digest=args_digest,
+    )
+
+
+async def _settle_call_exception(
+    exc: BaseException,
+    *,
+    sessions: async_sessionmaker[AsyncSession],
+    run_id: str,
+    tool_name: str,
+    tool_call_id: str,
+    action_id: str | None,
+    spec: ToolSpec | None,
+    settings: AppSettings,
+    managed_tool_names: frozenset[str],
+    exec_started: float,
+    state: _PreflightState,
+) -> None:
+    unwrapped, failure_code, is_confirmed_not_sent, is_confirmed_remote_failure, uncertain_write = classify_tool_exception(
+        exc,
+        is_write_effect=state.auth_effect == ToolEffect.WRITE or (spec is not None and spec.effect == ToolEffect.WRITE),
+    )
+    err_duration_ms = round((time.perf_counter() - exec_started) * 1000)
+    logger.warning(
+        "工具执行失败 run_id={} tool={} call_id={} failure_code={} uncertain_write={} exc_type={} duration_ms={:.1f}",
+        run_id,
+        tool_name,
+        tool_call_id,
+        failure_code,
+        uncertain_write,
+        type(unwrapped).__name__,
+        err_duration_ms,
+    )
+    if action_id is not None and state.dispatched_attempt is not None:
+        if is_confirmed_not_sent:
+            ledger_outcome, ledger_disposition = ToolActionState.FAILED, ToolFailureDisposition.NOT_SENT
+        elif is_confirmed_remote_failure:
+            ledger_outcome, ledger_disposition = ToolActionState.FAILED, ToolFailureDisposition.REMOTE_PERSISTENT_FAILURE
+        else:
+            ledger_outcome, ledger_disposition = ToolActionState.UNKNOWN, ToolFailureDisposition.UNCERTAIN
+        err_preview = (
+            tool_error_content(
+                unwrapped,
+                failure_code,
+                timeout_seconds=state.call_timeout,
+                has_background_commands="start_command" in managed_tool_names,
+            )
+            if isinstance(unwrapped, Exception)
+            else call_failure_message(failure_code)
+        )
+        attempt = state.dispatched_attempt
+
+        async def _record_ledger_failure() -> None:
+            with suppress(RunConflictError):
+                async with sessions.begin() as db:
+                    await complete_action_dispatch(
+                        db,
+                        action_id,
+                        attempt=attempt,
+                        outcome=ledger_outcome,
+                        failure_disposition=ledger_disposition,
+                        result_ref={"error": failure_code.value, "content": err_preview},
+                    )
+
+        await _run_shielded_if_cancelled(unwrapped, _record_ledger_failure())
+    elif state.direct_budget_action_key is not None:
+        budget_key = state.direct_budget_action_key
+
+        async def _record_direct_budget_failure() -> None:
+            with suppress(RunConflictError):
+                async with sessions.begin() as db:
+                    budget_authority = get_action_budget_authority()
+                    if is_confirmed_not_sent:
+                        await budget_authority.release_root_budget_action(db, run_id=run_id, action_id=budget_key)
+                    else:
+                        await budget_authority.settle_root_budget_action(db, run_id=run_id, action_id=budget_key, actual_units=1, unknown=False)
+
+        await _run_shielded_if_cancelled(unwrapped, _record_direct_budget_failure())
+
+    approval_revoked = False
+    if uncertain_write:
+        with suppress(RunConflictError):
+            async with sessions.begin() as db:
+                current_run = await db.get(AgentRun, run_id)
+                if current_run is not None:
+                    approval_revoked = await revoke_session_tool_grant(db, current_run, tool_name, run_settings=settings.run)
+    if spec is not None:
+        record_tool_execution_metric(
+            tool_name=tool_name,
+            tool_kind=spec.tool_kind,
+            call_kind=state.call_kind,
+            effect=spec.effect,
+            succeeded=False,
+            duration_ms=err_duration_ms,
+            owner_id=state.owner_id,
+        )
+    if not isinstance(unwrapped, Exception):
+        raise exc
+    if isinstance(unwrapped, RunConflictError):
+        raise unwrapped
+    if isinstance(unwrapped.__cause__, RunConflictError):
+        raise unwrapped.__cause__
+    if uncertain_write:
+        needs_reapproval = approval_revoked or (spec is not None and spec.requires_approval)
+        uncertain_tail = (
+            "后续如重试须经人工重新审批；请先核实业务状态，切勿盲目重复写入。"
+            if needs_reapproval
+            else "请先核查工作区或外部状态，确认是否已产生部分副作用后再决定是否重试。"
+        )
+        raise ToolFailed(
+            json.dumps(
+                {
+                    "error": failure_code.value,
+                    "delivery_uncertain": True,
+                    "approval_revoked": approval_revoked,
+                    "message": f"写操作 {state.display_name} 在执行期间发生超时或连接异常，结果不确定。{uncertain_tail}",
+                    "retryable": False,
+                },
+                ensure_ascii=False,
+            )
+        ) from None
+    raise ToolFailed(
+        tool_error_content(
+            unwrapped,
+            failure_code,
+            timeout_seconds=state.call_timeout,
+            has_background_commands="start_command" in managed_tool_names,
+        )
+    ) from None
+
+
 async def _execute_governed_call(
     *,
     sessions: async_sessionmaker[AsyncSession],
@@ -1518,23 +1854,7 @@ async def _execute_governed_call(
 ) -> Any:
     tool_name = call.tool_name
     call_id = call.tool_call_id
-    args_error: ToolArgumentsError | None = None
-    if isinstance(args, Mapping):
-        args_dict, args_digest, _ = canonicalize_tool_arguments(args)
-    else:
-        args_dict, args_digest, _ = canonicalize_tool_arguments({})
-        args_error = ToolArgumentsError(
-            json.dumps(
-                {
-                    "error": ToolFeedbackFailure.INVALID_ARGUMENTS,
-                    "message": "工具参数不是合法的 JSON 对象，工具未执行。请检查参数格式并使用新的调用 ID 重试。",
-                    "retryable": True,
-                    "issues": [{"path": "/", "rule": "type"}],
-                    "truncated": False,
-                },
-                ensure_ascii=False,
-            )
-        )
+    args_dict, args_digest, args_error = _parse_call_arguments(args)
 
     async def _settle_precheck_unstarted(
         outcome: ToolActionState,
@@ -1582,259 +1902,135 @@ async def _execute_governed_call(
         raise ToolFailed(excl_msg)
 
     tool_call_id = str(uuid5(NAMESPACE_URL, f"{run_id}:{call_id}"))
-    auth_effect = spec.effect if spec is not None else ToolEffect.READ
-    verified_snapshot = None
-    active_run_verified = False
-    call_timeout = effective_tool_timeout(
-        tool_timeout_seconds,
-        kind=spec.tool_kind if spec is not None else None,
-        timeout_cap=spec.timeout_cap if spec is not None else None,
-        settings=settings,
-    )
-    call_kind = spec.call_kind if spec is not None else RunCallKind.TOOL
-    display_name = (spec.display_name or tool_name) if spec is not None else tool_name
     exec_started = time.perf_counter()
-    owner_id = 0
-
-    denied_decision: ToolAuthorizationDecision | None = None
-    effective_decision: ToolAuthorizationDecision | None = None
-    verified_binding: ToolBinding | None = None
-    authorized_capability: Capability | None = None
-    execution_principal: ExecutionPrincipal | None = None
-    dispatched_attempt: AttemptRef | None = None
-    direct_budget_action_key: str | None = None
     consumes_budget = (not control_plane) and (spec.consumes_tool_budget if spec is not None else True)
-    short_circuit_found = False
-    short_circuit_value: Any = None
-    cached_unknown_block = False
-    blocking_unknown_action_id: str | None = action_id
-    cached_failed_message: str | None = None
-    root_budget_error_payload: str | None = None
+    state = _PreflightState(
+        auth_effect=spec.effect if spec is not None else ToolEffect.READ,
+        call_kind=spec.call_kind if spec is not None else RunCallKind.TOOL,
+        display_name=(spec.display_name or tool_name) if spec is not None else tool_name,
+        call_timeout=effective_tool_timeout(
+            tool_timeout_seconds,
+            kind=spec.tool_kind if spec is not None else None,
+            timeout_cap=spec.timeout_cap if spec is not None else None,
+            settings=settings,
+        ),
+        blocking_unknown_action_id=action_id,
+    )
+
     async with sessions.begin() as db:
         run = await db.get(AgentRun, run_id)
         if run is None:
             raise PermissionError("运行授权已失效")
         facts = await resolve_run_policy_facts(db, run, settings=settings)
-        execution_principal = facts.principal
+        state.execution_principal = facts.principal
         if not facts.principal_active:
             raise PermissionError(facts.principal_denial_message or "运行授权已失效")
-        owner_id = run.owner_id
+        state.owner_id = run.owner_id
         candidate_attempt = attempt_ref_for_run(run, lease_token) if (action_id is not None and lease_token) else None
-        cached_unknown_closed_by_id: str | None = None
         existing_action: RunToolAction | None = None
         if action_id is not None:
             existing_action = await db.get(RunToolAction, action_id)
             if existing_action is not None and (existing_action.run_id != run_id or int(existing_action.tenant_id) != int(run.tenant_id)):
                 existing_action = None
             if existing_action is not None:
-                if existing_action.state == ToolActionState.SUCCEEDED.value:
-                    short_circuit_found = True
-                    short_circuit_value = (existing_action.result_ref or {}).get("content", "")
-                elif existing_action.state == ToolActionState.REJECTED.value:
-                    short_circuit_found = True
-                    short_circuit_value = ToolDenied(str((existing_action.result_ref or {}).get("content") or "该操作已被拒绝，未执行。"))
-                elif existing_action.state == ToolActionState.UNKNOWN.value:
-                    if is_action_reconciled(existing_action):
-                        cached_unknown_closed_by_id = existing_action.id
-                    else:
-                        cached_unknown_block = True
-                        blocking_unknown_action_id = existing_action.id
-                elif existing_action.state == ToolActionState.DISPATCHING.value:
-                    cached_unknown_block = True
-                    blocking_unknown_action_id = existing_action.id
-                elif (
-                    existing_action.state == ToolActionState.FAILED.value
-                    and existing_action.failure_disposition == ToolFailureDisposition.REMOTE_PERSISTENT_FAILURE.value
-                ):
-                    cached_failed_message = str(
-                        (existing_action.result_ref or {}).get("content")
-                        or json.dumps(
-                            {
-                                "error": RunCallFailure.REMOTE_ERROR.value,
-                                "message": "远端已确认该操作失败，未重复派发。",
-                                "retryable": False,
-                            },
-                            ensure_ascii=False,
-                        )
-                    )
-                elif (
-                    existing_action.state == ToolActionState.FAILED.value
-                    and existing_action.failure_disposition == ToolFailureDisposition.NOT_SENT.value
-                    and candidate_attempt is not None
-                ):
-                    await reset_not_sent_action_for_retry(db, action_id, attempt=candidate_attempt)
+                await _inspect_existing_action(db, existing_action, candidate_attempt, state)
 
-        async def _apply_blocking_unknown_guard() -> None:
-            nonlocal cached_unknown_block, cached_unknown_closed_by_id, blocking_unknown_action_id
-            if (
-                short_circuit_found
-                or cached_unknown_block
-                or cached_unknown_closed_by_id is not None
-                or cached_failed_message is not None
-            ):
-                return
-            is_write_action = auth_effect == ToolEffect.WRITE or (
-                existing_action is not None and existing_action.effect == ToolEffect.WRITE.value
-            )
-            if not is_write_action:
-                return
-            blocking_unknowns = await list_thread_blocking_unknown_actions(
-                db,
-                tenant_id=int(run.tenant_id),
-                run_id=run_id,
-                thread_id=run.thread_id,
-            )
-            for pending_act in blocking_unknowns:
-                if (
-                    pending_act.id != action_id
-                    and pending_act.tool_name == tool_name
-                    and pending_act.args_digest == args_digest
-                ):
-                    is_closed = is_action_reconciled(pending_act)
-                    if is_closed:
-                        cached_unknown_closed_by_id = pending_act.id
-                    else:
-                        cached_unknown_block = True
-                        blocking_unknown_action_id = pending_act.id
-                    if existing_action is not None and existing_action.id != pending_act.id:
-                        auth_prefix = "policy:closed_unresolved" if is_closed else "policy:blocked_by_unknown"
-                        await apply_action_approval_decision(
-                            db,
-                            existing_action.id,
-                            tenant_id=int(run.tenant_id),
-                            approved=False,
-                            auth_ref=f"{auth_prefix}:{pending_act.id}",
-                            result_ref={
-                                "content": build_blocked_unknown_payload(
-                                    display_name,
-                                    pending_act.id,
-                                    closed_unresolved=is_closed,
-                                    detailed=not is_closed,
-                                )
-                            },
-                        )
-                    break
-
-        await _apply_blocking_unknown_guard()
+        await _guard_blocking_unknown_write(
+            db, run=run, action_id=action_id, existing_action=existing_action, tool_name=tool_name, args_digest=args_digest, state=state
+        )
         resource_fact: ResourceAuthorizationFact | None = None
-        if not short_circuit_found and not cached_unknown_block and cached_unknown_closed_by_id is None and cached_failed_message is None:
-            if spec is not None and spec.binding.resource_type:
-                fact_resolver = get_resource_fact_resolver(spec.binding.resource_type)
-                if fact_resolver is not None:
-                    resource_fact = await fact_resolver(
-                        db,
-                        run,
-                        spec,
-                        facts=facts,
-                        settings=settings,
-                        tool_call_id=tool_call_id,
-                        request_call_id=call_id,
-                        lease_token=lease_token,
-                        session_allowed_names=session_allowed_names,
-                        approved_call_ids=approved_call_ids,
-                    )
-                    if resource_fact.call_kind is not None:
-                        call_kind = resource_fact.call_kind
-                    if resource_fact.effective_effect is not None:
-                        auth_effect = resource_fact.effective_effect
-                    if resource_fact.display_name is not None:
-                        display_name = resource_fact.display_name
-                    if resource_fact.call_timeout is not None:
-                        call_timeout = resource_fact.call_timeout
-                    verified_snapshot = resource_fact.verified_snapshot
+        if not state.is_stopped and spec is not None and spec.binding.resource_type:
+            fact_resolver = get_resource_fact_resolver(spec.binding.resource_type)
+            if fact_resolver is not None:
+                resource_fact = await fact_resolver(
+                    db,
+                    run,
+                    spec,
+                    facts=facts,
+                    settings=settings,
+                    tool_call_id=tool_call_id,
+                    request_call_id=call_id,
+                    lease_token=lease_token,
+                    session_allowed_names=session_allowed_names,
+                    approved_call_ids=approved_call_ids,
+                )
+                if resource_fact.call_kind is not None:
+                    state.call_kind = resource_fact.call_kind
+                if resource_fact.effective_effect is not None:
+                    state.auth_effect = resource_fact.effective_effect
+                if resource_fact.display_name is not None:
+                    state.display_name = resource_fact.display_name
+                if resource_fact.call_timeout is not None:
+                    state.call_timeout = resource_fact.call_timeout
+                state.verified_snapshot = resource_fact.verified_snapshot
             # 若动态资源解析将操作升级为 WRITE，再次执行 UNKNOWN 阻断守卫
-            await _apply_blocking_unknown_guard()
+            await _guard_blocking_unknown_write(
+                db, run=run, action_id=action_id, existing_action=existing_action, tool_name=tool_name, args_digest=args_digest, state=state
+            )
 
-        if not short_circuit_found and not cached_unknown_block and cached_unknown_closed_by_id is None and cached_failed_message is None:
+        if not state.is_stopped:
+            session_grant_verified: bool | None = None
+
+            async def _check_session_grant() -> bool:
+                nonlocal session_grant_verified
+                if session_grant_verified is None:
+                    if resource_fact is not None:
+                        session_grant_verified = bool(
+                            resource_fact.session_grant_token is not None
+                            and await is_session_tool_allowed(
+                                db, run, tool_name, token=dict(resource_fact.session_grant_token), run_settings=settings.run
+                            )
+                        )
+                    else:
+                        session_grant_verified = await is_session_tool_allowed(db, run, tool_name, run_settings=settings.run)
+                return session_grant_verified
 
             if spec is not None:
-                effective_decision, verified_binding, authorized_capability = evaluate_live_tool_authorization(
-                    spec,
-                    principal=facts.principal,
-                    facts=facts,
-                    resource_fact=resource_fact,
+                state.effective_decision, state.verified_binding, state.authorized_capability = evaluate_live_tool_authorization(
+                    spec, principal=facts.principal, facts=facts, resource_fact=resource_fact
                 )
-                if effective_decision.is_denied:
-                    denied_decision = effective_decision
-                elif spec.decision.is_allowed and effective_decision.requires_approval:
-                    has_explicit_approval = (
-                        (approved_evidence is not None and call_id in approved_evidence)
-                        or call_id in approved_call_ids
-                    )
-                    session_ok = False
-                    if not has_explicit_approval and tool_name in session_allowed_names:
-                        if resource_fact is not None:
-                            session_ok = bool(
-                                resource_fact.session_grant_token is not None
-                                and await is_session_tool_allowed(
-                                    db,
-                                    run,
-                                    tool_name,
-                                    token=dict(resource_fact.session_grant_token),
-                                    run_settings=settings.run,
-                                )
-                            )
-                        else:
-                            session_ok = await is_session_tool_allowed(db, run, tool_name, run_settings=settings.run)
-                    if not has_explicit_approval and not session_ok:
-                        denied_decision = ToolAuthorizationDecision(
+                if state.effective_decision.is_denied:
+                    state.denied_decision = state.effective_decision
+                elif spec.decision.is_allowed and state.effective_decision.requires_approval:
+                    has_explicit = (approved_evidence is not None and call_id in approved_evidence) or call_id in approved_call_ids
+                    if not has_explicit and not (tool_name in session_allowed_names and await _check_session_grant()):
+                        state.denied_decision = ToolAuthorizationDecision(
                             outcome=ToolAuthOutcome.DENY,
                             reason=ToolAuthReason.APPROVAL_REQUIRED,
-                            constraints=effective_decision.constraints,
-                            policy_version=effective_decision.policy_version,
-                            effective_tier=effective_decision.effective_tier,
-                            source=effective_decision.source,
+                            constraints=state.effective_decision.constraints,
+                            policy_version=state.effective_decision.policy_version,
+                            effective_tier=state.effective_decision.effective_tier,
+                            source=state.effective_decision.source,
                             message="工具审批策略已在运行期间收紧，需人工确认后方可执行",
-                            effective_capabilities=effective_decision.effective_capabilities,
-                            effective_constraints=effective_decision.effective_constraints,
-                            credential_ref=effective_decision.credential_ref,
-                            audit_context=effective_decision.audit_context,
+                            effective_capabilities=state.effective_decision.effective_capabilities,
+                            effective_constraints=state.effective_decision.effective_constraints,
+                            credential_ref=state.effective_decision.credential_ref,
+                            audit_context=state.effective_decision.audit_context,
                         )
 
-            if denied_decision is None and approved_evidence is not None and call_id in approved_evidence:
+            if state.denied_decision is None and approved_evidence is not None and call_id in approved_evidence:
                 evidence = approved_evidence[call_id]
-                verify_spec = replace(spec, binding=verified_binding) if (spec is not None and verified_binding is not None) else spec
-                if not verify_action_approval_evidence(
-                    evidence,
-                    spec=verify_spec,
-                    principal=facts.principal,
-                    args_digest=args_digest,
-                ):
+                verify_spec = replace(spec, binding=state.verified_binding) if (spec is not None and state.verified_binding is not None) else spec
+                if not verify_action_approval_evidence(evidence, spec=verify_spec, principal=facts.principal, args_digest=args_digest):
                     raise PermissionError("审批绑定校验失败：工具版本、凭据、主体、有效期或规范化参数已变化，请重新确认")
 
             if (
-                denied_decision is None
+                state.denied_decision is None
                 and resource_fact is not None
                 and tool_name in session_allowed_names
                 and call_id not in approved_call_ids
             ):
-                if resource_fact.session_grant_token is None or not await is_session_tool_allowed(
-                    db,
-                    run,
-                    tool_name,
-                    token=dict(resource_fact.session_grant_token),
-                    run_settings=settings.run,
-                ):
+                if not await _check_session_grant():
                     raise PermissionError("会话放行已撤销或策略已变化，请重新确认工具调用")
                 if not lease_token or run.lease_token != lease_token:
                     raise RunConflictError("执行器租约已失效")
                 if resource_fact.on_session_grant_allowed is not None:
                     await resource_fact.on_session_grant_allowed(db, run, tool_call_id)
 
-            if denied_decision is None:
-                active_run_verified = (
-                    await ToolContext(
-                        sessions,
-                        run.id,
-                        run.owner_id,
-                        lease_token,
-                        settings=settings,
-                        principal=execution_principal,
-                    ).check_active(
-                        db,
-                        enabled=lambda _current: True,
-                        run=run,
-                        skip_agent_access=True,
+            if state.denied_decision is None:
+                state.active_run_verified = (
+                    await ToolContext(sessions, run.id, run.owner_id, lease_token, settings=settings, principal=state.execution_principal).check_active(
+                        db, enabled=lambda _current: True, run=run, skip_agent_access=True
                     )
                     is not None
                 )
@@ -1848,25 +2044,20 @@ async def _execute_governed_call(
                         failure_disposition=ToolFailureDisposition.NOT_SENT,
                         result_ref={"error": ToolFeedbackFailure.INVALID_ARGUMENTS, "content": args_error.message},
                     )
-                elif existing_action is not None and candidate_attempt is not None and args_error is None:
+                elif existing_action is not None and candidate_attempt is not None:
                     if approved_evidence is not None and call_id in approved_evidence:
                         dispatch_auth_ref = f"interrupt:{approved_evidence[call_id].interrupt_id}"
-                    elif effective_decision is not None:
-                        dispatch_auth_ref = f"policy:{effective_decision.reason.value}"
+                    elif state.effective_decision is not None:
+                        dispatch_auth_ref = f"policy:{state.effective_decision.reason.value}"
                     elif spec is not None:
                         dispatch_auth_ref = f"policy:{spec.decision.reason.value}"
                     else:
                         dispatch_auth_ref = "policy:allow"
                     try:
-                        await acquire_action_dispatch(
-                            db,
-                            existing_action.id,
-                            attempt=candidate_attempt,
-                            auth_ref=dispatch_auth_ref,
-                        )
+                        await acquire_action_dispatch(db, existing_action.id, attempt=candidate_attempt, auth_ref=dispatch_auth_ref)
                     except RootBudgetExceededError as exc:
                         err_status = exc.budget_status
-                        root_budget_error_payload = json.dumps(
+                        state.root_budget_error_payload = json.dumps(
                             {
                                 "error": "root_budget_exceeded",
                                 "budget_status": err_status,
@@ -1885,26 +2076,20 @@ async def _execute_governed_call(
                             result_ref={
                                 "error": "root_budget_exceeded",
                                 "budget_status": err_status,
-                                "content": root_budget_error_payload,
+                                "content": state.root_budget_error_payload,
                             },
                         )
                     else:
-                        dispatched_attempt = candidate_attempt
+                        state.dispatched_attempt = candidate_attempt
                 elif existing_action is None and args_error is None and consumes_budget:
                     candidate_budget_key = f"safe_tool:{run.id}:{tool_call_id}"
                     budget_ok, budget_tracker = await get_action_budget_authority().reserve_root_budget_action(
-                        db,
-                        run_id=run.id,
-                        action_id=candidate_budget_key,
-                        units=1,
+                        db, run_id=run.id, action_id=candidate_budget_key, units=1
                     )
                     if not budget_ok:
-                        root_budget_error_payload = json.dumps(
-                            budget_tracker.format_action_budget_rejection("工具操作"),
-                            ensure_ascii=False,
-                        )
+                        state.root_budget_error_payload = json.dumps(budget_tracker.format_action_budget_rejection("工具操作"), ensure_ascii=False)
                     else:
-                        direct_budget_action_key = candidate_budget_key
+                        state.direct_budget_action_key = candidate_budget_key
             elif existing_action is not None and candidate_attempt is not None:
                 await settle_unstarted_action(
                     db,
@@ -1912,104 +2097,70 @@ async def _execute_governed_call(
                     tenant_id=int(run.tenant_id),
                     attempt=candidate_attempt,
                     outcome=ToolActionState.REJECTED,
-                    auth_ref=f"policy:{denied_decision.reason.value}",
-                    result_ref={"content": build_auth_denial_json(denied_decision, display_name)},
+                    auth_ref=f"policy:{state.denied_decision.reason.value}",
+                    result_ref={"content": build_auth_denial_json(state.denied_decision, state.display_name)},
                 )
 
-    if root_budget_error_payload is not None:
-        raise ToolFailed(root_budget_error_payload)
-    if short_circuit_found:
-        return short_circuit_value
-    if cached_unknown_closed_by_id is not None:
-        raise ToolFailed(build_blocked_unknown_payload(display_name, cached_unknown_closed_by_id, closed_unresolved=True))
-    if cached_unknown_block:
-        raise ToolFailed(build_blocked_unknown_payload(display_name, blocking_unknown_action_id))
-    if cached_failed_message is not None:
-        raise ToolFailed(cached_failed_message)
+    if state.root_budget_error_payload is not None:
+        raise ToolFailed(state.root_budget_error_payload)
+    if state.short_circuit_found:
+        return state.short_circuit_value
+    if state.cached_unknown_closed_by_id is not None:
+        raise ToolFailed(build_blocked_unknown_payload(state.display_name, state.cached_unknown_closed_by_id, closed_unresolved=True))
+    if state.cached_unknown_block:
+        raise ToolFailed(build_blocked_unknown_payload(state.display_name, state.blocking_unknown_action_id))
+    if state.cached_failed_message is not None:
+        raise ToolFailed(state.cached_failed_message)
 
-    if denied_decision is not None:
-        blocked_duration_ms = round((time.perf_counter() - exec_started) * 1000)
+    if state.denied_decision is not None:
         if spec is not None:
             record_tool_execution_metric(
                 tool_name=tool_name,
                 tool_kind=spec.tool_kind,
-                call_kind=call_kind,
+                call_kind=state.call_kind,
                 effect=spec.effect,
                 succeeded=False,
-                duration_ms=blocked_duration_ms,
-                owner_id=owner_id,
+                duration_ms=round((time.perf_counter() - exec_started) * 1000),
+                owner_id=state.owner_id,
             )
-        return build_auth_denial_json(denied_decision, display_name)
+        return build_auth_denial_json(state.denied_decision, state.display_name)
 
     tool_runtime: ToolExecutionRuntime | None = None
     try:
         if args_error is not None:
             raise args_error
-        authorized_invocation: AuthorizedInvocation | None = None
-        if execution_principal is not None:
-            final_decision = effective_decision or (
-                spec.decision
-                if spec is not None
-                else ToolAuthorizationDecision(outcome=ToolAuthOutcome.ALLOW, reason=ToolAuthReason.ALLOWED)
-            )
-            final_binding = verified_binding or (
-                spec.binding
-                if spec is not None
-                else ToolBinding(
-                    tool_name=tool_name,
-                    decision=final_decision,
-                    credential_ref=f"principal:{execution_principal.effective_principal_id}",
-                )
-            )
-            final_capability = authorized_capability or Capability.of(
-                CapabilityResource.WORKSPACE,
-                CapabilityOperation.WRITE if auth_effect == ToolEffect.WRITE else CapabilityOperation.READ,
-            )
-            authorized_invocation = AuthorizedInvocation(
-                invocation_id=action_id or tool_call_id,
-                principal=execution_principal,
-                capability=final_capability,
-                verified_binding=final_binding,
-                execution_budget=ExecutionBudget(
-                    timeout_seconds=call_timeout,
-                    consumes_tool_budget=spec.consumes_tool_budget if spec is not None else True,
-                    uses_execution_slot=spec.uses_execution_slot if spec is not None else True,
-                    max_output_bytes=settings.mcp.result_max_bytes if spec is not None and spec.call_kind == RunCallKind.MCP else None,
-                ),
-                decision=final_decision,
-                action_id=action_id,
-                tool_call_id=tool_call_id,
-                args_digest=args_digest,
-            )
+        authorized_invocation = _build_authorized_invocation(
+            action_id=action_id,
+            tool_call_id=tool_call_id,
+            tool_name=tool_name,
+            args_digest=args_digest,
+            spec=spec,
+            settings=settings,
+            state=state,
+        )
         tool_runtime = ToolExecutionRuntime(
             tool_call_id=tool_call_id,
-            verified_snapshot=verified_snapshot,
-            active_run_verified=active_run_verified,
+            verified_snapshot=state.verified_snapshot,
+            active_run_verified=state.active_run_verified,
             action_id=action_id,
             authorized_invocation=authorized_invocation,
         )
         invoke_ctx = ToolContext(
             sessions,
             run_id,
-            owner_id,
+            state.owner_id,
             lease_token,
             settings=settings,
             active_call_id=tool_call_id,
             runtime=tool_runtime,
-            principal=execution_principal,
+            principal=state.execution_principal,
         )
-        outer_timeout = call_timeout + 10 if (spec is not None and spec.timeout_cap is not None) else call_timeout
+        outer_timeout = state.call_timeout + 10 if (spec is not None and spec.timeout_cap is not None) else state.call_timeout
         with bind_tool_context(invoke_ctx):
-            raw_output = await asyncio.wait_for(
-                handler(args_dict),
-                timeout=outer_timeout,
-            )
+            raw_output = await asyncio.wait_for(handler(args_dict), timeout=outer_timeout)
     except (CallDeferred, ApprovalRequired) as deferred_exc:
-        if action_id is not None and dispatched_attempt is not None:
-            deferred_receipt, deferred_kind, deferred_payload = extract_deferred_call_metadata(
-                deferred_exc,
-                runtime=tool_runtime,
-            )
+        if action_id is not None and state.dispatched_attempt is not None:
+            deferred_receipt, deferred_kind, deferred_payload = extract_deferred_call_metadata(deferred_exc, runtime=tool_runtime)
             with suppress(Exception):
                 async with sessions.begin() as db:
                     if deferred_receipt is not None:
@@ -2025,7 +2176,7 @@ async def _execute_governed_call(
                         await complete_action_dispatch(
                             db,
                             action_id,
-                            attempt=dispatched_attempt,
+                            attempt=state.dispatched_attempt,
                             outcome=ToolActionState.SUCCEEDED,
                             external_receipt=deferred_receipt,
                             result_ref=deferred_result_ref,
@@ -2034,206 +2185,69 @@ async def _execute_governed_call(
                         await complete_action_dispatch(
                             db,
                             action_id,
-                            attempt=dispatched_attempt,
+                            attempt=state.dispatched_attempt,
                             outcome=ToolActionState.FAILED,
                             failure_disposition=ToolFailureDisposition.NOT_SENT,
                             result_ref={"deferred": type(deferred_exc).__name__},
                         )
-        elif direct_budget_action_key is not None:
+        elif state.direct_budget_action_key is not None:
             with suppress(Exception):
                 async with sessions.begin() as db:
                     await get_action_budget_authority().release_root_budget_action(
-                        db,
-                        run_id=run_id,
-                        action_id=direct_budget_action_key,
+                        db, run_id=run_id, action_id=state.direct_budget_action_key
                     )
         raise
     except BaseException as exc:
-        unwrapped, failure_code, is_confirmed_not_sent, is_confirmed_remote_failure, uncertain_write = classify_tool_exception(
+        await _settle_call_exception(
             exc,
-            is_write_effect=auth_effect == ToolEffect.WRITE or (spec is not None and spec.effect == ToolEffect.WRITE),
+            sessions=sessions,
+            run_id=run_id,
+            tool_name=tool_name,
+            tool_call_id=tool_call_id,
+            action_id=action_id,
+            spec=spec,
+            settings=settings,
+            managed_tool_names=managed_tool_names,
+            exec_started=exec_started,
+            state=state,
         )
-        err_duration_ms = round((time.perf_counter() - exec_started) * 1000)
-        logger.warning(
-            "工具执行失败 run_id={} tool={} call_id={} failure_code={} uncertain_write={} exc_type={} duration_ms={:.1f}",
-            run_id,
-            tool_name,
-            tool_call_id,
-            failure_code,
-            uncertain_write,
-            type(unwrapped).__name__,
-            err_duration_ms,
-        )
-        if action_id is not None and dispatched_attempt is not None:
-            if is_confirmed_not_sent:
-                ledger_outcome = ToolActionState.FAILED
-                ledger_disposition = ToolFailureDisposition.NOT_SENT
-            elif is_confirmed_remote_failure:
-                ledger_outcome = ToolActionState.FAILED
-                ledger_disposition = ToolFailureDisposition.REMOTE_PERSISTENT_FAILURE
-            else:
-                ledger_outcome = ToolActionState.UNKNOWN
-                ledger_disposition = ToolFailureDisposition.UNCERTAIN
-            err_preview = (
-                tool_error_content(
-                    unwrapped,
-                    failure_code,
-                    timeout_seconds=call_timeout,
-                    has_background_commands="start_command" in managed_tool_names,
-                )
-                if isinstance(unwrapped, Exception)
-                else call_failure_message(failure_code)
-            )
-
-            async def _record_ledger_failure() -> None:
-                with suppress(RunConflictError):
-                    async with sessions.begin() as db:
-                        await complete_action_dispatch(
-                            db,
-                            action_id,
-                            attempt=dispatched_attempt,
-                            outcome=ledger_outcome,
-                            failure_disposition=ledger_disposition,
-                            result_ref={"error": failure_code.value, "content": err_preview},
-                        )
-
-            if isinstance(unwrapped, asyncio.CancelledError):
-                with suppress(Exception):
-                    await asyncio.shield(_record_ledger_failure())
-            else:
-                await _record_ledger_failure()
-        elif direct_budget_action_key is not None:
-
-            async def _record_direct_budget_failure() -> None:
-                with suppress(RunConflictError):
-                    async with sessions.begin() as db:
-                        budget_authority = get_action_budget_authority()
-                        if is_confirmed_not_sent:
-                            await budget_authority.release_root_budget_action(
-                                db,
-                                run_id=run_id,
-                                action_id=direct_budget_action_key,
-                            )
-                        else:
-                            await budget_authority.settle_root_budget_action(
-                                db,
-                                run_id=run_id,
-                                action_id=direct_budget_action_key,
-                                actual_units=1,
-                                unknown=False,
-                            )
-
-            if isinstance(unwrapped, asyncio.CancelledError):
-                with suppress(Exception):
-                    await asyncio.shield(_record_direct_budget_failure())
-            else:
-                await _record_direct_budget_failure()
-        approval_revoked = False
-        if uncertain_write:
-            with suppress(RunConflictError):
-                async with sessions.begin() as db:
-                    current_run = await db.get(AgentRun, run_id)
-                    if current_run is not None:
-                        approval_revoked = await revoke_session_tool_grant(
-                            db,
-                            current_run,
-                            tool_name,
-                            run_settings=settings.run,
-                        )
-        if spec is not None:
-            record_tool_execution_metric(
-                tool_name=tool_name,
-                tool_kind=spec.tool_kind,
-                call_kind=call_kind,
-                effect=spec.effect,
-                succeeded=False,
-                duration_ms=err_duration_ms,
-                owner_id=owner_id,
-            )
-        if not isinstance(unwrapped, Exception):
-            raise
-        if isinstance(unwrapped, RunConflictError):
-            raise unwrapped
-        if isinstance(unwrapped.__cause__, RunConflictError):
-            raise unwrapped.__cause__
-        if uncertain_write:
-            needs_reapproval = approval_revoked or (spec is not None and spec.requires_approval)
-            uncertain_tail = (
-                "后续如重试须经人工重新审批；请先核实业务状态，切勿盲目重复写入。"
-                if needs_reapproval
-                else "请先核查工作区或外部状态，确认是否已产生部分副作用后再决定是否重试。"
-            )
-            raise ToolFailed(
-                json.dumps(
-                    {
-                        "error": failure_code.value,
-                        "delivery_uncertain": True,
-                        "approval_revoked": approval_revoked,
-                        "message": f"写操作 {display_name} 在执行期间发生超时或连接异常，结果不确定。{uncertain_tail}",
-                        "retryable": False,
-                    },
-                    ensure_ascii=False,
-                )
-            ) from None
-        raise ToolFailed(
-            tool_error_content(
-                unwrapped,
-                failure_code,
-                timeout_seconds=call_timeout,
-                has_background_commands="start_command" in managed_tool_names,
-            )
-        ) from None
 
     result_content, result_artifact, result_outcome, is_error_result = normalize_tool_output(raw_output)
-
     done_duration_ms = round((time.perf_counter() - exec_started) * 1000)
-    if action_id is not None and dispatched_attempt is not None:
+    if action_id is not None and state.dispatched_attempt is not None:
         safe_content = (
             result_content
             if isinstance(result_content, (str, int, float, bool, list, dict)) or result_content is None
             else str(result_content)
         )
-        ledger_result_ref = {
-            "content": safe_content,
-            "outcome": result_outcome,
-            "metadata": result_artifact,
-        }
         async with sessions.begin() as db:
             _, committed = await complete_action_dispatch(
                 db,
                 action_id,
-                attempt=dispatched_attempt,
+                attempt=state.dispatched_attempt,
                 outcome=ToolActionState.FAILED if isinstance(raw_output, ToolDenied) else ToolActionState.SUCCEEDED,
                 failure_disposition=ToolFailureDisposition.NOT_SENT if isinstance(raw_output, ToolDenied) else None,
-                result_ref=ledger_result_ref,
+                result_ref={"content": safe_content, "outcome": result_outcome, "metadata": result_artifact},
             )
         if not committed:
             raise RunConflictError("工具操作结果提交时执行租约已失效")
-    elif direct_budget_action_key is not None:
+    elif state.direct_budget_action_key is not None:
         async with sessions.begin() as db:
             budget_authority = get_action_budget_authority()
             if isinstance(raw_output, ToolDenied):
-                await budget_authority.release_root_budget_action(
-                    db,
-                    run_id=run_id,
-                    action_id=direct_budget_action_key,
-                )
+                await budget_authority.release_root_budget_action(db, run_id=run_id, action_id=state.direct_budget_action_key)
             else:
                 await budget_authority.settle_root_budget_action(
-                    db,
-                    run_id=run_id,
-                    action_id=direct_budget_action_key,
-                    actual_units=1,
-                    unknown=False,
+                    db, run_id=run_id, action_id=state.direct_budget_action_key, actual_units=1, unknown=False
                 )
     if spec is not None:
         record_tool_execution_metric(
             tool_name=tool_name,
             tool_kind=spec.tool_kind,
-            call_kind=call_kind,
+            call_kind=state.call_kind,
             effect=spec.effect,
             succeeded=not is_error_result,
             duration_ms=done_duration_ms,
-            owner_id=owner_id,
+            owner_id=state.owner_id,
         )
     return raw_output

@@ -1,6 +1,6 @@
 import asyncio
 from collections.abc import AsyncGenerator, Sequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, replace
 import json
 from pathlib import Path, PurePosixPath
@@ -524,10 +524,7 @@ async def resolve_effective_artifact_publish_limits(
                     skip_agent_access=True,
                 )
 
-        if get_tenant_scope().mode == TenantScopeMode.UNSET:
-            with tenant_scope(int(run.tenant_id)):
-                live_facts = await _load_live_facts()
-        else:
+        with tenant_scope(int(run.tenant_id)) if get_tenant_scope().mode == TenantScopeMode.UNSET else nullcontext():
             live_facts = await _load_live_facts()
 
     if live_facts is not None and not live_facts.principal_active:
@@ -734,6 +731,17 @@ async def commit_completed_isolated_workspace_outputs(
     )
 
 
+def _summarize_ready_deliverables(ready_map: dict[tuple[str, str], dict[str, Any]]) -> tuple[int, int]:
+    return sum(int(item.get("byte_size") or 0) for item in ready_map.values()), len(ready_map)
+
+
+def _format_publish_error(exc: Exception) -> str:
+    reason = str(exc)
+    if "同名生成文件内容冲突" in reason:
+        return f"{reason}（本轮已发布过同名交付物，如需发布更新版本请另存为新文件名后重试）"
+    return reason
+
+
 def _find_unacquired_ephemeral_capability(
     workspace_or_caps: Workspace | SandboxWorkspaceCapability | Sequence[AbstractCapability[Any]] | None,
 ) -> SandboxWorkspaceCapability | None:
@@ -834,8 +842,7 @@ async def publish_workspace_output_deliverables(
         return []
 
     same_run_ready_sources = {sp for sp, _ in same_run_ready_map}
-    cumulative_bytes = sum(int(item.get("byte_size") or 0) for item in same_run_ready_map.values())
-    cumulative_count = len(same_run_ready_map)
+    cumulative_bytes, cumulative_count = _summarize_ready_deliverables(same_run_ready_map)
 
     used_names: set[str] = set()
     published: list[dict[str, Any]] = []
@@ -1052,8 +1059,7 @@ def present_files_tool(context: ToolContext) -> Tool[Any]:
                 run_id=run.id,
                 owner_id=run.owner_id,
             )
-        existing_ready_bytes = sum(int(item.get("byte_size") or 0) for item in existing_ready.values())
-        existing_ready_count = len(existing_ready)
+        existing_ready_bytes, existing_ready_count = _summarize_ready_deliverables(existing_ready)
         existing_ready_sizes_by_source: dict[str, set[int]] = {}
         for (sp, _sha), meta in existing_ready.items():
             existing_ready_sizes_by_source.setdefault(sp, set()).add(int(meta.get("byte_size") or 0))
@@ -1145,10 +1151,7 @@ def present_files_tool(context: ToolContext) -> Tool[Any]:
                     max_file_bytes_override=single_file_cap,
                 )
             except (ArtifactValidationError, ArtifactQuotaExceededError) as exc:
-                reason = str(exc)
-                if "同名生成文件内容冲突" in reason:
-                    reason = f"{reason}（本轮已发布过同名交付物，如需发布更新版本请另存为新文件名后重试）"
-                failed.append({"path": workspace_path, "reason": reason})
+                failed.append({"path": workspace_path, "reason": _format_publish_error(exc)})
                 continue
             except ValueError as exc:
                 failed.append({"path": workspace_path, "reason": str(exc)})
@@ -1210,8 +1213,7 @@ class _AutoParentFileSystemToolset(FileSystemToolset[Any]):
         mkdir_tool = tools.get("create_directory")
         if mkdir_tool is not None:
             await super().call_tool("create_directory", {"path": parent_path}, ctx, mkdir_tool)
-            return
-        if ctx.workspace is not None:
+        elif ctx.workspace is not None:
             await self.create_directory(parent_path, workspace=ctx.workspace)
 
     async def call_tool(
@@ -1336,22 +1338,30 @@ class WorkspaceToolSource:
         context.cache[cache_key] = cap
         return cap
 
-    async def capabilities(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[AbstractCapability[Any]]:
-        if not await has_workspace_file_access(db, run, context=context):
-            return ()
-        if context.sandbox_manager is None:
-            return ()
+    async def _resolve_scope_and_plan(
+        self,
+        db: AsyncSession,
+        run: AgentRun,
+        *,
+        context: ToolSourceContext,
+    ) -> tuple[Sequence[SandboxScope], MountPlan]:
+        cache_key = f"workspace_scope_plan:{run.id}"
+        cached = context.cache.get(cache_key)
+        if isinstance(cached, tuple):
+            return cached
         delegation_ws = context.policy_facts.delegation_workspace_mode if context.policy_facts is not None else None
         scope_chain = await resolve_sandbox_scope_chain_from_db(db, run, delegation_workspace_mode=delegation_ws)
         plan = resolve_tool_mount_plan(run, context=context, scope=scope_chain[-1])
-        readonly = plan.workspace_mount.read_only
+        context.cache[cache_key] = (scope_chain, plan)
+        return scope_chain, plan
+
+    async def capabilities(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[AbstractCapability[Any]]:
+        if not await has_workspace_file_access(db, run, context=context) or context.sandbox_manager is None:
+            return ()
+        scope_chain, plan = await self._resolve_scope_and_plan(db, run, context=context)
         supports_vision = ModelCapability.VISION in effective_capabilities(context.model)
         ws_cap = await self._get_or_create_workspace_capability(
-            db,
-            run,
-            context=context,
-            scope_chain=scope_chain,
-            plan=plan,
+            db, run, context=context, scope_chain=scope_chain, plan=plan
         )
         if ws_cap is None:
             return ()
@@ -1360,7 +1370,7 @@ class WorkspaceToolSource:
             tools=_NATIVE_FS_TOOL_NAMES,
             allowed_patterns=_WORKSPACE_ALLOWED_PATTERNS,
             read_only_patterns=_WORKSPACE_READONLY_PATTERNS,
-            read_only=readonly,
+            read_only=plan.workspace_mount.read_only,
             content_hashes=False,
             max_read_lines=2000,
             max_read_chars=32_000,
@@ -1375,114 +1385,68 @@ class WorkspaceToolSource:
     async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
         if not await has_workspace_file_access(db, run, context=context):
             return ()
-        delegation_ws = context.policy_facts.delegation_workspace_mode if context.policy_facts is not None else None
-        scope_chain = await resolve_sandbox_scope_chain_from_db(db, run, delegation_workspace_mode=delegation_ws)
-        plan = resolve_tool_mount_plan(run, context=context, scope=scope_chain[-1])
-        readonly = not plan.allow_workspace_write_tools
+        scope_chain, plan = await self._resolve_scope_and_plan(db, run, context=context)
         ws_cap = await self._get_or_create_workspace_capability(
-            db,
-            run,
-            context=context,
-            scope_chain=scope_chain,
-            plan=plan,
+            db, run, context=context, scope_chain=scope_chain, plan=plan
         )
-        specs: list[ToolSpec] = [
-            build_tool_spec(
+
+        def _ws_spec(
+            entry: ToolCatalogEntry,
+            *,
+            effect: ToolEffect,
+            factory: Any = None,
+            resource_type: str = "workspace",
+            capability: Capability | None = None,
+            require_active_on_resolve: bool = True,
+        ) -> ToolSpec:
+            return build_tool_spec(
                 ToolDefinition(
                     name=entry.model_name,
-                    effect=ToolEffect.READ,
-                    recovery=RecoveryPolicy.SAFE,
+                    effect=effect,
+                    recovery=RecoveryPolicy.SAFE if effect == ToolEffect.READ else RecoveryPolicy.IDEMPOTENT,
                     display_name=entry.display_name,
                     prompt_group=entry.prompt_group,
                     uses_execution_slot=False,
                     action_domain=ToolActionDomain.EPHEMERAL_SANDBOX,
+                    capability=capability,
                 ),
-                factory=None,
+                factory=factory,
                 enabled=lambda current: current.id == run.id,
                 run=run,
                 facts=context.policy_facts,
-                resource_type="workspace",
+                resource_type=resource_type,
                 resource_id=run.id,
-                require_active_on_resolve=False,
+                require_active_on_resolve=require_active_on_resolve,
             )
+
+        specs = [
+            _ws_spec(entry, effect=ToolEffect.READ, require_active_on_resolve=False)
             for entry in _NATIVE_FS_READ_ENTRIES
         ]
-        if readonly:
+        if not plan.allow_workspace_write_tools:
             return tuple(specs)
         specs.extend(
-            build_tool_spec(
-                ToolDefinition(
-                    name=entry.model_name,
-                    effect=ToolEffect.WRITE,
-                    recovery=RecoveryPolicy.IDEMPOTENT,
-                    display_name=entry.display_name,
-                    prompt_group=entry.prompt_group,
-                    uses_execution_slot=False,
-                    action_domain=ToolActionDomain.EPHEMERAL_SANDBOX,
-                ),
-                factory=None,
-                enabled=lambda current: current.id == run.id,
-                run=run,
-                facts=context.policy_facts,
-                resource_type="workspace",
-                resource_id=run.id,
-                require_active_on_resolve=False,
-            )
+            _ws_spec(entry, effect=ToolEffect.WRITE, require_active_on_resolve=False)
             for entry in _NATIVE_FS_WRITE_ENTRIES
         )
         specs.extend(
             (
-                build_tool_spec(
-                    ToolDefinition(
-                        name=_DELETE_WORKSPACE_ENTRY.model_name,
-                        effect=ToolEffect.WRITE,
-                        recovery=RecoveryPolicy.IDEMPOTENT,
-                        display_name=_DELETE_WORKSPACE_ENTRY.display_name,
-                        prompt_group=_DELETE_WORKSPACE_ENTRY.prompt_group,
-                        uses_execution_slot=False,
-                        action_domain=ToolActionDomain.EPHEMERAL_SANDBOX,
-                    ),
+                _ws_spec(
+                    _DELETE_WORKSPACE_ENTRY,
+                    effect=ToolEffect.WRITE,
                     factory=lambda ctx, _cap=ws_cap: delete_workspace_file_tool(ctx, shared_capability=_cap),
-                    enabled=lambda current: current.id == run.id,
-                    run=run,
-                    facts=context.policy_facts,
-                    resource_type="workspace",
-                    resource_id=run.id,
                 ),
-                build_tool_spec(
-                    ToolDefinition(
-                        name=_MOVE_WORKSPACE_ENTRY.model_name,
-                        effect=ToolEffect.WRITE,
-                        recovery=RecoveryPolicy.IDEMPOTENT,
-                        display_name=_MOVE_WORKSPACE_ENTRY.display_name,
-                        prompt_group=_MOVE_WORKSPACE_ENTRY.prompt_group,
-                        uses_execution_slot=False,
-                        action_domain=ToolActionDomain.EPHEMERAL_SANDBOX,
-                    ),
+                _ws_spec(
+                    _MOVE_WORKSPACE_ENTRY,
+                    effect=ToolEffect.WRITE,
                     factory=lambda ctx, _cap=ws_cap: move_workspace_file_tool(ctx, shared_capability=_cap),
-                    enabled=lambda current: current.id == run.id,
-                    run=run,
-                    facts=context.policy_facts,
-                    resource_type="workspace",
-                    resource_id=run.id,
                 ),
-                build_tool_spec(
-                    ToolDefinition(
-                        name=_PRESENT_FILES_ENTRY.model_name,
-                        effect=ToolEffect.WRITE,
-                        recovery=RecoveryPolicy.IDEMPOTENT,
-                        display_name=_PRESENT_FILES_ENTRY.display_name,
-                        prompt_group=_PRESENT_FILES_ENTRY.prompt_group,
-                        uses_execution_slot=False,
-                        action_domain=ToolActionDomain.EPHEMERAL_SANDBOX,
-                        capability=artifact_capability(CapabilityOperation.PUBLISH),
-                    ),
+                _ws_spec(
+                    _PRESENT_FILES_ENTRY,
+                    effect=ToolEffect.WRITE,
                     factory=present_files_tool,
-                    enabled=lambda current: current.id == run.id,
-                    run=run,
-                    facts=context.policy_facts,
                     resource_type="artifact",
-                    resource_id=run.id,
+                    capability=artifact_capability(CapabilityOperation.PUBLISH),
                 ),
             )
         )

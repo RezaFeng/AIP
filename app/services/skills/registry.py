@@ -4,6 +4,7 @@
 
 import asyncio
 from collections.abc import Sequence
+from contextlib import nullcontext
 import hashlib
 import json
 from pathlib import Path
@@ -224,6 +225,30 @@ def serialize_version_output(version: SkillVersion) -> dict[str, Any]:
         **serialize_version_summary_output(version),
         "manifest": list(version.manifest),
     }
+
+
+async def _serialize_skill_with_governance(
+    db: AsyncSession,
+    skill: Skill,
+    version: SkillVersion | None,
+    *,
+    readonly: bool,
+    warnings: Sequence[str] = (),
+    actor: RequestActorContext | None = None,
+) -> dict[str, Any]:
+    scopes = await compute_share_scopes(db, resource_type=ResourceType.SKILL, resource_ids=[skill.id])
+    vis, share_scope = scopes.get(skill.id, (Visibility.PRIVATE.value, "private"))
+    pending_map = await _pending_skill_ticket_ids(db, actor)
+    return serialize_skill_output(
+        skill,
+        version,
+        readonly=readonly,
+        warnings=warnings,
+        visibility=vis,
+        share_scope=share_scope,
+        pending_ticket_id=pending_map.get(skill.id),
+        actor=actor,
+    )
 
 
 async def _resolve_skill_ctx(
@@ -516,21 +541,11 @@ async def import_skill_zip(
             status=1,
             is_deleted=0,
         )
-        if is_platform:
-            with system_cross_tenant_scope("create_platform_skill"):
-                db.add(staged.artifact)
-                db.add(skill)
-                await db.flush()
-                version = _build_skill_version(skill.id, 1, staged.artifact.id, parsed, tenant_id=None)
-                db.add(version)
-                await db.flush()
-                audit(db, "skill.published", actor_id=owner_id, target_id=skill.id, tenant_id=current_tid)
-                await db.commit()
-        else:
+        with system_cross_tenant_scope("create_platform_skill") if is_platform else nullcontext():
             db.add(staged.artifact)
             db.add(skill)
             await db.flush()
-            version = _build_skill_version(skill.id, 1, staged.artifact.id, parsed, tenant_id=current_tid)
+            version = _build_skill_version(skill.id, 1, staged.artifact.id, parsed, tenant_id=target_tenant_id)
             db.add(version)
             await db.flush()
             audit(db, "skill.published", actor_id=owner_id, target_id=skill.id, tenant_id=current_tid)
@@ -543,11 +558,7 @@ async def import_skill_zip(
         if isinstance(exc, IntegrityError):
             raise CustomException(status_code=409, custom_code=10005, detail="已存在同名 Skill，如需更新请上传新版本") from None
         raise
-    if is_platform:
-        with system_cross_tenant_scope("refresh_platform_skill"):
-            await db.refresh(skill)
-            await db.refresh(version)
-    else:
+    with system_cross_tenant_scope("refresh_platform_skill") if is_platform else nullcontext():
         await db.refresh(skill)
         await db.refresh(version)
     return skill, version, parsed.warnings
@@ -677,13 +688,7 @@ async def publish_skill_version(
         skill.description = parsed.frontmatter.description
         skill.current_version = next_version
         skill.version += 1
-        if is_platform:
-            with system_cross_tenant_scope("publish_platform_skill_version"):
-                db.add(staged.artifact)
-                db.add(version)
-                audit(db, "skill.version_published", actor_id=owner_id, target_id=skill.id, tenant_id=current_tid)
-                await db.commit()
-        else:
+        with system_cross_tenant_scope("publish_platform_skill_version") if is_platform else nullcontext():
             db.add(staged.artifact)
             db.add(version)
             audit(db, "skill.version_published", actor_id=owner_id, target_id=skill.id, tenant_id=current_tid)
@@ -696,26 +701,10 @@ async def publish_skill_version(
         if isinstance(exc, IntegrityError):
             raise CustomException(status_code=409, custom_code=10005, detail="Skill 版本并发冲突，请刷新后重试") from None
         raise
-    if is_platform:
-        with system_cross_tenant_scope("refresh_platform_skill_version"):
-            await db.refresh(skill)
-            await db.refresh(version)
-    else:
+    with system_cross_tenant_scope("refresh_platform_skill_version") if is_platform else nullcontext():
         await db.refresh(skill)
         await db.refresh(version)
-    scopes = await compute_share_scopes(db, resource_type=ResourceType.SKILL, resource_ids=[skill.id])
-    vis, share_scope = scopes.get(skill.id, (Visibility.PRIVATE.value, "private"))
-    pending_map = await _pending_skill_ticket_ids(db, actor)
-    return serialize_skill_output(
-        skill,
-        version,
-        readonly=False,
-        warnings=parsed.warnings,
-        visibility=vis,
-        share_scope=share_scope,
-        pending_ticket_id=pending_map.get(skill.id),
-        actor=actor,
-    )
+    return await _serialize_skill_with_governance(db, skill, version, readonly=False, warnings=parsed.warnings, actor=actor)
 
 
 async def update_skill_metadata(
@@ -751,27 +740,11 @@ async def update_skill_metadata(
 
     skill.version += 1
     current_tid = actor.tenant_id if actor is not None else (skill.tenant_id or require_current_tenant_id())
-    if skill.tenant_id is None:
-        with system_cross_tenant_scope("update_platform_skill"):
-            audit(db, "skill.updated", actor_id=owner_id, target_id=skill.id, tenant_id=current_tid)
-            await db.commit()
-            await db.refresh(skill)
-    else:
+    with system_cross_tenant_scope("update_platform_skill") if skill.tenant_id is None else nullcontext():
         audit(db, "skill.updated", actor_id=owner_id, target_id=skill.id, tenant_id=current_tid)
         await db.commit()
         await db.refresh(skill)
-    scopes = await compute_share_scopes(db, resource_type=ResourceType.SKILL, resource_ids=[skill.id])
-    vis, share_scope = scopes.get(skill.id, (Visibility.PRIVATE.value, "private"))
-    pending_map = await _pending_skill_ticket_ids(db, actor)
-    return serialize_skill_output(
-        skill,
-        version,
-        readonly=False,
-        visibility=vis,
-        share_scope=share_scope,
-        pending_ticket_id=pending_map.get(skill.id),
-        actor=actor,
-    )
+    return await _serialize_skill_with_governance(db, skill, version, readonly=False, actor=actor)
 
 
 async def delete_owned_skill(
@@ -791,18 +764,7 @@ async def delete_owned_skill(
         (await db.scalars(select(SkillVersion.package_artifact_id).where(SkillVersion.skill_id == item.id))).all()
     )
     current_tid = actor.tenant_id if actor is not None else (item.tenant_id or require_current_tenant_id())
-    if item.tenant_id is None:
-        with system_cross_tenant_scope("delete_platform_skill"):
-            storage_keys = await revoke_immutable_package_artifacts(db, artifact_ids, actor_id)
-            await revoke_all_grants_for_resource(db, resource_type=ResourceType.SKILL, resource_id=item.id)
-            item.is_deleted = 1
-            item.enabled = False
-            item.published_version = None
-            item.version += 1
-            item.name = f"_deleted_{item.id}"
-            audit(db, "skill.deleted", actor_id=actor_id, target_id=item.id, tenant_id=current_tid)
-            await db.commit()
-    else:
+    with system_cross_tenant_scope("delete_platform_skill") if item.tenant_id is None else nullcontext():
         storage_keys = await revoke_immutable_package_artifacts(db, artifact_ids, actor_id)
         await revoke_all_grants_for_resource(db, resource_type=ResourceType.SKILL, resource_id=item.id)
         item.is_deleted = 1
@@ -832,16 +794,7 @@ async def ensure_version_package_dir(
     async with lock:
         if await asyncio.to_thread(has_cached_package, target, version.content_hash):
             return target
-        if version.tenant_id is None:
-            with system_cross_tenant_scope("read_platform_skill_package"):
-                canonical_zip = await read_immutable_package_bytes(
-                    db,
-                    version.package_artifact_id,
-                    owner_id,
-                    max_bytes=MAX_PACKAGE_BYTES,
-                    settings=artifact_settings,
-                )
-        else:
+        with system_cross_tenant_scope("read_platform_skill_package") if version.tenant_id is None else nullcontext():
             canonical_zip = await read_immutable_package_bytes(
                 db,
                 version.package_artifact_id,
@@ -869,16 +822,8 @@ async def build_skill_export_zip(
     """O(1) 零解压、零重压缩直出不可变规范单根 ZIP。"""
     item, fixed = await _resolve_visible_version(db, skill_id, version_number, actor_id, actor=actor)
     try:
-        if fixed.tenant_id is None or item.tenant_id is None:
-            with system_cross_tenant_scope("export_platform_skill_package"):
-                payload = await read_immutable_package_bytes(
-                    db,
-                    fixed.package_artifact_id,
-                    item.owner_id,
-                    max_bytes=MAX_PACKAGE_BYTES,
-                    settings=artifact_settings,
-                )
-        else:
+        is_platform_pkg = fixed.tenant_id is None or item.tenant_id is None
+        with system_cross_tenant_scope("export_platform_skill_package") if is_platform_pkg else nullcontext():
             payload = await read_immutable_package_bytes(
                 db,
                 fixed.package_artifact_id,
@@ -1120,18 +1065,7 @@ async def get_skill_summary(
     actor: RequestActorContext | None = None,
 ) -> dict[str, Any]:
     item, fixed = await _resolve_visible_version(db, skill_id, None, actor_id, actor=actor)
-    scopes = await compute_share_scopes(db, resource_type=ResourceType.SKILL, resource_ids=[item.id])
-    vis, share_scope = scopes.get(item.id, (Visibility.PRIVATE.value, "private"))
-    pending_map = await _pending_skill_ticket_ids(db, actor)
-    return serialize_skill_output(
-        item,
-        fixed,
-        readonly=item.owner_id != actor_id,
-        visibility=vis,
-        share_scope=share_scope,
-        pending_ticket_id=pending_map.get(item.id),
-        actor=actor,
-    )
+    return await _serialize_skill_with_governance(db, item, fixed, readonly=item.owner_id != actor_id, actor=actor)
 
 
 async def list_skill_versions_page(
@@ -1297,10 +1231,7 @@ class SkillPublicationAdapter:
                 raise CustomException(status_code=409, error_code="SNAPSHOT_MISMATCH", detail="Skill 发布快照完整性校验失败")
         published_ver = int(target_version)
         skill.published_version = published_ver
-        if skill.tenant_id is None:
-            with system_cross_tenant_scope("commit_platform_skill_publication"):
-                await db.flush()
-        else:
+        with system_cross_tenant_scope("commit_platform_skill_publication") if skill.tenant_id is None else nullcontext():
             await db.flush()
         return published_ver
 
@@ -1313,10 +1244,7 @@ class SkillPublicationAdapter:
         if skill is None:
             return
         skill.published_version = None
-        if skill.tenant_id is None:
-            with system_cross_tenant_scope("clear_platform_skill_publication"):
-                await db.flush()
-        else:
+        with system_cross_tenant_scope("clear_platform_skill_publication") if skill.tenant_id is None else nullcontext():
             await db.flush()
 
     async def inspect_publish_dependencies(

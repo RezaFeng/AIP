@@ -10,7 +10,7 @@ from pydantic import BaseModel, ValidationError as PydanticValidationError
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import BinaryContent, ToolReturn
 from pydantic_ai.tools import RunContext, Tool
-from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
+from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
 from pydantic_ai_harness import FileSystem, Shell
 from pydantic_ai_harness.tool_output_limits import Band, Spill, ToolOutputLimits, Truncate, WorkspaceOverflowStore
 from sqlalchemy import select
@@ -35,7 +35,7 @@ from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun
 from app.services.auth.authorization import (
-    RunAccessTierProvider,
+    RunAccessTierProvider as RunAccessTierProvider,
     ToolAuthorizationDecision,
     ToolBinding,
     ToolDefinition,
@@ -44,10 +44,10 @@ from app.services.auth.authorization import (
     build_auth_denial_json,
     check_run_agent_execution_allowed,
     compose_tool_authorization,
-    register_run_access_tier_provider,
-    resolve_run_access_tier,
+    register_run_access_tier_provider as register_run_access_tier_provider,
+    resolve_run_access_tier as resolve_run_access_tier,
     resolve_run_policy_facts,
-    unregister_run_access_tier_provider,
+    unregister_run_access_tier_provider as unregister_run_access_tier_provider,
 )
 from app.services.providers.availability import effective_capabilities
 from app.services.sandbox.lifecycle import SandboxSessionManager
@@ -486,7 +486,7 @@ def build_tool_spec(
 
 @dataclass(frozen=True, slots=True)
 class ResolvedToolset:
-    toolset: FunctionToolset[Any] = field(default_factory=FunctionToolset)
+    toolset: AbstractToolset[Any] = field(default_factory=FunctionToolset)
     extra_toolsets: tuple[AbstractToolset[Any], ...] = ()
     capabilities: tuple[AbstractCapability[Any], ...] = ()
     tools: list[Tool[Any]] = field(default_factory=list)
@@ -555,13 +555,6 @@ _DEFERRED_RESUME_FORMATTERS: PluginRegistry[InterruptKind, DeferredResumeFormatt
     "tools.bindings.deferred_resume_formatters"
 )
 _RUN_TOOL_SNAPSHOTTERS: PluginRegistry[str, RunToolSnapshotter] = PluginRegistry("tools.bindings.run_tool_snapshotters")
-
-__all_reexports__ = (
-    RunAccessTierProvider,
-    register_run_access_tier_provider,
-    unregister_run_access_tier_provider,
-    resolve_run_access_tier,
-)
 
 
 def register_run_tool_snapshotter(name: str, snapshotter: RunToolSnapshotter) -> None:
@@ -694,6 +687,74 @@ def reserved_tool_names() -> frozenset[str]:
     return RESERVED_TOOL_NAMES | frozenset(entry.model_name for entry in iter_catalog_entries())
 
 
+def _denied_tool_attrs(
+    spec: ToolSpec,
+    base_description: str | None,
+    base_metadata: Mapping[str, Any] | None,
+) -> tuple[str, dict[str, Any], str]:
+    desc = base_description or spec.display_name or spec.name
+    if spec.decision.reason == ToolAuthReason.READ_ONLY_PERMISSION and READ_ONLY_DESCRIPTION_SUFFIX not in desc:
+        desc = f"{desc}{READ_ONLY_DESCRIPTION_SUFFIX}"
+    metadata = {
+        **(base_metadata or {}),
+        "auth_outcome": spec.decision.outcome.value,
+        "auth_reason": spec.decision.reason.value,
+    }
+    return desc, metadata, build_auth_denial_json(spec.decision, spec.display_name or spec.name)
+
+
+@dataclass
+class _DeniedToolsToolset(WrapperToolset[Any]):
+    """原生 WrapperToolset：对被拒/只读工具统一注入提示描述与元数据，并在调用入口直接返回拒绝 JSON。"""
+
+    denied_specs: Mapping[str, ToolSpec] = field(default_factory=dict)
+
+    async def get_tools(self, ctx: RunContext[Any]) -> dict[str, ToolsetTool[Any]]:
+        tools = await super().get_tools(ctx)
+        if not self.denied_specs:
+            return tools
+        patched: dict[str, ToolsetTool[Any]] = {}
+        for name, tool in tools.items():
+            spec = self.denied_specs.get(name)
+            if spec is None:
+                patched[name] = tool
+                continue
+            desc, meta, _ = _denied_tool_attrs(spec, tool.tool_def.description, tool.tool_def.metadata)
+            patched[name] = replace(
+                tool,
+                tool_def=replace(tool.tool_def, description=desc, metadata=meta),
+            )
+        return patched
+
+    async def call_tool(
+        self,
+        name: str,
+        tool_args: dict[str, Any],
+        ctx: RunContext[Any],
+        tool: ToolsetTool[Any],
+    ) -> Any:
+        spec = self.denied_specs.get(name)
+        if spec is not None:
+            return build_auth_denial_json(spec.decision, spec.display_name or spec.name)
+        return await super().call_tool(name, tool_args, ctx, tool)
+
+
+def _apply_denied_tool_contract(tool_obj: Tool[Any], spec: ToolSpec) -> Tool[Any]:
+    desc, metadata, refusal_payload = _denied_tool_attrs(spec, tool_obj.description, tool_obj.metadata)
+
+    async def _deny(*_args: Any, **_kwargs: Any) -> str:
+        return refusal_payload
+
+    return replace(
+        tool_obj,
+        function=_deny,
+        description=desc,
+        sequential=spec.control_plane or tool_obj.sequential,
+        requires_approval=False,
+        metadata=metadata,
+    )
+
+
 class ToolRegistry:
     def __init__(self) -> None:
         self._specs: dict[str, ToolSpec] = {}
@@ -754,37 +815,7 @@ class ToolRegistry:
             if tool_obj.name != spec.name:
                 raise ValueError("工具实现名称与注册声明不一致")
             if spec.decision.is_denied:
-                refusal_payload = build_auth_denial_json(spec.decision, spec.display_name or spec.name)
-
-                async def _blocked_handler(
-                    _ctx: ToolContext,
-                    _args: dict[str, Any],
-                    _payload: str = refusal_payload,
-                ) -> str:
-                    return _payload
-
-                desc = tool_obj.description or spec.display_name or spec.name
-                if spec.decision.reason == ToolAuthReason.READ_ONLY_PERMISSION and READ_ONLY_DESCRIPTION_SUFFIX not in desc:
-                    desc = f"{desc}{READ_ONLY_DESCRIPTION_SUFFIX}"
-                tools.append(
-                    make_native_tool(
-                        name=tool_obj.name,
-                        description=desc,
-                        handler=_blocked_handler,
-                        parameters_json_schema=dict(tool_obj.function_schema.json_schema),
-                        strict=tool_obj.strict,
-                        sequential=spec.control_plane or tool_obj.sequential,
-                        requires_approval=False,
-                        defer_loading=tool_obj.defer_loading,
-                        timeout=tool_obj.timeout,
-                        metadata={
-                            **(tool_obj.metadata or {}),
-                            "auth_outcome": spec.decision.outcome.value,
-                            "auth_reason": spec.decision.reason.value,
-                        },
-                        base_context=context,
-                    )
-                )
+                tools.append(_apply_denied_tool_contract(tool_obj, spec))
             else:
                 tools.append(tool_obj)
         return tools, {spec.name: True for spec in selected if spec.decision.requires_approval}
@@ -923,7 +954,9 @@ def finalize_resolved_toolset(
         )
 
     final_tools.sort(key=lambda item: item.name)
-    toolset = FunctionToolset(tools=final_tools, max_retries=DEFAULT_TOOL_MAX_RETRIES)
+    base_toolset: AbstractToolset[Any] = FunctionToolset(tools=final_tools, max_retries=DEFAULT_TOOL_MAX_RETRIES)
+    denied_specs = {name: spec for name, spec in resolved_specs.items() if spec.decision.is_denied and name in tool_names}
+    toolset: AbstractToolset[Any] = _DeniedToolsToolset(base_toolset, denied_specs=denied_specs) if denied_specs else base_toolset
 
     existing_names = all_names | reserved_tool_names()
     aliases: dict[str, str] = {}

@@ -227,8 +227,8 @@ async def test_rbac_subtree_scoped_permissions_and_member_deactivation_hooks(tmp
         deactivated_3arg.append((tenant_id, user_id))
 
     with isolated_auth_hooks():
-        register_member_lifecycle_listener("test_observer", _on_event)
-        register_member_lifecycle_listener("test_3arg", _on_deactivated_3arg)
+        register_member_lifecycle_listener("test_observer", on_event=_on_event)
+        register_member_lifecycle_listener("test_3arg", on_deactivated=_on_deactivated_3arg)
         async with _unit_db(tmp_path, "rbac-hooks.db") as sf:
             async with sf() as db:
                 admin_out = await bootstrap_first_admin(

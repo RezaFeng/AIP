@@ -1,5 +1,6 @@
 import asyncio
 from collections.abc import Sequence
+from contextlib import nullcontext
 from dataclasses import replace
 import json
 from typing import Any
@@ -140,10 +141,7 @@ def code_execution_tool(
                     enabled=lambda current: current.id == ctx.run_id and BuiltinCapability.CODE_EXECUTION.value in (current.agent_builtin_capabilities or ()),
                 )
             if auth_inv is None:
-                if get_tenant_scope().mode == TenantScopeMode.UNSET:
-                    with tenant_scope(int(run.tenant_id)):
-                        policy_facts = await resolve_run_policy_facts(db, run, settings=active_settings, skip_agent_access=True)
-                else:
+                with tenant_scope(int(run.tenant_id)) if get_tenant_scope().mode == TenantScopeMode.UNSET else nullcontext():
                     policy_facts = await resolve_run_policy_facts(db, run, settings=active_settings, skip_agent_access=True)
 
         constraints = resolve_effective_sandbox_constraints(
@@ -277,48 +275,48 @@ class CodeExecutionToolSource:
             return ()
         plan = resolve_tool_mount_plan(run, context=context)
         readonly = plan.workspace_mount.read_only
-        py_effect = ToolEffect.READ if (readonly and plan.network_deny) else ToolEffect.WRITE
-        specs: list[ToolSpec] = [
-            build_tool_spec(
+        def _sandbox_spec(
+            entry: ToolCatalogEntry,
+            *,
+            effect: ToolEffect,
+            factory: Any,
+            require_active_on_resolve: bool = True,
+        ) -> ToolSpec:
+            return build_tool_spec(
                 ToolDefinition(
-                    name=_EXECUTE_PYTHON_ENTRY.model_name,
-                    effect=py_effect,
-                    recovery=RecoveryPolicy.SAFE if py_effect == ToolEffect.READ else RecoveryPolicy.MANUAL,
-                    display_name=_EXECUTE_PYTHON_ENTRY.display_name,
-                    prompt_group=_EXECUTE_PYTHON_ENTRY.prompt_group,
+                    name=entry.model_name,
+                    effect=effect,
+                    recovery=RecoveryPolicy.SAFE if effect == ToolEffect.READ else RecoveryPolicy.MANUAL,
+                    display_name=entry.display_name,
+                    prompt_group=entry.prompt_group,
                     timeout_cap=_code_sandbox_timeout_cap,
                     uses_execution_slot=True,
                     action_domain=ToolActionDomain.EPHEMERAL_SANDBOX,
                 ),
-                factory=lambda ctx, _ro=readonly, _nd=plan.network_deny: code_execution_tool(ctx, readonly=_ro, network_deny=_nd),
+                factory=factory,
                 enabled=lambda cur: cur.model_id is not None and BuiltinCapability.CODE_EXECUTION.value in (cur.agent_builtin_capabilities or ()),
                 run=run,
                 facts=context.policy_facts,
                 resource_type="sandbox",
                 resource_id=run.id,
+                require_active_on_resolve=require_active_on_resolve,
+            )
+
+        py_effect = ToolEffect.READ if (readonly and plan.network_deny) else ToolEffect.WRITE
+        specs: list[ToolSpec] = [
+            _sandbox_spec(
+                _EXECUTE_PYTHON_ENTRY,
+                effect=py_effect,
+                factory=lambda ctx, _ro=readonly, _nd=plan.network_deny: code_execution_tool(ctx, readonly=_ro, network_deny=_nd),
             ),
         ]
         if plan.allow_shell_tools:
             for entry in (_SHELL_TOOL_ENTRIES if plan.allow_background_commands else (_RUN_COMMAND_ENTRY,)):
-                is_check = entry.model_name == "check_command"
                 specs.append(
-                    build_tool_spec(
-                        ToolDefinition(
-                            name=entry.model_name,
-                            effect=ToolEffect.READ if is_check else ToolEffect.WRITE,
-                            recovery=RecoveryPolicy.SAFE if is_check else RecoveryPolicy.MANUAL,
-                            display_name=entry.display_name,
-                            prompt_group=entry.prompt_group,
-                            timeout_cap=_code_sandbox_timeout_cap,
-                            uses_execution_slot=True,
-                            action_domain=ToolActionDomain.EPHEMERAL_SANDBOX,
-                        ),
+                    _sandbox_spec(
+                        entry,
+                        effect=ToolEffect.READ if entry.model_name == "check_command" else ToolEffect.WRITE,
                         factory=None,
-                        enabled=lambda cur: cur.model_id is not None and BuiltinCapability.CODE_EXECUTION.value in (cur.agent_builtin_capabilities or ()),
-                        run=run,
-                        facts=context.policy_facts,
-                        resource_type="sandbox",
-                        resource_id=run.id,
                         require_active_on_resolve=False,
                     )
                 )
