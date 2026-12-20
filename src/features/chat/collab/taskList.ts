@@ -56,10 +56,12 @@ export function summarizeTaskProgress(
 
   let completedCount = 0;
   let skippedCount = 0;
+  let cancelledCount = 0;
   let firstPendingTitle: string | undefined;
   for (const item of items) {
     if (item.status === 'completed') completedCount += 1;
     else if (item.status === 'skipped') skippedCount += 1;
+    else if (item.status === 'cancelled') cancelledCount += 1;
     else if (item.status === 'pending' && firstPendingTitle === undefined) {
       firstPendingTitle = item.title;
     }
@@ -73,7 +75,7 @@ export function summarizeTaskProgress(
     };
   }
 
-  if (completedCount + skippedCount === total) {
+  if (completedCount + skippedCount + cancelledCount === total) {
     return {
       stepLabel: `步骤 ${completedCount}/${total}`,
       detail: '已结束',

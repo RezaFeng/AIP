@@ -18,6 +18,7 @@ export type SessionMessagesPage = components['schemas']['SessionMessagesPageOut'
 export type SessionRewindInput = components['schemas']['SessionRewindIn'];
 export type SessionRewindResult = components['schemas']['SessionRewindOut'];
 export type SessionRunSubmitInput = components['schemas']['SessionRunSubmitIn'];
+export type SessionCancelResult = components['schemas']['SessionCancelOut'];
 export type SubagentRunSummary = components['schemas']['SubagentRunSummaryOut'];
 export type SubagentThreadSummary = components['schemas']['SubagentThreadSummaryOut'];
 export type SubagentThreadTurn = components['schemas']['SubagentThreadTurnOut'];
@@ -50,10 +51,15 @@ export type RunQueuedUpdateInput = components['schemas']['RunQueuedUpdateIn'];
 export type RunInterrupt = components['schemas']['InterruptOut'];
 export type RunSteerResult = components['schemas']['RunSteerOut'];
 export type ToolApprovalResolveInput = components['schemas']['ToolApprovalResolveIn'];
+export type ToolReconciliationItemInput = components['schemas']['ToolReconciliationItemIn'];
+export type ToolReconciliationResolveInput = components['schemas']['ToolReconciliationResolveIn'];
 export type UserQuestionResolveInput = components['schemas']['UserQuestionResolveIn'];
 export type StagnationAlertResolveInput = components['schemas']['StagnationAlertResolveIn'];
 export type InterruptResolveInput =
-  ToolApprovalResolveInput | UserQuestionResolveInput | StagnationAlertResolveInput;
+  | ToolApprovalResolveInput
+  | ToolReconciliationResolveInput
+  | UserQuestionResolveInput
+  | StagnationAlertResolveInput;
 export type RunExternalEventInput = components['schemas']['RunExternalEventIn'];
 export type RunExternalEventResult = components['schemas']['RunExternalEventOut'];
 export type Artifact = components['schemas']['ArtifactOut'];
@@ -211,6 +217,9 @@ export const sessionApi = {
       method: 'POST',
       headers: ifMatch(session.version),
     }),
+  /** 一键取消会话主运行、全部在途/排队子代理并清空待唤醒收件箱。 */
+  cancel: (sessionId: string) =>
+    request<SessionCancelResult>(`${sessionPath(sessionId)}/cancel`, { method: 'POST' }),
   /** 将个人对话原地回退至指定主运行之前（软删除该轮及后续轮次，保留工作区文件与上传附件）。 */
   rewind: (session: Pick<Session, 'id' | 'version'>, beforeRunId: string) =>
     request<SessionRewindResult>(`${sessionPath(session.id)}/rewind`, {

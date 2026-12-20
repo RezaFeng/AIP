@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useRef } from 'react';
 import { toast } from 'sonner';
-import { runApi, terminalStates, type BlackboardSnapshot, type RunState } from '@/api/chat';
+import {
+  runApi,
+  sessionApi,
+  terminalStates,
+  type BlackboardSnapshot,
+  type RunState,
+} from '@/api/chat';
 import { ApiError } from '@/api/client';
 import { dropRun, isTrackingRun, liveRunOf, observeRun, submitting, trackRun } from './liveRuns';
 import { useChatCache } from './queries';
@@ -147,8 +153,8 @@ export function useLiveRun(
     const current = liveRunOf(sessionId);
     if (!current) return;
     try {
-      const updated = await runApi.cancel(current.runId);
-      if (terminalStates.has(updated.state)) {
+      const result = await sessionApi.cancel(sessionId);
+      if (result.active_cancelling_count === 0) {
         await finish();
         dropRun(sessionId);
       }

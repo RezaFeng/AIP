@@ -271,19 +271,26 @@ function ImportModelsBody({
                         正在获取模型列表…
                       </div>
                     )}
-                    {visible.map((m) => (
-                      <ModelCard
-                        key={m.external_id}
-                        name={paramsOf(m).display_name}
-                        externalId={m.external_id}
-                        params={paramsOf(m)}
-                        added={m.already_added}
-                        active={editing?.external_id === m.external_id}
-                        checked={selected.includes(m.external_id)}
-                        onCheck={(checked) => toggle(m.external_id, checked)}
-                        onEdit={() => updateEditing(m)}
-                      />
-                    ))}
+                    {visible.map((m) => {
+                      const p = paramsOf(m);
+                      return (
+                        <ModelCard
+                          key={m.external_id}
+                          name={p.display_name}
+                          externalId={m.external_id}
+                          params={{
+                            ...p,
+                            effective_context_window:
+                              p.context_window ?? m.detected_context_window ?? null,
+                          }}
+                          added={m.already_added}
+                          active={editing?.external_id === m.external_id}
+                          checked={selected.includes(m.external_id)}
+                          onCheck={(checked) => toggle(m.external_id, checked)}
+                          onEdit={() => updateEditing(m)}
+                        />
+                      );
+                    })}
                     {!visible.length && !discovery.isFetching && (
                       <EmptyState
                         compact
@@ -321,6 +328,7 @@ function ImportModelsBody({
                 id={PARAMS_FORM_ID}
                 externalId={editing.external_id}
                 value={paramsOf(editing)}
+                probedContextWindow={editing.detected_context_window ?? null}
                 onSubmit={(params) => {
                   setDrafts((prev) => ({ ...prev, [editing.external_id]: params }));
                   updateEditing(undefined);

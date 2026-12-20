@@ -51,7 +51,7 @@ export function spaceFileToRef(item: SpaceFile): FileRef {
     filename: item.filename,
     media_type: item.media_type,
     byte_size: item.byte_size,
-    available: true,
+    available: item.available ?? true,
     producer_name: item.producer_name,
     version_count: item.version_count,
   };
@@ -194,6 +194,7 @@ export function SpaceFilesPanel({
               const isMine = currentUserId !== undefined && item.producer_user_id === currentUserId;
               const canDelete = canManage || isMine;
               const hasVersions = (item.version_count ?? 1) > 1;
+              const isAvailable = item.available ?? true;
               const sourceLabel =
                 item.source_type === 'automation_generated'
                   ? '自动任务'
@@ -208,12 +209,18 @@ export function SpaceFilesPanel({
                   <div className="flex items-center gap-3">
                     <button
                       type="button"
+                      disabled={!isAvailable}
                       onClick={() => onPreview(spaceFileToRef(item))}
-                      onPointerEnter={() => prefetch.onEnter(spaceFileToRef(item))}
+                      onPointerEnter={() => isAvailable && prefetch.onEnter(spaceFileToRef(item))}
                       onPointerLeave={prefetch.onLeave}
-                      onFocus={() => prefetch.onImmediate(spaceFileToRef(item))}
-                      onPointerDown={() => prefetch.onImmediate(spaceFileToRef(item))}
-                      className="flex min-w-0 flex-1 cursor-pointer items-center gap-3 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      onFocus={() => isAvailable && prefetch.onImmediate(spaceFileToRef(item))}
+                      onPointerDown={() =>
+                        isAvailable && prefetch.onImmediate(spaceFileToRef(item))
+                      }
+                      className={cn(
+                        'flex min-w-0 flex-1 items-center gap-3 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                        isAvailable ? 'cursor-pointer' : 'cursor-not-allowed opacity-60',
+                      )}
                     >
                       <span className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted">
                         <FileTypeIcon name={item.filename} size={16} />
@@ -223,6 +230,14 @@ export function SpaceFilesPanel({
                           <span className="truncate text-sm font-medium text-foreground">
                             {item.filename}
                           </span>
+                          {!isAvailable && (
+                            <Badge
+                              variant="outline"
+                              className="shrink-0 rounded-md bg-muted px-1.5 py-0 text-xs font-normal text-muted-foreground"
+                            >
+                              不可用
+                            </Badge>
+                          )}
                           {!hasVersions && (
                             <Badge
                               variant="outline"
@@ -281,6 +296,7 @@ export function SpaceFilesPanel({
                               type="button"
                               variant="ghost"
                               size="icon-xs"
+                              disabled={!isAvailable}
                               aria-label={`引用 ${item.filename}`}
                               onClick={() => onReference(item)}
                               className="size-7 text-muted-foreground hover:text-foreground"
@@ -289,7 +305,7 @@ export function SpaceFilesPanel({
                         >
                           <Hash className="size-3.5" />
                         </TooltipTrigger>
-                        <TooltipContent>引用到对话</TooltipContent>
+                        <TooltipContent>{isAvailable ? '引用到对话' : '文件不可用'}</TooltipContent>
                       </Tooltip>
 
                       <DropdownMenu>
@@ -307,11 +323,17 @@ export function SpaceFilesPanel({
                           <MoreHorizontal className="size-4" />
                         </DropdownMenuTrigger>
                         <DropdownMenuContent align="end" className="min-w-36">
-                          <DropdownMenuItem onClick={() => onPreview(spaceFileToRef(item))}>
+                          <DropdownMenuItem
+                            disabled={!isAvailable}
+                            onClick={() => onPreview(spaceFileToRef(item))}
+                          >
                             <Eye className="size-3.5" />
                             <span>预览文件</span>
                           </DropdownMenuItem>
-                          <DropdownMenuItem onClick={() => onReference(item)}>
+                          <DropdownMenuItem
+                            disabled={!isAvailable}
+                            onClick={() => onReference(item)}
+                          >
                             <Hash className="size-3.5" />
                             <span>引用到对话</span>
                           </DropdownMenuItem>

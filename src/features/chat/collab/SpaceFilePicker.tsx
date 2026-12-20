@@ -95,20 +95,27 @@ export const SpaceFilePicker = memo(function SpaceFilePicker({
             <ul className="flex flex-col gap-0.5">
               {filtered.map((file) => {
                 const checked = selectedIds.has(file.id);
+                const isAvailable = file.available ?? true;
                 return (
                   <li key={file.id}>
                     <button
                       type="button"
                       role="option"
+                      disabled={!isAvailable}
                       aria-selected={checked}
                       onClick={() => onToggleFile(file)}
                       className={cn(
-                        'flex w-full cursor-pointer items-start gap-2 rounded-md px-2 py-1.5 text-left transition-colors',
-                        checked ? 'bg-[var(--nw-primary-subtle)]/70' : 'hover:bg-accent/70',
+                        'flex w-full items-start gap-2 rounded-md px-2 py-1.5 text-left transition-colors',
+                        !isAvailable
+                          ? 'cursor-not-allowed opacity-60'
+                          : checked
+                            ? 'cursor-pointer bg-[var(--nw-primary-subtle)]/70'
+                            : 'cursor-pointer hover:bg-accent/70',
                       )}
                     >
                       <Checkbox
                         checked={checked}
+                        disabled={!isAvailable}
                         tabIndex={-1}
                         className="pointer-events-none mt-1 shrink-0"
                       />
@@ -120,6 +127,14 @@ export const SpaceFilePicker = memo(function SpaceFilePicker({
                           <span className="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
                             {file.filename}
                           </span>
+                          {!isAvailable && (
+                            <Badge
+                              variant="outline"
+                              className="h-4 shrink-0 bg-muted px-1.5 text-[10px] font-normal text-muted-foreground"
+                            >
+                              不可用
+                            </Badge>
+                          )}
                           <Badge
                             variant="outline"
                             className="h-4 shrink-0 bg-muted px-1.5 text-[10px] font-normal text-muted-foreground"

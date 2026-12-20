@@ -1,16 +1,17 @@
-import { AlertTriangle, HelpCircle, ShieldAlert } from 'lucide-react';
+import { AlertTriangle, ClipboardCheck, HelpCircle, ShieldAlert } from 'lucide-react';
 import { useId, useState, type ReactNode } from 'react';
 import { toast } from 'sonner';
-import type { ApprovalScope } from '@/api/chat';
+import type { ApprovalScope, ToolReconciliationItemInput } from '@/api/chat';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 import { cn } from '@/lib/utils';
+import { formatTime } from '@/utils/format';
 import { toggled } from '@/utils/set';
 import { useChatActions } from './chatContext';
 import { useCallLabel } from './queries';
-import type { Approval, ApprovalAction } from './reply';
+import type { Approval, ApprovalAction, ReconciliationOutcome } from './reply';
 import type { ApprovalDecision } from './submit';
 
 type Pending = 'stop' | 'reject' | 'confirm';
@@ -81,6 +82,16 @@ export function ApprovalCard({
   identityNote?: string;
   readOnlyMessage?: string;
 }) {
+  if (approval.kind === 'tool_reconciliation') {
+    return (
+      <ToolReconciliationCard
+        approval={approval}
+        onDecide={onDecide}
+        headerBadge={headerBadge}
+        readOnlyMessage={readOnlyMessage}
+      />
+    );
+  }
   if (approval.kind === 'stagnation_alert') {
     return (
       <StagnationAlertCard
@@ -633,6 +644,333 @@ function StagnationAlertCard({
           >
             继续执行
           </Button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+const RECONCILIATION_OUTCOME_LABELS: Record<ReconciliationOutcome, string> = {
+  confirm_succeeded: '确认已执行成功',
+  confirm_not_executed: '确认未执行',
+  close_unresolved: '暂无法确认，关闭该项',
+};
+
+const DEFAULT_RECONCILIATION_OUTCOMES: ReconciliationOutcome[] = [
+  'confirm_succeeded',
+  'confirm_not_executed',
+  'close_unresolved',
+];
+
+interface ReconciliationDraft {
+  outcome: ReconciliationOutcome | '';
+  note: string;
+  retryRequested: boolean;
+  acknowledgeRisk: boolean;
+}
+
+function ToolReconciliationCard({
+  approval,
+  onDecide,
+  headerBadge,
+  readOnlyMessage,
+}: {
+  approval: Approval;
+  onDecide?: (decision: ApprovalDecision) => Promise<void>;
+  headerBadge?: ReactNode;
+  readOnlyMessage?: string;
+}) {
+  const titleId = useId();
+  const { decide: contextDecide } = useChatActions();
+  const decide = onDecide ?? contextDecide;
+  const callLabel = useCallLabel();
+  const actions = approval.reconciliationActions ?? [];
+  const defaultOptions = approval.reconciliationOptions?.length
+    ? approval.reconciliationOptions
+    : DEFAULT_RECONCILIATION_OUTCOMES;
+  const [pending, setPending] = useState<'stop' | 'confirm'>();
+  const [drafts, setDrafts] = useState<Record<string, ReconciliationDraft>>(() => {
+    const init: Record<string, ReconciliationDraft> = {};
+    for (const action of actions) {
+      init[action.action_id] = {
+        outcome: '',
+        note: '',
+        retryRequested: false,
+        acknowledgeRisk: false,
+      };
+    }
+    return init;
+  });
+  const [validationErrors, setValidationErrors] = useState<Record<string, string>>({});
+
+  const updateDraft = (actionId: string, patch: Partial<ReconciliationDraft>) => {
+    setDrafts((prev) => {
+      const current: ReconciliationDraft = prev[actionId] ?? {
+        outcome: '',
+        note: '',
+        retryRequested: false,
+        acknowledgeRisk: false,
+      };
+      return {
+        ...prev,
+        [actionId]: {
+          ...current,
+          ...patch,
+        },
+      };
+    });
+    setValidationErrors((prev) => {
+      if (!prev[actionId]) return prev;
+      const next = { ...prev };
+      delete next[actionId];
+      return next;
+    });
+  };
+
+  const submit = async (kind: 'stop' | 'confirm', decision: ApprovalDecision) => {
+    setPending(kind);
+    try {
+      await decide(decision);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '操作失败，请重试');
+    } finally {
+      setPending(undefined);
+    }
+  };
+
+  const handleConfirm = () => {
+    const nextErrors: Record<string, string> = {};
+    const items: ToolReconciliationItemInput[] = [];
+    for (const action of actions) {
+      const draft = drafts[action.action_id] ?? {
+        outcome: '',
+        note: '',
+        retryRequested: false,
+        acknowledgeRisk: false,
+      };
+      if (!draft.outcome) {
+        nextErrors[action.action_id] = '请选择核对结论';
+        continue;
+      }
+      const trimmedNote = draft.note.trim();
+      if (draft.outcome === 'confirm_succeeded' && !trimmedNote) {
+        nextErrors[action.action_id] = '确认已执行成功时请填写凭据、单号或核对说明';
+        continue;
+      }
+      if (
+        draft.outcome === 'confirm_not_executed' &&
+        draft.retryRequested &&
+        !draft.acknowledgeRisk
+      ) {
+        nextErrors[action.action_id] = '请先确认重复执行风险';
+        continue;
+      }
+      items.push({
+        action_id: action.action_id,
+        outcome: draft.outcome,
+        evidence: draft.outcome === 'confirm_succeeded' ? { note: trimmedNote } : {},
+        result_summary: trimmedNote || null,
+        retry_requested: draft.outcome === 'confirm_not_executed' && draft.retryRequested,
+        acknowledge_risk:
+          draft.outcome === 'confirm_not_executed' && draft.retryRequested && draft.acknowledgeRisk,
+      });
+    }
+    if (Object.keys(nextErrors).length > 0) {
+      setValidationErrors(nextErrors);
+      return;
+    }
+    void submit('confirm', {
+      kind: 'tool_reconciliation',
+      decision: 'resolve',
+      reconciliations: items,
+    });
+  };
+
+  return (
+    <div
+      role="group"
+      data-slot="approval-card"
+      aria-labelledby={titleId}
+      className="flex w-full flex-col gap-3 rounded-2xl border border-[var(--nw-warning-border)] bg-card p-4 shadow-[var(--nw-composer-shadow)]"
+    >
+      <div className="flex items-center gap-3">
+        <span
+          aria-hidden
+          className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-[var(--nw-warning-bg)] text-[var(--nw-warning)]"
+        >
+          <ClipboardCheck className="size-4" />
+        </span>
+        <div className="flex min-w-0 flex-1 flex-col">
+          <p id={titleId} className="truncate text-sm font-medium text-foreground">
+            核对外部操作结果
+          </p>
+          <p className="text-xs text-muted-foreground">以下操作执行结果未确认，请逐项核对后提交</p>
+        </div>
+        {headerBadge && <div className="shrink-0">{headerBadge}</div>}
+      </div>
+
+      {actions.length === 0 ? (
+        <div className="rounded-xl bg-muted/60 px-3.5 py-2.5 text-xs text-muted-foreground">
+          暂未获取到待核对操作明细，请停止本轮后检查远端执行状态。
+        </div>
+      ) : (
+        <div className="flex flex-col gap-2.5">
+          {actions.map((action) => {
+            const allowedOutcomes = action.allowed_outcomes?.length
+              ? action.allowed_outcomes
+              : defaultOptions;
+            const draft = drafts[action.action_id] ?? {
+              outcome: '',
+              note: '',
+              retryRequested: false,
+              acknowledgeRisk: false,
+            };
+            const error = validationErrors[action.action_id];
+            const summaryText =
+              action.args_summary ||
+              (action.args_digest ? `参数摘要：${action.args_digest.slice(0, 16)}` : '');
+
+            return (
+              <div
+                key={action.action_id}
+                className="flex flex-col gap-2.5 rounded-xl bg-muted/60 px-3.5 py-3 text-xs"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-medium text-foreground">{callLabel(action.name)}</span>
+                  {action.dispatched_at && (
+                    <span className="text-muted-foreground tabular-nums">
+                      派发于 {formatTime(action.dispatched_at)}
+                    </span>
+                  )}
+                </div>
+                {summaryText && (
+                  <p className="font-mono break-words text-muted-foreground">{summaryText}</p>
+                )}
+
+                {!readOnlyMessage && (
+                  <>
+                    <RadioGroup
+                      value={draft.outcome}
+                      disabled={Boolean(pending)}
+                      onValueChange={(value) =>
+                        updateDraft(action.action_id, {
+                          outcome: value as ReconciliationOutcome,
+                          ...(value !== 'confirm_not_executed'
+                            ? { retryRequested: false, acknowledgeRisk: false }
+                            : {}),
+                        })
+                      }
+                      className="flex flex-col gap-1.5"
+                    >
+                      {allowedOutcomes.map((option) => (
+                        <label
+                          key={option}
+                          className="flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 transition-colors hover:bg-background/80"
+                        >
+                          <RadioGroupItem value={option} />
+                          <span className="text-xs text-foreground">
+                            {RECONCILIATION_OUTCOME_LABELS[option]}
+                          </span>
+                        </label>
+                      ))}
+                    </RadioGroup>
+
+                    {draft.outcome === 'confirm_succeeded' && (
+                      <Input
+                        value={draft.note}
+                        disabled={Boolean(pending)}
+                        aria-invalid={Boolean(error)}
+                        placeholder="请输入凭据、单号或核对说明（必填）"
+                        onChange={(e) => updateDraft(action.action_id, { note: e.target.value })}
+                      />
+                    )}
+
+                    {draft.outcome === 'confirm_not_executed' && (
+                      <div className="flex flex-col gap-2">
+                        <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
+                          <Checkbox
+                            checked={draft.retryRequested}
+                            disabled={Boolean(pending)}
+                            onCheckedChange={(checked) =>
+                              updateDraft(action.action_id, {
+                                retryRequested: checked === true,
+                                ...(checked !== true ? { acknowledgeRisk: false } : {}),
+                              })
+                            }
+                          />
+                          <span>请求重新执行</span>
+                        </label>
+                        {draft.retryRequested && (
+                          <label className="flex cursor-pointer items-center gap-2 pl-6 text-xs text-[var(--nw-warning-strong)]">
+                            <Checkbox
+                              checked={draft.acknowledgeRisk}
+                              disabled={Boolean(pending)}
+                              onCheckedChange={(checked) =>
+                                updateDraft(action.action_id, {
+                                  acknowledgeRisk: checked === true,
+                                })
+                              }
+                            />
+                            <span>我已确认重复执行风险</span>
+                          </label>
+                        )}
+                        <Input
+                          value={draft.note}
+                          disabled={Boolean(pending)}
+                          placeholder="核对备注（可选）"
+                          onChange={(e) => updateDraft(action.action_id, { note: e.target.value })}
+                        />
+                      </div>
+                    )}
+
+                    {draft.outcome === 'close_unresolved' && (
+                      <Input
+                        value={draft.note}
+                        disabled={Boolean(pending)}
+                        placeholder="核对备注（可选）"
+                        onChange={(e) => updateDraft(action.action_id, { note: e.target.value })}
+                      />
+                    )}
+
+                    {error && <p className="text-xs text-destructive">{error}</p>}
+                  </>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {readOnlyMessage ? (
+        <div className="flex items-center justify-end text-xs font-medium text-[var(--nw-warning-strong)]">
+          {readOnlyMessage}
+        </div>
+      ) : (
+        <div className="flex min-h-8 flex-wrap items-center justify-end gap-2">
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="rounded-full text-muted-foreground hover:text-foreground"
+            disabled={Boolean(pending)}
+            loading={pending === 'stop'}
+            onClick={() => void submit('stop', { kind: 'tool_reconciliation', decision: 'stop' })}
+          >
+            停止本轮
+          </Button>
+          {actions.length > 0 && (
+            <Button
+              type="button"
+              variant="default"
+              size="sm"
+              className="rounded-full px-4"
+              disabled={Boolean(pending)}
+              loading={pending === 'confirm'}
+              onClick={handleConfirm}
+            >
+              提交核对结论
+            </Button>
+          )}
         </div>
       )}
     </div>

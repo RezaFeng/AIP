@@ -1,5 +1,6 @@
 import {
   ArrowUpRight,
+  Ban,
   Bot,
   CheckCircle2,
   ChevronUp,
@@ -72,12 +73,14 @@ export function PinnedTaskList({
   let inProgress = 0;
   let failed = 0;
   let skipped = 0;
+  let cancelled = 0;
   let pending = 0;
   for (const item of items) {
     if (item.status === 'completed') completed += 1;
     else if (item.status === 'in_progress') inProgress += 1;
     else if (item.status === 'failed') failed += 1;
     else if (item.status === 'skipped') skipped += 1;
+    else if (item.status === 'cancelled') cancelled += 1;
     else pending += 1;
   }
 
@@ -86,10 +89,13 @@ export function PinnedTaskList({
     inProgress > 0 ? `${inProgress} 进行中` : null,
     failed > 0 ? `${failed} 失败` : null,
     skipped > 0 ? `${skipped} 已跳过` : null,
+    cancelled > 0 ? `${cancelled} 已取消` : null,
     pending > 0 ? `${pending} 待处理` : null,
   ]
     .filter(Boolean)
     .join(' · ');
+
+  const objective = taskList.objective?.trim();
 
   return (
     <Collapsible
@@ -139,6 +145,11 @@ export function PinnedTaskList({
       </div>
 
       <CollapsibleContent>
+        {objective && (
+          <div className="truncate border-t border-border/60 bg-muted/40 px-3.5 py-1.5 text-xs text-muted-foreground">
+            目标：{objective}
+          </div>
+        )}
         <ul className="flex max-h-56 flex-col gap-1.5 overflow-y-auto border-t border-border/60 px-3 py-2">
           {items.map((item) => {
             const linked = matchTaskSubagent(item, subagents);
@@ -177,6 +188,8 @@ export function PinnedTaskList({
                   <LoaderCircle className="size-4 shrink-0 animate-spin text-primary motion-reduce:animate-pulse" />
                 ) : item.status === 'failed' ? (
                   <CircleAlert className="size-4 shrink-0 text-[var(--nw-error)]" />
+                ) : item.status === 'cancelled' ? (
+                  <Ban className="size-4 shrink-0 text-[var(--nw-text-tertiary)]" />
                 ) : (
                   <span
                     aria-hidden="true"
@@ -192,7 +205,7 @@ export function PinnedTaskList({
                         ? 'font-medium text-foreground'
                         : item.status === 'failed'
                           ? 'text-[var(--nw-error)]'
-                          : item.status === 'skipped'
+                          : item.status === 'skipped' || item.status === 'cancelled'
                             ? 'text-[var(--nw-text-tertiary)] line-through'
                             : 'text-muted-foreground',
                   )}

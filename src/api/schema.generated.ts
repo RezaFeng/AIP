@@ -1775,6 +1775,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v2/sessions/{session_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 一键取消会话主运行、全部在途/排队子代理并清空待唤醒收件箱 */
+        post: operations["cancel_session_route_api_v2_sessions__session_id__cancel_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v2/sessions/{session_id}/delete": {
         parameters: {
             query?: never;
@@ -6709,6 +6726,16 @@ export interface components {
                 [key: string]: string;
             };
             /**
+             * Model Context Windows
+             * @description 上游返回的各模型上下文窗口大小（max_model_len / context_length）
+             * @example {
+             *       "Qwen3-32B": 32768
+             *     }
+             */
+            model_context_windows?: {
+                [key: string]: number;
+            };
+            /**
              * Failure
              * @description 连接失败原因
              * @example timeout
@@ -6831,11 +6858,11 @@ export interface components {
              */
             output_contract?: string | null;
             /**
-             * @description 作为子代理执行时的工作区模式：shared 共享读写，readonly 只读隔离，isolated 独立隔离读写
-             * @default shared
-             * @example shared
-             * @example readonly
+             * @description 作为子代理执行时的工作区模式：isolated 独立隔离读写（默认），readonly 只读隔离，shared 显式共享读写
+             * @default isolated
              * @example isolated
+             * @example readonly
+             * @example shared
              */
             workspace_mode: components["schemas"]["AgentWorkspaceMode"];
         };
@@ -6872,11 +6899,11 @@ export interface components {
              */
             output_contract?: string | null;
             /**
-             * @description 作为子代理执行时的工作区模式：shared 共享读写，readonly 只读隔离，isolated 独立隔离读写
-             * @default shared
-             * @example shared
-             * @example readonly
+             * @description 作为子代理执行时的工作区模式：isolated 独立隔离读写（默认），readonly 只读隔离，shared 显式共享读写
+             * @default isolated
              * @example isolated
+             * @example readonly
+             * @example shared
              */
             workspace_mode: components["schemas"]["AgentWorkspaceMode"];
         };
@@ -6900,6 +6927,13 @@ export interface components {
              * @example chat
              */
             inferred_kind: components["schemas"]["ModelKind"];
+            /**
+             * Detected Context Window
+             * @description 上游 /models 返回的上下文窗口长度（如 vLLM max_model_len）
+             * @example 32768
+             * @example null
+             */
+            detected_context_window?: number | null;
             /**
              * Already Added
              * @description 该模型是否已录入目录
@@ -7206,7 +7240,7 @@ export interface components {
          * InterruptKind
          * @enum {string}
          */
-        InterruptKind: "tool_approval" | "user_question" | "delegation" | "timer" | "external_event" | "stagnation_alert";
+        InterruptKind: "tool_approval" | "tool_reconciliation" | "user_question" | "delegation" | "timer" | "external_event" | "stagnation_alert";
         /** InterruptOut */
         InterruptOut: {
             /**
@@ -9511,6 +9545,13 @@ export interface components {
              * @example 131072
              */
             context_window?: number | null;
+            /**
+             * Probed Context Window
+             * @description 最近一次上游探测自动识别的上下文窗口（Token 数）
+             * @example 32768
+             * @example null
+             */
+            probed_context_window?: number | null;
             /**
              * Standard Model
              * @description 手动映射的标准模型标识（如 openai:gpt-5）
@@ -12444,6 +12485,58 @@ export interface components {
              */
             name: string;
         };
+        /**
+         * SessionCancelOut
+         * @description 会话级结构化并发取消墓碑与批量止血结果。
+         */
+        SessionCancelOut: {
+            /**
+             * Session Id
+             * @description 被取消的会话 ID
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            session_id: string;
+            /**
+             * Cancel Epoch
+             * @description 更新后的会话取消墓碑世代号
+             * @example 1
+             */
+            cancel_epoch: number;
+            /**
+             * Cancelled At
+             * @description 本次会话取消生效时间（UTC）
+             * @example 2026-12-17T15:00:00Z
+             */
+            cancelled_at: string;
+            /**
+             * Cancelled Main Run Ids
+             * @description 本次被取消或请求取消的顶层主运行 ID 列表
+             * @example [
+             *       "550e8400-e29b-41d4-a716-446655440001"
+             *     ]
+             */
+            cancelled_main_run_ids?: string[];
+            /**
+             * Cancelled Subagent Run Ids
+             * @description 本次被级联取消或请求取消的全部同步/后台/排队子代理运行 ID 列表
+             * @example [
+             *       "550e8400-e29b-41d4-a716-446655440002"
+             *     ]
+             */
+            cancelled_subagent_run_ids?: string[];
+            /**
+             * Expired Inbox Count
+             * @description 本次批量作废的未消费会话收件箱事件条数
+             * @example 4
+             */
+            expired_inbox_count: number;
+            /**
+             * Active Cancelling Count
+             * @description 已发送实时取消信号、正处于有界优雅收尾（cancel_requested）的运行数量
+             * @example 2
+             */
+            active_cancelling_count: number;
+        };
         /** SessionCreateIn */
         SessionCreateIn: {
             /**
@@ -13025,6 +13118,21 @@ export interface components {
              * @example []
              */
             mentioned_agent_ids?: number[];
+            /**
+             * Resume Task Id
+             * @description 显式恢复本会话任务档案中的指定历史任务 ID（自动还原目标、约束、决策、证据与未完成 DAG 步骤）
+             * @example task-550e8400e29b
+             * @example null
+             */
+            resume_task_id?: string | null;
+            /**
+             * Start New Task
+             * @description 设为 true 时显式开启全新独立任务，不继承会话中尚未结束的旧任务上下文
+             * @default false
+             * @example false
+             * @example true
+             */
+            start_new_task: boolean;
         };
         /** SessionUpdateIn */
         SessionUpdateIn: {
@@ -14160,6 +14268,14 @@ export interface components {
              * @example null
              */
             change_summary?: string | null;
+            /**
+             * Available
+             * @description 底层对象存储产物是否仍处于有效可下载与可挂载状态
+             * @default true
+             * @example true
+             * @example false
+             */
+            available: boolean;
             /**
              * Created At
              * @description 创建时间（UTC）
@@ -16114,12 +16230,35 @@ export interface components {
              */
             expires_in: number;
         };
+        /** TaskEvidenceItemOut */
+        TaskEvidenceItemOut: {
+            /**
+             * Summary
+             * @description 证据结论或核实摘要
+             * @example Q3 物流成本同比上升 12%
+             */
+            summary: string;
+            /**
+             * Source
+             * @description 证据来源文件、链接或查询说明
+             * @example finance_q3.xlsx
+             * @example null
+             */
+            source?: string | null;
+            /**
+             * Artifact Id
+             * @description 关联的不可变交付物或归档 Artifact ID
+             * @example 550e8400-e29b-41d4-a716-446655440010
+             * @example null
+             */
+            artifact_id?: string | null;
+        };
         /**
          * TaskItemStatus
          * @description 运行期动态任务清单项状态。
          * @enum {string}
          */
-        TaskItemStatus: "pending" | "in_progress" | "completed" | "failed" | "skipped";
+        TaskItemStatus: "pending" | "in_progress" | "completed" | "failed" | "skipped" | "cancelled";
         /** TaskListItemOut */
         TaskListItemOut: {
             /**
@@ -16190,6 +16329,21 @@ export interface components {
              */
             revision: number;
             /**
+             * Task Id
+             * @description 长期任务唯一标识，用于在会话多目标任务档案中追踪与显式恢复指定任务
+             * @example task-550e8400e29b
+             * @example null
+             */
+            task_id?: string | null;
+            /**
+             * Task Status
+             * @description 长期任务生命周期状态（active|paused|completed|cancelled|failed|archived）
+             * @example active
+             * @example cancelled
+             * @example null
+             */
+            task_status?: ("active" | "paused" | "completed" | "cancelled" | "failed" | "archived") | null;
+            /**
              * Items
              * @description 有序任务项列表
              * @example [
@@ -16201,6 +16355,52 @@ export interface components {
              *     ]
              */
             items?: components["schemas"]["TaskListItemOut"][];
+            /**
+             * Objective
+             * @description 长期任务最终业务目标（独立于对话消息历史持久化）
+             * @example 完成跨季度供应链成本归因调研并输出正式报告
+             * @example null
+             */
+            objective?: string | null;
+            /**
+             * Constraints
+             * @description 长期任务必须持续遵守的业务约束列表
+             * @example [
+             *       "仅采用近 12 个月审计确认口径数据"
+             *     ]
+             * @example []
+             */
+            constraints?: string[];
+            /**
+             * Acceptance Criteria
+             * @description 长期任务验收条件列表
+             * @example [
+             *       "每项核心结论均关联可追溯数据证据或正式交付物"
+             *     ]
+             * @example []
+             */
+            acceptance_criteria?: string[];
+            /**
+             * Decisions
+             * @description 执行过程中已确认的关键业务或技术决策列表
+             * @example [
+             *       "统一按含税口径归集跨境物流费用"
+             *     ]
+             * @example []
+             */
+            decisions?: string[];
+            /**
+             * Evidence
+             * @description 已核实沉淀的证据及交付物引用列表
+             * @example [
+             *       {
+             *         "source": "finance_q3.xlsx",
+             *         "summary": "Q3 物流成本同比上升 12%"
+             *       }
+             *     ]
+             * @example []
+             */
+            evidence?: components["schemas"]["TaskEvidenceItemOut"][];
         };
         /** TenantCreateIn */
         TenantCreateIn: {
@@ -16629,6 +16829,81 @@ export interface components {
              * @example once
              */
             scope: components["schemas"]["SessionApprovalScope"];
+        };
+        /** ToolReconciliationItemIn */
+        ToolReconciliationItemIn: {
+            /**
+             * Action Id
+             * @description 待核对工具操作记录稳定 ID
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            action_id: string;
+            /**
+             * Outcome
+             * @description 人工核对结论：确认成功、确认未执行或结束为未解决
+             * @example confirm_succeeded
+             * @enum {string}
+             */
+            outcome: "confirm_succeeded" | "confirm_not_executed" | "close_unresolved";
+            /**
+             * Evidence
+             * @description 核对凭据或人工调查说明（确认成功时不能为空）
+             * @example {
+             *       "remote_receipt_id": "TX-20261219-001"
+             *     }
+             */
+            evidence?: {
+                [key: string]: unknown;
+            };
+            /**
+             * Result Summary
+             * @description 可选的核对结果摘要，恢复后反馈给模型
+             * @example 已通过远端账单确认扣款成功，单号 TX-20261219-001
+             */
+            result_summary?: string | null;
+            /**
+             * Retry Requested
+             * @description 仅在 confirm_not_executed 下允许请求以新动作身份重试
+             * @default false
+             * @example false
+             */
+            retry_requested: boolean;
+            /**
+             * Acknowledge Risk
+             * @description 请求人工重做时必须显式确认重复副作用风险
+             * @default false
+             * @example false
+             */
+            acknowledge_risk: boolean;
+        };
+        /** ToolReconciliationResolveIn */
+        ToolReconciliationResolveIn: {
+            /**
+             * @description 不确定工具副作用人工核对中断类型标识 (enum property replaced by openapi-typescript)
+             * @enum {string}
+             */
+            kind: "tool_reconciliation";
+            /**
+             * Decision
+             * @description 核对处置决定（提交结构化核对结论或停止任务；禁止用普通批准隐式确认已执行）
+             * @example resolve
+             * @enum {string}
+             */
+            decision: "resolve" | "stop";
+            /**
+             * Reconciliations
+             * @description 逐项工具操作核对结论列表
+             * @example null
+             */
+            reconciliations?: components["schemas"]["ToolReconciliationItemIn"][] | null;
+            /**
+             * Answer
+             * @description 兼容结构化核对载体（可包含 reconciliations 列表）
+             * @example null
+             */
+            answer?: {
+                [key: string]: unknown;
+            } | null;
         };
         /** UnpublishIn */
         UnpublishIn: {
@@ -21600,6 +21875,44 @@ export interface operations {
             };
         };
     };
+    cancel_session_route_api_v2_sessions__session_id__cancel_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionCancelOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     delete_session_route_api_v2_sessions__session_id__delete_post: {
         parameters: {
             query?: never;
@@ -24709,7 +25022,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["ToolApprovalResolveIn"] | components["schemas"]["UserQuestionResolveIn"] | components["schemas"]["StagnationAlertResolveIn"];
+                "application/json": components["schemas"]["ToolApprovalResolveIn"] | components["schemas"]["ToolReconciliationResolveIn"] | components["schemas"]["UserQuestionResolveIn"] | components["schemas"]["StagnationAlertResolveIn"];
             };
         };
         responses: {

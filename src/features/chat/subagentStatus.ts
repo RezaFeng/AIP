@@ -36,6 +36,7 @@ export function isHumanInterrupt(
   return (
     state === 'interrupted' &&
     (interruptKind === 'tool_approval' ||
+      interruptKind === 'tool_reconciliation' ||
       interruptKind === 'user_question' ||
       interruptKind === 'stagnation_alert')
   );
@@ -62,6 +63,7 @@ export function subagentStateLabel(
     if (interruptKind === 'delegation') return '运行中';
     if (interruptKind === 'timer') return '定时休眠中';
     if (interruptKind === 'external_event') return '等待外部事件';
+    if (interruptKind === 'tool_reconciliation') return '待核对副作用';
     if (interruptKind === 'stagnation_alert') return '执行停滞待确认';
   }
   return STATE_LABELS[state] ?? state;

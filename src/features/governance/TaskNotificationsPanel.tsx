@@ -350,7 +350,11 @@ function TaskNotificationCard({
               </Button>
               {dispatch.session_id && (
                 <Button type="button" size="xs" onClick={onOpenSession}>
-                  {dispatch.pending_interrupt_kind === 'tool_approval' ? '处理授权' : '前往确认'}
+                  {dispatch.pending_interrupt_kind === 'tool_approval'
+                    ? '处理授权'
+                    : dispatch.pending_interrupt_kind === 'tool_reconciliation'
+                      ? '前往核对'
+                      : '前往确认'}
                 </Button>
               )}
             </>

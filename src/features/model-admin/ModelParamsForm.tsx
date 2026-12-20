@@ -35,6 +35,7 @@ interface Props {
   /** 模型默认支持的能力列表（编辑态传入；导入态可省略）。 */
   nativeCapabilities?: Capability[];
   effectiveContextWindow?: number | null;
+  probedContextWindow?: number | null;
   /** 编辑态按后端契约只读展示归属范围。 */
   ownerScope?: AssetOwnerScope;
   disabled?: boolean;
@@ -68,6 +69,7 @@ function ModelParamsFormInner({
   value,
   nativeCapabilities,
   effectiveContextWindow,
+  probedContextWindow,
   ownerScope,
   disabled = false,
   onSubmit,
@@ -101,9 +103,11 @@ function ModelParamsFormInner({
   const contextPlaceholder =
     currentStandardModel && mappedContextWindow
       ? `留空继承 ${mappedContextWindow.toLocaleString('en-US')}`
-      : !value.standard_model && !currentStandardModel && effectiveContextWindow
-        ? `留空自动识别：${effectiveContextWindow.toLocaleString('en-US')}`
-        : '如：128,000';
+      : !currentStandardModel && probedContextWindow
+        ? `上游探测：${probedContextWindow.toLocaleString('en-US')}`
+        : !value.standard_model && !currentStandardModel && effectiveContextWindow
+          ? `留空自动识别：${effectiveContextWindow.toLocaleString('en-US')}`
+          : '如：128,000';
 
   const {
     formState: { errors },
@@ -205,7 +209,7 @@ function ModelParamsFormInner({
         <FieldHint
           htmlFor={`${id}-context-window`}
           label="上下文窗口（Token）"
-          hint="优先使用手动填写值；留空时依次按标准模型映射或模型 ID 自动识别。"
+          hint="优先使用手动填写值；留空时依次按标准模型映射、上游探测或模型 ID 自动识别。"
         />
         <Controller
           control={form.control}

@@ -70,14 +70,30 @@ export interface StagnationAlertInfo {
   suggestedPrompts?: string[];
 }
 
-/** 等待人工处置的中断（工具审批、用户提问或停滞告警）。 */
+export type ReconciliationOutcome =
+  'confirm_succeeded' | 'confirm_not_executed' | 'close_unresolved';
+
+export interface ReconciliationAction {
+  action_id: string;
+  call_id?: string;
+  name: string;
+  args_summary?: string;
+  args_digest?: string;
+  dispatched_at?: string | null;
+  allowed_outcomes?: ReconciliationOutcome[];
+  recovery?: Record<string, unknown> | null;
+}
+
+/** 等待人工处置的中断（工具审批、操作核对、用户提问或停滞告警）。 */
 export interface Approval {
   id: string;
-  kind: 'tool_approval' | 'user_question' | 'stagnation_alert';
+  kind: 'tool_approval' | 'tool_reconciliation' | 'user_question' | 'stagnation_alert';
   actions: ApprovalAction[];
   allowedScopes: ApprovalScope[];
   question?: AskUserQuestion;
   stagnation?: StagnationAlertInfo;
+  reconciliationActions?: ReconciliationAction[];
+  reconciliationOptions?: ReconciliationOutcome[];
 }
 
 /** 委派子代理执行摘要（来自历史消息或实时多路复用流）。 */
@@ -207,7 +223,7 @@ function subagentFromHistory(item: SubagentRunSummary): SubagentReply {
     agentId: item.agent_id ?? null,
     agentName: item.agent_name || item.display_name || 'AI员工',
     name: item.display_name || item.agent_name || 'AI员工',
-    workspaceMode: item.workspace_mode ?? 'shared',
+    workspaceMode: item.workspace_mode ?? 'isolated',
     executionMode: item.execution_mode ?? 'sync',
     state: item.state,
     failureCode: item.failure_code ?? null,
@@ -337,9 +353,84 @@ export function buildTurnsFromMessages(items: SessionMessage[]): Turn[] {
 const SYSTEM_WAIT_INTERRUPT_KINDS = new Set<string>(['delegation', 'timer', 'external_event']);
 const HUMAN_INTERRUPT_KINDS = new Set<string>([
   'tool_approval',
+  'tool_reconciliation',
   'user_question',
   'stagnation_alert',
 ]);
+
+const VALID_RECONCILIATION_OUTCOMES = new Set<ReconciliationOutcome>([
+  'confirm_succeeded',
+  'confirm_not_executed',
+  'close_unresolved',
+]);
+
+function normalizeReconciliationOutcomes(raw: unknown): ReconciliationOutcome[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const list = raw.filter(
+    (item): item is ReconciliationOutcome =>
+      typeof item === 'string' && VALID_RECONCILIATION_OUTCOMES.has(item as ReconciliationOutcome),
+  );
+  return list.length > 0 ? list : undefined;
+}
+
+function parseReconciliationActions(raw: Record<string, unknown>): {
+  actions: ReconciliationAction[];
+  options: ReconciliationOutcome[];
+} {
+  const defaultOptions: ReconciliationOutcome[] = [
+    'confirm_succeeded',
+    'confirm_not_executed',
+    'close_unresolved',
+  ];
+  const options =
+    normalizeReconciliationOutcomes(raw.reconciliation_options) ??
+    normalizeReconciliationOutcomes(raw.allowed_outcomes) ??
+    defaultOptions;
+  const rawActions = Array.isArray(raw.actions) ? raw.actions : [];
+  const actions: ReconciliationAction[] = [];
+  for (const entry of rawActions) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const item = entry as Record<string, unknown>;
+    const actionId = typeof item.action_id === 'string' ? item.action_id.trim() : '';
+    if (!actionId) continue;
+    const name =
+      typeof item.name === 'string' && item.name.trim()
+        ? item.name.trim()
+        : typeof item.tool_name === 'string' && item.tool_name.trim()
+          ? item.tool_name.trim()
+          : actionId;
+    const callId =
+      typeof item.call_id === 'string' && item.call_id.trim() ? item.call_id.trim() : undefined;
+    const argsDigest =
+      typeof item.args_digest === 'string' && item.args_digest.trim()
+        ? item.args_digest.trim()
+        : undefined;
+    const argsSummary =
+      typeof item.args_summary === 'string' && item.args_summary.trim()
+        ? item.args_summary.trim()
+        : undefined;
+    const dispatchedAt =
+      typeof item.dispatched_at === 'string' && item.dispatched_at.trim()
+        ? item.dispatched_at.trim()
+        : null;
+    const allowedOutcomes = normalizeReconciliationOutcomes(item.allowed_outcomes) ?? options;
+    const recovery =
+      item.recovery && typeof item.recovery === 'object' && !Array.isArray(item.recovery)
+        ? (item.recovery as Record<string, unknown>)
+        : null;
+    actions.push({
+      action_id: actionId,
+      call_id: callId,
+      name,
+      args_summary: argsSummary,
+      args_digest: argsDigest,
+      dispatched_at: dispatchedAt,
+      allowed_outcomes: allowedOutcomes,
+      recovery,
+    });
+  }
+  return { actions, options };
+}
 
 function normalizeInterruptKind(value?: string | null): InterruptKind | null {
   if (!value) return null;
@@ -431,6 +522,17 @@ export function approvalFromInterrupt(interrupt: RunInterrupt): Approval | undef
     actions?: ApprovalAction[];
     question?: AskUserQuestion;
   };
+  if (interrupt.kind === 'tool_reconciliation') {
+    const { actions, options } = parseReconciliationActions(payload);
+    return {
+      id: interrupt.id,
+      kind: 'tool_reconciliation',
+      actions: [],
+      allowedScopes: ['once'],
+      reconciliationActions: actions,
+      reconciliationOptions: options,
+    };
+  }
   if (interrupt.kind === 'stagnation_alert') {
     return {
       id: interrupt.id,
@@ -729,7 +831,7 @@ export function applySubagentState(reply: Reply, run: RunSummary): Reply {
         agentId: run.agent_id ?? null,
         agentName: run.display_name || 'AI员工',
         name: run.display_name || 'AI员工',
-        workspaceMode: run.workspace_mode ?? 'shared',
+        workspaceMode: run.workspace_mode ?? 'isolated',
         executionMode: run.execution_mode ?? 'sync',
         state: run.state,
         failureCode: run.failure_code ?? null,
@@ -942,6 +1044,23 @@ export function applyFrame(reply: Reply, { sequence, event }: RunFrame): Reply {
           allowed_scopes?: ApprovalScope[];
           question?: AskUserQuestion;
         };
+        if (reason === 'tool_reconciliation') {
+          const { actions, options } = parseReconciliationActions(meta);
+          return {
+            ...next,
+            steps: settledSteps,
+            state: 'interrupted',
+            interruptKind: 'tool_reconciliation',
+            approval: {
+              id: interrupt.id,
+              kind: 'tool_reconciliation',
+              actions: [],
+              allowedScopes: ['once'],
+              reconciliationActions: actions,
+              reconciliationOptions: options,
+            },
+          };
+        }
         if (reason === 'stagnation_alert') {
           return {
             ...next,

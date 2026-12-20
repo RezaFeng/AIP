@@ -364,7 +364,7 @@ export function SubagentTab({
   const isRunning = !terminalStates.has(activeState);
   const canSteer = Boolean(activeRunId && activeState !== 'cancel_requested');
   const workspaceMode =
-    detail?.workspace_mode ?? liveSubagent?.workspaceMode ?? summary?.workspace_mode ?? 'shared';
+    detail?.workspace_mode ?? liveSubagent?.workspaceMode ?? summary?.workspace_mode ?? 'isolated';
   const summaryExecMode = summary?.execution_mode;
   const executionMode =
     summaryExecMode === 'background'

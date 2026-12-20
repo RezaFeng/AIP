@@ -136,6 +136,7 @@ function ModelEditBody({ model, onClose }: { model: Model; onClose: () => void }
           value={initialParams}
           nativeCapabilities={nativeCapabilities}
           effectiveContextWindow={model.effective_context_window ?? null}
+          probedContextWindow={model.probed_context_window ?? null}
           ownerScope={model.owner_scope}
           disabled={readOnly}
           onSubmit={(params) => save.mutate(params)}

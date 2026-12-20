@@ -78,6 +78,9 @@ function phaseInfo(
     if (reply.state === 'interrupted' && reply.interruptKind === 'user_question') {
       return { status: '等待你的回复', full: '等待你的回复' };
     }
+    if (reply.state === 'interrupted' && reply.interruptKind === 'tool_reconciliation') {
+      return { status: '等待人工核对', full: '等待人工核对' };
+    }
     if (reply.state === 'interrupted' && reply.interruptKind === 'stagnation_alert') {
       return { status: '执行停滞，等待确认', full: '执行停滞，等待确认' };
     }
@@ -140,6 +143,9 @@ function liveStatusLine(
 
   if (reply.state === 'interrupted' && reply.interruptKind === 'user_question') {
     return '等待你补充信息后继续执行';
+  }
+  if (reply.state === 'interrupted' && reply.interruptKind === 'tool_reconciliation') {
+    return '存在结果未确认的外部写操作，等待核对后继续';
   }
   if (reply.state === 'interrupted' && reply.interruptKind === 'stagnation_alert') {
     return '执行出现停滞，等待确认是否继续或补充指导';

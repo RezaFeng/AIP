@@ -436,7 +436,11 @@ function ModelContextCell({ model }: { model: Model }) {
   const effective = model.effective_context_window ?? model.context_window;
   const isManual = Boolean(model.context_window);
   const isMapped = !isManual && Boolean(model.standard_model && effective);
-  const isAuto = !isManual && !model.standard_model && Boolean(effective);
+  const isProbed =
+    !isManual &&
+    !model.standard_model &&
+    Boolean(model.probed_context_window && model.probed_context_window === effective);
+  const isAuto = !isManual && !model.standard_model && !isProbed && Boolean(effective);
 
   if (!effective && !model.standard_model) {
     return <span>—</span>;
@@ -448,9 +452,11 @@ function ModelContextCell({ model }: { model: Model }) {
       : `手动配置：${model.context_window!.toLocaleString('en-US')} Token`
     : isMapped
       ? `来自标准模型映射 ${model.standard_model}：${effective!.toLocaleString('en-US')} Token`
-      : isAuto
-        ? `按模型 ID 自动识别：${effective!.toLocaleString('en-US')} Token`
-        : undefined;
+      : isProbed
+        ? `上游自动探测：${model.probed_context_window!.toLocaleString('en-US')} Token`
+        : isAuto
+          ? `按模型 ID 自动识别：${effective!.toLocaleString('en-US')} Token`
+          : undefined;
 
   return (
     <div data-model-context={model.id} className="flex flex-col">
