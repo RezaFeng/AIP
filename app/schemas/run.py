@@ -207,17 +207,69 @@ class RunSteerIn(BaseModel):
         description="运行中途追加的用户引导或纠偏指令正文",
         examples=["请重点核对 2026 年 Q4 华东区数据"],
     )
+    priority: Literal["asap", "when_idle"] = Field(
+        default="asap",
+        description="引导消息投递优先级：asap 在下一节点尽早注入（默认），when_idle 待本轮收尾空闲时投递",
+        examples=["asap", "when_idle"],
+    )
+
+
+class RunSteerUpdateIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    content: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=MAX_RUN_INPUT_CHARS,
+        description="更新后的引导指令正文；省略时保持原正文",
+        examples=["请重点核对 2026 年 Q4 华南区数据"],
+    )
+    priority: Literal["asap", "when_idle"] | None = Field(
+        default=None,
+        description="更新后的投递优先级（asap 或 when_idle）；省略时保持原优先级",
+        examples=["asap", "when_idle"],
+    )
 
 
 class RunSteerOut(BaseModel):
     id: str = Field(description="引导消息唯一 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
     run_id: str = Field(description="目标运行 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
     content: str = Field(description="引导指令正文", examples=["请重点核对 2026 年 Q4 华东区数据"])
+    priority: Literal["asap", "when_idle"] = Field(
+        default="asap",
+        description="引导消息当前投递优先级（asap 尽早注入或 when_idle 空闲投递）",
+        examples=["asap", "when_idle"],
+    )
     sender_user_id: int | None = Field(default=None, description="提交该引导消息的用户 ID", examples=[1])
     sender_name: str | None = Field(default=None, description="提交该引导消息的用户展示名", examples=["张工"])
     created_at: str = Field(description="引导消息入队时间戳", examples=["2026-12-10T22:00:00+08:00"])
-    pending_count: int = Field(default=1, ge=1, description="当前待注入引导队列长度", examples=[1])
+    pending_count: int = Field(default=0, ge=0, description="当前待注入引导队列长度", examples=[1])
     state: RunState = Field(description="运行当前状态", examples=["running"])
+
+
+class RunSteerWithdrawOut(BaseModel):
+    id: str = Field(description="已撤回引导消息唯一 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    run_id: str = Field(description="目标运行 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    withdrawn: bool = Field(default=True, description="是否已成功从待注入队列撤回", examples=[True])
+    pending_count: int = Field(default=0, ge=0, description="撤回后待注入引导队列长度", examples=[0])
+    state: RunState = Field(description="运行当前状态", examples=["running"])
+
+
+class RunSendNowOut(BaseModel):
+    queued_run_id: str = Field(description="已撤回的排队主运行 ID", examples=["550e8400-e29b-41d4-a716-446655440001"])
+    target_run_id: str = Field(description="接收立即引导注入的当前活跃主运行 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    cancelled_queued_run: bool = Field(default=True, description="是否已同事务撤回原排队主运行", examples=[True])
+    steering: RunSteerOut = Field(description="以 asap 优先级写入活跃主运行的引导消息详情", examples=[{
+        "id": "550e8400-e29b-41d4-a716-446655440002",
+        "run_id": "550e8400-e29b-41d4-a716-446655440000",
+        "content": "请优先补充风险提示",
+        "priority": "asap",
+        "sender_user_id": 1,
+        "sender_name": "张工",
+        "created_at": "2026-12-10T22:00:00+08:00",
+        "pending_count": 1,
+        "state": "running",
+    }])
 
 
 class RunInterruptActionIn(BaseModel):

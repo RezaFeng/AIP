@@ -25,9 +25,11 @@ from app.core.enums.run import (
     RunTriggerSource,
 )
 from app.core.enums.tool import BuiltinCapability
+from app.models.auth import Admin
 from app.models.base import shanghai_now
 from app.models.run import AgentRun, RunInterrupt
 from app.models.session import AgentSession, SessionInboxEvent
+from app.schemas.agent_session import SessionRunCreateIn
 from app.services.runtime.interrupts import persist_interrupt
 from app.services.runtime.attempts import claim_run
 from app.services.runtime.finalization import complete_run
@@ -45,7 +47,6 @@ from app.services.sessions.delegation import (
     _enqueue_background_subagent_inbox,
     _resolve_child_workspace_mode,
     build_delegation_prompt_fragment,
-    detach_delegation_for_new_main_run,
     evaluate_delegation_circuit_breaker,
     format_delegation_resume_result,
     get_max_parallel_subagents,
@@ -60,6 +61,7 @@ from app.services.sessions.delegation import (
     subagent_dispatch_blocked_predicate,
     subagent_slot_key,
 )
+from app.services.sessions.execution import create_session_run
 from app.services.sessions.inbox import (
     INBOX_SOURCE_SUBAGENT_TERMINAL,
     INBOX_STATE_EXPIRED,
@@ -800,7 +802,7 @@ async def test_parent_cancelled_cascades_background_and_silences_inbox(tmp_path:
             )
             assert pending_cnt == 0
 
-        # 3. 解除 detach_delegation_for_new_main_run 对 shared 子代理的阻止
+        # 3. 主运行处于 INTERRUPTED(delegation) 时，用户发送新消息统一按 FIFO 排队（不再静默拆后台）
         async with env.sessions.begin() as db:
             sess = await db.get(AgentSession, sess_id)
             assert sess is not None
@@ -836,12 +838,22 @@ async def test_parent_cancelled_cascades_background_and_silences_inbox(tmp_path:
                 InterruptKind.DELEGATION,
                 {"child_run_ids": [shared_c.id], "wait_mode": "all"},
             )
-            detached = await detach_delegation_for_new_main_run(db, sess)
-            assert detached is not None
-            assert detached.state == RunState.COMPLETED
+            actor_row = await db.get(Admin, 2)
+            assert actor_row is not None
+            queued_followup = await create_session_run(
+                sess_id,
+                SessionRunCreateIn(input_text="排队追问", request_key="queued-after-deleg-intr"),
+                actor_row,
+                db,
+                commit=False,
+            )
+            assert queued_followup.state == RunState.QUEUED
+            assert queued_followup.active_thread_id is None
+            m_wait_after = await db.get(AgentRun, m_wait.id)
+            assert m_wait_after is not None and m_wait_after.state == RunState.INTERRUPTED
             sc_after = await db.get(AgentRun, shared_c.id)
             assert sc_after is not None
-            assert sc_after.execution_mode == RunExecutionMode.BACKGROUND.value
+            assert sc_after.execution_mode == RunExecutionMode.SYNC.value
 
             # 4. 会话取消墓碑（cancel_epoch 递增 + cancelled_at）同时触发熔断器与静默旧世代后台子代理收件箱入队
             sess.cancel_epoch = int(sess.cancel_epoch or 0) + 1

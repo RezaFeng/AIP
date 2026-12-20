@@ -91,7 +91,6 @@ from app.services.runtime.attempts import (
     settle_root_budget_action,
     transfer_root_budget_reservations,
 )
-from app.services.runtime.finalization import detach_interrupted_run
 from app.services.runtime.lifecycle import (
     TERMINAL_STATES,
     RootBudgetExceededError,
@@ -205,7 +204,6 @@ __all__ = [
     "compute_run_delegation_depth",
     "compute_unseen_async_runs_for_main",
     "create_user_subagent_run",
-    "detach_delegation_for_new_main_run",
     "evaluate_delegation_circuit_breaker",
     "format_delegation_resume_result",
     "get_max_parallel_subagents",
@@ -2127,53 +2125,6 @@ async def reconcile_pending_delegations(db: AsyncSession, *, limit: int = 100) -
         if await _resolve_ready_delegation(db, pid, now):
             resolved += 1
     return resolved
-
-
-async def detach_delegation_for_new_main_run(db: AsyncSession, session: AgentSession) -> AgentRun | None:
-    """用户发新消息时若旧主运行正等待 DELEGATION 中断，在 delegation:{id} 锁下原子将子代理升级为后台并平滑收尾旧主运行。"""
-    waiting = await db.scalar(
-        select(AgentRun)
-        .where(
-            AgentRun.session_id == session.id,
-            AgentRun.parent_run_id.is_(None),
-            AgentRun.is_deleted == 0,
-            AgentRun.state.not_in(TERMINAL_STATES),
-        )
-        .order_by(AgentRun.create_time.desc(), AgentRun.id.desc())
-        .limit(1)
-    )
-    if waiting is None:
-        return None
-    if waiting.state != RunState.INTERRUPTED:
-        raise RunConflictError("当前主对话仍在执行中，请等待本轮结束后发送")
-    await _acquire_pg_advisory_lock(db, f"delegation:{waiting.id}")
-    await db.refresh(waiting)
-    if waiting.state != RunState.INTERRUPTED:
-        raise RunConflictError("当前主对话状态已变更，请重试")
-    intr = await db.scalar(
-        select(RunInterrupt)
-        .where(
-            RunInterrupt.run_id == waiting.id,
-            RunInterrupt.kind == InterruptKind.DELEGATION,
-            RunInterrupt.state == InterruptState.PENDING,
-            RunInterrupt.is_deleted == 0,
-        )
-        .with_for_update()
-    )
-    if intr is None:
-        raise RunConflictError("当前主对话正在等待人工审批或提问回复，无法自动转后台")
-    children = await list_child_runs(db, waiting.id)
-    active = [c for c in children if c.state not in TERMINAL_STATES]
-    now = shanghai_now(naive=True)
-    if children:
-        await set_run_execution_mode(db, execution_mode=RunExecutionMode.BACKGROUND, parent_run_id=waiting.id)
-        for child in children:
-            child.execution_mode = RunExecutionMode.BACKGROUND.value
-    intr.state, intr.resolved_at, intr.resolution = InterruptState.CANCELLED, now, {"decision": "detach", "reason": "user_continued_chat"}
-    label = f"「{active[0].display_name or '子代理任务'}」" if len(active) == 1 else (f"{len(active)} 个子代理任务" if len(active) > 1 else "本轮子代理任务")
-    detached = await detach_interrupted_run(db, waiting.id, final_text=f"已将{label}转为后台继续执行，继续处理你的新消息。", now=now)
-    queue_blackboard_revision(db, session_id=session.id, project_id=session.project_id)
-    return detached
 
 
 async def _enqueue_background_subagent_inbox(

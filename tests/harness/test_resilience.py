@@ -436,7 +436,7 @@ async def test_mid_stream_multi_beat_error_and_timeout_flush_partial_text(tmp_pa
 
 
 def test_close_interrupted_messages_closes_dangling_calls_and_appends_state_notes() -> None:
-    """close_interrupted_messages 闭合未完成工具调用并按终态写入取消/失败/转后台收尾说明。"""
+    """close_interrupted_messages 闭合未完成工具调用并按终态写入取消/失败收尾说明。"""
     base = [
         ModelRequest(parts=[UserPromptPart(content="请分析报告")]),
         ModelResponse(parts=[TextPart(content="先调用工具。"), ToolCallPart("lookup", {}, "tc-1")]),
@@ -452,11 +452,6 @@ def test_close_interrupted_messages_closes_dangling_calls_and_appends_state_note
     failed = close_interrupted_messages(base, state=RunState.FAILED, failure_code="model_error")
     assert isinstance(failed[-1], ModelResponse)
     assert "model_error" in (failed[-1].text or "")
-
-    detached = close_interrupted_messages(base, state=RunState.COMPLETED, detached_text="已转为后台异步执行")
-    det_returns = extract_tool_returns(detached)
-    assert len(det_returns) == 1 and det_returns[0].outcome == "success"
-    assert isinstance(detached[-1], ModelResponse) and detached[-1].text == "已转为后台异步执行"
 
 
 @pytest.mark.parametrize("mode", ["cancel", "error"])

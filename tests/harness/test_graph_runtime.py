@@ -34,6 +34,7 @@ from app.services.runtime.lifecycle import (
     enqueue_run_steering,
     attempt_from_run,
 )
+from app.services.runtime.steps import load_snapshot_messages, load_step_snapshot
 from app.services.tools.bindings import STATIC_DYNAMIC_TOOL_THRESHOLD, finalize_resolved_toolset
 from app.services.tools.execution import RunPlanStore, _NativePlanningToolSource
 from app.services.tools.bindings import ToolSourceContext
@@ -580,13 +581,25 @@ async def test_mid_flight_run_steering_api_and_durable_ack(tmp_path: Path) -> No
         assert completed.model_call_count == 2 and completed.tool_call_count == 1 and completed.reported_total_tokens == 150
         assert mid_observed == [[steer2_holder["id"]]]
         assert any(
-            isinstance(m, ModelRequest) and "请优先核查安全条款" in extract_all_text([m]) and (m.metadata or {}).get("is_steering")
+            isinstance(m, ModelRequest) and "请优先核查安全条款" in extract_all_text([m])
             for m in model.seen_messages[0]
         )
         assert any(
-            isinstance(m, ModelRequest) and "补充输出预算建议" in extract_all_text([m]) and (m.metadata or {}).get("is_steering")
+            isinstance(m, ModelRequest) and "补充输出预算建议" in extract_all_text([m])
             for m in model.seen_messages[1]
         )
         async with sessions() as db:
             refreshed = await db.get(AgentRun, queued.id)
             assert refreshed is not None and refreshed.pending_steering_messages == []
+            assert refreshed.checkpoint_id is not None
+            snap = await load_step_snapshot(db, refreshed.checkpoint_id, thread_id=refreshed.thread_id)
+            assert snap is not None
+            persisted_msgs = await load_snapshot_messages(db, snap)
+            assert any(
+                isinstance(m, ModelRequest) and "请优先核查安全条款" in extract_all_text([m]) and (m.metadata or {}).get("is_steering")
+                for m in persisted_msgs
+            )
+            assert any(
+                isinstance(m, ModelRequest) and "补充输出预算建议" in extract_all_text([m]) and (m.metadata or {}).get("is_steering")
+                for m in persisted_msgs
+            )

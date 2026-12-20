@@ -882,9 +882,7 @@ async def ensure_main_thread_idle(
 
     并发边界说明：
     1. 若会话存在正在运行的 shared 共享可写工作区子代理，拒绝主运行启动以避免共享 /workspace 写竞争；
-    2. 当 allow_detachable_delegation=True 且唯一活动主运行处于 INTERRUPTED（等待 DELEGATION 中断）时放行，
-       由写事务内的 detach_delegation_for_new_main_run 在 advisory lock 下原子将其子代理升级为 background 并收尾旧主运行；
-    3. 其余活动主运行（RUNNING/QUEUED/等待人工审批或提问）一律返回 409 BUSY。
+    2. 任何活动主运行（RUNNING/QUEUED/INTERRUPTED）一律返回 409 BUSY（会话发消息接口统一按 FIFO 排队）。
     """
     active_shared_child = await db.scalar(
         select(AgentRun.id)

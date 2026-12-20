@@ -39,7 +39,6 @@ CANCELLED_CONTEXT_NOTE = (
     "取消不撤销已发生的操作；涉及外部写入时先核实结果，结果未确认时不得重做。"
     "用户随后要求继续或追问时，结合原提问与上述正文衔接；没有生成文件不等于没有对话上下文。]"
 )
-_DETACHED_TOOL_NOTE = "[本轮委派的子代理已转为后台异步继续执行；其最新运行状态与已完成结果会通过会话共享黑板自动同步。]"
 _INTERRUPTED_TOOL_NOTE = "[该工具调用因上一轮运行中止未完成执行；请先核实沙箱或外部状态后再决定后续操作。]"
 _STATE_KEYS = ("active_skill_state", "completion_guard_retries", "liveness_state", "unconfirmed_writes")
 _IMAGE_URL_TOKENS = 1024
@@ -346,9 +345,8 @@ def close_interrupted_messages(
     state: RunState,
     failure_code: str | None = None,
     partial_text: str = "",
-    detached_text: str | None = None,
 ) -> list[ModelMessage]:
-    """闭合异常/取消/转后台终态快照尾部的未完成工具调用并追加简洁收尾说明，保证消息序列严格合法。"""
+    """闭合异常/取消终态快照尾部的未完成工具调用并追加简洁收尾说明，保证消息序列严格合法。"""
     items = list(messages)
     last_human = next((i for i in range(len(items) - 1, -1, -1) if _is_user_request(items[i])), 0)
     last_tc = next((i for i in range(len(items) - 1, last_human - 1, -1) if isinstance((m := items[i]), ModelResponse) and m.tool_calls), None)
@@ -361,10 +359,8 @@ def close_interrupted_messages(
             if tc.tool_call_id in closed_ids:
                 continue
             name = tc.tool_name or "unknown"
-            part = (
-                ToolReturnPart(tool_name=name, content=_DETACHED_TOOL_NOTE, tool_call_id=tc.tool_call_id, outcome="success")
-                if detached_text is not None
-                else ToolReturnPart(
+            closing_parts.append(
+                ToolReturnPart(
                     tool_name=name,
                     content=_INTERRUPTED_TOOL_NOTE,
                     tool_call_id=tc.tool_call_id,
@@ -372,13 +368,8 @@ def close_interrupted_messages(
                     metadata={"is_error": True},
                 )
             )
-            closing_parts.append(part)
     if closing_parts:
         items.append(ModelRequest(parts=closing_parts))
-
-    if detached_text is not None:
-        items.append(ModelResponse(parts=[TextPart(content=detached_text.strip() or "[上一轮委派的子代理已转为后台继续执行，最新进展见会话共享黑板。]")]))
-        return items
 
     state_label = state.value if isinstance(state, RunState) else str(state)
     note = (

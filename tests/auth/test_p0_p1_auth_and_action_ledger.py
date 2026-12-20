@@ -80,7 +80,6 @@ from app.services.runtime.attempts import (
 )
 from app.services.runtime.contracts import CursorPhase, RunConflictError, StepCursor
 from app.services.runtime.execution import execute_text_run
-from app.services.runtime.finalization import detach_interrupted_run
 from app.services.runtime.interrupts import resolve_interrupt
 from app.services.runtime.lifecycle import create_run, request_cancel
 from app.services.runtime.recovery import reconcile_checkpoint
@@ -670,7 +669,7 @@ async def test_p1_2_and_p2_8_detach_guards_and_finalize_cancel_deletes_pending_a
     monkeypatch: pytest.MonkeyPatch,
     fake_s3: Any,
 ) -> None:
-    """[P1-2 & P2-8] detach_interrupted_run 拦未决动作、晋升 PENDING 产物并递增 version；finalize_run 取消即作废 PENDING 产物。"""
+    """[P2-8] finalize_run 取消即作废 PENDING 产物（detach_interrupted_run 静默转后台已下线）。"""
     art_settings = ArtifactStorageSettings(s3_bucket="test-p1-2-art", s3_prefix="y-point/artifacts/")
     fake_s3.create_bucket(Bucket=art_settings.s3_bucket)
     settings = AppSettings(artifact=art_settings)
@@ -683,88 +682,7 @@ async def test_p1_2_and_p2_8_detach_guards_and_finalize_cancel_deletes_pending_a
         monkeypatch=monkeypatch,
         sandbox_storage=True,
     ) as env:
-        # 1) detach_interrupted_run 存在未结算动作 -> 必须抛 RunConflictError
-        async with env.sessions.begin() as db:
-            run_d = await create_run(db, 2, input_text="转后台守卫")
-            claimed_d = await claim_run(db, run_d.id, worker_id="w-detach-1", lease_seconds=60)
-            att_d = attempt_from_run(claimed_d)
-            acts_d = await prepare_planned_tool_actions(
-                db,
-                tenant_id=int(claimed_d.tenant_id),
-                run_id=claimed_d.id,
-                committed_step_id="step-detach-1",
-                items=[
-                    PlannedToolActionInput(
-                        step_seq=0,
-                        tool_call_id="tc-d1",
-                        tool_name="write_op",
-                        tool_version="v1",
-                        args_digest="c" * 64,
-                        effect=ToolEffect.WRITE.value,
-                        recovery=RecoveryPolicy.MANUAL.value,
-                    )
-                ],
-            )
-            act_d = acts_d[0]
-            await acquire_action_dispatch(db, act_d.id, attempt=att_d, auth_ref="policy:allowed")
-
-        # 暂存一条 PENDING 生成产物
-        pending_art = await stage_generated_artifact(
-            env.sessions,
-            claimed_d.id,
-            2,
-            claimed_d.lease_token or "",
-            "report.txt",
-            b"pending report",
-            publish_ready=False,
-            replace_pending=True,
-            settings=art_settings,
-        )
-        assert pending_art.state == ArtifactState.PENDING
-
-        async with env.sessions.begin() as db:
-            cur_d = await db.get(AgentRun, claimed_d.id)
-            assert cur_d is not None
-            await transition_run_state(
-                db,
-                cur_d,
-                RunState.INTERRUPTED,
-                now=shanghai_now(naive=True),
-                attempt=att_d,
-                checkpoint_id="cp-detach-1",
-                active_interrupt_kind=InterruptKind.DELEGATION,
-            )
-
-        # 未结算 DISPATCHING 存在 -> detach_interrupted_run 必须拒绝
-        async with env.sessions.begin() as db:
-            with pytest.raises(RunConflictError, match="未结算|未确认"):
-                await detach_interrupted_run(db, claimed_d.id, final_text="已转后台")
-
-        # 结算该动作后 -> detach_interrupted_run 成功、晋升 PENDING 产物为 READY、清空 checkpoint_id 且 version 严格递增
-        async with env.sessions.begin() as db:
-            act_row = await db.get(RunToolAction, act_d.id)
-            assert act_row is not None
-            act_row.state = ToolActionState.SUCCEEDED.value
-            act_row.finished_at = shanghai_now(naive=True)
-            cur_d2 = await db.get(AgentRun, claimed_d.id)
-            assert cur_d2 is not None
-            ver_before = int(cur_d2.version)
-            detached = await detach_interrupted_run(
-                db,
-                claimed_d.id,
-                final_text="已转后台继续",
-                artifact_settings=art_settings,
-            )
-            assert detached.state == RunState.COMPLETED
-            assert detached.checkpoint_id != "cp-detach-1"
-            # transition_run_state (+1) + 清空 checkpoint_id (+1) -> 至少比之前高 2
-            assert int(detached.version) >= ver_before + 2
-
-        async with env.sessions() as db:
-            promoted_art = await db.get(Artifact, pending_art.id)
-            assert promoted_art is not None and promoted_art.state == ArtifactState.READY
-
-        # 2) [P2-8] finalize_run 暂存期间取消胜出 -> 立即将该 Run 的 PENDING 产物置为 DELETED
+        # [P2-8] finalize_run 暂存期间取消胜出 -> 立即将该 Run 的 PENDING 产物置为 DELETED
         async with env.sessions.begin() as db:
             run_c = await create_run(db, 2, input_text="暂存后取消作废产物")
             run_c_id = run_c.id

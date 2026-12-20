@@ -10,13 +10,13 @@ from app.core.custom_exception import CustomException
 from app.core.enums.agent import AgentDelegationMode, AgentWorkspaceMode
 from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelCapability
-from app.core.enums.run import InterruptKind, InterruptState, RunState, SessionModelReason, SessionSubmissionReason, TaskIntentKind
+from app.core.enums.run import RunState, SessionModelReason, SessionSubmissionReason, TaskIntentKind
 from app.core.settings import ArtifactStorageSettings, McpSettings, RunRuntimeSettings
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
-from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage, RunInterrupt
+from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage
 from app.models.session import AgentSession, SessionInboxEvent
 from app.schemas.agent_session import CanonicalTaskIntent, SessionRunCreateIn
 from app.schemas.task_list import (
@@ -57,12 +57,10 @@ from app.services.runtime.lifecycle import (
     RunConflictError,
     SubmissionLookupStatus,
     create_run,
-    get_event_seq,
     lookup_run_by_request_key,
 )
 from app.services.runtime.queries import load_run_user_message_and_attachments
-from app.services.runtime.streaming.bus import notify_run_event, notify_worker_wakeup
-from app.services.sessions.delegation import detach_delegation_for_new_main_run
+from app.services.runtime.streaming.bus import notify_worker_wakeup
 from app.services.sessions.inbox import (
     INBOX_STATE_CLAIMED,
     INBOX_STATE_DISPATCHED,
@@ -470,7 +468,6 @@ async def create_session_run(
         if has_prior is None:
             session_updates["title"] = _auto_title(body.input_text)
 
-    detached_run_id: str | None = None
     try:
         claim = await db.execute(
             update(AgentSession)
@@ -521,31 +518,8 @@ async def create_session_run(
                 )
             ).all()
         )
-        allow_thread_queue = False
-        if len(active_mains) == 1 and active_mains[0].state == RunState.INTERRUPTED:
-            has_deleg_intr = (
-                await db.scalar(
-                    select(RunInterrupt.id)
-                    .where(
-                        RunInterrupt.run_id == active_mains[0].id,
-                        RunInterrupt.kind == InterruptKind.DELEGATION,
-                        RunInterrupt.state == InterruptState.PENDING,
-                        RunInterrupt.is_deleted == 0,
-                    )
-                    .limit(1)
-                )
-            ) is not None
-            if has_deleg_intr:
-                try:
-                    detached = await detach_delegation_for_new_main_run(db, session)
-                    if detached is not None:
-                        detached_run_id = detached.id
-                except RunConflictError:
-                    allow_thread_queue = True
-            else:
-                allow_thread_queue = True
-        elif active_mains:
-            allow_thread_queue = True
+        # 存在任何未终态主运行（含 INTERRUPTED）一律按 FIFO 排队，不再静默将子代理拆到后台
+        allow_thread_queue = bool(active_mains)
 
         canonical_intent = body.canonical_task_intent()
         run = await create_run(
@@ -638,9 +612,6 @@ async def create_session_run(
             await touch_project_activity(db, project.id, owner_id)
         if commit:
             await db.commit()
-            if detached_run_id is not None:
-                detached_seq = await get_event_seq(db, detached_run_id)
-                await notify_run_event(detached_run_id, detached_seq, terminal=True, redis_enabled=redis_enabled)
             await notify_worker_wakeup("session_run_created", redis_enabled=redis_enabled)
         else:
             await db.flush()

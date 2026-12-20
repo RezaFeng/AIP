@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
 from types import EllipsisType
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from sqlalchemy import and_, exists, or_, select, update
@@ -917,24 +917,77 @@ async def acknowledge_cancel(db: AsyncSession, run_id: str, attempt: AttemptRef)
     return await transition_run_state(db, run, RunState.CANCELLED, now=await db_shanghai_now(db), attempt=attempt)
 
 
-async def enqueue_run_steering(
+def _normalize_steering_priority(raw: Any) -> Literal["asap", "when_idle"]:
+    if raw is None:
+        return "asap"
+    if raw == "when_idle":
+        return "when_idle"
+    if raw == "asap":
+        return "asap"
+    raise ValueError("引导优先级仅支持 asap 或 when_idle")
+
+
+def _normalize_steering_entry(item: dict[str, Any]) -> dict[str, Any]:
+    """统一读取引导队列条目并兼容缺省 priority 的历史记录（缺省按 asap）。"""
+    normalized = dict(item)
+    normalized["priority"] = "when_idle" if normalized.get("priority") == "when_idle" else "asap"
+    return normalized
+
+
+async def _append_steering_event(
     db: AsyncSession,
-    run_id: str,
+    run: AgentRun,
+    *,
+    action: str,
+    entry: dict[str, object],
+    actor_id: int,
+    sender_name: str | None = None,
+) -> None:
+    seq = await allocate_event_sequences(db, run.id, 1)
+    content = str(entry.get("content") or "")
+    event_details: dict[str, object] = {
+        "version": 1,
+        "action": action,
+        "steering_id": entry["id"],
+        "priority": entry.get("priority", "asap"),
+        "char_count": len(content),
+        "created_at": entry.get("created_at"),
+        "sender_user_id": actor_id,
+    }
+    if sender_name:
+        event_details["sender_name"] = sender_name[:128]
+    db.add(
+        AgentRunEvent(
+            run_id=run.id,
+            sequence=seq,
+            protocol_version=1,
+            event_type=RunEventType.USER_STEERING,
+            state=run.state,
+            content=content,
+            details=event_details,
+        )
+    )
+    await db.flush()
+    queue_run_notification(db, run.id)
+
+
+async def _enqueue_run_steering_on_run(
+    db: AsyncSession,
+    run: AgentRun,
     owner_id: int,
     content: str,
     *,
     sender_name: str | None = None,
+    priority: Literal["asap", "when_idle"] = "asap",
 ) -> tuple[AgentRun, dict[str, object]]:
-    """向未结束的运行任务追加用户中途引导指令（通过 version 乐观锁防并发丢消息，支持空间多人署名引导）。"""
     cleaned = content.strip() if isinstance(content, str) else ""
     if not cleaned or len(cleaned) > MAX_RUN_INPUT_CHARS:
         raise ValueError(f"引导消息不能为空且不能超过 {MAX_RUN_INPUT_CHARS} 字符")
-    run, decision = await get_accessible_run(db, run_id, owner_id)
-    if not decision.can_steer:
-        raise PermissionError(decision.denial_reason or "当前用户无权向该运行追加引导指令")
+    effective_priority = _normalize_steering_priority(priority)
     entry: dict[str, object] = {
         "id": str(uuid4()),
         "content": cleaned,
+        "priority": effective_priority,
         "created_at": shanghai_now().isoformat(),
         "sender_user_id": owner_id,
     }
@@ -956,36 +1009,208 @@ async def enqueue_run_steering(
         )
         if result.rowcount == 1:
             await db.refresh(run)
-            seq = await allocate_event_sequences(db, run.id, 1)
-            event_details: dict[str, object] = {
-                "version": 1,
-                "steering_id": entry["id"],
-                "char_count": len(cleaned),
-                "created_at": entry["created_at"],
-                "sender_user_id": owner_id,
-            }
-            if sender_name:
-                event_details["sender_name"] = sender_name[:128]
-            db.add(
-                AgentRunEvent(
-                    run_id=run.id,
-                    sequence=seq,
-                    protocol_version=1,
-                    event_type=RunEventType.USER_STEERING,
-                    state=run.state,
-                    content=cleaned,
-                    details=event_details,
-                )
+            await _append_steering_event(
+                db,
+                run,
+                action="enqueue",
+                entry=entry,
+                actor_id=owner_id,
+                sender_name=sender_name,
             )
-            await db.flush()
-            queue_run_notification(db, run.id)
             return run, entry
         await db.refresh(run)
     raise RunConflictError("运行状态持续变化，追加引导指令失败")
 
 
+async def enqueue_run_steering(
+    db: AsyncSession,
+    run_id: str,
+    owner_id: int,
+    content: str,
+    *,
+    sender_name: str | None = None,
+    priority: Literal["asap", "when_idle"] = "asap",
+) -> tuple[AgentRun, dict[str, object]]:
+    """向未结束的运行任务追加用户中途引导指令（通过 version 乐观锁防并发丢消息，支持空间多人署名与优先级）。"""
+    run, decision = await get_accessible_run(db, run_id, owner_id)
+    if not decision.can_steer:
+        raise PermissionError(decision.denial_reason or "当前用户无权向该运行追加引导指令")
+    return await _enqueue_run_steering_on_run(
+        db,
+        run,
+        owner_id,
+        content,
+        sender_name=sender_name,
+        priority=priority,
+    )
+
+
+async def promote_run_steering(
+    db: AsyncSession,
+    run_id: str,
+    owner_id: int,
+    steering_id: str,
+    *,
+    sender_name: str | None = None,
+) -> tuple[AgentRun, dict[str, object]]:
+    """将待注入队列中的引导消息优先级提升为 asap，便于运行在下一节点尽早投递。"""
+    return await update_or_withdraw_run_steering(
+        db,
+        run_id,
+        owner_id,
+        steering_id,
+        priority="asap",
+        sender_name=sender_name,
+        action_label="promote",
+    )
+
+
+async def update_or_withdraw_run_steering(
+    db: AsyncSession,
+    run_id: str,
+    owner_id: int,
+    steering_id: str,
+    *,
+    content: str | None = None,
+    priority: Literal["asap", "when_idle"] | None = None,
+    withdraw: bool = False,
+    sender_name: str | None = None,
+    action_label: str | None = None,
+) -> tuple[AgentRun, dict[str, object]]:
+    """按 CAS 乐观锁原子编辑、升优或撤回尚未消费的待注入引导消息。"""
+    if not withdraw and content is None and priority is None:
+        raise ValueError("必须提供要更新的正文或优先级")
+    cleaned: str | None = None
+    if not withdraw and content is not None:
+        cleaned = content.strip() if isinstance(content, str) else ""
+        if not cleaned or len(cleaned) > MAX_RUN_INPUT_CHARS:
+            raise ValueError(f"引导消息不能为空且不能超过 {MAX_RUN_INPUT_CHARS} 字符")
+    normalized_priority = _normalize_steering_priority(priority) if (not withdraw and priority is not None) else None
+    run, decision = await get_accessible_run(db, run_id, owner_id)
+    if not decision.can_steer:
+        raise PermissionError(decision.denial_reason or "当前用户无权操作该运行的引导指令")
+    effective_action = action_label or ("withdraw" if withdraw else "update")
+    for _ in range(5):
+        if run.state in TERMINAL_STATES or run.state == RunState.CANCEL_REQUESTED:
+            raise RunConflictError("运行已结束或正在取消，无法修改引导指令")
+        existing_queue = list(run.pending_steering_messages or ())
+        target_idx: int | None = None
+        for idx, raw in enumerate(existing_queue):
+            if isinstance(raw, dict) and raw.get("id") == steering_id:
+                target_idx = idx
+                break
+        if target_idx is None:
+            raise RunNotFoundError("引导消息不存在或已被投递消费")
+        current_entry = _normalize_steering_entry(existing_queue[target_idx])
+        if withdraw:
+            updated_queue = [*existing_queue[:target_idx], *existing_queue[target_idx + 1 :]]
+            result_entry: dict[str, object] = dict(current_entry)
+        else:
+            result_entry = dict(current_entry)
+            if cleaned is not None:
+                result_entry["content"] = cleaned
+            if normalized_priority is not None:
+                result_entry["priority"] = normalized_priority
+            updated_queue = [*existing_queue[:target_idx], result_entry, *existing_queue[target_idx + 1 :]]
+        result = await db.execute(
+            update(AgentRun)
+            .where(
+                AgentRun.id == run.id,
+                AgentRun.version == run.version,
+                AgentRun.state == run.state,
+            )
+            .values(pending_steering_messages=updated_queue, version=run.version + 1)
+            .execution_options(synchronize_session=False)
+        )
+        if result.rowcount == 1:
+            await db.refresh(run)
+            await _append_steering_event(
+                db,
+                run,
+                action=effective_action,
+                entry=result_entry,
+                actor_id=owner_id,
+                sender_name=sender_name,
+            )
+            return run, result_entry
+        await db.refresh(run)
+    raise RunConflictError("运行状态持续变化，更新引导指令失败")
+
+
+async def promote_queued_run_to_steering(
+    db: AsyncSession,
+    queued_run_id: str,
+    actor_id: int,
+    *,
+    sender_name: str | None = None,
+) -> tuple[AgentRun, AgentRun, dict[str, object]]:
+    """同事务撤回未开始的 QUEUED 主运行（不触发会话级联取消），并将其文本以 asap 注入当前活跃主运行。"""
+    queued_run, q_decision = await get_accessible_run(db, queued_run_id, actor_id)
+    if not q_decision.can_cancel:
+        raise PermissionError(q_decision.denial_reason or "当前用户无权操作该排队运行")
+    if queued_run.parent_run_id is not None or not is_unstarted_queued_run(queued_run):
+        raise RunConflictError("仅支持将未开始的排队主运行转为立即引导")
+    target_filters = [
+        AgentRun.thread_id == queued_run.thread_id,
+        AgentRun.id != queued_run.id,
+        AgentRun.parent_run_id.is_(None),
+        AgentRun.is_deleted == 0,
+        AgentRun.state.not_in((*TERMINAL_STATES, RunState.CANCEL_REQUESTED)),
+    ]
+    if queued_run.session_id is not None:
+        target_filters.append(AgentRun.session_id == queued_run.session_id)
+    candidates = list(
+        (
+            await db.scalars(
+                select(AgentRun)
+                .where(*target_filters)
+                .order_by(AgentRun.create_time.asc(), AgentRun.id.asc())
+            )
+        ).all()
+    )
+    target_run = next((item for item in candidates if item.active_thread_id == queued_run.thread_id), None)
+    if target_run is None and candidates:
+        target_run = candidates[0]
+    if target_run is None:
+        raise RunConflictError("当前没有正在执行的活跃主运行可供引导注入")
+    _, target_decision = await get_accessible_run(db, target_run.id, actor_id)
+    if not target_decision.can_steer:
+        raise PermissionError(target_decision.denial_reason or "当前用户无权向活跃主运行追加引导指令")
+    user_text = await db.scalar(
+        select(AgentRunMessage.content)
+        .where(
+            AgentRunMessage.run_id == queued_run.id,
+            AgentRunMessage.role == MessageRole.USER,
+            AgentRunMessage.is_deleted == 0,
+        )
+        .order_by(AgentRunMessage.id.asc())
+        .limit(1)
+    )
+    cleaned = user_text.strip() if isinstance(user_text, str) else ""
+    if not cleaned:
+        raise RunConflictError("排队运行缺少可供转交的用户输入正文")
+    now = await db_shanghai_now(db)
+    cancelled = await transition_run_state(
+        db,
+        queued_run,
+        RunState.CANCELLED,
+        now=now,
+        failure_code="promoted_to_steering",
+    )
+    updated_target, entry = await _enqueue_run_steering_on_run(
+        db,
+        target_run,
+        actor_id,
+        cleaned,
+        sender_name=sender_name,
+        priority="asap",
+    )
+    queue_run_notification(db, cancelled.id, terminal=True)
+    return cancelled, updated_target, entry
+
+
 async def peek_run_steering(db: AsyncSession, run_id: str, attempt: AttemptRef) -> list[dict]:
-    """只读查询当前持租约运行上的待注入引导消息（无待办时不触发写事务）。"""
+    """只读查询当前持租约运行上的待注入引导消息（兼容缺省 priority 的历史条目）。"""
     if attempt.run_id != run_id:
         return []
     raw = await db.scalar(
@@ -996,7 +1221,11 @@ async def peek_run_steering(db: AsyncSession, run_id: str, attempt: AttemptRef) 
     )
     if not raw:
         return []
-    return [item for item in raw if isinstance(item, dict) and isinstance(item.get("id"), str) and isinstance(item.get("content"), str)]
+    return [
+        _normalize_steering_entry(item)
+        for item in raw
+        if isinstance(item, dict) and isinstance(item.get("id"), str) and isinstance(item.get("content"), str)
+    ]
 
 
 async def bind_terminal_closed_checkpoint(
