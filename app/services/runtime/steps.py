@@ -87,6 +87,7 @@ from app.core.enums.run import (
     InterruptKind,
     RunExecutionPhase,
     RunState,
+    RunTriggerSource,
     ToolActionState,
     ToolFailureDisposition,
 )
@@ -2240,7 +2241,10 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
                 try:
                     async with deps.sessions.begin() as db:
                         inbox_run = await db.get(AgentRun, cfg.run_id)
-                        if inbox_run is not None:
+                        # REACTIVE_WAKEUP 的首步本身即在投递已按预算打包的唤醒信封，不重复拉取被推迟到下一波的 pending 事件；第 2 步起正常步间直投
+                        if inbox_run is not None and not (
+                            inbox_run.trigger_source == RunTriggerSource.REACTIVE_WAKEUP.value and deps.current_model_step <= 1
+                        ):
                             for provider in inbox_providers:
                                 delivered = await self._invoke_inbox_delivery_provider(
                                     provider,

@@ -413,13 +413,28 @@ async def test_automation_run_auto_archives_without_capacity_failure_and_mount_b
                 source_type=WorkspaceFileSource.USER_UPLOAD,
             )
 
-        # 创建一个带 automation_id 的项目主运行并完成，验证自动归档不受容量上限阻断且标记为 automation_generated
+        # 创建一个带真实 automation_id 的项目主运行并完成，验证自动归档不受容量上限阻断且标记为 automation_generated
+        from app.models.automation import Automation
+
+        auto_rule_id = str(uuid4())
         async with env.sessions.begin() as db:
+            db.add(
+                Automation(
+                    id=auto_rule_id,
+                    owner_id=1,
+                    project_id=pid,
+                    name="定时产出日报",
+                    prompt="定时产出日报",
+                    trigger_type="interval",
+                    trigger_config={"every_minutes": 60},
+                )
+            )
+            await db.flush()
             auto_run = await create_run(
                 db,
                 owner_id=1,
                 project_id=pid,
-                automation_id=str(uuid4()),
+                automation_id=auto_rule_id,
                 agent_id=None,
                 model_id=1,
                 input_text="定时产出日报",
