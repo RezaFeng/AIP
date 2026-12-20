@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
 """可插拔 4A / OIDC 单点登录（SSO）与上游 4A 令牌托管领域服务。"""
 
+import asyncio
 from collections import OrderedDict
 from collections.abc import Mapping
 from datetime import datetime, timedelta
 import json
+import math
 import re
 import secrets
 import time
@@ -18,6 +20,8 @@ from authlib.jose.errors import JoseError
 from authlib.oauth2.rfc7636 import create_s256_code_challenge
 from authlib.oidc.core import CodeIDToken
 import httpx
+from loguru import logger
+from redis.exceptions import RedisError
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -28,6 +32,7 @@ from app.core.enums.common import UserRole
 from app.core.enums.governance import BuiltinRoleCode, TenantMemberStatus
 from app.core.security import ACCESS_TOKEN_SECONDS, make_access_token, utc_now
 from app.core.tenant import system_cross_tenant_scope, tenant_scope
+from app.db.redis_client import get_redis_pool
 from app.models.auth import Admin, ExternalIdentity
 from app.models.base import shanghai_now
 from app.models.tenant import Tenant, TenantMember
@@ -47,6 +52,8 @@ from app.services.auth.tenants import enroll_tenant_member, ensure_default_tenan
 _PLATFORM_IDP_KEY = "platform_4a"
 _PLATFORM_IDP_SECRET_HEADER = "platform_4a_client_secret"
 _STATE_TTL_SECONDS = 600
+_STATE_REDIS_KEY_PREFIX = "ypoint:sso:state:"
+_STATE_REDIS_TIMEOUT_SECONDS = 2.0
 _CONSUMED_STATE_MAX = 4096
 _CONSUMED_STATES: OrderedDict[str, float] = OrderedDict()
 _USERNAME_SANITIZE_RE = re.compile(r"[^a-z0-9_]+")
@@ -70,12 +77,66 @@ def _prune_consumed_states(now_ts: float) -> None:
             break
 
 
-def _consume_state_jti(jti: str, exp_ts: float) -> None:
-    now_ts = time.time()
-    _prune_consumed_states(now_ts)
+def _consume_state_jti_local(jti: str, exp_ts: float, *, now_ts: float | None = None) -> None:
+    current_ts = time.time() if now_ts is None else now_ts
+    _prune_consumed_states(current_ts)
     if jti in _CONSUMED_STATES:
         raise CustomException(status_code=400, error_code="SSO_STATE_REPLAYED", detail="SSO 状态令牌已被使用，请重新发起登录")
     _CONSUMED_STATES[jti] = exp_ts
+    _prune_consumed_states(current_ts)
+
+
+async def _consume_state_jti(
+    jti: str,
+    exp_ts: float,
+    *,
+    redis_enabled: bool | None = None,
+) -> None:
+    """消费一次性 SSO state 随机数：Redis 启用时通过原子 SET NX EX 跨副本防重放，无 Redis 环境保留有界本地字典。"""
+    now_ts = time.time()
+    if redis_enabled is not False:
+        redis = None
+        try:
+            redis = await get_redis_pool()
+        except RuntimeError:
+            if redis_enabled is True:
+                logger.warning("SSO state 防重放已启用 Redis 但连接池未初始化，拒绝放行")
+                raise CustomException(
+                    status_code=503,
+                    error_code="SSO_UNAVAILABLE",
+                    detail="SSO 状态防重放服务暂时不可用，请稍后重试",
+                ) from None
+        if redis is None and redis_enabled is True:
+            logger.warning("SSO state 防重放已启用 Redis 但连接池为空，拒绝放行")
+            raise CustomException(
+                status_code=503,
+                error_code="SSO_UNAVAILABLE",
+                detail="SSO 状态防重放服务暂时不可用，请稍后重试",
+            )
+        if redis is not None:
+            ttl_seconds = max(1, math.ceil(exp_ts - now_ts))
+            redis_key = f"{_STATE_REDIS_KEY_PREFIX}{jti}"
+            try:
+                acquired = await asyncio.wait_for(
+                    redis.set(redis_key, "1", nx=True, ex=ttl_seconds),
+                    timeout=_STATE_REDIS_TIMEOUT_SECONDS,
+                )
+            except (RedisError, TimeoutError, OSError) as exc:
+                logger.warning("SSO state Redis 原子消费失败，拒绝放行 error_type={}", type(exc).__name__)
+                raise CustomException(
+                    status_code=503,
+                    error_code="SSO_UNAVAILABLE",
+                    detail="SSO 状态防重放服务暂时不可用，请稍后重试",
+                ) from None
+            if not acquired:
+                raise CustomException(
+                    status_code=400,
+                    error_code="SSO_STATE_REPLAYED",
+                    detail="SSO 状态令牌已被使用，请重新发起登录",
+                )
+            return
+
+    _consume_state_jti_local(jti, exp_ts, now_ts=now_ts)
 
 
 def _seal_sso_state(payload: dict[str, Any]) -> str:
@@ -86,7 +147,7 @@ def _seal_sso_state(payload: dict[str, Any]) -> str:
     return token
 
 
-def _unseal_sso_state(state: str) -> dict[str, Any]:
+async def _unseal_sso_state(state: str, *, redis_enabled: bool | None = None) -> dict[str, Any]:
     try:
         raw, _ = decrypt_credentials(state)
         if not raw:
@@ -101,7 +162,7 @@ def _unseal_sso_state(state: str) -> dict[str, Any]:
     jti = data.get("jti")
     if not isinstance(exp, (int, float)) or exp <= time.time() or not isinstance(jti, str) or not jti:
         raise CustomException(status_code=400, error_code="SSO_STATE_EXPIRED", detail="SSO 登录状态已过期，请重新发起登录")
-    _consume_state_jti(jti, float(exp))
+    await _consume_state_jti(jti, float(exp), redis_enabled=redis_enabled)
     return data
 
 
@@ -589,9 +650,10 @@ async def complete_sso_callback(
     body: SsoCallbackIn,
     *,
     http_client: httpx.AsyncClient | None = None,
+    redis_enabled: bool | None = None,
 ) -> SsoCallbackOut:
     """完成 OIDC/4A 回调：校验 state/PKCE/nonce/ID Token，执行账号防接管绑定并签发会话令牌。"""
-    state_data = _unseal_sso_state(body.state)
+    state_data = await _unseal_sso_state(body.state, redis_enabled=redis_enabled)
     expected_redirect_uri = str(state_data["redirect_uri"])
     if body.redirect_uri and body.redirect_uri.strip() != expected_redirect_uri:
         raise CustomException(status_code=400, error_code="INVALID_REDIRECT_URI", detail="回调地址与授权阶段不一致")

@@ -7,6 +7,7 @@ from typing import Any
 from ag_ui.encoder import EventEncoder
 from fastapi import Request
 from fastapi.responses import StreamingResponse
+from loguru import logger
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -639,15 +640,27 @@ async def build_run_stream(
     pg_poll_interval_seconds: float = SSE_PG_FALLBACK_POLL_SECONDS,
 ) -> StreamingResponse:
     run = await get_authorized_run(db, run_id, actor.id)
+    parsed_last_event_seq: int | None = None
     if last_event_id is not None:
         prefix, separator, value = last_event_id.rpartition(":")
         if separator != ":" or prefix != run_id or not value.isdecimal() or len(value) > 20:
             raise CustomException(status_code=400, custom_code=10006, detail="无效的 Last-Event-ID")
-        after = max(after, int(value))
+        parsed_last_event_seq = int(value)
     current_ag_ui_seq = max(
         await max_ag_ui_seq(db, run_id),
         await buffered_tail_seq(run_id, redis_enabled=redis_enabled),
     )
+    if parsed_last_event_seq is not None:
+        if parsed_last_event_seq > current_ag_ui_seq:
+            logger.warning(
+                "SSE Last-Event-ID 游标越界，钳制回退至权威尾部继续追赶 run_id={} last_event_seq={} authoritative_seq={}",
+                run_id,
+                parsed_last_event_seq,
+                current_ag_ui_seq,
+            )
+            after = min(max(after, parsed_last_event_seq), current_ag_ui_seq)
+        else:
+            after = max(after, parsed_last_event_seq)
     if after > current_ag_ui_seq:
         raise CustomException(status_code=400, custom_code=10006, detail="AG-UI 游标超过当前运行事件数")
     current_raw_seq = await get_event_seq(db, run_id)

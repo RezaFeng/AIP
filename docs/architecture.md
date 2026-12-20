@@ -71,7 +71,7 @@ Y-Point 的 API 和 Worker 独立运行。外部前端 `nashu-aip` 和其他客�
 
 ### 迁移升级链与可执行校验
 
-真实升级链由 `migrations/versions/001_initial.py` 顺序推进至 `migrations/versions/019_webhook_payload_digest_and_root_budget.py`，结构、RLS 与往返升降级由可执行门禁持续验证，不依赖手工计数：
+真实升级链由 `migrations/versions/001_initial.py` 顺序推进至 `migrations/versions/020_enterprise_long_task_governance.py`，结构、RLS 与往返升降级由可执行门禁持续验证，不依赖手工计数：
 
 - `uv run alembic heads` / `uv run alembic check`
 - `uv run pytest -q tests/db/test_migration_upgrades_and_pg_rls.py`
@@ -94,7 +94,7 @@ Y-Point 的 API 和 Worker 独立运行。外部前端 `nashu-aip` 和其他客�
 | 跨会话工作区任务投递（`ws_task_notify:`） | `app/services/sessions/workspace_tasks.py`（`LEGACY_WORKSPACE_TASK_DELIVERY_COMPAT_ENABLED = True`）：新派发一律写入 `AgentRun.delivery_target_session_id` 与初始事件 `origin_cancel_epoch`；升级窗口单向兼容历史 `request_key LIKE 'ws_task_notify:<session_uuid>:%'` | 仅在目标会话 UUID 合法、同租户且归属同空间/项目、且 `cancel_epoch` 未推进时投递；格式非法、跨租户/越域或已取消代次一律 fail-closed 跳过投递 | `SELECT count(*) FROM yp_agent_run WHERE is_deleted = 0 AND parent_run_id IS NULL AND delivery_target_session_id IS NULL AND request_key LIKE 'ws_task_notify:%' AND state NOT IN ('completed','failed','cancelled','timed_out')` 为 `0` |
 | AG-UI 事件回放 | `app/services/runtime/streaming/ag_ui.py`：新写一律落盘连续 `ag_ui_seq`；保留 `ag_ui_seq IS NULL` 单向历史读取 | 重连游标越界或帧序列缺失时回退数据库权威重放，绝不跳过已提交事件 | `SELECT count(*) FROM yp_agent_run_event WHERE ag_ui_seq IS NULL` 为 `0` |
 | 沙箱工作区迁移 | `app/services/sandbox/lifecycle.py`（`SandboxSessionManager`）：持久化工作区卷按代次与节点亲和激活，保留旧 S3 休眠快照一次性迁入持久卷 | 节点亲和或卷代次校验不通过时拒绝跨节点复用旧目录 | `SELECT count(*) FROM yp_sandbox_lease WHERE snapshot_storage_key IS NOT NULL AND workspace_node_id IS NOT NULL` 为 `0` |
-| Worker 隔离目录与探针 | `app/worker.py`（`read_worker_health_marker`）：新写统一 JSON 健康标记，保留单行旧 UUID 健康文本单向读取 | 解析失败或心跳超时按不健康处理并阻断就绪探针 | 待全量 Worker 副本完成滚动重启为 JSON 标记后即可移除旧文本读取分支 |
+| Worker 隔离目录与探针 | `app/core/settings.py`（`read_worker_health_marker`）：新写统一 JSON 健康标记，保留单行旧 UUID 健康文本单向读取 | 解析失败或心跳超时按不健康处理并阻断就绪探针 | 待全量 Worker 副本完成滚动重启为 JSON 标记后即可移除旧文本读取分支 |
 
 ### 外部前端联动追踪项（`nashu-aip`）
 
