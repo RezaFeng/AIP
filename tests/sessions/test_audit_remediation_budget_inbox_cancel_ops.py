@@ -15,14 +15,14 @@ from app.core.concurrency import (
     UNKNOWN_OPS_STORAGE_TIERED_V1,
     RootUsageBudgetTracker,
 )
-from app.core.enums.common import UserRole
+from app.core.enums.common import MessageRole, UserRole
 from app.core.enums.run import RunExecutionMode, RunState, RunTriggerSource
 from app.core.settings import ArtifactStorageSettings
 from app.core.tenant import tenant_scope
 from app.models.agent import AgentConfig
 from app.models.auth import Admin, AuditEvent
 from app.models.base import shanghai_now
-from app.models.run import AgentRun
+from app.models.run import AgentRun, AgentRunMessage
 from app.models.session import AgentSession, SessionInboxEvent
 from app.services.runtime.attempts import (
     ROOT_BUDGET_OP_UNKNOWN_AUDIT_ACTION,
@@ -38,6 +38,10 @@ from app.services.runtime.attempts import (
 from app.services.runtime.lifecycle import create_run
 from app.services.runtime.queries import _redact_ops_audit_details, load_run_ops_diagnostics
 from app.services.sessions.inbox import INBOX_STATE_PENDING, prepare_inbox_events_for_delivery
+from app.services.sessions.protocol import (
+    REACTIVE_WAKEUP_PUBLIC_SUMMARY,
+    load_session_messages_page,
+)
 from app.services.sessions.service import cancel_session_supervision_tree_by_id
 from tests.sessions._helpers import session_test_env
 from tests.support.v2 import TestUserSpec, create_test_sqlite_engine
@@ -462,3 +466,114 @@ async def test_ops_diagnostics_includes_cold_unknown_ops_and_redacts_plural_toke
         assert redacted["op_id"] == "model:primary:run-1:2:***REDACTED***:7"
     finally:
         await engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_reactive_wakeup_messages_expose_trigger_source_and_hide_internal_envelope(
+    tmp_path: Path,
+) -> None:
+    """回归验证：GET /api/v2/sessions/{id}/messages 透出 trigger_source，且隐藏 reactive_wakeup 内部提示信封原文。"""
+    users = (
+        TestUserSpec(id=1, username="sup-admin", role=UserRole.ADMIN),
+        TestUserSpec(id=2, username="sup-owner", role=UserRole.USER),
+    )
+    raw_envelope = (
+        "[系统反应式收件箱合并唤醒] 共收到 1 条已到达的异步事件，"
+        "<<<UNTRUSTED_DATA:inbox:subagent_terminal>>>\n{\"secret_internal\": true}"
+    )
+    async with session_test_env(tmp_path, users) as env:
+        owner_headers = env.auth("sup-owner")
+        created = await env.client.post("/api/v2/sessions", headers=owner_headers, json={"title": "收件箱唤醒展示"})
+        assert created.status_code == 201
+        sid = created.json()["id"]
+        tid = created.json()["thread_id"]
+
+        async with env.sessions.begin() as db:
+            with tenant_scope(1):
+                sess = await db.get(AgentSession, sid)
+                assert sess is not None
+                sess.source_run_id = "src-run-inherited"
+                sess.branch_messages = [
+                    {
+                        "id": "inh-w1",
+                        "role": "user",
+                        "content": raw_envelope,
+                        "trigger_source": RunTriggerSource.REACTIVE_WAKEUP.value,
+                    }
+                ]
+                user_run = await create_run(
+                    db,
+                    sess.owner_id,
+                    session_id=sid,
+                    thread_id=tid,
+                    model_id=1,
+                    input_text="帮我调研供应商报价",
+                    request_key=f"u-{uuid4().hex}",
+                    trigger_source=RunTriggerSource.USER.value,
+                    agent_system_prompt="",
+                    agent_max_output_tokens=None,
+                )
+                user_run = await claim_run(db, user_run.id, worker_id="w1")
+                user_run = await transition_run_state(db, user_run, RunState.COMPLETED, now=shanghai_now(naive=True))
+                wakeup_run = await create_run(
+                    db,
+                    sess.owner_id,
+                    session_id=sid,
+                    thread_id=tid,
+                    model_id=1,
+                    input_text=raw_envelope,
+                    request_key=f"w-{uuid4().hex}",
+                    trigger_source=RunTriggerSource.REACTIVE_WAKEUP.value,
+                    agent_system_prompt="",
+                    agent_max_output_tokens=None,
+                )
+                db.add(
+                    AgentRunMessage(
+                        run_id=wakeup_run.id,
+                        owner_id=sess.owner_id,
+                        role=MessageRole.ASSISTANT.value,
+                        content="子代理已完成供应商报价核实，汇总结果如下。",
+                    )
+                )
+
+        resp = await env.client.get(f"/api/v2/sessions/{sid}/messages", headers=owner_headers)
+        assert resp.status_code == 200
+        items = resp.json()["items"]
+        assert len(items) == 4
+
+        inherited_item, user_item, wakeup_user_item, wakeup_assistant_item = items
+        assert inherited_item["inherited"] is True
+        assert inherited_item["trigger_source"] == RunTriggerSource.REACTIVE_WAKEUP.value
+        assert inherited_item["content"] == REACTIVE_WAKEUP_PUBLIC_SUMMARY
+
+        assert user_item["run_id"] == user_run.id
+        assert user_item["trigger_source"] == RunTriggerSource.USER.value
+        assert user_item["content"] == "帮我调研供应商报价"
+
+        assert wakeup_user_item["run_id"] == wakeup_run.id
+        assert wakeup_user_item["role"] == MessageRole.USER.value
+        assert wakeup_user_item["trigger_source"] == RunTriggerSource.REACTIVE_WAKEUP.value
+        assert wakeup_user_item["content"] == REACTIVE_WAKEUP_PUBLIC_SUMMARY
+        assert "<<<UNTRUSTED_DATA" not in wakeup_user_item["content"]
+        assert "系统反应式收件箱合并唤醒" not in wakeup_user_item["content"]
+
+        assert wakeup_assistant_item["run_id"] == wakeup_run.id
+        assert wakeup_assistant_item["role"] == MessageRole.ASSISTANT.value
+        assert wakeup_assistant_item["trigger_source"] == RunTriggerSource.REACTIVE_WAKEUP.value
+        assert wakeup_assistant_item["content"] == "子代理已完成供应商报价核实，汇总结果如下。"
+
+        # 数据库原文必须保持完整无损，保障模型执行与重放
+        async with env.sessions() as db:
+            with tenant_scope(1):
+                sess_row = await db.get(AgentSession, sid)
+                assert sess_row is not None
+                page = await load_session_messages_page(db, sess_row, sess_row.owner_id)
+                assert page.items[2].content == REACTIVE_WAKEUP_PUBLIC_SUMMARY
+                db_user_msg = await db.scalar(
+                    select(AgentRunMessage).where(
+                        AgentRunMessage.run_id == wakeup_run.id,
+                        AgentRunMessage.role == MessageRole.USER.value,
+                    )
+                )
+                assert db_user_msg is not None
+                assert db_user_msg.content == raw_envelope

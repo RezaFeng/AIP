@@ -1965,7 +1965,7 @@ async def _load_prior_branch_history(
     cutoff_cond = AgentRunMessage.id <= cutoff_message_id if include_cutoff else AgentRunMessage.id < cutoff_message_id
     run_rows = (
         await db.execute(
-            select(AgentRun.id, AgentRun.state)
+            select(AgentRun.id, AgentRun.state, AgentRun.trigger_source)
             .join(AgentRunMessage, AgentRunMessage.run_id == AgentRun.id)
             .where(
                 AgentRun.session_id == source.id,
@@ -1985,6 +1985,7 @@ async def _load_prior_branch_history(
     if require_completed and any(row.state != RunState.COMPLETED for row in run_rows):
         raise branch_conflict("来源历史包含未完成运行，无法创建分支")
     ids = [row.id for row in run_rows]
+    trigger_by_run = {row.id: row.trigger_source for row in run_rows}
     history = list(inherited)
     if ids:
         msg_rows = list(
@@ -1999,13 +2000,14 @@ async def _load_prior_branch_history(
             )
         )
         for row in msg_rows:
-            history.append(
-                {
-                    "id": str(uuid4()),
-                    "role": row.role,
-                    "content": row.content,
-                }
-            )
+            entry: dict[str, str] = {
+                "id": str(uuid4()),
+                "role": row.role,
+                "content": row.content,
+            }
+            if trigger_by_run.get(row.run_id):
+                entry["trigger_source"] = str(trigger_by_run[row.run_id])
+            history.append(entry)
     return history
 
 

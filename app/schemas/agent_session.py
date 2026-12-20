@@ -490,6 +490,11 @@ class SessionMessageOut(BaseModel):
     id: str = Field(description="消息游标标识（数字 ID 字符串或继承消息 ID）", examples=["12"])
     run_id: str | None = Field(default=None, description="所属运行 ID；继承分支消息为空", examples=["550e8400-e29b-41d4-a716-446655440000"])
     inherited: bool = Field(default=False, description="是否为从父会话继承的历史消息", examples=[False])
+    trigger_source: RunTriggerSource | None = Field(
+        default=None,
+        description="消息所属运行的触发来源（如 user / reactive_wakeup / handoff）；历史继承消息可能为空",
+        examples=[RunTriggerSource.USER, RunTriggerSource.REACTIVE_WAKEUP, None],
+    )
     agent_id: int | None = Field(default=None, description="该消息所属运行实际执行的智能体 ID", examples=[2, None])
     agent_name: str | None = Field(default=None, description="该消息所属运行实际执行的智能体展示名称", examples=["法务审查专家", None])
     handoff_from_run_id: str | None = Field(

@@ -500,6 +500,21 @@ async def load_subagent_thread_detail(
     )
 
 
+REACTIVE_WAKEUP_PUBLIC_SUMMARY = "后台任务有新进展，系统已自动唤醒继续汇总。"
+
+
+def public_session_message_content(
+    *,
+    role: MessageRole | str,
+    content: str,
+    trigger_source: str | None,
+) -> str:
+    """对外公开会话消息边界收敛内部触发信封，避免向前端透出模型提示词、不可信数据边界与原始 JSON。"""
+    if role == MessageRole.USER and trigger_source == RunTriggerSource.REACTIVE_WAKEUP.value:
+        return REACTIVE_WAKEUP_PUBLIC_SUMMARY
+    return content
+
+
 async def load_session_message_details(
     db: AsyncSession,
     session_id: str,
@@ -542,6 +557,7 @@ async def load_session_message_details(
             select(
                 AgentRun.id,
                 AgentRun.agent_id,
+                AgentRun.trigger_source,
                 AgentRun.handoff_from_run_id,
                 AgentRun.handoff_reason,
                 AgentRun.model_id,
@@ -587,11 +603,17 @@ async def load_session_message_details(
     result = {}
     for item in messages:
         label = model_labels.get(item.run_id)
+        trigger_source_val = label.trigger_source if label and label.trigger_source else None
         data = SessionMessageOut(
             id=str(item.id),
             run_id=item.run_id,
+            trigger_source=RunTriggerSource(trigger_source_val) if trigger_source_val else None,
             role=MessageRole(item.role),
-            content=item.content,
+            content=public_session_message_content(
+                role=item.role,
+                content=item.content,
+                trigger_source=trigger_source_val,
+            ),
             created_at=item.create_time,
             run_started_at=label.started_at if label else None,
             run_finished_at=label.finished_at if label else None,
@@ -682,13 +704,20 @@ async def load_session_messages_page(
             role_val = inherited.get("role")
             if role_val not in (MessageRole.USER, MessageRole.ASSISTANT):
                 continue
+            raw_trigger = inherited.get("trigger_source")
+            trig_enum = RunTriggerSource(raw_trigger) if isinstance(raw_trigger, str) and raw_trigger else None
             items.append(
                 SessionMessageOut(
                     id=str(inherited.get("id") or ""),
                     run_id=None,
                     inherited=True,
+                    trigger_source=trig_enum,
                     role=MessageRole(role_val),
-                    content=str(inherited.get("content") or ""),
+                    content=public_session_message_content(
+                        role=role_val,
+                        content=str(inherited.get("content") or ""),
+                        trigger_source=trig_enum.value if trig_enum is not None else None,
+                    ),
                 )
             )
     for row in page_rows:
@@ -697,7 +726,11 @@ async def load_session_messages_page(
         extra["id"] = str(row.id)
         extra["run_id"] = row.run_id
         extra["role"] = MessageRole(row.role)
-        extra["content"] = row.content
+        extra["content"] = public_session_message_content(
+            role=row.role,
+            content=row.content,
+            trigger_source=extra.get("trigger_source"),
+        )
         extra["created_at"] = row.create_time
         items.append(SessionMessageOut.model_validate(extra))
 
