@@ -359,6 +359,14 @@ class LocalBwrapComputeInstance:
     async def inspect(self) -> ComputeInstanceStatus:
         alive = not self._destroyed and await asyncio.to_thread(self._state.root_dir.is_dir)
         ident = self._state.provisioning_identity
+        plan = self._state.mount_plan
+        proven_cpus = float(plan.resource_spec.cpus) if plan is not None else None
+        proven_mem = int(plan.resource_spec.memory_mib) if plan is not None else None
+        proven_skills = (
+            tuple(sorted((f"skill_mount:{m.name}", m.content_hash) for m in plan.skill_mounts))
+            if plan is not None
+            else None
+        )
         return ComputeInstanceStatus(
             instance_id=self.instance_id,
             backend_name="bwrap",
@@ -368,6 +376,9 @@ class LocalBwrapComputeInstance:
             provisioning_generation=ident.generation if ident is not None else None,
             creation_marker=ident.creation_marker if ident is not None else None,
             has_persistent_workspace=self._state.has_persistent_workspace,
+            cpus=proven_cpus,
+            memory_mib=proven_mem,
+            skill_mount_hashes=proven_skills,
         )
 
     async def destroy(self) -> None:

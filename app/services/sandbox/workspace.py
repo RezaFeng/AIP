@@ -2322,6 +2322,7 @@ class SandboxWorkspaceBackend(
         self,
         *,
         extra_constraints: SandboxExecutionConstraints | None = None,
+        require_verified_contract: bool = False,
     ) -> ManagedSandboxHandle:
         await self._ensure_scope_resolved()
         eff_constraints = self._effective_execution_constraints(extra_constraints)
@@ -2360,6 +2361,12 @@ class SandboxWorkspaceBackend(
                 if not eff_cs.enable_network_deny_policy
                 else await check_compute_network_deny_satisfied(handle.compute)
             )
+            enforce_verified = bool(
+                require_verified_contract
+                or extra_constraints is not None
+                or self._runtime_constraints_provider is not None
+                or isinstance(self._manager, SandboxSessionManager)
+            )
             contract_ok = (
                 cached_contract.is_reusable_for(
                     required_contract,
@@ -2368,7 +2375,7 @@ class SandboxWorkspaceBackend(
                     check_skill_mounts=False,
                 )
                 if cached_contract is not None
-                else True
+                else (not enforce_verified)
             )
             if contract_ok and cached_net_ok:
                 return handle
@@ -3003,7 +3010,7 @@ class SandboxWorkspaceBackend(
         if eff_constraints.timeout_seconds is not None and eff_constraints.timeout_seconds > 0:
             max_timeout = min(max_timeout, int(eff_constraints.timeout_seconds))
         eff_timeout = min(max(1, int(timeout)), max_timeout) if timeout is not None else max_timeout
-        handle = await self._acquire_handle(extra_constraints=eff_constraints)
+        handle = await self._acquire_handle(extra_constraints=eff_constraints, require_verified_contract=True)
         try:
             res = await handle.compute.execute(
                 ComputeExecRequest(

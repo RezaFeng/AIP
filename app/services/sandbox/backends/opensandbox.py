@@ -417,6 +417,13 @@ class OpenSandboxComputeInstance:
 
     async def inspect(self) -> ComputeInstanceStatus:
         state: Any = "stopped" if self._destroyed else "running"
+        proven_cpus: float | None = float(self._mount_plan.resource_spec.cpus) if self._mount_plan is not None else None
+        proven_mem: int | None = int(self._mount_plan.resource_spec.memory_mib) if self._mount_plan is not None else None
+        proven_skills: tuple[tuple[str, str], ...] | None = (
+            tuple(sorted((f"skill_mount:{m.name}", m.content_hash) for m in self._mount_plan.skill_mounts))
+            if self._mount_plan is not None
+            else None
+        )
         if not self._destroyed:
             get_info = getattr(self._sandbox, "get_info", None)
             if callable(get_info):
@@ -439,6 +446,9 @@ class OpenSandboxComputeInstance:
             provisioning_generation=ident.generation if ident is not None else None,
             creation_marker=ident.creation_marker if ident is not None else None,
             has_persistent_workspace=self._workspace_dir is not None,
+            cpus=proven_cpus,
+            memory_mib=proven_mem,
+            skill_mount_hashes=proven_skills,
         )
 
     async def destroy(self) -> None:

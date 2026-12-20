@@ -5,10 +5,12 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import hashlib
 import inspect
+import io
 import os
 from pathlib import Path
 import re
 import stat
+import tarfile
 import tempfile
 import time
 from typing import Any, Literal
@@ -55,6 +57,7 @@ from app.services.sandbox.compute import (
 )
 from app.services.sandbox.mounts import (
     MAX_WORKSPACE_BYTES,
+    MAX_WORKSPACE_FILES,
     BackendCapabilities,
     MountPlan,
     ProvisionedSandboxContract,
@@ -73,6 +76,7 @@ from app.services.sandbox.mounts import (
     resolve_mount_plan,
     scope_workspace_subpath,
     validate_mount_plan_against_capabilities,
+    validate_sandbox_relpath,
 )
 from app.services.sandbox.storage import (
     MergeJournalRecoveryResult,
@@ -137,6 +141,94 @@ def _snapshot_file_size_sync(path: Path) -> int:
         return 0
 
 
+@dataclass(slots=True)
+class _VerifiedRebuildWorkspaceExport:
+    """安全重建前完成 tar/SHA-256 完整性校验的工作区导出快照与逐文件摘要清单。"""
+
+    archive_file: Path | None = None
+    archive_bytes: bytes | None = None
+    archive_sha256: str = ""
+    archive_size: int = 0
+    file_manifest: dict[str, tuple[str, int]] = field(default_factory=dict)
+
+    @property
+    def has_archive(self) -> bool:
+        return self.archive_file is not None or bool(self.archive_bytes)
+
+
+def _inspect_tar_stream_manifest_sync(
+    archive: tarfile.TarFile,
+    *,
+    max_bytes: int,
+    max_files: int,
+) -> dict[str, tuple[str, int]]:
+    file_manifest: dict[str, tuple[str, int]] = {}
+    count = 0
+    total = 0
+    for member in archive:
+        if member.isdir():
+            continue
+        if not member.isfile() or member.issym() or member.islnk():
+            raise ValueError(f"重建快照包含不允许的条目类型：{member.name}")
+        raw_name = member.name
+        while raw_name.startswith("./"):
+            raw_name = raw_name[2:]
+        if not raw_name or raw_name.startswith("/") or raw_name.startswith("\\"):
+            raise ValueError(f"重建快照路径非法：{member.name}")
+        clean = validate_sandbox_relpath(raw_name)
+        if member.size < 0 or member.size > max_bytes:
+            raise ValueError(f"重建快照文件体积非法：{clean}")
+        count += 1
+        if count > max_files:
+            raise ValueError("重建快照文件数量超过安全上限")
+        stream = archive.extractfile(member)
+        if stream is None:
+            continue
+        file_digest = hashlib.sha256()
+        file_size = 0
+        while True:
+            chunk = stream.read(_SNAPSHOT_STREAM_CHUNK_BYTES)
+            if not chunk:
+                break
+            file_size += len(chunk)
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError("重建快照总字节数超过安全上限")
+            file_digest.update(chunk)
+        if file_size != int(member.size):
+            raise ValueError(f"重建快照文件截断或损坏：{clean}")
+        file_manifest[clean] = (file_digest.hexdigest(), file_size)
+    return file_manifest
+
+
+def _verify_rebuild_tar_file_sync(
+    path: Path,
+    *,
+    max_bytes: int,
+    max_files: int,
+) -> tuple[str, int, dict[str, tuple[str, int]]]:
+    archive_sha, archive_size = _hash_snapshot_file_sync(path)
+    if archive_size <= 0:
+        return "", 0, {}
+    with tarfile.open(path, "r:gz") as archive:
+        manifest = _inspect_tar_stream_manifest_sync(archive, max_bytes=max_bytes, max_files=max_files)
+    return archive_sha, archive_size, manifest
+
+
+def _verify_rebuild_tar_bytes_sync(
+    archive_bytes: bytes,
+    *,
+    max_bytes: int,
+    max_files: int,
+) -> tuple[str, int, dict[str, tuple[str, int]]]:
+    if not archive_bytes:
+        return "", 0, {}
+    archive_sha = hashlib.sha256(archive_bytes).hexdigest()
+    with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as archive:
+        manifest = _inspect_tar_stream_manifest_sync(archive, max_bytes=max_bytes, max_files=max_files)
+    return archive_sha, len(archive_bytes), manifest
+
+
 async def _export_workspace_for_rebuild(storage: WorkspaceStorage) -> tuple[Path | None, bytes | None]:
     export_to_file: Any = getattr(storage, "export_snapshot_tar_to_file", None)
     if callable(export_to_file):
@@ -154,6 +246,134 @@ async def _export_workspace_for_rebuild(storage: WorkspaceStorage) -> tuple[Path
         return None, None
     archive = await storage.export_snapshot_tar()
     return None, archive or None
+
+
+async def _export_and_verify_workspace_for_rebuild(
+    storage: WorkspaceStorage,
+    *,
+    max_bytes: int,
+    max_files: int,
+) -> _VerifiedRebuildWorkspaceExport:
+    """安全重建第 2 步：导出原工作区并执行 tar/SHA-256 完整校验；任何失败均立即抛错且严禁销毁原实例。"""
+    tmp_file: Path | None = None
+    try:
+        tmp_file, archive_bytes = await _export_workspace_for_rebuild(storage)
+        if tmp_file is not None:
+            archive_sha, archive_size, file_manifest = await asyncio.to_thread(
+                _verify_rebuild_tar_file_sync,
+                tmp_file,
+                max_bytes=max_bytes,
+                max_files=max_files,
+            )
+            return _VerifiedRebuildWorkspaceExport(
+                archive_file=tmp_file,
+                archive_bytes=None,
+                archive_sha256=archive_sha,
+                archive_size=archive_size,
+                file_manifest=file_manifest,
+            )
+        if archive_bytes:
+            archive_sha, archive_size, file_manifest = await asyncio.to_thread(
+                _verify_rebuild_tar_bytes_sync,
+                archive_bytes,
+                max_bytes=max_bytes,
+                max_files=max_files,
+            )
+            return _VerifiedRebuildWorkspaceExport(
+                archive_file=None,
+                archive_bytes=archive_bytes,
+                archive_sha256=archive_sha,
+                archive_size=archive_size,
+                file_manifest=file_manifest,
+            )
+        # 导出为空时，必须反向核验原工作区确实无文件，防止静默空导出导致销毁唯一工作区
+        existing_entries = await storage.list_entries("workspace")
+        if existing_entries:
+            raise WorkspaceUnrecoverableError(
+                f"安全重建导出返回空归档但原工作区仍包含 {len(existing_entries)} 个文件，已保留原实例拒绝销毁"
+            )
+        return _VerifiedRebuildWorkspaceExport()
+    except WorkspaceUnrecoverableError:
+        if tmp_file is not None:
+            with suppress(OSError):
+                await asyncio.to_thread(tmp_file.unlink, True)
+        raise
+    except Exception as exc:
+        if tmp_file is not None:
+            with suppress(OSError):
+                await asyncio.to_thread(tmp_file.unlink, True)
+        raise WorkspaceUnrecoverableError(
+            f"安全重建前导出或校验原工作区归档失败（已保留原实例以防数据丢失）：{type(exc).__name__}: {exc}"
+        ) from exc
+
+
+async def _verify_restored_workspace_manifest(
+    storage: WorkspaceStorage,
+    expected_manifest: Mapping[str, tuple[str, int]],
+) -> None:
+    """安全重建第 6 步：核验导入至新实例的工作区逐文件大小与 SHA-256 摘要与导出快照完全一致。"""
+    for rel_path, (expected_sha, expected_size) in sorted(expected_manifest.items()):
+        restored = await storage.read_bytes(rel_path, root="workspace")
+        actual_sha = hashlib.sha256(restored).hexdigest()
+        if len(restored) != expected_size or actual_sha != expected_sha:
+            raise WorkspaceUnrecoverableError(
+                f"重建沙箱恢复工作区文件摘要不一致（拒绝激活空工作区或损坏实例）："
+                f"{rel_path} 期望={expected_sha[:12]}({expected_size}B)，实际={actual_sha[:12]}({len(restored)}B)"
+            )
+
+
+async def _try_derive_verified_contract_from_runtime(
+    compute: ComputeInstance,
+    *,
+    tenant_id: int,
+    owner_id: int,
+    scope_key: str,
+    check_skill_mounts: bool,
+) -> ProvisionedSandboxContract | None:
+    """当历史租约缺少 provisioned_contract_json 时，仅在后端 inspect() 能完整证明真实 CPU/内存/网络/只读/挂载时才构建契约；否则 fail-closed 返回 None。"""
+    inspect_fn = getattr(compute, "inspect", None)
+    if not callable(inspect_fn):
+        return None
+    try:
+        status = await inspect_fn()
+    except Exception:
+        return None
+    if getattr(status, "state", None) != "running":
+        return None
+    cpus = getattr(status, "cpus", None)
+    memory_mib = getattr(status, "memory_mib", None)
+    network_deny = getattr(status, "network_deny", None)
+    workspace_readonly = getattr(status, "workspace_readonly", None)
+    skill_hashes = getattr(status, "skill_mount_hashes", None)
+    if (
+        not isinstance(cpus, (int, float))
+        or isinstance(cpus, bool)
+        or float(cpus) <= 0
+        or not isinstance(memory_mib, int)
+        or isinstance(memory_mib, bool)
+        or memory_mib <= 0
+        or not isinstance(network_deny, bool)
+        or not isinstance(workspace_readonly, bool)
+    ):
+        return None
+    if check_skill_mounts and skill_hashes is None:
+        return None
+    frozen_skills: tuple[tuple[str, str], ...] = ()
+    if skill_hashes is not None:
+        if isinstance(skill_hashes, Mapping):
+            frozen_skills = tuple(sorted((str(k), str(v)) for k, v in skill_hashes.items()))
+        else:
+            frozen_skills = tuple(sorted((str(k), str(v)) for k, v in skill_hashes))
+    return ProvisionedSandboxContract(
+        tenant_id=int(tenant_id),
+        owner_id=int(owner_id),
+        scope_key=str(scope_key),
+        workspace_readonly=workspace_readonly,
+        network_deny=network_deny,
+        cpus=float(cpus),
+        memory_mib=int(memory_mib),
+        skill_mount_hashes=frozen_skills,
+    )
 
 
 async def _export_workspace_snapshot_to_blob(
@@ -1400,9 +1620,12 @@ class SandboxSessionManager:
         )
         max_allowed_cpus = float(active_settings.code_sandbox.platform_max_cpus)
         max_allowed_memory_mib = int(active_settings.code_sandbox.platform_max_memory_mib)
+        max_ws_bytes = max(MAX_WORKSPACE_BYTES, int(active_settings.code_sandbox.workspace_max_bytes))
+        max_ws_files = max(MAX_WORKSPACE_FILES, int(active_settings.code_sandbox.workspace_max_files))
         check_skill_mounts = bool(native_skill_mounts and hydrate)
-        rebuilt_workspace_archive: bytes | None = None
-        rebuilt_workspace_file: Path | None = None
+        rebuild_export = _VerifiedRebuildWorkspaceExport()
+        old_compute_to_destroy: ComputeInstance | None = None
+        old_compute_connected_fresh = False
         force_rebuild = False
 
         try:
@@ -1428,11 +1651,20 @@ class SandboxSessionManager:
                         cached_contract = cached_handle.provisioned_contract or ProvisionedSandboxContract.from_dict(
                             row[2] if isinstance(row[2], Mapping) else None
                         )
+                        if cached_contract is None:
+                            cached_contract = await _try_derive_verified_contract_from_runtime(
+                                cached_handle.compute,
+                                tenant_id=scope.tenant_id,
+                                owner_id=scope.owner_id,
+                                scope_key=scope.scope_key,
+                                check_skill_mounts=check_skill_mounts,
+                            )
                         cached_net_ok = (
                             True
                             if not require_network_deny
                             else await _check_compute_network_deny_satisfied(cached_handle.compute)
                         )
+                        # 历史无契约租约且后端无法证明真实规格时，必须 fail-closed 判定 reusable=False，禁止按默认档推测放行
                         contract_ok = (
                             cached_contract.is_reusable_for(
                                 required_contract,
@@ -1441,11 +1673,12 @@ class SandboxSessionManager:
                                 check_skill_mounts=check_skill_mounts,
                             )
                             if cached_contract is not None
-                            else (not check_skill_mounts or _extract_mounted_skill_hashes(cached_handle.synced_inputs) == desired_mount_hashes)
+                            else False
                         )
                         if not contract_ok or not cached_net_ok:
                             logger.info(
-                                "已缓存沙箱实例不满足当前收紧/升级后的执行契约，执行受控重建 scope={} old_cpus={} max_cpus={} old_mem={} max_mem={} net_ok={}",
+                                "已缓存沙箱实例不满足当前执行契约或缺少可验证契约，进入 8 步安全重建 "
+                                "scope={} old_cpus={} max_cpus={} old_mem={} max_mem={} net_ok={}",
                                 scope.scope_key,
                                 cached_contract.cpus if cached_contract is not None else None,
                                 max_allowed_cpus,
@@ -1453,14 +1686,20 @@ class SandboxSessionManager:
                                 max_allowed_memory_mib,
                                 cached_net_ok,
                             )
+                            # 步骤 1：立即从可用缓存摘除旧实例（隔离撤权，不再接受 execute）
+                            old_handle = self._run_handles.pop(run.id, None)
+                            if self._ephemeral_instances.get(run.id) is cached_handle.compute:
+                                self._ephemeral_instances.pop(run.id, None)
+                            del old_handle
+                            # 步骤 2：非持久卷模式下先导出并做 tar/SHA-256 完整性校验；失败严禁销毁旧实例
                             if not persistent_ws_volumes:
-                                with suppress(Exception):
-                                    rebuilt_workspace_file, rebuilt_workspace_archive = await _export_workspace_for_rebuild(
-                                        cached_handle.storage
-                                    )
-                            with suppress(Exception):
-                                await cached_handle.compute.destroy()
-                            self._run_handles.pop(run.id, None)
+                                rebuild_export = await _export_and_verify_workspace_for_rebuild(
+                                    cached_handle.storage,
+                                    max_bytes=max_ws_bytes,
+                                    max_files=max_ws_files,
+                                )
+                            old_compute_to_destroy = cached_handle.compute
+                            old_compute_connected_fresh = False
                             cached_handle = None
                             force_rebuild = True
                         elif now_mono - cached_handle.last_renewed_at >= LEASE_RENEW_THROTTLE_SECONDS:
@@ -1556,7 +1795,7 @@ class SandboxSessionManager:
                 storage: WorkspaceStorage | None = None
                 active_contract: ProvisionedSandboxContract = required_contract
                 effective_ws_scope = scope.readonly_source_scope_key or scope.scope_key
-                if existing_id and not force_rebuild and rebuilt_workspace_archive is None and rebuilt_workspace_file is None:
+                if existing_id and not force_rebuild and not rebuild_export.has_archive:
                     existing_contract = ProvisionedSandboxContract.from_dict(
                         lease.provisioned_contract_json
                         if lease is not None and isinstance(lease.provisioned_contract_json, Mapping)
@@ -1575,17 +1814,14 @@ class SandboxSessionManager:
                             scope_key=effective_ws_scope,
                             lock_registry=self._path_locks,
                         )
-                        if existing_contract is None:
-                            inst_plan = getattr(compute, "mount_plan", None)
-                            if isinstance(inst_plan, MountPlan) and lease is not None:
-                                existing_contract = ProvisionedSandboxContract.from_mount_plan(
-                                    tenant_id=int(lease.tenant_id),
-                                    owner_id=int(lease.owner_id),
-                                    scope_key=str(lease.scope_key),
-                                    workspace_readonly=bool(inst_plan.workspace_mount.read_only),
-                                    mount_plan=inst_plan,
-                                    skill_mount_hashes=_extract_mounted_skill_hashes(synced_inputs),
-                                )
+                        if existing_contract is None and lease is not None:
+                            existing_contract = await _try_derive_verified_contract_from_runtime(
+                                compute,
+                                tenant_id=int(lease.tenant_id),
+                                owner_id=int(lease.owner_id),
+                                scope_key=str(lease.scope_key),
+                                check_skill_mounts=check_skill_mounts,
+                            )
                         try:
                             reconnect_net_ok = (
                                 True
@@ -1595,6 +1831,7 @@ class SandboxSessionManager:
                         except BaseException:
                             await _release_backend_client(self._backend, compute)
                             raise
+                        # 历史无契约租约且后端无法证明真实 CPU/内存/网络/挂载时，严禁按默认标准档推测放行
                         reconnect_ok = (
                             existing_contract.is_reusable_for(
                                 required_contract,
@@ -1603,17 +1840,11 @@ class SandboxSessionManager:
                                 check_skill_mounts=check_skill_mounts,
                             )
                             if existing_contract is not None
-                            else (
-                                (not check_skill_mounts or _extract_mounted_skill_hashes(synced_inputs) == desired_mount_hashes)
-                                and max_allowed_cpus + 1e-6 >= float(CodeSandboxSettings().cpus)
-                                and max_allowed_memory_mib >= int(CodeSandboxSettings().memory_mib)
-                                and required_contract.cpus <= float(CodeSandboxSettings().cpus) + 1e-6
-                                and required_contract.memory_mib <= int(CodeSandboxSettings().memory_mib)
-                            )
+                            else False
                         )
                         if not reconnect_ok or not reconnect_net_ok:
                             logger.info(
-                                "重连活跃沙箱不满足收紧/升级后的执行契约，执行受控重建 "
+                                "重连活跃沙箱不满足执行契约或缺少可验证契约，进入 8 步安全重建 "
                                 "scope={} lease_id={} old_cpus={} max_cpus={} old_mem={} max_mem={} net_ok={}",
                                 scope.scope_key,
                                 lease.id if lease is not None else None,
@@ -1623,13 +1854,21 @@ class SandboxSessionManager:
                                 max_allowed_memory_mib,
                                 reconnect_net_ok,
                             )
+                            # 步骤 1：隔离撤权（不入缓存、不接受 execute）
+                            self._run_handles.pop(run.id, None)
+                            # 步骤 2：非持久卷模式下先导出并做 tar/SHA-256 完整性校验；失败严禁销毁旧实例
                             if not persistent_ws_volumes:
-                                with suppress(Exception):
-                                    rebuilt_workspace_file, rebuilt_workspace_archive = await _export_workspace_for_rebuild(
-                                        storage
+                                try:
+                                    rebuild_export = await _export_and_verify_workspace_for_rebuild(
+                                        storage,
+                                        max_bytes=max_ws_bytes,
+                                        max_files=max_ws_files,
                                     )
-                            with suppress(Exception):
-                                await compute.destroy()
+                                except BaseException:
+                                    await _release_backend_client(self._backend, compute)
+                                    raise
+                            old_compute_to_destroy = compute
+                            old_compute_connected_fresh = True
                             compute = None
                             storage = None
                         else:
@@ -1658,18 +1897,21 @@ class SandboxSessionManager:
                         (scope.parent_scope_key or (scope.workspace_readonly and scope.readonly_source_scope_key))
                         and not persistent_ws_volumes
                         and not snapshot_key
-                        and rebuilt_workspace_file is None
-                        and not rebuilt_workspace_archive
+                        and not rebuild_export.has_archive
                     ):
                         source_key = scope.parent_scope_key or scope.readonly_source_scope_key
                         if source_key:
-                            rebuilt_workspace_file, rebuilt_workspace_archive = await self._export_parent_workspace_for_fork(
+                            fork_file, fork_bytes = await self._export_parent_workspace_for_fork(
                                 sessions,
                                 parent_scope_key=source_key,
                                 settings=active_settings,
                             )
+                            rebuild_export = _VerifiedRebuildWorkspaceExport(
+                                archive_file=fork_file,
+                                archive_bytes=fork_bytes,
+                            )
 
-                    # 阶段 1：Write-Ahead 硬准入与预写账本（先落盘 PROVISIONING + 单调代次与不可逆归属标记，再在事务外创建容器）
+                    # 步骤 3：Write-Ahead 硬准入与预写账本（先落盘 PROVISIONING + 单调代次与不可逆归属标记，再在事务外创建容器）
                     reserved_lease_id, prov_token, prov_identity = await self._reserve_provisioning_lease(
                         sessions,
                         scope=scope,
@@ -1691,7 +1933,7 @@ class SandboxSessionManager:
                     restored_local_manifest: str | None = None
                     activated = False
                     try:
-                        # 阶段 2：在 DB 事务外按统一 MountPlan + ProvisioningIdentity 创建纯计算实例
+                        # 步骤 4：在 DB 事务外按统一 MountPlan + ProvisioningIdentity 创建新契约计算实例
                         created_compute = await _create_backend_compute(
                             self._backend,
                             mount_plan=effective_mount_plan,
@@ -1704,26 +1946,38 @@ class SandboxSessionManager:
                             scope_key=effective_ws_scope,
                             lock_registry=self._path_locks,
                         )
-                        if rebuilt_workspace_file is not None:
+                        # 步骤 5 & 6：导入已验证归档并核验恢复后逐文件摘要一致
+                        if rebuild_export.archive_file is not None:
                             try:
+                                if rebuild_export.archive_sha256:
+                                    cur_sha, _ = await asyncio.to_thread(_hash_snapshot_file_sync, rebuild_export.archive_file)
+                                    if cur_sha != rebuild_export.archive_sha256:
+                                        raise ValueError("重建临时归档文件校验和失配")
                                 import_from_file: Any = getattr(created_storage, "import_snapshot_tar_from_file", None)
                                 if callable(import_from_file):
-                                    await import_from_file(rebuilt_workspace_file)
+                                    await import_from_file(rebuild_export.archive_file)
                                 else:
-                                    archive_bytes = await asyncio.to_thread(rebuilt_workspace_file.read_bytes)
+                                    archive_bytes = await asyncio.to_thread(rebuild_export.archive_file.read_bytes)
                                     await created_storage.import_snapshot_tar(archive_bytes)
+                                if rebuild_export.file_manifest:
+                                    await _verify_restored_workspace_manifest(created_storage, rebuild_export.file_manifest)
+                            except WorkspaceUnrecoverableError:
+                                raise
                             except Exception as exc:
                                 logger.warning("重建沙箱恢复工作区失败，拒绝激活空工作区 scope={} err={}", scope.scope_key, type(exc).__name__)
                                 raise WorkspaceUnrecoverableError(
                                     f"重建沙箱恢复工作区失败（拒绝激活空工作区）：{type(exc).__name__}"
                                 ) from exc
-                            finally:
-                                with suppress(OSError):
-                                    await asyncio.to_thread(rebuilt_workspace_file.unlink, True)
-                                rebuilt_workspace_file = None
-                        elif rebuilt_workspace_archive:
+                        elif rebuild_export.archive_bytes:
                             try:
-                                await created_storage.import_snapshot_tar(rebuilt_workspace_archive)
+                                if rebuild_export.archive_sha256:
+                                    if hashlib.sha256(rebuild_export.archive_bytes).hexdigest() != rebuild_export.archive_sha256:
+                                        raise ValueError("重建内存归档校验和失配")
+                                await created_storage.import_snapshot_tar(rebuild_export.archive_bytes)
+                                if rebuild_export.file_manifest:
+                                    await _verify_restored_workspace_manifest(created_storage, rebuild_export.file_manifest)
+                            except WorkspaceUnrecoverableError:
+                                raise
                             except Exception as exc:
                                 logger.warning("重建沙箱恢复工作区失败，拒绝激活空工作区 scope={} err={}", scope.scope_key, type(exc).__name__)
                                 raise WorkspaceUnrecoverableError(
@@ -1779,7 +2033,7 @@ class SandboxSessionManager:
                         if require_network_deny:
                             await assert_compute_network_deny_satisfied(created_compute)
 
-                        # 阶段 3：短事务 CAS 激活 PROVISIONING -> ACTIVE（复核同代次、当前 Attempt 与远端实例 ID）
+                        # 步骤 7：短事务 CAS 激活 PROVISIONING -> ACTIVE（复核同代次、当前 Attempt 与远端实例 ID）
                         now = shanghai_now(naive=True)
                         expires_at = now + timedelta(seconds=ttl_seconds)
                         activated = await self._activate_provisioning_lease(
@@ -1806,6 +2060,40 @@ class SandboxSessionManager:
                         lease_id = reserved_lease_id
                     except BaseException:
                         if not activated:
+                            preserved_snap: tuple[str, str, int] | None = None
+                            if (
+                                old_compute_to_destroy is not None
+                                and scope.persistent
+                                and rebuild_export.has_archive
+                                and rebuild_export.archive_sha256
+                                and rebuild_export.archive_size > 0
+                            ):
+                                with suppress(Exception):
+                                    backup_key = uuid4().hex
+                                    if rebuild_export.archive_file is not None and rebuild_export.archive_file.is_file():
+                                        await store_blob(
+                                            backup_key,
+                                            rebuild_export.archive_file,
+                                            namespace=SANDBOX_BLOB_NAMESPACE,
+                                            settings=active_settings.artifact,
+                                        )
+                                        preserved_snap = (
+                                            backup_key,
+                                            rebuild_export.archive_sha256,
+                                            rebuild_export.archive_size,
+                                        )
+                                    elif rebuild_export.archive_bytes:
+                                        await write_bytes_blob(
+                                            backup_key,
+                                            rebuild_export.archive_bytes,
+                                            namespace=SANDBOX_BLOB_NAMESPACE,
+                                            settings=active_settings.artifact,
+                                        )
+                                        preserved_snap = (
+                                            backup_key,
+                                            rebuild_export.archive_sha256,
+                                            rebuild_export.archive_size,
+                                        )
                             with suppress(Exception):
                                 await asyncio.shield(
                                     self._rollback_provisioning_lease(
@@ -1816,9 +2104,17 @@ class SandboxSessionManager:
                                         scope=scope,
                                         compute=created_compute,
                                         settings=active_settings,
+                                        preserved_snapshot=preserved_snap,
                                     )
                                 )
                         raise
+
+                    # 步骤 8：仅在新契约实例 CAS 激活且恢复核验成功后，才安全销毁旧实例
+                    if old_compute_to_destroy is not None:
+                        old_to_kill = old_compute_to_destroy
+                        old_compute_to_destroy = None
+                        with suppress(Exception):
+                            await old_to_kill.destroy()
 
                     # 激活后的收尾清理：严格位于激活事务外，任何清理异常绝不允许回滚或销毁已生效实例
                     if migrated_legacy_snapshot and snapshot_key:
@@ -1890,9 +2186,11 @@ class SandboxSessionManager:
                     )
                 return handle
         finally:
-            if rebuilt_workspace_file is not None:
+            if old_compute_to_destroy is not None and old_compute_connected_fresh:
+                await _release_backend_client(self._backend, old_compute_to_destroy)
+            if rebuild_export.archive_file is not None:
                 with suppress(OSError):
-                    await asyncio.to_thread(rebuilt_workspace_file.unlink, True)
+                    await asyncio.to_thread(rebuild_export.archive_file.unlink, True)
 
     async def _export_parent_workspace_for_fork(
         self,
@@ -2165,6 +2463,7 @@ class SandboxSessionManager:
         scope: SandboxScope,
         compute: ComputeInstance | None,
         settings: AppSettings,
+        preserved_snapshot: tuple[str, str, int] | None = None,
     ) -> None:
         """失败尝试回滚：先短事务核对并更新账本（不持行锁做远端 I/O），再仅销毁可证明由本次代次创建且未合法激活的实例。"""
         persistent_ws_volumes = bool(getattr(self._backend, "supports_persistent_workspace_volumes", False))
@@ -2174,6 +2473,7 @@ class SandboxSessionManager:
 
         ledger_active_sid: str | None = None
         was_legitimately_activated = False
+        snapshot_saved = False
         with system_cross_tenant_scope("sandbox_rollback"):
             async with sessions.begin() as db:
                 lease = await db.scalar(
@@ -2185,6 +2485,12 @@ class SandboxSessionManager:
                         and lease.provisioning_token == prov_token
                         and int(lease.provisioning_generation or 0) == identity.generation
                     ):
+                        if preserved_snapshot is not None:
+                            snap_key, snap_sha, snap_bytes = preserved_snapshot
+                            lease.snapshot_storage_key = snap_key
+                            lease.snapshot_sha256 = snap_sha
+                            lease.snapshot_bytes = int(snap_bytes)
+                            snapshot_saved = True
                         keep_hibernated = scope.persistent and (bool(lease.snapshot_storage_key) or has_local_ws)
                         lease.state = SandboxLeaseState.HIBERNATED if keep_hibernated else SandboxLeaseState.DESTROYED
                         lease.sandbox_id = None
@@ -2205,6 +2511,14 @@ class SandboxSessionManager:
                         ):
                             was_legitimately_activated = True
 
+        if preserved_snapshot is not None and not snapshot_saved:
+            with suppress(Exception):
+                await delete_blob(
+                    preserved_snapshot[0],
+                    namespace=SANDBOX_BLOB_NAMESPACE,
+                    settings=settings.artifact,
+                )
+
         # 严格在数据库事务外执行远端销毁，绝不持行锁做远端 I/O
         if was_legitimately_activated:
             return
@@ -2218,7 +2532,6 @@ class SandboxSessionManager:
         if callable(cleanup_fn):
             with suppress(Exception):
                 await cleanup_fn(identity=identity, active_sandbox_id=ledger_active_sid)
-        del settings
 
     async def _hydrate_handle(
         self,

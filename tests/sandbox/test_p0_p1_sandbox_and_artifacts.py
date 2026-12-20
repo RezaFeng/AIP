@@ -139,10 +139,28 @@ async def test_p0_4_opensandbox_reconnect_hydrates_contract_and_rebuilds_on_tigh
             self.create_kwargs = create_kwargs
             self.killed = False
             self.closed = False
+
+            async def _read_bytes(path: str) -> bytes:
+                if ".yp-out-" in path:
+                    return b'{"ok": true}'
+                return b""
+
+            async def _read_bytes_stream(_path: str, **_kw: Any) -> Any:
+                from app.services.sandbox.mounts import build_safe_tar_gz
+
+                empty_tar = build_safe_tar_gz({})
+
+                async def _gen() -> Any:
+                    yield empty_tar
+
+                return _gen()
+
             self.files = SimpleNamespace(
                 create_directories=AsyncMock(),
                 write_file=AsyncMock(),
-                read_bytes=AsyncMock(return_value=b""),
+                read_bytes=AsyncMock(side_effect=_read_bytes),
+                read_bytes_stream=AsyncMock(side_effect=_read_bytes_stream),
+                search=AsyncMock(return_value=[]),
                 delete_files=AsyncMock(),
             )
             self.commands = SimpleNamespace(

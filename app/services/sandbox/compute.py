@@ -62,6 +62,9 @@ class ComputeInstanceStatus:
     provisioning_generation: int | None = None
     creation_marker: str | None = None
     has_persistent_workspace: bool = False
+    cpus: float | None = None
+    memory_mib: int | None = None
+    skill_mount_hashes: tuple[tuple[str, str], ...] | None = None
 
 
 @runtime_checkable
