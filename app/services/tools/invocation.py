@@ -712,8 +712,10 @@ async def acquire_action_dispatch(
         locked_root=root_run,
     )
     if not budget_ok:
+        rej = budget_tracker.format_action_budget_rejection("工具操作")
         raise RootBudgetExceededError(
-            f"根任务累计操作配额已耗尽（已用/预留/待核对 {budget_tracker.committed_and_reserved}/{budget_tracker.max_total_actions}），拒绝继续派发工具操作"
+            str(rej["message"]),
+            budget_status=str(rej["budget_status"]),
         )
     now = shanghai_now(naive=True)
     values: dict[str, Any] = {
@@ -1767,11 +1769,13 @@ async def _execute_governed_call(
                             auth_ref=dispatch_auth_ref,
                         )
                     except RootBudgetExceededError as exc:
+                        err_status = exc.budget_status
                         root_budget_error_payload = json.dumps(
                             {
                                 "error": "root_budget_exceeded",
+                                "budget_status": err_status,
                                 "message": str(exc),
-                                "retryable": False,
+                                "retryable": (err_status == "temporarily_reserved"),
                             },
                             ensure_ascii=False,
                         )
@@ -1782,7 +1786,11 @@ async def _execute_governed_call(
                             attempt=candidate_attempt,
                             outcome=ToolActionState.FAILED,
                             failure_disposition=ToolFailureDisposition.NOT_SENT,
-                            result_ref={"error": "root_budget_exceeded", "content": root_budget_error_payload},
+                            result_ref={
+                                "error": "root_budget_exceeded",
+                                "budget_status": err_status,
+                                "content": root_budget_error_payload,
+                            },
                         )
                     else:
                         dispatched_attempt = candidate_attempt
@@ -1796,14 +1804,7 @@ async def _execute_governed_call(
                     )
                     if not budget_ok:
                         root_budget_error_payload = json.dumps(
-                            {
-                                "error": "root_budget_exceeded",
-                                "message": (
-                                    f"根任务累计操作配额已耗尽（已用/预留/待核对 "
-                                    f"{budget_tracker.committed_and_reserved}/{budget_tracker.max_total_actions}），拒绝继续派发工具操作"
-                                ),
-                                "retryable": False,
-                            },
+                            budget_tracker.format_action_budget_rejection("工具操作"),
                             ensure_ascii=False,
                         )
                     else:

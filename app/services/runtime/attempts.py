@@ -18,7 +18,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql import ColumnElement, Select
 
 from app.core.concurrency import (
-    DEFAULT_ROOT_MAX_TOTAL_ACTIONS,
+    ACTION_LIMIT_SOURCE_EXPLICIT,
+    ACTION_LIMIT_SOURCE_LEGACY_DEFAULT,
+    ACTION_LIMIT_SOURCE_LEGACY_UNKNOWN,
+    ACTION_LIMIT_SOURCE_UNLIMITED,
     UNKNOWN_OPS_STORAGE_TIERED_V1,
     RootUsageBudgetTracker,
 )
@@ -797,7 +800,6 @@ async def _cleanup_run_in_flight_budget_reservations(
         return
     preview_tracker = RootUsageBudgetTracker.from_dict(
         root_preview.root_budget_state,
-        default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS,
     )
     if (
         not preview_tracker.reserved_by_action
@@ -815,7 +817,6 @@ async def _cleanup_run_in_flight_budget_reservations(
 
     tracker = RootUsageBudgetTracker.from_dict(
         root.root_budget_state,
-        default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS,
     )
     run_actions = list(
         (
@@ -953,13 +954,19 @@ async def initialize_root_budget(
     )
     if root is None:
         raise RunNotFoundError("根运行不存在")
-    default_actions = int(max_total_actions) if max_total_actions is not None else DEFAULT_ROOT_MAX_TOTAL_ACTIONS
+    if max_total_actions is not None and (
+        isinstance(max_total_actions, bool)
+        or not isinstance(max_total_actions, int)
+        or max_total_actions < 1
+    ):
+        raise ValueError("max_total_actions 必须为 None 或正整数")
     tracker = RootUsageBudgetTracker.from_dict(
         root.root_budget_state,
-        default_max_total_actions=default_actions,
+        default_max_total_actions=max_total_actions,
     )
     if max_total_actions is not None:
-        tracker.max_total_actions = max(1, int(max_total_actions))
+        tracker.max_total_actions = int(max_total_actions)
+        tracker.max_total_actions_source = ACTION_LIMIT_SOURCE_EXPLICIT
     if max_model_calls is not None:
         tracker.max_model_calls = max(1, int(max_model_calls))
     if max_total_tokens is not None:
@@ -979,7 +986,7 @@ async def load_root_budget_tracker(db: AsyncSession, *, run_id: str) -> RootUsag
         exists = await db.scalar(select(AgentRun.id).where(AgentRun.id == root_id))
         if exists is None:
             return None
-    return RootUsageBudgetTracker.from_dict(raw, default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS)
+    return RootUsageBudgetTracker.from_dict(raw)
 
 
 async def _lock_run_and_verified_root(
@@ -1120,7 +1127,13 @@ async def reserve_root_budget_action(
     locked_root: AgentRun | None = None,
 ) -> tuple[bool, RootUsageBudgetTracker]:
     """在根运行行锁（PG FOR UPDATE / SQLite CAS）下原子校验并预留根任务操作配额，锁内复核监督根并记录所属 run_id。"""
-    default_max = int(max_total_actions) if max_total_actions is not None else DEFAULT_ROOT_MAX_TOTAL_ACTIONS
+    if max_total_actions is not None and (
+        isinstance(max_total_actions, bool)
+        or not isinstance(max_total_actions, int)
+        or max_total_actions < 1
+    ):
+        raise ValueError("max_total_actions 必须为 None 或正整数")
+    default_max = int(max_total_actions) if max_total_actions is not None else None
     if locked_root is None and _is_sqlite_session(db):
         for _ in range(8):
             root_id = await resolve_root_run_id(db, run_id)
@@ -1215,14 +1228,13 @@ async def settle_root_budget_action(
     root, _current = await _lock_run_and_verified_root(db, run_id=run_id)
     if root is None:
         return None
-    tracker = RootUsageBudgetTracker.from_dict(root.root_budget_state, default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS)
+    tracker = RootUsageBudgetTracker.from_dict(root.root_budget_state)
     if not tracker.holds_action(action_id) and not tracker.is_action_settled(action_id):
         holding_root = await _find_and_lock_holding_root(db, run_id=run_id, exclude_root_id=root.id, action_id=action_id)
         if holding_root is not None:
             root = holding_root
             tracker = RootUsageBudgetTracker.from_dict(
                 root.root_budget_state,
-                default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS,
             )
     if not tracker.holds_action(action_id) and not tracker.is_action_settled(action_id):
         if await _is_tool_action_settled_in_db(db, tenant_id=int(root.tenant_id), action_id=action_id):
@@ -1247,14 +1259,13 @@ async def release_root_budget_action(
         root, _current = await _lock_run_and_verified_root(db, run_id=run_id)
     if root is None:
         return None
-    tracker = RootUsageBudgetTracker.from_dict(root.root_budget_state, default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS)
+    tracker = RootUsageBudgetTracker.from_dict(root.root_budget_state)
     if not tracker.holds_action(action_id):
         holding_root = await _find_and_lock_holding_root(db, run_id=run_id, exclude_root_id=root.id, action_id=action_id)
         if holding_root is not None:
             root = holding_root
             tracker = RootUsageBudgetTracker.from_dict(
                 root.root_budget_state,
-                default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS,
             )
     tracker.release(action_id)
     root.root_budget_state = tracker.to_dict()
@@ -1805,7 +1816,7 @@ async def reserve_root_model_call(
             current_run = root if root.id == run_id else await db.get(AgentRun, run_id)
             if attempt is not None and not _run_matches_active_attempt(current_run, attempt):
                 raise RunConflictError("执行器租约已失效，拒绝过期尝试预留模型预算")
-            tracker = RootUsageBudgetTracker.from_dict(raw_dict, default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS)
+            tracker = RootUsageBudgetTracker.from_dict(raw_dict)
             eff_max_pending_unknown = _resolve_effective_max_pending_unknown_model_ops(
                 tracker,
                 max_pending_unknown_model_ops=max_pending_unknown_model_ops,
@@ -1881,7 +1892,7 @@ async def reserve_root_model_call(
         return True, None, None
     if attempt is not None and not _run_matches_active_attempt(current_run, attempt):
         raise RunConflictError("执行器租约已失效，拒绝过期尝试预留模型预算")
-    tracker = RootUsageBudgetTracker.from_dict(root.root_budget_state, default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS)
+    tracker = RootUsageBudgetTracker.from_dict(root.root_budget_state)
     eff_max_pending_unknown = _resolve_effective_max_pending_unknown_model_ops(
         tracker,
         max_pending_unknown_model_ops=max_pending_unknown_model_ops,
@@ -1973,7 +1984,7 @@ async def settle_root_model_usage(
                 if attempt is not None
                 else None
             )
-            tracker = RootUsageBudgetTracker.from_dict(raw_dict, default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS)
+            tracker = RootUsageBudgetTracker.from_dict(raw_dict)
             if not tracker.holds_model_op(op_id):
                 await _try_rehydrate_spilled_unknown_op(db, root=root, tracker=tracker, op_id=op_id)
             if (
@@ -1988,7 +1999,6 @@ async def settle_root_model_usage(
                         root, prev_text, raw_dict = loaded_holding
                         tracker = RootUsageBudgetTracker.from_dict(
                             raw_dict,
-                            default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS,
                         )
                         if not tracker.holds_model_op(op_id):
                             await _try_rehydrate_spilled_unknown_op(db, root=root, tracker=tracker, op_id=op_id)
@@ -2052,7 +2062,7 @@ async def settle_root_model_usage(
         root, current_run = await _lock_run_and_verified_root(db, run_id=run_id)
     if root is None:
         return None
-    tracker = RootUsageBudgetTracker.from_dict(root.root_budget_state, default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS)
+    tracker = RootUsageBudgetTracker.from_dict(root.root_budget_state)
     if not tracker.holds_model_op(op_id):
         await _try_rehydrate_spilled_unknown_op(db, root=root, tracker=tracker, op_id=op_id)
     if (
@@ -2066,7 +2076,6 @@ async def settle_root_model_usage(
             root = holding_root
             tracker = RootUsageBudgetTracker.from_dict(
                 root.root_budget_state,
-                default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS,
             )
             if not tracker.holds_model_op(op_id):
                 await _try_rehydrate_spilled_unknown_op(db, root=root, tracker=tracker, op_id=op_id)
@@ -2143,7 +2152,7 @@ async def mark_root_model_call_unknown(
                 if attempt is not None
                 else None
             )
-            tracker = RootUsageBudgetTracker.from_dict(raw_dict, default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS)
+            tracker = RootUsageBudgetTracker.from_dict(raw_dict)
             if not tracker.holds_model_op(op_id):
                 await _try_rehydrate_spilled_unknown_op(db, root=root, tracker=tracker, op_id=op_id)
             if (
@@ -2158,7 +2167,6 @@ async def mark_root_model_call_unknown(
                         root, prev_text, raw_dict = loaded_holding
                         tracker = RootUsageBudgetTracker.from_dict(
                             raw_dict,
-                            default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS,
                         )
                         if not tracker.holds_model_op(op_id):
                             await _try_rehydrate_spilled_unknown_op(db, root=root, tracker=tracker, op_id=op_id)
@@ -2211,7 +2219,7 @@ async def mark_root_model_call_unknown(
     root, current_run = await _lock_run_and_verified_root(db, run_id=run_id)
     if root is None:
         return None
-    tracker = RootUsageBudgetTracker.from_dict(root.root_budget_state, default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS)
+    tracker = RootUsageBudgetTracker.from_dict(root.root_budget_state)
     if not tracker.holds_model_op(op_id):
         await _try_rehydrate_spilled_unknown_op(db, root=root, tracker=tracker, op_id=op_id)
     if (
@@ -2224,7 +2232,6 @@ async def mark_root_model_call_unknown(
             root = holding_root
             tracker = RootUsageBudgetTracker.from_dict(
                 root.root_budget_state,
-                default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS,
             )
             if not tracker.holds_model_op(op_id):
                 await _try_rehydrate_spilled_unknown_op(db, root=root, tracker=tracker, op_id=op_id)
@@ -2292,7 +2299,7 @@ async def write_off_root_unknown_model_call(
             if loaded is None:
                 return False, None
             root, prev_text, raw_dict = loaded
-            tracker = RootUsageBudgetTracker.from_dict(raw_dict, default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS)
+            tracker = RootUsageBudgetTracker.from_dict(raw_dict)
             if op_id not in tracker.unknown_model_ops:
                 await _try_rehydrate_spilled_unknown_op(db, root=root, tracker=tracker, op_id=op_id)
             if op_id not in tracker.unknown_model_ops:
@@ -2303,7 +2310,6 @@ async def write_off_root_unknown_model_call(
                         root, prev_text, raw_dict = loaded_holding
                         tracker = RootUsageBudgetTracker.from_dict(
                             raw_dict,
-                            default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS,
                         )
                         if op_id not in tracker.unknown_model_ops:
                             await _try_rehydrate_spilled_unknown_op(db, root=root, tracker=tracker, op_id=op_id)
@@ -2341,7 +2347,7 @@ async def write_off_root_unknown_model_call(
     root, _current = await _lock_run_and_verified_root(db, run_id=run_id)
     if root is None:
         return False, None
-    tracker = RootUsageBudgetTracker.from_dict(root.root_budget_state, default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS)
+    tracker = RootUsageBudgetTracker.from_dict(root.root_budget_state)
     if op_id not in tracker.unknown_model_ops:
         await _try_rehydrate_spilled_unknown_op(db, root=root, tracker=tracker, op_id=op_id)
     if op_id not in tracker.unknown_model_ops:
@@ -2350,7 +2356,6 @@ async def write_off_root_unknown_model_call(
             root = holding_root
             tracker = RootUsageBudgetTracker.from_dict(
                 root.root_budget_state,
-                default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS,
             )
             if op_id not in tracker.unknown_model_ops:
                 await _try_rehydrate_spilled_unknown_op(db, root=root, tracker=tracker, op_id=op_id)
@@ -2401,7 +2406,7 @@ async def settle_root_step(
         root, _current = await _lock_run_and_verified_root(db, run_id=run_id)
     if root is None:
         return None
-    tracker = RootUsageBudgetTracker.from_dict(root.root_budget_state, default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS)
+    tracker = RootUsageBudgetTracker.from_dict(root.root_budget_state)
     tracker.settle_step(step_op_id, steps=steps)
     root.root_budget_state = tracker.to_dict()
     await db.flush()
@@ -2428,7 +2433,7 @@ async def release_root_model_call(
                 if attempt is not None
                 else None
             )
-            tracker = RootUsageBudgetTracker.from_dict(raw_dict, default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS)
+            tracker = RootUsageBudgetTracker.from_dict(raw_dict)
             if not tracker.holds_model_op(op_id):
                 holding_root = await _find_and_lock_holding_root(db, run_id=run_id, exclude_root_id=root.id, op_id=op_id)
                 if holding_root is not None:
@@ -2437,7 +2442,6 @@ async def release_root_model_call(
                         root, prev_text, raw_dict = loaded_holding
                         tracker = RootUsageBudgetTracker.from_dict(
                             raw_dict,
-                            default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS,
                         )
             if attempt is not None and not _run_matches_active_attempt(current_run, attempt) and not tracker.holds_model_op(op_id):
                 return tracker
@@ -2486,14 +2490,13 @@ async def release_root_model_call(
     root, current_run = await _lock_run_and_verified_root(db, run_id=run_id)
     if root is None:
         return None
-    tracker = RootUsageBudgetTracker.from_dict(root.root_budget_state, default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS)
+    tracker = RootUsageBudgetTracker.from_dict(root.root_budget_state)
     if not tracker.holds_model_op(op_id):
         holding_root = await _find_and_lock_holding_root(db, run_id=run_id, exclude_root_id=root.id, op_id=op_id)
         if holding_root is not None:
             root = holding_root
             tracker = RootUsageBudgetTracker.from_dict(
                 root.root_budget_state,
-                default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS,
             )
     if attempt is not None and not _run_matches_active_attempt(current_run, attempt) and not tracker.holds_model_op(op_id):
         return tracker
@@ -2591,7 +2594,6 @@ async def transfer_root_budget_reservations(
 
     old_tracker = RootUsageBudgetTracker.from_dict(
         old_root.root_budget_state,
-        default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS,
     )
     bundle = old_tracker.collect_run_reservations(
         scan_run_ids,
@@ -2616,7 +2618,6 @@ async def transfer_root_budget_reservations(
     if new_root is not None:
         new_tracker = RootUsageBudgetTracker.from_dict(
             new_root.root_budget_state,
-            default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS,
         )
         ok, reason = new_tracker.can_accept_transferred_reservations(
             bundle,
@@ -2713,7 +2714,7 @@ async def migrate_legacy_root_budget_unknown_ops(
             if loaded is None:
                 return 0
             root, prev_text, raw_dict = loaded
-            tracker = RootUsageBudgetTracker.from_dict(raw_dict, default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS)
+            tracker = RootUsageBudgetTracker.from_dict(raw_dict)
             if not tracker.needs_unknown_cold_backfill:
                 return 0
             missing_cold = await _collect_missing_cold_unknown_ops(db, root=root, tracker=tracker)
@@ -2728,7 +2729,7 @@ async def migrate_legacy_root_budget_unknown_ops(
     root, _current = await _lock_run_and_verified_root(db, run_id=run_id)
     if root is None:
         return 0
-    tracker = RootUsageBudgetTracker.from_dict(root.root_budget_state, default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS)
+    tracker = RootUsageBudgetTracker.from_dict(root.root_budget_state)
     if not tracker.needs_unknown_cold_backfill:
         return 0
     missing_cold = await _collect_missing_cold_unknown_ops(db, root=root, tracker=tracker)
@@ -2756,6 +2757,9 @@ async def inspect_root_budget_ledger_migration_status(
     legacy_v_lt_4_ids: list[str] = []
     legacy_inline_unknown_ids: list[str] = []
     active_gap_range_ids: list[str] = []
+    legacy_action_limit_unknown_ids: list[str] = []
+    explicit_action_limit_count = 0
+    unlimited_action_limit_count = 0
     for run_id, raw in rows:
         if not isinstance(raw, Mapping):
             continue
@@ -2768,18 +2772,98 @@ async def inspect_root_budget_ledger_migration_status(
         raw_gaps = raw.get("settled_stream_gap_ranges")
         if isinstance(raw_gaps, Mapping) and raw_gaps:
             active_gap_range_ids.append(str(run_id))
+        raw_max_act = raw.get("max_total_actions")
+        raw_act_src = raw.get("max_total_actions_source")
+        if raw_max_act is None:
+            unlimited_action_limit_count += 1
+        elif raw_act_src == ACTION_LIMIT_SOURCE_EXPLICIT:
+            explicit_action_limit_count += 1
+        else:
+            legacy_action_limit_unknown_ids.append(str(run_id))
     return {
         "scanned_active_runs": len(rows),
         "legacy_v_lt_4_count": len(legacy_v_lt_4_ids),
         "legacy_v_lt_4_run_ids": legacy_v_lt_4_ids,
         "legacy_inline_unknown_count": len(legacy_inline_unknown_ids),
         "legacy_inline_unknown_run_ids": legacy_inline_unknown_ids,
+        "legacy_action_limit_unknown_count": len(legacy_action_limit_unknown_ids),
+        "legacy_action_limit_unknown_run_ids": legacy_action_limit_unknown_ids,
+        "explicit_action_limit_count": explicit_action_limit_count,
+        "unlimited_action_limit_count": unlimited_action_limit_count,
         "active_gap_range_count": len(active_gap_range_ids),
         "active_gap_range_run_ids": active_gap_range_ids,
         "concurrent_v3_v4_writers_allowed": False,
         "cutover_migration_complete": (not legacy_v_lt_4_ids and not legacy_inline_unknown_ids),
         "rollback_to_v3_safe": not active_gap_range_ids,
     }
+
+
+ROOT_BUDGET_ACTION_LIMIT_RECONCILED_ACTION = "root_budget_action_limit_reconciled"
+
+
+async def reconcile_legacy_action_budget_limit(
+    db: AsyncSession,
+    *,
+    root_run_id: str,
+    classification: str,
+    reason: str,
+    actor_id: int,
+    tenant_id: int | None = None,
+) -> RootUsageBudgetTracker:
+    """管理员显式核对存量根任务动作配额来源（严禁清空历史用量或擅自放宽来源不明记录）。
+
+    - `confirmed_legacy_default`：经核实确为旧默认 200 且未显式限额，解除硬上限（设为 None / unlimited）并保留全部用量；
+    - `confirmed_explicit`：确认系显式配置限额，保留当前 max_total_actions 并标为 explicit；
+    - `legacy_unknown`：来源不明，保留当前限额不变并标为 legacy_unknown。
+    """
+    if classification not in ("confirmed_legacy_default", "confirmed_explicit", "legacy_unknown"):
+        raise ValueError(f"非法的动作配额来源核对分类: {classification}")
+    conds = [AgentRun.id == root_run_id, AgentRun.parent_run_id.is_(None), AgentRun.is_deleted == 0]
+    if tenant_id is not None:
+        conds.append(AgentRun.tenant_id == int(tenant_id))
+    root = await db.scalar(select(AgentRun).where(*conds).with_for_update().execution_options(populate_existing=True))
+    if root is None:
+        raise RunNotFoundError("根运行不存在")
+    tracker = RootUsageBudgetTracker.from_dict(root.root_budget_state)
+    prev_limit = tracker.max_total_actions
+    prev_source = tracker.max_total_actions_source
+    if classification == "confirmed_legacy_default":
+        if prev_source not in (ACTION_LIMIT_SOURCE_LEGACY_DEFAULT, ACTION_LIMIT_SOURCE_LEGACY_UNKNOWN):
+            raise RunConflictError("仅允许对历史默认或来源不明的旧动作配额执行解除上限")
+        tracker.max_total_actions = None
+        tracker.max_total_actions_source = ACTION_LIMIT_SOURCE_UNLIMITED
+    elif classification == "confirmed_explicit":
+        if tracker.max_total_actions is None:
+            raise RunConflictError("当前运行未设动作上限，无法标记为显式限额")
+        tracker.max_total_actions_source = ACTION_LIMIT_SOURCE_EXPLICIT
+    else:
+        if tracker.max_total_actions is None:
+            raise RunConflictError("当前运行未设动作上限，无需标记为来源不明")
+        tracker.max_total_actions_source = ACTION_LIMIT_SOURCE_LEGACY_UNKNOWN
+    root.root_budget_state = tracker.to_dict()
+    db.add(
+        AuditEvent(
+            tenant_id=int(root.tenant_id),
+            actor_id=int(actor_id),
+            target_id=None,
+            action=ROOT_BUDGET_ACTION_LIMIT_RECONCILED_ACTION,
+            resource_type=ROOT_BUDGET_OP_AUDIT_RESOURCE_TYPE,
+            resource_id=root.id,
+            details={
+                "classification": classification,
+                "previous_max_total_actions": prev_limit,
+                "previous_source": prev_source,
+                "new_max_total_actions": tracker.max_total_actions,
+                "new_source": tracker.max_total_actions_source,
+                "settled_actions": int(tracker.settled_actions),
+                "reason": str(reason or "").strip()[:256],
+            },
+            is_deleted=0,
+            status=1,
+        )
+    )
+    await db.flush()
+    return tracker
 
 
 # ---------------------------------------------------------------------------

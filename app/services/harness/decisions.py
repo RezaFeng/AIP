@@ -249,6 +249,26 @@ def extract_edit_target(args: Mapping[str, Any]) -> str | None:
     return None
 
 
+def extract_root_budget_rejection_status(part: ToolReturnPart) -> str | None:
+    """识别工具返回中的 root_budget_exceeded 拒绝载荷，返回 'exhausted' / 'temporarily_reserved' 或 None。"""
+    payload: Any = part.content
+    if isinstance(payload, str):
+        stripped = payload.strip()
+        if "root_budget_exceeded" not in stripped:
+            return None
+        if len(stripped) <= 65536 and stripped[:1] == "{":
+            with suppress(ValueError, TypeError):
+                payload = json.loads(stripped)
+        else:
+            return "exhausted"
+    if isinstance(payload, Mapping) and payload.get("error") == "root_budget_exceeded":
+        status = str(payload.get("budget_status") or "").strip()
+        if status in ("exhausted", "temporarily_reserved"):
+            return status
+        return "temporarily_reserved" if payload.get("retryable") is True else "exhausted"
+    return None
+
+
 def ensure_liveness_state(state: HarnessState) -> dict[str, Any]:
     live = state.liveness_state
     live.setdefault("seen_result_hashes", [])
@@ -263,6 +283,9 @@ def ensure_liveness_state(state: HarnessState) -> dict[str, Any]:
     live.setdefault("last_progress_step", 0)
     live.setdefault("stagnation_strikes", 0)
     live.setdefault("recent_tools", [])
+    live.setdefault("budget_exhausted_rejections", 0)
+    live.setdefault("root_action_budget_halted", False)
+    live.setdefault("succeeded_tool_returns", 0)
     return live
 
 

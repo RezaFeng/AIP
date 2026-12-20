@@ -38,7 +38,9 @@ from app.core.enums.run import (
     RunRuntimeFailureReason,
     RunState,
     RunTimeoutReason,
+    ToolActionState,
 )
+from app.core.execution import RootBudgetExceededError
 from app.core.settings import ArtifactStorageSettings
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog
@@ -47,6 +49,7 @@ from app.services.auth.authorization import resolve_run_policy_facts
 from app.services.harness.decisions import (
     LoopOutcome,
     ModelOutputLimitExceeded,
+    ensure_liveness_state,
     evaluate_completion_guard_step as evaluate_completion_guard_step,
 )
 from app.services.harness.state import HarnessState, ModelExecutionTimeout, ModelProviderTimeout
@@ -426,6 +429,7 @@ EXECUTION_EXCEPTION_POLICIES: tuple[_ExceptionPolicy, ...] = (
     _ExceptionPolicy((ProviderContextOverflowError, ModelContextWindowExceededError, ContextBudgetExceededError), RunModelFailureReason.CONTEXT),
     _ExceptionPolicy((ModelOutputLimitExceeded, OutputTokenLimitExceeded), RunModelFailureReason.OUTPUT_LIMIT),
     _ExceptionPolicy(UsageLimitExceeded, RunRuntimeFailureReason.GRAPH_STEP_LIMIT),
+    _ExceptionPolicy(RootBudgetExceededError, RunRuntimeFailureReason.ROOT_ACTION_BUDGET_EXHAUSTED),
     _ExceptionPolicy(LoopDetectedError, RunRuntimeFailureReason.DOOM_LOOP),
     _ExceptionPolicy(ToolCapacityError, RunRuntimeFailureReason.TOOL_CAPACITY),
     _ExceptionPolicy(ToolExecutionError, RunRuntimeFailureReason.TOOL),
@@ -745,6 +749,10 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
         final_text = f"{final_text.rstrip()}{'\n'.join(notice_lines)}"
 
     # 3. 短事务内经授权域核验主体有效性并构建不可变 FinalResult，交由 complete_run 原子落盘
+    live_state = ensure_liveness_state(outcome.state)
+    live_budget_rejected = int(live_state.get("budget_exhausted_rejections") or 0)
+    live_succeeded_tools = int(live_state.get("succeeded_tool_returns") or 0)
+    blocked_all_by_budget = False
     final_result: AgentRun | None = None
     signals = PostCommitSignals()
     async with ctx.sessions.begin() as db:
@@ -762,32 +770,6 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
             final_result = await acknowledge_cancel(db, ctx.run_id, ctx.attempt)
             await _discard_pending_run_artifacts(db, ctx.run_id, tenant_id=ctx.attempt.tenant_id)
         else:
-            if outcome.checkpoint_id:
-                prev_cursor = outcome.state.cursor if isinstance(outcome.state.cursor, Mapping) else {}
-                completed_state_json = {
-                    **outcome.state.to_state_json(),
-                    "cursor": StepCursor(
-                        phase=CursorPhase.COMPLETED,
-                        acked_steer_count=max(0, int(prev_cursor.get("acked_steer_count") or 0)),
-                        acked_inbox_seq=max(0, int(prev_cursor.get("acked_inbox_seq") or 0)),
-                        model_steps_used=max(0, int(prev_cursor.get("model_steps_used") or 0)),
-                        completion_guard_retries=outcome.state.completion_guard_retries,
-                        guard_checked=True,
-                    ).to_dict(),
-                }
-                snap_update = await db.execute(
-                    update(RunStepSnapshot)
-                    .where(
-                        RunStepSnapshot.id == outcome.checkpoint_id,
-                        RunStepSnapshot.run_id == ctx.run_id,
-                        RunStepSnapshot.is_deleted == 0,
-                    )
-                    .values(node_name="completed", state_json=completed_state_json)
-                    .execution_options(synchronize_session=False)
-                )
-                if snap_update.rowcount != 1:
-                    raise RunConflictError("候选步骤快照不存在或已失效，拒绝完成运行")
-
             all_run_actions = list(
                 (
                     await db.scalars(
@@ -799,54 +781,125 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
                     )
                 ).all()
             )
-            non_settled = await list_run_non_settled_actions(
-                db,
-                tenant_id=ctx.attempt.tenant_id,
-                run_id=ctx.run_id,
-            )
-            non_settled_ids = {act.id for act in non_settled}
-            resolved_actions_tuple = tuple(
-                {
-                    "action_id": act.id,
-                    "tool_name": act.tool_name,
-                    "state": act.state,
-                    "step_seq": int(act.step_seq),
-                }
+            db_budget_rejected = sum(
+                1
                 for act in all_run_actions
-                if act.id not in non_settled_ids
+                if act.state == ToolActionState.FAILED.value
+                and isinstance(act.result_ref, Mapping)
+                and act.result_ref.get("error") == RunRuntimeFailureReason.ROOT_ACTION_BUDGET_EXHAUSTED.value
             )
-            unresolved_effects_tuple = tuple(
-                build_reconciliation_action_item(act)
-                for act in non_settled
-            )
-            final_payload = FinalResult(
-                answer=final_text,
-                final_checkpoint_id=outcome.checkpoint_id,
-                resolved_actions=resolved_actions_tuple,
-                deliverables=tuple(dict(item) for item in staged_deliverables),
-                unresolved_effects=unresolved_effects_tuple,
-                completion_evidence={
+            db_succeeded_actions = sum(1 for act in all_run_actions if act.state == ToolActionState.SUCCEEDED.value)
+            total_budget_rejected = max(live_budget_rejected, db_budget_rejected)
+            total_succeeded_tools = max(live_succeeded_tools, db_succeeded_actions)
+            if total_budget_rejected > 0 and total_succeeded_tools == 0 and not staged_deliverables:
+                await _discard_pending_run_artifacts(db, ctx.run_id, tenant_id=ctx.attempt.tenant_id)
+                blocked_all_by_budget = True
+            else:
+                if total_budget_rejected > 0:
+                    partial_notice = (
+                        f"\n\n> ⚠️ 根任务累计操作配额已耗尽：本运行共 {total_budget_rejected} 次受限工具调用被拒，"
+                        "仅保留已完成成果与部分结论，未完成项需待调整配额或人工确认后继续。"
+                    )
+                    if "根任务累计操作配额已耗尽" not in final_text:
+                        final_text = f"{final_text.rstrip()}{partial_notice}"
+                if outcome.checkpoint_id:
+                    prev_cursor = outcome.state.cursor if isinstance(outcome.state.cursor, Mapping) else {}
+                    completed_state_json = {
+                        **outcome.state.to_state_json(),
+                        "cursor": StepCursor(
+                            phase=CursorPhase.COMPLETED,
+                            acked_steer_count=max(0, int(prev_cursor.get("acked_steer_count") or 0)),
+                            acked_inbox_seq=max(0, int(prev_cursor.get("acked_inbox_seq") or 0)),
+                            model_steps_used=max(0, int(prev_cursor.get("model_steps_used") or 0)),
+                            completion_guard_retries=outcome.state.completion_guard_retries,
+                            guard_checked=True,
+                        ).to_dict(),
+                    }
+                    snap_update = await db.execute(
+                        update(RunStepSnapshot)
+                        .where(
+                            RunStepSnapshot.id == outcome.checkpoint_id,
+                            RunStepSnapshot.run_id == ctx.run_id,
+                            RunStepSnapshot.is_deleted == 0,
+                        )
+                        .values(node_name="completed", state_json=completed_state_json)
+                        .execution_options(synchronize_session=False)
+                    )
+                    if snap_update.rowcount != 1:
+                        raise RunConflictError("候选步骤快照不存在或已失效，拒绝完成运行")
+
+                non_settled = await list_run_non_settled_actions(
+                    db,
+                    tenant_id=ctx.attempt.tenant_id,
+                    run_id=ctx.run_id,
+                )
+                non_settled_ids = {act.id for act in non_settled}
+                resolved_actions_tuple = tuple(
+                    {
+                        "action_id": act.id,
+                        "tool_name": act.tool_name,
+                        "state": act.state,
+                        "step_seq": int(act.step_seq),
+                    }
+                    for act in all_run_actions
+                    if act.id not in non_settled_ids
+                )
+                unresolved_effects_tuple = tuple(
+                    build_reconciliation_action_item(act)
+                    for act in non_settled
+                )
+                completion_evidence: dict[str, Any] = {
                     "guard_checked": True,
                     "completion_guard_retries": int(outcome.state.completion_guard_retries),
                     "step_index": int(outcome.step_index),
-                },
-                usage={
-                    "model_call_count": int(current_run.model_call_count or 0),
-                    "tool_call_count": int(current_run.tool_call_count or 0),
-                    "total_tokens": int(current_run.reported_total_tokens or 0),
-                    "input_tokens": int(current_run.reported_input_tokens or 0),
-                    "output_tokens": int(current_run.reported_output_tokens or 0),
-                },
-            )
-            final_result = await complete_run(
-                db,
-                ctx.run_id,
-                ctx.attempt,
-                final_result=final_payload,
-                artifact_settings=ctx.settings.artifact,
-            )
-            await record_model_availability(db, ctx.catalog_model, failure=None, available=True)
+                }
+                if total_budget_rejected > 0:
+                    completion_evidence.update(
+                        {
+                            "root_action_budget_exhausted": True,
+                            "budget_rejected_count": total_budget_rejected,
+                            "succeeded_tool_count": total_succeeded_tools,
+                            "partial_delivery": True,
+                        }
+                    )
+                final_payload = FinalResult(
+                    answer=final_text,
+                    final_checkpoint_id=outcome.checkpoint_id,
+                    resolved_actions=resolved_actions_tuple,
+                    deliverables=tuple(dict(item) for item in staged_deliverables),
+                    unresolved_effects=unresolved_effects_tuple,
+                    completion_evidence=completion_evidence,
+                    usage={
+                        "model_call_count": int(current_run.model_call_count or 0),
+                        "tool_call_count": int(current_run.tool_call_count or 0),
+                        "total_tokens": int(current_run.reported_total_tokens or 0),
+                        "input_tokens": int(current_run.reported_input_tokens or 0),
+                        "output_tokens": int(current_run.reported_output_tokens or 0),
+                    },
+                )
+                final_result = await complete_run(
+                    db,
+                    ctx.run_id,
+                    ctx.attempt,
+                    final_result=final_payload,
+                    artifact_settings=ctx.settings.artifact,
+                )
+                await record_model_availability(db, ctx.catalog_model, failure=None, available=True)
         signals = pop_post_commit_signals(db)
+    if blocked_all_by_budget:
+        return await finish_interrupted(
+            ctx.sessions,
+            ctx.run_id,
+            ctx.attempt,
+            RunRuntimeFailureReason.ROOT_ACTION_BUDGET_EXHAUSTED,
+            catalog_model=ctx.catalog_model,
+            redis_enabled=ctx.settings.run.redis_enabled,
+            state=outcome.state,
+            parent_checkpoint_id=outcome.checkpoint_id,
+            step_index=outcome.step_index,
+            partial_text=final_text,
+            metadata=ctx.runtime_config.snapshot_metadata(),
+        )
     if final_result is not None and final_result.state == RunState.COMPLETED:
         commit_isolated_fn = getattr(workspace_tools, "commit_completed_isolated_workspace_outputs", None)
         if callable(commit_isolated_fn):

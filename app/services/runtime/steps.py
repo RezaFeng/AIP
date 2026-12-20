@@ -131,6 +131,7 @@ from app.services.harness.decisions import (
     ensure_liveness_state,
     evaluate_completion_guard_step,
     extract_edit_target,
+    extract_root_budget_rejection_status,
     format_inbox_event_content,
     is_edit_tool,
     is_error_tool_return,
@@ -161,6 +162,7 @@ from app.services.providers.gateway import (
     MODEL_RETRY_WINDOW_SECONDS,
     model_retry_hint,
 )
+from app.core.execution import RootBudgetExceededError
 from app.services.runtime.attempts import (
     AttemptRef,
     RunningEventDraft as RunningEventDraft,
@@ -1346,6 +1348,7 @@ class SemanticLivenessCapability(AbstractCapability["HarnessDeps"]):
         step_progress = False
         oscillating_target: str | None = None
         step_error_sigs: list[str] = []
+        exhausted_this_step = False
 
         for rp in retry_parts:
             recent_tools.append("model_retry")
@@ -1356,9 +1359,16 @@ class SemanticLivenessCapability(AbstractCapability["HarnessDeps"]):
             call = calls_by_id.get(part.tool_call_id)
             call_args = call.args_as_dict() if call is not None else {}
 
+            budget_rej_status = extract_root_budget_rejection_status(part)
+            if budget_rej_status == "exhausted":
+                live["budget_exhausted_rejections"] = int(live.get("budget_exhausted_rejections") or 0) + 1
+                exhausted_this_step = True
+
             if is_error_tool_return(part):
                 step_error_sigs.append(normalize_error_signature(part.tool_name, part.content))
                 continue
+
+            live["succeeded_tool_returns"] = int(live.get("succeeded_tool_returns") or 0) + 1
 
             if part.tool_name in PLAN_TOOL_NAMES:
                 plan_digest = stable_digest({"args": call_args, "content": part.content})
@@ -1396,6 +1406,24 @@ class SemanticLivenessCapability(AbstractCapability["HarnessDeps"]):
         live["seen_result_hashes"] = seen_hashes
         live["recent_edits"] = recent_edits
         live["recent_tools"] = recent_tools
+
+        if exhausted_this_step:
+            if live.get("root_action_budget_halted"):
+                raise RootBudgetExceededError(
+                    "根任务累计操作配额已耗尽，停止重复尝试必然被拒的工具操作",
+                    budget_status="exhausted",
+                )
+            live["root_action_budget_halted"] = True
+            ctx.enqueue(
+                UserPromptPart(
+                    content=(
+                        "[系统预算耗尽停机提示] 根任务累计操作配额已永久耗尽（非临时预留），后续受配额限制的工具调用均会被拒绝。"
+                        "请立即停止调用任何新工具，仅基于已取得的真实结果说明已完成项与未完成受阻项；"
+                        "若本任务必需的工具工作尚未完成，请如实说明受阻原因，切勿宣称已完成交付。"
+                    )
+                )
+            )
+            return request_context
 
         cur_tokens = int(getattr(ctx.usage, "total_tokens", 0) or 0)
         prev_tokens = int(live.get("last_recorded_tokens") or 0)

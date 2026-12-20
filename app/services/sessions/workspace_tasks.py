@@ -261,9 +261,8 @@ async def _enforce_workspace_dispatch_depth_and_budget(
         locked_root=(current_run if current_run.parent_run_id is None else None),
     )
     if not budget_ok:
-        raise ModelRetry(
-            f"根任务累计操作配额已耗尽（{budget_tracker.committed_and_reserved}/{budget_tracker.max_total_actions}），拒绝派发新工作区任务"
-        )
+        rej = budget_tracker.format_action_budget_rejection("新工作区任务")
+        raise ModelRetry(str(rej["message"]))
 
 
 class SpaceWorkspaceAdapter(Protocol):

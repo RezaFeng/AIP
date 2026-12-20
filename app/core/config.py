@@ -207,19 +207,19 @@ class BaseConfig(BaseSettings):
         description="模型未显式声明且探测/标准目录均未知时的全系统统一保守上下文窗口基线（Token 数）",
         examples=[32768],
     )
-    RUN_DEFAULT_ROOT_MAX_TOTAL_ACTIONS: int = Field(
-        default=200,
+    RUN_DEFAULT_ROOT_MAX_TOTAL_ACTIONS: int | None = Field(
+        default=None,
         ge=1,
         le=100_000,
-        description="未单独指定根任务动作配额时的平台默认累计工具/子代理动作防失控熔断上限",
-        examples=[200, 500],
+        description="兼容旧部署的可选根任务累计动作上限；留空表示默认不设累计动作硬上限（优先级低于 RUN_ROOT_MAX_TOTAL_ACTIONS）",
+        examples=[None, 500],
     )
     RUN_ROOT_MAX_TOTAL_ACTIONS: int | None = Field(
         default=None,
         ge=1,
         le=100_000,
-        description="根任务跨子代理与跨重试累计工具/子代理动作预算上限；留空使用运行内默认上限",
-        examples=[200, None],
+        description="根任务跨子代理与跨重试累计工具/子代理动作预算上限；留空表示不设累计动作上限",
+        examples=[None, 200],
     )
     RUN_ROOT_MAX_MODEL_CALLS: int | None = Field(
         default=None,
@@ -442,7 +442,15 @@ class BaseConfig(BaseSettings):
     MEMORY_EXTRACT_CONCURRENCY: int = Field(default=2, ge=1, le=32, description="Worker 记忆后台提炼作业池并发数", examples=[2])
     MEMORY_INDEX_CONCURRENCY: int = Field(default=2, ge=1, le=32, description="Worker 记忆后台索引作业池并发数", examples=[2])
 
-    @field_validator("AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS", "AGENT_DEFAULT_MAX_OUTPUT_TOKENS", mode="before")
+    @field_validator(
+        "AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS",
+        "AGENT_DEFAULT_MAX_OUTPUT_TOKENS",
+        "RUN_DEFAULT_ROOT_MAX_TOTAL_ACTIONS",
+        "RUN_ROOT_MAX_TOTAL_ACTIONS",
+        "RUN_ROOT_MAX_MODEL_CALLS",
+        "RUN_ROOT_MAX_TOTAL_TOKENS",
+        mode="before",
+    )
     @classmethod
     def normalize_optional_runtime_int(cls, value):
         return None if isinstance(value, str) and not value.strip() else value

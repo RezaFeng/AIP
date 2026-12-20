@@ -18,7 +18,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from app.core.concurrency import DEFAULT_ROOT_MAX_TOTAL_ACTIONS, RootUsageBudgetTracker
+from app.core.concurrency import RootUsageBudgetTracker
 from app.core.context_budget import (
     DEFAULT_COMPACTION_POLICY,
     DEFAULT_CONTEXT_WINDOW,
@@ -1114,8 +1114,10 @@ def test_numerical_governance_ssot_invariants() -> None:
     assert DEFAULT_CONTEXT_WINDOW == 32_768
     assert RunRuntimeSettings().unknown_model_context_window == 32_768
     assert MAX_PROTOCOL_INPUT_CHARS == 256_000
-    assert DEFAULT_ROOT_MAX_TOTAL_ACTIONS == 200
-    assert RunRuntimeSettings().default_root_max_total_actions == 200
+    assert RunRuntimeSettings().default_root_max_total_actions is None
+    assert RunRuntimeSettings().root_max_total_actions is None
+    assert RootUsageBudgetTracker().max_total_actions is None
+    assert RootUsageBudgetTracker().remaining is None
 
     # CompactionPolicy 比例与小窗口自适应（4K 窗口不得被 16K/50K 绝对阈值锁死）
     policy = DEFAULT_COMPACTION_POLICY

@@ -803,8 +803,10 @@ async def load_run_ops_diagnostics(
             "budget_buckets": tracker.budget_buckets,
         }
         remaining_budget = {
-            "max_total_actions": int(tracker.max_total_actions),
-            "remaining_actions": int(tracker.remaining),
+            "max_total_actions": int(tracker.max_total_actions) if tracker.max_total_actions is not None else None,
+            "remaining_actions": int(tracker.remaining) if tracker.remaining is not None else None,
+            "max_total_actions_source": tracker.max_total_actions_source,
+            "action_budget_status": tracker.action_budget_status,
             "max_model_calls": tracker.max_model_calls,
             "remaining_model_calls": tracker.remaining_model_calls,
             "max_total_tokens": tracker.max_total_tokens,

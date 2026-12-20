@@ -47,6 +47,10 @@ class LeaseMonitorError(RuntimeError):
 class RootBudgetExceededError(RuntimeError):
     """根任务累计动作或模型调用预算耗尽（跨子代理与重试不可重置）。"""
 
+    def __init__(self, message: str, *, budget_status: str = "exhausted") -> None:
+        super().__init__(message)
+        self.budget_status = budget_status
+
 
 def parse_shanghai_naive_datetime(raw: Any) -> datetime | None:
     """将 ISO 8601 字符串或 datetime 规范化为东八区无时区 datetime，便于与数据库 ShanghaiDateTime 对齐。"""

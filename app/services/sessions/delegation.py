@@ -22,6 +22,7 @@ from app.core.enums.run import (
     InterruptState,
     RunEventType,
     RunExecutionMode,
+    RunRuntimeFailureReason,
     RunState,
     RunTriggerSource,
     SessionModelReason,
@@ -1560,8 +1561,10 @@ async def _spawn_child_run(
         units=1,
     )
     if not budget_ok:
+        rej = budget_tracker.format_action_budget_rejection("新子代理")
         raise RootBudgetExceededError(
-            f"根任务累计操作配额已耗尽（{budget_tracker.committed_and_reserved}/{budget_tracker.max_total_actions}），拒绝派发新子代理"
+            str(rej["message"]),
+            budget_status=str(rej["budget_status"]),
         )
     if specialist is not None:
         is_shared_spec = specialist.owner_id != cred_actor_id
@@ -1701,6 +1704,9 @@ async def _build_child_deliveries(
             entry["full_output_artifact_id"], entry["full_output_filename"] = full_art_id, full_name
         if child.state in (RunState.FAILED, RunState.TIMED_OUT) and (child.failure_code or "") in INFRASTRUCTURE_FAILURE_CODES:
             entry["infrastructure_failure"] = True
+        if child.failure_code == RunRuntimeFailureReason.ROOT_ACTION_BUDGET_EXHAUSTED.value:
+            entry["budget_blocked"] = True
+            entry["hint"] = "根任务累计操作配额已耗尽，该子任务未能完成必需工具操作；请勿盲目重试，请向用户说明受阻项并保留已完成成果。"
         if child.state == RunState.CANCELLED and cid not in parent_pruned_ids:
             entry["user_cancelled"] = True
             entry["hint"] = "该子任务已被用户手动取消，切勿原样重试同一任务；请结合其余进展调整方向或直接汇报。"

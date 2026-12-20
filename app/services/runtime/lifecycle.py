@@ -16,7 +16,12 @@ from sqlalchemy import and_, exists, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import ColumnElement
 
-from app.core.concurrency import DEFAULT_ROOT_MAX_TOTAL_ACTIONS, RootUsageBudgetTracker
+from app.core.concurrency import (
+    ACTION_LIMIT_SOURCE_EXPLICIT,
+    ACTION_LIMIT_SOURCE_UNLIMITED,
+    RootUsageBudgetTracker,
+)
+from app.core.settings import MAX_ROOT_TOTAL_ACTIONS_UPPER_BOUND
 from app.core.context_budget import MAX_RUN_INPUT_CHARS
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.common import MessageRole
@@ -31,7 +36,7 @@ from app.core.enums.run import (
     RunTriggerSource,
 )
 from app.core.enums.tool import BuiltinCapability
-from app.core.settings import DEFAULT_MAX_PENDING_UNKNOWN_MODEL_OPS, RunRuntimeSettings, WorkerSettings
+from app.core.settings import RunRuntimeSettings, WorkerSettings
 from app.models.base import shanghai_datetime, shanghai_now
 from app.models.run import AgentRun, AgentRunEvent, AgentRunEventSequence, AgentRunMessage, RunInterrupt
 from app.services.runtime.attempts import (
@@ -358,10 +363,22 @@ async def create_run(
                     project_instructions = parent_row[2]
     if not resolved_trace_id:
         resolved_trace_id = new_trace_id()
-    default_root_actions = max(1, int(effective_run_settings.default_root_max_total_actions or DEFAULT_ROOT_MAX_TOTAL_ACTIONS))
-    eff_root_actions = (
-        root_max_total_actions if root_max_total_actions is not None else effective_run_settings.root_max_total_actions
-    )
+    if root_max_total_actions is not None and (
+        isinstance(root_max_total_actions, bool)
+        or not isinstance(root_max_total_actions, int)
+        or not (1 <= root_max_total_actions <= MAX_ROOT_TOTAL_ACTIONS_UPPER_BOUND)
+    ):
+        raise ValueError(
+            f"root_max_total_actions 必须为 None 或位于 [1, {MAX_ROOT_TOTAL_ACTIONS_UPPER_BOUND}] 范围内的正整数"
+        )
+    if root_max_total_actions is not None:
+        eff_root_actions: int | None = int(root_max_total_actions)
+    elif effective_run_settings.root_max_total_actions is not None:
+        eff_root_actions = int(effective_run_settings.root_max_total_actions)
+    elif effective_run_settings.default_root_max_total_actions is not None:
+        eff_root_actions = int(effective_run_settings.default_root_max_total_actions)
+    else:
+        eff_root_actions = None
     eff_root_model_calls = (
         root_max_model_calls if root_max_model_calls is not None else effective_run_settings.root_max_model_calls
     )
@@ -374,19 +391,13 @@ async def create_run(
         else max(1, int(effective_run_settings.max_pending_unknown_model_ops))
     )
     initial_root_budget_state: dict[str, Any] | None = None
-    if parent_run_id is None and (
-        eff_root_actions is not None
-        or eff_root_model_calls is not None
-        or eff_root_tokens is not None
-        or default_root_actions != DEFAULT_ROOT_MAX_TOTAL_ACTIONS
-        or root_max_pending_unknown_model_ops is not None
-        or eff_root_max_pending_unknown != DEFAULT_MAX_PENDING_UNKNOWN_MODEL_OPS
-    ):
+    if parent_run_id is None:
         initial_root_budget_state = RootUsageBudgetTracker(
-            max_total_actions=(
-                max(1, int(eff_root_actions))
+            max_total_actions=eff_root_actions,
+            max_total_actions_source=(
+                ACTION_LIMIT_SOURCE_EXPLICIT
                 if eff_root_actions is not None
-                else default_root_actions
+                else ACTION_LIMIT_SOURCE_UNLIMITED
             ),
             max_model_calls=max(1, int(eff_root_model_calls)) if eff_root_model_calls is not None else None,
             max_total_tokens=max(1, int(eff_root_tokens)) if eff_root_tokens is not None else None,

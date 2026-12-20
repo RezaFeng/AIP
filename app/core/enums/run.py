@@ -68,6 +68,7 @@ class RunRuntimeFailureReason(StrEnum):
     MCP_SESSION_LOST = "mcp_session_lost"
     DELEGATION_UNAVAILABLE = "delegation_unavailable"
     DOOM_LOOP = "doom_loop_detected"
+    ROOT_ACTION_BUDGET_EXHAUSTED = "root_budget_exceeded"
     WORKER_RESTARTED = "worker_restarted"
 
 

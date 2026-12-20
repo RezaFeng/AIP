@@ -1085,7 +1085,18 @@ CAPACITY_LOCK_ORDER_SPEC: dict[str, dict[str, str]] = {
 ROOT_BUDGET_LEDGER_VERSION = 4
 UNKNOWN_OPS_STORAGE_LEGACY_INLINE = "legacy_inline"
 UNKNOWN_OPS_STORAGE_TIERED_V1 = "tiered_v1"
-DEFAULT_ROOT_MAX_TOTAL_ACTIONS = 200
+ACTION_LIMIT_SOURCE_EXPLICIT = "explicit"
+ACTION_LIMIT_SOURCE_UNLIMITED = "unlimited"
+ACTION_LIMIT_SOURCE_LEGACY_DEFAULT = "legacy_default"
+ACTION_LIMIT_SOURCE_LEGACY_UNKNOWN = "legacy_unknown"
+_VALID_ACTION_LIMIT_SOURCES: frozenset[str] = frozenset(
+    {
+        ACTION_LIMIT_SOURCE_EXPLICIT,
+        ACTION_LIMIT_SOURCE_UNLIMITED,
+        ACTION_LIMIT_SOURCE_LEGACY_DEFAULT,
+        ACTION_LIMIT_SOURCE_LEGACY_UNKNOWN,
+    }
+)
 MAX_RECENT_SETTLED_OPS = 512
 MAX_SETTLED_STREAM_WATERMARKS = 64
 MAX_ARCHIVED_STREAM_SUMMARIES = 128
@@ -1357,7 +1368,8 @@ class RootUsageBudgetTracker:
     - 受控转交时支持将指定运行及其活跃后代的全部在途/热+冷 UNKNOWN 预留原子迁移至新根。
     """
 
-    max_total_actions: int
+    max_total_actions: int | None = None
+    max_total_actions_source: str | None = None
     settled_actions: int = 0
     settled_subagent_spawns_count: int = 0
     reserved_by_action: dict[str, int] = field(default_factory=dict)
@@ -1398,6 +1410,21 @@ class RootUsageBudgetTracker:
     _archived_stream_watermarks: dict[bytes, int] = field(default_factory=dict, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        if self.max_total_actions is not None and (
+            isinstance(self.max_total_actions, bool)
+            or not isinstance(self.max_total_actions, int)
+            or self.max_total_actions < 1
+        ):
+            raise ValueError("max_total_actions 必须为 None 或正整数")
+        if self.max_total_actions_source is None:
+            self.max_total_actions_source = (
+                ACTION_LIMIT_SOURCE_UNLIMITED
+                if self.max_total_actions is None
+                else ACTION_LIMIT_SOURCE_EXPLICIT
+            )
+        elif self.max_total_actions_source not in _VALID_ACTION_LIMIT_SOURCES:
+            raise ValueError(f"非法的 max_total_actions_source: {self.max_total_actions_source}")
+
         deduped: list[str] = []
         seen: set[str] = set()
         for token in self.recent_settled_ops:
@@ -1469,8 +1496,51 @@ class RootUsageBudgetTracker:
         return self.settled_actions + sum(self.reserved_by_action.values()) + sum(self.unknown_pending_by_action.values())
 
     @property
-    def remaining(self) -> int:
+    def remaining(self) -> int | None:
+        if self.max_total_actions is None:
+            return None
         return max(0, self.max_total_actions - self.committed_and_reserved)
+
+    @property
+    def action_budget_status(self) -> str:
+        """区分未设限、可用、临时预留/待核对占满与永久耗尽四种动作配额状态。"""
+        if self.max_total_actions is None:
+            return "unlimited"
+        if self.committed_and_reserved < self.max_total_actions:
+            return "available"
+        if self.settled_actions < self.max_total_actions:
+            return "temporarily_reserved"
+        return "exhausted"
+
+    def format_action_budget_rejection(self, action_label: str = "工具操作") -> dict[str, Any]:
+        """构建统一的动作配额拒绝载荷，明确区分临时在途预留与永久耗尽。"""
+        status = self.action_budget_status
+        reserved_count = sum(self.reserved_by_action.values())
+        unknown_count = sum(self.unknown_pending_by_action.values())
+        if status == "temporarily_reserved":
+            message = (
+                f"根任务累计操作配额暂被在途预留或待核对动作占满"
+                f"（已结算 {self.settled_actions}/预留 {reserved_count}/待核对 {unknown_count}/上限 {self.max_total_actions}），"
+                f"暂缓派发{action_label}，待预留释放后可重试"
+            )
+            retryable = True
+        else:
+            message = (
+                f"根任务累计操作配额已耗尽"
+                f"（已用/预留/待核对 {self.committed_and_reserved}/{self.max_total_actions}），"
+                f"拒绝继续派发{action_label}"
+            )
+            retryable = False
+        return {
+            "error": "root_budget_exceeded",
+            "budget_status": status,
+            "settled_actions": int(self.settled_actions),
+            "reserved_actions": int(reserved_count),
+            "unknown_actions": int(unknown_count),
+            "max_total_actions": int(self.max_total_actions) if self.max_total_actions is not None else None,
+            "retryable": retryable,
+            "message": message,
+        }
 
     @property
     def in_flight_reserved_model_calls(self) -> int:
@@ -1764,7 +1834,7 @@ class RootUsageBudgetTracker:
             if run_id and not self.is_action_settled(action_id):
                 self.action_run_ids.setdefault(action_id, str(run_id))
             return True
-        if self.committed_and_reserved + units > self.max_total_actions:
+        if self.max_total_actions is not None and self.committed_and_reserved + units > self.max_total_actions:
             return False
         self.reserved_by_action[action_id] = int(units)
         if run_id:
@@ -2308,7 +2378,11 @@ class RootUsageBudgetTracker:
             for k, v in unknown_actions.items()
             if k not in existing_actions and not self.is_action_settled(k) and int(v) > 0
         )
-        if add_actions > 0 and self.committed_and_reserved + add_actions > self.max_total_actions:
+        if (
+            self.max_total_actions is not None
+            and add_actions > 0
+            and self.committed_and_reserved + add_actions > self.max_total_actions
+        ):
             return False, "root_actions_budget_exceeded"
 
         new_unknown_ops_count = sum(
@@ -2499,7 +2573,8 @@ class RootUsageBudgetTracker:
                 stream_gap_ranges[str(k)] = gaps
         payload: dict[str, Any] = {
             "v": ROOT_BUDGET_LEDGER_VERSION,
-            "max_total_actions": int(self.max_total_actions),
+            "max_total_actions": int(self.max_total_actions) if self.max_total_actions is not None else None,
+            "max_total_actions_source": self.max_total_actions_source,
             "settled_actions": int(self.settled_actions),
             "settled_tool_actions": int(self.settled_tool_actions),
             "settled_subagent_spawns": int(self.settled_subagent_spawns),
@@ -2635,17 +2710,57 @@ class RootUsageBudgetTracker:
         cls,
         raw: dict[str, Any] | None,
         *,
-        default_max_total_actions: int = DEFAULT_ROOT_MAX_TOTAL_ACTIONS,
+        default_max_total_actions: int | None = None,
     ) -> "RootUsageBudgetTracker":
+        if default_max_total_actions is not None and (
+            isinstance(default_max_total_actions, bool)
+            or not isinstance(default_max_total_actions, int)
+            or default_max_total_actions < 1
+        ):
+            raise ValueError("default_max_total_actions 必须为 None 或正整数")
         if not isinstance(raw, dict):
-            return cls(max_total_actions=max(1, int(default_max_total_actions)))
+            return cls(
+                max_total_actions=default_max_total_actions,
+                max_total_actions_source=(
+                    ACTION_LIMIT_SOURCE_EXPLICIT
+                    if default_max_total_actions is not None
+                    else ACTION_LIMIT_SOURCE_UNLIMITED
+                ),
+            )
         raw_version_val = raw.get("v")
         raw_version = (
             int(raw_version_val)
             if isinstance(raw_version_val, int) and not isinstance(raw_version_val, bool)
             else 1
         )
-        max_total = max(1, int(raw.get("max_total_actions") or default_max_total_actions))
+        raw_source = raw.get("max_total_actions_source")
+        if "max_total_actions" not in raw:
+            if default_max_total_actions is None:
+                raise ValueError("root_budget_state 缺少 max_total_actions 字段，拒绝静默放宽为不设限")
+            max_total: int | None = int(default_max_total_actions)
+            max_total_source = ACTION_LIMIT_SOURCE_LEGACY_UNKNOWN
+        else:
+            raw_max = raw["max_total_actions"]
+            if raw_max is None:
+                if isinstance(raw_source, str) and raw_source not in (ACTION_LIMIT_SOURCE_UNLIMITED,):
+                    raise ValueError(
+                        f"root_budget_state max_total_actions 为空但来源标记为 {raw_source}，拒绝静默放宽"
+                    )
+                max_total = None
+                max_total_source = ACTION_LIMIT_SOURCE_UNLIMITED
+            elif isinstance(raw_max, bool) or not isinstance(raw_max, int) or raw_max < 1:
+                raise ValueError(f"root_budget_state 非法的 max_total_actions: {raw_max!r}")
+            else:
+                max_total = int(raw_max)
+                if raw_source in (
+                    ACTION_LIMIT_SOURCE_EXPLICIT,
+                    ACTION_LIMIT_SOURCE_LEGACY_DEFAULT,
+                    ACTION_LIMIT_SOURCE_LEGACY_UNKNOWN,
+                ):
+                    max_total_source = str(raw_source)
+                else:
+                    # 历史记录未显式记录来源时绝不假设为旧默认值，保留限额并标记来源不明
+                    max_total_source = ACTION_LIMIT_SOURCE_LEGACY_UNKNOWN
         reserved_raw = raw.get("reserved_by_action")
         unknown_raw = raw.get("unknown_pending_by_action")
         settled_map_raw = raw.get("settled_by_action")
@@ -2887,6 +3002,7 @@ class RootUsageBudgetTracker:
 
         tracker = cls(
             max_total_actions=max_total,
+            max_total_actions_source=max_total_source,
             settled_actions=settled_total,
             settled_subagent_spawns_count=settled_subagent_spawns_count,
             reserved_by_action=reserved,

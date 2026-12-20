@@ -13,6 +13,7 @@ CONTEXT_OVERHEAD_TOKENS = 512
 MAX_UPLOAD_FILES = 20
 DEFAULT_MAX_PENDING_UNKNOWN_MODEL_OPS = 256
 MAX_PENDING_UNKNOWN_MODEL_OPS_UPPER_BOUND = 100_000
+MAX_ROOT_TOTAL_ACTIONS_UPPER_BOUND = 100_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,7 +128,7 @@ class RunRuntimeSettings:
     max_subagents_per_session_window: int = 48
     max_delegation_depth: int = 2
     unknown_model_context_window: int = 32768
-    default_root_max_total_actions: int = 200
+    default_root_max_total_actions: int | None = None
     root_max_total_actions: int | None = None
     root_max_model_calls: int | None = None
     root_max_total_tokens: int | None = None
@@ -138,6 +139,16 @@ class RunRuntimeSettings:
     stagnation_min_window_tokens: int = 200
 
     def __post_init__(self) -> None:
+        for field_name in ("default_root_max_total_actions", "root_max_total_actions"):
+            val = getattr(self, field_name)
+            if val is not None and (
+                isinstance(val, bool)
+                or not isinstance(val, int)
+                or not (1 <= val <= MAX_ROOT_TOTAL_ACTIONS_UPPER_BOUND)
+            ):
+                raise ValueError(
+                    f"{field_name} 必须为 None 或位于 [1, {MAX_ROOT_TOTAL_ACTIONS_UPPER_BOUND}] 范围内的正整数"
+                )
         if (
             isinstance(self.max_pending_unknown_model_ops, bool)
             or not isinstance(self.max_pending_unknown_model_ops, int)
