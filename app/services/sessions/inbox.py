@@ -2243,13 +2243,15 @@ async def execute_session_inbox_wakeup(
                 )
                 return None
 
-            if not await is_active_tenant_member(db, batch.tenant_id, actor.id):
+            actor_id = int(actor.id)
+
+            if not await is_active_tenant_member(db, batch.tenant_id, actor_id):
                 if await has_tenant_membership_records(db, batch.tenant_id):
                     await _expire_wakeup_batch_with_audit(
                         db,
                         batch,
                         session_id=session.id,
-                        actor_id=actor.id,
+                        actor_id=actor_id,
                         reason="会话执行主体在当前租户中已停用，已拒绝收件箱唤醒",
                         now=now,
                     )
@@ -2586,8 +2588,8 @@ async def execute_session_inbox_wakeup(
                     record_audit_event(
                         db,
                         "inbox_event_dead_lettered",
-                        actor_id=actor.id,
-                        target_id=actor.id,
+                        actor_id=actor_id,
+                        target_id=actor_id,
                         tenant_id=batch.tenant_id,
                         resource_type="session_inbox",
                         resource_id=session.id,
@@ -2612,7 +2614,7 @@ async def execute_session_inbox_wakeup(
             prep = await prepare_inbox_events_for_delivery(
                 db,
                 events=events,
-                actor_id=actor.id,
+                actor_id=actor_id,
                 tenant_id=batch.tenant_id,
                 session_id=session.id,
                 max_tokens=envelope_token_budget,
@@ -2683,8 +2685,8 @@ async def execute_session_inbox_wakeup(
                     record_audit_event(
                         db,
                         "inbox_event_dead_lettered",
-                        actor_id=actor.id,
-                        target_id=actor.id,
+                        actor_id=actor_id,
+                        target_id=actor_id,
                         tenant_id=batch.tenant_id,
                         resource_type="session_inbox",
                         resource_id=session.id,
@@ -2719,7 +2721,7 @@ async def execute_session_inbox_wakeup(
             for replay_idx in range(1, 33):
                 prior_run = await db.scalar(
                     select(AgentRun).where(
-                        AgentRun.owner_id == actor.id,
+                        AgentRun.owner_id == actor_id,
                         AgentRun.request_key == request_key,
                     )
                 )
@@ -2732,7 +2734,7 @@ async def execute_session_inbox_wakeup(
             try:
                 created_run = await create_run(
                     db,
-                    actor.id,
+                    actor_id,
                     agent_id=run_agent_id,
                     session_id=session.id,
                     thread_id=session.thread_id,
@@ -2812,7 +2814,7 @@ async def execute_session_inbox_wakeup(
                     created_run.id,
                     space_assistant_agent.id,
                     effective_cred_actor_id,
-                    extra_actor_id=actor.id,
+                    extra_actor_id=actor_id,
                     agent_owner_id=run_credential_actor_id,
                     graceful_agent_degrade=True,
                     agent_public_only=(run_credential_actor_id is None),
@@ -2834,7 +2836,7 @@ async def execute_session_inbox_wakeup(
                 if verified_overflow_ids.get(ev.id)
             ]
             if overflow_artifact_ids:
-                owned_overflow_map = await load_owned_ready_artifacts_map(db, actor.id, overflow_artifact_ids)
+                owned_overflow_map = await load_owned_ready_artifacts_map(db, actor_id, overflow_artifact_ids)
                 for art in owned_overflow_map.values():
                     if art.run_id is None:
                         art.run_id = created_run.id
@@ -2847,7 +2849,7 @@ async def execute_session_inbox_wakeup(
                     await link_existing_artifacts_to_run_message(
                         db,
                         run_id=created_run.id,
-                        owner_id=actor.id,
+                        owner_id=actor_id,
                         artifact_ids=overflow_artifact_ids,
                         include_in_context=False,
                     )

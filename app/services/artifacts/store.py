@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence, Set as AbstractSet
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import hashlib
@@ -18,9 +18,10 @@ from uuid import uuid4
 from botocore.exceptions import BotoCoreError, ClientError
 from loguru import logger
 from sqlalchemy import event as sa_event, func, or_, select, text, union, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, InvalidRequestError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm.attributes import set_committed_value
+from sqlalchemy.orm.exc import ObjectDeletedError
 
 from app.core.custom_exception import CustomException
 from app.core.enums.agent import AgentWorkspaceMode
@@ -157,17 +158,27 @@ def _parse_optional_nonneg_int(raw: Any) -> int | None:
     return None
 
 
-def _expire_clean_policy_objects(db: AsyncSession) -> None:
-    """使 Session 身份缓存中未修改的策略/租户/授权实体失效，防止配额终审命中上传前旧策略。"""
+async def _refresh_clean_policy_objects_in_tx(db: AsyncSession) -> None:
+    """在异步事务内原地刷新 Session 身份缓存中未修改的策略/租户/授权实体。
+
+    相比同步 `db.expire(obj)`，原地 `await db.refresh(obj)` 既能 100% 穿透 Session 缓存读到并发事务最新提交值，
+    又绝不将调用方已持有的 `Admin`/`Tenant`/`ResourceGrant` 实体留在未加载 `expired` 状态，彻底杜绝异步 `MissingGreenlet`。
+    """
     sync_session = getattr(db, "sync_session", None)
     if sync_session is None:
         return
     pending = set(sync_session.dirty) | set(sync_session.new) | set(sync_session.deleted)
-    for obj in list(sync_session.identity_map.values()):
-        if obj in pending:
-            continue
-        if getattr(obj.__class__, "__tablename__", None) in _LIVE_POLICY_CACHE_TABLES:
-            db.expire(obj)
+    targets = [
+        obj
+        for obj in list(sync_session.identity_map.values())
+        if obj not in pending and getattr(obj.__class__, "__tablename__", None) in _LIVE_POLICY_CACHE_TABLES
+    ]
+    for obj in targets:
+        try:
+            await db.refresh(obj)
+        except (InvalidRequestError, ObjectDeletedError):
+            with suppress(Exception):
+                sync_session.expunge(obj)
 
 
 @contextmanager
@@ -325,14 +336,15 @@ async def _resolve_live_tenant_storage_limits_in_tx(
     max_file_count: int | None = None,
 ) -> ArtifactPublishLimits:
     """在当前数据库事务内绕过 Session 缓存解析租户实时存储配额，用于无 AgentRun 绑定入口（如上传完成、无 run_id 溢出产物）。"""
-    _expire_clean_policy_objects(db)
     tenant_out = None
     with _force_populate_existing_selects(db):
         try:
             if get_tenant_scope().mode == TenantScopeMode.UNSET:
                 with tenant_scope(int(tenant_id)):
+                    await _refresh_clean_policy_objects_in_tx(db)
                     tenant_out = await get_tenant(db, int(tenant_id))
             else:
+                await _refresh_clean_policy_objects_in_tx(db)
                 tenant_out = await get_tenant(db, int(tenant_id))
         except CustomException as exc:
             if exc.error_code != "TENANT_NOT_FOUND":
@@ -396,15 +408,16 @@ async def _resolve_live_artifact_publish_limits_in_tx(
     """在当前数据库事务内绕过 Session 缓存解析并单调收窄交付物发布配额（原授权上限 ∩ 租户/主体/委托实时策略）。"""
     base_single = generated_max_bytes(artifact_settings) if default_max_single_bytes is None else int(default_max_single_bytes)
     if run is not None and run.tenant_id is not None:
-        _expire_clean_policy_objects(db)
         fresh_run = await _refresh_run_chain_in_tx(db, run)
         assert fresh_run is not None
         app_settings = AppSettings(artifact=artifact_settings)
         with _force_populate_existing_selects(db):
             if get_tenant_scope().mode == TenantScopeMode.UNSET:
                 with tenant_scope(int(fresh_run.tenant_id)):
+                    await _refresh_clean_policy_objects_in_tx(db)
                     policy_facts = await resolve_run_policy_facts(db, fresh_run, settings=app_settings, skip_agent_access=True)
             else:
+                await _refresh_clean_policy_objects_in_tx(db)
                 policy_facts = await resolve_run_policy_facts(db, fresh_run, settings=app_settings, skip_agent_access=True)
         if not policy_facts.principal_active:
             raise ArtifactQuotaExceededError(policy_facts.principal_denial_message or "所属租户或执行主体授权已失效，拒绝发布交付物")
