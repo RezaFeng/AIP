@@ -2059,13 +2059,15 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
                 requested_max_output_tokens=req_out,
                 role=eff_role,
                 attempt=deps.attempt,
+                run_settings=deps.settings.run,
             )
         if not ok:
-            detail = (
-                "根任务累计 Token 预算已达上限"
-                if reason == "root_tokens_budget_exceeded"
-                else "根任务累计模型调用次数已达上限"
-            )
+            if reason == "root_tokens_budget_exceeded":
+                detail = "根任务累计 Token 预算已达上限"
+            elif reason == "root_unknown_model_ops_backpressure_exceeded":
+                detail = "根任务待核对 UNKNOWN 模型调用数量已达背压上限"
+            else:
+                detail = "根任务累计模型调用次数已达上限"
             raise UsageLimitExceeded(detail)
         clamped_max_output: int | None = None
         if tracker is not None and tracker.max_total_tokens is not None:
