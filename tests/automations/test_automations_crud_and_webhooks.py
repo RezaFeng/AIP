@@ -23,6 +23,7 @@ import app.services.automations.dispatcher as automation_dispatcher
 from app.services.automations.spec import compute_hmac_signature
 from app.services.automations.tool_source import AutomationToolSource
 from app.services.runtime.attempts import claim_run
+from app.services.runtime.lifecycle import create_run
 import app.services.runtime.attempts as runs_attempts
 from app.services.tools.execution import _NativeAskUserToolSource
 from app.services.tools.bindings import ToolContext, ToolSourceContext
@@ -271,14 +272,17 @@ async def test_headless_tool_boundaries_ask_user_stripped_and_anti_recursion(tmp
 @pytest.mark.anyio
 async def test_chat_tool_create_webhook_hides_secret_and_wraps_errors(tmp_path: Path) -> None:
     async with v2_test_env(tmp_path, seed_default_model=True, seed_default_agent=True) as env:
-        async with env.sessions() as db:
+        async with env.sessions.begin() as db:
             model = await db.get(ModelCatalog, 1)
             assert model is not None
-            root_run = AgentRun(id="run-chat-1", owner_id=2, thread_id="t-chat-1", state=RunState.RUNNING)
-            specs = await AutomationToolSource().specs(db, root_run, context=ToolSourceContext(sessions=env.sessions, model=model))
+            root_run = await create_run(db, 2, input_text="对话建 Webhook", model_id=1)
+            claimed_run = await claim_run(db, root_run.id, lease_seconds=60)
+            specs = await AutomationToolSource().specs(db, claimed_run, context=ToolSourceContext(sessions=env.sessions, model=model))
             create_spec = next(spec for spec in specs if spec.name == "create_automation")
+            run_id = claimed_run.id
+            lease_token = claimed_run.lease_token or ""
 
-        tool_ctx = ToolContext(sessions=env.sessions, run_id="run-chat-1", owner_id=2, lease_token="lease")
+        tool_ctx = ToolContext(sessions=env.sessions, run_id=run_id, owner_id=2, lease_token=lease_token)
         tool = create_spec.factory(tool_ctx)
 
         # 1. 创建 Webhook 自动化：返回值绝不含明文密钥

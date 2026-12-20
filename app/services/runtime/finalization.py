@@ -27,6 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.context_budget import ContextBudgetExceededError
 from app.core.enums.agent import AgentWorkspaceMode
+from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.core.enums.common import MessageRole
 from app.core.enums.run import (
     InterruptKind,
@@ -88,6 +89,7 @@ from app.services.runtime.steps import (
 )
 from app.services.sandbox.mounts import build_isolated_merge_metadata
 from app.services.sandbox.workspace import ensure_workspace_merge_intent_in_tx
+import app.services.artifacts.store as artifact_store
 import app.services.tools.builtin.workspace as workspace_tools
 from app.services.tools.builtin.workspace import (
     UnrecoverableWorkspaceDeliverableError,
@@ -240,12 +242,38 @@ async def complete_run(
     return completed
 
 
+async def _discard_pending_run_artifacts(
+    db: AsyncSession,
+    run_id: str,
+    *,
+    tenant_id: int | None = None,
+) -> int:
+    """运行转入取消/失败/超时终态时，即时将该 Run 未晋升的 PENDING 生成产物置为 DELETED。"""
+    artifact_cls = artifact_store.Artifact
+    conds = [
+        artifact_cls.run_id == run_id,
+        artifact_cls.source == ArtifactOrigin.GENERATED,
+        artifact_cls.state == ArtifactState.PENDING,
+        artifact_cls.is_deleted == 0,
+    ]
+    if tenant_id is not None:
+        conds.append(artifact_cls.tenant_id == int(tenant_id))
+    res = await db.execute(
+        update(artifact_cls)
+        .where(*conds)
+        .values(state=ArtifactState.DELETED, is_deleted=1)
+        .execution_options(synchronize_session=False)
+    )
+    return int(res.rowcount or 0)
+
+
 async def detach_interrupted_run(
     db: AsyncSession,
     run_id: str,
     *,
     final_text: str,
     now: datetime | None = None,
+    artifact_settings: ArtifactStorageSettings | None = None,
 ) -> AgentRun:
     """将处于 INTERRUPTED（等待子代理）的主运行平滑收尾为 COMPLETED 并释放 active_thread_id，不提交未闭合检查点。"""
     if not final_text.strip() or len(final_text) > 262144:
@@ -255,6 +283,13 @@ async def detach_interrupted_run(
         raise RunNotFoundError("运行不存在")
     if run.state != RunState.INTERRUPTED:
         raise RunConflictError("仅允许对等待中断中的运行执行转后台收尾")
+    non_settled_actions = await list_run_non_settled_actions(
+        db,
+        tenant_id=int(run.tenant_id),
+        run_id=run_id,
+    )
+    if non_settled_actions:
+        raise RunConflictError("存在未结算或未确认的工具操作记录，拒绝转后台完成运行")
     completed_at = now or shanghai_now(naive=True)
     completed = await transition_run_state(
         db,
@@ -263,9 +298,34 @@ async def detach_interrupted_run(
         now=completed_at,
         notify_listeners=False,
     )
-    # 显式清空 checkpoint_id 且不写入 committed_checkpoint_id，由下一轮主运行的 reconcile_checkpoint 自动愈合未闭合工具磁带
-    await db.execute(update(AgentRun).where(AgentRun.id == completed.id).values(checkpoint_id=None).execution_options(synchronize_session=False))
+    promoted_via_hook = False
+    for hook in iter_run_completion_hooks():
+        await hook(db, completed, completed_at, artifact_settings=artifact_settings)
+        if hook is artifact_store.promote_pending_run_artifacts:
+            promoted_via_hook = True
+    if not promoted_via_hook:
+        await artifact_store.promote_pending_run_artifacts(
+            db,
+            completed,
+            completed_at,
+            artifact_settings=artifact_settings,
+        )
+    # 显式清空 checkpoint_id 且递增 version（不写入 committed_checkpoint_id，由下一轮主运行 reconcile_checkpoint 愈合未闭合工具磁带）
+    current_version = 0 if completed.version is None else int(completed.version)
+    clear_res = await db.execute(
+        update(AgentRun)
+        .where(
+            AgentRun.id == completed.id,
+            AgentRun.tenant_id == int(completed.tenant_id),
+            AgentRun.version == current_version,
+        )
+        .values(checkpoint_id=None, version=current_version + 1)
+        .execution_options(synchronize_session=False)
+    )
+    if clear_res.rowcount != 1:
+        raise RunConflictError("运行版本已变更，拒绝清空转后台检查点指针")
     completed.checkpoint_id = None
+    completed.version = current_version + 1
     db.add(AgentRunMessage(run_id=run_id, owner_id=completed.owner_id, role=MessageRole.ASSISTANT, content=final_text))
     await db.flush()
     await _append_delivery(db, completed, final_text)
@@ -301,7 +361,7 @@ async def fail_run(
     run = await db.get(AgentRun, run_id)
     if run is None:
         raise RunNotFoundError("运行不存在")
-    return await transition_run_state(
+    failed = await transition_run_state(
         db,
         run,
         RunState.FAILED,
@@ -310,6 +370,8 @@ async def fail_run(
         failure_code=failure_code,
         checkpoint_id=checkpoint_id,
     )
+    await _discard_pending_run_artifacts(db, run_id, tenant_id=attempt.tenant_id)
+    return failed
 
 
 async def timeout_run(
@@ -325,7 +387,7 @@ async def timeout_run(
     run = await db.get(AgentRun, run_id)
     if run is None:
         raise RunNotFoundError("运行不存在")
-    return await transition_run_state(
+    timed_out = await transition_run_state(
         db,
         run,
         RunState.TIMED_OUT,
@@ -333,6 +395,8 @@ async def timeout_run(
         attempt=attempt,
         failure_code=failure_code,
     )
+    await _discard_pending_run_artifacts(db, run_id, tenant_id=attempt.tenant_id)
+    return timed_out
 
 
 def extract_plain_text_input(content: str | list[str | BinaryContent | ImageUrl]) -> str:
@@ -412,6 +476,7 @@ async def finish_interrupted(
                     db.info["_harness_snapshot_closed_run_id"] = run_id
                 if run.state == RunState.CANCEL_REQUESTED and same_attempt:
                     interrupted_result = await acknowledge_cancel(db, run_id, attempt)
+                    await _discard_pending_run_artifacts(db, run_id, tenant_id=attempt.tenant_id)
                 elif run.state == RunState.RUNNING and same_attempt:
                     if failure_code in set(RunTimeoutReason):
                         interrupted_result = await timeout_run(db, run_id, attempt, failure_code)
@@ -691,9 +756,11 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
         )
         if current_run is not None and current_run.state == RunState.CANCEL_REQUESTED:
             final_result = await acknowledge_cancel(db, ctx.run_id, ctx.attempt)
+            await _discard_pending_run_artifacts(db, ctx.run_id, tenant_id=ctx.attempt.tenant_id)
         elif current_run is None or live_facts is None or not live_facts.principal_active:
             await request_cancel(db, ctx.run_id, ctx.run.owner_id)
             final_result = await acknowledge_cancel(db, ctx.run_id, ctx.attempt)
+            await _discard_pending_run_artifacts(db, ctx.run_id, tenant_id=ctx.attempt.tenant_id)
         else:
             if outcome.checkpoint_id:
                 prev_cursor = outcome.state.cursor if isinstance(outcome.state.cursor, Mapping) else {}

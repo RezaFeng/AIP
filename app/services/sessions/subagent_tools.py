@@ -1603,6 +1603,7 @@ class SubagentDelegationToolSource:
                 run=run,
                 facts=policy_facts,
                 access_tier=access_tier,
+                effect=ToolEffect.WRITE,
                 prompt_fragment=frag,
                 action_domain=ToolActionDomain.ORCHESTRATION_DISPATCH,
             ),
@@ -1613,6 +1614,7 @@ class SubagentDelegationToolSource:
                 run=run,
                 facts=policy_facts,
                 access_tier=access_tier,
+                effect=ToolEffect.READ,
             ),
             make_delegation_spec(
                 run.id,
@@ -1621,6 +1623,7 @@ class SubagentDelegationToolSource:
                 run=run,
                 facts=policy_facts,
                 access_tier=access_tier,
+                effect=ToolEffect.WRITE,
                 action_domain=ToolActionDomain.ORCHESTRATION_DISPATCH,
             ),
             make_delegation_spec(
@@ -1658,6 +1661,7 @@ class SubagentMapToolSource:
                 run=run,
                 facts=getattr(context, "policy_facts", None),
                 access_tier=getattr(context, "access_tier", None),
+                effect=ToolEffect.WRITE,
                 action_domain=ToolActionDomain.ORCHESTRATION_DISPATCH,
             ),
         )

@@ -19,6 +19,7 @@ from app.services.artifacts.access import resolve_sandbox_input_artifacts
 from app.services.automations.tool_source import AutomationToolSource
 from app.services.harness.prompts import build_system_prompt
 from app.services.projects.hooks import register_project_plugins
+from app.services.runtime.attempts import claim_run
 from app.services.projects.tool_source import (
     PIN_PROJECT_FILE_ENTRY,
     UPDATE_PROJECT_INSTRUCTIONS_ENTRY,
@@ -215,12 +216,15 @@ async def test_project_tool_source_scoping_approval_preview_and_persistence(tmp_
             "note": "口径文档",
         }
 
-        # 实际执行 append / replace / pin_project_file 并校验落库
+        # 实际执行 append / replace / pin_project_file 并校验落库（需先认领运行获得有效租约）
+        async with env.sessions.begin() as db:
+            claimed_proj_run = await claim_run(db, run_id, lease_seconds=60)
+            proj_lease_token = claimed_proj_run.lease_token or ""
         tool_ctx = ToolContext(
             sessions=env.sessions,
             run_id=run_id,
             owner_id=1,
-            lease_token="test-lease",
+            lease_token=proj_lease_token,
             settings=AppSettings(),
         )
         upd_tool = specs[0].factory(tool_ctx)
@@ -385,19 +389,20 @@ async def test_project_automations_scoping_tool_dispatch_and_cascades(tmp_path: 
         ).json()
 
         auto_source = AutomationToolSource()
-        async with env.sessions() as db:
-            run_row = await db.get(AgentRun, proj_run["id"])
+        async with env.sessions.begin() as db:
+            claimed_auto_run = await claim_run(db, proj_run["id"], lease_seconds=60)
             model_row = await db.get(ModelCatalog, 1)
-            assert run_row is not None and model_row is not None
+            assert model_row is not None
             auto_specs = await auto_source.specs(
-                db, run_row, context=ToolSourceContext(sessions=env.sessions, model=model_row, settings=AppSettings())
+                db, claimed_auto_run, context=ToolSourceContext(sessions=env.sessions, model=model_row, settings=AppSettings())
             )
+            auto_lease_token = claimed_auto_run.lease_token or ""
         create_auto_spec = next(spec for spec in auto_specs if spec.name == "create_automation")
         tool_ctx = ToolContext(
             sessions=env.sessions,
             run_id=proj_run["id"],
             owner_id=1,
-            lease_token="test-lease",
+            lease_token=auto_lease_token,
             settings=AppSettings(),
         )
         create_auto_tool = create_auto_spec.factory(tool_ctx)

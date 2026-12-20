@@ -709,7 +709,7 @@ async def link_run_task_metadata(
     elif run.state == RunState.RUNNING and run.lease_token:
         await get_run_task_list_store().persist_run_task_list(db, run.id, attempt_from_run(run), updated)
     elif run.state in (RunState.INTERRUPTED, RunState.QUEUED) and not run.lease_token:
-        expected_version = int(run.version or 1)
+        expected_version = 0 if run.version is None else int(run.version)
         result = await db.execute(
             update(AgentRun)
             .where(

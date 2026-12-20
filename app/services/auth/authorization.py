@@ -9,8 +9,9 @@ from typing import Any, Protocol
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.custom_exception import CustomException
 from app.core.enums.agent import AgentWorkspaceMode
-from app.core.enums.governance import ResourceType
+from app.core.enums.governance import PermissionCode, ResourceType
 from app.core.enums.run import RunCallKind, RunTriggerSource
 from app.core.enums.tool import (
     ACCESS_TIER_RANK,
@@ -21,9 +22,10 @@ from app.core.enums.tool import (
     narrow_access_tier,
 )
 from app.core.registry import PluginRegistry
-from app.core.security import build_execution_principal_from_run
+from app.core.security import build_actor_context, build_execution_principal_from_run
 from app.core.settings import AppSettings
-from app.core.tenant import TenantScopeMode, get_tenant_scope, tenant_scope
+from app.core.tenant import TenantScopeMode, get_tenant_scope, system_cross_tenant_scope, tenant_scope
+from app.models.auth import Admin
 from app.models.governance import ResourceGrant
 from app.models.run import AgentRun
 from app.models.tenant import Tenant
@@ -598,6 +600,30 @@ def _extract_agent_grant_narrowing(
     return result
 
 
+async def _principal_has_automation_create(
+    db: AsyncSession,
+    *,
+    tenant_id: int,
+    user_id: int,
+) -> bool:
+    """基于租户 RBAC 实时核验主体是否持有 PermissionCode.AUTOMATION_CREATE（平台管理员自动放行）。"""
+    with system_cross_tenant_scope("automation_create_rbac_check"):
+        user = await db.get(Admin, int(user_id))
+    if user is None or user.status != 1 or user.is_deleted != 0:
+        return False
+    if user.is_platform_admin:
+        return True
+    try:
+        if get_tenant_scope().mode == TenantScopeMode.UNSET:
+            with tenant_scope(tenant_id):
+                actor_ctx = await build_actor_context(db, user, tenant_id, session_id="runtime")
+        else:
+            actor_ctx = await build_actor_context(db, user, tenant_id, session_id="runtime")
+    except CustomException:
+        return False
+    return actor_ctx.has_permission(PermissionCode.AUTOMATION_CREATE)
+
+
 async def resolve_run_policy_facts(
     db: AsyncSession,
     run: AgentRun,
@@ -787,7 +813,12 @@ async def resolve_run_policy_facts(
             else:
                 principal_allowed_builtins = run_builtins
 
-    principal_caps: tuple[Capability, ...] = (
+    can_create_automation = await _principal_has_automation_create(
+        db,
+        tenant_id=tenant_id,
+        user_id=int(principal.initiator_user_id),
+    )
+    principal_caps_list: list[Capability] = [
         workspace_capability(CapabilityOperation.READ, workspace_mode=principal_ws_mode, scope_id=run_scope_id),
         workspace_capability(CapabilityOperation.WRITE, workspace_mode=principal_ws_mode, scope_id=run_scope_id),
         sandbox_capability(
@@ -807,18 +838,24 @@ async def resolve_run_policy_facts(
         memory_capability(CapabilityOperation.READ, tenant_id=tenant_id),
         memory_capability(CapabilityOperation.WRITE, tenant_id=tenant_id),
         automation_capability(CapabilityOperation.READ),
-        automation_capability(
-            CapabilityOperation.CREATE,
-            approval_policy=principal.automation_approval_policy,
-        ),
+    ]
+    if can_create_automation:
+        principal_caps_list.append(
+            automation_capability(
+                CapabilityOperation.CREATE,
+                approval_policy=principal.automation_approval_policy,
+            )
+        )
+    principal_caps_list.append(
         agent_delegation_capability(
             max_depth=effective_max_depth,
             max_children_per_run=effective_per_run_sub_budget,
             max_children_per_window=effective_window_sub_budget,
             max_subagent_budget=effective_window_sub_budget,
             allowed_builtin_capabilities=principal_allowed_builtins,
-        ),
+        )
     )
+    principal_caps: tuple[Capability, ...] = tuple(principal_caps_list)
 
     delegation_tier: str | None = None
     delegation_ws_mode: str | None = None

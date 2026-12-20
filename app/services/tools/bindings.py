@@ -13,6 +13,7 @@ from pydantic_ai.tools import RunContext, Tool
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 from pydantic_ai_harness import FileSystem, Shell
 from pydantic_ai_harness.tool_output_limits import Band, Spill, ToolOutputLimits, Truncate, WorkspaceOverflowStore
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.model import ModelCapability
@@ -26,6 +27,7 @@ from app.core.enums.tool import (
     ToolKind,
     ToolSchemaMode,
 )
+from app.core.execution import AttemptRef, RunConflictError, attempt_fencing_predicates, attempt_from_run
 from app.core.registry import PluginRegistry
 from app.core.security import ExecutionPrincipal, build_execution_principal_from_run
 from app.core.settings import AppSettings, McpSettings
@@ -151,6 +153,76 @@ class ToolContext:
         if run is None:
             raise ValueError("工具授权已失效")
         return run
+
+    def authoritative_principal(self) -> ExecutionPrincipal | None:
+        auth_inv = self.runtime.authorized_invocation
+        if auth_inv is not None:
+            return auth_inv.principal
+        return self.principal
+
+    def authorized_denial_json(self, display_name: str) -> str | None:
+        auth_inv = self.runtime.authorized_invocation
+        if auth_inv is not None and auth_inv.decision.is_denied:
+            return build_auth_denial_json(auth_inv.decision, display_name)
+        return None
+
+    async def require_active_attempt(
+        self,
+        db: AsyncSession,
+        *,
+        enabled: Callable[[AgentRun], bool],
+    ) -> tuple[AgentRun, AttemptRef]:
+        """校验当前运行处于活跃 RUNNING 且租约有效，并结合 AuthorizedInvocation 主体核验返回强类型 AttemptRef。"""
+        principal = self.authoritative_principal()
+        effective_owner_id = int(principal.run_owner_id) if principal is not None else int(self.owner_id)
+        check_ctx = self if effective_owner_id == self.owner_id else replace(self, owner_id=effective_owner_id)
+        try:
+            run = await check_ctx.require_active(db, enabled=enabled)
+        except ValueError:
+            await db.rollback()
+            raise RunConflictError("执行器租约已失效或运行授权已撤销") from None
+        if principal is not None and int(run.tenant_id) != int(principal.tenant_id):
+            await db.rollback()
+            raise RunConflictError("运行租户与已授权执行主体不一致")
+        attempt = attempt_from_run(run)
+        if not attempt.token or attempt.token != self.lease_token:
+            await db.rollback()
+            raise RunConflictError("执行器租约令牌已失效")
+        return run, attempt
+
+    async def verify_attempt_before_commit(
+        self,
+        db: AsyncSession,
+        expected_attempt: AttemptRef,
+        *,
+        enabled: Callable[[AgentRun], bool] | None = None,
+    ) -> AgentRun:
+        """在写工具 db.commit() 前于同一事务内复核 AgentRun 活跃状态与 AttemptRef 租约围栏，失权则回滚抛 RunConflictError。"""
+        stmt = (
+            select(AgentRun)
+            .where(
+                *attempt_fencing_predicates(AgentRun, expected_attempt),
+                AgentRun.state == RunState.RUNNING,
+                AgentRun.is_deleted == 0,
+            )
+            .execution_options(populate_existing=True)
+        )
+        bind = db.get_bind()
+        if bind is not None and bind.dialect.name == "postgresql":
+            stmt = stmt.with_for_update()
+        live_run = await db.scalar(stmt)
+        if live_run is None or not self.lease_token or live_run.lease_token != self.lease_token:
+            await db.rollback()
+            raise RunConflictError("提交前复核执行器租约已失效，已回滚写入")
+        principal = self.authoritative_principal()
+        effective_owner_id = int(principal.run_owner_id) if principal is not None else int(self.owner_id)
+        check_ctx = self if effective_owner_id == self.owner_id else replace(self, owner_id=effective_owner_id)
+        predicate = enabled if enabled is not None else (lambda current: current.id == expected_attempt.run_id)
+        active = await check_ctx.check_active(db, enabled=predicate, run=live_run)
+        if active is None:
+            await db.rollback()
+            raise RunConflictError("提交前复核运行授权已失效，已回滚写入")
+        return active
 
 
 @dataclass(frozen=True, slots=True)
@@ -863,6 +935,39 @@ def finalize_resolved_toolset(
     final_capabilities = list(capabilities)
     if not any(isinstance(cap, ToolOutputLimits) for cap in final_capabilities):
         final_capabilities.append(_build_tool_output_limits(final_capabilities))
+    for cap in final_capabilities:
+        if isinstance(cap, ToolOutputLimits):
+            cap_toolset = cap.get_toolset()
+            if cap_toolset is not None:
+                cap_tools_map = getattr(cap_toolset, "tools", None)
+                injected_names = (
+                    tuple(cap_tools_map.keys())
+                    if isinstance(cap_tools_map, Mapping) and cap_tools_map
+                    else ("read_tool_result",)
+                )
+                for injected_name in injected_names:
+                    if injected_name not in resolved_specs:
+                        resolved_specs[injected_name] = build_tool_spec(
+                            ToolDefinition(
+                                name=injected_name,
+                                effect=ToolEffect.READ,
+                                recovery=RecoveryPolicy.SAFE,
+                                call_kind=RunCallKind.TOOL,
+                                display_name="读取溢出工具结果" if injected_name == "read_tool_result" else injected_name,
+                                consumes_tool_budget=True,
+                                uses_execution_slot=True,
+                                action_domain=ToolActionDomain.EPHEMERAL_SANDBOX,
+                            ),
+                            factory=lambda _ctx, _n=injected_name: Tool(lambda: "", name=_n),
+                            enabled=lambda _run: True,
+                            decision=ToolAuthorizationDecision(
+                                outcome=ToolAuthOutcome.ALLOW,
+                                reason=ToolAuthReason.ALLOWED,
+                                source="builtin_capability",
+                            ),
+                            resource_type="workspace",
+                            resource_id="tool_output_overflow",
+                        )
     return ResolvedToolset(
         toolset=toolset,
         extra_toolsets=tuple(extra_toolsets),

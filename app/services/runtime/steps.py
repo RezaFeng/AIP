@@ -95,7 +95,7 @@ from app.core.settings import AppSettings, WorkerSettings
 from app.core.tenant import TenantScopeMode, get_tenant_scope
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog
-from app.models.run import AgentRun, AgentRunMessage, RunInterrupt, RunStepSnapshot, ThreadMessageChunk
+from app.models.run import AgentRun, AgentRunMessage, RunInterrupt, RunStepSnapshot, RunToolAction, ThreadMessageChunk
 from app.services.auth.approvals import (
     ApprovedActionEvidence,
     allowed_session_tools,
@@ -2391,7 +2391,8 @@ class ToolGovernanceCapability(AbstractCapability[HarnessDeps]):
         last_resp = next((m for m in reversed(ctx.messages) if isinstance(m, ModelResponse)), None)
         all_calls = last_resp.tool_calls if last_resp is not None else [call]
         action_calls = [tc for tc in all_calls if not deps.is_control_tool(tc.tool_name)]
-        if ctx.tool_call_approved:
+        has_verified_approval = bool(ctx.tool_call_approved and call.tool_call_id in deps.approved_evidence)
+        if has_verified_approval:
             deps.approved_call_ids.add(call.tool_call_id)
             if deps.state.unconfirmed_writes:
                 resolved_name = deps.resolved_toolset.aliases.get(call.tool_name, call.tool_name)
@@ -2406,12 +2407,27 @@ class ToolGovernanceCapability(AbstractCapability[HarnessDeps]):
                         )
                     )
                 ]
+        elif ctx.tool_call_approved:
+            # 随行挂起的 held_call_ids 虽由 pydantic_ai 以 ToolApproved 唤醒，但并无真实用户审批证据，绝不豁免策略与会话放行重验
+            deps.approved_call_ids.discard(call.tool_call_id)
         if not is_control:
             approval_ids, policy_denied = await _evaluate_action_batch_approval(deps, last_resp, action_calls)
-            if not ctx.tool_call_approved:
+            if not has_verified_approval:
                 if call.tool_call_id in policy_denied:
+                    denied_action_id = deps.current_step_action_ids.get(call.tool_call_id)
+                    if denied_action_id is not None:
+                        async with deps.sessions.begin() as db:
+                            await settle_unstarted_action(
+                                db,
+                                denied_action_id,
+                                tenant_id=deps.attempt.tenant_id,
+                                attempt=deps.attempt,
+                                outcome=ToolActionState.REJECTED,
+                                auth_ref=f"policy:{ToolAuthReason.DENY_UNAPPROVED.value}",
+                                result_ref={"content": _DENY_UNAPPROVED_MESSAGE},
+                            )
                     return ToolDenied(_DENY_UNAPPROVED_MESSAGE)
-                if approval_ids:
+                if approval_ids and (not ctx.tool_call_approved or call.tool_call_id in approval_ids):
                     raise ApprovalRequired(metadata={"needs_user_approval": call.tool_call_id in approval_ids})
 
         await _sync_execution_phase(deps, RunExecutionPhase.TOOL_EXECUTING)
@@ -2495,6 +2511,40 @@ async def _build_deferred_tool_results(interrupt: RunInterrupt, pending_json: Ma
                 approvals[call_id] = ToolDenied(_REJECTED_TOOL_MESSAGE)
                 if isinstance(action_id, str) and action_id:
                     ledger_updates.append((action_id, False, f"interrupt:{interrupt.id}", {"content": _REJECTED_TOOL_MESSAGE}))
+        held_ids_clean = [str(h) for h in (pending_json.get("held_call_ids") or ()) if isinstance(h, str) and h]
+        held_action_map: dict[str, str] = {}
+        raw_held_actions = pending_json.get("held_action_ids")
+        if isinstance(raw_held_actions, Mapping):
+            for hk, hv in raw_held_actions.items():
+                if isinstance(hk, str) and isinstance(hv, str) and hk and hv:
+                    held_action_map[hk] = hv
+        missing_held_ids = [hid for hid in held_ids_clean if hid not in held_action_map]
+        if missing_held_ids:
+            async with deps.sessions() as db:
+                held_rows = (
+                    await db.scalars(
+                        select(RunToolAction).where(
+                            RunToolAction.tenant_id == deps.attempt.tenant_id,
+                            RunToolAction.run_id == deps.run_config.run_id,
+                            RunToolAction.tool_call_id.in_(missing_held_ids),
+                            RunToolAction.is_deleted == 0,
+                        )
+                    )
+                ).all()
+                for row in held_rows:
+                    held_action_map.setdefault(row.tool_call_id, row.id)
+        for held_id in held_ids_clean:
+            if held_id in approvals:
+                continue
+            held_act_id = held_action_map.get(held_id)
+            if held_act_id:
+                deps.current_step_action_ids[held_id] = held_act_id
+            if any_rejected:
+                approvals[held_id] = ToolDenied(_REJECTED_TOOL_MESSAGE)
+                if held_act_id:
+                    ledger_updates.append((held_act_id, False, f"interrupt:{interrupt.id}", {"content": _REJECTED_TOOL_MESSAGE}))
+            else:
+                approvals[held_id] = ToolApproved()
         if ledger_updates:
             async with deps.sessions.begin() as db:
                 for act_id, approved_flag, auth_ref, res_ref in ledger_updates:
@@ -2506,9 +2556,6 @@ async def _build_deferred_tool_results(interrupt: RunInterrupt, pending_json: Ma
                         auth_ref=auth_ref,
                         result_ref=res_ref,
                     )
-        for held_id in pending_json.get("held_call_ids") or ():
-            if isinstance(held_id, str) and held_id and held_id not in approvals:
-                approvals[held_id] = ToolDenied(_REJECTED_TOOL_MESSAGE) if any_rejected else ToolApproved()
         return DeferredToolResults(approvals=dict(approvals))
     if kind in (InterruptKind.USER_QUESTION, InterruptKind.DELEGATION, InterruptKind.TIMER, InterruptKind.EXTERNAL_EVENT):
         dc = pending_json.get("deferred_call")
@@ -2527,6 +2574,11 @@ def _build_paused_interrupt(requests: DeferredToolRequests, *, deps: HarnessDeps
     if requests.approvals:
         approval_calls = [tc for tc in requests.approvals if (requests.metadata.get(tc.tool_call_id) or {}).get("needs_user_approval")]
         held_ids = [tc.tool_call_id for tc in requests.approvals if not (requests.metadata.get(tc.tool_call_id) or {}).get("needs_user_approval")]
+        held_action_ids = {
+            cid: deps.current_step_action_ids[cid]
+            for cid in held_ids
+            if cid in deps.current_step_action_ids
+        }
         ttl_seconds, interrupt_expires_at = compute_approval_interrupt_expiry(deps.settings.run)
         return {
             "kind": InterruptKind.TOOL_APPROVAL.value,
@@ -2538,6 +2590,7 @@ def _build_paused_interrupt(requests: DeferredToolRequests, *, deps: HarnessDeps
                 )
             },
             "held_call_ids": held_ids,
+            "held_action_ids": held_action_ids,
             "ttl_seconds": ttl_seconds,
             "expires_at": interrupt_expires_at.isoformat(),
         }

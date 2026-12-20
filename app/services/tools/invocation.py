@@ -803,7 +803,8 @@ async def complete_action_dispatch(
         raise RunConflictError("目标工具操作记录不存在")
 
     run = await db.get(AgentRun, attempt.run_id)
-    current_attempt_valid = _run_matches_attempt(run, attempt)
+    completion_states = (RunState.RUNNING, RunState.CANCEL_REQUESTED)
+    current_attempt_valid = _run_matches_attempt(run, attempt, allowed_states=completion_states)
     owns_dispatch = (
         int(action.dispatch_epoch or 0) == attempt.epoch
         and action.dispatch_attempt_token == attempt.token
@@ -827,7 +828,7 @@ async def complete_action_dispatch(
             values["result_ref"] = dict(result_ref)
         run_fence_predicates = (
             *attempt_fencing_predicates(AgentRun, attempt),
-            AgentRun.state == RunState.RUNNING,
+            AgentRun.state.in_(completion_states),
             AgentRun.is_deleted == 0,
         )
         res = await db.execute(
@@ -1401,6 +1402,8 @@ async def _execute_governed_call(
     authorized_capability: Capability | None = None
     execution_principal: ExecutionPrincipal | None = None
     dispatched_attempt: AttemptRef | None = None
+    direct_budget_action_key: str | None = None
+    consumes_budget = (not control_plane) and (spec.consumes_tool_budget if spec is not None else True)
     short_circuit_found = False
     short_circuit_value: Any = None
     cached_unknown_block = False
@@ -1776,6 +1779,28 @@ async def _execute_governed_call(
                         )
                     else:
                         dispatched_attempt = candidate_attempt
+                elif existing_action is None and args_error is None and consumes_budget:
+                    candidate_budget_key = f"safe_tool:{run.id}:{tool_call_id}"
+                    budget_ok, budget_tracker = await get_action_budget_authority().reserve_root_budget_action(
+                        db,
+                        run_id=run.id,
+                        action_id=candidate_budget_key,
+                        units=1,
+                    )
+                    if not budget_ok:
+                        root_budget_error_payload = json.dumps(
+                            {
+                                "error": "root_budget_exceeded",
+                                "message": (
+                                    f"根任务累计操作配额已耗尽（已用/预留/待核对 "
+                                    f"{budget_tracker.committed_and_reserved}/{budget_tracker.max_total_actions}），拒绝继续派发工具操作"
+                                ),
+                                "retryable": False,
+                            },
+                            ensure_ascii=False,
+                        )
+                    else:
+                        direct_budget_action_key = candidate_budget_key
             elif existing_action is not None and candidate_attempt is not None:
                 await settle_unstarted_action(
                     db,
@@ -1951,6 +1976,14 @@ async def _execute_governed_call(
                             failure_disposition=ToolFailureDisposition.NOT_SENT,
                             result_ref={"deferred": type(deferred_exc).__name__},
                         )
+        elif direct_budget_action_key is not None:
+            with suppress(Exception):
+                async with sessions.begin() as db:
+                    await get_action_budget_authority().release_root_budget_action(
+                        db,
+                        run_id=run_id,
+                        action_id=direct_budget_action_key,
+                    )
         raise
     except BaseException as exc:
         unwrapped: BaseException = (
@@ -2016,6 +2049,32 @@ async def _execute_governed_call(
                     await asyncio.shield(_record_ledger_failure())
             else:
                 await _record_ledger_failure()
+        elif direct_budget_action_key is not None:
+
+            async def _record_direct_budget_failure() -> None:
+                with suppress(RunConflictError):
+                    async with sessions.begin() as db:
+                        budget_authority = get_action_budget_authority()
+                        if is_confirmed_not_sent:
+                            await budget_authority.release_root_budget_action(
+                                db,
+                                run_id=run_id,
+                                action_id=direct_budget_action_key,
+                            )
+                        else:
+                            await budget_authority.settle_root_budget_action(
+                                db,
+                                run_id=run_id,
+                                action_id=direct_budget_action_key,
+                                actual_units=1,
+                                unknown=False,
+                            )
+
+            if isinstance(unwrapped, asyncio.CancelledError):
+                with suppress(Exception):
+                    await asyncio.shield(_record_direct_budget_failure())
+            else:
+                await _record_direct_budget_failure()
         approval_revoked = False
         if uncertain_write:
             with suppress(RunConflictError):
@@ -2116,6 +2175,23 @@ async def _execute_governed_call(
             )
         if not committed:
             raise RunConflictError("工具操作结果提交时执行租约已失效")
+    elif direct_budget_action_key is not None:
+        async with sessions.begin() as db:
+            budget_authority = get_action_budget_authority()
+            if isinstance(raw_output, ToolDenied):
+                await budget_authority.release_root_budget_action(
+                    db,
+                    run_id=run_id,
+                    action_id=direct_budget_action_key,
+                )
+            else:
+                await budget_authority.settle_root_budget_action(
+                    db,
+                    run_id=run_id,
+                    action_id=direct_budget_action_key,
+                    actual_units=1,
+                    unknown=False,
+                )
     if spec is not None:
         record_tool_execution_metric(
             tool_name=tool_name,

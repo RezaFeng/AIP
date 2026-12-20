@@ -89,17 +89,27 @@ def _dump(payload: dict[str, Any]) -> str:
 
 def _make_update_instructions_tool(context: ToolContext) -> Tool[Any]:
     async def _run(ctx: ToolContext, args: dict[str, Any]) -> str:
+        if denial := ctx.authorized_denial_json(UPDATE_PROJECT_INSTRUCTIONS_ENTRY.display_name):
+            return denial
         mode: Literal["append", "replace"] = args["mode"]
         content: str = args["content"]
         summary: str = args["summary"].strip()
         cleaned_content = content.strip()
         if not cleaned_content:
             raise ModelRetry("指令内容不能为空，请提供具体的项目规范内容")
+        principal = ctx.authoritative_principal()
+        effective_owner_id = int(principal.run_owner_id) if principal is not None else int(ctx.owner_id)
+        effective_actor_id = int(principal.effective_principal_id) if principal is not None else effective_owner_id
         async with ctx.sessions() as db:
-            current_run = await db.get(AgentRun, ctx.run_id)
-            if current_run is None or not current_run.project_id:
+            current_run, expected_attempt = await ctx.require_active_attempt(
+                db,
+                enabled=lambda cur: cur.id == ctx.run_id and cur.parent_run_id is None and cur.automation_id is None,
+            )
+            if not current_run.project_id:
                 raise ModelRetry("当前运行未关联项目工作区，无法更新项目指令")
-            project = await find_owned_project(db, current_run.project_id, ctx.owner_id, for_update=True)
+            if principal is not None and principal.resource_scope.project_id and principal.resource_scope.project_id != current_run.project_id:
+                raise ModelRetry("运行项目工作区与已授权主体作用域不一致，无法更新项目指令")
+            project = await find_owned_project(db, current_run.project_id, effective_owner_id, for_update=True)
             if project is None:
                 raise ModelRetry("所属项目工作区不存在或已删除")
             if project.archived:
@@ -123,10 +133,11 @@ def _make_update_instructions_tool(context: ToolContext) -> Tool[Any]:
             audit(
                 db,
                 "project.instructions_updated_by_tool",
-                actor_id=ctx.owner_id,
+                actor_id=effective_actor_id,
                 target_id=None,
                 subject=project.id,
             )
+            await ctx.verify_attempt_before_commit(db, expected_attempt)
             await db.commit()
             return _dump(
                 {
@@ -149,17 +160,26 @@ def _make_update_instructions_tool(context: ToolContext) -> Tool[Any]:
 
 def _make_pin_file_tool(context: ToolContext) -> Tool[Any]:
     async def _run(ctx: ToolContext, args: dict[str, Any]) -> str:
+        if denial := ctx.authorized_denial_json(PIN_PROJECT_FILE_ENTRY.display_name):
+            return denial
         artifact_id: str = args["artifact_id"].strip()
         note: str | None = args["note"]
         max_bytes = ctx.settings.code_sandbox.max_input_bytes
+        principal = ctx.authoritative_principal()
+        effective_owner_id = int(principal.run_owner_id) if principal is not None else int(ctx.owner_id)
         async with ctx.sessions() as db:
-            current_run = await db.get(AgentRun, ctx.run_id)
-            if current_run is None or not current_run.project_id:
+            current_run, expected_attempt = await ctx.require_active_attempt(
+                db,
+                enabled=lambda cur: cur.id == ctx.run_id and cur.parent_run_id is None and cur.automation_id is None,
+            )
+            if not current_run.project_id:
                 raise ModelRetry("当前运行未关联项目工作区，无法固定项目文件")
+            if principal is not None and principal.resource_scope.project_id and principal.resource_scope.project_id != current_run.project_id:
+                raise ModelRetry("运行项目工作区与已授权主体作用域不一致，无法固定项目文件")
             readable = await find_readable_session_file(
                 db,
                 current_run,
-                ctx.owner_id,
+                effective_owner_id,
                 artifact_id,
                 media_types=None,
                 max_bytes=max_bytes,
@@ -171,14 +191,17 @@ def _make_pin_file_tool(context: ToolContext) -> Tool[Any]:
                 files = await bind_project_files(
                     db,
                     current_run.project_id,
-                    ctx.owner_id,
+                    effective_owner_id,
                     artifact_ids=[readable.id],
                     note=note,
                     max_input_bytes=max_bytes,
-                    commit=True,
+                    commit=False,
                 )
             except CustomException as exc:
+                await db.rollback()
                 raise ModelRetry(str(exc.detail)) from None
+            await ctx.verify_attempt_before_commit(db, expected_attempt)
+            await db.commit()
 
         matched = next((item for item in files if item.artifact_id == readable.id), None)
         return _dump(

@@ -8,8 +8,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_config
 from app.core.enums.automation import AutomationState, AutomationTriggerType
+from app.core.enums.governance import PermissionCode
 from app.core.http import require_idempotency_key, require_if_match, set_etag
-from app.core.security import get_current_user
+from app.core.security import RequestActorContext, get_current_user, require_permission
 from app.db.session import get_db_session
 from app.models.auth import Admin
 from app.schemas.automation import (
@@ -133,10 +134,10 @@ async def inbound_webhook_route(
 async def create_automation_route(
     body: AutomationCreateIn,
     response: Response,
-    actor: Admin = Depends(get_current_user),
+    actor: RequestActorContext = Depends(require_permission(PermissionCode.AUTOMATION_CREATE)),
     db: AsyncSession = Depends(get_db_session),
 ) -> AutomationCreateOut:
-    out = await create_automation(db, body, actor.id, settings=get_config().to_automation_settings())
+    out = await create_automation(db, body, actor.user_id, settings=get_config().to_automation_settings())
     set_etag(response, out.version)
     return out
 

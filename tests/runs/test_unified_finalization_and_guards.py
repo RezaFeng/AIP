@@ -676,9 +676,10 @@ async def test_deliverable_never_ready_when_cancel_wins_and_unrecoverable_worksp
             monkeypatch.setattr(harness_engine, "publish_workspace_output_deliverables", orig_pub)
 
         async with sessions() as db:
-            arts = list((await db.scalars(select(Artifact).where(Artifact.run_id == r1.id, Artifact.is_deleted == 0))).all())
+            arts = list((await db.scalars(select(Artifact).where(Artifact.run_id == r1.id))).all())
             assert len(arts) == 1
-            assert arts[0].state == ArtifactState.PENDING
+            assert arts[0].state == ArtifactState.DELETED
+            assert arts[0].is_deleted == 1
             pub_evs = list(
                 (
                     await db.scalars(

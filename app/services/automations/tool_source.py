@@ -290,6 +290,8 @@ def _make_list_tool(context: ToolContext) -> Tool[Any]:
 
 def _make_create_tool(context: ToolContext) -> Tool[Any]:
     async def _run(ctx: ToolContext, args: dict[str, Any]) -> str:
+        if denial := ctx.authorized_denial_json(CREATE_AUTOMATION_ENTRY.display_name):
+            return denial
         name: str = args["name"]
         prompt: str = args["prompt"]
         trigger_type: Literal["once", "cron", "interval", "webhook"] = args["trigger_type"]
@@ -301,60 +303,79 @@ def _make_create_tool(context: ToolContext) -> Tool[Any]:
         project_id: str | None = args["project_id"]
         use_default_workspace: bool = bool(args["use_default_workspace"])
         space_id: str | None = None
+        principal = ctx.authoritative_principal()
+        effective_owner_id = int(principal.run_owner_id) if principal is not None else int(ctx.owner_id)
         try:
             async with ctx.sessions() as db:
-                current_run = await db.get(AgentRun, ctx.run_id)
-                if current_run is not None and current_run.space_id is not None:
-                    space_id = current_run.space_id
-                    actor_id = int(current_run.triggered_by_user_id or ctx.owner_id)
-                    resolved_agent_id = agent_id if agent_id is not None else current_run.agent_id
-                    body = AutomationCreateIn(
-                        name=name,
-                        description=description,
-                        prompt=prompt,
-                        agent_id=resolved_agent_id,
-                        trigger_type=AutomationTriggerType(trigger_type),
-                        trigger_config=trigger_config,
-                        timezone=timezone,
-                        session_mode=AutomationSessionMode(session_mode),
-                        approval_policy=AutomationApprovalPolicy.WAIT_APPROVAL,
-                        source_session_id=None,
-                        project_id=None,
-                    )
-                    created = await _require_space_bridge().create_item(
-                        db,
-                        space_id,
-                        body,
-                        actor_id,
-                        ctx.settings.automation,
-                        trigger_type != "webhook",
-                    )
-                else:
-                    source_session_id = current_run.session_id if current_run is not None else None
-                    resolved_project_id: str | None = None
-                    if not use_default_workspace:
-                        resolved_project_id = project_id if project_id is not None else (current_run.project_id if current_run is not None else None)
-                    body = AutomationCreateIn(
-                        name=name,
-                        description=description,
-                        prompt=prompt,
-                        agent_id=agent_id,
-                        trigger_type=AutomationTriggerType(trigger_type),
-                        trigger_config=trigger_config,
-                        timezone=timezone,
-                        session_mode=AutomationSessionMode(session_mode),
-                        approval_policy=AutomationApprovalPolicy.WAIT_APPROVAL,
-                        source_session_id=source_session_id,
-                        project_id=resolved_project_id,
-                    )
-                    # 安全红线：对话内创建的 Webhook 自动化不在 LLM 上下文中生成或回传明文密钥
-                    created = await create_automation(
-                        db,
-                        body,
-                        ctx.owner_id,
-                        settings=ctx.settings.automation,
-                        generate_secret_now=(trigger_type != "webhook"),
-                    )
+                current_run, expected_attempt = await ctx.require_active_attempt(
+                    db,
+                    enabled=lambda cur: cur.id == ctx.run_id and cur.parent_run_id is None and cur.automation_id is None,
+                )
+                orig_commit = db.commit
+
+                async def _fenced_commit() -> None:
+                    await ctx.verify_attempt_before_commit(db, expected_attempt)
+                    await orig_commit()
+
+                setattr(db, "commit", _fenced_commit)
+                try:
+                    if current_run.space_id is not None:
+                        space_id = current_run.space_id
+                        actor_id = (
+                            int(principal.initiator_user_id)
+                            if principal is not None
+                            else int(current_run.triggered_by_user_id or effective_owner_id)
+                        )
+                        resolved_agent_id = agent_id if agent_id is not None else current_run.agent_id
+                        body = AutomationCreateIn(
+                            name=name,
+                            description=description,
+                            prompt=prompt,
+                            agent_id=resolved_agent_id,
+                            trigger_type=AutomationTriggerType(trigger_type),
+                            trigger_config=trigger_config,
+                            timezone=timezone,
+                            session_mode=AutomationSessionMode(session_mode),
+                            approval_policy=AutomationApprovalPolicy.WAIT_APPROVAL,
+                            source_session_id=None,
+                            project_id=None,
+                        )
+                        created = await _require_space_bridge().create_item(
+                            db,
+                            space_id,
+                            body,
+                            actor_id,
+                            ctx.settings.automation,
+                            trigger_type != "webhook",
+                        )
+                    else:
+                        source_session_id = current_run.session_id
+                        resolved_project_id: str | None = None
+                        if not use_default_workspace:
+                            resolved_project_id = project_id if project_id is not None else current_run.project_id
+                        body = AutomationCreateIn(
+                            name=name,
+                            description=description,
+                            prompt=prompt,
+                            agent_id=agent_id,
+                            trigger_type=AutomationTriggerType(trigger_type),
+                            trigger_config=trigger_config,
+                            timezone=timezone,
+                            session_mode=AutomationSessionMode(session_mode),
+                            approval_policy=AutomationApprovalPolicy.WAIT_APPROVAL,
+                            source_session_id=source_session_id,
+                            project_id=resolved_project_id,
+                        )
+                        # 安全红线：对话内创建的 Webhook 自动化不在 LLM 上下文中生成或回传明文密钥
+                        created = await create_automation(
+                            db,
+                            body,
+                            effective_owner_id,
+                            settings=ctx.settings.automation,
+                            generate_secret_now=(trigger_type != "webhook"),
+                        )
+                finally:
+                    delattr(db, "commit")
         except CustomException as exc:
             raise ModelRetry(str(exc.detail)) from None
         detail_path = _space_detail_path(space_id) if space_id is not None else f"/automations/{created.id}"
@@ -382,6 +403,8 @@ def _make_create_tool(context: ToolContext) -> Tool[Any]:
 
 def _make_update_tool(context: ToolContext) -> Tool[Any]:
     async def _run(ctx: ToolContext, args: dict[str, Any]) -> str:
+        if denial := ctx.authorized_denial_json(UPDATE_AUTOMATION_ENTRY.display_name):
+            return denial
         automation_id: str = args["automation_id"]
         name: str | None = args["name"]
         prompt: str | None = args["prompt"]
@@ -390,42 +413,61 @@ def _make_update_tool(context: ToolContext) -> Tool[Any]:
         timezone: str | None = args["timezone"]
         session_mode: Literal["fresh", "reuse"] | None = args["session_mode"]
         space_id: str | None = None
+        principal = ctx.authoritative_principal()
+        effective_owner_id = int(principal.run_owner_id) if principal is not None else int(ctx.owner_id)
         try:
             async with ctx.sessions() as db:
-                current_run = await db.get(AgentRun, ctx.run_id)
-                raw_updates: dict[str, Any] = {}
-                if name is not None:
-                    raw_updates["name"] = name
-                if prompt is not None:
-                    raw_updates["prompt"] = prompt
-                if trigger_type is not None:
-                    raw_updates["trigger_type"] = AutomationTriggerType(trigger_type)
-                if trigger_config is not None:
-                    raw_updates["trigger_config"] = trigger_config
-                if timezone is not None:
-                    raw_updates["timezone"] = timezone
-                if session_mode is not None:
-                    raw_updates["session_mode"] = AutomationSessionMode(session_mode)
-                body = AutomationUpdateIn(**raw_updates)
-                if current_run is not None and current_run.space_id is not None:
-                    space_id = current_run.space_id
-                    actor_id = int(current_run.triggered_by_user_id or ctx.owner_id)
-                    updated = await _require_space_bridge().update_item(
-                        db,
-                        space_id,
-                        automation_id,
-                        body,
-                        actor_id,
-                        ctx.settings.automation,
-                    )
-                else:
-                    updated = await update_automation(
-                        db,
-                        automation_id,
-                        body,
-                        ctx.owner_id,
-                        settings=ctx.settings.automation,
-                    )
+                current_run, expected_attempt = await ctx.require_active_attempt(
+                    db,
+                    enabled=lambda cur: cur.id == ctx.run_id and cur.parent_run_id is None and cur.automation_id is None,
+                )
+                orig_commit = db.commit
+
+                async def _fenced_commit() -> None:
+                    await ctx.verify_attempt_before_commit(db, expected_attempt)
+                    await orig_commit()
+
+                setattr(db, "commit", _fenced_commit)
+                try:
+                    raw_updates: dict[str, Any] = {}
+                    if name is not None:
+                        raw_updates["name"] = name
+                    if prompt is not None:
+                        raw_updates["prompt"] = prompt
+                    if trigger_type is not None:
+                        raw_updates["trigger_type"] = AutomationTriggerType(trigger_type)
+                    if trigger_config is not None:
+                        raw_updates["trigger_config"] = trigger_config
+                    if timezone is not None:
+                        raw_updates["timezone"] = timezone
+                    if session_mode is not None:
+                        raw_updates["session_mode"] = AutomationSessionMode(session_mode)
+                    body = AutomationUpdateIn(**raw_updates)
+                    if current_run.space_id is not None:
+                        space_id = current_run.space_id
+                        actor_id = (
+                            int(principal.initiator_user_id)
+                            if principal is not None
+                            else int(current_run.triggered_by_user_id or effective_owner_id)
+                        )
+                        updated = await _require_space_bridge().update_item(
+                            db,
+                            space_id,
+                            automation_id,
+                            body,
+                            actor_id,
+                            ctx.settings.automation,
+                        )
+                    else:
+                        updated = await update_automation(
+                            db,
+                            automation_id,
+                            body,
+                            effective_owner_id,
+                            settings=ctx.settings.automation,
+                        )
+                finally:
+                    delattr(db, "commit")
         except CustomException as exc:
             raise ModelRetry(str(exc.detail)) from None
         detail_path = _space_detail_path(space_id) if space_id is not None else f"/automations/{updated.id}"
@@ -451,26 +493,47 @@ def _make_update_tool(context: ToolContext) -> Tool[Any]:
 
 def _make_toggle_tool(context: ToolContext) -> Tool[Any]:
     async def _run(ctx: ToolContext, args: dict[str, Any]) -> str:
+        if denial := ctx.authorized_denial_json(TOGGLE_AUTOMATION_ENTRY.display_name):
+            return denial
         automation_id: str = args["automation_id"]
         action: Literal["pause", "resume"] = args["action"]
         space_id: str | None = None
+        principal = ctx.authoritative_principal()
+        effective_owner_id = int(principal.run_owner_id) if principal is not None else int(ctx.owner_id)
         try:
             async with ctx.sessions() as db:
-                current_run = await db.get(AgentRun, ctx.run_id)
-                if current_run is not None and current_run.space_id is not None:
-                    space_id = current_run.space_id
-                    actor_id = int(current_run.triggered_by_user_id or ctx.owner_id)
-                    updated = await _require_space_bridge().toggle_item(
-                        db,
-                        space_id,
-                        automation_id,
-                        action,
-                        actor_id,
-                    )
-                elif action == "pause":
-                    updated = await pause_automation(db, automation_id, ctx.owner_id)
-                else:
-                    updated = await resume_automation(db, automation_id, ctx.owner_id)
+                current_run, expected_attempt = await ctx.require_active_attempt(
+                    db,
+                    enabled=lambda cur: cur.id == ctx.run_id and cur.parent_run_id is None and cur.automation_id is None,
+                )
+                orig_commit = db.commit
+
+                async def _fenced_commit() -> None:
+                    await ctx.verify_attempt_before_commit(db, expected_attempt)
+                    await orig_commit()
+
+                setattr(db, "commit", _fenced_commit)
+                try:
+                    if current_run.space_id is not None:
+                        space_id = current_run.space_id
+                        actor_id = (
+                            int(principal.initiator_user_id)
+                            if principal is not None
+                            else int(current_run.triggered_by_user_id or effective_owner_id)
+                        )
+                        updated = await _require_space_bridge().toggle_item(
+                            db,
+                            space_id,
+                            automation_id,
+                            action,
+                            actor_id,
+                        )
+                    elif action == "pause":
+                        updated = await pause_automation(db, automation_id, effective_owner_id)
+                    else:
+                        updated = await resume_automation(db, automation_id, effective_owner_id)
+                finally:
+                    delattr(db, "commit")
         except CustomException as exc:
             raise ModelRetry(str(exc.detail)) from None
         detail_path = _space_detail_path(space_id) if space_id is not None else f"/automations/{updated.id}"
@@ -495,28 +558,49 @@ def _make_toggle_tool(context: ToolContext) -> Tool[Any]:
 
 def _make_delete_tool(context: ToolContext) -> Tool[Any]:
     async def _run(ctx: ToolContext, args: dict[str, Any]) -> str:
+        if denial := ctx.authorized_denial_json(DELETE_AUTOMATION_ENTRY.display_name):
+            return denial
         automation_id: str = args["automation_id"]
         space_id: str | None = None
+        principal = ctx.authoritative_principal()
+        effective_owner_id = int(principal.run_owner_id) if principal is not None else int(ctx.owner_id)
         try:
             async with ctx.sessions() as db:
-                current_run = await db.get(AgentRun, ctx.run_id)
-                if current_run is not None and current_run.space_id is not None:
-                    space_id = current_run.space_id
-                    actor_id = int(current_run.triggered_by_user_id or ctx.owner_id)
-                    await _require_space_bridge().delete_item(
-                        db,
-                        space_id,
-                        automation_id,
-                        actor_id,
-                        ctx.settings.run.redis_enabled,
-                    )
-                else:
-                    await delete_automation(
-                        db,
-                        automation_id,
-                        ctx.owner_id,
-                        redis_enabled=ctx.settings.run.redis_enabled,
-                    )
+                current_run, expected_attempt = await ctx.require_active_attempt(
+                    db,
+                    enabled=lambda cur: cur.id == ctx.run_id and cur.parent_run_id is None and cur.automation_id is None,
+                )
+                orig_commit = db.commit
+
+                async def _fenced_commit() -> None:
+                    await ctx.verify_attempt_before_commit(db, expected_attempt)
+                    await orig_commit()
+
+                setattr(db, "commit", _fenced_commit)
+                try:
+                    if current_run.space_id is not None:
+                        space_id = current_run.space_id
+                        actor_id = (
+                            int(principal.initiator_user_id)
+                            if principal is not None
+                            else int(current_run.triggered_by_user_id or effective_owner_id)
+                        )
+                        await _require_space_bridge().delete_item(
+                            db,
+                            space_id,
+                            automation_id,
+                            actor_id,
+                            ctx.settings.run.redis_enabled,
+                        )
+                    else:
+                        await delete_automation(
+                            db,
+                            automation_id,
+                            effective_owner_id,
+                            redis_enabled=ctx.settings.run.redis_enabled,
+                        )
+                finally:
+                    delattr(db, "commit")
         except CustomException as exc:
             raise ModelRetry(str(exc.detail)) from None
         payload: dict[str, Any] = {"deleted": True, "automation_id": automation_id}

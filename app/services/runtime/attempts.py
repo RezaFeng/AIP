@@ -23,7 +23,9 @@ from app.core.enums.run import (
     RunExecutionPhase,
     RunState,
     ToolActionState,
+    ToolFailureDisposition,
 )
+from app.core.enums.tool import RecoveryPolicy, ToolEffect
 from app.core.execution import (
     TERMINAL_STATES as TERMINAL_STATES,
     AttemptRef as AttemptRef,
@@ -558,6 +560,8 @@ async def transition_run_state(
     if state in TERMINAL_STATES and isinstance(run.task_list, dict):
         for sync_hook in iter_task_ledger_sync_hooks():
             await sync_hook(db, run.id, run.task_list)
+    if state in (RunState.CANCELLED, RunState.FAILED, RunState.TIMED_OUT):
+        await _cleanup_run_in_flight_budget_reservations(db, run, now=now, terminal_non_completed=True)
     if state in TERMINAL_STATES:
         has_queued_sibling = await db.scalar(
             select(AgentRun.id)
@@ -764,9 +768,134 @@ async def requeue_orphaned_run_for_failover(
             "lease_epoch": next_epoch,
         },
     )
+    await _cleanup_run_in_flight_budget_reservations(db, updated, now=ts, terminal_non_completed=False)
     queue_worker_wakeup(db, "worker_failover_requeue")
     queue_run_notification(db, updated.id)
     return updated
+
+
+async def _cleanup_run_in_flight_budget_reservations(
+    db: AsyncSession,
+    run: AgentRun,
+    *,
+    now: datetime,
+    terminal_non_completed: bool,
+) -> None:
+    """在取消/失败/超时终态或孤儿接管重排队边界清理当前 Run 残留的在途预算预留，杜绝配额永久泄漏。"""
+    if run.parent_run_id is None:
+        root_preview: AgentRun | None = run
+    else:
+        root_id = await resolve_root_run_id(db, run.id)
+        root_preview = await db.get(AgentRun, root_id)
+    if root_preview is None or not isinstance(root_preview.root_budget_state, dict):
+        return
+    preview_tracker = RootUsageBudgetTracker.from_dict(
+        root_preview.root_budget_state,
+        default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS,
+    )
+    if (
+        not preview_tracker.reserved_by_action
+        and not preview_tracker.reserved_model_calls_by_op
+        and not preview_tracker.reserved_tokens_by_op
+    ):
+        return
+
+    if run.parent_run_id is None:
+        root = run
+    else:
+        root, _current = await _lock_run_and_verified_root(db, run_id=run.id)
+    if root is None or not isinstance(root.root_budget_state, dict):
+        return
+
+    tracker = RootUsageBudgetTracker.from_dict(
+        root.root_budget_state,
+        default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS,
+    )
+    run_actions = list(
+        (
+            await db.scalars(
+                select(RunToolAction).where(
+                    RunToolAction.tenant_id == int(run.tenant_id),
+                    RunToolAction.run_id == run.id,
+                    RunToolAction.is_deleted == 0,
+                )
+            )
+        ).all()
+    )
+    actions_by_key = {f"tool_action:{act.id}": act for act in run_actions}
+    changed = False
+
+    for act_key in list(tracker.reserved_by_action):
+        if act_key.startswith("subagent:"):
+            continue
+        owner_rid = tracker.action_run_ids.get(act_key)
+        belongs_to_run = (
+            owner_rid == run.id
+            or act_key in actions_by_key
+            or act_key.startswith(f"safe_tool:{run.id}:")
+        )
+        if not belongs_to_run:
+            continue
+        if not terminal_non_completed:
+            # 孤儿重排队：仅释放无台账记录的 safe_tool 预留；有台账的 tool_action 交由下次认领 reconcile_checkpoint 判定
+            if act_key.startswith(f"safe_tool:{run.id}:"):
+                tracker.release(act_key)
+                changed = True
+            continue
+
+        act_row = actions_by_key.get(act_key)
+        if act_row is not None and act_row.state == ToolActionState.DISPATCHING.value:
+            is_uncertain_side_effect = (
+                act_row.effect == ToolEffect.WRITE.value
+                or act_row.recovery != RecoveryPolicy.SAFE.value
+            )
+            if is_uncertain_side_effect:
+                merged_receipt = dict(act_row.external_receipt or {})
+                merged_receipt.setdefault("recovery_note", "run_terminated_while_dispatching")
+                merged_receipt.setdefault("marked_unknown_at", now.isoformat())
+                res = await db.execute(
+                    update(RunToolAction)
+                    .where(
+                        RunToolAction.id == act_row.id,
+                        RunToolAction.tenant_id == int(run.tenant_id),
+                        RunToolAction.state == ToolActionState.DISPATCHING.value,
+                        RunToolAction.version == act_row.version,
+                    )
+                    .values(
+                        state=ToolActionState.UNKNOWN.value,
+                        failure_disposition=ToolFailureDisposition.UNCERTAIN.value,
+                        external_receipt=merged_receipt,
+                        version=act_row.version + 1,
+                        update_time=now,
+                    )
+                    .execution_options(synchronize_session=False)
+                )
+                if res.rowcount == 1:
+                    act_row.state = ToolActionState.UNKNOWN.value
+                    act_row.failure_disposition = ToolFailureDisposition.UNCERTAIN.value
+                    act_row.external_receipt = merged_receipt
+                    act_row.version += 1
+                tracker.settle(act_key, actual_units=1, unknown=True)
+                changed = True
+            else:
+                tracker.release(act_key)
+                changed = True
+        else:
+            tracker.release(act_key)
+            changed = True
+
+    for op_id in list(set(tracker.reserved_model_calls_by_op) | set(tracker.reserved_tokens_by_op)):
+        owner_rid = tracker.model_op_run_ids.get(op_id)
+        if owner_rid == run.id or f":{run.id}:" in op_id:
+            tracker.mark_model_call_unknown(
+                op_id,
+                disposition="run_terminated_while_reserved" if terminal_non_completed else "worker_orphan_requeued",
+            )
+            changed = True
+
+    if changed:
+        root.root_budget_state = tracker.to_dict()
+        await db.flush()
 
 
 async def resolve_root_run_id(db: AsyncSession, run_id: str) -> str:
@@ -2076,6 +2205,7 @@ async def persist_run_task_list(
         .where(
             *attempt_where_clauses(attempt),
             AgentRun.state == RunState.RUNNING,
+            AgentRun.is_deleted == 0,
         )
         .values(task_list=snapshot)
         .execution_options(synchronize_session=False)

@@ -29,6 +29,8 @@ TRACKED_ACTION_TOOL_NAMES = frozenset(
         "present_files",
         "delegate_to_agent",
         "map_subagents",
+        "send_message_to_subagent",
+        "cancel_subagent",
         "handoff_to_agent",
         "dispatch_workspace_task",
     }
@@ -140,6 +142,15 @@ def is_tracked_side_effect_tool(name: str, spec: Any, *, is_control: bool) -> bo
     if spec is None:
         return True
     return spec.effect == ToolEffect.WRITE or spec.recovery != RecoveryPolicy.SAFE
+
+
+def consumes_root_action_budget(spec: Any, *, control_plane: bool) -> bool:
+    """判断工具调用是否计入根任务总动作消耗预算（非控制面且 consumes_tool_budget=True，包含 READ+SAFE）。"""
+    if control_plane:
+        return False
+    if spec is None:
+        return True
+    return bool(getattr(spec, "consumes_tool_budget", True))
 
 
 def check_model_output(response: ModelResponse) -> None:

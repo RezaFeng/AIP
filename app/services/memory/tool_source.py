@@ -120,6 +120,8 @@ def _make_search_tool(context: ToolContext) -> Tool[Any]:
 
 def _make_save_tool(context: ToolContext) -> Tool[Any]:
     async def _run(ctx: ToolContext, args: dict[str, Any]) -> str:
+        if denial := ctx.authorized_denial_json(SAVE_MEMORY_ENTRY.display_name):
+            return denial
         deps = memory_runtime_or_none()
         if deps is None:
             raise ModelRetry("记忆功能未启用")
@@ -133,9 +135,10 @@ def _make_save_tool(context: ToolContext) -> Tool[Any]:
             operation_key=operation_key,
         )
         async with ctx.sessions() as db:
-            run = await db.get(AgentRun, ctx.run_id)
-            if run is None:
-                raise ModelRetry("当前运行不存在")
+            run, expected_attempt = await ctx.require_active_attempt(
+                db,
+                enabled=lambda cur: cur.id == ctx.run_id and cur.parent_run_id is None and cur.automation_id is None,
+            )
             try:
                 result = await save_memory_from_run(
                     db,
@@ -149,6 +152,7 @@ def _make_save_tool(context: ToolContext) -> Tool[Any]:
                 await db.rollback()
                 raise ModelRetry(str(exc.detail)) from None
             item_id = int(result.item.id) if result.item is not None else None
+            await ctx.verify_attempt_before_commit(db, expected_attempt)
             await db.commit()
         if result.outcome == "active":
             await notify_worker_wakeup(MEMORY_INDEX_WAKEUP, redis_enabled=deps.settings.redis_enabled)

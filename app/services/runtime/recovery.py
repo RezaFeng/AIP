@@ -1143,6 +1143,7 @@ async def _recover_planned_tool_step(
         tuple[str, ToolActionState, ToolFailureDisposition | None, str | None, dict[str, Any], Sequence[str], int | None]
     ] = []
     action_snapshots: dict[str, tuple[str, int]] = {}
+    action_auth_refs: dict[str, str] = {}
     now = shanghai_now(naive=True)
 
     for idx, tc in enumerate(last_resp.tool_calls):
@@ -1153,6 +1154,8 @@ async def _recover_planned_tool_step(
             act = replacement_actions[act.id]
         if act is not None:
             action_snapshots[act.id] = (act.state, int(act.version))
+            if isinstance(act.auth_ref, str) and act.auth_ref.startswith("interrupt:"):
+                action_auth_refs[act.id] = act.auth_ref
 
         if act is None:
             # 未入台账的安全读或控制工具：允许在复核授权后重试
@@ -1410,15 +1413,56 @@ async def _recover_planned_tool_step(
     if retry_items:
         approval_needed: list[tuple[ToolCallPart, ToolSpec | None, str | None, dict[str, Any]]] = []
         executable_items: list[tuple[ToolCallPart, ToolSpec | None, str | None, bool, dict[str, Any]]] = []
+        recovered_approved_evidence: dict[str, ApprovedActionEvidence] = {}
+        needed_interrupt_ids = {
+            action_auth_refs[act_id][len("interrupt:") :].strip()
+            for _tc, _spec, act_id, already_auth in retry_items
+            if already_auth and act_id is not None and act_id in action_auth_refs
+        }
+        needed_interrupt_ids.discard("")
+        loaded_interrupts: dict[str, RunInterrupt] = {}
         async with ctx.sessions() as db:
             current_run = await db.get(AgentRun, ctx.run_id)
             if current_run is None:
                 return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "runtime_error", redis_enabled=ctx.settings.run.redis_enabled)
             live_facts = await resolve_run_policy_facts(db, current_run, settings=ctx.settings)
             live_session_allowed = frozenset(await allowed_session_tools(db, current_run, run_settings=ctx.settings.run))
+            if needed_interrupt_ids:
+                intr_rows = (
+                    await db.scalars(
+                        select(RunInterrupt).where(
+                            RunInterrupt.id.in_(needed_interrupt_ids),
+                            RunInterrupt.run_id == ctx.run_id,
+                            RunInterrupt.tenant_id == ctx.attempt.tenant_id,
+                            RunInterrupt.is_deleted == 0,
+                        )
+                    )
+                ).all()
+                loaded_interrupts = {row.id: row for row in intr_rows}
         principal = live_facts.principal
 
         for tc, spec, act_id, already_authorized in retry_items:
+            effective_already_authorized = False
+            if already_authorized and act_id is not None and act_id in action_auth_refs:
+                intr_id = action_auth_refs[act_id][len("interrupt:") :].strip()
+                intr_row = loaded_interrupts.get(intr_id)
+                restored_ev: ApprovedActionEvidence | None = None
+                if intr_row is not None and intr_row.state == InterruptState.RESOLVED:
+                    for raw_act in (intr_row.payload or {}).get("actions") or ():
+                        if not isinstance(raw_act, Mapping):
+                            continue
+                        if raw_act.get("call_id") == tc.tool_call_id or (
+                            isinstance(raw_act.get("action_id"), str) and raw_act.get("action_id") == act_id
+                        ):
+                            restored_ev = ApprovedActionEvidence.from_binding_dict(
+                                intr_row.id,
+                                tc.tool_call_id,
+                                raw_act.get("binding"),
+                            )
+                            break
+                if restored_ev is not None:
+                    recovered_approved_evidence[tc.tool_call_id] = restored_ev
+                    effective_already_authorized = True
             resolved_name = tool_aliases.get(tc.tool_name, tc.tool_name)
             if not live_facts.principal_active:
                 return await finish_interrupted(
@@ -1475,12 +1519,12 @@ async def _recover_planned_tool_step(
                     )
                     continue
                 needs_approval = (eff_dec.requires_approval or bool(interrupt_on.get(resolved_name))) and (
-                    not already_authorized and resolved_name not in live_session_allowed
+                    not effective_already_authorized and resolved_name not in live_session_allowed
                 )
                 if needs_approval:
                     approval_needed.append((tc, spec, act_id, parsed_args))
                     continue
-            executable_items.append((tc, spec, act_id, already_authorized, parsed_args))
+            executable_items.append((tc, spec, act_id, effective_already_authorized, parsed_args))
 
         if unstarted_to_settle:
             async with ctx.sessions.begin() as db:
@@ -1581,6 +1625,7 @@ async def _recover_planned_tool_step(
                         managed_tool_names=managed_names,
                         session_allowed_names=live_session_allowed,
                         approved_call_ids=approved_ids,
+                        approved_evidence=recovered_approved_evidence,
                         action_id=act_id,
                         tool_call_semaphore=sem,
                         tool_timeout_seconds=ctx.run.tool_timeout_seconds,
