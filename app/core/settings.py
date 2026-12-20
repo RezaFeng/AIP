@@ -11,6 +11,25 @@ BASE_DIR = Path(__file__).resolve().parents[2]
 MIN_CONTEXT_INPUT_TOKENS = 512
 CONTEXT_OVERHEAD_TOKENS = 512
 MAX_UPLOAD_FILES = 20
+DEFAULT_MAX_PENDING_UNKNOWN_MODEL_OPS = 256
+MAX_PENDING_UNKNOWN_MODEL_OPS_UPPER_BOUND = 100_000
+
+
+def resolve_default_max_pending_unknown_model_ops() -> int:
+    """解析默认待结清 UNKNOWN 模型调用背压阈值（支持环境变量覆盖，范围 [1, 100000]）。"""
+    for env_name in ("RUN_MAX_PENDING_UNKNOWN_MODEL_OPS", "YPOINT_RUN_MAX_PENDING_UNKNOWN_MODEL_OPS"):
+        raw = os.getenv(env_name)
+        if raw is not None and raw.strip():
+            try:
+                value = int(raw.strip())
+            except ValueError as exc:
+                raise ValueError(f"{env_name} 必须为整数") from exc
+            if not (1 <= value <= MAX_PENDING_UNKNOWN_MODEL_OPS_UPPER_BOUND):
+                raise ValueError(
+                    f"{env_name} 必须位于 [1, {MAX_PENDING_UNKNOWN_MODEL_OPS_UPPER_BOUND}] 范围内"
+                )
+            return value
+    return DEFAULT_MAX_PENDING_UNKNOWN_MODEL_OPS
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,10 +148,21 @@ class RunRuntimeSettings:
     root_max_total_actions: int | None = None
     root_max_model_calls: int | None = None
     root_max_total_tokens: int | None = None
+    max_pending_unknown_model_ops: int = field(default_factory=resolve_default_max_pending_unknown_model_ops)
     stagnation_window_steps: int = 4
     stagnation_strike2_window_steps: int = 3
     stagnation_error_collision_threshold: int = 3
     stagnation_min_window_tokens: int = 200
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.max_pending_unknown_model_ops, bool)
+            or not isinstance(self.max_pending_unknown_model_ops, int)
+            or not (1 <= self.max_pending_unknown_model_ops <= MAX_PENDING_UNKNOWN_MODEL_OPS_UPPER_BOUND)
+        ):
+            raise ValueError(
+                f"max_pending_unknown_model_ops 必须位于 [1, {MAX_PENDING_UNKNOWN_MODEL_OPS_UPPER_BOUND}] 范围内"
+            )
 
     @property
     def tool_call_concurrency(self) -> int:

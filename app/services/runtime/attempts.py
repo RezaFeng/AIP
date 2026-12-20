@@ -33,7 +33,7 @@ from app.core.execution import (
     attempt_fencing_predicates,
     attempt_from_run as attempt_from_run,
 )
-from app.core.settings import WorkerSettings
+from app.core.settings import RunRuntimeSettings, WorkerSettings
 from app.core.tenant import TenantScopeMode, get_tenant_scope, system_cross_tenant_scope
 from app.models.auth import AuditEvent
 from app.models.base import shanghai_datetime, shanghai_now
@@ -886,6 +886,7 @@ async def _cleanup_run_in_flight_budget_reservations(
             tracker.release(act_key)
             changed = True
 
+    unknown_audit_entries: list[tuple[str, dict[str, Any]]] = []
     for op_id in list(set(tracker.reserved_model_calls_by_op) | set(tracker.reserved_tokens_by_op)):
         owner_rid = tracker.model_op_run_ids.get(op_id)
         if owner_rid == run.id or f":{run.id}:" in op_id:
@@ -893,10 +894,25 @@ async def _cleanup_run_in_flight_budget_reservations(
                 op_id,
                 disposition="run_terminated_while_reserved" if terminal_non_completed else "worker_orphan_requeued",
             )
+            entry = tracker.unknown_model_ops.get(op_id)
+            if isinstance(entry, dict):
+                unknown_audit_entries.append((op_id, dict(entry)))
             changed = True
 
     if changed:
         root.root_budget_state = tracker.to_dict()
+        for op_id, entry in unknown_audit_entries:
+            _record_root_budget_op_unknown_audit(
+                db,
+                root=root,
+                run_id=entry.get("run_id") or run.id,
+                op_id=op_id,
+                calls=int(entry.get("calls") or 0),
+                reserved_tokens=int(entry.get("reserved_tokens") or 0),
+                role=entry.get("role"),
+                disposition=str(entry.get("disposition") or "run_terminated_while_reserved"),
+                updated_at=entry.get("updated_at"),
+            )
         await db.flush()
 
 
@@ -1037,6 +1053,16 @@ async def _find_and_lock_holding_root(
         matched = (action_id is not None and cand_tracker.holds_action(action_id)) or (
             op_id is not None and cand_tracker.holds_model_op(op_id)
         )
+        if not matched and op_id is not None and cand_tracker.spilled_unknown_model_ops_count > 0:
+            if not (cand_tracker.is_model_calls_settled(op_id) and cand_tracker.is_model_tokens_settled(op_id)):
+                db_settled = await _load_settled_budget_op_domains_from_db(
+                    db, tenant_id=int(cand.tenant_id), root_id=cand.id, op_id=op_id
+                )
+                if "mc" not in db_settled and "mt" not in db_settled:
+                    cold = await _load_spilled_unknown_budget_op_from_db(
+                        db, tenant_id=int(cand.tenant_id), root_id=cand.id, op_id=op_id
+                    )
+                    matched = cold is not None
         if not matched:
             continue
         locked = await db.scalar(
@@ -1280,12 +1306,32 @@ def _compute_effective_token_reservation(
 
 
 ROOT_BUDGET_OP_AUDIT_ACTION = "root_budget_op_settled"
+ROOT_BUDGET_OP_UNKNOWN_AUDIT_ACTION = "root_budget_op_unknown"
 ROOT_BUDGET_OP_AUDIT_RESOURCE_TYPE = "root_budget_op"
 
 
 def _root_budget_op_audit_keys(root_id: str, op_id: str) -> tuple[str, str]:
     op_sha256 = hashlib.sha256(op_id.encode("utf-8")).hexdigest()
     return f"{root_id}:{op_sha256[:36]}", op_sha256
+
+
+def _resolve_effective_max_pending_unknown_model_ops(
+    tracker: RootUsageBudgetTracker,
+    *,
+    max_pending_unknown_model_ops: int | None = None,
+    run_settings: RunRuntimeSettings | None = None,
+) -> int:
+    """解析生产预留/转交生效的待结清 UNKNOWN 数量背压阈值（尊重显式根初始化配置，未配置时回退 RunRuntimeSettings）。"""
+    if max_pending_unknown_model_ops is not None:
+        return max(1, int(max_pending_unknown_model_ops))
+    if run_settings is not None:
+        limit = max(1, int(run_settings.max_pending_unknown_model_ops))
+        if tracker.max_pending_unknown_model_ops is not None:
+            return min(max(1, int(tracker.max_pending_unknown_model_ops)), limit)
+        return limit
+    if tracker.max_pending_unknown_model_ops is not None:
+        return max(1, int(tracker.max_pending_unknown_model_ops))
+    return max(1, int(RunRuntimeSettings().max_pending_unknown_model_ops))
 
 
 async def _load_settled_budget_op_domains_from_db(
@@ -1321,6 +1367,232 @@ async def _load_settled_budget_op_domains_from_db(
                 continue
         settled_domains.update(("mc", "mt"))
     return settled_domains
+
+
+async def _load_spilled_unknown_budget_op_from_db(
+    db: AsyncSession,
+    *,
+    tenant_id: int,
+    root_id: str,
+    op_id: str,
+) -> dict[str, Any] | None:
+    """回查 yp_audit_event 冷明细表，获取单笔已溢出 UNKNOWN 模型调用的权威元数据。"""
+    resource_id, op_sha256 = _root_budget_op_audit_keys(root_id, op_id)
+    rows = (
+        await db.execute(
+            select(AuditEvent.subject_hash, AuditEvent.details)
+            .where(
+                AuditEvent.tenant_id == int(tenant_id),
+                AuditEvent.action == ROOT_BUDGET_OP_UNKNOWN_AUDIT_ACTION,
+                AuditEvent.resource_type == ROOT_BUDGET_OP_AUDIT_RESOURCE_TYPE,
+                AuditEvent.resource_id == resource_id,
+                AuditEvent.is_deleted == 0,
+            )
+            .order_by(AuditEvent.id.desc())
+        )
+    ).all()
+    for subject_hash, details in rows:
+        if subject_hash and subject_hash != op_sha256:
+            continue
+        if not isinstance(details, Mapping):
+            continue
+        stored_op_id = details.get("op_id")
+        if isinstance(stored_op_id, str) and stored_op_id and stored_op_id != op_id:
+            continue
+        if details.get("active") is False:
+            return None
+        return {
+            "calls": max(0, int(details.get("calls") or 0)),
+            "reserved_tokens": max(0, int(details.get("reserved_tokens") or 0)),
+            "role": str(details.get("role") or "primary").strip() or "primary",
+            "run_id": str(details["run_id"]) if isinstance(details.get("run_id"), str) and details["run_id"] else None,
+            "disposition": str(details.get("disposition") or "stream_interrupted_unknown").strip()
+            or "stream_interrupted_unknown",
+            "updated_at": (
+                str(details["updated_at"])
+                if isinstance(details.get("updated_at"), str) and details["updated_at"]
+                else None
+            ),
+        }
+    return None
+
+
+async def _try_rehydrate_spilled_unknown_op(
+    db: AsyncSession,
+    *,
+    root: AgentRun,
+    tracker: RootUsageBudgetTracker,
+    op_id: str,
+) -> bool:
+    """若 op_id 已溢出热 unknown_model_ops 且尚未在热状态或审计表中结清/核销，从冷审计表无损还原回热状态。"""
+    if op_id in tracker.unknown_model_ops or tracker.spilled_unknown_model_ops_count <= 0:
+        return False
+    if tracker.is_model_calls_settled(op_id) and tracker.is_model_tokens_settled(op_id):
+        return False
+    db_settled = await _load_settled_budget_op_domains_from_db(
+        db, tenant_id=int(root.tenant_id), root_id=root.id, op_id=op_id
+    )
+    if "mc" in db_settled or "mt" in db_settled:
+        return False
+    cold = await _load_spilled_unknown_budget_op_from_db(
+        db, tenant_id=int(root.tenant_id), root_id=root.id, op_id=op_id
+    )
+    if cold is None:
+        return False
+    return tracker.rehydrate_spilled_unknown_model_op(
+        op_id,
+        calls=cold["calls"],
+        reserved_tokens=cold["reserved_tokens"],
+        role=cold["role"],
+        run_id=cold["run_id"],
+        disposition=cold["disposition"],
+        updated_at=cold["updated_at"],
+    )
+
+
+async def _load_spilled_unknown_ops_for_runs(
+    db: AsyncSession,
+    *,
+    tenant_id: int,
+    root_id: str,
+    run_ids: Sequence[str],
+    exclude_hot_op_ids: set[str],
+    tracker: RootUsageBudgetTracker,
+) -> dict[str, dict[str, Any]]:
+    """子树转交时从 yp_audit_event 检索归属被转交运行集合的活跃冷 UNKNOWN 模型调用明细。"""
+    run_id_set = {str(rid).strip() for rid in run_ids if str(rid).strip()}
+    if not run_id_set or tracker.spilled_unknown_model_ops_count <= 0:
+        return {}
+    rows = (
+        await db.execute(
+            select(AuditEvent.id, AuditEvent.resource_id, AuditEvent.subject_hash, AuditEvent.details)
+            .where(
+                AuditEvent.tenant_id == int(tenant_id),
+                AuditEvent.action == ROOT_BUDGET_OP_UNKNOWN_AUDIT_ACTION,
+                AuditEvent.resource_type == ROOT_BUDGET_OP_AUDIT_RESOURCE_TYPE,
+                AuditEvent.resource_id.like(f"{root_id}:%"),
+                AuditEvent.is_deleted == 0,
+            )
+            .order_by(AuditEvent.id.asc())
+        )
+    ).all()
+    latest_by_op: dict[str, tuple[str, str | None, dict[str, Any]]] = {}
+    for _ev_id, resource_id, subject_hash, details in rows:
+        if not isinstance(details, Mapping):
+            continue
+        raw_op = details.get("op_id")
+        if not isinstance(raw_op, str) or not raw_op:
+            continue
+        if details.get("active") is False:
+            latest_by_op.pop(raw_op, None)
+            continue
+        raw_owner = details.get("run_id")
+        owner = RootUsageBudgetTracker._model_op_belongs_to_runs(
+            raw_op,
+            str(raw_owner) if isinstance(raw_owner, str) and raw_owner else None,
+            run_id_set,
+        )
+        if owner is None:
+            continue
+        entry: dict[str, Any] = {
+            "calls": max(0, int(details.get("calls") or 0)),
+            "reserved_tokens": max(0, int(details.get("reserved_tokens") or 0)),
+            "run_id": owner,
+            "role": str(details.get("role") or "primary").strip() or "primary",
+            "disposition": str(details.get("disposition") or "stream_interrupted_unknown").strip()
+            or "stream_interrupted_unknown",
+        }
+        if isinstance(details.get("updated_at"), str) and details["updated_at"]:
+            entry["updated_at"] = str(details["updated_at"])
+        latest_by_op[raw_op] = (str(resource_id or ""), subject_hash, entry)
+
+    candidates: dict[str, tuple[str, str | None, dict[str, Any]]] = {
+        op_id: item
+        for op_id, item in latest_by_op.items()
+        if op_id not in exclude_hot_op_ids
+        and not (tracker.is_model_calls_settled(op_id) and tracker.is_model_tokens_settled(op_id))
+    }
+    if not candidates:
+        return {}
+    cand_res_ids = list({item[0] for item in candidates.values() if item[0]})
+    settled_hashes: set[str] = set()
+    settled_res_without_hash: set[str] = set()
+    for start in range(0, len(cand_res_ids), 200):
+        batch = cand_res_ids[start : start + 200]
+        settled_rows = (
+            await db.execute(
+                select(AuditEvent.resource_id, AuditEvent.subject_hash).where(
+                    AuditEvent.tenant_id == int(tenant_id),
+                    AuditEvent.action == ROOT_BUDGET_OP_AUDIT_ACTION,
+                    AuditEvent.resource_type == ROOT_BUDGET_OP_AUDIT_RESOURCE_TYPE,
+                    AuditEvent.resource_id.in_(batch),
+                    AuditEvent.is_deleted == 0,
+                )
+            )
+        ).all()
+        for res_id, subj_hash in settled_rows:
+            if subj_hash:
+                settled_hashes.add(str(subj_hash))
+            elif res_id:
+                settled_res_without_hash.add(str(res_id))
+    active_spilled: dict[str, dict[str, Any]] = {}
+    for op_id, (res_id, subj_hash, entry) in candidates.items():
+        op_sha = subj_hash or hashlib.sha256(op_id.encode("utf-8")).hexdigest()
+        if op_sha in settled_hashes or res_id in settled_res_without_hash:
+            continue
+        active_spilled[op_id] = entry
+    return active_spilled
+
+
+def _record_root_budget_op_unknown_audit(
+    db: AsyncSession,
+    *,
+    root: AgentRun,
+    run_id: str | None,
+    op_id: str,
+    calls: int,
+    reserved_tokens: int,
+    role: str | None = None,
+    disposition: str = "stream_interrupted_unknown",
+    updated_at: str | None = None,
+    active: bool = True,
+    transferred_from_root_id: str | None = None,
+    transferred_to_root_id: str | None = None,
+    actor_id: int | None = None,
+) -> None:
+    """在根预算 UNKNOWN 转换同事务内写入不可变冷明细审计记录（严格脱敏，不含提示词/输出/凭据）。"""
+    resource_id, op_sha256 = _root_budget_op_audit_keys(root.id, op_id)
+    details: dict[str, Any] = {
+        "op_id": str(op_id),
+        "root_run_id": root.id,
+        "calls": max(0, int(calls)),
+        "reserved_tokens": max(0, int(reserved_tokens)),
+        "role": (str(role or "primary").strip()[:64] or "primary"),
+        "disposition": (str(disposition or "stream_interrupted_unknown").strip()[:64] or "stream_interrupted_unknown"),
+        "active": bool(active),
+    }
+    if run_id:
+        details["run_id"] = str(run_id)
+    if updated_at:
+        details["updated_at"] = str(updated_at)
+    if transferred_from_root_id:
+        details["transferred_from_root_id"] = str(transferred_from_root_id)
+    if transferred_to_root_id:
+        details["transferred_to_root_id"] = str(transferred_to_root_id)
+    db.add(
+        AuditEvent(
+            tenant_id=int(root.tenant_id),
+            actor_id=actor_id if actor_id is not None else int(root.owner_id),
+            target_id=None,
+            action=ROOT_BUDGET_OP_UNKNOWN_AUDIT_ACTION,
+            subject_hash=op_sha256,
+            resource_type=ROOT_BUDGET_OP_AUDIT_RESOURCE_TYPE,
+            resource_id=resource_id,
+            details=details,
+            is_deleted=0,
+            status=1,
+        )
+    )
 
 
 def _record_root_budget_op_audit(
@@ -1403,8 +1675,10 @@ async def reserve_root_model_call(
     role: str = "primary",
     locked_root: AgentRun | None = None,
     attempt: AttemptRef | None = None,
+    max_pending_unknown_model_ops: int | None = None,
+    run_settings: RunRuntimeSettings | None = None,
 ) -> tuple[bool, str | None, RootUsageBudgetTracker | None]:
-    """在根运行行锁（PG FOR UPDATE / SQLite CAS）下原子检查根任务累计模型调用与在途 input+output Token 预算并按 op_id 预留本次调用额度。"""
+    """在根运行行锁（PG FOR UPDATE / SQLite CAS）下原子检查根任务累计模型调用、UNKNOWN 背压与在途 input+output Token 预算并按 op_id 预留本次调用额度。"""
     if locked_root is None and _is_sqlite_session(db):
         for _ in range(8):
             root_id = await resolve_root_run_id(db, run_id)
@@ -1416,6 +1690,11 @@ async def reserve_root_model_call(
             if attempt is not None and not _run_matches_active_attempt(current_run, attempt):
                 raise RunConflictError("执行器租约已失效，拒绝过期尝试预留模型预算")
             tracker = RootUsageBudgetTracker.from_dict(raw_dict, default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS)
+            eff_max_pending_unknown = _resolve_effective_max_pending_unknown_model_ops(
+                tracker,
+                max_pending_unknown_model_ops=max_pending_unknown_model_ops,
+                run_settings=run_settings,
+            )
             if (
                 op_id not in tracker.reserved_model_calls_by_op
                 and op_id not in tracker.reserved_tokens_by_op
@@ -1428,6 +1707,18 @@ async def reserve_root_model_call(
                     )
                     if "mc" in db_settled:
                         return True, None, tracker
+                if tracker.spilled_unknown_model_ops_count > 0:
+                    cold_unk = await _load_spilled_unknown_budget_op_from_db(
+                        db, tenant_id=int(root.tenant_id), root_id=root.id, op_id=op_id
+                    )
+                    if cold_unk is not None:
+                        db_settled_unk = await _load_settled_budget_op_domains_from_db(
+                            db, tenant_id=int(root.tenant_id), root_id=root.id, op_id=op_id
+                        )
+                        if "mc" not in db_settled_unk and "mt" not in db_settled_unk:
+                            return True, None, tracker
+                if tracker.unknown_model_ops_count >= eff_max_pending_unknown:
+                    return False, "root_unknown_model_ops_backpressure_exceeded", tracker
                 effective_max_output = (
                     current_run.agent_max_output_tokens
                     if current_run is not None and current_run.agent_max_output_tokens is not None
@@ -1450,6 +1741,7 @@ async def reserve_root_model_call(
                 reserve_tokens=eff_reserve,
                 run_id=run_id,
                 role=role,
+                max_pending_unknown_model_ops=eff_max_pending_unknown,
             )
             if not ok:
                 return False, reason, tracker
@@ -1468,6 +1760,11 @@ async def reserve_root_model_call(
     if attempt is not None and not _run_matches_active_attempt(current_run, attempt):
         raise RunConflictError("执行器租约已失效，拒绝过期尝试预留模型预算")
     tracker = RootUsageBudgetTracker.from_dict(root.root_budget_state, default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS)
+    eff_max_pending_unknown = _resolve_effective_max_pending_unknown_model_ops(
+        tracker,
+        max_pending_unknown_model_ops=max_pending_unknown_model_ops,
+        run_settings=run_settings,
+    )
     if (
         op_id not in tracker.reserved_model_calls_by_op
         and op_id not in tracker.reserved_tokens_by_op
@@ -1480,6 +1777,18 @@ async def reserve_root_model_call(
             )
             if "mc" in db_settled:
                 return True, None, tracker
+        if tracker.spilled_unknown_model_ops_count > 0:
+            cold_unk = await _load_spilled_unknown_budget_op_from_db(
+                db, tenant_id=int(root.tenant_id), root_id=root.id, op_id=op_id
+            )
+            if cold_unk is not None:
+                db_settled_unk = await _load_settled_budget_op_domains_from_db(
+                    db, tenant_id=int(root.tenant_id), root_id=root.id, op_id=op_id
+                )
+                if "mc" not in db_settled_unk and "mt" not in db_settled_unk:
+                    return True, None, tracker
+        if tracker.unknown_model_ops_count >= eff_max_pending_unknown:
+            return False, "root_unknown_model_ops_backpressure_exceeded", tracker
         effective_max_output = (
             current_run.agent_max_output_tokens
             if current_run is not None and current_run.agent_max_output_tokens is not None
@@ -1502,6 +1811,7 @@ async def reserve_root_model_call(
         reserve_tokens=eff_reserve,
         run_id=run_id,
         role=role,
+        max_pending_unknown_model_ops=eff_max_pending_unknown,
     )
     if ok:
         root.root_budget_state = tracker.to_dict()
@@ -1538,6 +1848,8 @@ async def settle_root_model_usage(
                 else None
             )
             tracker = RootUsageBudgetTracker.from_dict(raw_dict, default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS)
+            if not tracker.holds_model_op(op_id):
+                await _try_rehydrate_spilled_unknown_op(db, root=root, tracker=tracker, op_id=op_id)
             if (
                 not tracker.holds_model_op(op_id)
                 and not tracker.is_model_calls_settled(op_id)
@@ -1552,6 +1864,8 @@ async def settle_root_model_usage(
                             raw_dict,
                             default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS,
                         )
+                        if not tracker.holds_model_op(op_id):
+                            await _try_rehydrate_spilled_unknown_op(db, root=root, tracker=tracker, op_id=op_id)
             if attempt is not None and not _run_matches_active_attempt(current_run, attempt) and not tracker.holds_model_op(op_id):
                 return tracker
             eff_calls = max(0, int(model_calls))
@@ -1607,6 +1921,8 @@ async def settle_root_model_usage(
     if root is None:
         return None
     tracker = RootUsageBudgetTracker.from_dict(root.root_budget_state, default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS)
+    if not tracker.holds_model_op(op_id):
+        await _try_rehydrate_spilled_unknown_op(db, root=root, tracker=tracker, op_id=op_id)
     if (
         locked_root is None
         and not tracker.holds_model_op(op_id)
@@ -1620,6 +1936,8 @@ async def settle_root_model_usage(
                 root.root_budget_state,
                 default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS,
             )
+            if not tracker.holds_model_op(op_id):
+                await _try_rehydrate_spilled_unknown_op(db, root=root, tracker=tracker, op_id=op_id)
     if attempt is not None and not _run_matches_active_attempt(current_run, attempt) and not tracker.holds_model_op(op_id):
         return tracker
     eff_calls = max(0, int(model_calls))
@@ -1690,6 +2008,8 @@ async def mark_root_model_call_unknown(
                 else None
             )
             tracker = RootUsageBudgetTracker.from_dict(raw_dict, default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS)
+            if not tracker.holds_model_op(op_id):
+                await _try_rehydrate_spilled_unknown_op(db, root=root, tracker=tracker, op_id=op_id)
             if (
                 not tracker.holds_model_op(op_id)
                 and not tracker.is_model_calls_settled(op_id)
@@ -1704,6 +2024,8 @@ async def mark_root_model_call_unknown(
                             raw_dict,
                             default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS,
                         )
+                        if not tracker.holds_model_op(op_id):
+                            await _try_rehydrate_spilled_unknown_op(db, root=root, tracker=tracker, op_id=op_id)
             if attempt is not None and not _run_matches_active_attempt(current_run, attempt) and not tracker.holds_model_op(op_id):
                 return tracker
             if not tracker.holds_model_op(op_id) and tracker.needs_db_dedup_fallback:
@@ -1720,7 +2042,21 @@ async def mark_root_model_call_unknown(
                 role=role,
                 disposition=disposition,
             )
+            final_entry = tracker.unknown_model_ops.get(op_id)
             if await _cas_update_sqlite_root_budget(db, root, prev_text=prev_text, new_state=tracker.to_dict()):
+                if isinstance(final_entry, dict):
+                    _record_root_budget_op_unknown_audit(
+                        db,
+                        root=root,
+                        run_id=final_entry.get("run_id") or run_id,
+                        op_id=op_id,
+                        calls=int(final_entry.get("calls") or 0),
+                        reserved_tokens=int(final_entry.get("reserved_tokens") or 0),
+                        role=final_entry.get("role"),
+                        disposition=str(final_entry.get("disposition") or disposition),
+                        updated_at=final_entry.get("updated_at"),
+                    )
+                    await db.flush()
                 return tracker
         raise RunConflictError("根任务模型未知态落盘并发竞争冲突，请重试")
 
@@ -1728,6 +2064,8 @@ async def mark_root_model_call_unknown(
     if root is None:
         return None
     tracker = RootUsageBudgetTracker.from_dict(root.root_budget_state, default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS)
+    if not tracker.holds_model_op(op_id):
+        await _try_rehydrate_spilled_unknown_op(db, root=root, tracker=tracker, op_id=op_id)
     if (
         not tracker.holds_model_op(op_id)
         and not tracker.is_model_calls_settled(op_id)
@@ -1740,6 +2078,8 @@ async def mark_root_model_call_unknown(
                 root.root_budget_state,
                 default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS,
             )
+            if not tracker.holds_model_op(op_id):
+                await _try_rehydrate_spilled_unknown_op(db, root=root, tracker=tracker, op_id=op_id)
     if attempt is not None and not _run_matches_active_attempt(current_run, attempt) and not tracker.holds_model_op(op_id):
         return tracker
     if not tracker.holds_model_op(op_id) and tracker.needs_db_dedup_fallback:
@@ -1756,7 +2096,20 @@ async def mark_root_model_call_unknown(
         role=role,
         disposition=disposition,
     )
+    final_entry = tracker.unknown_model_ops.get(op_id)
     root.root_budget_state = tracker.to_dict()
+    if isinstance(final_entry, dict):
+        _record_root_budget_op_unknown_audit(
+            db,
+            root=root,
+            run_id=final_entry.get("run_id") or run_id,
+            op_id=op_id,
+            calls=int(final_entry.get("calls") or 0),
+            reserved_tokens=int(final_entry.get("reserved_tokens") or 0),
+            role=final_entry.get("role"),
+            disposition=str(final_entry.get("disposition") or disposition),
+            updated_at=final_entry.get("updated_at"),
+        )
     await db.flush()
     return tracker
 
@@ -1783,6 +2136,8 @@ async def write_off_root_unknown_model_call(
             root, prev_text, raw_dict = loaded
             tracker = RootUsageBudgetTracker.from_dict(raw_dict, default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS)
             if op_id not in tracker.unknown_model_ops:
+                await _try_rehydrate_spilled_unknown_op(db, root=root, tracker=tracker, op_id=op_id)
+            if op_id not in tracker.unknown_model_ops:
                 holding_root = await _find_and_lock_holding_root(db, run_id=run_id, exclude_root_id=root.id, op_id=op_id)
                 if holding_root is not None:
                     loaded_holding = await _load_sqlite_root_with_text(db, holding_root.id)
@@ -1792,6 +2147,8 @@ async def write_off_root_unknown_model_call(
                             raw_dict,
                             default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS,
                         )
+                        if op_id not in tracker.unknown_model_ops:
+                            await _try_rehydrate_spilled_unknown_op(db, root=root, tracker=tracker, op_id=op_id)
             receipt = tracker.write_off_unknown_model_call(
                 op_id,
                 calls=calls,
@@ -1823,6 +2180,8 @@ async def write_off_root_unknown_model_call(
         return False, None
     tracker = RootUsageBudgetTracker.from_dict(root.root_budget_state, default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS)
     if op_id not in tracker.unknown_model_ops:
+        await _try_rehydrate_spilled_unknown_op(db, root=root, tracker=tracker, op_id=op_id)
+    if op_id not in tracker.unknown_model_ops:
         holding_root = await _find_and_lock_holding_root(db, run_id=run_id, exclude_root_id=root.id, op_id=op_id)
         if holding_root is not None:
             root = holding_root
@@ -1830,6 +2189,8 @@ async def write_off_root_unknown_model_call(
                 root.root_budget_state,
                 default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS,
             )
+            if op_id not in tracker.unknown_model_ops:
+                await _try_rehydrate_spilled_unknown_op(db, root=root, tracker=tracker, op_id=op_id)
     receipt = tracker.write_off_unknown_model_call(
         op_id,
         calls=calls,
@@ -1914,6 +2275,21 @@ async def release_root_model_call(
             if attempt is not None and not _run_matches_active_attempt(current_run, attempt) and not tracker.holds_model_op(op_id):
                 return tracker
             is_unknown = op_id in tracker.unknown_model_ops
+            if (
+                not is_unknown
+                and op_id not in tracker.reserved_model_calls_by_op
+                and op_id not in tracker.reserved_tokens_by_op
+                and tracker.spilled_unknown_model_ops_count > 0
+            ):
+                cold_unk = await _load_spilled_unknown_budget_op_from_db(
+                    db, tenant_id=int(root.tenant_id), root_id=root.id, op_id=op_id
+                )
+                if cold_unk is not None:
+                    db_settled_unk = await _load_settled_budget_op_domains_from_db(
+                        db, tenant_id=int(root.tenant_id), root_id=root.id, op_id=op_id
+                    )
+                    if "mc" not in db_settled_unk and "mt" not in db_settled_unk:
+                        return tracker
             was_reserved = (
                 op_id in tracker.reserved_model_calls_by_op or op_id in tracker.reserved_tokens_by_op
             )
@@ -1955,6 +2331,21 @@ async def release_root_model_call(
     if attempt is not None and not _run_matches_active_attempt(current_run, attempt) and not tracker.holds_model_op(op_id):
         return tracker
     is_unknown = op_id in tracker.unknown_model_ops
+    if (
+        not is_unknown
+        and op_id not in tracker.reserved_model_calls_by_op
+        and op_id not in tracker.reserved_tokens_by_op
+        and tracker.spilled_unknown_model_ops_count > 0
+    ):
+        cold_unk = await _load_spilled_unknown_budget_op_from_db(
+            db, tenant_id=int(root.tenant_id), root_id=root.id, op_id=op_id
+        )
+        if cold_unk is not None:
+            db_settled_unk = await _load_settled_budget_op_domains_from_db(
+                db, tenant_id=int(root.tenant_id), root_id=root.id, op_id=op_id
+            )
+            if "mc" not in db_settled_unk and "mt" not in db_settled_unk:
+                return tracker
     was_reserved = (
         op_id in tracker.reserved_model_calls_by_op or op_id in tracker.reserved_tokens_by_op
     )
@@ -2040,13 +2431,30 @@ async def transfer_root_budget_reservations(
         extra_action_ids=extra_action_ids,
         ensure_subagent_run_ids=ensure_subs,
     )
+    if old_tracker.spilled_unknown_model_ops_count > 0 and scan_run_ids:
+        bundle["spilled_unknown_model_ops"] = await _load_spilled_unknown_ops_for_runs(
+            db,
+            tenant_id=int(old_root.tenant_id),
+            root_id=old_root.id,
+            run_ids=scan_run_ids,
+            exclude_hot_op_ids=set(bundle.get("unknown_model_ops") or ()),
+            tracker=old_tracker,
+        )
+
+    all_transferred_unknown: dict[str, dict[str, Any]] = {
+        **(bundle.get("spilled_unknown_model_ops") or {}),
+        **(bundle.get("unknown_model_ops") or {}),
+    }
 
     if new_root is not None:
         new_tracker = RootUsageBudgetTracker.from_dict(
             new_root.root_budget_state,
             default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS,
         )
-        ok, reason = new_tracker.can_accept_transferred_reservations(bundle)
+        ok, reason = new_tracker.can_accept_transferred_reservations(
+            bundle,
+            max_pending_unknown_model_ops=_resolve_effective_max_pending_unknown_model_ops(new_tracker),
+        )
         if not ok:
             raise RootBudgetExceededError(
                 f"目标根运行 {new_root.id} 预算不足（{reason}），拒绝转交在途任务"
@@ -2055,11 +2463,55 @@ async def transfer_root_budget_reservations(
         new_tracker.apply_transferred_reservations(bundle)
         old_root.root_budget_state = old_tracker.to_dict()
         new_root.root_budget_state = new_tracker.to_dict()
+        for op_id, item in all_transferred_unknown.items():
+            if not isinstance(item, dict):
+                continue
+            _record_root_budget_op_unknown_audit(
+                db,
+                root=old_root,
+                run_id=item.get("run_id"),
+                op_id=op_id,
+                calls=int(item.get("calls") or 0),
+                reserved_tokens=int(item.get("reserved_tokens") or 0),
+                role=item.get("role"),
+                disposition=str(item.get("disposition") or "stream_interrupted_unknown"),
+                updated_at=item.get("updated_at"),
+                active=False,
+                transferred_to_root_id=new_root.id,
+            )
+            _record_root_budget_op_unknown_audit(
+                db,
+                root=new_root,
+                run_id=item.get("run_id"),
+                op_id=op_id,
+                calls=int(item.get("calls") or 0),
+                reserved_tokens=int(item.get("reserved_tokens") or 0),
+                role=item.get("role"),
+                disposition=str(item.get("disposition") or "stream_interrupted_unknown"),
+                updated_at=item.get("updated_at"),
+                active=True,
+                transferred_from_root_id=old_root.id,
+            )
         await db.flush()
         return bundle
 
     old_tracker.remove_transferred_reservations(bundle)
     old_root.root_budget_state = old_tracker.to_dict()
+    for op_id, item in all_transferred_unknown.items():
+        if not isinstance(item, dict):
+            continue
+        _record_root_budget_op_unknown_audit(
+            db,
+            root=old_root,
+            run_id=item.get("run_id"),
+            op_id=op_id,
+            calls=int(item.get("calls") or 0),
+            reserved_tokens=int(item.get("reserved_tokens") or 0),
+            role=item.get("role"),
+            disposition=str(item.get("disposition") or "stream_interrupted_unknown"),
+            updated_at=item.get("updated_at"),
+            active=False,
+        )
     await db.flush()
     return bundle
 

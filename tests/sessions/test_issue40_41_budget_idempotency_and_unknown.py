@@ -15,7 +15,11 @@ from sqlalchemy import select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.core.concurrency import RootUsageBudgetTracker
+from app.core.concurrency import (
+    MAX_HOT_UNKNOWN_MODEL_OPS,
+    ROOT_BUDGET_LEDGER_VERSION,
+    RootUsageBudgetTracker,
+)
 from app.core.config import get_config
 from app.core.enums.common import UserRole
 from app.core.enums.model import ModelCallRole
@@ -27,6 +31,7 @@ from app.models.session import AgentSession
 from app.services.runtime.attempts import (
     ROOT_BUDGET_OP_AUDIT_ACTION,
     ROOT_BUDGET_OP_AUDIT_RESOURCE_TYPE,
+    ROOT_BUDGET_OP_UNKNOWN_AUDIT_ACTION,
     attempt_from_run,
     claim_run,
     initialize_root_budget,
@@ -166,9 +171,11 @@ def test_issue40_disjoint_interval_set_gaps_coalescing_and_v1_v2_v3_compat() -> 
     assert tracker.is_model_calls_settled(f"model:primary:{run_id}:{tok}:7") is False
     # 区间内序号报告已结算
     assert tracker.is_model_calls_settled(f"model:primary:{run_id}:{tok}:15") is True
-    # 有空洞时序列化为区间列表
+    # v4 滚动升级兼容：settled_stream_watermarks 严格仅输出连续 [1, W] 前缀整型水位线，离散空洞写入 settled_stream_gap_ranges
     raw_gapped = tracker.to_dict()
-    assert raw_gapped["settled_stream_watermarks"][stream_key] == [[1, 1], [3, 5], [10, 20]]
+    assert raw_gapped["v"] == ROOT_BUDGET_LEDGER_VERSION == 4
+    assert raw_gapped["settled_stream_watermarks"][stream_key] == 1
+    assert raw_gapped["settled_stream_gap_ranges"][stream_key] == [[3, 5], [10, 20]]
 
     # 往返反序列化后区间集保持完全一致
     restored = RootUsageBudgetTracker.from_dict(raw_gapped)
@@ -178,12 +185,17 @@ def test_issue40_disjoint_interval_set_gaps_coalescing_and_v1_v2_v3_compat() -> 
     # 补齐 seq=2 -> 合并为 [(1, 5), (10, 20)]
     restored.settle_model_usage(f"model:compaction_summary:{run_id}:{tok}:2", model_calls=1, total_tokens=10)
     assert restored.settled_stream_intervals[stream_key] == [(1, 5), (10, 20)]
+    raw_mid = restored.to_dict()
+    assert raw_mid["settled_stream_watermarks"][stream_key] == 5
+    assert raw_mid["settled_stream_gap_ranges"][stream_key] == [[10, 20]]
 
-    # 补齐 seq=6..9 -> 自动折叠为单连续区间 [(1, 20)]，序列化紧凑单值 20！
+    # 补齐 seq=6..9 -> 自动折叠为单连续区间 [(1, 20)]，序列化紧凑单值 20 且移除 gap 键！
     for seq in (8, 6, 9, 7):
         restored.settle_model_usage(f"model:primary:{run_id}:{tok}:{seq}", model_calls=1, total_tokens=10)
     assert restored.settled_stream_intervals[stream_key] == [(1, 20)]
-    assert restored.to_dict()["settled_stream_watermarks"][stream_key] == 20
+    raw_filled = restored.to_dict()
+    assert raw_filled["settled_stream_watermarks"][stream_key] == 20
+    assert stream_key not in raw_filled.get("settled_stream_gap_ranges", {})
     assert restored.settled_model_calls == 20
     assert restored.settled_total_tokens == 200
 
@@ -415,7 +427,9 @@ def test_issue41_repro_257_unknown_model_ops_never_auto_settle_and_late_receipt_
             disposition="stream_interrupted_unknown",
         )
 
-    assert len(tracker.unknown_model_ops) == 257
+    assert len(tracker.unknown_model_ops) == MAX_HOT_UNKNOWN_MODEL_OPS == 64
+    assert tracker.spilled_unknown_model_ops_count == 257 - MAX_HOT_UNKNOWN_MODEL_OPS
+    assert tracker.unknown_model_ops_count == 257
     assert tracker.settled_model_calls == 0
     assert tracker.settled_total_tokens == 0
     assert tracker.unknown_model_calls == 257
@@ -424,35 +438,54 @@ def test_issue41_repro_257_unknown_model_ops_never_auto_settle_and_late_receipt_
     assert tracker.written_off_total_tokens == 0
     assert tracker.committed_and_reserved_tokens == 25_700
 
-    # 脱敏审计视图必须包含 role / disposition / run_id / updated_at
+    # 脱敏审计视图保留最近 64 条热 UNKNOWN，必须包含 role / disposition / run_id / updated_at
     audit_view = tracker.unknown_model_ops_audit_view
-    assert len(audit_view) == 257
+    assert len(audit_view) == MAX_HOT_UNKNOWN_MODEL_OPS
     assert audit_view[0]["role"] == ModelCallRole.PRIMARY.value
     assert audit_view[0]["disposition"] == "stream_interrupted_unknown"
     assert audit_view[0]["run_id"] == run_id
     assert isinstance(audit_view[0]["updated_at"], str) and len(audit_view[0]["updated_at"]) >= 19
 
-    # 往返序列化 257 笔 UNKNOWN 绝不发生静默溢转 settled
+    # 往返序列化 257 笔 UNKNOWN 绝不发生静默溢转 settled，且热 map 封顶 64 + 冷标量守恒
     restored = RootUsageBudgetTracker.from_dict(tracker.to_dict())
-    assert len(restored.unknown_model_ops) == 257
+    assert len(restored.unknown_model_ops) == MAX_HOT_UNKNOWN_MODEL_OPS
+    assert restored.spilled_unknown_model_ops_count == 257 - MAX_HOT_UNKNOWN_MODEL_OPS
+    assert restored.unknown_model_ops_count == 257
     assert restored.settled_model_calls == 0
     assert restored.settled_total_tokens == 0
 
-    # 第 1 笔收到真实回执 30 Token -> settled=30，释放 70 Token，其余 256 笔仍为 UNKNOWN (25,600)
+    # 第 1 笔（已溢出至冷态）收到真实回执 30 Token -> 经冷明细还原后 settled=30，释放 70 Token，其余 256 笔仍为 UNKNOWN (25,600)
     first_op = f"model:primary:{run_id}:{attempt_token}:1"
+    assert restored.rehydrate_spilled_unknown_model_op(
+        first_op,
+        calls=1,
+        reserved_tokens=100,
+        role=ModelCallRole.PRIMARY.value,
+        run_id=run_id,
+    ) is True
     restored.settle_model_usage(first_op, model_calls=1, total_tokens=30, role=ModelCallRole.PRIMARY.value)
     assert restored.settled_model_calls == 1
     assert restored.settled_total_tokens == 30
-    assert len(restored.unknown_model_ops) == 256
+    assert len(restored.unknown_model_ops) == MAX_HOT_UNKNOWN_MODEL_OPS
+    assert restored.spilled_unknown_model_ops_count == 256 - MAX_HOT_UNKNOWN_MODEL_OPS
+    assert restored.unknown_model_ops_count == 256
     assert restored.unknown_model_calls == 256
     assert restored.unknown_model_tokens == 25_600
     assert restored.committed_and_reserved_tokens == 25_630
     assert restored.remaining_tokens == 100_000 - 25_630
 
-    # 重复送达第 1 笔回执：严格幂等，零变化
+    # 重复送达第 1 笔回执：严格幂等，零变化（且不得再次 rehydrate）
+    assert restored.rehydrate_spilled_unknown_model_op(
+        first_op,
+        calls=1,
+        reserved_tokens=100,
+        role=ModelCallRole.PRIMARY.value,
+        run_id=run_id,
+    ) is False
     restored.settle_model_usage(first_op, model_calls=1, total_tokens=30, role=ModelCallRole.PRIMARY.value)
     assert restored.settled_model_calls == 1
     assert restored.settled_total_tokens == 30
+    assert restored.unknown_model_ops_count == 256
     assert restored.unknown_model_calls == 256
     assert restored.unknown_model_tokens == 25_600
 
@@ -652,6 +685,8 @@ async def test_issue41_late_real_receipt_across_attempt_takeover_and_subtree_han
                 input_text="新根B",
                 run_settings=RunRuntimeSettings(root_max_total_actions=50, root_max_model_calls=500, root_max_total_tokens=100_000),
             )
+            await initialize_root_budget(db, root_a.id, max_pending_unknown_model_ops=512)
+            await initialize_root_budget(db, root_b.id, max_pending_unknown_model_ops=512)
             child = await create_run(
                 db,
                 1,
@@ -741,12 +776,370 @@ async def test_issue41_late_real_receipt_across_attempt_takeover_and_subtree_han
             tr_b = await load_root_budget_tracker(db, run_id=root_b_id)
             assert tr_a is not None and tr_b is not None
             assert tr_a.unknown_model_ops == {}
+            assert tr_a.spilled_unknown_model_ops_count == 0
+            assert tr_a.unknown_model_ops_count == 0
             assert tr_a.settled_total_tokens == 0
             assert tr_b.settled_model_calls == 1
             assert tr_b.settled_total_tokens == 30
+            assert len(tr_b.unknown_model_ops) == MAX_HOT_UNKNOWN_MODEL_OPS
+            assert tr_b.unknown_model_ops_count == 256
             assert tr_b.unknown_model_calls == 256
             assert tr_b.unknown_model_tokens == 25_600
             assert tr_b.committed_and_reserved_tokens == 25_630
+    finally:
+        await engine.dispose()
+
+
+def test_issue40_v4_rolling_upgrade_compat_with_4c0f5b42_v3_parser_and_gap_coalescing() -> None:
+    """Batch 3 #40 滚动升级兼容回归：
+    1) v4 账本存在 seq=2 空洞（1 与 3 已结清）及仅 seq=3 已结清（缺 seq=1）两条流时，
+       `settled_stream_watermarks` 严格只输出 int（连续 [1, W] 前缀），空洞区间独立写入 `settled_stream_gap_ranges`；
+    2) 用 commit `4c0f5b42` 的精确 v3 `int(v)` 水位解析逻辑反序列化 v4 账本 -> 零 TypeError 且不误判空洞已结清；
+    3) v4 重载精确去重 1 与 3、放行 2；补齐 seq=2 后自动合并进整型水位线 3 并清除 gap 键；
+    4) v4 兼容读取过渡期 list 编码水位线。
+    """
+    tracker = RootUsageBudgetTracker(max_total_actions=100, max_model_calls=100, max_total_tokens=100_000)
+    run_id = "run-roll-v4"
+    tok_gap2 = "1:tokgap2"
+    tok_no1 = "1:tokno1"
+    k_gap2_mc = f"mc:model:{run_id}:{tok_gap2}"
+    k_gap2_mt = f"mt:model:{run_id}:{tok_gap2}"
+    k_no1_mc = f"mc:model:{run_id}:{tok_no1}"
+    k_no1_mt = f"mt:model:{run_id}:{tok_no1}"
+
+    # 流 1：seq 1 与 seq 3 已结算，seq 2 为 UNKNOWN/空洞
+    tracker.settle_model_usage(f"model:primary:{run_id}:{tok_gap2}:1", model_calls=1, total_tokens=10, role="primary")
+    tracker.mark_model_call_unknown(
+        f"model:compaction_summary:{run_id}:{tok_gap2}:2", calls=1, estimated_tokens=100, run_id=run_id, role="compaction_summary"
+    )
+    tracker.settle_model_usage(f"model:primary:{run_id}:{tok_gap2}:3", model_calls=1, total_tokens=10, role="primary")
+
+    # 流 2：seq 1 缺失，仅 seq 3 已结算
+    tracker.settle_model_usage(f"model:primary:{run_id}:{tok_no1}:3", model_calls=1, total_tokens=10, role="primary")
+
+    payload = tracker.to_dict()
+    assert payload["v"] == ROOT_BUDGET_LEDGER_VERSION == 4
+    wm_map = payload["settled_stream_watermarks"]
+    gap_map = payload["settled_stream_gap_ranges"]
+
+    # 严格不变量：settled_stream_watermarks 的所有值均为 strictly int >= 1
+    assert wm_map
+    for k, v in wm_map.items():
+        assert isinstance(k, str)
+        assert isinstance(v, int) and not isinstance(v, bool) and v >= 1
+    assert wm_map[k_gap2_mc] == 1
+    assert wm_map[k_gap2_mt] == 1
+    assert k_no1_mc not in wm_map
+    assert k_no1_mt not in wm_map
+    assert gap_map[k_gap2_mc] == [[3, 3]]
+    assert gap_map[k_gap2_mt] == [[3, 3]]
+    assert gap_map[k_no1_mc] == [[3, 3]]
+    assert gap_map[k_no1_mt] == [[3, 3]]
+
+    # 使用 commit 4c0f5b42 的精确 v3 反序列化表达式校验前向兼容（零 TypeError）
+    watermarks_raw = payload.get("settled_stream_watermarks")
+    v3_parsed_watermarks = (
+        {str(k): max(0, int(v)) for k, v in watermarks_raw.items() if isinstance(k, str) and int(v) > 0}
+        if isinstance(watermarks_raw, dict)
+        else {}
+    )
+    assert v3_parsed_watermarks == {k_gap2_mc: 1, k_gap2_mt: 1}
+    # v3 视图下 seq=1 已在水位线内，seq=2（空洞）绝不会被误标已结算
+    assert 1 <= v3_parsed_watermarks[k_gap2_mc]
+    assert not (2 <= v3_parsed_watermarks[k_gap2_mc])
+
+    # v4 重载：精确去重 1 与 3，接受 2
+    reloaded = RootUsageBudgetTracker.from_dict(payload)
+    assert reloaded.is_model_calls_settled(f"model:primary:{run_id}:{tok_gap2}:1") is True
+    assert reloaded.is_model_calls_settled(f"model:compaction_summary:{run_id}:{tok_gap2}:2") is False
+    assert reloaded.is_model_calls_settled(f"model:primary:{run_id}:{tok_gap2}:3") is True
+    assert reloaded.is_model_calls_settled(f"model:primary:{run_id}:{tok_no1}:1") is False
+    assert reloaded.is_model_calls_settled(f"model:primary:{run_id}:{tok_no1}:3") is True
+
+    # 重放 1 和 3 零双计
+    reloaded.settle_model_usage(f"model:primary:{run_id}:{tok_gap2}:1", model_calls=1, total_tokens=10, role="primary")
+    reloaded.settle_model_usage(f"model:primary:{run_id}:{tok_gap2}:3", model_calls=1, total_tokens=10, role="primary")
+    assert reloaded.settled_model_calls == 3
+    assert reloaded.settled_total_tokens == 30
+
+    # 结清 seq=2 -> 自动合并 [1, 3] 至整型水位线 3 并从 settled_stream_gap_ranges 移除 k_gap2_*
+    reloaded.settle_model_usage(
+        f"model:compaction_summary:{run_id}:{tok_gap2}:2", model_calls=1, total_tokens=25, role="compaction_summary"
+    )
+    assert reloaded.settled_model_calls == 4
+    assert reloaded.settled_total_tokens == 55
+    merged_payload = reloaded.to_dict()
+    assert merged_payload["settled_stream_watermarks"][k_gap2_mc] == 3
+    assert merged_payload["settled_stream_watermarks"][k_gap2_mt] == 3
+    assert k_gap2_mc not in merged_payload.get("settled_stream_gap_ranges", {})
+    assert k_gap2_mt not in merged_payload.get("settled_stream_gap_ranges", {})
+
+    # 过渡期兼容：v4 from_dict 仍可无损读取曾写出的 list 编码水位线并标准化为 v4 输出
+    transient_list_payload: dict[str, Any] = {
+        "v": 4,
+        "max_total_actions": 100,
+        "settled_model_calls": 2,
+        "settled_total_tokens": 20,
+        "settled_stream_watermarks": {
+            k_gap2_mc: [[1, 1], [3, 3]],
+            k_gap2_mt: [[1, 1], [3, 3]],
+        },
+    }
+    tr_transient = RootUsageBudgetTracker.from_dict(transient_list_payload)
+    assert tr_transient.is_model_calls_settled(f"model:primary:{run_id}:{tok_gap2}:1") is True
+    assert tr_transient.is_model_calls_settled(f"model:primary:{run_id}:{tok_gap2}:2") is False
+    assert tr_transient.is_model_calls_settled(f"model:primary:{run_id}:{tok_gap2}:3") is True
+    normalized = tr_transient.to_dict()
+    assert normalized["settled_stream_watermarks"][k_gap2_mc] == 1
+    assert normalized["settled_stream_gap_ranges"][k_gap2_mc] == [[3, 3]]
+
+
+@pytest.mark.anyio
+async def test_issue41_1000_unknown_ops_bounded_hot_json_and_db_cold_rehydration_sqlite(
+    tmp_path: Path,
+) -> None:
+    """Batch 3 #41 规模与冷热分层验证：
+    1) 1,000 笔 UNKNOWN（每笔 100 Token）全流程落盘 -> settled_total_tokens == 0，
+       紧凑 JSON 体积严格 < 25,000 字节（热 map 封顶 64 + 936 溢出至 O(1) 标量 + yp_audit_event 冷明细）；
+    2) 对已溢出至冷表的第 1 笔 op 送达 30 Token 迟到回执 -> 从 yp_audit_event 无损还原，
+       settled_total_tokens == 30、unknown_model_tokens == 99,900、unknown_model_ops_count == 999，
+       再次重放第 1 笔严格幂等零变化；
+    3) 对已溢出至冷表的第 2 笔 op 执行显式核销（40 Token）-> 仅进 written_off_*，不污染 settled_*，重放幂等。
+    """
+    engine = create_test_sqlite_engine(tmp_path / "issue41-1000-unknown-cold.db")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with sessions.begin() as db:
+            db.add(Admin(id=1, username="i41-1000", password="x", role=UserRole.ADMIN))
+            root = await create_run(
+                db,
+                1,
+                agent_system_prompt="",
+                agent_max_output_tokens=None,
+                input_text="1000 UNKNOWN 冷热分层测试",
+                run_settings=RunRuntimeSettings(
+                    root_max_total_actions=5000,
+                    root_max_model_calls=2000,
+                    root_max_total_tokens=500_000,
+                ),
+            )
+            await initialize_root_budget(
+                db,
+                root.id,
+                max_total_actions=5000,
+                max_model_calls=2000,
+                max_total_tokens=500_000,
+                max_pending_unknown_model_ops=2000,
+            )
+            root_id = root.id
+
+        async with sessions.begin() as db:
+            for seq in range(1, 1001):
+                op_id = f"model:primary:{root_id}:1:tok1k:{seq}"
+                ok, reason, _ = await reserve_root_model_call(
+                    db,
+                    run_id=root_id,
+                    op_id=op_id,
+                    calls=1,
+                    reserve_tokens=100,
+                    role=ModelCallRole.PRIMARY.value,
+                )
+                assert (ok, reason) == (True, None)
+                await mark_root_model_call_unknown(
+                    db,
+                    run_id=root_id,
+                    op_id=op_id,
+                    calls=1,
+                    estimated_tokens=100,
+                    role=ModelCallRole.PRIMARY.value,
+                )
+
+        async with sessions() as db:
+            mid = await load_root_budget_tracker(db, run_id=root_id)
+            assert mid is not None
+            assert mid.settled_model_calls == 0
+            assert mid.settled_total_tokens == 0
+            assert len(mid.unknown_model_ops) == MAX_HOT_UNKNOWN_MODEL_OPS == 64
+            assert mid.spilled_unknown_model_ops_count == 936
+            assert mid.unknown_model_ops_count == 1000
+            assert mid.unknown_model_calls == 1000
+            assert mid.unknown_model_tokens == 100_000
+            assert mid.remaining_model_calls == 1000
+            assert mid.remaining_tokens == 400_000
+
+            compact_json = json.dumps(mid.to_dict(), separators=(",", ":"), ensure_ascii=False)
+            assert len(compact_json.encode("utf-8")) < 25_000, f"1000 UNKNOWN JSON too large: {len(compact_json)} bytes"
+
+            # 校验第 1 笔冷明细已持久化至 yp_audit_event (action='root_budget_op_unknown') 且严格脱敏
+            op1 = f"model:primary:{root_id}:1:tok1k:1"
+            assert op1 not in mid.unknown_model_ops
+            res_id_1, sha_1 = _op_audit_resource_id(root_id, op1)
+            unk_ev1 = await db.scalar(
+                select(AuditEvent).where(
+                    AuditEvent.action == ROOT_BUDGET_OP_UNKNOWN_AUDIT_ACTION,
+                    AuditEvent.resource_type == ROOT_BUDGET_OP_AUDIT_RESOURCE_TYPE,
+                    AuditEvent.resource_id == res_id_1,
+                )
+            )
+            assert unk_ev1 is not None and unk_ev1.subject_hash == sha_1
+            assert isinstance(unk_ev1.details, dict)
+            assert unk_ev1.details["op_id"] == op1
+            assert unk_ev1.details["calls"] == 1
+            assert unk_ev1.details["reserved_tokens"] == 100
+            assert unk_ev1.details["role"] == ModelCallRole.PRIMARY.value
+            for forbidden_key in ("prompt", "messages", "content", "output", "api_key", "token"):
+                assert forbidden_key not in unk_ev1.details
+
+        # 迟到回执：已溢出冷表的 op #1 实际仅消耗 30 Token -> 结算 30，退还 70，余 999 UNKNOWN (99,900)
+        op1 = f"model:primary:{root_id}:1:tok1k:1"
+        async with sessions.begin() as db:
+            await settle_root_model_usage(
+                db,
+                run_id=root_id,
+                op_id=op1,
+                model_calls=1,
+                total_tokens=30,
+                role=ModelCallRole.PRIMARY.value,
+            )
+
+        async with sessions() as db:
+            after_settle = await load_root_budget_tracker(db, run_id=root_id)
+            assert after_settle is not None
+            assert after_settle.settled_model_calls == 1
+            assert after_settle.settled_total_tokens == 30
+            assert after_settle.unknown_model_ops_count == 999
+            assert after_settle.unknown_model_calls == 999
+            assert after_settle.unknown_model_tokens == 99_900
+            assert after_settle.spilled_unknown_model_ops_count == 935
+            assert after_settle.committed_and_reserved_tokens == 99_930
+            assert after_settle.remaining_tokens == 500_000 - 99_930
+
+        # 重放 op #1 迟到回执 -> 严格幂等零变化
+        async with sessions.begin() as db:
+            await settle_root_model_usage(
+                db,
+                run_id=root_id,
+                op_id=op1,
+                model_calls=1,
+                total_tokens=30,
+                role=ModelCallRole.PRIMARY.value,
+            )
+
+        async with sessions() as db:
+            after_replay = await load_root_budget_tracker(db, run_id=root_id)
+            assert after_replay is not None
+            assert after_replay.settled_model_calls == 1
+            assert after_replay.settled_total_tokens == 30
+            assert after_replay.unknown_model_ops_count == 999
+            assert after_replay.unknown_model_tokens == 99_900
+            assert after_replay.spilled_unknown_model_ops_count == 935
+
+        # 显式核销冷表 op #2（40 Token）-> 仅进入 written_off_*，重放与迟到回执均幂等
+        op2 = f"model:primary:{root_id}:1:tok1k:2"
+        async with sessions.begin() as db:
+            wo_ok, _ = await write_off_root_unknown_model_call(
+                db,
+                run_id=root_id,
+                op_id=op2,
+                calls=1,
+                tokens=40,
+                reason="cold_op_write_off",
+                actor_id=1,
+            )
+            assert wo_ok is True
+            wo_dup, _ = await write_off_root_unknown_model_call(
+                db, run_id=root_id, op_id=op2, calls=1, tokens=40, reason="cold_op_write_off", actor_id=1
+            )
+            assert wo_dup is False
+            await settle_root_model_usage(
+                db, run_id=root_id, op_id=op2, model_calls=1, total_tokens=90, role=ModelCallRole.PRIMARY.value
+            )
+
+        async with sessions() as db:
+            final_tr = await load_root_budget_tracker(db, run_id=root_id)
+            assert final_tr is not None
+            assert final_tr.settled_model_calls == 1
+            assert final_tr.settled_total_tokens == 30
+            assert final_tr.written_off_model_calls == 1
+            assert final_tr.written_off_total_tokens == 40
+            assert final_tr.unknown_model_ops_count == 998
+            assert final_tr.unknown_model_tokens == 99_800
+            assert final_tr.spilled_unknown_model_ops_count == 934
+            assert final_tr.committed_and_reserved_tokens == 99_870
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_issue41_production_settings_max_pending_unknown_backpressure_sqlite(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Batch 3 #41 生产配置背压验证：
+    1) `RunRuntimeSettings().max_pending_unknown_model_ops` 默认为 256，校验范围 [1, 100000]，支持环境变量覆盖；
+    2) 生产 `reserve_root_model_call` 无需手调 `initialize_root_budget(..., max_pending_unknown_model_ops=...)`，
+       自动遵循 `RunRuntimeSettings().max_pending_unknown_model_ops` 在达到阈值后拒绝新预留，结清后自动解除。
+    """
+    monkeypatch.delenv("RUN_MAX_PENDING_UNKNOWN_MODEL_OPS", raising=False)
+    monkeypatch.delenv("YPOINT_RUN_MAX_PENDING_UNKNOWN_MODEL_OPS", raising=False)
+    assert RunRuntimeSettings().max_pending_unknown_model_ops == 256
+
+    for bad_val in (0, -5, 100_001, True):
+        with pytest.raises(ValueError):
+            RunRuntimeSettings(max_pending_unknown_model_ops=bad_val)  # type: ignore[arg-type]
+
+    monkeypatch.setenv("RUN_MAX_PENDING_UNKNOWN_MODEL_OPS", "3")
+    assert RunRuntimeSettings().max_pending_unknown_model_ops == 3
+
+    engine = create_test_sqlite_engine(tmp_path / "issue41-prod-backpressure.db")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with sessions.begin() as db:
+            db.add(Admin(id=1, username="i41-prod-bp", password="x", role=UserRole.ADMIN))
+            root = await create_run(
+                db,
+                1,
+                agent_system_prompt="",
+                agent_max_output_tokens=None,
+                input_text="生产背压配置校验",
+                run_settings=RunRuntimeSettings(
+                    root_max_total_actions=100,
+                    root_max_model_calls=50,
+                    root_max_total_tokens=10_000,
+                ),
+            )
+            root_id = root.id
+
+        # 产生 3 笔 UNKNOWN（触达环境变量配置的 RunRuntimeSettings().max_pending_unknown_model_ops=3）
+        async with sessions.begin() as db:
+            for seq in range(1, 4):
+                op_id = f"model:primary:{root_id}:1:tokbp:{seq}"
+                ok, reason, _ = await reserve_root_model_call(
+                    db, run_id=root_id, op_id=op_id, calls=1, reserve_tokens=100
+                )
+                assert (ok, reason) == (True, None)
+                await mark_root_model_call_unknown(
+                    db, run_id=root_id, op_id=op_id, calls=1, estimated_tokens=100
+                )
+
+            # 第 4 笔必须被生产默认 RunRuntimeSettings 背压拦截，且绝不转入 settled
+            ok4, reason4, tr4 = await reserve_root_model_call(
+                db, run_id=root_id, op_id=f"model:primary:{root_id}:1:tokbp:4", calls=1, reserve_tokens=100
+            )
+            assert ok4 is False
+            assert reason4 == "root_unknown_model_ops_backpressure_exceeded"
+            assert tr4 is not None
+            assert tr4.settled_total_tokens == 0
+            assert tr4.unknown_model_ops_count == 3
+
+            # 结清第 1 笔后背压自动解除，第 4 笔放行
+            await settle_root_model_usage(
+                db, run_id=root_id, op_id=f"model:primary:{root_id}:1:tokbp:1", model_calls=1, total_tokens=20
+            )
+            ok4_after, reason4_after, _ = await reserve_root_model_call(
+                db, run_id=root_id, op_id=f"model:primary:{root_id}:1:tokbp:4", calls=1, reserve_tokens=100
+            )
+            assert (ok4_after, reason4_after) == (True, None)
     finally:
         await engine.dispose()
 
@@ -870,6 +1263,30 @@ async def test_pg16_issue40_41_dual_worker_concurrent_receipt_takeover_and_hando
                 op = f"model:primary:{r_unk_id}:1:pgunk:{seq}"
                 tracker_seed.reserve_model_call(op, calls=1, reserve_tokens=100, run_id=r_unk_id, role="primary")
                 tracker_seed.mark_model_call_unknown(op, calls=1, estimated_tokens=100, run_id=r_unk_id, role="primary")
+                res_id_seed, sha_seed = _op_audit_resource_id(r_unk_id, op)
+                db.add(
+                    AuditEvent(
+                        tenant_id=int(r_unk.tenant_id),
+                        actor_id=int(r_unk.owner_id),
+                        target_id=None,
+                        action=ROOT_BUDGET_OP_UNKNOWN_AUDIT_ACTION,
+                        subject_hash=sha_seed,
+                        resource_type=ROOT_BUDGET_OP_AUDIT_RESOURCE_TYPE,
+                        resource_id=res_id_seed,
+                        details={
+                            "op_id": op,
+                            "root_run_id": r_unk_id,
+                            "run_id": r_unk_id,
+                            "calls": 1,
+                            "reserved_tokens": 100,
+                            "role": "primary",
+                            "disposition": "stream_interrupted_unknown",
+                            "active": True,
+                        },
+                        is_deleted=0,
+                        status=1,
+                    )
+                )
             r_unk.root_budget_state = tracker_seed.to_dict()
             await db.flush()
 
