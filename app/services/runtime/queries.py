@@ -1,15 +1,31 @@
 from collections.abc import Sequence
+from typing import Any
 
 from ag_ui.core import EventType
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.concurrency import RootUsageBudgetTracker
 from app.core.custom_exception import CustomException
 from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelThinkingMode
-from app.core.enums.run import RunState
-from app.models.run import AgentMessageAttachment, AgentRun, AgentRunEvent, AgentRunMessage, RunInterrupt, RunStepSnapshot
+from app.core.enums.run import InterruptState, RunState, ToolActionState, ToolFailureDisposition
+from app.core.enums.tool import RecoveryPolicy, ToolEffect
+from app.core.settings import AppSettings
+from app.models.auth import AuditEvent
+from app.models.run import (
+    AgentMessageAttachment,
+    AgentRun,
+    AgentRunEvent,
+    AgentRunMessage,
+    RunInterrupt,
+    RunStepSnapshot,
+    RunToolAction,
+)
+from app.models.sandbox import SandboxLease, WorkspaceMergeIntent
 from app.schemas.run import RunEvalSampleOut, RunOut, RunPageOut, RunStepListOut, RunStepOut
+from app.services.artifacts.store import list_ready_deliverables_by_runs
+from app.services.auth.authorization import resolve_run_policy_facts
 from app.services.runtime.contracts import evaluate_run_access
 from app.services.runtime.lifecycle import (
     TERMINAL_STATES,
@@ -17,6 +33,7 @@ from app.services.runtime.lifecycle import (
     get_event_seqs,
 )
 from app.services.runtime.supervision import list_child_runs
+from app.services.runtime.streaming.ag_ui import max_ag_ui_seq
 from app.services.runtime.streaming.sse import get_authorized_run
 
 
@@ -355,3 +372,494 @@ async def extract_evaluation_sample(db: AsyncSession, run_id: str, actor_id: int
         reference_answer=reference_answer,
         expected_contains=_suggest_expected_contains(reference_answer),
     )
+
+
+_NON_REPEATABLE_RECOVERIES = frozenset({RecoveryPolicy.MANUAL.value, "irreversible"})
+_NON_REPEATABLE_STATES = frozenset(
+    {
+        ToolActionState.DISPATCHING.value,
+        ToolActionState.SUCCEEDED.value,
+        ToolActionState.UNKNOWN.value,
+    }
+)
+_POLICY_AUDIT_KEYWORDS = (
+    "quota",
+    "policy",
+    "grant",
+    "revok",
+    "approval",
+    "sandbox",
+    "budget",
+    "denied",
+    "reject",
+    "unknown",
+    "overflow",
+)
+
+
+async def _collect_subtree_runs(db: AsyncSession, root_run: AgentRun) -> list[AgentRun]:
+    """按广度优先收集以 root_run 为根的全部未删除运行记录（仅读数据库）。"""
+    collected: list[AgentRun] = [root_run]
+    seen: set[str] = {root_run.id}
+    frontier: list[str] = [root_run.id]
+    while frontier:
+        children = list(
+            (
+                await db.scalars(
+                    select(AgentRun)
+                    .where(
+                        AgentRun.parent_run_id.in_(frontier),
+                        AgentRun.is_deleted == 0,
+                    )
+                    .order_by(AgentRun.create_time.asc(), AgentRun.id.asc())
+                )
+            ).all()
+        )
+        next_frontier: list[str] = []
+        for child in children:
+            if child.id not in seen:
+                seen.add(child.id)
+                collected.append(child)
+                next_frontier.append(child.id)
+        frontier = next_frontier
+    return collected
+
+
+async def load_run_ops_diagnostics(
+    db: AsyncSession,
+    run_id: str,
+    *,
+    include_subtree: bool = True,
+    policy_settings: AppSettings | None = None,
+) -> dict[str, Any]:
+    """仅基于持久化数据库状态聚合回答长周期 Agent 运维诊断 10 问（纯只读，零进程内存依赖）。
+
+    10 项事实：
+    1. current_objective: 当前执行目标
+    2. completed_steps: 已完成步骤
+    3. unknown_operations: 仍处 UNKNOWN 的操作（工具动作 + 模型调用）
+    4. waiting_reason: 当前等待原因
+    5. reusable_ready_artifacts: 可复用 READY 成果与已合并工作区交付
+    6. non_repeatable_external_actions: 禁止重复的外部操作
+    7. cost_and_unknown_accounting: 已确认实际成本与未知占用
+    8. remaining_budget: 剩余预算
+    9. recovery_cursors: 故障恢复游标位置
+    10. blocking_policy_and_quota_limits: 阻断任务的权限/配额限制
+    """
+    target_run = await db.scalar(select(AgentRun).where(AgentRun.id == run_id, AgentRun.is_deleted == 0))
+    if target_run is None:
+        raise CustomException(status_code=404, custom_code=10002, detail="运行不存在")
+
+    root_run = target_run
+    walk_guard = 0
+    while root_run.parent_run_id and walk_guard < 16:
+        parent = await db.scalar(select(AgentRun).where(AgentRun.id == root_run.parent_run_id, AgentRun.is_deleted == 0))
+        if parent is None:
+            break
+        root_run = parent
+        walk_guard += 1
+
+    scope_runs = await _collect_subtree_runs(db, root_run) if include_subtree else [target_run]
+    scope_run_ids = [item.id for item in scope_runs]
+
+    # 1. 当前执行目标
+    user_msg, _ = await load_run_user_message_and_attachments(db, target_run.id)
+    user_input_text = user_msg.content if user_msg is not None else None
+    task_list = target_run.task_list if isinstance(target_run.task_list, dict) else {}
+    raw_task_items = task_list.get("items")
+    task_items: list[Any] = raw_task_items if isinstance(raw_task_items, list) else []
+    current_objective = {
+        "run_id": target_run.id,
+        "root_run_id": root_run.id,
+        "session_id": target_run.session_id,
+        "state": str(target_run.state),
+        "task_id": task_list.get("task_id"),
+        "task_status": task_list.get("task_status"),
+        "objective": task_list.get("objective") or user_input_text,
+        "constraints": list(task_list.get("constraints") or ()),
+        "acceptance_criteria": list(task_list.get("acceptance_criteria") or ()),
+        "input_text": user_input_text,
+    }
+
+    # 2. 已完成步骤
+    snapshots = list(
+        (
+            await db.scalars(
+                select(RunStepSnapshot)
+                .where(
+                    RunStepSnapshot.run_id == target_run.id,
+                    RunStepSnapshot.is_deleted == 0,
+                )
+                .order_by(RunStepSnapshot.step_index.asc(), RunStepSnapshot.create_time.asc(), RunStepSnapshot.id.asc())
+            )
+        ).all()
+    )
+    last_snap = snapshots[-1] if snapshots else None
+    tracker = (
+        RootUsageBudgetTracker.from_dict(root_run.root_budget_state)
+        if isinstance(root_run.root_budget_state, dict)
+        else None
+    )
+    completed_task_items = [
+        {
+            "id": item.get("id"),
+            "title": item.get("title"),
+            "status": item.get("status"),
+            "deliverable_artifact_ids": list(item.get("deliverable_artifact_ids") or ()),
+        }
+        for item in task_items
+        if isinstance(item, dict) and str(item.get("status") or "").lower() == "completed"
+    ]
+    completed_steps = {
+        "committed_step_count": len(snapshots),
+        "last_committed_step_index": int(last_snap.step_index) if last_snap is not None else 0,
+        "checkpoint_id": target_run.checkpoint_id,
+        "settled_steps": int(tracker.settled_steps) if tracker is not None else 0,
+        "completed_task_items": completed_task_items,
+        "step_indices": [int(snap.step_index) for snap in snapshots],
+    }
+
+    # 3 & 6. 工具操作台账（UNKNOWN 与禁止重复的外部操作）
+    all_actions = list(
+        (
+            await db.scalars(
+                select(RunToolAction)
+                .where(
+                    RunToolAction.run_id.in_(scope_run_ids),
+                    RunToolAction.is_deleted == 0,
+                )
+                .order_by(RunToolAction.create_time.asc(), RunToolAction.step_seq.asc(), RunToolAction.id.asc())
+            )
+        ).all()
+    )
+    unknown_tool_actions = [
+        {
+            "action_id": act.id,
+            "run_id": act.run_id,
+            "tool_name": act.tool_name,
+            "tool_call_id": act.tool_call_id,
+            "args_digest": act.args_digest,
+            "state": act.state,
+            "effect": act.effect,
+            "recovery": act.recovery,
+            "failure_disposition": act.failure_disposition,
+        }
+        for act in all_actions
+        if act.state == ToolActionState.UNKNOWN.value
+    ]
+    unknown_model_calls = list(tracker.unknown_model_ops_audit_view) if tracker is not None else []
+    unknown_operations = {
+        "tool_actions": unknown_tool_actions,
+        "model_calls": unknown_model_calls,
+    }
+
+    non_repeatable_external_actions = [
+        {
+            "action_id": act.id,
+            "run_id": act.run_id,
+            "tool_name": act.tool_name,
+            "tool_call_id": act.tool_call_id,
+            "args_digest": act.args_digest,
+            "state": act.state,
+            "effect": act.effect,
+            "recovery": act.recovery,
+            "failure_disposition": act.failure_disposition,
+            "auth_ref": act.auth_ref,
+        }
+        for act in all_actions
+        if (
+            (act.effect == ToolEffect.WRITE.value and act.recovery in _NON_REPEATABLE_RECOVERIES)
+            or act.state == ToolActionState.UNKNOWN.value
+            or act.failure_disposition == ToolFailureDisposition.UNCERTAIN.value
+        )
+        and (
+            act.state in _NON_REPEATABLE_STATES
+            or act.failure_disposition == ToolFailureDisposition.UNCERTAIN.value
+        )
+    ]
+
+    # 4. 当前等待原因
+    all_interrupts = list(
+        (
+            await db.scalars(
+                select(RunInterrupt)
+                .where(RunInterrupt.run_id.in_(scope_run_ids), RunInterrupt.is_deleted == 0)
+                .order_by(RunInterrupt.create_time.asc(), RunInterrupt.id.asc())
+            )
+        ).all()
+    )
+    pending_interrupts = [
+        {
+            "interrupt_id": intr.id,
+            "run_id": intr.run_id,
+            "kind": str(intr.kind),
+            "state": str(intr.state),
+            "checkpoint_id": intr.checkpoint_id,
+            "expires_at": intr.expires_at.isoformat() if intr.expires_at is not None else None,
+        }
+        for intr in all_interrupts
+        if intr.state == InterruptState.PENDING
+    ]
+    active_children = [
+        {
+            "run_id": child.id,
+            "state": str(child.state),
+            "execution_mode": child.execution_mode,
+        }
+        for child in scope_runs
+        if child.id != target_run.id and child.state not in TERMINAL_STATES
+    ]
+    merge_intents = list(
+        (
+            await db.scalars(
+                select(WorkspaceMergeIntent)
+                .where(
+                    or_(
+                        WorkspaceMergeIntent.parent_run_id.in_(scope_run_ids),
+                        WorkspaceMergeIntent.child_run_id.in_(scope_run_ids),
+                    ),
+                    WorkspaceMergeIntent.is_deleted == 0,
+                )
+                .order_by(WorkspaceMergeIntent.create_time.asc(), WorkspaceMergeIntent.id.asc())
+            )
+        ).all()
+    )
+    pending_merges = [
+        {
+            "intent_id": intent.id,
+            "child_run_id": intent.child_run_id,
+            "state": intent.state,
+            "attempts": int(intent.attempts),
+            "last_error": intent.last_error,
+        }
+        for intent in merge_intents
+        if intent.state != "merged"
+    ]
+    reasons: list[str] = []
+    if pending_interrupts:
+        reasons.append(f"pending_interrupt:{pending_interrupts[0]['kind']}")
+    if active_children:
+        reasons.append(f"active_children:{len(active_children)}")
+    if pending_merges:
+        reasons.append(f"pending_workspace_merge:{len(pending_merges)}")
+    if unknown_tool_actions:
+        reasons.append(f"unknown_tool_actions:{len(unknown_tool_actions)}")
+    if unknown_model_calls:
+        reasons.append(f"unknown_model_calls:{len(unknown_model_calls)}")
+    if target_run.state == RunState.QUEUED:
+        reasons.append("queued_waiting_worker_slot")
+    elif target_run.state == RunState.CANCEL_REQUESTED:
+        reasons.append("cancel_requested")
+    elif target_run.failure_code:
+        reasons.append(f"failure:{target_run.failure_code}")
+    waiting_reason = {
+        "state": str(target_run.state),
+        "summary": reasons[0] if reasons else str(target_run.state),
+        "reasons": reasons,
+        "pending_interrupts": pending_interrupts,
+        "active_children": active_children,
+        "pending_merges": pending_merges,
+    }
+
+    # 5. 可复用 READY 成果
+    ready_by_run = await list_ready_deliverables_by_runs(db, scope_run_ids)
+    ready_artifacts: list[dict[str, Any]] = []
+    for rid in scope_run_ids:
+        for item in ready_by_run.get(rid, ()):
+            ready_artifacts.append({"run_id": rid, **item})
+    merged_intents = [
+        {
+            "intent_id": intent.id,
+            "child_run_id": intent.child_run_id,
+            "target_scope_key": intent.target_scope_key,
+            "merged_paths": list(intent.merged_paths or ()),
+            "artifact_ids": list(intent.artifact_ids or ()),
+            "result_parent_version": intent.result_parent_version,
+            "result_parent_manifest_sha256": intent.result_parent_manifest_sha256,
+        }
+        for intent in merge_intents
+        if intent.state == "merged"
+    ]
+    reusable_ready_artifacts = {
+        "artifacts": ready_artifacts,
+        "merged_intents": merged_intents,
+    }
+
+    # 7 & 8. 已确认实际成本、未知占用与剩余预算
+    if tracker is not None:
+        cost_and_unknown_accounting = {
+            "settled_steps": int(tracker.settled_steps),
+            "settled_actions": int(tracker.settled_actions),
+            "settled_model_calls": int(tracker.settled_model_calls),
+            "settled_model_calls_by_role": dict(tracker.settled_model_calls_by_role),
+            "settled_total_tokens": int(tracker.settled_total_tokens),
+            "settled_tokens_by_role": dict(tracker.settled_tokens_by_role),
+            "unknown_model_calls": int(tracker.unknown_model_calls),
+            "unknown_model_tokens": int(tracker.unknown_model_tokens),
+            "in_flight_reserved_model_calls": int(tracker.in_flight_reserved_model_calls),
+            "in_flight_reserved_tokens": int(tracker.in_flight_reserved_tokens),
+            "written_off_model_calls": int(tracker.written_off_model_calls),
+            "written_off_total_tokens": int(tracker.written_off_total_tokens),
+            "budget_buckets": tracker.budget_buckets,
+        }
+        remaining_budget = {
+            "max_total_actions": int(tracker.max_total_actions),
+            "remaining_actions": int(tracker.remaining),
+            "max_model_calls": tracker.max_model_calls,
+            "remaining_model_calls": tracker.remaining_model_calls,
+            "max_total_tokens": tracker.max_total_tokens,
+            "remaining_tokens": tracker.remaining_tokens,
+        }
+    else:
+        cost_and_unknown_accounting = {
+            "settled_steps": 0,
+            "settled_actions": 0,
+            "settled_model_calls": 0,
+            "settled_model_calls_by_role": {},
+            "settled_total_tokens": 0,
+            "settled_tokens_by_role": {},
+            "unknown_model_calls": 0,
+            "unknown_model_tokens": 0,
+            "in_flight_reserved_model_calls": 0,
+            "in_flight_reserved_tokens": 0,
+            "written_off_model_calls": 0,
+            "written_off_total_tokens": 0,
+            "budget_buckets": {},
+        }
+        remaining_budget = {
+            "max_total_actions": None,
+            "remaining_actions": None,
+            "max_model_calls": None,
+            "remaining_model_calls": None,
+            "max_total_tokens": None,
+            "remaining_tokens": None,
+        }
+
+    # 9. 故障恢复游标位置
+    last_event_seq = await get_event_seq(db, target_run.id)
+    last_ag_ui_seq = await max_ag_ui_seq(db, target_run.id)
+    lease_conditions = [SandboxLease.owner_id == target_run.owner_id, SandboxLease.is_deleted == 0]
+    if target_run.session_id:
+        lease_conditions.append(SandboxLease.session_id == target_run.session_id)
+    leases = list(
+        (
+            await db.scalars(
+                select(SandboxLease)
+                .where(*lease_conditions)
+                .order_by(SandboxLease.update_time.desc(), SandboxLease.id.desc())
+            )
+        ).all()
+    )
+    recovery_cursors = {
+        "checkpoint_id": target_run.checkpoint_id,
+        "last_committed_step_index": int(last_snap.step_index) if last_snap is not None else 0,
+        "last_event_seq": int(last_event_seq),
+        "max_ag_ui_seq": int(last_ag_ui_seq or 0),
+        "lease_epoch": int(target_run.lease_epoch or 0),
+        "lease_token_present": bool(target_run.lease_token),
+        "worker_id": target_run.worker_id,
+        "workspace_leases": [
+            {
+                "scope_key": lease.scope_key,
+                "sandbox_id": lease.sandbox_id,
+                "state": lease.state,
+                "workspace_version": int(lease.workspace_version or 0),
+                "workspace_manifest_sha256": lease.workspace_manifest_sha256,
+                "provisioned_contract_json": lease.provisioned_contract_json,
+            }
+            for lease in leases
+        ],
+    }
+
+    # 10. 阻断任务的权限/配额限制
+    rejected_tool_actions = [
+        {
+            "action_id": act.id,
+            "run_id": act.run_id,
+            "tool_name": act.tool_name,
+            "tool_call_id": act.tool_call_id,
+            "state": act.state,
+            "failure_disposition": act.failure_disposition,
+            "result_ref": act.result_ref,
+        }
+        for act in all_actions
+        if act.state == ToolActionState.REJECTED.value
+    ]
+    rejected_or_expired_interrupts = [
+        {
+            "interrupt_id": intr.id,
+            "run_id": intr.run_id,
+            "kind": str(intr.kind),
+            "state": str(intr.state),
+            "resolution": intr.resolution,
+        }
+        for intr in all_interrupts
+        if intr.state in {InterruptState.CANCELLED, InterruptState.EXPIRED}
+        or (
+            intr.state == InterruptState.RESOLVED
+            and isinstance(intr.resolution, dict)
+            and intr.resolution.get("approved") is False
+        )
+    ]
+    audit_rows = list(
+        (
+            await db.scalars(
+                select(AuditEvent)
+                .where(
+                    AuditEvent.tenant_id == target_run.tenant_id,
+                    AuditEvent.is_deleted == 0,
+                    or_(
+                        AuditEvent.resource_id.in_(scope_run_ids),
+                        AuditEvent.actor_id == target_run.owner_id,
+                    ),
+                )
+                .order_by(AuditEvent.create_time.desc(), AuditEvent.id.desc())
+                .limit(64)
+            )
+        ).all()
+    )
+    policy_audit_events = [
+        {
+            "id": ev.id,
+            "action": ev.action,
+            "resource_type": ev.resource_type,
+            "resource_id": ev.resource_id,
+            "details": ev.details,
+        }
+        for ev in audit_rows
+        if any(kw in ev.action.lower() for kw in _POLICY_AUDIT_KEYWORDS)
+    ]
+    live_policy_limits: dict[str, Any] | None = None
+    if policy_settings is not None:
+        facts = await resolve_run_policy_facts(db, target_run, settings=policy_settings, skip_agent_access=True)
+        live_policy_limits = {
+            "principal_active": facts.principal_active,
+            "principal_denial_reason": str(facts.principal_denial_reason) if facts.principal_denial_reason else None,
+            "tenant_ceiling": facts.tenant_ceiling,
+            "policy_version": facts.policy_version,
+            "sandbox_network_enabled": facts.sandbox_network_enabled,
+            "sandbox_max_cpu_cores": facts.sandbox_max_cpu_cores,
+            "sandbox_max_memory_mb": facts.sandbox_max_memory_mb,
+            "artifact_max_file_bytes": facts.artifact_max_file_bytes,
+            "artifact_max_total_bytes": facts.artifact_max_total_bytes,
+        }
+    blocking_policy_and_quota_limits = {
+        "run_failure_code": target_run.failure_code,
+        "rejected_tool_actions": rejected_tool_actions,
+        "rejected_or_expired_interrupts": rejected_or_expired_interrupts,
+        "recent_policy_audit_events": policy_audit_events,
+        "live_policy_limits": live_policy_limits,
+    }
+
+    return {
+        "current_objective": current_objective,
+        "completed_steps": completed_steps,
+        "unknown_operations": unknown_operations,
+        "waiting_reason": waiting_reason,
+        "reusable_ready_artifacts": reusable_ready_artifacts,
+        "non_repeatable_external_actions": non_repeatable_external_actions,
+        "cost_and_unknown_accounting": cost_and_unknown_accounting,
+        "remaining_budget": remaining_budget,
+        "recovery_cursors": recovery_cursors,
+        "blocking_policy_and_quota_limits": blocking_policy_and_quota_limits,
+    }
