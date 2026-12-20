@@ -15,6 +15,7 @@ from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.tools import Tool
 from pydantic_ai.workspaces import FileEntry, ReadOnlyWorkspace, Workspace, WorkspaceReadOnlyError
 from pydantic_ai_harness import FileSystem
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.agent import AgentWorkspaceMode
@@ -493,26 +494,49 @@ async def resolve_effective_artifact_publish_limits(
     authorized_invocation: AuthorizedInvocation | None = None,
     policy_facts: ToolPolicyFacts | None = None,
 ) -> ArtifactPublishLimits:
-    """单源解析当前运行的交付物发布配额上限（平台配置 ∩ 租户策略 ∩ 主体授权 ∩ 委托链 ∩ 调用能力）。"""
+    """单源解析当前运行的交付物发布配额上限（原授权上限 ∩ 实时租户/主体/委托策略，绝不因放宽突破原授权上限）。"""
     active = settings if settings is not None else AppSettings()
-    effective_facts = policy_facts
-    if effective_facts is None and authorized_invocation is None:
-        async def _load_facts() -> ToolPolicyFacts:
+    original_limits = resolve_artifact_publish_limits(
+        default_max_single_bytes=generated_max_bytes(active.artifact),
+        default_max_total_bytes=active.artifact.owner_max_bytes,
+        default_max_file_count=active.artifact.owner_max_files,
+        policy_facts=policy_facts,
+        authorized_capability=authorized_invocation.capability if authorized_invocation is not None else None,
+    )
+
+    live_facts: ToolPolicyFacts | None = None
+    if run.tenant_id is not None:
+        async def _load_live_facts() -> ToolPolicyFacts:
             async with sessions() as db:
-                return await resolve_run_policy_facts(db, run, settings=active, skip_agent_access=True)
+                fresh_run = await db.scalar(
+                    select(AgentRun)
+                    .where(AgentRun.id == run.id)
+                    .execution_options(populate_existing=True)
+                )
+                return await resolve_run_policy_facts(
+                    db,
+                    fresh_run if fresh_run is not None else run,
+                    settings=active,
+                    skip_agent_access=True,
+                )
 
         if get_tenant_scope().mode == TenantScopeMode.UNSET:
             with tenant_scope(int(run.tenant_id)):
-                effective_facts = await _load_facts()
+                live_facts = await _load_live_facts()
         else:
-            effective_facts = await _load_facts()
+            live_facts = await _load_live_facts()
+
+    if live_facts is not None and not live_facts.principal_active:
+        raise ArtifactQuotaExceededError(
+            live_facts.principal_denial_message or "所属租户或执行主体授权已失效，拒绝发布交付物"
+        )
 
     return resolve_artifact_publish_limits(
         default_max_single_bytes=generated_max_bytes(active.artifact),
         default_max_total_bytes=active.artifact.owner_max_bytes,
         default_max_file_count=active.artifact.owner_max_files,
-        policy_facts=effective_facts,
-        authorized_capability=authorized_invocation.capability if authorized_invocation is not None else None,
+        policy_facts=live_facts,
+        explicit_limits=original_limits,
     )
 
 

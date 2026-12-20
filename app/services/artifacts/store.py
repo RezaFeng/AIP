@@ -4,7 +4,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping, Sequence, Set as AbstractSet
+from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence, Set as AbstractSet
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import hashlib
@@ -16,7 +17,7 @@ from uuid import uuid4
 
 from botocore.exceptions import BotoCoreError, ClientError
 from loguru import logger
-from sqlalchemy import func, or_, select, text, union, update
+from sqlalchemy import event as sa_event, func, or_, select, text, union, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm.attributes import set_committed_value
@@ -39,6 +40,7 @@ from app.services.auth.authorization import (
     resolve_artifact_publish_limits,
     resolve_run_policy_facts,
 )
+from app.services.auth.tenants import get_tenant
 from app.services.artifacts.access import (
     can_read_artifact_run,
     filter_accessible_artifacts,
@@ -123,17 +125,131 @@ class StagedPackageArtifact:
 
 # ── 配额引擎（PostgreSQL 事务级咨询锁 + 覆盖索引 + 上传前无锁预检） ──
 
+_LIVE_POLICY_CACHE_TABLES: frozenset[str] = frozenset(
+    {
+        "yp_tenant",
+        "yp_resource_grant",
+        "yp_tenant_member",
+        "yp_member_org_affiliation",
+        "yp_org_unit",
+        "yp_role",
+        "yp_role_binding",
+        "yp_admin",
+    }
+)
 
-async def _active_owner_usage(db: AsyncSession, owner_id: int) -> tuple[int, int]:
+
+def _is_valid_ready_artifact(art: Artifact | None, *, owner_id: int, now: datetime) -> bool:
+    """校验产物仍为当前所有者有效、未禁用、未软删且未过期的 READY 正式产物。"""
+    return (
+        art is not None
+        and art.owner_id == owner_id
+        and art.state == ArtifactState.READY
+        and art.status == 1
+        and art.is_deleted == 0
+        and (art.expires_at is None or art.expires_at > now)
+    )
+
+
+def _parse_optional_nonneg_int(raw: Any) -> int | None:
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+        return raw
+    return None
+
+
+def _expire_clean_policy_objects(db: AsyncSession) -> None:
+    """使 Session 身份缓存中未修改的策略/租户/授权实体失效，防止配额终审命中上传前旧策略。"""
+    sync_session = getattr(db, "sync_session", None)
+    if sync_session is None:
+        return
+    pending = set(sync_session.dirty) | set(sync_session.new) | set(sync_session.deleted)
+    for obj in list(sync_session.identity_map.values()):
+        if obj in pending:
+            continue
+        if getattr(obj.__class__, "__tablename__", None) in _LIVE_POLICY_CACHE_TABLES:
+            db.expire(obj)
+
+
+@contextmanager
+def _force_populate_existing_selects(db: AsyncSession) -> Generator[None]:
+    """在实时策略终审窗口内，为该 Session 的所有 ORM SELECT 强制附加 execution_options(populate_existing=True)。"""
+    sync_session = getattr(db, "sync_session", None)
+    if sync_session is None:
+        yield
+        return
+
+    def _apply(orm_execute_state: Any) -> None:
+        if orm_execute_state.is_select:
+            orm_execute_state.update_execution_options(populate_existing=True)
+
+    sa_event.listen(sync_session, "do_orm_execute", _apply)
+    try:
+        yield
+    finally:
+        sa_event.remove(sync_session, "do_orm_execute", _apply)
+
+
+async def _refresh_run_chain_in_tx(db: AsyncSession, run: AgentRun | None) -> AgentRun | None:
+    """在最终提交事务内以 populate_existing=True 刷新 AgentRun 及其委派祖先链，杜绝 Session 旧缓存穿透。"""
+    if run is None:
+        return None
+    sync_session = getattr(db, "sync_session", None)
+    pending = (
+        set(sync_session.dirty) | set(sync_session.new) | set(sync_session.deleted)
+        if sync_session is not None
+        else set()
+    )
+    effective_run = run
+    if run not in pending:
+        refreshed = await db.scalar(
+            select(AgentRun)
+            .where(AgentRun.id == run.id)
+            .execution_options(populate_existing=True)
+        )
+        if refreshed is not None:
+            effective_run = refreshed
+
+    seen: set[str] = {effective_run.id}
+    cur_id = effective_run.parent_run_id or effective_run.handoff_from_run_id
+    depth = 0
+    while cur_id and cur_id not in seen and depth < 16:
+        seen.add(cur_id)
+        if any(isinstance(obj, AgentRun) and getattr(obj, "id", None) == cur_id for obj in pending):
+            break
+        anc = await db.scalar(
+            select(AgentRun)
+            .where(AgentRun.id == cur_id)
+            .execution_options(populate_existing=True)
+        )
+        if anc is None:
+            break
+        cur_id = anc.parent_run_id or anc.handoff_from_run_id
+        depth += 1
+    return effective_run
+
+
+async def _active_owner_usage(
+    db: AsyncSession,
+    owner_id: int,
+    *,
+    exclude_artifact_id: str | None = None,
+    exclude_artifact_ids: Sequence[str] | None = None,
+) -> tuple[int, int]:
     now = shanghai_now(naive=True)
+    conds: list[Any] = [
+        Artifact.owner_id == owner_id,
+        Artifact.state.in_((ArtifactState.READY, ArtifactState.PENDING)),
+        Artifact.status == 1,
+        Artifact.is_deleted == 0,
+        or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
+    ]
+    if exclude_artifact_id is not None:
+        conds.append(Artifact.id != exclude_artifact_id)
+    if exclude_artifact_ids:
+        conds.append(Artifact.id.not_in(list(exclude_artifact_ids)))
     count, total = (
         await db.execute(
-            select(func.count(Artifact.id), func.coalesce(func.sum(Artifact.byte_size), 0)).where(
-                Artifact.owner_id == owner_id,
-                Artifact.state.in_((ArtifactState.READY, ArtifactState.PENDING)),
-                Artifact.is_deleted == 0,
-                or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
-            ),
+            select(func.count(Artifact.id), func.coalesce(func.sum(Artifact.byte_size), 0)).where(*conds),
         )
     ).one()
     return int(count or 0), int(total or 0)
@@ -173,6 +289,10 @@ async def enforce_owner_quota(
     add_count: int,
     add_bytes: int,
     settings: ArtifactStorageSettings | None = None,
+    max_files_override: int | None = None,
+    max_bytes_override: int | None = None,
+    exclude_artifact_id: str | None = None,
+    acquire_lock: bool = True,
 ) -> None:
     active = settings if settings is not None else ArtifactStorageSettings()
     if active.owner_max_files < 1 or active.owner_max_bytes < 1:
@@ -180,10 +300,85 @@ async def enforce_owner_quota(
     owner_exists = await db.scalar(select(Admin.id).where(Admin.id == owner_id))
     if owner_exists is None:
         raise ArtifactValidationError("文件所有者不存在")
-    await _lock_owner_quota(db, owner_id)
-    count, total = await _active_owner_usage(db, owner_id)
-    if count + add_count > active.owner_max_files or total + add_bytes > active.owner_max_bytes:
+    if acquire_lock:
+        await _lock_owner_quota(db, owner_id)
+    effective_max_files = active.owner_max_files
+    if max_files_override is not None:
+        effective_max_files = min(effective_max_files, max(0, int(max_files_override)))
+    effective_max_bytes = active.owner_max_bytes
+    if max_bytes_override is not None:
+        effective_max_bytes = min(effective_max_bytes, max(0, int(max_bytes_override)))
+    count, total = await _active_owner_usage(db, owner_id, exclude_artifact_id=exclude_artifact_id)
+    if count + add_count > effective_max_files or total + add_bytes > effective_max_bytes:
         raise ArtifactQuotaExceededError("文件数量或存储容量超过用户配额")
+
+
+async def _resolve_live_tenant_storage_limits_in_tx(
+    db: AsyncSession,
+    *,
+    tenant_id: int,
+    default_max_single_bytes: int,
+    artifact_settings: ArtifactStorageSettings,
+    publish_limits: ArtifactPublishLimits | None = None,
+    max_single_bytes: int | None = None,
+    max_total_bytes: int | None = None,
+    max_file_count: int | None = None,
+) -> ArtifactPublishLimits:
+    """在当前数据库事务内绕过 Session 缓存解析租户实时存储配额，用于无 AgentRun 绑定入口（如上传完成、无 run_id 溢出产物）。"""
+    _expire_clean_policy_objects(db)
+    tenant_out = None
+    with _force_populate_existing_selects(db):
+        try:
+            if get_tenant_scope().mode == TenantScopeMode.UNSET:
+                with tenant_scope(int(tenant_id)):
+                    tenant_out = await get_tenant(db, int(tenant_id))
+            else:
+                tenant_out = await get_tenant(db, int(tenant_id))
+        except CustomException as exc:
+            if exc.error_code != "TENANT_NOT_FOUND":
+                raise
+
+    tenant_max_single: int | None = None
+    tenant_max_total: int | None = None
+    tenant_max_count: int | None = None
+    if tenant_out is not None:
+        if tenant_out.status is not None and tenant_out.status != 1:
+            raise ArtifactQuotaExceededError("所属租户已停用，拒绝发布文件")
+        gov = dict(tenant_out.governance_policy or {})
+        quota = dict(tenant_out.quota_policy or {})
+
+        def _pick(key: str) -> Any:
+            if key in gov and gov[key] is not None:
+                return gov[key]
+            if key in quota and quota[key] is not None:
+                return quota[key]
+            return None
+
+        tenant_max_single = _parse_optional_nonneg_int(_pick("artifact_max_file_bytes"))
+        tenant_max_total = _parse_optional_nonneg_int(_pick("artifact_max_total_bytes"))
+        tenant_max_count = _parse_optional_nonneg_int(_pick("artifact_max_file_count"))
+
+    base = resolve_artifact_publish_limits(
+        default_max_single_bytes=default_max_single_bytes,
+        default_max_total_bytes=artifact_settings.owner_max_bytes,
+        default_max_file_count=artifact_settings.owner_max_files,
+        explicit_limits=publish_limits,
+        max_single_bytes=max_single_bytes,
+        max_total_bytes=max_total_bytes,
+        max_file_count=max_file_count,
+    )
+    eff_single = base.max_single_bytes if tenant_max_single is None else min(base.max_single_bytes, tenant_max_single)
+    eff_total = base.max_total_bytes
+    if tenant_max_total is not None:
+        eff_total = tenant_max_total if eff_total is None else min(eff_total, tenant_max_total)
+    eff_count = base.max_file_count
+    if tenant_max_count is not None:
+        eff_count = tenant_max_count if eff_count is None else min(eff_count, tenant_max_count)
+    return ArtifactPublishLimits(
+        max_single_bytes=eff_single,
+        max_total_bytes=eff_total,
+        max_file_count=eff_count,
+    )
 
 
 async def _resolve_live_artifact_publish_limits_in_tx(
@@ -195,21 +390,49 @@ async def _resolve_live_artifact_publish_limits_in_tx(
     max_single_bytes: int | None = None,
     max_total_bytes: int | None = None,
     max_file_count: int | None = None,
+    tenant_id: int | None = None,
+    default_max_single_bytes: int | None = None,
 ) -> ArtifactPublishLimits:
-    """在当前数据库事务内解析并单调收窄交付物发布配额（平台默认 ∩ 租户/主体/委托实时策略 ∩ 显式收窄）。"""
-    policy_facts = None
+    """在当前数据库事务内绕过 Session 缓存解析并单调收窄交付物发布配额（原授权上限 ∩ 租户/主体/委托实时策略）。"""
+    base_single = generated_max_bytes(artifact_settings) if default_max_single_bytes is None else int(default_max_single_bytes)
     if run is not None and run.tenant_id is not None:
+        _expire_clean_policy_objects(db)
+        fresh_run = await _refresh_run_chain_in_tx(db, run)
+        assert fresh_run is not None
         app_settings = AppSettings(artifact=artifact_settings)
-        if get_tenant_scope().mode == TenantScopeMode.UNSET:
-            with tenant_scope(int(run.tenant_id)):
-                policy_facts = await resolve_run_policy_facts(db, run, settings=app_settings, skip_agent_access=True)
-        else:
-            policy_facts = await resolve_run_policy_facts(db, run, settings=app_settings, skip_agent_access=True)
+        with _force_populate_existing_selects(db):
+            if get_tenant_scope().mode == TenantScopeMode.UNSET:
+                with tenant_scope(int(fresh_run.tenant_id)):
+                    policy_facts = await resolve_run_policy_facts(db, fresh_run, settings=app_settings, skip_agent_access=True)
+            else:
+                policy_facts = await resolve_run_policy_facts(db, fresh_run, settings=app_settings, skip_agent_access=True)
+        if not policy_facts.principal_active:
+            raise ArtifactQuotaExceededError(policy_facts.principal_denial_message or "所属租户或执行主体授权已失效，拒绝发布交付物")
+        return resolve_artifact_publish_limits(
+            default_max_single_bytes=base_single,
+            default_max_total_bytes=artifact_settings.owner_max_bytes,
+            default_max_file_count=artifact_settings.owner_max_files,
+            policy_facts=policy_facts,
+            explicit_limits=publish_limits,
+            max_single_bytes=max_single_bytes,
+            max_total_bytes=max_total_bytes,
+            max_file_count=max_file_count,
+        )
+    if tenant_id is not None:
+        return await _resolve_live_tenant_storage_limits_in_tx(
+            db,
+            tenant_id=int(tenant_id),
+            default_max_single_bytes=base_single,
+            artifact_settings=artifact_settings,
+            publish_limits=publish_limits,
+            max_single_bytes=max_single_bytes,
+            max_total_bytes=max_total_bytes,
+            max_file_count=max_file_count,
+        )
     return resolve_artifact_publish_limits(
-        default_max_single_bytes=generated_max_bytes(artifact_settings),
+        default_max_single_bytes=base_single,
         default_max_total_bytes=artifact_settings.owner_max_bytes,
         default_max_file_count=artifact_settings.owner_max_files,
-        policy_facts=policy_facts,
         explicit_limits=publish_limits,
         max_single_bytes=max_single_bytes,
         max_total_bytes=max_total_bytes,
@@ -360,10 +583,36 @@ async def _init_artifact_upload_core(
     )
     effective_content_type = expected_media_type
 
+    scope = get_tenant_scope()
+    effective_tenant_id = (
+        int(scope.tenant_id)
+        if scope.mode == TenantScopeMode.TENANT and scope.tenant_id is not None
+        else 1
+    )
+
     try:
-        await enforce_owner_quota(db, owner_id, add_count=1, add_bytes=byte_size, settings=active)
+        await _lock_owner_quota(db, owner_id)
+        live_limits = await _resolve_live_tenant_storage_limits_in_tx(
+            db,
+            tenant_id=effective_tenant_id,
+            default_max_single_bytes=limit,
+            artifact_settings=active,
+        )
+        if byte_size > live_limits.max_single_bytes:
+            raise ArtifactQuotaExceededError(f"上传文件超过单文件大小配额上限（{live_limits.max_single_bytes} B）")
+        await enforce_owner_quota(
+            db,
+            owner_id,
+            add_count=1,
+            add_bytes=byte_size,
+            settings=active,
+            max_files_override=live_limits.max_file_count,
+            max_bytes_override=live_limits.max_total_bytes,
+            acquire_lock=False,
+        )
         artifact = Artifact(
             id=artifact_id,
+            tenant_id=effective_tenant_id,
             owner_id=owner_id,
             filename=cleaned_name,
             media_type=effective_content_type,
@@ -540,21 +789,41 @@ async def _complete_artifact_upload_core(
                 await _cleanup_uncommitted_blob(formal_key, namespace=DEFAULT_BLOB_NAMESPACE, settings=active)
             raise ArtifactValidationError("上传会话已过期，请重新发起上传")
 
-        delta_bytes = max(0, staged.byte_size - int(locked_item.byte_size or 0))
-        if delta_bytes > 0:
-            try:
-                await enforce_owner_quota(db, owner_id, add_count=0, add_bytes=delta_bytes, settings=active)
-            except ArtifactQuotaExceededError:
-                await db.rollback()
-                await _abort_pending_upload(
-                    db,
-                    artifact_id,
-                    owner_id,
-                    staging_key=staging_key,
-                    formal_key=formal_key if formal_uploaded else None,
-                    settings=active,
+        # 在配额咨询锁内无条件按实时租户与用户配额终审（即便 delta_bytes == 0 亦拦截上传后租户收紧）
+        try:
+            live_limits = await _resolve_live_tenant_storage_limits_in_tx(
+                db,
+                tenant_id=int(locked_item.tenant_id or 1),
+                default_max_single_bytes=limit,
+                artifact_settings=active,
+            )
+            if staged.byte_size > live_limits.max_single_bytes:
+                raise ArtifactQuotaExceededError(
+                    f"上传文件超过单文件大小配额上限（{live_limits.max_single_bytes} B）"
                 )
-                raise
+            await enforce_owner_quota(
+                db,
+                owner_id,
+                add_count=1,
+                add_bytes=staged.byte_size,
+                settings=active,
+                max_files_override=live_limits.max_file_count,
+                max_bytes_override=live_limits.max_total_bytes,
+                exclude_artifact_id=artifact_id,
+                acquire_lock=False,
+            )
+        except ArtifactQuotaExceededError:
+            await db.rollback()
+            await _abort_pending_upload(
+                db,
+                artifact_id,
+                owner_id,
+                staging_key=staging_key,
+                formal_key=formal_key if formal_uploaded else None,
+                settings=active,
+            )
+            formal_uploaded = False
+            raise
 
         cas_result = await db.execute(
             update(Artifact)
@@ -1413,7 +1682,12 @@ async def _stage_generated_artifact_core(
         async with sessions.begin() as db:
             # 统一无环锁序（与 complete_run -> promote_pending_run_artifacts 完全一致，消除 PostgreSQL AB-BA 死锁）：
             # AgentRun(run_id) 行锁 -> artifact_quota:<owner_id> 事务咨询锁 -> Artifact 行锁
-            run = await db.scalar(select(AgentRun).where(AgentRun.id == run_id).with_for_update())
+            run = await db.scalar(
+                select(AgentRun)
+                .where(AgentRun.id == run_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
             now = shanghai_now(naive=True)
             if (
                 run is None
@@ -1425,18 +1699,6 @@ async def _stage_generated_artifact_core(
             ):
                 raise ArtifactValidationError("运行授权已失效")
             await _lock_owner_quota(db, owner_id)
-            live_limits = (
-                await _resolve_live_artifact_publish_limits_in_tx(
-                    db,
-                    run,
-                    artifact_settings=active,
-                    max_single_bytes=max_single_bytes,
-                    max_total_bytes=max_total_bytes,
-                    max_file_count=max_file_count,
-                )
-                if visibility == ArtifactVisibility.DELIVERABLE
-                else None
-            )
             fenced_epoch = int(expected_lease_epoch) if expected_lease_epoch is not None else int(run.lease_epoch or 0)
             fenced_attempt = AttemptRef(
                 tenant_id=int(run.tenant_id),
@@ -1461,6 +1723,7 @@ async def _stage_generated_artifact_core(
                                 Artifact.publication_key.like("auto:%"),
                             )
                             .with_for_update()
+                            .execution_options(populate_existing=True)
                         )
                     ).all()
                 )
@@ -1479,6 +1742,7 @@ async def _stage_generated_artifact_core(
                 select(Artifact)
                 .where(Artifact.run_id == run_id, Artifact.publication_key == publication_key)
                 .with_for_update()
+                .execution_options(populate_existing=True)
             )
             if current_existing is not None:
                 if (
@@ -1492,8 +1756,9 @@ async def _stage_generated_artifact_core(
                         or (not immediate_ready and current_existing.state == ArtifactState.READY)
                     )
                     and current_existing.visibility == visibility.value
+                    and (not immediate_ready or current_existing.expires_at is None or current_existing.expires_at > now)
                 ):
-                    # 并发重入胜者已提交：复用胜者结果并清理己方未提交对象
+                    # 并发重入胜者已提交：复用胜者结果、不重复计费，并清理己方未提交对象
                     replaced_storage_key = key
                     artifact = current_existing
                 elif (
@@ -1505,16 +1770,34 @@ async def _stage_generated_artifact_core(
                     and current_existing.is_deleted == 0
                     and current_existing.status == 1
                 ):
-                    delta_bytes = byte_size - current_existing.byte_size
-                    if delta_bytes > 0:
-                        await enforce_owner_quota(db, owner_id, add_count=0, add_bytes=delta_bytes, settings=active)
+                    live_limits = (
+                        await _resolve_live_artifact_publish_limits_in_tx(
+                            db,
+                            run,
+                            artifact_settings=active,
+                            max_single_bytes=max_single_bytes,
+                            max_total_bytes=max_total_bytes,
+                            max_file_count=max_file_count,
+                        )
+                        if visibility == ArtifactVisibility.DELIVERABLE
+                        else None
+                    )
+                    await enforce_owner_quota(
+                        db,
+                        owner_id,
+                        add_count=1,
+                        add_bytes=byte_size,
+                        settings=active,
+                        exclude_artifact_id=current_existing.id,
+                        acquire_lock=False,
+                    )
                     if visibility == ArtifactVisibility.DELIVERABLE:
                         await _enforce_run_deliverable_limits_in_tx(
                             db,
                             run_id=run_id,
                             owner_id=owner_id,
                             single_file_bytes=byte_size,
-                            add_count=0,
+                            add_count=1,
                             add_bytes=byte_size,
                             max_single_bytes=live_limits.max_single_bytes if live_limits is not None else max_single_bytes,
                             max_total_bytes=live_limits.max_total_bytes if live_limits is not None else max_total_bytes,
@@ -1536,7 +1819,26 @@ async def _stage_generated_artifact_core(
             else:
                 if publish_ready and active.retention_days < 1:
                     raise ArtifactValidationError("文件保留期限配置不允许继续保存")
-                await enforce_owner_quota(db, owner_id, add_count=1, add_bytes=byte_size, settings=active)
+                live_limits = (
+                    await _resolve_live_artifact_publish_limits_in_tx(
+                        db,
+                        run,
+                        artifact_settings=active,
+                        max_single_bytes=max_single_bytes,
+                        max_total_bytes=max_total_bytes,
+                        max_file_count=max_file_count,
+                    )
+                    if visibility == ArtifactVisibility.DELIVERABLE
+                    else None
+                )
+                await enforce_owner_quota(
+                    db,
+                    owner_id,
+                    add_count=1,
+                    add_bytes=byte_size,
+                    settings=active,
+                    acquire_lock=False,
+                )
                 if visibility == ArtifactVisibility.DELIVERABLE:
                     await _enforce_run_deliverable_limits_in_tx(
                         db,
@@ -1551,6 +1853,7 @@ async def _stage_generated_artifact_core(
                     )
                 artifact = Artifact(
                     id=str(uuid4()),
+                    tenant_id=int(run.tenant_id),
                     owner_id=owner_id,
                     run_id=run_id,
                     publication_key=publication_key,
@@ -1994,7 +2297,20 @@ async def save_deliverable_text(
         raise ArtifactValidationError(f"交付文本为空或超过 {limit // (1024 * 1024)} MiB")
     publication_key = "delivery-" + hashlib.sha256(f"{run_id}:{filename}".encode("utf-8")).hexdigest()
     digest = hashlib.sha256(data).hexdigest()
-    existing = await db.scalar(select(Artifact).where(Artifact.run_id == run_id, Artifact.publication_key == publication_key, Artifact.is_deleted == 0))
+    pre_now = shanghai_now(naive=True)
+    existing = await db.scalar(
+        select(Artifact)
+        .where(
+            Artifact.run_id == run_id,
+            Artifact.owner_id == owner_id,
+            Artifact.publication_key == publication_key,
+            Artifact.state == ArtifactState.READY,
+            Artifact.status == 1,
+            Artifact.is_deleted == 0,
+            or_(Artifact.expires_at.is_(None), Artifact.expires_at > pre_now),
+        )
+        .execution_options(populate_existing=True)
+    )
     if existing is not None:
         return {
             "artifact_id": existing.id,
@@ -2003,8 +2319,12 @@ async def save_deliverable_text(
             "byte_size": int(existing.byte_size or 0),
             "visibility": existing.visibility or ArtifactVisibility.DELIVERABLE.value,
         }
-    run_obj = await db.get(AgentRun, run_id)
-    effective_limits = await _resolve_live_artifact_publish_limits_in_tx(
+    run_obj = await db.scalar(
+        select(AgentRun)
+        .where(AgentRun.id == run_id)
+        .execution_options(populate_existing=True)
+    )
+    pre_limits = await _resolve_live_artifact_publish_limits_in_tx(
         db,
         run_obj,
         artifact_settings=active,
@@ -2013,57 +2333,102 @@ async def save_deliverable_text(
         max_total_bytes=max_total_bytes,
         max_file_count=max_file_count,
     )
-    if len(data) > effective_limits.max_single_bytes:
-        raise ArtifactQuotaExceededError(f"交付文件超过能力单文件大小配额上限（{effective_limits.max_single_bytes} B）")
+    if len(data) > pre_limits.max_single_bytes:
+        raise ArtifactQuotaExceededError(f"交付文件超过能力单文件大小配额上限（{pre_limits.max_single_bytes} B）")
     key = uuid4().hex
+    reused_artifact: Artifact | None = None
+    artifact: Artifact | None = None
     try:
         # 严格先于 pg_advisory_xact_lock 执行 S3 上传，配额或并发失败时清理孤儿对象
         await write_bytes_blob(key, data, settings=active)
         async with db.begin_nested():
-            await enforce_owner_quota(db, owner_id, add_count=1, add_bytes=len(data), settings=active)
-            live_limits = await _resolve_live_artifact_publish_limits_in_tx(
-                db,
-                run_obj,
-                artifact_settings=active,
-                publish_limits=publish_limits,
-                max_single_bytes=max_single_bytes,
-                max_total_bytes=max_total_bytes,
-                max_file_count=max_file_count,
+            # 统一无环锁序：AgentRun -> artifact_quota:<owner_id> -> Artifact
+            locked_run = await db.scalar(
+                select(AgentRun)
+                .where(AgentRun.id == run_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
             )
-            await _enforce_run_deliverable_limits_in_tx(
-                db,
-                run_id=run_id,
-                owner_id=owner_id,
-                single_file_bytes=len(data),
-                add_count=1,
-                add_bytes=len(data),
-                max_single_bytes=live_limits.max_single_bytes,
-                max_total_bytes=live_limits.max_total_bytes,
-                max_file_count=live_limits.max_file_count,
-            )
+            await _lock_owner_quota(db, owner_id)
             now = shanghai_now(naive=True)
-            artifact = Artifact(
-                id=str(uuid4()),
-                owner_id=owner_id,
-                run_id=run_id,
-                publication_key=publication_key,
-                filename=filename,
-                media_type=media_type,
-                byte_size=len(data),
-                sha256=digest,
-                storage_key=key,
-                source=ArtifactOrigin.GENERATED,
-                visibility=ArtifactVisibility.DELIVERABLE.value,
-                state=ArtifactState.READY,
-                expires_at=now + timedelta(days=max(1, active.retention_days)),
-                is_deleted=0,
-                status=1,
+            current_existing = await db.scalar(
+                select(Artifact)
+                .where(Artifact.run_id == run_id, Artifact.publication_key == publication_key)
+                .with_for_update()
+                .execution_options(populate_existing=True)
             )
-            db.add(artifact)
-            await db.flush()
+            if _is_valid_ready_artifact(current_existing, owner_id=owner_id, now=now):
+                reused_artifact = current_existing
+            else:
+                if current_existing is not None:
+                    current_existing.state = ArtifactState.DELETED
+                    current_existing.is_deleted = 1
+                    current_existing.publication_key = None
+                    await db.flush()
+                live_limits = await _resolve_live_artifact_publish_limits_in_tx(
+                    db,
+                    locked_run,
+                    artifact_settings=active,
+                    publish_limits=pre_limits,
+                    max_single_bytes=max_single_bytes,
+                    max_total_bytes=max_total_bytes,
+                    max_file_count=max_file_count,
+                )
+                await enforce_owner_quota(
+                    db,
+                    owner_id,
+                    add_count=1,
+                    add_bytes=len(data),
+                    settings=active,
+                    acquire_lock=False,
+                )
+                await _enforce_run_deliverable_limits_in_tx(
+                    db,
+                    run_id=run_id,
+                    owner_id=owner_id,
+                    single_file_bytes=len(data),
+                    add_count=1,
+                    add_bytes=len(data),
+                    max_single_bytes=live_limits.max_single_bytes,
+                    max_total_bytes=live_limits.max_total_bytes,
+                    max_file_count=live_limits.max_file_count,
+                )
+                artifact = Artifact(
+                    id=str(uuid4()),
+                    tenant_id=int(locked_run.tenant_id) if locked_run is not None and locked_run.tenant_id is not None else 1,
+                    owner_id=owner_id,
+                    run_id=run_id,
+                    publication_key=publication_key,
+                    filename=filename,
+                    media_type=media_type,
+                    byte_size=len(data),
+                    sha256=digest,
+                    storage_key=key,
+                    source=ArtifactOrigin.GENERATED,
+                    visibility=ArtifactVisibility.DELIVERABLE.value,
+                    state=ArtifactState.READY,
+                    expires_at=now + timedelta(days=max(1, active.retention_days)),
+                    is_deleted=0,
+                    status=1,
+                )
+                db.add(artifact)
+                await db.flush()
     except IntegrityError:
         await _cleanup_uncommitted_blob(key, settings=active)
-        raced = await db.scalar(select(Artifact).where(Artifact.run_id == run_id, Artifact.publication_key == publication_key, Artifact.is_deleted == 0))
+        race_now = shanghai_now(naive=True)
+        raced = await db.scalar(
+            select(Artifact)
+            .where(
+                Artifact.run_id == run_id,
+                Artifact.owner_id == owner_id,
+                Artifact.publication_key == publication_key,
+                Artifact.state == ArtifactState.READY,
+                Artifact.status == 1,
+                Artifact.is_deleted == 0,
+                or_(Artifact.expires_at.is_(None), Artifact.expires_at > race_now),
+            )
+            .execution_options(populate_existing=True)
+        )
         if raced is not None:
             return {
                 "artifact_id": raced.id,
@@ -2076,6 +2441,17 @@ async def save_deliverable_text(
     except BaseException:
         await _cleanup_uncommitted_blob(key, settings=active)
         raise
+
+    if reused_artifact is not None:
+        await _cleanup_uncommitted_blob(key, settings=active)
+        return {
+            "artifact_id": reused_artifact.id,
+            "filename": reused_artifact.filename,
+            "media_type": reused_artifact.media_type,
+            "byte_size": int(reused_artifact.byte_size or 0),
+            "visibility": reused_artifact.visibility or ArtifactVisibility.DELIVERABLE.value,
+        }
+    assert artifact is not None
     return {
         "artifact_id": artifact.id,
         "filename": artifact.filename,
@@ -2098,14 +2474,19 @@ async def save_inbox_overflow_artifact(
 ) -> dict[str, Any]:
     """将超大单条收件箱事件完整载荷幂等落盘为不可变只读产物，供主运行按需检索全文。"""
     active = settings if settings is not None else ArtifactStorageSettings()
+    pre_now = shanghai_now(naive=True)
     if existing_artifact_id:
         found = await db.scalar(
-            select(Artifact).where(
+            select(Artifact)
+            .where(
                 Artifact.id == existing_artifact_id,
                 Artifact.owner_id == owner_id,
                 Artifact.state == ArtifactState.READY,
+                Artifact.status == 1,
                 Artifact.is_deleted == 0,
+                or_(Artifact.expires_at.is_(None), Artifact.expires_at > pre_now),
             )
+            .execution_options(populate_existing=True)
         )
         if found is not None:
             return {
@@ -2119,11 +2500,17 @@ async def save_inbox_overflow_artifact(
     publication_key = "inbox-overflow-" + hashlib.sha256(str(event_id).encode("utf-8")).hexdigest()[:48]
     if run_id is not None:
         by_pub = await db.scalar(
-            select(Artifact).where(
+            select(Artifact)
+            .where(
                 Artifact.run_id == run_id,
+                Artifact.owner_id == owner_id,
                 Artifact.publication_key == publication_key,
+                Artifact.state == ArtifactState.READY,
+                Artifact.status == 1,
                 Artifact.is_deleted == 0,
+                or_(Artifact.expires_at.is_(None), Artifact.expires_at > pre_now),
             )
+            .execution_options(populate_existing=True)
         )
         if by_pub is not None:
             return {
@@ -2139,33 +2526,145 @@ async def save_inbox_overflow_artifact(
         raise ArtifactValidationError(f"收件箱事件转存文本为空或超过 {limit // (1024 * 1024)} MiB")
     digest = hashlib.sha256(data).hexdigest()
     key = uuid4().hex
+    reused_artifact: Artifact | None = None
+    artifact: Artifact | None = None
     try:
+        # 严格先于 pg_advisory_xact_lock 执行 S3 上传，配额或并发失败时清理孤儿对象
         await write_bytes_blob(key, data, settings=active)
         async with db.begin_nested():
-            await enforce_owner_quota(db, owner_id, add_count=1, add_bytes=len(data), settings=active)
-            now = shanghai_now(naive=True)
-            artifact = Artifact(
-                id=str(uuid4()),
-                owner_id=owner_id,
-                run_id=run_id,
-                publication_key=publication_key,
-                filename=clean_name,
-                media_type="text/markdown",
-                byte_size=len(data),
-                sha256=digest,
-                storage_key=key,
-                source=ArtifactOrigin.GENERATED,
-                visibility=ArtifactVisibility.INTERNAL.value,
-                state=ArtifactState.READY,
-                expires_at=now + timedelta(days=max(1, active.retention_days)),
-                is_deleted=0,
-                status=1,
+            # 统一无环锁序：AgentRun(若存在) -> artifact_quota:<owner_id> -> Artifact
+            locked_run = (
+                await db.scalar(
+                    select(AgentRun)
+                    .where(AgentRun.id == run_id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+                if run_id is not None
+                else None
             )
-            db.add(artifact)
-            await db.flush()
+            await _lock_owner_quota(db, owner_id)
+            now = shanghai_now(naive=True)
+
+            if existing_artifact_id:
+                locked_existing = await db.scalar(
+                    select(Artifact)
+                    .where(Artifact.id == existing_artifact_id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+                if _is_valid_ready_artifact(locked_existing, owner_id=owner_id, now=now):
+                    reused_artifact = locked_existing
+
+            locked_by_pub: Artifact | None = None
+            if reused_artifact is None and run_id is not None:
+                locked_by_pub = await db.scalar(
+                    select(Artifact)
+                    .where(Artifact.run_id == run_id, Artifact.publication_key == publication_key)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+                if _is_valid_ready_artifact(locked_by_pub, owner_id=owner_id, now=now):
+                    reused_artifact = locked_by_pub
+
+            if reused_artifact is None:
+                # 历史同 publication_key 产物已过期、禁用或软删时，先释放唯一键槽位，再写入新的有效 READY 产物
+                if locked_by_pub is not None:
+                    locked_by_pub.state = ArtifactState.DELETED
+                    locked_by_pub.is_deleted = 1
+                    locked_by_pub.publication_key = None
+                    await db.flush()
+
+                scope = get_tenant_scope()
+                effective_tenant_id = (
+                    int(locked_run.tenant_id)
+                    if locked_run is not None and locked_run.tenant_id is not None
+                    else (
+                        int(scope.tenant_id)
+                        if scope.mode == TenantScopeMode.TENANT and scope.tenant_id is not None
+                        else 1
+                    )
+                )
+                live_limits = await _resolve_live_artifact_publish_limits_in_tx(
+                    db,
+                    locked_run,
+                    artifact_settings=active,
+                    tenant_id=effective_tenant_id,
+                )
+                if len(data) > live_limits.max_single_bytes:
+                    raise ArtifactQuotaExceededError(
+                        f"收件箱溢出产物超过单文件大小配额上限（{live_limits.max_single_bytes} B）"
+                    )
+                await enforce_owner_quota(
+                    db,
+                    owner_id,
+                    add_count=1,
+                    add_bytes=len(data),
+                    settings=active,
+                    max_files_override=live_limits.max_file_count,
+                    max_bytes_override=live_limits.max_total_bytes,
+                    acquire_lock=False,
+                )
+                artifact = Artifact(
+                    id=str(uuid4()),
+                    tenant_id=effective_tenant_id,
+                    owner_id=owner_id,
+                    run_id=run_id,
+                    publication_key=publication_key,
+                    filename=clean_name,
+                    media_type="text/markdown",
+                    byte_size=len(data),
+                    sha256=digest,
+                    storage_key=key,
+                    source=ArtifactOrigin.GENERATED,
+                    visibility=ArtifactVisibility.INTERNAL.value,
+                    state=ArtifactState.READY,
+                    expires_at=now + timedelta(days=max(1, active.retention_days)),
+                    is_deleted=0,
+                    status=1,
+                )
+                db.add(artifact)
+                await db.flush()
+    except IntegrityError:
+        await _cleanup_uncommitted_blob(key, settings=active)
+        if run_id is not None:
+            race_now = shanghai_now(naive=True)
+            raced = await db.scalar(
+                select(Artifact)
+                .where(
+                    Artifact.run_id == run_id,
+                    Artifact.owner_id == owner_id,
+                    Artifact.publication_key == publication_key,
+                    Artifact.state == ArtifactState.READY,
+                    Artifact.status == 1,
+                    Artifact.is_deleted == 0,
+                    or_(Artifact.expires_at.is_(None), Artifact.expires_at > race_now),
+                )
+                .execution_options(populate_existing=True)
+            )
+            if raced is not None:
+                return {
+                    "artifact_id": raced.id,
+                    "filename": raced.filename,
+                    "media_type": raced.media_type,
+                    "byte_size": int(raced.byte_size or 0),
+                    "visibility": raced.visibility or ArtifactVisibility.INTERNAL.value,
+                }
+        raise
     except BaseException:
         await _cleanup_uncommitted_blob(key, settings=active)
         raise
+
+    if reused_artifact is not None:
+        await _cleanup_uncommitted_blob(key, settings=active)
+        return {
+            "artifact_id": reused_artifact.id,
+            "filename": reused_artifact.filename,
+            "media_type": reused_artifact.media_type,
+            "byte_size": int(reused_artifact.byte_size or 0),
+            "visibility": reused_artifact.visibility or ArtifactVisibility.INTERNAL.value,
+        }
+    assert artifact is not None
     return {
         "artifact_id": artifact.id,
         "filename": artifact.filename,
@@ -2202,7 +2701,8 @@ async def promote_pending_run_artifacts(
                     Artifact.is_deleted == 0,
                 )
                 .order_by(Artifact.create_time, Artifact.id)
-                .with_for_update(),
+                .with_for_update()
+                .execution_options(populate_existing=True),
             )
         ).all()
     )
@@ -2317,11 +2817,28 @@ async def promote_pending_run_artifacts(
         superseded.extend(group[:-1])
         candidates.append(group[-1])
 
-    # 终态晋升前在配额锁下按实时 ArtifactPublishLimits 终审，防止暂存后租户收紧配额或并发 present_files 造成 READY 越限
+    # 终态晋升前在配额锁下按实时 ArtifactPublishLimits 与用户存储上限终审，防止暂存后租户收紧配额或并发 present_files 造成 READY 越限
+    owner_live_count, owner_live_bytes = await _active_owner_usage(
+        db,
+        run.owner_id,
+        exclude_artifact_ids=[item.id for item in pending],
+    )
     to_promote: list[Artifact] = []
     for artifact in candidates:
+        size_val = int(artifact.byte_size or 0)
+        over_owner_count = owner_live_count + 1 > active_settings.owner_max_files
+        over_owner_bytes = owner_live_bytes + size_val > active_settings.owner_max_bytes
+        if over_owner_count or over_owner_bytes:
+            logger.warning(
+                "终态交付物晋升触发用户存储配额上限，跳过晋升 run_id={} artifact_id={} filename={} bytes={}",
+                run.id,
+                artifact.id,
+                artifact.filename,
+                size_val,
+            )
+            superseded.append(artifact)
+            continue
         if artifact.visibility == ArtifactVisibility.DELIVERABLE.value:
-            size_val = int(artifact.byte_size or 0)
             over_single = size_val > effective_limits.max_single_bytes
             over_count = (
                 effective_limits.max_file_count is not None
@@ -2343,6 +2860,8 @@ async def promote_pending_run_artifacts(
                 continue
             live_deliverable_count += 1
             live_deliverable_bytes += size_val
+        owner_live_count += 1
+        owner_live_bytes += size_val
         to_promote.append(artifact)
 
     for stale in superseded:
