@@ -345,3 +345,94 @@ async def test_run_mcp_tool_schema_hash_dedup_and_toctou_rejection(tmp_path: Pat
                 await load_run_mcp_tools(db, "run-hash-2", actor_id=1)
             assert exc_list.value.status_code == 409
             assert "参数结构已变更" in exc_list.value.detail
+
+
+@pytest.mark.anyio
+async def test_mcp_tool_source_reuses_verified_snapshot_without_db_reopen() -> None:
+    """VerifiedMcpToolSnapshot.auth 已预核验透传时，resolve_headers 与 process_tool_call 均零 DB 会话复用。"""
+    from app.models.mcp import McpConnection
+    from app.services.mcp.bindings import ResolvedRunMcpTool
+    from app.services.mcp.client import McpAuthMaterial
+    from app.services.mcp.tool_source import VerifiedMcpToolSnapshot
+    from app.services.tools.bindings import bind_tool_context
+    from app.services.tools.definitions import ToolExecutionRuntime
+
+    class _NoDbSessionFactory:
+        def __call__(self):
+            raise AssertionError("预核验快照已注入时不应再次开启 DB 会话")
+
+    conn = McpConnection(
+        id=9,
+        owner_id=1,
+        name="fast",
+        version=1,
+        config={"transport": "streamable_http", "url": "https://mcp.example.invalid/mcp", "auth_type": "none", "headers": {}},
+        enabled=True,
+        approval_mode="auto_approve",
+        share_credentials=False,
+    )
+    row = RunMcpTool(
+        run_id="run-fast-1",
+        connection_id=9,
+        connection_tool_id=19,
+        remote_name="ping",
+        display_name="ping",
+        description="ping",
+        input_schema_hash=compute_mcp_schema_hash({"type": "object", "properties": {}}),
+        effect="read",
+        requires_approval=False,
+        approval_policy={"outcome": "allow", "reason": "allowed"},
+    )
+    run = AgentRun(
+        id="run-fast-1",
+        tenant_id=1,
+        owner_id=1,
+        thread_id="t-fast",
+        model_id=1,
+        state=RunState.RUNNING,
+        lease_token="lease-1",
+        tool_timeout_seconds=30,
+    )
+    auth = McpAuthMaterial(
+        url="https://mcp.example.invalid/mcp",
+        stateful=False,
+        request_headers={"authorization": "Bearer preverified-token"},
+        redact_secrets=("preverified-token",),
+        fingerprint="fp-preverified",
+    )
+    verified = VerifiedMcpToolSnapshot(
+        run_id=run.id,
+        connection_id=9,
+        remote_name="ping",
+        row=row,
+        connection=conn,
+        input_schema={"type": "object", "properties": {}},
+        tool_timeout_seconds=30,
+        auth=auth,
+    )
+    ctx = ToolContext(
+        sessions=_NoDbSessionFactory(),  # type: ignore[arg-type]
+        run_id=run.id,
+        owner_id=1,
+        lease_token="lease-1",
+        runtime=ToolExecutionRuntime(verified_snapshot=verified),
+    )
+    source = McpToolSource()
+    toolset = source._build_connection_toolset(
+        run=run,
+        connection=conn,
+        conn_items=[ResolvedRunMcpTool(row=row, connection=conn, input_schema={"type": "object", "properties": {}})],
+        context=ToolSourceContext(sessions=_NoDbSessionFactory(), settings=AppSettings()),  # type: ignore[arg-type]
+        supports_vision=False,
+        defer_loading=False,
+    )
+    inner = getattr(toolset, "wrapped", toolset)
+
+    async def _fake_call(name: str, args: dict) -> str:
+        return f"pong:{name}:{len(args)}"
+
+    with bind_tool_context(ctx):
+        headers = await inner._headers_func(None)
+        assert headers == {"authorization": "Bearer preverified-token"}
+        result = await inner.process_tool_call(None, _fake_call, "ping", {})
+        assert result == "pong:ping:0"

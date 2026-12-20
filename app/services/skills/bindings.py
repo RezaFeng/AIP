@@ -6,6 +6,7 @@ app/models/skill.py 严格私有于 app/services/skills/；agents、sessions、w
 """
 
 from collections.abc import Sequence
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Literal
 
@@ -30,6 +31,23 @@ from app.services.sandbox.mounts import SandboxSkillMount
 from app.services.skills.registry import ensure_version_package_dir, resolve_skill_layered_max_version
 
 _AUTO_TENANT: object = object()
+_SHARED_GRANTEE_TYPES: frozenset[str] = frozenset(
+    {GranteeType.TENANT.value, GranteeType.PLATFORM_ALL.value, GranteeType.COLLAB_SPACE.value}
+)
+
+
+async def _load_existing_version_pairs(
+    db: AsyncSession,
+    pairs: Sequence[tuple[int, int]],
+    *,
+    active_only: bool = False,
+) -> set[tuple[int, int]]:
+    if not pairs:
+        return set()
+    conditions: list[Any] = [tuple_(SkillVersion.skill_id, SkillVersion.version).in_(pairs)]
+    if active_only:
+        conditions.extend((SkillVersion.is_deleted == 0, SkillVersion.status == 1))
+    return set((await db.execute(select(SkillVersion.skill_id, SkillVersion.version).where(*conditions))).all())
 
 
 async def agent_skill_ids(db: AsyncSession, agent_id: int) -> list[int]:
@@ -101,14 +119,17 @@ async def _batch_effective_skill_versions(
     *,
     actor_id: int,
     ctx: GrantPrincipalContext,
+    shared_grants_only: bool = False,
 ) -> dict[int, int | None]:
-    non_owned = [s for s in skills if s.owner_id != actor_id]
+    non_owned = [s for s in skills if shared_grants_only or s.owner_id != actor_id]
     grants_by_skill: dict[int, list[Any]] = {}
     has_scripts_by_skill: dict[int, bool] = {}
     if non_owned:
         non_owned_ids = [s.id for s in non_owned]
         effective_grants = await load_effective_grants(db, ctx, ResourceType.SKILL, non_owned_ids)
         for grant in effective_grants:
+            if shared_grants_only and grant.grantee_type not in _SHARED_GRANTEE_TYPES:
+                continue
             grants_by_skill.setdefault(int(grant.resource_id), []).append(grant)
         pairs = [
             (s.id, int(s.published_version))
@@ -128,7 +149,7 @@ async def _batch_effective_skill_versions(
     for s in skills:
         if s.is_deleted != 0 or s.current_version < 1:
             result[s.id] = None
-        elif s.owner_id == actor_id:
+        elif not shared_grants_only and s.owner_id == actor_id:
             result[s.id] = int(s.current_version)
         elif not s.enabled or s.published_version is None or int(s.published_version) < 1:
             result[s.id] = None
@@ -143,7 +164,7 @@ async def _batch_effective_skill_versions(
     return result
 
 
-async def inspect_agent_skill_upgrades(
+async def _load_pinned_agent_skills_with_effective(
     db: AsyncSession,
     agent_id: int,
     *,
@@ -151,8 +172,7 @@ async def inspect_agent_skill_upgrades(
     actor: RequestActorContext | None = None,
     principal_ctx: GrantPrincipalContext | None = None,
     space_id: str | None = None,
-) -> list[dict[str, Any]]:
-    """检查 Agent 显式固定版本的 Skill 是否落后于当前主体获准的最高有效版本（skill_version 为 None 视为自动最新，不报过期）。"""
+) -> tuple[Sequence[tuple[AgentSkill, Skill | None]], dict[int, int | None] | None]:
     rows = (
         await db.execute(
             select(AgentSkill, Skill)
@@ -163,39 +183,40 @@ async def inspect_agent_skill_upgrades(
     ).all()
     pinned_rows = [(binding, skill) for binding, skill in rows if binding.skill_version is not None]
     if not pinned_rows:
-        return []
+        return [], None
     resolved_actor_id = (
-        principal_ctx.user_id
-        if principal_ctx is not None
-        else actor.user_id
-        if actor is not None
-        else actor_id
+        principal_ctx.user_id if principal_ctx is not None else actor.user_id if actor is not None else actor_id
     )
-    eff_map: dict[int, int | None] | None = None
-    if resolved_actor_id is not None:
-        skills = [s for _b, s in pinned_rows if s is not None]
-        ctx = await _resolve_binding_ctx(
-            db,
-            resolved_actor_id,
-            actor=actor,
-            principal_ctx=principal_ctx,
-            space_id=space_id,
-        )
-        eff_map = await _batch_effective_skill_versions(db, skills, actor_id=resolved_actor_id, ctx=ctx)
+    if resolved_actor_id is None:
+        return pinned_rows, None
+    ctx = await _resolve_binding_ctx(db, resolved_actor_id, actor=actor, principal_ctx=principal_ctx, space_id=space_id)
+    eff_map = await _batch_effective_skill_versions(
+        db, [s for _b, s in pinned_rows if s is not None], actor_id=resolved_actor_id, ctx=ctx
+    )
+    return pinned_rows, eff_map
 
+
+async def inspect_agent_skill_upgrades(
+    db: AsyncSession,
+    agent_id: int,
+    *,
+    actor_id: int | None = None,
+    actor: RequestActorContext | None = None,
+    principal_ctx: GrantPrincipalContext | None = None,
+    space_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """检查 Agent 显式固定版本的 Skill 是否落后于当前主体获准的最高有效版本（skill_version 为 None 视为自动最新，不报过期）。"""
+    pinned_rows, eff_map = await _load_pinned_agent_skills_with_effective(
+        db, agent_id, actor_id=actor_id, actor=actor, principal_ctx=principal_ctx, space_id=space_id
+    )
     outdated: list[dict[str, Any]] = []
     for binding, skill in pinned_rows:
         assert binding.skill_version is not None
         pinned_ver = int(binding.skill_version)
         if skill is None or skill.is_deleted != 0 or not skill.enabled or int(skill.current_version or 0) < 1:
             continue
-        if eff_map is not None:
-            latest = eff_map.get(skill.id)
-            if latest is None:
-                continue
-        else:
-            latest = int(skill.current_version)
-        if latest > pinned_ver:
+        latest = eff_map.get(skill.id) if eff_map is not None else int(skill.current_version)
+        if latest is not None and latest > pinned_ver:
             outdated.append(
                 {
                     "resource_type": "skill",
@@ -219,37 +240,12 @@ async def upgrade_agent_skill_bindings(
     space_id: str | None = None,
 ) -> int:
     """将 Agent 显式锁定的过期 Skill 一键升级到当前主体获准的最高有效版本，返回实际升级条目数（自动跟随条目无需升级）。"""
-    target_set = set(target_ids) if target_ids is not None else None
-    rows = (
-        await db.execute(
-            select(AgentSkill, Skill)
-            .outerjoin(Skill, Skill.id == AgentSkill.skill_id)
-            .where(AgentSkill.agent_id == agent_id)
-            .order_by(AgentSkill.id)
-        )
-    ).all()
-    pinned_rows = [(binding, skill) for binding, skill in rows if binding.skill_version is not None]
+    pinned_rows, eff_map = await _load_pinned_agent_skills_with_effective(
+        db, agent_id, actor_id=actor_id, actor=actor, principal_ctx=principal_ctx, space_id=space_id
+    )
     if not pinned_rows:
         return 0
-    resolved_actor_id = (
-        principal_ctx.user_id
-        if principal_ctx is not None
-        else actor.user_id
-        if actor is not None
-        else actor_id
-    )
-    eff_map: dict[int, int | None] | None = None
-    if resolved_actor_id is not None:
-        skills = [s for _b, s in pinned_rows if s is not None]
-        ctx = await _resolve_binding_ctx(
-            db,
-            resolved_actor_id,
-            actor=actor,
-            principal_ctx=principal_ctx,
-            space_id=space_id,
-        )
-        eff_map = await _batch_effective_skill_versions(db, skills, actor_id=resolved_actor_id, ctx=ctx)
-
+    target_set = set(target_ids) if target_ids is not None else None
     candidates: list[tuple[AgentSkill, int]] = []
     for binding, skill in pinned_rows:
         assert binding.skill_version is not None
@@ -258,15 +254,11 @@ async def upgrade_agent_skill_bindings(
         if skill is None or skill.is_deleted != 0 or not skill.enabled or int(skill.current_version or 0) < 1:
             continue
         target_ver = eff_map.get(skill.id) if eff_map is not None else int(skill.current_version)
-        if target_ver is None or int(target_ver) <= int(binding.skill_version):
-            continue
-        candidates.append((binding, int(target_ver)))
+        if target_ver is not None and int(target_ver) > int(binding.skill_version):
+            candidates.append((binding, int(target_ver)))
     if not candidates:
         return 0
-    pairs = [(b.skill_id, ver) for b, ver in candidates]
-    existing_pairs = set(
-        (await db.execute(select(SkillVersion.skill_id, SkillVersion.version).where(tuple_(SkillVersion.skill_id, SkillVersion.version).in_(pairs)))).all()
-    )
+    existing_pairs = await _load_existing_version_pairs(db, [(b.skill_id, ver) for b, ver in candidates])
     upgraded = 0
     for binding, new_ver in candidates:
         if (binding.skill_id, new_ver) in existing_pairs:
@@ -342,9 +334,7 @@ async def validate_agent_skills(
     if not selected:
         return []
     pairs = [(item.id, eff_ver) for item, eff_ver in selected]
-    existing_pairs = set(
-        (await db.execute(select(SkillVersion.skill_id, SkillVersion.version).where(tuple_(SkillVersion.skill_id, SkillVersion.version).in_(pairs)))).all()
-    )
+    existing_pairs = await _load_existing_version_pairs(db, pairs)
     if len(existing_pairs) != len(pairs):
         raise CustomException(status_code=409, custom_code=10005, detail="Skill 发布版本不可用")
     return pairs
@@ -376,17 +366,7 @@ async def validate_pinned_agent_skills(
     for sid, ver in ordered_pairs:
         if ver > eff_by_id.get(sid, 0):
             raise CustomException(status_code=409, custom_code=10005, detail=f"Skill #{sid}@v{ver} 超出当前核准版本上限")
-    existing_pairs = set(
-        (
-            await db.execute(
-                select(SkillVersion.skill_id, SkillVersion.version).where(
-                    tuple_(SkillVersion.skill_id, SkillVersion.version).in_(ordered_pairs),
-                    SkillVersion.is_deleted == 0,
-                    SkillVersion.status == 1,
-                )
-            )
-        ).all()
-    )
+    existing_pairs = await _load_existing_version_pairs(db, ordered_pairs, active_only=True)
     missing = [f"#{sid}@v{ver}" for sid, ver in ordered_pairs if (sid, ver) not in existing_pairs]
     if missing:
         raise CustomException(status_code=409, custom_code=10005, detail=f"回滚引用的 Skill 版本不可用：{', '.join(missing)}")
@@ -401,37 +381,28 @@ async def replace_agent_skills(
     tenant_id: int | None | object = _AUTO_TENANT,
 ) -> None:
     """在既有事务中替换 Agent 绑定的 Skill 列表（默认写入 skill_version=None 自动跟随最新有效版本，仅 pin_versions=True 时锁定整数版本）。"""
-    normalized: list[tuple[int, int | None]] = []
-    for entry in bindings:
-        if isinstance(entry, int):
-            normalized.append((int(entry), None))
-        else:
-            sid, ver = entry
-            normalized.append((int(sid), int(ver) if (pin_versions and ver is not None) else None))
-
-    async def _do_replace(explicit_tenant_id: int | None | object) -> None:
+    normalized: list[tuple[int, int | None]] = [
+        (int(entry), None) if isinstance(entry, int) else (int(entry[0]), int(entry[1]) if (pin_versions and entry[1] is not None) else None)
+        for entry in bindings
+    ]
+    with system_cross_tenant_scope("replace_platform_agent_skills") if tenant_id is None else nullcontext():
         await db.execute(delete(AgentSkill).where(AgentSkill.agent_id == agent_id))
         if normalized:
-            rows = []
-            for skill_id, version in normalized:
-                kwargs: dict[str, Any] = {
-                    "agent_id": agent_id,
-                    "skill_id": skill_id,
-                    "skill_version": version,
-                    "is_deleted": 0,
-                    "status": 1,
-                }
-                if explicit_tenant_id is not _AUTO_TENANT:
-                    kwargs["tenant_id"] = explicit_tenant_id
-                rows.append(AgentSkill(**kwargs))
-            db.add_all(rows)
-
-    if tenant_id is None:
-        with system_cross_tenant_scope("replace_platform_agent_skills"):
-            await _do_replace(None)
+            db.add_all(
+                [
+                    AgentSkill(
+                        agent_id=agent_id,
+                        skill_id=skill_id,
+                        skill_version=version,
+                        is_deleted=0,
+                        status=1,
+                        **({"tenant_id": tenant_id} if tenant_id is not _AUTO_TENANT else {}),
+                    )
+                    for skill_id, version in normalized
+                ]
+            )
+        if tenant_id is None:
             await db.flush()
-    else:
-        await _do_replace(tenant_id)
 
 
 async def list_authorized_agent_skill_summaries(
@@ -549,40 +520,9 @@ async def snapshot_run_skills(
                 principal_ctx=principal_ctx,
                 space_id=resolved_space_id,
             )
-            if agent_public_only:
-                eff_ver_by_id: dict[int, int | None] = {}
-                if bound_skills:
-                    grants = await load_effective_grants(db, ctx, ResourceType.SKILL, [s.id for s in bound_skills])
-                    shared_types = {GranteeType.TENANT.value, GranteeType.PLATFORM_ALL.value, GranteeType.COLLAB_SPACE.value}
-                    grants_by_skill: dict[int, list[Any]] = {}
-                    for g in grants:
-                        if g.grantee_type in shared_types:
-                            grants_by_skill.setdefault(int(g.resource_id), []).append(g)
-                    ver_pairs = [
-                        (s.id, int(s.published_version))
-                        for s in bound_skills
-                        if s.published_version is not None and int(s.published_version) >= 1
-                    ]
-                    has_scripts_map = {
-                        int(sid): bool(hs)
-                        for sid, hs in (
-                            await db.execute(
-                                select(SkillVersion.skill_id, SkillVersion.has_scripts).where(
-                                    tuple_(SkillVersion.skill_id, SkillVersion.version).in_(ver_pairs)
-                                )
-                            )
-                        ).all()
-                    } if ver_pairs else {}
-                    for s in bound_skills:
-                        eff_ver_by_id[s.id] = await resolve_skill_layered_max_version(
-                            db,
-                            ctx,
-                            s,
-                            grants_by_skill.get(s.id, ()),
-                            has_scripts=has_scripts_map.get(s.id, False),
-                        )
-            else:
-                eff_ver_by_id = await _batch_effective_skill_versions(db, bound_skills, actor_id=owner_id, ctx=ctx)
+            eff_ver_by_id = await _batch_effective_skill_versions(
+                db, bound_skills, actor_id=owner_id, ctx=ctx, shared_grants_only=agent_public_only
+            )
 
             candidate_pairs: list[tuple[int, int]] = []
             for bound_sid, pinned_ver in agent_binding_pairs:
@@ -597,21 +537,7 @@ async def snapshot_run_skills(
                     ver_num = min(int(pinned_ver), int(eff_ver))
                 if ver_num >= 1:
                     candidate_pairs.append((bound_sid, ver_num))
-            existing_ver_pairs = (
-                set(
-                    (
-                        await db.execute(
-                            select(SkillVersion.skill_id, SkillVersion.version).where(
-                                tuple_(SkillVersion.skill_id, SkillVersion.version).in_(candidate_pairs),
-                                SkillVersion.is_deleted == 0,
-                                SkillVersion.status == 1,
-                            )
-                        )
-                    ).all()
-                )
-                if candidate_pairs
-                else set()
-            )
+            existing_ver_pairs = await _load_existing_version_pairs(db, candidate_pairs, active_only=True)
             for sid, ver in candidate_pairs:
                 if (sid, ver) in existing_ver_pairs and sid not in seen_ids:
                     pairs.append((sid, ver))
@@ -634,18 +560,7 @@ async def snapshot_run_skills(
                     raise CustomException(status_code=409, custom_code=10005, detail="Skill 尚未发布可用版本")
                 extra_pairs.append((sid, eff_ver))
             if extra_pairs:
-                found_extra = set(
-                    (
-                        await db.execute(
-                            select(SkillVersion.skill_id, SkillVersion.version).where(
-                                tuple_(SkillVersion.skill_id, SkillVersion.version).in_(extra_pairs),
-                                SkillVersion.is_deleted == 0,
-                                SkillVersion.status == 1,
-                            )
-                        )
-                    ).all()
-                )
-                if len(found_extra) != len(extra_pairs):
+                if len(await _load_existing_version_pairs(db, extra_pairs, active_only=True)) != len(extra_pairs):
                     raise CustomException(status_code=409, custom_code=10005, detail="Skill 发布版本不可用")
                 pairs.extend(extra_pairs)
 
@@ -693,10 +608,7 @@ async def snapshot_run_skills(
         if version_num < 1:
             raise CustomException(status_code=409, custom_code=10005, detail="Skill 尚未发布可用版本")
         pairs.append((skill_id, version_num))
-    existing_pairs = set(
-        (await db.execute(select(SkillVersion.skill_id, SkillVersion.version).where(tuple_(SkillVersion.skill_id, SkillVersion.version).in_(pairs)))).all()
-    )
-    if len(existing_pairs) != len(pairs):
+    if len(await _load_existing_version_pairs(db, pairs)) != len(pairs):
         raise CustomException(status_code=409, custom_code=10005, detail="Skill 发布版本不可用")
     db.add_all(
         [RunSkill(run_id=run_id, skill_id=skill_id, skill_version=version_num, activated=False, is_deleted=0, status=1) for skill_id, version_num in pairs]
@@ -724,38 +636,22 @@ async def inspect_space_assistant_skill_health(
         target_ver = int(r.skill_version) if r.skill_version is not None else (int(sk.current_version) if sk is not None else 0)
         if target_ver >= 1:
             pairs.append((r.skill_id, target_ver))
-    valid_versions = (
-        set(
-            (
-                await db.execute(
-                    select(SkillVersion.skill_id, SkillVersion.version).where(
-                        tuple_(SkillVersion.skill_id, SkillVersion.version).in_(pairs),
-                        SkillVersion.is_deleted == 0,
-                        SkillVersion.status == 1,
-                    )
-                )
-            ).all()
-        )
-        if pairs
-        else set()
-    )
+    valid_versions = await _load_existing_version_pairs(db, pairs, active_only=True)
     resolved_tid = tenant_id if tenant_id is not None else require_current_tenant_id()
     shared_skill_ids: set[int] = set()
     delegator_granted_ids: set[int] = set()
     if delegator_id is not None:
         delegator_ctx = await resolve_principal_context(db, tenant_id=resolved_tid, user_id=delegator_id, space_id=space_id)
         delegator_grants = await load_effective_grants(db, delegator_ctx, ResourceType.SKILL, skill_ids)
-        shared_types = {GranteeType.TENANT.value, GranteeType.PLATFORM_ALL.value, GranteeType.COLLAB_SPACE.value}
         for g in delegator_grants:
             rid = int(g.resource_id)
             delegator_granted_ids.add(rid)
-            if g.grantee_type in shared_types:
+            if g.grantee_type in _SHARED_GRANTEE_TYPES:
                 shared_skill_ids.add(rid)
     else:
         anon_ctx = GrantPrincipalContext(tenant_id=resolved_tid, user_id=0, space_id=space_id)
         anon_grants = await load_effective_grants(db, anon_ctx, ResourceType.SKILL, skill_ids)
-        shared_types = {GranteeType.TENANT.value, GranteeType.PLATFORM_ALL.value, GranteeType.COLLAB_SPACE.value}
-        shared_skill_ids = {int(g.resource_id) for g in anon_grants if g.grantee_type in shared_types}
+        shared_skill_ids = {int(g.resource_id) for g in anon_grants if g.grantee_type in _SHARED_GRANTEE_TYPES}
 
     has_degraded_private = False
     has_invalid = False

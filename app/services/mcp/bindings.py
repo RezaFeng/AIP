@@ -1,4 +1,5 @@
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 import hashlib
 import re
@@ -169,6 +170,27 @@ async def inspect_mcp_connections_publish_state(
     }
 
 
+async def _load_enabled_catalog_by_conn(db: AsyncSession, conn_ids: Sequence[int]) -> dict[int, list[McpConnectionTool]]:
+    unique_ids = list(dict.fromkeys(conn_ids))
+    if not unique_ids:
+        return {}
+    rows = (
+        await db.scalars(
+            select(McpConnectionTool)
+            .where(
+                McpConnectionTool.connection_id.in_(unique_ids),
+                McpConnectionTool.is_deleted == 0,
+                McpConnectionTool.enabled.is_(True),
+            )
+            .order_by(McpConnectionTool.connection_id, McpConnectionTool.remote_name)
+        )
+    ).all()
+    grouped: dict[int, list[McpConnectionTool]] = {}
+    for tool in rows:
+        grouped.setdefault(tool.connection_id, []).append(tool)
+    return grouped
+
+
 async def replace_agent_mcp_connections(
     db: AsyncSession,
     agent_id: int,
@@ -176,23 +198,23 @@ async def replace_agent_mcp_connections(
     *,
     tenant_id: int | None | object = _AUTO_TENANT,
 ) -> None:
-    async def _do_replace(explicit_tenant_id: int | None | object) -> None:
+    with system_cross_tenant_scope("replace_platform_agent_mcp_connections") if tenant_id is None else nullcontext():
         await db.execute(delete(AgentMcpConnection).where(AgentMcpConnection.agent_id == agent_id))
         if bindings:
-            rows = []
-            for row in bindings:
-                kwargs: dict[str, Any] = {"agent_id": agent_id, **row, "is_deleted": 0, "status": 1}
-                if explicit_tenant_id is not _AUTO_TENANT:
-                    kwargs["tenant_id"] = explicit_tenant_id
-                rows.append(AgentMcpConnection(**kwargs))
-            db.add_all(rows)
-
-    if tenant_id is None:
-        with system_cross_tenant_scope("replace_platform_agent_mcp_connections"):
-            await _do_replace(None)
+            db.add_all(
+                [
+                    AgentMcpConnection(
+                        agent_id=agent_id,
+                        **row,
+                        is_deleted=0,
+                        status=1,
+                        **({"tenant_id": tenant_id} if tenant_id is not _AUTO_TENANT else {}),
+                    )
+                    for row in bindings
+                ]
+            )
+        if tenant_id is None:
             await db.flush()
-    else:
-        await _do_replace(tenant_id)
 
 
 _SHARED_GRANTEE_TYPES: frozenset[str] = frozenset(
@@ -315,20 +337,7 @@ async def list_authorized_agent_mcp_summaries(
         principal_ctx_by_actor=({actor_id: principal_ctx} if principal_ctx is not None else None),
         space_id=space_id,
     )
-    catalog_rows = (
-        await db.scalars(
-            select(McpConnectionTool)
-            .where(
-                McpConnectionTool.connection_id.in_(list(dict.fromkeys(conn_ids))),
-                McpConnectionTool.is_deleted == 0,
-                McpConnectionTool.enabled.is_(True),
-            )
-            .order_by(McpConnectionTool.connection_id, McpConnectionTool.id)
-        )
-    ).all()
-    catalog_by_conn: dict[int, list[McpConnectionTool]] = {}
-    for tool in catalog_rows:
-        catalog_by_conn.setdefault(tool.connection_id, []).append(tool)
+    catalog_by_conn = await _load_enabled_catalog_by_conn(db, conn_ids)
     summaries_by_agent: dict[int, list[str]] = {}
     for binding in bindings:
         raw_connection = connections_by_id.get(binding.connection_id)
@@ -401,19 +410,7 @@ async def validate_agent_mcp_connections(
         principal_ctx=principal_ctx,
         space_id=space_id,
     )
-    catalog_by_conn: dict[int, list[McpConnectionTool]] = {}
-    if selected_mode_ids:
-        catalog_rows = (
-            await db.scalars(
-                select(McpConnectionTool).where(
-                    McpConnectionTool.connection_id.in_(selected_mode_ids),
-                    McpConnectionTool.is_deleted == 0,
-                    McpConnectionTool.enabled.is_(True),
-                )
-            )
-        ).all()
-        for tool in catalog_rows:
-            catalog_by_conn.setdefault(tool.connection_id, []).append(tool)
+    catalog_by_conn = await _load_enabled_catalog_by_conn(db, selected_mode_ids)
 
     validated: list[dict] = []
     for item in selections:
@@ -548,20 +545,7 @@ async def snapshot_run_mcp_tools(
                 layered = await filter_layered_mcp_grants(db, anon_ctx, conn_obj, rlist)
                 if layered:
                     shared_grants_by_conn[cid] = layered
-    all_catalog_rows = (
-        await db.scalars(
-            select(McpConnectionTool)
-            .where(
-                McpConnectionTool.connection_id.in_(conn_ids),
-                McpConnectionTool.is_deleted == 0,
-                McpConnectionTool.enabled.is_(True),
-            )
-            .order_by(McpConnectionTool.connection_id, McpConnectionTool.remote_name)
-        )
-    ).all()
-    catalog_by_conn: dict[int, list[McpConnectionTool]] = {}
-    for tool in all_catalog_rows:
-        catalog_by_conn.setdefault(tool.connection_id, []).append(tool)
+    catalog_by_conn = await _load_enabled_catalog_by_conn(db, conn_ids)
     created: list[RunMcpTool] = []
     for binding in bindings:
         raw_connection = connections_by_id.get(binding.connection_id)

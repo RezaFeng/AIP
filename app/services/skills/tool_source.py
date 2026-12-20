@@ -18,6 +18,7 @@ from pydantic_ai.workspaces import (
     WorkspaceReadOnlyError,
 )
 from pydantic_ai_harness import Skills
+from pydantic_ai_harness.artifact_scanning import ArtifactScanner
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.run import RunCallKind
@@ -60,6 +61,8 @@ _READ_SKILL_FILE_ENTRY = ToolCatalogEntry(
     tier="system",
     prompt_group="progressive_loading",
 )
+# 编译一次并跨运行复用；对所有挂载 Skill 的 SKILL.md 与 read_skill_file 输出执行注入/角色覆写/凭据外泄/隐藏注释/不可见字符扫描。
+_SKILL_ARTIFACT_SCANNER = ArtifactScanner()
 
 
 class _MountedSkillPackagesBackend(WorkspaceBackend, SupportsFilesystem, SupportsRealpath):
@@ -170,11 +173,19 @@ class SkillToolSource:
         _READ_SKILL_FILE_ENTRY,
     )
 
+    async def _mounted_ids(self, db: AsyncSession, run: AgentRun, context: ToolSourceContext) -> set[int]:
+        cache_key = f"mounted_skill_ids:{run.id}"
+        cached = context.cache.get(cache_key)
+        if isinstance(cached, set):
+            return cached
+        mounted = await list_run_mounted_skill_ids(db, run.id)
+        context.cache[cache_key] = mounted
+        return mounted
+
     async def capabilities(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[AbstractCapability[Any]]:
         if not supports_tools(context.model):
             return ()
-        mounted_ids = await list_run_mounted_skill_ids(db, run.id)
-        if not mounted_ids:
+        if not await self._mounted_ids(db, run, context):
             return ()
         # 控制面 Skill 元数据扫描与 read_skill_file 始终走本地只读 CAS 缓存，绝不在首轮触发沙箱容器启动。
         skill_dirs = await load_run_mounted_skill_dirs(db, run.id, run.owner_id, settings=context.settings)
@@ -190,6 +201,7 @@ class SkillToolSource:
             Skills(
                 directories=("/",),
                 workspace=skill_workspace,
+                scanner=_SKILL_ARTIFACT_SCANNER,
                 read_files=True,
                 missing_directories="skip",
                 duplicate_names="keep_first",
@@ -197,9 +209,7 @@ class SkillToolSource:
         )
 
     async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
-        if not supports_tools(context.model):
-            return ()
-        if not await list_run_mounted_skill_ids(db, run.id):
+        if not supports_tools(context.model) or not await self._mounted_ids(db, run, context):
             return ()
         return tuple(
             build_tool_spec(

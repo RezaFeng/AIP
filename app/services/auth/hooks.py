@@ -3,7 +3,6 @@
 
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-import inspect
 from typing import Any, Protocol
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -153,38 +152,26 @@ _asset_publication_adapters: PluginRegistry[str, AssetPublicationAdapter] = Plug
 )
 
 
-def _accepts_event_arg(fn: Callable[..., Any]) -> bool:
-    sig = inspect.signature(fn)
-    positional = [
-        p
-        for p in sig.parameters.values()
-        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-    ]
-    has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values())
-    return has_varargs or len(positional) >= 4
-
-
 def register_member_lifecycle_listener(
     name: str,
-    fn: Callable[..., Awaitable[None]] | None = None,
+    on_deactivated_arg: MemberEventCallback | None = None,
     *,
+    on_event: Callable[[AsyncSession, int, int, str], Awaitable[None]] | None = None,
     on_deactivated: MemberEventCallback | None = None,
     on_org_changed: MemberEventCallback | None = None,
 ) -> None:
     """幂等注册租户成员生命周期变更监听器。
 
-    - 传入 3 参函数 `async def fn(db, tenant_id, user_id)` 时，自动绑定为成员停用/移出回调；
-    - 传入 4 参函数 `async def fn(db, tenant_id, user_id, event)` 时，同时接收 `deactivated` 与 `org_changed`；
-    - 也可通过 `on_deactivated` / `on_org_changed` 显式分别注册。
+    - 位置参数（兼容既有 3 参回调）或 `on_deactivated`：接收 `(db, tenant_id, user_id)` 的成员停用/移出回调；
+    - `on_event`：接收 `(db, tenant_id, user_id, event)`，同时接收 `deactivated` 与 `org_changed`；
+    - `on_org_changed`：接收 `(db, tenant_id, user_id)` 的组织归属变更回调。
     """
     assert_plugin_registries_mutable()
-    if fn is not None:
-        if _accepts_event_arg(fn):
-            _member_event_listeners.register(name, fn)
-        else:
-            _member_deactivated_callbacks.register(name, fn)
-    if on_deactivated is not None:
-        _member_deactivated_callbacks.register(name, on_deactivated)
+    if on_event is not None:
+        _member_event_listeners.register(name, on_event)
+    effective_deactivated = on_deactivated if on_deactivated is not None else on_deactivated_arg
+    if effective_deactivated is not None:
+        _member_deactivated_callbacks.register(name, effective_deactivated)
     if on_org_changed is not None:
         _member_org_changed_callbacks.register(name, on_org_changed)
 
