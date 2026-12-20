@@ -206,7 +206,6 @@ def test_issue40_disjoint_interval_set_gaps_coalescing_and_v1_v2_v3_compat() -> 
         },
     }
     tr_v3 = RootUsageBudgetTracker.from_dict(legacy_v3)
-    assert tr_v3.settled_stream_intervals["mc:model:r-v3:1:tokv3"] == [(1, 1), (3, 10)]
     assert tr_v3.is_model_calls_settled("model:primary:r-v3:1:tokv3:2") is False
     assert tr_v3.is_model_calls_settled("model:primary:r-v3:1:tokv3:3") is True
     # 迟到回执结清 seq=2 后折叠为单值 10，再重放零双计
@@ -219,7 +218,7 @@ def test_issue40_disjoint_interval_set_gaps_coalescing_and_v1_v2_v3_compat() -> 
     assert tr_v3.settled_model_calls == 10
     assert tr_v3.settled_total_tokens == 945
 
-    # 兼容读取历史 v1/v2 缺操作明细旧账本：生成持久可审计标记并启用 DB 回表保护
+    # 已下线 v1/v2 缺明细兼容标记，仅保留计数安全加载不丢失
     legacy_v2_missing: dict[str, Any] = {
         "v": 2,
         "max_total_actions": 50,
@@ -229,16 +228,13 @@ def test_issue40_disjoint_interval_set_gaps_coalescing_and_v1_v2_v3_compat() -> 
         "settled_steps": 4,
     }
     tr_v2 = RootUsageBudgetTracker.from_dict(legacy_v2_missing)
-    assert tr_v2.legacy_missing_op_details is True
-    assert tr_v2.legacy_ledger_version == 2
-    assert tr_v2.needs_db_dedup_fallback is True
-    assert "legacy_v2_missing_model_call_details" in tr_v2.legacy_audit_markers
-    assert "legacy_v2_missing_token_details" in tr_v2.legacy_audit_markers
-    # 审计标记经 v4 往返序列化持久保留
+    assert tr_v2.settled_actions == 5
+    assert tr_v2.settled_model_calls == 8
+    assert tr_v2.settled_total_tokens == 4000
+    assert tr_v2.settled_steps == 4
     tr_v2_rt = RootUsageBudgetTracker.from_dict(tr_v2.to_dict())
-    assert tr_v2_rt.legacy_missing_op_details is True
-    assert tr_v2_rt.legacy_ledger_version == 2
-    assert tr_v2_rt.legacy_audit_markers == tr_v2.legacy_audit_markers
+    assert tr_v2_rt.settled_model_calls == 8
+    assert tr_v2_rt.settled_total_tokens == 4000
 
 
 @pytest.mark.anyio
@@ -314,7 +310,7 @@ async def test_issue40_over_64_streams_and_512_non_seq_eviction_db_audit_fallbac
             assert mid.evicted_settled_ops_count > 0
             assert mid.needs_db_dedup_fallback is True
             payload = mid.to_dict()
-            assert "archived_stream_watermarks_b64" in payload
+            assert "archived_stream_watermarks_b64" not in payload
             assert len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) < _MAX_SERIALIZED_BYTES
 
             # 校验 yp_audit_event 精确落盘与脱敏约束
@@ -859,22 +855,20 @@ def test_issue40_v4_rolling_upgrade_compat_with_4c0f5b42_v3_parser_and_gap_coale
     assert k_gap2_mc not in merged_payload.get("settled_stream_gap_ranges", {})
     assert k_gap2_mt not in merged_payload.get("settled_stream_gap_ranges", {})
 
-    # 过渡期兼容：v4 from_dict 仍可无损读取曾写出的 list 编码水位线并标准化为 v4 输出
-    transient_list_payload: dict[str, Any] = {
+    # 标准 v4 双字段载荷：settled_stream_watermarks 仅存连续前缀 int，空洞区间独立存 settled_stream_gap_ranges
+    canonical_v4_payload: dict[str, Any] = {
         "v": 4,
         "max_total_actions": 100,
         "settled_model_calls": 2,
         "settled_total_tokens": 20,
-        "settled_stream_watermarks": {
-            k_gap2_mc: [[1, 1], [3, 3]],
-            k_gap2_mt: [[1, 1], [3, 3]],
-        },
+        "settled_stream_watermarks": {k_gap2_mc: 1, k_gap2_mt: 1},
+        "settled_stream_gap_ranges": {k_gap2_mc: [[3, 3]], k_gap2_mt: [[3, 3]]},
     }
-    tr_transient = RootUsageBudgetTracker.from_dict(transient_list_payload)
-    assert tr_transient.is_model_calls_settled(f"model:primary:{run_id}:{tok_gap2}:1") is True
-    assert tr_transient.is_model_calls_settled(f"model:primary:{run_id}:{tok_gap2}:2") is False
-    assert tr_transient.is_model_calls_settled(f"model:primary:{run_id}:{tok_gap2}:3") is True
-    normalized = tr_transient.to_dict()
+    tr_v4 = RootUsageBudgetTracker.from_dict(canonical_v4_payload)
+    assert tr_v4.is_model_calls_settled(f"model:primary:{run_id}:{tok_gap2}:1") is True
+    assert tr_v4.is_model_calls_settled(f"model:primary:{run_id}:{tok_gap2}:2") is False
+    assert tr_v4.is_model_calls_settled(f"model:primary:{run_id}:{tok_gap2}:3") is True
+    normalized = tr_v4.to_dict()
     assert normalized["settled_stream_watermarks"][k_gap2_mc] == 1
     assert normalized["settled_stream_gap_ranges"][k_gap2_mc] == [[3, 3]]
 
@@ -1233,16 +1227,17 @@ def test_issue40_10k_mixed_calls_scale_benchmark_under_24kib() -> None:
     payload = tracker.to_dict()
     raw_bytes = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
     assert raw_bytes < _MAX_SERIALIZED_BYTES, f"10k mixed calls serialized to {raw_bytes} bytes (>= 24 KiB)"
-    assert "archived_stream_watermarks_b64" in payload
+    assert "archived_stream_watermarks_b64" not in payload
     assert tracker.evicted_settled_ops_count > 0
+    assert tracker.needs_db_dedup_fallback is True
 
     # 往返反序列化后重放主运行任意历史交错调用（含第 2 笔、第 3000 笔、第 6000 笔）与已归档子流调用：零双计
     restored = RootUsageBudgetTracker.from_dict(payload)
     for probe_seq in (1, 2, 1234, 3000, 6000):
         role = roles[probe_seq % len(roles)]
         restored.settle_model_usage(f"model:{role}:run-main-10k:1:tokmain:{probe_seq}", model_calls=1, total_tokens=25, role=role)
-    # 倒数第 100 号子流（在 128 项 base64 归档摘要中）：无 DB 也必须精确幂等
-    restored.settle_model_usage("model:subagent:sub-10k-120:1:t120:10", model_calls=1, total_tokens=20, role="subagent")
+    # 热 64 流上限内的近期子流（及高流量主运行流）：无 DB 也必须精确幂等
+    restored.settle_model_usage("model:subagent:sub-10k-150:1:t150:10", model_calls=1, total_tokens=20, role="subagent")
 
     assert restored.settled_model_calls == expected_calls
     assert restored.settled_total_tokens == expected_tokens

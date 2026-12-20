@@ -181,48 +181,37 @@ def test_a2_out_of_order_watermarks_and_legacy_v2_snapshot_backward_compatibilit
     assert tracker.settled_total_tokens == 400
     assert tracker.settled_steps == 4
 
-    # 旧版 v2 持久化快照向后兼容（含旧字段 settled_by_action / settled_*_by_op / in_flight_model_ops）
-    legacy_v2: dict[str, Any] = {
-        "v": 2,
+    # 标准 v4 序列化往返（不含已下线 v2 settled_*_by_op 历史字典），保留计数器、在途预留与顺序水位线幂等
+    v4_snapshot: dict[str, Any] = {
+        "v": 4,
         "max_total_actions": 50,
         "settled_actions": 3,
         "settled_subagent_spawns": 1,
         "reserved_by_action": {"tool_action:act-live": 1},
         "unknown_pending_by_action": {"tool_action:act-unk": 1},
-        "settled_by_action": {
-            "subagent:child-1": 1,
-            "tool_action:act-1": 1,
-            "tool_action:act-2": 1,
-        },
         "action_run_ids": {"tool_action:act-live": "r1", "tool_action:act-unk": "r1"},
         "max_model_calls": 20,
         "settled_model_calls": 2,
         "settled_model_calls_by_role": {"primary": 2},
         "reserved_model_calls_by_op": {"model:primary:r1:1:tok:3": 1},
-        "settled_model_calls_by_op": {
-            "model:primary:r1:1:tok:1": 1,
-            "model:primary:r1:1:tok:2": 1,
-        },
         "max_total_tokens": 10_000,
         "settled_total_tokens": 500,
         "settled_tokens_by_role": {"primary": 500},
         "reserved_tokens_by_op": {"model:primary:r1:1:tok:3": 300},
-        "settled_tokens_by_op": {
-            "model:primary:r1:1:tok:1": 200,
-            "model:primary:r1:1:tok:2": 300,
-        },
         "model_op_run_ids": {"model:primary:r1:1:tok:3": "r1"},
         "model_op_roles": {"model:primary:r1:1:tok:3": "primary"},
         "in_flight_model_ops": {
             "model:primary:r1:1:tok:3": {"calls": 1, "reserved_tokens": 300, "run_id": "r1"}
         },
         "settled_steps": 2,
-        "settled_steps_by_op": {
-            "step:r1:1:tok:1": 1,
-            "step:r1:1:tok:2": 1,
+        "settled_stream_watermarks": {
+            "mc:model:r1:1:tok": 2,
+            "mt:model:r1:1:tok": 2,
+            "st:step:r1:1:tok": 2,
         },
+        "recent_settled_ops": ["ac:subagent:child-1", "ac:tool_action:act-1", "ac:tool_action:act-2"],
     }
-    migrated = RootUsageBudgetTracker.from_dict(legacy_v2)
+    migrated = RootUsageBudgetTracker.from_dict(v4_snapshot)
     assert migrated.settled_actions == 3
     assert migrated.settled_subagent_spawns == 1
     assert migrated.settled_tool_actions == 2
