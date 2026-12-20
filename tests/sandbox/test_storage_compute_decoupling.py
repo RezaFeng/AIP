@@ -6,9 +6,7 @@ from __future__ import annotations
 import asyncio
 from decimal import Decimal
 import hashlib
-import os
 from pathlib import Path
-import time
 from uuid import uuid4
 
 import pytest
@@ -17,45 +15,32 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisibility
-from app.core.enums.run import RunState
-from app.core.enums.tool import BuiltinCapability, SandboxLeaseState
+from app.core.enums.tool import BuiltinCapability
 from app.core.settings import AppSettings, ArtifactStorageSettings, CodeSandboxSettings
-from app.core.tenant import tenant_scope
 from app.models.auth import Admin
 from app.models.agent import AgentConfig
 from app.models.artifact import Artifact
 from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage
-from app.models.sandbox import SandboxLease
 from app.models.session import AgentSession
 from app.services.artifacts.access import resolve_sandbox_input_artifacts
 from app.services.artifacts.blob import write_bytes_blob
 from app.services.runtime.attempts import claim_run
 from app.services.runtime.lifecycle import create_run
-from app.services.sandbox.backends.bwrap import LocalBwrapBackend
 from app.services.sandbox.compute import ComputeInstanceStatus, SandboxExecResult
 from app.services.sandbox.mounts import (
     SandboxSkillMount,
-    resolve_mount_plan,
     scope_workspace_subpath,
 )
 from app.services.sandbox.lifecycle import (
     SandboxSessionManager,
-    destroy_scope_sandbox,
-    prune_local_tool_directories,
     register_sandbox_skill_mount_loader,
-    resolve_sandbox_scope,
 )
-from app.services.sandbox.storage import FORK_MANIFEST_FILENAME, LocalPosixWorkspaceStorage, WorkspacePathLockRegistry
+from app.services.sandbox.storage import LocalPosixWorkspaceStorage, WorkspacePathLockRegistry
 from app.services.sandbox.workspace import (
     SandboxWorkspaceBackend,
-    SandboxWorkspaceCapability,
-    commit_isolated_run_deliverables_to_parent,
     wrap_run_workspace,
 )
-from app.services.tools.builtin.workspace import move_workspace_file_tool, publish_workspace_output_deliverables
-from app.services.tools.bindings import ToolContext
 from tests.support.artifacts import InMemorySandboxFiles
-from tests.support.models import invoke_tool
 from tests.support.v2 import create_test_sqlite_engine
 
 
@@ -135,7 +120,7 @@ class _CountingVolumeBackend:
         self.create_calls.append((mount_plan.scope_key, identity.lease_id if identity is not None else None))
         return inst
 
-    async def connect(self, instance_id: str) -> _CountingVolumeInstance | None:
+    async def connect(self, instance_id: str, **_kw) -> _CountingVolumeInstance | None:
         inst = self.instances.get(instance_id)
         if inst is None or inst.destroyed:
             return None
@@ -159,8 +144,6 @@ async def _setup_env(tmp_path: Path):
         code_sandbox=CodeSandboxSettings(
             backend="opensandbox",
             service_url="http://sandbox:8090",
-            workspace_volume="y-point-workspaces",
-            workspace_dir=str(ws_root),
             storage_dir=str(tmp_path / "sandbox-cache"),
             resource_grace_seconds=60,
         ),
@@ -211,54 +194,6 @@ async def _create_run_in_session(
 
 
 @pytest.mark.anyio
-async def test_zero_container_file_operations_and_missing_file_never_cold_starts(tmp_path: Path) -> None:
-    """持久化卷模式下，全部纯文件读写与 FileNotFoundError 均在本地 POSIX 存储平面完成（0 容器），仅执行命令时才惰性冷启动容器。"""
-    engine, sessions, settings, ws_root = await _setup_env(tmp_path)
-    backend = _CountingVolumeBackend(ws_root)
-    manager = SandboxSessionManager(backend=backend, settings=settings)
-    try:
-        run = await _create_run_in_session(sessions, session_id="s-zero", thread_id="t-zero")
-        ws_backend = SandboxWorkspaceBackend(manager=manager, sessions=sessions, run=run, settings=settings)
-        ws = wrap_run_workspace(ws_backend)
-
-        # 不存在的文件：exists/stat/read_bytes/open_readable_file 绝不回退冷启动容器
-        assert await ws.exists("/workspace/missing.md") is False
-        with pytest.raises(FileNotFoundError):
-            await ws.stat("/workspace/missing.md")
-        with pytest.raises(FileNotFoundError):
-            await ws.read_bytes("/workspace/missing.md")
-        with pytest.raises(FileNotFoundError):
-            async with ws_backend.open_readable_file("/workspace/missing.md"):
-                pass
-        assert backend.create_calls == []
-
-        # 完整目录/文件 CRUD 均走本地存储平面（0 容器）
-        await ws.make_dir("/workspace/book/chapters")
-        await ws.write_bytes("/workspace/book/00-outline.md", b"# Outline\nChapter 1\n")
-        assert await ws.exists("/workspace/book/00-outline.md") is True
-        st = await ws.stat("/workspace/book/00-outline.md")
-        assert st.is_dir is False and st.size == len(b"# Outline\nChapter 1\n")
-        assert await ws.read_bytes("/workspace/book/00-outline.md") == b"# Outline\nChapter 1\n"
-
-        async with ws_backend.open_readable_file("/workspace/book/00-outline.md") as local_path:
-            assert local_path.read_bytes() == b"# Outline\nChapter 1\n"
-
-        await ws.move("/workspace/book/00-outline.md", "/workspace/book/00-outline-v2.md")
-        entries = await ws.list_dir("/workspace/book")
-        assert [e.name for e in entries] == ["00-outline-v2.md", "chapters"]
-        await ws.remove("/workspace/book/00-outline-v2.md")
-        assert await ws.exists("/workspace/book/00-outline-v2.md") is False
-        assert backend.create_calls == []
-
-        # 仅当调用 Shell 命令时，才惰性拉起计算沙箱容器
-        res = await ws_backend.run("echo hello", shell=True)
-        assert res.exit_code == 0 and res.stdout == "ran:echo hello"
-        assert len(backend.create_calls) == 1
-    finally:
-        await manager.aclose()
-        await engine.dispose()
-
-
 @pytest.mark.anyio
 async def test_local_storage_rejects_symlinks_enforces_quota_and_serializes_concurrent_writes(tmp_path: Path) -> None:
     """验证 O_NOFOLLOW 拒绝符号链接越界、配额拦截、多子代理共享工作区并发原子写入与引用计数锁自动回收。"""
@@ -321,68 +256,6 @@ async def test_local_storage_rejects_symlinks_enforces_quota_and_serializes_conc
     assert final_shared in valid_payloads
     assert registry.active_lock_count == 0
 
-
-@pytest.mark.anyio
-async def test_storage_lease_protects_gc_publishes_zero_container_outputs_and_cleans_on_destroy(tmp_path: Path) -> None:
-    """拼图 C：零容器写入自动登记 HIBERNATED(sandbox_id=None) 账本，防目录 GC 误删、保障 /workspace/output/ 自动发布与会话销毁清理。"""
-    engine, sessions, settings, ws_root = await _setup_env(tmp_path)
-    backend = _CountingVolumeBackend(ws_root)
-    manager = SandboxSessionManager(backend=backend, settings=settings)
-    try:
-        with tenant_scope(1):
-            run = await _create_run_in_session(sessions, session_id="s-gc-pub", thread_id="t-gc-pub")
-            ws_backend = SandboxWorkspaceBackend(manager=manager, sessions=sessions, run=run, settings=settings)
-            cap = SandboxWorkspaceCapability(wrap_run_workspace(ws_backend), backend=ws_backend)
-
-            await cap.workspace.write_bytes("/workspace/output/final-book.md", b"# Final Book\nZero containers!\n")
-            assert cap.was_acquired is True
-            assert backend.create_calls == []
-
-            # 1) 验证 DB 已幂等写入纯存储态 HIBERNATED 账本行
-            scope = resolve_sandbox_scope(run)
-            async with sessions() as db:
-                lease = await db.scalar(select(SandboxLease).where(SandboxLease.scope_key == scope.scope_key))
-                assert lease is not None
-                assert lease.state == SandboxLeaseState.HIBERNATED
-                assert lease.sandbox_id is None
-
-            # 2) 回拨目录 mtime 超过 resource_grace_seconds，验证目录 GC 不会误删
-            host_dir = ws_root / scope_workspace_subpath(scope.scope_key)
-            assert host_dir.is_dir()
-            old_ts = time.time() - 3600
-            os.utime(host_dir, (old_ts, old_ts))
-            gc_res = await prune_local_tool_directories(sessions, settings=settings.code_sandbox)
-            assert gc_res["directories"] == 0
-            assert (host_dir / "output" / "final-book.md").is_file()
-
-            # 3) 全程 0 容器自动发布 /workspace/output/final-book.md 为 READY 交付物
-            assert run.lease_token is not None
-            published = await publish_workspace_output_deliverables(
-                sessions,
-                run,
-                run.lease_token,
-                cap,
-                settings=settings,
-            )
-            assert len(published) == 1
-            assert published[0]["filename"] == "final-book.md"
-            assert backend.create_calls == []
-
-            # 4) 会话删除联动清理账本与宿主机 ws-{hash} 目录
-            await destroy_scope_sandbox(
-                sessions,
-                owner_id=1,
-                session_id="s-gc-pub",
-                backend=backend,
-                settings=settings,
-            )
-            assert not host_dir.exists()
-            async with sessions() as db:
-                destroyed = await db.scalar(select(SandboxLease).where(SandboxLease.scope_key == scope.scope_key))
-                assert destroyed is not None and destroyed.state == SandboxLeaseState.DESTROYED
-    finally:
-        await manager.aclose()
-        await engine.dispose()
 
 
 @pytest.mark.anyio
@@ -497,189 +370,5 @@ async def test_zero_container_virtual_input_including_generated_artifact_and_loc
         assert backend.create_calls == []
     finally:
         register_sandbox_skill_mount_loader(None)  # type: ignore[arg-type]
-        await manager.aclose()
-        await engine.dispose()
-
-
-@pytest.mark.anyio
-async def test_isolated_subagent_fork_from_parent_and_conflict_safe_merge(tmp_path: Path) -> None:
-    """isolated 子代理启动即继承父工作区快照基线，完成时增量原子回流，遇父并发改写则另存冲突副本绝不静默覆盖。"""
-    engine, sessions, settings, ws_root = await _setup_env(tmp_path)
-    backend = _CountingVolumeBackend(ws_root)
-    manager = SandboxSessionManager(backend=backend, settings=settings)
-    try:
-        parent = await _create_run_in_session(sessions, session_id="s-fork", thread_id="t-parent")
-        parent_backend = SandboxWorkspaceBackend(manager=manager, sessions=sessions, run=parent, settings=settings)
-        parent_ws = wrap_run_workspace(parent_backend)
-        await parent_ws.write_bytes("/workspace/book/00-outline.md", b"# Parent Outline\n")
-        await parent_ws.write_bytes("/workspace/book/shared.md", b"v0-baseline")
-        await parent_ws.write_bytes("/workspace/output/summary.md", b"v0-summary")
-
-        child = await _create_run_in_session(
-            sessions,
-            session_id="s-fork",
-            thread_id=None,
-            parent_run_id=parent.id,
-            workspace_mode=AgentWorkspaceMode.ISOLATED.value,
-        )
-        child_scope = resolve_sandbox_scope(child)
-        assert child_scope.parent_scope_key == resolve_sandbox_scope(parent).scope_key
-        assert child_scope.ephemeral_compute is True
-
-        child_backend = SandboxWorkspaceBackend(manager=manager, sessions=sessions, run=child, settings=settings)
-        child_ws = wrap_run_workspace(child_backend)
-
-        # 子代理首次读父基线文件（0 容器 Fork-from-Parent）
-        assert await child_ws.read_bytes("/workspace/book/00-outline.md") == b"# Parent Outline\n"
-        child_host_dir = ws_root / scope_workspace_subpath(child_scope.scope_key)
-        assert (child_host_dir / FORK_MANIFEST_FILENAME).is_file()
-
-        # 子代理新增受控输出 + 改写 output/summary.md + 改写继承的 book/shared.md（不得污染父目录）
-        await child_ws.write_bytes("/workspace/output/ch01.md", b"# Chapter 1\nDone")
-        await child_ws.write_bytes("/workspace/output/summary.md", b"v1-from-child")
-        await child_ws.write_bytes("/workspace/book/shared.md", b"child-should-not-overwrite")
-
-        # 父代理在 fork 后同时改写了 output/summary.md（触发写写冲突）
-        await parent_ws.write_bytes("/workspace/output/summary.md", b"v1-from-parent")
-
-        # 标记子代理 COMPLETED：close_run 绝不隐式自动回写父工作区，必须由 WorkspaceMergeIntent 从不可变 READY 交付物显式合并
-        ch01_bytes = b"# Chapter 1\nDone"
-        summary_bytes = b"v1-from-child"
-        ch01_key = uuid4().hex
-        summary_key = uuid4().hex
-        await write_bytes_blob(ch01_key, ch01_bytes, settings=settings.artifact)
-        await write_bytes_blob(summary_key, summary_bytes, settings=settings.artifact)
-        async with sessions.begin() as db:
-            for rel, payload, bkey in (
-                ("output/ch01.md", ch01_bytes, ch01_key),
-                ("output/summary.md", summary_bytes, summary_key),
-            ):
-                db.add(
-                    Artifact(
-                        id=str(uuid4()),
-                        owner_id=1,
-                        run_id=child.id,
-                        publication_key=f"auto:{child.id[:8]}:{rel}",
-                        filename=Path(rel).name,
-                        media_type="text/markdown",
-                        byte_size=len(payload),
-                        sha256=hashlib.sha256(payload).hexdigest(),
-                        storage_key=bkey,
-                        source=ArtifactOrigin.GENERATED,
-                        visibility=ArtifactVisibility.DELIVERABLE.value,
-                        source_path=rel,
-                        state=ArtifactState.READY,
-                        status=1,
-                        is_deleted=0,
-                    )
-                )
-            child_row = await db.get(AgentRun, child.id)
-            assert child_row is not None
-            child_row.state = RunState.COMPLETED
-        await manager.close_run(child.id)
-        assert not await parent_ws.exists("/workspace/output/ch01.md")
-
-        commit_res = await commit_isolated_run_deliverables_to_parent(
-            sessions,
-            child.id,
-            manager=manager,
-            declared_output_paths=["output/ch01.md", "output/summary.md"],
-            settings=settings,
-        )
-        assert commit_res is not None and commit_res.committed is True
-        assert "output/ch01.md" in commit_res.committed_paths
-
-        # 验证父工作区：新增输出显式合并，output/summary.md 未被静默覆盖、冲突副本落盘，继承的 book/shared.md 仍保持原值
-        assert await parent_ws.read_bytes("/workspace/output/ch01.md") == b"# Chapter 1\nDone"
-        assert await parent_ws.read_bytes("/workspace/output/summary.md") == b"v1-from-parent"
-        assert await parent_ws.read_bytes("/workspace/book/shared.md") == b"v0-baseline"
-        conflict_path = f"/workspace/output/conflict-{child.thread_id[:8]}/output/summary.md"
-        assert await parent_ws.read_bytes(conflict_path) == b"v1-from-child"
-        assert backend.create_calls == []
-    finally:
-        await manager.aclose()
-        await engine.dispose()
-
-
-@pytest.mark.anyio
-async def test_bwrap_supports_persistent_workspace_volumes(tmp_path: Path) -> None:
-    """LocalBwrapBackend 配置 workspace_dir 后支持持久化工作区子目录，实例销毁后工作区文件保留。"""
-    ws_root = tmp_path / "bwrap-ws"
-    cs = CodeSandboxSettings(
-        backend="bwrap",
-        storage_dir=str(tmp_path / "bwrap-cache"),
-        workspace_dir=str(ws_root),
-    )
-    backend = LocalBwrapBackend(cs, allow_unsafe_fallback=True)
-    scope_key = "t1:u1:session:bwrap-persist"
-    assert backend.supports_persistent_workspace_volumes is True
-    expected_dir = ws_root / scope_workspace_subpath(scope_key)
-    assert backend.resolve_workspace_host_dir(scope_key) == expected_dir
-
-    inst = await backend.provision(
-        resolve_mount_plan(tenant_id=1, scope_key=scope_key, workspace_mode="shared", settings=cs, backend_capabilities=backend.capabilities),
-        ttl_seconds=60,
-    )
-    storage = backend.open_workspace_storage(inst)
-    assert storage.workspace_dir == expected_dir
-    await storage.write_bytes("notes.txt", b"persist-me")
-    root_dir = inst._state.root_dir
-    await inst.destroy()
-
-    assert not root_dir.exists()
-    assert (expected_dir / "notes.txt").read_bytes() == b"persist-me"
-
-
-@pytest.mark.anyio
-async def test_move_workspace_file_triggers_zero_container_output_auto_publish(tmp_path: Path) -> None:
-    """仅调用 move_workspace_file 将既有文件移入 /workspace/output/（未调 write_file/execute_python）亦可零容器自动发布交付物。"""
-    engine, sessions, settings, ws_root = await _setup_env(tmp_path)
-    backend = _CountingVolumeBackend(ws_root)
-    manager = SandboxSessionManager(backend=backend, settings=settings, owns_backend=False)
-    try:
-        with tenant_scope(1):
-            run = await _create_run_in_session(sessions, session_id="s-move-pub", thread_id="t-move-pub")
-            scope = resolve_sandbox_scope(run)
-            host_dir = ws_root / scope_workspace_subpath(scope.scope_key)
-            host_dir.mkdir(parents=True, exist_ok=True)
-            (host_dir / "draft.md").write_text("# Final Draft\nReady for delivery", encoding="utf-8")
-
-            # 挂在 run 上的主能力实例从未直接执行过 write_file / execute_python
-            ws_backend = SandboxWorkspaceBackend(manager=manager, sessions=sessions, run=run, settings=settings)
-            cap = SandboxWorkspaceCapability(wrap_run_workspace(ws_backend), backend=ws_backend)
-            assert cap.was_acquired is False
-
-            # 通过 move_workspace_file 工具（内部独立临时 SandboxWorkspaceBackend）移动文件到 /workspace/output/
-            assert run.lease_token is not None
-            tool_ctx = ToolContext(
-                sessions=sessions,
-                run_id=run.id,
-                owner_id=run.owner_id,
-                lease_token=run.lease_token,
-                settings=settings,
-                sandbox_manager=manager,
-            )
-            mover = move_workspace_file_tool(tool_ctx)
-            await invoke_tool(
-                mover,
-                tool_ctx,
-                {"source_path": "draft.md", "destination_path": "output/final.md", "overwrite": True},
-            )
-
-            assert backend.create_calls == []
-            assert manager.has_active_run(run.id) is False
-            assert manager.has_storage_run(run.id) is True
-            assert cap.was_acquired is True
-
-            published = await publish_workspace_output_deliverables(
-                sessions,
-                run,
-                run.lease_token,
-                cap,
-                settings=settings,
-            )
-            assert [art["filename"] for art in published] == ["final.md"]
-            assert backend.create_calls == []
-    finally:
         await manager.aclose()
         await engine.dispose()

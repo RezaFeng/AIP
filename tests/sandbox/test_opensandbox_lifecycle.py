@@ -172,7 +172,7 @@ class _InMemorySandboxBackend:
         self.created_ids.append(sid)
         return inst
 
-    async def connect(self, instance_id: str) -> _InMemoryComputeInstance | None:
+    async def connect(self, instance_id: str, **_kw: object) -> _InMemoryComputeInstance | None:
         inst = self.instances.get(instance_id)
         if inst is None or inst.destroyed:
             return None

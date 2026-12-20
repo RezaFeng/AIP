@@ -6,37 +6,26 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager, suppress
-from dataclasses import dataclass
 import errno
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
-import re
 import shutil
 import stat
 import tarfile
-import time
 from typing import Any, Literal, Protocol, runtime_checkable
 from uuid import uuid4
 
-from loguru import logger
 from pydantic_ai.workspaces import FileEntry
 
-from app.core.settings import ArtifactStorageSettings
-from app.services.artifacts.blob import BlobIntegrityError, open_blob_stream
 from app.services.sandbox.mounts import (
     MAX_WORKSPACE_BYTES,
     MAX_WORKSPACE_FILES,
-    CommittedDeliverableBlob,
-    IsolatedWorkspaceCommitResult,
     SandboxFileEntry,
     SandboxSkillMount,
     WorkspaceCommitResult,
-    WorkspaceOutputConflictError,
-    WorkspaceQuotaExceededError,
-    WorkspaceUnrecoverableError,
     WorkspaceVersionConflictError,
     build_safe_tar_gz,
     current_sandbox_node_id,
@@ -114,16 +103,11 @@ class WorkspaceStorage(Protocol):
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
 _READ_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
 _WRITE_EXCL_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-_FICLONE = 0x40049409  # Linux ioctl(FICLONE) CoW reflink
 _COPY_CHUNK_BYTES = 65536
 
-FORK_MANIFEST_FILENAME = ".yp-fork-manifest.json"
 WORKSPACE_META_FILENAME = ".yp-workspace-meta.json"
 WORKSPACE_LOCK_FILENAME = ".yp-workspace.lock"
-MERGE_STAGING_LOCK_FILENAME = ".yp-staging.lock"
 MERGE_STALE_SECONDS = 120
-_MERGE_STAGING_PREFIXES = (".yp-merge-staging-", ".yp-merge-stage-")
-_CONFLICT_TAG_RE = re.compile(r"[^a-zA-Z0-9_-]")
 
 
 class WorkspacePathLockRegistry:
@@ -183,14 +167,10 @@ class WorkspacePathLockRegistry:
 def _ensure_workspace_root_sync(workspace_dir: Path) -> Path:
     if workspace_dir.is_symlink():
         raise ValueError("工作区根目录不允许为符号链接")
-    workspace_dir.mkdir(parents=True, exist_ok=True)
-    with suppress(PermissionError):
-        os.chmod(workspace_dir, 0o777)
+    workspace_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
     output_dir = workspace_dir / "output"
     if not output_dir.is_symlink():
-        output_dir.mkdir(parents=True, exist_ok=True)
-        with suppress(PermissionError):
-            os.chmod(output_dir, 0o777)
+        output_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
     return workspace_dir.resolve()
 
 
@@ -200,10 +180,8 @@ def _workspace_exclusive_flock(ws_root: Path):
     lock_path = ws_root / WORKSPACE_LOCK_FILENAME
     if lock_path.is_symlink():
         raise ValueError("工作区锁文件不允许为符号链接")
-    fd = os.open(os.fspath(lock_path), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o666)
+    fd = os.open(os.fspath(lock_path), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o644)
     try:
-        with suppress(PermissionError, OSError):
-            os.fchmod(fd, 0o666)
         fcntl.flock(fd, fcntl.LOCK_EX)
         try:
             yield
@@ -400,48 +378,6 @@ def _assert_expected_base_version(meta: Mapping[str, Any], expected_base_version
     return actual
 
 
-def read_workspace_commit_snapshot_sync(workspace_dir: Path) -> WorkspaceCommitResult:
-    """在跨进程排他锁下读取与磁盘一致的 (version, manifest_sha256, output_paths, node_id) 提交快照。"""
-    ws_root = _ensure_workspace_root_sync(workspace_dir)
-    with _workspace_exclusive_flock(ws_root):
-        meta = read_workspace_meta_sync(ws_root)
-        manifest_sha, output_paths = compute_workspace_manifest_sync(ws_root)
-        return WorkspaceCommitResult(
-            version=max(1, int(meta.get("version") or 0)),
-            manifest_sha256=manifest_sha,
-            output_paths=output_paths,
-            node_id=str(meta.get("node_id") or "") or current_sandbox_node_id(),
-        )
-
-
-def sync_workspace_meta_sync(
-    workspace_dir: Path,
-    *,
-    version: int,
-    node_id: str | None = None,
-    manifest_sha256: str = "",
-    output_paths: Sequence[str] | None = None,
-) -> None:
-    """将工作区元数据与账本已确认版本、节点归属及清单摘要同步落盘。"""
-    ws_root = _ensure_workspace_root_sync(workspace_dir)
-    with _workspace_exclusive_flock(ws_root):
-        existing = read_workspace_meta_sync(ws_root)
-        resolved_outputs = (
-            sorted({str(p) for p in output_paths if isinstance(p, str)})
-            if output_paths is not None
-            else list(existing.get("output_paths") or ())
-        )
-        _write_workspace_meta_sync(
-            ws_root,
-            {
-                "version": max(0, int(version)),
-                "node_id": node_id or current_sandbox_node_id(),
-                "manifest_sha256": str(manifest_sha256 or ""),
-                "output_paths": resolved_outputs,
-            },
-        )
-
-
 def _bump_workspace_meta_after_mutation(
     ws_root: Path,
     meta: Mapping[str, Any],
@@ -487,9 +423,7 @@ def _open_dir_nofollow(base_dir: Path, dir_parts: Sequence[str], *, create: bool
         for part in dir_parts:
             if create:
                 try:
-                    os.mkdir(part, 0o777, dir_fd=cur_fd)
-                    with suppress(PermissionError, OSError):
-                        os.chmod(part, 0o777, dir_fd=cur_fd)
+                    os.mkdir(part, 0o755, dir_fd=cur_fd)
                 except FileExistsError:
                     pass
             try:
@@ -1323,9 +1257,6 @@ class LocalPosixWorkspaceStorage:
         await asyncio.to_thread(_do)
 
 
-LocalWorkspaceStorageAdapter = LocalPosixWorkspaceStorage
-
-
 # ── 只读本地目录（/skills CAS 挂载卷）O_NOFOLLOW 辅助原语 ──
 
 
@@ -1372,639 +1303,18 @@ def open_local_skill_file_sync(
     return leaf_fd, resolved
 
 
-# ── Fork-from-Parent 与单一原子交付物合并路径 ──
-
-
-def _hash_fd_sync(fd: int) -> tuple[str, int]:
-    digest = hashlib.sha256()
-    total = 0
-    os.lseek(fd, 0, os.SEEK_SET)
-    while chunk := os.read(fd, _COPY_CHUNK_BYTES):
-        digest.update(chunk)
-        total += len(chunk)
-    return digest.hexdigest(), total
-
-
-def _copy_fd_with_reflink_sync(src_fd: int, dst_fd: int) -> tuple[str, int]:
-    try:
-        fcntl.ioctl(dst_fd, _FICLONE, src_fd)
-        return _hash_fd_sync(src_fd)
-    except OSError:
-        digest = hashlib.sha256()
-        total = 0
-        os.lseek(src_fd, 0, os.SEEK_SET)
-        while chunk := os.read(src_fd, _COPY_CHUNK_BYTES):
-            digest.update(chunk)
-            total += len(chunk)
-            view = memoryview(chunk)
-            written = 0
-            while written < len(view):
-                written += os.write(dst_fd, view[written:])
-        return digest.hexdigest(), total
-
-
-def _write_fork_manifest_sync(child_root: Path, manifest: dict[str, dict[str, int | str]]) -> None:
-    _write_json_atomic_fsync_sync(child_root, FORK_MANIFEST_FILENAME, manifest)
-
-
-def _load_fork_manifest_sync(child_root: Path) -> dict[str, dict[str, int | str]]:
-    manifest_path = child_root / FORK_MANIFEST_FILENAME
-    if not manifest_path.is_file() or manifest_path.is_symlink():
-        return {}
-    try:
-        raw = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return {k: v for k, v in raw.items() if isinstance(k, str) and isinstance(v, dict)} if isinstance(raw, dict) else {}
-
-
-async def fork_workspace_from_parent(
-    *,
-    parent_dir: Path,
-    child_dir: Path,
-    max_workspace_bytes: int = MAX_WORKSPACE_BYTES,
-    max_workspace_files: int = MAX_WORKSPACE_FILES,
-) -> dict[str, dict[str, int | str]]:
-    """以 O_NOFOLLOW 从父工作区执行 CoW/安全基线克隆并写入 .yp-fork-manifest.json（幂等）。"""
-
-    def _do() -> dict[str, dict[str, int | str]]:
-        child_root = _ensure_workspace_root_sync(child_dir)
-        manifest_file = child_root / FORK_MANIFEST_FILENAME
-        if manifest_file.is_file() and not manifest_file.is_symlink():
-            return _load_fork_manifest_sync(child_root)
-
-        manifest: dict[str, dict[str, int | str]] = {}
-        if parent_dir.is_symlink() or not parent_dir.is_dir():
-            _write_fork_manifest_sync(child_root, manifest)
-            return manifest
-
-        parent_root = parent_dir.resolve()
-        file_count = 0
-        total_bytes = 0
-        for rel, _, _ in _walk_regular_files_sync(parent_root):
-            try:
-                clean_rel = normalize_workspace_relpath(rel, allow_root=False, strip_prefix=False)
-                src_fd, _, src_st = _open_leaf_read_nofollow_sync(parent_root, clean_rel, root_label="workspace")
-            except (FileNotFoundError, ValueError, OSError):
-                continue
-            try:
-                file_count += 1
-                total_bytes += int(src_st.st_size)
-                if file_count > max_workspace_files or total_bytes > max_workspace_bytes:
-                    raise ValueError("父工作区基线克隆超出文件数量或容量上限")
-                parts = clean_rel.split("/")
-                dst_parent_fd = _open_dir_nofollow(child_root, parts[:-1], create=True)
-                try:
-                    tmp_name = f".yp-tmp-{uuid4().hex}"
-                    dst_fd = os.open(tmp_name, _WRITE_EXCL_FLAGS, 0o644, dir_fd=dst_parent_fd)
-                    try:
-                        sha256_hex, copied_bytes = _copy_fd_with_reflink_sync(src_fd, dst_fd)
-                        os.fchmod(dst_fd, 0o644)
-                        with suppress(OSError):
-                            os.utime(dst_fd, ns=(src_st.st_atime_ns, src_st.st_mtime_ns))
-                        dst_st = os.fstat(dst_fd)
-                        os.close(dst_fd)
-                        dst_fd = -1
-                        os.replace(tmp_name, parts[-1], src_dir_fd=dst_parent_fd, dst_dir_fd=dst_parent_fd)
-                        manifest[clean_rel] = {
-                            "size": copied_bytes,
-                            "mtime_ns": int(dst_st.st_mtime_ns),
-                            "sha256": sha256_hex,
-                        }
-                    except BaseException:
-                        if dst_fd >= 0:
-                            os.close(dst_fd)
-                        with suppress(OSError):
-                            os.unlink(tmp_name, dir_fd=dst_parent_fd)
-                        raise
-                finally:
-                    os.close(dst_parent_fd)
-            finally:
-                os.close(src_fd)
-
-        _write_fork_manifest_sync(child_root, manifest)
-        return manifest
-
-    return await asyncio.to_thread(_do)
-
-
-@dataclass(frozen=True, slots=True)
-class WorkspaceSyncResult:
-    merged_paths: list[str]
-    conflict_paths: list[tuple[str, str]]
-
-
-@dataclass(frozen=True, slots=True)
-class _StagedDeliverableFile:
-    rel_path: str
-    sha256: str
-    byte_size: int
-    staged_name: str
-    artifact_id: str = ""
-
-
-async def _stream_verified_deliverable_blob_to_staging(
-    blob: CommittedDeliverableBlob,
-    *,
-    staging_dir: Path,
-    staged_name: str,
-    max_bytes: int,
-    artifact_settings: ArtifactStorageSettings | None = None,
-) -> _StagedDeliverableFile:
-    """以 64KiB 有界内存块流式下载并增量核验 READY 交付物 SHA-256 与字节大小。"""
-    expected_size = int(blob.byte_size)
-    if expected_size <= 0 or expected_size > max_bytes:
-        raise BlobIntegrityError(f"交付物 {blob.source_path} 大小超出允许范围（{expected_size} B）")
-    stream = await open_blob_stream(
-        blob.storage_key,
-        chunk_size=_COPY_CHUNK_BYTES,
-        expected_sha256=blob.sha256,
-        expected_size=expected_size,
-        max_bytes=max_bytes,
-        settings=artifact_settings,
-    )
-    staged_path = staging_dir / staged_name
-    digest = hashlib.sha256()
-    total = 0
-    aclose = getattr(stream.chunks, "aclose", None)
-
-    def _open_staged():
-        return os.fdopen(os.open(str(staged_path), _WRITE_EXCL_FLAGS, 0o644), "wb")
-
-    out_stream = await asyncio.to_thread(_open_staged)
-    try:
-        async for chunk in stream.chunks:
-            if not chunk:
-                continue
-            total += len(chunk)
-            if total > max_bytes or total > expected_size:
-                raise BlobIntegrityError(f"交付物 {blob.source_path} 流式字节数超出预期")
-            digest.update(chunk)
-            await asyncio.to_thread(out_stream.write, chunk)
-        await asyncio.to_thread(out_stream.flush)
-    except BaseException:
-        with suppress(Exception):
-            await asyncio.to_thread(out_stream.close)
-        await asyncio.to_thread(staged_path.unlink, True)
-        raise
-    finally:
-        with suppress(Exception):
-            await asyncio.to_thread(out_stream.close)
-        if callable(aclose):
-            with suppress(Exception):
-                await aclose()
-    if total != expected_size or digest.hexdigest() != blob.sha256:
-        await asyncio.to_thread(staged_path.unlink, True)
-        raise BlobIntegrityError(f"交付物 {blob.source_path} 流式摘要与已提交 SHA-256 不一致")
-    return _StagedDeliverableFile(
-        rel_path=blob.source_path,
-        sha256=blob.sha256,
-        byte_size=total,
-        staged_name=staged_name,
-        artifact_id=blob.artifact_id,
-    )
-
-
-def _try_acquire_staging_dir_lock_nb(root_fd: int, staging_dir_name: str) -> tuple[bool, int | None]:
-    try:
-        dir_fd = os.open(staging_dir_name, _DIR_FLAGS, dir_fd=root_fd)
-    except OSError:
-        return False, None
-    try:
-        try:
-            lock_fd = os.open(MERGE_STAGING_LOCK_FILENAME, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o644, dir_fd=dir_fd)
-        except FileNotFoundError:
-            return True, None
-        except OSError:
-            return False, None
-    finally:
-        os.close(dir_fd)
-
-    try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return True, lock_fd
-    except OSError:
-        os.close(lock_fd)
-        return False, None
-
-
-def _sweep_stale_merge_staging_dirs_locked(
-    ws_root: Path,
-    *,
-    stale_seconds: float = MERGE_STALE_SECONDS,
-    now_ts: float | None = None,
-    exclude_name: str | None = None,
-) -> int:
-    cutoff = (now_ts if now_ts is not None else time.time()) - max(0.0, float(stale_seconds))
-    swept = 0
-    root_fd = os.open(os.fspath(ws_root), _DIR_FLAGS)
-    try:
-        with os.scandir(root_fd) as scan:
-            candidates = list(scan)
-        for item in candidates:
-            name = item.name
-            if name == exclude_name or not name.startswith(_MERGE_STAGING_PREFIXES):
-                continue
-            try:
-                st = os.lstat(name, dir_fd=root_fd)
-            except FileNotFoundError:
-                continue
-            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_mtime > cutoff:
-                continue
-            acquired, lock_fd = _try_acquire_staging_dir_lock_nb(root_fd, name)
-            if not acquired:
-                continue
-            try:
-                with suppress(OSError, ValueError):
-                    _remove_dir_recursive_nofollow_sync(root_fd, name)
-                    swept += 1
-            finally:
-                if lock_fd is not None:
-                    with suppress(OSError):
-                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
-                    with suppress(OSError):
-                        os.close(lock_fd)
-    finally:
-        os.close(root_fd)
-    return swept
-
-
-def sweep_stale_merge_staging_dirs_sync(
-    workspace_dir: Path,
-    *,
-    stale_seconds: float = MERGE_STALE_SECONDS,
-    now_ts: float | None = None,
-) -> int:
-    """在跨进程排他锁下清扫过期且未被活跃传输锁持有的遗留暂存目录。"""
-    if workspace_dir.is_symlink() or not workspace_dir.is_dir():
-        return 0
-    with _workspace_exclusive_flock(workspace_dir.resolve()):
-        return _sweep_stale_merge_staging_dirs_locked(
-            workspace_dir.resolve(),
-            stale_seconds=stale_seconds,
-            now_ts=now_ts,
-        )
-
-
-def _prepare_merge_staging_dir_sync(parent_dir: Path) -> tuple[Path, str, int]:
-    parent_root = _ensure_workspace_root_sync(parent_dir)
-    staging_name = f".yp-merge-staging-{uuid4().hex[:16]}"
-    with _workspace_exclusive_flock(parent_root):
-        _sweep_stale_merge_staging_dirs_locked(
-            parent_root,
-            stale_seconds=MERGE_STALE_SECONDS,
-            exclude_name=staging_name,
-        )
-        staging_fd = _open_dir_nofollow(parent_root, [staging_name], create=True)
-        lock_fd = -1
-        try:
-            lock_fd = os.open(
-                MERGE_STAGING_LOCK_FILENAME,
-                os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
-                0o644,
-                dir_fd=staging_fd,
-            )
-            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BaseException:
-            if lock_fd >= 0:
-                with suppress(OSError):
-                    os.close(lock_fd)
-            raise
-        finally:
-            os.close(staging_fd)
-    return parent_root / staging_name, staging_name, lock_fd
-
-
-def _cleanup_merge_staging_dir_sync(staging_dir: Path, lock_fd: int | None = None) -> None:
-    try:
-        if staging_dir.exists() and not staging_dir.is_symlink():
-            shutil.rmtree(staging_dir, ignore_errors=True)
-    finally:
-        if lock_fd is not None and lock_fd >= 0:
-            with suppress(OSError):
-                fcntl.flock(lock_fd, fcntl.LOCK_UN)
-            with suppress(OSError):
-                os.close(lock_fd)
-
-
-def _rollback_replaced_targets_sync(
-    parent_root: Path,
-    staging_fd: int,
-    applied_backups: Sequence[tuple[str, str | None]],
-) -> None:
-    """批次落盘或元数据写回失败时，在排他锁内按逆序回滚本次已替换文件。"""
-    for target_rel, backup_name in reversed(applied_backups):
-        parts = target_rel.split("/")
-        with suppress(OSError, ValueError):
-            dst_parent_fd = _open_dir_nofollow(parent_root, parts[:-1], create=False)
-            try:
-                if backup_name is not None:
-                    os.replace(backup_name, parts[-1], src_dir_fd=staging_fd, dst_dir_fd=dst_parent_fd)
-                else:
-                    with suppress(FileNotFoundError):
-                        os.unlink(parts[-1], dir_fd=dst_parent_fd)
-                _fsync_dir_sync(dst_parent_fd)
-            finally:
-                os.close(dst_parent_fd)
-
-
-async def _commit_staged_entries_to_parent_workspace(
-    *,
-    run_id: str,
-    parent_run_id: str | None,
-    parent_scope_key: str,
-    parent_dir: Path,
-    child_dir: Path | None,
-    staging_dir_name: str,
-    thread_id: str,
-    lock_registry: WorkspacePathLockRegistry,
-    manifest: dict[str, dict[str, int | str]],
-    staged_entries: Sequence[_StagedDeliverableFile],
-    skipped: Sequence[str],
-    artifact_ids: Sequence[str] = (),
-    conflict_policy: Literal["save_conflict_copy", "reject"] = "save_conflict_copy",
-    expected_parent_base_version: int | None = None,
-    expected_parent_ledger_version: int | None = None,
-    expected_parent_manifest_sha256: str | None = None,
-    max_workspace_bytes: int = MAX_WORKSPACE_BYTES,
-    max_workspace_files: int = MAX_WORKSPACE_FILES,
-) -> IsolatedWorkspaceCommitResult:
-    """在父工作区排他锁下执行篡改校验、三路冲突分类、配额检查与原子批量 os.replace（异常自动回滚）。"""
-    safe_tag = _CONFLICT_TAG_RE.sub("", thread_id)[:8] or "sub"
-    lock_paths = ["__workspace_commit__"]
-    for entry in staged_entries:
-        lock_paths.extend((entry.rel_path, f"output/conflict-{safe_tag}/{entry.rel_path}"))
-
-    updated_manifest = dict(manifest)
-
-    async with lock_registry.acquire_many(parent_scope_key, lock_paths):
-
-        def _commit_all() -> tuple[list[str], list[tuple[str, str]], int, str, bool]:
-            parent_root = _ensure_workspace_root_sync(parent_dir)
-            with _workspace_exclusive_flock(parent_root):
-                parent_meta = read_workspace_meta_sync(parent_root)
-                actual_version = _assert_expected_base_version(parent_meta, expected_parent_base_version)
-                current_files, current_manifest_sha, _ = _scan_workspace_files_and_manifest_sync(parent_root)
-
-                meta_manifest = str(parent_meta.get("manifest_sha256") or "").strip()
-                if meta_manifest and current_manifest_sha != meta_manifest:
-                    raise WorkspaceUnrecoverableError(
-                        f"合并前检测到父工作区磁盘内容与元数据清单不一致（期望={meta_manifest[:12]}，实际={current_manifest_sha[:12]}），拒绝写入"
-                    )
-                if (
-                    expected_parent_manifest_sha256
-                    and expected_parent_ledger_version is not None
-                    and actual_version == int(expected_parent_ledger_version)
-                    and current_manifest_sha != expected_parent_manifest_sha256
-                ):
-                    raise WorkspaceUnrecoverableError(
-                        f"合并前检测到父工作区磁盘内容与租约清单不一致（期望={expected_parent_manifest_sha256[:12]}，实际={current_manifest_sha[:12]}），拒绝写入"
-                    )
-
-                planned: list[tuple[bool, _StagedDeliverableFile, str, tuple[str, int] | None]] = []
-                detected_conflicts: list[str] = []
-                for entry in staged_entries:
-                    rel = entry.rel_path
-                    conflict_rel = f"output/conflict-{safe_tag}/{rel}"
-                    parent_existing = current_files.get(rel)
-                    base_entry = manifest.get(rel)
-                    if parent_existing is None or parent_existing[0] == entry.sha256:
-                        planned.append((True, entry, rel, parent_existing))
-                    elif rel.startswith("output/") and base_entry is not None and base_entry.get("sha256") == parent_existing[0]:
-                        planned.append((True, entry, rel, parent_existing))
-                    else:
-                        detected_conflicts.append(rel)
-                        planned.append((False, entry, conflict_rel, current_files.get(conflict_rel)))
-
-                if detected_conflicts and conflict_policy == "reject":
-                    raise WorkspaceOutputConflictError(
-                        f"隔离子工作区提交检测到 {len(detected_conflicts)} 个写写冲突：{', '.join(detected_conflicts[:5])}",
-                        conflict_paths=detected_conflicts,
-                    )
-
-                cur_files = len(current_files)
-                cur_bytes = sum(size for _, size in current_files.values())
-                net_add_files = 0
-                net_add_bytes = 0
-                for _is_clean, entry, _target_rel, target_existing in planned:
-                    if target_existing is None:
-                        net_add_files += 1
-                        net_add_bytes += entry.byte_size
-                    elif target_existing[0] != entry.sha256:
-                        net_add_bytes += entry.byte_size - int(target_existing[1])
-                if cur_files + net_add_files > max_workspace_files:
-                    raise WorkspaceQuotaExceededError(f"工作区文件总数超过上限（{max_workspace_files}）")
-                if cur_bytes + net_add_bytes > max_workspace_bytes:
-                    raise WorkspaceQuotaExceededError(f"工作区总容量超过上限（{max_workspace_bytes} B）")
-
-                staging_fd = _open_dir_nofollow(parent_root, [staging_dir_name], create=False)
-                merged: list[str] = []
-                conflicts: list[tuple[str, str]] = []
-                applied_backups: list[tuple[str, str | None]] = []
-                mutated = False
-                try:
-                    for idx, (is_clean, entry, target_rel, target_existing) in enumerate(planned):
-                        if target_existing is None or target_existing[0] != entry.sha256:
-                            parts = target_rel.split("/")
-                            dst_parent_fd = _open_dir_nofollow(parent_root, parts[:-1], create=True)
-                            backup_name: str | None = None
-                            try:
-                                if target_existing is not None:
-                                    backup_name = f"bak-{idx:04d}-{uuid4().hex[:8]}"
-                                    os.replace(parts[-1], backup_name, src_dir_fd=dst_parent_fd, dst_dir_fd=staging_fd)
-                                try:
-                                    os.replace(entry.staged_name, parts[-1], src_dir_fd=staging_fd, dst_dir_fd=dst_parent_fd)
-                                except BaseException:
-                                    if backup_name is not None:
-                                        with suppress(OSError):
-                                            os.replace(backup_name, parts[-1], src_dir_fd=staging_fd, dst_dir_fd=dst_parent_fd)
-                                    raise
-                                applied_backups.append((target_rel, backup_name))
-                                mutated = True
-                                _fsync_dir_sync(dst_parent_fd)
-                            finally:
-                                os.close(dst_parent_fd)
-                        if is_clean:
-                            merged.append(target_rel)
-                            updated_manifest[entry.rel_path] = {"size": entry.byte_size, "mtime_ns": 0, "sha256": entry.sha256}
-                        else:
-                            conflicts.append((entry.rel_path, target_rel))
-                            logger.warning(
-                                "隔离子代理工作区提交检测到写写冲突，已另存冲突副本 parent_scope={} src={} conflict={}",
-                                parent_scope_key,
-                                entry.rel_path,
-                                target_rel,
-                            )
-
-                    manifest_sha, output_paths = compute_workspace_manifest_sync(parent_root)
-                    next_version = (actual_version + 1) if mutated else actual_version
-                    if mutated:
-                        _write_workspace_meta_sync(
-                            parent_root,
-                            {
-                                "version": next_version,
-                                "node_id": parent_meta.get("node_id") or current_sandbox_node_id(),
-                                "manifest_sha256": manifest_sha,
-                                "output_paths": list(output_paths),
-                            },
-                        )
-                    return merged, conflicts, next_version, manifest_sha, mutated
-                except BaseException:
-                    if applied_backups:
-                        _rollback_replaced_targets_sync(parent_root, staging_fd, applied_backups)
-                    raise
-                finally:
-                    os.close(staging_fd)
-
-        merged_paths, conflict_paths, parent_ver, parent_manifest, did_mutate = await asyncio.to_thread(_commit_all)
-
-    if did_mutate and merged_paths and child_dir is not None and child_dir.is_dir() and not child_dir.is_symlink():
-        with suppress(OSError):
-            await asyncio.to_thread(_write_fork_manifest_sync, child_dir.resolve(), updated_manifest)
-
-    return IsolatedWorkspaceCommitResult(
-        run_id=run_id,
-        parent_run_id=parent_run_id,
-        committed_paths=tuple(merged_paths),
-        conflict_paths=tuple(conflict_paths),
-        skipped_paths=tuple(sorted(set(skipped))),
-        parent_version=parent_ver,
-        parent_manifest_sha256=parent_manifest,
-        committed=bool(did_mutate and (merged_paths or conflict_paths)),
-        artifact_ids=tuple(artifact_ids),
-        merge_status="merged",
-    )
-
-
-async def commit_deliverable_blobs_to_parent_workspace(
-    *,
-    run_id: str,
-    parent_run_id: str | None,
-    parent_scope_key: str,
-    parent_dir: Path,
-    child_dir: Path | None,
-    thread_id: str,
-    lock_registry: WorkspacePathLockRegistry,
-    deliverables: Sequence[CommittedDeliverableBlob],
-    skipped_paths: Sequence[str] = (),
-    conflict_policy: Literal["save_conflict_copy", "reject"] = "save_conflict_copy",
-    expected_parent_base_version: int | None = None,
-    expected_parent_ledger_version: int | None = None,
-    expected_parent_manifest_sha256: str | None = None,
-    max_workspace_bytes: int = MAX_WORKSPACE_BYTES,
-    max_workspace_files: int = MAX_WORKSPACE_FILES,
-    artifact_settings: ArtifactStorageSettings | None = None,
-) -> IsolatedWorkspaceCommitResult:
-    """以不可变 READY Artifact 对象存储为唯一内容真相源，流式核验 SHA-256 后原子落盘至父工作区。
-
-    幂等性与状态机由数据库 WorkspaceMergeIntent 唯一承载（不再维护磁盘 JSON WAL 或环形回执）。
-    """
-    skipped = list(skipped_paths)
-    normalized_blobs: list[CommittedDeliverableBlob] = []
-    seen_rels: set[str] = set()
-    batch_total_bytes = 0
-    for blob in deliverables:
-        try:
-            clean_rel = normalize_workspace_relpath(blob.source_path, allow_root=False, strip_prefix=True)
-        except ValueError:
-            skipped.append(blob.source_path)
-            continue
-        if clean_rel in seen_rels:
-            continue
-        seen_rels.add(clean_rel)
-        expected_size = int(blob.byte_size)
-        if expected_size <= 0 or expected_size > max_workspace_bytes:
-            raise BlobIntegrityError(f"交付物 {clean_rel} 大小超出允许范围（{expected_size} B）")
-        batch_total_bytes += expected_size
-        normalized_blobs.append(
-            CommittedDeliverableBlob(
-                artifact_id=blob.artifact_id,
-                source_path=clean_rel,
-                storage_key=blob.storage_key,
-                sha256=blob.sha256,
-                byte_size=expected_size,
-            )
-        )
-
-    if len(normalized_blobs) > max_workspace_files:
-        raise WorkspaceQuotaExceededError(f"单批交付文件数量超过工作区文件数上限（{max_workspace_files}）")
-    if batch_total_bytes > max_workspace_bytes:
-        raise WorkspaceQuotaExceededError(f"单批交付总大小超过工作区容量上限（{max_workspace_bytes} B）")
-    if not normalized_blobs:
-        return IsolatedWorkspaceCommitResult(
-            run_id=run_id,
-            parent_run_id=parent_run_id,
-            committed_paths=(),
-            conflict_paths=(),
-            skipped_paths=tuple(sorted(set(skipped))),
-            committed=False,
-            artifact_ids=(),
-            merge_status="merged",
-        )
-
-    manifest: dict[str, dict[str, int | str]] = {}
-    if child_dir is not None and child_dir.is_dir() and not child_dir.is_symlink():
-        manifest = await asyncio.to_thread(_load_fork_manifest_sync, child_dir.resolve())
-
-    staging_dir, staging_dir_name, staging_lock_fd = await asyncio.to_thread(_prepare_merge_staging_dir_sync, parent_dir)
-    try:
-        staged_entries: list[_StagedDeliverableFile] = []
-        committed_artifact_ids: list[str] = []
-        for idx, blob in enumerate(normalized_blobs, start=1):
-            staged_entry = await _stream_verified_deliverable_blob_to_staging(
-                blob,
-                staging_dir=staging_dir,
-                staged_name=f"blob-{idx:04d}-{uuid4().hex[:8]}.part",
-                max_bytes=max_workspace_bytes,
-                artifact_settings=artifact_settings,
-            )
-            staged_entries.append(staged_entry)
-            committed_artifact_ids.append(blob.artifact_id)
-
-        return await _commit_staged_entries_to_parent_workspace(
-            run_id=run_id,
-            parent_run_id=parent_run_id,
-            parent_scope_key=parent_scope_key,
-            parent_dir=parent_dir,
-            child_dir=child_dir,
-            staging_dir_name=staging_dir_name,
-            thread_id=thread_id,
-            lock_registry=lock_registry,
-            manifest=manifest,
-            staged_entries=staged_entries,
-            skipped=skipped,
-            artifact_ids=committed_artifact_ids,
-            conflict_policy=conflict_policy,
-            expected_parent_base_version=expected_parent_base_version,
-            expected_parent_ledger_version=expected_parent_ledger_version,
-            expected_parent_manifest_sha256=expected_parent_manifest_sha256,
-            max_workspace_bytes=max_workspace_bytes,
-            max_workspace_files=max_workspace_files,
-        )
-    finally:
-        await asyncio.to_thread(_cleanup_merge_staging_dir_sync, staging_dir, staging_lock_fd)
-
 
 __all__ = [
-    "FORK_MANIFEST_FILENAME",
-    "MERGE_STAGING_LOCK_FILENAME",
     "MERGE_STALE_SECONDS",
     "WORKSPACE_LOCK_FILENAME",
     "WORKSPACE_META_FILENAME",
     "LocalPosixWorkspaceStorage",
-    "LocalWorkspaceStorageAdapter",
     "StorageRoot",
     "WorkspacePathLockRegistry",
     "WorkspaceStorage",
-    "WorkspaceSyncResult",
-    "commit_deliverable_blobs_to_parent_workspace",
     "compute_workspace_manifest_sync",
-    "fork_workspace_from_parent",
     "list_local_skill_dir_sync",
     "open_local_skill_file_sync",
-    "read_workspace_commit_snapshot_sync",
     "read_workspace_meta_sync",
     "stat_local_skill_entry_sync",
-    "sweep_stale_merge_staging_dirs_sync",
-    "sync_workspace_meta_sync",
 ]

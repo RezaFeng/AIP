@@ -37,12 +37,9 @@ x-server: &server
     WORKER_LOG_STDOUT: "true"
     SANDBOX_STORAGE_DIR: /var/cache/y-point-sandbox
     SANDBOX_SKILL_CACHE_VOLUME: ${SANDBOX_SKILL_CACHE_VOLUME:-y-point-skill-cache}
-    SANDBOX_WORKSPACE_VOLUME: ${SANDBOX_WORKSPACE_VOLUME:-y-point-workspaces}
-    SANDBOX_WORKSPACE_DIR: /var/lib/y-point-workspaces
   # 仅挂载跨副本有意共享的持久化资产卷；/tmp 运行与健康命名空间由各服务以独立 tmpfs 隔离
   volumes:
     - skill-cache:/var/cache/y-point-sandbox
-    - workspace-volumes:/var/lib/y-point-workspaces
   read_only: true
   cap_drop: [ ALL ]
   security_opt: [ no-new-privileges:true ]
@@ -164,7 +161,6 @@ services:
     command: [ uvicorn, app.main:app, --host, 0.0.0.0, --port, "8000", --workers, "1", --proxy-headers, --forwarded-allow-ips, "*", --no-access-log, --timeout-graceful-shutdown, "60" ]
     volumes:
       - skill-cache:/var/cache/y-point-sandbox
-      - workspace-volumes:/var/lib/y-point-workspaces
     # 每容器独立临时目录（非 root 10001:10001 可写，大小有界），避免多副本共享 /tmp 互相覆盖
     tmpfs:
       - /tmp:rw,nosuid,nodev,size=256m,mode=1777
@@ -200,11 +196,8 @@ services:
       WORKER_RUNTIME_DIR: /tmp/yp-worker-runtime
       SANDBOX_STORAGE_DIR: /var/cache/y-point-sandbox
       SANDBOX_SKILL_CACHE_VOLUME: ${SANDBOX_SKILL_CACHE_VOLUME:-y-point-skill-cache}
-      SANDBOX_WORKSPACE_VOLUME: ${SANDBOX_WORKSPACE_VOLUME:-y-point-workspaces}
-      SANDBOX_WORKSPACE_DIR: /var/lib/y-point-workspaces
     volumes:
       - skill-cache:/var/cache/y-point-sandbox
-      - workspace-volumes:/var/lib/y-point-workspaces
     # 每 Worker 副本独立 tmpfs：隔离健康文件、就绪标记与临时文件，支持多副本扩容与滚动重启
     tmpfs:
       - /tmp:rw,nosuid,nodev,size=512m,mode=1777
@@ -283,7 +276,7 @@ networks:
 
 # 卷用途清单：
 # - postgres-data / redis-data / rustfs-data / phoenix-data：基础有状态数据卷
-# - skill-cache / workspace-volumes：API、Worker 与沙箱间有意共享的只读 Skill 缓存与工作区卷
+# - skill-cache：API、Worker 与沙箱间有意共享的只读 Skill 缓存卷（工作区统一走 S3 快照）
 # - /tmp：不再使用共享命名卷，改为各容器独立 tmpfs 挂载
 volumes:
   postgres-data:
@@ -291,6 +284,4 @@ volumes:
   rustfs-data:
   skill-cache:
     name: ${SANDBOX_SKILL_CACHE_VOLUME:-y-point-skill-cache}
-  workspace-volumes:
-    name: ${SANDBOX_WORKSPACE_VOLUME:-y-point-workspaces}
   phoenix-data:

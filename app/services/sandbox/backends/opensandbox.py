@@ -6,7 +6,6 @@ from contextlib import aclosing, suppress
 from datetime import timedelta
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import shlex
@@ -16,8 +15,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from loguru import logger
-from opensandbox import Sandbox
-from opensandbox._async_pool_store import InMemoryAsyncPoolStateStore
+from opensandbox import InMemoryAsyncPoolStateStore, Sandbox
 from opensandbox.async_redis_pool_store import AsyncRedisPoolStateStore
 from opensandbox.config import ConnectionConfig
 from opensandbox.exceptions import SandboxApiException, SandboxException
@@ -25,8 +23,8 @@ from opensandbox.manager import SandboxManager
 from opensandbox.models.execd import (
     Execution,
     ExecutionHandlers,
+    OutputMessage,
     RunCommandOpts,
-    _format_output_messages,
 )
 from opensandbox.models.filesystem import DirectoryListEntry, SearchEntry, WriteEntry
 from opensandbox.models.sandboxes import PVC, NetworkPolicy, SandboxFilter, Volume
@@ -59,7 +57,6 @@ from app.services.sandbox.mounts import (
     SandboxFileEntry,
     SandboxSkillMount,
     current_deployment_id,
-    scope_workspace_subpath,
     truncate_text,
     validate_input_filename,
     validate_mount_plan_against_capabilities,
@@ -99,9 +96,22 @@ def _sanitize_metadata_label(value: str) -> str:
     return f"{prefix}-{suffix}" if prefix else f"scope-{suffix}"
 
 
+def _join_output_messages(messages: Sequence[OutputMessage]) -> str:
+    parts: list[str] = []
+    last_char = ""
+    for message in messages:
+        text = message.text
+        if text and last_char and last_char not in "\r\n" and text[0] not in "\r\n":
+            parts.append("\n")
+        parts.append(text)
+        if text:
+            last_char = text[-1]
+    return "".join(parts).replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
+
+
 def _format_execution_streams(execution: Execution) -> tuple[int, str, str]:
     stdout_parts: list[str] = []
-    stdout_text = _format_output_messages(execution.logs.stdout, preserve_fragments=False)
+    stdout_text = _join_output_messages(execution.logs.stdout)
     if stdout_text:
         stdout_parts.append(stdout_text)
     for res in execution.result:
@@ -109,7 +119,7 @@ def _format_execution_streams(execution: Execution) -> tuple[int, str, str]:
             stdout_parts.append(str(res.text).rstrip("\n"))
 
     stderr_parts: list[str] = []
-    stderr_text = _format_output_messages(execution.logs.stderr, preserve_fragments=False)
+    stderr_text = _join_output_messages(execution.logs.stderr)
     if stderr_text:
         stderr_parts.append(stderr_text)
 
@@ -233,7 +243,6 @@ class OpenSandboxComputeInstance:
         self,
         sandbox: Sandbox,
         *,
-        workspace_dir: Path | None = None,
         max_workspace_bytes: int = MAX_WORKSPACE_BYTES,
         max_workspace_files: int = MAX_WORKSPACE_FILES,
         workspace_readonly: bool = False,
@@ -243,7 +252,6 @@ class OpenSandboxComputeInstance:
     ) -> None:
         self._sandbox = sandbox
         self.instance_id: str = str(sandbox.id)
-        self._workspace_dir: Path | None = workspace_dir
         self._max_workspace_bytes = max(1, int(max_workspace_bytes))
         self._max_workspace_files = max(1, int(max_workspace_files))
         self._workspace_readonly = workspace_readonly
@@ -378,7 +386,7 @@ class OpenSandboxComputeInstance:
             raise ValueError(f"不支持的计算执行语言：{request.language}")
 
         duration_ms = max(1, int((time.perf_counter() - started) * 1000))
-        if self._workspace_readonly and self._workspace_dir is None and self._sealed_workspace_manifest is not None:
+        if self._workspace_readonly and self._sealed_workspace_manifest is not None:
             if await self._compute_readonly_workspace_manifest() != self._sealed_workspace_manifest:
                 await self.destroy()
                 raise SandboxConfigurationError("检测到无卷只读 /workspace 权限或内容被篡改，已销毁沙箱并拒绝继续执行")
@@ -451,7 +459,7 @@ class OpenSandboxComputeInstance:
             network_deny=self._network_deny,
             provisioning_generation=ident.generation if ident is not None else None,
             creation_marker=ident.creation_marker if ident is not None else None,
-            has_persistent_workspace=self._workspace_dir is not None,
+            has_persistent_workspace=False,
             cpus=proven_cpus,
             memory_mib=proven_mem,
             skill_mount_hashes=proven_skills,
@@ -468,19 +476,19 @@ class OpenSandboxComputeInstance:
 
 
 class _OpenSandboxRemoteWorkspaceStorage:
-    """无共享宿主机卷模式下的私有远端文件传输适配器（仅实现 WorkspaceStorage，不对计算实例或工具层暴露容器文件方法）。"""
+    """无卷模式下的私有远端文件传输适配器（仅实现 WorkspaceStorage，不对计算实例或工具层暴露容器文件方法）。"""
+
+    workspace_dir: Path | None = None
 
     def __init__(
         self,
         sandbox: Sandbox,
         *,
-        workspace_dir: Path | None = None,
         max_workspace_bytes: int = MAX_WORKSPACE_BYTES,
         max_workspace_files: int = MAX_WORKSPACE_FILES,
         workspace_readonly: bool = False,
     ) -> None:
         self._sandbox = sandbox
-        self.workspace_dir: Path | None = workspace_dir
         self._max_workspace_bytes = max(1, int(max_workspace_bytes))
         self._max_workspace_files = max(1, int(max_workspace_files))
         self._workspace_readonly = workspace_readonly
@@ -1015,8 +1023,6 @@ class OpenSandboxBackend:
         return InMemoryAsyncPoolStateStore(), True
 
     async def _ensure_pool(self, *, image: str, cpus: float, memory_mib: int) -> SandboxPoolAsync | None:
-        if self.supports_persistent_workspace_volumes:
-            return None
         if self._settings.warm_pool_max_idle <= 0 or not self._primary_pool_image or image != self._primary_pool_image:
             return None
         key = (image, str(cpus), f"{memory_mib}Mi")
@@ -1062,10 +1068,6 @@ class OpenSandboxBackend:
         return bool(self._settings.skill_cache_volume.strip())
 
     @property
-    def supports_persistent_workspace_volumes(self) -> bool:
-        return bool(self._settings.workspace_volume.strip() and self._settings.workspace_dir.strip())
-
-    @property
     def capabilities(self) -> BackendCapabilities:
         return BackendCapabilities(
             backend_name=self.backend_name,
@@ -1073,41 +1075,11 @@ class OpenSandboxBackend:
             supports_readonly_input=True,
             supports_network_deny=self._supports_network_deny,
             supports_native_skill_mounts=self.supports_native_skill_mounts,
-            supports_persistent_workspace_volumes=self.supports_persistent_workspace_volumes,
+            supports_persistent_workspace_volumes=False,
             supports_background_commands=True,
             supports_pid_isolation=True,
             supports_resource_limits=True,
             supports_mount_plan=True,
-        )
-
-    def resolve_workspace_host_dir(self, scope_key: str) -> Path | None:
-        if not self.supports_persistent_workspace_volumes:
-            return None
-        return Path(self._settings.workspace_dir.strip()).expanduser() / scope_workspace_subpath(scope_key)
-
-    def _prepare_workspace_host_dir(self, scope_key: str, *, read_only: bool = False) -> tuple[Path, str]:
-        sub_path = scope_workspace_subpath(scope_key)
-        root = Path(self._settings.workspace_dir.strip()).expanduser()
-        root.mkdir(parents=True, exist_ok=True)
-        ws_dir = root / sub_path
-        ws_dir.mkdir(parents=True, exist_ok=True)
-        if not read_only:
-            with suppress(PermissionError):
-                os.chmod(ws_dir, 0o777)
-            output_dir = ws_dir / "output"
-            output_dir.mkdir(parents=True, exist_ok=True)
-            with suppress(PermissionError):
-                os.chmod(output_dir, 0o777)
-        return ws_dir, sub_path
-
-    def _build_workspace_volume(self, sub_path: str, *, read_only: bool = False) -> Volume:
-        claim_name = self._settings.workspace_volume.strip()
-        return Volume(
-            name="workspace",
-            pvc=PVC(claim_name=claim_name, create_if_not_exists=False),
-            sub_path=sub_path,
-            mount_path="/workspace",
-            read_only=read_only,
         )
 
     def _build_skill_volumes(self, skill_mounts: Sequence[SandboxSkillMount]) -> list[Volume]:
@@ -1141,7 +1113,6 @@ class OpenSandboxBackend:
         eff_readonly = mount_plan.workspace_mount.read_only
         eff_network_deny = mount_plan.network_deny
         eff_skill_mounts: Sequence[SandboxSkillMount] = mount_plan.skill_mounts
-        eff_source_scope = mount_plan.workspace_source_scope_key or mount_plan.scope_key
         eff_spec = mount_plan.resource_spec
         eff_max_bytes = mount_plan.limits.max_workspace_bytes
         eff_max_files = mount_plan.limits.max_workspace_files
@@ -1153,16 +1124,7 @@ class OpenSandboxBackend:
             eff_spec.profile == "standard"
             and eff_network_deny == self._settings.enable_network_deny_policy
         )
-        volumes: list[Volume] = []
-        ws_dir: Path | None = None
-        if self.supports_persistent_workspace_volumes:
-            ws_dir, ws_sub_path = await asyncio.to_thread(
-                self._prepare_workspace_host_dir,
-                eff_source_scope,
-                read_only=eff_readonly,
-            )
-            volumes.append(self._build_workspace_volume(ws_sub_path, read_only=eff_readonly))
-        volumes.extend(self._build_skill_volumes(eff_skill_mounts))
+        volumes = self._build_skill_volumes(eff_skill_mounts)
         pool = (
             await self._ensure_pool(
                 image=self._settings.image,
@@ -1215,22 +1177,15 @@ class OpenSandboxBackend:
                         metadata=remote_meta,
                         connection_config=self._connection_config,
                     )
-            skip_dirs = bool(
-                ws_dir is not None
-                and self._primary_pool_image
-                and self._settings.image.strip() == self._primary_pool_image
-            )
-            if not skip_dirs:
-                dirs_to_create = [
+            await sandbox.files.create_directories(
+                [
+                    WriteEntry(path="/workspace", mode=755),
                     WriteEntry(path="/input", mode=555),
                     WriteEntry(path="/skills", mode=555),
                 ]
-                if ws_dir is None:
-                    dirs_to_create.insert(0, WriteEntry(path="/workspace", mode=755))
-                await sandbox.files.create_directories(dirs_to_create)
+            )
             return OpenSandboxComputeInstance(
                 sandbox,
-                workspace_dir=ws_dir,
                 max_workspace_bytes=eff_max_bytes,
                 max_workspace_files=eff_max_files,
                 workspace_readonly=eff_readonly,
@@ -1269,18 +1224,8 @@ class OpenSandboxBackend:
             eff_max_files = (
                 mount_plan.limits.max_workspace_files if mount_plan is not None else self._settings.workspace_max_files
             )
-            ws_dir: Path | None = None
-            if self.supports_persistent_workspace_volumes:
-                ws_scope = (
-                    (mount_plan.workspace_source_scope_key or mount_plan.scope_key)
-                    if mount_plan is not None
-                    else (provisioned_contract.scope_key if provisioned_contract is not None else None)
-                )
-                if ws_scope:
-                    ws_dir = self.resolve_workspace_host_dir(ws_scope)
             return OpenSandboxComputeInstance(
                 sandbox,
-                workspace_dir=ws_dir,
                 max_workspace_bytes=eff_max_bytes,
                 max_workspace_files=eff_max_files,
                 workspace_readonly=eff_readonly,
@@ -1300,16 +1245,11 @@ class OpenSandboxBackend:
         lock_registry: WorkspacePathLockRegistry | None = None,
     ) -> WorkspaceStorage:
         """为 OpenSandboxComputeInstance 返回后端私有存储适配器（不向 ComputeInstance 暴露文件方法）。"""
-        del lock_registry
+        del scope_key, lock_registry
         if not isinstance(instance, OpenSandboxComputeInstance):
             raise TypeError(f"期望 OpenSandboxComputeInstance，收到 {type(instance).__name__}")
-        ws_dir = instance._workspace_dir
-        if ws_dir is None and scope_key and self.supports_persistent_workspace_volumes:
-            ws_dir = self.resolve_workspace_host_dir(scope_key)
-            instance._workspace_dir = ws_dir
         return _OpenSandboxRemoteWorkspaceStorage(
             instance._sandbox,
-            workspace_dir=ws_dir,
             max_workspace_bytes=instance._max_workspace_bytes,
             max_workspace_files=instance._max_workspace_files,
             workspace_readonly=instance._workspace_readonly,

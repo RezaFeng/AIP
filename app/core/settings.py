@@ -61,8 +61,6 @@ class CodeSandboxSettings:
     enable_network_deny_policy: bool = False
     storage_dir: str = ".run-private/tool-sandbox"
     skill_cache_volume: str = ""
-    workspace_volume: str = ""
-    workspace_dir: str = ""
     workspace_max_bytes: int = 1024 * 1024 * 1024
     workspace_max_files: int = 5000
     resource_grace_seconds: int = 300

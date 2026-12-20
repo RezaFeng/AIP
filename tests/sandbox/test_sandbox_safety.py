@@ -5,7 +5,6 @@ from pathlib import Path
 import json
 import shutil
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 from pydantic_ai.workspaces import AuthorityWorkspace, ReadOnlyWorkspace, WorkspaceReadOnlyError, WorkspaceTimeoutError
 from pydantic_ai_harness import FileSystem, Shell
@@ -32,7 +31,6 @@ from app.services.sandbox.mounts import (
     normalize_skill_relpath,
     normalize_workspace_relpath,
     resolve_mount_plan,
-    scope_workspace_subpath,
 )
 from app.services.sandbox.backends.opensandbox import OpenSandboxBackend
 from app.services.sandbox.lifecycle import (
@@ -456,13 +454,11 @@ async def test_bwrap_readonly_execute_python_enforces_physical_ro_workspace_and_
     if _probe_bwrap_mode(shutil.which("bwrap")) != "full":
         pytest.skip("bwrap full namespace isolation unavailable in current environment")
 
-    ws_root = tmp_path / "ws-root"
     settings = AppSettings(
         code_sandbox=CodeSandboxSettings(
             enabled=True,
             backend="bwrap",
             storage_dir=str(tmp_path / "sbx"),
-            workspace_dir=str(ws_root),
         ),
         run=RunRuntimeSettings(redis_enabled=False),
     )
@@ -499,14 +495,14 @@ async def test_bwrap_readonly_execute_python_enforces_physical_ro_workspace_and_
             )
             db.add_all([parent_run, ro_run])
 
-        parent_scope = resolve_sandbox_scope(parent_run)
-        parent_ws_dir = ws_root / scope_workspace_subpath(parent_scope.scope_key)
-        parent_ws_dir.mkdir(parents=True, exist_ok=True)
-        (parent_ws_dir / "data.txt").write_text("hello-readonly", encoding="utf-8")
-
         backend = LocalBwrapBackend(settings.code_sandbox)
         manager = SandboxSessionManager(backend=backend, settings=settings)
         try:
+            parent_handle = await manager.acquire_for_run(env.sessions, parent_run, settings, hydrate=False)
+            await parent_handle.storage.write_bytes("data.txt", b"hello-readonly")
+            parent_ws_dir = parent_handle.storage.workspace_dir
+            assert isinstance(parent_ws_dir, Path)
+
             ctx = ToolContext(
                 env.sessions,
                 ro_run.id,
@@ -563,36 +559,38 @@ async def test_bwrap_readonly_execute_python_enforces_physical_ro_workspace_and_
             assert not (parent_ws_dir / "hack2.txt").exists()
             assert (parent_ws_dir / "data.txt").read_text(encoding="utf-8") == "hello-readonly"
 
-            # 4) 零容器 FileSystem 存储读仍指向父工作区
+            # 4) 只读模式经父工作区快照隔离克隆，仍可读 data.txt 且父工作区完好
             ws_backend = SandboxWorkspaceBackend(manager=manager, sessions=env.sessions, run=ro_run, settings=settings)
-            assert ws_backend.local_workspace_dir == parent_ws_dir
             assert await ws_backend.read_bytes("/workspace/data.txt") == b"hello-readonly"
         finally:
             await manager.close_run(ro_run.id)
+            await manager.close_run(parent_run.id)
             await manager.aclose()
 
 
 @pytest.mark.anyio
-async def test_opensandbox_readonly_workspace_mounts_ro_volume_and_blocks_writes(
-    tmp_path: Path,
+async def test_opensandbox_readonly_workspace_mounts_no_pvc_and_blocks_writes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """OpenSandbox 卷模式下 workspace_readonly=True 必须以 read_only=True 挂载源作用域卷、不创建 output 子目录且拒绝写操作。"""
-    ws_root = tmp_path / "os-ws-root"
+    """OpenSandbox 无卷模式下 workspace_readonly=True 不挂载持久卷、创建 755/555 基础目录且拒绝写操作。"""
     settings = CodeSandboxSettings(
         enabled=True,
         backend="opensandbox",
         service_url="http://127.0.0.1:8080",
-        workspace_volume="ypoint-ws-pvc",
-        workspace_dir=str(ws_root),
         warm_pool_max_idle=0,
     )
     backend = OpenSandboxBackend(settings)
     captured: dict[str, object] = {}
+    created_dirs: dict[str, int] = {}
+
+    class _FakeFiles:
+        async def create_directories(self, entries: list[object]) -> None:
+            for e in entries:
+                created_dirs[str(e.path)] = int(e.mode)
 
     class _FakeSandbox:
         id = "os-ro-1"
-        files = SimpleNamespace(create_directories=AsyncMock())
+        files = _FakeFiles()
 
         async def kill(self) -> None:
             return None
@@ -617,13 +615,9 @@ async def test_opensandbox_readonly_workspace_mounts_ro_volume_and_blocks_writes
     )
     inst = await backend.provision(ro_plan, ttl_seconds=300)
     storage = backend.open_workspace_storage(inst)
-    vols = captured["volumes"]
-    assert isinstance(vols, list) and len(vols) == 1
-    assert vols[0].mount_path == "/workspace"
-    assert vols[0].read_only is True
-    assert vols[0].sub_path == scope_workspace_subpath(source_scope)
-    assert storage.workspace_dir == ws_root / scope_workspace_subpath(source_scope)
-    assert not (storage.workspace_dir / "output").exists()
+    assert captured["volumes"] is None
+    assert created_dirs == {"/workspace": 755, "/input": 555, "/skills": 555}
+    assert storage.workspace_dir is None
 
     with pytest.raises(PermissionError):
         await storage.write_bytes("a.txt", b"x")

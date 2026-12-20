@@ -35,7 +35,6 @@ from app.services.artifacts.blob import write_bytes_blob
 from app.services.artifacts.codecs import ArtifactQuotaExceededError
 from app.services.artifacts.store import (
     save_deliverable_text,
-    save_inbox_overflow_artifact,
     stage_generated_artifact,
     stage_immutable_package_artifact,
 )
@@ -301,7 +300,6 @@ async def test_p1_9_bwrap_capabilities_connect_hydration_and_rlimits(
     cs = CodeSandboxSettings(
         backend="bwrap",
         storage_dir=str(tmp_path / "bwrap-store"),
-        workspace_dir=str(ws_root),
         enable_network_deny_policy=True,
     )
     backend1 = LocalBwrapBackend(cs, allow_unsafe_fallback=True)
@@ -326,11 +324,6 @@ async def test_p1_9_bwrap_capabilities_connect_hydration_and_rlimits(
         skill_mounts=(skill_mount,),
         backend_capabilities=backend1.capabilities,
     )
-    # 预先创建只读源目录使 has_persistent_workspace=True
-    src_dir = backend1.resolve_workspace_host_dir("t1:u1:session:s99")
-    assert src_dir is not None
-    src_dir.mkdir(parents=True, exist_ok=True)
-
     inst1 = await backend1.provision(plan, ttl_seconds=300)
     cmd, _ = inst1._wrap_command(["/bin/true"], cwd_inside="/workspace")
     tmpfs_idx = cmd.index("--tmpfs")
@@ -354,7 +347,7 @@ async def test_p1_9_bwrap_capabilities_connect_hydration_and_rlimits(
     assert resource.RLIMIT_NOFILE in recorded_rlimits
     assert resource.RLIMIT_CPU in recorded_rlimits
 
-    # 3) 新建 backend2 模拟进程重启，connect 必须按 provisioned_contract + mount_plan 恢复全部只读/技能/持久卷状态
+    # 3) 新建 backend2 模拟进程重启，connect 必须按 provisioned_contract + mount_plan 恢复全部只读/技能状态
     contract = ProvisionedSandboxContract.from_mount_plan(
         tenant_id=1,
         owner_id=1,
@@ -376,11 +369,11 @@ async def test_p1_9_bwrap_capabilities_connect_hydration_and_rlimits(
     status = await reconnected.inspect()
     assert status.workspace_readonly is True
     assert status.network_deny is True
-    assert status.has_persistent_workspace is True
+    assert status.has_persistent_workspace is False
     cmd2, _ = reconnected._wrap_command(["/bin/true"], cwd_inside="/workspace")
     assert "--ro-bind" in cmd2
     assert "/skills/alpha" in cmd2
-    assert str(src_dir) in cmd2
+    assert str(inst1._state.workspace_dir) in cmd2
 
 
 # ---------------------------------------------------------------------------
@@ -607,7 +600,6 @@ async def test_p1_9_opensandbox_input_and_readonly_workspace_hardening(
     )
     ro_inst = OpenSandboxComputeInstance(
         ro_remote,  # type: ignore[arg-type]
-        workspace_dir=None,
         workspace_readonly=True,
         network_deny=True,
     )
@@ -636,8 +628,6 @@ async def test_p1_10_non_volume_zero_container_readonly_and_merge_intent_closure
     cs = CodeSandboxSettings(
         backend="opensandbox",
         service_url="http://127.0.0.1:18090",
-        workspace_dir="",
-        workspace_volume="",
         enable_network_deny_policy=False,
     )
     settings = AppSettings(artifact=art_settings, code_sandbox=cs)
@@ -879,7 +869,6 @@ async def test_p1_11_shared_to_isolated_tightening_and_move_output_tracking(tmp_
     cs = CodeSandboxSettings(
         backend="bwrap",
         storage_dir=str(tmp_path / "bwrap-store"),
-        workspace_dir=str(ws_root),
         enable_network_deny_policy=False,
     )
     settings = AppSettings(artifact=ArtifactStorageSettings(), code_sandbox=cs)
@@ -1202,7 +1191,7 @@ async def test_p1_13_p2_7_artifact_s3_upload_outside_quota_lock_and_dead_code_re
             orphan_key = uploaded_keys[-1]
             assert orphan_key in deleted_keys
 
-        # 2c) save_deliverable_text 与 save_inbox_overflow_artifact：write_bytes_blob 必须先于 _lock_owner_quota
+        # 2c) save_deliverable_text：write_bytes_blob 必须先于 _lock_owner_quota
         run = await _create_claimed_run(sessions)
         events.clear()
         async with sessions.begin() as db:
@@ -1212,18 +1201,6 @@ async def test_p1_13_p2_7_artifact_s3_upload_outside_quota_lock_and_dead_code_re
                 owner_id=1,
                 filename="deliv.md",
                 text="deliverable content",
-                settings=art_settings,
-            )
-        assert events.index("write_bytes_blob") < events.index("_lock_owner_quota")
-
-        events.clear()
-        async with sessions.begin() as db:
-            await save_inbox_overflow_artifact(
-                db,
-                event_id="ev-overflow-1",
-                owner_id=1,
-                text="overflow content",
-                run_id=run.id,
                 settings=art_settings,
             )
         assert events.index("write_bytes_blob") < events.index("_lock_owner_quota")

@@ -9,7 +9,6 @@ import json
 import os
 from pathlib import Path
 import shutil
-import time
 
 from PIL import Image
 import pytest
@@ -27,7 +26,6 @@ from app.models.agent import AgentConfig
 from app.models.artifact import Artifact
 from app.models.auth import Admin
 from app.models.run import AgentMessageAttachment, AgentRunMessage
-from app.models.sandbox import SandboxLease
 from app.models.session import AgentSession
 from app.services.artifacts.blob import write_bytes_blob
 from app.services.artifacts.codecs import generated_max_bytes
@@ -47,11 +45,9 @@ from app.services.sandbox.mounts import (
     resolve_mount_plan,
     scope_workspace_subpath,
 )
-from app.services.sandbox.backends.opensandbox import OpenSandboxBackend, _OpenSandboxRemoteWorkspaceStorage
+from app.services.sandbox.backends.opensandbox import _OpenSandboxRemoteWorkspaceStorage
 from app.services.sandbox.lifecycle import (
     SandboxSessionManager,
-    hibernate_expired_sandboxes,
-    prune_local_tool_directories,
 )
 from app.services.sandbox.workspace import SandboxWorkspaceBackend, SandboxWorkspaceCapability, wrap_run_workspace
 from app.services.tools.bindings import make_worker_tool_resolver
@@ -67,65 +63,6 @@ from tests.support.artifacts import StaticCodeSandbox
 from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls, extract_tool_returns, invoke_tool
 from tests.support.sandbox import InMemorySandboxFiles
 from tests.support.v2 import TestUserSpec, create_test_sqlite_engine, seed_model, v2_test_env
-
-
-@pytest.mark.anyio
-async def test_opensandbox_persistent_workspace_volume_mount_and_skip_workspace_mkdir(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """配置 workspace_volume + workspace_dir 后，挂载 RW /workspace 卷且跳过对 /workspace 的 create_directories。"""
-    captured_create: dict[str, object] = {}
-    created_dirs: list[str] = []
-
-    class _FakeFiles:
-        async def create_directories(self, entries: list[object]) -> None:
-            created_dirs.extend(str(getattr(e, "path", "")) for e in entries)
-
-    class _FakeSandbox:
-        id = "sbx-pws-1"
-        files = _FakeFiles()
-
-    async def _fake_create(*args: object, **kwargs: object) -> _FakeSandbox:
-        del args
-        captured_create.update(kwargs)
-        return _FakeSandbox()
-
-    monkeypatch.setattr("app.services.sandbox.backends.opensandbox.Sandbox.create", _fake_create)
-    ws_root = tmp_path / "workspaces"
-    backend = OpenSandboxBackend(
-        CodeSandboxSettings(
-            backend="opensandbox",
-            service_url="http://sandbox:8090",
-            workspace_volume="y-point-workspaces",
-            workspace_dir=str(ws_root),
-        )
-    )
-    assert backend.supports_persistent_workspace_volumes is True
-
-    scope_key = "t1:u1:session:abc-123"
-    cs = CodeSandboxSettings(
-        backend="opensandbox",
-        service_url="http://sandbox:8090",
-        workspace_volume="y-point-workspaces",
-        workspace_dir=str(ws_root),
-    )
-    plan = resolve_mount_plan(tenant_id=1, scope_key=scope_key, workspace_mode="shared", settings=cs, backend_capabilities=backend.capabilities)
-    inst = await backend.provision(plan, ttl_seconds=600)
-    storage = backend.open_workspace_storage(inst)
-    expected_sub = scope_workspace_subpath(scope_key)
-    assert storage.workspace_dir == ws_root / expected_sub
-    assert (ws_root / expected_sub / "output").is_dir()
-
-    volumes = captured_create.get("volumes")
-    assert isinstance(volumes, list) and len(volumes) == 1
-    ws_vol = volumes[0]
-    assert ws_vol.mount_path == "/workspace"
-    assert ws_vol.read_only is False
-    assert ws_vol.sub_path == expected_sub
-    assert ws_vol.pvc is not None and ws_vol.pvc.claim_name == "y-point-workspaces"
-    # 主镜像已预固化 /workspace、/input、/skills，挂载持久卷时完全跳过冗余 create_directories HTTP 往返
-    assert created_dirs == []
 
 
 class _PersistentVolumeFakeStorage(InMemorySandboxFiles):
@@ -214,7 +151,7 @@ class _PersistentVolumeFakeBackend:
         self.created.append((inst, storage))
         return inst
 
-    async def connect(self, instance_id: str) -> _PersistentVolumeFakeInstance | None:
+    async def connect(self, instance_id: str, **_kw: object) -> _PersistentVolumeFakeInstance | None:
         inst = self.instances.get(instance_id)
         return None if (inst is None or inst.destroyed) else inst
 
@@ -228,81 +165,11 @@ class _PersistentVolumeFakeBackend:
 
 
 @pytest.mark.anyio
-async def test_persistent_workspace_hibernate_zero_tar_and_orphan_gc(tmp_path: Path) -> None:
-    """持久化工作区卷模式下休眠零 tar 导出；GC 保护 ACTIVE/HIBERNATED 会话目录，清理孤儿 ws-* 目录。"""
-    engine = create_test_sqlite_engine(tmp_path / "pws_gc.db")
-    sessions = async_sessionmaker(engine, expire_on_commit=False)
-    async with sessions.begin() as db:
-        db.add(Admin(id=1, username="tester", password="x", role="admin"))
-        db.add(AgentConfig(id=1, owner_id=1, name="agent", default_model_id=1))
-        db.add(AgentSession(id="s-pws", owner_id=1, agent_id=1, thread_id="t-pws", title="pws"))
-
-    ws_root = tmp_path / "workspaces"
-    settings = AppSettings(
-        artifact=ArtifactStorageSettings(),
-        code_sandbox=CodeSandboxSettings(
-            backend="opensandbox",
-            service_url="http://sandbox:8090",
-            workspace_volume="y-point-workspaces",
-            workspace_dir=str(ws_root),
-            idle_ttl_seconds=60,
-            resource_grace_seconds=60,
-            storage_dir=str(tmp_path / "sandbox-cache"),
-        ),
-    )
-    backend = _PersistentVolumeFakeBackend(ws_root)
-    manager = SandboxSessionManager(backend=backend, settings=settings)
-    try:
-        async with sessions.begin() as db:
-            run = await create_run(
-                db, 1, input_text="hi", agent_id=1, session_id="s-pws", thread_id="t-pws",
-                agent_config_version=1, agent_system_prompt="", agent_temperature=Decimal("1"), agent_max_output_tokens=1024,
-            )
-            claimed = await claim_run(db, run.id)
-        handle = await manager.acquire_for_run(sessions, claimed, settings)
-        assert handle.storage.workspace_dir is not None
-
-        # 将租约置为已过期且非忙碌（标记 run 完成）以触发休眠
-        async with sessions.begin() as db:
-            from datetime import timedelta
-            from app.models.base import shanghai_now
-            from app.models.run import AgentRun
-            from app.core.enums.run import RunState
-
-            run_row = await db.get(AgentRun, claimed.id)
-            assert run_row is not None
-            run_row.state = RunState.COMPLETED
-            lease_row = await db.get(SandboxLease, handle.lease_id)
-            assert lease_row is not None
-            lease_row.idle_expires_at = shanghai_now(naive=True) - timedelta(seconds=10)
-
-        hib = await hibernate_expired_sandboxes(sessions, backend=backend, settings=settings)
-        assert hib["hibernated"] == 1
-        assert backend.created[0][0].destroyed is True
-        assert backend.created[0][1].export_tar_calls == 0
-
-        # 创建超时孤儿工作区目录，验证 GC 保护 HIBERNATED 目录并清理孤儿目录
-        orphan_dir = ws_root / ("ws-" + "f" * 32)
-        orphan_dir.mkdir(parents=True, exist_ok=True)
-        old_ts = time.time() - 3600
-        os.utime(orphan_dir, (old_ts, old_ts))
-        os.utime(handle.storage.workspace_dir, (old_ts, old_ts))
-
-        gc = await prune_local_tool_directories(sessions, settings=settings.code_sandbox)
-        assert gc["directories"] == 1
-        assert handle.storage.workspace_dir.exists()
-        assert not orphan_dir.exists()
-    finally:
-        await manager.aclose()
-        await engine.dispose()
-
-
-@pytest.mark.anyio
 async def test_streaming_deliverable_over_10mib_and_skipped_out_reporting(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """持久化卷模式下流式发布 >10 MiB 交付物零内存加载，超限文件通过 skipped_out 明确暴露。"""
+    """无卷模式下流式发布 >10 MiB 交付物零内存加载，超限文件通过 skipped_out 明确暴露。"""
     uploaded_paths: list[tuple[str, Path]] = []
 
     async def _fake_store_blob(key: str, path: Path, *, namespace: str = "", settings=None) -> None:
@@ -325,8 +192,6 @@ async def test_streaming_deliverable_over_10mib_and_skipped_out_reporting(
         code_sandbox=CodeSandboxSettings(
             backend="opensandbox",
             service_url="http://sandbox:8090",
-            workspace_volume="y-point-workspaces",
-            workspace_dir=str(ws_root),
         ),
     )
     backend = _PersistentVolumeFakeBackend(ws_root)
@@ -370,8 +235,6 @@ async def test_streaming_deliverable_over_10mib_and_skipped_out_reporting(
         assert published[0]["filename"] == "big.csv"
         assert published[0]["byte_size"] == len(big_csv_bytes)
         assert len(uploaded_paths) == 1
-        assert uploaded_paths[0][1] == (ws_dir / "output" / "big.csv").resolve()
-        assert (ws_dir / "output" / "big.csv").exists()
         assert len(skipped) == 1
         assert skipped[0]["filename"] == "huge.csv"
         assert "12 MiB" in str(skipped[0]["reason"])

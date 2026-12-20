@@ -34,7 +34,6 @@ from app.services.sandbox.mounts import (
     SandboxConfigurationError,
     SandboxSkillMount,
     remove_tree,
-    scope_workspace_subpath,
     truncate_text,
     validate_mount_plan_against_capabilities,
     validate_sandbox_relpath,
@@ -155,7 +154,6 @@ class _BwrapMountState:
     max_workspace_bytes: int
     max_workspace_files: int
     max_open_files: int
-    has_persistent_workspace: bool
     max_processes: int = _CHILD_MAX_NPROC
     tmp_max_bytes: int = _DEFAULT_TMP_MAX_BYTES
     mount_plan: MountPlan | None = None
@@ -182,12 +180,9 @@ class LocalBwrapComputeInstance:
         self._active_procs: dict[str, asyncio.subprocess.Process] = {}
         self._destroyed = False
 
-        dirs_to_create: list[Path] = [state.inputs_dir, state.skills_dir, state.ctrl_dir]
-        if state.workspace_readonly:
-            if not state.has_persistent_workspace:
-                dirs_to_create.append(state.workspace_dir)
-        else:
-            dirs_to_create.extend((state.workspace_dir, state.workspace_dir / "output"))
+        dirs_to_create: list[Path] = [state.inputs_dir, state.skills_dir, state.ctrl_dir, state.workspace_dir]
+        if not state.workspace_readonly:
+            dirs_to_create.append(state.workspace_dir / "output")
         for d in dirs_to_create:
             d.mkdir(mode=0o755, parents=True, exist_ok=True)
 
@@ -375,7 +370,7 @@ class LocalBwrapComputeInstance:
             network_deny=self._state.network_deny,
             provisioning_generation=ident.generation if ident is not None else None,
             creation_marker=ident.creation_marker if ident is not None else None,
-            has_persistent_workspace=self._state.has_persistent_workspace,
+            has_persistent_workspace=False,
             cpus=proven_cpus,
             memory_mib=proven_mem,
             skill_mount_hashes=proven_skills,
@@ -414,10 +409,6 @@ class LocalBwrapBackend:
             )
         return self._bwrap_mode
 
-    @property
-    def supports_persistent_workspace_volumes(self) -> bool:
-        return bool(self._settings.workspace_dir.strip())
-
     def _capabilities_for_mode(self, mode: str | None) -> BackendCapabilities:
         full_ns = mode == "full"
         if mode is None:
@@ -428,7 +419,7 @@ class LocalBwrapBackend:
             supports_readonly_input=True,
             supports_network_deny=full_ns,
             supports_native_skill_mounts=True,
-            supports_persistent_workspace_volumes=self.supports_persistent_workspace_volumes,
+            supports_persistent_workspace_volumes=False,
             supports_background_commands=False,
             supports_pid_isolation=full_ns,
             supports_resource_limits=False,
@@ -438,11 +429,6 @@ class LocalBwrapBackend:
     @property
     def capabilities(self) -> BackendCapabilities:
         return self._capabilities_for_mode(self._bwrap_mode)
-
-    def resolve_workspace_host_dir(self, scope_key: str) -> Path | None:
-        if not self.supports_persistent_workspace_volumes:
-            return None
-        return Path(self._settings.workspace_dir.strip()).expanduser() / scope_workspace_subpath(scope_key)
 
     def _base_root(self) -> Path:
         root = resolve_sandbox_root(self._settings.storage_dir) / "bwrap-instances"
@@ -462,7 +448,6 @@ class LocalBwrapBackend:
         eff_readonly = mount_plan.workspace_mount.read_only
         eff_network_deny = mount_plan.network_deny
         eff_skill_mounts: Sequence[SandboxSkillMount] = mount_plan.skill_mounts
-        eff_source_scope = mount_plan.workspace_source_scope_key or mount_plan.scope_key
         eff_max_bytes = mount_plan.limits.max_workspace_bytes
         eff_max_files = mount_plan.limits.max_workspace_files
         eff_max_nofile = mount_plan.limits.max_open_files
@@ -470,20 +455,13 @@ class LocalBwrapBackend:
         eff_tmp_max_bytes = mount_plan.limits.tmp_max_bytes
 
         sid = f"bwrap-{uuid4().hex}"
-        persistent_ws_dir = self.resolve_workspace_host_dir(eff_source_scope)
 
         def _create_sync() -> LocalBwrapComputeInstance:
             root_dir = self._base_root() / sid
-            effective_ws_dir = persistent_ws_dir
-            has_persistent = effective_ws_dir is not None
-            if eff_readonly and effective_ws_dir is not None and not effective_ws_dir.exists():
-                effective_ws_dir = None
-                has_persistent = False
-            ws_dir = effective_ws_dir if effective_ws_dir is not None else (root_dir / "workspace")
             state = _BwrapMountState(
                 scope_key=mount_plan.scope_key,
                 root_dir=root_dir,
-                workspace_dir=ws_dir,
+                workspace_dir=root_dir / "workspace",
                 inputs_dir=root_dir / "input",
                 skills_dir=root_dir / "skills",
                 ctrl_dir=root_dir / "ctrl",
@@ -493,7 +471,6 @@ class LocalBwrapBackend:
                 max_workspace_bytes=eff_max_bytes,
                 max_workspace_files=eff_max_files,
                 max_open_files=eff_max_nofile,
-                has_persistent_workspace=has_persistent,
                 max_processes=eff_max_nproc,
                 tmp_max_bytes=eff_tmp_max_bytes,
                 mount_plan=mount_plan,
@@ -540,11 +517,6 @@ class LocalBwrapBackend:
             if provisioned_contract is not None
             else (mount_plan.scope_key if mount_plan is not None else instance_id)
         )
-        eff_source_scope = (
-            (mount_plan.workspace_source_scope_key or mount_plan.scope_key)
-            if mount_plan is not None
-            else (provisioned_contract.scope_key if provisioned_contract is not None else None)
-        )
         eff_skill_mounts = (
             {mount.name: mount.host_dir.resolve() for mount in mount_plan.skill_mounts}
             if mount_plan is not None
@@ -563,22 +535,15 @@ class LocalBwrapBackend:
             if mount_plan is not None
             else min(max(64 * 1024 * 1024, int(eff_max_bytes)), 1024 * 1024 * 1024)
         )
-        persistent_ws_dir = self.resolve_workspace_host_dir(eff_source_scope) if eff_source_scope else None
 
         def _connect_sync() -> LocalBwrapComputeInstance | None:
             base = self._base_root().resolve()
             candidate = base / instance_id
             if candidate.is_dir() and not candidate.is_symlink() and candidate.resolve().is_relative_to(base):
-                effective_ws_dir = persistent_ws_dir
-                has_persistent = effective_ws_dir is not None
-                if eff_readonly and effective_ws_dir is not None and not effective_ws_dir.exists():
-                    effective_ws_dir = None
-                    has_persistent = False
-                ws_dir = effective_ws_dir if effective_ws_dir is not None else (candidate / "workspace")
                 state = _BwrapMountState(
                     scope_key=eff_scope_key,
                     root_dir=candidate,
-                    workspace_dir=ws_dir,
+                    workspace_dir=candidate / "workspace",
                     inputs_dir=candidate / "input",
                     skills_dir=candidate / "skills",
                     ctrl_dir=candidate / "ctrl",
@@ -588,7 +553,6 @@ class LocalBwrapBackend:
                     max_workspace_bytes=eff_max_bytes,
                     max_workspace_files=eff_max_files,
                     max_open_files=eff_max_nofile,
-                    has_persistent_workspace=has_persistent,
                     max_processes=eff_max_nproc,
                     tmp_max_bytes=eff_tmp_max_bytes,
                     mount_plan=mount_plan if provisioned_contract is not None else None,
@@ -618,16 +582,9 @@ class LocalBwrapBackend:
         if not isinstance(instance, LocalBwrapComputeInstance):
             raise TypeError(f"期望 LocalBwrapComputeInstance，收到 {type(instance).__name__}")
         state = instance._state
-        ws_dir = state.workspace_dir
-        if scope_key and self.supports_persistent_workspace_volumes and not state.has_persistent_workspace:
-            resolved_ws = self.resolve_workspace_host_dir(scope_key)
-            if resolved_ws is not None and (not state.workspace_readonly or resolved_ws.exists()):
-                ws_dir = resolved_ws
-                state.workspace_dir = resolved_ws
-                state.has_persistent_workspace = True
         return LocalPosixWorkspaceStorage(
             scope_key=scope_key or state.scope_key,
-            workspace_dir=ws_dir,
+            workspace_dir=state.workspace_dir,
             inputs_dir=state.inputs_dir,
             skills_dir=state.skills_dir,
             skill_mounts=state.skill_mounts,

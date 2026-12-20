@@ -120,7 +120,6 @@ async def test_bwrap_and_opensandbox_five_action_compute_parity(
     bwrap_cs = CodeSandboxSettings(
         backend="bwrap",
         storage_dir=str(tmp_path / "bwrap-store"),
-        workspace_dir=str(tmp_path / "bwrap-ws"),
         enable_network_deny_policy=False,
     )
     bwrap_backend = LocalBwrapBackend(bwrap_cs, allow_unsafe_fallback=True)
@@ -320,7 +319,6 @@ async def test_close_run_never_implicitly_syncs_and_explicit_commit_validates_ma
         code_sandbox=CodeSandboxSettings(
             backend="bwrap",
             storage_dir=str(tmp_path / "bwrap-store"),
-            workspace_dir=str(ws_root),
             enable_network_deny_policy=False,
         ),
     )
