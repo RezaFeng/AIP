@@ -8,7 +8,6 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-import json
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -26,17 +25,17 @@ from pydantic_ai.usage import RequestUsage
 import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from app.core.concurrency import RootUsageBudgetTracker
+from app.core.concurrency import RootBudgetSnapshot
 from app.core.enums.common import UserRole
 from app.core.enums.model import ModelCallRole
 from app.core.enums.run import RunExecutionMode, RunState, ToolActionState
 from app.core.enums.tool import RecoveryPolicy, ToolEffect
 from app.core.settings import AppSettings, RunRuntimeSettings
 from app.models.auth import Admin
-from app.models.run import AgentRun
 from app.models.session import AgentSession
 from app.services.harness.state import HarnessState
 from app.services.runtime.attempts import (
+    mark_root_model_call_unknown,
     attempt_from_run,
     claim_run,
     load_root_budget_tracker,
@@ -60,177 +59,6 @@ from app.services.tools.invocation import (
 from tests.support.v2 import create_test_sqlite_engine
 
 _MAX_SERIALIZED_BYTES = 24 * 1024
-
-
-def test_a2_repro_10k_sequential_ops_stay_under_24kib_and_idempotent() -> None:
-    """Issue #39 复现与基准：100 / 1,000 / 10,000 次顺序模型调用与步骤结算后，序列化体积必须始终 < 24 KiB 且严格幂等。"""
-    for count in (100, 1_000, 10_000):
-        tracker = RootUsageBudgetTracker(
-            max_total_actions=count * 2,
-            max_model_calls=count * 2,
-            max_total_tokens=count * 500,
-        )
-        run_id = "run-long-horizon-0001"
-        attempt = "1:deadbeefcafe0001"
-        for i in range(1, count + 1):
-            model_op = f"model:primary:{run_id}:{attempt}:{i}"
-            step_op = f"step:{run_id}:{attempt}:{i}"
-            ok, reason = tracker.reserve_model_call(
-                model_op,
-                calls=1,
-                reserve_tokens=200,
-                run_id=run_id,
-                role=ModelCallRole.PRIMARY.value,
-            )
-            assert (ok, reason) == (True, None)
-            tracker.settle_model_usage(model_op, model_calls=1, total_tokens=150, role=ModelCallRole.PRIMARY.value)
-            tracker.settle_step(step_op, steps=1)
-
-        payload = tracker.to_dict()
-        raw_bytes = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
-        assert raw_bytes < _MAX_SERIALIZED_BYTES, f"count={count} serialized to {raw_bytes} bytes (>= 24 KiB)"
-        assert tracker.settled_model_calls == count
-        assert tracker.settled_total_tokens == count * 150
-        assert tracker.settled_steps == count
-        assert tracker.settled_model_calls_by_role[ModelCallRole.PRIMARY.value] == count
-        assert tracker.settled_tokens_by_role[ModelCallRole.PRIMARY.value] == count * 150
-        assert tracker.in_flight_model_ops == {}
-        assert tracker.in_flight_reserved_tokens == 0
-
-        # 序列化往返后，重放首/中/尾任意历史 op 必须严格幂等（零重复计费）
-        restored = RootUsageBudgetTracker.from_dict(payload)
-        for probe in (1, max(1, count // 2), count):
-            restored.settle_model_usage(
-                f"model:primary:{run_id}:{attempt}:{probe}",
-                model_calls=1,
-                total_tokens=150,
-                role=ModelCallRole.PRIMARY.value,
-            )
-            restored.settle_step(f"step:{run_id}:{attempt}:{probe}", steps=1)
-        assert restored.settled_model_calls == count
-        assert restored.settled_total_tokens == count * 150
-        assert restored.settled_steps == count
-
-
-def test_a2_non_sequential_10k_ops_and_many_streams_stay_under_24kib() -> None:
-    """10,000 次非顺序 UUID 动作 + 120 个多子代理历史流结算后，体积仍必须 < 24 KiB 且精确守恒标量总计。"""
-    tracker = RootUsageBudgetTracker(max_total_actions=50_000, max_model_calls=50_000, max_total_tokens=50_000_000)
-
-    # 1) 10,000 条非顺序 UUID 工具/子代理动作
-    for i in range(10_000):
-        prefix = "subagent" if i % 10 == 0 else "tool_action"
-        action_id = f"{prefix}:{uuid4()}"
-        assert tracker.reserve(action_id, 1, run_id=f"r-{i % 16}") is True
-        tracker.settle(action_id, actual_units=1, unknown=False)
-
-    # 2) 120 个不同子代理尝试流，每个流 25 次调用 + 25 步
-    for s in range(120):
-        rid = f"sub-run-{s:04d}-{uuid4().hex[:8]}"
-        for seq in range(1, 26):
-            op_id = f"model:subagent:{rid}:1:tok{s}:{seq}"
-            tracker.reserve_model_call(op_id, calls=1, reserve_tokens=50, run_id=rid, role=ModelCallRole.SUBAGENT.value)
-            tracker.settle_model_usage(op_id, model_calls=1, total_tokens=40, role=ModelCallRole.SUBAGENT.value)
-            tracker.settle_step(f"step:{rid}:1:tok{s}:{seq}", steps=1)
-
-    # 保留 1 个活跃在途流，验证裁剪旧流时不会破坏活跃流
-    active_op = "model:primary:active-run:2:live:1"
-    assert tracker.reserve_model_call(active_op, calls=1, reserve_tokens=100, run_id="active-run") == (True, None)
-
-    payload = tracker.to_dict()
-    raw_bytes = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
-    assert raw_bytes < _MAX_SERIALIZED_BYTES, f"mixed 10k ops serialized to {raw_bytes} bytes (>= 24 KiB)"
-    assert tracker.settled_actions == 10_000
-    assert tracker.settled_subagent_spawns == 1_000
-    assert tracker.settled_tool_actions == 9_000
-    assert tracker.settled_model_calls == 120 * 25
-    assert tracker.settled_total_tokens == 120 * 25 * 40
-    assert tracker.settled_steps == 120 * 25
-    assert tracker.in_flight_model_ops == {
-        active_op: {"calls": 1, "reserved_tokens": 100, "run_id": "active-run"}
-    }
-
-    roundtrip = RootUsageBudgetTracker.from_dict(payload)
-    assert roundtrip.settled_actions == 10_000
-    assert roundtrip.settled_subagent_spawns == 1_000
-    assert roundtrip.settled_tool_actions == 9_000
-    assert roundtrip.settled_model_calls == 120 * 25
-    assert roundtrip.settled_total_tokens == 120 * 25 * 40
-    assert roundtrip.settled_steps == 120 * 25
-    assert roundtrip.in_flight_model_ops == tracker.in_flight_model_ops
-
-
-def test_a2_out_of_order_watermarks_and_legacy_v2_snapshot_backward_compatibility() -> None:
-    """验证乱序到达的顺序操作最终折叠为连续水位线，且旧版 v2 快照可 100% 无损反序列化并自动压缩。"""
-    tracker = RootUsageBudgetTracker(max_total_actions=100, max_model_calls=100, max_total_tokens=100_000)
-    # 乱序结算 seq 3, 1, 4, 2 -> 最终水位线应归并为 4 且近期缓冲清空
-    for seq in (3, 1, 4, 2):
-        op_id = f"model:primary:r-ooo:1:tok:{seq}"
-        tracker.settle_model_usage(op_id, model_calls=1, total_tokens=100, role=ModelCallRole.PRIMARY.value)
-        tracker.settle_step(f"step:r-ooo:1:tok:{seq}", steps=1)
-
-    assert tracker.settled_model_calls == 4
-    assert tracker.settled_total_tokens == 400
-    assert tracker.settled_steps == 4
-    assert tracker.recent_settled_ops == []
-
-    # 重放所有 seq 1..4 严格幂等
-    for seq in (1, 2, 3, 4):
-        tracker.settle_model_usage(f"model:primary:r-ooo:1:tok:{seq}", model_calls=1, total_tokens=100)
-        tracker.settle_step(f"step:r-ooo:1:tok:{seq}", steps=1)
-    assert tracker.settled_model_calls == 4
-    assert tracker.settled_total_tokens == 400
-    assert tracker.settled_steps == 4
-
-    # 标准 v4 序列化往返（不含已下线 v2 settled_*_by_op 历史字典），保留计数器、在途预留与顺序水位线幂等
-    v4_snapshot: dict[str, Any] = {
-        "v": 4,
-        "max_total_actions": 50,
-        "settled_actions": 3,
-        "settled_subagent_spawns": 1,
-        "reserved_by_action": {"tool_action:act-live": 1},
-        "unknown_pending_by_action": {"tool_action:act-unk": 1},
-        "action_run_ids": {"tool_action:act-live": "r1", "tool_action:act-unk": "r1"},
-        "max_model_calls": 20,
-        "settled_model_calls": 2,
-        "settled_model_calls_by_role": {"primary": 2},
-        "reserved_model_calls_by_op": {"model:primary:r1:1:tok:3": 1},
-        "max_total_tokens": 10_000,
-        "settled_total_tokens": 500,
-        "settled_tokens_by_role": {"primary": 500},
-        "reserved_tokens_by_op": {"model:primary:r1:1:tok:3": 300},
-        "model_op_run_ids": {"model:primary:r1:1:tok:3": "r1"},
-        "model_op_roles": {"model:primary:r1:1:tok:3": "primary"},
-        "in_flight_model_ops": {
-            "model:primary:r1:1:tok:3": {"calls": 1, "reserved_tokens": 300, "run_id": "r1"}
-        },
-        "settled_steps": 2,
-        "settled_stream_watermarks": {
-            "mc:model:r1:1:tok": 2,
-            "mt:model:r1:1:tok": 2,
-            "st:step:r1:1:tok": 2,
-        },
-        "recent_settled_ops": ["ac:subagent:child-1", "ac:tool_action:act-1", "ac:tool_action:act-2"],
-    }
-    migrated = RootUsageBudgetTracker.from_dict(v4_snapshot)
-    assert migrated.settled_actions == 3
-    assert migrated.settled_subagent_spawns == 1
-    assert migrated.settled_tool_actions == 2
-    assert migrated.settled_model_calls == 2
-    assert migrated.settled_total_tokens == 500
-    assert migrated.settled_steps == 2
-    assert migrated.in_flight_model_ops == {
-        "model:primary:r1:1:tok:3": {"calls": 1, "reserved_tokens": 300, "run_id": "r1"}
-    }
-    # 重复结算旧快照里的已结项严格幂等
-    migrated.settle("subagent:child-1", actual_units=1)
-    migrated.settle("tool_action:act-1", actual_units=1)
-    migrated.settle_model_usage("model:primary:r1:1:tok:1", model_calls=1, total_tokens=200)
-    migrated.settle_step("step:r1:1:tok:2", steps=1)
-    assert migrated.settled_actions == 3
-    assert migrated.settled_subagent_spawns == 1
-    assert migrated.settled_model_calls == 2
-    assert migrated.settled_total_tokens == 500
-    assert migrated.settled_steps == 2
 
 
 @pytest.mark.anyio
@@ -290,8 +118,6 @@ async def test_a2_evicted_tool_action_uses_db_fallback_for_late_idempotency(tmp_
             mid = await load_root_budget_tracker(db, run_id=root_id)
             assert mid is not None
             assert mid.settled_actions == 601
-            assert mid.compacted_settled_ops_count > 0
-            assert len(json.dumps(mid.to_dict()).encode("utf-8")) < _MAX_SERIALIZED_BYTES
 
         # 迟到重复结算 first_action_id：虽然已不在 512 环内，但 DB RunToolAction 已终态，绝不得重复累加！
         async with sessions.begin() as db:
@@ -456,7 +282,7 @@ async def test_a2_distinguish_not_sent_vs_billed_vs_stream_interrupted_unknown_a
             assert tr_pre is not None
             assert tr_pre.settled_model_calls == 0
             assert tr_pre.settled_total_tokens == 0
-            assert tr_pre.in_flight_model_ops == {}
+            assert tr_pre.reserved_model_calls_by_op == {}
             assert tr_pre.unknown_model_ops == {}
             assert tr_pre.remaining_model_calls == 1
             assert tr_pre.remaining_tokens == 10_000
@@ -579,7 +405,7 @@ async def test_a2_distinguish_not_sent_vs_billed_vs_stream_interrupted_unknown_a
             tr_ok = await load_root_budget_tracker(db, run_id=r_ok_id)
             assert tr_ok is not None
             assert tr_ok.unknown_model_ops == {}
-            assert tr_ok.in_flight_model_ops == {}
+            assert tr_ok.reserved_model_calls_by_op == {}
             assert tr_ok.settled_model_calls == 1
             assert tr_ok.settled_total_tokens == 45
             assert tr_ok.settled_steps == 1
@@ -714,7 +540,7 @@ async def test_a2_checkpoint_step_replay_attempt_fencing_and_concurrent_subagent
             assert tr_fenced is not None
             assert tr_fenced.settled_model_calls == 1
             assert tr_fenced.settled_total_tokens == 90
-            assert op2 in tr_fenced.in_flight_model_ops
+            assert op2 in tr_fenced.reserved_model_calls_by_op
             assert tr_fenced.in_flight_reserved_tokens == 200
 
         # 3) 并发子代理预留 + 流中断 UNKNOWN + 转交至新根：旧根与新根总额严格守恒
@@ -789,17 +615,14 @@ async def test_a2_checkpoint_step_replay_attempt_fencing_and_concurrent_subagent
 
         # 其中 1 个胜出子代理的流中途中断转为 unknown（保留 75 Token），另 1 个保持在途预留 120 Token
         async with sessions.begin() as db:
-            old_row = await db.get(AgentRun, old_root_id)
-            assert old_row is not None
-            tr_mod = RootUsageBudgetTracker.from_dict(old_row.root_budget_state)
-            tr_mod.mark_model_call_unknown(
-                f"model:subagent:{winners[0]}:1:tok:1",
+            await mark_root_model_call_unknown(
+                db,
+                run_id=winners[0],
+                op_id=f"model:subagent:{winners[0]}:1:tok:1",
                 calls=1,
                 estimated_tokens=75,
-                run_id=winners[0],
                 role=ModelCallRole.SUBAGENT.value,
             )
-            old_row.root_budget_state = tr_mod.to_dict()
 
         # 转交全部后台子代理到新根 -> 旧根全部在途与 unknown 归零，新根完整承接 120 in_flight + 75 unknown = 195
         async with sessions.begin() as db:
@@ -816,7 +639,7 @@ async def test_a2_checkpoint_step_replay_attempt_fencing_and_concurrent_subagent
             old_after = await load_root_budget_tracker(db, run_id=old_root_id)
             new_after = await load_root_budget_tracker(db, run_id=new_root_id)
             assert old_after is not None and new_after is not None
-            assert old_after.in_flight_model_ops == {}
+            assert old_after.reserved_model_calls_by_op == {}
             assert old_after.unknown_model_ops == {}
             assert old_after.committed_and_reserved == 0
             assert new_after.in_flight_reserved_tokens == 120
@@ -826,81 +649,6 @@ async def test_a2_checkpoint_step_replay_attempt_fencing_and_concurrent_subagent
             assert new_after.committed_and_reserved == 4
     finally:
         await engine.dispose()
-
-
-def test_a2_watermark_advances_across_not_sent_zero_token_and_unknown_gaps() -> None:
-    """反例回归：单点空洞（not_sent 释放、total_tokens=0 缺失用量、unknown_model_ops 挂起）均不得冻结水位线或导致 600+ ops 溢出双计。"""
-    run_id = "r-gap"
-    tok = "1:tokgap"
-    prefix = f"model:primary:{run_id}:{tok}"
-
-    # Repro A: seq=2 走 release_model_call (not_sent)，随后 seq=3..600 结算
-    tr_a = RootUsageBudgetTracker(max_total_actions=1000, max_model_calls=2000, max_total_tokens=200_000)
-    tr_a.reserve_model_call(f"{prefix}:1", calls=1, reserve_tokens=100, run_id=run_id)
-    tr_a.settle_model_usage(f"{prefix}:1", model_calls=1, total_tokens=100)
-    tr_a.reserve_model_call(f"{prefix}:2", calls=1, reserve_tokens=100, run_id=run_id)
-    tr_a.release_model_call(f"{prefix}:2")
-    for seq in range(3, 601):
-        tr_a.reserve_model_call(f"{prefix}:{seq}", calls=1, reserve_tokens=100, run_id=run_id)
-        tr_a.settle_model_usage(f"{prefix}:{seq}", model_calls=1, total_tokens=100)
-    assert tr_a.settled_stream_watermarks[f"mc:{prefix}"] == 600
-    assert tr_a.settled_stream_watermarks[f"mt:{prefix}"] == 600
-    assert tr_a.recent_settled_ops == []
-    assert tr_a.settled_model_calls == 599
-    assert tr_a.settled_total_tokens == 59_900
-    # 重放 seq=3 绝不双计
-    tr_a.settle_model_usage(f"{prefix}:3", model_calls=1, total_tokens=100)
-    assert tr_a.settled_model_calls == 599
-    assert tr_a.settled_total_tokens == 59_900
-
-    # Repro B: seq=2 结算 (calls=1, total_tokens=0)，随后 seq=3..600 结算 (1, 100)
-    tr_b = RootUsageBudgetTracker(max_total_actions=1000, max_model_calls=2000, max_total_tokens=200_000)
-    tr_b.settle_model_usage(f"{prefix}:1", model_calls=1, total_tokens=100)
-    tr_b.settle_model_usage(f"{prefix}:2", model_calls=1, total_tokens=0)
-    for seq in range(3, 601):
-        tr_b.settle_model_usage(f"{prefix}:{seq}", model_calls=1, total_tokens=100)
-    assert tr_b.settled_stream_watermarks[f"mc:{prefix}"] == 600
-    assert tr_b.settled_stream_watermarks[f"mt:{prefix}"] == 600
-    assert tr_b.recent_settled_ops == []
-    assert tr_b.settled_model_calls == 600
-    assert tr_b.settled_total_tokens == 59_900
-    tr_b.settle_model_usage(f"{prefix}:3", model_calls=1, total_tokens=100)
-    assert tr_b.settled_model_calls == 600
-    assert tr_b.settled_total_tokens == 59_900
-
-    # Repro C: seq=2 进入 unknown_model_ops 长期未核对，同时 seq=3..600 结算（含乱序 seq=3 先于 seq=2 unknown）
-    for out_of_order in (False, True):
-        tr_c = RootUsageBudgetTracker(max_total_actions=1000, max_model_calls=2000, max_total_tokens=200_000)
-        tr_c.settle_model_usage(f"{prefix}:1", model_calls=1, total_tokens=100)
-        if out_of_order:
-            tr_c.settle_model_usage(f"{prefix}:3", model_calls=1, total_tokens=100)
-            tr_c.mark_model_call_unknown(f"{prefix}:2", calls=1, estimated_tokens=70, run_id=run_id)
-            start_seq = 4
-        else:
-            tr_c.mark_model_call_unknown(f"{prefix}:2", calls=1, estimated_tokens=70, run_id=run_id)
-            start_seq = 3
-        for seq in range(start_seq, 601):
-            tr_c.settle_model_usage(f"{prefix}:{seq}", model_calls=1, total_tokens=100)
-
-        assert tr_c.settled_stream_watermarks[f"mc:{prefix}"] == 600
-        assert tr_c.settled_stream_watermarks[f"mt:{prefix}"] == 600
-        assert tr_c.recent_settled_ops == []
-        assert f"{prefix}:2" in tr_c.unknown_model_ops
-        assert tr_c.settled_model_calls == 599
-        assert tr_c.committed_and_reserved_model_calls == 600
-        # 重放 seq=3 绝不双计
-        tr_c.settle_model_usage(f"{prefix}:3", model_calls=1, total_tokens=100)
-        assert tr_c.settled_model_calls == 599
-        assert tr_c.settled_total_tokens == 59_900
-        # 迟到对账 seq=2 必须精准结算一次并清除 unknown_model_ops
-        tr_c.settle_model_usage(f"{prefix}:2", model_calls=1, total_tokens=85)
-        assert tr_c.unknown_model_ops == {}
-        assert tr_c.settled_model_calls == 600
-        assert tr_c.settled_total_tokens == 59_985
-        # 再次重放 seq=2 必须严格幂等（零双计）
-        tr_c.settle_model_usage(f"{prefix}:2", model_calls=1, total_tokens=85)
-        assert tr_c.settled_model_calls == 600
-        assert tr_c.settled_total_tokens == 59_985
 
 
 @pytest.mark.anyio
@@ -998,8 +746,6 @@ async def test_a2_resumed_run_harness_loop_without_on_model_step_keeps_contiguou
             tracker = await load_root_budget_tracker(db, run_id=run_id)
             assert tracker is not None
             assert tracker.settled_steps == 2
-            assert tracker.settled_stream_watermarks.get(f"st:step:{run_id}:{attempt.token}") == 2
-            assert tracker.recent_settled_ops == []
     finally:
         await engine.dispose()
 
@@ -1013,7 +759,7 @@ async def test_a2_non_streaming_request_timeout_and_cancel_mark_unknown_while_co
     """
     from app.services.harness.context import estimate_wire_request_input_tokens
     from app.services.runtime.attempts import mark_root_model_call_unknown, release_root_model_call
-    from app.services.runtime.steps import AccountingWireBudgetEnforcingModel
+    from app.services.harness.driver import WireBudgetEnforcingModel
 
     class _NonStreamingFaultModel(Model):
         def __init__(self, exc: BaseException) -> None:
@@ -1044,7 +790,7 @@ async def test_a2_non_streaming_request_timeout_and_cancel_mark_unknown_while_co
 
         prompt = [ModelRequest(parts=[UserPromptPart(content="非流式摘要请求测试内容" * 10)])]
 
-        async def _run_case(exc: BaseException, label: str) -> RootUsageBudgetTracker:
+        async def _run_case(exc: BaseException, label: str) -> RootBudgetSnapshot:
             async with sessions.begin() as db:
                 run = await create_run(
                     db,
@@ -1093,7 +839,7 @@ async def test_a2_non_streaming_request_timeout_and_cancel_mark_unknown_while_co
                         role=ModelCallRole.COMPACTION_SUMMARY.value,
                     )
 
-            wrapper = AccountingWireBudgetEnforcingModel(
+            wrapper = WireBudgetEnforcingModel(
                 _NonStreamingFaultModel(exc),
                 assemble_wire=lambda msgs: asyncio.sleep(0, result=msgs),
                 estimate_input_tokens=lambda msgs, params: estimate_wire_request_input_tokens(
@@ -1116,19 +862,19 @@ async def test_a2_non_streaming_request_timeout_and_cancel_mark_unknown_while_co
         assert len(tr_timeout.unknown_model_ops) == 1
         assert tr_timeout.committed_and_reserved_model_calls == 1
         assert tr_timeout.unknown_model_tokens > 0
-        assert tr_timeout.in_flight_model_ops == {}
+        assert tr_timeout.reserved_model_calls_by_op == {}
 
         # 2) asyncio.CancelledError -> cancellation-safe 落盘 unknown_model_ops
         tr_cancel = await _run_case(asyncio.CancelledError("summary_cancelled"), "cancel-case")
         assert len(tr_cancel.unknown_model_ops) == 1
         assert tr_cancel.committed_and_reserved_model_calls == 1
         assert tr_cancel.unknown_model_tokens > 0
-        assert tr_cancel.in_flight_model_ops == {}
+        assert tr_cancel.reserved_model_calls_by_op == {}
 
         # 3) ConnectionError (pre-send / not_sent) -> 干净释放预留，0 unknown 0 settled
         tr_conn = await _run_case(ConnectionError("connect_refused"), "conn-case")
         assert tr_conn.unknown_model_ops == {}
-        assert tr_conn.in_flight_model_ops == {}
+        assert tr_conn.reserved_model_calls_by_op == {}
         assert tr_conn.settled_model_calls == 0
         assert tr_conn.settled_total_tokens == 0
     finally:

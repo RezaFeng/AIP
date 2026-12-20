@@ -18,7 +18,7 @@ from app.core.concurrency import (
     SUBAGENT_SLOT_ACTIVE_STATES as CORE_SLOT_STATES,
     CapacityLockKey,
     CapacityScopeLevel,
-    RootUsageBudgetTracker,
+    RootBudgetSnapshot,
     sort_capacity_lock_keys,
     subagent_capacity_lock_key,
     subagent_slot_scope_key,
@@ -115,20 +115,15 @@ def test_stage4d_ssot_slot_scope_states_lock_order_and_root_budget_tracker() -> 
     ]
     assert {"subagent_claim_slot", "delegation_wakeup", "automation_dispatch_admission"} <= set(CAPACITY_LOCK_ORDER_SPEC)
 
-    # 3) 根任务累计用量核算：并行预留按 action_id 结算，UNKNOWN 保留待核对额度直至核对结束
-    tracker = RootUsageBudgetTracker(max_total_actions=3)
-    assert tracker.reserve("act-1", 1) is True
-    assert tracker.reserve("act-1", 1) is True  # 幂等
-    assert tracker.reserve("act-2", 1) is True
-    assert tracker.reserve("act-3", 1) is True
-    assert tracker.reserve("act-4", 1) is False  # 超限拒绝
-    tracker.settle("act-1", actual_units=1, unknown=False)
-    tracker.settle("act-2", actual_units=1, unknown=True)  # UNKNOWN 保留额度
-    assert tracker.remaining == 0
-    assert "act-2" in tracker.unknown_pending_by_action
-    tracker.settle("act-2", actual_units=1, unknown=False)  # 核对结清
-    assert "act-2" not in tracker.unknown_pending_by_action
-    assert tracker.settled_actions == 2
+    # 3) 根任务累计用量快照：四桶独立守恒（settled/reserved/unknown）
+    snap = RootBudgetSnapshot(max_total_actions=3, settled_actions=1, reserved_actions=1, unknown_actions=1)
+    assert snap.remaining == 0
+    assert snap.action_budget_status == "temporarily_reserved"
+    snap.reserved_actions = 0
+    snap.unknown_actions = 0
+    snap.settled_actions = 2
+    assert snap.remaining == 1
+    assert snap.action_budget_status == "available"
 
 
 @pytest.mark.anyio

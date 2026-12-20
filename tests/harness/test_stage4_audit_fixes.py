@@ -14,7 +14,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from app.core.concurrency import RootUsageBudgetTracker
+from app.core.concurrency import RootBudgetSnapshot
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisibility
 from app.core.enums.common import UserRole
 from app.core.enums.run import RunExecutionMode, RunState, ToolActionState
@@ -53,25 +53,23 @@ from tests.support.models import ScriptedChatModel
 from tests.support.v2 import create_test_sqlite_engine
 
 
-def test_r9_root_usage_budget_tracker_pure_model_calls_tokens_and_idempotency() -> None:
-    """R9 纯函数单测：RootUsageBudgetTracker 同时核算动作、模型调用次数与 Token 上限，并按操作身份严格幂等。"""
-    tracker = RootUsageBudgetTracker(max_total_actions=5, max_model_calls=2, max_total_tokens=1000)
-    assert tracker.reserve_model_call("op-1") == (True, None)
-    assert tracker.reserve_model_call("op-1") == (True, None)  # 幂等
-    assert tracker.reserve_model_call("op-2") == (True, None)
-    assert tracker.reserve_model_call("op-3") == (False, "root_model_calls_budget_exceeded")
-    tracker.settle_model_usage("op-1", model_calls=1, total_tokens=600)
-    tracker.settle_model_usage("op-1", model_calls=1, total_tokens=600)  # 重复结算幂等
-    assert tracker.settled_model_calls == 1
-    assert tracker.settled_total_tokens == 600
-    tracker.settle_model_usage("op-2", model_calls=1, total_tokens=500)
-    assert tracker.settled_total_tokens == 1100
-    assert tracker.reserve_model_call("op-4") == (False, "root_tokens_budget_exceeded")
-    roundtrip = RootUsageBudgetTracker.from_dict(tracker.to_dict())
-    assert roundtrip.settled_model_calls == 2
-    assert roundtrip.settled_total_tokens == 1100
-    assert roundtrip.max_model_calls == 2
-    assert roundtrip.max_total_tokens == 1000
+def test_r9_root_budget_snapshot_model_calls_tokens_and_rejection() -> None:
+    """R9 纯函数单测：RootBudgetSnapshot 同时核算动作、模型调用次数与 Token 四桶余量。"""
+    snap = RootBudgetSnapshot(
+        max_total_actions=5,
+        max_model_calls=2,
+        max_total_tokens=1000,
+        settled_model_calls=1,
+        settled_total_tokens=600,
+        reserved_model_calls=1,
+        reserved_tokens=300,
+    )
+    assert snap.remaining_model_calls == 0
+    assert snap.remaining_tokens == 100
+    assert snap.committed_and_reserved_model_calls == 2
+    assert snap.committed_and_reserved_tokens == 900
+    assert snap.budget_buckets["settled"] == {"calls": 1, "tokens": 600}
+    assert snap.budget_buckets["in_flight_reserved"] == {"calls": 1, "tokens": 300}
 
 
 @pytest.mark.slow

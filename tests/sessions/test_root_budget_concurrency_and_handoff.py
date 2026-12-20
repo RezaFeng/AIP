@@ -12,7 +12,7 @@ from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.core.concurrency import RootUsageBudgetTracker
+from app.core.concurrency import RootBudgetSnapshot
 from app.core.config import BaseConfig, get_config
 from app.core.enums.common import UserRole
 from app.core.enums.run import RunExecutionMode, RunState
@@ -47,45 +47,22 @@ def _pg_urls(db_name: str) -> tuple[str, str] | None:
     )
 
 
-def test_p1_06_root_usage_budget_tracker_in_flight_token_reservation_prevents_oversubscription() -> None:
-    """P1-06 纯单测：100 Token 上限下两笔 80 Token 并发预留必须拒绝第二笔，绝不超发至 160/100。"""
-    tracker = RootUsageBudgetTracker(max_total_actions=10, max_model_calls=5, max_total_tokens=100)
-
-    ok1, reason1 = tracker.reserve_model_call("model:r1:t1:1", calls=1, reserve_tokens=80, run_id="r1")
-    assert (ok1, reason1) == (True, None)
-    assert tracker.in_flight_reserved_tokens == 80
-    assert tracker.remaining_tokens == 20
-    assert tracker.in_flight_model_ops["model:r1:t1:1"] == {
-        "calls": 1,
-        "reserved_tokens": 80,
-        "run_id": "r1",
-    }
-
-    # 幂等重入同一 op_id 不重复占额
-    assert tracker.reserve_model_call("model:r1:t1:1", calls=1, reserve_tokens=80, run_id="r1") == (True, None)
-    assert tracker.in_flight_reserved_tokens == 80
-
-    # 并发第二笔请求 80 Token：80 + 80 = 160 > 100 -> 立即拒绝
-    ok2, reason2 = tracker.reserve_model_call("model:r2:t2:1", calls=1, reserve_tokens=80, run_id="r2")
-    assert (ok2, reason2) == (False, "root_tokens_budget_exceeded")
-    assert "model:r2:t2:1" not in tracker.in_flight_model_ops
-
-    # 并发小请求 20 Token：80 + 20 <= 100 -> 允许
-    ok3, reason3 = tracker.reserve_model_call("model:r3:t3:1", calls=1, reserve_tokens=20, run_id="r3")
-    assert (ok3, reason3) == (True, None)
-    assert tracker.remaining_tokens == 0
-
-    # 持久化往返保留全部在途预留与所属 run_id
-    roundtrip = RootUsageBudgetTracker.from_dict(tracker.to_dict())
-    assert roundtrip.in_flight_reserved_tokens == 100
-    assert roundtrip.in_flight_model_ops == tracker.in_flight_model_ops
-
-    # 结算第一笔实际消耗 75 Token -> 释放 80 预留，累计 settled=75, in_flight=20, remaining=5
-    roundtrip.settle_model_usage("model:r1:t1:1", model_calls=1, total_tokens=75)
-    assert roundtrip.settled_total_tokens == 75
-    assert roundtrip.in_flight_reserved_tokens == 20
-    assert roundtrip.remaining_tokens == 5
-    assert "model:r1:t1:1" not in roundtrip.in_flight_model_ops
+def test_p1_06_root_budget_snapshot_in_flight_token_accounting() -> None:
+    """P1-06 纯单测：RootBudgetSnapshot 精确核算在途预留与剩余 Token。"""
+    snap = RootBudgetSnapshot(
+        max_total_actions=10,
+        max_model_calls=5,
+        max_total_tokens=100,
+        reserved_model_calls=1,
+        reserved_tokens=80,
+    )
+    assert snap.in_flight_reserved_tokens == 80
+    assert snap.remaining_tokens == 20
+    snap.reserved_tokens = 100
+    assert snap.remaining_tokens == 0
+    snap.reserved_tokens = 20
+    snap.settled_total_tokens = 75
+    assert snap.remaining_tokens == 5
 
 
 @pytest.mark.anyio
@@ -123,8 +100,12 @@ async def test_p1_06_create_run_auto_initializes_root_budget_from_settings(tmp_p
                 input_text="子任务共享根预算",
                 run_settings=run_settings,
             )
-            assert root.root_budget_state is not None
-            assert child.root_budget_state is None
+            assert root.root_max_total_actions == 12
+            assert root.root_max_model_calls == 4
+            assert root.root_max_total_tokens == 100
+            assert child.root_max_total_actions is None
+            assert child.root_max_model_calls is None
+            assert child.root_max_total_tokens is None
             root_id, child_id = root.id, child.id
 
         async with sessions.begin() as db:

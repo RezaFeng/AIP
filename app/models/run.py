@@ -139,10 +139,130 @@ class AgentRun(CustomBaseModel):
     )
     require_mcp_approval: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, comment="本轮使用者要求所有 MCP 调用均审批")
     tool_call_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0", comment="已开始的工具调用次数")
-    root_budget_state: Mapped[dict | None] = mapped_column(
-        JSON(none_as_null=True),
+    root_max_total_actions: Mapped[int | None] = mapped_column(
+        Integer,
         nullable=True,
-        comment="根任务跨尝试累计预算账本快照（settled/reserved/unknown_pending/settled_actions）",
+        comment="根任务累计动作上限（含工具与子代理派发；空值表示不设限）",
+    )
+    root_max_model_calls: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+        comment="根任务累计模型调用次数上限（空值表示不设限）",
+    )
+    root_max_total_tokens: Mapped[int | None] = mapped_column(
+        BigInteger,
+        nullable=True,
+        comment="根任务累计 Token 预算上限（空值表示不设限）",
+    )
+    root_max_pending_unknown_model_ops: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+        comment="根任务待核对 UNKNOWN 模型调用数量背压上限（空值采用系统默认）",
+    )
+    root_settled_actions: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+        comment="根任务已结算动作总数（含工具与子代理派发）",
+    )
+    root_settled_subagent_spawns: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+        comment="根任务已结算子代理派发次数",
+    )
+    root_settled_model_calls: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+        comment="根任务已结算模型调用次数",
+    )
+    root_settled_total_tokens: Mapped[int] = mapped_column(
+        BigInteger,
+        nullable=False,
+        default=0,
+        server_default="0",
+        comment="根任务已结算总 Token 数",
+    )
+    root_settled_steps: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+        comment="根任务已结算推理步骤数",
+    )
+    root_reserved_actions: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+        comment="根任务在途预留动作数",
+    )
+    root_reserved_model_calls: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+        comment="根任务在途预留模型调用次数",
+    )
+    root_reserved_tokens: Mapped[int] = mapped_column(
+        BigInteger,
+        nullable=False,
+        default=0,
+        server_default="0",
+        comment="根任务在途预留 Token 数",
+    )
+    root_unknown_actions: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+        comment="根任务待核对 UNKNOWN 动作数",
+    )
+    root_unknown_model_calls: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+        comment="根任务待核对 UNKNOWN 模型调用次数",
+    )
+    root_unknown_tokens: Mapped[int] = mapped_column(
+        BigInteger,
+        nullable=False,
+        default=0,
+        server_default="0",
+        comment="根任务待核对 UNKNOWN 模型调用预留 Token 数",
+    )
+    root_unknown_model_ops_count: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+        comment="根任务待核对 UNKNOWN 模型调用笔数",
+    )
+    root_written_off_model_calls: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+        comment="根任务已人工核销的模型调用次数",
+    )
+    root_written_off_tokens: Mapped[int] = mapped_column(
+        BigInteger,
+        nullable=False,
+        default=0,
+        server_default="0",
+        comment="根任务已人工核销的 Token 数",
+    )
+    root_budget_version: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+        comment="根任务预算账本并发更新版本号（与运行业务 version 解耦）",
     )
     thread_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True, comment="检查点线程 ID")
     active_thread_id: Mapped[str | None] = mapped_column(String(36), nullable=True, comment="未结束运行占用的检查点线程 ID")

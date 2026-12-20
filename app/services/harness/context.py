@@ -6,7 +6,6 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 import hashlib
-import json
 from typing import Any
 
 from loguru import logger
@@ -18,12 +17,11 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     SystemPromptPart,
-    TextPart,
     ThinkingPart,
-    ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai_harness.compaction import estimate_context_tokens, estimate_token_count
 
 from app.core.context_budget import (
     DEFAULT_CONTEXT_WINDOW,
@@ -81,45 +79,23 @@ def sanitize_messages_for_model(messages: Sequence[ModelMessage]) -> list[ModelM
     return result
 
 
-def _estimate_part_tokens(part: Any) -> tuple[int, int]:
-    """返回单个消息分片的 `(text_and_struct_tokens, image_tokens)` 保守估算。"""
-    if isinstance(part, UserPromptPart):
-        content = part.content
-        if isinstance(content, str):
-            return estimate_tokens(content), 0
-        text_toks = 0
-        img_toks = 0
-        for item in content:
-            if isinstance(item, str):
-                text_toks += estimate_tokens(item)
-            elif isinstance(item, BinaryContent):
-                raw_len = len(item.data) if isinstance(item.data, (bytes, bytearray)) else 0
-                img_toks += max(512, min(4096, raw_len // 750)) if raw_len else _IMAGE_URL_TOKENS
-            elif isinstance(item, ImageUrl):
-                img_toks += _IMAGE_URL_TOKENS
-            else:
-                text_toks += estimate_tokens(str(item))
-        return text_toks, img_toks
-    if isinstance(part, (TextPart, ThinkingPart)):
-        return estimate_tokens(part.content or ""), 0
-    if isinstance(part, CompactionPart):
-        return estimate_tokens(str(getattr(part, "content", "") or "")), 0
-    if isinstance(part, ToolCallPart):
-        raw_args = part.args if isinstance(part.args, str) else json.dumps(part.args or {}, ensure_ascii=False)
-        return estimate_tokens(part.tool_name) + estimate_tokens(raw_args) + 16, 0
-    if isinstance(part, ToolReturnPart):
-        return estimate_tokens(part.tool_name) + estimate_tokens(str(part.content)) + 16, 0
-    return estimate_tokens(str(getattr(part, "content", "") or "")), 0
+def _estimate_message_image_tokens(msg: ModelMessage) -> int:
+    img_toks = 0
+    for part in msg.parts:
+        if isinstance(part, UserPromptPart) and not isinstance(part.content, str):
+            for item in part.content:
+                if isinstance(item, BinaryContent):
+                    raw_len = len(item.data) if isinstance(item.data, (bytes, bytearray)) else 0
+                    img_toks += max(512, min(4096, raw_len // 750)) if raw_len else _IMAGE_URL_TOKENS
+                elif isinstance(item, ImageUrl):
+                    img_toks += _IMAGE_URL_TOKENS
+    return img_toks
 
 
 def _estimate_message_tokens(msg: ModelMessage) -> tuple[int, int]:
-    text_toks = _MESSAGE_FRAMING_TOKENS
-    img_toks = 0
-    for part in msg.parts:
-        pt, pi = _estimate_part_tokens(part)
-        text_toks += pt
-        img_toks += pi
-    return text_toks, img_toks
+    """复用 pydantic_ai_harness.compaction.estimate_token_count 估算消息文本与结构，并叠加图片 Token（剥离 instructions 避免与 L0 重复计量）。"""
+    target = replace(msg, instructions=None) if isinstance(msg, ModelRequest) and msg.instructions else msg
+    return _MESSAGE_FRAMING_TOKENS + estimate_token_count([target]), _estimate_message_image_tokens(msg)
 
 
 def estimate_wire_request_input_tokens(
@@ -128,11 +104,21 @@ def estimate_wire_request_input_tokens(
     system_prompt: str = "",
     model_request_parameters: Any = None,
 ) -> int:
-    """在真实出站模型调用边界估算完整输入 Token（覆盖系统指令、消息正文、多模态图片与有效工具 Schema）。"""
+    """在真实出站边界复用 pydantic_ai_harness.compaction.estimate_context_tokens，并补充系统指令、图片与完整工具 Schema。"""
     seen_instructions: set[str] = set()
-    sys_tokens = 0
     has_wire_instructions = False
+    img_tokens = 0
+    for msg in messages:
+        if isinstance(msg, ModelRequest):
+            inst = getattr(msg, "instructions", None)
+            if isinstance(inst, str) and inst:
+                seen_instructions.add(inst)
+                has_wire_instructions = True
+            if any(isinstance(p, SystemPromptPart) for p in msg.parts):
+                has_wire_instructions = True
+        img_tokens += _estimate_message_image_tokens(msg)
 
+    sys_tokens = 0
     if model_request_parameters is not None:
         for part in getattr(model_request_parameters, "instruction_parts", None) or ():
             text = str(getattr(part, "content", "") or "")
@@ -140,29 +126,16 @@ def estimate_wire_request_input_tokens(
                 seen_instructions.add(text)
                 sys_tokens += estimate_tokens(text)
                 has_wire_instructions = True
-
-    msg_tokens = 0
-    for msg in messages:
-        if isinstance(msg, ModelRequest):
-            inst = getattr(msg, "instructions", None)
-            if isinstance(inst, str) and inst and inst not in seen_instructions:
-                seen_instructions.add(inst)
-                sys_tokens += estimate_tokens(inst)
-                has_wire_instructions = True
-            if any(isinstance(p, SystemPromptPart) for p in msg.parts):
-                has_wire_instructions = True
-        mt, mi = _estimate_message_tokens(msg)
-        msg_tokens += mt + mi
-
     if not has_wire_instructions and system_prompt:
         sys_tokens += estimate_tokens(system_prompt)
 
+    msg_tokens = estimate_context_tokens(messages, model_request_parameters=model_request_parameters) + len(messages) * _MESSAGE_FRAMING_TOKENS
     tool_defs: list[Any] = []
     if model_request_parameters is not None:
         tool_defs.extend(getattr(model_request_parameters, "function_tools", None) or ())
         tool_defs.extend(getattr(model_request_parameters, "output_tools", None) or ())
     tool_tokens = estimate_tool_schemas_tokens(tool_defs) if tool_defs else 0
-    return sys_tokens + msg_tokens + tool_tokens
+    return sys_tokens + msg_tokens + img_tokens + tool_tokens
 
 
 @dataclass(slots=True)

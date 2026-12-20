@@ -2,13 +2,10 @@
 """分布式并发限流、三车道 QoS 分类与自适应速率治理原语（Redis Lua + 本地优雅降级）。"""
 
 import asyncio
-from bisect import bisect_right
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from enum import IntEnum, StrEnum
-import hashlib
 import math
 from random import uniform
 import time
@@ -1058,352 +1055,63 @@ CAPACITY_LOCK_ORDER_SPEC: dict[str, dict[str, str]] = {
 
 
 # ---------------------------------------------------------------------------
-# 根任务预算账本 v4（四桶守恒 + 热/冷 UNKNOWN 分层 + 有界顺序区间水位线）
+# 根任务预算快照与异常（SSOT 为 yp_agent_run 整型列 + yp_audit_event 操作台账）
 # ---------------------------------------------------------------------------
-ROOT_BUDGET_LEDGER_VERSION = 4
-UNKNOWN_OPS_STORAGE_LEGACY_INLINE = "legacy_inline"
-UNKNOWN_OPS_STORAGE_TIERED_V1 = "tiered_v1"
-ACTION_LIMIT_SOURCE_EXPLICIT = "explicit"
-ACTION_LIMIT_SOURCE_UNLIMITED = "unlimited"
-ACTION_LIMIT_SOURCE_LEGACY_DEFAULT = "legacy_default"
-ACTION_LIMIT_SOURCE_LEGACY_UNKNOWN = "legacy_unknown"
-_VALID_ACTION_LIMIT_SOURCES: frozenset[str] = frozenset(
-    {
-        ACTION_LIMIT_SOURCE_EXPLICIT,
-        ACTION_LIMIT_SOURCE_UNLIMITED,
-        ACTION_LIMIT_SOURCE_LEGACY_DEFAULT,
-        ACTION_LIMIT_SOURCE_LEGACY_UNKNOWN,
-    }
-)
-MAX_RECENT_SETTLED_OPS = 512
-MAX_SETTLED_STREAM_WATERMARKS = 64
-MAX_INTERVALS_PER_STREAM = 32
-MAX_TOTAL_HOT_INTERVALS = 128
-MAX_HOT_UNKNOWN_MODEL_OPS = 64
-
-_KNOWN_MODEL_OP_ROLES: frozenset[str] = frozenset(
-    {
-        "primary",
-        "compaction_summary",
-        "subagent",
-        "auxiliary",
-        "retry",
-        "summary",
-        "compaction",
-        "space_router",
-        "memory_extraction",
-        "admin_probe",
-    }
-)
-_SEQUENTIAL_OP_PREFIXES: dict[str, tuple[str, ...]] = {
-    "mc": ("model:", "step_usage:"),
-    "mt": ("model:", "step_usage:"),
-    "st": ("step:",),
-    "ac": ("action:",),
-}
 
 
-def _is_pos_int(value: Any) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+class RootBudgetExceededError(RuntimeError):
+    """根任务累计动作或模型调用预算耗尽（跨子代理与重试不可重置）。"""
 
-
-def _validate_positive_int_opt(value: int | None, name: str) -> None:
-    if value is not None and not _is_pos_int(value):
-        raise ValueError(f"{name} 必须为 None 或正整数")
-
-
-def _pos_int_map(raw: Any) -> dict[str, int]:
-    if not isinstance(raw, Mapping):
-        return {}
-    out: dict[str, int] = {}
-    for k, v in raw.items():
-        if isinstance(k, str) and not isinstance(v, bool):
-            val = int(v)
-            if val > 0:
-                out[k] = val
-    return out
-
-
-def _str_map(raw: Any) -> dict[str, str]:
-    if not isinstance(raw, Mapping):
-        return {}
-    return {k: v for k, v in raw.items() if isinstance(k, str) and isinstance(v, str) and v}
-
-
-def _active_str_map(mapping: Mapping[str, str], active_keys: set[str] | Mapping[str, Any]) -> dict[str, str]:
-    return {str(k): str(v) for k, v in mapping.items() if k in active_keys and str(v)}
-
-
-def _bump_counter(mapping: dict[str, int], key: str, delta: int) -> None:
-    if delta > 0:
-        mapping[key] = int(mapping.get(key, 0)) + delta
-
-
-def _dec_counter(mapping: dict[str, int], key: str, delta: int) -> None:
-    if delta <= 0:
-        return
-    rem = max(0, int(mapping.get(key, 0)) - delta)
-    if rem > 0:
-        mapping[key] = rem
-    else:
-        mapping.pop(key, None)
-
-
-def _normalize_unknown_entry(
-    item: Mapping[str, Any],
-    *,
-    run_id: str | None = None,
-    default_updated_at: bool = False,
-) -> dict[str, Any]:
-    raw_updated = item.get("updated_at")
-    updated_at = raw_updated.strip() if isinstance(raw_updated, str) and raw_updated.strip() else (_utc_now_iso() if default_updated_at else "")
-    raw_run = run_id if run_id is not None else item.get("run_id")
-    entry: dict[str, Any] = {
-        "calls": max(0, int(item.get("calls") or 0)),
-        "reserved_tokens": max(0, int(item.get("reserved_tokens") or 0)),
-        "role": str(item.get("role") or "primary").strip() or "primary",
-        "disposition": str(item.get("disposition") or "stream_interrupted_unknown").strip() or "stream_interrupted_unknown",
-    }
-    if updated_at:
-        entry["updated_at"] = updated_at
-    if isinstance(raw_run, str) and raw_run.strip():
-        entry["run_id"] = raw_run.strip()
-    return entry
-
-
-def _normalize_model_prefix(prefix: str) -> str:
-    """将已知角色前缀 `model:{role}:{run_id}:{attempt_token}` 规范化为角色无关流 `model:{run_id}:{attempt_token}`。"""
-    if prefix.startswith("model:"):
-        parts = prefix.split(":")
-        if len(parts) >= 4 and parts[1] in _KNOWN_MODEL_OP_ROLES:
-            return f"model:{':'.join(parts[2:])}"
-    return prefix
-
-
-def _normalize_stream_key(stream_key: str) -> str:
-    domain, sep, rest = stream_key.partition(":")
-    if sep and domain in ("mc", "mt"):
-        return f"{domain}:{_normalize_model_prefix(rest)}"
-    return stream_key
-
-
-def _parse_sequential_op(domain: str, op_id: str) -> tuple[str, str, int] | None:
-    """解析顺序流操作键，返回 (watermark_key, canonical_prefix, seq)；非顺序键返回 None。"""
-    allowed = _SEQUENTIAL_OP_PREFIXES.get(domain)
-    if not allowed or not op_id.startswith(allowed):
-        return None
-    prefix, sep, tail = op_id.rpartition(":")
-    if not sep or not prefix or not tail or not tail.isascii() or not tail.isdigit() or tail[0] == "0":
-        return None
-    seq = int(tail)
-    if seq < 1:
-        return None
-    canonical_prefix = _normalize_model_prefix(prefix) if domain in ("mc", "mt") else prefix
-    return f"{domain}:{canonical_prefix}", canonical_prefix, seq
-
-
-def _intervals_contains(intervals: Sequence[tuple[int, int]], seq: int) -> bool:
-    if not intervals or seq < 1:
-        return False
-    idx = bisect_right(intervals, (seq, 1 << 62)) - 1
-    return idx >= 0 and intervals[idx][0] <= seq <= intervals[idx][1]
-
-
-def _intervals_add(
-    intervals: Sequence[tuple[int, int]],
-    lo: int,
-    hi: int | None = None,
-) -> tuple[list[tuple[int, int]], bool]:
-    """向有序不相交区间集插入闭区间 [lo, hi]，合并重叠与相邻区间；返回 (新区间集, 是否存在新增整数)。"""
-    add_lo = int(lo)
-    add_hi = add_lo if hi is None else int(hi)
-    if add_lo < 1 or add_hi < add_lo:
-        return list(intervals), False
-    if not intervals:
-        return [(add_lo, add_hi)], True
-    probe = bisect_right(intervals, (add_lo, 1 << 62)) - 1
-    if probe >= 0 and intervals[probe][0] <= add_lo and intervals[probe][1] >= add_hi:
-        return list(intervals), False
-    merged: list[tuple[int, int]] = []
-    cur_lo, cur_hi = add_lo, add_hi
-    inserted = False
-    for existing_lo, existing_hi in intervals:
-        if existing_hi + 1 < cur_lo:
-            merged.append((existing_lo, existing_hi))
-        elif cur_hi + 1 < existing_lo:
-            if not inserted:
-                merged.append((cur_lo, cur_hi))
-                inserted = True
-            merged.append((existing_lo, existing_hi))
-        else:
-            cur_lo = min(cur_lo, existing_lo)
-            cur_hi = max(cur_hi, existing_hi)
-    if not inserted:
-        merged.append((cur_lo, cur_hi))
-    return merged, True
-
-
-def _intervals_count(intervals: Sequence[tuple[int, int]]) -> int:
-    return sum(hi - lo + 1 for lo, hi in intervals)
-
-
-def _decode_intervals(raw_val: Any) -> list[tuple[int, int]]:
-    if _is_pos_int(raw_val):
-        return [(1, int(raw_val))]
-    intervals: list[tuple[int, int]] = []
-    if isinstance(raw_val, (list, tuple)):
-        for item in raw_val:
-            if isinstance(item, (list, tuple)) and len(item) == 2 and _is_pos_int(item[0]) and _is_pos_int(item[1]) and item[0] <= item[1]:
-                intervals, _ = _intervals_add(intervals, int(item[0]), int(item[1]))
-    return intervals
-
-
-def _merge_intervals_into_map(target: dict[str, list[tuple[int, int]]], source: Any) -> None:
-    if not isinstance(source, Mapping):
-        return
-    for raw_key, raw_val in source.items():
-        if not isinstance(raw_key, str) or not raw_key:
-            continue
-        decoded = _decode_intervals(raw_val)
-        if not decoded:
-            continue
-        norm_key = _normalize_stream_key(raw_key)
-        cur = target.get(norm_key, [])
-        for lo, hi in decoded:
-            cur, _ = _intervals_add(cur, lo, hi)
-        if cur:
-            target[norm_key] = cur
-
-
-class _StreamWatermarkMap(dict[str, int]):
-    """兼容映射视图：以规范化流键存储最高已结算序号，同时支持按历史带角色流键透明索引。"""
-
-    def __getitem__(self, key: str) -> int:
-        return super().__getitem__(key) if super().__contains__(key) else super().__getitem__(_normalize_stream_key(key))
-
-    def get(self, key: Any, default: Any = None) -> Any:
-        if super().__contains__(key):
-            return super().__getitem__(key)
-        if isinstance(key, str):
-            norm = _normalize_stream_key(key)
-            if super().__contains__(norm):
-                return super().__getitem__(norm)
-        return default
-
-    def __contains__(self, key: object) -> bool:
-        return super().__contains__(key) or (isinstance(key, str) and super().__contains__(_normalize_stream_key(key)))
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-
-def _recent_settled_token(domain: str, op_id: str) -> str:
-    """生成固定长度上限的近期已结算去重键（短键直存、长键 80-bit SHA-256 指纹，保证 512 项 < 15 KiB）。"""
-    raw = f"{domain}:{op_id}"
-    if len(raw) <= 24:
-        return raw
-    return f"{domain}#h:{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:20]}"
+    def __init__(self, message: str, *, budget_status: str = "exhausted") -> None:
+        super().__init__(message)
+        self.budget_status = budget_status
 
 
 @dataclass(slots=True)
-class RootUsageBudgetTracker:
-    """根任务累计用量与并行子动作/模型调用/Token 预留结算核算器（v4 有界序列化状态，四桶独立守恒）。
-
-    - 四桶独立核算：`settled_*`、`in_flight_reserved_*`、`unknown_*`（热 map 封顶 64 + O(1) 冷标量）、`written_off_*`；
-    - 顺序操作流以有序不相交整数区间集精确追踪空洞并自动折叠：连续前缀 `[1, W]` 写入 `settled_stream_watermarks`
-      （严格 int，兼容旧版单值水位线读取），离散区间写入 `settled_stream_gap_ranges`；
-    - 超 64 条流或超 512 项非顺序缓冲发生淘汰时递增 `evicted_settled_ops_count`，指示 DB 层回表 `yp_audit_event` 精确去重；
-    - 受控转交时支持将指定运行及其活跃后代的全部在途/热+冷 UNKNOWN 预留原子迁移至新根。
-    """
+class RootBudgetSnapshot:
+    """根任务累计预算四桶只读快照（由 yp_agent_run 整型列与活跃操作台账投影而成）。"""
 
     max_total_actions: int | None = None
-    max_total_actions_source: str | None = None
     settled_actions: int = 0
-    settled_subagent_spawns_count: int = 0
-    reserved_by_action: dict[str, int] = field(default_factory=dict)
-    unknown_pending_by_action: dict[str, int] = field(default_factory=dict)
-    action_run_ids: dict[str, str] = field(default_factory=dict)
+    settled_subagent_spawns: int = 0
+    reserved_actions: int = 0
+    unknown_actions: int = 0
     max_model_calls: int | None = None
     settled_model_calls: int = 0
-    reserved_model_calls_by_op: dict[str, int] = field(default_factory=dict)
+    reserved_model_calls: int = 0
+    unknown_model_calls: int = 0
+    unknown_model_ops_count: int = 0
+    written_off_model_calls: int = 0
     max_total_tokens: int | None = None
     settled_total_tokens: int = 0
-    reserved_tokens_by_op: dict[str, int] = field(default_factory=dict)
+    reserved_tokens: int = 0
+    unknown_tokens: int = 0
+    written_off_tokens: int = 0
     max_pending_unknown_model_ops: int | None = None
+    settled_steps: int = 0
+    reserved_by_action: dict[str, int] = field(default_factory=dict)
+    unknown_pending_by_action: dict[str, int] = field(default_factory=dict)
+    reserved_model_calls_by_op: dict[str, int] = field(default_factory=dict)
+    reserved_tokens_by_op: dict[str, int] = field(default_factory=dict)
     unknown_model_ops: dict[str, dict[str, Any]] = field(default_factory=dict)
-    unknown_ops_storage: str = UNKNOWN_OPS_STORAGE_TIERED_V1
-    spilled_unknown_model_ops_count: int = 0
-    spilled_unknown_model_calls: int = 0
-    spilled_unknown_model_tokens: int = 0
-    spilled_unknown_calls_by_role: dict[str, int] = field(default_factory=dict)
-    spilled_unknown_tokens_by_role: dict[str, int] = field(default_factory=dict)
-    written_off_model_calls: int = 0
-    written_off_total_tokens: int = 0
-    written_off_model_calls_by_role: dict[str, int] = field(default_factory=dict)
-    written_off_tokens_by_role: dict[str, int] = field(default_factory=dict)
-    model_op_run_ids: dict[str, str] = field(default_factory=dict)
-    model_op_roles: dict[str, str] = field(default_factory=dict)
     settled_model_calls_by_role: dict[str, int] = field(default_factory=dict)
     settled_tokens_by_role: dict[str, int] = field(default_factory=dict)
-    settled_steps: int = 0
-    settled_stream_watermarks: dict[str, int] = field(default_factory=_StreamWatermarkMap)
-    settled_stream_intervals: dict[str, list[tuple[int, int]]] = field(default_factory=dict)
-    recent_settled_ops: list[str] = field(default_factory=list)
-    compacted_settled_ops_count: int = 0
-    evicted_settled_ops_count: int = 0
-    _recent_settled_set: set[str] = field(default_factory=set, init=False, repr=False, compare=False)
-
-    def __post_init__(self) -> None:
-        _validate_positive_int_opt(self.max_total_actions, "max_total_actions")
-        if self.max_total_actions_source is None:
-            self.max_total_actions_source = (
-                ACTION_LIMIT_SOURCE_UNLIMITED if self.max_total_actions is None else ACTION_LIMIT_SOURCE_EXPLICIT
-            )
-        elif self.max_total_actions_source not in _VALID_ACTION_LIMIT_SOURCES:
-            raise ValueError(f"非法的 max_total_actions_source: {self.max_total_actions_source}")
-
-        deduped = list(dict.fromkeys(t for t in self.recent_settled_ops if isinstance(t, str) and t))
-        if len(deduped) > MAX_RECENT_SETTLED_OPS:
-            overflow = len(deduped) - MAX_RECENT_SETTLED_OPS
-            deduped = deduped[overflow:]
-            self.compacted_settled_ops_count += overflow
-            self.evicted_settled_ops_count += overflow
-        self.recent_settled_ops = deduped
-        self._recent_settled_set = set(deduped)
-
-        normalized_intervals: dict[str, list[tuple[int, int]]] = {}
-        _merge_intervals_into_map(normalized_intervals, self.settled_stream_intervals)
-        _merge_intervals_into_map(normalized_intervals, self.settled_stream_watermarks)
-        self.settled_stream_intervals = normalized_intervals
-        wm_map = _StreamWatermarkMap()
-        for key, intervals in normalized_intervals.items():
-            if intervals:
-                wm_map[key] = intervals[-1][1]
-        self.settled_stream_watermarks = wm_map
-
-    def _set_stream_intervals(self, stream_key: str, intervals: list[tuple[int, int]]) -> None:
-        self.settled_stream_intervals.pop(stream_key, None)
-        self.settled_stream_watermarks.pop(stream_key, None)
-        if intervals:
-            self.settled_stream_intervals[stream_key] = intervals
-            self.settled_stream_watermarks[stream_key] = intervals[-1][1]
 
     @property
-    def settled_subagent_spawns(self) -> int:
-        return max(0, int(self.settled_subagent_spawns_count))
+    def max_total_actions_source(self) -> str:
+        return "unlimited" if self.max_total_actions is None else "explicit"
 
     @property
     def settled_tool_actions(self) -> int:
-        return max(0, self.settled_actions - self.settled_subagent_spawns)
+        return max(0, int(self.settled_actions) - int(self.settled_subagent_spawns))
 
     @property
     def committed_and_reserved(self) -> int:
-        return self.settled_actions + sum(self.reserved_by_action.values()) + sum(self.unknown_pending_by_action.values())
+        return int(self.settled_actions) + int(self.reserved_actions) + int(self.unknown_actions)
 
     @property
     def remaining(self) -> int | None:
-        return None if self.max_total_actions is None else max(0, self.max_total_actions - self.committed_and_reserved)
+        return None if self.max_total_actions is None else max(0, int(self.max_total_actions) - self.committed_and_reserved)
 
     @property
     def action_budget_status(self) -> str:
@@ -1416,12 +1124,10 @@ class RootUsageBudgetTracker:
 
     def format_action_budget_rejection(self, action_label: str = "工具操作") -> dict[str, Any]:
         status = self.action_budget_status
-        reserved_count = sum(self.reserved_by_action.values())
-        unknown_count = sum(self.unknown_pending_by_action.values())
         retryable = status == "temporarily_reserved"
         message = (
             f"根任务累计操作配额暂被在途预留或待核对动作占满"
-            f"（已结算 {self.settled_actions}/预留 {reserved_count}/待核对 {unknown_count}/上限 {self.max_total_actions}），"
+            f"（已结算 {self.settled_actions}/预留 {self.reserved_actions}/待核对 {self.unknown_actions}/上限 {self.max_total_actions}），"
             f"暂缓派发{action_label}，待预留释放后可重试"
             if retryable
             else f"根任务累计操作配额已耗尽（已用/预留/待核对 {self.committed_and_reserved}/{self.max_total_actions}），拒绝继续派发{action_label}"
@@ -1430,8 +1136,8 @@ class RootUsageBudgetTracker:
             "error": "root_budget_exceeded",
             "budget_status": status,
             "settled_actions": int(self.settled_actions),
-            "reserved_actions": int(reserved_count),
-            "unknown_actions": int(unknown_count),
+            "reserved_actions": int(self.reserved_actions),
+            "unknown_actions": int(self.unknown_actions),
             "max_total_actions": int(self.max_total_actions) if self.max_total_actions is not None else None,
             "retryable": retryable,
             "message": message,
@@ -1439,63 +1145,51 @@ class RootUsageBudgetTracker:
 
     @property
     def in_flight_reserved_model_calls(self) -> int:
-        return sum(self.reserved_model_calls_by_op.values())
-
-    @property
-    def unknown_model_ops_count(self) -> int:
-        return len(self.unknown_model_ops) + max(0, int(self.spilled_unknown_model_ops_count))
-
-    @property
-    def unknown_model_calls(self) -> int:
-        hot = sum(max(0, int(v.get("calls") or 0)) for v in self.unknown_model_ops.values() if isinstance(v, dict))
-        return hot + max(0, int(self.spilled_unknown_model_calls))
-
-    @property
-    def unknown_model_tokens(self) -> int:
-        hot = sum(max(0, int(v.get("reserved_tokens") or 0)) for v in self.unknown_model_ops.values() if isinstance(v, dict))
-        return hot + max(0, int(self.spilled_unknown_model_tokens))
-
-    @property
-    def written_off_tokens(self) -> int:
-        return max(0, int(self.written_off_total_tokens))
-
-    @property
-    def committed_and_reserved_model_calls(self) -> int:
-        return self.settled_model_calls + self.in_flight_reserved_model_calls + self.unknown_model_calls + self.written_off_model_calls
-
-    @property
-    def remaining_model_calls(self) -> int | None:
-        return None if self.max_model_calls is None else max(0, self.max_model_calls - self.committed_and_reserved_model_calls)
+        return int(self.reserved_model_calls)
 
     @property
     def in_flight_reserved_tokens(self) -> int:
-        return sum(self.reserved_tokens_by_op.values())
+        return int(self.reserved_tokens)
+
+    @property
+    def unknown_model_tokens(self) -> int:
+        return int(self.unknown_tokens)
+
+    @property
+    def written_off_total_tokens(self) -> int:
+        return int(self.written_off_tokens)
+
+    @property
+    def spilled_unknown_model_ops_count(self) -> int:
+        return 0
+
+    @property
+    def committed_and_reserved_model_calls(self) -> int:
+        return int(self.settled_model_calls) + int(self.reserved_model_calls) + int(self.unknown_model_calls) + int(self.written_off_model_calls)
+
+    @property
+    def remaining_model_calls(self) -> int | None:
+        return None if self.max_model_calls is None else max(0, int(self.max_model_calls) - self.committed_and_reserved_model_calls)
 
     @property
     def committed_and_reserved_tokens(self) -> int:
-        return self.settled_total_tokens + self.in_flight_reserved_tokens + self.unknown_model_tokens + self.written_off_total_tokens
+        return int(self.settled_total_tokens) + int(self.reserved_tokens) + int(self.unknown_tokens) + int(self.written_off_tokens)
 
     @property
     def remaining_tokens(self) -> int | None:
-        return None if self.max_total_tokens is None else max(0, self.max_total_tokens - self.committed_and_reserved_tokens)
-
-    @property
-    def needs_db_dedup_fallback(self) -> bool:
-        """热缓存发生过淘汰时，指示 DB 层对未命中热状态的 op 回查 yp_audit_event 精确去重。"""
-        return self.evicted_settled_ops_count > 0
+        return None if self.max_total_tokens is None else max(0, int(self.max_total_tokens) - self.committed_and_reserved_tokens)
 
     @property
     def budget_buckets(self) -> dict[str, dict[str, int]]:
         return {
             "settled": {"calls": int(self.settled_model_calls), "tokens": int(self.settled_total_tokens)},
-            "in_flight_reserved": {"calls": int(self.in_flight_reserved_model_calls), "tokens": int(self.in_flight_reserved_tokens)},
-            "unknown": {"calls": int(self.unknown_model_calls), "tokens": int(self.unknown_model_tokens)},
-            "written_off": {"calls": int(self.written_off_model_calls), "tokens": int(self.written_off_total_tokens)},
+            "in_flight_reserved": {"calls": int(self.reserved_model_calls), "tokens": int(self.reserved_tokens)},
+            "unknown": {"calls": int(self.unknown_model_calls), "tokens": int(self.unknown_tokens)},
+            "written_off": {"calls": int(self.written_off_model_calls), "tokens": int(self.written_off_tokens)},
         }
 
     @property
     def unknown_model_ops_audit_view(self) -> list[dict[str, Any]]:
-        """返回全部待结清 UNKNOWN 模型调用的脱敏审计视图（不含提示词或响应载荷）。"""
         return [
             {
                 "op_id": str(op_id),
@@ -1509,786 +1203,3 @@ class RootUsageBudgetTracker:
             for op_id, item in self.unknown_model_ops.items()
             if isinstance(item, dict)
         ]
-
-    @property
-    def in_flight_model_ops(self) -> dict[str, dict[str, Any]]:
-        op_ids = set(self.reserved_model_calls_by_op) | set(self.reserved_tokens_by_op)
-        return {
-            op_id: {
-                "calls": int(self.reserved_model_calls_by_op.get(op_id, 0)),
-                "reserved_tokens": int(self.reserved_tokens_by_op.get(op_id, 0)),
-                "run_id": self.model_op_run_ids.get(op_id),
-            }
-            for op_id in sorted(op_ids)
-        }
-
-    def _is_settled(self, domain: str, op_id: str) -> bool:
-        if domain in ("mc", "mt") and op_id in self.unknown_model_ops:
-            return False
-        parsed = _parse_sequential_op(domain, op_id)
-        if parsed is not None:
-            intervals = self.settled_stream_intervals.get(parsed[0])
-            if intervals is not None and _intervals_contains(intervals, parsed[2]):
-                return True
-        return _recent_settled_token(domain, op_id) in self._recent_settled_set
-
-    def _push_recent_settled(self, token: str) -> None:
-        if token in self._recent_settled_set:
-            return
-        self.recent_settled_ops.append(token)
-        self._recent_settled_set.add(token)
-        while len(self.recent_settled_ops) > MAX_RECENT_SETTLED_OPS:
-            self._recent_settled_set.discard(self.recent_settled_ops.pop(0))
-            self.compacted_settled_ops_count += 1
-            self.evicted_settled_ops_count += 1
-
-    def _active_stream_keys(self) -> set[str]:
-        active: set[str] = set()
-        for op_id in (*self.reserved_model_calls_by_op, *self.reserved_tokens_by_op, *self.unknown_model_ops):
-            for dom in ("mc", "mt"):
-                if (parsed := _parse_sequential_op(dom, op_id)) is not None:
-                    active.add(parsed[0])
-        for action_id in (*self.reserved_by_action, *self.unknown_pending_by_action):
-            if (parsed := _parse_sequential_op("ac", action_id)) is not None:
-                active.add(parsed[0])
-        return active
-
-    def _prune_stream_watermarks(self, *, protect_key: str | None = None) -> None:
-        for key, intervals in list(self.settled_stream_intervals.items()):
-            if len(intervals) > MAX_INTERVALS_PER_STREAM:
-                excess = len(intervals) - MAX_INTERVALS_PER_STREAM
-                self.evicted_settled_ops_count += _intervals_count(intervals[:excess])
-                self._set_stream_intervals(key, intervals[excess:])
-
-        if len(self.settled_stream_intervals) > MAX_SETTLED_STREAM_WATERMARKS:
-            active_keys = self._active_stream_keys()
-            if protect_key:
-                active_keys.add(protect_key)
-            candidates = [k for k in self.settled_stream_intervals if k not in active_keys]
-            # 优先淘汰最旧的轻量流，保护高调用量主流长期留在热水位线表中
-            candidates.sort(key=lambda k: self.settled_stream_intervals[k][-1][1] >= MAX_SETTLED_STREAM_WATERMARKS)
-            for key in candidates:
-                if len(self.settled_stream_intervals) <= MAX_SETTLED_STREAM_WATERMARKS:
-                    break
-                self.evicted_settled_ops_count += _intervals_count(self.settled_stream_intervals.pop(key, ()))
-                self.settled_stream_watermarks.pop(key, None)
-
-        total_intervals = sum(len(ivs) for ivs in self.settled_stream_intervals.values())
-        if total_intervals > MAX_TOTAL_HOT_INTERVALS:
-            active_keys = self._active_stream_keys()
-            if protect_key:
-                active_keys.add(protect_key)
-            for key in list(self.settled_stream_intervals):
-                if total_intervals <= MAX_TOTAL_HOT_INTERVALS:
-                    break
-                if key in active_keys or len(self.settled_stream_intervals[key]) <= 1:
-                    continue
-                ivs = self.settled_stream_intervals.pop(key)
-                self.settled_stream_watermarks.pop(key, None)
-                total_intervals -= len(ivs)
-                self.evicted_settled_ops_count += _intervals_count(ivs)
-
-    def _record_settled(self, domain: str, op_id: str) -> bool:
-        """登记已结算 op_id；若已存在于区间集或近期缓存则返回 False。"""
-        parsed = _parse_sequential_op(domain, op_id)
-        if parsed is not None:
-            watermark_key, _prefix, seq = parsed
-            merged, changed = _intervals_add(self.settled_stream_intervals.get(watermark_key, ()), seq, seq)
-            if not changed:
-                return False
-            self.compacted_settled_ops_count += 1
-            self._set_stream_intervals(watermark_key, merged)
-            self._prune_stream_watermarks(protect_key=watermark_key)
-            return True
-        token = _recent_settled_token(domain, op_id)
-        if token in self._recent_settled_set:
-            return False
-        self._push_recent_settled(token)
-        return True
-
-    def is_action_settled(self, action_id: str) -> bool:
-        return self._is_settled("ac", action_id)
-
-    def is_model_calls_settled(self, op_id: str) -> bool:
-        return self._is_settled("mc", op_id)
-
-    def is_model_tokens_settled(self, op_id: str) -> bool:
-        return self._is_settled("mt", op_id)
-
-    def is_step_settled(self, step_op_id: str) -> bool:
-        return self._is_settled("st", step_op_id)
-
-    def reserve(self, action_id: str, units: int = 1, *, run_id: str | None = None) -> bool:
-        if units <= 0:
-            return True
-        if action_id in self.reserved_by_action or action_id in self.unknown_pending_by_action or self.is_action_settled(action_id):
-            if run_id and not self.is_action_settled(action_id):
-                self.action_run_ids.setdefault(action_id, str(run_id))
-            return True
-        if self.max_total_actions is not None and self.committed_and_reserved + units > self.max_total_actions:
-            return False
-        self.reserved_by_action[action_id] = int(units)
-        if run_id:
-            self.action_run_ids[action_id] = str(run_id)
-        return True
-
-    def settle(self, action_id: str, *, actual_units: int, unknown: bool = False) -> None:
-        if self.is_action_settled(action_id):
-            return
-        reserved = self.reserved_by_action.pop(action_id, 0)
-        if unknown:
-            self.unknown_pending_by_action[action_id] = max(reserved, max(1, int(actual_units)))
-            return
-        self.unknown_pending_by_action.pop(action_id, None)
-        self.action_run_ids.pop(action_id, None)
-        final_units = max(0, int(actual_units))
-        self._record_settled("ac", action_id)
-        self.settled_actions += final_units
-        if action_id.startswith("subagent:"):
-            self.settled_subagent_spawns_count += final_units
-
-    def release(self, action_id: str) -> None:
-        self.reserved_by_action.pop(action_id, None)
-        self.unknown_pending_by_action.pop(action_id, None)
-        self.action_run_ids.pop(action_id, None)
-
-    @property
-    def needs_unknown_cold_backfill(self) -> bool:
-        """历史扁平账本（无 unknown_ops_storage=tiered_v1 标记）在冷明细回填完成前严禁溢出丢弃身份。"""
-        return self.unknown_ops_storage != UNKNOWN_OPS_STORAGE_TIERED_V1
-
-    def mark_unknown_ops_storage_tiered(self) -> int:
-        self.unknown_ops_storage = UNKNOWN_OPS_STORAGE_TIERED_V1
-        return self._spill_overflow_unknown_model_ops()
-
-    def _spill_overflow_unknown_model_ops(self) -> int:
-        if self.unknown_ops_storage != UNKNOWN_OPS_STORAGE_TIERED_V1:
-            return 0
-        spilled = 0
-        while len(self.unknown_model_ops) > MAX_HOT_UNKNOWN_MODEL_OPS:
-            entry = self.unknown_model_ops.pop(next(iter(self.unknown_model_ops)))
-            if not isinstance(entry, dict):
-                continue
-            calls = max(0, int(entry.get("calls") or 0))
-            tokens = max(0, int(entry.get("reserved_tokens") or 0))
-            role = str(entry.get("role") or "primary").strip() or "primary"
-            self.spilled_unknown_model_ops_count += 1
-            self.spilled_unknown_model_calls += calls
-            self.spilled_unknown_model_tokens += tokens
-            _bump_counter(self.spilled_unknown_calls_by_role, role, calls)
-            _bump_counter(self.spilled_unknown_tokens_by_role, role, tokens)
-            spilled += 1
-        return spilled
-
-    def _decrement_spilled_unknown_totals(self, *, calls: int, reserved_tokens: int, role: str) -> None:
-        if self.spilled_unknown_model_ops_count <= 0:
-            return
-        eff_role = str(role or "primary").strip() or "primary"
-        self.spilled_unknown_model_ops_count = max(0, int(self.spilled_unknown_model_ops_count) - 1)
-        dec_calls = min(max(0, int(calls)), max(0, int(self.spilled_unknown_model_calls)))
-        dec_tokens = min(max(0, int(reserved_tokens)), max(0, int(self.spilled_unknown_model_tokens)))
-        self.spilled_unknown_model_calls = max(0, int(self.spilled_unknown_model_calls) - dec_calls)
-        self.spilled_unknown_model_tokens = max(0, int(self.spilled_unknown_model_tokens) - dec_tokens)
-        _dec_counter(self.spilled_unknown_calls_by_role, eff_role, dec_calls)
-        _dec_counter(self.spilled_unknown_tokens_by_role, eff_role, dec_tokens)
-
-    def _pop_model_op_tracking(self, op_id: str) -> tuple[int, int, str | None, str | None]:
-        return (
-            self.reserved_model_calls_by_op.pop(op_id, 0),
-            self.reserved_tokens_by_op.pop(op_id, 0),
-            self.model_op_run_ids.pop(op_id, None),
-            self.model_op_roles.pop(op_id, None),
-        )
-
-    def _effective_unknown_limit(self, override: int | None) -> int | None:
-        raw = override if override is not None else self.max_pending_unknown_model_ops
-        return max(1, int(raw)) if raw is not None else None
-
-    def rehydrate_spilled_unknown_model_op(
-        self,
-        op_id: str,
-        *,
-        calls: int,
-        reserved_tokens: int,
-        role: str = "primary",
-        run_id: str | None = None,
-        disposition: str = "stream_interrupted_unknown",
-        updated_at: str | None = None,
-    ) -> bool:
-        """从冷明细存储将单笔已溢出的 UNKNOWN 模型调用无损还原回热 map 并扣减冷标量。"""
-        if op_id in self.unknown_model_ops or self.spilled_unknown_model_ops_count <= 0:
-            return False
-        if self.is_model_calls_settled(op_id) or self.is_model_tokens_settled(op_id):
-            return False
-        eff_calls = max(0, int(calls))
-        eff_tokens = max(0, int(reserved_tokens))
-        eff_role = str(role or "primary").strip() or "primary"
-        self._decrement_spilled_unknown_totals(calls=eff_calls, reserved_tokens=eff_tokens, role=eff_role)
-        self.unknown_model_ops[op_id] = _normalize_unknown_entry(
-            {
-                "calls": eff_calls,
-                "reserved_tokens": eff_tokens,
-                "role": eff_role,
-                "disposition": disposition,
-                "updated_at": updated_at or "",
-            },
-            run_id=run_id,
-        )
-        return True
-
-    def reserve_model_call(
-        self,
-        op_id: str,
-        calls: int = 1,
-        *,
-        reserve_tokens: int = 0,
-        run_id: str | None = None,
-        role: str = "primary",
-        max_pending_unknown_model_ops: int | None = None,
-    ) -> tuple[bool, str | None]:
-        units = max(0, int(calls))
-        eff_reserve_tokens = max(0, int(reserve_tokens))
-        clean_role = str(role or "primary").strip() or "primary"
-        already_settled = self.is_model_calls_settled(op_id)
-        if op_id in self.reserved_model_calls_by_op or op_id in self.reserved_tokens_by_op or op_id in self.unknown_model_ops or already_settled:
-            if not already_settled and op_id not in self.unknown_model_ops:
-                if run_id:
-                    self.model_op_run_ids.setdefault(op_id, str(run_id))
-                self.model_op_roles.setdefault(op_id, clean_role)
-            return True, None
-        eff_max_unk = self._effective_unknown_limit(max_pending_unknown_model_ops)
-        if eff_max_unk is not None and self.unknown_model_ops_count >= eff_max_unk:
-            return False, "root_unknown_model_ops_backpressure_exceeded"
-        if self.max_total_tokens is not None and (
-            self.committed_and_reserved_tokens >= self.max_total_tokens
-            or (eff_reserve_tokens > 0 and self.committed_and_reserved_tokens + eff_reserve_tokens > self.max_total_tokens)
-        ):
-            return False, "root_tokens_budget_exceeded"
-        if units > 0 and self.max_model_calls is not None and self.committed_and_reserved_model_calls + units > self.max_model_calls:
-            return False, "root_model_calls_budget_exceeded"
-        if units > 0:
-            self.reserved_model_calls_by_op[op_id] = units
-        if eff_reserve_tokens > 0:
-            self.reserved_tokens_by_op[op_id] = eff_reserve_tokens
-        if units > 0 or eff_reserve_tokens > 0:
-            self.model_op_roles[op_id] = clean_role
-            if run_id:
-                self.model_op_run_ids[op_id] = str(run_id)
-        return True, None
-
-    def mark_model_call_unknown(
-        self,
-        op_id: str,
-        *,
-        calls: int = 1,
-        estimated_tokens: int | None = None,
-        run_id: str | None = None,
-        role: str | None = None,
-        disposition: str = "stream_interrupted_unknown",
-        updated_at: str | None = None,
-    ) -> None:
-        reserved_calls, reserved_tokens, stored_run_id, stored_role = self._pop_model_op_tracking(op_id)
-        if self.is_model_calls_settled(op_id) or self.is_model_tokens_settled(op_id):
-            return
-        existing = self.unknown_model_ops.pop(op_id, None)
-        existing_dict = existing if isinstance(existing, dict) else {}
-        cand_tokens = int(estimated_tokens) if estimated_tokens is not None and int(estimated_tokens) > 0 else reserved_tokens
-        self.unknown_model_ops[op_id] = _normalize_unknown_entry(
-            {
-                "calls": max(int(existing_dict.get("calls") or 0), reserved_calls, max(1, int(calls))),
-                "reserved_tokens": max(int(existing_dict.get("reserved_tokens") or 0), max(0, cand_tokens)),
-                "role": role or stored_role or existing_dict.get("role") or "primary",
-                "disposition": disposition,
-                "updated_at": updated_at or "",
-            },
-            run_id=str(run_id or stored_run_id or existing_dict.get("run_id") or "") or None,
-            default_updated_at=True,
-        )
-        self._spill_overflow_unknown_model_ops()
-
-    def write_off_unknown_model_call(
-        self,
-        op_id: str,
-        *,
-        calls: int | None = None,
-        tokens: int | None = None,
-        reason: str = "operator_write_off",
-    ) -> dict[str, Any] | None:
-        """显式核销 UNKNOWN 模型调用：仅迁入 written_off_* 桶，严禁混入已确认消耗 settled_*。"""
-        entry = self.unknown_model_ops.pop(op_id, None)
-        if not isinstance(entry, dict):
-            return None
-        prev_calls = max(0, int(entry.get("calls") or 0))
-        prev_tokens = max(0, int(entry.get("reserved_tokens") or 0))
-        eff_calls = prev_calls if calls is None else max(0, int(calls))
-        eff_tokens = prev_tokens if tokens is None else max(0, int(tokens))
-        eff_role = str(entry.get("role") or "primary").strip() or "primary"
-        self._record_settled("mc", op_id)
-        self._record_settled("mt", op_id)
-        self.written_off_model_calls += eff_calls
-        self.written_off_total_tokens += eff_tokens
-        _bump_counter(self.written_off_model_calls_by_role, eff_role, eff_calls)
-        _bump_counter(self.written_off_tokens_by_role, eff_role, eff_tokens)
-        return {
-            "op_id": op_id,
-            "role": eff_role,
-            "written_off_calls": eff_calls,
-            "written_off_tokens": eff_tokens,
-            "previous_unknown_calls": prev_calls,
-            "previous_unknown_tokens": prev_tokens,
-            "reason": str(reason or "operator_write_off").strip()[:64] or "operator_write_off",
-        }
-
-    def _settle_model_usage_with_receipt(
-        self,
-        op_id: str,
-        *,
-        model_calls: int = 0,
-        total_tokens: int = 0,
-        steps: int = 0,
-        role: str | None = None,
-    ) -> dict[str, Any]:
-        had_reserved = op_id in self.reserved_model_calls_by_op or op_id in self.reserved_tokens_by_op
-        _, _, _, stored_role = self._pop_model_op_tracking(op_id)
-        unknown_entry = self.unknown_model_ops.pop(op_id, None)
-        eff_role = str(role or stored_role or (unknown_entry.get("role") if isinstance(unknown_entry, dict) else None) or "primary").strip() or "primary"
-        calls, tokens, step_inc = max(0, int(model_calls)), max(0, int(total_tokens)), max(0, int(steps))
-        settled_calls_delta = settled_tokens_delta = 0
-        closed_domains: list[str] = []
-
-        if calls > 0 and (unknown_entry is not None or not self.is_model_calls_settled(op_id)):
-            if not self._record_settled("mc", op_id) and unknown_entry is not None:
-                self.compacted_settled_ops_count += 1
-            closed_domains.append("mc")
-            self.settled_model_calls += calls
-            settled_calls_delta = calls
-            _bump_counter(self.settled_model_calls_by_role, eff_role, calls)
-            if tokens == 0 and _parse_sequential_op("mt", op_id) is not None and (unknown_entry is not None or not self.is_model_tokens_settled(op_id)):
-                if not self._record_settled("mt", op_id) and unknown_entry is not None:
-                    self.compacted_settled_ops_count += 1
-                closed_domains.append("mt")
-        if tokens > 0 and (unknown_entry is not None or not self.is_model_tokens_settled(op_id)):
-            if not self._record_settled("mt", op_id) and unknown_entry is not None:
-                self.compacted_settled_ops_count += 1
-            if "mt" not in closed_domains:
-                closed_domains.append("mt")
-            self.settled_total_tokens += tokens
-            settled_tokens_delta = tokens
-            _bump_counter(self.settled_tokens_by_role, eff_role, tokens)
-        if unknown_entry is not None and calls == 0 and tokens == 0:
-            self._record_settled("mc", op_id)
-            self._record_settled("mt", op_id)
-            closed_domains = ["mc", "mt"]
-
-        step_delta = 0
-        if step_inc > 0:
-            before_steps = self.settled_steps
-            self.settle_step(op_id, steps=step_inc)
-            step_delta = self.settled_steps - before_steps
-            if step_delta > 0 and "st" not in closed_domains:
-                closed_domains.append("st")
-
-        return {
-            "changed": had_reserved or unknown_entry is not None or bool(closed_domains) or step_delta > 0,
-            "had_reserved": had_reserved,
-            "had_unknown": unknown_entry is not None,
-            "settled_calls_delta": settled_calls_delta,
-            "settled_tokens_delta": settled_tokens_delta,
-            "step_delta": step_delta,
-            "closed_domains": closed_domains,
-            "role": eff_role,
-        }
-
-    def settle_model_usage(
-        self,
-        op_id: str,
-        *,
-        model_calls: int = 0,
-        total_tokens: int = 0,
-        steps: int = 0,
-        role: str | None = None,
-    ) -> None:
-        self._settle_model_usage_with_receipt(op_id, model_calls=model_calls, total_tokens=total_tokens, steps=steps, role=role)
-
-    def settle_step(self, step_op_id: str, *, steps: int = 1) -> None:
-        step_inc = max(0, int(steps))
-        if step_inc > 0 and not self.is_step_settled(step_op_id):
-            self._record_settled("st", step_op_id)
-            self.settled_steps += step_inc
-
-    def release_model_call(self, op_id: str) -> None:
-        """释放发包前中止（not_sent）的模型预留额度；顺序流以 0 消耗闭合区间空洞。"""
-        self._pop_model_op_tracking(op_id)
-        if op_id not in self.unknown_model_ops and _parse_sequential_op("mc", op_id) is not None:
-            self._record_settled("mc", op_id)
-            self._record_settled("mt", op_id)
-
-    def holds_model_op(self, op_id: str) -> bool:
-        return op_id in self.reserved_model_calls_by_op or op_id in self.reserved_tokens_by_op or op_id in self.unknown_model_ops
-
-    def holds_action(self, action_id: str) -> bool:
-        return action_id in self.reserved_by_action or action_id in self.unknown_pending_by_action
-
-    @staticmethod
-    def _action_belongs_to_runs(action_id: str, owner_run_id: str | None, run_id_set: set[str], extra_action_ids: set[str]) -> str | None:
-        if owner_run_id and owner_run_id in run_id_set:
-            return owner_run_id
-        if action_id.startswith("subagent:") and (candidate := action_id[len("subagent:") :].strip()) in run_id_set:
-            return candidate
-        return owner_run_id if action_id in extra_action_ids else None
-
-    @staticmethod
-    def _model_op_belongs_to_runs(op_id: str, owner_run_id: str | None, run_id_set: set[str]) -> str | None:
-        if owner_run_id and owner_run_id in run_id_set:
-            return owner_run_id
-        if op_id.startswith("model:"):
-            for seg in op_id.split(":")[1:3]:
-                if seg in run_id_set:
-                    return seg
-        return None
-
-    def collect_run_reservations(
-        self,
-        run_ids: Sequence[str],
-        *,
-        extra_action_ids: Sequence[str] = (),
-        ensure_subagent_run_ids: Sequence[str] = (),
-    ) -> dict[str, Any]:
-        """收集指定运行集合在当前根上的全部在途动作（含 UNKNOWN）与模型/Token 预留（纯只读）。"""
-        run_id_set = {str(rid).strip() for rid in run_ids if str(rid).strip()}
-        extra_set = {str(aid).strip() for aid in extra_action_ids if str(aid).strip()}
-        reserved_actions: dict[str, int] = {}
-        unknown_actions: dict[str, int] = {}
-        action_owners: dict[str, str] = {}
-        for src, dst in ((self.reserved_by_action, reserved_actions), (self.unknown_pending_by_action, unknown_actions)):
-            for act_id, units in src.items():
-                owner = self._action_belongs_to_runs(act_id, self.action_run_ids.get(act_id), run_id_set, extra_set)
-                if owner is not None or act_id in extra_set:
-                    dst[act_id] = int(units)
-                    if owner:
-                        action_owners[act_id] = owner
-        for rid in ensure_subagent_run_ids:
-            cleaned_rid = str(rid).strip()
-            if not cleaned_rid:
-                continue
-            sub_key = f"subagent:{cleaned_rid}"
-            if sub_key not in reserved_actions and sub_key not in unknown_actions and not self.is_action_settled(sub_key):
-                reserved_actions[sub_key] = 1
-                action_owners[sub_key] = cleaned_rid
-
-        reserved_model_calls: dict[str, int] = {}
-        reserved_tokens: dict[str, int] = {}
-        model_owners: dict[str, str] = {}
-        model_roles: dict[str, str] = {}
-        for op_id in set(self.reserved_model_calls_by_op) | set(self.reserved_tokens_by_op):
-            owner = self._model_op_belongs_to_runs(op_id, self.model_op_run_ids.get(op_id), run_id_set)
-            if owner is not None:
-                if op_id in self.reserved_model_calls_by_op:
-                    reserved_model_calls[op_id] = int(self.reserved_model_calls_by_op[op_id])
-                if op_id in self.reserved_tokens_by_op:
-                    reserved_tokens[op_id] = int(self.reserved_tokens_by_op[op_id])
-                model_owners[op_id] = owner
-                if op_id in self.model_op_roles:
-                    model_roles[op_id] = self.model_op_roles[op_id]
-
-        unknown_bundle = {
-            op_id: _normalize_unknown_entry(item, run_id=owner)
-            for op_id, item in self.unknown_model_ops.items()
-            if isinstance(item, dict)
-            and (owner := self._model_op_belongs_to_runs(op_id, item.get("run_id") if isinstance(item.get("run_id"), str) else None, run_id_set)) is not None
-        }
-        return {
-            "reserved_actions": reserved_actions,
-            "unknown_actions": unknown_actions,
-            "action_owners": action_owners,
-            "reserved_model_calls": reserved_model_calls,
-            "reserved_tokens": reserved_tokens,
-            "unknown_model_ops": unknown_bundle,
-            "spilled_unknown_model_ops": {},
-            "model_owners": model_owners,
-            "model_roles": model_roles,
-        }
-
-    def can_accept_transferred_reservations(
-        self,
-        bundle: dict[str, Any],
-        *,
-        max_pending_unknown_model_ops: int | None = None,
-    ) -> tuple[bool, str | None]:
-        """原子预检目标根能否完整承接迁入的全部在途/热+冷 UNKNOWN 预留（不修改状态）。"""
-        unknown_in: dict[str, dict[str, Any]] = {**(bundle.get("spilled_unknown_model_ops") or {}), **(bundle.get("unknown_model_ops") or {})}
-        existing_actions = set(self.reserved_by_action) | set(self.unknown_pending_by_action)
-        add_actions = sum(
-            int(v)
-            for src in (bundle.get("reserved_actions") or {}, bundle.get("unknown_actions") or {})
-            for k, v in src.items()
-            if k not in existing_actions and not self.is_action_settled(k) and int(v) > 0
-        )
-        if self.max_total_actions is not None and add_actions > 0 and self.committed_and_reserved + add_actions > self.max_total_actions:
-            return False, "root_actions_budget_exceeded"
-
-        new_unknown_ops = {
-            k: item
-            for k, item in unknown_in.items()
-            if isinstance(item, dict) and k not in self.unknown_model_ops
-        }
-        new_unknown_count = sum(1 for k in new_unknown_ops if not self.is_model_calls_settled(k) and not self.is_model_tokens_settled(k))
-        eff_max_unk = self._effective_unknown_limit(max_pending_unknown_model_ops)
-        if eff_max_unk is not None and new_unknown_count > 0 and self.unknown_model_ops_count + new_unknown_count > eff_max_unk:
-            return False, "root_unknown_model_ops_backpressure_exceeded"
-
-        add_calls = sum(
-            int(v)
-            for k, v in (bundle.get("reserved_model_calls") or {}).items()
-            if k not in self.reserved_model_calls_by_op and k not in self.unknown_model_ops and not self.is_model_calls_settled(k) and int(v) > 0
-        ) + sum(max(0, int(item.get("calls") or 0)) for k, item in new_unknown_ops.items() if not self.is_model_calls_settled(k))
-        if add_calls > 0 and self.max_model_calls is not None and self.committed_and_reserved_model_calls + add_calls > self.max_model_calls:
-            return False, "root_model_calls_budget_exceeded"
-
-        add_tokens = sum(
-            int(v)
-            for k, v in (bundle.get("reserved_tokens") or {}).items()
-            if k not in self.reserved_tokens_by_op and k not in self.unknown_model_ops and not self.is_model_tokens_settled(k) and int(v) > 0
-        ) + sum(max(0, int(item.get("reserved_tokens") or 0)) for k, item in new_unknown_ops.items() if not self.is_model_tokens_settled(k))
-        if self.max_total_tokens is not None and (
-            (add_tokens > 0 and self.committed_and_reserved_tokens + add_tokens > self.max_total_tokens)
-            or ((add_calls > 0 or add_tokens > 0) and self.committed_and_reserved_tokens >= self.max_total_tokens)
-        ):
-            return False, "root_tokens_budget_exceeded"
-        return True, None
-
-    def remove_transferred_reservations(self, bundle: dict[str, Any]) -> None:
-        for act_id in (*((bundle.get("reserved_actions") or ())), *((bundle.get("unknown_actions") or ()))):
-            self.reserved_by_action.pop(act_id, None)
-            self.unknown_pending_by_action.pop(act_id, None)
-            self.action_run_ids.pop(act_id, None)
-        for op_id in set(bundle.get("reserved_model_calls") or ()) | set(bundle.get("reserved_tokens") or ()):
-            self._pop_model_op_tracking(op_id)
-        for op_id in bundle.get("unknown_model_ops") or ():
-            self.unknown_model_ops.pop(op_id, None)
-        for op_id, item in (bundle.get("spilled_unknown_model_ops") or {}).items():
-            if op_id in self.unknown_model_ops:
-                self.unknown_model_ops.pop(op_id, None)
-            elif isinstance(item, dict) and self.spilled_unknown_model_ops_count > 0:
-                self._decrement_spilled_unknown_totals(
-                    calls=max(0, int(item.get("calls") or 0)),
-                    reserved_tokens=max(0, int(item.get("reserved_tokens") or 0)),
-                    role=str(item.get("role") or "primary"),
-                )
-
-    def apply_transferred_reservations(self, bundle: dict[str, Any]) -> None:
-        action_owners: dict[str, str] = bundle.get("action_owners") or {}
-        model_owners: dict[str, str] = bundle.get("model_owners") or {}
-        model_roles: dict[str, str] = bundle.get("model_roles") or {}
-        for act_id, units in (bundle.get("reserved_actions") or {}).items():
-            if int(units) > 0 and act_id not in self.reserved_by_action and act_id not in self.unknown_pending_by_action and not self.is_action_settled(act_id):
-                self.reserved_by_action[act_id] = int(units)
-                if act_id in action_owners:
-                    self.action_run_ids[act_id] = action_owners[act_id]
-        for act_id, units in (bundle.get("unknown_actions") or {}).items():
-            if int(units) > 0 and act_id not in self.unknown_pending_by_action and not self.is_action_settled(act_id):
-                self.reserved_by_action.pop(act_id, None)
-                self.unknown_pending_by_action[act_id] = int(units)
-                if act_id in action_owners:
-                    self.action_run_ids[act_id] = action_owners[act_id]
-        for src_key, dst, settled_fn in (
-            ("reserved_model_calls", self.reserved_model_calls_by_op, self.is_model_calls_settled),
-            ("reserved_tokens", self.reserved_tokens_by_op, self.is_model_tokens_settled),
-        ):
-            for op_id, val in (bundle.get(src_key) or {}).items():
-                if int(val) > 0 and op_id not in dst and op_id not in self.unknown_model_ops and not settled_fn(op_id):
-                    dst[op_id] = int(val)
-                    if op_id in model_owners:
-                        self.model_op_run_ids[op_id] = model_owners[op_id]
-                    if op_id in model_roles:
-                        self.model_op_roles[op_id] = model_roles[op_id]
-        combined_unknown = {**(bundle.get("spilled_unknown_model_ops") or {}), **(bundle.get("unknown_model_ops") or {})}
-        for op_id, item in combined_unknown.items():
-            if (
-                isinstance(item, dict)
-                and op_id not in self.unknown_model_ops
-                and not self.is_model_calls_settled(op_id)
-                and not self.is_model_tokens_settled(op_id)
-            ):
-                self._pop_model_op_tracking(op_id)
-                self.unknown_model_ops[op_id] = _normalize_unknown_entry(item, default_updated_at=True)
-        self._spill_overflow_unknown_model_ops()
-
-    def to_dict(self) -> dict[str, Any]:
-        if len(self.unknown_model_ops) > MAX_HOT_UNKNOWN_MODEL_OPS:
-            self._spill_overflow_unknown_model_ops()
-        stream_watermarks: dict[str, int] = {}
-        stream_gap_ranges: dict[str, list[list[int]]] = {}
-        for k, ivs in self.settled_stream_intervals.items():
-            if not ivs:
-                continue
-            if ivs[0][0] == 1:
-                stream_watermarks[str(k)] = int(ivs[0][1])
-                gaps = [[int(lo), int(hi)] for lo, hi in ivs[1:]]
-            else:
-                gaps = [[int(lo), int(hi)] for lo, hi in ivs]
-            if gaps:
-                stream_gap_ranges[str(k)] = gaps
-        active_actions = set(self.reserved_by_action) | set(self.unknown_pending_by_action)
-        active_model_ops = set(self.reserved_model_calls_by_op) | set(self.reserved_tokens_by_op)
-        payload: dict[str, Any] = {
-            "v": ROOT_BUDGET_LEDGER_VERSION,
-            "max_total_actions": int(self.max_total_actions) if self.max_total_actions is not None else None,
-            "max_total_actions_source": self.max_total_actions_source,
-            "settled_actions": int(self.settled_actions),
-            "settled_tool_actions": int(self.settled_tool_actions),
-            "settled_subagent_spawns": int(self.settled_subagent_spawns),
-            "settled_subagent_spawns_count": int(self.settled_subagent_spawns_count),
-            "reserved_by_action": _pos_int_map(self.reserved_by_action),
-            "unknown_pending_by_action": _pos_int_map(self.unknown_pending_by_action),
-            "action_run_ids": _active_str_map(self.action_run_ids, active_actions),
-            "max_model_calls": int(self.max_model_calls) if self.max_model_calls is not None else None,
-            "settled_model_calls": int(self.settled_model_calls),
-            "settled_model_calls_by_role": _pos_int_map(self.settled_model_calls_by_role),
-            "reserved_model_calls_by_op": _pos_int_map(self.reserved_model_calls_by_op),
-            "max_total_tokens": int(self.max_total_tokens) if self.max_total_tokens is not None else None,
-            "settled_total_tokens": int(self.settled_total_tokens),
-            "settled_tokens_by_role": _pos_int_map(self.settled_tokens_by_role),
-            "reserved_tokens_by_op": _pos_int_map(self.reserved_tokens_by_op),
-            "unknown_model_ops": {str(k): _normalize_unknown_entry(v) for k, v in self.unknown_model_ops.items() if isinstance(v, dict)},
-            "written_off_model_calls": int(self.written_off_model_calls),
-            "written_off_total_tokens": int(self.written_off_total_tokens),
-            "model_op_run_ids": _active_str_map(self.model_op_run_ids, active_model_ops),
-            "model_op_roles": _active_str_map(self.model_op_roles, active_model_ops),
-            "in_flight_model_ops": self.in_flight_model_ops,
-            "settled_steps": int(self.settled_steps),
-            "settled_stream_watermarks": stream_watermarks,
-            "recent_settled_ops": list(self.recent_settled_ops[-MAX_RECENT_SETTLED_OPS:]),
-            "compacted_settled_ops_count": int(self.compacted_settled_ops_count),
-            "evicted_settled_ops_count": int(self.evicted_settled_ops_count),
-        }
-        if self.unknown_ops_storage == UNKNOWN_OPS_STORAGE_TIERED_V1:
-            payload["unknown_ops_storage"] = UNKNOWN_OPS_STORAGE_TIERED_V1
-        if stream_gap_ranges:
-            payload["settled_stream_gap_ranges"] = stream_gap_ranges
-        if self.spilled_unknown_model_ops_count > 0:
-            payload["spilled_unknown_model_ops_count"] = int(self.spilled_unknown_model_ops_count)
-            payload["spilled_unknown_model_calls"] = int(self.spilled_unknown_model_calls)
-            payload["spilled_unknown_model_tokens"] = int(self.spilled_unknown_model_tokens)
-            if spilled_calls_role := _pos_int_map(self.spilled_unknown_calls_by_role):
-                payload["spilled_unknown_calls_by_role"] = spilled_calls_role
-            if spilled_tokens_role := _pos_int_map(self.spilled_unknown_tokens_by_role):
-                payload["spilled_unknown_tokens_by_role"] = spilled_tokens_role
-        if self.max_pending_unknown_model_ops is not None:
-            payload["max_pending_unknown_model_ops"] = int(self.max_pending_unknown_model_ops)
-        if wo_calls_role := _pos_int_map(self.written_off_model_calls_by_role):
-            payload["written_off_model_calls_by_role"] = wo_calls_role
-        if wo_tokens_role := _pos_int_map(self.written_off_tokens_by_role):
-            payload["written_off_tokens_by_role"] = wo_tokens_role
-        return payload
-
-    @classmethod
-    def from_dict(
-        cls,
-        raw: dict[str, Any] | None,
-        *,
-        default_max_total_actions: int | None = None,
-    ) -> "RootUsageBudgetTracker":
-        _validate_positive_int_opt(default_max_total_actions, "default_max_total_actions")
-        if not isinstance(raw, dict):
-            return cls(
-                max_total_actions=default_max_total_actions,
-                max_total_actions_source=ACTION_LIMIT_SOURCE_EXPLICIT if default_max_total_actions is not None else ACTION_LIMIT_SOURCE_UNLIMITED,
-            )
-        raw_source = raw.get("max_total_actions_source")
-        if "max_total_actions" not in raw:
-            if default_max_total_actions is None:
-                raise ValueError("root_budget_state 缺少 max_total_actions 字段，拒绝静默放宽为不设限")
-            max_total: int | None = int(default_max_total_actions)
-            max_total_source = ACTION_LIMIT_SOURCE_LEGACY_UNKNOWN
-        else:
-            raw_max = raw["max_total_actions"]
-            if raw_max is None:
-                if isinstance(raw_source, str) and raw_source != ACTION_LIMIT_SOURCE_UNLIMITED:
-                    raise ValueError(f"root_budget_state max_total_actions 为空但来源标记为 {raw_source}，拒绝静默放宽")
-                max_total = None
-                max_total_source = ACTION_LIMIT_SOURCE_UNLIMITED
-            elif not _is_pos_int(raw_max):
-                raise ValueError(f"root_budget_state 非法的 max_total_actions: {raw_max!r}")
-            else:
-                max_total = int(raw_max)
-                max_total_source = (
-                    str(raw_source)
-                    if raw_source in (ACTION_LIMIT_SOURCE_EXPLICIT, ACTION_LIMIT_SOURCE_LEGACY_DEFAULT, ACTION_LIMIT_SOURCE_LEGACY_UNKNOWN)
-                    else ACTION_LIMIT_SOURCE_LEGACY_UNKNOWN
-                )
-
-        res_calls = _pos_int_map(raw.get("reserved_model_calls_by_op"))
-        res_tokens = _pos_int_map(raw.get("reserved_tokens_by_op"))
-        model_op_run_ids = _str_map(raw.get("model_op_run_ids"))
-        model_op_roles = _str_map(raw.get("model_op_roles"))
-        if isinstance(in_flight_raw := raw.get("in_flight_model_ops"), dict):
-            for op_id, item in in_flight_raw.items():
-                if not isinstance(op_id, str) or not isinstance(item, dict):
-                    continue
-                if op_id not in res_calls and int(item.get("calls") or 0) > 0:
-                    res_calls[op_id] = int(item["calls"])
-                if op_id not in res_tokens and int(item.get("reserved_tokens") or 0) > 0:
-                    res_tokens[op_id] = int(item["reserved_tokens"])
-                if op_id not in model_op_run_ids and isinstance(item.get("run_id"), str) and item["run_id"]:
-                    model_op_run_ids[op_id] = item["run_id"]
-                if op_id not in model_op_roles and isinstance(item.get("role"), str) and item["role"]:
-                    model_op_roles[op_id] = item["role"]
-
-        unknown_raw = raw.get("unknown_model_ops")
-        unknown_model_ops = (
-            {op_id: _normalize_unknown_entry(item) for op_id, item in unknown_raw.items() if isinstance(op_id, str) and isinstance(item, dict)}
-            if isinstance(unknown_raw, dict)
-            else {}
-        )
-        unknown_ops_storage = (
-            UNKNOWN_OPS_STORAGE_TIERED_V1
-            if raw.get("unknown_ops_storage") == UNKNOWN_OPS_STORAGE_TIERED_V1 or not unknown_model_ops
-            else UNKNOWN_OPS_STORAGE_LEGACY_INLINE
-        )
-        decoded_intervals: dict[str, list[tuple[int, int]]] = {}
-        _merge_intervals_into_map(decoded_intervals, raw.get("settled_stream_watermarks"))
-        _merge_intervals_into_map(decoded_intervals, raw.get("settled_stream_gap_ranges"))
-        recent_raw = raw.get("recent_settled_ops")
-        tracker = cls(
-            max_total_actions=max_total,
-            max_total_actions_source=max_total_source,
-            settled_actions=max(0, int(raw.get("settled_actions") or 0)),
-            settled_subagent_spawns_count=max(
-                max(0, int(raw.get("settled_subagent_spawns_count") or 0)),
-                max(0, int(raw.get("settled_subagent_spawns") or 0)),
-            ),
-            reserved_by_action=_pos_int_map(raw.get("reserved_by_action")),
-            unknown_pending_by_action=_pos_int_map(raw.get("unknown_pending_by_action")),
-            action_run_ids=_str_map(raw.get("action_run_ids")),
-            max_model_calls=max(1, int(raw["max_model_calls"])) if raw.get("max_model_calls") is not None else None,
-            settled_model_calls=max(0, int(raw.get("settled_model_calls") or 0)),
-            reserved_model_calls_by_op=res_calls,
-            max_total_tokens=max(1, int(raw["max_total_tokens"])) if raw.get("max_total_tokens") is not None else None,
-            settled_total_tokens=max(0, int(raw.get("settled_total_tokens") or 0)),
-            reserved_tokens_by_op=res_tokens,
-            max_pending_unknown_model_ops=max(1, int(raw["max_pending_unknown_model_ops"])) if raw.get("max_pending_unknown_model_ops") is not None else None,
-            unknown_model_ops=unknown_model_ops,
-            unknown_ops_storage=unknown_ops_storage,
-            spilled_unknown_model_ops_count=max(0, int(raw.get("spilled_unknown_model_ops_count") or 0)),
-            spilled_unknown_model_calls=max(0, int(raw.get("spilled_unknown_model_calls") or 0)),
-            spilled_unknown_model_tokens=max(0, int(raw.get("spilled_unknown_model_tokens") or 0)),
-            spilled_unknown_calls_by_role=_pos_int_map(raw.get("spilled_unknown_calls_by_role")),
-            spilled_unknown_tokens_by_role=_pos_int_map(raw.get("spilled_unknown_tokens_by_role")),
-            written_off_model_calls=max(0, int(raw.get("written_off_model_calls") or 0)),
-            written_off_total_tokens=max(0, int(raw.get("written_off_total_tokens") or 0)),
-            written_off_model_calls_by_role=_pos_int_map(raw.get("written_off_model_calls_by_role")),
-            written_off_tokens_by_role=_pos_int_map(raw.get("written_off_tokens_by_role")),
-            model_op_run_ids=model_op_run_ids,
-            model_op_roles=model_op_roles,
-            settled_model_calls_by_role=_pos_int_map(raw.get("settled_model_calls_by_role")),
-            settled_tokens_by_role=_pos_int_map(raw.get("settled_tokens_by_role")),
-            settled_steps=max(0, int(raw.get("settled_steps") or 0)),
-            settled_stream_intervals=decoded_intervals,
-            recent_settled_ops=[str(item) for item in recent_raw if isinstance(item, str) and item] if isinstance(recent_raw, list) else [],
-            compacted_settled_ops_count=max(0, int(raw.get("compacted_settled_ops_count") or 0)),
-            evicted_settled_ops_count=max(0, int(raw.get("evicted_settled_ops_count") or 0)),
-        )
-        tracker._prune_stream_watermarks()
-        tracker._spill_overflow_unknown_model_ops()
-        return tracker

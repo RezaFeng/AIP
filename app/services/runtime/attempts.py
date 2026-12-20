@@ -5,26 +5,18 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import hashlib
-import json
 from types import EllipsisType
 from typing import Any
 from uuid import uuid4
 
 from ag_ui.core import EventType
-from sqlalchemy import Text, and_, case, cast, event, func, or_, select, update
+from sqlalchemy import and_, case, event, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql import ColumnElement, Select
 
-from app.core.concurrency import (
-    ACTION_LIMIT_SOURCE_EXPLICIT,
-    ACTION_LIMIT_SOURCE_LEGACY_DEFAULT,
-    ACTION_LIMIT_SOURCE_LEGACY_UNKNOWN,
-    ACTION_LIMIT_SOURCE_UNLIMITED,
-    UNKNOWN_OPS_STORAGE_TIERED_V1,
-    RootUsageBudgetTracker,
-)
+from app.core.concurrency import RootBudgetSnapshot
 from app.core.enums.run import (
     InterruptKind,
     RunEventType,
@@ -127,19 +119,12 @@ def mint_lease_token(lease_epoch: int) -> str:
     return f"{prefix}{uuid4().hex[:hex_len]}"
 
 
-def decode_step_cursor(
-    snapshot: RunStepSnapshot,
-    *,
-    legacy_has_trailing_tool_calls: bool = False,
-) -> StepCursor:
-    """单一游标解码器：存在 cursor 时严格校验版本（未知版本失败关闭）；
-    缺失 cursor 时仅保留单向历史读取（退出判据：`SELECT count(*) FROM yp_run_step_snapshot WHERE state_json->>'cursor' IS NULL` 归零后移除）。
-    """
+def decode_step_cursor(snapshot: RunStepSnapshot) -> StepCursor:
+    """单一游标解码器：存在 cursor 时严格校验版本（未知版本失败关闭）；缺失 cursor 时按节点名映射。"""
     return decode_step_cursor_payload(
         snapshot.state_json if isinstance(snapshot.state_json, Mapping) else None,
         node_name=snapshot.node_name,
         pending_interrupt_json=snapshot.pending_interrupt_json if isinstance(snapshot.pending_interrupt_json, Mapping) else None,
-        legacy_has_trailing_tool_calls=legacy_has_trailing_tool_calls,
     )
 
 
@@ -779,142 +764,631 @@ async def requeue_orphaned_run_for_failover(
     return updated
 
 
-async def _cleanup_run_in_flight_budget_reservations(
-    db: AsyncSession,
-    run: AgentRun,
+ROOT_BUDGET_OP_RESERVED_AUDIT_ACTION = "root_budget_op_reserved"
+ROOT_BUDGET_OP_AUDIT_ACTION = "root_budget_op_settled"
+ROOT_BUDGET_OP_UNKNOWN_AUDIT_ACTION = "root_budget_op_unknown"
+ROOT_BUDGET_OP_AUDIT_RESOURCE_TYPE = "root_budget_op"
+
+
+def _root_budget_op_audit_keys(root_id: str, op_key: str) -> tuple[str, str]:
+    op_sha256 = hashlib.sha256(op_key.encode("utf-8")).hexdigest()
+    return f"{root_id}:{op_sha256[:36]}", op_sha256
+
+
+def _action_audit_key(action_id: str) -> str:
+    return f"action:{action_id}"
+
+
+def _step_audit_key(step_op_id: str) -> str:
+    return f"step:{step_op_id}"
+
+
+def _escape_like_prefix(prefix: str) -> str:
+    return prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _is_sqlite_session(db: AsyncSession) -> bool:
+    bind = db.get_bind()
+    return bind is not None and bind.dialect.name == "sqlite"
+
+
+def _validate_positive_int_opt(value: int | None, name: str) -> None:
+    if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 1):
+        raise ValueError(f"{name} 必须为 None 或正整数")
+
+
+def _snapshot_from_root(
+    root: AgentRun,
     *,
-    now: datetime,
-    terminal_non_completed: bool,
-) -> None:
-    """在取消/失败/超时终态或孤儿接管重排队边界清理当前 Run 残留的在途预算预留，杜绝配额永久泄漏。"""
-    if run.parent_run_id is None:
-        root_preview: AgentRun | None = run
-    else:
-        root_id = await resolve_root_run_id(db, run.id)
-        root_preview = await db.get(AgentRun, root_id)
-    if root_preview is None or not isinstance(root_preview.root_budget_state, dict):
-        return
-    preview_tracker = RootUsageBudgetTracker.from_dict(
-        root_preview.root_budget_state,
+    reserved_by_action: dict[str, int] | None = None,
+    unknown_pending_by_action: dict[str, int] | None = None,
+    reserved_model_calls_by_op: dict[str, int] | None = None,
+    reserved_tokens_by_op: dict[str, int] | None = None,
+    unknown_model_ops: dict[str, dict[str, Any]] | None = None,
+    settled_model_calls_by_role: dict[str, int] | None = None,
+    settled_tokens_by_role: dict[str, int] | None = None,
+) -> RootBudgetSnapshot:
+    return RootBudgetSnapshot(
+        max_total_actions=int(root.root_max_total_actions) if root.root_max_total_actions is not None else None,
+        settled_actions=max(0, int(root.root_settled_actions or 0)),
+        settled_subagent_spawns=max(0, int(root.root_settled_subagent_spawns or 0)),
+        reserved_actions=max(0, int(root.root_reserved_actions or 0)),
+        unknown_actions=max(0, int(root.root_unknown_actions or 0)),
+        max_model_calls=int(root.root_max_model_calls) if root.root_max_model_calls is not None else None,
+        settled_model_calls=max(0, int(root.root_settled_model_calls or 0)),
+        reserved_model_calls=max(0, int(root.root_reserved_model_calls or 0)),
+        unknown_model_calls=max(0, int(root.root_unknown_model_calls or 0)),
+        unknown_model_ops_count=max(0, int(root.root_unknown_model_ops_count or 0)),
+        written_off_model_calls=max(0, int(root.root_written_off_model_calls or 0)),
+        max_total_tokens=int(root.root_max_total_tokens) if root.root_max_total_tokens is not None else None,
+        settled_total_tokens=max(0, int(root.root_settled_total_tokens or 0)),
+        reserved_tokens=max(0, int(root.root_reserved_tokens or 0)),
+        unknown_tokens=max(0, int(root.root_unknown_tokens or 0)),
+        written_off_tokens=max(0, int(root.root_written_off_tokens or 0)),
+        max_pending_unknown_model_ops=(
+            int(root.root_max_pending_unknown_model_ops) if root.root_max_pending_unknown_model_ops is not None else None
+        ),
+        settled_steps=max(0, int(root.root_settled_steps or 0)),
+        reserved_by_action=dict(reserved_by_action) if reserved_by_action else {},
+        unknown_pending_by_action=dict(unknown_pending_by_action) if unknown_pending_by_action else {},
+        reserved_model_calls_by_op=dict(reserved_model_calls_by_op) if reserved_model_calls_by_op else {},
+        reserved_tokens_by_op=dict(reserved_tokens_by_op) if reserved_tokens_by_op else {},
+        unknown_model_ops=dict(unknown_model_ops) if unknown_model_ops else {},
+        settled_model_calls_by_role=dict(settled_model_calls_by_role) if settled_model_calls_by_role else {},
+        settled_tokens_by_role=dict(settled_tokens_by_role) if settled_tokens_by_role else {},
     )
-    if (
-        not preview_tracker.reserved_by_action
-        and not preview_tracker.reserved_model_calls_by_op
-        and not preview_tracker.reserved_tokens_by_op
-    ):
-        return
 
-    if run.parent_run_id is None:
-        root = run
-    else:
-        root, _current = await _lock_run_and_verified_root(db, run_id=run.id)
-    if root is None or not isinstance(root.root_budget_state, dict):
-        return
 
-    tracker = RootUsageBudgetTracker.from_dict(
-        root.root_budget_state,
-    )
-    run_actions = list(
-        (
-            await db.scalars(
-                select(RunToolAction).where(
-                    RunToolAction.tenant_id == int(run.tenant_id),
-                    RunToolAction.run_id == run.id,
-                    RunToolAction.is_deleted == 0,
-                )
-            )
-        ).all()
-    )
-    actions_by_key = {f"tool_action:{act.id}": act for act in run_actions}
-    changed = False
+def _action_belongs_to_runs(action_id: str, owner_run_id: str | None, run_id_set: set[str], extra_action_ids: set[str]) -> str | None:
+    if owner_run_id and owner_run_id in run_id_set:
+        return owner_run_id
+    if action_id.startswith("subagent:") and (candidate := action_id[len("subagent:") :].strip()) in run_id_set:
+        return candidate
+    return owner_run_id if action_id in extra_action_ids else None
 
-    for act_key in list(tracker.reserved_by_action):
-        if act_key.startswith("subagent:"):
-            continue
-        owner_rid = tracker.action_run_ids.get(act_key)
-        belongs_to_run = (
-            owner_rid == run.id
-            or act_key in actions_by_key
-            or act_key.startswith(f"safe_tool:{run.id}:")
-        )
-        if not belongs_to_run:
-            continue
-        if not terminal_non_completed:
-            # 孤儿重排队：仅释放无台账记录的 safe_tool 预留；有台账的 tool_action 交由下次认领 reconcile_checkpoint 判定
-            if act_key.startswith(f"safe_tool:{run.id}:"):
-                tracker.release(act_key)
-                changed = True
-            continue
 
-        act_row = actions_by_key.get(act_key)
-        if act_row is not None and act_row.state == ToolActionState.DISPATCHING.value:
-            is_uncertain_side_effect = (
-                act_row.effect == ToolEffect.WRITE.value
-                or act_row.recovery != RecoveryPolicy.SAFE.value
-            )
-            if is_uncertain_side_effect:
-                merged_receipt = dict(act_row.external_receipt or {})
-                merged_receipt.setdefault("recovery_note", "run_terminated_while_dispatching")
-                merged_receipt.setdefault("marked_unknown_at", now.isoformat())
-                res = await db.execute(
-                    update(RunToolAction)
-                    .where(
-                        RunToolAction.id == act_row.id,
-                        RunToolAction.tenant_id == int(run.tenant_id),
-                        RunToolAction.state == ToolActionState.DISPATCHING.value,
-                        RunToolAction.version == act_row.version,
-                    )
-                    .values(
-                        state=ToolActionState.UNKNOWN.value,
-                        failure_disposition=ToolFailureDisposition.UNCERTAIN.value,
-                        external_receipt=merged_receipt,
-                        version=act_row.version + 1,
-                        update_time=now,
-                    )
-                    .execution_options(synchronize_session=False)
-                )
-                if res.rowcount == 1:
-                    act_row.state = ToolActionState.UNKNOWN.value
-                    act_row.failure_disposition = ToolFailureDisposition.UNCERTAIN.value
-                    act_row.external_receipt = merged_receipt
-                    act_row.version += 1
-                tracker.settle(act_key, actual_units=1, unknown=True)
-                changed = True
-            else:
-                tracker.release(act_key)
-                changed = True
+def _model_op_belongs_to_runs(op_id: str, owner_run_id: str | None, run_id_set: set[str]) -> str | None:
+    if owner_run_id and owner_run_id in run_id_set:
+        return owner_run_id
+    if op_id.startswith("model:"):
+        for seg in op_id.split(":")[1:3]:
+            if seg in run_id_set:
+                return seg
+    return None
+
+
+@dataclass(slots=True)
+class _OpState:
+    status: str = "none"  # none | reserved | unknown | settled | released | written_off
+    units: int = 0
+    calls: int = 0
+    reserved_tokens: int = 0
+    role: str = "primary"
+    run_id: str | None = None
+    disposition: str = "stream_interrupted_unknown"
+    updated_at: str | None = None
+    settled_domains: set[str] = field(default_factory=set)
+
+
+@dataclass(slots=True)
+class _ActiveRootOps:
+    reserved_actions: dict[str, dict[str, Any]] = field(default_factory=dict)
+    unknown_actions: dict[str, dict[str, Any]] = field(default_factory=dict)
+    reserved_models: dict[str, dict[str, Any]] = field(default_factory=dict)
+    unknown_models: dict[str, dict[str, Any]] = field(default_factory=dict)
+    settled_action_ids: set[str] = field(default_factory=set)
+    settled_model_calls_by_role: dict[str, int] = field(default_factory=dict)
+    settled_tokens_by_role: dict[str, int] = field(default_factory=dict)
+
+
+def _apply_op_audit_event(state: _OpState, action: str, details: Mapping[str, Any]) -> None:
+    raw_role = details.get("role")
+    if isinstance(raw_role, str) and raw_role.strip():
+        state.role = raw_role.strip()
+    raw_run = details.get("run_id")
+    if isinstance(raw_run, str) and raw_run.strip():
+        state.run_id = raw_run.strip()
+    if isinstance(details.get("updated_at"), str) and details["updated_at"]:
+        state.updated_at = str(details["updated_at"])
+    if isinstance(details.get("disposition"), str) and details["disposition"]:
+        state.disposition = str(details["disposition"])
+
+    if action == ROOT_BUDGET_OP_RESERVED_AUDIT_ACTION:
+        if details.get("active") is False:
+            if state.status == "reserved":
+                state.status = "none"
+                state.units = 0
+                state.calls = 0
+                state.reserved_tokens = 0
+        elif state.status in ("none", "reserved"):
+            state.status = "reserved"
+            state.units = max(0, int(details.get("units") or 0))
+            state.calls = max(0, int(details.get("calls") or 0))
+            state.reserved_tokens = max(0, int(details.get("reserved_tokens") or 0))
+    elif action == ROOT_BUDGET_OP_UNKNOWN_AUDIT_ACTION:
+        if details.get("active") is False:
+            if state.status == "unknown":
+                state.status = "none"
+                state.units = 0
+                state.calls = 0
+                state.reserved_tokens = 0
+        elif state.status not in ("settled", "written_off"):
+            state.status = "unknown"
+            state.units = max(0, int(details.get("units") or 0))
+            state.calls = max(0, int(details.get("calls") or 0))
+            state.reserved_tokens = max(0, int(details.get("reserved_tokens") or 0))
+    elif action == ROOT_BUDGET_OP_AUDIT_ACTION:
+        outcome = str(details.get("outcome") or "settled")
+        raw_domains = details.get("domains")
+        if isinstance(raw_domains, list) and raw_domains:
+            state.settled_domains.update(str(d) for d in raw_domains if isinstance(d, str) and d)
+        elif details.get("kind") == "model" or not details.get("kind"):
+            state.settled_domains.update(("mc", "mt"))
+        if outcome == "written_off":
+            state.status = "written_off"
+            state.settled_domains.update(("mc", "mt"))
+            state.units = 0
+            state.calls = 0
+            state.reserved_tokens = 0
+        elif outcome == "released":
+            if state.status not in ("settled", "written_off", "unknown"):
+                state.status = "released"
+                state.units = 0
+                state.calls = 0
+                state.reserved_tokens = 0
         else:
-            tracker.release(act_key)
-            changed = True
+            state.status = "settled"
+            state.units = 0
+            state.calls = 0
+            state.reserved_tokens = 0
 
-    unknown_audit_entries: list[tuple[str, dict[str, Any]]] = []
-    for op_id in list(set(tracker.reserved_model_calls_by_op) | set(tracker.reserved_tokens_by_op)):
-        owner_rid = tracker.model_op_run_ids.get(op_id)
-        if owner_rid == run.id or f":{run.id}:" in op_id:
-            tracker.mark_model_call_unknown(
-                op_id,
-                disposition="run_terminated_while_reserved" if terminal_non_completed else "worker_orphan_requeued",
-            )
-            entry = tracker.unknown_model_ops.get(op_id)
-            if isinstance(entry, dict):
-                unknown_audit_entries.append((op_id, dict(entry)))
-            changed = True
 
-    if changed:
-        root.root_budget_state = tracker.to_dict()
-        for op_id, entry in unknown_audit_entries:
-            _record_root_budget_op_unknown_audit(
-                db,
-                root=root,
-                run_id=entry.get("run_id") or run.id,
-                op_id=op_id,
-                calls=int(entry.get("calls") or 0),
-                reserved_tokens=int(entry.get("reserved_tokens") or 0),
-                role=entry.get("role"),
-                disposition=str(entry.get("disposition") or "run_terminated_while_reserved"),
-                updated_at=entry.get("updated_at"),
+async def _load_op_state(
+    db: AsyncSession,
+    *,
+    tenant_id: int,
+    root_id: str,
+    audit_key: str,
+) -> _OpState:
+    resource_id, op_sha256 = _root_budget_op_audit_keys(root_id, audit_key)
+    rows = (
+        await db.execute(
+            select(AuditEvent.action, AuditEvent.subject_hash, AuditEvent.details)
+            .where(
+                AuditEvent.tenant_id == int(tenant_id),
+                AuditEvent.resource_type == ROOT_BUDGET_OP_AUDIT_RESOURCE_TYPE,
+                AuditEvent.resource_id == resource_id,
+                AuditEvent.is_deleted == 0,
             )
-        await db.flush()
+            .order_by(AuditEvent.id.asc())
+        )
+    ).all()
+    state = _OpState()
+    for action, subject_hash, details in rows:
+        if subject_hash and subject_hash != op_sha256:
+            continue
+        if not isinstance(details, Mapping):
+            continue
+        stored_root = details.get("root_run_id")
+        if isinstance(stored_root, str) and stored_root and stored_root != root_id:
+            continue
+        _apply_op_audit_event(state, str(action), details)
+    return state
+
+
+async def _load_root_active_ops(
+    db: AsyncSession,
+    *,
+    tenant_id: int,
+    root_id: str,
+    actions: Sequence[str] | None = None,
+) -> _ActiveRootOps:
+    expected_prefix = f"{root_id}:"
+    escaped_prefix = _escape_like_prefix(expected_prefix)
+    conds = [
+        AuditEvent.tenant_id == int(tenant_id),
+        AuditEvent.resource_type == ROOT_BUDGET_OP_AUDIT_RESOURCE_TYPE,
+        AuditEvent.resource_id.like(f"{escaped_prefix}%", escape="\\"),
+        AuditEvent.is_deleted == 0,
+    ]
+    if actions:
+        conds.append(AuditEvent.action.in_(tuple(actions)))
+    rows = (
+        await db.execute(
+            select(AuditEvent.action, AuditEvent.resource_id, AuditEvent.details)
+            .where(*conds)
+            .order_by(AuditEvent.id.asc())
+        )
+    ).all()
+    result = _ActiveRootOps()
+    for action, resource_id, details in rows:
+        if not isinstance(resource_id, str) or not resource_id.startswith(expected_prefix):
+            continue
+        if not isinstance(details, Mapping):
+            continue
+        stored_root = details.get("root_run_id")
+        if isinstance(stored_root, str) and stored_root and stored_root != root_id:
+            continue
+        kind = str(details.get("kind") or "model")
+        op_id = details.get("op_id")
+        if action == ROOT_BUDGET_OP_AUDIT_ACTION:
+            outcome = str(details.get("outcome") or "settled")
+            if kind == "action" and outcome == "settled" and isinstance(op_id, str) and op_id:
+                result.settled_action_ids.add(op_id)
+                result.reserved_actions.pop(op_id, None)
+                result.unknown_actions.pop(op_id, None)
+            elif kind == "action" and outcome == "released" and isinstance(op_id, str) and op_id:
+                result.reserved_actions.pop(op_id, None)
+            elif kind != "step" and isinstance(op_id, str) and op_id:
+                result.reserved_models.pop(op_id, None)
+                if outcome in ("settled", "written_off"):
+                    result.unknown_models.pop(op_id, None)
+            if kind != "action" and kind != "step" and outcome == "settled":
+                role = str(details.get("role") or "primary").strip() or "primary"
+                mc = max(0, int(details.get("model_calls") or 0))
+                tok = max(0, int(details.get("total_tokens") or 0))
+                if mc > 0:
+                    result.settled_model_calls_by_role[role] = result.settled_model_calls_by_role.get(role, 0) + mc
+                if tok > 0:
+                    result.settled_tokens_by_role[role] = result.settled_tokens_by_role.get(role, 0) + tok
+            continue
+        if not isinstance(op_id, str) or not op_id:
+            continue
+        if action == ROOT_BUDGET_OP_RESERVED_AUDIT_ACTION:
+            target = result.reserved_actions if kind == "action" else result.reserved_models
+            if details.get("active") is False:
+                target.pop(op_id, None)
+            else:
+                target[op_id] = dict(details)
+        elif action == ROOT_BUDGET_OP_UNKNOWN_AUDIT_ACTION:
+            target = result.unknown_actions if kind == "action" else result.unknown_models
+            if details.get("active") is False:
+                target.pop(op_id, None)
+            else:
+                entry = {
+                    "op_id": op_id,
+                    "units": max(0, int(details.get("units") or 0)),
+                    "calls": max(0, int(details.get("calls") or 0)),
+                    "reserved_tokens": max(0, int(details.get("reserved_tokens") or 0)),
+                    "role": str(details.get("role") or "primary").strip() or "primary",
+                    "disposition": str(details.get("disposition") or "stream_interrupted_unknown").strip() or "stream_interrupted_unknown",
+                    "run_id": str(details["run_id"]) if isinstance(details.get("run_id"), str) and details["run_id"] else None,
+                    "updated_at": str(details["updated_at"]) if isinstance(details.get("updated_at"), str) and details["updated_at"] else None,
+                }
+                if kind == "action":
+                    result.reserved_actions.pop(op_id, None)
+                else:
+                    result.reserved_models.pop(op_id, None)
+                target[op_id] = entry
+    return result
+
+
+async def load_active_unknown_model_ops(
+    db: AsyncSession,
+    *,
+    tenant_id: int,
+    root_id: str,
+) -> list[dict[str, Any]]:
+    """只读检索指定根运行当前全部活跃 UNKNOWN 模型调用明细（单一来源 yp_audit_event）。"""
+    active = await _load_root_active_ops(db, tenant_id=tenant_id, root_id=root_id)
+    return [
+        {
+            "op_id": op_id,
+            "calls": max(0, int(item.get("calls") or 0)),
+            "reserved_tokens": max(0, int(item.get("reserved_tokens") or 0)),
+            "role": str(item.get("role") or "primary"),
+            "disposition": str(item.get("disposition") or "stream_interrupted_unknown"),
+            "run_id": item.get("run_id"),
+            "updated_at": item.get("updated_at"),
+        }
+        for op_id, item in active.unknown_models.items()
+    ]
+
+
+def _add_budget_audit(
+    db: AsyncSession,
+    *,
+    root: AgentRun,
+    audit_key: str,
+    op_id: str,
+    kind: str,
+    action: str,
+    details: dict[str, Any],
+    actor_id: int | None = None,
+) -> None:
+    resource_id, op_sha256 = _root_budget_op_audit_keys(root.id, audit_key)
+    payload: dict[str, Any] = {
+        "kind": kind,
+        "op_id": op_id,
+        "root_run_id": root.id,
+        **details,
+    }
+    db.add(
+        AuditEvent(
+            tenant_id=int(root.tenant_id),
+            actor_id=actor_id if actor_id is not None else int(root.owner_id),
+            target_id=None,
+            action=action,
+            subject_hash=op_sha256,
+            resource_type=ROOT_BUDGET_OP_AUDIT_RESOURCE_TYPE,
+            resource_id=resource_id,
+            details=payload,
+            is_deleted=0,
+            status=1,
+        )
+    )
+
+
+def _record_reserved_audit(
+    db: AsyncSession,
+    *,
+    root: AgentRun,
+    audit_key: str,
+    op_id: str,
+    kind: str,
+    run_id: str | None,
+    active: bool,
+    units: int = 0,
+    calls: int = 0,
+    reserved_tokens: int = 0,
+    role: str = "primary",
+) -> None:
+    details: dict[str, Any] = {"active": bool(active)}
+    if run_id:
+        details["run_id"] = str(run_id)
+    if kind == "action":
+        details["units"] = max(0, int(units))
+    else:
+        details["calls"] = max(0, int(calls))
+        details["reserved_tokens"] = max(0, int(reserved_tokens))
+        details["role"] = str(role or "primary").strip()[:64] or "primary"
+    _add_budget_audit(
+        db,
+        root=root,
+        audit_key=audit_key,
+        op_id=op_id,
+        kind=kind,
+        action=ROOT_BUDGET_OP_RESERVED_AUDIT_ACTION,
+        details=details,
+    )
+
+
+def _record_root_budget_op_unknown_audit(
+    db: AsyncSession,
+    *,
+    root: AgentRun,
+    run_id: str | None,
+    op_id: str,
+    calls: int = 0,
+    reserved_tokens: int = 0,
+    units: int = 0,
+    kind: str = "model",
+    audit_key: str | None = None,
+    role: str | None = None,
+    disposition: str = "stream_interrupted_unknown",
+    updated_at: str | None = None,
+    active: bool = True,
+    transferred_from_root_id: str | None = None,
+    transferred_to_root_id: str | None = None,
+    actor_id: int | None = None,
+) -> None:
+    details: dict[str, Any] = {
+        "active": bool(active),
+        "disposition": (str(disposition or "stream_interrupted_unknown").strip()[:64] or "stream_interrupted_unknown"),
+    }
+    if kind == "action":
+        details["units"] = max(0, int(units))
+    else:
+        details["calls"] = max(0, int(calls))
+        details["reserved_tokens"] = max(0, int(reserved_tokens))
+        details["role"] = str(role or "primary").strip()[:64] or "primary"
+    if run_id:
+        details["run_id"] = str(run_id)
+    if updated_at:
+        details["updated_at"] = str(updated_at)
+    if transferred_from_root_id:
+        details["transferred_from_root_id"] = str(transferred_from_root_id)
+    if transferred_to_root_id:
+        details["transferred_to_root_id"] = str(transferred_to_root_id)
+    _add_budget_audit(
+        db,
+        root=root,
+        audit_key=audit_key or op_id,
+        op_id=op_id,
+        kind=kind,
+        action=ROOT_BUDGET_OP_UNKNOWN_AUDIT_ACTION,
+        details=details,
+        actor_id=actor_id,
+    )
+
+
+def _record_root_budget_op_audit(
+    db: AsyncSession,
+    *,
+    root: AgentRun,
+    run_id: str,
+    op_id: str,
+    outcome: str,
+    domains: Sequence[str],
+    kind: str = "model",
+    audit_key: str | None = None,
+    units: int = 0,
+    role: str | None = None,
+    model_calls: int = 0,
+    total_tokens: int = 0,
+    written_off_calls: int = 0,
+    written_off_tokens: int = 0,
+    reason: str | None = None,
+    actor_id: int | None = None,
+) -> None:
+    details: dict[str, Any] = {
+        "outcome": str(outcome),
+        "run_id": run_id,
+        "domains": sorted({str(d) for d in domains if d}),
+        "model_calls": max(0, int(model_calls)),
+        "total_tokens": max(0, int(total_tokens)),
+    }
+    if kind == "action":
+        details["units"] = max(0, int(units))
+    if role:
+        details["role"] = str(role).strip()[:64]
+    if written_off_calls > 0 or written_off_tokens > 0 or outcome == "written_off":
+        details["written_off_calls"] = max(0, int(written_off_calls))
+        details["written_off_tokens"] = max(0, int(written_off_tokens))
+    if reason:
+        details["reason"] = str(reason).strip()[:64]
+    _add_budget_audit(
+        db,
+        root=root,
+        audit_key=audit_key or op_id,
+        op_id=op_id,
+        kind=kind,
+        action=ROOT_BUDGET_OP_AUDIT_ACTION,
+        details=details,
+        actor_id=actor_id,
+    )
+
+
+def _compute_updated_budget_values(root: AgentRun, deltas: Mapping[str, int]) -> dict[str, int]:
+    values: dict[str, int] = {}
+    for col, delta in deltas.items():
+        if not delta:
+            continue
+        cur = int(getattr(root, col) or 0)
+        values[col] = max(0, cur + int(delta))
+    return values
+
+
+async def _commit_root_budget_deltas(
+    db: AsyncSession,
+    root: AgentRun,
+    *,
+    deltas: Mapping[str, int],
+    is_sqlite_cas: bool,
+    on_committed: Callable[[AgentRun], None] | None = None,
+) -> bool:
+    updated = _compute_updated_budget_values(root, deltas)
+    old_version = int(root.root_budget_version or 0)
+    next_version = old_version + 1
+    if is_sqlite_cas:
+        res = await db.execute(
+            update(AgentRun)
+            .where(AgentRun.id == root.id, AgentRun.root_budget_version == old_version)
+            .values(**updated, root_budget_version=next_version)
+            .execution_options(synchronize_session=False)
+        )
+        if int(res.rowcount or 0) != 1:
+            return False
+    for col, val in updated.items():
+        setattr(root, col, val)
+    root.root_budget_version = next_version
+    if on_committed is not None:
+        on_committed(root)
+    await db.flush()
+    return True
+
+
+def _run_matches_active_attempt(run: AgentRun | None, attempt: AttemptRef) -> bool:
+    """校验当前 AgentRun 仍归属指定活跃 AttemptRef（用于根预算预留与迟到回执的世代围栏）。"""
+    if run is None or not attempt.token:
+        return False
+    return (
+        int(run.tenant_id) == attempt.tenant_id
+        and run.id == attempt.run_id
+        and run.worker_id == attempt.worker_id
+        and int(run.lease_epoch or 0) == attempt.epoch
+        and run.lease_token == attempt.token
+        and run.state in (RunState.RUNNING, RunState.CANCEL_REQUESTED)
+    )
+
+
+async def _is_tool_action_settled_in_db(
+    db: AsyncSession,
+    *,
+    tenant_id: int,
+    action_id: str,
+) -> bool:
+    if not action_id or action_id.startswith("subagent:"):
+        return False
+    raw_id = action_id[len("tool_action:") :] if action_id.startswith("tool_action:") else action_id
+    if not raw_id:
+        return False
+    row = (
+        await db.execute(
+            select(RunToolAction.state, RunToolAction.finished_at).where(
+                RunToolAction.id == raw_id,
+                RunToolAction.tenant_id == int(tenant_id),
+                RunToolAction.is_deleted == 0,
+            )
+        )
+    ).first()
+    if row is None:
+        return False
+    state, finished_at = row[0], row[1]
+    return finished_at is not None or state in (
+        ToolActionState.SUCCEEDED.value,
+        ToolActionState.FAILED.value,
+        ToolActionState.REJECTED.value,
+    )
+
+
+def _compute_effective_token_reservation(
+    snapshot: RootBudgetSnapshot,
+    *,
+    reserve_tokens: int | None,
+    agent_max_output_tokens: int | None,
+    estimated_input_tokens: int = 0,
+    requested_max_output_tokens: int | None = None,
+) -> tuple[int, int | None, bool]:
+    """计算本次模型调用应预留的总 Token（输入估算 + 封顶输出）与出站 max_tokens 封顶值。"""
+    if reserve_tokens is not None:
+        return max(0, int(reserve_tokens)), None, False
+    if snapshot.max_total_tokens is None:
+        return 0, None, False
+    rem = snapshot.remaining_tokens or 0
+    est_in = max(0, int(estimated_input_tokens))
+    if rem <= 0 or (est_in > 0 and rem <= est_in):
+        return max(1, est_in + 1), None, True
+    avail_for_output = rem - est_in
+    req_out = (
+        int(requested_max_output_tokens)
+        if requested_max_output_tokens is not None and int(requested_max_output_tokens) > 0
+        else (
+            int(agent_max_output_tokens)
+            if agent_max_output_tokens is not None and int(agent_max_output_tokens) > 0
+            else None
+        )
+    )
+    if req_out is not None:
+        capped_out = min(req_out, snapshot.max_total_tokens)
+        if snapshot.reserved_tokens > 0:
+            if est_in + capped_out > rem:
+                return est_in + capped_out, None, True
+            clamped_out = capped_out
+        else:
+            clamped_out = min(capped_out, avail_for_output)
+    else:
+        clamped_out = avail_for_output
+    if clamped_out <= 0:
+        return max(1, est_in + 1), None, True
+    return est_in + clamped_out, clamped_out, False
+
+
+def _resolve_effective_max_pending_unknown_model_ops(
+    root: AgentRun,
+    *,
+    max_pending_unknown_model_ops: int | None = None,
+    run_settings: RunRuntimeSettings | None = None,
+) -> int:
+    if max_pending_unknown_model_ops is not None:
+        return max(1, int(max_pending_unknown_model_ops))
+    stored = int(root.root_max_pending_unknown_model_ops) if root.root_max_pending_unknown_model_ops is not None else None
+    if run_settings is not None:
+        limit = max(1, int(run_settings.max_pending_unknown_model_ops))
+        return min(max(1, stored), limit) if stored is not None else limit
+    if stored is not None:
+        return max(1, stored)
+    return max(1, int(RunRuntimeSettings().max_pending_unknown_model_ops))
 
 
 async def resolve_root_run_id(db: AsyncSession, run_id: str) -> str:
@@ -930,59 +1404,6 @@ async def resolve_root_run_id(db: AsyncSession, run_id: str) -> str:
             return current_id
         current_id = str(parent_id)
     return current_id
-
-
-async def initialize_root_budget(
-    db: AsyncSession,
-    root_run_id: str,
-    *,
-    max_total_actions: int | None = None,
-    max_model_calls: int | None = None,
-    max_total_tokens: int | None = None,
-    max_pending_unknown_model_ops: int | None = None,
-) -> RootUsageBudgetTracker:
-    """显式初始化或调整根任务的持久化配额上限（保留已有累计结算、预留与 UNKNOWN 待核对占用）。"""
-    root = await db.scalar(
-        select(AgentRun)
-        .where(AgentRun.id == root_run_id)
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    )
-    if root is None:
-        raise RunNotFoundError("根运行不存在")
-    if max_total_actions is not None and (
-        isinstance(max_total_actions, bool)
-        or not isinstance(max_total_actions, int)
-        or max_total_actions < 1
-    ):
-        raise ValueError("max_total_actions 必须为 None 或正整数")
-    tracker = RootUsageBudgetTracker.from_dict(
-        root.root_budget_state,
-        default_max_total_actions=max_total_actions,
-    )
-    if max_total_actions is not None:
-        tracker.max_total_actions = int(max_total_actions)
-        tracker.max_total_actions_source = ACTION_LIMIT_SOURCE_EXPLICIT
-    if max_model_calls is not None:
-        tracker.max_model_calls = max(1, int(max_model_calls))
-    if max_total_tokens is not None:
-        tracker.max_total_tokens = max(1, int(max_total_tokens))
-    if max_pending_unknown_model_ops is not None:
-        tracker.max_pending_unknown_model_ops = max(1, int(max_pending_unknown_model_ops))
-    root.root_budget_state = tracker.to_dict()
-    await db.flush()
-    return tracker
-
-
-async def load_root_budget_tracker(db: AsyncSession, *, run_id: str) -> RootUsageBudgetTracker | None:
-    """只读加载所属根任务的累计预算核算器快照。"""
-    root_id = await resolve_root_run_id(db, run_id)
-    raw = await db.scalar(select(AgentRun.root_budget_state).where(AgentRun.id == root_id))
-    if raw is None:
-        exists = await db.scalar(select(AgentRun.id).where(AgentRun.id == root_id))
-        if exists is None:
-            return None
-    return RootUsageBudgetTracker.from_dict(raw)
 
 
 async def _lock_run_and_verified_root(
@@ -1021,761 +1442,50 @@ async def _lock_run_and_verified_root(
 async def _find_and_lock_holding_root(
     db: AsyncSession,
     *,
-    run_id: str,
+    tenant_id: int,
     exclude_root_id: str,
-    action_id: str | None = None,
-    op_id: str | None = None,
-) -> AgentRun | None:
-    """当迟到结算/释放到达且当前根不含该预留键时，按同租户同所有者定位实际持有该预留的根运行并加行锁。"""
-    run_meta = (
-        await db.execute(
-            select(AgentRun.tenant_id, AgentRun.owner_id, AgentRun.handoff_from_run_id).where(AgentRun.id == run_id)
-        )
-    ).first()
-    if run_meta is None:
-        return None
-    tenant_id, owner_id, handoff_src = int(run_meta[0]), int(run_meta[1]), run_meta[2]
-    candidates = list(
-        (
-            await db.scalars(
-                select(AgentRun)
-                .where(
-                    AgentRun.tenant_id == tenant_id,
-                    AgentRun.owner_id == owner_id,
-                    AgentRun.parent_run_id.is_(None),
-                    AgentRun.id != exclude_root_id,
-                    AgentRun.root_budget_state.is_not(None),
-                    AgentRun.is_deleted == 0,
-                )
-                .order_by(
-                    case((AgentRun.id == handoff_src, 0), else_=1) if handoff_src else AgentRun.create_time.desc(),
-                    AgentRun.create_time.desc(),
-                )
-                .limit(32)
-            )
-        ).all()
-    )
-    for cand in candidates:
-        cand_tracker = RootUsageBudgetTracker.from_dict(cand.root_budget_state)
-        matched = (action_id is not None and cand_tracker.holds_action(action_id)) or (
-            op_id is not None and cand_tracker.holds_model_op(op_id)
-        )
-        if not matched and op_id is not None and cand_tracker.spilled_unknown_model_ops_count > 0:
-            if not (cand_tracker.is_model_calls_settled(op_id) and cand_tracker.is_model_tokens_settled(op_id)):
-                db_settled = await _load_settled_budget_op_domains_from_db(
-                    db, tenant_id=int(cand.tenant_id), root_id=cand.id, op_id=op_id
-                )
-                if "mc" not in db_settled and "mt" not in db_settled:
-                    cold = await _load_spilled_unknown_budget_op_from_db(
-                        db, tenant_id=int(cand.tenant_id), root_id=cand.id, op_id=op_id
-                    )
-                    matched = cold is not None
-        if not matched:
-            continue
-        locked = await db.scalar(
-            select(AgentRun)
-            .where(AgentRun.id == cand.id)
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
-        if locked is not None:
-            return locked
-    return None
-
-
-def _is_sqlite_session(db: AsyncSession) -> bool:
-    bind = db.get_bind()
-    return bind is not None and bind.dialect.name == "sqlite"
-
-
-async def _cas_update_sqlite_root_budget(
-    db: AsyncSession,
-    root: AgentRun,
-    *,
-    prev_text: str | None,
-    new_state: dict[str, Any],
-) -> bool:
-    """SQLite 无行级 FOR UPDATE 锁，使用 root_budget_state 文本 CAS 防止同进程并发事务发生丢失更新。"""
-    cond = (
-        AgentRun.root_budget_state.is_(None)
-        if prev_text is None
-        else cast(AgentRun.root_budget_state, Text) == prev_text
-    )
-    res = await db.execute(
-        update(AgentRun)
-        .where(AgentRun.id == root.id, cond)
-        .values(root_budget_state=new_state)
-        .execution_options(synchronize_session=False)
-    )
-    if int(res.rowcount or 0) == 1:
-        root.root_budget_state = new_state
-        return True
-    return False
-
-
-async def reserve_root_budget_action(
-    db: AsyncSession,
-    *,
-    run_id: str,
-    action_id: str,
-    units: int = 1,
-    max_total_actions: int | None = None,
-    locked_root: AgentRun | None = None,
-) -> tuple[bool, RootUsageBudgetTracker]:
-    """在根运行行锁（PG FOR UPDATE / SQLite CAS）下原子校验并预留根任务操作配额，锁内复核监督根并记录所属 run_id。"""
-    if max_total_actions is not None and (
-        isinstance(max_total_actions, bool)
-        or not isinstance(max_total_actions, int)
-        or max_total_actions < 1
-    ):
-        raise ValueError("max_total_actions 必须为 None 或正整数")
-    default_max = int(max_total_actions) if max_total_actions is not None else None
-
-    async def _mutate(state: _RootBudgetTxState) -> tuple[bool, tuple[bool, RootUsageBudgetTracker], Callable[[AgentRun], None] | None]:
-        ok = state.tracker.reserve(action_id, units=units, run_id=run_id)
-        return ok, (ok, state.tracker), None
-
-    def _on_missing() -> tuple[bool, RootUsageBudgetTracker]:
-        raise RunNotFoundError("根运行不存在")
-
-    return await _with_root_budget_tx(
-        db,
-        run_id=run_id,
-        conflict_message="根任务预算并发竞争冲突，请重试",
-        locked_root=locked_root,
-        default_max_total_actions=default_max,
-        backfill_cold=False,
-        missing_factory=_on_missing,
-        mutate=_mutate,
-    )
-
-
-def _run_matches_active_attempt(run: AgentRun | None, attempt: AttemptRef) -> bool:
-    """校验当前 AgentRun 仍归属指定活跃 AttemptRef（用于根预算预留与迟到回执的世代围栏）。"""
-    if run is None or not attempt.token:
-        return False
-    return (
-        int(run.tenant_id) == attempt.tenant_id
-        and run.id == attempt.run_id
-        and run.worker_id == attempt.worker_id
-        and int(run.lease_epoch or 0) == attempt.epoch
-        and run.lease_token == attempt.token
-        and run.state in (RunState.RUNNING, RunState.CANCEL_REQUESTED)
-    )
-
-
-async def _is_tool_action_settled_in_db(
-    db: AsyncSession,
-    *,
-    tenant_id: int,
-    action_id: str,
-) -> bool:
-    """当 action_id 已不在根预算近期环缓冲与在途预留内时，回查 RunToolAction 终态以保持迟到结算幂等。"""
-    if not action_id or action_id.startswith("subagent:"):
-        return False
-    raw_id = action_id[len("tool_action:") :] if action_id.startswith("tool_action:") else action_id
-    if not raw_id:
-        return False
-    row = (
-        await db.execute(
-            select(RunToolAction.state, RunToolAction.finished_at).where(
-                RunToolAction.id == raw_id,
-                RunToolAction.tenant_id == int(tenant_id),
-                RunToolAction.is_deleted == 0,
-            )
-        )
-    ).first()
-    if row is None:
-        return False
-    state, finished_at = row[0], row[1]
-    return finished_at is not None or state in (
-        ToolActionState.SUCCEEDED.value,
-        ToolActionState.FAILED.value,
-        ToolActionState.REJECTED.value,
-    )
-
-
-async def settle_root_budget_action(
-    db: AsyncSession,
-    *,
-    run_id: str,
-    action_id: str,
-    actual_units: int = 1,
-    unknown: bool = False,
-) -> RootUsageBudgetTracker | None:
-    """在根运行行锁下按 action_id 幂等结算实际用量；若发生迟到结算则精准清理实际持有该预留的根并回查 RunToolAction 防重复计费。"""
-    root, _current = await _lock_run_and_verified_root(db, run_id=run_id)
-    if root is None:
-        return None
-    tracker = RootUsageBudgetTracker.from_dict(root.root_budget_state)
-    if not tracker.holds_action(action_id) and not tracker.is_action_settled(action_id):
-        holding_root = await _find_and_lock_holding_root(db, run_id=run_id, exclude_root_id=root.id, action_id=action_id)
-        if holding_root is not None:
-            root = holding_root
-            tracker = RootUsageBudgetTracker.from_dict(
-                root.root_budget_state,
-            )
-    if not tracker.holds_action(action_id) and not tracker.is_action_settled(action_id):
-        if await _is_tool_action_settled_in_db(db, tenant_id=int(root.tenant_id), action_id=action_id):
-            return tracker
-    tracker.settle(action_id, actual_units=actual_units, unknown=unknown)
-    root.root_budget_state = tracker.to_dict()
-    await db.flush()
-    return tracker
-
-
-async def release_root_budget_action(
-    db: AsyncSession,
-    *,
-    run_id: str,
-    action_id: str,
-    locked_root: AgentRun | None = None,
-) -> RootUsageBudgetTracker | None:
-    """在根运行行锁下释放未实际发出的预留配额（如 NOT_SENT 失败或取消前回收）。"""
-    if locked_root is not None:
-        root: AgentRun | None = locked_root
-    else:
-        root, _current = await _lock_run_and_verified_root(db, run_id=run_id)
-    if root is None:
-        return None
-    tracker = RootUsageBudgetTracker.from_dict(root.root_budget_state)
-    if not tracker.holds_action(action_id):
-        holding_root = await _find_and_lock_holding_root(db, run_id=run_id, exclude_root_id=root.id, action_id=action_id)
-        if holding_root is not None:
-            root = holding_root
-            tracker = RootUsageBudgetTracker.from_dict(
-                root.root_budget_state,
-            )
-    tracker.release(action_id)
-    root.root_budget_state = tracker.to_dict()
-    await db.flush()
-    return tracker
-
-
-def _compute_effective_token_reservation(
-    tracker: RootUsageBudgetTracker,
-    *,
-    reserve_tokens: int | None,
-    agent_max_output_tokens: int | None,
-    estimated_input_tokens: int = 0,
-    requested_max_output_tokens: int | None = None,
-) -> tuple[int, int | None, bool]:
-    """计算本次模型调用应预留的总 Token（输入估算 + 封顶输出）与出站 `max_tokens` 封顶值。
-
-    返回 `(reserve_total_tokens, clamped_max_output_tokens, budget_exhausted)`：
-    - 当配置了 `max_total_tokens` 且剩余额度不足以容纳 `estimated_input_tokens + >=1` 输出 Token 时，
-      直接返回 `budget_exhausted=True` 在发包前阻断，彻底防止输入+输出组合超发。
-    """
-    if reserve_tokens is not None:
-        return max(0, int(reserve_tokens)), None, False
-    if tracker.max_total_tokens is None:
-        return 0, None, False
-    rem = tracker.remaining_tokens or 0
-    est_in = max(0, int(estimated_input_tokens))
-    if rem <= 0 or (est_in > 0 and rem <= est_in):
-        return max(1, est_in + 1), None, True
-    avail_for_output = rem - est_in
-    req_out = (
-        int(requested_max_output_tokens)
-        if requested_max_output_tokens is not None and int(requested_max_output_tokens) > 0
-        else (
-            int(agent_max_output_tokens)
-            if agent_max_output_tokens is not None and int(agent_max_output_tokens) > 0
-            else None
-        )
-    )
-    if req_out is not None:
-        capped_out = min(req_out, tracker.max_total_tokens)
-        if tracker.in_flight_reserved_tokens > 0:
-            if est_in + capped_out > rem:
-                return est_in + capped_out, None, True
-            clamped_out = capped_out
-        else:
-            clamped_out = min(capped_out, avail_for_output)
-    else:
-        clamped_out = avail_for_output
-    if clamped_out <= 0:
-        return max(1, est_in + 1), None, True
-    return est_in + clamped_out, clamped_out, False
-
-
-ROOT_BUDGET_OP_AUDIT_ACTION = "root_budget_op_settled"
-ROOT_BUDGET_OP_UNKNOWN_AUDIT_ACTION = "root_budget_op_unknown"
-ROOT_BUDGET_OP_AUDIT_RESOURCE_TYPE = "root_budget_op"
-
-
-def _root_budget_op_audit_keys(root_id: str, op_id: str) -> tuple[str, str]:
-    op_sha256 = hashlib.sha256(op_id.encode("utf-8")).hexdigest()
-    return f"{root_id}:{op_sha256[:36]}", op_sha256
-
-
-def _resolve_effective_max_pending_unknown_model_ops(
-    tracker: RootUsageBudgetTracker,
-    *,
-    max_pending_unknown_model_ops: int | None = None,
-    run_settings: RunRuntimeSettings | None = None,
-) -> int:
-    """解析生产预留/转交生效的待结清 UNKNOWN 数量背压阈值（尊重显式根初始化配置，未配置时回退 RunRuntimeSettings）。"""
-    if max_pending_unknown_model_ops is not None:
-        return max(1, int(max_pending_unknown_model_ops))
-    if run_settings is not None:
-        limit = max(1, int(run_settings.max_pending_unknown_model_ops))
-        if tracker.max_pending_unknown_model_ops is not None:
-            return min(max(1, int(tracker.max_pending_unknown_model_ops)), limit)
-        return limit
-    if tracker.max_pending_unknown_model_ops is not None:
-        return max(1, int(tracker.max_pending_unknown_model_ops))
-    return max(1, int(RunRuntimeSettings().max_pending_unknown_model_ops))
-
-
-async def _load_settled_budget_op_domains_from_db(
-    db: AsyncSession,
-    *,
-    tenant_id: int,
-    root_id: str,
-    op_id: str,
-) -> set[str]:
-    """当热缓存发生过淘汰（或旧账本缺明细）且未命中热状态时，回查 yp_audit_event 精确核验是否已结清。"""
-    resource_id, op_sha256 = _root_budget_op_audit_keys(root_id, op_id)
+    audit_key: str,
+) -> tuple[AgentRun, _OpState] | None:
+    """当迟到结算/释放/核销到达且当前根不含该预留键时，经审计台账精确查找实际持有根并加行锁。"""
+    op_sha256 = hashlib.sha256(audit_key.encode("utf-8")).hexdigest()
     rows = (
         await db.execute(
-            select(AuditEvent.subject_hash, AuditEvent.details).where(
-                AuditEvent.tenant_id == int(tenant_id),
-                AuditEvent.action == ROOT_BUDGET_OP_AUDIT_ACTION,
-                AuditEvent.resource_type == ROOT_BUDGET_OP_AUDIT_RESOURCE_TYPE,
-                AuditEvent.resource_id == resource_id,
-                AuditEvent.is_deleted == 0,
-            )
-        )
-    ).all()
-    settled_domains: set[str] = set()
-    for subject_hash, details in rows:
-        if subject_hash and subject_hash != op_sha256:
-            continue
-        if isinstance(details, Mapping):
-            raw_domains = details.get("domains")
-            if isinstance(raw_domains, list) and raw_domains:
-                for dom in raw_domains:
-                    if isinstance(dom, str) and dom:
-                        settled_domains.add(dom)
-                continue
-        settled_domains.update(("mc", "mt"))
-    return settled_domains
-
-
-async def _load_spilled_unknown_budget_op_from_db(
-    db: AsyncSession,
-    *,
-    tenant_id: int,
-    root_id: str,
-    op_id: str,
-) -> dict[str, Any] | None:
-    """回查 yp_audit_event 冷明细表，获取单笔已溢出 UNKNOWN 模型调用的权威元数据。"""
-    resource_id, op_sha256 = _root_budget_op_audit_keys(root_id, op_id)
-    rows = (
-        await db.execute(
-            select(AuditEvent.subject_hash, AuditEvent.details)
+            select(AuditEvent.details)
             .where(
                 AuditEvent.tenant_id == int(tenant_id),
-                AuditEvent.action == ROOT_BUDGET_OP_UNKNOWN_AUDIT_ACTION,
                 AuditEvent.resource_type == ROOT_BUDGET_OP_AUDIT_RESOURCE_TYPE,
-                AuditEvent.resource_id == resource_id,
+                AuditEvent.subject_hash == op_sha256,
                 AuditEvent.is_deleted == 0,
             )
             .order_by(AuditEvent.id.desc())
         )
     ).all()
-    for subject_hash, details in rows:
-        if subject_hash and subject_hash != op_sha256:
-            continue
+    seen_roots: set[str] = {exclude_root_id}
+    for (details,) in rows:
         if not isinstance(details, Mapping):
             continue
-        stored_op_id = details.get("op_id")
-        if isinstance(stored_op_id, str) and stored_op_id and stored_op_id != op_id:
+        cand_root_id = details.get("root_run_id")
+        if not isinstance(cand_root_id, str) or not cand_root_id or cand_root_id in seen_roots:
             continue
-        if details.get("active") is False:
-            return None
-        return {
-            "calls": max(0, int(details.get("calls") or 0)),
-            "reserved_tokens": max(0, int(details.get("reserved_tokens") or 0)),
-            "role": str(details.get("role") or "primary").strip() or "primary",
-            "run_id": str(details["run_id"]) if isinstance(details.get("run_id"), str) and details["run_id"] else None,
-            "disposition": str(details.get("disposition") or "stream_interrupted_unknown").strip()
-            or "stream_interrupted_unknown",
-            "updated_at": (
-                str(details["updated_at"])
-                if isinstance(details.get("updated_at"), str) and details["updated_at"]
-                else None
-            ),
-        }
+        seen_roots.add(cand_root_id)
+        op_state = await _load_op_state(db, tenant_id=tenant_id, root_id=cand_root_id, audit_key=audit_key)
+        if op_state.status in ("reserved", "unknown"):
+            locked = await db.scalar(
+                select(AgentRun)
+                .where(AgentRun.id == cand_root_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            if locked is not None:
+                return locked, op_state
     return None
-
-
-async def _try_rehydrate_spilled_unknown_op(
-    db: AsyncSession,
-    *,
-    root: AgentRun,
-    tracker: RootUsageBudgetTracker,
-    op_id: str,
-) -> bool:
-    """若 op_id 已溢出热 unknown_model_ops 且尚未在热状态或审计表中结清/核销，从冷审计表无损还原回热状态。"""
-    if op_id in tracker.unknown_model_ops or tracker.spilled_unknown_model_ops_count <= 0:
-        return False
-    if tracker.is_model_calls_settled(op_id) and tracker.is_model_tokens_settled(op_id):
-        return False
-    db_settled = await _load_settled_budget_op_domains_from_db(
-        db, tenant_id=int(root.tenant_id), root_id=root.id, op_id=op_id
-    )
-    if "mc" in db_settled or "mt" in db_settled:
-        return False
-    cold = await _load_spilled_unknown_budget_op_from_db(
-        db, tenant_id=int(root.tenant_id), root_id=root.id, op_id=op_id
-    )
-    if cold is None:
-        return False
-    return tracker.rehydrate_spilled_unknown_model_op(
-        op_id,
-        calls=cold["calls"],
-        reserved_tokens=cold["reserved_tokens"],
-        role=cold["role"],
-        run_id=cold["run_id"],
-        disposition=cold["disposition"],
-        updated_at=cold["updated_at"],
-    )
-
-
-def _escape_like_prefix(prefix: str) -> str:
-    return prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-
-
-async def _collect_missing_cold_unknown_ops(
-    db: AsyncSession,
-    *,
-    root: AgentRun,
-    tracker: RootUsageBudgetTracker,
-    exclude_op_ids: Sequence[str] = (),
-) -> list[tuple[str, dict[str, Any]]]:
-    """收集遗留扁平账本中尚未持久化至冷审计表（yp_audit_event）的 UNKNOWN 模型调用明细（只读，幂等）。"""
-    if not tracker.needs_unknown_cold_backfill or not tracker.unknown_model_ops:
-        return []
-    excluded = set(exclude_op_ids)
-    expected_prefix = f"{root.id}:"
-    escaped_prefix = _escape_like_prefix(expected_prefix)
-    rows = (
-        await db.execute(
-            select(AuditEvent.resource_id, AuditEvent.details)
-            .where(
-                AuditEvent.tenant_id == int(root.tenant_id),
-                AuditEvent.action == ROOT_BUDGET_OP_UNKNOWN_AUDIT_ACTION,
-                AuditEvent.resource_type == ROOT_BUDGET_OP_AUDIT_RESOURCE_TYPE,
-                AuditEvent.resource_id.like(f"{escaped_prefix}%", escape="\\"),
-                AuditEvent.is_deleted == 0,
-            )
-            .order_by(AuditEvent.id.asc())
-        )
-    ).all()
-    active_cold_ops: set[str] = set()
-    for resource_id, details in rows:
-        if not isinstance(resource_id, str) or not resource_id.startswith(expected_prefix):
-            continue
-        if not isinstance(details, Mapping):
-            continue
-        stored_root_id = details.get("root_run_id")
-        if isinstance(stored_root_id, str) and stored_root_id and stored_root_id != root.id:
-            continue
-        raw_op = details.get("op_id")
-        if not isinstance(raw_op, str) or not raw_op:
-            continue
-        if details.get("active") is False:
-            active_cold_ops.discard(raw_op)
-        else:
-            active_cold_ops.add(raw_op)
-    missing: list[tuple[str, dict[str, Any]]] = []
-    for op_id, item in tracker.unknown_model_ops.items():
-        if op_id in excluded or op_id in active_cold_ops or not isinstance(item, dict):
-            continue
-        missing.append((op_id, dict(item)))
-    return missing
-
-
-def _emit_cold_unknown_backfill_audits(
-    db: AsyncSession,
-    *,
-    root: AgentRun,
-    missing_ops: Sequence[tuple[str, dict[str, Any]]],
-) -> None:
-    """在根账本权威写事务内补写缺失的冷 UNKNOWN 审计明细。"""
-    for op_id, item in missing_ops:
-        _record_root_budget_op_unknown_audit(
-            db,
-            root=root,
-            run_id=item.get("run_id"),
-            op_id=op_id,
-            calls=int(item.get("calls") or 0),
-            reserved_tokens=int(item.get("reserved_tokens") or 0),
-            role=item.get("role"),
-            disposition=str(item.get("disposition") or "stream_interrupted_unknown"),
-            updated_at=item.get("updated_at"),
-            active=True,
-        )
-
-
-async def load_active_spilled_unknown_model_ops(
-    db: AsyncSession,
-    *,
-    tenant_id: int,
-    root_id: str,
-    tracker: RootUsageBudgetTracker,
-    exclude_hot_op_ids: set[str] | None = None,
-    filter_run_ids: set[str] | None = None,
-) -> dict[str, dict[str, Any]]:
-    """统一冷明细查询入口（SSOT）：从 yp_audit_event 检索尚未结清/核销的活跃冷 UNKNOWN 模型调用明细。"""
-    if tracker.spilled_unknown_model_ops_count <= 0:
-        return {}
-    if filter_run_ids is not None and not filter_run_ids:
-        return {}
-    excluded_hot = exclude_hot_op_ids if exclude_hot_op_ids is not None else set(tracker.unknown_model_ops)
-    expected_prefix = f"{root_id}:"
-    escaped_prefix = _escape_like_prefix(expected_prefix)
-    rows = (
-        await db.execute(
-            select(AuditEvent.id, AuditEvent.resource_id, AuditEvent.subject_hash, AuditEvent.details)
-            .where(
-                AuditEvent.tenant_id == int(tenant_id),
-                AuditEvent.action == ROOT_BUDGET_OP_UNKNOWN_AUDIT_ACTION,
-                AuditEvent.resource_type == ROOT_BUDGET_OP_AUDIT_RESOURCE_TYPE,
-                AuditEvent.resource_id.like(f"{escaped_prefix}%", escape="\\"),
-                AuditEvent.is_deleted == 0,
-            )
-            .order_by(AuditEvent.id.asc())
-        )
-    ).all()
-    latest_by_op: dict[str, tuple[str, str | None, dict[str, Any]]] = {}
-    for _ev_id, resource_id, subject_hash, details in rows:
-        if not isinstance(resource_id, str) or not resource_id.startswith(expected_prefix):
-            continue
-        if not isinstance(details, Mapping):
-            continue
-        stored_root_id = details.get("root_run_id")
-        if isinstance(stored_root_id, str) and stored_root_id and stored_root_id != root_id:
-            continue
-        raw_op = details.get("op_id")
-        if not isinstance(raw_op, str) or not raw_op:
-            continue
-        if details.get("active") is False:
-            latest_by_op.pop(raw_op, None)
-            continue
-        raw_owner = details.get("run_id")
-        owner_str = str(raw_owner) if isinstance(raw_owner, str) and raw_owner else None
-        if filter_run_ids is not None:
-            owner_str = RootUsageBudgetTracker._model_op_belongs_to_runs(raw_op, owner_str, filter_run_ids)
-            if owner_str is None:
-                continue
-        entry: dict[str, Any] = {
-            "calls": max(0, int(details.get("calls") or 0)),
-            "reserved_tokens": max(0, int(details.get("reserved_tokens") or 0)),
-            "run_id": owner_str,
-            "role": str(details.get("role") or "primary").strip() or "primary",
-            "disposition": str(details.get("disposition") or "stream_interrupted_unknown").strip()
-            or "stream_interrupted_unknown",
-        }
-        if isinstance(details.get("updated_at"), str) and details["updated_at"]:
-            entry["updated_at"] = str(details["updated_at"])
-        latest_by_op[raw_op] = (str(resource_id or ""), subject_hash, entry)
-
-    candidates: dict[str, tuple[str, str | None, dict[str, Any]]] = {
-        op_id: item
-        for op_id, item in latest_by_op.items()
-        if op_id not in excluded_hot
-        and not (tracker.is_model_calls_settled(op_id) and tracker.is_model_tokens_settled(op_id))
-    }
-    if not candidates:
-        return {}
-    cand_res_ids = list({item[0] for item in candidates.values() if item[0]})
-    settled_domains_by_hash: dict[str, set[str]] = {}
-    settled_domains_by_res: dict[str, set[str]] = {}
-    for start in range(0, len(cand_res_ids), 200):
-        batch = cand_res_ids[start : start + 200]
-        settled_rows = (
-            await db.execute(
-                select(AuditEvent.resource_id, AuditEvent.subject_hash, AuditEvent.details).where(
-                    AuditEvent.tenant_id == int(tenant_id),
-                    AuditEvent.action == ROOT_BUDGET_OP_AUDIT_ACTION,
-                    AuditEvent.resource_type == ROOT_BUDGET_OP_AUDIT_RESOURCE_TYPE,
-                    AuditEvent.resource_id.in_(batch),
-                    AuditEvent.is_deleted == 0,
-                )
-            )
-        ).all()
-        for res_id, subj_hash, details in settled_rows:
-            row_domains: set[str] = set()
-            if isinstance(details, Mapping):
-                raw_domains = details.get("domains")
-                if isinstance(raw_domains, list) and raw_domains:
-                    row_domains.update(str(dom) for dom in raw_domains if isinstance(dom, str) and dom)
-            if not row_domains:
-                row_domains.update(("mc", "mt"))
-            if subj_hash:
-                settled_domains_by_hash.setdefault(str(subj_hash), set()).update(row_domains)
-            elif res_id:
-                settled_domains_by_res.setdefault(str(res_id), set()).update(row_domains)
-    active_spilled: dict[str, dict[str, Any]] = {}
-    for op_id, (res_id, subj_hash, entry) in candidates.items():
-        op_sha = subj_hash or hashlib.sha256(op_id.encode("utf-8")).hexdigest()
-        closed = settled_domains_by_hash.get(op_sha, set()) | settled_domains_by_res.get(res_id, set())
-        if "mc" in closed and "mt" in closed:
-            continue
-        active_spilled[op_id] = entry
-    return active_spilled
-
-
-async def _load_spilled_unknown_ops_for_runs(
-    db: AsyncSession,
-    *,
-    tenant_id: int,
-    root_id: str,
-    run_ids: Sequence[str],
-    exclude_hot_op_ids: set[str],
-    tracker: RootUsageBudgetTracker,
-) -> dict[str, dict[str, Any]]:
-    """子树转交时从 yp_audit_event 检索归属被转交运行集合的活跃冷 UNKNOWN 模型调用明细。"""
-    run_id_set = {str(rid).strip() for rid in run_ids if str(rid).strip()}
-    return await load_active_spilled_unknown_model_ops(
-        db,
-        tenant_id=tenant_id,
-        root_id=root_id,
-        tracker=tracker,
-        exclude_hot_op_ids=exclude_hot_op_ids,
-        filter_run_ids=run_id_set,
-    )
-
-
-def _record_root_budget_op_unknown_audit(
-    db: AsyncSession,
-    *,
-    root: AgentRun,
-    run_id: str | None,
-    op_id: str,
-    calls: int,
-    reserved_tokens: int,
-    role: str | None = None,
-    disposition: str = "stream_interrupted_unknown",
-    updated_at: str | None = None,
-    active: bool = True,
-    transferred_from_root_id: str | None = None,
-    transferred_to_root_id: str | None = None,
-    actor_id: int | None = None,
-) -> None:
-    """在根预算 UNKNOWN 转换同事务内写入不可变冷明细审计记录（严格脱敏，不含提示词/输出/凭据）。"""
-    resource_id, op_sha256 = _root_budget_op_audit_keys(root.id, op_id)
-    details: dict[str, Any] = {
-        "op_id": str(op_id),
-        "root_run_id": root.id,
-        "calls": max(0, int(calls)),
-        "reserved_tokens": max(0, int(reserved_tokens)),
-        "role": (str(role or "primary").strip()[:64] or "primary"),
-        "disposition": (str(disposition or "stream_interrupted_unknown").strip()[:64] or "stream_interrupted_unknown"),
-        "active": bool(active),
-    }
-    if run_id:
-        details["run_id"] = str(run_id)
-    if updated_at:
-        details["updated_at"] = str(updated_at)
-    if transferred_from_root_id:
-        details["transferred_from_root_id"] = str(transferred_from_root_id)
-    if transferred_to_root_id:
-        details["transferred_to_root_id"] = str(transferred_to_root_id)
-    db.add(
-        AuditEvent(
-            tenant_id=int(root.tenant_id),
-            actor_id=actor_id if actor_id is not None else int(root.owner_id),
-            target_id=None,
-            action=ROOT_BUDGET_OP_UNKNOWN_AUDIT_ACTION,
-            subject_hash=op_sha256,
-            resource_type=ROOT_BUDGET_OP_AUDIT_RESOURCE_TYPE,
-            resource_id=resource_id,
-            details=details,
-            is_deleted=0,
-            status=1,
-        )
-    )
-
-
-def _record_root_budget_op_audit(
-    db: AsyncSession,
-    *,
-    root: AgentRun,
-    run_id: str,
-    op_id: str,
-    outcome: str,
-    domains: Sequence[str],
-    role: str | None = None,
-    model_calls: int = 0,
-    total_tokens: int = 0,
-    written_off_calls: int = 0,
-    written_off_tokens: int = 0,
-    reason: str | None = None,
-    actor_id: int | None = None,
-) -> None:
-    """在根预算变更同事务内写入脱敏精确回执（绝不落盘提示词、输出文本或凭据载荷）。"""
-    resource_id, op_sha256 = _root_budget_op_audit_keys(root.id, op_id)
-    details: dict[str, Any] = {
-        "outcome": str(outcome),
-        "root_run_id": root.id,
-        "run_id": run_id,
-        "domains": sorted({str(d) for d in domains if d}),
-        "model_calls": max(0, int(model_calls)),
-        "total_tokens": max(0, int(total_tokens)),
-    }
-    if role:
-        details["role"] = str(role).strip()[:64]
-    if written_off_calls > 0 or written_off_tokens > 0 or outcome == "written_off":
-        details["written_off_calls"] = max(0, int(written_off_calls))
-        details["written_off_tokens"] = max(0, int(written_off_tokens))
-    if reason:
-        details["reason"] = str(reason).strip()[:64]
-    db.add(
-        AuditEvent(
-            tenant_id=int(root.tenant_id),
-            actor_id=actor_id if actor_id is not None else int(root.owner_id),
-            target_id=None,
-            action=ROOT_BUDGET_OP_AUDIT_ACTION,
-            subject_hash=op_sha256,
-            resource_type=ROOT_BUDGET_OP_AUDIT_RESOURCE_TYPE,
-            resource_id=resource_id,
-            details=details,
-            is_deleted=0,
-            status=1,
-        )
-    )
 
 
 @dataclass(slots=True)
 class _RootBudgetTxState:
     root: AgentRun
     current_run: AgentRun | None
-    tracker: RootUsageBudgetTracker
-    prev_text: str | None = None
     is_sqlite_cas: bool = False
-
-
-async def _load_sqlite_root_with_text(
-    db: AsyncSession,
-    root_id: str,
-) -> tuple[AgentRun, str | None, dict[str, Any] | None] | None:
-    row = (
-        await db.execute(
-            select(
-                AgentRun,
-                cast(AgentRun.root_budget_state, Text).label("raw_budget_text"),
-            ).where(AgentRun.id == root_id)
-        )
-    ).first()
-    if row is None:
-        return None
-    root, prev_text = row[0], row[1]
-    raw_dict = json.loads(prev_text) if isinstance(prev_text, str) and prev_text else None
-    return root, prev_text, raw_dict
 
 
 async def _with_root_budget_tx(
@@ -1785,55 +1495,37 @@ async def _with_root_budget_tx(
     conflict_message: str,
     mutate: Callable[
         [_RootBudgetTxState],
-        Awaitable[tuple[bool, Any, Callable[[AgentRun], None] | None]],
+        Awaitable[tuple[dict[str, int] | None, Any, Callable[[AgentRun], None] | None]],
     ],
     locked_root: AgentRun | None = None,
     load_current_run: bool = False,
-    default_max_total_actions: int | None = None,
-    backfill_cold: bool = True,
-    backfill_exclude_op_ids: Sequence[str] = (),
     missing_factory: Callable[[], Any] = lambda: None,
 ) -> Any:
-    """统一执行根预算账本的 SQLite CAS 重试循环与 PostgreSQL FOR UPDATE 行锁事务。"""
+    """统一执行根预算整型列的 PostgreSQL FOR UPDATE 行锁与 SQLite 版本号 CAS 重试。"""
     if locked_root is None and _is_sqlite_session(db):
         for _ in range(8):
             root_id = await resolve_root_run_id(db, run_id)
-            loaded = await _load_sqlite_root_with_text(db, root_id)
-            if loaded is None:
-                return missing_factory()
-            root, prev_text, raw_dict = loaded
-            current_run = (root if root.id == run_id else await db.get(AgentRun, run_id)) if load_current_run else None
-            state = _RootBudgetTxState(
-                root=root,
-                current_run=current_run,
-                tracker=RootUsageBudgetTracker.from_dict(raw_dict, default_max_total_actions=default_max_total_actions),
-                prev_text=prev_text,
-                is_sqlite_cas=True,
+            root = await db.scalar(
+                select(AgentRun).where(AgentRun.id == root_id).execution_options(populate_existing=True)
             )
-            should_write, result, on_committed_audit = await mutate(state)
-            if not should_write:
+            if root is None:
+                return missing_factory()
+            current_run = (
+                (root if root.id == run_id else await db.scalar(select(AgentRun).where(AgentRun.id == run_id).execution_options(populate_existing=True)))
+                if load_current_run
+                else None
+            )
+            state = _RootBudgetTxState(root=root, current_run=current_run, is_sqlite_cas=True)
+            deltas, result, on_committed = await mutate(state)
+            if deltas is None:
                 return result
-            missing_cold: list[tuple[str, dict[str, Any]]] = []
-            if backfill_cold and state.tracker.needs_unknown_cold_backfill:
-                missing_cold = await _collect_missing_cold_unknown_ops(
-                    db,
-                    root=state.root,
-                    tracker=state.tracker,
-                    exclude_op_ids=backfill_exclude_op_ids,
-                )
-                state.tracker.mark_unknown_ops_storage_tiered()
-            if await _cas_update_sqlite_root_budget(
+            if await _commit_root_budget_deltas(
                 db,
                 state.root,
-                prev_text=state.prev_text,
-                new_state=state.tracker.to_dict(),
+                deltas=deltas,
+                is_sqlite_cas=True,
+                on_committed=on_committed,
             ):
-                if missing_cold:
-                    _emit_cold_unknown_backfill_audits(db, root=state.root, missing_ops=missing_cold)
-                if on_committed_audit is not None:
-                    on_committed_audit(state.root)
-                if missing_cold or on_committed_audit is not None:
-                    await db.flush()
                 return result
         raise RunConflictError(conflict_message)
 
@@ -1844,82 +1536,416 @@ async def _with_root_budget_tx(
         root, current_run = await _lock_run_and_verified_root(db, run_id=run_id)
     if root is None:
         return missing_factory()
-    state = _RootBudgetTxState(
-        root=root,
-        current_run=current_run,
-        tracker=RootUsageBudgetTracker.from_dict(root.root_budget_state, default_max_total_actions=default_max_total_actions),
-    )
-    should_write, result, on_committed_audit = await mutate(state)
-    if not should_write:
+    state = _RootBudgetTxState(root=root, current_run=current_run, is_sqlite_cas=False)
+    deltas, result, on_committed = await mutate(state)
+    if deltas is None:
         return result
-    if backfill_cold and state.tracker.needs_unknown_cold_backfill:
-        missing_cold = await _collect_missing_cold_unknown_ops(
-            db,
-            root=state.root,
-            tracker=state.tracker,
-            exclude_op_ids=backfill_exclude_op_ids,
-        )
-        _emit_cold_unknown_backfill_audits(db, root=state.root, missing_ops=missing_cold)
-        state.tracker.mark_unknown_ops_storage_tiered()
-    state.root.root_budget_state = state.tracker.to_dict()
-    if on_committed_audit is not None:
-        on_committed_audit(state.root)
-    await db.flush()
+    await _commit_root_budget_deltas(
+        db,
+        state.root,
+        deltas=deltas,
+        is_sqlite_cas=False,
+        on_committed=on_committed,
+    )
     return result
 
 
-async def _has_active_cold_unknown_op(
+async def _cleanup_run_in_flight_budget_reservations(
     db: AsyncSession,
+    run: AgentRun,
     *,
-    root: AgentRun,
-    tracker: RootUsageBudgetTracker,
-    op_id: str,
-) -> bool:
-    if tracker.spilled_unknown_model_ops_count <= 0:
-        return False
-    cold_unk = await _load_spilled_unknown_budget_op_from_db(
-        db, tenant_id=int(root.tenant_id), root_id=root.id, op_id=op_id
-    )
-    if cold_unk is None:
-        return False
-    db_settled = await _load_settled_budget_op_domains_from_db(
-        db, tenant_id=int(root.tenant_id), root_id=root.id, op_id=op_id
-    )
-    return "mc" not in db_settled and "mt" not in db_settled
-
-
-async def _resolve_model_op_holder(
-    db: AsyncSession,
-    state: _RootBudgetTxState,
-    *,
-    run_id: str,
-    op_id: str,
-    rehydrate: bool = True,
-    allow_holding_fallback: bool = True,
+    now: datetime,
+    terminal_non_completed: bool,
 ) -> None:
-    """若当前根未持有目标模型 op（含冷溢出），按需从冷表还原并跨根定位实际持有该预留的监督根。"""
-    if rehydrate and not state.tracker.holds_model_op(op_id):
-        await _try_rehydrate_spilled_unknown_op(db, root=state.root, tracker=state.tracker, op_id=op_id)
+    """在取消/失败/超时终态或孤儿接管重排队边界清理当前 Run 残留的在途预算预留，杜绝配额永久泄漏。"""
+    root_id = run.id if run.parent_run_id is None else await resolve_root_run_id(db, run.id)
+    root_preview = run if run.parent_run_id is None else await db.get(AgentRun, root_id)
+    if root_preview is None:
+        return
     if (
-        not allow_holding_fallback
-        or state.tracker.holds_model_op(op_id)
-        or (rehydrate and (state.tracker.is_model_calls_settled(op_id) or state.tracker.is_model_tokens_settled(op_id)))
+        int(root_preview.root_reserved_actions or 0) <= 0
+        and int(root_preview.root_reserved_model_calls or 0) <= 0
+        and int(root_preview.root_reserved_tokens or 0) <= 0
     ):
         return
-    holding_root = await _find_and_lock_holding_root(db, run_id=run_id, exclude_root_id=state.root.id, op_id=op_id)
-    if holding_root is None:
+
+    root = run if run.parent_run_id is None else (await _lock_run_and_verified_root(db, run_id=run.id))[0]
+    if root is None:
         return
-    if state.is_sqlite_cas:
-        loaded_holding = await _load_sqlite_root_with_text(db, holding_root.id)
-        if loaded_holding is None:
-            return
-        state.root, state.prev_text, raw_holding = loaded_holding
-        state.tracker = RootUsageBudgetTracker.from_dict(raw_holding)
-    else:
-        state.root = holding_root
-        state.tracker = RootUsageBudgetTracker.from_dict(holding_root.root_budget_state)
-    if rehydrate and not state.tracker.holds_model_op(op_id):
-        await _try_rehydrate_spilled_unknown_op(db, root=state.root, tracker=state.tracker, op_id=op_id)
+    active = await _load_root_active_ops(db, tenant_id=int(root.tenant_id), root_id=root.id)
+    if not active.reserved_actions and not active.reserved_models:
+        return
+
+    run_actions = list(
+        (
+            await db.scalars(
+                select(RunToolAction).where(
+                    RunToolAction.tenant_id == int(run.tenant_id),
+                    RunToolAction.run_id == run.id,
+                    RunToolAction.is_deleted == 0,
+                )
+            )
+        ).all()
+    )
+    actions_by_key = {f"tool_action:{act.id}": act for act in run_actions}
+    deltas: dict[str, int] = {}
+    audit_actions: list[tuple[str, dict[str, Any], str]] = []
+
+    for act_key, item in active.reserved_actions.items():
+        if act_key.startswith("subagent:"):
+            continue
+        owner_rid = item.get("run_id") if isinstance(item.get("run_id"), str) else None
+        if owner_rid != run.id and act_key not in actions_by_key and not act_key.startswith(f"safe_tool:{run.id}:"):
+            continue
+        units = max(0, int(item.get("units") or 0))
+        if not terminal_non_completed:
+            if act_key.startswith(f"safe_tool:{run.id}:"):
+                deltas["root_reserved_actions"] = deltas.get("root_reserved_actions", 0) - units
+                audit_actions.append(("release_action", item, act_key))
+            continue
+
+        act_row = actions_by_key.get(act_key)
+        if act_row is not None and act_row.state == ToolActionState.DISPATCHING.value:
+            is_uncertain_side_effect = (
+                act_row.effect == ToolEffect.WRITE.value
+                or act_row.recovery != RecoveryPolicy.SAFE.value
+            )
+            if is_uncertain_side_effect:
+                merged_receipt = dict(act_row.external_receipt or {})
+                merged_receipt.setdefault("recovery_note", "run_terminated_while_dispatching")
+                merged_receipt.setdefault("marked_unknown_at", now.isoformat())
+                res = await db.execute(
+                    update(RunToolAction)
+                    .where(
+                        RunToolAction.id == act_row.id,
+                        RunToolAction.tenant_id == int(run.tenant_id),
+                        RunToolAction.state == ToolActionState.DISPATCHING.value,
+                        RunToolAction.version == act_row.version,
+                    )
+                    .values(
+                        state=ToolActionState.UNKNOWN.value,
+                        failure_disposition=ToolFailureDisposition.UNCERTAIN.value,
+                        external_receipt=merged_receipt,
+                        version=act_row.version + 1,
+                        update_time=now,
+                    )
+                    .execution_options(synchronize_session=False)
+                )
+                if res.rowcount == 1:
+                    act_row.state = ToolActionState.UNKNOWN.value
+                    act_row.failure_disposition = ToolFailureDisposition.UNCERTAIN.value
+                    act_row.external_receipt = merged_receipt
+                    act_row.version += 1
+                unk_units = max(units, 1)
+                deltas["root_reserved_actions"] = deltas.get("root_reserved_actions", 0) - units
+                deltas["root_unknown_actions"] = deltas.get("root_unknown_actions", 0) + unk_units
+                audit_actions.append(("unknown_action", {**item, "units": unk_units}, act_key))
+                continue
+        deltas["root_reserved_actions"] = deltas.get("root_reserved_actions", 0) - units
+        audit_actions.append(("release_action", item, act_key))
+
+    disposition = "run_terminated_while_reserved" if terminal_non_completed else "worker_orphan_requeued"
+    for op_id, item in active.reserved_models.items():
+        owner_rid = item.get("run_id") if isinstance(item.get("run_id"), str) else None
+        if owner_rid != run.id and f":{run.id}:" not in op_id:
+            continue
+        calls = max(0, int(item.get("calls") or 0))
+        tokens = max(0, int(item.get("reserved_tokens") or 0))
+        unk_calls = max(calls, 1)
+        deltas["root_reserved_model_calls"] = deltas.get("root_reserved_model_calls", 0) - calls
+        deltas["root_reserved_tokens"] = deltas.get("root_reserved_tokens", 0) - tokens
+        deltas["root_unknown_model_ops_count"] = deltas.get("root_unknown_model_ops_count", 0) + 1
+        deltas["root_unknown_model_calls"] = deltas.get("root_unknown_model_calls", 0) + unk_calls
+        deltas["root_unknown_tokens"] = deltas.get("root_unknown_tokens", 0) + tokens
+        audit_actions.append(("unknown_model", {**item, "calls": unk_calls, "reserved_tokens": tokens, "disposition": disposition}, op_id))
+
+    if not audit_actions:
+        return
+
+    def _emit_cleanup(target_root: AgentRun) -> None:
+        for mode, item, key in audit_actions:
+            if mode == "release_action":
+                _record_reserved_audit(
+                    db, root=target_root, audit_key=_action_audit_key(key), op_id=key, kind="action",
+                    run_id=item.get("run_id") or run.id, active=False,
+                )
+            elif mode == "unknown_action":
+                _record_reserved_audit(
+                    db, root=target_root, audit_key=_action_audit_key(key), op_id=key, kind="action",
+                    run_id=item.get("run_id") or run.id, active=False,
+                )
+                _record_root_budget_op_unknown_audit(
+                    db, root=target_root, audit_key=_action_audit_key(key), op_id=key, kind="action",
+                    run_id=item.get("run_id") or run.id, units=int(item.get("units") or 1),
+                    disposition="run_terminated_while_dispatching", updated_at=now.isoformat(), active=True,
+                )
+            else:
+                _record_reserved_audit(
+                    db, root=target_root, audit_key=key, op_id=key, kind="model",
+                    run_id=item.get("run_id") or run.id, active=False,
+                )
+                _record_root_budget_op_unknown_audit(
+                    db, root=target_root, op_id=key, kind="model",
+                    run_id=item.get("run_id") or run.id, calls=int(item.get("calls") or 1),
+                    reserved_tokens=int(item.get("reserved_tokens") or 0),
+                    role=item.get("role"), disposition=str(item.get("disposition") or disposition),
+                    updated_at=now.isoformat(), active=True,
+                )
+
+    await _commit_root_budget_deltas(
+        db,
+        root,
+        deltas=deltas,
+        is_sqlite_cas=False,
+        on_committed=_emit_cleanup,
+    )
+
+
+async def initialize_root_budget(
+    db: AsyncSession,
+    root_run_id: str,
+    *,
+    max_total_actions: int | None = None,
+    max_model_calls: int | None = None,
+    max_total_tokens: int | None = None,
+    max_pending_unknown_model_ops: int | None = None,
+) -> RootBudgetSnapshot:
+    """显式初始化或调整根任务的持久化配额上限（保留已有累计结算、预留与 UNKNOWN 待核对占用）。"""
+    _validate_positive_int_opt(max_total_actions, "max_total_actions")
+    _validate_positive_int_opt(max_model_calls, "max_model_calls")
+    _validate_positive_int_opt(max_total_tokens, "max_total_tokens")
+    _validate_positive_int_opt(max_pending_unknown_model_ops, "max_pending_unknown_model_ops")
+    root = await db.scalar(
+        select(AgentRun)
+        .where(AgentRun.id == root_run_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if root is None:
+        raise RunNotFoundError("根运行不存在")
+    if max_total_actions is not None:
+        root.root_max_total_actions = int(max_total_actions)
+    if max_model_calls is not None:
+        root.root_max_model_calls = int(max_model_calls)
+    if max_total_tokens is not None:
+        root.root_max_total_tokens = int(max_total_tokens)
+    if max_pending_unknown_model_ops is not None:
+        root.root_max_pending_unknown_model_ops = int(max_pending_unknown_model_ops)
+    root.root_budget_version = int(root.root_budget_version or 0) + 1
+    await db.flush()
+    return _snapshot_from_root(root)
+
+
+async def load_root_budget_tracker(db: AsyncSession, *, run_id: str) -> RootBudgetSnapshot | None:
+    """只读加载所属根任务的累计预算四桶快照（合并整型列与活跃台账投影）。"""
+    root_id = await resolve_root_run_id(db, run_id)
+    root = await db.scalar(select(AgentRun).where(AgentRun.id == root_id).execution_options(populate_existing=True))
+    if root is None:
+        return None
+    active = await _load_root_active_ops(db, tenant_id=int(root.tenant_id), root_id=root.id)
+    return _snapshot_from_root(
+        root,
+        reserved_by_action={k: max(0, int(v.get("units") or 0)) for k, v in active.reserved_actions.items()},
+        unknown_pending_by_action={k: max(0, int(v.get("units") or 0)) for k, v in active.unknown_actions.items()},
+        reserved_model_calls_by_op={
+            k: max(0, int(v.get("calls") or 0)) for k, v in active.reserved_models.items() if int(v.get("calls") or 0) > 0
+        },
+        reserved_tokens_by_op={
+            k: max(0, int(v.get("reserved_tokens") or 0))
+            for k, v in active.reserved_models.items()
+            if int(v.get("reserved_tokens") or 0) > 0
+        },
+        unknown_model_ops=active.unknown_models,
+        settled_model_calls_by_role=active.settled_model_calls_by_role,
+        settled_tokens_by_role=active.settled_tokens_by_role,
+    )
+
+
+async def reserve_root_budget_action(
+    db: AsyncSession,
+    *,
+    run_id: str,
+    action_id: str,
+    units: int = 1,
+    max_total_actions: int | None = None,
+    locked_root: AgentRun | None = None,
+) -> tuple[bool, RootBudgetSnapshot]:
+    """在根运行行锁（PG FOR UPDATE / SQLite CAS）下原子校验并预留根任务操作配额。"""
+    _validate_positive_int_opt(max_total_actions, "max_total_actions")
+    req_units = int(units)
+    audit_key = _action_audit_key(action_id)
+
+    async def _mutate(state: _RootBudgetTxState) -> tuple[dict[str, int] | None, tuple[bool, RootBudgetSnapshot], Callable[[AgentRun], None] | None]:
+        snap = _snapshot_from_root(state.root)
+        if req_units <= 0:
+            return None, (True, snap), None
+        op_state = await _load_op_state(db, tenant_id=int(state.root.tenant_id), root_id=state.root.id, audit_key=audit_key)
+        if op_state.status in ("reserved", "unknown", "settled"):
+            return None, (True, snap), None
+        if snap.max_total_actions is not None and snap.committed_and_reserved + req_units > snap.max_total_actions:
+            return None, (False, snap), None
+        updated_snap = _snapshot_from_root(state.root, reserved_by_action={action_id: req_units})
+        updated_snap.reserved_actions += req_units
+
+        def _audit(target_root: AgentRun) -> None:
+            _record_reserved_audit(
+                db, root=target_root, audit_key=audit_key, op_id=action_id, kind="action",
+                run_id=run_id, active=True, units=req_units,
+            )
+
+        return {"root_reserved_actions": req_units}, (True, updated_snap), _audit
+
+    def _on_missing() -> tuple[bool, RootBudgetSnapshot]:
+        raise RunNotFoundError("根运行不存在")
+
+    return await _with_root_budget_tx(
+        db,
+        run_id=run_id,
+        conflict_message="根任务预算并发竞争冲突，请重试",
+        locked_root=locked_root,
+        missing_factory=_on_missing,
+        mutate=_mutate,
+    )
+
+
+async def settle_root_budget_action(
+    db: AsyncSession,
+    *,
+    run_id: str,
+    action_id: str,
+    actual_units: int = 1,
+    unknown: bool = False,
+) -> RootBudgetSnapshot | None:
+    """在根运行行锁/CAS 下按 action_id 幂等结算实际用量，迟到结算精准清理持有根并回查 RunToolAction 防重计。"""
+    audit_key = _action_audit_key(action_id)
+
+    async def _mutate(state: _RootBudgetTxState) -> tuple[dict[str, int] | None, RootBudgetSnapshot | None, Callable[[AgentRun], None] | None]:
+        op_state = await _load_op_state(db, tenant_id=int(state.root.tenant_id), root_id=state.root.id, audit_key=audit_key)
+        if op_state.status == "none":
+            found = await _find_and_lock_holding_root(
+                db, tenant_id=int(state.root.tenant_id), exclude_root_id=state.root.id, audit_key=audit_key
+            )
+            if found is not None:
+                state.root, op_state = found
+        if op_state.status == "settled":
+            return None, _snapshot_from_root(state.root), None
+        if op_state.status == "none" and not unknown:
+            if await _is_tool_action_settled_in_db(db, tenant_id=int(state.root.tenant_id), action_id=action_id):
+                return None, _snapshot_from_root(state.root), None
+
+        deltas: dict[str, int] = {}
+        prev_status = op_state.status
+        prev_units = op_state.units
+        if prev_status == "reserved":
+            deltas["root_reserved_actions"] = deltas.get("root_reserved_actions", 0) - prev_units
+        elif prev_status == "unknown":
+            deltas["root_unknown_actions"] = deltas.get("root_unknown_actions", 0) - prev_units
+
+        if unknown:
+            unk_units = max(prev_units, max(1, int(actual_units)))
+            deltas["root_unknown_actions"] = deltas.get("root_unknown_actions", 0) + unk_units
+            snap = _snapshot_from_root(state.root)
+            snap.reserved_actions = max(0, snap.reserved_actions + deltas.get("root_reserved_actions", 0))
+            snap.unknown_actions = max(0, snap.unknown_actions + deltas.get("root_unknown_actions", 0))
+
+            def _audit_unk(target_root: AgentRun) -> None:
+                if prev_status == "reserved":
+                    _record_reserved_audit(
+                        db, root=target_root, audit_key=audit_key, op_id=action_id, kind="action", run_id=run_id, active=False
+                    )
+                _record_root_budget_op_unknown_audit(
+                    db, root=target_root, audit_key=audit_key, op_id=action_id, kind="action",
+                    run_id=run_id, units=unk_units, disposition="action_unknown", active=True,
+                )
+
+            return deltas, snap, _audit_unk
+
+        final_units = max(0, int(actual_units))
+        deltas["root_settled_actions"] = final_units
+        if action_id.startswith("subagent:") and final_units > 0:
+            deltas["root_settled_subagent_spawns"] = final_units
+        snap = _snapshot_from_root(state.root)
+        snap.reserved_actions = max(0, snap.reserved_actions + deltas.get("root_reserved_actions", 0))
+        snap.unknown_actions = max(0, snap.unknown_actions + deltas.get("root_unknown_actions", 0))
+        snap.settled_actions += final_units
+        if action_id.startswith("subagent:"):
+            snap.settled_subagent_spawns += final_units
+
+        def _audit_settle(target_root: AgentRun) -> None:
+            if prev_status == "reserved":
+                _record_reserved_audit(
+                    db, root=target_root, audit_key=audit_key, op_id=action_id, kind="action", run_id=run_id, active=False
+                )
+            elif prev_status == "unknown":
+                _record_root_budget_op_unknown_audit(
+                    db, root=target_root, audit_key=audit_key, op_id=action_id, kind="action", run_id=run_id, active=False
+                )
+            _record_root_budget_op_audit(
+                db, root=target_root, audit_key=audit_key, op_id=action_id, kind="action",
+                run_id=run_id, outcome="settled", domains=("ac",), units=final_units,
+            )
+
+        return deltas, snap, _audit_settle
+
+    return await _with_root_budget_tx(
+        db,
+        run_id=run_id,
+        conflict_message="根任务动作预算结算并发竞争冲突，请重试",
+        mutate=_mutate,
+    )
+
+
+async def release_root_budget_action(
+    db: AsyncSession,
+    *,
+    run_id: str,
+    action_id: str,
+    locked_root: AgentRun | None = None,
+) -> RootBudgetSnapshot | None:
+    """在根运行行锁/CAS 下释放未实际发出的预留配额。"""
+    audit_key = _action_audit_key(action_id)
+
+    async def _mutate(state: _RootBudgetTxState) -> tuple[dict[str, int] | None, RootBudgetSnapshot | None, Callable[[AgentRun], None] | None]:
+        op_state = await _load_op_state(db, tenant_id=int(state.root.tenant_id), root_id=state.root.id, audit_key=audit_key)
+        if op_state.status not in ("reserved", "unknown"):
+            found = await _find_and_lock_holding_root(
+                db, tenant_id=int(state.root.tenant_id), exclude_root_id=state.root.id, audit_key=audit_key
+            )
+            if found is not None:
+                state.root, op_state = found
+        if op_state.status not in ("reserved", "unknown"):
+            return None, _snapshot_from_root(state.root), None
+        prev_status, prev_units = op_state.status, op_state.units
+        deltas = {"root_reserved_actions": -prev_units} if prev_status == "reserved" else {"root_unknown_actions": -prev_units}
+        snap = _snapshot_from_root(state.root)
+        if prev_status == "reserved":
+            snap.reserved_actions = max(0, snap.reserved_actions - prev_units)
+        else:
+            snap.unknown_actions = max(0, snap.unknown_actions - prev_units)
+
+        def _audit(target_root: AgentRun) -> None:
+            if prev_status == "reserved":
+                _record_reserved_audit(
+                    db, root=target_root, audit_key=audit_key, op_id=action_id, kind="action", run_id=run_id, active=False
+                )
+            else:
+                _record_root_budget_op_unknown_audit(
+                    db, root=target_root, audit_key=audit_key, op_id=action_id, kind="action", run_id=run_id, active=False
+                )
+            _record_root_budget_op_audit(
+                db, root=target_root, audit_key=audit_key, op_id=action_id, kind="action",
+                run_id=run_id, outcome="released", domains=("ac",),
+            )
+
+        return deltas, snap, _audit
+
+    return await _with_root_budget_tx(
+        db,
+        run_id=run_id,
+        conflict_message="根任务动作预留释放并发竞争冲突，请重试",
+        locked_root=locked_root,
+        mutate=_mutate,
+    )
 
 
 async def reserve_root_model_call(
@@ -1936,59 +1962,75 @@ async def reserve_root_model_call(
     attempt: AttemptRef | None = None,
     max_pending_unknown_model_ops: int | None = None,
     run_settings: RunRuntimeSettings | None = None,
-) -> tuple[bool, str | None, RootUsageBudgetTracker | None]:
-    """在根运行行锁（PG FOR UPDATE / SQLite CAS）下原子检查根任务累计模型调用、UNKNOWN 背压与在途 input+output Token 预算并按 op_id 预留本次调用额度。"""
+) -> tuple[bool, str | None, RootBudgetSnapshot | None]:
+    """在根运行行锁（PG FOR UPDATE / SQLite CAS）下原子预留模型调用次数与 input+output Token 配额。"""
+    units = max(0, int(calls))
+    clean_role = str(role or "primary").strip() or "primary"
 
-    async def _mutate(state: _RootBudgetTxState) -> tuple[bool, tuple[bool, str | None, RootUsageBudgetTracker | None], Callable[[AgentRun], None] | None]:
+    async def _mutate(
+        state: _RootBudgetTxState,
+    ) -> tuple[dict[str, int] | None, tuple[bool, str | None, RootBudgetSnapshot | None], Callable[[AgentRun], None] | None]:
         if attempt is not None and not _run_matches_active_attempt(state.current_run, attempt):
             raise RunConflictError("执行器租约已失效，拒绝过期尝试预留模型预算")
-        tracker = state.tracker
+        snap = _snapshot_from_root(state.root)
+        op_state = await _load_op_state(db, tenant_id=int(state.root.tenant_id), root_id=state.root.id, audit_key=op_id)
+        if op_state.status in ("reserved", "unknown", "settled", "written_off") or "mc" in op_state.settled_domains:
+            res_tok = {op_id: op_state.reserved_tokens} if op_state.status == "reserved" and op_state.reserved_tokens > 0 else {}
+            return None, (True, None, _snapshot_from_root(state.root, reserved_tokens_by_op=res_tok)), None
+
         eff_max_pending_unknown = _resolve_effective_max_pending_unknown_model_ops(
-            tracker,
+            state.root,
             max_pending_unknown_model_ops=max_pending_unknown_model_ops,
             run_settings=run_settings,
         )
-        if (
-            op_id not in tracker.reserved_model_calls_by_op
-            and op_id not in tracker.reserved_tokens_by_op
-            and op_id not in tracker.unknown_model_ops
-            and not tracker.is_model_calls_settled(op_id)
-        ):
-            if tracker.needs_db_dedup_fallback:
-                db_settled = await _load_settled_budget_op_domains_from_db(
-                    db, tenant_id=int(state.root.tenant_id), root_id=state.root.id, op_id=op_id
-                )
-                if "mc" in db_settled:
-                    return False, (True, None, tracker), None
-            if await _has_active_cold_unknown_op(db, root=state.root, tracker=tracker, op_id=op_id):
-                return False, (True, None, tracker), None
-            if tracker.unknown_model_ops_count >= eff_max_pending_unknown:
-                return False, (False, "root_unknown_model_ops_backpressure_exceeded", tracker), None
-            effective_max_output = (
-                state.current_run.agent_max_output_tokens
-                if state.current_run is not None and state.current_run.agent_max_output_tokens is not None
-                else state.root.agent_max_output_tokens
-            )
-            eff_reserve, _clamped_out, exhausted = _compute_effective_token_reservation(
-                tracker,
-                reserve_tokens=reserve_tokens,
-                agent_max_output_tokens=effective_max_output,
-                estimated_input_tokens=estimated_input_tokens,
-                requested_max_output_tokens=requested_max_output_tokens,
-            )
-            if exhausted:
-                return False, (False, "root_tokens_budget_exceeded", tracker), None
-        else:
-            eff_reserve = 0
-        ok, reason = tracker.reserve_model_call(
-            op_id,
-            calls=calls,
-            reserve_tokens=eff_reserve,
-            run_id=run_id,
-            role=role,
-            max_pending_unknown_model_ops=eff_max_pending_unknown,
+        if snap.unknown_model_ops_count >= eff_max_pending_unknown:
+            return None, (False, "root_unknown_model_ops_backpressure_exceeded", snap), None
+
+        effective_max_output = (
+            state.current_run.agent_max_output_tokens
+            if state.current_run is not None and state.current_run.agent_max_output_tokens is not None
+            else state.root.agent_max_output_tokens
         )
-        return ok, (ok, reason, tracker), None
+        eff_reserve, _clamped_out, exhausted = _compute_effective_token_reservation(
+            snap,
+            reserve_tokens=reserve_tokens,
+            agent_max_output_tokens=effective_max_output,
+            estimated_input_tokens=estimated_input_tokens,
+            requested_max_output_tokens=requested_max_output_tokens,
+        )
+        if exhausted or (
+            snap.max_total_tokens is not None
+            and (
+                snap.committed_and_reserved_tokens >= snap.max_total_tokens
+                or (eff_reserve > 0 and snap.committed_and_reserved_tokens + eff_reserve > snap.max_total_tokens)
+            )
+        ):
+            return None, (False, "root_tokens_budget_exceeded", snap), None
+        if units > 0 and snap.max_model_calls is not None and snap.committed_and_reserved_model_calls + units > snap.max_model_calls:
+            return None, (False, "root_model_calls_budget_exceeded", snap), None
+        if units == 0 and eff_reserve == 0:
+            return None, (True, None, snap), None
+
+        deltas: dict[str, int] = {}
+        if units > 0:
+            deltas["root_reserved_model_calls"] = units
+        if eff_reserve > 0:
+            deltas["root_reserved_tokens"] = eff_reserve
+        updated_snap = _snapshot_from_root(
+            state.root,
+            reserved_model_calls_by_op=({op_id: units} if units > 0 else None),
+            reserved_tokens_by_op=({op_id: eff_reserve} if eff_reserve > 0 else None),
+        )
+        updated_snap.reserved_model_calls += units
+        updated_snap.reserved_tokens += eff_reserve
+
+        def _audit(target_root: AgentRun) -> None:
+            _record_reserved_audit(
+                db, root=target_root, audit_key=op_id, op_id=op_id, kind="model",
+                run_id=run_id, active=True, calls=units, reserved_tokens=eff_reserve, role=clean_role,
+            )
+
+        return deltas, (True, None, updated_snap), _audit
 
     return await _with_root_budget_tx(
         db,
@@ -2012,61 +2054,87 @@ async def settle_root_model_usage(
     role: str | None = None,
     locked_root: AgentRun | None = None,
     attempt: AttemptRef | None = None,
-) -> RootUsageBudgetTracker | None:
-    """在根运行行锁/CAS 下按 op_id 幂等汇总父/子运行与摘要压缩的模型调用次数、Token 消耗与步骤数，同事务写入脱敏审计回执。"""
+) -> RootBudgetSnapshot | None:
+    """在根运行行锁/CAS 下按 op_id 幂等结算模型调用次数、Token 消耗与步骤数，同事务写入脱敏审计回执。"""
 
-    async def _mutate(state: _RootBudgetTxState) -> tuple[bool, RootUsageBudgetTracker | None, Callable[[AgentRun], None] | None]:
-        await _resolve_model_op_holder(
-            db,
-            state,
-            run_id=run_id,
-            op_id=op_id,
-            rehydrate=True,
-            allow_holding_fallback=(locked_root is None),
-        )
-        tracker = state.tracker
-        if attempt is not None and not _run_matches_active_attempt(state.current_run, attempt) and not tracker.holds_model_op(op_id):
-            return False, tracker, None
-        eff_calls, eff_tokens, eff_steps = max(0, int(model_calls)), max(0, int(total_tokens)), max(0, int(steps))
-        if not tracker.holds_model_op(op_id) and tracker.needs_db_dedup_fallback:
-            need_mc = eff_calls > 0 and not tracker.is_model_calls_settled(op_id)
-            need_mt = eff_tokens > 0 and not tracker.is_model_tokens_settled(op_id)
-            need_st = eff_steps > 0 and not tracker.is_step_settled(op_id)
-            if need_mc or need_mt or need_st:
-                db_settled = await _load_settled_budget_op_domains_from_db(
-                    db, tenant_id=int(state.root.tenant_id), root_id=state.root.id, op_id=op_id
-                )
-                if "mc" in db_settled:
-                    eff_calls = 0
-                if "mt" in db_settled:
-                    eff_tokens = 0
-                if "st" in db_settled:
-                    eff_steps = 0
-        receipt = tracker._settle_model_usage_with_receipt(
-            op_id,
-            model_calls=eff_calls,
-            total_tokens=eff_tokens,
-            steps=eff_steps,
-            role=role,
-        )
-        if not receipt["changed"]:
-            return False, tracker, None
+    async def _mutate(state: _RootBudgetTxState) -> tuple[dict[str, int] | None, RootBudgetSnapshot | None, Callable[[AgentRun], None] | None]:
+        op_state = await _load_op_state(db, tenant_id=int(state.root.tenant_id), root_id=state.root.id, audit_key=op_id)
+        if locked_root is None and op_state.status not in ("reserved", "unknown") and not op_state.settled_domains:
+            found = await _find_and_lock_holding_root(
+                db, tenant_id=int(state.root.tenant_id), exclude_root_id=state.root.id, audit_key=op_id
+            )
+            if found is not None:
+                state.root, op_state = found
+        if attempt is not None and not _run_matches_active_attempt(state.current_run, attempt) and op_state.status not in ("reserved", "unknown"):
+            return None, _snapshot_from_root(state.root), None
+        if op_state.status == "written_off":
+            return None, _snapshot_from_root(state.root), None
+
+        had_reserved = op_state.status == "reserved"
+        had_unknown = op_state.status == "unknown"
+        eff_role = str(role or op_state.role or "primary").strip() or "primary"
+        calls, tokens, step_inc = max(0, int(model_calls)), max(0, int(total_tokens)), max(0, int(steps))
+        deltas: dict[str, int] = {}
+        closed_domains: list[str] = []
+        settled_calls_delta = 0
+        settled_tokens_delta = 0
+
+        if had_reserved:
+            if op_state.calls > 0:
+                deltas["root_reserved_model_calls"] = deltas.get("root_reserved_model_calls", 0) - op_state.calls
+            if op_state.reserved_tokens > 0:
+                deltas["root_reserved_tokens"] = deltas.get("root_reserved_tokens", 0) - op_state.reserved_tokens
+        elif had_unknown:
+            deltas["root_unknown_model_ops_count"] = -1
+            if op_state.calls > 0:
+                deltas["root_unknown_model_calls"] = deltas.get("root_unknown_model_calls", 0) - op_state.calls
+            if op_state.reserved_tokens > 0:
+                deltas["root_unknown_tokens"] = deltas.get("root_unknown_tokens", 0) - op_state.reserved_tokens
+
+        if calls > 0 and (had_unknown or "mc" not in op_state.settled_domains):
+            deltas["root_settled_model_calls"] = calls
+            settled_calls_delta = calls
+            closed_domains.append("mc")
+            if tokens == 0 and "mt" not in op_state.settled_domains:
+                closed_domains.append("mt")
+        if tokens > 0 and (had_unknown or "mt" not in op_state.settled_domains):
+            deltas["root_settled_total_tokens"] = tokens
+            settled_tokens_delta = tokens
+            if "mt" not in closed_domains:
+                closed_domains.append("mt")
+        if had_unknown and calls == 0 and tokens == 0:
+            closed_domains = ["mc", "mt"]
+        if step_inc > 0 and "st" not in op_state.settled_domains:
+            deltas["root_settled_steps"] = step_inc
+            if "st" not in closed_domains:
+                closed_domains.append("st")
+
+        if not had_reserved and not had_unknown and not closed_domains:
+            return None, _snapshot_from_root(state.root), None
+
+        snap = _snapshot_from_root(state.root)
+        for col, delta in deltas.items():
+            attr = col.removeprefix("root_")
+            if hasattr(snap, attr):
+                setattr(snap, attr, max(0, int(getattr(snap, attr)) + delta))
 
         def _audit(target_root: AgentRun) -> None:
-            if receipt["closed_domains"]:
+            if had_reserved:
+                _record_reserved_audit(
+                    db, root=target_root, audit_key=op_id, op_id=op_id, kind="model", run_id=run_id, active=False
+                )
+            elif had_unknown:
+                _record_root_budget_op_unknown_audit(
+                    db, root=target_root, op_id=op_id, kind="model", run_id=run_id, role=eff_role, active=False
+                )
+            if closed_domains:
                 _record_root_budget_op_audit(
-                    db,
-                    root=target_root,
-                    run_id=run_id,
-                    op_id=op_id,
-                    outcome="settled",
-                    domains=receipt["closed_domains"],
-                    role=receipt["role"],
-                    model_calls=receipt["settled_calls_delta"],
-                    total_tokens=receipt["settled_tokens_delta"],
+                    db, root=target_root, run_id=run_id, op_id=op_id, kind="model",
+                    outcome="settled", domains=closed_domains, role=eff_role,
+                    model_calls=settled_calls_delta, total_tokens=settled_tokens_delta,
                 )
 
-        return True, tracker, (_audit if receipt["closed_domains"] else None)
+        return deltas, snap, _audit
 
     return await _with_root_budget_tx(
         db,
@@ -2088,53 +2156,78 @@ async def mark_root_model_call_unknown(
     role: str | None = None,
     disposition: str = "stream_interrupted_unknown",
     attempt: AttemptRef | None = None,
-) -> RootUsageBudgetTracker | None:
-    """在根运行行锁/CAS 下将流已打开后中断/取消且缺最终回执的模型调用转为保守 UNKNOWN 占用（永不静默转为 settled）。"""
+) -> RootBudgetSnapshot | None:
+    """在根运行行锁/CAS 下将中断/取消且缺最终回执的模型调用转为保守 UNKNOWN 占用（永不静默转为 settled）。"""
 
-    async def _mutate(state: _RootBudgetTxState) -> tuple[bool, RootUsageBudgetTracker | None, Callable[[AgentRun], None] | None]:
-        await _resolve_model_op_holder(db, state, run_id=run_id, op_id=op_id, rehydrate=True)
-        tracker = state.tracker
-        if attempt is not None and not _run_matches_active_attempt(state.current_run, attempt) and not tracker.holds_model_op(op_id):
-            return False, tracker, None
-        if not tracker.holds_model_op(op_id) and tracker.needs_db_dedup_fallback:
-            db_settled = await _load_settled_budget_op_domains_from_db(
-                db, tenant_id=int(state.root.tenant_id), root_id=state.root.id, op_id=op_id
+    async def _mutate(state: _RootBudgetTxState) -> tuple[dict[str, int] | None, RootBudgetSnapshot | None, Callable[[AgentRun], None] | None]:
+        op_state = await _load_op_state(db, tenant_id=int(state.root.tenant_id), root_id=state.root.id, audit_key=op_id)
+        if op_state.status not in ("reserved", "unknown") and not op_state.settled_domains:
+            found = await _find_and_lock_holding_root(
+                db, tenant_id=int(state.root.tenant_id), exclude_root_id=state.root.id, audit_key=op_id
             )
-            if db_settled:
-                return False, tracker, None
-        tracker.mark_model_call_unknown(
-            op_id,
-            calls=calls,
-            estimated_tokens=estimated_tokens,
-            run_id=run_id,
-            role=role,
-            disposition=disposition,
-        )
-        raw_final = tracker.unknown_model_ops.get(op_id)
-        final_entry = dict(raw_final) if isinstance(raw_final, dict) else None
+            if found is not None:
+                state.root, op_state = found
+        if attempt is not None and not _run_matches_active_attempt(state.current_run, attempt) and op_state.status not in ("reserved", "unknown"):
+            return None, _snapshot_from_root(state.root), None
+        if op_state.status in ("settled", "written_off") or "mc" in op_state.settled_domains or "mt" in op_state.settled_domains:
+            return None, _snapshot_from_root(state.root), None
+
+        had_reserved = op_state.status == "reserved"
+        had_unknown = op_state.status == "unknown"
+        cand_tokens = int(estimated_tokens) if estimated_tokens is not None and int(estimated_tokens) > 0 else op_state.reserved_tokens
+        new_calls = max(op_state.calls, max(1, int(calls)))
+        new_tokens = max(op_state.reserved_tokens, max(0, cand_tokens)) if had_unknown else max(0, cand_tokens)
+        eff_role = str(role or op_state.role or "primary").strip() or "primary"
+        eff_run_id = run_id or op_state.run_id
+        now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+        deltas: dict[str, int] = {}
+        if had_reserved:
+            deltas["root_reserved_model_calls"] = -op_state.calls
+            deltas["root_reserved_tokens"] = -op_state.reserved_tokens
+            deltas["root_unknown_model_ops_count"] = 1
+            deltas["root_unknown_model_calls"] = new_calls
+            deltas["root_unknown_tokens"] = new_tokens
+        elif had_unknown:
+            deltas["root_unknown_model_calls"] = new_calls - op_state.calls
+            deltas["root_unknown_tokens"] = new_tokens - op_state.reserved_tokens
+        else:
+            deltas["root_unknown_model_ops_count"] = 1
+            deltas["root_unknown_model_calls"] = new_calls
+            deltas["root_unknown_tokens"] = new_tokens
+
+        snap = _snapshot_from_root(state.root)
+        for col, delta in deltas.items():
+            attr = col.removeprefix("root_")
+            if hasattr(snap, attr):
+                setattr(snap, attr, max(0, int(getattr(snap, attr)) + delta))
+        snap.unknown_model_ops[op_id] = {
+            "calls": new_calls,
+            "reserved_tokens": new_tokens,
+            "role": eff_role,
+            "disposition": disposition,
+            "run_id": eff_run_id,
+            "updated_at": now_iso,
+        }
 
         def _audit(target_root: AgentRun) -> None:
-            if final_entry is not None:
-                _record_root_budget_op_unknown_audit(
-                    db,
-                    root=target_root,
-                    run_id=final_entry.get("run_id") or run_id,
-                    op_id=op_id,
-                    calls=int(final_entry.get("calls") or 0),
-                    reserved_tokens=int(final_entry.get("reserved_tokens") or 0),
-                    role=final_entry.get("role"),
-                    disposition=str(final_entry.get("disposition") or disposition),
-                    updated_at=final_entry.get("updated_at"),
+            if had_reserved:
+                _record_reserved_audit(
+                    db, root=target_root, audit_key=op_id, op_id=op_id, kind="model", run_id=eff_run_id, active=False
                 )
+            _record_root_budget_op_unknown_audit(
+                db, root=target_root, op_id=op_id, kind="model", run_id=eff_run_id,
+                calls=new_calls, reserved_tokens=new_tokens, role=eff_role,
+                disposition=disposition, updated_at=now_iso, active=True,
+            )
 
-        return True, tracker, (_audit if final_entry is not None else None)
+        return deltas, snap, _audit
 
     return await _with_root_budget_tx(
         db,
         run_id=run_id,
         conflict_message="根任务模型未知态落盘并发竞争冲突，请重试",
         load_current_run=(attempt is not None),
-        backfill_exclude_op_ids=(op_id,),
         mutate=_mutate,
     )
 
@@ -2148,45 +2241,49 @@ async def write_off_root_unknown_model_call(
     tokens: int | None = None,
     reason: str = "operator_write_off",
     actor_id: int | None = None,
-) -> tuple[bool, RootUsageBudgetTracker | None]:
-    """在根运行行锁/CAS 保护下显式核销单笔 UNKNOWN 模型调用至 written_off_*（严禁混入 settled_*），同事务写入脱敏审计回执。"""
+) -> tuple[bool, RootBudgetSnapshot | None]:
+    """在根运行行锁/CAS 保护下显式核销单笔 UNKNOWN 模型调用至 written_off_*（严禁混入 settled_*）。"""
 
-    async def _mutate(state: _RootBudgetTxState) -> tuple[bool, tuple[bool, RootUsageBudgetTracker | None], Callable[[AgentRun], None] | None]:
-        if op_id not in state.tracker.unknown_model_ops:
-            await _try_rehydrate_spilled_unknown_op(db, root=state.root, tracker=state.tracker, op_id=op_id)
-        if op_id not in state.tracker.unknown_model_ops:
-            holding_root = await _find_and_lock_holding_root(db, run_id=run_id, exclude_root_id=state.root.id, op_id=op_id)
-            if holding_root is not None:
-                if state.is_sqlite_cas:
-                    loaded_holding = await _load_sqlite_root_with_text(db, holding_root.id)
-                    if loaded_holding is not None:
-                        state.root, state.prev_text, raw_holding = loaded_holding
-                        state.tracker = RootUsageBudgetTracker.from_dict(raw_holding)
-                else:
-                    state.root = holding_root
-                    state.tracker = RootUsageBudgetTracker.from_dict(holding_root.root_budget_state)
-                if op_id not in state.tracker.unknown_model_ops:
-                    await _try_rehydrate_spilled_unknown_op(db, root=state.root, tracker=state.tracker, op_id=op_id)
-        receipt = state.tracker.write_off_unknown_model_call(op_id, calls=calls, tokens=tokens, reason=reason)
-        if receipt is None:
-            return False, (False, state.tracker), None
+    async def _mutate(state: _RootBudgetTxState) -> tuple[dict[str, int] | None, tuple[bool, RootBudgetSnapshot | None], Callable[[AgentRun], None] | None]:
+        op_state = await _load_op_state(db, tenant_id=int(state.root.tenant_id), root_id=state.root.id, audit_key=op_id)
+        if op_state.status != "unknown":
+            found = await _find_and_lock_holding_root(
+                db, tenant_id=int(state.root.tenant_id), exclude_root_id=state.root.id, audit_key=op_id
+            )
+            if found is not None and found[1].status == "unknown":
+                state.root, op_state = found
+        if op_state.status != "unknown":
+            return None, (False, _snapshot_from_root(state.root)), None
+
+        prev_calls = max(0, int(op_state.calls))
+        prev_tokens = max(0, int(op_state.reserved_tokens))
+        eff_calls = prev_calls if calls is None else max(0, int(calls))
+        eff_tokens = prev_tokens if tokens is None else max(0, int(tokens))
+        eff_role = str(op_state.role or "primary").strip() or "primary"
+        deltas = {
+            "root_unknown_model_ops_count": -1,
+            "root_unknown_model_calls": -prev_calls,
+            "root_unknown_tokens": -prev_tokens,
+            "root_written_off_model_calls": eff_calls,
+            "root_written_off_tokens": eff_tokens,
+        }
+        snap = _snapshot_from_root(state.root)
+        for col, delta in deltas.items():
+            attr = col.removeprefix("root_")
+            if hasattr(snap, attr):
+                setattr(snap, attr, max(0, int(getattr(snap, attr)) + delta))
 
         def _audit(target_root: AgentRun) -> None:
+            _record_root_budget_op_unknown_audit(
+                db, root=target_root, op_id=op_id, kind="model", run_id=run_id, role=eff_role, active=False
+            )
             _record_root_budget_op_audit(
-                db,
-                root=target_root,
-                run_id=run_id,
-                op_id=op_id,
-                outcome="written_off",
-                domains=("mc", "mt"),
-                role=receipt["role"],
-                written_off_calls=receipt["written_off_calls"],
-                written_off_tokens=receipt["written_off_tokens"],
-                reason=receipt["reason"],
-                actor_id=actor_id,
+                db, root=target_root, run_id=run_id, op_id=op_id, kind="model",
+                outcome="written_off", domains=("mc", "mt"), role=eff_role,
+                written_off_calls=eff_calls, written_off_tokens=eff_tokens, reason=reason, actor_id=actor_id,
             )
 
-        return True, (True, state.tracker), _audit
+        return deltas, (True, snap), _audit
 
     return await _with_root_budget_tx(
         db,
@@ -2204,18 +2301,35 @@ async def settle_root_step(
     step_op_id: str,
     steps: int = 1,
     locked_root: AgentRun | None = None,
-) -> RootUsageBudgetTracker | None:
-    """在步骤检查点落盘事务内按 step_op_id 独立幂等结算 Agent 推理步数（与模型请求/Token 提前结算正交解耦）。"""
-    if steps <= 0:
+) -> RootBudgetSnapshot | None:
+    """在步骤检查点落盘事务内按 step_op_id 独立幂等结算 Agent 推理步数。"""
+    step_inc = max(0, int(steps))
+    if step_inc <= 0:
         return None
-    root = locked_root if locked_root is not None else (await _lock_run_and_verified_root(db, run_id=run_id))[0]
-    if root is None:
-        return None
-    tracker = RootUsageBudgetTracker.from_dict(root.root_budget_state)
-    tracker.settle_step(step_op_id, steps=steps)
-    root.root_budget_state = tracker.to_dict()
-    await db.flush()
-    return tracker
+    audit_key = _step_audit_key(step_op_id)
+
+    async def _mutate(state: _RootBudgetTxState) -> tuple[dict[str, int] | None, RootBudgetSnapshot | None, Callable[[AgentRun], None] | None]:
+        op_state = await _load_op_state(db, tenant_id=int(state.root.tenant_id), root_id=state.root.id, audit_key=audit_key)
+        if op_state.status == "settled" or "st" in op_state.settled_domains:
+            return None, _snapshot_from_root(state.root), None
+        snap = _snapshot_from_root(state.root)
+        snap.settled_steps += step_inc
+
+        def _audit(target_root: AgentRun) -> None:
+            _record_root_budget_op_audit(
+                db, root=target_root, audit_key=audit_key, op_id=step_op_id, kind="step",
+                run_id=run_id, outcome="settled", domains=("st",),
+            )
+
+        return {"root_settled_steps": step_inc}, snap, _audit
+
+    return await _with_root_budget_tx(
+        db,
+        run_id=run_id,
+        conflict_message="根任务推理步数结算并发竞争冲突，请重试",
+        locked_root=locked_root,
+        mutate=_mutate,
+    )
 
 
 async def release_root_model_call(
@@ -2224,49 +2338,45 @@ async def release_root_model_call(
     run_id: str,
     op_id: str,
     attempt: AttemptRef | None = None,
-) -> RootUsageBudgetTracker | None:
-    """在根运行行锁/CAS 下释放发包前中止（not_sent）的模型调用与 Token 预留额度，同事务写入脱敏审计回执。"""
+) -> RootBudgetSnapshot | None:
+    """在根运行行锁/CAS 下释放发包前中止（not_sent）的模型调用与 Token 预留额度。"""
 
-    async def _mutate(state: _RootBudgetTxState) -> tuple[bool, RootUsageBudgetTracker | None, Callable[[AgentRun], None] | None]:
-        await _resolve_model_op_holder(db, state, run_id=run_id, op_id=op_id, rehydrate=False)
-        tracker = state.tracker
-        if attempt is not None and not _run_matches_active_attempt(state.current_run, attempt) and not tracker.holds_model_op(op_id):
-            return False, tracker, None
-        is_unknown = op_id in tracker.unknown_model_ops
-        if (
-            not is_unknown
-            and op_id not in tracker.reserved_model_calls_by_op
-            and op_id not in tracker.reserved_tokens_by_op
-            and await _has_active_cold_unknown_op(db, root=state.root, tracker=tracker, op_id=op_id)
-        ):
-            return False, tracker, None
-        was_reserved = op_id in tracker.reserved_model_calls_by_op or op_id in tracker.reserved_tokens_by_op
-        stored_role = tracker.model_op_roles.get(op_id)
-        was_settled_before = tracker.is_model_calls_settled(op_id) and tracker.is_model_tokens_settled(op_id)
-        tracker.release_model_call(op_id)
-        closed_now = (not is_unknown) and (was_reserved or (not was_settled_before and tracker.is_model_calls_settled(op_id)))
-        if not was_reserved and not closed_now:
-            return False, tracker, None
+    async def _mutate(state: _RootBudgetTxState) -> tuple[dict[str, int] | None, RootBudgetSnapshot | None, Callable[[AgentRun], None] | None]:
+        op_state = await _load_op_state(db, tenant_id=int(state.root.tenant_id), root_id=state.root.id, audit_key=op_id)
+        if op_state.status != "reserved" and not op_state.settled_domains:
+            found = await _find_and_lock_holding_root(
+                db, tenant_id=int(state.root.tenant_id), exclude_root_id=state.root.id, audit_key=op_id
+            )
+            if found is not None:
+                state.root, op_state = found
+        if attempt is not None and not _run_matches_active_attempt(state.current_run, attempt) and op_state.status != "reserved":
+            return None, _snapshot_from_root(state.root), None
+        if op_state.status != "reserved":
+            return None, _snapshot_from_root(state.root), None
+        deltas = {
+            "root_reserved_model_calls": -op_state.calls,
+            "root_reserved_tokens": -op_state.reserved_tokens,
+        }
+        snap = _snapshot_from_root(state.root)
+        snap.reserved_model_calls = max(0, snap.reserved_model_calls - op_state.calls)
+        snap.reserved_tokens = max(0, snap.reserved_tokens - op_state.reserved_tokens)
 
         def _audit(target_root: AgentRun) -> None:
+            _record_reserved_audit(
+                db, root=target_root, audit_key=op_id, op_id=op_id, kind="model", run_id=run_id, active=False
+            )
             _record_root_budget_op_audit(
-                db,
-                root=target_root,
-                run_id=run_id,
-                op_id=op_id,
-                outcome="released",
-                domains=("mc", "mt"),
-                role=stored_role,
+                db, root=target_root, run_id=run_id, op_id=op_id, kind="model",
+                outcome="released", domains=("mc", "mt"), role=op_state.role,
             )
 
-        return True, tracker, (_audit if closed_now else None)
+        return deltas, snap, _audit
 
     return await _with_root_budget_tx(
         db,
         run_id=run_id,
         conflict_message="根任务模型预留释放并发竞争冲突，请重试",
         load_current_run=(attempt is not None),
-        backfill_cold=False,
         mutate=_mutate,
     )
 
@@ -2306,276 +2416,192 @@ async def transfer_root_budget_reservations(
         return {}
 
     scan_run_ids = list(dict.fromkeys([*unique_runs, *ensure_subs]))
-    extra_action_ids: list[str] = []
+    run_id_set = set(scan_run_ids)
+    extra_action_ids: set[str] = set()
     if scan_run_ids:
-        act_ids = list(
-            (
-                await db.scalars(
-                    select(RunToolAction.id).where(RunToolAction.run_id.in_(scan_run_ids))
-                )
-            ).all()
-        )
-        for aid in act_ids:
+        for aid in (await db.scalars(select(RunToolAction.id).where(RunToolAction.run_id.in_(scan_run_ids)))).all():
             cleaned = str(aid).strip()
             if cleaned:
-                extra_action_ids.append(cleaned)
-                extra_action_ids.append(f"tool_action:{cleaned}")
+                extra_action_ids.add(cleaned)
+                extra_action_ids.add(f"tool_action:{cleaned}")
 
-    old_tracker = RootUsageBudgetTracker.from_dict(
-        old_root.root_budget_state,
-    )
-    bundle = old_tracker.collect_run_reservations(
-        scan_run_ids,
-        extra_action_ids=extra_action_ids,
-        ensure_subagent_run_ids=ensure_subs,
-    )
-    if old_tracker.spilled_unknown_model_ops_count > 0 and scan_run_ids:
-        bundle["spilled_unknown_model_ops"] = await _load_spilled_unknown_ops_for_runs(
-            db,
-            tenant_id=int(old_root.tenant_id),
-            root_id=old_root.id,
-            run_ids=scan_run_ids,
-            exclude_hot_op_ids=set(bundle.get("unknown_model_ops") or ()),
-            tracker=old_tracker,
-        )
+    old_active = await _load_root_active_ops(db, tenant_id=int(old_root.tenant_id), root_id=old_root.id)
+    res_actions: dict[str, int] = {}
+    unk_actions: dict[str, int] = {}
+    action_owners: dict[str, str] = {}
+    for src, dst in ((old_active.reserved_actions, res_actions), (old_active.unknown_actions, unk_actions)):
+        for act_id, item in src.items():
+            owner = _action_belongs_to_runs(act_id, item.get("run_id"), run_id_set, extra_action_ids)
+            if owner is not None or act_id in extra_action_ids:
+                dst[act_id] = max(0, int(item.get("units") or 0))
+                if owner:
+                    action_owners[act_id] = owner
+    for rid in ensure_subs:
+        sub_key = f"subagent:{rid}"
+        if sub_key not in res_actions and sub_key not in unk_actions and sub_key not in old_active.settled_action_ids:
+            res_actions[sub_key] = 1
+            action_owners[sub_key] = rid
 
-    all_transferred_unknown: dict[str, dict[str, Any]] = {
-        **(bundle.get("spilled_unknown_model_ops") or {}),
-        **(bundle.get("unknown_model_ops") or {}),
-    }
+    res_calls: dict[str, int] = {}
+    res_tokens: dict[str, int] = {}
+    model_owners: dict[str, str] = {}
+    model_roles: dict[str, str] = {}
+    for op_id, item in old_active.reserved_models.items():
+        owner = _model_op_belongs_to_runs(op_id, item.get("run_id"), run_id_set)
+        if owner is not None:
+            if int(item.get("calls") or 0) > 0:
+                res_calls[op_id] = int(item["calls"])
+            if int(item.get("reserved_tokens") or 0) > 0:
+                res_tokens[op_id] = int(item["reserved_tokens"])
+            model_owners[op_id] = owner
+            if item.get("role"):
+                model_roles[op_id] = str(item["role"])
+
+    unk_models: dict[str, dict[str, Any]] = {}
+    for op_id, item in old_active.unknown_models.items():
+        owner = _model_op_belongs_to_runs(op_id, item.get("run_id"), run_id_set)
+        if owner is not None:
+            unk_models[op_id] = {**item, "run_id": owner}
+
+    old_res_actions_sum = sum(v for k, v in res_actions.items() if k in old_active.reserved_actions)
+    old_unk_actions_sum = sum(unk_actions.values())
+    old_res_calls_sum = sum(res_calls.values())
+    old_res_tokens_sum = sum(res_tokens.values())
+    old_unk_ops_sum = len(unk_models)
+    old_unk_calls_sum = sum(max(0, int(v.get("calls") or 0)) for v in unk_models.values())
+    old_unk_tokens_sum = sum(max(0, int(v.get("reserved_tokens") or 0)) for v in unk_models.values())
 
     if new_root is not None:
-        new_tracker = RootUsageBudgetTracker.from_dict(
-            new_root.root_budget_state,
-        )
-        ok, reason = new_tracker.can_accept_transferred_reservations(
-            bundle,
-            max_pending_unknown_model_ops=_resolve_effective_max_pending_unknown_model_ops(new_tracker),
-        )
-        if not ok:
+        new_active = await _load_root_active_ops(db, tenant_id=int(new_root.tenant_id), root_id=new_root.id)
+        new_snap = _snapshot_from_root(new_root)
+        existing_new_actions = set(new_active.reserved_actions) | set(new_active.unknown_actions) | new_active.settled_action_ids
+        add_res_actions = sum(v for k, v in res_actions.items() if k not in existing_new_actions and v > 0)
+        add_unk_actions = sum(v for k, v in unk_actions.items() if k not in existing_new_actions and v > 0)
+        if new_snap.max_total_actions is not None and (add_res_actions + add_unk_actions) > 0:
+            if new_snap.committed_and_reserved + add_res_actions + add_unk_actions > new_snap.max_total_actions:
+                raise RootBudgetExceededError(
+                    f"目标根运行 {new_root.id} 预算不足（root_actions_budget_exceeded），拒绝转交在途任务"
+                )
+        new_unk_models = {k: v for k, v in unk_models.items() if k not in new_active.unknown_models}
+        add_unk_ops = len(new_unk_models)
+        eff_max_unk = _resolve_effective_max_pending_unknown_model_ops(new_root)
+        if add_unk_ops > 0 and new_snap.unknown_model_ops_count + add_unk_ops > eff_max_unk:
             raise RootBudgetExceededError(
-                f"目标根运行 {new_root.id} 预算不足（{reason}），拒绝转交在途任务"
+                f"目标根运行 {new_root.id} 预算不足（root_unknown_model_ops_backpressure_exceeded），拒绝转交在途任务"
             )
-        old_tracker.remove_transferred_reservations(bundle)
-        new_tracker.apply_transferred_reservations(bundle)
-        if old_tracker.needs_unknown_cold_backfill:
-            missing_old = await _collect_missing_cold_unknown_ops(db, root=old_root, tracker=old_tracker)
-            _emit_cold_unknown_backfill_audits(db, root=old_root, missing_ops=missing_old)
-            old_tracker.mark_unknown_ops_storage_tiered()
-        if new_tracker.needs_unknown_cold_backfill:
-            missing_new = await _collect_missing_cold_unknown_ops(
-                db,
-                root=new_root,
-                tracker=new_tracker,
-                exclude_op_ids=tuple(all_transferred_unknown),
+        add_res_calls = sum(v for k, v in res_calls.items() if k not in new_active.reserved_models and k not in new_active.unknown_models and v > 0)
+        add_unk_calls = sum(max(0, int(v.get("calls") or 0)) for v in new_unk_models.values())
+        if (add_res_calls + add_unk_calls) > 0 and new_snap.max_model_calls is not None:
+            if new_snap.committed_and_reserved_model_calls + add_res_calls + add_unk_calls > new_snap.max_model_calls:
+                raise RootBudgetExceededError(
+                    f"目标根运行 {new_root.id} 预算不足（root_model_calls_budget_exceeded），拒绝转交在途任务"
+                )
+        add_res_tokens = sum(v for k, v in res_tokens.items() if k not in new_active.reserved_models and k not in new_active.unknown_models and v > 0)
+        add_unk_tokens = sum(max(0, int(v.get("reserved_tokens") or 0)) for v in new_unk_models.values())
+        if new_snap.max_total_tokens is not None and (
+            (
+                (add_res_tokens + add_unk_tokens) > 0
+                and new_snap.committed_and_reserved_tokens + add_res_tokens + add_unk_tokens > new_snap.max_total_tokens
             )
-            _emit_cold_unknown_backfill_audits(db, root=new_root, missing_ops=missing_new)
-            new_tracker.mark_unknown_ops_storage_tiered()
-        old_root.root_budget_state = old_tracker.to_dict()
-        new_root.root_budget_state = new_tracker.to_dict()
-        for op_id, item in all_transferred_unknown.items():
-            if not isinstance(item, dict):
-                continue
+            or (
+                ((add_res_calls + add_unk_calls) > 0 or (add_res_tokens + add_unk_tokens) > 0)
+                and new_snap.committed_and_reserved_tokens >= new_snap.max_total_tokens
+            )
+        ):
+            raise RootBudgetExceededError(
+                f"目标根运行 {new_root.id} 预算不足（root_tokens_budget_exceeded），拒绝转交在途任务"
+            )
+
+        new_deltas = {
+            "root_reserved_actions": add_res_actions,
+            "root_unknown_actions": add_unk_actions,
+            "root_reserved_model_calls": add_res_calls,
+            "root_reserved_tokens": add_res_tokens,
+            "root_unknown_model_ops_count": add_unk_ops,
+            "root_unknown_model_calls": add_unk_calls,
+            "root_unknown_tokens": add_unk_tokens,
+        }
+        for col, val in _compute_updated_budget_values(new_root, new_deltas).items():
+            setattr(new_root, col, val)
+        new_root.root_budget_version = int(new_root.root_budget_version or 0) + 1
+        for act_id, units in res_actions.items():
+            if act_id not in existing_new_actions and units > 0:
+                _record_reserved_audit(
+                    db, root=new_root, audit_key=_action_audit_key(act_id), op_id=act_id, kind="action",
+                    run_id=action_owners.get(act_id), active=True, units=units,
+                )
+        for act_id, units in unk_actions.items():
+            if act_id not in existing_new_actions and units > 0:
+                _record_root_budget_op_unknown_audit(
+                    db, root=new_root, audit_key=_action_audit_key(act_id), op_id=act_id, kind="action",
+                    run_id=action_owners.get(act_id), units=units, disposition="action_unknown", active=True,
+                    transferred_from_root_id=old_root.id,
+                )
+        for op_id in set(res_calls) | set(res_tokens):
+            if op_id not in new_active.reserved_models and op_id not in new_active.unknown_models:
+                _record_reserved_audit(
+                    db, root=new_root, audit_key=op_id, op_id=op_id, kind="model",
+                    run_id=model_owners.get(op_id), active=True,
+                    calls=res_calls.get(op_id, 0), reserved_tokens=res_tokens.get(op_id, 0),
+                    role=model_roles.get(op_id, "primary"),
+                )
+        for op_id, item in new_unk_models.items():
             _record_root_budget_op_unknown_audit(
-                db,
-                root=old_root,
-                run_id=item.get("run_id"),
-                op_id=op_id,
-                calls=int(item.get("calls") or 0),
-                reserved_tokens=int(item.get("reserved_tokens") or 0),
-                role=item.get("role"),
-                disposition=str(item.get("disposition") or "stream_interrupted_unknown"),
-                updated_at=item.get("updated_at"),
-                active=False,
-                transferred_to_root_id=new_root.id,
+                db, root=new_root, op_id=op_id, kind="model", run_id=item.get("run_id"),
+                calls=int(item.get("calls") or 0), reserved_tokens=int(item.get("reserved_tokens") or 0),
+                role=item.get("role"), disposition=str(item.get("disposition") or "stream_interrupted_unknown"),
+                updated_at=item.get("updated_at"), active=True, transferred_from_root_id=old_root.id,
             )
-            _record_root_budget_op_unknown_audit(
-                db,
-                root=new_root,
-                run_id=item.get("run_id"),
-                op_id=op_id,
-                calls=int(item.get("calls") or 0),
-                reserved_tokens=int(item.get("reserved_tokens") or 0),
-                role=item.get("role"),
-                disposition=str(item.get("disposition") or "stream_interrupted_unknown"),
-                updated_at=item.get("updated_at"),
-                active=True,
-                transferred_from_root_id=old_root.id,
-            )
-        await db.flush()
-        return bundle
 
-    old_tracker.remove_transferred_reservations(bundle)
-    if old_tracker.needs_unknown_cold_backfill:
-        missing_old = await _collect_missing_cold_unknown_ops(db, root=old_root, tracker=old_tracker)
-        _emit_cold_unknown_backfill_audits(db, root=old_root, missing_ops=missing_old)
-        old_tracker.mark_unknown_ops_storage_tiered()
-    old_root.root_budget_state = old_tracker.to_dict()
-    for op_id, item in all_transferred_unknown.items():
-        if not isinstance(item, dict):
-            continue
-        _record_root_budget_op_unknown_audit(
-            db,
-            root=old_root,
-            run_id=item.get("run_id"),
-            op_id=op_id,
-            calls=int(item.get("calls") or 0),
-            reserved_tokens=int(item.get("reserved_tokens") or 0),
-            role=item.get("role"),
-            disposition=str(item.get("disposition") or "stream_interrupted_unknown"),
-            updated_at=item.get("updated_at"),
-            active=False,
-        )
-    await db.flush()
-    return bundle
-
-
-async def migrate_legacy_root_budget_unknown_ops(
-    db: AsyncSession,
-    *,
-    run_id: str,
-) -> int:
-    """将遗留扁平账本（含早期无 unknown_ops_storage 标记的 v4 账本）幂等回填至冷审计表并切入 tiered_v1。"""
-
-    async def _mutate(state: _RootBudgetTxState) -> tuple[bool, int, Callable[[AgentRun], None] | None]:
-        if not state.tracker.needs_unknown_cold_backfill:
-            return False, 0, None
-        missing_count = len(await _collect_missing_cold_unknown_ops(db, root=state.root, tracker=state.tracker))
-        return True, missing_count, None
-
-    return await _with_root_budget_tx(
-        db,
-        run_id=run_id,
-        conflict_message="根任务历史账本冷明细迁移并发竞争冲突，请重试",
-        missing_factory=lambda: 0,
-        mutate=_mutate,
-    )
-
-
-async def inspect_root_budget_ledger_migration_status(
-    db: AsyncSession,
-    *,
-    tenant_id: int | None = None,
-) -> dict[str, Any]:
-    """只读盘点存量非终态根运行账本的升级与回退安全性（阻断 v3/v4 混写与不安全回滚）。"""
-    conds = [
-        AgentRun.is_deleted == 0,
-        AgentRun.root_budget_state.is_not(None),
-        AgentRun.state.not_in(TERMINAL_STATES),
-    ]
-    if tenant_id is not None:
-        conds.append(AgentRun.tenant_id == int(tenant_id))
-    rows = (await db.execute(select(AgentRun.id, AgentRun.root_budget_state).where(*conds))).all()
-    legacy_v_lt_4_ids: list[str] = []
-    legacy_inline_unknown_ids: list[str] = []
-    active_gap_range_ids: list[str] = []
-    legacy_action_limit_unknown_ids: list[str] = []
-    explicit_action_limit_count = 0
-    unlimited_action_limit_count = 0
-    for run_id, raw in rows:
-        if not isinstance(raw, Mapping):
-            continue
-        ver = int(raw.get("v") or 1)
-        if ver < 4:
-            legacy_v_lt_4_ids.append(str(run_id))
-        raw_unk = raw.get("unknown_model_ops")
-        if raw.get("unknown_ops_storage") != UNKNOWN_OPS_STORAGE_TIERED_V1 and isinstance(raw_unk, Mapping) and raw_unk:
-            legacy_inline_unknown_ids.append(str(run_id))
-        raw_gaps = raw.get("settled_stream_gap_ranges")
-        if isinstance(raw_gaps, Mapping) and raw_gaps:
-            active_gap_range_ids.append(str(run_id))
-        raw_max_act = raw.get("max_total_actions")
-        raw_act_src = raw.get("max_total_actions_source")
-        if raw_max_act is None:
-            unlimited_action_limit_count += 1
-        elif raw_act_src == ACTION_LIMIT_SOURCE_EXPLICIT:
-            explicit_action_limit_count += 1
-        else:
-            legacy_action_limit_unknown_ids.append(str(run_id))
-    return {
-        "scanned_active_runs": len(rows),
-        "legacy_v_lt_4_count": len(legacy_v_lt_4_ids),
-        "legacy_v_lt_4_run_ids": legacy_v_lt_4_ids,
-        "legacy_inline_unknown_count": len(legacy_inline_unknown_ids),
-        "legacy_inline_unknown_run_ids": legacy_inline_unknown_ids,
-        "legacy_action_limit_unknown_count": len(legacy_action_limit_unknown_ids),
-        "legacy_action_limit_unknown_run_ids": legacy_action_limit_unknown_ids,
-        "explicit_action_limit_count": explicit_action_limit_count,
-        "unlimited_action_limit_count": unlimited_action_limit_count,
-        "active_gap_range_count": len(active_gap_range_ids),
-        "active_gap_range_run_ids": active_gap_range_ids,
-        "concurrent_v3_v4_writers_allowed": False,
-        "cutover_migration_complete": (not legacy_v_lt_4_ids and not legacy_inline_unknown_ids),
-        "rollback_to_v3_safe": not active_gap_range_ids,
+    old_deltas = {
+        "root_reserved_actions": -old_res_actions_sum,
+        "root_unknown_actions": -old_unk_actions_sum,
+        "root_reserved_model_calls": -old_res_calls_sum,
+        "root_reserved_tokens": -old_res_tokens_sum,
+        "root_unknown_model_ops_count": -old_unk_ops_sum,
+        "root_unknown_model_calls": -old_unk_calls_sum,
+        "root_unknown_tokens": -old_unk_tokens_sum,
     }
-
-
-ROOT_BUDGET_ACTION_LIMIT_RECONCILED_ACTION = "root_budget_action_limit_reconciled"
-
-
-async def reconcile_legacy_action_budget_limit(
-    db: AsyncSession,
-    *,
-    root_run_id: str,
-    classification: str,
-    reason: str,
-    actor_id: int,
-    tenant_id: int | None = None,
-) -> RootUsageBudgetTracker:
-    """管理员显式核对存量根任务动作配额来源（严禁清空历史用量或擅自放宽来源不明记录）。
-
-    - `confirmed_legacy_default`：经核实确为旧默认 200 且未显式限额，解除硬上限（设为 None / unlimited）并保留全部用量；
-    - `confirmed_explicit`：确认系显式配置限额，保留当前 max_total_actions 并标为 explicit；
-    - `legacy_unknown`：来源不明，保留当前限额不变并标为 legacy_unknown。
-    """
-    if classification not in ("confirmed_legacy_default", "confirmed_explicit", "legacy_unknown"):
-        raise ValueError(f"非法的动作配额来源核对分类: {classification}")
-    conds = [AgentRun.id == root_run_id, AgentRun.parent_run_id.is_(None), AgentRun.is_deleted == 0]
-    if tenant_id is not None:
-        conds.append(AgentRun.tenant_id == int(tenant_id))
-    root = await db.scalar(select(AgentRun).where(*conds).with_for_update().execution_options(populate_existing=True))
-    if root is None:
-        raise RunNotFoundError("根运行不存在")
-    tracker = RootUsageBudgetTracker.from_dict(root.root_budget_state)
-    prev_limit = tracker.max_total_actions
-    prev_source = tracker.max_total_actions_source
-    if classification == "confirmed_legacy_default":
-        if prev_source not in (ACTION_LIMIT_SOURCE_LEGACY_DEFAULT, ACTION_LIMIT_SOURCE_LEGACY_UNKNOWN):
-            raise RunConflictError("仅允许对历史默认或来源不明的旧动作配额执行解除上限")
-        tracker.max_total_actions = None
-        tracker.max_total_actions_source = ACTION_LIMIT_SOURCE_UNLIMITED
-    elif classification == "confirmed_explicit":
-        if tracker.max_total_actions is None:
-            raise RunConflictError("当前运行未设动作上限，无法标记为显式限额")
-        tracker.max_total_actions_source = ACTION_LIMIT_SOURCE_EXPLICIT
-    else:
-        if tracker.max_total_actions is None:
-            raise RunConflictError("当前运行未设动作上限，无需标记为来源不明")
-        tracker.max_total_actions_source = ACTION_LIMIT_SOURCE_LEGACY_UNKNOWN
-    root.root_budget_state = tracker.to_dict()
-    db.add(
-        AuditEvent(
-            tenant_id=int(root.tenant_id),
-            actor_id=int(actor_id),
-            target_id=None,
-            action=ROOT_BUDGET_ACTION_LIMIT_RECONCILED_ACTION,
-            resource_type=ROOT_BUDGET_OP_AUDIT_RESOURCE_TYPE,
-            resource_id=root.id,
-            details={
-                "classification": classification,
-                "previous_max_total_actions": prev_limit,
-                "previous_source": prev_source,
-                "new_max_total_actions": tracker.max_total_actions,
-                "new_source": tracker.max_total_actions_source,
-                "settled_actions": int(tracker.settled_actions),
-                "reason": str(reason or "").strip()[:256],
-            },
-            is_deleted=0,
-            status=1,
+    for col, val in _compute_updated_budget_values(old_root, old_deltas).items():
+        setattr(old_root, col, val)
+    old_root.root_budget_version = int(old_root.root_budget_version or 0) + 1
+    to_root_id = new_root.id if new_root is not None else None
+    for act_id in res_actions:
+        if act_id in old_active.reserved_actions:
+            _record_reserved_audit(
+                db, root=old_root, audit_key=_action_audit_key(act_id), op_id=act_id, kind="action",
+                run_id=action_owners.get(act_id), active=False,
+            )
+    for act_id, units in unk_actions.items():
+        _record_root_budget_op_unknown_audit(
+            db, root=old_root, audit_key=_action_audit_key(act_id), op_id=act_id, kind="action",
+            run_id=action_owners.get(act_id), units=units, disposition="action_unknown", active=False,
+            transferred_to_root_id=to_root_id,
         )
-    )
+    for op_id in set(res_calls) | set(res_tokens):
+        _record_reserved_audit(
+            db, root=old_root, audit_key=op_id, op_id=op_id, kind="model",
+            run_id=model_owners.get(op_id), active=False,
+        )
+    for op_id, item in unk_models.items():
+        _record_root_budget_op_unknown_audit(
+            db, root=old_root, op_id=op_id, kind="model", run_id=item.get("run_id"),
+            calls=int(item.get("calls") or 0), reserved_tokens=int(item.get("reserved_tokens") or 0),
+            role=item.get("role"), disposition=str(item.get("disposition") or "stream_interrupted_unknown"),
+            updated_at=item.get("updated_at"), active=False, transferred_to_root_id=to_root_id,
+        )
+
     await db.flush()
-    return tracker
+    return {
+        "reserved_actions": res_actions,
+        "unknown_actions": unk_actions,
+        "action_owners": action_owners,
+        "reserved_model_calls": res_calls,
+        "reserved_tokens": res_tokens,
+        "unknown_model_ops": unk_models,
+        "model_owners": model_owners,
+        "model_roles": model_roles,
+    }
 
 
 # ---------------------------------------------------------------------------
