@@ -57,6 +57,10 @@ from app.services.runtime.contracts import (
     register_run_context_provider,
     register_run_state_listener,
 )
+from app.services.runtime.attempts import (
+    reserve_root_budget_action,
+    settle_root_budget_action,
+)
 from app.services.runtime.lifecycle import (
     TERMINAL_STATES,
     PostCommitSignals,
@@ -78,10 +82,11 @@ from app.services.sessions.blackboard import build_session_blackboard_out
 from app.services.sessions.delegation import (
     build_child_deliveries,
     load_delegatable_roster,
+    resolve_effective_max_delegation_depth,
     transfer_pending_delivery_targets,
 )
 from app.services.sessions.inbox import INBOX_SOURCE_WORKSPACE_TASK_TERMINAL, enqueue_session_inbox_event
-from app.services.sessions.subagent_tools import MAX_CHILD_INPUT_CHARS
+from app.services.sessions.subagent_tools import MAX_CHILD_INPUT_CHARS, resolve_tool_context_delegation_limits
 from app.services.sessions.service import (
     effective_session_model,
     list_space_topic_sessions,
@@ -169,6 +174,31 @@ async def _bind_workspace_task_delivery_credential(
         await db.flush()
 
 
+async def _record_workspace_task_dispatch_meta(
+    db: AsyncSession,
+    *,
+    spawned_run_id: str,
+    dispatched_by_run_id: str,
+) -> None:
+    """无通知订阅时仅记录 dispatched_by_run_id 元数据以支持跨会话工作区任务深度追踪。"""
+    initial_event = await db.scalar(
+        select(AgentRunEvent)
+        .where(
+            AgentRunEvent.run_id == spawned_run_id,
+            AgentRunEvent.sequence == 1,
+            AgentRunEvent.event_type == RunEventType.STATE,
+        )
+        .limit(1)
+    )
+    if initial_event is not None:
+        details = dict(initial_event.details or {})
+        existing = dict(details.get(_WORKSPACE_DELIVERY_META_KEY) or {}) if isinstance(details.get(_WORKSPACE_DELIVERY_META_KEY), dict) else {}
+        existing["dispatched_by_run_id"] = dispatched_by_run_id
+        details[_WORKSPACE_DELIVERY_META_KEY] = existing
+        initial_event.details = details
+        await db.flush()
+
+
 async def _load_workspace_task_delivery_meta(db: AsyncSession, run_id: str) -> dict[str, Any] | None:
     """读取工作区任务派发时绑定的受控投递元数据（含 origin_session_id 与 origin_cancel_epoch）。"""
     details = await db.scalar(
@@ -183,6 +213,57 @@ async def _load_workspace_task_delivery_meta(db: AsyncSession, run_id: str) -> d
     if isinstance(details, dict) and isinstance(details.get(_WORKSPACE_DELIVERY_META_KEY), dict):
         return dict(details[_WORKSPACE_DELIVERY_META_KEY])
     return None
+
+
+async def _compute_workspace_dispatch_depth(db: AsyncSession, run: AgentRun, *, max_hops: int = 16) -> int:
+    """沿 parent_run_id 与跨会话工作区派发链（dispatched_by_run_id）向上计算当前运行深度。"""
+    depth = 0
+    cur: AgentRun | None = run
+    visited: set[str] = {run.id}
+    while cur is not None and depth < max_hops:
+        next_id: str | None = cur.parent_run_id
+        if not next_id:
+            meta = await _load_workspace_task_delivery_meta(db, cur.id)
+            raw_parent = str(meta.get("dispatched_by_run_id") or "").strip() if isinstance(meta, dict) else ""
+            next_id = raw_parent or None
+        if not next_id or next_id in visited:
+            break
+        visited.add(next_id)
+        depth += 1
+        cur = await db.get(AgentRun, next_id)
+    return depth
+
+
+async def _enforce_workspace_dispatch_depth_and_budget(
+    db: AsyncSession,
+    *,
+    ctx: ToolContext,
+    current_run: AgentRun,
+    budget_action_id: str,
+) -> None:
+    """派发跨会话工作区任务前统一校验发起方监督树深度上限与根运行累计操作配额并预留 1 单位配额。"""
+    ctx_limits = resolve_tool_context_delegation_limits(ctx)
+    max_depth = await resolve_effective_max_delegation_depth(
+        db,
+        current_run,
+        settings=ctx.settings,
+        capability_max_depth=ctx_limits.max_depth,
+    )
+    current_depth = await _compute_workspace_dispatch_depth(db, current_run)
+    if current_depth >= max_depth:
+        raise ModelRetry(f"当前任务监督树深度已达上限（max_delegation_depth={max_depth}），禁止继续派发工作区任务")
+
+    budget_ok, budget_tracker = await reserve_root_budget_action(
+        db,
+        run_id=current_run.id,
+        action_id=budget_action_id,
+        units=1,
+        locked_root=(current_run if current_run.parent_run_id is None else None),
+    )
+    if not budget_ok:
+        raise ModelRetry(
+            f"根任务累计操作配额已耗尽（{budget_tracker.committed_and_reserved}/{budget_tracker.max_total_actions}），拒绝派发新工作区任务"
+        )
 
 
 class SpaceWorkspaceAdapter(Protocol):
@@ -560,6 +641,7 @@ def _make_dispatch_workspace_task_tool(context: ToolContext) -> Tool[Any]:
 
             origin_session_id = current_run.session_id if (notify_on_complete and current_run.session_id) else None
             origin_cancel_epoch = run_cancel_epoch
+            budget_action_id = f"workspace_task:{task_request_key}"
 
             if current_run.space_id is not None and current_run.agent_id is None:
                 adapter = _SPACE_WORKSPACE_ADAPTER.get()
@@ -591,6 +673,12 @@ def _make_dispatch_workspace_task_tool(context: ToolContext) -> Tool[Any]:
                     }
                     signals = pop_post_commit_signals(db)
                 else:
+                    await _enforce_workspace_dispatch_depth_and_budget(
+                        db,
+                        ctx=ctx,
+                        current_run=current_run,
+                        budget_action_id=budget_action_id,
+                    )
                     actor = await db.get(Admin, actor_id)
                     actor_name = ((actor.nickname or actor.username) if actor is not None else None) or f"用户#{actor_id}"
                     dispatch_kwargs: dict[str, Any] = {
@@ -634,13 +722,26 @@ def _make_dispatch_workspace_task_tool(context: ToolContext) -> Tool[Any]:
                                 dispatched_by_run_id=ctx.run_id,
                                 request_key=None if supports_request_key else task_request_key,
                             )
-                        elif has_deterministic_key and not supports_request_key:
-                            await bind_run_delivery_target(
+                        else:
+                            if has_deterministic_key and not supports_request_key:
+                                await bind_run_delivery_target(
+                                    db,
+                                    run_id=spawned_id,
+                                    delivery_target_session_id=None,
+                                    request_key=task_request_key,
+                                )
+                            await _record_workspace_task_dispatch_meta(
                                 db,
-                                run_id=spawned_id,
-                                delivery_target_session_id=None,
-                                request_key=task_request_key,
+                                spawned_run_id=spawned_id,
+                                dispatched_by_run_id=ctx.run_id,
                             )
+                    await settle_root_budget_action(
+                        db,
+                        run_id=current_run.id,
+                        action_id=budget_action_id,
+                        actual_units=1,
+                        unknown=False,
+                    )
                     signals = pop_post_commit_signals(db)
                     payload = {**result, "notify_on_complete": notify_on_complete}
             elif current_run.project_id is not None and current_run.space_id is None:
@@ -671,6 +772,12 @@ def _make_dispatch_workspace_task_tool(context: ToolContext) -> Tool[Any]:
                     }
                     signals = pop_post_commit_signals(db)
                 else:
+                    await _enforce_workspace_dispatch_depth_and_budget(
+                        db,
+                        ctx=ctx,
+                        current_run=current_run,
+                        budget_action_id=budget_action_id,
+                    )
                     try:
                         project = await get_owned_project_summary(db, current_run.project_id, owner_id, require_unarchived=True)
                     except CustomException as exc:
@@ -796,6 +903,19 @@ def _make_dispatch_workspace_task_tool(context: ToolContext) -> Tool[Any]:
                             origin_cancel_epoch=origin_cancel_epoch,
                             dispatched_by_run_id=ctx.run_id,
                         )
+                    else:
+                        await _record_workspace_task_dispatch_meta(
+                            db,
+                            spawned_run_id=spawned.id,
+                            dispatched_by_run_id=ctx.run_id,
+                        )
+                    await settle_root_budget_action(
+                        db,
+                        run_id=current_run.id,
+                        action_id=budget_action_id,
+                        actual_units=1,
+                        unknown=False,
+                    )
 
                     is_shared_target = target_agent.owner_id != owner_id
                     pub_skill_ids = extract_published_agent_skill_ids(target_agent) if is_shared_target else None

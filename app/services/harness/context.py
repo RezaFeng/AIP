@@ -523,10 +523,9 @@ def assemble_model_request_context(
 
     dropped: list[DroppedFragmentRecord] = []
     duplicate_count = 0
-    seen_ids: set[str] = set(existing_msg_ids)
 
     raw_units = _classify_base_messages(base_messages)
-    eligible_units: list[_MessageUnit] = []
+    auth_units: list[_MessageUnit] = []
     for unit in raw_units:
         if unit.is_summary:
             allowed_by_scope = scope.allows(visibility_scope=unit.visibility_scope, source_id=unit.source_id)
@@ -538,33 +537,79 @@ def assemble_model_request_context(
             if not scope.allows(visibility_scope=unit.visibility_scope, source_id=unit.source_id):
                 dropped.append(DroppedFragmentRecord(unit.unit_id, unit.layer.value, "revoked_or_unauthorized", unit.total_tokens, unit.source_version))
                 continue
-            if unit.fragment_id and unit.fragment_id in seen_ids:
-                duplicate_count += 1
-                dropped.append(DroppedFragmentRecord(unit.unit_id, unit.layer.value, "duplicate", unit.total_tokens, unit.source_version))
-                continue
-            if unit.fragment_id:
-                seen_ids.add(unit.fragment_id)
-        eligible_units.append(unit)
+        auth_units.append(unit)
 
-    def _filter_dedupe(frags: Sequence[ContextFragment]) -> list[ContextFragment]:
-        nonlocal duplicate_count
-        kept: list[ContextFragment] = []
+    def _filter_authorized(frags: Sequence[ContextFragment]) -> list[ContextFragment]:
+        allowed: list[ContextFragment] = []
         for frag in frags:
             cost = frag.token_cost()
             if not scope.allows(visibility_scope=frag.visibility_scope, source_id=frag.source_id):
                 dropped.append(DroppedFragmentRecord(frag.fragment_id, frag.layer.value, "revoked_or_unauthorized", cost, frag.source_version))
                 continue
-            if frag.fragment_id in seen_ids:
+            allowed.append(frag)
+        return allowed
+
+    def _dedupe_newest_with_existing(frags: Sequence[ContextFragment]) -> list[ContextFragment]:
+        nonlocal duplicate_count
+        candidates: list[ContextFragment] = []
+        for frag in frags:
+            if frag.fragment_id in existing_msg_ids:
                 duplicate_count += 1
-                dropped.append(DroppedFragmentRecord(frag.fragment_id, frag.layer.value, "duplicate", cost, frag.source_version))
+                dropped.append(DroppedFragmentRecord(frag.fragment_id, frag.layer.value, "duplicate", frag.token_cost(), frag.source_version))
                 continue
-            seen_ids.add(frag.fragment_id)
+            candidates.append(frag)
+        last_idx_by_id: dict[str, int] = {}
+        for idx, frag in enumerate(candidates):
+            last_idx_by_id[frag.fragment_id] = idx
+        kept: list[ContextFragment] = []
+        for idx, frag in enumerate(candidates):
+            if last_idx_by_id.get(frag.fragment_id) != idx:
+                duplicate_count += 1
+                dropped.append(DroppedFragmentRecord(frag.fragment_id, frag.layer.value, "duplicate", frag.token_cost(), frag.source_version))
+                continue
             kept.append(frag)
         return kept
 
-    filtered_steering = _filter_dedupe(steering_fragments)
-    filtered_inbox = _filter_dedupe(inbox_fragments)
-    filtered_extra = _filter_dedupe(extra_fragments)
+    filtered_steering = _dedupe_newest_with_existing(_filter_authorized(steering_fragments))
+    filtered_inbox = _dedupe_newest_with_existing(_filter_authorized(inbox_fragments))
+
+    auth_extra_raw = _filter_authorized(extra_fragments)
+    auth_extra: list[ContextFragment] = []
+    for frag in auth_extra_raw:
+        if frag.layer not in (ContextLayer.L4, ContextLayer.L5) and frag.fragment_id in existing_msg_ids:
+            duplicate_count += 1
+            dropped.append(DroppedFragmentRecord(frag.fragment_id, frag.layer.value, "duplicate", frag.token_cost(), frag.source_version))
+            continue
+        auth_extra.append(frag)
+
+    # 相同 fragment_id 跨多轮历史消息与当轮出站片段一律采用 newest-wins（保留最新一轮版本）
+    latest_fragment_owner: dict[str, tuple[str, int]] = {}
+    for idx, unit in enumerate(auth_units):
+        if unit.layer in (ContextLayer.L4, ContextLayer.L5) and unit.fragment_id:
+            latest_fragment_owner[unit.fragment_id] = ("unit", idx)
+    for idx, frag in enumerate(auth_extra):
+        if frag.fragment_id:
+            latest_fragment_owner[frag.fragment_id] = ("extra", idx)
+
+    eligible_units: list[_MessageUnit] = []
+    for idx, unit in enumerate(auth_units):
+        if (
+            unit.layer in (ContextLayer.L4, ContextLayer.L5)
+            and unit.fragment_id
+            and latest_fragment_owner.get(unit.fragment_id) != ("unit", idx)
+        ):
+            duplicate_count += 1
+            dropped.append(DroppedFragmentRecord(unit.unit_id, unit.layer.value, "duplicate", unit.total_tokens, unit.source_version))
+            continue
+        eligible_units.append(unit)
+
+    filtered_extra: list[ContextFragment] = []
+    for idx, frag in enumerate(auth_extra):
+        if frag.fragment_id and latest_fragment_owner.get(frag.fragment_id) != ("extra", idx):
+            duplicate_count += 1
+            dropped.append(DroppedFragmentRecord(frag.fragment_id, frag.layer.value, "duplicate", frag.token_cost(), frag.source_version))
+            continue
+        filtered_extra.append(frag)
 
     enforce_required_cap = strict_window
     hard_required_cap = available_input

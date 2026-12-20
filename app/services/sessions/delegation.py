@@ -1,7 +1,6 @@
 """多 Worker 数据库驱动的一等公民子代理委派（专职 Agent + 全能力临时子代理）、无损长交付与零资源挂起状态机。"""
 
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
 from datetime import datetime
 import json
 from typing import Any
@@ -124,7 +123,13 @@ from app.services.sessions.inbox import (
     enqueue_session_inbox_event,
     register_inbox_plugins,
 )
-from app.services.sessions.service import is_delegated_subagent_run
+from app.services.sessions.service import (
+    SPACE_DELEGATION_TARGET_RESOLVER_SLOT,
+    SpaceDelegationTarget,
+    SpaceDelegationTargetResolver,
+    is_delegated_subagent_run,
+    resolve_space_delegation_target,
+)
 from app.services.sessions.subagent_tools import (
     AD_HOC_SUBAGENT_DEFAULT_PROMPT,
     AWAIT_SUBAGENTS_TOOL,
@@ -194,6 +199,7 @@ __all__ = [
     "SpaceDelegationTarget",
     "TASK_RELATION_MATRIX",
     "build_child_deliveries",
+    "compute_run_delegation_depth",
     "compute_unseen_async_runs_for_main",
     "create_user_subagent_run",
     "detach_delegation_for_new_main_run",
@@ -216,6 +222,8 @@ __all__ = [
     "register_delegation_resume_formatter",
     "register_space_delegation_provider",
     "register_wait_dependencies",
+    "resolve_effective_max_delegation_depth",
+    "resolve_space_delegation_target",
     "set_delegation_artifact_settings",
     "set_max_parallel_subagents",
     "subagent_dispatch_blocked_predicate",
@@ -516,22 +524,9 @@ _FAST_MODEL_KEYWORDS = ("flash", "mini", "haiku", "nano", "lite", "small", "fast
 _REASONING_MODEL_KEYWORDS = ("reason", "thinking", "r1", "o1", "o3", "o4", "pro", "opus", "max", "high")
 
 
-@dataclass(frozen=True, slots=True)
-class SpaceDelegationTarget:
-    agent_id: int
-    credential_actor_id: int
-    workspace_mode: str
-    access_tier: str
-    fallback_model_id: int | None = None
-
-
 SpaceDelegationRosterProvider = Callable[[AsyncSession, AgentRun], Awaitable[list[dict] | None]]
-SpaceDelegationTargetResolver = Callable[[AsyncSession, AgentRun, int], Awaitable[SpaceDelegationTarget | None]]
 _SPACE_DELEGATION_ROSTER_PROVIDER: PluginSlot[SpaceDelegationRosterProvider] = PluginSlot(
     "sessions.delegation.space_roster_provider"
-)
-_SPACE_DELEGATION_TARGET_RESOLVER: PluginSlot[SpaceDelegationTargetResolver] = PluginSlot(
-    "sessions.delegation.space_target_resolver"
 )
 
 
@@ -542,7 +537,7 @@ def register_space_delegation_provider(
 ) -> None:
     assert_plugin_registries_mutable()
     _SPACE_DELEGATION_ROSTER_PROVIDER.set(roster_provider)
-    _SPACE_DELEGATION_TARGET_RESOLVER.set(target_resolver)
+    SPACE_DELEGATION_TARGET_RESOLVER_SLOT.set(target_resolver)
 
 
 _ARTIFACT_HTTP_ERRORS = ((ArtifactNotFoundError, 404, 10002), (ArtifactConflictError, 409, 10005), (ArtifactTooLargeError, 413, 10005))
@@ -1371,6 +1366,24 @@ async def _resolve_effective_max_delegation_depth(
     return max_depth
 
 
+async def resolve_effective_max_delegation_depth(
+    db: AsyncSession,
+    run: AgentRun,
+    *,
+    settings: AppSettings | None = None,
+    run_settings: RunRuntimeSettings | None = None,
+    capability_max_depth: int | None = None,
+) -> int:
+    """结合平台配置、租户策略、授权收紧与能力上限计算当前运行的有效最大委派深度。"""
+    return await _resolve_effective_max_delegation_depth(
+        db,
+        run,
+        settings=settings,
+        run_settings=run_settings,
+        capability_max_depth=capability_max_depth,
+    )
+
+
 async def _spawn_child_run(
     db: AsyncSession,
     *,
@@ -1397,6 +1410,7 @@ async def _spawn_child_run(
     model_tier: str = "inherit",
     tier_model_cache: dict[tuple[int, str, int | None, str | None, bool], tuple[ModelCatalog, str | None]] | None = None,
     max_delegation_depth_override: int | None = None,
+    cancel_epoch_override: int | None = None,
 ) -> AgentRun:
     is_deleg = trigger_source == RunTriggerSource.DELEGATION.value
     active_run_settings = run_settings if run_settings is not None else RunRuntimeSettings()
@@ -1418,7 +1432,7 @@ async def _spawn_child_run(
     if parent.workspace_mode == AgentWorkspaceMode.READONLY.value and workspace_mode != AgentWorkspaceMode.READONLY.value:
         raise ModelRetry("只读模式的父子代理禁止为下级子代理提权至可写工作区")
     space_target: SpaceDelegationTarget | None = None
-    target_resolver = _SPACE_DELEGATION_TARGET_RESOLVER.get()
+    target_resolver = SPACE_DELEGATION_TARGET_RESOLVER_SLOT.get()
     if parent.space_id is not None and specialist is not None and target_resolver is not None:
         space_target = await target_resolver(db, parent, specialist.id)
         if space_target is None:
@@ -1534,7 +1548,7 @@ async def _spawn_child_run(
         triggered_by_user_id=parent.triggered_by_user_id,
         credential_actor_id=(space_target.credential_actor_id if space_target is not None else parent.credential_actor_id),
         trigger_message_seq=parent.trigger_message_seq,
-        cancel_epoch=int(parent.cancel_epoch or 0),
+        cancel_epoch=(max(0, int(cancel_epoch_override)) if cancel_epoch_override is not None else int(parent.cancel_epoch or 0)),
         delivery_target_session_id=(parent.delivery_target_session_id or parent.session_id),
         **cfg,
     )
@@ -2498,6 +2512,7 @@ async def create_user_subagent_run(
     session_id = session.id
     session_project_id = session.project_id
     session_archived = bool(session.archived)
+    session_cancel_epoch = max(0, int(getattr(session, "cancel_epoch", 0) or 0))
     latest = await _latest_thread_subagent(db, session_id, thread_id)
     pre_sp = (await _load_valid_specialist(db, latest.agent_id, owner_id, as_http=True))[0] if (latest is not None and latest.agent_id is not None) else None
     pre_effective_thinking = (
@@ -2582,6 +2597,7 @@ async def create_user_subagent_run(
             thinking_mode_override=(body.thinking_mode.value if body.thinking_mode is not None else None),
             mcp_settings=mcp_settings,
             run_settings=run_settings,
+            cancel_epoch_override=session_cancel_epoch,
         )
         await db.commit()
     except (IntegrityError, RunConflictError, ValueError, ModelRetry) as exc:

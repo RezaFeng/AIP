@@ -1,4 +1,4 @@
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
@@ -16,11 +16,13 @@ from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.artifact import ArtifactVisibility
 from app.core.enums.common import MessageRole
 from app.core.enums.run import InterruptKind, InterruptState, RunExecutionMode, RunState, SessionModelReason
+from app.core.registry import PluginSlot
 from app.core.settings import AppSettings, ArtifactStorageSettings, RunRuntimeSettings, WorkerSettings
 from app.models.agent import AgentConfig
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, AgentRunMessage, RunInterrupt, RunStepSnapshot
+from app.models.sandbox import WorkspaceMergeIntent
 from app.models.session import AgentSession, SessionInboxEvent
 from app.schemas.agent_session import (
     SessionCancelOut,
@@ -96,6 +98,33 @@ SESSION_PLUGIN_NAME = "sessions"
 
 
 @dataclass(frozen=True, slots=True)
+class SpaceDelegationTarget:
+    agent_id: int
+    credential_actor_id: int
+    workspace_mode: str
+    access_tier: str
+    fallback_model_id: int | None = None
+
+
+SpaceDelegationTargetResolver = Callable[[AsyncSession, AgentRun, int], Awaitable[SpaceDelegationTarget | None]]
+SPACE_DELEGATION_TARGET_RESOLVER_SLOT: PluginSlot[SpaceDelegationTargetResolver] = PluginSlot(
+    "sessions.delegation.space_target_resolver"
+)
+
+
+async def resolve_space_delegation_target(
+    db: AsyncSession,
+    probe_run: AgentRun,
+    target_agent_id: int,
+) -> SpaceDelegationTarget | None:
+    """通过空间域已注册的目标解析器校验入驻专职智能体并返回凭据委托人、隔离模式与访问档位。"""
+    resolver = SPACE_DELEGATION_TARGET_RESOLVER_SLOT.get()
+    if resolver is None:
+        return None
+    return await resolver(db, probe_run, target_agent_id)
+
+
+@dataclass(frozen=True, slots=True)
 class SpaceTopicSessionSummary:
     """协作空间话题会话的只读摘要，供 spaces 域跨边界消费而无需直接依赖 AgentSession ORM。"""
 
@@ -114,6 +143,7 @@ class SpaceTopicSessionSummary:
     last_reply_seq: int | None = None
     last_reply_preview: str | None = None
     topic_digest_json: dict[str, Any] | None = None
+    cancel_epoch: int = 0
 
 
 def _to_space_topic_summary(session: AgentSession) -> SpaceTopicSessionSummary:
@@ -135,6 +165,7 @@ def _to_space_topic_summary(session: AgentSession) -> SpaceTopicSessionSummary:
         last_reply_seq=session.last_reply_seq,
         last_reply_preview=session.last_reply_preview,
         topic_digest_json=dict(raw_digest) if isinstance(raw_digest, dict) else None,
+        cancel_epoch=int(getattr(session, "cancel_epoch", 0) or 0),
     )
 
 
@@ -1380,10 +1411,7 @@ async def cancel_session_supervision_tree(
                 .where(
                     or_(
                         AgentRun.session_id == locked_session.id,
-                        and_(
-                            AgentRun.parent_run_id.is_not(None),
-                            AgentRun.delivery_target_session_id == locked_session.id,
-                        ),
+                        AgentRun.delivery_target_session_id == locked_session.id,
                     ),
                     AgentRun.is_deleted == 0,
                     AgentRun.state.not_in(TERMINAL_STATES),
@@ -1393,6 +1421,29 @@ async def cancel_session_supervision_tree(
         ).all()
     )
     if active_runs:
+        seen_active_ids = {item.id for item in active_runs}
+        frontier = list(seen_active_ids)
+        while frontier:
+            descendants = list(
+                (
+                    await db.scalars(
+                        select(AgentRun)
+                        .where(
+                            AgentRun.parent_run_id.in_(frontier),
+                            AgentRun.is_deleted == 0,
+                            AgentRun.state.not_in(TERMINAL_STATES),
+                        )
+                        .order_by(AgentRun.create_time.asc(), AgentRun.id.asc())
+                    )
+                ).all()
+            )
+            next_frontier: list[str] = []
+            for desc in descendants:
+                if desc.id not in seen_active_ids:
+                    seen_active_ids.add(desc.id)
+                    active_runs.append(desc)
+                    next_frontier.append(desc.id)
+            frontier = next_frontier
         await db.execute(
             update(RunInterrupt)
             .where(
@@ -1672,6 +1723,29 @@ async def rewind_agent_session(
     rewound_child_ids = [item.id for item in rewound_child_rows]
     all_rewound_run_ids = [*rewound_root_ids, *rewound_child_ids]
 
+    rewound_snapshot_ids = list(
+        (
+            await db.scalars(
+                select(RunStepSnapshot.id).where(
+                    RunStepSnapshot.run_id.in_(all_rewound_run_ids),
+                    RunStepSnapshot.is_deleted == 0,
+                )
+            )
+        ).all()
+    )
+    rewound_checkpoint_ids = list(
+        dict.fromkeys(
+            [
+                *rewound_snapshot_ids,
+                *(
+                    str(item.checkpoint_id).strip()
+                    for item in (*rewound_root_runs, *rewound_child_rows)
+                    if item.checkpoint_id and str(item.checkpoint_id).strip()
+                ),
+            ]
+        )
+    )
+
     await soft_delete_runs_batch(db, run_ids=all_rewound_run_ids)
     await db.execute(
         update(AgentRunMessage)
@@ -1683,6 +1757,27 @@ async def rewind_agent_session(
         update(RunStepSnapshot)
         .where(RunStepSnapshot.run_id.in_(all_rewound_run_ids), RunStepSnapshot.is_deleted == 0)
         .values(is_deleted=1)
+        .execution_options(synchronize_session=False)
+    )
+    merge_match_clauses: list[Any] = [
+        WorkspaceMergeIntent.child_run_id.in_(all_rewound_run_ids),
+        WorkspaceMergeIntent.parent_run_id.in_(all_rewound_run_ids),
+    ]
+    if rewound_checkpoint_ids:
+        merge_match_clauses.append(
+            and_(
+                WorkspaceMergeIntent.session_id == session_id,
+                WorkspaceMergeIntent.checkpoint_id.in_(rewound_checkpoint_ids),
+            )
+        )
+    await db.execute(
+        update(WorkspaceMergeIntent)
+        .where(
+            WorkspaceMergeIntent.is_deleted == 0,
+            WorkspaceMergeIntent.state != "merged",
+            or_(*merge_match_clauses),
+        )
+        .values(is_deleted=1, merge_attempt_token=None, next_retry_at=None)
         .execution_options(synchronize_session=False)
     )
     await db.execute(
