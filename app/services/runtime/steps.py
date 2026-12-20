@@ -8,6 +8,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapp
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+import inspect
 import json
 import random
 from types import EllipsisType
@@ -112,6 +113,7 @@ from app.services.harness.context import (
     AssembledModelRequest as AssembledModelRequest,
     assemble_model_request_context as assemble_model_request_context,
     build_user_prompt_content as build_user_prompt_content,
+    estimate_remaining_inbox_budget,
     estimate_wire_request_input_tokens,
     sanitize_messages_for_model as sanitize_messages_for_model,
 )
@@ -1596,6 +1598,7 @@ class HarnessDeps:
     current_execution_phase: str | None = None
     current_tool_definitions: list[ToolDefinition] = field(default_factory=list)
     frozen_step_number: int = -1
+    frozen_inbox_step_number: int = -1
     frozen_step_steers: list[dict[str, Any]] = field(default_factory=list)
     frozen_step_inbox: list[dict[str, Any]] = field(default_factory=list)
     last_context_report: ContextAssemblyReport | None = None
@@ -1993,31 +1996,38 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
         deps.current_tool_definitions = ordered_defs
         return ordered_defs
 
+    @staticmethod
+    async def _invoke_inbox_delivery_provider(
+        provider: Any,
+        db: AsyncSession,
+        run: AgentRun,
+        *,
+        max_tokens: int | None,
+        artifact_settings: Any | None,
+    ) -> list[dict[str, Any]]:
+        try:
+            params = inspect.signature(provider).parameters
+        except (TypeError, ValueError):
+            params = {}
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        kwargs: dict[str, Any] = {}
+        if has_var_kw or "max_tokens" in params:
+            kwargs["max_tokens"] = max_tokens
+        if artifact_settings is not None and (has_var_kw or "artifact_settings" in params):
+            kwargs["artifact_settings"] = artifact_settings
+        return await provider(db, run, **kwargs)
+
     async def before_model_request(self, ctx: AgentRunContext[HarnessDeps], request_context: ModelRequestContext) -> ModelRequestContext:
-        deps, cfg = ctx.deps, ctx.deps.run_config
+        deps = ctx.deps
         self._active_deps = deps
-        inbox_providers = iter_run_inbox_delivery_providers()
 
         if deps.frozen_step_number != deps.current_model_step:
             frozen_steers: list[dict[str, Any]] = []
             if deps.attempt.token:
                 async with deps.sessions() as db:
                     frozen_steers = [dict(item) for item in await peek_run_steering(db, deps.attempt.run_id, deps.attempt)]
-            frozen_inbox: list[dict[str, Any]] = []
-            if inbox_providers:
-                try:
-                    async with deps.sessions() as db:
-                        current_run = await db.get(AgentRun, cfg.run_id)
-                        if current_run is not None:
-                            for provider in inbox_providers:
-                                delivered = await provider(db, current_run)
-                                if delivered:
-                                    frozen_inbox.extend(dict(item) for item in delivered if isinstance(item, Mapping))
-                except Exception as exc:
-                    logger.warning("运行期收件箱只读窥视失败 run_id={} error_type={}", cfg.run_id, type(exc).__name__)
             deps.frozen_step_number = deps.current_model_step
             deps.frozen_step_steers = frozen_steers
-            deps.frozen_step_inbox = frozen_inbox
 
         await _sync_execution_phase(deps, RunExecutionPhase.THINKING)
         now_mono = asyncio.get_running_loop().time()
@@ -2185,23 +2195,6 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
             for item in deps.frozen_step_steers
             if isinstance(item.get("id"), str) and item["id"]
         ]
-        inbox_fragments: list[ContextFragment] = []
-        for idx, item in enumerate(deps.frozen_step_inbox):
-            raw_ev_id = item.get("id")
-            ev_id = str(raw_ev_id) if isinstance(raw_ev_id, str) and raw_ev_id else f"step-{deps.current_model_step}-{idx}"
-            inbox_fragments.append(
-                ContextFragment(
-                    fragment_id=f"inbox:{ev_id}",
-                    layer=ContextLayer.L1,
-                    source_type="inbox_event",
-                    content=format_inbox_event_content(item),
-                    visibility_scope=tenant_scope,
-                    source_version=str(item.get("created_at") or f"step:{deps.current_model_step}"),
-                    source_id=str(raw_ev_id) if isinstance(raw_ev_id, str) and raw_ev_id else None,
-                    metadata={"source_kind": str(item.get("source_kind") or "")},
-                )
-            )
-
         base_for_assembly = sanitize_messages_for_model([*messages, *deps.pending_resume_context_messages])
         extra_fragments: list[ContextFragment] = []
         if wire_enrichers:
@@ -2226,6 +2219,64 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
             space_id=principal.resource_scope.space_id if principal is not None else None,
             project_id=principal.resource_scope.project_id if principal is not None else None,
         )
+        enforce_window = True if cfg.context_window is not None and int(cfg.context_window) > 0 else None
+
+        if deps.frozen_inbox_step_number != deps.current_model_step:
+            inbox_providers = iter_run_inbox_delivery_providers()
+            frozen_inbox: list[dict[str, Any]] = []
+            if inbox_providers:
+                remaining_inbox_budget = estimate_remaining_inbox_budget(
+                    base_messages=base_for_assembly,
+                    system_prompt=deps.static_system_prompt,
+                    tool_definitions=deps.current_tool_definitions,
+                    steering_fragments=steering_fragments,
+                    extra_fragments=extra_fragments,
+                    context_window=cfg.context_window,
+                    max_output_tokens=cfg.max_output_tokens,
+                    visibility_scope=visibility_scope,
+                    existing_msg_ids=existing_ids,
+                    enforce_window=enforce_window,
+                )
+                try:
+                    async with deps.sessions.begin() as db:
+                        inbox_run = await db.get(AgentRun, cfg.run_id)
+                        if inbox_run is not None:
+                            for provider in inbox_providers:
+                                delivered = await self._invoke_inbox_delivery_provider(
+                                    provider,
+                                    db,
+                                    inbox_run,
+                                    max_tokens=remaining_inbox_budget,
+                                    artifact_settings=deps.settings.artifact,
+                                )
+                                if delivered:
+                                    frozen_inbox.extend(dict(item) for item in delivered if isinstance(item, Mapping))
+                except Exception as exc:
+                    logger.warning("运行期收件箱投递准备失败 run_id={} error_type={}", cfg.run_id, type(exc).__name__)
+            deps.frozen_inbox_step_number = deps.current_model_step
+            deps.frozen_step_inbox = frozen_inbox
+
+        inbox_fragments: list[ContextFragment] = []
+        for idx, item in enumerate(deps.frozen_step_inbox):
+            raw_ev_id = item.get("id")
+            ev_id = str(raw_ev_id) if isinstance(raw_ev_id, str) and raw_ev_id else f"step-{deps.current_model_step}-{idx}"
+            stream_key = str(item.get("stream_key") or "session_default")
+            inbox_fragments.append(
+                ContextFragment(
+                    fragment_id=f"inbox:{ev_id}",
+                    layer=ContextLayer.L1,
+                    source_type="inbox_event",
+                    content=format_inbox_event_content(item),
+                    visibility_scope=tenant_scope,
+                    source_version=str(item.get("created_at") or f"step:{deps.current_model_step}"),
+                    source_id=str(raw_ev_id) if isinstance(raw_ev_id, str) and raw_ev_id else None,
+                    metadata={
+                        "source_kind": str(item.get("source_kind") or ""),
+                        "stream_key": stream_key,
+                    },
+                )
+            )
+
         assembled = assemble_model_request_context(
             base_messages=base_for_assembly,
             system_prompt=deps.static_system_prompt,
@@ -2238,7 +2289,7 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
             visibility_scope=visibility_scope,
             existing_msg_ids=existing_ids,
             run_id=cfg.run_id,
-            enforce_window=(True if cfg.context_window is not None and int(cfg.context_window) > 0 else None),
+            enforce_window=enforce_window,
         )
         deps.last_context_report = assembled.report
 

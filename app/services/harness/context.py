@@ -486,6 +486,76 @@ def compute_l1_goal_token_budget(
     return hard_l1, safe_batch
 
 
+def estimate_remaining_inbox_budget(
+    *,
+    base_messages: Sequence[ModelMessage],
+    system_prompt: str = "",
+    tool_definitions: Sequence[Any] = (),
+    steering_fragments: Sequence[ContextFragment] = (),
+    extra_fragments: Sequence[ContextFragment] = (),
+    context_window: int | None = None,
+    max_output_tokens: int | None = None,
+    protocol_overhead_tokens: int = 128,
+    visibility_scope: ContextVisibilityScope | None = None,
+    existing_msg_ids: frozenset[str] = frozenset(),
+    enforce_window: bool | None = None,
+) -> int | None:
+    """估算当前模型步骤在扣除 L0/L1/L2 与 steering 后留给收件箱直投片段的剩余 Token 预算（与 assemble_model_request_context 同口径）。"""
+    strict_window = True if enforce_window is None else bool(enforce_window)
+    if not strict_window or context_window is None or int(context_window) <= 0:
+        return None
+    effective_window = int(context_window)
+    if max_output_tokens is not None and max_output_tokens > 0:
+        output_reserve = min(int(max_output_tokens), max(1, effective_window // 2))
+    else:
+        output_reserve = min(4096, max(1, effective_window // 4))
+    proto_overhead = max(0, int(protocol_overhead_tokens))
+    available_input = max(0, effective_window - output_reserve - proto_overhead)
+    tool_schema_tokens = estimate_tool_schemas_tokens(tool_definitions)
+    system_tokens = estimate_tokens(system_prompt)
+    remaining = max(0, available_input - (system_tokens + tool_schema_tokens))
+    if remaining <= 0:
+        return 0
+
+    scope = visibility_scope or ContextVisibilityScope()
+    raw_units = _classify_base_messages(base_messages)
+    for unit in raw_units:
+        if unit.layer not in (ContextLayer.L1, ContextLayer.L2):
+            continue
+        if unit.is_summary and not scope.allows(visibility_scope=unit.visibility_scope, source_id=unit.source_id):
+            continue
+        cost = unit.total_tokens + len(unit.messages) * _SERIALIZATION_PER_MSG_TOKENS
+        remaining = max(0, remaining - cost)
+
+    for frag in extra_fragments:
+        if frag.layer != ContextLayer.L2:
+            continue
+        if frag.fragment_id in existing_msg_ids:
+            continue
+        if not scope.allows(visibility_scope=frag.visibility_scope, source_id=frag.source_id):
+            continue
+        cost = frag.token_cost() + _MESSAGE_FRAMING_TOKENS + _SERIALIZATION_PER_MSG_TOKENS
+        if cost <= remaining:
+            remaining = max(0, remaining - cost)
+
+    blocked_steering_streams: set[str] = set()
+    for frag in steering_fragments:
+        if frag.fragment_id in existing_msg_ids:
+            continue
+        if not scope.allows(visibility_scope=frag.visibility_scope, source_id=frag.source_id):
+            continue
+        stream_key = str(frag.metadata.get("stream_key") or "steering_default")
+        if stream_key in blocked_steering_streams:
+            continue
+        cost = frag.token_cost() + _MESSAGE_FRAMING_TOKENS + _SERIALIZATION_PER_MSG_TOKENS
+        if cost > remaining:
+            blocked_steering_streams.add(stream_key)
+            continue
+        remaining = max(0, remaining - cost)
+
+    return remaining
+
+
 def assemble_model_request_context(
     *,
     base_messages: Sequence[ModelMessage],
@@ -715,9 +785,23 @@ def assemble_model_request_context(
         layer_used["L2"] += cost
         layer_kept_cnt["L2"] += 1
 
+    blocked_steering_streams: set[str] = set()
     for frag in filtered_steering:
+        stream_key = str(frag.metadata.get("stream_key") or "steering_default")
         cost = frag.token_cost() + _MESSAGE_FRAMING_TOKENS + _SERIALIZATION_PER_MSG_TOKENS
+        if strict_window and stream_key in blocked_steering_streams:
+            dropped.append(
+                DroppedFragmentRecord(
+                    frag.fragment_id,
+                    ContextLayer.L1.value,
+                    "blocked_by_head_of_line",
+                    cost,
+                    frag.source_version,
+                )
+            )
+            continue
         if strict_window and cost > remaining:
+            blocked_steering_streams.add(stream_key)
             dropped.append(DroppedFragmentRecord(frag.fragment_id, ContextLayer.L1.value, "budget_exceeded", cost, frag.source_version))
             continue
         kept_steering.append(frag)
@@ -725,10 +809,24 @@ def assemble_model_request_context(
         layer_used["L1"] += cost
         layer_kept_cnt["L1"] += 1
 
+    blocked_inbox_streams: set[str] = set()
     for frag in filtered_inbox:
+        stream_key = str(frag.metadata.get("stream_key") or "session_default")
         cost = frag.token_cost() + _MESSAGE_FRAMING_TOKENS + _SERIALIZATION_PER_MSG_TOKENS
         target_layer = frag.layer if frag.layer in (ContextLayer.L1, ContextLayer.L2) else ContextLayer.L1
+        if strict_window and stream_key in blocked_inbox_streams:
+            dropped.append(
+                DroppedFragmentRecord(
+                    frag.fragment_id,
+                    target_layer.value,
+                    "blocked_by_head_of_line",
+                    cost,
+                    frag.source_version,
+                )
+            )
+            continue
         if strict_window and cost > remaining:
+            blocked_inbox_streams.add(stream_key)
             dropped.append(DroppedFragmentRecord(frag.fragment_id, target_layer.value, "budget_exceeded", cost, frag.source_version))
             continue
         kept_inbox.append(frag)
