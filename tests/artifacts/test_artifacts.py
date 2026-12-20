@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""私有文件域 v2 测试：S3 预签名直传（init/PUT/complete）、配额限额、列表/详情/下载、Office/PDF 文本抽取、UTF-8 切片与隔离删除。"""
+"""私有文件域 v2 测试：S3 预签名直传（init/PUT/complete）、配额限额、列表/详情/下载、Office/PDF 文本抽取与隔离删除。"""
 
 from datetime import timedelta
 from pathlib import Path
@@ -88,24 +88,8 @@ async def test_artifact_upload_download_slices_isolation_and_delete(tmp_path: Pa
         assert partial.content == raw_bytes[:10]
         assert partial.headers["content-range"] == f"bytes 0-9/{len(raw_bytes)}"
 
-        # 通用文本切片分页 + SHA-256 一致性校验 + 越界保护
-        s1 = await client.get(f"/api/v2/artifacts/{aid}/slices?offset=0&limit=10&expected_sha256={art['sha256']}", headers=h1)
-        assert s1.status_code == 200
-        assert s1.json()["text_fragment"] == payload[:10]
-        assert s1.json()["next_offset"] == 10
-        assert s1.json()["complete"] is False
-
-        s2 = await client.get(f"/api/v2/artifacts/{aid}/slices?offset=10&limit=100", headers=h1)
-        assert s2.status_code == 200
-        assert s2.json()["text_fragment"] == payload[10:]
-        assert s2.json()["complete"] is True
-        assert s2.json()["next_offset"] is None
-
-        bad_sha = await client.get(f"/api/v2/artifacts/{aid}/slices?offset=0&expected_sha256={'0' * 64}", headers=h1)
-        assert bad_sha.status_code == 409
-
-        bad_off = await client.get(f"/api/v2/artifacts/{aid}/slices?offset=9999", headers=h1)
-        assert bad_off.status_code == 400
+        # 已下线的切片路由返回 404
+        assert (await client.get(f"/api/v2/artifacts/{aid}/slices", headers=h1)).status_code == 404
 
         # 删除后不可访问
         deleted = await client.post(f"/api/v2/artifacts/{aid}/delete", headers=h1)
@@ -136,7 +120,6 @@ async def test_artifact_download_and_slices_detect_s3_tamper(tmp_path: Path, fak
             fake_s3.overwrite_bytes(cfg.ARTIFACT_S3_BUCKET, f"{cfg.ARTIFACT_S3_PREFIX}{stored.storage_key}", b"X" * len(payload))
 
         assert (await env.client.get(f"/api/v2/artifacts/{art_id}/content", headers=h1)).status_code == 404
-        assert (await env.client.get(f"/api/v2/artifacts/{art_id}/slices", headers=h1)).status_code == 409
 
 
 @pytest.mark.anyio

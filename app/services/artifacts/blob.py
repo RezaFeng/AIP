@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""纯零数据库 S3 私有对象存储引擎：进程级池化 boto3、临时 /tmp 上传暂存、流式 Range 与命名空间隔离。"""
+"""纯零数据库 S3 私有对象存储引擎：池化 boto3、临时 /tmp 上传暂存、单次流式读取校验与命名空间隔离。"""
 
 from __future__ import annotations
 
@@ -26,11 +26,9 @@ from app.core.settings import ArtifactStorageSettings
 DEFAULT_BLOB_NAMESPACE = "artifacts"
 STAGING_BLOB_NAMESPACE = "staging"
 SANDBOX_BLOB_NAMESPACE = "sandbox_snapshots"
-DERIVED_BLOB_NAMESPACE = "derived"
-ALLOWED_BLOB_NAMESPACES = frozenset(
-    {DEFAULT_BLOB_NAMESPACE, STAGING_BLOB_NAMESPACE, SANDBOX_BLOB_NAMESPACE, DERIVED_BLOB_NAMESPACE}
-)
+ALLOWED_BLOB_NAMESPACES = frozenset({DEFAULT_BLOB_NAMESPACE, STAGING_BLOB_NAMESPACE, SANDBOX_BLOB_NAMESPACE})
 
+_STREAM_CHUNK_BYTES = 256 * 1024
 _S3_CLIENT_LOCK = threading.Lock()
 _S3_CLIENTS: dict[tuple[int, str, str, str, str, str], Any] = {}
 
@@ -75,11 +73,7 @@ class BlobStreamHandle:
 
 
 def register_blob_gc_provider(namespace: str, provider: BlobGcReferenceProvider) -> None:
-    if namespace not in ALLOWED_BLOB_NAMESPACES or namespace in {
-        DEFAULT_BLOB_NAMESPACE,
-        STAGING_BLOB_NAMESPACE,
-        DERIVED_BLOB_NAMESPACE,
-    }:
+    if namespace not in ALLOWED_BLOB_NAMESPACES or namespace in {DEFAULT_BLOB_NAMESPACE, STAGING_BLOB_NAMESPACE}:
         raise ValueError(f"不支持注册 GC 引用提供者的命名空间：{namespace}")
     _BLOB_GC_PROVIDERS.register(namespace, provider)
 
@@ -120,14 +114,18 @@ def _s3_base_prefix(settings: ArtifactStorageSettings | None = None) -> str:
 def _namespace_s3_prefix(namespace: str, settings: ArtifactStorageSettings | None = None) -> str:
     ns = _check_namespace(namespace)
     base = _s3_base_prefix(settings)
-    if ns == DEFAULT_BLOB_NAMESPACE:
-        return base
-    return f"{base}{ns}/"
+    return base if ns == DEFAULT_BLOB_NAMESPACE else f"{base}{ns}/"
 
 
 def _object_key(key: str, *, namespace: str = DEFAULT_BLOB_NAMESPACE, settings: ArtifactStorageSettings | None = None) -> str:
     check_storage_key(key)
     return _namespace_s3_prefix(namespace, settings) + key
+
+
+def _is_not_found(exc: ClientError) -> bool:
+    code = str(exc.response.get("Error", {}).get("Code") or "")
+    status = int(exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode") or 0)
+    return code in {"NoSuchKey", "NotFound", "404"} or status == 404
 
 
 def _build_s3_client(active: ArtifactStorageSettings, *, endpoint_url: str) -> Any:
@@ -157,10 +155,7 @@ def _build_s3_client(active: ArtifactStorageSettings, *, endpoint_url: str) -> A
                 connect_timeout=5,
                 read_timeout=30,
                 max_pool_connections=32,
-                retries={
-                    "max_attempts": 3,
-                    "mode": "adaptive",
-                },
+                retries={"max_attempts": 3, "mode": "adaptive"},
             ),
         }
         if active.s3_access_key_id:
@@ -183,14 +178,73 @@ def _get_presign_s3_client(settings: ArtifactStorageSettings | None = None, *, p
     active = settings if settings is not None else ArtifactStorageSettings()
     if _get_s3_client is not _DEFAULT_GET_S3_CLIENT:
         return _get_s3_client(active)
-    resolved_endpoint = (public_endpoint_url or "").strip() or (active.s3_endpoint_url or "")
-    return _build_s3_client(active, endpoint_url=resolved_endpoint)
+    return _build_s3_client(active, endpoint_url=(public_endpoint_url or "").strip() or (active.s3_endpoint_url or ""))
 
 
-def ensure_s3_bucket_cors(
-    settings: ArtifactStorageSettings | None = None,
-    allowed_origins: Sequence[str] = ("*",),
-) -> None:
+def _s3_get_object(client: Any, *, bucket: str, obj_key: str, byte_range: str | None = None) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {"Bucket": bucket, "Key": obj_key}
+    if byte_range is not None:
+        kwargs["Range"] = byte_range
+    try:
+        return client.get_object(**kwargs)
+    except ClientError as exc:
+        if _is_not_found(exc):
+            raise BlobNotFoundError("文件不存在") from None
+        raise
+
+
+def _s3_head_object(client: Any, *, bucket: str, obj_key: str) -> dict[str, Any]:
+    try:
+        return client.head_object(Bucket=bucket, Key=obj_key)
+    except ClientError as exc:
+        if _is_not_found(exc):
+            raise BlobNotFoundError("文件不存在") from None
+        raise
+
+
+def _record_verified_etag(cache_key: tuple[int, str, str, str, int], etag: str) -> None:
+    if not etag:
+        return
+    with _VERIFIED_ETAG_LOCK:
+        _VERIFIED_S3_ETAGS[cache_key] = etag
+        _VERIFIED_S3_ETAGS.move_to_end(cache_key)
+        while len(_VERIFIED_S3_ETAGS) > _VERIFIED_S3_ETAGS_MAX:
+            _VERIFIED_S3_ETAGS.popitem(last=False)
+
+
+def _stream_verify_body(
+    body: Any,
+    *,
+    max_bytes: int | None,
+    expected_size: int | None,
+    expected_sha256: str | None,
+    collect: bool,
+) -> bytes:
+    """单次流式读取 S3 Body，边读边校验字节上限、期望大小与 SHA-256。"""
+    digest = hashlib.sha256() if expected_sha256 is not None else None
+    buf = bytearray() if collect else None
+    total = 0
+    try:
+        while chunk := body.read(_STREAM_CHUNK_BYTES):
+            total += len(chunk)
+            if expected_size is not None and total > expected_size:
+                raise BlobIntegrityError("文件完整性校验失败")
+            if max_bytes is not None and total > max_bytes:
+                raise BlobTooLargeError("文件超过读取限制")
+            if digest is not None:
+                digest.update(chunk)
+            if buf is not None:
+                buf.extend(chunk)
+    finally:
+        body.close()
+    if expected_size is not None and total != expected_size:
+        raise BlobIntegrityError("文件完整性校验失败")
+    if digest is not None and digest.hexdigest() != expected_sha256:
+        raise BlobIntegrityError("文件完整性校验失败")
+    return bytes(buf) if buf is not None else b""
+
+
+def ensure_s3_bucket_cors(settings: ArtifactStorageSettings | None = None, allowed_origins: Sequence[str] = ("*",)) -> None:
     """幂等配置 S3 存储桶 CORS 规则以支持浏览器直传；外部 S3 无权限或不支持时仅记录告警不阻断启动。"""
     origins = [origin.strip() for origin in allowed_origins if isinstance(origin, str) and origin.strip()]
     if not origins:
@@ -216,11 +270,7 @@ def ensure_s3_bucket_cors(
         logger.warning("配置对象存储桶 CORS 失败（忽略不阻断启动）：bucket={} err={}", active.s3_bucket, type(exc).__name__)
 
 
-def ensure_s3_bucket(
-    settings: ArtifactStorageSettings | None = None,
-    *,
-    cors_origins: Sequence[str] | None = None,
-) -> None:
+def ensure_s3_bucket(settings: ArtifactStorageSettings | None = None, *, cors_origins: Sequence[str] | None = None) -> None:
     """确保目标 S3 存储桶已就绪；若尚未创建则幂等自动创建（适配全新 RustFS 容器首次启动），并按需配置 CORS。"""
     active = settings if settings is not None else ArtifactStorageSettings()
     client = _get_s3_client(active)
@@ -242,8 +292,7 @@ def ensure_s3_bucket(
         try:
             client.create_bucket(**create_kwargs)
         except ClientError as exc:
-            code = str(exc.response.get("Error", {}).get("Code") or "")
-            if code not in {"BucketAlreadyOwnedByYou", "BucketAlreadyExists"}:
+            if str(exc.response.get("Error", {}).get("Code") or "") not in {"BucketAlreadyOwnedByYou", "BucketAlreadyExists"}:
                 raise
     if cors_origins:
         ensure_s3_bucket_cors(active, allowed_origins=cors_origins)
@@ -266,50 +315,19 @@ def presign_upload_put(
     client = _get_presign_s3_client(active, public_endpoint_url=public_endpoint_url)
     url = client.generate_presigned_url(
         "put_object",
-        Params={
-            "Bucket": active.s3_bucket,
-            "Key": obj_key,
-            "ContentType": content_type,
-        },
+        Params={"Bucket": active.s3_bucket, "Key": obj_key, "ContentType": content_type},
         ExpiresIn=expires_in,
         HttpMethod="PUT",
     )
     return str(url), {"Content-Type": content_type}
 
 
-async def head_blob(
-    key: str,
-    *,
-    namespace: str = DEFAULT_BLOB_NAMESPACE,
-    settings: ArtifactStorageSettings | None = None,
-) -> int:
+async def head_blob(key: str, *, namespace: str = DEFAULT_BLOB_NAMESPACE, settings: ArtifactStorageSettings | None = None) -> int:
     """查询对象存储中目标对象的字节大小，不存在时抛出 BlobNotFoundError。"""
     active = settings if settings is not None else ArtifactStorageSettings()
     obj_key = _object_key(key, namespace=namespace, settings=active)
     client = _get_s3_client(active)
-
-    def _head() -> int:
-        try:
-            resp = client.head_object(Bucket=active.s3_bucket, Key=obj_key)
-        except ClientError as exc:
-            code = str(exc.response.get("Error", {}).get("Code") or "")
-            status = int(exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode") or 0)
-            if code in {"NoSuchKey", "NotFound", "404"} or status == 404:
-                raise BlobNotFoundError("文件不存在") from None
-            raise
-        return int(resp["ContentLength"])
-
-    return await asyncio.to_thread(_head)
-
-
-def _create_staging_temp_file(key: str) -> tuple[Path, Any]:
-    stream = tempfile.NamedTemporaryFile(
-        mode="wb",
-        prefix=f"yp-blob-{key}-",
-        suffix=".tmp",
-        delete=False,
-    )
-    return Path(stream.name), stream
+    return await asyncio.to_thread(lambda: int(_s3_head_object(client, bucket=active.s3_bucket, obj_key=obj_key)["ContentLength"]))
 
 
 async def download_blob_to_temp_file(
@@ -325,17 +343,9 @@ async def download_blob_to_temp_file(
     client = _get_s3_client(active)
 
     def _download() -> StagedTempBlob:
-        try:
-            response = client.get_object(Bucket=active.s3_bucket, Key=obj_key)
-        except ClientError as exc:
-            code = str(exc.response.get("Error", {}).get("Code") or "")
-            status = int(exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode") or 0)
-            if code in {"NoSuchKey", "NotFound", "404"} or status == 404:
-                raise BlobNotFoundError("文件不存在") from None
-            raise
-
-        body = response["Body"]
-        temp_path, stream = _create_staging_temp_file(key)
+        body = _s3_get_object(client, bucket=active.s3_bucket, obj_key=obj_key)["Body"]
+        stream = tempfile.NamedTemporaryFile(mode="wb", prefix=f"yp-blob-{key}-", suffix=".tmp", delete=False)
+        temp_path = Path(stream.name)
         total = 0
         digest = hashlib.sha256()
         try:
@@ -363,63 +373,24 @@ async def download_blob_to_temp_file(
     return await asyncio.to_thread(_download)
 
 
-async def store_blob(
-    key: str,
-    path: Path,
-    *,
-    namespace: str = DEFAULT_BLOB_NAMESPACE,
-    settings: ArtifactStorageSettings | None = None,
-) -> None:
+async def store_blob(key: str, path: Path, *, namespace: str = DEFAULT_BLOB_NAMESPACE, settings: ArtifactStorageSettings | None = None) -> None:
     active = settings if settings is not None else ArtifactStorageSettings()
     client = _get_s3_client(active)
-    await asyncio.to_thread(
-        client.upload_file,
-        str(path),
-        active.s3_bucket,
-        _object_key(key, namespace=namespace, settings=active),
-    )
+    await asyncio.to_thread(client.upload_file, str(path), active.s3_bucket, _object_key(key, namespace=namespace, settings=active))
 
 
-async def commit_temp_blob(
-    temp_path: Path,
-    key: str,
-    *,
-    namespace: str = DEFAULT_BLOB_NAMESPACE,
-    settings: ArtifactStorageSettings | None = None,
-) -> None:
-    active = settings if settings is not None else ArtifactStorageSettings()
+async def commit_temp_blob(temp_path: Path, key: str, *, namespace: str = DEFAULT_BLOB_NAMESPACE, settings: ArtifactStorageSettings | None = None) -> None:
     try:
-        await store_blob(key, temp_path, namespace=namespace, settings=active)
+        await store_blob(key, temp_path, namespace=namespace, settings=settings)
     finally:
         await asyncio.to_thread(temp_path.unlink, True)
 
 
-async def write_bytes_blob(
-    key: str,
-    data: bytes,
-    *,
-    namespace: str = DEFAULT_BLOB_NAMESPACE,
-    settings: ArtifactStorageSettings | None = None,
-) -> None:
+async def write_bytes_blob(key: str, data: bytes, *, namespace: str = DEFAULT_BLOB_NAMESPACE, settings: ArtifactStorageSettings | None = None) -> None:
     active = settings if settings is not None else ArtifactStorageSettings()
     obj_key = _object_key(key, namespace=namespace, settings=active)
     client = _get_s3_client(active)
-    await asyncio.to_thread(
-        client.upload_fileobj,
-        io.BytesIO(data),
-        active.s3_bucket,
-        obj_key,
-    )
-
-
-def _record_verified_etag(cache_key: tuple[int, str, str, str, int], etag: str) -> None:
-    if not etag:
-        return
-    with _VERIFIED_ETAG_LOCK:
-        _VERIFIED_S3_ETAGS[cache_key] = etag
-        _VERIFIED_S3_ETAGS.move_to_end(cache_key)
-        while len(_VERIFIED_S3_ETAGS) > _VERIFIED_S3_ETAGS_MAX:
-            _VERIFIED_S3_ETAGS.popitem(last=False)
+    await asyncio.to_thread(client.upload_fileobj, io.BytesIO(data), active.s3_bucket, obj_key)
 
 
 async def read_blob(
@@ -431,36 +402,26 @@ async def read_blob(
     namespace: str = DEFAULT_BLOB_NAMESPACE,
     settings: ArtifactStorageSettings | None = None,
 ) -> bytes:
+    """单次流式读取 S3 对象并边读边校验大小上限与 SHA-256 摘要，校验通过时记录 ETag 缓存。"""
     active = settings if settings is not None else ArtifactStorageSettings()
     obj_key = _object_key(key, namespace=namespace, settings=active)
     client = _get_s3_client(active)
 
-    def _fetch() -> tuple[bytes, str]:
-        try:
-            response = client.get_object(Bucket=active.s3_bucket, Key=obj_key)
-        except ClientError as exc:
-            code = exc.response.get("Error", {}).get("Code")
-            if code in {"NoSuchKey", "NotFound", "404"}:
-                raise BlobNotFoundError("文件不存在") from None
-            raise
+    def _fetch() -> bytes:
+        response = _s3_get_object(client, bucket=active.s3_bucket, obj_key=obj_key)
         etag = str(response.get("ETag") or "")
-        body = response["Body"]
-        try:
-            return body.read(max_bytes + 1), etag
-        finally:
-            body.close()
-
-    content, etag = await asyncio.to_thread(_fetch)
-    if len(content) > max_bytes:
-        raise BlobTooLargeError("文件超过读取限制")
-    if expected_size is not None and len(content) != expected_size:
-        raise BlobIntegrityError("文件完整性校验失败")
-    if expected_sha256 is not None:
-        if hashlib.sha256(content).hexdigest() != expected_sha256:
-            raise BlobIntegrityError("文件完整性校验失败")
-        if expected_size is not None:
+        data = _stream_verify_body(
+            response["Body"],
+            max_bytes=max_bytes,
+            expected_size=expected_size,
+            expected_sha256=expected_sha256,
+            collect=True,
+        )
+        if expected_sha256 is not None and expected_size is not None:
             _record_verified_etag((id(client), active.s3_bucket, obj_key, expected_sha256, expected_size), etag)
-    return content
+        return data
+
+    return await asyncio.to_thread(_fetch)
 
 
 async def verify_blob_integrity(
@@ -472,12 +433,10 @@ async def verify_blob_integrity(
     namespace: str = DEFAULT_BLOB_NAMESPACE,
     settings: ArtifactStorageSettings | None = None,
 ) -> str:
-    """零大内存堆分配校验 S3 对象大小与 SHA-256（优先 ETag 缓存快路径，未命中时流式分块摘要），返回已核验的远端 ETag。"""
+    """零大内存堆分配校验 S3 对象大小与 SHA-256（优先 head_object/ETag 快路径，未命中时单次流式摘要），返回远端 ETag。"""
     active = settings if settings is not None else ArtifactStorageSettings()
-    check_storage_key(key)
     if max_bytes is not None and expected_size > max_bytes:
         raise BlobTooLargeError("文件超过读取限制")
-
     obj_key = _object_key(key, namespace=namespace, settings=active)
     client = _get_s3_client(active)
     cache_key = (id(client), active.s3_bucket, obj_key, expected_sha256, expected_size)
@@ -486,43 +445,24 @@ async def verify_blob_integrity(
         if cached_etag is not None:
             _VERIFIED_S3_ETAGS.move_to_end(cache_key)
 
-    def _verify_s3() -> str:
+    def _verify() -> str:
         if cached_etag and hasattr(client, "head_object"):
-            try:
-                head = client.head_object(Bucket=active.s3_bucket, Key=obj_key)
-            except ClientError as exc:
-                code = exc.response.get("Error", {}).get("Code")
-                if code in {"NoSuchKey", "NotFound", "404"}:
-                    raise BlobNotFoundError("文件不存在") from None
-                raise
+            head = _s3_head_object(client, bucket=active.s3_bucket, obj_key=obj_key)
             if int(head.get("ContentLength", -1)) == expected_size and str(head.get("ETag") or "") == cached_etag:
                 return cached_etag
-        try:
-            response = client.get_object(Bucket=active.s3_bucket, Key=obj_key)
-        except ClientError as exc:
-            code = exc.response.get("Error", {}).get("Code")
-            if code in {"NoSuchKey", "NotFound", "404"}:
-                raise BlobNotFoundError("文件不存在") from None
-            raise
+        response = _s3_get_object(client, bucket=active.s3_bucket, obj_key=obj_key)
         etag = str(response.get("ETag") or "")
-        body = response["Body"]
-        digest = hashlib.sha256()
-        total = 0
-        limit = expected_size if max_bytes is None else min(expected_size, max_bytes)
-        try:
-            while chunk := body.read(256 * 1024):
-                total += len(chunk)
-                if total > limit:
-                    raise BlobIntegrityError("文件完整性校验失败")
-                digest.update(chunk)
-        finally:
-            body.close()
-        if total != expected_size or digest.hexdigest() != expected_sha256:
-            raise BlobIntegrityError("文件完整性校验失败")
+        _stream_verify_body(
+            response["Body"],
+            max_bytes=expected_size if max_bytes is None else min(expected_size, max_bytes),
+            expected_size=expected_size,
+            expected_sha256=expected_sha256,
+            collect=False,
+        )
         _record_verified_etag(cache_key, etag)
         return etag
 
-    return await asyncio.to_thread(_verify_s3)
+    return await asyncio.to_thread(_verify)
 
 
 def _normalize_range(total_size: int, byte_range: tuple[int, int] | None) -> tuple[int, int, bool]:
@@ -541,7 +481,7 @@ async def open_blob_stream(
     key: str,
     *,
     byte_range: tuple[int, int] | None = None,
-    chunk_size: int = 256 * 1024,
+    chunk_size: int = _STREAM_CHUNK_BYTES,
     expected_sha256: str | None = None,
     expected_size: int | None = None,
     max_bytes: int | None = None,
@@ -549,7 +489,7 @@ async def open_blob_stream(
     settings: ArtifactStorageSettings | None = None,
 ) -> BlobStreamHandle:
     active = settings if settings is not None else ArtifactStorageSettings()
-    check_storage_key(key)
+    obj_key = _object_key(key, namespace=namespace, settings=active)
     verified_etag = ""
     if expected_sha256 is not None and expected_size is not None:
         verified_etag = await verify_blob_integrity(
@@ -561,21 +501,10 @@ async def open_blob_stream(
             settings=active,
         )
 
-    obj_key = _object_key(key, namespace=namespace, settings=active)
     client = _get_s3_client(active)
     total_size = expected_size if expected_size is not None else -1
     if total_size < 0 and hasattr(client, "head_object"):
-        def _head_size() -> int:
-            try:
-                head = client.head_object(Bucket=active.s3_bucket, Key=obj_key)
-                return int(head.get("ContentLength", -1))
-            except ClientError as exc:
-                code = exc.response.get("Error", {}).get("Code")
-                if code in {"NoSuchKey", "NotFound", "404"}:
-                    raise BlobNotFoundError("文件不存在") from None
-                raise
-
-        total_size = await asyncio.to_thread(_head_size)
+        total_size = await asyncio.to_thread(lambda: int(_s3_head_object(client, bucket=active.s3_bucket, obj_key=obj_key).get("ContentLength", -1)))
 
     if total_size >= 0:
         if max_bytes is not None and total_size > max_bytes:
@@ -584,17 +513,13 @@ async def open_blob_stream(
     else:
         start, end, is_partial = (0, 0, False) if byte_range is None else (byte_range[0], byte_range[1], True)
 
-    def _open_s3_body():
-        kwargs: dict[str, Any] = {"Bucket": active.s3_bucket, "Key": obj_key}
-        if is_partial:
-            kwargs["Range"] = f"bytes={start}-{end}"
-        try:
-            response = client.get_object(**kwargs)
-        except ClientError as exc:
-            code = exc.response.get("Error", {}).get("Code")
-            if code in {"NoSuchKey", "NotFound", "404"}:
-                raise BlobNotFoundError("文件不存在") from None
-            raise
+    def _open_body() -> tuple[Any, int]:
+        response = _s3_get_object(
+            client,
+            bucket=active.s3_bucket,
+            obj_key=obj_key,
+            byte_range=f"bytes={start}-{end}" if is_partial else None,
+        )
         body = response["Body"]
         resp_etag = str(response.get("ETag") or "")
         if verified_etag and resp_etag and resp_etag != verified_etag:
@@ -603,10 +528,9 @@ async def open_blob_stream(
             except Exception:
                 pass
             raise BlobIntegrityError("正式对象在读取期间发生篡改")
-        content_length = int(response.get("ContentLength", total_size))
-        return body, content_length
+        return body, int(response.get("ContentLength", total_size))
 
-    body, reported_len = await asyncio.to_thread(_open_s3_body)
+    body, reported_len = await asyncio.to_thread(_open_body)
     if total_size < 0 and reported_len >= 0:
         total_size = reported_len
         if not is_partial:
@@ -619,21 +543,10 @@ async def open_blob_stream(
         finally:
             await asyncio.to_thread(body.close)
 
-    return BlobStreamHandle(
-        total_size=total_size,
-        range_start=start,
-        range_end=end,
-        is_partial=is_partial,
-        chunks=_s3_chunks(),
-    )
+    return BlobStreamHandle(total_size=total_size, range_start=start, range_end=end, is_partial=is_partial, chunks=_s3_chunks())
 
 
-async def delete_blob(
-    key: str,
-    *,
-    namespace: str = DEFAULT_BLOB_NAMESPACE,
-    settings: ArtifactStorageSettings | None = None,
-) -> None:
+async def delete_blob(key: str, *, namespace: str = DEFAULT_BLOB_NAMESPACE, settings: ArtifactStorageSettings | None = None) -> None:
     active = settings if settings is not None else ArtifactStorageSettings()
     obj_key = _object_key(key, namespace=namespace, settings=active)
     client = _get_s3_client(active)
@@ -656,11 +569,7 @@ async def old_blob_batches(
     client = _get_s3_client(active)
     token = None
     while True:
-        options: dict[str, Any] = {
-            "Bucket": active.s3_bucket,
-            "Prefix": prefix,
-            "MaxKeys": batch_size,
-        }
+        options: dict[str, Any] = {"Bucket": active.s3_bucket, "Prefix": prefix, "MaxKeys": batch_size}
         if token is not None:
             options["ContinuationToken"] = token
         response = await asyncio.to_thread(client.list_objects_v2, **options)
@@ -678,68 +587,3 @@ async def old_blob_batches(
         token = response.get("NextContinuationToken")
         if not token:
             raise RuntimeError("对象存储分页缺少继续标记")
-
-
-def _check_derived_parts(sha256_hex: str, suffix: str) -> tuple[str, str]:
-    if len(sha256_hex) != 64 or any(c not in "0123456789abcdef" for c in sha256_hex):
-        raise ValueError("无效的派生缓存摘要")
-    if not suffix or "/" in suffix or "\\" in suffix or ".." in suffix or "\x00" in suffix:
-        raise ValueError("无效的派生缓存后缀")
-    return sha256_hex, suffix
-
-
-def _derived_s3_key(sha256_hex: str, suffix: str, settings: ArtifactStorageSettings | None = None) -> str:
-    sha, sfx = _check_derived_parts(sha256_hex, suffix)
-    return f"{_namespace_s3_prefix(DERIVED_BLOB_NAMESPACE, settings)}{sha[:2]}/{sha[2:4]}/{sha}.{sfx}"
-
-
-async def read_derived_bytes(
-    sha256_hex: str,
-    suffix: str,
-    *,
-    max_bytes: int,
-    settings: ArtifactStorageSettings | None = None,
-) -> bytes | None:
-    active = settings if settings is not None else ArtifactStorageSettings()
-    obj_key = _derived_s3_key(sha256_hex, suffix, active)
-    client = _get_s3_client(active)
-
-    def _fetch() -> bytes | None:
-        try:
-            response = client.get_object(Bucket=active.s3_bucket, Key=obj_key)
-        except (ClientError, BotoCoreError, AssertionError):
-            return None
-        body = response["Body"]
-        try:
-            data = body.read(max_bytes + 1)
-            return None if len(data) > max_bytes else data
-        finally:
-            body.close()
-
-    return await asyncio.to_thread(_fetch)
-
-
-async def write_derived_bytes(
-    sha256_hex: str,
-    suffix: str,
-    data: bytes,
-    *,
-    settings: ArtifactStorageSettings | None = None,
-) -> None:
-    active = settings if settings is not None else ArtifactStorageSettings()
-    obj_key = _derived_s3_key(sha256_hex, suffix, active)
-    client = _get_s3_client(active)
-    if not hasattr(client, "put_object"):
-        return
-
-    def _put() -> None:
-        try:
-            client.put_object(
-                Bucket=active.s3_bucket,
-                Key=obj_key,
-                Body=data,
-            )
-        except (ClientError, BotoCoreError, AssertionError, TypeError) as exc:
-            logger.debug("写入远端派生缓存跳过：{}", type(exc).__name__)
-
-    await asyncio.to_thread(_put)

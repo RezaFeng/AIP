@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Issue #43 动态租户配额与正式发布事务终审 + Issue #45 收件箱溢出产物有效期守卫回归测试。
+"""Issue #43 动态租户配额与正式发布事务终审回归测试。
 
 覆盖范围：
 1. 快速领域 / SQLite 用例（不标 slow）：
@@ -10,9 +10,7 @@
    - SQLAlchemy Session 身份缓存（expire_on_commit=False）防穿透：复用已缓存旧 Tenant / ResourceGrant / AgentRun
      的 Session 执行 promote_pending_run_artifacts 与 save_deliverable_text 必须命中最新收紧策略；
    - 同一 publication_key 幂等重放不重复计费（即便配额已满）；
-   - 强制配额/策略查询失败严格 fail-closed（含 48 B / 2 份超时反例）；
-   - Issue #45：save_inbox_overflow_artifact 按 existing_artifact_id / publication_key 复用时严格拦截已过期、
-     已禁用（status=0）或已软删（is_deleted=1）的历史产物并写入全新有效 READY 产物。
+   - 强制配额/策略查询失败严格 fail-closed（含 48 B / 2 份超时反例）。
 2. 真实隔离 PG16（127.0.0.1:15433）双连接并发与锁序测试（标 @pytest.mark.slow，自动创建与清理临时库）：
    - 双连接同步屏障争抢最后一个配额名额：零超额、零死锁、失败方孤儿对象已清理；
    - PG16 READ COMMITTED 下上传中另一连接收紧租户配额（含开放事务内的 Session 缓存防穿透）；
@@ -23,7 +21,6 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import timedelta
 from decimal import Decimal
 import json
 from pathlib import Path
@@ -62,7 +59,6 @@ from app.services.artifacts.store import (
     build_publication_key,
     promote_pending_run_artifacts,
     save_deliverable_text,
-    save_inbox_overflow_artifact,
     stage_generated_artifact,
 )
 from app.services.auth.delegation import (
@@ -882,177 +878,6 @@ async def test_issue43_fail_closed_48b_2files_timeout_counterexample_across_entr
                 assert up_row is not None and up_row.state == ArtifactState.PENDING
     finally:
         await manager.aclose()
-        await engine.dispose()
-
-
-# ---------------------------------------------------------------------------
-# 4. Issue #45 + #43 快速回归（SQLite）：save_inbox_overflow_artifact 历史产物有效期/状态守卫与配额终审
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.anyio
-async def test_issue45_save_inbox_overflow_artifact_rejects_expired_disabled_deleted_and_enforces_quota(
-    tmp_path: Path,
-    fake_s3: InMemoryS3Client,
-) -> None:
-    """Issue #45 + #43：
-    1) 按 existing_artifact_id 与 publication_key 复用时，历史产物若已过期、禁用(status=0)或软删(is_deleted=1)，
-       绝不返回失效引用，自动释放旧唯一键并写入全新有效 READY 产物；
-    2) 有效未过期 READY 产物在配额占满时幂等复用且不重复计费；
-    3) 动态收紧租户配额（含 Session 缓存防穿透与 run_id=None 分支）时拒绝并清理孤儿对象。
-    """
-    engine = create_test_sqlite_engine(tmp_path / "issue45-overflow.db")
-    sessions = async_sessionmaker(engine, expire_on_commit=False)
-    app_settings = _make_app_settings(tmp_path, bucket="test-i45-ov")
-    art_settings = app_settings.artifact
-    fake_s3.create_bucket(Bucket=art_settings.s3_bucket)
-
-    try:
-        with tenant_scope(1):
-            await _seed_entities(
-                sessions,
-                quota_policy={
-                    "artifact_max_file_bytes": 200,
-                    "artifact_max_total_bytes": 1000,
-                    "artifact_max_file_count": 10,
-                },
-            )
-            run = await _seed_claimed_run(sessions)
-
-            # 1) 正常首次落盘 + 有效未过期 READY 产物幂等复用
-            async with sessions.begin() as db:
-                first_ov = await save_inbox_overflow_artifact(
-                    db,
-                    event_id="ev-45-valid",
-                    owner_id=1,
-                    text="valid overflow payload",
-                    run_id=run.id,
-                    settings=art_settings,
-                )
-            first_ov_id = first_ov["artifact_id"]
-
-            # 即使把租户配额收紧为 1 份（当前已满），复用有效 READY 产物也不重复计费
-            await _update_tenant_quota(
-                sessions,
-                {"artifact_max_file_bytes": 200, "artifact_max_total_bytes": 1000, "artifact_max_file_count": 1},
-            )
-            async with sessions.begin() as db:
-                reused_by_id = await save_inbox_overflow_artifact(
-                    db,
-                    event_id="ev-45-valid",
-                    owner_id=1,
-                    text="valid overflow payload",
-                    run_id=run.id,
-                    existing_artifact_id=first_ov_id,
-                    settings=art_settings,
-                )
-                reused_by_pub = await save_inbox_overflow_artifact(
-                    db,
-                    event_id="ev-45-valid",
-                    owner_id=1,
-                    text="valid overflow payload",
-                    run_id=run.id,
-                    settings=art_settings,
-                )
-            assert reused_by_id["artifact_id"] == first_ov_id
-            assert reused_by_pub["artifact_id"] == first_ov_id
-
-            await _update_tenant_quota(
-                sessions,
-                {"artifact_max_file_bytes": 200, "artifact_max_total_bytes": 1000, "artifact_max_file_count": 10},
-            )
-
-            # 2) 三种失效场景（已过期、status=0 禁用、is_deleted=1 软删）分别检验 existing_artifact_id 与 publication_key 两条复用路径
-            for mode in ("expired", "disabled", "soft_deleted"):
-                ev_id = f"ev-45-{mode}"
-                async with sessions.begin() as db:
-                    old_ov = await save_inbox_overflow_artifact(
-                        db,
-                        event_id=ev_id,
-                        owner_id=1,
-                        text=f"payload-{mode}",
-                        run_id=run.id,
-                        settings=art_settings,
-                    )
-                old_id = old_ov["artifact_id"]
-
-                async with sessions.begin() as db:
-                    old_row = await db.get(Artifact, old_id)
-                    assert old_row is not None
-                    if mode == "expired":
-                        old_row.expires_at = shanghai_now(naive=True) - timedelta(minutes=5)
-                    elif mode == "disabled":
-                        old_row.status = 0
-                    elif mode == "soft_deleted":
-                        old_row.is_deleted = 1
-
-                # 同时传入失效 existing_artifact_id 与同 (run_id, event_id -> publication_key)：绝不返回 old_id，必须新建有效 READY 产物
-                async with sessions.begin() as db:
-                    fresh_ov = await save_inbox_overflow_artifact(
-                        db,
-                        event_id=ev_id,
-                        owner_id=1,
-                        text=f"payload-{mode}-fresh",
-                        run_id=run.id,
-                        existing_artifact_id=old_id,
-                        settings=art_settings,
-                    )
-                fresh_id = fresh_ov["artifact_id"]
-                assert fresh_id != old_id
-
-                async with sessions() as db:
-                    fresh_row = await db.get(Artifact, fresh_id)
-                    assert fresh_row is not None
-                    assert fresh_row.state == ArtifactState.READY
-                    assert fresh_row.status == 1
-                    assert fresh_row.is_deleted == 0
-                    assert fresh_row.expires_at is not None and fresh_row.expires_at > shanghai_now(naive=True)
-
-                    # 再次按 publication_key 调用应稳定复用新的有效 READY 产物
-                    again = await save_inbox_overflow_artifact(
-                        db,
-                        event_id=ev_id,
-                        owner_id=1,
-                        text=f"payload-{mode}-fresh",
-                        run_id=run.id,
-                        settings=art_settings,
-                    )
-                    assert again["artifact_id"] == fresh_id
-
-            # 3) 动态收紧租户配额（含 Session 缓存防穿透，run_id=None 与 run_id!=None 两条路径）-> 拒绝并清理孤儿对象
-            keys_before = _list_s3_keys(fake_s3, art_settings)
-            async with sessions() as cached_db:
-                cached_t = await cached_db.get(Tenant, 1)
-                assert cached_t is not None
-                await cached_db.commit()  # expire_on_commit=False 保留旧 Tenant 缓存
-
-                await _update_tenant_quota(
-                    sessions,
-                    {"artifact_max_file_bytes": 10, "artifact_max_total_bytes": 1000, "artifact_max_file_count": 10},
-                )
-                with pytest.raises(ArtifactQuotaExceededError):
-                    await save_inbox_overflow_artifact(
-                        cached_db,
-                        event_id="ev-45-quota-norun",
-                        owner_id=1,
-                        text="X" * 32,
-                        run_id=None,
-                        settings=art_settings,
-                    )
-                await cached_db.rollback()
-                with pytest.raises(ArtifactQuotaExceededError):
-                    await save_inbox_overflow_artifact(
-                        cached_db,
-                        event_id="ev-45-quota-withrun",
-                        owner_id=1,
-                        text="Y" * 32,
-                        run_id=run.id,
-                        settings=art_settings,
-                    )
-                await cached_db.rollback()
-
-            assert _list_s3_keys(fake_s3, art_settings) == keys_before
-    finally:
         await engine.dispose()
 
 

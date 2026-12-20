@@ -102,20 +102,11 @@ async def link_existing_artifacts_to_run_message(
     if not unique_ids:
         return 0
     message_id = await db.scalar(
-        select(AgentRunMessage.id)
-        .where(AgentRunMessage.run_id == run_id, AgentRunMessage.role == MessageRole.USER)
-        .order_by(AgentRunMessage.id.asc())
-        .limit(1)
+        select(AgentRunMessage.id).where(AgentRunMessage.run_id == run_id, AgentRunMessage.role == MessageRole.USER).order_by(AgentRunMessage.id.asc()).limit(1)
     )
     if message_id is None:
         return 0
-    existing_attached = set(
-        (
-            await db.scalars(
-                select(AgentMessageAttachment.artifact_id).where(AgentMessageAttachment.message_id == message_id)
-            )
-        ).all()
-    )
+    existing_attached = set((await db.scalars(select(AgentMessageAttachment.artifact_id).where(AgentMessageAttachment.message_id == message_id))).all())
     rows = list(
         (
             await db.scalars(
@@ -160,11 +151,7 @@ def filter_vision_context_ids(
     """按目标模型视觉支持能力过滤可内联进入模型上下文的附件 ID 集合。"""
     if supports_vision:
         return {item.id for item in artifacts if item.id in context_ids}
-    return {
-        item.id
-        for item in artifacts
-        if item.id in context_ids and item.media_type not in IMAGE_CONTEXT_MEDIA_TYPES
-    }
+    return {item.id for item in artifacts if item.id in context_ids and item.media_type not in IMAGE_CONTEXT_MEDIA_TYPES}
 
 
 def check_context_files(
@@ -200,12 +187,7 @@ def _truncate_text_to_token_budget(text: str, max_tokens: int) -> tuple[str, boo
     non_cjk = 0
     for idx, ch in enumerate(text):
         code = ord(ch)
-        if (
-            0x4E00 <= code <= 0x9FFF
-            or 0x3400 <= code <= 0x4DBF
-            or 0x3000 <= code <= 0x303F
-            or 0xFF00 <= code <= 0xFFEF
-        ):
+        if 0x4E00 <= code <= 0x9FFF or 0x3400 <= code <= 0x4DBF or 0x3000 <= code <= 0x303F or 0xFF00 <= code <= 0xFFEF:
             next_cjk = cjk + 1
             next_non_cjk = non_cjk
         else:

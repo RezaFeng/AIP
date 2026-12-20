@@ -28,12 +28,12 @@ from app.services.artifacts.blob import (
     write_bytes_blob,
 )
 from app.services.artifacts.codecs import ArtifactQuotaExceededError
+from app.services.artifacts.derived import get_or_extract_document
 from app.services.artifacts.store import (
     _complete_artifact_upload_core,
     _init_artifact_upload_core,
     open_artifact_download,
     prune_artifacts,
-    read_artifact_slice,
     stage_generated_artifact,
 )
 from app.services.runtime.lifecycle import (
@@ -109,9 +109,15 @@ async def test_staging_mutation_never_affects_immutable_ready_object_download_ra
         chunks = [c async for c in dl.stream.chunks]
         assert b"".join(chunks) == b"immutable"
 
-        sliced = await read_artifact_slice(db, artifact_id, 1, offset=0, limit=15, settings=settings)
-        assert sliced["text_fragment"] == "Hello immutable"
-        assert sliced["sha256"] == hashlib.sha256(payload_v1).hexdigest()
+        extracted = await get_or_extract_document(
+            formal_key,
+            expected_sha256=hashlib.sha256(payload_v1).hexdigest(),
+            expected_size=len(payload_v1),
+            media_type="text/plain",
+            max_bytes=1024 * 1024,
+            settings=settings,
+        )
+        assert extracted.text.startswith("Hello immutable")
 
     # 3. 正式对象若在 verify 与 Range 读取之间被底层异常篡改（ETag 变化），open_blob_stream 必须抛出 BlobIntegrityError
     orig_get = fake_s3.get_object

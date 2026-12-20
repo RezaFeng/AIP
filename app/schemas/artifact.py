@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""私有文件上传、授权查询与通用文本切片接口契约（v2）。"""
+"""私有文件上传与授权查询接口契约（v2）。"""
 
 from typing import Annotated, Literal
 
@@ -100,17 +100,3 @@ class GeneratedArtifactReferenceOut(BaseModel):
     producer_thread_id: str | None = Field(default=None, description="产出该文件的子代理线程 ID", examples=["550e8400-e29b-41d4-a716-446655440099", None])
     available: bool = Field(description="产物当前是否有效", examples=[True])
     context_artifact_ids: list[str] = Field(default_factory=list, description="本轮提供给模型的参考文件 ID", examples=[[]])
-
-
-class ArtifactSliceOut(BaseModel):
-    artifact_id: str = Field(description="文件 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
-    sha256: str = Field(description="校验通过的文件 SHA-256 摘要", examples=["a" * 64])
-    offset: int = Field(ge=0, description="本次起始 Unicode 字符偏移", examples=[0])
-    end_offset: int = Field(ge=0, description="本次结束 Unicode 字符偏移", examples=[4096])
-    next_offset: int | None = Field(default=None, description="下一页偏移，已到末尾时为空", examples=[4096, None])
-    total_characters: int = Field(ge=0, description="文件总字符数", examples=[8192])
-    saved_bytes: int = Field(ge=0, description="文件总字节数", examples=[10240])
-    text_fragment: str = Field(description="本页文本片段", examples=["{\"ok\": true}"])
-    fragment_format: str = Field(default="text", description="片段格式（json 或 text）", examples=["json"])
-    complete: bool = Field(description="当前片段是否已覆盖到末尾", examples=[False])
-    notice: str = Field(default="", description="完整性或截断提示说明", examples=[""])

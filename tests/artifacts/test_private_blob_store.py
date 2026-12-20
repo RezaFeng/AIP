@@ -490,6 +490,5 @@ async def test_s3_writes_do_not_force_sse_s3_header(monkeypatch: pytest.MonkeyPa
     src.write_bytes(b"hello-rustfs")
     await private_blob_store.store_blob("a" * 32, src, settings=settings)
     await private_blob_store.write_bytes_blob("b" * 32, b"skill-zip-bytes", settings=settings)
-    await private_blob_store.write_derived_bytes("c" * 64, "txt", b"derived", settings=settings)
 
     assert fake_s3.encryption == []

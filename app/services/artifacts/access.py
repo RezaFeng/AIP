@@ -6,7 +6,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Mapping, Sequence, Set as AbstractSet
 from datetime import datetime
 from pathlib import Path
-from typing import TypeVar
+from typing import Any, TypeVar
 
 from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -193,6 +193,15 @@ async def get_owned_artifact(
     return artifact
 
 
+def _ready_artifact_conds(now: datetime) -> tuple[Any, ...]:
+    return (
+        Artifact.state == ArtifactState.READY,
+        Artifact.status == 1,
+        Artifact.is_deleted == 0,
+        or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
+    )
+
+
 async def load_owned_ready_artifacts_map(
     db: AsyncSession,
     owner_id: int,
@@ -202,18 +211,8 @@ async def load_owned_ready_artifacts_map(
     unique_ids = list(dict.fromkeys(aid for aid in artifact_ids if aid))
     if not unique_ids:
         return {}
-    now = shanghai_now(naive=True)
     rows = (
-        await db.scalars(
-            select(Artifact).where(
-                Artifact.id.in_(unique_ids),
-                Artifact.owner_id == owner_id,
-                Artifact.state == ArtifactState.READY,
-                Artifact.status == 1,
-                Artifact.is_deleted == 0,
-                or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
-            )
-        )
+        await db.scalars(select(Artifact).where(Artifact.id.in_(unique_ids), Artifact.owner_id == owner_id, *_ready_artifact_conds(shanghai_now(naive=True))))
     ).all()
     return {item.id: item for item in rows}
 
@@ -280,78 +279,19 @@ async def find_readable_session_file(
     scope=None,
     settings: ArtifactStorageSettings | None = None,
 ) -> Artifact | None:
+    """复用批量会话可见文件解析逻辑，返回单个可读产物。"""
     active_scope = scope if scope is not None else session_file_run_scope(run)
-    now = shanghai_now(naive=True)
     limit = artifact_read_max_bytes(settings) if max_bytes is None else max_bytes
-    scoped_ids = await load_scoped_artifact_ids(db, run)
-    if scoped_ids is not None and artifact_id in set(scoped_ids):
-        scoped_conds = [
-            Artifact.id == artifact_id,
-            Artifact.state == ArtifactState.READY,
-            Artifact.status == 1,
-            Artifact.is_deleted == 0,
-            Artifact.byte_size <= limit,
-            or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
-        ]
-        if media_types is not None:
-            scoped_conds.append(Artifact.media_type.in_(media_types))
-        scoped_item = await db.scalar(select(Artifact).where(*scoped_conds).limit(1))
-        if scoped_item is not None:
-            return scoped_item
-    common = [
-        Artifact.id == artifact_id,
-        Artifact.owner_id == owner_id,
-        Artifact.status == 1,
-        Artifact.is_deleted == 0,
-        Artifact.byte_size <= limit,
-        or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
-    ]
-    if media_types is not None:
-        common.append(Artifact.media_type.in_(media_types))
-    generated_row = (
-        await db.execute(
-            select(Artifact, AgentRun)
-            .join(AgentRun, Artifact.run_id == AgentRun.id)
-            .where(
-                *common,
-                active_scope,
-                Artifact.source == ArtifactOrigin.GENERATED,
-                AgentRun.owner_id == owner_id,
-                or_(
-                    and_(AgentRun.state == RunState.COMPLETED, Artifact.state == ArtifactState.READY),
-                    and_(AgentRun.id == run.id, Artifact.state.in_((ArtifactState.READY, ArtifactState.PENDING))),
-                ),
-            )
-            .limit(1)
-        )
-    ).first()
-    if generated_row is not None:
-        generated, owner_run = generated_row
-        if not await can_read_artifact_run(db, owner_run, owner_run.owner_id):
-            return None
-        return generated
-    uploaded = (
-        await db.execute(
-            select(Artifact, AgentRun)
-            .join(AgentMessageAttachment, AgentMessageAttachment.artifact_id == Artifact.id)
-            .join(AgentRunMessage, AgentRunMessage.id == AgentMessageAttachment.message_id)
-            .join(AgentRun, AgentRun.id == AgentRunMessage.run_id)
-            .where(
-                *common,
-                active_scope,
-                Artifact.source == ArtifactOrigin.UPLOAD,
-                Artifact.state == ArtifactState.READY,
-                AgentRun.owner_id == owner_id,
-            )
-            .limit(1)
-        )
-    ).first()
-    if uploaded is None:
-        return None
-    upload_item, owner_run = uploaded
-    if not await can_read_artifact_run(db, owner_run, owner_run.owner_id):
-        return None
-    return upload_item
+    found = await _find_readable_session_files_batch(
+        db,
+        run,
+        owner_id,
+        [artifact_id],
+        max_bytes=limit,
+        scope=active_scope,
+        media_types=media_types,
+    )
+    return found.get(artifact_id)
 
 
 class _Unset:
@@ -370,34 +310,24 @@ async def _find_readable_session_files_batch(
     max_bytes: int,
     scope,
     scoped_ids: list[str] | None | _Unset = _UNSET,
+    media_types: AbstractSet[str] | None = None,
 ) -> dict[str, Artifact]:
-    """零 N+1 批量解析会话可见文件，供 resolve_sandbox_input_artifacts 使用。"""
+    """零 N+1 批量解析会话可见文件，供 find_readable_session_file 与 resolve_sandbox_input_artifacts 共用。"""
     unique_ids = list(dict.fromkeys(artifact_ids))
     if not unique_ids or scope is None:
         return {}
     now = shanghai_now(naive=True)
     found: dict[str, Artifact] = {}
-    resolved_scoped_ids: list[str] | None = (
-        await load_scoped_artifact_ids(db, run) if isinstance(scoped_ids, _Unset) else scoped_ids
-    )
+    resolved_scoped_ids: list[str] | None = await load_scoped_artifact_ids(db, run) if isinstance(scoped_ids, _Unset) else scoped_ids
     if resolved_scoped_ids is not None:
         scoped_allowed = [aid for aid in unique_ids if aid in set(resolved_scoped_ids)]
         if scoped_allowed:
-            scoped_rows = (
-                await db.scalars(
-                    select(Artifact).where(
-                        Artifact.id.in_(scoped_allowed),
-                        Artifact.state == ArtifactState.READY,
-                        Artifact.status == 1,
-                        Artifact.is_deleted == 0,
-                        Artifact.byte_size <= max_bytes,
-                        or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
-                    )
-                )
-            ).all()
-            for item in scoped_rows:
+            scoped_conds: list = [Artifact.id.in_(scoped_allowed), Artifact.byte_size <= max_bytes, *_ready_artifact_conds(now)]
+            if media_types is not None:
+                scoped_conds.append(Artifact.media_type.in_(media_types))
+            for item in (await db.scalars(select(Artifact).where(*scoped_conds))).all():
                 found[item.id] = item
-    common = [
+    common: list = [
         Artifact.id.in_(unique_ids),
         Artifact.owner_id == owner_id,
         Artifact.status == 1,
@@ -405,6 +335,8 @@ async def _find_readable_session_files_batch(
         Artifact.byte_size <= max_bytes,
         or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
     ]
+    if media_types is not None:
+        common.append(Artifact.media_type.in_(media_types))
     generated_rows = (
         await db.execute(
             select(Artifact, AgentRun)
@@ -427,31 +359,15 @@ async def _find_readable_session_files_batch(
             .join(AgentMessageAttachment, AgentMessageAttachment.artifact_id == Artifact.id)
             .join(AgentRunMessage, AgentRunMessage.id == AgentMessageAttachment.message_id)
             .join(AgentRun, AgentRun.id == AgentRunMessage.run_id)
-            .where(
-                *common,
-                scope,
-                Artifact.source == ArtifactOrigin.UPLOAD,
-                Artifact.state == ArtifactState.READY,
-                AgentRun.owner_id == owner_id,
-            )
+            .where(*common, scope, Artifact.source == ArtifactOrigin.UPLOAD, Artifact.state == ArtifactState.READY, AgentRun.owner_id == owner_id)
         )
     ).all()
-
     runs_by_id: dict[str, AgentRun] = {}
-    for _, owner_run in generated_rows:
-        runs_by_id.setdefault(owner_run.id, owner_run)
-    for _, owner_run in upload_rows:
+    for _, owner_run in (*generated_rows, *upload_rows):
         runs_by_id.setdefault(owner_run.id, owner_run)
     visible_runs = await _visible_run_ids(db, runs_by_id)
-
     visible_generated = [item for item, owner_run in generated_rows if owner_run.id in visible_runs]
-    allowed_generated_ids = await filter_accessible_artifacts(
-        db,
-        owner_id,
-        visible_generated,
-        check_run=False,
-        check_validity=False,
-    )
+    allowed_generated_ids = await filter_accessible_artifacts(db, owner_id, visible_generated, check_run=False, check_validity=False)
     for item in visible_generated:
         if item.id in allowed_generated_ids:
             found[item.id] = item
@@ -501,50 +417,30 @@ async def _load_run_current_uploads(
     now: datetime,
 ) -> list[Artifact]:
     """加载本轮对话消息直接附加的有效 READY 必挂附件（按消息附件位置排序去重）。"""
-    if run.space_id is not None:
-        raw_attached = (
+    conds: list = [
+        AgentRunMessage.run_id == run.id,
+        Artifact.byte_size <= max_input_bytes,
+        *_ready_artifact_conds(now),
+    ]
+    if run.space_id is None:
+        conds.append(Artifact.owner_id == run.owner_id)
+    raw_attached = list(
+        (
             await db.scalars(
                 select(Artifact)
                 .join(AgentMessageAttachment, AgentMessageAttachment.artifact_id == Artifact.id)
                 .join(AgentRunMessage, AgentRunMessage.id == AgentMessageAttachment.message_id)
-                .where(
-                    AgentRunMessage.run_id == run.id,
-                    Artifact.state == ArtifactState.READY,
-                    Artifact.status == 1,
-                    Artifact.is_deleted == 0,
-                    Artifact.byte_size <= max_input_bytes,
-                )
+                .where(*conds)
                 .order_by(AgentMessageAttachment.position),
             )
         ).all()
-        allowed_attached = await filter_accessible_artifacts(
-            db, run.owner_id, raw_attached, check_run=False, check_validity=True
-        )
-        current_uploads = [item for item in raw_attached if item.id in allowed_attached]
-    else:
-        current_uploads = list(
-            (
-                await db.scalars(
-                    select(Artifact)
-                    .join(AgentMessageAttachment, AgentMessageAttachment.artifact_id == Artifact.id)
-                    .join(AgentRunMessage, AgentRunMessage.id == AgentMessageAttachment.message_id)
-                    .where(
-                        AgentRunMessage.run_id == run.id,
-                        Artifact.owner_id == run.owner_id,
-                        Artifact.state == ArtifactState.READY,
-                        Artifact.status == 1,
-                        Artifact.is_deleted == 0,
-                        Artifact.byte_size <= max_input_bytes,
-                    )
-                    .order_by(AgentMessageAttachment.position),
-                )
-            ).all()
-        )
+    )
+    if run.space_id is not None and raw_attached:
+        allowed_attached = await filter_accessible_artifacts(db, run.owner_id, raw_attached, check_run=False, check_validity=True)
+        raw_attached = [item for item in raw_attached if item.id in allowed_attached]
     deduped: list[Artifact] = []
     seen_ids: set[str] = set()
-    for item in current_uploads:
-        if item.expires_at is not None and item.expires_at <= now:
-            continue
+    for item in raw_attached:
         if item.id not in seen_ids:
             seen_ids.add(item.id)
             deduped.append(item)
@@ -614,11 +510,7 @@ async def resolve_sandbox_input_artifacts(
 
         if batch_lookup_ids:
             missing_ids = [rid for rid in batch_lookup_ids if rid not in readable_batch]
-            missing_by_id = (
-                {art.id: art for art in (await db.scalars(select(Artifact).where(Artifact.id.in_(missing_ids)))).all()}
-                if missing_ids
-                else {}
-            )
+            missing_by_id = {art.id: art for art in (await db.scalars(select(Artifact).where(Artifact.id.in_(missing_ids)))).all()} if missing_ids else {}
             for requested_id in batch_lookup_ids:
                 if requested_id in seen_ids:
                     continue
@@ -711,16 +603,5 @@ async def load_ready_artifact_ids_set(db: AsyncSession, artifact_ids: Sequence[s
     unique_ids = list(dict.fromkeys(aid for aid in artifact_ids if isinstance(aid, str) and aid))
     if not unique_ids:
         return set()
-    now = shanghai_now(naive=True)
-    rows = (
-        await db.scalars(
-            select(Artifact.id).where(
-                Artifact.id.in_(unique_ids),
-                Artifact.state == ArtifactState.READY,
-                Artifact.status == 1,
-                Artifact.is_deleted == 0,
-                or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
-            )
-        )
-    ).all()
+    rows = (await db.scalars(select(Artifact.id).where(Artifact.id.in_(unique_ids), *_ready_artifact_conds(shanghai_now(naive=True))))).all()
     return {str(aid) for aid in rows}

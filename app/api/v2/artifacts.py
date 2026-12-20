@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""私有文件上传、查询、下载、通用文本切片与删除路由（v2）。"""
+"""私有文件上传、查询、下载与删除路由（v2）。"""
 
 from urllib.parse import quote
 
@@ -12,7 +12,7 @@ from app.core.enums.artifact import ArtifactOrigin
 from app.core.security import get_current_user
 from app.db.session import get_db_session
 from app.models.auth import Admin
-from app.schemas.artifact import ArtifactOut, ArtifactPageOut, ArtifactSliceOut, ArtifactUploadInitIn, ArtifactUploadInitOut
+from app.schemas.artifact import ArtifactOut, ArtifactPageOut, ArtifactUploadInitIn, ArtifactUploadInitOut
 from app.services.artifacts.codecs import SAFE_INLINE_MEDIA_TYPES
 from app.services.artifacts.store import (
     complete_artifact_upload,
@@ -21,7 +21,6 @@ from app.services.artifacts.store import (
     list_user_artifacts,
     open_owned_artifact_download,
     read_artifact_detail,
-    read_artifact_slice,
 )
 
 router = APIRouter(prefix="/artifacts", tags=["artifacts"])
@@ -100,9 +99,7 @@ async def download_artifact_route(
         if_none_match=request.headers.get("if-none-match"),
         settings=get_config().to_artifact_settings(),
     )
-    effective_disposition = (
-        "inline" if (disposition == "inline" and result.artifact.media_type in SAFE_INLINE_MEDIA_TYPES) else "attachment"
-    )
+    effective_disposition = "inline" if (disposition == "inline" and result.artifact.media_type in SAFE_INLINE_MEDIA_TYPES) else "attachment"
     headers = {
         "Content-Disposition": f"{effective_disposition}; filename*=utf-8''{quote(result.artifact.filename)}",
         "X-Content-Type-Options": "nosniff",
@@ -121,29 +118,6 @@ async def download_artifact_route(
         headers["Content-Range"] = f"bytes {stream.range_start}-{stream.range_end}/{stream.total_size}"
         status_code = 206
     return StreamingResponse(stream.chunks, status_code=status_code, media_type=result.artifact.media_type, headers=headers)
-
-
-@router.get("/{artifact_id}/slices", response_model=ArtifactSliceOut, summary="通用分段切片读取 UTF-8 文本或 JSON 文件")
-async def read_artifact_slice_route(
-    artifact_id: str,
-    response: Response,
-    offset: int = Query(default=0, ge=0, description="Unicode 字符起始偏移"),
-    limit: int = Query(default=16384, ge=1, le=65536, description="单次返回最大字符数"),
-    expected_sha256: str | None = Query(default=None, min_length=64, max_length=64, description="可选的文件 SHA-256 校验值"),
-    actor: Admin = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db_session),
-) -> ArtifactSliceOut:
-    raw = await read_artifact_slice(
-        db,
-        artifact_id,
-        actor.id,
-        offset=offset,
-        limit=limit,
-        expected_sha256=expected_sha256,
-        settings=get_config().to_artifact_settings(),
-    )
-    response.headers["Cache-Control"] = "private, no-store"
-    return ArtifactSliceOut.model_validate(raw)
 
 
 @router.post("/{artifact_id}/delete", status_code=204, response_class=Response, summary="删除私有文件")

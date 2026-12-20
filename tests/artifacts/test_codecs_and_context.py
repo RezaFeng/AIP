@@ -28,12 +28,12 @@ from app.services.artifacts.blob import write_bytes_blob
 from app.services.artifacts.codecs import (
     _HOST_XML_PART_MAX_BYTES,
     DOCX_MEDIA_TYPE,
+    PPTX_MEDIA_TYPE,
     XLSX_MEDIA_TYPE,
     ArtifactValidationError,
     extract_document,
     extract_document_async,
     normalize_image_for_vision,
-    parse_pptx_slides,
     register_document_ocr_hook,
     validate_file,
 )
@@ -177,7 +177,7 @@ async def test_derived_l1_l2_cache_avoids_reparsing_and_detects_same_length_tamp
     monkeypatch: pytest.MonkeyPatch,
     fake_s3: InMemoryS3Client,
 ) -> None:
-    """验证跨进程 L1/L2 S3 派生缓存避免重复解析 DOCX，且对同长度覆写篡改 100% 检出。"""
+    """验证进程内 L1 派生缓存避免重复解析与双倍 S3 GET（S3 L2 已移除），且对同长度覆写篡改 100% 检出。"""
     clear_derived_l1_cache()
     settings = ArtifactStorageSettings()
     docx_bytes = build_docx_bytes("# 架构设计\n缓存复用验证正文")
@@ -193,7 +193,16 @@ async def test_derived_l1_l2_cache_avoids_reparsing_and_detects_same_length_tamp
         parse_calls += 1
         return await original_extract(*args, **kwargs)
 
+    get_calls = 0
+    original_get = fake_s3.get_object
+
+    def counted_get(*args, **kwargs):
+        nonlocal get_calls
+        get_calls += 1
+        return original_get(*args, **kwargs)
+
     monkeypatch.setattr(derived_module, "extract_document_async", counted_extract)
+    monkeypatch.setattr(fake_s3, "get_object", counted_get)
 
     doc1 = await get_or_extract_document(
         key,
@@ -203,7 +212,8 @@ async def test_derived_l1_l2_cache_avoids_reparsing_and_detects_same_length_tamp
         max_bytes=1024 * 1024,
         settings=settings,
     )
-    assert "缓存复用验证正文" in doc1.text and parse_calls == 1
+    assert "缓存复用验证正文" in doc1.text and parse_calls == 1 and get_calls == 1
+    assert not any("/derived/" in k for k in fake_s3.objects(settings.s3_bucket))
 
     doc2 = await get_or_extract_document(
         key,
@@ -213,7 +223,7 @@ async def test_derived_l1_l2_cache_avoids_reparsing_and_detects_same_length_tamp
         max_bytes=1024 * 1024,
         settings=settings,
     )
-    assert doc2.text == doc1.text and parse_calls == 1
+    assert doc2.text == doc1.text and parse_calls == 1 and get_calls == 1
 
     clear_derived_l1_cache()
     doc3 = await get_or_extract_document(
@@ -224,7 +234,7 @@ async def test_derived_l1_l2_cache_avoids_reparsing_and_detects_same_length_tamp
         max_bytes=1024 * 1024,
         settings=settings,
     )
-    assert doc3.text == doc1.text and parse_calls == 1
+    assert doc3.text == doc1.text and parse_calls == 2 and get_calls == 2
 
     tampered = b"!" * len(docx_bytes)
     fake_s3.overwrite_bytes(settings.s3_bucket, f"{settings.s3_prefix}{key}", tampered)
@@ -493,7 +503,7 @@ def test_pptx_host_parser_ignores_large_media_and_bounds_single_slide_xml() -> N
         for item in src.infolist():
             dst.writestr(item, src.read(item.filename))
         dst.writestr("ppt/media/large_video.bin", b"\x00" * (36 * 1024 * 1024))
-    parsed = parse_pptx_slides(media_buf.getvalue())
+    parsed = extract_document(media_buf.getvalue(), PPTX_MEDIA_TYPE, max_bytes=1024 * 1024)
     assert "核心结论" in parsed.text
 
     bomb_buf = io.BytesIO()
@@ -505,8 +515,8 @@ def test_pptx_host_parser_ignores_large_media_and_bounds_single_slide_xml() -> N
                 dst.writestr(item.filename, b" " * (_HOST_XML_PART_MAX_BYTES + 1024))
             else:
                 dst.writestr(item, src.read(item.filename))
-    with pytest.raises(ArtifactValidationError, match="安全读取限制"):
-        parse_pptx_slides(bomb_buf.getvalue())
+    with pytest.raises(ArtifactValidationError, match="安全限制"):
+        extract_document(bomb_buf.getvalue(), PPTX_MEDIA_TYPE, max_bytes=1024 * 1024)
 
 
 @pytest.mark.anyio
