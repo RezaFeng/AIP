@@ -57,6 +57,10 @@ export const YPointUserMessage = memo(function YPointUserMessage() {
   const content = turn?.question.content ?? '';
   const isLongDelegation = isDelegation && (content.length > 180 || content.split('\n').length > 4);
 
+  if (turn?.question.triggerSource === 'reactive_wakeup') {
+    return null;
+  }
+
   if (isHandoff) {
     const fromName = turn?.question.handoffFromAgentName || '前置 AI员工';
     const toSuffix = turn?.reply.agentName ? `至 ${turn.reply.agentName}` : '';

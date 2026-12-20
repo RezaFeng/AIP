@@ -16,6 +16,7 @@ import type {
   SubagentRunSummary,
   SubagentThreadTurn,
   TaskListSnapshot,
+  TriggerSource,
   WorkspaceMode,
 } from '@/api/chat';
 
@@ -165,6 +166,8 @@ export interface Question {
   createTime: string;
   /** 子智能体线程内由主控委派发起的首轮指令。 */
   delegation?: boolean;
+  /** 消息所属运行的触发来源。 */
+  triggerSource?: TriggerSource | null;
   /** 触发本轮受控转交的来源运行 ID。 */
   handoffFromRunId?: string | null;
   /** 发起本轮受控转交的来源 AI员工名称。 */
@@ -327,13 +330,15 @@ export function buildTurnsFromMessages(items: SessionMessage[]): Turn[] {
       );
       turns.push({
         runId,
-        rewindable: Boolean(msg.run_id) && !msg.inherited,
+        rewindable:
+          Boolean(msg.run_id) && !msg.inherited && msg.trigger_source !== 'reactive_wakeup',
         question: {
           id: msg.id,
           content: msg.content,
           attachments: (msg.attachments ?? []).map(fileRefOf),
           mentionedAgents: msg.mentioned_agents ?? [],
           createTime: msg.created_at ?? '',
+          triggerSource: msg.trigger_source ?? null,
           handoffFromRunId: msg.handoff_from_run_id ?? null,
           handoffFromAgentName: msg.handoff_from_agent_name ?? null,
           handoffReason: msg.handoff_reason ?? null,

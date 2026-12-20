@@ -12670,6 +12670,13 @@ export interface components {
              */
             inherited: boolean;
             /**
+             * @description 消息所属运行的触发来源（如 user / reactive_wakeup / handoff）；历史继承消息可能为空
+             * @example user
+             * @example reactive_wakeup
+             * @example null
+             */
+            trigger_source?: components["schemas"]["RunTriggerSource"] | null;
+            /**
              * Agent Id
              * @description 该消息所属运行实际执行的智能体 ID
              * @example 2
@@ -16259,6 +16266,12 @@ export interface components {
          * @enum {string}
          */
         TaskItemStatus: "pending" | "in_progress" | "completed" | "failed" | "skipped" | "cancelled";
+        /**
+         * TaskLifecycleStatus
+         * @description 长期任务生命周期状态单一真相枚举（供任务档案与 DTO 共同派生）。
+         * @enum {string}
+         */
+        TaskLifecycleStatus: "active" | "paused" | "completed" | "cancelled" | "failed" | "archived";
         /** TaskListItemOut */
         TaskListItemOut: {
             /**
@@ -16336,13 +16349,12 @@ export interface components {
              */
             task_id?: string | null;
             /**
-             * Task Status
              * @description 长期任务生命周期状态（active|paused|completed|cancelled|failed|archived）
              * @example active
              * @example cancelled
              * @example null
              */
-            task_status?: ("active" | "paused" | "completed" | "cancelled" | "failed" | "archived") | null;
+            task_status?: components["schemas"]["TaskLifecycleStatus"] | null;
             /**
              * Items
              * @description 有序任务项列表
