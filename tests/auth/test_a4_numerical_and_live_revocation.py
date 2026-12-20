@@ -18,7 +18,8 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from app.core.concurrency import RootUsageBudgetTracker
+from app.core.concurrency import RootBudgetSnapshot
+from app.services.runtime.attempts import load_root_budget_tracker
 from app.core.context_budget import (
     DEFAULT_COMPACTION_POLICY,
     DEFAULT_CONTEXT_WINDOW,
@@ -45,7 +46,7 @@ from app.models.auth import Admin
 from app.models.base import shanghai_now
 from app.models.governance import ResourceGrant
 from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionTool, McpUserCredential, RunMcpTool
-from app.models.run import AgentRun, AgentRunEvent
+from app.models.run import AgentRunEvent
 from app.models.session import AgentSession
 from app.models.tenant import Tenant, TenantMember
 from app.services.artifacts import store as artifact_store
@@ -756,9 +757,8 @@ async def test_mcp_disabled_user_credential_never_leaks_and_blocks_before_dispat
             assert remote_called is False
 
             async with sessions() as db:
-                refreshed = await db.get(AgentRun, claimed.id)
-                assert refreshed is not None
-                tracker = RootUsageBudgetTracker.from_dict(refreshed.root_budget_state)
+                tracker = await load_root_budget_tracker(db, run_id=claimed.id)
+                assert tracker is not None
                 assert tracker.committed_and_reserved == 0
     finally:
         await engine.dispose()
@@ -1116,8 +1116,8 @@ def test_numerical_governance_ssot_invariants() -> None:
     assert MAX_PROTOCOL_INPUT_CHARS == 256_000
     assert RunRuntimeSettings().default_root_max_total_actions is None
     assert RunRuntimeSettings().root_max_total_actions is None
-    assert RootUsageBudgetTracker().max_total_actions is None
-    assert RootUsageBudgetTracker().remaining is None
+    assert RootBudgetSnapshot().max_total_actions is None
+    assert RootBudgetSnapshot().remaining is None
 
     # CompactionPolicy 比例与小窗口自适应（4K 窗口不得被 16K/50K 绝对阈值锁死）
     policy = DEFAULT_COMPACTION_POLICY

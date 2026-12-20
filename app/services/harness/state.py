@@ -41,9 +41,6 @@ CANCELLED_CONTEXT_NOTE = (
 )
 _INTERRUPTED_TOOL_NOTE = "[该工具调用因上一轮运行中止未完成执行；请先核实沙箱或外部状态后再决定后续操作。]"
 _STATE_KEYS = ("active_skill_state", "completion_guard_retries", "liveness_state", "unconfirmed_writes")
-_IMAGE_URL_TOKENS = 1024
-_MESSAGE_FRAMING_TOKENS = 8
-_SERIALIZATION_PER_MSG_TOKENS = 6
 
 
 class ModelExecutionTimeout(TimeoutError):

@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import replace
 import time
@@ -128,8 +128,18 @@ def extract_response_total_tokens(usage_obj: Any) -> int:
     return int(getattr(usage_obj, "input_tokens", 0) or 0) + int(getattr(usage_obj, "output_tokens", 0) or 0)
 
 
+async def _run_cancellation_safe(coro: Coroutine[Any, Any, Any]) -> None:
+    """在 CancelledError/超时清理路径上使用独立受保护任务提交预算留痕，防止二次取消导致预留泄漏。"""
+    task = asyncio.create_task(coro)
+    try:
+        await asyncio.shield(task)
+    except asyncio.CancelledError:
+        with suppress(Exception):
+            await task
+
+
 class WireBudgetEnforcingModel(WrapperModel):
-    """在所有内置能力（含压缩）执行完毕后的真实发包边界，执行 L0-L5 装配、input+output 根预算预留与出站 max_tokens 封顶。"""
+    """在所有内置能力（含压缩）执行完毕后的真实发包边界，执行 L0-L5 装配、预算预留、max_tokens 封顶与三态计费。"""
 
     def __init__(
         self,
@@ -140,6 +150,8 @@ class WireBudgetEnforcingModel(WrapperModel):
         on_before_request: Callable[[int, int | None], Awaitable[tuple[str | None, int | None]]] | None = None,
         on_after_request: Callable[[str, int], Awaitable[None]] | None = None,
         on_request_failed: Callable[[str], Awaitable[None]] | None = None,
+        on_stream_interrupted_unknown: Callable[[str, int, int], Awaitable[None]] | None = None,
+        estimate_partial_output_tokens: Callable[[StreamedResponse | None], int] | None = None,
     ) -> None:
         super().__init__(wrapped)
         self._assemble_wire = assemble_wire
@@ -147,13 +159,31 @@ class WireBudgetEnforcingModel(WrapperModel):
         self._on_before_request = on_before_request
         self._on_after_request = on_after_request
         self._on_request_failed = on_request_failed
+        self._on_stream_interrupted_unknown = on_stream_interrupted_unknown
+        self._estimate_partial_output_tokens = estimate_partial_output_tokens
+
+    @staticmethod
+    def _extract_stream_usage_tokens(stream_ref: StreamedResponse | None) -> int:
+        if stream_ref is None:
+            return 0
+        usage_obj: Any = None
+        get_fn = getattr(stream_ref, "get", None)
+        if callable(get_fn):
+            with suppress(Exception):
+                final_resp = get_fn()
+                usage_obj = getattr(final_resp, "usage", None)
+        if usage_obj is None:
+            usage_fn = getattr(stream_ref, "usage", None)
+            with suppress(Exception):
+                usage_obj = usage_fn() if callable(usage_fn) else usage_fn
+        return extract_response_total_tokens(usage_obj)
 
     async def _enforce(
         self,
         messages: list[ModelMessage],
         model_settings: ModelSettings | None,
         model_request_parameters: ModelRequestParameters,
-    ) -> tuple[list[ModelMessage], ModelSettings | None, str | None]:
+    ) -> tuple[list[ModelMessage], ModelSettings | None, str | None, int]:
         wire_messages = await self._assemble_wire(messages)
         estimated_input = (
             max(0, int(self._estimate_input_tokens(wire_messages, model_request_parameters)))
@@ -175,7 +205,15 @@ class WireBudgetEnforcingModel(WrapperModel):
                 min(requested_max_output, clamped_max_output) if requested_max_output is not None else clamped_max_output
             )
             effective_settings = cast(ModelSettings, merged)
-        return wire_messages, effective_settings, op_id
+        return wire_messages, effective_settings, op_id, estimated_input
+
+    async def _invoke_stream_unknown(self, op_id: str, estimated_input: int, conservative_tokens: int) -> None:
+        if self._on_stream_interrupted_unknown is not None:
+            await self._on_stream_interrupted_unknown(op_id, estimated_input, conservative_tokens)
+
+    async def _invoke_request_failed(self, op_id: str) -> None:
+        if self._on_request_failed is not None:
+            await self._on_request_failed(op_id)
 
     async def request(
         self,
@@ -183,12 +221,21 @@ class WireBudgetEnforcingModel(WrapperModel):
         model_settings: ModelSettings | None,
         model_request_parameters: ModelRequestParameters,
     ) -> ModelResponse:
-        wire_messages, effective_settings, op_id = await self._enforce(messages, model_settings, model_request_parameters)
+        wire_messages, effective_settings, op_id, estimated_input = await self._enforce(
+            messages, model_settings, model_request_parameters
+        )
         try:
             response = await self.wrapped.request(wire_messages, effective_settings, model_request_parameters)
+        except (TimeoutError, asyncio.CancelledError):
+            if op_id is not None:
+                if self._on_stream_interrupted_unknown is not None:
+                    await _run_cancellation_safe(self._invoke_stream_unknown(op_id, estimated_input, estimated_input))
+                elif self._on_request_failed is not None:
+                    await _run_cancellation_safe(self._invoke_request_failed(op_id))
+            raise
         except BaseException:
             if op_id is not None and self._on_request_failed is not None:
-                await self._on_request_failed(op_id)
+                await _run_cancellation_safe(self._invoke_request_failed(op_id))
             raise
         if op_id is not None and self._on_after_request is not None:
             await self._on_after_request(op_id, extract_response_total_tokens(getattr(response, "usage", None)))
@@ -202,33 +249,39 @@ class WireBudgetEnforcingModel(WrapperModel):
         model_request_parameters: ModelRequestParameters,
         run_context: Any = None,
     ) -> AsyncGenerator[StreamedResponse, None]:
-        wire_messages, effective_settings, op_id = await self._enforce(messages, model_settings, model_request_parameters)
+        wire_messages, effective_settings, op_id, estimated_input = await self._enforce(
+            messages, model_settings, model_request_parameters
+        )
         stream_ref: StreamedResponse | None = None
+        stream_opened = False
         failed = False
         try:
             async with self.wrapped.request_stream(
                 wire_messages, effective_settings, model_request_parameters, run_context
             ) as stream:
                 stream_ref = stream
+                stream_opened = True
                 yield stream
         except BaseException:
             failed = True
-            if op_id is not None and self._on_request_failed is not None:
-                await self._on_request_failed(op_id)
+            if op_id is not None:
+                if stream_opened and self._on_stream_interrupted_unknown is not None:
+                    reported_tokens = self._extract_stream_usage_tokens(stream_ref)
+                    partial_out = (
+                        self._estimate_partial_output_tokens(stream_ref)
+                        if self._estimate_partial_output_tokens is not None
+                        else 0
+                    )
+                    conservative_tokens = max(reported_tokens, estimated_input + partial_out)
+                    await _run_cancellation_safe(
+                        self._invoke_stream_unknown(op_id, estimated_input, conservative_tokens)
+                    )
+                elif self._on_request_failed is not None:
+                    await _run_cancellation_safe(self._invoke_request_failed(op_id))
             raise
         finally:
             if not failed and op_id is not None and self._on_after_request is not None:
-                usage_obj: Any = None
-                if stream_ref is not None:
-                    get_fn = getattr(stream_ref, "get", None)
-                    if callable(get_fn):
-                        with suppress(Exception):
-                            final_resp = get_fn()
-                            usage_obj = getattr(final_resp, "usage", None)
-                    if usage_obj is None:
-                        usage_fn = getattr(stream_ref, "usage", None)
-                        usage_obj = usage_fn() if callable(usage_fn) else usage_fn
-                await self._on_after_request(op_id, extract_response_total_tokens(usage_obj))
+                await self._on_after_request(op_id, self._extract_stream_usage_tokens(stream_ref))
 
 
 class AgentDriver:

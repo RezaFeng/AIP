@@ -6,7 +6,6 @@ from ag_ui.core import EventType
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.concurrency import RootUsageBudgetTracker
 from app.core.custom_exception import CustomException
 from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelThinkingMode
@@ -31,7 +30,7 @@ from app.services.auth.authorization import (
     resolve_live_artifact_publish_policy,
     resolve_run_policy_facts,
 )
-from app.services.runtime.attempts import load_active_spilled_unknown_model_ops
+from app.services.runtime.attempts import load_root_budget_tracker
 from app.services.runtime.contracts import evaluate_run_access
 from app.services.runtime.lifecycle import (
     TERMINAL_STATES,
@@ -571,11 +570,6 @@ async def load_run_ops_diagnostics(
         ).all()
     )
     last_snap = snapshots[-1] if snapshots else None
-    tracker = (
-        RootUsageBudgetTracker.from_dict(root_run.root_budget_state)
-        if isinstance(root_run.root_budget_state, dict)
-        else None
-    )
     completed_task_items = [
         {
             "id": item.get("id"),
@@ -590,7 +584,7 @@ async def load_run_ops_diagnostics(
         "committed_step_count": len(snapshots),
         "last_committed_step_index": int(last_snap.step_index) if last_snap is not None else 0,
         "checkpoint_id": target_run.checkpoint_id,
-        "settled_steps": int(tracker.settled_steps) if tracker is not None else 0,
+        "settled_steps": int(root_run.root_settled_steps or 0),
         "completed_task_items": completed_task_items,
         "step_indices": [int(snap.step_index) for snap in snapshots],
     }
@@ -623,31 +617,8 @@ async def load_run_ops_diagnostics(
         for act in all_actions
         if act.state == ToolActionState.UNKNOWN.value
     ]
-    unknown_model_calls: list[dict[str, Any]] = []
-    if tracker is not None:
-        hot_unknown_view = list(tracker.unknown_model_ops_audit_view)
-        if tracker.spilled_unknown_model_ops_count > 0:
-            cold_unknown_map = await load_active_spilled_unknown_model_ops(
-                db,
-                tenant_id=int(root_run.tenant_id),
-                root_id=root_run.id,
-                tracker=tracker,
-                exclude_hot_op_ids=set(tracker.unknown_model_ops),
-            )
-            for op_id, item in cold_unknown_map.items():
-                unknown_model_calls.append(
-                    {
-                        "op_id": str(op_id),
-                        "calls": max(0, int(item.get("calls") or 0)),
-                        "reserved_tokens": max(0, int(item.get("reserved_tokens") or 0)),
-                        "role": str(item.get("role") or "primary"),
-                        "disposition": str(item.get("disposition") or "stream_interrupted_unknown"),
-                        "run_id": item.get("run_id"),
-                        "updated_at": item.get("updated_at"),
-                        "storage_tier": "cold",
-                    }
-                )
-        unknown_model_calls.extend(hot_unknown_view)
+    tracker = await load_root_budget_tracker(db, run_id=root_run.id)
+    unknown_model_calls: list[dict[str, Any]] = list(tracker.unknown_model_ops_audit_view) if tracker is not None else []
     unknown_operations = {
         "tool_actions": unknown_tool_actions,
         "model_calls": unknown_model_calls,

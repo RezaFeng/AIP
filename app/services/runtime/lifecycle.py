@@ -16,11 +16,6 @@ from sqlalchemy import and_, exists, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import ColumnElement
 
-from app.core.concurrency import (
-    ACTION_LIMIT_SOURCE_EXPLICIT,
-    ACTION_LIMIT_SOURCE_UNLIMITED,
-    RootUsageBudgetTracker,
-)
 from app.core.settings import MAX_ROOT_TOTAL_ACTIONS_UPPER_BOUND
 from app.core.context_budget import MAX_RUN_INPUT_CHARS
 from app.core.enums.agent import AgentWorkspaceMode
@@ -390,19 +385,7 @@ async def create_run(
         if root_max_pending_unknown_model_ops is not None
         else max(1, int(effective_run_settings.max_pending_unknown_model_ops))
     )
-    initial_root_budget_state: dict[str, Any] | None = None
-    if parent_run_id is None:
-        initial_root_budget_state = RootUsageBudgetTracker(
-            max_total_actions=eff_root_actions,
-            max_total_actions_source=(
-                ACTION_LIMIT_SOURCE_EXPLICIT
-                if eff_root_actions is not None
-                else ACTION_LIMIT_SOURCE_UNLIMITED
-            ),
-            max_model_calls=max(1, int(eff_root_model_calls)) if eff_root_model_calls is not None else None,
-            max_total_tokens=max(1, int(eff_root_tokens)) if eff_root_tokens is not None else None,
-            max_pending_unknown_model_ops=eff_root_max_pending_unknown,
-        ).to_dict()
+    is_root = parent_run_id is None
     run = AgentRun(
         id=str(uuid4()),
         owner_id=owner_id,
@@ -451,7 +434,10 @@ async def create_run(
         cancel_epoch=max(0, int(cancel_epoch)),
         delivery_target_session_id=(delivery_target_session_id or None),
         wait_dependency_ids=[str(dep).strip() for dep in (wait_dependency_ids or ()) if str(dep).strip()],
-        root_budget_state=initial_root_budget_state,
+        root_max_total_actions=(eff_root_actions if is_root else None),
+        root_max_model_calls=(max(1, int(eff_root_model_calls)) if is_root and eff_root_model_calls is not None else None),
+        root_max_total_tokens=(max(1, int(eff_root_tokens)) if is_root and eff_root_tokens is not None else None),
+        root_max_pending_unknown_model_ops=(eff_root_max_pending_unknown if is_root else None),
     )
     run.active_thread_id = None if allow_thread_queue else run.thread_id
     db.add(run)

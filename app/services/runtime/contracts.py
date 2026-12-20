@@ -103,11 +103,8 @@ def decode_step_cursor_payload(
     *,
     node_name: str | None = None,
     pending_interrupt_json: Mapping[str, Any] | None = None,
-    legacy_has_trailing_tool_calls: bool = False,
 ) -> StepCursor:
-    """单一游标解码器（纯函数）：存在 cursor 时严格校验版本（未知版本失败关闭）；
-    缺失 cursor 时仅保留单向历史读取兼容。
-    """
+    """单一游标解码器（纯函数）：存在 cursor 时严格校验版本（未知版本失败关闭）；缺失 cursor 时按节点名映射。"""
     state_map = raw_state if isinstance(raw_state, Mapping) else {}
     if "cursor" in state_map and state_map["cursor"] is not None:
         raw_cursor = state_map["cursor"]
@@ -127,8 +124,6 @@ def decode_step_cursor_payload(
     if node_name == "interrupted":
         return StepCursor(phase=CursorPhase.TERMINAL, completion_guard_retries=guard_retries)
     if node_name == "model":
-        if legacy_has_trailing_tool_calls:
-            return StepCursor(phase=CursorPhase.TOOL_PLANNED, completion_guard_retries=guard_retries)
         return StepCursor(phase=CursorPhase.CANDIDATE_OUTPUT, completion_guard_retries=guard_retries, guard_checked=False)
     return StepCursor(phase=CursorPhase.BEFORE_MODEL, completion_guard_retries=guard_retries)
 

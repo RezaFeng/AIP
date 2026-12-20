@@ -54,10 +54,7 @@ from app.services.auth.authorization import (
     build_auth_denial_json,
     resolve_run_policy_facts,
 )
-from app.services.harness.state import (
-    HarnessState,
-    strip_unclosed_trailing_tool_calls,
-)
+from app.services.harness.state import HarnessState
 from app.services.runtime.attempts import (
     FAILOVER_REQUEUE_REASON,
     TERMINAL_STATES,
@@ -1056,80 +1053,7 @@ async def _recover_planned_tool_step(
                 if rep is not None and rep.run_id == ctx.run_id and int(rep.tenant_id) == ctx.attempt.tenant_id:
                     replacement_actions[act.id] = rep
 
-    # 2) 无操作台账（升级前历史快照或纯只读无追踪批次）沿用保守兜底，确保向前向后兼容
-    if not step_actions:
-        if decoded_cursor.pending_tool_calls:
-            has_unsafe_write = any(bool(item.get("unsafe_write", True)) for item in decoded_cursor.pending_tool_calls)
-        else:
-            has_unsafe_write = False
-            for tc in last_resp.tool_calls:
-                resolved_name = tool_aliases.get(tc.tool_name, tc.tool_name)
-                spec = tool_specs.get(resolved_name) or tool_specs.get(tc.tool_name)
-                if spec is None or spec.effect == ToolEffect.WRITE or spec.recovery == RecoveryPolicy.MANUAL:
-                    has_unsafe_write = True
-                    break
-        if has_unsafe_write:
-            existing_unconfirmed = {
-                (str(e.get("call_id") or ""), str(e.get("name") or ""))
-                for e in state.unconfirmed_writes
-                if isinstance(e, Mapping)
-            }
-            cursor_pending_by_id = {
-                str(item.get("call_id") or ""): item
-                for item in decoded_cursor.pending_tool_calls
-                if isinstance(item, Mapping)
-            }
-            for tc in last_resp.tool_calls:
-                resolved_name = tool_aliases.get(tc.tool_name, tc.tool_name)
-                spec = tool_specs.get(resolved_name) or tool_specs.get(tc.tool_name)
-                planned_item = cursor_pending_by_id.get(tc.tool_call_id)
-                is_unsafe = (
-                    bool(planned_item.get("unsafe_write", True))
-                    if planned_item is not None
-                    else (spec is None or spec.effect == ToolEffect.WRITE or spec.recovery == RecoveryPolicy.MANUAL)
-                )
-                if is_unsafe:
-                    key = (tc.tool_call_id, resolved_name)
-                    if key not in existing_unconfirmed:
-                        existing_unconfirmed.add(key)
-                        state.unconfirmed_writes.append(
-                            {
-                                "call_id": tc.tool_call_id,
-                                "name": resolved_name,
-                                "args": tc.args_as_dict(),
-                            }
-                        )
-            state.messages.append(
-                ModelRequest(
-                    parts=[
-                        ToolReturnPart(
-                            tool_name=tc.tool_name or "unknown",
-                            content=_FAILOVER_WRITE_TOOL_NOTE,
-                            tool_call_id=tc.tool_call_id,
-                            outcome="failed",
-                            metadata={"is_error": True, "failover_recovery": True},
-                        )
-                        for tc in last_resp.tool_calls
-                    ]
-                )
-            )
-        else:
-            state.messages = strip_unclosed_trailing_tool_calls(state.messages)
-        if isinstance(ctx.run.task_list, dict):
-            for cap in ctx.resolved_toolset.capabilities:
-                if isinstance(cap, Planning) and isinstance(cap.store, RunPlanStore):
-                    cap.store.hydrate_snapshot(ctx.run.task_list)
-        ctx.active_state, ctx.last_checkpoint_id, ctx.last_step_index = state, base_snap.id, base_snap.step_index
-        return PreparedExecution(
-            state=state,
-            parent_checkpoint_id=base_snap.id,
-            step_index=base_snap.step_index,
-            resume_interrupt=None,
-            resumed_from_drain=True,
-            resumed_cursor=decoded_cursor,
-        )
-
-    # 3) 逐项按台账事实与 RecoveryPolicy 分类决策
+    # 2) 逐项按台账事实与 RecoveryPolicy 分类决策（未入台账的安全读重试，未确认写失败关闭）
     by_seq: dict[int, RunToolAction] = {int(a.step_seq): a for a in step_actions}
     by_call_id: dict[str, RunToolAction] = {a.tool_call_id: a for a in step_actions}
     resolved_parts: dict[str, ToolReturnPart] = {}
@@ -1162,6 +1086,15 @@ async def _recover_planned_tool_step(
             if is_safe_read:
                 retry_items.append((tc, spec, None, False))
             else:
+                existing_unconfirmed = {
+                    (str(e.get("call_id") or ""), str(e.get("name") or ""))
+                    for e in state.unconfirmed_writes
+                    if isinstance(e, Mapping)
+                }
+                if (tc.tool_call_id, resolved_name) not in existing_unconfirmed:
+                    state.unconfirmed_writes.append(
+                        {"call_id": tc.tool_call_id, "name": resolved_name, "args": tc.args_as_dict()}
+                    )
                 resolved_parts[tc.tool_call_id] = ToolReturnPart(
                     tool_name=tc.tool_name or "unknown",
                     content=_FAILOVER_WRITE_TOOL_NOTE,
@@ -1945,7 +1878,7 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
                     redis_enabled=ctx.settings.run.redis_enabled,
                 )
             try:
-                decode_step_cursor(drain_snap)
+                decoded_cursor = decode_step_cursor(drain_snap)
             except UnsupportedCursorVersionError:
                 return await finish_interrupted(
                     ctx.sessions,
@@ -1955,14 +1888,6 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
                     redis_enabled=ctx.settings.run.redis_enabled,
                 )
             drain_state = await load_harness_state(db, drain_snap)
-            decoded_cursor = decode_step_cursor(
-                drain_snap,
-                legacy_has_trailing_tool_calls=bool(
-                    drain_state.messages
-                    and isinstance(drain_state.messages[-1], ModelResponse)
-                    and drain_state.messages[-1].tool_calls
-                ),
-            )
         if drain_snap is not None and drain_state is not None:
             recovery_decision = decide_recovery(
                 ctx.run.state,

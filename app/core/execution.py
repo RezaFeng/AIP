@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import ColumnElement
 
-from app.core.concurrency import RootUsageBudgetTracker
+from app.core.concurrency import RootBudgetExceededError as RootBudgetExceededError, RootBudgetSnapshot
 from app.core.enums.run import RunState
 from app.core.registry import PluginSlot
 
@@ -42,14 +42,6 @@ class RunNotFoundError(Exception):
 
 class LeaseMonitorError(RuntimeError):
     """后台租约守护或心跳失联异常。"""
-
-
-class RootBudgetExceededError(RuntimeError):
-    """根任务累计动作或模型调用预算耗尽（跨子代理与重试不可重置）。"""
-
-    def __init__(self, message: str, *, budget_status: str = "exhausted") -> None:
-        super().__init__(message)
-        self.budget_status = budget_status
 
 
 def parse_shanghai_naive_datetime(raw: Any) -> datetime | None:
@@ -143,7 +135,7 @@ class ActionBudgetAuthorityPort(Protocol):
         units: int = 1,
         max_total_actions: int | None = None,
         locked_root: Any = None,
-    ) -> tuple[bool, RootUsageBudgetTracker]: ...
+    ) -> tuple[bool, RootBudgetSnapshot]: ...
 
     async def settle_root_budget_action(
         self,
@@ -153,7 +145,7 @@ class ActionBudgetAuthorityPort(Protocol):
         action_id: str,
         actual_units: int = 1,
         unknown: bool = False,
-    ) -> RootUsageBudgetTracker | None: ...
+    ) -> RootBudgetSnapshot | None: ...
 
     async def release_root_budget_action(
         self,
@@ -162,7 +154,7 @@ class ActionBudgetAuthorityPort(Protocol):
         run_id: str,
         action_id: str,
         locked_root: Any = None,
-    ) -> RootUsageBudgetTracker | None: ...
+    ) -> RootBudgetSnapshot | None: ...
 
 
 class RunEventSinkPort(Protocol):

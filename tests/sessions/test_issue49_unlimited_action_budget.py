@@ -8,15 +8,9 @@ from uuid import uuid4
 import pytest
 from pydantic import ValidationError
 from pydantic_ai.messages import ModelResponse, TextPart, ToolReturnPart
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from app.core.concurrency import (
-    ACTION_LIMIT_SOURCE_EXPLICIT,
-    ACTION_LIMIT_SOURCE_LEGACY_UNKNOWN,
-    ACTION_LIMIT_SOURCE_UNLIMITED,
-    RootUsageBudgetTracker,
-)
+from app.core.concurrency import RootBudgetSnapshot
 from app.core.config import BaseConfig
 from app.core.enums.common import UserRole
 from app.core.enums.run import RunExecutionMode, RunRuntimeFailureReason, RunState, RunTriggerSource, ToolActionState
@@ -24,7 +18,7 @@ from app.core.execution import RootBudgetExceededError
 from app.core.settings import AppSettings, RunRuntimeSettings
 from app.core.tenant import tenant_scope
 from app.models.agent import AgentConfig
-from app.models.auth import Admin, AuditEvent
+from app.models.auth import Admin
 from app.models.base import shanghai_now
 from app.models.run import AgentRun
 from app.models.session import AgentSession
@@ -35,12 +29,9 @@ from app.services.harness.decisions import (
 )
 from app.services.harness.state import HarnessState, RuntimeRunConfig
 from app.services.runtime.attempts import (
-    ROOT_BUDGET_ACTION_LIMIT_RECONCILED_ACTION,
     claim_run,
     initialize_root_budget,
-    inspect_root_budget_ledger_migration_status,
     load_root_budget_tracker,
-    reconcile_legacy_action_budget_limit,
     release_root_budget_action,
     reserve_root_budget_action,
     settle_root_budget_action,
@@ -81,17 +72,9 @@ def test_issue49_config_priority_and_fail_closed_validation() -> None:
         with pytest.raises(ValueError):
             RunRuntimeSettings(root_max_total_actions=bad_rs)  # type: ignore[arg-type]
 
-    # 反序列化缺失或矛盾 max_total_actions 时 fail-closed
-    with pytest.raises(ValueError):
-        RootUsageBudgetTracker.from_dict({"v": 4, "settled_actions": 10})
-    with pytest.raises(ValueError):
-        RootUsageBudgetTracker.from_dict({"v": 4, "max_total_actions": 0})
-    with pytest.raises(ValueError):
-        RootUsageBudgetTracker.from_dict({"v": 4, "max_total_actions": False})
-    with pytest.raises(ValueError):
-        RootUsageBudgetTracker.from_dict(
-            {"v": 4, "max_total_actions": None, "max_total_actions_source": ACTION_LIMIT_SOURCE_EXPLICIT}
-        )
+    assert RootBudgetSnapshot().max_total_actions is None
+    assert RootBudgetSnapshot().max_total_actions_source == "unlimited"
+    assert RootBudgetSnapshot(max_total_actions=200).max_total_actions_source == "explicit"
 
 
 @pytest.mark.anyio
@@ -118,9 +101,7 @@ async def test_issue49_default_unlimited_11_subagents_exceed_200_actions_with_fu
                     agent_system_prompt="",
                     agent_max_output_tokens=None,
                 )
-                assert root.root_budget_state is not None
-                assert root.root_budget_state["max_total_actions"] is None
-                assert root.root_budget_state["max_total_actions_source"] == ACTION_LIMIT_SOURCE_UNLIMITED
+                assert root.root_max_total_actions is None
                 children = []
                 for idx in range(11):
                     c = await create_run(
@@ -163,7 +144,7 @@ async def test_issue49_default_unlimited_11_subagents_exceed_200_actions_with_fu
                 assert tr is not None
                 assert tr.max_total_actions is None
                 assert tr.remaining is None
-                assert tr.max_total_actions_source == ACTION_LIMIT_SOURCE_UNLIMITED
+                assert tr.max_total_actions_source == "unlimited"
                 assert tr.settled_subagent_spawns == 11
                 assert tr.settled_tool_actions == 205
                 assert tr.settled_actions == 216
@@ -172,7 +153,7 @@ async def test_issue49_default_unlimited_11_subagents_exceed_200_actions_with_fu
                 ops = await load_run_ops_diagnostics(db, root.id)
                 assert ops["remaining_budget"]["max_total_actions"] is None
                 assert ops["remaining_budget"]["remaining_actions"] is None
-                assert ops["remaining_budget"]["max_total_actions_source"] == ACTION_LIMIT_SOURCE_UNLIMITED
+                assert ops["remaining_budget"]["max_total_actions_source"] == "unlimited"
                 assert ops["remaining_budget"]["action_budget_status"] == "unlimited"
     finally:
         await engine.dispose()
@@ -216,18 +197,6 @@ async def test_issue49_explicit_200_limit_concurrency_temp_vs_exhausted_and_lega
                     agent_system_prompt="",
                     agent_max_output_tokens=None,
                 )
-                legacy_root.root_budget_state = {
-                    "v": 4,
-                    "max_total_actions": 200,
-                    "settled_actions": 5,
-                    "reserved_by_action": {},
-                    "unknown_pending_by_action": {},
-                    "settled_model_calls": 0,
-                    "settled_total_tokens": 0,
-                    "settled_steps": 0,
-                    "settled_stream_watermarks": {},
-                    "recent_settled_ops": [],
-                }
                 transfer_target = await create_run(
                     db,
                     1,
@@ -293,42 +262,6 @@ async def test_issue49_explicit_200_limit_concurrency_temp_vs_exhausted_and_lega
                 )
                 assert ok_replay is True
                 assert tr_replay.settled_actions == 200
-
-        # 存量未标来源的 200 账本必须保留原限额并标为 legacy_unknown；核实为旧默认解除上限后保留历史用量
-        async with sessions() as db:
-            with tenant_scope(1):
-                leg_tr = await load_root_budget_tracker(db, run_id=legacy_root.id)
-                assert leg_tr is not None
-                assert leg_tr.max_total_actions == 200
-                assert leg_tr.max_total_actions_source == ACTION_LIMIT_SOURCE_LEGACY_UNKNOWN
-                status = await inspect_root_budget_ledger_migration_status(db, tenant_id=1)
-                assert status["legacy_action_limit_unknown_count"] == 1
-                assert legacy_root.id in status["legacy_action_limit_unknown_run_ids"]
-
-        async with sessions.begin() as db:
-            with tenant_scope(1):
-                reconciled = await reconcile_legacy_action_budget_limit(
-                    db,
-                    root_run_id=legacy_root.id,
-                    classification="confirmed_legacy_default",
-                    reason="核实为历史未配置部署的旧默认 200",
-                    actor_id=1,
-                    tenant_id=1,
-                )
-                assert reconciled.max_total_actions is None
-                assert reconciled.max_total_actions_source == ACTION_LIMIT_SOURCE_UNLIMITED
-                assert reconciled.settled_actions == 5
-                audits = list(
-                    (
-                        await db.scalars(
-                            select(AuditEvent).where(
-                                AuditEvent.action == ROOT_BUDGET_ACTION_LIMIT_RECONCILED_ACTION,
-                                AuditEvent.resource_id == legacy_root.id,
-                            )
-                        )
-                    ).all()
-                )
-                assert len(audits) == 1
 
         # 显式限额 1 的目标根不得通过转交绕过
         async with sessions.begin() as db:

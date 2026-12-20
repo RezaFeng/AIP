@@ -40,7 +40,12 @@ from app.services.runtime.contracts import (
     register_session_supervision_cancel_hook,
     unregister_session_supervision_cancel_hook,
 )
-from app.services.runtime.attempts import claim_run
+from app.services.runtime.attempts import (
+    STEP_CURSOR_VERSION,
+    CursorPhase,
+    StepCursor,
+    claim_run,
+)
 from app.services.runtime.finalization import complete_run
 from app.services.runtime.lifecycle import (
     attempt_from_run,
@@ -277,7 +282,12 @@ async def test_alive_worker_protected_and_dead_worker_checkpoint_failover_with_t
                     messages=[
                         ModelRequest(parts=[UserPromptPart(content="请写入文件并汇报")]),
                         ModelResponse(parts=[ToolCallPart("write_note", {"path": "a.md"}, "tc-write-1")]),
-                    ]
+                    ],
+                    cursor=StepCursor(
+                        version=STEP_CURSOR_VERSION,
+                        phase=CursorPhase.TOOL_PLANNED,
+                        pending_tool_calls=[{"call_id": "tc-write-1", "name": "write_note", "args": {"path": "a.md"}, "unsafe_write": True}],
+                    ).to_dict(),
                 ),
                 lease_token=c_write.lease_token,
             )
@@ -297,7 +307,12 @@ async def test_alive_worker_protected_and_dead_worker_checkpoint_failover_with_t
                     messages=[
                         ModelRequest(parts=[UserPromptPart(content="请查询目录并汇报")]),
                         ModelResponse(parts=[ToolCallPart("read_note", {"path": "a.md"}, "tc-read-1")]),
-                    ]
+                    ],
+                    cursor=StepCursor(
+                        version=STEP_CURSOR_VERSION,
+                        phase=CursorPhase.TOOL_PLANNED,
+                        pending_tool_calls=[{"call_id": "tc-read-1", "name": "read_note", "args": {"path": "a.md"}, "unsafe_write": False}],
+                    ).to_dict(),
                 ),
                 lease_token=c_read.lease_token,
             )
@@ -382,13 +397,15 @@ async def test_alive_worker_protected_and_dead_worker_checkpoint_failover_with_t
         assert returns[0].tool_call_id == "tc-write-1"
         assert "系统故障转移恢复回执" in str(returns[0].content)
 
-        # 健康 Worker 续跑只读工具半步：应干净剥离悬空 ModelResponse
+        # 健康 Worker 续跑只读工具半步：按 Stage 2D 安全读策略经授权复核后自动重试并回填 ToolReturnPart
         read_model = ScriptedChatModel(responses=[ai_text("已重新查询并完成汇报")])
         resumed_read = await execute_text_run(sessions, c_read.id, read_model, resolve_tools=resolve_mixed_tools)
         assert resumed_read.state == RunState.COMPLETED
         read_seen = read_model.seen_messages[0]
-        assert not extract_tool_returns(read_seen)
-        assert not any(isinstance(m, ModelResponse) and m.tool_calls for m in read_seen)
+        read_returns = extract_tool_returns(read_seen)
+        assert len(read_returns) == 1
+        assert read_returns[0].tool_call_id == "tc-read-1"
+        assert str(read_returns[0].content) == "read a.md"
     finally:
         await engine.dispose()
 

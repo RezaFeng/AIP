@@ -4,14 +4,14 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapping, Sequence
-from contextlib import asynccontextmanager, suppress
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 import json
 import random
 from types import EllipsisType
-from typing import Any, cast
+from typing import Any
 from uuid import uuid4
 
 from loguru import logger
@@ -49,7 +49,6 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters, StreamedResponse
-from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_harness import (
     ClampOversizedMessages,
@@ -144,7 +143,6 @@ from app.services.harness.driver import (
     RecordedAgentDriver,
     WireBudgetEnforcingModel,
     coalesce_request_metadata,
-    extract_response_total_tokens,
 )
 from app.services.harness.prompts import build_system_prompt
 from app.services.harness.state import (
@@ -1699,16 +1697,6 @@ def _is_in_context_compaction_request(messages: Sequence[ModelMessage]) -> bool:
     return False
 
 
-async def _run_cancellation_safe(coro: Coroutine[Any, Any, Any]) -> None:
-    """在 CancelledError/超时清理路径上使用独立受保护任务提交预算留痕，防止二次取消导致预留泄漏或未落盘。"""
-    task = asyncio.create_task(coro)
-    try:
-        await asyncio.shield(task)
-    except asyncio.CancelledError:
-        with suppress(Exception):
-            await task
-
-
 def _estimate_stream_partial_output_tokens(stream_ref: StreamedResponse | None) -> int:
     """保守估算流式响应中断前已收到的部分输出 Token（含正文、思维链与半截工具参数）。"""
     if stream_ref is None:
@@ -1733,150 +1721,6 @@ def _estimate_stream_partial_output_tokens(stream_ref: StreamedResponse | None) 
             with suppress(Exception):
                 total += estimate_tokens(json.dumps(args, ensure_ascii=False))
     return total
-
-
-class AccountingWireBudgetEnforcingModel(WireBudgetEnforcingModel):
-    """在 WireBudgetEnforcingModel 基础上精确区分 not_sent / billed / stream_interrupted_unknown 三态计费。"""
-
-    def __init__(
-        self,
-        wrapped: Model,
-        *,
-        assemble_wire: Callable[[list[ModelMessage]], Awaitable[list[ModelMessage]]],
-        estimate_input_tokens: Callable[[list[ModelMessage], ModelRequestParameters], int] | None = None,
-        on_before_request: Callable[[int, int | None], Awaitable[tuple[str | None, int | None]]] | None = None,
-        on_after_request: Callable[[str, int], Awaitable[None]] | None = None,
-        on_request_failed: Callable[[str], Awaitable[None]] | None = None,
-        on_stream_interrupted_unknown: Callable[[str, int, int], Awaitable[None]] | None = None,
-    ) -> None:
-        super().__init__(
-            wrapped,
-            assemble_wire=assemble_wire,
-            estimate_input_tokens=estimate_input_tokens,
-            on_before_request=on_before_request,
-            on_after_request=on_after_request,
-            on_request_failed=on_request_failed,
-        )
-        self._on_stream_interrupted_unknown = on_stream_interrupted_unknown
-
-    async def _enforce_with_estimate(
-        self,
-        messages: list[ModelMessage],
-        model_settings: ModelSettings | None,
-        model_request_parameters: ModelRequestParameters,
-    ) -> tuple[list[ModelMessage], ModelSettings | None, str | None, int]:
-        wire_messages = await self._assemble_wire(messages)
-        estimated_input = (
-            max(0, int(self._estimate_input_tokens(wire_messages, model_request_parameters)))
-            if self._estimate_input_tokens is not None
-            else 0
-        )
-        raw_req_max = model_settings.get("max_tokens") if isinstance(model_settings, Mapping) else None
-        requested_max_output = (
-            int(raw_req_max) if isinstance(raw_req_max, int) and not isinstance(raw_req_max, bool) and raw_req_max > 0 else None
-        )
-        op_id: str | None = None
-        clamped_max_output: int | None = None
-        if self._on_before_request is not None:
-            op_id, clamped_max_output = await self._on_before_request(estimated_input, requested_max_output)
-        effective_settings: ModelSettings | None = model_settings
-        if clamped_max_output is not None and clamped_max_output > 0:
-            merged: dict[str, Any] = dict(model_settings) if isinstance(model_settings, Mapping) else {}
-            merged["max_tokens"] = (
-                min(requested_max_output, clamped_max_output) if requested_max_output is not None else clamped_max_output
-            )
-            effective_settings = cast(ModelSettings, merged)
-        return wire_messages, effective_settings, op_id, estimated_input
-
-    @staticmethod
-    def _extract_stream_usage_tokens(stream_ref: StreamedResponse | None) -> int:
-        if stream_ref is None:
-            return 0
-        usage_obj: Any = None
-        get_fn = getattr(stream_ref, "get", None)
-        if callable(get_fn):
-            with suppress(Exception):
-                final_resp = get_fn()
-                usage_obj = getattr(final_resp, "usage", None)
-        if usage_obj is None:
-            usage_fn = getattr(stream_ref, "usage", None)
-            with suppress(Exception):
-                usage_obj = usage_fn() if callable(usage_fn) else usage_fn
-        return extract_response_total_tokens(usage_obj)
-
-    async def request(
-        self,
-        messages: list[ModelMessage],
-        model_settings: ModelSettings | None,
-        model_request_parameters: ModelRequestParameters,
-    ) -> ModelResponse:
-        wire_messages, effective_settings, op_id, estimated_input = await self._enforce_with_estimate(
-            messages, model_settings, model_request_parameters
-        )
-        try:
-            response = await self.wrapped.request(wire_messages, effective_settings, model_request_parameters)
-        except (TimeoutError, asyncio.CancelledError):
-            if op_id is not None:
-                if self._on_stream_interrupted_unknown is not None:
-                    await _run_cancellation_safe(
-                        self._invoke_stream_unknown(op_id, estimated_input, estimated_input)
-                    )
-                elif self._on_request_failed is not None:
-                    await _run_cancellation_safe(self._invoke_request_failed(op_id))
-            raise
-        except BaseException:
-            if op_id is not None and self._on_request_failed is not None:
-                await _run_cancellation_safe(self._invoke_request_failed(op_id))
-            raise
-        if op_id is not None and self._on_after_request is not None:
-            await self._on_after_request(op_id, extract_response_total_tokens(getattr(response, "usage", None)))
-        return response
-
-    @asynccontextmanager
-    async def request_stream(
-        self,
-        messages: list[ModelMessage],
-        model_settings: ModelSettings | None,
-        model_request_parameters: ModelRequestParameters,
-        run_context: Any = None,
-    ) -> AsyncGenerator[StreamedResponse, None]:
-        wire_messages, effective_settings, op_id, estimated_input = await self._enforce_with_estimate(
-            messages, model_settings, model_request_parameters
-        )
-        stream_ref: StreamedResponse | None = None
-        stream_opened = False
-        failed = False
-        try:
-            async with self.wrapped.request_stream(
-                wire_messages, effective_settings, model_request_parameters, run_context
-            ) as stream:
-                stream_ref = stream
-                stream_opened = True
-                yield stream
-        except BaseException:
-            failed = True
-            if op_id is not None:
-                if stream_opened and self._on_stream_interrupted_unknown is not None:
-                    reported_tokens = self._extract_stream_usage_tokens(stream_ref)
-                    partial_out = _estimate_stream_partial_output_tokens(stream_ref)
-                    conservative_tokens = max(reported_tokens, estimated_input + partial_out)
-                    await _run_cancellation_safe(
-                        self._invoke_stream_unknown(op_id, estimated_input, conservative_tokens)
-                    )
-                elif self._on_request_failed is not None:
-                    await _run_cancellation_safe(self._invoke_request_failed(op_id))
-            raise
-        finally:
-            if not failed and op_id is not None and self._on_after_request is not None:
-                await self._on_after_request(op_id, self._extract_stream_usage_tokens(stream_ref))
-
-    async def _invoke_stream_unknown(self, op_id: str, estimated_input: int, conservative_tokens: int) -> None:
-        if self._on_stream_interrupted_unknown is not None:
-            await self._on_stream_interrupted_unknown(op_id, estimated_input, conservative_tokens)
-
-    async def _invoke_request_failed(self, op_id: str) -> None:
-        if self._on_request_failed is not None:
-            await self._on_request_failed(op_id)
 
 
 class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
@@ -1913,7 +1757,7 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
         )
 
     def get_wrapper_model(self, model: Model) -> Model:
-        return AccountingWireBudgetEnforcingModel(
+        return WireBudgetEnforcingModel(
             model,
             assemble_wire=self._assemble_primary_or_compaction_wire,
             estimate_input_tokens=self.estimate_wire_input_tokens,
@@ -1925,6 +1769,7 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
             ),
             on_request_failed=self.release_root_model_budget,
             on_stream_interrupted_unknown=self.mark_root_model_unknown,
+            estimate_partial_output_tokens=_estimate_stream_partial_output_tokens,
         )
 
     def wrap_compaction_model(self, summary_model: Model) -> Model:
@@ -1943,7 +1788,7 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
                 model_request_parameters=model_request_parameters,
             )
 
-        return AccountingWireBudgetEnforcingModel(
+        return WireBudgetEnforcingModel(
             summary_model,
             assemble_wire=_passthrough_summary_wire,
             estimate_input_tokens=_estimate_summary_tokens,
@@ -1965,6 +1810,7 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
                 cons_tok,
                 role=ModelCallRole.COMPACTION_SUMMARY.value,
             ),
+            estimate_partial_output_tokens=_estimate_stream_partial_output_tokens,
         )
 
     def estimate_wire_input_tokens(
@@ -2162,7 +2008,8 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
             return messages
         cfg = deps.run_config
         wire_enrichers = iter_wire_request_enrichers()
-        current_run: AgentRun | None = None
+        inbox_providers = iter_run_inbox_delivery_providers()
+        need_inbox_delivery = deps.frozen_inbox_step_number != deps.current_model_step
         existing_ids = frozenset(
             str(m.metadata["msg_id"])
             for m in (*deps.state.messages, *messages)
@@ -2170,22 +2017,6 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
         )
         tenant_scope = f"tenant:{deps.attempt.tenant_id}"
         base_for_assembly = sanitize_messages_for_model([*messages, *deps.pending_resume_context_messages])
-        extra_fragments: list[ContextFragment] = []
-        if wire_enrichers:
-            with suppress(Exception):
-                async with deps.sessions() as db:
-                    current_run = await db.get(AgentRun, cfg.run_id)
-            if current_run is not None:
-                for enricher in wire_enrichers:
-                    provide_fn = getattr(enricher, "provide_fragments", None)
-                    if callable(provide_fn):
-                        try:
-                            frags = await provide_fn(current_run, tuple(base_for_assembly), context_window=cfg.context_window)
-                            if frags:
-                                extra_fragments.extend(frags)
-                        except Exception as exc:
-                            logger.warning("出站片段来源收集失败 run_id={} error_type={}", cfg.run_id, type(exc).__name__)
-
         principal = deps.principal
         visibility_scope = ContextVisibilityScope(
             tenant_id=int(deps.attempt.tenant_id),
@@ -2195,40 +2026,51 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
         )
         enforce_window = True if cfg.context_window is not None and int(cfg.context_window) > 0 else None
 
-        if deps.frozen_inbox_step_number != deps.current_model_step:
-            inbox_providers = iter_run_inbox_delivery_providers()
-            frozen_inbox: list[dict[str, Any]] = []
-            if inbox_providers:
-                remaining_inbox_budget = estimate_remaining_inbox_budget(
-                    base_messages=base_for_assembly,
-                    system_prompt=deps.static_system_prompt,
-                    tool_definitions=deps.current_tool_definitions,
-                    steering_fragments=(),
-                    extra_fragments=extra_fragments,
-                    context_window=cfg.context_window,
-                    max_output_tokens=cfg.max_output_tokens,
-                    visibility_scope=visibility_scope,
-                    existing_msg_ids=existing_ids,
-                    enforce_window=enforce_window,
-                )
-                try:
-                    async with deps.sessions.begin() as db:
-                        inbox_run = await db.get(AgentRun, cfg.run_id)
+        extra_fragments: list[ContextFragment] = []
+        frozen_inbox: list[dict[str, Any]] = []
+        if wire_enrichers or (need_inbox_delivery and inbox_providers):
+            try:
+                async with deps.sessions.begin() as db:
+                    current_run = await db.get(AgentRun, cfg.run_id)
+                    if current_run is not None and wire_enrichers:
+                        for enricher in wire_enrichers:
+                            provide_fn = getattr(enricher, "provide_fragments", None)
+                            if callable(provide_fn):
+                                try:
+                                    frags = await provide_fn(current_run, tuple(base_for_assembly), context_window=cfg.context_window)
+                                    if frags:
+                                        extra_fragments.extend(frags)
+                                except Exception as exc:
+                                    logger.warning("出站片段来源收集失败 run_id={} error_type={}", cfg.run_id, type(exc).__name__)
+                    if need_inbox_delivery and inbox_providers:
+                        remaining_inbox_budget = estimate_remaining_inbox_budget(
+                            base_messages=base_for_assembly,
+                            system_prompt=deps.static_system_prompt,
+                            tool_definitions=deps.current_tool_definitions,
+                            steering_fragments=(),
+                            extra_fragments=extra_fragments,
+                            context_window=cfg.context_window,
+                            max_output_tokens=cfg.max_output_tokens,
+                            visibility_scope=visibility_scope,
+                            existing_msg_ids=existing_ids,
+                            enforce_window=enforce_window,
+                        )
                         # REACTIVE_WAKEUP 的首步本身即在投递已按预算打包的唤醒信封，不重复拉取被推迟到下一波的 pending 事件；第 2 步起正常步间直投
-                        if inbox_run is not None and not (
-                            inbox_run.trigger_source == RunTriggerSource.REACTIVE_WAKEUP.value and deps.current_model_step <= 1
+                        if current_run is not None and not (
+                            current_run.trigger_source == RunTriggerSource.REACTIVE_WAKEUP.value and deps.current_model_step <= 1
                         ):
                             for provider in inbox_providers:
                                 delivered = await provider(
                                     db,
-                                    inbox_run,
+                                    current_run,
                                     max_tokens=remaining_inbox_budget,
                                     artifact_settings=deps.settings.artifact,
                                 )
                                 if delivered:
                                     frozen_inbox.extend(dict(item) for item in delivered if isinstance(item, Mapping))
-                except Exception as exc:
-                    logger.warning("运行期收件箱投递准备失败 run_id={} error_type={}", cfg.run_id, type(exc).__name__)
+            except Exception as exc:
+                logger.warning("出站上下文装配数据库查询失败 run_id={} error_type={}", cfg.run_id, type(exc).__name__)
+        if need_inbox_delivery:
             deps.frozen_inbox_step_number = deps.current_model_step
             deps.frozen_step_inbox = frozen_inbox
 
@@ -2926,11 +2768,12 @@ async def run_harness_loop(
                                 "content": "工具调用在参数校验或工具路由阶段被拦截，未发出。",
                             },
                         )
+                current_run_in_tx: AgentRun | None = None
                 if (ack_inbox_ids or node_name == "model") and (inbox_ack_providers := iter_run_inbox_ack_providers()):
-                    current_run_for_inbox = await db.get(AgentRun, cfg.run_id)
-                    if current_run_for_inbox is not None:
+                    current_run_in_tx = await db.get(AgentRun, cfg.run_id)
+                    if current_run_in_tx is not None:
                         for ack_provider in inbox_ack_providers:
-                            await ack_provider(db, current_run_for_inbox, ack_inbox_ids)
+                            await ack_provider(db, current_run_in_tx, ack_inbox_ids)
                 if deps.attempt.token:
                     acked_count = await commit_run_step(
                         db,
@@ -2953,7 +2796,7 @@ async def run_harness_loop(
                         step_seq=next_model_step_seq,
                     )
                     if acked_count > 0 and acked_steer_items and (source_listeners := iter_run_source_extraction_listeners()):
-                        current_run = await db.get(AgentRun, cfg.run_id)
+                        current_run = current_run_in_tx or await db.get(AgentRun, cfg.run_id)
                         sources = [
                             RunSourceRecord(
                                 source_type="user_steering",
