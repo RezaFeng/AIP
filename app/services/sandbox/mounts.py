@@ -89,6 +89,19 @@ class WorkspaceUnrecoverableError(SandboxExecutionError):
         super().__init__(RunCallFailure.REMOTE_ERROR, message)
 
 
+class WorkspaceDeliverableUnavailableError(SandboxExecutionError):
+    """合并意图冻结的预期 READY 交付物缺失、过期或校验和失配（严禁按空交付误标 merged）。"""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        missing_items: Sequence[Mapping[str, Any]] = (),
+    ) -> None:
+        super().__init__(RunCallFailure.REMOTE_ERROR, message)
+        self.missing_items: tuple[dict[str, Any], ...] = tuple(dict(item) for item in missing_items)
+
+
 class SandboxCommandTimeoutError(TimeoutError):
     """沙箱命令超时异常，携带已流式捕获的部分标准输出与错误输出。"""
 
@@ -459,6 +472,39 @@ class CommittedDeliverableBlob:
 
 
 @dataclass(frozen=True, slots=True)
+class FrozenExpectedDeliverable:
+    """合并意图建账时冻结的不可变预期交付清单条目（用于恢复期缺失/过期/篡改 fail-closed 核验）。"""
+
+    path: str
+    artifact_id: str
+    sha256: str
+    byte_size: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "path": self.path,
+            "artifact_id": self.artifact_id,
+            "sha256": self.sha256,
+            "byte_size": int(self.byte_size),
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any] | None) -> FrozenExpectedDeliverable | None:
+        if not isinstance(raw, Mapping):
+            return None
+        path = str(raw.get("path") or "").strip()
+        artifact_id = str(raw.get("artifact_id") or "").strip()
+        sha256 = str(raw.get("sha256") or "").strip()
+        try:
+            byte_size = int(raw.get("byte_size") or 0)
+        except (TypeError, ValueError):
+            return None
+        if not path or not artifact_id or not sha256 or byte_size <= 0:
+            return None
+        return cls(path=path, artifact_id=artifact_id, sha256=sha256, byte_size=byte_size)
+
+
+@dataclass(frozen=True, slots=True)
 class SandboxExecutionConstraints:
     """经授权能力求交收窄后的沙箱执行约束（唯一真相源，驱动 MountPlan、Settings 与 ComputeExecRequest）。"""
 
@@ -674,16 +720,18 @@ class ProvisionedSandboxContract:
         return True
 
 
-IsolatedWorkspaceMergeStatus = Literal["pending", "merging", "retryable", "pending_retry", "merged"]
+IsolatedWorkspaceMergeStatus = Literal["pending", "merging", "retryable", "pending_retry", "failed", "merged"]
 
 
 def normalize_public_merge_status(raw_state: str) -> IsolatedWorkspaceMergeStatus:
-    """将状态机内部 retryable 状态规范化投影，兼容事件回执读取与状态机精确断言。"""
+    """将状态机内部 retryable/failed 状态规范化投影，兼容事件回执读取与状态机精确断言。"""
     cleaned = str(raw_state or "pending").strip().lower()
     if cleaned == "merged":
         return "merged"
     if cleaned == "merging":
         return "merging"
+    if cleaned == "failed":
+        return "failed"
     if cleaned in ("retryable", "pending_retry"):
         return "pending_retry"
     return "pending"
@@ -699,6 +747,7 @@ def build_isolated_merge_metadata(
     conflict_paths: Sequence[tuple[str, str] | Sequence[str]] = (),
     artifact_ids: Sequence[str] = (),
     declared_output_paths: Sequence[str] = (),
+    expected_deliverables: Sequence[Mapping[str, Any]] | None = None,
     parent_version: int | None = None,
     attempts: int = 0,
     last_error: str | None = None,
@@ -710,7 +759,7 @@ def build_isolated_merge_metadata(
         for pair in conflict_paths
         if len(pair) >= 2
     ]
-    return {
+    payload: dict[str, Any] = {
         "status": status,
         "state": "retryable" if status == "pending_retry" else status,
         "parent_run_id": parent_run_id,
@@ -725,6 +774,9 @@ def build_isolated_merge_metadata(
         "last_error": str(last_error)[:500] if last_error else None,
         "updated_at": updated_at,
     }
+    if expected_deliverables is not None:
+        payload["expected_deliverables"] = [dict(item) for item in expected_deliverables]
+    return payload
 
 
 @dataclass(frozen=True, slots=True)
@@ -740,7 +792,7 @@ class IsolatedWorkspaceCommitResult:
     parent_manifest_sha256: str | None = None
     committed: bool = False
     artifact_ids: tuple[str, ...] = ()
-    merge_status: Literal["merged", "merging", "retryable", "pending", "pending_retry", "skipped"] = "skipped"
+    merge_status: Literal["merged", "merging", "retryable", "pending", "pending_retry", "failed", "skipped"] = "skipped"
     last_error: str | None = None
 
 

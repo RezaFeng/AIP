@@ -14,7 +14,7 @@ import re
 import shlex
 import tempfile
 import time
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from uuid import uuid4
 
 from loguru import logger
@@ -80,6 +80,7 @@ from app.services.sandbox.mounts import (
     MAX_WORKSPACE_TEXT_BYTES,
     BackendCapabilities,
     CommittedDeliverableBlob,
+    FrozenExpectedDeliverable,
     IsolatedWorkspaceCommitResult,
     IsolatedWorkspaceMergeStatus,
     MountPlan,
@@ -89,6 +90,7 @@ from app.services.sandbox.mounts import (
     SandboxFileEntry,
     SandboxSkillMount,
     WorkspaceCommitResult,
+    WorkspaceDeliverableUnavailableError,
     WorkspaceOutputConflictError,
     WorkspaceQuotaExceededError,
     WorkspaceVersionConflictError,
@@ -110,6 +112,7 @@ from app.services.sandbox.storage import (
     StorageRoot,
     WorkspacePathLockRegistry,
     WorkspaceStorage,
+    lookup_applied_merge_receipt_sync,
     commit_deliverable_blobs_to_parent_workspace,
     list_local_skill_dir_sync,
     open_local_skill_file_sync,
@@ -508,8 +511,194 @@ def _create_temp_read_file(suffix: str) -> Path:
 MERGE_INTENT_STATE_PENDING = "pending"
 MERGE_INTENT_STATE_MERGING = "merging"
 MERGE_INTENT_STATE_RETRYABLE = "retryable"
+MERGE_INTENT_STATE_FAILED = "failed"
 MERGE_INTENT_STATE_MERGED = "merged"
 _MERGE_STALE_SECONDS = MERGE_STALE_SECONDS
+_FROZEN_DELIVERABLE_KIND = "expected_deliverable"
+_FROZEN_MANIFEST_SENTINEL_KIND = "expected_manifest_frozen"
+
+
+def _extract_declared_output_paths(raw: Any) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    return [str(p) for p in raw if isinstance(p, str)]
+
+
+def _extract_expected_deliverables(raw: Any) -> tuple[bool, tuple[FrozenExpectedDeliverable, ...]]:
+    """从 WorkspaceMergeIntent.declared_output_paths JSON 列提取不可变冻结交付清单。"""
+    if not isinstance(raw, list):
+        return False, ()
+    is_frozen = False
+    by_path: dict[str, FrozenExpectedDeliverable] = {}
+    for item in raw:
+        if not isinstance(item, Mapping):
+            continue
+        kind = item.get("_kind")
+        if kind == _FROZEN_MANIFEST_SENTINEL_KIND:
+            is_frozen = True
+            continue
+        if kind == _FROZEN_DELIVERABLE_KIND:
+            is_frozen = True
+            parsed = FrozenExpectedDeliverable.from_dict(item)
+            if parsed is not None:
+                by_path[parsed.path] = parsed
+    return is_frozen, tuple(by_path[p] for p in sorted(by_path))
+
+
+def extract_expected_deliverables_from_intent(intent: WorkspaceMergeIntent) -> tuple[FrozenExpectedDeliverable, ...]:
+    """读取持久化在 WorkspaceMergeIntent 上的不可变预期交付清单。"""
+    _, items = _extract_expected_deliverables(intent.declared_output_paths)
+    return items
+
+
+def _encode_declared_and_frozen_manifest(
+    declared_paths: Sequence[str],
+    *,
+    existing_raw: Any = None,
+    frozen_deliverables: Sequence[FrozenExpectedDeliverable] | None = None,
+    mark_frozen: bool = False,
+) -> list[str]:
+    """将普通声明路径与不可变冻结交付清单编码进 WorkspaceMergeIntent.declared_output_paths JSON 列（绝不覆盖已冻结条目）。"""
+    existing_paths = _extract_declared_output_paths(existing_raw)
+    already_frozen, existing_frozen = _extract_expected_deliverables(existing_raw)
+    cleaned_paths: list[str] = []
+    seen_paths: set[str] = set()
+    for p in (declared_paths if declared_paths else existing_paths):
+        if isinstance(p, str) and p not in seen_paths:
+            seen_paths.add(p)
+            cleaned_paths.append(p)
+
+    # 已冻结的非空清单严格不可变；仅当尚未冻结或此前为空冻结且传入新条目时才初始化
+    if existing_frozen:
+        effective_frozen: Sequence[FrozenExpectedDeliverable] = existing_frozen
+        effective_mark_frozen = True
+    elif frozen_deliverables is not None and len(frozen_deliverables) > 0:
+        effective_frozen = tuple(sorted(frozen_deliverables, key=lambda d: (d.path, d.artifact_id)))
+        effective_mark_frozen = True
+    else:
+        effective_frozen = ()
+        effective_mark_frozen = bool(already_frozen or mark_frozen)
+
+    encoded: list[Any] = list(cleaned_paths)
+    if effective_frozen:
+        for item in effective_frozen:
+            encoded.append({"_kind": _FROZEN_DELIVERABLE_KIND, **item.to_dict()})
+    elif effective_mark_frozen:
+        encoded.append({"_kind": _FROZEN_MANIFEST_SENTINEL_KIND})
+    return cast(list[str], encoded)
+
+
+async def _load_frozen_expected_deliverables_in_tx(
+    db: AsyncSession,
+    *,
+    run_id: str,
+    owner_id: int,
+) -> list[FrozenExpectedDeliverable]:
+    ready_map = await list_run_ready_deliverables_by_source(
+        db,
+        run_id=run_id,
+        owner_id=owner_id,
+    )
+    artifact_ids = [str(item["artifact_id"]) for item in ready_map.values() if item.get("artifact_id")]
+    artifacts_by_id = await load_owned_ready_artifacts_map(db, owner_id, artifact_ids)
+    by_rel: dict[str, FrozenExpectedDeliverable] = {}
+    for (source_path, sha256_hex), meta in ready_map.items():
+        art_id = str(meta.get("artifact_id") or "")
+        art = artifacts_by_id.get(art_id)
+        if art is None or not art.storage_key or not art.sha256:
+            continue
+        try:
+            clean_rel = normalize_workspace_relpath(source_path, allow_root=False, strip_prefix=True)
+        except ValueError:
+            continue
+        byte_size = int(art.byte_size or 0)
+        if byte_size <= 0:
+            continue
+        by_rel[clean_rel] = FrozenExpectedDeliverable(
+            path=clean_rel,
+            artifact_id=art.id,
+            sha256=str(art.sha256 or sha256_hex),
+            byte_size=byte_size,
+        )
+    return [by_rel[rel] for rel in sorted(by_rel)]
+
+
+def _validate_live_blobs_against_frozen_manifest(
+    *,
+    run_id: str,
+    blobs: Sequence[CommittedDeliverableBlob],
+    frozen_expected: Sequence[FrozenExpectedDeliverable],
+) -> None:
+    """核验实时 READY 交付物是否完整满足合并意图冻结的预期清单；任何过期、缺失或摘要失配立即 fail-closed。"""
+    if not frozen_expected:
+        return
+    live_by_path = {blob.source_path: blob for blob in blobs}
+    live_by_id = {blob.artifact_id: blob for blob in blobs}
+    missing_items: list[dict[str, Any]] = []
+    for exp in frozen_expected:
+        live = live_by_path.get(exp.path)
+        if live is None:
+            by_id = live_by_id.get(exp.artifact_id)
+            reason = "path_mismatch" if by_id is not None else "missing_or_expired"
+            missing_items.append(
+                {
+                    "path": exp.path,
+                    "artifact_id": exp.artifact_id,
+                    "expected_sha256": exp.sha256,
+                    "expected_byte_size": exp.byte_size,
+                    "reason": reason,
+                }
+            )
+            continue
+        if live.artifact_id != exp.artifact_id:
+            missing_items.append(
+                {
+                    "path": exp.path,
+                    "artifact_id": exp.artifact_id,
+                    "actual_artifact_id": live.artifact_id,
+                    "expected_sha256": exp.sha256,
+                    "expected_byte_size": exp.byte_size,
+                    "reason": "artifact_id_mismatch",
+                }
+            )
+        elif live.sha256 != exp.sha256:
+            missing_items.append(
+                {
+                    "path": exp.path,
+                    "artifact_id": exp.artifact_id,
+                    "expected_sha256": exp.sha256,
+                    "actual_sha256": live.sha256,
+                    "expected_byte_size": exp.byte_size,
+                    "reason": "sha256_mismatch",
+                }
+            )
+        elif int(live.byte_size) != int(exp.byte_size):
+            missing_items.append(
+                {
+                    "path": exp.path,
+                    "artifact_id": exp.artifact_id,
+                    "expected_sha256": exp.sha256,
+                    "expected_byte_size": exp.byte_size,
+                    "actual_byte_size": int(live.byte_size),
+                    "reason": "byte_size_mismatch",
+                }
+            )
+        elif not live.storage_key:
+            missing_items.append(
+                {
+                    "path": exp.path,
+                    "artifact_id": exp.artifact_id,
+                    "expected_sha256": exp.sha256,
+                    "expected_byte_size": exp.byte_size,
+                    "reason": "missing_storage_key",
+                }
+            )
+    if missing_items:
+        summary = ", ".join(f"{item['path']}(artifact={item['artifact_id']},reason={item['reason']})" for item in missing_items[:5])
+        raise WorkspaceDeliverableUnavailableError(
+            f"子运行 {run_id} 预期交付物不可用或已过期，拒绝按空交付标记 merged：{summary}",
+            missing_items=missing_items,
+        )
 
 
 def _canonical_merge_checkpoint_key(checkpoint_id: str | None) -> str:
@@ -526,6 +715,7 @@ def _intent_to_merge_metadata(intent: WorkspaceMergeIntent) -> dict[str, Any]:
         if isinstance(pair, (list, tuple)) and len(pair) >= 2
     ]
     ts = intent.merged_at or intent.update_time or shanghai_now(naive=True)
+    _, frozen_expected = _extract_expected_deliverables(intent.declared_output_paths)
     meta = build_isolated_merge_metadata(
         status=pub_status,
         parent_run_id=intent.parent_run_id,
@@ -534,7 +724,8 @@ def _intent_to_merge_metadata(intent: WorkspaceMergeIntent) -> dict[str, Any]:
         merged_paths=[str(p) for p in (intent.merged_paths or ()) if isinstance(p, str)],
         conflict_paths=conflicts_seq,
         artifact_ids=[str(a) for a in (intent.artifact_ids or ()) if isinstance(a, str)],
-        declared_output_paths=[str(p) for p in (intent.declared_output_paths or ()) if isinstance(p, str)],
+        declared_output_paths=_extract_declared_output_paths(intent.declared_output_paths),
+        expected_deliverables=[item.to_dict() for item in frozen_expected] if frozen_expected else None,
         parent_version=intent.result_parent_version,
         attempts=int(intent.attempts or 0),
         last_error=None if intent.state == MERGE_INTENT_STATE_MERGED else intent.last_error,
@@ -631,10 +822,29 @@ async def ensure_workspace_merge_intent_in_tx(
             placeholder.checkpoint_id = ckpt_key
             await db.flush()
             existing = placeholder
+    frozen_deliverables = await _load_frozen_expected_deliverables_in_tx(
+        db,
+        run_id=child_run.id,
+        owner_id=int(child_run.owner_id),
+    )
     if existing is not None:
-        if declared_output_paths and not existing.declared_output_paths and existing.state != MERGE_INTENT_STATE_MERGED:
-            existing.declared_output_paths = [str(p) for p in declared_output_paths if isinstance(p, str)]
-            await db.flush()
+        if existing.state != MERGE_INTENT_STATE_MERGED:
+            existing_declared = _extract_declared_output_paths(existing.declared_output_paths)
+            _, existing_frozen = _extract_expected_deliverables(existing.declared_output_paths)
+            changed = False
+            if (declared_output_paths and not existing_declared) or (frozen_deliverables and not existing_frozen):
+                existing.declared_output_paths = _encode_declared_and_frozen_manifest(
+                    declared_output_paths if (declared_output_paths and not existing_declared) else existing_declared,
+                    existing_raw=existing.declared_output_paths,
+                    frozen_deliverables=frozen_deliverables if not existing_frozen else None,
+                    mark_frozen=True,
+                )
+                changed = True
+            if frozen_deliverables and not existing.artifact_ids:
+                existing.artifact_ids = [d.artifact_id for d in frozen_deliverables]
+                changed = True
+            if changed:
+                await db.flush()
         return _intent_to_merge_metadata(existing)
 
     parent_run = await db.get(AgentRun, child_run.parent_run_id)
@@ -647,6 +857,11 @@ async def ensure_workspace_merge_intent_in_tx(
         return None
 
     ts = now or shanghai_now(naive=True)
+    effective_declared_paths = (
+        [str(p) for p in declared_output_paths if isinstance(p, str)]
+        if declared_output_paths
+        else [d.path for d in frozen_deliverables]
+    )
     intent = WorkspaceMergeIntent(
         id=str(uuid4()),
         tenant_id=int(child_run.tenant_id),
@@ -660,11 +875,15 @@ async def ensure_workspace_merge_intent_in_tx(
         child_scope_key=c_scope.scope_key,
         state=MERGE_INTENT_STATE_PENDING,
         attempts=0,
-        declared_output_paths=[str(p) for p in declared_output_paths if isinstance(p, str)],
+        declared_output_paths=_encode_declared_and_frozen_manifest(
+            effective_declared_paths,
+            frozen_deliverables=frozen_deliverables,
+            mark_frozen=True,
+        ),
         merged_paths=[],
         conflict_paths=[],
         skipped_paths=[],
-        artifact_ids=[],
+        artifact_ids=[d.artifact_id for d in frozen_deliverables],
         committed=False,
         version=1,
         create_time=ts,
@@ -761,9 +980,13 @@ async def persist_isolated_workspace_merge_state(
             MERGE_INTENT_STATE_MERGING
             if status == "merging"
             else (
-                MERGE_INTENT_STATE_RETRYABLE
-                if status in ("retryable", "pending_retry")
-                else MERGE_INTENT_STATE_PENDING
+                MERGE_INTENT_STATE_FAILED
+                if status == "failed"
+                else (
+                    MERGE_INTENT_STATE_RETRYABLE
+                    if status in ("retryable", "pending_retry")
+                    else MERGE_INTENT_STATE_PENDING
+                )
             )
         )
     )
@@ -826,7 +1049,7 @@ async def persist_isolated_workspace_merge_state(
             if expected_attempt_token is not None:
                 if intent.state != MERGE_INTENT_STATE_MERGING or intent.merge_attempt_token != expected_attempt_token:
                     return _intent_to_merge_metadata(intent)
-            elif target_internal_state == MERGE_INTENT_STATE_RETRYABLE and intent.state == MERGE_INTENT_STATE_MERGING:
+            elif target_internal_state in (MERGE_INTENT_STATE_RETRYABLE, MERGE_INTENT_STATE_FAILED) and intent.state == MERGE_INTENT_STATE_MERGING:
                 # 另有活跃合并尝试正在执行且调用方未持其 attempt_token 时，不越权打断在途 MERGING
                 stale_cutoff = now - timedelta(seconds=_MERGE_STALE_SECONDS)
                 if intent.merging_started_at is not None and intent.merging_started_at > stale_cutoff:
@@ -837,7 +1060,10 @@ async def persist_isolated_workspace_merge_state(
             if lease_epoch is not None:
                 intent.child_lease_epoch = int(lease_epoch)
             if declared_output_paths:
-                intent.declared_output_paths = [str(p) for p in declared_output_paths if isinstance(p, str)]
+                intent.declared_output_paths = _encode_declared_and_frozen_manifest(
+                    declared_output_paths,
+                    existing_raw=intent.declared_output_paths,
+                )
             if increment_attempts:
                 intent.attempts = max(0, int(intent.attempts or 0)) + 1
 
@@ -861,6 +1087,13 @@ async def persist_isolated_workspace_merge_state(
                 intent.committed = bool(committed) if committed is not None else bool(merged_paths or conflict_paths)
                 intent.last_error = None
                 intent.merged_at = now
+            elif target_internal_state == MERGE_INTENT_STATE_FAILED:
+                intent.state = MERGE_INTENT_STATE_FAILED
+                intent.merge_attempt_token = None
+                intent.merging_started_at = None
+                intent.next_retry_at = None
+                intent.committed = False
+                intent.last_error = str(last_error)[:500] if last_error else "isolated_workspace_deliverable_unavailable"
             elif target_internal_state == MERGE_INTENT_STATE_RETRYABLE:
                 intent.state = MERGE_INTENT_STATE_RETRYABLE
                 intent.merge_attempt_token = None
@@ -869,7 +1102,7 @@ async def persist_isolated_workspace_merge_state(
                 intent.next_retry_at = now + timedelta(seconds=backoff_s)
                 intent.last_error = str(last_error)[:500] if last_error else "isolated_workspace_merge_failed"
             elif target_internal_state == MERGE_INTENT_STATE_PENDING:
-                if intent.state != MERGE_INTENT_STATE_RETRYABLE:
+                if intent.state not in (MERGE_INTENT_STATE_RETRYABLE, MERGE_INTENT_STATE_FAILED):
                     intent.state = MERGE_INTENT_STATE_PENDING
             intent.version = max(1, int(intent.version or 1)) + 1
             intent.update_time = now
@@ -895,7 +1128,7 @@ async def mark_isolated_workspace_merge_pending_retry(
     error: BaseException | str,
     expected_attempt_token: str | None = None,
 ) -> dict[str, Any] | None:
-    """将失败的后置父目录合并受控标记为 retryable（若终态已达 MERGED 或令牌失配则拒绝覆盖）。"""
+    """将可重试的后置父目录合并失败受控标记为 retryable（若终态已达 MERGED 或令牌失配则拒绝覆盖）。"""
     err_text = f"{type(error).__name__}: {error}" if isinstance(error, BaseException) else str(error)
     return await persist_isolated_workspace_merge_state(
         sessions,
@@ -909,6 +1142,40 @@ async def mark_isolated_workspace_merge_pending_retry(
         increment_attempts=(expected_attempt_token is None),
         expected_attempt_token=expected_attempt_token,
     )
+
+
+async def mark_isolated_workspace_merge_failed(
+    sessions: async_sessionmaker[AsyncSession],
+    run_id: str,
+    *,
+    parent_run_id: str | None = None,
+    checkpoint_id: str | None = None,
+    lease_epoch: int | None = None,
+    declared_output_paths: Sequence[str] = (),
+    error: BaseException | str,
+    expected_attempt_token: str | None = None,
+) -> dict[str, Any] | None:
+    """将预期 READY 交付物缺失/过期/篡改等不可自动恢复失败受控标记为 failed（保留诊断，严禁误标 merged）。"""
+    err_text = f"{type(error).__name__}: {error}" if isinstance(error, BaseException) else str(error)
+    return await persist_isolated_workspace_merge_state(
+        sessions,
+        run_id,
+        status="failed",
+        parent_run_id=parent_run_id,
+        checkpoint_id=checkpoint_id,
+        lease_epoch=lease_epoch,
+        declared_output_paths=declared_output_paths,
+        last_error=err_text,
+        increment_attempts=(expected_attempt_token is None),
+        expected_attempt_token=expected_attempt_token,
+    )
+
+
+def _classify_merge_failure_status(exc: BaseException) -> Literal["retryable", "failed"]:
+    """按异常类型分流合并失败状态：预期 READY 交付物不可用/过期/篡改归入 failed，瞬时存储/卷异常归入 retryable。"""
+    if isinstance(exc, WorkspaceDeliverableUnavailableError):
+        return "failed"
+    return "retryable"
 
 
 async def load_committed_run_deliverable_blobs(
@@ -991,22 +1258,23 @@ async def commit_isolated_run_deliverables_to_parent(
         SandboxScope | None,
         list[CommittedDeliverableBlob],
         list[str],
+        tuple[FrozenExpectedDeliverable, ...],
         IsolatedWorkspaceCommitResult | None,
     ]:
         async with sessions() as db:
             now = shanghai_now(naive=True)
             child = await db.get(AgentRun, run_id)
             if child is None or child.is_deleted != 0:
-                return None, None, None, None, [], [], None
+                return None, None, None, None, [], [], (), None
             if (
                 child.parent_run_id is None
                 or child.workspace_mode != AgentWorkspaceMode.ISOLATED.value
                 or child.space_id is not None
             ):
-                return child, None, None, None, [], [], None
+                return child, None, None, None, [], [], (), None
             parent = await db.get(AgentRun, child.parent_run_id)
             if parent is None or parent.is_deleted != 0 or int(child.tenant_id) != int(parent.tenant_id):
-                return child, None, None, None, [], [], None
+                return child, None, None, None, [], [], (), None
             c_scope = await resolve_sandbox_scope_from_db(db, child)
             p_scope = await resolve_sandbox_scope_from_db(db, parent)
             blobs, skipped = await load_committed_run_deliverable_blobs(
@@ -1016,9 +1284,9 @@ async def commit_isolated_run_deliverables_to_parent(
                 declared_output_paths=declared_output_paths,
             )
             if child.state != RunState.COMPLETED:
-                return child, parent, c_scope, p_scope, blobs, skipped, None
+                return child, parent, c_scope, p_scope, blobs, skipped, (), None
             if expected_checkpoint_id is not None and child.checkpoint_id != expected_checkpoint_id:
-                return child, parent, c_scope, p_scope, blobs, skipped, None
+                return child, parent, c_scope, p_scope, blobs, skipped, (), None
             eff_epoch = expected_lease_epoch
             if attempt is not None:
                 if (
@@ -1026,10 +1294,10 @@ async def commit_isolated_run_deliverables_to_parent(
                     or attempt.tenant_id != int(child.tenant_id)
                     or int(child.lease_epoch or 0) != attempt.epoch
                 ):
-                    return child, parent, c_scope, p_scope, blobs, skipped, None
+                    return child, parent, c_scope, p_scope, blobs, skipped, (), None
                 eff_epoch = attempt.epoch
             elif eff_epoch is not None and int(child.lease_epoch or 0) != int(eff_epoch):
-                return child, parent, c_scope, p_scope, blobs, skipped, None
+                return child, parent, c_scope, p_scope, blobs, skipped, (), None
 
             ckpt_key = _canonical_merge_checkpoint_key(child.checkpoint_id)
             intent = await db.scalar(
@@ -1041,9 +1309,11 @@ async def commit_isolated_run_deliverables_to_parent(
                 )
                 .limit(1)
             )
+            frozen_expected: tuple[FrozenExpectedDeliverable, ...] = ()
             if intent is not None:
+                _, frozen_expected = _extract_expected_deliverables(intent.declared_output_paths)
                 if intent.state == MERGE_INTENT_STATE_MERGED:
-                    return child, parent, c_scope, p_scope, blobs, skipped, _intent_to_commit_result(intent)
+                    return child, parent, c_scope, p_scope, blobs, skipped, frozen_expected, _intent_to_commit_result(intent)
                 stale_cutoff = now - timedelta(seconds=_MERGE_STALE_SECONDS)
                 if (
                     intent.state == MERGE_INTENT_STATE_MERGING
@@ -1057,6 +1327,7 @@ async def commit_isolated_run_deliverables_to_parent(
                         p_scope,
                         blobs,
                         skipped,
+                        frozen_expected,
                         IsolatedWorkspaceCommitResult(
                             run_id=child.id,
                             parent_run_id=child.parent_run_id,
@@ -1066,13 +1337,13 @@ async def commit_isolated_run_deliverables_to_parent(
                             merge_status="merging",
                         ),
                     )
-            return child, parent, c_scope, p_scope, blobs, skipped, None
+            return child, parent, c_scope, p_scope, blobs, skipped, frozen_expected, None
 
     if get_tenant_scope().mode == TenantScopeMode.UNSET:
         with system_cross_tenant_scope("sandbox_commit_isolated_deliverables"):
-            child_run, parent_run, scope, parent_scope, blobs, skipped_paths, short_circuit = await _preflight_load()
+            child_run, parent_run, scope, parent_scope, blobs, skipped_paths, frozen_expected, short_circuit = await _preflight_load()
     else:
-        child_run, parent_run, scope, parent_scope, blobs, skipped_paths, short_circuit = await _preflight_load()
+        child_run, parent_run, scope, parent_scope, blobs, skipped_paths, frozen_expected, short_circuit = await _preflight_load()
 
     if short_circuit is not None:
         return short_circuit
@@ -1139,8 +1410,10 @@ async def commit_isolated_run_deliverables_to_parent(
     active_manager: SandboxSessionManager | None = None
     parent_dir: Path | None = None
     child_dir: Path | None = None
+    parent_ledger_version: int | None = None
+    parent_ledger_manifest: str | None = None
 
-    if blobs:
+    if blobs or frozen_expected:
         target_parent_scope_key = scope.parent_scope_key or parent_scope.readonly_source_scope_key or parent_scope.scope_key
         if not target_parent_scope_key or target_parent_scope_key == scope.scope_key:
             return IsolatedWorkspaceCommitResult(
@@ -1170,7 +1443,7 @@ async def commit_isolated_run_deliverables_to_parent(
             if (parent_scope.scope_key != target_parent_scope_key or parent_scope.workspace_readonly)
             else parent_scope
         )
-        # 持久卷模式：在将 WorkspaceMergeIntent 推进为 MERGING 以及任何 staging mkdir 之前，先严格核验父持久卷可恢复性
+        # 持久卷模式：在将 WorkspaceMergeIntent 推进为 MERGING 以及任何 staging mkdir 之前，先严格核验父持久卷可恢复性并前滚未结清 WAL
         if parent_dir is not None:
             try:
                 with tenant_scope(effective_parent_scope.tenant_id):
@@ -1179,6 +1452,13 @@ async def commit_isolated_run_deliverables_to_parent(
                         effective_parent_scope,
                         allow_snapshot_restore=False,
                     )
+                    async with sessions() as db:
+                        p_lease = await db.scalar(
+                            select(SandboxLease).where(SandboxLease.scope_key == target_parent_scope_key)
+                        )
+                        if p_lease is not None and p_lease.state == SandboxLeaseState.HIBERNATED:
+                            parent_ledger_version = int(p_lease.workspace_version or 0)
+                            parent_ledger_manifest = p_lease.workspace_manifest_sha256
             except Exception as exc:
                 with suppress(Exception):
                     await mark_isolated_workspace_merge_pending_retry(
@@ -1187,13 +1467,76 @@ async def commit_isolated_run_deliverables_to_parent(
                         parent_run_id=child_run.parent_run_id,
                         checkpoint_id=child_run.checkpoint_id,
                         lease_epoch=int(child_run.lease_epoch or 0),
-                        declared_output_paths=declared_output_paths or [b.source_path for b in blobs],
+                        declared_output_paths=declared_output_paths or [b.source_path for b in blobs] or [d.path for d in frozen_expected],
                         error=exc,
                         expected_attempt_token=None,
                     )
                 raise
 
-    async def _claim_intent_for_merge() -> tuple[IsolatedWorkspaceCommitResult | None, str | None]:
+            # 若父磁盘已存在回执（或刚由未结清 WAL 前滚落盘），即使此后产物过期/S3 离线也直接幂等收敛至 merged
+            disk_receipt = await asyncio.to_thread(
+                lookup_applied_merge_receipt_sync,
+                parent_dir,
+                run_id=child_run.id,
+                parent_run_id=child_run.parent_run_id,
+                checkpoint_id=child_run.checkpoint_id,
+                skipped_paths=skipped_paths,
+                artifact_ids=[b.artifact_id for b in blobs] or [d.artifact_id for d in frozen_expected],
+                committed_ver=int(parent_ledger_version or 0),
+                recorded_manifest=parent_ledger_manifest,
+            )
+            if disk_receipt is not None:
+                if disk_receipt.committed:
+                    commit_res = await asyncio.to_thread(read_workspace_commit_snapshot_sync, parent_dir)
+                    with tenant_scope(effective_parent_scope.tenant_id):
+                        await active_manager.ensure_storage_lease(sessions, effective_parent_scope, commit_result=commit_res)
+                await persist_isolated_workspace_merge_state(
+                    sessions,
+                    child_run.id,
+                    status="merged",
+                    parent_run_id=child_run.parent_run_id,
+                    checkpoint_id=child_run.checkpoint_id,
+                    lease_epoch=int(child_run.lease_epoch or 0),
+                    merged_paths=disk_receipt.committed_paths,
+                    conflict_paths=disk_receipt.conflict_paths,
+                    skipped_paths=disk_receipt.skipped_paths,
+                    artifact_ids=disk_receipt.artifact_ids,
+                    declared_output_paths=declared_output_paths or [d.path for d in frozen_expected] or [b.source_path for b in blobs],
+                    parent_version=disk_receipt.parent_version,
+                    parent_manifest_sha256=disk_receipt.parent_manifest_sha256,
+                    committed=disk_receipt.committed,
+                    increment_attempts=False,
+                    expected_attempt_token=None,
+                )
+                return disk_receipt
+
+    # 冻结清单核验：若预期必需的 READY Artifact 已过期、缺失或摘要失配，严禁当作空交付标为 merged
+    if frozen_expected:
+        try:
+            _validate_live_blobs_against_frozen_manifest(
+                run_id=child_run.id,
+                blobs=blobs,
+                frozen_expected=frozen_expected,
+            )
+        except WorkspaceDeliverableUnavailableError as exc:
+            with suppress(Exception):
+                await mark_isolated_workspace_merge_failed(
+                    sessions,
+                    child_run.id,
+                    parent_run_id=child_run.parent_run_id,
+                    checkpoint_id=child_run.checkpoint_id,
+                    lease_epoch=int(child_run.lease_epoch or 0),
+                    declared_output_paths=declared_output_paths or [d.path for d in frozen_expected],
+                    error=exc,
+                    expected_attempt_token=None,
+                )
+            raise
+
+    async def _claim_intent_for_merge() -> tuple[
+        IsolatedWorkspaceCommitResult | None,
+        str | None,
+        tuple[FrozenExpectedDeliverable, ...],
+    ]:
         async with sessions.begin() as db:
             now = shanghai_now(naive=True)
             child = await db.get(AgentRun, child_run.id)
@@ -1207,6 +1550,7 @@ async def commit_isolated_run_deliverables_to_parent(
                         committed=False,
                     ),
                     None,
+                    (),
                 )
             ckpt_key = _canonical_merge_checkpoint_key(child.checkpoint_id)
             await ensure_workspace_merge_intent_in_tx(
@@ -1225,10 +1569,11 @@ async def commit_isolated_run_deliverables_to_parent(
                 .with_for_update()
             )
             if intent is None:
-                return None, None
+                return None, None, ()
+            _, claimed_frozen = _extract_expected_deliverables(intent.declared_output_paths)
             # 终态幂等短路：相同业务提交身份已达 MERGED 时直接返回持久化结果，零重复写盘、零递增版本
             if intent.state == MERGE_INTENT_STATE_MERGED:
-                return _intent_to_commit_result(intent), None
+                return _intent_to_commit_result(intent), None, claimed_frozen
             stale_cutoff = now - timedelta(seconds=_MERGE_STALE_SECONDS)
             if (
                 intent.state == MERGE_INTENT_STATE_MERGING
@@ -1245,6 +1590,7 @@ async def commit_isolated_run_deliverables_to_parent(
                         merge_status="merging",
                     ),
                     None,
+                    claimed_frozen,
                 )
             claim_token = str(uuid4())
             intent.state = MERGE_INTENT_STATE_MERGING
@@ -1252,20 +1598,45 @@ async def commit_isolated_run_deliverables_to_parent(
             intent.merging_started_at = now
             intent.attempts = max(0, int(intent.attempts or 0)) + 1
             if declared_output_paths:
-                intent.declared_output_paths = [str(p) for p in declared_output_paths if isinstance(p, str)]
+                intent.declared_output_paths = _encode_declared_and_frozen_manifest(
+                    declared_output_paths,
+                    existing_raw=intent.declared_output_paths,
+                )
             intent.version = max(1, int(intent.version or 1)) + 1
             intent.update_time = now
             await db.flush()
-            return None, claim_token
+            return None, claim_token, claimed_frozen
 
     if get_tenant_scope().mode == TenantScopeMode.UNSET:
         with system_cross_tenant_scope("sandbox_commit_isolated_deliverables"):
-            claimed_short_circuit, attempt_token = await _claim_intent_for_merge()
+            claimed_short_circuit, attempt_token, claimed_frozen = await _claim_intent_for_merge()
     else:
-        claimed_short_circuit, attempt_token = await _claim_intent_for_merge()
+        claimed_short_circuit, attempt_token, claimed_frozen = await _claim_intent_for_merge()
 
     if claimed_short_circuit is not None:
         return claimed_short_circuit
+
+    effective_frozen = claimed_frozen or frozen_expected
+    if effective_frozen:
+        try:
+            _validate_live_blobs_against_frozen_manifest(
+                run_id=child_run.id,
+                blobs=blobs,
+                frozen_expected=effective_frozen,
+            )
+        except WorkspaceDeliverableUnavailableError as exc:
+            with suppress(Exception):
+                await mark_isolated_workspace_merge_failed(
+                    sessions,
+                    child_run.id,
+                    parent_run_id=child_run.parent_run_id,
+                    checkpoint_id=child_run.checkpoint_id,
+                    lease_epoch=int(child_run.lease_epoch or 0),
+                    declared_output_paths=declared_output_paths or [d.path for d in effective_frozen],
+                    error=exc,
+                    expected_attempt_token=attempt_token,
+                )
+            raise
 
     if not blobs:
         await persist_isolated_workspace_merge_state(
@@ -1313,6 +1684,8 @@ async def commit_isolated_run_deliverables_to_parent(
                 checkpoint_id=child_run.checkpoint_id,
                 conflict_policy=conflict_policy,
                 expected_parent_base_version=expected_parent_base_version,
+                expected_parent_ledger_version=parent_ledger_version,
+                expected_parent_manifest_sha256=parent_ledger_manifest,
                 max_workspace_bytes=active.code_sandbox.workspace_max_bytes,
                 max_workspace_files=active.code_sandbox.workspace_max_files,
                 artifact_settings=active.artifact,
@@ -1353,17 +1726,30 @@ async def commit_isolated_run_deliverables_to_parent(
         )
         return result
     except Exception as exc:
+        failure_status = _classify_merge_failure_status(exc)
         with suppress(Exception):
-            await mark_isolated_workspace_merge_pending_retry(
-                sessions,
-                child_run.id,
-                parent_run_id=child_run.parent_run_id,
-                checkpoint_id=child_run.checkpoint_id,
-                lease_epoch=int(child_run.lease_epoch or 0),
-                declared_output_paths=declared_output_paths or [b.source_path for b in blobs],
-                error=exc,
-                expected_attempt_token=attempt_token,
-            )
+            if failure_status == "failed":
+                await mark_isolated_workspace_merge_failed(
+                    sessions,
+                    child_run.id,
+                    parent_run_id=child_run.parent_run_id,
+                    checkpoint_id=child_run.checkpoint_id,
+                    lease_epoch=int(child_run.lease_epoch or 0),
+                    declared_output_paths=declared_output_paths or [b.source_path for b in blobs],
+                    error=exc,
+                    expected_attempt_token=attempt_token,
+                )
+            else:
+                await mark_isolated_workspace_merge_pending_retry(
+                    sessions,
+                    child_run.id,
+                    parent_run_id=child_run.parent_run_id,
+                    checkpoint_id=child_run.checkpoint_id,
+                    lease_epoch=int(child_run.lease_epoch or 0),
+                    declared_output_paths=declared_output_paths or [b.source_path for b in blobs],
+                    error=exc,
+                    expected_attempt_token=attempt_token,
+                )
         raise
 
 
@@ -1471,7 +1857,7 @@ async def reconcile_pending_isolated_workspace_commits(
                     row.parent_run_id,
                     None if row.checkpoint_id == "__completed__" else row.checkpoint_id,
                     int(row.child_lease_epoch or 0),
-                    [str(p) for p in (row.declared_output_paths or ()) if isinstance(p, str)],
+                    _extract_declared_output_paths(row.declared_output_paths),
                 )
                 for row in rows
             ]
@@ -1498,8 +1884,10 @@ async def reconcile_pending_isolated_workspace_commits(
             if res is not None and res.merge_status != "merging":
                 results.append(res)
         except Exception as exc:
+            failure_status = _classify_merge_failure_status(exc)
             logger.opt(exception=exc).warning(
-                "隔离子工作区合并重试失败，保留 retryable 待下次调度 run_id={} parent_run_id={} err={}",
+                "隔离子工作区合并重试失败，分流状态={} run_id={} parent_run_id={} err={}",
+                failure_status,
                 child_id,
                 p_run_id,
                 type(exc).__name__,
@@ -1510,7 +1898,7 @@ async def reconcile_pending_isolated_workspace_commits(
                     parent_run_id=p_run_id,
                     committed_paths=(),
                     committed=False,
-                    merge_status="pending_retry",
+                    merge_status="failed" if failure_status == "failed" else "pending_retry",
                     last_error=f"{type(exc).__name__}: {exc}"[:500],
                 )
             )

@@ -36,6 +36,7 @@ from app.services.sandbox.mounts import (
     WorkspaceCommitResult,
     WorkspaceOutputConflictError,
     WorkspaceQuotaExceededError,
+    WorkspaceUnrecoverableError,
     WorkspaceVersionConflictError,
     build_safe_tar_gz,
     current_sandbox_node_id,
@@ -118,10 +119,27 @@ _COPY_CHUNK_BYTES = 65536
 FORK_MANIFEST_FILENAME = ".yp-fork-manifest.json"
 WORKSPACE_META_FILENAME = ".yp-workspace-meta.json"
 WORKSPACE_LOCK_FILENAME = ".yp-workspace.lock"
+MERGE_JOURNAL_FILENAME = ".yp-merge-journal.json"
+MERGE_STAGING_LOCK_FILENAME = ".yp-staging.lock"
 MERGE_STALE_SECONDS = 120
 _MAX_APPLIED_MERGE_INTENTS = 256
 _MERGE_STAGING_PREFIXES = (".yp-merge-staging-", ".yp-merge-stage-")
 _CONFLICT_TAG_RE = re.compile(r"[^a-zA-Z0-9_-]")
+
+
+@dataclass(frozen=True, slots=True)
+class MergeJournalRecoveryResult:
+    """未结清 .yp-merge-journal.json 的磁盘核验与前滚恢复结果。"""
+
+    status: Literal["none", "rolled_forward", "partial"]
+    intent_key: str | None = None
+    run_id: str | None = None
+    parent_run_id: str | None = None
+    checkpoint_id: str | None = None
+    parent_version: int | None = None
+    manifest_sha256: str = ""
+    receipt: dict[str, Any] | None = None
+    journal: dict[str, Any] | None = None
 
 
 def canonical_merge_intent_key(run_id: str, checkpoint_id: str | None = None) -> str:
@@ -336,11 +354,16 @@ def read_workspace_meta_sync(workspace_dir: Path) -> dict[str, Any]:
     }
 
 
-def _write_workspace_meta_sync(ws_root: Path, meta: dict[str, Any]) -> None:
-    encoded = json.dumps(meta, ensure_ascii=False, sort_keys=True).encode("utf-8")
+def _fsync_dir_sync(dir_fd: int) -> None:
+    with suppress(OSError):
+        os.fsync(dir_fd)
+
+
+def _write_json_atomic_fsync_sync(ws_root: Path, filename: str, payload: Mapping[str, Any]) -> None:
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
     root_fd = os.open(os.fspath(ws_root), _DIR_FLAGS)
     try:
-        tmp_name = f".yp-tmp-meta-{uuid4().hex}"
+        tmp_name = f".yp-tmp-{uuid4().hex}"
         tmp_fd = os.open(tmp_name, _WRITE_EXCL_FLAGS, 0o644, dir_fd=root_fd)
         try:
             with os.fdopen(tmp_fd, "wb") as stream:
@@ -348,7 +371,10 @@ def _write_workspace_meta_sync(ws_root: Path, meta: dict[str, Any]) -> None:
                 stream.write(encoded)
                 stream.flush()
                 os.fchmod(stream.fileno(), 0o644)
-            os.replace(tmp_name, WORKSPACE_META_FILENAME, src_dir_fd=root_fd, dst_dir_fd=root_fd)
+                with suppress(OSError):
+                    os.fsync(stream.fileno())
+            os.replace(tmp_name, filename, src_dir_fd=root_fd, dst_dir_fd=root_fd)
+            _fsync_dir_sync(root_fd)
         except BaseException:
             if tmp_fd >= 0:
                 os.close(tmp_fd)
@@ -359,14 +385,72 @@ def _write_workspace_meta_sync(ws_root: Path, meta: dict[str, Any]) -> None:
         os.close(root_fd)
 
 
-def compute_workspace_manifest_sync(workspace_dir: Path) -> tuple[str, tuple[str, ...]]:
-    """计算工作区全部常规文件的确定性内容清单 SHA-256 及 /workspace/output 路径列表。"""
+def _write_workspace_meta_sync(ws_root: Path, meta: dict[str, Any]) -> None:
+    _write_json_atomic_fsync_sync(ws_root, WORKSPACE_META_FILENAME, meta)
+
+
+def read_merge_journal_sync(workspace_dir: Path) -> dict[str, Any] | None:
+    """读取未结清的 .yp-merge-journal.json 预写日志；若损坏或为符号链接则失败关闭抛出 WorkspaceUnrecoverableError。"""
     if workspace_dir.is_symlink() or not workspace_dir.is_dir():
-        return hashlib.sha256(b"").hexdigest(), ()
-    ws_root = workspace_dir.resolve()
+        return None
+    journal_path = workspace_dir.resolve() / MERGE_JOURNAL_FILENAME
+    if journal_path.is_symlink():
+        raise WorkspaceUnrecoverableError("工作区合并预写日志不允许为符号链接")
+    if not journal_path.exists():
+        return None
+    if not journal_path.is_file():
+        raise WorkspaceUnrecoverableError("工作区合并预写日志不是常规文件")
+    try:
+        raw = json.loads(journal_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise WorkspaceUnrecoverableError(f"工作区合并预写日志已损坏，拒绝静默覆盖：{type(exc).__name__}") from None
+    if not isinstance(raw, dict):
+        raise WorkspaceUnrecoverableError("工作区合并预写日志结构非法")
+    intent_key = str(raw.get("intent_key") or "").strip()
+    entries = raw.get("entries")
+    base_non_target = raw.get("base_non_target_files")
+    post_manifest = str(raw.get("post_manifest_sha256") or "").strip()
+    if (
+        not intent_key
+        or not isinstance(entries, list)
+        or not entries
+        or not isinstance(base_non_target, dict)
+        or not post_manifest
+    ):
+        raise WorkspaceUnrecoverableError("工作区合并预写日志缺少必需字段")
+    return raw
+
+
+def _write_merge_journal_sync(ws_root: Path, journal: Mapping[str, Any]) -> None:
+    _write_json_atomic_fsync_sync(ws_root, MERGE_JOURNAL_FILENAME, journal)
+
+
+def _remove_merge_journal_sync(ws_root: Path) -> None:
+    root_fd = os.open(os.fspath(ws_root), _DIR_FLAGS)
+    try:
+        with suppress(FileNotFoundError):
+            os.unlink(MERGE_JOURNAL_FILENAME, dir_fd=root_fd)
+        _fsync_dir_sync(root_fd)
+    finally:
+        os.close(root_fd)
+
+
+def _compute_manifest_from_file_map(files: Mapping[str, tuple[str, int]]) -> str:
     digest = hashlib.sha256()
+    for rel, (file_sha, size) in sorted(files.items()):
+        digest.update(f"{rel}:{size}:{file_sha}\n".encode("utf-8"))
+    return digest.hexdigest()
+
+
+def _scan_workspace_files_and_manifest_sync(
+    workspace_dir: Path,
+) -> tuple[dict[str, tuple[str, int]], str, tuple[str, ...]]:
+    """单次扫描工作区全部常规文件，返回 ({rel: (sha256, size)}, manifest_sha256, output_paths)。"""
+    if workspace_dir.is_symlink() or not workspace_dir.is_dir():
+        return {}, hashlib.sha256(b"").hexdigest(), ()
+    ws_root = workspace_dir.resolve()
+    files: dict[str, tuple[str, int]] = {}
     output_paths: list[str] = []
-    entries: list[tuple[str, str, int]] = []
     for dirpath, dirnames, filenames in os.walk(ws_root, followlinks=False):
         dirnames[:] = [
             d
@@ -388,12 +472,203 @@ def compute_workspace_manifest_sync(workspace_dir: Path) -> tuple[str, tuple[str
             if loaded is None:
                 continue
             file_sha, byte_len = loaded
-            entries.append((clean_rel, file_sha, byte_len))
+            files[clean_rel] = (file_sha, byte_len)
             if clean_rel.startswith("output/"):
                 output_paths.append(clean_rel)
-    for rel, file_sha, size in sorted(entries):
-        digest.update(f"{rel}:{size}:{file_sha}\n".encode("utf-8"))
-    return digest.hexdigest(), tuple(sorted(set(output_paths)))
+    return files, _compute_manifest_from_file_map(files), tuple(sorted(set(output_paths)))
+
+
+def compute_workspace_manifest_sync(workspace_dir: Path) -> tuple[str, tuple[str, ...]]:
+    """计算工作区全部常规文件的确定性内容清单 SHA-256 及 /workspace/output 路径列表。"""
+    _, manifest_sha, output_paths = _scan_workspace_files_and_manifest_sync(workspace_dir)
+    return manifest_sha, output_paths
+
+
+def _reconcile_merge_journal_locked(
+    ws_root: Path,
+    *,
+    parent_meta: dict[str, Any],
+    committed_ver: int = 0,
+    recorded_manifest: str | None = None,
+) -> tuple[MergeJournalRecoveryResult, dict[str, Any]]:
+    """在已持有 _workspace_exclusive_flock 的前提下核验并前滚未结清的 .yp-merge-journal.json。
+
+    - ① 非 journal 目标路径发生任何变化或出现未授权文件一律抛 WorkspaceUnrecoverableError；
+    - ② 所有目标文件已等于 post_sha256 且整体清单等于 post_manifest_sha256 时，直接前滚补写 .yp-workspace-meta.json（版本仅递增一次）并删除 journal；
+    - ③ 多文件中途停止（或父任务改写了目标路径）时返回 status='partial' 交由重试合并继续结算。
+    """
+    journal = read_merge_journal_sync(ws_root)
+    if journal is None:
+        return MergeJournalRecoveryResult(status="none"), parent_meta
+
+    intent_key = str(journal["intent_key"])
+    applied_receipts = _sanitize_applied_merge_intents(parent_meta.get("applied_merge_intents"))
+    if intent_key in applied_receipts:
+        # 崩溃发生在 .yp-workspace-meta.json 已写入、但 .yp-merge-journal.json 尚未删除的窗口
+        _remove_merge_journal_sync(ws_root)
+        return MergeJournalRecoveryResult(status="none"), parent_meta
+
+    base_version = max(0, int(journal.get("base_version") or 0))
+    base_manifest = str(journal.get("base_manifest_sha256") or "")
+    meta_ver = max(0, int(parent_meta.get("version") or 0))
+    if meta_ver < base_version:
+        raise WorkspaceUnrecoverableError(
+            f"工作区版本 v{meta_ver} 落后于合并预写日志基线版本 v{base_version}，拒绝恢复"
+        )
+    if (
+        recorded_manifest
+        and base_manifest
+        and committed_ver == base_version
+        and meta_ver == base_version
+        and base_manifest != recorded_manifest
+    ):
+        raise WorkspaceUnrecoverableError(
+            f"合并预写日志基线摘要与账本不匹配（账本={recorded_manifest[:12]}，日志={base_manifest[:12]}）"
+        )
+
+    raw_entries = journal["entries"]
+    entries: list[dict[str, Any]] = []
+    allowed_paths: set[str] = set()
+    for item in raw_entries:
+        if not isinstance(item, dict):
+            raise WorkspaceUnrecoverableError("工作区合并预写日志条目格式非法")
+        target_path = str(item.get("target_path") or "").strip()
+        source_path = str(item.get("source_path") or "").strip()
+        conflict_path = str(item.get("conflict_path") or "").strip()
+        post_sha = str(item.get("post_sha256") or "").strip()
+        if not target_path or not source_path or not post_sha:
+            raise WorkspaceUnrecoverableError("工作区合并预写日志条目缺少目标路径或摘要")
+        allowed_paths.add(target_path)
+        allowed_paths.add(source_path)
+        if conflict_path:
+            allowed_paths.add(conflict_path)
+        entries.append(item)
+
+    base_non_target_raw = journal["base_non_target_files"]
+    base_non_target: dict[str, tuple[str, int]] = {}
+    for rel, info in base_non_target_raw.items():
+        if not isinstance(rel, str) or not isinstance(info, dict):
+            raise WorkspaceUnrecoverableError("工作区合并预写日志非目标基线清单非法")
+        sha = str(info.get("sha256") or "").strip()
+        size = int(info.get("size") or 0)
+        if not sha:
+            raise WorkspaceUnrecoverableError(f"工作区合并预写日志基线条目缺少摘要：{rel}")
+        base_non_target[rel] = (sha, size)
+
+    current_files, current_manifest_sha, current_outputs = _scan_workspace_files_and_manifest_sync(ws_root)
+
+    # ① 严格校验非 journal 目标路径：任何篡改、缺失或未授权新增文件一律抛 WorkspaceUnrecoverableError
+    for rel, expected_pair in base_non_target.items():
+        if rel in allowed_paths:
+            continue
+        actual_pair = current_files.get(rel)
+        if actual_pair != expected_pair:
+            raise WorkspaceUnrecoverableError(
+                f"合并预写日志恢复检测到非目标路径被未授权修改或删除：{rel}"
+            )
+    for rel in current_files:
+        if rel not in allowed_paths and rel not in base_non_target:
+            raise WorkspaceUnrecoverableError(
+                f"合并预写日志恢复检测到未授权新增文件：{rel}"
+            )
+
+    # ② 核验是否所有目标文件已全部落位（替换完成、回执未写崩溃点）-> 直接前滚补写 meta 并删除 journal
+    expected_post_manifest = str(journal["post_manifest_sha256"])
+    all_post_matched = current_manifest_sha == expected_post_manifest and all(
+        current_files.get(str(item["target_path"])) == (str(item["post_sha256"]), int(item.get("post_size") or 0))
+        for item in entries
+    )
+    if all_post_matched:
+        mutated = bool(journal.get("mutated", True))
+        next_version = max(meta_ver, base_version + (1 if mutated else 0))
+        merged_paths = [str(item["target_path"]) for item in entries if bool(item.get("is_clean", True))]
+        conflict_paths = [
+            [str(item["source_path"]), str(item["target_path"])]
+            for item in entries
+            if not bool(item.get("is_clean", True))
+        ]
+        skipped_paths = [str(p) for p in (journal.get("skipped_paths") or ()) if isinstance(p, str)]
+        artifact_ids = [str(a) for a in (journal.get("artifact_ids") or ()) if isinstance(a, str)]
+        committed_flag = bool(mutated and (merged_paths or conflict_paths))
+        receipt: dict[str, Any] = {
+            "merged_paths": merged_paths,
+            "conflict_paths": conflict_paths,
+            "skipped_paths": sorted(set(skipped_paths)),
+            "artifact_ids": artifact_ids,
+            "parent_version": next_version,
+            "manifest_sha256": current_manifest_sha,
+            "committed": committed_flag,
+            "recorded_at_ns": time.time_ns(),
+        }
+        applied_receipts[intent_key] = receipt
+        bounded_receipts = _sanitize_applied_merge_intents(applied_receipts)
+        updated_meta: dict[str, Any] = {
+            "version": next_version,
+            "node_id": parent_meta.get("node_id") or current_sandbox_node_id(),
+            "manifest_sha256": current_manifest_sha,
+            "output_paths": list(current_outputs),
+            "applied_merge_intents": bounded_receipts,
+        }
+        _write_workspace_meta_sync(ws_root, updated_meta)
+        _remove_merge_journal_sync(ws_root)
+        raw_ckpt = journal.get("checkpoint_id")
+        ckpt_val = str(raw_ckpt) if isinstance(raw_ckpt, str) and raw_ckpt else None
+        raw_parent_run = journal.get("parent_run_id")
+        parent_run_val = str(raw_parent_run) if isinstance(raw_parent_run, str) and raw_parent_run else None
+        return (
+            MergeJournalRecoveryResult(
+                status="rolled_forward",
+                intent_key=intent_key,
+                run_id=str(journal.get("run_id") or "") or None,
+                parent_run_id=parent_run_val,
+                checkpoint_id=ckpt_val,
+                parent_version=next_version,
+                manifest_sha256=current_manifest_sha,
+                receipt=receipt,
+                journal=journal,
+            ),
+            updated_meta,
+        )
+
+    raw_ckpt = journal.get("checkpoint_id")
+    ckpt_val = str(raw_ckpt) if isinstance(raw_ckpt, str) and raw_ckpt else None
+    raw_parent_run = journal.get("parent_run_id")
+    parent_run_val = str(raw_parent_run) if isinstance(raw_parent_run, str) and raw_parent_run else None
+    return (
+        MergeJournalRecoveryResult(
+            status="partial",
+            intent_key=intent_key,
+            run_id=str(journal.get("run_id") or "") or None,
+            parent_run_id=parent_run_val,
+            checkpoint_id=ckpt_val,
+            parent_version=meta_ver,
+            manifest_sha256=current_manifest_sha,
+            receipt=None,
+            journal=journal,
+        ),
+        parent_meta,
+    )
+
+
+def recover_workspace_merge_journal_sync(
+    workspace_dir: Path,
+    *,
+    committed_ver: int = 0,
+    recorded_manifest: str | None = None,
+) -> MergeJournalRecoveryResult:
+    """在跨进程排他锁下核验并按需前滚未结清的 .yp-merge-journal.json。"""
+    if workspace_dir.is_symlink() or not workspace_dir.is_dir():
+        return MergeJournalRecoveryResult(status="none")
+    ws_root = workspace_dir.resolve()
+    with _workspace_exclusive_flock(ws_root):
+        meta = read_workspace_meta_sync(ws_root)
+        result, _ = _reconcile_merge_journal_locked(
+            ws_root,
+            parent_meta=meta,
+            committed_ver=committed_ver,
+            recorded_manifest=recorded_manifest,
+        )
+        return result
 
 
 def _assert_expected_base_version(meta: dict[str, Any], expected_base_version: int | None) -> int:
@@ -1417,6 +1692,7 @@ class _StagedDeliverableFile:
     sha256: str
     byte_size: int
     staged_name: str
+    artifact_id: str = ""
 
 
 async def _stream_verified_deliverable_blob_to_staging(
@@ -1478,6 +1754,7 @@ async def _stream_verified_deliverable_blob_to_staging(
         sha256=blob.sha256,
         byte_size=total,
         staged_name=staged_name,
+        artifact_id=blob.artifact_id,
     )
 
 
@@ -1498,10 +1775,12 @@ async def _commit_staged_entries_to_parent_workspace(
     checkpoint_id: str | None = None,
     conflict_policy: Literal["save_conflict_copy", "reject"] = "save_conflict_copy",
     expected_parent_base_version: int | None = None,
+    expected_parent_ledger_version: int | None = None,
+    expected_parent_manifest_sha256: str | None = None,
     max_workspace_bytes: int = MAX_WORKSPACE_BYTES,
     max_workspace_files: int = MAX_WORKSPACE_FILES,
 ) -> IsolatedWorkspaceCommitResult:
-    """将已核验落盘的同卷临时文件清单在父工作区排他锁下原子 os.replace 合入父目录（峰值内存 O(chunk_size)）。"""
+    """将已核验落盘的同卷临时文件清单在父工作区排他锁下经 WAL 预写日志原子 os.replace 合入父目录（峰值内存 O(chunk_size)）。"""
     if not staged_entries:
         return IsolatedWorkspaceCommitResult(
             run_id=run_id,
@@ -1529,6 +1808,12 @@ async def _commit_staged_entries_to_parent_workspace(
             parent_root = _ensure_workspace_root_sync(parent_dir)
             with _workspace_exclusive_flock(parent_root):
                 parent_meta = read_workspace_meta_sync(parent_root)
+                recovery, parent_meta = _reconcile_merge_journal_locked(
+                    parent_root,
+                    parent_meta=parent_meta,
+                    committed_ver=int(expected_parent_ledger_version or 0),
+                    recorded_manifest=expected_parent_manifest_sha256,
+                )
                 applied_receipts = _sanitize_applied_merge_intents(parent_meta.get("applied_merge_intents"))
                 existing_receipt = applied_receipts.get(intent_key)
                 if existing_receipt is not None:
@@ -1547,28 +1832,78 @@ async def _commit_staged_entries_to_parent_workspace(
                         False,
                     )
 
-                actual_version = _assert_expected_base_version(parent_meta, expected_parent_base_version)
+                resuming_partial_journal: dict[str, Any] | None = None
+                if recovery.status == "partial":
+                    if recovery.intent_key != intent_key or recovery.journal is None:
+                        raise WorkspaceUnrecoverableError(
+                            f"父工作区存在未结清的其他合并预写日志（{recovery.intent_key or 'unknown'}），拒绝覆盖写入"
+                        )
+                    resuming_partial_journal = recovery.journal
+
+                if resuming_partial_journal is not None:
+                    journal_base_ver = max(0, int(resuming_partial_journal.get("base_version") or 0))
+                    if expected_parent_base_version is not None and journal_base_ver != expected_parent_base_version:
+                        actual_meta_ver = max(0, int(parent_meta.get("version") or 0))
+                        if actual_meta_ver != expected_parent_base_version:
+                            raise WorkspaceVersionConflictError(
+                                f"工作区基础版本冲突：期望版本 v{expected_parent_base_version}，当前已提交版本为 v{actual_meta_ver}",
+                                expected_version=expected_parent_base_version,
+                                actual_version=actual_meta_ver,
+                            )
+                    actual_version = max(0, int(parent_meta.get("version") or 0))
+                else:
+                    actual_version = _assert_expected_base_version(parent_meta, expected_parent_base_version)
+
+                current_files, current_manifest_sha, _ = _scan_workspace_files_and_manifest_sync(parent_root)
+
+                # 合并前未授权磁盘篡改校验（仅在无未结清部分日志时与已落盘/账本清单严格比对）
+                if resuming_partial_journal is None:
+                    meta_manifest = str(parent_meta.get("manifest_sha256") or "").strip()
+                    if meta_manifest and current_manifest_sha != meta_manifest:
+                        raise WorkspaceUnrecoverableError(
+                            f"合并前检测到父工作区磁盘内容与元数据清单不一致（期望={meta_manifest[:12]}，实际={current_manifest_sha[:12]}），拒绝写入"
+                        )
+                    if (
+                        expected_parent_manifest_sha256
+                        and expected_parent_ledger_version is not None
+                        and actual_version == int(expected_parent_ledger_version)
+                        and current_manifest_sha != expected_parent_manifest_sha256
+                    ):
+                        raise WorkspaceUnrecoverableError(
+                            f"合并前检测到父工作区磁盘内容与租约清单不一致（期望={expected_parent_manifest_sha256[:12]}，实际={current_manifest_sha[:12]}），拒绝写入"
+                        )
+
+                prior_journal_entries_by_source: dict[str, dict[str, Any]] = {}
+                if resuming_partial_journal is not None:
+                    for j_item in resuming_partial_journal.get("entries") or ():
+                        if isinstance(j_item, dict) and isinstance(j_item.get("source_path"), str):
+                            prior_journal_entries_by_source[str(j_item["source_path"])] = j_item
 
                 # 第一阶段：流式哈希预分类所有候选文件，reject 模式下发现冲突立即原子中止、零写入父目录
-                planned: list[tuple[bool, _StagedDeliverableFile, str, tuple[str, int] | None]] = []
+                planned: list[tuple[bool, _StagedDeliverableFile, str, tuple[str, int] | None, str]] = []
                 detected_conflicts: list[str] = []
                 for entry in staged_entries:
                     rel = entry.rel_path
-                    conflict_rel = f"output/conflict-{safe_tag}/{rel}"
-                    parent_existing = _stream_file_hash_and_size_sync(parent_root, rel)
+                    prior_j = prior_journal_entries_by_source.get(rel)
+                    conflict_rel = (
+                        str(prior_j.get("conflict_path") or "").strip()
+                        if prior_j is not None
+                        else ""
+                    ) or f"output/conflict-{safe_tag}/{rel}"
+                    parent_existing = current_files.get(rel)
                     base_entry = manifest.get(rel)
                     if parent_existing is None:
-                        planned.append((True, entry, rel, None))
+                        planned.append((True, entry, rel, None, conflict_rel))
                     else:
                         parent_sha, _ = parent_existing
                         if parent_sha == entry.sha256:
-                            planned.append((True, entry, rel, parent_existing))
+                            planned.append((True, entry, rel, parent_existing, conflict_rel))
                         elif rel.startswith("output/") and base_entry is not None and base_entry.get("sha256") == parent_sha:
-                            planned.append((True, entry, rel, parent_existing))
+                            planned.append((True, entry, rel, parent_existing, conflict_rel))
                         else:
                             detected_conflicts.append(rel)
-                            conflict_existing = _stream_file_hash_and_size_sync(parent_root, conflict_rel)
-                            planned.append((False, entry, conflict_rel, conflict_existing))
+                            conflict_existing = current_files.get(conflict_rel)
+                            planned.append((False, entry, conflict_rel, conflict_existing, conflict_rel))
 
                 if detected_conflicts and conflict_policy == "reject":
                     raise WorkspaceOutputConflictError(
@@ -1577,10 +1912,11 @@ async def _commit_staged_entries_to_parent_workspace(
                     )
 
                 # 第二阶段：批次容量预检（任何单文件或整批合并超出工作区配额前零修改中止）
-                cur_files, cur_bytes = _count_workspace_usage_sync(parent_root)
+                cur_files = len(current_files)
+                cur_bytes = sum(size for _, size in current_files.values())
                 net_add_files = 0
                 net_add_bytes = 0
-                for _is_clean, entry, _target_rel, target_existing in planned:
+                for _is_clean, entry, _target_rel, target_existing, _conflict_rel in planned:
                     if target_existing is None:
                         net_add_files += 1
                         net_add_bytes += entry.byte_size
@@ -1591,13 +1927,94 @@ async def _commit_staged_entries_to_parent_workspace(
                 if cur_bytes + net_add_bytes > max_workspace_bytes:
                     raise WorkspaceQuotaExceededError(f"工作区总容量超过上限（{max_workspace_bytes} B）")
 
+                # 第二点五阶段：首次替换任何目标文件前，原子写入并 fsync 预写合并日志（.yp-merge-journal.json WAL）
+                projected_files = dict(current_files)
+                planned_any_replace = False
+                prior_mutated_relative_to_base = False
+                journal_entries: list[dict[str, Any]] = []
+                journal_allowed_paths: set[str] = set()
+                for is_clean, entry, target_rel, target_existing, conflict_rel in planned:
+                    journal_allowed_paths.add(entry.rel_path)
+                    journal_allowed_paths.add(target_rel)
+                    journal_allowed_paths.add(conflict_rel)
+                    needs_replace = target_existing is None or target_existing[0] != entry.sha256
+                    if needs_replace:
+                        planned_any_replace = True
+                    prior_j = prior_journal_entries_by_source.get(entry.rel_path)
+                    if prior_j is not None:
+                        pre_sha = prior_j.get("pre_sha256")
+                        pre_size = prior_j.get("pre_size")
+                        if pre_sha != entry.sha256:
+                            prior_mutated_relative_to_base = True
+                    else:
+                        pre_sha = target_existing[0] if target_existing is not None else None
+                        pre_size = int(target_existing[1]) if target_existing is not None else None
+                    projected_files[target_rel] = (entry.sha256, entry.byte_size)
+                    journal_entries.append(
+                        {
+                            "source_path": entry.rel_path,
+                            "target_path": target_rel,
+                            "conflict_path": conflict_rel,
+                            "artifact_id": entry.artifact_id,
+                            "is_clean": bool(is_clean),
+                            "pre_sha256": pre_sha,
+                            "pre_size": pre_size,
+                            "post_sha256": entry.sha256,
+                            "post_size": entry.byte_size,
+                        }
+                    )
+
+                will_mutate = bool(planned_any_replace or prior_mutated_relative_to_base)
+                post_manifest_sha256 = _compute_manifest_from_file_map(projected_files)
+                if resuming_partial_journal is not None and isinstance(
+                    resuming_partial_journal.get("base_non_target_files"), dict
+                ):
+                    base_non_target_files = {
+                        str(k): dict(v)
+                        for k, v in resuming_partial_journal["base_non_target_files"].items()
+                        if str(k) not in journal_allowed_paths and isinstance(v, Mapping)
+                    }
+                    journal_base_version = max(actual_version, int(resuming_partial_journal.get("base_version") or 0))
+                    journal_base_manifest = str(resuming_partial_journal.get("base_manifest_sha256") or current_manifest_sha)
+                else:
+                    base_non_target_files = {
+                        rel: {"sha256": f_sha, "size": f_size}
+                        for rel, (f_sha, f_size) in current_files.items()
+                        if rel not in journal_allowed_paths
+                    }
+                    journal_base_version = actual_version
+                    journal_base_manifest = current_manifest_sha
+
+                journal_written = False
+                if will_mutate:
+                    _write_merge_journal_sync(
+                        parent_root,
+                        {
+                            "version": 1,
+                            "intent_key": intent_key,
+                            "run_id": run_id,
+                            "parent_run_id": parent_run_id,
+                            "checkpoint_id": checkpoint_id,
+                            "base_version": journal_base_version,
+                            "base_manifest_sha256": journal_base_manifest,
+                            "post_manifest_sha256": post_manifest_sha256,
+                            "mutated": True,
+                            "base_non_target_files": base_non_target_files,
+                            "entries": journal_entries,
+                            "skipped_paths": sorted(set(skipped)),
+                            "artifact_ids": [str(a) for a in artifact_ids],
+                            "created_at_ns": time.time_ns(),
+                        },
+                    )
+                    journal_written = True
+
                 # 第三阶段：同卷 O_NOFOLLOW 目录句柄下原子 os.replace 落位（零内存拷贝）
                 staging_fd = _open_dir_nofollow(parent_root, [staging_dir_name], create=False)
                 merged: list[str] = []
                 conflicts: list[tuple[str, str]] = []
-                mutated = False
+                mutated = prior_mutated_relative_to_base
                 try:
-                    for is_clean, entry, target_rel, target_existing in planned:
+                    for is_clean, entry, target_rel, target_existing, _conflict_rel in planned:
                         if target_existing is None or target_existing[0] != entry.sha256:
                             parts = target_rel.split("/")
                             dst_parent_fd = _open_dir_nofollow(parent_root, parts[:-1], create=True)
@@ -1608,6 +2025,7 @@ async def _commit_staged_entries_to_parent_workspace(
                                     src_dir_fd=staging_fd,
                                     dst_dir_fd=dst_parent_fd,
                                 )
+                                _fsync_dir_sync(dst_parent_fd)
                                 mutated = True
                             finally:
                                 os.close(dst_parent_fd)
@@ -1654,6 +2072,8 @@ async def _commit_staged_entries_to_parent_workspace(
                             "applied_merge_intents": bounded_receipts,
                         },
                     )
+                if journal_written or resuming_partial_journal is not None:
+                    _remove_merge_journal_sync(parent_root)
                 return None, merged, conflicts, next_version, manifest_sha, mutated
 
         receipt_result, merged_paths, conflict_paths, parent_ver, parent_manifest, did_mutate = await asyncio.to_thread(_commit_all)
@@ -1678,6 +2098,41 @@ async def _commit_staged_entries_to_parent_workspace(
     )
 
 
+def _try_acquire_staging_dir_lock_nb(root_fd: int, staging_dir_name: str) -> tuple[bool, int | None]:
+    """对暂存目录内的 .yp-staging.lock 尝试非阻塞排他锁：若被活跃传输持有则返回 (False, None)。"""
+    try:
+        dir_fd = os.open(staging_dir_name, _DIR_FLAGS, dir_fd=root_fd)
+    except OSError:
+        return False, None
+    try:
+        try:
+            lock_fd = os.open(
+                MERGE_STAGING_LOCK_FILENAME,
+                os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+                0o644,
+                dir_fd=dir_fd,
+            )
+        except FileNotFoundError:
+            # 历史遗留暂存目录无锁文件，且调用方已持 _workspace_exclusive_flock，可安全清扫
+            return True, None
+        except OSError:
+            return False, None
+    finally:
+        os.close(dir_fd)
+
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True, lock_fd
+    except BlockingIOError:
+        os.close(lock_fd)
+        return False, None
+    except OSError as exc:
+        os.close(lock_fd)
+        if exc.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
+            return False, None
+        return False, None
+
+
 def _sweep_stale_merge_staging_dirs_locked(
     ws_root: Path,
     *,
@@ -1685,7 +2140,7 @@ def _sweep_stale_merge_staging_dirs_locked(
     now_ts: float | None = None,
     exclude_name: str | None = None,
 ) -> int:
-    """在已持有 _workspace_exclusive_flock 的前提下清扫超过 stale_seconds 的遗留合并暂存目录。"""
+    """在已持有 _workspace_exclusive_flock 的前提下清扫超过 stale_seconds 且未被活跃进程锁持有的遗留合并暂存目录。"""
     cutoff = (now_ts if now_ts is not None else time.time()) - max(0.0, float(stale_seconds))
     swept = 0
     root_fd = os.open(os.fspath(ws_root), _DIR_FLAGS)
@@ -1702,10 +2157,21 @@ def _sweep_stale_merge_staging_dirs_locked(
                 continue
             if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
                 continue
-            if st.st_mtime <= cutoff:
+            if st.st_mtime > cutoff:
+                continue
+            acquired, lock_fd = _try_acquire_staging_dir_lock_nb(root_fd, name)
+            if not acquired:
+                continue
+            try:
                 with suppress(OSError, ValueError):
                     _remove_dir_recursive_nofollow_sync(root_fd, name)
                     swept += 1
+            finally:
+                if lock_fd is not None:
+                    with suppress(OSError):
+                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                    with suppress(OSError):
+                        os.close(lock_fd)
     finally:
         os.close(root_fd)
     return swept
@@ -1729,7 +2195,7 @@ def sweep_stale_merge_staging_dirs_sync(
         )
 
 
-def _lookup_applied_merge_receipt_sync(
+def lookup_applied_merge_receipt_sync(
     parent_dir: Path,
     *,
     run_id: str,
@@ -1737,14 +2203,22 @@ def _lookup_applied_merge_receipt_sync(
     checkpoint_id: str | None,
     skipped_paths: Sequence[str],
     artifact_ids: Sequence[str],
+    committed_ver: int = 0,
+    recorded_manifest: str | None = None,
 ) -> IsolatedWorkspaceCommitResult | None:
-    """仅当父目录已存在时在排他锁下读取磁盘合并回执；命中时零 mkdir、零重复读 S3、零写盘短路返回。"""
+    """仅当父目录已存在时在排他锁下核验未结清 WAL 日志并读取磁盘合并回执；命中时零 mkdir、零重复读 S3 短路返回。"""
     if parent_dir.is_symlink() or not parent_dir.is_dir():
         return None
     ws_root = parent_dir.resolve()
     intent_key = canonical_merge_intent_key(run_id, checkpoint_id)
     with _workspace_exclusive_flock(ws_root):
         meta = read_workspace_meta_sync(ws_root)
+        _, meta = _reconcile_merge_journal_locked(
+            ws_root,
+            parent_meta=meta,
+            committed_ver=committed_ver,
+            recorded_manifest=recorded_manifest,
+        )
         receipt = _sanitize_applied_merge_intents(meta.get("applied_merge_intents")).get(intent_key)
         if receipt is None:
             return None
@@ -1757,7 +2231,11 @@ def _lookup_applied_merge_receipt_sync(
         )
 
 
-def _prepare_merge_staging_dir_sync(parent_dir: Path) -> tuple[Path, str]:
+_lookup_applied_merge_receipt_sync = lookup_applied_merge_receipt_sync
+
+
+def _prepare_merge_staging_dir_sync(parent_dir: Path) -> tuple[Path, str, int]:
+    """创建同卷暂存目录并在持有 _workspace_exclusive_flock 时立即获取 .yp-staging.lock 非阻塞排他锁，防止慢传输被 120s 误删。"""
     parent_root = _ensure_workspace_root_sync(parent_dir)
     staging_name = f".yp-merge-staging-{uuid4().hex[:16]}"
     with _workspace_exclusive_flock(parent_root):
@@ -1767,13 +2245,35 @@ def _prepare_merge_staging_dir_sync(parent_dir: Path) -> tuple[Path, str]:
             exclude_name=staging_name,
         )
         staging_fd = _open_dir_nofollow(parent_root, [staging_name], create=True)
-        os.close(staging_fd)
-    return parent_root / staging_name, staging_name
+        lock_fd = -1
+        try:
+            lock_fd = os.open(
+                MERGE_STAGING_LOCK_FILENAME,
+                os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
+                0o644,
+                dir_fd=staging_fd,
+            )
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BaseException:
+            if lock_fd >= 0:
+                with suppress(OSError):
+                    os.close(lock_fd)
+            raise
+        finally:
+            os.close(staging_fd)
+    return parent_root / staging_name, staging_name, lock_fd
 
 
-def _cleanup_merge_staging_dir_sync(staging_dir: Path) -> None:
-    if staging_dir.exists() and not staging_dir.is_symlink():
-        shutil.rmtree(staging_dir, ignore_errors=True)
+def _cleanup_merge_staging_dir_sync(staging_dir: Path, lock_fd: int | None = None) -> None:
+    try:
+        if staging_dir.exists() and not staging_dir.is_symlink():
+            shutil.rmtree(staging_dir, ignore_errors=True)
+    finally:
+        if lock_fd is not None and lock_fd >= 0:
+            with suppress(OSError):
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            with suppress(OSError):
+                os.close(lock_fd)
 
 
 async def commit_deliverable_blobs_to_parent_workspace(
@@ -1790,15 +2290,18 @@ async def commit_deliverable_blobs_to_parent_workspace(
     checkpoint_id: str | None = None,
     conflict_policy: Literal["save_conflict_copy", "reject"] = "save_conflict_copy",
     expected_parent_base_version: int | None = None,
+    expected_parent_ledger_version: int | None = None,
+    expected_parent_manifest_sha256: str | None = None,
     max_workspace_bytes: int = MAX_WORKSPACE_BYTES,
     max_workspace_files: int = MAX_WORKSPACE_FILES,
     artifact_settings: ArtifactStorageSettings | None = None,
 ) -> IsolatedWorkspaceCommitResult:
-    """以子运行已提交的不可变 READY Artifact 对象存储为唯一真相源，流式核验 SHA-256 后原子落盘至父工作区。
+    """以子运行已提交的不可变 READY Artifact 对象存储为唯一真相源，流式核验 SHA-256 后经 WAL 原子落盘至父工作区。
 
     - 严禁读取可变子工作区磁盘文件正文（仅在子目录仍存在时可选读取只读 `.yp-fork-manifest.json` 辅助三方冲突判定）。
     - 即使子代理在暂存/发布后篡改或删除了工作区磁盘文件，父工作区仍只接收经 `artifact.sha256` 校验的不可变正式字节。
-    - 崩溃边界幂等：若磁盘 `.yp-workspace-meta.json` 已持久化 `(run_id, checkpoint_id)` 回执，直接短路返回而不产生冲突副本或二次升版。
+    - 崩溃边界幂等：若磁盘 `.yp-workspace-meta.json` 已持久化 `(run_id, checkpoint_id)` 回执，
+      或 `.yp-merge-journal.json` 已全部落位，直接前滚/短路返回而不产生冲突副本或二次升版。
     """
     if not deliverables:
         return IsolatedWorkspaceCommitResult(
@@ -1863,6 +2366,8 @@ async def commit_deliverable_blobs_to_parent_workspace(
         checkpoint_id=checkpoint_id,
         skipped_paths=skipped,
         artifact_ids=[b.artifact_id for b in normalized_blobs],
+        committed_ver=int(expected_parent_ledger_version or 0),
+        recorded_manifest=expected_parent_manifest_sha256,
     )
     if fast_receipt is not None:
         return fast_receipt
@@ -1871,7 +2376,7 @@ async def commit_deliverable_blobs_to_parent_workspace(
     if child_dir is not None and child_dir.is_dir() and not child_dir.is_symlink():
         manifest = await asyncio.to_thread(_load_fork_manifest_sync, child_dir.resolve())
 
-    staging_dir, staging_dir_name = await asyncio.to_thread(_prepare_merge_staging_dir_sync, parent_dir)
+    staging_dir, staging_dir_name, staging_lock_fd = await asyncio.to_thread(_prepare_merge_staging_dir_sync, parent_dir)
     try:
         staged_entries: list[_StagedDeliverableFile] = []
         committed_artifact_ids: list[str] = []
@@ -1902,11 +2407,13 @@ async def commit_deliverable_blobs_to_parent_workspace(
             checkpoint_id=checkpoint_id,
             conflict_policy=conflict_policy,
             expected_parent_base_version=expected_parent_base_version,
+            expected_parent_ledger_version=expected_parent_ledger_version,
+            expected_parent_manifest_sha256=expected_parent_manifest_sha256,
             max_workspace_bytes=max_workspace_bytes,
             max_workspace_files=max_workspace_files,
         )
     finally:
-        await asyncio.to_thread(_cleanup_merge_staging_dir_sync, staging_dir)
+        await asyncio.to_thread(_cleanup_merge_staging_dir_sync, staging_dir, staging_lock_fd)
 
 
 class LocalWorkspaceStorageAdapter:

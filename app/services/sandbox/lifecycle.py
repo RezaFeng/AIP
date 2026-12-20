@@ -34,7 +34,7 @@ from app.core.tenant import TenantScopeMode, get_tenant_scope, system_cross_tena
 from app.db.redis_client import get_redis_pool
 from app.models.base import shanghai_now
 from app.models.run import AgentRun
-from app.models.sandbox import SandboxLease
+from app.models.sandbox import SandboxLease, WorkspaceMergeIntent
 from app.services.artifacts.access import resolve_sandbox_input_artifacts
 from app.services.artifacts.blob import (
     SANDBOX_BLOB_NAMESPACE,
@@ -75,11 +75,13 @@ from app.services.sandbox.mounts import (
     validate_mount_plan_against_capabilities,
 )
 from app.services.sandbox.storage import (
+    MergeJournalRecoveryResult,
     WorkspacePathLockRegistry,
     WorkspaceStorage,
     compute_workspace_manifest_sync,
     fork_workspace_from_parent,
     read_workspace_meta_sync,
+    recover_workspace_merge_journal_sync,
     sync_workspace_meta_sync,
 )
 
@@ -1065,6 +1067,85 @@ class SandboxSessionManager:
                 continue
         raise RuntimeError("登记纯存储平面沙箱账本失败")
 
+    async def _sync_rolled_forward_merge_journal_to_db(
+        self,
+        sessions: async_sessionmaker[AsyncSession],
+        scope: SandboxScope,
+        recovery: MergeJournalRecoveryResult,
+        *,
+        node_id: str,
+    ) -> None:
+        """将未结清 .yp-merge-journal.json 前滚补写的结果同步至 SandboxLease 与 WorkspaceMergeIntent。"""
+        receipt = recovery.receipt or {}
+        now = shanghai_now(naive=True)
+
+        async def _apply() -> None:
+            async with sessions.begin() as db:
+                lease = await db.scalar(
+                    select(SandboxLease)
+                    .where(SandboxLease.scope_key == scope.scope_key)
+                    .with_for_update()
+                )
+                if lease is not None and lease.state != SandboxLeaseState.DESTROYED:
+                    if recovery.parent_version is not None and int(recovery.parent_version) >= int(lease.workspace_version or 0):
+                        lease.workspace_version = int(recovery.parent_version)
+                    if recovery.manifest_sha256:
+                        lease.workspace_manifest_sha256 = recovery.manifest_sha256
+                    lease.workspace_node_id = node_id
+                    lease.last_active_at = now
+                if recovery.run_id:
+                    ckpt_key = (recovery.checkpoint_id or "").strip()[:128] or "__completed__"
+                    intent = await db.scalar(
+                        select(WorkspaceMergeIntent)
+                        .where(
+                            WorkspaceMergeIntent.child_run_id == recovery.run_id,
+                            WorkspaceMergeIntent.checkpoint_id == ckpt_key,
+                            WorkspaceMergeIntent.is_deleted == 0,
+                        )
+                        .with_for_update()
+                    )
+                    if intent is None and ckpt_key != "__completed__":
+                        intent = await db.scalar(
+                            select(WorkspaceMergeIntent)
+                            .where(
+                                WorkspaceMergeIntent.child_run_id == recovery.run_id,
+                                WorkspaceMergeIntent.checkpoint_id == "__completed__",
+                                WorkspaceMergeIntent.is_deleted == 0,
+                            )
+                            .with_for_update()
+                        )
+                    if intent is not None and intent.state != "merged":
+                        intent.state = "merged"
+                        intent.merge_attempt_token = None
+                        intent.merging_started_at = None
+                        intent.next_retry_at = None
+                        intent.merged_paths = [str(p) for p in (receipt.get("merged_paths") or ()) if isinstance(p, str)]
+                        raw_conflicts = receipt.get("conflict_paths")
+                        intent.conflict_paths = [
+                            [str(pair[0]), str(pair[1])]
+                            for pair in (raw_conflicts if isinstance(raw_conflicts, list) else ())
+                            if isinstance(pair, (list, tuple)) and len(pair) >= 2
+                        ]
+                        intent.skipped_paths = [str(p) for p in (receipt.get("skipped_paths") or ()) if isinstance(p, str)]
+                        receipt_arts = [str(a) for a in (receipt.get("artifact_ids") or ()) if isinstance(a, str)]
+                        if receipt_arts:
+                            intent.artifact_ids = receipt_arts
+                        if recovery.parent_version is not None:
+                            intent.result_parent_version = int(recovery.parent_version)
+                        if recovery.manifest_sha256:
+                            intent.result_parent_manifest_sha256 = recovery.manifest_sha256
+                        intent.committed = bool(receipt.get("committed"))
+                        intent.last_error = None
+                        intent.merged_at = now
+                        intent.version = max(1, int(intent.version or 1)) + 1
+                        intent.update_time = now
+
+        if get_tenant_scope().mode == TenantScopeMode.UNSET:
+            with tenant_scope(scope.tenant_id):
+                await _apply()
+        else:
+            await _apply()
+
     async def verify_persistent_volume_recoverable(
         self,
         sessions: async_sessionmaker[AsyncSession],
@@ -1093,17 +1174,36 @@ class SandboxSessionManager:
         else:
             async with sessions() as db:
                 lease = await db.scalar(select(SandboxLease).where(SandboxLease.scope_key == scope.scope_key))
+        cur_node = current_sandbox_node_id()
         if lease is None or lease.state == SandboxLeaseState.DESTROYED:
+            # 即使尚无活跃租约行，若磁盘存在未结清合并预写日志也必须先核验/前滚
+            recovery = await asyncio.to_thread(recover_workspace_merge_journal_sync, ws_dir)
+            if recovery.status == "rolled_forward":
+                await self._sync_rolled_forward_merge_journal_to_db(sessions, scope, recovery, node_id=cur_node)
             return True
         committed_ver = int(getattr(lease, "workspace_version", 0) or 0)
         recorded_node = getattr(lease, "workspace_node_id", None)
         recorded_manifest = getattr(lease, "workspace_manifest_sha256", None)
         snapshot_key = lease.snapshot_storage_key
-        if committed_ver <= 0 and not recorded_node and not recorded_manifest:
-            return True
-        cur_node = current_sandbox_node_id()
         # 仅在静态休眠态强制比对全量文件摘要；活跃态容器可能正在执行写入但仍严格校验版本与节点归属
         check_manifest = lease.state == SandboxLeaseState.HIBERNATED
+        journal_recovery = await asyncio.to_thread(
+            recover_workspace_merge_journal_sync,
+            ws_dir,
+            committed_ver=committed_ver,
+            recorded_manifest=recorded_manifest if check_manifest else None,
+        )
+        if journal_recovery.status == "rolled_forward":
+            await self._sync_rolled_forward_merge_journal_to_db(sessions, scope, journal_recovery, node_id=cur_node)
+            if journal_recovery.parent_version is not None:
+                committed_ver = max(committed_ver, int(journal_recovery.parent_version))
+            if journal_recovery.manifest_sha256:
+                recorded_manifest = journal_recovery.manifest_sha256
+            recorded_node = cur_node
+        if committed_ver <= 0 and not recorded_node and not recorded_manifest:
+            return True
+        # 若存在已验证非目标文件无篡改的部分合并日志，豁免因日志在途目标文件导致的整体清单偏差，交由重试合并继续结算
+        effective_check_manifest = check_manifest and journal_recovery.status != "partial"
         valid, reason, _local_ver, _local_manifest = await asyncio.to_thread(
             _validate_local_volume_against_ledger_sync,
             ws_dir,
@@ -1111,7 +1211,7 @@ class SandboxSessionManager:
             recorded_node=recorded_node,
             recorded_manifest=recorded_manifest,
             cur_node=cur_node,
-            check_manifest=check_manifest,
+            check_manifest=effective_check_manifest,
         )
         if valid:
             return True
