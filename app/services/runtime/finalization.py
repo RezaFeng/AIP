@@ -6,7 +6,6 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
 from types import EllipsisType
 from typing import Any
 
@@ -66,7 +65,6 @@ from app.services.runtime.attempts import (
     flush_post_commit_signals,
     notify_run_event,
     pop_post_commit_signals,
-    queue_run_notification,
     transition_run_state,
 )
 from app.services.runtime.contracts import (

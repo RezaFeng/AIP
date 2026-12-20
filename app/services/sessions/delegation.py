@@ -108,7 +108,6 @@ from app.services.runtime.lifecycle import (
 )
 from app.services.runtime.supervision import (
     list_child_runs,
-    set_run_execution_mode,
     transfer_supervised_runs_on_handoff,
     update_run_wait_dependencies,
 )
@@ -212,10 +211,12 @@ __all__ = [
     "register_delegation_resume_formatter",
     "register_space_delegation_provider",
     "register_wait_dependencies",
+    "format_agent_frozen_prompt",
     "resolve_effective_max_delegation_depth",
     "resolve_space_delegation_target",
     "set_delegation_artifact_settings",
     "set_max_parallel_subagents",
+    "snapshot_agent_run_bindings",
     "subagent_dispatch_blocked_predicate",
     "subagent_slot_key",
     "transfer_pending_delivery_targets",
@@ -1065,6 +1066,56 @@ async def _load_valid_specialist(
     return agent, card
 
 
+def format_agent_frozen_prompt(
+    agent: AgentConfig,
+    *,
+    user_name: str | None = None,
+) -> str:
+    """统一渲染并冻结智能体系统提示词（供 delegation / workspace_tasks / handoff 共享）。"""
+    return (
+        render_agent_prompt(
+            agent.system_prompt or "",
+            agent_name=agent.name,
+            user_name=user_name,
+            enabled_variables=agent.prompt_variables or [],
+        )
+        if agent.prompt_variables
+        else (agent.system_prompt or "")
+    )
+
+
+async def snapshot_agent_run_bindings(
+    db: AsyncSession,
+    *,
+    run_id: str,
+    agent: AgentConfig,
+    actor_id: int,
+    mcp_settings: McpSettings | None = None,
+    access_tier: str | None = None,
+) -> None:
+    """统一固化专职智能体的技能与工具快照（自动处理跨用户发布版技能/MCP 投影）。"""
+    is_shared_spec = agent.owner_id != actor_id
+    pub_skill_ids = extract_published_agent_skill_ids(agent) if is_shared_spec else None
+    pub_mcp_conns = extract_published_agent_mcp_connections(agent) if is_shared_spec else None
+    await snapshot_run_skills(
+        db,
+        run_id,
+        agent.id,
+        actor_id,
+        agent_owner_id=agent.owner_id,
+        override_skill_ids=pub_skill_ids,
+    )
+    await snapshot_run_tools(
+        db,
+        run_id,
+        agent.id,
+        actor_id,
+        settings=mcp_settings,
+        access_tier=access_tier,
+        override_bindings=pub_mcp_conns,
+    )
+
+
 async def _inherit_run_bindings(
     db: AsyncSession,
     *,
@@ -1567,25 +1618,13 @@ async def _spawn_child_run(
             budget_status=str(rej["budget_status"]),
         )
     if specialist is not None:
-        is_shared_spec = specialist.owner_id != cred_actor_id
-        pub_skill_ids = extract_published_agent_skill_ids(specialist) if is_shared_spec else None
-        pub_mcp_conns = extract_published_agent_mcp_connections(specialist) if is_shared_spec else None
-        await snapshot_run_skills(
+        await snapshot_agent_run_bindings(
             db,
-            run.id,
-            specialist.id,
-            cred_actor_id,
-            agent_owner_id=specialist.owner_id,
-            override_skill_ids=pub_skill_ids,
-        )
-        await snapshot_run_tools(
-            db,
-            run.id,
-            specialist.id,
-            cred_actor_id,
-            settings=mcp_settings,
+            run_id=run.id,
+            agent=specialist,
+            actor_id=cred_actor_id,
+            mcp_settings=mcp_settings,
             access_tier=child_access_tier,
-            override_bindings=pub_mcp_conns,
         )
     else:
         await _inherit_run_bindings(

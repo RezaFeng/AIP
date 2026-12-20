@@ -10,7 +10,7 @@ from app.core.custom_exception import CustomException
 from app.core.enums.agent import AgentDelegationMode, AgentWorkspaceMode
 from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelCapability
-from app.core.enums.run import RunState, SessionModelReason, SessionSubmissionReason, TaskIntentKind
+from app.core.enums.run import SessionModelReason, SessionSubmissionReason, TaskIntentKind
 from app.core.settings import ArtifactStorageSettings, McpSettings, RunRuntimeSettings
 from app.models.agent import AgentConfig
 from app.models.auth import Admin

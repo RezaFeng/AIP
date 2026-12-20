@@ -9,12 +9,12 @@ from hashlib import sha256
 import inspect
 import json
 from typing import Any, Protocol
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.tools import Tool
-from sqlalchemy import func, or_, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.context_budget import estimate_tokens
@@ -37,12 +37,9 @@ from app.schemas.blackboard import (
 from app.schemas.task_list import summarize_task_list_progress
 from app.services.agents.service import (
     ensure_user_default_agent,
-    extract_published_agent_mcp_connections,
-    extract_published_agent_skill_ids,
     format_specialist_roster_line,
     load_invokable_agent,
     normalize_delegation_card,
-    render_agent_prompt,
     resolve_direct_agent_workspace_mode,
 )
 from app.services.artifacts.access import load_accessible_artifacts_by_ids
@@ -81,8 +78,10 @@ from app.services.runtime.queries import load_run_user_message_and_attachments
 from app.services.sessions.blackboard import build_session_blackboard_out
 from app.services.sessions.delegation import (
     build_child_deliveries,
+    format_agent_frozen_prompt,
     load_delegatable_roster,
     resolve_effective_max_delegation_depth,
+    snapshot_agent_run_bindings,
     transfer_pending_delivery_targets,
 )
 from app.services.sessions.inbox import INBOX_SOURCE_WORKSPACE_TASK_TERMINAL, enqueue_session_inbox_event
@@ -92,7 +91,6 @@ from app.services.sessions.service import (
     list_space_topic_sessions,
     validate_session_model,
 )
-from app.services.skills.bindings import snapshot_run_skills
 from app.services.auth.authorization import ToolDefinition
 from app.services.tools.bindings import (
     ToolCatalogEntry,
@@ -103,7 +101,6 @@ from app.services.tools.bindings import (
     make_native_tool,
     register_tool_source,
     resolve_run_access_tier,
-    snapshot_run_tools,
     supports_tools,
 )
 
@@ -118,9 +115,7 @@ CANCEL_WORKSPACE_TASK_TOOL = "cancel_workspace_task"
 HANDOFF_TO_AGENT_TOOL = "handoff_to_agent"
 
 _WORKSPACE_DELIVERY_META_KEY = "workspace_task_delivery"
-# 有界升级窗口旧格式单向兼容读取开关（退出判据：count_legacy_workspace_task_deliveries(db) == 0）
-LEGACY_WORKSPACE_TASK_DELIVERY_COMPAT_ENABLED = True
-_LEGACY_WORKSPACE_TASK_NOTIFY_PREFIX = "ws_task_notify:"
+# 跨会话工作区任务已完成历史 ws_task_notify: 兼容窗口排空并下线，统一仅以 delivery_target_session_id 为准
 
 
 def _derive_workspace_task_request_key(
@@ -848,16 +843,7 @@ def _make_dispatch_workspace_task_tool(context: ToolContext) -> Tool[Any]:
                         await db.flush()
 
                     assert target_session is not None
-                    frozen_prompt = (
-                        render_agent_prompt(
-                            target_agent.system_prompt or "",
-                            agent_name=target_agent.name,
-                            user_name=actor_name,
-                            enabled_variables=target_agent.prompt_variables,
-                        )
-                        if target_agent.prompt_variables
-                        else target_agent.system_prompt
-                    )
+                    frozen_prompt = format_agent_frozen_prompt(target_agent, user_name=actor_name)
                     ws_mode = (
                         resolve_direct_agent_workspace_mode(target_agent, owner_id=owner_id)
                         if not target_agent.is_system_default
@@ -916,24 +902,12 @@ def _make_dispatch_workspace_task_tool(context: ToolContext) -> Tool[Any]:
                         unknown=False,
                     )
 
-                    is_shared_target = target_agent.owner_id != owner_id
-                    pub_skill_ids = extract_published_agent_skill_ids(target_agent) if is_shared_target else None
-                    pub_mcp_conns = extract_published_agent_mcp_connections(target_agent) if is_shared_target else None
-                    await snapshot_run_skills(
+                    await snapshot_agent_run_bindings(
                         db,
-                        spawned.id,
-                        target_agent.id,
-                        owner_id,
-                        agent_owner_id=target_agent.owner_id,
-                        override_skill_ids=pub_skill_ids,
-                    )
-                    await snapshot_run_tools(
-                        db,
-                        spawned.id,
-                        target_agent.id,
-                        owner_id,
-                        settings=ctx.settings.mcp if ctx.settings is not None else None,
-                        override_bindings=pub_mcp_conns,
+                        run_id=spawned.id,
+                        agent=target_agent,
+                        actor_id=owner_id,
+                        mcp_settings=ctx.settings.mcp if ctx.settings is not None else None,
                     )
                     await touch_project_activity(db, project.id, owner_id)
                     queue_run_notification(db, spawned.id)
@@ -1641,16 +1615,7 @@ def _make_handoff_to_agent_tool(context: ToolContext) -> Tool[Any]:
                     raise ModelRetry(str(exc.detail if isinstance(exc, CustomException) else exc)) from None
 
                 actor = await db.get(Admin, owner_id)
-                frozen_prompt = (
-                    render_agent_prompt(
-                        target_agent.system_prompt or "",
-                        agent_name=target_agent.name,
-                        user_name=(actor.username if actor is not None else None),
-                        enabled_variables=target_agent.prompt_variables,
-                    )
-                    if target_agent.prompt_variables
-                    else target_agent.system_prompt
-                )
+                frozen_prompt = format_agent_frozen_prompt(target_agent, user_name=(actor.username if actor is not None else None))
                 ws_mode = (
                     AgentWorkspaceMode.SHARED.value
                     if target_agent.is_system_default
@@ -1699,24 +1664,12 @@ def _make_handoff_to_agent_tool(context: ToolContext) -> Tool[Any]:
                 except RootBudgetExceededError as exc:
                     raise ModelRetry(f"目标根任务配额不足，已拒绝受控转交：{exc}") from None
 
-                is_shared_target = target_agent.owner_id != owner_id
-                pub_skill_ids = extract_published_agent_skill_ids(target_agent) if is_shared_target else None
-                pub_mcp_conns = extract_published_agent_mcp_connections(target_agent) if is_shared_target else None
-                await snapshot_run_skills(
+                await snapshot_agent_run_bindings(
                     db,
-                    spawned.id,
-                    target_agent.id,
-                    owner_id,
-                    agent_owner_id=target_agent.owner_id,
-                    override_skill_ids=pub_skill_ids,
-                )
-                await snapshot_run_tools(
-                    db,
-                    spawned.id,
-                    target_agent.id,
-                    owner_id,
-                    settings=ctx.settings.mcp if ctx.settings is not None else None,
-                    override_bindings=pub_mcp_conns,
+                    run_id=spawned.id,
+                    agent=target_agent,
+                    actor_id=owner_id,
+                    mcp_settings=ctx.settings.mcp if ctx.settings is not None else None,
                 )
                 if loaded_arts:
                     filtered_ctx_ids = filter_vision_context_ids(
@@ -1822,89 +1775,31 @@ class HandoffToolSource:
         )
 
 
-def _parse_legacy_workspace_task_notify_session_id(request_key: str | None) -> str | None:
-    """有界单向旧格式解析：从 `ws_task_notify:<origin_session_id>:<unique_id>` 提取并校验标准 UUID 会话 ID。"""
-    raw = (request_key or "").strip()
-    if not raw.startswith(_LEGACY_WORKSPACE_TASK_NOTIFY_PREFIX):
-        return None
-    parts = raw.split(":", 2)
-    if len(parts) < 3:
-        return None
-    candidate = parts[1].strip()
-    if not candidate:
-        return None
-    try:
-        UUID(candidate)
-    except ValueError:
-        return None
-    return candidate
-
-
-async def count_legacy_workspace_task_deliveries(
-    db: AsyncSession,
-    *,
-    include_terminal: bool = False,
-) -> int:
-    """存量排空巡检查询：统计升级前 `ws_task_notify:%` 且 `delivery_target_session_id IS NULL` 的未终态工作区任务数量。"""
-    conditions = [
-        AgentRun.is_deleted == 0,
-        AgentRun.parent_run_id.is_(None),
-        AgentRun.delivery_target_session_id.is_(None),
-        or_(AgentRun.space_id.is_not(None), AgentRun.project_id.is_not(None)),
-        AgentRun.request_key.like(f"{_LEGACY_WORKSPACE_TASK_NOTIFY_PREFIX}%"),
-    ]
-    if not include_terminal:
-        conditions.append(AgentRun.state.not_in(TERMINAL_STATES))
-    total = await db.scalar(select(func.count(AgentRun.id)).where(*conditions))
-    return int(total or 0)
-
-
 async def on_workspace_task_run_state_changed(db: AsyncSession, run: AgentRun, state: str, now: datetime) -> None:
-    """工作区任务（notify_on_complete=True）进入终态时，按 delivery_target_session_id 与 origin_cancel_epoch 向发起会话投递无损反应式收件箱通知。
-
-    升级窗口内保留有界单向旧格式兼容读取（仅限具备 space_id/project_id 且 session_id != origin_session_id 的工作区后台任务，
-    严禁个人私有会话通过 request_key 伪造跨会话投递），退出判据为 `count_legacy_workspace_task_deliveries(db) == 0`。
-    """
+    """工作区任务（notify_on_complete=True）进入终态时，严格按 delivery_target_session_id 与 origin_cancel_epoch 投递收件箱通知。"""
     if state not in TERMINAL_STATES or run.parent_run_id is not None:
         return
     origin_session_id = (run.delivery_target_session_id or "").strip()
-    is_legacy_delivery = False
     if not origin_session_id:
-        if not LEGACY_WORKSPACE_TASK_DELIVERY_COMPAT_ENABLED:
-            return
-        if run.space_id is None and run.project_id is None:
-            return
-        legacy_sid = _parse_legacy_workspace_task_notify_session_id(run.request_key)
-        if not legacy_sid or legacy_sid == run.session_id:
-            return
-        origin_session_id = legacy_sid
-        is_legacy_delivery = True
+        return
 
-    if is_legacy_delivery:
-        origin_cancel_epoch = max(0, int(run.cancel_epoch or 0))
+    delivery_meta = await _load_workspace_task_delivery_meta(db, run.id)
+    if delivery_meta is not None:
+        if str(delivery_meta.get("origin_session_id") or "").strip() != origin_session_id:
+            return
+        origin_cancel_epoch = max(0, int(delivery_meta.get("origin_cancel_epoch", 0) or 0))
     else:
-        delivery_meta = await _load_workspace_task_delivery_meta(db, run.id)
-        if delivery_meta is not None:
-            if str(delivery_meta.get("origin_session_id") or "").strip() != origin_session_id:
-                return
-            origin_cancel_epoch = max(0, int(delivery_meta.get("origin_cancel_epoch", 0) or 0))
-        else:
-            # 仅对明确属于工作区任务（非转交解绑的后台子代理）提供无元数据直建运行兜底
-            req_key = run.request_key or ""
-            if origin_session_id == run.session_id and not req_key.startswith(("ws_task:", "space:")):
-                return
-            origin_cancel_epoch = max(0, int(run.cancel_epoch or 0))
+        req_key = run.request_key or ""
+        if origin_session_id == run.session_id and not req_key.startswith(("ws_task:", "space:")):
+            return
+        origin_cancel_epoch = max(0, int(run.cancel_epoch or 0))
 
     origin_session = await db.get(AgentSession, origin_session_id)
     if origin_session is None or origin_session.is_deleted != 0 or origin_session.archived:
         return
-    if int(origin_session.tenant_id) != int(run.tenant_id):
-        return
-    if origin_session.space_id != run.space_id:
+    if int(origin_session.tenant_id) != int(run.tenant_id) or origin_session.space_id != run.space_id:
         return
     if run.project_id is not None and origin_session.project_id != run.project_id:
-        return
-    if is_legacy_delivery and run.project_id is None and origin_session.project_id is not None:
         return
     if run.space_id is None and int(origin_session.owner_id) != int(run.owner_id):
         return

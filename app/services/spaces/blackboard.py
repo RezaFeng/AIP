@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.context_budget import ProportionalContextBudgeter, pack_items_within_budget
 from app.core.enums.artifact import ArtifactVisibility
 from app.core.enums.common import MessageRole
-from app.core.enums.run import InterruptState, RunExecutionPhase, RunState
+from app.core.enums.run import InterruptState, RunState
 from app.core.enums.space import SpaceFileSource, SpaceSenderType
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
@@ -26,20 +26,17 @@ from app.schemas.blackboard import (
     BlackboardSnapshotOut,
     BlackboardTaskItemOut,
     blackboard_timestamp_seconds,
-    classify_blackboard_task_status,
-    compute_blackboard_fingerprint,
+    build_blackboard_task_item,
+    build_blackboard_topic_item,
+    finalize_blackboard_snapshot,
     format_blackboard_file_line,
     format_blackboard_prompt_run_state,
     format_blackboard_task_line,
     format_blackboard_topic_line,
     format_topic_digest_snippet,
-    max_blackboard_timestamp,
-    normalize_topic_digest,
     render_blackboard_files_markdown,
-    render_blackboard_prompt_markdown,
     render_blackboard_tasks_markdown,
     render_blackboard_topics_markdown,
-    safe_interrupt_kind,
 )
 from app.schemas.task_list import summarize_task_list_progress
 from app.services.agents.service import format_specialist_roster_line, normalize_delegation_card
@@ -687,20 +684,19 @@ def _project_space_blackboard_tasks(
     active_tasks: list[BlackboardTaskItemOut] = []
     for run in runs:
         is_sub = run.parent_run_id is not None
-        if run.agent_id is not None:
-            actor_name = state.agent_names.get(int(run.agent_id), f"智能体#{run.agent_id}")
-        else:
-            actor_name = (run.display_name or "临时子代理") if is_sub else SPACE_ASSISTANT_NAME
-        intr_kind = safe_interrupt_kind(state.pending_interrupts.get(run.id) or run.active_interrupt_kind)
-        status_kind, status_label = classify_blackboard_task_status(run.state, run.execution_phase, intr_kind)
+        actor_name = (
+            state.agent_names.get(int(run.agent_id), f"智能体#{run.agent_id}")
+            if run.agent_id is not None
+            else ((run.display_name or "临时子代理") if is_sub else SPACE_ASSISTANT_NAME)
+        )
         title = (
             run.display_name
             or state.session_title_by_id.get(run.session_id or "", "")
             or state.input_by_run_id.get(run.id, "")
             or actor_name
-        )[:128]
+        )
         active_tasks.append(
-            BlackboardTaskItemOut(
+            build_blackboard_task_item(
                 run_id=run.id,
                 session_id=run.session_id,
                 thread_id=run.thread_id,
@@ -708,13 +704,10 @@ def _project_space_blackboard_tasks(
                 agent_id=run.agent_id,
                 actor_name=actor_name,
                 title=title,
-                state=RunState(run.state),
-                execution_phase=run.execution_phase or RunExecutionPhase.QUEUED.value,
-                interrupt_kind=intr_kind,
-                status_kind=status_kind,
-                status_label=status_label,
+                state=run.state,
+                execution_phase=run.execution_phase,
+                interrupt_kind=state.pending_interrupts.get(run.id) or run.active_interrupt_kind,
                 progress_summary=summarize_task_list_progress(run.task_list, max_in_progress=1),
-                pending_sync=False,
                 updated_at=run.update_time or run.create_time or now,
             )
         )
@@ -738,39 +731,30 @@ def _project_space_blackboard_topics(
 
     related_topics: list[BlackboardRelatedTopicOut] = []
     for sess in state.open_sessions:
-        actor_name = (
-            SPACE_ASSISTANT_NAME
-            if sess.agent_id is None
-            else state.agent_names.get(int(sess.agent_id), f"智能体#{sess.agent_id}")
-        )
         s_runs = runs_by_session.get(sess.id, [])
-        if s_runs:
-            head = s_runs[0]
-            intr_kind = safe_interrupt_kind(state.pending_interrupts.get(head.id) or head.active_interrupt_kind)
-            busy_state, status_label = classify_blackboard_task_status(head.state, head.execution_phase, intr_kind)
-            if len(s_runs) > 1:
-                status_label = f"{status_label}（+{len(s_runs) - 1}排队）"
-            progress_summary = summarize_task_list_progress(head.task_list, max_in_progress=1)
-        else:
-            busy_state, status_label, progress_summary = "idle", "空闲", ""
-        s_digest = normalize_topic_digest(
-            sess.topic_digest_json,
-            fallback_preview=sess.last_reply_preview or state.latest_msg_by_session.get(sess.id),
-            fallback_updated_at=sess.updated_at,
-        )
-        goal = s_digest.goal if s_digest is not None else ""
-        conclusion = s_digest.latest_conclusion if s_digest is not None else state.latest_msg_by_session.get(sess.id, "")
+        head = s_runs[0] if s_runs else None
         related_topics.append(
-            BlackboardRelatedTopicOut(
+            build_blackboard_topic_item(
                 session_id=sess.id,
                 title=sess.title,
                 agent_id=sess.agent_id,
-                actor_name=actor_name,
-                busy_state=busy_state,
-                status_label=status_label,
-                goal=goal,
-                latest_conclusion=conclusion,
-                progress_summary=progress_summary,
+                actor_name=(
+                    SPACE_ASSISTANT_NAME
+                    if sess.agent_id is None
+                    else state.agent_names.get(int(sess.agent_id), f"智能体#{sess.agent_id}")
+                ),
+                active_run_state=head.state if head is not None else None,
+                active_run_phase=head.execution_phase if head is not None else None,
+                active_run_interrupt_kind=(
+                    (state.pending_interrupts.get(head.id) or head.active_interrupt_kind)
+                    if head is not None
+                    else None
+                ),
+                extra_queued=max(0, len(s_runs) - 1),
+                progress_summary=summarize_task_list_progress(head.task_list, max_in_progress=1) if head is not None else "",
+                topic_digest_raw=sess.topic_digest_json,
+                fallback_preview=sess.last_reply_preview or state.latest_msg_by_session.get(sess.id),
+                fallback_conclusion=state.latest_msg_by_session.get(sess.id, ""),
                 updated_at=sess.updated_at,
             )
         )
@@ -969,40 +953,15 @@ async def build_space_blackboard_out(
     files_overflow_count = max(0, len(state.visible_files) - _SPACE_BLACKBOARD_MAX_FILES)
     shared_files = _project_space_blackboard_files(state.visible_files[:_SPACE_BLACKBOARD_MAX_FILES])
 
-    snapshot_updated_at = max_blackboard_timestamp(
-        [
-            space.last_message_at,
-            space.update_time or space.create_time,
-            *(t.updated_at for t in active_tasks),
-            *(rt.updated_at for rt in related_topics),
-            *(sf.updated_at for sf in shared_files),
-        ],
-        fallback=space.create_time or now,
-    )
-
-    draft = BlackboardSnapshotOut(
+    return finalize_blackboard_snapshot(
         scope_kind="space",
-        session_id=None,
-        project_id=None,
-        project_name=None,
         space_id=space.id,
         space_title=space.title,
-        fingerprint="",
-        updated_at=snapshot_updated_at,
-        topic_digest=None,
+        timestamp_candidates=[space.last_message_at, space.update_time or space.create_time],
+        fallback_updated_at=space.create_time or now,
         active_tasks=active_tasks,
-        pending_inbox_count=0,
-        pending_signals=[],
         related_topics=related_topics,
         topics_overflow_count=topics_overflow_count,
         shared_files=shared_files,
         files_overflow_count=files_overflow_count,
-        rendered_prompt="",
-    )
-    rendered_prompt = render_blackboard_prompt_markdown(draft)
-    return draft.model_copy(
-        update={
-            "fingerprint": compute_blackboard_fingerprint(draft),
-            "rendered_prompt": rendered_prompt,
-        }
     )

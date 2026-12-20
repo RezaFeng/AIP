@@ -8,10 +8,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
-from pydantic_ai.exceptions import CallDeferred, ModelRetry
+from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import ModelRequest, UserPromptPart
 import pytest
-from sqlalchemy import select, update
+from sqlalchemy import update
 
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisibility
 from app.core.enums.run import RunState, TaskItemStatus

@@ -14,7 +14,7 @@ from app.core.enums.common import UserRole
 from app.core.enums.run import InterruptKind, InterruptState, RunExecutionMode, RunState
 from app.models.artifact import Artifact
 from app.models.provider import ModelCatalog
-from app.models.run import AgentRun, AgentRunMessage, RunInterrupt, RunStepSnapshot
+from app.models.run import AgentRun, RunInterrupt
 from app.services.runtime.execution import execute_text_run
 from app.services.runtime.interrupts import persist_interrupt
 from app.services.runtime.attempts import claim_run
@@ -24,7 +24,6 @@ from app.services.runtime.lifecycle import (
     create_run,
     attempt_from_run,
 )
-from app.services.runtime.streaming.ag_ui import load_ag_ui_frames
 from app.services.sessions.delegation import (
     _resolve_child_workspace_mode,
     get_max_parallel_subagents,
@@ -38,8 +37,7 @@ from app.services.sessions.delegation import (
 )
 from app.services.tools.bindings import make_worker_tool_resolver
 from app.services.tools.bindings import ToolContext
-from tests.support.ag_ui import validate_frames
-from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls, extract_all_text, invoke_tool
+from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls, invoke_tool
 from tests.sessions._helpers import session_test_env
 from tests.support.v2 import TestUserSpec
 
@@ -427,12 +425,13 @@ def test_default_specialist_delegation_uses_isolated_workspace() -> None:
 
 
 @pytest.mark.anyio
-async def test_detach_waiting_delegation_on_new_main_message_and_heal_checkpoint(tmp_path: Path) -> None:
+async def test_new_main_message_queues_fifo_while_waiting_delegation(tmp_path: Path) -> None:
+    """减法重构回归：等待子代理（INTERRUPTED(delegation)）期间发新消息不再静默拆后台，改为严格 FIFO 排队。"""
     async with session_test_env(tmp_path, _USERS) as env:
         client = env.client
         owner_headers = env.auth("bg-owner")
 
-        created = await client.post("/api/v2/sessions", headers=owner_headers, json={"title": "等待中发新消息自动转后台"})
+        created = await client.post("/api/v2/sessions", headers=owner_headers, json={"title": "等待中发新消息FIFO排队"})
         assert created.status_code == 201
         session_id = created.json()["id"]
 
@@ -485,12 +484,11 @@ async def test_detach_waiting_delegation_on_new_main_message_and_heal_checkpoint
             assert len(children) == 1
             child = children[0]
             child_id = child.id
-            child_thread_id = child.thread_id
             assert child.workspace_mode == AgentWorkspaceMode.ISOLATED.value
             assert child.execution_mode == RunExecutionMode.SYNC.value
             assert child.state == RunState.QUEUED
 
-        # 2. 子代理仍在运行时，用户直接向主对话发送新消息 -> 原子将子代理转后台并创建 main2（201）
+        # 2. 子代理仍在运行时，用户向主对话发送新消息 -> 不再静默拆后台，main2 进入 QUEUED FIFO 排队
         main2_resp = await client.post(
             f"/api/v2/sessions/{session_id}/runs",
             headers={**owner_headers, "Idempotency-Key": str(uuid4())},
@@ -498,43 +496,47 @@ async def test_detach_waiting_delegation_on_new_main_message_and_heal_checkpoint
         )
         assert main2_resp.status_code == 201, main2_resp.text
         main2_id = main2_resp.json()["id"]
+        assert main2_resp.json()["state"] == RunState.QUEUED.value
 
         async with env.sessions() as db:
             m1_after = await db.get(AgentRun, main1_id)
             assert m1_after is not None
-            assert m1_after.state == RunState.COMPLETED
-            assert m1_after.checkpoint_id is not None
-            assert m1_after.checkpoint_id != ran_main1.checkpoint_id
-            assert m1_after.active_thread_id is None
-            closed_snap = await db.get(RunStepSnapshot, m1_after.checkpoint_id)
-            assert closed_snap is not None
-            assert closed_snap.node_name == "completed"
-            assert closed_snap.pending_interrupt_json is None
+            assert m1_after.state == RunState.INTERRUPTED
+            assert m1_after.checkpoint_id == ran_main1.checkpoint_id
 
             c_after = await db.get(AgentRun, child_id)
             assert c_after is not None
-            assert c_after.execution_mode == RunExecutionMode.BACKGROUND.value
+            assert c_after.execution_mode == RunExecutionMode.SYNC.value
             assert c_after.state == RunState.QUEUED
 
             intr = await db.scalar(
                 select(RunInterrupt).where(RunInterrupt.run_id == main1_id, RunInterrupt.kind == InterruptKind.DELEGATION)
             )
             assert intr is not None
-            assert intr.state == InterruptState.CANCELLED
-            assert (intr.resolution or {}).get("decision") == "detach"
+            assert intr.state == InterruptState.PENDING
 
-            m1_assistant = await db.scalar(
-                select(AgentRunMessage).where(AgentRunMessage.run_id == main1_id, AgentRunMessage.role == "assistant")
-            )
-            assert m1_assistant is not None
-            assert "转为后台继续执行" in m1_assistant.content
+            m2_after = await db.get(AgentRun, main2_id)
+            assert m2_after is not None
+            assert m2_after.state == RunState.QUEUED
 
-            frames = await load_ag_ui_frames(db, m1_after.id)
-            events = validate_frames(frames)
-            finished_events = [ev for ev in events if ev.get("type") == "RUN_FINISHED"]
-            assert finished_events and finished_events[-1].get("outcome", {}).get("type") == "success"
+        # 3. 同步子代理完成并唤醒恢复 main1 后，main1 正常 COMPLETED，main2 随后按 FIFO 完成
+        async with env.sessions.begin() as db:
+            claimed_child = await claim_run(db, child_id)
+            assert claimed_child.lease_token is not None
+            await complete_run(db, child_id, attempt_from_run(claimed_child), final_text="番茄时钟产品规划最终稿已完成。")
 
-        # 3. 执行 main2：验证无缝愈合 main1 的未闭合快照（无 checkpoint_mismatch），且注入后台运行状态
+        model1_resume = ScriptedChatModel(
+            responses=[ai_text("已完成番茄时钟产品规划汇总。")],
+        )
+        ran_main1_done = await execute_text_run(
+            env.sessions,
+            main1_id,
+            model1_resume,
+            resolve_tools=resolve_tools,
+            resume=True,
+        )
+        assert ran_main1_done.state == RunState.COMPLETED, ran_main1_done.failure_code
+
         model2 = ScriptedChatModel(
             responses=[ai_text("番茄工作法由 Francesco Cirillo 在 1980 年代末发明。")],
         )
@@ -545,46 +547,7 @@ async def test_detach_waiting_delegation_on_new_main_message_and_heal_checkpoint
             resolve_tools=resolve_tools,
         )
         assert ran_main2.state == RunState.COMPLETED, ran_main2.failure_code
-        assert len(model2.seen_messages) == 1
-        main2_prompt_text = extract_all_text(model2.seen_messages[0])
-        assert child_id in main2_prompt_text
-        assert "后台" in main2_prompt_text
-
-        # 4. 后台子代理随后完成 -> pending_main_sync_count == 1；发起 main3 自动读取后归零
-        async with env.sessions.begin() as db:
-            claimed_child = await claim_run(db, child_id)
-            assert claimed_child.lease_token is not None
-            await complete_run(db, child_id, attempt_from_run(claimed_child), final_text="番茄时钟产品规划最终稿已完成。")
-
-        sub_resp = await client.get(f"/api/v2/sessions/{session_id}/subagents", headers=owner_headers)
-        assert sub_resp.status_code == 200
-        by_thread = {item["thread_id"]: item for item in sub_resp.json()}
-        assert by_thread[child_thread_id]["pending_main_sync_count"] == 1
-
-        main3_resp = await client.post(
-            f"/api/v2/sessions/{session_id}/runs",
-            headers={**owner_headers, "Idempotency-Key": str(uuid4())},
-            json={"input_text": "总结一下刚才后台完成的规划"},
-        )
-        assert main3_resp.status_code == 201
-        main3_id = main3_resp.json()["id"]
-
-        model3 = ScriptedChatModel(
-            responses=[ai_text("已根据后台完成的番茄时钟产品规划整理出核心要点。")],
-        )
-        ran_main3 = await execute_text_run(
-            env.sessions,
-            main3_id,
-            model3,
-            resolve_tools=resolve_tools,
-        )
-        assert ran_main3.state == RunState.COMPLETED, ran_main3.failure_code
-        assert "番茄时钟产品规划最终稿已完成" in extract_all_text(model3.seen_messages[0])
-
-        sub_resp_after = await client.get(f"/api/v2/sessions/{session_id}/subagents", headers=owner_headers)
-        assert sub_resp_after.status_code == 200
-        after_by_thread = {item["thread_id"]: item for item in sub_resp_after.json()}
-        assert after_by_thread[child_thread_id]["pending_main_sync_count"] == 0
+        assert len(model2.seen_messages) >= 1
 
 
 @pytest.mark.anyio

@@ -74,7 +74,6 @@ from app.services.sessions.subagent_tools import (
     DelegationTaskIn,
 )
 from app.services.sessions.workspace_tasks import (
-    count_legacy_workspace_task_deliveries,
     on_workspace_task_run_state_changed,
     register_workspace_task_plugins,
 )
@@ -225,9 +224,6 @@ async def test_p1_04_http_v2_blocks_reserved_request_key_prefixes_and_personal_c
                 request_key=f"ws_task_notify:{sess_a}:legacy-spoof",
             )
             personal_run_id = personal_run.id
-
-        async with env.sessions() as db:
-            assert await count_legacy_workspace_task_deliveries(db) == 0
 
         async with env.sessions.begin() as db:
             claimed = await claim_run(db, personal_run_id, worker_id="w-p104-personal")

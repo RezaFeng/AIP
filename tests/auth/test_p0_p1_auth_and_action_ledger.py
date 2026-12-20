@@ -51,7 +51,6 @@ from app.models.provider import ModelCatalog
 from app.models.run import AgentRun, RunInterrupt, RunToolAction
 from app.models.session import AgentSession
 from app.models.space import CollabSpace, CollabSpaceMember
-from app.services.artifacts.store import stage_generated_artifact
 from app.services.auth.approvals import build_action_binding_payload
 from app.services.auth.authorization import (
     Capability,

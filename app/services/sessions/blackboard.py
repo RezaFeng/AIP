@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.artifact import ArtifactOrigin
 from app.core.enums.governance import GrantAccessLevel, ResourceType
-from app.core.enums.run import InterruptState, RunExecutionPhase, RunState
+from app.core.enums.run import InterruptState, RunState
 from app.core.tenant import require_current_tenant_id
 from app.models.agent import AgentConfig
 from app.models.base import shanghai_now
@@ -24,12 +24,9 @@ from app.schemas.blackboard import (
     BlackboardSnapshotOut,
     BlackboardTaskItemOut,
     blackboard_timestamp_seconds,
-    classify_blackboard_task_status,
-    compute_blackboard_fingerprint,
-    max_blackboard_timestamp,
-    normalize_topic_digest,
-    render_blackboard_prompt_markdown,
-    safe_interrupt_kind,
+    build_blackboard_task_item,
+    build_blackboard_topic_item,
+    finalize_blackboard_snapshot,
 )
 from app.schemas.task_list import summarize_task_list_progress
 from app.services.artifacts.access import safe_input_filename
@@ -236,55 +233,50 @@ async def build_session_blackboard_out(
         ).all():
             peer_session_titles[str(sid)] = str(title)
 
-    active_tasks: list[BlackboardTaskItemOut] = []
-    for run in visible_subagents:
-        actor_name = (
-            agent_names.get(int(run.agent_id), f"智能体#{run.agent_id}")
-            if run.agent_id is not None
-            else (run.display_name or "临时子代理")
+    active_tasks: list[BlackboardTaskItemOut] = [
+        build_blackboard_task_item(
+            run_id=run.id,
+            session_id=run.session_id,
+            thread_id=run.thread_id,
+            relation="subagent",
+            agent_id=run.agent_id,
+            actor_name=(
+                agent_names.get(int(run.agent_id), f"智能体#{run.agent_id}")
+                if run.agent_id is not None
+                else (run.display_name or "临时子代理")
+            ),
+            title=(
+                run.display_name
+                or (
+                    agent_names.get(int(run.agent_id), f"智能体#{run.agent_id}")
+                    if run.agent_id is not None
+                    else "临时子代理"
+                )
+            ),
+            state=run.state,
+            execution_phase=run.execution_phase,
+            interrupt_kind=pending_interrupts.get(run.id) or run.active_interrupt_kind,
+            progress_summary=summarize_task_list_progress(run.task_list, max_in_progress=1),
+            pending_sync=run.id in unseen_ids,
+            updated_at=run.finished_at or run.update_time or run.create_time or now,
         )
-        intr_kind = safe_interrupt_kind(pending_interrupts.get(run.id) or run.active_interrupt_kind)
-        status_kind, status_label = classify_blackboard_task_status(run.state, run.execution_phase, intr_kind)
-        active_tasks.append(
-            BlackboardTaskItemOut(
-                run_id=run.id,
-                session_id=run.session_id,
-                thread_id=run.thread_id,
-                relation="subagent",
-                agent_id=run.agent_id,
-                actor_name=actor_name,
-                title=(run.display_name or actor_name)[:128],
-                state=RunState(run.state),
-                execution_phase=run.execution_phase or RunExecutionPhase.QUEUED.value,
-                interrupt_kind=intr_kind,
-                status_kind=status_kind,
-                status_label=status_label,
-                progress_summary=summarize_task_list_progress(run.task_list, max_in_progress=1),
-                pending_sync=run.id in unseen_ids,
-                updated_at=run.finished_at or run.update_time or run.create_time or now,
-            )
-        )
+        for run in visible_subagents
+    ]
     for run in peer_project_runs:
         actor_name = agent_names.get(int(run.agent_id), f"智能体#{run.agent_id}") if run.agent_id is not None else "默认主控"
-        intr_kind = safe_interrupt_kind(pending_interrupts.get(run.id) or run.active_interrupt_kind)
-        status_kind, status_label = classify_blackboard_task_status(run.state, run.execution_phase, intr_kind)
-        title = (run.display_name or peer_session_titles.get(run.session_id or "", "") or actor_name)[:128]
         active_tasks.append(
-            BlackboardTaskItemOut(
+            build_blackboard_task_item(
                 run_id=run.id,
                 session_id=run.session_id,
                 thread_id=run.thread_id,
                 relation="peer_project",
                 agent_id=run.agent_id,
                 actor_name=actor_name,
-                title=title,
-                state=RunState(run.state),
-                execution_phase=run.execution_phase or RunExecutionPhase.QUEUED.value,
-                interrupt_kind=intr_kind,
-                status_kind=status_kind,
-                status_label=status_label,
+                title=run.display_name or peer_session_titles.get(run.session_id or "", "") or actor_name,
+                state=run.state,
+                execution_phase=run.execution_phase,
+                interrupt_kind=pending_interrupts.get(run.id) or run.active_interrupt_kind,
                 progress_summary=summarize_task_list_progress(run.task_list, max_in_progress=1),
-                pending_sync=False,
                 updated_at=run.update_time or run.create_time or now,
             )
         )
@@ -350,32 +342,23 @@ async def build_session_blackboard_out(
 
     related_topics: list[BlackboardRelatedTopicOut] = []
     for sib in sibling_sessions:
-        actor_name = agent_names.get(int(sib.agent_id), f"智能体#{sib.agent_id}") if sib.agent_id is not None else "默认主控"
         active_peer = peer_run_by_session.get(sib.id)
-        if active_peer is not None:
-            intr_kind = safe_interrupt_kind(pending_interrupts.get(active_peer.id) or active_peer.active_interrupt_kind)
-            busy_state, status_label = classify_blackboard_task_status(active_peer.state, active_peer.execution_phase, intr_kind)
-            progress_summary = summarize_task_list_progress(active_peer.task_list, max_in_progress=1)
-        else:
-            busy_state, status_label, progress_summary = "idle", "空闲", ""
-        sib_digest = normalize_topic_digest(
-            sib.topic_digest_json,
-            fallback_preview=sib.last_reply_preview,
-            fallback_updated_at=sib.update_time or sib.create_time,
-        )
-        goal = sib_digest.goal if sib_digest is not None else ""
-        conclusion = sib_digest.latest_conclusion if sib_digest is not None else ""
         related_topics.append(
-            BlackboardRelatedTopicOut(
+            build_blackboard_topic_item(
                 session_id=sib.id,
                 title=sib.title,
                 agent_id=sib.agent_id,
-                actor_name=actor_name,
-                busy_state=busy_state,
-                status_label=status_label,
-                goal=goal,
-                latest_conclusion=conclusion,
-                progress_summary=progress_summary,
+                actor_name=agent_names.get(int(sib.agent_id), f"智能体#{sib.agent_id}") if sib.agent_id is not None else "默认主控",
+                active_run_state=active_peer.state if active_peer is not None else None,
+                active_run_phase=active_peer.execution_phase if active_peer is not None else None,
+                active_run_interrupt_kind=(
+                    (pending_interrupts.get(active_peer.id) or active_peer.active_interrupt_kind)
+                    if active_peer is not None
+                    else None
+                ),
+                progress_summary=summarize_task_list_progress(active_peer.task_list, max_in_progress=1) if active_peer is not None else "",
+                topic_digest_raw=sib.topic_digest_json,
+                fallback_preview=sib.last_reply_preview,
                 updated_at=sib.update_time or sib.create_time or now,
             )
         )
@@ -432,27 +415,13 @@ async def build_session_blackboard_out(
                 )
             )
 
-    snapshot_updated_at = max_blackboard_timestamp(
-        [
-            session.update_time or session.create_time,
-            *(t.updated_at for t in active_tasks),
-            *(s.created_at for s in pending_signals),
-            *(rt.updated_at for rt in related_topics),
-            *(sf.updated_at for sf in shared_files),
-        ],
-        fallback=session.create_time or now,
-    )
-
-    draft = BlackboardSnapshotOut(
+    return finalize_blackboard_snapshot(
         scope_kind=scope_kind,
         session_id=session.id,
         project_id=session.project_id,
         project_name=project_name,
-        space_id=None,
-        space_title=None,
-        fingerprint="",
-        updated_at=snapshot_updated_at,
-        topic_digest=None,
+        timestamp_candidates=[session.update_time or session.create_time],
+        fallback_updated_at=session.create_time or now,
         active_tasks=active_tasks,
         pending_inbox_count=pending_inbox_count,
         pending_signals=pending_signals,
@@ -460,14 +429,6 @@ async def build_session_blackboard_out(
         topics_overflow_count=topics_overflow_count,
         shared_files=shared_files,
         files_overflow_count=files_overflow_count,
-        rendered_prompt="",
-    )
-    rendered_prompt = render_blackboard_prompt_markdown(draft)
-    return draft.model_copy(
-        update={
-            "fingerprint": compute_blackboard_fingerprint(draft),
-            "rendered_prompt": rendered_prompt,
-        }
     )
 
 
