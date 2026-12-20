@@ -52,6 +52,7 @@ from app.services.auth.authorization import (
     ResourceAuthorizationFact,
     ToolAuthorizationDecision,
     ToolBinding,
+    ToolPolicyFacts,
     build_auth_denial_json,
     compose_tool_authorization,
     get_resource_fact_resolver,
@@ -1124,7 +1125,7 @@ async def reconcile_unknown_action(
 
 
 # ---------------------------------------------------------------------------
-# 受控工具调用派发门卫（run_governed_tool_call）
+# 正常工具执行与故障恢复重放共用的纯分类、授权复核与结算原语
 # ---------------------------------------------------------------------------
 
 _RETRYABLE_TOOL_FAILURES = frozenset(
@@ -1145,6 +1146,204 @@ _NON_RETRYABLE_MODEL_RETRY_FAILURES = frozenset(
         RunCallFailure.CONFIGURATION_ERROR,
     }
 )
+
+
+def attempt_ref_for_run(run: AgentRun, lease_token: str) -> AttemptRef:
+    return AttemptRef(
+        run_id=run.id,
+        tenant_id=int(run.tenant_id),
+        worker_id=run.worker_id,
+        epoch=int(run.lease_epoch or 0),
+        token=lease_token,
+    )
+
+
+def build_blocked_unknown_payload(
+    display_name: str,
+    action_id: str | None,
+    *,
+    closed_unresolved: bool = False,
+    detailed: bool = False,
+) -> str:
+    if closed_unresolved:
+        return json.dumps(
+            {
+                "error": "closed_unresolved_retry_blocked",
+                "delivery_uncertain": True,
+                "prior_action_id": action_id,
+                "message": (
+                    f"写操作 {display_name} 先前调用已按未解决（close_unresolved）结束，"
+                    "未经人工显式确认风险重做前禁止自动重发，请直接向用户说明未决结果。"
+                ),
+                "retryable": False,
+            },
+            ensure_ascii=False,
+        )
+    message = (
+        f"写操作 {display_name} 存在尚未完成人工核对的 UNKNOWN 记录（action_id={action_id}），已阻断重复执行。"
+        if detailed
+        else f"写操作 {display_name} 结果尚不确定（UNKNOWN），已阻断自动重试，请人工核对后再处理。"
+    )
+    return json.dumps(
+        {
+            "error": RunCallFailure.EXECUTION_ERROR.value,
+            "delivery_uncertain": True,
+            "action_id": action_id,
+            "message": message,
+            "retryable": False,
+        },
+        ensure_ascii=False,
+    )
+
+
+def evaluate_live_tool_authorization(
+    spec: ToolSpec,
+    *,
+    principal: ExecutionPrincipal,
+    facts: ToolPolicyFacts,
+    resource_fact: ResourceAuthorizationFact | None = None,
+) -> tuple[ToolAuthorizationDecision, ToolBinding, Capability]:
+    """统一执行运行期实时工具授权重算与决策收紧（正常派发与恢复重试共用 SSOT）。"""
+    effective_defn = (
+        replace(spec.definition, effect=resource_fact.effective_effect)
+        if resource_fact is not None and resource_fact.effective_effect is not None
+        else spec.definition
+    )
+    if resource_fact is not None:
+        live_decision = compose_tool_authorization(
+            effective_defn,
+            principal=principal,
+            facts=facts,
+            resource_valid=resource_fact.resource_valid,
+            resource_denial_reason=resource_fact.resource_denial_reason,
+            resource_denial_message=resource_fact.resource_denial_message,
+            resource_published=resource_fact.resource_published,
+            credentials_available=resource_fact.credentials_available,
+            resource_ceiling_tier=resource_fact.resource_ceiling_tier,
+            grant_access_tier=resource_fact.grant_access_tier,
+            binding_access_tier=resource_fact.binding_access_tier,
+            extra_constraints=resource_fact.extra_constraints,
+            require_all=resource_fact.require_all,
+            policy_version=resource_fact.policy_version,
+            credential_ref=resource_fact.credential_ref or spec.binding.credential_ref,
+            resource_capability=resource_fact.resource_capability,
+        )
+    else:
+        live_decision = compose_tool_authorization(
+            effective_defn,
+            principal=principal,
+            facts=facts,
+            credential_ref=spec.binding.credential_ref,
+        )
+    effective_decision = tighten_authorization_decisions(spec.decision, live_decision)
+    verified_binding = replace(
+        spec.binding,
+        decision=effective_decision,
+        binding_version=(
+            resource_fact.binding_version
+            if resource_fact is not None and resource_fact.binding_version is not None
+            else spec.binding.binding_version
+        ),
+        published_version=(
+            resource_fact.published_version
+            if resource_fact is not None and resource_fact.published_version is not None
+            else spec.binding.published_version
+        ),
+        credential_ref=(
+            resource_fact.credential_ref
+            if resource_fact is not None and resource_fact.credential_ref is not None
+            else (effective_decision.credential_ref or spec.binding.credential_ref)
+        ),
+        constraints=effective_decision.constraints,
+    )
+    capability = (
+        effective_decision.effective_capabilities[0]
+        if effective_decision.effective_capabilities
+        else infer_tool_capability(
+            effective_defn,
+            principal=principal,
+            facts=facts,
+            resource_capability=resource_fact.resource_capability if resource_fact is not None else None,
+        )
+    )
+    return effective_decision, verified_binding, capability
+
+
+def extract_deferred_call_metadata(
+    exc: CallDeferred | ApprovalRequired,
+    *,
+    runtime: ToolExecutionRuntime | None = None,
+) -> tuple[dict[str, Any] | None, str | None, dict[str, Any] | None]:
+    """从延迟中断异常与工具运行时提取 (side_effect_receipt, interrupt_kind, payload)。"""
+    deferred_receipt = runtime.deferred_side_effect_receipt() if (isinstance(exc, CallDeferred) and runtime is not None) else None
+    deferred_kind: str | None = None
+    deferred_payload: dict[str, Any] | None = None
+    if isinstance(exc, CallDeferred) and isinstance(exc.metadata, Mapping):
+        if deferred_receipt is None and isinstance(meta_receipt := exc.metadata.get("side_effect_receipt"), Mapping) and meta_receipt:
+            deferred_receipt = dict(meta_receipt)
+        if isinstance(raw_kind := exc.metadata.get("interrupt_kind"), str) and raw_kind.strip():
+            deferred_kind = raw_kind.strip()
+        if isinstance(raw_payload := exc.metadata.get("payload"), Mapping) and raw_payload:
+            deferred_payload = dict(raw_payload)
+    return deferred_receipt, deferred_kind, deferred_payload
+
+
+def normalize_tool_output(raw_output: Any) -> tuple[Any, dict[str, Any] | None, str, bool]:
+    """将 ToolDenied / ToolReturn / ToolReturnPart / 原始值归一化为 (content, metadata, outcome, is_error)。"""
+    if isinstance(raw_output, ToolDenied):
+        return raw_output.message, None, "denied", True
+    if isinstance(raw_output, ToolReturn):
+        meta = raw_output.metadata if isinstance(raw_output.metadata, dict) else None
+        is_err = bool(meta and meta.get("is_error"))
+        return raw_output.return_value, meta, ("failed" if is_err else "success"), is_err
+    if isinstance(raw_output, ToolReturnPart):
+        meta = raw_output.metadata if isinstance(raw_output.metadata, dict) else None
+        is_err = raw_output.outcome != "success" or bool(meta and meta.get("is_error"))
+        return raw_output.content, meta, raw_output.outcome, is_err
+    return raw_output, None, "success", False
+
+
+def classify_tool_exception(
+    exc: BaseException,
+    *,
+    is_write_effect: bool,
+) -> tuple[BaseException, RunCallFailure, bool, bool, bool]:
+    """解包 ToolRetryError 并按副作用确定性归类 (unwrapped, failure_code, not_sent, confirmed_remote_failure, uncertain_write)。"""
+    unwrapped: BaseException = (
+        exc.__cause__
+        if isinstance(exc, ToolRetryError) and isinstance(exc.__cause__, BaseException)
+        else exc
+    )
+    failure_code = tool_exception_failure(unwrapped)
+    is_not_sent = request_not_sent(unwrapped) or isinstance(unwrapped, (ToolArgumentsError, ScriptInputToolError))
+    is_confirmed_remote = (
+        isinstance(unwrapped, RemoteToolError)
+        and (is_confirmed_tool_error(unwrapped.message) or unwrapped.failure_code == RunCallFailure.INVALID_OUTPUT)
+    ) or (isinstance(unwrapped, ModelRetry) and not isinstance(unwrapped, RemoteCallTimeoutError))
+    uncertain_write = is_write_effect and not (is_not_sent or is_confirmed_remote)
+    return unwrapped, failure_code, is_not_sent, is_confirmed_remote, uncertain_write
+
+
+async def settle_unstarted_actions_batch(
+    db: AsyncSession,
+    items: Sequence[tuple[str, ToolActionState, ToolFailureDisposition | None, str | None, dict[str, Any], Sequence[str], int | None]],
+    *,
+    tenant_id: int,
+    attempt: AttemptRef,
+) -> None:
+    for act_id, outcome_state, disp, auth_ref_val, res_ref_val, exp_states, exp_ver in items:
+        await settle_unstarted_action(
+            db,
+            act_id,
+            tenant_id=tenant_id,
+            attempt=attempt,
+            outcome=outcome_state,
+            failure_disposition=disp,
+            auth_ref=auth_ref_val,
+            result_ref=res_ref_val,
+            expected_states=exp_states,
+            expected_version=exp_ver,
+        )
 
 
 class ToolExecutionTimeoutError(Exception):
@@ -1347,20 +1546,12 @@ async def _execute_governed_call(
             return
         with suppress(Exception):
             async with sessions.begin() as pre_db:
-                pre_run = await pre_db.get(AgentRun, run_id)
-                if pre_run is not None:
-                    pre_attempt = AttemptRef(
-                        run_id=pre_run.id,
-                        tenant_id=int(pre_run.tenant_id),
-                        worker_id=pre_run.worker_id,
-                        epoch=int(pre_run.lease_epoch or 0),
-                        token=lease_token,
-                    )
+                if (pre_run := await pre_db.get(AgentRun, run_id)) is not None:
                     await settle_unstarted_action(
                         pre_db,
                         action_id,
                         tenant_id=int(pre_run.tenant_id),
-                        attempt=pre_attempt,
+                        attempt=attempt_ref_for_run(pre_run, lease_token),
                         outcome=outcome,
                         failure_disposition=ToolFailureDisposition.NOT_SENT if outcome == ToolActionState.FAILED else None,
                         auth_ref=auth_ref,
@@ -1428,17 +1619,7 @@ async def _execute_governed_call(
         if not facts.principal_active:
             raise PermissionError(facts.principal_denial_message or "运行授权已失效")
         owner_id = run.owner_id
-        candidate_attempt: AttemptRef | None = (
-            AttemptRef(
-                run_id=run.id,
-                tenant_id=int(run.tenant_id),
-                worker_id=run.worker_id,
-                epoch=int(run.lease_epoch or 0),
-                token=lease_token,
-            )
-            if action_id is not None and lease_token
-            else None
-        )
+        candidate_attempt = attempt_ref_for_run(run, lease_token) if (action_id is not None and lease_token) else None
         cached_unknown_closed_by_id: str | None = None
         existing_action: RunToolAction | None = None
         if action_id is not None:
@@ -1509,58 +1690,29 @@ async def _execute_governed_call(
                     and pending_act.tool_name == tool_name
                     and pending_act.args_digest == args_digest
                 ):
-                    if is_action_reconciled(pending_act):
-                        # 人工已选择 close_unresolved：保留禁止自动重发事实，将本次重复尝试收口为 DENIED，允许模型正常向用户说明结果而不新增第二个 UNKNOWN
+                    is_closed = is_action_reconciled(pending_act)
+                    if is_closed:
                         cached_unknown_closed_by_id = pending_act.id
-                        if existing_action is not None:
-                            await apply_action_approval_decision(
-                                db,
-                                existing_action.id,
-                                tenant_id=int(run.tenant_id),
-                                approved=False,
-                                auth_ref=f"policy:closed_unresolved:{pending_act.id}",
-                                result_ref={
-                                    "content": json.dumps(
-                                        {
-                                            "error": "closed_unresolved_retry_blocked",
-                                            "delivery_uncertain": True,
-                                            "prior_action_id": pending_act.id,
-                                            "message": (
-                                                f"写操作 {display_name} 先前调用已按未解决（close_unresolved）结束，"
-                                                "未经人工显式确认风险重做前禁止自动重发，请直接向用户说明未决结果。"
-                                            ),
-                                            "retryable": False,
-                                        },
-                                        ensure_ascii=False,
-                                    )
-                                },
-                            )
                     else:
                         cached_unknown_block = True
                         blocking_unknown_action_id = pending_act.id
-                        if existing_action is not None and existing_action.id != pending_act.id:
-                            await apply_action_approval_decision(
-                                db,
-                                existing_action.id,
-                                tenant_id=int(run.tenant_id),
-                                approved=False,
-                                auth_ref=f"policy:blocked_by_unknown:{pending_act.id}",
-                                result_ref={
-                                    "content": json.dumps(
-                                        {
-                                            "error": RunCallFailure.EXECUTION_ERROR.value,
-                                            "delivery_uncertain": True,
-                                            "action_id": pending_act.id,
-                                            "message": (
-                                                f"写操作 {display_name} 存在尚未完成人工核对的 UNKNOWN 记录"
-                                                f"（action_id={pending_act.id}），已阻断重复执行。"
-                                            ),
-                                            "retryable": False,
-                                        },
-                                        ensure_ascii=False,
-                                    )
-                                },
-                            )
+                    if existing_action is not None and existing_action.id != pending_act.id:
+                        auth_prefix = "policy:closed_unresolved" if is_closed else "policy:blocked_by_unknown"
+                        await apply_action_approval_decision(
+                            db,
+                            existing_action.id,
+                            tenant_id=int(run.tenant_id),
+                            approved=False,
+                            auth_ref=f"{auth_prefix}:{pending_act.id}",
+                            result_ref={
+                                "content": build_blocked_unknown_payload(
+                                    display_name,
+                                    pending_act.id,
+                                    closed_unresolved=is_closed,
+                                    detailed=not is_closed,
+                                )
+                            },
+                        )
                     break
 
         await _apply_blocking_unknown_guard()
@@ -1596,67 +1748,11 @@ async def _execute_governed_call(
         if not short_circuit_found and not cached_unknown_block and cached_unknown_closed_by_id is None and cached_failed_message is None:
 
             if spec is not None:
-                effective_defn = (
-                    replace(spec.definition, effect=resource_fact.effective_effect)
-                    if resource_fact is not None and resource_fact.effective_effect is not None
-                    else spec.definition
-                )
-                if resource_fact is not None:
-                    live_decision = compose_tool_authorization(
-                        effective_defn,
-                        principal=facts.principal,
-                        facts=facts,
-                        resource_valid=resource_fact.resource_valid,
-                        resource_denial_reason=resource_fact.resource_denial_reason,
-                        resource_denial_message=resource_fact.resource_denial_message,
-                        resource_published=resource_fact.resource_published,
-                        credentials_available=resource_fact.credentials_available,
-                        resource_ceiling_tier=resource_fact.resource_ceiling_tier,
-                        grant_access_tier=resource_fact.grant_access_tier,
-                        binding_access_tier=resource_fact.binding_access_tier,
-                        extra_constraints=resource_fact.extra_constraints,
-                        require_all=resource_fact.require_all,
-                        policy_version=resource_fact.policy_version,
-                        credential_ref=resource_fact.credential_ref or spec.binding.credential_ref,
-                        resource_capability=resource_fact.resource_capability,
-                    )
-                else:
-                    live_decision = compose_tool_authorization(
-                        effective_defn,
-                        principal=facts.principal,
-                        facts=facts,
-                        credential_ref=spec.binding.credential_ref,
-                    )
-                effective_decision = tighten_authorization_decisions(spec.decision, live_decision)
-                verified_binding = replace(
-                    spec.binding,
-                    decision=effective_decision,
-                    binding_version=(
-                        resource_fact.binding_version
-                        if resource_fact is not None and resource_fact.binding_version is not None
-                        else spec.binding.binding_version
-                    ),
-                    published_version=(
-                        resource_fact.published_version
-                        if resource_fact is not None and resource_fact.published_version is not None
-                        else spec.binding.published_version
-                    ),
-                    credential_ref=(
-                        resource_fact.credential_ref
-                        if resource_fact is not None and resource_fact.credential_ref is not None
-                        else (effective_decision.credential_ref or spec.binding.credential_ref)
-                    ),
-                    constraints=effective_decision.constraints,
-                )
-                authorized_capability = (
-                    effective_decision.effective_capabilities[0]
-                    if effective_decision.effective_capabilities
-                    else infer_tool_capability(
-                        effective_defn,
-                        principal=facts.principal,
-                        facts=facts,
-                        resource_capability=resource_fact.resource_capability if resource_fact is not None else None,
-                    )
+                effective_decision, verified_binding, authorized_capability = evaluate_live_tool_authorization(
+                    spec,
+                    principal=facts.principal,
+                    facts=facts,
+                    resource_fact=resource_fact,
                 )
                 if effective_decision.is_denied:
                     denied_decision = effective_decision
@@ -1825,34 +1921,9 @@ async def _execute_governed_call(
     if short_circuit_found:
         return short_circuit_value
     if cached_unknown_closed_by_id is not None:
-        raise ToolFailed(
-            json.dumps(
-                {
-                    "error": "closed_unresolved_retry_blocked",
-                    "delivery_uncertain": True,
-                    "prior_action_id": cached_unknown_closed_by_id,
-                    "message": (
-                        f"写操作 {display_name} 先前调用已按未解决（close_unresolved）结束，"
-                        "未经人工显式确认风险重做前禁止自动重发，请直接向用户说明未决结果。"
-                    ),
-                    "retryable": False,
-                },
-                ensure_ascii=False,
-            )
-        )
+        raise ToolFailed(build_blocked_unknown_payload(display_name, cached_unknown_closed_by_id, closed_unresolved=True))
     if cached_unknown_block:
-        raise ToolFailed(
-            json.dumps(
-                {
-                    "error": RunCallFailure.EXECUTION_ERROR.value,
-                    "delivery_uncertain": True,
-                    "action_id": blocking_unknown_action_id,
-                    "message": f"写操作 {display_name} 结果尚不确定（UNKNOWN），已阻断自动重试，请人工核对后再处理。",
-                    "retryable": False,
-                },
-                ensure_ascii=False,
-            )
-        )
+        raise ToolFailed(build_blocked_unknown_payload(display_name, blocking_unknown_action_id))
     if cached_failed_message is not None:
         raise ToolFailed(cached_failed_message)
 
@@ -1934,27 +2005,11 @@ async def _execute_governed_call(
                 timeout=outer_timeout,
             )
     except (CallDeferred, ApprovalRequired) as deferred_exc:
-        # 延迟中断分类结算：
-        # 1) 若工具已落库外部副作用并登记回执（如同步委派已创建子 AgentRun 后抛 CallDeferred），必须结算为 SUCCEEDED 并记录 external_receipt；
-        # 2) 若确无外部写副作用（如 ask_user / sleep_execution / approval），结算为 FAILED + NOT_SENT 并释放根预算预留。
         if action_id is not None and dispatched_attempt is not None:
-            deferred_receipt: dict[str, Any] | None = None
-            deferred_kind: str | None = None
-            deferred_payload: dict[str, Any] | None = None
-            if isinstance(deferred_exc, CallDeferred):
-                if tool_runtime is not None:
-                    deferred_receipt = tool_runtime.deferred_side_effect_receipt()
-                if isinstance(deferred_exc.metadata, Mapping):
-                    if deferred_receipt is None:
-                        meta_receipt = deferred_exc.metadata.get("side_effect_receipt")
-                        if isinstance(meta_receipt, Mapping) and meta_receipt:
-                            deferred_receipt = dict(meta_receipt)
-                    raw_kind = deferred_exc.metadata.get("interrupt_kind")
-                    if isinstance(raw_kind, str) and raw_kind.strip():
-                        deferred_kind = raw_kind.strip()
-                    raw_payload = deferred_exc.metadata.get("payload")
-                    if isinstance(raw_payload, Mapping) and raw_payload:
-                        deferred_payload = dict(raw_payload)
+            deferred_receipt, deferred_kind, deferred_payload = extract_deferred_call_metadata(
+                deferred_exc,
+                runtime=tool_runtime,
+            )
             with suppress(Exception):
                 async with sessions.begin() as db:
                     if deferred_receipt is not None:
@@ -1994,20 +2049,10 @@ async def _execute_governed_call(
                     )
         raise
     except BaseException as exc:
-        unwrapped: BaseException = (
-            exc.__cause__
-            if isinstance(exc, ToolRetryError) and isinstance(exc.__cause__, BaseException)
-            else exc
+        unwrapped, failure_code, is_confirmed_not_sent, is_confirmed_remote_failure, uncertain_write = classify_tool_exception(
+            exc,
+            is_write_effect=auth_effect == ToolEffect.WRITE or (spec is not None and spec.effect == ToolEffect.WRITE),
         )
-        failure_code = tool_exception_failure(unwrapped)
-        is_write_effect = auth_effect == ToolEffect.WRITE or (spec is not None and spec.effect == ToolEffect.WRITE)
-        is_confirmed_not_sent = request_not_sent(unwrapped) or isinstance(unwrapped, (ToolArgumentsError, ScriptInputToolError))
-        is_confirmed_remote_failure = (
-            isinstance(unwrapped, RemoteToolError)
-            and (is_confirmed_tool_error(unwrapped.message) or unwrapped.failure_code == RunCallFailure.INVALID_OUTPUT)
-        ) or (isinstance(unwrapped, ModelRetry) and not isinstance(unwrapped, RemoteCallTimeoutError))
-        is_confirmed_no_side_effect = is_confirmed_not_sent or is_confirmed_remote_failure
-        uncertain_write = is_write_effect and not is_confirmed_no_side_effect
         err_duration_ms = round((time.perf_counter() - exec_started) * 1000)
         logger.warning(
             "工具执行失败 run_id={} tool={} call_id={} failure_code={} uncertain_write={} exc_type={} duration_ms={:.1f}",
@@ -2139,26 +2184,7 @@ async def _execute_governed_call(
             )
         ) from None
 
-    if isinstance(raw_output, ToolDenied):
-        result_content: Any = raw_output.message
-        result_artifact: dict[str, Any] | None = None
-        is_error_result = True
-        result_outcome = "denied"
-    elif isinstance(raw_output, ToolReturn):
-        result_content = raw_output.return_value
-        result_artifact = raw_output.metadata if isinstance(raw_output.metadata, dict) else None
-        is_error_result = bool(result_artifact and result_artifact.get("is_error"))
-        result_outcome = "failed" if is_error_result else "success"
-    elif isinstance(raw_output, ToolReturnPart):
-        result_content = raw_output.content
-        result_artifact = raw_output.metadata if isinstance(raw_output.metadata, dict) else None
-        is_error_result = raw_output.outcome != "success" or bool(result_artifact and result_artifact.get("is_error"))
-        result_outcome = raw_output.outcome
-    else:
-        result_content = raw_output
-        result_artifact = None
-        is_error_result = False
-        result_outcome = "success"
+    result_content, result_artifact, result_outcome, is_error_result = normalize_tool_output(raw_output)
 
     done_duration_ms = round((time.perf_counter() - exec_started) * 1000)
     if action_id is not None and dispatched_attempt is not None:

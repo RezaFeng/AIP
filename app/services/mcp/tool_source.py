@@ -1,14 +1,12 @@
 import asyncio
 from collections.abc import Sequence
 from dataclasses import dataclass
-from itertools import islice
 import json
 import time
 from typing import Any
 
 from fastmcp.exceptions import ToolError as FastMcpToolError
 import httpx
-from jsonschema import Draft202012Validator
 from mcp import McpError, types as mcp_types
 from pydantic_ai.messages import BinaryContent
 from pydantic_ai.tools import RunContext
@@ -94,6 +92,7 @@ from app.services.tools.definitions import (
     RemoteToolError,
     ToolArgumentsError,
     ToolNotSentError,
+    collect_json_schema_issues,
     effective_tool_timeout,
     mark_request_not_sent,
     redact_sensitive_value,
@@ -228,15 +227,7 @@ class VerifiedMcpToolSnapshot:
 
 def _validate_structured_output(expected_output_schema: dict[str, Any], structured: Any) -> tuple[list[dict[str, Any]], bool]:
     if isinstance(structured, dict):
-        errors = list(islice(Draft202012Validator(expected_output_schema).iter_errors(structured), 9))
-        issues = [
-            {
-                "path": "/" + "/".join(str(part)[:80].replace("~", "~0").replace("/", "~1") for part in err.absolute_path)[:256],
-                "rule": str(err.validator)[:64],
-            }
-            for err in errors[:8]
-        ]
-        return issues, len(errors) > 8
+        return collect_json_schema_issues(expected_output_schema, structured)
     return [{"path": "/", "rule": "type"}], False
 
 

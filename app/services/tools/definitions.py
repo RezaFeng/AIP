@@ -391,19 +391,33 @@ def format_pydantic_validation_error(exc: PydanticValidationError) -> ToolArgume
     )
 
 
-def validate_tool_arguments(schema: dict, arguments: dict) -> None:
-    errors = list(islice(Draft202012Validator(schema).iter_errors(arguments), MAX_ARGUMENT_ISSUES + 1))
-    if not errors:
-        return
-    issues = []
-    for error in errors[:MAX_ARGUMENT_ISSUES]:
+def collect_json_schema_issues(
+    schema: dict[str, Any],
+    instance: Any,
+    *,
+    max_issues: int = MAX_ARGUMENT_ISSUES,
+    include_missing_fields: bool = False,
+) -> tuple[list[dict[str, Any]], bool]:
+    """基于 Draft202012Validator 收集有界、不含敏感业务值的 Schema 校验问题列表。"""
+    errors = list(islice(Draft202012Validator(schema).iter_errors(instance), max_issues + 1))
+    issues: list[dict[str, Any]] = []
+    for error in errors[:max_issues]:
         issue: dict[str, Any] = {
             "path": "/" + "/".join(str(part)[:80].replace("~", "~0").replace("/", "~1") for part in error.absolute_path)[:256],
             "rule": str(error.validator)[:64],
         }
-        if error.validator == "required" and isinstance(error.instance, dict):
-            issue["missing_fields"] = [str(field)[:80] for field in error.validator_value if field not in error.instance][:MAX_ARGUMENT_ISSUES]
+        if include_missing_fields and error.validator == "required" and isinstance(error.instance, dict):
+            issue["missing_fields"] = [
+                str(field)[:80] for field in error.validator_value if field not in error.instance
+            ][:max_issues]
         issues.append(issue)
+    return issues, len(errors) > max_issues
+
+
+def validate_tool_arguments(schema: dict, arguments: dict) -> None:
+    issues, truncated = collect_json_schema_issues(schema, arguments, include_missing_fields=True)
+    if not issues:
+        return
     raise ToolArgumentsError(
         json.dumps(
             {
@@ -411,7 +425,7 @@ def validate_tool_arguments(schema: dict, arguments: dict) -> None:
                 "message": "工具尚未执行。请根据工具输入 Schema 补齐或修正参数，使用新的调用 ID 再调用；不要编造缺失的业务数据。",
                 "retryable": True,
                 "issues": issues,
-                "truncated": len(errors) > MAX_ARGUMENT_ISSUES,
+                "truncated": truncated,
             },
             ensure_ascii=False,
         ),
@@ -442,11 +456,6 @@ class ToolNotSentError(ValueError):
     def __init__(self, message: str = "", *, failure_code: RunCallFailure | None = None) -> None:
         super().__init__(message)
         self.failure_code = failure_code
-
-
-class ToolNotSentTimeoutError(ToolNotSentError, TimeoutError):
-    def __init__(self, message: str = "", *, failure_code: RunCallFailure = RunCallFailure.TIMEOUT) -> None:
-        super().__init__(message, failure_code=failure_code)
 
 
 def mark_request_not_sent(error: BaseException) -> None:

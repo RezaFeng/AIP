@@ -1969,7 +1969,10 @@ class RootUsageBudgetTracker:
                         action_owners[act_id] = owner
         for rid in ensure_subagent_run_ids:
             cleaned_rid = str(rid).strip()
-            if cleaned_rid and (sub_key := f"subagent:{cleaned_rid}") not in reserved_actions and sub_key not in unknown_actions and not self.is_action_settled(sub_key):
+            if not cleaned_rid:
+                continue
+            sub_key = f"subagent:{cleaned_rid}"
+            if sub_key not in reserved_actions and sub_key not in unknown_actions and not self.is_action_settled(sub_key):
                 reserved_actions[sub_key] = 1
                 action_owners[sub_key] = cleaned_rid
 
@@ -2101,7 +2104,12 @@ class RootUsageBudgetTracker:
                         self.model_op_roles[op_id] = model_roles[op_id]
         combined_unknown = {**(bundle.get("spilled_unknown_model_ops") or {}), **(bundle.get("unknown_model_ops") or {})}
         for op_id, item in combined_unknown.items():
-            if isinstance(item, dict) and op_id not in self.unknown_model_ops and not self.is_model_calls_settled(op_id) and not self.is_model_tokens_settled(op_id):
+            if (
+                isinstance(item, dict)
+                and op_id not in self.unknown_model_ops
+                and not self.is_model_calls_settled(op_id)
+                and not self.is_model_tokens_settled(op_id)
+            ):
                 self._pop_model_op_tracking(op_id)
                 self.unknown_model_ops[op_id] = _normalize_unknown_entry(item, default_updated_at=True)
         self._spill_overflow_unknown_model_ops()
