@@ -251,6 +251,7 @@ class AgentDriver:
         make_fenced_error: Callable[[str], Exception] | None = None,
         retry_window_expired_types: tuple[type[BaseException], ...] = (),
         classify_failure: Callable[[BaseException], tuple[str, int | None]] | None = None,
+        workspace: Any = None,
     ) -> None:
         verify_pydantic_ai_driver_contract()
         self._agent = agent
@@ -272,6 +273,7 @@ class AgentDriver:
         self._make_fenced_error = make_fenced_error or RuntimeError
         self._retry_window_expired_types = retry_window_expired_types
         self._classify_failure = classify_failure
+        self._workspace = workspace
         self._stack = AsyncExitStack()
         self._agent_run: Any = None
         self._node: Any = None
@@ -286,16 +288,18 @@ class AgentDriver:
     async def __aenter__(self) -> "AgentDriver":
         cfg = self._deps.run_config
         self._stack.enter_context(run_trace_context(cfg.trace_id, cfg.parent_run_id))
+        iter_kwargs: dict[str, Any] = {
+            "deps": self._deps,
+            "message_history": list(self._step_input.messages),
+            "deferred_tool_results": self._deferred_results,
+            "usage_limits": UsageLimits(request_limit=self._step_input.budget.remaining_requests),
+            "timeout": self._run_timeout_seconds,
+            "metadata": self._trace_metadata,
+        }
+        if self._workspace is not None:
+            iter_kwargs["workspace"] = self._workspace
         self._agent_run = await self._stack.enter_async_context(
-            self._agent.iter(
-                None,
-                deps=self._deps,
-                message_history=list(self._step_input.messages),
-                deferred_tool_results=self._deferred_results,
-                usage_limits=UsageLimits(request_limit=self._step_input.budget.remaining_requests),
-                timeout=self._run_timeout_seconds,
-                metadata=self._trace_metadata,
-            )
+            self._agent.iter(None, **iter_kwargs)
         )
         self._node = self._agent_run.next_node
         return self

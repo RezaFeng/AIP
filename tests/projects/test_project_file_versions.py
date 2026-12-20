@@ -526,6 +526,13 @@ async def test_rebind_and_pin_older_active_version_promotes_to_latest(tmp_path: 
         assert run_resp.status_code == 201, run_resp.text
         run_id = run_resp.json()["id"]
 
+        from app.services.runtime.attempts import claim_run
+
+        async with env.sessions.begin() as db:
+            claimed = await claim_run(db, run_id, worker_id="test-worker")
+            assert claimed is not None and claimed.lease_token
+            lease_token = claimed.lease_token
+
         async with env.sessions() as db:
             run_row = await db.get(AgentRun, run_id)
             model = await db.get(ModelCatalog, 1)
@@ -539,7 +546,7 @@ async def test_rebind_and_pin_older_active_version_promotes_to_latest(tmp_path: 
             sessions=env.sessions,
             run_id=run_id,
             owner_id=1,
-            lease_token="test-lease",
+            lease_token=lease_token,
             settings=AppSettings(),
         )
         pin_tool = specs[1].factory(tool_ctx)

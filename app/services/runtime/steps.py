@@ -3047,6 +3047,13 @@ async def run_harness_loop(
         resume_interrupt=resume_interrupt,
         preview_only=deps.preview_only,
     )
+    authoritative_workspace_ref: Any = None
+    for cap in deps.resolved_toolset.capabilities:
+        cap_ws = getattr(cap, "workspace", None)
+        ws_ref = getattr(cap_ws, "ref", None) if cap_ws is not None else None
+        if ws_ref is not None:
+            authoritative_workspace_ref = ws_ref
+            break
     driver: AgentDriver | RecordedAgentDriver = (
         driver_override
         if driver_override is not None
@@ -3070,6 +3077,7 @@ async def run_harness_loop(
             make_fenced_error=RunConflictError,
             retry_window_expired_types=(ModelRetryWindowExpired,),
             classify_failure=classify_model_failure,
+            workspace=authoritative_workspace_ref,
         )
     )
     try:

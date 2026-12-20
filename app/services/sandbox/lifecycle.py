@@ -664,7 +664,7 @@ def resolve_sandbox_scope(
             readonly_source_scope_key=ro_source,
         )
     if eff_mode == AgentWorkspaceMode.ISOLATED.value and (
-        getattr(run, "workspace_mode", None) != AgentWorkspaceMode.ISOLATED.value or run.parent_run_id is None
+        getattr(run, "workspace_mode", None) != AgentWorkspaceMode.ISOLATED.value
     ):
         if run.parent_run_id is not None and parent_scope is not None:
             iso_parent = parent_scope.readonly_source_scope_key or (
