@@ -164,12 +164,9 @@ from app.services.sandbox.mounts import (
 )
 from app.services.sandbox import storage as storage_mod
 from app.services.sandbox.storage import (
-    MERGE_JOURNAL_FILENAME,
     MERGE_STAGING_LOCK_FILENAME,
     WorkspacePathLockRegistry,
-    canonical_merge_intent_key,
     commit_deliverable_blobs_to_parent_workspace,
-    read_merge_journal_sync,
     read_workspace_meta_sync,
     sweep_stale_merge_staging_dirs_sync,
 )
@@ -1397,21 +1394,23 @@ async def test_issue48_01_enterprise_procurement_cross_module_e2e_and_ops_10_que
                     expected_parent_base_version=base_commit.version,
                     settings=bwrap_settings,
                 )
-            assert (parent_dir / "output" / "east_coldchain_quotes.csv").read_bytes() == wal_deliverable_bytes
-            assert read_merge_journal_sync(parent_dir) is not None
+            assert not (parent_dir / "output" / "east_coldchain_quotes.csv").exists()
             assert read_workspace_meta_sync(parent_dir)["version"] == base_commit.version
 
             monkeypatch.setattr(storage_mod, "_write_workspace_meta_sync", orig_write_meta)
-            recovered_ok = await bwrap_mgr.verify_persistent_volume_recoverable(
+            merged_after_retry = await commit_isolated_run_deliverables_to_parent(
                 env.sessions,
-                parent_be._scope,
-                allow_snapshot_restore=False,
+                child_wal_id,
+                manager=bwrap_mgr,
+                expected_checkpoint_id=child_wal_cp,
+                expected_parent_base_version=base_commit.version,
+                settings=bwrap_settings,
             )
-            assert recovered_ok is True
-            assert not (parent_dir / MERGE_JOURNAL_FILENAME).exists()
+            assert merged_after_retry is not None and merged_after_retry.merge_status == "merged"
+            assert (parent_dir / "output" / "east_coldchain_quotes.csv").read_bytes() == wal_deliverable_bytes
             meta_rolled = read_workspace_meta_sync(parent_dir)
             assert meta_rolled["version"] == base_commit.version + 1
-            assert canonical_merge_intent_key(child_wal_id, child_wal_cp or "") in meta_rolled["applied_merge_intents"]
+            assert "applied_merge_intents" not in meta_rolled
 
             # 二次重试幂等：版本绝不再升
             idempotent_merge = await commit_isolated_run_deliverables_to_parent(
