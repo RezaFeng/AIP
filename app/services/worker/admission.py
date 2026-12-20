@@ -32,6 +32,7 @@ from app.services.runtime.contracts import iter_run_dispatch_filters
 from app.services.runtime.lifecycle import (
     PostCommitSignals,
     RunConflictError,
+    RunNotFoundError,
     flush_post_commit_signals,
     pop_post_commit_signals,
     resume_interrupted_run,
@@ -59,15 +60,21 @@ subagent_slot_container_key = subagent_slot_scope_key
 class FairSchedulingPolicy:
     """多租户防饥饿公平调度与等待老化策略参数（零外部配置耦合，由队列构造注入）。
 
-    默认参数依据：
+    默认参数依据与边界语义：
     - aging_step_seconds=180.0：每等待 3 分钟有效优先级提升 1 档，P2 后台任务至多 540 秒（9 分钟）
       即可晋升至最高有效层级 Tier 0，使等待 1 小时的任务必然得到及时认领，同时短突发场景下保持
-      handoff > P0 > P1 > P2 的交互响应优势。
-    - background_min_share_interval=8：存在待执行低优积压时，每 8 个调度槽位至少保障 1 个低优槽位
-      （12.5% 保底吞吐），在到达老化阈值前即消除持续交互洪峰对后台/唤醒任务的绝对饿死。
+      handoff > P0 > P1 > P2 的交互响应优势；老化完全依据数据库权威时间戳（QUEUED 用 create_time，
+      INTERRUPTED 审批恢复用 update_time），天然跨进程、跨 Worker 重启生效。
+    - background_min_share_interval=8：存在待执行低优积压时，每 8 个**实际成功提交**的调度槽位至少
+      保障 1 个低优槽位（12.5% 保底吞吐），在到达老化阈值前即消除持续交互洪峰对后台/唤醒任务的绝对饿死；
+      任何 Phase 2 冲突/取消/过期/事务回滚均绝不消耗承诺的低优份额。
     - max_service_credit=16：跨批次虚拟服务计数差值上限，防止长期空载租户/用户回归时长时间垄断。
-    - max_tracked_tenants=256 / max_tracked_owners=512：单进程虚拟服务追踪状态严格有界，避免内存增长。
+    - max_tracked_tenants=256 / max_tracked_owners=512：单进程虚拟服务追踪状态严格有界，超出容量时
+      优先淘汰非活跃且服务量最小的条目，防止内存无限增长且不丢弃高负载活跃租户的欠账记录。
     - max_tenant_backlog_probes=4：首轮扫描满额时的跨租户补扫轮次上限，兼顾公平覆盖与 DB 查询开销。
+    - Worker 重启冷启动边界：本进程公平计数与指标随进程重启归零（零额外 ORM 表），重启后首轮立即通过
+      数据库权威等待老化时间戳 + 全局 RUNNING 在途负载快照收敛，并在至多 background_min_share_interval - 1
+      次实际高优认领后完整重建低优保底配额。
     """
 
     aging_step_seconds: float = 180.0
@@ -108,6 +115,35 @@ class RunningLoadSnapshot:
 
 
 @dataclass(frozen=True, slots=True)
+class FairSchedulingMetricsSnapshot:
+    """DatabaseRunQueue 进程内公平调度可观测统计快照。
+
+    统计口径与边界语义：
+    - 仅在 Phase 2 认领短事务成功提交后，才依据实际认领成功的 `claimed` 列表累计 `claimed_*` 与
+      公平服务计数；任何候选冲突（已被抢占/取消/过期/容量满）、跳过或事务回滚仅计入
+      `conflict_skips_total` / `tx_rollbacks_total`，严禁消耗低优保底份额或给租户记虚假服务量。
+    - `claimed_by_base_tier` 与 `claimed_by_effective_tier` 分离统计，可区分刚入队低优任务通过保底份额
+      获得服务 vs 长期等待低优任务通过 180s/档等待老化晋升获得服务。
+    - `claimed_by_tenant` 与虚拟服务映射同受 `max_tracked_tenants` 有界保护，防止多租户长尾导致内存膨胀。
+    """
+
+    batches_attempted: int
+    candidates_scanned_total: int
+    candidates_planned_total: int
+    claimed_total: int
+    conflict_skips_total: int
+    tx_rollbacks_total: int
+    claimed_by_effective_tier: dict[int, int]
+    claimed_by_base_tier: dict[int, int]
+    claimed_by_tenant: dict[int, int]
+    tier_wait_streak: dict[int, int]
+    tracked_tenant_vservice: dict[int, int]
+    tracked_owner_vservice_count: int
+    vservice_tenant_evictions_total: int
+    vservice_owner_evictions_total: int
+
+
+@dataclass(frozen=True, slots=True)
 class _ScoredCandidate:
     row: Any
     effective_tier: int
@@ -116,6 +152,112 @@ class _ScoredCandidate:
     tid: int
     oid: int
     ckey: str
+
+
+@dataclass(frozen=True, slots=True)
+class _PlannedSlot:
+    """单个目标调度槽位的纯规划产物：目标有效层、是否属于低优保底饥饿槽及同层主/备候选序列。"""
+
+    chosen_tier: int
+    is_starving: bool
+    candidates: tuple[_ScoredCandidate, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _ClaimCandidatePlan:
+    """Phase 1 纯规划结果：不修改队列实例的任何公平计数与在途记账。"""
+
+    slots: tuple[_PlannedSlot, ...]
+    overflow_candidates: tuple[_ScoredCandidate, ...]
+    scored_pool: tuple[_ScoredCandidate, ...]
+
+
+def _advance_vservice(
+    tenant_vservice: dict[int, int],
+    owner_vservice: dict[tuple[int, int], int],
+    *,
+    tid: int,
+    oid: int,
+    active_tids: set[int],
+    active_oids_for_tid: set[int],
+    policy: FairSchedulingPolicy,
+) -> tuple[int, int]:
+    """有界跨批次虚拟服务计数递推（SSOT，供纯规划局部仿真与提交后权威记账复用）。
+
+    返回 `(evicted_tenants, evicted_owners)`：
+    - 无竞争（单租户/单用户）时清零，防止空载租户囤积历史额度；
+    - 多方竞争时按活跃集合最小值归零防漂移，并受 `max_service_credit` 上限约束；
+    - 超过 `max_tracked_tenants` / `max_tracked_owners` 时，优先淘汰非活跃且服务量最小的
+      最久未使用条目，其次淘汰活跃集中非当前项的服务量最小条目，避免高负载租户欠账被误清。
+    """
+    max_credit = policy.max_service_credit
+    evicted_tenants = 0
+    if len(active_tids) <= 1:
+        tenant_vservice.pop(tid, None)
+    else:
+        prev_val = tenant_vservice.pop(tid, 0)
+        tenant_vservice[tid] = min(max_credit, prev_val + 1)
+        min_tenant_val = min(tenant_vservice.get(active_tid, 0) for active_tid in active_tids)
+        if min_tenant_val > 0:
+            for key in list(tenant_vservice.keys()):
+                updated = tenant_vservice[key] - min_tenant_val
+                if updated > 0:
+                    tenant_vservice[key] = updated
+                else:
+                    del tenant_vservice[key]
+        overflow_t = len(tenant_vservice) - policy.max_tracked_tenants
+        if overflow_t > 0:
+            order_idx = {key: idx for idx, key in enumerate(tenant_vservice.keys())}
+            inactive_t = sorted(
+                (k for k in tenant_vservice if k not in active_tids),
+                key=lambda k: (tenant_vservice[k], order_idx[k]),
+            )
+            victims_t = list(inactive_t)
+            if len(victims_t) < overflow_t:
+                active_other_t = sorted(
+                    (k for k in tenant_vservice if k in active_tids and k != tid),
+                    key=lambda k: (tenant_vservice[k], order_idx[k]),
+                )
+                victims_t.extend(active_other_t)
+            for key in victims_t[:overflow_t]:
+                if tenant_vservice.pop(key, None) is not None:
+                    evicted_tenants += 1
+
+    owner_key = (tid, oid)
+    evicted_owners = 0
+    if len(active_oids_for_tid) <= 1:
+        owner_vservice.pop(owner_key, None)
+    else:
+        prev_owner_val = owner_vservice.pop(owner_key, 0)
+        owner_vservice[owner_key] = min(max_credit, prev_owner_val + 1)
+        min_owner_val = min(owner_vservice.get((tid, active_oid), 0) for active_oid in active_oids_for_tid)
+        if min_owner_val > 0:
+            for key in [k for k in owner_vservice if k[0] == tid]:
+                updated = owner_vservice[key] - min_owner_val
+                if updated > 0:
+                    owner_vservice[key] = updated
+                else:
+                    del owner_vservice[key]
+        overflow_o = len(owner_vservice) - policy.max_tracked_owners
+        if overflow_o > 0:
+            order_idx_o = {key: idx for idx, key in enumerate(owner_vservice.keys())}
+            active_owner_keys = {(tid, active_oid) for active_oid in active_oids_for_tid}
+            inactive_o = sorted(
+                (k for k in owner_vservice if k not in active_owner_keys),
+                key=lambda k: (owner_vservice[k], order_idx_o[k]),
+            )
+            victims_o = list(inactive_o)
+            if len(victims_o) < overflow_o:
+                active_other_o = sorted(
+                    (k for k in owner_vservice if k in active_owner_keys and k != owner_key),
+                    key=lambda k: (owner_vservice[k], order_idx_o[k]),
+                )
+                victims_o.extend(active_other_o)
+            for key in victims_o[:overflow_o]:
+                if owner_vservice.pop(key, None) is not None:
+                    evicted_owners += 1
+
+    return evicted_tenants, evicted_owners
 
 
 class RunQueue(Protocol):
@@ -228,14 +370,26 @@ def _background_priority_predicate() -> ColumnElement[bool]:
 class DatabaseRunQueue:
     """基于索引 (state, create_time, id) 与 FOR UPDATE SKIP LOCKED 的单事务原子批量认领队列。
 
-    并发与锁序边界：
-    1. 进程内调度状态（`_tier_wait_streak`、`_tenant_vservice`、`_owner_vservice`）严格有界，
-       仅在同步方法 `_fair_select_candidates` 内原地更新（无 `await` 挂起点），在单事件循环下
-       天然原子且无需异步互斥锁；跨多 Worker 进程则依靠数据库权威时间戳（等待老化）与全局
-       `RUNNING` 在途负载快照实现无中心公平收敛。
-    2. Phase 1（候选扫描与公平选槽）运行在只读无锁会话中，绝不持有 `yp_agent_run` 行锁或 PG 建议锁；
-       Phase 2（权威认领短事务）严格遵循“全局容器锁（SPACE -> SESSION -> DELEGATION 按稳定 ID 排序）
-       -> Run 行锁”的单向加锁顺序，杜绝锁序反转死锁。
+    并发、规划/记账分离与锁序边界：
+    1. **规划与记账彻底分离**：
+       - Phase 1（`_plan_claim_candidates` / `_fair_select_candidates`）是 100% 无副作用纯规划函数，
+         运行在只读无锁会话中，仅在局部副本上模拟批内多槽 `tier_wait_streak` 与 `vservice` 递推，
+         绝不修改 `self._tier_wait_streak`、`self._tenant_vservice`、`self._owner_vservice`，
+         并同时为每个目标槽位带出按公平序排列的同层备选候选序列。
+       - Phase 2（权威认领短事务）在开始任何 `AgentRun` 行锁前，按全局自顶向下锁序
+         （SPACE -> SESSION -> DELEGATION，同层按稳定 ID 排序）统一预取主/备候选涉及的全部容器锁，
+         杜绝锁序反转死锁；随后按槽位顺序在 `SAVEPOINT` 内逐一尝试主选与同层备选（保底低优饥饿槽
+         严禁被非饥饿高优任务同批抢占），直至填满 `limit` 或备选耗尽。
+       - **仅在 Phase 2 数据库事务成功提交后**，才通过 `_apply_committed_claim_accounting` 依据
+         `claimed` 列表中的实际成功认领结果同步更新 `self._tier_wait_streak`、`self._record_vservice`
+         与实际服务指标；任何候选锁冲突、取消、过期、容量满或事务回滚只计入冲突/回滚统计，
+         绝不消耗承诺的低优份额、绝不给租户记入虚假服务量。
+    2. **单进程有界状态与跨进程/重启冷启动收敛**：
+       - 进程内调度状态（`_tier_wait_streak`、`_tenant_vservice`、`_owner_vservice`、指标）均严格有界
+         （受 `max_tracked_tenants` / `max_tracked_owners` / `max_service_credit` 约束），仅在同步
+         提交后方法内原地更新（无 `await` 挂起点），在单事件循环下天然原子。
+       - 跨多 Worker 进程及 Worker 重启冷启动场景下，依靠数据库权威时间戳（180s/档等待老化，P2 至多 540s
+         晋升 Tier 0）与全局 `RUNNING` 在途负载快照实现无中心公平收敛。
     """
 
     def __init__(
@@ -253,10 +407,40 @@ class DatabaseRunQueue:
         self._tier_wait_streak: dict[int, int] = {1: 0, 2: 0, 3: 0}
         self._tenant_vservice: dict[int, int] = {}
         self._owner_vservice: dict[tuple[int, int], int] = {}
+        self._metrics_batches_attempted: int = 0
+        self._metrics_candidates_scanned_total: int = 0
+        self._metrics_candidates_planned_total: int = 0
+        self._metrics_claimed_total: int = 0
+        self._metrics_conflict_skips_total: int = 0
+        self._metrics_tx_rollbacks_total: int = 0
+        self._metrics_claimed_by_effective_tier: dict[int, int] = {0: 0, 1: 0, 2: 0, 3: 0}
+        self._metrics_claimed_by_base_tier: dict[int, int] = {0: 0, 1: 0, 2: 0, 3: 0}
+        self._metrics_claimed_by_tenant: dict[int, int] = {}
+        self._metrics_vservice_tenant_evictions_total: int = 0
+        self._metrics_vservice_owner_evictions_total: int = 0
 
     @property
     def policy(self) -> FairSchedulingPolicy:
         return self._policy
+
+    def metrics_snapshot(self) -> FairSchedulingMetricsSnapshot:
+        """返回当前队列的只读可观测统计快照（防外部意外修改内部状态）。"""
+        return FairSchedulingMetricsSnapshot(
+            batches_attempted=self._metrics_batches_attempted,
+            candidates_scanned_total=self._metrics_candidates_scanned_total,
+            candidates_planned_total=self._metrics_candidates_planned_total,
+            claimed_total=self._metrics_claimed_total,
+            conflict_skips_total=self._metrics_conflict_skips_total,
+            tx_rollbacks_total=self._metrics_tx_rollbacks_total,
+            claimed_by_effective_tier=dict(self._metrics_claimed_by_effective_tier),
+            claimed_by_base_tier=dict(self._metrics_claimed_by_base_tier),
+            claimed_by_tenant=dict(self._metrics_claimed_by_tenant),
+            tier_wait_streak=dict(self._tier_wait_streak),
+            tracked_tenant_vservice=dict(self._tenant_vservice),
+            tracked_owner_vservice_count=len(self._owner_vservice),
+            vservice_tenant_evictions_total=self._metrics_vservice_tenant_evictions_total,
+            vservice_owner_evictions_total=self._metrics_vservice_owner_evictions_total,
+        )
 
     def _now(self) -> datetime:
         fallback = shanghai_now(naive=True)
@@ -460,61 +644,161 @@ class DatabaseRunQueue:
         active_tids: set[int],
         active_oids_for_tid: set[int],
     ) -> None:
-        """更新有界跨批次虚拟服务计数：竞争时按最小值归零防漂移，无竞争时清零防空载租户囤积额度。"""
-        max_credit = self._policy.max_service_credit
-        if len(active_tids) <= 1:
-            self._tenant_vservice.pop(tid, None)
-        else:
-            self._tenant_vservice[tid] = min(max_credit, self._tenant_vservice.get(tid, 0) + 1)
-            min_tenant_val = min(self._tenant_vservice.get(active_tid, 0) for active_tid in active_tids)
-            if min_tenant_val > 0:
-                for key in list(self._tenant_vservice.keys()):
-                    updated = self._tenant_vservice[key] - min_tenant_val
-                    if updated > 0:
-                        self._tenant_vservice[key] = updated
-                    else:
-                        del self._tenant_vservice[key]
-            overflow_t = len(self._tenant_vservice) - self._policy.max_tracked_tenants
-            if overflow_t > 0:
-                victims_t = [k for k in self._tenant_vservice if k not in active_tids]
-                if len(victims_t) < overflow_t:
-                    victims_t.extend(k for k in self._tenant_vservice if k in active_tids and k != tid)
-                for key in victims_t[:overflow_t]:
-                    self._tenant_vservice.pop(key, None)
+        """在事务成功提交后更新有界跨批次虚拟服务计数，并统计超容量淘汰次数。"""
+        evicted_t, evicted_o = _advance_vservice(
+            self._tenant_vservice,
+            self._owner_vservice,
+            tid=tid,
+            oid=oid,
+            active_tids=active_tids,
+            active_oids_for_tid=active_oids_for_tid,
+            policy=self._policy,
+        )
+        self._metrics_vservice_tenant_evictions_total += evicted_t
+        self._metrics_vservice_owner_evictions_total += evicted_o
 
-        owner_key = (tid, oid)
-        if len(active_oids_for_tid) <= 1:
-            self._owner_vservice.pop(owner_key, None)
-        else:
-            self._owner_vservice[owner_key] = min(max_credit, self._owner_vservice.get(owner_key, 0) + 1)
-            min_owner_val = min(self._owner_vservice.get((tid, active_oid), 0) for active_oid in active_oids_for_tid)
-            if min_owner_val > 0:
-                for key in [k for k in self._owner_vservice if k[0] == tid]:
-                    updated = self._owner_vservice[key] - min_owner_val
-                    if updated > 0:
-                        self._owner_vservice[key] = updated
-                    else:
-                        del self._owner_vservice[key]
-            overflow_o = len(self._owner_vservice) - self._policy.max_tracked_owners
-            if overflow_o > 0:
-                active_owner_keys = {(tid, active_oid) for active_oid in active_oids_for_tid}
-                victims_o = [k for k in self._owner_vservice if k not in active_owner_keys]
-                if len(victims_o) < overflow_o:
-                    victims_o.extend(k for k in self._owner_vservice if k in active_owner_keys and k != owner_key)
-                for key in victims_o[:overflow_o]:
-                    self._owner_vservice.pop(key, None)
+    def _score_row(self, row: Any, *, now_dt: datetime) -> _ScoredCandidate:
+        pid = getattr(row, "parent_run_id", None)
+        ckey = (
+            subagent_slot_container_key(
+                getattr(row, "session_id", None),
+                getattr(row, "space_id", None),
+                pid,
+            )
+            if pid is not None
+            else ""
+        )
+        effective_tier, base_tier, eligible_since = _effective_priority_tier(
+            row,
+            now=now_dt,
+            policy=self._policy,
+        )
+        tid = int(getattr(row, "tenant_id", 1) or 1)
+        oid = int(getattr(row, "owner_id", 0) or 0)
+        return _ScoredCandidate(
+            row=row,
+            effective_tier=effective_tier,
+            base_tier=base_tier,
+            eligible_since=eligible_since,
+            tid=tid,
+            oid=oid,
+            ckey=ckey,
+        )
 
-    def _fair_select_candidates(
+    def _apply_committed_claim_accounting(
+        self,
+        claimed_candidates: Sequence[_ScoredCandidate],
+        *,
+        pool_candidates: Sequence[_ScoredCandidate],
+    ) -> None:
+        """严格基于 Phase 2 事务已提交的实际认领结果更新保底连续计数、虚拟服务账本与可观测指标。"""
+        if not claimed_candidates:
+            return
+
+        tier_counts: dict[int, int] = {}
+        tenant_counts: dict[int, int] = {}
+        owner_counts: dict[tuple[int, int], int] = {}
+        remaining_pool_ids: set[str] = set()
+        for cand in pool_candidates:
+            rid = str(cand.row.id)
+            if rid in remaining_pool_ids:
+                continue
+            remaining_pool_ids.add(rid)
+            tier_counts[cand.effective_tier] = tier_counts.get(cand.effective_tier, 0) + 1
+            tenant_counts[cand.tid] = tenant_counts.get(cand.tid, 0) + 1
+            owner_key = (cand.tid, cand.oid)
+            owner_counts[owner_key] = owner_counts.get(owner_key, 0) + 1
+
+        for picked in claimed_candidates:
+            active_tiers = {t for t, cnt in tier_counts.items() if cnt > 0}
+            active_tiers.add(picked.effective_tier)
+            for tier_idx in (1, 2, 3):
+                if tier_idx not in active_tiers:
+                    self._tier_wait_streak[tier_idx] = 0
+
+            active_tids = {tid for tid, cnt in tenant_counts.items() if cnt > 0}
+            active_tids.add(picked.tid)
+            active_oids_for_tid = {
+                oid for (t, oid), cnt in owner_counts.items() if t == picked.tid and cnt > 0
+            }
+            active_oids_for_tid.add(picked.oid)
+
+            picked_id = str(picked.row.id)
+            if picked_id in remaining_pool_ids:
+                remaining_pool_ids.remove(picked_id)
+                tier_counts[picked.effective_tier] = max(0, tier_counts.get(picked.effective_tier, 0) - 1)
+                tenant_counts[picked.tid] = max(0, tenant_counts.get(picked.tid, 0) - 1)
+                owner_key = (picked.tid, picked.oid)
+                owner_counts[owner_key] = max(0, owner_counts.get(owner_key, 0) - 1)
+
+            remaining_tiers = {t for t, cnt in tier_counts.items() if cnt > 0}
+            chosen_tier = picked.effective_tier
+            for tier_idx in (1, 2, 3):
+                if tier_idx == chosen_tier:
+                    self._tier_wait_streak[tier_idx] = 0
+                elif tier_idx > chosen_tier and tier_idx in remaining_tiers:
+                    self._tier_wait_streak[tier_idx] = min(
+                        self._policy.background_min_share_interval,
+                        self._tier_wait_streak.get(tier_idx, 0) + 1,
+                    )
+                elif tier_idx not in remaining_tiers:
+                    self._tier_wait_streak[tier_idx] = 0
+
+            self._record_vservice(
+                picked.tid,
+                picked.oid,
+                active_tids=active_tids,
+                active_oids_for_tid=active_oids_for_tid,
+            )
+
+            self._metrics_claimed_total += 1
+            self._metrics_claimed_by_effective_tier[chosen_tier] = (
+                self._metrics_claimed_by_effective_tier.get(chosen_tier, 0) + 1
+            )
+            self._metrics_claimed_by_base_tier[picked.base_tier] = (
+                self._metrics_claimed_by_base_tier.get(picked.base_tier, 0) + 1
+            )
+            prev_tenant_claimed = self._metrics_claimed_by_tenant.pop(picked.tid, 0)
+            self._metrics_claimed_by_tenant[picked.tid] = prev_tenant_claimed + 1
+            while len(self._metrics_claimed_by_tenant) > self._policy.max_tracked_tenants:
+                oldest_tid = next(iter(self._metrics_claimed_by_tenant))
+                del self._metrics_claimed_by_tenant[oldest_tid]
+
+    def record_committed_claims(
+        self,
+        claimed_rows: Sequence[Any],
+        *,
+        pool_rows: Sequence[Any],
+        now: datetime | None = None,
+    ) -> None:
+        """基于已提交的真实认领行更新公平调度状态（供白盒验证或自定义事务外显式记账复用同一 SSOT）。"""
+        if not claimed_rows:
+            return
+        now_dt = _normalize_naive_shanghai(now, self._now()) if now is not None else self._now()
+        scored_pool = [
+            row if isinstance(row, _ScoredCandidate) else self._score_row(row, now_dt=now_dt)
+            for row in pool_rows
+        ]
+        by_id = {str(item.row.id): item for item in scored_pool}
+        scored_claimed = [
+            row
+            if isinstance(row, _ScoredCandidate)
+            else by_id.get(str(row.id), self._score_row(row, now_dt=now_dt))
+            for row in claimed_rows
+        ]
+        self._apply_committed_claim_accounting(scored_claimed, pool_candidates=scored_pool)
+
+    def _plan_claim_candidates(
         self,
         rows: Sequence,
         limit: int,
         *,
         running_load: RunningLoadSnapshot | None = None,
         now: datetime | None = None,
-    ) -> list:
-        """等待老化动态晋升 + 低优保底配额 + 跨层级统一 tenant_id/owner_id/container_key 公平调度。"""
+    ) -> _ClaimCandidatePlan:
+        """100% 无副作用纯规划函数：在局部副本上模拟批内多槽递推，为每个目标槽位生成同层主/备公平候选序列。"""
         if not rows or limit <= 0:
-            return []
+            return _ClaimCandidatePlan(slots=(), overflow_candidates=(), scored_pool=())
 
         now_dt = _normalize_naive_shanghai(now, self._now()) if now is not None else self._now()
         base_load = running_load or RunningLoadSnapshot()
@@ -524,38 +808,19 @@ class DatabaseRunQueue:
         container_queued_cap_used: dict[str, int] = dict(base_load.by_container)
         cap_per_container = self._max_parallel_subagents
 
+        # 严格在局部副本上模拟批内多槽 streak 与 vservice 递推，绝不触碰 self.* 状态
+        sim_tier_wait_streak: dict[int, int] = dict(self._tier_wait_streak)
+        sim_tenant_vservice: dict[int, int] = dict(self._tenant_vservice)
+        sim_owner_vservice: dict[tuple[int, int], int] = dict(self._owner_vservice)
+
+        scored_pool: list[_ScoredCandidate] = []
         scored_by_tier: dict[int, list[_ScoredCandidate]] = {0: [], 1: [], 2: [], 3: []}
         for row in rows:
-            pid = getattr(row, "parent_run_id", None)
-            ckey = (
-                subagent_slot_container_key(
-                    getattr(row, "session_id", None),
-                    getattr(row, "space_id", None),
-                    pid,
-                )
-                if pid is not None
-                else ""
-            )
-            if ckey and row.state == RunState.QUEUED and container_queued_cap_used.get(ckey, 0) >= cap_per_container:
+            cand = self._score_row(row, now_dt=now_dt)
+            if cand.ckey and row.state == RunState.QUEUED and container_queued_cap_used.get(cand.ckey, 0) >= cap_per_container:
                 continue
-            effective_tier, base_tier, eligible_since = _effective_priority_tier(
-                row,
-                now=now_dt,
-                policy=self._policy,
-            )
-            tid = int(getattr(row, "tenant_id", 1) or 1)
-            oid = int(getattr(row, "owner_id", 0) or 0)
-            scored_by_tier[effective_tier].append(
-                _ScoredCandidate(
-                    row=row,
-                    effective_tier=effective_tier,
-                    base_tier=base_tier,
-                    eligible_since=eligible_since,
-                    tid=tid,
-                    oid=oid,
-                    ckey=ckey,
-                )
-            )
+            scored_pool.append(cand)
+            scored_by_tier[cand.effective_tier].append(cand)
 
         # 构建四级有效优先级层次桶：effective_tier -> tenant_id -> owner_id -> container_key -> deque[_ScoredCandidate]
         hierarchies: dict[int, dict[int, dict[int, dict[str, deque[_ScoredCandidate]]]]] = {}
@@ -593,13 +858,82 @@ class DatabaseRunQueue:
                 if not tier_map:
                     del hierarchies[tier_key]
 
+        def _rank_tier_candidates(tier: int, *, max_items: int) -> list[_ScoredCandidate]:
+            """按当前局部负载/虚拟服务排定同层公平序（不修改任何负载计数，保证主选失败时顺延仍优先欠账更低的租户）。"""
+            tier_map = hierarchies.get(tier)
+            if not tier_map or max_items <= 0:
+                return []
+
+            per_tenant_queues: dict[int, deque[_ScoredCandidate]] = {}
+            tenant_keys: dict[int, tuple[int, int, tuple[Any, ...]]] = {}
+            for tid, owners_map in tier_map.items():
+                ordered_oids = sorted(
+                    owners_map,
+                    key=lambda oid: (
+                        owner_load.get((tid, oid), 0),
+                        sim_owner_vservice.get((tid, oid), 0),
+                        min((q[0].eligible_since, q[0].row.create_time, q[0].row.id) for q in owners_map[oid].values()),
+                    ),
+                )
+                tenant_items: deque[_ScoredCandidate] = deque()
+                for oid in ordered_oids:
+                    containers_map = owners_map[oid]
+                    ordered_ckeys = sorted(
+                        containers_map,
+                        key=lambda ckey: (
+                            container_load.get(ckey, 0) if ckey else 0,
+                            containers_map[ckey][0].eligible_since,
+                            containers_map[ckey][0].row.create_time,
+                            containers_map[ckey][0].row.id,
+                        ),
+                    )
+                    for ckey in ordered_ckeys:
+                        tenant_items.extend(containers_map[ckey])
+                if tenant_items:
+                    per_tenant_queues[tid] = tenant_items
+                    tenant_keys[tid] = (
+                        tenant_load.get(tid, 0),
+                        sim_tenant_vservice.get(tid, 0),
+                        min(
+                            (q[0].eligible_since, q[0].row.create_time, q[0].row.id)
+                            for owners in owners_map.values()
+                            for q in owners.values()
+                        ),
+                    )
+
+            ordered_tids = sorted(per_tenant_queues, key=lambda tid: tenant_keys[tid])
+            ranked: list[_ScoredCandidate] = []
+            # 第一轮：按 (tenant_load, vservice) 升序分组，同组内跨租户轮转，每租户先取至多 2 条备选，
+            # 既保证同租户 BG-1 冲突时紧邻顺延 BG-2，又防止单租户受并发上限拦截时霸占全部备选席位遮蔽其他租户。
+            idx = 0
+            while idx < len(ordered_tids) and len(ranked) < max_items:
+                grp_key = (tenant_keys[ordered_tids[idx]][0], tenant_keys[ordered_tids[idx]][1])
+                grp_tids: list[int] = []
+                while idx < len(ordered_tids) and (tenant_keys[ordered_tids[idx]][0], tenant_keys[ordered_tids[idx]][1]) == grp_key:
+                    grp_tids.append(ordered_tids[idx])
+                    idx += 1
+                for _ in range(2):
+                    for tid in grp_tids:
+                        q = per_tenant_queues[tid]
+                        if q:
+                            ranked.append(q.popleft())
+                            if len(ranked) >= max_items:
+                                return ranked
+
+            # 第二轮：按相同公平序补齐剩余同层备选直至达到 max_items
+            for tid in ordered_tids:
+                q = per_tenant_queues[tid]
+                while q and len(ranked) < max_items:
+                    ranked.append(q.popleft())
+            return ranked
+
         def _pop_from_tier(tier: int) -> _ScoredCandidate:
             tier_map = hierarchies[tier]
             best_tid = min(
                 tier_map,
                 key=lambda tid: (
                     tenant_load.get(tid, 0),
-                    self._tenant_vservice.get(tid, 0),
+                    sim_tenant_vservice.get(tid, 0),
                     min(
                         (q[0].eligible_since, q[0].row.create_time, q[0].row.id)
                         for owners in tier_map[tid].values()
@@ -612,7 +946,7 @@ class DatabaseRunQueue:
                 owners_map,
                 key=lambda oid: (
                     owner_load.get((best_tid, oid), 0),
-                    self._owner_vservice.get((best_tid, oid), 0),
+                    sim_owner_vservice.get((best_tid, oid), 0),
                     min((q[0].eligible_since, q[0].row.create_time, q[0].row.id) for q in owners_map[oid].values()),
                 ),
             )
@@ -638,26 +972,59 @@ class DatabaseRunQueue:
                     del hierarchies[tier]
             return picked
 
-        selected: list = []
+        planned_slots: list[_PlannedSlot] = []
+        max_slot_candidates = max(limit * 4, 16)
         share_threshold = self._policy.background_min_share_interval - 1
-        while len(selected) < limit and hierarchies:
+
+        while len(planned_slots) < limit and hierarchies:
             active_tiers = set(hierarchies.keys())
             for tier_idx in (1, 2, 3):
                 if tier_idx not in active_tiers:
-                    self._tier_wait_streak[tier_idx] = 0
+                    sim_tier_wait_streak[tier_idx] = 0
 
             active_tids = {tid for tier_map in hierarchies.values() for tid in tier_map}
             starving_tiers = [
                 tier_idx
                 for tier_idx in active_tiers
-                if tier_idx > 0 and self._tier_wait_streak.get(tier_idx, 0) >= share_threshold
+                if tier_idx > 0 and sim_tier_wait_streak.get(tier_idx, 0) >= share_threshold
             ]
             if starving_tiers:
-                chosen_tier = max(starving_tiers, key=lambda t: (self._tier_wait_streak[t], -t))
+                ordered_starving = sorted(starving_tiers, key=lambda t: (sim_tier_wait_streak[t], -t), reverse=True)
+                chosen_tier = ordered_starving[0]
+                is_starving = True
             else:
+                ordered_starving = []
                 chosen_tier = min(active_tiers)
+                is_starving = False
+
+            # 先从当前 hierarchies 快照提取该槽位完整同层主/备序列（包含被容器配额剪枝前的同容器备选，
+            # 以便主选若因取消失败时同容器内后续合格子代理仍可顺延认领）
+            slot_ranked = _rank_tier_candidates(chosen_tier, max_items=max_slot_candidates)
+            if is_starving and len(ordered_starving) > 1 and len(slot_ranked) < max_slot_candidates:
+                for extra_starving_tier in ordered_starving[1:]:
+                    remaining_cap = max_slot_candidates - len(slot_ranked)
+                    if remaining_cap <= 0:
+                        break
+                    slot_ranked.extend(_rank_tier_candidates(extra_starving_tier, max_items=remaining_cap))
 
             picked = _pop_from_tier(chosen_tier)
+            # 确保首项与 _pop_from_tier 绝对一致，其余同层备选去重顺延
+            dedup_slot_candidates: list[_ScoredCandidate] = [picked]
+            seen_slot_ids: set[str] = {str(picked.row.id)}
+            for cand in slot_ranked:
+                cid = str(cand.row.id)
+                if cid not in seen_slot_ids:
+                    seen_slot_ids.add(cid)
+                    dedup_slot_candidates.append(cand)
+
+            planned_slots.append(
+                _PlannedSlot(
+                    chosen_tier=chosen_tier,
+                    is_starving=is_starving,
+                    candidates=tuple(dedup_slot_candidates),
+                )
+            )
+
             active_oids_for_tid = {
                 oid
                 for tier_map in hierarchies.values()
@@ -666,7 +1033,6 @@ class DatabaseRunQueue:
             }
             active_oids_for_tid.add(picked.oid)
 
-            selected.append(picked.row)
             tenant_load[picked.tid] = tenant_load.get(picked.tid, 0) + 1
             owner_load[(picked.tid, picked.oid)] = owner_load.get((picked.tid, picked.oid), 0) + 1
             if picked.ckey:
@@ -677,23 +1043,55 @@ class DatabaseRunQueue:
 
             for tier_idx in (1, 2, 3):
                 if tier_idx == chosen_tier:
-                    self._tier_wait_streak[tier_idx] = 0
+                    sim_tier_wait_streak[tier_idx] = 0
                 elif tier_idx > chosen_tier and tier_idx in hierarchies:
-                    self._tier_wait_streak[tier_idx] = min(
+                    sim_tier_wait_streak[tier_idx] = min(
                         self._policy.background_min_share_interval,
-                        self._tier_wait_streak.get(tier_idx, 0) + 1,
+                        sim_tier_wait_streak.get(tier_idx, 0) + 1,
                     )
                 elif tier_idx not in hierarchies:
-                    self._tier_wait_streak[tier_idx] = 0
+                    sim_tier_wait_streak[tier_idx] = 0
 
-            self._record_vservice(
-                picked.tid,
-                picked.oid,
+            _advance_vservice(
+                sim_tenant_vservice,
+                sim_owner_vservice,
+                tid=picked.tid,
+                oid=picked.oid,
                 active_tids=active_tids,
                 active_oids_for_tid=active_oids_for_tid,
+                policy=self._policy,
             )
 
-        return selected
+        # 为非饥饿槽位构造跨层溢出备选序列（按有效优先级层由高到低 + 同层公平序），用于主层全部冲突时填满吞吐
+        overflow: list[_ScoredCandidate] = []
+        overflow_seen: set[str] = set()
+        max_overflow = max(limit * 4, 16)
+        for tier in sorted(hierarchies.keys()):
+            if len(overflow) >= max_overflow:
+                break
+            for cand in _rank_tier_candidates(tier, max_items=max_overflow - len(overflow)):
+                cid = str(cand.row.id)
+                if cid not in overflow_seen:
+                    overflow_seen.add(cid)
+                    overflow.append(cand)
+
+        return _ClaimCandidatePlan(
+            slots=tuple(planned_slots),
+            overflow_candidates=tuple(overflow),
+            scored_pool=tuple(scored_pool),
+        )
+
+    def _fair_select_candidates(
+        self,
+        rows: Sequence,
+        limit: int,
+        *,
+        running_load: RunningLoadSnapshot | None = None,
+        now: datetime | None = None,
+    ) -> list:
+        """等待老化动态晋升 + 低优保底配额 + 跨层级统一公平调度的 100% 无副作用纯规划入口。"""
+        plan = self._plan_claim_candidates(rows, limit, running_load=running_load, now=now)
+        return [slot.candidates[0].row for slot in plan.slots]
 
     async def claim_batch(
         self,
@@ -705,7 +1103,7 @@ class DatabaseRunQueue:
         lease_seconds: int | None = None,
         redis_enabled: bool = False,
     ) -> list[ClaimedRun]:
-        """在单个短事务内完成 SKIP LOCKED 锁定、防饥饿层次公平选槽与原子状态认领，杜绝多 Worker 雷群争抢与跨批饥饿。"""
+        """两阶段原子批量认领：Phase 1 无锁纯规划主/备槽位；Phase 2 短事务按锁序预取容器锁并 SAVEPOINT 顺延；提交后按实际结果记账。"""
         if limit <= 0:
             return []
         now = self._now()
@@ -715,10 +1113,11 @@ class DatabaseRunQueue:
             AgentRun.state == RunState.QUEUED,
             or_(AgentRun.queue_expires_at.is_(None), AgentRun.queue_expires_at > now),
         )
+        self._metrics_batches_attempted += 1
         claimed: list[ClaimedRun] = []
         signals = PostCommitSignals()
         with system_cross_tenant_scope("worker_claim_batch"):
-            # Phase 1（无锁近似快照）：候选扫描与层次公平排序均不持有 yp_agent_run 行锁，避免先锁 Run 再反向锁容器
+            # Phase 1（无锁只读纯规划）：扫描候选与公平排序均不持有 yp_agent_run 行锁，也绝不修改队列公平计数
             async with self._sessions() as ro_db:
                 queued_rows = await self._scan_state_candidates(
                     ro_db,
@@ -749,47 +1148,103 @@ class DatabaseRunQueue:
                         blocked_predicates=blocked_predicates,
                     )
                 pool = [*queued_rows, *approved_rows]
+                self._metrics_candidates_scanned_total += len(pool)
                 if not pool:
                     return []
                 running_load = await self._load_running_load(ro_db)
-                candidates = self._fair_select_candidates(pool, limit, running_load=running_load, now=now)
+                plan = self._plan_claim_candidates(pool, limit, running_load=running_load, now=now)
 
-            if not candidates:
+            self._metrics_candidates_planned_total += len(plan.slots)
+            if not plan.slots:
                 return []
 
-            # Phase 2（1B 权威认领短事务）：严格按容器锁（大作用域 -> 小作用域 -> 稳定 ID）-> Run 行锁顺序认领并重读槽位
-            container_keys = [
-                subagent_slot_scope_key(
-                    getattr(row, "session_id", None),
-                    getattr(row, "space_id", None),
-                    row.parent_run_id,
+            # Phase 2（1B 权威认领短事务）：收集全部主/备候选容器锁，按全局自顶向下锁序预取后再逐槽 SAVEPOINT 顺延尝试
+            lock_candidates: dict[str, _ScoredCandidate] = {}
+            for slot in plan.slots:
+                for cand in slot.candidates:
+                    lock_candidates.setdefault(str(cand.row.id), cand)
+            for cand in plan.overflow_candidates:
+                lock_candidates.setdefault(str(cand.row.id), cand)
+            container_keys = [cand.ckey for cand in lock_candidates.values() if cand.ckey]
+
+            claimed_pairs: list[tuple[ClaimedRun, _ScoredCandidate]] = []
+            conflict_skips = 0
+            try:
+                async with self._sessions.begin() as db:
+                    if container_keys:
+                        await self._acquire_pg_subagent_locks(db, container_keys)
+                    effective_lease_seconds = (
+                        lease_seconds
+                        if lease_seconds is not None
+                        else (WorkerSettings().fallback_lease_seconds if worker_id is None else None)
+                    )
+                    attempted_ids: set[str] = set()
+                    actual_container_queued_used = dict(running_load.by_container)
+                    cap_per_container = self._max_parallel_subagents
+
+                    async def _try_claim(cand: _ScoredCandidate) -> bool:
+                        nonlocal conflict_skips
+                        rid = str(cand.row.id)
+                        if rid in attempted_ids:
+                            return False
+                        if cand.ckey and cand.row.state == RunState.QUEUED:
+                            if actual_container_queued_used.get(cand.ckey, 0) >= cap_per_container:
+                                return False
+                        attempted_ids.add(rid)
+                        is_resume = cand.row.state == RunState.INTERRUPTED
+                        try:
+                            async with db.begin_nested():
+                                claim_fn = resume_interrupted_run if is_resume else claim_run
+                                run = await claim_fn(
+                                    db,
+                                    rid,
+                                    worker_id=worker_id,
+                                    lease_seconds=effective_lease_seconds,
+                                )
+                        except (RunConflictError, RunNotFoundError, IntegrityError):
+                            conflict_skips += 1
+                            return False
+                        claimed_pairs.append((ClaimedRun(run=run, resumed=is_resume), cand))
+                        if cand.ckey and cand.row.state == RunState.QUEUED:
+                            actual_container_queued_used[cand.ckey] = actual_container_queued_used.get(cand.ckey, 0) + 1
+                        return True
+
+                    non_starving_unfilled = 0
+                    for slot in plan.slots:
+                        if len(claimed_pairs) >= limit:
+                            break
+                        slot_filled = False
+                        for cand in slot.candidates:
+                            if await _try_claim(cand):
+                                slot_filled = True
+                                break
+                        if not slot_filled and not slot.is_starving:
+                            non_starving_unfilled += 1
+
+                    # 仅非饥饿槽位允许跨层溢出顺延，保底低优饥饿槽若本批同层备选全数冲突则留空交由下批重扫兑现，绝不被高优同批抢占
+                    if non_starving_unfilled > 0 and len(claimed_pairs) < limit:
+                        for cand in plan.overflow_candidates:
+                            if non_starving_unfilled <= 0 or len(claimed_pairs) >= limit:
+                                break
+                            if await _try_claim(cand):
+                                non_starving_unfilled -= 1
+
+                    signals = pop_post_commit_signals(db)
+            except BaseException:
+                self._metrics_tx_rollbacks_total += 1
+                self._metrics_conflict_skips_total += conflict_skips
+                raise
+
+            # 仅在 Phase 2 数据库事务成功提交后，依据实际成功认领的 claimed 列表更新公平状态与实际服务指标
+            self._metrics_conflict_skips_total += conflict_skips
+            claimed = [pair[0] for pair in claimed_pairs]
+            committed_candidates = [pair[1] for pair in claimed_pairs]
+            if committed_candidates:
+                self._apply_committed_claim_accounting(
+                    committed_candidates,
+                    pool_candidates=plan.scored_pool,
                 )
-                for row in candidates
-                if row.parent_run_id is not None
-            ]
-            async with self._sessions.begin() as db:
-                if container_keys:
-                    await self._acquire_pg_subagent_locks(db, container_keys)
-                effective_lease_seconds = (
-                    lease_seconds
-                    if lease_seconds is not None
-                    else (WorkerSettings().fallback_lease_seconds if worker_id is None else None)
-                )
-                for row in candidates:
-                    is_resume = row.state == RunState.INTERRUPTED
-                    try:
-                        async with db.begin_nested():
-                            claim_fn = resume_interrupted_run if is_resume else claim_run
-                            run = await claim_fn(
-                                db,
-                                row.id,
-                                worker_id=worker_id,
-                                lease_seconds=effective_lease_seconds,
-                            )
-                        claimed.append(ClaimedRun(run=run, resumed=is_resume))
-                    except (RunConflictError, IntegrityError):
-                        continue
-                signals = pop_post_commit_signals(db)
+
             if signals:
                 await flush_post_commit_signals(
                     self._sessions,

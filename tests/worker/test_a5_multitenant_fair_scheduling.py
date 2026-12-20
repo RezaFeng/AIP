@@ -257,8 +257,10 @@ def test_fresh_background_guaranteed_min_share_before_aging_100_rounds_1_slot() 
             trigger_source=RunTriggerSource.DELEGATION.value,
             parent_run_id="parent-b",
         )
-        chosen = queue._fair_select_candidates([tenant_a_p0, tenant_b_bg], limit=1, now=round_now)
+        pool = [tenant_a_p0, tenant_b_bg]
+        chosen = queue._fair_select_candidates(pool, limit=1, now=round_now)
         assert len(chosen) == 1
+        queue.record_committed_claims(chosen, pool_rows=pool, now=round_now)
         if chosen[0].tenant_id == 2:
             b_selected_rounds.append(round_idx)
             b_wait_rounds.append(float(round_idx - b_enqueued_round))
@@ -358,8 +360,11 @@ def test_unified_cross_tier_tenant_owner_load_and_bounded_state() -> None:
     t2_p2 = _make_synthetic_run("t2-p2", tenant_id=2, owner_id=21, create_time=base_now - timedelta(seconds=10), automation_id="a2")
     for idx in range(3):
         t1_p0 = _make_synthetic_run(f"t1-p0-{idx}", tenant_id=1, owner_id=11, create_time=base_now + timedelta(seconds=idx))
-        picked = queue._fair_select_candidates([t1_p0, t1_p2, t2_p2], limit=1, now=base_now + timedelta(seconds=idx))
+        round_pool = [t1_p0, t1_p2, t2_p2]
+        round_now = base_now + timedelta(seconds=idx)
+        picked = queue._fair_select_candidates(round_pool, limit=1, now=round_now)
         assert picked[0].id == t1_p0.id
+        queue.record_committed_claims(picked, pool_rows=round_pool, now=round_now)
 
     t1_p0_4 = _make_synthetic_run("t1-p0-3", tenant_id=1, owner_id=11, create_time=base_now + timedelta(seconds=3))
     picked_4 = queue._fair_select_candidates([t1_p0_4, t1_p2, t2_p2], limit=1, now=base_now + timedelta(seconds=3))
@@ -423,7 +428,8 @@ def test_unified_cross_tier_tenant_owner_load_and_bounded_state() -> None:
     queue_bound = DatabaseRunQueue(MagicMock(), policy=policy)
     for idx in range(30):
         solo = _make_synthetic_run(f"solo-{idx}", tenant_id=1, owner_id=10, create_time=base_now + timedelta(seconds=idx))
-        queue_bound._fair_select_candidates([solo], limit=1, now=base_now + timedelta(seconds=idx))
+        solo_picked = queue_bound._fair_select_candidates([solo], limit=1, now=base_now + timedelta(seconds=idx))
+        queue_bound.record_committed_claims(solo_picked, pool_rows=[solo], now=base_now + timedelta(seconds=idx))
     assert queue_bound._tenant_vservice == {}, "单租户无竞争运行后不得残留虚拟服务额度"
     assert queue_bound._owner_vservice == {}
 
@@ -434,7 +440,9 @@ def test_unified_cross_tier_tenant_owner_load_and_bounded_state() -> None:
         r1 = _make_synthetic_run(f"b-r1-{round_idx}", tenant_id=t_a, owner_id=t_a * 10 + (round_idx % 3), create_time=base_now)
         r2 = _make_synthetic_run(f"b-r2-{round_idx}", tenant_id=t_b, owner_id=t_b * 10 + (round_idx % 3), create_time=base_now)
         r3 = _make_synthetic_run(f"b-r3-{round_idx}", tenant_id=t_a, owner_id=t_a * 10 + ((round_idx + 1) % 3), create_time=base_now)
-        queue_bound._fair_select_candidates([r1, r2, r3], limit=1, now=base_now)
+        round_pool = [r1, r2, r3]
+        picked_bound = queue_bound._fair_select_candidates(round_pool, limit=1, now=base_now)
+        queue_bound.record_committed_claims(picked_bound, pool_rows=round_pool, now=base_now)
         assert len(queue_bound._tenant_vservice) <= policy.max_tracked_tenants
         assert len(queue_bound._owner_vservice) <= policy.max_tracked_owners
 
