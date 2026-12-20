@@ -343,7 +343,14 @@ async def test_wire_enricher_does_not_pollute_snapshot_and_inbox_plus_source_ext
 
     _wire_enricher: Any = _TestWireEnricher()
 
-    async def _inbox_provider(_db, _run: AgentRun) -> list[dict[str, Any]]:
+    async def _inbox_provider(
+        _db,
+        _run: AgentRun,
+        *,
+        max_tokens: int | None = None,
+        artifact_settings: Any | None = None,
+    ) -> list[dict[str, Any]]:
+        del max_tokens, artifact_settings
         nonlocal inbox_delivered_once
         if not inbox_delivered_once:
             inbox_delivered_once = True

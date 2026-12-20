@@ -4,8 +4,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence, Set as AbstractSet
-from contextlib import contextmanager, suppress
+from collections.abc import Awaitable, Callable, Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import hashlib
@@ -17,11 +16,10 @@ from uuid import uuid4
 
 from botocore.exceptions import BotoCoreError, ClientError
 from loguru import logger
-from sqlalchemy import event as sa_event, func, or_, select, text, union, update
-from sqlalchemy.exc import IntegrityError, InvalidRequestError
+from sqlalchemy import func, or_, select, text, union, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm.attributes import set_committed_value
-from sqlalchemy.orm.exc import ObjectDeletedError
 
 from app.core.custom_exception import CustomException
 from app.core.enums.agent import AgentWorkspaceMode
@@ -29,7 +27,7 @@ from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisib
 from app.core.enums.run import RunEventType, RunState
 from app.core.registry import PluginRegistry
 from app.core.settings import AppSettings, ArtifactStorageSettings
-from app.core.tenant import TenantScopeMode, get_tenant_scope, system_cross_tenant_scope, tenant_scope
+from app.core.tenant import TenantScopeMode, get_tenant_scope, system_cross_tenant_scope
 import app.db.redis_client as redis_module
 from app.models.artifact import Artifact
 from app.models.auth import Admin
@@ -38,10 +36,8 @@ from app.models.run import AgentMessageAttachment, AgentRun, AgentRunEvent, Agen
 from app.schemas.artifact import ArtifactOut, ArtifactUploadInitOut
 from app.services.auth.authorization import (
     ArtifactPublishLimits,
-    resolve_artifact_publish_limits,
-    resolve_run_policy_facts,
+    resolve_live_artifact_publish_policy,
 )
-from app.services.auth.tenants import get_tenant
 from app.services.artifacts.access import (
     can_read_artifact_run,
     filter_accessible_artifacts,
@@ -126,19 +122,6 @@ class StagedPackageArtifact:
 
 # ── 配额引擎（PostgreSQL 事务级咨询锁 + 覆盖索引 + 上传前无锁预检） ──
 
-_LIVE_POLICY_CACHE_TABLES: frozenset[str] = frozenset(
-    {
-        "yp_tenant",
-        "yp_resource_grant",
-        "yp_tenant_member",
-        "yp_member_org_affiliation",
-        "yp_org_unit",
-        "yp_role",
-        "yp_role_binding",
-        "yp_admin",
-    }
-)
-
 
 def _is_valid_ready_artifact(art: Artifact | None, *, owner_id: int, now: datetime) -> bool:
     """校验产物仍为当前所有者有效、未禁用、未软删且未过期的 READY 正式产物。"""
@@ -150,93 +133,6 @@ def _is_valid_ready_artifact(art: Artifact | None, *, owner_id: int, now: dateti
         and art.is_deleted == 0
         and (art.expires_at is None or art.expires_at > now)
     )
-
-
-def _parse_optional_nonneg_int(raw: Any) -> int | None:
-    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
-        return raw
-    return None
-
-
-async def _refresh_clean_policy_objects_in_tx(db: AsyncSession) -> None:
-    """在异步事务内原地刷新 Session 身份缓存中未修改的策略/租户/授权实体。
-
-    相比同步 `db.expire(obj)`，原地 `await db.refresh(obj)` 既能 100% 穿透 Session 缓存读到并发事务最新提交值，
-    又绝不将调用方已持有的 `Admin`/`Tenant`/`ResourceGrant` 实体留在未加载 `expired` 状态，彻底杜绝异步 `MissingGreenlet`。
-    """
-    sync_session = getattr(db, "sync_session", None)
-    if sync_session is None:
-        return
-    pending = set(sync_session.dirty) | set(sync_session.new) | set(sync_session.deleted)
-    targets = [
-        obj
-        for obj in list(sync_session.identity_map.values())
-        if obj not in pending and getattr(obj.__class__, "__tablename__", None) in _LIVE_POLICY_CACHE_TABLES
-    ]
-    for obj in targets:
-        try:
-            await db.refresh(obj)
-        except (InvalidRequestError, ObjectDeletedError):
-            with suppress(Exception):
-                sync_session.expunge(obj)
-
-
-@contextmanager
-def _force_populate_existing_selects(db: AsyncSession) -> Generator[None]:
-    """在实时策略终审窗口内，为该 Session 的所有 ORM SELECT 强制附加 execution_options(populate_existing=True)。"""
-    sync_session = getattr(db, "sync_session", None)
-    if sync_session is None:
-        yield
-        return
-
-    def _apply(orm_execute_state: Any) -> None:
-        if orm_execute_state.is_select:
-            orm_execute_state.update_execution_options(populate_existing=True)
-
-    sa_event.listen(sync_session, "do_orm_execute", _apply)
-    try:
-        yield
-    finally:
-        sa_event.remove(sync_session, "do_orm_execute", _apply)
-
-
-async def _refresh_run_chain_in_tx(db: AsyncSession, run: AgentRun | None) -> AgentRun | None:
-    """在最终提交事务内以 populate_existing=True 刷新 AgentRun 及其委派祖先链，杜绝 Session 旧缓存穿透。"""
-    if run is None:
-        return None
-    sync_session = getattr(db, "sync_session", None)
-    pending = (
-        set(sync_session.dirty) | set(sync_session.new) | set(sync_session.deleted)
-        if sync_session is not None
-        else set()
-    )
-    effective_run = run
-    if run not in pending:
-        refreshed = await db.scalar(
-            select(AgentRun)
-            .where(AgentRun.id == run.id)
-            .execution_options(populate_existing=True)
-        )
-        if refreshed is not None:
-            effective_run = refreshed
-
-    seen: set[str] = {effective_run.id}
-    cur_id = effective_run.parent_run_id or effective_run.handoff_from_run_id
-    depth = 0
-    while cur_id and cur_id not in seen and depth < 16:
-        seen.add(cur_id)
-        if any(isinstance(obj, AgentRun) and getattr(obj, "id", None) == cur_id for obj in pending):
-            break
-        anc = await db.scalar(
-            select(AgentRun)
-            .where(AgentRun.id == cur_id)
-            .execution_options(populate_existing=True)
-        )
-        if anc is None:
-            break
-        cur_id = anc.parent_run_id or anc.handoff_from_run_id
-        depth += 1
-    return effective_run
 
 
 async def _active_owner_usage(
@@ -324,80 +220,12 @@ async def enforce_owner_quota(
         raise ArtifactQuotaExceededError("文件数量或存储容量超过用户配额")
 
 
-async def _resolve_live_tenant_storage_limits_in_tx(
-    db: AsyncSession,
-    *,
-    tenant_id: int,
-    default_max_single_bytes: int,
-    artifact_settings: ArtifactStorageSettings,
-    publish_limits: ArtifactPublishLimits | None = None,
-    max_single_bytes: int | None = None,
-    max_total_bytes: int | None = None,
-    max_file_count: int | None = None,
-) -> ArtifactPublishLimits:
-    """在当前数据库事务内绕过 Session 缓存解析租户实时存储配额，用于无 AgentRun 绑定入口（如上传完成、无 run_id 溢出产物）。"""
-    tenant_out = None
-    with _force_populate_existing_selects(db):
-        try:
-            if get_tenant_scope().mode == TenantScopeMode.UNSET:
-                with tenant_scope(int(tenant_id)):
-                    await _refresh_clean_policy_objects_in_tx(db)
-                    tenant_out = await get_tenant(db, int(tenant_id))
-            else:
-                await _refresh_clean_policy_objects_in_tx(db)
-                tenant_out = await get_tenant(db, int(tenant_id))
-        except CustomException as exc:
-            if exc.error_code != "TENANT_NOT_FOUND":
-                raise
-
-    tenant_max_single: int | None = None
-    tenant_max_total: int | None = None
-    tenant_max_count: int | None = None
-    if tenant_out is not None:
-        if tenant_out.status is not None and tenant_out.status != 1:
-            raise ArtifactQuotaExceededError("所属租户已停用，拒绝发布文件")
-        gov = dict(tenant_out.governance_policy or {})
-        quota = dict(tenant_out.quota_policy or {})
-
-        def _pick(key: str) -> Any:
-            if key in gov and gov[key] is not None:
-                return gov[key]
-            if key in quota and quota[key] is not None:
-                return quota[key]
-            return None
-
-        tenant_max_single = _parse_optional_nonneg_int(_pick("artifact_max_file_bytes"))
-        tenant_max_total = _parse_optional_nonneg_int(_pick("artifact_max_total_bytes"))
-        tenant_max_count = _parse_optional_nonneg_int(_pick("artifact_max_file_count"))
-
-    base = resolve_artifact_publish_limits(
-        default_max_single_bytes=default_max_single_bytes,
-        default_max_total_bytes=artifact_settings.owner_max_bytes,
-        default_max_file_count=artifact_settings.owner_max_files,
-        explicit_limits=publish_limits,
-        max_single_bytes=max_single_bytes,
-        max_total_bytes=max_total_bytes,
-        max_file_count=max_file_count,
-    )
-    eff_single = base.max_single_bytes if tenant_max_single is None else min(base.max_single_bytes, tenant_max_single)
-    eff_total = base.max_total_bytes
-    if tenant_max_total is not None:
-        eff_total = tenant_max_total if eff_total is None else min(eff_total, tenant_max_total)
-    eff_count = base.max_file_count
-    if tenant_max_count is not None:
-        eff_count = tenant_max_count if eff_count is None else min(eff_count, tenant_max_count)
-    return ArtifactPublishLimits(
-        max_single_bytes=eff_single,
-        max_total_bytes=eff_total,
-        max_file_count=eff_count,
-    )
-
-
 async def _resolve_live_artifact_publish_limits_in_tx(
     db: AsyncSession,
     run: AgentRun | None,
     *,
     artifact_settings: ArtifactStorageSettings,
+    owner_id: int | None = None,
     publish_limits: ArtifactPublishLimits | None = None,
     max_single_bytes: int | None = None,
     max_total_bytes: int | None = None,
@@ -405,52 +233,33 @@ async def _resolve_live_artifact_publish_limits_in_tx(
     tenant_id: int | None = None,
     default_max_single_bytes: int | None = None,
 ) -> ArtifactPublishLimits:
-    """在当前数据库事务内绕过 Session 缓存解析并单调收窄交付物发布配额（原授权上限 ∩ 租户/主体/委托实时策略）。"""
+    """委托 auth 域在当前数据库事务内绕过 Session 缓存执行实时策略终审，拒绝态严格 fail-closed。"""
     base_single = generated_max_bytes(artifact_settings) if default_max_single_bytes is None else int(default_max_single_bytes)
-    if run is not None and run.tenant_id is not None:
-        fresh_run = await _refresh_run_chain_in_tx(db, run)
-        assert fresh_run is not None
-        app_settings = AppSettings(artifact=artifact_settings)
-        with _force_populate_existing_selects(db):
-            if get_tenant_scope().mode == TenantScopeMode.UNSET:
-                with tenant_scope(int(fresh_run.tenant_id)):
-                    await _refresh_clean_policy_objects_in_tx(db)
-                    policy_facts = await resolve_run_policy_facts(db, fresh_run, settings=app_settings, skip_agent_access=True)
-            else:
-                await _refresh_clean_policy_objects_in_tx(db)
-                policy_facts = await resolve_run_policy_facts(db, fresh_run, settings=app_settings, skip_agent_access=True)
-        if not policy_facts.principal_active:
-            raise ArtifactQuotaExceededError(policy_facts.principal_denial_message or "所属租户或执行主体授权已失效，拒绝发布交付物")
-        return resolve_artifact_publish_limits(
-            default_max_single_bytes=base_single,
-            default_max_total_bytes=artifact_settings.owner_max_bytes,
-            default_max_file_count=artifact_settings.owner_max_files,
-            policy_facts=policy_facts,
-            explicit_limits=publish_limits,
-            max_single_bytes=max_single_bytes,
-            max_total_bytes=max_total_bytes,
-            max_file_count=max_file_count,
-        )
-    if tenant_id is not None:
-        return await _resolve_live_tenant_storage_limits_in_tx(
-            db,
-            tenant_id=int(tenant_id),
-            default_max_single_bytes=base_single,
-            artifact_settings=artifact_settings,
-            publish_limits=publish_limits,
-            max_single_bytes=max_single_bytes,
-            max_total_bytes=max_total_bytes,
-            max_file_count=max_file_count,
-        )
-    return resolve_artifact_publish_limits(
+    effective_tenant_id = (
+        int(run.tenant_id)
+        if (run is not None and run.tenant_id is not None)
+        else (int(tenant_id) if tenant_id is not None else 1)
+    )
+    effective_owner_id = (
+        int(owner_id)
+        if owner_id is not None
+        else (int(run.owner_id) if run is not None else None)
+    )
+    policy = await resolve_live_artifact_publish_policy(
+        db,
+        tenant_id=effective_tenant_id,
+        owner_id=effective_owner_id,
+        run=run,
+        settings=AppSettings(artifact=artifact_settings),
         default_max_single_bytes=base_single,
-        default_max_total_bytes=artifact_settings.owner_max_bytes,
-        default_max_file_count=artifact_settings.owner_max_files,
         explicit_limits=publish_limits,
         max_single_bytes=max_single_bytes,
         max_total_bytes=max_total_bytes,
         max_file_count=max_file_count,
     )
+    if not policy.allowed:
+        raise ArtifactQuotaExceededError(policy.denial_message or "所属租户或执行主体授权已失效，拒绝发布文件")
+    return policy.limits
 
 
 async def _enforce_run_deliverable_limits_in_tx(
@@ -605,9 +414,11 @@ async def _init_artifact_upload_core(
 
     try:
         await _lock_owner_quota(db, owner_id)
-        live_limits = await _resolve_live_tenant_storage_limits_in_tx(
+        live_limits = await _resolve_live_artifact_publish_limits_in_tx(
             db,
+            None,
             tenant_id=effective_tenant_id,
+            owner_id=owner_id,
             default_max_single_bytes=limit,
             artifact_settings=active,
         )
@@ -804,9 +615,11 @@ async def _complete_artifact_upload_core(
 
         # 在配额咨询锁内无条件按实时租户与用户配额终审（即便 delta_bytes == 0 亦拦截上传后租户收紧）
         try:
-            live_limits = await _resolve_live_tenant_storage_limits_in_tx(
+            live_limits = await _resolve_live_artifact_publish_limits_in_tx(
                 db,
+                None,
                 tenant_id=int(locked_item.tenant_id or 1),
+                owner_id=owner_id,
                 default_max_single_bytes=limit,
                 artifact_settings=active,
             )
@@ -825,7 +638,7 @@ async def _complete_artifact_upload_core(
                 exclude_artifact_id=artifact_id,
                 acquire_lock=False,
             )
-        except ArtifactQuotaExceededError:
+        except (ArtifactQuotaExceededError, ArtifactValidationError):
             await db.rollback()
             await _abort_pending_upload(
                 db,
@@ -1783,17 +1596,14 @@ async def _stage_generated_artifact_core(
                     and current_existing.is_deleted == 0
                     and current_existing.status == 1
                 ):
-                    live_limits = (
-                        await _resolve_live_artifact_publish_limits_in_tx(
-                            db,
-                            run,
-                            artifact_settings=active,
-                            max_single_bytes=max_single_bytes,
-                            max_total_bytes=max_total_bytes,
-                            max_file_count=max_file_count,
-                        )
-                        if visibility == ArtifactVisibility.DELIVERABLE
-                        else None
+                    live_limits = await _resolve_live_artifact_publish_limits_in_tx(
+                        db,
+                        run,
+                        artifact_settings=active,
+                        owner_id=owner_id,
+                        max_single_bytes=max_single_bytes,
+                        max_total_bytes=max_total_bytes,
+                        max_file_count=max_file_count,
                     )
                     await enforce_owner_quota(
                         db,
@@ -1832,17 +1642,14 @@ async def _stage_generated_artifact_core(
             else:
                 if publish_ready and active.retention_days < 1:
                     raise ArtifactValidationError("文件保留期限配置不允许继续保存")
-                live_limits = (
-                    await _resolve_live_artifact_publish_limits_in_tx(
-                        db,
-                        run,
-                        artifact_settings=active,
-                        max_single_bytes=max_single_bytes,
-                        max_total_bytes=max_total_bytes,
-                        max_file_count=max_file_count,
-                    )
-                    if visibility == ArtifactVisibility.DELIVERABLE
-                    else None
+                live_limits = await _resolve_live_artifact_publish_limits_in_tx(
+                    db,
+                    run,
+                    artifact_settings=active,
+                    owner_id=owner_id,
+                    max_single_bytes=max_single_bytes,
+                    max_total_bytes=max_total_bytes,
+                    max_file_count=max_file_count,
                 )
                 await enforce_owner_quota(
                     db,
@@ -2602,6 +2409,7 @@ async def save_inbox_overflow_artifact(
                     db,
                     locked_run,
                     artifact_settings=active,
+                    owner_id=owner_id,
                     tenant_id=effective_tenant_id,
                 )
                 if len(data) > live_limits.max_single_bytes:

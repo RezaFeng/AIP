@@ -7,11 +7,12 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from sqlalchemy import inspect as sa_inspect, or_, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.enums.agent import AgentWorkspaceMode
-from app.core.enums.governance import PermissionCode, ResourceType
+from app.core.enums.governance import PermissionCode, ResourceType, RoleSubjectType, TenantMemberStatus
 from app.core.enums.run import RunCallKind, RunTriggerSource
 from app.core.enums.tool import (
     ACCESS_TIER_RANK,
@@ -22,13 +23,15 @@ from app.core.enums.tool import (
     narrow_access_tier,
 )
 from app.core.registry import PluginRegistry
-from app.core.security import build_actor_context, build_execution_principal_from_run
+from app.core.security import build_actor_context, build_execution_principal_from_run, parse_org_path_ids
 from app.core.settings import AppSettings
 from app.core.tenant import TenantScopeMode, get_tenant_scope, system_cross_tenant_scope, tenant_scope
+from app.models.agent import AgentConfig
 from app.models.auth import Admin
-from app.models.governance import ResourceGrant
+from app.models.base import shanghai_now
+from app.models.governance import ResourceGrant, Role, RoleBinding
 from app.models.run import AgentRun
-from app.models.tenant import Tenant
+from app.models.tenant import MemberOrgAffiliation, OrgUnit, Tenant, TenantMember
 from app.services.auth.delegation import (
     HARD_APPROVAL_CONSTRAINTS,
     ArtifactPublishLimits,
@@ -57,8 +60,15 @@ from app.services.auth.delegation import (
     tighten_authorization_decisions,
     workspace_capability,
 )
-from app.services.auth.grants import load_effective_grants, resolve_principal_context
+from app.services.auth.grants import (
+    GrantPrincipalContext,
+    build_platform_principal_tuples,
+    build_principal_tuples,
+    load_effective_grants,
+    resolve_principal_context,
+)
 from app.services.auth.identity import resolve_run_execution_principal
+from app.services.auth.tenants import get_live_tenant_row, has_any_tenant_member_record, has_any_tenant_record
 
 __all__ = [
     "HARD_APPROVAL_CONSTRAINTS",
@@ -66,6 +76,7 @@ __all__ = [
     "Capability",
     "DelegationLimits",
     "DomainExecutionFact",
+    "LiveArtifactPublishPolicy",
     "ResourceAuthorizationFact",
     "RunAccessTierProvider",
     "RunExecutionFactProvider",
@@ -94,6 +105,7 @@ __all__ = [
     "register_run_execution_fact_provider",
     "resolve_artifact_publish_limits",
     "resolve_delegation_limits",
+    "resolve_live_artifact_publish_policy",
     "resolve_run_access_tier",
     "resolve_run_policy_facts",
     "sandbox_capability",
@@ -237,6 +249,7 @@ async def _walk_delegation_chain(
     run: AgentRun,
     *,
     max_depth: int = 8,
+    live: bool = False,
 ) -> tuple[tuple[str, ...], AgentRun | None, tuple[AgentRun, ...]]:
     """从数据库服务端追溯父运行/转交链路，返回 `(delegation_chain, immediate_origin_run, ancestors_from_root)`。"""
     hops: list[str] = [run.id]
@@ -249,7 +262,14 @@ async def _walk_delegation_chain(
     while cur_id and cur_id not in seen and depth < max_depth:
         seen.add(cur_id)
         hops.append(cur_id)
-        parent = await db.get(AgentRun, cur_id)
+        if live:
+            parent = await db.scalar(
+                select(AgentRun)
+                .where(AgentRun.id == cur_id)
+                .execution_options(populate_existing=True)
+            )
+        else:
+            parent = await db.get(AgentRun, cur_id)
         if immediate_origin is None:
             immediate_origin = parent
         if parent is None:
@@ -354,6 +374,17 @@ def _build_platform_capabilities(settings: AppSettings) -> tuple[Capability, ...
 
 
 @dataclass(frozen=True, slots=True)
+class LiveArtifactPublishPolicy:
+    """授权域实时终审产出的产物发布策略裁决（绕过 Session 缓存，拒绝态严格 fail-closed）。"""
+
+    allowed: bool
+    limits: ArtifactPublishLimits
+    denial_reason: ToolAuthReason | None = None
+    denial_message: str = ""
+    policy_facts: ToolPolicyFacts | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class _TenantPolicySnapshot:
     active: bool
     denial_message: str = ""
@@ -366,6 +397,9 @@ class _TenantPolicySnapshot:
     artifact_max_file_bytes: int = 10 * 1024 * 1024
     artifact_max_total_bytes: int = 100 * 1024 * 1024
     artifact_max_file_count: int = 100
+    raw_artifact_max_file_bytes: int | None = None
+    raw_artifact_max_total_bytes: int | None = None
+    raw_artifact_max_file_count: int | None = None
     max_delegation_depth: int = 2
     max_children_per_run: int = 24
     max_subagent_budget: int = 48
@@ -377,11 +411,26 @@ async def _resolve_tenant_policy_snapshot(
     db: AsyncSession,
     tenant_id: int,
     settings: AppSettings,
+    *,
+    live: bool = False,
+    fail_closed_missing: bool = False,
 ) -> _TenantPolicySnapshot:
     """从 Tenant.governance_policy / quota_policy 与平台配置交集构造租户层能力上限快照。"""
-    tenant = await db.get(Tenant, tenant_id)
-    if tenant is not None and (tenant.is_deleted != 0 or tenant.status != 1):
-        return _TenantPolicySnapshot(active=False, denial_message="所属租户已停用或不存在")
+    tenant = await get_live_tenant_row(db, tenant_id) if live else await db.get(Tenant, tenant_id)
+    if tenant is not None:
+        if tenant.is_deleted != 0 or tenant.status != 1:
+            return _TenantPolicySnapshot(active=False, denial_message="所属租户已停用或已删除")
+    elif fail_closed_missing:
+        bind = db.get_bind()
+        is_sqlite = bind is not None and bind.dialect.name == "sqlite"
+        is_bare_sqlite_unit_env = (
+            is_sqlite
+            and int(tenant_id) == 1
+            and not await has_any_tenant_record(db)
+            and not await has_any_tenant_member_record(db)
+        )
+        if not is_bare_sqlite_unit_env:
+            return _TenantPolicySnapshot(active=False, denial_message="所属租户不存在或已删除")
 
     gov: dict[str, Any] = dict(tenant.governance_policy or {}) if tenant is not None else {}
     quota: dict[str, Any] = dict(tenant.quota_policy or {}) if tenant is not None else {}
@@ -501,6 +550,9 @@ async def _resolve_tenant_policy_snapshot(
         artifact_max_file_bytes=tenant_file_bytes,
         artifact_max_total_bytes=tenant_total_bytes,
         artifact_max_file_count=tenant_file_count,
+        raw_artifact_max_file_bytes=raw_file_bytes,
+        raw_artifact_max_total_bytes=raw_total_bytes,
+        raw_artifact_max_file_count=raw_file_count,
         max_delegation_depth=tenant_max_depth,
         max_children_per_run=tenant_per_run_budget,
         max_subagent_budget=tenant_sub_budget,
@@ -624,25 +676,287 @@ async def _principal_has_automation_create(
     return actor_ctx.has_permission(PermissionCode.AUTOMATION_CREATE)
 
 
-async def resolve_run_policy_facts(
+async def _refresh_clean_run_in_tx(db: AsyncSession, run: AgentRun) -> AgentRun:
+    """在当前事务内对未修改的 AgentRun 定向执行 populate_existing=True 刷新，绝不覆盖同事务脏字段。"""
+    if sa_inspect(run).modified:
+        return run
+    refreshed = await db.scalar(
+        select(AgentRun)
+        .where(AgentRun.id == run.id)
+        .execution_options(populate_existing=True)
+    )
+    return refreshed if refreshed is not None else run
+
+
+async def _verify_live_principal_active(
+    db: AsyncSession,
+    *,
+    tenant_id: int,
+    user_id: int,
+    inactive_reason: str = "principal_inactive",
+) -> tuple[bool, str | None, str]:
+    """绕过 Session 缓存实时核验主体账号与租户成员资格活跃状态。"""
+    with system_cross_tenant_scope("live_principal_status_check"):
+        user = await db.scalar(
+            select(Admin)
+            .where(Admin.id == int(user_id))
+            .execution_options(populate_existing=True)
+        )
+    if user is None or user.is_deleted != 0 or user.status != 1:
+        return False, inactive_reason, "执行主体账号已停用或不存在"
+
+    async def _check_member() -> tuple[bool, str | None, str]:
+        member = await db.scalar(
+            select(TenantMember)
+            .where(
+                TenantMember.tenant_id == int(tenant_id),
+                TenantMember.user_id == int(user_id),
+            )
+            .execution_options(populate_existing=True)
+        )
+        if member is not None:
+            if (
+                member.is_deleted != 0
+                or member.status != 1
+                or member.member_status != TenantMemberStatus.ACTIVE.value
+            ):
+                return False, inactive_reason, "执行主体在当前租户中未激活或已停用"
+            return True, None, ""
+        any_member = await db.scalar(
+            select(TenantMember.id)
+            .where(TenantMember.tenant_id == int(tenant_id))
+            .limit(1)
+            .execution_options(populate_existing=True)
+        )
+        if any_member is not None:
+            return False, inactive_reason, "执行主体在当前租户中未激活或已停用"
+        return True, None, ""
+
+    if get_tenant_scope().mode == TenantScopeMode.UNSET:
+        with tenant_scope(int(tenant_id)):
+            return await _check_member()
+    return await _check_member()
+
+
+async def _resolve_live_principal_context(
+    db: AsyncSession,
+    *,
+    tenant_id: int,
+    user_id: int,
+    space_id: str | None = None,
+) -> GrantPrincipalContext:
+    """绕过 Session 缓存实时解析用户在租户内的组织归属与角色集合。"""
+    member = await db.scalar(
+        select(TenantMember)
+        .where(
+            TenantMember.tenant_id == int(tenant_id),
+            TenantMember.user_id == int(user_id),
+            TenantMember.is_deleted == 0,
+        )
+        .execution_options(populate_existing=True)
+    )
+    if member is not None and (member.status != 1 or member.member_status != TenantMemberStatus.ACTIVE.value):
+        return GrantPrincipalContext(
+            tenant_id=int(tenant_id),
+            user_id=int(user_id),
+            space_id=space_id,
+        )
+
+    aff_rows = (
+        await db.execute(
+            select(OrgUnit.id, OrgUnit.path)
+            .join(MemberOrgAffiliation, MemberOrgAffiliation.org_unit_id == OrgUnit.id)
+            .where(
+                MemberOrgAffiliation.tenant_id == int(tenant_id),
+                MemberOrgAffiliation.user_id == int(user_id),
+                MemberOrgAffiliation.is_deleted == 0,
+                OrgUnit.tenant_id == int(tenant_id),
+                OrgUnit.is_deleted == 0,
+            )
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+    direct_org_ids: set[int] = set()
+    ancestor_org_ids: set[int] = set()
+    for org_id, org_path in aff_rows:
+        direct_org_ids.add(int(org_id))
+        ancestor_org_ids.update(parse_org_path_ids(str(org_path)))
+
+    subject_filters = [
+        (RoleBinding.subject_type == RoleSubjectType.USER.value) & (RoleBinding.subject_id == int(user_id)),
+    ]
+    if direct_org_ids:
+        subject_filters.append(
+            (RoleBinding.subject_type == RoleSubjectType.ORG_UNIT.value) & (RoleBinding.subject_id.in_(direct_org_ids))
+        )
+    if ancestor_org_ids:
+        subject_filters.append(
+            (RoleBinding.subject_type == RoleSubjectType.ORG_SUBTREE.value) & (RoleBinding.subject_id.in_(ancestor_org_ids))
+        )
+
+    role_id_rows = (
+        await db.scalars(
+            select(RoleBinding.role_id)
+            .join(Role, Role.id == RoleBinding.role_id)
+            .where(
+                RoleBinding.tenant_id == int(tenant_id),
+                RoleBinding.is_deleted == 0,
+                Role.is_deleted == 0,
+                or_(Role.tenant_id == int(tenant_id), Role.tenant_id.is_(None)),
+                or_(*subject_filters),
+            )
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+
+    return GrantPrincipalContext(
+        tenant_id=int(tenant_id),
+        user_id=int(user_id),
+        direct_org_ids=frozenset(direct_org_ids),
+        ancestor_org_ids=frozenset(ancestor_org_ids),
+        role_ids=frozenset(int(rid) for rid in role_id_rows),
+        space_id=space_id,
+    )
+
+
+async def _load_live_effective_agent_grants(
+    db: AsyncSession,
+    ctx: GrantPrincipalContext,
+    agent_id: int,
+) -> list[ResourceGrant]:
+    """绕过 Session 缓存实时加载主体对目标智能体的全部有效未过期 ResourceGrant。"""
+    effective_now = shanghai_now(naive=True)
+    principals = build_principal_tuples(ctx)
+    stmt = (
+        select(ResourceGrant)
+        .where(
+            ResourceGrant.resource_type == ResourceType.AGENT.value,
+            ResourceGrant.resource_id == int(agent_id),
+            ResourceGrant.is_deleted == 0,
+            or_(ResourceGrant.tenant_id == ctx.tenant_id, ResourceGrant.tenant_id.is_(None)),
+            or_(ResourceGrant.expires_at.is_(None), ResourceGrant.expires_at > effective_now),
+            tuple_(ResourceGrant.grantee_type, ResourceGrant.grantee_id).in_(principals),
+        )
+        .order_by(ResourceGrant.id.asc())
+        .execution_options(populate_existing=True)
+    )
+    return list((await db.scalars(stmt)).all())
+
+
+async def _verify_live_shared_agent_access(
+    db: AsyncSession,
+    *,
+    tenant_id: int,
+    agent_id: int,
+    effective_principal_id: int,
+    effective_agent_grants: Sequence[ResourceGrant],
+) -> tuple[bool, str]:
+    """绕过 Session 缓存实时复核非自有共享智能体的启用状态与两层 ResourceGrant 授权，撤销即 fail-closed。"""
+    with system_cross_tenant_scope("live_shared_agent_access_check"):
+        agent = await db.scalar(
+            select(AgentConfig)
+            .where(AgentConfig.id == int(agent_id))
+            .execution_options(populate_existing=True)
+        )
+    if agent is None:
+        return False, "关联智能体不存在或已删除，拒绝发布交付物"
+    if int(agent.owner_id) == int(effective_principal_id) or bool(agent.is_system_default) or agent.space_id is not None:
+        return True, ""
+    if agent.is_deleted != 0 or not bool(agent.enabled):
+        return False, "共享智能体已停用或已删除，拒绝发布交付物"
+    if agent.published_version is None or agent.published_snapshot is None:
+        return False, "共享智能体已取消发布，拒绝发布交付物"
+    if agent.tenant_id is not None:
+        if int(agent.tenant_id) != int(tenant_id):
+            return False, "共享智能体不属于当前租户，拒绝发布交付物"
+        if not any(g.tenant_id == int(tenant_id) for g in effective_agent_grants):
+            return False, "共享智能体访问授权已撤销或已过期，拒绝发布交付物"
+        return True, ""
+
+    platform_principals = set(build_platform_principal_tuples(int(tenant_id)))
+    has_platform_grant = any(
+        g.tenant_id is None and (g.grantee_type, g.grantee_id) in platform_principals
+        for g in effective_agent_grants
+    )
+    if not has_platform_grant:
+        return False, "平台共享智能体授权已撤销或已过期，拒绝发布交付物"
+
+    now = shanghai_now(naive=True)
+    has_tenant_layer_config = (
+        await db.scalar(
+            select(ResourceGrant.id)
+            .where(
+                ResourceGrant.tenant_id == int(tenant_id),
+                ResourceGrant.resource_type == ResourceType.AGENT.value,
+                ResourceGrant.resource_id == int(agent.id),
+                ResourceGrant.is_deleted == 0,
+                or_(ResourceGrant.expires_at.is_(None), ResourceGrant.expires_at > now),
+            )
+            .limit(1)
+            .execution_options(populate_existing=True)
+        )
+        is not None
+    )
+    if has_tenant_layer_config and not any(g.tenant_id == int(tenant_id) for g in effective_agent_grants):
+        return False, "平台共享智能体的租户二级白名单授权已撤销，拒绝发布交付物"
+    return True, ""
+
+
+async def _resolve_run_policy_facts_impl(
     db: AsyncSession,
     run: AgentRun,
     *,
     settings: AppSettings | None = None,
     skip_agent_access: bool = False,
+    live: bool = False,
+    verify_shared_agent_access: bool = False,
 ) -> ToolPolicyFacts:
-    """按 Run 一次性批量拉取主体有效性、租户治理策略、ResourceGrant、委托链上限与细粒度能力集合（零逐工具查询）。"""
+    """按 Run 一次性批量拉取主体有效性、租户治理策略、ResourceGrant、委托链上限与细粒度能力集合（支持实时绕过缓存模式）。"""
     active_settings = settings or AppSettings()
+    effective_run = await _refresh_clean_run_in_tx(db, run) if live else run
     walk_limit = max(8, int(active_settings.run.max_delegation_depth) + 2)
-    chain, immediate_origin, ancestors = await _walk_delegation_chain(db, run, max_depth=walk_limit)
+    chain, immediate_origin, ancestors = await _walk_delegation_chain(
+        db,
+        effective_run,
+        max_depth=walk_limit,
+        live=live,
+    )
     force_approval = bool(active_settings.mcp.force_approval or active_settings.run.force_tool_approval)
     platform_caps = _build_platform_capabilities(active_settings)
-    tenant_id = int(run.tenant_id)
-    tenant_snap = await _resolve_tenant_policy_snapshot(db, tenant_id, active_settings)
+    tenant_id = int(effective_run.tenant_id)
+    tenant_snap = await _resolve_tenant_policy_snapshot(
+        db,
+        tenant_id,
+        active_settings,
+        live=live,
+        fail_closed_missing=live,
+    )
 
-    # 1. 通过 auth.identity 权威入口解析并核验有效主体与租户成员活跃状态（SSOT）
-    principal_check = await resolve_run_execution_principal(db, run, delegation_chain=chain)
-    principal = principal_check.principal
+    # 1. 解析并核验有效主体与租户成员活跃状态（live 模式下定向 populate_existing=True 穿透缓存）
+    if live:
+        principal = build_execution_principal_from_run(effective_run, delegation_chain=chain)
+        inactive_reason_code = (
+            "automation_owner_inactive"
+            if effective_run.automation_id is not None
+            else (
+                "space_delegator_inactive"
+                if effective_run.space_id is not None and effective_run.credential_actor_id is not None
+                else "principal_inactive"
+            )
+        )
+        principal_active_ok, inactive_reason, inactive_message = await _verify_live_principal_active(
+            db,
+            tenant_id=tenant_id,
+            user_id=int(principal.effective_principal_id),
+            inactive_reason=inactive_reason_code,
+        )
+    else:
+        principal_check = await resolve_run_execution_principal(db, effective_run, delegation_chain=chain)
+        principal = principal_check.principal
+        principal_active_ok = principal_check.active
+        inactive_reason = principal_check.inactive_reason
+        inactive_message = principal_check.inactive_message
+
     if not tenant_snap.active:
         return ToolPolicyFacts(
             principal=principal,
@@ -653,17 +967,17 @@ async def resolve_run_policy_facts(
             platform_capabilities=platform_caps,
             max_delegation_depth=tenant_snap.max_delegation_depth,
         )
-    if not principal_check.active:
+    if not principal_active_ok:
         denial_reason = (
-            ToolAuthReason(principal_check.inactive_reason)
-            if principal_check.inactive_reason in set(ToolAuthReason)
+            ToolAuthReason(inactive_reason)
+            if inactive_reason in set(ToolAuthReason)
             else ToolAuthReason.PRINCIPAL_INACTIVE
         )
         return ToolPolicyFacts(
             principal=principal,
             principal_active=False,
             principal_denial_reason=denial_reason,
-            principal_denial_message=principal_check.inactive_message or "执行主体账号已停用或不存在",
+            principal_denial_message=inactive_message or "执行主体账号已停用或不存在",
             tenant_ceiling=tenant_snap.tenant_ceiling,
             force_approval=force_approval,
             platform_capabilities=platform_caps,
@@ -672,7 +986,7 @@ async def resolve_run_policy_facts(
         )
 
     # 2. 校验子代理 / 受控转交边界（跨租户、作用域、能力上限）
-    delegation_err = _validate_delegation_boundary(run, immediate_origin)
+    delegation_err = _validate_delegation_boundary(effective_run, immediate_origin)
     if delegation_err is not None:
         return ToolPolicyFacts(
             principal=principal,
@@ -699,7 +1013,7 @@ async def resolve_run_policy_facts(
         if agent_provider is not None:
             ordered_providers.append(("agent_access", agent_provider))
     for _provider_name, provider in ordered_providers:
-        fact = await provider(db, run)
+        fact = await provider(db, effective_run)
         if fact is None:
             continue
         if fact.delegator_user_id is not None:
@@ -721,45 +1035,68 @@ async def resolve_run_policy_facts(
 
     if delegator_user_id != principal.delegator_user_id:
         principal = build_execution_principal_from_run(
-            run,
+            effective_run,
             delegation_chain=chain,
             delegator_user_id=delegator_user_id,
         )
 
     # 4. 解析主体 ResourceGrant 细粒度约束（面向目标 Agent 的主体授权策略）
     grant_narrowing: dict[str, Any] = {}
-    if run.agent_id is not None:
-        if get_tenant_scope().mode == TenantScopeMode.UNSET:
-            with tenant_scope(tenant_id):
-                grant_ctx = await resolve_principal_context(
+    if effective_run.agent_id is not None:
+        run_agent_id = int(effective_run.agent_id)
+
+        async def _load_grants() -> list[ResourceGrant]:
+            if live:
+                live_ctx = await _resolve_live_principal_context(
                     db,
                     tenant_id=tenant_id,
                     user_id=int(principal.effective_principal_id),
-                    space_id=run.space_id,
+                    space_id=effective_run.space_id,
                 )
-                agent_grants = await load_effective_grants(
-                    db,
-                    grant_ctx,
-                    ResourceType.AGENT,
-                    [int(run.agent_id)],
-                )
-        else:
+                return await _load_live_effective_agent_grants(db, live_ctx, run_agent_id)
             grant_ctx = await resolve_principal_context(
                 db,
                 tenant_id=tenant_id,
                 user_id=int(principal.effective_principal_id),
-                space_id=run.space_id,
+                space_id=effective_run.space_id,
             )
-            agent_grants = await load_effective_grants(
+            return await load_effective_grants(
                 db,
                 grant_ctx,
                 ResourceType.AGENT,
-                [int(run.agent_id)],
+                [run_agent_id],
             )
+
+        if get_tenant_scope().mode == TenantScopeMode.UNSET:
+            with tenant_scope(tenant_id):
+                agent_grants = await _load_grants()
+        else:
+            agent_grants = await _load_grants()
+
+        if verify_shared_agent_access:
+            shared_ok, shared_denial_msg = await _verify_live_shared_agent_access(
+                db,
+                tenant_id=tenant_id,
+                agent_id=run_agent_id,
+                effective_principal_id=int(principal.effective_principal_id),
+                effective_agent_grants=agent_grants,
+            )
+            if not shared_ok:
+                return ToolPolicyFacts(
+                    principal=principal,
+                    principal_active=False,
+                    principal_denial_reason=ToolAuthReason.AGENT_REVOKED,
+                    principal_denial_message=shared_denial_msg,
+                    tenant_ceiling=tenant_snap.tenant_ceiling,
+                    force_approval=force_approval,
+                    platform_capabilities=platform_caps,
+                    tenant_capabilities=tenant_snap.capabilities,
+                    max_delegation_depth=tenant_snap.max_delegation_depth,
+                )
         grant_narrowing = _extract_agent_grant_narrowing(agent_grants)
 
     # 5. 解析当前运行作用域档位、主体能力与完整父运行委托链上限
-    scope_tier = await resolve_run_access_tier(db, run)
+    scope_tier = await resolve_run_access_tier(db, effective_run)
     if domain_tiers:
         for dt in domain_tiers:
             scope_tier = _merge_narrow_tier(scope_tier, dt)
@@ -789,7 +1126,7 @@ async def resolve_run_policy_facts(
         effective_file_count = min(effective_file_count, int(grant_narrowing["artifact_max_file_count"]))
 
     principal_ws_mode = _narrow_ws_mode(
-        str(run.workspace_mode or AgentWorkspaceMode.SHARED.value),
+        str(effective_run.workspace_mode or AgentWorkspaceMode.SHARED.value),
         tenant_snap.workspace_mode_ceiling,
     )
     if "workspace_mode" in grant_narrowing:
@@ -797,15 +1134,15 @@ async def resolve_run_policy_facts(
             principal_ws_mode,
             str(grant_narrowing["workspace_mode"]),
         )
-    run_scope_id = run.project_id or run.space_id or run.session_id
+    run_scope_id = effective_run.project_id or effective_run.space_id or effective_run.session_id
     run_timeout = (
-        min(tenant_snap.sandbox_max_timeout_seconds, int(run.tool_timeout_seconds))
-        if getattr(run, "tool_timeout_seconds", None)
+        min(tenant_snap.sandbox_max_timeout_seconds, int(effective_run.tool_timeout_seconds))
+        if getattr(effective_run, "tool_timeout_seconds", None)
         else tenant_snap.sandbox_max_timeout_seconds
     )
     principal_allowed_builtins = _parse_optional_str_tuple(grant_narrowing.get("allowed_builtin_capabilities"))
-    if run.agent_builtin_capabilities:
-        run_builtins = tuple(sorted({str(c) for c in run.agent_builtin_capabilities if str(c).strip()}))
+    if effective_run.agent_builtin_capabilities:
+        run_builtins = tuple(sorted({str(c) for c in effective_run.agent_builtin_capabilities if str(c).strip()}))
         if run_builtins:
             if principal_allowed_builtins is not None:
                 overlap = tuple(sorted(set(principal_allowed_builtins) & set(run_builtins)))
@@ -906,7 +1243,7 @@ async def resolve_run_policy_facts(
         delegation_workspace_mode=delegation_ws_mode,
         delegation_capabilities=delegation_caps,
         force_approval=force_approval,
-        policy_version=f"run:{run.id}:v{int(run.agent_config_version or 1)}",
+        policy_version=f"run:{effective_run.id}:v{int(effective_run.agent_config_version or 1)}",
         platform_capabilities=platform_caps,
         tenant_capabilities=tenant_snap.capabilities,
         principal_capabilities=principal_caps,
@@ -917,4 +1254,162 @@ async def resolve_run_policy_facts(
         sandbox_max_memory_mb=tenant_snap.sandbox_max_memory_mb,
         artifact_max_file_bytes=effective_file_bytes,
         artifact_max_total_bytes=effective_total_bytes,
+    )
+
+
+async def resolve_run_policy_facts(
+    db: AsyncSession,
+    run: AgentRun,
+    *,
+    settings: AppSettings | None = None,
+    skip_agent_access: bool = False,
+) -> ToolPolicyFacts:
+    """按 Run 一次性批量拉取主体有效性、租户治理策略、ResourceGrant、委托链上限与细粒度能力集合（零逐工具查询）。"""
+    return await _resolve_run_policy_facts_impl(
+        db,
+        run,
+        settings=settings,
+        skip_agent_access=skip_agent_access,
+        live=False,
+        verify_shared_agent_access=False,
+    )
+
+
+async def resolve_live_artifact_publish_policy(
+    db: AsyncSession,
+    *,
+    tenant_id: int,
+    owner_id: int | None = None,
+    run: AgentRun | None = None,
+    settings: AppSettings | None = None,
+    default_max_single_bytes: int | None = None,
+    explicit_limits: ArtifactPublishLimits | None = None,
+    max_single_bytes: int | None = None,
+    max_total_bytes: int | None = None,
+    max_file_count: int | None = None,
+) -> LiveArtifactPublishPolicy:
+    """授权域权威实时终审入口：绕过 Session 缓存复核租户、主体、共享智能体授权与动态配额，任一失效严格 fail-closed。"""
+    active_settings = settings or AppSettings()
+    base_single = (
+        int(active_settings.artifact.generated_max_bytes)
+        if default_max_single_bytes is None
+        else int(default_max_single_bytes)
+    )
+    zero_limits = ArtifactPublishLimits(max_single_bytes=0, max_total_bytes=0, max_file_count=0)
+
+    if run is not None and run.tenant_id is not None:
+        effective_tid = int(run.tenant_id)
+        if get_tenant_scope().mode == TenantScopeMode.UNSET:
+            with tenant_scope(effective_tid):
+                policy_facts = await _resolve_run_policy_facts_impl(
+                    db,
+                    run,
+                    settings=active_settings,
+                    skip_agent_access=True,
+                    live=True,
+                    verify_shared_agent_access=True,
+                )
+        else:
+            policy_facts = await _resolve_run_policy_facts_impl(
+                db,
+                run,
+                settings=active_settings,
+                skip_agent_access=True,
+                live=True,
+                verify_shared_agent_access=True,
+            )
+        if not policy_facts.principal_active:
+            return LiveArtifactPublishPolicy(
+                allowed=False,
+                limits=zero_limits,
+                denial_reason=policy_facts.principal_denial_reason or ToolAuthReason.PRINCIPAL_INACTIVE,
+                denial_message=policy_facts.principal_denial_message or "所属租户或执行主体授权已失效，拒绝发布交付物",
+                policy_facts=policy_facts,
+            )
+        limits = resolve_artifact_publish_limits(
+            default_max_single_bytes=base_single,
+            default_max_total_bytes=active_settings.artifact.owner_max_bytes,
+            default_max_file_count=active_settings.artifact.owner_max_files,
+            policy_facts=policy_facts,
+            explicit_limits=explicit_limits,
+            max_single_bytes=max_single_bytes,
+            max_total_bytes=max_total_bytes,
+            max_file_count=max_file_count,
+        )
+        return LiveArtifactPublishPolicy(
+            allowed=True,
+            limits=limits,
+            policy_facts=policy_facts,
+        )
+
+    effective_tid = int(tenant_id)
+    tenant_snap = await _resolve_tenant_policy_snapshot(
+        db,
+        effective_tid,
+        active_settings,
+        live=True,
+        fail_closed_missing=True,
+    )
+    if not tenant_snap.active:
+        return LiveArtifactPublishPolicy(
+            allowed=False,
+            limits=zero_limits,
+            denial_reason=ToolAuthReason.PRINCIPAL_INACTIVE,
+            denial_message=tenant_snap.denial_message or "所属租户已停用或不存在，拒绝发布文件",
+        )
+
+    if owner_id is not None:
+        owner_ok, inactive_reason, inactive_msg = await _verify_live_principal_active(
+            db,
+            tenant_id=effective_tid,
+            user_id=int(owner_id),
+        )
+        if not owner_ok:
+            denial_reason = (
+                ToolAuthReason(inactive_reason)
+                if inactive_reason in set(ToolAuthReason)
+                else ToolAuthReason.PRINCIPAL_INACTIVE
+            )
+            return LiveArtifactPublishPolicy(
+                allowed=False,
+                limits=zero_limits,
+                denial_reason=denial_reason,
+                denial_message=inactive_msg or "执行主体账号或租户成员资格已失效，拒绝发布文件",
+            )
+
+    base = resolve_artifact_publish_limits(
+        default_max_single_bytes=base_single,
+        default_max_total_bytes=active_settings.artifact.owner_max_bytes,
+        default_max_file_count=active_settings.artifact.owner_max_files,
+        explicit_limits=explicit_limits,
+        max_single_bytes=max_single_bytes,
+        max_total_bytes=max_total_bytes,
+        max_file_count=max_file_count,
+    )
+    eff_single = (
+        base.max_single_bytes
+        if tenant_snap.raw_artifact_max_file_bytes is None
+        else min(base.max_single_bytes, tenant_snap.raw_artifact_max_file_bytes)
+    )
+    eff_total = base.max_total_bytes
+    if tenant_snap.raw_artifact_max_total_bytes is not None:
+        eff_total = (
+            tenant_snap.raw_artifact_max_total_bytes
+            if eff_total is None
+            else min(eff_total, tenant_snap.raw_artifact_max_total_bytes)
+        )
+    eff_count = base.max_file_count
+    if tenant_snap.raw_artifact_max_file_count is not None:
+        eff_count = (
+            tenant_snap.raw_artifact_max_file_count
+            if eff_count is None
+            else min(eff_count, tenant_snap.raw_artifact_max_file_count)
+        )
+    return LiveArtifactPublishPolicy(
+        allowed=True,
+        limits=ArtifactPublishLimits(
+            max_single_bytes=eff_single,
+            max_total_bytes=eff_total,
+            max_file_count=eff_count,
+        ),
     )

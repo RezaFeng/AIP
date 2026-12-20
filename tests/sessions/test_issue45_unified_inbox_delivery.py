@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from pydantic_ai.messages import ModelRequest, UserPromptPart
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from app.core.context_budget import ContextFragment, ContextLayer
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisibility
@@ -32,20 +32,23 @@ from app.services.harness.context import assemble_model_request_context
 from app.services.runtime.attempts import claim_run
 from app.services.runtime.execution import execute_text_run
 from app.services.runtime.finalization import complete_run
-from app.services.runtime.lifecycle import attempt_from_run, create_run
+from app.services.runtime.lifecycle import RunConflictError, attempt_from_run, create_run
 import app.services.sessions.inbox as inbox_mod
 from app.services.sessions.inbox import (
     INBOX_SOURCE_EXTERNAL_SIGNAL,
     INBOX_SOURCE_SUBAGENT_TERMINAL,
+    INBOX_STATE_CLAIMED,
     INBOX_STATE_CONSUMED,
     INBOX_STATE_DEAD_LETTER,
     INBOX_STATE_DISPATCHED,
+    INBOX_STATE_EXPIRED,
     INBOX_STATE_PENDING,
     claim_due_session_inbox_batch,
     compute_inbox_retry_backoff_seconds,
     enqueue_session_inbox_event,
     execute_session_inbox_wakeup,
     peek_running_inbox_events,
+    prepare_inbox_events_for_delivery,
     register_inbox_plugins,
 )
 from tests.support.models import ScriptedChatModel, ai_text, extract_all_text
@@ -757,3 +760,292 @@ async def test_issue45_permanent_and_transient_overflow_failures_isolated_with_e
             assert int(it2_row.delivery_attempts) == 0
             assert it2_row.last_error is None
         monkeypatch.setattr(inbox_mod, "save_inbox_overflow_artifact", orig_save)
+
+
+@pytest.mark.anyio
+async def test_issue45_two_worker_fifo_barrier_blocks_sig2_while_sig1_claimed_and_reclaims_in_order(
+    tmp_path: Path,
+) -> None:
+    """回归 (c)：
+    1) Worker A 认领 sig1（60s 租约）后暂停，同线程到达 sig2 -> Worker B 调用 claim_due_session_inbox_batch
+       （含 include_not_due=False/True）均返回 None，sig2 绝不被越序认领或派发；
+    2) 同一活跃租约 claimed 屏障同样阻塞运行中直投 peek_running_inbox_events；
+    3) sig1 60s 租约过期后，Worker B 严格按 FIFO 先回收 sig1 再携带 sig2，唤醒正文严格保持 [sig1, sig2] 顺序；
+    4) 旧 cancel_epoch 残留事件先标 expired 且绝不阻塞新 cancel_epoch 事件。
+    """
+    register_inbox_plugins()
+    users = (TestUserSpec(id=1, username="fifo_u1", role=UserRole.ADMIN),)
+    async with v2_test_env(tmp_path, db_name="issue45_fifo_2w.db", users=users, seed_default_model=True, seed_default_agent=True) as env:
+        t0 = shanghai_now(naive=True)
+
+        async with env.sessions.begin() as db:
+            sess = AgentSession(id="sess-i45-fifo", owner_id=1, thread_id="thread-i45-fifo", model_id=1, title="2W FIFO")
+            db.add(sess)
+            await db.flush()
+            sig1 = await enqueue_session_inbox_event(
+                db,
+                session_id=sess.id,
+                thread_id=sess.thread_id,
+                owner_id=1,
+                source_kind=INBOX_SOURCE_EXTERNAL_SIGNAL,
+                source_run_id="sig-1",
+                payload={"name": "信号一", "summary": "FIRST_SIG_BODY"},
+                coalesce_seconds=0.0,
+                now=t0,
+            )
+            assert sig1 is not None
+            sig1.create_time = t0
+            sig1_id = sig1.id
+
+        # Worker A 认领 sig1（60s 租约）并暂停
+        claim_a = await claim_due_session_inbox_batch(
+            "worker-a",
+            sessions=env.sessions,
+            now=t0 + timedelta(seconds=1),
+            lease_seconds=60,
+        )
+        assert claim_a is not None
+        assert claim_a.event_ids == (sig1_id,)
+
+        # sig2 到达同一线程并立即可到期
+        t_sig2 = t0 + timedelta(seconds=2)
+        async with env.sessions.begin() as db:
+            sig2 = await enqueue_session_inbox_event(
+                db,
+                session_id="sess-i45-fifo",
+                thread_id="thread-i45-fifo",
+                owner_id=1,
+                source_kind=INBOX_SOURCE_EXTERNAL_SIGNAL,
+                source_run_id="sig-2",
+                payload={"name": "信号二", "summary": "SECOND_SIG_BODY"},
+                coalesce_seconds=0.0,
+                now=t_sig2,
+            )
+            assert sig2 is not None
+            sig2.create_time = t_sig2
+            sig2_id = sig2.id
+
+        # sig1 仍持有未过期 60s 租约期间：Worker B 严禁认领 sig2（include_not_due=False 与 True 均必须返回 None）
+        t_during_lease = t0 + timedelta(seconds=10)
+        assert (
+            await claim_due_session_inbox_batch(
+                "worker-b",
+                sessions=env.sessions,
+                now=t_during_lease,
+                include_not_due=False,
+            )
+            is None
+        )
+        assert (
+            await claim_due_session_inbox_batch(
+                "worker-b",
+                sessions=env.sessions,
+                now=t_during_lease,
+                include_not_due=True,
+            )
+            is None
+        )
+
+        # 同一统一屏障校验：若此时有运行中主任务尝试直投 peek_running_inbox_events，也必须被 sig1 的活跃租约阻塞
+        async with env.sessions.begin() as db:
+            probe_run = await create_run(
+                db,
+                1,
+                session_id="sess-i45-fifo",
+                thread_id="thread-i45-fifo",
+                model_id=1,
+                agent_system_prompt="助手",
+                agent_max_output_tokens=512,
+                input_text="测试直投屏障",
+            )
+            claimed_probe = await claim_run(db, probe_run.id, worker_id="w-probe")
+            assert claimed_probe is not None
+            peeked_blocked = await peek_running_inbox_events(db, claimed_probe, now=t_during_lease)
+            assert peeked_blocked == []
+            await complete_run(db, claimed_probe.id, attempt_from_run(claimed_probe), final_text="probe done")
+
+        async with env.sessions() as db:
+            s1 = await db.get(SessionInboxEvent, sig1_id)
+            s2 = await db.get(SessionInboxEvent, sig2_id)
+            assert s1 is not None and s1.state == INBOX_STATE_CLAIMED
+            assert s2 is not None and s2.state == INBOX_STATE_PENDING
+
+        # sig1 60s 租约过期后：Worker B 必须严格按 FIFO 先回收 sig1，再携带 sig2
+        t_expired = t0 + timedelta(seconds=62)
+        claim_b = await claim_due_session_inbox_batch(
+            "worker-b",
+            sessions=env.sessions,
+            now=t_expired,
+            lease_seconds=60,
+        )
+        assert claim_b is not None
+        assert claim_b.event_ids == (sig1_id, sig2_id)
+
+        wakeup_run = await execute_session_inbox_wakeup(claim_b, "worker-b", sessions=env.sessions)
+        assert wakeup_run is not None
+        async with env.sessions() as db:
+            msg = await db.scalar(select(AgentRunMessage).where(AgentRunMessage.run_id == wakeup_run.id))
+            assert msg is not None
+            pos1 = msg.content.find("FIRST_SIG_BODY")
+            pos2 = msg.content.find("SECOND_SIG_BODY")
+            assert 0 <= pos1 < pos2
+
+        # 补充验证：旧 cancel_epoch 残留事件绝不阻塞新 cancel_epoch 事件
+        async with env.sessions.begin() as db:
+            sess_ep = AgentSession(
+                id="sess-i45-epoch",
+                owner_id=1,
+                thread_id="thread-i45-epoch",
+                model_id=1,
+                title="Epoch Isolation",
+                cancel_epoch=2,
+            )
+            db.add(sess_ep)
+            await db.flush()
+            stale_old = SessionInboxEvent(
+                id=str(uuid4()),
+                tenant_id=1,
+                session_id=sess_ep.id,
+                thread_id=sess_ep.thread_id,
+                owner_id=1,
+                source_kind=INBOX_SOURCE_EXTERNAL_SIGNAL,
+                source_run_id="stale-ep-1",
+                payload={"summary": "OLD_EPOCH"},
+                state=INBOX_STATE_PENDING,
+                cancel_epoch=1,
+                due_at=t_expired + timedelta(hours=1),
+                create_time=t_expired,
+            )
+            fresh_new = SessionInboxEvent(
+                id=str(uuid4()),
+                tenant_id=1,
+                session_id=sess_ep.id,
+                thread_id=sess_ep.thread_id,
+                owner_id=1,
+                source_kind=INBOX_SOURCE_EXTERNAL_SIGNAL,
+                source_run_id="fresh-ep-2",
+                payload={"summary": "NEW_EPOCH"},
+                state=INBOX_STATE_PENDING,
+                cancel_epoch=2,
+                due_at=t_expired,
+                create_time=t_expired + timedelta(seconds=1),
+            )
+            db.add_all([stale_old, fresh_new])
+            stale_old_id, fresh_new_id = stale_old.id, fresh_new.id
+
+        claim_ep = await claim_due_session_inbox_batch(
+            "worker-ep",
+            sessions=env.sessions,
+            now=t_expired + timedelta(seconds=2),
+        )
+        assert claim_ep is not None
+        assert claim_ep.event_ids == (fresh_new_id,)
+        async with env.sessions() as db:
+            stale_after = await db.get(SessionInboxEvent, stale_old_id)
+            assert stale_after is not None and stale_after.state == INBOX_STATE_EXPIRED
+
+
+@pytest.mark.anyio
+async def test_issue45_fenced_worker_failure_handler_never_clobbers_new_lease_on_commit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """回归 (d)：
+    数据库租约已切换给 worker3 后，失权 Worker A 持旧 ORM SessionInboxEvent 执行失败处理器并提交事务 ->
+    立即抛出 RunConflictError，且提交事务后绝不通过 ORM 主键 flush 覆盖 worker3 的租约与 claimed 状态！
+    """
+    users = (TestUserSpec(id=1, username="fence_u1", role=UserRole.ADMIN),)
+    async with v2_test_env(tmp_path, db_name="issue45_fenced_orm.db", users=users, seed_default_model=True, seed_default_agent=True) as env:
+        now = shanghai_now(naive=True)
+        huge_body = "失权测试超大正文：" + ("冷链对账明细记录" * 350)
+
+        async with env.sessions.begin() as db:
+            sess = AgentSession(id="sess-i45-fence", owner_id=1, thread_id="thread-i45-fence", model_id=1, title="Fence Test")
+            db.add(sess)
+            await db.flush()
+            ev = await enqueue_session_inbox_event(
+                db,
+                session_id=sess.id,
+                thread_id=sess.thread_id,
+                owner_id=1,
+                source_kind=INBOX_SOURCE_SUBAGENT_TERMINAL,
+                source_run_id="sub-fenced-1",
+                payload={"name": "超大失权测试", "state": "completed", "answer": huge_body},
+                coalesce_seconds=0.0,
+                now=now,
+            )
+            assert ev is not None
+            ev.state = INBOX_STATE_CLAIMED
+            ev.lease_token = "worker1:stale-tok"
+            ev.lease_expires_at = now + timedelta(seconds=60)
+            ev_id = ev.id
+
+        # 1) 失权 Worker A 在独立 Session 中加载旧 ORM 对象；并发另一连接将数据库租约切换给 worker3
+        worker3_lease_exp = now + timedelta(seconds=120)
+        async with env.sessions() as db_a:
+            stale_ev = await db_a.get(SessionInboxEvent, ev_id)
+            assert stale_ev is not None
+            assert stale_ev.lease_token == "worker1:stale-tok"
+
+            async with env.sessions.begin() as db_other:
+                await db_other.execute(
+                    update(SessionInboxEvent)
+                    .where(SessionInboxEvent.id == ev_id)
+                    .values(
+                        state=INBOX_STATE_CLAIMED,
+                        lease_token="worker3:live-tok",
+                        lease_expires_at=worker3_lease_exp,
+                    )
+                )
+
+            # 直接调用 _transition_single_inbox_event_failure：必须抛出 RunConflictError，且即使调用方继续 commit 也绝不覆盖 worker3
+            with pytest.raises(RunConflictError, match="租约已失效"):
+                await inbox_mod._transition_single_inbox_event_failure(
+                    db_a,
+                    stale_ev,
+                    target_state=INBOX_STATE_PENDING,
+                    next_attempts=1,
+                    last_error="stale worker1 failure",
+                    now=now + timedelta(seconds=5),
+                    next_retry_at=now + timedelta(seconds=20),
+                    claimed_lease_token="worker1:stale-tok",
+                )
+            await db_a.commit()
+
+        async with env.sessions() as db_verify:
+            row = await db_verify.get(SessionInboxEvent, ev_id)
+            assert row is not None
+            assert row.state == INBOX_STATE_CLAIMED
+            assert row.lease_token == "worker3:live-tok"
+            assert int(row.delivery_attempts or 0) == 0
+            assert row.last_error is None
+
+        # 2) 验证完整 prepare_inbox_events_for_delivery 失败路径同样受租约围栏保护且 commit 不污染 worker3
+        async def _raise_offline(*_args, **_kwargs):
+            raise ConnectionError("S3 offline for fenced worker")
+
+        monkeypatch.setattr(inbox_mod, "save_inbox_overflow_artifact", _raise_offline)
+        async with env.sessions() as db_a2:
+            stale_ev2 = await db_a2.get(SessionInboxEvent, ev_id)
+            assert stale_ev2 is not None
+            with pytest.raises(RunConflictError, match="租约已失效"):
+                await prepare_inbox_events_for_delivery(
+                    db_a2,
+                    events=[stale_ev2],
+                    actor_id=1,
+                    tenant_id=1,
+                    session_id="sess-i45-fence",
+                    max_tokens=500,
+                    include_raw_json=True,
+                    claimed_lease_token="worker1:stale-tok",
+                    now=now + timedelta(seconds=6),
+                )
+            await db_a2.commit()
+
+        async with env.sessions() as db_verify2:
+            row2 = await db_verify2.get(SessionInboxEvent, ev_id)
+            assert row2 is not None
+            assert row2.state == INBOX_STATE_CLAIMED
+            assert row2.lease_token == "worker3:live-tok"
+            assert int(row2.delivery_attempts or 0) == 0
+            assert row2.last_error is None

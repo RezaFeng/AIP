@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from loguru import logger
 from pydantic_ai.messages import ModelRequest, UserPromptPart
-from sqlalchemy import and_, exists, not_, or_, select, update
+from sqlalchemy import and_, exists, not_, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -836,6 +836,143 @@ class InboxDeliveryPreparationResult:
     revoked_source_run_ids: frozenset[str]
 
 
+def _is_active_inbox_barrier_event(
+    ev: SessionInboxEvent,
+    *,
+    current_time: datetime,
+    completed_run_ids: frozenset[str] = frozenset(),
+    ignore_dispatched_run_id: str | None = None,
+) -> bool:
+    """判定事件是否处于阻塞同线程后续事件认领/投递的活跃队首屏障状态（未终态 dispatched 或未过期 claimed）。"""
+    if ev.state == INBOX_STATE_DISPATCHED:
+        if ignore_dispatched_run_id is not None and ev.consumed_by_run_id == ignore_dispatched_run_id:
+            return False
+        if ev.consumed_by_run_id and ev.consumed_by_run_id in completed_run_ids:
+            return False
+        return True
+    return (
+        ev.state == INBOX_STATE_CLAIMED
+        and ev.lease_expires_at is not None
+        and ev.lease_expires_at > current_time
+    )
+
+
+async def _load_completed_dispatched_run_ids(
+    db: AsyncSession,
+    events: Sequence[SessionInboxEvent],
+) -> frozenset[str]:
+    """查询 dispatched 事件引用的运行中已处于 COMPLETED 终态的 run_id 集合，避免已完成运行未对账记录假阻塞队列。"""
+    run_ids = sorted(
+        {
+            str(ev.consumed_by_run_id)
+            for ev in events
+            if ev.state == INBOX_STATE_DISPATCHED and ev.consumed_by_run_id
+        }
+    )
+    if not run_ids:
+        return frozenset()
+    completed = (
+        await db.scalars(
+            select(AgentRun.id).where(
+                AgentRun.id.in_(run_ids),
+                AgentRun.state == RunState.COMPLETED,
+                AgentRun.is_deleted == 0,
+            )
+        )
+    ).all()
+    return frozenset(str(rid) for rid in completed)
+
+
+def _thread_has_active_inbox_barrier_clause(
+    *,
+    tenant_id_col: Any,
+    session_id_col: Any,
+    thread_id_col: Any,
+    current_time: datetime,
+    exclude_lease_token: str | None = None,
+    exclude_event_ids: Sequence[str] | None = None,
+    alias_name: str = "active_barrier_inbox",
+) -> Any:
+    """构造同线程统一队首屏障 EXISTS 谓词：当前活跃 cancel_epoch 内存在未过期 claimed 或未完成 dispatched 事件即阻塞。"""
+    sib = SessionInboxEvent.__table__.alias(alias_name)
+    not_stale_epoch = not_(
+        exists(
+            select(AgentSession.id).where(
+                AgentSession.id == sib.c.session_id,
+                AgentSession.is_deleted == 0,
+                AgentSession.cancel_epoch > sib.c.cancel_epoch,
+            )
+        )
+    )
+    dispatched_run_completed = and_(
+        sib.c.consumed_by_run_id.is_not(None),
+        exists(
+            select(AgentRun.id).where(
+                AgentRun.id == sib.c.consumed_by_run_id,
+                AgentRun.state == RunState.COMPLETED,
+                AgentRun.is_deleted == 0,
+            )
+        ),
+    )
+    active_barrier_state = or_(
+        and_(
+            sib.c.state == INBOX_STATE_DISPATCHED,
+            not_(dispatched_run_completed),
+        ),
+        and_(
+            sib.c.state == INBOX_STATE_CLAIMED,
+            sib.c.lease_expires_at.is_not(None),
+            sib.c.lease_expires_at > current_time,
+        ),
+    )
+    conds: list[Any] = [
+        sib.c.tenant_id == tenant_id_col,
+        sib.c.session_id == session_id_col,
+        sib.c.thread_id == thread_id_col,
+        sib.c.is_deleted == 0,
+        not_stale_epoch,
+        active_barrier_state,
+    ]
+    if exclude_lease_token is not None:
+        conds.append(or_(sib.c.lease_token.is_(None), sib.c.lease_token != exclude_lease_token))
+    if exclude_event_ids:
+        conds.append(sib.c.id.not_in(list(exclude_event_ids)))
+    return exists(select(sib.c.id).where(*conds))
+
+
+async def _update_single_inbox_overflow_ref(
+    db: AsyncSession,
+    ev: SessionInboxEvent,
+    *,
+    overflow_artifact_id: str | None,
+    now: datetime,
+    claimed_lease_token: str | None = None,
+) -> None:
+    """受租约围栏保护的条件 SQL 更新单条事件的 overflow_artifact_id，绝不通过 ORM 属性赋值触发失权覆盖。"""
+    where_clauses: list[Any] = [
+        SessionInboxEvent.id == ev.id,
+        SessionInboxEvent.is_deleted == 0,
+    ]
+    if claimed_lease_token is not None:
+        where_clauses.append(SessionInboxEvent.state == INBOX_STATE_CLAIMED)
+        where_clauses.append(SessionInboxEvent.lease_token == claimed_lease_token)
+    else:
+        where_clauses.append(SessionInboxEvent.state == INBOX_STATE_PENDING)
+    updated_ids = list(
+        (
+            await db.scalars(
+                update(SessionInboxEvent)
+                .where(*where_clauses)
+                .values(overflow_artifact_id=overflow_artifact_id, update_time=now)
+                .returning(SessionInboxEvent.id)
+                .execution_options(synchronize_session=False)
+            )
+        ).all()
+    )
+    if len(updated_ids) != 1:
+        raise RunConflictError("收件箱事件租约已失效")
+
+
 async def _transition_single_inbox_event_failure(
     db: AsyncSession,
     ev: SessionInboxEvent,
@@ -847,7 +984,7 @@ async def _transition_single_inbox_event_failure(
     next_retry_at: datetime | None = None,
     claimed_lease_token: str | None = None,
 ) -> None:
-    """原子更新单条故障收件箱事件状态与重试计数，严禁波及同批次后续健康事件。"""
+    """原子更新单条故障收件箱事件状态与重试计数；若租约已失权（0 行命中）立即抛出 RunConflictError，严禁二次 ORM 属性写入。"""
     values: dict[str, Any] = {
         "state": target_state,
         "delivery_attempts": next_attempts,
@@ -870,21 +1007,19 @@ async def _transition_single_inbox_event_failure(
     else:
         where_clauses.append(SessionInboxEvent.state == INBOX_STATE_PENDING)
 
-    await db.execute(
-        update(SessionInboxEvent)
-        .where(*where_clauses)
-        .values(**values)
-        .execution_options(synchronize_session=False)
+    updated_ids = list(
+        (
+            await db.scalars(
+                update(SessionInboxEvent)
+                .where(*where_clauses)
+                .values(**values)
+                .returning(SessionInboxEvent.id)
+                .execution_options(synchronize_session=False)
+            )
+        ).all()
     )
-    ev.state = target_state
-    ev.delivery_attempts = next_attempts
-    ev.consumed_by_run_id = None
-    ev.lease_token = None
-    ev.lease_expires_at = None
-    ev.last_error = last_error[:512]
-    ev.update_time = now
-    if next_retry_at is not None:
-        ev.due_at = next_retry_at
+    if len(updated_ids) != 1:
+        raise RunConflictError("收件箱事件租约已失效")
 
 
 async def prepare_inbox_events_for_delivery(
@@ -938,7 +1073,13 @@ async def prepare_inbox_events_for_delivery(
     if revoked_artifact_ids or revoked_source_run_ids:
         for ev in events:
             if ev.overflow_artifact_id and verified_overflow_ids.get(ev.id) is None:
-                ev.overflow_artifact_id = None
+                await _update_single_inbox_overflow_ref(
+                    db,
+                    ev,
+                    overflow_artifact_id=None,
+                    now=current_time,
+                    claimed_lease_token=claimed_lease_token,
+                )
         record_audit_event(
             db,
             "inbox_artifact_ref_redacted",
@@ -1038,11 +1179,18 @@ async def prepare_inbox_events_for_delivery(
                         settings=active_artifact_settings,
                     )
                 spilled_id = str(spilled["artifact_id"])
-                ev.overflow_artifact_id = spilled_id
+                await _update_single_inbox_overflow_ref(
+                    db,
+                    ev,
+                    overflow_artifact_id=spilled_id,
+                    now=current_time,
+                    claimed_lease_token=claimed_lease_token,
+                )
                 verified_overflow = spilled_id
                 verified_overflow_ids[ev.id] = spilled_id
                 overflow_ref = spilled
-                await db.flush()
+            except RunConflictError:
+                raise
             except Exception as exc:
                 next_attempts = int(ev.delivery_attempts or 0) + 1
                 if _is_permanent_overflow_failure(exc):
@@ -1201,7 +1349,7 @@ async def peek_running_inbox_events(
     if is_delegated_subagent_run(run) or run.session_id is None or run.state != RunState.RUNNING:
         return []
     current_time = now or shanghai_now(naive=True)
-    pending_rows = list(
+    unconsumed_rows = list(
         (
             await db.scalars(
                 select(SessionInboxEvent)
@@ -1209,15 +1357,17 @@ async def peek_running_inbox_events(
                     SessionInboxEvent.tenant_id == int(run.tenant_id),
                     SessionInboxEvent.thread_id == run.thread_id,
                     SessionInboxEvent.session_id == run.session_id,
-                    SessionInboxEvent.state == INBOX_STATE_PENDING,
+                    SessionInboxEvent.state.in_(
+                        (INBOX_STATE_PENDING, INBOX_STATE_CLAIMED, INBOX_STATE_DISPATCHED)
+                    ),
                     SessionInboxEvent.is_deleted == 0,
                 )
                 .order_by(SessionInboxEvent.create_time.asc(), SessionInboxEvent.id.asc())
-                .limit(INBOX_MAX_BATCH_SIZE)
+                .execution_options(populate_existing=True)
             )
         ).all()
     )
-    if not pending_rows:
+    if not unconsumed_rows:
         return []
     current_session_epoch = int(
         (
@@ -1232,16 +1382,44 @@ async def peek_running_inbox_events(
     )
     effective_floor = max(current_session_epoch, int(run.cancel_epoch or 0))
     if effective_floor > 0:
-        pending_rows = [ev for ev in pending_rows if int(ev.cancel_epoch or 0) >= effective_floor]
-        if not pending_rows:
+        unconsumed_rows = [ev for ev in unconsumed_rows if int(ev.cancel_epoch or 0) >= effective_floor]
+        if not unconsumed_rows:
             return []
 
-    # 严格队首 FIFO：若队首事件仍处于防抖窗或临时失败退避期（due_at > now），严禁跳过队首提前投递后续事件
+    # 统一线程级队首屏障：存在任意活跃租约 claimed 或其他未完成 dispatched 事件时，绝不越过其向运行中主任务直投后续事件
+    completed_dispatched_runs = await _load_completed_dispatched_run_ids(db, unconsumed_rows)
+    if any(
+        _is_active_inbox_barrier_event(
+            ev,
+            current_time=current_time,
+            completed_run_ids=completed_dispatched_runs,
+            ignore_dispatched_run_id=run.id,
+        )
+        for ev in unconsumed_rows
+    ):
+        return []
+
+    # 严格队首 FIFO：忽略本 run 自身或已完成运行的 dispatched，从最老未消费事件起取连续到期 pending 前缀
+    effective_unconsumed = [
+        ev
+        for ev in unconsumed_rows
+        if not (
+            ev.state == INBOX_STATE_DISPATCHED
+            and (
+                ev.consumed_by_run_id == run.id
+                or (ev.consumed_by_run_id is not None and ev.consumed_by_run_id in completed_dispatched_runs)
+            )
+        )
+    ]
     due_prefix: list[SessionInboxEvent] = []
-    for ev in pending_rows:
+    for ev in effective_unconsumed:
+        if ev.state != INBOX_STATE_PENDING:
+            break
         if ev.due_at is not None and ev.due_at > current_time:
             break
         due_prefix.append(ev)
+        if len(due_prefix) >= INBOX_MAX_BATCH_SIZE:
+            break
     if not due_prefix:
         return []
 
@@ -1642,7 +1820,7 @@ async def replay_dead_letter_inbox_events(
         }
 
         target_due = current_time + timedelta(seconds=max(0.0, float(coalesce_seconds)))
-        replayed: list[SessionInboxEvent] = []
+        replayed_ids: list[str] = []
         touched_sessions: set[str] = set()
         for ev in candidates:
             sess = sessions_by_id.get(ev.session_id)
@@ -1650,41 +1828,49 @@ async def replay_dead_letter_inbox_events(
                 continue
             if int(ev.cancel_epoch or 0) < int(sess.cancel_epoch or 0):
                 continue
-            res = await db.execute(
-                update(SessionInboxEvent)
-                .where(
-                    SessionInboxEvent.id == ev.id,
-                    SessionInboxEvent.tenant_id == resolved_tenant_id,
-                    SessionInboxEvent.owner_id == resolved_owner_id,
-                    SessionInboxEvent.state == INBOX_STATE_DEAD_LETTER,
-                    SessionInboxEvent.is_deleted == 0,
-                )
-                .values(
-                    state=INBOX_STATE_PENDING,
-                    delivery_attempts=0,
-                    due_at=target_due,
-                    consumed_by_run_id=None,
-                    lease_token=None,
-                    lease_expires_at=None,
-                    last_error=None,
-                    update_time=current_time,
-                )
-                .execution_options(synchronize_session=False)
+            updated_ids = list(
+                (
+                    await db.scalars(
+                        update(SessionInboxEvent)
+                        .where(
+                            SessionInboxEvent.id == ev.id,
+                            SessionInboxEvent.tenant_id == resolved_tenant_id,
+                            SessionInboxEvent.owner_id == resolved_owner_id,
+                            SessionInboxEvent.state == INBOX_STATE_DEAD_LETTER,
+                            SessionInboxEvent.is_deleted == 0,
+                        )
+                        .values(
+                            state=INBOX_STATE_PENDING,
+                            delivery_attempts=0,
+                            due_at=target_due,
+                            consumed_by_run_id=None,
+                            lease_token=None,
+                            lease_expires_at=None,
+                            last_error=None,
+                            update_time=current_time,
+                        )
+                        .returning(SessionInboxEvent.id)
+                        .execution_options(synchronize_session=False)
+                    )
+                ).all()
             )
-            if res.rowcount == 1:
-                ev.state = INBOX_STATE_PENDING
-                ev.delivery_attempts = 0
-                ev.due_at = target_due
-                ev.consumed_by_run_id = None
-                ev.lease_token = None
-                ev.lease_expires_at = None
-                ev.last_error = None
-                ev.update_time = current_time
-                replayed.append(ev)
+            if len(updated_ids) == 1:
+                replayed_ids.append(ev.id)
                 touched_sessions.add(ev.session_id)
 
-        if not replayed:
+        if not replayed_ids:
             return []
+
+        replayed = list(
+            (
+                await db.scalars(
+                    select(SessionInboxEvent)
+                    .where(SessionInboxEvent.id.in_(replayed_ids))
+                    .order_by(SessionInboxEvent.create_time.asc(), SessionInboxEvent.id.asc())
+                    .execution_options(populate_existing=True)
+                )
+            ).all()
+        )
 
         audit_resource_id = (
             session_id.strip()
@@ -1733,7 +1919,7 @@ async def claim_due_session_inbox_batch(
     lease_seconds: int = INBOX_CLAIM_LEASE_SECONDS,
     include_not_due: bool = False,
 ) -> SessionInboxBatchClaim | None:
-    """在 system_cross_tenant_scope 短事务内认领目标 thread_id 空闲且满足 Barrier Drain 条件的整批收件箱事件。"""
+    """在 system_cross_tenant_scope 短事务内认领目标 thread_id 空闲且满足统一线程级队首 FIFO 屏障条件的整批收件箱事件。"""
     current_time = now or shanghai_now(naive=True)
 
     active_thread_run = exists(
@@ -1743,13 +1929,59 @@ async def claim_due_session_inbox_batch(
             AgentRun.state.not_in(TERMINAL_STATES),
         )
     )
+    active_thread_inbox_barrier = _thread_has_active_inbox_barrier_clause(
+        tenant_id_col=SessionInboxEvent.tenant_id,
+        session_id_col=SessionInboxEvent.session_id,
+        thread_id_col=SessionInboxEvent.thread_id,
+        current_time=current_time,
+    )
     future_sib = SessionInboxEvent.__table__.alias("future_pending_inbox")
+    future_sib_not_stale = not_(
+        exists(
+            select(AgentSession.id).where(
+                AgentSession.id == future_sib.c.session_id,
+                AgentSession.is_deleted == 0,
+                AgentSession.cancel_epoch > future_sib.c.cancel_epoch,
+            )
+        )
+    )
     has_future_pending = exists(
         select(future_sib.c.id).where(
+            future_sib.c.tenant_id == SessionInboxEvent.tenant_id,
+            future_sib.c.session_id == SessionInboxEvent.session_id,
             future_sib.c.thread_id == SessionInboxEvent.thread_id,
             future_sib.c.state == INBOX_STATE_PENDING,
             future_sib.c.is_deleted == 0,
             future_sib.c.due_at > current_time,
+            future_sib_not_stale,
+        )
+    )
+    earlier_future_sib = SessionInboxEvent.__table__.alias("earlier_future_pending_inbox")
+    earlier_future_not_stale = not_(
+        exists(
+            select(AgentSession.id).where(
+                AgentSession.id == earlier_future_sib.c.session_id,
+                AgentSession.is_deleted == 0,
+                AgentSession.cancel_epoch > earlier_future_sib.c.cancel_epoch,
+            )
+        )
+    )
+    has_earlier_future_pending = exists(
+        select(earlier_future_sib.c.id).where(
+            earlier_future_sib.c.tenant_id == SessionInboxEvent.tenant_id,
+            earlier_future_sib.c.session_id == SessionInboxEvent.session_id,
+            earlier_future_sib.c.thread_id == SessionInboxEvent.thread_id,
+            earlier_future_sib.c.state == INBOX_STATE_PENDING,
+            earlier_future_sib.c.is_deleted == 0,
+            earlier_future_sib.c.due_at > current_time,
+            earlier_future_not_stale,
+            or_(
+                earlier_future_sib.c.create_time < SessionInboxEvent.create_time,
+                and_(
+                    earlier_future_sib.c.create_time == SessionInboxEvent.create_time,
+                    earlier_future_sib.c.id < SessionInboxEvent.id,
+                ),
+            ),
         )
     )
     has_inflight_bg_subagents = exists(
@@ -1787,33 +2019,194 @@ async def claim_due_session_inbox_batch(
             SessionInboxEvent.lease_expires_at <= current_time,
         ),
     )
+    claimable_expired_cond = (
+        expired_claimed_cond
+        if include_not_due
+        else and_(expired_claimed_cond, not_(has_earlier_future_pending))
+    )
     due_predicate = and_(
         SessionInboxEvent.is_deleted == 0,
         not_(active_thread_run),
+        not_(active_thread_inbox_barrier),
         or_(
             not_(has_inflight_bg_subagents),
             has_immediate_wakeup_event,
             SessionInboxEvent.source_kind != INBOX_SOURCE_SUBAGENT_TERMINAL,
         ),
-        or_(pending_cond, expired_claimed_cond),
+        or_(pending_cond, claimable_expired_cond),
     )
 
     with system_cross_tenant_scope("claim_session_inbox"):
         async with sessions.begin() as db:
             bind = db.get_bind()
             is_pg = bind is not None and bind.dialect.name == "postgresql"
+            skipped_threads: set[tuple[int, str, str]] = set()
             for _ in range(16):
+                seed_conds: list[Any] = [due_predicate]
+                for skip_tid, skip_sid, skip_thid in skipped_threads:
+                    seed_conds.append(
+                        not_(
+                            and_(
+                                SessionInboxEvent.tenant_id == skip_tid,
+                                SessionInboxEvent.session_id == skip_sid,
+                                SessionInboxEvent.thread_id == skip_thid,
+                            )
+                        )
+                    )
                 seed_stmt = (
                     select(SessionInboxEvent)
-                    .where(due_predicate)
+                    .where(*seed_conds)
                     .order_by(SessionInboxEvent.due_at.asc(), SessionInboxEvent.create_time.asc(), SessionInboxEvent.id.asc())
                 )
-                if is_pg:
-                    seed = await db.scalar(seed_stmt.limit(1).with_for_update(skip_locked=True))
-                else:
-                    seed = await db.scalar(seed_stmt.limit(1))
+                seed = await db.scalar(seed_stmt.limit(1))
                 if seed is None:
                     return None
+
+                thread_key = (int(seed.tenant_id), seed.session_id, seed.thread_id)
+                if is_pg:
+                    lock_ok = await db.scalar(
+                        text("SELECT pg_try_advisory_xact_lock(hashtext(:lock_key))"),
+                        {"lock_key": f"session_inbox_thread:{seed.tenant_id}:{seed.session_id}:{seed.thread_id}"},
+                    )
+                    if not lock_ok:
+                        skipped_threads.add(thread_key)
+                        continue
+
+                # 在线程锁保护下二次复核活跃运行与线程级队首 FIFO 屏障
+                busy_thread_run = await db.scalar(
+                    select(AgentRun.id)
+                    .where(
+                        AgentRun.thread_id == seed.thread_id,
+                        AgentRun.is_deleted == 0,
+                        AgentRun.state.not_in(TERMINAL_STATES),
+                    )
+                    .limit(1)
+                )
+                if busy_thread_run is not None:
+                    skipped_threads.add(thread_key)
+                    continue
+
+                session_epoch = int(
+                    (
+                        await db.scalar(
+                            select(AgentSession.cancel_epoch).where(
+                                AgentSession.id == seed.session_id,
+                                AgentSession.is_deleted == 0,
+                            )
+                        )
+                    )
+                    or 0
+                )
+
+                thread_stmt = (
+                    select(SessionInboxEvent)
+                    .where(
+                        SessionInboxEvent.tenant_id == seed.tenant_id,
+                        SessionInboxEvent.session_id == seed.session_id,
+                        SessionInboxEvent.thread_id == seed.thread_id,
+                        SessionInboxEvent.state.in_(
+                            (INBOX_STATE_PENDING, INBOX_STATE_CLAIMED, INBOX_STATE_DISPATCHED)
+                        ),
+                        SessionInboxEvent.is_deleted == 0,
+                    )
+                    .order_by(SessionInboxEvent.create_time.asc(), SessionInboxEvent.id.asc())
+                    .execution_options(populate_existing=True)
+                )
+                if is_pg:
+                    thread_stmt = thread_stmt.with_for_update()
+                thread_events = list((await db.scalars(thread_stmt)).all())
+                if not thread_events:
+                    skipped_threads.add(thread_key)
+                    continue
+
+                active_epoch_events = [ev for ev in thread_events if int(ev.cancel_epoch or 0) >= session_epoch]
+                stale_epoch_claimable_ids = [
+                    ev.id
+                    for ev in thread_events
+                    if int(ev.cancel_epoch or 0) < session_epoch
+                    and (
+                        ev.state == INBOX_STATE_PENDING
+                        or (
+                            ev.state == INBOX_STATE_CLAIMED
+                            and (ev.lease_expires_at is None or ev.lease_expires_at <= current_time)
+                        )
+                    )
+                ]
+
+                if active_epoch_events:
+                    # 存在新代次活跃事件时，先将同线程旧 cancel_epoch 残留事件标为 expired，避免旧代次阻塞新代次
+                    if stale_epoch_claimable_ids:
+                        await db.execute(
+                            update(SessionInboxEvent)
+                            .where(
+                                SessionInboxEvent.id.in_(stale_epoch_claimable_ids),
+                                SessionInboxEvent.is_deleted == 0,
+                            )
+                            .values(
+                                state=INBOX_STATE_EXPIRED,
+                                lease_token=None,
+                                lease_expires_at=None,
+                                update_time=current_time,
+                            )
+                            .execution_options(synchronize_session=False)
+                        )
+                    ordered_candidates = active_epoch_events
+                else:
+                    ordered_candidates = thread_events
+
+                # 统一线程级队首屏障：任一未过期 claimed 或未完成 dispatched 立即阻塞整条线程
+                completed_dispatched_runs = await _load_completed_dispatched_run_ids(db, ordered_candidates)
+                if any(
+                    _is_active_inbox_barrier_event(
+                        ev,
+                        current_time=current_time,
+                        completed_run_ids=completed_dispatched_runs,
+                    )
+                    for ev in ordered_candidates
+                ):
+                    skipped_threads.add(thread_key)
+                    continue
+
+                if completed_dispatched_runs:
+                    ordered_candidates = [
+                        ev
+                        for ev in ordered_candidates
+                        if not (
+                            ev.state == INBOX_STATE_DISPATCHED
+                            and ev.consumed_by_run_id is not None
+                            and ev.consumed_by_run_id in completed_dispatched_runs
+                        )
+                    ]
+                    if not ordered_candidates:
+                        skipped_threads.add(thread_key)
+                        continue
+
+                if not include_not_due and ordered_candidates[0].state == INBOX_STATE_PENDING:
+                    if any(
+                        ev.state == INBOX_STATE_PENDING and ev.due_at is not None and ev.due_at > current_time
+                        for ev in ordered_candidates
+                    ):
+                        skipped_threads.add(thread_key)
+                        continue
+
+                # 严格从最老未消费队首事件起取连续可认领前缀（绝不跳过更早的 claimed / dispatched / 未到期 pending）
+                target_ids: list[str] = []
+                for ev in ordered_candidates:
+                    if ev.state == INBOX_STATE_CLAIMED and (
+                        ev.lease_expires_at is None or ev.lease_expires_at <= current_time
+                    ):
+                        target_ids.append(ev.id)
+                    elif ev.state == INBOX_STATE_PENDING and (
+                        include_not_due or ev.due_at is None or ev.due_at <= current_time
+                    ):
+                        target_ids.append(ev.id)
+                    else:
+                        break
+                    if len(target_ids) >= INBOX_MAX_BATCH_SIZE:
+                        break
+                if not target_ids:
+                    skipped_threads.add(thread_key)
+                    continue
 
                 batch_pending = (
                     SessionInboxEvent.state == INBOX_STATE_PENDING
@@ -1823,24 +2216,6 @@ async def claim_due_session_inbox_batch(
                         SessionInboxEvent.due_at <= current_time,
                     )
                 )
-                batch_stmt = (
-                    select(SessionInboxEvent.id)
-                    .where(
-                        SessionInboxEvent.tenant_id == seed.tenant_id,
-                        SessionInboxEvent.session_id == seed.session_id,
-                        SessionInboxEvent.thread_id == seed.thread_id,
-                        SessionInboxEvent.is_deleted == 0,
-                        or_(batch_pending, expired_claimed_cond),
-                    )
-                    .order_by(SessionInboxEvent.create_time.asc(), SessionInboxEvent.id.asc())
-                    .limit(INBOX_MAX_BATCH_SIZE)
-                )
-                if is_pg:
-                    batch_stmt = batch_stmt.with_for_update(skip_locked=True)
-                target_ids = list((await db.scalars(batch_stmt)).all())
-                if not target_ids:
-                    return None
-
                 lease_token = _build_inbox_lease_token(worker_id)
                 lease_expires_at = current_time + timedelta(seconds=max(1, int(lease_seconds)))
                 claimed_ids = list(
@@ -1863,8 +2238,9 @@ async def claim_due_session_inbox_batch(
                         )
                     ).all()
                 )
-                if claimed_ids:
-                    ordered = tuple(eid for eid in target_ids if eid in set(claimed_ids))
+                claimed_set = set(claimed_ids)
+                if claimed_ids and target_ids[0] in claimed_set:
+                    ordered = tuple(eid for eid in target_ids if eid in claimed_set)
                     return SessionInboxBatchClaim(
                         tenant_id=int(seed.tenant_id),
                         session_id=seed.session_id,
@@ -1874,6 +2250,7 @@ async def claim_due_session_inbox_batch(
                         event_ids=ordered,
                         lease_token=lease_token,
                     )
+                skipped_threads.add(thread_key)
     return None
 
 
@@ -1887,11 +2264,12 @@ async def _mark_claimed_batch(
     increment_delivery_attempts: bool = False,
     last_error: str | None = None,
     event_ids: Sequence[str] | None = None,
+    require_all: bool = False,
     now: datetime,
-) -> None:
+) -> int:
     target_ids = tuple(event_ids) if event_ids is not None else batch.event_ids
     if not target_ids:
-        return
+        return 0
     values: dict[str, Any] = {
         "state": state,
         "lease_token": None,
@@ -1908,17 +2286,25 @@ async def _mark_claimed_batch(
         values["delivery_attempts"] = SessionInboxEvent.delivery_attempts + 1
     if last_error is not None:
         values["last_error"] = str(last_error)[:512]
-    await db.execute(
-        update(SessionInboxEvent)
-        .where(
-            SessionInboxEvent.id.in_(target_ids),
-            SessionInboxEvent.state == INBOX_STATE_CLAIMED,
-            SessionInboxEvent.lease_token == batch.lease_token,
-            SessionInboxEvent.is_deleted == 0,
-        )
-        .values(**values)
-        .execution_options(synchronize_session=False)
+    updated_ids = list(
+        (
+            await db.scalars(
+                update(SessionInboxEvent)
+                .where(
+                    SessionInboxEvent.id.in_(target_ids),
+                    SessionInboxEvent.state == INBOX_STATE_CLAIMED,
+                    SessionInboxEvent.lease_token == batch.lease_token,
+                    SessionInboxEvent.is_deleted == 0,
+                )
+                .values(**values)
+                .returning(SessionInboxEvent.id)
+                .execution_options(synchronize_session=False)
+            )
+        ).all()
     )
+    if require_all and len(updated_ids) != len(target_ids):
+        raise RunConflictError("收件箱事件租约已失效")
+    return len(updated_ids)
 
 
 def _estimate_wakeup_prompt_and_tool_tokens(
@@ -2020,7 +2406,38 @@ async def execute_session_inbox_wakeup(
     artifact_settings: ArtifactStorageSettings | None = None,
     redis_enabled: bool = False,
 ) -> AgentRun | None:
-    """在 tenant_scope 下将同批收件箱事件打包成信封并派生 trigger_source='reactive_wakeup' 续接主运行。"""
+    """在 tenant_scope 下将同批收件箱事件打包成信封并派生 trigger_source='reactive_wakeup' 续接主运行；失权冲突时静默回滚返回 None。"""
+    try:
+        return await _execute_session_inbox_wakeup_tx(
+            batch,
+            worker_id,
+            sessions=sessions,
+            mcp_settings=mcp_settings,
+            run_settings=run_settings,
+            artifact_settings=artifact_settings,
+            redis_enabled=redis_enabled,
+        )
+    except RunConflictError:
+        logger.info(
+            "收件箱唤醒批次租约已失权，已中止并回滚事务 worker_id={} session_id={} thread_id={}",
+            worker_id,
+            batch.session_id,
+            batch.thread_id,
+        )
+        return None
+
+
+async def _execute_session_inbox_wakeup_tx(
+    batch: SessionInboxBatchClaim,
+    worker_id: str,
+    *,
+    sessions: async_sessionmaker[AsyncSession] = AsyncSessionLocal,
+    mcp_settings: McpSettings | None = None,
+    run_settings: RunRuntimeSettings | None = None,
+    artifact_settings: ArtifactStorageSettings | None = None,
+    redis_enabled: bool = False,
+) -> AgentRun | None:
+    """在 tenant_scope 单事务内执行唤醒准备、队首屏障校验与派发提交。"""
     active_run_settings = run_settings or RunRuntimeSettings()
     active_artifact_settings = artifact_settings or ArtifactStorageSettings()
     signals = PostCommitSignals()
@@ -2108,6 +2525,68 @@ async def execute_session_inbox_wakeup(
             )
             if busy_run is not None:
                 await _mark_claimed_batch(db, batch, state=INBOX_STATE_PENDING, retry_delay_seconds=1.0, now=now)
+                return None
+
+            # 统一线程级队首 FIFO 屏障：若同线程存在其他活跃租约 claimed / 未完成 dispatched，或存在更早未消费活跃事件，绝不越序唤醒
+            head_event = events[0]
+            other_dispatched_completed = and_(
+                SessionInboxEvent.consumed_by_run_id.is_not(None),
+                exists(
+                    select(AgentRun.id).where(
+                        AgentRun.id == SessionInboxEvent.consumed_by_run_id,
+                        AgentRun.state == RunState.COMPLETED,
+                        AgentRun.is_deleted == 0,
+                    )
+                ),
+            )
+            other_barrier_id = await db.scalar(
+                select(SessionInboxEvent.id)
+                .where(
+                    SessionInboxEvent.tenant_id == int(batch.tenant_id),
+                    SessionInboxEvent.session_id == session.id,
+                    SessionInboxEvent.thread_id == session.thread_id,
+                    SessionInboxEvent.is_deleted == 0,
+                    SessionInboxEvent.cancel_epoch >= current_session_epoch,
+                    SessionInboxEvent.id.not_in([ev.id for ev in events]),
+                    or_(
+                        and_(
+                            SessionInboxEvent.state == INBOX_STATE_DISPATCHED,
+                            not_(other_dispatched_completed),
+                        ),
+                        and_(
+                            SessionInboxEvent.state == INBOX_STATE_CLAIMED,
+                            SessionInboxEvent.lease_expires_at.is_not(None),
+                            SessionInboxEvent.lease_expires_at > now,
+                        ),
+                        and_(
+                            or_(
+                                SessionInboxEvent.state.in_((INBOX_STATE_PENDING, INBOX_STATE_CLAIMED)),
+                                and_(
+                                    SessionInboxEvent.state == INBOX_STATE_DISPATCHED,
+                                    not_(other_dispatched_completed),
+                                ),
+                            ),
+                            or_(
+                                SessionInboxEvent.create_time < head_event.create_time,
+                                and_(
+                                    SessionInboxEvent.create_time == head_event.create_time,
+                                    SessionInboxEvent.id < head_event.id,
+                                ),
+                            ),
+                        ),
+                    ),
+                )
+                .limit(1)
+            )
+            if other_barrier_id is not None:
+                await _mark_claimed_batch(
+                    db,
+                    batch,
+                    event_ids=[ev.id for ev in events],
+                    state=INBOX_STATE_PENDING,
+                    retry_delay_seconds=1.0,
+                    now=now,
+                )
                 return None
 
             if int(session.tenant_id) != int(batch.tenant_id):
@@ -2868,6 +3347,7 @@ async def execute_session_inbox_wakeup(
                 state=INBOX_STATE_DISPATCHED,
                 consumed_by_run_id=created_run.id,
                 increment_delivery_attempts=True,
+                require_all=True,
                 now=now,
             )
             if deferred_events:

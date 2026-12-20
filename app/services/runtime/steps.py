@@ -8,7 +8,6 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapp
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
-import inspect
 import json
 import random
 from types import EllipsisType
@@ -1997,27 +1996,6 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
         deps.current_tool_definitions = ordered_defs
         return ordered_defs
 
-    @staticmethod
-    async def _invoke_inbox_delivery_provider(
-        provider: Any,
-        db: AsyncSession,
-        run: AgentRun,
-        *,
-        max_tokens: int | None,
-        artifact_settings: Any | None,
-    ) -> list[dict[str, Any]]:
-        try:
-            params = inspect.signature(provider).parameters
-        except (TypeError, ValueError):
-            params = {}
-        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-        kwargs: dict[str, Any] = {}
-        if has_var_kw or "max_tokens" in params:
-            kwargs["max_tokens"] = max_tokens
-        if artifact_settings is not None and (has_var_kw or "artifact_settings" in params):
-            kwargs["artifact_settings"] = artifact_settings
-        return await provider(db, run, **kwargs)
-
     async def before_model_request(self, ctx: AgentRunContext[HarnessDeps], request_context: ModelRequestContext) -> ModelRequestContext:
         deps = ctx.deps
         self._active_deps = deps
@@ -2246,8 +2224,7 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
                             inbox_run.trigger_source == RunTriggerSource.REACTIVE_WAKEUP.value and deps.current_model_step <= 1
                         ):
                             for provider in inbox_providers:
-                                delivered = await self._invoke_inbox_delivery_provider(
-                                    provider,
+                                delivered = await provider(
                                     db,
                                     inbox_run,
                                     max_tokens=remaining_inbox_budget,

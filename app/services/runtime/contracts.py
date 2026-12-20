@@ -302,9 +302,19 @@ class RunSourceExtractionListener(Protocol):
 
 
 class RunInboxDeliveryProvider(Protocol):
-    """运行态收件箱只读窥视协议：供 harness/loop 在模型调用前读取到期收件箱事件（不修改数据库）。"""
+    """运行态收件箱投递准备协议：模型调用前按严格队首 FIFO 准备到期事件。
 
-    async def __call__(self, db: AsyncSession, run: AgentRun) -> list[dict[str, Any]]: ...
+    实现可持久化超大事件溢出产物并隔离单条毒丸/退避故障；事件消费确认仍延后至步骤提交同事务的 RunInboxAckProvider。
+    """
+
+    async def __call__(
+        self,
+        db: AsyncSession,
+        run: AgentRun,
+        *,
+        max_tokens: int | None = None,
+        artifact_settings: ArtifactStorageSettings | None = None,
+    ) -> list[dict[str, Any]]: ...
 
 
 class RunInboxAckProvider(Protocol):

@@ -312,6 +312,30 @@ async def get_tenant(db: AsyncSession, tenant_id: int) -> TenantOut:
     return TenantOut.model_validate(tenant)
 
 
+async def get_live_tenant_row(db: AsyncSession, tenant_id: int) -> Tenant | None:
+    """在当前数据库事务内绕过 Session 身份缓存读取租户实时记录（含已软删或已停用状态，供授权域 fail-closed 终审）。"""
+    with system_cross_tenant_scope("live_tenant_policy_lookup"):
+        return await db.scalar(
+            select(Tenant)
+            .where(Tenant.id == int(tenant_id))
+            .execution_options(populate_existing=True)
+        )
+
+
+async def has_any_tenant_record(db: AsyncSession) -> bool:
+    """绕过 Session 缓存检查数据库中是否已初始化任意租户记录。"""
+    with system_cross_tenant_scope("live_tenant_table_probe"):
+        row = await db.scalar(select(Tenant.id).limit(1).execution_options(populate_existing=True))
+    return row is not None
+
+
+async def has_any_tenant_member_record(db: AsyncSession) -> bool:
+    """绕过 Session 缓存检查数据库中是否存在任意租户成员记录。"""
+    with system_cross_tenant_scope("live_tenant_member_table_probe"):
+        row = await db.scalar(select(TenantMember.id).limit(1).execution_options(populate_existing=True))
+    return row is not None
+
+
 async def create_tenant(db: AsyncSession, *, actor_id: int, body: TenantCreateIn) -> TenantOut:
     """平台管理员创建新租户，同步初始化根组织并将创建者加入租户管理员。"""
     slug = body.slug.strip().lower()

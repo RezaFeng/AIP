@@ -801,13 +801,13 @@ async def test_issue43_fail_closed_48b_2files_timeout_counterexample_across_entr
             assert _list_s3_keys(fake_s3, art_settings) == baseline_keys
             monkeypatch.setattr(workspace_tools, "list_run_ready_deliverables_by_source", orig_list_ready)
 
-            # 2) resolve_run_policy_facts 超时 -> stage_generated_artifact / save_deliverable_text / promote_pending 全部 fail-closed
-            orig_store_policy = artifact_store.resolve_run_policy_facts
+            # 2) resolve_live_artifact_publish_policy 超时 -> stage_generated_artifact / save_deliverable_text / promote_pending 全部 fail-closed
+            orig_store_policy = artifact_store.resolve_live_artifact_publish_policy
 
             async def _timeout_policy(*_args: Any, **_kwargs: Any) -> Any:
                 raise TimeoutError("live policy lookup timed out")
 
-            monkeypatch.setattr(artifact_store, "resolve_run_policy_facts", _timeout_policy)
+            monkeypatch.setattr(artifact_store, "resolve_live_artifact_publish_policy", _timeout_policy)
 
             with pytest.raises(TimeoutError, match="live policy lookup timed out"):
                 await stage_generated_artifact(
@@ -869,7 +869,7 @@ async def test_issue43_fail_closed_48b_2files_timeout_counterexample_across_entr
             async with sessions() as db:
                 p_row = await db.get(Artifact, "art-fc-pending")
                 assert p_row is not None and p_row.state == ArtifactState.PENDING
-            monkeypatch.setattr(artifact_store, "resolve_run_policy_facts", orig_store_policy)
+            monkeypatch.setattr(artifact_store, "resolve_live_artifact_publish_policy", orig_store_policy)
 
             # 3) _complete_artifact_upload_core 查询租户策略超时 -> fail-closed 并清理未提交 formal 孤儿
             await _update_tenant_quota(
@@ -881,16 +881,14 @@ async def test_issue43_fail_closed_48b_2files_timeout_counterexample_across_entr
             _, staging_key_fc = parse_presigned_s3_url(init_fc["upload_url"])
             put_presigned_upload(init_fc["upload_url"], b"U" * 10, s3_client=fake_s3, content_type="text/plain")
 
-            orig_get_tenant = artifact_store.get_tenant
-
-            async def _timeout_get_tenant(*_args: Any, **_kwargs: Any) -> Any:
+            async def _timeout_tenant_policy(*_args: Any, **_kwargs: Any) -> Any:
                 raise TimeoutError("tenant quota lookup timeout")
 
-            monkeypatch.setattr(artifact_store, "get_tenant", _timeout_get_tenant)
+            monkeypatch.setattr(artifact_store, "resolve_live_artifact_publish_policy", _timeout_tenant_policy)
             async with sessions() as db:
                 with pytest.raises(TimeoutError, match="tenant quota lookup timeout"):
                     await _complete_artifact_upload_core(db, init_fc["artifact_id"], 1, settings=art_settings)
-            monkeypatch.setattr(artifact_store, "get_tenant", orig_get_tenant)
+            monkeypatch.setattr(artifact_store, "resolve_live_artifact_publish_policy", orig_store_policy)
 
             # 仅剩 baseline + 仍在途的 staging_key_fc，绝无未提交 formal 孤儿对象，也未误晋升为 READY
             assert _list_s3_keys(fake_s3, art_settings) == (baseline_keys | {staging_key_fc})
@@ -1069,6 +1067,283 @@ async def test_issue45_save_inbox_overflow_artifact_rejects_expired_disabled_del
                 await cached_db.rollback()
 
             assert _list_s3_keys(fake_s3, art_settings) == keys_before
+    finally:
+        await engine.dispose()
+
+
+# ---------------------------------------------------------------------------
+# 4B. Round 2 #43 + Standards #5 回归：并发软删租户 fail-closed & 共享智能体中途撤权 fail-closed
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_issue43_soft_deleted_tenant_fails_closed_on_upload_completion(
+    tmp_path: Path,
+    fake_s3: InMemoryS3Client,
+) -> None:
+    """回归 (a)：
+    1) 租户有效但未配置自定义配额（quota_policy={}）-> 使用平台默认配额成功完成上传；
+    2) 上传暂存至 staging 后，另一事务软删租户（is_deleted=1）-> 即便在预热旧 Tenant 缓存的复用 Session 上，
+       _complete_artifact_upload_core 严格 fail-closed 拒绝晋升 READY，并清理 staging 与未提交 formal 孤儿对象；
+    3) 缺失租户（tenant_id=999）同样严格 fail-closed。
+    """
+    engine = create_test_sqlite_engine(tmp_path / "issue43-soft-delete-tenant.db")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    app_settings = _make_app_settings(tmp_path, bucket="test-i43-tdelete")
+    art_settings = app_settings.artifact
+    fake_s3.create_bucket(Bucket=art_settings.s3_bucket)
+
+    try:
+        with tenant_scope(1):
+            await _seed_entities(sessions, quota_policy={})
+
+            # 1) 激活租户无自定义配额 -> 正常沿用平台默认配额完成上传
+            async with sessions() as db:
+                ok_init = await _init_artifact_upload_core(db, 1, filename="default_ok.txt", byte_size=12, settings=art_settings)
+            put_presigned_upload(ok_init["upload_url"], b"D" * 12, s3_client=fake_s3, content_type="text/plain")
+            async with sessions() as db:
+                ok_done = await _complete_artifact_upload_core(db, ok_init["artifact_id"], 1, settings=art_settings)
+            async with sessions() as db:
+                ok_row = await db.get(Artifact, ok_done["id"])
+                assert ok_row is not None and ok_row.state == ArtifactState.READY
+                ok_s3_key = f"{art_settings.s3_prefix}{ok_row.storage_key}"
+            assert _list_s3_keys(fake_s3, art_settings) == {ok_s3_key}
+
+            # 2) 上传暂存后，另一事务将租户软删（is_deleted=1）-> 复用带旧 Tenant 缓存的 Session 完成上传必须 fail-closed
+            async with sessions() as db:
+                staged_init = await _init_artifact_upload_core(db, 1, filename="after_tdelete.txt", byte_size=16, settings=art_settings)
+            _, staging_obj_key = parse_presigned_s3_url(staged_init["upload_url"])
+            put_presigned_upload(staged_init["upload_url"], b"S" * 16, s3_client=fake_s3, content_type="text/plain")
+
+            async with sessions() as cached_db:
+                cached_tenant = await cached_db.get(Tenant, 1)
+                assert cached_tenant is not None and cached_tenant.is_deleted == 0 and cached_tenant.status == 1
+                await cached_db.commit()  # expire_on_commit=False 保留旧活跃 Tenant 缓存
+
+                async with sessions.begin() as other_db:
+                    other_t = await other_db.get(Tenant, 1)
+                    assert other_t is not None
+                    other_t.is_deleted = 1
+
+                with pytest.raises(ArtifactQuotaExceededError, match="租户"):
+                    await _complete_artifact_upload_core(cached_db, staged_init["artifact_id"], 1, settings=art_settings)
+
+            # 行绝不为 READY，且 staging 与未提交 formal 对象均已清理，仅剩先前已提交的 ok_s3_key
+            assert not fake_s3.exists(art_settings.s3_bucket, staging_obj_key)
+            assert _list_s3_keys(fake_s3, art_settings) == {ok_s3_key}
+            async with sessions() as db:
+                aborted = await db.get(Artifact, staged_init["artifact_id"])
+                assert aborted is not None
+                assert aborted.state == ArtifactState.DELETED
+                assert aborted.is_deleted == 1
+
+        # 3) 缺失租户（tenant_id=999）发起上传同样 fail-closed
+        with tenant_scope(999):
+            async with sessions() as db:
+                with pytest.raises(ArtifactQuotaExceededError, match="租户"):
+                    await _init_artifact_upload_core(db, 1, filename="missing_tenant.txt", byte_size=8, settings=art_settings)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_issue43_shared_agent_grant_revoked_mid_run_fails_closed_on_artifact_publish(
+    tmp_path: Path,
+    fake_s3: InMemoryS3Client,
+) -> None:
+    """回归 (b)：
+    用户 2 在运行由用户 1 共享的智能体期间，授权被中途撤销（ResourceGrant.is_deleted=1）->
+    stage_generated_artifact / save_deliverable_text / promote_pending_run_artifacts（含预热旧缓存 Session）
+    全部 fail-closed 拒绝发布并清理孤儿对象；所有者用户 1 运行自有智能体不受影响。
+    """
+    engine = create_test_sqlite_engine(tmp_path / "issue43-shared-agent-revoke.db")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    app_settings = _make_app_settings(tmp_path, bucket="test-i43-shared-revoke")
+    art_settings = app_settings.artifact
+    fake_s3.create_bucket(Bucket=art_settings.s3_bucket)
+
+    try:
+        with tenant_scope(1):
+            await _seed_entities(sessions, quota_policy={})
+            async with sessions.begin() as db:
+                db.add(Admin(id=2, username="u43_consumer", password="x", role=UserRole.USER, status=1, is_deleted=0))
+                db.add(TenantMember(tenant_id=1, user_id=2))
+                db.add(
+                    AgentConfig(
+                        id=10,
+                        tenant_id=1,
+                        owner_id=1,
+                        name="shared-agent-43",
+                        default_model_id=1,
+                        enabled=True,
+                        published_version=1,
+                        published_snapshot={"name": "shared-agent-43", "enabled": True},
+                    )
+                )
+                db.add(
+                    ResourceGrant(
+                        tenant_id=1,
+                        resource_type=ResourceType.AGENT.value,
+                        resource_id=10,
+                        grantee_type=GranteeType.USER.value,
+                        grantee_id="2",
+                        access_level=GrantAccessLevel.USE.value,
+                        policy_payload={},
+                        granted_by_user_id=1,
+                        status=1,
+                        is_deleted=0,
+                    )
+                )
+                db.add(AgentSession(id="sess-u2-shared", owner_id=2, agent_id=10, thread_id="th-u2-shared", title="shared"))
+                db.add(AgentSession(id="sess-u1-owned", owner_id=1, agent_id=10, thread_id="th-u1-owned", title="owned"))
+                await db.flush()
+                u2_run = await create_run(
+                    db,
+                    2,
+                    input_text="shared agent run",
+                    agent_id=10,
+                    model_id=1,
+                    session_id="sess-u2-shared",
+                    thread_id="th-u2-shared",
+                    workspace_mode=AgentWorkspaceMode.SHARED.value,
+                    agent_config_version=1,
+                    agent_system_prompt="",
+                    agent_temperature=Decimal("1"),
+                    agent_max_output_tokens=None,
+                    agent_builtin_capabilities=[BuiltinCapability.CODE_EXECUTION.value],
+                )
+                u2_claimed = await claim_run(db, u2_run.id, worker_id="w-u2")
+                u1_run = await create_run(
+                    db,
+                    1,
+                    input_text="owner agent run",
+                    agent_id=10,
+                    model_id=1,
+                    session_id="sess-u1-owned",
+                    thread_id="th-u1-owned",
+                    workspace_mode=AgentWorkspaceMode.SHARED.value,
+                    agent_config_version=1,
+                    agent_system_prompt="",
+                    agent_temperature=Decimal("1"),
+                    agent_max_output_tokens=None,
+                    agent_builtin_capabilities=[BuiltinCapability.CODE_EXECUTION.value],
+                )
+                u1_claimed = await claim_run(db, u1_run.id, worker_id="w-u1")
+
+            # 撤权前：用户 2 可正常发布 READY 与 PENDING 交付物
+            before_ok = await stage_generated_artifact(
+                sessions,
+                u2_claimed.id,
+                2,
+                u2_claimed.lease_token or "",
+                "before_revoke.txt",
+                b"ok-before",
+                publish_ready=True,
+                action_id="act-shared-before",
+                expected_lease_epoch=int(u2_claimed.lease_epoch or 0),
+                settings=art_settings,
+            )
+            pending_before = await stage_generated_artifact(
+                sessions,
+                u2_claimed.id,
+                2,
+                u2_claimed.lease_token or "",
+                "pending_before_revoke.txt",
+                b"pending-before",
+                publish_ready=False,
+                checkpoint_id="ckpt-shared-1",
+                source_path="output/pending_before_revoke.txt",
+                expected_lease_epoch=int(u2_claimed.lease_epoch or 0),
+                settings=art_settings,
+            )
+            keys_before_revoke = {
+                f"{art_settings.s3_prefix}{before_ok.storage_key}",
+                f"{art_settings.s3_prefix}{pending_before.storage_key}",
+            }
+            assert _list_s3_keys(fake_s3, art_settings) == keys_before_revoke
+
+            # 预热复用 Session（缓存旧 ResourceGrant），随后另一事务撤销该共享智能体授权
+            async with sessions() as cached_db:
+                cached_grant = await cached_db.scalar(
+                    select(ResourceGrant).where(
+                        ResourceGrant.resource_type == ResourceType.AGENT.value,
+                        ResourceGrant.resource_id == 10,
+                        ResourceGrant.grantee_id == "2",
+                    )
+                )
+                cached_run = await cached_db.get(AgentRun, u2_claimed.id)
+                assert cached_grant is not None and cached_grant.is_deleted == 0 and cached_run is not None
+                await cached_db.commit()
+
+                async with sessions.begin() as other_db:
+                    other_g = await other_db.scalar(
+                        select(ResourceGrant).where(
+                            ResourceGrant.resource_type == ResourceType.AGENT.value,
+                            ResourceGrant.resource_id == 10,
+                            ResourceGrant.grantee_id == "2",
+                        )
+                    )
+                    assert other_g is not None
+                    other_g.is_deleted = 1
+
+                # 1) stage_generated_artifact 拒绝并清理孤儿对象
+                with pytest.raises(ArtifactQuotaExceededError, match="授权已撤销"):
+                    await stage_generated_artifact(
+                        sessions,
+                        u2_claimed.id,
+                        2,
+                        u2_claimed.lease_token or "",
+                        "after_revoke_stage.txt",
+                        b"blocked-stage",
+                        publish_ready=True,
+                        action_id="act-shared-after",
+                        expected_lease_epoch=int(u2_claimed.lease_epoch or 0),
+                        settings=art_settings,
+                    )
+
+                # 2) save_deliverable_text 在复用缓存 Session 上同样穿透缓存并 fail-closed
+                with pytest.raises(ArtifactQuotaExceededError, match="授权已撤销"):
+                    await save_deliverable_text(
+                        cached_db,
+                        run_id=u2_claimed.id,
+                        owner_id=2,
+                        filename="after_revoke_text.md",
+                        text="blocked-text",
+                        settings=art_settings,
+                    )
+                await cached_db.rollback()
+
+                # 3) promote_pending_run_artifacts 在复用缓存 Session 上同样 fail-closed，不晋升 PENDING
+                cached_run.checkpoint_id = "ckpt-shared-1"
+                await cached_db.flush()
+                with pytest.raises(ArtifactQuotaExceededError, match="授权已撤销"):
+                    await promote_pending_run_artifacts(
+                        cached_db,
+                        cached_run,
+                        shanghai_now(naive=True),
+                        artifact_settings=art_settings,
+                    )
+                await cached_db.rollback()
+
+            assert _list_s3_keys(fake_s3, art_settings) == keys_before_revoke
+            async with sessions() as db:
+                p_check = await db.get(Artifact, pending_before.id)
+                assert p_check is not None and p_check.state == ArtifactState.PENDING
+
+            # 4) 所有者用户 1 运行同一智能体（无 ResourceGrant）仍可正常发布交付物
+            owner_ok = await stage_generated_artifact(
+                sessions,
+                u1_claimed.id,
+                1,
+                u1_claimed.lease_token or "",
+                "owner_still_ok.txt",
+                b"owner-ok",
+                publish_ready=True,
+                action_id="act-owner-ok",
+                expected_lease_epoch=int(u1_claimed.lease_epoch or 0),
+                settings=art_settings,
+            )
+            assert owner_ok.state == ArtifactState.READY
     finally:
         await engine.dispose()
 
