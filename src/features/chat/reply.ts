@@ -113,6 +113,7 @@ export interface SubagentReply {
   reasoning: string;
   calls: CallActivity[];
   artifacts: FileRef[];
+  taskList?: TaskListSnapshot;
   elapsedMs?: number;
   cursor?: number;
 }
@@ -823,6 +824,7 @@ export function applySubagentState(reply: Reply, run: RunSummary): Reply {
         failureCode: run.failure_code ?? existing.failureCode,
         interruptKind: nextInterruptKind,
         name: run.display_name || existing.name,
+        taskList: run.task_list ?? existing.taskList,
         elapsedMs: resolvedElapsedMs,
       }
     : {
@@ -840,6 +842,7 @@ export function applySubagentState(reply: Reply, run: RunSummary): Reply {
         reasoning: '',
         calls: [],
         artifacts: [],
+        taskList: run.task_list ?? undefined,
         elapsedMs: resolvedElapsedMs,
       };
   return {
@@ -864,6 +867,12 @@ export function applySubagentFrame(
     updated = { ...updated, answer: updated.answer + event.delta };
   } else if (event.type === EventType.REASONING_MESSAGE_CONTENT) {
     updated = { ...updated, reasoning: updated.reasoning + event.delta };
+  } else if (
+    event.type === EventType.ACTIVITY_SNAPSHOT &&
+    event.activityType === 'y-point.tasks' &&
+    event.content
+  ) {
+    updated = { ...updated, taskList: event.content as unknown as TaskListSnapshot };
   } else if (
     event.type === EventType.TOOL_CALL_START ||
     event.type === EventType.TOOL_CALL_ARGS ||

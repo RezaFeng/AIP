@@ -27,6 +27,7 @@ import {
   type InterruptKind,
   type RunState,
   type SubagentThreadTurn,
+  type TaskListSnapshot,
 } from '@/api/chat';
 import { Thread, type ThreadComponents } from '@/components/assistant-ui/elements/thread.aui';
 import { TooltipIconButton } from '@/components/assistant-ui/elements/tooltip-icon-button';
@@ -40,6 +41,7 @@ import { ApprovalCard } from './ApprovalCard';
 import { ChatActionsContext, useChatActions, type ChatActions } from './chatContext';
 import { filterUploadFiles, useUploadLimits } from './uploadLimits';
 import { YPointAssistantMessage, YPointUserMessage } from './MessageList';
+import { PinnedTaskList } from './PinnedTaskList';
 import { useChatCache, useSubagentDetail } from './queries';
 import {
   answerOf,
@@ -99,6 +101,7 @@ interface SubagentSlotState {
   canSteer: boolean;
   disabled: boolean;
   pendingApproval?: Approval;
+  taskList?: TaskListSnapshot;
   queued: QueuedMessage | null;
   onClearQueue: () => void;
   onDecideInterrupt: (decision: ApprovalDecision) => Promise<void>;
@@ -130,6 +133,7 @@ function liveSubagentToReply(sub: SubagentReply): Reply {
     answerId: answerStepId,
     artifacts: sub.artifacts,
     subagents: [],
+    taskList: sub.taskList,
     elapsedMs: sub.elapsedMs,
     cursor: 0,
   };
@@ -170,7 +174,7 @@ function SubagentScrollToBottom() {
 }
 
 function SubagentComposerTop() {
-  const { pendingApproval, queued, onClearQueue, onDecideInterrupt } =
+  const { pendingApproval, taskList, queued, onClearQueue, onDecideInterrupt } =
     useContext(SubagentSlotContext);
   const reduce = useShouldReduceMotion();
   const popTransition = useTempoTransition(spring.pop);
@@ -191,6 +195,8 @@ function SubagentComposerTop() {
           </motion.div>
         )}
       </AnimatePresence>
+
+      {taskList?.items?.length ? <PinnedTaskList taskList={taskList} className="mx-0" /> : null}
 
       {queued && (
         <div
@@ -575,17 +581,32 @@ export function SubagentTab({
     [detail?.agent_name, handleDecideInterrupt, parentActions, title],
   );
 
+  const activeTaskList = useMemo<TaskListSnapshot | undefined>(() => {
+    if (liveOverlay?.taskList?.items?.length) return liveOverlay.taskList;
+    const latestWithTasks = turns.findLast((t) => Boolean(t.reply.taskList?.items?.length));
+    return latestWithTasks?.reply.taskList ?? turns.at(-1)?.reply.taskList;
+  }, [liveOverlay, turns]);
+
   const slotState = useMemo<SubagentSlotState>(
     () => ({
       running: isRunning,
       canSteer,
       disabled: sessionArchived,
       pendingApproval,
+      taskList: activeTaskList,
       queued,
       onClearQueue: () => setQueued(null),
       onDecideInterrupt: handleDecideInterrupt,
     }),
-    [canSteer, handleDecideInterrupt, isRunning, pendingApproval, queued, sessionArchived],
+    [
+      activeTaskList,
+      canSteer,
+      handleDecideInterrupt,
+      isRunning,
+      pendingApproval,
+      queued,
+      sessionArchived,
+    ],
   );
 
   const cancelAction = useMemo(
