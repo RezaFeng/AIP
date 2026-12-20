@@ -181,23 +181,26 @@ async def _run_command_with_interrupt(
             if exec_registry is not None and exec_key is not None:
                 exec_registry[exec_key] = sid
 
+    def _record_chunk(chunks: list[str], cur_len: int, msg: Any) -> int:
+        text = getattr(msg, "text", None)
+        if not text or cur_len >= _TIMEOUT_PARTIAL_CAPTURE_BYTES:
+            return cur_len
+        chunk = str(text)[: _TIMEOUT_PARTIAL_CAPTURE_BYTES - cur_len]
+        chunks.append(chunk)
+        return cur_len + len(chunk)
+
     async def _on_stdout(msg: Any) -> None:
         nonlocal stdout_len
-        text = getattr(msg, "text", None)
-        if not text or stdout_len >= _TIMEOUT_PARTIAL_CAPTURE_BYTES:
-            return
-        chunk = str(text)[: _TIMEOUT_PARTIAL_CAPTURE_BYTES - stdout_len]
-        stdout_chunks.append(chunk)
-        stdout_len += len(chunk)
+        stdout_len = _record_chunk(stdout_chunks, stdout_len, msg)
 
     async def _on_stderr(msg: Any) -> None:
         nonlocal stderr_len
-        text = getattr(msg, "text", None)
-        if not text or stderr_len >= _TIMEOUT_PARTIAL_CAPTURE_BYTES:
-            return
-        chunk = str(text)[: _TIMEOUT_PARTIAL_CAPTURE_BYTES - stderr_len]
-        stderr_chunks.append(chunk)
-        stderr_len += len(chunk)
+        stderr_len = _record_chunk(stderr_chunks, stderr_len, msg)
+
+    async def _interrupt() -> None:
+        if exec_id_holder[0]:
+            with suppress(Exception):
+                await asyncio.wait_for(sandbox.commands.interrupt(exec_id_holder[0]), timeout=2)
 
     try:
         return await asyncio.wait_for(
@@ -209,20 +212,14 @@ async def _run_command_with_interrupt(
             timeout=wait_timeout,
         )
     except TimeoutError:
-        exec_id = exec_id_holder[0]
-        if exec_id:
-            with suppress(Exception):
-                await asyncio.wait_for(sandbox.commands.interrupt(exec_id), timeout=2)
+        await _interrupt()
         raise SandboxCommandTimeoutError(
             "沙箱命令执行超时",
             stdout="\n".join(stdout_chunks),
             stderr="\n".join(stderr_chunks),
         ) from None
     except asyncio.CancelledError:
-        exec_id = exec_id_holder[0]
-        if exec_id:
-            with suppress(Exception):
-                await asyncio.wait_for(sandbox.commands.interrupt(exec_id), timeout=2)
+        await _interrupt()
         raise
     finally:
         if exec_registry is not None and exec_key is not None:
@@ -308,74 +305,83 @@ class OpenSandboxComputeInstance:
             raise SandboxConfigurationError("无卷只读 /workspace 清单摘要为空")
         return manifest
 
+    async def _run_exec(
+        self,
+        command: str,
+        *,
+        cwd: str,
+        timeout_seconds: int,
+        env: Mapping[str, str] | None,
+        exec_key: str,
+        error_label: str,
+    ) -> Execution:
+        try:
+            return await _run_command_with_interrupt(
+                self._sandbox,
+                command,
+                opts=RunCommandOpts(
+                    working_directory=cwd,
+                    timeout=timedelta(seconds=timeout_seconds),
+                    envs=dict(env) if env else None,
+                ),
+                wait_timeout=timeout_seconds + 2,
+                exec_registry=self._active_exec_ids,
+                exec_key=exec_key,
+            )
+        except TimeoutError:
+            raise
+        except SandboxException as exc:
+            raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, f"{error_label}：{exc}") from None
+
     async def execute(self, request: ComputeExecRequest) -> SandboxExecResult:
         if request.timeout_seconds <= 0:
             raise ValueError("执行超时配置无效")
+        if not isinstance(request.source, str) or not request.source.strip():
+            raise ValueError(f"待执行的 {'Python 代码' if request.language == 'python' else 'Bash 命令'}不能为空")
         exec_key = request.execution_id or uuid4().hex
         started = time.perf_counter()
+        safe_cwd = self._normalize_cwd(request.cwd)
+        cell_path: str | None = None
 
         if request.language == "python":
-            if not isinstance(request.source, str) or not request.source.strip():
-                raise ValueError("待执行的 Python 代码不能为空")
             if len(request.source.encode("utf-8")) > MAX_CODE_BYTES:
                 raise ValueError("Python 代码不能超过 64 KiB")
             cell_path = f"/tmp/.yp-cell-{uuid4().hex}.py"
-            safe_cwd = self._normalize_cwd(request.cwd)
             try:
-                await self._sandbox.files.write_file(cell_path, request.source.encode("utf-8"), mode=600)
-                execution = await _run_command_with_interrupt(
-                    self._sandbox,
+                try:
+                    await self._sandbox.files.write_file(cell_path, request.source.encode("utf-8"), mode=600)
+                except SandboxException as exc:
+                    raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, f"沙箱代码执行失败：{exc}") from None
+                execution = await self._run_exec(
                     shlex.join(["python", "-B", cell_path]),
-                    opts=RunCommandOpts(
-                        working_directory=safe_cwd,
-                        timeout=timedelta(seconds=request.timeout_seconds),
-                        envs=dict(request.env) if request.env else None,
-                    ),
-                    wait_timeout=request.timeout_seconds + 2,
-                    exec_registry=self._active_exec_ids,
+                    cwd=safe_cwd,
+                    timeout_seconds=request.timeout_seconds,
+                    env=request.env,
                     exec_key=exec_key,
+                    error_label="沙箱代码执行失败",
                 )
-            except TimeoutError:
-                raise
-            except SandboxException as exc:
-                raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, f"沙箱代码执行失败：{exc}") from None
             finally:
                 with suppress(Exception):
                     await self._sandbox.files.delete_files([cell_path])
         elif request.language == "bash":
-            if not isinstance(request.source, str) or not request.source.strip():
-                raise ValueError("待执行的 Bash 命令不能为空")
             if len(request.source.encode("utf-8")) > MAX_COMMAND_BYTES:
                 raise ValueError("Bash 命令不能超过 16 KiB")
-            safe_cwd = self._normalize_cwd(request.cwd)
-            try:
-                execution = await _run_command_with_interrupt(
-                    self._sandbox,
-                    request.source,
-                    opts=RunCommandOpts(
-                        working_directory=safe_cwd,
-                        timeout=timedelta(seconds=request.timeout_seconds),
-                        envs=dict(request.env) if request.env else None,
-                    ),
-                    wait_timeout=request.timeout_seconds + 2,
-                    exec_registry=self._active_exec_ids,
-                    exec_key=exec_key,
-                )
-            except TimeoutError:
-                raise
-            except SandboxException as exc:
-                raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, f"沙箱命令执行失败：{exc}") from None
+            execution = await self._run_exec(
+                request.source,
+                cwd=safe_cwd,
+                timeout_seconds=request.timeout_seconds,
+                env=request.env,
+                exec_key=exec_key,
+                error_label="沙箱命令执行失败",
+            )
         else:
             raise ValueError(f"不支持的计算执行语言：{request.language}")
 
         duration_ms = max(1, int((time.perf_counter() - started) * 1000))
         if self._workspace_readonly and self._workspace_dir is None and self._sealed_workspace_manifest is not None:
-            current_manifest = await self._compute_readonly_workspace_manifest()
-            if current_manifest != self._sealed_workspace_manifest:
+            if await self._compute_readonly_workspace_manifest() != self._sealed_workspace_manifest:
                 await self.destroy()
-                raise SandboxConfigurationError(
-                    "检测到无卷只读 /workspace 权限或内容被篡改，已销毁沙箱并拒绝继续执行"
-                )
+                raise SandboxConfigurationError("检测到无卷只读 /workspace 权限或内容被篡改，已销毁沙箱并拒绝继续执行")
         exit_code, raw_out, raw_err = _format_execution_streams(execution)
         stdout, stdout_trunc = truncate_text(raw_out, MAX_STDOUT_BYTES)
         stderr, stderr_trunc = truncate_text(raw_err, MAX_STDERR_BYTES)
@@ -860,7 +866,7 @@ class _OpenSandboxRemoteWorkspaceStorage:
         finally:
             await self._chmod_ro_root("skills", writable=False)
 
-    async def export_snapshot_tar_to_file(self, dest: Path) -> int:
+    async def _export_tar_impl(self, dest: Path | None) -> int | bytes:
         tmp_archive = f"/tmp/.yp-ws-{uuid4().hex}.tar.gz"
         try:
             await self._run_fs_helper(
@@ -870,6 +876,8 @@ class _OpenSandboxRemoteWorkspaceStorage:
                 str(self._max_workspace_bytes),
                 action_label="导出工作区快照",
             )
+            if dest is None:
+                return await self._sandbox.files.read_bytes(tmp_archive)
             total = 0
             stream = await self._sandbox.files.read_bytes_stream(tmp_archive, chunk_size=65536)
             async with aclosing(stream):
@@ -888,21 +896,20 @@ class _OpenSandboxRemoteWorkspaceStorage:
             with suppress(Exception):
                 await self._sandbox.files.delete_files([tmp_archive])
 
-    async def import_snapshot_tar_from_file(self, src: Path) -> None:
-        def _file_size_or_zero(path: Path) -> int:
-            try:
-                if not path.is_file():
-                    return 0
-                return int(path.stat().st_size)
-            except OSError:
-                return 0
-
-        if await asyncio.to_thread(_file_size_or_zero, src) <= 0:
-            return
+    async def _import_tar_impl(self, payload: Path | bytes) -> None:
+        if isinstance(payload, bytes):
+            if not payload:
+                return
+        else:
+            if not await asyncio.to_thread(lambda p: p.is_file() and p.stat().st_size > 0, payload):
+                return
         tmp_archive = f"/tmp/.yp-ws-{uuid4().hex}.tar.gz"
         try:
-            with src.open("rb") as stream:
-                await self._sandbox.files.write_file(tmp_archive, stream, mode=600)
+            if isinstance(payload, bytes):
+                await self._sandbox.files.write_file(tmp_archive, payload, mode=600)
+            else:
+                with payload.open("rb") as stream:
+                    await self._sandbox.files.write_file(tmp_archive, stream, mode=600)
             await self._run_fs_helper(
                 "import_tar",
                 tmp_archive,
@@ -915,42 +922,22 @@ class _OpenSandboxRemoteWorkspaceStorage:
         finally:
             with suppress(Exception):
                 await self._sandbox.files.delete_files([tmp_archive])
+
+    async def export_snapshot_tar_to_file(self, dest: Path) -> int:
+        res = await self._export_tar_impl(dest)
+        assert isinstance(res, int)
+        return res
+
+    async def import_snapshot_tar_from_file(self, src: Path) -> None:
+        await self._import_tar_impl(src)
 
     async def export_snapshot_tar(self) -> bytes:
-        tmp_archive = f"/tmp/.yp-ws-{uuid4().hex}.tar.gz"
-        try:
-            await self._run_fs_helper(
-                "export_tar",
-                tmp_archive,
-                str(self._max_workspace_files),
-                str(self._max_workspace_bytes),
-                action_label="导出工作区快照",
-            )
-            return await self._sandbox.files.read_bytes(tmp_archive)
-        except SandboxException as exc:
-            raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, f"导出工作区快照失败：{exc}") from None
-        finally:
-            with suppress(Exception):
-                await self._sandbox.files.delete_files([tmp_archive])
+        res = await self._export_tar_impl(None)
+        assert isinstance(res, bytes)
+        return res
 
     async def import_snapshot_tar(self, archive: bytes) -> None:
-        if not archive:
-            return
-        tmp_archive = f"/tmp/.yp-ws-{uuid4().hex}.tar.gz"
-        try:
-            await self._sandbox.files.write_file(tmp_archive, archive, mode=600)
-            await self._run_fs_helper(
-                "import_tar",
-                tmp_archive,
-                str(self._max_workspace_files),
-                str(self._max_workspace_bytes),
-                action_label="恢复工作区快照",
-            )
-        except SandboxException as exc:
-            raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, f"恢复工作区快照失败：{exc}") from None
-        finally:
-            with suppress(Exception):
-                await self._sandbox.files.delete_files([tmp_archive])
+        await self._import_tar_impl(archive)
 
 
 class OpenSandboxBackend:
@@ -1446,24 +1433,16 @@ class OpenSandboxBackend:
             )
             return report
 
-        target_lease = str(identity.lease_id)
-        target_tenant = str(int(identity.tenant_id))
-        target_gen = str(identity.generation)
-        target_marker = identity.creation_marker
-        target_deployment = identity.deployment_id
+        target_lease, target_tenant, target_gen = str(identity.lease_id), str(int(identity.tenant_id)), str(identity.generation)
         for item in managed:
-            state = str(item.get("state") or "").upper()
-            if state in {"TERMINATED", "KILLED", "STOPPED"}:
-                continue
             sid = str(item.get("id") or "").strip()
-            if not sid:
+            if not sid or str(item.get("state") or "").upper() in {"TERMINATED", "KILLED", "STOPPED"}:
                 continue
             meta = item.get("metadata") or {}
             if not isinstance(meta, dict):
                 report["skipped_unproven"] += 1
                 continue
-            pool_tag = str(meta.get("y_point_pool") or "").strip()
-            if pool_tag:
+            if str(meta.get("y_point_pool") or "").strip():
                 report["skipped_pool"] += 1
                 continue
             if active_sandbox_id and sid == active_sandbox_id:
@@ -1474,19 +1453,7 @@ class OpenSandboxBackend:
             lease_tag = str(meta.get("y_point_lease_id") or "").strip()
             gen_tag = str(meta.get("y_point_generation") or "").strip()
             marker_tag = str(meta.get("y_point_marker") or "").strip()
-            if not dep_tag or not gen_tag or not marker_tag:
-                if lease_tag == target_lease:
-                    report["skipped_unproven"] += 1
-                    logger.warning(
-                        "失败清理跳过缺少完整代次/归属标记的远端沙箱 sid={} lease_id={} dep={} gen={} marker={}",
-                        sid,
-                        target_lease,
-                        dep_tag,
-                        gen_tag,
-                        bool(marker_tag),
-                    )
-                continue
-            if dep_tag != target_deployment:
+            if not dep_tag or not gen_tag or not marker_tag or dep_tag != identity.deployment_id:
                 if lease_tag == target_lease:
                     report["skipped_unproven"] += 1
                 continue
@@ -1494,23 +1461,9 @@ class OpenSandboxBackend:
                 continue
             if tenant_tag and tenant_tag != target_tenant:
                 report["skipped_unproven"] += 1
-                logger.warning(
-                    "失败清理跳过租户归属失配的远端沙箱 sid={} lease_id={} expected_tenant={} actual_tenant={}",
-                    sid,
-                    target_lease,
-                    target_tenant,
-                    tenant_tag,
-                )
                 continue
-            if gen_tag != target_gen or marker_tag != target_marker:
+            if gen_tag != target_gen or marker_tag != identity.creation_marker:
                 report["skipped_generation_mismatch"] += 1
-                logger.info(
-                    "失败清理保留不同代次远端沙箱 sid={} lease_id={} expected_gen={} actual_gen={}",
-                    sid,
-                    target_lease,
-                    target_gen,
-                    gen_tag,
-                )
                 continue
             try:
                 await self.kill_remote_sandbox(sid)

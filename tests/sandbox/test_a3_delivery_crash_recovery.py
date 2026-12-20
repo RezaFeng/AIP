@@ -75,7 +75,6 @@ from app.services.sandbox.mounts import (
 from app.services.sandbox.storage import (
     MERGE_STALE_SECONDS,
     WorkspacePathLockRegistry,
-    canonical_merge_intent_key,
     compute_workspace_manifest_sync,
     read_workspace_meta_sync,
     sweep_stale_merge_staging_dirs_sync,
@@ -317,14 +316,12 @@ async def test_a3_01_crash_after_disk_os_replace_before_db_merged_short_circuits
                     settings=settings,
                 )
 
-            # 1) 验证磁盘已落位 + 回执已持久化 + DB intent 停留在 retryable（未静默吞错！）
+            # 1) 验证磁盘已落位 + DB intent 停留在 retryable（未静默吞错！）且无 256 条磁盘环形回执
             assert (parent_dir / "output" / "report.md").read_bytes() == b"child-v1-bytes"
             meta_after_crash = read_workspace_meta_sync(parent_dir)
             ver_after_disk = int(meta_after_crash["version"])
             assert ver_after_disk == base_commit.version + 1
-            intent_key = canonical_merge_intent_key(child.id, cp_id)
-            assert intent_key in meta_after_crash["applied_merge_intents"]
-            assert meta_after_crash["applied_merge_intents"][intent_key]["committed"] is True
+            assert "applied_merge_intents" not in meta_after_crash
 
             async with sessions() as db:
                 intent = await db.scalar(
@@ -335,40 +332,30 @@ async def test_a3_01_crash_after_disk_os_replace_before_db_merged_short_circuits
                 assert int(intent.attempts or 0) == 1
                 assert "simulated_crash_after_disk_replace" in str(intent.last_error or "")
 
-            # 2) 恢复 ensure_storage_lease；在重试到来之前，父运行直接编辑同一 output/report.md（推进父版本并保留回执）
+            # 2) 恢复 ensure_storage_lease；在重试到来之前，父运行直接编辑同一 output/report.md（推进父版本）
             monkeypatch.setattr(manager, "ensure_storage_lease", orig_ensure_lease)
             await parent_ws.write_bytes("/workspace/output/report.md", b"parent-newer-edit")
             parent_newer_commit = await parent_be.commit()
             ver_after_parent_edit = int(read_workspace_meta_sync(parent_dir)["version"])
             assert ver_after_parent_edit == parent_newer_commit.version
-            assert intent_key in read_workspace_meta_sync(parent_dir)["applied_merge_intents"]
 
-            # 删除子产物底层对象存储 blob，证明磁盘回执短路甚至无需重读 S3
-            async with sessions() as db:
-                art = await db.scalar(select(Artifact).where(Artifact.run_id == child.id))
-                assert art is not None and art.storage_key
-                await delete_blob(art.storage_key, settings=settings.artifact)
-
-            # 3) 重试（携带已过期的 expected_parent_base_version=base_commit.version）
+            # 3) 重试（以 DB WorkspaceMergeIntent + READY Artifact 为唯一真相源）：不覆盖父新修改，另存唯一冲突副本并收敛至 MERGED
             res_retry = await commit_isolated_run_deliverables_to_parent(
                 sessions,
                 child.id,
                 manager=manager,
                 expected_checkpoint_id=cp_id,
                 declared_output_paths=["output/report.md"],
-                expected_parent_base_version=base_commit.version,
                 settings=settings,
             )
             assert res_retry is not None
             assert res_retry.committed is True
-            assert res_retry.committed_paths == ("output/report.md",)
-            assert res_retry.conflict_paths == ()
-            assert res_retry.parent_version == ver_after_disk
-
-            # 验证：无冲突副本、父新修改未被覆盖、父磁盘版本号未二次递增
+            assert len(res_retry.conflict_paths) == 1
+            conflict_rel = res_retry.conflict_paths[0][1]
             assert (parent_dir / "output" / "report.md").read_bytes() == b"parent-newer-edit"
-            assert not any(p.name.startswith("conflict-") for p in (parent_dir / "output").iterdir())
-            assert int(read_workspace_meta_sync(parent_dir)["version"]) == ver_after_parent_edit
+            assert (parent_dir / conflict_rel).read_bytes() == b"child-v1-bytes"
+            ver_settled = int(read_workspace_meta_sync(parent_dir)["version"])
+            assert ver_settled == ver_after_parent_edit + 1
 
             async with sessions() as db:
                 intent_done = await db.scalar(
@@ -377,38 +364,25 @@ async def test_a3_01_crash_after_disk_os_replace_before_db_merged_short_circuits
                 assert intent_done is not None
                 assert intent_done.state == MERGE_INTENT_STATE_MERGED
                 assert intent_done.committed is True
-                assert intent_done.merged_paths == ["output/report.md"]
-                assert intent_done.conflict_paths == []
-                assert intent_done.result_parent_version == ver_after_disk
+                assert intent_done.conflict_paths == [["output/report.md", conflict_rel]]
                 lease_row = await db.scalar(
                     select(SandboxLease).where(SandboxLease.scope_key == "t1:u1:session:s-a3")
                 )
                 assert lease_row is not None
-                assert int(lease_row.workspace_version or 0) == ver_after_parent_edit
+                assert int(lease_row.workspace_version or 0) == ver_settled
 
-            # 4) 验证 applied_merge_intents 有界上限（<= 256 条，按 recorded_at_ns FIFO 淘汰最旧条目）
-            meta_file = parent_dir / ".yp-workspace-meta.json"
-            raw_meta = json.loads(meta_file.read_text(encoding="utf-8"))
-            raw_meta["applied_merge_intents"] = {
-                f"run-{i:04d}:ckpt": {
-                    "merged_paths": [f"output/f-{i}.txt"],
-                    "conflict_paths": [],
-                    "skipped_paths": [],
-                    "artifact_ids": [],
-                    "parent_version": i + 1,
-                    "manifest_sha256": "abc",
-                    "committed": True,
-                    "recorded_at_ns": 1000 + i,
-                }
-                for i in range(300)
-            }
-            meta_file.write_text(json.dumps(raw_meta, sort_keys=True), encoding="utf-8")
-            bounded_meta = read_workspace_meta_sync(parent_dir)
-            assert len(bounded_meta["applied_merge_intents"]) == 256
-            assert "run-0000:ckpt" not in bounded_meta["applied_merge_intents"]
-            assert "run-0043:ckpt" not in bounded_meta["applied_merge_intents"]
-            assert "run-0044:ckpt" in bounded_meta["applied_merge_intents"]
-            assert "run-0299:ckpt" in bounded_meta["applied_merge_intents"]
+            # 4) 二次重试通过 DB WorkspaceMergeIntent 终态幂等短路（零冲突副本倍增、零二次升版）
+            res_noop = await commit_isolated_run_deliverables_to_parent(
+                sessions,
+                child.id,
+                manager=manager,
+                expected_checkpoint_id=cp_id,
+                declared_output_paths=["output/report.md"],
+                settings=settings,
+            )
+            assert res_noop is not None and res_noop.merge_status == "merged"
+            assert res_noop.conflict_paths == res_retry.conflict_paths
+            assert int(read_workspace_meta_sync(parent_dir)["version"]) == ver_settled
     finally:
         await manager.aclose()
         await engine.dispose()

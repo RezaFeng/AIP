@@ -15,8 +15,7 @@ from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.tools import RunContext, Tool
 from pydantic_ai.toolsets import ToolsetTool
 from pydantic_ai.workspaces import FileEntry, ReadOnlyWorkspace, Workspace, WorkspaceReadOnlyError
-from pydantic_ai_harness import FileSystem
-from pydantic_ai_harness.file_system._toolset import FileSystemToolset
+from pydantic_ai_harness.file_system import FileSystem, FileSystemToolset
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -932,6 +931,18 @@ class _PresentFilesArgs(BaseModel):
     )
 
 
+async def _resolve_mutating_workspace(
+    ctx: ToolContext,
+    manager: SandboxSessionManager,
+    shared_capability: SandboxWorkspaceCapability | None,
+) -> Workspace:
+    if shared_capability is not None:
+        async with ctx.sessions() as db:
+            await ctx.require_active(db, enabled=lambda current: current.id == ctx.run_id)
+        return shared_capability.workspace
+    return await _acquire_run_workspace(ctx, manager)
+
+
 def delete_workspace_file_tool(
     context: ToolContext,
     *,
@@ -940,15 +951,9 @@ def delete_workspace_file_tool(
     manager = context.require_sandbox_manager()
 
     async def delete_workspace_file(ctx: ToolContext, args: dict[str, Any]) -> str:
-        active_manager = ctx.sandbox_manager if ctx.sandbox_manager is not None else manager
         rel_posix = _resolve_writable_relpath(args["path"])
         workspace_path = f"/workspace/{rel_posix}"
-        if shared_capability is not None:
-            async with ctx.sessions() as db:
-                await ctx.require_active(db, enabled=lambda current: current.id == ctx.run_id)
-            workspace = shared_capability.workspace
-        else:
-            workspace = await _acquire_run_workspace(ctx, active_manager)
+        workspace = await _resolve_mutating_workspace(ctx, ctx.sandbox_manager or manager, shared_capability)
         try:
             entry = await workspace.stat(workspace_path)
             if entry.is_dir:
@@ -982,18 +987,10 @@ def move_workspace_file_tool(
     manager = context.require_sandbox_manager()
 
     async def move_workspace_file(ctx: ToolContext, args: dict[str, Any]) -> str:
-        active_manager = ctx.sandbox_manager if ctx.sandbox_manager is not None else manager
         src_rel = _resolve_writable_relpath(args["source_path"])
         dst_rel = _resolve_writable_relpath(args["destination_path"])
-        src_ws = f"/workspace/{src_rel}"
-        dst_ws = f"/workspace/{dst_rel}"
-        overwrite = bool(args["overwrite"])
-        if shared_capability is not None:
-            async with ctx.sessions() as db:
-                await ctx.require_active(db, enabled=lambda current: current.id == ctx.run_id)
-            workspace = shared_capability.workspace
-        else:
-            workspace = await _acquire_run_workspace(ctx, active_manager)
+        src_ws, dst_ws, overwrite = f"/workspace/{src_rel}", f"/workspace/{dst_rel}", bool(args["overwrite"])
+        workspace = await _resolve_mutating_workspace(ctx, ctx.sandbox_manager or manager, shared_capability)
         try:
             src_stat = await workspace.stat(src_ws)
             if src_stat.is_dir:
@@ -1008,7 +1005,7 @@ def move_workspace_file_tool(
             raise ModelRetry(f"工作区源文件不存在：{src_rel}") from None
         except ValueError as exc:
             raise ModelRetry(str(exc)) from None
-        result_payload: dict[str, Any] = {
+        payload: dict[str, Any] = {
             "moved": True,
             "source_path": src_rel,
             "source_workspace_path": src_ws,
@@ -1018,8 +1015,8 @@ def move_workspace_file_tool(
             "overwrite": overwrite,
         }
         if dst_rel.startswith("output/"):
-            result_payload["output_path"] = dst_rel
-        return json.dumps(result_payload, ensure_ascii=False)
+            payload["output_path"] = dst_rel
+        return json.dumps(payload, ensure_ascii=False)
 
     return make_native_tool(
         name=_MOVE_WORKSPACE_ENTRY.model_name,
