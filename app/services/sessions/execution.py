@@ -10,23 +10,16 @@ from app.core.custom_exception import CustomException
 from app.core.enums.agent import AgentDelegationMode, AgentWorkspaceMode
 from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelCapability
-from app.core.enums.run import InterruptKind, InterruptState, RunState, SessionModelReason, SessionSubmissionReason, TaskIntentKind
+from app.core.enums.run import SessionModelReason, SessionSubmissionReason, TaskIntentKind
 from app.core.settings import ArtifactStorageSettings, McpSettings, RunRuntimeSettings
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
-from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage, RunInterrupt
+from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage
 from app.models.session import AgentSession, SessionInboxEvent
 from app.schemas.agent_session import CanonicalTaskIntent, SessionRunCreateIn
-from app.schemas.task_list import (
-    activate_session_task,
-    build_fresh_task_snapshot,
-    mark_session_active_task_cancelled,
-    pause_session_active_task,
-    prepare_inherited_task_list,
-    prepare_resumed_task_list,
-)
+from app.schemas.task_list import prepare_resumed_task_list
 from app.services.agents.service import (
     agent_requires_tools,
     can_invoke_agent,
@@ -57,12 +50,10 @@ from app.services.runtime.lifecycle import (
     RunConflictError,
     SubmissionLookupStatus,
     create_run,
-    get_event_seq,
     lookup_run_by_request_key,
 )
 from app.services.runtime.queries import load_run_user_message_and_attachments
-from app.services.runtime.streaming.bus import notify_run_event, notify_worker_wakeup
-from app.services.sessions.delegation import detach_delegation_for_new_main_run
+from app.services.runtime.streaming.bus import notify_worker_wakeup
 from app.services.sessions.inbox import (
     INBOX_STATE_CLAIMED,
     INBOX_STATE_DISPATCHED,
@@ -470,7 +461,6 @@ async def create_session_run(
         if has_prior is None:
             session_updates["title"] = _auto_title(body.input_text)
 
-    detached_run_id: str | None = None
     try:
         claim = await db.execute(
             update(AgentSession)
@@ -521,31 +511,8 @@ async def create_session_run(
                 )
             ).all()
         )
-        allow_thread_queue = False
-        if len(active_mains) == 1 and active_mains[0].state == RunState.INTERRUPTED:
-            has_deleg_intr = (
-                await db.scalar(
-                    select(RunInterrupt.id)
-                    .where(
-                        RunInterrupt.run_id == active_mains[0].id,
-                        RunInterrupt.kind == InterruptKind.DELEGATION,
-                        RunInterrupt.state == InterruptState.PENDING,
-                        RunInterrupt.is_deleted == 0,
-                    )
-                    .limit(1)
-                )
-            ) is not None
-            if has_deleg_intr:
-                try:
-                    detached = await detach_delegation_for_new_main_run(db, session)
-                    if detached is not None:
-                        detached_run_id = detached.id
-                except RunConflictError:
-                    allow_thread_queue = True
-            else:
-                allow_thread_queue = True
-        elif active_mains:
-            allow_thread_queue = True
+        # 存在任何未终态主运行（含 INTERRUPTED）一律按 FIFO 排队，不再静默将子代理拆到后台
+        allow_thread_queue = bool(active_mains)
 
         canonical_intent = body.canonical_task_intent()
         run = await create_run(
@@ -557,56 +524,16 @@ async def create_session_run(
             initial_event_details={"submitted_task_intent": canonical_intent.to_event_dict()},
             run_settings=active_run,
         )
-        updated_session_ledger: dict[str, Any] | None = None
-        should_update_ledger = False
         if resumed_task_snapshot is not None and body.resume_task_id is not None:
             run.task_list = resumed_task_snapshot
-            updated_session_ledger = activate_session_task(
-                session.task_ledger_json if isinstance(session.task_ledger_json, dict) else None,
-                body.resume_task_id,
-                resumed_task_snapshot,
-                run_id=run.id,
-            )
-            should_update_ledger = True
         elif body.start_new_task:
-            run.task_list = build_fresh_task_snapshot(f"task-{run.id}")
-            if isinstance(session.task_ledger_json, dict):
-                updated_session_ledger = pause_session_active_task(session.task_ledger_json)
-                should_update_ledger = True
-        elif run.task_list is None:
-            prior_main_state = await db.scalar(
-                select(AgentRun.state)
-                .where(
-                    AgentRun.session_id == session_id,
-                    AgentRun.parent_run_id.is_(None),
-                    AgentRun.id != run.id,
-                    AgentRun.is_deleted == 0,
-                    AgentRun.state.in_(TERMINAL_STATES),
-                )
-                .order_by(AgentRun.create_time.desc(), AgentRun.id.desc())
-                .limit(1)
-            )
-            if prior_main_state == RunState.CANCELLED:
-                if isinstance(session.task_ledger_json, dict):
-                    cleared = mark_session_active_task_cancelled(session.task_ledger_json)
-                    if cleared != session.task_ledger_json:
-                        updated_session_ledger = cleared
-                        should_update_ledger = True
-            elif isinstance(session.task_ledger_json, dict):
-                seeded_ledger = prepare_inherited_task_list(
-                    session.task_ledger_json,
-                    prior_main_state or RunState.COMPLETED,
-                )
-                if seeded_ledger is not None:
-                    run.task_list = seeded_ledger
-        if should_update_ledger:
-            await db.execute(
-                update(AgentSession)
-                .where(AgentSession.id == session_id, AgentSession.is_deleted == 0)
-                .values(task_ledger_json=updated_session_ledger)
-                .execution_options(synchronize_session=False)
-            )
-            session.task_ledger_json = updated_session_ledger
+            run.task_list = {
+                "version": 1,
+                "revision": 1,
+                "task_id": f"task-{run.id}",
+                "task_status": "active",
+                "items": [],
+            }
         run.ag_ui_run_id = protocol_run_id
         if protocol_user_message_id is not None:
             user_message = await db.scalar(select(AgentRunMessage).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == MessageRole.USER))
@@ -638,9 +565,6 @@ async def create_session_run(
             await touch_project_activity(db, project.id, owner_id)
         if commit:
             await db.commit()
-            if detached_run_id is not None:
-                detached_seq = await get_event_seq(db, detached_run_id)
-                await notify_run_event(detached_run_id, detached_seq, terminal=True, redis_enabled=redis_enabled)
             await notify_worker_wakeup("session_run_created", redis_enabled=redis_enabled)
         else:
             await db.flush()

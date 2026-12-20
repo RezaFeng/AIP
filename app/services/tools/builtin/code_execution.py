@@ -262,12 +262,11 @@ class CodeExecutionToolSource:
         plan = resolve_tool_mount_plan(run, context=context)
         if not plan.allow_shell_tools:
             return ()
-        timeout = float(plan.limits.timeout_seconds)
         shell_entries = _SHELL_TOOL_ENTRIES if plan.allow_background_commands else (_RUN_COMMAND_ENTRY,)
         return (
             Shell(
-                tools=tuple(entry.model_name for entry in shell_entries),
-                default_timeout=timeout,
+                tools=tuple(e.model_name for e in shell_entries),
+                default_timeout=float(plan.limits.timeout_seconds),
                 max_output_chars=256_000,
                 denied_commands=_SHELL_DENIED_COMMANDS,
             ),
@@ -278,11 +277,7 @@ class CodeExecutionToolSource:
             return ()
         plan = resolve_tool_mount_plan(run, context=context)
         readonly = plan.workspace_mount.read_only
-        py_effect = (
-            ToolEffect.READ
-            if (readonly and plan.network_deny)
-            else ToolEffect.WRITE
-        )
+        py_effect = ToolEffect.READ if (readonly and plan.network_deny) else ToolEffect.WRITE
         specs: list[ToolSpec] = [
             build_tool_spec(
                 ToolDefinition(
@@ -295,12 +290,8 @@ class CodeExecutionToolSource:
                     uses_execution_slot=True,
                     action_domain=ToolActionDomain.EPHEMERAL_SANDBOX,
                 ),
-                factory=lambda ctx, _ro=readonly, _nd=plan.network_deny: code_execution_tool(
-                    ctx,
-                    readonly=_ro,
-                    network_deny=_nd,
-                ),
-                enabled=lambda current: current.model_id is not None and BuiltinCapability.CODE_EXECUTION.value in (current.agent_builtin_capabilities or ()),
+                factory=lambda ctx, _ro=readonly, _nd=plan.network_deny: code_execution_tool(ctx, readonly=_ro, network_deny=_nd),
+                enabled=lambda cur: cur.model_id is not None and BuiltinCapability.CODE_EXECUTION.value in (cur.agent_builtin_capabilities or ()),
                 run=run,
                 facts=context.policy_facts,
                 resource_type="sandbox",
@@ -308,8 +299,7 @@ class CodeExecutionToolSource:
             ),
         ]
         if plan.allow_shell_tools:
-            shell_entries = _SHELL_TOOL_ENTRIES if plan.allow_background_commands else (_RUN_COMMAND_ENTRY,)
-            for entry in shell_entries:
+            for entry in (_SHELL_TOOL_ENTRIES if plan.allow_background_commands else (_RUN_COMMAND_ENTRY,)):
                 is_check = entry.model_name == "check_command"
                 specs.append(
                     build_tool_spec(
@@ -324,14 +314,12 @@ class CodeExecutionToolSource:
                             action_domain=ToolActionDomain.EPHEMERAL_SANDBOX,
                         ),
                         factory=None,
-                        enabled=lambda current: (
-                            current.model_id is not None and BuiltinCapability.CODE_EXECUTION.value in (current.agent_builtin_capabilities or ())
-                        ),
+                        enabled=lambda cur: cur.model_id is not None and BuiltinCapability.CODE_EXECUTION.value in (cur.agent_builtin_capabilities or ()),
                         run=run,
                         facts=context.policy_facts,
                         resource_type="sandbox",
                         resource_id=run.id,
                         require_active_on_resolve=False,
-                    ),
+                    )
                 )
         return tuple(specs)

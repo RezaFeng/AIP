@@ -43,11 +43,9 @@ from app.services.runtime.lifecycle import create_run, attempt_from_run
 from app.services.tools.definitions import ToolArgumentsError
 from app.services.sessions.delegation import (
     DELEGATE_TO_AGENT_TOOL,
-    MAP_SUBAGENTS_TOOL,
     format_delegation_resume_result,
     guard_mentioned_agents_delegated,
     make_delegation_tool,
-    make_map_subagents_tool,
     make_send_message_to_subagent_tool,
     on_delegation_run_state_changed,
     register_delegation_plugins,
@@ -647,87 +645,6 @@ async def test_delegation_no_hard_cap_artifact_passthrough_model_tier_and_escala
             esc_parent_latest = await db.get(AgentRun, esc_parent_id)
             assert esc_parent_latest is not None
             assert await guard_mentioned_agents_delegated(db, esc_parent_latest) is None
-
-
-@pytest.mark.anyio
-async def test_map_subagents_batch_schema_validation_and_jsonl_deliverable(tmp_path: Path) -> None:
-    """验证 map_subagents 确定性批处理派发、JSON Schema 校验与结构化 JSONL 交付物汇总。"""
-    async with session_test_env(tmp_path, _USERS) as env:
-        owner_headers = env.auth("dag-owner")
-        created = await env.client.post("/api/v2/sessions", headers=owner_headers, json={"title": "map_subagents 批处理测试"})
-        session_id = created.json()["id"]
-        r_main = await env.client.post(
-            f"/api/v2/sessions/{session_id}/runs",
-            headers={**owner_headers, "Idempotency-Key": str(uuid4())},
-            json={"input_text": "批量评估 3 座城市"},
-        )
-        parent_id = r_main.json()["id"]
-
-        async with env.sessions.begin() as db:
-            parent_run = await claim_run(db, parent_id)
-            assert parent_run.lease_token is not None
-            parent_lease = parent_run.lease_token
-            parent_attempt = attempt_from_run(parent_run)
-
-        ctx = ToolContext(sessions=env.sessions, run_id=parent_id, owner_id=2, lease_token=parent_lease)
-        map_tool = make_map_subagents_tool(ctx, allowed_agent_ids=frozenset(), allow_ad_hoc=True)
-        schema = {
-            "type": "object",
-            "properties": {"city": {"type": "string"}, "score": {"type": "integer"}},
-            "required": ["city", "score"],
-        }
-
-        with pytest.raises(CallDeferred) as map_defer:
-            await invoke_tool(
-                map_tool,
-                ctx,
-                {
-                    "items": [{"city": "上海"}, {"city": "深圳"}, {"city": "杭州"}],
-                    "instruction_template": "请评估城市 {city}（序号 {index}）并输出评分 JSON",
-                    "role": "城市评估员",
-                    "model_tier": "fast",
-                    "output_schema": schema,
-                },
-            )
-        assert map_defer.value.metadata is not None
-        map_payload = map_defer.value.metadata["payload"]
-        assert map_payload["tool_name"] == MAP_SUBAGENTS_TOOL
-        child_ids = map_payload["child_run_ids"]
-        assert len(child_ids) == 3
-
-        async with env.sessions.begin() as db:
-            p_intr = await persist_interrupt(
-                db,
-                parent_id,
-                parent_attempt,
-                "cp-map-1",
-                InterruptKind.DELEGATION,
-                map_payload,
-            )
-            answers = [
-                '```json\n{"city": "上海", "score": 95}\n```',
-                '{"city": "深圳", "score": 92}',
-                '{"city": "杭州", "score": "not-an-int"}',
-            ]
-            for cid, ans in zip(child_ids, answers, strict=True):
-                child = await claim_run(db, cid)
-                assert child.lease_token is not None
-                await complete_run(db, cid, attempt_from_run(child), final_text=ans)
-
-            await db.refresh(p_intr)
-            assert p_intr.state == InterruptState.RESOLVED
-            assert p_intr.resolution is not None
-            summary = p_intr.resolution["map_summary"]
-            assert summary["total"] == 3
-            assert summary["succeeded"] == 3
-            assert summary["valid_count"] == 2
-            assert summary["invalid_count"] == 1
-            assert summary["jsonl_artifact_id"] is not None
-            assert str(summary["jsonl_filename"]).endswith(".jsonl")
-            formatted = json.loads(format_delegation_resume_result(p_intr.payload, p_intr.resolution))
-            assert formatted["tool"] == MAP_SUBAGENTS_TOOL
-            assert formatted["valid_count"] == 2
-            assert formatted["records"][2]["valid"] is False
 
 
 @pytest.mark.anyio

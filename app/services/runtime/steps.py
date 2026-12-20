@@ -957,10 +957,9 @@ async def persist_closed_interrupted_snapshot(
     parent_checkpoint_id: str | None = None,
     step_index: int = 0,
     partial_text: str = "",
-    detached_text: str | None = None,
     metadata: dict[str, Any] | None = None,
 ) -> RunStepSnapshot | None:
-    """在单库 ACID 事务中为失败/超时/取消/转后台终态持久化唯一闭合 RunStepSnapshot 并通过受控写入口推进检查点指针。"""
+    """在单库 ACID 事务中为失败/超时/取消终态持久化唯一闭合 RunStepSnapshot 并通过受控写入口推进检查点指针。"""
     if run.failure_code == "checkpoint_mismatch":
         return None
     if run.checkpoint_id and (cp := await load_step_snapshot(db, run.checkpoint_id, thread_id=run.thread_id)) is not None:
@@ -991,19 +990,18 @@ async def persist_closed_interrupted_snapshot(
         state=RunState(run.state),
         failure_code=run.failure_code,
         partial_text=partial_text,
-        detached_text=detached_text,
     )
     base_state.cursor = StepCursor(
-        phase=CursorPhase.COMPLETED if detached_text is not None else CursorPhase.TERMINAL,
+        phase=CursorPhase.TERMINAL,
         completion_guard_retries=base_state.completion_guard_retries,
-        guard_checked=detached_text is not None,
+        guard_checked=False,
     ).to_dict()
     snap = await save_step_snapshot(
         db,
         thread_id=run.thread_id,
         run_id=run.id,
         owner_id=run.owner_id,
-        node_name="completed" if detached_text is not None else "interrupted",
+        node_name="interrupted",
         step_index=step_index + 1,
         state=base_state,
         parent_checkpoint_id=parent_checkpoint_id,
@@ -1077,9 +1075,6 @@ async def _on_terminal_run_close_snapshot(db: AsyncSession, run: AgentRun, state
         return
     if state in (RunState.CANCELLED, RunState.FAILED, RunState.TIMED_OUT):
         await persist_closed_interrupted_snapshot(db, run)
-    elif state == RunState.COMPLETED and run.checkpoint_id is None:
-        detached_text = await db.scalar(select(AgentRunMessage.content).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == MessageRole.ASSISTANT))
-        await persist_closed_interrupted_snapshot(db, run, detached_text=detached_text or "")
 
 
 def register_harness_run_state_listeners() -> None:
@@ -1617,17 +1612,12 @@ class HarnessDeps:
     current_model_step: int = 0
     current_step_retry_until: float = 0.0
     current_step_deadline: float | None = None
-    pending_steering_messages: list[ModelRequest] = field(default_factory=list)
-    pending_steer_ids: list[str] = field(default_factory=list)
-    pending_steer_items: list[dict[str, Any]] = field(default_factory=list)
     pending_inbox_messages: list[ModelRequest] = field(default_factory=list)
     pending_inbox_ids: list[str] = field(default_factory=list)
     pending_resume_context_messages: list[ModelRequest] = field(default_factory=list)
     current_execution_phase: str | None = None
     current_tool_definitions: list[ToolDefinition] = field(default_factory=list)
-    frozen_step_number: int = -1
     frozen_inbox_step_number: int = -1
-    frozen_step_steers: list[dict[str, Any]] = field(default_factory=list)
     frozen_step_inbox: list[dict[str, Any]] = field(default_factory=list)
     last_context_report: ContextAssemblyReport | None = None
     preview_only: bool = False
@@ -2028,14 +2018,6 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
         deps = ctx.deps
         self._active_deps = deps
 
-        if deps.frozen_step_number != deps.current_model_step:
-            frozen_steers: list[dict[str, Any]] = []
-            if deps.attempt.token:
-                async with deps.sessions() as db:
-                    frozen_steers = [dict(item) for item in await peek_run_steering(db, deps.attempt.run_id, deps.attempt)]
-            deps.frozen_step_number = deps.current_model_step
-            deps.frozen_step_steers = frozen_steers
-
         await _sync_execution_phase(deps, RunExecutionPhase.THINKING)
         now_mono = asyncio.get_running_loop().time()
         retry_until = now_mono + MODEL_RETRY_WINDOW_SECONDS
@@ -2187,23 +2169,6 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
             if isinstance(m, ModelRequest) and isinstance(m.metadata, dict) and isinstance(m.metadata.get("msg_id"), str)
         )
         tenant_scope = f"tenant:{deps.attempt.tenant_id}"
-        steering_fragments = [
-            ContextFragment(
-                fragment_id=f"steer:{item['id']}",
-                layer=ContextLayer.L1,
-                source_type="user_steering",
-                content=str(item.get("content") or ""),
-                visibility_scope=tenant_scope,
-                source_version=f"step:{deps.current_model_step}",
-                source_id=str(item["id"]),
-                metadata={
-                    "sender_user_id": item.get("sender_user_id"),
-                    "sender_name": item.get("sender_name"),
-                },
-            )
-            for item in deps.frozen_step_steers
-            if isinstance(item.get("id"), str) and item["id"]
-        ]
         base_for_assembly = sanitize_messages_for_model([*messages, *deps.pending_resume_context_messages])
         extra_fragments: list[ContextFragment] = []
         if wire_enrichers:
@@ -2238,7 +2203,7 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
                     base_messages=base_for_assembly,
                     system_prompt=deps.static_system_prompt,
                     tool_definitions=deps.current_tool_definitions,
-                    steering_fragments=steering_fragments,
+                    steering_fragments=(),
                     extra_fragments=extra_fragments,
                     context_window=cfg.context_window,
                     max_output_tokens=cfg.max_output_tokens,
@@ -2292,7 +2257,7 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
             base_messages=base_for_assembly,
             system_prompt=deps.static_system_prompt,
             tool_definitions=deps.current_tool_definitions,
-            steering_fragments=steering_fragments,
+            steering_fragments=(),
             inbox_fragments=inbox_fragments,
             extra_fragments=extra_fragments,
             context_window=cfg.context_window,
@@ -2304,10 +2269,6 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
         )
         deps.last_context_report = assembled.report
 
-        delivered_steer_set = set(assembled.delivered_steer_ids)
-        deps.pending_steer_ids = list(assembled.delivered_steer_ids)
-        deps.pending_steer_items = [dict(item) for item in deps.frozen_step_steers if item.get("id") in delivered_steer_set]
-        deps.pending_steering_messages = list(assembled.delivered_steer_messages)
         deps.pending_inbox_ids = list(assembled.delivered_inbox_ids)
         deps.pending_inbox_messages = list(assembled.delivered_inbox_messages)
 
@@ -3116,6 +3077,12 @@ async def run_harness_loop(
         if ws_ref is not None:
             authoritative_workspace_ref = ws_ref
             break
+    async def _poll_steering() -> list[dict[str, Any]]:
+        if not deps.attempt.token or deps.preview_only:
+            return []
+        async with deps.sessions() as db:
+            return [dict(item) for item in await peek_run_steering(db, deps.attempt.run_id, deps.attempt)]
+
     driver: AgentDriver | RecordedAgentDriver = (
         driver_override
         if driver_override is not None
@@ -3136,6 +3103,7 @@ async def run_harness_loop(
             build_paused_interrupt=lambda reqs: _build_paused_interrupt(reqs, deps=deps),
             make_planned_action=PlannedToolActionInput,
             on_tool_executing=lambda: _sync_execution_phase(deps, RunExecutionPhase.TOOL_EXECUTING),
+            poll_steering=_poll_steering,
             make_fenced_error=RunConflictError,
             retry_window_expired_types=(ModelRetryWindowExpired,),
             classify_failure=classify_model_failure,
@@ -3161,6 +3129,14 @@ async def run_harness_loop(
                     )
                 if decision.kind == StepDecisionKind.WAIT:
                     state.messages = list(decision.messages or state.messages)
+                    if decision.acked_steer_ids and deps.attempt.token:
+                        acked_steer_total += len(decision.acked_steer_ids)
+                        await _commit_snapshot(
+                            "wait",
+                            usage=active_usage,
+                            ack_steer_ids=decision.acked_steer_ids,
+                            acked_steer_items=decision.acked_steer_items,
+                        )
                     return LoopOutcome(
                         checkpoint_id=last_cp_id,
                         messages=list(state.messages),

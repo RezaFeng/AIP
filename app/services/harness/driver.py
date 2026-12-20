@@ -24,11 +24,13 @@ from pydantic_ai import (
     UsageLimits,
 )
 from pydantic_ai.messages import (
+    EnqueuedMessagesEvent,
     ModelMessage,
     ModelRequest,
     ModelResponse,
     ToolCallPart,
     ToolReturnPart,
+    UserPromptPart,
 )
 from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.wrapper import WrapperModel
@@ -63,6 +65,9 @@ def verify_pydantic_ai_driver_contract() -> None:
         (Agent, "is_end_node"),
         (PydanticAIAgentRun, "next"),
         (PydanticAIAgentRun, "next_node"),
+        (PydanticAIAgentRun, "enqueue"),
+        (PydanticAIAgentRun, "dequeue"),
+        (PydanticAIAgentRun, "set_enqueue_priority"),
         (ModelRequestNode, "stream"),
         (CallToolsNode, "stream"),
     ):
@@ -248,6 +253,7 @@ class AgentDriver:
         build_paused_interrupt: Callable[[DeferredToolRequests], dict[str, Any]],
         make_planned_action: Callable[..., Any],
         on_tool_executing: Callable[[], Awaitable[None]] | None = None,
+        poll_steering: Callable[[], Awaitable[list[dict[str, Any]]]] | None = None,
         make_fenced_error: Callable[[str], Exception] | None = None,
         retry_window_expired_types: tuple[type[BaseException], ...] = (),
         classify_failure: Callable[[BaseException], tuple[str, int | None]] | None = None,
@@ -270,6 +276,7 @@ class AgentDriver:
         self._build_paused_interrupt = build_paused_interrupt
         self._make_planned_action = make_planned_action
         self._on_tool_executing = on_tool_executing
+        self._poll_steering = poll_steering
         self._make_fenced_error = make_fenced_error or RuntimeError
         self._retry_window_expired_types = retry_window_expired_types
         self._classify_failure = classify_failure
@@ -283,6 +290,12 @@ class AgentDriver:
             if run_timeout_seconds is not None and float(run_timeout_seconds) > 0
             else None
         )
+        # {steer_id: (pai_enqueue_id, content, priority)}
+        self._enqueued_steers: dict[str, tuple[str, str, str]] = {}
+        self._pai_to_steer_id: dict[str, str] = {}
+        self._steer_items_by_id: dict[str, dict[str, Any]] = {}
+        self._delivered_steer_set: set[str] = set()
+        self._pending_ack_steer_ids: list[str] = []
         self.active_usage: Any = None
 
     async def __aenter__(self) -> "AgentDriver":
@@ -313,21 +326,117 @@ class AgentDriver:
             return None
         return max(0.001, self._run_deadline_mono - time.monotonic())
 
+    @staticmethod
+    def _format_steering_request(steer_id: str, item: Mapping[str, Any]) -> ModelRequest:
+        sender_name = item.get("sender_name")
+        prefix = f"[用户中途补充引导（来自 {sender_name}）]\n" if isinstance(sender_name, str) and sender_name else "[用户中途补充引导]\n"
+        return ModelRequest(
+            parts=[UserPromptPart(content=f"{prefix}{item.get('content') or ''}")],
+            metadata={"is_steering": True, "msg_id": f"steer:{steer_id}", "context_layer": "l1"},
+        )
+
+    @staticmethod
+    def _normalize_priority(raw: Any) -> str:
+        return "when_idle" if raw == "when_idle" else "asap"
+
+    def _enqueue_steer_item(self, steer_id: str, item: Mapping[str, Any], content: str, priority: str) -> None:
+        req = self._format_steering_request(steer_id, item)
+        pai_id = self._agent_run.enqueue(req, priority=priority)
+        if not isinstance(pai_id, str) or not pai_id:
+            return
+        self._enqueued_steers[steer_id] = (pai_id, content, priority)
+        self._pai_to_steer_id[pai_id] = steer_id
+        self._steer_items_by_id[steer_id] = dict(item)
+
+    async def _sync_steering(self) -> None:
+        """与数据库 pending_steering_messages 双向对齐到 pydantic_ai 原生 enqueue/set_enqueue_priority/dequeue。"""
+        if self._poll_steering is None or self._agent_run is None or self._deps.preview_only:
+            return
+        latest_items = await self._poll_steering()
+        latest_by_id: dict[str, dict[str, Any]] = {}
+        for raw in latest_items:
+            steer_id = raw.get("id")
+            content = raw.get("content")
+            if isinstance(steer_id, str) and steer_id and isinstance(content, str) and content:
+                latest_by_id[steer_id] = dict(raw)
+
+        for steer_id in list(self._enqueued_steers):
+            if steer_id in self._delivered_steer_set:
+                continue
+            pai_id, old_content, old_priority = self._enqueued_steers[steer_id]
+            incoming = latest_by_id.get(steer_id)
+            if incoming is None:
+                if self._agent_run.dequeue(pai_id):
+                    self._enqueued_steers.pop(steer_id, None)
+                    self._pai_to_steer_id.pop(pai_id, None)
+                    self._steer_items_by_id.pop(steer_id, None)
+                continue
+            new_content = str(incoming["content"])
+            new_priority = self._normalize_priority(incoming.get("priority"))
+            if new_content != old_content:
+                if self._agent_run.dequeue(pai_id):
+                    self._enqueued_steers.pop(steer_id, None)
+                    self._pai_to_steer_id.pop(pai_id, None)
+                    self._enqueue_steer_item(steer_id, incoming, new_content, new_priority)
+            elif new_priority != old_priority:
+                if self._agent_run.set_enqueue_priority(pai_id, new_priority):
+                    self._enqueued_steers[steer_id] = (pai_id, old_content, new_priority)
+                    self._steer_items_by_id[steer_id] = incoming
+
+        for steer_id, incoming in latest_by_id.items():
+            if steer_id in self._enqueued_steers or steer_id in self._delivered_steer_set:
+                continue
+            self._enqueue_steer_item(
+                steer_id,
+                incoming,
+                str(incoming["content"]),
+                self._normalize_priority(incoming.get("priority")),
+            )
+
+    def _record_enqueued_event(self, event: EnqueuedMessagesEvent) -> None:
+        enqueue_id = getattr(event, "enqueue_id", None)
+        if not isinstance(enqueue_id, str):
+            return
+        steer_id = self._pai_to_steer_id.get(enqueue_id)
+        if steer_id is None or steer_id in self._delivered_steer_set:
+            return
+        self._delivered_steer_set.add(steer_id)
+        self._pending_ack_steer_ids.append(steer_id)
+
+    def _drain_buffered_enqueued_events(self) -> None:
+        run_ctx = getattr(self._agent_run, "ctx", None)
+        state = getattr(run_ctx, "state", None)
+        buf = getattr(state, "event_stream_buffer", None)
+        if not buf:
+            return
+        for ev in buf:
+            if isinstance(ev, EnqueuedMessagesEvent):
+                self._record_enqueued_event(ev)
+
+    def _pop_acked_steers(self) -> tuple[list[str], list[dict[str, Any]]]:
+        if not self._pending_ack_steer_ids:
+            return [], []
+        acked_ids = list(self._pending_ack_steer_ids)
+        self._pending_ack_steer_ids.clear()
+        acked_items = [dict(self._steer_items_by_id[sid]) for sid in acked_ids if sid in self._steer_items_by_id]
+        for sid in acked_ids:
+            entry = self._enqueued_steers.pop(sid, None)
+            if entry is not None:
+                self._pai_to_steer_id.pop(entry[0], None)
+        return acked_ids, acked_items
+
     def _build_model_decision(self, history: list[ModelMessage]) -> StepDecision:
         deps = self._deps
         injected = [
             *deps.pending_resume_context_messages,
-            *deps.pending_steering_messages,
             *deps.pending_inbox_messages,
         ]
         deps.pending_resume_context_messages = []
-        deps.pending_steering_messages = []
         deps.pending_inbox_messages = []
         if injected and history:
             history[-1:-1] = injected
         messages = list(history)
-        seen_steer_ids, deps.pending_steer_ids = list(deps.pending_steer_ids), []
-        seen_steer_items, deps.pending_steer_items = list(deps.pending_steer_items), []
+        seen_steer_ids, seen_steer_items = self._pop_acked_steers()
         seen_inbox_ids, deps.pending_inbox_ids = list(deps.pending_inbox_ids), []
         last_resp = messages[-1] if messages and isinstance(messages[-1], ModelResponse) else None
         invalid_calls = (last_resp.provider_details or {}).get("invalid_tool_calls") if last_resp is not None else None
@@ -403,6 +512,8 @@ class AgentDriver:
 
     def _build_end_decision(self, end_node: Any) -> StepDecision:
         self._done = True
+        self._drain_buffered_enqueued_events()
+        seen_steer_ids, seen_steer_items = self._pop_acked_steers()
         self.active_usage = self._agent_run.usage
         all_messages = list(self._agent_run.all_messages())
         output = end_node.data.output
@@ -412,6 +523,8 @@ class AgentDriver:
                 messages=all_messages,
                 cursor_phase=CursorPhase.WAITING,
                 paused_interrupt=self._build_paused_interrupt(output),
+                acked_steer_ids=seen_steer_ids,
+                acked_steer_items=seen_steer_items,
                 usage=self.active_usage,
             )
         return StepDecision(
@@ -420,6 +533,8 @@ class AgentDriver:
             cursor_phase=CursorPhase.CANDIDATE_OUTPUT,
             guard_checked=True,
             final_text=(output if isinstance(output, str) else ""),
+            acked_steer_ids=seen_steer_ids,
+            acked_steer_items=seen_steer_items,
             usage=self.active_usage,
         )
 
@@ -461,12 +576,16 @@ class AgentDriver:
                     )
                     started, timeout_s = time.perf_counter(), step_budget.effective_model_timeout()
                     logger.info("模型调用开始 run_id={} timeout_seconds={}", cfg.run_id, timeout_s)
+                    await self._sync_steering()
                     model_deadline = asyncio.timeout(timeout_s)
                     try:
                         async with model_deadline:
                             deps.current_step_deadline = model_deadline.when()
                             async with node.stream(agent_run.ctx) as request_stream:
                                 async for ev in request_stream:
+                                    if isinstance(ev, EnqueuedMessagesEvent):
+                                        self._record_enqueued_event(ev)
+                                        continue
                                     await self._bridge.push(ev)
                         logger.info(
                             "模型调用完成 run_id={} timeout={} elapsed_ms={}",
@@ -531,7 +650,11 @@ class AgentDriver:
                         await self._on_tool_executing()
                     async with node.stream(agent_run.ctx) as tool_stream:
                         async for ev in tool_stream:
+                            if isinstance(ev, EnqueuedMessagesEvent):
+                                self._record_enqueued_event(ev)
+                                continue
                             await self._bridge.push(ev)
+                    await self._sync_steering()
                     next_node = await resolve_sdk_next_node(agent_run, node)
                     self._node = next_node
                     self.active_usage = agent_run.usage

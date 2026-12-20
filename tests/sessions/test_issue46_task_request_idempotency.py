@@ -25,6 +25,7 @@ from app.schemas.agent_session import (
 )
 from app.schemas.task_list import TASK_LIFECYCLE_STATUSES, TaskLifecycleStatus
 from app.services.runtime.execution import execute_text_run
+from app.services.runtime.lifecycle import create_run
 from app.services.sessions.execution import create_session_run, matching_retry
 from app.services.sessions.service import register_session_plugins
 from tests.support.models import ScriptedChatModel, ai_text
@@ -96,11 +97,34 @@ async def _seed_two_archived_tasks(env: Any, session_id: str) -> dict[str, Any]:
         },
     }
     async with env.sessions.begin() as db:
-        await db.execute(
-            update(AgentSession)
-            .where(AgentSession.id == session_id)
-            .values(task_ledger_json=initial_ledger)
-        )
+        sess_obj = await db.get(AgentSession, session_id)
+        assert sess_obj is not None
+        for tid, rec in initial_ledger["tasks"].items():
+            hist_run = await create_run(
+                db,
+                1,
+                session_id=session_id,
+                thread_id=sess_obj.thread_id,
+                model_id=1,
+                agent_id=1,
+                agent_config_version=1,
+                agent_system_prompt="",
+                agent_temperature=0.2,
+                agent_max_output_tokens=1024,
+                input_text=f"历史任务 {tid}",
+                request_key=f"seed-hist-{tid}",
+            )
+            hist_run.state = RunState.COMPLETED
+            hist_run.active_thread_id = None
+            hist_run.task_list = {
+                "version": 1,
+                "revision": int(rec["revision"]),
+                "task_id": tid,
+                "task_status": str(rec["status"]),
+                "objective": rec["objective"],
+                "items": deepcopy(rec["items"]),
+            }
+        await db.flush()
     return initial_ledger
 
 
@@ -403,10 +427,9 @@ async def test_issue46_concurrent_same_idempotency_key_different_targets_winner_
             )
             assert len(runs_for_key) == 1
             assert runs_for_key[0].id == winner_id
-            srow = await db.get(AgentSession, session_id)
-            assert srow is not None and isinstance(srow.task_ledger_json, dict)
-            # 败者绝未污染活动目标
-            assert srow.task_ledger_json.get("active_task_id") == winner_target
+            assert isinstance(runs_for_key[0].task_list, dict)
+            # 败者绝未污染赢家运行的任务标识
+            assert runs_for_key[0].task_list.get("task_id") == winner_target
 
         # 并发争抢 2：同 Idempotency-Key，continue vs start_new_task=true
         req_cont = SessionRunCreateIn(input_text="并发继续与新建", start_new_task=False, request_key="race-key-cn")

@@ -23,8 +23,11 @@ from app.schemas.run import (
     RunOut,
     RunPageOut,
     RunQueuedUpdateIn,
+    RunSendNowOut,
     RunSteerIn,
     RunSteerOut,
+    RunSteerUpdateIn,
+    RunSteerWithdrawOut,
     RunStepListOut,
     ToolApprovalResolveIn,
     ToolReconciliationResolveIn,
@@ -43,8 +46,11 @@ from app.services.runtime.lifecycle import (
     TERMINAL_STATES,
     drain_run_notifications,
     enqueue_run_steering,
+    promote_queued_run_to_steering,
+    promote_run_steering,
     queue_run_notification,
     request_cancel,
+    update_or_withdraw_run_steering,
     update_queued_run_by_actor,
 )
 from app.services.runtime.queries import (
@@ -211,6 +217,22 @@ async def update_queued_run_route(
     return out
 
 
+def _build_steer_out(run: object, entry: dict[str, object]) -> RunSteerOut:
+    raw_priority = entry.get("priority")
+    priority = "when_idle" if raw_priority == "when_idle" else "asap"
+    return RunSteerOut(
+        id=str(entry["id"]),
+        run_id=str(getattr(run, "id")),
+        content=str(entry["content"]),
+        priority=priority,
+        sender_user_id=int(raw_uid) if isinstance((raw_uid := entry.get("sender_user_id")), int) else None,
+        sender_name=str(raw_name) if (raw_name := entry.get("sender_name")) is not None else None,
+        created_at=str(entry["created_at"]),
+        pending_count=len(getattr(run, "pending_steering_messages", None) or ()),
+        state=getattr(run, "state"),
+    )
+
+
 @router.post("/{run_id}/steer", response_model=RunSteerOut, summary="向运行中任务追加中途引导消息")
 async def steer_run_route(
     run_id: str,
@@ -224,6 +246,39 @@ async def steer_run_route(
             run_id,
             actor.id,
             body.content,
+            sender_name=(actor.nickname or actor.username),
+            priority=body.priority,
+        )
+        await db.commit()
+    except RunNotFoundError as exc:
+        await db.rollback()
+        raise CustomException(status_code=404, detail=str(exc)) from None
+    except PermissionError as exc:
+        await db.rollback()
+        raise CustomException(status_code=403, detail=str(exc)) from None
+    except ValueError as exc:
+        await db.rollback()
+        raise CustomException(status_code=400, detail=str(exc)) from None
+    except RunConflictError as exc:
+        await db.rollback()
+        raise CustomException(status_code=409, detail=str(exc)) from None
+    await drain_run_notifications(db, redis_enabled=get_config().REDIS_ENABLED)
+    return _build_steer_out(run, entry)
+
+
+@router.post("/{run_id}/steer/{steering_id}/send-now", response_model=RunSteerOut, summary="将待注入引导消息提升为 asap 尽早投递")
+async def promote_steer_route(
+    run_id: str,
+    steering_id: str,
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> RunSteerOut:
+    try:
+        run, entry = await promote_run_steering(
+            db,
+            run_id,
+            actor.id,
+            steering_id,
             sender_name=(actor.nickname or actor.username),
         )
         await db.commit()
@@ -239,17 +294,113 @@ async def steer_run_route(
     except RunConflictError as exc:
         await db.rollback()
         raise CustomException(status_code=409, detail=str(exc)) from None
-    redis_enabled = get_config().REDIS_ENABLED
-    await drain_run_notifications(db, redis_enabled=redis_enabled)
-    return RunSteerOut(
+    await drain_run_notifications(db, redis_enabled=get_config().REDIS_ENABLED)
+    return _build_steer_out(run, entry)
+
+
+@router.post("/{run_id}/steer/{steering_id}/update", response_model=RunSteerOut, summary="修改尚未消费的待注入引导消息正文或优先级")
+async def update_steer_route(
+    run_id: str,
+    steering_id: str,
+    body: RunSteerUpdateIn,
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> RunSteerOut:
+    try:
+        run, entry = await update_or_withdraw_run_steering(
+            db,
+            run_id,
+            actor.id,
+            steering_id,
+            content=body.content,
+            priority=body.priority,
+            sender_name=(actor.nickname or actor.username),
+        )
+        await db.commit()
+    except RunNotFoundError as exc:
+        await db.rollback()
+        raise CustomException(status_code=404, detail=str(exc)) from None
+    except PermissionError as exc:
+        await db.rollback()
+        raise CustomException(status_code=403, detail=str(exc)) from None
+    except ValueError as exc:
+        await db.rollback()
+        raise CustomException(status_code=400, detail=str(exc)) from None
+    except RunConflictError as exc:
+        await db.rollback()
+        raise CustomException(status_code=409, detail=str(exc)) from None
+    await drain_run_notifications(db, redis_enabled=get_config().REDIS_ENABLED)
+    return _build_steer_out(run, entry)
+
+
+@router.post("/{run_id}/steer/{steering_id}/withdraw", response_model=RunSteerWithdrawOut, summary="撤回尚未消费的待注入引导消息")
+async def withdraw_steer_route(
+    run_id: str,
+    steering_id: str,
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> RunSteerWithdrawOut:
+    try:
+        run, entry = await update_or_withdraw_run_steering(
+            db,
+            run_id,
+            actor.id,
+            steering_id,
+            withdraw=True,
+            sender_name=(actor.nickname or actor.username),
+        )
+        await db.commit()
+    except RunNotFoundError as exc:
+        await db.rollback()
+        raise CustomException(status_code=404, detail=str(exc)) from None
+    except PermissionError as exc:
+        await db.rollback()
+        raise CustomException(status_code=403, detail=str(exc)) from None
+    except RunConflictError as exc:
+        await db.rollback()
+        raise CustomException(status_code=409, detail=str(exc)) from None
+    await drain_run_notifications(db, redis_enabled=get_config().REDIS_ENABLED)
+    return RunSteerWithdrawOut(
         id=str(entry["id"]),
         run_id=run.id,
-        content=str(entry["content"]),
-        sender_user_id=int(raw_uid) if isinstance((raw_uid := entry.get("sender_user_id")), int) else None,
-        sender_name=str(raw_name) if (raw_name := entry.get("sender_name")) is not None else None,
-        created_at=str(entry["created_at"]),
+        withdrawn=True,
         pending_count=len(run.pending_steering_messages or ()),
         state=run.state,
+    )
+
+
+@router.post("/{run_id}/send-now", response_model=RunSendNowOut, summary="撤回未开始的排队主运行并转为当前活跃主运行的 asap 引导")
+async def send_now_queued_run_route(
+    run_id: str,
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> RunSendNowOut:
+    try:
+        cancelled_run, target_run, entry = await promote_queued_run_to_steering(
+            db,
+            run_id,
+            actor.id,
+            sender_name=(actor.nickname or actor.username),
+        )
+        await db.commit()
+    except RunNotFoundError as exc:
+        await db.rollback()
+        raise CustomException(status_code=404, detail=str(exc)) from None
+    except PermissionError as exc:
+        await db.rollback()
+        raise CustomException(status_code=403, detail=str(exc)) from None
+    except ValueError as exc:
+        await db.rollback()
+        raise CustomException(status_code=400, detail=str(exc)) from None
+    except RunConflictError as exc:
+        await db.rollback()
+        raise CustomException(status_code=409, detail=str(exc)) from None
+    await drain_run_notifications(db, redis_enabled=get_config().REDIS_ENABLED)
+    return RunSendNowOut(
+        queued_run_id=cancelled_run.id,
+        target_run_id=target_run.id,
+        cancelled_queued_run=True,
+        steering=_build_steer_out(target_run, entry),
     )
 
 

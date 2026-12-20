@@ -51,7 +51,6 @@ from app.models.provider import ModelCatalog
 from app.models.run import AgentRun, RunInterrupt, RunToolAction
 from app.models.session import AgentSession
 from app.models.space import CollabSpace, CollabSpaceMember
-from app.services.artifacts.store import stage_generated_artifact
 from app.services.auth.approvals import build_action_binding_payload
 from app.services.auth.authorization import (
     Capability,
@@ -80,7 +79,6 @@ from app.services.runtime.attempts import (
 )
 from app.services.runtime.contracts import CursorPhase, RunConflictError, StepCursor
 from app.services.runtime.execution import execute_text_run
-from app.services.runtime.finalization import detach_interrupted_run
 from app.services.runtime.interrupts import resolve_interrupt
 from app.services.runtime.lifecycle import create_run, request_cancel
 from app.services.runtime.recovery import reconcile_checkpoint
@@ -92,12 +90,11 @@ from app.services.runtime.steps import (
 )
 from app.services.sandbox.lifecycle import SandboxSessionManager
 from app.services.sandbox.workspace import SandboxWorkspaceBackend, SandboxWorkspaceCapability, wrap_run_workspace
-from app.services.sessions.delegation import DelegationToolSource, MapSubagentsToolSource
+from app.services.sessions.delegation import DelegationToolSource
 from app.services.sessions.subagent_tools import (
     AWAIT_SUBAGENTS_TOOL,
     CANCEL_SUBAGENT_TOOL,
     DELEGATE_TO_AGENT_TOOL,
-    MAP_SUBAGENTS_TOOL,
     SEND_MESSAGE_TO_SUBAGENT_TOOL,
 )
 from app.services.tools.bindings import (
@@ -670,7 +667,7 @@ async def test_p1_2_and_p2_8_detach_guards_and_finalize_cancel_deletes_pending_a
     monkeypatch: pytest.MonkeyPatch,
     fake_s3: Any,
 ) -> None:
-    """[P1-2 & P2-8] detach_interrupted_run 拦未决动作、晋升 PENDING 产物并递增 version；finalize_run 取消即作废 PENDING 产物。"""
+    """[P2-8] finalize_run 取消即作废 PENDING 产物（detach_interrupted_run 静默转后台已下线）。"""
     art_settings = ArtifactStorageSettings(s3_bucket="test-p1-2-art", s3_prefix="y-point/artifacts/")
     fake_s3.create_bucket(Bucket=art_settings.s3_bucket)
     settings = AppSettings(artifact=art_settings)
@@ -683,88 +680,7 @@ async def test_p1_2_and_p2_8_detach_guards_and_finalize_cancel_deletes_pending_a
         monkeypatch=monkeypatch,
         sandbox_storage=True,
     ) as env:
-        # 1) detach_interrupted_run 存在未结算动作 -> 必须抛 RunConflictError
-        async with env.sessions.begin() as db:
-            run_d = await create_run(db, 2, input_text="转后台守卫")
-            claimed_d = await claim_run(db, run_d.id, worker_id="w-detach-1", lease_seconds=60)
-            att_d = attempt_from_run(claimed_d)
-            acts_d = await prepare_planned_tool_actions(
-                db,
-                tenant_id=int(claimed_d.tenant_id),
-                run_id=claimed_d.id,
-                committed_step_id="step-detach-1",
-                items=[
-                    PlannedToolActionInput(
-                        step_seq=0,
-                        tool_call_id="tc-d1",
-                        tool_name="write_op",
-                        tool_version="v1",
-                        args_digest="c" * 64,
-                        effect=ToolEffect.WRITE.value,
-                        recovery=RecoveryPolicy.MANUAL.value,
-                    )
-                ],
-            )
-            act_d = acts_d[0]
-            await acquire_action_dispatch(db, act_d.id, attempt=att_d, auth_ref="policy:allowed")
-
-        # 暂存一条 PENDING 生成产物
-        pending_art = await stage_generated_artifact(
-            env.sessions,
-            claimed_d.id,
-            2,
-            claimed_d.lease_token or "",
-            "report.txt",
-            b"pending report",
-            publish_ready=False,
-            replace_pending=True,
-            settings=art_settings,
-        )
-        assert pending_art.state == ArtifactState.PENDING
-
-        async with env.sessions.begin() as db:
-            cur_d = await db.get(AgentRun, claimed_d.id)
-            assert cur_d is not None
-            await transition_run_state(
-                db,
-                cur_d,
-                RunState.INTERRUPTED,
-                now=shanghai_now(naive=True),
-                attempt=att_d,
-                checkpoint_id="cp-detach-1",
-                active_interrupt_kind=InterruptKind.DELEGATION,
-            )
-
-        # 未结算 DISPATCHING 存在 -> detach_interrupted_run 必须拒绝
-        async with env.sessions.begin() as db:
-            with pytest.raises(RunConflictError, match="未结算|未确认"):
-                await detach_interrupted_run(db, claimed_d.id, final_text="已转后台")
-
-        # 结算该动作后 -> detach_interrupted_run 成功、晋升 PENDING 产物为 READY、清空 checkpoint_id 且 version 严格递增
-        async with env.sessions.begin() as db:
-            act_row = await db.get(RunToolAction, act_d.id)
-            assert act_row is not None
-            act_row.state = ToolActionState.SUCCEEDED.value
-            act_row.finished_at = shanghai_now(naive=True)
-            cur_d2 = await db.get(AgentRun, claimed_d.id)
-            assert cur_d2 is not None
-            ver_before = int(cur_d2.version)
-            detached = await detach_interrupted_run(
-                db,
-                claimed_d.id,
-                final_text="已转后台继续",
-                artifact_settings=art_settings,
-            )
-            assert detached.state == RunState.COMPLETED
-            assert detached.checkpoint_id != "cp-detach-1"
-            # transition_run_state (+1) + 清空 checkpoint_id (+1) -> 至少比之前高 2
-            assert int(detached.version) >= ver_before + 2
-
-        async with env.sessions() as db:
-            promoted_art = await db.get(Artifact, pending_art.id)
-            assert promoted_art is not None and promoted_art.state == ArtifactState.READY
-
-        # 2) [P2-8] finalize_run 暂存期间取消胜出 -> 立即将该 Run 的 PENDING 产物置为 DELETED
+        # [P2-8] finalize_run 暂存期间取消胜出 -> 立即将该 Run 的 PENDING 产物置为 DELETED
         async with env.sessions.begin() as db:
             run_c = await create_run(db, 2, input_text="暂存后取消作废产物")
             run_c_id = run_c.id
@@ -1258,28 +1174,24 @@ async def test_p1_7_p1_8_p1_15_read_tool_result_spec_subagent_write_and_read_saf
         assert rtr_spec.recovery == RecoveryPolicy.SAFE
         assert is_tracked_side_effect_tool("read_tool_result", rtr_spec, is_control=False) is False
 
-        # 2) [P1-8] delegate_to_agent / map_subagents / send_message_to_subagent / cancel_subagent 为 WRITE，await_subagents 为 READ
+        # 2) [P1-8] delegate_to_agent / send_message_to_subagent / cancel_subagent 为 WRITE，await_subagents 为 READ
         async with env.sessions() as db:
             model_row = await db.get(ModelCatalog, 1)
             assert model_row is not None
             del_specs = await DelegationToolSource().specs(
                 db, run_ws_row, context=ToolSourceContext(sessions=env.sessions, model=model_row, settings=settings)
             )
-            map_specs = await MapSubagentsToolSource().specs(
-                db, run_ws_row, context=ToolSourceContext(sessions=env.sessions, model=model_row, settings=settings)
-            )
             facts_ws = await resolve_run_policy_facts(db, run_ws_row, settings=settings, skip_agent_access=True)
 
-        by_name = {s.name: s for s in (*del_specs, *map_specs)}
+        by_name = {s.name: s for s in del_specs}
         assert by_name[DELEGATE_TO_AGENT_TOOL].effect == ToolEffect.WRITE
-        assert by_name[MAP_SUBAGENTS_TOOL].effect == ToolEffect.WRITE
         assert by_name[SEND_MESSAGE_TO_SUBAGENT_TOOL].effect == ToolEffect.WRITE
         assert by_name[CANCEL_SUBAGENT_TOOL].effect == ToolEffect.WRITE
         assert by_name[AWAIT_SUBAGENTS_TOOL].effect == ToolEffect.READ
 
-        # 只读档位下 delegate_to_agent / map_subagents / send_message_to_subagent 必须被拒绝
+        # 只读档位下 delegate_to_agent / send_message_to_subagent 必须被拒绝
         ro_facts = replace(facts_ws, scope_access_tier=ToolApprovalMode.READ_ONLY.value)
-        for write_name in (DELEGATE_TO_AGENT_TOOL, MAP_SUBAGENTS_TOOL, SEND_MESSAGE_TO_SUBAGENT_TOOL):
+        for write_name in (DELEGATE_TO_AGENT_TOOL, SEND_MESSAGE_TO_SUBAGENT_TOOL):
             dec = compose_tool_authorization(by_name[write_name].definition, principal=ro_facts.principal, facts=ro_facts)
             assert dec.is_denied, f"READ_ONLY 档位下 {write_name} 未被拒绝"
 

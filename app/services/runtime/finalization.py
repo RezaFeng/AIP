@@ -6,7 +6,6 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
 from types import EllipsisType
 from typing import Any
 
@@ -66,7 +65,6 @@ from app.services.runtime.attempts import (
     flush_post_commit_signals,
     notify_run_event,
     pop_post_commit_signals,
-    queue_run_notification,
     transition_run_state,
 )
 from app.services.runtime.contracts import (
@@ -268,74 +266,6 @@ async def _discard_pending_run_artifacts(
         .execution_options(synchronize_session=False)
     )
     return int(res.rowcount or 0)
-
-
-async def detach_interrupted_run(
-    db: AsyncSession,
-    run_id: str,
-    *,
-    final_text: str,
-    now: datetime | None = None,
-    artifact_settings: ArtifactStorageSettings | None = None,
-) -> AgentRun:
-    """将处于 INTERRUPTED（等待子代理）的主运行平滑收尾为 COMPLETED 并释放 active_thread_id，不提交未闭合检查点。"""
-    if not final_text.strip() or len(final_text) > 262144:
-        raise ValueError("交接回复为空或超过长度限制")
-    run = await db.get(AgentRun, run_id)
-    if run is None:
-        raise RunNotFoundError("运行不存在")
-    if run.state != RunState.INTERRUPTED:
-        raise RunConflictError("仅允许对等待中断中的运行执行转后台收尾")
-    non_settled_actions = await list_run_non_settled_actions(
-        db,
-        tenant_id=int(run.tenant_id),
-        run_id=run_id,
-    )
-    if non_settled_actions:
-        raise RunConflictError("存在未结算或未确认的工具操作记录，拒绝转后台完成运行")
-    completed_at = now or shanghai_now(naive=True)
-    completed = await transition_run_state(
-        db,
-        run,
-        RunState.COMPLETED,
-        now=completed_at,
-        notify_listeners=False,
-    )
-    promoted_via_hook = False
-    for hook in iter_run_completion_hooks():
-        await hook(db, completed, completed_at, artifact_settings=artifact_settings)
-        if hook is artifact_store.promote_pending_run_artifacts:
-            promoted_via_hook = True
-    if not promoted_via_hook:
-        await artifact_store.promote_pending_run_artifacts(
-            db,
-            completed,
-            completed_at,
-            artifact_settings=artifact_settings,
-        )
-    # 显式清空 checkpoint_id 且递增 version（不写入 committed_checkpoint_id，由下一轮主运行 reconcile_checkpoint 愈合未闭合工具磁带）
-    current_version = 0 if completed.version is None else int(completed.version)
-    clear_res = await db.execute(
-        update(AgentRun)
-        .where(
-            AgentRun.id == completed.id,
-            AgentRun.tenant_id == int(completed.tenant_id),
-            AgentRun.version == current_version,
-        )
-        .values(checkpoint_id=None, version=current_version + 1)
-        .execution_options(synchronize_session=False)
-    )
-    if clear_res.rowcount != 1:
-        raise RunConflictError("运行版本已变更，拒绝清空转后台检查点指针")
-    completed.checkpoint_id = None
-    completed.version = current_version + 1
-    db.add(AgentRunMessage(run_id=run_id, owner_id=completed.owner_id, role=MessageRole.ASSISTANT, content=final_text))
-    await db.flush()
-    await _append_delivery(db, completed, final_text)
-    for listener in iter_run_state_listeners():
-        await listener(db, completed, RunState.COMPLETED, completed_at)
-    queue_run_notification(db, completed.id, terminal=True)
-    return completed
 
 
 async def fail_run(

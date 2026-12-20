@@ -36,11 +36,9 @@ from app.services.runtime.finalization import complete_run
 from app.services.runtime.lifecycle import acknowledge_cancel, attempt_from_run
 from app.services.sessions.delegation import (
     DelegationToolSource,
-    MapSubagentsToolSource,
     compute_run_delegation_depth,
     get_max_parallel_subagents,
     make_delegation_tool,
-    make_map_subagents_tool,
     make_send_message_to_subagent_tool,
     register_delegation_plugins,
     set_max_parallel_subagents,
@@ -50,7 +48,6 @@ from app.services.sessions.service import cancel_agent_session_runs, cancel_sess
 from app.services.sessions.workspace_tasks import (
     WorkspaceTaskToolSource,
     _make_dispatch_workspace_task_tool,
-    count_legacy_workspace_task_deliveries,
     get_space_workspace_adapter,
     on_workspace_task_run_state_changed,
     register_space_workspace_adapter,
@@ -286,12 +283,11 @@ async def test_delegation_specs_principal_and_cancel_effect_and_deferred_receipt
             facts = await resolve_run_policy_facts(db, parent)
             src_ctx = ToolSourceContext(sessions=env.sessions, model=model, policy_facts=facts)
             del_specs = list(await DelegationToolSource().specs(db, parent, context=src_ctx))
-            map_specs = list(await MapSubagentsToolSource().specs(db, parent, context=src_ctx))
 
-        by_name = {s.name: s for s in (*del_specs, *map_specs)}
+        by_name = {s.name: s for s in del_specs}
         assert by_name["cancel_subagent"].effect == ToolEffect.WRITE
         assert by_name["delegate_to_agent"].effect == ToolEffect.READ
-        for tool_name in ("delegate_to_agent", "await_subagents", "send_message_to_subagent", "cancel_subagent", "map_subagents"):
+        for tool_name in ("delegate_to_agent", "await_subagents", "send_message_to_subagent", "cancel_subagent"):
             assert by_name[tool_name].decision.is_allowed
 
         # 验证 run 与 policy_facts 确实透传至 build_tool_spec：当 policy_facts 拒绝执行时，全部委派工具决策均收敛为 DENY
@@ -346,21 +342,6 @@ async def test_delegation_specs_principal_and_cancel_effect_and_deferred_receipt
         followup_ids = spy_rt_2.recorded_receipts[0]["child_run_ids"]
         assert len(followup_ids) == 1
         assert (exc_send.value.metadata or {}).get("side_effect_receipt", {}).get("child_run_ids") == followup_ids
-
-        # 3) map_subagents 抛 CallDeferred 前登记全部批次 child_run_ids 回执
-        spy_rt_3 = _SpyRuntime(tool_call_id="tc-map-sync")
-        ctx_3 = ToolContext(sessions=env.sessions, run_id=run_id, owner_id=2, lease_token=lease, runtime=spy_rt_3)
-        map_tool = make_map_subagents_tool(ctx_3, allowed_agent_ids=frozenset(), allow_ad_hoc=True)
-        with pytest.raises(CallDeferred) as exc_map:
-            await invoke_tool(
-                map_tool,
-                ctx_3,
-                {"items": ["a", "b"], "instruction_template": "handle {item}"},
-            )
-        assert len(spy_rt_3.recorded_receipts) == 1
-        map_ids = spy_rt_3.recorded_receipts[0]["child_run_ids"]
-        assert len(map_ids) == 2
-        assert (exc_map.value.metadata or {}).get("side_effect_receipt", {}).get("child_run_ids") == map_ids
 
 
 @pytest.mark.slow
@@ -784,12 +765,8 @@ async def test_p1_02_dispatch_workspace_task_aborts_after_session_cancel_no_epoc
 
 @pytest.mark.slow
 @pytest.mark.anyio
-async def test_p1_04_legacy_workspace_task_delivery_compat_and_drain_query(tmp_path: Path) -> None:
-    """P1-04 & Std-3 回归：升级前在途工作区任务（ws_task_notify:<origin_sid>:<uid> 且 delivery_target_session_id IS NULL）：
-    1) count_legacy_workspace_task_deliveries(db) 准确统计未终态存量；
-    2) 未取消会话在任务完成后收件箱恰好收到 1 条通知，重入不重复；完成后存量归零；
-    3) 发起会话已取消（cancel_epoch=1 > run.cancel_epoch=0）时收件箱为 0，绝不复活。
-    """
+async def test_p1_04_legacy_workspace_task_delivery_compat_removed_fail_closed(tmp_path: Path) -> None:
+    """P1-04 减法回归：历史 ws_task_notify: 兼容已下线，缺失 delivery_target_session_id 的在途运行绝不触发跨会话通知投递。"""
     register_delegation_plugins()
     register_workspace_task_plugins()
 
@@ -797,7 +774,7 @@ async def test_p1_04_legacy_workspace_task_delivery_compat_and_drain_query(tmp_p
         client = env.client
         headers = env.auth("sup-owner")
 
-        proj_id = (await client.post("/api/v2/projects", headers=headers, json={"name": "P1-04旧格式兼容项目"})).json()["id"]
+        proj_id = (await client.post("/api/v2/projects", headers=headers, json={"name": "P1-04旧格式下线项目"})).json()["id"]
         origin_sid = (
             await client.post(
                 "/api/v2/sessions",
@@ -818,7 +795,6 @@ async def test_p1_04_legacy_workspace_task_delivery_compat_and_drain_query(tmp_p
             assert main_claimed.lease_token is not None
             lease = main_claimed.lease_token
 
-        # 通过真实派发工具创建两个后台任务，随后将数据库记录还原为升级前旧格式（ws_task_notify:<sid>:<uid> + delivery_target_session_id=None）
         ctx_a = ToolContext(
             sessions=env.sessions,
             run_id=main_run_id,
@@ -835,48 +811,25 @@ async def test_p1_04_legacy_workspace_task_delivery_compat_and_drain_query(tmp_p
         )
         run_a_id = res_a["run_id"]
 
-        ctx_b = ToolContext(
-            sessions=env.sessions,
-            run_id=main_run_id,
-            owner_id=2,
-            lease_token=lease,
-            runtime=ToolExecutionRuntime(action_id="act-legacy-b", tool_call_id="tc-lb"),
-        )
-        res_b = json.loads(
-            await invoke_tool(
-                _make_dispatch_workspace_task_tool(ctx_b),
-                ctx_b,
-                {"prompt": "旧格式在途任务B", "topic_title": "旧任务B", "notify_on_complete": True},
-            )
-        )
-        run_b_id = res_b["run_id"]
-
         async with env.sessions.begin() as db:
-            for rid, suffix in ((run_a_id, "uidA"), (run_b_id, "uidB")):
-                await db.execute(
-                    update(AgentRun)
-                    .where(AgentRun.id == rid)
-                    .values(
-                        delivery_target_session_id=None,
-                        request_key=f"ws_task_notify:{origin_sid}:{suffix}",
-                        cancel_epoch=0,
-                    )
+            await db.execute(
+                update(AgentRun)
+                .where(AgentRun.id == run_a_id)
+                .values(
+                    delivery_target_session_id=None,
+                    request_key=f"ws_task_notify:{origin_sid}:uidA",
+                    cancel_epoch=0,
                 )
-                await db.execute(
-                    update(AgentRunEvent)
-                    .where(AgentRunEvent.run_id == rid, AgentRunEvent.sequence == 1)
-                    .values(details=None)
-                )
+            )
+            await db.execute(
+                update(AgentRunEvent)
+                .where(AgentRunEvent.run_id == run_a_id, AgentRunEvent.sequence == 1)
+                .values(details=None)
+            )
 
-        # 巡检查询应发现 2 条升级前在途旧格式工作区任务
-        async with env.sessions() as db:
-            assert await count_legacy_workspace_task_deliveries(db) == 2
-
-        # 1) 未取消会话：任务 A 完成 -> 恰好 1 条收件箱事件，重入监听不重复
         async with env.sessions.begin() as db:
             ra = await claim_run(db, run_a_id, worker_id="w-p1-04-a")
             await complete_run(db, run_a_id, attempt_from_run(ra), final_text="旧格式任务A完成成果")
-            # 模拟重入回调
             ra_done = await db.get(AgentRun, run_a_id)
             assert ra_done is not None
             await on_workspace_task_run_state_changed(db, ra_done, RunState.COMPLETED, ra_done.finished_at or ra_done.create_time)
@@ -893,29 +846,4 @@ async def test_p1_04_legacy_workspace_task_delivery_compat_and_drain_query(tmp_p
                     )
                 ).all()
             )
-            assert len(events_a) == 1
-            assert events_a[0].source_kind == INBOX_SOURCE_WORKSPACE_TASK_TERMINAL
-            assert events_a[0].payload["answer"] == "旧格式任务A完成成果"
-            assert events_a[0].payload["truncated"] is False
-            assert await count_legacy_workspace_task_deliveries(db) == 1
-
-        # 2) 已取消会话（cancel_epoch=1）：任务 B 完成 -> 收件箱 0 条不复活，且存量排空归零
-        async with env.sessions.begin() as db:
-            await db.execute(update(AgentSession).where(AgentSession.id == origin_sid).values(cancel_epoch=1))
-            rb = await claim_run(db, run_b_id, worker_id="w-p1-04-b")
-            await complete_run(db, run_b_id, attempt_from_run(rb), final_text="已取消会话绝不复活")
-
-        async with env.sessions() as db:
-            events_b = list(
-                (
-                    await db.scalars(
-                        select(SessionInboxEvent).where(
-                            SessionInboxEvent.session_id == origin_sid,
-                            SessionInboxEvent.source_run_id == run_b_id,
-                            SessionInboxEvent.is_deleted == 0,
-                        )
-                    )
-                ).all()
-            )
-            assert events_b == []
-            assert await count_legacy_workspace_task_deliveries(db) == 0
+            assert events_a == []

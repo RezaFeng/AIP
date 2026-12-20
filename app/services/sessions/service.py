@@ -1,16 +1,15 @@
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
-from pydantic_ai.messages import ModelMessage, ModelResponse
+from pydantic_ai.messages import ModelResponse
 from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.context_budget import ContextFragment, ContextLayer, DEFAULT_CONTEXT_WINDOW, estimate_tokens
 from app.core.custom_exception import CustomException
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.artifact import ArtifactVisibility
@@ -35,10 +34,7 @@ from app.schemas.agent_session import (
 from app.schemas.blackboard import build_topic_digest_payload
 from app.schemas.task_list import (
     get_session_task_record,
-    mark_session_active_task_cancelled,
-    merge_session_task_ledger,
     rebuild_session_task_ledger_from_runs,
-    render_task_ledger_l2_anchor,
 )
 from app.services.agents.service import (
     agent_requires_tools,
@@ -69,10 +65,7 @@ from app.services.runtime.contracts import (
     evaluate_run_access,
     register_checkpoint_pointer_store,
     register_run_completion_hook,
-    register_run_state_listener,
     register_session_supervision_cancel_hook,
-    register_task_ledger_sync_hook,
-    register_wire_request_enricher,
 )
 from app.services.runtime.lifecycle import (
     TERMINAL_STATES,
@@ -639,109 +632,26 @@ async def _personal_session_run_completion_hook(
     await db.flush()
 
 
-async def _sync_session_task_ledger_hook(
-    db: AsyncSession,
-    run_id: str,
-    snapshot: Mapping[str, Any],
-) -> None:
-    """将主运行 AgentRun.task_list 实时归并到会话级 v2 多目标任务档案 AgentSession.task_ledger_json。"""
-    run = await db.get(AgentRun, run_id)
-    if run is None or run.session_id is None or run.parent_run_id is not None or run.is_deleted != 0:
-        return
-    session = await db.scalar(
-        select(AgentSession).where(
-            AgentSession.id == run.session_id,
-            AgentSession.is_deleted == 0,
-        )
-    )
-    if session is None:
-        return
-    terminal_state = run.state if run.state in TERMINAL_STATES else None
-    merged = merge_session_task_ledger(
-        session.task_ledger_json if isinstance(session.task_ledger_json, Mapping) else None,
-        snapshot,
-        run_state=terminal_state,
-        run_id=run.id,
-    )
-    if merged is not None:
-        session.task_ledger_json = merged
-        await db.flush()
-
-
-async def _reconcile_session_task_ledger_on_run_state(
-    db: AsyncSession,
-    run: AgentRun,
-    state: str,
-    now: datetime,
-) -> None:
-    """主运行进入 CANCELLED 终态且未携带 task_list 时，兜底将会话当前活跃任务标为 cancelled 并清空 active_task_id。"""
-    del now
-    if run.parent_run_id is not None or run.session_id is None or run.is_deleted != 0:
-        return
-    if state != RunState.CANCELLED.value and state != RunState.CANCELLED:
-        return
-    if isinstance(run.task_list, dict):
-        return
-    # 从未启动执行的排队追问取消（或同会话仍有其他在途主运行）绝不得将正在进行的会话活跃任务误标为 cancelled
-    if (
-        run.started_at is None
-        and run.checkpoint_id is None
-        and int(run.lease_epoch or 0) == 0
-        and int(run.recovery_attempt or 0) == 0
-        and run.handoff_from_run_id is None
-    ):
-        return
-    has_other_active_main = (
-        await db.scalar(
-            select(AgentRun.id)
-            .where(
-                AgentRun.session_id == run.session_id,
-                AgentRun.parent_run_id.is_(None),
-                AgentRun.id != run.id,
-                AgentRun.is_deleted == 0,
-                AgentRun.state.not_in(TERMINAL_STATES),
-            )
-            .limit(1)
-        )
-    ) is not None
-    if has_other_active_main:
-        return
-    session = await db.scalar(
-        select(AgentSession).where(
-            AgentSession.id == run.session_id,
-            AgentSession.is_deleted == 0,
-        )
-    )
-    if session is None or not isinstance(session.task_ledger_json, Mapping):
-        return
-    updated = mark_session_active_task_cancelled(session.task_ledger_json)
-    if updated != session.task_ledger_json:
-        session.task_ledger_json = updated
-        await db.flush()
-
-
 async def load_session_task_archive_record(
     db: AsyncSession,
     session_id: str,
     task_id: str,
 ) -> dict[str, Any] | None:
-    """按 task_id 读取会话多目标任务档案记录；若账本尚未涵盖则从历史主运行 AgentRun.task_list 确定性重建回退。"""
+    """按 task_id 直接从历史主运行 AgentRun.task_list 确定性重建查询（不再读写会话级 task_ledger_json）。"""
     cleaned_sid = (session_id or "").strip()
     cleaned_tid = (task_id or "").strip()
     if not cleaned_sid or not cleaned_tid:
         return None
-    session = await db.scalar(
-        select(AgentSession).where(
-            AgentSession.id == cleaned_sid,
-            AgentSession.is_deleted == 0,
+    session_exists = (
+        await db.scalar(
+            select(AgentSession.id).where(
+                AgentSession.id == cleaned_sid,
+                AgentSession.is_deleted == 0,
+            )
         )
-    )
-    if session is None:
+    ) is not None
+    if not session_exists:
         return None
-    if isinstance(session.task_ledger_json, Mapping):
-        found = get_session_task_record(session.task_ledger_json, cleaned_tid)
-        if found is not None:
-            return found
     prior_runs = list(
         (
             await db.scalars(
@@ -761,61 +671,14 @@ async def load_session_task_archive_record(
     return get_session_task_record(rebuilt, cleaned_tid)
 
 
-class _SessionTaskLedgerWireEnricher:
-    """以 L2 锚点向出站模型请求注入独立于消息历史的持久化任务进度档案（跨多轮 L3 压缩保持目标与进度不丢失）。"""
-
-    async def provide_fragments(
-        self,
-        run: AgentRun,
-        messages: Sequence[ModelMessage],
-        *,
-        context_window: int | None,
-    ) -> list[ContextFragment]:
-        del messages
-        if not isinstance(run.task_list, Mapping):
-            return []
-        effective_window = (
-            int(context_window)
-            if context_window is not None and int(context_window) > 0
-            else DEFAULT_CONTEXT_WINDOW
-        )
-        anchor_budget = min(768, max(160, int(effective_window * 0.12)))
-        rendered = render_task_ledger_l2_anchor(run.task_list, max_tokens=anchor_budget)
-        if not rendered:
-            return []
-        rev = int(run.task_list.get("revision") or 1)
-        scope_id = run.session_id or run.id
-        return [
-            ContextFragment(
-                fragment_id=f"task_ledger:{scope_id}",
-                layer=ContextLayer.L2,
-                source_type="task_ledger",
-                content=rendered,
-                visibility_scope=f"tenant:{int(run.tenant_id)}",
-                source_version=f"r{rev}",
-                estimated_tokens=estimate_tokens(rendered),
-                source_id=str(scope_id),
-                label="持久化任务进度档案",
-                header="以下是当前任务独立持久化的目标、约束、计划进度、关键决策与证据档案（L2 状态锚点，供续跑对齐）：",
-                metadata={"run_id": run.id, "revision": rev},
-            )
-        ]
-
-
-_SESSION_TASK_LEDGER_WIRE_ENRICHER = _SessionTaskLedgerWireEnricher()
-
-
 def register_session_plugins() -> None:
     register_checkpoint_pointer_store(SESSION_PLUGIN_NAME, _SessionCheckpointPointerStore())
     register_approval_policy_store(SESSION_PLUGIN_NAME, _SessionApprovalPolicyStore())
     register_project_counts_provider(SESSION_PLUGIN_NAME, _count_project_sessions)
     register_project_delete_listener(SESSION_PLUGIN_NAME, _on_project_deleted)
     register_run_completion_hook(SESSION_PLUGIN_NAME, _personal_session_run_completion_hook)
-    register_run_state_listener(SESSION_PLUGIN_NAME, _reconcile_session_task_ledger_on_run_state)
     register_session_supervision_cancel_hook(SESSION_PLUGIN_NAME, cancel_session_supervision_tree_by_id)
-    register_task_ledger_sync_hook(SESSION_PLUGIN_NAME, _sync_session_task_ledger_hook)
     register_session_task_archive_loader(load_session_task_archive_record)
-    register_wire_request_enricher(SESSION_PLUGIN_NAME, _SESSION_TASK_LEDGER_WIRE_ENRICHER)
 
 
 def session_model_conflict(reason: SessionModelReason, detail: str, *, version: int | None = None) -> CustomException:
@@ -882,9 +745,7 @@ async def ensure_main_thread_idle(
 
     并发边界说明：
     1. 若会话存在正在运行的 shared 共享可写工作区子代理，拒绝主运行启动以避免共享 /workspace 写竞争；
-    2. 当 allow_detachable_delegation=True 且唯一活动主运行处于 INTERRUPTED（等待 DELEGATION 中断）时放行，
-       由写事务内的 detach_delegation_for_new_main_run 在 advisory lock 下原子将其子代理升级为 background 并收尾旧主运行；
-    3. 其余活动主运行（RUNNING/QUEUED/等待人工审批或提问）一律返回 409 BUSY。
+    2. 任何活动主运行（RUNNING/QUEUED/INTERRUPTED）一律返回 409 BUSY（会话发消息接口统一按 FIFO 排队）。
     """
     active_shared_child = await db.scalar(
         select(AgentRun.id)
@@ -1409,8 +1270,6 @@ async def cancel_session_supervision_tree(
     locked_session.cancel_epoch = int(locked_session.cancel_epoch or 0) + 1
     locked_session.cancelled_at = current_time
     locked_session.version = int(locked_session.version or 1) + 1
-    if isinstance(locked_session.task_ledger_json, Mapping):
-        locked_session.task_ledger_json = mark_session_active_task_cancelled(locked_session.task_ledger_json)
     await db.flush()
 
     inbox_res = await db.execute(
@@ -1882,10 +1741,6 @@ async def rewind_agent_session(
         seed_snap = await load_latest_thread_snapshot(db, session.thread_id, node_names=("seed",))
         restored_checkpoint_id = seed_snap.id if seed_snap is not None else None
 
-    rebuilt_ledger = rebuild_session_task_ledger_from_runs(
-        [(item.id, item.task_list if isinstance(item.task_list, dict) else None, item.state) for item in kept_root_runs]
-    )
-
     result = await db.execute(
         update(AgentSession)
         .where(
@@ -1898,7 +1753,7 @@ async def rewind_agent_session(
             committed_checkpoint_id=restored_checkpoint_id,
             last_reply_preview=None,
             topic_digest_json=None,
-            task_ledger_json=rebuilt_ledger,
+            task_ledger_json=None,
             version=AgentSession.version + 1,
         )
         .execution_options(synchronize_session=False)

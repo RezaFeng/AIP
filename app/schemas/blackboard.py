@@ -549,3 +549,143 @@ def max_blackboard_timestamp(candidates: Sequence[datetime | None], *, fallback:
     if not valid:
         return fallback
     return max(valid, key=blackboard_timestamp_seconds)
+
+
+def build_blackboard_task_item(
+    *,
+    run_id: str,
+    session_id: str | None,
+    thread_id: str,
+    relation: BlackboardTaskRelation,
+    agent_id: int | None,
+    actor_name: str,
+    title: str,
+    state: RunState | str,
+    execution_phase: str | None,
+    interrupt_kind: InterruptKind | str | None,
+    progress_summary: str = "",
+    pending_sync: bool = False,
+    updated_at: datetime,
+) -> BlackboardTaskItemOut:
+    """统一组装单个黑板协同任务态势条目（个人会话、项目工作区与协作空间共用）。"""
+    safe_intr = safe_interrupt_kind(interrupt_kind)
+    status_kind, status_label = classify_blackboard_task_status(state, execution_phase, safe_intr)
+    return BlackboardTaskItemOut(
+        run_id=run_id,
+        session_id=session_id,
+        thread_id=thread_id,
+        relation=relation,
+        agent_id=agent_id,
+        actor_name=actor_name,
+        title=title[:128],
+        state=RunState(state),
+        execution_phase=execution_phase or RunExecutionPhase.QUEUED.value,
+        interrupt_kind=safe_intr,
+        status_kind=status_kind,
+        status_label=status_label,
+        progress_summary=progress_summary,
+        pending_sync=pending_sync,
+        updated_at=updated_at,
+    )
+
+
+def build_blackboard_topic_item(
+    *,
+    session_id: str,
+    title: str,
+    agent_id: int | None,
+    actor_name: str,
+    active_run_state: RunState | str | None = None,
+    active_run_phase: str | None = None,
+    active_run_interrupt_kind: InterruptKind | str | None = None,
+    extra_queued: int = 0,
+    progress_summary: str = "",
+    topic_digest_raw: dict[str, Any] | None = None,
+    fallback_preview: str | None = None,
+    fallback_conclusion: str = "",
+    updated_at: datetime,
+) -> BlackboardRelatedTopicOut:
+    """统一组装单个黑板关联开放话题条目（消除 sessions/blackboard 与 spaces/blackboard 重复投影）。"""
+    if active_run_state is not None:
+        safe_intr = safe_interrupt_kind(active_run_interrupt_kind)
+        busy_state, status_label = classify_blackboard_task_status(active_run_state, active_run_phase, safe_intr)
+        if extra_queued > 0:
+            status_label = f"{status_label}（+{extra_queued}排队）"
+    else:
+        busy_state, status_label = "idle", "空闲"
+        progress_summary = ""
+    digest = normalize_topic_digest(
+        topic_digest_raw,
+        fallback_preview=fallback_preview,
+        fallback_updated_at=updated_at,
+    )
+    goal = digest.goal if digest is not None else ""
+    conclusion = digest.latest_conclusion if digest is not None else fallback_conclusion
+    return BlackboardRelatedTopicOut(
+        session_id=session_id,
+        title=title,
+        agent_id=agent_id,
+        actor_name=actor_name,
+        busy_state=busy_state,
+        status_label=status_label,
+        goal=goal,
+        latest_conclusion=conclusion,
+        progress_summary=progress_summary,
+        updated_at=updated_at,
+    )
+
+
+def finalize_blackboard_snapshot(
+    *,
+    scope_kind: BlackboardScopeKind,
+    session_id: str | None = None,
+    project_id: str | None = None,
+    project_name: str | None = None,
+    space_id: str | None = None,
+    space_title: str | None = None,
+    timestamp_candidates: Sequence[datetime | None],
+    fallback_updated_at: datetime,
+    active_tasks: list[BlackboardTaskItemOut],
+    pending_inbox_count: int = 0,
+    pending_signals: list[BlackboardSignalItemOut] | None = None,
+    related_topics: list[BlackboardRelatedTopicOut],
+    topics_overflow_count: int = 0,
+    shared_files: list[BlackboardSharedFileOut],
+    files_overflow_count: int = 0,
+) -> BlackboardSnapshotOut:
+    """统一组装 BlackboardSnapshotOut 并派生内容指纹与注入用 Markdown 原文（唯一组装内核）。"""
+    draft = BlackboardSnapshotOut(
+        scope_kind=scope_kind,
+        session_id=session_id,
+        project_id=project_id,
+        project_name=project_name,
+        space_id=space_id,
+        space_title=space_title,
+        fingerprint="",
+        updated_at=max_blackboard_timestamp(
+            [
+                *timestamp_candidates,
+                *(t.updated_at for t in active_tasks),
+                *(s.created_at for s in (pending_signals or ())),
+                *(rt.updated_at for rt in related_topics),
+                *(sf.updated_at for sf in shared_files),
+            ],
+            fallback=fallback_updated_at,
+        ),
+        topic_digest=None,
+        active_tasks=active_tasks,
+        pending_inbox_count=pending_inbox_count,
+        pending_signals=list(pending_signals or ()),
+        related_topics=related_topics,
+        topics_overflow_count=topics_overflow_count,
+        shared_files=shared_files,
+        files_overflow_count=files_overflow_count,
+        rendered_prompt="",
+    )
+    rendered_prompt = render_blackboard_prompt_markdown(draft)
+    return draft.model_copy(
+        update={
+            "fingerprint": compute_blackboard_fingerprint(draft),
+            "rendered_prompt": rendered_prompt,
+        }
+    )

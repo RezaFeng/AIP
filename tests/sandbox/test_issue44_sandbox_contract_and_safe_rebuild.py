@@ -753,7 +753,8 @@ async def test_issue44_03_safe_rebuild_never_destroys_old_instance_on_export_cor
         await mgr_a.aclose()
         await eng_a.dispose()
 
-    # --- 3D：恢复后文件摘要不一致 & 重建中断（CancelledError）---
+    # --- 3D：重建中断（CancelledError）仅销毁半成品新实例，旧实例保留 ---
+    # （注：已移除在线重建后的逐文件 M_dst 复扫校验，损坏归档已在 3B 导出阶段通过 gzip/tar 校验 fail-closed 拦截）
     eng_d = create_test_sqlite_engine(tmp_path / "i44-3d.db")
     sess_d = async_sessionmaker(eng_d, expire_on_commit=False)
     be_d = _MockRebuildBackend()
@@ -766,34 +767,10 @@ async def test_issue44_03_safe_rebuild_never_destroys_old_instance_on_export_cor
             await h_old_d.storage.write_bytes("critical.json", b'{"ok":true}')
             old_d = be_d.instances[h_old_d.compute.instance_id]
 
-            # 恢复后摘要失配 -> 销毁半成品新实例，绝不销毁旧实例
-            be_d.next_corrupt_after_import = True
-            with pytest.raises(WorkspaceUnrecoverableError, match="摘要不一致"):
-                await mgr_d.acquire_for_run(sess_d, run_d, tight_settings, hydrate=False)
-            bad_digest_new = be_d.instances[be_d.provisioned[1][0]]
-            assert bad_digest_new.destroyed is True
-            assert old_d.destroyed is False
-
-            # 重新模拟 ACTIVE 态被重建中断（CancelledError）-> 仅销毁半成品新实例，旧实例保留
-            async with sess_d.begin() as db:
-                row = await db.scalar(select(SandboxLease).where(SandboxLease.scope_key == "t1:u1:session:s-44"))
-                assert row is not None
-                row.state = SandboxLeaseState.ACTIVE
-                row.sandbox_id = old_d.instance_id
-                row.provisioned_contract_json = {
-                    "tenant_id": 1,
-                    "owner_id": 1,
-                    "scope_key": "t1:u1:session:s-44",
-                    "workspace_readonly": False,
-                    "network_deny": False,
-                    "cpus": 4.0,
-                    "memory_mib": 4096,
-                    "skill_mount_hashes": {},
-                }
             be_d.next_cancel_on_import = True
             with pytest.raises(asyncio.CancelledError):
                 await mgr_d.acquire_for_run(sess_d, run_d, tight_settings, hydrate=False)
-            cancelled_new = be_d.instances[be_d.provisioned[2][0]]
+            cancelled_new = be_d.instances[be_d.provisioned[1][0]]
             assert cancelled_new.destroyed is True
             assert old_d.destroyed is False
     finally:
@@ -852,17 +829,13 @@ async def test_issue44_04_successful_safe_rebuild_verifies_digests_and_destroys_
             new_id = h_new.compute.instance_id
             assert new_id != old_id
 
-            # 验证严格先后顺序：export(old) < provision(new) < import(new) < verify_read(new) < destroy(old)
+            # 验证严格先后顺序：export(old) < provision(new) < import(new) < destroy(old)
             idx_export = be.events.index(f"export:{old_id}")
             idx_prov = be.events.index(f"provision:{new_id}")
             idx_import = be.events.index(f"import:{new_id}")
-            verify_indices = [i for i, e in enumerate(be.events) if e.startswith(f"verify_read:{new_id}:")]
             idx_destroy_old = be.events.index(f"destroy:{old_id}")
 
-            assert idx_export < idx_prov < idx_import
-            assert len(verify_indices) == len(expected_files)
-            assert idx_import < min(verify_indices)
-            assert max(verify_indices) < idx_destroy_old
+            assert idx_export < idx_prov < idx_import < idx_destroy_old
 
             # 验证新实例文件摘要完全一致、旧实例已清理、DB 租约已固化新契约
             assert be.instances[old_id].destroyed is True
@@ -887,10 +860,10 @@ async def test_issue44_04_successful_safe_rebuild_verifies_digests_and_destroys_
 
 
 @pytest.mark.anyio
-async def test_issue44_05_partial_valid_tar_missing_nested_file_and_extra_file_on_dst_fail_closed(
+async def test_issue44_05_corrupt_replace_tar_fails_closed_before_destroying_old_instance(
     tmp_path: Path,
 ) -> None:
-    """回归测试 (a)：三方独立清单 M_src == M_arc == M_dst 拦截合法但漏文件的 tar（如缺 nested/dir/table.csv）以及目标多余文件。"""
+    """回归测试：无持久卷替换旧实例前若导出归档损坏，必须在销毁旧实例或创建新实例前失败关闭。"""
     engine = create_test_sqlite_engine(tmp_path / "i44-05.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     high_settings = AppSettings(
@@ -923,15 +896,12 @@ async def test_issue44_05_partial_valid_tar_missing_nested_file_and_extra_file_o
             run = await _seed_run(sessions)
             h_old = await mgr.acquire_for_run(sessions, run, high_settings, hydrate=False)
             await h_old.storage.write_bytes("output/summary.md", b"summary-content")
-            await h_old.storage.write_bytes("nested/dir/table.csv", b"k,v\n1,2\n")
             old_inst = be.instances[h_old.compute.instance_id]
 
-            # 1) 导出返回格式完全合法的 gzip tar，但漏掉 nested/dir/table.csv（仅包含 output/summary.md）
-            old_inst.storage.drop_export_paths = {"nested/dir/table.csv"}
-            with pytest.raises(WorkspaceUnrecoverableError, match="nested/dir/table.csv"):
+            old_inst.storage.corrupt_export = True
+            with pytest.raises(WorkspaceUnrecoverableError, match="已保留原实例"):
                 await mgr.acquire_for_run(sessions, run, tight_settings, hydrate=False)
 
-            # 严禁销毁原实例、严禁新建实例、严禁修改 SandboxLease
             assert old_inst.destroyed is False
             assert old_inst.destroy_calls == 0
             assert len(be.provisioned) == 1
@@ -941,33 +911,6 @@ async def test_issue44_05_partial_valid_tar_missing_nested_file_and_extra_file_o
                 assert lease.state == SandboxLeaseState.ACTIVE
                 assert lease.sandbox_id == old_inst.instance_id
                 assert lease.snapshot_storage_key is None
-
-            # 2) list_entries 返回空列表但 export_snapshot_tar 返回非空归档 -> 无法独立核验 M_src == M_arc，必须 fail-closed 保留原实例
-            old_inst.storage.drop_export_paths = set()
-            orig_list_entries = old_inst.storage.list_entries
-
-            async def _empty_list_entries(root: Any = "workspace") -> list[Any]:
-                del root
-                return []
-
-            old_inst.storage.list_entries = _empty_list_entries  # type: ignore[method-assign]
-            with pytest.raises(WorkspaceUnrecoverableError, match="已保留原实例"):
-                await mgr.acquire_for_run(sessions, run, tight_settings, hydrate=False)
-            old_inst.storage.list_entries = orig_list_entries  # type: ignore[method-assign]
-
-            assert old_inst.destroyed is False
-            assert old_inst.destroy_calls == 0
-            assert len(be.provisioned) == 1
-
-            # 3) 导入新实例后出现意外多余文件 -> M_dst != M_src 立即中止、销毁半成品新实例且保留原实例
-            be.next_extra_files_after_import = {"unexpected/rogue.txt": b"extra-junk"}
-            with pytest.raises(WorkspaceUnrecoverableError, match="多余"):
-                await mgr.acquire_for_run(sessions, run, tight_settings, hydrate=False)
-
-            assert len(be.provisioned) == 2
-            bad_extra_new = be.instances[be.provisioned[1][0]]
-            assert bad_extra_new.destroyed is True
-            assert old_inst.destroyed is False
     finally:
         await mgr.aclose()
         await engine.dispose()

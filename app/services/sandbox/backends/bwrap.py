@@ -39,7 +39,7 @@ from app.services.sandbox.mounts import (
     validate_mount_plan_against_capabilities,
     validate_sandbox_relpath,
 )
-from app.services.sandbox.storage import LocalWorkspaceStorageAdapter, WorkspacePathLockRegistry
+from app.services.sandbox.storage import LocalPosixWorkspaceStorage, WorkspacePathLockRegistry
 
 
 _BASE_BWRAP_FLAGS = (
@@ -613,8 +613,8 @@ class LocalBwrapBackend:
         *,
         scope_key: str | None = None,
         lock_registry: WorkspacePathLockRegistry | None = None,
-    ) -> LocalWorkspaceStorageAdapter:
-        """为 LocalBwrapComputeInstance 返回受控本地存储适配器，彻底隔离计算与存储接口。"""
+    ) -> LocalPosixWorkspaceStorage:
+        """为 LocalBwrapComputeInstance 返回单层受控本地存储驱动，彻底隔离计算与存储接口。"""
         if not isinstance(instance, LocalBwrapComputeInstance):
             raise TypeError(f"期望 LocalBwrapComputeInstance，收到 {type(instance).__name__}")
         state = instance._state
@@ -625,7 +625,7 @@ class LocalBwrapBackend:
                 ws_dir = resolved_ws
                 state.workspace_dir = resolved_ws
                 state.has_persistent_workspace = True
-        return LocalWorkspaceStorageAdapter(
+        return LocalPosixWorkspaceStorage(
             scope_key=scope_key or state.scope_key,
             workspace_dir=ws_dir,
             inputs_dir=state.inputs_dir,

@@ -988,10 +988,7 @@ async def test_a6_enterprise_procurement_11_step_end_to_end(
                     assert isinstance(cancelled_row.task_list, dict)
                     assert cancelled_row.task_list["task_status"] == "cancelled"
                     assert "已取消" in summarize_task_list_progress(cancelled_row.task_list)
-                    assert sess_after_cancel is not None and isinstance(sess_after_cancel.task_ledger_json, dict)
-                    assert sess_after_cancel.task_ledger_json["version"] == 2
-                    assert sess_after_cancel.task_ledger_json["active_task_id"] is None
-                    assert sess_after_cancel.task_ledger_json["tasks"][task_a_id]["status"] == "cancelled"
+                    assert sess_after_cancel is not None and sess_after_cancel.task_ledger_json is None
 
             # 同会话开启完全无关的合同审阅 Task B：严禁继承 Task A 的计划/目标/意图
             r_b = await env.client.post(
@@ -1696,7 +1693,7 @@ async def test_a6_enterprise_procurement_11_step_end_to_end(
             async with env.sessions() as db:
                 with tenant_scope(1):
                     ops_session = await db.get(AgentSession, session_id)
-                    assert ops_session is not None and isinstance(ops_session.task_ledger_json, dict)
+                    assert ops_session is not None
 
                     ops_runs = list(
                         (
@@ -1790,8 +1787,7 @@ async def test_a6_enterprise_procurement_11_step_end_to_end(
                             lineage[aid] = (item["id"], art_by_id[aid].run_id or "")
                     assert lineage[child_artifact_ids["east"]] == ("item_quote_east", child_east_id)
                     assert lineage[child_artifact_ids["south"]] == ("item_quote_south", child_south_id)
-                    assert task_a_id in ops_session.task_ledger_json["tasks"]
-                    assert task_b_id in ops_session.task_ledger_json["tasks"]
+                    assert task_a_id != task_b_id
 
             print(
                 f"\n[A6-E2E] primary_calls={primary_calls} summary_calls={summary_calls} "
