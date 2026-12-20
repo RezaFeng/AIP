@@ -37,7 +37,6 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
-from contextlib import suppress
 from copy import deepcopy
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -48,6 +47,7 @@ import math
 import os
 from pathlib import Path
 import resource
+import sqlite3
 import subprocess
 import sys
 import time
@@ -60,11 +60,9 @@ from ag_ui.core import EventType
 from pydantic_ai.messages import ToolCallPart
 import pytest
 from sqlalchemy import event, func, select, text, update
-from sqlalchemy.engine import make_url
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-from app.core.concurrency import RootUsageBudgetTracker
-from app.core.config import get_config
+from app.core.concurrency import MAX_HOT_UNKNOWN_MODEL_OPS, RootUsageBudgetTracker
 from app.core.custom_exception import CustomException
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.artifact import ArtifactState
@@ -75,6 +73,7 @@ from app.core.enums.model import ModelCallRole, ModelCapability
 from app.core.enums.run import (
     InterruptKind,
     InterruptState,
+    RunCallKind,
     RunExecutionMode,
     RunState,
     RunTriggerSource,
@@ -87,6 +86,7 @@ from app.core.enums.tool import (
     RecoveryPolicy,
     SandboxLeaseState,
     ToolApprovalMode,
+    ToolAuthOutcome,
     ToolAuthReason,
     ToolEffect,
 )
@@ -95,11 +95,11 @@ from app.core.tenant import system_cross_tenant_scope, tenant_scope
 from app.models.agent import AgentConfig
 from app.models.artifact import Artifact
 from app.models.auth import Admin, AuditEvent
-from app.models.base import Base, shanghai_now
+from app.models.base import shanghai_now
 from app.models.governance import ResourceGrant
 from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionTool
 from app.models.provider import ModelCatalog
-from app.models.run import AgentRun, RunInterrupt
+from app.models.run import AgentRun, RunInterrupt, RunToolAction
 from app.models.sandbox import SandboxLease, WorkspaceMergeIntent
 from app.models.session import AgentSession, SessionInboxEvent
 from app.models.tenant import Tenant, TenantMember
@@ -116,15 +116,19 @@ from app.services.auth.approvals import (
     verify_action_approval_evidence,
 )
 from app.services.auth.authorization import resolve_run_policy_facts
+from app.services.auth.delegation import ToolAuthorizationDecision, ToolBinding, ToolDefinition
 from app.services.harness.state import HarnessState
 from app.services.mcp.tool_source import McpToolSource, resolve_mcp_tool_facts, snapshot_run_mcp_tools
 from app.services.runtime.attempts import (
+    ROOT_BUDGET_OP_AUDIT_ACTION,
+    ROOT_BUDGET_OP_AUDIT_RESOURCE_TYPE,
     append_system_ag_ui_events,
     attempt_from_run,
     claim_run,
     drain_run_notifications,
     load_root_budget_tracker,
     mark_root_model_call_unknown,
+    requeue_orphaned_run_for_failover,
     requeue_run_for_drain,
     reserve_root_model_call,
     settle_root_model_usage,
@@ -137,7 +141,7 @@ from app.services.runtime.lifecycle import (
     RunConflictError,
     create_run,
 )
-from app.services.runtime.queries import load_run_ops_diagnostics
+from app.services.runtime.queries import DEFAULT_OPS_POLICY_AUDIT_LIMIT, load_run_ops_diagnostics
 from app.services.runtime.steps import save_step_snapshot
 from app.services.runtime.streaming import bus as bus_module
 from app.services.runtime.streaming.ag_ui import max_ag_ui_seq
@@ -190,19 +194,23 @@ from app.services.sessions.inbox import (
     register_inbox_plugins,
 )
 from app.services.sessions.service import cancel_session_supervision_tree, register_session_plugins
-from app.services.tools.bindings import ToolSourceContext
+from app.services.tools.bindings import ToolSourceContext, ToolSpec
 from app.services.tools.invocation import (
     PlannedToolActionInput,
     acquire_action_dispatch,
     canonicalize_tool_arguments,
     complete_action_dispatch,
+    list_run_unresolved_actions,
+    mark_dispatching_action_unknown,
     prepare_planned_tool_actions,
+    reconcile_unknown_action,
     run_governed_tool_call,
 )
 from app.services.worker.admission import DatabaseRunQueue, FairSchedulingPolicy
 from tests.support.ag_ui import extract_protocol_frames, parse_sse_frames
 from tests.support.artifacts import parse_presigned_s3_url, put_presigned_upload
 from tests.support.models import ScriptedChatModel, ai_text, extract_all_text
+from tests.support.postgres import isolated_postgres_db
 from tests.support.s3 import InMemoryS3Client
 from tests.support.sandbox import InMemoryWorkspaceStorage
 from tests.support.v2 import TestUserSpec, create_test_sqlite_engine, seed_model, v2_test_env
@@ -211,18 +219,113 @@ _MAX_BUDGET_LEDGER_BYTES = 24 * 1024
 _MERGE_STALE_SECONDS = 120
 
 
-def _pg_urls(db_name: str) -> tuple[str, str] | None:
-    raw = get_config().database_url
-    try:
-        parsed = make_url(raw)
-    except Exception:
-        return None
-    if not parsed.drivername.startswith("postgresql"):
-        return None
-    return (
-        parsed.set(database="postgres").render_as_string(hide_password=False),
-        parsed.set(database=db_name).render_as_string(hide_password=False),
-    )
+class SimulatedProcurementEmailGateway:
+    """独立带外外部采购邮件服务（自有 SQLite 持久化文件，与 Y-Point 主库物理隔离）。
+
+    每次 `send_email` 均独立落盘追加一条发送记录（不靠隐藏去重掩盖调用方重复发信），
+    同时提供 `query_receipt(idempotency_key)` 供接管 Worker 在不重发的前提下核对外部终态。
+    """
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+        self.send_email_calls = 0
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path))
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=FULL")
+        return conn
+
+    def _init_schema(self) -> None:
+        conn = self._connect()
+        try:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS sent_emails (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    message_id TEXT NOT NULL UNIQUE,
+                    idempotency_key TEXT NOT NULL,
+                    recipient TEXT NOT NULL,
+                    subject TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    sent_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS ix_sent_emails_idem_key ON sent_emails (idempotency_key)"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def send_email(
+        self,
+        *,
+        idempotency_key: str,
+        to: str,
+        subject: str,
+        body: str,
+    ) -> dict[str, Any]:
+        self.send_email_calls += 1
+        message_id = f"ext-msg-{uuid4().hex[:12]}"
+        sent_at = shanghai_now().isoformat()
+        conn = self._connect()
+        try:
+            conn.execute(
+                """
+                INSERT INTO sent_emails (message_id, idempotency_key, recipient, subject, body, sent_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (message_id, idempotency_key, to, subject, body, sent_at),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return {
+            "status": "SENT",
+            "message_id": message_id,
+            "idempotency_key": idempotency_key,
+            "to": to,
+            "subject": subject,
+            "sent_at": sent_at,
+        }
+
+    def query_receipt(self, idempotency_key: str) -> dict[str, Any] | None:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                """
+                SELECT message_id, idempotency_key, recipient, subject, sent_at
+                FROM sent_emails
+                WHERE idempotency_key = ?
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (idempotency_key,),
+            ).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            return None
+        return {
+            "status": "SENT",
+            "message_id": str(row["message_id"]),
+            "idempotency_key": str(row["idempotency_key"]),
+            "to": str(row["recipient"]),
+            "subject": str(row["subject"]),
+            "sent_at": str(row["sent_at"]),
+        }
+
+    def sent_count(self) -> int:
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT COUNT(*) AS cnt FROM sent_emails").fetchone()
+            return int(row["cnt"]) if row is not None else 0
+        finally:
+            conn.close()
 
 
 def _percentile(values: list[float], p: float) -> float:
@@ -2273,8 +2376,9 @@ async def test_issue48_02_scale_benchmark_merge_intent_sql_and_plan(tmp_path: Pa
 
             if is_pg:
                 async with engine.connect() as conn:
-                    await conn.execute(text("ANALYZE yp_workspace_merge_intent"))
-                    await conn.commit()
+                    await (await conn.execution_options(isolation_level="AUTOCOMMIT")).execute(
+                        text("VACUUM ANALYZE yp_workspace_merge_intent")
+                    )
             else:
                 async with engine.connect() as conn:
                     await conn.execute(text("ANALYZE yp_workspace_merge_intent"))
@@ -2404,8 +2508,9 @@ async def test_issue48_02_scale_benchmark_merge_intent_sql_and_plan(tmp_path: Pa
 
             if is_pg:
                 async with engine.connect() as conn:
-                    await conn.execute(text("ANALYZE yp_workspace_merge_intent"))
-                    await conn.commit()
+                    await (await conn.execution_options(isolation_level="AUTOCOMMIT")).execute(
+                        text("VACUUM ANALYZE yp_workspace_merge_intent")
+                    )
             else:
                 async with engine.connect() as conn:
                     await conn.execute(text("ANALYZE yp_workspace_merge_intent"))
@@ -2496,39 +2601,12 @@ async def test_issue48_02_scale_benchmark_merge_intent_sql_and_plan(tmp_path: Pa
             await sq_engine.dispose()
 
         # 2) 本地 PG16（127.0.0.1:15433）隔离临时库真实 EXPLAIN (ANALYZE, FORMAT JSON) 基准
-        db_name = f"yp_i48_merge_{uuid4().hex[:10]}"
-        urls = _pg_urls(db_name)
-        if urls is not None:
-            admin_url, test_url = urls
-            admin_engine = create_async_engine(admin_url, isolation_level="AUTOCOMMIT")
-            pg_created = False
-            try:
-                async with admin_engine.connect() as conn:
-                    await conn.execute(text(f'CREATE DATABASE "{db_name}" TEMPLATE template0 ENCODING \'UTF8\''))
-                    pg_created = True
-                pg_engine = create_async_engine(test_url, pool_size=4, max_overflow=2)
-                pg_sessions = async_sessionmaker(pg_engine, expire_on_commit=False)
-                try:
-                    async with pg_engine.begin() as conn:
-                        await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
-                        await conn.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm"))
-                        await conn.run_sync(Base.metadata.create_all)
-                    await _run_scale_matrix(pg_engine, pg_sessions, is_pg=True, report=pg_report)
-                finally:
-                    await pg_engine.dispose()
-            finally:
-                if pg_created:
-                    with suppress(Exception):
-                        async with admin_engine.connect() as conn:
-                            await conn.execute(
-                                text(
-                                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
-                                    "WHERE datname = :db AND pid <> pg_backend_pid()"
-                                ),
-                                {"db": db_name},
-                            )
-                            await conn.execute(text(f'DROP DATABASE IF EXISTS "{db_name}"'))
-                await admin_engine.dispose()
+        async with isolated_postgres_db("yp_i48_merge", pool_size=4, max_overflow=2) as (
+            pg_engine,
+            pg_sessions,
+            _db_name,
+        ):
+            await _run_scale_matrix(pg_engine, pg_sessions, is_pg=True, report=pg_report)
 
         print(f"\n[ISSUE48-BENCH-MERGE-SQLITE] {json.dumps(sqlite_report, ensure_ascii=False)}")
         if pg_report["zero_pending"]:
@@ -2756,30 +2834,7 @@ async def test_issue48_04_isolated_soak_multi_worker_stability(tmp_path: Path) -
     register_delegation_plugins()
     register_inbox_plugins()
 
-    db_name = f"yp_i48_soak_{uuid4().hex[:10]}"
-    urls = _pg_urls(db_name)
-    use_pg = False
-    admin_engine: AsyncEngine | None = None
-    pg_created = False
-    engine: AsyncEngine
-
-    if urls is not None:
-        admin_url, test_url = urls
-        admin_engine = create_async_engine(admin_url, isolation_level="AUTOCOMMIT")
-        try:
-            async with admin_engine.connect() as conn:
-                await conn.execute(text(f'CREATE DATABASE "{db_name}" TEMPLATE template0 ENCODING \'UTF8\''))
-                pg_created = True
-            engine = create_async_engine(test_url, pool_size=10, max_overflow=6)
-            use_pg = True
-        except Exception:
-            await admin_engine.dispose()
-            admin_engine = None
-            engine = create_test_sqlite_engine(tmp_path / "i48-soak-fallback.db")
-    else:
-        engine = create_test_sqlite_engine(tmp_path / "i48-soak-fallback.db")
-
-    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    soak_duration_s = max(1.0, float(os.environ.get("YPOINT_SOAK_DURATION_SECONDS", "20.0")))
     ws_root = tmp_path / "soak-ws"
     art_settings = ArtifactStorageSettings(s3_bucket="y-point", s3_prefix="y-point/i48-soak/")
     soak_settings = AppSettings(
@@ -2807,393 +2862,1292 @@ async def test_issue48_04_isolated_soak_multi_worker_stability(tmp_path: Path) -
 
     loop.set_exception_handler(_capture_loop_exc)
 
-    soak_duration_s = 12.0
     fd_samples: list[int] = []
     rss_kib_samples: list[int] = []
     pool_checkedout_max = 0
     pool_overflow_max = 0
 
     try:
-        with warnings.catch_warnings(record=True) as caught_warnings:
-            warnings.simplefilter("always")
-            if use_pg:
-                async with engine.begin() as conn:
-                    await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
-                    await conn.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm"))
-                    await conn.run_sync(Base.metadata.create_all)
-
-            with system_cross_tenant_scope("i48_soak_seed"):
-                async with sessions.begin() as db:
-                    db.add_all(
-                        [
-                            Tenant(id=1, slug="soak-t1", name="Soak T1", status=1, is_deleted=0),
-                            Tenant(id=2, slug="soak-t2", name="Soak T2", status=1, is_deleted=0),
-                            Admin(id=1, username="soak_u1", password="x", role=UserRole.ADMIN, status=1, is_deleted=0),
-                            Admin(id=2, username="soak_u2", password="x", role=UserRole.USER, status=1, is_deleted=0),
-                        ]
-                    )
-                    await db.flush()
-                    db.add_all([TenantMember(tenant_id=1, user_id=1), TenantMember(tenant_id=2, user_id=2)])
-                    await db.flush()
-                    with tenant_scope(1):
-                        seed_model(db, model_id=1, provider_id=1, tenant_id=1, creator_id=1)
-                        db.add(AgentSession(id="soak-sess-1", owner_id=1, thread_id="soak-th-1", title="Soak 1"))
-                        parent_soak = await create_run(
-                            db,
-                            1,
-                            input_text="soak-merge-parent",
-                            session_id="soak-sess-1",
-                            thread_id="soak-th-1",
-                            agent_system_prompt="",
-                            agent_max_output_tokens=None,
-                            workspace_mode=AgentWorkspaceMode.SHARED.value,
+        async with isolated_postgres_db(
+            "yp_i48_soak",
+            pool_size=10,
+            max_overflow=6,
+            require_pg=False,
+        ) as (engine, sessions, _db_name):
+            with warnings.catch_warnings(record=True) as caught_warnings:
+                warnings.simplefilter("always")
+                with system_cross_tenant_scope("i48_soak_seed"):
+                    async with sessions.begin() as db:
+                        db.add_all(
+                            [
+                                Tenant(id=1, slug="soak-t1", name="Soak T1", status=1, is_deleted=0),
+                                Tenant(id=2, slug="soak-t2", name="Soak T2", status=1, is_deleted=0),
+                                Admin(id=1, username="soak_u1", password="x", role=UserRole.ADMIN, status=1, is_deleted=0),
+                                Admin(id=2, username="soak_u2", password="x", role=UserRole.USER, status=1, is_deleted=0),
+                            ]
                         )
-                        parent_soak_claimed = await claim_run(db, parent_soak.id, worker_id="w-soak-parent")
-                        parent_soak_id = parent_soak_claimed.id
-                    with tenant_scope(2):
-                        db.add(AgentSession(id="soak-sess-2", owner_id=2, thread_id="soak-th-2", title="Soak 2"))
-
-            # 初始化父工作区基线
-            with tenant_scope(1):
-                p_be = SandboxWorkspaceBackend(
-                    manager=manager,
-                    sessions=sessions,
-                    run=parent_soak_claimed,
-                    settings=soak_settings,
-                )
-                await wrap_run_workspace(p_be).write_bytes("/workspace/soak_base.txt", b"soak-init")
-                await p_be.commit()
-
-            stop_evt = asyncio.Event()
-            created_ts: dict[str, float] = {}
-            run_kind_map: dict[str, str] = {}
-            run_tenant_map: dict[str, int] = {}
-            active_claims: set[str] = set()
-            double_claim_errors: list[str] = []
-            queue_ages_ms: list[float] = []
-            takeover_latencies_ms: list[float] = []
-            completed_runs = 0
-            drained_requeues = 0
-            inbox_consumed_total = 0
-            merged_deliverables_total = 0
-            producer_submitted = 0
-            metrics_lock = asyncio.Lock()
-
-            def _sample_resources() -> None:
-                nonlocal pool_checkedout_max, pool_overflow_max
-                fd_samples.append(_count_open_fds())
-                rss_kib_samples.append(int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss))
-                pool = engine.sync_engine.pool
-                if hasattr(pool, "checkedout"):
-                    pool_checkedout_max = max(pool_checkedout_max, int(pool.checkedout()))
-                if hasattr(pool, "overflow"):
-                    pool_overflow_max = max(pool_overflow_max, int(pool.overflow()))
-
-            tracemalloc.start()
-            base_traced, _ = tracemalloc.get_traced_memory()
-            wall_start = time.monotonic()
-            _sample_resources()
-
-            async def _producer() -> None:
-                nonlocal producer_submitted
-                seq = 0
-                while not stop_evt.is_set():
-                    seq += 1
-                    tid = 1 if seq % 2 == 1 else 2
-                    uid = 1 if tid == 1 else 2
-                    kind = "long" if seq % 5 == 0 else "short"
-                    with tenant_scope(tid):
-                        async with sessions.begin() as db:
-                            r = await create_run(
-                                db,
-                                uid,
-                                input_text=f"soak-{kind}-{seq}",
-                                model_id=1 if tid == 1 else None,
-                            )
-                            created_ts[r.id] = time.monotonic()
-                            run_kind_map[r.id] = kind
-                            run_tenant_map[r.id] = tid
-                            producer_submitted += 1
-                    # 周期注入收件箱事件（测试高并发入队与后台消费）
-                    if seq % 4 == 0:
-                        with tenant_scope(2):
-                            async with sessions.begin() as db:
-                                await enqueue_session_inbox_event(
-                                    db,
-                                    session_id="soak-sess-2",
-                                    thread_id="soak-th-2",
-                                    owner_id=2,
-                                    source_kind=INBOX_SOURCE_EXTERNAL_SIGNAL,
-                                    source_run_id=f"soak-sig-{seq}",
-                                    payload={"summary": f"soak-signal-{seq}"},
-                                    coalesce_seconds=0.0,
-                                )
-                    _sample_resources()
-                    await asyncio.sleep(0.08)
-
-            async def _worker(worker_idx: int) -> None:
-                nonlocal completed_runs, drained_requeues, inbox_consumed_total
-                wid = f"soak-worker-{worker_idx}"
-                q = DatabaseRunQueue(sessions, max_parallel_subagents=4)
-                local_cycles = 0
-                while not stop_evt.is_set():
-                    local_cycles += 1
-                    claimed = await q.claim_batch(2, include_approved=True, worker_id=wid, lease_seconds=5)
-                    for item in claimed:
-                        rid = item.run.id
-                        tid = run_tenant_map.get(rid, int(item.run.tenant_id))
-                        enqueued_at = created_ts.get(rid)
-                        async with metrics_lock:
-                            if rid in active_claims:
-                                double_claim_errors.append(rid)
-                            active_claims.add(rid)
-                            if enqueued_at is not None:
-                                queue_ages_ms.append((time.monotonic() - enqueued_at) * 1000.0)
-                        try:
-                            # 模拟长短任务耗时
-                            if run_kind_map.get(rid) == "long":
-                                await asyncio.sleep(0.05)
-                            else:
-                                await asyncio.sleep(0.01)
-
-                            # 周期演练优雅排空重排（requeue_run_for_drain）
-                            item_attempt = attempt_from_run(item.run)
-                            if worker_idx == 2 and local_cycles % 9 == 0:
-                                with tenant_scope(tid):
-                                    async with sessions.begin() as db:
-                                        if (
-                                            await requeue_run_for_drain(
-                                                db,
-                                                rid,
-                                                item_attempt,
-                                                checkpoint_id=item.run.checkpoint_id,
-                                            )
-                                            is not None
-                                        ):
-                                            async with metrics_lock:
-                                                drained_requeues += 1
-                                continue
-
-                            with tenant_scope(tid):
-                                async with sessions.begin() as db:
-                                    await complete_run(db, rid, item_attempt, final_text="soak-ok")
-                            async with metrics_lock:
-                                completed_runs += 1
-                        finally:
-                            async with metrics_lock:
-                                active_claims.discard(rid)
-
-                    # 收件箱批量认领与消费
-                    if worker_idx == 1 and local_cycles % 4 == 0:
-                        batch = await claim_due_session_inbox_batch(wid, sessions=sessions, include_not_due=True)
-                        if batch is not None:
-                            with tenant_scope(batch.tenant_id):
-                                async with sessions.begin() as db:
-                                    await db.execute(
-                                        update(SessionInboxEvent)
-                                        .where(SessionInboxEvent.id.in_(batch.event_ids))
-                                        .values(state=INBOX_STATE_CONSUMED, lease_token=None, lease_expires_at=None)
-                                    )
-                            async with metrics_lock:
-                                inbox_consumed_total += len(batch.event_ids)
-                    await asyncio.sleep(0.02)
-
-            async def _takeover_and_merge_driver() -> None:
-                nonlocal merged_deliverables_total
-                round_no = 0
-                while not stop_evt.is_set():
-                    round_no += 1
-                    # 1) 真实强制过期租约接管（测量真实墙钟接管恢复耗时并验证旧租约失权）
-                    with tenant_scope(1):
-                        async with sessions.begin() as db:
-                            tk_run = await create_run(db, 1, input_text=f"soak-takeover-{round_no}")
-                            tk_claimed = await claim_run(db, tk_run.id, worker_id="w-crashed-peer", lease_seconds=5)
-                            old_tk_attempt = attempt_from_run(tk_claimed)
-                            # 将租约置为已过期，模拟原 Worker 失联
-                            tk_claimed.lease_expires_at = shanghai_now(naive=True) - timedelta(seconds=10)
-                            tk_id = tk_claimed.id
-                    t_tk0 = time.monotonic()
-                    rescued_attempt = None
-                    with tenant_scope(1):
-                        async with sessions.begin() as db:
-                            try:
-                                rescued_row = await claim_run(db, tk_id, worker_id="w-takeover-rescuer", lease_seconds=10)
-                                assert int(rescued_row.lease_epoch or 0) > old_tk_attempt.epoch
-                                rescued_attempt = attempt_from_run(rescued_row)
-                                takeover_latencies_ms.append((time.monotonic() - t_tk0) * 1000.0)
-                            except RunConflictError:
-                                # 已被并发 soak worker 抢先接管并推进世代
-                                takeover_latencies_ms.append((time.monotonic() - t_tk0) * 1000.0)
-                    # 在新 Worker 持租约运行期间，失权旧 Worker 试图完成必被 RunConflictError 围栏拦截
-                    if rescued_attempt is not None:
+                        await db.flush()
+                        db.add_all([TenantMember(tenant_id=1, user_id=1), TenantMember(tenant_id=2, user_id=2)])
+                        await db.flush()
                         with tenant_scope(1):
-                            async with sessions.begin() as db:
-                                with pytest.raises(RunConflictError):
-                                    await complete_run(db, tk_id, old_tk_attempt, final_text="stale-should-fail")
-                        with tenant_scope(1):
-                            async with sessions.begin() as db:
-                                await complete_run(db, tk_id, rescued_attempt, final_text="takeover-rescued")
-
-                    # 2) 真实隔离子交付物合并（commit_isolated_run_deliverables_to_parent）
-                    with tenant_scope(1):
-                        async with sessions.begin() as db:
-                            mc = await create_run(
+                            seed_model(db, model_id=1, provider_id=1, tenant_id=1, creator_id=1)
+                            db.add(AgentSession(id="soak-sess-1", owner_id=1, thread_id="soak-th-1", title="Soak 1"))
+                            parent_soak = await create_run(
                                 db,
                                 1,
-                                input_text=f"soak-merge-child-{round_no}",
+                                input_text="soak-merge-parent",
                                 session_id="soak-sess-1",
-                                thread_id=None,
-                                parent_run_id=parent_soak_id,
-                                trigger_source=RunTriggerSource.DELEGATION.value,
-                                workspace_mode=AgentWorkspaceMode.ISOLATED.value,
+                                thread_id="soak-th-1",
+                                agent_system_prompt="",
+                                agent_max_output_tokens=None,
+                                workspace_mode=AgentWorkspaceMode.SHARED.value,
                             )
-                            mc_cl = await claim_run(db, mc.id, worker_id="w-soak-child")
-                            mc_att = attempt_from_run(mc_cl)
-                            mc_snap = await save_step_snapshot(
-                                db,
-                                thread_id=mc_cl.thread_id,
-                                run_id=mc_cl.id,
-                                owner_id=1,
-                                node_name="soak_merge",
-                                step_index=1,
-                                state=HarnessState(),
-                                lease_token=mc_att.token,
-                                tenant_id=1,
-                            )
-                            mc_cl.checkpoint_id = mc_snap.id
-                            mc_id = mc_cl.id
-                    await stage_generated_artifact(
-                        sessions,
-                        mc_id,
-                        1,
-                        mc_att.token,
-                        f"soak_part_{round_no}.txt",
-                        f"soak-deliverable-{round_no}".encode("utf-8"),
-                        publish_ready=True,
-                        source_path=f"output/soak_part_{round_no}.txt",
-                        settings=art_settings,
-                    )
-                    with tenant_scope(1):
-                        async with sessions.begin() as db:
-                            mc_done = await complete_run(db, mc_id, mc_att, final_text="child-done")
-                            mc_cp = mc_done.checkpoint_id
-                    m_res = await commit_isolated_run_deliverables_to_parent(
-                        sessions,
-                        mc_id,
+                            parent_soak_claimed = await claim_run(db, parent_soak.id, worker_id="w-soak-parent")
+                            parent_soak_id = parent_soak_claimed.id
+                        with tenant_scope(2):
+                            db.add(AgentSession(id="soak-sess-2", owner_id=2, thread_id="soak-th-2", title="Soak 2"))
+
+                # 初始化父工作区基线
+                with tenant_scope(1):
+                    p_be = SandboxWorkspaceBackend(
                         manager=manager,
-                        expected_checkpoint_id=mc_cp,
+                        sessions=sessions,
+                        run=parent_soak_claimed,
                         settings=soak_settings,
                     )
-                    assert m_res is not None and m_res.merge_status == "merged"
-                    merged_deliverables_total += 1
-                    await asyncio.sleep(0.6)
+                    await wrap_run_workspace(p_be).write_bytes("/workspace/soak_base.txt", b"soak-init")
+                    await p_be.commit()
 
-            tasks = [
-                asyncio.create_task(_producer(), name="soak-producer"),
-                asyncio.create_task(_worker(1), name="soak-worker-1"),
-                asyncio.create_task(_worker(2), name="soak-worker-2"),
-                asyncio.create_task(_worker(3), name="soak-worker-3"),
-                asyncio.create_task(_takeover_and_merge_driver(), name="soak-takeover-merge"),
-            ]
-            try:
-                await asyncio.sleep(soak_duration_s)
-            finally:
-                stop_evt.set()
-                await asyncio.gather(*tasks, return_exceptions=False)
+                stop_evt = asyncio.Event()
+                created_ts: dict[str, float] = {}
+                run_kind_map: dict[str, str] = {}
+                run_tenant_map: dict[str, int] = {}
+                active_claims: set[str] = set()
+                double_claim_errors: list[str] = []
+                queue_ages_ms: list[float] = []
+                takeover_latencies_ms: list[float] = []
+                completed_runs = 0
+                drained_requeues = 0
+                inbox_consumed_total = 0
+                merged_deliverables_total = 0
+                producer_submitted = 0
+                metrics_lock = asyncio.Lock()
 
-            # 排空剩余队列中的任务（给短窗口清理）
-            drain_q = DatabaseRunQueue(sessions, max_parallel_subagents=4)
-            for _ in range(40):
-                leftover = await drain_q.claim_batch(8, include_approved=True, worker_id="w-final-drain")
-                if not leftover:
-                    break
-                for item in leftover:
-                    with tenant_scope(int(item.run.tenant_id)):
-                        async with sessions.begin() as db:
-                            await complete_run(db, item.run.id, attempt_from_run(item.run), final_text="final-drain")
-                    completed_runs += 1
+                def _sample_resources() -> None:
+                    nonlocal pool_checkedout_max, pool_overflow_max
+                    fd_samples.append(_count_open_fds())
+                    rss_kib_samples.append(int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss))
+                    pool = engine.sync_engine.pool
+                    if hasattr(pool, "checkedout"):
+                        pool_checkedout_max = max(pool_checkedout_max, int(pool.checkedout()))
+                    if hasattr(pool, "overflow"):
+                        pool_overflow_max = max(pool_overflow_max, int(pool.overflow()))
 
-            wall_elapsed_s = time.monotonic() - wall_start
-            _sample_resources()
-            cur_traced, peak_traced = tracemalloc.get_traced_memory()
-            tracemalloc.stop()
+                tracemalloc.start()
+                base_traced, _ = tracemalloc.get_traced_memory()
+                wall_start = time.monotonic()
+                _sample_resources()
 
-            pool_checkedout_end = int(engine.sync_engine.pool.checkedout()) if hasattr(engine.sync_engine.pool, "checkedout") else 0
-            gc.collect()
-            await asyncio.sleep(0.05)
+                async def _producer() -> None:
+                    nonlocal producer_submitted
+                    seq = 0
+                    while not stop_evt.is_set():
+                        seq += 1
+                        tid = 1 if seq % 2 == 1 else 2
+                        uid = 1 if tid == 1 else 2
+                        kind = "long" if seq % 5 == 0 else "short"
+                        with tenant_scope(tid):
+                            async with sessions.begin() as db:
+                                r = await create_run(
+                                    db,
+                                    uid,
+                                    input_text=f"soak-{kind}-{seq}",
+                                    model_id=1 if tid == 1 else None,
+                                )
+                                created_ts[r.id] = time.monotonic()
+                                run_kind_map[r.id] = kind
+                                run_tenant_map[r.id] = tid
+                                producer_submitted += 1
+                        # 周期注入收件箱事件（测试高并发入队与后台消费）
+                        if seq % 4 == 0:
+                            with tenant_scope(2):
+                                async with sessions.begin() as db:
+                                    await enqueue_session_inbox_event(
+                                        db,
+                                        session_id="soak-sess-2",
+                                        thread_id="soak-th-2",
+                                        owner_id=2,
+                                        source_kind=INBOX_SOURCE_EXTERNAL_SIGNAL,
+                                        source_run_id=f"soak-sig-{seq}",
+                                        payload={"summary": f"soak-signal-{seq}"},
+                                        coalesce_seconds=0.0,
+                                    )
+                        _sample_resources()
+                        await asyncio.sleep(0.08)
 
-            warning_texts = [str(w.message) for w in caught_warnings]
-            cancel_leaks = [
-                msg
-                for msg in [*warning_texts, *loop_exceptions]
-                if "Connection._cancel" in msg or "was never awaited" in msg
-            ]
+                async def _worker(worker_idx: int) -> None:
+                    nonlocal completed_runs, drained_requeues, inbox_consumed_total
+                    wid = f"soak-worker-{worker_idx}"
+                    q = DatabaseRunQueue(sessions, max_parallel_subagents=4)
+                    local_cycles = 0
+                    while not stop_evt.is_set():
+                        local_cycles += 1
+                        claimed = await q.claim_batch(2, include_approved=True, worker_id=wid, lease_seconds=5)
+                        for item in claimed:
+                            rid = item.run.id
+                            tid = run_tenant_map.get(rid, int(item.run.tenant_id))
+                            enqueued_at = created_ts.get(rid)
+                            async with metrics_lock:
+                                if rid in active_claims:
+                                    double_claim_errors.append(rid)
+                                active_claims.add(rid)
+                                if enqueued_at is not None:
+                                    queue_ages_ms.append((time.monotonic() - enqueued_at) * 1000.0)
+                            try:
+                                if run_kind_map.get(rid) == "long":
+                                    await asyncio.sleep(0.05)
+                                else:
+                                    await asyncio.sleep(0.01)
 
-            assert not double_claim_errors, f"检测到并发双认领: {double_claim_errors}"
-            assert not cancel_leaks, f"检测到未回收异步连接/协程泄漏: {cancel_leaks}"
-            assert pool_checkedout_end == 0, f"结束后连接池仍有未归还连接: {pool_checkedout_end}"
-            assert wall_elapsed_s >= soak_duration_s * 0.95
-            assert completed_runs >= 40
-            assert len(takeover_latencies_ms) >= 3
-            assert merged_deliverables_total >= 3
-            assert inbox_consumed_total >= 3
-            assert drained_requeues >= 1
-            fd_delta = fd_samples[-1] - fd_samples[0]
-            assert fd_delta <= 16, f"文件描述符增长异常: start={fd_samples[0]} end={fd_samples[-1]}"
+                                item_attempt = attempt_from_run(item.run)
+                                if worker_idx == 2 and local_cycles % 9 == 0:
+                                    with tenant_scope(tid):
+                                        async with sessions.begin() as db:
+                                            if (
+                                                await requeue_run_for_drain(
+                                                    db,
+                                                    rid,
+                                                    item_attempt,
+                                                    checkpoint_id=item.run.checkpoint_id,
+                                                )
+                                                is not None
+                                            ):
+                                                async with metrics_lock:
+                                                    drained_requeues += 1
+                                    continue
 
-            soak_report = {
-                "experiment_kind": "real_wall_clock_isolated_soak",
-                "backend": "postgresql_16_isolated_temp_db" if use_pg else "sqlite_isolated_temp_db",
-                "external_commercial_llm_multiday_scope": "out_of_scope_external_env_pending_verification",
-                "wall_clock_seconds": round(wall_elapsed_s, 2),
-                "workers": 3,
-                "submitted_runs": producer_submitted,
-                "completed_runs": completed_runs,
-                "double_claims": len(double_claim_errors),
-                "drained_requeues": drained_requeues,
-                "inbox_consumed": inbox_consumed_total,
-                "merged_deliverables": merged_deliverables_total,
-                "queue_age_ms": {
-                    "mean": round(sum(queue_ages_ms) / max(1, len(queue_ages_ms)), 2),
-                    "p95": round(_percentile(queue_ages_ms, 0.95), 2),
-                    "max": round(max(queue_ages_ms, default=0.0), 2),
-                },
-                "takeover_recovery_ms": {
-                    "count": len(takeover_latencies_ms),
-                    "mean": round(sum(takeover_latencies_ms) / max(1, len(takeover_latencies_ms)), 2),
-                    "max": round(max(takeover_latencies_ms, default=0.0), 2),
-                },
-                "pool": {
-                    "max_checkedout": pool_checkedout_max,
-                    "max_overflow": pool_overflow_max,
-                    "end_checkedout": pool_checkedout_end,
-                },
-                "resources": {
-                    "fd_start": fd_samples[0],
-                    "fd_mid": fd_samples[len(fd_samples) // 2],
-                    "fd_end": fd_samples[-1],
-                    "rss_kib_start": rss_kib_samples[0],
-                    "rss_kib_end": rss_kib_samples[-1],
-                    "traced_delta_kib": round(max(0, cur_traced - base_traced) / 1024.0, 1),
-                    "traced_peak_kib": round(peak_traced / 1024.0, 1),
-                },
-                "connection_cancel_leaks": len(cancel_leaks),
-            }
-            print(f"\n[ISSUE48-SOAK-REPORT] {json.dumps(soak_report, ensure_ascii=False)}")
+                                with tenant_scope(tid):
+                                    async with sessions.begin() as db:
+                                        await complete_run(db, rid, item_attempt, final_text="soak-ok")
+                                async with metrics_lock:
+                                    completed_runs += 1
+                            finally:
+                                async with metrics_lock:
+                                    active_claims.discard(rid)
+
+                        if worker_idx == 1 and local_cycles % 4 == 0:
+                            batch = await claim_due_session_inbox_batch(wid, sessions=sessions, include_not_due=True)
+                            if batch is not None:
+                                with tenant_scope(batch.tenant_id):
+                                    async with sessions.begin() as db:
+                                        await db.execute(
+                                            update(SessionInboxEvent)
+                                            .where(SessionInboxEvent.id.in_(batch.event_ids))
+                                            .values(state=INBOX_STATE_CONSUMED, lease_token=None, lease_expires_at=None)
+                                        )
+                                async with metrics_lock:
+                                    inbox_consumed_total += len(batch.event_ids)
+                        await asyncio.sleep(0.02)
+
+                async def _takeover_and_merge_driver() -> None:
+                    nonlocal merged_deliverables_total
+                    round_no = 0
+                    while not stop_evt.is_set():
+                        round_no += 1
+                        with tenant_scope(1):
+                            async with sessions.begin() as db:
+                                tk_run = await create_run(db, 1, input_text=f"soak-takeover-{round_no}")
+                                tk_claimed = await claim_run(db, tk_run.id, worker_id="w-crashed-peer", lease_seconds=5)
+                                old_tk_attempt = attempt_from_run(tk_claimed)
+                                tk_claimed.lease_expires_at = shanghai_now(naive=True) - timedelta(seconds=10)
+                                tk_id = tk_claimed.id
+                        t_tk0 = time.monotonic()
+                        rescued_attempt = None
+                        with tenant_scope(1):
+                            async with sessions.begin() as db:
+                                try:
+                                    rescued_row = await claim_run(db, tk_id, worker_id="w-takeover-rescuer", lease_seconds=10)
+                                    assert int(rescued_row.lease_epoch or 0) > old_tk_attempt.epoch
+                                    rescued_attempt = attempt_from_run(rescued_row)
+                                    takeover_latencies_ms.append((time.monotonic() - t_tk0) * 1000.0)
+                                except RunConflictError:
+                                    takeover_latencies_ms.append((time.monotonic() - t_tk0) * 1000.0)
+                        if rescued_attempt is not None:
+                            with tenant_scope(1):
+                                async with sessions.begin() as db:
+                                    with pytest.raises(RunConflictError):
+                                        await complete_run(db, tk_id, old_tk_attempt, final_text="stale-should-fail")
+                            with tenant_scope(1):
+                                async with sessions.begin() as db:
+                                    await complete_run(db, tk_id, rescued_attempt, final_text="takeover-rescued")
+
+                        with tenant_scope(1):
+                            async with sessions.begin() as db:
+                                mc = await create_run(
+                                    db,
+                                    1,
+                                    input_text=f"soak-merge-child-{round_no}",
+                                    session_id="soak-sess-1",
+                                    thread_id=None,
+                                    parent_run_id=parent_soak_id,
+                                    trigger_source=RunTriggerSource.DELEGATION.value,
+                                    workspace_mode=AgentWorkspaceMode.ISOLATED.value,
+                                )
+                                mc_cl = await claim_run(db, mc.id, worker_id="w-soak-child")
+                                mc_att = attempt_from_run(mc_cl)
+                                mc_snap = await save_step_snapshot(
+                                    db,
+                                    thread_id=mc_cl.thread_id,
+                                    run_id=mc_cl.id,
+                                    owner_id=1,
+                                    node_name="soak_merge",
+                                    step_index=1,
+                                    state=HarnessState(),
+                                    lease_token=mc_att.token,
+                                    tenant_id=1,
+                                )
+                                mc_cl.checkpoint_id = mc_snap.id
+                                mc_id = mc_cl.id
+                        await stage_generated_artifact(
+                            sessions,
+                            mc_id,
+                            1,
+                            mc_att.token,
+                            f"soak_part_{round_no}.txt",
+                            f"soak-deliverable-{round_no}".encode("utf-8"),
+                            publish_ready=True,
+                            source_path=f"output/soak_part_{round_no}.txt",
+                            settings=art_settings,
+                        )
+                        with tenant_scope(1):
+                            async with sessions.begin() as db:
+                                mc_done = await complete_run(db, mc_id, mc_att, final_text="child-done")
+                                mc_cp = mc_done.checkpoint_id
+                        m_res = await commit_isolated_run_deliverables_to_parent(
+                            sessions,
+                            mc_id,
+                            manager=manager,
+                            expected_checkpoint_id=mc_cp,
+                            settings=soak_settings,
+                        )
+                        assert m_res is not None and m_res.merge_status == "merged"
+                        merged_deliverables_total += 1
+                        await asyncio.sleep(0.6)
+
+                tasks = [
+                    asyncio.create_task(_producer(), name="soak-producer"),
+                    asyncio.create_task(_worker(1), name="soak-worker-1"),
+                    asyncio.create_task(_worker(2), name="soak-worker-2"),
+                    asyncio.create_task(_worker(3), name="soak-worker-3"),
+                    asyncio.create_task(_takeover_and_merge_driver(), name="soak-takeover-merge"),
+                ]
+                try:
+                    await asyncio.sleep(soak_duration_s)
+                finally:
+                    stop_evt.set()
+                    await asyncio.gather(*tasks, return_exceptions=False)
+
+                drain_q = DatabaseRunQueue(sessions, max_parallel_subagents=4)
+                for _ in range(60):
+                    leftover = await drain_q.claim_batch(8, include_approved=True, worker_id="w-final-drain")
+                    if not leftover:
+                        break
+                    for item in leftover:
+                        with tenant_scope(int(item.run.tenant_id)):
+                            async with sessions.begin() as db:
+                                await complete_run(db, item.run.id, attempt_from_run(item.run), final_text="final-drain")
+                        completed_runs += 1
+
+                wall_elapsed_s = time.monotonic() - wall_start
+                _sample_resources()
+                cur_traced, peak_traced = tracemalloc.get_traced_memory()
+                tracemalloc.stop()
+
+                pool_checkedout_end = int(engine.sync_engine.pool.checkedout()) if hasattr(engine.sync_engine.pool, "checkedout") else 0
+                leftover_staging = [
+                    p
+                    for p in ws_root.rglob("*")
+                    if p.is_dir() and (p.name.startswith(".yp-staging-") or p.name.startswith(".yp-merge-staging"))
+                ]
+                gc.collect()
+                await asyncio.sleep(0.05)
+
+                warning_texts = [str(w.message) for w in caught_warnings]
+                cancel_leaks = [
+                    msg
+                    for msg in [*warning_texts, *loop_exceptions]
+                    if "Connection._cancel" in msg or "was never awaited" in msg
+                ]
+
+                assert not double_claim_errors, f"检测到并发双认领: {double_claim_errors}"
+                assert not leftover_staging, f"存在未清理的暂存目录: {leftover_staging}"
+                assert not loop_exceptions, f"检测到事件循环异常: {loop_exceptions}"
+                assert not cancel_leaks, f"检测到未回收异步连接/协程泄漏: {cancel_leaks}"
+                assert pool_checkedout_end == 0, f"结束后连接池仍有未归还连接: {pool_checkedout_end}"
+                assert pool_checkedout_max <= 16, f"连接池并发检出超界: {pool_checkedout_max}"
+                assert pool_overflow_max <= 6, f"连接池溢出超界: {pool_overflow_max}"
+                assert wall_elapsed_s >= soak_duration_s * 0.95
+                assert completed_runs >= max(20, int(soak_duration_s * 3))
+                assert len(takeover_latencies_ms) >= 3
+                assert merged_deliverables_total >= 3
+                assert inbox_consumed_total >= 3
+                assert drained_requeues >= 1
+                fd_delta = fd_samples[-1] - fd_samples[0]
+                rss_delta_kib = rss_kib_samples[-1] - rss_kib_samples[0]
+                assert fd_delta <= 16, f"文件描述符增长异常: start={fd_samples[0]} end={fd_samples[-1]}"
+                assert rss_delta_kib <= 256 * 1024, f"RSS 增长异常: start={rss_kib_samples[0]}KiB end={rss_kib_samples[-1]}KiB"
+
+                soak_report = {
+                    "experiment_kind": "real_wall_clock_isolated_soak",
+                    "backend": "postgresql_16_isolated_temp_db",
+                    "external_commercial_llm_multiday_scope": "out_of_scope_external_env_pending_verification",
+                    "wall_clock_seconds": round(wall_elapsed_s, 2),
+                    "workers": 3,
+                    "submitted_runs": producer_submitted,
+                    "completed_runs": completed_runs,
+                    "double_claims": len(double_claim_errors),
+                    "leftover_staging_dirs": len(leftover_staging),
+                    "drained_requeues": drained_requeues,
+                    "inbox_consumed": inbox_consumed_total,
+                    "merged_deliverables": merged_deliverables_total,
+                    "queue_age_ms": {
+                        "mean": round(sum(queue_ages_ms) / max(1, len(queue_ages_ms)), 2),
+                        "p95": round(_percentile(queue_ages_ms, 0.95), 2),
+                        "max": round(max(queue_ages_ms, default=0.0), 2),
+                    },
+                    "takeover_recovery_ms": {
+                        "count": len(takeover_latencies_ms),
+                        "mean": round(sum(takeover_latencies_ms) / max(1, len(takeover_latencies_ms)), 2),
+                        "max": round(max(takeover_latencies_ms, default=0.0), 2),
+                    },
+                    "pool": {
+                        "max_checkedout": pool_checkedout_max,
+                        "max_overflow": pool_overflow_max,
+                        "end_checkedout": pool_checkedout_end,
+                    },
+                    "resources": {
+                        "fd_start": fd_samples[0],
+                        "fd_mid": fd_samples[len(fd_samples) // 2],
+                        "fd_end": fd_samples[-1],
+                        "fd_delta": fd_delta,
+                        "rss_kib_start": rss_kib_samples[0],
+                        "rss_kib_end": rss_kib_samples[-1],
+                        "rss_delta_kib": rss_delta_kib,
+                        "traced_delta_kib": round(max(0, cur_traced - base_traced) / 1024.0, 1),
+                        "traced_peak_kib": round(peak_traced / 1024.0, 1),
+                    },
+                    "loop_exceptions": len(loop_exceptions),
+                    "connection_cancel_leaks": len(cancel_leaks),
+                }
+                print(f"\n[ISSUE48-SOAK-REPORT] {json.dumps(soak_report, ensure_ascii=False)}")
     finally:
         loop.set_exception_handler(prev_handler)
         await manager.aclose()
-        await engine.dispose()
-        if admin_engine is not None:
-            if pg_created:
-                with suppress(Exception):
-                    async with admin_engine.connect() as conn:
-                        await conn.execute(
-                            text(
-                                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
-                                "WHERE datname = :db AND pid <> pg_backend_pid()"
-                            ),
-                            {"db": db_name},
+
+
+# ===========================================================================
+# Batch 5 专项验收 A：运维诊断审计严格血缘隔离、敏感字段递归脱敏、上限参数化与共享 Agent 实时撤销
+# ===========================================================================
+
+
+@pytest.mark.anyio
+async def test_issue48_00_ops_diagnostics_lineage_scope_redaction_and_live_shared_agent_revocation(
+    tmp_path: Path,
+) -> None:
+    """验证 load_run_ops_diagnostics 绝不按 actor_id 泄露同用户其他任务审计、递归脱敏敏感键、参数化上限并实时检出共享 Agent 撤权。"""
+    engine = create_test_sqlite_engine(tmp_path / "i48-ops-scope-redact.db")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    policy_settings = AppSettings()
+    try:
+        async with sessions.begin() as db:
+            with tenant_scope(1):
+                db.add_all(
+                    [
+                        Tenant(id=1, slug="ops-t1", name="Ops T1", status=1, is_deleted=0),
+                        Admin(id=1, username="ops_u1", password="x", role=UserRole.USER, status=1, is_deleted=0),
+                        Admin(id=2, username="ops_owner2", password="x", role=UserRole.ADMIN, status=1, is_deleted=0),
+                    ]
+                )
+                await db.flush()
+                db.add_all([TenantMember(tenant_id=1, user_id=1), TenantMember(tenant_id=1, user_id=2)])
+                shared_agent = AgentConfig(
+                    id=4899,
+                    tenant_id=1,
+                    owner_id=2,
+                    name="共享采购合规专家",
+                    system_prompt="共享专家",
+                    enabled=True,
+                    published_version=1,
+                    published_snapshot={"version": 1, "name": "共享采购合规专家"},
+                    status=1,
+                    is_deleted=0,
+                )
+                db.add(shared_agent)
+                await db.flush()
+                grant = ResourceGrant(
+                    tenant_id=1,
+                    resource_type=ResourceType.AGENT.value,
+                    resource_id=shared_agent.id,
+                    grantee_type=GranteeType.USER.value,
+                    grantee_id="1",
+                    access_level=GrantAccessLevel.USE.value,
+                    policy_payload={},
+                    granted_by_user_id=2,
+                    version=1,
+                    status=1,
+                    is_deleted=0,
+                )
+                db.add(grant)
+                db.add_all(
+                    [
+                        AgentSession(
+                            id="sess-ops-target",
+                            owner_id=1,
+                            agent_id=shared_agent.id,
+                            thread_id="th-ops-target",
+                            title="目标采购会话",
+                        ),
+                        AgentSession(
+                            id="sess-ops-unrelated",
+                            owner_id=1,
+                            agent_id=shared_agent.id,
+                            thread_id="th-ops-unrelated",
+                            title="无关高密会话",
+                        ),
+                    ]
+                )
+                await db.flush()
+                grant_id = grant.id
+
+                target_run = await create_run(
+                    db,
+                    1,
+                    agent_id=shared_agent.id,
+                    agent_config_version=1,
+                    agent_temperature=Decimal("0.3"),
+                    agent_system_prompt="共享专家",
+                    agent_max_output_tokens=256,
+                    session_id="sess-ops-target",
+                    thread_id="th-ops-target",
+                    input_text="目标采购运行",
+                )
+                target_run.task_list = {"task_id": "task-ops-target", "objective": "目标任务", "items": []}
+                child_run = await create_run(
+                    db,
+                    1,
+                    agent_id=shared_agent.id,
+                    agent_config_version=1,
+                    agent_temperature=Decimal("0.3"),
+                    agent_system_prompt="共享专家",
+                    agent_max_output_tokens=256,
+                    parent_run_id=target_run.id,
+                    session_id="sess-ops-target",
+                    thread_id=None,
+                    input_text="子任务运行",
+                )
+                unrelated_run = await create_run(
+                    db,
+                    1,
+                    agent_id=shared_agent.id,
+                    agent_config_version=1,
+                    agent_temperature=Decimal("0.3"),
+                    agent_system_prompt="共享专家",
+                    agent_max_output_tokens=256,
+                    session_id="sess-ops-unrelated",
+                    thread_id="th-ops-unrelated",
+                    input_text="同用户无关高密任务",
+                )
+                unrelated_run.task_list = {"task_id": "task-ops-unrelated", "objective": "无关任务", "items": []}
+                await db.flush()
+                target_run_id = target_run.id
+                child_run_id = child_run.id
+                unrelated_run_id = unrelated_run.id
+
+                # 1) 同 owner_id 无关任务审计（包含敏感字段）— 严禁泄露！
+                db.add_all(
+                    [
+                        AuditEvent(
+                            tenant_id=1,
+                            actor_id=1,
+                            action="policy_quota_denied",
+                            resource_type="run",
+                            resource_id=unrelated_run_id,
+                            details={
+                                "api_key": "sk-unrelated-leak-999",
+                                "token": "tok-unrelated-leak-999",
+                                "secret": "sec-unrelated-leak-999",
+                                "reason": "unrelated_task_must_not_appear",
+                            },
+                        ),
+                        AuditEvent(
+                            tenant_id=1,
+                            actor_id=1,
+                            action="root_budget_op_unknown",
+                            resource_type=ROOT_BUDGET_OP_AUDIT_RESOURCE_TYPE,
+                            resource_id=f"{unrelated_run_id}:112233445566",
+                            details={"op_id": "op-unrelated", "secret": "sec-unrelated-budget"},
+                        ),
+                        AuditEvent(
+                            tenant_id=1,
+                            actor_id=1,
+                            action="policy_user_credential_rotated",
+                            resource_type="user",
+                            resource_id="1",
+                            details={"api_key": "sk-user-global-leak"},
+                        ),
+                    ]
+                )
+
+                # 2) 目标运行血缘内审计（主运行 + 子运行 + root_budget_op），含顶层与多层嵌套敏感键
+                db.add_all(
+                    [
+                        AuditEvent(
+                            tenant_id=1,
+                            actor_id=1,
+                            action="approval_policy_rejected",
+                            resource_type="run",
+                            resource_id=target_run_id,
+                            details={
+                                "reason": "high_risk_write_blocked",
+                                "api_key": "sk-live-secret-123",
+                                "token": "tok-plain-123",
+                                "access_token": "tok-access-123",
+                                "reserved_tokens": 100,
+                                "nested": {
+                                    "password": "db-password-plain",
+                                    "authorization": "Bearer eyJ-live",
+                                    "cookie": "sid=plain-cookie",
+                                    "credential": "cred-plain",
+                                    "private_key": "-----BEGIN PRIVATE KEY-----",
+                                    "access_key": "AKIA-PLAIN-KEY",
+                                    "client_secret": "client-secret-plain",
+                                    "safe_note": "preserve-non-sensitive-field",
+                                },
+                                "items": [{"x-api-key": "header-key-plain", "total_tokens": 250}],
+                            },
+                        ),
+                        AuditEvent(
+                            tenant_id=1,
+                            actor_id=1,
+                            action="sandbox_quota_denied",
+                            resource_type="run",
+                            resource_id=child_run_id,
+                            details={"reason": "child_sandbox_limit", "secret": "child-secret-plain"},
+                        ),
+                        AuditEvent(
+                            tenant_id=1,
+                            actor_id=1,
+                            action="root_budget_op_unknown",
+                            resource_type=ROOT_BUDGET_OP_AUDIT_RESOURCE_TYPE,
+                            resource_id=f"{target_run_id}:aabbccddeeff",
+                            details={"op_id": "op-target-unk", "reserved_tokens": 100, "token": "tok-budget-plain"},
+                        ),
+                    ]
+                )
+                for extra_i in range(6):
+                    db.add(
+                        AuditEvent(
+                            tenant_id=1,
+                            actor_id=1,
+                            action="policy_check_rejected",
+                            resource_type="run",
+                            resource_id=target_run_id,
+                            details={"seq": extra_i},
                         )
-                        await conn.execute(text(f'DROP DATABASE IF EXISTS "{db_name}"'))
-            await admin_engine.dispose()
+                    )
+
+        assert DEFAULT_OPS_POLICY_AUDIT_LIMIT == 64
+
+        async with sessions() as db:
+            with tenant_scope(1):
+                ops = await load_run_ops_diagnostics(
+                    db,
+                    target_run_id,
+                    include_subtree=True,
+                    policy_settings=policy_settings,
+                )
+                events = ops["blocking_policy_and_quota_limits"]["recent_policy_audit_events"]
+                returned_res_ids = {ev["resource_id"] for ev in events}
+                assert unrelated_run_id not in returned_res_ids
+                assert f"{unrelated_run_id}:112233445566" not in returned_res_ids
+                assert "1" not in returned_res_ids
+                assert target_run_id in returned_res_ids
+                assert child_run_id in returned_res_ids
+                assert f"{target_run_id}:aabbccddeeff" in returned_res_ids
+
+                # 严格验证全部敏感值彻底脱敏、绝不以明文出现在诊断结果中
+                dumped = json.dumps(ops, ensure_ascii=False)
+                for raw_secret in (
+                    "sk-unrelated-leak-999",
+                    "tok-unrelated-leak-999",
+                    "sec-unrelated-leak-999",
+                    "sec-unrelated-budget",
+                    "sk-user-global-leak",
+                    "sk-live-secret-123",
+                    "tok-plain-123",
+                    "tok-access-123",
+                    "db-password-plain",
+                    "Bearer eyJ-live",
+                    "sid=plain-cookie",
+                    "cred-plain",
+                    "BEGIN PRIVATE KEY",
+                    "AKIA-PLAIN-KEY",
+                    "client-secret-plain",
+                    "header-key-plain",
+                    "child-secret-plain",
+                    "tok-budget-plain",
+                ):
+                    assert raw_secret not in dumped, f"敏感明文泄露进运维诊断结果: {raw_secret}"
+
+                main_ev = next(ev for ev in events if ev["action"] == "approval_policy_rejected")
+                det = main_ev["details"]
+                assert det["api_key"] == "***REDACTED***"
+                assert det["token"] == "***REDACTED***"
+                assert det["access_token"] == "***REDACTED***"
+                assert det["reserved_tokens"] == 100
+                assert det["reason"] == "high_risk_write_blocked"
+                assert det["nested"]["password"] == "***REDACTED***"
+                assert det["nested"]["authorization"] == "***REDACTED***"
+                assert det["nested"]["cookie"] == "***REDACTED***"
+                assert det["nested"]["credential"] == "***REDACTED***"
+                assert det["nested"]["private_key"] == "***REDACTED***"
+                assert det["nested"]["access_key"] == "***REDACTED***"
+                assert det["nested"]["client_secret"] == "***REDACTED***"
+                assert det["nested"]["safe_note"] == "preserve-non-sensitive-field"
+                assert det["items"][0]["x-api-key"] == "***REDACTED***"
+                assert det["items"][0]["total_tokens"] == 250
+
+                # 验证 max_policy_audit_events 参数化与边界钳制
+                ops_lim3 = await load_run_ops_diagnostics(
+                    db,
+                    target_run_id,
+                    include_subtree=True,
+                    max_policy_audit_events=3,
+                )
+                assert len(ops_lim3["blocking_policy_and_quota_limits"]["recent_policy_audit_events"]) == 3
+                ops_lim0 = await load_run_ops_diagnostics(
+                    db,
+                    target_run_id,
+                    include_subtree=True,
+                    max_policy_audit_events=0,
+                )
+                assert len(ops_lim0["blocking_policy_and_quota_limits"]["recent_policy_audit_events"]) == 1
+
+                # 共享 Agent 授权有效时 -> principal_active=True
+                live_before = ops["blocking_policy_and_quota_limits"]["live_policy_limits"]
+                assert live_before is not None
+                assert live_before["principal_active"] is True
+                assert live_before["principal_denial_reason"] is None
+
+                # 另一事务撤销共享 Agent 的 ResourceGrant -> 复用同一 Session 也必须实时报 AGENT_REVOKED！
+                async with sessions.begin() as revoke_db:
+                    with tenant_scope(1):
+                        g_row = await revoke_db.get(ResourceGrant, grant_id)
+                        assert g_row is not None
+                        g_row.is_deleted = g_row.id
+
+                ops_after_revoke = await load_run_ops_diagnostics(
+                    db,
+                    target_run_id,
+                    include_subtree=True,
+                    policy_settings=policy_settings,
+                )
+                live_after = ops_after_revoke["blocking_policy_and_quota_limits"]["live_policy_limits"]
+                assert live_after is not None
+                assert live_after["principal_active"] is False
+                assert live_after["principal_denial_reason"] == ToolAuthReason.AGENT_REVOKED.value
+    finally:
+        await engine.dispose()
+
+
+# ===========================================================================
+# Batch 5 专项验收 B：独立外部邮件网关（带外 SQLite）崩溃接管零重复发信闭环
+# ===========================================================================
+
+
+@pytest.mark.anyio
+async def test_issue48_05_external_email_gateway_crash_takeover_zero_duplicate_send(
+    tmp_path: Path,
+) -> None:
+    """独立带外外部业务服务（SimulatedProcurementEmailGateway，自有 SQLite 文件）端到端崩溃接管验证：
+    Worker 1 获有效人工审批 -> 触发外部发信 -> 外部网关持久化落盘 1 封邮件 -> Worker 1 写回 Y-Point DB 回执前崩溃 ->
+    Worker 2 接管 -> 封锁盲目重发 -> 核对外部网关回执（不重发）-> 人工/核对收敛为 SUCCEEDED 并完成任务 ->
+    独立外部网关数据库严格仅存在 1 封邮件（零重复外部副作用）。
+    """
+    gateway_db_path = tmp_path / "external_email_gateway.db"
+    gateway = SimulatedProcurementEmailGateway(gateway_db_path)
+    yp_engine = create_test_sqlite_engine(tmp_path / "yp-i48-email-crash.db")
+    sessions = async_sessionmaker(yp_engine, expire_on_commit=False)
+    settings = AppSettings()
+
+    try:
+        # 1) 初始化采购运行 + Worker 1 认领 + 人工审批通过（有效 ApprovedActionEvidence）
+        email_args = {
+            "to": "bid-desk@east-coldchain.example",
+            "subject": "华东区2026精密传感器入围中标通知书",
+            "body": "贵司已通过合规复核并正式入围，请于48小时内确认签约。",
+        }
+        _, email_args_digest, _ = canonicalize_tool_arguments(email_args)
+        email_spec = ToolSpec(
+            definition=ToolDefinition(
+                name="send_procurement_award_email",
+                display_name="向外部供应商发送不可逆中标通知邮件",
+                effect=ToolEffect.WRITE,
+                recovery=RecoveryPolicy.MANUAL,
+                call_kind=RunCallKind.TOOL,
+            ),
+            binding=ToolBinding(
+                tool_name="send_procurement_award_email",
+                decision=ToolAuthorizationDecision(
+                    outcome=ToolAuthOutcome.REQUIRE_APPROVAL,
+                    reason=ToolAuthReason.APPROVAL_REQUIRED,
+                ),
+                resource_type="external_email_gateway",
+                resource_id="procurement-smtp-1",
+                binding_version="external_email_gateway:send_procurement_award_email:v1",
+            ),
+            factory=None,
+            enabled=lambda _run: True,
+        )
+
+        async with sessions.begin() as db:
+            with tenant_scope(1):
+                db.add_all(
+                    [
+                        Tenant(id=1, slug="t1-email-gw", name="T1 Email", status=1, is_deleted=0),
+                        Admin(id=1, username="buyer_lead", password="x", role=UserRole.ADMIN, status=1, is_deleted=0),
+                    ]
+                )
+                await db.flush()
+                db.add(TenantMember(tenant_id=1, user_id=1))
+                db.add(
+                    AgentSession(
+                        id="sess-email-crash",
+                        owner_id=1,
+                        thread_id="th-email-crash",
+                        title="采购发信崩溃接管会话",
+                    )
+                )
+                await db.flush()
+                run = await create_run(
+                    db,
+                    1,
+                    agent_temperature=Decimal("0.3"),
+                    agent_system_prompt="你是采购发信专员。",
+                    agent_max_output_tokens=256,
+                    session_id="sess-email-crash",
+                    thread_id="th-email-crash",
+                    input_text="审批通过后向中标供应商发送唯一中标通知邮件",
+                )
+                w1_run = await claim_run(db, run.id, worker_id="w-email-1", lease_seconds=30)
+                w1_attempt = attempt_from_run(w1_run)
+                run_id = w1_run.id
+                snap = await save_step_snapshot(
+                    db,
+                    thread_id=w1_run.thread_id,
+                    run_id=run_id,
+                    owner_id=1,
+                    node_name="send_award_email",
+                    step_index=1,
+                    state=HarnessState(),
+                    lease_token=w1_attempt.token,
+                    tenant_id=1,
+                )
+                w1_run.checkpoint_id = snap.id
+                step_id = snap.id
+
+                facts = await resolve_run_policy_facts(db, w1_run, settings=settings, skip_agent_access=True)
+                binding = build_action_binding_payload(
+                    spec=email_spec,
+                    principal=facts.principal,
+                    args=email_args,
+                    ttl_seconds=3600,
+                )
+                intr = await persist_interrupt(
+                    db,
+                    run_id,
+                    w1_attempt,
+                    step_id,
+                    InterruptKind.TOOL_APPROVAL,
+                    {"actions": [{"call_id": "call-award-email-1", "name": email_spec.name, "binding": binding}]},
+                )
+                intr.state = InterruptState.RESOLVED
+                intr.resolution = {"approved": True, "decisions": ["approve"], "reviewer_id": 1}
+                intr_id = intr.id
+                await db.flush()
+
+                # 人工审批通过后，Worker 1 重新认领运行并核验 ApprovedActionEvidence，然后获取不可逆发信动作派发权
+                w1_resumed = await claim_run(db, run_id, worker_id="w-email-1", lease_seconds=30)
+                w1_attempt = attempt_from_run(w1_resumed)
+                approved_ev = ApprovedActionEvidence.from_binding_dict(intr_id, "call-award-email-1", binding)
+                assert approved_ev is not None
+                assert verify_action_approval_evidence(
+                    approved_ev,
+                    spec=email_spec,
+                    principal=facts.principal,
+                    args_digest=email_args_digest,
+                )
+
+                [planned_act] = await prepare_planned_tool_actions(
+                    db,
+                    tenant_id=1,
+                    run_id=run_id,
+                    committed_step_id=step_id,
+                    items=[
+                        PlannedToolActionInput(
+                            step_seq=0,
+                            tool_call_id="call-award-email-1",
+                            tool_name=email_spec.name,
+                            tool_version="v1",
+                            args_digest=email_args_digest,
+                            auth_ref=f"approval:{intr_id}",
+                            effect=ToolEffect.WRITE.value,
+                            recovery="irreversible",
+                        )
+                    ],
+                )
+                dispatched_act = await acquire_action_dispatch(
+                    db,
+                    planned_act.id,
+                    attempt=w1_attempt,
+                    auth_ref=f"approval:{intr_id}",
+                )
+                action_id = dispatched_act.id
+                assert dispatched_act.state == ToolActionState.DISPATCHING.value
+
+        # 2) Worker 1 调用外部邮件网关：外部服务持久化提交 1 封邮件，随后 Worker 1 在写回 Y-Point DB 前崩溃！
+        class _SimulatedWorkerCrashBeforeReceipt(RuntimeError):
+            pass
+
+        def _worker1_invoke_and_crash() -> None:
+            receipt = gateway.send_email(
+                idempotency_key=action_id,
+                to=email_args["to"],
+                subject=email_args["subject"],
+                body=email_args["body"],
+            )
+            assert receipt["status"] == "SENT"
+            raise _SimulatedWorkerCrashBeforeReceipt("SIGKILL after external SMTP commit, before Y-Point DB receipt")
+
+        with pytest.raises(_SimulatedWorkerCrashBeforeReceipt):
+            _worker1_invoke_and_crash()
+
+        # 验证崩溃后隔离状态：外部独立库已落盘 1 封邮件，Y-Point DB 仍停留在 DISPATCHING（未记录回执）
+        assert SimulatedProcurementEmailGateway(gateway_db_path).sent_count() == 1
+        async with sessions.begin() as db:
+            with tenant_scope(1):
+                crashed_act = await db.get(RunToolAction, action_id)
+                assert crashed_act is not None and crashed_act.state == ToolActionState.DISPATCHING.value
+                # 模拟 Worker 1 失联租约过期
+                crashed_run = await db.get(AgentRun, run_id)
+                assert crashed_run is not None
+                crashed_run.lease_expires_at = shanghai_now(naive=True) - timedelta(seconds=60)
+
+        # 3) Worker 2 故障转移接管：过期租约回退重排 -> 认领推进租约世代 -> 发现未决动作 -> 收敛为 UNKNOWN -> 严禁盲目重发 -> 核对外部回执完成
+        async with sessions.begin() as db:
+            with tenant_scope(1):
+                orphaned = await db.get(AgentRun, run_id)
+                assert orphaned is not None
+                requeued = await requeue_orphaned_run_for_failover(db, orphaned)
+                assert requeued is not None and requeued.state == RunState.QUEUED
+                w2_run = await claim_run(db, run_id, worker_id="w-email-2", lease_seconds=60)
+                w2_attempt = attempt_from_run(w2_run)
+                assert w2_attempt.epoch > w1_attempt.epoch
+
+                unresolved = await list_run_unresolved_actions(db, tenant_id=1, run_id=run_id)
+                assert [a.id for a in unresolved] == [action_id]
+
+                marked = await mark_dispatching_action_unknown(
+                    db,
+                    action_id,
+                    tenant_id=1,
+                    reason="worker1_crashed_before_receipt",
+                )
+                assert marked is True
+
+                # 盲目重发原动作或以同参数新建重复动作均必须被 RunConflictError 拦截
+                with pytest.raises(RunConflictError, match="禁止重复派发"):
+                    await acquire_action_dispatch(db, action_id, attempt=w2_attempt)
+                [dup_act] = await prepare_planned_tool_actions(
+                    db,
+                    tenant_id=1,
+                    run_id=run_id,
+                    committed_step_id=f"{step_id}-retry",
+                    items=[
+                        PlannedToolActionInput(
+                            step_seq=0,
+                            tool_call_id="call-award-email-dup",
+                            tool_name=email_spec.name,
+                            tool_version="v1",
+                            args_digest=email_args_digest,
+                            effect=ToolEffect.WRITE.value,
+                            recovery="irreversible",
+                        )
+                    ],
+                )
+                with pytest.raises(RunConflictError, match="核对确认前禁止重复派发"):
+                    await acquire_action_dispatch(db, dup_act.id, attempt=w2_attempt)
+                dup_act.state = ToolActionState.REJECTED.value
+                dup_act.result_ref = {"reason": "blocked_by_pending_unknown_external_action"}
+
+        # 运维诊断必须可见该 UNKNOWN 不可逆外部动作
+        async with sessions() as db:
+            with tenant_scope(1):
+                ops_mid = await load_run_ops_diagnostics(db, run_id, include_subtree=True)
+                assert any(a["action_id"] == action_id for a in ops_mid["unknown_operations"]["tool_actions"])
+                assert any(a["action_id"] == action_id for a in ops_mid["non_repeatable_external_actions"])
+
+        # Worker 2 向独立外部网关查询回执（零重新调用 send_email！），并据此完成对账收敛与任务完结
+        external_receipt = gateway.query_receipt(action_id)
+        assert external_receipt is not None and external_receipt["status"] == "SENT"
+
+        async with sessions.begin() as db:
+            with tenant_scope(1):
+                reconciled_act, superseded = await reconcile_unknown_action(
+                    db,
+                    action_id,
+                    tenant_id=1,
+                    outcome="confirm_succeeded",
+                    reconciled_by=1,
+                    evidence=external_receipt,
+                    result_content=f"已通过外部邮件网关回执确认送达: {external_receipt['message_id']}",
+                )
+                assert superseded is None
+                assert reconciled_act.state == ToolActionState.SUCCEEDED.value
+                assert reconciled_act.external_receipt is not None
+                assert reconciled_act.external_receipt["reconciliation"]["outcome"] == "confirm_succeeded"
+                assert reconciled_act.external_receipt["reconciliation"]["evidence"]["message_id"] == external_receipt["message_id"]
+
+                done_run = await complete_run(
+                    db,
+                    run_id,
+                    w2_attempt,
+                    final_text=f"中标通知邮件已核对送达（message_id={external_receipt['message_id']}），零重复发信。",
+                )
+                assert done_run.state == RunState.COMPLETED
+
+        # 最终强断言：独立带外 SQLite 网关库中严格仅有 1 封已发邮件，且 send_email 仅被调用过 1 次！
+        fresh_gateway = SimulatedProcurementEmailGateway(gateway_db_path)
+        assert fresh_gateway.sent_count() == 1
+        assert gateway.sent_count() == 1
+        assert gateway.send_email_calls == 1
+        async with sessions() as db:
+            with tenant_scope(1):
+                ops_final = await load_run_ops_diagnostics(db, run_id, include_subtree=True)
+                assert ops_final["unknown_operations"]["tool_actions"] == []
+                assert ops_final["current_objective"]["state"] == RunState.COMPLETED.value
+        print(
+            "\n[ISSUE48-EXT-EMAIL-GATEWAY] "
+            f"gateway_db={gateway_db_path.name} sent_count={fresh_gateway.sent_count()} "
+            f"send_calls={gateway.send_email_calls} message_id={external_receipt['message_id']} "
+            "crash_takeover_reconciled=OK"
+        )
+    finally:
+        await yp_engine.dispose()
+
+
+# ===========================================================================
+# Batch 5 专项验收 C：真实 PG16 10,000 次混合模型结算数据库基准
+# （WAL 字节、JSONB 体积、2-Worker 行锁等待 p95/max、yp_audit_event EXPLAIN ANALYZE BUFFERS）
+# ===========================================================================
+
+
+@pytest.mark.slow
+@pytest.mark.anyio
+async def test_issue48_06_pg16_10000_settlements_wal_jsonb_lock_wait_and_explain() -> None:
+    """在真实隔离 PG16 上执行 10,000 次真实混合模型结算（含 primary + compaction_summary + spilled UNKNOWN 迟到回执
+    + 2-Worker 并发 FOR UPDATE 行锁竞争），实测 WAL 增量、JSONB 字节体积、行锁等待与 yp_audit_event 索引执行计划。"""
+    async with isolated_postgres_db(
+        "yp_i48_10k",
+        pool_size=8,
+        max_overflow=4,
+        require_pg=False,
+    ) as (pg_engine, sessions, _db_name):
+        with system_cross_tenant_scope("i48_10k_seed"):
+            async with sessions.begin() as db:
+                db.add(Tenant(id=1, slug="t1-10k", name="T1 10K", status=1, is_deleted=0))
+                db.add(Admin(id=1, username="u1_10k", password="x", role=UserRole.ADMIN, status=1, is_deleted=0))
+                await db.flush()
+                db.add(TenantMember(tenant_id=1, user_id=1))
+                with tenant_scope(1):
+                    root = await create_run(
+                        db,
+                        1,
+                        agent_system_prompt="",
+                        agent_max_output_tokens=None,
+                        input_text="PG16-10K-MIXED-SETTLEMENTS",
+                        run_settings=RunRuntimeSettings(
+                            root_max_total_actions=50_000,
+                            root_max_model_calls=50_000,
+                            root_max_total_tokens=50_000_000,
+                            max_pending_unknown_model_ops=500,
+                        ),
+                    )
+                    claimed = await claim_run(db, root.id, worker_id="w-pg10k-main")
+                    root_attempt = attempt_from_run(claimed)
+                    root_run_id = claimed.id
+
+        async with pg_engine.connect() as conn:
+            start_lsn = (await conn.execute(text("SELECT pg_current_wal_lsn()"))).scalar_one()
+
+        wall_t0 = time.perf_counter()
+        spilled_unknown_count = 200
+        assert spilled_unknown_count > MAX_HOT_UNKNOWN_MODEL_OPS
+        bulk_mixed_count = 9_400
+        concurrent_per_worker = 200
+        total_expected_calls = spilled_unknown_count + bulk_mixed_count + concurrent_per_worker * 2
+        assert total_expected_calls == 10_000
+
+        # 1) 200 笔 UNKNOWN（超出 MAX_HOT_UNKNOWN_MODEL_OPS=64 溢出至 yp_audit_event）随后全部迟到回执真实结清（100 -> 30）
+        spilled_ops: list[str] = []
+        with tenant_scope(1):
+            for chunk_start in range(0, spilled_unknown_count, 50):
+                async with sessions.begin() as db:
+                    for idx in range(chunk_start + 1, min(spilled_unknown_count, chunk_start + 50) + 1):
+                        op_id = f"model:primary:{root_run_id}:{root_attempt.token}:{idx}"
+                        spilled_ops.append(op_id)
+                        ok, _, _ = await reserve_root_model_call(
+                            db,
+                            run_id=root_run_id,
+                            op_id=op_id,
+                            calls=1,
+                            reserve_tokens=100,
+                            role=ModelCallRole.PRIMARY.value,
+                            attempt=root_attempt,
+                            max_pending_unknown_model_ops=500,
+                        )
+                        assert ok is True
+                        await mark_root_model_call_unknown(
+                            db,
+                            run_id=root_run_id,
+                            op_id=op_id,
+                            calls=1,
+                            estimated_tokens=100,
+                            role=ModelCallRole.PRIMARY.value,
+                            attempt=root_attempt,
+                        )
+            for chunk_start in range(0, spilled_unknown_count, 50):
+                async with sessions.begin() as db:
+                    for op_id in spilled_ops[chunk_start : chunk_start + 50]:
+                        await settle_root_model_usage(
+                            db,
+                            run_id=root_run_id,
+                            op_id=op_id,
+                            model_calls=1,
+                            total_tokens=30,
+                            role=ModelCallRole.PRIMARY.value,
+                            attempt=root_attempt,
+                        )
+
+        # 2) 9,400 笔真实 PG16 混合结算（main primary + compaction_summary + subagent，穿插非顺序 op 触发 512 环缓冲淘汰）
+        roles_cycle = (
+            ModelCallRole.PRIMARY.value,
+            ModelCallRole.COMPACTION_SUMMARY.value,
+            ModelCallRole.SUBAGENT.value,
+        )
+        seq_cursor = spilled_unknown_count
+        sample_nonseq_op: str | None = None
+        with tenant_scope(1):
+            for chunk_start in range(0, bulk_mixed_count, 100):
+                async with sessions.begin() as db:
+                    locked_root = (
+                        await db.scalars(
+                            select(AgentRun)
+                            .where(AgentRun.id == root_run_id)
+                            .with_for_update()
+                            .execution_options(populate_existing=True)
+                        )
+                    ).one()
+                    for offset in range(chunk_start, min(bulk_mixed_count, chunk_start + 100)):
+                        role = roles_cycle[offset % len(roles_cycle)]
+                        if offset % 17 == 0:
+                            op_id = f"nonseq_pg10k:{offset}:{uuid4().hex[:8]}"
+                            if sample_nonseq_op is None:
+                                sample_nonseq_op = op_id
+                        else:
+                            seq_cursor += 1
+                            op_id = f"model:{role}:{root_run_id}:{root_attempt.token}:{seq_cursor}"
+                        ok_r, _, _ = await reserve_root_model_call(
+                            db,
+                            run_id=root_run_id,
+                            op_id=op_id,
+                            calls=1,
+                            reserve_tokens=60,
+                            role=role,
+                            locked_root=locked_root,
+                        )
+                        assert ok_r is True
+                        await settle_root_model_usage(
+                            db,
+                            run_id=root_run_id,
+                            op_id=op_id,
+                            model_calls=1,
+                            total_tokens=40,
+                            role=role,
+                            locked_root=locked_root,
+                        )
+
+        # 3) 2-Worker 并发行锁竞争阶段（2 × 200 = 400 笔独立事务并发竞争同一根运行 FOR UPDATE 行锁，实测锁等待 p95/max ms）
+        barrier = asyncio.Barrier(2)
+        lock_wait_latencies_ms: list[float] = []
+
+        async def _concurrent_settle_worker(worker_tag: str) -> None:
+            await barrier.wait()
+            local_latencies: list[float] = []
+            with tenant_scope(1):
+                for idx in range(1, concurrent_per_worker + 1):
+                    role = ModelCallRole.PRIMARY.value if idx % 2 == 1 else ModelCallRole.COMPACTION_SUMMARY.value
+                    op_id = f"model:{role}:{root_run_id}:conc_{worker_tag}:{idx}"
+                    t_s0 = time.perf_counter()
+                    async with sessions.begin() as db:
+                        ok_c, _, _ = await reserve_root_model_call(
+                            db,
+                            run_id=root_run_id,
+                            op_id=op_id,
+                            calls=1,
+                            reserve_tokens=60,
+                            role=role,
+                        )
+                        assert ok_c is True
+                        await settle_root_model_usage(
+                            db,
+                            run_id=root_run_id,
+                            op_id=op_id,
+                            model_calls=1,
+                            total_tokens=50,
+                            role=role,
+                        )
+                    local_latencies.append((time.perf_counter() - t_s0) * 1000.0)
+            lock_wait_latencies_ms.extend(local_latencies)
+
+        await asyncio.gather(_concurrent_settle_worker("w1"), _concurrent_settle_worker("w2"))
+
+        # 重放第 1 笔迟到回执与第 1 笔已淘汰非顺序回执 -> 严格零二次计费
+        assert sample_nonseq_op is not None
+        with tenant_scope(1):
+            async with sessions.begin() as db:
+                await settle_root_model_usage(
+                    db,
+                    run_id=root_run_id,
+                    op_id=spilled_ops[0],
+                    model_calls=1,
+                    total_tokens=999,
+                    role=ModelCallRole.PRIMARY.value,
+                )
+                await settle_root_model_usage(
+                    db,
+                    run_id=root_run_id,
+                    op_id=sample_nonseq_op,
+                    model_calls=1,
+                    total_tokens=888,
+                    role=ModelCallRole.PRIMARY.value,
+                )
+
+        wall_elapsed_s = time.perf_counter() - wall_t0
+
+        # 4) 采集真实 PG16 WAL、JSONB 字节大小、审计行数与 yp_audit_event EXPLAIN (ANALYZE, BUFFERS)
+        expected_total_tokens = spilled_unknown_count * 30 + bulk_mixed_count * 40 + (concurrent_per_worker * 2) * 50
+        with tenant_scope(1):
+            async with sessions() as db:
+                tracker_final = await load_root_budget_tracker(db, run_id=root_run_id)
+                assert tracker_final is not None
+                assert tracker_final.settled_model_calls == total_expected_calls
+                assert tracker_final.settled_total_tokens == expected_total_tokens
+                assert tracker_final.unknown_model_calls == 0
+                assert tracker_final.unknown_model_tokens == 0
+                assert tracker_final.spilled_unknown_model_ops_count == 0
+
+        async with pg_engine.connect() as conn:
+            end_lsn = (await conn.execute(text("SELECT pg_current_wal_lsn()"))).scalar_one()
+            wal_bytes = int(
+                (
+                    await conn.execute(
+                        text("SELECT pg_wal_lsn_diff(:end_lsn, :start_lsn)"),
+                        {"end_lsn": end_lsn, "start_lsn": start_lsn},
+                    )
+                ).scalar_one()
+            )
+            jsonb_bytes = int(
+                (
+                    await conn.execute(
+                        text("SELECT octet_length(CAST(root_budget_state AS text)) FROM yp_agent_run WHERE id = :rid"),
+                        {"rid": root_run_id},
+                    )
+                ).scalar_one()
+            )
+            audit_rows_total = int(
+                (
+                    await conn.execute(
+                        text("SELECT COUNT(*) FROM yp_audit_event WHERE tenant_id = 1 AND resource_type = :rtype"),
+                        {"rtype": ROOT_BUDGET_OP_AUDIT_RESOURCE_TYPE},
+                    )
+                ).scalar_one()
+            )
+
+        async with pg_engine.connect() as conn:
+            await (await conn.execution_options(isolation_level="AUTOCOMMIT")).execute(
+                text("VACUUM ANALYZE yp_audit_event")
+            )
+
+        target_sha = hashlib.sha256(sample_nonseq_op.encode("utf-8")).hexdigest()
+        target_res_id = f"{root_run_id}:{target_sha[:36]}"
+        explain_audit_sql = (
+            "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "
+            "SELECT subject_hash, details FROM yp_audit_event "
+            "WHERE tenant_id = :tid AND action = :act AND resource_type = :rtype "
+            "AND resource_id = :res_id AND is_deleted = 0"
+        )
+        async with pg_engine.connect() as conn:
+            raw_audit_plan = (
+                await conn.execute(
+                    text(explain_audit_sql),
+                    {
+                        "tid": 1,
+                        "act": ROOT_BUDGET_OP_AUDIT_ACTION,
+                        "rtype": ROOT_BUDGET_OP_AUDIT_RESOURCE_TYPE,
+                        "res_id": target_res_id,
+                    },
+                )
+            ).scalar_one()
+            await conn.rollback()
+        audit_plan_obj = raw_audit_plan[0] if isinstance(raw_audit_plan, list) else json.loads(raw_audit_plan)[0]
+        audit_plan_stats = _extract_pg_plan_stats(audit_plan_obj["Plan"])
+        audit_exec_ms = float(audit_plan_obj.get("Execution Time") or 0.0)
+        shared_hit = int(audit_plan_obj["Plan"].get("Shared Hit Blocks") or 0)
+        shared_read = int(audit_plan_obj["Plan"].get("Shared Read Blocks") or 0)
+
+        p50_lock_ms = _percentile(lock_wait_latencies_ms, 0.50)
+        p95_lock_ms = _percentile(lock_wait_latencies_ms, 0.95)
+        max_lock_ms = max(lock_wait_latencies_ms, default=0.0)
+
+        assert jsonb_bytes < 25_000, f"PG16 root_budget_state JSONB 超出 25,000B 上限: {jsonb_bytes} B"
+        assert wal_bytes > 0
+        assert audit_rows_total >= total_expected_calls
+        assert len(lock_wait_latencies_ms) == concurrent_per_worker * 2
+
+        bench_10k_report = {
+            "backend": "postgresql_16_isolated_temp_db",
+            "total_settlements": total_expected_calls,
+            "spilled_unknown_reconciled": spilled_unknown_count,
+            "bulk_mixed_settlements": bulk_mixed_count,
+            "concurrent_2worker_settlements": concurrent_per_worker * 2,
+            "wall_clock_seconds": round(wall_elapsed_s, 3),
+            "wal_bytes": wal_bytes,
+            "wal_mib": round(wal_bytes / (1024 * 1024), 2),
+            "final_root_budget_jsonb_bytes": jsonb_bytes,
+            "yp_audit_event_rows": audit_rows_total,
+            "concurrent_2worker_lock_wait_ms": {
+                "p50": round(p50_lock_ms, 3),
+                "p95": round(p95_lock_ms, 3),
+                "max": round(max_lock_ms, 3),
+            },
+            "yp_audit_event_explain": {
+                "plan_nodes": audit_plan_stats["node_types"],
+                "index_names": audit_plan_stats["index_names"],
+                "execution_ms": round(audit_exec_ms, 3),
+                "shared_hit_blocks": shared_hit,
+                "shared_read_blocks": shared_read,
+                "rows_removed_by_filter": audit_plan_stats["rows_removed_by_filter"],
+            },
+        }
+        print(f"\n[ISSUE48-PG16-10K-SETTLEMENT] {json.dumps(bench_10k_report, ensure_ascii=False)}")

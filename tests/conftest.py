@@ -42,6 +42,29 @@ def _ensure_test_registries_mutable() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
+def _isolate_global_memory_runtime() -> Iterator[None]:
+    """防止收集期导入 app.main 将全局 PG16 AsyncSessionLocal 注入记忆出站增强器，避免纯离线单测跨事件循环泄漏 asyncpg 连接。"""
+    from app.db.session import AsyncSessionLocal
+    from app.services.memory.hooks import MEMORY_PLUGIN_NAME
+    from app.services.memory.service import _RUNTIME_SLOT
+    from app.services.runtime.contracts import unregister_wire_request_enricher
+
+    def _clear_if_global_session() -> None:
+        rt = _RUNTIME_SLOT.get()
+        if rt is not None and rt.sessions is AsyncSessionLocal:
+            _RUNTIME_SLOT.clear()
+            unregister_wire_request_enricher(MEMORY_PLUGIN_NAME)
+
+    _clear_if_global_session()
+    try:
+        yield
+    finally:
+        if is_plugin_registries_frozen():
+            unfreeze_plugin_registries()
+        _clear_if_global_session()
+
+
+@pytest.fixture(autouse=True)
 def _default_test_tenant_scope() -> Iterator[None]:
     """默认在租户 1 作用域下运行单元测试；HTTP 请求由 MyMiddleware 强制重置为 UNSET。"""
     with tenant_scope(1):

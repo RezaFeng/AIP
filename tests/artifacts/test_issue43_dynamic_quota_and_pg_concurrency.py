@@ -32,11 +32,9 @@ from uuid import uuid4
 
 from pydantic_ai.exceptions import ModelRetry
 import pytest
-from sqlalchemy import select, text
-from sqlalchemy.engine import make_url
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.config import get_config
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisibility
 from app.core.enums.common import UserRole
@@ -50,7 +48,7 @@ from app.core.tenant import tenant_scope
 from app.models.agent import AgentConfig
 from app.models.artifact import Artifact
 from app.models.auth import Admin
-from app.models.base import Base, shanghai_now
+from app.models.base import shanghai_now
 from app.models.governance import ResourceGrant
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun
@@ -96,22 +94,9 @@ from app.services.tools.definitions import (
 )
 from tests.support.artifacts import parse_presigned_s3_url, put_presigned_upload
 from tests.support.models import invoke_tool
+from tests.support.postgres import isolated_postgres_db
 from tests.support.s3 import InMemoryS3Client
 from tests.support.v2 import create_test_sqlite_engine
-
-
-def _pg_urls(db_name: str) -> tuple[str, str] | None:
-    raw = get_config().database_url
-    try:
-        parsed = make_url(raw)
-    except Exception:
-        return None
-    if not parsed.drivername.startswith("postgresql"):
-        return None
-    return (
-        parsed.set(database="postgres").render_as_string(hide_password=False),
-        parsed.set(database=db_name).render_as_string(hide_password=False),
-    )
 
 
 def _list_s3_keys(fake_s3: InMemoryS3Client, settings: ArtifactStorageSettings) -> set[str]:
@@ -1365,21 +1350,6 @@ async def test_pg16_issue43_dual_connection_quota_race_concurrent_promote_and_le
     3) 并发显式发布 vs complete_run -> promote_pending_run_artifacts：严格遵守无环锁序，零 AB-BA 死锁、零超额、零重复写；
     4) 执行器失权（lease_epoch 推进）拦截 + 新主重试与同 publication_key 幂等重放。
     """
-    db_name = f"yp_issue43_{uuid4().hex[:10]}"
-    urls = _pg_urls(db_name)
-    if urls is None:
-        pytest.skip("当前环境未配置 PostgreSQL 连接，跳过 PG16 双连接配额并发实验")
-    admin_url, test_url = urls
-    admin_engine = create_async_engine(admin_url, isolation_level="AUTOCOMMIT")
-    try:
-        async with admin_engine.connect() as conn:
-            await conn.execute(text(f'CREATE DATABASE "{db_name}" TEMPLATE template0 ENCODING \'UTF8\''))
-    except Exception as exc:
-        await admin_engine.dispose()
-        pytest.skip(f"PostgreSQL 不可用，跳过 PG16 双连接配额并发实验: {exc}")
-
-    test_engine = create_async_engine(test_url, pool_size=8, max_overflow=4)
-    sessions = async_sessionmaker(test_engine, expire_on_commit=False)
     art_settings = ArtifactStorageSettings(
         s3_bucket=f"test-pg-i43-{uuid4().hex[:6]}",
         s3_prefix="y-point/artifacts/",
@@ -1388,12 +1358,7 @@ async def test_pg16_issue43_dual_connection_quota_race_concurrent_promote_and_le
     )
     fake_s3.create_bucket(Bucket=art_settings.s3_bucket)
 
-    try:
-        async with test_engine.begin() as conn:
-            await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
-            await conn.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm"))
-            await conn.run_sync(Base.metadata.create_all)
-
+    async with isolated_postgres_db("yp_issue43", pool_size=8, max_overflow=4) as (_test_engine, sessions, _db_name):
         with tenant_scope(1):
             await _seed_entities(
                 sessions,
@@ -1732,15 +1697,3 @@ async def test_pg16_issue43_dual_connection_quota_race_concurrent_promote_and_le
                     ).all()
                 )
             assert [a.id for a in r4_rows] == [won.id]
-    finally:
-        await test_engine.dispose()
-        async with admin_engine.connect() as conn:
-            await conn.execute(
-                text(
-                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
-                    "WHERE datname = :db_name AND pid <> pg_backend_pid()"
-                ),
-                {"db_name": db_name},
-            )
-            await conn.execute(text(f'DROP DATABASE IF EXISTS "{db_name}"'))
-        await admin_engine.dispose()

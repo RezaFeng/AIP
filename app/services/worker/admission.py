@@ -1063,6 +1063,14 @@ class DatabaseRunQueue:
                         is_resume = cand.row.state == RunState.INTERRUPTED
                         try:
                             async with db.begin_nested():
+                                if self._supports_skip_locked(db):
+                                    locked_id = await db.scalar(
+                                        select(AgentRun.id)
+                                        .where(AgentRun.id == rid)
+                                        .with_for_update(skip_locked=True)
+                                    )
+                                    if locked_id is None:
+                                        raise RunConflictError("运行行锁已被并发 Worker 占用")
                                 claim_fn = resume_interrupted_run if is_resume else claim_run
                                 run = await claim_fn(
                                     db,

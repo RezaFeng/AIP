@@ -1,4 +1,5 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+import re
 from typing import Any
 
 from ag_ui.core import EventType
@@ -10,7 +11,7 @@ from app.core.custom_exception import CustomException
 from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelThinkingMode
 from app.core.enums.run import InterruptState, RunState, ToolActionState, ToolFailureDisposition
-from app.core.enums.tool import RecoveryPolicy, ToolEffect
+from app.core.enums.tool import RecoveryPolicy, ToolAuthReason, ToolEffect
 from app.core.settings import AppSettings
 from app.models.auth import AuditEvent
 from app.models.run import (
@@ -25,7 +26,11 @@ from app.models.run import (
 from app.models.sandbox import SandboxLease, WorkspaceMergeIntent
 from app.schemas.run import RunEvalSampleOut, RunOut, RunPageOut, RunStepListOut, RunStepOut
 from app.services.artifacts.store import list_ready_deliverables_by_runs
-from app.services.auth.authorization import resolve_run_policy_facts
+from app.services.auth.authorization import (
+    check_run_agent_execution_allowed,
+    resolve_live_artifact_publish_policy,
+    resolve_run_policy_facts,
+)
 from app.services.runtime.contracts import evaluate_run_access
 from app.services.runtime.lifecycle import (
     TERMINAL_STATES,
@@ -374,6 +379,23 @@ async def extract_evaluation_sample(db: AsyncSession, run_id: str, actor_id: int
     )
 
 
+DEFAULT_OPS_POLICY_AUDIT_LIMIT = 64
+_MAX_OPS_POLICY_AUDIT_LIMIT = 256
+_OPS_AUDIT_REDACT_PLACEHOLDER = "***REDACTED***"
+_OPS_AUDIT_KEY_NORM_RE = re.compile(r"[^a-z0-9]")
+_OPS_AUDIT_SENSITIVE_MARKERS = (
+    "secret",
+    "password",
+    "passwd",
+    "authorization",
+    "apikey",
+    "cookie",
+    "credential",
+    "privatekey",
+    "accesskey",
+)
+_OPS_AUDIT_SAFE_TOKEN_KEYS = frozenset({"nextpagetoken", "pagetoken", "paginationtoken"})
+
 _NON_REPEATABLE_RECOVERIES = frozenset({RecoveryPolicy.MANUAL.value, "irreversible"})
 _NON_REPEATABLE_STATES = frozenset(
     {
@@ -395,6 +417,32 @@ _POLICY_AUDIT_KEYWORDS = (
     "unknown",
     "overflow",
 )
+
+
+def _is_sensitive_ops_audit_key(key: str) -> bool:
+    norm = _OPS_AUDIT_KEY_NORM_RE.sub("", key.lower())
+    if not norm:
+        return False
+    if any(marker in norm for marker in _OPS_AUDIT_SENSITIVE_MARKERS):
+        return True
+    if norm in _OPS_AUDIT_SAFE_TOKEN_KEYS or "tokens" in norm or norm.endswith("tokencount"):
+        return False
+    return "token" in norm
+
+
+def _redact_ops_audit_details(value: Any, *, _depth: int = 0) -> Any:
+    if _depth > 32:
+        return _OPS_AUDIT_REDACT_PLACEHOLDER
+    if isinstance(value, Mapping):
+        return {
+            str(k): _OPS_AUDIT_REDACT_PLACEHOLDER
+            if _is_sensitive_ops_audit_key(str(k))
+            else _redact_ops_audit_details(v, _depth=_depth + 1)
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_redact_ops_audit_details(item, _depth=_depth + 1) for item in value]
+    return value
 
 
 async def _collect_subtree_runs(db: AsyncSession, root_run: AgentRun) -> list[AgentRun]:
@@ -431,6 +479,7 @@ async def load_run_ops_diagnostics(
     *,
     include_subtree: bool = True,
     policy_settings: AppSettings | None = None,
+    max_policy_audit_events: int = DEFAULT_OPS_POLICY_AUDIT_LIMIT,
 ) -> dict[str, Any]:
     """仅基于持久化数据库状态聚合回答长周期 Agent 运维诊断 10 问（纯只读，零进程内存依赖）。
 
@@ -801,6 +850,18 @@ async def load_run_ops_diagnostics(
             and intr.resolution.get("approved") is False
         )
     ]
+    effective_audit_limit = max(1, min(_MAX_OPS_POLICY_AUDIT_LIMIT, int(max_policy_audit_events)))
+    scope_resource_ids: list[str] = list(dict.fromkeys(scope_run_ids))
+    if target_run.session_id:
+        scope_resource_ids.append(target_run.session_id)
+    if task_list.get("task_id"):
+        scope_resource_ids.append(str(task_list["task_id"]))
+    scope_resource_id_set = set(scope_resource_ids)
+    root_budget_prefix = f"{root_run.id}:"
+    escaped_root_budget_prefix = (
+        root_budget_prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    )
+    audit_fetch_limit = min(1024, max(effective_audit_limit, effective_audit_limit * 4))
     audit_rows = list(
         (
             await db.scalars(
@@ -809,32 +870,65 @@ async def load_run_ops_diagnostics(
                     AuditEvent.tenant_id == target_run.tenant_id,
                     AuditEvent.is_deleted == 0,
                     or_(
-                        AuditEvent.resource_id.in_(scope_run_ids),
-                        AuditEvent.actor_id == target_run.owner_id,
+                        AuditEvent.resource_id.in_(scope_resource_ids),
+                        and_(
+                            AuditEvent.resource_type == "root_budget_op",
+                            AuditEvent.resource_id.like(f"{escaped_root_budget_prefix}%", escape="\\"),
+                        ),
                     ),
                 )
                 .order_by(AuditEvent.create_time.desc(), AuditEvent.id.desc())
-                .limit(64)
+                .limit(audit_fetch_limit)
             )
         ).all()
     )
-    policy_audit_events = [
-        {
-            "id": ev.id,
-            "action": ev.action,
-            "resource_type": ev.resource_type,
-            "resource_id": ev.resource_id,
-            "details": ev.details,
-        }
-        for ev in audit_rows
-        if any(kw in ev.action.lower() for kw in _POLICY_AUDIT_KEYWORDS)
-    ]
+    policy_audit_events: list[dict[str, Any]] = []
+    for ev in audit_rows:
+        res_id = ev.resource_id or ""
+        in_lineage = (res_id in scope_resource_id_set) or (
+            ev.resource_type == "root_budget_op" and res_id.startswith(root_budget_prefix)
+        )
+        if not in_lineage:
+            continue
+        if not any(kw in ev.action.lower() for kw in _POLICY_AUDIT_KEYWORDS):
+            continue
+        policy_audit_events.append(
+            {
+                "id": ev.id,
+                "action": ev.action,
+                "resource_type": ev.resource_type,
+                "resource_id": ev.resource_id,
+                "details": _redact_ops_audit_details(ev.details),
+            }
+        )
+        if len(policy_audit_events) >= effective_audit_limit:
+            break
+
     live_policy_limits: dict[str, Any] | None = None
     if policy_settings is not None:
-        facts = await resolve_run_policy_facts(db, target_run, settings=policy_settings, skip_agent_access=True)
+        live_policy = await resolve_live_artifact_publish_policy(
+            db,
+            tenant_id=int(target_run.tenant_id),
+            owner_id=target_run.owner_id,
+            run=target_run,
+            settings=policy_settings,
+        )
+        facts = live_policy.policy_facts
+        if facts is None:
+            facts = await resolve_run_policy_facts(
+                db,
+                target_run,
+                settings=policy_settings,
+                skip_agent_access=False,
+            )
+        principal_active = bool(facts.principal_active)
+        principal_denial_reason = str(facts.principal_denial_reason) if facts.principal_denial_reason else None
+        if principal_active and not await check_run_agent_execution_allowed(db, target_run):
+            principal_active = False
+            principal_denial_reason = ToolAuthReason.AGENT_REVOKED.value
         live_policy_limits = {
-            "principal_active": facts.principal_active,
-            "principal_denial_reason": str(facts.principal_denial_reason) if facts.principal_denial_reason else None,
+            "principal_active": principal_active,
+            "principal_denial_reason": principal_denial_reason,
             "tenant_ceiling": facts.tenant_ceiling,
             "policy_version": facts.policy_version,
             "sandbox_network_enabled": facts.sandbox_network_enabled,

@@ -17,16 +17,14 @@ from uuid import uuid4
 from loguru import logger
 import pytest
 from sqlalchemy import func, select, text
-from sqlalchemy.engine import make_url
 from sqlalchemy.exc import OperationalError
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.config import get_config
 from app.core.enums.common import UserRole
 from app.core.enums.run import InterruptKind, InterruptState, RunExecutionMode, RunState, RunTriggerSource
 from app.core.tenant import tenant_scope
 from app.models.auth import Admin
-from app.models.base import Base, shanghai_now
+from app.models.base import shanghai_now
 from app.models.run import AgentRun, RunInterrupt
 from app.models.session import AgentSession
 from app.models.tenant import Tenant, TenantMember
@@ -51,6 +49,7 @@ from app.services.worker.admission import (
     RunningLoadSnapshot,
     _LiveFairScheduler,
 )
+from tests.support.postgres import isolated_postgres_db
 from tests.support.v2 import create_test_sqlite_engine
 
 
@@ -93,20 +92,6 @@ def _percentile(values: list[float], p: float) -> float:
     ordered = sorted(values)
     idx = min(len(ordered) - 1, max(0, math.ceil(len(ordered) * p) - 1))
     return ordered[idx]
-
-
-def _pg_urls(db_name: str) -> tuple[str, str] | None:
-    raw = get_config().database_url
-    try:
-        parsed = make_url(raw)
-    except Exception:
-        return None
-    if not parsed.drivername.startswith("postgresql"):
-        return None
-    return (
-        parsed.set(database="postgres").render_as_string(hide_password=False),
-        parsed.set(database=db_name).render_as_string(hide_password=False),
-    )
 
 
 def test_issue47_live_scheduler_and_scoring_are_pure_without_test_only_wrappers() -> None:
@@ -893,22 +878,7 @@ async def test_pg16_issue47_dual_worker_barrier_competition_zero_double_claim_an
     - Worker 优雅排空退回重排（requeue_run_for_drain）与子代理容器槽位并发上限。
     严格验证零双重认领、零虚假服务、零连接泄漏，finally 中 dispose + DROP DATABASE。
     """
-    db_name = f"yp_issue47_{uuid4().hex[:10]}"
-    urls = _pg_urls(db_name)
-    if urls is None:
-        pytest.skip("当前环境未配置 PostgreSQL 连接，跳过 PG16 双 Worker 同步屏障验证")
-    admin_url, test_url = urls
-    admin_engine = create_async_engine(admin_url, isolation_level="AUTOCOMMIT")
-    try:
-        async with admin_engine.connect() as conn:
-            await conn.execute(text(f'CREATE DATABASE "{db_name}" TEMPLATE template0 ENCODING \'UTF8\''))
-    except Exception as exc:
-        await admin_engine.dispose()
-        pytest.skip(f"PostgreSQL 不可用，跳过 PG16 双 Worker 同步屏障验证: {exc}")
-
     prev_max_parallel_subagents = get_max_parallel_subagents()
-    test_engine = create_async_engine(test_url, pool_size=12, max_overflow=4)
-    sessions = async_sessionmaker(test_engine, expire_on_commit=False)
     tenant_cap_guard_name = f"issue47_pg_tenant_cap_{uuid4().hex[:8]}"
     tenant_cap_limit: dict[int, int] = {}
 
@@ -937,318 +907,303 @@ async def test_pg16_issue47_dual_worker_barrier_competition_zero_double_claim_an
     try:
         register_delegation_plugins()
         set_max_parallel_subagents(2)
-        async with test_engine.begin() as conn:
-            await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
-            await conn.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm"))
-            await conn.run_sync(Base.metadata.create_all)
+        async with isolated_postgres_db("yp_issue47", pool_size=12, max_overflow=4) as (_test_engine, sessions, _db_name):
+            sess_t1 = str(uuid4())
+            thread_t1 = str(uuid4())
+            sess_t2 = str(uuid4())
+            thread_t2 = str(uuid4())
 
-        sess_t1 = str(uuid4())
-        thread_t1 = str(uuid4())
-        sess_t2 = str(uuid4())
-        thread_t2 = str(uuid4())
-
-        async with sessions.begin() as db:
-            db.add_all(
-                [
-                    Tenant(id=1, slug="t1-i47", name="租户1", status=1, is_deleted=0),
-                    Tenant(id=2, slug="t2-i47", name="租户2", status=1, is_deleted=0),
-                    Admin(id=1, username="u1_i47", password="x", role=UserRole.USER, status=1, is_deleted=0),
-                    Admin(id=2, username="u2_i47", password="x", role=UserRole.USER, status=1, is_deleted=0),
-                ]
-            )
-            await db.flush()
-            with tenant_scope(1):
+            async with sessions.begin() as db:
                 db.add_all(
                     [
-                        TenantMember(tenant_id=1, user_id=1, status=1, is_deleted=0),
-                        AgentSession(id=sess_t1, tenant_id=1, owner_id=1, thread_id=thread_t1, title="T1会话", archived=False, version=1),
+                        Tenant(id=1, slug="t1-i47", name="租户1", status=1, is_deleted=0),
+                        Tenant(id=2, slug="t2-i47", name="租户2", status=1, is_deleted=0),
+                        Admin(id=1, username="u1_i47", password="x", role=UserRole.USER, status=1, is_deleted=0),
+                        Admin(id=2, username="u2_i47", password="x", role=UserRole.USER, status=1, is_deleted=0),
                     ]
                 )
                 await db.flush()
-            with tenant_scope(2):
-                db.add_all(
-                    [
-                        TenantMember(tenant_id=2, user_id=2, status=1, is_deleted=0),
-                        AgentSession(id=sess_t2, tenant_id=2, owner_id=2, thread_id=thread_t2, title="T2会话", archived=False, version=1),
-                    ]
-                )
-                await db.flush()
-
-        base = shanghai_now(naive=True)
-        policy = FairSchedulingPolicy(aging_step_seconds=180.0, background_min_share_interval=8)
-        w1_queue = DatabaseRunQueue(sessions, max_parallel_subagents=2, policy=policy)
-        w2_queue = DatabaseRunQueue(sessions, max_parallel_subagents=2, policy=policy)
-
-        # --- 阶段 1：Worker 1 连续成功认领 7 条租户 1 P0 交互任务，使低优保底连续计数达到 7 ---
-        with tenant_scope(2):
-            async with sessions.begin() as db:
-                t2_parent = await create_run(db, owner_id=2, input_text="pg-t2-parent")
-                t2_parent.state = RunState.INTERRUPTED
-                t2_parent_id = t2_parent.id
-                bg1 = await create_run(
-                    db,
-                    owner_id=2,
-                    parent_run_id=t2_parent_id,
-                    execution_mode=RunExecutionMode.BACKGROUND.value,
-                    trigger_source=RunTriggerSource.DELEGATION.value,
-                    input_text="pg-bg-1",
-                )
-                bg1.create_time = base - timedelta(seconds=10)
-                bg2 = await create_run(
-                    db,
-                    owner_id=2,
-                    parent_run_id=t2_parent_id,
-                    execution_mode=RunExecutionMode.BACKGROUND.value,
-                    trigger_source=RunTriggerSource.DELEGATION.value,
-                    input_text="pg-bg-2",
-                )
-                bg2.create_time = base - timedelta(seconds=9)
-                bg1_id, bg2_id = bg1.id, bg2.id
-
-        for idx in range(7):
-            with tenant_scope(1):
-                async with sessions.begin() as db:
-                    r = await create_run(db, owner_id=1, input_text=f"pg-p0-{idx}")
-                    r.create_time = base + timedelta(seconds=idx)
-            claimed = await w1_queue.claim_batch(1, include_approved=False, worker_id="pg-w1")
-            assert len(claimed) == 1 and claimed[0].run.tenant_id == 1
-            with tenant_scope(1):
-                async with sessions.begin() as db:
-                    await complete_run(db, claimed[0].run.id, attempt_from_run(claimed[0].run), final_text="ok")
-
-        assert w1_queue._tier_wait_streak[3] == 7
-        assert w1_queue._tenant_vservice.get(1, 0) == 7
-
-        # 入队租户 1 的 P0-8，然后让 Worker 1（streak=7 目标 BG-1）与 Worker 2（直接抢占 BG-1）在 PG16 同步屏障并发碰撞
-        with tenant_scope(1):
-            async with sessions.begin() as db:
-                p0_8 = await create_run(db, owner_id=1, input_text="pg-p0-8")
-                p0_8.create_time = base + timedelta(seconds=10)
-                p0_8_id = p0_8.id
-
-        race_barrier = asyncio.Barrier(2)
-
-        async def _w1_claim_8th() -> list[str]:
-            # 在 Phase 1 扫描完成后、Phase 2 开始前同步等待 Worker 2，确保真实 PG16 并发碰撞 BG-1
-            orig_load = w1_queue._load_running_load
-            waited = False
-
-            async def _load_with_barrier(db: AsyncSession) -> RunningLoadSnapshot:
-                nonlocal waited
-                snap = await orig_load(db)
-                if not waited:
-                    waited = True
-                    await race_barrier.wait()
-                return snap
-
-            w1_queue._load_running_load = _load_with_barrier  # type: ignore[method-assign]
-            try:
-                res = await w1_queue.claim_batch(1, include_approved=False, worker_id="pg-w1")
-                return [item.run.id for item in res]
-            finally:
-                w1_queue._load_running_load = orig_load  # type: ignore[method-assign]
-
-        async def _w2_steal_bg1() -> str | None:
-            await race_barrier.wait()
-            with tenant_scope(2):
-                try:
-                    async with sessions.begin() as db:
-                        stolen = await claim_run(db, bg1_id, worker_id="pg-w2-steal")
-                        return stolen.id
-                except RunConflictError:
-                    return None
-
-        w1_8th_ids, w2_stolen_id = await asyncio.gather(_w1_claim_8th(), _w2_steal_bg1())
-        assert len(w1_8th_ids) == 1
-        assert w1_8th_ids[0] in (bg1_id, bg2_id), f"第 8 槽必须兑现给后台任务 BG-1/BG-2，实际={w1_8th_ids} (p0_8={p0_8_id})"
-        if w2_stolen_id == bg1_id:
-            # Worker 2 成功抢走 BG-1 -> Worker 1 必须在同批内顺延认领 BG-2，零双重认领且零虚假服务！
-            assert w1_8th_ids == [bg2_id]
-            assert w1_queue.metrics_snapshot().conflict_skips_total >= 1
-        else:
-            # Worker 1 先拿到 BG-1 -> Worker 2 抢占失败，零双重认领
-            assert w1_8th_ids == [bg1_id]
-            assert w2_stolen_id is None
-        assert w1_queue.metrics_snapshot().claimed_total == 8
-        assert w1_queue.metrics_snapshot().claimed_by_tenant == {1: 7, 2: 1}
-        assert w1_queue._tenant_vservice.get(1, 0) == 6
-        assert w1_queue._tenant_vservice.get(2, 0) == 0
-
-        # 清理阶段 1 活跃运行
-        async with sessions() as db:
-            active_rows = (
-                await db.scalars(select(AgentRun).where(AgentRun.id.in_([bg1_id, bg2_id]), AgentRun.state == RunState.RUNNING))
-            ).all()
-        for r in active_rows:
-            with tenant_scope(r.tenant_id):
-                async with sessions.begin() as db:
-                    await complete_run(db, r.id, attempt_from_run(r), final_text="done-s1")
-
-        # --- 阶段 2：混入审批恢复、过期任务、租户并发上限、Worker 排空退回的双 Worker 同步屏障竞争 ---
-        register_run_claim_guard(tenant_cap_guard_name, _tenant_concurrency_cap_guard)
-        tenant_cap_limit[1] = 2  # 租户 1 最多同时 2 条 RUNNING
-
-        approved_id: str
-        expired_id: str
-        drain_target_id: str
-        t1_burst_ids: list[str] = []
-        t2_normal_ids: list[str] = []
-
-        with tenant_scope(1):
-            async with sessions.begin() as db:
-                # 1) 4 条租户 1 P0 任务（含 1 条将在 Phase 2 前触发过期的任务 + 3 条受租户并发上限=2 约束的任务）
-                for idx in range(3):
-                    r = await create_run(db, owner_id=1, input_text=f"pg-cap-t1-{idx}")
-                    r.create_time = base + timedelta(seconds=20 + idx)
-                    t1_burst_ids.append(r.id)
-                exp_run = await create_run(db, owner_id=1, input_text="pg-expired-run", max_queue_wait_seconds=10)
-                exp_run.create_time = base + timedelta(seconds=19)
-                # 设置为已过期，验证 Phase 1 过滤 + 再造 1 条 Phase 2 临门过期
-                exp_run.queue_expires_at = shanghai_now(naive=True) - timedelta(seconds=5)
-                expired_id = exp_run.id
-
-                # 2) 1 条待排空退回任务（先被 w1 认领，再 drain 退回 QUEUED，再被双 Worker 争抢）
-                dr = await create_run(db, owner_id=1, input_text="pg-drain-run")
-                dr_claimed = await claim_run(db, dr.id, worker_id="pg-w-draining")
-                dr_requeued = await requeue_run_for_drain(
-                    db,
-                    dr.id,
-                    attempt_from_run(dr_claimed),
-                    checkpoint_id="ckpt-pg-drain",
-                )
-                assert dr_requeued is not None and dr_requeued.state == RunState.QUEUED
-                drain_target_id = dr.id
-
-        with tenant_scope(2):
-            async with sessions.begin() as db:
-                # 3) 1 条已审批通过待恢复的 INTERRUPTED 任务（老化 10 分钟晋升 Tier 0）
-                app_r = await create_run(db, owner_id=2, input_text="pg-approved-resume")
-                app_c = await claim_run(db, app_r.id, worker_id="pg-w-init")
-                app_c.state = RunState.INTERRUPTED
-                app_c.checkpoint_id = "ckpt-pg-app-1"
-                app_c.worker_id = None
-                app_c.lease_token = None
-                app_c.lease_expires_at = None
-                app_c.create_time = base - timedelta(hours=1)
-                app_c.update_time = base - timedelta(seconds=600)
-                db.add(
-                    RunInterrupt(
-                        id=f"intr-{uuid4().hex[:10]}",
-                        tenant_id=2,
-                        run_id=app_c.id,
-                        owner_id=2,
-                        checkpoint_id="ckpt-pg-app-1",
-                        kind=InterruptKind.TOOL_APPROVAL,
-                        state=InterruptState.RESOLVED,
-                        payload={},
-                        resolution={"approved": True},
+                with tenant_scope(1):
+                    db.add_all(
+                        [
+                            TenantMember(tenant_id=1, user_id=1, status=1, is_deleted=0),
+                            AgentSession(id=sess_t1, tenant_id=1, owner_id=1, thread_id=thread_t1, title="T1会话", archived=False, version=1),
+                        ]
                     )
-                )
-                approved_id = app_c.id
+                    await db.flush()
+                with tenant_scope(2):
+                    db.add_all(
+                        [
+                            TenantMember(tenant_id=2, user_id=2, status=1, is_deleted=0),
+                            AgentSession(id=sess_t2, tenant_id=2, owner_id=2, thread_id=thread_t2, title="T2会话", archived=False, version=1),
+                        ]
+                    )
+                    await db.flush()
 
-                # 4) 3 条租户 2 常规任务（验证租户 1 触顶并发上限=2 时同批顺延至租户 2，绝不饥饿也不记虚假服务）
-                for idx in range(3):
-                    r = await create_run(db, owner_id=2, input_text=f"pg-t2-normal-{idx}")
-                    r.create_time = base + timedelta(seconds=25 + idx)
-                    t2_normal_ids.append(r.id)
+            base = shanghai_now(naive=True)
+            policy = FairSchedulingPolicy(aging_step_seconds=180.0, background_min_share_interval=8)
+            w1_queue = DatabaseRunQueue(sessions, max_parallel_subagents=2, policy=policy)
+            w2_queue = DatabaseRunQueue(sessions, max_parallel_subagents=2, policy=policy)
 
-        # 双 Worker 同步屏障并发认领（每 Worker limit=4）
-        mix_barrier = asyncio.Barrier(2)
-        w1_before = w1_queue.metrics_snapshot().claimed_total
-        w2_before = w2_queue.metrics_snapshot().claimed_total
-
-        async def _barrier_claim(q: DatabaseRunQueue, wid: str) -> list[tuple[str, int, bool]]:
-            await mix_barrier.wait()
-            batch = await q.claim_batch(4, include_approved=True, worker_id=wid)
-            return [(item.run.id, int(item.run.tenant_id), item.resumed) for item in batch]
-
-        w1_mix, w2_mix = await asyncio.gather(
-            _barrier_claim(w1_queue, "pg-w1"),
-            _barrier_claim(w2_queue, "pg-w2"),
-        )
-        all_mix_ids = [rid for rid, _, _ in (*w1_mix, *w2_mix)]
-        # 1) 严格零双重认领
-        assert len(all_mix_ids) == len(set(all_mix_ids)), f"检测到双重认领: w1={w1_mix}, w2={w2_mix}"
-        # 2) 已过期任务绝不被认领
-        assert expired_id not in all_mix_ids
-        # 3) 老化已审批恢复任务必须成功恢复（resumed=True）
-        approved_hits = [item for item in (*w1_mix, *w2_mix) if item[0] == approved_id]
-        assert len(approved_hits) == 1 and approved_hits[0][2] is True
-        # 4) 租户 1 严格遵守并发上限=2（至多 2 条同时 RUNNING），且租户 2 任务不被租户 1 触顶阻断
-        t1_claimed_now = [rid for rid, tid, _ in (*w1_mix, *w2_mix) if tid == 1]
-        t2_claimed_now = [rid for rid, tid, _ in (*w1_mix, *w2_mix) if tid == 2]
-        assert len(t1_claimed_now) <= 2, f"租户 1 超出并发上限 2: {t1_claimed_now}"
-        assert len(t2_claimed_now) >= 2, f"租户 1 触顶时租户 2 应正常获得槽位: {t2_claimed_now}"
-
-        # 5) 严格零虚假服务：每个 Worker 的 claimed_total 增量严格等于实际成功提交的条数
-        w1_snap = w1_queue.metrics_snapshot()
-        w2_snap = w2_queue.metrics_snapshot()
-        assert w1_snap.claimed_total - w1_before == len(w1_mix)
-        assert w2_snap.claimed_total - w2_before == len(w2_mix)
-        assert sum(w1_snap.claimed_by_base_tier.values()) == w1_snap.claimed_total
-        assert sum(w2_snap.claimed_by_base_tier.values()) == w2_snap.claimed_total
-        assert (w1_snap.conflict_skips_total + w2_snap.conflict_skips_total) >= 1
-
-        # 6) 释放本轮运行后继续排空剩余（含 drain_target_id、p0_8_id 与其余排队任务），确认全部可完成且零卡死
-        for rid, tid, _ in (*w1_mix, *w2_mix):
-            with tenant_scope(tid):
+            # --- 阶段 1：Worker 1 连续成功认领 7 条租户 1 P0 交互任务，使低优保底连续计数达到 7 ---
+            with tenant_scope(2):
                 async with sessions.begin() as db:
-                    row = await db.get(AgentRun, rid)
-                    assert row is not None and row.state == RunState.RUNNING
-                    await complete_run(db, row.id, attempt_from_run(row), final_text="done-mix-1")
+                    t2_parent = await create_run(db, owner_id=2, input_text="pg-t2-parent")
+                    t2_parent.state = RunState.INTERRUPTED
+                    t2_parent_id = t2_parent.id
+                    bg1 = await create_run(
+                        db,
+                        owner_id=2,
+                        parent_run_id=t2_parent_id,
+                        execution_mode=RunExecutionMode.BACKGROUND.value,
+                        trigger_source=RunTriggerSource.DELEGATION.value,
+                        input_text="pg-bg-1",
+                    )
+                    bg1.create_time = base - timedelta(seconds=10)
+                    bg2 = await create_run(
+                        db,
+                        owner_id=2,
+                        parent_run_id=t2_parent_id,
+                        execution_mode=RunExecutionMode.BACKGROUND.value,
+                        trigger_source=RunTriggerSource.DELEGATION.value,
+                        input_text="pg-bg-2",
+                    )
+                    bg2.create_time = base - timedelta(seconds=9)
+                    bg1_id, bg2_id = bg1.id, bg2.id
 
-        # 解除上限前再跑一轮确认 drain_target_id 与剩余任务均能被正常认领（且 drain_target lease_epoch 递增）
-        remaining_claimed: dict[str, AgentRun] = {}
-        for _ in range(4):
-            b_a = await w1_queue.claim_batch(2, include_approved=True, worker_id="pg-w1")
-            b_b = await w2_queue.claim_batch(2, include_approved=True, worker_id="pg-w2")
-            both = [*b_a, *b_b]
-            if not both:
-                break
-            for item in both:
-                assert item.run.id not in remaining_claimed
-                remaining_claimed[item.run.id] = item.run
-                with tenant_scope(item.run.tenant_id):
+            for idx in range(7):
+                with tenant_scope(1):
                     async with sessions.begin() as db:
-                        await complete_run(db, item.run.id, attempt_from_run(item.run), final_text="done-mix-rest")
+                        r = await create_run(db, owner_id=1, input_text=f"pg-p0-{idx}")
+                        r.create_time = base + timedelta(seconds=idx)
+                claimed = await w1_queue.claim_batch(1, include_approved=False, worker_id="pg-w1")
+                assert len(claimed) == 1 and claimed[0].run.tenant_id == 1
+                with tenant_scope(1):
+                    async with sessions.begin() as db:
+                        await complete_run(db, claimed[0].run.id, attempt_from_run(claimed[0].run), final_text="ok")
 
-        all_completed_ids = set(all_mix_ids) | set(remaining_claimed.keys())
-        assert drain_target_id in all_completed_ids
-        assert p0_8_id in all_completed_ids
-        assert set(t1_burst_ids).issubset(all_completed_ids)
-        assert set(t2_normal_ids).issubset(all_completed_ids)
-        assert expired_id not in all_completed_ids
+            assert w1_queue._tier_wait_streak[3] == 7
+            assert w1_queue._tenant_vservice.get(1, 0) == 7
 
-        # 核验数据库内 drain_target_id 已完成且世代递增（>= 2）
-        async with sessions() as db:
-            final_drain = await db.get(AgentRun, drain_target_id)
-            assert final_drain is not None
-            assert final_drain.state == RunState.COMPLETED
-            assert int(final_drain.lease_epoch or 0) >= 2
+            # 入队租户 1 的 P0-8，然后让 Worker 1（streak=7 目标 BG-1）与 Worker 2（直接抢占 BG-1）在 PG16 同步屏障并发碰撞
+            with tenant_scope(1):
+                async with sessions.begin() as db:
+                    p0_8 = await create_run(db, owner_id=1, input_text="pg-p0-8")
+                    p0_8.create_time = base + timedelta(seconds=10)
+                    p0_8_id = p0_8.id
 
-        logger.info(
-            "[Issue47-PG16-DualWorker] w1_snap={} w2_snap={} mix_w1={} mix_w2={}",
-            w1_queue.metrics_snapshot(),
-            w2_queue.metrics_snapshot(),
-            len(w1_mix),
-            len(w2_mix),
-        )
+            race_barrier = asyncio.Barrier(2)
+
+            async def _w1_claim_8th() -> list[str]:
+                # 在 Phase 1 扫描完成后、Phase 2 开始前同步等待 Worker 2，确保真实 PG16 并发碰撞 BG-1
+                orig_load = w1_queue._load_running_load
+                waited = False
+
+                async def _load_with_barrier(db: AsyncSession) -> RunningLoadSnapshot:
+                    nonlocal waited
+                    snap = await orig_load(db)
+                    if not waited:
+                        waited = True
+                        await race_barrier.wait()
+                    return snap
+
+                w1_queue._load_running_load = _load_with_barrier  # type: ignore[method-assign]
+                try:
+                    res = await w1_queue.claim_batch(1, include_approved=False, worker_id="pg-w1")
+                    return [item.run.id for item in res]
+                finally:
+                    w1_queue._load_running_load = orig_load  # type: ignore[method-assign]
+
+            async def _w2_steal_bg1() -> str | None:
+                await race_barrier.wait()
+                with tenant_scope(2):
+                    try:
+                        async with sessions.begin() as db:
+                            stolen = await claim_run(db, bg1_id, worker_id="pg-w2-steal")
+                            return stolen.id
+                    except RunConflictError:
+                        return None
+
+            w1_8th_ids, w2_stolen_id = await asyncio.gather(_w1_claim_8th(), _w2_steal_bg1())
+            assert len(w1_8th_ids) == 1
+            assert w1_8th_ids[0] in (bg1_id, bg2_id), f"第 8 槽必须兑现给后台任务 BG-1/BG-2，实际={w1_8th_ids} (p0_8={p0_8_id})"
+            if w2_stolen_id == bg1_id:
+                # Worker 2 成功抢走 BG-1 -> Worker 1 必须在同批内顺延认领 BG-2，零双重认领且零虚假服务！
+                assert w1_8th_ids == [bg2_id]
+                assert w1_queue.metrics_snapshot().conflict_skips_total >= 1
+            else:
+                # Worker 1 先拿到 BG-1 -> Worker 2 抢占失败，零双重认领
+                assert w1_8th_ids == [bg1_id]
+                assert w2_stolen_id is None
+            assert w1_queue.metrics_snapshot().claimed_total == 8
+            assert w1_queue.metrics_snapshot().claimed_by_tenant == {1: 7, 2: 1}
+            assert w1_queue._tenant_vservice.get(1, 0) == 6
+            assert w1_queue._tenant_vservice.get(2, 0) == 0
+
+            # 清理阶段 1 活跃运行
+            async with sessions() as db:
+                active_rows = (
+                    await db.scalars(select(AgentRun).where(AgentRun.id.in_([bg1_id, bg2_id]), AgentRun.state == RunState.RUNNING))
+                ).all()
+            for r in active_rows:
+                with tenant_scope(r.tenant_id):
+                    async with sessions.begin() as db:
+                        await complete_run(db, r.id, attempt_from_run(r), final_text="done-s1")
+
+            # --- 阶段 2：混入审批恢复、过期任务、租户并发上限、Worker 排空退回的双 Worker 同步屏障竞争 ---
+            register_run_claim_guard(tenant_cap_guard_name, _tenant_concurrency_cap_guard)
+            tenant_cap_limit[1] = 2  # 租户 1 最多同时 2 条 RUNNING
+
+            approved_id: str
+            expired_id: str
+            drain_target_id: str
+            t1_burst_ids: list[str] = []
+            t2_normal_ids: list[str] = []
+
+            with tenant_scope(1):
+                async with sessions.begin() as db:
+                    # 1) 4 条租户 1 P0 任务（含 1 条将在 Phase 2 前触发过期的任务 + 3 条受租户并发上限=2 约束的任务）
+                    for idx in range(3):
+                        r = await create_run(db, owner_id=1, input_text=f"pg-cap-t1-{idx}")
+                        r.create_time = base + timedelta(seconds=20 + idx)
+                        t1_burst_ids.append(r.id)
+                    exp_run = await create_run(db, owner_id=1, input_text="pg-expired-run", max_queue_wait_seconds=10)
+                    exp_run.create_time = base + timedelta(seconds=19)
+                    # 设置为已过期，验证 Phase 1 过滤 + 再造 1 条 Phase 2 临门过期
+                    exp_run.queue_expires_at = shanghai_now(naive=True) - timedelta(seconds=5)
+                    expired_id = exp_run.id
+
+                    # 2) 1 条待排空退回任务（先被 w1 认领，再 drain 退回 QUEUED，再被双 Worker 争抢）
+                    dr = await create_run(db, owner_id=1, input_text="pg-drain-run")
+                    dr_claimed = await claim_run(db, dr.id, worker_id="pg-w-draining")
+                    dr_requeued = await requeue_run_for_drain(
+                        db,
+                        dr.id,
+                        attempt_from_run(dr_claimed),
+                        checkpoint_id="ckpt-pg-drain",
+                    )
+                    assert dr_requeued is not None and dr_requeued.state == RunState.QUEUED
+                    drain_target_id = dr.id
+
+            with tenant_scope(2):
+                async with sessions.begin() as db:
+                    # 3) 1 条已审批通过待恢复的 INTERRUPTED 任务（老化 10 分钟晋升 Tier 0）
+                    app_r = await create_run(db, owner_id=2, input_text="pg-approved-resume")
+                    app_c = await claim_run(db, app_r.id, worker_id="pg-w-init")
+                    app_c.state = RunState.INTERRUPTED
+                    app_c.checkpoint_id = "ckpt-pg-app-1"
+                    app_c.worker_id = None
+                    app_c.lease_token = None
+                    app_c.lease_expires_at = None
+                    app_c.create_time = base - timedelta(hours=1)
+                    app_c.update_time = base - timedelta(seconds=600)
+                    db.add(
+                        RunInterrupt(
+                            id=f"intr-{uuid4().hex[:10]}",
+                            tenant_id=2,
+                            run_id=app_c.id,
+                            owner_id=2,
+                            checkpoint_id="ckpt-pg-app-1",
+                            kind=InterruptKind.TOOL_APPROVAL,
+                            state=InterruptState.RESOLVED,
+                            payload={},
+                            resolution={"approved": True},
+                        )
+                    )
+                    approved_id = app_c.id
+
+                    # 4) 3 条租户 2 常规任务（验证租户 1 触顶并发上限=2 时同批顺延至租户 2，绝不饥饿也不记虚假服务）
+                    for idx in range(3):
+                        r = await create_run(db, owner_id=2, input_text=f"pg-t2-normal-{idx}")
+                        r.create_time = base + timedelta(seconds=25 + idx)
+                        t2_normal_ids.append(r.id)
+
+            # 双 Worker 同步屏障并发认领（每 Worker limit=4）
+            mix_barrier = asyncio.Barrier(2)
+            w1_before = w1_queue.metrics_snapshot().claimed_total
+            w2_before = w2_queue.metrics_snapshot().claimed_total
+
+            async def _barrier_claim(q: DatabaseRunQueue, wid: str) -> list[tuple[str, int, bool]]:
+                await mix_barrier.wait()
+                batch = await q.claim_batch(4, include_approved=True, worker_id=wid)
+                return [(item.run.id, int(item.run.tenant_id), item.resumed) for item in batch]
+
+            w1_mix, w2_mix = await asyncio.gather(
+                _barrier_claim(w1_queue, "pg-w1"),
+                _barrier_claim(w2_queue, "pg-w2"),
+            )
+            all_mix_ids = [rid for rid, _, _ in (*w1_mix, *w2_mix)]
+            # 1) 严格零双重认领
+            assert len(all_mix_ids) == len(set(all_mix_ids)), f"检测到双重认领: w1={w1_mix}, w2={w2_mix}"
+            # 2) 已过期任务绝不被认领
+            assert expired_id not in all_mix_ids
+            # 3) 老化已审批恢复任务必须成功恢复（resumed=True）
+            approved_hits = [item for item in (*w1_mix, *w2_mix) if item[0] == approved_id]
+            assert len(approved_hits) == 1 and approved_hits[0][2] is True
+            # 4) 租户 1 严格遵守并发上限=2（至多 2 条同时 RUNNING），且租户 2 任务不被租户 1 触顶阻断
+            t1_claimed_now = [rid for rid, tid, _ in (*w1_mix, *w2_mix) if tid == 1]
+            t2_claimed_now = [rid for rid, tid, _ in (*w1_mix, *w2_mix) if tid == 2]
+            assert len(t1_claimed_now) <= 2, f"租户 1 超出并发上限 2: {t1_claimed_now}"
+            assert len(t2_claimed_now) >= 2, f"租户 1 触顶时租户 2 应正常获得槽位: {t2_claimed_now}"
+
+            # 5) 严格零虚假服务：每个 Worker 的 claimed_total 增量严格等于实际成功提交的条数
+            w1_snap = w1_queue.metrics_snapshot()
+            w2_snap = w2_queue.metrics_snapshot()
+            assert w1_snap.claimed_total - w1_before == len(w1_mix)
+            assert w2_snap.claimed_total - w2_before == len(w2_mix)
+            assert sum(w1_snap.claimed_by_base_tier.values()) == w1_snap.claimed_total
+            assert sum(w2_snap.claimed_by_base_tier.values()) == w2_snap.claimed_total
+            assert (w1_snap.conflict_skips_total + w2_snap.conflict_skips_total) >= 1
+
+            # 6) 释放本轮运行后继续排空剩余（含 drain_target_id、p0_8_id 与其余排队任务），确认全部可完成且零卡死
+            for rid, tid, _ in (*w1_mix, *w2_mix):
+                with tenant_scope(tid):
+                    async with sessions.begin() as db:
+                        row = await db.get(AgentRun, rid)
+                        assert row is not None and row.state == RunState.RUNNING
+                        await complete_run(db, row.id, attempt_from_run(row), final_text="done-mix-1")
+
+            # 解除上限前再跑一轮确认 drain_target_id 与剩余任务均能被正常认领（且 drain_target lease_epoch 递增）
+            remaining_claimed: dict[str, AgentRun] = {}
+            for _ in range(4):
+                b_a = await w1_queue.claim_batch(2, include_approved=True, worker_id="pg-w1")
+                b_b = await w2_queue.claim_batch(2, include_approved=True, worker_id="pg-w2")
+                both = [*b_a, *b_b]
+                if not both:
+                    break
+                for item in both:
+                    assert item.run.id not in remaining_claimed
+                    remaining_claimed[item.run.id] = item.run
+                    with tenant_scope(item.run.tenant_id):
+                        async with sessions.begin() as db:
+                            await complete_run(db, item.run.id, attempt_from_run(item.run), final_text="done-mix-rest")
+
+            all_completed_ids = set(all_mix_ids) | set(remaining_claimed.keys())
+            assert drain_target_id in all_completed_ids
+            assert p0_8_id in all_completed_ids
+            assert set(t1_burst_ids).issubset(all_completed_ids)
+            assert set(t2_normal_ids).issubset(all_completed_ids)
+            assert expired_id not in all_completed_ids
+
+            # 核验数据库内 drain_target_id 已完成且世代递增（>= 2）
+            async with sessions() as db:
+                final_drain = await db.get(AgentRun, drain_target_id)
+                assert final_drain is not None
+                assert final_drain.state == RunState.COMPLETED
+                assert int(final_drain.lease_epoch or 0) >= 2
+
+            logger.info(
+                "[Issue47-PG16-DualWorker] w1_snap={} w2_snap={} mix_w1={} mix_w2={}",
+                w1_queue.metrics_snapshot(),
+                w2_queue.metrics_snapshot(),
+                len(w1_mix),
+                len(w2_mix),
+            )
     finally:
         with suppress(Exception):
             set_max_parallel_subagents(prev_max_parallel_subagents)
         with suppress(Exception):
             unregister_run_claim_guard(tenant_cap_guard_name)
-        await test_engine.dispose()
-        async with admin_engine.connect() as conn:
-            await conn.execute(
-                text(
-                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
-                    "WHERE datname = :db_name AND pid <> pg_backend_pid()"
-                ),
-                {"db_name": db_name},
-            )
-            await conn.execute(text(f'DROP DATABASE IF EXISTS "{db_name}"'))
-        await admin_engine.dispose()
 
 
 @pytest.mark.anyio

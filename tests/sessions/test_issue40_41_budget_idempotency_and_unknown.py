@@ -11,22 +11,20 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import select, text
-from sqlalchemy.engine import make_url
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.concurrency import (
     MAX_HOT_UNKNOWN_MODEL_OPS,
     ROOT_BUDGET_LEDGER_VERSION,
     RootUsageBudgetTracker,
 )
-from app.core.config import BaseConfig, get_config
+from app.core.config import BaseConfig
 from app.core.enums.common import UserRole
 from app.core.enums.model import ModelCallRole
 from app.core.enums.run import RunExecutionMode
 from app.core.settings import RunRuntimeSettings
 from app.models.auth import Admin, AuditEvent
-from app.models.base import Base
 from app.models.session import AgentSession
 from app.services.runtime.attempts import (
     ROOT_BUDGET_OP_AUDIT_ACTION,
@@ -45,23 +43,10 @@ from app.services.runtime.attempts import (
 from app.services.runtime.contracts import RunConflictError
 from app.services.runtime.lifecycle import create_run
 from app.services.sessions.delegation import register_delegation_plugins, transfer_pending_delivery_targets
+from tests.support.postgres import isolated_postgres_db
 from tests.support.v2 import create_test_sqlite_engine
 
 _MAX_SERIALIZED_BYTES = 24 * 1024
-
-
-def _pg_urls(db_name: str) -> tuple[str, str] | None:
-    raw = get_config().database_url
-    try:
-        parsed = make_url(raw)
-    except Exception:
-        return None
-    if not parsed.drivername.startswith("postgresql"):
-        return None
-    return (
-        parsed.set(database="postgres").render_as_string(hide_password=False),
-        parsed.set(database=db_name).render_as_string(hide_password=False),
-    )
 
 
 def _op_audit_resource_id(root_id: str, op_id: str) -> tuple[str, str]:
@@ -1274,27 +1259,7 @@ async def test_pg16_issue40_41_dual_worker_concurrent_receipt_takeover_and_hando
        严格串行守恒（settled+written_off == 1），且失权旧 Attempt 预留新 op 被拒绝。
     """
     register_delegation_plugins()
-    db_name = f"yp_i4041_{uuid4().hex[:10]}"
-    urls = _pg_urls(db_name)
-    if urls is None:
-        pytest.skip("当前环境未配置 PostgreSQL 连接，跳过 PG16 Issue #40/#41 双 Worker 并发验证")
-    admin_url, test_url = urls
-    admin_engine = create_async_engine(admin_url, isolation_level="AUTOCOMMIT")
-    try:
-        async with admin_engine.connect() as conn:
-            await conn.execute(text(f'CREATE DATABASE "{db_name}" TEMPLATE template0 ENCODING \'UTF8\''))
-    except Exception as exc:
-        await admin_engine.dispose()
-        pytest.skip(f"PostgreSQL 不可用，跳过 PG16 Issue #40/#41 双 Worker 并发验证: {exc}")
-
-    test_engine = create_async_engine(test_url, pool_size=8, max_overflow=4)
-    sessions = async_sessionmaker(test_engine, expire_on_commit=False)
-    try:
-        async with test_engine.begin() as conn:
-            await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
-            await conn.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm"))
-            await conn.run_sync(Base.metadata.create_all)
-
+    async with isolated_postgres_db("yp_i4041", pool_size=8, max_overflow=4) as (_test_engine, sessions, _db_name):
         async with sessions.begin() as db:
             db.add(Admin(id=1, username="pg-i4041", password="x", role=UserRole.ADMIN, status=1, is_deleted=0))
 
@@ -1564,15 +1529,3 @@ async def test_pg16_issue40_41_dual_worker_concurrent_receipt_takeover_and_hando
                 assert tr_new.settled_total_tokens == 30
                 assert tr_new.written_off_model_calls == 0
                 assert tr_new.written_off_total_tokens == 0
-    finally:
-        await test_engine.dispose()
-        async with admin_engine.connect() as conn:
-            await conn.execute(
-                text(
-                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
-                    "WHERE datname = :db_name AND pid <> pg_backend_pid()"
-                ),
-                {"db_name": db_name},
-            )
-            await conn.execute(text(f'DROP DATABASE IF EXISTS "{db_name}"'))
-        await admin_engine.dispose()
