@@ -461,6 +461,18 @@ async def create_run(
     return run
 
 
+def is_unstarted_queued_run(run: AgentRun) -> bool:
+    """判定运行是否仍为从未启动执行的纯排队请求（区别于优雅排空或失联接管后暂回 QUEUED 的已启动运行）。"""
+    return (
+        run.state == RunState.QUEUED
+        and run.started_at is None
+        and run.checkpoint_id is None
+        and int(run.lease_epoch or 0) == 0
+        and int(run.recovery_attempt or 0) == 0
+        and run.handoff_from_run_id is None
+    )
+
+
 async def update_queued_run_input(
     db: AsyncSession,
     run_id: str,
@@ -468,10 +480,18 @@ async def update_queued_run_input(
     input_text: str,
     expected_version: int | None = None,
 ) -> AgentRun:
-    """原子更新排队中（QUEUED）运行的用户输入（CAS 版本号递增）；若已被认领或版本变化则抛出 RunConflictError。"""
+    """原子更新未启动排队中（QUEUED）运行的用户输入（CAS 版本号递增）；若已启动、已被认领或版本变化则抛出 RunConflictError。"""
     if not input_text or not input_text.strip() or len(input_text) > MAX_RUN_INPUT_CHARS:
         raise ValueError("用户输入为空或超过长度限制")
-    conditions = [AgentRun.id == run_id, AgentRun.state == RunState.QUEUED]
+    conditions = [
+        AgentRun.id == run_id,
+        AgentRun.state == RunState.QUEUED,
+        AgentRun.started_at.is_(None),
+        AgentRun.checkpoint_id.is_(None),
+        AgentRun.lease_epoch == 0,
+        AgentRun.recovery_attempt == 0,
+        AgentRun.handoff_from_run_id.is_(None),
+    ]
     if expected_version is not None:
         conditions.append(AgentRun.version == expected_version)
     result = await db.execute(update(AgentRun).where(*conditions).values(version=AgentRun.version + 1).execution_options(synchronize_session=False))
@@ -842,6 +862,27 @@ async def request_cancel(db: AsyncSession, run_id: str, owner_id: int) -> AgentR
     run, decision = await get_accessible_run(db, run_id, owner_id)
     if not decision.can_cancel:
         raise PermissionError(decision.denial_reason or "当前用户无权取消该运行")
+    if is_unstarted_queued_run(run):
+        # 未启动的排队追问运行只需原子单条取消，绝不触发整会话监督树级联取消、不递增 cancel_epoch、不作废收件箱
+        for _ in range(5):
+            if run.state in TERMINAL_STATES:
+                return run
+            if not is_unstarted_queued_run(run):
+                break
+            try:
+                return await transition_run_state(
+                    db,
+                    run,
+                    RunState.CANCELLED,
+                    now=await db_shanghai_now(db),
+                    failure_code="user_cancelled",
+                )
+            except RunConflictError:
+                await db.refresh(run)
+        if run.state in TERMINAL_STATES:
+            return run
+        if is_unstarted_queued_run(run):
+            raise RunConflictError("取消排队运行时状态持续变化")
     if run.parent_run_id is None and run.session_id is not None:
         invoked = await invoke_session_supervision_cancel_hooks(
             db,

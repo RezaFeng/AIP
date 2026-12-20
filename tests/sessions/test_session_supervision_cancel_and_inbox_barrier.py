@@ -1018,3 +1018,237 @@ async def test_cancel_run_route_triggers_supervision_hook_even_when_terminal(tmp
                 assert queued_child.state == RunState.CANCELLED
                 assert queued_child.failure_code == "user_cancelled"
                 assert ev is not None and ev.state == INBOX_STATE_EXPIRED
+
+
+@pytest.mark.anyio
+async def test_cancel_queued_top_level_run_only_cancels_self_without_session_cascade(tmp_path: Path) -> None:
+    """回归验证：单条取消未启动的排队顶层运行不得误触发整会话级联取消、不递增 cancel_epoch、不清空收件箱与任务账本。"""
+    async with session_test_env(tmp_path, _USERS) as env:
+        owner_headers = env.auth("sup-owner")
+        created = await env.client.post("/api/v2/sessions", headers=owner_headers, json={"title": "单条排队取消隔离"})
+        assert created.status_code == 201
+        session_id = created.json()["id"]
+        thread_id = created.json()["thread_id"]
+
+        now = shanghai_now(naive=True)
+        async with env.sessions.begin() as db:
+            with tenant_scope(1):
+                sess_row = await db.get(AgentSession, session_id)
+                assert sess_row is not None
+                sess_row.task_ledger_json = {
+                    "version": 1,
+                    "active_task_id": "task-active-1",
+                    "tasks": {
+                        "task-active-1": {
+                            "task_id": "task-active-1",
+                            "status": "active",
+                            "goal": "进行中主任务",
+                        }
+                    },
+                }
+
+                running_main = await _create_main_run(
+                    db,
+                    session_id=session_id,
+                    thread_id=thread_id,
+                    input_text="正在生成的主运行 A",
+                    request_key=f"q-iso-main-{uuid4().hex}",
+                )
+                running_main = await claim_run(db, running_main.id, worker_id="worker-q-1")
+
+                running_sub = await create_run(
+                    db,
+                    2,
+                    session_id=session_id,
+                    parent_run_id=running_main.id,
+                    model_id=1,
+                    input_text="运行 A 的后台子代理",
+                    request_key=f"q-iso-sub-{uuid4().hex}",
+                    trigger_source=RunTriggerSource.DELEGATION.value,
+                    execution_mode=RunExecutionMode.BACKGROUND.value,
+                )
+                running_sub = await claim_run(db, running_sub.id, worker_id="worker-q-1")
+
+                queued_b = await create_run(
+                    db,
+                    2,
+                    session_id=session_id,
+                    thread_id=thread_id,
+                    model_id=1,
+                    input_text="排队追问 B（待单独取消）",
+                    request_key=f"q-iso-b-{uuid4().hex}",
+                    agent_system_prompt="",
+                    agent_max_output_tokens=None,
+                    allow_thread_queue=True,
+                )
+                queued_c = await create_run(
+                    db,
+                    2,
+                    session_id=session_id,
+                    thread_id=thread_id,
+                    model_id=1,
+                    input_text="排队追问 C（应保留排队）",
+                    request_key=f"q-iso-c-{uuid4().hex}",
+                    agent_system_prompt="",
+                    agent_max_output_tokens=None,
+                    allow_thread_queue=True,
+                )
+                pending_ev = SessionInboxEvent(
+                    id=str(uuid4()),
+                    session_id=session_id,
+                    thread_id=thread_id,
+                    owner_id=2,
+                    source_kind=INBOX_SOURCE_SUBAGENT_TERMINAL,
+                    source_run_id="src-active-sub",
+                    payload={"state": "completed"},
+                    state=INBOX_STATE_PENDING,
+                    due_at=now,
+                )
+                db.add(pending_ev)
+
+        resp = await env.client.post(f"/api/v2/runs/{queued_b.id}/cancel", headers=owner_headers)
+        assert resp.status_code == 200
+        assert resp.json()["id"] == queued_b.id
+        assert resp.json()["state"] == RunState.CANCELLED.value
+        assert resp.json()["failure_code"] == "user_cancelled"
+
+        async with env.sessions() as db:
+            with tenant_scope(1):
+                sess = await db.get(AgentSession, session_id)
+                main_after = await db.get(AgentRun, running_main.id)
+                sub_after = await db.get(AgentRun, running_sub.id)
+                b_after = await db.get(AgentRun, queued_b.id)
+                c_after = await db.get(AgentRun, queued_c.id)
+                ev_after = await db.get(SessionInboxEvent, pending_ev.id)
+                assert sess is not None
+                assert sess.cancel_epoch == 0
+                assert sess.cancelled_at is None
+                assert isinstance(sess.task_ledger_json, dict)
+                assert sess.task_ledger_json.get("active_task_id") == "task-active-1"
+                assert main_after is not None and main_after.state == RunState.RUNNING
+                assert sub_after is not None and sub_after.state == RunState.RUNNING
+                assert b_after is not None and b_after.state == RunState.CANCELLED
+                assert c_after is not None and c_after.state == RunState.QUEUED
+                assert ev_after is not None and ev_after.state == INBOX_STATE_PENDING
+
+
+@pytest.mark.anyio
+async def test_cancel_requeued_started_run_cascades_and_rejects_queued_edit_while_old_terminal_does_not_kill_new_main(
+    tmp_path: Path,
+) -> None:
+    """回归验证：
+    1) 排空/接管重排暂回 QUEUED 的已启动主运行（started_at/checkpoint_id/lease_epoch 非零）调 /update-queued 应返回 409，
+       调 /runs/{id}/cancel 仍应正确触发会话监督树级联取消；
+    2) 对已终态旧主运行调 /runs/{old_id}/cancel 时，若会话已有更新的在途主运行，绝不越代连坐取消新主运行或递增 cancel_epoch。
+    """
+    async with session_test_env(tmp_path, _USERS) as env:
+        owner_headers = env.auth("sup-owner")
+        created1 = await env.client.post("/api/v2/sessions", headers=owner_headers, json={"title": "重排主运行取消与改单守卫"})
+        assert created1.status_code == 201
+        sid1 = created1.json()["id"]
+        tid1 = created1.json()["thread_id"]
+
+        now = shanghai_now(naive=True)
+        async with env.sessions.begin() as db:
+            with tenant_scope(1):
+                requeued_main = await _create_main_run(
+                    db,
+                    session_id=sid1,
+                    thread_id=tid1,
+                    input_text="已启动后排空重排的主运行",
+                    request_key=f"rq-main-{uuid4().hex}",
+                )
+                requeued_main = await claim_run(db, requeued_main.id, worker_id="worker-rq-1")
+                requeued_main = await transition_run_state(
+                    db,
+                    requeued_main,
+                    RunState.QUEUED,
+                    now=now,
+                    checkpoint_id="ckpt-drain-1",
+                )
+                bg_child = await create_run(
+                    db,
+                    2,
+                    session_id=sid1,
+                    parent_run_id=requeued_main.id,
+                    model_id=1,
+                    input_text="排空主运行的后台子代理",
+                    request_key=f"rq-sub-{uuid4().hex}",
+                    trigger_source=RunTriggerSource.DELEGATION.value,
+                    execution_mode=RunExecutionMode.BACKGROUND.value,
+                )
+                bg_child = await claim_run(db, bg_child.id, worker_id="worker-rq-1")
+
+        edit_resp = await env.client.post(
+            f"/api/v2/runs/{requeued_main.id}/update-queued",
+            headers={**owner_headers, "If-Match": str(requeued_main.version)},
+            json={"input_text": "企图篡改已启动重排运行的指令"},
+        )
+        assert edit_resp.status_code == 409
+
+        cancel_rq_resp = await env.client.post(f"/api/v2/runs/{requeued_main.id}/cancel", headers=owner_headers)
+        assert cancel_rq_resp.status_code == 200
+        assert cancel_rq_resp.json()["state"] == RunState.CANCELLED.value
+
+        async with env.sessions() as db:
+            with tenant_scope(1):
+                sess1 = await db.get(AgentSession, sid1)
+                child1 = await db.get(AgentRun, bg_child.id)
+                assert sess1 is not None and sess1.cancel_epoch == 1
+                assert child1 is not None and child1.state == RunState.CANCEL_REQUESTED
+
+        # 场景 2：旧终态主运行取消不误杀同会话更新的在途主运行
+        created2 = await env.client.post("/api/v2/sessions", headers=owner_headers, json={"title": "跨代终态取消保护"})
+        assert created2.status_code == 201
+        sid2 = created2.json()["id"]
+        tid2 = created2.json()["thread_id"]
+
+        async with env.sessions.begin() as db:
+            with tenant_scope(1):
+                old_failed = await _create_main_run(
+                    db,
+                    session_id=sid2,
+                    thread_id=tid2,
+                    input_text="旧失败主运行",
+                    request_key=f"old-main-{uuid4().hex}",
+                )
+                old_failed = await claim_run(db, old_failed.id, worker_id="worker-old-1")
+                old_failed = await transition_run_state(
+                    db,
+                    old_failed,
+                    RunState.FAILED,
+                    now=now,
+                    failure_code="lease_expired",
+                )
+                old_orphan_sub = await create_run(
+                    db,
+                    2,
+                    session_id=sid2,
+                    parent_run_id=old_failed.id,
+                    model_id=1,
+                    input_text="旧主运行的孤儿子代理",
+                    request_key=f"old-sub-{uuid4().hex}",
+                    trigger_source=RunTriggerSource.DELEGATION.value,
+                    execution_mode=RunExecutionMode.BACKGROUND.value,
+                )
+                new_running = await _create_main_run(
+                    db,
+                    session_id=sid2,
+                    thread_id=tid2,
+                    input_text="新轮次运行中主运行",
+                    request_key=f"new-main-{uuid4().hex}",
+                )
+                new_running = await claim_run(db, new_running.id, worker_id="worker-new-1")
+
+        old_cancel_resp = await env.client.post(f"/api/v2/runs/{old_failed.id}/cancel", headers=owner_headers)
+        assert old_cancel_resp.status_code == 200
+        assert old_cancel_resp.json()["state"] == RunState.FAILED.value
+
+        async with env.sessions() as db:
+            with tenant_scope(1):
+                sess2 = await db.get(AgentSession, sid2)
+                new_after = await db.get(AgentRun, new_running.id)
+                orphan_after = await db.get(AgentRun, old_orphan_sub.id)
+                assert sess2 is not None and sess2.cancel_epoch == 0
+                assert new_after is not None and new_after.state == RunState.RUNNING
+                assert orphan_after is not None and orphan_after.state == RunState.CANCELLED

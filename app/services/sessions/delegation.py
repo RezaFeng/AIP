@@ -2258,6 +2258,34 @@ async def on_delegation_run_state_changed(db: AsyncSession, run: AgentRun, state
     if state in TERMINAL_STATES:
         if not is_delegated_child:
             if state == RunState.CANCELLED:
+                # 1) 从未启动执行的排队追问取消时绝不级联清扫同会话其他在途运行的子代理与收件箱
+                is_never_started = (
+                    run.started_at is None
+                    and run.checkpoint_id is None
+                    and int(run.lease_epoch or 0) == 0
+                    and int(run.recovery_attempt or 0) == 0
+                    and run.handoff_from_run_id is None
+                )
+                if is_never_started and not await list_child_runs(db, run.id):
+                    return
+                # 2) 若同容器仍存在其他非终态顶层主运行，仅清理严格归属本运行子树下的子代理，不连坐兄弟轮次与会话收件箱
+                has_other_active_main = (
+                    await db.scalar(
+                        select(AgentRun.id)
+                        .where(
+                            _same_run_container_clause(run),
+                            AgentRun.parent_run_id.is_(None),
+                            AgentRun.id != run.id,
+                            AgentRun.is_deleted == 0,
+                            AgentRun.state.not_in(TERMINAL_STATES),
+                        )
+                        .limit(1)
+                    )
+                ) is not None
+                if has_other_active_main:
+                    await _cancel_descendant_subtree(db, run.id)
+                    queue_blackboard_revision(db, session_id=run.session_id, project_id=run.project_id)
+                    return
                 cascade_conds = [
                     _same_run_container_clause(run),
                     AgentRun.parent_run_id.is_not(None),

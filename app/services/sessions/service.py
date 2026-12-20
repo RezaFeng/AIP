@@ -77,6 +77,7 @@ from app.services.runtime.contracts import (
 from app.services.runtime.lifecycle import (
     TERMINAL_STATES,
     drain_run_notifications,
+    is_unstarted_queued_run,
     queue_blackboard_revision,
 )
 from app.services.runtime.supervision import (
@@ -679,6 +680,30 @@ async def _reconcile_session_task_ledger_on_run_state(
     if state != RunState.CANCELLED.value and state != RunState.CANCELLED:
         return
     if isinstance(run.task_list, dict):
+        return
+    # 从未启动执行的排队追问取消（或同会话仍有其他在途主运行）绝不得将正在进行的会话活跃任务误标为 cancelled
+    if (
+        run.started_at is None
+        and run.checkpoint_id is None
+        and int(run.lease_epoch or 0) == 0
+        and int(run.recovery_attempt or 0) == 0
+        and run.handoff_from_run_id is None
+    ):
+        return
+    has_other_active_main = (
+        await db.scalar(
+            select(AgentRun.id)
+            .where(
+                AgentRun.session_id == run.session_id,
+                AgentRun.parent_run_id.is_(None),
+                AgentRun.id != run.id,
+                AgentRun.is_deleted == 0,
+                AgentRun.state.not_in(TERMINAL_STATES),
+            )
+            .limit(1)
+        )
+    ) is not None
+    if has_other_active_main:
         return
     session = await db.scalar(
         select(AgentSession).where(
@@ -1514,6 +1539,79 @@ async def cancel_session_supervision_tree_by_id(
     )
     if session is None:
         return
+    if trigger_run_id:
+        trigger_run = await db.scalar(
+            select(AgentRun)
+            .where(AgentRun.id == trigger_run_id, AgentRun.is_deleted == 0)
+            .execution_options(populate_existing=True)
+        )
+        if trigger_run is not None and is_unstarted_queued_run(trigger_run):
+            # 纵深防御：锁内复核若触发运行仍为未启动排队消息，绝不级联取消整个会话
+            return
+        if trigger_run is not None and trigger_run.state in TERMINAL_STATES:
+            # 跨代保护：若会话中已有其他非终态顶层主运行在执行/排队，取消旧终态运行不得越代误杀新轮次与递增 cancel_epoch，
+            # 仅清理严格归属该旧主运行子树下的残余非终态子代理
+            has_other_active_main = (
+                await db.scalar(
+                    select(AgentRun.id)
+                    .where(
+                        AgentRun.session_id == session.id,
+                        AgentRun.parent_run_id.is_(None),
+                        AgentRun.id != trigger_run.id,
+                        AgentRun.is_deleted == 0,
+                        AgentRun.state.not_in(TERMINAL_STATES),
+                    )
+                    .limit(1)
+                )
+            ) is not None
+            if has_other_active_main:
+                descendants: list[AgentRun] = []
+                seen_ids: set[str] = {trigger_run.id}
+                frontier: list[str] = [trigger_run.id]
+                while frontier:
+                    children = list(
+                        (
+                            await db.scalars(
+                                select(AgentRun)
+                                .where(
+                                    AgentRun.parent_run_id.in_(frontier),
+                                    AgentRun.is_deleted == 0,
+                                    AgentRun.state.not_in(TERMINAL_STATES),
+                                )
+                                .order_by(AgentRun.create_time.asc(), AgentRun.id.asc())
+                            )
+                        ).all()
+                    )
+                    next_frontier: list[str] = []
+                    for child in children:
+                        if child.id not in seen_ids:
+                            seen_ids.add(child.id)
+                            descendants.append(child)
+                            next_frontier.append(child.id)
+                    frontier = next_frontier
+                if descendants:
+                    now_ts = shanghai_now(naive=True)
+                    await db.execute(
+                        update(RunInterrupt)
+                        .where(
+                            RunInterrupt.run_id.in_([item.id for item in descendants]),
+                            RunInterrupt.state == InterruptState.PENDING,
+                            RunInterrupt.is_deleted == 0,
+                        )
+                        .values(state=InterruptState.CANCELLED, resolved_by=actor_id, resolved_at=now_ts)
+                        .execution_options(synchronize_session=False)
+                    )
+                    await cancel_session_runs_batch(
+                        db,
+                        main_runs=[],
+                        subagent_runs=descendants,
+                        actor_id=actor_id,
+                        now=now_ts,
+                        cancel_grace_seconds=max(1, int(WorkerSettings().cancel_grace_seconds)),
+                        failure_code="user_cancelled",
+                    )
+                    queue_blackboard_revision(db, session_id=session.id, project_id=session.project_id)
+                return
     await cancel_session_supervision_tree(
         db,
         session,
