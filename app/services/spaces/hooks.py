@@ -97,10 +97,13 @@ from app.services.runtime.lifecycle import (
     request_cancel_by_system,
 )
 from app.services.runtime.supervision import bind_run_delivery_target, list_child_runs
-from app.services.sessions.delegation import SpaceDelegationTarget, register_space_delegation_provider
+from app.services.sessions.delegation import (
+    SpaceDelegationTarget,
+    register_space_delegation_provider,
+    register_space_workspace_adapter,
+)
 from app.services.sessions.inbox import InboxTargetContext, register_space_inbox_access_verifier
 from app.services.sessions.service import create_space_topic_session, get_space_topic_session
-from app.services.sessions.workspace_tasks import register_space_workspace_adapter
 from app.services.skills.bindings import list_authorized_agent_skill_summaries
 from app.services.spaces.automations import (
     SpaceAutomationToolBridgeImpl,
@@ -1313,7 +1316,7 @@ def _resolve_adapter_request_key_and_trigger(
 
 
 class _SpaceWorkspaceAdapterImpl:
-    """协作空间工作区适配器：供 sessions/workspace_tasks.py 统一编排与受控转交回调。"""
+    """协作空间工作区适配器：供 sessions/delegation.py 统一编排与受控转交回调。"""
 
     async def plan_handoff_target(
         self,

@@ -45,7 +45,7 @@ from app.services.sessions.delegation import (
 )
 from app.services.sessions.inbox import INBOX_SOURCE_WORKSPACE_TASK_TERMINAL
 from app.services.sessions.service import cancel_agent_session_runs, cancel_session_supervision_tree
-from app.services.sessions.workspace_tasks import (
+from app.services.sessions.delegation import (
     WorkspaceTaskToolSource,
     _make_dispatch_workspace_task_tool,
     get_space_workspace_adapter,

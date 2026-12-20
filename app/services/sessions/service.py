@@ -2,6 +2,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal
 from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
@@ -14,9 +15,10 @@ from app.core.custom_exception import CustomException
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.artifact import ArtifactVisibility
 from app.core.enums.common import MessageRole
+from app.core.enums.model import ModelCapability
 from app.core.enums.run import InterruptKind, InterruptState, RunExecutionMode, RunState, SessionModelReason
 from app.core.registry import PluginSlot
-from app.core.settings import AppSettings, ArtifactStorageSettings, RunRuntimeSettings, WorkerSettings
+from app.core.settings import AppSettings, ArtifactStorageSettings, McpSettings, RunRuntimeSettings, WorkerSettings
 from app.models.agent import AgentConfig
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
@@ -41,10 +43,15 @@ from app.services.agents.service import (
     can_invoke_agent,
     can_read_agent_history,
     ensure_user_default_agent,
+    extract_published_agent_mcp_connections,
+    extract_published_agent_skill_ids,
     is_agent_published,
     load_invokable_agent,
     project_agent_for_consumer,
+    render_agent_prompt,
+    resolve_direct_agent_workspace_mode,
 )
+from app.services.artifacts.context import filter_vision_context_ids, save_run_attachments
 from app.services.artifacts.store import list_ready_deliverables_by_runs
 from app.services.auth.identity import audit
 from app.services.runtime.steps import (
@@ -60,7 +67,7 @@ from app.services.projects.service import (
     register_project_delete_listener,
     touch_project_activity,
 )
-from app.services.providers.availability import check_model_eligibility, list_eligible_text_models
+from app.services.providers.availability import check_model_eligibility, effective_capabilities, list_eligible_text_models
 from app.services.runtime.contracts import (
     evaluate_run_access,
     register_checkpoint_pointer_store,
@@ -70,9 +77,12 @@ from app.services.runtime.contracts import (
 from app.services.runtime.lifecycle import (
     TERMINAL_STATES,
     collect_descendant_runs,
+    create_run,
     drain_run_notifications,
     is_unstarted_queued_run,
     queue_blackboard_revision,
+    queue_run_notification,
+    queue_worker_wakeup,
 )
 from app.services.runtime.supervision import (
     cancel_session_runs_batch,
@@ -86,6 +96,8 @@ from app.services.auth.approvals import (
     register_approval_policy_store,
     session_policy_output,
 )
+from app.services.skills.bindings import copy_run_skills, snapshot_run_skills
+from app.services.tools.bindings import snapshot_run_tools
 from app.services.tools.execution import register_session_task_archive_loader
 
 MAX_HANDOFF_TURNS = 100
@@ -2060,3 +2072,235 @@ async def fork_run_step_from_snapshot(
         step_label=f"{snapshot.node_name} #{snapshot.step_index}",
         run_settings=run_settings,
     )
+
+
+def format_agent_frozen_prompt(
+    agent: AgentConfig,
+    *,
+    user_name: str | None = None,
+    system_prompt_override: str | None = None,
+) -> str:
+    """统一渲染并冻结智能体系统提示词（供会话主运行、子代理委派、工作区任务、受控转交与收件箱唤醒共享）。"""
+    raw = agent.system_prompt or "" if system_prompt_override is None else system_prompt_override
+    return (
+        render_agent_prompt(
+            raw,
+            agent_name=agent.name,
+            user_name=user_name,
+            enabled_variables=agent.prompt_variables or [],
+        )
+        if agent.prompt_variables
+        else raw
+    )
+
+
+async def snapshot_agent_run_bindings(
+    db: AsyncSession,
+    *,
+    run_id: str,
+    agent: AgentConfig,
+    actor_id: int,
+    mcp_settings: McpSettings | None = None,
+    access_tier: str | None = None,
+    extra_skill_ids: Sequence[int] = (),
+    extra_actor_id: int | None = None,
+    agent_owner_id: int | None = None,
+    graceful_degrade: bool = False,
+    public_shared_only: bool = False,
+) -> None:
+    """统一固化智能体的技能与工具快照（自动处理跨用户发布版投影与空间助手优雅降级）。"""
+    is_shared_spec = (agent.owner_id != actor_id) and not graceful_degrade
+    pub_skill_ids = extract_published_agent_skill_ids(agent) if is_shared_spec else None
+    pub_mcp_conns = extract_published_agent_mcp_connections(agent) if is_shared_spec else None
+    await snapshot_run_skills(
+        db,
+        run_id,
+        agent.id,
+        actor_id,
+        extra_skill_ids=list(extra_skill_ids),
+        extra_actor_id=extra_actor_id,
+        agent_owner_id=(agent_owner_id if agent_owner_id is not None else (None if public_shared_only else agent.owner_id)),
+        override_skill_ids=pub_skill_ids,
+        graceful_agent_degrade=graceful_degrade,
+        agent_public_only=public_shared_only,
+    )
+    await snapshot_run_tools(
+        db,
+        run_id,
+        agent.id,
+        actor_id,
+        settings=mcp_settings,
+        access_tier=access_tier,
+        override_bindings=pub_mcp_conns,
+        graceful_degrade=graceful_degrade,
+        public_shared_only=public_shared_only,
+    )
+
+
+async def spawn_supervised_run(
+    db: AsyncSession,
+    *,
+    actor_id: int,
+    model: ModelCatalog,
+    input_text: str,
+    request_key: str,
+    agent: AgentConfig | None = None,
+    binding_agent: AgentConfig | None = None,
+    binding_actor_id: int | None = None,
+    actor_name: str | None = None,
+    session_id: str | None = None,
+    thread_id: str | None = None,
+    parent_run_id: str | None = None,
+    display_name: str | None = None,
+    trigger_source: str | None = None,
+    execution_mode: str = RunExecutionMode.SYNC.value,
+    allow_thread_queue: bool = False,
+    require_mcp_approval: bool | None = None,
+    agent_config_version: int | None = None,
+    agent_system_prompt: str | None = None,
+    agent_temperature: float | Decimal | None = None,
+    agent_max_output_tokens: int | None = None,
+    agent_thinking_mode: str | None = None,
+    agent_builtin_capabilities: Sequence[str] | None = None,
+    workspace_mode: str | None = None,
+    model_timeout_seconds: int | None = None,
+    tool_timeout_seconds: int | None = None,
+    mentioned_agent_ids: Sequence[int] | None = None,
+    handoff_from_run_id: str | None = None,
+    handoff_reason: str | None = None,
+    automation_id: str | None = None,
+    automation_approval_policy: str | None = None,
+    space_id: str | None = None,
+    triggered_by_user_id: int | None = None,
+    credential_actor_id: int | None = None,
+    trigger_message_seq: int | None = None,
+    project_id: str | None = None,
+    project_instructions: str | None = None,
+    trace_id: str | None = None,
+    cancel_epoch: int = 0,
+    delivery_target_session_id: str | None = None,
+    initial_event_details: dict[str, Any] | None = None,
+    run_settings: RunRuntimeSettings | None = None,
+    mcp_settings: McpSettings | None = None,
+    access_tier: str | None = None,
+    extra_skill_ids: Sequence[int] = (),
+    extra_actor_id: int | None = None,
+    binding_agent_owner_id: int | None = None,
+    graceful_degrade: bool = False,
+    public_shared_only: bool = False,
+    inherit_from_run: AgentRun | None = None,
+    artifacts: Sequence[Any] = (),
+    context_artifact_ids: set[str] | None = None,
+    filter_vision: bool = True,
+    after_create: Callable[[AgentRun], Awaitable[None]] | None = None,
+    wakeup_reason: str | None = None,
+) -> AgentRun:
+    """统一受监督 Run 派生管线：冻结提示词 -> create_run -> 事务钩子 -> 技能/工具快照 -> 附件拷贝 -> 提交后信号入队。"""
+    resolved_prompt = (
+        agent_system_prompt
+        if agent_system_prompt is not None
+        else (format_agent_frozen_prompt(agent, user_name=actor_name) if agent is not None else "")
+    )
+    resolved_ws = workspace_mode
+    if resolved_ws is None:
+        if agent is not None:
+            resolved_ws = (
+                AgentWorkspaceMode.SHARED.value
+                if agent.is_system_default
+                else resolve_direct_agent_workspace_mode(agent, owner_id=actor_id)
+            )
+        else:
+            resolved_ws = AgentWorkspaceMode.ISOLATED.value
+    resolved_caps = (
+        list(agent_builtin_capabilities)
+        if agent_builtin_capabilities is not None
+        else (list(agent.builtin_capabilities or ()) if agent is not None else [])
+    )
+    create_kwargs: dict[str, Any] = dict(
+        agent_id=agent.id if agent is not None else None,
+        session_id=session_id,
+        thread_id=thread_id,
+        parent_run_id=parent_run_id,
+        model_id=model.id,
+        input_text=input_text,
+        request_key=request_key,
+        execution_mode=execution_mode,
+        allow_thread_queue=allow_thread_queue,
+        agent_config_version=(agent_config_version if agent_config_version is not None else (agent.version if agent is not None else None)),
+        agent_system_prompt=resolved_prompt,
+        agent_temperature=(agent_temperature if agent_temperature is not None else (agent.temperature if agent is not None else None)),
+        agent_max_output_tokens=(
+            agent_max_output_tokens if agent_max_output_tokens is not None else (agent.max_output_tokens if agent is not None else None)
+        ),
+        agent_builtin_capabilities=resolved_caps,
+        workspace_mode=resolved_ws,
+        model_timeout_seconds=(
+            model_timeout_seconds if model_timeout_seconds is not None else (agent.model_timeout_seconds if agent is not None else None)
+        ),
+        tool_timeout_seconds=(tool_timeout_seconds if tool_timeout_seconds is not None else (agent.tool_timeout_seconds if agent is not None else None)),
+        automation_id=automation_id,
+        automation_approval_policy=automation_approval_policy,
+        space_id=space_id,
+        triggered_by_user_id=triggered_by_user_id,
+        credential_actor_id=credential_actor_id,
+        trigger_message_seq=trigger_message_seq,
+        handoff_from_run_id=handoff_from_run_id,
+        handoff_reason=handoff_reason,
+        project_id=project_id,
+        project_instructions=project_instructions,
+        trace_id=trace_id,
+        cancel_epoch=max(0, int(cancel_epoch or 0)),
+        delivery_target_session_id=delivery_target_session_id,
+        initial_event_details=initial_event_details,
+        run_settings=run_settings,
+    )
+    eff_thinking = agent_thinking_mode if agent_thinking_mode is not None else (agent.thinking_mode if agent is not None else None)
+    if eff_thinking is not None:
+        create_kwargs["agent_thinking_mode"] = eff_thinking
+    if display_name is not None:
+        create_kwargs["display_name"] = display_name[:128]
+    if trigger_source is not None:
+        create_kwargs["trigger_source"] = trigger_source
+    if require_mcp_approval is not None:
+        create_kwargs["require_mcp_approval"] = require_mcp_approval
+    if mentioned_agent_ids is not None:
+        create_kwargs["mentioned_agent_ids"] = list(mentioned_agent_ids)
+
+    run = await create_run(db, actor_id, **create_kwargs)
+    if after_create is not None:
+        await after_create(run)
+
+    eff_binding_actor = int(binding_actor_id if binding_actor_id is not None else actor_id)
+    eff_binding_agent = binding_agent if binding_agent is not None else agent
+    if inherit_from_run is not None:
+        copied = await copy_run_skills(db, inherit_from_run.id, run.id)
+        if inherit_from_run.agent_id is not None and copied == 0:
+            await snapshot_run_skills(db, run.id, inherit_from_run.agent_id, eff_binding_actor)
+    elif eff_binding_agent is not None:
+        await snapshot_agent_run_bindings(
+            db,
+            run_id=run.id,
+            agent=eff_binding_agent,
+            actor_id=eff_binding_actor,
+            mcp_settings=mcp_settings,
+            access_tier=access_tier,
+            extra_skill_ids=extra_skill_ids,
+            extra_actor_id=extra_actor_id,
+            agent_owner_id=binding_agent_owner_id,
+            graceful_degrade=graceful_degrade,
+            public_shared_only=public_shared_only,
+        )
+
+    if artifacts:
+        raw_ctx = set(context_artifact_ids or ())
+        resolved_ctx = (
+            filter_vision_context_ids(ModelCapability.VISION in effective_capabilities(model), artifacts, raw_ctx)
+            if filter_vision
+            else raw_ctx
+        )
+        await save_run_attachments(db, run.id, list(artifacts), resolved_ctx)
+
+    if wakeup_reason is not None:
+        queue_run_notification(db, run.id)
+        queue_worker_wakeup(db, wakeup_reason)
+    return run

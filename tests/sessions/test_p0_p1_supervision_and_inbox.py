@@ -62,7 +62,7 @@ from app.services.sessions.service import (
     get_space_topic_session,
     rewind_agent_session,
 )
-from app.services.sessions.workspace_tasks import (
+from app.services.sessions.delegation import (
     _bind_workspace_task_delivery_credential,
     _make_dispatch_workspace_task_tool,
 )

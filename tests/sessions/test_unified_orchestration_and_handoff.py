@@ -23,7 +23,7 @@ from app.services.runtime.attempts import claim_run
 from app.services.runtime.finalization import complete_run
 from app.services.runtime.lifecycle import create_run, attempt_from_run
 from app.services.sessions.delegation import DelegationToolSource
-from app.services.sessions.workspace_tasks import (
+from app.services.sessions.delegation import (
     HandoffToolSource,
     WorkspaceTaskToolSource,
     get_space_workspace_adapter,

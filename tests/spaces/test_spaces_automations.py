@@ -39,7 +39,7 @@ from app.services.runtime.attempts import claim_run
 from app.services.runtime.finalization import fail_run
 from app.services.runtime.lifecycle import attempt_from_run
 from app.services.sessions.service import create_space_topic_session
-from app.services.sessions.workspace_tasks import _make_dispatch_workspace_task_tool
+from app.services.sessions.delegation import _make_dispatch_workspace_task_tool
 from app.services.spaces.automations import _validate_space_automation_agent, launch_space_automation_run
 from app.services.spaces.streaming import drain_space_events, queue_space_event
 from app.services.tools.bindings import make_worker_tool_resolver

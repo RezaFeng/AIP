@@ -38,7 +38,7 @@ from app.services.mcp.tool_source import (
 from app.services.runtime.attempts import claim_run
 from app.services.spaces.router import AmbientTargetDecision, build_space_blackboard_snapshot
 from app.services.spaces.timeline import dispatch_ambient_space_targets
-from app.services.sessions.workspace_tasks import _make_dispatch_workspace_task_tool
+from app.services.sessions.delegation import _make_dispatch_workspace_task_tool
 from app.services.tools.bindings import ToolContext, bind_tool_context
 from tests.spaces._helpers import publish_to_tenant
 from tests.support.v2 import TestUserSpec, v2_test_env

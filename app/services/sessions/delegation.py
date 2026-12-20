@@ -5,6 +5,8 @@ from datetime import datetime
 import json
 from typing import Any
 
+from uuid import uuid4
+
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.tools import Tool
 from sqlalchemy import and_, func, or_, select, text, update
@@ -44,14 +46,13 @@ from app.services.agents.service import (
     accessible_agent_filter,
     can_access_run_agent,
     can_invoke_agent,
-    extract_published_agent_mcp_connections,
-    extract_published_agent_skill_ids,
+    ensure_user_default_agent,
     format_specialist_roster_line,
     has_layered_agent_access,
     is_agent_published,
+    load_invokable_agent,
     normalize_delegation_card,
     project_agent_for_consumer,
-    render_agent_prompt,
 )
 from app.services.auth.authorization import (
     DelegationLimits,
@@ -62,9 +63,10 @@ from app.services.auth.authorization import (
 from app.services.auth.grants import resolve_principal_context
 from app.services.artifacts.access import load_accessible_artifacts_by_ids
 from app.services.artifacts.codecs import ArtifactConflictError, ArtifactError, ArtifactNotFoundError, ArtifactTooLargeError
-from app.services.artifacts.context import check_context_files, filter_vision_context_ids, save_run_attachments, uploaded_artifacts
+from app.services.artifacts.context import check_context_files, uploaded_artifacts
 from app.services.artifacts.store import list_ready_deliverables_by_runs, save_deliverable_text
 from app.services.mcp.bindings import list_authorized_agent_mcp_summaries
+from app.services.projects.service import get_owned_project_summary, touch_project_activity
 from app.services.providers.availability import (
     check_model_eligibility,
     effective_capabilities,
@@ -76,6 +78,7 @@ from app.services.runtime.contracts import (
     ContextDocumentItem,
     RunContextContribution,
     evaluate_run_access,
+    get_delegation_deliveries_builder,
     register_delegation_deliveries_builder,
     register_interrupt_persisted_listener,
     register_run_claim_guard,
@@ -98,7 +101,6 @@ from app.services.runtime.lifecycle import (
     RunNotFoundError,
     SubmissionLookupStatus,
     collect_descendant_runs,
-    create_run,
     get_event_seq,
     lookup_run_by_request_key,
     queue_blackboard_revision,
@@ -107,6 +109,7 @@ from app.services.runtime.lifecycle import (
     request_cancel_by_system,
 )
 from app.services.runtime.supervision import (
+    bind_run_delivery_target,
     list_child_runs,
     transfer_supervised_runs_on_handoff,
     update_run_wait_dependencies,
@@ -117,6 +120,7 @@ from app.services.runtime.streaming.sse import bump_blackboard_revision
 from app.services.sessions.inbox import (
     INBOX_SOURCE_SUBAGENT_BLOCKED,
     INBOX_SOURCE_SUBAGENT_TERMINAL,
+    INBOX_SOURCE_WORKSPACE_TASK_TERMINAL,
     INBOX_STATE_CLAIMED,
     INBOX_STATE_DISPATCHED,
     INBOX_STATE_EXPIRED,
@@ -128,43 +132,60 @@ from app.services.sessions.service import (
     SPACE_DELEGATION_TARGET_RESOLVER_SLOT,
     SpaceDelegationTarget,
     SpaceDelegationTargetResolver,
+    effective_session_model,
+    format_agent_frozen_prompt,
     is_delegated_subagent_run,
+    list_space_topic_sessions,
     resolve_space_delegation_target,
+    snapshot_agent_run_bindings,
+    spawn_supervised_run,
+    validate_session_model,
 )
+from app.services.skills.bindings import list_authorized_agent_skill_summaries
 from app.services.sessions.subagent_tools import (
     AD_HOC_SUBAGENT_DEFAULT_PROMPT,
     AWAIT_SUBAGENTS_TOOL,
     CANCEL_SUBAGENT_TOOL,
+    CANCEL_WORKSPACE_TASK_TOOL,
     DEFAULT_MAX_SUBAGENTS_PER_WAVE,
     DELEGATE_TO_AGENT_TOOL,
     DELEGATION_CIRCUIT_BREAKER_DIRECTIVE,
+    DISPATCH_WORKSPACE_TASK_TOOL,
+    HANDOFF_TO_AGENT_TOOL,
     INFRASTRUCTURE_FAILURE_CODES,
+    LIST_WORKSPACE_TASKS_TOOL,
     MAX_CHILD_INPUT_CHARS,
     ROSTER_PROMPT_LIMIT,
     SEND_MESSAGE_TO_SUBAGENT_TOOL,
+    SPECIALIST_HANDOFF_PLUGIN_NAME,
+    UPDATE_QUEUED_WORKSPACE_TASK_TOOL,
+    WORKSPACE_TASKS_PLUGIN_NAME,
     AwaitSubagentsIn,
     CancelSubagentIn,
     DelegateToAgentIn,
     DelegationTaskIn,
     ModelTier,
     SendMessageToSubagentIn,
+    SpaceWorkspaceAdapter,
     SubagentDelegationToolSource,
+    SubagentHandoffToolSource,
     SubagentToolDeps,
+    SubagentWorkspaceTaskToolSource,
+    WorkspaceTaskToolDeps,
     build_await_subagents_tool,
     build_cancel_subagent_tool,
     build_delegation_tool,
+    build_dispatch_workspace_task_tool,
     build_send_message_to_subagent_tool,
     format_delegation_resume_result,
     resolve_tool_context_delegation_limits,
 )
-from app.services.skills.bindings import copy_run_skills, list_authorized_agent_skill_summaries, snapshot_run_skills
 from app.services.tools.execution import link_run_task_metadata
 from app.services.tools.bindings import (
     ToolContext,
     register_deferred_resume_formatter,
     register_tool_source,
     resolve_run_access_tier,
-    snapshot_run_tools,
     supports_tools,
 )
 
@@ -173,22 +194,32 @@ __all__ = [
     "AWAIT_SUBAGENTS_TOOL",
     "AwaitSubagentsIn",
     "CANCEL_SUBAGENT_TOOL",
+    "CANCEL_WORKSPACE_TASK_TOOL",
     "CancelSubagentIn",
     "DELEGATE_TO_AGENT_TOOL",
     "DELEGATION_CIRCUIT_BREAKER_DIRECTIVE",
     "DELEGATION_PLUGIN_NAME",
+    "DISPATCH_WORKSPACE_TASK_TOOL",
     "DelegateToAgentIn",
     "DelegationTaskIn",
     "DelegationToolSource",
+    "HANDOFF_TO_AGENT_TOOL",
+    "HandoffToolSource",
     "INFRASTRUCTURE_FAILURE_CODES",
+    "LIST_WORKSPACE_TASKS_TOOL",
     "MAX_CHILD_INPUT_CHARS",
     "ModelTier",
     "ROSTER_PROMPT_LIMIT",
     "SEND_MESSAGE_TO_SUBAGENT_TOOL",
+    "SPECIALIST_HANDOFF_PLUGIN_NAME",
     "SUBAGENT_SLOT_ACTIVE_STATES",
     "SendMessageToSubagentIn",
     "SpaceDelegationTarget",
+    "SpaceWorkspaceAdapter",
     "TASK_RELATION_MATRIX",
+    "UPDATE_QUEUED_WORKSPACE_TASK_TOOL",
+    "WORKSPACE_TASKS_PLUGIN_NAME",
+    "WorkspaceTaskToolSource",
     "build_child_deliveries",
     "compute_run_delegation_depth",
     "compute_unseen_async_runs_for_main",
@@ -196,6 +227,7 @@ __all__ = [
     "evaluate_delegation_circuit_breaker",
     "format_delegation_resume_result",
     "get_max_parallel_subagents",
+    "get_space_workspace_adapter",
     "guard_mentioned_agents_delegated",
     "guard_subagent_claim_slot",
     "load_delegatable_roster",
@@ -205,18 +237,22 @@ __all__ = [
     "make_send_message_to_subagent_tool",
     "on_delegation_interrupt_persisted",
     "on_delegation_run_state_changed",
+    "on_workspace_task_run_state_changed",
     "provide_session_subagent_context",
     "reconcile_pending_delegations",
     "register_delegation_plugins",
     "register_delegation_resume_formatter",
     "register_space_delegation_provider",
+    "register_space_workspace_adapter",
     "register_wait_dependencies",
+    "register_workspace_task_plugins",
     "format_agent_frozen_prompt",
     "resolve_effective_max_delegation_depth",
     "resolve_space_delegation_target",
     "set_delegation_artifact_settings",
     "set_max_parallel_subagents",
     "snapshot_agent_run_bindings",
+    "spawn_supervised_run",
     "subagent_dispatch_blocked_predicate",
     "subagent_slot_key",
     "transfer_pending_delivery_targets",
@@ -1066,69 +1102,6 @@ async def _load_valid_specialist(
     return agent, card
 
 
-def format_agent_frozen_prompt(
-    agent: AgentConfig,
-    *,
-    user_name: str | None = None,
-) -> str:
-    """统一渲染并冻结智能体系统提示词（供 delegation / workspace_tasks / handoff 共享）。"""
-    return (
-        render_agent_prompt(
-            agent.system_prompt or "",
-            agent_name=agent.name,
-            user_name=user_name,
-            enabled_variables=agent.prompt_variables or [],
-        )
-        if agent.prompt_variables
-        else (agent.system_prompt or "")
-    )
-
-
-async def snapshot_agent_run_bindings(
-    db: AsyncSession,
-    *,
-    run_id: str,
-    agent: AgentConfig,
-    actor_id: int,
-    mcp_settings: McpSettings | None = None,
-    access_tier: str | None = None,
-) -> None:
-    """统一固化专职智能体的技能与工具快照（自动处理跨用户发布版技能/MCP 投影）。"""
-    is_shared_spec = agent.owner_id != actor_id
-    pub_skill_ids = extract_published_agent_skill_ids(agent) if is_shared_spec else None
-    pub_mcp_conns = extract_published_agent_mcp_connections(agent) if is_shared_spec else None
-    await snapshot_run_skills(
-        db,
-        run_id,
-        agent.id,
-        actor_id,
-        agent_owner_id=agent.owner_id,
-        override_skill_ids=pub_skill_ids,
-    )
-    await snapshot_run_tools(
-        db,
-        run_id,
-        agent.id,
-        actor_id,
-        settings=mcp_settings,
-        access_tier=access_tier,
-        override_bindings=pub_mcp_conns,
-    )
-
-
-async def _inherit_run_bindings(
-    db: AsyncSession,
-    *,
-    source_run: AgentRun,
-    target_run_id: str,
-    actor_id: int,
-) -> None:
-    """临时动态子代理仅复制技能绑定，严禁继承父运行外部 MCP 工具。"""
-    c_skills = await copy_run_skills(db, source_run.id, target_run_id)
-    if source_run.agent_id is not None and c_skills == 0:
-        await snapshot_run_skills(db, target_run_id, source_run.agent_id, actor_id)
-
-
 async def _require_eligible_model(
     db: AsyncSession, model_id: int | None, *, max_output_tokens: int | None, thinking_mode: str | None, err_prefix: str, as_http: bool = False
 ) -> ModelCatalog:
@@ -1529,21 +1502,18 @@ async def _spawn_child_run(
             for c in raw_spec_caps
             if c != BuiltinCapability.SUBAGENT_DELEGATION.value or allow_child_delegation
         ]
-        prompt = render_agent_prompt(
-            specialist.system_prompt or "", agent_name=specialist.name, user_name=actor_name, enabled_variables=specialist.prompt_variables or []
-        )
+        prompt = format_agent_frozen_prompt(specialist, user_name=actor_name)
         if workspace_mode == AgentWorkspaceMode.READONLY.value:
             prompt = _append_readonly_workspace_note(prompt)
-        cfg: dict[str, Any] = dict(
-            agent_id=specialist.id,
-            agent_config_version=specialist.version,
-            agent_temperature=specialist.temperature,
-            agent_max_output_tokens=specialist.max_output_tokens,
-            agent_thinking_mode=(thinking_mode_override or tier_thinking or specialist.thinking_mode),
-            model_timeout_seconds=specialist.model_timeout_seconds,
-            tool_timeout_seconds=specialist.tool_timeout_seconds,
-            require_mcp_approval=parent.require_mcp_approval if require_mcp_approval is None else require_mcp_approval,
-        )
+        target_agent: AgentConfig | None = specialist
+        target_agent_config_version: int | None = specialist.version
+        target_temperature = specialist.temperature
+        target_max_output_tokens = specialist.max_output_tokens
+        target_thinking_mode: str | None = thinking_mode_override or tier_thinking or specialist.thinking_mode
+        target_model_timeout = specialist.model_timeout_seconds
+        target_tool_timeout = specialist.tool_timeout_seconds
+        target_require_mcp_approval = parent.require_mcp_approval if require_mcp_approval is None else require_mcp_approval
+        target_inherit_from_run: AgentRun | None = None
     else:
         src = source_run or parent
         base_model = await _require_eligible_model(
@@ -1570,30 +1540,53 @@ async def _spawn_child_run(
             if c != BuiltinCapability.SUBAGENT_DELEGATION.value or allow_child_delegation
         ]
         prompt = adhoc_prompt or src.agent_system_prompt or AD_HOC_SUBAGENT_DEFAULT_PROMPT
-        cfg: dict[str, Any] = dict(
-            agent_id=None,
-            agent_temperature=src.agent_temperature,
-            agent_max_output_tokens=src.agent_max_output_tokens,
-            agent_thinking_mode=(thinking_mode_override or tier_thinking or src.agent_thinking_mode),
-            model_timeout_seconds=src.model_timeout_seconds,
-            tool_timeout_seconds=src.tool_timeout_seconds,
-            require_mcp_approval=src.require_mcp_approval if require_mcp_approval is None else require_mcp_approval,
+        target_agent = None
+        target_agent_config_version = None
+        target_temperature = src.agent_temperature
+        target_max_output_tokens = src.agent_max_output_tokens
+        target_thinking_mode = thinking_mode_override or tier_thinking or src.agent_thinking_mode
+        target_model_timeout = src.model_timeout_seconds
+        target_tool_timeout = src.tool_timeout_seconds
+        target_require_mcp_approval = src.require_mcp_approval if require_mcp_approval is None else require_mcp_approval
+        target_inherit_from_run = src
+
+    async def _reserve_subagent_budget(created: AgentRun) -> None:
+        budget_ok, budget_tracker = await reserve_root_budget_action(
+            db,
+            run_id=parent.id,
+            action_id=f"subagent:{created.id}",
+            units=1,
         )
-    run = await create_run(
+        if not budget_ok:
+            rej = budget_tracker.format_action_budget_rejection("新子代理")
+            raise RootBudgetExceededError(
+                str(rej["message"]),
+                budget_status=str(rej["budget_status"]),
+            )
+
+    return await spawn_supervised_run(
         db,
-        actor_id,
+        actor_id=actor_id,
+        model=model,
+        agent=target_agent,
         session_id=parent.session_id,
         parent_run_id=parent.id,
         trigger_source=trigger_source,
         execution_mode=execution_mode,
         display_name=display_name[:128],
         thread_id=thread_id,
-        model_id=model.id,
         input_text=text_input,
         request_key=request_key,
+        agent_config_version=target_agent_config_version,
         agent_system_prompt=prompt,
+        agent_temperature=target_temperature,
+        agent_max_output_tokens=target_max_output_tokens,
+        agent_thinking_mode=target_thinking_mode,
         agent_builtin_capabilities=caps,
         workspace_mode=workspace_mode,
+        model_timeout_seconds=target_model_timeout,
+        tool_timeout_seconds=target_tool_timeout,
+        require_mcp_approval=target_require_mcp_approval,
         run_settings=run_settings,
         automation_id=parent.automation_id if is_deleg else None,
         automation_approval_policy=parent.automation_approval_policy if is_deleg else None,
@@ -1603,44 +1596,14 @@ async def _spawn_child_run(
         trigger_message_seq=parent.trigger_message_seq,
         cancel_epoch=(max(0, int(cancel_epoch_override)) if cancel_epoch_override is not None else int(parent.cancel_epoch or 0)),
         delivery_target_session_id=(parent.delivery_target_session_id or parent.session_id),
-        **cfg,
+        binding_actor_id=cred_actor_id,
+        mcp_settings=mcp_settings,
+        access_tier=child_access_tier,
+        inherit_from_run=target_inherit_from_run,
+        artifacts=artifacts,
+        context_artifact_ids=context_ids,
+        after_create=_reserve_subagent_budget,
     )
-    budget_ok, budget_tracker = await reserve_root_budget_action(
-        db,
-        run_id=parent.id,
-        action_id=f"subagent:{run.id}",
-        units=1,
-    )
-    if not budget_ok:
-        rej = budget_tracker.format_action_budget_rejection("新子代理")
-        raise RootBudgetExceededError(
-            str(rej["message"]),
-            budget_status=str(rej["budget_status"]),
-        )
-    if specialist is not None:
-        await snapshot_agent_run_bindings(
-            db,
-            run_id=run.id,
-            agent=specialist,
-            actor_id=cred_actor_id,
-            mcp_settings=mcp_settings,
-            access_tier=child_access_tier,
-        )
-    else:
-        await _inherit_run_bindings(
-            db,
-            source_run=source_run or parent,
-            target_run_id=run.id,
-            actor_id=cred_actor_id,
-        )
-    if artifacts:
-        await save_run_attachments(
-            db,
-            run.id,
-            artifacts,
-            filter_vision_context_ids(ModelCapability.VISION in effective_capabilities(model), artifacts, context_ids),
-        )
-    return run
 
 
 async def _materialize_delivery_answer(
@@ -2819,3 +2782,529 @@ def register_delegation_plugins() -> None:
     register_run_completion_guard(DELEGATION_PLUGIN_NAME, guard_mentioned_agents_delegated)
     register_run_context_provider(DELEGATION_PLUGIN_NAME, provide_session_subagent_context)
     register_inbox_plugins()
+
+
+# ── 工作区任务编排与 1 跳受控转交运行时（合并自已删除的 workspace_tasks.py） ──
+
+_WORKSPACE_DELIVERY_META_KEY = "workspace_task_delivery"
+_SPACE_WORKSPACE_ADAPTER: PluginSlot[SpaceWorkspaceAdapter] = PluginSlot("sessions.workspace_tasks.space_workspace_adapter")
+
+
+def register_space_workspace_adapter(adapter: SpaceWorkspaceAdapter | None) -> None:
+    """注册或替换协作空间工作区适配器（由 spaces/hooks.py 在装配期调用）。"""
+    _SPACE_WORKSPACE_ADAPTER.set(adapter)
+
+
+def get_space_workspace_adapter() -> SpaceWorkspaceAdapter | None:
+    """获取当前已注册的协作空间工作区适配器。"""
+    return _SPACE_WORKSPACE_ADAPTER.get()
+
+
+async def _bind_workspace_task_delivery_credential(
+    db: AsyncSession,
+    *,
+    spawned_run_id: str,
+    origin_session_id: str,
+    origin_cancel_epoch: int,
+    dispatched_by_run_id: str,
+    request_key: str | None = None,
+) -> None:
+    """将跨会话完成通知目标持久化到 delivery_target_session_id，并在初始事件绑定 origin_cancel_epoch。"""
+    await bind_run_delivery_target(
+        db,
+        run_id=spawned_run_id,
+        delivery_target_session_id=origin_session_id,
+        request_key=request_key,
+    )
+    initial_event = await db.scalar(
+        select(AgentRunEvent)
+        .where(
+            AgentRunEvent.run_id == spawned_run_id,
+            AgentRunEvent.sequence == 1,
+            AgentRunEvent.event_type == RunEventType.STATE,
+        )
+        .limit(1)
+    )
+    if initial_event is not None:
+        details = dict(initial_event.details or {})
+        details[_WORKSPACE_DELIVERY_META_KEY] = {
+            "origin_session_id": origin_session_id,
+            "origin_cancel_epoch": max(0, int(origin_cancel_epoch)),
+            "dispatched_by_run_id": dispatched_by_run_id,
+        }
+        initial_event.details = details
+        await db.flush()
+
+
+async def _record_workspace_task_dispatch_meta(
+    db: AsyncSession,
+    *,
+    spawned_run_id: str,
+    dispatched_by_run_id: str,
+) -> None:
+    initial_event = await db.scalar(
+        select(AgentRunEvent)
+        .where(
+            AgentRunEvent.run_id == spawned_run_id,
+            AgentRunEvent.sequence == 1,
+            AgentRunEvent.event_type == RunEventType.STATE,
+        )
+        .limit(1)
+    )
+    if initial_event is not None:
+        details = dict(initial_event.details or {})
+        existing = dict(details.get(_WORKSPACE_DELIVERY_META_KEY) or {}) if isinstance(details.get(_WORKSPACE_DELIVERY_META_KEY), dict) else {}
+        existing["dispatched_by_run_id"] = dispatched_by_run_id
+        details[_WORKSPACE_DELIVERY_META_KEY] = existing
+        initial_event.details = details
+        await db.flush()
+
+
+async def _load_workspace_task_delivery_meta(db: AsyncSession, run_id: str) -> dict[str, Any] | None:
+    details = await db.scalar(
+        select(AgentRunEvent.details)
+        .where(
+            AgentRunEvent.run_id == run_id,
+            AgentRunEvent.sequence == 1,
+            AgentRunEvent.event_type == RunEventType.STATE,
+        )
+        .limit(1)
+    )
+    if isinstance(details, dict) and isinstance(details.get(_WORKSPACE_DELIVERY_META_KEY), dict):
+        return dict(details[_WORKSPACE_DELIVERY_META_KEY])
+    return None
+
+
+async def _compute_workspace_dispatch_depth(db: AsyncSession, run: AgentRun, *, max_hops: int = 16) -> int:
+    depth = 0
+    cur: AgentRun | None = run
+    visited: set[str] = {run.id}
+    while cur is not None and depth < max_hops:
+        next_id: str | None = cur.parent_run_id
+        if not next_id:
+            meta = await _load_workspace_task_delivery_meta(db, cur.id)
+            raw_parent = str(meta.get("dispatched_by_run_id") or "").strip() if isinstance(meta, dict) else ""
+            next_id = raw_parent or None
+        if not next_id or next_id in visited:
+            break
+        visited.add(next_id)
+        depth += 1
+        cur = await db.get(AgentRun, next_id)
+    return depth
+
+
+async def _enforce_workspace_dispatch_depth_and_budget(
+    db: AsyncSession,
+    *,
+    ctx: ToolContext,
+    current_run: AgentRun,
+    budget_action_id: str,
+) -> None:
+    ctx_limits = resolve_tool_context_delegation_limits(ctx)
+    max_depth = await resolve_effective_max_delegation_depth(
+        db,
+        current_run,
+        settings=ctx.settings,
+        capability_max_depth=ctx_limits.max_depth,
+    )
+    current_depth = await _compute_workspace_dispatch_depth(db, current_run)
+    if current_depth >= max_depth:
+        raise ModelRetry(f"当前任务监督树深度已达上限（max_delegation_depth={max_depth}），禁止继续派发工作区任务")
+    budget_ok, budget_tracker = await reserve_root_budget_action(
+        db,
+        run_id=current_run.id,
+        action_id=budget_action_id,
+        units=1,
+        locked_root=(current_run if current_run.parent_run_id is None else None),
+    )
+    if not budget_ok:
+        rej = budget_tracker.format_action_budget_rejection("新工作区任务")
+        raise ModelRetry(str(rej["message"]))
+
+
+async def _list_personal_handoff_targets(
+    db: AsyncSession,
+    *,
+    owner_id: int,
+    exclude_agent_id: int,
+) -> list[dict[str, Any]]:
+    targets: list[dict[str, Any]] = []
+    leader = await ensure_user_default_agent(db, owner_id)
+    if leader.id != exclude_agent_id and leader.enabled and leader.is_deleted == 0:
+        targets.append(
+            {
+                "target": "coordinator",
+                "agent_id": leader.id,
+                "name": leader.name,
+                "description": leader.description or "默认主控智能体，负责通用问答与多智能体统筹编排",
+                "delegation_card": None,
+                "skills": (),
+                "mcp_tools": (),
+                "tools": (),
+            }
+        )
+    roster = await load_delegatable_roster(db, owner_id, exclude_agent_id=exclude_agent_id, include_explicit_only=True)
+    for item in roster:
+        targets.append(
+            {
+                "target": f"agent:{item['id']}",
+                "agent_id": item["id"],
+                "name": item["name"],
+                "description": item.get("description"),
+                "delegation_card": item.get("delegation_card"),
+                "skills": item.get("skills") or (),
+                "mcp_tools": item.get("mcp_tools") or (),
+                "tools": item.get("tools") or (),
+            }
+        )
+    return targets
+
+
+async def _dispatch_project_workspace_task(
+    db: AsyncSession,
+    *,
+    ctx: ToolContext,
+    current_run: AgentRun,
+    prompt: str,
+    target_agent_id: int | None,
+    explicit_session_id: str | None,
+    topic_title: str | None,
+    task_request_key: str,
+    budget_action_id: str,
+    origin_session_id: str | None,
+    origin_cancel_epoch: int,
+    notify_on_complete: bool,
+) -> dict[str, Any]:
+    owner_id = current_run.owner_id
+    assert current_run.project_id is not None
+    try:
+        project = await get_owned_project_summary(db, current_run.project_id, owner_id, require_unarchived=True)
+    except CustomException as exc:
+        raise ModelRetry(str(exc.detail)) from None
+    actor = await db.get(Admin, owner_id)
+    actor_name = actor.username if actor is not None else None
+
+    target_session: AgentSession | None = None
+    if explicit_session_id is not None:
+        target_session = await db.scalar(
+            select(AgentSession).where(
+                AgentSession.id == explicit_session_id,
+                AgentSession.owner_id == owner_id,
+                AgentSession.project_id == project.id,
+                AgentSession.space_id.is_(None),
+                AgentSession.is_deleted == 0,
+                AgentSession.archived.is_(False),
+                AgentSession.automation_id.is_(None),
+            )
+        )
+        if target_session is None:
+            raise ModelRetry("指定的项目工作区会话不存在、已归档或不属于当前项目")
+
+    try:
+        if target_agent_id is not None:
+            target_agent = await load_invokable_agent(db, target_agent_id, owner_id)
+        elif target_session is not None and target_session.agent_id is not None:
+            target_agent = await load_invokable_agent(db, target_session.agent_id, owner_id)
+        elif project.default_agent_id is not None:
+            target_agent = await load_invokable_agent(db, project.default_agent_id, owner_id)
+        else:
+            target_agent = await ensure_user_default_agent(db, owner_id)
+    except CustomException as exc:
+        raise ModelRetry(str(exc.detail)) from None
+
+    active_run = ctx.settings.run if ctx.settings is not None else RunRuntimeSettings()
+    try:
+        if target_session is not None:
+            model_id = (
+                target_agent.default_model_id
+                if (not target_agent.is_system_default and target_agent.default_model_id is not None)
+                else await effective_session_model(db, target_session, target_agent, run_settings=active_run)
+            )
+        else:
+            target_session = AgentSession(
+                id=str(uuid4()),
+                owner_id=owner_id,
+                project_id=project.id,
+                agent_id=target_agent.id,
+                model_id=target_agent.default_model_id,
+                thread_id=str(uuid4()),
+                title=(topic_title or prompt[:48] or "项目后台任务")[:128],
+                archived=False,
+                hidden_in_chat=False,
+                version=1,
+                is_deleted=0,
+                status=1,
+            )
+            model_id = await effective_session_model(db, target_session, target_agent, run_settings=active_run)
+        target_model = await validate_session_model(db, target_agent, model_id, run_settings=active_run)
+    except CustomException as exc:
+        raise ModelRetry(str(exc.detail)) from None
+
+    assert target_session is not None
+    if explicit_session_id is None:
+        target_session.model_id = target_model.id
+        db.add(target_session)
+        await db.flush()
+
+    async def _after_create(spawned_run: AgentRun) -> None:
+        if origin_session_id is not None:
+            await _bind_workspace_task_delivery_credential(
+                db,
+                spawned_run_id=spawned_run.id,
+                origin_session_id=origin_session_id,
+                origin_cancel_epoch=origin_cancel_epoch,
+                dispatched_by_run_id=ctx.run_id,
+            )
+        else:
+            await _record_workspace_task_dispatch_meta(db, spawned_run_id=spawned_run.id, dispatched_by_run_id=ctx.run_id)
+        await settle_root_budget_action(db, run_id=current_run.id, action_id=budget_action_id, actual_units=1, unknown=False)
+
+    try:
+        spawned = await spawn_supervised_run(
+            db,
+            actor_id=owner_id,
+            actor_name=actor_name,
+            agent=target_agent,
+            model=target_model,
+            session_id=target_session.id,
+            thread_id=target_session.thread_id,
+            input_text=prompt,
+            request_key=task_request_key,
+            allow_thread_queue=True,
+            execution_mode=RunExecutionMode.BACKGROUND.value,
+            project_id=project.id,
+            project_instructions=project.instructions,
+            trace_id=current_run.trace_id,
+            cancel_epoch=int(target_session.cancel_epoch or 0),
+            delivery_target_session_id=origin_session_id,
+            run_settings=active_run,
+            mcp_settings=ctx.settings.mcp if ctx.settings is not None else None,
+            after_create=_after_create,
+            wakeup_reason="workspace_task_created",
+        )
+    except (RunConflictError, ValueError) as exc:
+        raise ModelRetry(f"派发项目后台任务失败：{exc}") from None
+    await touch_project_activity(db, project.id, owner_id)
+    return {
+        "run_id": spawned.id,
+        "session_id": target_session.id,
+        "thread_id": target_session.thread_id,
+        "topic_title": target_session.title,
+        "agent_id": spawned.agent_id,
+        "state": spawned.state,
+        "notify_on_complete": notify_on_complete,
+    }
+
+
+async def _dispatch_personal_handoff(
+    db: AsyncSession,
+    *,
+    ctx: ToolContext,
+    current_run: AgentRun,
+    normalized_target: str,
+    parsed_agent_id: int | None,
+    reason: str,
+    handoff_prompt: str,
+    art_ids: list[str],
+    ctx_ids: set[str],
+) -> dict[str, Any]:
+    if current_run.session_id is None:
+        raise ModelRetry("当前运行未绑定会话，无法发起受控转交")
+    owner_id = current_run.owner_id
+    session = await db.scalar(
+        select(AgentSession).where(
+            AgentSession.id == current_run.session_id,
+            AgentSession.owner_id == owner_id,
+            AgentSession.space_id.is_(None),
+            AgentSession.is_deleted == 0,
+            AgentSession.archived.is_(False),
+        )
+    )
+    if session is None:
+        raise ModelRetry("当前会话不存在或已归档，无法发起受控转交")
+
+    try:
+        if normalized_target == "coordinator":
+            target_agent = await ensure_user_default_agent(db, owner_id)
+        else:
+            assert parsed_agent_id is not None
+            target_agent = await load_invokable_agent(db, parsed_agent_id, owner_id)
+    except CustomException as exc:
+        raise ModelRetry(str(exc.detail)) from None
+
+    if target_agent.id == current_run.agent_id:
+        raise ModelRetry("不能将任务转交给当前正在执行的智能体自身")
+    if (
+        normalized_target != "coordinator"
+        and normalize_delegation_card(target_agent.delegation_card)["delegation_mode"] == AgentDelegationMode.DISABLED.value
+    ):
+        raise ModelRetry(f"智能体「{target_agent.name}」已禁止作为协作转交目标")
+
+    active_run = ctx.settings.run if ctx.settings is not None else RunRuntimeSettings()
+    try:
+        if target_agent.is_system_default:
+            target_model_id = await effective_session_model(db, session, target_agent, run_settings=active_run)
+        else:
+            target_model_id = (
+                target_agent.default_model_id
+                if target_agent.default_model_id is not None
+                else await effective_session_model(db, session, target_agent, run_settings=active_run)
+            )
+        target_model = await validate_session_model(db, target_agent, target_model_id, run_settings=active_run)
+    except CustomException as exc:
+        raise ModelRetry(f"目标智能体「{target_agent.name}」模型不可用：{exc.detail}") from None
+
+    try:
+        loaded_arts = await uploaded_artifacts(db, owner_id, art_ids) if art_ids else []
+    except (CustomException, ArtifactError) as exc:
+        raise ModelRetry(str(exc.detail if isinstance(exc, CustomException) else exc)) from None
+
+    actor = await db.get(Admin, owner_id)
+
+    async def _transfer_targets(spawned_run: AgentRun) -> None:
+        try:
+            await transfer_pending_delivery_targets(
+                db,
+                source_run_id=current_run.id,
+                target_session_id=session.id,
+                target_thread_id=session.thread_id,
+                target_run_id=spawned_run.id,
+            )
+        except RootBudgetExceededError as exc:
+            raise ModelRetry(f"目标根任务配额不足，已拒绝受控转交：{exc}") from None
+
+    try:
+        spawned = await spawn_supervised_run(
+            db,
+            actor_id=owner_id,
+            actor_name=(actor.username if actor is not None else None),
+            agent=target_agent,
+            model=target_model,
+            session_id=session.id,
+            thread_id=session.thread_id,
+            input_text=handoff_prompt,
+            request_key=f"handoff:{current_run.id}",
+            allow_thread_queue=True,
+            trigger_source=RunTriggerSource.HANDOFF.value,
+            handoff_from_run_id=current_run.id,
+            handoff_reason=reason,
+            require_mcp_approval=current_run.require_mcp_approval,
+            project_id=current_run.project_id,
+            project_instructions=current_run.project_instructions,
+            trace_id=current_run.trace_id,
+            cancel_epoch=int(session.cancel_epoch or 0),
+            run_settings=active_run,
+            mcp_settings=ctx.settings.mcp if ctx.settings is not None else None,
+            artifacts=loaded_arts,
+            context_artifact_ids=ctx_ids,
+            after_create=_transfer_targets,
+            wakeup_reason="handoff_run_created",
+        )
+    except (RunConflictError, ValueError) as exc:
+        raise ModelRetry(f"创建受控转交接棒运行失败：{exc}") from None
+    return {
+        "handed_off": True,
+        "target": normalized_target,
+        "target_agent_id": target_agent.id,
+        "target_agent_name": target_agent.name,
+        "run_id": spawned.id,
+        "session_id": session.id,
+        "thread_id": session.thread_id,
+        "state": spawned.state,
+    }
+
+
+def _build_workspace_task_tool_deps() -> WorkspaceTaskToolDeps:
+    return WorkspaceTaskToolDeps(
+        get_space_adapter=get_space_workspace_adapter,
+        list_space_topic_sessions=list_space_topic_sessions,
+        list_personal_handoff_targets=_list_personal_handoff_targets,
+        enforce_dispatch_depth_and_budget=_enforce_workspace_dispatch_depth_and_budget,
+        bind_delivery_credential=_bind_workspace_task_delivery_credential,
+        record_dispatch_meta=_record_workspace_task_dispatch_meta,
+        settle_budget_action=settle_root_budget_action,
+        dispatch_project_task=_dispatch_project_workspace_task,
+        dispatch_personal_handoff=_dispatch_personal_handoff,
+        transfer_pending_delivery_targets=transfer_pending_delivery_targets,
+    )
+
+
+def _make_dispatch_workspace_task_tool(context: ToolContext) -> Tool[Any]:
+    return build_dispatch_workspace_task_tool(context, deps=_build_workspace_task_tool_deps())
+
+
+class WorkspaceTaskToolSource(SubagentWorkspaceTaskToolSource):
+    """兼容入口：绑定默认运行时依赖的工作区任务编排工具源。"""
+
+    def __init__(self) -> None:
+        super().__init__(_build_workspace_task_tool_deps())
+
+
+class HandoffToolSource(SubagentHandoffToolSource):
+    """兼容入口：绑定默认运行时依赖的限深 1 跳受控转交工具源。"""
+
+    def __init__(self) -> None:
+        super().__init__(_build_workspace_task_tool_deps())
+
+
+async def on_workspace_task_run_state_changed(db: AsyncSession, run: AgentRun, state: str, now: datetime) -> None:
+    """工作区任务（notify_on_complete=True）进入终态时，按 delivery_target_session_id 与 origin_cancel_epoch 投递收件箱通知。"""
+    if state not in TERMINAL_STATES or run.parent_run_id is not None:
+        return
+    origin_session_id = (run.delivery_target_session_id or "").strip()
+    if not origin_session_id:
+        return
+
+    delivery_meta = await _load_workspace_task_delivery_meta(db, run.id)
+    if delivery_meta is not None:
+        if str(delivery_meta.get("origin_session_id") or "").strip() != origin_session_id:
+            return
+        origin_cancel_epoch = max(0, int(delivery_meta.get("origin_cancel_epoch", 0) or 0))
+    else:
+        req_key = run.request_key or ""
+        if origin_session_id == run.session_id and not req_key.startswith(("ws_task:", "space:")):
+            return
+        origin_cancel_epoch = max(0, int(run.cancel_epoch or 0))
+
+    origin_session = await db.get(AgentSession, origin_session_id)
+    if origin_session is None or origin_session.is_deleted != 0 or origin_session.archived:
+        return
+    if int(origin_session.tenant_id) != int(run.tenant_id) or origin_session.space_id != run.space_id:
+        return
+    if run.project_id is not None and origin_session.project_id != run.project_id:
+        return
+    if run.space_id is None and int(origin_session.owner_id) != int(run.owner_id):
+        return
+    builder = get_delegation_deliveries_builder() or build_child_deliveries
+    deliveries = await builder(db, [run])
+    delivery = deliveries[0] if deliveries else {}
+    target_session = await db.get(AgentSession, run.session_id) if run.session_id else None
+    payload: dict[str, Any] = {
+        **delivery,
+        "run_id": run.id,
+        "session_id": run.session_id,
+        "thread_id": run.thread_id,
+        "topic_title": target_session.title if target_session is not None else (run.display_name or "工作区后台任务"),
+        "agent_id": run.agent_id,
+        "state": state,
+        "failure_code": run.failure_code,
+    }
+    await enqueue_session_inbox_event(
+        db,
+        session_id=origin_session.id,
+        thread_id=origin_session.thread_id,
+        owner_id=origin_session.owner_id,
+        space_id=origin_session.space_id,
+        source_kind=INBOX_SOURCE_WORKSPACE_TASK_TERMINAL,
+        source_run_id=run.id,
+        payload=payload,
+        source_cancel_epoch=origin_cancel_epoch,
+        now=now,
+    )
+
+
+def register_workspace_task_plugins() -> None:
+    """幂等注册工作区任务编排、专职受控转交与工作区任务完成回调插件（project_blackboard 由 blackboard.py 注册）。"""
+    register_tool_source(WORKSPACE_TASKS_PLUGIN_NAME, WorkspaceTaskToolSource())
+    register_tool_source(SPECIALIST_HANDOFF_PLUGIN_NAME, HandoffToolSource())
+    register_run_state_listener(WORKSPACE_TASKS_PLUGIN_NAME, on_workspace_task_run_state_changed)

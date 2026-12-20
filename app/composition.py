@@ -68,7 +68,7 @@ from app.services.sessions.delegation import (
     set_max_parallel_subagents,
 )
 from app.services.sessions.service import register_session_plugins, update_session_reply_digest
-from app.services.sessions.workspace_tasks import register_workspace_task_plugins
+from app.services.sessions.delegation import register_workspace_task_plugins
 from app.services.skills.tool_source import register_skill_tool_sources
 from app.services.spaces.hooks import register_session_digest_updater, register_space_plugins
 from app.services.spaces.routing_executor import register_space_routing_plugins

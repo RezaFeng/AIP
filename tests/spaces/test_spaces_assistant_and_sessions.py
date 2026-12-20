@@ -20,7 +20,7 @@ from app.models.run import AgentRun, AgentRunMessage
 from app.models.space import CollabSpace
 from app.services.automations.tool_source import AutomationToolSource
 from app.services.runtime.execution import execute_text_run
-from app.services.sessions.workspace_tasks import WorkspaceTaskToolSource
+from app.services.sessions.delegation import WorkspaceTaskToolSource
 from app.services.spaces.router import flush_pending_space_routing_tasks
 from app.services.tools.bindings import make_worker_tool_resolver
 from app.services.tools.bindings import ToolSourceContext

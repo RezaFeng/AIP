@@ -67,7 +67,7 @@ from app.services.sessions.service import (
     list_space_topic_sessions,
     update_session_reply_digest,
 )
-from app.services.sessions.workspace_tasks import (
+from app.services.sessions.delegation import (
     _make_dispatch_workspace_task_tool,
     register_workspace_task_plugins,
 )

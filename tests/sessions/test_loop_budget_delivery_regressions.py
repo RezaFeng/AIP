@@ -73,7 +73,7 @@ from app.services.sessions.subagent_tools import (
     MAX_CHILD_INPUT_CHARS,
     DelegationTaskIn,
 )
-from app.services.sessions.workspace_tasks import (
+from app.services.sessions.delegation import (
     on_workspace_task_run_state_changed,
     register_workspace_task_plugins,
 )
