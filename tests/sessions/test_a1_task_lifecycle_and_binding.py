@@ -40,7 +40,6 @@ from app.services.runtime.lifecycle import acknowledge_cancel, attempt_from_run,
 from app.services.sessions.delegation import (
     _match_parent_task_item_index,
     make_delegation_tool,
-    make_map_subagents_tool,
     on_delegation_run_state_changed,
     register_delegation_plugins,
 )
@@ -759,76 +758,3 @@ async def test_task02_explicit_plan_item_id_survives_duplicates_rename_reorder_o
                 assert final_by_id["east"]["deliverable_artifact_ids"] == [art_east]
                 assert art_ephemeral not in final_by_id["south"]["deliverable_artifact_ids"]
                 assert art_ephemeral not in final_by_id["east"]["deliverable_artifact_ids"]
-
-
-@pytest.mark.anyio
-async def test_task02_map_subagents_explicit_plan_item_id_binding(tmp_path: Path) -> None:
-    """验证 MapSubagentsIn.plan_item_id 将所有批处理子代理稳定绑定至指定计划项而非其他进行中步骤。"""
-    register_delegation_plugins()
-    async with v2_test_env(tmp_path, db_name="a1_task02_map.db", seed_default_model=True, seed_default_agent=True) as env:
-        sess = (await env.client.post("/api/v2/sessions", json={"title": "Map plan_item_id 绑定"}, headers=env.auth("admin"))).json()
-        async with env.sessions.begin() as db:
-            with tenant_scope(1):
-                parent = await create_run(
-                    db,
-                    1,
-                    session_id=sess["id"],
-                    thread_id=sess["thread_id"],
-                    agent_id=1,
-                    agent_config_version=1,
-                    agent_system_prompt="",
-                    agent_temperature=0.2,
-                    agent_max_output_tokens=2048,
-                    model_id=1,
-                    input_text="批量提取三份合同字段",
-                    request_key="task02-map-parent-1",
-                )
-                parent = await claim_run(db, parent.id)
-                parent_id = parent.id
-                parent_lease = parent.lease_token or ""
-                await db.execute(
-                    update(AgentRun)
-                    .where(AgentRun.id == parent_id)
-                    .values(
-                        task_list={
-                            "version": 1,
-                            "revision": 1,
-                            "task_id": "task-map-batch",
-                            "task_status": "active",
-                            "items": [
-                                {"id": "other-step", "title": "前置准备", "status": "in_progress"},
-                                {"id": "batch-step", "title": "批量抽取合同字段", "status": "pending"},
-                            ],
-                        }
-                    )
-                )
-
-        tool_ctx = ToolContext(
-            sessions=env.sessions,
-            run_id=parent_id,
-            owner_id=1,
-            lease_token=parent_lease,
-            settings=AppSettings(),
-        )
-        map_tool = make_map_subagents_tool(tool_ctx, allowed_agent_ids=None, allow_ad_hoc=True)
-        with tenant_scope(1):
-            with pytest.raises(CallDeferred) as exc_info:
-                await map_tool.function(
-                    SimpleNamespace(deps=tool_ctx, tool_call_id="call-map-t02"),
-                    items=["合同A", "合同B"],
-                    instruction_template="抽取 {item} 的金额",
-                    role="batch_worker",
-                    plan_item_id="batch-step",
-                )
-        child_ids = exc_info.value.metadata["payload"]["child_run_ids"]
-        assert len(child_ids) == 2
-
-        async with env.sessions() as db:
-            with tenant_scope(1):
-                p_row = await db.get(AgentRun, parent_id)
-                assert p_row is not None and isinstance(p_row.task_list, dict)
-                by_id = {it["id"]: it for it in p_row.task_list["items"]}
-                assert by_id["other-step"].get("assigned_run_ids", []) == []
-                assert by_id["batch-step"]["assigned_run_ids"] == child_ids
-                children = list((await db.scalars(select(AgentRun).where(AgentRun.id.in_(child_ids)))).all())
-                assert len(children) == 2

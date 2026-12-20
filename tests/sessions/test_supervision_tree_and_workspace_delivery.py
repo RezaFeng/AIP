@@ -36,11 +36,9 @@ from app.services.runtime.finalization import complete_run
 from app.services.runtime.lifecycle import acknowledge_cancel, attempt_from_run
 from app.services.sessions.delegation import (
     DelegationToolSource,
-    MapSubagentsToolSource,
     compute_run_delegation_depth,
     get_max_parallel_subagents,
     make_delegation_tool,
-    make_map_subagents_tool,
     make_send_message_to_subagent_tool,
     register_delegation_plugins,
     set_max_parallel_subagents,
@@ -286,12 +284,11 @@ async def test_delegation_specs_principal_and_cancel_effect_and_deferred_receipt
             facts = await resolve_run_policy_facts(db, parent)
             src_ctx = ToolSourceContext(sessions=env.sessions, model=model, policy_facts=facts)
             del_specs = list(await DelegationToolSource().specs(db, parent, context=src_ctx))
-            map_specs = list(await MapSubagentsToolSource().specs(db, parent, context=src_ctx))
 
-        by_name = {s.name: s for s in (*del_specs, *map_specs)}
+        by_name = {s.name: s for s in del_specs}
         assert by_name["cancel_subagent"].effect == ToolEffect.WRITE
         assert by_name["delegate_to_agent"].effect == ToolEffect.READ
-        for tool_name in ("delegate_to_agent", "await_subagents", "send_message_to_subagent", "cancel_subagent", "map_subagents"):
+        for tool_name in ("delegate_to_agent", "await_subagents", "send_message_to_subagent", "cancel_subagent"):
             assert by_name[tool_name].decision.is_allowed
 
         # 验证 run 与 policy_facts 确实透传至 build_tool_spec：当 policy_facts 拒绝执行时，全部委派工具决策均收敛为 DENY
@@ -346,21 +343,6 @@ async def test_delegation_specs_principal_and_cancel_effect_and_deferred_receipt
         followup_ids = spy_rt_2.recorded_receipts[0]["child_run_ids"]
         assert len(followup_ids) == 1
         assert (exc_send.value.metadata or {}).get("side_effect_receipt", {}).get("child_run_ids") == followup_ids
-
-        # 3) map_subagents 抛 CallDeferred 前登记全部批次 child_run_ids 回执
-        spy_rt_3 = _SpyRuntime(tool_call_id="tc-map-sync")
-        ctx_3 = ToolContext(sessions=env.sessions, run_id=run_id, owner_id=2, lease_token=lease, runtime=spy_rt_3)
-        map_tool = make_map_subagents_tool(ctx_3, allowed_agent_ids=frozenset(), allow_ad_hoc=True)
-        with pytest.raises(CallDeferred) as exc_map:
-            await invoke_tool(
-                map_tool,
-                ctx_3,
-                {"items": ["a", "b"], "instruction_template": "handle {item}"},
-            )
-        assert len(spy_rt_3.recorded_receipts) == 1
-        map_ids = spy_rt_3.recorded_receipts[0]["child_run_ids"]
-        assert len(map_ids) == 2
-        assert (exc_map.value.metadata or {}).get("side_effect_receipt", {}).get("child_run_ids") == map_ids
 
 
 @pytest.mark.slow

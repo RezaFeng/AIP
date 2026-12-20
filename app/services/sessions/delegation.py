@@ -64,7 +64,7 @@ from app.services.artifacts.access import load_accessible_artifacts_by_ids
 from app.services.artifacts.codecs import ArtifactConflictError, ArtifactError, ArtifactNotFoundError, ArtifactTooLargeError
 from app.services.artifacts.context import check_context_files, filter_vision_context_ids, save_run_attachments, uploaded_artifacts
 from app.services.artifacts.store import list_ready_deliverables_by_runs, save_deliverable_text
-from app.services.mcp.bindings import copy_run_mcp_tools, list_authorized_agent_mcp_summaries
+from app.services.mcp.bindings import list_authorized_agent_mcp_summaries
 from app.services.providers.availability import (
     check_model_eligibility,
     effective_capabilities,
@@ -136,13 +136,10 @@ from app.services.sessions.subagent_tools import (
     AD_HOC_SUBAGENT_DEFAULT_PROMPT,
     AWAIT_SUBAGENTS_TOOL,
     CANCEL_SUBAGENT_TOOL,
-    DEFAULT_MAX_MAP_ITEMS_PER_CALL,
-    DEFAULT_MAX_PARALLEL_SUBAGENTS,
     DEFAULT_MAX_SUBAGENTS_PER_WAVE,
     DELEGATE_TO_AGENT_TOOL,
     DELEGATION_CIRCUIT_BREAKER_DIRECTIVE,
     INFRASTRUCTURE_FAILURE_CODES,
-    MAP_SUBAGENTS_TOOL,
     MAX_CHILD_INPUT_CHARS,
     ROSTER_PROMPT_LIMIT,
     SEND_MESSAGE_TO_SUBAGENT_TOOL,
@@ -150,17 +147,13 @@ from app.services.sessions.subagent_tools import (
     CancelSubagentIn,
     DelegateToAgentIn,
     DelegationTaskIn,
-    MapSubagentsIn,
     ModelTier,
     SendMessageToSubagentIn,
     SubagentDelegationToolSource,
-    SubagentMapToolSource,
     SubagentToolDeps,
-    aggregate_map_subagents_results,
     build_await_subagents_tool,
     build_cancel_subagent_tool,
     build_delegation_tool,
-    build_map_subagents_tool,
     build_send_message_to_subagent_tool,
     format_delegation_resume_result,
     resolve_tool_context_delegation_limits,
@@ -189,10 +182,7 @@ __all__ = [
     "DelegationTaskIn",
     "DelegationToolSource",
     "INFRASTRUCTURE_FAILURE_CODES",
-    "MAP_SUBAGENTS_TOOL",
     "MAX_CHILD_INPUT_CHARS",
-    "MapSubagentsIn",
-    "MapSubagentsToolSource",
     "ModelTier",
     "ROSTER_PROMPT_LIMIT",
     "SEND_MESSAGE_TO_SUBAGENT_TOOL",
@@ -213,7 +203,6 @@ __all__ = [
     "make_await_subagents_tool",
     "make_cancel_subagent_tool",
     "make_delegation_tool",
-    "make_map_subagents_tool",
     "make_send_message_to_subagent_tool",
     "on_delegation_interrupt_persisted",
     "on_delegation_run_state_changed",
@@ -828,16 +817,12 @@ def build_delegation_prompt_fragment(
     allow_ad_hoc: bool = True,
     mentioned_agent_ids: Sequence[int] = (),
     max_wave_size: int = DEFAULT_MAX_SUBAGENTS_PER_WAVE,
-    max_map_items: int = DEFAULT_MAX_MAP_ITEMS_PER_CALL,
-    max_parallel: int = DEFAULT_MAX_PARALLEL_SUBAGENTS,
 ) -> str:
     wave_limit = max(1, int(max_wave_size))
-    map_limit = max(1, int(max_map_items))
-    parallel_limit = max(1, int(max_parallel))
     roster_by_id = {int(item["id"]): item for item in roster}
     ad_hoc_line = (
-        "3. 临时动态子代理（省略 agent_id，必填 role）：用于隔离独立并行轨道或批量检索/写作；"
-        "分析/无代码执行默认 readonly，写任务默认 isolated，仅显式协作写入时传 shared。"
+        "3. 临时动态子代理（省略 agent_id，必填 role）：仅复制技能（不继承父运行外部 MCP），"
+        "纯分析/无代码执行默认 readonly，启用代码执行/写任务默认 isolated，仅显式协作写入时传 shared。"
         if allow_ad_hoc
         else "3. 当前轮次仅允许委派下方名册中的专职 Agent，禁止派生临时动态子代理。"
     )
@@ -848,26 +833,17 @@ def build_delegation_prompt_fragment(
         "1. 显式指定（必须）：用户通过 @ 指定了 <user_mentioned_agents> 中的专职智能体，或明确要求并行/子代理执行。",
         "2. 专职 Agent 强匹配（填 agent_id）：任务精准命中下方 <delegatable_agents> 某专职 Agent 的职责或独占 Tools / MCP / Skills。",
         ad_hoc_line,
-        "## 双通道分工与参数模板",
-        (
-            f"- 异构/探索型并行委派（`delegate_to_agent`）：单次最多派发 {wave_limit} 个子任务，"
-            "适合各子任务角色/目标不同或需边看结果边决策的场景；若强依赖全局统一文风与跨章上下文，优先在主控直接分段写入 /workspace。"
-        ),
-        (
-            f"- 同构大批量确定性任务（`map_subagents`）：当需批量处理超过 {wave_limit} 项同构条目（如多章节撰写、批量文件/文档审阅，最多 {map_limit} 条）时，"
-            f"**直接调用一次 `map_subagents` 提交全部条目**，由服务端自动按并发槽位（{parallel_limit}）滑动窗口流控执行并统一汇总，"
-            '严禁靠手工翻页反复调用 `delegate_to_agent`（个人/项目会话需写文件到 `/workspace` 时可显式传 `workspace_mode="shared"`）。'
-        ),
+        "## 参数模板与隔离约束",
+        f"- 单次 `delegate_to_agent` 最多派发 {wave_limit} 个子任务；更多独立任务请分波次推进并逐波验收。",
         '- 委派专职 Agent（填 agent_id，禁止传 role / system_prompt）：{"agent_id": 12, "task": "...", "instruction": "..."}',
         (
             '- 委派临时子代理（省略 agent_id 时 role 字段必填；纯写作/检索任务建议传 "enable_code_execution": false）：'
             '{"role": "chapter_writer", "enable_code_execution": false, "task": "...", "instruction": "..."}'
         ),
         "- 上述字段必须放在 tasks[i] 对象内，禁止放顶层；每项简报必须自包含（目标、背景、/input 或 /workspace 路径与预期交付）。",
-        "- 默认 background=False 挂起等待完成（等待期间用户发新消息会自动无损转后台）；耗时任务可传 background=True 立即返回句柄，"
+        "- 默认 background=False 同步等待结果（用户发新消息按 FIFO 排队，不会静默拆后台）；耗时任务可传 background=True 立即返回句柄，"
         "后续用 await_subagents / send_message_to_subagent / cancel_subagent 管理。",
-        "- 默认工作区安全隔离：分析型/无代码执行与写需求默认 readonly，生成型/代码写任务默认 isolated（显式校验合并输出），"
-        "仅在个人/项目会话确需协作共享写入时显式传 workspace_mode='shared'（协作空间禁止 shared）；"
+        "- 默认工作区安全隔离：纯分析/无代码执行默认 readonly，启用代码执行/写任务在个人/项目/空间一律默认 isolated（协作空间禁止 shared）；"
         "超 16,000 字符的长答复自动无损保存为持久化交付物。",
         "<delegatable_agents>",
     ]
@@ -1095,16 +1071,11 @@ async def _inherit_run_bindings(
     source_run: AgentRun,
     target_run_id: str,
     actor_id: int,
-    mcp_settings: McpSettings | None = None,
-    access_tier: str | None = None,
 ) -> None:
+    """临时动态子代理仅复制技能绑定，严禁继承父运行外部 MCP 工具。"""
     c_skills = await copy_run_skills(db, source_run.id, target_run_id)
-    c_mcp = await copy_run_mcp_tools(db, source_run.id, target_run_id)
-    if source_run.agent_id is not None:
-        if c_skills == 0:
-            await snapshot_run_skills(db, target_run_id, source_run.agent_id, actor_id)
-        if c_mcp == 0:
-            await snapshot_run_tools(db, target_run_id, source_run.agent_id, actor_id, settings=mcp_settings, access_tier=access_tier)
+    if source_run.agent_id is not None and c_skills == 0:
+        await snapshot_run_skills(db, target_run_id, source_run.agent_id, actor_id)
 
 
 async def _require_eligible_model(
@@ -1622,8 +1593,6 @@ async def _spawn_child_run(
             source_run=source_run or parent,
             target_run_id=run.id,
             actor_id=cred_actor_id,
-            mcp_settings=mcp_settings,
-            access_tier=child_access_tier,
         )
     if artifacts:
         await save_run_attachments(
@@ -1960,19 +1929,8 @@ def make_cancel_subagent_tool(context: ToolContext) -> Tool[Any]:
     return build_cancel_subagent_tool(context, deps=_build_subagent_tool_deps())
 
 
-def make_map_subagents_tool(context: ToolContext, *, allowed_agent_ids: frozenset[int] | None, allow_ad_hoc: bool) -> Tool[Any]:
-    return build_map_subagents_tool(context, deps=_build_subagent_tool_deps(), allowed_agent_ids=allowed_agent_ids, allow_ad_hoc=allow_ad_hoc)
-
-
 class DelegationToolSource(SubagentDelegationToolSource):
     """兼容入口：绑定默认运行时依赖的交互式委派工具源。"""
-
-    def __init__(self) -> None:
-        super().__init__(_build_subagent_tool_deps())
-
-
-class MapSubagentsToolSource(SubagentMapToolSource):
-    """兼容入口：绑定默认运行时依赖的批处理委派工具源。"""
 
     def __init__(self) -> None:
         super().__init__(_build_subagent_tool_deps())
@@ -2087,16 +2045,6 @@ async def _resolve_ready_delegation(db: AsyncSession, parent_run_id: str, now: d
     if escalated_human:
         resolution["escalated_for_human_approval"] = True
         resolution["waiting_human_subagents"] = escalated_human
-    elif payload.get("tool_name") == MAP_SUBAGENTS_TOOL:
-        map_cfg = payload.get("map_config") if isinstance(payload.get("map_config"), Mapping) else {}
-        raw_schema = map_cfg.get("output_schema") if isinstance(map_cfg, Mapping) else None
-        resolution["map_summary"] = await aggregate_map_subagents_results(
-            db,
-            parent_run_id,
-            results,
-            output_schema=raw_schema if isinstance(raw_schema, Mapping) else None,
-            artifact_settings=get_delegation_artifact_settings(),
-        )
     intr.state, intr.resolved_at = InterruptState.RESOLVED, now
     intr.resolution = resolution
     await db.flush()
@@ -2823,7 +2771,6 @@ async def provide_session_subagent_context(
 
 def register_delegation_plugins() -> None:
     register_tool_source("session_delegation", DelegationToolSource())
-    register_tool_source("session_map_subagents", MapSubagentsToolSource())
     register_delegation_resume_formatter()
     register_delegation_deliveries_builder(build_child_deliveries)
     register_run_state_listener(DELEGATION_PLUGIN_NAME, on_delegation_run_state_changed)

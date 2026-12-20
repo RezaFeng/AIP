@@ -52,7 +52,6 @@ from app.services.sessions.delegation import (
     _format_child_input,
     build_child_deliveries,
     make_delegation_tool,
-    make_map_subagents_tool,
     make_send_message_to_subagent_tool,
     register_delegation_plugins,
 )
@@ -73,7 +72,6 @@ from app.services.sessions.protocol import RESERVED_CLIENT_REQUEST_KEY_PREFIXES
 from app.services.sessions.subagent_tools import (
     MAX_CHILD_INPUT_CHARS,
     DelegationTaskIn,
-    render_map_item_instruction,
 )
 from app.services.sessions.workspace_tasks import (
     count_legacy_workspace_task_deliveries,
@@ -352,7 +350,7 @@ async def test_p1_11_subagent_capability_budget_zero_and_narrower_depth_propagat
                     runtime=ToolExecutionRuntime(tool_call_id=call_id, authorized_invocation=inv),
                 )
 
-            # 1) max_subagent_budget == 0 -> delegate_to_agent & map_subagents 均拒绝且派生 0 个子运行
+            # 1) max_subagent_budget == 0 -> delegate_to_agent 拒绝且派生 0 个子运行
             ctx_zero = _make_ctx(root_claimed, root_lease, max_budget=0, max_depth=3, call_id="tc-zero-del")
             with pytest.raises(ModelRetry, match="max_subagent_budget=0"):
                 await invoke_tool(
@@ -363,14 +361,6 @@ async def test_p1_11_subagent_capability_budget_zero_and_narrower_depth_propagat
                         "background": False,
                         "wait": "all",
                     },
-                )
-
-            ctx_zero_map = _make_ctx(root_claimed, root_lease, max_budget=0, max_depth=3, call_id="tc-zero-map")
-            with pytest.raises(ModelRetry, match="max_subagent_budget=0"):
-                await invoke_tool(
-                    make_map_subagents_tool(ctx_zero_map, allowed_agent_ids=frozenset(), allow_ad_hoc=True),
-                    ctx_zero_map,
-                    {"items": ["item-1"], "instruction_template": "处理 {item}"},
                 )
 
             # 2) max_subagent_budget == 1 时请求 2 个子任务 -> 拒绝且 0 个派生
@@ -717,7 +707,7 @@ async def test_no_silent_truncation_on_large_child_prompts_space_context_and_com
     tmp_path: Path,
 ) -> None:
     """消除静默硬截断与长任务循环配置回归：
-    1) 50,000 字符子任务指令在 _format_child_input 与 render_map_item_instruction 中 100% 完整保留，超出 256,000 字符显式报错而非静默裁剪；
+    1) 50,000 字符子任务指令在 _format_child_input 中 100% 完整保留，超出 256,000 字符显式报错而非静默裁剪；
     2) 协作空间 6,000 字符 context_prompt 与 5,000 字符群聊消息 100% 完整进入 L4 上下文；
     3) run_harness_loop 装配 CompactOnRequest(max_per_run=None) 与 ClearToolResults(keep_turns=4)。
     """
@@ -730,11 +720,8 @@ async def test_no_silent_truncation_on_large_child_prompts_space_context_and_com
     assert "USER-REQ-HEAD-" in formatted_child and "-USER-REQ-TAIL" in formatted_child
     assert "已截断" not in formatted_child
 
-    mapped_input = render_map_item_instruction("处理条目：{item}\n" + long_brief, "item-alpha", 0)
-    assert "HEAD-BRIEF-" in mapped_input and "-TAIL-BRIEF" in mapped_input
-
     with pytest.raises(ValueError, match="拒绝静默截断"):
-        render_map_item_instruction("处理：{item}", "X" * (MAX_CHILD_INPUT_CHARS + 100), 0)
+        _format_child_input(DelegationTaskIn(role="architect", task="过长", instruction="X" * (MAX_CHILD_INPUT_CHARS - 10)), "Y" * 200)
 
     # 2) 协作空间 context_prompt (>4000) 与 CollabMessage (>3000) 无硬截断
     async with v2_test_env(tmp_path, users=(TestUserSpec(1, "space-u", UserRole.USER),), login_users=False) as env:

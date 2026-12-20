@@ -91,12 +91,11 @@ from app.services.runtime.steps import (
 )
 from app.services.sandbox.lifecycle import SandboxSessionManager
 from app.services.sandbox.workspace import SandboxWorkspaceBackend, SandboxWorkspaceCapability, wrap_run_workspace
-from app.services.sessions.delegation import DelegationToolSource, MapSubagentsToolSource
+from app.services.sessions.delegation import DelegationToolSource
 from app.services.sessions.subagent_tools import (
     AWAIT_SUBAGENTS_TOOL,
     CANCEL_SUBAGENT_TOOL,
     DELEGATE_TO_AGENT_TOOL,
-    MAP_SUBAGENTS_TOOL,
     SEND_MESSAGE_TO_SUBAGENT_TOOL,
 )
 from app.services.tools.bindings import (
@@ -1176,28 +1175,24 @@ async def test_p1_7_p1_8_p1_15_read_tool_result_spec_subagent_write_and_read_saf
         assert rtr_spec.recovery == RecoveryPolicy.SAFE
         assert is_tracked_side_effect_tool("read_tool_result", rtr_spec, is_control=False) is False
 
-        # 2) [P1-8] delegate_to_agent / map_subagents / send_message_to_subagent / cancel_subagent 为 WRITE，await_subagents 为 READ
+        # 2) [P1-8] delegate_to_agent / send_message_to_subagent / cancel_subagent 为 WRITE，await_subagents 为 READ
         async with env.sessions() as db:
             model_row = await db.get(ModelCatalog, 1)
             assert model_row is not None
             del_specs = await DelegationToolSource().specs(
                 db, run_ws_row, context=ToolSourceContext(sessions=env.sessions, model=model_row, settings=settings)
             )
-            map_specs = await MapSubagentsToolSource().specs(
-                db, run_ws_row, context=ToolSourceContext(sessions=env.sessions, model=model_row, settings=settings)
-            )
             facts_ws = await resolve_run_policy_facts(db, run_ws_row, settings=settings, skip_agent_access=True)
 
-        by_name = {s.name: s for s in (*del_specs, *map_specs)}
+        by_name = {s.name: s for s in del_specs}
         assert by_name[DELEGATE_TO_AGENT_TOOL].effect == ToolEffect.WRITE
-        assert by_name[MAP_SUBAGENTS_TOOL].effect == ToolEffect.WRITE
         assert by_name[SEND_MESSAGE_TO_SUBAGENT_TOOL].effect == ToolEffect.WRITE
         assert by_name[CANCEL_SUBAGENT_TOOL].effect == ToolEffect.WRITE
         assert by_name[AWAIT_SUBAGENTS_TOOL].effect == ToolEffect.READ
 
-        # 只读档位下 delegate_to_agent / map_subagents / send_message_to_subagent 必须被拒绝
+        # 只读档位下 delegate_to_agent / send_message_to_subagent 必须被拒绝
         ro_facts = replace(facts_ws, scope_access_tier=ToolApprovalMode.READ_ONLY.value)
-        for write_name in (DELEGATE_TO_AGENT_TOOL, MAP_SUBAGENTS_TOOL, SEND_MESSAGE_TO_SUBAGENT_TOOL):
+        for write_name in (DELEGATE_TO_AGENT_TOOL, SEND_MESSAGE_TO_SUBAGENT_TOOL):
             dec = compose_tool_authorization(by_name[write_name].definition, principal=ro_facts.principal, facts=ro_facts)
             assert dec.is_denied, f"READ_ONLY 档位下 {write_name} 未被拒绝"
 

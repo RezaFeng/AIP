@@ -18,7 +18,6 @@ _BUILTIN_TOOL_PROMPT_GROUPS: dict[str, str] = {
     "update_task_statuses": "task_list",
     "remove_task": "task_list",
     "delegate_to_agent": "delegation",
-    "map_subagents": "delegation",
     "await_subagents": "delegation",
     "read_file": "sandbox",
     "write_file": "sandbox",

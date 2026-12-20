@@ -75,7 +75,7 @@ from app.services.sessions.inbox import (
     enqueue_session_inbox_event,
 )
 from app.services.sessions.service import register_session_plugins, update_session_reply_digest
-from app.services.sessions.subagent_tools import extract_json_value, render_map_item_instruction, validate_against_schema
+from app.services.sessions.subagent_tools import extract_json_value, validate_against_schema
 from app.services.spaces.hooks import SPACE_PLUGIN_NAME, register_space_plugins
 from tests.support.v2 import v2_test_env
 
@@ -798,5 +798,3 @@ def test_blackboard_schema_ssot_helpers_and_subagent_tools_split() -> None:
     assert ok is True and v_err is None
     bad_ok, bad_err = validate_against_schema({"score": "oops"}, {"type": "object", "properties": {"score": {"type": "integer"}}})
     assert bad_ok is False and bad_err is not None
-    rendered = render_map_item_instruction("审查 {title}", {"title": "合同A"}, 0)
-    assert "审查 合同A" in rendered

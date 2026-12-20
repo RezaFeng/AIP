@@ -28,7 +28,6 @@ TRACKED_ACTION_TOOL_NAMES = frozenset(
     {
         "present_files",
         "delegate_to_agent",
-        "map_subagents",
         "send_message_to_subagent",
         "cancel_subagent",
         "handoff_to_agent",
