@@ -23,6 +23,7 @@ const DENIED_STATUSES = new Set([401, 403, 404]);
 const RECONNECT_DELAY_MS = 1_500;
 const MAX_STREAM_ERRORS = 6;
 const DELTA_INTERVAL = 50;
+const MAX_CONCURRENT_SUBAGENT_STREAMS = 2;
 
 export interface SubagentOptimisticTurn {
   runId: string;
@@ -101,7 +102,20 @@ function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 function beginTracking(threadId: string, runId: string): AbortController {
-  controllers.get(threadId)?.abort();
+  const existing = controllers.get(threadId);
+  if (existing) {
+    existing.abort();
+    controllers.delete(threadId);
+    activeRunIds.delete(threadId);
+  }
+  while (controllers.size >= MAX_CONCURRENT_SUBAGENT_STREAMS) {
+    const oldestThreadId = controllers.keys().next().value;
+    if (!oldestThreadId) break;
+    controllers.get(oldestThreadId)?.abort();
+    controllers.delete(oldestThreadId);
+    activeRunIds.delete(oldestThreadId);
+    put(oldestThreadId);
+  }
   const abort = new AbortController();
   controllers.set(threadId, abort);
   activeRunIds.set(threadId, runId);
