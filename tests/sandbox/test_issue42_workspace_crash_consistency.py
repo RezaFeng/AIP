@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 from datetime import timedelta
 from decimal import Decimal
+import errno
 import hashlib
 import os
 from pathlib import Path
@@ -50,7 +51,10 @@ from app.services.runtime.finalization import complete_run
 from app.services.runtime.lifecycle import create_run
 from app.services.runtime.steps import save_step_snapshot
 from app.services.sandbox.backends.bwrap import LocalBwrapBackend
-from app.services.sandbox.lifecycle import SandboxSessionManager
+from app.services.sandbox.lifecycle import (
+    SandboxSessionManager,
+    commit_workspace_merge_outcome_in_tx,
+)
 from app.services.sandbox.mounts import (
     WorkspaceDeliverableUnavailableError,
     WorkspaceUnrecoverableError,
@@ -60,6 +64,7 @@ from app.services.sandbox.storage import (
     MERGE_JOURNAL_FILENAME,
     MERGE_STAGING_LOCK_FILENAME,
     MERGE_STALE_SECONDS,
+    MergeJournalRecoveryResult,
     canonical_merge_intent_key,
     read_merge_journal_sync,
     read_workspace_meta_sync,
@@ -815,6 +820,368 @@ async def test_issue42_04_active_staging_dir_flock_protects_slow_transfer_beyond
             assert res is not None and res.merge_status == "merged" and res.committed is True
             assert sweep_results == [0]
             assert (parent_dir / "output" / "slow.md").read_bytes() == payload
+    finally:
+        await manager.aclose()
+        await engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_issue42_05_delayed_v3_wal_recovery_against_v4_lease_preserves_indivisible_version_tuple(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """回归测试 (c)：迟到 v3 WAL 恢复或合并提交作用于 v4 租约时，(version, manifest_sha256, node_id) 元组保持 v4 不被撕裂。"""
+    engine = create_test_sqlite_engine(tmp_path / "i42-05.db")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    settings, _ws_root = _make_settings(tmp_path)
+    backend = LocalBwrapBackend(settings.code_sandbox, allow_unsafe_fallback=True)
+    backend._bwrap_mode = "none"
+    manager = SandboxSessionManager(backend=backend, settings=settings, owns_backend=False)
+
+    try:
+        with tenant_scope(1):
+            await _seed_base(sessions)
+            parent = await _seed_run(sessions, thread_id="t-root", workspace_mode=AgentWorkspaceMode.SHARED.value)
+            parent_be = SandboxWorkspaceBackend(manager=manager, sessions=sessions, run=parent, settings=settings)
+            parent_ws = wrap_run_workspace(parent_be)
+            await parent_ws.write_bytes("/workspace/base.md", b"parent-v0")
+            await parent_be.commit()
+            parent_dir = parent_be.local_workspace_dir
+            assert parent_dir is not None
+
+            # 先验证 WAL 完整记录 (intent_id, child_run_id, checkpoint_id, merge_attempt_token, base_version, parent_version, manifest_sha256)
+            child_wal, cp_wal = await _complete_child_with_deliverables(
+                sessions,
+                manager,
+                settings,
+                parent,
+                {"output/wal_fields.md": b"wal-fields-payload"},
+            )
+            orig_write_meta = storage_mod._write_workspace_meta_sync
+
+            def _crash_meta(*_args: Any, **_kwargs: Any) -> None:
+                raise OSError("crash_to_inspect_wal_fields")
+
+            monkeypatch.setattr(storage_mod, "_write_workspace_meta_sync", _crash_meta)
+            with pytest.raises(OSError, match="crash_to_inspect_wal_fields"):
+                await commit_isolated_run_deliverables_to_parent(
+                    sessions,
+                    child_wal.id,
+                    manager=manager,
+                    expected_checkpoint_id=cp_wal,
+                    settings=settings,
+                )
+            monkeypatch.setattr(storage_mod, "_write_workspace_meta_sync", orig_write_meta)
+
+            wal = read_merge_journal_sync(parent_dir)
+            assert wal is not None
+            async with sessions() as db:
+                wal_intent = await db.scalar(
+                    select(WorkspaceMergeIntent).where(WorkspaceMergeIntent.child_run_id == child_wal.id)
+                )
+                assert wal_intent is not None
+                assert wal["intent_id"] == wal_intent.id
+            assert wal["child_run_id"] == child_wal.id
+            assert wal["checkpoint_id"] == cp_wal
+            assert isinstance(wal["merge_attempt_token"], str) and wal["merge_attempt_token"]
+            assert isinstance(wal["base_version"], int)
+            assert wal["parent_version"] == wal["base_version"] + 1
+            assert wal["manifest_sha256"] == wal["post_manifest_sha256"] and wal["manifest_sha256"]
+
+            # 将 DB SandboxLease 推进至 (version=4, hash=v4_hash, node="node-v4")
+            v4_hash = hashlib.sha256(b"authoritative-v4-manifest").hexdigest()
+            v3_hash = hashlib.sha256(b"delayed-v3-manifest").hexdigest()
+            async with sessions.begin() as db:
+                lease = await db.scalar(
+                    select(SandboxLease).where(SandboxLease.scope_key == parent_be._scope.scope_key)
+                )
+                assert lease is not None
+                lease.workspace_version = 4
+                lease.workspace_manifest_sha256 = v4_hash
+                lease.workspace_node_id = "node-v4"
+
+            # 1) 迟到的 v3 WAL 前滚同步（经 _sync_rolled_forward_merge_journal_to_db）作用于 v4 租约
+            delayed_recovery = MergeJournalRecoveryResult(
+                status="rolled_forward",
+                intent_key=canonical_merge_intent_key(child_wal.id, cp_wal),
+                intent_id=wal["intent_id"],
+                run_id=child_wal.id,
+                parent_run_id=parent.id,
+                checkpoint_id=cp_wal,
+                merge_attempt_token=wal["merge_attempt_token"],
+                base_version=2,
+                parent_version=3,
+                manifest_sha256=v3_hash,
+                receipt={
+                    "merged_paths": ["output/wal_fields.md"],
+                    "conflict_paths": [],
+                    "skipped_paths": [],
+                    "artifact_ids": [],
+                    "parent_version": 3,
+                    "manifest_sha256": v3_hash,
+                    "committed": True,
+                },
+            )
+            await manager._sync_rolled_forward_merge_journal_to_db(
+                sessions,
+                parent_be._scope,
+                delayed_recovery,
+                node_id="node-v3",
+            )
+
+            async with sessions() as db:
+                lease_after = await db.scalar(
+                    select(SandboxLease).where(SandboxLease.scope_key == parent_be._scope.scope_key)
+                )
+                assert lease_after is not None
+                assert int(lease_after.workspace_version or 0) == 4
+                assert lease_after.workspace_manifest_sha256 == v4_hash
+                assert lease_after.workspace_node_id == "node-v4"
+                intent_after = await db.scalar(
+                    select(WorkspaceMergeIntent).where(WorkspaceMergeIntent.id == wal["intent_id"])
+                )
+                assert intent_after is not None
+                assert intent_after.state == MERGE_INTENT_STATE_MERGED
+
+            # 2) 同版本 (v4) 再次通过单一权威入口提交也绝不覆写 v4 哈希与节点；且不匹配 checkpoint_id 严禁回退 __completed__
+            child_strict, _cp_strict = await _complete_child_with_deliverables(
+                sessions,
+                manager,
+                settings,
+                parent,
+                {"output/strict.md": b"strict-ckpt"},
+            )
+            async with sessions.begin() as db:
+                strict_intent = await db.scalar(
+                    select(WorkspaceMergeIntent).where(WorkspaceMergeIntent.child_run_id == child_strict.id)
+                )
+                assert strict_intent is not None
+                strict_intent.checkpoint_id = "__completed__"
+
+            async with sessions.begin() as db:
+                _, matched_intent = await commit_workspace_merge_outcome_in_tx(
+                    db,
+                    scope_key=parent_be._scope.scope_key,
+                    child_run_id=child_strict.id,
+                    checkpoint_id="non-matching-checkpoint-id",
+                    parent_version=4,
+                    manifest_sha256=v3_hash,
+                    node_id="node-v4-stale",
+                    committed=True,
+                )
+                assert matched_intent is None
+
+            async with sessions() as db:
+                lease_v4 = await db.scalar(
+                    select(SandboxLease).where(SandboxLease.scope_key == parent_be._scope.scope_key)
+                )
+                assert lease_v4 is not None
+                assert int(lease_v4.workspace_version or 0) == 4
+                assert lease_v4.workspace_manifest_sha256 == v4_hash
+                assert lease_v4.workspace_node_id == "node-v4"
+                strict_check = await db.scalar(
+                    select(WorkspaceMergeIntent).where(WorkspaceMergeIntent.child_run_id == child_strict.id)
+                )
+                assert strict_check is not None
+                assert strict_check.state == MERGE_INTENT_STATE_PENDING
+    finally:
+        await manager.aclose()
+        await engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_issue42_06_wal_fsync_eio_aborts_merge_without_overwriting_target_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """回归测试 (d)：WAL 写入 os.fsync 抛出 OSError(EIO) 时必须 fail-closed 中止替换、清理临时文件且不覆写目标文件。"""
+    engine = create_test_sqlite_engine(tmp_path / "i42-06.db")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    settings, _ws_root = _make_settings(tmp_path)
+    backend = LocalBwrapBackend(settings.code_sandbox, allow_unsafe_fallback=True)
+    backend._bwrap_mode = "none"
+    manager = SandboxSessionManager(backend=backend, settings=settings, owns_backend=False)
+
+    try:
+        with tenant_scope(1):
+            await _seed_base(sessions)
+            parent = await _seed_run(sessions, thread_id="t-root", workspace_mode=AgentWorkspaceMode.SHARED.value)
+            parent_be = SandboxWorkspaceBackend(manager=manager, sessions=sessions, run=parent, settings=settings)
+            parent_ws = wrap_run_workspace(parent_be)
+            await parent_ws.write_bytes("/workspace/output/report.md", b"original-parent-bytes")
+            base_commit = await parent_be.commit()
+            parent_dir = parent_be.local_workspace_dir
+            assert parent_dir is not None
+
+            child, cp_id = await _complete_child_with_deliverables(
+                sessions,
+                manager,
+                settings,
+                parent,
+                {"output/report.md": b"child-overwrite-bytes"},
+            )
+
+            # 注入真实 EIO 磁盘错误到 WAL 文件 fsync
+            def _fsync_eio(_fd: int) -> None:
+                raise OSError(errno.EIO, "Input/output error on WAL fsync")
+
+            monkeypatch.setattr(storage_mod.os, "fsync", _fsync_eio)
+
+            with pytest.raises(OSError) as exc_info:
+                await commit_isolated_run_deliverables_to_parent(
+                    sessions,
+                    child.id,
+                    manager=manager,
+                    expected_checkpoint_id=cp_id,
+                    expected_parent_base_version=base_commit.version,
+                    settings=settings,
+                )
+            assert exc_info.value.errno == errno.EIO
+
+            # 目标文件完好保留，WAL 未落盘，无遗留 .yp-tmp-* 临时文件
+            assert (parent_dir / "output" / "report.md").read_bytes() == b"original-parent-bytes"
+            assert not (parent_dir / MERGE_JOURNAL_FILENAME).exists()
+            assert not [p for p in parent_dir.iterdir() if p.name.startswith(".yp-tmp-")]
+            assert read_workspace_meta_sync(parent_dir)["version"] == base_commit.version
+
+            # 同时验证 _fsync_dir_sync 仅容忍 EINVAL/ENOTSUP，而真实 EIO 必须重抛
+            for tolerated_err in (errno.EINVAL, errno.ENOTSUP):
+                monkeypatch.setattr(
+                    storage_mod.os,
+                    "fsync",
+                    lambda _fd, _err=tolerated_err: (_ for _ in ()).throw(OSError(_err, "unsupported")),
+                )
+                storage_mod._fsync_dir_sync(0)
+
+            monkeypatch.setattr(storage_mod.os, "fsync", _fsync_eio)
+            with pytest.raises(OSError) as dir_exc:
+                storage_mod._fsync_dir_sync(0)
+            assert dir_exc.value.errno == errno.EIO
+    finally:
+        await manager.aclose()
+        await engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_issue42_07_frozen_deliverable_v2_schema_and_corrupted_entry_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """回归测试 (e)：冻结交付清单采用 v2 结构化字典编码，任何损坏冻结条目必须 fail-closed 抛 WorkspaceUnrecoverableError。"""
+    engine = create_test_sqlite_engine(tmp_path / "i42-07.db")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    settings, _ws_root = _make_settings(tmp_path)
+    backend = LocalBwrapBackend(settings.code_sandbox, allow_unsafe_fallback=True)
+    backend._bwrap_mode = "none"
+    manager = SandboxSessionManager(backend=backend, settings=settings, owns_backend=False)
+
+    try:
+        with tenant_scope(1):
+            await _seed_base(sessions)
+            parent = await _seed_run(sessions, thread_id="t-root", workspace_mode=AgentWorkspaceMode.SHARED.value)
+            parent_be = SandboxWorkspaceBackend(manager=manager, sessions=sessions, run=parent, settings=settings)
+            parent_ws = wrap_run_workspace(parent_be)
+            await parent_ws.write_bytes("/workspace/base.md", b"v0")
+            await parent_be.commit()
+
+            payload = b"v2-schema-deliverable"
+            child, cp_id = await _complete_child_with_deliverables(
+                sessions,
+                manager,
+                settings,
+                parent,
+                {"output/v2.md": payload},
+            )
+
+            # 1) 验证落盘格式为显式 v2 结构化字典
+            async with sessions() as db:
+                intent = await db.scalar(
+                    select(WorkspaceMergeIntent).where(WorkspaceMergeIntent.child_run_id == child.id)
+                )
+                assert intent is not None
+                raw_manifest = intent.declared_output_paths
+                assert isinstance(raw_manifest, dict)
+                assert raw_manifest["schema_version"] == 2
+                assert raw_manifest["frozen"] is True
+                assert raw_manifest["declared_paths"] == ["output/v2.md"]
+                assert len(raw_manifest["deliverables"]) == 1
+
+            # 2) 损坏 v2 冻结交付条目（缺失 sha256）-> fail-closed 抛 WorkspaceUnrecoverableError，绝不静默退化为空清单
+            async with sessions.begin() as db:
+                intent_row = await db.scalar(
+                    select(WorkspaceMergeIntent).where(WorkspaceMergeIntent.child_run_id == child.id)
+                )
+                assert intent_row is not None
+                intent_row.declared_output_paths = {
+                    "schema_version": 2,
+                    "declared_paths": ["output/v2.md"],
+                    "frozen": True,
+                    "deliverables": [
+                        {
+                            "path": "output/v2.md",
+                            "artifact_id": "art-corrupt",
+                            "sha256": "",
+                            "byte_size": 10,
+                        }
+                    ],
+                }
+
+            async with sessions() as db:
+                corrupt_intent = await db.scalar(
+                    select(WorkspaceMergeIntent).where(WorkspaceMergeIntent.child_run_id == child.id)
+                )
+                assert corrupt_intent is not None
+                with pytest.raises(WorkspaceUnrecoverableError):
+                    extract_expected_deliverables_from_intent(corrupt_intent)
+
+            with pytest.raises(WorkspaceUnrecoverableError):
+                await commit_isolated_run_deliverables_to_parent(
+                    sessions,
+                    child.id,
+                    manager=manager,
+                    expected_checkpoint_id=cp_id,
+                    settings=settings,
+                )
+
+            async with sessions() as db:
+                still_unmerged = await db.scalar(
+                    select(WorkspaceMergeIntent).where(WorkspaceMergeIntent.child_run_id == child.id)
+                )
+                assert still_unmerged is not None
+                assert still_unmerged.state != MERGE_INTENT_STATE_MERGED
+
+            # 3) 损坏历史 v1 列表条目 -> 同样 fail-closed，绝不静默跳过变成空清单
+            async with sessions.begin() as db:
+                intent_row = await db.scalar(
+                    select(WorkspaceMergeIntent).where(WorkspaceMergeIntent.child_run_id == child.id)
+                )
+                assert intent_row is not None
+                intent_row.declared_output_paths = [
+                    "output/v2.md",
+                    {"_kind": "expected_deliverable", "path": "output/v2.md", "byte_size": -1},
+                ]  # type: ignore[assignment]
+
+            async with sessions() as db:
+                corrupt_v1 = await db.scalar(
+                    select(WorkspaceMergeIntent).where(WorkspaceMergeIntent.child_run_id == child.id)
+                )
+                assert corrupt_v1 is not None
+                with pytest.raises(WorkspaceUnrecoverableError):
+                    extract_expected_deliverables_from_intent(corrupt_v1)
+
+            # 4) 合法旧版 list[str] 与合法 v1 列表仍向后兼容
+            async with sessions.begin() as db:
+                intent_row = await db.scalar(
+                    select(WorkspaceMergeIntent).where(WorkspaceMergeIntent.child_run_id == child.id)
+                )
+                assert intent_row is not None
+                intent_row.declared_output_paths = ["output/legacy.md"]
+
+            async with sessions() as db:
+                legacy_intent = await db.scalar(
+                    select(WorkspaceMergeIntent).where(WorkspaceMergeIntent.child_run_id == child.id)
+                )
+                assert legacy_intent is not None
+                assert extract_expected_deliverables_from_intent(legacy_intent) == ()
     finally:
         await manager.aclose()
         await engine.dispose()

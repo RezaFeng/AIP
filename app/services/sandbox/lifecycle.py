@@ -248,51 +248,187 @@ async def _export_workspace_for_rebuild(storage: WorkspaceStorage) -> tuple[Path
     return None, archive or None
 
 
+def _compute_manifest_sha256_from_file_manifest(file_manifest: Mapping[str, tuple[str, int]]) -> str:
+    """按与 storage.py 一致的确定性顺序计算工作区文件清单的整体 SHA-256 摘要。"""
+    digest = hashlib.sha256()
+    for rel, (file_sha, size) in sorted(file_manifest.items()):
+        digest.update(f"{rel}:{size}:{file_sha}\n".encode("utf-8"))
+    return digest.hexdigest()
+
+
+async def _enumerate_storage_workspace_paths(storage: WorkspaceStorage) -> list[str]:
+    """递归枚举 WorkspaceStorage 工作区内的全部常规文件相对路径（自动兼容浅层 list_entries + list_dir/stat_entry）。"""
+    discovered_files: set[str] = set()
+    dir_queue: list[str] = []
+    visited_dirs: set[str] = set()
+
+    list_dir_fn = getattr(storage, "list_dir", None)
+    stat_entry_fn = getattr(storage, "stat_entry", None)
+
+    raw_entries = await storage.list_entries("workspace")
+    for entry in raw_entries:
+        raw_path = str(getattr(entry, "path", "") or "").strip()
+        while raw_path.startswith("./"):
+            raw_path = raw_path[2:]
+        if raw_path.startswith("/workspace/"):
+            raw_path = raw_path[len("/workspace/") :]
+        is_dir_hint = bool(getattr(entry, "is_dir", False)) or raw_path.endswith("/")
+        cleaned = raw_path.strip("/")
+        if not cleaned:
+            continue
+        parts = cleaned.split("/")
+        if any(part.startswith(".yp-") or part == ".pydantic-ai-harness" for part in parts):
+            continue
+        clean_rel = validate_sandbox_relpath(cleaned)
+        if not is_dir_hint and callable(stat_entry_fn):
+            entry_size = getattr(entry, "byte_size", None)
+            if entry_size is None:
+                st = await stat_entry_fn("workspace", clean_rel)
+                if st is not None and bool(st[0]):
+                    is_dir_hint = True
+        if is_dir_hint:
+            if clean_rel not in visited_dirs:
+                visited_dirs.add(clean_rel)
+                dir_queue.append(clean_rel)
+        else:
+            discovered_files.add(clean_rel)
+
+    if callable(list_dir_fn):
+        if "" not in visited_dirs:
+            visited_dirs.add("")
+            dir_queue.append("")
+        while dir_queue:
+            cur_dir = dir_queue.pop(0)
+            sub_entries = await list_dir_fn(cur_dir)
+            for sub in sub_entries:
+                sub_raw = str(getattr(sub, "path", "") or getattr(sub, "name", "") or "").strip()
+                while sub_raw.startswith("./"):
+                    sub_raw = sub_raw[2:]
+                if sub_raw.startswith("/workspace/"):
+                    sub_raw = sub_raw[len("/workspace/") :]
+                if cur_dir and "/" not in sub_raw:
+                    sub_raw = f"{cur_dir}/{sub_raw}"
+                sub_is_dir = bool(getattr(sub, "is_dir", False)) or sub_raw.endswith("/")
+                sub_clean = sub_raw.strip("/")
+                if not sub_clean:
+                    continue
+                parts = sub_clean.split("/")
+                if any(part.startswith(".yp-") or part == ".pydantic-ai-harness" for part in parts):
+                    continue
+                clean_rel = validate_sandbox_relpath(sub_clean)
+                if sub_is_dir:
+                    if clean_rel not in visited_dirs:
+                        visited_dirs.add(clean_rel)
+                        dir_queue.append(clean_rel)
+                else:
+                    discovered_files.add(clean_rel)
+
+    return sorted(discovered_files)
+
+
+async def _compute_authoritative_storage_manifest(
+    storage: WorkspaceStorage,
+    *,
+    max_bytes: int = MAX_WORKSPACE_BYTES,
+    max_files: int = MAX_WORKSPACE_FILES,
+) -> dict[str, tuple[str, int]]:
+    """独立递归枚举并逐文件计算工作区所有常规文件的权威清单 {rel_path: (sha256, byte_size)}。"""
+    rel_paths = await _enumerate_storage_workspace_paths(storage)
+    if len(rel_paths) > max_files:
+        raise WorkspaceUnrecoverableError(
+            f"安全重建工作区文件数量（{len(rel_paths)}）超过安全上限（{max_files}），已保留原实例"
+        )
+    manifest: dict[str, tuple[str, int]] = {}
+    total_bytes = 0
+    for rel_path in rel_paths:
+        remaining = max_bytes - total_bytes
+        if remaining < 0:
+            raise WorkspaceUnrecoverableError(
+                f"安全重建工作区总字节数超过安全上限（{max_bytes} B），已保留原实例"
+            )
+        data = await storage.read_bytes(rel_path, root="workspace", max_bytes=remaining)
+        file_size = len(data)
+        total_bytes += file_size
+        if total_bytes > max_bytes:
+            raise WorkspaceUnrecoverableError(
+                f"安全重建工作区总字节数超过安全上限（{max_bytes} B），已保留原实例"
+            )
+        manifest[rel_path] = (hashlib.sha256(data).hexdigest(), file_size)
+    return manifest
+
+
 async def _export_and_verify_workspace_for_rebuild(
     storage: WorkspaceStorage,
     *,
     max_bytes: int,
     max_files: int,
+    expected_static_manifest_sha256: str | None = None,
 ) -> _VerifiedRebuildWorkspaceExport:
-    """安全重建第 2 步：导出原工作区并执行 tar/SHA-256 完整校验；任何失败均立即抛错且严禁销毁原实例。"""
+    """安全重建第 2 步：导出前独立枚举 M_src，导出后校验 M_arc == M_src；任何差异立即抛错且严禁销毁原实例。"""
     tmp_file: Path | None = None
     try:
+        source_manifest = await _compute_authoritative_storage_manifest(
+            storage,
+            max_bytes=max_bytes,
+            max_files=max_files,
+        )
+        if expected_static_manifest_sha256:
+            actual_static_sha = _compute_manifest_sha256_from_file_manifest(source_manifest)
+            if actual_static_sha != expected_static_manifest_sha256:
+                raise WorkspaceUnrecoverableError(
+                    f"安全重建静态工作区清单摘要与租约记录不一致（已保留原实例以防数据丢失）："
+                    f"期望={expected_static_manifest_sha256[:12]}，实际={actual_static_sha[:12]}"
+                )
+
         tmp_file, archive_bytes = await _export_workspace_for_rebuild(storage)
         if tmp_file is not None:
-            archive_sha, archive_size, file_manifest = await asyncio.to_thread(
+            archive_sha, archive_size, archive_manifest = await asyncio.to_thread(
                 _verify_rebuild_tar_file_sync,
                 tmp_file,
                 max_bytes=max_bytes,
                 max_files=max_files,
             )
-            return _VerifiedRebuildWorkspaceExport(
-                archive_file=tmp_file,
-                archive_bytes=None,
-                archive_sha256=archive_sha,
-                archive_size=archive_size,
-                file_manifest=file_manifest,
-            )
-        if archive_bytes:
-            archive_sha, archive_size, file_manifest = await asyncio.to_thread(
+        elif archive_bytes:
+            archive_sha, archive_size, archive_manifest = await asyncio.to_thread(
                 _verify_rebuild_tar_bytes_sync,
                 archive_bytes,
                 max_bytes=max_bytes,
                 max_files=max_files,
             )
-            return _VerifiedRebuildWorkspaceExport(
-                archive_file=None,
-                archive_bytes=archive_bytes,
-                archive_sha256=archive_sha,
-                archive_size=archive_size,
-                file_manifest=file_manifest,
-            )
-        # 导出为空时，必须反向核验原工作区确实无文件，防止静默空导出导致销毁唯一工作区
-        existing_entries = await storage.list_entries("workspace")
-        if existing_entries:
-            raise WorkspaceUnrecoverableError(
-                f"安全重建导出返回空归档但原工作区仍包含 {len(existing_entries)} 个文件，已保留原实例拒绝销毁"
-            )
-        return _VerifiedRebuildWorkspaceExport()
+        else:
+            archive_sha, archive_size, archive_manifest = "", 0, {}
+
+        if not source_manifest and not expected_static_manifest_sha256 and archive_manifest:
+            expected_manifest = archive_manifest
+        else:
+            if archive_manifest != source_manifest:
+                missing = sorted(set(source_manifest) - set(archive_manifest))
+                extra = sorted(set(archive_manifest) - set(source_manifest))
+                mismatched = sorted(
+                    p
+                    for p in (set(source_manifest) & set(archive_manifest))
+                    if archive_manifest[p] != source_manifest[p]
+                )
+                raise WorkspaceUnrecoverableError(
+                    f"安全重建导出归档清单与原工作区清单不一致（已保留原实例以防数据丢失）："
+                    f"缺失={missing[:5]}，多余={extra[:5]}，摘要失配={mismatched[:5]}"
+                )
+            expected_manifest = source_manifest
+
+        if not expected_manifest:
+            if tmp_file is not None:
+                with suppress(OSError):
+                    await asyncio.to_thread(tmp_file.unlink, True)
+                tmp_file = None
+            return _VerifiedRebuildWorkspaceExport()
+
+        return _VerifiedRebuildWorkspaceExport(
+            archive_file=tmp_file,
+            archive_bytes=None if tmp_file is not None else archive_bytes,
+            archive_sha256=archive_sha,
+            archive_size=archive_size,
+            file_manifest=expected_manifest,
+        )
     except WorkspaceUnrecoverableError:
         if tmp_file is not None:
             with suppress(OSError):
@@ -310,16 +446,29 @@ async def _export_and_verify_workspace_for_rebuild(
 async def _verify_restored_workspace_manifest(
     storage: WorkspaceStorage,
     expected_manifest: Mapping[str, tuple[str, int]],
+    *,
+    max_bytes: int = MAX_WORKSPACE_BYTES,
+    max_files: int = MAX_WORKSPACE_FILES,
 ) -> None:
-    """安全重建第 6 步：核验导入至新实例的工作区逐文件大小与 SHA-256 摘要与导出快照完全一致。"""
-    for rel_path, (expected_sha, expected_size) in sorted(expected_manifest.items()):
-        restored = await storage.read_bytes(rel_path, root="workspace")
-        actual_sha = hashlib.sha256(restored).hexdigest()
-        if len(restored) != expected_size or actual_sha != expected_sha:
-            raise WorkspaceUnrecoverableError(
-                f"重建沙箱恢复工作区文件摘要不一致（拒绝激活空工作区或损坏实例）："
-                f"{rel_path} 期望={expected_sha[:12]}({expected_size}B)，实际={actual_sha[:12]}({len(restored)}B)"
-            )
+    """安全重建第 6 步：独立枚举新实例工作区清单 M_dst，严格要求 M_dst == M_src（拦截漏文件、字节篡改与意外多余文件）。"""
+    expected_dict = dict(expected_manifest)
+    restored_manifest = await _compute_authoritative_storage_manifest(
+        storage,
+        max_bytes=max_bytes,
+        max_files=max_files,
+    )
+    if restored_manifest != expected_dict:
+        missing = sorted(set(expected_dict) - set(restored_manifest))
+        extra = sorted(set(restored_manifest) - set(expected_dict))
+        mismatched = sorted(
+            p
+            for p in (set(expected_dict) & set(restored_manifest))
+            if restored_manifest[p] != expected_dict[p]
+        )
+        raise WorkspaceUnrecoverableError(
+            f"重建沙箱恢复工作区文件摘要不一致（拒绝激活空工作区或损坏实例）："
+            f"缺失={missing[:5]}，多余={extra[:5]}，摘要失配={mismatched[:5]}"
+        )
 
 
 async def _try_derive_verified_contract_from_runtime(
@@ -1090,6 +1239,156 @@ def _is_remote_created_recent(created_at: object, *, now_naive: datetime, stale_
     return age < stale_seconds
 
 
+async def commit_workspace_merge_outcome_in_tx(
+    db: AsyncSession,
+    *,
+    scope_key: str | None = None,
+    intent_id: str | None = None,
+    child_run_id: str | None = None,
+    checkpoint_id: str | None = None,
+    parent_run_id: str | None = None,
+    lease_epoch: int | None = None,
+    merge_attempt_token: str | None = None,
+    require_attempt_token_match: bool = False,
+    merged_paths: Sequence[str] = (),
+    conflict_paths: Sequence[tuple[str, str] | Sequence[str]] = (),
+    skipped_paths: Sequence[str] = (),
+    artifact_ids: Sequence[str] = (),
+    parent_version: int | None = None,
+    manifest_sha256: str | None = None,
+    node_id: str | None = None,
+    committed: bool | None = None,
+    declared_output_paths_value: dict[str, Any] | list[str] | None = None,
+    increment_attempts: bool = False,
+    create_lease_scope: SandboxScope | None = None,
+    lease_provider: str | None = None,
+    now: datetime | None = None,
+) -> tuple[SandboxLease | None, WorkspaceMergeIntent | None]:
+    """工作区合并结果与 WAL 前滚恢复的唯一权威数据库提交入口。
+
+    核心不变量：
+    - `(SandboxLease.workspace_version, SandboxLease.workspace_manifest_sha256, SandboxLease.workspace_node_id)`
+      为不可拆分版本元组：仅当 `parent_version > int(lease.workspace_version or 0)` 时原子整体推进，
+      绝不在 `parent_version <= lease.workspace_version` 时改写摘要或节点归属；
+    - 严格按 `intent_id` 或精确 `(child_run_id, checkpoint_id)` 匹配 `WorkspaceMergeIntent`（禁止 `__completed__` 模糊回退）；
+    - `WorkspaceMergeIntent.state == "merged"` 为严格不可逆终态。
+    """
+    ts = now or shanghai_now(naive=True)
+
+    intent: WorkspaceMergeIntent | None = None
+    cleaned_intent_id = (intent_id or "").strip()
+    if cleaned_intent_id:
+        intent = await db.scalar(
+            select(WorkspaceMergeIntent)
+            .where(
+                WorkspaceMergeIntent.id == cleaned_intent_id,
+                WorkspaceMergeIntent.is_deleted == 0,
+            )
+            .with_for_update()
+        )
+        if intent is not None and child_run_id and intent.child_run_id != child_run_id:
+            intent = None
+    elif child_run_id:
+        ckpt_key = (checkpoint_id or "").strip()[:128] or "__completed__"
+        intent = await db.scalar(
+            select(WorkspaceMergeIntent)
+            .where(
+                WorkspaceMergeIntent.child_run_id == child_run_id,
+                WorkspaceMergeIntent.checkpoint_id == ckpt_key,
+                WorkspaceMergeIntent.is_deleted == 0,
+            )
+            .with_for_update()
+        )
+
+    effective_scope_key = scope_key or (intent.target_scope_key if intent is not None else None)
+    token_rejected = False
+    if intent is not None and intent.state != "merged":
+        if require_attempt_token_match and merge_attempt_token is not None:
+            if intent.state != "merging" or intent.merge_attempt_token != merge_attempt_token:
+                token_rejected = True
+
+    lease: SandboxLease | None = None
+    if effective_scope_key and not token_rejected:
+        lease = await db.scalar(
+            select(SandboxLease)
+            .where(SandboxLease.scope_key == effective_scope_key)
+            .with_for_update()
+        )
+        if lease is None:
+            if create_lease_scope is not None and lease_provider and parent_version is not None and int(parent_version) > 0:
+                lease = SandboxLease(
+                    tenant_id=create_lease_scope.tenant_id,
+                    scope_key=effective_scope_key,
+                    owner_id=create_lease_scope.owner_id,
+                    session_id=create_lease_scope.session_id,
+                    provider=lease_provider,
+                    sandbox_id=None,
+                    state=SandboxLeaseState.HIBERNATED,
+                    last_active_at=ts,
+                    idle_expires_at=None,
+                    workspace_version=int(parent_version),
+                    workspace_node_id=node_id,
+                    workspace_manifest_sha256=str(manifest_sha256) if manifest_sha256 else None,
+                )
+                db.add(lease)
+                await db.flush()
+        elif lease.state == SandboxLeaseState.DESTROYED:
+            if create_lease_scope is not None and lease_provider and parent_version is not None and int(parent_version) > 0:
+                lease.provider = lease_provider
+                lease.sandbox_id = None
+                lease.state = SandboxLeaseState.HIBERNATED
+                lease.provisioning_token = None
+                lease.provisioning_started_at = None
+                lease.last_active_at = ts
+                lease.idle_expires_at = None
+                lease.workspace_version = int(parent_version)
+                lease.workspace_manifest_sha256 = str(manifest_sha256) if manifest_sha256 else None
+                if node_id is not None:
+                    lease.workspace_node_id = node_id
+        elif parent_version is not None and int(parent_version) > int(lease.workspace_version or 0):
+            lease.workspace_version = int(parent_version)
+            lease.workspace_manifest_sha256 = str(manifest_sha256) if manifest_sha256 else None
+            if node_id is not None:
+                lease.workspace_node_id = node_id
+            lease.last_active_at = ts
+
+    if intent is not None and intent.state != "merged" and not token_rejected:
+        if parent_run_id is not None:
+            intent.parent_run_id = str(parent_run_id)
+        if lease_epoch is not None:
+            intent.child_lease_epoch = int(lease_epoch)
+        if declared_output_paths_value is not None:
+            intent.declared_output_paths = declared_output_paths_value
+        if increment_attempts:
+            intent.attempts = max(0, int(intent.attempts or 0)) + 1
+        intent.state = "merged"
+        intent.merge_attempt_token = None
+        intent.merging_started_at = None
+        intent.next_retry_at = None
+        intent.merged_paths = [str(p) for p in merged_paths]
+        intent.conflict_paths = [
+            [str(pair[0]), str(pair[1])]
+            for pair in conflict_paths
+            if len(pair) >= 2
+        ]
+        intent.skipped_paths = [str(p) for p in skipped_paths]
+        normalized_arts = [str(a) for a in artifact_ids]
+        if normalized_arts or not intent.artifact_ids:
+            intent.artifact_ids = normalized_arts
+        if parent_version is not None:
+            intent.result_parent_version = int(parent_version)
+        if manifest_sha256:
+            intent.result_parent_manifest_sha256 = str(manifest_sha256)
+        intent.committed = bool(committed) if committed is not None else bool(merged_paths or conflict_paths)
+        intent.last_error = None
+        intent.merged_at = ts
+        intent.version = max(1, int(intent.version or 1)) + 1
+        intent.update_time = ts
+
+    await db.flush()
+    return lease, intent
+
+
 class SandboxSessionManager:
     def __init__(
         self,
@@ -1277,11 +1576,18 @@ class SandboxSessionManager:
                             )
                         if lease.state == SandboxLeaseState.HIBERNATED:
                             lease.last_active_at = now
-                        if local_version is not None:
+                        if local_version is not None and int(local_version) > recorded_ver:
                             lease.workspace_version = int(local_version)
-                        if node_id is not None:
-                            lease.workspace_node_id = node_id
-                        lease.workspace_manifest_sha256 = local_manifest or None
+                            if node_id is not None:
+                                lease.workspace_node_id = node_id
+                            lease.workspace_manifest_sha256 = local_manifest or None
+                        elif recorded_ver == 0:
+                            if local_version is not None:
+                                lease.workspace_version = int(local_version)
+                            if node_id is not None:
+                                lease.workspace_node_id = node_id
+                            if local_manifest:
+                                lease.workspace_manifest_sha256 = local_manifest
                     return int(lease.id)
             except IntegrityError:
                 continue
@@ -1295,70 +1601,40 @@ class SandboxSessionManager:
         *,
         node_id: str,
     ) -> None:
-        """将未结清 .yp-merge-journal.json 前滚补写的结果同步至 SandboxLease 与 WorkspaceMergeIntent。"""
+        """将未结清 .yp-merge-journal.json 前滚补写的结果经单一权威入口同步至 SandboxLease 与 WorkspaceMergeIntent。"""
         receipt = recovery.receipt or {}
         now = shanghai_now(naive=True)
+        merged_paths = [str(p) for p in (receipt.get("merged_paths") or ()) if isinstance(p, str)]
+        raw_conflicts = receipt.get("conflict_paths")
+        conflict_paths = [
+            (str(pair[0]), str(pair[1]))
+            for pair in (raw_conflicts if isinstance(raw_conflicts, list) else ())
+            if isinstance(pair, (list, tuple)) and len(pair) >= 2
+        ]
+        skipped_paths = [str(p) for p in (receipt.get("skipped_paths") or ()) if isinstance(p, str)]
+        artifact_ids = [str(a) for a in (receipt.get("artifact_ids") or ()) if isinstance(a, str)]
 
         async def _apply() -> None:
             async with sessions.begin() as db:
-                lease = await db.scalar(
-                    select(SandboxLease)
-                    .where(SandboxLease.scope_key == scope.scope_key)
-                    .with_for_update()
+                await commit_workspace_merge_outcome_in_tx(
+                    db,
+                    scope_key=scope.scope_key,
+                    intent_id=recovery.intent_id,
+                    child_run_id=recovery.run_id,
+                    checkpoint_id=recovery.checkpoint_id,
+                    parent_run_id=recovery.parent_run_id,
+                    merge_attempt_token=recovery.merge_attempt_token,
+                    require_attempt_token_match=False,
+                    merged_paths=merged_paths,
+                    conflict_paths=conflict_paths,
+                    skipped_paths=skipped_paths,
+                    artifact_ids=artifact_ids,
+                    parent_version=recovery.parent_version,
+                    manifest_sha256=recovery.manifest_sha256 or None,
+                    node_id=node_id,
+                    committed=bool(receipt.get("committed")),
+                    now=now,
                 )
-                if lease is not None and lease.state != SandboxLeaseState.DESTROYED:
-                    if recovery.parent_version is not None and int(recovery.parent_version) >= int(lease.workspace_version or 0):
-                        lease.workspace_version = int(recovery.parent_version)
-                    if recovery.manifest_sha256:
-                        lease.workspace_manifest_sha256 = recovery.manifest_sha256
-                    lease.workspace_node_id = node_id
-                    lease.last_active_at = now
-                if recovery.run_id:
-                    ckpt_key = (recovery.checkpoint_id or "").strip()[:128] or "__completed__"
-                    intent = await db.scalar(
-                        select(WorkspaceMergeIntent)
-                        .where(
-                            WorkspaceMergeIntent.child_run_id == recovery.run_id,
-                            WorkspaceMergeIntent.checkpoint_id == ckpt_key,
-                            WorkspaceMergeIntent.is_deleted == 0,
-                        )
-                        .with_for_update()
-                    )
-                    if intent is None and ckpt_key != "__completed__":
-                        intent = await db.scalar(
-                            select(WorkspaceMergeIntent)
-                            .where(
-                                WorkspaceMergeIntent.child_run_id == recovery.run_id,
-                                WorkspaceMergeIntent.checkpoint_id == "__completed__",
-                                WorkspaceMergeIntent.is_deleted == 0,
-                            )
-                            .with_for_update()
-                        )
-                    if intent is not None and intent.state != "merged":
-                        intent.state = "merged"
-                        intent.merge_attempt_token = None
-                        intent.merging_started_at = None
-                        intent.next_retry_at = None
-                        intent.merged_paths = [str(p) for p in (receipt.get("merged_paths") or ()) if isinstance(p, str)]
-                        raw_conflicts = receipt.get("conflict_paths")
-                        intent.conflict_paths = [
-                            [str(pair[0]), str(pair[1])]
-                            for pair in (raw_conflicts if isinstance(raw_conflicts, list) else ())
-                            if isinstance(pair, (list, tuple)) and len(pair) >= 2
-                        ]
-                        intent.skipped_paths = [str(p) for p in (receipt.get("skipped_paths") or ()) if isinstance(p, str)]
-                        receipt_arts = [str(a) for a in (receipt.get("artifact_ids") or ()) if isinstance(a, str)]
-                        if receipt_arts:
-                            intent.artifact_ids = receipt_arts
-                        if recovery.parent_version is not None:
-                            intent.result_parent_version = int(recovery.parent_version)
-                        if recovery.manifest_sha256:
-                            intent.result_parent_manifest_sha256 = recovery.manifest_sha256
-                        intent.committed = bool(receipt.get("committed"))
-                        intent.last_error = None
-                        intent.merged_at = now
-                        intent.version = max(1, int(intent.version or 1)) + 1
-                        intent.update_time = now
 
         if get_tenant_scope().mode == TenantScopeMode.UNSET:
             with tenant_scope(scope.tenant_id):
@@ -1415,11 +1691,10 @@ class SandboxSessionManager:
         )
         if journal_recovery.status == "rolled_forward":
             await self._sync_rolled_forward_merge_journal_to_db(sessions, scope, journal_recovery, node_id=cur_node)
-            if journal_recovery.parent_version is not None:
-                committed_ver = max(committed_ver, int(journal_recovery.parent_version))
-            if journal_recovery.manifest_sha256:
-                recorded_manifest = journal_recovery.manifest_sha256
-            recorded_node = cur_node
+            if journal_recovery.parent_version is not None and int(journal_recovery.parent_version) > committed_ver:
+                committed_ver = int(journal_recovery.parent_version)
+                recorded_manifest = journal_recovery.manifest_sha256 or None
+                recorded_node = cur_node
         if committed_ver <= 0 and not recorded_node and not recorded_manifest:
             return True
         # 若存在已验证非目标文件无篡改的部分合并日志，豁免因日志在途目标文件导致的整体清单偏差，交由重试合并继续结算
@@ -1627,6 +1902,8 @@ class SandboxSessionManager:
         old_compute_to_destroy: ComputeInstance | None = None
         old_compute_connected_fresh = False
         force_rebuild = False
+        staged_rebuild_snapshot: tuple[str, str, int] | None = None
+        staged_snapshot_persisted_in_db = False
 
         try:
             async with self._acquire_scope_lock(scope.scope_key, redis_enabled=active_settings.run.redis_enabled):
@@ -1911,12 +2188,65 @@ class SandboxSessionManager:
                                 archive_bytes=fork_bytes,
                             )
 
-                    # 步骤 3：Write-Ahead 硬准入与预写账本（先落盘 PROVISIONING + 单调代次与不可逆归属标记，再在事务外创建容器）
+                    # 步骤 2.5：持久化非卷安全重建且工作区非空时，在 _reserve_provisioning_lease 清空 sandbox_id 前先落盘暂存快照至对象存储，
+                    # 确保进入 PROVISIONING 后的任意瞬间遭遇 SIGKILL 均可从 DB 指针零丢失恢复。
+                    if (
+                        old_compute_to_destroy is not None
+                        and scope.persistent
+                        and not persistent_ws_volumes
+                        and rebuild_export.has_archive
+                        and rebuild_export.file_manifest
+                        and rebuild_export.archive_sha256
+                        and rebuild_export.archive_size > 0
+                    ):
+                        staging_key = uuid4().hex
+                        try:
+                            if rebuild_export.archive_file is not None and rebuild_export.archive_file.is_file():
+                                await store_blob(
+                                    staging_key,
+                                    rebuild_export.archive_file,
+                                    namespace=SANDBOX_BLOB_NAMESPACE,
+                                    settings=active_settings.artifact,
+                                )
+                            elif rebuild_export.archive_bytes:
+                                await write_bytes_blob(
+                                    staging_key,
+                                    rebuild_export.archive_bytes,
+                                    namespace=SANDBOX_BLOB_NAMESPACE,
+                                    settings=active_settings.artifact,
+                                )
+                            await verify_blob_integrity(
+                                staging_key,
+                                expected_sha256=rebuild_export.archive_sha256,
+                                expected_size=rebuild_export.archive_size,
+                                namespace=SANDBOX_BLOB_NAMESPACE,
+                                settings=active_settings.artifact,
+                            )
+                            staged_rebuild_snapshot = (
+                                staging_key,
+                                rebuild_export.archive_sha256,
+                                rebuild_export.archive_size,
+                            )
+                        except Exception as exc:
+                            with suppress(Exception):
+                                await delete_blob(
+                                    staging_key,
+                                    namespace=SANDBOX_BLOB_NAMESPACE,
+                                    settings=active_settings.artifact,
+                                )
+                            raise WorkspaceUnrecoverableError(
+                                f"安全重建前持久化暂存快照失败（已保留原实例以防数据丢失）：{type(exc).__name__}"
+                            ) from exc
+
+                    # 步骤 3：Write-Ahead 硬准入与预写账本（同事务原子落盘 PROVISIONING + 暂存快照元数据 + 单调代次与不可逆归属标记）
                     reserved_lease_id, prov_token, prov_identity = await self._reserve_provisioning_lease(
                         sessions,
                         scope=scope,
                         settings=active_settings,
+                        staging_snapshot=staged_rebuild_snapshot,
                     )
+                    if staged_rebuild_snapshot is not None:
+                        staged_snapshot_persisted_in_db = True
                     logger.info(
                         "创建会话沙箱 scope={} lease_id={} gen={} profile={} cpus={} memory_mib={} input_bytes={}",
                         scope.scope_key,
@@ -1959,8 +2289,13 @@ class SandboxSessionManager:
                                 else:
                                     archive_bytes = await asyncio.to_thread(rebuild_export.archive_file.read_bytes)
                                     await created_storage.import_snapshot_tar(archive_bytes)
-                                if rebuild_export.file_manifest:
-                                    await _verify_restored_workspace_manifest(created_storage, rebuild_export.file_manifest)
+                                if rebuild_export.file_manifest or (old_compute_to_destroy is not None and not persistent_ws_volumes):
+                                    await _verify_restored_workspace_manifest(
+                                        created_storage,
+                                        rebuild_export.file_manifest,
+                                        max_bytes=max_ws_bytes,
+                                        max_files=max_ws_files,
+                                    )
                             except WorkspaceUnrecoverableError:
                                 raise
                             except Exception as exc:
@@ -1974,8 +2309,13 @@ class SandboxSessionManager:
                                     if hashlib.sha256(rebuild_export.archive_bytes).hexdigest() != rebuild_export.archive_sha256:
                                         raise ValueError("重建内存归档校验和失配")
                                 await created_storage.import_snapshot_tar(rebuild_export.archive_bytes)
-                                if rebuild_export.file_manifest:
-                                    await _verify_restored_workspace_manifest(created_storage, rebuild_export.file_manifest)
+                                if rebuild_export.file_manifest or (old_compute_to_destroy is not None and not persistent_ws_volumes):
+                                    await _verify_restored_workspace_manifest(
+                                        created_storage,
+                                        rebuild_export.file_manifest,
+                                        max_bytes=max_ws_bytes,
+                                        max_files=max_ws_files,
+                                    )
                             except WorkspaceUnrecoverableError:
                                 raise
                             except Exception as exc:
@@ -1983,6 +2323,13 @@ class SandboxSessionManager:
                                 raise WorkspaceUnrecoverableError(
                                     f"重建沙箱恢复工作区失败（拒绝激活空工作区）：{type(exc).__name__}"
                                 ) from exc
+                        elif old_compute_to_destroy is not None and not persistent_ws_volumes:
+                            await _verify_restored_workspace_manifest(
+                                created_storage,
+                                {},
+                                max_bytes=max_ws_bytes,
+                                max_files=max_ws_files,
+                            )
                         elif snapshot_key:
                             ws_host_dir = created_storage.workspace_dir
                             need_restore = (
@@ -2062,7 +2409,8 @@ class SandboxSessionManager:
                         if not activated:
                             preserved_snap: tuple[str, str, int] | None = None
                             if (
-                                old_compute_to_destroy is not None
+                                not staged_snapshot_persisted_in_db
+                                and old_compute_to_destroy is not None
                                 and scope.persistent
                                 and rebuild_export.has_archive
                                 and rebuild_export.archive_sha256
@@ -2109,12 +2457,52 @@ class SandboxSessionManager:
                                 )
                         raise
 
-                    # 步骤 8：仅在新契约实例 CAS 激活且恢复核验成功后，才安全销毁旧实例
+                    # 步骤 8：仅在新契约实例 CAS 激活且恢复核验成功后，才安全销毁旧实例并清理重建暂存快照
                     if old_compute_to_destroy is not None:
                         old_to_kill = old_compute_to_destroy
                         old_compute_to_destroy = None
                         with suppress(Exception):
                             await old_to_kill.destroy()
+
+                    if staged_rebuild_snapshot is not None and staged_snapshot_persisted_in_db:
+                        staging_key = staged_rebuild_snapshot[0]
+                        cleared_staging_meta = False
+                        try:
+                            with system_cross_tenant_scope("sandbox_cleanup_rebuild_staging"):
+                                async with sessions.begin() as db:
+                                    lease_row = await db.scalar(
+                                        select(SandboxLease).where(SandboxLease.id == lease_id).with_for_update()
+                                    )
+                                    if (
+                                        lease_row is not None
+                                        and lease_row.state == SandboxLeaseState.ACTIVE
+                                        and int(lease_row.provisioning_generation or 0) == prov_identity.generation
+                                        and lease_row.snapshot_storage_key == staging_key
+                                    ):
+                                        lease_row.snapshot_storage_key = None
+                                        lease_row.snapshot_sha256 = None
+                                        lease_row.snapshot_bytes = 0
+                                        cleared_staging_meta = True
+                        except Exception as exc:
+                            logger.warning(
+                                "激活后清理重建暂存快照元数据失败（已保留生效实例） lease_id={} err={}",
+                                lease_id,
+                                type(exc).__name__,
+                            )
+                        if cleared_staging_meta:
+                            with suppress(Exception):
+                                await delete_blob(
+                                    staging_key,
+                                    namespace=SANDBOX_BLOB_NAMESPACE,
+                                    settings=active_settings.artifact,
+                                )
+                            if snapshot_key and snapshot_key != staging_key and not migrated_legacy_snapshot:
+                                with suppress(Exception):
+                                    await delete_blob(
+                                        snapshot_key,
+                                        namespace=SANDBOX_BLOB_NAMESPACE,
+                                        settings=active_settings.artifact,
+                                    )
 
                     # 激活后的收尾清理：严格位于激活事务外，任何清理异常绝不允许回滚或销毁已生效实例
                     if migrated_legacy_snapshot and snapshot_key:
@@ -2186,6 +2574,13 @@ class SandboxSessionManager:
                     )
                 return handle
         finally:
+            if staged_rebuild_snapshot is not None and not staged_snapshot_persisted_in_db:
+                with suppress(Exception):
+                    await delete_blob(
+                        staged_rebuild_snapshot[0],
+                        namespace=SANDBOX_BLOB_NAMESPACE,
+                        settings=active_settings.artifact,
+                    )
             if old_compute_to_destroy is not None and old_compute_connected_fresh:
                 await _release_backend_client(self._backend, old_compute_to_destroy)
             if rebuild_export.archive_file is not None:
@@ -2240,6 +2635,7 @@ class SandboxSessionManager:
         *,
         scope: SandboxScope,
         settings: AppSettings,
+        staging_snapshot: tuple[str, str, int] | None = None,
     ) -> tuple[int, str, ProvisioningIdentity]:
         """Write-Ahead 硬并发准入闸门：短事务保留租约并原子递增创建代次号，生成不可逆远端归属标记。"""
         max_active = int(settings.code_sandbox.max_active_containers)
@@ -2302,6 +2698,9 @@ class SandboxSessionManager:
                                             reclaim_started_at=None,
                                             last_active_at=now,
                                             idle_expires_at=None,
+                                            snapshot_storage_key=staging_snapshot[0] if staging_snapshot is not None else None,
+                                            snapshot_sha256=staging_snapshot[1] if staging_snapshot is not None else None,
+                                            snapshot_bytes=int(staging_snapshot[2]) if staging_snapshot is not None else 0,
                                         )
                                         db.add(lease)
                                         await db.flush()
@@ -2322,6 +2721,10 @@ class SandboxSessionManager:
                                         lease.reclaim_started_at = None
                                         lease.last_active_at = now
                                         lease.idle_expires_at = None
+                                        if staging_snapshot is not None:
+                                            lease.snapshot_storage_key = staging_snapshot[0]
+                                            lease.snapshot_sha256 = staging_snapshot[1]
+                                            lease.snapshot_bytes = int(staging_snapshot[2])
                                     lease_id = int(lease.id)
                                     marker = build_creation_marker(
                                         deployment_id=deployment_id,
@@ -3797,6 +4200,7 @@ __all__ = [
     "SandboxScope",
     "SandboxSessionManager",
     "SandboxSkillMount",
+    "commit_workspace_merge_outcome_in_tx",
     "destroy_scope_sandbox",
     "get_shared_sandbox_backend",
     "hibernate_expired_sandboxes",

@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Any
 
 from sqlalchemy import Boolean, Index, Integer, JSON, String, UniqueConstraint, false, text
 from sqlalchemy.orm import Mapped, mapped_column
@@ -154,7 +155,7 @@ class WorkspaceMergeIntent(CustomBaseModel):
     )
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0", comment="累计合并执行尝试次数")
     next_retry_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="下次允许后台补偿重试的时间")
-    declared_output_paths: Mapped[list[str]] = mapped_column(
+    declared_output_paths: Mapped[dict[str, Any] | list[str]] = mapped_column(
         JSON,
         nullable=False,
         default=list,

@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import timedelta
 from decimal import Decimal
 import hashlib
 from pathlib import Path
@@ -33,17 +34,19 @@ from app.core.tenant import tenant_scope
 from app.models.agent import AgentConfig
 from app.models.artifact import Artifact
 from app.models.auth import Admin
+from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage
 from app.models.sandbox import SandboxLease
 from app.models.session import AgentSession
 from app.models.tenant import Tenant, TenantMember
-from app.services.artifacts.blob import write_bytes_blob
+from app.services.artifacts.blob import SANDBOX_BLOB_NAMESPACE, read_blob, write_bytes_blob
 from app.services.runtime.attempts import claim_run
 from app.services.runtime.lifecycle import create_run
 from app.services.sandbox.compute import ComputeExecRequest, ComputeExecResult, ComputeInstanceStatus
 from app.services.sandbox.lifecycle import (
     SandboxSessionManager,
+    reconcile_orphan_sandboxes,
     register_sandbox_skill_mount_loader,
 )
 from app.services.sandbox.mounts import (
@@ -136,8 +139,10 @@ class _ConfigurableStorage(InMemoryWorkspaceStorage):
         initial_files: dict[str, bytes] | None = None,
         fail_export: bool = False,
         corrupt_export: bool = False,
+        drop_export_paths: set[str] | None = None,
         fail_import: bool = False,
         corrupt_after_import: bool = False,
+        extra_files_after_import: dict[str, bytes] | None = None,
         cancel_on_import: bool = False,
     ) -> None:
         super().__init__()
@@ -147,8 +152,10 @@ class _ConfigurableStorage(InMemoryWorkspaceStorage):
         self.events = events
         self.fail_export = fail_export
         self.corrupt_export = corrupt_export
+        self.drop_export_paths: set[str] = set(drop_export_paths or ())
         self.fail_import = fail_import
         self.corrupt_after_import = corrupt_after_import
+        self.extra_files_after_import: dict[str, bytes] = dict(extra_files_after_import or {})
         self.cancel_on_import = cancel_on_import
         self.read_calls: list[str] = []
 
@@ -160,7 +167,8 @@ class _ConfigurableStorage(InMemoryWorkspaceStorage):
             corrupt = b"NOT-A-VALID-GZIP-TAR-ARCHIVE"
             await asyncio.to_thread(dest.write_bytes, corrupt)
             return len(corrupt)
-        archive = build_safe_tar_gz(self.files) if self.files else b""
+        exported_files = {k: v for k, v in self.files.items() if k not in self.drop_export_paths}
+        archive = build_safe_tar_gz(exported_files) if exported_files else b""
         await asyncio.to_thread(dest.write_bytes, archive)
         return len(archive)
 
@@ -170,7 +178,8 @@ class _ConfigurableStorage(InMemoryWorkspaceStorage):
             raise RuntimeError("remote_export_timeout")
         if self.corrupt_export:
             return b"NOT-A-VALID-GZIP-TAR-ARCHIVE"
-        return build_safe_tar_gz(self.files) if self.files else b""
+        exported_files = {k: v for k, v in self.files.items() if k not in self.drop_export_paths}
+        return build_safe_tar_gz(exported_files) if exported_files else b""
 
     async def import_snapshot_tar_from_file(self, src: Path) -> None:
         self.events.append(f"import:{self.instance_id}")
@@ -184,6 +193,8 @@ class _ConfigurableStorage(InMemoryWorkspaceStorage):
             if self.corrupt_after_import:
                 for k in list(self.files):
                     self.files[k] = b"CORRUPTED-AFTER-IMPORT"
+            if self.extra_files_after_import:
+                self.files.update(self.extra_files_after_import)
 
     async def import_snapshot_tar(self, archive: bytes) -> None:
         self.events.append(f"import:{self.instance_id}")
@@ -196,6 +207,8 @@ class _ConfigurableStorage(InMemoryWorkspaceStorage):
             if self.corrupt_after_import:
                 for k in list(self.files):
                     self.files[k] = b"CORRUPTED-AFTER-IMPORT"
+            if self.extra_files_after_import:
+                self.files.update(self.extra_files_after_import)
 
     async def read_bytes(
         self,
@@ -278,8 +291,10 @@ class _MockRebuildBackend:
         self.provisioned: list[tuple[str, float, int, bool, tuple[tuple[str, str], ...]]] = []
         self.next_fail_import = False
         self.next_corrupt_after_import = False
+        self.next_extra_files_after_import: dict[str, bytes] | None = None
         self.next_cancel_on_import = False
         self.fail_provision = False
+        self.on_provision_hook: Any = None
 
     @property
     def supports_native_skill_mounts(self) -> bool:
@@ -338,6 +353,8 @@ class _MockRebuildBackend:
         ttl_seconds: int = 1800,
     ) -> _TrackedInstance:
         del identity, ttl_seconds
+        if callable(self.on_provision_hook):
+            await self.on_provision_hook(mount_plan)
         if self.fail_provision:
             raise RuntimeError("backend_provision_unavailable")
         iid = f"sbx-new-{len(self.provisioned) + 1}"
@@ -351,10 +368,12 @@ class _MockRebuildBackend:
             self.events,
             fail_import=self.next_fail_import,
             corrupt_after_import=self.next_corrupt_after_import,
+            extra_files_after_import=self.next_extra_files_after_import,
             cancel_on_import=self.next_cancel_on_import,
         )
         self.next_fail_import = False
         self.next_corrupt_after_import = False
+        self.next_extra_files_after_import = None
         self.next_cancel_on_import = False
         inst = _TrackedInstance(
             iid,
@@ -860,6 +879,206 @@ async def test_issue44_04_successful_safe_rebuild_verifies_digests_and_destroys_
                 assert lease.provisioned_contract_json["cpus"] == 2.0
                 assert lease.provisioned_contract_json["memory_mib"] == 2048
                 assert lease.provisioned_contract_json["network_deny"] is True
+                # 激活成功后临时暂存重建快照必须自动清理
+                assert lease.snapshot_storage_key is None
+    finally:
+        await mgr.aclose()
+        await engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_issue44_05_partial_valid_tar_missing_nested_file_and_extra_file_on_dst_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """回归测试 (a)：三方独立清单 M_src == M_arc == M_dst 拦截合法但漏文件的 tar（如缺 nested/dir/table.csv）以及目标多余文件。"""
+    engine = create_test_sqlite_engine(tmp_path / "i44-05.db")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    high_settings = AppSettings(
+        code_sandbox=CodeSandboxSettings(
+            backend="opensandbox",
+            service_url="http://127.0.0.1:18090",
+            cpus=4.0,
+            memory_mib=4096,
+            heavy_cpus=4.0,
+            heavy_memory_mib=4096,
+            enable_network_deny_policy=False,
+        )
+    )
+    tight_settings = AppSettings(
+        code_sandbox=CodeSandboxSettings(
+            backend="opensandbox",
+            service_url="http://127.0.0.1:18090",
+            cpus=2.0,
+            memory_mib=2048,
+            heavy_cpus=2.0,
+            heavy_memory_mib=2048,
+            enable_network_deny_policy=True,
+        )
+    )
+    be = _MockRebuildBackend()
+    mgr = SandboxSessionManager(backend=be, settings=high_settings, owns_backend=False)
+    try:
+        with tenant_scope(1):
+            await _seed_base(sessions)
+            run = await _seed_run(sessions)
+            h_old = await mgr.acquire_for_run(sessions, run, high_settings, hydrate=False)
+            await h_old.storage.write_bytes("output/summary.md", b"summary-content")
+            await h_old.storage.write_bytes("nested/dir/table.csv", b"k,v\n1,2\n")
+            old_inst = be.instances[h_old.compute.instance_id]
+
+            # 1) 导出返回格式完全合法的 gzip tar，但漏掉 nested/dir/table.csv（仅包含 output/summary.md）
+            old_inst.storage.drop_export_paths = {"nested/dir/table.csv"}
+            with pytest.raises(WorkspaceUnrecoverableError, match="nested/dir/table.csv"):
+                await mgr.acquire_for_run(sessions, run, tight_settings, hydrate=False)
+
+            # 严禁销毁原实例、严禁新建实例、严禁修改 SandboxLease
+            assert old_inst.destroyed is False
+            assert old_inst.destroy_calls == 0
+            assert len(be.provisioned) == 1
+            async with sessions() as db:
+                lease = await db.scalar(select(SandboxLease).where(SandboxLease.scope_key == "t1:u1:session:s-44"))
+                assert lease is not None
+                assert lease.state == SandboxLeaseState.ACTIVE
+                assert lease.sandbox_id == old_inst.instance_id
+                assert lease.snapshot_storage_key is None
+
+            # 2) 导入新实例后出现意外多余文件 -> M_dst != M_src 立即中止、销毁半成品新实例且保留原实例
+            old_inst.storage.drop_export_paths = set()
+            be.next_extra_files_after_import = {"unexpected/rogue.txt": b"extra-junk"}
+            with pytest.raises(WorkspaceUnrecoverableError, match="多余"):
+                await mgr.acquire_for_run(sessions, run, tight_settings, hydrate=False)
+
+            assert len(be.provisioned) == 2
+            bad_extra_new = be.instances[be.provisioned[1][0]]
+            assert bad_extra_new.destroyed is True
+            assert old_inst.destroyed is False
+    finally:
+        await mgr.aclose()
+        await engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_issue44_06_sigkill_after_reserve_provisioning_lease_retains_verified_2file_snapshot(
+    tmp_path: Path,
+    fake_s3: Any,
+) -> None:
+    """回归测试 (b)：_reserve_provisioning_lease 提交后立即崩溃（模拟 SIGKILL），DB 已原子落盘含完整 2 文件的校验快照且零丢失恢复。"""
+    engine = create_test_sqlite_engine(tmp_path / "i44-06.db")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    art_settings = ArtifactStorageSettings(s3_bucket="test-i44-sigkill", s3_prefix="y-point/artifacts/")
+    fake_s3.create_bucket(Bucket=art_settings.s3_bucket)
+    high_settings = AppSettings(
+        artifact=art_settings,
+        code_sandbox=CodeSandboxSettings(
+            backend="opensandbox",
+            service_url="http://127.0.0.1:18090",
+            cpus=4.0,
+            memory_mib=4096,
+            heavy_cpus=4.0,
+            heavy_memory_mib=4096,
+            enable_network_deny_policy=False,
+        ),
+    )
+    tight_settings = AppSettings(
+        artifact=art_settings,
+        code_sandbox=CodeSandboxSettings(
+            backend="opensandbox",
+            service_url="http://127.0.0.1:18090",
+            cpus=2.0,
+            memory_mib=2048,
+            heavy_cpus=2.0,
+            heavy_memory_mib=2048,
+            enable_network_deny_policy=True,
+        ),
+    )
+    expected_files = {
+        "output/summary.md": b"summary-sigkill-durable",
+        "nested/dir/table.csv": b"col1,col2\n42,99\n",
+    }
+    be = _MockRebuildBackend()
+    mgr = SandboxSessionManager(backend=be, settings=high_settings, owns_backend=False)
+    try:
+        with tenant_scope(1):
+            await _seed_base(sessions)
+            run = await _seed_run(sessions)
+            h_old = await mgr.acquire_for_run(sessions, run, high_settings, hydrate=False)
+            for rel, payload in expected_files.items():
+                await h_old.storage.write_bytes(rel, payload)
+            old_inst = be.instances[h_old.compute.instance_id]
+
+            observed_during_provisioning: dict[str, Any] = {}
+
+            async def _inspect_right_after_reserve(_mount_plan: MountPlan) -> None:
+                # 此回调在 _reserve_provisioning_lease 已提交、provision 尚未执行且无任何 rollback 运行前触发（等价 SIGKILL 瞬间快照）
+                async with sessions() as db:
+                    lease_snap = await db.scalar(
+                        select(SandboxLease).where(SandboxLease.scope_key == "t1:u1:session:s-44")
+                    )
+                    assert lease_snap is not None
+                    observed_during_provisioning["state"] = lease_snap.state
+                    observed_during_provisioning["sandbox_id"] = lease_snap.sandbox_id
+                    observed_during_provisioning["snapshot_storage_key"] = lease_snap.snapshot_storage_key
+                    observed_during_provisioning["snapshot_sha256"] = lease_snap.snapshot_sha256
+                    observed_during_provisioning["snapshot_bytes"] = lease_snap.snapshot_bytes
+                raise RuntimeError("simulated_sigkill_after_reserve")
+
+            be.on_provision_hook = _inspect_right_after_reserve
+            with pytest.raises(RuntimeError, match="simulated_sigkill_after_reserve"):
+                await mgr.acquire_for_run(sessions, run, tight_settings, hydrate=False)
+
+            # 1) 验证 _reserve_provisioning_lease 刚提交那一刻（尚未进入 rollback）DB 就已经持久保存完整 2 文件校验快照
+            assert observed_during_provisioning["state"] == SandboxLeaseState.PROVISIONING
+            assert observed_during_provisioning["sandbox_id"] is None
+            snap_key = observed_during_provisioning["snapshot_storage_key"]
+            snap_sha = observed_during_provisioning["snapshot_sha256"]
+            snap_bytes_len = observed_during_provisioning["snapshot_bytes"]
+            assert isinstance(snap_key, str) and snap_key
+            assert isinstance(snap_sha, str) and len(snap_sha) == 64
+            assert snap_bytes_len > 0
+
+            raw_archive = await read_blob(
+                snap_key,
+                expected_sha256=snap_sha,
+                expected_size=snap_bytes_len,
+                max_bytes=10 * 1024 * 1024,
+                namespace=SANDBOX_BLOB_NAMESPACE,
+                settings=art_settings,
+            )
+            extracted = extract_safe_tar_gz(raw_archive)
+            assert extracted == expected_files
+            assert old_inst.destroyed is False
+
+            # 2) 模拟真实 SIGKILL（无 rollback，租约滞留在超时 PROVISIONING）-> 经对账 GC 恢复为 HIBERNATED 后新 Worker 零丢失接管
+            be.on_provision_hook = None
+            async with sessions.begin() as db:
+                lease_row = await db.scalar(
+                    select(SandboxLease).where(SandboxLease.scope_key == "t1:u1:session:s-44")
+                )
+                assert lease_row is not None
+                lease_row.state = SandboxLeaseState.PROVISIONING
+                lease_row.sandbox_id = None
+                lease_row.provisioning_started_at = shanghai_now(naive=True) - timedelta(seconds=600)
+                lease_row.snapshot_storage_key = snap_key
+                lease_row.snapshot_sha256 = snap_sha
+                lease_row.snapshot_bytes = snap_bytes_len
+
+            gc_counts = await reconcile_orphan_sandboxes(sessions, backend=be, settings=tight_settings)
+            assert gc_counts["stale_provisioning_recovered"] == 1
+            async with sessions() as db:
+                recovered_lease = await db.scalar(
+                    select(SandboxLease).where(SandboxLease.scope_key == "t1:u1:session:s-44")
+                )
+                assert recovered_lease is not None
+                assert recovered_lease.state == SandboxLeaseState.HIBERNATED
+                assert recovered_lease.snapshot_storage_key == snap_key
+
+            mgr_next = SandboxSessionManager(backend=be, settings=tight_settings, owns_backend=False)
+            try:
+                h_recovered = await mgr_next.acquire_for_run(sessions, run, tight_settings, hydrate=False)
+                for rel, expected in expected_files.items():
+                    assert await h_recovered.storage.read_bytes(rel, root="workspace") == expected
+            finally:
+                await mgr_next.aclose()
     finally:
         await mgr.aclose()
         await engine.dispose()

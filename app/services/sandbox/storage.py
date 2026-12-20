@@ -133,9 +133,12 @@ class MergeJournalRecoveryResult:
 
     status: Literal["none", "rolled_forward", "partial"]
     intent_key: str | None = None
+    intent_id: str | None = None
     run_id: str | None = None
     parent_run_id: str | None = None
     checkpoint_id: str | None = None
+    merge_attempt_token: str | None = None
+    base_version: int | None = None
     parent_version: int | None = None
     manifest_sha256: str = ""
     receipt: dict[str, Any] | None = None
@@ -355,8 +358,12 @@ def read_workspace_meta_sync(workspace_dir: Path) -> dict[str, Any]:
 
 
 def _fsync_dir_sync(dir_fd: int) -> None:
-    with suppress(OSError):
+    try:
         os.fsync(dir_fd)
+    except OSError as exc:
+        if exc.errno in (errno.EINVAL, errno.ENOTSUP):
+            return
+        raise
 
 
 def _write_json_atomic_fsync_sync(ws_root: Path, filename: str, payload: Mapping[str, Any]) -> None:
@@ -371,8 +378,7 @@ def _write_json_atomic_fsync_sync(ws_root: Path, filename: str, payload: Mapping
                 stream.write(encoded)
                 stream.flush()
                 os.fchmod(stream.fileno(), 0o644)
-                with suppress(OSError):
-                    os.fsync(stream.fileno())
+                os.fsync(stream.fileno())
             os.replace(tmp_name, filename, src_dir_fd=root_fd, dst_dir_fd=root_fd)
             _fsync_dir_sync(root_fd)
         except BaseException:
@@ -573,14 +579,35 @@ def _reconcile_merge_journal_locked(
             )
 
     # ② 核验是否所有目标文件已全部落位（替换完成、回执未写崩溃点）-> 直接前滚补写 meta 并删除 journal
-    expected_post_manifest = str(journal["post_manifest_sha256"])
+    raw_intent_id = journal.get("intent_id")
+    intent_id_val = str(raw_intent_id).strip() if isinstance(raw_intent_id, str) and raw_intent_id.strip() else None
+    raw_child_run = journal.get("child_run_id") or journal.get("run_id")
+    child_run_val = str(raw_child_run).strip() if isinstance(raw_child_run, str) and raw_child_run.strip() else None
+    raw_attempt_token = journal.get("merge_attempt_token")
+    attempt_token_val = (
+        str(raw_attempt_token).strip()
+        if isinstance(raw_attempt_token, str) and raw_attempt_token.strip()
+        else None
+    )
+    raw_ckpt = journal.get("checkpoint_id")
+    ckpt_val = str(raw_ckpt) if isinstance(raw_ckpt, str) and raw_ckpt else None
+    raw_parent_run = journal.get("parent_run_id")
+    parent_run_val = str(raw_parent_run) if isinstance(raw_parent_run, str) and raw_parent_run else None
+
+    expected_post_manifest = str(journal.get("manifest_sha256") or journal["post_manifest_sha256"])
     all_post_matched = current_manifest_sha == expected_post_manifest and all(
         current_files.get(str(item["target_path"])) == (str(item["post_sha256"]), int(item.get("post_size") or 0))
         for item in entries
     )
     if all_post_matched:
         mutated = bool(journal.get("mutated", True))
-        next_version = max(meta_ver, base_version + (1 if mutated else 0))
+        raw_target_parent_ver = journal.get("parent_version")
+        journal_target_version = (
+            max(0, int(raw_target_parent_ver))
+            if raw_target_parent_ver is not None
+            else (base_version + (1 if mutated else 0))
+        )
+        next_version = max(meta_ver, journal_target_version)
         merged_paths = [str(item["target_path"]) for item in entries if bool(item.get("is_clean", True))]
         conflict_paths = [
             [str(item["source_path"]), str(item["target_path"])]
@@ -611,17 +638,16 @@ def _reconcile_merge_journal_locked(
         }
         _write_workspace_meta_sync(ws_root, updated_meta)
         _remove_merge_journal_sync(ws_root)
-        raw_ckpt = journal.get("checkpoint_id")
-        ckpt_val = str(raw_ckpt) if isinstance(raw_ckpt, str) and raw_ckpt else None
-        raw_parent_run = journal.get("parent_run_id")
-        parent_run_val = str(raw_parent_run) if isinstance(raw_parent_run, str) and raw_parent_run else None
         return (
             MergeJournalRecoveryResult(
                 status="rolled_forward",
                 intent_key=intent_key,
-                run_id=str(journal.get("run_id") or "") or None,
+                intent_id=intent_id_val,
+                run_id=child_run_val,
                 parent_run_id=parent_run_val,
                 checkpoint_id=ckpt_val,
+                merge_attempt_token=attempt_token_val,
+                base_version=base_version,
                 parent_version=next_version,
                 manifest_sha256=current_manifest_sha,
                 receipt=receipt,
@@ -630,17 +656,16 @@ def _reconcile_merge_journal_locked(
             updated_meta,
         )
 
-    raw_ckpt = journal.get("checkpoint_id")
-    ckpt_val = str(raw_ckpt) if isinstance(raw_ckpt, str) and raw_ckpt else None
-    raw_parent_run = journal.get("parent_run_id")
-    parent_run_val = str(raw_parent_run) if isinstance(raw_parent_run, str) and raw_parent_run else None
     return (
         MergeJournalRecoveryResult(
             status="partial",
             intent_key=intent_key,
-            run_id=str(journal.get("run_id") or "") or None,
+            intent_id=intent_id_val,
+            run_id=child_run_val,
             parent_run_id=parent_run_val,
             checkpoint_id=ckpt_val,
+            merge_attempt_token=attempt_token_val,
+            base_version=base_version,
             parent_version=meta_ver,
             manifest_sha256=current_manifest_sha,
             receipt=None,
@@ -1772,7 +1797,9 @@ async def _commit_staged_entries_to_parent_workspace(
     staged_entries: Sequence[_StagedDeliverableFile],
     skipped: Sequence[str],
     artifact_ids: Sequence[str] = (),
+    intent_id: str | None = None,
     checkpoint_id: str | None = None,
+    merge_attempt_token: str | None = None,
     conflict_policy: Literal["save_conflict_copy", "reject"] = "save_conflict_copy",
     expected_parent_base_version: int | None = None,
     expected_parent_ledger_version: int | None = None,
@@ -1987,17 +2014,23 @@ async def _commit_staged_entries_to_parent_workspace(
 
                 journal_written = False
                 if will_mutate:
+                    target_parent_version = journal_base_version + 1
                     _write_merge_journal_sync(
                         parent_root,
                         {
                             "version": 1,
                             "intent_key": intent_key,
+                            "intent_id": intent_id,
                             "run_id": run_id,
+                            "child_run_id": run_id,
                             "parent_run_id": parent_run_id,
                             "checkpoint_id": checkpoint_id,
+                            "merge_attempt_token": merge_attempt_token,
                             "base_version": journal_base_version,
+                            "parent_version": target_parent_version,
                             "base_manifest_sha256": journal_base_manifest,
                             "post_manifest_sha256": post_manifest_sha256,
+                            "manifest_sha256": post_manifest_sha256,
                             "mutated": True,
                             "base_non_target_files": base_non_target_files,
                             "entries": journal_entries,
@@ -2287,7 +2320,9 @@ async def commit_deliverable_blobs_to_parent_workspace(
     lock_registry: WorkspacePathLockRegistry,
     deliverables: Sequence[CommittedDeliverableBlob],
     skipped_paths: Sequence[str] = (),
+    intent_id: str | None = None,
     checkpoint_id: str | None = None,
+    merge_attempt_token: str | None = None,
     conflict_policy: Literal["save_conflict_copy", "reject"] = "save_conflict_copy",
     expected_parent_base_version: int | None = None,
     expected_parent_ledger_version: int | None = None,
@@ -2404,7 +2439,9 @@ async def commit_deliverable_blobs_to_parent_workspace(
             staged_entries=staged_entries,
             skipped=skipped,
             artifact_ids=committed_artifact_ids,
+            intent_id=intent_id,
             checkpoint_id=checkpoint_id,
+            merge_attempt_token=merge_attempt_token,
             conflict_policy=conflict_policy,
             expected_parent_base_version=expected_parent_base_version,
             expected_parent_ledger_version=expected_parent_ledger_version,
