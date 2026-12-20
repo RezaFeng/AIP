@@ -1034,6 +1034,14 @@ async def test_hardcoded_and_standards_4_5_heavy_tier_contract_tightening_32k_wi
                 sess_obj = await db.get(AgentSession, sess_id)
                 assert sess_obj is not None
                 await complete_run(db, main1.id, attempt_from_run(main1), final_text="第一批 24 个已派发")
+                # 容器级未终态在途硬上限为 24：先让第一批 24 个子运行落终态后再验证同一窗口累计上限 48
+                for child in (
+                    await db.scalars(
+                        select(AgentRun).where(AgentRun.parent_run_id == main1.id, AgentRun.is_deleted == 0)
+                    )
+                ).all():
+                    child_c = await claim_run(db, child.id)
+                    await complete_run(db, child.id, attempt_from_run(child_c), final_text="ok")
                 wk_run = await create_run(
                     db,
                     1,
@@ -1160,11 +1168,9 @@ async def test_long_horizon_l2_task_progress_ledger_survives_22_compactions(tmp_
         fin1 = await execute_text_run(env.sessions, run1.id, setup_model, resolve_tools=resolver)
         assert fin1.state == RunState.COMPLETED
 
-        async with env.sessions() as db:
-            sess_after_1 = await db.get(AgentSession, sess_id)
-            assert sess_after_1 is not None and isinstance(sess_after_1.task_ledger_json, dict)
-            assert "14.6%" in str(sess_after_1.task_ledger_json.get("objective"))
-            assert sess_after_1.task_ledger_json.get("evidence")[0]["artifact_id"] == "art-coldchain-q3-001"
+        assert isinstance(fin1.task_list, dict)
+        assert "14.6%" in str(fin1.task_list.get("objective"))
+        assert fin1.task_list.get("evidence")[0]["artifact_id"] == "art-coldchain-q3-001"
 
         # 连续推进 26 轮高密度对话触发 >= 20 次摘要压缩，随后在最后一轮检查模型实际收到的出站上下文仍完整携带 L2 档案锚点
         counters = _CountingSummaryAndPrimaryModels(reply_chars=1250)
@@ -1189,8 +1195,8 @@ async def test_long_horizon_l2_task_progress_ledger_survives_22_compactions(tmp_
                     agent_system_prompt="你是资深供应链顾问。",
                     agent_max_output_tokens=512,
                 )
-                if isinstance(sess_row.task_ledger_json, dict):
-                    nxt_run.task_list = dict(sess_row.task_ledger_json)
+                if isinstance(fin1.task_list, dict):
+                    nxt_run.task_list = dict(fin1.task_list)
             fin_turn = await execute_text_run(
                 env.sessions,
                 nxt_run.id,

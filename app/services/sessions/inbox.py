@@ -38,7 +38,6 @@ from app.models.auth import Admin
 from app.models.base import shanghai_now
 from app.models.run import AgentRun
 from app.models.session import AgentSession, SessionInboxEvent
-from app.schemas.task_list import prepare_inherited_task_list
 from app.services.agents.service import (
     can_invoke_agent,
     ensure_user_default_agent,
@@ -3312,27 +3311,6 @@ async def _execute_session_inbox_wakeup_tx(
             except RunConflictError:
                 await _mark_claimed_batch(db, batch, state=INBOX_STATE_PENDING, retry_delay_seconds=1.0, now=now)
                 return None
-
-            if created_run.task_list is None and isinstance(session.task_ledger_json, dict):
-                prior_main_state = await db.scalar(
-                    select(AgentRun.state)
-                    .where(
-                        AgentRun.session_id == session.id,
-                        AgentRun.parent_run_id.is_(None),
-                        AgentRun.id != created_run.id,
-                        AgentRun.is_deleted == 0,
-                        AgentRun.state.in_(TERMINAL_STATES),
-                    )
-                    .order_by(AgentRun.create_time.desc(), AgentRun.id.desc())
-                    .limit(1)
-                )
-                if prior_main_state != RunState.CANCELLED:
-                    seeded_ledger = prepare_inherited_task_list(
-                        session.task_ledger_json,
-                        prior_main_state or RunState.COMPLETED,
-                    )
-                    if seeded_ledger is not None:
-                        created_run.task_list = seeded_ledger
 
             if agent is not None:
                 is_shared_agent = agent.owner_id != effective_cred_actor_id

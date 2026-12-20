@@ -1926,19 +1926,13 @@ async def test_issue48_01_enterprise_procurement_cross_module_e2e_and_ops_10_que
                     assert rb_row.task_list.get("task_id") and rb_row.task_list.get("task_id") != "proc-task-A"
                     assert "华东比价" not in json.dumps(rb_row.task_list, ensure_ascii=False)
                     assert not rb_row.task_list.get("items")
-                    s_after_b = await db.get(AgentSession, idem_sess_id)
-                    assert s_after_b is not None and isinstance(s_after_b.task_ledger_json, dict)
-                    # 归档任务 B 以验证 resume_task_id=proc-task-A 与 proc-task-B 双向冲突矩阵
                     task_b_id = str(rb_row.task_list["task_id"])
-                    ledger_copy = deepcopy(s_after_b.task_ledger_json)
-                    ledger_copy.setdefault("tasks", {})[task_b_id] = {
-                        "task_id": task_b_id,
+                    rb_row.task_list = {
+                        **dict(rb_row.task_list),
                         "objective": "独立法务合同审阅任务B",
                         "task_status": "completed",
-                        "revision": 1,
                         "items": [{"id": "b1", "title": "合同法务审阅", "status": "completed"}],
                     }
-                    s_after_b.task_ledger_json = ledger_copy
 
             # 3) 明确续办 A（resume_task_id="proc-task-A"）
             r_res_a = await env.client.post(

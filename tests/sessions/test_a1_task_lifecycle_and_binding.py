@@ -30,7 +30,6 @@ from app.schemas.task_list import (
     prepare_resumed_task_list,
     rebuild_session_task_ledger_from_runs,
     reconcile_task_list_for_terminal_state,
-    render_task_ledger_l2_anchor,
     summarize_task_list_progress,
 )
 from app.services.runtime.attempts import claim_run
@@ -79,9 +78,8 @@ def test_task01_cancel_vs_skip_reconciliation_and_progress_summary() -> None:
     assert summary == "已完成 0/1（已取消 1）"
     assert "已完成 1/1" not in summary
 
-    # 取消后默认自动继承必须返回 None，且 L2 锚点不渲染已取消任务
+    # 取消后默认自动继承必须返回 None
     assert prepare_inherited_task_list(reconciled, RunState.CANCELLED) is None
-    assert render_task_ledger_l2_anchor(reconciled) is None
 
     # 混合状态计数：仅 COMPLETED 计入已完成 X/N
     mixed = {
@@ -251,11 +249,11 @@ async def test_task01_end_to_end_cancel_isolation_start_new_task_resume_and_rewi
         assert isinstance(fin_a.task_list, dict)
         task_a_id = fin_a.task_list["task_id"]
 
-        # 模拟下一轮继续 Task A 执行到一半被用户取消
+        # 模拟下一轮显式 resume_task_id 续接 Task A 执行到一半被用户取消
         r1b = await env.client.post(
             f"/api/v2/sessions/{session_id}/runs",
             headers={**headers, "Idempotency-Key": "a1-turn-1b"},
-            json={"input_text": "继续推进华东审计第 4 步"},
+            json={"input_text": "继续推进华东审计第 4 步", "resume_task_id": task_a_id},
         )
         assert r1b.status_code == 201
         run_a2_id = r1b.json()["id"]
@@ -285,11 +283,8 @@ async def test_task01_end_to_end_cancel_isolation_start_new_task_resume_and_rewi
                 assert cancelled_a2.task_list["task_status"] == "cancelled"
                 assert summarize_task_list_progress(cancelled_a2.task_list) == "已完成 2/4（已取消 1，已跳过 1）"
 
-                assert sess_after_cancel is not None and isinstance(sess_after_cancel.task_ledger_json, dict)
-                assert sess_after_cancel.task_ledger_json["version"] == 2
-                assert sess_after_cancel.task_ledger_json["active_task_id"] is None
-                assert sess_after_cancel.task_ledger_json["tasks"][task_a_id]["status"] == "cancelled"
-                assert "objective" not in sess_after_cancel.task_ledger_json
+                assert sess_after_cancel is not None
+                assert sess_after_cancel.task_ledger_json is None
 
         # 2. 开启无关 Task B（未传 resume_task_id）：不得复活已取消的 Task A
         r2 = await env.client.post(
@@ -379,10 +374,7 @@ async def test_task01_end_to_end_cancel_isolation_start_new_task_resume_and_rewi
         async with env.sessions() as db:
             with tenant_scope(1):
                 sess_mid = await db.get(AgentSession, session_id)
-                assert sess_mid is not None and isinstance(sess_mid.task_ledger_json, dict)
-                assert sess_mid.task_ledger_json["active_task_id"] is None
-                assert sess_mid.task_ledger_json["tasks"][task_a_id]["status"] == "cancelled"
-                assert sess_mid.task_ledger_json["tasks"][task_b_id]["status"] == "paused"
+                assert sess_mid is not None and sess_mid.task_ledger_json is None
 
         # 4. 显式 resume_task_id=task_a_id：完整恢复 Task A 的目标、约束、验收条件、决策、证据与 DAG 步骤
         r4 = await env.client.post(
@@ -418,11 +410,10 @@ async def test_task01_end_to_end_cancel_isolation_start_new_task_resume_and_rewi
             for part in msg.parts
             if isinstance(part, UserPromptPart)
         )
-        assert "<task_progress_ledger>" in wire_d
-        assert "查明华东冷链损耗异常原因" in wire_d
-        assert "art-east-1" in wire_d
+        # 会话级 task_ledger_json L2 锚点注入已下线：恢复后的单次运行通过 AgentRun.task_list 持有完整任务快照
+        assert "<task_progress_ledger>" not in wire_d
 
-        # 5. Rewind 回退至 run_b 之前，验证 task_ledger_json 从保留运行确定性重建
+        # 5. Rewind 回退至 run_b 之前，验证 task_ledger_json 置空为 None
         async with env.sessions() as db:
             with tenant_scope(1):
                 sess_before_rewind = await db.get(AgentSession, session_id)
@@ -437,10 +428,7 @@ async def test_task01_end_to_end_cancel_isolation_start_new_task_resume_and_rewi
         async with env.sessions() as db:
             with tenant_scope(1):
                 sess_after_rewind = await db.get(AgentSession, session_id)
-                assert sess_after_rewind is not None and isinstance(sess_after_rewind.task_ledger_json, dict)
-                assert sess_after_rewind.task_ledger_json["active_task_id"] is None
-                assert set(sess_after_rewind.task_ledger_json["tasks"].keys()) == {task_a_id}
-                assert sess_after_rewind.task_ledger_json["tasks"][task_a_id]["status"] == "cancelled"
+                assert sess_after_rewind is not None and sess_after_rewind.task_ledger_json is None
 
 
 @pytest.mark.anyio
@@ -478,11 +466,30 @@ async def test_task01_update_task_context_tool_resume_and_start_new_task(tmp_pat
         }
         async with env.sessions.begin() as db:
             with tenant_scope(1):
-                await db.execute(
-                    update(AgentSession)
-                    .where(AgentSession.id == session_id)
-                    .values(task_ledger_json=archived_ledger)
+                hist_alpha = await create_run(
+                    db,
+                    1,
+                    session_id=session_id,
+                    thread_id=thread_id,
+                    agent_id=1,
+                    agent_config_version=1,
+                    agent_system_prompt="",
+                    agent_temperature=0.2,
+                    agent_max_output_tokens=1024,
+                    model_id=1,
+                    input_text="历史任务 task-alpha",
+                    request_key="seed-hist-task-alpha",
                 )
+                hist_alpha.state = RunState.COMPLETED
+                hist_alpha.active_thread_id = None
+                hist_alpha.task_list = {
+                    "version": 1,
+                    "revision": 2,
+                    "task_id": "task-alpha",
+                    "task_status": "paused",
+                    **archived_ledger["tasks"]["task-alpha"],
+                }
+                await db.flush()
                 run = await create_run(
                     db,
                     1,
@@ -554,13 +561,11 @@ async def test_task01_update_task_context_tool_resume_and_start_new_task(tmp_pat
 
         async with env.sessions() as db:
             with tenant_scope(1):
-                sess_after = await db.get(AgentSession, session_id)
-                assert sess_after is not None and isinstance(sess_after.task_ledger_json, dict)
-                assert sess_after.task_ledger_json["tasks"]["task-alpha"]["status"] == "paused"
-                active_tid = sess_after.task_ledger_json["active_task_id"]
-                assert active_tid is not None and active_tid != "task-alpha"
-                assert sess_after.task_ledger_json["tasks"][active_tid]["objective"] == "起草 Q4 市场预算方案"
-                assert sess_after.task_ledger_json["tasks"][active_tid]["items"] == []
+                run_after = await db.get(AgentRun, run_id)
+                assert run_after is not None and isinstance(run_after.task_list, dict)
+                assert run_after.task_list["task_id"] != "task-alpha"
+                assert run_after.task_list["objective"] == "起草 Q4 市场预算方案"
+                assert run_after.task_list["items"] == []
 
 
 def test_task02_no_substring_fuzzy_matching_and_duplicate_title_guard() -> None:

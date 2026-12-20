@@ -65,7 +65,6 @@ from app.services.runtime.contracts import (
     decode_step_cursor_payload as decode_step_cursor_payload,
     iter_run_claim_guards,
     iter_run_state_listeners,
-    iter_task_ledger_sync_hooks,
 )
 from app.services.runtime.streaming.bus import (
     bump_blackboard_scopes,
@@ -566,9 +565,6 @@ async def transition_run_state(
     )
     await db.flush()
     await db.refresh(run)
-    if state in TERMINAL_STATES and isinstance(run.task_list, dict):
-        for sync_hook in iter_task_ledger_sync_hooks():
-            await sync_hook(db, run.id, run.task_list)
     if state in (RunState.CANCELLED, RunState.FAILED, RunState.TIMED_OUT):
         await _cleanup_run_in_flight_budget_reservations(db, run, now=now, terminal_non_completed=True)
     if state in TERMINAL_STATES:
@@ -3460,8 +3456,6 @@ async def persist_run_task_list(
     )
     if result.rowcount != 1:
         raise RunConflictError("执行器租约已失效")
-    for sync_hook in iter_task_ledger_sync_hooks():
-        await sync_hook(db, run_id, snapshot)
     return await append_running_event(
         db,
         attempt.run_id,

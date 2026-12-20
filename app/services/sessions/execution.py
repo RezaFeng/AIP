@@ -19,14 +19,7 @@ from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage
 from app.models.session import AgentSession, SessionInboxEvent
 from app.schemas.agent_session import CanonicalTaskIntent, SessionRunCreateIn
-from app.schemas.task_list import (
-    activate_session_task,
-    build_fresh_task_snapshot,
-    mark_session_active_task_cancelled,
-    pause_session_active_task,
-    prepare_inherited_task_list,
-    prepare_resumed_task_list,
-)
+from app.schemas.task_list import prepare_resumed_task_list
 from app.services.agents.service import (
     agent_requires_tools,
     can_invoke_agent,
@@ -531,56 +524,16 @@ async def create_session_run(
             initial_event_details={"submitted_task_intent": canonical_intent.to_event_dict()},
             run_settings=active_run,
         )
-        updated_session_ledger: dict[str, Any] | None = None
-        should_update_ledger = False
         if resumed_task_snapshot is not None and body.resume_task_id is not None:
             run.task_list = resumed_task_snapshot
-            updated_session_ledger = activate_session_task(
-                session.task_ledger_json if isinstance(session.task_ledger_json, dict) else None,
-                body.resume_task_id,
-                resumed_task_snapshot,
-                run_id=run.id,
-            )
-            should_update_ledger = True
         elif body.start_new_task:
-            run.task_list = build_fresh_task_snapshot(f"task-{run.id}")
-            if isinstance(session.task_ledger_json, dict):
-                updated_session_ledger = pause_session_active_task(session.task_ledger_json)
-                should_update_ledger = True
-        elif run.task_list is None:
-            prior_main_state = await db.scalar(
-                select(AgentRun.state)
-                .where(
-                    AgentRun.session_id == session_id,
-                    AgentRun.parent_run_id.is_(None),
-                    AgentRun.id != run.id,
-                    AgentRun.is_deleted == 0,
-                    AgentRun.state.in_(TERMINAL_STATES),
-                )
-                .order_by(AgentRun.create_time.desc(), AgentRun.id.desc())
-                .limit(1)
-            )
-            if prior_main_state == RunState.CANCELLED:
-                if isinstance(session.task_ledger_json, dict):
-                    cleared = mark_session_active_task_cancelled(session.task_ledger_json)
-                    if cleared != session.task_ledger_json:
-                        updated_session_ledger = cleared
-                        should_update_ledger = True
-            elif isinstance(session.task_ledger_json, dict):
-                seeded_ledger = prepare_inherited_task_list(
-                    session.task_ledger_json,
-                    prior_main_state or RunState.COMPLETED,
-                )
-                if seeded_ledger is not None:
-                    run.task_list = seeded_ledger
-        if should_update_ledger:
-            await db.execute(
-                update(AgentSession)
-                .where(AgentSession.id == session_id, AgentSession.is_deleted == 0)
-                .values(task_ledger_json=updated_session_ledger)
-                .execution_options(synchronize_session=False)
-            )
-            session.task_ledger_json = updated_session_ledger
+            run.task_list = {
+                "version": 1,
+                "revision": 1,
+                "task_id": f"task-{run.id}",
+                "task_status": "active",
+                "items": [],
+            }
         run.ag_ui_run_id = protocol_run_id
         if protocol_user_message_id is not None:
             user_message = await db.scalar(select(AgentRunMessage).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == MessageRole.USER))
