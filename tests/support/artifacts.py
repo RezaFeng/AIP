@@ -228,7 +228,7 @@ class StaticCodeSandbox:
         self._storages[sid] = storage
         return inst
 
-    async def connect(self, instance_id: str) -> _StaticComputeInstance | None:
+    async def connect(self, instance_id: str, **_kw: Any) -> _StaticComputeInstance | None:
         return self._instances.get(instance_id)
 
     def open_workspace_storage(self, instance: Any, *, scope_key: str | None = None, lock_registry: Any = None):

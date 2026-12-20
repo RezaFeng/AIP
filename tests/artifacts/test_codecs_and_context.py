@@ -694,7 +694,7 @@ def test_truncate_text_to_token_budget_matches_estimate_tokens_exactly() -> None
     assert _truncate_text_to_token_budget("", 10) == ("", False)
     assert _truncate_text_to_token_budget("abc", 0) == ("", True)
     assert _truncate_text_to_token_budget("abcd", 1) == ("abcd", False)
-    assert _truncate_text_to_token_budget("abcde", 1) == ("abcd", True)
+    assert _truncate_text_to_token_budget("abcdefgh", 1) == ("abcdefg", True)
     assert _truncate_text_to_token_budget("你好世界", 2) == ("你好", True)
     mixed = "ab你cdef世界ghij"
     for budget in range(1, estimate_tokens(mixed) + 2):

@@ -48,8 +48,7 @@ from app.services.runtime.interrupts import (
     snapshot_interrupt_handlers,
 )
 from app.services.runtime.streaming.bus import unregister_blackboard_revision_hooks
-from app.services.sessions.delegation import register_space_delegation_provider
-from app.services.sessions.workspace_tasks import register_space_workspace_adapter
+from app.services.sessions.delegation import register_space_delegation_provider, register_space_workspace_adapter
 from app.services.spaces.router import register_space_routing_executor
 from app.services.spaces.service import register_space_lifecycle_listener
 from app.services.spaces.timeline import register_space_message_created_listener
@@ -365,8 +364,8 @@ def test_services_never_import_app_entrypoints_or_assembly() -> None:
     assert not violations, f"发现领域服务反向导入应用入口: {violations}"
 
 
-def test_stage5g_legacy_slot_compat_guarded_by_drain_gate() -> None:
-    """验证升级期旧槽位键兼容路径由可验证排空门禁（count_legacy_automation_dispatches）显式守卫，未排空前不得静默失效。"""
-    assert getattr(automations_dispatcher, "LEGACY_SLOT_COMPAT_ENABLED", False) is True
-    assert callable(getattr(automations_dispatcher, "count_legacy_automation_dispatches", None))
+def test_stage5g_legacy_slot_compat_removed() -> None:
+    """验证排空后旧槽位键兼容路径与退出门禁脚手架已彻底删除，仅保留规范 resolve_existing_automation_dispatch。"""
+    assert not hasattr(automations_dispatcher, "LEGACY_SLOT_COMPAT_ENABLED")
+    assert not hasattr(automations_dispatcher, "count_legacy_automation_dispatches")
     _: Any = automations_dispatcher.resolve_existing_automation_dispatch

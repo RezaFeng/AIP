@@ -18,6 +18,7 @@ from app.core.enums.tool import RecoveryPolicy, ToolEffect
 from app.core.execution import attempt_from_run
 from app.core.settings import AppSettings, CodeSandboxSettings
 from app.models.run import RunToolAction
+from app.models.session import AgentSession
 from app.services.auth.approvals import canonicalize_tool_arguments
 from app.services.harness.state import HarnessState
 from app.services.runtime.attempts import claim_run
@@ -27,7 +28,7 @@ from app.services.runtime.lifecycle import create_run
 from app.services.runtime.steps import commit_run_step, save_step_snapshot
 from app.services.sandbox.backends.bwrap import LocalBwrapBackend
 from app.services.sandbox.lifecycle import SandboxSessionManager
-from app.services.sandbox.mounts import scope_workspace_subpath
+from app.services.sandbox.workspace import SandboxWorkspaceBackend
 from app.services.tools.bindings import WorkerToolResolver
 from app.services.tools.builtin.workspace import WorkspaceToolSource
 from app.services.tools.invocation import PlannedToolActionInput, prepare_planned_tool_actions
@@ -36,37 +37,44 @@ from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls, extr
 from tests.support.v2 import TestUserSpec, v2_test_env
 
 
-def _build_sandbox_settings_and_manager(tmp_path: Path) -> tuple[AppSettings, SandboxSessionManager, Path]:
-    ws_root = tmp_path / "workspaces"
-    ws_root.mkdir(parents=True, exist_ok=True)
+def _build_sandbox_settings_and_manager(tmp_path: Path) -> tuple[AppSettings, SandboxSessionManager]:
     settings = AppSettings(
         code_sandbox=CodeSandboxSettings(
             enabled=True,
             backend="bwrap",
             storage_dir=str(tmp_path / "bwrap_storage"),
-            workspace_dir=str(ws_root),
             enable_network_deny_policy=True,
         )
     )
     bwrap = LocalBwrapBackend(settings.code_sandbox, allow_unsafe_fallback=True)
     bwrap._bwrap_mode = "full"
     manager = SandboxSessionManager(backend=bwrap, settings=settings, owns_backend=False)
-    return settings, manager, ws_root
+    return settings, manager
 
 
-def _host_workspace_dir(ws_root: Path, manager: SandboxSessionManager, settings: AppSettings, run: Any) -> Path:
-    plan = manager.resolve_run_mount_plan(run, settings)
-    assert plan.workspace_mount.source is not None
-    return ws_root / scope_workspace_subpath(plan.workspace_mount.source)
+def _make_ws(manager: SandboxSessionManager, sessions: Any, run: Any, settings: AppSettings) -> SandboxWorkspaceBackend:
+    return SandboxWorkspaceBackend(manager=manager, sessions=sessions, run=run, settings=settings)
+
+
+def _active_bwrap_ws_dir(manager: SandboxSessionManager) -> Path:
+    instances = getattr(manager.backend, "_instances", {})
+    assert instances, "expected active bwrap sandbox instance"
+    return next(iter(instances.values()))._state.workspace_dir
 
 
 async def _create_session_run(db: Any, *, input_text: str, session_id: str) -> Any:
-    del session_id
+    thread_id = f"th-{session_id}"
+    db.add(AgentSession(id=session_id, owner_id=1, thread_id=thread_id, title=session_id))
+    await db.flush()
     return await create_run(
         db,
         1,
+        session_id=session_id,
+        thread_id=thread_id,
         input_text=input_text,
         model_id=1,
+        agent_system_prompt="",
+        agent_max_output_tokens=None,
         workspace_mode=AgentWorkspaceMode.SHARED.value,
     )
 
@@ -74,7 +82,7 @@ async def _create_session_run(db: Any, *, input_text: str, session_id: str) -> A
 @pytest.mark.anyio
 async def test_workspace_write_file_auto_creates_missing_parents_in_normal_run(tmp_path: Path) -> None:
     """生产装配下 write_file 写入多级缺失父目录（绝对路径与相对路径）应一次落盘成功，零失败重试。"""
-    settings, manager, ws_root = _build_sandbox_settings_and_manager(tmp_path)
+    settings, manager = _build_sandbox_settings_and_manager(tmp_path)
     async with v2_test_env(
         tmp_path,
         db_name="ws-auto-parent-normal.db",
@@ -149,9 +157,9 @@ async def test_workspace_write_file_auto_creates_missing_parents_in_normal_run(t
         assert [outcome for outcome, _ in observed_returns] == ["success", "success"]
         assert observed_write_desc and "parent" in observed_write_desc[0].lower()
 
-        host_ws = _host_workspace_dir(ws_root, manager, settings, run)
-        assert (host_ws / "书稿/第1章/1.1_使命定位.md").read_text(encoding="utf-8") == "# 1.1 使命定位\n云原生数据平台核心定位。"
-        assert (host_ws / "书稿/第2章/小节A/2.1_架构演进.md").read_text(encoding="utf-8") == "# 2.1 架构演进\n存算分离实践。"
+        ws = _make_ws(manager, env.sessions, result, settings)
+        assert (await ws.read_bytes("/workspace/书稿/第1章/1.1_使命定位.md")).decode("utf-8") == "# 1.1 使命定位\n云原生数据平台核心定位。"
+        assert (await ws.read_bytes("/workspace/书稿/第2章/小节A/2.1_架构演进.md")).decode("utf-8") == "# 2.1 架构演进\n存算分离实践。"
 
         async with env.sessions() as db:
             actions = list((await db.scalars(select(RunToolAction).where(RunToolAction.run_id == run.id))).all())
@@ -162,7 +170,7 @@ async def test_workspace_write_file_auto_creates_missing_parents_in_normal_run(t
 @pytest.mark.anyio
 async def test_workspace_write_file_auto_creates_missing_parents_in_crash_recovery(tmp_path: Path) -> None:
     """崩溃恢复路径（TOOL_PLANNED 恢复重放）与正常路径共享同一 FileSystem 实现，自动创建缺失父目录并落盘成功。"""
-    settings, manager, ws_root = _build_sandbox_settings_and_manager(tmp_path)
+    settings, manager = _build_sandbox_settings_and_manager(tmp_path)
     async with v2_test_env(
         tmp_path,
         db_name="ws-auto-parent-recovery.db",
@@ -252,8 +260,8 @@ async def test_workspace_write_file_auto_creates_missing_parents_in_crash_recove
 
         assert result.state == RunState.COMPLETED
         assert len(recovered_returns) == 1 and recovered_returns[0][0] == "success"
-        host_ws = _host_workspace_dir(ws_root, manager, settings, run)
-        assert (host_ws / "恢复书稿/第3章/3.1_湖仓一体.md").read_text(encoding="utf-8") == "# 3.1 湖仓一体\n崩溃恢复后落盘正文。"
+        ws = _make_ws(manager, env.sessions, result, settings)
+        assert (await ws.read_bytes("/workspace/恢复书稿/第3章/3.1_湖仓一体.md")).decode("utf-8") == "# 3.1 湖仓一体\n崩溃恢复后落盘正文。"
 
         async with env.sessions() as db:
             act = await db.scalar(select(RunToolAction).where(RunToolAction.run_id == run.id))
@@ -263,7 +271,7 @@ async def test_workspace_write_file_auto_creates_missing_parents_in_crash_recove
 @pytest.mark.anyio
 async def test_workspace_write_file_protected_and_colliding_paths_have_zero_partial_side_effects(tmp_path: Path) -> None:
     """写只读/受保护/越界路径（即使父目录位于可写 /workspace 下）不得创建任何残留父目录；父路径为普通文件时返回可重试错误且原文件不受损。"""
-    settings, manager, ws_root = _build_sandbox_settings_and_manager(tmp_path)
+    settings, manager = _build_sandbox_settings_and_manager(tmp_path)
     async with v2_test_env(
         tmp_path,
         db_name="ws-zero-partial.db",
@@ -278,9 +286,9 @@ async def test_workspace_write_file_protected_and_colliding_paths_have_zero_part
                 session_id="sess-zero-partial",
             )
 
-        host_ws = _host_workspace_dir(ws_root, manager, settings, run)
-        host_ws.mkdir(parents=True, exist_ok=True)
-        (host_ws / "plain.txt").write_text("keep-me", encoding="utf-8")
+        ws = _make_ws(manager, env.sessions, run, settings)
+        await ws.write_bytes("/workspace/plain.txt", b"keep-me")
+        await ws.commit()
 
         resolver = WorkerToolResolver(
             env.sessions,
@@ -324,16 +332,16 @@ async def test_workspace_write_file_protected_and_colliding_paths_have_zero_part
         for denied_payload in payloads[:4]:
             assert denied_payload["error"] == RunCallFailure.PERMISSION_DENIED.value
             assert denied_payload["retryable"] is False
-        assert not (host_ws / "ghost_dir").exists()
+        assert not await ws.exists("/workspace/ghost_dir")
         # 第 5 项为普通文件充当父目录：模型可通过调整路径修正，retryable=True，且原文件完好无损
         assert payloads[4]["retryable"] is True
-        assert (host_ws / "plain.txt").read_text(encoding="utf-8") == "keep-me"
+        assert (await ws.read_bytes("/workspace/plain.txt")).decode("utf-8") == "keep-me"
 
 
 @pytest.mark.anyio
 async def test_edit_file_mismatch_returns_retryable_invalid_arguments_and_recovers(tmp_path: Path) -> None:
     """edit_file 片段未命中时保持原文件原子不变，向模型返回 invalid_arguments + retryable=True，并在下一轮纠偏成功。"""
-    settings, manager, ws_root = _build_sandbox_settings_and_manager(tmp_path)
+    settings, manager = _build_sandbox_settings_and_manager(tmp_path)
     async with v2_test_env(
         tmp_path,
         db_name="ws-edit-retryable.db",
@@ -354,10 +362,10 @@ async def test_edit_file_mismatch_returns_retryable_invalid_arguments_and_recove
             sandbox_manager=manager,
             settings=settings,
         )
-        host_ws = _host_workspace_dir(ws_root, manager, settings, run)
-        host_ws.mkdir(parents=True, exist_ok=True)
+        ws = _make_ws(manager, env.sessions, run, settings)
         initial_text = "# 1.6 清单\n- 条目A：旧描述\n- 条目B：保持不变\n"
-        (host_ws / "1.6_清单.md").write_text(initial_text, encoding="utf-8")
+        await ws.write_bytes("/workspace/1.6_清单.md", initial_text.encode("utf-8"))
+        await ws.commit()
         mismatch_feedback: dict[str, Any] = {}
 
         def on_model(messages, _model_settings, _params):
@@ -382,7 +390,7 @@ async def test_edit_file_mismatch_returns_retryable_invalid_arguments_and_recove
                 )
             if step == 1:
                 # 验证失败时第 1 处替换也未部分落盘（原子性）
-                assert (host_ws / "1.6_清单.md").read_text(encoding="utf-8") == initial_text
+                assert (_active_bwrap_ws_dir(manager) / "1.6_清单.md").read_text(encoding="utf-8") == initial_text
                 mismatch_feedback.update(json.loads(str(returns[-1].content)))
                 return ai_tool_calls(
                     [
@@ -414,4 +422,4 @@ async def test_edit_file_mismatch_returns_retryable_invalid_arguments_and_recove
         assert mismatch_feedback["error"] == RunCallFailure.INVALID_ARGUMENTS.value
         assert mismatch_feedback["retryable"] is True
         assert "replacement 2 not found" in mismatch_feedback["message"]
-        assert (host_ws / "1.6_清单.md").read_text(encoding="utf-8") == "# 1.6 清单\n- 条目A：新描述\n- 条目B：保持不变\n"
+        assert (await ws.read_bytes("/workspace/1.6_清单.md")).decode("utf-8") == "# 1.6 清单\n- 条目A：新描述\n- 条目B：保持不变\n"

@@ -178,26 +178,21 @@ def check_context_files(
 
 
 def _truncate_text_to_token_budget(text: str, max_tokens: int) -> tuple[str, bool]:
-    """按保守 Token 估算将文本截断至给定预算内，返回 `(clipped_text, was_truncated)`。"""
+    """按统一 estimate_tokens 口径二分截断文本至给定预算内，返回 `(clipped_text, was_truncated)`。"""
     if not text:
         return "", False
     if max_tokens <= 0:
         return "", True
-    cjk = 0
-    non_cjk = 0
-    for idx, ch in enumerate(text):
-        code = ord(ch)
-        if 0x4E00 <= code <= 0x9FFF or 0x3400 <= code <= 0x4DBF or 0x3000 <= code <= 0x303F or 0xFF00 <= code <= 0xFFEF:
-            next_cjk = cjk + 1
-            next_non_cjk = non_cjk
+    if estimate_tokens(text) <= max_tokens:
+        return text, False
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if estimate_tokens(text[:mid]) <= max_tokens:
+            lo = mid
         else:
-            next_cjk = cjk
-            next_non_cjk = non_cjk + 1
-        if next_cjk + (next_non_cjk + 3) // 4 > max_tokens:
-            return text[:idx], True
-        cjk = next_cjk
-        non_cjk = next_non_cjk
-    return text, False
+            hi = mid - 1
+    return text[:lo], True
 
 
 def _format_non_inlined_manifest(

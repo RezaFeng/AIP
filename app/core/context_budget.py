@@ -10,8 +10,10 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 import json
-import re
 from typing import Any, TypeVar
+
+from pydantic_ai.messages import ModelRequest, UserPromptPart
+from pydantic_ai_harness.compaction import estimate_token_count
 
 DEFAULT_CONTEXT_WINDOW = 32_768
 MAX_PROTOCOL_INPUT_CHARS = 256_000
@@ -99,17 +101,14 @@ class CompactionPolicy:
 
 DEFAULT_COMPACTION_POLICY = CompactionPolicy()
 
-_CJK_CHAR_RE = re.compile(r"[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]")
-
 _T = TypeVar("_T")
 
 
 def estimate_tokens(text: str) -> int:
-    """保守估算文本 Token 数：空串为 0；中日韩字符按 1 Token 计，其余按 4 字符 1 Token 计。"""
+    """统一复用 pydantic_ai_harness.compaction.estimate_token_count，确保全仓预算切分与出站门禁同源零漂移。"""
     if not text:
         return 0
-    cjk = len(_CJK_CHAR_RE.findall(text))
-    return max(1, cjk + (len(text) - cjk + 3) // 4)
+    return max(1, estimate_token_count([ModelRequest(parts=[UserPromptPart(content=text)])]))
 
 
 @dataclass(frozen=True, slots=True)

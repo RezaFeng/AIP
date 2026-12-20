@@ -9,12 +9,6 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from app.core.concurrency import (
-    MAX_HOT_UNKNOWN_MODEL_OPS,
-    UNKNOWN_OPS_STORAGE_LEGACY_INLINE,
-    UNKNOWN_OPS_STORAGE_TIERED_V1,
-    RootUsageBudgetTracker,
-)
 from app.core.enums.common import MessageRole, UserRole
 from app.core.enums.run import RunExecutionMode, RunState, RunTriggerSource
 from app.core.settings import ArtifactStorageSettings
@@ -27,10 +21,8 @@ from app.models.session import AgentSession, SessionInboxEvent
 from app.services.runtime.attempts import (
     ROOT_BUDGET_OP_UNKNOWN_AUDIT_ACTION,
     claim_run,
-    inspect_root_budget_ledger_migration_status,
     load_root_budget_tracker,
     mark_root_model_call_unknown,
-    migrate_legacy_root_budget_unknown_ops,
     reserve_root_model_call,
     settle_root_model_usage,
     transition_run_state,
@@ -47,57 +39,12 @@ from tests.sessions._helpers import session_test_env
 from tests.support.v2 import TestUserSpec, create_test_sqlite_engine
 
 
-def _build_legacy_46b10d2f_v4_payload(run_id: str, count: int = 65) -> dict:
-    """构造与提交 46b10d2f 完全一致的早期扁平 v4 账本（无 unknown_ops_storage 标记，无冷审计明细）。"""
-    unknown_ops = {
-        f"model:primary:{run_id}:1:tokleg:{seq}": {
-            "calls": 1,
-            "reserved_tokens": 100,
-            "role": "primary",
-            "disposition": "stream_interrupted_unknown",
-            "run_id": run_id,
-            "updated_at": "2026-12-20T00:00:00+00:00",
-        }
-        for seq in range(1, count + 1)
-    }
-    return {
-        "v": 4,
-        "max_total_actions": 200,
-        "settled_actions": 0,
-        "settled_tool_actions": 0,
-        "settled_subagent_spawns": 0,
-        "settled_subagent_spawns_count": 0,
-        "reserved_by_action": {},
-        "unknown_pending_by_action": {},
-        "action_run_ids": {},
-        "max_model_calls": 1000,
-        "settled_model_calls": 0,
-        "settled_model_calls_by_role": {},
-        "reserved_model_calls_by_op": {},
-        "max_total_tokens": 100_000,
-        "settled_total_tokens": 0,
-        "settled_tokens_by_role": {},
-        "reserved_tokens_by_op": {},
-        "unknown_model_ops": unknown_ops,
-        "written_off_model_calls": 0,
-        "written_off_total_tokens": 0,
-        "model_op_run_ids": {},
-        "model_op_roles": {},
-        "in_flight_model_ops": {},
-        "settled_steps": 0,
-        "settled_stream_watermarks": {},
-        "recent_settled_ops": [],
-        "compacted_settled_ops_count": 0,
-        "evicted_settled_ops_count": 0,
-    }
-
-
 @pytest.mark.anyio
-async def test_legacy_v4_65_unknown_ops_migrate_without_dropping_identity_and_settle_accurately(
+async def test_65_unknown_ops_persist_in_audit_and_settle_accurately(
     tmp_path: Path,
 ) -> None:
-    """复现并回归验证 #41 历史 v4 账本迁移：65 笔无冷明细 UNKNOWN 结清第 1 笔 30 Token 后必须精确释放 100 占用。"""
-    engine = create_test_sqlite_engine(tmp_path / "legacy_v4.db")
+    """回归验证 65 笔 UNKNOWN 模型调用在整型列 + append-only yp_audit_event 架构下无损保留身份并精确结清。"""
+    engine = create_test_sqlite_engine(tmp_path / "unknown_ops_columns.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     try:
         async with sessions.begin() as db:
@@ -116,27 +63,29 @@ async def test_legacy_v4_65_unknown_ops_migrate_without_dropping_identity_and_se
                     agent_system_prompt="",
                     agent_max_output_tokens=None,
                 )
-                legacy_payload = _build_legacy_46b10d2f_v4_payload(root.id, count=65)
-                root.root_budget_state = legacy_payload
 
-        # 纯内存加载与序列化不得丢弃任何遗留身份
-        loaded_mem = RootUsageBudgetTracker.from_dict(legacy_payload)
-        assert loaded_mem.unknown_ops_storage == UNKNOWN_OPS_STORAGE_LEGACY_INLINE
-        assert loaded_mem.needs_unknown_cold_backfill is True
-        assert len(loaded_mem.unknown_model_ops) == 65
-        assert loaded_mem.unknown_model_tokens == 6500
-        reserialized_mem = loaded_mem.to_dict()
-        assert len(reserialized_mem["unknown_model_ops"]) == 65
-        assert "unknown_ops_storage" not in reserialized_mem
-
-        # 盘点接口识别出遗留扁平 v4 并显式禁止 v3/v4 混写
-        async with sessions() as db:
+        async with sessions.begin() as db:
             with tenant_scope(1):
-                status = await inspect_root_budget_ledger_migration_status(db, tenant_id=1)
-                assert status["legacy_inline_unknown_count"] == 1
-                assert root.id in status["legacy_inline_unknown_run_ids"]
-                assert status["concurrent_v3_v4_writers_allowed"] is False
-                assert status["cutover_migration_complete"] is False
+                for seq in range(1, 66):
+                    op_id = f"model:primary:{root.id}:1:tokleg:{seq}"
+                    ok, _, _ = await reserve_root_model_call(
+                        db,
+                        run_id=root.id,
+                        op_id=op_id,
+                        calls=1,
+                        reserve_tokens=100,
+                        role="primary",
+                        max_pending_unknown_model_ops=200,
+                    )
+                    assert ok is True
+                    await mark_root_model_call_unknown(
+                        db,
+                        run_id=root.id,
+                        op_id=op_id,
+                        calls=1,
+                        estimated_tokens=100,
+                        role="primary",
+                    )
 
         # 迟到真实回执结清第 1 笔（30 Token）
         op1 = f"model:primary:{root.id}:1:tokleg:1"
@@ -144,24 +93,21 @@ async def test_legacy_v4_65_unknown_ops_migrate_without_dropping_identity_and_se
             with tenant_scope(1):
                 await settle_root_model_usage(db, run_id=root.id, op_id=op1, model_calls=1, total_tokens=30, role="primary")
 
-        # 重复提交回执严格幂等，且剩余 64 笔冷明细全部完成回填
+        # 重复提交回执严格幂等
         async with sessions.begin() as db:
             with tenant_scope(1):
                 await settle_root_model_usage(db, run_id=root.id, op_id=op1, model_calls=1, total_tokens=30, role="primary")
-                migrated_again = await migrate_legacy_root_budget_unknown_ops(db, run_id=root.id)
-                assert migrated_again == 0
 
         async with sessions() as db:
             with tenant_scope(1):
                 tr = await load_root_budget_tracker(db, run_id=root.id)
                 assert tr is not None
-                assert tr.unknown_ops_storage == UNKNOWN_OPS_STORAGE_TIERED_V1
                 assert tr.unknown_model_ops_count == 64
                 assert tr.unknown_model_tokens == 6400
                 assert tr.settled_model_calls == 1
                 assert tr.settled_total_tokens == 30
                 assert tr.committed_and_reserved_tokens == 6430
-                cold_rows = list(
+                unknown_rows = list(
                     (
                         await db.scalars(
                             select(AuditEvent).where(
@@ -171,23 +117,10 @@ async def test_legacy_v4_65_unknown_ops_migrate_without_dropping_identity_and_se
                         )
                     ).all()
                 )
-                assert len(cold_rows) == 64
-                # 仅连续前缀 [1, 1] 时无 gap 区间，可安全盘点
-                mid_status = await inspect_root_budget_ledger_migration_status(db, tenant_id=1)
-                assert mid_status["cutover_migration_complete"] is True
-                assert mid_status["rollback_to_v3_safe"] is True
-
-        # 结清第 3 笔（跳过第 2 笔形成空洞区间 [3, 3]）-> 必须阻断回退至 v3（4c0f5b42）
-        op3 = f"model:primary:{root.id}:1:tokleg:3"
-        async with sessions.begin() as db:
-            with tenant_scope(1):
-                await settle_root_model_usage(db, run_id=root.id, op_id=op3, model_calls=1, total_tokens=20, role="primary")
-
-        async with sessions() as db:
-            with tenant_scope(1):
-                post_status = await inspect_root_budget_ledger_migration_status(db, tenant_id=1)
-                assert post_status["active_gap_range_count"] == 1
-                assert post_status["rollback_to_v3_safe"] is False
+                assert len(unknown_rows) == 66
+                assert sum(1 for r in unknown_rows if (r.details or {}).get("active") is True) == 65
+                assert sum(1 for r in unknown_rows if (r.details or {}).get("active") is False) == 1
+                assert len(tr.unknown_model_ops) == 64
     finally:
         await engine.dispose()
 
@@ -401,8 +334,8 @@ async def test_ops_diagnostics_includes_cold_unknown_ops_and_redacts_plural_toke
                     agent_max_output_tokens=None,
                 )
 
-        # 产生 65 笔 UNKNOWN（第 1 笔溢入冷明细），再结清第 2..65 笔
-        total = MAX_HOT_UNKNOWN_MODEL_OPS + 1
+        # 产生 65 笔 UNKNOWN，再结清第 2..65 笔
+        total = 65
         async with sessions.begin() as db:
             with tenant_scope(1):
                 for seq in range(1, total + 1):
@@ -446,7 +379,6 @@ async def test_ops_diagnostics_includes_cold_unknown_ops_and_redacts_plural_toke
                 assert len(model_unknowns) == 1
                 assert model_unknowns[0]["op_id"] == f"model:primary:{root.id}:1:tokops:1"
                 assert model_unknowns[0]["reserved_tokens"] == 100
-                assert model_unknowns[0]["storage_tier"] == "cold"
 
         redacted = _redact_ops_audit_details(
             {

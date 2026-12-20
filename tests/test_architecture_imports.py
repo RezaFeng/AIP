@@ -969,7 +969,6 @@ def test_sessions_stays_pure_and_encapsulated() -> None:
         "execution.py",
         "protocol.py",
         "delegation.py",
-        "workspace_tasks.py",
         "inbox.py",
         "blackboard.py",
         "subagent_tools.py",

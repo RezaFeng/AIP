@@ -121,7 +121,6 @@ def _make_app_settings(
         code_sandbox=CodeSandboxSettings(
             backend="bwrap",
             storage_dir=str(tmp_path / "bwrap"),
-            workspace_dir=str(ws_root),
             enable_network_deny_policy=False,
         ),
     )

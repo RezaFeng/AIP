@@ -191,7 +191,6 @@ async def test_p1_11_resolve_run_policy_facts_full_assembly_narrowing_revocation
         code_sandbox=CodeSandboxSettings(
             backend="bwrap",
             storage_dir=str(tmp_path / "bwrap"),
-            workspace_dir=str(ws_root),
             enable_network_deny_policy=False,
         ),
         run=RunRuntimeSettings(max_delegation_depth=2),
@@ -638,7 +637,6 @@ async def test_p1_10_present_files_dynamic_tenant_relaxation_capped_and_tighteni
         code_sandbox=CodeSandboxSettings(
             backend="bwrap",
             storage_dir=str(tmp_path / "bwrap"),
-            workspace_dir=str(ws_root),
             enable_network_deny_policy=False,
         ),
     )

@@ -958,7 +958,7 @@ async def test_inbox_wakeup_enforces_max_run_input_chars_strict_fifo_and_oversiz
                     payload={
                         "name": f"大输出任务-{i:02d}",
                         "state": "completed",
-                        "answer": f"EV-{i:02d}-" + ("abcdefghij" * 1450),
+                        "answer": f"EV-{i:02d}-" + ("abcdefghi " * 1450),
                         "truncated": True,
                         "full_output_artifact_id": f"art-full-{i:02d}",
                         "artifacts": [{"artifact_id": f"art-full-{i:02d}", "filename": f"out_{i:02d}.txt"}],

@@ -61,13 +61,13 @@ async def _run_healthcheck(db_path: Path, *, runtime_dir: Path, instance_id: str
 
 
 def test_compose_isolates_per_container_tmpfs_and_preserves_shared_asset_volumes() -> None:
-    """校验 docker-compose.yml：api/worker 使用每容器独立 tmpfs 隔离 /tmp，保留有意共享的 skill-cache 与 workspace-volumes。"""
+    """校验 docker-compose.yml：api/worker 使用每容器独立 tmpfs 隔离 /tmp，保留只读共享 skill-cache 并移除已废弃 workspace-volumes。"""
     compose = yaml.safe_load((ROOT / "docker" / "docker-compose.yml").read_text(encoding="utf-8"))
     volumes = compose.get("volumes") or {}
     assert "api-tmp" not in volumes
     assert "worker-tmp" not in volumes
     assert "skill-cache" in volumes
-    assert "workspace-volumes" in volumes
+    assert "workspace-volumes" not in volumes
 
     for svc_name in ("api", "worker"):
         svc = compose["services"][svc_name]
@@ -76,7 +76,7 @@ def test_compose_isolates_per_container_tmpfs_and_preserves_shared_asset_volumes
         svc_vols = [str(v) for v in (svc.get("volumes") or [])]
         assert not any(v.endswith(":/tmp") for v in svc_vols), f"{svc_name} 不应挂载共享命名卷到 /tmp"
         assert any("/var/cache/y-point-sandbox" in v for v in svc_vols)
-        assert any("/var/lib/y-point-workspaces" in v for v in svc_vols)
+        assert not any("/var/lib/y-point-workspaces" in v for v in svc_vols)
 
     worker_env = compose["services"]["worker"].get("environment") or {}
     assert worker_env.get("WORKER_RUNTIME_DIR") == "/tmp/yp-worker-runtime"

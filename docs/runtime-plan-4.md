@@ -42,7 +42,7 @@
 
 ## 4C · 分开任务所有权、等待与结果投递
 
-**依赖 1D、2D、3B**。从 `app/services/sessions/delegation.py` 的 `_spawn_child_run`、`_resolve_ready_delegation`、`detach_delegation_for_new_main_run` 和 `on_delegation_run_state_changed` 入手。核对 `app/services/sessions/subagent_tools.py`、`app/services/sessions/workspace_tasks.py`、`app/services/spaces/timeline.py` 中 `post_space_message` 的发起路径。
+**依赖 1D、2D、3B**。从 `app/services/sessions/delegation.py` 的 `_spawn_child_run`、`_resolve_ready_delegation`、`detach_delegation_for_new_main_run` 和 `on_delegation_run_state_changed` 入手。核对 `app/services/sessions/subagent_tools.py`、`app/services/spaces/timeline.py` 中 `post_space_message` 的发起路径（原 `workspace_tasks.py` 已迁入 `delegation.py` / `subagent_tools.py` / `blackboard.py`）。
 
 - [x] 复用已有父子关系表示唯一监督者。等待依赖允许多条，创建时拒绝成环。投递去向由明确订阅决定。列出同步委派、异步子任务、Map、DAG、转交、分叉六种情形的所有者、预算来源、取消范围、唤醒条件和成果可见人。仅对现有记录无法表达的事实增加存储。
 - [x] 同步父任务等待时持久化等待条件并归还执行槽。异步结果按订阅写入 inbox。转交须原子变更责任和待投递目标，分叉只继承选定历史。新主轮次开始后，旧父任务的迟到结果不能推进新主轮次。把群消息路由、参与者选择与创建任务拆开，沿用同一个创建事务。

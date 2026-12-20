@@ -13,8 +13,7 @@ from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 from sqlalchemy import event, func, select, update
 
-from app.core.concurrency import RootUsageBudgetTracker
-from app.core.context_budget import DEFAULT_CONTEXT_WINDOW, ContextWindowSource
+from app.services.runtime.attempts import attempt_from_run, claim_run, load_root_budget_tracker
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.artifact import ArtifactState
 from app.core.enums.common import UserRole
@@ -36,7 +35,7 @@ from app.services.auth.delegation import (
     ToolBinding,
 )
 from app.services.providers.dialects import resolve_model_capabilities
-from app.services.runtime.attempts import attempt_from_run, claim_run
+from app.core.context_budget import DEFAULT_CONTEXT_WINDOW, ContextWindowSource
 from app.services.runtime.execution import execute_text_run
 from app.services.runtime.finalization import complete_run
 from app.services.runtime.lifecycle import create_run
@@ -55,16 +54,15 @@ from app.services.sandbox.mounts import (
     resolve_sandbox_resource_spec,
 )
 from app.services.sandbox.storage import (
-    LocalWorkspaceStorageAdapter,
+    LocalPosixWorkspaceStorage,
     WorkspacePathLockRegistry,
-    commit_deliverable_blobs_to_parent_workspace,
-    read_workspace_meta_sync,
 )
 from app.services.sandbox.workspace import (
     MERGE_INTENT_STATE_MERGED,
     MERGE_INTENT_STATE_PENDING,
     SandboxWorkspaceBackend,
     SandboxWorkspaceCapability,
+    _commit_deliverable_blobs_via_snapshot,
     commit_isolated_run_deliverables_to_parent,
     ensure_workspace_merge_intent_in_tx,
     mark_isolated_workspace_merge_pending_retry,
@@ -151,7 +149,7 @@ class _SpyContractComputeInstance:
             state="stopped" if self.destroyed else "running",
             workspace_readonly=self.mount_plan.workspace_mount.read_only,
             network_deny=self.mount_plan.network_deny,
-            has_persistent_workspace=True,
+            has_persistent_workspace=False,
         )
 
     async def destroy(self) -> None:
@@ -161,7 +159,7 @@ class _SpyContractComputeInstance:
 class _SpyContractBackend:
     backend_name = "spy-contract"
     supports_background_commands = False
-    supports_persistent_workspace_volumes = True
+    supports_persistent_workspace_volumes = False
     supports_native_skill_mounts = False
 
     def __init__(self, ws_root: Path) -> None:
@@ -177,7 +175,7 @@ class _SpyContractBackend:
             supports_readonly_input=True,
             supports_network_deny=True,
             supports_native_skill_mounts=False,
-            supports_persistent_workspace_volumes=True,
+            supports_persistent_workspace_volumes=False,
             supports_background_commands=False,
             supports_pid_isolation=True,
             supports_resource_limits=True,
@@ -205,7 +203,7 @@ class _SpyContractBackend:
         self.instances[sid] = inst
         return inst
 
-    async def connect(self, instance_id: str) -> _SpyContractComputeInstance | None:
+    async def connect(self, instance_id: str, **_kw: Any) -> _SpyContractComputeInstance | None:
         inst = self.instances.get(instance_id)
         if inst is None or inst.destroyed:
             return None
@@ -220,9 +218,9 @@ class _SpyContractBackend:
         *,
         scope_key: str | None = None,
         lock_registry: WorkspacePathLockRegistry | None = None,
-    ) -> LocalWorkspaceStorageAdapter:
+    ) -> LocalPosixWorkspaceStorage:
         ws_dir = self.resolve_workspace_host_dir(scope_key or instance.mount_plan.scope_key)
-        return LocalWorkspaceStorageAdapter(
+        return LocalPosixWorkspaceStorage(
             scope_key=scope_key or instance.mount_plan.scope_key,
             workspace_dir=ws_dir,
             workspace_readonly=instance.mount_plan.workspace_mount.read_only,
@@ -287,7 +285,9 @@ async def test_p1_01_and_p1_02_48_round_compaction_budget_ledger_and_hard_cap(tm
                 settings=settings_48,
             )
             assert finished.state == RunState.COMPLETED, f"round {round_idx} failed: {finished.failure_code}"
-            tracker = RootUsageBudgetTracker.from_dict(finished.root_budget_state)
+            async with env.sessions() as db:
+                tracker = await load_root_budget_tracker(db, run_id=finished.id)
+            assert tracker is not None
             assert tracker.settled_steps == 1
             total_settled_calls += tracker.settled_model_calls
             total_settled_summary_calls += tracker.settled_model_calls_by_role.get(
@@ -334,7 +334,9 @@ async def test_p1_01_and_p1_02_48_round_compaction_budget_ledger_and_hard_cap(tm
         assert cap1_counters.primary_calls + cap1_counters.summary_calls <= 1
         assert capped_finished.state == RunState.FAILED
         assert capped_finished.failure_code == RunRuntimeFailureReason.GRAPH_STEP_LIMIT.value
-        cap1_tracker = RootUsageBudgetTracker.from_dict(capped_finished.root_budget_state)
+        async with env.sessions() as db:
+            cap1_tracker = await load_root_budget_tracker(db, run_id=capped_finished.id)
+        assert cap1_tracker is not None
         assert cap1_tracker.settled_model_calls == cap1_counters.primary_calls + cap1_counters.summary_calls
 
 
@@ -474,7 +476,6 @@ async def test_p1_04_and_standards_1_2_3_merge_idempotency_no_read_side_effects_
     settings = AppSettings(
         code_sandbox=CodeSandboxSettings(
             storage_dir=str(tmp_path / "sbx-store"),
-            workspace_dir=str(ws_root),
         )
     )
     spy_backend = _SpyContractBackend(ws_root)
@@ -538,7 +539,6 @@ async def test_p1_04_and_standards_1_2_3_merge_idempotency_no_read_side_effects_
                 )
 
             parent_scope = resolve_sandbox_scope(parent_claimed)
-            parent_dir = spy_backend.resolve_workspace_host_dir(parent_scope.scope_key)
 
             # Standards #1：此时 intent 为 PENDING，普通读取/列目录绝不触发隐式合并副作用
             parent_ws = SandboxWorkspaceBackend(
@@ -548,7 +548,7 @@ async def test_p1_04_and_standards_1_2_3_merge_idempotency_no_read_side_effects_
                 sessions=env.sessions,
             )
             _ = await parent_ws.list_dir("/workspace")
-            assert not (parent_dir / "output" / "report.md").exists()
+            assert not await parent_ws.exists("/workspace/output/report.md")
             async with env.sessions() as db:
                 intent_before = await db.scalar(
                     select(WorkspaceMergeIntent).where(WorkspaceMergeIntent.child_run_id == child_done.id)
@@ -565,9 +565,12 @@ async def test_p1_04_and_standards_1_2_3_merge_idempotency_no_read_side_effects_
                 settings=settings,
             )
             assert res1 is not None and res1.merge_status == "merged"
-            v_after_first = int(read_workspace_meta_sync(parent_dir).get("version") or 0)
+            async with env.sessions() as db:
+                p_lease_1 = await db.scalar(select(SandboxLease).where(SandboxLease.scope_key == parent_scope.scope_key))
+                assert p_lease_1 is not None
+                v_after_first = int(p_lease_1.workspace_version or 0)
             assert v_after_first >= 1
-            assert (parent_dir / "output" / "report.md").read_text(encoding="utf-8").startswith("# 最终调研结论")
+            assert (await parent_ws.read_bytes("/workspace/output/report.md")).decode("utf-8").startswith("# 最终调研结论")
 
             # P1-04 复现点 1：原样重复提交 -> 返回已有 merged 结果，父工作区版本号严格不变！
             res2 = await commit_isolated_run_deliverables_to_parent(
@@ -579,7 +582,10 @@ async def test_p1_04_and_standards_1_2_3_merge_idempotency_no_read_side_effects_
                 settings=settings,
             )
             assert res2 is not None and res2.merge_status == "merged"
-            v_after_replay = int(read_workspace_meta_sync(parent_dir).get("version") or 0)
+            async with env.sessions() as db:
+                p_lease_2 = await db.scalar(select(SandboxLease).where(SandboxLease.scope_key == parent_scope.scope_key))
+                assert p_lease_2 is not None
+                v_after_replay = int(p_lease_2.workspace_version or 0)
             assert v_after_replay == v_after_first
 
             # P1-04 复现点 2：迟到的失败回执到达 -> 绝不能覆盖终态 MERGED！
@@ -660,19 +666,21 @@ async def test_p1_04_and_standards_1_2_3_merge_idempotency_no_read_side_effects_
                 byte_size=len(b"actual-bytes-streamed" * 4096),
             )
             with pytest.raises(BlobIntegrityError):
-                await commit_deliverable_blobs_to_parent_workspace(
-                    run_id="child-bad",
-                    parent_run_id=parent_claimed.id,
-                    parent_scope_key=parent_scope.scope_key,
-                    parent_dir=parent_dir,
-                    child_dir=None,
-                    thread_id="thread-merge",
-                    lock_registry=WorkspacePathLockRegistry(),
-                    deliverables=(bad_blob,),
-                    artifact_settings=settings.artifact,
+                await _commit_deliverable_blobs_via_snapshot(
+                    env.sessions,
+                    child_run=child_done,
+                    parent_scope=parent_scope,
+                    active_manager=manager,
+                    blobs=(bad_blob,),
+                    skipped_paths=(),
+                    conflict_policy="save_conflict_copy",
+                    expected_parent_base_version=v_after_replay,
+                    settings=settings,
                 )
-            leftover_staging = [p for p in parent_dir.iterdir() if p.name.startswith(".yp-merge-stage-")]
-            assert leftover_staging == []
+            async with env.sessions() as db:
+                p_lease_after_bad = await db.scalar(select(SandboxLease).where(SandboxLease.scope_key == parent_scope.scope_key))
+                assert p_lease_after_bad is not None
+                assert int(p_lease_after_bad.workspace_version or 0) == v_after_replay
     finally:
         await manager.aclose()
 
@@ -692,7 +700,6 @@ async def test_p1_05_deliverable_quota_db_fault_separation_and_fail_closed(
     settings = AppSettings(
         code_sandbox=CodeSandboxSettings(
             storage_dir=str(tmp_path / "sbx-quota"),
-            workspace_dir=str(ws_root),
         )
     )
     spy_backend = _SpyContractBackend(ws_root)
@@ -845,7 +852,6 @@ async def test_hardcoded_and_standards_4_5_heavy_tier_contract_tightening_32k_wi
     settings = AppSettings(
         code_sandbox=CodeSandboxSettings(
             storage_dir=str(tmp_path / "sbx-heavy"),
-            workspace_dir=str(ws_root),
         )
     )
     spy_backend = _SpyContractBackend(ws_root)

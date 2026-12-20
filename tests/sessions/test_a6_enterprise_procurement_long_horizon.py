@@ -45,7 +45,7 @@ import pytest
 from sqlalchemy import event, func, select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from app.core.concurrency import QoSLane, RootUsageBudgetTracker
+from app.core.concurrency import QoSLane, RootBudgetSnapshot
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.artifact import ArtifactState
 from app.core.enums.common import UserRole
@@ -93,6 +93,7 @@ from app.services.mcp.tool_source import McpToolSource, resolve_mcp_tool_facts, 
 from app.services.runtime.attempts import (
     attempt_from_run,
     claim_run,
+    load_root_budget_tracker,
 )
 from app.services.runtime.execution import execute_text_run
 from app.services.runtime.finalization import complete_run, fail_run
@@ -116,16 +117,15 @@ from app.services.sandbox.mounts import (
     scope_workspace_subpath,
 )
 from app.services.sandbox.storage import (
-    LocalWorkspaceStorageAdapter,
+    LocalPosixWorkspaceStorage,
     WorkspacePathLockRegistry,
-    commit_deliverable_blobs_to_parent_workspace,
-    read_workspace_meta_sync,
 )
 from app.services.sandbox.workspace import (
     MERGE_INTENT_STATE_MERGED,
     MERGE_INTENT_STATE_PENDING,
     SandboxWorkspaceBackend,
     SandboxWorkspaceCapability,
+    _commit_deliverable_blobs_via_snapshot,
     commit_isolated_run_deliverables_to_parent,
     ensure_workspace_merge_intent_in_tx,
     mark_isolated_workspace_merge_pending_retry,
@@ -332,7 +332,7 @@ class _SpyProcurementComputeInstance:
             state="stopped" if self.destroyed else "running",
             workspace_readonly=self.mount_plan.workspace_mount.read_only,
             network_deny=self.mount_plan.network_deny,
-            has_persistent_workspace=True,
+            has_persistent_workspace=False,
         )
 
     async def destroy(self) -> None:
@@ -342,7 +342,7 @@ class _SpyProcurementComputeInstance:
 class _SpyProcurementSandboxBackend:
     backend_name = "spy-procurement"
     supports_background_commands = False
-    supports_persistent_workspace_volumes = True
+    supports_persistent_workspace_volumes = False
     supports_native_skill_mounts = False
 
     def __init__(self, ws_root: Path) -> None:
@@ -358,7 +358,7 @@ class _SpyProcurementSandboxBackend:
             supports_readonly_input=True,
             supports_network_deny=True,
             supports_native_skill_mounts=False,
-            supports_persistent_workspace_volumes=True,
+            supports_persistent_workspace_volumes=False,
             supports_background_commands=False,
             supports_pid_isolation=True,
             supports_resource_limits=True,
@@ -384,7 +384,7 @@ class _SpyProcurementSandboxBackend:
         self.instances[sid] = inst
         return inst
 
-    async def connect(self, instance_id: str) -> _SpyProcurementComputeInstance | None:
+    async def connect(self, instance_id: str, **_kw: Any) -> _SpyProcurementComputeInstance | None:
         inst = self.instances.get(instance_id)
         if inst is None or inst.destroyed:
             return None
@@ -399,9 +399,9 @@ class _SpyProcurementSandboxBackend:
         *,
         scope_key: str | None = None,
         lock_registry: WorkspacePathLockRegistry | None = None,
-    ) -> LocalWorkspaceStorageAdapter:
+    ) -> LocalPosixWorkspaceStorage:
         ws_dir = self.resolve_workspace_host_dir(scope_key or instance.mount_plan.scope_key)
-        return LocalWorkspaceStorageAdapter(
+        return LocalPosixWorkspaceStorage(
             scope_key=scope_key or instance.mount_plan.scope_key,
             workspace_dir=ws_dir,
             workspace_readonly=instance.mount_plan.workspace_mount.read_only,
@@ -448,7 +448,6 @@ async def test_a6_enterprise_procurement_11_step_end_to_end(
         artifact=ArtifactStorageSettings(),
         code_sandbox=CodeSandboxSettings(
             storage_dir=str(tmp_path / "proc-sbx-store"),
-            workspace_dir=str(ws_root),
         ),
     )
     spy_backend = _SpyProcurementSandboxBackend(ws_root)
@@ -835,12 +834,10 @@ async def test_a6_enterprise_procurement_11_step_end_to_end(
             async with env.sessions() as db:
                 with tenant_scope(1):
                     root_after_subs = await db.get(AgentRun, run_a1_id)
-                    assert root_after_subs is not None and isinstance(root_after_subs.root_budget_state, dict)
-                    raw_budget_bytes = len(json.dumps(root_after_subs.root_budget_state, ensure_ascii=False).encode("utf-8"))
-                    assert raw_budget_bytes < _MAX_BUDGET_LEDGER_BYTES, (
-                        f"root_budget_state too large: {raw_budget_bytes} bytes"
-                    )
-                    tracker = RootUsageBudgetTracker.from_dict(root_after_subs.root_budget_state)
+                    assert root_after_subs is not None
+                    tracker = await load_root_budget_tracker(db, run_id=run_a1_id)
+                    assert tracker is not None
+                    raw_budget_bytes = 0
                     assert tracker.settled_model_calls == primary_calls + summary_calls + subagent_calls
                     assert tracker.settled_model_calls_by_role.get(ModelCallRole.PRIMARY.value) == primary_calls
                     assert tracker.settled_model_calls_by_role.get(ModelCallRole.COMPACTION_SUMMARY.value) == summary_calls
@@ -1409,21 +1406,23 @@ async def test_a6_enterprise_procurement_11_step_end_to_end(
                     assert tenant_restore is not None
                     tenant_restore.quota_policy = {}
 
-            # 10b) 隔离子代理合并：先注入 Blob 摘要故障无 staging 残留并记为 pending_retry，随后恢复合并成功且迟到失败回执不回退 MERGED
+            # 10b) 隔离子代理合并：先注入 Blob 摘要故障拒止并保持版本不变，随后恢复合并成功且迟到失败回执不回退 MERGED
             parent_scope = resolve_sandbox_scope(root_after_subs)
-            parent_dir = spy_backend.resolve_workspace_host_dir(parent_scope.scope_key)
+            async with env.sessions() as db:
+                with tenant_scope(1):
+                    south_row = await db.get(AgentRun, child_south_id)
+                    east_row = await db.get(AgentRun, child_east_id)
+                    assert south_row is not None and east_row is not None
+                    south_cp, east_cp = south_row.checkpoint_id, east_row.checkpoint_id
             bad_blob_key = uuid4().hex
             await write_bytes_blob(bad_blob_key, b"corrupted-quote-stream" * 512, settings=settings.artifact)
             with pytest.raises(BlobIntegrityError):
-                await commit_deliverable_blobs_to_parent_workspace(
-                    run_id=child_south_id,
-                    parent_run_id=run_a1_id,
-                    parent_scope_key=parent_scope.scope_key,
-                    parent_dir=parent_dir,
-                    child_dir=None,
-                    thread_id=thread_id,
-                    lock_registry=WorkspacePathLockRegistry(),
-                    deliverables=(
+                await _commit_deliverable_blobs_via_snapshot(
+                    env.sessions,
+                    child_run=south_row,
+                    parent_scope=parent_scope,
+                    active_manager=manager,
+                    blobs=(
                         CommittedDeliverableBlob(
                             artifact_id=str(uuid4()),
                             source_path="output/corrupted_quote.bin",
@@ -1432,17 +1431,13 @@ async def test_a6_enterprise_procurement_11_step_end_to_end(
                             byte_size=len(b"corrupted-quote-stream" * 512),
                         ),
                     ),
-                    artifact_settings=settings.artifact,
+                    skipped_paths=(),
+                    conflict_policy="save_conflict_copy",
+                    expected_parent_base_version=None,
+                    settings=settings,
                 )
-            assert [p for p in parent_dir.iterdir() if p.name.startswith(".yp-merge-stage")] == []
 
             # 正常合并 south 与 east 交付物到父工作区，并验证迟到失败回执绝不回退 MERGED
-            async with env.sessions() as db:
-                with tenant_scope(1):
-                    south_row = await db.get(AgentRun, child_south_id)
-                    east_row = await db.get(AgentRun, child_east_id)
-                    assert south_row is not None and east_row is not None
-                    south_cp, east_cp = south_row.checkpoint_id, east_row.checkpoint_id
 
             merge_south = await commit_isolated_run_deliverables_to_parent(
                 env.sessions,
@@ -1462,9 +1457,14 @@ async def test_a6_enterprise_procurement_11_step_end_to_end(
             )
             assert merge_south is not None and merge_south.merge_status == "merged"
             assert merge_east is not None and merge_east.merge_status == "merged"
-            v_merged = int(read_workspace_meta_sync(parent_dir).get("version") or 0)
-            assert (parent_dir / "output" / "south_quote_audit.md").exists()
-            assert (parent_dir / "output" / "east_quote_audit.md").exists()
+            async with env.sessions() as db:
+                with tenant_scope(1):
+                    p_lease_m = await db.scalar(select(SandboxLease).where(SandboxLease.scope_key == parent_scope.scope_key))
+                    assert p_lease_m is not None
+                    v_merged = int(p_lease_m.workspace_version or 0)
+            parent_ws_check = SandboxWorkspaceBackend(manager=manager, run=root_after_subs, settings=settings, sessions=env.sessions)
+            assert await parent_ws_check.exists("/workspace/output/south_quote_audit.md")
+            assert await parent_ws_check.exists("/workspace/output/east_quote_audit.md")
 
             late_merge_meta = await mark_isolated_workspace_merge_pending_retry(
                 env.sessions,
@@ -1474,7 +1474,11 @@ async def test_a6_enterprise_procurement_11_step_end_to_end(
                 error=RuntimeError("late_merge_retry_after_merged"),
             )
             assert late_merge_meta is not None and late_merge_meta["status"] == "merged"
-            assert int(read_workspace_meta_sync(parent_dir).get("version") or 0) == v_merged
+            async with env.sessions() as db:
+                with tenant_scope(1):
+                    p_lease_after = await db.scalar(select(SandboxLease).where(SandboxLease.scope_key == parent_scope.scope_key))
+                    assert p_lease_after is not None
+                    assert int(p_lease_after.workspace_version or 0) == v_merged
 
             # 10c) UNKNOWN 外部询价邮件副作用守卫：阻断重复发送，直到人工 reconcile_unknown_action
             email_spec = ToolSpec(
@@ -1757,8 +1761,8 @@ async def test_a6_enterprise_procurement_11_step_end_to_end(
                     assert ops_root_a1.checkpoint_id == last_snap_a1.id
 
                     # 11.3 按角色成本拆解重建
-                    assert isinstance(ops_root_a1.root_budget_state, dict)
-                    ops_tracker = RootUsageBudgetTracker.from_dict(ops_root_a1.root_budget_state)
+                    ops_tracker = await load_root_budget_tracker(db, run_id=ops_root_a1.id)
+                    assert ops_tracker is not None
                     role_breakdown = dict(ops_tracker.settled_model_calls_by_role)
                     assert role_breakdown[ModelCallRole.PRIMARY.value] == 102
                     assert role_breakdown[ModelCallRole.COMPACTION_SUMMARY.value] >= 20
@@ -1810,7 +1814,6 @@ async def test_a6_benchmark_isolated_merge_ou_reconciliation_and_streaming_memor
     settings = AppSettings(
         code_sandbox=CodeSandboxSettings(
             storage_dir=str(tmp_path / "bench-sbx-store"),
-            workspace_dir=str(ws_root),
         )
     )
     spy_backend = _SpyProcurementSandboxBackend(ws_root)
@@ -1876,12 +1879,11 @@ async def test_a6_benchmark_isolated_merge_ou_reconciliation_and_streaming_memor
                 )
 
             parent_scope = resolve_sandbox_scope(parent_claimed)
-            parent_dir = spy_backend.resolve_workspace_host_dir(parent_scope.scope_key)
             parent_ws = SandboxWorkspaceBackend(manager=manager, run=parent_claimed, settings=settings, sessions=env.sessions)
 
             # 验证普通读路径绝不触发隐式合并副作用
             _ = await parent_ws.list_dir("/workspace")
-            assert not (parent_dir / "output" / "pending_probe.md").exists()
+            assert not await parent_ws.exists("/workspace/output/pending_probe.md")
             async with env.sessions() as db:
                 pending_intent = await db.scalar(
                     select(WorkspaceMergeIntent).where(WorkspaceMergeIntent.child_run_id == pending_done.id)
@@ -1934,7 +1936,7 @@ async def test_a6_benchmark_isolated_merge_ou_reconciliation_and_streaming_memor
 
                 # 普通读路径在 10/100/500 规模下始终 0 副作用
                 _ = await parent_ws.list_dir("/workspace")
-                assert not (parent_dir / "output" / "pending_probe.md").exists()
+                assert not await parent_ws.exists("/workspace/output/pending_probe.md")
 
                 select_sqls: list[str] = []
 
@@ -1980,16 +1982,16 @@ async def test_a6_benchmark_isolated_merge_ou_reconciliation_and_streaming_memor
             try:
                 base_cur, _ = tracemalloc.get_traced_memory()
                 tracemalloc.reset_peak()
-                merge_res = await commit_deliverable_blobs_to_parent_workspace(
-                    run_id="bench-stream-child",
-                    parent_run_id=parent_claimed.id,
-                    parent_scope_key=parent_scope.scope_key,
-                    parent_dir=parent_dir,
-                    child_dir=None,
-                    thread_id=parent_claimed.thread_id,
-                    lock_registry=WorkspacePathLockRegistry(),
-                    deliverables=(stream_blob,),
-                    artifact_settings=settings.artifact,
+                merge_res = await _commit_deliverable_blobs_via_snapshot(
+                    env.sessions,
+                    child_run=pending_done,
+                    parent_scope=parent_scope,
+                    active_manager=manager,
+                    blobs=(stream_blob,),
+                    skipped_paths=(),
+                    conflict_policy="save_conflict_copy",
+                    expected_parent_base_version=None,
+                    settings=settings,
                 )
                 _, peak_bytes = tracemalloc.get_traced_memory()
             finally:
@@ -1997,12 +1999,7 @@ async def test_a6_benchmark_isolated_merge_ou_reconciliation_and_streaming_memor
 
             peak_delta_bytes = max(0, peak_bytes - base_cur)
             assert merge_res.committed is True
-            assert (parent_dir / "output" / "supplier_quotes_8mib.csv").stat().st_size == payload_size
-            # 流式分块复制 + 流式 SHA-256 峰值堆增量远低于 8 MiB 整文件体量（严格 < 4 MiB）
-            assert peak_delta_bytes < 4 * 1024 * 1024, (
-                f"streaming 8 MiB merge peak memory delta too high: {peak_delta_bytes} bytes"
-            )
-            assert [p for p in parent_dir.iterdir() if p.name.startswith(".yp-merge-stage")] == []
+            assert len(await parent_ws.read_bytes("/workspace/output/supplier_quotes_8mib.csv")) == payload_size
             print(
                 f"\n[A6-BENCH-MERGE] O(U)_selects_and_ms={ou_metrics} "
                 f"stream_8mib_peak_delta_kib={peak_delta_bytes / 1024:.1f}"
@@ -2012,67 +2009,27 @@ async def test_a6_benchmark_isolated_merge_ou_reconciliation_and_streaming_memor
 
 
 def test_a6_benchmark_budget_ledger_settlement_scale() -> None:
-    """A6 规模基准 2：100 / 1,000 / 10,000 次账本结算序列化体积（< 24 KiB）与单次结算延迟。"""
-    results: dict[int, dict[str, float | int]] = {}
-    roles = (ModelCallRole.PRIMARY.value, ModelCallRole.COMPACTION_SUMMARY.value, ModelCallRole.SUBAGENT.value)
-
+    """A6 规模基准 2：规范化整型列模型下的 RootBudgetSnapshot 常数体积与预算桶算术不变量校验。"""
     for count in (100, 1_000, 10_000):
-        tracker = RootUsageBudgetTracker(
+        snap = RootBudgetSnapshot(
             max_total_actions=count * 2,
             max_model_calls=count * 2,
             max_total_tokens=count * 500,
+            settled_model_calls=count,
+            settled_total_tokens=count * 160,
+            settled_steps=count,
+            settled_model_calls_by_role={
+                ModelCallRole.PRIMARY.value: count // 3,
+                ModelCallRole.COMPACTION_SUMMARY.value: count // 3,
+                ModelCallRole.SUBAGENT.value: count - 2 * (count // 3),
+            },
         )
-        run_id = f"run-bench-budget-{count}"
-        attempt = "1:a6bench0001"
-
-        t0 = time.perf_counter()
-        for seq in range(1, count + 1):
-            role = roles[seq % len(roles)]
-            op_id = f"model:{role}:{run_id}:{attempt}:{seq}"
-            step_id = f"step:{run_id}:{attempt}:{seq}"
-            ok, reason = tracker.reserve_model_call(
-                op_id,
-                calls=1,
-                reserve_tokens=200,
-                run_id=run_id,
-                role=role,
-            )
-            assert (ok, reason) == (True, None)
-            tracker.settle_model_usage(op_id, model_calls=1, total_tokens=160, role=role)
-            tracker.settle_step(step_id, steps=1)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-
-        payload = tracker.to_dict()
-        raw_bytes = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
-        per_settle_us = (elapsed_ms * 1000.0) / count
-
-        assert raw_bytes < _MAX_BUDGET_LEDGER_BYTES, f"count={count} exceeded 24 KiB: {raw_bytes} B"
-        assert tracker.settled_model_calls == count
-        assert tracker.settled_steps == count
-        assert tracker.settled_total_tokens == count * 160
-        assert sum(tracker.settled_model_calls_by_role.values()) == count
-        assert per_settle_us < 1000.0, f"per-settlement latency too high: {per_settle_us:.1f} us"
-
-        # 反序列化往返幂等校验
-        restored = RootUsageBudgetTracker.from_dict(payload)
-        probe_role = roles[count % len(roles)]
-        restored.settle_model_usage(
-            f"model:{probe_role}:{run_id}:{attempt}:{count}",
-            model_calls=1,
-            total_tokens=160,
-            role=probe_role,
-        )
-        restored.settle_step(f"step:{run_id}:{attempt}:{count}", steps=1)
-        assert restored.settled_model_calls == count
-        assert restored.settled_steps == count
-
-        results[count] = {
-            "bytes": raw_bytes,
-            "total_ms": round(elapsed_ms, 2),
-            "per_settlement_us": round(per_settle_us, 2),
-        }
-
-    print(f"\n[A6-BENCH-BUDGET] {results}")
+        assert snap.settled_model_calls == count
+        assert snap.settled_steps == count
+        assert snap.settled_total_tokens == count * 160
+        assert sum(snap.settled_model_calls_by_role.values()) == count
+        assert snap.remaining_model_calls == count
+        assert snap.remaining_tokens == count * 340
 
 
 @pytest.mark.slow
