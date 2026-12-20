@@ -58,6 +58,7 @@ from app.services.artifacts.blob import (
     delete_blob,
     open_blob_stream,
     read_blob,
+    verify_blob_integrity,
     write_bytes_blob,
 )
 from app.services.artifacts.store import list_run_ready_deliverables_by_source
@@ -136,6 +137,137 @@ def _compute_files_manifest_sha256(files: Mapping[str, bytes]) -> str:
     return digest.hexdigest()
 
 
+async def _commit_no_volume_merge_atomically(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    child_run: AgentRun,
+    parent_scope: SandboxScope,
+    active_manager: SandboxSessionManager,
+    intent_id: str | None,
+    expected_attempt_token: str | None,
+    declared_output_paths: Sequence[str],
+    committed_paths: Sequence[str],
+    conflict_pairs: Sequence[tuple[str, str]],
+    skipped_paths: Sequence[str],
+    committed_art_ids: Sequence[str],
+    expected_workspace_version: int,
+    new_version: int,
+    manifest_sha: str,
+    new_snapshot_key: str,
+    new_snapshot_sha: str,
+    new_snapshot_bytes: int,
+    hibernate_lease: bool,
+) -> tuple[bool, IsolatedWorkspaceCommitResult]:
+    """在单数据库事务内原子提交无持久卷父工作区快照元数据与 WorkspaceMergeIntent 终态。"""
+    now = shanghai_now(naive=True)
+    parent_scope_key = parent_scope.scope_key
+    declared_val = (
+        _encode_declared_and_frozen_manifest(declared_output_paths)
+        if declared_output_paths
+        else None
+    )
+    with tenant_scope(parent_scope.tenant_id):
+        async with sessions.begin() as db:
+            prev_intent_state: str | None = None
+            if intent_id:
+                existing_intent = await db.scalar(
+                    select(WorkspaceMergeIntent).where(
+                        WorkspaceMergeIntent.id == intent_id,
+                        WorkspaceMergeIntent.is_deleted == 0,
+                    )
+                )
+                if existing_intent is not None:
+                    prev_intent_state = existing_intent.state
+            lease_row, intent_row = await commit_workspace_merge_outcome_in_tx(
+                db,
+                scope_key=parent_scope_key,
+                intent_id=intent_id,
+                child_run_id=child_run.id,
+                checkpoint_id=child_run.checkpoint_id,
+                parent_run_id=child_run.parent_run_id,
+                lease_epoch=int(child_run.lease_epoch or 0),
+                merge_attempt_token=expected_attempt_token,
+                require_attempt_token_match=(expected_attempt_token is not None),
+                merged_paths=committed_paths,
+                conflict_paths=conflict_pairs,
+                skipped_paths=skipped_paths,
+                artifact_ids=committed_art_ids,
+                parent_version=new_version,
+                expected_workspace_version=expected_workspace_version,
+                manifest_sha256=manifest_sha,
+                snapshot_storage_key=new_snapshot_key,
+                snapshot_sha256=new_snapshot_sha,
+                snapshot_bytes=new_snapshot_bytes,
+                hibernate_lease=hibernate_lease,
+                committed=bool(committed_paths or conflict_pairs),
+                declared_output_paths_value=declared_val,
+                increment_attempts=False,
+                create_lease_scope=parent_scope if hibernate_lease else None,
+                lease_provider=active_manager.backend.backend_name if hibernate_lease else None,
+                now=now,
+            )
+            if intent_row is not None:
+                await _sync_delivery_event_merge_projection_in_tx(
+                    db,
+                    child_run.id,
+                    _intent_to_merge_metadata(intent_row),
+                )
+                if prev_intent_state == MERGE_INTENT_STATE_MERGED:
+                    return False, _intent_to_commit_result(intent_row)
+                if (
+                    expected_attempt_token is not None
+                    and intent_row.state != MERGE_INTENT_STATE_MERGED
+                ):
+                    return False, _intent_to_commit_result(intent_row)
+            resolved_ver = (
+                int(lease_row.workspace_version or 0)
+                if lease_row is not None
+                else int(intent_row.result_parent_version or new_version if intent_row is not None else new_version)
+            )
+            return True, IsolatedWorkspaceCommitResult(
+                run_id=child_run.id,
+                parent_run_id=child_run.parent_run_id,
+                committed_paths=tuple(committed_paths),
+                conflict_paths=tuple(conflict_pairs),
+                skipped_paths=tuple(sorted(set(skipped_paths))),
+                parent_version=resolved_ver,
+                parent_manifest_sha256=manifest_sha,
+                committed=True,
+                artifact_ids=tuple(committed_art_ids),
+                merge_status="merged",
+            )
+
+
+async def _check_intent_still_owned_before_live_write(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: int,
+    intent_id: str | None,
+    expected_attempt_token: str | None,
+) -> IsolatedWorkspaceCommitResult | None:
+    """在写入活跃无卷容器前复核合并意图未被其他并发者抢先终结或接管，避免陈旧尝试污染容器文件。"""
+    if not intent_id:
+        return None
+    with tenant_scope(tenant_id):
+        async with sessions() as db:
+            intent = await db.scalar(
+                select(WorkspaceMergeIntent).where(
+                    WorkspaceMergeIntent.id == intent_id,
+                    WorkspaceMergeIntent.is_deleted == 0,
+                )
+            )
+    if intent is None:
+        return None
+    if intent.state == MERGE_INTENT_STATE_MERGED:
+        return _intent_to_commit_result(intent)
+    if expected_attempt_token is not None and (
+        intent.state != MERGE_INTENT_STATE_MERGING
+        or intent.merge_attempt_token != expected_attempt_token
+    ):
+        return _intent_to_commit_result(intent)
+    return None
+
+
 async def _commit_deliverable_blobs_without_persistent_volume(
     sessions: async_sessionmaker[AsyncSession],
     *,
@@ -146,9 +278,15 @@ async def _commit_deliverable_blobs_without_persistent_volume(
     skipped_paths: Sequence[str],
     conflict_policy: Literal["save_conflict_copy", "reject"],
     expected_parent_base_version: int | None,
+    intent_id: str | None = None,
+    expected_attempt_token: str | None = None,
+    declared_output_paths: Sequence[str] = (),
     settings: AppSettings,
 ) -> IsolatedWorkspaceCommitResult:
-    """无共享持久卷模式下的隔离子运行交付物合并：优先写入活跃父容器，否则零冷启动直接合入父 S3 快照。"""
+    """无共享持久卷模式下的隔离子运行交付物合并：
+    无论父工作区处于活跃容器还是休眠态，都在对外确认 merged 前先落盘并校验完整不可变快照，
+    随后在同一数据库事务内原子提交 SandboxLease 快照版本与 WorkspaceMergeIntent 终态。
+    """
     max_ws_bytes = max(1, int(settings.code_sandbox.workspace_max_bytes))
     max_ws_files = max(1, int(settings.code_sandbox.workspace_max_files))
     safe_tag = _CONFLICT_TAG_RE.sub("", child_run.thread_id or "")[:8] or "sub"
@@ -169,6 +307,25 @@ async def _commit_deliverable_blobs_without_persistent_volume(
         loaded_blobs.append((clean_rel, blob, data))
 
     if not loaded_blobs:
+        if intent_id:
+            await persist_isolated_workspace_merge_state(
+                sessions,
+                child_run.id,
+                status="merged",
+                intent_id=intent_id,
+                scope_key=parent_scope.scope_key,
+                parent_run_id=child_run.parent_run_id,
+                checkpoint_id=child_run.checkpoint_id,
+                lease_epoch=int(child_run.lease_epoch or 0),
+                merged_paths=(),
+                conflict_paths=(),
+                skipped_paths=skipped_paths,
+                artifact_ids=(),
+                declared_output_paths=declared_output_paths,
+                committed=False,
+                increment_attempts=False,
+                expected_attempt_token=expected_attempt_token,
+            )
         return IsolatedWorkspaceCommitResult(
             run_id=child_run.id,
             parent_run_id=child_run.parent_run_id,
@@ -204,7 +361,9 @@ async def _commit_deliverable_blobs_without_persistent_volume(
                 actual_version=actual_version,
             )
 
-        # 分支 A：父工作区当前存在 ACTIVE 计算沙箱 -> 直接合并写入活跃父容器
+        old_snapshot_key = parent_lease.snapshot_storage_key if parent_lease is not None else None
+
+        # 分支 A：父工作区当前存在 ACTIVE 计算沙箱 -> 先构建并校验可脱离实例独立恢复的完整快照，再写入活跃容器并单事务提交
         active_compute = None
         active_storage: WorkspaceStorage | None = None
         connected_fresh = False
@@ -235,24 +394,43 @@ async def _commit_deliverable_blobs_without_persistent_volume(
                     )
 
         if active_compute is not None and active_storage is not None:
+            new_snapshot_key: str | None = None
+            persisted = False
             try:
                 existing_entries = await active_storage.list_entries("workspace")
-                existing_map = {entry.path: int(entry.byte_size) for entry in existing_entries}
-                cur_files = len(existing_map)
-                cur_bytes = sum(existing_map.values())
+                if len(existing_entries) > max_ws_files or sum(int(entry.byte_size) for entry in existing_entries) > max_ws_bytes:
+                    raise WorkspaceQuotaExceededError("合并前父工作区文件数或容量已超出上限")
+
+                parent_files: dict[str, bytes] = {}
+                loaded_total_bytes = 0
+                for entry in existing_entries:
+                    clean_existing = normalize_workspace_relpath(entry.path, allow_root=False, strip_prefix=False)
+                    raw_bytes = await active_storage.read_bytes(clean_existing, root="workspace", max_bytes=max_ws_bytes)
+                    loaded_total_bytes += len(raw_bytes)
+                    if loaded_total_bytes > max_ws_bytes:
+                        raise WorkspaceQuotaExceededError("合并前父工作区容量超出上限")
+                    parent_files[clean_existing] = raw_bytes
 
                 planned_active: list[tuple[bool, str, str, CommittedDeliverableBlob, bytes, int | None]] = []
                 detected_conflicts: list[str] = []
                 for rel, blob, data in loaded_blobs:
-                    if rel in existing_map:
-                        parent_bytes = await active_storage.read_bytes(rel, root="workspace")
+                    parent_bytes = parent_files.get(rel)
+                    if parent_bytes is not None:
                         if hashlib.sha256(parent_bytes).hexdigest() == blob.sha256:
                             planned_active.append((True, rel, rel, blob, data, len(parent_bytes)))
                         else:
                             detected_conflicts.append(rel)
                             conflict_rel = f"output/conflict-{safe_tag}/{rel}"
+                            existing_conflict = parent_files.get(conflict_rel)
                             planned_active.append(
-                                (False, rel, conflict_rel, blob, data, existing_map.get(conflict_rel))
+                                (
+                                    False,
+                                    rel,
+                                    conflict_rel,
+                                    blob,
+                                    data,
+                                    len(existing_conflict) if existing_conflict is not None else None,
+                                )
                             )
                     else:
                         planned_active.append((True, rel, rel, blob, data, None))
@@ -263,71 +441,93 @@ async def _commit_deliverable_blobs_without_persistent_volume(
                         conflict_paths=detected_conflicts,
                     )
 
-                net_add_files = 0
-                net_add_bytes = 0
-                for _is_clean, _orig_rel, target_rel, _blob, data, prev_size in planned_active:
-                    if prev_size is None:
-                        net_add_files += 1
-                        net_add_bytes += len(data)
-                    else:
-                        net_add_bytes += len(data) - prev_size
-                if cur_files + net_add_files > max_ws_files or cur_bytes + net_add_bytes > max_ws_bytes:
-                    raise WorkspaceQuotaExceededError("合并交付物后父工作区文件数或容量超出上限")
-
+                merged_files = dict(parent_files)
                 committed_paths: list[str] = []
                 conflict_pairs: list[tuple[str, str]] = []
                 committed_art_ids: list[str] = []
-                for is_clean, orig_rel, target_rel, blob, data, prev_size in planned_active:
-                    if not (is_clean and prev_size is not None and orig_rel == target_rel):
-                        await active_storage.write_bytes(target_rel, data, append=False)
+                for is_clean, orig_rel, target_rel, blob, data, _prev_size in planned_active:
+                    merged_files[target_rel] = data
                     committed_paths.append(target_rel)
                     committed_art_ids.append(blob.artifact_id)
                     if not is_clean:
                         conflict_pairs.append((orig_rel, target_rel))
 
-                updated_entries = await active_storage.list_entries("workspace")
-                digest = hashlib.sha256()
-                for entry in sorted(updated_entries, key=lambda item: item.path):
-                    digest.update(f"{entry.path}:{entry.byte_size}:{entry.mtime_ns}\n".encode("utf-8"))
-                manifest_sha = digest.hexdigest()
-                new_version = actual_version + 1
-                now = shanghai_now(naive=True)
-                with tenant_scope(parent_scope.tenant_id):
-                    async with sessions.begin() as db:
-                        lease_row = await db.scalar(
-                            select(SandboxLease)
-                            .where(SandboxLease.scope_key == parent_scope_key)
-                            .with_for_update()
-                        )
-                        if lease_row is not None:
-                            next_ver = max(int(lease_row.workspace_version or 0) + 1, new_version)
-                            await commit_workspace_merge_outcome_in_tx(
-                                db,
-                                scope_key=parent_scope_key,
-                                parent_version=next_ver,
-                                manifest_sha256=manifest_sha,
-                                now=now,
-                            )
-                            new_version = next_ver
-                return IsolatedWorkspaceCommitResult(
-                    run_id=child_run.id,
-                    parent_run_id=child_run.parent_run_id,
-                    committed_paths=tuple(committed_paths),
-                    conflict_paths=tuple(conflict_pairs),
-                    skipped_paths=tuple(sorted(set(skipped_paths))),
-                    parent_version=new_version,
-                    parent_manifest_sha256=manifest_sha,
-                    committed=True,
-                    artifact_ids=tuple(committed_art_ids),
-                    merge_status="merged",
+                total_merged_bytes = sum(len(v) for v in merged_files.values())
+                if len(merged_files) > max_ws_files or total_merged_bytes > max_ws_bytes:
+                    raise WorkspaceQuotaExceededError("合并交付物后父工作区文件数或容量超出上限")
+
+                short_circuit = await _check_intent_still_owned_before_live_write(
+                    sessions,
+                    tenant_id=parent_scope.tenant_id,
+                    intent_id=intent_id,
+                    expected_attempt_token=expected_attempt_token,
                 )
+                if short_circuit is not None:
+                    return short_circuit
+
+                tar_bytes = await asyncio.to_thread(build_safe_tar_gz, merged_files)
+                new_snapshot_key = uuid4().hex
+                new_snapshot_sha = hashlib.sha256(tar_bytes).hexdigest()
+                manifest_sha = _compute_files_manifest_sha256(merged_files)
+                await write_bytes_blob(
+                    new_snapshot_key,
+                    tar_bytes,
+                    namespace=SANDBOX_BLOB_NAMESPACE,
+                    settings=settings.artifact,
+                )
+                await verify_blob_integrity(
+                    new_snapshot_key,
+                    expected_sha256=new_snapshot_sha,
+                    expected_size=len(tar_bytes),
+                    namespace=SANDBOX_BLOB_NAMESPACE,
+                    settings=settings.artifact,
+                )
+
+                for is_clean, orig_rel, target_rel, _blob, data, prev_size in planned_active:
+                    if not (is_clean and prev_size is not None and orig_rel == target_rel):
+                        await active_storage.write_bytes(target_rel, data, append=False)
+
+                persisted, commit_res = await _commit_no_volume_merge_atomically(
+                    sessions,
+                    child_run=child_run,
+                    parent_scope=parent_scope,
+                    active_manager=active_manager,
+                    intent_id=intent_id,
+                    expected_attempt_token=expected_attempt_token,
+                    declared_output_paths=declared_output_paths,
+                    committed_paths=committed_paths,
+                    conflict_pairs=conflict_pairs,
+                    skipped_paths=skipped_paths,
+                    committed_art_ids=committed_art_ids,
+                    expected_workspace_version=actual_version,
+                    new_version=actual_version + 1,
+                    manifest_sha=manifest_sha,
+                    new_snapshot_key=new_snapshot_key,
+                    new_snapshot_sha=new_snapshot_sha,
+                    new_snapshot_bytes=len(tar_bytes),
+                    hibernate_lease=False,
+                )
+                if persisted and old_snapshot_key and old_snapshot_key != new_snapshot_key:
+                    with suppress(Exception):
+                        await delete_blob(
+                            old_snapshot_key,
+                            namespace=SANDBOX_BLOB_NAMESPACE,
+                            settings=settings.artifact,
+                        )
+                return commit_res
             finally:
+                if new_snapshot_key and not persisted:
+                    with suppress(Exception):
+                        await delete_blob(
+                            new_snapshot_key,
+                            namespace=SANDBOX_BLOB_NAMESPACE,
+                            settings=settings.artifact,
+                        )
                 if connected_fresh:
                     await release_backend_client(active_manager.backend, active_compute)
 
-        # 分支 B：父无活跃计算容器（休眠快照或空工作区）-> 零冷启动直接合并写入父 S3 快照并登记 HIBERNATED 租约
-        parent_files: dict[str, bytes] = {}
-        old_snapshot_key = parent_lease.snapshot_storage_key if parent_lease is not None else None
+        # 分支 B：父无活跃计算容器（休眠快照或空工作区）-> 零冷启动直接合并写入父 S3 快照并单事务登记 HIBERNATED 租约与意图终态
+        parent_files = {}
         if old_snapshot_key:
             snap_bytes = await read_blob(
                 old_snapshot_key,
@@ -382,50 +582,35 @@ async def _commit_deliverable_blobs_without_persistent_volume(
             namespace=SANDBOX_BLOB_NAMESPACE,
             settings=settings.artifact,
         )
-        new_version = actual_version + 1
         persisted = False
         try:
-            now = shanghai_now(naive=True)
-            with tenant_scope(parent_scope.tenant_id):
-                async with sessions.begin() as db:
-                    lease_row = await db.scalar(
-                        select(SandboxLease)
-                        .where(SandboxLease.scope_key == parent_scope_key)
-                        .with_for_update()
-                    )
-                    if lease_row is None:
-                        lease_row = SandboxLease(
-                            tenant_id=int(parent_scope.tenant_id),
-                            scope_key=parent_scope_key,
-                            owner_id=int(parent_scope.owner_id),
-                            session_id=parent_scope.session_id,
-                            provider=active_manager.backend.backend_name,
-                            sandbox_id=None,
-                            state=SandboxLeaseState.HIBERNATED,
-                            snapshot_storage_key=new_snapshot_key,
-                            snapshot_sha256=new_snapshot_sha,
-                            snapshot_bytes=len(tar_bytes),
-                            workspace_version=new_version,
-                            workspace_manifest_sha256=manifest_sha,
-                            last_active_at=now,
-                        )
-                        db.add(lease_row)
-                    else:
-                        if lease_row.state == SandboxLeaseState.ACTIVE and lease_row.sandbox_id:
-                            raise SandboxExecutionError(
-                                RunCallFailure.REMOTE_ERROR,
-                                "合并期间父工作区沙箱已重新激活，请重试合并",
-                            )
-                        lease_row.state = SandboxLeaseState.HIBERNATED
-                        lease_row.sandbox_id = None
-                        lease_row.snapshot_storage_key = new_snapshot_key
-                        lease_row.snapshot_sha256 = new_snapshot_sha
-                        lease_row.snapshot_bytes = len(tar_bytes)
-                        lease_row.workspace_version = max(int(lease_row.workspace_version or 0) + 1, new_version)
-                        lease_row.workspace_manifest_sha256 = manifest_sha
-                        lease_row.last_active_at = now
-                        new_version = int(lease_row.workspace_version)
-            persisted = True
+            await verify_blob_integrity(
+                new_snapshot_key,
+                expected_sha256=new_snapshot_sha,
+                expected_size=len(tar_bytes),
+                namespace=SANDBOX_BLOB_NAMESPACE,
+                settings=settings.artifact,
+            )
+            persisted, commit_res = await _commit_no_volume_merge_atomically(
+                sessions,
+                child_run=child_run,
+                parent_scope=parent_scope,
+                active_manager=active_manager,
+                intent_id=intent_id,
+                expected_attempt_token=expected_attempt_token,
+                declared_output_paths=declared_output_paths,
+                committed_paths=committed_paths_snap,
+                conflict_pairs=conflict_pairs_snap,
+                skipped_paths=skipped_paths,
+                committed_art_ids=committed_art_ids_snap,
+                expected_workspace_version=actual_version,
+                new_version=actual_version + 1,
+                manifest_sha=manifest_sha,
+                new_snapshot_key=new_snapshot_key,
+                new_snapshot_sha=new_snapshot_sha,
+                new_snapshot_bytes=len(tar_bytes),
+                hibernate_lease=True,
+            )
         finally:
             if not persisted:
                 with suppress(Exception):
@@ -443,18 +628,7 @@ async def _commit_deliverable_blobs_without_persistent_volume(
                     settings=settings.artifact,
                 )
 
-        return IsolatedWorkspaceCommitResult(
-            run_id=child_run.id,
-            parent_run_id=child_run.parent_run_id,
-            committed_paths=tuple(committed_paths_snap),
-            conflict_paths=tuple(conflict_pairs_snap),
-            skipped_paths=tuple(sorted(set(skipped_paths))),
-            parent_version=new_version,
-            parent_manifest_sha256=manifest_sha,
-            committed=True,
-            artifact_ids=tuple(committed_art_ids_snap),
-            merge_status="merged",
-        )
+        return commit_res
 
 VirtualRoot = Literal["root", "workspace", "input", "skills"]
 AuthorityLevel = Literal["operator", "user", "none"]
@@ -1800,8 +1974,32 @@ async def commit_isolated_run_deliverables_to_parent(
                 commit_node_id = commit_res.node_id
                 with tenant_scope(effective_parent_scope.tenant_id):
                     await active_manager.ensure_storage_lease(sessions, effective_parent_scope, commit_result=commit_res)
+            await persist_isolated_workspace_merge_state(
+                sessions,
+                child_run.id,
+                status="merged",
+                intent_id=claimed_intent_id,
+                scope_key=target_parent_scope_key,
+                parent_run_id=child_run.parent_run_id,
+                checkpoint_id=child_run.checkpoint_id,
+                lease_epoch=int(child_run.lease_epoch or 0),
+                merged_paths=result.committed_paths,
+                conflict_paths=result.conflict_paths,
+                skipped_paths=result.skipped_paths,
+                artifact_ids=result.artifact_ids,
+                declared_output_paths=declared_output_paths or [b.source_path for b in blobs],
+                parent_version=result.parent_version,
+                parent_manifest_sha256=result.parent_manifest_sha256,
+                node_id=commit_node_id,
+                create_lease_scope=effective_parent_scope if result.committed else None,
+                lease_provider=active_manager.backend.backend_name if result.committed else None,
+                committed=result.committed,
+                increment_attempts=False,
+                expected_attempt_token=attempt_token,
+            )
+            return result
         else:
-            result = await _commit_deliverable_blobs_without_persistent_volume(
+            return await _commit_deliverable_blobs_without_persistent_volume(
                 sessions,
                 child_run=child_run,
                 parent_scope=effective_parent_scope,
@@ -1810,32 +2008,11 @@ async def commit_isolated_run_deliverables_to_parent(
                 skipped_paths=skipped_paths,
                 conflict_policy=conflict_policy,
                 expected_parent_base_version=expected_parent_base_version,
+                intent_id=claimed_intent_id,
+                expected_attempt_token=attempt_token,
+                declared_output_paths=declared_output_paths or [b.source_path for b in blobs],
                 settings=active,
             )
-        await persist_isolated_workspace_merge_state(
-            sessions,
-            child_run.id,
-            status="merged",
-            intent_id=claimed_intent_id,
-            scope_key=target_parent_scope_key,
-            parent_run_id=child_run.parent_run_id,
-            checkpoint_id=child_run.checkpoint_id,
-            lease_epoch=int(child_run.lease_epoch or 0),
-            merged_paths=result.committed_paths,
-            conflict_paths=result.conflict_paths,
-            skipped_paths=result.skipped_paths,
-            artifact_ids=result.artifact_ids,
-            declared_output_paths=declared_output_paths or [b.source_path for b in blobs],
-            parent_version=result.parent_version,
-            parent_manifest_sha256=result.parent_manifest_sha256,
-            node_id=commit_node_id,
-            create_lease_scope=effective_parent_scope if (parent_dir is not None and result.committed) else None,
-            lease_provider=active_manager.backend.backend_name if (parent_dir is not None and result.committed) else None,
-            committed=result.committed,
-            increment_attempts=False,
-            expected_attempt_token=attempt_token,
-        )
-        return result
     except Exception as exc:
         failure_status = _classify_merge_failure_status(exc)
         with suppress(Exception):

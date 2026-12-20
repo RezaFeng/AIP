@@ -1011,3 +1011,45 @@ async def bind_terminal_closed_checkpoint(
         return False
     run.checkpoint_id = checkpoint_id
     return True
+
+
+async def collect_descendant_runs(
+    db: AsyncSession,
+    root_run_ids: Sequence[str],
+    *,
+    active_only: bool = False,
+    exclude_ids: Sequence[str] = (),
+) -> list[AgentRun]:
+    """穿透终态中间节点，按 BFS 完整收集给定运行集合的全部未删除后代（单一真相源）。
+
+    取消监督树或诊断聚合均必须先遍历完整后代关系，再按 `active_only` 过滤终态节点，
+    防止 `FAILED/COMPLETED` 中间节点阻断对其下仍处于 `RUNNING/QUEUED` 孙节点的遍历。
+    """
+    frontier = [rid for rid in dict.fromkeys(root_run_ids) if rid]
+    if not frontier:
+        return []
+    seen_ids: set[str] = set(frontier) | {rid for rid in exclude_ids if rid}
+    collected: list[AgentRun] = []
+    while frontier:
+        children = list(
+            (
+                await db.scalars(
+                    select(AgentRun)
+                    .where(
+                        AgentRun.parent_run_id.in_(frontier),
+                        AgentRun.is_deleted == 0,
+                    )
+                    .order_by(AgentRun.create_time.asc(), AgentRun.id.asc())
+                )
+            ).all()
+        )
+        next_frontier: list[str] = []
+        for child in children:
+            if child.id in seen_ids:
+                continue
+            seen_ids.add(child.id)
+            next_frontier.append(child.id)
+            if not active_only or child.state not in TERMINAL_STATES:
+                collected.append(child)
+        frontier = next_frontier
+    return collected

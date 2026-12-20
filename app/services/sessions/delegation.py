@@ -96,6 +96,7 @@ from app.services.runtime.lifecycle import (
     RunConflictError,
     RunNotFoundError,
     SubmissionLookupStatus,
+    collect_descendant_runs,
     create_run,
     get_event_seq,
     lookup_run_by_request_key,
@@ -2192,33 +2193,15 @@ async def _enqueue_background_subagent_inbox(
 
 
 async def _cancel_descendant_subtree(db: AsyncSession, root_run_id: str) -> None:
-    """单个子任务取消时仅递归级联取消其后代子树，不波及兄弟节点、父任务或会话 cancel_epoch。"""
-    frontier = [root_run_id]
-    visited: set[str] = {root_run_id}
-    while frontier:
-        children = list(
-            (
-                await db.scalars(
-                    select(AgentRun).where(
-                        AgentRun.parent_run_id.in_(frontier),
-                        AgentRun.is_deleted == 0,
-                    )
-                )
-            ).all()
-        )
-        next_frontier: list[str] = []
-        for desc in children:
-            if desc.id in visited:
+    """单个子任务取消时仅递归级联取消其后代子树（穿透终态中间节点），不波及兄弟节点、父任务或会话 cancel_epoch。"""
+    descendants = await collect_descendant_runs(db, [root_run_id], active_only=True)
+    for desc in descendants:
+        if desc.state != RunState.CANCEL_REQUESTED:
+            try:
+                updated = await request_cancel_by_system(db, desc.id)
+                queue_run_notification(db, updated.id, terminal=(updated.state in TERMINAL_STATES))
+            except (RunNotFoundError, RunConflictError):
                 continue
-            visited.add(desc.id)
-            next_frontier.append(desc.id)
-            if desc.state not in TERMINAL_STATES and desc.state != RunState.CANCEL_REQUESTED:
-                try:
-                    updated = await request_cancel_by_system(db, desc.id)
-                    queue_run_notification(db, updated.id, terminal=(updated.state in TERMINAL_STATES))
-                except (RunNotFoundError, RunConflictError):
-                    continue
-        frontier = next_frontier
 
 
 async def _notify_waiting_session_parents(db: AsyncSession, child: AgentRun, now: datetime) -> None:

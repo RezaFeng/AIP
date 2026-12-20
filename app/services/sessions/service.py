@@ -76,6 +76,7 @@ from app.services.runtime.contracts import (
 )
 from app.services.runtime.lifecycle import (
     TERMINAL_STATES,
+    collect_descendant_runs,
     drain_run_notifications,
     is_unstarted_queued_run,
     queue_blackboard_revision,
@@ -1429,6 +1430,19 @@ async def cancel_session_supervision_tree(
     )
     expired_inbox_count = int(inbox_res.rowcount or 0)
 
+    session_run_ids = list(
+        (
+            await db.scalars(
+                select(AgentRun.id).where(
+                    or_(
+                        AgentRun.session_id == locked_session.id,
+                        AgentRun.delivery_target_session_id == locked_session.id,
+                    ),
+                    AgentRun.is_deleted == 0,
+                )
+            )
+        ).all()
+    )
     active_runs = list(
         (
             await db.scalars(
@@ -1445,30 +1459,16 @@ async def cancel_session_supervision_tree(
             )
         ).all()
     )
+    if session_run_ids:
+        seen_active_ids = [item.id for item in active_runs]
+        extra_descendants = await collect_descendant_runs(
+            db,
+            session_run_ids,
+            active_only=True,
+            exclude_ids=seen_active_ids,
+        )
+        active_runs.extend(extra_descendants)
     if active_runs:
-        seen_active_ids = {item.id for item in active_runs}
-        frontier = list(seen_active_ids)
-        while frontier:
-            descendants = list(
-                (
-                    await db.scalars(
-                        select(AgentRun)
-                        .where(
-                            AgentRun.parent_run_id.in_(frontier),
-                            AgentRun.is_deleted == 0,
-                            AgentRun.state.not_in(TERMINAL_STATES),
-                        )
-                        .order_by(AgentRun.create_time.asc(), AgentRun.id.asc())
-                    )
-                ).all()
-            )
-            next_frontier: list[str] = []
-            for desc in descendants:
-                if desc.id not in seen_active_ids:
-                    seen_active_ids.add(desc.id)
-                    active_runs.append(desc)
-                    next_frontier.append(desc.id)
-            frontier = next_frontier
         await db.execute(
             update(RunInterrupt)
             .where(
@@ -1565,30 +1565,11 @@ async def cancel_session_supervision_tree_by_id(
                 )
             ) is not None
             if has_other_active_main:
-                descendants: list[AgentRun] = []
-                seen_ids: set[str] = {trigger_run.id}
-                frontier: list[str] = [trigger_run.id]
-                while frontier:
-                    children = list(
-                        (
-                            await db.scalars(
-                                select(AgentRun)
-                                .where(
-                                    AgentRun.parent_run_id.in_(frontier),
-                                    AgentRun.is_deleted == 0,
-                                    AgentRun.state.not_in(TERMINAL_STATES),
-                                )
-                                .order_by(AgentRun.create_time.asc(), AgentRun.id.asc())
-                            )
-                        ).all()
-                    )
-                    next_frontier: list[str] = []
-                    for child in children:
-                        if child.id not in seen_ids:
-                            seen_ids.add(child.id)
-                            descendants.append(child)
-                            next_frontier.append(child.id)
-                    frontier = next_frontier
+                descendants = await collect_descendant_runs(
+                    db,
+                    [trigger_run.id],
+                    active_only=True,
+                )
                 if descendants:
                     now_ts = shanghai_now(naive=True)
                     await db.execute(

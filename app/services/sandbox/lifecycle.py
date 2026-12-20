@@ -68,6 +68,7 @@ from app.services.sandbox.mounts import (
     SandboxSkillMount,
     WorkspaceCommitResult,
     WorkspaceUnrecoverableError,
+    WorkspaceVersionConflictError,
     build_creation_marker,
     current_deployment_id,
     current_sandbox_node_id,
@@ -1251,8 +1252,13 @@ async def commit_workspace_merge_outcome_in_tx(
     skipped_paths: Sequence[str] = (),
     artifact_ids: Sequence[str] = (),
     parent_version: int | None = None,
+    expected_workspace_version: int | None = None,
     manifest_sha256: str | None = None,
     node_id: str | None = None,
+    snapshot_storage_key: str | None = None,
+    snapshot_sha256: str | None = None,
+    snapshot_bytes: int | None = None,
+    hibernate_lease: bool = False,
     committed: bool | None = None,
     declared_output_paths_value: dict[str, Any] | list[str] | None = None,
     increment_attempts: bool = False,
@@ -1264,10 +1270,12 @@ async def commit_workspace_merge_outcome_in_tx(
 
     核心不变量：
     - `(SandboxLease.workspace_version, SandboxLease.workspace_manifest_sha256, SandboxLease.workspace_node_id)`
-      为不可拆分版本元组：仅当 `parent_version > int(lease.workspace_version or 0)` 时原子整体推进，
-      绝不在 `parent_version <= lease.workspace_version` 时改写摘要或节点归属；
+      （及无持久卷场景的 `snapshot_storage_key/sha256/bytes`）为不可拆分版本元组：
+      仅当意图未达 `merged` 且尝试令牌有效且 `parent_version > int(lease.workspace_version or 0)` 时原子整体推进；
+    - 当指定 `expected_workspace_version` 时，若锁内 `lease.workspace_version` 已变化则抛 `WorkspaceVersionConflictError`，
+      严禁用过期基线生成的快照覆盖并发合并结果；
     - 严格按 `intent_id` 或精确 `(child_run_id, checkpoint_id)` 匹配 `WorkspaceMergeIntent`（禁止 `__completed__` 模糊回退）；
-    - `WorkspaceMergeIntent.state == "merged"` 为严格不可逆终态。
+    - `WorkspaceMergeIntent.state == "merged"` 为严格不可逆终态，重复提交零版本递增、零快照覆盖。
     """
     ts = now or shanghai_now(naive=True)
 
@@ -1297,19 +1305,28 @@ async def commit_workspace_merge_outcome_in_tx(
         )
 
     effective_scope_key = scope_key or (intent.target_scope_key if intent is not None else None)
+    already_merged = intent is not None and intent.state == "merged"
     token_rejected = False
-    if intent is not None and intent.state != "merged":
+    if intent is not None and not already_merged:
         if require_attempt_token_match and merge_attempt_token is not None:
             if intent.state != "merging" or intent.merge_attempt_token != merge_attempt_token:
                 token_rejected = True
 
     lease: SandboxLease | None = None
-    if effective_scope_key and not token_rejected:
+    if effective_scope_key and not token_rejected and not already_merged:
         lease = await db.scalar(
             select(SandboxLease)
             .where(SandboxLease.scope_key == effective_scope_key)
             .with_for_update()
         )
+        if expected_workspace_version is not None:
+            locked_version = int(lease.workspace_version or 0) if lease is not None else 0
+            if locked_version != int(expected_workspace_version):
+                raise WorkspaceVersionConflictError(
+                    f"父工作区版本冲突：期望 {expected_workspace_version}，实际 {locked_version}",
+                    expected_version=int(expected_workspace_version),
+                    actual_version=locked_version,
+                )
         if lease is None:
             if create_lease_scope is not None and lease_provider and parent_version is not None and int(parent_version) > 0:
                 lease = SandboxLease(
@@ -1320,6 +1337,9 @@ async def commit_workspace_merge_outcome_in_tx(
                     provider=lease_provider,
                     sandbox_id=None,
                     state=SandboxLeaseState.HIBERNATED,
+                    snapshot_storage_key=snapshot_storage_key,
+                    snapshot_sha256=snapshot_sha256,
+                    snapshot_bytes=int(snapshot_bytes or 0) if snapshot_storage_key else 0,
                     last_active_at=ts,
                     idle_expires_at=None,
                     workspace_version=int(parent_version),
@@ -1344,16 +1364,33 @@ async def commit_workspace_merge_outcome_in_tx(
                 lease.idle_expires_at = None
                 lease.workspace_version = int(parent_version)
                 lease.workspace_manifest_sha256 = str(manifest_sha256) if manifest_sha256 else None
+                if snapshot_storage_key is not None:
+                    lease.snapshot_storage_key = snapshot_storage_key
+                    lease.snapshot_sha256 = snapshot_sha256
+                    lease.snapshot_bytes = int(snapshot_bytes or 0)
                 if node_id is not None:
                     lease.workspace_node_id = node_id
-        elif parent_version is not None and int(parent_version) > int(lease.workspace_version or 0):
-            lease.workspace_version = int(parent_version)
-            lease.workspace_manifest_sha256 = str(manifest_sha256) if manifest_sha256 else None
-            if node_id is not None:
-                lease.workspace_node_id = node_id
-            lease.last_active_at = ts
+        else:
+            if hibernate_lease and lease.state == SandboxLeaseState.ACTIVE and lease.sandbox_id:
+                raise SandboxExecutionError(
+                    RunCallFailure.REMOTE_ERROR,
+                    "合并期间父工作区沙箱已重新激活，请重试合并",
+                )
+            if parent_version is not None and int(parent_version) > int(lease.workspace_version or 0):
+                lease.workspace_version = int(parent_version)
+                lease.workspace_manifest_sha256 = str(manifest_sha256) if manifest_sha256 else None
+                if snapshot_storage_key is not None:
+                    lease.snapshot_storage_key = snapshot_storage_key
+                    lease.snapshot_sha256 = snapshot_sha256
+                    lease.snapshot_bytes = int(snapshot_bytes or 0)
+                if hibernate_lease:
+                    lease.state = SandboxLeaseState.HIBERNATED
+                    lease.sandbox_id = None
+                if node_id is not None:
+                    lease.workspace_node_id = node_id
+                lease.last_active_at = ts
 
-    if intent is not None and intent.state != "merged" and not token_rejected:
+    if intent is not None and not already_merged and not token_rejected:
         if parent_run_id is not None:
             intent.parent_run_id = str(parent_run_id)
         if lease_epoch is not None:

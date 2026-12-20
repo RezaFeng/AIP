@@ -613,10 +613,14 @@ def _format_compact_oversized_event_block(
     payload_override: Mapping[str, Any] | None = None,
     overflow_artifact_id_override: str | None = None,
     has_overflow_override: bool = False,
-) -> str:
-    """当首条事件自身超出单次运行输入字符或 Token 预算时，生成携带完整落盘产物引用的紧凑信封块并严格压入双预算上限。"""
-    eff_max_chars = max(32, int(max_block_chars))
-    eff_max_tokens = max(24, int(max_block_tokens)) if max_block_tokens is not None and max_block_tokens > 0 else None
+) -> str | None:
+    """当首条事件自身超出单次运行输入字符或 Token 预算时，生成携带完整落盘产物引用的紧凑信封块并严格压入双预算上限。
+
+    正确性不变量：绝不截断 `artifact_id=<id>` 引用指针；若可用预算连最小完整引用指针都无法容纳，
+    返回 None 交由调用方保持事件 pending 延迟投递，严禁向模型发送无引用的残缺标题并确认消费。
+    """
+    eff_max_chars = max(0, int(max_block_chars))
+    eff_max_tokens = max(0, int(max_block_tokens)) if max_block_tokens is not None else None
 
     def _fits(candidate: str) -> bool:
         if len(candidate) > eff_max_chars:
@@ -625,37 +629,52 @@ def _format_compact_oversized_event_block(
             return False
         return True
 
-    def _shrink_to_limits(text: str) -> str:
-        cur = text[:eff_max_chars]
-        if eff_max_tokens is None:
-            return cur
-        while cur and estimate_tokens(cur) > eff_max_tokens:
-            excess_ratio = eff_max_tokens / max(1, estimate_tokens(cur))
-            next_len = min(len(cur) - 1, max(1, int(len(cur) * excess_ratio * 0.90)))
-            cur = cur[:next_len]
-        return cur
-
+    payload = payload_override if payload_override is not None else (ev.payload if isinstance(ev.payload, dict) else {})
     overflow_line: str | None = None
+    primary_pointer_id: str | None = None
+    primary_pointer_name: str | None = None
     eff_overflow_id = (
         overflow_artifact_id_override
         if has_overflow_override
         else getattr(ev, "overflow_artifact_id", None)
     )
     if overflow_ref is not None and overflow_ref.get("artifact_id"):
-        o_id = str(overflow_ref["artifact_id"])
-        o_name = str(overflow_ref.get("filename") or f"inbox-event-{ev.id[:12]}.md")
-        overflow_line = f"完整事件载荷已无损落盘：{o_name}（artifact_id={o_id}，可通过 /input/{o_name} 或产物读取接口查阅全文）"
+        o_id = str(overflow_ref["artifact_id"]).strip()
+        o_name = str(overflow_ref.get("filename") or f"inbox-event-{ev.id[:12]}.md").strip()
+        if o_id:
+            primary_pointer_id = o_id
+            primary_pointer_name = o_name
+            overflow_line = f"完整事件载荷已无损落盘：{o_name}（artifact_id={o_id}，可通过 /input/{o_name} 或产物读取接口查阅全文）"
     elif eff_overflow_id:
-        o_id = str(eff_overflow_id)
+        o_id = str(eff_overflow_id).strip()
         o_name = f"inbox-event-{ev.id[:12]}.md"
-        overflow_line = f"完整事件载荷已无损落盘：{o_name}（artifact_id={o_id}，可通过 /input/{o_name} 或产物读取接口查阅全文）"
+        if o_id:
+            primary_pointer_id = o_id
+            primary_pointer_name = o_name
+            overflow_line = f"完整事件载荷已无损落盘：{o_name}（artifact_id={o_id}，可通过 /input/{o_name} 或产物读取接口查阅全文）"
+
+    full_art_id = str(payload.get("full_output_artifact_id") or "").strip()
+    full_art_name = str(payload.get("full_output_filename") or "").strip()
+    if primary_pointer_id is None and full_art_id:
+        primary_pointer_id = full_art_id
+        primary_pointer_name = full_art_name or f"subagent-{full_art_id[:12]}.md"
+
+    verified_pointer_ids: list[str] = []
+    for candidate_id in (primary_pointer_id, full_art_id):
+        if candidate_id and candidate_id not in verified_pointer_ids:
+            verified_pointer_ids.append(candidate_id)
+
+    def _has_intact_pointer(candidate: str) -> bool:
+        return bool(verified_pointer_ids) and any(f"artifact_id={pid}" in candidate for pid in verified_pointer_ids)
 
     if overflow_line is None:
         without_raw = _format_inbox_event_block(index, ev, include_raw_json=False, payload_override=payload_override)
         if _fits(without_raw):
             return without_raw
 
-    payload = payload_override if payload_override is not None else (ev.payload if isinstance(ev.payload, dict) else {})
+    if not verified_pointer_ids:
+        return None
+
     summary_lines = format_inbox_event_summary(ev, payload_override=payload_override).splitlines()
     header = summary_lines[0] if summary_lines else f"[外部事件信号:{ev.source_kind}]"
     pointer_lines = [
@@ -668,12 +687,40 @@ def _format_compact_oversized_event_block(
 
     base_parts = [f"{index}. {header}", *pointer_lines]
     base_text = "\n".join(base_parts)
-    if not _fits(base_text):
-        # 优先保证 artifact_id 引用指针不被截断
-        compact_header = f"{index}. {header[:96]}"
-        min_parts = [compact_header, *(pointer_lines[:2])]
-        min_text = "\n".join(min_parts)
-        return _shrink_to_limits(min_text)
+    if not (_fits(base_text) and _has_intact_pointer(base_text)):
+        assert primary_pointer_id is not None
+        short_pointer = (
+            f"artifact_id={primary_pointer_id}（/input/{primary_pointer_name}）"
+            if primary_pointer_name
+            else f"artifact_id={primary_pointer_id}"
+        )
+        minimal_candidates = [
+            f"{index}. [{ev.source_kind}] {primary_pointer_name} (artifact_id={primary_pointer_id})"
+            if primary_pointer_name
+            else f"{index}. [{ev.source_kind}] artifact_id={primary_pointer_id}",
+            f"{index}. [{ev.source_kind}] {short_pointer}",
+            f"{index}. [{ev.source_kind}] artifact_id={primary_pointer_id}",
+            f"{index}. artifact_id={primary_pointer_id}",
+        ]
+        # 优先在完整主引用指针不被截断的前提下尽量保留标题前缀
+        primary_line = pointer_lines[0] if pointer_lines else short_pointer
+        lo_h, hi_h = 0, min(len(header), eff_max_chars)
+        best_with_header: str | None = None
+        while lo_h <= hi_h:
+            mid_h = (lo_h + hi_h) // 2
+            cand_hdr = f"{index}. {header[:mid_h]}" if mid_h > 0 else f"{index}. [{ev.source_kind}]"
+            cand_txt = f"{cand_hdr}\n{primary_line}"
+            if _fits(cand_txt) and _has_intact_pointer(cand_txt):
+                best_with_header = cand_txt
+                lo_h = mid_h + 1
+            else:
+                hi_h = mid_h - 1
+        if best_with_header is not None:
+            return best_with_header
+        for cand in minimal_candidates:
+            if _fits(cand) and _has_intact_pointer(cand):
+                return cand
+        return None
 
     answer = str(
         payload.get("answer")
@@ -707,7 +754,7 @@ def _format_compact_oversized_event_block(
             run_id=src_id,
         )
         cand = "\n".join([f"{index}. {header}", f"{prefix}{wrapped_compacted}", *pointer_lines])
-        if _fits(cand):
+        if _fits(cand) and _has_intact_pointer(cand):
             best = cand
             lo = mid + 1
         else:
@@ -770,9 +817,9 @@ def pack_inbox_wakeup_events(
             break
 
         if not selected and (exceeds_tokens or exceeds_chars):
-            max_first_block_chars = max(32, char_limit - header_base_len)
+            max_first_block_chars = max(0, char_limit - header_base_len)
             max_first_block_tokens = (
-                max(24, token_limit - header_overhead - 8)
+                max(0, token_limit - header_overhead - 8)
                 if token_limit is not None
                 else None
             )
@@ -796,6 +843,9 @@ def pack_inbox_wakeup_events(
                 overflow_artifact_id_override=overflow_override_val,
                 has_overflow_override=has_overflow_override,
             )
+            if block is None:
+                deferred.extend(events[idx:])
+                break
             selected.append(ev)
             selected_blocks.append(block)
             if idx + 1 < len(events):
@@ -1141,14 +1191,21 @@ async def prepare_inbox_events_for_delivery(
             deferred_events.extend(events[idx:])
             break
 
-        # 队首单条事件超预算：若剩余窗口连紧凑引用信封都装不下，先暂缓等待窗口腾出空间
+        # 队首单条事件超预算：按真实可用预算验证最小完整引用指针（artifact_id=<id>）是否放得下，绝不使用固定魔法阈值截断指针
         avail_tokens = (
             max(0, token_limit - used_tokens - per_item_overhead_tokens)
             if token_limit is not None
             else None
         )
-        avail_chars = max(32, char_limit - used_chars - 16)
-        if avail_tokens is not None and avail_tokens < 48:
+        avail_chars = max(0, char_limit - used_chars - 16)
+        existing_full_art_id = str(sanitized_payload.get("full_output_artifact_id") or "").strip()
+        existing_full_name = str(sanitized_payload.get("full_output_filename") or "").strip()
+        min_pointer_probe_id = existing_full_art_id or verified_overflow or ("0" * 36)
+        min_pointer_probe = f"{item_pos}. artifact_id={min_pointer_probe_id}"
+        if (
+            len(min_pointer_probe) > avail_chars
+            or (avail_tokens is not None and estimate_tokens(min_pointer_probe) > avail_tokens)
+        ):
             deferred_events.extend(events[idx:])
             break
 
@@ -1159,8 +1216,6 @@ async def prepare_inbox_events_for_delivery(
             payload_override=sanitized_payload,
         )
         overflow_ref: dict[str, Any] | None = None
-        existing_full_art_id = str(sanitized_payload.get("full_output_artifact_id") or "").strip()
-        existing_full_name = str(sanitized_payload.get("full_output_filename") or "").strip()
         if existing_full_art_id and not verified_overflow:
             overflow_ref = {
                 "artifact_id": existing_full_art_id,
@@ -1293,7 +1348,7 @@ async def prepare_inbox_events_for_delivery(
                 break
 
         compact_token_cap = (
-            min(avail_tokens, max(160, min(420, avail_tokens // 2)))
+            min(avail_tokens, max(min(avail_tokens, 160), min(420, avail_tokens // 2)))
             if avail_tokens is not None
             else 420
         )
@@ -1308,6 +1363,19 @@ async def prepare_inbox_events_for_delivery(
             overflow_artifact_id_override=verified_overflow,
             has_overflow_override=True,
         )
+        authorized_pointer_ids = tuple(
+            pid
+            for pid in (
+                str(overflow_ref["artifact_id"]).strip() if overflow_ref and overflow_ref.get("artifact_id") else "",
+                str(verified_overflow).strip() if verified_overflow else "",
+                existing_full_art_id,
+            )
+            if pid
+        )
+        if compact_block is None or not any(f"artifact_id={pid}" in compact_block for pid in authorized_pointer_ids):
+            # 未能证明模型将获得完整正文或完整已授权引用，严格保持 pending 延迟投递且不确认消费
+            deferred_events.extend(events[idx:])
+            break
         compact_summary = compact_block
         numbering_prefix = f"{item_pos}. "
         if not include_raw_json and compact_summary.startswith(numbering_prefix):

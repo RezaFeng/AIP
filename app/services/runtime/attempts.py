@@ -17,7 +17,11 @@ from sqlalchemy import Text, and_, case, cast, event, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql import ColumnElement, Select
 
-from app.core.concurrency import DEFAULT_ROOT_MAX_TOTAL_ACTIONS, RootUsageBudgetTracker
+from app.core.concurrency import (
+    DEFAULT_ROOT_MAX_TOTAL_ACTIONS,
+    UNKNOWN_OPS_STORAGE_TIERED_V1,
+    RootUsageBudgetTracker,
+)
 from app.core.enums.run import (
     InterruptKind,
     RunEventType,
@@ -1450,19 +1454,99 @@ async def _try_rehydrate_spilled_unknown_op(
     )
 
 
-async def _load_spilled_unknown_ops_for_runs(
+def _escape_like_prefix(prefix: str) -> str:
+    return prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+async def _collect_missing_cold_unknown_ops(
+    db: AsyncSession,
+    *,
+    root: AgentRun,
+    tracker: RootUsageBudgetTracker,
+    exclude_op_ids: Sequence[str] = (),
+) -> list[tuple[str, dict[str, Any]]]:
+    """收集遗留扁平账本中尚未持久化至冷审计表（yp_audit_event）的 UNKNOWN 模型调用明细（只读，幂等）。"""
+    if not tracker.needs_unknown_cold_backfill or not tracker.unknown_model_ops:
+        return []
+    excluded = set(exclude_op_ids)
+    expected_prefix = f"{root.id}:"
+    escaped_prefix = _escape_like_prefix(expected_prefix)
+    rows = (
+        await db.execute(
+            select(AuditEvent.resource_id, AuditEvent.details)
+            .where(
+                AuditEvent.tenant_id == int(root.tenant_id),
+                AuditEvent.action == ROOT_BUDGET_OP_UNKNOWN_AUDIT_ACTION,
+                AuditEvent.resource_type == ROOT_BUDGET_OP_AUDIT_RESOURCE_TYPE,
+                AuditEvent.resource_id.like(f"{escaped_prefix}%", escape="\\"),
+                AuditEvent.is_deleted == 0,
+            )
+            .order_by(AuditEvent.id.asc())
+        )
+    ).all()
+    active_cold_ops: set[str] = set()
+    for resource_id, details in rows:
+        if not isinstance(resource_id, str) or not resource_id.startswith(expected_prefix):
+            continue
+        if not isinstance(details, Mapping):
+            continue
+        stored_root_id = details.get("root_run_id")
+        if isinstance(stored_root_id, str) and stored_root_id and stored_root_id != root.id:
+            continue
+        raw_op = details.get("op_id")
+        if not isinstance(raw_op, str) or not raw_op:
+            continue
+        if details.get("active") is False:
+            active_cold_ops.discard(raw_op)
+        else:
+            active_cold_ops.add(raw_op)
+    missing: list[tuple[str, dict[str, Any]]] = []
+    for op_id, item in tracker.unknown_model_ops.items():
+        if op_id in excluded or op_id in active_cold_ops or not isinstance(item, dict):
+            continue
+        missing.append((op_id, dict(item)))
+    return missing
+
+
+def _emit_cold_unknown_backfill_audits(
+    db: AsyncSession,
+    *,
+    root: AgentRun,
+    missing_ops: Sequence[tuple[str, dict[str, Any]]],
+) -> None:
+    """在根账本权威写事务内补写缺失的冷 UNKNOWN 审计明细。"""
+    for op_id, item in missing_ops:
+        _record_root_budget_op_unknown_audit(
+            db,
+            root=root,
+            run_id=item.get("run_id"),
+            op_id=op_id,
+            calls=int(item.get("calls") or 0),
+            reserved_tokens=int(item.get("reserved_tokens") or 0),
+            role=item.get("role"),
+            disposition=str(item.get("disposition") or "stream_interrupted_unknown"),
+            updated_at=item.get("updated_at"),
+            active=True,
+        )
+
+
+async def load_active_spilled_unknown_model_ops(
     db: AsyncSession,
     *,
     tenant_id: int,
     root_id: str,
-    run_ids: Sequence[str],
-    exclude_hot_op_ids: set[str],
     tracker: RootUsageBudgetTracker,
+    exclude_hot_op_ids: set[str] | None = None,
+    filter_run_ids: set[str] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """子树转交时从 yp_audit_event 检索归属被转交运行集合的活跃冷 UNKNOWN 模型调用明细。"""
-    run_id_set = {str(rid).strip() for rid in run_ids if str(rid).strip()}
-    if not run_id_set or tracker.spilled_unknown_model_ops_count <= 0:
+    """统一冷明细查询入口（SSOT）：从 yp_audit_event 检索尚未结清/核销的活跃冷 UNKNOWN 模型调用明细。"""
+    if tracker.spilled_unknown_model_ops_count <= 0:
         return {}
+    if filter_run_ids is not None and not filter_run_ids:
+        return {}
+    excluded_hot = exclude_hot_op_ids if exclude_hot_op_ids is not None else set(tracker.unknown_model_ops)
+    expected_prefix = f"{root_id}:"
+    escaped_prefix = _escape_like_prefix(expected_prefix)
     rows = (
         await db.execute(
             select(AuditEvent.id, AuditEvent.resource_id, AuditEvent.subject_hash, AuditEvent.details)
@@ -1470,13 +1554,12 @@ async def _load_spilled_unknown_ops_for_runs(
                 AuditEvent.tenant_id == int(tenant_id),
                 AuditEvent.action == ROOT_BUDGET_OP_UNKNOWN_AUDIT_ACTION,
                 AuditEvent.resource_type == ROOT_BUDGET_OP_AUDIT_RESOURCE_TYPE,
-                AuditEvent.resource_id.like(f"{root_id}:%"),
+                AuditEvent.resource_id.like(f"{escaped_prefix}%", escape="\\"),
                 AuditEvent.is_deleted == 0,
             )
             .order_by(AuditEvent.id.asc())
         )
     ).all()
-    expected_prefix = f"{root_id}:"
     latest_by_op: dict[str, tuple[str, str | None, dict[str, Any]]] = {}
     for _ev_id, resource_id, subject_hash, details in rows:
         if not isinstance(resource_id, str) or not resource_id.startswith(expected_prefix):
@@ -1493,17 +1576,15 @@ async def _load_spilled_unknown_ops_for_runs(
             latest_by_op.pop(raw_op, None)
             continue
         raw_owner = details.get("run_id")
-        owner = RootUsageBudgetTracker._model_op_belongs_to_runs(
-            raw_op,
-            str(raw_owner) if isinstance(raw_owner, str) and raw_owner else None,
-            run_id_set,
-        )
-        if owner is None:
-            continue
+        owner_str = str(raw_owner) if isinstance(raw_owner, str) and raw_owner else None
+        if filter_run_ids is not None:
+            owner_str = RootUsageBudgetTracker._model_op_belongs_to_runs(raw_op, owner_str, filter_run_ids)
+            if owner_str is None:
+                continue
         entry: dict[str, Any] = {
             "calls": max(0, int(details.get("calls") or 0)),
             "reserved_tokens": max(0, int(details.get("reserved_tokens") or 0)),
-            "run_id": owner,
+            "run_id": owner_str,
             "role": str(details.get("role") or "primary").strip() or "primary",
             "disposition": str(details.get("disposition") or "stream_interrupted_unknown").strip()
             or "stream_interrupted_unknown",
@@ -1515,19 +1596,19 @@ async def _load_spilled_unknown_ops_for_runs(
     candidates: dict[str, tuple[str, str | None, dict[str, Any]]] = {
         op_id: item
         for op_id, item in latest_by_op.items()
-        if op_id not in exclude_hot_op_ids
+        if op_id not in excluded_hot
         and not (tracker.is_model_calls_settled(op_id) and tracker.is_model_tokens_settled(op_id))
     }
     if not candidates:
         return {}
     cand_res_ids = list({item[0] for item in candidates.values() if item[0]})
-    settled_hashes: set[str] = set()
-    settled_res_without_hash: set[str] = set()
+    settled_domains_by_hash: dict[str, set[str]] = {}
+    settled_domains_by_res: dict[str, set[str]] = {}
     for start in range(0, len(cand_res_ids), 200):
         batch = cand_res_ids[start : start + 200]
         settled_rows = (
             await db.execute(
-                select(AuditEvent.resource_id, AuditEvent.subject_hash).where(
+                select(AuditEvent.resource_id, AuditEvent.subject_hash, AuditEvent.details).where(
                     AuditEvent.tenant_id == int(tenant_id),
                     AuditEvent.action == ROOT_BUDGET_OP_AUDIT_ACTION,
                     AuditEvent.resource_type == ROOT_BUDGET_OP_AUDIT_RESOURCE_TYPE,
@@ -1536,18 +1617,47 @@ async def _load_spilled_unknown_ops_for_runs(
                 )
             )
         ).all()
-        for res_id, subj_hash in settled_rows:
+        for res_id, subj_hash, details in settled_rows:
+            row_domains: set[str] = set()
+            if isinstance(details, Mapping):
+                raw_domains = details.get("domains")
+                if isinstance(raw_domains, list) and raw_domains:
+                    row_domains.update(str(dom) for dom in raw_domains if isinstance(dom, str) and dom)
+            if not row_domains:
+                row_domains.update(("mc", "mt"))
             if subj_hash:
-                settled_hashes.add(str(subj_hash))
+                settled_domains_by_hash.setdefault(str(subj_hash), set()).update(row_domains)
             elif res_id:
-                settled_res_without_hash.add(str(res_id))
+                settled_domains_by_res.setdefault(str(res_id), set()).update(row_domains)
     active_spilled: dict[str, dict[str, Any]] = {}
     for op_id, (res_id, subj_hash, entry) in candidates.items():
         op_sha = subj_hash or hashlib.sha256(op_id.encode("utf-8")).hexdigest()
-        if op_sha in settled_hashes or res_id in settled_res_without_hash:
+        closed = settled_domains_by_hash.get(op_sha, set()) | settled_domains_by_res.get(res_id, set())
+        if "mc" in closed and "mt" in closed:
             continue
         active_spilled[op_id] = entry
     return active_spilled
+
+
+async def _load_spilled_unknown_ops_for_runs(
+    db: AsyncSession,
+    *,
+    tenant_id: int,
+    root_id: str,
+    run_ids: Sequence[str],
+    exclude_hot_op_ids: set[str],
+    tracker: RootUsageBudgetTracker,
+) -> dict[str, dict[str, Any]]:
+    """子树转交时从 yp_audit_event 检索归属被转交运行集合的活跃冷 UNKNOWN 模型调用明细。"""
+    run_id_set = {str(rid).strip() for rid in run_ids if str(rid).strip()}
+    return await load_active_spilled_unknown_model_ops(
+        db,
+        tenant_id=tenant_id,
+        root_id=root_id,
+        tracker=tracker,
+        exclude_hot_op_ids=exclude_hot_op_ids,
+        filter_run_ids=run_id_set,
+    )
 
 
 def _record_root_budget_op_unknown_audit(
@@ -1751,7 +1861,13 @@ async def reserve_root_model_call(
             )
             if not ok:
                 return False, reason, tracker
+            missing_cold = await _collect_missing_cold_unknown_ops(db, root=root, tracker=tracker)
+            if tracker.needs_unknown_cold_backfill:
+                tracker.mark_unknown_ops_storage_tiered()
             if await _cas_update_sqlite_root_budget(db, root, prev_text=prev_text, new_state=tracker.to_dict()):
+                if missing_cold:
+                    _emit_cold_unknown_backfill_audits(db, root=root, missing_ops=missing_cold)
+                    await db.flush()
                 return True, None, tracker
         raise RunConflictError("根任务模型预算并发竞争冲突，请重试")
 
@@ -1820,6 +1936,10 @@ async def reserve_root_model_call(
         max_pending_unknown_model_ops=eff_max_pending_unknown,
     )
     if ok:
+        if tracker.needs_unknown_cold_backfill:
+            missing_cold = await _collect_missing_cold_unknown_ops(db, root=root, tracker=tracker)
+            _emit_cold_unknown_backfill_audits(db, root=root, missing_ops=missing_cold)
+            tracker.mark_unknown_ops_storage_tiered()
         root.root_budget_state = tracker.to_dict()
         await db.flush()
     return ok, reason, tracker
@@ -1900,7 +2020,12 @@ async def settle_root_model_usage(
             )
             if not receipt["changed"]:
                 return tracker
+            missing_cold = await _collect_missing_cold_unknown_ops(db, root=root, tracker=tracker)
+            if tracker.needs_unknown_cold_backfill:
+                tracker.mark_unknown_ops_storage_tiered()
             if await _cas_update_sqlite_root_budget(db, root, prev_text=prev_text, new_state=tracker.to_dict()):
+                if missing_cold:
+                    _emit_cold_unknown_backfill_audits(db, root=root, missing_ops=missing_cold)
                 if receipt["closed_domains"]:
                     _record_root_budget_op_audit(
                         db,
@@ -1913,6 +2038,7 @@ async def settle_root_model_usage(
                         model_calls=receipt["settled_calls_delta"],
                         total_tokens=receipt["settled_tokens_delta"],
                     )
+                if missing_cold or receipt["closed_domains"]:
                     await db.flush()
                 return tracker
         raise RunConflictError("根任务模型预算结算并发竞争冲突，请重试")
@@ -1972,6 +2098,10 @@ async def settle_root_model_usage(
     )
     if not receipt["changed"]:
         return tracker
+    if tracker.needs_unknown_cold_backfill:
+        missing_cold = await _collect_missing_cold_unknown_ops(db, root=root, tracker=tracker)
+        _emit_cold_unknown_backfill_audits(db, root=root, missing_ops=missing_cold)
+        tracker.mark_unknown_ops_storage_tiered()
     root.root_budget_state = tracker.to_dict()
     if receipt["closed_domains"]:
         _record_root_budget_op_audit(
@@ -2048,9 +2178,20 @@ async def mark_root_model_call_unknown(
                 role=role,
                 disposition=disposition,
             )
-            final_entry = tracker.unknown_model_ops.get(op_id)
+            raw_final = tracker.unknown_model_ops.get(op_id)
+            final_entry = dict(raw_final) if isinstance(raw_final, dict) else None
+            missing_cold = await _collect_missing_cold_unknown_ops(
+                db,
+                root=root,
+                tracker=tracker,
+                exclude_op_ids=(op_id,),
+            )
+            if tracker.needs_unknown_cold_backfill:
+                tracker.mark_unknown_ops_storage_tiered()
             if await _cas_update_sqlite_root_budget(db, root, prev_text=prev_text, new_state=tracker.to_dict()):
-                if isinstance(final_entry, dict):
+                if missing_cold:
+                    _emit_cold_unknown_backfill_audits(db, root=root, missing_ops=missing_cold)
+                if final_entry is not None:
                     _record_root_budget_op_unknown_audit(
                         db,
                         root=root,
@@ -2062,6 +2203,7 @@ async def mark_root_model_call_unknown(
                         disposition=str(final_entry.get("disposition") or disposition),
                         updated_at=final_entry.get("updated_at"),
                     )
+                if missing_cold or final_entry is not None:
                     await db.flush()
                 return tracker
         raise RunConflictError("根任务模型未知态落盘并发竞争冲突，请重试")
@@ -2102,9 +2244,19 @@ async def mark_root_model_call_unknown(
         role=role,
         disposition=disposition,
     )
-    final_entry = tracker.unknown_model_ops.get(op_id)
+    raw_final = tracker.unknown_model_ops.get(op_id)
+    final_entry = dict(raw_final) if isinstance(raw_final, dict) else None
+    if tracker.needs_unknown_cold_backfill:
+        missing_cold = await _collect_missing_cold_unknown_ops(
+            db,
+            root=root,
+            tracker=tracker,
+            exclude_op_ids=(op_id,),
+        )
+        _emit_cold_unknown_backfill_audits(db, root=root, missing_ops=missing_cold)
+        tracker.mark_unknown_ops_storage_tiered()
     root.root_budget_state = tracker.to_dict()
-    if isinstance(final_entry, dict):
+    if final_entry is not None:
         _record_root_budget_op_unknown_audit(
             db,
             root=root,
@@ -2163,7 +2315,12 @@ async def write_off_root_unknown_model_call(
             )
             if receipt is None:
                 return False, tracker
+            missing_cold = await _collect_missing_cold_unknown_ops(db, root=root, tracker=tracker)
+            if tracker.needs_unknown_cold_backfill:
+                tracker.mark_unknown_ops_storage_tiered()
             if await _cas_update_sqlite_root_budget(db, root, prev_text=prev_text, new_state=tracker.to_dict()):
+                if missing_cold:
+                    _emit_cold_unknown_backfill_audits(db, root=root, missing_ops=missing_cold)
                 _record_root_budget_op_audit(
                     db,
                     root=root,
@@ -2205,6 +2362,10 @@ async def write_off_root_unknown_model_call(
     )
     if receipt is None:
         return False, tracker
+    if tracker.needs_unknown_cold_backfill:
+        missing_cold = await _collect_missing_cold_unknown_ops(db, root=root, tracker=tracker)
+        _emit_cold_unknown_backfill_audits(db, root=root, missing_ops=missing_cold)
+        tracker.mark_unknown_ops_storage_tiered()
     root.root_budget_state = tracker.to_dict()
     _record_root_budget_op_audit(
         db,
@@ -2467,6 +2628,19 @@ async def transfer_root_budget_reservations(
             )
         old_tracker.remove_transferred_reservations(bundle)
         new_tracker.apply_transferred_reservations(bundle)
+        if old_tracker.needs_unknown_cold_backfill:
+            missing_old = await _collect_missing_cold_unknown_ops(db, root=old_root, tracker=old_tracker)
+            _emit_cold_unknown_backfill_audits(db, root=old_root, missing_ops=missing_old)
+            old_tracker.mark_unknown_ops_storage_tiered()
+        if new_tracker.needs_unknown_cold_backfill:
+            missing_new = await _collect_missing_cold_unknown_ops(
+                db,
+                root=new_root,
+                tracker=new_tracker,
+                exclude_op_ids=tuple(all_transferred_unknown),
+            )
+            _emit_cold_unknown_backfill_audits(db, root=new_root, missing_ops=missing_new)
+            new_tracker.mark_unknown_ops_storage_tiered()
         old_root.root_budget_state = old_tracker.to_dict()
         new_root.root_budget_state = new_tracker.to_dict()
         for op_id, item in all_transferred_unknown.items():
@@ -2502,6 +2676,10 @@ async def transfer_root_budget_reservations(
         return bundle
 
     old_tracker.remove_transferred_reservations(bundle)
+    if old_tracker.needs_unknown_cold_backfill:
+        missing_old = await _collect_missing_cold_unknown_ops(db, root=old_root, tracker=old_tracker)
+        _emit_cold_unknown_backfill_audits(db, root=old_root, missing_ops=missing_old)
+        old_tracker.mark_unknown_ops_storage_tiered()
     old_root.root_budget_state = old_tracker.to_dict()
     for op_id, item in all_transferred_unknown.items():
         if not isinstance(item, dict):
@@ -2520,6 +2698,88 @@ async def transfer_root_budget_reservations(
         )
     await db.flush()
     return bundle
+
+
+async def migrate_legacy_root_budget_unknown_ops(
+    db: AsyncSession,
+    *,
+    run_id: str,
+) -> int:
+    """将遗留扁平账本（含早期无 unknown_ops_storage 标记的 v4 账本）幂等回填至冷审计表并切入 tiered_v1。"""
+    if _is_sqlite_session(db):
+        for _ in range(8):
+            root_id = await resolve_root_run_id(db, run_id)
+            loaded = await _load_sqlite_root_with_text(db, root_id)
+            if loaded is None:
+                return 0
+            root, prev_text, raw_dict = loaded
+            tracker = RootUsageBudgetTracker.from_dict(raw_dict, default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS)
+            if not tracker.needs_unknown_cold_backfill:
+                return 0
+            missing_cold = await _collect_missing_cold_unknown_ops(db, root=root, tracker=tracker)
+            tracker.mark_unknown_ops_storage_tiered()
+            if await _cas_update_sqlite_root_budget(db, root, prev_text=prev_text, new_state=tracker.to_dict()):
+                if missing_cold:
+                    _emit_cold_unknown_backfill_audits(db, root=root, missing_ops=missing_cold)
+                    await db.flush()
+                return len(missing_cold)
+        raise RunConflictError("根任务历史账本冷明细迁移并发竞争冲突，请重试")
+
+    root, _current = await _lock_run_and_verified_root(db, run_id=run_id)
+    if root is None:
+        return 0
+    tracker = RootUsageBudgetTracker.from_dict(root.root_budget_state, default_max_total_actions=DEFAULT_ROOT_MAX_TOTAL_ACTIONS)
+    if not tracker.needs_unknown_cold_backfill:
+        return 0
+    missing_cold = await _collect_missing_cold_unknown_ops(db, root=root, tracker=tracker)
+    _emit_cold_unknown_backfill_audits(db, root=root, missing_ops=missing_cold)
+    tracker.mark_unknown_ops_storage_tiered()
+    root.root_budget_state = tracker.to_dict()
+    await db.flush()
+    return len(missing_cold)
+
+
+async def inspect_root_budget_ledger_migration_status(
+    db: AsyncSession,
+    *,
+    tenant_id: int | None = None,
+) -> dict[str, Any]:
+    """只读盘点存量非终态根运行账本的升级与回退安全性（阻断 v3/v4 混写与不安全回滚）。"""
+    conds = [
+        AgentRun.is_deleted == 0,
+        AgentRun.root_budget_state.is_not(None),
+        AgentRun.state.not_in(TERMINAL_STATES),
+    ]
+    if tenant_id is not None:
+        conds.append(AgentRun.tenant_id == int(tenant_id))
+    rows = (await db.execute(select(AgentRun.id, AgentRun.root_budget_state).where(*conds))).all()
+    legacy_v_lt_4_ids: list[str] = []
+    legacy_inline_unknown_ids: list[str] = []
+    active_gap_range_ids: list[str] = []
+    for run_id, raw in rows:
+        if not isinstance(raw, Mapping):
+            continue
+        ver = int(raw.get("v") or 1)
+        if ver < 4:
+            legacy_v_lt_4_ids.append(str(run_id))
+        raw_unk = raw.get("unknown_model_ops")
+        if raw.get("unknown_ops_storage") != UNKNOWN_OPS_STORAGE_TIERED_V1 and isinstance(raw_unk, Mapping) and raw_unk:
+            legacy_inline_unknown_ids.append(str(run_id))
+        raw_gaps = raw.get("settled_stream_gap_ranges")
+        if isinstance(raw_gaps, Mapping) and raw_gaps:
+            active_gap_range_ids.append(str(run_id))
+    return {
+        "scanned_active_runs": len(rows),
+        "legacy_v_lt_4_count": len(legacy_v_lt_4_ids),
+        "legacy_v_lt_4_run_ids": legacy_v_lt_4_ids,
+        "legacy_inline_unknown_count": len(legacy_inline_unknown_ids),
+        "legacy_inline_unknown_run_ids": legacy_inline_unknown_ids,
+        "active_gap_range_count": len(active_gap_range_ids),
+        "active_gap_range_run_ids": active_gap_range_ids,
+        "concurrent_v3_v4_writers_allowed": False,
+        "cutover_migration_complete": (not legacy_v_lt_4_ids and not legacy_inline_unknown_ids),
+        "rollback_to_v3_safe": not active_gap_range_ids,
+    }
 
 
 # ---------------------------------------------------------------------------

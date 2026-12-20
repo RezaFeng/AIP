@@ -31,9 +31,11 @@ from app.services.auth.authorization import (
     resolve_live_artifact_publish_policy,
     resolve_run_policy_facts,
 )
+from app.services.runtime.attempts import load_active_spilled_unknown_model_ops
 from app.services.runtime.contracts import evaluate_run_access
 from app.services.runtime.lifecycle import (
     TERMINAL_STATES,
+    collect_descendant_runs,
     get_event_seq,
     get_event_seqs,
 )
@@ -394,7 +396,43 @@ _OPS_AUDIT_SENSITIVE_MARKERS = (
     "privatekey",
     "accesskey",
 )
-_OPS_AUDIT_SAFE_TOKEN_KEYS = frozenset({"nextpagetoken", "pagetoken", "paginationtoken"})
+_OPS_AUDIT_SAFE_TOKEN_KEYS = frozenset(
+    {
+        "nextpagetoken",
+        "pagetoken",
+        "paginationtoken",
+        "totaltokens",
+        "inputtokens",
+        "outputtokens",
+        "prompttokens",
+        "completiontokens",
+        "cachedtokens",
+        "reasoningtokens",
+        "reservedtokens",
+        "settledtokens",
+        "settledtotaltokens",
+        "unknowntokens",
+        "unknownmodeltokens",
+        "spilledunknownmodeltokens",
+        "writtenofftokens",
+        "writtenofftotaltokens",
+        "remainingtokens",
+        "maxtotaltokens",
+        "maxoutputtokens",
+        "estimatedinputtokens",
+        "estimatedtokens",
+        "tokencount",
+        "prompttokencount",
+        "completiontokencount",
+        "totaltokencount",
+        "inputtokencount",
+        "outputtokencount",
+        "cachedtokencount",
+    }
+)
+_MODEL_OP_ID_EPOCH_TOKEN_RE = re.compile(r"^(model:[^:]+:[^:]+:\d+:)([^:]+)(:\d+)$")
+_MODEL_OP_ID_SIMPLE_TOKEN_RE = re.compile(r"^(model:[^:]+:[^:]+:)([^:]+)(:\d+)$")
+_USAGE_OP_ID_EPOCH_TOKEN_RE = re.compile(r"^(usage:[^:]+:\d+:)([^:]+)(:[^:]+)$")
 
 _NON_REPEATABLE_RECOVERIES = frozenset({RecoveryPolicy.MANUAL.value, "irreversible"})
 _NON_REPEATABLE_STATES = frozenset(
@@ -425,52 +463,41 @@ def _is_sensitive_ops_audit_key(key: str) -> bool:
         return False
     if any(marker in norm for marker in _OPS_AUDIT_SENSITIVE_MARKERS):
         return True
-    if norm in _OPS_AUDIT_SAFE_TOKEN_KEYS or "tokens" in norm or norm.endswith("tokencount"):
+    if norm in _OPS_AUDIT_SAFE_TOKEN_KEYS:
         return False
     return "token" in norm
+
+
+def _redact_model_op_id(value: str) -> str:
+    """脱敏操作身份（model:/usage:）中嵌入的执行租约令牌片段，保留角色/运行 ID/序号用于排查。"""
+    for pattern in (_MODEL_OP_ID_EPOCH_TOKEN_RE, _MODEL_OP_ID_SIMPLE_TOKEN_RE, _USAGE_OP_ID_EPOCH_TOKEN_RE):
+        if pattern.match(value):
+            return pattern.sub(rf"\1{_OPS_AUDIT_REDACT_PLACEHOLDER}\3", value, count=1)
+    return value
 
 
 def _redact_ops_audit_details(value: Any, *, _depth: int = 0) -> Any:
     if _depth > 32:
         return _OPS_AUDIT_REDACT_PLACEHOLDER
     if isinstance(value, Mapping):
-        return {
-            str(k): _OPS_AUDIT_REDACT_PLACEHOLDER
-            if _is_sensitive_ops_audit_key(str(k))
-            else _redact_ops_audit_details(v, _depth=_depth + 1)
-            for k, v in value.items()
-        }
+        redacted: dict[str, Any] = {}
+        for k, v in value.items():
+            key_str = str(k)
+            if _is_sensitive_ops_audit_key(key_str):
+                redacted[key_str] = _OPS_AUDIT_REDACT_PLACEHOLDER
+            elif _OPS_AUDIT_KEY_NORM_RE.sub("", key_str.lower()) == "opid" and isinstance(v, str):
+                redacted[key_str] = _redact_model_op_id(v)
+            else:
+                redacted[key_str] = _redact_ops_audit_details(v, _depth=_depth + 1)
+        return redacted
     if isinstance(value, (list, tuple)):
         return [_redact_ops_audit_details(item, _depth=_depth + 1) for item in value]
     return value
 
 
 async def _collect_subtree_runs(db: AsyncSession, root_run: AgentRun) -> list[AgentRun]:
-    """按广度优先收集以 root_run 为根的全部未删除运行记录（仅读数据库）。"""
-    collected: list[AgentRun] = [root_run]
-    seen: set[str] = {root_run.id}
-    frontier: list[str] = [root_run.id]
-    while frontier:
-        children = list(
-            (
-                await db.scalars(
-                    select(AgentRun)
-                    .where(
-                        AgentRun.parent_run_id.in_(frontier),
-                        AgentRun.is_deleted == 0,
-                    )
-                    .order_by(AgentRun.create_time.asc(), AgentRun.id.asc())
-                )
-            ).all()
-        )
-        next_frontier: list[str] = []
-        for child in children:
-            if child.id not in seen:
-                seen.add(child.id)
-                collected.append(child)
-                next_frontier.append(child.id)
-        frontier = next_frontier
-    return collected
+    """按广度优先收集以 root_run 为根的全部未删除运行记录（复用统一后代遍历入口）。"""
+    return [root_run, *(await collect_descendant_runs(db, [root_run.id], active_only=False))]
 
 
 async def load_run_ops_diagnostics(
@@ -596,7 +623,31 @@ async def load_run_ops_diagnostics(
         for act in all_actions
         if act.state == ToolActionState.UNKNOWN.value
     ]
-    unknown_model_calls = list(tracker.unknown_model_ops_audit_view) if tracker is not None else []
+    unknown_model_calls: list[dict[str, Any]] = []
+    if tracker is not None:
+        hot_unknown_view = list(tracker.unknown_model_ops_audit_view)
+        if tracker.spilled_unknown_model_ops_count > 0:
+            cold_unknown_map = await load_active_spilled_unknown_model_ops(
+                db,
+                tenant_id=int(root_run.tenant_id),
+                root_id=root_run.id,
+                tracker=tracker,
+                exclude_hot_op_ids=set(tracker.unknown_model_ops),
+            )
+            for op_id, item in cold_unknown_map.items():
+                unknown_model_calls.append(
+                    {
+                        "op_id": str(op_id),
+                        "calls": max(0, int(item.get("calls") or 0)),
+                        "reserved_tokens": max(0, int(item.get("reserved_tokens") or 0)),
+                        "role": str(item.get("role") or "primary"),
+                        "disposition": str(item.get("disposition") or "stream_interrupted_unknown"),
+                        "run_id": item.get("run_id"),
+                        "updated_at": item.get("updated_at"),
+                        "storage_tier": "cold",
+                    }
+                )
+        unknown_model_calls.extend(hot_unknown_view)
     unknown_operations = {
         "tool_actions": unknown_tool_actions,
         "model_calls": unknown_model_calls,

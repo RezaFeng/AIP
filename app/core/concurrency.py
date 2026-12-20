@@ -1083,6 +1083,8 @@ CAPACITY_LOCK_ORDER_SPEC: dict[str, dict[str, str]] = {
 #        AND state NOT IN ('completed','failed','cancelled','timed_out')` 为 `0`) 后，
 #      可退出过渡期 list 编码水位线与 v1/v2/v3 兼容读取分支。
 ROOT_BUDGET_LEDGER_VERSION = 4
+UNKNOWN_OPS_STORAGE_LEGACY_INLINE = "legacy_inline"
+UNKNOWN_OPS_STORAGE_TIERED_V1 = "tiered_v1"
 DEFAULT_ROOT_MAX_TOTAL_ACTIONS = 200
 MAX_RECENT_SETTLED_OPS = 512
 MAX_SETTLED_STREAM_WATERMARKS = 64
@@ -1369,6 +1371,7 @@ class RootUsageBudgetTracker:
     reserved_tokens_by_op: dict[str, int] = field(default_factory=dict)
     max_pending_unknown_model_ops: int | None = None
     unknown_model_ops: dict[str, dict[str, Any]] = field(default_factory=dict)
+    unknown_ops_storage: str = UNKNOWN_OPS_STORAGE_TIERED_V1
     spilled_unknown_model_ops_count: int = 0
     spilled_unknown_model_calls: int = 0
     spilled_unknown_model_tokens: int = 0
@@ -1790,8 +1793,20 @@ class RootUsageBudgetTracker:
         self.unknown_pending_by_action.pop(action_id, None)
         self.action_run_ids.pop(action_id, None)
 
+    @property
+    def needs_unknown_cold_backfill(self) -> bool:
+        """历史扁平账本（含早期无 unknown_ops_storage 标记的 v4 账本）在冷明细回填完成前严禁溢出丢弃身份。"""
+        return self.unknown_ops_storage != UNKNOWN_OPS_STORAGE_TIERED_V1
+
+    def mark_unknown_ops_storage_tiered(self) -> int:
+        """仅在权威写事务已完成冷明细表幂等回填后调用，切入 tiered_v1 并执行热集合封顶溢出。"""
+        self.unknown_ops_storage = UNKNOWN_OPS_STORAGE_TIERED_V1
+        return self._spill_overflow_unknown_model_ops()
+
     def _spill_overflow_unknown_model_ops(self) -> int:
         """将超出 MAX_HOT_UNKNOWN_MODEL_OPS(64) 的最旧热 UNKNOWN 条目溢入 O(1) 冷标量聚合（绝不转为 settled）。"""
+        if self.unknown_ops_storage != UNKNOWN_OPS_STORAGE_TIERED_V1:
+            return 0
         spilled = 0
         while len(self.unknown_model_ops) > MAX_HOT_UNKNOWN_MODEL_OPS:
             oldest_op_id = next(iter(self.unknown_model_ops))
@@ -2539,6 +2554,8 @@ class RootUsageBudgetTracker:
             "compacted_settled_ops_count": int(self.compacted_settled_ops_count),
             "evicted_settled_ops_count": int(self.evicted_settled_ops_count),
         }
+        if self.unknown_ops_storage == UNKNOWN_OPS_STORAGE_TIERED_V1:
+            payload["unknown_ops_storage"] = UNKNOWN_OPS_STORAGE_TIERED_V1
         if stream_gap_ranges:
             payload["settled_stream_gap_ranges"] = stream_gap_ranges
         if self.spilled_unknown_model_ops_count > 0:
@@ -2701,6 +2718,11 @@ class RootUsageBudgetTracker:
                 if isinstance(item.get("run_id"), str) and item["run_id"]:
                     entry["run_id"] = str(item["run_id"])
                 unknown_model_ops[op_id] = entry
+        raw_storage = raw.get("unknown_ops_storage")
+        if raw_storage == UNKNOWN_OPS_STORAGE_TIERED_V1 or not unknown_model_ops:
+            unknown_ops_storage = UNKNOWN_OPS_STORAGE_TIERED_V1
+        else:
+            unknown_ops_storage = UNKNOWN_OPS_STORAGE_LEGACY_INLINE
         spilled_unknown_ops_count = max(0, int(raw.get("spilled_unknown_model_ops_count") or 0))
         spilled_unknown_calls = max(0, int(raw.get("spilled_unknown_model_calls") or 0))
         spilled_unknown_tokens = max(0, int(raw.get("spilled_unknown_model_tokens") or 0))
@@ -2878,6 +2900,7 @@ class RootUsageBudgetTracker:
             reserved_tokens_by_op=res_tokens,
             max_pending_unknown_model_ops=max_pending_unknown_model_ops,
             unknown_model_ops=unknown_model_ops,
+            unknown_ops_storage=unknown_ops_storage,
             spilled_unknown_model_ops_count=spilled_unknown_ops_count,
             spilled_unknown_model_calls=spilled_unknown_calls,
             spilled_unknown_model_tokens=spilled_unknown_tokens,
