@@ -398,24 +398,20 @@ async def _export_and_verify_workspace_for_rebuild(
         else:
             archive_sha, archive_size, archive_manifest = "", 0, {}
 
-        if not source_manifest and not expected_static_manifest_sha256 and archive_manifest:
-            expected_manifest = archive_manifest
-        else:
-            if archive_manifest != source_manifest:
-                missing = sorted(set(source_manifest) - set(archive_manifest))
-                extra = sorted(set(archive_manifest) - set(source_manifest))
-                mismatched = sorted(
-                    p
-                    for p in (set(source_manifest) & set(archive_manifest))
-                    if archive_manifest[p] != source_manifest[p]
-                )
-                raise WorkspaceUnrecoverableError(
-                    f"安全重建导出归档清单与原工作区清单不一致（已保留原实例以防数据丢失）："
-                    f"缺失={missing[:5]}，多余={extra[:5]}，摘要失配={mismatched[:5]}"
-                )
-            expected_manifest = source_manifest
+        if archive_manifest != source_manifest:
+            missing = sorted(set(source_manifest) - set(archive_manifest))
+            extra = sorted(set(archive_manifest) - set(source_manifest))
+            mismatched = sorted(
+                p
+                for p in (set(source_manifest) & set(archive_manifest))
+                if archive_manifest[p] != source_manifest[p]
+            )
+            raise WorkspaceUnrecoverableError(
+                f"安全重建导出归档清单与原工作区清单不一致（已保留原实例以防数据丢失）："
+                f"缺失={missing[:5]}，多余={extra[:5]}，摘要失配={mismatched[:5]}"
+            )
 
-        if not expected_manifest:
+        if not source_manifest:
             if tmp_file is not None:
                 with suppress(OSError):
                     await asyncio.to_thread(tmp_file.unlink, True)
@@ -427,7 +423,7 @@ async def _export_and_verify_workspace_for_rebuild(
             archive_bytes=None if tmp_file is not None else archive_bytes,
             archive_sha256=archive_sha,
             archive_size=archive_size,
-            file_manifest=expected_manifest,
+            file_manifest=source_manifest,
         )
     except WorkspaceUnrecoverableError:
         if tmp_file is not None:
@@ -1333,7 +1329,12 @@ async def commit_workspace_merge_outcome_in_tx(
                 db.add(lease)
                 await db.flush()
         elif lease.state == SandboxLeaseState.DESTROYED:
-            if create_lease_scope is not None and lease_provider and parent_version is not None and int(parent_version) > 0:
+            if (
+                create_lease_scope is not None
+                and lease_provider
+                and parent_version is not None
+                and int(parent_version) > int(lease.workspace_version or 0)
+            ):
                 lease.provider = lease_provider
                 lease.sandbox_id = None
                 lease.state = SandboxLeaseState.HIBERNATED

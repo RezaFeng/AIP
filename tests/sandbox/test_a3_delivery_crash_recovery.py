@@ -68,6 +68,7 @@ from app.services.sandbox.mounts import (
     BackendCapabilities,
     MountPlan,
     ProvisioningIdentity,
+    SandboxFileEntry,
     WorkspaceUnrecoverableError,
     build_safe_tar_gz,
 )
@@ -671,16 +672,20 @@ async def test_a3_03_missing_parent_volume_blob_unavailable_and_rebuild_import_f
             self.workspace_dir = inst.ws_dir
 
         async def list_entries(self, root: Any = "workspace") -> list[Any]:
-            del root
+            if root == "workspace" and not self._inst.fail_import:
+                return [SandboxFileEntry(path="keep.txt", byte_size=len(b"must-survive"))]
             return []
 
         async def stat_entry(self, root: Any, rel_path: str) -> Any:
-            del root, rel_path
+            if root == "workspace" and not self._inst.fail_import and rel_path == "keep.txt":
+                return (False, len(b"must-survive"))
             return None
 
         async def read_bytes(self, rel_path: str, *, root: Any = "workspace", max_bytes: int | None = None) -> bytes:
-            del rel_path, root, max_bytes
-            return b""
+            del max_bytes
+            if root == "workspace" and not self._inst.fail_import and rel_path == "keep.txt":
+                return b"must-survive"
+            raise FileNotFoundError(rel_path)
 
         async def copy_file_to_local(self, rel_path: str, dest: Path, *, root: Any = "workspace", max_bytes: int | None = None) -> int:
             del rel_path, dest, root, max_bytes

@@ -33,7 +33,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.model import ModelCapability
-from app.core.enums.tool import BuiltinCapability
+from app.core.enums.tool import BuiltinCapability, SandboxLeaseState
 from app.core.settings import AppSettings, ArtifactStorageSettings, CodeSandboxSettings
 from app.core.tenant import tenant_scope
 from app.models.agent import AgentConfig
@@ -984,6 +984,33 @@ async def test_issue42_05_delayed_v3_wal_recovery_against_v4_lease_preserves_ind
                 )
                 assert strict_check is not None
                 assert strict_check.state == MERGE_INTENT_STATE_PENDING
+
+            # 3) DESTROYED 租约在 v4 时也不允许被低版本 v3 合并回退版本/摘要
+            async with sessions.begin() as db:
+                lease_d = await db.scalar(
+                    select(SandboxLease).where(SandboxLease.scope_key == parent_be._scope.scope_key)
+                )
+                assert lease_d is not None
+                lease_d.state = SandboxLeaseState.DESTROYED
+            async with sessions.begin() as db:
+                await commit_workspace_merge_outcome_in_tx(
+                    db,
+                    scope_key=parent_be._scope.scope_key,
+                    parent_version=3,
+                    manifest_sha256=v3_hash,
+                    node_id="node-v3",
+                    create_lease_scope=parent_be._scope,
+                    lease_provider=backend.backend_name,
+                    committed=True,
+                )
+            async with sessions() as db:
+                lease_d_after = await db.scalar(
+                    select(SandboxLease).where(SandboxLease.scope_key == parent_be._scope.scope_key)
+                )
+                assert lease_d_after is not None
+                assert lease_d_after.state == SandboxLeaseState.DESTROYED
+                assert int(lease_d_after.workspace_version or 0) == 4
+                assert lease_d_after.workspace_manifest_sha256 == v4_hash
     finally:
         await manager.aclose()
         await engine.dispose()

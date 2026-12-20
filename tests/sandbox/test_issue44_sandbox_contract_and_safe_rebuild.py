@@ -942,8 +942,24 @@ async def test_issue44_05_partial_valid_tar_missing_nested_file_and_extra_file_o
                 assert lease.sandbox_id == old_inst.instance_id
                 assert lease.snapshot_storage_key is None
 
-            # 2) 导入新实例后出现意外多余文件 -> M_dst != M_src 立即中止、销毁半成品新实例且保留原实例
+            # 2) list_entries 返回空列表但 export_snapshot_tar 返回非空归档 -> 无法独立核验 M_src == M_arc，必须 fail-closed 保留原实例
             old_inst.storage.drop_export_paths = set()
+            orig_list_entries = old_inst.storage.list_entries
+
+            async def _empty_list_entries(root: Any = "workspace") -> list[Any]:
+                del root
+                return []
+
+            old_inst.storage.list_entries = _empty_list_entries  # type: ignore[method-assign]
+            with pytest.raises(WorkspaceUnrecoverableError, match="已保留原实例"):
+                await mgr.acquire_for_run(sessions, run, tight_settings, hydrate=False)
+            old_inst.storage.list_entries = orig_list_entries  # type: ignore[method-assign]
+
+            assert old_inst.destroyed is False
+            assert old_inst.destroy_calls == 0
+            assert len(be.provisioned) == 1
+
+            # 3) 导入新实例后出现意外多余文件 -> M_dst != M_src 立即中止、销毁半成品新实例且保留原实例
             be.next_extra_files_after_import = {"unexpected/rogue.txt": b"extra-junk"}
             with pytest.raises(WorkspaceUnrecoverableError, match="多余"):
                 await mgr.acquire_for_run(sessions, run, tight_settings, hydrate=False)
