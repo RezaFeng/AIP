@@ -1,13 +1,4 @@
-import {
-  ArrowUpRight,
-  BellRing,
-  Check,
-  Copy,
-  FileText,
-  Layers,
-  MessageSquare,
-  Sparkles,
-} from 'lucide-react';
+import { ArrowUpRight, BellRing, FileText, Layers, MessageSquare, Sparkles } from 'lucide-react';
 import { useState } from 'react';
 import { toast } from 'sonner';
 import type {
@@ -18,13 +9,11 @@ import type {
   BlackboardTopicDigest,
   FileRef,
 } from '@/api/chat';
+import { CopyActionButton } from '@/components/CopyActionButton';
 import { EmptyState } from '@/components/EmptyState';
 import { SegmentedControl, type SegmentedOption } from '@/components/SegmentedControl';
 import { Badge } from '@/components/ui/badge';
-import { Button } from '@/components/ui/button';
-import { useCopyState } from '@/hooks/useCopyState';
 import { cn } from '@/lib/utils';
-import { copyText } from '@/utils/clipboard';
 import { formatBytes, formatTime } from '@/utils/format';
 import { fileRefOf } from './reply';
 import { TONE_BADGE_CLASS, TONE_DOT_CLASS, type SubagentTone } from './subagentStatus';
@@ -629,38 +618,21 @@ function BlackboardSections({
 }
 
 function BlackboardRawPromptView({ rawPrompt }: { rawPrompt: string }) {
-  const { copied, runCopy } = useCopyState(3000);
-
-  const handleCopy = () => {
-    if (!rawPrompt) return;
-    void runCopy(
-      () => copyText(rawPrompt),
-      () => {
-        toast.success('已复制 Agent 黑板原文');
-      },
-    );
-  };
-
   return (
     <div className="flex flex-col gap-2">
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)]/60 px-3 py-2 text-xs">
         <span className="min-w-0 flex-1 leading-relaxed text-[var(--nw-type-accent)]">
           以下为后端由同一份黑板快照渲染、实际注入给 AI员工运行上下文的 Markdown 原文
         </span>
-        <Button
-          type="button"
+        <CopyActionButton
+          text={rawPrompt}
+          buttonText="复制原文"
+          copiedText="已复制"
           variant="outline"
           size="xs"
-          onClick={handleCopy}
+          onCopied={() => toast.success('已复制 Agent 黑板原文')}
           className="shrink-0 bg-card text-foreground"
-        >
-          {copied ? (
-            <Check className="size-3 text-[var(--nw-success)]" />
-          ) : (
-            <Copy className="size-3" />
-          )}
-          <span>{copied ? '已复制' : '复制原文'}</span>
-        </Button>
+        />
       </div>
 
       <div className="rounded-xl border border-border bg-card p-3">

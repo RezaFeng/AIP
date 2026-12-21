@@ -1,4 +1,4 @@
-import { Check, Copy, Maximize2, X } from 'lucide-react';
+import { Maximize2, X } from 'lucide-react';
 import { useContext, useRef, useState, type ComponentPropsWithoutRef, type RefObject } from 'react';
 import { toast } from 'sonner';
 import {
@@ -12,6 +12,7 @@ import {
   type ExtraProps,
   type StreamdownContextType,
 } from 'streamdown';
+import { CopyStateIcon } from '@/components/CopyActionButton';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogClose, DialogContent, DialogTitle } from '@/components/ui/dialog';
 import {
@@ -102,11 +103,7 @@ function TableCopyMenu({
             />
           }
         >
-          {copied ? (
-            <Check className="size-3.5 text-[var(--nw-success)]" />
-          ) : (
-            <Copy className="size-3.5" />
-          )}
+          <CopyStateIcon copied={copied} />
         </TooltipTrigger>
         <TooltipContent>{copied ? '已复制' : '复制表格'}</TooltipContent>
       </Tooltip>

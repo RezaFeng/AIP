@@ -2,12 +2,13 @@ import { useState } from 'react';
 import { Navigate, useNavigate, useParams } from 'react-router';
 import { EmptyState } from '@/components/EmptyState';
 import { PageHeader, PageShell } from '@/components/PageShell';
+import { Tabs, TabsContent } from '@/components/ui/tabs';
 import { AgentsTab } from './agents/AgentsTab';
 import { ConnectorsTab } from './connectors/ConnectorsTab';
-import { ExtensionsTabBar, extensionTabs } from './ExtensionsLayout';
+import { ExtensionsTabBar, extensionTabs, type ExtensionTab } from './ExtensionsLayout';
 import { SkillsTab } from './skills/SkillsTab';
 
-/** 拓展·技能：工作台模板 / AI员工 / 技能 / 连接器；页头与标签栏常驻挂载以保留下划线滑移动效。 */
+/** 拓展·技能：工作台模板 / AI员工 / 技能 / 连接器；页头与标签栏常驻挂载以保留下划线滑移动效与面板切换过渡。 */
 export function ExtensionsPage() {
   const { tab } = useParams();
   const navigate = useNavigate();
@@ -22,16 +23,33 @@ export function ExtensionsPage() {
         description={active.description}
         actions={<div ref={setActionsHost} className="flex items-center gap-2" />}
       />
-      <ExtensionsTabBar tab={active.key} onChange={(next) => navigate(`/extensions/${next}`)} />
-      {active.key === 'connectors' ? (
-        <ConnectorsTab actionsHost={actionsHost} />
-      ) : active.key === 'skills' ? (
-        <SkillsTab actionsHost={actionsHost} />
-      ) : active.key === 'agents' ? (
-        <AgentsTab actionsHost={actionsHost} />
-      ) : (
-        <EmptyState description={`${active.label} · 开发中`} />
-      )}
+      <Tabs
+        value={active.key}
+        onValueChange={(next) => navigate(`/extensions/${next as ExtensionTab}`)}
+        className="gap-5"
+      >
+        <ExtensionsTabBar />
+        <TabsContent value="connectors">
+          <div className="flex flex-col gap-5">
+            <ConnectorsTab actionsHost={active.key === 'connectors' ? actionsHost : null} />
+          </div>
+        </TabsContent>
+        <TabsContent value="skills">
+          <div className="flex flex-col gap-5">
+            <SkillsTab actionsHost={active.key === 'skills' ? actionsHost : null} />
+          </div>
+        </TabsContent>
+        <TabsContent value="agents">
+          <div className="flex flex-col gap-5">
+            <AgentsTab actionsHost={active.key === 'agents' ? actionsHost : null} />
+          </div>
+        </TabsContent>
+        <TabsContent value="templates">
+          <div className="flex flex-col gap-5">
+            <EmptyState description="工作台模板 · 开发中" />
+          </div>
+        </TabsContent>
+      </Tabs>
     </PageShell>
   );
 }

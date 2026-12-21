@@ -1,4 +1,9 @@
-import { ReducedMotionConfig, useShouldReduceMotion } from '@animate-ui/react/utils/motion';
+import {
+  ReducedMotionConfig,
+  spring,
+  useShouldReduceMotion,
+  useTempoTransition,
+} from '@animate-ui/react/utils/motion';
 import { motion } from 'motion/react';
 import type { KeyboardEvent, ReactNode } from 'react';
 import { PageFilters } from '@/components/PageShell';
@@ -8,7 +13,7 @@ import { SegmentedControl } from '@/components/SegmentedControl';
 import { Button } from '@/components/ui/button';
 import { Select, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Skeleton } from '@/components/ui/skeleton';
-import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { usePagination } from '@/hooks/usePagination';
 
 export const extensionTabs = [
@@ -24,24 +29,16 @@ export const extensionTabs = [
 
 export type ExtensionTab = (typeof extensionTabs)[number]['key'];
 
-/** 拓展·技能顶部资源类型切换栏：保持常驻挂载，使激活下划线可顺滑移动。 */
-export function ExtensionsTabBar({
-  tab,
-  onChange,
-}: {
-  tab: ExtensionTab;
-  onChange: (next: ExtensionTab) => void;
-}) {
+/** 拓展·技能顶部资源类型切换栏：需置于外层 Tabs 内，保持常驻挂载以使激活下划线可顺滑移动。 */
+export function ExtensionsTabBar() {
   return (
-    <Tabs value={tab} onValueChange={(key) => onChange(key as ExtensionTab)}>
-      <TabsList variant="line" className="overflow-x-auto">
-        {extensionTabs.map(({ key, label }) => (
-          <TabsTrigger key={key} value={key}>
-            {label}
-          </TabsTrigger>
-        ))}
-      </TabsList>
-    </Tabs>
+    <TabsList variant="line" className="overflow-x-auto">
+      {extensionTabs.map(({ key, label }) => (
+        <TabsTrigger key={key} value={key}>
+          {label}
+        </TabsTrigger>
+      ))}
+    </TabsList>
   );
 }
 
@@ -179,6 +176,7 @@ export function ResourceCard({
 
 function ClickableCard({ onOpen, children }: { onOpen: () => void; children: ReactNode }) {
   const reduce = useShouldReduceMotion();
+  const pressTransition = useTempoTransition(spring.press);
 
   const onKeyDown = (e: KeyboardEvent<HTMLElement>) => {
     if (e.target !== e.currentTarget) return;
@@ -194,8 +192,10 @@ function ClickableCard({ onOpen, children }: { onOpen: () => void; children: Rea
       tabIndex={0}
       onClick={onOpen}
       onKeyDown={onKeyDown}
+      whileHover={reduce ? undefined : { y: -2 }}
       whileTap={reduce ? undefined : { scale: 0.99 }}
-      className="flex min-w-0 cursor-pointer flex-col gap-3 rounded-xl border border-border bg-card p-4 transition-[transform,border-color,box-shadow] duration-150 outline-none hover:-translate-y-0.5 hover:border-[var(--nw-primary-border)] hover:shadow-[var(--nw-card-hover-shadow)] focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50"
+      transition={pressTransition}
+      className="flex min-w-0 cursor-pointer flex-col gap-3 rounded-xl border border-border bg-card p-4 transition-[border-color,box-shadow] duration-150 outline-none hover:border-[var(--nw-primary-border)] hover:shadow-[var(--nw-card-hover-shadow)] focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50"
     >
       {children}
     </motion.article>
