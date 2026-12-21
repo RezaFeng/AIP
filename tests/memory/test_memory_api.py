@@ -12,7 +12,8 @@ from app.core.enums.memory import MemoryItemOrigin, MemoryItemState, MemoryKind,
 from app.core.tenant import tenant_scope
 from app.models.agent import AgentConfig
 from app.models.memory import MemoryItem
-from app.services.memory.service import EvidenceRef, MemoryWriteCommand, ScopeKey, get_or_create_scope, write_memory
+from app.services.memory.policy import write_memory
+from app.services.memory.store_pg import EvidenceRef, MemoryWriteCommand, ScopeKey, get_or_create_scope
 from tests.memory.support import PROJECT_1, SPACE_1, memory_api_client, memory_test_env
 from tests.support.v2 import TestUserSpec, v2_test_env
 

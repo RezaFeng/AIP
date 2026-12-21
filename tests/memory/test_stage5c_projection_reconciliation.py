@@ -21,7 +21,7 @@ from app.schemas.memory import MemoryForgetIn, MemoryReviewIn, MemoryReviseIn
 from app.services.memory.jobs import claim_memory_index_job, execute_memory_index_job
 from app.services.memory.policy import write_memory
 from app.services.memory.protocols import EmbeddingBatch, ScopedSearchQuery, ScoredMemoryCandidate
-from app.services.memory.recall import RecallCoordinator
+from app.services.memory.recall import recall_in_scopes
 from app.services.memory.service import (
     MemoryActor,
     forget_memory_item,
@@ -99,7 +99,7 @@ async def test_single_table_lexical_sync_on_write_revise_review_and_clear_on_for
                 scope_id = int(scope.id)
 
         # 未跑任何后台任务前，词法检索已 100% 强一致命中
-        rec_now, _ = await RecallCoordinator(m.deps).recall_in_scopes(1, {scope_id: scope}, "回归验证", budget_tokens=500)
+        rec_now, _ = await recall_in_scopes(m.deps, 1, {scope_id: scope}, "回归验证", budget_tokens=500)
         assert [i.item_id for i in rec_now.items] == [item_id]
 
         # 后台回填向量
@@ -147,7 +147,7 @@ async def test_single_table_lexical_sync_on_write_revise_review_and_clear_on_for
                 assert row is not None and row.state == MemoryItemState.FORGOTTEN.value
                 assert row.search_text == ""
                 assert row.embedding is None and row.embedding_key is None and row.embedding_dim is None and row.embedding_revision is None
-        rec_after, _ = await RecallCoordinator(m.deps).recall_in_scopes(1, {scope_id: scope}, "灰度演练", budget_tokens=500)
+        rec_after, _ = await recall_in_scopes(m.deps, 1, {scope_id: scope}, "灰度演练", budget_tokens=500)
         assert rec_after.items == ()
 
         # 待审建议审核通过 -> 同事务写入 search_text；驳回 -> 清空 search_text
@@ -337,13 +337,12 @@ async def test_online_recall_constant_sql_and_index_outage_fallback(tmp_path: Pa
 
         event.listen(sync_engine, "before_cursor_execute", _count_sql)
         try:
-            coord = RecallCoordinator(m.deps)
             sql_counts.append(0)
-            await coord.recall_in_scopes(1, {int(small_scope.id): small_scope}, "small", budget_tokens=500)
+            await recall_in_scopes(m.deps, 1, {int(small_scope.id): small_scope}, "small", budget_tokens=500)
             small_sql = sql_counts[-1]
 
             sql_counts.append(0)
-            await coord.recall_in_scopes(1, {int(large_scope.id): large_scope}, "large", budget_tokens=500)
+            await recall_in_scopes(m.deps, 1, {int(large_scope.id): large_scope}, "large", budget_tokens=500)
             large_sql = sql_counts[-1]
         finally:
             event.remove(sync_engine, "before_cursor_execute", _count_sql)
@@ -366,7 +365,8 @@ async def test_online_recall_constant_sql_and_index_outage_fallback(tmp_path: Pa
             model_resolver=m.deps.model_resolver,
             settings=m.deps.settings,
         )
-        res_outage, _ = await RecallCoordinator(broken_deps).recall_in_scopes(
+        res_outage, _ = await recall_in_scopes(
+            broken_deps,
             2,
             {int(t2_scope.id): t2_scope},
             "tenant2",

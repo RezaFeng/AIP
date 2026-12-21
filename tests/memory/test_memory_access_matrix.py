@@ -11,18 +11,12 @@ import pytest
 from app.core.enums.memory import MemoryItemState, MemoryScopeKind, ProjectMemoryMode
 from app.core.tenant import tenant_scope
 from app.schemas.memory import MemoryScopeTargetIn, MemorySettingsUpdateIn
-from app.services.memory.service import (
-    MemoryActor,
-    MemoryRunContext,
-    ScopeKey,
-    derive_delegated_access,
-    drain_memory_jobs,
-    plan_root_access,
-    recall_budget_tokens,
-    recall_for_run,
-    update_memory_settings,
-    MemoryRuntimeSettings,
-)
+from app.services.memory.jobs import drain_memory_jobs
+from app.services.memory.policy import MemoryRunContext, derive_delegated_access, plan_root_access
+from app.services.memory.protocols import MemoryRuntimeSettings
+from app.services.memory.recall import recall_budget_tokens, recall_for_run
+from app.services.memory.service import MemoryActor, update_memory_settings
+from app.services.memory.store_pg import ScopeKey
 from tests.memory.support import OWNER, PEER, PROJECT_1, PROJECT_2, SPACE_1, memory_test_env
 
 U = OWNER
