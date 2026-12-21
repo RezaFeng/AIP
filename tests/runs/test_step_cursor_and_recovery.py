@@ -658,6 +658,7 @@ async def test_failed_step_cas_skips_finally_usage_flush_and_cumulative_request_
 @pytest.mark.anyio
 async def test_prior_history_loads_only_committed_or_seed_snapshot_never_uncommitted(tmp_path: Path) -> None:
     """load_latest_thread_snapshot 支持按 node_names 过滤，避免误读非 seed/completed 中间快照。"""
+    from app.models.session import AgentSession
     from app.services.runtime.steps import load_latest_thread_snapshot
 
     engine = create_test_sqlite_engine(tmp_path / "committed-only.db")
@@ -665,9 +666,11 @@ async def test_prior_history_loads_only_committed_or_seed_snapshot_never_uncommi
     try:
         async with sessions.begin() as db:
             db.add(Admin(id=1, username="u-hist", password="x", role=UserRole.USER, status=1, is_deleted=0))
+            db.add(AgentSession(id="s-uncommitted", owner_id=1, thread_id="t-uncommitted", title="未提交隔离"))
             r1 = await create_run(
                 db,
                 1,
+                session_id="s-uncommitted",
                 thread_id="t-uncommitted",
                 agent_system_prompt="sys",
                 agent_max_output_tokens=1024,

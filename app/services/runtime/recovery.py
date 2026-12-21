@@ -3,16 +3,21 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping
+from contextlib import suppress
+from typing import Any
 
-from pydantic_ai.messages import ModelRequest, ModelResponse, ToolReturnPart, UserPromptPart
+from pydantic_ai import ToolDenied
+from pydantic_ai.messages import ModelRequest, ModelResponse, ToolCallPart, ToolReturnPart, UserPromptPart
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums.run import RunState, ToolActionState, ToolFailureDisposition
+from app.core.enums.run import InterruptKind, RunState, ToolActionState, ToolFailureDisposition
 from app.core.enums.tool import RecoveryPolicy, ToolEffect
 from app.core.settings import WorkerSettings
 from app.models.run import AgentRun, RunInterrupt, RunStepSnapshot, RunToolAction
+from app.services.auth.approvals import canonicalize_tool_arguments
 from app.services.harness.context import sanitize_messages_for_model
 from app.services.harness.state import HarnessState, strip_unclosed_trailing_tool_calls
 from app.services.runtime.attempts import (
@@ -26,9 +31,16 @@ from app.services.runtime.attempts import (
     transition_run_state,
     verify_orphan_takeover_authority,
 )
-from app.services.runtime.contracts import CursorPhase, RunConflictError, StepCursor, UnsupportedCursorVersionError
+from app.services.runtime.contracts import (
+    CursorPhase,
+    RunConflictError,
+    RunSourceRecord,
+    StepCursor,
+    UnsupportedCursorVersionError,
+    iter_run_source_extraction_listeners,
+)
 from app.services.runtime.finalization import finish_interrupted
-from app.services.runtime.interrupts import get_interrupt_handler
+from app.services.runtime.interrupts import format_ask_user_resolution_text, get_interrupt_handler
 from app.services.runtime.steps import (
     PreparedExecution,
     RunExecutionContext,
@@ -39,6 +51,7 @@ from app.services.runtime.steps import (
     load_step_snapshot,
     save_step_snapshot,
 )
+from app.services.tools.invocation import UNSTARTED_ACTION_STATES, run_governed_tool_call, settle_unstarted_action
 
 _DISCONNECTED_WRITE_NOTE = (
     "[工具执行中断] 前一执行节点在调用该非幂等写操作时断开连接，系统无法确认该操作是否已在外部生效。"
@@ -57,7 +70,7 @@ def decide_orphan_recovery(
         try:
             decode_step_cursor(snapshot)
         except UnsupportedCursorVersionError:
-            return "fail", "checkpoint_mismatch"
+            return "fail", "checkpoint_error"
     if snapshot is not None and snapshot.pending_interrupt_json is not None and interrupt is not None:
         return "restore_interrupt", snapshot.id
     if int(run.recovery_attempt or 0) >= max(0, int(max_recovery_attempts)):
@@ -165,6 +178,62 @@ async def recover_expired_runs(db: AsyncSession, *, limit: int = 100, stale_seco
     return count
 
 
+async def _try_heal_safe_read(ctx: RunExecutionContext, tc: ToolCallPart, planned: Mapping[str, Any]) -> ToolReturnPart | None:
+    if planned.get("unsafe_write"):
+        return None
+    tb = ctx.resolved_toolset
+    cname = tb.aliases.get(tc.tool_name, tc.tool_name)
+    spec = tb.tool_specs.get(cname) or tb.tool_specs.get(tc.tool_name)
+    if (
+        spec is None
+        or spec.effect != ToolEffect.READ
+        or spec.recovery != RecoveryPolicy.SAFE
+        or spec.requires_approval
+        or tb.interrupt_on.get(cname)
+        or tb.interrupt_on.get(tc.tool_name)
+    ):
+        return None
+    tool = next((t for t in tb.tools if t.name in (cname, tc.tool_name)), None)
+    if tool is None:
+        return None
+    norm_args, _, _ = canonicalize_tool_arguments(planned.get("args") if isinstance(planned.get("args"), Mapping) else tc.args_as_dict())
+    raw_fn: Any = tool.function
+
+    async def _handler(call_args: dict[str, Any]) -> Any:
+        res = raw_fn(None, **call_args) if tool.takes_ctx else raw_fn(**call_args)
+        return await res if asyncio.iscoroutine(res) else res
+
+    try:
+        out = await run_governed_tool_call(
+            sessions=ctx.sessions,
+            run_id=ctx.run_id,
+            owner_id=ctx.run.owner_id,
+            lease_token=ctx.lease_token,
+            settings=ctx.settings,
+            call=tc,
+            args=norm_args,
+            handler=_handler,
+            spec=spec,
+            active_skill_allowed=None,
+            managed_tool_names=frozenset(tb.tool_specs) | frozenset(tb.interrupt_on),
+            session_allowed_names=ctx.session_allowed_names,
+            approved_call_ids=set(),
+            approved_evidence={},
+            action_id=None,
+            tool_call_semaphore=asyncio.Semaphore(4),
+            tool_timeout_seconds=ctx.run.tool_timeout_seconds,
+            batch_size=1,
+            action_batch_size=1,
+            control_plane=spec.control_plane,
+            step_index=ctx.last_step_index,
+        )
+    except Exception:
+        return None
+    if isinstance(out, ToolDenied):
+        return None
+    return ToolReturnPart(tool_name=tc.tool_name, content=out if isinstance(out, str) else str(out), tool_call_id=tc.tool_call_id, outcome="success")
+
+
 async def _recover_planned_tool_step(
     ctx: RunExecutionContext, state: HarnessState, snap: RunStepSnapshot, cursor: StepCursor
 ) -> tuple[HarnessState, RunStepSnapshot]:
@@ -189,7 +258,8 @@ async def _recover_planned_tool_step(
         )
     by_call_id = {a.tool_call_id: a for a in actions}
     planned_by_id = {str(c["call_id"]): c for c in cursor.pending_tool_calls if isinstance(c, Mapping) and c.get("call_id")}
-    return_parts, uncertain_to_fail, has_pending_safe = [], [], False
+    return_parts, uncertain_to_fail, unstarted_to_settle, has_pending_safe = [], [], [], False
+    known_unconfirmed = {str(e.get("call_id") or "") for e in state.unconfirmed_writes if isinstance(e, Mapping) and e.get("call_id")}
     for tc in last_resp.tool_calls:
         act, planned = by_call_id.get(tc.tool_call_id), planned_by_id.get(tc.tool_call_id) or {}
         if act is not None and act.state in (ToolActionState.SUCCEEDED.value, ToolActionState.FAILED.value, ToolActionState.REJECTED.value):
@@ -210,6 +280,22 @@ async def _recover_planned_tool_step(
         ) or (act is None and bool(planned.get("unsafe_write"))):
             if act is not None:
                 uncertain_to_fail.append(act.id)
+            raw_digest = planned.get("args_digest")
+            if isinstance(raw_digest, str) and raw_digest:
+                args_digest = raw_digest
+            else:
+                raw_args = planned.get("args") if isinstance(planned.get("args"), Mapping) else tc.args_as_dict()
+                _, args_digest, _ = canonicalize_tool_arguments(raw_args)
+            if tc.tool_call_id not in known_unconfirmed:
+                state.unconfirmed_writes.append(
+                    {
+                        "call_id": tc.tool_call_id,
+                        "tool_name": str(planned.get("name") or tc.tool_name),
+                        "args_digest": args_digest,
+                        **({"action_id": act.id} if act is not None else {}),
+                    }
+                )
+                known_unconfirmed.add(tc.tool_call_id)
             return_parts.append(
                 ToolReturnPart(
                     tool_name=tc.tool_name,
@@ -220,7 +306,13 @@ async def _recover_planned_tool_step(
                 )
             )
         else:
-            has_pending_safe = True
+            healed = await _try_heal_safe_read(ctx, tc, planned) if act is None else None
+            if healed is not None:
+                return_parts.append(healed)
+            else:
+                has_pending_safe = True
+                if act is not None and act.state in UNSTARTED_ACTION_STATES:
+                    unstarted_to_settle.append(act.id)
     if uncertain_to_fail:
         async with ctx.sessions.begin() as db:
             for aid in uncertain_to_fail:
@@ -232,6 +324,19 @@ async def _recover_planned_tool_step(
                     act_row.result_ref = {"content": _DISCONNECTED_WRITE_NOTE, "disconnected_mid_write": True}
             await db.flush()
     if has_pending_safe and len(return_parts) < len(last_resp.tool_calls):
+        if unstarted_to_settle:
+            async with ctx.sessions.begin() as db:
+                for aid in unstarted_to_settle:
+                    await settle_unstarted_action(
+                        db,
+                        aid,
+                        tenant_id=ctx.attempt.tenant_id,
+                        attempt=ctx.attempt,
+                        outcome=ToolActionState.FAILED,
+                        failure_disposition=ToolFailureDisposition.NOT_SENT,
+                        auth_ref="failover:stripped_for_retry",
+                        result_ref={"content": "故障转移时该未发出调用已随未闭合尾步骤裁剪，交由后续步骤重新规划。"},
+                    )
         state.messages = strip_unclosed_trailing_tool_calls(state.messages)
     elif return_parts:
         state.messages.append(ModelRequest(parts=return_parts))
@@ -261,6 +366,20 @@ async def _recover_planned_tool_step(
     return state, new_snap
 
 
+async def _emit_source_records(db: AsyncSession, run: AgentRun, records: list[RunSourceRecord]) -> None:
+    if not records:
+        return
+    for listener in iter_run_source_extraction_listeners():
+        with suppress(Exception):
+            await listener(db, run, records)
+
+
+def _extract_plain_input(input_content: str | list[Any]) -> str:
+    if isinstance(input_content, str):
+        return input_content
+    return "\n".join(part for part in input_content if isinstance(part, str) and part.strip())
+
+
 async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | AgentRun:
     state, parent_cp_id, step_index = HarnessState(), None, 0
     resume_intr, resumed_from_drain, resumed_cursor = None, False, None
@@ -273,7 +392,7 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
             try:
                 decode_step_cursor(snap)
             except UnsupportedCursorVersionError:
-                return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "checkpoint_mismatch")
+                return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "checkpoint_error")
             pending = dict(snap.pending_interrupt_json)
             try:
                 handler = get_interrupt_handler(str(pending.get("kind") or ""))
@@ -291,12 +410,35 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
             if not verified:
                 return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "checkpoint_mismatch")
             state, parent_cp_id, step_index, resume_intr = await load_harness_state(db, snap), snap.id, int(snap.step_index), (ctx.interrupt, pending)
+        if ctx.interrupt.kind == InterruptKind.USER_QUESTION and isinstance(ctx.interrupt.resolution, Mapping):
+            answer_text = format_ask_user_resolution_text(ctx.interrupt.resolution)
+            if answer_text:
+                raw_answer = ctx.interrupt.resolution.get("answer")
+                async with ctx.sessions.begin() as db:
+                    await _emit_source_records(
+                        db,
+                        ctx.run,
+                        [
+                            RunSourceRecord(
+                                source_type="ask_user_answer",
+                                source_id=ctx.interrupt.id,
+                                text=answer_text,
+                                run_id=ctx.run_id,
+                                thread_id=ctx.thread_id,
+                                source_version=ctx.run_id,
+                                extra={
+                                    "question": (ctx.interrupt.payload or {}).get("question"),
+                                    "answer": dict(raw_answer) if isinstance(raw_answer, Mapping) else {},
+                                },
+                            )
+                        ],
+                    )
     elif ctx.drain_snapshot is not None:
         snap = ctx.drain_snapshot
         try:
             cursor = decode_step_cursor(snap)
         except UnsupportedCursorVersionError:
-            return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "checkpoint_mismatch")
+            return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.attempt, "checkpoint_error")
         async with ctx.sessions() as db:
             state = await load_harness_state(db, snap)
         if cursor.phase == CursorPhase.TOOL_PLANNED:
@@ -333,6 +475,21 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
                 tenant_id=ctx.attempt.tenant_id,
             )
             await commit_run_step(db, ctx.attempt, snapshot_id=init_snap.id, expected_prev_checkpoint_id=ctx.run.checkpoint_id)
+            if ctx.input_message_id is not None and (plain_input := _extract_plain_input(ctx.input_content)):
+                await _emit_source_records(
+                    db,
+                    ctx.run,
+                    [
+                        RunSourceRecord(
+                            source_type="user_prompt",
+                            source_id=str(ctx.input_message_id),
+                            text=plain_input,
+                            run_id=ctx.run_id,
+                            thread_id=ctx.thread_id,
+                            source_version=ctx.run_id,
+                        )
+                    ],
+                )
         ctx.run.checkpoint_id = parent_cp_id = init_snap.id
     ctx.active_state, ctx.last_checkpoint_id, ctx.last_step_index = state, parent_cp_id, step_index
     return PreparedExecution(state, parent_cp_id, step_index, resume_intr, resumed_from_drain, resumed_cursor)
