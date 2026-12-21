@@ -462,7 +462,7 @@ async def test_sso_state_concurrent_redis_race(
 
     async def _attempt() -> str:
         try:
-            await sso_module._unseal_sso_state(sealed)
+            await sso_module._unseal_state(sealed)
             return "ok"
         except CustomException as exc:
             return exc.error_code

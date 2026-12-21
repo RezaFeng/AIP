@@ -235,6 +235,12 @@ class AGUIEventBridge:
             if self._pending_pg is not None and self._pending_pg.get("type") == ev_type and self._pending_pg.get(key_field) == payload.get(key_field):
                 self._pending_pg["delta"] = f"{self._pending_pg.get('delta', '')}{delta}"
             else:
+                if self._pending_live is not None:
+                    await self._flush_live()
+                if self._pending_pg is not None:
+                    prev_pg, self._pending_pg = self._pending_pg, None
+                    if prev_pg.get("delta") and self._prev_seq > 0:
+                        await self._persist_drafts([build_ag_ui_draft(prev_pg, ag_ui_seq=self._prev_seq)])
                 self._pending_pg = dict(payload)
             if self._pending_live is not None and self._pending_live.get("type") == ev_type and self._pending_live.get(key_field) == payload.get(key_field):
                 self._pending_live["delta"] = f"{self._pending_live.get('delta', '')}{delta}"
@@ -251,8 +257,7 @@ class AGUIEventBridge:
         drafts: list[RunningEventDraft] = []
         if self._pending_pg is not None:
             pg_ev, self._pending_pg = self._pending_pg, None
-            if pg_ev.get("delta"):
-                self._prev_seq += 1
+            if pg_ev.get("delta") and self._prev_seq > 0:
                 drafts.append(build_ag_ui_draft(pg_ev, ag_ui_seq=self._prev_seq))
         prev_seq = self._prev_seq
         self._prev_seq = seq = prev_seq + 1
@@ -269,8 +274,7 @@ class AGUIEventBridge:
                 await self._flush_live()
             if self._pending_pg is not None:
                 pg_ev, self._pending_pg = self._pending_pg, None
-                if pg_ev.get("delta"):
-                    self._prev_seq += 1
+                if pg_ev.get("delta") and self._prev_seq > 0:
                     await self._persist_drafts([build_ag_ui_draft(pg_ev, ag_ui_seq=self._prev_seq)])
 
     async def close(self, *, error: Exception | None = None, cancelled: bool = False) -> None:
