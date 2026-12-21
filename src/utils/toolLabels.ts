@@ -10,6 +10,7 @@ const builtinToolLabels: Record<string, string> = {
   delegate_subagent: '委派AI员工',
   read_delivery: '读取交付结果',
   load_skill: '加载技能',
+  load_capability: '加载技能',
   search_skills: '检索技能',
   read_skill_file: '读取技能文件',
   list_skills: '查看技能列表',
@@ -25,6 +26,9 @@ const builtinToolLabels: Record<string, string> = {
   ask_user: '向用户确认',
   read_tool_result: '读取工具结果',
   tool_search: '检索工具',
+  search_tools: '检索工具',
+  compact_context: '整理上下文',
+  update_task_context: '更新任务档案',
   update_project_instructions: '更新项目指令',
   pin_project_file: '添加到项目共享文件',
   list_workspace_tasks: '查看工作区任务',
@@ -40,6 +44,14 @@ const builtinToolLabels: Record<string, string> = {
   search_memory: '检索记忆',
   sleep_execution: '休眠等待',
   map_subagents: '批量并行委派',
+  await_subagents: '等待AI员工结果',
+  send_message_to_subagent: '追问AI员工',
+  cancel_subagent: '停止AI员工任务',
+  list_automations: '查看自动任务',
+  create_automation: '创建自动任务',
+  update_automation: '更新自动任务',
+  toggle_automation: '启停自动任务',
+  delete_automation: '删除自动任务',
 };
 
 /** 内置工具的中文名称；连接器工具的名称由连接目录提供（见 useCallLabel）。 */

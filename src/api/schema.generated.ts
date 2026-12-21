@@ -1767,7 +1767,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 局部更新对话会话（标题/归档/模型/归属项目） */
+        /** 局部更新对话会话 */
         post: operations["update_session_route_api_v2_sessions__session_id__update_post"];
         delete?: never;
         options?: never;
@@ -1784,7 +1784,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 一键取消会话主运行、全部在途/排队子代理并清空待唤醒收件箱 */
+        /** 一键取消会话主运行、子代理并清空收件箱 */
         post: operations["cancel_session_route_api_v2_sessions__session_id__cancel_post"];
         delete?: never;
         options?: never;
@@ -1852,7 +1852,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 在会话中提交新一轮对话运行（支持 JSON 201 或 SSE 流式返回） */
+        /** 提交新一轮对话运行 */
         post: operations["submit_session_run_route_api_v2_sessions__session_id__runs_post"];
         delete?: never;
         options?: never;
@@ -1867,7 +1867,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** 查看会话全部上传附件与各轮最新正式交付物 */
+        /** 查看会话文件总览 */
         get: operations["list_session_files_route_api_v2_sessions__session_id__files_get"];
         put?: never;
         post?: never;
@@ -1884,7 +1884,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** 查看会话或所属项目工作区的结构化协作黑板快照 */
+        /** 查看会话协作黑板快照 */
         get: operations["get_session_blackboard_route_api_v2_sessions__session_id__blackboard_get"];
         put?: never;
         post?: never;
@@ -1901,7 +1901,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** 查看会话内按线程聚合的子代理列表 */
+        /** 查看子代理线程列表 */
         get: operations["list_session_subagents_route_api_v2_sessions__session_id__subagents_get"];
         put?: never;
         post?: never;
@@ -1918,7 +1918,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** 查看单个子代理线程的完整多轮执行过程 */
+        /** 查看子代理线程详情 */
         get: operations["get_session_subagent_detail_route_api_v2_sessions__session_id__subagents__thread_id__get"];
         put?: never;
         post?: never;
@@ -1937,7 +1937,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 在既有子代理线程中由用户直接发起新一轮对话（支持 JSON 201 或 SSE 流式返回） */
+        /** 在子代理线程发起新一轮对话 */
         post: operations["submit_session_subagent_run_route_api_v2_sessions__session_id__subagents__thread_id__runs_post"];
         delete?: never;
         options?: never;
@@ -1952,7 +1952,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** 查看会话级免审批工具授权策略 */
+        /** 查看免审批工具授权策略 */
         get: operations["get_session_approval_grants_route_api_v2_sessions__session_id__approval_grants_get"];
         put?: never;
         post?: never;
@@ -1971,7 +1971,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 撤销会话全部免审批工具授权 */
+        /** 撤销全部免审批工具授权 */
         post: operations["revoke_all_session_grants_route_api_v2_sessions__session_id__approval_grants_revoke_post"];
         delete?: never;
         options?: never;
@@ -1988,7 +1988,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 撤销会话内单个工具的免审批授权 */
+        /** 撤销单个工具免审批授权 */
         post: operations["revoke_single_session_grant_route_api_v2_sessions__session_id__approval_grants__tool_id__revoke_post"];
         delete?: never;
         options?: never;
@@ -2701,23 +2701,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v2/runs": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** 分页查询当前用户的运行列表 */
-        get: operations["list_runs_route_api_v2_runs_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/v2/runs/events/{correlation_key}": {
         parameters: {
             query?: never;
@@ -2803,57 +2786,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v2/runs/{run_id}/steps": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** 查看单次运行的步骤快照列表 */
-        get: operations["list_run_steps_route_api_v2_runs__run_id__steps_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v2/runs/{run_id}/steps/{step_id}/fork": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** 从指定步骤快照检查点分叉出独立新会话 */
-        post: operations["fork_run_step_route_api_v2_runs__run_id__steps__step_id__fork_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v2/runs/{run_id}/to-evaluation-sample": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** 从单次运行提取提示词评测样本 */
-        post: operations["extract_evaluation_sample_route_api_v2_runs__run_id__to_evaluation_sample_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/v2/runs/{run_id}/children": {
         parameters: {
             query?: never;
@@ -2914,23 +2846,6 @@ export interface paths {
         };
         /** 查看运行的人工中断列表 */
         get: operations["list_run_interrupts_route_api_v2_runs__run_id__interrupts_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v2/runs/{run_id}/interrupts/{interrupt_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** 查看单个中断详情 */
-        get: operations["get_run_interrupt_route_api_v2_runs__run_id__interrupts__interrupt_id__get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -3033,23 +2948,6 @@ export interface paths {
         };
         /** 下载或读取私有文件原始字节流 */
         get: operations["download_artifact_route_api_v2_artifacts__artifact_id__content_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v2/artifacts/{artifact_id}/slices": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** 通用分段切片读取 UTF-8 文本或 JSON 文件 */
-        get: operations["read_artifact_slice_route_api_v2_artifacts__artifact_id__slices_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -3677,7 +3575,7 @@ export interface components {
             temperature: number | string;
             /**
              * Max Output Tokens
-             * @description 单次最大输出 Token 数；null 表示不向供应商指定额度
+             * @description 单次最大输出 Token 数；null 不指定
              * @example null
              * @example 8192
              */
@@ -3690,7 +3588,7 @@ export interface components {
             thinking_mode: components["schemas"]["ModelThinkingMode"];
             /**
              * Model Timeout Seconds
-             * @description 单次模型生成超时秒数；null 不设置平台倒计时
+             * @description 单次模型生成超时秒数；null 不设倒计时
              * @example 60
              * @example null
              */
@@ -3709,7 +3607,7 @@ export interface components {
              */
             enabled: boolean;
             /**
-             * @description 创建归属作用域：tenant 租户级，platform 平台级统发（仅平台管理员可用）
+             * @description 创建归属作用域：tenant 租户级 / platform 平台级
              * @default tenant
              * @example tenant
              */
@@ -3757,7 +3655,6 @@ export interface components {
         };
         /**
          * AgentDelegationMode
-         * @description 智能体在主控多智能体编排中的委派模式。
          * @enum {string}
          */
         AgentDelegationMode: "auto_routable" | "explicit_only" | "disabled";
@@ -3770,7 +3667,7 @@ export interface components {
              */
             connection_id: number;
             /**
-             * @description 连接下工具选择模式（all 全部或 selected 白名单）
+             * @description 工具选择模式（all 全部 / selected 白名单）
              * @default all
              * @example all
              */
@@ -3908,14 +3805,14 @@ export interface components {
              */
             enabled: boolean;
             /**
-             * @description 智能体可见范围：private 仅创建者私有，public 平台内公开可用
+             * @description 智能体可见范围：private 私有 / public 公开
              * @default private
              * @example private
              */
             visibility: components["schemas"]["Visibility"];
             /**
              * Share Scope
-             * @description 共享授权范围（private 仅私有、scoped 指定主体共享、tenant 全租户共享、platform 平台共享）
+             * @description 共享授权范围（private / scoped / tenant / platform）
              * @default private
              * @example private
              * @example scoped
@@ -3923,13 +3820,13 @@ export interface components {
              */
             share_scope: string;
             /**
-             * @description 资产归属作用域：tenant 租户级，platform 平台级统发
+             * @description 资产归属作用域：tenant 租户级 / platform 平台级
              * @default tenant
              * @example tenant
              */
             owner_scope: components["schemas"]["AssetOwnerScope"];
             /**
-             * @description 资产发布状态：draft 草稿，pending_approval 审批中，published 已发布，published_with_draft 已发布但有未发布改动
+             * @description 发布状态：draft / pending_approval / published / published_with_draft
              * @default draft
              * @example draft
              */
@@ -4258,7 +4155,6 @@ export interface components {
         };
         /**
          * AgentWorkspaceMode
-         * @description 子代理被委派执行时的沙箱工作区权限模式。
          * @enum {string}
          */
         AgentWorkspaceMode: "shared" | "readonly" | "isolated";
@@ -4361,12 +4257,16 @@ export interface components {
             target_org_id?: number | null;
             /**
              * Requested Grant Payload
-             * @description 申请终审通过后自动落盘的授权载荷（含 grantee_type/grantee_id/access_level/policy_payload）
+             * @description 申请终审通过后自动落盘的授权载荷（含 grants 列表或 keep_existing_grants 标记）
              * @example {
-             *       "access_level": "use",
-             *       "grantee_id": "1",
-             *       "grantee_type": "tenant",
-             *       "policy_payload": {}
+             *       "grants": [
+             *         {
+             *           "access_level": "use",
+             *           "grantee_id": "1",
+             *           "grantee_type": "tenant",
+             *           "policy_payload": {}
+             *         }
+             *       ]
              *     }
              */
             requested_grant_payload: {
@@ -4398,7 +4298,6 @@ export interface components {
         };
         /**
          * ApprovalTicketKind
-         * @description 审批工单类型。
          * @enum {string}
          */
         ApprovalTicketKind: "skill_publish" | "mcp_publish" | "mcp_access_request" | "agent_publish" | "model_publish";
@@ -4472,9 +4371,13 @@ export interface components {
              * Requested Grant Payload
              * @description 申请落地的授权载荷
              * @example {
-             *       "access_level": "use",
-             *       "grantee_id": "1",
-             *       "grantee_type": "tenant"
+             *       "grants": [
+             *         {
+             *           "access_level": "use",
+             *           "grantee_id": "1",
+             *           "grantee_type": "tenant"
+             *         }
+             *       ]
              *     }
              */
             requested_grant_payload?: {
@@ -4565,20 +4468,15 @@ export interface components {
         };
         /**
          * ApprovalTicketState
-         * @description 审批工单状态。
          * @enum {string}
          */
         ApprovalTicketState: "pending" | "approved" | "rejected" | "cancelled";
         /**
          * ArtifactOrigin
-         * @description 文件进入平台的来源。
          * @enum {string}
          */
         ArtifactOrigin: "upload" | "skill_resource" | "generated";
-        /**
-         * ArtifactOut
-         * @description 不暴露私有存储键的文件元数据。
-         */
+        /** ArtifactOut */
         ArtifactOut: {
             /**
              * Id
@@ -4728,88 +4626,12 @@ export interface components {
              */
             included_in_context: boolean;
         };
-        /** ArtifactSliceOut */
-        ArtifactSliceOut: {
-            /**
-             * Artifact Id
-             * @description 文件 ID
-             * @example 550e8400-e29b-41d4-a716-446655440000
-             */
-            artifact_id: string;
-            /**
-             * Sha256
-             * @description 校验通过的文件 SHA-256 摘要
-             * @example aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-             */
-            sha256: string;
-            /**
-             * Offset
-             * @description 本次起始 Unicode 字符偏移
-             * @example 0
-             */
-            offset: number;
-            /**
-             * End Offset
-             * @description 本次结束 Unicode 字符偏移
-             * @example 4096
-             */
-            end_offset: number;
-            /**
-             * Next Offset
-             * @description 下一页偏移，已到末尾时为空
-             * @example 4096
-             * @example null
-             */
-            next_offset?: number | null;
-            /**
-             * Total Characters
-             * @description 文件总字符数
-             * @example 8192
-             */
-            total_characters: number;
-            /**
-             * Saved Bytes
-             * @description 文件总字节数
-             * @example 10240
-             */
-            saved_bytes: number;
-            /**
-             * Text Fragment
-             * @description 本页文本片段
-             * @example {"ok": true}
-             */
-            text_fragment: string;
-            /**
-             * Fragment Format
-             * @description 片段格式（json 或 text）
-             * @default text
-             * @example json
-             */
-            fragment_format: string;
-            /**
-             * Complete
-             * @description 当前片段是否已覆盖到末尾
-             * @example false
-             */
-            complete: boolean;
-            /**
-             * Notice
-             * @description 完整性或截断提示说明
-             * @default
-             * @example
-             */
-            notice: string;
-        };
         /**
          * ArtifactState
-         * @description 附件和生成文件的生命周期。
          * @enum {string}
          */
         ArtifactState: "pending" | "ready" | "deleted";
-        /**
-         * ArtifactUploadInitIn
-         * @description 发起 S3 预签名直传会话的请求体。
-         */
+        /** ArtifactUploadInitIn */
         ArtifactUploadInitIn: {
             /**
              * Filename
@@ -4831,10 +4653,7 @@ export interface components {
              */
             content_type?: string | null;
         };
-        /**
-         * ArtifactUploadInitOut
-         * @description S3 预签名直传初始化响应体，包含直传地址与必传请求头。
-         */
+        /** ArtifactUploadInitOut */
         ArtifactUploadInitOut: {
             /**
              * Artifact Id
@@ -4881,19 +4700,16 @@ export interface components {
         };
         /**
          * ArtifactVisibility
-         * @description 生成产物的可见交付范围。
          * @enum {string}
          */
         ArtifactVisibility: "deliverable" | "internal";
         /**
          * AssetOwnerScope
-         * @description 治理资产归属作用域。
          * @enum {string}
          */
         AssetOwnerScope: "platform" | "tenant";
         /**
          * AssetPublishStatus
-         * @description 治理资产发布状态。
          * @enum {string}
          */
         AssetPublishStatus: "draft" | "pending_approval" | "published" | "published_with_draft";
@@ -4983,7 +4799,6 @@ export interface components {
         };
         /**
          * AutomationApprovalPolicy
-         * @description 自动化无人值守工具审批策略。
          * @enum {string}
          */
         AutomationApprovalPolicy: "wait_approval" | "deny_unapproved" | "auto_approve";
@@ -5475,13 +5290,11 @@ export interface components {
         };
         /**
          * AutomationDispatchSource
-         * @description 单次触发记录的来源类型。
          * @enum {string}
          */
         AutomationDispatchSource: "schedule" | "manual" | "webhook";
         /**
          * AutomationDispatchState
-         * @description 单次触发记录的生命周期状态。
          * @enum {string}
          */
         AutomationDispatchState: "dispatched" | "running" | "waiting_approval" | "completed" | "failed" | "skipped" | "missed" | "cancelled";
@@ -5834,7 +5647,6 @@ export interface components {
         };
         /**
          * AutomationPauseReason
-         * @description 自动化暂停原因。
          * @enum {string}
          */
         AutomationPauseReason: "manual" | "consecutive_failures" | "agent_deleted" | "owner_inactive" | "project_archived" | "project_deleted";
@@ -5908,7 +5720,6 @@ export interface components {
         };
         /**
          * AutomationSessionMode
-         * @description 自动化执行会话隔离模式。
          * @enum {string}
          */
         AutomationSessionMode: "fresh" | "reuse";
@@ -5978,13 +5789,11 @@ export interface components {
         };
         /**
          * AutomationState
-         * @description 自动化规则生命周期状态。
          * @enum {string}
          */
         AutomationState: "active" | "paused" | "completed";
         /**
          * AutomationTriggerType
-         * @description 自动化触发器类型。
          * @enum {string}
          */
         AutomationTriggerType: "once" | "cron" | "interval" | "webhook";
@@ -6125,34 +5934,34 @@ export interface components {
             title: string;
             /**
              * Agent Id
-             * @description 话题归属专职智能体 ID；内置群助手或默认主控为空
+             * @description 话题归属智能体 ID
              * @example 3
              * @example null
              */
             agent_id?: number | null;
             /**
              * Actor Name
-             * @description 话题归属执行者展示名称
+             * @description 话题归属执行者名称
              * @example 合规顾问
              */
             actor_name: string;
             /**
              * Busy State
-             * @description 话题当前忙碌状态键（idle/running/queued/waiting_human/coordinating_subagents/sleeping）
+             * @description 话题忙碌状态键
              * @example idle
              * @example running
              */
             busy_state: string;
             /**
              * Status Label
-             * @description 话题状态中文展示标签
+             * @description 话题状态中文标签
              * @example 空闲
              * @example 思考生成中
              */
             status_label: string;
             /**
              * Goal
-             * @description 关联话题的核心目标摘要
+             * @description 关联话题核心目标
              * @default
              * @example 核对华南区 Q4 营收差异
              * @example
@@ -6160,14 +5969,14 @@ export interface components {
             goal: string;
             /**
              * Latest Conclusion
-             * @description 该话题最新进展或答复结论摘要
+             * @description 最新进展结论摘要
              * @default
              * @example 已完成初步合规筛查。
              */
             latest_conclusion: string;
             /**
              * Progress Summary
-             * @description 当前在途任务的任务清单进度摘要
+             * @description 在途任务进度摘要
              * @default
              * @example 已完成 1/3
              * @example
@@ -6199,7 +6008,7 @@ export interface components {
             filename: string;
             /**
              * Sandbox Path
-             * @description 文件在智能体代码沙箱与 read_file 工具中的只读挂载路径
+             * @description 沙箱只读挂载路径
              * @example /input/Q4营收分析报告.md
              * @example null
              */
@@ -6213,19 +6022,19 @@ export interface components {
             version_no: number;
             /**
              * Producer Name
-             * @description 文件产出者或上传者名称
+             * @description 产出者或上传者名称
              * @example 财务分析专家
              */
             producer_name: string;
             /**
              * Producer Thread Id
-             * @description 产出该文件的子代理线程 ID；非子代理产出为空
+             * @description 子代理线程 ID
              * @example null
              */
             producer_thread_id?: string | null;
             /**
              * Media Type
-             * @description 服务端核验后的媒体类型
+             * @description 媒体类型
              * @example text/markdown
              */
             media_type: string;
@@ -6238,21 +6047,21 @@ export interface components {
             byte_size: number;
             /**
              * Change Summary
-             * @description 本版本变更或内容语义摘要
-             * @example 补充了华南区 Q4 同比拆解与风险提示。
+             * @description 版本变更摘要
+             * @example 补充同比拆解与风险提示。
              * @example null
              */
             change_summary?: string | null;
             /**
              * Note
-             * @description 共享参考文件附带备注；无备注时为空
+             * @description 共享文件备注
              * @example 财务部核定口径
              * @example null
              */
             note?: string | null;
             /**
              * Updated At
-             * @description 文件最新版本更新时间（UTC）
+             * @description 最近更新时间（UTC）
              * @example 2026-12-16T08:03:00Z
              */
             updated_at: string;
@@ -6270,26 +6079,26 @@ export interface components {
             id: string;
             /**
              * Source Kind
-             * @description 事件来源类型：subagent_terminal/subagent_blocked/workspace_task_terminal/external_signal
+             * @description 事件来源类型
              * @example subagent_terminal
              */
             source_kind: string;
             /**
              * Source Run Id
-             * @description 产生该事件的来源运行 ID
+             * @description 来源运行 ID
              * @example 550e8400-e29b-41d4-a716-446655440001
              * @example null
              */
             source_run_id?: string | null;
             /**
              * State
-             * @description 收件箱投递状态：pending/claimed/consumed/expired
+             * @description 收件箱投递状态
              * @example pending
              */
             state: string;
             /**
              * Summary
-             * @description 人类与模型均易读的结构化信号摘要
+             * @description 结构化信号摘要
              * @example [后台子代理终态] 合同核查 (state=completed)
              */
             summary: string;
@@ -6302,26 +6111,26 @@ export interface components {
         };
         /**
          * BlackboardSnapshotOut
-         * @description 统一结构化协作黑板快照（覆盖默认个人会话、项目工作区与协作空间三类作用域）。
+         * @description 统一结构化协作黑板快照（个人会话 / 项目工作区 / 协作空间）。
          */
         BlackboardSnapshotOut: {
             /**
              * Scope Kind
-             * @description 黑板作用域类型：session / project / space
+             * @description 黑板作用域：session/project/space
              * @example project
              * @enum {string}
              */
             scope_kind: "session" | "project" | "space";
             /**
              * Session Id
-             * @description 当前会话 ID；空间级黑板为空
+             * @description 当前会话 ID
              * @example 550e8400-e29b-41d4-a716-446655440000
              * @example null
              */
             session_id?: string | null;
             /**
              * Project Id
-             * @description 所属项目工作区 ID；非项目作用域为空
+             * @description 所属项目工作区 ID
              * @example 550e8400-e29b-41d4-a716-446655440100
              * @example null
              */
@@ -6335,7 +6144,7 @@ export interface components {
             project_name?: string | null;
             /**
              * Space Id
-             * @description 所属协作空间 ID；非空间作用域为空
+             * @description 所属协作空间 ID
              * @example 550e8400-e29b-41d4-a716-446655440200
              * @example null
              */
@@ -6349,83 +6158,77 @@ export interface components {
             space_title?: string | null;
             /**
              * Fingerprint
-             * @description 内容稳定 SHA-256 短指纹，用于 SSE 增量去重
+             * @description 内容稳定 SHA-256 短指纹
              * @example a1b2c3d4e5f60718293a4b5c
              */
             fingerprint: string;
             /**
              * Updated At
-             * @description 黑板快照内容最近更新时间（UTC）
+             * @description 快照最近更新时间（UTC）
              * @example 2026-12-16T08:05:10Z
              */
             updated_at: string;
             /**
-             * @description 当前话题结构化进展摘要；尚无进展时为空
-             * @example {
-             *       "goal": "核对 Q4 营收",
-             *       "key_artifacts": [],
-             *       "latest_conclusion": "已完成初步核对"
-             *     }
+             * @description 当前话题结构化进展摘要
              * @example null
              */
             topic_digest?: components["schemas"]["BlackboardTopicDigestOut"] | null;
             /**
              * Active Tasks
-             * @description 活跃在途、排队、挂起及待同步回流的协同任务列表
+             * @description 活跃及待同步协同任务列表
              * @example []
              */
             active_tasks?: components["schemas"]["BlackboardTaskItemOut"][];
             /**
              * Pending Inbox Count
-             * @description 当前尚未被主对话消费的待处理异步事件数量
+             * @description 待消费异步事件数量
              * @default 0
              * @example 1
              */
             pending_inbox_count: number;
             /**
              * Pending Signals
-             * @description 当前待消费与最近已投递的异步事件信号列表
+             * @description 待消费与最近已投递信号列表
              * @example []
              */
             pending_signals?: components["schemas"]["BlackboardSignalItemOut"][];
             /**
              * Related Topics
-             * @description 同项目兄弟话题或协作空间开放话题摘要列表
+             * @description 关联开放话题摘要列表
              * @example []
              */
             related_topics?: components["schemas"]["BlackboardRelatedTopicOut"][];
             /**
              * Topics Overflow Count
-             * @description 因展示上限未展开的其余关联话题数量
+             * @description 未展开关联话题数量
              * @default 0
              * @example 0
              */
             topics_overflow_count: number;
             /**
              * Shared Files
-             * @description 项目/空间共享文件或会话正式交付物列表（含变更摘要）
+             * @description 共享文件与交付物列表
              * @example []
              */
             shared_files?: components["schemas"]["BlackboardSharedFileOut"][];
             /**
              * Files Overflow Count
-             * @description 因展示上限未展开的其余共享文件数量
+             * @description 未展开共享文件数量
              * @default 0
              * @example 0
              */
             files_overflow_count: number;
             /**
              * Rendered Prompt
-             * @description 后端按本黑板快照渲染并实际注入给智能体运行上下文的完整 Markdown 原文；无活跃协作黑板内容时为空字符串
+             * @description 注入智能体上下文的完整 Markdown 原文
              * @default
-             * @example ## 项目工作区协作黑板（Q4财务复盘工作区）...
              * @example
              */
             rendered_prompt: string;
         };
         /**
          * BlackboardTaskItemOut
-         * @description 黑板中的单个协同任务态势条目（子代理、同项目并发任务或协作空间在途任务）。
+         * @description 黑板中的单个协同任务态势条目。
          */
         BlackboardTaskItemOut: {
             /**
@@ -6449,14 +6252,14 @@ export interface components {
             thread_id: string;
             /**
              * Relation
-             * @description 任务归属关系：subagent 子代理、peer_project 同项目兄弟任务、space_task 协作空间任务
+             * @description 任务归属关系：subagent/peer_project/space_task
              * @example subagent
              * @enum {string}
              */
             relation: "subagent" | "peer_project" | "space_task";
             /**
              * Agent Id
-             * @description 执行该任务的专职智能体 ID；临时子代理或群助手为空
+             * @description 执行该任务的智能体 ID
              * @example 2
              * @example null
              */
@@ -6484,52 +6287,47 @@ export interface components {
              * @default queued
              * @example thinking
              * @example tool_executing
-             * @example waiting_human
              */
             execution_phase: string;
             /**
-             * @description 当前挂起中的中断类型；非中断态为空
+             * @description 挂起中的中断类型
              * @example tool_approval
              * @example null
              */
             interrupt_kind?: components["schemas"]["InterruptKind"] | null;
             /**
              * Status Kind
-             * @description 前端统一展示态势分类：running/queued/waiting_human/coordinating_subagents/sleeping/completed/failed
+             * @description 统一展示态势分类
              * @example running
              * @enum {string}
              */
             status_kind: "running" | "queued" | "waiting_human" | "coordinating_subagents" | "sleeping" | "completed" | "failed";
             /**
              * Status Label
-             * @description 面向用户的中文执行态势标签
+             * @description 面向用户的中文态势标签
              * @example 思考生成中
-             * @example 执行工具中
-             * @example 整理上下文中
              * @example 等待人工确认
-             * @example 协同子任务中
-             * @example 休眠等待唤醒
              * @example 排队中
              */
             status_label: string;
             /**
              * Progress Summary
-             * @description 基于任务清单压缩的进度摘要
+             * @description 任务清单进度摘要
              * @default
-             * @example 已完成 2/4（进行中：核查违约金）
+             * @example 已完成 2/4
              * @example
              */
             progress_summary: string;
             /**
              * Pending Sync
-             * @description 是否已完成但尚未同步回主对话上下文
+             * @description 是否已完成但尚未同步回主对话
              * @default false
              * @example false
              */
             pending_sync: boolean;
             /**
              * Updated At
-             * @description 任务最近状态更新时间（UTC）
+             * @description 最近状态更新时间（UTC）
              * @example 2026-12-16T08:05:00Z
              */
             updated_at: string;
@@ -6541,21 +6339,21 @@ export interface components {
         BlackboardTopicDigestOut: {
             /**
              * Goal
-             * @description 当前话题或任务的核心目标
+             * @description 当前话题核心目标
              * @default
              * @example 完成 Q4 营收差异归因与汇总报告
              */
             goal: string;
             /**
              * Latest Conclusion
-             * @description 最近一轮执行产出的核心结论摘要
+             * @description 最近一轮核心结论摘要
              * @default
              * @example 已完成华东与华南区核对并输出初稿。
              */
             latest_conclusion: string;
             /**
              * Key Artifacts
-             * @description 本话题关键交付物文件名列表
+             * @description 关键交付物文件名列表
              * @example [
              *       "Q4营收分析报告.md"
              *     ]
@@ -6564,7 +6362,7 @@ export interface components {
             key_artifacts?: string[];
             /**
              * Updated At
-             * @description 进展摘要最近更新时间（UTC）
+             * @description 摘要最近更新时间（UTC）
              * @example 2026-12-16T08:00:00Z
              * @example null
              */
@@ -6727,7 +6525,7 @@ export interface components {
             };
             /**
              * Model Context Windows
-             * @description 上游返回的各模型上下文窗口大小（max_model_len / context_length）
+             * @description 上游返回的各模型上下文窗口大小
              * @example {
              *       "Qwen3-32B": 32768
              *     }
@@ -6790,7 +6588,7 @@ export interface components {
              */
             enabled: boolean;
             /**
-             * @description 智能体可见范围：private 仅创建者私有，public 平台内公开可用
+             * @description 智能体可见范围：private 私有 / public 公开
              * @default private
              * @example private
              * @example public
@@ -6798,7 +6596,7 @@ export interface components {
             visibility: components["schemas"]["Visibility"];
             /**
              * Share Scope
-             * @description 共享授权范围（private 仅私有、scoped 指定主体共享、tenant 全租户共享、platform 平台共享）
+             * @description 共享授权范围（private / scoped / tenant / platform）
              * @default private
              * @example private
              * @example scoped
@@ -6807,7 +6605,7 @@ export interface components {
             share_scope: string;
             /**
              * Can Edit
-             * @description 当前用户是否具有编辑权限（个人默认主控仅本人可编辑）
+             * @description 当前用户是否具有编辑权限
              * @default false
              * @example true
              */
@@ -6828,14 +6626,14 @@ export interface components {
         /** DelegationCardIn */
         DelegationCardIn: {
             /**
-             * @description 委派模式：auto_routable 允许主控自动路由，explicit_only 仅允许显式 @ 指定，disabled 禁止委派
+             * @description 委派模式：auto_routable 自动路由 / explicit_only 显式指定 / disabled 禁用
              * @default auto_routable
              * @example auto_routable
              */
             delegation_mode: components["schemas"]["AgentDelegationMode"];
             /**
              * When To Use
-             * @description 触发路由条件说明，指导主控助手何时应委派给此专职智能体
+             * @description 触发路由条件说明，指导主控何时委派给此专职智能体
              * @example 涉及财务报销政策核对、发票合规审核或预算汇总时优先委派
              */
             when_to_use?: string | null;
@@ -6858,7 +6656,7 @@ export interface components {
              */
             output_contract?: string | null;
             /**
-             * @description 作为子代理执行时的工作区模式：isolated 独立隔离读写（默认），readonly 只读隔离，shared 显式共享读写
+             * @description 子代理工作区模式：isolated 隔离读写（默认）/ readonly 只读 / shared 共享读写
              * @default isolated
              * @example isolated
              * @example readonly
@@ -6869,14 +6667,14 @@ export interface components {
         /** DelegationCardOut */
         DelegationCardOut: {
             /**
-             * @description 委派模式：auto_routable 允许主控自动路由，explicit_only 仅允许显式 @ 指定，disabled 禁止委派
+             * @description 委派模式：auto_routable 自动路由 / explicit_only 显式指定 / disabled 禁用
              * @default auto_routable
              * @example auto_routable
              */
             delegation_mode: components["schemas"]["AgentDelegationMode"];
             /**
              * When To Use
-             * @description 触发路由条件说明，指导主控助手何时应委派给此专职智能体
+             * @description 触发路由条件说明，指导主控何时委派给此专职智能体
              * @example 涉及财务报销政策核对、发票合规审核或预算汇总时优先委派
              */
             when_to_use?: string | null;
@@ -6899,7 +6697,7 @@ export interface components {
              */
             output_contract?: string | null;
             /**
-             * @description 作为子代理执行时的工作区模式：isolated 独立隔离读写（默认），readonly 只读隔离，shared 显式共享读写
+             * @description 子代理工作区模式：isolated 隔离读写（默认）/ readonly 只读 / shared 共享读写
              * @default isolated
              * @example isolated
              * @example readonly
@@ -6929,7 +6727,7 @@ export interface components {
             inferred_kind: components["schemas"]["ModelKind"];
             /**
              * Detected Context Window
-             * @description 上游 /models 返回的上下文窗口长度（如 vLLM max_model_len）
+             * @description 上游 /models 返回的上下文窗口长度
              * @example 32768
              * @example null
              */
@@ -7191,13 +6989,11 @@ export interface components {
         };
         /**
          * GrantAccessLevel
-         * @description 资产授权访问级别。
          * @enum {string}
          */
         GrantAccessLevel: "use" | "manage";
         /**
          * GranteeType
-         * @description 资产授权目标主体类型。
          * @enum {string}
          */
         GranteeType: "platform_all" | "tenant" | "org_subtree" | "org_unit" | "role" | "collab_space" | "user";
@@ -7323,7 +7119,6 @@ export interface components {
         };
         /**
          * InterruptState
-         * @description 运行中断请求的状态。
          * @enum {string}
          */
         InterruptState: "pending" | "resolved" | "cancelled" | "expired";
@@ -8181,10 +7976,7 @@ export interface components {
              */
             affiliations: components["schemas"]["MemberOrgAffiliationItemIn"][];
         };
-        /**
-         * MemoryCreateIn
-         * @description 人工新增记忆条目。
-         */
+        /** MemoryCreateIn */
         MemoryCreateIn: {
             /**
              * @description 归属范围
@@ -8245,16 +8037,13 @@ export interface components {
             pinned: boolean;
             /**
              * Operation Key
-             * @description 同范围幂等键：相同键相同内容返回原结果，同键异参拒绝
+             * @description 同范围幂等键：同键同内容返回原结果，同键异参拒绝
              * @example create-weekly-pref-1
              * @example null
              */
             operation_key?: string | null;
         };
-        /**
-         * MemoryEvidenceOut
-         * @description 记忆证据来源引用（不复制来源正文）。
-         */
+        /** MemoryEvidenceOut */
         MemoryEvidenceOut: {
             /**
              * @description 来源类型
@@ -8287,10 +8076,7 @@ export interface components {
              */
             source_state: components["schemas"]["MemorySourceState"];
         };
-        /**
-         * MemoryForgetIn
-         * @description 遗忘条目（需 If-Match 携带当前修订号）。
-         */
+        /** MemoryForgetIn */
         MemoryForgetIn: {
             /**
              * Note
@@ -8302,14 +8088,10 @@ export interface components {
         };
         /**
          * MemoryItemOrigin
-         * @description 记忆条目写入来源。
          * @enum {string}
          */
         MemoryItemOrigin: "manual" | "tool" | "extractor";
-        /**
-         * MemoryItemOut
-         * @description 记忆条目或待审建议详情。
-         */
+        /** MemoryItemOut */
         MemoryItemOut: {
             /**
              * Id
@@ -8435,7 +8217,7 @@ export interface components {
             review_note?: string | null;
             /**
              * Recallable
-             * @description 当前是否满足召回条件（生效、在有效期内且来源仍有效）
+             * @description 当前是否满足召回条件（生效、有效期内且来源有效）
              * @example true
              */
             recallable: boolean;
@@ -8458,10 +8240,7 @@ export interface components {
              */
             update_time: string;
         };
-        /**
-         * MemoryItemPageOut
-         * @description 记忆条目分页结果。
-         */
+        /** MemoryItemPageOut */
         MemoryItemPageOut: {
             /**
              * Items
@@ -8490,20 +8269,15 @@ export interface components {
         };
         /**
          * MemoryItemState
-         * @description 记忆条目生命周期状态；仅 active 参与召回与检索。
          * @enum {string}
          */
         MemoryItemState: "pending_review" | "active" | "applied" | "rejected" | "invalidated" | "forgotten";
         /**
          * MemoryKind
-         * @description 首版支持的记忆类别。
          * @enum {string}
          */
         MemoryKind: "preference" | "fact" | "decision" | "experience";
-        /**
-         * MemoryKindCountsOut
-         * @description 四类长期记忆的生效数量分布。
-         */
+        /** MemoryKindCountsOut */
         MemoryKindCountsOut: {
             /**
              * Preference
@@ -8536,14 +8310,10 @@ export interface components {
         };
         /**
          * MemoryLearningMode
-         * @description 个人、Agent 与项目范围的学习策略。
          * @enum {string}
          */
         MemoryLearningMode: "semi_auto" | "auto" | "review" | "off";
-        /**
-         * MemoryOverviewOut
-         * @description 当前用户在当前租户下跨四维授权可见记忆范围的分类总览。
-         */
+        /** MemoryOverviewOut */
         MemoryOverviewOut: {
             /**
              * Total Active
@@ -8587,27 +8357,24 @@ export interface components {
             personal: components["schemas"]["MemoryScopeOverviewItemOut"];
             /**
              * Agents
-             * @description 个人与专职智能体专属记忆范围列表（非零项排前）
+             * @description 个人与专职智能体专属记忆范围列表
              * @example []
              */
             agents?: components["schemas"]["MemoryScopeOverviewItemOut"][];
             /**
              * Projects
-             * @description 未归档自有项目工作区（含项目内专职 Agent）记忆范围列表（非零项排前）
+             * @description 未归档自有项目工作区记忆范围列表
              * @example []
              */
             projects?: components["schemas"]["MemoryScopeOverviewItemOut"][];
             /**
              * Spaces
-             * @description 未归档已加入协作空间记忆范围列表（非零项排前）
+             * @description 未归档已加入协作空间记忆范围列表
              * @example []
              */
             spaces?: components["schemas"]["MemoryScopeOverviewItemOut"][];
         };
-        /**
-         * MemoryRecallItemOut
-         * @description 召回预览中的单条记忆及其检索分数。
-         */
+        /** MemoryRecallItemOut */
         MemoryRecallItemOut: {
             /**
              * @description 回表核验后的记忆条目
@@ -8643,14 +8410,10 @@ export interface components {
         };
         /**
          * MemoryReviewDecision
-         * @description 待审建议处理决定。
          * @enum {string}
          */
         MemoryReviewDecision: "approve" | "reject";
-        /**
-         * MemoryReviewIn
-         * @description 审核待审建议（需 If-Match 携带建议当前修订号）。
-         */
+        /** MemoryReviewIn */
         MemoryReviewIn: {
             /**
              * @description 处理决定：approve 确认 / reject 驳回
@@ -8676,10 +8439,7 @@ export interface components {
              */
             note?: string | null;
         };
-        /**
-         * MemoryReviseIn
-         * @description 更正生效条目（需 If-Match 携带当前修订号，过期返回 412）。
-         */
+        /** MemoryReviseIn */
         MemoryReviseIn: {
             /**
              * Subject
@@ -8715,14 +8475,10 @@ export interface components {
         };
         /**
          * MemoryScopeKind
-         * @description 记忆归属范围维度（根为租户）。
          * @enum {string}
          */
         MemoryScopeKind: "personal" | "agent" | "project" | "project_agent" | "space";
-        /**
-         * MemoryScopeOut
-         * @description 记忆归属范围摘要。
-         */
+        /** MemoryScopeOut */
         MemoryScopeOut: {
             /**
              * Id
@@ -8756,10 +8512,7 @@ export interface components {
              */
             space_id?: string | null;
         };
-        /**
-         * MemoryScopeOverviewItemOut
-         * @description 单个授权可见记忆范围的聚合总览卡片。
-         */
+        /** MemoryScopeOverviewItemOut */
         MemoryScopeOverviewItemOut: {
             /**
              * @description 记忆范围维度（personal / agent / project / project_agent / space）
@@ -8775,7 +8528,7 @@ export interface components {
             scope_id?: number | null;
             /**
              * Label
-             * @description 范围展示名称（如 个人通用记忆、智能体名、项目名或协作空间标题）
+             * @description 范围展示名称
              * @example 产品研发工作区
              */
             label: string;
@@ -8802,7 +8555,7 @@ export interface components {
             space_id?: string | null;
             /**
              * Can Manage
-             * @description 当前用户是否对该范围具备新增、修订、审核与策略管理权
+             * @description 当前用户是否对该范围具备管理权
              * @default true
              * @example true
              */
@@ -8823,7 +8576,7 @@ export interface components {
             active_count: number;
             /**
              * Pending Review Count
-             * @description 待确认记忆建议数量（非空间管理员视角恒为 0）
+             * @description 待确认记忆建议数量
              * @default 0
              * @example 1
              */
@@ -8853,10 +8606,7 @@ export interface components {
              */
             updated_at?: string | null;
         };
-        /**
-         * MemoryScopeTargetIn
-         * @description 记忆归属范围定位；服务端按当前登录用户校验管理权，禁止指定其他用户。
-         */
+        /** MemoryScopeTargetIn */
         MemoryScopeTargetIn: {
             /**
              * @description 范围维度：personal / agent / project / project_agent / space
@@ -8885,10 +8635,7 @@ export interface components {
              */
             space_id?: string | null;
         };
-        /**
-         * MemorySearchOut
-         * @description 当前用户在指定范围内的记忆检索预览。
-         */
+        /** MemorySearchOut */
         MemorySearchOut: {
             /**
              * Items
@@ -8915,10 +8662,7 @@ export interface components {
              */
             semantic_enabled: boolean;
         };
-        /**
-         * MemorySettingsOut
-         * @description 范围记忆策略设置。
-         */
+        /** MemorySettingsOut */
         MemorySettingsOut: {
             /**
              * @description 已建立的范围；尚未建立时为空
@@ -8954,10 +8698,7 @@ export interface components {
              */
             policy_version: number;
         };
-        /**
-         * MemorySettingsUpdateIn
-         * @description 更新范围记忆策略设置（字段留空保持不变）。
-         */
+        /** MemorySettingsUpdateIn */
         MemorySettingsUpdateIn: {
             /**
              * @description 归属范围
@@ -8996,13 +8737,11 @@ export interface components {
         };
         /**
          * MemorySourceState
-         * @description 证据来源当前有效性。
          * @enum {string}
          */
         MemorySourceState: "valid" | "withdrawn";
         /**
          * MemorySourceType
-         * @description 证据来源类型。
          * @enum {string}
          */
         MemorySourceType: "manual" | "run_message" | "run_steering" | "ask_user_answer" | "space_message";
@@ -9048,7 +8787,7 @@ export interface components {
             owner_id: number;
             /**
              * Tenant Id
-             * @description 智能体所属租户 ID；空值表示平台级智能体
+             * @description 智能体所属租户 ID
              * @example 1
              * @example null
              */
@@ -9072,7 +8811,6 @@ export interface components {
         };
         /**
          * ModelCapability
-         * @description 模型实际验证或人工覆写的能力标签。
          * @enum {string}
          */
         ModelCapability: "text" | "vision" | "tools" | "streaming" | "structured_output" | "reasoning" | "embedding" | "rerank";
@@ -9104,7 +8842,7 @@ export interface components {
             model_kind: components["schemas"]["ModelKind"];
             /**
              * Capability Overrides
-             * @description 人工能力覆写（true 强制开启，false 强制关闭）
+             * @description 人工能力覆写开关
              * @example {
              *       "tools": true
              *     }
@@ -9120,7 +8858,7 @@ export interface components {
             context_window?: number | null;
             /**
              * Standard Model
-             * @description 手动映射的标准模型标识（如 openai:gpt-5），用于自动继承权威上下文窗口
+             * @description 手动映射的标准模型标识
              * @example openai:gpt-5
              * @example null
              */
@@ -9154,7 +8892,7 @@ export interface components {
              */
             status: 0 | 1;
             /**
-             * @description 逻辑模型归属作用域（tenant 租户级，platform 平台级统发）
+             * @description 逻辑模型归属作用域
              * @default tenant
              * @example tenant
              */
@@ -9163,14 +8901,8 @@ export interface components {
         /** ModelDeactivateOut */
         ModelDeactivateOut: {
             /**
-             * Model Id
-             * @description 已停用或删除的逻辑模型 ID
-             * @example 1
-             */
-            model_id: number;
-            /**
              * Status
-             * @description 操作后的模型状态（0 表示已停用）
+             * @description 操作后的状态（0 表示已停用）
              * @example 0
              */
             status: number;
@@ -9204,10 +8936,15 @@ export interface components {
              * @example 0
              */
             updated_automations: number;
+            /**
+             * Model Id
+             * @description 已停用或删除的逻辑模型 ID
+             * @example 1
+             */
+            model_id: number;
         };
         /**
          * ModelDefaultSlot
-         * @description 平台按业务角色划分的全局唯一默认模型槽位。
          * @enum {string}
          */
         ModelDefaultSlot: "chat_default" | "summary_default" | "embedding_default" | "rerank_default";
@@ -9318,7 +9055,7 @@ export interface components {
             provider_id: number;
             /**
              * Models
-             * @description 选中后要批量导入的模型及补充参数
+             * @description 选中后要批量导入的模型列表
              * @example [
              *       {
              *         "external_id": "Qwen3-32B"
@@ -9349,7 +9086,7 @@ export interface components {
             model_kind: components["schemas"]["ModelKind"];
             /**
              * Capability Overrides
-             * @description 人工覆写能力开关（true 强制开启，false 强制关闭）
+             * @description 人工覆写能力开关
              * @example {}
              */
             capability_overrides?: {
@@ -9363,7 +9100,7 @@ export interface components {
             context_window?: number | null;
             /**
              * Standard Model
-             * @description 手动映射的标准模型标识（如 openai:gpt-5）
+             * @description 手动映射的标准模型标识
              * @example openai:gpt-5
              * @example null
              */
@@ -9408,7 +9145,6 @@ export interface components {
         };
         /**
          * ModelKind
-         * @description 平台一等支持的模型模态类别。
          * @enum {string}
          */
         ModelKind: "chat" | "embedding" | "rerank";
@@ -9416,7 +9152,7 @@ export interface components {
         ModelMigrationIn: {
             /**
              * Mode
-             * @description 引用迁移策略：replace 批量替换为目标模型，follow_conversation 切回跟随对话模型（置空）
+             * @description 引用迁移策略：replace 替换，follow_conversation 置空
              * @example replace
              * @enum {string}
              */
@@ -9430,7 +9166,7 @@ export interface components {
             target_model_id?: number | null;
             /**
              * Agent Overrides
-             * @description 按智能体 ID 细粒度指定替换目标模型 ID（null 表示该智能体切回跟随对话模型）
+             * @description 按智能体 ID 细粒度指定替换目标模型 ID
              * @example {
              *       "10": 3
              *     }
@@ -9440,7 +9176,7 @@ export interface components {
             };
             /**
              * Inherit Tenant Grants
-             * @description 平台模型替换为另一平台模型时，是否自动为受影响租户补发目标模型的平台层租户授权（仅平台管理员可用）
+             * @description 是否自动为受影响租户补发目标平台模型授权
              * @default false
              * @example false
              */
@@ -9486,19 +9222,17 @@ export interface components {
             model_kind: components["schemas"]["ModelKind"];
             /**
              * Native Capabilities
-             * @description 基于 Pydantic AI 原生 ModelProfile 派生的默认能力列表
+             * @description 原生 ModelProfile 派生能力
              * @example [
              *       "text",
              *       "streaming",
-             *       "tools",
-             *       "vision",
-             *       "structured_output"
+             *       "tools"
              *     ]
              */
             native_capabilities?: components["schemas"]["ModelCapability"][];
             /**
              * Capability Overrides
-             * @description 人工覆写能力开关（true 强制开启，false 强制关闭）
+             * @description 人工覆写能力开关
              * @example {}
              */
             capability_overrides?: {
@@ -9506,7 +9240,7 @@ export interface components {
             };
             /**
              * Effective Capabilities
-             * @description 结合原生能力与人工覆写后的当前生效能力
+             * @description 原生与人工覆写后的生效能力
              * @example [
              *       "text",
              *       "streaming",
@@ -9547,21 +9281,21 @@ export interface components {
             context_window?: number | null;
             /**
              * Probed Context Window
-             * @description 最近一次上游探测自动识别的上下文窗口（Token 数）
+             * @description 最近一次上游探测识别的上下文窗口
              * @example 32768
              * @example null
              */
             probed_context_window?: number | null;
             /**
              * Standard Model
-             * @description 手动映射的标准模型标识（如 openai:gpt-5）
+             * @description 手动映射的标准模型标识
              * @example openai:gpt-5
              * @example null
              */
             standard_model?: string | null;
             /**
              * Effective Context Window
-             * @description 综合手动配置、标准模型映射与自动识别后的当前生效上下文窗口（Token 数）
+             * @description 当前生效上下文窗口（Token 数）
              * @example 400000
              * @example null
              */
@@ -9588,7 +9322,7 @@ export interface components {
             };
             /**
              * Supports Reasoning Effort
-             * @description 推理模型是否支持 low/medium/high 三档思考强度调节
+             * @description 是否支持思考强度三档调节
              * @default false
              * @example true
              * @example false
@@ -9596,7 +9330,7 @@ export interface components {
             supports_reasoning_effort: boolean;
             /**
              * Default Slots
-             * @description 该模型当前绑定的平台默认槽位列表
+             * @description 绑定的平台默认槽位列表
              * @example [
              *       "chat_default"
              *     ]
@@ -9604,7 +9338,7 @@ export interface components {
             default_slots?: components["schemas"]["ModelDefaultSlot"][];
             /**
              * Selectable
-             * @description 当以 usable 视图查询时表示当前上下文是否可选
+             * @description usable 视图下是否可选
              * @example true
              * @example null
              */
@@ -9673,7 +9407,7 @@ export interface components {
             share_scope: string;
             /**
              * Can Edit
-             * @description 当前主体是否可编辑该模型配置
+             * @description 当前主体是否可编辑
              * @default false
              * @example true
              */
@@ -9687,7 +9421,7 @@ export interface components {
             can_publish: boolean;
             /**
              * Can Grant
-             * @description 当前主体是否可管理该模型的授权分发
+             * @description 当前主体是否可管理授权分发
              * @default false
              * @example true
              */
@@ -9741,13 +9475,11 @@ export interface components {
         };
         /**
          * ModelProbeFailure
-         * @description 模型与能力探测的脱敏故障类别。
          * @enum {string}
          */
         ModelProbeFailure: "authentication" | "model_not_found" | "invalid_request" | "rate_limit" | "timeout" | "network" | "upstream" | "invalid_response" | "unsupported_capability" | "output_limit";
         /**
          * ModelProbeStatus
-         * @description 模型最近一次连通性探测状态。
          * @enum {string}
          */
         ModelProbeStatus: "idle" | "verified" | "failed";
@@ -9781,19 +9513,19 @@ export interface components {
             default_slots?: components["schemas"]["ModelDefaultSlot"][];
             /**
              * Project Count
-             * @description 绑定该模型作为默认模型的项目工作区数量
+             * @description 绑定该模型的项目工作区数量
              * @example 1
              */
             project_count: number;
             /**
              * Space Count
-             * @description 绑定该模型作为默认或路由模型的协作空间数量
+             * @description 绑定该模型的协作空间数量
              * @example 1
              */
             space_count: number;
             /**
              * Automation Count
-             * @description 绑定该模型作为覆写模型的自动化规则数量
+             * @description 绑定该模型的自动化规则数量
              * @example 0
              */
             automation_count: number;
@@ -9881,7 +9613,6 @@ export interface components {
         };
         /**
          * ModelThinkingMode
-         * @description 单次模型调用的思考偏好与推理强度档位，默认 auto 遵循上游或方言预设。
          * @enum {string}
          */
         ModelThinkingMode: "auto" | "enabled" | "disabled" | "low" | "medium" | "high";
@@ -9912,7 +9643,7 @@ export interface components {
             model_kind?: components["schemas"]["ModelKind"] | null;
             /**
              * Capability Overrides
-             * @description 人工能力覆写（true 强制开启，false 强制关闭，null 清除该项恢复原生；传空对象清空全部覆写）
+             * @description 人工能力覆写（null 恢复原生）
              * @example {
              *       "vision": false
              *     }
@@ -9928,7 +9659,7 @@ export interface components {
             context_window?: number | null;
             /**
              * Standard Model
-             * @description 手动映射的标准模型标识（如 openai:gpt-5），用于自动继承权威上下文窗口
+             * @description 手动映射的标准模型标识
              * @example openai:gpt-5
              * @example null
              */
@@ -9962,7 +9693,6 @@ export interface components {
         };
         /**
          * OrgSyncMode
-         * @description 组织架构同步模式。
          * @enum {string}
          */
         OrgSyncMode: "local" | "external_readonly";
@@ -10008,7 +9738,6 @@ export interface components {
         };
         /**
          * OrgUnitKind
-         * @description 组织单元类型。
          * @enum {string}
          */
         OrgUnitKind: "company" | "bureau" | "department" | "team" | "virtual";
@@ -10160,7 +9889,6 @@ export interface components {
         };
         /**
          * PermissionCode
-         * @description 细粒度治理权限编码。
          * @enum {string}
          */
         PermissionCode: "tenant:read" | "tenant:manage" | "org:read" | "org:manage" | "member:read" | "member:manage" | "role:read" | "role:manage" | "audit:read" | "agent:create" | "agent:grant" | "skill:create" | "skill:grant" | "mcp:create" | "mcp:grant" | "mcp:configure_identity_passthrough" | "mcp:configure_4a_token_passthrough" | "provider:manage" | "model:grant" | "approval:review" | "space:create" | "automation:create";
@@ -10179,10 +9907,7 @@ export interface components {
              */
             mail?: string | null;
         };
-        /**
-         * ProjectCreateIn
-         * @description 创建单人项目工作区请求体。
-         */
+        /** ProjectCreateIn */
         ProjectCreateIn: {
             /**
              * Name
@@ -10233,23 +9958,17 @@ export interface components {
              */
             pinned: boolean;
         };
-        /**
-         * ProjectDeleteIn
-         * @description 删除单人项目工作区选项。
-         */
+        /** ProjectDeleteIn */
         ProjectDeleteIn: {
             /**
              * Delete Sessions
-             * @description 是否同时逻辑删除工作区下所有会话；为 false 时将会话移回默认工作区
+             * @description 是否同时逻辑删除工作区下所有会话；false 时移回默认工作区
              * @default false
              * @example false
              */
             delete_sessions: boolean;
         };
-        /**
-         * ProjectFileBindIn
-         * @description 向项目工作区批量挂载共享参考文件请求体。
-         */
+        /** ProjectFileBindIn */
         ProjectFileBindIn: {
             /**
              * Artifact Ids
@@ -10267,10 +9986,7 @@ export interface components {
              */
             note?: string | null;
         };
-        /**
-         * ProjectFileOut
-         * @description 项目工作区共享参考文件与版本演化展示信息。
-         */
+        /** ProjectFileOut */
         ProjectFileOut: {
             /**
              * Id
@@ -10393,14 +10109,10 @@ export interface components {
         };
         /**
          * ProjectMemoryMode
-         * @description 单人项目读取模式：默认继承个人与当前 Agent 记忆，或仅限项目。
          * @enum {string}
          */
         ProjectMemoryMode: "default" | "project_isolated";
-        /**
-         * ProjectOut
-         * @description 单人项目工作区详情与汇总计数响应。
-         */
+        /** ProjectOut */
         ProjectOut: {
             /**
              * Id
@@ -10520,10 +10232,7 @@ export interface components {
              */
             updated_at: string;
         };
-        /**
-         * ProjectPageOut
-         * @description 单人项目工作区分页列表响应。
-         */
+        /** ProjectPageOut */
         ProjectPageOut: {
             /**
              * Items
@@ -10550,10 +10259,7 @@ export interface components {
              */
             page_size: number;
         };
-        /**
-         * ProjectUpdateIn
-         * @description 局部更新单人项目工作区请求体。
-         */
+        /** ProjectUpdateIn */
         ProjectUpdateIn: {
             /**
              * Name
@@ -10610,7 +10316,6 @@ export interface components {
         };
         /**
          * ProviderAuthType
-         * @description 模型通道支持的认证策略。
          * @enum {string}
          */
         ProviderAuthType: "none" | "bearer" | "api_key_header" | "static_headers" | "oauth2_client_credentials" | "hmac_ak_sk";
@@ -10635,18 +10340,15 @@ export interface components {
              */
             base_url: string;
             /**
-             * @description 认证策略；省略时根据是否传入密钥或请求头自动推断
+             * @description 认证策略；省略时自动推断
              * @example bearer
              */
             auth_type?: components["schemas"]["ProviderAuthType"] | null;
             /**
              * Auth Config
-             * @description 非敏感认证配置（自定义头名、OAuth2 地址、HMAC 模板、透传头映射等）
+             * @description 非敏感认证配置与透传头映射
              * @example {
-             *       "header_name": "X-Api-Key",
-             *       "passthrough_headers": {
-             *         "X-User-Id": "user_id"
-             *       }
+             *       "header_name": "X-Api-Key"
              *     }
              */
             auth_config?: {
@@ -10670,13 +10372,13 @@ export interface components {
             } | null;
             /**
              * Access Key
-             * @description HMAC/AK-SK 认证的 Access Key
+             * @description HMAC/AK-SK Access Key
              * @example ak-demo
              */
             access_key?: string | null;
             /**
              * Secret Key
-             * @description HMAC/AK-SK 认证的 Secret Key
+             * @description HMAC/AK-SK Secret Key
              * @example sk-demo
              */
             secret_key?: string | null;
@@ -10701,14 +10403,14 @@ export interface components {
             connect_timeout_seconds: number;
             /**
              * First Token Timeout Seconds
-             * @description 首字节/Prefill 响应超时秒数
+             * @description 首字节响应超时秒数
              * @default 120
              * @example 120
              */
             first_token_timeout_seconds: number;
             /**
              * Stream Idle Timeout Seconds
-             * @description 流式相邻分片空闲超时秒数
+             * @description 流式分片空闲超时秒数
              * @default 30
              * @example 30
              */
@@ -10734,7 +10436,7 @@ export interface components {
              */
             status: 0 | 1;
             /**
-             * @description 推理通道归属作用域（tenant 租户级，platform 平台级统发）
+             * @description 推理通道归属作用域
              * @default tenant
              * @example tenant
              */
@@ -10751,11 +10453,10 @@ export interface components {
             migration?: components["schemas"]["ModelMigrationIn"] | null;
             /**
              * Per Model
-             * @description 按模型 ID 单独指定的迁移策略覆写
+             * @description 按模型 ID 指定的迁移策略覆写
              * @example {
              *       "1": {
-             *         "mode": "replace",
-             *         "target_model_id": 2
+             *         "mode": "replace"
              *       }
              *     }
              */
@@ -10766,21 +10467,15 @@ export interface components {
         /** ProviderDeactivateOut */
         ProviderDeactivateOut: {
             /**
-             * Provider Id
-             * @description 已停用的推理通道连接 ID
-             * @example 1
-             */
-            provider_id: number;
-            /**
              * Status
-             * @description 操作后的通道状态（0 表示已停用）
+             * @description 操作后的状态（0 表示已停用）
              * @example 0
              */
             status: number;
             /**
              * Migrated Agents
              * @description 本次事务原子迁移的智能体数量
-             * @example 3
+             * @example 2
              */
             migrated_agents: number;
             /**
@@ -10807,10 +10502,15 @@ export interface components {
              * @example 0
              */
             updated_automations: number;
+            /**
+             * Provider Id
+             * @description 已停用的推理通道连接 ID
+             * @example 1
+             */
+            provider_id: number;
         };
         /**
          * ProviderKind
-         * @description 受支持的推理网关与开放协议类型。
          * @enum {string}
          */
         ProviderKind: "openai_chat" | "openai_responses";
@@ -10830,7 +10530,7 @@ export interface components {
             /**
              * Description
              * @description 适用场景简述
-             * @example 标准 /chat/completions、/embeddings、/rerank 兼容协议
+             * @example 标准 OpenAI 兼容协议
              */
             description: string;
             /**
@@ -10908,13 +10608,13 @@ export interface components {
             connect_timeout_seconds: number;
             /**
              * First Token Timeout Seconds
-             * @description 首字节/Prefill 响应超时秒数
+             * @description 首字节响应超时秒数
              * @example 120
              */
             first_token_timeout_seconds: number;
             /**
              * Stream Idle Timeout Seconds
-             * @description 流式相邻分片空闲超时秒数
+             * @description 流式分片空闲超时秒数
              * @example 30
              */
             stream_idle_timeout_seconds: number;
@@ -10950,7 +10650,7 @@ export interface components {
             owner_scope: components["schemas"]["AssetOwnerScope"];
             /**
              * Can Edit
-             * @description 当前主体是否具有编辑与管理该推理通道的权限
+             * @description 当前主体是否具有编辑权限
              * @default false
              * @example true
              */
@@ -11076,7 +10776,7 @@ export interface components {
              * Custom Headers
              * @description 敏感自定义请求头；省略保留，传 null 清除
              * @example {
-             *       "X-Auth-Token": "new-secret"
+             *       "X-Auth": "new"
              *     }
              */
             custom_headers?: {
@@ -11084,25 +10784,25 @@ export interface components {
             } | null;
             /**
              * Access Key
-             * @description HMAC/AK-SK Access Key；省略保留，传 null 清除
+             * @description HMAC/AK-SK Access Key
              * @example ak-new
              */
             access_key?: string | null;
             /**
              * Secret Key
-             * @description HMAC/AK-SK Secret Key；省略保留，传 null 清除
+             * @description HMAC/AK-SK Secret Key
              * @example sk-new
              */
             secret_key?: string | null;
             /**
              * Client Id
-             * @description OAuth2 客户端 ID；省略保留，传 null 清除
+             * @description OAuth2 客户端 ID
              * @example client-new
              */
             client_id?: string | null;
             /**
              * Client Secret
-             * @description OAuth2 客户端密钥；省略保留，传 null 清除
+             * @description OAuth2 客户端密钥
              * @example secret-new
              */
             client_secret?: string | null;
@@ -11114,19 +10814,19 @@ export interface components {
             connect_timeout_seconds?: number | null;
             /**
              * First Token Timeout Seconds
-             * @description 首字节/Prefill 响应超时秒数
+             * @description 首字节响应超时秒数
              * @example 180
              */
             first_token_timeout_seconds?: number | null;
             /**
              * Stream Idle Timeout Seconds
-             * @description 流式相邻分片空闲超时秒数
+             * @description 流式分片空闲超时秒数
              * @example 30
              */
             stream_idle_timeout_seconds?: number | null;
             /**
              * Max Concurrency
-             * @description 单通道最大在途请求并发数；null 清除上限
+             * @description 单通道最大在途请求并发数
              * @example 64
              */
             max_concurrency?: number | null;
@@ -11521,7 +11221,6 @@ export interface components {
         };
         /**
          * ResourceType
-         * @description 可授权治理资产类型。
          * @enum {string}
          */
         ResourceType: "mcp_connection" | "skill" | "agent" | "model";
@@ -11701,7 +11400,6 @@ export interface components {
         };
         /**
          * RoleSubjectType
-         * @description 角色绑定主体类型。
          * @enum {string}
          */
         RoleSubjectType: "user" | "org_unit" | "org_subtree";
@@ -11730,44 +11428,7 @@ export interface components {
             permissions?: components["schemas"]["PermissionCode"][] | null;
         };
         /**
-         * RunEvalSampleOut
-         * @description 从单次运行提取的提示词评测样本。
-         */
-        RunEvalSampleOut: {
-            /**
-             * Agent Id
-             * @description 关联的智能体 ID
-             * @example 1
-             */
-            agent_id?: number | null;
-            /**
-             * Source Run Id
-             * @description 来源运行 ID
-             * @example 550e8400-e29b-41d4-a716-446655440000
-             */
-            source_run_id: string;
-            /**
-             * Question
-             * @description 提取的用户输入问题正文
-             * @example 请总结本季度核心财务风险
-             */
-            question: string;
-            /**
-             * Reference Answer
-             * @description 提取的助手回答参考文本
-             * @example 本季度核心财务风险集中在应收账款回款周期拉长。
-             */
-            reference_answer?: string | null;
-            /**
-             * Expected Contains
-             * @description 建议的期望包含关键词片段
-             * @example 本季度核心财务风险
-             */
-            expected_contains?: string | null;
-        };
-        /**
          * RunExecutionMode
-         * @description 子代理执行编排模式：随父轮次同步或独立后台异步。
          * @enum {string}
          */
         RunExecutionMode: "sync" | "background";
@@ -12144,33 +11805,6 @@ export interface components {
              */
             elapsed_ms?: number | null;
         };
-        /** RunPageOut */
-        RunPageOut: {
-            /**
-             * Items
-             * @description 当前页运行列表
-             * @example []
-             */
-            items: components["schemas"]["RunOut"][];
-            /**
-             * Total
-             * @description 符合条件的运行总数
-             * @example 10
-             */
-            total: number;
-            /**
-             * Page
-             * @description 当前页码
-             * @example 1
-             */
-            page: number;
-            /**
-             * Page Size
-             * @description 每页数量
-             * @example 20
-             */
-            page_size: number;
-        };
         /** RunQueuedUpdateIn */
         RunQueuedUpdateIn: {
             /**
@@ -12182,7 +11816,6 @@ export interface components {
         };
         /**
          * RunState
-         * @description 运行任务的持久化状态。
          * @enum {string}
          */
         RunState: "queued" | "running" | "interrupted" | "cancel_requested" | "completed" | "failed" | "cancelled" | "timed_out";
@@ -12194,6 +11827,15 @@ export interface components {
              * @example 请重点核对 2026 年 Q4 华东区数据
              */
             content: string;
+            /**
+             * Priority
+             * @description 引导消息投递优先级：asap 在下一节点尽早注入（默认），when_idle 待本轮收尾空闲时投递
+             * @default asap
+             * @example asap
+             * @example when_idle
+             * @enum {string}
+             */
+            priority: "asap" | "when_idle";
         };
         /** RunSteerOut */
         RunSteerOut: {
@@ -12216,6 +11858,15 @@ export interface components {
              */
             content: string;
             /**
+             * Priority
+             * @description 引导消息当前投递优先级（asap 尽早注入或 when_idle 空闲投递）
+             * @default asap
+             * @example asap
+             * @example when_idle
+             * @enum {string}
+             */
+            priority: "asap" | "when_idle";
+            /**
              * Sender User Id
              * @description 提交该引导消息的用户 ID
              * @example 1
@@ -12236,7 +11887,7 @@ export interface components {
             /**
              * Pending Count
              * @description 当前待注入引导队列长度
-             * @default 1
+             * @default 0
              * @example 1
              */
             pending_count: number;
@@ -12247,82 +11898,7 @@ export interface components {
             state: components["schemas"]["RunState"];
         };
         /**
-         * RunStepListOut
-         * @description 单次运行的步骤快照清单。
-         */
-        RunStepListOut: {
-            /**
-             * Run Id
-             * @description 所属运行 ID
-             * @example 550e8400-e29b-41d4-a716-446655440000
-             */
-            run_id: string;
-            /**
-             * Steps
-             * @description 按执行顺序排列的步骤快照列表
-             * @example []
-             */
-            steps?: components["schemas"]["RunStepOut"][];
-        };
-        /**
-         * RunStepOut
-         * @description 单次运行的步骤快照摘要。
-         */
-        RunStepOut: {
-            /**
-             * Id
-             * @description 步骤快照 ID（即检查点 ID）
-             * @example 550e8400-e29b-41d4-a716-446655440000
-             */
-            id: string;
-            /**
-             * Run Id
-             * @description 所属运行 ID
-             * @example 550e8400-e29b-41d4-a716-446655440000
-             */
-            run_id: string;
-            /**
-             * Step Index
-             * @description 运行内单调步骤序号
-             * @example 1
-             */
-            step_index: number;
-            /**
-             * Node Name
-             * @description 产出该快照的运行节点名
-             * @example model
-             */
-            node_name: string;
-            /**
-             * Parent Checkpoint Id
-             * @description 前驱步骤快照 ID
-             * @example null
-             */
-            parent_checkpoint_id?: string | null;
-            /**
-             * Has Pending Interrupt
-             * @description 该步骤是否存在待处置中断
-             * @default false
-             * @example false
-             */
-            has_pending_interrupt: boolean;
-            /**
-             * Forkable
-             * @description 该步骤是否允许直接分叉出新会话
-             * @default false
-             * @example true
-             */
-            forkable: boolean;
-            /**
-             * Created At
-             * @description 步骤快照创建时间（UTC）
-             * @example 2026-12-12T10:00:00Z
-             */
-            created_at: string;
-        };
-        /**
          * RunTriggerSource
-         * @description 运行发起源：主会话用户输入、主控委派、用户直聊子代理、协作空间主动观察、专职智能体受控转交或收件箱响应式唤醒。
          * @enum {string}
          */
         RunTriggerSource: "user" | "delegation" | "user_direct" | "ambient" | "handoff" | "reactive_wakeup";
@@ -12433,27 +12009,27 @@ export interface components {
             mode: components["schemas"]["SessionApprovalMode"];
             /**
              * Version
-             * @description 会话放行策略的独立并发版本
+             * @description 放行策略并发版本
              * @default 1
              * @example 1
              */
             version: number;
             /**
              * Tools
-             * @description 已确认的固定工具集合
+             * @description 已确认工具集合
              * @example []
              */
             tools?: components["schemas"]["SessionApprovalToolOut"][];
             /**
              * Allow All Available
-             * @description 部署是否允许授予本对话全部允许
+             * @description 是否允许授予全部允许
              * @default true
              * @example true
              */
             allow_all_available: boolean;
             /**
              * Force Approval
-             * @description 部署是否强制全部 MCP 调用审批
+             * @description 是否强制全部 MCP 调用审批
              * @default false
              * @example false
              */
@@ -12480,14 +12056,14 @@ export interface components {
             tool_version: number;
             /**
              * Name
-             * @description 已允许工具的展示名称
+             * @description 已允许工具展示名称
              * @example 浏览器点击
              */
             name: string;
         };
         /**
          * SessionCancelOut
-         * @description 会话级结构化并发取消墓碑与批量止血结果。
+         * @description 会话级并发取消墓碑与批量止血结果。
          */
         SessionCancelOut: {
             /**
@@ -12498,41 +12074,37 @@ export interface components {
             session_id: string;
             /**
              * Cancel Epoch
-             * @description 更新后的会话取消墓碑世代号
+             * @description 更新后的取消墓碑世代号
              * @example 1
              */
             cancel_epoch: number;
             /**
              * Cancelled At
-             * @description 本次会话取消生效时间（UTC）
+             * @description 取消生效时间（UTC）
              * @example 2026-12-17T15:00:00Z
              */
             cancelled_at: string;
             /**
              * Cancelled Main Run Ids
-             * @description 本次被取消或请求取消的顶层主运行 ID 列表
-             * @example [
-             *       "550e8400-e29b-41d4-a716-446655440001"
-             *     ]
+             * @description 被取消的主运行 ID 列表
+             * @example []
              */
             cancelled_main_run_ids?: string[];
             /**
              * Cancelled Subagent Run Ids
-             * @description 本次被级联取消或请求取消的全部同步/后台/排队子代理运行 ID 列表
-             * @example [
-             *       "550e8400-e29b-41d4-a716-446655440002"
-             *     ]
+             * @description 被级联取消的子代理运行 ID 列表
+             * @example []
              */
             cancelled_subagent_run_ids?: string[];
             /**
              * Expired Inbox Count
-             * @description 本次批量作废的未消费会话收件箱事件条数
+             * @description 批量作废的未消费收件箱事件条数
              * @example 4
              */
             expired_inbox_count: number;
             /**
              * Active Cancelling Count
-             * @description 已发送实时取消信号、正处于有界优雅收尾（cancel_requested）的运行数量
+             * @description 正处于优雅收尾的运行数量
              * @example 2
              */
             active_cancelling_count: number;
@@ -12541,7 +12113,7 @@ export interface components {
         SessionCreateIn: {
             /**
              * Model Id
-             * @description 对话初始模型 ID；省略时跟随项目默认模型、智能体默认模型或平台默认模型
+             * @description 对话初始模型 ID
              * @example 1
              * @example null
              */
@@ -12555,14 +12127,14 @@ export interface components {
             title: string;
             /**
              * Project Id
-             * @description 所属项目工作区 ID；留空表示默认工作区
+             * @description 所属项目工作区 ID
              * @example 550e8400-e29b-41d4-a716-446655440000
              * @example null
              */
             project_id?: string | null;
             /**
              * Agent Id
-             * @description 指定对话绑定的智能体 ID；省略时按项目默认智能体或平台默认主控解析
+             * @description 绑定的智能体 ID
              * @example 1
              * @example null
              */
@@ -12570,7 +12142,7 @@ export interface components {
         };
         /**
          * SessionFileOut
-         * @description 会话级统一文件总览条目（含正式交付物最新版与用户上传附件）。
+         * @description 会话级统一文件总览条目。
          */
         SessionFileOut: {
             /**
@@ -12587,7 +12159,7 @@ export interface components {
             filename: string;
             /**
              * Media Type
-             * @description 服务端核验后的媒体类型
+             * @description 媒体类型
              * @example text/markdown
              */
             media_type: string;
@@ -12598,45 +12170,44 @@ export interface components {
              */
             byte_size: number;
             /**
-             * @description 文件来源（generated 或 upload）
+             * @description 文件来源
              * @example generated
              */
             source: components["schemas"]["ArtifactOrigin"];
             /**
-             * @description 可见范围（deliverable 或 internal）
+             * @description 可见范围
              * @default deliverable
              * @example deliverable
              */
             visibility: components["schemas"]["ArtifactVisibility"];
             /**
              * Available
-             * @description 当前是否可供预览和下载
+             * @description 是否可供预览下载
              * @default true
              * @example true
              */
             available: boolean;
             /**
              * Run Id
-             * @description 产出或关联该文件的运行 ID
+             * @description 关联运行 ID
              * @example 550e8400-e29b-41d4-a716-446655440001
              */
             run_id?: string | null;
             /**
              * Producer Name
-             * @description 产出者或上传者名称（如 主控助手、产品经理、用户上传）
+             * @description 产出者或上传者名称
              * @example 产品经理
              */
             producer_name?: string | null;
             /**
              * Producer Thread Id
-             * @description 子代理线程 ID（主控或上传附件为空）
-             * @example 550e8400-e29b-41d4-a716-446655440099
+             * @description 子代理线程 ID
              * @example null
              */
             producer_thread_id?: string | null;
             /**
              * Version Count
-             * @description 本会话中同名文件的历史版本总数
+             * @description 同名文件历史版本数
              * @default 1
              * @example 2
              */
@@ -12652,80 +12223,76 @@ export interface components {
         SessionMessageOut: {
             /**
              * Id
-             * @description 消息游标标识（数字 ID 字符串或继承消息 ID）
+             * @description 消息游标标识
              * @example 12
              */
             id: string;
             /**
              * Run Id
-             * @description 所属运行 ID；继承分支消息为空
+             * @description 所属运行 ID
              * @example 550e8400-e29b-41d4-a716-446655440000
              */
             run_id?: string | null;
             /**
              * Inherited
-             * @description 是否为从父会话继承的历史消息
+             * @description 是否为继承的历史消息
              * @default false
              * @example false
              */
             inherited: boolean;
             /**
-             * @description 消息所属运行的触发来源（如 user / reactive_wakeup / handoff）；历史继承消息可能为空
+             * @description 运行触发来源
              * @example user
-             * @example reactive_wakeup
              * @example null
              */
             trigger_source?: components["schemas"]["RunTriggerSource"] | null;
             /**
              * Agent Id
-             * @description 该消息所属运行实际执行的智能体 ID
+             * @description 执行智能体 ID
              * @example 2
              * @example null
              */
             agent_id?: number | null;
             /**
              * Agent Name
-             * @description 该消息所属运行实际执行的智能体展示名称
+             * @description 执行智能体名称
              * @example 法务审查专家
              * @example null
              */
             agent_name?: string | null;
             /**
              * Handoff From Run Id
-             * @description 触发本轮受控转交的来源运行 ID；非转交消息为空
-             * @example 550e8400-e29b-41d4-a716-446655440000
+             * @description 受控转交来源运行 ID
              * @example null
              */
             handoff_from_run_id?: string | null;
             /**
              * Handoff From Agent Name
-             * @description 发起本轮受控转交的来源智能体名称；非转交消息为空
-             * @example 法务审查专家
+             * @description 受控转交来源智能体名称
              * @example null
              */
             handoff_from_agent_name?: string | null;
             /**
              * Handoff Reason
-             * @description 专职智能体发起受控转交的原因说明；非转交消息为空
-             * @example 该问题涉及财务报表审计，转交财务助手处理
+             * @description 受控转交原因
              * @example null
              */
             handoff_reason?: string | null;
             /**
              * Model Id
-             * @description 该消息所属运行实际使用的模型 ID
+             * @description 实际使用模型 ID
              * @example 1
              */
             model_id?: number | null;
             /**
              * Model Name
-             * @description 模型当前目录名称
+             * @description 模型名称
              * @example 本地模型
              */
             model_name?: string | null;
             /**
              * Provider Name
-             * @description 模型供应商当前名称
+             * @description 供应商名称
              * @example 本地 vLLM
              */
             provider_name?: string | null;
@@ -12742,82 +12309,80 @@ export interface components {
             content: string;
             /**
              * Reasoning Content
-             * @description 本轮模型显式公开的思考文本
+             * @description 公开思考文本
              * @default
-             * @example 先核对输入资料。
+             * @example
              */
             reasoning_content: string;
             /**
              * Partial Content
-             * @description 失败、超时或取消前已公开的未完成正文
+             * @description 未完成正文
              * @default
              * @example
              */
             partial_content: string;
             /**
-             * @description 消息所属轮次的当前状态
+             * @description 轮次状态
              * @example completed
              */
             run_state?: components["schemas"]["RunState"] | null;
             /**
              * Failure Code
-             * @description 消息所属轮次的脱敏故障类别
+             * @description 脱敏故障类别
              * @example null
              */
             failure_code?: string | null;
             /**
-             * @description 本轮动态任务清单最新快照
+             * @description 动态任务清单快照
              * @example null
              */
             task_list?: components["schemas"]["TaskListSnapshotOut"] | null;
             /**
              * Subagents
-             * @description 本轮委派的子代理运行摘要列表
+             * @description 子代理运行摘要列表
              * @example []
              */
             subagents?: components["schemas"]["SubagentRunSummaryOut"][];
             /**
              * Mentioned Agents
-             * @description 用户本轮显式 @ 指定的专职智能体列表
+             * @description 本轮 @ 指定的智能体列表
              * @example []
              */
             mentioned_agents?: components["schemas"]["MentionedAgentOut"][];
             /**
              * Created At
-             * @description 消息创建时间（UTC）
+             * @description 创建时间（UTC）
              * @example 2026-10-26T14:00:00Z
              */
             created_at?: string | null;
             /**
              * Run Started At
-             * @description 消息所属运行首次进入执行态的时间（UTC）
-             * @example 2026-12-16T12:00:01Z
+             * @description 运行开始时间（UTC）
              * @example null
              */
             run_started_at?: string | null;
             /**
              * Run Finished At
-             * @description 消息所属运行进入终态的时间（UTC）
-             * @example 2026-12-16T12:01:25Z
+             * @description 运行结束时间（UTC）
              * @example null
              */
             run_finished_at?: string | null;
             /**
              * Elapsed Ms
-             * @description 消息所属运行进入终态后的总耗时（毫秒）
+             * @description 运行总耗时（毫秒）
              * @example 84000
              * @example null
              */
             elapsed_ms?: number | null;
             /**
              * Attachments
-             * @description 用户消息引用的上传文件
+             * @description 上传文件附件
              * @example []
              */
             attachments?: components["schemas"]["ArtifactReferenceOut"][];
             /**
              * Artifacts
-             * @description 助手消息关联的生成产物
+             * @description 助手生成产物
              * @example []
              */
             artifacts?: components["schemas"]["GeneratedArtifactReferenceOut"][];
@@ -12826,27 +12391,27 @@ export interface components {
         SessionMessagesPageOut: {
             /**
              * Items
-             * @description 按时间正序排列的当前页公开消息列表
+             * @description 当前页公开消息列表
              * @example []
              */
             items: components["schemas"]["SessionMessageOut"][];
             /**
              * Next Cursor
-             * @description 向前翻页加载更早消息的游标（传给 before 参数）
+             * @description 向前翻页游标
              * @example 10
              * @example null
              */
             next_cursor?: string | null;
             /**
              * Has More
-             * @description 是否存在更早的历史消息
+             * @description 是否存在更早消息
              * @default false
              * @example false
              */
             has_more: boolean;
             /**
              * Inherited Message Count
-             * @description 从父会话继承的历史消息条数
+             * @description 继承历史消息条数
              * @default 0
              * @example 0
              */
@@ -12858,14 +12423,13 @@ export interface components {
              */
             session_version: number;
             /**
-             * @description 当前会话 MCP 放行策略
+             * @description 会话 MCP 放行策略
              * @example {}
              */
             approval_policy?: components["schemas"]["SessionApprovalPolicyOut"];
         };
         /**
          * SessionModelReason
-         * @description 会话模型选择失败的机器可读原因。
          * @enum {string}
          */
         SessionModelReason: "model_unavailable" | "model_capability_mismatch" | "model_context_insufficient" | "session_busy" | "session_archived" | "session_version_changed" | "session_model_changed" | "model_thinking_mode_unsupported" | "model_output_limit_required";
@@ -12879,14 +12443,14 @@ export interface components {
             id: string;
             /**
              * Project Id
-             * @description 所属项目工作区 ID；为空表示默认工作区
+             * @description 所属项目工作区 ID
              * @example 550e8400-e29b-41d4-a716-446655440000
              * @example null
              */
             project_id?: string | null;
             /**
              * Project Name
-             * @description 所属项目工作区名称；为空表示默认工作区
+             * @description 所属项目工作区名称
              * @example 产品研发工作区
              * @example null
              */
@@ -12949,35 +12513,27 @@ export interface components {
             archived: boolean;
             /**
              * Version
-             * @description 会话并发乐观锁版本号
+             * @description 乐观锁版本号
              * @example 1
              */
             version: number;
             /**
              * Last Reply Preview
-             * @description 会话最近一次助手回复摘要预览
-             * @example 已完成本月账单核对并汇总关键差异。
+             * @description 最近一次助手回复摘要预览
+             * @example 已完成账单核对。
              * @example null
              */
             last_reply_preview?: string | null;
             /**
              * Topic Digest
-             * @description 会话结构化进展摘要投影（含目标、最新结论、关键产物与更新时间）
-             * @example {
-             *       "goal": "核对本月账单明细",
-             *       "key_artifacts": [
-             *         "bill-summary.md"
-             *       ],
-             *       "latest_conclusion": "已完成核对并输出汇总报告。",
-             *       "updated_at": "2026-12-16T08:00:00"
-             *     }
+             * @description 会话结构化进展摘要
              * @example null
              */
             topic_digest?: {
                 [key: string]: unknown;
             } | null;
             /**
-             * @description 当前会话 MCP 放行策略
+             * @description 会话 MCP 放行策略
              * @example {}
              */
             approval_policy?: components["schemas"]["SessionApprovalPolicyOut"];
@@ -13004,7 +12560,7 @@ export interface components {
             items: components["schemas"]["SessionOut"][];
             /**
              * Total
-             * @description 符合条件的会话数量
+             * @description 符合条件的会话总数
              * @example 1
              */
             total: number;
@@ -13025,7 +12581,7 @@ export interface components {
         SessionRewindIn: {
             /**
              * Before Run Id
-             * @description 要撤回的起始主运行 ID；该轮次及其之后的所有运行将被回退
+             * @description 要撤回的起始主运行 ID
              * @example 550e8400-e29b-41d4-a716-446655440000
              */
             before_run_id: string;
@@ -13033,34 +12589,32 @@ export interface components {
         /** SessionRewindOut */
         SessionRewindOut: {
             /**
-             * @description 回退后的最新会话对象
+             * @description 回退后的会话对象
              * @example {}
              */
             session: components["schemas"]["SessionOut"];
             /**
              * Rewound Run Ids
-             * @description 按时间正序被软删除的主运行 ID 列表
-             * @example [
-             *       "550e8400-e29b-41d4-a716-446655440000"
-             *     ]
+             * @description 被软删除的主运行 ID 列表
+             * @example []
              */
             rewound_run_ids?: string[];
             /**
              * Rewound Child Run Ids
-             * @description 随主运行一并软删除的子代理运行 ID 列表
+             * @description 被软删除的子代理运行 ID 列表
              * @example []
              */
             rewound_child_run_ids?: string[];
             /**
              * Restored Checkpoint Id
-             * @description 会话回拨后的已提交检查点 ID
+             * @description 回拨后的检查点 ID
              * @example ckpt-001
              * @example null
              */
             restored_checkpoint_id?: string | null;
             /**
              * Workspace Preserved
-             * @description 是否保留沙箱工作区文件与外部工具写操作
+             * @description 是否保留沙箱工作区文件
              * @default true
              * @example true
              */
@@ -13068,7 +12622,7 @@ export interface components {
         };
         /**
          * SessionRunSubmitIn
-         * @description 领域原生会话运行提交请求体（幂等键与会话版本通过 Idempotency-Key / If-Match 请求头传递）。
+         * @description 领域原生会话运行提交请求体。
          */
         SessionRunSubmitIn: {
             /**
@@ -13079,62 +12633,58 @@ export interface components {
             input_text: string;
             /**
              * Model Id
-             * @description 预期会话模型 ID（仅校验，不隐式切换）
+             * @description 预期会话模型 ID
              * @example 1
              * @example null
              */
             model_id?: number | null;
             /**
              * Require Mcp Approval
-             * @description 本轮要求所有 MCP 工具审批
+             * @description 是否要求全部 MCP 工具审批
              * @default false
              * @example false
              */
             require_mcp_approval: boolean;
             /**
              * Artifact Ids
-             * @description 本轮引用的已上传私有文件 ID
+             * @description 引用的已上传私有文件 ID
              * @example []
              */
             artifact_ids?: string[];
             /**
              * Context Artifact Ids
-             * @description 进入本轮模型上下文的附件 ID
+             * @description 进入上下文的附件 ID
              * @example []
              */
             context_artifact_ids?: string[];
             /**
-             * @description 本轮思考模式与强度覆盖；省略时跟随智能体默认配置（默认 auto）
+             * @description 思考模式覆盖
              * @example auto
-             * @example disabled
-             * @example low
-             * @example medium
-             * @example high
              * @example null
              */
             thinking_mode?: components["schemas"]["ModelThinkingMode"] | null;
             /**
              * Skill Ids
-             * @description 本轮临时挂载的 Skill ID 列表
+             * @description 临时挂载的 Skill ID 列表
              * @example []
              */
             skill_ids?: number[];
             /**
              * Mentioned Agent Ids
-             * @description 本轮显式 @ 指定的专职智能体 ID 列表
+             * @description 显式 @ 的专职智能体 ID 列表
              * @example []
              */
             mentioned_agent_ids?: number[];
             /**
              * Resume Task Id
-             * @description 显式恢复本会话任务档案中的指定历史任务 ID（自动还原目标、约束、决策、证据与未完成 DAG 步骤）
+             * @description 显式恢复的历史任务 ID
              * @example task-550e8400e29b
              * @example null
              */
             resume_task_id?: string | null;
             /**
              * Start New Task
-             * @description 设为 true 时显式开启全新独立任务，不继承会话中尚未结束的旧任务上下文
+             * @description 是否开启全新独立任务
              * @default false
              * @example false
              * @example true
@@ -13151,19 +12701,19 @@ export interface components {
             title?: string | null;
             /**
              * Archived
-             * @description 是否归档；可取消归档
+             * @description 是否归档
              * @example true
              */
             archived?: boolean | null;
             /**
              * Model Id
-             * @description 切换会话后续轮次使用的模型
+             * @description 切换后续轮次使用的模型 ID
              * @example 2
              */
             model_id?: number | null;
             /**
              * Project Id
-             * @description 移动会话所属项目工作区 ID；显式传 null 移回默认工作区
+             * @description 移动所属项目工作区 ID
              * @example 550e8400-e29b-41d4-a716-446655440000
              * @example null
              */
@@ -13222,7 +12772,6 @@ export interface components {
         };
         /**
          * SkillFileKind
-         * @description Skill 文件包中用于界面和能力分类的资源类别。
          * @enum {string}
          */
         SkillFileKind: "instruction" | "reference" | "script" | "asset" | "text";
@@ -13337,7 +12886,7 @@ export interface components {
             visibility: components["schemas"]["Visibility"];
             /**
              * Share Scope
-             * @description 共享授权范围（private 仅私有、scoped 指定主体共享、tenant 全租户共享、platform 平台共享）
+             * @description 共享授权范围（private/scoped/tenant/platform）
              * @default private
              * @example private
              * @example scoped
@@ -13357,7 +12906,7 @@ export interface components {
              */
             owner_scope: components["schemas"]["AssetOwnerScope"];
             /**
-             * @description 资产发布状态：draft 草稿，pending_approval 审批中，published 已发布，published_with_draft 已发布但有未发布改动
+             * @description 资产发布状态：draft/pending_approval/published/published_with_draft
              * @default draft
              * @example draft
              */
@@ -13659,26 +13208,23 @@ export interface components {
              */
             agent_id: number;
             /**
-             * @description 单员工具权限档位：inherit（默认跟随群默认权限）/ read_only / controlled_write / auto_approve
+             * @description 单员工具权限档位：inherit / read_only / controlled_write / auto_approve
              * @default inherit
              * @example inherit
-             * @example read_only
              * @example controlled_write
-             * @example auto_approve
              */
             access_tier: components["schemas"]["ToolApprovalMode"];
             /**
-             * @description 单员工具审批策略覆写：inherit（默认跟随群默认）/ trigger_user（仅发起人）/ space_admin（群主与管理员）/ agent_owner（AI员工所属人）；传 null 等价于 inherit
+             * @description 单员工具审批策略覆写：inherit / trigger_user / space_admin / agent_owner
              * @default inherit
              * @example inherit
              * @example trigger_user
-             * @example space_admin
              * @example null
              */
             approval_policy: components["schemas"]["SpaceApprovalPolicy"] | null;
             /**
              * Workspace Mode
-             * @description 群内任务沙箱工作区模式：isolated 隔离读写，readonly 只读隔离
+             * @description 群内任务沙箱工作区模式：isolated 或 readonly
              * @default isolated
              * @example isolated
              * @example readonly
@@ -13715,7 +13261,7 @@ export interface components {
             icon?: string | null;
             /**
              * Is Space Assistant
-             * @description 是否为协作空间内置群助手（零个人凭据，负责多话题编排与群内协作）
+             * @description 是否为协作空间内置群助手
              * @default false
              * @example false
              * @example true
@@ -13742,7 +13288,7 @@ export interface components {
              */
             delegated_by_name?: string | null;
             /**
-             * @description 单员配置的工具权限档位（可能为 inherit）
+             * @description 单员配置的工具权限档位
              * @example inherit
              * @example controlled_write
              */
@@ -13753,7 +13299,7 @@ export interface components {
              */
             effective_access_tier: components["schemas"]["ToolApprovalMode"];
             /**
-             * @description 单员配置的写操作审批策略（可能为 inherit）
+             * @description 单员配置的写操作审批策略
              * @example inherit
              * @example trigger_user
              */
@@ -13851,12 +13397,12 @@ export interface components {
         /** SpaceAgentUpdateIn */
         SpaceAgentUpdateIn: {
             /**
-             * @description 调整工具权限档位：inherit / read_only / controlled_write / auto_approve
+             * @description 调整工具权限档位
              * @example controlled_write
              */
             access_tier?: components["schemas"]["ToolApprovalMode"] | null;
             /**
-             * @description 调整工具审批策略：inherit / trigger_user（仅发起人）/ space_admin（群主与管理员）/ agent_owner（AI员工所属人）
+             * @description 调整工具审批策略
              * @example inherit
              * @example space_admin
              */
@@ -13876,13 +13422,11 @@ export interface components {
         };
         /**
          * SpaceAmbientAccessTier
-         * @description 协作空间智能感知（AMBIENT）触发时的工具权限档位上限。
          * @enum {string}
          */
         SpaceAmbientAccessTier: "inherit" | "controlled_write" | "read_only";
         /**
          * SpaceApprovalPolicy
-         * @description 空间内写操作审批人门禁策略（单员/群助手支持 inherit 跟随群默认）。
          * @enum {string}
          */
         SpaceApprovalPolicy: "inherit" | "trigger_user" | "space_admin" | "agent_owner";
@@ -13909,7 +13453,7 @@ export interface components {
             /**
              * Description
              * @description 群助手职责简介
-             * @example 协作空间内置群助手，负责群内对话、检索分析与多话题并行编排
+             * @example 协作空间内置群助手
              */
             description: string;
             /**
@@ -13921,12 +13465,12 @@ export interface components {
             /**
              * System Prompt
              * @description 群助手系统指令
-             * @example 你是当前协作空间内置的「群助手」...
+             * @example 你是当前协作空间内置的「群助手」
              */
             system_prompt: string;
             /**
              * Default Model Id
-             * @description 群助手专用模型 ID；null 表示跟随空间默认模型
+             * @description 群助手专用模型 ID；null 跟随空间默认模型
              * @example 1
              * @example null
              */
@@ -13937,13 +13481,13 @@ export interface components {
              */
             thinking_mode: components["schemas"]["ModelThinkingMode"];
             /**
-             * @description 群助手配置的工具权限档位（可能为 inherit）
+             * @description 群助手配置的工具权限档位
              * @example inherit
              * @example controlled_write
              */
             access_tier: components["schemas"]["ToolApprovalMode"];
             /**
-             * @description 按空间默认权限解析后的群助手实际生效权限档位
+             * @description 按空间默认权限解析后的实际生效权限档位
              * @example controlled_write
              */
             effective_access_tier: components["schemas"]["ToolApprovalMode"];
@@ -13953,14 +13497,14 @@ export interface components {
              */
             approval_policy: components["schemas"]["SpaceApprovalPolicy"];
             /**
-             * @description 群助手显式覆写的审批策略；null 表示继承空间默认审批策略
+             * @description 群助手显式覆写的审批策略；null 继承空间默认
              * @example space_admin
              * @example null
              */
             explicit_approval_policy?: components["schemas"]["SpaceApprovalPolicy"] | null;
             /**
              * Delegated By User Id
-             * @description 群助手外部工具与私有技能的凭据授权管理员 ID
+             * @description 群助手外部工具与私有技能凭据授权管理员 ID
              * @example 1
              * @example null
              */
@@ -13974,7 +13518,7 @@ export interface components {
             delegated_by_name?: string | null;
             /**
              * Credential Healthy
-             * @description 群助手当前已挂载技能与 MCP 的凭据授权是否健康
+             * @description 群助手凭据授权是否健康
              * @default true
              * @example true
              */
@@ -14002,7 +13546,7 @@ export interface components {
             mcp_connections?: components["schemas"]["AgentMcpConnectionIn"][];
             /**
              * Can Edit
-             * @description 当前登录成员是否有权编辑群助手配置（仅群主与管理员为 true）
+             * @description 当前登录成员是否有权编辑群助手配置
              * @default false
              * @example true
              * @example false
@@ -14026,7 +13570,7 @@ export interface components {
             /**
              * System Prompt
              * @description 更新群助手系统指令
-             * @example 你是华东项目群的专属群助手...
+             * @example 你是华东项目群的专属群助手
              */
             system_prompt?: string | null;
             /**
@@ -14043,14 +13587,13 @@ export interface components {
              */
             thinking_mode?: components["schemas"]["ModelThinkingMode"] | null;
             /**
-             * @description 更新群助手外部 MCP 工具权限档位：inherit / read_only / controlled_write / auto_approve
+             * @description 更新群助手外部 MCP 工具权限档位
              * @example inherit
              * @example controlled_write
-             * @example read_only
              */
             access_tier?: components["schemas"]["ToolApprovalMode"] | null;
             /**
-             * @description 覆写群助手写操作审批策略；传 null 继承空间默认审批策略
+             * @description 覆写群助手写操作审批策略；传 null 继承空间默认
              * @example space_admin
              * @example null
              */
@@ -14073,13 +13616,11 @@ export interface components {
         };
         /**
          * SpaceAutoRespondMode
-         * @description 协作空间智能感知自动响应模式。
          * @enum {string}
          */
         SpaceAutoRespondMode: "smart_assist" | "mention_only";
         /**
          * SpaceAutomationManagePolicy
-         * @description 空间自动任务管理权限策略。
          * @enum {string}
          */
         SpaceAutomationManagePolicy: "admins_only" | "all_members";
@@ -14106,19 +13647,19 @@ export interface components {
              */
             default_model_id?: number | null;
             /**
-             * @description 空间默认工具审批策略：trigger_user 仅发起人 / space_admin 群主与管理员 / agent_owner AI员工所属人（目标成员不在群内时自动回退至群主与管理员）
+             * @description 空间默认工具审批策略：trigger_user / space_admin / agent_owner
              * @default trigger_user
              * @example trigger_user
              */
             default_approval_policy: components["schemas"]["SpaceApprovalPolicy"];
             /**
-             * @description 空间默认工具权限档位：read_only 只读 / controlled_write 人工审批 / auto_approve 自动审批（不可为 inherit）
+             * @description 空间默认工具权限档位（不可为 inherit）
              * @default controlled_write
              * @example controlled_write
              */
             default_access_tier: components["schemas"]["ToolApprovalMode"];
             /**
-             * @description 智能感知（AMBIENT）触发时的工具权限档位上限：inherit 跟随群或智能体权限 / controlled_write 人工审批 / read_only 只读
+             * @description 智能感知触发时的工具权限档位上限
              * @default inherit
              * @example inherit
              * @example controlled_write
@@ -14126,14 +13667,14 @@ export interface components {
              */
             ambient_access_tier: components["schemas"]["SpaceAmbientAccessTier"];
             /**
-             * @description 群自动任务创建权限策略：all_members 全员可发起，admins_only 仅群主/管理员可发起
+             * @description 群自动任务创建权限策略
              * @default all_members
              * @example all_members
              * @example admins_only
              */
             automation_manage_policy: components["schemas"]["SpaceAutomationManagePolicy"];
             /**
-             * @description 智能感知自动响应模式：smart_assist 智能感知介入，mention_only 仅显式 @ 触发
+             * @description 智能感知自动响应模式：smart_assist 或 mention_only
              * @default smart_assist
              * @example smart_assist
              * @example mention_only
@@ -14154,13 +13695,10 @@ export interface components {
              */
             router_model_id?: number | null;
             /**
-             * @description 话题路由与智能感知专用模型的思考模式与强度（默认 disabled）
+             * @description 话题路由与智能感知专用模型的思考模式与强度
              * @default disabled
              * @example disabled
              * @example auto
-             * @example low
-             * @example medium
-             * @example high
              */
             router_thinking_mode: components["schemas"]["ModelThinkingMode"];
             /**
@@ -14195,7 +13733,7 @@ export interface components {
             space_id: string;
             /**
              * Artifact Id
-             * @description 底层对象存储产物 ID（用于下载与预览）
+             * @description 底层对象存储产物 ID
              * @example 550e8400-e29b-41d4-a716-446655440000
              */
             artifact_id: string;
@@ -14277,7 +13815,7 @@ export interface components {
             change_summary?: string | null;
             /**
              * Available
-             * @description 底层对象存储产物是否仍处于有效可下载与可挂载状态
+             * @description 底层对象存储产物是否有效可下载与可挂载
              * @default true
              * @example true
              * @example false
@@ -14292,7 +13830,6 @@ export interface components {
         };
         /**
          * SpaceFileSource
-         * @description 空间群文件来源分类。
          * @enum {string}
          */
         SpaceFileSource: "user_upload" | "agent_generated" | "automation_generated";
@@ -14370,7 +13907,6 @@ export interface components {
         };
         /**
          * SpaceMemberRole
-         * @description 协作空间真人成员角色。
          * @enum {string}
          */
         SpaceMemberRole: "owner" | "admin" | "member";
@@ -14386,7 +13922,7 @@ export interface components {
         SpaceMentionItemOut: {
             /**
              * Type
-             * @description 提及目标类型：user 真人成员、agent 专职智能体、space_assistant 内置群助手
+             * @description 提及目标类型：user / agent / space_assistant
              * @example agent
              * @example space_assistant
              * @enum {string}
@@ -14446,7 +13982,7 @@ export interface components {
             session_id?: string | null;
             /**
              * Reply To Seq
-             * @description 引用的前置消息序号（指向同目标回复时自动续接原话题会话）
+             * @description 引用的前置消息序号
              * @example 5
              * @example null
              */
@@ -14477,12 +14013,9 @@ export interface components {
              */
             require_mcp_approval: boolean;
             /**
-             * @description 本轮思考模式与强度覆盖；省略时跟随智能体默认配置（默认 auto）
+             * @description 本轮思考模式与强度覆盖
              * @example auto
              * @example disabled
-             * @example low
-             * @example medium
-             * @example high
              * @example null
              */
             thinking_mode?: components["schemas"]["ModelThinkingMode"] | null;
@@ -14496,7 +14029,7 @@ export interface components {
             message: components["schemas"]["SpaceMessageOut"];
             /**
              * Runs
-             * @description 本次确定性唤醒并同步派生的 Agent 运行句柄列表；需路由模型判定归属话题的唤醒运行将在后台并发路由后通过空间 run.state SSE 实时推送
+             * @description 本次确定性唤醒并同步派生的 Agent 运行句柄列表
              * @example []
              */
             runs?: components["schemas"]["SpaceRunSummaryOut"][];
@@ -14676,7 +14209,7 @@ export interface components {
              */
             default_model_id?: number | null;
             /**
-             * @description 空间默认工具审批策略：trigger_user 仅发起人 / space_admin 群主与管理员 / agent_owner AI员工所属人
+             * @description 空间默认工具审批策略
              * @example trigger_user
              */
             default_approval_policy: components["schemas"]["SpaceApprovalPolicy"];
@@ -14880,14 +14413,14 @@ export interface components {
             run_id: string;
             /**
              * Parent Run Id
-             * @description 父运行 ID；顶层主运行为空，子代理运行指向其父运行 ID
+             * @description 父运行 ID；顶层主运行为空
              * @example 550e8400-e29b-41d4-a716-446655440000
              * @example null
              */
             parent_run_id?: string | null;
             /**
              * Run Kind
-             * @description 运行类型：main 顶层主任务，subagent 幕后子代理运行
+             * @description 运行类型：main 或 subagent
              * @default main
              * @example main
              * @example subagent
@@ -14895,7 +14428,7 @@ export interface components {
              */
             run_kind: "main" | "subagent";
             /**
-             * @description 运行执行模式：sync 同步等待，background 后台异步
+             * @description 运行执行模式：sync 或 background
              * @default sync
              * @example sync
              * @example background
@@ -14903,22 +14436,22 @@ export interface components {
             execution_mode: components["schemas"]["RunExecutionMode"];
             /**
              * Handoff From Run Id
-             * @description 受控转交来源运行 ID；非转交任务为空
+             * @description 受控转交来源运行 ID
              * @example 550e8400-e29b-41d4-a716-446655440000
              * @example null
              */
             handoff_from_run_id?: string | null;
             /**
              * Handoff From Agent Name
-             * @description 受控转交来源智能体名称；非转交任务为空
+             * @description 受控转交来源智能体名称
              * @example 电网调度助手
              * @example null
              */
             handoff_from_agent_name?: string | null;
             /**
              * Handoff Reason
-             * @description 受控转交原因说明；非转交任务为空
-             * @example 该需求超出当前专职职责范围，转交对应专职继续处理
+             * @description 受控转交原因说明
+             * @example 转交对应专职继续处理
              * @example null
              */
             handoff_reason?: string | null;
@@ -15000,7 +14533,7 @@ export interface components {
             /**
              * Failure Message
              * @description 可安全展示的中文失败原因说明
-             * @example 模型请求失败，请稍后重试或切换模型
+             * @example 模型请求失败，请稍后重试
              * @example null
              */
             failure_message?: string | null;
@@ -15054,21 +14587,21 @@ export interface components {
             updated_at: string;
             /**
              * Started At
-             * @description 运行首次进入执行态的时间（UTC）；尚未开始执行或历史数据为空
+             * @description 运行首次进入执行态的时间（UTC）
              * @example 2026-12-16T12:00:01Z
              * @example null
              */
             started_at?: string | null;
             /**
              * Finished At
-             * @description 运行进入终态的时间（UTC）；运行中为空
+             * @description 运行进入终态的时间（UTC）
              * @example 2026-12-16T12:01:25Z
              * @example null
              */
             finished_at?: string | null;
             /**
              * Elapsed Ms
-             * @description 运行进入终态后的总耗时（毫秒）；进行中为空
+             * @description 运行进入终态后的总耗时（毫秒）
              * @example 84000
              * @example null
              */
@@ -15076,7 +14609,6 @@ export interface components {
         };
         /**
          * SpaceSenderType
-         * @description 空间时间线消息发送方类型。
          * @enum {string}
          */
         SpaceSenderType: "user" | "agent" | "system" | "automation";
@@ -15136,13 +14668,13 @@ export interface components {
             archived: boolean;
             /**
              * Automation Id
-             * @description 关联自动任务规则 ID（非空表示自动任务专属会话）
+             * @description 关联自动任务规则 ID
              * @example null
              */
             automation_id?: string | null;
             /**
              * Active Run Count
-             * @description 该话题会话当前正在执行或排队中的任务数
+             * @description 该话题会话当前活跃或排队中的任务数
              * @default 0
              * @example 0
              */
@@ -15188,17 +14720,17 @@ export interface components {
              */
             default_model_id?: number | null;
             /**
-             * @description 更新空间默认工具审批策略：trigger_user 仅发起人 / space_admin 群主与管理员 / agent_owner AI员工所属人
+             * @description 更新空间默认工具审批策略
              * @example space_admin
              */
             default_approval_policy?: components["schemas"]["SpaceApprovalPolicy"] | null;
             /**
-             * @description 更新空间默认工具权限档位：read_only / controlled_write / auto_approve（不可为 inherit）
+             * @description 更新空间默认工具权限档位（不可为 inherit）
              * @example controlled_write
              */
             default_access_tier?: components["schemas"]["ToolApprovalMode"] | null;
             /**
-             * @description 更新智能感知（AMBIENT）触发时的工具权限档位上限：inherit / controlled_write / read_only
+             * @description 更新智能感知触发时的工具权限档位上限
              * @example inherit
              * @example controlled_write
              * @example read_only
@@ -15592,31 +15124,6 @@ export interface components {
                 [key: string]: string;
             };
         };
-        /** StagnationAlertResolveIn */
-        StagnationAlertResolveIn: {
-            /**
-             * @description 语义停滞告警中断类型标识 (enum property replaced by openapi-typescript)
-             * @enum {string}
-             */
-            kind: "stagnation_alert";
-            /**
-             * Decision
-             * @description 停滞告警处置决定（继续或停止）
-             * @example approve
-             * @enum {string}
-             */
-            decision: "approve" | "resolve" | "answer" | "stop" | "reject";
-            /**
-             * Answer
-             * @description 可选的继续执行纠偏指导或补充说明
-             * @example {
-             *       "guidance": "跳过当前报错接口，改用本地历史数据继续分析"
-             *     }
-             */
-            answer?: {
-                [key: string]: unknown;
-            } | null;
-        };
         /** StandardModelOut */
         StandardModelOut: {
             /**
@@ -15665,41 +15172,37 @@ export interface components {
         };
         /**
          * SubagentRunSubmitIn
-         * @description 用户在子代理线程内直接发起新一轮对话的提交请求体（幂等键通过 Idempotency-Key 请求头传递）。
+         * @description 用户在子代理线程内直接发起新一轮对话的提交请求体。
          */
         SubagentRunSubmitIn: {
             /**
              * Input Text
-             * @description 发送给子代理的本轮补充指令或提问内容
-             * @example 请顺便核查不可抗力条款
+             * @description 补充指令或提问内容
+             * @example 请核查不可抗力条款
              */
             input_text: string;
             /**
              * Require Mcp Approval
-             * @description 本轮是否要求所有 MCP 调用均审批
+             * @description 是否要求全部 MCP 调用审批
              * @default false
              * @example false
              */
             require_mcp_approval: boolean;
             /**
              * Artifact Ids
-             * @description 本轮引用的已上传私有文件 ID
+             * @description 引用的已上传私有文件 ID
              * @example []
              */
             artifact_ids?: string[];
             /**
              * Context Artifact Ids
-             * @description 进入本轮模型上下文的附件 ID
+             * @description 进入上下文的附件 ID
              * @example []
              */
             context_artifact_ids?: string[];
             /**
-             * @description 本轮思考模式与强度覆盖；省略时跟随智能体默认配置（默认 auto）
+             * @description 思考模式覆盖
              * @example auto
-             * @example disabled
-             * @example low
-             * @example medium
-             * @example high
              * @example null
              */
             thinking_mode?: components["schemas"]["ModelThinkingMode"] | null;
@@ -15714,43 +15217,43 @@ export interface components {
             id: string;
             /**
              * Thread Id
-             * @description 子代理检查点线程 ID
+             * @description 子代理线程 ID
              * @example 550e8400-e29b-41d4-a716-446655440099
              */
             thread_id: string;
             /**
              * Agent Id
-             * @description 专职 Agent ID；临时动态子代理为空
+             * @description 专职 Agent ID
              * @example 2
              * @example null
              */
             agent_id?: number | null;
             /**
              * Agent Name
-             * @description 专职 Agent 名称或临时子代理角色名
+             * @description 智能体或临时角色名
              * @example 法务审查专家
              */
             agent_name?: string | null;
             /**
              * Display Name
-             * @description 委派任务标题或角色展示名
+             * @description 委派任务标题
              * @example 审查合同条款
              */
             display_name?: string | null;
             /**
-             * @description 子代理工作区隔离模式（shared/readonly/isolated）
+             * @description 工作区隔离模式
              * @default shared
              * @example isolated
              */
             workspace_mode: components["schemas"]["AgentWorkspaceMode"];
             /**
-             * @description 子代理轮次发起源（delegation 主控委派或 user_direct 用户直聊）
+             * @description 轮次发起源
              * @default delegation
              * @example delegation
              */
             trigger_source: components["schemas"]["RunTriggerSource"];
             /**
-             * @description 子代理执行模式（sync 同步或 background 后台异步）
+             * @description 执行模式
              * @default sync
              * @example sync
              */
@@ -15773,28 +15276,28 @@ export interface components {
             interrupt_kind?: components["schemas"]["InterruptKind"] | null;
             /**
              * Answer
-             * @description 子代理最终可见交付正文
+             * @description 最终可见交付正文
              * @default
              * @example 已完成条款核查。
              */
             answer: string;
             /**
              * Partial Content
-             * @description 失败、超时或取消前已公开的正文
+             * @description 终态前已公开正文
              * @default
              * @example
              */
             partial_content: string;
             /**
              * Reasoning Content
-             * @description 子代理公开思考过程
+             * @description 公开思考过程
              * @default
              * @example
              */
             reasoning_content: string;
             /**
              * Artifacts
-             * @description 子代理发布的生成产物
+             * @description 生成的交付产物
              * @example []
              */
             artifacts?: components["schemas"]["GeneratedArtifactReferenceOut"][];
@@ -15806,7 +15309,7 @@ export interface components {
             created_at: string;
             /**
              * Started At
-             * @description 最近一轮首次进入执行态的时间（UTC）；尚未开始执行或历史数据为空
+             * @description 首次执行时间（UTC）
              * @example 2026-10-26T14:00:01Z
              * @example null
              */
@@ -15819,7 +15322,7 @@ export interface components {
             finished_at?: string | null;
             /**
              * Elapsed Ms
-             * @description 最近一轮进入终态后的总耗时（毫秒）；进行中为空
+             * @description 总耗时（毫秒）
              * @example 11000
              * @example null
              */
@@ -15841,88 +15344,88 @@ export interface components {
             session_id: string;
             /**
              * Agent Id
-             * @description 专职 Agent ID；临时子代理为空
+             * @description 专职 Agent ID
              * @example 2
              * @example null
              */
             agent_id?: number | null;
             /**
              * Agent Name
-             * @description 专职 Agent 名称或临时角色名
+             * @description 智能体或临时角色名
              * @example 法务审查专家
              */
             agent_name?: string | null;
             /**
              * Display Name
-             * @description 子代理任务标题或角色展示名
+             * @description 子代理任务标题
              * @example 审查合同条款
              */
             display_name?: string | null;
             /**
-             * @description 子代理工作区隔离模式（shared/readonly/isolated）
+             * @description 工作区隔离模式
              * @default shared
              * @example isolated
              */
             workspace_mode: components["schemas"]["AgentWorkspaceMode"];
             /**
-             * @description 子代理最近一轮状态
+             * @description 最近一轮状态
              * @example completed
              */
             latest_state: components["schemas"]["RunState"];
             /**
              * Latest Run Id
-             * @description 子代理最近一轮运行 ID
+             * @description 最近一轮运行 ID
              * @example 550e8400-e29b-41d4-a716-446655440002
              */
             latest_run_id: string;
             /**
-             * @description 最近一轮的执行模式（sync 同步或 background 后台异步）
+             * @description 最近执行模式
              * @default sync
              * @example sync
              */
             execution_mode: components["schemas"]["RunExecutionMode"];
             /**
              * Pending Main Sync Count
-             * @description 尚未被主对话上下文读取的新增异步完成轮次数
+             * @description 待同步回主对话轮次数
              * @default 0
              * @example 0
              */
             pending_main_sync_count: number;
             /**
-             * @description 最近一轮挂起中的人工中断类型
+             * @description 挂起中断类型
              * @example null
              */
             interrupt_kind?: components["schemas"]["InterruptKind"] | null;
             /**
              * Pending Interrupt Id
-             * @description 最近一轮挂起中的人工中断 ID
+             * @description 挂起中断 ID
              * @example null
              */
             pending_interrupt_id?: string | null;
             /**
              * Main Run Active
-             * @description 主会话当前是否存在进行中的主运行
+             * @description 主会话是否存在进行中的主运行
              * @default false
              * @example false
              */
             main_run_active: boolean;
             /**
              * Can Steer
-             * @description 当前是否可向运行中的子代理追加中途引导
+             * @description 是否可追加中途引导
              * @default false
              * @example false
              */
             can_steer: boolean;
             /**
              * Can Send Message
-             * @description 当前是否可直接向该子代理发起新一轮对话
+             * @description 是否可直接发起新一轮对话
              * @default true
              * @example true
              */
             can_send_message: boolean;
             /**
              * Turns
-             * @description 按时间正序排列的完整子代理轮次列表
+             * @description 完整子代理轮次列表
              * @example []
              */
             turns?: components["schemas"]["SubagentThreadTurnOut"][];
@@ -15943,118 +15446,118 @@ export interface components {
             session_id: string;
             /**
              * Agent Id
-             * @description 专职 Agent ID；临时子代理为空
+             * @description 专职 Agent ID
              * @example 2
              * @example null
              */
             agent_id?: number | null;
             /**
              * Agent Name
-             * @description 专职 Agent 名称或临时角色名
+             * @description 智能体或临时角色名
              * @example 法务审查专家
              */
             agent_name?: string | null;
             /**
              * Display Name
-             * @description 子代理任务标题或角色展示名
+             * @description 子代理任务标题
              * @example 审查合同条款
              */
             display_name?: string | null;
             /**
-             * @description 子代理工作区隔离模式（shared/readonly/isolated）
+             * @description 工作区隔离模式
              * @default shared
              * @example isolated
              */
             workspace_mode: components["schemas"]["AgentWorkspaceMode"];
             /**
              * Latest Run Id
-             * @description 该线程最近一次子运行 ID
+             * @description 最近子运行 ID
              * @example 550e8400-e29b-41d4-a716-446655440002
              */
             latest_run_id: string;
             /**
-             * @description 该线程最近一次子运行状态
+             * @description 最近子运行状态
              * @example completed
              */
             latest_state: components["schemas"]["RunState"];
             /**
              * Latest Failure Code
-             * @description 最近一次子运行的脱敏故障类别
+             * @description 最近脱敏故障类别
              * @example null
              */
             latest_failure_code?: string | null;
             /**
-             * @description 当前挂起中的人工中断类型
+             * @description 挂起中的中断类型
              * @example null
              */
             interrupt_kind?: components["schemas"]["InterruptKind"] | null;
             /**
              * Pending Interrupt Id
-             * @description 当前挂起中的人工中断 ID
+             * @description 挂起中的中断 ID
              * @example null
              */
             pending_interrupt_id?: string | null;
             /**
              * Turn Count
-             * @description 该子代理线程总轮次数
+             * @description 线程总轮次数
              * @default 1
              * @example 2
              */
             turn_count: number;
             /**
              * User Turn Count
-             * @description 用户直接在该子代理线程补充对话的轮次数
+             * @description 用户直聊轮次数
              * @default 0
              * @example 1
              */
             user_turn_count: number;
             /**
-             * @description 最近一轮的发起源
+             * @description 最近发起源
              * @default delegation
              * @example delegation
              */
             latest_trigger_source: components["schemas"]["RunTriggerSource"];
             /**
-             * @description 最近一轮的执行模式（sync 同步或 background 后台异步）
+             * @description 最近执行模式
              * @default sync
              * @example sync
              */
             execution_mode: components["schemas"]["RunExecutionMode"];
             /**
              * Pending Main Sync Count
-             * @description 尚未被主对话上下文读取的新增异步完成轮次数（含用户直聊与后台异步）
+             * @description 待同步回主对话轮次数
              * @default 0
              * @example 1
              */
             pending_main_sync_count: number;
             /**
              * Latest Deliverables
-             * @description 该子代理线程最新或未读的正式交付产物列表
+             * @description 最新交付产物列表
              * @example []
              */
             latest_deliverables?: components["schemas"]["GeneratedArtifactReferenceOut"][];
             /**
              * Latest Answer
-             * @description 最近一轮可见答复摘要
+             * @description 最近可见答复摘要
              * @default
              * @example 已完成条款核查。
              */
             latest_answer: string;
             /**
              * Created At
-             * @description 子代理线程创建时间（UTC）
+             * @description 创建时间（UTC）
              * @example 2026-10-26T14:00:00Z
              */
             created_at: string;
             /**
              * Updated At
-             * @description 子代理线程最近更新时间（UTC）
+             * @description 最近更新时间（UTC）
              * @example 2026-10-26T14:01:00Z
              */
             updated_at: string;
             /**
              * Finished At
-             * @description 最近一轮进入终态的时间（UTC）
+             * @description 最近终态时间（UTC）
              * @example 2026-10-26T14:01:00Z
              */
             finished_at?: string | null;
@@ -16074,13 +15577,13 @@ export interface components {
              */
             parent_run_id?: string | null;
             /**
-             * @description 本轮发起源（delegation 或 user_direct）
+             * @description 本轮发起源
              * @default delegation
              * @example delegation
              */
             trigger_source: components["schemas"]["RunTriggerSource"];
             /**
-             * @description 本轮子运行状态
+             * @description 本轮运行状态
              * @example completed
              */
             state: components["schemas"]["RunState"];
@@ -16091,21 +15594,21 @@ export interface components {
              */
             failure_code?: string | null;
             /**
-             * @description 当前挂起的人工中断类型
+             * @description 挂起中断类型
              * @example null
              */
             interrupt_kind?: components["schemas"]["InterruptKind"] | null;
             /**
              * Pending Interrupt Id
-             * @description 当前挂起的人工中断 ID
+             * @description 挂起中断 ID
              * @example null
              */
             pending_interrupt_id?: string | null;
             /**
              * Input Text
-             * @description 本轮输入指令或用户补充内容
+             * @description 本轮输入内容
              * @default
-             * @example 请重点核查违约金条款
+             * @example 请核查违约金条款
              */
             input_text: string;
             /**
@@ -16117,38 +15620,38 @@ export interface components {
             answer: string;
             /**
              * Partial Content
-             * @description 失败、取消或超时前已公开的正文片段
+             * @description 终态前公开正文片段
              * @default
              * @example
              */
             partial_content: string;
             /**
              * Reasoning Content
-             * @description 本轮公开思考正文
+             * @description 公开思考正文
              * @default
              * @example
              */
             reasoning_content: string;
             /**
-             * @description 本轮动态任务清单最新快照
+             * @description 动态任务清单快照
              * @example null
              */
             task_list?: components["schemas"]["TaskListSnapshotOut"] | null;
             /**
              * Attachments
-             * @description 本轮引用的上传附件
+             * @description 引用附件
              * @example []
              */
             attachments?: components["schemas"]["ArtifactReferenceOut"][];
             /**
              * Artifacts
-             * @description 本轮生成的交付产物
+             * @description 生成产物
              * @example []
              */
             artifacts?: components["schemas"]["GeneratedArtifactReferenceOut"][];
             /**
              * Frames
-             * @description 按 AG-UI 协议投影的完整执行过程事件帧
+             * @description AG-UI 过程事件帧
              * @example []
              */
             frames?: {
@@ -16156,33 +15659,33 @@ export interface components {
             }[];
             /**
              * Event Seq
-             * @description 本轮最新源事件序号
+             * @description 最新源事件序号
              * @default 0
              * @example 12
              */
             event_seq: number;
             /**
              * Created At
-             * @description 本轮创建时间（UTC）
+             * @description 创建时间（UTC）
              * @example 2026-10-26T14:00:00Z
              */
             created_at: string;
             /**
              * Started At
-             * @description 本轮首次进入执行态的时间（UTC）；尚未开始执行或历史数据为空
+             * @description 首次执行时间（UTC）
              * @example 2026-10-26T14:00:01Z
              * @example null
              */
             started_at?: string | null;
             /**
              * Finished At
-             * @description 本轮终态时间（UTC）
+             * @description 终态时间（UTC）
              * @example 2026-10-26T14:00:12Z
              */
             finished_at?: string | null;
             /**
              * Elapsed Ms
-             * @description 本轮进入终态后的总耗时（毫秒）；进行中为空
+             * @description 总耗时（毫秒）
              * @example 11000
              * @example null
              */
@@ -16254,7 +15757,7 @@ export interface components {
             source?: string | null;
             /**
              * Artifact Id
-             * @description 关联的不可变交付物或归档 Artifact ID
+             * @description 关联交付物 Artifact ID
              * @example 550e8400-e29b-41d4-a716-446655440010
              * @example null
              */
@@ -16262,13 +15765,12 @@ export interface components {
         };
         /**
          * TaskItemStatus
-         * @description 运行期动态任务清单项状态。
          * @enum {string}
          */
         TaskItemStatus: "pending" | "in_progress" | "completed" | "failed" | "skipped" | "cancelled";
         /**
          * TaskLifecycleStatus
-         * @description 长期任务生命周期状态单一真相枚举（供任务档案与 DTO 共同派生）。
+         * @description 长期任务生命周期状态单一真相枚举。
          * @enum {string}
          */
         TaskLifecycleStatus: "active" | "paused" | "completed" | "cancelled" | "failed" | "archived";
@@ -16309,7 +15811,7 @@ export interface components {
             depends_on?: string[];
             /**
              * Assigned Run Ids
-             * @description 关联执行该任务项的子运行 ID 列表
+             * @description 关联子运行 ID 列表
              * @example [
              *       "550e8400-e29b-41d4-a716-446655440001"
              *     ]
@@ -16318,7 +15820,7 @@ export interface components {
             assigned_run_ids?: string[];
             /**
              * Deliverable Artifact Ids
-             * @description 该任务项关联产出的正式交付物 ID 列表
+             * @description 关联交付物 ID 列表
              * @example [
              *       "550e8400-e29b-41d4-a716-446655440010"
              *     ]
@@ -16343,13 +15845,13 @@ export interface components {
             revision: number;
             /**
              * Task Id
-             * @description 长期任务唯一标识，用于在会话多目标任务档案中追踪与显式恢复指定任务
+             * @description 长期任务唯一标识
              * @example task-550e8400e29b
              * @example null
              */
             task_id?: string | null;
             /**
-             * @description 长期任务生命周期状态（active|paused|completed|cancelled|failed|archived）
+             * @description 长期任务生命周期状态
              * @example active
              * @example cancelled
              * @example null
@@ -16362,23 +15864,23 @@ export interface components {
              *       {
              *         "id": "1",
              *         "status": "completed",
-             *         "title": "核对本月账单明细"
+             *         "title": "核对账单"
              *       }
              *     ]
              */
             items?: components["schemas"]["TaskListItemOut"][];
             /**
              * Objective
-             * @description 长期任务最终业务目标（独立于对话消息历史持久化）
-             * @example 完成跨季度供应链成本归因调研并输出正式报告
+             * @description 长期任务业务目标
+             * @example 完成跨季度成本归因调研并输出报告
              * @example null
              */
             objective?: string | null;
             /**
              * Constraints
-             * @description 长期任务必须持续遵守的业务约束列表
+             * @description 长期任务业务约束列表
              * @example [
-             *       "仅采用近 12 个月审计确认口径数据"
+             *       "仅采用近 12 个月审计口径"
              *     ]
              * @example []
              */
@@ -16387,27 +15889,26 @@ export interface components {
              * Acceptance Criteria
              * @description 长期任务验收条件列表
              * @example [
-             *       "每项核心结论均关联可追溯数据证据或正式交付物"
+             *       "结论均关联可追溯证据"
              *     ]
              * @example []
              */
             acceptance_criteria?: string[];
             /**
              * Decisions
-             * @description 执行过程中已确认的关键业务或技术决策列表
+             * @description 已确认关键决策列表
              * @example [
-             *       "统一按含税口径归集跨境物流费用"
+             *       "按含税口径归集跨境物流费用"
              *     ]
              * @example []
              */
             decisions?: string[];
             /**
              * Evidence
-             * @description 已核实沉淀的证据及交付物引用列表
+             * @description 已核实证据引用列表
              * @example [
              *       {
-             *         "source": "finance_q3.xlsx",
-             *         "summary": "Q3 物流成本同比上升 12%"
+             *         "summary": "Q3 成本上升 12%"
              *       }
              *     ]
              * @example []
@@ -16474,7 +15975,6 @@ export interface components {
         };
         /**
          * TenantKind
-         * @description 租户类型。
          * @enum {string}
          */
         TenantKind: "enterprise" | "personal";
@@ -16612,7 +16112,6 @@ export interface components {
         };
         /**
          * TenantMemberStatus
-         * @description 租户成员状态。
          * @enum {string}
          */
         TenantMemberStatus: "active" | "suspended";
@@ -16841,81 +16340,6 @@ export interface components {
              * @example once
              */
             scope: components["schemas"]["SessionApprovalScope"];
-        };
-        /** ToolReconciliationItemIn */
-        ToolReconciliationItemIn: {
-            /**
-             * Action Id
-             * @description 待核对工具操作记录稳定 ID
-             * @example 550e8400-e29b-41d4-a716-446655440000
-             */
-            action_id: string;
-            /**
-             * Outcome
-             * @description 人工核对结论：确认成功、确认未执行或结束为未解决
-             * @example confirm_succeeded
-             * @enum {string}
-             */
-            outcome: "confirm_succeeded" | "confirm_not_executed" | "close_unresolved";
-            /**
-             * Evidence
-             * @description 核对凭据或人工调查说明（确认成功时不能为空）
-             * @example {
-             *       "remote_receipt_id": "TX-20261219-001"
-             *     }
-             */
-            evidence?: {
-                [key: string]: unknown;
-            };
-            /**
-             * Result Summary
-             * @description 可选的核对结果摘要，恢复后反馈给模型
-             * @example 已通过远端账单确认扣款成功，单号 TX-20261219-001
-             */
-            result_summary?: string | null;
-            /**
-             * Retry Requested
-             * @description 仅在 confirm_not_executed 下允许请求以新动作身份重试
-             * @default false
-             * @example false
-             */
-            retry_requested: boolean;
-            /**
-             * Acknowledge Risk
-             * @description 请求人工重做时必须显式确认重复副作用风险
-             * @default false
-             * @example false
-             */
-            acknowledge_risk: boolean;
-        };
-        /** ToolReconciliationResolveIn */
-        ToolReconciliationResolveIn: {
-            /**
-             * @description 不确定工具副作用人工核对中断类型标识 (enum property replaced by openapi-typescript)
-             * @enum {string}
-             */
-            kind: "tool_reconciliation";
-            /**
-             * Decision
-             * @description 核对处置决定（提交结构化核对结论或停止任务；禁止用普通批准隐式确认已执行）
-             * @example resolve
-             * @enum {string}
-             */
-            decision: "resolve" | "stop";
-            /**
-             * Reconciliations
-             * @description 逐项工具操作核对结论列表
-             * @example null
-             */
-            reconciliations?: components["schemas"]["ToolReconciliationItemIn"][] | null;
-            /**
-             * Answer
-             * @description 兼容结构化核对载体（可包含 reconciliations 列表）
-             * @example null
-             */
-            answer?: {
-                [key: string]: unknown;
-            } | null;
         };
         /** UnpublishIn */
         UnpublishIn: {
@@ -17248,7 +16672,6 @@ export interface components {
         Visibility: "private" | "public";
         /**
          * WebhookAuthMode
-         * @description Inbound Webhook 回调鉴权模式。
          * @enum {string}
          */
         WebhookAuthMode: "bearer_token" | "hmac_sha256";
@@ -17320,7 +16743,6 @@ export interface components {
         };
         /**
          * WorkspaceFileSource
-         * @description 项目工作区文件来源类型。
          * @enum {string}
          */
         WorkspaceFileSource: "user_upload" | "agent_generated" | "automation_generated";
@@ -21255,7 +20677,7 @@ export interface operations {
     list_automations_route_api_v2_automations_get: {
         parameters: {
             query?: {
-                /** @description 归属域筛选：personal 个人任务，space 我所在协作群任务，all 全部 */
+                /** @description 归属域筛选：personal / space / all */
                 scope?: "personal" | "space" | "all";
                 /** @description 按指定协作空间 ID 筛选群任务 */
                 space_id?: string | null;
@@ -21725,7 +21147,7 @@ export interface operations {
                 include_automated?: boolean;
                 /** @description 按所属项目工作区 ID 筛选 */
                 project_id?: string | null;
-                /** @description 仅筛选未归属任何项目工作区的默认工作区会话 */
+                /** @description 仅筛选默认工作区会话 */
                 unassigned?: boolean;
                 /** @description 页码 */
                 page?: number;
@@ -22010,7 +21432,7 @@ export interface operations {
     list_session_messages_route_api_v2_sessions__session_id__messages_get: {
         parameters: {
             query?: {
-                /** @description 向前翻页游标（消息 ID） */
+                /** @description 向前翻页游标 */
                 before?: string | null;
                 /** @description 每页消息条数 */
                 limit?: number;
@@ -22068,7 +21490,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description 当请求头 Accept 包含 text/event-stream 时直接返回 SSE 事件流 */
+            /** @description Accept 包含 text/event-stream 时直接返回 SSE 事件流 */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -22275,7 +21697,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description 当请求头 Accept 包含 text/event-stream 时直接返回子代理 SSE 事件流 */
+            /** @description Accept 包含 text/event-stream 时直接返回 SSE 事件流 */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -24450,53 +23872,6 @@ export interface operations {
             };
         };
     };
-    list_runs_route_api_v2_runs_get: {
-        parameters: {
-            query?: {
-                /** @description 按会话 ID 筛选 */
-                session_id?: string | null;
-                /** @description 按运行状态筛选 */
-                state?: components["schemas"]["RunState"] | null;
-                /** @description 是否包含委派子运行 */
-                include_subagents?: boolean;
-                /** @description 页码 */
-                page?: number;
-                /** @description 每页数量 */
-                page_size?: number;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["RunPageOut"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
     trigger_external_event_route_api_v2_runs_events__correlation_key__post: {
         parameters: {
             query?: never;
@@ -24703,123 +24078,6 @@ export interface operations {
             };
         };
     };
-    list_run_steps_route_api_v2_runs__run_id__steps_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                run_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["RunStepListOut"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    fork_run_step_route_api_v2_runs__run_id__steps__step_id__fork_post: {
-        parameters: {
-            query?: never;
-            header?: {
-                "Idempotency-Key"?: string | null;
-            };
-            path: {
-                run_id: string;
-                step_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            201: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["SessionOut"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    extract_evaluation_sample_route_api_v2_runs__run_id__to_evaluation_sample_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                run_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["RunEvalSampleOut"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
     list_run_children_route_api_v2_runs__run_id__children_get: {
         parameters: {
             query?: never;
@@ -24983,45 +24241,6 @@ export interface operations {
             };
         };
     };
-    get_run_interrupt_route_api_v2_runs__run_id__interrupts__interrupt_id__get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                run_id: string;
-                interrupt_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["InterruptOut"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
     resolve_run_interrupt_route_api_v2_runs__run_id__interrupts__interrupt_id__resolve_post: {
         parameters: {
             query?: never;
@@ -25034,7 +24253,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["ToolApprovalResolveIn"] | components["schemas"]["ToolReconciliationResolveIn"] | components["schemas"]["UserQuestionResolveIn"] | components["schemas"]["StagnationAlertResolveIn"];
+                "application/json": components["schemas"]["ToolApprovalResolveIn"] | components["schemas"]["UserQuestionResolveIn"];
             };
         };
         responses: {
@@ -25246,51 +24465,6 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    read_artifact_slice_route_api_v2_artifacts__artifact_id__slices_get: {
-        parameters: {
-            query?: {
-                /** @description Unicode 字符起始偏移 */
-                offset?: number;
-                /** @description 单次返回最大字符数 */
-                limit?: number;
-                /** @description 可选的文件 SHA-256 校验值 */
-                expected_sha256?: string | null;
-            };
-            header?: never;
-            path: {
-                artifact_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ArtifactSliceOut"];
-                };
             };
             /** @description Not found */
             404: {

@@ -8,7 +8,6 @@ import {
   CircleAlert,
   ListChecks,
   LoaderCircle,
-  MessageSquarePlus,
   MessageSquareText,
   Plug,
   Sparkles,
@@ -78,12 +77,6 @@ function phaseInfo(
     if (reply.state === 'interrupted' && reply.interruptKind === 'user_question') {
       return { status: '等待你的回复', full: '等待你的回复' };
     }
-    if (reply.state === 'interrupted' && reply.interruptKind === 'tool_reconciliation') {
-      return { status: '等待人工核对', full: '等待人工核对' };
-    }
-    if (reply.state === 'interrupted' && reply.interruptKind === 'stagnation_alert') {
-      return { status: '执行停滞，等待确认', full: '执行停滞，等待确认' };
-    }
     if (reply.state === 'interrupted') {
       return { status: '等待审批确认', full: '等待审批确认' };
     }
@@ -143,12 +136,6 @@ function liveStatusLine(
 
   if (reply.state === 'interrupted' && reply.interruptKind === 'user_question') {
     return '等待你补充信息后继续执行';
-  }
-  if (reply.state === 'interrupted' && reply.interruptKind === 'tool_reconciliation') {
-    return '存在结果未确认的外部写操作，等待核对后继续';
-  }
-  if (reply.state === 'interrupted' && reply.interruptKind === 'stagnation_alert') {
-    return '执行出现停滞，等待确认是否继续或补充指导';
   }
   if (isHumanInterrupt(reply.state, reply.interruptKind)) {
     return '等待人工审批确认后继续执行';
@@ -484,21 +471,6 @@ export const RunProcess = memo(function RunProcess({
                             </p>
                           </CollapsibleContent>
                         </Collapsible>
-                      </li>
-                    );
-                  }
-
-                  if (step.kind === 'steering') {
-                    return (
-                      <li
-                        key={step.id}
-                        className="flex items-start gap-2 rounded-md bg-[var(--nw-primary-subtle)]/70 px-2 py-1.5 text-xs text-[var(--nw-type-accent)]"
-                      >
-                        <MessageSquarePlus className="mt-0.5 size-3.5 shrink-0" />
-                        <span className="min-w-0 flex-1 break-words">
-                          <span className="font-medium">已补充引导：</span>
-                          {step.content}
-                        </span>
                       </li>
                     );
                   }

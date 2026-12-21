@@ -1,11 +1,5 @@
 import type { ThinkingMode } from '@/api/agents';
-import {
-  runApi,
-  sessionApi,
-  type ApprovalScope,
-  type InterruptResolveInput,
-  type ToolReconciliationItemInput,
-} from '@/api/chat';
+import { runApi, sessionApi, type ApprovalScope, type InterruptResolveInput } from '@/api/chat';
 import { useUiStore } from '@/layouts/uiStore';
 
 /** 输入框提交的内容：附件已上传，mentionedAgentIds / skillIds 为本轮临时指定的 AI员工与技能。 */
@@ -57,7 +51,7 @@ export function submitMessageQueued(
   return sessionApi.enqueueRun(sessionId, buildRunPayload(input), options);
 }
 
-/** 中断处置决定：工具审批（含放行范围）、操作核对、回答提问或停滞告警确认。 */
+/** 中断处置决定：工具审批（含放行范围）或回答提问。 */
 export type ApprovalDecision =
   | {
       kind?: 'tool_approval';
@@ -71,47 +65,25 @@ export type ApprovalDecision =
       scope?: ApprovalScope;
     }
   | {
-      kind: 'tool_reconciliation';
-      decision: 'resolve' | 'stop';
-      reconciliations?: ToolReconciliationItemInput[];
-    }
-  | {
       kind: 'user_question';
       decision: 'answer' | 'stop' | 'reject';
       answer?: { selected: string[]; custom_text?: string | null };
-    }
-  | {
-      kind: 'stagnation_alert';
-      decision: 'approve' | 'stop';
-      answer?: { guidance?: string };
     };
 
-/** V2 原生接口处置人工中断（工具审批、操作核对、提问或停滞告警），完成后由前端续跟事件流。 */
+/** V2 原生接口处置人工中断（工具审批或提问），完成后由前端续跟事件流。 */
 export function resolveInterrupt(runId: string, interruptId: string, decision: ApprovalDecision) {
   const payload: InterruptResolveInput =
-    decision.kind === 'tool_reconciliation'
+    decision.kind === 'user_question'
       ? {
-          kind: 'tool_reconciliation',
+          kind: 'user_question',
           decision: decision.decision,
-          reconciliations: decision.reconciliations ?? null,
+          answer: decision.answer ?? null,
         }
-      : decision.kind === 'user_question'
-        ? {
-            kind: 'user_question',
-            decision: decision.decision,
-            answer: decision.answer ?? null,
-          }
-        : decision.kind === 'stagnation_alert'
-          ? {
-              kind: 'stagnation_alert',
-              decision: decision.decision,
-              answer: decision.answer ?? null,
-            }
-          : {
-              kind: 'tool_approval',
-              decision: decision.decision,
-              decisions: 'decisions' in decision ? decision.decisions : null,
-              scope: decision.scope ?? 'once',
-            };
+      : {
+          kind: 'tool_approval',
+          decision: decision.decision,
+          decisions: 'decisions' in decision ? decision.decisions : null,
+          scope: decision.scope ?? 'once',
+        };
   return runApi.resolveInterrupt(runId, interruptId, payload);
 }

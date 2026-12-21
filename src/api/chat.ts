@@ -49,16 +49,11 @@ export type RunSummary = components['schemas']['RunOut'];
 type RunQueuedUpdateInput = components['schemas']['RunQueuedUpdateIn'];
 export type RunInterrupt = components['schemas']['InterruptOut'];
 export type RunSteerResult = components['schemas']['RunSteerOut'];
+type RunSteerInput = components['schemas']['RunSteerIn'];
+export type SteerPriority = RunSteerInput['priority'];
 type ToolApprovalResolveInput = components['schemas']['ToolApprovalResolveIn'];
-export type ToolReconciliationItemInput = components['schemas']['ToolReconciliationItemIn'];
-type ToolReconciliationResolveInput = components['schemas']['ToolReconciliationResolveIn'];
 type UserQuestionResolveInput = components['schemas']['UserQuestionResolveIn'];
-type StagnationAlertResolveInput = components['schemas']['StagnationAlertResolveIn'];
-export type InterruptResolveInput =
-  | ToolApprovalResolveInput
-  | ToolReconciliationResolveInput
-  | UserQuestionResolveInput
-  | StagnationAlertResolveInput;
+export type InterruptResolveInput = ToolApprovalResolveInput | UserQuestionResolveInput;
 export type Artifact = components['schemas']['ArtifactOut'];
 type ArtifactUploadInitInput = components['schemas']['ArtifactUploadInitIn'];
 type ArtifactUploadInitResult = components['schemas']['ArtifactUploadInitOut'];
@@ -305,10 +300,10 @@ export const runApi = {
       headers: expectedVersion !== undefined ? ifMatch(expectedVersion) : undefined,
       json: { input_text: inputText } satisfies RunQueuedUpdateInput,
     }),
-  steer: (runId: string, content: string) =>
+  steer: (runId: string, content: string, priority: SteerPriority = 'asap') =>
     request<RunSteerResult>(`/runs/${encodeURIComponent(runId)}/steer`, {
       method: 'POST',
-      json: { content },
+      json: { content, priority } satisfies RunSteerInput,
     }),
   interrupts: (runId: string, state?: 'pending' | 'resolved' | 'cancelled', signal?: AbortSignal) =>
     request<RunInterrupt[]>(

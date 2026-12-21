@@ -32,12 +32,11 @@ export interface CallActivity {
   failureReason?: string;
 }
 
-/** 处理过程的一步，按实际发生顺序排列：公开思考、中间说明、能力调用与中途引导。 */
+/** 处理过程的一步，按实际发生顺序排列：公开思考、中间说明与能力调用。 */
 export type Step =
   | { kind: 'reasoning'; id: string; text: string; startedAt?: number; finishedAt?: number }
   | { kind: 'text'; id: string; text: string }
-  | { kind: 'call'; id: string; call: CallActivity }
-  | { kind: 'steering'; id: string; content: string; createdAt?: string };
+  | { kind: 'call'; id: string; call: CallActivity };
 
 /** 待审批的一次调用：call_id 用于逐项决定；预览为脱敏后的目标与数量。 */
 export interface ApprovalAction {
@@ -60,37 +59,13 @@ export interface AskUserQuestion {
   custom_placeholder?: string | null;
 }
 
-export interface StagnationAlertInfo {
-  code?: string;
-  reason: string;
-  diagnostics?: Record<string, unknown>;
-  suggestedPrompts?: string[];
-}
-
-export type ReconciliationOutcome =
-  'confirm_succeeded' | 'confirm_not_executed' | 'close_unresolved';
-
-export interface ReconciliationAction {
-  action_id: string;
-  call_id?: string;
-  name: string;
-  args_summary?: string;
-  args_digest?: string;
-  dispatched_at?: string | null;
-  allowed_outcomes?: ReconciliationOutcome[];
-  recovery?: Record<string, unknown> | null;
-}
-
-/** 等待人工处置的中断（工具审批、操作核对、用户提问或停滞告警）。 */
+/** 等待人工处置的中断（工具审批或用户提问）。 */
 export interface Approval {
   id: string;
-  kind: 'tool_approval' | 'tool_reconciliation' | 'user_question' | 'stagnation_alert';
+  kind: 'tool_approval' | 'user_question';
   actions: ApprovalAction[];
   allowedScopes: ApprovalScope[];
   question?: AskUserQuestion;
-  stagnation?: StagnationAlertInfo;
-  reconciliationActions?: ReconciliationAction[];
-  reconciliationOptions?: ReconciliationOutcome[];
 }
 
 /** 委派子代理执行摘要（来自历史消息或实时多路复用流）。 */
@@ -134,7 +109,7 @@ export interface Reply {
   elapsedMs?: number;
   /** 运行开始时间（RUN_STARTED 的时间戳），审批恢复后保持不变。 */
   startedAt?: number;
-  /** 累计消耗 token，运行中随 y-point.run.metrics 更新。 */
+  /** 累计消耗 token，运行中随 y-point.run-state 更新。 */
   totalTokens?: number;
   /** 回答完成时间（助手消息的创建时间）。 */
   finishedAt?: string;
@@ -372,80 +347,6 @@ export function buildTurnsFromMessages(items: SessionMessage[]): Turn[] {
   return turns;
 }
 
-const VALID_RECONCILIATION_OUTCOMES = new Set<ReconciliationOutcome>([
-  'confirm_succeeded',
-  'confirm_not_executed',
-  'close_unresolved',
-]);
-
-function normalizeReconciliationOutcomes(raw: unknown): ReconciliationOutcome[] | undefined {
-  if (!Array.isArray(raw)) return undefined;
-  const list = raw.filter(
-    (item): item is ReconciliationOutcome =>
-      typeof item === 'string' && VALID_RECONCILIATION_OUTCOMES.has(item as ReconciliationOutcome),
-  );
-  return list.length > 0 ? list : undefined;
-}
-
-function parseReconciliationActions(raw: Record<string, unknown>): {
-  actions: ReconciliationAction[];
-  options: ReconciliationOutcome[];
-} {
-  const defaultOptions: ReconciliationOutcome[] = [
-    'confirm_succeeded',
-    'confirm_not_executed',
-    'close_unresolved',
-  ];
-  const options =
-    normalizeReconciliationOutcomes(raw.reconciliation_options) ??
-    normalizeReconciliationOutcomes(raw.allowed_outcomes) ??
-    defaultOptions;
-  const rawActions = Array.isArray(raw.actions) ? raw.actions : [];
-  const actions: ReconciliationAction[] = [];
-  for (const entry of rawActions) {
-    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
-    const item = entry as Record<string, unknown>;
-    const actionId = typeof item.action_id === 'string' ? item.action_id.trim() : '';
-    if (!actionId) continue;
-    const name =
-      typeof item.name === 'string' && item.name.trim()
-        ? item.name.trim()
-        : typeof item.tool_name === 'string' && item.tool_name.trim()
-          ? item.tool_name.trim()
-          : actionId;
-    const callId =
-      typeof item.call_id === 'string' && item.call_id.trim() ? item.call_id.trim() : undefined;
-    const argsDigest =
-      typeof item.args_digest === 'string' && item.args_digest.trim()
-        ? item.args_digest.trim()
-        : undefined;
-    const argsSummary =
-      typeof item.args_summary === 'string' && item.args_summary.trim()
-        ? item.args_summary.trim()
-        : undefined;
-    const dispatchedAt =
-      typeof item.dispatched_at === 'string' && item.dispatched_at.trim()
-        ? item.dispatched_at.trim()
-        : null;
-    const allowedOutcomes = normalizeReconciliationOutcomes(item.allowed_outcomes) ?? options;
-    const recovery =
-      item.recovery && typeof item.recovery === 'object' && !Array.isArray(item.recovery)
-        ? (item.recovery as Record<string, unknown>)
-        : null;
-    actions.push({
-      action_id: actionId,
-      call_id: callId,
-      name,
-      args_summary: argsSummary,
-      args_digest: argsDigest,
-      dispatched_at: dispatchedAt,
-      allowed_outcomes: allowedOutcomes,
-      recovery,
-    });
-  }
-  return { actions, options };
-}
-
 function normalizeInterruptKind(value?: string | null): InterruptKind | null {
   if (!value) return null;
   if (SYSTEM_WAIT_INTERRUPT_KINDS.has(value) || HUMAN_INTERRUPT_KINDS.has(value)) {
@@ -456,59 +357,6 @@ function normalizeInterruptKind(value?: string | null): InterruptKind | null {
 
 function resolveRunInterruptKind(run: RunSummary): InterruptKind | null {
   return run.interrupt_kind ?? normalizeInterruptKind(run.active_interrupt_kind);
-}
-
-const STAGNATION_REASON_FALLBACKS: Record<string, string> = {
-  zero_progress_window: '连续多步未产生新增有效进展，已暂停等待你的确认',
-  repeated_error_collision: '连续多次遇到相同工具执行错误，无法自行突破，已暂停等待指导',
-  oscillating_edits: '检测到反复来回修改同一目标，已暂停等待你的纠偏指令',
-};
-
-const STAGNATION_ACTION_CODES = new Set(['continue', 'redirect', 'stop']);
-
-function normalizeStagnationPrompts(rawList: unknown): string[] | undefined {
-  if (!Array.isArray(rawList)) return undefined;
-  const prompts = rawList
-    .filter((item): item is string => typeof item === 'string')
-    .map((item) => item.trim())
-    .filter((item) => item.length > 0 && !STAGNATION_ACTION_CODES.has(item.toLowerCase()));
-  return prompts.length > 0 ? prompts : undefined;
-}
-
-function parseStagnationAlert(raw: Record<string, unknown>): StagnationAlertInfo {
-  const rawCode = typeof raw.code === 'string' && raw.code.trim() ? raw.code.trim() : undefined;
-  const rawReason = typeof raw.reason === 'string' ? raw.reason.trim() : '';
-  const rawSummary = typeof raw.summary === 'string' ? raw.summary.trim() : '';
-
-  let code = rawCode;
-  let reason: string;
-  if (rawReason && rawReason in STAGNATION_REASON_FALLBACKS) {
-    code = code ?? rawReason;
-    reason = rawSummary || STAGNATION_REASON_FALLBACKS[rawReason];
-  } else if (rawReason) {
-    reason = rawReason;
-  } else if (rawSummary) {
-    reason = rawSummary;
-  } else if (rawCode && rawCode in STAGNATION_REASON_FALLBACKS) {
-    reason = STAGNATION_REASON_FALLBACKS[rawCode];
-  } else {
-    reason = '检测到连续多步未产生有效进展，已安全暂停等待人工确认';
-  }
-
-  const diagnostics =
-    raw.diagnostics && typeof raw.diagnostics === 'object' && !Array.isArray(raw.diagnostics)
-      ? (raw.diagnostics as Record<string, unknown>)
-      : undefined;
-  const suggestedPrompts =
-    normalizeStagnationPrompts(raw.suggested_prompts) ??
-    normalizeStagnationPrompts(raw.suggested_actions);
-
-  return {
-    code,
-    reason,
-    diagnostics,
-    suggestedPrompts,
-  };
 }
 
 /** 判断 RUN_FINISHED 中断是否为系统自动等待中断（delegation / timer / external_event）。 */
@@ -541,26 +389,6 @@ function buildApproval(
     allowed_scopes?: ApprovalScope[];
     question?: AskUserQuestion;
   };
-  if (kind === 'tool_reconciliation') {
-    const { actions, options } = parseReconciliationActions(typedPayload);
-    return {
-      id,
-      kind: 'tool_reconciliation',
-      actions: [],
-      allowedScopes: ['once'],
-      reconciliationActions: actions,
-      reconciliationOptions: options,
-    };
-  }
-  if (kind === 'stagnation_alert') {
-    return {
-      id,
-      kind: 'stagnation_alert',
-      actions: [],
-      allowedScopes: ['once'],
-      stagnation: parseStagnationAlert(typedPayload),
-    };
-  }
   const isQuestion = kind === 'user_question' || Boolean(typedPayload.question);
   if (isQuestion && typedPayload.question) {
     return {
@@ -595,7 +423,7 @@ function inferCallKind(name: string): CallKind {
   if (/^mcp_\d+_/i.test(name) || lower.startsWith('mcp__') || lower.startsWith('user_tool_')) {
     return 'mcp';
   }
-  if (lower.includes('skill')) return 'skill';
+  if (lower.includes('skill') || lower === 'load_capability') return 'skill';
   if (
     lower.includes('todo') ||
     lower.includes('task_list') ||
@@ -604,6 +432,7 @@ function inferCallKind(name: string): CallKind {
     lower === 'add_task' ||
     lower === 'update_task_status' ||
     lower === 'update_task_statuses' ||
+    lower === 'update_task_context' ||
     lower === 'remove_task'
   ) {
     return 'plan';
@@ -765,22 +594,6 @@ const appendText = (reply: Reply, id: string, delta: string): Reply => ({
   ),
 });
 
-function upsertSteering(reply: Reply, id: string, content: Record<string, unknown>): Reply {
-  const text = typeof content.content === 'string' ? content.content.trim() : '';
-  if (!text) return reply;
-  const step: Step = {
-    kind: 'steering',
-    id,
-    content: text,
-    createdAt: typeof content.createdAt === 'string' ? content.createdAt : undefined,
-  };
-  const exists = reply.steps.some((s) => s.id === id);
-  return {
-    ...reply,
-    steps: exists ? reply.steps.map((s) => (s.id === id ? step : s)) : [...reply.steps, step],
-  };
-}
-
 const TIMEOUT_CODES = new Set([
   'timed_out',
   'queue_timeout',
@@ -813,6 +626,10 @@ export function applyRunState(reply: Reply, run: RunSummary): Reply {
       run.elapsed_ms ??
       elapsedBetween(run.started_at ?? run.created_at, run.finished_at) ??
       reply.elapsedMs,
+    totalTokens:
+      run.reported_total_tokens && run.reported_total_tokens > 0
+        ? run.reported_total_tokens
+        : reply.totalTokens,
   };
 }
 
@@ -877,12 +694,6 @@ export function applySubagentFrame(
     updated = { ...updated, answer: updated.answer + event.delta };
   } else if (event.type === EventType.REASONING_MESSAGE_CONTENT) {
     updated = { ...updated, reasoning: updated.reasoning + event.delta };
-  } else if (
-    event.type === EventType.ACTIVITY_SNAPSHOT &&
-    event.activityType === 'y-point.tasks' &&
-    event.content
-  ) {
-    updated = { ...updated, taskList: event.content as unknown as TaskListSnapshot };
   } else if (
     event.type === EventType.TOOL_CALL_START ||
     event.type === EventType.TOOL_CALL_RESULT
@@ -979,23 +790,6 @@ export function applyFrame(reply: Reply, { sequence, event }: RunFrame): Reply {
         approval: undefined,
         startedAt: next.startedAt ?? event.timestamp,
       };
-    case EventType.ACTIVITY_SNAPSHOT:
-      if (event.activityType === 'y-point.run') {
-        const { state } = event.content as { state: RunState };
-        return {
-          ...next,
-          state,
-          interruptKind: state === 'interrupted' ? next.interruptKind : null,
-          approval: state === 'interrupted' ? next.approval : undefined,
-        };
-      }
-      if (event.activityType === 'y-point.tasks') {
-        return { ...next, taskList: event.content as unknown as TaskListSnapshot };
-      }
-      if (event.activityType === 'y-point.steering') {
-        return upsertSteering(next, event.messageId, event.content);
-      }
-      return next;
     case EventType.REASONING_MESSAGE_START:
       if (next.steps.some((s) => s.id === event.messageId)) return next;
       return {
@@ -1029,17 +823,6 @@ export function applyFrame(reply: Reply, { sequence, event }: RunFrame): Reply {
       return applyToolCallStepEvent(next, event);
     case EventType.TOOL_CALL_ARGS:
     case EventType.TOOL_CALL_END:
-      return next;
-    case EventType.CUSTOM:
-      if (event.name === 'y-point.answer') {
-        return { ...next, answerId: (event.value as { messageId: string }).messageId };
-      }
-      if (event.name === 'y-point.run.metrics') {
-        return {
-          ...next,
-          totalTokens: (event.value as { reportedTotalTokens: number }).reportedTotalTokens,
-        };
-      }
       return next;
     case EventType.RUN_FINISHED: {
       const outcome = event.outcome;

@@ -191,12 +191,6 @@ async function consumeRunEvents(
       if (!shouldBatchFrame(event.frame) || changed) {
         put(runId, { spaceId, runId, reply, settling: false, settled: false, fullyDrained: false });
       }
-      if (
-        event.frame.event.type === EventType.CUSTOM &&
-        event.frame.event.name === 'y-point.artifact.available'
-      ) {
-        invokeListeners(runId, 'onResource');
-      }
       if (terminal) {
         sawTerminalFrame = true;
         if (!drainToEof) return { reply, outcome: 'terminal' };

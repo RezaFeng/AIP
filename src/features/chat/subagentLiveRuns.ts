@@ -1,4 +1,3 @@
-import { EventType } from '@ag-ui/core';
 import { create } from 'zustand';
 import {
   runApi,
@@ -140,12 +139,6 @@ async function consumeSubagentEvents(
       if (!shouldBatchFrame(event.frame) || changed) {
         published = true;
         put(current.threadId, current);
-      }
-      if (
-        event.frame.event.type === EventType.CUSTOM &&
-        event.frame.event.name === 'y-point.artifact.available'
-      ) {
-        callbacks.onResource();
       }
       if (isTerminalFrame(event.frame)) {
         return { entry: current, outcome: 'terminal' };
