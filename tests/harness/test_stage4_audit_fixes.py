@@ -27,12 +27,23 @@ from app.models.session import AgentSession, SessionInboxEvent
 from app.services.runtime.execution import execute_text_run
 from app.services.runtime.attempts import (
     claim_run,
-    initialize_root_budget,
     load_root_budget_tracker,
     reserve_root_budget_action,
     settle_root_budget_action,
-    settle_root_model_usage,
+    settle_root_step_budget,
 )
+
+
+async def initialize_root_budget(
+    db, root_run_id: str, *, max_total_actions: int | None = None,
+    max_model_calls: int | None = None, max_total_tokens: int | None = None,
+) -> None:
+    row = await db.get(AgentRun, root_run_id)
+    if row is not None:
+        row.root_max_total_actions = max_total_actions
+        row.root_max_model_calls = max_model_calls
+        row.root_max_total_tokens = max_total_tokens
+        await db.flush()
 from app.services.runtime.finalization import complete_run
 from app.services.runtime.lifecycle import (
     RootBudgetExceededError,

@@ -14,7 +14,6 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.concurrency import (
-    CAPACITY_LOCK_ORDER_SPEC,
     SUBAGENT_SLOT_ACTIVE_STATES as CORE_SLOT_STATES,
     CapacityLockKey,
     CapacityScopeLevel,
@@ -68,7 +67,6 @@ from app.services.worker.admission import BatchLeaseManager
 from app.services.worker.admission import (
     SUBAGENT_SLOT_ACTIVE_STATES as WORKER_SLOT_STATES,
     DatabaseRunQueue,
-    subagent_slot_container_key,
 )
 
 
@@ -91,7 +89,6 @@ def test_stage4d_ssot_slot_scope_states_lock_order_and_root_budget_tracker() -> 
     # 1) 槽位状态集合与作用域键完全收口为同一 SSOT
     assert WORKER_SLOT_STATES is CORE_SLOT_STATES
     assert DELEGATION_SLOT_STATES is CORE_SLOT_STATES
-    assert subagent_slot_container_key is subagent_slot_scope_key
     assert subagent_slot_key("s1", "sp1", "p1") == f"subagent_slot:{subagent_slot_scope_key('s1', 'sp1', 'p1')}"
     assert subagent_slot_key(None, "sp1", "p1") == f"subagent_slot:{subagent_slot_scope_key(None, 'sp1', 'p1')}"
     assert subagent_slot_key(None, None, "p1") == f"subagent_slot:{subagent_slot_scope_key(None, None, 'p1')}"
@@ -113,7 +110,6 @@ def test_stage4d_ssot_slot_scope_states_lock_order_and_root_budget_tracker() -> 
         (CapacityScopeLevel.DELEGATION, "subagent_slot:parent:p2"),
         (CapacityScopeLevel.RUN, "run:z"),
     ]
-    assert {"subagent_claim_slot", "delegation_wakeup", "automation_dispatch_admission"} <= set(CAPACITY_LOCK_ORDER_SPEC)
 
     # 3) 根任务累计用量快照：四桶独立守恒（settled/reserved/unknown）
     snap = RootBudgetSnapshot(max_total_actions=3, settled_actions=1, reserved_actions=1, unknown_actions=1)

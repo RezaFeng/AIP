@@ -36,10 +36,10 @@ from app.services.runtime.steps import (
 )
 from app.services.runtime.execution import _resolve_default_summary_model, execute_text_run
 from app.services.runtime.contracts import (
+    _RUN_INBOX_DELIVERY_PROVIDERS,
     register_run_inbox_delivery_provider,
     register_run_source_extraction_listener,
     register_wire_request_enricher,
-    unregister_run_inbox_delivery_provider,
     unregister_run_source_extraction_listener,
     unregister_wire_request_enricher,
 )
@@ -454,6 +454,6 @@ async def test_wire_enricher_does_not_pollute_snapshot_and_inbox_plus_source_ext
         assert any("prod" in item["content"] for item in extracted_sources if item["source_kind"] == "ask_user_answer")
     finally:
         unregister_wire_request_enricher(hook_name)
-        unregister_run_inbox_delivery_provider(hook_name)
+        _RUN_INBOX_DELIVERY_PROVIDERS.unregister(hook_name)
         unregister_run_source_extraction_listener(hook_name)
         await engine.dispose()

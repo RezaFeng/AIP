@@ -154,11 +154,6 @@ class AgentRun(CustomBaseModel):
         nullable=True,
         comment="根任务累计 Token 预算上限（空值表示不设限）",
     )
-    root_max_pending_unknown_model_ops: Mapped[int | None] = mapped_column(
-        Integer,
-        nullable=True,
-        comment="根任务待核对 UNKNOWN 模型调用数量背压上限（空值采用系统默认）",
-    )
     root_settled_actions: Mapped[int] = mapped_column(
         Integer,
         nullable=False,
@@ -200,62 +195,6 @@ class AgentRun(CustomBaseModel):
         default=0,
         server_default="0",
         comment="根任务在途预留动作数",
-    )
-    root_reserved_model_calls: Mapped[int] = mapped_column(
-        Integer,
-        nullable=False,
-        default=0,
-        server_default="0",
-        comment="根任务在途预留模型调用次数",
-    )
-    root_reserved_tokens: Mapped[int] = mapped_column(
-        BigInteger,
-        nullable=False,
-        default=0,
-        server_default="0",
-        comment="根任务在途预留 Token 数",
-    )
-    root_unknown_actions: Mapped[int] = mapped_column(
-        Integer,
-        nullable=False,
-        default=0,
-        server_default="0",
-        comment="根任务待核对 UNKNOWN 动作数",
-    )
-    root_unknown_model_calls: Mapped[int] = mapped_column(
-        Integer,
-        nullable=False,
-        default=0,
-        server_default="0",
-        comment="根任务待核对 UNKNOWN 模型调用次数",
-    )
-    root_unknown_tokens: Mapped[int] = mapped_column(
-        BigInteger,
-        nullable=False,
-        default=0,
-        server_default="0",
-        comment="根任务待核对 UNKNOWN 模型调用预留 Token 数",
-    )
-    root_unknown_model_ops_count: Mapped[int] = mapped_column(
-        Integer,
-        nullable=False,
-        default=0,
-        server_default="0",
-        comment="根任务待核对 UNKNOWN 模型调用笔数",
-    )
-    root_written_off_model_calls: Mapped[int] = mapped_column(
-        Integer,
-        nullable=False,
-        default=0,
-        server_default="0",
-        comment="根任务已人工核销的模型调用次数",
-    )
-    root_written_off_tokens: Mapped[int] = mapped_column(
-        BigInteger,
-        nullable=False,
-        default=0,
-        server_default="0",
-        comment="根任务已人工核销的 Token 数",
     )
     root_budget_version: Mapped[int] = mapped_column(
         Integer,
@@ -383,27 +322,6 @@ class AgentRunEvent(CustomBaseModel):
         nullable=True,
         comment="标准 AG-UI 协议帧块末尾序号（空值表示历史逐行协议事件或非 AG-UI 内部事件）",
     )
-    ag_ui_chunks: Mapped[dict | None] = mapped_column(
-        JSON,
-        nullable=True,
-        comment='折叠增量块切片元数据，格式 {"start": 起始帧序号, "lens": [分片字符长度, ...]}',
-    )
-
-
-class AgentRunEventSequence(CustomBaseModel):
-    __table_name__ = "agent_run_event_seq"
-    __table_args__ = (
-        {
-            "comment": "智能体运行事件序号表",
-        },
-    )
-
-    __enable_auto_id__ = False
-    __enable_audit_columns__ = False
-
-    run_id: Mapped[str] = mapped_column(String(36), primary_key=True, comment="所属运行 ID")
-    tenant_id: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", index=True, comment="所属租户 ID")
-    latest_seq: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0", comment="最新已分配事件序号")
 
 
 class AgentRunMessage(CustomBaseModel):

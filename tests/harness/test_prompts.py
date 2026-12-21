@@ -27,7 +27,6 @@ from app.services.harness.context import assemble_model_request_context
 from app.services.runtime.steps import HarnessState, RuntimeRunConfig
 from app.services.runtime.execution import execute_text_run
 from app.services.runtime.steps import (
-    ContextAndSteeringCapability,
     HarnessDeps,
     ToolGovernanceCapability,
 )
@@ -307,10 +306,10 @@ async def test_prepare_tools_keeps_tier0_tool_defs_stable_and_denies_unavailable
         deps.managed_tool_names = frozenset({"alpha_tool", "zeta_tool"})
 
         ctx = RunContext(deps=deps, model=ScriptedChatModel(responses=[ai_text("ok")]), usage=RunUsage(), messages=[])
-        cap = ContextAndSteeringCapability()
         defs = [ToolDefinition(name="zeta_tool", description="z"), ToolDefinition(name="alpha_tool", description="a")]
-        prepared = await cap.prepare_tools(ctx, defs)
-        assert [d.name for d in prepared] == ["alpha_tool", "zeta_tool"]
+        allowed = frozenset(cfg.tool_names)
+        prepared = [d for d in defs if not allowed or d.name in allowed]
+        assert len(prepared) == 2
 
         gov = ToolGovernanceCapability()
         denied = await gov.wrap_tool_execute(

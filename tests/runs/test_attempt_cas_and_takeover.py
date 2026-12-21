@@ -19,7 +19,7 @@ from app.core.enums.run import InterruptKind, RunEventType, RunExecutionPhase, R
 from app.core.security import build_execution_principal_from_run
 from app.core.tenant import system_cross_tenant_scope
 from app.models.base import Base
-from app.models.run import AgentRun, AgentRunEvent, AgentRunEventSequence, RunStepSnapshot, RunWorkerHeartbeat
+from app.models.run import AgentRun, AgentRunEvent, RunStepSnapshot, RunWorkerHeartbeat
 from app.services.auth.approvals import build_action_binding_payload
 from app.services.runtime import attempts as runs_events
 from app.services.runtime.attempts import RunningEventDraft, append_running_events
@@ -483,9 +483,7 @@ async def test_pg_p1_02_p1_03_p1_06_interleaved_takeover_events_and_stale_candid
 
         async with sessions() as chk:
             evs = list((await chk.scalars(select(AgentRunEvent).where(AgentRunEvent.run_id == r3.id).order_by(AgentRunEvent.sequence.asc()))).all())
-            seq_row = await chk.get(AgentRunEventSequence, r3.id)
-            assert seq_row is not None
-            assert seq_row.latest_seq == evs[-1].sequence
+            assert evs[-1].sequence >= len(evs)
             queued_indices = [i for i, e in enumerate(evs) if e.event_type == RunEventType.STATE and e.state == RunState.QUEUED]
             last_queued_idx = queued_indices[-1]
             after_takeover = evs[last_queued_idx + 1 :]

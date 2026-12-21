@@ -76,8 +76,8 @@ from app.services.harness.state import HarnessState, RuntimeRunConfig
 from app.services.runtime.attempts import (
     attempt_from_run,
     claim_run,
-    initialize_root_budget,
     load_root_budget_tracker,
+    replay_ag_ui_frames,
     reserve_root_budget_action,
 )
 from app.services.runtime.contracts import (
@@ -91,14 +91,24 @@ from app.services.runtime.contracts import (
 from app.services.runtime.execution import execute_text_run
 from app.services.runtime.finalization import complete_run, finalize_run
 from app.services.runtime.interrupts import (
-    StagnationAlertInterruptHandler,
-    ToolReconciliationInterruptHandler,
     compute_approval_interrupt_expiry,
     persist_interrupt,
 )
 from app.services.runtime.lifecycle import create_run, request_cancel
 from app.services.runtime.steps import RunExecutionContext, commit_run_step, save_step_snapshot
-from app.services.runtime.streaming.ag_ui import build_ag_ui_interrupt, load_ag_ui_frames
+from app.services.runtime.streaming.ag_ui import build_ag_ui_interrupt
+
+
+async def initialize_root_budget(
+    db, root_run_id: str, *, max_total_actions: int | None = None,
+    max_model_calls: int | None = None, max_total_tokens: int | None = None,
+) -> None:
+    row = await db.get(AgentRun, root_run_id)
+    if row is not None:
+        row.root_max_total_actions = max_total_actions
+        row.root_max_model_calls = max_model_calls
+        row.root_max_total_tokens = max_total_tokens
+        await db.flush()
 from app.services.sessions.delegation import (
     DELIVERY_INLINE_MAX_CHARS,
     build_child_deliveries,
@@ -1297,7 +1307,7 @@ async def test_ag_ui_tool_reconciliation_frame_refresh_and_reject_approval_fallb
 
             # 1) 验证持久化 AG-UI 帧：RUN_FINISHED(outcome=interrupt) 携带 reason='tool_reconciliation' 与前端安全 actions
             async with env.sessions() as db:
-                frames = await load_ag_ui_frames(db, run_id)
+                frames = await replay_ag_ui_frames(db, run_id)
             finished_frames = [f["event"] for f in frames if f["event"].get("type") == EventType.RUN_FINISHED.value]
             assert len(finished_frames) == 1
             outcome = finished_frames[0]["outcome"]
