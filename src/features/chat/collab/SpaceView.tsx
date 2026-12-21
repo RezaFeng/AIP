@@ -49,7 +49,6 @@ import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import { displayName, useCurrentUser } from '@/features/auth/useCurrentUser';
 import { useUiStore } from '@/layouts/uiStore';
-import { notifyGlobalMessage } from '@/utils/desktopNotify';
 import { randomUuid } from '@/utils/id';
 import { ChatActionsContext, type ChatActions } from '../chatContext';
 import { ComposerStartControls } from '../Composer';
@@ -127,6 +126,8 @@ export type SpaceTimelineEntry =
   | { kind: 'optimistic'; entry: OptimisticSpaceEntry }
   | { kind: 'live_run'; run: SpaceRunSummary };
 
+const MESSAGE_ENTRY_CACHE = new WeakMap<SpaceMessage, SpaceTimelineEntry>();
+
 export interface ContinuedSpaceSession {
   sessionId: string;
   title: string;
@@ -163,8 +164,7 @@ interface SpaceComposerContextValue {
   onClearContinuedSession: () => void;
   replyTarget?: SpaceMessage;
   onClearReplyTarget: () => void;
-  pendingQuoteText: string | null;
-  onConsumeQuoteText: () => void;
+  onRegisterInsertText: (fn: ((text: string) => void) | null) => void;
   hasNewerWindow: boolean;
   onJumpToLatest: () => void;
   disabled?: boolean;
@@ -204,8 +204,7 @@ const SpaceComposerContext = createContext<SpaceComposerContextValue>({
   continuedSession: null,
   onClearContinuedSession: () => undefined,
   onClearReplyTarget: () => undefined,
-  pendingQuoteText: null,
-  onConsumeQuoteText: () => undefined,
+  onRegisterInsertText: () => undefined,
   hasNewerWindow: false,
   onJumpToLatest: () => undefined,
   disabled: false,
@@ -423,8 +422,7 @@ function SpaceComposerInput({
     spaceFiles,
     referencedFiles,
     onToggleReferencedFile,
-    pendingQuoteText,
-    onConsumeQuoteText,
+    onRegisterInsertText,
   } = useContext(SpaceComposerContext);
 
   const mentionFiles = useMemo<MentionFile[]>(
@@ -448,16 +446,17 @@ function SpaceComposerInput({
   );
 
   useEffect(() => {
-    if (!pendingQuoteText) return;
-    const token = pendingQuoteText.trim();
-    const existing = aui.composer().getState().text;
-    if (!existing.trim()) {
-      aui.composer().setText(pendingQuoteText);
-    } else if (token && !existing.includes(token)) {
-      aui.composer().setText(`${token} ${existing}`);
-    }
-    onConsumeQuoteText();
-  }, [aui, onConsumeQuoteText, pendingQuoteText]);
+    onRegisterInsertText((text: string) => {
+      const token = text.trim();
+      const existing = aui.composer().getState().text;
+      if (!existing.trim()) {
+        aui.composer().setText(text);
+      } else if (token && !existing.includes(token)) {
+        aui.composer().setText(`${token} ${existing}`);
+      }
+    });
+    return () => onRegisterInsertText(null);
+  }, [aui, onRegisterInsertText]);
 
   return (
     <ComposerMentionInput
@@ -588,7 +587,6 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
   const [uploadingSpaceFiles, setUploadingSpaceFiles] = useState(false);
   const [spaceUploadProgress, setSpaceUploadProgress] = useState<number | null>(null);
   const lastMarkedSeqRef = useRef(0);
-  const prevNotifiedSeqRef = useRef<number | null>(null);
   const [pageActive, setPageActive] = useState(
     () =>
       typeof document === 'undefined' ||
@@ -600,7 +598,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
   const { data: skills = [] } = useChatSkills();
   const sessionModels = useSessionModels();
   const spaceQuery = useSpace(spaceId);
-  const blackboardQuery = useSpaceBlackboard(spaceId);
+  const blackboardQuery = useSpaceBlackboard(spaceId, tabs.open && tabs.section === 'tasks');
   const runsQuery = useSpaceRuns(spaceId);
   const filesQuery = useSpaceFiles(spaceId);
   const automationsQuery = useSpaceAutomations(spaceId);
@@ -658,7 +656,10 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
   const [referencedFiles, setReferencedFiles] = useState<SpaceFile[]>([]);
   const [continuedSession, setContinuedSession] = useState<ContinuedSpaceSession | null>(null);
   const [replyToSeq, setReplyToSeq] = useState<number | null>(null);
-  const [pendingQuoteText, setPendingQuoteText] = useState<string | null>(null);
+  const insertComposerTextRef = useRef<((text: string) => void) | null>(null);
+  const registerInsertComposerText = useCallback((fn: ((text: string) => void) | null) => {
+    insertComposerTextRef.current = fn;
+  }, []);
   const [optimisticMessages, setOptimisticMessages] = useState<OptimisticSpaceEntry[]>([]);
   const [uploadedFileRefs, setUploadedFileRefs] = useState<Record<string, FileRef>>({});
   const [thinkingMode, setThinkingMode] = useState<ThinkingMode>('auto');
@@ -750,7 +751,12 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
     const items: SpaceTimelineEntry[] = [];
     for (const msg of spaceMessages) {
       if (msg.run_id) persistedRunIds.add(msg.run_id);
-      items.push({ kind: 'message', msg });
+      let cached = MESSAGE_ENTRY_CACHE.get(msg);
+      if (!cached) {
+        cached = { kind: 'message', msg };
+        MESSAGE_ENTRY_CACHE.set(msg, cached);
+      }
+      items.push(cached);
     }
     for (const entry of optimisticMessages) {
       items.push({ kind: 'optimistic', entry });
@@ -803,12 +809,10 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
           ]),
         onStateChange: () => {
           void cache.refreshRuns(spaceId);
-          void cache.refreshBlackboard(spaceId);
           void cache.refreshList();
         },
         onResource: () => {
           void cache.refreshFiles(spaceId);
-          void cache.refreshBlackboard(spaceId);
         },
       });
       ensureSpaceRunObserved(spaceId, run.run_id, {
@@ -836,7 +840,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
     };
   }, []);
 
-  // 自动上报当前用户已读游标（仅窗口可见、聚焦且处于最新消息流尾部时标已读）
+  // 自动上报当前用户已读游标（仅窗口可见、聚焦且处于最新消息流尾部时标已读；后台桌面通知由全局 useGlobalSpaceNotifications 统一负责）
   useEffect(() => {
     const maxSeq = spaceMessages.reduce((acc, m) => Math.max(acc, m.seq), 0);
     if (!space || !pageActive || messageWindow.hasNewer || maxSeq === 0) return;
@@ -846,45 +850,6 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       void cache.refreshList();
     });
   }, [cache, messageWindow.hasNewer, pageActive, space, spaceMessages]);
-
-  // 当前群处于后台/失焦时收到他人或 AI 新消息，立即通过 SSE 触发原生系统桌面提醒
-  useEffect(() => {
-    if (messageWindow.hasNewer) return;
-    const maxSeq = spaceMessages.reduce((acc, m) => Math.max(acc, m.seq), 0);
-    if (prevNotifiedSeqRef.current === null) {
-      if (!messageWindow.isPending) prevNotifiedSeqRef.current = maxSeq;
-      return;
-    }
-    const prevSeq = prevNotifiedSeqRef.current;
-    if (maxSeq <= prevSeq) return;
-    prevNotifiedSeqRef.current = maxSeq;
-
-    if (!space) return;
-    if (document.visibilityState === 'visible' && document.hasFocus()) return;
-
-    const incoming = spaceMessages.filter(
-      (m) => m.seq > prevSeq && !m.withdrawn && m.sender_user_id !== currentUser?.id,
-    );
-    const latest = incoming.at(-1);
-    if (!latest) return;
-
-    const mentionedMe = (latest.mentions ?? []).some(
-      (m) => m.type === 'user' && currentUser?.id !== undefined && m.id === currentUser.id,
-    );
-    notifyGlobalMessage({
-      title: mentionedMe ? `${space.title}（有人 @ 了你）` : space.title,
-      body: `${latest.sender_name}: ${latest.content || '发来一条消息'}`,
-      tag: `space-msg:${space.id}:${latest.seq}`,
-      onClick: () => void navigate(`/chat/spaces/${space.id}`),
-    });
-  }, [
-    currentUser?.id,
-    messageWindow.hasNewer,
-    messageWindow.isPending,
-    navigate,
-    space,
-    spaceMessages,
-  ]);
 
   const assistantAgent = useMemo(
     () => spaceAgents.find((a) => a.is_space_assistant),
@@ -1350,9 +1315,14 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
     [cache, spaceId],
   );
 
-  const handleContinueTopic = useCallback(
-    (sessionId: string, sourceMsg?: SpaceMessage) => {
-      const session = sessionsById.get(sessionId);
+  const applyTopicTarget = useCallback(
+    (
+      sessionId: string | null | undefined,
+      sourceMsg: SpaceMessage | undefined,
+      options: { replaceAgents: boolean; notify: boolean },
+    ) => {
+      const session = sessionId ? sessionsById.get(sessionId) : undefined;
+      if (sessionId && session?.archived) return;
       const isAssistant = session
         ? session.is_space_assistant
         : sourceMsg?.sender_type === 'agent' && sourceMsg.sender_agent_id == null;
@@ -1360,33 +1330,51 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       const agentName = session
         ? session.agent_name
         : isAssistant
-          ? (assistantAgent?.name ?? '群助手')
+          ? (assistantAgent?.name ?? sourceMsg?.sender_name ?? '群助手')
           : (sourceMsg?.sender_name ?? 'AI员工');
-      const payloadTitle =
-        sourceMsg?.payload && typeof sourceMsg.payload.topic_title === 'string'
-          ? sourceMsg.payload.topic_title
-          : undefined;
-      const title = cleanTopicTitle(session?.title || payloadTitle, '当前话题');
 
-      setContinuedSession({
-        sessionId,
-        title,
-        agentId,
-        agentName,
-        isSpaceAssistant: isAssistant,
-      });
+      if (sessionId) {
+        const payloadTitle =
+          sourceMsg?.payload && typeof sourceMsg.payload.topic_title === 'string'
+            ? sourceMsg.payload.topic_title
+            : undefined;
+        const title = cleanTopicTitle(session?.title || payloadTitle, '当前话题');
+        setContinuedSession({
+          sessionId,
+          title,
+          agentId,
+          agentName,
+          isSpaceAssistant: isAssistant,
+        });
+        if (options.notify) {
+          toast.success(`已选定话题「${title}」，发送消息将直接续接该话题`);
+        }
+      }
+
       if (isAssistant) {
         setMentionSpaceAssistant(true);
         setMentionedAgentIds([]);
-        setPendingQuoteText(`@${agentName} `);
+        insertComposerTextRef.current?.(`@${agentName} `);
       } else if (agentId !== null) {
         setMentionSpaceAssistant(false);
-        setMentionedAgentIds([agentId]);
-        setPendingQuoteText(`@${agentName} `);
+        setMentionedAgentIds((prev) =>
+          options.replaceAgents || prev.includes(agentId)
+            ? options.replaceAgents
+              ? [agentId]
+              : prev
+            : [...prev, agentId],
+        );
+        insertComposerTextRef.current?.(`@${agentName} `);
       }
-      toast.success(`已选定话题「${title}」，发送消息将直接续接该话题`);
     },
     [assistantAgent?.name, sessionsById],
+  );
+
+  const handleContinueTopic = useCallback(
+    (sessionId: string, sourceMsg?: SpaceMessage) => {
+      applyTopicTarget(sessionId, sourceMsg, { replaceAgents: true, notify: true });
+    },
+    [applyTopicTarget],
   );
 
   const handleContinueSession = useCallback(
@@ -1404,38 +1392,10 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
     (msg: SpaceMessage) => {
       setReplyToSeq(msg.seq);
       if (msg.sender_type === 'agent') {
-        if (msg.sender_agent_id === null || msg.sender_agent_id === undefined) {
-          const assistantName = assistantAgent?.name ?? msg.sender_name ?? '群助手';
-          setMentionSpaceAssistant(true);
-          setMentionedAgentIds([]);
-          setPendingQuoteText(`@${assistantName} `);
-        } else {
-          setMentionSpaceAssistant(false);
-          setMentionedAgentIds((prev) =>
-            prev.includes(msg.sender_agent_id!) ? prev : [...prev, msg.sender_agent_id!],
-          );
-          setPendingQuoteText(`@${msg.sender_name} `);
-        }
-        if (msg.session_id) {
-          const session = sessionsById.get(msg.session_id);
-          if (!session?.archived) {
-            const payloadTitle =
-              msg.payload && typeof msg.payload.topic_title === 'string'
-                ? msg.payload.topic_title
-                : undefined;
-            setContinuedSession({
-              sessionId: msg.session_id,
-              title: cleanTopicTitle(session?.title || payloadTitle, '当前话题'),
-              agentId: msg.sender_agent_id ?? null,
-              agentName:
-                msg.sender_agent_id == null ? (assistantAgent?.name ?? '群助手') : msg.sender_name,
-              isSpaceAssistant: msg.sender_agent_id == null,
-            });
-          }
-        }
+        applyTopicTarget(msg.session_id, msg, { replaceAgents: false, notify: false });
       }
     },
-    [assistantAgent?.name, sessionsById],
+    [applyTopicTarget],
   );
 
   const modelOptions = useMemo<ModelOption[]>(
@@ -1604,8 +1564,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       onClearContinuedSession: () => setContinuedSession(null),
       replyTarget,
       onClearReplyTarget: () => setReplyToSeq(null),
-      pendingQuoteText,
-      onConsumeQuoteText: () => setPendingQuoteText(null),
+      onRegisterInsertText: registerInsertComposerText,
       hasNewerWindow: messageWindow.hasNewer,
       onJumpToLatest: messageWindow.jumpToLatest,
       disabled: Boolean(space?.archived),
@@ -1632,8 +1591,8 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       messageWindow.hasNewer,
       messageWindow.jumpToLatest,
       modelOptions,
-      pendingQuoteText,
       referencedFiles,
+      registerInsertComposerText,
       replyTarget,
       selectedSkillIds,
       skills,
@@ -1790,6 +1749,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
           spaceId={spaceId}
           currentUserId={currentUser?.id}
           canManage={isAdmin}
+          prefetchedFiles={spaceFiles}
           onPreview={tabs.openFilePreview}
           onReference={(file) => {
             setReferencedFiles((prev) =>

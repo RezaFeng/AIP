@@ -47,18 +47,16 @@ import { normalizeThinkingMode, routerThinkingCapabilities } from '../reasoning'
 import {
   ACCESS_TIER_OPTIONS,
   SPACE_ACCESS_TIER_BOUNDARY_HINT,
+  SPACE_APPROVER_POLICY_HINT,
+  SPACE_DEFAULT_APPROVAL_LABELS,
+  SPACE_DEFAULT_APPROVAL_OPTIONS,
   SPACE_DEFAULT_TIER_LABELS,
   ambientAccessTierOf,
+  concreteSpaceApprovalPolicyOf,
   concreteSpaceTierOf,
   resolveEffectiveSpaceTier,
   spaceAccessTierOf,
-} from './accessTier';
-import {
-  SPACE_APPROVAL_POLICY_HINT,
-  SPACE_DEFAULT_APPROVAL_LABELS,
-  SPACE_DEFAULT_APPROVAL_OPTIONS,
-  concreteSpaceApprovalPolicyOf,
-} from './approvalPolicy';
+} from './spacePolicies';
 import { useSpaceAssistantConfig, useSpaceCache } from './queries';
 
 const FORM_ID = 'space-assistant-form';
@@ -696,7 +694,7 @@ function SpaceAssistantForm({
               <FieldHint
                 htmlFor="space-assistant-approval-policy"
                 label="工具审批"
-                hint={SPACE_APPROVAL_POLICY_HINT}
+                hint={SPACE_APPROVER_POLICY_HINT}
               />
             </div>
             <Controller

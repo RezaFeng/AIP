@@ -11,7 +11,7 @@ import {
   type SpaceDefaultApprovalPolicy,
   type SpaceThinkingMode,
 } from '@/api/spaces';
-import { confirmDialog, promptDialog } from '@/components/ConfirmDialog';
+import { promptDialog } from '@/components/ConfirmDialog';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
@@ -32,19 +32,18 @@ import {
   SPACE_ACCESS_TIER_SHORT_NOTE,
   SPACE_AMBIENT_TIER_LABELS,
   SPACE_AMBIENT_TIER_OPTIONS,
+  SPACE_APPROVER_POLICY_HINT,
+  SPACE_DEFAULT_APPROVAL_LABELS,
+  SPACE_DEFAULT_APPROVAL_OPTIONS,
   SPACE_DEFAULT_TIER_LABELS,
   SPACE_DEFAULT_TIER_OPTIONS,
   ambientAccessTierOf,
-  concreteSpaceTierOf,
-} from './accessTier';
-import {
-  SPACE_APPROVAL_POLICY_HINT,
-  SPACE_DEFAULT_APPROVAL_LABELS,
-  SPACE_DEFAULT_APPROVAL_OPTIONS,
   concreteSpaceApprovalPolicyOf,
-} from './approvalPolicy';
+  concreteSpaceTierOf,
+} from './spacePolicies';
 import { useSpaceCache } from './queries';
 import { ROUTER_AUTO_MODEL_LABEL, RouterModelPicker } from './RouterModelPicker';
+import { useSpaceLifecycleActions } from './useSpaceLifecycleActions';
 
 const AUTO_RESPOND_LABELS: Record<SpaceAutoRespondMode, string> = {
   smart_assist: '智能感知自动响应',
@@ -265,35 +264,21 @@ export function SpaceSettingsPanel({ space, onDeleted }: Props) {
     }
   };
 
+  const { toggleArchive, deleteSpace } = useSpaceLifecycleActions();
+
   const handleToggleArchive = async () => {
     setUpdatingPolicy(true);
     try {
-      await spaceApi.update(space, { archived: !space.archived });
-      await Promise.all([cache.refreshMembers(space.id), cache.refreshList()]);
-      toast.success(space.archived ? '已取消归档' : '已归档协作群');
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : '操作失败');
+      await toggleArchive(space, { refreshMembers: true });
     } finally {
       setUpdatingPolicy(false);
     }
   };
 
   const handleDeleteSpace = async () => {
-    const ok = await confirmDialog({
-      title: `解散「${space.title}」？`,
-      description: '解散后所有成员将失去访问权限，且操作不可撤销。',
-      confirmText: '解散',
-      destructive: true,
-    });
-    if (!ok) return;
     setUpdatingPolicy(true);
     try {
-      await spaceApi.delete(space);
-      await cache.refreshList();
-      toast.success('已解散协作群');
-      onDeleted();
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : '解散失败');
+      await deleteSpace(space, onDeleted);
     } finally {
       setUpdatingPolicy(false);
     }
@@ -652,7 +637,7 @@ export function SpaceSettingsPanel({ space, onDeleted }: Props) {
                 >
                   <CircleHelp className="size-3.5" />
                 </TooltipTrigger>
-                <TooltipContent className="max-w-xs">{SPACE_APPROVAL_POLICY_HINT}</TooltipContent>
+                <TooltipContent className="max-w-xs">{SPACE_APPROVER_POLICY_HINT}</TooltipContent>
               </Tooltip>
             </div>
             {canManage ? (

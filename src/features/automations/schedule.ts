@@ -8,7 +8,6 @@ import type {
   AutomationSessionMode,
   AutomationState,
   AutomationTriggerType,
-  AutomationUpdateInput,
   WebhookAuthMode,
 } from '@/api/automations';
 
@@ -197,14 +196,14 @@ export const DEFAULT_TIMEZONE = 'Asia/Shanghai';
 
 const pad = (n: number) => String(n).padStart(2, '0');
 
-export function defaultOnceDatetimeLocal(): string {
+function defaultOnceDatetimeLocal(): string {
   const next = new Date();
   next.setMinutes(0, 0, 0);
   next.setHours(next.getHours() + 1);
   return `${next.getFullYear()}-${pad(next.getMonth() + 1)}-${pad(next.getDate())}T${pad(next.getHours())}:${pad(next.getMinutes())}`;
 }
 
-export function toDatetimeLocal(iso: unknown): string {
+function toDatetimeLocal(iso: unknown): string {
   if (typeof iso !== 'string' || !iso.trim()) return defaultOnceDatetimeLocal();
   const match = iso.trim().match(/^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})/);
   if (match) return `${match[1]}T${match[2]}`;
@@ -219,7 +218,7 @@ export function fromDatetimeLocal(value: string): string {
   return trimmed.length === 16 ? `${trimmed}:00` : trimmed;
 }
 
-export interface ParsedCron {
+interface ParsedCron {
   preset: CronPresetKind;
   time: string;
   weekdays: number[];
@@ -227,7 +226,7 @@ export interface ParsedCron {
   expression: string;
 }
 
-export function parseCronExpression(raw: unknown): ParsedCron {
+function parseCronExpression(raw: unknown): ParsedCron {
   const expr = typeof raw === 'string' ? raw.trim().replace(/\s+/g, ' ') : '';
   const fallback: ParsedCron = {
     preset: 'daily',
@@ -304,7 +303,7 @@ export function buildCronExpression(values: {
   return `${minute} ${hour} ${day} * *`;
 }
 
-export function splitIntervalMinutes(raw: unknown): { value: number; unit: IntervalUnit } {
+function splitIntervalMinutes(raw: unknown): { value: number; unit: IntervalUnit } {
   const mins = typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? Math.round(raw) : 60;
   if (mins % 1440 === 0) return { value: mins / 1440, unit: 'days' };
   if (mins % 60 === 0) return { value: mins / 60, unit: 'hours' };
@@ -387,23 +386,7 @@ export function formValuesToTriggerConfig(values: AutomationFormValues): Record<
   }
 }
 
-export function formValuesToCreateInput(values: AutomationFormValues): AutomationCreateInput {
-  return {
-    name: values.name.trim(),
-    description: values.description.trim() || null,
-    prompt: values.prompt.trim(),
-    project_id: values.project_id,
-    agent_id: values.agent_id,
-    model_id: values.model_id,
-    trigger_type: values.trigger_type,
-    trigger_config: formValuesToTriggerConfig(values),
-    timezone: values.timezone || DEFAULT_TIMEZONE,
-    session_mode: values.session_mode,
-    approval_policy: values.approval_policy,
-  };
-}
-
-export function formValuesToUpdateInput(values: AutomationFormValues): AutomationUpdateInput {
+export function formValuesToInput(values: AutomationFormValues): AutomationCreateInput {
   return {
     name: values.name.trim(),
     description: values.description.trim() || null,

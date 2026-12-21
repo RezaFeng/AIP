@@ -27,6 +27,7 @@ import {
 import { Skeleton } from '@/components/ui/skeleton';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { cn } from '@/lib/utils';
 import { formatBytes, formatTime } from '@/utils/format';
 import { useFilePrefetcher } from '../filePreviewPrefetch';
@@ -40,6 +41,8 @@ interface Props {
   spaceId: string;
   currentUserId?: number;
   canManage: boolean;
+  /** 复用父级已拉取的全量群文件，在无筛选搜索时避免重复请求。 */
+  prefetchedFiles?: SpaceFile[];
   onPreview: (file: FileRef) => void;
   onReference: (file: SpaceFile) => void;
   onOpenRun: (runId: string, title: string) => void;
@@ -72,6 +75,7 @@ export function SpaceFilesPanel({
   spaceId,
   currentUserId,
   canManage,
+  prefetchedFiles,
   onPreview,
   onReference,
   onOpenRun,
@@ -79,26 +83,24 @@ export function SpaceFilesPanel({
   const cache = useSpaceCache();
   const prefetch = useFilePrefetcher();
   const [keyword, setKeyword] = useState('');
-  const [debouncedKeyword, setDebouncedKeyword] = useState('');
+  const debouncedKeyword = useDebouncedValue(keyword.trim(), 200);
   const [filter, setFilter] = useState<FileFilter>('all');
   const [expandedFileId, setExpandedFileId] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const sentinelRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    const timer = window.setTimeout(() => setDebouncedKeyword(keyword.trim()), 200);
-    return () => window.clearTimeout(timer);
-  }, [keyword]);
-
+  const usePrefetched = Boolean(prefetchedFiles && filter === 'all' && !debouncedKeyword);
   const filesQuery = useSpaceFilesInfinite(spaceId, {
     sourceType: filter === 'all' ? undefined : filter,
     q: debouncedKeyword || undefined,
     pageSize: FILE_PAGE_SIZE,
+    enabled: !usePrefetched,
   });
 
   const { hasNextPage, isFetchingNextPage, fetchNextPage } = filesQuery;
 
   const visible = useMemo(() => {
+    if (usePrefetched && prefetchedFiles) return prefetchedFiles;
     const seen = new Set<string>();
     const merged: SpaceFile[] = [];
     for (const page of filesQuery.data?.pages ?? []) {
@@ -109,12 +111,12 @@ export function SpaceFilesPanel({
       }
     }
     return merged;
-  }, [filesQuery.data]);
+  }, [filesQuery.data, prefetchedFiles, usePrefetched]);
 
   useEffect(() => {
     const root = scrollRef.current;
     const target = sentinelRef.current;
-    if (!root || !target || !hasNextPage) return;
+    if (usePrefetched || !root || !target || !hasNextPage) return;
 
     const observer = new IntersectionObserver(
       (entries) => {
@@ -126,7 +128,7 @@ export function SpaceFilesPanel({
     );
     observer.observe(target);
     return () => observer.disconnect();
-  }, [fetchNextPage, hasNextPage, isFetchingNextPage, visible.length]);
+  }, [fetchNextPage, hasNextPage, isFetchingNextPage, usePrefetched, visible.length]);
 
   const handleDelete = async (item: SpaceFile) => {
     const ok = await confirmDialog({

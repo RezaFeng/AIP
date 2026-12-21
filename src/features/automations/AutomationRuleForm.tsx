@@ -1,23 +1,13 @@
 import { zodResolver } from '@hookform/resolvers/zod';
-import {
-  AlertCircle,
-  ArrowUpRight,
-  CalendarClock,
-  KeyRound,
-  RefreshCw,
-  ShieldCheck,
-  Trash2,
-} from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { AlertCircle, ArrowUpRight, CalendarClock } from 'lucide-react';
+import { useEffect, useMemo } from 'react';
 import { Controller, useForm, useWatch } from 'react-hook-form';
 import { useNavigate } from 'react-router';
+import { toast } from 'sonner';
 import { z } from 'zod';
 import type { Agent, AvailableModel } from '@/api/agents';
 import type { Automation, AutomationTriggerType } from '@/api/automations';
 import type { Project } from '@/api/projects';
-import { confirmDialog } from '@/components/ConfirmDialog';
-import { CopyActionButton } from '@/components/CopyActionButton';
-import { InfoPanel } from '@/components/InfoPanel';
 import { SegmentedControl } from '@/components/SegmentedControl';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -31,7 +21,9 @@ import {
 } from '@/components/ui/select';
 import { Textarea } from '@/components/ui/textarea';
 import { displayName, useCurrentUser } from '@/features/auth/useCurrentUser';
+import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { cn } from '@/lib/utils';
+import { StandingGrantsSection, WebhookInfoSection } from './AutomationSections';
 import { FieldLabel } from './FieldLabel';
 import { useSchedulePreview } from './queries';
 import {
@@ -40,7 +32,6 @@ import {
   SPACE_APPROVAL_POLICY_HINT,
   automationToFormValues,
   buildCronExpression,
-  buildWebhookUrl,
   CRON_PRESET_OPTIONS,
   formValuesToTriggerConfig,
   INTERVAL_UNIT_OPTIONS,
@@ -147,18 +138,23 @@ const formSchema = z
     }
   });
 
+interface SpaceAutoApprovePolicy {
+  allowed: boolean;
+  reason?: string;
+  disabledSubtext?: string;
+}
+
 interface Props {
   formId: string;
+  scope?: 'personal' | 'space';
   current?: Automation;
   agents: Agent[];
   defaultAgentName?: string | null;
-  models: AvailableModel[];
+  models?: AvailableModel[];
   projects?: Project[];
   disabled?: boolean;
-  spaceAutoApprovePolicy?: {
-    allowed: boolean;
-    reason?: string;
-  };
+  spaceAutoApprovePolicy?: SpaceAutoApprovePolicy;
+  resolveSpaceAutoApprovePolicy?: (agentId: number | null) => SpaceAutoApprovePolicy;
   onSubmit: (values: AutomationFormValues) => Promise<void> | void;
   onDirtyChange?: (dirty: boolean) => void;
   onRotateWebhookSecret?: () => Promise<void>;
@@ -167,13 +163,15 @@ interface Props {
 
 export function AutomationRuleForm({
   formId,
+  scope,
   current,
   agents,
   defaultAgentName,
-  models,
+  models = [],
   projects = [],
   disabled = false,
   spaceAutoApprovePolicy,
+  resolveSpaceAutoApprovePolicy,
   onSubmit,
   onDirtyChange,
   onRotateWebhookSecret,
@@ -182,7 +180,22 @@ export function AutomationRuleForm({
   const navigate = useNavigate();
   const userQuery = useCurrentUser();
 
-  const defaultValues = useMemo(() => automationToFormValues(current), [current]);
+  const isSpaceScope =
+    scope === 'space' ||
+    Boolean(
+      current?.scope === 'space' ||
+      current?.space_id ||
+      spaceAutoApprovePolicy ||
+      resolveSpaceAutoApprovePolicy,
+    );
+
+  const defaultValues = useMemo(() => {
+    const base = automationToFormValues(current);
+    if (!current && isSpaceScope) {
+      return { ...base, approval_policy: 'wait_approval' as const };
+    }
+    return base;
+  }, [current, isSpaceScope]);
   const form = useForm<AutomationFormValues>({
     resolver: zodResolver(formSchema),
     defaultValues,
@@ -198,19 +211,21 @@ export function AutomationRuleForm({
     formState: { errors, isDirty },
   } = form;
 
-  const isSpaceScope = Boolean(
-    current?.scope === 'space' || current?.space_id || spaceAutoApprovePolicy,
-  );
-  const autoApproveAllowed = !isSpaceScope || Boolean(spaceAutoApprovePolicy?.allowed);
-  const autoApproveBlockedReason =
-    spaceAutoApprovePolicy?.reason ||
-    '协作群内仅群主或管理员且目标 AI员工生效权限为「自动审批」时才可开启「自动放行」';
-
   useEffect(() => {
     onDirtyChange?.(isDirty);
   }, [isDirty, onDirtyChange]);
 
   const watched = useWatch({ control });
+  const selectedAgentId = watched.agent_id ?? defaultValues.agent_id;
+  const effectiveSpacePolicy = resolveSpaceAutoApprovePolicy
+    ? resolveSpaceAutoApprovePolicy(selectedAgentId)
+    : spaceAutoApprovePolicy;
+  const autoApproveAllowed = !isSpaceScope || Boolean(effectiveSpacePolicy?.allowed);
+  const autoApproveDisabledSubtext =
+    effectiveSpacePolicy?.disabledSubtext || '仅群主/管理员且目标为自动审批时可用';
+  const autoApproveBlockedReason =
+    effectiveSpacePolicy?.reason ||
+    '协作群内仅群主或管理员且目标 AI员工生效权限为「自动审批」时才可开启「自动放行」';
   const approvalPolicy = watched.approval_policy ?? defaultValues.approval_policy;
   const autoApproveViolated =
     isSpaceScope && !autoApproveAllowed && approvalPolicy === 'auto_approve';
@@ -263,19 +278,19 @@ export function AutomationRuleForm({
     timezone,
   ]);
 
-  const [debouncedPreview, setDebouncedPreview] = useState(previewCandidate);
-  useEffect(() => {
-    const timer = window.setTimeout(() => setDebouncedPreview(previewCandidate), 350);
-    return () => window.clearTimeout(timer);
-  }, [previewCandidate]);
+  const debouncedPreview = useDebouncedValue(previewCandidate, 350);
 
   const previewQuery = useSchedulePreview(debouncedPreview, triggerType !== 'webhook');
 
   const resolvedDefaultAgentName =
     defaultAgentName || (current?.agent_id == null ? current?.agent_name : null);
   const defaultAgentLabel = resolvedDefaultAgentName
-    ? `${resolvedDefaultAgentName}（默认）`
-    : '默认 AI员工';
+    ? isSpaceScope
+      ? resolvedDefaultAgentName
+      : `${resolvedDefaultAgentName}（默认）`
+    : isSpaceScope
+      ? '群助手'
+      : '默认 AI员工';
 
   const agentItems = useMemo(() => {
     const base = [
@@ -333,9 +348,6 @@ export function AutomationRuleForm({
   }, [timezone]);
 
   const linkedSessionId = current?.dedicated_session_id || current?.source_session_id || null;
-  const standingTools = current?.standing_grants.tools ?? [];
-  const hasStandingGrants =
-    Boolean(current) && (standingTools.length > 0 || current!.standing_grants.mode !== 'ask');
 
   return (
     <form
@@ -406,8 +418,20 @@ export function AutomationRuleForm({
                 value={field.value == null ? DEFAULT_AGENT_VALUE : String(field.value)}
                 items={agentItems}
                 onValueChange={(val) => {
-                  if (!val || val === DEFAULT_AGENT_VALUE) field.onChange(null);
-                  else field.onChange(Number(val));
+                  const nextId = !val || val === DEFAULT_AGENT_VALUE ? null : Number(val);
+                  field.onChange(nextId);
+                  if (
+                    isSpaceScope &&
+                    resolveSpaceAutoApprovePolicy &&
+                    approvalPolicy === 'auto_approve' &&
+                    !resolveSpaceAutoApprovePolicy(nextId).allowed
+                  ) {
+                    setValue('approval_policy', 'wait_approval', { shouldDirty: true });
+                    clearErrors('approval_policy');
+                    toast.info(
+                      '所选 AI员工生效权限非「自动审批」，已将写操作审批切换为「写操作等待审批」',
+                    );
+                  }
                 }}
               >
                 <SelectTrigger id={`${formId}-agent`} size="sm" className="w-[180px] sm:w-[220px]">
@@ -427,68 +451,80 @@ export function AutomationRuleForm({
           />
         </div>
 
-        <div className="flex items-center justify-between gap-4 px-4 py-2.5">
-          <FieldLabel htmlFor={`${formId}-model`} label="使用模型" />
-          <Controller
-            control={control}
-            name="model_id"
-            render={({ field }) => (
-              <Select
-                disabled={disabled}
-                value={field.value == null ? DEFAULT_MODEL_VALUE : String(field.value)}
-                items={modelItems}
-                onValueChange={(val) => {
-                  if (!val || val === DEFAULT_MODEL_VALUE) field.onChange(null);
-                  else field.onChange(Number(val));
-                }}
-              >
-                <SelectTrigger id={`${formId}-model`} size="sm" className="w-[180px] sm:w-[220px]">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent align="end">
-                  <SelectItem value={DEFAULT_MODEL_VALUE}>跟随 AI员工默认模型</SelectItem>
-                  {models.map((m) => (
-                    <SelectItem key={m.id} value={String(m.id)} disabled={m.selectable === false}>
-                      {m.display_name}
-                      {m.notice ? `（${m.notice}）` : ''}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            )}
-          />
-        </div>
+        {!isSpaceScope && (
+          <>
+            <div className="flex items-center justify-between gap-4 px-4 py-2.5">
+              <FieldLabel htmlFor={`${formId}-model`} label="使用模型" />
+              <Controller
+                control={control}
+                name="model_id"
+                render={({ field }) => (
+                  <Select
+                    disabled={disabled}
+                    value={field.value == null ? DEFAULT_MODEL_VALUE : String(field.value)}
+                    items={modelItems}
+                    onValueChange={(val) => {
+                      if (!val || val === DEFAULT_MODEL_VALUE) field.onChange(null);
+                      else field.onChange(Number(val));
+                    }}
+                  >
+                    <SelectTrigger
+                      id={`${formId}-model`}
+                      size="sm"
+                      className="w-[180px] sm:w-[220px]"
+                    >
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent align="end">
+                      <SelectItem value={DEFAULT_MODEL_VALUE}>跟随 AI员工默认模型</SelectItem>
+                      {models.map((m) => (
+                        <SelectItem
+                          key={m.id}
+                          value={String(m.id)}
+                          disabled={m.selectable === false}
+                        >
+                          {m.display_name}
+                          {m.notice ? `（${m.notice}）` : ''}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                )}
+              />
+            </div>
 
-        <div className="flex items-center justify-between gap-4 px-4 py-2.5">
-          <FieldLabel htmlFor={`${formId}-session-mode`} label="执行位置" />
-          <Controller
-            control={control}
-            name="session_mode"
-            render={({ field }) => (
-              <Select
-                disabled={disabled}
-                value={field.value}
-                items={SESSION_MODE_OPTIONS}
-                onValueChange={(val) => val && field.onChange(val)}
-              >
-                <SelectTrigger
-                  id={`${formId}-session-mode`}
-                  size="sm"
-                  className="w-[180px] sm:w-[220px]"
-                >
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent align="end">
-                  {SESSION_MODE_OPTIONS.map((opt) => (
-                    <SelectItem key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            )}
-          />
-        </div>
+            <div className="flex items-center justify-between gap-4 px-4 py-2.5">
+              <FieldLabel htmlFor={`${formId}-session-mode`} label="执行位置" />
+              <Controller
+                control={control}
+                name="session_mode"
+                render={({ field }) => (
+                  <Select
+                    disabled={disabled}
+                    value={field.value}
+                    items={SESSION_MODE_OPTIONS}
+                    onValueChange={(val) => val && field.onChange(val)}
+                  >
+                    <SelectTrigger
+                      id={`${formId}-session-mode`}
+                      size="sm"
+                      className="w-[180px] sm:w-[220px]"
+                    >
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent align="end">
+                      {SESSION_MODE_OPTIONS.map((opt) => (
+                        <SelectItem key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                )}
+              />
+            </div>
+          </>
+        )}
 
         <div className="flex flex-col gap-1.5 px-4 py-2.5">
           <div className="flex items-center justify-between gap-4">
@@ -536,7 +572,7 @@ export function AutomationRuleForm({
                             <span className="flex flex-col">
                               <span>{opt.label}</span>
                               <span className="text-[11px] text-muted-foreground">
-                                仅群主/管理员且目标为自动审批时可用
+                                {autoApproveDisabledSubtext}
                               </span>
                             </span>
                           ) : (
@@ -561,52 +597,56 @@ export function AutomationRuleForm({
           )}
         </div>
 
-        <div className="flex items-center justify-between gap-4 px-4 py-2.5">
-          <FieldLabel htmlFor={`${formId}-project`} label="关联个人项目" />
-          <Controller
-            control={control}
-            name="project_id"
-            render={({ field }) => (
-              <Select
-                disabled={disabled}
-                value={field.value ?? DEFAULT_PROJECT_VALUE}
-                items={projectItems}
-                onValueChange={(val) => {
-                  if (!val || val === DEFAULT_PROJECT_VALUE) field.onChange(null);
-                  else field.onChange(val);
-                }}
-              >
-                <SelectTrigger
-                  id={`${formId}-project`}
-                  size="sm"
-                  className="w-[180px] sm:w-[220px]"
-                >
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent align="end">
-                  <SelectItem value={DEFAULT_PROJECT_VALUE}>默认工作区</SelectItem>
-                  {projects.map((p) => (
-                    <SelectItem key={p.id} value={p.id}>
-                      {p.name}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            )}
-          />
-        </div>
+        {!isSpaceScope && (
+          <>
+            <div className="flex items-center justify-between gap-4 px-4 py-2.5">
+              <FieldLabel htmlFor={`${formId}-project`} label="关联个人项目" />
+              <Controller
+                control={control}
+                name="project_id"
+                render={({ field }) => (
+                  <Select
+                    disabled={disabled}
+                    value={field.value ?? DEFAULT_PROJECT_VALUE}
+                    items={projectItems}
+                    onValueChange={(val) => {
+                      if (!val || val === DEFAULT_PROJECT_VALUE) field.onChange(null);
+                      else field.onChange(val);
+                    }}
+                  >
+                    <SelectTrigger
+                      id={`${formId}-project`}
+                      size="sm"
+                      className="w-[180px] sm:w-[220px]"
+                    >
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent align="end">
+                      <SelectItem value={DEFAULT_PROJECT_VALUE}>默认工作区</SelectItem>
+                      {projects.map((p) => (
+                        <SelectItem key={p.id} value={p.id}>
+                          {p.name}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                )}
+              />
+            </div>
 
-        <div
-          className={cn(
-            'flex items-center justify-between gap-4 px-4 py-2.5',
-            !current?.space_title && 'opacity-60',
-          )}
-        >
-          <span className="text-sm font-medium text-foreground">关联协作空间</span>
-          <Badge variant="secondary" className="font-normal">
-            {current?.space_title || '暂未开放'}
-          </Badge>
-        </div>
+            <div
+              className={cn(
+                'flex items-center justify-between gap-4 px-4 py-2.5',
+                !current?.space_title && 'opacity-60',
+              )}
+            >
+              <span className="text-sm font-medium text-foreground">关联协作空间</span>
+              <Badge variant="secondary" className="font-normal">
+                {current?.space_title || '暂未开放'}
+              </Badge>
+            </div>
+          </>
+        )}
       </div>
 
       <div className="flex flex-col gap-3">
@@ -984,143 +1024,19 @@ export function AutomationRuleForm({
       </div>
 
       {current?.trigger_type === 'webhook' && current.webhook && (
-        <div className="flex flex-col gap-3">
-          <div className="flex items-center justify-between gap-2">
-            <span className="inline-flex items-center gap-1.5 text-sm font-medium text-foreground">
-              <KeyRound className="size-4 text-muted-foreground" />
-              Webhook 回调接入
-            </span>
-            {onRotateWebhookSecret && (
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                disabled={disabled}
-                onClick={async () => {
-                  if (current.webhook?.has_secret) {
-                    const ok = await confirmDialog({
-                      title: '轮换 Webhook 密钥？',
-                      description: '生成新密钥后，旧密钥将立即失效，外部调用方需同步更新。',
-                      confirmText: '确认轮换',
-                      destructive: true,
-                    });
-                    if (!ok) return;
-                  }
-                  await onRotateWebhookSecret();
-                }}
-              >
-                <RefreshCw className="size-3.5" />
-                {current.webhook.has_secret ? '轮换密钥' : '生成密钥'}
-              </Button>
-            )}
-          </div>
-
-          <InfoPanel
-            items={[
-              {
-                label: '回调地址',
-                value: (
-                  <span className="inline-flex items-center justify-end gap-1.5 font-mono text-xs">
-                    <span className="break-all">
-                      {buildWebhookUrl(current.webhook.callback_path)}
-                    </span>
-                    <CopyActionButton
-                      text={buildWebhookUrl(current.webhook.callback_path)}
-                      label="复制回调地址"
-                    />
-                  </span>
-                ),
-              },
-              {
-                label: '当前密钥',
-                value: current.webhook.has_secret ? (
-                  <span className="font-mono text-xs">
-                    {current.webhook.secret_hint ?? '已配置'}
-                  </span>
-                ) : (
-                  <span className="text-[var(--nw-warning-strong)]">尚未生成</span>
-                ),
-              },
-            ]}
-          />
-        </div>
+        <WebhookInfoSection
+          webhook={current.webhook}
+          disabled={disabled}
+          onRotate={onRotateWebhookSecret}
+        />
       )}
 
-      {hasStandingGrants && current && (
-        <div className="flex flex-col gap-3">
-          <div className="flex items-center justify-between gap-2">
-            <span className="inline-flex items-center gap-1.5 text-sm font-medium text-foreground">
-              <ShieldCheck className="size-4 text-[var(--nw-success)]" />
-              常驻免审批工具
-            </span>
-            {onRevokeStandingGrant && (
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                disabled={disabled}
-                className="h-7 px-2 text-xs text-destructive hover:text-destructive"
-                onClick={async () => {
-                  const ok = await confirmDialog({
-                    title: '撤销全部常驻授权？',
-                    description: '撤销后，该自动任务下次调用写操作工具时将重新等待审批。',
-                    confirmText: '全部撤销',
-                    destructive: true,
-                    onConfirm: () => onRevokeStandingGrant(null),
-                  });
-                  void ok;
-                }}
-              >
-                全部撤销
-              </Button>
-            )}
-          </div>
-
-          <div className="divide-y divide-border rounded-lg border border-border bg-card">
-            {standingTools.length > 0 ? (
-              standingTools.map((tool, index) => (
-                <div
-                  key={`${tool.tool_id ?? 'tool'}-${tool.remote_name ?? index}`}
-                  className="flex items-center justify-between gap-3 px-4 py-2.5"
-                >
-                  <div className="min-w-0">
-                    <div className="truncate text-sm text-foreground">{tool.name}</div>
-                    {tool.remote_name && tool.remote_name !== tool.name && (
-                      <div className="truncate font-mono text-xs text-muted-foreground">
-                        {tool.remote_name}
-                      </div>
-                    )}
-                  </div>
-                  {onRevokeStandingGrant && tool.tool_id != null && (
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      disabled={disabled}
-                      className="h-7 px-2 text-xs text-muted-foreground hover:text-destructive"
-                      onClick={async () => {
-                        await confirmDialog({
-                          title: `撤销「${tool.name}」常驻授权？`,
-                          confirmText: '撤销',
-                          destructive: true,
-                          onConfirm: () => onRevokeStandingGrant(tool.tool_id!),
-                        });
-                      }}
-                    >
-                      <Trash2 className="size-3.5" />
-                      撤销
-                    </Button>
-                  )}
-                </div>
-              ))
-            ) : (
-              <div className="px-4 py-2.5 text-xs text-muted-foreground">
-                当前策略模式：
-                {current.standing_grants.mode === 'allow_all' ? '全部工具放行' : '按工具放行'}
-              </div>
-            )}
-          </div>
-        </div>
+      {current && (
+        <StandingGrantsSection
+          standingGrants={current.standing_grants}
+          disabled={disabled}
+          onRevoke={onRevokeStandingGrant}
+        />
       )}
 
       {current && (

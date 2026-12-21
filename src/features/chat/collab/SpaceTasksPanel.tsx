@@ -436,6 +436,7 @@ export function SpaceTasksPanel({
                   group={group}
                   sessions={groupSessions}
                   filter={filter}
+                  mayBeTruncated={runs.length >= 100}
                   open={isOpen}
                   onOpenChange={handleOpenChange}
                   messagesBySeq={messagesBySeq}
@@ -490,6 +491,7 @@ function AgentTaskGroupCard({
   group,
   sessions,
   filter,
+  mayBeTruncated,
   open,
   onOpenChange,
   messagesBySeq,
@@ -505,6 +507,7 @@ function AgentTaskGroupCard({
   group: SpaceAgentTaskGroup;
   sessions: SpaceSession[];
   filter: TaskFilter;
+  mayBeTruncated: boolean;
   open: boolean;
   onOpenChange: (nextOpen: boolean) => void;
   messagesBySeq: Map<number, SpaceMessage>;
@@ -524,13 +527,17 @@ function AgentTaskGroupCard({
 
   const agentRunsQuery = useSpaceAgentRuns(
     spaceId,
-    open ? (group.isSpaceAssistant ? 'assistant' : (group.agentId ?? undefined)) : undefined,
+    open && mayBeTruncated
+      ? group.isSpaceAssistant
+        ? 'assistant'
+        : (group.agentId ?? undefined)
+      : undefined,
   );
 
   const fullRuns = useMemo(() => {
-    const merged = agentRunsQuery.data ?? group.runs;
+    const merged = mayBeTruncated ? (agentRunsQuery.data ?? group.runs) : group.runs;
     return sortSpaceRunsByTimeDesc(merged);
-  }, [agentRunsQuery.data, group.runs]);
+  }, [agentRunsQuery.data, group.runs, mayBeTruncated]);
 
   const displayedRuns = useMemo(
     () => (filter === 'all' ? fullRuns : fullRuns.filter((run) => matchesRunFilter(run, filter))),

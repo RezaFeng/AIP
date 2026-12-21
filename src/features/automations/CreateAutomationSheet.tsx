@@ -19,7 +19,7 @@ import {
   useAutomationProjects,
   useRefreshAutomations,
 } from './queries';
-import { formValuesToCreateInput } from './schedule';
+import { formValuesToInput } from './schedule';
 
 const CREATE_FORM_ID = 'automation-create-form';
 
@@ -90,7 +90,7 @@ function CreateAutomationBody({
             projects={projects.data ?? []}
             disabled={createMutation.isPending}
             onSubmit={async (values) => {
-              await createMutation.mutateAsync(formValuesToCreateInput(values));
+              await createMutation.mutateAsync(formValuesToInput(values));
             }}
           />
         ) : (

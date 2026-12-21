@@ -1112,32 +1112,108 @@ function AutomationBroadcastCard({
     deliverables.push(...resolveFileRefs(msg.artifact_ids, actions.filesByArtifactId));
   }
 
-  if (state === 'waiting_approval') {
-    const interruptId = payload.interrupt_id || run?.pending_interrupt_id || undefined;
-    const canApprove = Boolean(runId && interruptId) && Boolean(run?.can_current_user_approve);
-    return (
-      <div className="flex flex-col gap-2.5 rounded-xl border border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)]/60 p-3.5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <ShieldAlert className="size-4 shrink-0 text-[var(--nw-warning)]" />
-            <span className="text-sm font-semibold text-foreground">{automationName}</span>
+  const isWaitingApproval = state === 'waiting_approval';
+  const isErrorState = state === 'failed' || state === 'paused';
+  const isRunning = state === 'running' || state === 'dispatched';
+  const badgeTone: SubagentTone = isWaitingApproval
+    ? 'warning'
+    : isErrorState
+      ? 'error'
+      : isRunning
+        ? 'running'
+        : state === 'completed'
+          ? 'success'
+          : 'muted';
+  const badgeLabel = isWaitingApproval
+    ? '待审批'
+    : isErrorState
+      ? state === 'paused' || payload.paused_auto
+        ? '已自动暂停'
+        : '执行失败'
+      : isRunning
+        ? '运行中'
+        : state === 'completed'
+          ? '已完成'
+          : state === 'skipped'
+            ? '已跳过'
+            : state === 'missed'
+              ? '已错过'
+              : state;
+
+  const interruptId = payload.interrupt_id || run?.pending_interrupt_id || undefined;
+  const canApprove = Boolean(runId && interruptId) && Boolean(run?.can_current_user_approve);
+  const Icon = isWaitingApproval ? ShieldAlert : isErrorState ? CircleAlert : Timer;
+
+  return (
+    <div
+      className={cn(
+        'flex flex-col rounded-xl border p-3.5',
+        isWaitingApproval
+          ? 'gap-2.5 border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)]/60'
+          : isErrorState
+            ? 'gap-2.5 border-[var(--nw-error-border)] bg-[var(--nw-error-bg)]'
+            : 'gap-3 border-border bg-card',
+      )}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <Icon
+            className={cn(
+              'size-4 shrink-0',
+              isWaitingApproval
+                ? 'text-[var(--nw-warning)]'
+                : isErrorState
+                  ? 'text-[var(--nw-error)]'
+                  : 'text-primary',
+            )}
+          />
+          <span
+            className={cn(
+              'text-sm font-semibold',
+              isErrorState ? 'text-[var(--nw-error)]' : 'text-foreground',
+            )}
+          >
+            {automationName}
+            {isErrorState && ` · ${badgeLabel}`}
+          </span>
+          {!isErrorState && (
             <Badge
               variant="outline"
-              className="border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-[var(--nw-warning-strong)]"
+              className={
+                isWaitingApproval
+                  ? 'border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-[var(--nw-warning-strong)]'
+                  : 'border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] text-[var(--nw-type-accent)]'
+              }
             >
               自动任务 · {triggerLabel}
             </Badge>
-          </div>
-          <Badge variant="outline" className={cn('gap-1.5 font-medium', TONE_BADGE_CLASS.warning)}>
-            <span className={cn('size-1.5 rounded-full', TONE_DOT_CLASS.warning)} />
-            待审批
-          </Badge>
+          )}
         </div>
 
-        {msg.content && (
-          <p className="text-xs leading-relaxed text-muted-foreground">{msg.content}</p>
+        {isErrorState ? (
+          <time className="text-xs text-[var(--nw-text-tertiary)]">
+            {formatTime(msg.created_at)}
+          </time>
+        ) : (
+          <Badge
+            variant="outline"
+            className={cn('gap-1.5 font-medium', TONE_BADGE_CLASS[badgeTone])}
+          >
+            <span className={cn('size-1.5 rounded-full', TONE_DOT_CLASS[badgeTone])} />
+            {badgeLabel}
+          </Badge>
         )}
+      </div>
 
+      {msg.content && (
+        <p className="text-xs leading-relaxed text-muted-foreground">{msg.content}</p>
+      )}
+
+      {!isWaitingApproval && !isErrorState && deliverables.length > 0 && (
+        <FileChips files={deliverables} />
+      )}
+
+      {isWaitingApproval ? (
         <div className="flex flex-wrap items-center justify-between gap-2">
           <time className="text-xs text-[var(--nw-text-tertiary)]">
             {formatTime(msg.created_at)}
@@ -1189,31 +1265,8 @@ function AutomationBroadcastCard({
             )}
           </div>
         </div>
-      </div>
-    );
-  }
-
-  if (state === 'failed' || state === 'paused') {
-    return (
-      <div className="flex flex-col gap-2.5 rounded-xl border border-[var(--nw-error-border)] bg-[var(--nw-error-bg)] p-3.5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <CircleAlert className="size-4 shrink-0 text-[var(--nw-error)]" />
-            <span className="text-sm font-semibold text-[var(--nw-error)]">
-              {automationName}
-              {state === 'paused' || payload.paused_auto ? ' · 已自动暂停' : ' · 执行失败'}
-            </span>
-          </div>
-          <time className="text-xs text-[var(--nw-text-tertiary)]">
-            {formatTime(msg.created_at)}
-          </time>
-        </div>
-
-        {msg.content && (
-          <p className="text-xs leading-relaxed text-muted-foreground">{msg.content}</p>
-        )}
-
-        {automationId && (
+      ) : isErrorState ? (
+        automationId && (
           <div className="flex items-center justify-end gap-2">
             <Button
               type="button"
@@ -1234,83 +1287,40 @@ function AutomationBroadcastCard({
               立即重试
             </Button>
           </div>
-        )}
-      </div>
-    );
-  }
-
-  const isRunning = state === 'running' || state === 'dispatched';
-  const badgeTone: SubagentTone = isRunning
-    ? 'running'
-    : state === 'completed'
-      ? 'success'
-      : 'muted';
-  const badgeLabel = isRunning
-    ? '运行中'
-    : state === 'completed'
-      ? '已完成'
-      : state === 'skipped'
-        ? '已跳过'
-        : state === 'missed'
-          ? '已错过'
-          : state;
-
-  return (
-    <div className="flex flex-col gap-3 rounded-xl border border-border bg-card p-3.5">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <Timer className="size-4 shrink-0 text-primary" />
-          <span className="text-sm font-semibold text-foreground">{automationName}</span>
-          <Badge
-            variant="outline"
-            className="border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] text-[var(--nw-type-accent)]"
-          >
-            自动任务 · {triggerLabel}
-          </Badge>
+        )
+      ) : (
+        <div className="flex items-center justify-between gap-2 border-t border-border pt-2 text-xs">
+          <div className="flex items-center gap-3">
+            {automationId && (
+              <button
+                type="button"
+                onClick={() => actions.onOpenAutomation(automationId, automationName, badgeTone)}
+                className="cursor-pointer text-muted-foreground hover:text-foreground"
+              >
+                查看配置
+              </button>
+            )}
+            {runId && (
+              <button
+                type="button"
+                onClick={() => actions.onOpenTask(runId, automationName, badgeTone)}
+                className="cursor-pointer text-muted-foreground hover:text-foreground"
+              >
+                查看过程
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => actions.onQuoteFollowUp(msg)}
+              className="inline-flex cursor-pointer items-center gap-0.5 font-medium text-[var(--nw-type-accent)] hover:underline"
+            >
+              基于此追问
+              <ChevronRight className="size-3" />
+            </button>
+          </div>
+          <time className="text-[var(--nw-text-tertiary)]">{formatTime(msg.created_at)}</time>
         </div>
-        <Badge variant="outline" className={cn('gap-1.5 font-medium', TONE_BADGE_CLASS[badgeTone])}>
-          <span className={cn('size-1.5 rounded-full', TONE_DOT_CLASS[badgeTone])} />
-          {badgeLabel}
-        </Badge>
-      </div>
-
-      {msg.content && (
-        <p className="text-xs leading-relaxed text-muted-foreground">{msg.content}</p>
       )}
-
-      {deliverables.length > 0 && <FileChips files={deliverables} />}
-
-      <div className="flex items-center justify-between gap-2 border-t border-border pt-2 text-xs">
-        <div className="flex items-center gap-3">
-          {automationId && (
-            <button
-              type="button"
-              onClick={() => actions.onOpenAutomation(automationId, automationName, badgeTone)}
-              className="cursor-pointer text-muted-foreground hover:text-foreground"
-            >
-              查看配置
-            </button>
-          )}
-          {runId && (
-            <button
-              type="button"
-              onClick={() => actions.onOpenTask(runId, automationName, badgeTone)}
-              className="cursor-pointer text-muted-foreground hover:text-foreground"
-            >
-              查看过程
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={() => actions.onQuoteFollowUp(msg)}
-            className="inline-flex cursor-pointer items-center gap-0.5 font-medium text-[var(--nw-type-accent)] hover:underline"
-          >
-            基于此追问
-            <ChevronRight className="size-3" />
-          </button>
-        </div>
-        <time className="text-[var(--nw-text-tertiary)]">{formatTime(msg.created_at)}</time>
-      </div>
     </div>
   );
 }

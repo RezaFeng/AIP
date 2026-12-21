@@ -2,7 +2,6 @@ import {
   ArrowLeft,
   ChevronRight,
   ExternalLink,
-  KeyRound,
   Pause,
   PencilLine,
   Play,
@@ -19,14 +18,16 @@ import {
   type SpaceAutomationDispatchState,
 } from '@/api/spaces';
 import { confirmDialog } from '@/components/ConfirmDialog';
-import { CopyActionButton } from '@/components/CopyActionButton';
 import { EmptyState } from '@/components/EmptyState';
 import { InfoPanel } from '@/components/InfoPanel';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import {
-  buildWebhookUrl,
+  StandingGrantsSection,
+  WebhookInfoSection,
+} from '@/features/automations/AutomationSections';
+import {
   DISPATCH_REASON_LABELS,
   formatDuration as formatDispatchDuration,
 } from '@/features/automations/schedule';
@@ -129,7 +130,6 @@ export function SpaceAutomationDetailTab({
     automation.can_manage !== undefined ? automation.can_manage : Boolean(canManage);
   const status = automationStatusView(automation);
   const isPaused = automation.state === 'paused';
-  const grantedTools = automation.standing_grants?.tools ?? [];
   const hasActiveRun = Boolean(
     automation.active_run_id ||
     dispatches.some(
@@ -197,12 +197,6 @@ export function SpaceAutomationDetailTab({
   };
 
   const handleRotateSecret = async () => {
-    const ok = await confirmDialog({
-      title: '轮换 Webhook 回调密钥？',
-      description: '轮换后旧密钥立即失效，外部调用方需更新为新密钥。',
-      confirmText: '确认轮换',
-    });
-    if (!ok) return;
     setBusyAction('rotate-secret');
     try {
       const result = await spaceApi.rotateAutomationWebhookSecret(spaceId, automation);
@@ -237,8 +231,6 @@ export function SpaceAutomationDetailTab({
       setBusyAction(null);
     }
   };
-
-  const webhookUrl = automation.webhook ? buildWebhookUrl(automation.webhook.callback_path) : '';
 
   return (
     <div className="relative flex h-full min-h-0 flex-col overflow-hidden bg-background">
@@ -381,115 +373,22 @@ export function SpaceAutomationDetailTab({
           </section>
 
           {automation.trigger_type === 'webhook' && automation.webhook && (
-            <section className="flex flex-col gap-2 rounded-xl border border-border bg-card p-3">
-              <div className="flex items-center justify-between gap-2">
-                <h3 className="text-xs font-semibold text-foreground">Webhook 回调配置</h3>
-                {effectiveCanManage && (
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="xs"
-                    loading={busyAction === 'rotate-secret'}
-                    onClick={() => void handleRotateSecret()}
-                    className="h-6 gap-1"
-                  >
-                    <KeyRound className="size-3" />
-                    轮换密钥
-                  </Button>
-                )}
-              </div>
-              <InfoPanel
-                className="text-xs"
-                items={[
-                  {
-                    label: '回调地址',
-                    value: (
-                      <span className="inline-flex items-center justify-end gap-1.5 font-mono text-xs">
-                        <span className="break-all">{webhookUrl}</span>
-                        <CopyActionButton text={webhookUrl} label="复制回调地址" />
-                      </span>
-                    ),
-                  },
-                  {
-                    label: '鉴权方式',
-                    value:
-                      automation.webhook.auth_mode === 'hmac_sha256'
-                        ? 'HMAC-SHA256 签名'
-                        : 'Bearer Token',
-                  },
-                  {
-                    label: '鉴权请求头',
-                    value: <span className="font-mono">{automation.webhook.header_name}</span>,
-                  },
-                  ...(automation.webhook.secret_hint
-                    ? [
-                        {
-                          label: '当前密钥尾号',
-                          value: (
-                            <span className="font-mono">{automation.webhook.secret_hint}</span>
-                          ),
-                        },
-                      ]
-                    : []),
-                ]}
-              />
-            </section>
+            <WebhookInfoSection
+              webhook={automation.webhook}
+              compact
+              showAuthMeta
+              rotating={busyAction === 'rotate-secret'}
+              onRotate={effectiveCanManage ? handleRotateSecret : undefined}
+            />
           )}
 
-          <section className="flex flex-col gap-2 rounded-xl border border-border bg-card p-3">
-            <div className="flex items-center justify-between gap-2">
-              <h3 className="text-xs font-semibold text-foreground">
-                常驻放行授权 · {grantedTools.length} 项
-              </h3>
-              {effectiveCanManage && grantedTools.length > 0 && (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="xs"
-                  loading={busyAction === 'revoke:all'}
-                  onClick={() => void revokeGrant(null)}
-                  className="h-6 text-[var(--nw-error)] hover:text-[var(--nw-error)]"
-                >
-                  全部撤销
-                </Button>
-              )}
-            </div>
-            {grantedTools.length === 0 ? (
-              <p className="text-xs text-muted-foreground">暂无常驻放行工具</p>
-            ) : (
-              <div className="flex flex-col gap-2">
-                {grantedTools.map((tool, index) => (
-                  <div
-                    key={`${tool.tool_id ?? 'tool'}-${tool.remote_name ?? index}`}
-                    className="flex items-center justify-between gap-2 rounded-lg bg-muted px-3 py-2"
-                  >
-                    <div className="flex min-w-0 flex-col gap-0.5">
-                      <span className="truncate text-xs font-medium text-foreground">
-                        {tool.name}
-                      </span>
-                      {tool.remote_name && (
-                        <span className="truncate text-[11px] text-muted-foreground">
-                          {tool.remote_name}
-                        </span>
-                      )}
-                    </div>
-                    {effectiveCanManage && tool.tool_id !== null && tool.tool_id !== undefined && (
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="xs"
-                        loading={busyAction === `revoke:${tool.tool_id}`}
-                        onClick={() => void revokeGrant(tool.tool_id ?? null)}
-                        className="shrink-0 text-[var(--nw-error)] hover:text-[var(--nw-error)]"
-                      >
-                        撤销授权
-                      </Button>
-                    )}
-                  </div>
-                ))}
-              </div>
-            )}
-          </section>
+          <StandingGrantsSection
+            standingGrants={automation.standing_grants}
+            compact
+            showEmpty
+            busyKey={busyAction}
+            onRevoke={effectiveCanManage ? revokeGrant : undefined}
+          />
 
           <section className="flex flex-col gap-2">
             <h3 className="text-xs font-semibold text-foreground">近期运行记录</h3>

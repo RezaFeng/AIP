@@ -46,16 +46,14 @@ import { cn } from '@/lib/utils';
 import { matchesKeyword } from '@/utils/search';
 import {
   ACCESS_TIER_OPTIONS,
-  SPACE_DEFAULT_TIER_LABELS,
-  concreteSpaceTierOf,
-  formatEffectiveTierSummary,
-} from './accessTier';
-import {
   SPACE_APPROVAL_POLICY_OPTIONS,
   SPACE_DEFAULT_APPROVAL_LABELS,
+  SPACE_DEFAULT_TIER_LABELS,
   concreteSpaceApprovalPolicyOf,
+  concreteSpaceTierOf,
   formatEffectiveApprovalSummary,
-} from './approvalPolicy';
+  formatEffectiveTierSummary,
+} from './spacePolicies';
 import { useSpaceCache, useUsableAgents, useUserDirectory } from './queries';
 import { SpaceAgentDetailView } from './SpaceAgentDetailView';
 import { SpaceAssistantDrawer } from './SpaceAssistantDrawer';

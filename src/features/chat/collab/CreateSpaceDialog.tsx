@@ -47,17 +47,15 @@ import {
   SPACE_ACCESS_TIER_BOUNDARY_HINT,
   SPACE_AMBIENT_TIER_LABELS,
   SPACE_AMBIENT_TIER_OPTIONS,
-  SPACE_DEFAULT_TIER_LABELS,
-  SPACE_DEFAULT_TIER_OPTIONS,
-  formatEffectiveTierSummary,
-} from './accessTier';
-import {
-  SPACE_APPROVAL_POLICY_HINT,
   SPACE_APPROVAL_POLICY_OPTIONS,
+  SPACE_APPROVER_POLICY_HINT,
   SPACE_DEFAULT_APPROVAL_LABELS,
   SPACE_DEFAULT_APPROVAL_OPTIONS,
+  SPACE_DEFAULT_TIER_LABELS,
+  SPACE_DEFAULT_TIER_OPTIONS,
   formatEffectiveApprovalSummary,
-} from './approvalPolicy';
+  formatEffectiveTierSummary,
+} from './spacePolicies';
 import { useSpaceCache, useUsableAgents, useUserDirectory } from './queries';
 import { RouterModelPicker } from './RouterModelPicker';
 
@@ -469,7 +467,7 @@ export function CreateSpaceDialog({ open, onOpenChange }: Props) {
               <FieldHint
                 htmlFor="space-default-approval-policy"
                 label="工具审批"
-                hint={SPACE_APPROVAL_POLICY_HINT}
+                hint={SPACE_APPROVER_POLICY_HINT}
               />
               <Select
                 value={approvalPolicy}

@@ -48,27 +48,25 @@ import {
   ACCESS_TIER_OPTIONS,
   SPACE_ACCESS_TIER_BOUNDARY_HINT,
   SPACE_ACCESS_TIER_SHORT_NOTE,
+  SPACE_APPROVAL_POLICY_OPTIONS,
+  SPACE_APPROVER_POLICY_HINT,
+  SPACE_DEFAULT_APPROVAL_LABELS,
   SPACE_DEFAULT_TIER_LABELS,
   SPACE_WORKSPACE_MODE_HINT,
   SPACE_WORKSPACE_MODE_LABELS,
   SPACE_WORKSPACE_MODE_OPTIONS,
   accessTierLabel,
+  concreteSpaceApprovalPolicyOf,
   concreteSpaceTierOf,
+  formatEffectiveApprovalSummary,
   formatEffectiveTierSummary,
+  resolveEffectiveSpaceApprovalPolicy,
   resolveEffectiveSpaceTier,
   spaceAccessTierOf,
+  spaceApprovalPolicyOf,
   spaceWorkspaceModeOf,
   type SpaceWorkspaceMode,
-} from './accessTier';
-import {
-  SPACE_APPROVAL_POLICY_HINT,
-  SPACE_APPROVAL_POLICY_OPTIONS,
-  SPACE_DEFAULT_APPROVAL_LABELS,
-  concreteSpaceApprovalPolicyOf,
-  formatEffectiveApprovalSummary,
-  resolveEffectiveSpaceApprovalPolicy,
-  spaceApprovalPolicyOf,
-} from './approvalPolicy';
+} from './spacePolicies';
 import { useSpaceCache } from './queries';
 
 interface Props {
@@ -525,7 +523,7 @@ export function SpaceAgentDetailView({ space, agent, canManage, onBack, onRemove
                   >
                     <CircleHelp className="size-3.5" />
                   </TooltipTrigger>
-                  <TooltipContent className="max-w-xs">{SPACE_APPROVAL_POLICY_HINT}</TooltipContent>
+                  <TooltipContent className="max-w-xs">{SPACE_APPROVER_POLICY_HINT}</TooltipContent>
                 </Tooltip>
               </div>
               <Badge

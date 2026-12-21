@@ -4,7 +4,7 @@ import { useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
 import { toast } from 'sonner';
 import { spaceApi, type Space } from '@/api/spaces';
-import { confirmDialog, promptDialog } from '@/components/ConfirmDialog';
+import { promptDialog } from '@/components/ConfirmDialog';
 import { EmptyState } from '@/components/EmptyState';
 import { GroupAvatar } from '@/components/EntityAvatar';
 import { SearchInput } from '@/components/SearchInput';
@@ -25,6 +25,7 @@ import { formatListTime } from '@/utils/format';
 import { matchesKeyword } from '@/utils/search';
 import { CreateSpaceDialog } from './CreateSpaceDialog';
 import { useSpaceCache, useSpaces } from './queries';
+import { useSpaceLifecycleActions } from './useSpaceLifecycleActions';
 
 /** 左侧协作群列表：复用个人对话侧栏骨架与分段切换，突出待审批/@我/运行中/自动异常等聚合状态。 */
 export function SpaceList() {
@@ -55,33 +56,15 @@ export function SpaceList() {
     }
   };
 
-  const toggleArchive = async (space: Space) => {
-    try {
-      await spaceApi.update(space, { archived: !space.archived });
-      await cache.refreshList();
-      toast.success(space.archived ? '已取消归档' : '已归档协作群');
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : '操作失败');
-    }
-  };
+  const { toggleArchive: toggleSpaceArchive, deleteSpace: confirmDeleteSpace } =
+    useSpaceLifecycleActions();
 
-  const deleteSpace = async (space: Space) => {
-    const ok = await confirmDialog({
-      title: `解散「${space.title}」？`,
-      description: '解散后所有成员将失去访问权限，且操作不可撤销。',
-      confirmText: '解散',
-      destructive: true,
-    });
-    if (!ok) return;
-    try {
-      await spaceApi.delete(space);
-      await cache.refreshList();
+  const toggleArchive = (space: Space) => toggleSpaceArchive(space);
+
+  const deleteSpace = (space: Space) =>
+    confirmDeleteSpace(space, () => {
       if (spaceId === space.id) void navigate('/chat/spaces');
-      toast.success('已解散协作群');
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : '解散失败');
-    }
-  };
+    });
 
   return (
     <aside className="flex h-full flex-col gap-3 border-r border-border bg-[var(--nw-surface-muted)] p-3">

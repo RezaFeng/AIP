@@ -299,7 +299,12 @@ export function useSpaceMessageWindow({
         window.clearTimeout(fallbackTimer);
       }
     });
-    observer.observe(viewport, { childList: true, subtree: true });
+    const listContainer = viewport.querySelector('[data-space-seq]')?.parentElement;
+    if (listContainer) {
+      observer.observe(listContainer, { childList: true, subtree: false });
+    } else {
+      observer.observe(viewport, { childList: true, subtree: true });
+    }
     const fallbackTimer = window.setTimeout(() => {
       tryFlush();
       observer.disconnect();
@@ -508,21 +513,40 @@ export function useSpaceMessageWindow({
     [],
   );
 
-  return {
-    messages,
-    isPending: tailQuery.isPending,
-    hasOlder,
-    hasNewer,
-    loadingOlder,
-    loadingNewer,
-    locating,
-    highlightedSeq,
-    loadOlder,
-    loadNewer,
-    jumpToLatest,
-    locateMessage,
-    handleViewportScroll,
-    patchWithdrawn,
-    patchRunAutoSensed,
-  };
+  return useMemo(
+    () => ({
+      messages,
+      isPending: tailQuery.isPending,
+      hasOlder,
+      hasNewer,
+      loadingOlder,
+      loadingNewer,
+      locating,
+      highlightedSeq,
+      loadOlder,
+      loadNewer,
+      jumpToLatest,
+      locateMessage,
+      handleViewportScroll,
+      patchWithdrawn,
+      patchRunAutoSensed,
+    }),
+    [
+      handleViewportScroll,
+      hasNewer,
+      hasOlder,
+      highlightedSeq,
+      jumpToLatest,
+      loadNewer,
+      loadOlder,
+      locateMessage,
+      loadingNewer,
+      loadingOlder,
+      locating,
+      messages,
+      patchRunAutoSensed,
+      patchWithdrawn,
+      tailQuery.isPending,
+    ],
+  );
 }

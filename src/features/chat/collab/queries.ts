@@ -55,10 +55,10 @@ export const useSpace = (spaceId: string | undefined) =>
     queryFn: ({ signal }) => spaceApi.get(spaceId!, signal),
   });
 
-export const useSpaceBlackboard = (spaceId: string | undefined) =>
+export const useSpaceBlackboard = (spaceId: string | undefined, enabled = true) =>
   useQuery({
     queryKey: spaceKeys.blackboard(spaceId ?? ''),
-    enabled: Boolean(spaceId),
+    enabled: Boolean(spaceId && enabled),
     queryFn: ({ signal }) => spaceApi.blackboard(spaceId!, signal),
   });
 
@@ -115,6 +115,7 @@ export const useSpaceFilesInfinite = (
     sourceType?: SpaceFileSourceType;
     q?: string;
     pageSize?: number;
+    enabled?: boolean;
   },
 ) => {
   const sourceType = options?.sourceType;
@@ -123,7 +124,7 @@ export const useSpaceFilesInfinite = (
 
   return useInfiniteQuery({
     queryKey: spaceKeys.filesInfinite(spaceId ?? '', sourceType ?? 'all', q),
-    enabled: Boolean(spaceId),
+    enabled: Boolean(spaceId) && (options?.enabled ?? true),
     initialPageParam: 0,
     queryFn: ({ pageParam, signal }) =>
       spaceApi.files(

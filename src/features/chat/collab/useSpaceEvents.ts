@@ -126,12 +126,15 @@ export function useSpaceEvents(
                 break;
               case 'run.snapshot':
               case 'run.state':
+                onMessageEventRef.current?.(event);
+                scheduleRefreshes('runs', 'sessions', 'list');
+                break;
               case 'run.interrupt':
                 onMessageEventRef.current?.(event);
-                scheduleRefreshes('runs', 'sessions', 'messages', 'blackboard', 'list');
+                scheduleRefreshes('runs', 'sessions', 'messages', 'list');
                 break;
               case 'session.updated':
-                scheduleRefreshes('sessions', 'members', 'messages', 'blackboard');
+                scheduleRefreshes('sessions', 'members');
                 break;
               case 'file.updated':
                 scheduleRefreshes('files', 'blackboard');

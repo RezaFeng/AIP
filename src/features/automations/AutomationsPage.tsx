@@ -10,7 +10,7 @@ import {
   Users,
   Webhook,
 } from 'lucide-react';
-import { lazy, Suspense, useEffect, useState } from 'react';
+import { lazy, Suspense, useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
 import type { Automation, AutomationState, AutomationTriggerType } from '@/api/automations';
 import { breakpoints } from '@/app/breakpoints';
@@ -32,6 +32,7 @@ import {
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/components/ui/sheet';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { useMinWidth } from '@/hooks/useMediaQuery';
 import { cn } from '@/lib/utils';
 import { formatTime } from '@/utils/format';
@@ -136,21 +137,13 @@ export function AutomationsPage() {
   const [stateFilter, setStateFilter] = useState<StateFilter>('all');
   const [triggerFilter, setTriggerFilter] = useState<TriggerFilter>('all');
   const [keyword, setKeyword] = useState('');
-  const [debouncedKeyword, setDebouncedKeyword] = useState('');
+  const debouncedKeyword = useDebouncedValue(keyword, 250);
   const [page, setPage] = useState(1);
 
   const [createOpen, setCreateOpen] = useState(false);
   const [createKey, setCreateKey] = useState(0);
   const [secretPayload, setSecretPayload] = useState<WebhookSecretPayload | null>(null);
   const [detailDirty, setDetailDirty] = useState(false);
-
-  useEffect(() => {
-    const timer = window.setTimeout(() => {
-      setDebouncedKeyword(keyword);
-      setPage(1);
-    }, 250);
-    return () => window.clearTimeout(timer);
-  }, [keyword]);
 
   const listQuery = useAutomationsList({
     scope: view === 'space' ? 'space' : 'personal',
@@ -279,7 +272,10 @@ export function AutomationsPage() {
 
                 <SearchInput
                   value={keyword}
-                  onChange={setKeyword}
+                  onChange={(next) => {
+                    setKeyword(next);
+                    setPage(1);
+                  }}
                   placeholder={view === 'space' ? '搜索协作群自动任务' : '搜索自动任务'}
                   className="w-full md:w-[260px]"
                 />

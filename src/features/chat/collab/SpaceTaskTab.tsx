@@ -135,9 +135,15 @@ export function SpaceTaskTab({
     queryFn: ({ signal }) => runApi.get(runId, signal),
   });
 
+  const interruptStateHint =
+    liveEntry?.reply.state ?? runQuery.data?.state ?? runSummary?.state ?? 'queued';
+  const interruptKindHint =
+    liveEntry?.reply.interruptKind ?? runQuery.data?.interrupt_kind ?? runSummary?.interrupt_kind;
+
   const interruptsQuery = useQuery({
     queryKey: ['space-run-interrupts', runId],
     queryFn: ({ signal }) => runApi.interrupts(runId, 'pending', signal),
+    enabled: isHumanInterrupt(interruptStateHint, interruptKindHint) && !liveEntry?.reply.approval,
   });
 
   const artifactsQuery = useQuery({

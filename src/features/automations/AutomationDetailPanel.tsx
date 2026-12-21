@@ -47,7 +47,7 @@ import {
   useAutomationProjects,
   useRefreshAutomations,
 } from './queries';
-import { AUTOMATION_STATE_META, formValuesToUpdateInput, PAUSE_REASON_LABELS } from './schedule';
+import { AUTOMATION_STATE_META, formValuesToInput, PAUSE_REASON_LABELS } from './schedule';
 import type { WebhookSecretPayload } from './WebhookSecretDialog';
 
 const EDIT_FORM_ID = 'automation-edit-form';
@@ -453,7 +453,7 @@ export function AutomationDetailPanel({
                   onRevokeStandingGrant={(toolId) => handleRevokeStandingGrant(automation, toolId)}
                   onSubmit={async (values) => {
                     const ok = await run(
-                      () => automationApi.update(automation, formValuesToUpdateInput(values)),
+                      () => automationApi.update(automation, formValuesToInput(values)),
                       '自动任务已保存',
                     );
                     if (ok) handleDirtyChange(false);
