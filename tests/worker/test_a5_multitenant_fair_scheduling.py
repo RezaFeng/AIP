@@ -108,13 +108,13 @@ def _percentile(values: list[float], p: float) -> float:
 
 
 def test_fair_scheduling_policy_defaults_and_validation() -> None:
-    """验证 FairSchedulingPolicy 默认参数合理且拒绝非法配置。"""
+    """验证精简后的 FairSchedulingPolicy 默认参数合理且拒绝非法配置。"""
     default_policy = FairSchedulingPolicy()
     assert default_policy.aging_step_seconds == 180.0
     assert default_policy.aging_step_seconds * 3 <= 540.0
     assert default_policy.background_min_share_interval == 8
-    assert default_policy.max_service_credit >= default_policy.background_min_share_interval
-    assert default_policy.per_tenant_interleave_burst == 2
+    assert default_policy.max_in_flight_per_tenant is None
+    assert default_policy.max_in_flight_per_owner is None
     assert default_policy.scan_multiplier == 4
     assert default_policy.min_scan_window == 32
     assert default_policy.max_scan_window == 256
@@ -127,21 +127,17 @@ def test_fair_scheduling_policy_defaults_and_validation() -> None:
         FairSchedulingPolicy(aging_step_seconds=0.0)
     with pytest.raises(ValueError, match="background_min_share_interval"):
         FairSchedulingPolicy(background_min_share_interval=1)
-    with pytest.raises(ValueError, match="max_service_credit"):
-        FairSchedulingPolicy(max_service_credit=0)
-    with pytest.raises(ValueError, match="max_tracked_tenants"):
-        FairSchedulingPolicy(max_tracked_tenants=0)
-    with pytest.raises(ValueError, match="max_tracked_owners"):
-        FairSchedulingPolicy(max_tracked_owners=0)
+    with pytest.raises(ValueError, match="max_in_flight_per_tenant"):
+        FairSchedulingPolicy(max_in_flight_per_tenant=0)
+    with pytest.raises(ValueError, match="max_in_flight_per_owner"):
+        FairSchedulingPolicy(max_in_flight_per_owner=0)
     with pytest.raises(ValueError, match="max_tenant_backlog_probes"):
         FairSchedulingPolicy(max_tenant_backlog_probes=0)
-    with pytest.raises(ValueError, match="per_tenant_interleave_burst"):
-        FairSchedulingPolicy(per_tenant_interleave_burst=0)
-    with pytest.raises(ValueError, match="scan_multiplier"):
+    with pytest.raises(ValueError, match="scan_multiplier|min_scan_window|max_scan_window"):
         FairSchedulingPolicy(scan_multiplier=0)
-    with pytest.raises(ValueError, match="min_scan_window"):
+    with pytest.raises(ValueError, match="scan_multiplier|min_scan_window|max_scan_window"):
         FairSchedulingPolicy(min_scan_window=0)
-    with pytest.raises(ValueError, match="max_scan_window"):
+    with pytest.raises(ValueError, match="scan_multiplier|min_scan_window|max_scan_window"):
         FairSchedulingPolicy(min_scan_window=64, max_scan_window=32)
 
 
@@ -431,50 +427,40 @@ async def test_wait_time_aging_thresholds_and_approved_resume_uses_update_time(t
 
 
 @pytest.mark.anyio
-async def test_unified_cross_tier_tenant_owner_load_and_bounded_state(tmp_path: Path) -> None:
-    """验证跨层统一 tenant_load/owner_load、防单租户跨优先级垄断、跨层容器限额剪枝与内存严格有界。"""
+async def test_unified_cross_tier_tenant_owner_load_and_concurrency_caps(tmp_path: Path) -> None:
+    """验证跨层统一在途负载均衡、每租户/每用户在途并发上限拦截、以及跨层子代理容器限额。"""
     base_now = shanghai_now(naive=True)
     policy = FairSchedulingPolicy(
         aging_step_seconds=180.0,
         background_min_share_interval=4,
-        max_service_credit=8,
-        max_tracked_tenants=4,
-        max_tracked_owners=6,
     )
 
-    # 场景 1：租户 1 连续吃掉 3 个 P0 槽后，第 4 个保底低优槽必须优先分给租户 2 的 P2，不能被租户 1 自己的 P2 再次垄断
+    # 场景 1：租户 1 有 3 条 RUNNING 在途且达 max_in_flight_per_tenant=2 时，排队任务被拦截，租户 2 正常获槽
     engine1 = create_test_sqlite_engine(tmp_path / "a5-unified-s1.db")
     sessions1 = async_sessionmaker(engine1, expire_on_commit=False)
     try:
-        now1 = [base_now]
-        queue = DatabaseRunQueue(sessions1, max_parallel_subagents=1, policy=policy, clock=lambda: now1[0])
+        cap_policy = FairSchedulingPolicy(max_in_flight_per_tenant=2, max_in_flight_per_owner=1)
+        queue = DatabaseRunQueue(sessions1, max_parallel_subagents=2, policy=cap_policy, clock=lambda: base_now)
         with tenant_scope(1):
             async with sessions1.begin() as db:
-                t1_p2 = await create_run(db, owner_id=11, automation_id="a1", input_text="t1-p2")
-                t1_p2.create_time = base_now - timedelta(seconds=30)
+                t1_u1_a = await create_run(db, owner_id=11, input_text="t1-u1-a")
+                t1_u1_b = await create_run(db, owner_id=11, input_text="t1-u1-b")
+                t1_u2_a = await create_run(db, owner_id=12, input_text="t1-u2-a")
+                t1_u3_a = await create_run(db, owner_id=13, input_text="t1-u3-a")
+                for idx, r in enumerate((t1_u1_a, t1_u1_b, t1_u2_a, t1_u3_a)):
+                    r.create_time = base_now + timedelta(seconds=idx)
         with tenant_scope(2):
             async with sessions1.begin() as db:
-                t2_p2 = await create_run(db, owner_id=21, automation_id="a2", input_text="t2-p2")
-                t2_p2.create_time = base_now - timedelta(seconds=10)
-        for idx in range(3):
-            now1[0] = base_now + timedelta(seconds=idx)
-            with tenant_scope(1):
-                async with sessions1.begin() as db:
-                    t1_p0 = await create_run(db, owner_id=11, input_text=f"t1-p0-{idx}")
-                    t1_p0.create_time = now1[0]
-            picked = await queue.claim_batch(1, include_approved=False)
-            assert [c.run.id for c in picked] == [t1_p0.id]
-            with tenant_scope(1):
-                async with sessions1.begin() as db:
-                    await complete_run(db, t1_p0.id, attempt_from_run(picked[0].run), final_text="ok")
+                t2_u1_a = await create_run(db, owner_id=21, input_text="t2-u1-a")
+                t2_u1_a.create_time = base_now + timedelta(seconds=10)
 
-        now1[0] = base_now + timedelta(seconds=3)
-        with tenant_scope(1):
-            async with sessions1.begin() as db:
-                t1_p0_4 = await create_run(db, owner_id=11, input_text="t1-p0-3")
-                t1_p0_4.create_time = now1[0]
-        picked_4 = await queue.claim_batch(1, include_approved=False)
-        assert [c.run.id for c in picked_4] == [t2_p2.id], "租户 1 已占用 3 槽交互，第 4 槽保底低优必须优先服务租户 2"
+        picked = await queue.claim_batch(5, include_approved=False)
+        picked_ids = {c.run.id for c in picked}
+        # 租户 1 至多 2 条且用户 11 至多 1 条，租户 2 正常获得 1 条
+        assert len(picked) == 3
+        assert t1_u1_a.id in picked_ids and t1_u1_b.id not in picked_ids
+        assert sum(1 for c in picked if c.run.tenant_id == 1) == 2
+        assert t2_u1_a.id in picked_ids
     finally:
         await engine1.dispose()
 
@@ -567,51 +553,6 @@ async def test_unified_cross_tier_tenant_owner_load_and_bounded_state(tmp_path: 
         assert c_p2_queued.id not in picked_cap_ids, "同容器已达 max_parallel_subagents 上限时不得超额认领跨层 QUEUED 子代理"
     finally:
         await engine3.dispose()
-
-    # 场景 4：无竞争空载不囤积额度 + 多租户/多用户虚拟服务状态严格有界
-    engine4 = create_test_sqlite_engine(tmp_path / "a5-unified-s4.db")
-    sessions4 = async_sessionmaker(engine4, expire_on_commit=False)
-    try:
-        now4 = [base_now]
-        queue_bound = DatabaseRunQueue(sessions4, policy=policy, clock=lambda: now4[0])
-        for idx in range(12):
-            now4[0] = base_now + timedelta(seconds=idx)
-            with tenant_scope(1):
-                async with sessions4.begin() as db:
-                    solo = await create_run(db, owner_id=10, input_text=f"solo-{idx}")
-                    solo.create_time = now4[0]
-            solo_picked = await queue_bound.claim_batch(1, include_approved=False)
-            assert [c.run.id for c in solo_picked] == [solo.id]
-            with tenant_scope(1):
-                async with sessions4.begin() as db:
-                    await complete_run(db, solo.id, attempt_from_run(solo_picked[0].run), final_text="ok")
-        assert queue_bound._tenant_vservice == {}, "单租户无竞争运行后不得残留虚拟服务额度"
-        assert queue_bound._owner_vservice == {}
-
-        # 12 个租户与多用户轮番竞争，验证字典容量受 max_tracked_tenants / max_tracked_owners 硬上限约束
-        now4[0] = base_now + timedelta(seconds=30)
-        for round_idx in range(36):
-            t_a = (round_idx % 12) + 1
-            t_b = ((round_idx + 1) % 12) + 1
-            with tenant_scope(t_a):
-                async with sessions4.begin() as db:
-                    r1 = await create_run(db, owner_id=t_a * 10 + (round_idx % 3), input_text=f"b-r1-{round_idx}")
-                    r1.create_time = now4[0]
-                    r3 = await create_run(db, owner_id=t_a * 10 + ((round_idx + 1) % 3), input_text=f"b-r3-{round_idx}")
-                    r3.create_time = now4[0]
-            with tenant_scope(t_b):
-                async with sessions4.begin() as db:
-                    r2 = await create_run(db, owner_id=t_b * 10 + (round_idx % 3), input_text=f"b-r2-{round_idx}")
-                    r2.create_time = now4[0]
-            picked_bound = await queue_bound.claim_batch(1, include_approved=False)
-            assert len(picked_bound) == 1
-            assert len(queue_bound._tenant_vservice) <= policy.max_tracked_tenants
-            assert len(queue_bound._owner_vservice) <= policy.max_tracked_owners
-            with tenant_scope(picked_bound[0].run.tenant_id):
-                async with sessions4.begin() as db:
-                    await complete_run(db, picked_bound[0].run.id, attempt_from_run(picked_bound[0].run), final_text="ok")
-    finally:
-        await engine4.dispose()
 
 
 @pytest.mark.anyio
