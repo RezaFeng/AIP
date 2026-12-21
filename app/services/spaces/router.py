@@ -29,7 +29,6 @@ from app.core.settings import WorkerSettings
 from app.core.tenant import TenantScopeMode, get_tenant_scope, system_cross_tenant_scope, tenant_scope
 from app.db.session import AsyncSessionLocal
 from app.models.agent import AgentConfig
-from app.models.auth import Admin
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun
@@ -46,6 +45,7 @@ from app.services.providers.availability import (
 )
 from app.services.providers.gateway import RequestContext, build_chat_model
 from app.services.runtime.lifecycle import TERMINAL_STATES
+from app.services.sessions.blackboard import load_agent_names_map, load_user_names_map
 from app.services.sessions.service import (
     SpaceTopicSessionSummary,
     get_space_topic_session,
@@ -623,21 +623,10 @@ async def prepare_space_target_session_routing(
             )
         ).all()
     )
-    ctx_uids = sorted({int(m.sender_user_id) for m in recent_ctx_newest_first if m.sender_user_id is not None})
-    ctx_aids = sorted({int(m.sender_agent_id) for m in recent_ctx_newest_first if m.sender_agent_id is not None})
-    user_name_map = (
-        {
-            int(uid): (nick or uname or f"用户#{uid}").strip()
-            for uid, nick, uname in (await db.execute(select(Admin.id, Admin.nickname, Admin.username).where(Admin.id.in_(ctx_uids)))).all()
-        }
-        if ctx_uids
-        else {}
-    )
-    agent_name_map = (
-        {int(aid): aname for aid, aname in (await db.execute(select(AgentConfig.id, AgentConfig.name).where(AgentConfig.id.in_(ctx_aids)))).all()}
-        if ctx_aids
-        else {}
-    )
+    ctx_uids = [m.sender_user_id for m in recent_ctx_newest_first]
+    ctx_aids = [m.sender_agent_id for m in recent_ctx_newest_first]
+    user_name_map = await load_user_names_map(db, ctx_uids)
+    agent_name_map = await load_agent_names_map(db, ctx_aids)
     packed_ctx_newest, ctx_overflow = pack_items_within_budget(
         recent_ctx_newest_first,
         budget.timeline_tokens,
@@ -844,20 +833,15 @@ async def evaluate_ambient_space_routing(
     )
 
 
-async def prepare_ambient_space_routing_context(
+async def _load_eligible_ambient_trigger(
     db: AsyncSession,
     space_id: str,
     trigger_seq: int,
-    *,
-    redis_enabled: bool = False,
-) -> AmbientRoutingPromptContext | None:
-    """只读采集智能感知路由模型输入快照（零外部 I/O、零数据库写入；不满足条件返回 None）。"""
+) -> tuple[CollabSpace, CollabMessage] | None:
+    """统一校验空间智能感知触发消息的资格（未归档、smart_assist 模式、未撤回、非抑制、无更新真人消息、未重复派发）。"""
     space = await db.scalar(select(CollabSpace).where(CollabSpace.id == space_id, CollabSpace.is_deleted == 0))
-    if space is None or space.archived:
+    if space is None or space.archived or space.auto_respond_mode != SpaceAutoRespondMode.SMART_ASSIST.value:
         return None
-    if space.auto_respond_mode != SpaceAutoRespondMode.SMART_ASSIST.value:
-        return None
-
     trigger_msg = await db.scalar(
         select(CollabMessage).where(
             CollabMessage.space_id == space_id,
@@ -867,12 +851,8 @@ async def prepare_ambient_space_routing_context(
             CollabMessage.is_deleted == 0,
         )
     )
-    if trigger_msg is None:
+    if trigger_msg is None or (isinstance(trigger_msg.payload, dict) and trigger_msg.payload.get("suppress_ambient") is True):
         return None
-
-    if isinstance(trigger_msg.payload, dict) and trigger_msg.payload.get("suppress_ambient") is True:
-        return None
-
     newer_human_seq = await db.scalar(
         select(CollabMessage.seq)
         .where(
@@ -886,18 +866,38 @@ async def prepare_ambient_space_routing_context(
     )
     if newer_human_seq is not None:
         return None
-
     already_run = await db.scalar(
         select(AgentRun.id)
-        .where(
-            AgentRun.space_id == space_id,
-            AgentRun.trigger_message_seq == trigger_seq,
-            AgentRun.is_deleted == 0,
-        )
+        .where(AgentRun.space_id == space_id, AgentRun.trigger_message_seq == trigger_seq, AgentRun.is_deleted == 0)
         .limit(1)
     )
-    if already_run is not None:
+    return None if already_run is not None else (space, trigger_msg)
+
+
+async def prepare_ambient_space_routing_context(
+    db: AsyncSession,
+    space_id: str,
+    trigger_seq: int,
+    *,
+    redis_enabled: bool = False,
+) -> AmbientRoutingPromptContext | None:
+    """只读采集智能感知路由模型输入快照（零外部 I/O、零数据库写入；不满足条件返回 None）。"""
+    eligible = await _load_eligible_ambient_trigger(db, space_id, trigger_seq)
+    if eligible is None:
         return None
+    space, trigger_msg = eligible
+    return await _prepare_ambient_context_for_trigger(db, space, trigger_msg, redis_enabled=redis_enabled)
+
+
+async def _prepare_ambient_context_for_trigger(
+    db: AsyncSession,
+    space: CollabSpace,
+    trigger_msg: CollabMessage,
+    *,
+    redis_enabled: bool = False,
+) -> AmbientRoutingPromptContext | None:
+    space_id = space.id
+    trigger_seq = int(trigger_msg.seq)
 
     mention_user_ids = [
         int(m["id"])
@@ -958,21 +958,8 @@ async def prepare_ambient_space_routing_context(
         budgeter=budgeter,
     )
 
-    hist_user_ids = sorted({int(m.sender_user_id) for m in recent_msgs if m.sender_user_id is not None})
-    hist_agent_ids = sorted({int(m.sender_agent_id) for m in recent_msgs if m.sender_agent_id is not None})
-    user_name_map = (
-        {
-            int(uid): (nick or uname or f"用户#{uid}").strip()
-            for uid, nick, uname in (await db.execute(select(Admin.id, Admin.nickname, Admin.username).where(Admin.id.in_(hist_user_ids)))).all()
-        }
-        if hist_user_ids
-        else {}
-    )
-    agent_name_map = (
-        {int(aid): aname for aid, aname in (await db.execute(select(AgentConfig.id, AgentConfig.name).where(AgentConfig.id.in_(hist_agent_ids)))).all()}
-        if hist_agent_ids
-        else {}
-    )
+    user_name_map = await load_user_names_map(db, [m.sender_user_id for m in recent_msgs])
+    agent_name_map = await load_agent_names_map(db, [m.sender_agent_id for m in recent_msgs])
 
     def _format_msg_line(m: CollabMessage, *, content_limit: int) -> str:
         speaker = _format_message_speaker(m, user_name_map, agent_name_map)
@@ -1224,63 +1211,16 @@ async def _evaluate_ambient_space_routing_in_scope(
     decision_override: AmbientRouteOut | None = None,
 ) -> list[AgentRun]:
     del min_confidence
-    space = await db.scalar(select(CollabSpace).where(CollabSpace.id == space_id, CollabSpace.is_deleted == 0))
-    if space is None or space.archived:
+    eligible = await _load_eligible_ambient_trigger(db, space_id, trigger_seq)
+    if eligible is None:
         return []
-    if space.auto_respond_mode != SpaceAutoRespondMode.SMART_ASSIST.value:
-        return []
-
-    trigger_msg = await db.scalar(
-        select(CollabMessage).where(
-            CollabMessage.space_id == space_id,
-            CollabMessage.seq == trigger_seq,
-            CollabMessage.sender_type == SpaceSenderType.USER.value,
-            CollabMessage.withdrawn_at.is_(None),
-            CollabMessage.is_deleted == 0,
-        )
-    )
-    if trigger_msg is None:
-        return []
-
-    if isinstance(trigger_msg.payload, dict) and trigger_msg.payload.get("suppress_ambient") is True:
-        return []
-
-    newer_human_seq = await db.scalar(
-        select(CollabMessage.seq)
-        .where(
-            CollabMessage.space_id == space_id,
-            CollabMessage.sender_type == SpaceSenderType.USER.value,
-            CollabMessage.seq > trigger_seq,
-            CollabMessage.withdrawn_at.is_(None),
-            CollabMessage.is_deleted == 0,
-        )
-        .limit(1)
-    )
-    if newer_human_seq is not None:
-        return []
-
-    already_run = await db.scalar(
-        select(AgentRun.id)
-        .where(
-            AgentRun.space_id == space_id,
-            AgentRun.trigger_message_seq == trigger_seq,
-            AgentRun.is_deleted == 0,
-        )
-        .limit(1)
-    )
-    if already_run is not None:
-        return []
+    space, trigger_msg = eligible
 
     runnable_agent_ids: frozenset[int] | None = None
     if decision_override is not None:
         decision: AmbientRouteOut | None = decision_override
     else:
-        prompt_ctx = await prepare_ambient_space_routing_context(
-            db,
-            space_id,
-            trigger_seq,
-            redis_enabled=redis_enabled,
-        )
+        prompt_ctx = await _prepare_ambient_context_for_trigger(db, space, trigger_msg, redis_enabled=redis_enabled)
         if prompt_ctx is None:
             return []
         runnable_agent_ids = prompt_ctx.runnable_agent_ids

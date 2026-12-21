@@ -277,6 +277,38 @@ async def load_space_specialist_capability_summaries(
     return skill_summaries, mcp_summaries
 
 
+async def load_space_assistant_capability_summary(
+    db: AsyncSession,
+    space_row: CollabSpace | None,
+    space_id: str,
+    *,
+    caller_actor_id: int | None = None,
+    limit_per_agent: int = 8,
+) -> tuple[AgentConfig | None, list[str], list[str]]:
+    """查询群助手配置及其在当前委托人授权下的 Skill/MCP 摘要。"""
+    assistant_ag = await db.scalar(
+        select(AgentConfig).where(AgentConfig.space_id == space_id, AgentConfig.is_deleted == 0).order_by(AgentConfig.id.asc()).limit(1)
+    )
+    if assistant_ag is None:
+        return None, [], []
+    summary_actor = (
+        int(space_row.assistant_delegated_by_user_id)
+        if (space_row is not None and space_row.assistant_delegated_by_user_id is not None)
+        else int(assistant_ag.owner_id)
+    )
+    skills = (await list_authorized_agent_skill_summaries(db, [assistant_ag.id], summary_actor, limit_per_agent=limit_per_agent)).get(assistant_ag.id, [])
+    mcps = (
+        await list_authorized_agent_mcp_summaries(
+            db,
+            [assistant_ag.id],
+            summary_actor,
+            caller_actor_id=caller_actor_id,
+            limit_per_agent=limit_per_agent,
+        )
+    ).get(assistant_ag.id, [])
+    return assistant_ag, skills, mcps
+
+
 class SpaceSpecialistIssueCode(StrEnum):
     """协作空间专职智能体不可运行的纯领域原因码（不含 HTTP 语义）。"""
 
@@ -1971,6 +2003,20 @@ async def add_space_agent(
     return next(item for item in items if item.agent_id == body.agent_id)
 
 
+async def _require_active_space_agent(db: AsyncSession, space_id: str, agent_id: int) -> CollabSpaceAgent:
+    row = await db.scalar(
+        select(CollabSpaceAgent).where(
+            CollabSpaceAgent.space_id == space_id,
+            CollabSpaceAgent.agent_id == agent_id,
+            CollabSpaceAgent.removed_at.is_(None),
+            CollabSpaceAgent.is_deleted == 0,
+        )
+    )
+    if row is None:
+        raise CustomException(status_code=404, custom_code=10002, detail="该智能体不在协作空间中")
+    return row
+
+
 async def update_space_agent(
     db: AsyncSession,
     space_id: str,
@@ -1983,16 +2029,7 @@ async def update_space_agent(
     """调整群内智能体权限配置；停用时同步取消其在途任务并暂停关联空间自动任务。"""
     space, actor_member = await get_active_space_and_member(db, space_id, actor_id)
     require_space_admin(actor_member)
-    row = await db.scalar(
-        select(CollabSpaceAgent).where(
-            CollabSpaceAgent.space_id == space_id,
-            CollabSpaceAgent.agent_id == agent_id,
-            CollabSpaceAgent.removed_at.is_(None),
-            CollabSpaceAgent.is_deleted == 0,
-        )
-    )
-    if row is None:
-        raise CustomException(status_code=404, custom_code=10002, detail="该智能体不在协作空间中")
+    row = await _require_active_space_agent(db, space_id, agent_id)
 
     if body.enabled is True and not row.enabled:
         await _validate_agent_for_space(db, actor_id, agent_id=agent_id, space_id=space_id)
@@ -2045,35 +2082,11 @@ async def remove_space_agent(
     """移出群内 Agent 并终止其在本空间的未结束运行与自动任务。"""
     _space, actor_member = await get_active_space_and_member(db, space_id, actor_id)
     require_space_admin(actor_member)
-    row = await db.scalar(
-        select(CollabSpaceAgent).where(
-            CollabSpaceAgent.space_id == space_id,
-            CollabSpaceAgent.agent_id == agent_id,
-            CollabSpaceAgent.removed_at.is_(None),
-            CollabSpaceAgent.is_deleted == 0,
-        )
-    )
-    if row is None:
-        raise CustomException(status_code=404, custom_code=10002, detail="该智能体不在协作空间中")
+    row = await _require_active_space_agent(db, space_id, agent_id)
     row.removed_at = shanghai_now(naive=True)
     row.enabled = False
     await pause_space_automations_by_agents(db, space_id, [agent_id])
-    active_runs = list(
-        (
-            await db.scalars(
-                select(AgentRun).where(
-                    and_(
-                        AgentRun.space_id == space_id,
-                        AgentRun.agent_id == agent_id,
-                        AgentRun.state.not_in(TERMINAL_STATES),
-                    )
-                )
-            )
-        ).all()
-    )
-    for run in active_runs:
-        cancelled = await request_cancel_by_system(db, run.id)
-        queue_run_notification(db, cancelled.id, terminal=(cancelled.state in TERMINAL_STATES))
+    await _cancel_space_active_runs_on_tightening(db, space_id, agent_id=agent_id)
     queue_space_event(
         db,
         space_id,
