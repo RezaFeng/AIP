@@ -91,7 +91,6 @@ async def test_attempt_ref_cas_commit_step_and_rollback(tmp_path: Path) -> None:
                     owner_id=1,
                     node_name="model",
                     step_index=1,
-                    messages_json="[]",
                     message_refs_json=[],
                     state_json={},
                 )
@@ -135,7 +134,6 @@ async def test_attempt_ref_cas_commit_step_and_rollback(tmp_path: Path) -> None:
                             owner_id=1,
                             node_name="model",
                             step_index=2,
-                            messages_json="[]",
                             message_refs_json=[],
                             state_json={},
                         )
@@ -314,7 +312,6 @@ async def test_pg_dual_session_takeover_recheck_and_stale_worker_fencing() -> No
                         owner_id=1,
                         node_name="model",
                         step_index=1,
-                        messages_json="[]",
                         message_refs_json=[],
                         state_json={},
                     )
@@ -402,7 +399,7 @@ async def test_pg_p1_02_p1_03_p1_06_interleaved_takeover_events_and_stale_candid
             db.add(
                 RunStepSnapshot(
                     id=snap_a, tenant_id=att2.tenant_id, thread_id=r2.thread_id, run_id=r2.id, owner_id=1,
-                    node_name="model", step_index=1, messages_json="[]", message_refs_json=[], state_json={},
+                    node_name="model", step_index=1, message_refs_json=[], state_json={},
                 )
             )
             await commit_run_step(db, att2, snapshot_id=snap_a, expected_prev_checkpoint_id=None, model_calls_delta=1)
@@ -417,7 +414,7 @@ async def test_pg_p1_02_p1_03_p1_06_interleaved_takeover_events_and_stale_candid
                     s2.add(
                         RunStepSnapshot(
                             id=snap_b, tenant_id=att2.tenant_id, thread_id=r2.thread_id, run_id=r2.id, owner_id=1,
-                            node_name="model", step_index=2, messages_json="[]", message_refs_json=[], state_json={},
+                            node_name="model", step_index=2, message_refs_json=[], state_json={},
                         )
                     )
                     await commit_run_step(db=s2, attempt=att2, snapshot_id=snap_b, expected_prev_checkpoint_id=snap_a, model_calls_delta=1)
@@ -505,7 +502,7 @@ async def test_pg_p1_02_p1_03_p1_06_interleaved_takeover_events_and_stale_candid
             db.add(
                 RunStepSnapshot(
                     id=cp_a, tenant_id=att6.tenant_id, thread_id=r6.thread_id, run_id=r6.id, owner_id=1,
-                    node_name="model", step_index=1, messages_json="[]", message_refs_json=[], state_json={},
+                    node_name="model", step_index=1, message_refs_json=[], state_json={},
                 )
             )
             await commit_run_step(db, att6, snapshot_id=cp_a, expected_prev_checkpoint_id=None, model_calls_delta=1)
@@ -513,7 +510,7 @@ async def test_pg_p1_02_p1_03_p1_06_interleaved_takeover_events_and_stale_candid
             db.add(
                 RunStepSnapshot(
                     id=cp_b, tenant_id=att6.tenant_id, thread_id=r6.thread_id, run_id=r6.id, owner_id=1,
-                    node_name="model", step_index=2, messages_json="[]", message_refs_json=[], state_json={},
+                    node_name="model", step_index=2, message_refs_json=[], state_json={},
                 )
             )
             await commit_run_step(db, att6, snapshot_id=cp_b, expected_prev_checkpoint_id=cp_a, model_calls_delta=1)

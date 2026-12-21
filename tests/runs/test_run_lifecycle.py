@@ -130,7 +130,6 @@ async def test_run_lifecycle_and_replay(tmp_path: Path) -> None:
                     owner_id=1,
                     node_name="model",
                     step_index=1,
-                    messages_json="[]",
                     message_refs_json=[],
                     state_json={},
                 )
