@@ -2,14 +2,20 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Sequence
 from contextlib import nullcontext
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import json
+import time
 from typing import Any
 from pydantic import BaseModel, Field
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import ModelRetry
-from pydantic_ai.tools import Tool
+from pydantic_ai.tools import RunContext, Tool
+from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai_harness import Shell
+from pydantic_ai_harness.shell._jobs import settle_job
+from pydantic_ai_harness.shell._limits import format_exit_code
+from pydantic_ai_harness.shell._policy import recoverable
+from pydantic_ai_harness.shell._toolset import ShellToolset
 from sqlalchemy.ext.asyncio import AsyncSession
 import app.core.enums.tool as _et
 from app.core.settings import AppSettings
@@ -31,7 +37,7 @@ _ALL_ENTRIES = tuple(
         ("execute_python", "Python 代码执行", "在独立会话沙箱中运行 Python 数据分析、绘图与文档生成", "sandbox"),
         ("run_command", "沙箱 Shell 命令", "在独立会话沙箱 /workspace 中执行受控非交互式 Shell 命令", "sandbox"),
         ("start_command", "后台启动沙箱命令", "在独立会话沙箱 /workspace 中后台启动长耗时命令并返回 command_id", "sandbox_background"),
-        ("check_command", "查询后台沙箱命令", "按 command_id 查询后台沙箱命令运行状态、退出码与最新输出", "sandbox_background"),
+        ("check_command", "查询后台沙箱命令", "查询后台命令状态与输出（支持 wait_seconds 阻塞等待，默认 20s，上限 60s）", "sandbox_background"),
         ("stop_command", "停止后台沙箱命令", "按 command_id 终止后台沙箱命令并回收其临时日志", "sandbox_background"),
     )
 )
@@ -122,6 +128,97 @@ def code_execution_tool(context: _tb.ToolContext, *, readonly: bool = False, net
     )
 
 
+_MAX_CHECK_WAIT_SECONDS = 60.0
+_CHECK_POLL_INTERVAL_SECONDS = 0.5
+
+
+def _format_bg_output(stdout: str, stderr: str) -> str:
+    sections: list[str] = []
+    if stdout:
+        sections.append(f"[stdout]\n{stdout}")
+    if stderr:
+        sections.append(f"[stderr]\n{stderr}")
+    return "\n".join(sections) if sections else "(no output yet)"
+
+
+class _WaitingShellToolset(ShellToolset[Any]):
+    """支持短阻塞等待的后台命令查询工具集，避免零等待忙轮询与盲目长 sleep。"""
+
+    async def for_run(self, ctx: RunContext[Any]) -> AbstractToolset[Any]:
+        if not self._persist_cwd:
+            return self
+        return _WaitingShellToolset(
+            allowed_commands=self._allowed_commands,
+            denied_commands=self._denied_commands,
+            denied_operators=self._denied_operators,
+            default_timeout=self._default_timeout,
+            max_output_chars=self._max_output_chars,
+            max_file_bytes=self._max_file_bytes,
+            max_log_bytes=self._max_log_bytes,
+            persist_cwd=self._persist_cwd,
+            allow_interactive=self._allow_interactive,
+            env=self._env,
+            denied_env_patterns=self._denied_env_patterns,
+            secret_env=self._secret_env,
+            tools=self._tools,
+            id=self.id,
+        )
+
+    @recoverable
+    async def check_command(self, ctx: RunContext[Any], command_id: str, wait_seconds: float = 20.0) -> str:
+        """Check the status and recent output of a background command, optionally waiting briefly for completion.
+
+        Args:
+            ctx: The current agent run context.
+            command_id: The ID returned by start_command.
+            wait_seconds: Max seconds to wait for completion before returning running status (0-60, default 20).
+
+        Returns:
+            Status and recent output of the background command.
+        """
+        job = await self._job(ctx, command_id)
+        if job is None:
+            return f"[Error: unknown command ID {command_id!r}]"
+        max_wait = max(0.0, min(float(wait_seconds), _MAX_CHECK_WAIT_SECONDS))
+        if self._default_timeout > 4.0:
+            max_wait = min(max_wait, float(self._default_timeout) - 2.0)
+        deadline = time.monotonic() + max_wait
+        while True:
+            running, exit_code = await job.status()
+            if not running:
+                settle_job(ctx, command_id)
+                break
+            if (remaining := deadline - time.monotonic()) <= 0:
+                break
+            await asyncio.sleep(min(_CHECK_POLL_INTERVAL_SECONDS, remaining))
+        stdout, stderr = await self._read_bg_output(job)
+        parts = [_format_bg_output(stdout, stderr), f"[status: {'running' if running else 'finished'}]"]
+        if exit_code is not None:
+            parts.append(format_exit_code(exit_code, self._max_file_bytes))
+        return "\n".join(parts)
+
+
+@dataclass
+class _WaitingShell(Shell[Any]):
+    def _make_toolset(self) -> ShellToolset[Any]:
+        return _WaitingShellToolset(
+            allowed_commands=self.allowed_commands,
+            denied_commands=self.denied_commands,
+            denied_operators=self.denied_operators,
+            default_timeout=self.default_timeout,
+            max_output_chars=self.max_output_chars,
+            max_file_bytes=self.max_file_bytes,
+            max_log_bytes=self.max_log_bytes,
+            persist_cwd=self.persist_cwd,
+            allow_interactive=self.allow_interactive,
+            env=self.env,
+            denied_env_patterns=self.denied_env_patterns,
+            secret_env=self.secret_env,
+            tools=self.tools,
+            id=self.id,
+        )
+
+
 class CodeExecutionToolSource:
     catalog_entries = _ALL_ENTRIES
 
@@ -132,7 +229,7 @@ class CodeExecutionToolSource:
             return ()
         entries = _SHELL_TOOL_ENTRIES if plan.allow_background_commands else _SHELL_TOOL_ENTRIES[:1]
         return (
-            Shell(
+            _WaitingShell(
                 tools=tuple(e.model_name for e in entries),
                 default_timeout=float(plan.limits.timeout_seconds),
                 max_output_chars=256_000,

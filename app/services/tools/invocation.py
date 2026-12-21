@@ -265,6 +265,7 @@ async def settle_unstarted_action(
     result_ref: Mapping[str, Any] | None = None,
     expected_states: Sequence[str] = UNSTARTED_ACTION_STATES,
     expected_version: int | None = None,
+    release_budget: bool = True,
 ) -> bool:
     if outcome not in (_S.FAILED, _S.REJECTED) or int(tenant_id) != attempt.tenant_id:
         raise (
@@ -298,7 +299,8 @@ async def settle_unstarted_action(
         )
     ):
         return False
-    await get_action_budget_authority().release_root_budget_action(db, run_id=act.run_id, action_id=f"tool_action:{act.id}", locked_root=root)
+    if release_budget:
+        await get_action_budget_authority().release_root_budget_action(db, run_id=act.run_id, action_id=f"tool_action:{act.id}", locked_root=root)
     return True
 
 
@@ -516,9 +518,10 @@ async def reconcile_unknown_action(
         finished_at=now,
     ):
         raise RunConflictError("工具操作对账并发冲突，状态已被更新")
-    await get_action_budget_authority().settle_root_budget_action(
-        db, run_id=act.run_id, action_id=f"tool_action:{act.id}", actual_units=0 if norm == "confirm_not_executed" else 1, unknown=False
-    )
+    if norm == "confirm_not_executed":
+        await get_action_budget_authority().release_root_budget_action(db, run_id=act.run_id, action_id=f"tool_action:{act.id}")
+    else:
+        await get_action_budget_authority().settle_root_budget_action(db, run_id=act.run_id, action_id=f"tool_action:{act.id}", actual_units=1, unknown=False)
     await db.flush()
     await db.refresh(act)
     return act, superseded

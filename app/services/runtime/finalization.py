@@ -19,6 +19,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.context_budget import ContextBudgetExceededError
+from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.core.enums.common import MessageRole
 from app.core.enums.run import (
@@ -142,6 +143,14 @@ async def complete_run(
         await hook(db, completed, completed_at, artifact_settings=artifact_settings)
     if eff_cp:
         await write_committed_checkpoint(db, completed, eff_cp)
+    merge_meta = (
+        await workspace_tools.ensure_workspace_merge_intent_in_tx(db, completed, now=completed_at)
+        if (completed.parent_run_id and completed.workspace_mode == AgentWorkspaceMode.ISOLATED.value and completed.space_id is None)
+        else None
+    )
+    details: dict[str, Any] = {"version": 1, "final_text": eff_text}
+    if merge_meta is not None:
+        details["isolated_workspace_merge"] = merge_meta
     seq = await allocate_event_sequences(db, completed.id, 1)
     db.add(
         AgentRunEvent(
@@ -150,7 +159,7 @@ async def complete_run(
             protocol_version=1,
             event_type=RunEventType.DELIVERY_COMPLETED,
             state=RunState.COMPLETED,
-            details={"version": 1, "final_text": eff_text},
+            details=details,
         )
     )
     await db.flush()
@@ -458,6 +467,7 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
                     ).rowcount != 1:
                         raise RunConflictError("候选步骤快照不存在或已失效")
                 settled_states = {ToolActionState.SUCCEEDED.value, ToolActionState.FAILED.value, ToolActionState.REJECTED.value}
+                converged_states = settled_states | {ToolActionState.UNKNOWN.value}
                 final_payload = FinalResult(
                     answer=final_text,
                     final_checkpoint_id=outcome.checkpoint_id,
@@ -467,7 +477,7 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
                         if a.state in settled_states
                     ),
                     deliverables=tuple(dict(i) for i in staged),
-                    unresolved_effects=tuple(build_reconciliation_action_item(a) for a in all_actions if a.state not in settled_states),
+                    unresolved_effects=tuple(build_reconciliation_action_item(a) for a in all_actions if a.state not in converged_states),
                     completion_evidence={
                         "guard_checked": True,
                         "completion_guard_retries": int(outcome.state.completion_guard_retries),

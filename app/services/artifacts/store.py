@@ -511,6 +511,26 @@ async def list_run_ready_deliverables_by_source(db: AsyncSession, *, run_id: str
     return {(a.source_path, a.sha256): _deliverable_dict(a, include_source_path=True) for a in (await db.scalars(stmt)).all() if a.source_path and a.sha256}
 
 
+async def list_session_ready_deliverables_by_source(
+    db: AsyncSession, *, session_id: str, owner_id: int, exclude_run_id: str | None = None
+) -> dict[tuple[str, str], dict[str, Any]]:
+    c = (
+        _R.session_id == session_id,
+        _R.owner_id == owner_id,
+        _R.is_deleted == 0,
+        _R.workspace_mode != AgentWorkspaceMode.ISOLATED.value,
+        _A.owner_id == owner_id,
+        _A.source == _O.GENERATED,
+        _A.visibility == _V.DELIVERABLE.value,
+        _A.source_path.is_not(None),
+        *([_A.run_id != exclude_run_id] if exclude_run_id else ()),
+    )
+    stmt = select(_A).join(_R, _R.id == _A.run_id).where(*c, *ready_artifact_conds()).order_by(_A.create_time.asc(), _A.id.asc())
+    rows = list((await db.scalars(stmt)).all())
+    allowed = await filter_accessible_artifacts(db, owner_id, rows, check_run=False, check_validity=False)
+    return {(a.source_path, a.sha256): _deliverable_dict(a, include_source_path=True) for a in rows if a.id in allowed and a.source_path and a.sha256}
+
+
 def _check_generated_size(byte_size: int, active: _Cfg, max_single_bytes: int | None) -> None:
     limit = _cd.generated_max_bytes(active) if max_single_bytes is None else min(_cd.generated_max_bytes(active), max(0, int(max_single_bytes)))
     if byte_size <= 0 or byte_size > limit:

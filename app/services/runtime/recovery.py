@@ -276,7 +276,7 @@ async def _recover_planned_tool_step(
             act is not None
             and act.state in (ToolActionState.DISPATCHING.value, ToolActionState.UNKNOWN.value)
             and act.effect == ToolEffect.WRITE.value
-            and act.recovery != RecoveryPolicy.IDEMPOTENT.value
+            and (act.recovery != RecoveryPolicy.IDEMPOTENT.value or act.tool_name in ("execute_python", "run_command", "start_command", "stop_command"))
         ) or (act is None and bool(planned.get("unsafe_write"))):
             if act is not None:
                 uncertain_to_fail.append(act.id)

@@ -15,20 +15,21 @@ import shlex
 import tempfile
 import time
 from typing import Any, Literal
+from loguru import logger
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.tools import RunContext
 import pydantic_ai.workspaces as _pw
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.enums.agent import AgentWorkspaceMode, resolve_effective_workspace_mode
-from app.core.enums.run import RunCallFailure, RunState
+from app.core.enums.run import RunCallFailure, RunEventType, RunState
 from app.core.enums.tool import SandboxLeaseState
 from app.core.execution import AttemptRef
 from app.core.registry import PluginSlot
 from app.core.settings import AppSettings
 from app.core.tenant import TenantScopeMode, get_tenant_scope, system_cross_tenant_scope, tenant_scope
 from app.models.base import shanghai_now
-from app.models.run import AgentRun
+from app.models.run import AgentRun, AgentRunEvent
 from app.models.sandbox import SandboxLease
 from app.services.artifacts.access import load_owned_ready_artifacts_map
 from app.services.artifacts.blob import BlobIntegrityError, read_blob
@@ -110,21 +111,64 @@ async def load_committed_run_deliverable_blobs(
 async def ensure_workspace_merge_intent_in_tx(
     db: _DB, child_run: AgentRun, *, declared_output_paths: Sequence[str] = (), now: datetime | None = None
 ) -> dict[str, Any] | None:
-    del db
     if not (child_run.parent_run_id and child_run.workspace_mode == _WM.ISOLATED.value and child_run.space_id is None):
         return None
+    target_scope_key: str | None = None
+    if (parent_run := await db.get(_R, child_run.parent_run_id)) and parent_run.is_deleted == 0 and int(parent_run.tenant_id) == int(child_run.tenant_id):
+        c_sc = (await _sl.resolve_sandbox_scope_chain_from_db(db, child_run))[-1]
+        p_sc = (await _sl.resolve_sandbox_scope_chain_from_db(db, parent_run))[-1]
+        cand_k = c_sc.parent_scope_key or p_sc.readonly_source_scope_key or p_sc.scope_key
+        if cand_k and cand_k != c_sc.scope_key:
+            target_scope_key = cand_k
+    rmap = await list_run_ready_deliverables_by_source(db, run_id=child_run.id, owner_id=int(child_run.owner_id))
+    artifact_ids = sorted({str(m["artifact_id"]) for m in rmap.values() if m.get("artifact_id")})
+    eff_declared = [str(p) for p in declared_output_paths if isinstance(p, str) and p.strip()] or sorted(p for p, _ in rmap)
     upd = (now or shanghai_now(naive=True)).isoformat()
     ep, cp, pr = int(child_run.lease_epoch or 0), child_run.checkpoint_id, child_run.parent_run_id
     return _sm.build_isolated_merge_metadata(
-        status="pending", parent_run_id=pr, checkpoint_id=cp, lease_epoch=ep, declared_output_paths=declared_output_paths, updated_at=upd
+        status="pending",
+        parent_run_id=pr,
+        checkpoint_id=cp,
+        lease_epoch=ep,
+        target_scope_key=target_scope_key,
+        artifact_ids=artifact_ids,
+        declared_output_paths=eff_declared,
+        attempts=0,
+        updated_at=upd,
     )
 
 
+async def _latest_delivery_event(db: _DB, run_id: str, *, for_update: bool = False) -> AgentRunEvent | None:
+    stmt = (
+        select(AgentRunEvent)
+        .where(AgentRunEvent.run_id == run_id, AgentRunEvent.event_type == RunEventType.DELIVERY_COMPLETED, AgentRunEvent.is_deleted == 0)
+        .order_by(AgentRunEvent.sequence.desc())
+        .limit(1)
+    )
+    return await db.scalar(stmt.with_for_update() if for_update else stmt)
+
+
+async def _persist_merge_event_meta(sessions: _SESSIONS, run_id: str, updater: Callable[[dict[str, Any]], dict[str, Any]]) -> dict[str, Any] | None:
+    with system_cross_tenant_scope("sandbox_persist_merge_event") if get_tenant_scope().mode == TenantScopeMode.UNSET else nullcontext():
+        async with sessions.begin() as db:
+            if (ev := await _latest_delivery_event(db, run_id, for_update=True)) is None:
+                return None
+            details = dict(ev.details) if isinstance(ev.details, Mapping) else {}
+            prev = dict(raw) if isinstance((raw := details.get("isolated_workspace_merge")), Mapping) else {}
+            new_meta = updater(prev)
+            ev.details = {**details, "isolated_workspace_merge": new_meta}
+            await db.flush()
+            return new_meta
+
+
 async def read_isolated_workspace_merge_state(db: _DB, run_id: str, *, checkpoint_id: str | None = None) -> dict[str, Any] | None:
+    if (ev := await _latest_delivery_event(db, run_id)) is not None and isinstance(ev.details, Mapping):
+        if isinstance((raw := ev.details.get("isolated_workspace_merge")), Mapping):
+            return dict(raw)
     if not ((child := await db.get(_R, run_id)) and child.parent_run_id and child.workspace_mode == _WM.ISOLATED.value):
         return None
     rmap = await list_run_ready_deliverables_by_source(db, run_id=child.id, owner_id=int(child.owner_id))
-    paths = sorted({isolated_subagent_output_path(child.id, p) for p, _ in rmap})
+    paths = sorted({p for p, _ in rmap})
     aids = sorted({str(m["artifact_id"]) for m in rmap.values() if m.get("artifact_id")})
     st, upd = ("merged" if child.state == _RS.COMPLETED else "pending"), (child.update_time or shanghai_now(naive=True)).isoformat()
     cp, ep, pr = checkpoint_id or child.checkpoint_id, int(child.lease_epoch or 0), child.parent_run_id
@@ -140,15 +184,165 @@ async def mark_isolated_workspace_merge_pending_retry(
     parent_run_id: str | None = None,
     checkpoint_id: str | None = None,
     lease_epoch: int | None = None,
+    target_scope_key: str | None = None,
     declared_output_paths: Sequence[str] = (),
     error: BaseException | str = "",
     expected_attempt_token: str | None = None,
 ) -> dict[str, Any] | None:
-    del sessions, run_id, expected_attempt_token
+    del expected_attempt_token
     err = f"{type(error).__name__}: {error}" if isinstance(error, BaseException) else str(error)
-    kw: dict[str, Any] = {"parent_run_id": parent_run_id, "checkpoint_id": checkpoint_id, "lease_epoch": lease_epoch}
-    kw |= {"declared_output_paths": declared_output_paths, "last_error": err, "updated_at": shanghai_now(naive=True).isoformat()}
-    return _sm.build_isolated_merge_metadata(status="pending_retry", **kw)
+    upd = shanghai_now(naive=True).isoformat()
+
+    def _update(prev: dict[str, Any]) -> dict[str, Any]:
+        return _sm.build_isolated_merge_metadata(
+            status="pending_retry",
+            parent_run_id=parent_run_id or prev.get("parent_run_id"),
+            checkpoint_id=checkpoint_id or prev.get("checkpoint_id"),
+            lease_epoch=lease_epoch if lease_epoch is not None else prev.get("lease_epoch"),
+            target_scope_key=target_scope_key or prev.get("target_scope_key"),
+            artifact_ids=prev.get("artifact_ids") or (),
+            declared_output_paths=declared_output_paths or prev.get("declared_output_paths") or (),
+            attempts=int(prev.get("attempts") or 0) + 1,
+            last_error=err,
+            updated_at=upd,
+        )
+
+    persisted = await _persist_merge_event_meta(sessions, run_id, _update)
+    if persisted is not None:
+        return persisted
+    return _update({})
+
+
+async def _commit_deliverable_blobs_via_snapshot(
+    sessions: _SESSIONS,
+    *,
+    child_run: AgentRun,
+    parent_scope: _sl.SandboxScope,
+    active_manager: _sl.SandboxSessionManager,
+    blobs: Sequence[_sm.CommittedDeliverableBlob],
+    skipped_paths: Sequence[str],
+    conflict_policy: Literal["save_conflict_copy", "reject"],
+    expected_parent_base_version: int | None,
+    declared_output_paths: Sequence[str] = (),
+    settings: _CFG,
+) -> _sm.IsolatedWorkspaceCommitResult:
+    del declared_output_paths
+    max_b, max_f = max(1, int(settings.code_sandbox.workspace_max_bytes)), max(1, int(settings.code_sandbox.workspace_max_files))
+    safe_tag = _SAFE_TAG_RE.sub("", child_run.thread_id or child_run.id)[:8] or "sub"
+    loaded_blobs: list[tuple[str, _sm.CommittedDeliverableBlob, bytes]] = []
+    seen_rels: set[str] = set()
+    for blob in blobs:
+        clean_rel = _sm.normalize_workspace_relpath(blob.source_path, allow_root=False, strip_prefix=True)
+        if clean_rel in seen_rels:
+            continue
+        seen_rels.add(clean_rel)
+        data = await read_blob(blob.storage_key, expected_sha256=blob.sha256, expected_size=int(blob.byte_size), max_bytes=max_b, settings=settings.artifact)
+        loaded_blobs.append((clean_rel, blob, data))
+    if not loaded_blobs:
+        return _sm.IsolatedWorkspaceCommitResult(child_run.id, child_run.parent_run_id, (), skipped_paths=tuple(skipped_paths), merge_status="merged")
+    target_k = parent_scope.scope_key
+
+    def _resolve_dest(clean_rel: str, data: bytes, existing_bytes: bytes | None, cur_ver: int) -> tuple[str, tuple[str, str] | None]:
+        dst = isolated_subagent_output_path(child_run.id, clean_rel)
+        if existing_bytes is None or existing_bytes == data:
+            return dst, None
+        if conflict_policy == "reject":
+            raise _sm.WorkspaceVersionConflictError(f"父工作区已存在不同内容的同名文件：{dst}", expected_version=cur_ver, actual_version=cur_ver)
+        p = PurePosixPath(dst)
+        cand = str(p.with_name(f"{p.stem}__subagent_{safe_tag}{p.suffix}"))
+        return cand, (dst, cand)
+
+    async with active_manager.acquire_scope_lock(target_k):
+        with tenant_scope(parent_scope.tenant_id):
+            async with sessions() as db:
+                pl = await db.scalar(select(_L).where(_L.scope_key == target_k))
+        if pl and pl.state in (_LS.HIBERNATING, _LS.PROVISIONING):
+            raise _sm.SandboxExecutionError(_RF.REMOTE_ERROR, "父工作区沙箱正在休眠或创建中，请稍后重试")
+        cur_ver = int(pl.workspace_version or 0) if pl else 0
+        if expected_parent_base_version is not None and cur_ver != (exp_v := int(expected_parent_base_version)):
+            raise _sm.WorkspaceVersionConflictError(f"父工作区版本冲突：期望 {exp_v}，实际 {cur_ver}", expected_version=exp_v, actual_version=cur_ver)
+        comp, store, fresh = None, None, False
+        if pl and pl.state == _LS.ACTIVE and pl.sandbox_id:
+            if (h := active_manager.find_active_handle(target_k, pl.sandbox_id)) is not None:
+                comp, store = h.compute, h.storage
+            else:
+                con = _sm.ProvisionedSandboxContract.from_dict(pl.provisioned_contract_json if isinstance(pl.provisioned_contract_json, Mapping) else None)
+                if (comp := await active_manager.backend.connect(pl.sandbox_id, provisioned_contract=con)) is not None:
+                    fresh, store = (
+                        True,
+                        _sl.open_backend_storage(active_manager.backend, comp, scope_key=target_k, lock_registry=active_manager.path_lock_registry),
+                    )
+        base_tmp, out_tmp = None, await asyncio.to_thread(_sl.new_snapshot_temp_path)
+        committed_paths: list[str] = []
+        conflict_paths: list[tuple[str, str]] = []
+        try:
+            if store is not None:
+                existing_set = {e.path for e in await store.list_entries("workspace")}
+
+                async def _read_existing(rel_p: str) -> bytes | None:
+                    if rel_p not in existing_set:
+                        return None
+                    probe_tmp = await asyncio.to_thread(_sl.new_snapshot_temp_path)
+                    try:
+                        await store.copy_file_to_local(rel_p, probe_tmp, root="workspace", max_bytes=max_b)
+                        return await asyncio.to_thread(probe_tmp.read_bytes)
+                    finally:
+                        await _sl.unlink_quiet(probe_tmp)
+
+                for clean_rel, _, data in loaded_blobs:
+                    if clean_rel in existing_set and await _read_existing(clean_rel) == data:
+                        continue
+                    dst_key = isolated_subagent_output_path(child_run.id, clean_rel)
+                    existing_bytes = await _read_existing(dst_key)
+                    dst, conflict = _resolve_dest(clean_rel, data, existing_bytes, cur_ver)
+                    if existing_bytes != data or conflict is not None:
+                        await store.write_bytes(dst, data, append=False)
+                        committed_paths.append(dst)
+                    if conflict is not None:
+                        conflict_paths.append(conflict)
+                await store.export_snapshot_tar_to_file(out_tmp)
+                m_sha, _ = await asyncio.to_thread(_tar_manifest_sync, out_tmp, max_f, max_b)
+            else:
+                existing_map: dict[str, bytes] = {}
+                if pl and pl.snapshot_storage_key:
+                    base_tmp = await _sl.download_snapshot_to_temp(pl.snapshot_storage_key, snapshot_sha=pl.snapshot_sha256, max_bytes=max_b, settings=settings)
+                    existing_map = {
+                        c: d for c, _, d in await asyncio.to_thread(lambda p: list(_sm.iter_tar_gz_members_sync(p, max_files=max_f, max_bytes=max_b)), base_tmp)
+                    }
+                target_files: dict[str, bytes] = {}
+                for clean_rel, _, data in loaded_blobs:
+                    if existing_map.get(clean_rel) == data:
+                        continue
+                    dst_key = isolated_subagent_output_path(child_run.id, clean_rel)
+                    existing_bytes = existing_map.get(dst_key)
+                    dst, conflict = _resolve_dest(clean_rel, data, existing_bytes, cur_ver)
+                    if existing_bytes != data or conflict is not None:
+                        target_files[dst] = data
+                        committed_paths.append(dst)
+                    if conflict is not None:
+                        conflict_paths.append(conflict)
+                _, m_sha, _ = await asyncio.to_thread(_sm.merge_tar_gz_files_sync, base_tmp, target_files, out_tmp, max_files=max_f, max_bytes=max_b)
+            nv = await _sl.upload_tar_and_advance_version(
+                sessions, parent_scope, active_manager.backend.backend_name, cur_ver, m_sha, out_tmp, settings, hibernate=(store is None)
+            )
+            aids = tuple(b.artifact_id for _, b, _ in loaded_blobs)
+            return _sm.IsolatedWorkspaceCommitResult(
+                child_run.id,
+                child_run.parent_run_id,
+                tuple(sorted(committed_paths)),
+                tuple(conflict_paths),
+                tuple(skipped_paths),
+                nv,
+                m_sha,
+                True,
+                aids,
+                "merged",
+            )
+        finally:
+            await _sl.unlink_quiet(base_tmp)
+            await _sl.unlink_quiet(out_tmp)
+            if fresh and comp is not None:
+                await _sl.release_backend_client(active_manager.backend, comp)
 
 
 async def commit_isolated_run_deliverables_to_parent(
@@ -164,7 +358,6 @@ async def commit_isolated_run_deliverables_to_parent(
     expected_parent_base_version: int | None = None,
     expected_lease_epoch: int | None = None,
 ) -> _sm.IsolatedWorkspaceCommitResult | None:
-    del conflict_policy
     active, child, parent, c_sc, p_sc, blobs, skipped = settings or AppSettings(), None, None, None, None, [], []
     with system_cross_tenant_scope("sandbox_commit_isolated_deliverables") if get_tenant_scope().mode == TenantScopeMode.UNSET else nullcontext():
         async with sessions() as db:
@@ -188,62 +381,125 @@ async def commit_isolated_run_deliverables_to_parent(
     bad_ckpt = expected_checkpoint_id is not None and child.checkpoint_id != expected_checkpoint_id
     if child.state != _RS.COMPLETED or bad_ckpt or not (ok_ep and parent and c_sc and p_sc):
         return _sm.IsolatedWorkspaceCommitResult(run_id, child.parent_run_id, (), skipped_paths=tuple(skipped))
-    if not blobs:
-        return _sm.IsolatedWorkspaceCommitResult(run_id, child.parent_run_id, (), skipped_paths=tuple(skipped), merge_status="merged")
     if not (target_k := c_sc.parent_scope_key or p_sc.readonly_source_scope_key or p_sc.scope_key) or target_k == c_sc.scope_key:
         return _sm.IsolatedWorkspaceCommitResult(run_id, child.parent_run_id, (), skipped_paths=tuple(skipped))
     p_scope = replace(p_sc, scope_key=target_k, workspace_readonly=False)
     mgr = manager or _sl.SandboxSessionManager(backend=_sl.get_shared_sandbox_backend(active), settings=active, owns_backend=False)
-    max_b, max_f = max(1, int(active.code_sandbox.workspace_max_bytes)), max(1, int(active.code_sandbox.workspace_max_files))
-    target_files = {}
-    for b in blobs:
-        dst = isolated_subagent_output_path(child.id, b.source_path)
-        target_files[dst] = await read_blob(b.storage_key, expected_sha256=b.sha256, expected_size=int(b.byte_size), max_bytes=max_b, settings=active.artifact)
-    async with mgr.acquire_scope_lock(target_k):
-        with tenant_scope(p_scope.tenant_id):
-            async with sessions() as db:
-                pl = await db.scalar(select(_L).where(_L.scope_key == target_k))
-        if pl and pl.state in (_LS.HIBERNATING, _LS.PROVISIONING):
-            raise _sm.SandboxExecutionError(_RF.REMOTE_ERROR, "父工作区沙箱正在休眠或创建中，请稍后重试")
-        cur_ver = int(pl.workspace_version or 0) if pl else 0
-        if expected_parent_base_version is not None and cur_ver != (exp_v := int(expected_parent_base_version)):
-            raise _sm.WorkspaceVersionConflictError(f"父工作区版本冲突：期望 {exp_v}，实际 {cur_ver}", expected_version=exp_v, actual_version=cur_ver)
-        comp, store, fresh = None, None, False
-        if pl and pl.state == _LS.ACTIVE and pl.sandbox_id:
-            if (h := mgr.find_active_handle(target_k, pl.sandbox_id)) is not None:
-                comp, store = h.compute, h.storage
-            else:
-                con = _sm.ProvisionedSandboxContract.from_dict(pl.provisioned_contract_json if isinstance(pl.provisioned_contract_json, Mapping) else None)
-                if (comp := await mgr.backend.connect(pl.sandbox_id, provisioned_contract=con)) is not None:
-                    fresh, store = True, _sl.open_backend_storage(mgr.backend, comp, scope_key=target_k, lock_registry=mgr.path_lock_registry)
-        base_tmp, out_tmp = None, await asyncio.to_thread(_sl.new_snapshot_temp_path)
+    try:
+        res = await _commit_deliverable_blobs_via_snapshot(
+            sessions,
+            child_run=child,
+            parent_scope=p_scope,
+            active_manager=mgr,
+            blobs=blobs,
+            skipped_paths=skipped,
+            conflict_policy=conflict_policy,
+            expected_parent_base_version=expected_parent_base_version,
+            declared_output_paths=declared_output_paths,
+            settings=active,
+        )
+    except Exception as exc:
+        await mark_isolated_workspace_merge_pending_retry(
+            sessions,
+            child.id,
+            parent_run_id=child.parent_run_id,
+            checkpoint_id=expected_checkpoint_id or child.checkpoint_id,
+            lease_epoch=int(child.lease_epoch or 0),
+            target_scope_key=target_k,
+            declared_output_paths=declared_output_paths,
+            error=exc,
+        )
+        raise
+    upd = shanghai_now(naive=True).isoformat()
+    await _persist_merge_event_meta(
+        sessions,
+        child.id,
+        lambda prev: _sm.build_isolated_merge_metadata(
+            status="merged",
+            parent_run_id=child.parent_run_id,
+            checkpoint_id=expected_checkpoint_id or child.checkpoint_id,
+            lease_epoch=int(child.lease_epoch or 0),
+            target_scope_key=target_k,
+            merged_paths=res.committed_paths,
+            conflict_paths=res.conflict_paths,
+            artifact_ids=res.artifact_ids,
+            declared_output_paths=declared_output_paths or prev.get("declared_output_paths") or (),
+            parent_version=res.parent_version,
+            parent_manifest_sha256=res.parent_manifest_sha256,
+            attempts=int(prev.get("attempts") or 0),
+            last_error=None,
+            updated_at=upd,
+        ),
+    )
+    return res
+
+
+async def reconcile_pending_isolated_workspace_commits(
+    sessions: _SESSIONS,
+    *,
+    parent_run_id: str | None = None,
+    parent_run: AgentRun | None = None,
+    session_id: str | None = None,
+    manager: _sl.SandboxSessionManager | None = None,
+    settings: _CFG | None = None,
+    include_pending: bool = False,
+    limit: int = 50,
+) -> list[_sm.IsolatedWorkspaceCommitResult]:
+    active = settings or AppSettings()
+    want_statuses = {"pending", "pending_retry", "retryable"} if (include_pending or parent_run_id is not None) else {"pending_retry", "retryable"}
+    candidates: list[tuple[str, str | None, int, tuple[str, ...]]] = []
+    with system_cross_tenant_scope("sandbox_reconcile_isolated_commits") if get_tenant_scope().mode == TenantScopeMode.UNSET else nullcontext():
+        async with sessions() as db:
+            p_run = parent_run
+            if p_run is None and parent_run_id is not None:
+                p_run = await db.get(_R, parent_run_id)
+            if p_run is None or p_run.is_deleted != 0:
+                return []
+            p_sc = (await _sl.resolve_sandbox_scope_chain_from_db(db, p_run))[-1]
+            parent_scope_key = p_sc.readonly_source_scope_key or p_sc.scope_key
+            eff_sid = session_id or p_run.session_id
+            conds: list[Any] = [
+                _R.tenant_id == int(p_run.tenant_id),
+                _R.is_deleted == 0,
+                _R.parent_run_id.is_not(None),
+                _R.workspace_mode == _WM.ISOLATED.value,
+                _R.space_id.is_(None),
+                _R.state == _RS.COMPLETED,
+            ]
+            conds.append((_R.session_id == eff_sid) if eff_sid else (_R.parent_run_id == p_run.id))
+            rows = list((await db.scalars(select(_R).where(*conds).order_by(_R.create_time.asc(), _R.id.asc()).limit(max(1, int(limit))))).all())
+            for child in rows:
+                if (ev := await _latest_delivery_event(db, child.id)) is None or not isinstance(ev.details, Mapping):
+                    continue
+                if not isinstance((meta := ev.details.get("isolated_workspace_merge")), Mapping):
+                    continue
+                if str(meta.get("status") or "") not in want_statuses:
+                    continue
+                target_k = str(meta.get("target_scope_key") or "").strip()
+                if not target_k:
+                    c_sc = (await _sl.resolve_sandbox_scope_chain_from_db(db, child))[-1]
+                    target_k = c_sc.parent_scope_key or ""
+                if target_k != parent_scope_key:
+                    continue
+                decl = tuple(str(p) for p in (meta.get("declared_output_paths") or ()) if isinstance(p, str) and p.strip())
+                candidates.append((child.id, meta.get("checkpoint_id") or child.checkpoint_id, int(child.lease_epoch or 0), decl))
+    results: list[_sm.IsolatedWorkspaceCommitResult] = []
+    for cid, ckpt, ep, decl in candidates:
         try:
-            if store is not None:
-                for rel, data in sorted(target_files.items()):
-                    await store.write_bytes(rel, data, append=False)
-                await store.export_snapshot_tar_to_file(out_tmp)
-                m_sha, _ = await asyncio.to_thread(_tar_manifest_sync, out_tmp, max_f, max_b)
-            else:
-                if pl and pl.snapshot_storage_key:
-                    base_tmp = await _sl.download_snapshot_to_temp(pl.snapshot_storage_key, snapshot_sha=pl.snapshot_sha256, max_bytes=max_b, settings=active)
-                _, m_sha, _ = await asyncio.to_thread(_sm.merge_tar_gz_files_sync, base_tmp, target_files, out_tmp, max_files=max_f, max_bytes=max_b)
-            nv = await _sl.upload_tar_and_advance_version(
-                sessions, p_scope, mgr.backend.backend_name, cur_ver, m_sha, out_tmp, active, hibernate=(store is None)
+            res = await commit_isolated_run_deliverables_to_parent(
+                sessions,
+                cid,
+                manager=manager,
+                expected_checkpoint_id=ckpt,
+                declared_output_paths=decl,
+                expected_lease_epoch=ep,
+                settings=active,
             )
-            aids = tuple(b.artifact_id for b in blobs)
-            return _sm.IsolatedWorkspaceCommitResult(
-                child.id, child.parent_run_id, tuple(sorted(target_files)), (), tuple(skipped), nv, m_sha, True, aids, "merged"
-            )
-        finally:
-            await _sl.unlink_quiet(base_tmp)
-            await _sl.unlink_quiet(out_tmp)
-            if fresh and comp is not None:
-                await _sl.release_backend_client(mgr.backend, comp)
-
-
-async def reconcile_pending_isolated_workspace_commits(*args: Any, **kwargs: Any) -> list[_sm.IsolatedWorkspaceCommitResult]:
-    del args, kwargs
-    return []
+            if res is not None and res.committed:
+                results.append(res)
+        except Exception as exc:
+            logger.warning("对账隔离子代理交付合并失败，已保留待重试状态 child_run_id={} err={}", cid, type(exc).__name__)
+    return results
 
 
 class SandboxWorkspaceBackend(
@@ -271,7 +527,7 @@ class SandboxWorkspaceBackend(
         self.mount_plan = mount_plan or self._plan_for(self._scope)
         self._known_dirs: set[str] = {"output"}
         self._recorded_outputs: set[str] = manager.recorded_outputs.setdefault(run.id, set()) if isinstance(manager, _sl.SandboxSessionManager) else set()
-        self._acquired, self._cached_handle, self._cached_at, self._cached_sk_rev = False, None, 0.0, -1
+        self._acquired, self._cached_handle, self._cached_at, self._cached_sk_rev, self._cached_hydrated = False, None, 0.0, -1, False
         self._v_inputs: dict[str, Any] | None = None
         self._sk_mounts: dict[str, _sm.SandboxSkillMount] | None = None
         self._sk_mounts_rev, self._local_ver = -1, 0
@@ -343,7 +599,7 @@ class SandboxWorkspaceBackend(
 
     async def commit(self, *, expected_base_version: int | None = None) -> _sm.WorkspaceCommitResult:
         self._assert_writable("workspace", "提交修改")
-        handle, cs = await self._acquire_handle(), self._settings.code_sandbox
+        handle, cs = await self._acquire_handle(hydrate=False), self._settings.code_sandbox
         max_f, max_b = max(1, int(cs.workspace_max_files)), max(1, int(cs.workspace_max_bytes))
         async with self.manager.acquire_scope_lock(self._scope.scope_key) if isinstance(self.manager, _sl.SandboxSessionManager) else nullcontext():
             tmp = await asyncio.to_thread(_sl.new_snapshot_temp_path)
@@ -367,7 +623,11 @@ class SandboxWorkspaceBackend(
                 await _sl.unlink_quiet(tmp)
 
     async def synchronize_pending_child_merges(self) -> list[_sm.IsolatedWorkspaceCommitResult]:
-        return []
+        if self._sessions is None or not isinstance(self.manager, _sl.SandboxSessionManager):
+            return []
+        return await reconcile_pending_isolated_workspace_commits(
+            self._sessions, parent_run=self._run, manager=self.manager, settings=self._settings, include_pending=True
+        )
 
     def _eff_constraints(self, extra: _sm.SandboxExecutionConstraints | None = None) -> _sm.SandboxExecutionConstraints:
         cs, bc, lim = self._settings.code_sandbox, self._base_c, self.mount_plan.limits
@@ -381,7 +641,7 @@ class SandboxWorkspaceBackend(
         )
 
     async def _acquire_handle(
-        self, *, extra_constraints: _sm.SandboxExecutionConstraints | None = None, require_verified_contract: bool = False
+        self, *, extra_constraints: _sm.SandboxExecutionConstraints | None = None, require_verified_contract: bool = False, hydrate: bool = False
     ) -> _sl.ManagedSandboxHandle:
         await self._ensure_scope()
         eff_c = self._eff_constraints(extra_constraints)
@@ -392,7 +652,9 @@ class SandboxWorkspaceBackend(
         req_c = _sm.ProvisionedSandboxContract(int(sc.tenant_id), int(sc.owner_id), str(sc.scope_key), ro, net_d, float(spec.cpus), int(spec.memory_mib))
         h = self._cached_handle
         fresh = h and self.manager.has_active_run(self._run.id) and (time.monotonic() - self._cached_at) < _HANDLE_CACHE_TTL
-        if fresh and self.manager.run_skill_revision(self._run.id) == self._cached_sk_rev:
+        rev_ok = self.manager.run_skill_revision(self._run.id) == self._cached_sk_rev
+        hyd_ok = (not hydrate) or self._cached_hydrated
+        if fresh and rev_ok and hyd_ok:
             net_ok = (not net_d) or await _sl.check_compute_network_deny_satisfied(h.compute)
             enf = bool(require_verified_contract or extra_constraints or self._rt_c_provider or isinstance(self.manager, _sl.SandboxSessionManager))
             max_c, max_m = float(eff_cs.platform_max_cpus), int(eff_cs.platform_max_memory_mib)
@@ -403,11 +665,16 @@ class SandboxWorkspaceBackend(
             )
             if c_ok and net_ok:
                 return h
-            self._cached_handle, self._cached_at = None, 0.0
-        h = await self.manager.acquire_for_run(self._sessions, self._run, replace(self._settings, code_sandbox=eff_cs), delegation_workspace_mode=eff_ws)
+            self._cached_handle, self._cached_at, self._cached_hydrated = None, 0.0, False
+        prev_h = self._cached_handle
+        h = await self.manager.acquire_for_run(
+            self._sessions, self._run, replace(self._settings, code_sandbox=eff_cs), hydrate=hydrate, delegation_workspace_mode=eff_ws
+        )
         if eff_cs.enable_network_deny_policy:
             await _sl.assert_compute_network_deny_satisfied(h.compute)
-        self._acquired, self._cached_handle, self._cached_at, self._cached_sk_rev = True, h, time.monotonic(), self.manager.run_skill_revision(self._run.id)
+        self._acquired, self._cached_handle, self._cached_at = True, h, time.monotonic()
+        self._cached_hydrated = bool(hydrate) or (prev_h is h and self._cached_hydrated)
+        self._cached_sk_rev = self.manager.run_skill_revision(self._run.id)
         return h
 
     async def _resolve_virtual_target(self, path: str) -> tuple[VirtualRoot, str, Any]:
@@ -473,9 +740,9 @@ class SandboxWorkspaceBackend(
                 return e
             raise FileNotFoundError(path)
         try:
-            direct = await (await self._acquire_handle()).storage.stat_entry(root, rel)
+            direct = await (await self._acquire_handle(hydrate=(root != "workspace"))).storage.stat_entry(root, rel)
         except Exception:
-            self._cached_handle, self._cached_at = None, 0.0
+            self._cached_handle, self._cached_at, self._cached_hydrated = None, 0.0, False
             raise
         if direct is not None:
             return _pw.FileEntry(name=PurePosixPath(rel).name, path=f"/{root}/{rel}", is_dir=direct[0], size=None if direct[0] else direct[1])
@@ -501,7 +768,7 @@ class SandboxWorkspaceBackend(
                 if not rel
                 else await asyncio.to_thread(list_local_skill_dir_sync, hit[0].host_dir, hit[0].name, hit[1])
             )
-        remote = (await self._acquire_handle()).storage
+        remote = (await self._acquire_handle(hydrate=(root != "workspace"))).storage
         entries, pre = await remote.list_entries(root), (f"{rel}/" if rel else "")
         if rel:
             if any(e.path == rel for e in entries):
@@ -552,7 +819,7 @@ class SandboxWorkspaceBackend(
                 exp_s, lbl, art_s = (bsz if sha else None), f"输入文件 {rel}", self._settings.artifact
                 await _sl.stream_blob_to_file(str(hit.storage_key), tmp, max_bytes=lim, expected_sha256=sha, expected_size=exp_s, settings=art_s, label=lbl)
             else:
-                await (await self._acquire_handle()).storage.copy_file_to_local(rel, tmp, root=root, max_bytes=max_bytes)
+                await (await self._acquire_handle(hydrate=(root != "workspace"))).storage.copy_file_to_local(rel, tmp, root=root, max_bytes=max_bytes)
             yield tmp
         finally:
             await _sl.unlink_quiet(tmp)
@@ -568,19 +835,19 @@ class SandboxWorkspaceBackend(
             raise IsADirectoryError(path)
         if len(data) > _sm.MAX_WORKSPACE_TEXT_BYTES * 8:
             raise ValueError(f"写入文件超出容量上限：{path}")
-        await (await self._acquire_handle()).storage.write_bytes(rel, data, append=False)
+        await (await self._acquire_handle(hydrate=False)).storage.write_bytes(rel, data, append=False)
         self._track_ws_write(rel)
 
     async def make_dir(self, path: str) -> None:
         if rel := self._parse_writable(path, "创建目录"):
             parts = rel.split("/")
             self._known_dirs.update("/".join(parts[:i]) for i in range(1, len(parts) + 1))
-            await (await self._acquire_handle()).storage.make_dir(rel)
+            await (await self._acquire_handle(hydrate=False)).storage.make_dir(rel)
 
     async def remove(self, path: str) -> None:
         if not (rel := self._parse_writable(path, "删除")):
             raise ValueError("不允许删除工作区根目录")
-        pre, remote = f"{rel}/", (await self._acquire_handle()).storage
+        pre, remote = f"{rel}/", (await self._acquire_handle(hydrate=False)).storage
         try:
             await remote.delete_file(rel)
             self._recorded_outputs.discard(rel)
@@ -600,7 +867,7 @@ class SandboxWorkspaceBackend(
         self._assert_writable("workspace", "移动文件")
         if not srel or not drel:
             raise ValueError("源路径或目标路径不能为根目录")
-        await (await self._acquire_handle()).storage.move_file(srel, drel, overwrite=overwrite)
+        await (await self._acquire_handle(hydrate=False)).storage.move_file(srel, drel, overwrite=overwrite)
         self._recorded_outputs.discard(srel)
         self._track_ws_write(drel)
 
@@ -625,7 +892,7 @@ class SandboxWorkspaceBackend(
         max_t = min(max(1, int(run_t)), cap) if isinstance(run_t, int) and run_t > 0 else cap
         max_t = min(max_t, int(eff_c.timeout_seconds)) if eff_c.timeout_seconds and eff_c.timeout_seconds > 0 else max_t
         eff_t = min(max(1, int(timeout)), max_t) if timeout is not None else max_t
-        h = await self._acquire_handle(extra_constraints=eff_c, require_verified_contract=True)
+        h = await self._acquire_handle(extra_constraints=eff_c, require_verified_contract=True, hydrate=True)
         try:
             res = await h.compute.execute(
                 ComputeExecRequest("bash", cmdline, f"/workspace/{crel}" if crel else "/workspace", eff_t, dict(env) if env else None)
@@ -693,7 +960,7 @@ class SandboxWorkspaceCapability(AbstractCapability[Any]):
         return await self._backend.commit(expected_base_version=expected_base_version) if self._backend else None
 
     async def synchronize_pending_child_merges(self) -> list[_sm.IsolatedWorkspaceCommitResult]:
-        return []
+        return await self._backend.synchronize_pending_child_merges() if self._backend else []
 
     @asynccontextmanager
     async def open_readable_file(self, path: str, *, max_bytes: int | None = None) -> AsyncGenerator[Path, None]:

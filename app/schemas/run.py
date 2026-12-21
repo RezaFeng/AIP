@@ -61,7 +61,7 @@ class RunOut(BaseModel):
         examples=["shared", "readonly", "isolated"],
     )
     model_timeout_seconds: int | None = Field(description="单次模型生成最长秒数；null 不设置平台倒计时", examples=[60, None])
-    tool_timeout_seconds: int = Field(description="单次工具执行最长秒数", examples=[30])
+    tool_timeout_seconds: int = Field(description="单次工具执行最长秒数", examples=[120])
     max_queue_wait_seconds: int | None = Field(description="排队等待最长秒数", examples=[300])
     queue_expires_at: UtcDatetime | None = Field(description="排队等待截止时间（UTC）", examples=["2026-10-22T14:05:00Z"])
     model_call_count: int = Field(description="本次运行已开始的模型调用次数", examples=[1])

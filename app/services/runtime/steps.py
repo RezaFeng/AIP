@@ -27,7 +27,7 @@ from pydantic_ai.capabilities import (
     on_event,
 )
 from pydantic_ai.exceptions import ApprovalRequired, ModelRetry, ToolFailed, UnexpectedModelBehavior, UsageLimitExceeded
-from pydantic_ai.messages import BinaryContent, EnqueuedMessagesEvent, ImageUrl, ModelMessage, ModelRequest, ModelResponse, ToolCallPart
+from pydantic_ai.messages import BinaryContent, EnqueuedMessagesEvent, ImageUrl, ModelMessage, ModelRequest, ModelResponse, ThinkingPart, ToolCallPart
 from pydantic_ai.models import Model
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_harness import ClampOversizedMessages, DeduplicateFileReads, DetectLoops, SummarizingCompaction
@@ -902,6 +902,16 @@ class ToolGovernanceCapability(AbstractCapability[HarnessDeps]):
         self, ctx: AgentRunContext[HarnessDeps], *, output_context: OutputContext, output: Any, handler: WrapOutputProcessHandler
     ) -> Any:
         del output_context
+        if output is None or (isinstance(output, str) and not output.strip()):
+            last_resp = next((m for m in reversed(ctx.messages) if isinstance(m, ModelResponse)), None)
+            has_thinking = (
+                last_resp is not None
+                and not last_resp.tool_calls
+                and any(isinstance(p, ThinkingPart) and bool((p.content or "").strip()) for p in last_resp.parts)
+            )
+            if has_thinking and not ctx.deps.state.liveness_state.get("empty_thinking_retried"):
+                ctx.deps.state.liveness_state["empty_thinking_retried"] = True
+                raise ModelRetry("请直接输出最终答复正文（或继续调用所需工具），不要仅输出思考过程。")
         if isinstance(output, str) and output.strip() and (correction := await evaluate_completion_guard_step(ctx.deps.state, ctx.deps.completion_guard)):
             raise ModelRetry(correction)
         return await handler(output)
@@ -1186,6 +1196,7 @@ async def run_harness_loop(
                 if decision.cursor_phase is not None:
                     state.cursor = StepCursor(
                         phase=decision.cursor_phase,
+                        pending_tool_calls=list(decision.planned_calls) if decision.cursor_phase == CursorPhase.TOOL_PLANNED else [],
                         acked_inbox_seq=deps.acked_inbox_seq,
                         model_steps_used=deps.current_model_step,
                         completion_guard_retries=state.completion_guard_retries,
@@ -1227,6 +1238,33 @@ async def run_harness_loop(
                                 db, tenant_id=deps.attempt.tenant_id, run_id=cfg.run_id, committed_step_id=snap.id, items=decision.planned_actions
                             )
                         }
+                    elif deps.current_step_action_ids and decision.kind != StepDecisionKind.WAIT:
+                        stale_ids = list(deps.current_step_action_ids.values())
+                        stale_rows = list(
+                            (
+                                await db.scalars(
+                                    select(RunToolAction).where(
+                                        RunToolAction.tenant_id == deps.attempt.tenant_id,
+                                        RunToolAction.run_id == cfg.run_id,
+                                        RunToolAction.id.in_(stale_ids),
+                                        RunToolAction.state == ToolActionState.PREPARED.value,
+                                        RunToolAction.is_deleted == 0,
+                                    )
+                                )
+                            ).all()
+                        )
+                        for stale_act in stale_rows:
+                            await settle_unstarted_action(
+                                db,
+                                stale_act.id,
+                                tenant_id=deps.attempt.tenant_id,
+                                attempt=deps.attempt,
+                                outcome=ToolActionState.FAILED,
+                                auth_ref="sdk:validation_rejected",
+                                result_ref={"error": "sdk_rejected_before_dispatch"},
+                                release_budget=False,
+                            )
+                        deps.current_step_action_ids = {}
                     await commit_run_step(
                         db,
                         deps.attempt,

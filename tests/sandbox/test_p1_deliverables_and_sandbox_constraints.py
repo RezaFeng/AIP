@@ -65,6 +65,7 @@ from app.services.sandbox.workspace import (
     SandboxWorkspaceBackend,
     SandboxWorkspaceCapability,
     commit_isolated_run_deliverables_to_parent,
+    isolated_subagent_output_path,
     load_committed_run_deliverable_blobs,
     wrap_run_workspace,
 )
@@ -488,11 +489,12 @@ async def test_p1_01_transient_parent_merge_failure_records_pending_retry_and_re
                 manager=manager,
                 settings=settings,
             )
+            dst_a = isolated_subagent_output_path(child_a.id, "output/retry_explicit.md")
             assert len(reconciled) == 1
             assert reconciled[0].committed is True
-            assert reconciled[0].committed_paths == ("output/retry_explicit.md",)
+            assert reconciled[0].committed_paths == (dst_a,)
             assert len(reconciled[0].artifact_ids) == 1
-            assert await parent_ws.read_bytes("/workspace/output/retry_explicit.md") == b"child-report-a"
+            assert await parent_ws.read_bytes(f"/workspace/{dst_a}") == b"child-report-a"
 
             async with sessions() as db:
                 ev_merged = await db.scalar(
@@ -504,7 +506,7 @@ async def test_p1_01_transient_parent_merge_failure_records_pending_retry_and_re
                 assert ev_merged is not None and isinstance(ev_merged.details, dict)
                 merged_meta = ev_merged.details["isolated_workspace_merge"]
                 assert merged_meta["status"] == "merged"
-                assert merged_meta["merged_paths"] == ["output/retry_explicit.md"]
+                assert merged_meta["merged_paths"] == [dst_a]
                 assert len(merged_meta["artifact_ids"]) == 1
                 assert merged_meta["last_error"] is None
 
@@ -533,11 +535,12 @@ async def test_p1_01_transient_parent_merge_failure_records_pending_retry_and_re
             monkeypatch.setattr(sandbox_ws_mod, "_commit_deliverable_blobs_via_snapshot", orig_commit_blobs)
 
             # 普通读取无隐式补偿副作用
+            dst_b = isolated_subagent_output_path(child_b.id, "output/retry_auto.md")
             with pytest.raises(FileNotFoundError):
-                await parent_ws.read_bytes("/workspace/output/retry_auto.md")
+                await parent_ws.read_bytes(f"/workspace/{dst_b}")
             # 父运行恢复一致性屏障 / 后台补偿显式同步后，读到已提交的不可变内容
             await parent_be.synchronize_pending_child_merges()
-            assert await parent_ws.read_bytes("/workspace/output/retry_auto.md") == b"child-report-b"
+            assert await parent_ws.read_bytes(f"/workspace/{dst_b}") == b"child-report-b"
             async with sessions() as db:
                 ev_b = await db.scalar(
                     select(AgentRunEvent).where(
@@ -1472,10 +1475,11 @@ async def test_adv_defect4_pending_crash_same_session_reconcile_python_and_manag
                 assert ev.details["isolated_workspace_merge"]["status"] == "pending"
 
             # 普通文件读取保持纯粹无副作用（不隐式扫描历史或改写父目录）
+            dst_crash = isolated_subagent_output_path(child_crash.id, "output/crash_pending.md")
             with pytest.raises(FileNotFoundError):
-                await run1_ws.read_bytes("/workspace/output/crash_pending.md")
+                await run1_ws.read_bytes(f"/workspace/{dst_crash}")
             await run1_be.synchronize_pending_child_merges()
-            assert await run1_ws.read_bytes("/workspace/output/crash_pending.md") == b"crash-safe-bytes"
+            assert await run1_ws.read_bytes(f"/workspace/{dst_crash}") == b"crash-safe-bytes"
             async with sessions() as db:
                 ev_after = await db.scalar(
                     select(AgentRunEvent).where(
@@ -1526,18 +1530,22 @@ async def test_adv_defect4_pending_crash_same_session_reconcile_python_and_manag
             assert py_out["exit_code"] == 0
 
             run2_ws_dir = spy_backend.resolve_workspace_host_dir("t1:u1:session:s-reg")
-            assert (run2_ws_dir / "output" / "bg_from_run1_pending.md").read_bytes() == b"bg-pending-payload"
-            assert (run2_ws_dir / "output" / "bg_from_run1_retry.md").read_bytes() == b"bg-retry-payload"
-            assert not (run2_ws_dir / "output" / "grandchild_only.md").exists()
+            dst_bg_pending = isolated_subagent_output_path(bg_pending.id, "output/bg_from_run1_pending.md")
+            dst_bg_retry = isolated_subagent_output_path(bg_retry.id, "output/bg_from_run1_retry.md")
+            dst_grandchild = isolated_subagent_output_path(grandchild.id, "output/grandchild_only.md")
+            assert (run2_ws_dir / dst_bg_pending).read_bytes() == b"bg-pending-payload"
+            assert (run2_ws_dir / dst_bg_retry).read_bytes() == b"bg-retry-payload"
+            assert not (run2_ws_dir / dst_grandchild).exists()
 
             # 同会话后续完成的后台子代理经显式一致性屏障对账合入，普通读取不越界写盘
             bg_read, _ = await _create_crashed_pending_child(run1, "bg_from_run1_ws_read.md", b"bg-ws-read-payload")
+            dst_bg_read = isolated_subagent_output_path(bg_read.id, "output/bg_from_run1_ws_read.md")
             run2_be = SandboxWorkspaceBackend(manager=manager, sessions=sessions, run=run2, settings=settings)
             run2_ws = wrap_run_workspace(run2_be)
             with pytest.raises(FileNotFoundError):
-                await run2_ws.read_bytes("/workspace/output/bg_from_run1_ws_read.md")
+                await run2_ws.read_bytes(f"/workspace/{dst_bg_read}")
             await run2_be.synchronize_pending_child_merges()
-            assert await run2_ws.read_bytes("/workspace/output/bg_from_run1_ws_read.md") == b"bg-ws-read-payload"
+            assert await run2_ws.read_bytes(f"/workspace/{dst_bg_read}") == b"bg-ws-read-payload"
             async with sessions() as db:
                 ev_bg_read = await db.scalar(
                     select(AgentRunEvent).where(
@@ -1580,9 +1588,10 @@ async def test_adv_defect4_pending_crash_same_session_reconcile_python_and_manag
                 expected_lease_epoch=int(child_direct.lease_epoch or 0),
                 settings=settings,
             )
+            dst_direct = isolated_subagent_output_path(child_direct.id, "output/manager_blob_direct.md")
             assert direct_res is not None and direct_res.committed is True
-            assert direct_res.committed_paths == ("output/manager_blob_direct.md",)
-            assert (run2_ws_dir / "output" / "manager_blob_direct.md").read_bytes() == b"immutable-manager-blob"
+            assert direct_res.committed_paths == (dst_direct,)
+            assert (run2_ws_dir / dst_direct).read_bytes() == b"immutable-manager-blob"
             # 确认孙代理仍未被合入根工作区，保持 pending（等待其直接父 bg_pending 处理）
             async with sessions() as db:
                 ev_gc = await db.scalar(

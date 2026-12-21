@@ -29,7 +29,6 @@ from app.services.runtime.attempts import (
     claim_run,
     load_root_budget_tracker,
     reserve_root_budget_action,
-    settle_root_budget_action,
 )
 
 
@@ -154,19 +153,65 @@ async def test_4_p1_01_root_usage_budget_persisted_cas_takeover_idempotent_and_u
             )
             c1_id, c2_id = child1.id, child2.id
 
-        # 1) 两个 Worker 并发争抢最后 1 份配额：严格只有 1 个获批，绝不双双放行
-        async def _try_reserve(child_id: str, action_key: str) -> bool:
+        # 1) 两个 Worker 通过真实 RunToolAction 并发争抢最后 1 份配额：严格只有 1 个获批，绝不双双放行
+        async with sessions.begin() as db:
+            c1_claimed = await claim_run(db, c1_id, worker_id="w-c1")
+            c2_claimed = await claim_run(db, c2_id, worker_id="w-c2")
+            c1_att, c2_att = attempt_from_run(c1_claimed), attempt_from_run(c2_claimed)
+            c1_act = (
+                await prepare_planned_tool_actions(
+                    db,
+                    tenant_id=c1_att.tenant_id,
+                    run_id=c1_id,
+                    committed_step_id="step-c1",
+                    items=[
+                        PlannedToolActionInput(
+                            step_seq=0,
+                            tool_call_id="c1-call",
+                            tool_name="read_a",
+                            tool_version=None,
+                            args_digest="cd1",
+                            effect=ToolEffect.READ.value,
+                            recovery=RecoveryPolicy.SAFE.value,
+                        )
+                    ],
+                )
+            )[0]
+            c2_act = (
+                await prepare_planned_tool_actions(
+                    db,
+                    tenant_id=c2_att.tenant_id,
+                    run_id=c2_id,
+                    committed_step_id="step-c2",
+                    items=[
+                        PlannedToolActionInput(
+                            step_seq=0,
+                            tool_call_id="c2-call",
+                            tool_name="read_b",
+                            tool_version=None,
+                            args_digest="cd2",
+                            effect=ToolEffect.READ.value,
+                            recovery=RecoveryPolicy.SAFE.value,
+                        )
+                    ],
+                )
+            )[0]
+            c1_act_id, c2_act_id = c1_act.id, c2_act.id
+
+        async def _try_dispatch(act_id: str, att) -> bool:
             async with sessions.begin() as db:
-                ok, _ = await reserve_root_budget_action(db, run_id=child_id, action_id=action_key, units=1)
-                return ok
+                try:
+                    await acquire_action_dispatch(db, act_id, attempt=att, auth_ref="policy:allow")
+                    return True
+                except RootBudgetExceededError:
+                    return False
 
         r1, r2 = await asyncio.gather(
-            _try_reserve(c1_id, "sub:act-1"),
-            _try_reserve(c2_id, "sub:act-2"),
+            _try_dispatch(c1_act_id, c1_att),
+            _try_dispatch(c2_act_id, c2_att),
         )
         assert sorted([r1, r2]) == [False, True]
-        winner_run = c1_id if r1 else c2_id
-        winner_key = "sub:act-1" if r1 else "sub:act-2"
+        winner_act_id, winner_att = (c1_act_id, c1_att) if r1 else (c2_act_id, c2_att)
         loser_run = c2_id if r1 else c1_id
 
         # 2) UNKNOWN 占额在核对前不可被新动作吞掉（此时 1 unknown + 1 reserved = 2/2）
@@ -176,10 +221,12 @@ async def test_4_p1_01_root_usage_budget_persisted_cas_takeover_idempotent_and_u
             assert tracker_mid.remaining == 0
             assert len(tracker_mid.unknown_pending_by_action) == 1
 
-        # 3) 同一操作重复结算必须严格幂等（接管/重放不重复扣减）
+        # 3) 同一真实动作重复结算必须严格幂等（CAS 拒绝第二次结算，不重复扣减）
         async with sessions.begin() as db:
-            await settle_root_budget_action(db, run_id=winner_run, action_id=winner_key, actual_units=1)
-            await settle_root_budget_action(db, run_id=winner_run, action_id=winner_key, actual_units=1)
+            _, committed_first = await complete_action_dispatch(db, winner_act_id, attempt=winner_att, outcome=ToolActionState.SUCCEEDED)
+            _, committed_second = await complete_action_dispatch(db, winner_act_id, attempt=winner_att, outcome=ToolActionState.SUCCEEDED)
+            assert committed_first is True
+            assert committed_second is False
             t_after_settle = await load_root_budget_tracker(db, run_id=root_id)
             assert t_after_settle is not None
             assert t_after_settle.settled_actions == 1
@@ -203,8 +250,7 @@ async def test_4_p1_01_root_usage_budget_persisted_cas_takeover_idempotent_and_u
             assert t_released.remaining == 1
 
             # 通过真实 acquire_action_dispatch 消费这最后 1 份配额后，再多 1 个动作必须报 RootBudgetExceededError
-            claimed_loser = await claim_run(db, loser_run, worker_id="w-loser")
-            loser_attempt = attempt_from_run(claimed_loser)
+            loser_attempt = c2_att if r1 else c1_att
             two_acts = await prepare_planned_tool_actions(
                 db,
                 tenant_id=loser_attempt.tenant_id,

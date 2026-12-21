@@ -25,6 +25,7 @@ from app.models.base import shanghai_datetime, shanghai_now
 from app.models.run import AgentRun, AgentRunEvent, RunStepSnapshot, RunToolAction, RunWorkerHeartbeat
 from app.schemas.task_list import reconcile_task_list_for_terminal_state
 from app.services.runtime.contracts import (
+    RootBudgetExceededError,
     RunConflictError,
     RunNotFoundError,
     StepCursor,
@@ -530,23 +531,69 @@ async def resolve_root_run_id(db: AsyncSession, run_id: str) -> str:
     return cur_id
 
 
-def _snap_from_row(row: AgentRun) -> RootBudgetSnapshot:
+async def _collect_subtree_run_ids(db: AsyncSession, root_id: str) -> list[str]:
+    seen, frontier = [root_id], [root_id]
+    seen_set = {root_id}
+    for _ in range(16):
+        if not frontier:
+            break
+        children = list((await db.scalars(select(AgentRun.id).where(AgentRun.parent_run_id.in_(frontier), AgentRun.is_deleted == 0))).all())
+        next_frontier = [str(cid) for cid in children if str(cid) not in seen_set]
+        seen.extend(next_frontier)
+        seen_set.update(next_frontier)
+        frontier = next_frontier
+    return seen
+
+
+async def _build_root_budget_snapshot(db: AsyncSession, row: AgentRun) -> RootBudgetSnapshot:
+    subtree_ids = await _collect_subtree_run_ids(db, row.id)
+    acts = (
+        await db.execute(
+            select(RunToolAction.id, RunToolAction.state).where(
+                RunToolAction.run_id.in_(subtree_ids),
+                RunToolAction.is_deleted == 0,
+                RunToolAction.state.in_((ToolActionState.DISPATCHING.value, ToolActionState.UNKNOWN.value)),
+            )
+        )
+    ).all()
+    unknown_by_action = {f"tool_action:{aid}": 1 for aid, st in acts if st == ToolActionState.UNKNOWN.value}
+    reserved_by_action = {f"tool_action:{aid}": 1 for aid, st in acts if st == ToolActionState.DISPATCHING.value}
+    raw_reserved = int(row.root_reserved_actions or 0)
+    if raw_reserved > 0 and len(subtree_ids) > 1:
+        active_children = list(
+            (
+                await db.scalars(
+                    select(AgentRun.id).where(
+                        AgentRun.id.in_(subtree_ids[1:]),
+                        AgentRun.is_deleted == 0,
+                        AgentRun.state.not_in(TERMINAL_STATES),
+                    )
+                )
+            ).all()
+        )
+        for cid in active_children:
+            reserved_by_action.setdefault(f"subagent:{cid}", 1)
+    effective_unknown = min(len(unknown_by_action), raw_reserved)
+    effective_reserved = max(0, raw_reserved - effective_unknown)
     return RootBudgetSnapshot(
         max_total_actions=row.root_max_total_actions,
         settled_actions=int(row.root_settled_actions or 0),
         settled_subagent_spawns=int(row.root_settled_subagent_spawns or 0),
-        reserved_actions=int(row.root_reserved_actions or 0),
+        reserved_actions=effective_reserved,
+        unknown_actions=effective_unknown,
         max_model_calls=row.root_max_model_calls,
         settled_model_calls=int(row.root_settled_model_calls or 0),
         max_total_tokens=row.root_max_total_tokens,
         settled_total_tokens=int(row.root_settled_total_tokens or 0),
         settled_steps=int(row.root_settled_steps or 0),
+        reserved_by_action=reserved_by_action,
+        unknown_pending_by_action=unknown_by_action,
     )
 
 
 async def load_root_budget_tracker(db: AsyncSession, *, run_id: str) -> RootBudgetSnapshot | None:
     row = await db.get(AgentRun, await resolve_root_run_id(db, run_id))
-    return _snap_from_row(row) if row is not None else None
+    return await _build_root_budget_snapshot(db, row) if row is not None else None
 
 
 async def reserve_root_budget_action(
@@ -557,7 +604,7 @@ async def reserve_root_budget_action(
     if req == 0:
         if (row := locked_root or await db.get(AgentRun, root_id)) is None:
             raise RunNotFoundError("根运行不存在")
-        return True, _snap_from_row(row)
+        return True, await _build_root_budget_snapshot(db, row)
     cap_cond = (
         ((AgentRun.root_settled_actions + AgentRun.root_reserved_actions + req) <= int(max_total_actions))
         if max_total_actions is not None
@@ -573,7 +620,7 @@ async def reserve_root_budget_action(
     )
     if (row := await db.scalar(select(AgentRun).where(AgentRun.id == root_id).execution_options(populate_existing=True))) is None:
         raise RunNotFoundError("根运行不存在")
-    return res.rowcount == 1, _snap_from_row(row)
+    return res.rowcount == 1, await _build_root_budget_snapshot(db, row)
 
 
 def _remaining_reserved_actions(units: int) -> ColumnElement[int]:
@@ -584,18 +631,18 @@ def _remaining_reserved_actions(units: int) -> ColumnElement[int]:
 async def settle_root_budget_action(
     db: AsyncSession, *, run_id: str, action_id: str, actual_units: int = 1, unknown: bool = False
 ) -> RootBudgetSnapshot | None:
-    del unknown
     root_id, n = await resolve_root_run_id(db, run_id), max(0, int(actual_units))
-    vals: dict[str, Any] = {
-        "root_reserved_actions": _remaining_reserved_actions(n),
-        "root_settled_actions": AgentRun.root_settled_actions + n,
-        "root_budget_version": AgentRun.root_budget_version + 1,
-    }
-    if action_id.startswith("subagent:") and n > 0:
-        vals["root_settled_subagent_spawns"] = AgentRun.root_settled_subagent_spawns + n
-    await db.execute(update(AgentRun).where(AgentRun.id == root_id).values(**vals).execution_options(synchronize_session=False))
+    if not unknown:
+        vals: dict[str, Any] = {
+            "root_reserved_actions": _remaining_reserved_actions(n),
+            "root_settled_actions": AgentRun.root_settled_actions + n,
+            "root_budget_version": AgentRun.root_budget_version + 1,
+        }
+        if action_id.startswith("subagent:") and n > 0:
+            vals["root_settled_subagent_spawns"] = AgentRun.root_settled_subagent_spawns + n
+        await db.execute(update(AgentRun).where(AgentRun.id == root_id).values(**vals).execution_options(synchronize_session=False))
     row = await db.scalar(select(AgentRun).where(AgentRun.id == root_id).execution_options(populate_existing=True))
-    return _snap_from_row(row) if row is not None else None
+    return await _build_root_budget_snapshot(db, row) if row is not None else None
 
 
 async def release_root_budget_action(db: AsyncSession, *, run_id: str, action_id: str, locked_root: AgentRun | None = None) -> RootBudgetSnapshot | None:
@@ -608,7 +655,7 @@ async def release_root_budget_action(db: AsyncSession, *, run_id: str, action_id
         .execution_options(synchronize_session=False)
     )
     row = await db.scalar(select(AgentRun).where(AgentRun.id == root_id).execution_options(populate_existing=True))
-    return _snap_from_row(row) if row is not None else None
+    return await _build_root_budget_snapshot(db, row) if row is not None else None
 
 
 async def settle_root_step_budget(db: AsyncSession, *, run_id: str, model_calls: int = 0, total_tokens: int = 0) -> None:
@@ -629,7 +676,39 @@ async def settle_root_step_budget(db: AsyncSession, *, run_id: str, model_calls:
 async def transfer_root_budget_reservations(
     db: AsyncSession, *, old_root_id: str | None, new_root_id: str | None, transferred_run_ids: Sequence[str], ensure_subagent_run_ids: Sequence[str] = ()
 ) -> None:
-    del db, old_root_id, new_root_id, transferred_run_ids, ensure_subagent_run_ids
+    scan_ids = list(dict.fromkeys([*transferred_run_ids, *ensure_subagent_run_ids]))
+    ensure_ids = list(dict.fromkeys(ensure_subagent_run_ids))
+    if not old_root_id or old_root_id == new_root_id or not scan_ids:
+        return
+    # 按 ID 字典序加锁，避免反向并发转交死锁
+    lock_ids = sorted({old_root_id, *([new_root_id] if new_root_id else [])})
+    locked = {r.id: r for r in (await db.scalars(select(AgentRun).where(AgentRun.id.in_(lock_ids)).order_by(AgentRun.id.asc()).with_for_update())).all()}
+    if (old_root := locked.get(old_root_id)) is None:
+        return
+    new_root = locked.get(new_root_id) if new_root_id else None
+    inflight_acts = int(
+        await db.scalar(
+            select(func.count(RunToolAction.id)).where(
+                RunToolAction.run_id.in_(scan_ids),
+                RunToolAction.is_deleted == 0,
+                RunToolAction.state.in_((ToolActionState.DISPATCHING.value, ToolActionState.UNKNOWN.value)),
+            )
+        )
+        or 0
+    )
+    move_units = min(inflight_acts + len(ensure_ids), int(old_root.root_reserved_actions or 0))
+    if move_units <= 0:
+        return
+    if new_root is not None:
+        if new_root.root_max_total_actions is not None and (
+            int(new_root.root_settled_actions or 0) + int(new_root.root_reserved_actions or 0) + move_units
+        ) > int(new_root.root_max_total_actions):
+            raise RootBudgetExceededError("目标根任务动作配额不足，拒绝接收转交子任务预留")
+        new_root.root_reserved_actions = int(new_root.root_reserved_actions or 0) + move_units
+        new_root.root_budget_version = int(new_root.root_budget_version or 0) + 1
+    old_root.root_reserved_actions = max(0, int(old_root.root_reserved_actions or 0) - move_units)
+    old_root.root_budget_version = int(old_root.root_budget_version or 0) + 1
+    await db.flush()
 
 
 @dataclass(frozen=True, slots=True)

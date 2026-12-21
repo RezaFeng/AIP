@@ -122,7 +122,7 @@ class AgentCreateIn(_AgentListValidatorsMixin):
         default_factory=lambda: get_config().AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS, description="单次模型生成超时秒数；null 不设倒计时", examples=[60, None]
     )
     tool_timeout_seconds: ToolTimeout = Field(
-        default_factory=lambda: get_config().AGENT_DEFAULT_TOOL_TIMEOUT_SECONDS, description="单次工具执行超时秒数", examples=[30]
+        default_factory=lambda: get_config().AGENT_DEFAULT_TOOL_TIMEOUT_SECONDS, description="单次工具执行超时秒数", examples=[120]
     )
     enabled: bool = Field(default=True, description="是否启用", examples=[True])
     scope: AssetOwnerScope = Field(default=AssetOwnerScope.TENANT, description="创建归属作用域：tenant 租户级 / platform 平台级", examples=["tenant"])
@@ -158,7 +158,7 @@ class AgentUpdateIn(_AgentListValidatorsMixin):
     max_output_tokens: OutputTokens | None = Field(default=None, description="单次最大输出 Token 数；null 清除", examples=[4096, None])
     thinking_mode: ModelThinkingMode | None = Field(default=None, description="思考模式", examples=["disabled"])
     model_timeout_seconds: ModelTimeout | None = Field(default=None, description="单次模型生成超时秒数；null 清除", examples=[60, None])
-    tool_timeout_seconds: ToolTimeout | None = Field(default=None, description="单次工具执行超时秒数", examples=[30])
+    tool_timeout_seconds: ToolTimeout | None = Field(default=None, description="单次工具执行超时秒数", examples=[120])
     enabled: bool | None = Field(default=None, description="是否启用", examples=[True])
     builtin_capabilities: list[BuiltinCapability] | None = Field(default=None, description="替换平台内置能力开关", examples=[["code_execution"]])
     delegation_card: DelegationCardIn | None = Field(default=None, description="替换多智能体协作委派契约", examples=[{"delegation_mode": "explicit_only"}])
@@ -188,7 +188,7 @@ class AgentOut(BaseModel):
     max_output_tokens: int | None = Field(description="单次最大输出 Token 数", examples=[4096, None])
     thinking_mode: ModelThinkingMode = Field(description="模型思考模式", examples=["auto"])
     model_timeout_seconds: int | None = Field(description="单次模型生成超时秒数", examples=[60, None])
-    tool_timeout_seconds: int = Field(description="单次工具执行超时秒数", examples=[30])
+    tool_timeout_seconds: int = Field(description="单次工具执行超时秒数", examples=[120])
     enabled: bool = Field(description="是否启用", examples=[True])
     visibility: Visibility = Field(default=Visibility.PRIVATE, description="智能体可见范围：private 私有 / public 公开", examples=["private"])
     share_scope: str = Field(default="private", description="共享授权范围（private / scoped / tenant / platform）", examples=["private", "scoped", "tenant"])

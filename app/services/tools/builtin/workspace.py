@@ -43,6 +43,7 @@ import app.services.sandbox.lifecycle as _sl
 import app.services.sandbox.mounts as _sm
 import app.services.sandbox.workspace as _sw
 from app.services.sandbox.workspace import (
+    ensure_workspace_merge_intent_in_tx as ensure_workspace_merge_intent_in_tx,
     mark_isolated_workspace_merge_pending_retry as mark_isolated_workspace_merge_pending_retry,
     read_isolated_workspace_merge_state as read_isolated_workspace_merge_state,
     reconcile_pending_isolated_workspace_commits as reconcile_pending_isolated_workspace_commits,
@@ -299,6 +300,7 @@ async def _try_publish_file(
     prior_sources: set[str] | None = None,
     prior_digests: set[tuple[str, str]] | None = None,
     same_run_ready: dict[tuple[str, str], dict[str, Any]] | None = None,
+    session_ready: dict[tuple[str, str], dict[str, Any]] | None = None,
     reuse_on_drift: bool = True,
     catch_unexpected: bool = False,
 ) -> tuple[dict[str, Any] | None, bool, str | None, str | None]:
@@ -309,12 +311,15 @@ async def _try_publish_file(
             )
         max_b = min(_ac.generated_max_bytes(active.artifact), max(0, int(publish_limits.max_single_bytes)))
         by_src = {sp: m for (sp, _), m in (same_run_ready or {}).items()}
+        sess_srcs = {sp for sp, _ in (session_ready or {})}
         async with _open_publishable_file(ws, cap, ws_path, max_bytes=max_b) as readable:
             stat: tuple[int, str] | None = None
-            if (prior_sources and prior_digests and source_path in prior_sources) or source_path in by_src:
+            if (prior_sources and prior_digests and source_path in prior_sources) or source_path in by_src or source_path in sess_srcs:
                 stat = await asyncio.to_thread(_as.hash_local_file, readable)
                 if same_run_ready and (source_path, stat[1]) in same_run_ready:
                     return dict(same_run_ready[(source_path, stat[1])]), True, stat[1], None
+                if session_ready and (source_path, stat[1]) in session_ready:
+                    return dict(session_ready[(source_path, stat[1])]), True, stat[1], None
                 if reuse_on_drift and source_path in by_src:
                     return dict(by_src[source_path]), True, None, None
                 if prior_digests and (source_path, stat[1]) in prior_digests:
@@ -576,6 +581,10 @@ def present_files_tool(context: _tb.ToolContext) -> Tool[Any]:
         if is_readonly_workspace_run(run):
             raise ModelRetry("当前工作区为只读模式，无法发布交付文件")
         ready, limits = await _load_publish_state(ctx.sessions, run, ctx.settings, authorized_invocation=ctx.runtime.authorized_invocation)
+        session_ready: dict[tuple[str, str], dict[str, Any]] = {}
+        if run.session_id and run.workspace_mode != AgentWorkspaceMode.ISOLATED.value:
+            async with ctx.sessions() as db:
+                session_ready = await _as.list_session_ready_deliverables_by_source(db, session_id=run.session_id, owner_id=run.owner_id, exclude_run_id=run.id)
         seen, used, published, failed = set(), set(), [], []
         for raw_path in args.get("paths") or []:
             try:
@@ -611,6 +620,7 @@ def present_files_tool(context: _tb.ToolContext) -> Tool[Any]:
                 publish_limits=limits,
                 action_id=ctx.runtime.action_id or ctx.active_call_id,
                 same_run_ready=ready,
+                session_ready=session_ready,
                 reuse_on_drift=False,
             )
             if err is not None:

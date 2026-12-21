@@ -185,9 +185,7 @@ def _scan_workspace(base: str) -> tuple[int, int]:
     count = 0
     total = 0
     for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
-        dirnames[:] = [
-            d for d in sorted(dirnames) if not d.startswith(".yp-") and not os.path.islink(os.path.join(dirpath, d))
-        ]
+        dirnames[:] = [d for d in sorted(dirnames) if not d.startswith(".yp-") and not os.path.islink(os.path.join(dirpath, d))]
         for fname in sorted(filenames):
             if fname.startswith(".yp-"):
                 continue
@@ -469,11 +467,9 @@ def _cmd_export_tar(args: list[str]) -> None:
     base = _root_for("workspace")
     count = 0
     total = 0
-    with tarfile.open(out_path, "w:gz") as tf:
+    with tarfile.open(out_path, "w:gz", compresslevel=1) as tf:
         for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
-            dirnames[:] = [
-                d for d in sorted(dirnames) if not d.startswith(".yp-") and not os.path.islink(os.path.join(dirpath, d))
-            ]
+            dirnames[:] = [d for d in sorted(dirnames) if not d.startswith(".yp-") and not os.path.islink(os.path.join(dirpath, d))]
             for fname in sorted(filenames):
                 if fname.startswith(".yp-"):
                     continue

@@ -165,7 +165,7 @@ def walk_regular_files_sync(root: Path, *, skip_hidden: bool = False, skip_inter
 
 def _write_tar_gz(target: Path | io.BytesIO, items: Iterable[tuple[str, bytes | Path]], *, max_files: int, max_bytes: int) -> tuple[int, str, tuple[str, ...]]:
     count, total, entries, outputs = 0, 0, [], []
-    with tarfile.open(target, "w:gz") if isinstance(target, Path) else tarfile.open(fileobj=target, mode="w:gz") as archive:
+    with tarfile.open(target, "w:gz", compresslevel=1) if isinstance(target, Path) else tarfile.open(fileobj=target, mode="w:gz", compresslevel=1) as archive:
         for clean, payload in items:
             if isinstance(payload, Path):
                 try:
@@ -466,11 +466,13 @@ def build_isolated_merge_metadata(
     parent_run_id: str | None,
     checkpoint_id: str | None = None,
     lease_epoch: int | None = None,
+    target_scope_key: str | None = None,
     merged_paths: Sequence[str] = (),
     conflict_paths: Sequence[tuple[str, str] | Sequence[str]] = (),
     artifact_ids: Sequence[str] = (),
     declared_output_paths: Sequence[str] = (),
     parent_version: int | None = None,
+    parent_manifest_sha256: str | None = None,
     attempts: int = 0,
     last_error: str | None = None,
     updated_at: str | None = None,
@@ -478,6 +480,10 @@ def build_isolated_merge_metadata(
     st = "retryable" if status == "pending_retry" else status
     out: dict[str, Any] = {"status": status, "state": st, "parent_run_id": parent_run_id, "checkpoint_id": checkpoint_id}
     out |= {"lease_epoch": int(lease_epoch) if lease_epoch is not None else None, "parent_version": int(parent_version) if parent_version is not None else None}
+    if target_scope_key is not None:
+        out["target_scope_key"] = target_scope_key
+    if parent_manifest_sha256 is not None:
+        out["parent_manifest_sha256"] = parent_manifest_sha256
     out |= {"merged_paths": [str(p) for p in merged_paths], "conflict_paths": [[str(p[0]), str(p[1])] for p in conflict_paths if len(p) >= 2]}
     out |= {"artifact_ids": [str(a) for a in artifact_ids], "declared_output_paths": [str(p) for p in declared_output_paths]}
     return out | {"attempts": max(0, int(attempts)), "last_error": str(last_error)[:500] if last_error else None, "updated_at": updated_at}

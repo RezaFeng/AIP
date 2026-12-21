@@ -99,7 +99,7 @@ def _replace_text(query: ScopedSearchQuery, new_text: str) -> ScopedSearchQuery:
 
 
 @pytest.mark.anyio
-async def test_pg_sql_cte_dual_route_rrf_scope_tenant_and_no_scan_cap(pg_sessions) -> None:
+async def test_pg_sql_cte_dual_route_rrf_scope_tenant_and_no_scan_cap(pg_sessions, monkeypatch: pytest.MonkeyPatch) -> None:
     index = PgHybridMemoryIndex(MemoryIndexDeps(sessions=pg_sessions))
     with system_cross_tenant_scope("seed_pg_rrf"):
         async with pg_sessions.begin() as db:
@@ -142,16 +142,18 @@ async def test_pg_sql_cte_dual_route_rrf_scope_tenant_and_no_scan_cap(pg_session
     deep = await index.search(ScopedSearchQuery(tenant_id=1, scope_ids=(10,), text="蓝桥预付", index_generation="g1", limit=3))
     assert deep and deep[0].item_id == 999999
 
-    with system_cross_tenant_scope("test_drop_vector"):
-        async with pg_sessions.begin() as db:
-            await db.execute(text("DROP EXTENSION vector"))
-    index.reset_capabilities()
+    orig_available_extensions = index.available_extensions
+
+    async def _without_vector(_tenant_id: int) -> frozenset[str]:
+        index._has_halfvec = False
+        return frozenset({"pg_trgm"})
+
+    monkeypatch.setattr(index, "available_extensions", _without_vector)
     lexical_only = await index.search(query)
     assert lexical_only[0].item_id == 1 and lexical_only[0].semantic_score == 0.0
-    with system_cross_tenant_scope("test_restore_vector"):
-        async with pg_sessions.begin() as db:
-            await db.execute(text("CREATE EXTENSION vector"))
+    monkeypatch.setattr(index, "available_extensions", orig_available_extensions)
     index.reset_capabilities()
+    assert await index.available_extensions(1) == frozenset({"pg_trgm", "vector"})
 
 
 @pytest.mark.anyio
