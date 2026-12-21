@@ -1,5 +1,7 @@
+# -*- coding: utf-8 -*-
+"""会话轮次提交与执行入口：幂等校验、@ 专职校验、附件预检与乐观 CAS 建 Run。"""
+
 from collections.abc import Mapping
-from enum import StrEnum
 from typing import Any
 
 from sqlalchemy import select, update
@@ -10,7 +12,7 @@ from app.core.custom_exception import CustomException
 from app.core.enums.agent import AgentDelegationMode, AgentWorkspaceMode
 from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelCapability
-from app.core.enums.run import SessionModelReason, SessionSubmissionReason, TaskIntentKind
+from app.core.enums.run import SessionModelReason, SessionSubmissionReason
 from app.core.settings import ArtifactStorageSettings, McpSettings, RunRuntimeSettings
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
@@ -28,33 +30,14 @@ from app.services.agents.service import (
     project_agent_for_consumer,
     resolve_direct_agent_workspace_mode,
 )
-from app.services.artifacts.codecs import (
-    ArtifactConflictError,
-    ArtifactError,
-    ArtifactNotFoundError,
-    ArtifactTooLargeError,
-)
-from app.services.artifacts.context import (
-    IMAGE_CONTEXT_MEDIA_TYPES,
-    check_context_files,
-    uploaded_artifacts,
-)
-from app.services.projects.service import ProjectSummary, get_owned_project_summary, touch_project_activity
+from app.services.artifacts.codecs import ArtifactConflictError, ArtifactError, ArtifactNotFoundError, ArtifactTooLargeError
+from app.services.artifacts.context import IMAGE_CONTEXT_MEDIA_TYPES, check_context_files, uploaded_artifacts
+from app.services.projects.service import get_owned_project_summary, touch_project_activity
 from app.services.providers.availability import check_model_eligibility, effective_capabilities
-from app.services.runtime.lifecycle import (
-    TERMINAL_STATES,
-    RunConflictError,
-    SubmissionLookupStatus,
-    lookup_run_by_request_key,
-)
+from app.services.runtime.lifecycle import TERMINAL_STATES, RunConflictError, SubmissionLookupStatus, lookup_run_by_request_key
 from app.services.runtime.queries import load_run_user_message_and_attachments
 from app.services.runtime.streaming.bus import notify_worker_wakeup
-from app.services.sessions.inbox import (
-    INBOX_STATE_CLAIMED,
-    INBOX_STATE_DISPATCHED,
-    INBOX_STATE_EXPIRED,
-    INBOX_STATE_PENDING,
-)
+from app.services.sessions.inbox import INBOX_STATE_CLAIMED, INBOX_STATE_DISPATCHED, INBOX_STATE_EXPIRED, INBOX_STATE_PENDING
 from app.services.sessions.service import (
     effective_session_model,
     format_agent_frozen_prompt,
@@ -65,88 +48,40 @@ from app.services.sessions.service import (
     validate_session_model,
 )
 
-
-def _auto_title(message: str) -> str:
-    cleaned = " ".join(message.strip().split())
-    return cleaned[:40] if cleaned else "新对话"
-
-
-class _SavedTaskIntentState(StrEnum):
-    """sequence=1 事件中 submitted_task_intent 的三态解析结果。"""
-
-    MISSING = "missing"
-    VALID = "valid"
-    CORRUPTED = "corrupted"
-
-
-def _parse_saved_task_intent(seq1_details: Any) -> tuple[_SavedTaskIntentState, CanonicalTaskIntent | None]:
-    """显式区分历史缺失、新记录合法与新记录损坏三态，损坏记录一律 fail-closed 禁止降级到旧记录推断。"""
-    if seq1_details is None:
-        return _SavedTaskIntentState.MISSING, None
-    if not isinstance(seq1_details, Mapping):
-        return _SavedTaskIntentState.CORRUPTED, None
-    if "submitted_task_intent" not in seq1_details:
-        return _SavedTaskIntentState.MISSING, None
-    parsed = CanonicalTaskIntent.from_event_dict(seq1_details["submitted_task_intent"])
-    if parsed is None:
-        return _SavedTaskIntentState.CORRUPTED, None
-    return _SavedTaskIntentState.VALID, parsed
-
-
-def _matches_legacy_task_intent(run: AgentRun, incoming_intent: CanonicalTaskIntent) -> bool:
-    """历史无 sequence=1 `submitted_task_intent` 旧记录的保守单向兼容判据。
-
-    - RESUME(T): 仅当 run.task_list.task_id == T 时放行；
-    - START_NEW: 仅当 run.task_list.task_id == f"task-{run.id}"（旧版 start_new_task 确定性标记）时放行；
-    - CONTINUE: 若存在旧版 start_new_task 确定性标记则拒绝，否则保守放行。
-    退出判据：当所有早于 Issue #46 落库、缺少 `sequence=1` `details.submitted_task_intent` 的历史运行
-    离开幂等重放保留窗口后，可直接删除本回退函数并要求强制严格匹配 `submitted_task_intent`。
-    """
-    saved_task_id = run.task_list.get("task_id") if isinstance(run.task_list, Mapping) else None
-    legacy_fresh_marker = f"task-{run.id}"
-    if incoming_intent.mode == TaskIntentKind.RESUME:
-        return isinstance(saved_task_id, str) and saved_task_id == incoming_intent.resume_task_id
-    if incoming_intent.mode == TaskIntentKind.START_NEW:
-        return isinstance(saved_task_id, str) and saved_task_id == legacy_fresh_marker
-    return saved_task_id != legacy_fresh_marker
+_ARTIFACT_EXC_STATUS = (
+    (ArtifactNotFoundError, 404, 10002),
+    (ArtifactConflictError, 409, 10005),
+    (ArtifactTooLargeError, 413, 10005),
+    (ArtifactError, 400, 10006),
+)
 
 
 async def matching_retry(db: AsyncSession, owner_id: int, session_id: str, body: SessionRunCreateIn) -> AgentRun | None:
     incoming_intent = body.canonical_task_intent()
 
     async def _is_equivalent(run: AgentRun) -> bool:
-        message, saved_references = await load_run_user_message_and_attachments(db, run.id)
-        saved_artifacts = [item.artifact_id for item in saved_references]
-        saved_context = {item.artifact_id for item in saved_references if item.included_in_context}
-        is_direct_single_match = len(body.mentioned_agent_ids) == 1 and run.agent_id == body.mentioned_agent_ids[0] and not run.mentioned_agent_ids
-        mentions_match = is_direct_single_match or ([int(item) for item in (run.mentioned_agent_ids or ())] == body.mentioned_agent_ids)
-        model_match = is_direct_single_match or body.model_id is None or run.model_id == body.model_id
-
-        seq1_details = await db.scalar(
-            select(AgentRunEvent.details).where(
-                AgentRunEvent.run_id == run.id,
-                AgentRunEvent.sequence == 1,
-                AgentRunEvent.is_deleted == 0,
-            )
+        msg, refs = await load_run_user_message_and_attachments(db, run.id)
+        is_direct = len(body.mentioned_agent_ids) == 1 and run.agent_id == body.mentioned_agent_ids[0] and not run.mentioned_agent_ids
+        seq1 = await db.scalar(select(AgentRunEvent.details).where(AgentRunEvent.run_id == run.id, AgentRunEvent.sequence == 1, AgentRunEvent.is_deleted == 0))
+        saved_intent = (
+            CanonicalTaskIntent.from_event_dict(seq1["submitted_task_intent"]) if isinstance(seq1, Mapping) and "submitted_task_intent" in seq1 else None
         )
-        intent_state, saved_intent = _parse_saved_task_intent(seq1_details)
-        if intent_state == _SavedTaskIntentState.VALID:
-            intent_match = saved_intent == incoming_intent
-        elif intent_state == _SavedTaskIntentState.MISSING:
-            intent_match = _matches_legacy_task_intent(run, incoming_intent)
-        else:
-            intent_match = False
+        intent_ok = (
+            saved_intent == incoming_intent
+            if isinstance(seq1, Mapping) and "submitted_task_intent" in seq1
+            else (seq1 is None or isinstance(seq1, Mapping))
+        )
         return not (
             run.session_id != session_id
-            or not model_match
-            or message is None
-            or message.content != body.input_text
+            or not (is_direct or body.model_id is None or run.model_id == body.model_id)
+            or msg is None
+            or msg.content != body.input_text
             or run.require_mcp_approval != body.require_mcp_approval
             or (body.thinking_mode is not None and run.agent_thinking_mode != body.thinking_mode.value)
-            or not mentions_match
-            or not intent_match
-            or saved_artifacts != body.artifact_ids
-            or saved_context != set(body.context_artifact_ids)
+            or not (is_direct or [int(x) for x in (run.mentioned_agent_ids or ())] == body.mentioned_agent_ids)
+            or not intent_ok
+            or [r.artifact_id for r in refs] != body.artifact_ids
+            or {r.artifact_id for r in refs if r.included_in_context} != set(body.context_artifact_ids)
         )
 
     lookup = await lookup_run_by_request_key(db, owner_id=owner_id, request_key=body.request_key, is_equivalent=_is_equivalent)
@@ -163,10 +98,23 @@ async def matching_retry(db: AsyncSession, owner_id: int, session_id: str, body:
         raise CustomException(
             status_code=409,
             custom_code=10005,
-            detail="同一提交键的会话、模型、输入、附件、产物或任务操作意图设置不一致",
+            detail="同一提交键的会话、模型、输入、附件或任务意图不一致",
             data={"reason": SessionSubmissionReason.REQUEST_CONFLICT},
         )
     return lookup.run
+
+
+async def _load_invokable_specialist(db: AsyncSession, target_id: int, raw: AgentConfig | None, *, owner_id: int, lead_agent_id: int, verb: str) -> AgentConfig:
+    if raw is None or raw.is_deleted != 0 or not await can_invoke_agent(db, target_id, owner_id):
+        if raw is not None and raw.is_deleted == 0 and not raw.enabled and raw.owner_id == owner_id:
+            raise CustomException(status_code=409, custom_code=10005, detail=f"智能体「{raw.name}」已停用，无法{verb}")
+        raise CustomException(status_code=404, custom_code=10002, detail="指定的智能体不存在或无权访问")
+    agent = project_agent_for_consumer(raw, is_owner=(raw.owner_id == owner_id))
+    if agent.is_system_default or agent.id == lead_agent_id:
+        raise CustomException(status_code=400, custom_code=10006, detail="不能 @ 平台默认主控智能体本身")
+    if not agent.enabled:
+        raise CustomException(status_code=409, custom_code=10005, detail=f"智能体「{agent.name}」已停用，无法{verb}")
+    return agent
 
 
 async def _resolve_direct_mentioned_specialist(
@@ -178,110 +126,47 @@ async def _resolve_direct_mentioned_specialist(
     fallback_model: ModelCatalog,
     thinking_mode_override: str | None = None,
 ) -> tuple[AgentConfig, ModelCatalog, str]:
-    """校验个人通用会话中 @单一专职直答的目标智能体、有效模型与工作区隔离模式。"""
-    raw_agent = await db.get(AgentConfig, target_id)
-    if raw_agent is None or raw_agent.is_deleted != 0 or not await can_invoke_agent(db, target_id, owner_id):
-        if raw_agent is not None and raw_agent.is_deleted == 0 and not raw_agent.enabled and raw_agent.owner_id == owner_id:
-            raise CustomException(status_code=409, custom_code=10005, detail=f"智能体「{raw_agent.name}」已停用，无法直达调用")
-        raise CustomException(status_code=404, custom_code=10002, detail="指定的智能体不存在或无权访问")
-    target_agent = project_agent_for_consumer(raw_agent, is_owner=(raw_agent.owner_id == owner_id))
-    if target_agent.is_system_default or target_agent.id == lead_agent_id:
-        raise CustomException(status_code=400, custom_code=10006, detail="不能 @ 平台默认主控智能体本身")
-    if not target_agent.enabled:
-        raise CustomException(status_code=409, custom_code=10005, detail=f"智能体「{target_agent.name}」已停用，无法直达调用")
-
-    effective_thinking = thinking_mode_override or target_agent.thinking_mode
-    needs_tools = await agent_requires_tools(db, target_agent.id, agent=target_agent, actor_id=owner_id)
-    if target_agent.default_model_id is not None:
-        target_model = await db.get(ModelCatalog, target_agent.default_model_id)
-        target_provider = await db.get(ProviderConnection, target_model.provider_id) if target_model is not None else None
-    else:
-        target_model = fallback_model
-        target_provider = await db.get(ProviderConnection, target_model.provider_id)
+    agent = await _load_invokable_specialist(
+        db, target_id, await db.get(AgentConfig, target_id), owner_id=owner_id, lead_agent_id=lead_agent_id, verb="直达调用"
+    )
+    target_model = await db.get(ModelCatalog, agent.default_model_id) if agent.default_model_id is not None else fallback_model
+    target_provider = await db.get(ProviderConnection, target_model.provider_id) if target_model is not None else None
     issue = check_model_eligibility(
         target_model,
         target_provider,
-        max_output_tokens=target_agent.max_output_tokens,
-        thinking_mode=effective_thinking,
-        requires_tools=needs_tools,
+        max_output_tokens=agent.max_output_tokens,
+        thinking_mode=thinking_mode_override or agent.thinking_mode,
+        requires_tools=await agent_requires_tools(db, agent.id, agent=agent, actor_id=owner_id),
     )
     if issue is not None or target_model is None:
-        detail = issue[1] if issue is not None else "模型不存在"
-        raise CustomException(
-            status_code=409,
-            custom_code=10005,
-            detail=f"智能体「{target_agent.name}」默认模型当前不可用：{detail}",
-        )
-
-    ws_mode = resolve_direct_agent_workspace_mode(target_agent, owner_id=owner_id)
-    return target_agent, target_model, ws_mode
+        raise CustomException(status_code=409, custom_code=10005, detail=f"智能体「{agent.name}」默认模型当前不可用：{issue[1] if issue else '模型不存在'}")
+    return agent, target_model, resolve_direct_agent_workspace_mode(agent, owner_id=owner_id)
 
 
 async def _validate_mentioned_agents(
-    db: AsyncSession,
-    mentioned_agent_ids: list[int],
-    *,
-    owner_id: int,
-    lead_agent_id: int,
-    session_model: ModelCatalog,
+    db: AsyncSession, mentioned_agent_ids: list[int], *, owner_id: int, lead_agent_id: int, session_model: ModelCatalog
 ) -> None:
     if not mentioned_agent_ids:
         return
     if ModelCapability.TOOLS not in effective_capabilities(session_model):
-        raise CustomException(
-            status_code=409,
-            custom_code=10005,
-            detail="当前对话模型未验证工具调用能力，无法调度 @ 指定的智能体，请切换支持工具调用的模型",
-        )
-    raw_agents = list((await db.scalars(select(AgentConfig).where(AgentConfig.id.in_(mentioned_agent_ids)))).all())
-    by_id = {agent.id: agent for agent in raw_agents}
-    session_provider = await db.get(ProviderConnection, session_model.provider_id)
-
-    projected_agents: list[AgentConfig] = []
-    for target_id in mentioned_agent_ids:
-        raw_agent = by_id.get(target_id)
-        if raw_agent is None:
-            raise CustomException(status_code=404, custom_code=10002, detail="指定的智能体不存在或无权访问")
-        if raw_agent.is_deleted != 0 or not await can_invoke_agent(db, target_id, owner_id):
-            if raw_agent.is_deleted == 0 and not raw_agent.enabled and raw_agent.owner_id == owner_id:
-                raise CustomException(status_code=409, custom_code=10005, detail=f"智能体「{raw_agent.name}」已停用，无法委派")
-            raise CustomException(status_code=404, custom_code=10002, detail="指定的智能体不存在或无权访问")
-        target_agent = project_agent_for_consumer(raw_agent, is_owner=(raw_agent.owner_id == owner_id))
-        if target_agent.is_system_default or target_agent.id == lead_agent_id:
-            raise CustomException(status_code=400, custom_code=10006, detail="不能 @ 平台默认主控智能体本身")
-        if not target_agent.enabled:
-            raise CustomException(status_code=409, custom_code=10005, detail=f"智能体「{target_agent.name}」已停用，无法委派")
-        if normalize_delegation_card(target_agent.delegation_card)["delegation_mode"] == AgentDelegationMode.DISABLED.value:
-            raise CustomException(status_code=409, custom_code=10005, detail=f"智能体「{target_agent.name}」已禁止作为子代理委派")
-        projected_agents.append(target_agent)
-
-    explicit_model_ids = sorted({a.default_model_id for a in projected_agents if a.default_model_id is not None})
-    models_map = {m.id: m for m in (await db.scalars(select(ModelCatalog).where(ModelCatalog.id.in_(explicit_model_ids)))).all()} if explicit_model_ids else {}
-    provider_ids = sorted({m.provider_id for m in models_map.values() if m.provider_id})
-    providers_map = (
-        {p.id: p for p in (await db.scalars(select(ProviderConnection).where(ProviderConnection.id.in_(provider_ids)))).all()} if provider_ids else {}
-    )
-
-    for target_agent in projected_agents:
-        if target_agent.default_model_id is None:
-            target_model: ModelCatalog | None = session_model
-            target_provider: ProviderConnection | None = session_provider
-        else:
-            target_model = models_map.get(target_agent.default_model_id)
-            target_provider = providers_map.get(target_model.provider_id) if target_model is not None else None
-        issue = check_model_eligibility(
-            target_model,
-            target_provider,
-            max_output_tokens=target_agent.max_output_tokens,
-            thinking_mode=target_agent.thinking_mode,
-            requires_tools=False,
-        )
-        if issue is not None:
-            raise CustomException(
-                status_code=409,
-                custom_code=10005,
-                detail=f"智能体「{target_agent.name}」默认模型当前不可用：{issue[1]}",
-            )
+        raise CustomException(status_code=409, custom_code=10005, detail="当前对话模型未验证工具调用能力，无法调度 @ 指定的智能体")
+    by_id = {a.id: a for a in (await db.scalars(select(AgentConfig).where(AgentConfig.id.in_(mentioned_agent_ids)))).all()}
+    projected: list[AgentConfig] = []
+    for tid in mentioned_agent_ids:
+        ag = await _load_invokable_specialist(db, tid, by_id.get(tid), owner_id=owner_id, lead_agent_id=lead_agent_id, verb="委派")
+        if normalize_delegation_card(ag.delegation_card)["delegation_mode"] == AgentDelegationMode.DISABLED.value:
+            raise CustomException(status_code=409, custom_code=10005, detail=f"智能体「{ag.name}」已禁止作为子代理委派")
+        projected.append(ag)
+    mids = sorted({a.default_model_id for a in projected if a.default_model_id is not None})
+    models_map = {m.id: m for m in (await db.scalars(select(ModelCatalog).where(ModelCatalog.id.in_(mids)))).all()} if mids else {}
+    pids = sorted({m.provider_id for m in models_map.values() if m.provider_id})
+    provs_map = {p.id: p for p in (await db.scalars(select(ProviderConnection).where(ProviderConnection.id.in_(pids)))).all()} if pids else {}
+    session_prov = await db.get(ProviderConnection, session_model.provider_id)
+    for ag in projected:
+        m = session_model if ag.default_model_id is None else models_map.get(ag.default_model_id)
+        p = session_prov if ag.default_model_id is None else (provs_map.get(m.provider_id) if m is not None else None)
+        if (issue := check_model_eligibility(m, p, max_output_tokens=ag.max_output_tokens, thinking_mode=ag.thinking_mode, requires_tools=False)) is not None:
+            raise CustomException(status_code=409, custom_code=10005, detail=f"智能体「{ag.name}」默认模型当前不可用：{issue[1]}")
 
 
 async def create_session_run(
@@ -300,14 +185,10 @@ async def create_session_run(
     automation_approval_policy: str | None = None,
     require_explicit_agent: bool = False,
 ) -> AgentRun:
-    """无全局排他锁地完成附件 I/O 预检、@ 专职智能体校验与乐观 CAS 提交建 Run（全量统一走系统默认主控管道）。"""
-    owner_id = actor.id
+    owner_id, context_ids = actor.id, set(body.context_artifact_ids)
     session = await get_visible_session(db, session_id, owner_id)
-    context_ids = set(body.context_artifact_ids)
-    existing = await matching_retry(db, owner_id, session_id, body)
-    if existing is not None:
+    if (existing := await matching_retry(db, owner_id, session_id, body)) is not None:
         return existing
-
     agent: AgentConfig | None = await db.get(AgentConfig, session.agent_id) if session.agent_id is not None else None
     if agent is None or agent.is_deleted != 0:
         if require_explicit_agent and session.agent_id is not None:
@@ -323,9 +204,7 @@ async def create_session_run(
         raise CustomException(status_code=409, custom_code=10005, detail="智能体不可用")
     if session.archived:
         raise CustomException(status_code=409, custom_code=10005, detail="会话已归档，请先取消归档")
-    project: ProjectSummary | None = None
-    if session.project_id is not None:
-        project = await get_owned_project_summary(db, session.project_id, owner_id, require_unarchived=True)
+    project = await get_owned_project_summary(db, session.project_id, owner_id, require_unarchived=True) if session.project_id is not None else None
     if body.expected_session_version is not None and session.version != body.expected_session_version:
         raise session_model_conflict(SessionModelReason.VERSION, "会话版本已变化，请刷新后重试", version=session.version)
 
@@ -335,14 +214,10 @@ async def create_session_run(
         raise session_model_conflict(SessionModelReason.SELECTION, "会话模型已变化，请刷新后重试", version=session.version)
     model = await validate_session_model(db, agent, model_id, run_settings=active_run)
 
-    is_direct_single_mention = bool(agent.is_system_default) and len(body.mentioned_agent_ids) == 1
-    run_agent = agent
-    run_model = model
-    run_workspace_mode = AgentWorkspaceMode.SHARED.value
-    run_mentioned_ids = list(body.mentioned_agent_ids)
-
-    if is_direct_single_mention:
-        run_agent, run_model, run_workspace_mode = await _resolve_direct_mentioned_specialist(
+    is_direct = bool(agent.is_system_default) and len(body.mentioned_agent_ids) == 1
+    run_agent, run_model, run_ws, run_mentions = agent, model, AgentWorkspaceMode.SHARED.value, list(body.mentioned_agent_ids)
+    if is_direct:
+        run_agent, run_model, run_ws = await _resolve_direct_mentioned_specialist(
             db,
             body.mentioned_agent_ids[0],
             owner_id=owner_id,
@@ -350,78 +225,39 @@ async def create_session_run(
             fallback_model=model,
             thinking_mode_override=(body.thinking_mode.value if body.thinking_mode is not None else None),
         )
-        run_mentioned_ids = []
+        run_mentions = []
     else:
-        await _validate_mentioned_agents(
-            db,
-            body.mentioned_agent_ids,
-            owner_id=owner_id,
-            lead_agent_id=agent.id,
-            session_model=model,
-        )
+        await _validate_mentioned_agents(db, body.mentioned_agent_ids, owner_id=owner_id, lead_agent_id=agent.id, session_model=model)
 
-    # 先在无写锁阶段完成附件读取与提取预检，严禁在持有数据库行锁期间做外部 I/O
-    run_model_supports_vision = ModelCapability.VISION in effective_capabilities(run_model)
+    supports_vision = ModelCapability.VISION in effective_capabilities(run_model)
     try:
         artifacts = await uploaded_artifacts(db, owner_id, body.artifact_ids)
         if artifacts:
-            if (
-                is_direct_single_mention
-                and not run_model_supports_vision
-                and any(item.id in context_ids and item.media_type in IMAGE_CONTEXT_MEDIA_TYPES for item in artifacts)
-            ):
-                raise CustomException(
-                    status_code=409,
-                    custom_code=10005,
-                    detail=f"专职智能体「{run_agent.name}」有效模型不支持识图，无法直接处理图片附件",
-                )
-            check_context_files(
-                artifacts,
-                context_ids,
-                supports_vision=run_model_supports_vision,
-                settings=artifact_settings,
-            )
-    except ArtifactNotFoundError as exc:
-        raise CustomException(status_code=404, custom_code=10002, detail=str(exc)) from None
-    except ArtifactConflictError as exc:
-        raise CustomException(status_code=409, custom_code=10005, detail=str(exc)) from None
-    except ArtifactTooLargeError as exc:
-        raise CustomException(status_code=413, custom_code=10005, detail=str(exc)) from None
+            if is_direct and not supports_vision and any(i.id in context_ids and i.media_type in IMAGE_CONTEXT_MEDIA_TYPES for i in artifacts):
+                raise CustomException(status_code=409, custom_code=10005, detail=f"专职智能体「{run_agent.name}」有效模型不支持识图，无法直接处理图片附件")
+            check_context_files(artifacts, context_ids, supports_vision=supports_vision, settings=artifact_settings)
     except ArtifactError as exc:
-        raise CustomException(status_code=400, custom_code=10006, detail=str(exc)) from None
+        status, code = next(((s, c) for cls, s, c in _ARTIFACT_EXC_STATUS if isinstance(exc, cls)), (400, 10006))
+        raise CustomException(status_code=status, custom_code=code, detail=str(exc)) from None
 
-    resumed_task_snapshot: dict[str, Any] | None = None
+    resumed_snap: dict[str, Any] | None = None
     if body.resume_task_id is not None:
-        archived_task = await load_session_task_archive_record(db, session_id, body.resume_task_id)
-        if archived_task is None:
-            raise CustomException(
-                status_code=404,
-                custom_code=10002,
-                detail=f"未找到可恢复的历史任务：{body.resume_task_id}",
-            )
-        resumed_task_snapshot = prepare_resumed_task_list(archived_task)
-        if resumed_task_snapshot is None:
-            raise CustomException(
-                status_code=409,
-                custom_code=10005,
-                detail=f"历史任务 {body.resume_task_id} 无可恢复内容",
-            )
+        archived = await load_session_task_archive_record(db, session_id, body.resume_task_id)
+        if archived is None:
+            raise CustomException(status_code=404, custom_code=10002, detail=f"未找到可恢复的历史任务：{body.resume_task_id}")
+        resumed_snap = prepare_resumed_task_list(archived)
+        if resumed_snap is None:
+            raise CustomException(status_code=409, custom_code=10005, detail=f"历史任务 {body.resume_task_id} 无可恢复内容")
 
-    thread_id = session.thread_id
-    frozen_prompt = format_agent_frozen_prompt(run_agent, user_name=actor.username)
-
-    session_updates: dict = {
-        "version": AgentSession.version + 1,
-        "thread_id": thread_id,
-        "model_id": model.id,
-        "agent_id": agent.id,
-    }
+    updates: dict[str, Any] = {"version": AgentSession.version + 1, "thread_id": session.thread_id, "model_id": model.id, "agent_id": agent.id}
     if automation_id is None and session.hidden_in_chat:
-        session_updates["hidden_in_chat"] = False
-    if session.title == "新对话" and session.source_session_id is None:
-        has_prior = await db.scalar(select(AgentRun.id).where(AgentRun.session_id == session_id).limit(1))
-        if has_prior is None:
-            session_updates["title"] = _auto_title(body.input_text)
+        updates["hidden_in_chat"] = False
+    if (
+        session.title == "新对话"
+        and session.source_session_id is None
+        and await db.scalar(select(AgentRun.id).where(AgentRun.session_id == session_id).limit(1)) is None
+    ):
+        updates["title"] = " ".join(body.input_text.strip().split())[:40] or "新对话"
 
     try:
         claim = await db.execute(
@@ -433,69 +269,44 @@ async def create_session_run(
                 AgentSession.archived.is_(False),
                 AgentSession.version == session.version,
             )
-            .values(**session_updates)
-            .execution_options(synchronize_session=False),
+            .values(**updates)
+            .execution_options(synchronize_session=False)
         )
         if claim.rowcount != 1:
             raise RunConflictError("会话已变化")
-
-        current_cancel_epoch = int(session.cancel_epoch or 0)
-        if current_cancel_epoch > 0:
-            # 用户开启新对话轮次时严格按作用域 cancel_epoch 清理旧世代残余收件箱事件（不再依赖时间戳比较）
+        if (epoch := int(session.cancel_epoch or 0)) > 0:
             await db.execute(
                 update(SessionInboxEvent)
                 .where(
                     SessionInboxEvent.session_id == session_id,
                     SessionInboxEvent.state.in_((INBOX_STATE_PENDING, INBOX_STATE_CLAIMED, INBOX_STATE_DISPATCHED)),
                     SessionInboxEvent.is_deleted == 0,
-                    SessionInboxEvent.cancel_epoch < current_cancel_epoch,
+                    SessionInboxEvent.cancel_epoch < epoch,
                 )
-                .values(
-                    state=INBOX_STATE_EXPIRED,
-                    lease_token=None,
-                    lease_expires_at=None,
-                    update_time=shanghai_now(naive=True),
-                )
+                .values(state=INBOX_STATE_EXPIRED, lease_token=None, lease_expires_at=None, update_time=shanghai_now(naive=True))
                 .execution_options(synchronize_session=False)
             )
-
-        active_mains = list(
-            (
-                await db.scalars(
-                    select(AgentRun)
-                    .where(
-                        AgentRun.session_id == session_id,
-                        AgentRun.is_deleted == 0,
-                        AgentRun.parent_run_id.is_(None),
-                        AgentRun.state.not_in(TERMINAL_STATES),
-                    )
-                    .order_by(AgentRun.create_time.desc(), AgentRun.id.desc())
-                )
-            ).all()
+        has_active = (
+            await db.scalar(
+                select(AgentRun.id)
+                .where(AgentRun.session_id == session_id, AgentRun.is_deleted == 0, AgentRun.parent_run_id.is_(None), AgentRun.state.not_in(TERMINAL_STATES))
+                .limit(1)
+            )
+            is not None
         )
-        # 存在任何未终态主运行（含 INTERRUPTED）一律按 FIFO 排队，不再静默将子代理拆到后台
-        allow_thread_queue = bool(active_mains)
 
-        canonical_intent = body.canonical_task_intent()
-
-        async def _after_create(created_run: AgentRun) -> None:
-            if resumed_task_snapshot is not None and body.resume_task_id is not None:
-                created_run.task_list = resumed_task_snapshot
+        async def _after(created: AgentRun) -> None:
+            if resumed_snap is not None:
+                created.task_list = resumed_snap
             elif body.start_new_task:
-                created_run.task_list = {
-                    "version": 1,
-                    "revision": 1,
-                    "task_id": f"task-{created_run.id}",
-                    "task_status": "active",
-                    "items": [],
-                }
-            created_run.ag_ui_run_id = protocol_run_id
-            if protocol_user_message_id is not None:
-                user_message = await db.scalar(
-                    select(AgentRunMessage).where(AgentRunMessage.run_id == created_run.id, AgentRunMessage.role == MessageRole.USER)
-                )
-                if user_message is not None:
-                    user_message.ag_ui_message_id = protocol_user_message_id
+                created.task_list = {"version": 1, "revision": 1, "task_id": f"task-{created.id}", "task_status": "active", "items": []}
+            created.ag_ui_run_id = protocol_run_id
+            if (
+                protocol_user_message_id is not None
+                and (um := await db.scalar(select(AgentRunMessage).where(AgentRunMessage.run_id == created.id, AgentRunMessage.role == MessageRole.USER)))
+                is not None
+            ):
+                um.ag_ui_message_id = protocol_user_message_id
 
         run = await spawn_supervised_run(
             db,
@@ -503,28 +314,28 @@ async def create_session_run(
             agent=run_agent,
             model=run_model,
             session_id=session_id,
-            thread_id=thread_id,
+            thread_id=session.thread_id,
             input_text=body.input_text,
             request_key=body.request_key,
             require_mcp_approval=body.require_mcp_approval,
-            agent_system_prompt=frozen_prompt,
-            agent_thinking_mode=(body.thinking_mode.value if body.thinking_mode is not None else run_agent.thinking_mode),
-            workspace_mode=run_workspace_mode,
-            mentioned_agent_ids=run_mentioned_ids,
+            agent_system_prompt=format_agent_frozen_prompt(run_agent, user_name=actor.username),
+            agent_thinking_mode=body.thinking_mode.value if body.thinking_mode is not None else run_agent.thinking_mode,
+            workspace_mode=run_ws,
+            mentioned_agent_ids=run_mentions,
             automation_id=automation_id,
             automation_approval_policy=automation_approval_policy,
-            project_id=project.id if project is not None else None,
-            project_instructions=project.instructions if project is not None else None,
-            cancel_epoch=current_cancel_epoch,
-            allow_thread_queue=allow_thread_queue,
-            initial_event_details={"submitted_task_intent": canonical_intent.to_event_dict()},
+            project_id=project.id if project else None,
+            project_instructions=project.instructions if project else None,
+            cancel_epoch=epoch,
+            allow_thread_queue=has_active,
+            initial_event_details={"submitted_task_intent": body.canonical_task_intent().to_event_dict()},
             run_settings=active_run,
             mcp_settings=mcp_settings,
             extra_skill_ids=body.skill_ids,
             artifacts=artifacts,
             context_artifact_ids=context_ids,
             filter_vision=False,
-            after_create=_after_create,
+            after_create=_after,
         )
         if project is not None:
             await touch_project_activity(db, project.id, owner_id)
@@ -537,23 +348,16 @@ async def create_session_run(
         if not commit:
             raise
         await db.rollback()
-        existing = await matching_retry(db, owner_id, session_id, body)
-        if existing is not None:
+        if (existing := await matching_retry(db, owner_id, session_id, body)) is not None:
             await db.refresh(actor)
             return existing
-        current_version = await db.scalar(select(AgentSession.version).where(AgentSession.id == session_id, AgentSession.owner_id == owner_id))
+        cur_ver = await db.scalar(select(AgentSession.version).where(AgentSession.id == session_id, AgentSession.owner_id == owner_id))
         reason = (
             SessionModelReason.VERSION
-            if body.expected_session_version is not None and current_version != body.expected_session_version
+            if body.expected_session_version is not None and cur_ver != body.expected_session_version
             else SessionSubmissionReason.SUBMISSION_CONFLICT
         )
         raise CustomException(
-            status_code=409,
-            custom_code=10005,
-            detail="会话运行提交冲突，请刷新后重试",
-            data={
-                "reason": reason,
-                "version": current_version,
-            },
+            status_code=409, custom_code=10005, detail="会话运行提交冲突，请刷新后重试", data={"reason": reason, "version": cur_ver}
         ) from None
     return run

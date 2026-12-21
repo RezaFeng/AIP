@@ -621,7 +621,7 @@ async def test_space_assistant_delegation_ad_hoc_and_ambient_restrictions(tmp_pa
                 # 3. 空间子代理禁止显式 shared 工作区
                 del_ctx = ToolContext(sessions=env.sessions, run_id=claimed.id, owner_id=2, lease_token=claimed.lease_token)
                 delegate_tool = next(s for s in del_specs if s.name == "delegate_to_agent").factory(del_ctx)
-            with pytest.raises(ModelRetry, match="不允许使用 shared"):
+            with pytest.raises(ModelRetry, match="禁止使用 shared"):
                 await invoke_tool(
                     delegate_tool,
                     del_ctx,
@@ -709,7 +709,7 @@ async def test_personal_handoff_rejects_disabled_delegation_mode(tmp_path: Path)
             handoff_ctx = ToolContext(sessions=env.sessions, run_id=run_id, owner_id=2, lease_token=lease)
             handoff_tool = specs[0].factory(handoff_ctx)
 
-        with pytest.raises(ModelRetry, match="已禁止作为协作转交目标"):
+        with pytest.raises(ModelRetry, match="不可作为转交目标"):
             await invoke_tool(
                 handoff_tool,
                 handoff_ctx,

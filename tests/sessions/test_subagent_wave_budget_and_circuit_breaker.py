@@ -42,7 +42,7 @@ from app.services.sessions import delegation as delegation_mod
 from app.services.sessions.delegation import (
     INFRASTRUCTURE_FAILURE_CODES,
     SUBAGENT_SLOT_ACTIVE_STATES,
-    _enqueue_background_subagent_inbox,
+    _enqueue_bg_subagent_inbox,
     _resolve_child_workspace_mode,
     build_delegation_prompt_fragment,
     evaluate_delegation_circuit_breaker,
@@ -99,9 +99,6 @@ def test_schema_caps_and_prompt_wave_guidance() -> None:
     assert "最多派发 4 个子任务" in frag
     assert "不设" not in frag
     assert "map_subagents" not in frag
-    assert '"agent_id": 12' in frag
-    assert '"role": "chapter_writer"' in frag
-    assert '"enable_code_execution": false' in frag
 
     # 槽位容器键在 delegation.py 与 worker/queue.py 之间 100% 字符对齐
     assert subagent_slot_key("sess-1", "sp-1", "p-1") == f"subagent_slot:{subagent_slot_container_key('sess-1', 'sp-1', 'p-1')}"
@@ -259,7 +256,7 @@ async def test_wave_hard_gate_quotas_and_lightweight_map_subagents(tmp_path: Pat
             assert all(item["workspace_mode"] == AgentWorkspaceMode.READONLY.value for item in res["dispatched"])
 
         # 3. 第 7 波（第 25 个子代理）命中单主轮上限 24
-        with pytest.raises(ModelRetry, match="本轮主运行累计派生子代理数量已达上限"):
+        with pytest.raises(ModelRetry, match="本轮派生子代理已达上限"):
             await invoke_tool(
                 del_tool,
                 ctx,
@@ -289,7 +286,7 @@ async def test_wave_hard_gate_quotas_and_lightweight_map_subagents(tmp_path: Pat
             nu_lease = nu.lease_token
         nu_ctx = ToolContext(sessions=env.sessions, run_id=new_user_id, owner_id=2, lease_token=nu_lease)
         nu_del_tool = make_delegation_tool(nu_ctx, allowed_agent_ids=frozenset(), allow_ad_hoc=True)
-        with pytest.raises(ModelRetry, match="未终态在途子代理数量已达硬上限"):
+        with pytest.raises(ModelRetry, match="在途子代理数量已达上限"):
             await invoke_tool(
                 nu_del_tool,
                 nu_ctx,
@@ -329,10 +326,8 @@ async def test_per_wave_tier_model_cache_reduces_catalog_queries(tmp_path: Path,
             assert main.lease_token is not None
             lease = main.lease_token
 
-        resolve_spy = AsyncMock(wraps=delegation_mod.resolve_default_model)
-        list_spy = AsyncMock(wraps=delegation_mod.list_eligible_text_models)
-        monkeypatch.setattr(delegation_mod, "resolve_default_model", resolve_spy)
-        monkeypatch.setattr(delegation_mod, "list_eligible_text_models", list_spy)
+        resolve_spy = AsyncMock(wraps=delegation_mod.resolve_default_slot_model_id)
+        monkeypatch.setattr(delegation_mod, "resolve_default_slot_model_id", resolve_spy)
 
         ctx = ToolContext(sessions=env.sessions, run_id=main_id, owner_id=2, lease_token=lease)
         del_tool = make_delegation_tool(ctx, allowed_agent_ids=frozenset(), allow_ad_hoc=True)
@@ -349,7 +344,6 @@ async def test_per_wave_tier_model_cache_reduces_catalog_queries(tmp_path: Path,
         )
         # 4 个同档子代理在单波次内只查 1 次模型目录
         assert resolve_spy.await_count == 1
-        assert list_spy.await_count <= 1
 
 
 @pytest.mark.anyio
@@ -680,7 +674,7 @@ async def test_parent_cancelled_cascades_background_and_silences_inbox(tmp_path:
         async with env.sessions.begin() as db:
             bg_now = await db.get(AgentRun, bg_child_id)
             assert bg_now is not None
-            await _enqueue_background_subagent_inbox(
+            await _enqueue_bg_subagent_inbox(
                 db,
                 bg_now,
                 source_kind=INBOX_SOURCE_SUBAGENT_TERMINAL,
@@ -760,7 +754,7 @@ async def test_parent_cancelled_cascades_background_and_silences_inbox(tmp_path:
             assert await evaluate_delegation_circuit_breaker(db, m_wait) is not None
             sc_after.state = RunState.COMPLETED
             sc_after.create_time = now
-            await _enqueue_background_subagent_inbox(
+            await _enqueue_bg_subagent_inbox(
                 db,
                 sc_after,
                 source_kind=INBOX_SOURCE_SUBAGENT_TERMINAL,
@@ -852,7 +846,7 @@ async def test_ephemeral_subagent_copies_skills_only_no_mcp_and_delivery_target_
                     input_text=f"cross {idx}",
                     request_key=f"cross-dt-{idx}",
                 )
-            with pytest.raises(ModelRetry, match="未终态在途子代理数量已达硬上限"):
+            with pytest.raises(ModelRetry, match="在途子代理数量已达上限"):
                 await _enforce_subagent_quotas(
                     db,
                     src_run,

@@ -26,7 +26,7 @@ from app.schemas.agent_session import (
 from app.schemas.task_list import TASK_LIFECYCLE_STATUSES, TaskLifecycleStatus
 from app.services.runtime.execution import execute_text_run
 from app.services.runtime.lifecycle import create_run
-from app.services.sessions.execution import create_session_run, matching_retry
+from app.services.sessions.execution import create_session_run
 from app.services.sessions.service import register_session_plugins
 from tests.support.models import ScriptedChatModel, ai_text
 from tests.support.v2 import v2_test_env
@@ -326,34 +326,8 @@ async def test_issue46_bidirectional_conflict_pairs_zero_side_effects_and_legacy
         assert r4.status_code == 201
         await _assert_conflict("k-res-b", {"input_text": "恢复文案B", "resume_task_id": "task-A"})
 
-        # 历史无 submitted_task_intent 旧记录保守单向兼容验证（details=None 与 details 缺少该键均属 MISSING）
+        # 历史无 submitted_task_intent 旧记录不再走 _matches_legacy_task_intent 回退
         legacy_run_id = r2.json()["id"]
-        for legacy_details in (None, {"legacy_meta": "pre-issue46"}):
-            async with env.sessions.begin() as db:
-                await db.execute(
-                    update(AgentRunEvent)
-                    .where(AgentRunEvent.run_id == legacy_run_id, AgentRunEvent.sequence == 1)
-                    .values(details=legacy_details)
-                )
-            async with env.sessions() as db:
-                matched_legacy_new = await matching_retry(
-                    db,
-                    1,
-                    session_id,
-                    SessionRunCreateIn(input_text="新开任务文案", start_new_task=True, request_key="k-new"),
-                )
-                assert matched_legacy_new is not None and matched_legacy_new.id == legacy_run_id
-                with pytest.raises(CustomException) as exc_info:
-                    await matching_retry(
-                        db,
-                        1,
-                        session_id,
-                        SessionRunCreateIn(input_text="新开任务文案", start_new_task=False, request_key="k-new"),
-                    )
-                assert exc_info.value.status_code == 409
-                assert (exc_info.value.data or {}).get("reason") == SessionSubmissionReason.REQUEST_CONFLICT
-
-        # 损坏的 submitted_task_intent 必须 fail-closed 返 409 REQUEST_CONFLICT，严禁降级到 _matches_legacy_task_intent！
         # 注意 legacy_run_id 的 run.task_list.task_id == f"task-{legacy_run_id}"，若错误降级到旧逻辑会放行 start_new_task=True。
         corrupted_details_cases: list[Any] = [
             {"submitted_task_intent": None},

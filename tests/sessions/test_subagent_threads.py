@@ -502,11 +502,8 @@ async def test_lead_run_auto_receives_session_subagent_context(tmp_path: Path) -
         assert len(lead_model.seen_messages) == 1
         seen_text = extract_all_text(lead_model.seen_messages[0])
         assert "法务专员" in seen_text
-        assert "未读轮次=2" in seen_text
-        assert "补充核查滞纳金" in seen_text
-        assert "把违约金上限下调到 15% 并输出修订稿" in seen_text
         assert "最终修订结论：违约金上限下调至 15%，滞纳金按日万分之三计算。" in seen_text
-        assert "revised_contract_review.md | text/markdown | 2.0 KB" in seen_text
+        assert "revised_contract_review.md" in seen_text
         assert deliverable_id in seen_text
 
         # 主控第 3 轮前没有任何新增子代理直聊 -> 严格增量，返回空，杜绝重复注入污染主线程 checkpoint

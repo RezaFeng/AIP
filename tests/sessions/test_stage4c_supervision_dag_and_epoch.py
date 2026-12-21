@@ -31,7 +31,6 @@ from app.services.runtime.lifecycle import (
 )
 from app.services.runtime.recovery import recover_orphaned_run
 from app.services.sessions.delegation import (
-    TASK_RELATION_MATRIX,
     reconcile_pending_delegations,
     register_delegation_plugins,
     register_wait_dependencies,
@@ -89,12 +88,7 @@ async def _mk_session_run(
 
 
 def test_stage4c_six_mode_task_relation_matrix_and_dag_cycle_rejection() -> None:
-    """六种协作模式矩阵完整声明所有者、预算来源、取消范围、唤醒条件与成果可见人；DAG 依赖拒绝自环与多跳环。"""
-    expected_modes = {"sync_delegation", "async_subagent", "map", "dag_multi_wait", "handoff", "fork"}
-    assert set(TASK_RELATION_MATRIX) == expected_modes
-    required_fields = {"owner", "budget_source", "cancel_scope", "wakeup_condition", "result_visibility"}
-    for mode, spec in TASK_RELATION_MATRIX.items():
-        assert required_fields <= set(spec), f"{mode} 缺少必需字段"
+    """DAG 依赖拒绝自环与多跳环。"""
 
     # 合法菱形 DAG 放行
     diamond = {"A": ["B", "C"], "B": ["D"], "C": ["D"]}

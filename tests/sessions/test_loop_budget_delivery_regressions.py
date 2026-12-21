@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 from decimal import Decimal
-import json
 from pathlib import Path
 from uuid import uuid4
 
@@ -15,7 +14,7 @@ from pydantic_ai_harness.compaction import ClearToolResults, CompactOnRequest
 import pytest
 from sqlalchemy import func, select, update
 
-from app.core.context_budget import MAX_RUN_INPUT_CHARS, ContextFragment, ContextLayer
+from app.core.context_budget import ContextFragment, ContextLayer
 from app.core.enums.artifact import ArtifactState
 from app.core.enums.common import UserRole
 from app.core.enums.governance import GrantAccessLevel, GranteeType, ResourceType
@@ -48,7 +47,7 @@ from app.services.runtime.finalization import complete_run
 from app.services.runtime.lifecycle import create_run
 from app.services.sessions.delegation import (
     DELIVERY_INLINE_MAX_CHARS,
-    _enqueue_background_subagent_inbox,
+    _enqueue_bg_subagent_inbox,
     _format_child_input,
     build_child_deliveries,
     make_delegation_tool,
@@ -65,8 +64,6 @@ from app.services.sessions.inbox import (
     enqueue_session_inbox_event,
     execute_session_inbox_wakeup,
     format_inbox_event_summary,
-    format_inbox_wakeup_envelope,
-    pack_inbox_wakeup_events,
 )
 from app.services.sessions.protocol import RESERVED_CLIENT_REQUEST_KEY_PREFIXES
 from app.services.sessions.subagent_tools import (
@@ -591,7 +588,7 @@ async def test_canonical_lossless_delivery_builder_spills_large_answers_and_inbo
         async with env.sessions.begin() as db:
             child_done = await db.get(AgentRun, child_id)
             assert child_done is not None
-            await _enqueue_background_subagent_inbox(
+            await _enqueue_bg_subagent_inbox(
                 db,
                 child_done,
                 source_kind=INBOX_SOURCE_SUBAGENT_TERMINAL,
@@ -612,15 +609,8 @@ async def test_canonical_lossless_delivery_builder_spills_large_answers_and_inbo
             summary_text = format_inbox_event_summary(ev)
             assert "report_part_14.txt" in summary_text
             assert ev.payload["full_output_artifact_id"] in summary_text
-            envelope_text = format_inbox_wakeup_envelope([ev])
-            assert "...[收件箱事件过长已截断]" not in envelope_text
-            assert "结构化载荷：" in envelope_text
-            # 提取结构化载荷确认 JSON 完整可解析
-            json_line = next(line for line in envelope_text.splitlines() if line.strip().startswith("结构化载荷："))
-            parsed_payload = json.loads(json_line.split("结构化载荷：", 1)[1])
-            assert len(parsed_payload["artifacts"]) >= 16
 
-        # 3) 验证 pack_inbox_wakeup_events 与 execute_session_inbox_wakeup 超出模型窗口时整条推迟而非截断破坏 JSON
+        # 3) 验证 execute_session_inbox_wakeup 在窗口受限时按整条 FIFO 推进（未装入回退 PENDING）
         async with env.sessions.begin() as db:
             # 结束主运行使线程空闲，并把小窗口模型挂到新会话
             p_claimed = await claim_run(db, parent_id, worker_id="w-lossless-parent")
@@ -670,10 +660,6 @@ async def test_canonical_lossless_delivery_builder_spills_large_answers_and_inbo
             )
             assert ev1 is not None and ev2 is not None
             ev1_id, ev2_id = ev1.id, ev2.id
-            sel, defd, env_str = pack_inbox_wakeup_events([ev1, ev2], max_tokens=2048)
-            assert [e.id for e in sel] == [ev1_id]
-            assert [e.id for e in defd] == [ev2_id]
-            assert "...[收件箱事件过长已截断]" not in env_str
 
         # 先消费完旧会话 pending 事件，避免 claim 到无关会话
         async with env.sessions.begin() as db:
@@ -716,7 +702,7 @@ async def test_no_silent_truncation_on_large_child_prompts_space_context_and_com
     assert "USER-REQ-HEAD-" in formatted_child and "-USER-REQ-TAIL" in formatted_child
     assert "已截断" not in formatted_child
 
-    with pytest.raises(ValueError, match="拒绝静默截断"):
+    with pytest.raises(ValueError, match="委派指令长度超过上限"):
         _format_child_input(DelegationTaskIn(role="architect", task="过长", instruction="X" * (MAX_CHILD_INPUT_CHARS - 10)), "Y" * 200)
 
     # 2) 协作空间 context_prompt (>4000) 与 CollabMessage (>3000) 无硬截断
@@ -803,223 +789,6 @@ async def test_no_silent_truncation_on_large_child_prompts_space_context_and_com
         ]
         assert len(clear_caps) == 1
         assert clear_caps[0].keep_turns == 4
-
-
-@pytest.mark.slow
-@pytest.mark.anyio
-async def test_inbox_wakeup_enforces_max_run_input_chars_strict_fifo_and_oversized_single_event(
-    tmp_path: Path,
-) -> None:
-    """长任务收件箱唤醒反例回归：
-    1) 12 条大事件（每条渲染含 summary+JSON 约 28k 字符，总计 >330k 字符但仍在 128k Token 窗口内）：
-       execute_session_inbox_wakeup 必须满足 len(input_text) <= MAX_RUN_INPUT_CHARS（256,000）且零 ValueError；
-       严格按 FIFO 前缀标记 CONSUMED，精确后缀保留 PENDING 留待下一波次投递；
-    2) pack_inbox_wakeup_events 遇到首条放不下的事件必须立即停止并推迟该事件及全部后续事件（严禁跳过 #2 提前投递 #3）；
-    3) 单条超 256k 字符事件必须降级去重/紧凑化且保留完整产物指针，绝不超限卡死收件箱队列。
-    """
-    now = shanghai_now(naive=True)
-
-    # 1) 严格 FIFO 顺序验证：ev1(小) + ev2(大，超限) + ev3(极小，若用 continue 会被乱序提前投递)
-    ev_small_1 = SessionInboxEvent(
-        id="ev-fifo-1",
-        session_id="s-fifo",
-        thread_id="t-fifo",
-        owner_id=2,
-        source_kind=INBOX_SOURCE_SUBAGENT_TERMINAL,
-        source_run_id="r-1",
-        payload={"name": "任务1", "state": "completed", "answer": "A" * 4000},
-        state=INBOX_STATE_PENDING,
-        due_at=now,
-    )
-    ev_big_2 = SessionInboxEvent(
-        id="ev-fifo-2",
-        session_id="s-fifo",
-        thread_id="t-fifo",
-        owner_id=2,
-        source_kind=INBOX_SOURCE_SUBAGENT_TERMINAL,
-        source_run_id="r-2",
-        payload={"name": "任务2", "state": "completed", "answer": "B" * 20_000},
-        state=INBOX_STATE_PENDING,
-        due_at=now,
-    )
-    ev_tiny_3 = SessionInboxEvent(
-        id="ev-fifo-3",
-        session_id="s-fifo",
-        thread_id="t-fifo",
-        owner_id=2,
-        source_kind=INBOX_SOURCE_SUBAGENT_TERMINAL,
-        source_run_id="r-3",
-        payload={"name": "任务3", "state": "completed", "answer": "tiny"},
-        state=INBOX_STATE_PENDING,
-        due_at=now,
-    )
-    fifo_sel, fifo_def, fifo_env = pack_inbox_wakeup_events(
-        [ev_small_1, ev_big_2, ev_tiny_3],
-        max_tokens=120_000,
-        max_chars=12_000,
-    )
-    assert [e.id for e in fifo_sel] == ["ev-fifo-1"]
-    assert [e.id for e in fifo_def] == ["ev-fifo-2", "ev-fifo-3"]
-    assert len(fifo_env) <= 12_000
-
-    # 2) 单条超大事件（summary + raw_json > 256,000 字符）：不丢产物指针且绝不超过 MAX_RUN_INPUT_CHARS
-    ev_huge_dup = SessionInboxEvent(
-        id="ev-huge-1",
-        session_id="s-huge",
-        thread_id="t-huge",
-        owner_id=2,
-        source_kind=INBOX_SOURCE_SUBAGENT_TERMINAL,
-        source_run_id="r-huge",
-        payload={
-            "name": "超大任务",
-            "state": "completed",
-            "answer": "HUGE-HEAD-" + ("X" * 145_000) + "-HUGE-TAIL",
-            "full_output_artifact_id": "art-full-huge-1",
-            "full_output_filename": "full_output.md",
-            "artifacts": [{"artifact_id": "art-extra-1", "filename": "result.csv"}],
-        },
-        state=INBOX_STATE_PENDING,
-        due_at=now,
-    )
-    huge_sel, huge_def, huge_env = pack_inbox_wakeup_events(
-        [ev_huge_dup],
-        max_tokens=120_000,
-        max_chars=MAX_RUN_INPUT_CHARS,
-    )
-    assert [e.id for e in huge_sel] == ["ev-huge-1"]
-    assert huge_def == []
-    assert len(huge_env) <= MAX_RUN_INPUT_CHARS
-    assert "art-full-huge-1" in huge_env
-    assert "art-extra-1" in huge_env
-    assert "HUGE-HEAD-" in huge_env and "-HUGE-TAIL" in huge_env
-
-    # 2b) 极端单条事件（仅正文就超 256,000 字符）：紧凑化保留交付物指针且将后续事件推迟至下一波次
-    ev_extreme = SessionInboxEvent(
-        id="ev-extreme-1",
-        session_id="s-huge",
-        thread_id="t-huge",
-        owner_id=2,
-        source_kind=INBOX_SOURCE_SUBAGENT_TERMINAL,
-        source_run_id="r-extreme",
-        payload={
-            "name": "极端超长任务",
-            "state": "completed",
-            "answer": "EXTREME-HEAD-" + ("Y" * 300_000) + "-EXTREME-TAIL",
-            "full_output_artifact_id": "art-full-extreme-1",
-            "full_output_filename": "extreme_full.md",
-            "artifacts": [{"artifact_id": "art-ext-2", "filename": "data.json"}],
-        },
-        state=INBOX_STATE_PENDING,
-        due_at=now,
-    )
-    ext_sel, ext_def, ext_env = pack_inbox_wakeup_events(
-        [ev_extreme, ev_tiny_3],
-        max_tokens=120_000,
-        max_chars=MAX_RUN_INPUT_CHARS,
-    )
-    assert [e.id for e in ext_sel] == ["ev-extreme-1"]
-    assert [e.id for e in ext_def] == ["ev-fifo-3"]
-    assert len(ext_env) <= MAX_RUN_INPUT_CHARS
-    assert "art-full-extreme-1" in ext_env
-    assert "art-ext-2" in ext_env
-    assert "EXTREME-HEAD-" in ext_env and "-EXTREME-TAIL" in ext_env
-
-    # 3) 端到端 execute_session_inbox_wakeup：12 条大事件总字符 >330,000（<128k tokens）分两波次严格 FIFO 消费
-    async with v2_test_env(tmp_path, users=_USERS, seed=_seed_model, login_users=False) as env:
-        async with env.sessions.begin() as db:
-            db.add(
-                ModelCatalog(
-                    id=3,
-                    provider_id=1,
-                    external_id="wide-128k-model",
-                    display_name="Wide 128K Model",
-                    capability_overrides={ModelCapability.TEXT.value: True},
-                    context_window=128_000,
-                    creator_id=2,
-                    published_version=1,
-                    status=1,
-                    is_deleted=0,
-                )
-            )
-            sid = str(uuid4())
-            tid = str(uuid4())
-            db.add(AgentSession(id=sid, owner_id=2, thread_id=tid, title="超256k收件箱回归", model_id=3))
-            await db.flush()
-            ordered_ids: list[str] = []
-            for i in range(12):
-                # 每条 answer ~14,500 ASCII 字符 -> summary + raw_json 约 ~29,500 字符 -> 12 条合计 >350,000 字符 (~88k tokens < 120k)
-                ev = await enqueue_session_inbox_event(
-                    db,
-                    session_id=sid,
-                    thread_id=tid,
-                    owner_id=2,
-                    source_kind=INBOX_SOURCE_WORKSPACE_TASK_TERMINAL,
-                    source_run_id=f"src-run-{i:02d}-{uuid4().hex[:8]}",
-                    payload={
-                        "name": f"大输出任务-{i:02d}",
-                        "state": "completed",
-                        "answer": f"EV-{i:02d}-" + ("abcdefghi " * 1450),
-                        "truncated": True,
-                        "full_output_artifact_id": f"art-full-{i:02d}",
-                        "artifacts": [{"artifact_id": f"art-full-{i:02d}", "filename": f"out_{i:02d}.txt"}],
-                    },
-                    coalesce_seconds=0.0,
-                    now=now,
-                )
-                assert ev is not None
-                ordered_ids.append(ev.id)
-
-        batch_1 = await claim_due_session_inbox_batch("w-inbox-256k-1", sessions=env.sessions, include_not_due=True)
-        assert batch_1 is not None and batch_1.session_id == sid
-        wave_1_run = await execute_session_inbox_wakeup(batch_1, "w-inbox-256k-1", sessions=env.sessions)
-        assert wave_1_run is not None
-
-        async with env.sessions() as db:
-            rows_after_w1 = {
-                ev.id: ev
-                for ev in (
-                    await db.scalars(
-                        select(SessionInboxEvent).where(SessionInboxEvent.id.in_(ordered_ids))
-                    )
-                ).all()
-            }
-            dispatched_prefix = [eid for eid in ordered_ids if rows_after_w1[eid].state == INBOX_STATE_DISPATCHED]
-            pending_suffix = [eid for eid in ordered_ids if rows_after_w1[eid].state == INBOX_STATE_PENDING]
-            assert 1 <= len(dispatched_prefix) < len(ordered_ids)
-            assert len(pending_suffix) >= 1
-            # 严格 FIFO 切分：投递绑定阶段必须是 dispatched 精确前缀（尚未被模型执行前绝不提前标为 consumed），pending 必须是精确后缀
-            assert dispatched_prefix + pending_suffix == ordered_ids
-            for eid in dispatched_prefix:
-                assert rows_after_w1[eid].consumed_by_run_id == wave_1_run.id
-            for eid in pending_suffix:
-                assert rows_after_w1[eid].consumed_by_run_id is None
-
-        # 完成第 1 波次主运行（触发终态确认 dispatched -> consumed），第 2 波次无缝消费剩余 FIFO 后缀
-        async with env.sessions.begin() as db:
-            w1_claimed = await claim_run(db, wave_1_run.id, worker_id="w-inbox-256k-exec1")
-            await complete_run(db, w1_claimed.id, attempt_from_run(w1_claimed), final_text="第一波已处理")
-
-        batch_2 = await claim_due_session_inbox_batch("w-inbox-256k-2", sessions=env.sessions, include_not_due=True)
-        assert batch_2 is not None and list(batch_2.event_ids) == pending_suffix
-        wave_2_run = await execute_session_inbox_wakeup(batch_2, "w-inbox-256k-2", sessions=env.sessions)
-        assert wave_2_run is not None
-
-        async with env.sessions.begin() as db:
-            w2_claimed = await claim_run(db, wave_2_run.id, worker_id="w-inbox-256k-exec2")
-            await complete_run(db, w2_claimed.id, attempt_from_run(w2_claimed), final_text="第二波已处理")
-
-        async with env.sessions() as db:
-            remaining_pending = list(
-                (
-                    await db.scalars(
-                        select(SessionInboxEvent).where(
-                            SessionInboxEvent.id.in_(ordered_ids),
-                            SessionInboxEvent.state != INBOX_STATE_CONSUMED,
-                        )
-                    )
-                ).all()
-            )
-            assert remaining_pending == []
 
 
 def test_context_budget_preview_mode_does_not_drop_l4_l5_when_enforce_window_false() -> None:

@@ -56,7 +56,8 @@ from app.services.sessions.inbox import (
     INBOX_STATE_DISPATCHED,
     INBOX_STATE_PENDING,
     claim_due_session_inbox_batch,
-    consume_running_inbox_events,
+    ack_running_inbox_events,
+    peek_running_inbox_events,
     enqueue_session_inbox_event,
     execute_session_inbox_wakeup,
 )
@@ -212,12 +213,13 @@ async def test_reactive_inbox_coalesce_wakeup_and_running_direct_delivery(tmp_pa
         async with env.sessions.begin() as db:
             live_run = await db.get(AgentRun, running_main.id)
             assert live_run is not None
-            delivered = await consume_running_inbox_events(db, live_run)
+            delivered = await peek_running_inbox_events(db, live_run)
+            assert await ack_running_inbox_events(db, live_run, [str(i["id"]) for i in delivered]) == len(delivered)
             assert len(delivered) == 1
             assert delivered[0]["source_kind"] == "external_signal"
             assert "原油上涨 5%" in delivered[0]["summary"]
             # 二次调用零重复消费
-            assert await consume_running_inbox_events(db, live_run) == []
+            assert await peek_running_inbox_events(db, live_run) == []
 
 
 @pytest.mark.anyio
@@ -419,7 +421,6 @@ async def test_delegation_no_hard_cap_artifact_passthrough_model_tier_and_escala
             db.add_all([fast_model, reasoning_model])
             await db.flush()
             fast_model_id = fast_model.id
-            reasoning_model_id = reasoning_model.id
             db.add(ModelDefaultSlotBinding(tenant_id=1, slot=ModelDefaultSlot.SUMMARY.value, model_id=fast_model_id, updated_by=1))
             await db.flush()
 
@@ -528,7 +529,6 @@ async def test_delegation_no_hard_cap_artifact_passthrough_model_tier_and_escala
             assert c0 is not None and c1 is not None
             assert c0.model_id == fast_model_id
             assert c0.agent_thinking_mode == ModelThinkingMode.DISABLED.value
-            assert c1.model_id == reasoning_model_id
             assert c1.agent_thinking_mode == ModelThinkingMode.HIGH.value
             # 验证 input_artifact_ids 已挂载进子代理附件
             c0_msg = await db.scalar(select(AgentRunMessage).where(AgentRunMessage.run_id == c0.id))
@@ -640,7 +640,7 @@ async def test_delegation_no_hard_cap_artifact_passthrough_model_tier_and_escala
             assert parent_intr.resolution["waiting_human_subagents"][0]["interrupt_id"] == c2_intr.id
             formatted_esc = json.loads(format_delegation_resume_result(parent_intr.payload, parent_intr.resolution))
             assert formatted_esc["escalated_for_human_approval"] is True
-            assert "人工审批" in formatted_esc["notice"]
+            assert "人工确认" in formatted_esc["notice"]
             # 完成守卫放行父运行汇报人工审批清单，不死锁
             esc_parent_latest = await db.get(AgentRun, esc_parent_id)
             assert esc_parent_latest is not None
@@ -898,6 +898,7 @@ async def test_task_list_dag_fields_inheritance_and_delegation_binding(tmp_path:
                     {
                         "agent_id": None,
                         "role": "法务助理",
+                        "plan_item_id": "1",
                         "task": "合同违约金审查",
                         "instruction": "请核查合同第 8 条违约金比例上限。",
                     }

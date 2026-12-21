@@ -281,7 +281,7 @@ async def test_rewind_guards_busy_and_archived_and_restores_fork_seed_checkpoint
             claimed_run=claimed_queued,
         )
 
-        # 从 run1 步骤分叉出新会话
+        # 步骤分叉已退役，返回 410 Gone
         steps = await client.get(f"/api/v2/runs/{run1_id}/steps", headers=h1)
         assert steps.status_code == 200
         forkable = [s for s in steps.json()["steps"] if s["forkable"]]
@@ -290,22 +290,7 @@ async def test_rewind_guards_busy_and_archived_and_restores_fork_seed_checkpoint
             f"/api/v2/runs/{run1_id}/steps/{forkable[-1]['id']}/fork",
             headers={**h1, "Idempotency-Key": str(uuid4())},
         )
-        assert fork_resp.status_code == 201, fork_resp.text
-        fork_sid = fork_resp.json()["id"]
-
-        async with env.sessions() as db:
-            fork_sess = await db.get(AgentSession, fork_sid)
-            assert fork_sess is not None and fork_sess.committed_checkpoint_id is not None
-            seed_cp = fork_sess.committed_checkpoint_id
-
-        # 分叉子会话内不能回退来源会话的 run_id -> 404
-        assert (await client.post(f"/api/v2/sessions/{fork_sid}/rewind", headers=h1, json={"before_run_id": run1_id})).status_code == 404
-
-        # 在分叉子会话跑完一轮再回退，应恢复至 seed_cp
-        fork_run_id = await _submit_and_run(client, env.sessions, h1, fork_sid, "分支新提问", "分支新回答")
-        fork_rw = await client.post(f"/api/v2/sessions/{fork_sid}/rewind", headers=h1, json={"before_run_id": fork_run_id})
-        assert fork_rw.status_code == 200, fork_rw.text
-        assert fork_rw.json()["restored_checkpoint_id"] == seed_cp
+        assert fork_resp.status_code == 410, fork_resp.text
 
         # 归档会话禁止回退 -> 409
         sess_detail = await client.get(f"/api/v2/sessions/{sid}", headers=h1)

@@ -23,12 +23,7 @@ from app.models.run import AgentRun
 from app.models.session import AgentSession
 from app.schemas.task_list import (
     TaskListSnapshotOut,
-    get_session_task_record,
-    merge_session_task_ledger,
-    normalize_session_task_ledger,
     prepare_inherited_task_list,
-    prepare_resumed_task_list,
-    rebuild_session_task_ledger_from_runs,
     reconcile_task_list_for_terminal_state,
     summarize_task_list_progress,
 )
@@ -37,7 +32,6 @@ from app.services.runtime.execution import execute_text_run
 from app.services.runtime.finalization import complete_run
 from app.services.runtime.lifecycle import acknowledge_cancel, attempt_from_run, create_run
 from app.services.sessions.delegation import (
-    _match_parent_task_item_index,
     make_delegation_tool,
     on_delegation_run_state_changed,
     register_delegation_plugins,
@@ -103,92 +97,6 @@ def test_task01_cancel_vs_skip_reconciliation_and_progress_summary() -> None:
     assert dto.task_id == "task-mixed"
     assert dto.task_status == "active"
     assert dto.items[3].status == TaskItemStatus.CANCELLED
-
-
-def test_task01_v2_ledger_v1_compat_and_rebuild_from_runs() -> None:
-    """验证 v2 多目标档案结构、v1 账本平滑读取兼容、全部完成不继承、以及从 AgentRun.task_list 确定性重建。"""
-    # 1. v1 兼容读取（含未完成项）
-    v1_active = {
-        "version": 1,
-        "revision": 3,
-        "objective": "旧版 v1 调研目标",
-        "items": [
-            {"id": "1", "title": "采集数据", "status": "completed"},
-            {"id": "2", "title": "输出结论", "status": "pending"},
-        ],
-    }
-    normalized = normalize_session_task_ledger(v1_active)
-    assert normalized is not None
-    assert normalized["version"] == 2
-    assert normalized["active_task_id"] == "legacy-task-1"
-    assert normalized["tasks"]["legacy-task-1"]["status"] == "active"
-    assert normalized["objective"] == "旧版 v1 调研目标"
-
-    # 2. 全部完成的任务（即使含 objective）进入 completed 且清空 active_task_id，不自动继承到新任务
-    done_snap = {
-        "version": 1,
-        "revision": 4,
-        "task_id": "task-done",
-        "objective": "已完成的历史目标",
-        "items": [
-            {"id": "1", "title": "步骤1", "status": "completed"},
-            {"id": "2", "title": "步骤2", "status": "skipped"},
-        ],
-    }
-    ledger_after_done = merge_session_task_ledger(None, done_snap, run_state=RunState.COMPLETED, run_id="run-1")
-    assert ledger_after_done is not None
-    assert ledger_after_done["version"] == 2
-    assert ledger_after_done["active_task_id"] is None
-    assert ledger_after_done["tasks"]["task-done"]["status"] == "completed"
-    assert "objective" not in ledger_after_done
-    assert prepare_inherited_task_list(ledger_after_done, RunState.COMPLETED) is None
-    assert prepare_inherited_task_list(done_snap, RunState.COMPLETED) is None
-
-    # 3. 从按时间正序的 AgentRun.task_list 重建 v2 多目标档案
-    run1_snap = {
-        "version": 1,
-        "revision": 2,
-        "task_id": "task-A",
-        "task_status": "cancelled",
-        "objective": "目标 A",
-        "constraints": ["约束 A1"],
-        "items": [
-            {"id": "a1", "title": "A步骤1", "status": "completed"},
-            {"id": "a2", "title": "A步骤2", "status": "cancelled"},
-        ],
-    }
-    run2_snap = {
-        "version": 1,
-        "revision": 1,
-        "task_id": "task-B",
-        "task_status": "active",
-        "objective": "目标 B",
-        "items": [
-            {"id": "b1", "title": "B步骤1", "status": "in_progress"},
-        ],
-    }
-    rebuilt = rebuild_session_task_ledger_from_runs(
-        [
-            ("run-1", run1_snap, RunState.CANCELLED),
-            ("run-2", run2_snap, RunState.RUNNING),
-        ]
-    )
-    assert rebuilt is not None
-    assert rebuilt["version"] == 2
-    assert rebuilt["active_task_id"] == "task-B"
-    assert set(rebuilt["tasks"].keys()) == {"task-A", "task-B"}
-    assert rebuilt["tasks"]["task-A"]["status"] == "cancelled"
-    assert rebuilt["tasks"]["task-B"]["status"] == "active"
-
-    archived_a = get_session_task_record(rebuilt, "task-A")
-    assert archived_a is not None
-    resumed_a = prepare_resumed_task_list(archived_a)
-    assert resumed_a is not None
-    assert resumed_a["task_id"] == "task-A"
-    assert resumed_a["task_status"] == "active"
-    assert resumed_a["objective"] == "目标 A"
-    assert resumed_a["constraints"] == ["约束 A1"]
-    assert [it["status"] for it in resumed_a["items"]] == ["completed", "in_progress"]
 
 
 @pytest.mark.anyio
@@ -566,37 +474,6 @@ async def test_task01_update_task_context_tool_resume_and_start_new_task(tmp_pat
                 assert run_after.task_list["task_id"] != "task-alpha"
                 assert run_after.task_list["objective"] == "起草 Q4 市场预算方案"
                 assert run_after.task_list["items"] == []
-
-
-def test_task02_no_substring_fuzzy_matching_and_duplicate_title_guard() -> None:
-    """TASK-02 复现与验证：删除子串模糊匹配与唯一 in_progress 猜测，仅允许精确 plan_item_id 或无歧义唯一完整标题匹配。"""
-    items_east_first = [
-        {"id": "step-east", "title": "核对华东合同", "status": "in_progress"},
-        {"id": "step-south", "title": "核对华南合同", "status": "pending"},
-    ]
-    items_south_first = [
-        {"id": "step-south", "title": "核对华南合同", "status": "pending"},
-        {"id": "step-east", "title": "核对华东合同", "status": "in_progress"},
-    ]
-
-    # 即使存在唯一 in_progress，子串「核对」也不得误绑定
-    assert _match_parent_task_item_index(items_east_first, title_hint="核对") is None
-    assert _match_parent_task_item_index(items_south_first, title_hint="核对") is None
-
-    # 显式 plan_item_id 精确命中
-    assert _match_parent_task_item_index(items_east_first, plan_item_id="step-south", title_hint="核对") == 1
-    assert _match_parent_task_item_index(items_south_first, plan_item_id="step-south", title_hint="核对") == 0
-
-    # 显式传入不存在的 plan_item_id 时，绝不回退到 title_hint
-    assert _match_parent_task_item_index(items_east_first, plan_item_id="nonexistent", title_hint="核对华东合同") is None
-
-    # 重复标题无 plan_item_id 时因歧义返回 None；传入 plan_item_id 时精确命中目标项
-    dup_items = [
-        {"id": "dup-1", "title": "核对合同", "status": "in_progress"},
-        {"id": "dup-2", "title": "核对合同", "status": "pending"},
-    ]
-    assert _match_parent_task_item_index(dup_items, title_hint="核对合同") is None
-    assert _match_parent_task_item_index(dup_items, plan_item_id="dup-2", title_hint="核对合同") == 1
 
 
 @pytest.mark.anyio

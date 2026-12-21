@@ -46,7 +46,8 @@ from app.services.sessions.inbox import (
     INBOX_STATE_EXPIRED,
     INBOX_STATE_PENDING,
     claim_due_session_inbox_batch,
-    consume_running_inbox_events,
+    ack_running_inbox_events,
+    peek_running_inbox_events,
     enqueue_session_inbox_event,
     execute_session_inbox_wakeup,
 )
@@ -786,7 +787,8 @@ async def test_cancelled_subagent_and_tombstone_silenced_and_new_user_turn_clear
                 await db.flush()
 
                 claimed_new = await claim_run(db, new_run_id)
-                delivered = await consume_running_inbox_events(db, claimed_new)
+                delivered = await peek_running_inbox_events(db, claimed_new)
+                await ack_running_inbox_events(db, claimed_new, [str(i["id"]) for i in delivered])
                 assert [item["source_run_id"] for item in delivered] == ["fresh-post-cancel"]
                 await db.refresh(stale_ev3)
                 assert stale_ev3.state == INBOX_STATE_EXPIRED

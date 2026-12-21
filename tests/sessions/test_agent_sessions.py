@@ -139,18 +139,4 @@ async def test_session_lifecycle_messages_step_fork_and_grants(tmp_path: Path):
             f"/api/v2/runs/{run1_id}/steps/{step_id}/fork",
             headers={**h1, "Idempotency-Key": fork_key},
         )
-        assert fork1.status_code == 201, fork1.text
-        fork2 = await client.post(
-            f"/api/v2/runs/{run1_id}/steps/{step_id}/fork",
-            headers={**h1, "Idempotency-Key": fork_key},
-        )
-        assert fork2.status_code == 200
-        assert fork2.json()["id"] == fork1.json()["id"]
-
-        # 软删除分叉会话
-        fork_del = await client.post(
-            f"/api/v2/sessions/{fork1.json()['id']}/delete",
-            headers={**h1, "If-Match": fork1.headers["etag"]},
-        )
-        assert fork_del.status_code == 204
-        assert (await client.get(f"/api/v2/sessions/{fork1.json()['id']}", headers=h1)).status_code == 404
+        assert fork1.status_code == 410, fork1.text
