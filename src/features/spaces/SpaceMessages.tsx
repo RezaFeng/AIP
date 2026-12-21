@@ -308,8 +308,8 @@ export const SpaceHumanMessage = memo(function SpaceHumanMessage({
       >
         {attachments.length > 0 &&
           (isSelf ? (
-            <div className="flex max-w-full justify-end">
-              <FileChips files={attachments} />
+            <div className="flex w-full max-w-full justify-end">
+              <FileChips files={attachments} align="end" />
             </div>
           ) : (
             <FileChips files={attachments} />

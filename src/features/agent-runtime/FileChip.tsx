@@ -8,8 +8,8 @@ import { formatBytes } from '@/utils/format';
 import { useChatActions } from './chatContext';
 import { useFilePrefetchHandlers } from './filePreviewPrefetch';
 
-/** 消息中的文件：点击预览，悬停显示预览与下载。 */
-function FileChip({ file }: { file: FileRef }) {
+/** 消息中的文件：点击预览，悬停或聚焦时浮层显示预览与下载，常态不挤占文件名宽度。 */
+function FileChip({ file, className }: { file: FileRef; className?: string }) {
   const { previewFile, downloadFile } = useChatActions();
   const prefetchHandlers = useFilePrefetchHandlers(file);
   const { label, color } = fileType(file.filename);
@@ -41,10 +41,11 @@ function FileChip({ file }: { file: FileRef }) {
         }
       }}
       className={cn(
-        'group flex min-w-[200px] max-w-[280px] items-center gap-3 rounded-lg border border-border bg-card px-3 py-2 text-left transition-colors outline-none',
+        'group relative flex min-w-0 items-center gap-3 overflow-hidden rounded-lg border border-border bg-card px-3 py-2 text-left transition-colors outline-none',
         file.available
           ? 'cursor-pointer hover:border-[var(--nw-primary-border)] hover:bg-[var(--nw-primary-subtle)]/35 focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50'
           : 'cursor-not-allowed opacity-60',
+        className,
       )}
     >
       <span
@@ -63,7 +64,7 @@ function FileChip({ file }: { file: FileRef }) {
       </div>
       {file.available && (
         <span
-          className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100"
+          className="pointer-events-none absolute top-1/2 right-2 flex -translate-y-1/2 items-center gap-0.5 rounded-md border border-border bg-card/95 p-0.5 opacity-0 shadow-xs backdrop-blur-xs transition-opacity group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100"
           onClick={(e) => e.stopPropagation()}
         >
           <Tooltip>
@@ -104,12 +105,45 @@ function FileChip({ file }: { file: FileRef }) {
   );
 }
 
-export function FileChips({ files }: { files: FileRef[] }) {
+export function FileChips({
+  files,
+  align = 'start',
+}: {
+  files: FileRef[];
+  align?: 'start' | 'end';
+}) {
   if (!files.length) return null;
+
+  if (align === 'end') {
+    return (
+      <div className="flex flex-wrap justify-end gap-2">
+        {files.map((file) => (
+          <FileChip
+            key={file.artifact_id}
+            file={file}
+            className={
+              files.length === 1
+                ? 'w-full max-w-[340px] min-w-[200px]'
+                : 'max-w-[320px] min-w-[200px] flex-[1_1_210px]'
+            }
+          />
+        ))}
+      </div>
+    );
+  }
+
+  if (files.length === 1) {
+    return (
+      <div className="flex w-full">
+        <FileChip file={files[0]} className="w-full max-w-[360px]" />
+      </div>
+    );
+  }
+
   return (
-    <div className="flex flex-wrap gap-2">
+    <div className="grid w-full grid-cols-[repeat(auto-fill,minmax(min(100%,210px),1fr))] gap-2">
       {files.map((file) => (
-        <FileChip key={file.artifact_id} file={file} />
+        <FileChip key={file.artifact_id} file={file} className="w-full" />
       ))}
     </div>
   );
