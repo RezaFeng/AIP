@@ -30,7 +30,7 @@ from app.services.memory.hooks import (
     load_run_message_sources,
     load_run_steering_sources,
 )
-from app.services.memory.index_pg import MemoryIndexDeps, SqliteLexicalMemoryIndex
+from app.services.memory.index_pg import MemoryIndexDeps, build_same_database_memory_index
 from app.services.memory.protocols import (
     EmbeddingBatch,
     ExtractionSourceBatch,
@@ -215,7 +215,7 @@ async def memory_test_env(
         resolver = StubResolver(extractor=extractor, embedder=embedder)
         deps = MemoryDeps(
             sessions=env.sessions,
-            index=SqliteLexicalMemoryIndex(MemoryIndexDeps(sessions=env.sessions)),
+            index=build_same_database_memory_index(MemoryIndexDeps(sessions=env.sessions), dialect_name="sqlite"),
             model_resolver=resolver,
             settings=settings or MemoryRuntimeSettings(query_timeout_seconds=5.0),
         )

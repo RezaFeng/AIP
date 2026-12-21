@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""多租户五维记忆域 ORM 模型（5 张严格租户隔离表：范围、条目、证据、任务、检索投影）。"""
+"""多租户五维记忆域 ORM 模型（4 张严格租户隔离表：范围、条目、证据、任务）。"""
 
 from datetime import datetime
 import json
@@ -19,6 +19,7 @@ from app.core.enums.memory import (
 from app.models.base import CustomBaseModel, ShanghaiDateTime
 
 _ACTIVE_JOB_WHERE = text("state IN ('pending', 'claimed')")
+_HNSW_VECTOR_DIMS: tuple[int, ...] = (768, 1024, 1536)
 
 
 class PgVectorType(UserDefinedType):
@@ -119,7 +120,28 @@ class MemoryItem(CustomBaseModel):
             sqlite_where=text("state = 'active' AND pref_key IS NOT NULL"),
             postgresql_where=text("state = 'active' AND pref_key IS NOT NULL"),
         ),
-        {"comment": "记忆条目表（生效条目原位递增版本，待审建议为带目标与预期版本的独立行）"},
+        Index(
+            "ix_yp_memory_item_trgm",
+            "search_text",
+            postgresql_using="gin",
+            postgresql_ops={"search_text": "gin_trgm_ops"},
+        ).ddl_if(dialect="postgresql"),
+        *(
+            Index(
+                f"ix_yp_memory_item_hnsw_{dim}",
+                text(f"(embedding::vector({dim})) vector_cosine_ops"),
+                postgresql_using="hnsw",
+                postgresql_where=text(f"state = 'active' AND is_deleted = 0 AND vector_dims(embedding) = {dim}"),
+            ).ddl_if(dialect="postgresql")
+            for dim in _HNSW_VECTOR_DIMS
+        ),
+        Index(
+            "ix_yp_memory_item_hnsw_3072",
+            text("(embedding::halfvec(3072)) halfvec_cosine_ops"),
+            postgresql_using="hnsw",
+            postgresql_where=text("state = 'active' AND is_deleted = 0 AND vector_dims(embedding) = 3072"),
+        ).ddl_if(dialect="postgresql"),
+        {"comment": "记忆条目表（生效条目原位递增版本，内置强一致词法检索文本与唯一向量列，待审建议为独立行）"},
     )
 
     tenant_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="所属租户 ID")
@@ -157,6 +179,25 @@ class MemoryItem(CustomBaseModel):
     confirmed_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="确认生效时间")
     extractor_version: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="提炼插件、模型与提示词版本标识")
     review_note: Mapped[str | None] = mapped_column(String(255), nullable=True, comment="提议原因或审核备注")
+    search_text: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+        default="",
+        server_default="",
+        comment="词法检索文本（与条目写入同事务同步维护，遗忘时清空）",
+    )
+    embedding: Mapped[str | None] = mapped_column(
+        PgVectorType(),
+        nullable=True,
+        comment="原生 pgvector 向量列（SQLite 退化为 TEXT，唯一向量存储）；无可用向量模型时为空",
+    )
+    embedding_key: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="向量模型与维数标识")
+    embedding_dim: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="向量维数")
+    embedding_revision: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+        comment="当前向量对应的条目修订号（异步回填与版本防陈旧校验）",
+    )
 
 
 class MemoryEvidence(CustomBaseModel):
@@ -228,28 +269,3 @@ class MemoryJob(CustomBaseModel):
     lease_token: Mapped[str | None] = mapped_column(String(36), nullable=True, comment="执行者租约令牌")
     lease_expires_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="执行者租约到期时间")
     last_error: Mapped[str | None] = mapped_column(String(255), nullable=True, comment="最近一次脱敏失败原因")
-
-
-class MemoryProjection(CustomBaseModel):
-    __table_name__ = "memory_projection"
-    __tenant_scope__ = "strict"
-    __table_args__ = (
-        Index("uq_yp_memory_projection_item_gen", "tenant_id", "item_id", "index_generation", unique=True),
-        Index("ix_yp_memory_projection_scope", "tenant_id", "index_generation", "scope_id"),
-        {"comment": "记忆检索派生投影表（可删除重建，按索引代号隔离）"},
-    )
-
-    tenant_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="所属租户 ID")
-    scope_id: Mapped[int] = mapped_column(Integer, nullable=False, comment="所属记忆范围 ID")
-    item_id: Mapped[int] = mapped_column(Integer, nullable=False, comment="关联记忆条目 ID")
-    revision: Mapped[int] = mapped_column(Integer, nullable=False, comment="投影对应的条目修订号")
-    index_generation: Mapped[str] = mapped_column(String(64), nullable=False, comment="索引代号（向量模型、维数或切分规则变化时更换）")
-    search_text: Mapped[str] = mapped_column(Text, nullable=False, default="", comment="词法检索文本")
-    embedding: Mapped[str | None] = mapped_column(
-        PgVectorType(),
-        nullable=True,
-        comment="原生 pgvector 向量列（SQLite 退化为 TEXT）；无可用向量模型时为空",
-    )
-    embedding_json: Mapped[str | None] = mapped_column(Text, nullable=True, comment="向量 JSON 数组文本（兼容 SQLite 与回退路径）；无可用向量模型时为空")
-    embedding_key: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="向量模型与维数标识")
-    embedding_dim: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="向量维数")

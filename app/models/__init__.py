@@ -6,7 +6,7 @@ from app.models.auth import Admin, AuditEvent, AuthAttempt, AuthSession, Externa
 from app.models.automation import Automation, AutomationDispatch
 from app.models.governance import ApprovalTicket, ResourceGrant, Role, RoleBinding
 from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionTool, McpUserCredential, RunMcpTool
-from app.models.memory import MemoryEvidence, MemoryItem, MemoryJob, MemoryProjection, MemoryScope
+from app.models.memory import MemoryEvidence, MemoryItem, MemoryJob, MemoryScope
 from app.models.project import Project, ProjectFile
 from app.models.provider import ModelCatalog, ModelDefaultSlotBinding, ProviderConnection
 from app.models.run import (
@@ -60,7 +60,6 @@ __all__ = [
     "MemoryEvidence",
     "MemoryItem",
     "MemoryJob",
-    "MemoryProjection",
     "MemoryScope",
     "ModelCatalog",
     "ModelDefaultSlotBinding",

@@ -89,30 +89,6 @@ class ScopeKey:
 
 
 @dataclass(frozen=True, slots=True)
-class MemoryProjectionRecord:
-    """单条可检索派生投影（条目文本与可选向量，不含权限信息以外的业务字段）。"""
-
-    tenant_id: int
-    scope_id: int
-    item_id: int
-    revision: int
-    index_generation: str
-    search_text: str
-    embedding: tuple[float, ...] | None = None
-    embedding_key: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class ProjectionDeleteSpec:
-    """检索投影删除规格（支持按范围或条目列表清理，兼容外部向量库按 tenant_id/scope_id 分片删除）。"""
-
-    tenant_id: int
-    scope_id: int | None = None
-    item_ids: tuple[int, ...] = ()
-    index_generation: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
 class ScopedSearchQuery:
     """绑定服务端授权范围集合的检索请求；插件不得扩大范围。"""
 
@@ -139,16 +115,12 @@ class ScoredMemoryCandidate:
 
 @runtime_checkable
 class MemoryIndexBackend(Protocol):
-    """可替换检索索引协议：按范围、条目 ID、修订号与索引代号幂等维护并检索。"""
+    """可替换检索索引协议：在服务端授权范围内检索并返回引用句柄与分数。"""
 
     @property
     def name(self) -> str: ...
 
     def build_search_text(self, *, subject: str, content: str, applies_when: str | None) -> str: ...
-
-    async def upsert_projections(self, records: Sequence[MemoryProjectionRecord]) -> None: ...
-
-    async def delete_projections(self, spec: ProjectionDeleteSpec) -> None: ...
 
     async def search(self, query: ScopedSearchQuery) -> list[ScoredMemoryCandidate]: ...
 
@@ -257,18 +229,7 @@ class MemoryStoreBackend(Protocol):
         tenant_id: int,
         kinds: Sequence[MemoryScopeKind],
         subject_key: str,
-        index: MemoryIndexBackend | None = None,
     ) -> list[int]: ...
-
-    async def has_embedding_key_mismatch(
-        self,
-        db: Any,
-        tenant_id: int,
-        scope_ids: Sequence[int],
-        *,
-        index_generation: str,
-        active_embedding_key: str,
-    ) -> bool: ...
 
 
 @runtime_checkable
