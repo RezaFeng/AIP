@@ -726,7 +726,12 @@ async def execute_session_inbox_wakeup(
                     except CustomException:
                         project_id, proj_instr = None, None
 
-                prep_kw = {"actor_id": actor.id, "tenant_id": batch.tenant_id, "session_id": session.id, "max_batch_chars": MAX_RUN_INPUT_CHARS - 256}
+                win = int(model.context_window) if (model.context_window is not None and model.context_window > 0) else 0
+                out_res = (
+                    min(int(model.max_output_tokens), win // 2) if (win and model.max_output_tokens and model.max_output_tokens > 0) else min(4096, win // 4)
+                )
+                batch_chars = min(MAX_RUN_INPUT_CHARS - 256, max(512, (win - out_res) * 2)) if win else (MAX_RUN_INPUT_CHARS - 256)
+                prep_kw = {"actor_id": actor.id, "tenant_id": batch.tenant_id, "session_id": session.id, "max_batch_chars": batch_chars}
                 ready, deferred = await _prepare_batch(db, evs, **prep_kw, include_raw_json=True, claimed_lease_token=batch.lease_token, now=now)
                 if not ready:
                     if deferred:
