@@ -273,6 +273,14 @@ class _GatewayOpenAIChatModel(poai.OpenAIChatModel):
     def _get_stream_options(self, model_settings: poai.OpenAIChatModelSettings) -> Any:
         return poai.OMIT if not self._ssu else super()._get_stream_options(model_settings)
 
+    async def _map_binary_content_item(self, item: pm.BinaryContent) -> chat.ChatCompletionContentPartParam:
+        if item.media_type == "application/pdf" and not self.profile.get("openai_chat_supports_document_input", True):
+            return {
+                "type": "text",
+                "text": "[当前模型无法直接读取 PDF。需要正文时，请使用可用的文件提取工具或沙箱读取原文件。]",
+            }
+        return await super()._map_binary_content_item(item)
+
     def validate_completion(self, response: chat.ChatCompletion) -> poai.LenientChatCompletion:
         if not self._iit:
             return super().validate_completion(response)

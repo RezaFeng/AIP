@@ -212,6 +212,7 @@ async def test_openai_chat_streams_clean_chunks_and_multimodal_tool_message(monk
                     content=[
                         "截图如下",
                         BinaryContent(data=b"AAA", media_type="image/png"),
+                        BinaryContent(data=b"%PDF-1.7", media_type="application/pdf"),
                     ],
                     tool_call_id="tc1",
                 )
@@ -266,6 +267,8 @@ async def test_openai_chat_streams_clean_chunks_and_multimodal_tool_message(monk
     assert "截图如下" in str(tool_msg["content"])
     followup_user = sent["messages"][5]
     assert followup_user["role"] == "user"
+    assert any(part.get("type") == "text" and "PDF" in part["text"] for part in followup_user["content"])
+    assert all(part.get("type") != "file" for part in followup_user["content"])
     assert any(
         isinstance(part, dict) and part.get("type") == "image_url" and part["image_url"]["url"] == "data:image/png;base64,QUFB"
         for part in followup_user["content"]
