@@ -2,7 +2,7 @@ import { useQuery } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
 import { matchPath, useLocation, useNavigate } from 'react-router';
 import { toast } from 'sonner';
-import { fetchSpaceList, spaceListKey } from '@/api/spaceList';
+import { fetchSpaceList, spaceListKey } from '@/api/spaceSummary';
 import { useCurrentUser } from '@/features/auth/useCurrentUser';
 import { useUiStore } from '@/layouts/uiStore';
 import {

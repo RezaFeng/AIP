@@ -1,6 +1,7 @@
 import { memo, useEffect, useState, type RefObject } from 'react';
+import { PreviewCard, PreviewCardContent, PreviewCardTrigger } from '@/components/ui/preview-card';
 import { cn } from '@/lib/utils';
-import { answerOf, type Turn } from './reply';
+import { answerOf, type Turn } from '@/features/agent-runtime/reply';
 
 const BOTTOM_THRESHOLD = 80;
 const CURRENT_OFFSET = 96;
@@ -20,16 +21,15 @@ function Preview({ turn }: { turn: Turn }) {
     .trim()
     .slice(0, 80);
   return (
-    <div className="pointer-events-none w-60 rounded-lg border border-border bg-popover p-3 text-left shadow-md">
+    <>
       <p className="line-clamp-2 text-xs font-medium text-foreground">{turn.question.content}</p>
       {summary && <p className="mt-1.5 line-clamp-2 text-xs text-muted-foreground">{summary}</p>}
-    </div>
+    </>
   );
 }
 
 /** 对话右侧的提问锚点：内部自管理 rAF 节流滚动追踪，避免滚动触发主对话树重渲染。 */
 export const TurnNav = memo(function TurnNav({ turns, viewportRef, onJump }: Props) {
-  const [hovered, setHovered] = useState<number>();
   const [scrollState, setScrollState] = useState({ atBottom: true, current: 0 });
   const hasNav = turns.length >= 2;
 
@@ -73,31 +73,26 @@ export const TurnNav = memo(function TurnNav({ turns, viewportRef, onJump }: Pro
       className="absolute top-1/2 right-3 z-10 flex -translate-y-1/2 flex-col items-end gap-1.5"
     >
       {turns.map((turn, index) => (
-        <div
-          key={turn.runId}
-          className="relative flex items-center"
-          onMouseEnter={() => setHovered(index)}
-          onMouseLeave={() => setHovered((curr) => (curr === index ? undefined : curr))}
-        >
-          {hovered === index && (
-            <div className="absolute top-1/2 right-5 z-20 -translate-y-1/2">
-              <Preview turn={turn} />
-            </div>
-          )}
-          <button
-            type="button"
-            onClick={() => onJump(turn)}
-            onFocus={() => setHovered(index)}
-            onBlur={() => setHovered((curr) => (curr === index ? undefined : curr))}
-            aria-label={`跳转到第 ${index + 1} 轮提问`}
-            className={cn(
-              'h-1 cursor-pointer rounded-full transition-[width,background-color] duration-150 outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-colors',
-              index === activeIndex
-                ? 'w-5 bg-primary'
-                : 'w-3 bg-border hover:w-4 hover:bg-muted-foreground/60',
-            )}
+        <PreviewCard key={turn.runId}>
+          <PreviewCardTrigger
+            render={
+              <button
+                type="button"
+                onClick={() => onJump(turn)}
+                aria-label={`跳转到第 ${index + 1} 轮提问`}
+                className={cn(
+                  'h-1 cursor-pointer rounded-full transition-[width,background-color] duration-150 outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-colors',
+                  index === activeIndex
+                    ? 'w-5 bg-primary'
+                    : 'w-3 bg-border hover:w-4 hover:bg-muted-foreground/60',
+                )}
+              />
+            }
           />
-        </div>
+          <PreviewCardContent side="left" sideOffset={8} className="w-60 p-3 text-left">
+            <Preview turn={turn} />
+          </PreviewCardContent>
+        </PreviewCard>
       ))}
     </nav>
   );

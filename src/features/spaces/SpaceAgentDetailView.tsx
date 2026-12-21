@@ -43,7 +43,7 @@ import {
 import { useConnectors } from '@/features/extensions/connectors/queries';
 import { useSkills } from '@/features/extensions/skills/queries';
 import { cn } from '@/lib/utils';
-import { useSessionModels } from '@/features/chat/queries';
+import { useSessionModels } from '@/hooks/useCatalogQueries';
 import {
   SPACE_ACCESS_TIER_BOUNDARY_HINT,
   SPACE_ACCESS_TIER_SHORT_NOTE,

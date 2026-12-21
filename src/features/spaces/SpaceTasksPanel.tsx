@@ -26,10 +26,13 @@ import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
 import { formatDuration, formatListTime } from '@/utils/format';
-import { EditQueuedRunDialog } from '@/features/chat/EditQueuedRunDialog';
-import { HandoffBadge } from '@/features/chat/HandoffBadge';
-import { failureLabel } from '@/features/chat/labels';
-import { blackboardIndicatorDotClass, BlackboardPanelView } from '@/features/chat/BlackboardPanel';
+import { EditQueuedRunDialog } from '@/features/agent-runtime/EditQueuedRunDialog';
+import { HandoffBadge } from '@/features/agent-runtime/HandoffBadge';
+import { failureLabel } from '@/features/agent-runtime/labels';
+import {
+  blackboardIndicatorDotClass,
+  BlackboardPanelView,
+} from '@/features/agent-runtime/BlackboardPanel';
 import {
   isHumanInterrupt,
   isSystemWaitInterrupt,
@@ -38,7 +41,7 @@ import {
   TONE_BADGE_CLASS,
   TONE_DOT_CLASS,
   type SubagentTone,
-} from '@/features/chat/subagentStatus';
+} from '@/features/agent-runtime/subagentStatus';
 import { useSpaceAgentRuns, useSpaceCache } from './queries';
 
 type TaskFilter = 'all' | 'approval' | 'running' | 'failed' | 'completed';

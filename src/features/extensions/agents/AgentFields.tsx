@@ -23,7 +23,7 @@ import {
 import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
 import { THINKING_MODES, thinkingModeLabels } from '@/utils/thinkingMode';
-import { FieldHint } from '@/components/FieldLabel';
+import { FieldLabel } from '@/components/FieldLabel';
 import {
   AGENT_APPROVAL_MODE_LABELS,
   APPROVAL_MODE_LABELS,
@@ -114,7 +114,7 @@ export function BasicFields({
       </div>
 
       <div className="flex flex-col gap-2">
-        <FieldHint
+        <FieldLabel
           htmlFor="agent-system-prompt"
           label="岗位职责"
           hint="AI员工每次回答都会遵循这里的要求。"
@@ -200,7 +200,7 @@ export function BasicFields({
       </div>
 
       <div className="flex flex-col gap-2">
-        <FieldHint
+        <FieldLabel
           htmlFor="agent-thinking-mode"
           label="思考模式"
           hint="调用推理模型时的默认思考开关与推理强度；若所选模型不支持推理或强度调节，将自动兼容处理。"
@@ -245,7 +245,7 @@ export function BasicFields({
 
       {editing && (
         <div className="flex flex-col gap-2">
-          <FieldHint
+          <FieldLabel
             htmlFor="agent-enabled"
             label="启用"
             hint={
@@ -315,7 +315,7 @@ export function SkillSelectField({
 
   return (
     <div className="flex flex-col gap-2">
-      <FieldHint label={label} hint={hint} />
+      <FieldLabel label={label} hint={hint} />
       <MultiSelect<number>
         value={value}
         onChange={onChange}
@@ -386,7 +386,7 @@ export function ConnectorSelectField({
 
   return (
     <div className="flex flex-col gap-2">
-      <FieldHint label={label} hint={hint} />
+      <FieldLabel label={label} hint={hint} />
       <MultiSelect<number>
         value={value}
         onChange={onChange}
@@ -586,7 +586,7 @@ export function CapabilityFields({
       />
 
       <div className="flex flex-col gap-2">
-        <FieldHint pending label="知识库" />
+        <FieldLabel pending label="知识库" />
         <MultiSelect value={[]} onChange={() => {}} disabled placeholder="选择知识空间中的知识库" />
       </div>
     </div>

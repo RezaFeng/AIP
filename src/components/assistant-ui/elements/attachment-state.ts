@@ -1,6 +1,6 @@
 import { useAuiState } from '@assistant-ui/react';
 import { useShallow } from 'zustand/react/shallow';
-import { useAttachmentSrc } from '@/hooks/use-attachment-src';
+import { useAttachmentSrc } from '@/hooks/useAttachmentSrc';
 
 export function useAttachmentState() {
   const src = useAttachmentSrc();

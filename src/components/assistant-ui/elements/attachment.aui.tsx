@@ -2,7 +2,7 @@ import { AttachmentPrimitive, ComposerPrimitive } from '@assistant-ui/react';
 import { FileText, Loader2Icon, XIcon } from 'lucide-react';
 import { isValidElement, useState, type FC, type PropsWithChildren } from 'react';
 import { TooltipIconButton } from '@/components/assistant-ui/elements/tooltip-icon-button';
-import { FileTypeIcon } from '@/components/fileType';
+import { FileTypeIcon } from '@/components/FileTypeIcon';
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
 import { Dialog, DialogContent, DialogTitle, DialogTrigger } from '@/components/ui/dialog';
 import { cn } from '@/lib/utils';

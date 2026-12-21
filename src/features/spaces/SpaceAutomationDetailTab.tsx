@@ -41,7 +41,7 @@ import {
   TONE_BADGE_CLASS,
   TONE_DOT_CLASS,
   type SubagentTone,
-} from '@/features/chat/subagentStatus';
+} from '@/features/agent-runtime/subagentStatus';
 import {
   useSpace,
   useSpaceAgents,

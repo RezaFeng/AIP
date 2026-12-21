@@ -5,20 +5,20 @@ import type { TaskListSnapshot } from '@/api/chat';
 import type { SkillSummary } from '@/api/extensions';
 import type { Project } from '@/api/projects';
 import type { ThreadComponents } from '@/components/assistant-ui/elements/thread.aui';
-import { ApprovalDock } from './ApprovalDock';
-import { ComposerStartControls } from './Composer';
-import { ComposerMentionInput } from './MentionInput';
-import { YPointAssistantMessage, YPointUserMessage } from './MessageList';
-import { ModelPicker, type ModelOption } from './ModelPicker';
-import { PinnedTaskList } from './PinnedTaskList';
-import type { ModelThinkingCapabilities } from './reasoning';
-import type { Approval } from './reply';
-import { ScrollToBottom } from './ScrollToBottom';
-import type { SubagentThreadView } from './subagentStatus';
+import { ApprovalDock } from '@/features/agent-runtime/ApprovalDock';
+import { ComposerStartControls } from '@/features/agent-runtime/Composer';
+import { ComposerMentionInput } from '@/features/agent-runtime/MentionInput';
+import { AssistantTurnMessage, UserTurnMessage } from './MessageList';
+import { ModelPicker, type ModelOption } from '@/features/agent-runtime/ModelPicker';
+import { PinnedTaskList } from '@/features/agent-runtime/PinnedTaskList';
+import type { ModelThinkingCapabilities } from '@/utils/thinkingMode';
+import type { Approval } from '@/features/agent-runtime/reply';
+import { ScrollToBottom } from '@/features/agent-runtime/ScrollToBottom';
+import type { SubagentThreadView } from '@/features/agent-runtime/subagentStatus';
 import type { SubagentTabTarget } from './Workspace';
 
 const ApprovalCard = lazy(() =>
-  import('./ApprovalCard').then((m) => ({ default: m.ApprovalCard })),
+  import('@/features/agent-runtime/ApprovalCard').then((m) => ({ default: m.ApprovalCard })),
 );
 
 export interface ChatComposerTopState {
@@ -216,8 +216,8 @@ function SessionComposerEnd() {
 /** 保持引用稳定，避免父组件重渲染导致 Thread 消息子树重挂载。 */
 export const THREAD_COMPONENTS: ThreadComponents = {
   Welcome: ChatWelcome,
-  UserMessage: YPointUserMessage,
-  AssistantMessage: YPointAssistantMessage,
+  UserMessage: UserTurnMessage,
+  AssistantMessage: AssistantTurnMessage,
   ScrollToBottom: SessionScrollToBottom,
   ComposerTop: SessionComposerTop,
   ComposerInput: SessionComposerInput,

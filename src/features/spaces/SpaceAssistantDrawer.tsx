@@ -36,13 +36,13 @@ import {
 } from '@/components/ui/sheet';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Textarea } from '@/components/ui/textarea';
-import { FieldHint } from '@/components/FieldLabel';
+import { FieldLabel } from '@/components/FieldLabel';
 import { ConnectorBindingsField, SkillSelectField } from '@/features/extensions/agents/AgentFields';
 import { useSelectable, type Selectable } from '@/features/extensions/agents/queries';
 import { approvalModeOf } from '@/features/extensions/connectors/connector';
-import { ModelPicker, type ModelOption } from '@/features/chat/ModelPicker';
-import { useSessionModels } from '@/features/chat/queries';
-import { normalizeThinkingMode, routerThinkingCapabilities } from '@/features/chat/reasoning';
+import { ModelPicker, type ModelOption } from '@/features/agent-runtime/ModelPicker';
+import { useSessionModels } from '@/hooks/useCatalogQueries';
+import { normalizeThinkingMode, routerThinkingCapabilities } from '@/utils/thinkingMode';
 import {
   SPACE_ACCESS_TIER_BOUNDARY_HINT,
   SPACE_APPROVER_POLICY_HINT,
@@ -541,7 +541,7 @@ function SpaceAssistantForm({
       </div>
 
       <div className="flex flex-col gap-2">
-        <FieldHint
+        <FieldLabel
           htmlFor="space-assistant-system-prompt"
           label="系统提示词"
           hint="群助手回复、群文件处理与多话题编排均遵循此处设定。"
@@ -571,7 +571,7 @@ function SpaceAssistantForm({
       </div>
 
       <div className="flex flex-col gap-2">
-        <FieldHint
+        <FieldLabel
           htmlFor="space-assistant-model"
           label="专用模型与思考强度"
           hint={`可选「跟随空间默认模型」（当前：${spaceDefaultModelName}），或指定专用对话模型与推理等级。`}
@@ -645,7 +645,7 @@ function SpaceAssistantForm({
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <div className="flex flex-col gap-2">
             <div className="flex min-h-6 flex-wrap items-center justify-between gap-1.5">
-              <FieldHint
+              <FieldLabel
                 htmlFor="space-assistant-access-tier"
                 label="外部连接器与群写权限"
                 hint={SPACE_ACCESS_TIER_BOUNDARY_HINT}
@@ -671,7 +671,7 @@ function SpaceAssistantForm({
 
           <div className="flex flex-col gap-2">
             <div className="flex min-h-6 items-center">
-              <FieldHint
+              <FieldLabel
                 htmlFor="space-assistant-approval-policy"
                 label="工具审批"
                 hint={SPACE_APPROVER_POLICY_HINT}

@@ -20,9 +20,9 @@ import { Button } from '@/components/ui/button';
 import { useMinWidth } from '@/hooks/useMediaQuery';
 import { useUiStore } from '@/layouts/uiStore';
 import { randomUuid } from '@/utils/id';
-import { ChatActionsContext, type ChatActions } from './chatContext';
+import { ChatActionsContext, type ChatActions } from '@/features/agent-runtime/chatContext';
 import { ChatHeader } from './ChatHeader';
-import { useChatLayout } from './ChatPage';
+import { useChatLayout } from '@/layouts/chatLayoutContext';
 import {
   ChatComposerContext,
   ChatComposerTopContext,
@@ -31,11 +31,11 @@ import {
   type ChatComposerTopState,
 } from './ChatThreadSlots';
 import { useConversationMenu } from './conversationActions';
-import { downloadFile } from './download';
+import { downloadFile } from '@/features/agent-runtime/download';
 import { useLiveRuns, useRunning, isBusy, trackRun } from './liveRuns';
-import type { ModelOption } from './ModelPicker';
-import { blackboardIndicatorTone } from './BlackboardPanel';
-import { useProjectCache, useProjects } from './projects/queries';
+import type { ModelOption } from '@/features/agent-runtime/ModelPicker';
+import { blackboardIndicatorTone } from '@/features/agent-runtime/BlackboardPanel';
+import { useProjectCache, useProjects } from '@/features/projects/queries';
 import {
   useChatAgents,
   useChatCache,
@@ -48,17 +48,30 @@ import {
   useSessionSubagents,
   useTurns,
 } from './queries';
-import { canRewindTurn, emptyReply, fileRefOf, uniqueFiles, type Turn } from './reply';
-import { modelThinkingCapabilities, normalizeThinkingMode, toRunThinkingMode } from './reasoning';
+import {
+  canRewindTurn,
+  emptyReply,
+  fileRefOf,
+  uniqueFiles,
+  type Turn,
+} from '@/features/agent-runtime/reply';
+import {
+  modelThinkingCapabilities,
+  normalizeThinkingMode,
+  toRunThinkingMode,
+} from '@/utils/thinkingMode';
 import { useSubagentLiveRuns } from './subagentLiveRuns';
-import { aggregateSubagentStatus, mergeLiveSubagents } from './subagentStatus';
-import { submitMessage, type ChatInput } from './submit';
+import {
+  aggregateSubagentStatus,
+  mergeLiveSubagents,
+} from '@/features/agent-runtime/subagentStatus';
+import { submitMessage, type ChatInput } from '@/features/agent-runtime/submit';
 import { TurnNav } from './TurnNav';
 import { useBackgroundSubagents } from './useBackgroundSubagents';
 import { useLiveRun } from './useLiveRun';
 import { useWorkspaceTabs, Workspace } from './Workspace';
-import { WorkspaceSplitLayout } from './WorkspaceDrawerShell';
-import { useYPointRuntime } from './yPointRuntime';
+import { WorkspaceSplitLayout } from '@/features/agent-runtime/WorkspaceDrawerShell';
+import { useSessionRuntime } from './sessionRuntime';
 
 const SessionFiles = lazy(() =>
   import('./SessionFiles').then((m) => ({ default: m.SessionFiles })),
@@ -552,7 +565,7 @@ function ChatConversation({
     [cache, effectiveSession, refreshProjectFiles, send, submittedThinkingMode],
   );
 
-  const runtime = useYPointRuntime({
+  const runtime = useSessionRuntime({
     sessionId: effectiveSessionId,
     turns: history,
     isLoading: Boolean(effectiveSessionId) && turns.isPending && !activeDraft,

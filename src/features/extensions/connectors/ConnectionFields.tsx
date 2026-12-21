@@ -21,7 +21,7 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
-import { FieldHint } from '@/components/FieldLabel';
+import { FieldLabel } from '@/components/FieldLabel';
 import {
   APPROVAL_MODE_LABELS,
   hasStaticCredentials,
@@ -315,7 +315,7 @@ export function ConnectionFields({
       </div>
 
       <div className="flex flex-col gap-2">
-        <FieldHint
+        <FieldLabel
           htmlFor="conn-url"
           label="服务地址"
           hint="支持填写服务基地址（如 https://example.com 或 http://10.0.0.12:8080）或完整端点地址；配对码与 OAuth 授权模式将按服务基地址自动派生绑定接口。"
@@ -399,7 +399,7 @@ export function ConnectionFields({
 
       {showShareCredentials && (
         <div className="flex flex-col gap-2">
-          <FieldHint
+          <FieldLabel
             htmlFor="conn-share-credentials"
             label="允许共享连接凭据"
             hint="发布共享该连接器且未启用身份透传或个人绑定时，允许获授对象借用此处配置的静态凭据。"
@@ -429,7 +429,7 @@ export function ConnectionFields({
 
       {canIdentity && (
         <div className="flex flex-col gap-2">
-          <FieldHint
+          <FieldLabel
             htmlFor="conn-propagate-identity"
             label="调用者身份透传"
             hint="向远端服务注入平台签名的调用者身份请求头，须配置主密钥且不可与个人密钥模式同时开启；配对码与 OAuth 授权模式自动开启。"
@@ -449,7 +449,7 @@ export function ConnectionFields({
       )}
 
       <div className="flex flex-col gap-2">
-        <FieldHint
+        <FieldLabel
           htmlFor="conn-binding-mode"
           label="个人绑定方式"
           hint={
@@ -491,7 +491,7 @@ export function ConnectionFields({
       </div>
 
       <div className="flex flex-col gap-2">
-        <FieldHint
+        <FieldLabel
           htmlFor="conn-approval"
           label="权限上限"
           hint="作为该连接可被使用的最高权限上限（只读 < 人工审批 < 自动审批）。只读：仅可执行读工具，写工具仍可见但调用将被拦截；人工审批：写操作需人工审批；自动审批：写操作自动放行（非本人共享静态凭据仍受安全底线约束）。"
@@ -522,7 +522,7 @@ export function ConnectionFields({
       </div>
 
       <div className="flex flex-col gap-2">
-        <FieldHint
+        <FieldLabel
           htmlFor="conn-stateful"
           label="有状态连接"
           hint="远端服务需要在单轮执行内维持长连接状态时开启（如浏览器自动化）。"
@@ -545,7 +545,7 @@ export function ConnectionFields({
 
       {connection && (
         <div className="flex flex-col gap-2">
-          <FieldHint
+          <FieldLabel
             htmlFor="conn-enabled"
             label="启用"
             hint="停用后，其下工具都不能调用，进行中的调用会被取消。"

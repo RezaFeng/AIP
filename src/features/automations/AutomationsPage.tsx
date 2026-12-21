@@ -46,8 +46,8 @@ const SpaceAutomationDetailTab = lazy(() =>
     default: m.SpaceAutomationDetailTab,
   })),
 );
-const CreateAutomationSheet = lazy(() =>
-  import('./CreateAutomationSheet').then((m) => ({ default: m.CreateAutomationSheet })),
+const CreateAutomationDrawer = lazy(() =>
+  import('./CreateAutomationDrawer').then((m) => ({ default: m.CreateAutomationDrawer })),
 );
 
 type AutomationsView = 'personal' | 'space';
@@ -562,7 +562,7 @@ export function AutomationsPage() {
 
       {createOpen && (
         <Suspense fallback={null}>
-          <CreateAutomationSheet
+          <CreateAutomationDrawer
             open={createOpen}
             sessionKey={createKey}
             onOpenChange={setCreateOpen}

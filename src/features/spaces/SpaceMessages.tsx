@@ -35,11 +35,11 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { cn } from '@/lib/utils';
 import { copyText } from '@/utils/clipboard';
 import { formatDuration, formatTime } from '@/utils/format';
-import { FileChips } from '@/features/chat/FileChip';
-import { HandoffBadge } from '@/features/chat/HandoffBadge';
-import { ChatMarkdownText } from '@/features/chat/Markdown';
-import { answerOf, processSteps, type Reply as ChatReply } from '@/features/chat/reply';
-import { RunProcess } from '@/features/chat/RunProcess';
+import { FileChips } from '@/features/agent-runtime/FileChip';
+import { HandoffBadge } from '@/features/agent-runtime/HandoffBadge';
+import { ChatMarkdownText } from '@/features/agent-runtime/Markdown';
+import { answerOf, processSteps, type Reply as ChatReply } from '@/features/agent-runtime/reply';
+import { RunProcess } from '@/features/agent-runtime/RunProcess';
 import {
   isHumanInterrupt,
   subagentStateLabel,
@@ -47,7 +47,7 @@ import {
   TONE_BADGE_CLASS,
   TONE_DOT_CLASS,
   type SubagentTone,
-} from '@/features/chat/subagentStatus';
+} from '@/features/agent-runtime/subagentStatus';
 import { useSpaceLiveRuns } from './spaceLiveRuns';
 import {
   useIsSpaceSeqHighlighted,

@@ -30,7 +30,7 @@ import {
 } from '@/components/ui/sheet';
 import { Skeleton } from '@/components/ui/skeleton';
 import { usePermissions } from '@/features/auth/permissions';
-import { useMessageCenterStore } from '@/features/governance/messageCenterStore';
+import { useMessageCenterStore } from '@/features/messages/messageCenterStore';
 import { useRefreshGovernance, useResourceGrants } from '@/features/governance/queries';
 import { cn } from '@/lib/utils';
 import { formatTime } from '@/utils/format';

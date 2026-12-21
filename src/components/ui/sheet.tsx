@@ -15,7 +15,7 @@ function Sheet({ onOpenChange, ...props }: SheetPrimitive.Root.Props) {
         if (
           !next &&
           details?.reason === 'escape-key' &&
-          document.querySelector('[data-slot="combobox-content"]')
+          document.querySelector('[data-slot="combobox-content"][data-open]')
         ) {
           details.cancel();
           return;
@@ -81,7 +81,7 @@ function SheetContent({
         ref={mergedRef}
         data-slot="sheet-content"
         data-side={side}
-        // 默认聚焦抽屉容器本身，避免跳过禁用输入框后把焦点落到首个 FieldHint「?」图标上误弹 Tooltip
+        // 默认聚焦抽屉容器本身，避免跳过禁用输入框后把焦点落到首个 FieldLabel「?」图标上误弹 Tooltip
         initialFocus={initialFocus ?? popupRef}
         className={cn(
           'fixed z-40 flex flex-col gap-4 bg-popover bg-clip-padding text-sm text-popover-foreground shadow-[var(--nw-drawer-shadow)] outline-none',

@@ -21,25 +21,25 @@ import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
 import { formatTime, formatTokens } from '@/utils/format';
-import { useChatActions } from './chatContext';
-import { EditQueuedRunDialog } from './EditQueuedRunDialog';
-import { FileChips } from './FileChip';
-import { HandoffBadge } from './HandoffBadge';
-import { failureLabel } from './labels';
-import { ChatMarkdownText } from './Markdown';
+import { useChatActions } from '@/features/agent-runtime/chatContext';
+import { EditQueuedRunDialog } from '@/features/agent-runtime/EditQueuedRunDialog';
+import { FileChips } from '@/features/agent-runtime/FileChip';
+import { HandoffBadge } from '@/features/agent-runtime/HandoffBadge';
+import { failureLabel } from '@/features/agent-runtime/labels';
+import { ChatMarkdownText } from '@/features/agent-runtime/Markdown';
 import { useChatCache } from './queries';
-import { answerOf, canRewindTurn, type Reply, type Turn } from './reply';
-import { RunProcess } from './RunProcess';
-import { ThinkingIndicator } from './ThinkingIndicator';
+import { answerOf, canRewindTurn, type Reply, type Turn } from '@/features/agent-runtime/reply';
+import { RunProcess } from '@/features/agent-runtime/RunProcess';
+import { ThinkingIndicator } from '@/features/agent-runtime/ThinkingIndicator';
 import type {
   ArtifactsPartData,
   NoticePartData,
   ProcessPartData,
   QueuedPartData,
-} from './chatEntryAdapter';
+} from '@/features/agent-runtime/chatEntryAdapter';
 
 /** 元贝用户提问气泡：携带轮次定位标记、附件芯片与复制/编辑重发操作栏。 */
-export const YPointUserMessage = memo(function YPointUserMessage() {
+export const UserTurnMessage = memo(function UserTurnMessage() {
   const turn = useAuiState((s) => s.message.metadata.custom?.turn as Turn | undefined);
   const index = useAuiState((s) => s.message.index);
   const totalMessages = useAuiState((s) => s.thread.messages.length);
@@ -157,7 +157,7 @@ export const YPointUserMessage = memo(function YPointUserMessage() {
 });
 
 /** 元贝助手回答消息：呈现 AI员工身份、运行过程折叠卡、流式 Markdown、产物及操作栏。 */
-export const YPointAssistantMessage = memo(function YPointAssistantMessage() {
+export const AssistantTurnMessage = memo(function AssistantTurnMessage() {
   const reply = useAuiState((s) => s.message.metadata.custom?.reply as Reply | undefined);
   const turn = useAuiState((s) => s.message.metadata.custom?.turn as Turn | undefined);
   const index = useAuiState((s) => s.message.index);
@@ -182,15 +182,15 @@ export const YPointAssistantMessage = memo(function YPointAssistantMessage() {
             }
             if (part.type === 'data') {
               switch (part.name) {
-                case 'y-point-process': {
+                case 'turn-process': {
                   const data = part.data as ProcessPartData;
                   return <RunProcess key={data.reply.runId} reply={data.reply} />;
                 }
-                case 'y-point-queued': {
+                case 'turn-queued': {
                   const data = part.data as QueuedPartData;
                   return <QueuedStatusBar key={data.runId} data={data} />;
                 }
-                case 'y-point-notice': {
+                case 'turn-notice': {
                   const data = part.data as NoticePartData;
                   if (data.state === 'cancelled') {
                     return <p className="text-xs text-muted-foreground">已停止生成</p>;
@@ -205,7 +205,7 @@ export const YPointAssistantMessage = memo(function YPointAssistantMessage() {
                     </Alert>
                   );
                 }
-                case 'y-point-artifacts': {
+                case 'turn-artifacts': {
                   const data = part.data as ArtifactsPartData;
                   return <FileChips files={data.files} />;
                 }

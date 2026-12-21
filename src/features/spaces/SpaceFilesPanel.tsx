@@ -13,7 +13,7 @@ import type { FileRef } from '@/api/chat';
 import { spaceApi, type SpaceFile, type SpaceFileSourceType } from '@/api/spaces';
 import { confirmDialog } from '@/components/ConfirmDialog';
 import { EmptyState } from '@/components/EmptyState';
-import { FileTypeIcon } from '@/components/fileType';
+import { FileTypeIcon } from '@/components/FileTypeIcon';
 import { SearchInput } from '@/components/SearchInput';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -30,7 +30,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { cn } from '@/lib/utils';
 import { formatBytes, formatTime } from '@/utils/format';
-import { useFilePrefetcher } from '@/features/chat/filePreviewPrefetch';
+import { useFilePrefetcher } from '@/features/agent-runtime/filePreviewPrefetch';
 import { useSpaceCache, useSpaceFilesInfinite, useSpaceFileVersions } from './queries';
 
 type FileFilter = 'all' | SpaceFileSourceType;

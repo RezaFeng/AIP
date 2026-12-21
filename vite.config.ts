@@ -15,7 +15,7 @@ export default defineConfig({
       {
         find: '@file-viewer/renderer-iwork',
         replacement: fileURLToPath(
-          new URL('./src/features/chat/emptyIworkRenderer.ts', import.meta.url),
+          new URL('./src/features/agent-runtime/emptyIworkRenderer.ts', import.meta.url),
         ),
       },
       { find: '@', replacement: fileURLToPath(new URL('./src', import.meta.url)) },

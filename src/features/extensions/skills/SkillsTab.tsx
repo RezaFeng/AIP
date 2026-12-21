@@ -20,7 +20,7 @@ import { matchesKeyword } from '@/utils/search';
 import { CardGridSkeleton, ResourceFilters, ResourceGrid, type Scope } from '../ExtensionsLayout';
 import { MySkillCard, SharedSkillCard } from './SkillCard';
 import { SkillDrawer } from './SkillDrawer';
-import { SkillUploadModal } from './SkillUploadModal';
+import { SkillUploadDialog } from './SkillUploadDialog';
 import { useRefreshSkills, useSkills } from './queries';
 
 /** 导入新技能，或编辑某个技能、为它上传新版本、管理发布与共享。 */
@@ -143,7 +143,7 @@ export function SkillsTab({ actionsHost }: { actionsHost: HTMLElement | null }) 
         />
       )}
 
-      <SkillUploadModal
+      <SkillUploadDialog
         open={
           overlayOpen &&
           (overlay?.type === 'import' || (overlay?.type === 'upload' && Boolean(target)))

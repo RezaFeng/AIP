@@ -8,7 +8,10 @@ import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useIncrementalList } from '@/hooks/useIncrementalList';
 import { cn } from '@/lib/utils';
 import { formatTime } from '@/utils/format';
-import { blackboardIndicatorDotClass, BlackboardPanelView } from './BlackboardPanel';
+import {
+  blackboardIndicatorDotClass,
+  BlackboardPanelView,
+} from '@/features/agent-runtime/BlackboardPanel';
 import {
   aggregateSubagentStatus,
   isHumanInterrupt,
@@ -18,7 +21,7 @@ import {
   TONE_DOT_CLASS,
   type SubagentThreadView,
   type SubagentTone,
-} from './subagentStatus';
+} from '@/features/agent-runtime/subagentStatus';
 import type { SubagentTabTarget } from './Workspace';
 
 type SubagentFilter = 'all' | 'warning' | 'running' | 'error' | 'success';

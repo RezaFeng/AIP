@@ -5,9 +5,9 @@ import { GroupAvatar, type GroupAvatarSeed } from '@/components/EntityAvatar';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
-import { useChatLayout } from '@/features/chat/ChatPage';
-import type { SubagentTone } from '@/features/chat/subagentStatus';
-import { HeaderIconButton } from '@/features/chat/WorkspaceDrawerShell';
+import { useChatLayout } from '@/layouts/chatLayoutContext';
+import type { SubagentTone } from '@/features/agent-runtime/subagentStatus';
+import { HeaderIconButton } from '@/features/agent-runtime/WorkspaceDrawerShell';
 import type { SpaceRootTab } from './SpaceWorkspace';
 
 interface Props {

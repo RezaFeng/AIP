@@ -15,7 +15,7 @@ function Dialog({ onOpenChange, ...props }: DialogPrimitive.Root.Props) {
         if (
           !next &&
           details?.reason === 'escape-key' &&
-          document.querySelector('[data-slot="combobox-content"]')
+          document.querySelector('[data-slot="combobox-content"][data-open]')
         ) {
           details.cancel();
           return;

@@ -17,7 +17,7 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
-import { FieldHint } from '@/components/FieldLabel';
+import { FieldLabel } from '@/components/FieldLabel';
 import { cn } from '@/lib/utils';
 import {
   capabilityLabels,
@@ -177,7 +177,7 @@ function ModelParamsFormInner({
       )}
 
       <div className={cn('flex flex-col gap-2', ownerScope && 'md:col-span-2')}>
-        <FieldHint
+        <FieldLabel
           htmlFor={`${id}-standard-model`}
           label="标准模型映射"
           hint="将自定义模型 ID 映射到标准模型目录，留空上下文窗口时自动继承其长度。"
@@ -206,7 +206,7 @@ function ModelParamsFormInner({
       </div>
 
       <div className="flex flex-col gap-2">
-        <FieldHint
+        <FieldLabel
           htmlFor={`${id}-context-window`}
           label="上下文窗口（Token）"
           hint="优先使用手动填写值；留空时依次按标准模型映射、上游探测或模型 ID 自动识别。"

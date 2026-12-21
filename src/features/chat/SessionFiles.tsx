@@ -2,7 +2,7 @@ import { Bot, Download, Eye, MoreHorizontal } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import type { FileRef } from '@/api/chat';
 import { EmptyState } from '@/components/EmptyState';
-import { FileTypeIcon } from '@/components/fileType';
+import { FileTypeIcon } from '@/components/FileTypeIcon';
 import { SearchInput } from '@/components/SearchInput';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -24,7 +24,7 @@ import { useIncrementalList } from '@/hooks/useIncrementalList';
 import { cn } from '@/lib/utils';
 import { formatBytes } from '@/utils/format';
 import { matchesKeyword } from '@/utils/search';
-import { useFilePrefetcher } from './filePreviewPrefetch';
+import { useFilePrefetcher } from '@/features/agent-runtime/filePreviewPrefetch';
 import type { SubagentTabTarget } from './Workspace';
 
 type SessionFileFilter = 'all' | 'generated' | 'uploads';

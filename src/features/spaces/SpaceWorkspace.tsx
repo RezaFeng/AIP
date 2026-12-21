@@ -1,17 +1,17 @@
 import { Bot, Clock3, FolderOpen, LoaderCircle, RefreshCw, Upload } from 'lucide-react';
 import { useCallback, useMemo, type ReactNode } from 'react';
 import type { FileRef } from '@/api/chat';
-import { FileTypeIcon } from '@/components/fileType';
+import { FileTypeIcon } from '@/components/FileTypeIcon';
 import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
-import { TONE_DOT_CLASS, type SubagentTone } from '@/features/chat/subagentStatus';
+import { TONE_DOT_CLASS, type SubagentTone } from '@/features/agent-runtime/subagentStatus';
 import {
   useSectionDynamicTabs,
   WorkspaceDrawerHeader,
   WorkspacePreviewPane,
   type DrawerTabItem,
-} from '@/features/chat/WorkspaceDrawerShell';
+} from '@/features/agent-runtime/WorkspaceDrawerShell';
 
 export type SpaceRootTab = 'tasks' | 'files' | 'automations' | 'members';
 

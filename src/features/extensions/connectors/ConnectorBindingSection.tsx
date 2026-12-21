@@ -30,7 +30,7 @@ import { Label } from '@/components/ui/label';
 import { Skeleton } from '@/components/ui/skeleton';
 import { cn } from '@/lib/utils';
 import { formatTime } from '@/utils/format';
-import { FieldHint } from '@/components/FieldLabel';
+import { FieldLabel } from '@/components/FieldLabel';
 import { SecretInput } from './ConnectionFields';
 import {
   bindingModeOf,
@@ -709,7 +709,7 @@ function UserSecretForm({
             {secretLabel ? (
               <Label htmlFor="user-binding-secret">{secretLabel}</Label>
             ) : (
-              <FieldHint
+              <FieldLabel
                 htmlFor="user-binding-secret"
                 label="个人主密钥"
                 hint="用于连接器鉴权的个人 Bearer Token 或 API Key；若仅通过请求头鉴权可留空。"

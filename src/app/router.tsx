@@ -1,8 +1,8 @@
 import { createBrowserRouter, Navigate, Outlet } from 'react-router';
 import { USER_ADMIN_PERMISSIONS } from '@/features/auth/permissions';
 import { RequireAuth } from '@/features/auth/RequireAuth';
-import { PendingPage } from '@/pages/PendingPage';
-import { RouteError } from '@/pages/RouteError';
+import { PendingPage } from '@/layouts/PendingPage';
+import { RouteError } from '@/layouts/RouteError';
 
 const EmptyFallback = () => null;
 
@@ -51,6 +51,7 @@ export const router = createBrowserRouter([
           { path: ':automationId', element: null },
         ],
       },
+      { path: 'automations', element: <Navigate to="/automation" replace /> },
       {
         path: 'extensions/:tab?',
         lazy: async () => ({
@@ -60,7 +61,7 @@ export const router = createBrowserRouter([
       {
         path: 'messages',
         lazy: async () => ({
-          Component: (await import('@/features/governance/MessageCenterPage')).MessageCenterPage,
+          Component: (await import('@/features/messages/MessageCenterPage')).MessageCenterPage,
         }),
       },
       { path: 'knowledge', element: <PendingPage title="知识空间" /> },

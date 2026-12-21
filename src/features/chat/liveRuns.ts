@@ -15,7 +15,7 @@ import {
   emptyReply,
   isTerminalFrame,
   type Reply,
-} from './reply';
+} from '@/features/agent-runtime/reply';
 import {
   createRafBatcher,
   DENIED_STATUSES,
@@ -25,7 +25,7 @@ import {
   registerLiveRunReset,
   shouldBatchFrame,
   sleepWithAbort,
-} from './runStreamEngine';
+} from '@/features/agent-runtime/runStreamEngine';
 
 interface StreamCallbacks {
   onFinish: () => Promise<unknown>;

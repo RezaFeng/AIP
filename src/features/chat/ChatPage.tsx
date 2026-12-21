@@ -6,11 +6,9 @@ import {
 } from '@animate-ui/react/utils/motion';
 import { motion } from 'motion/react';
 import {
-  createContext,
   lazy,
   Suspense,
   useCallback,
-  useContext,
   useMemo,
   useRef,
   useState,
@@ -23,6 +21,11 @@ import type { Project } from '@/api/projects';
 import { breakpoints } from '@/app/breakpoints';
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/components/ui/sheet';
 import { useMinWidth } from '@/hooks/useMediaQuery';
+import {
+  ChatLayoutContext,
+  type ChatLayout,
+  type OpenProjectDrawerOptions,
+} from '@/layouts/chatLayoutContext';
 import { useUiStore } from '@/layouts/uiStore';
 import { ChatWorkspace } from './ChatSession';
 import { ConversationList } from './ConversationList';
@@ -31,36 +34,18 @@ const SpaceView = lazy(() =>
   import('@/features/spaces/SpaceView').then((m) => ({ default: m.SpaceView })),
 );
 const ProjectDrawer = lazy(() =>
-  import('./projects/ProjectDrawer').then((m) => ({ default: m.ProjectDrawer })),
+  import('@/features/projects/ProjectDrawer').then((m) => ({ default: m.ProjectDrawer })),
 );
 const DeleteProjectDialog = lazy(() =>
-  import('./projects/DeleteProjectDialog').then((m) => ({ default: m.DeleteProjectDialog })),
+  import('@/features/projects/DeleteProjectDialog').then((m) => ({
+    default: m.DeleteProjectDialog,
+  })),
 );
 
 const MIN_WIDTH = 220;
 const MAX_WIDTH = 360;
 const MIN_CHAT_WIDTH = 480;
 const KEYBOARD_STEP = 16;
-
-interface OpenProjectDrawerOptions {
-  projectId?: string;
-  initialTab?: 'config' | 'files';
-  onCreated?: (project: Project) => void;
-}
-
-interface ChatLayout {
-  /** 会话列表不可见时（窄屏抽屉或宽屏收起）由页面头部按钮打开。 */
-  openConversations?: () => void;
-  openProjectDrawer: (options?: OpenProjectDrawerOptions) => void;
-  requestDeleteProject: (project: Project, onDeleted?: (deletedSessions: boolean) => void) => void;
-}
-
-const ChatLayoutContext = createContext<ChatLayout>({
-  openProjectDrawer: () => undefined,
-  requestDeleteProject: () => undefined,
-});
-
-export const useChatLayout = () => useContext(ChatLayoutContext);
 
 function clampWidth(value: number, containerWidth?: number) {
   const max = containerWidth

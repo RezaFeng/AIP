@@ -3,18 +3,18 @@ import type { ReactNode } from 'react';
 import { terminalStates, type FileRef, type RunSummary } from '@/api/chat';
 import type { SpaceRunSummary } from '@/api/spaces';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
-import { FileChips } from '@/features/chat/FileChip';
-import { failureDisplay } from '@/features/chat/labels';
-import { Markdown } from '@/features/chat/Markdown';
-import { PinnedTaskList } from '@/features/chat/PinnedTaskList';
+import { FileChips } from '@/features/agent-runtime/FileChip';
+import { failureDisplay } from '@/features/agent-runtime/labels';
+import { Markdown } from '@/features/agent-runtime/Markdown';
+import { PinnedTaskList } from '@/features/agent-runtime/PinnedTaskList';
 import {
   applyRunState,
   emptyReply,
   mergeTaskList,
   type Reply as ChatReply,
-} from '@/features/chat/reply';
-import { RunProcess } from '@/features/chat/RunProcess';
-import { ThinkingIndicator } from '@/features/chat/ThinkingIndicator';
+} from '@/features/agent-runtime/reply';
+import { RunProcess } from '@/features/agent-runtime/RunProcess';
+import { ThinkingIndicator } from '@/features/agent-runtime/ThinkingIndicator';
 
 export interface SpaceLiveRunSnapshot {
   reply: ChatReply;

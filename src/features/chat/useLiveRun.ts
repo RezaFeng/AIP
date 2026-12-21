@@ -10,15 +10,15 @@ import {
 import { ApiError } from '@/api/client';
 import { dropRun, isTrackingRun, liveRunOf, observeRun, submitting, trackRun } from './liveRuns';
 import { useChatCache } from './queries';
-import { emptyReply } from './reply';
-import { isSystemWaitInterrupt } from './subagentStatus';
+import { emptyReply } from '@/features/agent-runtime/reply';
+import { isSystemWaitInterrupt } from '@/features/agent-runtime/subagentStatus';
 import {
   resolveInterrupt,
   submitMessage,
   submitMessageQueued,
   type ApprovalDecision,
   type ChatInput,
-} from './submit';
+} from '@/features/agent-runtime/submit';
 
 const TERMINAL_TOASTS: Partial<Record<RunState, string>> = {
   timed_out: '审批已超时，本轮已结束',

@@ -39,9 +39,9 @@ import {
 } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
-import { FieldHint } from '@/components/FieldLabel';
-import { useSessionModels } from '@/features/chat/queries';
-import { normalizeThinkingMode, routerThinkingCapabilities } from '@/features/chat/reasoning';
+import { FieldLabel } from '@/components/FieldLabel';
+import { useSessionModels } from '@/hooks/useCatalogQueries';
+import { normalizeThinkingMode, routerThinkingCapabilities } from '@/utils/thinkingMode';
 import {
   SPACE_ACCESS_TIER_BOUNDARY_HINT,
   SPACE_APPROVAL_POLICY_OPTIONS,
@@ -384,7 +384,7 @@ export function CreateSpaceDialog({ open, onOpenChange }: Props) {
             </div>
 
             <div className="flex flex-col gap-1.5">
-              <FieldHint
+              <FieldLabel
                 htmlFor="space-default-approval-policy"
                 label="工具审批"
                 hint={SPACE_APPROVER_POLICY_HINT}
@@ -413,7 +413,7 @@ export function CreateSpaceDialog({ open, onOpenChange }: Props) {
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div className="flex flex-col gap-1.5">
-              <FieldHint
+              <FieldLabel
                 htmlFor="space-default-access-tier"
                 label="群默认权限"
                 hint={SPACE_ACCESS_TIER_BOUNDARY_HINT}
@@ -426,7 +426,7 @@ export function CreateSpaceDialog({ open, onOpenChange }: Props) {
             </div>
 
             <div className="flex flex-col gap-1.5">
-              <FieldHint
+              <FieldLabel
                 htmlFor="space-ambient-access-tier"
                 label="智能感知权限"
                 hint="智能感知主动介入时的权限上限（仅收紧、不提权）。"

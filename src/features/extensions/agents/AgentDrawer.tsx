@@ -28,7 +28,7 @@ import { useAvailableModels } from '@/hooks/useCatalogQueries';
 import { useAction } from '@/hooks/useAction';
 import { cn } from '@/lib/utils';
 import { BasicFields, CapabilityFields } from './AgentFields';
-import { ToolUpgradeModal } from './ToolUpgradeModal';
+import { ToolUpgradeDialog } from './ToolUpgradeDialog';
 import { agentValuesOf, saveAgent, type AgentValues } from './agent';
 import { useBindingsHealth, useRefreshAgents, useSelectable, type Selectable } from './queries';
 
@@ -285,7 +285,7 @@ function UpgradeAlert({ agent, health }: { agent: Agent; health: BindingsHealth 
           </Button>
         </div>
       </Alert>
-      <ToolUpgradeModal
+      <ToolUpgradeDialog
         open={reviewing}
         agent={agent}
         items={health.items}

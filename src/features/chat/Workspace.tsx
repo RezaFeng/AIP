@@ -1,29 +1,30 @@
 import { Bot, FolderOpen, LoaderCircle, RefreshCw } from 'lucide-react';
 import { useCallback, useMemo, type ReactNode } from 'react';
 import type { FileRef } from '@/api/chat';
-import { FileTypeIcon } from '@/components/fileType';
+import { FileTypeIcon } from '@/components/FileTypeIcon';
 import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
-import { subagentStateTone, TONE_DOT_CLASS, type SubagentThreadView } from './subagentStatus';
+import {
+  subagentStateTone,
+  TONE_DOT_CLASS,
+  type SubagentTabTarget,
+  type SubagentThreadView,
+} from '@/features/agent-runtime/subagentStatus';
 import {
   useSectionDynamicTabs,
   WorkspaceDrawerHeader,
   WorkspacePreviewPane,
   type DrawerTabItem,
-} from './WorkspaceDrawerShell';
+} from '@/features/agent-runtime/WorkspaceDrawerShell';
+
+export type { SubagentTabTarget };
 
 export type ChatWorkspaceSection = 'files' | 'subagents';
 
 const SECTIONS = ['files', 'subagents'] as const;
 const FILE_PREFIX = 'file:';
 const SUBAGENT_PREFIX = 'subagent:';
-
-export interface SubagentTabTarget {
-  threadId: string;
-  runId?: string;
-  title: string;
-}
 
 type DynamicTab =
   | { kind: 'file'; key: string; file: FileRef }

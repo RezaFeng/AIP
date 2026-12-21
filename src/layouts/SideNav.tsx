@@ -2,7 +2,7 @@ import * as SidebarPrimitive from '@animate-ui/react/primitives/sidebar';
 import { useQuery } from '@tanstack/react-query';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { Link, matchPath, useLocation } from 'react-router';
-import { fetchSpaceList, spaceListKey } from '@/api/spaceList';
+import { fetchSpaceList, spaceListKey } from '@/api/spaceSummary';
 import { breakpoints } from '@/app/breakpoints';
 import { PanelLeftClose } from '@/components/animate-ui/icons/panel-left-close';
 import { PanelLeftOpen } from '@/components/animate-ui/icons/panel-left-open';
@@ -21,7 +21,7 @@ import {
   useSidebar,
 } from '@/components/ui/sidebar';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
-import { MessageCenterButton } from '@/features/governance/MessageCenterButton';
+import { MessageCenterButton } from '@/features/messages/MessageCenterButton';
 import { useMinWidth } from '@/hooks/useMediaQuery';
 import { AccountMenu, type ShellSwitch } from './AccountMenu';
 import type { NavItem } from './navigation';

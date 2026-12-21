@@ -8,7 +8,13 @@ import {
   type RunStreamEvent,
 } from '@/api/chat';
 import { ApiError } from '@/api/client';
-import { applyFrame, applyRunState, emptyReply, isTerminalFrame, type Reply } from './reply';
+import {
+  applyFrame,
+  applyRunState,
+  emptyReply,
+  isTerminalFrame,
+  type Reply,
+} from '@/features/agent-runtime/reply';
 import {
   createRafBatcher,
   DENIED_STATUSES,
@@ -18,7 +24,7 @@ import {
   registerLiveRunReset,
   shouldBatchFrame,
   sleepWithAbort,
-} from './runStreamEngine';
+} from '@/features/agent-runtime/runStreamEngine';
 
 const MAX_CONCURRENT_SUBAGENT_STREAMS = 2;
 

@@ -10,11 +10,11 @@ import {
   useSidebar,
 } from '@/components/ui/sidebar';
 import { useTenantContextSync } from '@/features/auth/useCurrentUser';
-import { MessageCenterButton } from '@/features/governance/MessageCenterButton';
+import { MessageCenterButton } from '@/features/messages/MessageCenterButton';
 import {
   buildMessageCenterPath,
   useMessageCenterStore,
-} from '@/features/governance/messageCenterStore';
+} from '@/features/messages/messageCenterStore';
 import type { ShellSwitch } from './AccountMenu';
 import type { NavItem } from './navigation';
 import { SideNav } from './SideNav';

@@ -33,22 +33,28 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Skeleton } from '@/components/ui/skeleton';
+import { Textarea } from '@/components/ui/textarea';
 import { cn } from '@/lib/utils';
 import { formatTime } from '@/utils/format';
-import { ApprovalCard } from '@/features/chat/ApprovalCard';
-import { ApprovalDock } from '@/features/chat/ApprovalDock';
-import { EditQueuedRunDialog } from '@/features/chat/EditQueuedRunDialog';
-import { HandoffBadge } from '@/features/chat/HandoffBadge';
-import { filterUploadFiles, useUploadLimits } from '@/features/chat/uploadLimits';
-import { answerOf, approvalFromInterrupt, processSteps, type Reply } from '@/features/chat/reply';
+import { ApprovalCard } from '@/features/agent-runtime/ApprovalCard';
+import { ApprovalDock } from '@/features/agent-runtime/ApprovalDock';
+import { EditQueuedRunDialog } from '@/features/agent-runtime/EditQueuedRunDialog';
+import { HandoffBadge } from '@/features/agent-runtime/HandoffBadge';
+import { filterUploadFiles, useUploadLimits } from '@/features/agent-runtime/uploadLimits';
+import {
+  answerOf,
+  approvalFromInterrupt,
+  processSteps,
+  type Reply,
+} from '@/features/agent-runtime/reply';
 import {
   isHumanInterrupt,
   subagentStateLabel,
   subagentStateTone,
   TONE_BADGE_CLASS,
   TONE_DOT_CLASS,
-} from '@/features/chat/subagentStatus';
-import { resolveInterrupt, type ApprovalDecision } from '@/features/chat/submit';
+} from '@/features/agent-runtime/subagentStatus';
+import { resolveInterrupt, type ApprovalDecision } from '@/features/agent-runtime/submit';
 import { useSpaceCache } from './queries';
 import {
   resolveEffectiveSpaceReply,
@@ -550,7 +556,7 @@ export function SpaceTaskTab({
         </ApprovalDock>
 
         <div className="flex flex-col gap-2 rounded-2xl border border-border bg-card px-3 py-2.5 shadow-[var(--nw-composer-shadow)] focus-within:border-[var(--nw-primary-border)] focus-within:shadow-[var(--nw-composer-focus-shadow)]">
-          <textarea
+          <Textarea
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={handleKeyDown}
@@ -564,7 +570,7 @@ export function SpaceTaskTab({
                   ? '运行中可随时补充上下文或调整要求，Enter 发送…'
                   : '当前任务已结束，请在群聊中基于结果继续追问'
             }
-            className="max-h-32 w-full resize-none bg-transparent text-sm leading-6 text-foreground outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed disabled:opacity-60"
+            className="max-h-28 min-h-9 w-full resize-none rounded-none border-0 bg-transparent px-0 py-0 text-sm leading-6 text-foreground shadow-none outline-none placeholder:text-muted-foreground focus-visible:border-0 disabled:cursor-not-allowed disabled:opacity-60 md:text-sm"
           />
           <div className="flex items-center justify-between gap-2">
             <input

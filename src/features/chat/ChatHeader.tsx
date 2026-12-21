@@ -9,11 +9,11 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
-import { useChatLayout } from './ChatPage';
+import { useChatLayout } from '@/layouts/chatLayoutContext';
 import { ConversationDropdownItems, type ConversationMenuItem } from './conversationActions';
-import type { SubagentTone } from './subagentStatus';
+import type { SubagentTone } from '@/features/agent-runtime/subagentStatus';
 import type { ChatWorkspaceSection } from './Workspace';
-import { HeaderIconButton } from './WorkspaceDrawerShell';
+import { HeaderIconButton } from '@/features/agent-runtime/WorkspaceDrawerShell';
 
 export interface HeaderSubagentSummary {
   count: number;

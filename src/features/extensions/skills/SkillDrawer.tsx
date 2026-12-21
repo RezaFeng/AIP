@@ -18,7 +18,7 @@ import {
 import { Switch } from '@/components/ui/switch';
 import { OwnerScopeBadge, PublishStatusBadge, shareScopeLabel } from '@/components/ResourceBadges';
 import { useAction } from '@/hooks/useAction';
-import { FieldHint, PendingLabel } from '@/components/FieldLabel';
+import { FieldLabel, PendingLabel } from '@/components/FieldLabel';
 import { changeSettings } from './publish';
 import { useRefreshSkills } from './queries';
 
@@ -121,7 +121,7 @@ function SkillDrawerBody({
           </div>
 
           <div className="flex flex-col gap-2">
-            <FieldHint label="技能标识" hint="技能包中的名称，AI员工据此调用，不可修改。" />
+            <FieldLabel label="技能标识" hint="技能包中的名称，AI员工据此调用，不可修改。" />
             <div className="font-mono text-sm text-foreground">{skill.name}</div>
           </div>
 
@@ -131,7 +131,7 @@ function SkillDrawerBody({
           </div>
 
           <div className="flex flex-col gap-2">
-            <FieldHint
+            <FieldLabel
               htmlFor="skill-enabled"
               label="启用"
               hint="启用后，AI员工才能选用该技能；AI员工默认自动跟随最新有效版本。"

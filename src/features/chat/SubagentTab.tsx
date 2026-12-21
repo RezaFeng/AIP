@@ -29,13 +29,17 @@ import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { useUiStore } from '@/layouts/uiStore';
 import { cn } from '@/lib/utils';
-import { ApprovalCard } from './ApprovalCard';
-import { ApprovalDock } from './ApprovalDock';
-import { ChatActionsContext, useChatActions, type ChatActions } from './chatContext';
-import { useComposerFilePicker } from './Composer';
-import { useUploadLimits } from './uploadLimits';
-import { YPointAssistantMessage, YPointUserMessage } from './MessageList';
-import { PinnedTaskList } from './PinnedTaskList';
+import { ApprovalCard } from '@/features/agent-runtime/ApprovalCard';
+import { ApprovalDock } from '@/features/agent-runtime/ApprovalDock';
+import {
+  ChatActionsContext,
+  useChatActions,
+  type ChatActions,
+} from '@/features/agent-runtime/chatContext';
+import { useComposerFilePicker } from '@/features/agent-runtime/Composer';
+import { useUploadLimits } from '@/features/agent-runtime/uploadLimits';
+import { AssistantTurnMessage, UserTurnMessage } from './MessageList';
+import { PinnedTaskList } from '@/features/agent-runtime/PinnedTaskList';
 import { useChatCache, useSubagentDetail } from './queries';
 import {
   answerOf,
@@ -47,8 +51,8 @@ import {
   type Reply,
   type SubagentReply,
   type Turn,
-} from './reply';
-import { ScrollToBottom } from './ScrollToBottom';
+} from '@/features/agent-runtime/reply';
+import { ScrollToBottom } from '@/features/agent-runtime/ScrollToBottom';
 import {
   isTrackingSubagentRun,
   observeSubagentRun,
@@ -63,10 +67,17 @@ import {
   TONE_BADGE_CLASS,
   TONE_DOT_CLASS,
   type SubagentThreadView,
-} from './subagentStatus';
-import { resolveInterrupt, type ApprovalDecision } from './submit';
-import { createYPointAttachmentAdapter, extractAppendPayload } from './attachmentAdapter';
-import { buildChatEntries, convertChatEntry, type ChatEntry } from './chatEntryAdapter';
+} from '@/features/agent-runtime/subagentStatus';
+import { resolveInterrupt, type ApprovalDecision } from '@/features/agent-runtime/submit';
+import {
+  createSessionAttachmentAdapter,
+  extractAppendPayload,
+} from '@/features/agent-runtime/attachmentAdapter';
+import {
+  buildChatEntries,
+  convertChatEntry,
+  type ChatEntry,
+} from '@/features/agent-runtime/chatEntryAdapter';
 
 interface Props {
   sessionId: string;
@@ -226,8 +237,8 @@ function SubagentComposerStart() {
 
 /** 模块级稳定引用，防止 Thread 消息子树随父组件重渲染卸载重挂。 */
 const SUBAGENT_THREAD_COMPONENTS: ThreadComponents = {
-  UserMessage: YPointUserMessage,
-  AssistantMessage: YPointAssistantMessage,
+  UserMessage: UserTurnMessage,
+  AssistantMessage: AssistantTurnMessage,
   ScrollToBottom: SubagentScrollToBottom,
   ComposerTop: SubagentComposerTop,
   ComposerActionStart: SubagentComposerStart,
@@ -254,7 +265,7 @@ export function SubagentTab({
   const [queued, setQueued] = useState<QueuedMessage | null>(null);
   const uploadLimits = useUploadLimits();
   const [entryCache] = useState(() => new WeakMap<Turn, readonly [ChatEntry, ChatEntry]>());
-  const [attachmentAdapter] = useState(() => createYPointAttachmentAdapter());
+  const [attachmentAdapter] = useState(() => createSessionAttachmentAdapter());
   useEffect(() => {
     attachmentAdapter.setLimits(uploadLimits);
   }, [attachmentAdapter, uploadLimits]);

@@ -50,32 +50,32 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { displayName, useCurrentUser } from '@/features/auth/useCurrentUser';
 import { useUiStore } from '@/layouts/uiStore';
 import { randomUuid } from '@/utils/id';
-import { ChatActionsContext, type ChatActions } from '@/features/chat/chatContext';
-import { ComposerStartControls } from '@/features/chat/Composer';
-import { downloadFile } from '@/features/chat/download';
+import { ChatActionsContext, type ChatActions } from '@/features/agent-runtime/chatContext';
+import { ComposerStartControls } from '@/features/agent-runtime/Composer';
+import { downloadFile } from '@/features/agent-runtime/download';
 import {
   ComposerMentionInput,
   parseMentionReferences,
   type MentionFile,
   type MentionMember,
   type MentionSpaceAssistant,
-} from '@/features/chat/MentionInput';
-import { ModelPicker, type ModelOption } from '@/features/chat/ModelPicker';
-import { useChatSkills, useSessionModels } from '@/features/chat/queries';
+} from '@/features/agent-runtime/MentionInput';
+import { ModelPicker, type ModelOption } from '@/features/agent-runtime/ModelPicker';
+import { useChatSkills, useSessionModels } from '@/hooks/useCatalogQueries';
 import {
   modelThinkingCapabilities,
   normalizeThinkingMode,
   toRunThinkingMode,
   type ModelThinkingCapabilities,
-} from '@/features/chat/reasoning';
-import { ScrollToBottom } from '@/features/chat/ScrollToBottom';
-import { subagentStateTone, type SubagentTone } from '@/features/chat/subagentStatus';
-import { resolveInterrupt } from '@/features/chat/submit';
-import { filterUploadFiles, useUploadLimits } from '@/features/chat/uploadLimits';
+} from '@/utils/thinkingMode';
+import { ScrollToBottom } from '@/features/agent-runtime/ScrollToBottom';
+import { subagentStateTone, type SubagentTone } from '@/features/agent-runtime/subagentStatus';
+import { resolveInterrupt } from '@/features/agent-runtime/submit';
+import { filterUploadFiles, useUploadLimits } from '@/features/agent-runtime/uploadLimits';
 import {
-  createYPointAttachmentAdapter,
+  createSessionAttachmentAdapter,
   extractAppendPayload,
-} from '@/features/chat/attachmentAdapter';
+} from '@/features/agent-runtime/attachmentAdapter';
 import { CreateSpaceDialog } from './CreateSpaceDialog';
 import {
   useSpace,
@@ -112,7 +112,7 @@ import {
   useSpaceLiveRuns,
 } from './spaceLiveRuns';
 import { SpaceWorkspace, useSpaceWorkspaceTabs } from './SpaceWorkspace';
-import { WorkspaceSplitLayout } from '@/features/chat/WorkspaceDrawerShell';
+import { WorkspaceSplitLayout } from '@/features/agent-runtime/WorkspaceDrawerShell';
 import { useSpaceEvents } from './useSpaceEvents';
 import { useSpaceMessageWindow } from './useSpaceMessageWindow';
 
@@ -679,7 +679,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
   const [createOpen, setCreateOpen] = useState(false);
   const [expandedAgentKeys, setExpandedAgentKeys] = useState<Record<string, boolean>>({});
   const uploadLimits = useUploadLimits();
-  const [attachmentAdapter] = useState(() => createYPointAttachmentAdapter());
+  const [attachmentAdapter] = useState(() => createSessionAttachmentAdapter());
   useEffect(() => {
     attachmentAdapter.setLimits(uploadLimits);
   }, [attachmentAdapter, uploadLimits]);

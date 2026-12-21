@@ -24,13 +24,13 @@ import {
 import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
-import { ModelPicker, type ModelOption } from '@/features/chat/ModelPicker';
-import { useSessionModels } from '@/features/chat/queries';
+import { ModelPicker, type ModelOption } from '@/features/agent-runtime/ModelPicker';
+import { useSessionModels } from '@/hooks/useCatalogQueries';
 import {
   normalizeThinkingMode,
   reasoningLabels,
   routerThinkingCapabilities,
-} from '@/features/chat/reasoning';
+} from '@/utils/thinkingMode';
 import {
   SPACE_ACCESS_TIER_BOUNDARY_HINT,
   SPACE_ACCESS_TIER_SHORT_NOTE,

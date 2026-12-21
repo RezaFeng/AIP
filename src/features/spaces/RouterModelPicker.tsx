@@ -1,8 +1,8 @@
 import { useMemo } from 'react';
 import type { SessionModelOption } from '@/api/chat';
 import type { SpaceThinkingMode } from '@/api/spaces';
-import { ModelPicker, type ModelOption } from '@/features/chat/ModelPicker';
-import { routerThinkingCapabilities } from '@/features/chat/reasoning';
+import { ModelPicker, type ModelOption } from '@/features/agent-runtime/ModelPicker';
+import { routerThinkingCapabilities } from '@/utils/thinkingMode';
 
 export const ROUTER_AUTO_MODEL_LABEL = '自动跟随轻量/群默认模型';
 

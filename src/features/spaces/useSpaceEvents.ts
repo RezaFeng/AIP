@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { ApiError } from '@/api/client';
 import { spaceApi, type SpaceStreamEvent } from '@/api/spaces';
-import { sleepWithAbort } from '@/features/chat/runStreamEngine';
+import { sleepWithAbort } from '@/features/agent-runtime/runStreamEngine';
 import { useSpaceCache } from './queries';
 
 const RECONNECT_DELAY_MS = 1_500;
