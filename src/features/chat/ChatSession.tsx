@@ -1,6 +1,6 @@
 import { AssistantRuntimeProvider } from '@assistant-ui/react';
 import { MessageSquareOff } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router';
 import { toast } from 'sonner';
 import {
@@ -25,14 +25,13 @@ import { useUiStore } from '@/layouts/uiStore';
 import { randomUuid } from '@/utils/id';
 import { ChatActionsContext, type ChatActions } from './chatContext';
 import { ChatHeader } from './ChatHeader';
+import { useChatLayout } from './ChatPage';
 import { ChatComposerContext, THREAD_COMPONENTS, type ChatComposerState } from './ChatThreadSlots';
 import { useConversationMenu } from './conversationActions';
 import { downloadFile } from './download';
 import { useLiveRuns, useRunning, isBusy, trackRun } from './liveRuns';
 import type { ModelOption } from './ModelPicker';
 import { blackboardIndicatorTone } from './BlackboardPanel';
-import { DeleteProjectDialog } from './projects/DeleteProjectDialog';
-import { ProjectDrawer } from './projects/ProjectDrawer';
 import { useProjectCache, useProjects } from './projects/queries';
 import {
   useChatAgents,
@@ -48,17 +47,22 @@ import {
 } from './queries';
 import { canRewindTurn, emptyReply, type Turn } from './reply';
 import { modelThinkingCapabilities, normalizeThinkingMode, toRunThinkingMode } from './reasoning';
-import { SessionFiles } from './SessionFiles';
-import { SubagentList } from './SubagentList';
 import { useSubagentLiveRuns } from './subagentLiveRuns';
 import { aggregateSubagentStatus, mergeLiveSubagents } from './subagentStatus';
-import { SubagentTab } from './SubagentTab';
 import { submitMessage, type ChatInput } from './submit';
 import { TurnNav } from './TurnNav';
 import { useBackgroundSubagents } from './useBackgroundSubagents';
 import { useLiveRun } from './useLiveRun';
 import { useWorkspaceTabs, Workspace } from './Workspace';
 import { useYPointRuntime } from './yPointRuntime';
+
+const SessionFiles = lazy(() =>
+  import('./SessionFiles').then((m) => ({ default: m.SessionFiles })),
+);
+const SubagentList = lazy(() =>
+  import('./SubagentList').then((m) => ({ default: m.SubagentList })),
+);
+const SubagentTab = lazy(() => import('./SubagentTab').then((m) => ({ default: m.SubagentTab })));
 
 const TITLE_LENGTH = 30;
 const NO_TURNS: Turn[] = [];
@@ -194,12 +198,7 @@ function ChatConversation({
   const [thinkingMode, setThinkingMode] = useState<ThinkingMode>('auto');
   const [draftProjectId, setDraftProjectId] = useState<string | null>(queryProjectId);
   const [lastQueryProjectId, setLastQueryProjectId] = useState<string | null>(queryProjectId);
-  const [projectDrawerOpen, setProjectDrawerOpen] = useState(false);
-  const [projectDrawerId, setProjectDrawerId] = useState<string | undefined>();
-  const [projectDrawerKey, setProjectDrawerKey] = useState(0);
-  const [deletingProject, setDeletingProject] = useState<import('@/api/projects').Project | null>(
-    null,
-  );
+  const { openProjectDrawer } = useChatLayout();
 
   if (queryProjectId !== lastQueryProjectId) {
     setLastQueryProjectId(queryProjectId);
@@ -645,17 +644,15 @@ function ChatConversation({
   );
 
   const openCreateProjectDrawer = useCallback(() => {
-    setProjectDrawerId(undefined);
-    setProjectDrawerKey((k) => k + 1);
-    setProjectDrawerOpen(true);
-  }, []);
+    openProjectDrawer({
+      onCreated: (created) => setDraftProjectId(created.id),
+    });
+  }, [openProjectDrawer]);
 
   const openCurrentProjectDrawer = useCallback(() => {
     if (!currentProjectId) return;
-    setProjectDrawerId(currentProjectId);
-    setProjectDrawerKey((k) => k + 1);
-    setProjectDrawerOpen(true);
-  }, [currentProjectId]);
+    openProjectDrawer({ projectId: currentProjectId });
+  }, [currentProjectId, openProjectDrawer]);
 
   const openSiblingSession = useCallback(
     (targetSessionId: string) => {
@@ -795,39 +792,45 @@ function ChatConversation({
       latestGeneratedByName={latestGeneratedByName}
       uploadIds={uploadIds}
       files={
-        <SessionFiles
-          uploads={uploads}
-          generated={generated}
-          selectedId={activeResolvedFileId}
-          onPreview={actions.previewFile}
-          onDownload={actions.downloadFile}
-          onOpenSubagent={tabs.openSubagent}
-        />
+        <Suspense fallback={null}>
+          <SessionFiles
+            uploads={uploads}
+            generated={generated}
+            selectedId={activeResolvedFileId}
+            onPreview={actions.previewFile}
+            onDownload={actions.downloadFile}
+            onOpenSubagent={tabs.openSubagent}
+          />
+        </Suspense>
       }
       subagents={
-        <SubagentList
-          threads={mergedSubagents}
-          selectedThreadId={tabs.activeSubagentThreadId}
-          onOpenSubagent={tabs.openSubagent}
-          blackboard={effectiveBlackboard}
-          isProjectSession={Boolean(currentProjectId)}
-          onOpenSession={openSiblingSession}
-          onOpenFile={tabs.openPreview}
-        />
+        <Suspense fallback={null}>
+          <SubagentList
+            threads={mergedSubagents}
+            selectedThreadId={tabs.activeSubagentThreadId}
+            onOpenSubagent={tabs.openSubagent}
+            blackboard={effectiveBlackboard}
+            isProjectSession={Boolean(currentProjectId)}
+            onOpenSession={openSiblingSession}
+            onOpenFile={tabs.openPreview}
+          />
+        </Suspense>
       }
       renderSubagent={(threadId, title) =>
         effectiveSessionId ? (
-          <SubagentTab
-            key={threadId}
-            sessionId={effectiveSessionId}
-            threadId={threadId}
-            fallbackTitle={title}
-            sessionArchived={Boolean(effectiveSession?.archived)}
-            mainRunActive={running}
-            summary={subagentsByThreadId.get(threadId)}
-            liveSubagent={(liveSubagents ?? []).find((s) => s.threadId === threadId)}
-            onBack={tabs.openSubagents}
-          />
+          <Suspense fallback={null}>
+            <SubagentTab
+              key={threadId}
+              sessionId={effectiveSessionId}
+              threadId={threadId}
+              fallbackTitle={title}
+              sessionArchived={Boolean(effectiveSession?.archived)}
+              mainRunActive={running}
+              summary={subagentsByThreadId.get(threadId)}
+              liveSubagent={(liveSubagents ?? []).find((s) => s.threadId === threadId)}
+              onBack={tabs.openSubagents}
+            />
+          </Suspense>
         ) : null
       }
       onDownload={actions.downloadFile}
@@ -890,24 +893,6 @@ function ChatConversation({
               )}
             </>
           )}
-          <ProjectDrawer
-            open={projectDrawerOpen}
-            projectId={projectDrawerId}
-            sessionKey={projectDrawerKey}
-            onOpenChange={setProjectDrawerOpen}
-            onCreated={(created) => setDraftProjectId(created.id)}
-            onRequestDelete={setDeletingProject}
-          />
-          <DeleteProjectDialog
-            project={deletingProject}
-            onClose={() => setDeletingProject(null)}
-            onDeleted={(project, deletedSessions) => {
-              if (draftProjectId === project.id) setDraftProjectId(null);
-              if (deletedSessions && effectiveSession?.project_id === project.id) {
-                void navigate('/chat');
-              }
-            }}
-          />
         </ChatComposerContext.Provider>
       </ChatActionsContext.Provider>
     </AssistantRuntimeProvider>

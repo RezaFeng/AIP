@@ -10,7 +10,7 @@ import {
   Users,
   Webhook,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
 import type { Automation, AutomationState, AutomationTriggerType } from '@/api/automations';
 import { breakpoints } from '@/app/breakpoints';
@@ -32,15 +32,22 @@ import {
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/components/ui/sheet';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { SpaceAutomationDetailTab } from '@/features/chat/collab/SpaceAutomationDetailTab';
 import { useMinWidth } from '@/hooks/useMediaQuery';
 import { cn } from '@/lib/utils';
 import { formatTime } from '@/utils/format';
 import { AutomationDetailPanel } from './AutomationDetailPanel';
-import { CreateAutomationSheet } from './CreateAutomationSheet';
 import { useAutomationsList } from './queries';
 import { AUTOMATION_STATE_META, TRIGGER_TYPE_LABELS } from './schedule';
 import { WebhookSecretDialog, type WebhookSecretPayload } from './WebhookSecretDialog';
+
+const SpaceAutomationDetailTab = lazy(() =>
+  import('@/features/chat/collab/SpaceAutomationDetailTab').then((m) => ({
+    default: m.SpaceAutomationDetailTab,
+  })),
+);
+const CreateAutomationSheet = lazy(() =>
+  import('./CreateAutomationSheet').then((m) => ({ default: m.CreateAutomationSheet })),
+);
 
 type AutomationsView = 'personal' | 'space';
 type StateFilter = 'all' | AutomationState;
@@ -487,16 +494,18 @@ export function AutomationsPage() {
       {isLaptopUp && hasActiveDetail && (
         <aside className="h-full min-h-0 w-[500px] shrink-0 overflow-hidden border-l border-border bg-background xl:w-[540px]">
           {showSpaceDetail && selectedSpaceItem ? (
-            <SpaceAutomationDetailTab
-              key={selectedSpaceItem.id}
-              spaceId={selectedSpaceItem.spaceId}
-              automationId={selectedSpaceItem.id}
-              automation={selectedSpaceItem.item}
-              fallbackTitle={selectedSpaceItem.title}
-              onBack={() => setSelectedSpaceItem(null)}
-              onDeleted={() => setSelectedSpaceItem(null)}
-              onEnterSpace={(sid) => void navigate(`/chat/spaces/${sid}`)}
-            />
+            <Suspense fallback={null}>
+              <SpaceAutomationDetailTab
+                key={selectedSpaceItem.id}
+                spaceId={selectedSpaceItem.spaceId}
+                automationId={selectedSpaceItem.id}
+                automation={selectedSpaceItem.item}
+                fallbackTitle={selectedSpaceItem.title}
+                onBack={() => setSelectedSpaceItem(null)}
+                onDeleted={() => setSelectedSpaceItem(null)}
+                onEnterSpace={(sid) => void navigate(`/chat/spaces/${sid}`)}
+              />
+            </Suspense>
           ) : (
             automationId && (
               <AutomationDetailPanel
@@ -527,16 +536,18 @@ export function AutomationsPage() {
             <SheetTitle className="sr-only">自动任务详情</SheetTitle>
             <SheetDescription className="sr-only">编辑自动任务规则与查看运行记录</SheetDescription>
             {showSpaceDetail && selectedSpaceItem ? (
-              <SpaceAutomationDetailTab
-                key={selectedSpaceItem.id}
-                spaceId={selectedSpaceItem.spaceId}
-                automationId={selectedSpaceItem.id}
-                automation={selectedSpaceItem.item}
-                fallbackTitle={selectedSpaceItem.title}
-                onBack={() => setSelectedSpaceItem(null)}
-                onDeleted={() => setSelectedSpaceItem(null)}
-                onEnterSpace={(sid) => void navigate(`/chat/spaces/${sid}`)}
-              />
+              <Suspense fallback={null}>
+                <SpaceAutomationDetailTab
+                  key={selectedSpaceItem.id}
+                  spaceId={selectedSpaceItem.spaceId}
+                  automationId={selectedSpaceItem.id}
+                  automation={selectedSpaceItem.item}
+                  fallbackTitle={selectedSpaceItem.title}
+                  onBack={() => setSelectedSpaceItem(null)}
+                  onDeleted={() => setSelectedSpaceItem(null)}
+                  onEnterSpace={(sid) => void navigate(`/chat/spaces/${sid}`)}
+                />
+              </Suspense>
             ) : (
               automationId && (
                 <AutomationDetailPanel
@@ -553,23 +564,27 @@ export function AutomationsPage() {
         </Sheet>
       )}
 
-      <CreateAutomationSheet
-        open={createOpen}
-        sessionKey={createKey}
-        onOpenChange={setCreateOpen}
-        onCreated={(created) => {
-          setSelectedSpaceItem(null);
-          setView('personal');
-          void navigate(`/automation/${created.id}`);
-          if (created.webhook_secret && created.webhook) {
-            setSecretPayload({
-              automationName: created.name,
-              webhook: created.webhook,
-              secret: created.webhook_secret,
-            });
-          }
-        }}
-      />
+      {createOpen && (
+        <Suspense fallback={null}>
+          <CreateAutomationSheet
+            open={createOpen}
+            sessionKey={createKey}
+            onOpenChange={setCreateOpen}
+            onCreated={(created) => {
+              setSelectedSpaceItem(null);
+              setView('personal');
+              void navigate(`/automation/${created.id}`);
+              if (created.webhook_secret && created.webhook) {
+                setSecretPayload({
+                  automationName: created.name,
+                  webhook: created.webhook,
+                  secret: created.webhook_secret,
+                });
+              }
+            }}
+          />
+        </Suspense>
+      )}
 
       <WebhookSecretDialog payload={secretPayload} onClose={() => setSecretPayload(null)} />
     </div>

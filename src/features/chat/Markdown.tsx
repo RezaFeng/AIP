@@ -4,14 +4,15 @@ import {
   StreamdownTextPrimitive,
   type StreamdownTextComponents,
 } from '@assistant-ui/react-streamdown';
+import { useAuiState } from '@assistant-ui/react';
 import { cjk } from '@streamdown/cjk';
-import { code } from '@streamdown/code';
-import { createMathPlugin } from '@streamdown/math';
 import {
   isValidElement,
   lazy,
   Suspense,
   useContext,
+  useEffect,
+  useSyncExternalStore,
   type ComponentPropsWithoutRef,
   type ReactNode,
 } from 'react';
@@ -22,7 +23,10 @@ import {
   Streamdown,
   StreamdownContext,
   useIsCodeFenceIncomplete,
+  type CodeHighlighterPlugin,
   type ExtraProps,
+  type MathPlugin,
+  type StreamdownProps,
   type StreamdownTranslations,
 } from 'streamdown';
 import { CopyActionButton } from '@/components/CopyActionButton';
@@ -33,8 +37,66 @@ const MermaidBlock = lazy(() =>
   import('./MermaidBlock').then((m) => ({ default: m.MermaidBlock })),
 );
 
-const math = createMathPlugin({ singleDollarTextMath: true });
-const plugins = { code, cjk, math };
+type LoadedPlugins = NonNullable<StreamdownProps['plugins']>;
+
+let codePlugin: CodeHighlighterPlugin | undefined;
+let mathPlugin: MathPlugin | undefined;
+let codeLoading = false;
+let mathLoading = false;
+let pluginsSnapshot: LoadedPlugins = { cjk };
+const pluginListeners = new Set<() => void>();
+
+function notifyPlugins() {
+  pluginsSnapshot = {
+    cjk,
+    ...(codePlugin ? { code: codePlugin } : {}),
+    ...(mathPlugin ? { math: mathPlugin } : {}),
+  };
+  for (const listener of pluginListeners) listener();
+}
+
+function subscribePlugins(listener: () => void) {
+  pluginListeners.add(listener);
+  return () => pluginListeners.delete(listener);
+}
+
+const hasCodeFence = (text: string) => text.includes('```') || text.includes('~~~');
+const hasMathSyntax = (text: string) =>
+  text.includes('$') || text.includes('\\(') || text.includes('\\[');
+
+function ensurePluginsForText(text: string) {
+  if (!codePlugin && !codeLoading && hasCodeFence(text)) {
+    codeLoading = true;
+    void import('@streamdown/code')
+      .then((mod) => {
+        codePlugin = mod.code;
+        notifyPlugins();
+      })
+      .catch(() => {
+        codeLoading = false;
+      });
+  }
+  if (!mathPlugin && !mathLoading && hasMathSyntax(text)) {
+    mathLoading = true;
+    void Promise.all([import('@streamdown/math'), import('katex/dist/katex.min.css')])
+      .then(([mod]) => {
+        mathPlugin = mod.createMathPlugin({ singleDollarTextMath: true });
+        notifyPlugins();
+      })
+      .catch(() => {
+        mathLoading = false;
+      });
+  }
+}
+
+function useDynamicMarkdownPlugins(text: string): LoadedPlugins {
+  const plugins = useSyncExternalStore(subscribePlugins, () => pluginsSnapshot);
+  useEffect(() => {
+    ensurePluginsForText(text);
+  }, [text]);
+  return plugins;
+}
+
 const shikiTheme: [string, string] = ['github-light', 'github-light'];
 const controls = { code: true, table: true } as const;
 const linkSafety = { enabled: false } as const;
@@ -72,6 +134,7 @@ type LinkProps = ComponentPropsWithoutRef<'a'> & ExtraProps;
 const DefaultCode = defaultComponents.code;
 
 function preprocessMarkdown(text: string): string {
+  if (!text.includes('$') && !text.includes('\\')) return text;
   return escapeCurrencyDollars(normalizeMathDelimiters(text));
 }
 
@@ -153,6 +216,7 @@ interface Props {
 
 /** 独立 Markdown 渲染器，供工作区等脱离 MessagePrimitive 上下文的区域复用。 */
 export function Markdown({ content, streaming }: Props) {
+  const plugins = useDynamicMarkdownPlugins(content);
   return (
     <div className="nw-markdown">
       <Streamdown
@@ -173,6 +237,8 @@ export function Markdown({ content, streaming }: Props) {
 
 /** 对话气泡内绑定 assistant-ui 消息文本分片的流式 Markdown 渲染器。 */
 export function ChatMarkdownText() {
+  const rawText = useAuiState((s) => (s.part.type === 'text' ? s.part.text : ''));
+  const plugins = useDynamicMarkdownPlugins(rawText);
   return (
     <StreamdownTextPrimitive
       containerClassName="nw-markdown"
@@ -184,7 +250,7 @@ export function ChatMarkdownText() {
       translations={streamdownTranslations}
       codeBlockMaxHeight={480}
       components={components}
-      smooth
+      defer
     />
   );
 }

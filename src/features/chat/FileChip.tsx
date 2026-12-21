@@ -1,5 +1,4 @@
 import { Download, Eye } from 'lucide-react';
-import { useEffect } from 'react';
 import type { FileRef } from '@/api/chat';
 import { fileType, FileTypeIcon } from '@/components/fileType';
 import { Button } from '@/components/ui/button';
@@ -7,12 +6,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { cn } from '@/lib/utils';
 import { formatBytes } from '@/utils/format';
 import { useChatActions } from './chatContext';
-import {
-  isDocxFile,
-  isMarkdownFile,
-  scheduleIdleWarmPreview,
-  useFilePrefetchHandlers,
-} from './filePreviewPrefetch';
+import { useFilePrefetchHandlers } from './filePreviewPrefetch';
 
 /** 消息中的文件：点击预览，悬停显示预览与下载。 */
 function FileChip({ file }: { file: FileRef }) {
@@ -111,14 +105,6 @@ function FileChip({ file }: { file: FileRef }) {
 }
 
 export function FileChips({ files }: { files: FileRef[] }) {
-  const hasPreviewable = files.some((file) => file.available && !isMarkdownFile(file.filename));
-  const hasDocx = files.some((file) => file.available && isDocxFile(file.filename));
-
-  useEffect(() => {
-    if (!hasPreviewable) return;
-    return scheduleIdleWarmPreview(hasDocx);
-  }, [hasDocx, hasPreviewable]);
-
   if (!files.length) return null;
   return (
     <div className="flex flex-wrap gap-2">

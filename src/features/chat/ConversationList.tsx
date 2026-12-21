@@ -9,7 +9,7 @@ import {
   ShieldAlert,
   SquarePen,
 } from 'lucide-react';
-import { Fragment, useState } from 'react';
+import { Fragment, lazy, Suspense, useState } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router';
 import type { Session } from '@/api/chat';
 import type { Project } from '@/api/projects';
@@ -41,14 +41,14 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { Skeleton } from '@/components/ui/skeleton';
 import { cn } from '@/lib/utils';
 import { matchesKeyword } from '@/utils/search';
-import { SpaceList } from './collab/SpaceList';
+import { useChatLayout } from './ChatPage';
 import { useConversationMenu, type ConversationMenuItem } from './conversationActions';
 import { useLiveRuns } from './liveRuns';
 import { isSystemWaitInterrupt } from './subagentStatus';
-import { DeleteProjectDialog } from './projects/DeleteProjectDialog';
-import { ProjectDrawer } from './projects/ProjectDrawer';
 import { ProjectSidebarSection } from './projects/ProjectSidebarSection';
 import { useConversations, useSession } from './queries';
+
+const SpaceList = lazy(() => import('./collab/SpaceList').then((m) => ({ default: m.SpaceList })));
 
 const DAY = 24 * 60 * 60 * 1000;
 
@@ -63,7 +63,11 @@ function timeGroup(updateTime: string) {
 export function ConversationList() {
   const { pathname } = useLocation();
   if (pathname === '/chat/spaces' || pathname.startsWith('/chat/spaces/')) {
-    return <SpaceList />;
+    return (
+      <Suspense fallback={null}>
+        <SpaceList />
+      </Suspense>
+    );
   }
   return <PersonalConversationList />;
 }
@@ -71,14 +75,9 @@ export function ConversationList() {
 function PersonalConversationList() {
   const navigate = useNavigate();
   const { sessionId } = useParams();
+  const { openProjectDrawer, requestDeleteProject } = useChatLayout();
   const [archived, setArchived] = useState(false);
   const [keyword, setKeyword] = useState('');
-
-  const [projectDrawerOpen, setProjectDrawerOpen] = useState(false);
-  const [projectDrawerId, setProjectDrawerId] = useState<string | undefined>();
-  const [projectDrawerTab, setProjectDrawerTab] = useState<'config' | 'files'>('config');
-  const [projectDrawerKey, setProjectDrawerKey] = useState(0);
-  const [deletingProject, setDeletingProject] = useState<Project | null>(null);
 
   const isSearching = Boolean(keyword.trim());
   const listScope = !archived && !isSearching ? 'unassigned' : 'all';
@@ -99,19 +98,17 @@ function PersonalConversationList() {
     else groups.push({ label, items: [session] });
   }
 
-  const openCreateProject = () => {
-    setProjectDrawerId(undefined);
-    setProjectDrawerTab('config');
-    setProjectDrawerKey((k) => k + 1);
-    setProjectDrawerOpen(true);
-  };
+  const openCreateProject = () => openProjectDrawer();
 
-  const openEditProject = (project: Project, tab: 'config' | 'files' = 'config') => {
-    setProjectDrawerId(project.id);
-    setProjectDrawerTab(tab);
-    setProjectDrawerKey((k) => k + 1);
-    setProjectDrawerOpen(true);
-  };
+  const openEditProject = (project: Project, tab: 'config' | 'files' = 'config') =>
+    openProjectDrawer({ projectId: project.id, initialTab: tab });
+
+  const handleDeleteProject = (project: Project) =>
+    requestDeleteProject(project, (deletedSessions) => {
+      if (deletedSessions && currentSession?.project_id === project.id) {
+        void navigate('/chat');
+      }
+    });
 
   const renderSessionRow = (session: Session, showProjectTag = false) => {
     const active = session.id === sessionId;
@@ -240,7 +237,7 @@ function PersonalConversationList() {
               activeProjectId={currentSession?.project_id}
               onCreateProject={openCreateProject}
               onEditProject={openEditProject}
-              onDeleteProject={setDeletingProject}
+              onDeleteProject={handleDeleteProject}
               onNewChatInProject={(project) =>
                 void navigate(`/chat?project=${encodeURIComponent(project.id)}`)
               }
@@ -303,25 +300,6 @@ function PersonalConversationList() {
           已归档对话
         </Button>
       )}
-
-      <ProjectDrawer
-        open={projectDrawerOpen}
-        projectId={projectDrawerId}
-        initialTab={projectDrawerTab}
-        sessionKey={projectDrawerKey}
-        onOpenChange={setProjectDrawerOpen}
-        onRequestDelete={setDeletingProject}
-      />
-
-      <DeleteProjectDialog
-        project={deletingProject}
-        onClose={() => setDeletingProject(null)}
-        onDeleted={(project, deletedSessions) => {
-          if (deletedSessions && currentSession?.project_id === project.id) {
-            void navigate('/chat');
-          }
-        }}
-      />
     </aside>
   );
 }

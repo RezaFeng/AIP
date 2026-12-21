@@ -2,7 +2,7 @@ import { useQuery } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
 import { matchPath, useLocation, useNavigate } from 'react-router';
 import { toast } from 'sonner';
-import { spaceApi } from '@/api/spaces';
+import { fetchSpaceList, spaceListKey } from '@/api/spaceList';
 import { useCurrentUser } from '@/features/auth/useCurrentUser';
 import { useUiStore } from '@/layouts/uiStore';
 import {
@@ -11,7 +11,6 @@ import {
   requestDesktopNotificationPermission,
   showDesktopNotification,
 } from '@/utils/desktopNotify';
-import { spaceKeys } from './queries';
 
 interface SpaceSnapshot {
   unreadCount: number;
@@ -92,11 +91,11 @@ export function useGlobalSpaceNotifications() {
   const activeSpaceId = match?.params.spaceId;
 
   const { data: spaces } = useQuery({
-    queryKey: spaceKeys.list(false),
+    queryKey: spaceListKey(false),
     enabled: Boolean(currentUser),
-    queryFn: ({ signal }) => spaceApi.list(false, signal),
+    queryFn: ({ signal }) => fetchSpaceList(false, signal),
     refetchInterval: POLL_INTERVAL_MS,
-    refetchIntervalInBackground: true,
+    refetchIntervalInBackground: false,
     refetchOnWindowFocus: true,
   });
 

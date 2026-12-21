@@ -31,7 +31,7 @@ let previewChunkWarmed = false;
 let docxChunkWarmed = false;
 
 /** 幂等预热 FilePreview 与 @file-viewer/docx 子包，消除首次打开 Word 时的动态 chunk 延迟。 */
-export function warmPreviewChunks(includeDocx = true) {
+function warmPreviewChunks(includeDocx = true) {
   if (!previewChunkWarmed) {
     previewChunkWarmed = true;
     void import('./FilePreview').catch(() => {
@@ -46,19 +46,8 @@ export function warmPreviewChunks(includeDocx = true) {
   }
 }
 
-/** 在浏览器空闲时预热预览模块，兼容不支持 requestIdleCallback 的环境。 */
-export function scheduleIdleWarmPreview(includeDocx = true): () => void {
-  if (typeof window === 'undefined') return () => {};
-  if (typeof window.requestIdleCallback === 'function') {
-    const id = window.requestIdleCallback(() => warmPreviewChunks(includeDocx));
-    return () => window.cancelIdleCallback(id);
-  }
-  const timer = window.setTimeout(() => warmPreviewChunks(includeDocx), 200);
-  return () => window.clearTimeout(timer);
-}
-
 /** 预取文件二进制到 TanStack Query 缓存并同步预热对应渲染模块；超过 20 MB 不做悬停预取。 */
-export function prefetchArtifactFile(queryClient: QueryClient, file: FileRef) {
+function prefetchArtifactFile(queryClient: QueryClient, file: FileRef) {
   if (!file.available) return;
   if ((file.byte_size ?? 0) > MAX_PREFETCH_BYTES) return;
   void queryClient.prefetchQuery(artifactFileQueryOptions(file));

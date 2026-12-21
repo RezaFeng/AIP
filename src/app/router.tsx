@@ -1,7 +1,5 @@
 import { createBrowserRouter, Navigate, Outlet } from 'react-router';
 import { RequireAuth } from '@/features/auth/RequireAuth';
-import { AdminIndexRedirect, AdminLayout } from '@/layouts/AdminLayout';
-import { AppLayout } from '@/layouts/AppLayout';
 import { PendingPage } from '@/pages/PendingPage';
 import { RouteError } from '@/pages/RouteError';
 
@@ -17,11 +15,16 @@ export const router = createBrowserRouter([
   {
     path: '/',
     HydrateFallback: EmptyFallback,
-    element: (
-      <RequireAuth>
-        <AppLayout />
-      </RequireAuth>
-    ),
+    lazy: async () => {
+      const { AppLayout } = await import('@/layouts/AppLayout');
+      return {
+        Component: () => (
+          <RequireAuth>
+            <AppLayout />
+          </RequireAuth>
+        ),
+      };
+    },
     errorElement: <RouteError />,
     children: [
       { index: true, element: <Navigate to="/workbench" replace /> },
@@ -65,14 +68,24 @@ export const router = createBrowserRouter([
   {
     path: '/admin',
     HydrateFallback: EmptyFallback,
-    element: (
-      <RequireAuth>
-        <AdminLayout />
-      </RequireAuth>
-    ),
+    lazy: async () => {
+      const { AdminLayout } = await import('@/layouts/AdminLayout');
+      return {
+        Component: () => (
+          <RequireAuth>
+            <AdminLayout />
+          </RequireAuth>
+        ),
+      };
+    },
     errorElement: <RouteError />,
     children: [
-      { index: true, element: <AdminIndexRedirect /> },
+      {
+        index: true,
+        lazy: async () => ({
+          Component: (await import('@/layouts/AdminLayout')).AdminIndexRedirect,
+        }),
+      },
       {
         path: 'models',
         element: (

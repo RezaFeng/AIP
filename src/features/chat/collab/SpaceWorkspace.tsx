@@ -1,12 +1,11 @@
 import { Bot, Clock3, FolderOpen, LoaderCircle, RefreshCw, Upload, X } from 'lucide-react';
-import { lazy, Suspense, useCallback, useEffect, useState, type ReactNode } from 'react';
+import { lazy, Suspense, useCallback, useState, type ReactNode } from 'react';
 import type { FileRef } from '@/api/chat';
 import { FileTypeIcon } from '@/components/fileType';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
-import { scheduleIdleWarmPreview } from '../filePreviewPrefetch';
 import { TONE_DOT_CLASS, type SubagentTone } from '../subagentStatus';
 
 const loadPreview = () => import('../FilePreview');
@@ -224,8 +223,6 @@ export function SpaceWorkspace({
   renderAutomationTab,
   onDownloadFile,
 }: Props) {
-  useEffect(() => scheduleIdleWarmPreview(true), []);
-
   const closeButton = (
     <Tooltip>
       <TooltipTrigger

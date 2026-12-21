@@ -1,13 +1,12 @@
 import { spring, useShouldReduceMotion, useTempoTransition } from '@animate-ui/react/utils/motion';
 import { Sparkles } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
-import { createContext, useContext } from 'react';
+import { createContext, lazy, Suspense, useContext } from 'react';
 import type { Agent, DefaultAgentSummary, ThinkingMode } from '@/api/agents';
 import type { TaskListSnapshot } from '@/api/chat';
 import type { SkillSummary } from '@/api/extensions';
 import type { Project } from '@/api/projects';
 import type { ThreadComponents } from '@/components/assistant-ui/elements/thread.aui';
-import { ApprovalCard } from './ApprovalCard';
 import { ComposerStartControls } from './Composer';
 import { ComposerMentionInput } from './MentionInput';
 import { YPointAssistantMessage, YPointUserMessage } from './MessageList';
@@ -18,6 +17,10 @@ import type { Approval } from './reply';
 import { ScrollToBottom } from './ScrollToBottom';
 import type { SubagentThreadView } from './subagentStatus';
 import type { SubagentTabTarget } from './Workspace';
+
+const ApprovalCard = lazy(() =>
+  import('./ApprovalCard').then((m) => ({ default: m.ApprovalCard })),
+);
 
 export interface ChatComposerState {
   defaultAgent?: DefaultAgentSummary;
@@ -113,7 +116,9 @@ function SessionComposerTop() {
             transition={popTransition}
             className="relative z-10 mb-2 origin-bottom"
           >
-            <ApprovalCard approval={pendingApproval} />
+            <Suspense fallback={null}>
+              <ApprovalCard approval={pendingApproval} />
+            </Suspense>
           </motion.div>
         )}
       </AnimatePresence>

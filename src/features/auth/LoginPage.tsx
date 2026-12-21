@@ -10,10 +10,10 @@ import { Navigate, useLocation, useNavigate } from 'react-router';
 import { toast } from 'sonner';
 import { z } from 'zod';
 import { fetchSetupStatus, login } from '@/api/auth';
-import collaborateImg from '@/assets/login/collaborate.png';
-import compatibleImg from '@/assets/login/compatible.png';
-import connectImg from '@/assets/login/connect.png';
-import evolveImg from '@/assets/login/evolve.png';
+import collaborateImg from '@/assets/login/collaborate.webp';
+import compatibleImg from '@/assets/login/compatible.webp';
+import connectImg from '@/assets/login/connect.webp';
+import evolveImg from '@/assets/login/evolve.webp';
 import { BrandMark } from '@/components/BrandMark';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
@@ -102,6 +102,22 @@ export function LoginPage() {
   const [showPassword, setShowPassword] = useState(false);
   const [identifierScope, shakeIdentifier] = useShake<HTMLDivElement>();
   const [passwordScope, shakePassword] = useShake<HTMLDivElement>();
+
+  useEffect(() => {
+    const urls = SHOWCASE_SLIDES.slice(1).map((item) => item.image);
+    const preload = () => {
+      for (const url of urls) {
+        const img = new Image();
+        img.src = url;
+      }
+    };
+    if (typeof window.requestIdleCallback === 'function') {
+      const id = window.requestIdleCallback(preload);
+      return () => window.cancelIdleCallback(id);
+    }
+    const timer = window.setTimeout(preload, 400);
+    return () => window.clearTimeout(timer);
+  }, []);
 
   useEffect(() => {
     if (reduce) return;

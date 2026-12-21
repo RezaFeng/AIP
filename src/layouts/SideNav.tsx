@@ -1,6 +1,8 @@
 import * as SidebarPrimitive from '@animate-ui/react/primitives/sidebar';
+import { useQuery } from '@tanstack/react-query';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { Link, matchPath, useLocation } from 'react-router';
+import { fetchSpaceList, spaceListKey } from '@/api/spaceList';
 import { breakpoints } from '@/app/breakpoints';
 import { PanelLeftClose } from '@/components/animate-ui/icons/panel-left-close';
 import { PanelLeftOpen } from '@/components/animate-ui/icons/panel-left-open';
@@ -19,7 +21,6 @@ import {
   useSidebar,
 } from '@/components/ui/sidebar';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
-import { useSpaces } from '@/features/chat/collab/queries';
 import { MessageCenterButton } from '@/features/governance/MessageCenterButton';
 import { useMinWidth } from '@/hooks/useMediaQuery';
 import { AccountMenu, type ShellSwitch } from './AccountMenu';
@@ -43,12 +44,13 @@ export function SideNav({ items, collapsed, onToggle, switchTo }: Props) {
   const conversationsHidden = useUiStore((s) => s.conversationsHidden);
   const toggleConversations = useUiStore((s) => s.toggleConversations);
   const showConversationsToggle = Boolean(activeItem?.hasConversations && isLaptopUp && !isMobile);
-  const { data: spaces = [] } = useSpaces(false);
   const activeSpaceId = matchPath('/chat/spaces/:spaceId', pathname)?.params.spaceId;
-  const totalSpaceUnread = spaces.reduce(
-    (sum, s) => sum + (s.id === activeSpaceId ? 0 : (s.unread_count ?? 0)),
-    0,
-  );
+  const { data: totalSpaceUnread = 0 } = useQuery({
+    queryKey: spaceListKey(false),
+    queryFn: ({ signal }) => fetchSpaceList(false, signal),
+    select: (spaces) =>
+      spaces.reduce((sum, s) => sum + (s.id === activeSpaceId ? 0 : (s.unread_count ?? 0)), 0),
+  });
 
   return (
     <>

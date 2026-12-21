@@ -104,17 +104,18 @@ export function resolveOfficeFontSlugs(fontNames: Iterable<string>): OfficeFontS
 function ensurePdfFallbackOrderObserver(head: HTMLHeadElement) {
   if (officeFontsObserver) return;
   officeFontsObserver = new MutationObserver((mutations) => {
-    const hasPdfFallback = mutations.some((mutation) =>
-      Array.from(mutation.addedNodes).some(
-        (node) =>
+    const firstFontLink = head.querySelector<HTMLLinkElement>(`link[${OFFICE_FONT_ATTR}]`);
+    if (!firstFontLink) return;
+    for (const mutation of mutations) {
+      for (const node of mutation.addedNodes) {
+        if (
           node instanceof HTMLStyleElement &&
-          node.dataset.fileViewerPdfCjkFallbackFamily !== undefined,
-      ),
-    );
-    if (!hasPdfFallback) return;
-    const links = head.querySelectorAll<HTMLLinkElement>(`link[${OFFICE_FONT_ATTR}]`);
-    for (const link of links) {
-      head.appendChild(link);
+          node.dataset.fileViewerPdfCjkFallbackFamily !== undefined
+        ) {
+          // 仅前移单个回退 style 节点，避免反复摘插 12 个字体 <link> 触发全量 @font-face 重算
+          head.insertBefore(node, firstFontLink);
+        }
+      }
     }
   });
   officeFontsObserver.observe(head, { childList: true });

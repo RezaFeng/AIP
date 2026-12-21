@@ -1,5 +1,5 @@
 import { Bell, BellOff, Brain, Building2, LogOut, Repeat } from 'lucide-react';
-import { useState } from 'react';
+import { lazy, Suspense, useState } from 'react';
 import { useNavigate } from 'react-router';
 import type { UserTenantMembership } from '@/api/auth';
 import { MemberAvatar } from '@/components/EntityAvatar';
@@ -26,9 +26,14 @@ import {
   useSignOut,
   useSwitchTenant,
 } from '@/features/auth/useCurrentUser';
-import { MemoryCenterDialog } from '@/features/memories/MemoryCenterDialog';
 import { useMemoryOverview } from '@/features/memories/queries';
 import { useDesktopNotifyControl } from './DesktopNotifyControl';
+
+const MemoryCenterDialog = lazy(() =>
+  import('@/features/memories/MemoryCenterDialog').then((m) => ({
+    default: m.MemoryCenterDialog,
+  })),
+);
 
 export interface ShellSwitch {
   label: string;
@@ -163,7 +168,11 @@ export function AccountMenu({ switchTo }: Props) {
           </DropdownMenu>
         </SidebarMenuItem>
       </SidebarMenu>
-      {memoryMounted && <MemoryCenterDialog open={memoryOpen} onOpenChange={setMemoryOpen} />}
+      {memoryMounted && (
+        <Suspense fallback={null}>
+          <MemoryCenterDialog open={memoryOpen} onOpenChange={setMemoryOpen} />
+        </Suspense>
+      )}
     </>
   );
 }

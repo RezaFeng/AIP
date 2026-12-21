@@ -7,6 +7,9 @@ import {
 import { motion } from 'motion/react';
 import {
   createContext,
+  lazy,
+  Suspense,
+  useCallback,
   useContext,
   useMemo,
   useRef,
@@ -15,27 +18,45 @@ import {
   type PointerEvent,
   type RefObject,
 } from 'react';
-import { useLocation } from 'react-router';
+import { useLocation, useNavigate } from 'react-router';
+import type { Project } from '@/api/projects';
 import { breakpoints } from '@/app/breakpoints';
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/components/ui/sheet';
 import { useMinWidth } from '@/hooks/useMediaQuery';
 import { useUiStore } from '@/layouts/uiStore';
 import { ChatWorkspace } from './ChatSession';
-import { SpaceView } from './collab/SpaceView';
 import { ConversationList } from './ConversationList';
+
+const SpaceView = lazy(() => import('./collab/SpaceView').then((m) => ({ default: m.SpaceView })));
+const ProjectDrawer = lazy(() =>
+  import('./projects/ProjectDrawer').then((m) => ({ default: m.ProjectDrawer })),
+);
+const DeleteProjectDialog = lazy(() =>
+  import('./projects/DeleteProjectDialog').then((m) => ({ default: m.DeleteProjectDialog })),
+);
 
 const MIN_WIDTH = 220;
 const MAX_WIDTH = 360;
 const MIN_CHAT_WIDTH = 480;
 const KEYBOARD_STEP = 16;
 
+interface OpenProjectDrawerOptions {
+  projectId?: string;
+  initialTab?: 'config' | 'files';
+  onCreated?: (project: Project) => void;
+}
+
 interface ChatLayout {
   /** 会话列表不可见时（窄屏抽屉或宽屏收起）由页面头部按钮打开。 */
   openConversations?: () => void;
+  openProjectDrawer: (options?: OpenProjectDrawerOptions) => void;
+  requestDeleteProject: (project: Project, onDeleted?: (deletedSessions: boolean) => void) => void;
 }
 
-const ChatLayoutContext = createContext<ChatLayout>({});
-const EMPTY_LAYOUT: ChatLayout = {};
+const ChatLayoutContext = createContext<ChatLayout>({
+  openProjectDrawer: () => undefined,
+  requestDeleteProject: () => undefined,
+});
 
 export const useChatLayout = () => useContext(ChatLayoutContext);
 
@@ -48,32 +69,108 @@ function clampWidth(value: number, containerWidth?: number) {
 
 /** 对话页：会话列表 | 对话内容（内容区自行决定是否显示文件栏）。 */
 export function ChatPage() {
+  const navigate = useNavigate();
   const isLaptopUp = useMinWidth(breakpoints.laptop);
   const conversationsWidth = useUiStore((s) => s.chatPanels.conversations);
   const resizeChatPanel = useUiStore((s) => s.resizeChatPanel);
   const conversationsHidden = useUiStore((s) => s.conversationsHidden);
   const toggleConversations = useUiStore((s) => s.toggleConversations);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [projectDrawerMounted, setProjectDrawerMounted] = useState(false);
+  const [projectDrawerOpen, setProjectDrawerOpen] = useState(false);
+  const [projectDrawerId, setProjectDrawerId] = useState<string | undefined>();
+  const [projectDrawerTab, setProjectDrawerTab] = useState<'config' | 'files'>('config');
+  const [projectDrawerKey, setProjectDrawerKey] = useState(0);
+  const projectOnCreatedRef = useRef<((project: Project) => void) | undefined>(undefined);
+  const [deletingProject, setDeletingProject] = useState<Project | null>(null);
+  const projectOnDeletedRef = useRef<((deletedSessions: boolean) => void) | undefined>(undefined);
   const { pathname } = useLocation();
   const isCollab = pathname === '/chat/spaces' || pathname.startsWith('/chat/spaces/');
   const [lastPath, setLastPath] = useState(pathname);
   const containerRef = useRef<HTMLDivElement>(null);
-  const drawerLayout = useMemo(() => ({ openConversations: () => setDrawerOpen(true) }), []);
-  const hiddenLayout = useMemo(
-    () => ({ openConversations: toggleConversations }),
-    [toggleConversations],
+
+  const openProjectDrawer = useCallback((options: OpenProjectDrawerOptions = {}) => {
+    setProjectDrawerMounted(true);
+    setProjectDrawerId(options.projectId);
+    setProjectDrawerTab(options.initialTab ?? 'config');
+    projectOnCreatedRef.current = options.onCreated;
+    setProjectDrawerKey((k) => k + 1);
+    setProjectDrawerOpen(true);
+  }, []);
+
+  const requestDeleteProject = useCallback(
+    (project: Project, onDeleted?: (deletedSessions: boolean) => void) => {
+      projectOnDeletedRef.current = onDeleted;
+      setDeletingProject(project);
+    },
+    [],
+  );
+
+  const layout = useMemo<ChatLayout>(
+    () => ({
+      openConversations: !isLaptopUp
+        ? () => setDrawerOpen(true)
+        : conversationsHidden
+          ? toggleConversations
+          : undefined,
+      openProjectDrawer,
+      requestDeleteProject,
+    }),
+    [conversationsHidden, isLaptopUp, openProjectDrawer, requestDeleteProject, toggleConversations],
   );
   if (pathname !== lastPath) {
     setLastPath(pathname);
     setDrawerOpen(false);
   }
 
+  const content = isCollab ? (
+    <Suspense fallback={null}>
+      <SpaceView />
+    </Suspense>
+  ) : (
+    <ChatWorkspace />
+  );
+
+  const projectOverlays = (
+    <>
+      {projectDrawerMounted && (
+        <Suspense fallback={null}>
+          <ProjectDrawer
+            open={projectDrawerOpen}
+            projectId={projectDrawerId}
+            initialTab={projectDrawerTab}
+            sessionKey={projectDrawerKey}
+            onOpenChange={setProjectDrawerOpen}
+            onCreated={(created) => projectOnCreatedRef.current?.(created)}
+            onRequestDelete={(project) =>
+              requestDeleteProject(project, (deletedSessions) => {
+                if (deletedSessions && pathname.startsWith('/chat/')) {
+                  void navigate('/chat');
+                }
+              })
+            }
+          />
+        </Suspense>
+      )}
+      {deletingProject && (
+        <Suspense fallback={null}>
+          <DeleteProjectDialog
+            project={deletingProject}
+            onClose={() => setDeletingProject(null)}
+            onDeleted={(_project, deletedSessions) => {
+              projectOnDeletedRef.current?.(deletedSessions);
+              projectOnDeletedRef.current = undefined;
+            }}
+          />
+        </Suspense>
+      )}
+    </>
+  );
+
   if (!isLaptopUp) {
     return (
-      <ChatLayoutContext.Provider value={drawerLayout}>
-        <div className="relative h-full min-h-0 overflow-hidden">
-          {isCollab ? <SpaceView /> : <ChatWorkspace />}
-        </div>
+      <ChatLayoutContext.Provider value={layout}>
+        <div className="relative h-full min-h-0 overflow-hidden">{content}</div>
         <Sheet open={drawerOpen} onOpenChange={setDrawerOpen}>
           <SheetContent
             side="left"
@@ -85,13 +182,14 @@ export function ChatPage() {
             <ConversationList />
           </SheetContent>
         </Sheet>
+        {projectOverlays}
       </ChatLayoutContext.Provider>
     );
   }
 
   // 中间会话列表栏由 SideNav 右缘横跨中线的圆形按钮统一切换，不受左侧栏收起影响
   return (
-    <ChatLayoutContext.Provider value={conversationsHidden ? hiddenLayout : EMPTY_LAYOUT}>
+    <ChatLayoutContext.Provider value={layout}>
       <div ref={containerRef} className="relative flex h-full min-h-0 w-full overflow-hidden">
         <DesktopConversationsDrawer
           hidden={conversationsHidden}
@@ -99,10 +197,9 @@ export function ChatPage() {
           containerRef={containerRef}
           onWidthCommit={(next) => resizeChatPanel('conversations', next)}
         />
-        <div className="relative h-full min-h-0 min-w-0 flex-1 overflow-hidden">
-          {isCollab ? <SpaceView /> : <ChatWorkspace />}
-        </div>
+        <div className="relative h-full min-h-0 min-w-0 flex-1 overflow-hidden">{content}</div>
       </div>
+      {projectOverlays}
     </ChatLayoutContext.Provider>
   );
 }
