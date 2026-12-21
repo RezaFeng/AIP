@@ -6,7 +6,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import hashlib
-from typing import Any
+from typing import Any, overload
 
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelRequest, ModelResponse, TextPart, ToolReturnPart, UserPromptPart
 from pydantic_ai.tools import Tool
@@ -192,8 +192,25 @@ class RuntimeRunConfig:
         reserve = min(int(self.max_output_tokens), win // 2) if (self.max_output_tokens and self.max_output_tokens > 0) else min(4096, win // 4)
         return max(MIN_CONTEXT_INPUT_TOKENS, win - reserve - CONTEXT_OVERHEAD_TOKENS)
 
-    def compaction_thresholds(self, *, default_window: int = DEFAULT_CONTEXT_WINDOW, policy: CompactionPolicy = DEFAULT_COMPACTION_POLICY) -> tuple[int, int]:
-        return policy.thresholds(self.effective_input_budget(default_window), min_input_tokens=MIN_CONTEXT_INPUT_TOKENS)
+    @overload
+    def compaction_thresholds(self, *, default_window: int, policy: CompactionPolicy = DEFAULT_COMPACTION_POLICY) -> tuple[int, int]: ...
+
+    @overload
+    def compaction_thresholds(self, *, default_window: None = None, policy: CompactionPolicy = DEFAULT_COMPACTION_POLICY) -> tuple[int | None, int | None]: ...
+
+    def compaction_thresholds(
+        self, *, default_window: int | None = None, policy: CompactionPolicy = DEFAULT_COMPACTION_POLICY
+    ) -> tuple[int | None, int | None]:
+        if default_window is not None:
+            return policy.thresholds(self.effective_input_budget(default_window), min_input_tokens=MIN_CONTEXT_INPUT_TOKENS)
+        if (base := self.input_budget()) is None:
+            return None, None
+        return policy.thresholds(base, min_input_tokens=MIN_CONTEXT_INPUT_TOKENS)
+
+    def compaction_keep_tokens(self, policy: CompactionPolicy = DEFAULT_COMPACTION_POLICY) -> int:
+        if (base := self.input_budget()) is None:
+            return 16_000
+        return policy.keep_tokens(base)
 
     def snapshot_metadata(self) -> dict[str, Any]:
         return {"run_id": self.run_id, "owner_id": self.owner_id, "model_id": self.model_id, "tool_count": len(self.tool_names)}

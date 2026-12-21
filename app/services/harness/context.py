@@ -182,23 +182,40 @@ def assemble_model_request_context(
         )
         raise ContextBudgetExceededError("L0 系统指令与工具 Schema 超出模型可用输入窗口" if l0_over else "当前消息超出模型可用输入窗口", report=rep)
 
+    layer_used: dict[ContextLayer, int] = dict.fromkeys(ContextLayer, 0)
+    layer_kept: dict[ContextLayer, int] = dict.fromkeys(ContextLayer, 0)
+    layer_dropped: dict[ContextLayer, int] = dict.fromkeys(ContextLayer, 0)
+    layer_used[ContextLayer.L0] = sys_tok + tool_tok
+    layer_kept[ContextLayer.L0] = int(bool(system_prompt)) + len(tool_definitions)
+    valid_layers = {ly.value: ly for ly in ContextLayer}
+    for msg, (ct, ci) in zip(base_list, costs, strict=True):
+        meta_layer = msg.metadata.get("context_layer") if isinstance(msg.metadata, dict) else None
+        if isinstance(meta_layer, str) and meta_layer in valid_layers:
+            ly = valid_layers[meta_layer]
+        elif isinstance(msg, ModelRequest) and any(isinstance(p, UserPromptPart) for p in msg.parts):
+            ly = ContextLayer.L1
+        else:
+            ly = ContextLayer.L2
+        layer_used[ly] += ct + ci + _SERIAL_TOKENS
+        layer_kept[ly] += 1
+
     kept_steer: list[ContextFragment] = []
     kept_inbox: list[ContextFragment] = []
+    kept_ids: list[str] = []
     tail: list[ModelRequest] = []
+    extra_img = 0
     for bucket, frags, is_extra in ((kept_steer, steering_fragments, False), (kept_inbox, inbox_fragments, False), (None, extra_fragments, True)):
         for f in frags:
             if not scope.allows(visibility_scope=f.visibility_scope, source_id=f.source_id):
                 dropped.append(DroppedFragmentRecord(f.fragment_id, f.layer.value, "revoked_or_unauthorized", f.token_cost(), f.source_version))
+                layer_dropped[f.layer] += 1
                 continue
             if f.fragment_id in seen_ids:
                 dups += 1
                 dropped.append(DroppedFragmentRecord(f.fragment_id, f.layer.value, "duplicate", f.token_cost(), f.source_version))
+                layer_dropped[f.layer] += 1
                 continue
             seen_ids.add(f.fragment_id)
-            cost = f.token_cost() + _MSG_FRAMING_TOKENS + _SERIAL_TOKENS
-            if strict and used + cost > avail:
-                dropped.append(DroppedFragmentRecord(f.fragment_id, f.layer.value, "budget_exceeded", cost, f.source_version))
-                continue
             if is_extra:
                 msg = build_untrusted_context_message(
                     [UntrustedDocument(source_type=f.source_type, content=f.content, label=f.label)],
@@ -208,29 +225,40 @@ def assemble_model_request_context(
                 )
                 if msg is None:
                     continue
-                tail.append(msg)
             else:
-                assert bucket is not None
+                msg = _render_input_fragment(f)
+            msg_tok, msg_img = _msg_cost(msg)
+            cost = msg_tok + msg_img + _SERIAL_TOKENS
+            if strict and used + cost > avail:
+                dropped.append(DroppedFragmentRecord(f.fragment_id, f.layer.value, "budget_exceeded", cost, f.source_version))
+                layer_dropped[f.layer] += 1
+                continue
+            if bucket is not None:
                 bucket.append(f)
-                tail.append(_render_input_fragment(f))
+            tail.append(msg)
+            kept_ids.append(f.fragment_id)
             used += cost
+            extra_img += msg_img
+            layer_used[f.layer] += cost
+            layer_kept[f.layer] += 1
 
     final_msgs = [*base_list, *tail]
     non_l0_cap = max(0, avail - sys_tok - tool_tok)
     layers = {
-        ly.value: LayerBudgetUsage(ly.value, avail if ly == ContextLayer.L0 else non_l0_cap, used if ly == ContextLayer.L0 else 0, 0, 0) for ly in ContextLayer
+        ly.value: LayerBudgetUsage(ly.value, avail if ly == ContextLayer.L0 else non_l0_cap, layer_used[ly], layer_kept[ly], layer_dropped[ly])
+        for ly in ContextLayer
     }
     rep = ContextAssemblyReport(
         win,
         out_res,
         proto,
         tool_tok,
-        base_img,
+        base_img + extra_img,
         len(final_msgs) * _SERIAL_TOKENS,
         used + proto,
         dups,
         layers,
-        tuple(f.fragment_id for f in (*kept_steer, *kept_inbox)),
+        tuple(kept_ids),
         tuple(dropped),
     )
     return AssembledModelRequest(
