@@ -20,6 +20,7 @@ from app.services.auth.approvals import build_action_binding_payload
 from app.services.runtime.attempts import append_running_events, build_ag_ui_draft, claim_run, replay_ag_ui_frames
 from app.services.runtime.interrupts import persist_interrupt, resolve_interrupt
 import app.services.runtime.lifecycle as run_manager_module
+import app.services.runtime.supervision as supervision
 from app.services.runtime.finalization import complete_run
 from app.services.runtime.lifecycle import (
     AttemptRef,
@@ -225,7 +226,7 @@ async def test_cancel_retries_heartbeat_version(tmp_path: Path, monkeypatch: pyt
     """验证心跳先推进版本号时取消仍能形成单个状态事件。"""
     engine = create_test_sqlite_engine(tmp_path / "cancel-race.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    original_change_state = run_manager_module.transition_run_state
+    original_change_state = supervision.transition_run_state
     attempts = 0
 
     async def racing_change_state(db, run, state, **kwargs):
@@ -241,7 +242,7 @@ async def test_cancel_retries_heartbeat_version(tmp_path: Path, monkeypatch: pyt
         async with sessions.begin() as db:
             run = await create_run(db, 1)
             await claim_run(db, run.id)
-        monkeypatch.setattr(run_manager_module, "transition_run_state", racing_change_state)
+        monkeypatch.setattr(supervision, "transition_run_state", racing_change_state)
         async with sessions.begin() as db:
             cancelled = await request_cancel(db, run.id, 1)
             assert cancelled.state == "cancel_requested" and attempts == 1
@@ -340,8 +341,9 @@ async def test_streaming_events_and_record_run_usage_do_not_conflict(tmp_path: P
     try:
         async with sessions.begin() as db:
             run = await create_run(db, 1)
-            attempt = attempt_from_run(await claim_run(db, run.id))
-            start_version = (await db.get(AgentRun, run.id)).version
+            claimed = await claim_run(db, run.id)
+            attempt = attempt_from_run(claimed)
+            start_version = claimed.version
 
         async def emit_batch(index: int) -> None:
             async with sessions.begin() as db:
@@ -410,7 +412,8 @@ async def test_approval_expiry(tmp_path: Path) -> None:
             await db.execute(update(RunInterrupt).where(RunInterrupt.id == interrupt_id).values(expires_at=shanghai_now(naive=True) - timedelta(seconds=1)))
             assert await expire_interrupts(db) == 1
         async with sessions.begin() as db:
-            assert (await db.get(RunInterrupt, interrupt_id)).state == InterruptState.EXPIRED
+            expired = await db.get(RunInterrupt, interrupt_id)
+            assert expired is not None and expired.state == InterruptState.EXPIRED
             timed_out = await get_owned_run(db, run.id, 1)
             assert timed_out.state == "timed_out" and timed_out.failure_code == "interrupt_expired"
             assert await expire_interrupts(db) == 0

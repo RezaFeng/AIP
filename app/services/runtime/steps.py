@@ -45,6 +45,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.context_budget import DEFAULT_COMPACTION_POLICY
+from app.core.enums.common import MessageRole
 from app.core.enums.run import InterruptKind, RunExecutionPhase, RunState, ToolActionState
 from app.core.enums.tool import ToolAuthReason
 from app.core.execution import RootBudgetExceededError
@@ -54,7 +55,7 @@ from app.core.tenant import TenantScopeMode, get_tenant_scope
 from app.db.session import tx_advisory_lock
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog
-from app.models.run import AgentRun, RunInterrupt, RunStepSnapshot, RunToolAction, ThreadMessageChunk
+from app.models.run import AgentRun, AgentRunMessage, RunInterrupt, RunStepSnapshot, RunToolAction, ThreadMessageChunk
 from app.services.auth.approvals import (
     ApprovedActionEvidence,
     allowed_session_tools,
@@ -520,6 +521,10 @@ async def persist_closed_interrupted_snapshot(
     partial_text: str = "",
     metadata: dict[str, Any] | None = None,
 ) -> RunStepSnapshot | None:
+    if run.checkpoint_id:
+        current = await load_step_snapshot(db, run.checkpoint_id, thread_id=run.thread_id)
+        if current is not None and current.run_id == run.id and current.node_name == "interrupted":
+            return current
     if state is None:
         return None
     closed_state = HarnessState(
@@ -598,14 +603,26 @@ async def fork_checkpoint_state(
 
 async def _on_terminal_run_close_snapshot(db: AsyncSession, run: AgentRun, state: str, now: datetime) -> None:
     del now
-    if (
-        state in (RunState.CANCELLED, RunState.FAILED, RunState.TIMED_OUT)
-        and db.info.get("_harness_snapshot_closed_run_id") != run.id
-        and (prior := await load_latest_thread_snapshot(db, run.thread_id)) is not None
-    ):
-        await persist_closed_interrupted_snapshot(
-            db, run, state=await load_harness_state(db, prior), parent_checkpoint_id=prior.id, step_index=int(prior.step_index)
+    if state not in (RunState.CANCELLED, RunState.FAILED, RunState.TIMED_OUT) or db.info.get("_harness_snapshot_closed_run_id") == run.id:
+        return
+    if run.checkpoint_id:
+        prior = await load_step_snapshot(db, run.checkpoint_id, thread_id=run.thread_id)
+        if prior is None or prior.run_id != run.id:
+            return
+        history = await load_harness_state(db, prior)
+    else:
+        # 排队期间结束的轮次尚未生成输入快照，保留已提交历史和本轮提问。
+        question = await db.scalar(
+            select(AgentRunMessage.content).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == MessageRole.USER, AgentRunMessage.is_deleted == 0)
         )
+        if not question:
+            return
+        prior = await load_latest_thread_snapshot(db, run.thread_id, node_names=("completed", "seed", "interrupted"))
+        history = await load_harness_state(db, prior) if prior else HarnessState()
+        history.messages.append(ModelRequest.user_text_prompt(question))
+    await persist_closed_interrupted_snapshot(
+        db, run, state=history, parent_checkpoint_id=prior.id if prior else None, step_index=prior.step_index if prior and prior.run_id == run.id else 0
+    )
 
 
 def register_harness_run_state_listeners() -> None:
