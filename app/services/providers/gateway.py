@@ -538,7 +538,7 @@ async def _failover_or_cooldown(
     return await handle_target_failure(
         exc, model_id=target.model_id, current_context_window=target.context_window,
         remaining_context_windows=[c.context_window for c in remaining],
-        is_probe=slot.is_probe, redis_enabled=redis_enabled, emitted_to_caller=emitted, provider_id=target.provider_id,
+        is_probe=slot.is_probe, redis_enabled=redis_enabled, emitted_to_caller=emitted,
     )
 
 
@@ -709,12 +709,7 @@ class GatewayStreamedResponse(StreamedResponse):
                     if self.cancelled:
                         return
                     slot.succeeded = True
-                    ttft_val = (self.provider_details or {}).get("ttft_ms")
-                    await registry.record_success(
-                        target.model_id, is_probe=slot.is_probe,
-                        ttft_ms=float(ttft_val) if isinstance(ttft_val, (int, float)) else None,
-                        redis_enabled=self._gateway.redis_enabled, provider_id=target.provider_id,
-                    )
+                    await registry.record_success(target.model_id)
                     self._gateway.record_served_target(target)
                     return
             except ModelCircuitOpenError as exc:
@@ -739,7 +734,7 @@ class GatewayModel(Model):
     def __init__(
         self, *, model_name: str, targets: Sequence[ModelTarget], temperature: float | None = None,
         max_tokens: int | None = None, thinking_mode: str = ModelThinkingMode.AUTO, session_id: str | None = None,
-        request_context: RequestContext | None = None, redis_enabled: bool = False, extra_body: Mapping[str, Any] | None = None,
+        request_context: RequestContext | None = None, redis_enabled: bool = True, extra_body: Mapping[str, Any] | None = None,
         tenant_max_concurrency: int | None = None, qos_lane: QoSLane | None = None,
     ) -> None:
         self._model_name, self.targets = model_name, tuple(targets)
@@ -927,7 +922,7 @@ class GatewayModel(Model):
                     tenant_id=self.tenant_id, tenant_max_concurrency=self.tenant_max_concurrency, qos_lane=self.qos_lane,
                 ) as slot:
                     try:
-                        response, ttft_ms = await self._invoke_target_once(target, messages, settings_map, model_request_parameters)
+                        response, _ttft_ms = await self._invoke_target_once(target, messages, settings_map, model_request_parameters)
                     except FAILOVER_EXCEPTIONS as exc:
                         record_gateway_role_usage(self._role_label, calls=1, failed=True)
                         last_error = exc
@@ -941,10 +936,7 @@ class GatewayModel(Model):
                         raise
                     record_gateway_role_usage(self._role_label, calls=1, failed=False, total_tokens=_usage_total_tokens(response.usage))
                     slot.succeeded = True
-                    await registry.record_success(
-                        target.model_id, is_probe=slot.is_probe, ttft_ms=float(ttft_ms),
-                        redis_enabled=self.redis_enabled, provider_id=target.provider_id,
-                    )
+                    await registry.record_success(target.model_id)
                     self.record_served_target(target)
                     return response
             except ModelCircuitOpenError as exc:
@@ -989,7 +981,7 @@ def build_chat_model(
     targets: Sequence[ModelTarget] | None = None, temperature: Decimal | float | None = None,
     max_output_tokens: int | None | EllipsisType = ..., thinking_mode: str | None = ModelThinkingMode.AUTO,
     session_id: str | None = None, request_context: RequestContext | None = None,
-    redis_enabled: bool = False, tenant_max_concurrency: int | None = None, qos_lane: QoSLane | None = None,
+    redis_enabled: bool = True, tenant_max_concurrency: int | None = None, qos_lane: QoSLane | None = None,
 ) -> Model:
     if targets:
         resolved = tuple(targets)
@@ -1024,9 +1016,7 @@ async def _run_non_chat_op(
             await verify_provider_target_fresh(target.provider_id, target.provider_version)
             result = await op(ctx, started)
             slot.succeeded = True
-            await get_resilience_registry().record_success(
-                target.model_id, is_probe=slot.is_probe, redis_enabled=redis_enabled, provider_id=target.provider_id,
-            )
+            await get_resilience_registry().record_success(target.model_id)
             return result
         except failover_excs as exc:
             await _failover_or_cooldown(exc, target, (), slot, redis_enabled=redis_enabled)
@@ -1036,7 +1026,7 @@ async def _run_non_chat_op(
 async def embed_texts(
     target: ModelTarget, texts: Sequence[str], *, dimensions: int | None = None, batch_size: int = 32,
     input_type: Literal["query", "document"] = "document", request_context: RequestContext | None = None,
-    redis_enabled: bool = False, qos_lane: QoSLane | None = None,
+    redis_enabled: bool = True, qos_lane: QoSLane | None = None,
 ) -> EmbeddingResult:
     """基于原生 OpenAIEmbeddingModel 调用 /embeddings，自动分批并接入并发排队与模型熔断。"""
     if not texts:
@@ -1088,7 +1078,7 @@ async def embed_texts(
 
 async def rerank_documents(
     target: ModelTarget, query: str, documents: Sequence[str], *, top_n: int | None = None,
-    request_context: RequestContext | None = None, redis_enabled: bool = False, qos_lane: QoSLane | None = None,
+    request_context: RequestContext | None = None, redis_enabled: bool = True, qos_lane: QoSLane | None = None,
 ) -> RerankResult:
     """通过共享长连接池与 ProviderHttpxAuth 调用 /rerank 接口。"""
     if not documents:

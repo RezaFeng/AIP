@@ -88,7 +88,6 @@ class BaseConfig(BaseSettings):
 
     APP_NAME: str = "y-point"
     ENV: str = "development"
-    DB_BACKEND: str = "postgresql"
     SECRET_KEY: str = "change-me"
     CREDENTIAL_ENCRYPTION_KEY: str = ""
     DEBUG: bool = True
@@ -107,18 +106,16 @@ class BaseConfig(BaseSettings):
     POSTGRESQL_DATABASE: str = Field(default="y_point", validation_alias=AliasChoices("POSTGRESQL_DATABASE", "POSTGRES_DB"))
 
     REDIS_HOST: str = "127.0.0.1"
-    REDIS_ENABLED: bool = False
     REDIS_PORT: int = 6379
     REDIS_PWD: str = ""
     REDIS_DB: int = 0
     DECODE_RESPONSES: bool = True
 
-    DB_POOL_SIZE: int = Field(default=10, ge=1, le=200, description="非 SQLite 异步数据库连接池常驻大小", examples=[10])
-    DB_MAX_OVERFLOW: int = Field(default=20, ge=0, le=200, description="非 SQLite 异步数据库连接池最大溢出连接数", examples=[20])
+    DB_POOL_SIZE: int = Field(default=10, ge=1, le=200, description="PostgreSQL 异步数据库连接池常驻大小", examples=[10])
+    DB_MAX_OVERFLOW: int = Field(default=20, ge=0, le=200, description="PostgreSQL 异步数据库连接池最大溢出连接数", examples=[20])
 
     SENSITIVE_HEADERS: str = "authorization,cookie,set-cookie,x-api-key,x-webhook-secret,x-webhook-signature"
 
-    SQLITE_DATABASE: str = "y_point.db"
     RUNTIME_RECURSION_LIMIT: int = Field(default=9999, ge=1, description="每次运行或恢复的最大步数上限，非时间限制", examples=[9999])
 
     ARTIFACT_RETENTION_DAYS: int = 30
@@ -185,7 +182,6 @@ class BaseConfig(BaseSettings):
     WORKER_LEASE_RENEW_SECONDS: float = Field(default=10.0, gt=0, description="向后兼容保留的旧版续租周期参数（秒）", examples=[10.0])
     WORKER_MAINTENANCE_LEASE_SECONDS: int = Field(default=45, ge=10, le=300, description="集群运维选主分布式租约 TTL（秒）", examples=[45])
     WORKER_SNAPSHOT_RETENTION_DAYS: int = Field(default=7, ge=0, le=3650, description="终态运行中间步骤快照与孤儿消息分块保留天数", examples=[7])
-    WORKER_SNAPSHOT_ARCHIVE_TO_S3: bool = Field(default=False, description="清理中间步骤快照前是否将轨迹 gzip 归档至 S3", examples=[False])
     MAX_PARALLEL_SUBAGENTS: int = Field(default=4, ge=1, le=32, description="单轮多 Agent 委派允许并发执行的子运行上限", examples=[4, 8])
     MAX_SUBAGENTS_PER_WAVE: int = Field(default=4, ge=1, le=16, description="delegate_to_agent 单次调用允许扇出的子任务硬上限", examples=[4])
     MAX_MAP_ITEMS_PER_CALL: int = Field(
@@ -523,22 +519,8 @@ class BaseConfig(BaseSettings):
         )
 
     @property
-    def sqlite_async_url(self) -> str:
-        if self.SQLITE_DATABASE == ":memory:":
-            return "sqlite+aiosqlite:///:memory:"
-        path = Path(self.SQLITE_DATABASE).expanduser()
-        if not path.is_absolute():
-            path = BASE_DIR / path
-        return f"sqlite+aiosqlite:///{path}"
-
-    @property
     def database_url(self) -> str:
-        backend = (self.DB_BACKEND or "postgresql").lower()
-        if backend in {"postgres", "postgresql"}:
-            return self.pg_async_url
-        if backend == "sqlite":
-            return self.sqlite_async_url
-        raise ValueError(f"Unsupported DB_BACKEND: {self.DB_BACKEND}")
+        return self.pg_async_url
 
     def to_artifact_settings(self) -> ArtifactStorageSettings:
         return ArtifactStorageSettings(
@@ -614,7 +596,7 @@ class BaseConfig(BaseSettings):
             recursion_limit=self.RUNTIME_RECURSION_LIMIT,
             stream_flush_interval_ms=self.RUN_STREAM_FLUSH_INTERVAL_MS,
             stream_flush_max_chars=self.RUN_STREAM_FLUSH_MAX_CHARS,
-            redis_enabled=self.REDIS_ENABLED,
+            redis_enabled=True,  # 待 integrator-p3 统一全仓清理
             secret_key=self.SECRET_KEY,
             agent_default_model_timeout_seconds=self.AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS,
             agent_max_model_timeout_seconds=self.AGENT_MAX_MODEL_TIMEOUT_SECONDS,
@@ -664,7 +646,6 @@ class BaseConfig(BaseSettings):
             lease_renew_seconds=self.WORKER_LEASE_RENEW_SECONDS,
             maintenance_lease_seconds=self.WORKER_MAINTENANCE_LEASE_SECONDS,
             snapshot_retention_days=self.WORKER_SNAPSHOT_RETENTION_DAYS,
-            snapshot_archive_to_s3=self.WORKER_SNAPSHOT_ARCHIVE_TO_S3,
             runtime_dir=self.WORKER_RUNTIME_DIR,
             instance_id=self.WORKER_INSTANCE_ID,
         )
@@ -740,4 +721,4 @@ def get_config(env: Optional[str] = None) -> BaseConfig:
 if __name__ == "__main__":
     cfg = get_config()
     print(cfg.model_dump())
-    print(cfg.APP_NAME, cfg.DB_BACKEND)
+    print(cfg.APP_NAME)

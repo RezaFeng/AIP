@@ -27,10 +27,8 @@ x-server: &server
     - path: ../.env
       required: false
   environment:
-    DB_BACKEND: postgresql
     POSTGRESQL_HOSTNAME: ${YPOINT_DOCKER_DB_HOST:-db}
     POSTGRESQL_PORT: ${YPOINT_DOCKER_DB_PORT:-5432}
-    REDIS_ENABLED: "true"
     REDIS_HOST: ${YPOINT_DOCKER_REDIS_HOST:-redis}
     REDIS_PORT: ${YPOINT_DOCKER_REDIS_PORT:-6379}
     ARTIFACT_S3_ENDPOINT_URL: ${DOCKER_ARTIFACT_S3_ENDPOINT_URL:-http://rustfs:9000}
@@ -185,10 +183,8 @@ services:
     <<: *server
     command: [ python, -m, app.worker ]
     environment:
-      DB_BACKEND: postgresql
       POSTGRESQL_HOSTNAME: ${YPOINT_DOCKER_DB_HOST:-db}
       POSTGRESQL_PORT: ${YPOINT_DOCKER_DB_PORT:-5432}
-      REDIS_ENABLED: "true"
       REDIS_HOST: ${YPOINT_DOCKER_REDIS_HOST:-redis}
       REDIS_PORT: ${YPOINT_DOCKER_REDIS_PORT:-6379}
       ARTIFACT_S3_ENDPOINT_URL: ${DOCKER_ARTIFACT_S3_ENDPOINT_URL:-http://rustfs:9000}

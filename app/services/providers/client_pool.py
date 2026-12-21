@@ -2,7 +2,7 @@
 """进程级引用计数 HTTP/2 长连接池、认证签名器缓存与平滑排空管理（providers 域私有模块）。"""
 
 import asyncio
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from hashlib import sha256
@@ -16,7 +16,6 @@ from loguru import logger
 import openai
 
 from app.services.providers.auth import AuthSigner, ProviderHttpxAuth, RequestContext, build_auth_signer
-from app.services.providers.resilience import get_resilience_registry
 
 _HTTP2_AVAILABLE = importlib.util.find_spec("h2") is not None
 
@@ -71,20 +70,11 @@ def _signer_digest(provider_version: int, auth_type: str, auth_config: Mapping[s
     })
 
 
-def build_rate_limit_response_hook(provider_id: int) -> Callable[[httpx.Response], Awaitable[None]]:
-    """构造 httpx response 钩子，将成功与失败响应中的限流头统一上报至 resilience 注册表。"""
-
-    async def _on_response(response: httpx.Response) -> None:
-        get_resilience_registry().observe_response_headers(provider_id, response.status_code, response.headers)
-
-    return _on_response
-
-
 def _build_http_client(profile: TransportProfile) -> httpx.AsyncClient:
     limits = httpx.Limits(max_connections=100, max_keepalive_connections=40, keepalive_expiry=60.0)
     return httpx.AsyncClient(
         http2=_HTTP2_AVAILABLE, timeout=profile.build_timeout(), limits=limits, verify=True,
-        follow_redirects=False, trust_env=True, event_hooks={"response": [build_rate_limit_response_hook(profile.provider_id)]},
+        follow_redirects=False, trust_env=True,
     )
 
 

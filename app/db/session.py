@@ -238,11 +238,10 @@ _engine_kwargs: dict = {
     "pool_recycle": 3600,
     "echo": project_config.DEBUG,
     "hide_parameters": True,
+    "pool_size": project_config.DB_POOL_SIZE,
+    "max_overflow": project_config.DB_MAX_OVERFLOW,
+    "pool_timeout": 15.0,
 }
-if (project_config.DB_BACKEND or "").lower() != "sqlite":
-    _engine_kwargs["pool_size"] = project_config.DB_POOL_SIZE
-    _engine_kwargs["max_overflow"] = project_config.DB_MAX_OVERFLOW
-    _engine_kwargs["pool_timeout"] = 15.0
 
 engine = create_async_engine(project_config.database_url, **_engine_kwargs)
 
@@ -283,7 +282,7 @@ async def get_db_session() -> AsyncGenerator[AsyncSession, None]:
 
 
 async def init_db():
-    """创建 SQLite 所需目录并验证数据库连接与映射结构。"""
+    """验证 PostgreSQL 数据库连接与映射结构。"""
     async with engine.begin() as conn:
         result = await conn.execute(text("SELECT 1"))
         await conn.run_sync(check_mapped_schema)

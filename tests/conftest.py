@@ -15,8 +15,11 @@ from app.composition import assemble_plugins, is_plugin_registries_frozen, unfre
 from app.core.config import get_config  # noqa: E402
 from app.core.settings import ArtifactStorageSettings  # noqa: E402
 from app.core.tenant import tenant_scope  # noqa: E402
+import app.db.redis_client as _redis_module  # noqa: E402
 import app.services.artifacts.blob as _blob_module  # noqa: E402
 import app.services.artifacts.derived as _derived_module  # noqa: E402
+import app.services.runtime.streaming.bus as _bus_module  # noqa: E402
+from tests.support.redis import InMemoryRedisClient  # noqa: E402
 from tests.support.s3 import InMemoryS3Client  # noqa: E402
 
 
@@ -69,6 +72,31 @@ def _default_test_tenant_scope() -> Iterator[None]:
     """默认在租户 1 作用域下运行单元测试；HTTP 请求由 MyMiddleware 强制重置为 UNSET。"""
     with tenant_scope(1):
         yield
+
+
+@pytest.fixture(autouse=True)
+def fake_redis(monkeypatch: pytest.MonkeyPatch) -> Iterator[InMemoryRedisClient]:
+    """为每条测试自动注入独立内存 Redis 客户端，100% 离线覆盖纯 Redis 路径。"""
+    client = InMemoryRedisClient()
+    _bus_module.reset_stream_hub()
+
+    async def _get_fake_redis_pool() -> InMemoryRedisClient:
+        return client
+
+    async def _create_fake_redis_pool(force: bool = False) -> InMemoryRedisClient:
+        if force:
+            client.reset()
+        _redis_module.redis_pool = client
+        return client
+
+    monkeypatch.setattr(_redis_module, "redis_pool", client)
+    monkeypatch.setattr(_redis_module, "get_redis_pool", _get_fake_redis_pool)
+    monkeypatch.setattr(_redis_module, "create_redis_connection_pool", _create_fake_redis_pool)
+    try:
+        yield client
+    finally:
+        _bus_module.reset_stream_hub()
+        client.reset()
 
 
 @pytest.fixture(autouse=True)

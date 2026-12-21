@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -147,17 +148,21 @@ async def test_5_p1_01_revoked_version_cannot_be_reborrowed_and_propagates_to_wo
     def _worker_on_invalidate(pid: int, abort: bool, reason: str, rev_ver: int | None) -> None:
         worker_pool.invalidate(pid, abort_active=abort, reason=reason, revoked_version=rev_ver)
 
-    async with WorkerWakeupSubscription(redis_enabled=False, on_provider_invalidate=_worker_on_invalidate) as sub:
+    async with WorkerWakeupSubscription(redis_enabled=True, on_provider_invalidate=_worker_on_invalidate) as sub:
         async with worker_pool.borrow(w_prof_v1) as w_lease:
             w_lease.register_abort_callback(worker_aborts.append)
-            # 模拟 API 进程触发本地/总线广播
+            # 模拟 API 进程经 Redis 控制流广播
             await notify_provider_invalidation(
                 provider_id=77,
                 abort_active=True,
                 reason="credentials_revoked",
                 revoked_version=1,
-                redis_enabled=False,
+                redis_enabled=True,
             )
+            for _ in range(50):
+                if w_lease.is_aborted:
+                    break
+                await asyncio.sleep(0.01)
             assert w_lease.is_aborted is True
             assert worker_aborts == ["credentials_revoked"]
 

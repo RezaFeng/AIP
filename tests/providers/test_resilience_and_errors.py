@@ -121,7 +121,9 @@ async def test_model_circuit_breaker_trips_and_recovers_half_open(monkeypatch: p
     reset_resilience_state()
     registry = get_resilience_registry()
     now = [1000.0]
+    epoch = [time.time()]
     monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(time, "time", lambda: epoch[0])
 
     # 连续 3 次网络/超时故障触发 30 秒冷却
     await registry.record_failure(7, is_connection_or_timeout=True)
@@ -136,6 +138,7 @@ async def test_model_circuit_breaker_trips_and_recovers_half_open(monkeypatch: p
 
     # 冷却到期后进入半开状态：仅放行 1 个探活请求
     now[0] += 31.0
+    epoch[0] += 31.0
     assert await registry.check_circuit(7) is True
     with pytest.raises(ModelCircuitOpenError):
         await registry.check_circuit(7)
@@ -146,8 +149,9 @@ async def test_model_circuit_breaker_trips_and_recovers_half_open(monkeypatch: p
 
     # 再次到期并探活成功，立即彻底清除冷却
     now[0] += 40.0
+    epoch[0] += 40.0
     assert await registry.check_circuit(7) is True
-    await registry.record_success(7, is_probe=True, ttft_ms=25.0)
+    await registry.record_success(7)
     assert registry.is_cooling(7) is False
     assert await registry.check_circuit(7) is False
 
@@ -418,17 +422,20 @@ async def test_aborted_half_open_probe_restores_window_and_redis_mget_sync(monke
     reset_resilience_state()
     registry = get_resilience_registry()
     now = [2000.0]
+    epoch = [time.time()]
     monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(time, "time", lambda: epoch[0])
 
     await registry.open_cooldown(77, 503, 10.0)
     assert registry.is_cooling(77) is True
     now[0] += 11.0
+    epoch[0] += 11.0
     assert await registry.check_circuit(77) is True
     # 探活未得出上游健康结论即中止，释放后不应留下 20s 冷却锁
     await registry.release_probe(77)
     assert registry.is_cooling(77) is False
     assert await registry.check_circuit(77) is True
-    await registry.record_success(77, is_probe=True)
+    await registry.record_success(77)
     assert registry.is_cooling(77) is False
 
     # 测试 Redis register_script (EVALSHA) 与 MGET 批量同步路径
@@ -487,92 +494,6 @@ async def test_aborted_half_open_probe_restores_window_and_redis_mget_sync(monke
     assert tok is not None
     assert registered_scripts == 1
     await registry.release_concurrency_slot(700, tok, redis_enabled=True)
-
-
-@pytest.mark.anyio
-async def test_redis_half_open_probe_mutex_across_workers(monkeypatch: pytest.MonkeyPatch) -> None:
-    """[Audit P1] 验证多 Worker Redis SET NX EX 半开互斥、Lua compare-and-delete 防误删与抢锁失败本地退避。"""
-    import app.services.providers.resilience as resilience_mod
-    from app.services.providers.resilience import PROBE_RACE_BACKOFF_SECONDS, ModelResilienceRegistry
-
-    now = [3000.0]
-    monkeypatch.setattr(time, "monotonic", lambda: now[0])
-    kv: dict[str, str] = {}
-    set_calls: list[tuple[str, bool, int | None]] = []
-    lua_evals: list[tuple[str, str]] = []
-
-    class _FakeProbeRedis:
-        async def mget(self, keys: list[str]) -> list[str | None]:
-            return [kv.get(k) for k in keys]
-
-        async def setex(self, key: str, _ttl: int, value: str) -> bool:
-            kv[key] = value
-            return True
-
-        async def set(self, key: str, value: str, *, nx: bool = False, ex: int | None = None) -> bool:
-            set_calls.append((key, nx, ex))
-            if nx and key in kv:
-                return False
-            kv[key] = value
-            return True
-
-        async def eval(self, _script: str, numkeys: int, key: str, token: str) -> int:
-            assert numkeys == 1
-            lua_evals.append((key, token))
-            if kv.get(key) == token:
-                del kv[key]
-                return 1
-            return 0
-
-        async def delete(self, key: str) -> int:
-            return 1 if kv.pop(key, None) is not None else 0
-
-    fake_redis = _FakeProbeRedis()
-
-    async def _fake_pool() -> _FakeProbeRedis:
-        return fake_redis
-
-    monkeypatch.setattr(resilience_mod, "get_redis_pool", _fake_pool)
-
-    worker_a = ModelResilienceRegistry()
-    worker_b = ModelResilienceRegistry()
-
-    # 两个 Worker 均感知模型 42 进入 10s 冷却
-    await worker_a.open_cooldown(42, 503, 10.0, redis_enabled=True)
-    await worker_b.open_cooldown(42, 503, 10.0, redis_enabled=True)
-
-    # 冷却到期，清除冷却键模拟 TTL 到期
-    now[0] += 11.0
-    kv.pop("ypoint:model:cooldown:42", None)
-
-    # Worker A 抢到 Redis SET NX EX 半开探活互斥锁
-    assert await worker_a.check_circuit(42, redis_enabled=True) is True
-    assert "ypoint:model:probe:42" in kv
-    assert set_calls[-1][0] == "ypoint:model:probe:42"
-    assert set_calls[-1][1] is True
-    assert (set_calls[-1][2] or 0) >= 1
-
-    # Worker B 抢锁失败时触发本地短退避，防止同进程惊群打爆 Redis
-    with pytest.raises(ModelCircuitOpenError):
-        await worker_b.check_circuit(42, redis_enabled=True)
-    assert worker_b.is_cooling(42) is True
-
-    # 伪造锁被他人接管：Worker A 持旧 token 调用 Lua compare-and-delete 绝不能误删他人锁
-    kv["ypoint:model:probe:42"] = "other-worker-token"
-    await worker_a.release_probe(42, redis_enabled=True)
-    assert kv["ypoint:model:probe:42"] == "other-worker-token"
-    assert len(lua_evals) == 1
-
-    # 清除他人锁并等 Worker B 本地退避结束后，Worker B 正常接棒探活
-    kv.pop("ypoint:model:probe:42", None)
-    now[0] += PROBE_RACE_BACKOFF_SECONDS + 0.1
-    assert await worker_b.check_circuit(42, redis_enabled=True) is True
-    assert "ypoint:model:probe:42" in kv
-
-    # Worker B 探活成功，清理 probe 与 cooldown 键
-    await worker_b.record_success(42, is_probe=True, redis_enabled=True)
-    assert "ypoint:model:probe:42" not in kv
-    assert worker_b.is_cooling(42) is False
 
 
 @pytest.mark.anyio
