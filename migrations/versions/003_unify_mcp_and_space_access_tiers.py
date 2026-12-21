@@ -56,22 +56,10 @@ def upgrade() -> None:
             server_default="inherit",
         )
 
-    op.execute(
-        "UPDATE yp_mcp_connection SET approval_mode = 'controlled_write' "
-        "WHERE approval_mode IN ('always', 'writes')"
-    )
-    op.execute(
-        "UPDATE yp_mcp_connection SET approval_mode = 'auto_approve' "
-        "WHERE approval_mode = 'never'"
-    )
-    op.execute(
-        "UPDATE yp_agent_mcp_connection SET approval_mode = 'controlled_write' "
-        "WHERE approval_mode IN ('always', 'writes')"
-    )
-    op.execute(
-        "UPDATE yp_agent_mcp_connection SET approval_mode = 'auto_approve' "
-        "WHERE approval_mode = 'never'"
-    )
+    op.execute("UPDATE yp_mcp_connection SET approval_mode = 'controlled_write' WHERE approval_mode IN ('always', 'writes')")
+    op.execute("UPDATE yp_mcp_connection SET approval_mode = 'auto_approve' WHERE approval_mode = 'never'")
+    op.execute("UPDATE yp_agent_mcp_connection SET approval_mode = 'controlled_write' WHERE approval_mode IN ('always', 'writes')")
+    op.execute("UPDATE yp_agent_mcp_connection SET approval_mode = 'auto_approve' WHERE approval_mode = 'never'")
 
     with op.batch_alter_table("yp_collab_space") as batch_op:
         batch_op.alter_column(
@@ -105,22 +93,10 @@ def downgrade() -> None:
             server_default="controlled_write",
         )
 
-    op.execute(
-        "UPDATE yp_agent_mcp_connection SET approval_mode = 'writes' "
-        "WHERE approval_mode IN ('controlled_write', 'read_only')"
-    )
-    op.execute(
-        "UPDATE yp_agent_mcp_connection SET approval_mode = 'never' "
-        "WHERE approval_mode = 'auto_approve'"
-    )
-    op.execute(
-        "UPDATE yp_mcp_connection SET approval_mode = 'writes' "
-        "WHERE approval_mode IN ('controlled_write', 'read_only')"
-    )
-    op.execute(
-        "UPDATE yp_mcp_connection SET approval_mode = 'never' "
-        "WHERE approval_mode = 'auto_approve'"
-    )
+    op.execute("UPDATE yp_agent_mcp_connection SET approval_mode = 'writes' WHERE approval_mode IN ('controlled_write', 'read_only')")
+    op.execute("UPDATE yp_agent_mcp_connection SET approval_mode = 'never' WHERE approval_mode = 'auto_approve'")
+    op.execute("UPDATE yp_mcp_connection SET approval_mode = 'writes' WHERE approval_mode IN ('controlled_write', 'read_only')")
+    op.execute("UPDATE yp_mcp_connection SET approval_mode = 'never' WHERE approval_mode = 'auto_approve'")
 
     with op.batch_alter_table("yp_agent_mcp_connection") as batch_op:
         batch_op.alter_column(

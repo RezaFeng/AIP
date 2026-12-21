@@ -16,7 +16,6 @@ from tests.support.models import (
     ScriptedChatModel,
     ai_text,
     ai_tool_calls,
-    extract_all_text,
     make_test_tool,
     resolved_toolset,
 )
@@ -59,8 +58,13 @@ async def test_e2e_harness_worker_dispatch_delegation_and_step_fork(tmp_path: Pa
     async with environment(tmp_path) as (sessions, client, headers):
         # 1. 创建可委派专员智能体（先授权测试平台模型给全租户）
         from app.models.governance import ResourceGrant
+
         async with sessions.begin() as db:
-            db.add(ResourceGrant(tenant_id=None, resource_type="model", resource_id=1, grantee_type="platform_all", grantee_id="*", access_level="use", granted_by_user_id=1))
+            db.add(
+                ResourceGrant(
+                    tenant_id=None, resource_type="model", resource_id=1, grantee_type="platform_all", grantee_id="*", access_level="use", granted_by_user_id=1
+                )
+            )
         spec = await client.post(
             "/api/v2/agents",
             headers=headers,
@@ -201,9 +205,7 @@ async def test_e2e_tool_approval_call_id_resume_ag_ui_stream_and_eval_sample(tmp
         ag_ui_events = [
             payload
             for line in stream_resp.text.splitlines()
-            if line.startswith("data: ")
-            and isinstance((payload := json.loads(line[6:])), dict)
-            and "type" in payload
+            if line.startswith("data: ") and isinstance((payload := json.loads(line[6:])), dict) and "type" in payload
         ]
         assert ag_ui_events
         for ev in ag_ui_events:

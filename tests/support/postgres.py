@@ -211,7 +211,7 @@ async def isolated_postgres_db(
     admin_engine = create_async_engine(admin_url, isolation_level="AUTOCOMMIT")
     try:
         async with admin_engine.connect() as conn:
-            await conn.execute(text(f'CREATE DATABASE "{db_name}" TEMPLATE template0 ENCODING \'UTF8\''))
+            await conn.execute(text(f"CREATE DATABASE \"{db_name}\" TEMPLATE template0 ENCODING 'UTF8'"))
     except Exception as exc:
         await admin_engine.dispose()
         if require_pg:
@@ -235,10 +235,7 @@ async def isolated_postgres_db(
             with suppress(Exception):
                 async with admin_engine.connect() as conn:
                     await conn.execute(
-                        text(
-                            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
-                            "WHERE datname = :db_name AND pid <> pg_backend_pid()"
-                        ),
+                        text("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = :db_name AND pid <> pg_backend_pid()"),
                         {"db_name": db_name},
                     )
                     await conn.execute(text(f'DROP DATABASE IF EXISTS "{db_name}"'))

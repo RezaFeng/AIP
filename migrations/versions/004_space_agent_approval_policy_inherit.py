@@ -28,10 +28,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.execute(
-        "UPDATE yp_collab_space_agent SET approval_policy = 'trigger_user' "
-        "WHERE approval_policy = 'inherit'"
-    )
+    op.execute("UPDATE yp_collab_space_agent SET approval_policy = 'trigger_user' WHERE approval_policy = 'inherit'")
     with op.batch_alter_table("yp_collab_space_agent") as batch_op:
         batch_op.alter_column(
             "approval_policy",

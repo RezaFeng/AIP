@@ -135,9 +135,7 @@ def upgrade() -> None:
                 )
 
     if _has_column(bind, _RUN_TABLE, "root_budget_state"):
-        rows = bind.execute(
-            sa.text(f"SELECT id, root_budget_state FROM {_RUN_TABLE} WHERE root_budget_state IS NOT NULL")
-        ).all()
+        rows = bind.execute(sa.text(f"SELECT id, root_budget_state FROM {_RUN_TABLE} WHERE root_budget_state IS NOT NULL")).all()
         col_names = [spec[0] for spec in _NEW_COLUMNS if spec[0] != "root_budget_version"]
         set_clause = ", ".join(f"{name} = :{name}" for name in col_names)
         update_stmt = sa.text(f"UPDATE {_RUN_TABLE} SET {set_clause} WHERE id = :id")
@@ -170,9 +168,7 @@ def downgrade() -> None:
     present_cols = [spec[0] for spec in _NEW_COLUMNS if _has_column(bind, _RUN_TABLE, spec[0])]
     if present_cols and _has_column(bind, _RUN_TABLE, "root_budget_state"):
         select_cols = ", ".join(present_cols)
-        rows = bind.execute(
-            sa.text(f"SELECT id, parent_run_id, {select_cols} FROM {_RUN_TABLE}")
-        ).all()
+        rows = bind.execute(sa.text(f"SELECT id, parent_run_id, {select_cols} FROM {_RUN_TABLE}")).all()
         update_stmt = sa.text(f"UPDATE {_RUN_TABLE} SET root_budget_state = :state WHERE id = :id")
         for row in rows:
             row_map = row._mapping

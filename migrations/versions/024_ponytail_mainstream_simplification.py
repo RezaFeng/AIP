@@ -85,9 +85,7 @@ def downgrade() -> None:
     if cols_to_add:
         with op.batch_alter_table(_RUN_TABLE) as batch_op:
             for name, col_type, nullable, server_default, comment in cols_to_add:
-                batch_op.add_column(
-                    sa.Column(name, col_type, nullable=nullable, server_default=server_default, comment=comment)
-                )
+                batch_op.add_column(sa.Column(name, col_type, nullable=nullable, server_default=server_default, comment=comment))
 
     event_cols = _column_names(bind, _EVENT_TABLE)
     if _has_table(bind, _EVENT_TABLE) and "ag_ui_chunks" not in event_cols:

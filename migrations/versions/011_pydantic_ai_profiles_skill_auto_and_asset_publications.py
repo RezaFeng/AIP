@@ -216,11 +216,7 @@ def _backfill_asset_publications(bind: sa.Connection) -> None:
         )
     ).fetchall()
     for model_id, tenant_id, creator_id, version in active_models:
-        bind.execute(
-            sa.update(model_tbl)
-            .where(model_tbl.c.id == model_id)
-            .values(published_version=int(version or 1))
-        )
+        bind.execute(sa.update(model_tbl).where(model_tbl.c.id == model_id).values(published_version=int(version or 1)))
         if tenant_id is not None:
             existing_grant = bind.execute(
                 sa.select(grant_tbl.c.id).where(
@@ -273,43 +269,43 @@ def _backfill_asset_publications(bind: sa.Connection) -> None:
             )
         ).fetchall()
         for skill_id, current_version in skill_rows:
-            bind.execute(
-                sa.update(skill_tbl)
-                .where(skill_tbl.c.id == skill_id)
-                .values(published_version=int(current_version or 1))
-            )
+            bind.execute(sa.update(skill_tbl).where(skill_tbl.c.id == skill_id).values(published_version=int(current_version or 1)))
 
     # 3. Agent：存在活跃 ResourceGrant 时回填 published_version = version 与基础 published_snapshot
     granted_agent_ids = _active_granted_resource_ids("agent")
     if granted_agent_ids:
-        agent_rows = bind.execute(
-            sa.select(
-                agent_tbl.c.id,
-                agent_tbl.c.name,
-                agent_tbl.c.description,
-                agent_tbl.c.icon,
-                agent_tbl.c.category,
-                agent_tbl.c.tags,
-                agent_tbl.c.system_prompt,
-                agent_tbl.c.welcome_message,
-                agent_tbl.c.default_model_id,
-                agent_tbl.c.summary_model_id,
-                agent_tbl.c.fallback_model_ids,
-                agent_tbl.c.temperature,
-                agent_tbl.c.max_output_tokens,
-                agent_tbl.c.thinking_mode,
-                agent_tbl.c.model_timeout_seconds,
-                agent_tbl.c.tool_timeout_seconds,
-                agent_tbl.c.enabled,
-                agent_tbl.c.builtin_capabilities,
-                agent_tbl.c.delegation_card,
-                agent_tbl.c.prompt_variables,
-                agent_tbl.c.version,
-            ).where(
-                agent_tbl.c.id.in_(granted_agent_ids),
-                agent_tbl.c.is_deleted == 0,
+        agent_rows = (
+            bind.execute(
+                sa.select(
+                    agent_tbl.c.id,
+                    agent_tbl.c.name,
+                    agent_tbl.c.description,
+                    agent_tbl.c.icon,
+                    agent_tbl.c.category,
+                    agent_tbl.c.tags,
+                    agent_tbl.c.system_prompt,
+                    agent_tbl.c.welcome_message,
+                    agent_tbl.c.default_model_id,
+                    agent_tbl.c.summary_model_id,
+                    agent_tbl.c.fallback_model_ids,
+                    agent_tbl.c.temperature,
+                    agent_tbl.c.max_output_tokens,
+                    agent_tbl.c.thinking_mode,
+                    agent_tbl.c.model_timeout_seconds,
+                    agent_tbl.c.tool_timeout_seconds,
+                    agent_tbl.c.enabled,
+                    agent_tbl.c.builtin_capabilities,
+                    agent_tbl.c.delegation_card,
+                    agent_tbl.c.prompt_variables,
+                    agent_tbl.c.version,
+                ).where(
+                    agent_tbl.c.id.in_(granted_agent_ids),
+                    agent_tbl.c.is_deleted == 0,
+                )
             )
-        ).mappings().all()
+            .mappings()
+            .all()
+        )
         for row in agent_rows:
             snapshot = {
                 "name": row["name"],
@@ -344,21 +340,25 @@ def _backfill_asset_publications(bind: sa.Connection) -> None:
     # 4. MCP 连接：存在活跃 ResourceGrant 时回填 published_version、published_snapshot 与 published_encrypted_credentials
     granted_mcp_ids = _active_granted_resource_ids("mcp_connection")
     if granted_mcp_ids:
-        mcp_rows = bind.execute(
-            sa.select(
-                mcp_tbl.c.id,
-                mcp_tbl.c.name,
-                mcp_tbl.c.config,
-                mcp_tbl.c.encrypted_credentials,
-                mcp_tbl.c.enabled,
-                mcp_tbl.c.share_credentials,
-                mcp_tbl.c.approval_mode,
-                mcp_tbl.c.version,
-            ).where(
-                mcp_tbl.c.id.in_(granted_mcp_ids),
-                mcp_tbl.c.is_deleted == 0,
+        mcp_rows = (
+            bind.execute(
+                sa.select(
+                    mcp_tbl.c.id,
+                    mcp_tbl.c.name,
+                    mcp_tbl.c.config,
+                    mcp_tbl.c.encrypted_credentials,
+                    mcp_tbl.c.enabled,
+                    mcp_tbl.c.share_credentials,
+                    mcp_tbl.c.approval_mode,
+                    mcp_tbl.c.version,
+                ).where(
+                    mcp_tbl.c.id.in_(granted_mcp_ids),
+                    mcp_tbl.c.is_deleted == 0,
+                )
             )
-        ).mappings().all()
+            .mappings()
+            .all()
+        )
         for row in mcp_rows:
             snapshot = {
                 "name": row["name"],

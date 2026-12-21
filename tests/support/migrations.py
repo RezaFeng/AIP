@@ -129,9 +129,7 @@ async def snapshot_013_business_state(conn: AsyncConnection, *, is_pg: bool) -> 
     if is_pg:
         has_proj = bool((await conn.execute(text("SELECT to_regclass('yp_memory_projection') IS NOT NULL"))).scalar_one())
     else:
-        has_proj = bool(
-            (await conn.execute(text("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='yp_memory_projection'"))).scalar_one()
-        )
+        has_proj = bool((await conn.execute(text("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='yp_memory_projection'"))).scalar_one())
     if has_proj:
         projections = [
             (
@@ -139,11 +137,7 @@ async def snapshot_013_business_state(conn: AsyncConnection, *, is_pg: bool) -> 
                 int(r[1]),
                 None if r[2] is None else _parse_vector_text(r[2]),
             )
-            for r in (
-                await conn.execute(
-                    text(f"SELECT item_id, tenant_id, {emb_col} FROM yp_memory_projection ORDER BY item_id")
-                )
-            ).fetchall()
+            for r in (await conn.execute(text(f"SELECT item_id, tenant_id, {emb_col} FROM yp_memory_projection ORDER BY item_id"))).fetchall()
         ]
     else:
         projections = [

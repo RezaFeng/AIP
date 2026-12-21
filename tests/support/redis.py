@@ -201,13 +201,7 @@ class InMemoryRedisClient(AsyncRedis):
 
     def _has_key(self, key: str) -> bool:
         self._purge_if_expired(key)
-        return (
-            key in self._kv
-            or key in self._zsets
-            or key in self._hashes
-            or key in self._lists
-            or key in self._streams
-        )
+        return key in self._kv or key in self._zsets or key in self._hashes or key in self._lists or key in self._streams
 
     def _set_expiry_ms(self, key: str, ms: float) -> None:
         if ms <= 0:
@@ -342,11 +336,7 @@ class InMemoryRedisClient(AsyncRedis):
             return 0
         lo, lo_exc = _parse_score_bound(min)
         hi, hi_exc = _parse_score_bound(max)
-        victims = [
-            member
-            for member, score in bucket.items()
-            if ((score > lo) if lo_exc else (score >= lo)) and ((score < hi) if hi_exc else (score <= hi))
-        ]
+        victims = [member for member, score in bucket.items() if ((score > lo) if lo_exc else (score >= lo)) and ((score < hi) if hi_exc else (score <= hi))]
         for member in victims:
             bucket.pop(member, None)
         if not bucket:
@@ -506,11 +496,7 @@ class InMemoryRedisClient(AsyncRedis):
             return []
         lo = _parse_stream_id(_to_str(min))
         hi = _parse_stream_id(_to_str(max))
-        matched = [
-            (eid, dict(f))
-            for eid, f in stream.entries
-            if lo <= _parse_stream_id(eid) <= hi
-        ]
+        matched = [(eid, dict(f)) for eid, f in stream.entries if lo <= _parse_stream_id(eid) <= hi]
         return matched[:count] if count is not None else matched
 
     async def xrevrange(self, name: Any, max: str = "+", min: str = "-", count: int | None = None) -> list[tuple[str, dict[str, str]]]:  # noqa: A002
@@ -521,11 +507,7 @@ class InMemoryRedisClient(AsyncRedis):
             return []
         lo = _parse_stream_id(_to_str(min))
         hi = _parse_stream_id(_to_str(max))
-        matched = [
-            (eid, dict(f))
-            for eid, f in reversed(stream.entries)
-            if lo <= _parse_stream_id(eid) <= hi
-        ]
+        matched = [(eid, dict(f)) for eid, f in reversed(stream.entries) if lo <= _parse_stream_id(eid) <= hi]
         return matched[:count] if count is not None else matched
 
     def _read_streams_once(
@@ -539,11 +521,7 @@ class InMemoryRedisClient(AsyncRedis):
             stream = self._streams.get(key)
             if not stream or not stream.entries:
                 continue
-            matched = [
-                (eid, dict(f))
-                for eid, f in stream.entries
-                if _parse_stream_id(eid) > after
-            ]
+            matched = [(eid, dict(f)) for eid, f in stream.entries if _parse_stream_id(eid) > after]
             if count is not None:
                 matched = matched[:count]
             if matched:

@@ -306,9 +306,9 @@ async def test_pg16_real_role_probe_distinguishes_migrate_vs_api_vs_worker() -> 
 
     admin = await asyncpg.connect(host=pg_host, port=pg_port, user=pg_user, password=pg_pass, database="postgres")
     try:
-        await admin.execute(f'CREATE DATABASE "{db_name}" TEMPLATE template0 ENCODING \'UTF8\'')
-        await admin.execute(f'CREATE ROLE "{mig_role}" LOGIN PASSWORD \'{pwd}\' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS')
-        await admin.execute(f'CREATE ROLE "{rt_role}" LOGIN PASSWORD \'{pwd}\' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS')
+        await admin.execute(f"CREATE DATABASE \"{db_name}\" TEMPLATE template0 ENCODING 'UTF8'")
+        await admin.execute(f"CREATE ROLE \"{mig_role}\" LOGIN PASSWORD '{pwd}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS")
+        await admin.execute(f"CREATE ROLE \"{rt_role}\" LOGIN PASSWORD '{pwd}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS")
     finally:
         await admin.close()
 

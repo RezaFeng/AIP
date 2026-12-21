@@ -698,9 +698,7 @@ def test_tools_domain_and_api_boundaries() -> None:
     expected = {"__init__.py", "definitions.py", "bindings.py", "invocation.py", "execution.py"}
     assert files == expected, f"app/services/tools/ 仅允许 4 个平铺领域模块: {files ^ expected}"
     builtin_files = {p.name for p in (tools_dir / "builtin").glob("*.py")}
-    assert builtin_files == {"__init__.py", "workspace.py", "code_execution.py"}, (
-        f"app/services/tools/builtin/ 模块集合异常: {builtin_files}"
-    )
+    assert builtin_files == {"__init__.py", "workspace.py", "code_execution.py"}, f"app/services/tools/builtin/ 模块集合异常: {builtin_files}"
 
     _assert_no_forbidden_imports(
         tools_dir,
@@ -755,9 +753,7 @@ def test_sandbox_stays_pure_and_encapsulated() -> None:
     expected = {"__init__.py", "compute.py", "mounts.py", "storage.py", "workspace.py", "lifecycle.py"}
     assert files == expected, f"app/services/sandbox/ 仅允许 5 个平铺领域模块: {files ^ expected}"
     backend_files = {p.name for p in (sandbox_dir / "backends").glob("*.py")}
-    assert backend_files == {"__init__.py", "bwrap.py", "opensandbox.py"}, (
-        f"app/services/sandbox/backends/ 模块集合异常: {backend_files}"
-    )
+    assert backend_files == {"__init__.py", "bwrap.py", "opensandbox.py"}, f"app/services/sandbox/backends/ 模块集合异常: {backend_files}"
 
 
 def test_mcp_stays_pure_and_encapsulated() -> None:
@@ -896,9 +892,7 @@ def test_foundation_service_domains_never_depend_upward() -> None:
         if rel == Path("app/core/security.py"):
             continue
         for lineno, module_name in _imported_modules(path):
-            if module_name in ("app.models.tenant", "app.models.governance") or module_name.startswith(
-                ("app.models.tenant.", "app.models.governance.")
-            ):
+            if module_name in ("app.models.tenant", "app.models.governance") or module_name.startswith(("app.models.tenant.", "app.models.governance.")):
                 tenant_model_violations.append(f"{rel}:{lineno} -> {module_name}")
     assert not tenant_model_violations, "app.models.tenant / app.models.governance 仅允许在 app/services/auth/ 与 app/models/ 内部访问:\n" + "\n".join(
         tenant_model_violations
@@ -1173,9 +1167,7 @@ def test_spaces_stays_pure_and_encapsulated() -> None:
                 create_run_violations.append(f"{rel}:{node.lineno} imports create_run")
             elif isinstance(node, ast.Call):
                 func = node.func
-                if (isinstance(func, ast.Name) and func.id == "create_run") or (
-                    isinstance(func, ast.Attribute) and func.attr == "create_run"
-                ):
+                if (isinstance(func, ast.Name) and func.id == "create_run") or (isinstance(func, ast.Attribute) and func.attr == "create_run"):
                     create_run_violations.append(f"{rel}:{node.lineno} calls create_run")
     assert not create_run_violations, (
         "app/services/spaces/ 内仅允许 timeline.py 的 launch_space_task_run 调用 create_run，"
@@ -1403,9 +1395,7 @@ def test_all_plugin_register_entrypoints_are_frozen_after_startup() -> None:
         for node in tree.body:
             if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
-            is_plugin_mutator = node.name.startswith("register_") or (
-                rel.parts[:2] == ("app", "services") and node.name.startswith(("set_", "configure_"))
-            )
+            is_plugin_mutator = node.name.startswith("register_") or (rel.parts[:2] == ("app", "services") and node.name.startswith(("set_", "configure_")))
             if not is_plugin_mutator or node.name in non_plugin_register_fns:
                 continue
             discovered_register_modules.add(mod_name)

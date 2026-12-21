@@ -10,6 +10,7 @@ import inspect
 from pathlib import Path
 import shutil
 import tempfile
+from typing import Any
 
 import httpx
 import pytest
@@ -81,11 +82,7 @@ def seed_model(
     """在测试库中快速写入 ProviderConnection + ModelCatalog（可选同步写入租户级授权）。"""
     if tenant_id is _AUTO_TENANT_ID:
         scope = get_tenant_scope()
-        resolved_tenant_id: int | None = (
-            scope.tenant_id
-            if scope.mode == TenantScopeMode.TENANT and scope.tenant_id is not None
-            else 1
-        )
+        resolved_tenant_id: int | None = scope.tenant_id if scope.mode == TenantScopeMode.TENANT and scope.tenant_id is not None else 1
     else:
         resolved_tenant_id = tenant_id
 
@@ -149,6 +146,7 @@ def seed_model(
         )
 
     return model
+
 
 _TEMPLATE_DB_PATH: Path | None = None
 
@@ -264,9 +262,7 @@ async def v2_test_env(
             await db.flush()
             for spec in users:
                 role_codes = (
-                    (BuiltinRoleCode.TENANT_ADMIN.value,)
-                    if spec.role == UserRole.ADMIN
-                    else (BuiltinRoleCode.BUILDER.value, BuiltinRoleCode.MEMBER.value)
+                    (BuiltinRoleCode.TENANT_ADMIN.value,) if spec.role == UserRole.ADMIN else (BuiltinRoleCode.BUILDER.value, BuiltinRoleCode.MEMBER.value)
                 )
                 await enroll_tenant_member(
                     db,

@@ -144,10 +144,7 @@ class _StaticComputeInstance:
                 stderr_truncated=False,
                 duration_ms=5,
             )
-        input_files = [
-            RecordedInput(filename=name, content=raw)
-            for name, raw in sorted(self._storage.inputs.items())
-        ]
+        input_files = [RecordedInput(filename=name, content=raw) for name, raw in sorted(self._storage.inputs.items())]
         self._provider.calls.append((request.source, input_files))
         item = self._provider._responses.pop(0) if len(self._provider._responses) > 1 else self._provider._responses[0]
         if callable(item):

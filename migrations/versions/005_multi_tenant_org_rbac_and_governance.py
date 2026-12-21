@@ -284,12 +284,7 @@ def _backfill_existing_live_data(bind: sa.Connection) -> None:
 
     if bind.dialect.name == "postgresql":
         for seq_tbl in ("yp_tenant", "yp_org_unit", "yp_role"):
-            bind.execute(
-                sa.text(
-                    f"SELECT setval(pg_get_serial_sequence('{seq_tbl}', 'id'), "
-                    f"GREATEST((SELECT COALESCE(MAX(id), 1) FROM {seq_tbl}), 1), true)"
-                )
-            )
+            bind.execute(sa.text(f"SELECT setval(pg_get_serial_sequence('{seq_tbl}', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM {seq_tbl}), 1), true)"))
 
     # 3. 纳管全部现存活跃用户到默认租户、根组织与 RBAC 角色绑定
     admin_rows = bind.execute(sa.text("SELECT id, role FROM yp_admin WHERE is_deleted = 0")).fetchall()
@@ -336,12 +331,7 @@ def _backfill_existing_live_data(bind: sa.Connection) -> None:
             )
 
     # 4. 迁移公开 MCP 连接 -> 全租户授权记录
-    mcp_rows = bind.execute(
-        sa.text(
-            "SELECT id, owner_id, share_credentials FROM yp_mcp_connection "
-            "WHERE visibility = 'public' AND is_deleted = 0"
-        )
-    ).fetchall()
+    mcp_rows = bind.execute(sa.text("SELECT id, owner_id, share_credentials FROM yp_mcp_connection WHERE visibility = 'public' AND is_deleted = 0")).fetchall()
     for conn_id, owner_id, share_credentials in mcp_rows:
         bind.execute(
             sa.insert(grant_tbl).values(
@@ -367,12 +357,7 @@ def _backfill_existing_live_data(bind: sa.Connection) -> None:
         )
 
     # 5. 迁移公开 Skill -> 全租户授权记录
-    skill_rows = bind.execute(
-        sa.text(
-            "SELECT id, owner_id, current_version FROM yp_skill "
-            "WHERE visibility = 'public' AND is_deleted = 0"
-        )
-    ).fetchall()
+    skill_rows = bind.execute(sa.text("SELECT id, owner_id, current_version FROM yp_skill WHERE visibility = 'public' AND is_deleted = 0")).fetchall()
     for skill_id, owner_id, current_version in skill_rows:
         bind.execute(
             sa.insert(grant_tbl).values(
@@ -394,10 +379,7 @@ def _backfill_existing_live_data(bind: sa.Connection) -> None:
 
     # 6. 迁移公开非系统默认且非空间内置 Agent -> 全租户授权记录
     agent_rows = bind.execute(
-        sa.text(
-            "SELECT id, owner_id, is_system_default FROM yp_agent_config "
-            "WHERE visibility = 'public' AND is_deleted = 0 AND space_id IS NULL"
-        )
+        sa.text("SELECT id, owner_id, is_system_default FROM yp_agent_config WHERE visibility = 'public' AND is_deleted = 0 AND space_id IS NULL")
     ).fetchall()
     for agent_id, owner_id, is_system_default in agent_rows:
         if bool(is_system_default):
@@ -501,12 +483,7 @@ def _backfill_existing_live_data(bind: sa.Connection) -> None:
             )
 
     # 8. 迁移平台公共模型目录 -> platform_all 授权记录
-    model_rows = bind.execute(
-        sa.text(
-            "SELECT id, creator_id FROM yp_model_catalog "
-            "WHERE tenant_id IS NULL AND is_deleted = 0"
-        )
-    ).fetchall()
+    model_rows = bind.execute(sa.text("SELECT id, creator_id FROM yp_model_catalog WHERE tenant_id IS NULL AND is_deleted = 0")).fetchall()
     for model_id, creator_id in model_rows:
         bind.execute(
             sa.insert(grant_tbl).values(
@@ -527,12 +504,7 @@ def _backfill_existing_live_data(bind: sa.Connection) -> None:
         )
 
     # 9. 为既有沙箱租约 scope_key 补齐租户前缀 t1:
-    bind.execute(
-        sa.text(
-            "UPDATE yp_sandbox_lease SET scope_key = 't1:' || scope_key "
-            "WHERE scope_key NOT LIKE 't%:%'"
-        )
-    )
+    bind.execute(sa.text("UPDATE yp_sandbox_lease SET scope_key = 't1:' || scope_key WHERE scope_key NOT LIKE 't%:%'"))
 
 
 def upgrade() -> None:
@@ -968,9 +940,7 @@ def upgrade() -> None:
         op.create_primary_key("yp_model_default_slot_pkey", "yp_model_default_slot", ["tenant_id", "slot"])
     else:
         with op.batch_alter_table("yp_model_default_slot", recreate="always") as batch_op:
-            batch_op.add_column(
-                sa.Column("tenant_id", sa.Integer(), server_default="0", nullable=False, comment="所属租户 ID；0 表示平台全局默认槽位")
-            )
+            batch_op.add_column(sa.Column("tenant_id", sa.Integer(), server_default="0", nullable=False, comment="所属租户 ID；0 表示平台全局默认槽位"))
             batch_op.create_primary_key("pk_yp_model_default_slot", ["tenant_id", "slot"])
 
     op.add_column("yp_agent_config", sa.Column("tenant_id", sa.Integer(), server_default="1", nullable=False, comment="所属租户 ID"))

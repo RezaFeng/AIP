@@ -46,11 +46,7 @@ def _get_table_scope_map() -> dict[str, tuple[type[Any], str]]:
     mappers = Base.registry.mappers
     if _TABLE_SCOPE_CACHE[0] == len(mappers):
         return _TABLE_SCOPE_CACHE[1]
-    mapping = {
-        m.local_table.name: (m.class_, str(getattr(m.class_, "__tenant_scope__", "strict")))
-        for m in mappers
-        if m.local_table is not None
-    }
+    mapping = {m.local_table.name: (m.class_, str(getattr(m.class_, "__tenant_scope__", "strict"))) for m in mappers if m.local_table is not None}
     _TABLE_SCOPE_CACHE = (len(mappers), mapping)
     return mapping
 
@@ -285,14 +281,18 @@ async def probe_pg_service_role(
     probe_table: str = "yp_agent_run",
 ) -> PgRoleProbeResult:
     row = (
-        await conn.execute(
-            text(
-                "SELECT current_user AS role_name, r.rolsuper AS is_superuser, r.rolbypassrls AS bypass_rls, "
-                "has_schema_privilege(current_user, 'public', 'CREATE') AS can_create_ddl "
-                "FROM pg_roles r WHERE r.rolname = current_user"
+        (
+            await conn.execute(
+                text(
+                    "SELECT current_user AS role_name, r.rolsuper AS is_superuser, r.rolbypassrls AS bypass_rls, "
+                    "has_schema_privilege(current_user, 'public', 'CREATE') AS can_create_ddl "
+                    "FROM pg_roles r WHERE r.rolname = current_user"
+                )
             )
         )
-    ).mappings().first()
+        .mappings()
+        .first()
+    )
     if row is None:
         raise RuntimeError("无法从 pg_roles 解析当前数据库角色")
     role_name = str(row["role_name"])

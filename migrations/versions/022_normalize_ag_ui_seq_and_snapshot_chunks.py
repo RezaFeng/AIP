@@ -66,6 +66,7 @@ def _valid_chunk_lens(raw_chunks: Any) -> tuple[int, list[int]] | None:
 
 def _compute_run_ag_ui_updates(rows: Sequence[Any]) -> list[tuple[int, int, dict[str, Any] | None]]:
     """计算单个运行内标准 AG-UI 事件行的连续 1-based ag_ui_seq 修复方案，确保不重复不丢帧。"""
+
     def _plan(*, force_renumber: bool) -> tuple[bool, list[tuple[int, int, dict[str, Any] | None]]]:
         cursor = 0
         updates: list[tuple[int, int, dict[str, Any] | None]] = []
@@ -111,23 +112,20 @@ def _compute_run_ag_ui_updates(rows: Sequence[Any]) -> list[tuple[int, int, dict
 def _backfill_ag_ui_seq(bind: sa.Connection) -> None:
     if not (_has_table(bind, _EVENT_TABLE) and _has_column(bind, _EVENT_TABLE, "ag_ui_seq")):
         return
-    in_clause = sa.text(
-        f"SELECT DISTINCT run_id FROM {_EVENT_TABLE} "
-        "WHERE ag_ui_seq IS NULL AND event_type IN :types"
-    ).bindparams(sa.bindparam("types", expanding=True))
+    in_clause = sa.text(f"SELECT DISTINCT run_id FROM {_EVENT_TABLE} WHERE ag_ui_seq IS NULL AND event_type IN :types").bindparams(
+        sa.bindparam("types", expanding=True)
+    )
     run_ids = [str(r[0]) for r in bind.execute(in_clause, {"types": _STANDARD_AG_UI_EVENT_TYPES}).all() if r[0]]
     if not run_ids:
         return
 
     select_rows = sa.text(
-        f"SELECT id, ag_ui_seq, ag_ui_chunks FROM {_EVENT_TABLE} "
-        "WHERE run_id = :run_id AND event_type IN :types "
-        "ORDER BY sequence ASC, id ASC"
+        f"SELECT id, ag_ui_seq, ag_ui_chunks FROM {_EVENT_TABLE} WHERE run_id = :run_id AND event_type IN :types ORDER BY sequence ASC, id ASC"
     ).bindparams(sa.bindparam("types", expanding=True))
     update_seq_only = sa.text(f"UPDATE {_EVENT_TABLE} SET ag_ui_seq = :ag_ui_seq WHERE id = :id")
-    update_seq_and_chunks = sa.text(
-        f"UPDATE {_EVENT_TABLE} SET ag_ui_seq = :ag_ui_seq, ag_ui_chunks = :ag_ui_chunks WHERE id = :id"
-    ).bindparams(sa.bindparam("ag_ui_chunks", type_=sa.JSON()))
+    update_seq_and_chunks = sa.text(f"UPDATE {_EVENT_TABLE} SET ag_ui_seq = :ag_ui_seq, ag_ui_chunks = :ag_ui_chunks WHERE id = :id").bindparams(
+        sa.bindparam("ag_ui_chunks", type_=sa.JSON())
+    )
 
     for run_id in run_ids:
         rows = bind.execute(select_rows, {"run_id": run_id, "types": _STANDARD_AG_UI_EVENT_TYPES}).all()
@@ -158,9 +156,7 @@ def _backfill_snapshot_chunks(bind: sa.Connection) -> None:
         return
 
     thread_cache: dict[tuple[int, str], tuple[dict[str, int], int]] = {}
-    update_refs_stmt = sa.text(
-        f"UPDATE {_SNAPSHOT_TABLE} SET message_refs_json = :refs WHERE id = :id"
-    ).bindparams(sa.bindparam("refs", type_=sa.JSON()))
+    update_refs_stmt = sa.text(f"UPDATE {_SNAPSHOT_TABLE} SET message_refs_json = :refs WHERE id = :id").bindparams(sa.bindparam("refs", type_=sa.JSON()))
     insert_chunk_stmt = sa.text(
         f"INSERT INTO {_CHUNK_TABLE} "
         "(tenant_id, thread_id, chunk_seq, run_id, message_json, byte_size, content_sha256, "
@@ -186,11 +182,7 @@ def _backfill_snapshot_chunks(bind: sa.Connection) -> None:
         key = (tenant_id, str(thread_id))
         if key not in thread_cache:
             existing = bind.execute(
-                sa.text(
-                    f"SELECT chunk_seq, content_sha256 FROM {_CHUNK_TABLE} "
-                    "WHERE tenant_id = :tenant_id AND thread_id = :thread_id "
-                    "ORDER BY chunk_seq ASC"
-                ),
+                sa.text(f"SELECT chunk_seq, content_sha256 FROM {_CHUNK_TABLE} WHERE tenant_id = :tenant_id AND thread_id = :thread_id ORDER BY chunk_seq ASC"),
                 {"tenant_id": tenant_id, "thread_id": str(thread_id)},
             ).all()
             sha_to_seq: dict[str, int] = {}
@@ -249,15 +241,9 @@ def upgrade() -> None:
         if _has_column(bind, "yp_model_catalog", "context_window"):
             op.execute("COMMENT ON COLUMN yp_model_catalog.context_window IS '管理员显式配置的上下文窗口 Token 数'")
         if _has_column(bind, "yp_session_inbox_event", "state"):
-            op.execute(
-                "COMMENT ON COLUMN yp_session_inbox_event.state IS "
-                "'收件箱事件状态：pending / claimed / dispatched / consumed / dead_letter / expired'"
-            )
+            op.execute("COMMENT ON COLUMN yp_session_inbox_event.state IS '收件箱事件状态：pending / claimed / dispatched / consumed / dead_letter / expired'")
         if _has_column(bind, "yp_session_inbox_event", "consumed_by_run_id"):
-            op.execute(
-                "COMMENT ON COLUMN yp_session_inbox_event.consumed_by_run_id IS "
-                "'已投递绑定或最终消费该事件的主运行 ID'"
-            )
+            op.execute("COMMENT ON COLUMN yp_session_inbox_event.consumed_by_run_id IS '已投递绑定或最终消费该事件的主运行 ID'")
 
 
 def downgrade() -> None:
@@ -265,10 +251,7 @@ def downgrade() -> None:
     enable_pg_bypass_rls(bind)
 
     if bind.dialect.name == "postgresql" and _has_column(bind, _SNAPSHOT_TABLE, "message_refs_json"):
-        op.execute(
-            f"COMMENT ON COLUMN {_SNAPSHOT_TABLE}.message_refs_json IS "
-            "'分块消息历史引用序号列表（空值表示旧全量 messages_json 快照）'"
-        )
+        op.execute(f"COMMENT ON COLUMN {_SNAPSHOT_TABLE}.message_refs_json IS '分块消息历史引用序号列表（空值表示旧全量 messages_json 快照）'")
 
     if _has_table(bind, _SNAPSHOT_TABLE) and not _has_column(bind, _SNAPSHOT_TABLE, "messages_json"):
         with op.batch_alter_table(_SNAPSHOT_TABLE) as batch_op:

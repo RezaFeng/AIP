@@ -86,7 +86,7 @@ _DELEG_MODE_DIS, _DELEG_MODE_EXP = _DM.DISABLED.value, _DM.EXPLICIT_ONLY.value
 
 
 async def _scalars(db: AsyncSession, stmt: Any) -> list[Any]:
-    return await _scalars(db, stmt)
+    return list((await db.execute(stmt)).scalars().all())
 
 
 def register_space_delegation_provider(*, roster_provider: SpaceDelegationRosterProvider, target_resolver: _svc.SpaceDelegationTargetResolver) -> None:

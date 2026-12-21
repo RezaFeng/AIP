@@ -152,9 +152,15 @@ def test_single_initial_migration_roundtrip_and_zero_drift(tmp_path: Path) -> No
         assert "ag_ui_chunks" not in event_cols
         run_cols = {col["name"] for col in inspector.get_columns("yp_agent_run")}
         for retired in (
-            "root_max_pending_unknown_model_ops", "root_reserved_model_calls", "root_reserved_tokens",
-            "root_unknown_actions", "root_unknown_model_calls", "root_unknown_tokens",
-            "root_unknown_model_ops_count", "root_written_off_model_calls", "root_written_off_tokens",
+            "root_max_pending_unknown_model_ops",
+            "root_reserved_model_calls",
+            "root_reserved_tokens",
+            "root_unknown_actions",
+            "root_unknown_model_calls",
+            "root_unknown_tokens",
+            "root_unknown_model_ops_count",
+            "root_written_off_model_calls",
+            "root_written_off_tokens",
         ):
             assert retired not in run_cols, f"yp_agent_run 不应残留已退役列 {retired}"
 

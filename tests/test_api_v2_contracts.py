@@ -44,7 +44,7 @@ async def test_swagger_ui_serves_assets_without_internet(tmp_path: Path):
         page = await env.client.get("/docs")
         assert page.status_code == 200
         assert "/api/v2/openapi.json" in page.text
-        assets = re.findall(r'''(?:src|href)=["']([^"']+)["']''', page.text)
+        assets = re.findall(r"""(?:src|href)=["']([^"']+)["']""", page.text)
         assert any(path.endswith(".js") for path in assets)
         assert any(path.endswith(".css") for path in assets)
         for path in assets:
