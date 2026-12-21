@@ -216,10 +216,10 @@ async def test_local_storage_rejects_symlinks_enforces_quota_and_serializes_conc
     )
 
     for op in (
-        storage.stat("link.txt"),
+        storage.stat_entry("workspace", "link.txt"),
         storage.read_bytes("link.txt"),
         storage.write_bytes("link.txt", b"x"),
-        storage.remove("link.txt"),
+        storage.delete_file("link.txt"),
         storage.read_bytes("dirlink/x.txt"),
         storage.write_bytes("dirlink/x.txt", b"x"),
     ):

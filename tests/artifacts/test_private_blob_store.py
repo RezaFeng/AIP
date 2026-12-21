@@ -38,7 +38,7 @@ from app.services.artifacts.store import (
     ArtifactConflictError,
     ArtifactQuotaExceededError,
     _lock_owner_quota,
-    delete_owned_artifact,
+    delete_user_artifact,
     enforce_owner_quota,
     precheck_owner_quota,
     prune_artifacts,
@@ -235,7 +235,7 @@ async def test_gc_protects_active_pending_and_sandbox_namespace_and_active_delet
         # 1. 生产删除接口拦截正在 RUNNING 使用的上传附件
         async with sessions() as db:
             with pytest.raises(ArtifactConflictError, match="未结束运行"):
-                await delete_owned_artifact(db, up_art.id, 1, settings=settings)
+                await delete_user_artifact(db, up_art.id, 1, settings=settings)
 
         # 2. 暂存 PENDING 产物，并将 expires_at 与 S3 LastModified 均拨到 2 小时前（模拟长审批中断）
         staged = await stage_generated_artifact(sessions, run.id, 1, claimed.lease_token, "draft.txt", b"important draft", settings=settings)

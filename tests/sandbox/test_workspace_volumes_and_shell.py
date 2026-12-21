@@ -237,7 +237,7 @@ async def test_streaming_deliverable_over_10mib_and_skipped_out_reporting(
         assert len(uploaded_paths) == 1
         assert len(skipped) == 1
         assert skipped[0]["filename"] == "huge.csv"
-        assert "12 MiB" in str(skipped[0]["reason"])
+        assert "12 MiB" in str(skipped[0]["reason"]) or str(12 * 1024 * 1024) in str(skipped[0]["reason"])
     finally:
         await manager.aclose()
         await engine.dispose()

@@ -4,7 +4,7 @@
 覆盖范围：
 1. 快速领域 / SQLite 用例（不标 slow）：
    - 上传完成后另一事务收紧文件数 / 单文件字节 / 总字节 -> 显式 present_files、stage_generated_artifact、
-     _complete_artifact_upload_core（含 delta_bytes == 0）均在锁内拒绝、first.txt 完好、孤儿 S3 对象已清理；
+     complete_artifact_upload（含 delta_bytes == 0）均在锁内拒绝、first.txt 完好、孤儿 S3 对象已清理；
    - effective_limit = min(original_run_authorized_limit, live_tenant_and_principal_limit)：实时收紧立即生效、
      实时放宽绝不突破 Run 原始授权上限；
    - SQLAlchemy Session 身份缓存（expire_on_commit=False）防穿透：复用已缓存旧 Tenant / ResourceGrant / AgentRun
@@ -54,8 +54,8 @@ from app.models.tenant import Tenant, TenantMember
 from app.services.artifacts import store as artifact_store
 from app.services.artifacts.codecs import ArtifactQuotaExceededError, ArtifactValidationError
 from app.services.artifacts.store import (
-    _complete_artifact_upload_core,
-    _init_artifact_upload_core,
+    complete_artifact_upload,
+    init_artifact_upload,
     build_publication_key,
     promote_pending_run_artifacts,
     save_deliverable_text,
@@ -253,7 +253,7 @@ async def test_issue43_mid_upload_quota_tighten_rejects_preserves_first_and_clea
     """时间点回归：
     1) present_files / stage_generated_artifact：first.txt 已确认后，second.txt 完成 S3 上传后由另一事务分别收紧
        文件数 / 单文件字节 / 总字节 -> 提交被拒、first.txt 完好、second.txt 孤儿 S3 对象已立即清理；
-    2) 用户上传 _complete_artifact_upload_core（即使 delta_bytes == 0）：上传完成后另一事务收紧租户配额
+    2) 用户上传 complete_artifact_upload（即使 delta_bytes == 0）：上传完成后另一事务收紧租户配额
        -> 拒绝提交、清理 staging 与未提交 formal 孤儿对象、first.txt 完好；
     3) 实时放宽租户配额绝不突破 Run/Invocation 原始授权上限（effective = min(original, live)）。
     """
@@ -412,15 +412,15 @@ async def test_issue43_mid_upload_quota_tighten_rejects_preserves_first_and_clea
             )
             assert narrowed_limits == ArtifactPublishLimits(max_single_bytes=16, max_total_bytes=40, max_file_count=2)
 
-            # 3) 用户上传 _complete_artifact_upload_core（delta_bytes == 0 场景）：
+            # 3) 用户上传 complete_artifact_upload（delta_bytes == 0 场景）：
             #    上传完成并提交不可变 formal_key 后、进入锁内终审前，另一事务分别收紧文件数/单文件/总字节 -> 拒绝并清理孤儿
             await _update_tenant_quota(sessions, wide_policy)
             # 先确认一份用户上传 u_first.txt (20 B)，此时用户已有 first.txt (20 B) + u_first.txt (20 B) = 2 份 40 B
             async with sessions() as db:
-                init1 = await _init_artifact_upload_core(db, 1, filename="u_first.txt", byte_size=20, settings=art_settings)
+                init1 = await init_artifact_upload(db, 1, filename="u_first.txt", byte_size=20, settings=art_settings)
             put_presigned_upload(init1["upload_url"], b"U" * 20, s3_client=fake_s3, content_type="text/plain")
             async with sessions() as db:
-                done1 = await _complete_artifact_upload_core(db, init1["artifact_id"], 1, settings=art_settings)
+                done1 = await complete_artifact_upload(db, init1["artifact_id"], 1, settings=art_settings)
             async with sessions() as db:
                 u_first_row = await db.get(Artifact, done1["id"])
                 assert u_first_row is not None and u_first_row.state == ArtifactState.READY
@@ -437,7 +437,7 @@ async def test_issue43_mid_upload_quota_tighten_rejects_preserves_first_and_clea
             for label, tight_policy in upload_tighten_cases:
                 await _update_tenant_quota(sessions, wide_policy)
                 async with sessions() as db:
-                    init_u = await _init_artifact_upload_core(
+                    init_u = await init_artifact_upload(
                         db,
                         1,
                         filename=f"{label}.txt",
@@ -461,7 +461,7 @@ async def test_issue43_mid_upload_quota_tighten_rejects_preserves_first_and_clea
                 monkeypatch.setattr(artifact_store, "commit_temp_blob", _commit_temp_then_tighten)
                 async with sessions() as db:
                     with pytest.raises(ArtifactQuotaExceededError):
-                        await _complete_artifact_upload_core(db, init_u["artifact_id"], 1, settings=art_settings)
+                        await complete_artifact_upload(db, init_u["artifact_id"], 1, settings=art_settings)
 
                 # staging 与未提交 formal 孤儿均已清理，first.txt 与 u_first.txt 完好无损
                 assert not fake_s3.exists(art_settings.s3_bucket, staging_obj_key)
@@ -851,13 +851,13 @@ async def test_issue43_fail_closed_48b_2files_timeout_counterexample_across_entr
                 assert p_row is not None and p_row.state == ArtifactState.PENDING
             monkeypatch.setattr(artifact_store, "resolve_live_artifact_publish_policy", orig_store_policy)
 
-            # 3) _complete_artifact_upload_core 查询租户策略超时 -> fail-closed 并清理未提交 formal 孤儿
+            # 3) complete_artifact_upload 查询租户策略超时 -> fail-closed 并清理未提交 formal 孤儿
             await _update_tenant_quota(
                 sessions,
                 {"artifact_max_file_bytes": 100, "artifact_max_total_bytes": 500, "artifact_max_file_count": 10},
             )
             async with sessions() as db:
-                init_fc = await _init_artifact_upload_core(db, 1, filename="up_fc.txt", byte_size=10, settings=art_settings)
+                init_fc = await init_artifact_upload(db, 1, filename="up_fc.txt", byte_size=10, settings=art_settings)
             _, staging_key_fc = parse_presigned_s3_url(init_fc["upload_url"])
             put_presigned_upload(init_fc["upload_url"], b"U" * 10, s3_client=fake_s3, content_type="text/plain")
 
@@ -867,7 +867,7 @@ async def test_issue43_fail_closed_48b_2files_timeout_counterexample_across_entr
             monkeypatch.setattr(artifact_store, "resolve_live_artifact_publish_policy", _timeout_tenant_policy)
             async with sessions() as db:
                 with pytest.raises(TimeoutError, match="tenant quota lookup timeout"):
-                    await _complete_artifact_upload_core(db, init_fc["artifact_id"], 1, settings=art_settings)
+                    await complete_artifact_upload(db, init_fc["artifact_id"], 1, settings=art_settings)
             monkeypatch.setattr(artifact_store, "resolve_live_artifact_publish_policy", orig_store_policy)
 
             # 仅剩 baseline + 仍在途的 staging_key_fc，绝无未提交 formal 孤儿对象，也未误晋升为 READY
@@ -893,7 +893,7 @@ async def test_issue43_soft_deleted_tenant_fails_closed_on_upload_completion(
     """回归 (a)：
     1) 租户有效但未配置自定义配额（quota_policy={}）-> 使用平台默认配额成功完成上传；
     2) 上传暂存至 staging 后，另一事务软删租户（is_deleted=1）-> 即便在预热旧 Tenant 缓存的复用 Session 上，
-       _complete_artifact_upload_core 严格 fail-closed 拒绝晋升 READY，并清理 staging 与未提交 formal 孤儿对象；
+       complete_artifact_upload 严格 fail-closed 拒绝晋升 READY，并清理 staging 与未提交 formal 孤儿对象；
     3) 缺失租户（tenant_id=999）同样严格 fail-closed。
     """
     engine = create_test_sqlite_engine(tmp_path / "issue43-soft-delete-tenant.db")
@@ -908,10 +908,10 @@ async def test_issue43_soft_deleted_tenant_fails_closed_on_upload_completion(
 
             # 1) 激活租户无自定义配额 -> 正常沿用平台默认配额完成上传
             async with sessions() as db:
-                ok_init = await _init_artifact_upload_core(db, 1, filename="default_ok.txt", byte_size=12, settings=art_settings)
+                ok_init = await init_artifact_upload(db, 1, filename="default_ok.txt", byte_size=12, settings=art_settings)
             put_presigned_upload(ok_init["upload_url"], b"D" * 12, s3_client=fake_s3, content_type="text/plain")
             async with sessions() as db:
-                ok_done = await _complete_artifact_upload_core(db, ok_init["artifact_id"], 1, settings=art_settings)
+                ok_done = await complete_artifact_upload(db, ok_init["artifact_id"], 1, settings=art_settings)
             async with sessions() as db:
                 ok_row = await db.get(Artifact, ok_done["id"])
                 assert ok_row is not None and ok_row.state == ArtifactState.READY
@@ -920,7 +920,7 @@ async def test_issue43_soft_deleted_tenant_fails_closed_on_upload_completion(
 
             # 2) 上传暂存后，另一事务将租户软删（is_deleted=1）-> 复用带旧 Tenant 缓存的 Session 完成上传必须 fail-closed
             async with sessions() as db:
-                staged_init = await _init_artifact_upload_core(db, 1, filename="after_tdelete.txt", byte_size=16, settings=art_settings)
+                staged_init = await init_artifact_upload(db, 1, filename="after_tdelete.txt", byte_size=16, settings=art_settings)
             _, staging_obj_key = parse_presigned_s3_url(staged_init["upload_url"])
             put_presigned_upload(staged_init["upload_url"], b"S" * 16, s3_client=fake_s3, content_type="text/plain")
 
@@ -935,7 +935,7 @@ async def test_issue43_soft_deleted_tenant_fails_closed_on_upload_completion(
                     other_t.is_deleted = 1
 
                 with pytest.raises(ArtifactQuotaExceededError, match="租户"):
-                    await _complete_artifact_upload_core(cached_db, staged_init["artifact_id"], 1, settings=art_settings)
+                    await complete_artifact_upload(cached_db, staged_init["artifact_id"], 1, settings=art_settings)
 
             # 行绝不为 READY，且 staging 与未提交 formal 对象均已清理，仅剩先前已提交的 ok_s3_key
             assert not fake_s3.exists(art_settings.s3_bucket, staging_obj_key)
@@ -950,7 +950,7 @@ async def test_issue43_soft_deleted_tenant_fails_closed_on_upload_completion(
         with tenant_scope(999):
             async with sessions() as db:
                 with pytest.raises(ArtifactQuotaExceededError, match="租户"):
-                    await _init_artifact_upload_core(db, 1, filename="missing_tenant.txt", byte_size=8, settings=art_settings)
+                    await init_artifact_upload(db, 1, filename="missing_tenant.txt", byte_size=8, settings=art_settings)
     finally:
         await engine.dispose()
 
