@@ -130,7 +130,8 @@ class RunPlanStore:
     def __init__(
         self, sessions: async_sessionmaker[AsyncSession], run_id: str, attempt: AttemptRef | None, *, initial_snapshot: dict[str, Any] | None = None,
     ) -> None:
-        self._sessions, self._run_id, self._attempt, self._snapshot = sessions, run_id, attempt, self._norm(initial_snapshot)
+        self._sessions, self._run_id, self._attempt = sessions, run_id, attempt
+        self._snapshot = self._norm(initial_snapshot)
     def _norm(self, raw: Mapping[str, Any] | None) -> dict[str, Any]:
         s = dict(raw) if isinstance(raw, Mapping) else {}
         rtid, rst = s.get("task_id"), s.get("task_status")

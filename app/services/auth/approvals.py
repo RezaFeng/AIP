@@ -655,7 +655,7 @@ def session_policy_output(holder: Any, *, run_settings: _Settings = None) -> dic
     return {"mode": pol.get("mode", SessionApprovalMode.ASK), "version": holder.approval_policy_version, "tools": serialize_policy_tools(pol),
             "allow_all_available": s.session_allow_all and not s.force_tool_approval, "force_approval": s.force_tool_approval}
 def build_revoked_policy(current_policy: dict | None, tool_id: int | None = None) -> dict:
-    rem = [i for i in (current_policy or {}).get("tools", ()) if i.get("connection_tool_id") != tool_id] if tool_id else []
+    rem = [i for i in (current_policy or {}).get("tools", ()) if (i.get("connection_tool_id") or i.get("tool_id")) != tool_id] if tool_id else []
     return {"mode": (current_policy or {}).get("mode", SessionApprovalMode.ALLOW_TOOLS) if rem else SessionApprovalMode.ASK, "tools": rem}
 
 def approval_preview(arguments: dict, *, tool_name: str | None = None) -> dict:
