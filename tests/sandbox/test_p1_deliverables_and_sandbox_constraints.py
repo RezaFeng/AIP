@@ -52,7 +52,6 @@ from app.services.sandbox.compute import (
     ComputeExecRequest,
     ComputeExecResult,
     ComputeInstanceStatus,
-    SandboxConfigurationError,
 )
 from app.services.sandbox.lifecycle import SandboxSessionManager
 from app.services.sandbox.mounts import (
@@ -520,7 +519,7 @@ async def test_p1_01_transient_parent_merge_failure_records_pending_retry_and_re
 
             # --- 子任务 B：进入 pending_retry 后，普通文件读取绝不隐式触发数据库历史补偿，须经显式一致性屏障或后台对账恢复 ---
             child_b, cap_b, cp_b = await _setup_completed_child("retry_auto.md", b"child-report-b")
-            monkeypatch.setattr(sandbox_ws_mod, "commit_deliverable_blobs_to_parent_workspace", _fail_once)
+            monkeypatch.setattr(sandbox_ws_mod, "_commit_deliverable_blobs_via_snapshot", _fail_once)
             with pytest.raises(OSError, match="parent storage temporarily busy"):
                 await commit_completed_isolated_workspace_outputs(
                     sessions,
@@ -876,10 +875,10 @@ class _SpyComputeBackend:
         scope_key: str | None = None,
         lock_registry: WorkspacePathLockRegistry | None = None,
     ) -> LocalPosixWorkspaceStorage:
-        ws_dir = instance.mount_plan.scope_key.replace(":", "_")
+        target_scope = scope_key or instance.mount_plan.scope_key
         return LocalPosixWorkspaceStorage(
-            scope_key=scope_key or instance.mount_plan.scope_key,
-            workspace_dir=self._ws_root / ws_dir,
+            scope_key=target_scope,
+            workspace_dir=self.resolve_workspace_host_dir(target_scope),
             workspace_readonly=instance.mount_plan.workspace_mount.read_only,
             lock_registry=lock_registry,
         )
@@ -1060,8 +1059,10 @@ async def test_p1_11_sandbox_capability_constraints_propagate_to_compute_provisi
                 await invoke_tool(py_direct, open_ctx, {"code": "print(1)", "input_artifact_ids": None})
             assert spy_backend.provisioned_plans[-1].network_deny is False
             assert spy_backend.all_exec_requests[-1].timeout_seconds == 25
+            old_open_inst = spy_backend.instances[f"spy-{len(spy_backend.provisioned_plans)}"]
+            old_open_execs = len(old_open_inst.exec_requests)
 
-            # 同一 run_net 已有 network_deny=False 活跃实例时，若新调用能力收紧为 network_enabled=False -> fail-closed
+            # 同一 run_net 已有 network_deny=False 活跃实例时，若新调用能力收紧为 network_enabled=False -> 销毁旧容器并安全重建
             deny_inv = AuthorizedInvocation(
                 invocation_id="inv-py-deny",
                 principal=build_execution_principal_from_run(run_net),
@@ -1083,8 +1084,12 @@ async def test_p1_11_sandbox_capability_constraints_propagate_to_compute_provisi
                 runtime=ToolExecutionRuntime(authorized_invocation=deny_inv),
             )
             with bind_tool_context(deny_ctx):
-                with pytest.raises(SandboxConfigurationError, match="network_enabled=False"):
-                    await invoke_tool(py_direct, deny_ctx, {"code": "print(2)", "input_artifact_ids": None})
+                deny_out = json.loads(await invoke_tool(py_direct, deny_ctx, {"code": "print(2)", "input_artifact_ids": None}))
+            assert deny_out["exit_code"] == 0
+            assert len(old_open_inst.exec_requests) == old_open_execs
+            assert old_open_inst.destroyed is True
+            assert spy_backend.provisioned_plans[-1].network_deny is True
+            assert spy_backend.all_exec_requests[-1].timeout_seconds == 7
 
             # 对全新的 isolated 运行直接以 allow_network=False + timeout_seconds=7 发起 -> 正常创建 network_deny=True 实例且 timeout=7s
             run_fresh_deny = await _seed_run(
@@ -1149,8 +1154,7 @@ async def test_adv_defect1_reused_db_active_session_sandbox_fails_closed_on_netw
     Run 1 在持久化会话 S 中以 network_enabled=True 创建容器 C1（network_deny=False）并释放进程内 run 句柄，
     但 DB 中 SandboxLease(scope_key=..., state=ACTIVE, sandbox_id=C1) 保持活跃。
     随后策略收紧为 network_enabled=False，Run 2 在同一会话 S 中调用 execute_python 与 run_command：
-    即便 manager.has_active_run(run2.id) 为 False，也必须在 acquire_for_run 与工具入口双层 fail-closed
-    抛 SandboxConfigurationError，且对 C1 零命令执行。
+    即便 manager.has_active_run(run2.id) 为 False，也必须对旧容器 C1 零新增执行并销毁重建 network_deny=True 的新容器 C2。
     """
     engine = create_test_sqlite_engine(tmp_path / "adv-defect1-net.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
@@ -1201,7 +1205,7 @@ async def test_adv_defect1_reused_db_active_session_sandbox_fails_closed_on_netw
             run2 = await _seed_run(sessions, thread_id="t-root", workspace_mode=AgentWorkspaceMode.SHARED.value)
             assert not manager.has_active_run(run2.id)
 
-            # 1) execute_python 必须 fail-closed 抛 SandboxConfigurationError 且 C1 零新增执行
+            # 1) execute_python 必须销毁旧容器 C1 并重建 network_deny=True 的新容器 C2（C1 零新增执行）
             ctx2 = ToolContext(
                 sessions=sessions,
                 run_id=run2.id,
@@ -1211,12 +1215,14 @@ async def test_adv_defect1_reused_db_active_session_sandbox_fails_closed_on_netw
                 sandbox_manager=manager,
             )
             py2 = code_execution_tool(ctx2)
-            with pytest.raises(SandboxConfigurationError, match="network_enabled=False"):
-                await invoke_tool(py2, ctx2, {"code": "print('must-not-run')", "input_artifact_ids": None})
+            out2 = json.loads(await invoke_tool(py2, ctx2, {"code": "print('rebuilt-under-deny')", "input_artifact_ids": None}))
+            assert out2["exit_code"] == 0
             assert len(c1.exec_requests) == 1
-            assert not manager.has_active_run(run2.id)
+            assert c1.destroyed is True
+            assert len(spy_backend.provisioned_plans) == 2
+            assert spy_backend.provisioned_plans[-1].network_deny is True
 
-            # 2) run_command（经 SandboxWorkspaceBackend.run）同样必须 fail-closed 且 C1 零新增执行
+            # 2) run_command（经 SandboxWorkspaceBackend.run）复用重建后的 C2 正常执行
             resolver = make_worker_tool_resolver(
                 sessions,
                 sources=(WorkspaceToolSource(), CodeExecutionToolSource()),
@@ -1226,10 +1232,16 @@ async def test_adv_defect1_reused_db_active_session_sandbox_fails_closed_on_netw
             async with sessions() as db:
                 resolved2 = await resolver(db, run2)
             ws_cap2 = next(cap for cap in resolved2.capabilities if isinstance(cap, SandboxWorkspaceCapability))
-            with pytest.raises(SandboxConfigurationError, match="network_enabled=False"):
-                await ws_cap2.workspace.run("echo must-not-run", shell=True)
+            res_cmd = await ws_cap2.workspace.run("echo rebuilt-under-deny", shell=True)
+            assert res_cmd.exit_code == 0
             assert len(c1.exec_requests) == 1
-            assert not manager.has_active_run(run2.id)
+            assert c1.destroyed is True
+            assert len(spy_backend.provisioned_plans) == 2
+            assert spy_backend.provisioned_plans[-1].network_deny is True
+            async with sessions() as db:
+                lease2 = await db.scalar(select(SandboxLease).where(SandboxLease.session_id == "s-reg"))
+                assert lease2 is not None
+                assert lease2.sandbox_id == "spy-2"
     finally:
         await manager.aclose()
         await engine.dispose()
@@ -1553,7 +1565,7 @@ async def test_adv_defect4_pending_crash_same_session_reconcile_python_and_manag
             assert isinstance(direct_blobs[0], CommittedDeliverableBlob)
 
             # 删除子目录后，直接调用 commit_isolated_run_deliverables_to_parent 仍成功落盘不可变对象
-            child_dir = child_direct_be.local_workspace_dir
+            child_dir = spy_backend.resolve_workspace_host_dir(child_direct_be._scope.scope_key)
             assert child_dir is not None and child_dir.is_dir()
             import shutil
 

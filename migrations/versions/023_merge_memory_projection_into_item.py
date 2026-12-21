@@ -293,6 +293,11 @@ def upgrade() -> None:
             f"COMMENT ON TABLE {_ITEM_TABLE} IS "
             "'记忆条目表（生效条目原位递增版本，内置强一致词法检索文本与唯一向量列，待审建议为独立行）'"
         )
+        if _has_column(bind, "yp_agent_run", "handoff_from_run_id"):
+            op.execute(
+                "COMMENT ON COLUMN yp_agent_run.handoff_from_run_id IS "
+                "'触发本轮受控转交的来源运行 ID；空值表示非转交运行'"
+            )
         if has_trgm:
             op.execute(f"CREATE INDEX IF NOT EXISTS ix_{_ITEM_TABLE}_trgm ON {_ITEM_TABLE} USING gin (search_text gin_trgm_ops)")
         if has_vector and _has_column(bind, _ITEM_TABLE, "embedding"):

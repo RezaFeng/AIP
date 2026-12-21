@@ -3,7 +3,7 @@
 
 import asyncio
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import replace
 from datetime import datetime, timedelta
 import hashlib
@@ -790,16 +790,17 @@ def _plan_snapshot_merge(
     artifact_ids: list[str] = []
     for rel, blob, data in loaded_blobs:
         existing = parent_files.get(rel)
-        if existing is None or hashlib.sha256(existing).hexdigest() == blob.sha256:
+        if existing is None:
             target_rel = rel
-            needs_write = existing is None
+            committed_paths.append(target_rel)
+        elif hashlib.sha256(existing).hexdigest() == blob.sha256:
+            continue
         else:
             detected_conflicts.append(rel)
-            target_rel, needs_write = f"output/conflict-{safe_tag}/{rel}", True
+            target_rel = f"output/conflict-{safe_tag}/{rel}"
             conflict_pairs.append((rel, target_rel))
         merged_files[target_rel] = data
-        writes.append((target_rel, data, needs_write))
-        committed_paths.append(target_rel)
+        writes.append((target_rel, data, True))
         artifact_ids.append(blob.artifact_id)
     if detected_conflicts and conflict_policy == "reject":
         raise WorkspaceOutputConflictError(
@@ -1028,6 +1029,34 @@ async def _commit_deliverable_blobs_via_snapshot(
                 ):
                     return _intent_to_commit_result(intent)
 
+            if not committed_paths and not conflict_pairs:
+                if intent_id:
+                    await persist_isolated_workspace_merge_state(
+                        sessions,
+                        child_run.id,
+                        status="merged",
+                        intent_id=intent_id,
+                        scope_key=parent_scope.scope_key,
+                        parent_run_id=child_run.parent_run_id,
+                        checkpoint_id=child_run.checkpoint_id,
+                        lease_epoch=int(child_run.lease_epoch or 0),
+                        skipped_paths=skipped_paths,
+                        declared_output_paths=declared_output_paths,
+                        parent_version=actual_version,
+                        committed=False,
+                        expected_attempt_token=expected_attempt_token,
+                    )
+                return IsolatedWorkspaceCommitResult(
+                    run_id=child_run.id,
+                    parent_run_id=child_run.parent_run_id,
+                    committed_paths=(),
+                    conflict_paths=(),
+                    skipped_paths=tuple(sorted(set(skipped_paths))),
+                    parent_version=actual_version,
+                    committed=False,
+                    merge_status="merged",
+                )
+
             tar_bytes = await asyncio.to_thread(build_safe_tar_gz, merged_files)
             new_snapshot_key = uuid4().hex
             new_snapshot_sha = hashlib.sha256(tar_bytes).hexdigest()
@@ -1036,11 +1065,6 @@ async def _commit_deliverable_blobs_via_snapshot(
             await verify_blob_integrity(
                 new_snapshot_key, expected_sha256=new_snapshot_sha, expected_size=len(tar_bytes), namespace=SANDBOX_BLOB_NAMESPACE, settings=settings.artifact
             )
-
-            if active_storage is not None:
-                for target_rel, data, needs_write in writes:
-                    if needs_write:
-                        await active_storage.write_bytes(target_rel, data, append=False)
 
             persisted, commit_res = await _commit_snapshot_merge_atomically(
                 sessions,
@@ -1062,6 +1086,10 @@ async def _commit_deliverable_blobs_via_snapshot(
                 new_snapshot_bytes=len(tar_bytes),
                 hibernate_lease=(active_storage is None),
             )
+            if persisted and active_storage is not None:
+                for target_rel, data, needs_write in writes:
+                    if needs_write:
+                        await active_storage.write_bytes(target_rel, data, append=False)
             if persisted and old_snapshot_key and old_snapshot_key != new_snapshot_key:
                 with suppress(Exception):
                     await delete_blob(old_snapshot_key, namespace=SANDBOX_BLOB_NAMESPACE, settings=settings.artifact)
@@ -1499,6 +1527,7 @@ class SandboxWorkspaceBackend(WorkspaceBackend, SupportsFilesystem, SupportsComm
         self._virtual_inputs_cache: dict[str, Any] | None = None
         self._skill_mounts_cache: dict[str, SandboxSkillMount] | None = None
         self._skill_mounts_revision = -1
+        self._local_committed_version: int = 0
 
     def _build_mount_plan(self, scope: SandboxScope) -> MountPlan:
         if callable(getattr(self._manager, "resolve_run_mount_plan", None)):
@@ -1599,25 +1628,138 @@ class SandboxWorkspaceBackend(WorkspaceBackend, SupportsFilesystem, SupportsComm
         return await _check()
 
     async def committed_version(self) -> int:
-        return 0
+        if self._sessions is None:
+            return self._local_committed_version
+        await self._ensure_scope_resolved()
+
+        async def _load() -> int:
+            async with self._sessions() as db:
+                ver = await db.scalar(select(SandboxLease.workspace_version).where(SandboxLease.scope_key == self._scope.scope_key))
+            return int(ver or 0)
+
+        if get_tenant_scope().mode == TenantScopeMode.UNSET:
+            with tenant_scope(self._scope.tenant_id):
+                return await _load()
+        return await _load()
 
     async def commit(self, *, expected_base_version: int | None = None) -> WorkspaceCommitResult:
         if self._mount_plan.workspace_mount.read_only:
             raise WorkspaceReadOnlyError("当前工作区为只读模式，禁止提交修改")
-        entries = await (await self._acquire_handle()).storage.list_entries("workspace")
-        digest = hashlib.sha256()
-        outputs: list[str] = []
-        for entry in sorted(entries, key=lambda item: item.path):
-            digest.update(f"{entry.path}:{entry.byte_size}:{entry.mtime_ns}\n".encode("utf-8"))
-            if entry.path.startswith("output/"):
-                outputs.append(entry.path)
-        self._recorded_output_paths.update(outputs)
-        return WorkspaceCommitResult(
-            version=1 if expected_base_version is None else expected_base_version + 1,
-            manifest_sha256=digest.hexdigest(),
-            output_paths=tuple(sorted(set(outputs))),
-            node_id=self._mount_plan.node_affinity,
-        )
+        handle = await self._acquire_handle()
+        lock_fn = getattr(self._manager, "_acquire_scope_lock", None)
+        max_ws_files = max(1, int(self._settings.code_sandbox.workspace_max_files))
+        max_ws_bytes = max(1, int(self._settings.code_sandbox.workspace_max_bytes))
+
+        async with lock_fn(self._scope.scope_key) if callable(lock_fn) else nullcontext():
+            entries = await handle.storage.list_entries("workspace")
+            if len(entries) > max_ws_files or sum(int(e.byte_size) for e in entries) > max_ws_bytes:
+                raise WorkspaceQuotaExceededError("工作区文件数或容量超出上限")
+            files_map: dict[str, bytes] = {}
+            total_loaded = 0
+            for entry in entries:
+                clean_rel = normalize_workspace_relpath(entry.path, allow_root=False, strip_prefix=False)
+                raw_bytes = await handle.storage.read_bytes(clean_rel, root="workspace", max_bytes=max_ws_bytes)
+                total_loaded += len(raw_bytes)
+                if total_loaded > max_ws_bytes:
+                    raise WorkspaceQuotaExceededError("工作区容量超出上限")
+                files_map[clean_rel] = raw_bytes
+            manifest_sha = _compute_files_manifest_sha256(files_map)
+            outputs = sorted(rel for rel in files_map if rel.startswith("output/"))
+            self._recorded_output_paths.update(outputs)
+
+            if self._sessions is None:
+                if expected_base_version is not None and self._local_committed_version != int(expected_base_version):
+                    raise WorkspaceVersionConflictError(
+                        f"工作区版本冲突：期望 {expected_base_version}，实际 {self._local_committed_version}",
+                        expected_version=int(expected_base_version),
+                        actual_version=self._local_committed_version,
+                    )
+                self._local_committed_version += 1
+                return WorkspaceCommitResult(
+                    version=self._local_committed_version,
+                    manifest_sha256=manifest_sha,
+                    output_paths=tuple(outputs),
+                    node_id=self._mount_plan.node_affinity,
+                )
+
+            with tenant_scope(self._scope.tenant_id) if get_tenant_scope().mode == TenantScopeMode.UNSET else nullcontext():
+                async with self._sessions() as db:
+                    precheck_ver = int(
+                        (await db.scalar(select(SandboxLease.workspace_version).where(SandboxLease.scope_key == self._scope.scope_key))) or 0
+                    )
+            if expected_base_version is not None and precheck_ver != int(expected_base_version):
+                raise WorkspaceVersionConflictError(
+                    f"工作区版本冲突：期望 {expected_base_version}，实际 {precheck_ver}",
+                    expected_version=int(expected_base_version),
+                    actual_version=precheck_ver,
+                )
+
+            new_snapshot_key: str | None = None
+            new_snapshot_sha: str | None = None
+            new_snapshot_bytes = 0
+            persisted = False
+            old_snapshot_key: str | None = None
+            new_ver = 0
+            try:
+                if files_map:
+                    tar_bytes = await asyncio.to_thread(build_safe_tar_gz, files_map)
+                    new_snapshot_key = uuid4().hex
+                    new_snapshot_sha = hashlib.sha256(tar_bytes).hexdigest()
+                    new_snapshot_bytes = len(tar_bytes)
+                    await write_bytes_blob(new_snapshot_key, tar_bytes, namespace=SANDBOX_BLOB_NAMESPACE, settings=self._settings.artifact)
+                    await verify_blob_integrity(
+                        new_snapshot_key,
+                        expected_sha256=new_snapshot_sha,
+                        expected_size=new_snapshot_bytes,
+                        namespace=SANDBOX_BLOB_NAMESPACE,
+                        settings=self._settings.artifact,
+                    )
+                with tenant_scope(self._scope.tenant_id) if get_tenant_scope().mode == TenantScopeMode.UNSET else nullcontext():
+                    async with self._sessions.begin() as db:
+                        existing_lease = await db.scalar(
+                            select(SandboxLease).where(SandboxLease.scope_key == self._scope.scope_key).with_for_update()
+                        )
+                        locked_ver = int(existing_lease.workspace_version or 0) if existing_lease is not None else 0
+                        old_snapshot_key = existing_lease.snapshot_storage_key if existing_lease is not None else None
+                        if expected_base_version is not None and locked_ver != int(expected_base_version):
+                            raise WorkspaceVersionConflictError(
+                                f"工作区版本冲突：期望 {expected_base_version}，实际 {locked_ver}",
+                                expected_version=int(expected_base_version),
+                                actual_version=locked_ver,
+                            )
+                        new_ver = locked_ver + 1
+                        lease_row, _ = await commit_workspace_merge_outcome_in_tx(
+                            db,
+                            scope_key=self._scope.scope_key,
+                            parent_version=new_ver,
+                            expected_workspace_version=locked_ver,
+                            manifest_sha256=manifest_sha,
+                            node_id=self._mount_plan.node_affinity,
+                            snapshot_storage_key=new_snapshot_key,
+                            snapshot_sha256=new_snapshot_sha,
+                            snapshot_bytes=new_snapshot_bytes,
+                            create_lease_scope=self._scope,
+                            lease_provider=self._manager.backend.backend_name,
+                        )
+                        if new_snapshot_key is None and lease_row is not None:
+                            lease_row.snapshot_storage_key = None
+                            lease_row.snapshot_sha256 = None
+                            lease_row.snapshot_bytes = 0
+                persisted = True
+                if old_snapshot_key and old_snapshot_key != new_snapshot_key:
+                    with suppress(Exception):
+                        await delete_blob(old_snapshot_key, namespace=SANDBOX_BLOB_NAMESPACE, settings=self._settings.artifact)
+            finally:
+                if new_snapshot_key and not persisted:
+                    with suppress(Exception):
+                        await delete_blob(new_snapshot_key, namespace=SANDBOX_BLOB_NAMESPACE, settings=self._settings.artifact)
+
+            return WorkspaceCommitResult(
+                version=new_ver,
+                manifest_sha256=manifest_sha,
+                output_paths=tuple(outputs),
+                node_id=self._mount_plan.node_affinity,
+            )
 
     async def commit_isolated_outputs(
         self,
