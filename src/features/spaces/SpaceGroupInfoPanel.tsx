@@ -1,4 +1,4 @@
-import { AlertTriangle, Bot, Minus, Plus, Users, X } from 'lucide-react';
+import { AlertTriangle, Bot, Minus, Plus } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import {
@@ -17,7 +17,6 @@ import { confirmDialog } from '@/components/ConfirmDialog';
 import { EmptyState } from '@/components/EmptyState';
 import { MemberAvatar } from '@/components/EntityAvatar';
 import { SearchInput } from '@/components/SearchInput';
-import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -33,7 +32,6 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
-import { Input } from '@/components/ui/input';
 import {
   Select,
   SelectContent,
@@ -45,19 +43,18 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { cn } from '@/lib/utils';
 import { matchesKeyword } from '@/utils/search';
 import {
-  ACCESS_TIER_OPTIONS,
   SPACE_APPROVAL_POLICY_OPTIONS,
   SPACE_DEFAULT_APPROVAL_LABELS,
-  SPACE_DEFAULT_TIER_LABELS,
   concreteSpaceApprovalPolicyOf,
   concreteSpaceTierOf,
   formatEffectiveApprovalSummary,
-  formatEffectiveTierSummary,
 } from './spacePolicies';
-import { useSpaceCache, useUsableAgents, useUserDirectory } from './queries';
+import { useSpaceCache, useUsableAgents } from './queries';
 import { SpaceAgentDetailView } from './SpaceAgentDetailView';
 import { SpaceAssistantDrawer } from './SpaceAssistantDrawer';
+import { SpaceAgentTierSelect } from './SpacePolicySelects';
 import { SpaceSettingsPanel } from './SpaceSettingsPanel';
+import { UserDirectoryPicker } from './UserDirectoryPicker';
 
 export function memberDisplayName(member: Pick<SpaceMember, 'nickname' | 'username'>): string {
   return (member.nickname || member.username).trim();
@@ -432,7 +429,6 @@ function AddMemberOrAgentDialog({
 }) {
   const cache = useSpaceCache();
   const [tab, setTab] = useState<'human' | 'agent'>('human');
-  const [query, setQuery] = useState('');
   const [selectedUsers, setSelectedUsers] = useState<UserDirectoryItem[]>([]);
   const [agentAccessTier, setAgentAccessTier] = useState<SpaceAccessTier>('inherit');
   const [agentApprovalPolicy, setAgentApprovalPolicy] = useState<SpaceApprovalPolicy>('inherit');
@@ -446,12 +442,6 @@ function AddMemberOrAgentDialog({
     onOpenChange(next);
   };
 
-  const directory = useUserDirectory(query);
-  const existingSet = new Set(existingUserIds);
-  const candidates = (directory.data ?? []).filter(
-    (u) => !existingSet.has(u.id) && !selectedUsers.some((s) => s.id === u.id),
-  );
-
   const handleInviteUsers = async () => {
     if (selectedUsers.length === 0) return;
     setSubmitting(true);
@@ -462,7 +452,6 @@ function AddMemberOrAgentDialog({
       );
       await cache.refreshMembers(spaceId);
       setSelectedUsers([]);
-      setQuery('');
       onOpenChange(false);
       toast.success('已邀请同事加入协作群');
     } catch (error) {
@@ -507,66 +496,13 @@ function AddMemberOrAgentDialog({
           </TabsList>
 
           <TabsContent value="human" className="mt-3 flex flex-col gap-3">
-            <Input
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="输入同事账号或姓名搜索"
+            <UserDirectoryPicker
+              selectedUsers={selectedUsers}
+              onChange={setSelectedUsers}
+              excludeUserIds={existingUserIds}
+              emptyText="未找到可邀请的同事"
+              chipsClassName="gap-2 pt-1"
             />
-
-            {query.trim().length > 0 && (
-              <div className="max-h-44 overflow-y-auto rounded-lg border border-border bg-card p-1">
-                {directory.isFetching ? (
-                  <div className="px-3 py-2 text-xs text-muted-foreground">搜索中…</div>
-                ) : candidates.length === 0 ? (
-                  <div className="px-3 py-2 text-xs text-muted-foreground">未找到可邀请的同事</div>
-                ) : (
-                  candidates.map((user) => (
-                    <button
-                      key={user.id}
-                      type="button"
-                      onClick={() => {
-                        setSelectedUsers((prev) => [...prev, user]);
-                        setQuery('');
-                      }}
-                      className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-3 py-2 text-left text-xs transition-colors hover:bg-accent"
-                    >
-                      <span className="flex items-center gap-2 font-medium text-foreground">
-                        <Users className="size-3.5 text-muted-foreground" />
-                        {user.nickname || user.username}
-                      </span>
-                      <span className="text-xs text-muted-foreground">{user.username}</span>
-                    </button>
-                  ))
-                )}
-              </div>
-            )}
-
-            {selectedUsers.length > 0 && (
-              <div className="flex flex-wrap gap-2">
-                {selectedUsers.map((user) => {
-                  const name = user.nickname || user.username;
-                  return (
-                    <Badge
-                      key={user.id}
-                      variant="outline"
-                      className="gap-1 bg-muted font-normal text-foreground"
-                    >
-                      <span>{name}</span>
-                      <button
-                        type="button"
-                        aria-label={`移除 ${name}`}
-                        onClick={() =>
-                          setSelectedUsers((prev) => prev.filter((item) => item.id !== user.id))
-                        }
-                        className="cursor-pointer text-muted-foreground hover:text-foreground"
-                      >
-                        <X className="size-3" />
-                      </button>
-                    </Badge>
-                  );
-                })}
-              </div>
-            )}
 
             <DialogFooter className="pt-2">
               <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
@@ -595,30 +531,16 @@ function AddMemberOrAgentDialog({
                 <div className="flex flex-col gap-2 rounded-lg border border-border bg-[var(--nw-surface-muted)] px-3 py-2.5">
                   <div className="flex items-center justify-between gap-3">
                     <span className="text-xs font-medium text-foreground">拉入执行权限</span>
-                    <Select
+                    <SpaceAgentTierSelect
+                      size="sm"
+                      align="end"
+                      ariaLabel="拉入执行权限"
                       value={agentAccessTier}
+                      defaultAccessTier={defaultAccessTier}
                       disabled={submitting}
-                      onValueChange={(val) => val && setAgentAccessTier(val as SpaceAccessTier)}
-                    >
-                      <SelectTrigger
-                        size="sm"
-                        aria-label="拉入执行权限"
-                        className="h-7 min-w-44 bg-background text-xs"
-                      >
-                        <SelectValue>
-                          {formatEffectiveTierSummary(agentAccessTier, null, defaultAccessTier)}
-                        </SelectValue>
-                      </SelectTrigger>
-                      <SelectContent align="end">
-                        {ACCESS_TIER_OPTIONS.map((opt) => (
-                          <SelectItem key={opt.value} value={opt.value}>
-                            {opt.value === 'inherit'
-                              ? `跟随群默认（${SPACE_DEFAULT_TIER_LABELS[defaultAccessTier]}）`
-                              : opt.label}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
+                      onValueChange={setAgentAccessTier}
+                      triggerClassName="h-7 min-w-44 bg-background text-xs"
+                    />
                   </div>
 
                   <div className="flex items-center justify-between gap-3">

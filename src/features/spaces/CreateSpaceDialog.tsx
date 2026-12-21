@@ -1,4 +1,4 @@
-import { Bot, Plus, Sparkles, Users, X } from 'lucide-react';
+import { Bot, Plus, Sparkles, X } from 'lucide-react';
 import { useState } from 'react';
 import { useNavigate } from 'react-router';
 import { toast } from 'sonner';
@@ -40,24 +40,24 @@ import {
 import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
 import { FieldHint } from '@/components/FieldLabel';
-import { useSessionModels } from '../queries';
-import { normalizeThinkingMode, routerThinkingCapabilities } from '../reasoning';
+import { useSessionModels } from '@/features/chat/queries';
+import { normalizeThinkingMode, routerThinkingCapabilities } from '@/features/chat/reasoning';
 import {
-  ACCESS_TIER_OPTIONS,
   SPACE_ACCESS_TIER_BOUNDARY_HINT,
-  SPACE_AMBIENT_TIER_LABELS,
-  SPACE_AMBIENT_TIER_OPTIONS,
   SPACE_APPROVAL_POLICY_OPTIONS,
   SPACE_APPROVER_POLICY_HINT,
   SPACE_DEFAULT_APPROVAL_LABELS,
   SPACE_DEFAULT_APPROVAL_OPTIONS,
-  SPACE_DEFAULT_TIER_LABELS,
-  SPACE_DEFAULT_TIER_OPTIONS,
   formatEffectiveApprovalSummary,
-  formatEffectiveTierSummary,
 } from './spacePolicies';
-import { useSpaceCache, useUsableAgents, useUserDirectory } from './queries';
+import { useSpaceCache, useUsableAgents } from './queries';
 import { RouterModelPicker } from './RouterModelPicker';
+import {
+  SpaceAgentTierSelect,
+  SpaceAmbientTierSelect,
+  SpaceDefaultTierSelect,
+} from './SpacePolicySelects';
+import { UserDirectoryPicker } from './UserDirectoryPicker';
 
 interface SelectedAgentConfig {
   agentId: number;
@@ -87,7 +87,6 @@ export function CreateSpaceDialog({ open, onOpenChange }: Props) {
   const [title, setTitle] = useState('');
   const [contextPrompt, setContextPrompt] = useState('');
   const [selectedAgents, setSelectedAgents] = useState<SelectedAgentConfig[]>([]);
-  const [memberQuery, setMemberQuery] = useState('');
   const [invitedMembers, setInvitedMembers] = useState<UserDirectoryItem[]>([]);
   const [modelId, setModelId] = useState<string>('default');
   const [approvalPolicy, setApprovalPolicy] = useState<SpaceDefaultApprovalPolicy>('trigger_user');
@@ -100,11 +99,6 @@ export function CreateSpaceDialog({ open, onOpenChange }: Props) {
   const [routerPrompt, setRouterPrompt] = useState('');
   const [adminsOnlyAutomation, setAdminsOnlyAutomation] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-
-  const directoryQuery = useUserDirectory(memberQuery);
-  const directoryResults = (directoryQuery.data ?? []).filter(
-    (u) => !invitedMembers.some((m) => m.id === u.id),
-  );
 
   const availableAgents = employees.filter(
     (emp) => !emp.is_system_default && !selectedAgents.some((item) => item.agentId === emp.id),
@@ -135,11 +129,6 @@ export function CreateSpaceDialog({ open, onOpenChange }: Props) {
     setSelectedAgents((prev) => prev.filter((item) => item.agentId !== agentId));
   };
 
-  const selectMember = (user: UserDirectoryItem) => {
-    setInvitedMembers((prev) => (prev.some((m) => m.id === user.id) ? prev : [...prev, user]));
-    setMemberQuery('');
-  };
-
   const handleRouterModelChange = (nextModelId: number | null) => {
     setRouterModelId(nextModelId);
     const nextCaps = routerThinkingCapabilities(models, nextModelId);
@@ -152,7 +141,6 @@ export function CreateSpaceDialog({ open, onOpenChange }: Props) {
     setTitle('');
     setContextPrompt('');
     setSelectedAgents([]);
-    setMemberQuery('');
     setInvitedMembers([]);
     setModelId('default');
     setApprovalPolicy('trigger_user');
@@ -314,32 +302,16 @@ export function CreateSpaceDialog({ open, onOpenChange }: Props) {
                       </div>
                     </div>
                     <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
-                      <Select
+                      <SpaceAgentTierSelect
+                        size="sm"
+                        align="start"
+                        ariaLabel={`${item.name} 权限档位`}
+                        labelPrefix="权限："
                         value={item.accessTier}
-                        onValueChange={(val) =>
-                          val && updateAgentTier(item.agentId, val as SpaceAccessTier)
-                        }
-                      >
-                        <SelectTrigger
-                          size="sm"
-                          aria-label={`${item.name} 权限档位`}
-                          className="h-7 w-full gap-1 rounded-md border border-border bg-muted px-2 text-xs font-normal text-foreground shadow-none"
-                        >
-                          <SelectValue>
-                            权限：
-                            {formatEffectiveTierSummary(item.accessTier, null, defaultAccessTier)}
-                          </SelectValue>
-                        </SelectTrigger>
-                        <SelectContent align="start">
-                          {ACCESS_TIER_OPTIONS.map((opt) => (
-                            <SelectItem key={opt.value} value={opt.value}>
-                              {opt.value === 'inherit'
-                                ? `跟随群默认（${SPACE_DEFAULT_TIER_LABELS[defaultAccessTier]}）`
-                                : opt.label}
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
+                        defaultAccessTier={defaultAccessTier}
+                        onValueChange={(val) => updateAgentTier(item.agentId, val)}
+                        triggerClassName="h-7 w-full gap-1 rounded-md border border-border bg-muted px-2 text-xs font-normal text-foreground shadow-none"
+                      />
 
                       <Select
                         value={item.approvalPolicy}
@@ -380,64 +352,12 @@ export function CreateSpaceDialog({ open, onOpenChange }: Props) {
 
           <div className="flex flex-col gap-1.5">
             <Label htmlFor="space-member-input">邀请同事</Label>
-            <div className="relative">
-              <Input
-                id="space-member-input"
-                value={memberQuery}
-                onChange={(e) => setMemberQuery(e.target.value)}
-                placeholder="输入同事账号或姓名搜索"
-              />
-              {memberQuery.trim().length > 0 && (
-                <div className="mt-1 max-h-40 overflow-y-auto rounded-lg border border-border bg-popover p-1 shadow-md">
-                  {directoryQuery.isFetching ? (
-                    <div className="px-2.5 py-2 text-xs text-muted-foreground">搜索中…</div>
-                  ) : directoryResults.length === 0 ? (
-                    <div className="px-2.5 py-2 text-xs text-muted-foreground">未找到匹配同事</div>
-                  ) : (
-                    directoryResults.map((user) => (
-                      <button
-                        key={user.id}
-                        type="button"
-                        onClick={() => selectMember(user)}
-                        className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-accent"
-                      >
-                        <span className="flex items-center gap-1.5 font-medium text-foreground">
-                          <Users className="size-3.5 text-muted-foreground" />
-                          {user.nickname || user.username}
-                        </span>
-                        <span className="text-[11px] text-muted-foreground">{user.username}</span>
-                      </button>
-                    ))
-                  )}
-                </div>
-              )}
-            </div>
-            {invitedMembers.length > 0 && (
-              <div className="flex flex-wrap gap-1.5 pt-1">
-                {invitedMembers.map((user) => {
-                  const displayName = user.nickname || user.username;
-                  return (
-                    <Badge
-                      key={user.id}
-                      variant="outline"
-                      className="gap-1 bg-muted font-normal text-foreground"
-                    >
-                      <span>{displayName}</span>
-                      <button
-                        type="button"
-                        aria-label={`移除 ${displayName}`}
-                        onClick={() =>
-                          setInvitedMembers((prev) => prev.filter((item) => item.id !== user.id))
-                        }
-                        className="cursor-pointer text-muted-foreground hover:text-foreground"
-                      >
-                        <X className="size-3" />
-                      </button>
-                    </Badge>
-                  );
-                })}
-              </div>
-            )}
+            <UserDirectoryPicker
+              id="space-member-input"
+              selectedUsers={invitedMembers}
+              onChange={setInvitedMembers}
+              dropdownClassName="max-h-40"
+            />
           </div>
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -498,21 +418,11 @@ export function CreateSpaceDialog({ open, onOpenChange }: Props) {
                 label="群默认权限"
                 hint={SPACE_ACCESS_TIER_BOUNDARY_HINT}
               />
-              <Select
+              <SpaceDefaultTierSelect
+                id="space-default-access-tier"
                 value={defaultAccessTier}
-                onValueChange={(v) => v && setDefaultAccessTier(v as SpaceDefaultAccessTier)}
-              >
-                <SelectTrigger id="space-default-access-tier" className="w-full">
-                  <SelectValue>{SPACE_DEFAULT_TIER_LABELS[defaultAccessTier]}</SelectValue>
-                </SelectTrigger>
-                <SelectContent>
-                  {SPACE_DEFAULT_TIER_OPTIONS.map((opt) => (
-                    <SelectItem key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+                onValueChange={setDefaultAccessTier}
+              />
             </div>
 
             <div className="flex flex-col gap-1.5">
@@ -521,21 +431,11 @@ export function CreateSpaceDialog({ open, onOpenChange }: Props) {
                 label="智能感知权限"
                 hint="智能感知主动介入时的权限上限（仅收紧、不提权）。"
               />
-              <Select
+              <SpaceAmbientTierSelect
+                id="space-ambient-access-tier"
                 value={ambientAccessTier}
-                onValueChange={(v) => v && setAmbientAccessTier(v as SpaceAmbientAccessTier)}
-              >
-                <SelectTrigger id="space-ambient-access-tier" className="w-full">
-                  <SelectValue>{SPACE_AMBIENT_TIER_LABELS[ambientAccessTier]}</SelectValue>
-                </SelectTrigger>
-                <SelectContent>
-                  {SPACE_AMBIENT_TIER_OPTIONS.map((opt) => (
-                    <SelectItem key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+                onValueChange={setAmbientAccessTier}
+              />
             </div>
           </div>
 

@@ -37,7 +37,11 @@ import {
 } from '@/features/automations/WebhookSecretDialog';
 import { cn } from '@/lib/utils';
 import { formatTime } from '@/utils/format';
-import { TONE_BADGE_CLASS, TONE_DOT_CLASS, type SubagentTone } from '../subagentStatus';
+import {
+  TONE_BADGE_CLASS,
+  TONE_DOT_CLASS,
+  type SubagentTone,
+} from '@/features/chat/subagentStatus';
 import {
   useSpace,
   useSpaceAgents,

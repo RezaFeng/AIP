@@ -43,9 +43,8 @@ import {
 import { useConnectors } from '@/features/extensions/connectors/queries';
 import { useSkills } from '@/features/extensions/skills/queries';
 import { cn } from '@/lib/utils';
-import { useSessionModels } from '../queries';
+import { useSessionModels } from '@/features/chat/queries';
 import {
-  ACCESS_TIER_OPTIONS,
   SPACE_ACCESS_TIER_BOUNDARY_HINT,
   SPACE_ACCESS_TIER_SHORT_NOTE,
   SPACE_APPROVAL_POLICY_OPTIONS,
@@ -68,6 +67,7 @@ import {
   type SpaceWorkspaceMode,
 } from './spacePolicies';
 import { useSpaceCache } from './queries';
+import { SpaceAgentTierSelect, SpaceEffectiveTierBadge } from './SpacePolicySelects';
 
 interface Props {
   space: Space;
@@ -449,7 +449,7 @@ export function SpaceAgentDetailView({ space, agent, canManage, onBack, onRemove
             </CollapsibleContent>
           </Collapsible>
 
-          <div className="flex flex-col gap-2">
+          <div className="flex flex-col gap-1.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-1">
                 <span className="text-xs font-semibold text-foreground">本群执行权限档位</span>
@@ -470,41 +470,16 @@ export function SpaceAgentDetailView({ space, agent, canManage, onBack, onRemove
                   </TooltipContent>
                 </Tooltip>
               </div>
-              <Badge
-                variant="outline"
-                className="h-5 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-1.5 text-[11px] font-normal text-[var(--nw-type-accent)]"
-              >
-                实际生效：{SPACE_DEFAULT_TIER_LABELS[effectiveTier]}
-              </Badge>
+              <SpaceEffectiveTierBadge tier={effectiveTier} />
             </div>
-            <div className="grid grid-cols-2 gap-1.5 rounded-lg bg-muted p-1">
-              {ACCESS_TIER_OPTIONS.map((opt) => {
-                const active = configuredTier === opt.value;
-                const disabled = !canManage || updating;
-                const label =
-                  opt.value === 'inherit'
-                    ? `跟随群默认（${SPACE_DEFAULT_TIER_LABELS[spaceDefaultTier]}）`
-                    : opt.label;
-                return (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    disabled={disabled}
-                    onClick={() => void handleTierChange(opt.value)}
-                    className={cn(
-                      'h-8 truncate rounded-md px-2 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring',
-                      active
-                        ? 'bg-card text-primary shadow-xs'
-                        : 'text-muted-foreground hover:text-foreground',
-                      disabled && 'cursor-not-allowed opacity-55 hover:text-muted-foreground',
-                    )}
-                    title={label}
-                  >
-                    {label}
-                  </button>
-                );
-              })}
-            </div>
+            <SpaceAgentTierSelect
+              ariaLabel="本群执行权限档位"
+              value={configuredTier}
+              defaultAccessTier={spaceDefaultTier}
+              effectiveAccessTier={effectiveTier}
+              disabled={!canManage || updating}
+              onValueChange={(val) => void handleTierChange(val)}
+            />
           </div>
 
           <div className="flex flex-col gap-1.5">

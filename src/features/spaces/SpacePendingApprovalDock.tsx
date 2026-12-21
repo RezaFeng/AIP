@@ -5,11 +5,11 @@ import { runApi } from '@/api/chat';
 import type { SpaceRunSummary } from '@/api/spaces';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { ApprovalCard } from '../ApprovalCard';
-import { ApprovalDock } from '../ApprovalDock';
-import { approvalFromInterrupt } from '../reply';
-import { isHumanInterrupt, type SubagentTone } from '../subagentStatus';
-import { resolveInterrupt, type ApprovalDecision } from '../submit';
+import { ApprovalCard } from '@/features/chat/ApprovalCard';
+import { ApprovalDock } from '@/features/chat/ApprovalDock';
+import { approvalFromInterrupt } from '@/features/chat/reply';
+import { isHumanInterrupt, type SubagentTone } from '@/features/chat/subagentStatus';
+import { resolveInterrupt, type ApprovalDecision } from '@/features/chat/submit';
 import { useSpaceCache } from './queries';
 import { ensureSpaceRunObserved, useSpaceLiveRuns } from './spaceLiveRuns';
 

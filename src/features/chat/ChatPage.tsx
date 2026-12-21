@@ -27,7 +27,9 @@ import { useUiStore } from '@/layouts/uiStore';
 import { ChatWorkspace } from './ChatSession';
 import { ConversationList } from './ConversationList';
 
-const SpaceView = lazy(() => import('./collab/SpaceView').then((m) => ({ default: m.SpaceView })));
+const SpaceView = lazy(() =>
+  import('@/features/spaces/SpaceView').then((m) => ({ default: m.SpaceView })),
+);
 const ProjectDrawer = lazy(() =>
   import('./projects/ProjectDrawer').then((m) => ({ default: m.ProjectDrawer })),
 );

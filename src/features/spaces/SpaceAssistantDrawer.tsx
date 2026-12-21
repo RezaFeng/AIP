@@ -10,7 +10,6 @@ import { ApiError } from '@/api/client';
 import {
   spaceApi,
   type Space,
-  type SpaceAccessTier,
   type SpaceAssistantConfigOut,
   type SpaceAssistantUpdateIn,
   type SpaceDefaultApprovalPolicy,
@@ -41,16 +40,14 @@ import { FieldHint } from '@/components/FieldLabel';
 import { ConnectorBindingsField, SkillSelectField } from '@/features/extensions/agents/AgentFields';
 import { useSelectable, type Selectable } from '@/features/extensions/agents/queries';
 import { approvalModeOf } from '@/features/extensions/connectors/connector';
-import { ModelPicker, type ModelOption } from '../ModelPicker';
-import { useSessionModels } from '../queries';
-import { normalizeThinkingMode, routerThinkingCapabilities } from '../reasoning';
+import { ModelPicker, type ModelOption } from '@/features/chat/ModelPicker';
+import { useSessionModels } from '@/features/chat/queries';
+import { normalizeThinkingMode, routerThinkingCapabilities } from '@/features/chat/reasoning';
 import {
-  ACCESS_TIER_OPTIONS,
   SPACE_ACCESS_TIER_BOUNDARY_HINT,
   SPACE_APPROVER_POLICY_HINT,
   SPACE_DEFAULT_APPROVAL_LABELS,
   SPACE_DEFAULT_APPROVAL_OPTIONS,
-  SPACE_DEFAULT_TIER_LABELS,
   ambientAccessTierOf,
   concreteSpaceApprovalPolicyOf,
   concreteSpaceTierOf,
@@ -58,6 +55,7 @@ import {
   spaceAccessTierOf,
 } from './spacePolicies';
 import { useSpaceAssistantConfig, useSpaceCache } from './queries';
+import { SpaceAgentTierSelect, SpaceEffectiveTierBadge } from './SpacePolicySelects';
 
 const FORM_ID = 'space-assistant-form';
 const SPACE_DEFAULT_POLICY_VALUE = '__space_default__';
@@ -652,39 +650,21 @@ function SpaceAssistantForm({
                 label="外部连接器与群写权限"
                 hint={SPACE_ACCESS_TIER_BOUNDARY_HINT}
               />
-              <Badge
-                variant="outline"
-                className="h-5 border-[var(--nw-primary-border)] bg-background px-1.5 text-[11px] font-normal text-[var(--nw-type-accent)]"
-              >
-                实际生效：{SPACE_DEFAULT_TIER_LABELS[effectiveAccessTier]}
-              </Badge>
+              <SpaceEffectiveTierBadge tier={effectiveAccessTier} />
             </div>
             <Controller
               control={control}
               name="access_tier"
               render={({ field }) => (
-                <Select
+                <SpaceAgentTierSelect
+                  id="space-assistant-access-tier"
                   disabled={disabled}
                   value={field.value}
-                  onValueChange={(val) => val && field.onChange(val as SpaceAccessTier)}
-                >
-                  <SelectTrigger id="space-assistant-access-tier" className="w-full bg-background">
-                    <SelectValue>
-                      {field.value === 'inherit'
-                        ? `跟随群默认（${SPACE_DEFAULT_TIER_LABELS[spaceDefaultTier]}）`
-                        : ACCESS_TIER_OPTIONS.find((opt) => opt.value === field.value)?.label}
-                    </SelectValue>
-                  </SelectTrigger>
-                  <SelectContent>
-                    {ACCESS_TIER_OPTIONS.map((opt) => (
-                      <SelectItem key={opt.value} value={opt.value}>
-                        {opt.value === 'inherit'
-                          ? `跟随群默认（${SPACE_DEFAULT_TIER_LABELS[spaceDefaultTier]}）`
-                          : opt.label}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                  defaultAccessTier={spaceDefaultTier}
+                  effectiveAccessTier={effectiveAccessTier}
+                  onValueChange={field.onChange}
+                  triggerClassName="w-full bg-background"
+                />
               )}
             />
           </div>

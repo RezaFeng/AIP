@@ -42,7 +42,7 @@ import { AUTOMATION_STATE_META, TRIGGER_TYPE_LABELS } from './schedule';
 import { WebhookSecretDialog, type WebhookSecretPayload } from './WebhookSecretDialog';
 
 const SpaceAutomationDetailTab = lazy(() =>
-  import('@/features/chat/collab/SpaceAutomationDetailTab').then((m) => ({
+  import('@/features/spaces/SpaceAutomationDetailTab').then((m) => ({
     default: m.SpaceAutomationDetailTab,
   })),
 );

@@ -39,7 +39,9 @@ import { isSystemWaitInterrupt } from './subagentStatus';
 import { ProjectSidebarSection } from './projects/ProjectSidebarSection';
 import { useConversations, useSession } from './queries';
 
-const SpaceList = lazy(() => import('./collab/SpaceList').then((m) => ({ default: m.SpaceList })));
+const SpaceList = lazy(() =>
+  import('@/features/spaces/SpaceList').then((m) => ({ default: m.SpaceList })),
+);
 
 const DAY = 24 * 60 * 60 * 1000;
 

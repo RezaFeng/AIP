@@ -19,17 +19,9 @@ import {
 import { createContext, memo, useContext, useMemo } from 'react';
 import { toast } from 'sonner';
 import { terminalStates, type FileRef } from '@/api/chat';
-import type {
-  SpaceAutomation,
-  SpaceFile,
-  SpaceMember,
-  SpaceMessage,
-  SpaceRole,
-  SpaceRunSummary,
-  SpaceSession,
-} from '@/api/spaces';
+import type { SpaceMessage, SpaceRole, SpaceRunSummary } from '@/api/spaces';
 import { MemberAvatar } from '@/components/EntityAvatar';
-import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
+import { Alert, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
@@ -43,19 +35,11 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { cn } from '@/lib/utils';
 import { copyText } from '@/utils/clipboard';
 import { formatDuration, formatTime } from '@/utils/format';
-import { FileChips } from '../FileChip';
-import { HandoffBadge } from '../HandoffBadge';
-import { failureDisplay } from '../labels';
-import { ChatMarkdownText, Markdown } from '../Markdown';
-import { PinnedTaskList } from '../PinnedTaskList';
-import {
-  answerOf,
-  emptyReply,
-  mergeTaskList,
-  processSteps,
-  type Reply as ChatReply,
-} from '../reply';
-import { RunProcess } from '../RunProcess';
+import { FileChips } from '@/features/chat/FileChip';
+import { HandoffBadge } from '@/features/chat/HandoffBadge';
+import { ChatMarkdownText } from '@/features/chat/Markdown';
+import { answerOf, processSteps, type Reply as ChatReply } from '@/features/chat/reply';
+import { RunProcess } from '@/features/chat/RunProcess';
 import {
   isHumanInterrupt,
   subagentStateLabel,
@@ -63,11 +47,24 @@ import {
   TONE_BADGE_CLASS,
   TONE_DOT_CLASS,
   type SubagentTone,
-} from '../subagentStatus';
-import { ThinkingIndicator } from '../ThinkingIndicator';
-import { spaceFileToRef } from './SpaceFilesPanel';
+} from '@/features/chat/subagentStatus';
 import { useSpaceLiveRuns } from './spaceLiveRuns';
-import { cleanTopicTitle, deriveRunTitle } from './SpaceTasksPanel';
+import {
+  useIsSpaceSeqHighlighted,
+  useSpaceAutomationById,
+  useSpaceFileRefs,
+  useSpaceMember,
+  useSpaceMessageBySeq,
+  useSpaceQueuedAheadCount,
+  useSpaceRunById,
+  useSpaceSessionArchived,
+} from './spaceLookupContext';
+import {
+  resolveEffectiveSpaceReply,
+  resolveSpaceRunFailure,
+  SpaceRunReplyBody,
+} from './SpaceRunReplyBody';
+import { cleanTopicTitle } from './SpaceTasksPanel';
 
 const ROLE_LABELS: Record<SpaceRole, string> = {
   owner: '群主',
@@ -98,14 +95,6 @@ export interface SpaceOptimisticMeta {
 
 export interface SpaceMessageActions {
   currentUserId?: number;
-  highlightedSeq?: number | null;
-  filesByArtifactId: Map<string, SpaceFile>;
-  fallbackFilesByArtifactId?: Map<string, FileRef>;
-  membersByUserId: Map<number, SpaceMember>;
-  messagesBySeq: Map<number, SpaceMessage>;
-  sessionsById: Map<string, SpaceSession>;
-  runsById: Map<string, SpaceRunSummary>;
-  automationsById: Map<string, SpaceAutomation>;
   onOpenTask: (runId: string, title: string, tone: SubagentTone) => void;
   onOpenAutomation: (automationId: string, title: string, tone: SubagentTone) => void;
   onLocateMessage: (seq: number) => void;
@@ -123,13 +112,6 @@ export interface SpaceMessageActions {
 }
 
 export const SpaceMessageActionsContext = createContext<SpaceMessageActions>({
-  highlightedSeq: null,
-  filesByArtifactId: new Map(),
-  membersByUserId: new Map(),
-  messagesBySeq: new Map(),
-  sessionsById: new Map(),
-  runsById: new Map(),
-  automationsById: new Map(),
   onOpenTask: () => undefined,
   onOpenAutomation: () => undefined,
   onLocateMessage: () => undefined,
@@ -140,26 +122,20 @@ export const SpaceMessageActionsContext = createContext<SpaceMessageActions>({
   onRetryAutomation: async () => undefined,
 });
 
-function resolveTopicMeta(msg: SpaceMessage, actions: SpaceMessageActions) {
+function getSessionIdFromMsg(msg: SpaceMessage): string | undefined {
   const rawPayload = msg.payload as Record<string, unknown> | null | undefined;
-  const sessionId =
+  return (
     msg.session_id ||
-    (typeof rawPayload?.session_id === 'string' ? rawPayload.session_id : undefined);
-  const session = sessionId ? actions.sessionsById.get(sessionId) : undefined;
-  const replied =
-    msg.reply_to_seq !== null && msg.reply_to_seq !== undefined
-      ? actions.messagesBySeq.get(msg.reply_to_seq)
-      : undefined;
-  const repliedPayload = replied?.payload as Record<string, unknown> | null | undefined;
-  const autoSensed =
-    rawPayload?.auto_sensed === true ||
-    (msg.sender_type === 'agent' && repliedPayload?.auto_sensed === true);
-  return {
-    sessionId,
-    autoSensed,
-    canContinue: Boolean(sessionId && !session?.archived),
-    replied,
-  };
+    (typeof rawPayload?.session_id === 'string' ? rawPayload.session_id : undefined)
+  );
+}
+
+function deriveTitleFromTrigger(run: SpaceRunSummary, triggerMsg?: SpaceMessage): string {
+  const snippet = cleanTopicTitle(triggerMsg?.content);
+  if (snippet) {
+    return snippet.length > 32 ? `${snippet.slice(0, 32)}…` : snippet;
+  }
+  return `${run.agent_name} 任务`;
 }
 
 function resolveHandoffMeta(
@@ -186,8 +162,15 @@ function resolveHandoffMeta(
   };
 }
 
-function AutoSensedBadge({ msg, actions }: { msg: SpaceMessage; actions: SpaceMessageActions }) {
-  const { autoSensed } = resolveTopicMeta(msg, actions);
+function AutoSensedBadge({ msg }: { msg: SpaceMessage }) {
+  const rawPayload = msg.payload as Record<string, unknown> | null | undefined;
+  const directAutoSensed = rawPayload?.auto_sensed === true;
+  const replied = useSpaceMessageBySeq(
+    !directAutoSensed && msg.sender_type === 'agent' ? msg.reply_to_seq : null,
+  );
+  const repliedPayload = replied?.payload as Record<string, unknown> | null | undefined;
+  const autoSensed =
+    directAutoSensed || (msg.sender_type === 'agent' && repliedPayload?.auto_sensed === true);
   if (!autoSensed) return null;
 
   return (
@@ -251,27 +234,6 @@ function SpaceReplyQuote({
   );
 }
 
-function resolveFileRefs(
-  artifactIds: string[] | undefined,
-  filesByArtifactId: Map<string, SpaceFile>,
-  fallbackFilesByArtifactId?: Map<string, FileRef>,
-): FileRef[] {
-  if (!artifactIds || artifactIds.length === 0) return [];
-  const refs: FileRef[] = [];
-  for (const id of artifactIds) {
-    const file = filesByArtifactId.get(id);
-    if (file) {
-      refs.push(spaceFileToRef(file));
-      continue;
-    }
-    const fallback = fallbackFilesByArtifactId?.get(id);
-    if (fallback) {
-      refs.push(fallback);
-    }
-  }
-  return refs;
-}
-
 async function copyMessageText(text: string) {
   const ok = await copyText(text);
   if (ok) {
@@ -281,103 +243,82 @@ async function copyMessageText(text: string) {
   }
 }
 
-/** 当前用户发出的群聊气泡（右对齐主蓝底白字，自适应内容宽度；右键弹出微信式操作菜单，失败态保留内联重试/移除）。 */
-export const SpaceUserMessage = memo(function SpaceUserMessage() {
-  const msg = useAuiState((s) => s.message.metadata.custom?.spaceMsg as SpaceMessage | undefined);
-  const optimistic = useAuiState(
-    (s) => s.message.metadata.custom?.spaceOptimistic as SpaceOptimisticMeta | undefined,
-  );
+/** 统一人类消息气泡（己方右对齐主蓝底白字 + 同事左对齐浅底气泡），细粒度订阅易变状态。 */
+export const SpaceHumanMessage = memo(function SpaceHumanMessage({
+  msg,
+  isSelf,
+  optimistic,
+}: {
+  msg: SpaceMessage;
+  isSelf: boolean;
+  optimistic?: SpaceOptimisticMeta;
+}) {
   const actions = useContext(SpaceMessageActionsContext);
-  if (!msg) return null;
+  const isOptimistic = Boolean(isSelf && optimistic);
+  const isSending = isSelf && optimistic?.status === 'sending';
+  const isFailed = isSelf && optimistic?.status === 'failed';
+  const sessionId = getSessionIdFromMsg(msg);
+  const sessionArchived = useSpaceSessionArchived(sessionId);
+  const canContinue = Boolean(sessionId && !sessionArchived);
+  const replied = useSpaceMessageBySeq(msg.reply_to_seq);
+  const member = useSpaceMember(isSelf ? null : msg.sender_user_id);
+  const isHighlighted = useIsSpaceSeqHighlighted(isOptimistic ? null : msg.seq);
+  const attachments = useSpaceFileRefs(msg.artifact_ids, isSelf);
 
   if (msg.withdrawn) {
     return (
       <MessagePrimitive.Root data-space-seq={msg.seq} className="flex justify-center py-1">
         <span className="rounded-full bg-muted px-3 py-1 text-xs text-[var(--nw-text-tertiary)]">
-          你撤回了一条消息
+          {isSelf ? '你撤回了一条消息' : `${msg.sender_name} 撤回了一条消息`}
         </span>
       </MessagePrimitive.Root>
     );
   }
 
-  const isOptimistic = Boolean(optimistic);
-  const isSending = optimistic?.status === 'sending';
-  const isFailed = optimistic?.status === 'failed';
-  const attachments = resolveFileRefs(
-    msg.artifact_ids,
-    actions.filesByArtifactId,
-    actions.fallbackFilesByArtifactId,
-  );
-  const { replied, sessionId, canContinue } = resolveTopicMeta(msg, actions);
   const hasReplySeq = msg.reply_to_seq !== null && msg.reply_to_seq !== undefined;
-  const isHighlighted = !isOptimistic && actions.highlightedSeq === msg.seq;
-  const fallbackMentions = (msg.mentions ?? []).filter(
-    (m) => m.name.trim() && !msg.content.includes(`@${m.name}`),
+  const fallbackMentions = isSelf
+    ? (msg.mentions ?? []).filter((m) => m.name.trim() && !msg.content.includes(`@${m.name}`))
+    : [];
+  const canShowContinue = !isOptimistic && canContinue && Boolean(sessionId);
+  const canShowWithdraw = isSelf && !isOptimistic;
+  const hasContextMenu = Boolean(msg.content) || canShowContinue || canShowWithdraw;
+
+  const replyPill = hasReplySeq && (
+    <button
+      type="button"
+      onClick={() => actions.onLocateMessage(msg.reply_to_seq!)}
+      className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-border bg-muted px-2 py-0.5 text-[11px] text-muted-foreground hover:text-foreground"
+    >
+      <Reply className="size-3" />
+      {replied ? `回复 ${replied.sender_name}` : `引用消息 #${msg.reply_to_seq}`}
+    </button>
   );
 
-  const hasOwnContextMenu = Boolean(msg.content) || !isOptimistic;
-
-  return (
-    <MessagePrimitive.Root
-      data-space-seq={isOptimistic ? undefined : msg.seq}
-      data-space-optimistic={optimistic?.status}
-      data-highlighted={isHighlighted ? 'true' : undefined}
-      className={cn(
-        'group flex scroll-mt-6 flex-col items-end gap-1 transition-colors',
-        isHighlighted &&
-          '-m-2 rounded-xl bg-[var(--nw-primary-subtle)]/55 p-2 ring-2 ring-primary/50',
-      )}
-    >
-      <div className="flex max-w-[85%] flex-wrap items-center justify-end gap-1.5">
-        {hasReplySeq && (
-          <button
-            type="button"
-            onClick={() => actions.onLocateMessage(msg.reply_to_seq!)}
-            className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-border bg-muted px-2 py-0.5 text-[11px] text-muted-foreground hover:text-foreground"
-          >
-            <Reply className="size-3" />
-            {replied ? `回复 ${replied.sender_name}` : `引用消息 #${msg.reply_to_seq}`}
-          </button>
-        )}
-        {fallbackMentions.map((item) => (
-          <Badge
-            key={`${item.type}-${item.id ?? item.name}`}
-            variant="outline"
-            className="border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] font-normal text-[var(--nw-type-accent)]"
-          >
-            @{item.name}
-          </Badge>
-        ))}
-        {isSending ? (
-          <span className="inline-flex items-center gap-1 text-xs text-[var(--nw-text-tertiary)]">
-            <LoaderCircle
-              aria-hidden="true"
-              className="size-3 animate-spin text-[var(--nw-text-tertiary)] motion-reduce:animate-none"
-            />
-            我 · 发送中
-          </span>
-        ) : isFailed ? (
-          <span className="text-xs text-destructive">我 · 发送失败</span>
-        ) : (
-          <span className="text-xs text-[var(--nw-text-tertiary)] tabular-nums">
-            我 · {formatTime(msg.created_at)}
-          </span>
-        )}
-      </div>
-
-      <ContextMenu disabled={!hasOwnContextMenu}>
-        <ContextMenuTrigger
-          render={<div className="flex max-w-[85%] flex-col items-end gap-1.5" />}
-        >
-          {attachments.length > 0 && (
+  const bubbleBody = (
+    <ContextMenu disabled={!hasContextMenu}>
+      <ContextMenuTrigger
+        render={
+          <div
+            className={cn(
+              'flex max-w-[85%] flex-col gap-1.5',
+              isSelf ? 'items-end' : 'items-start',
+            )}
+          />
+        }
+      >
+        {attachments.length > 0 &&
+          (isSelf ? (
             <div className="flex max-w-full justify-end">
               <FileChips files={attachments} />
             </div>
-          )}
+          ) : (
+            <FileChips files={attachments} />
+          ))}
 
-          {msg.content && (
+        {msg.content &&
+          (isSelf ? (
             <div className="flex max-w-full items-center justify-end gap-2">
-              {isFailed && (
+              {isFailed && optimistic && (
                 <Tooltip>
                   <TooltipTrigger
                     render={
@@ -402,80 +343,170 @@ export const SpaceUserMessage = memo(function SpaceUserMessage() {
                 {msg.content}
               </div>
             </div>
+          ) : (
+            <div
+              data-space-bubble="peer"
+              className="w-fit max-w-full rounded-2xl rounded-tl-xs border border-[var(--nw-bubble-peer-border)] bg-[var(--nw-bubble-peer-bg)] px-3.5 py-2.5 text-ui leading-relaxed break-words whitespace-pre-wrap text-foreground"
+            >
+              {msg.content}
+            </div>
+          ))}
+      </ContextMenuTrigger>
+
+      {hasContextMenu && (
+        <ContextMenuContent>
+          {msg.content && (
+            <ContextMenuItem onClick={() => void copyMessageText(msg.content)}>
+              <Copy className="size-3.5" />
+              复制
+            </ContextMenuItem>
           )}
-        </ContextMenuTrigger>
-
-        {hasOwnContextMenu && (
-          <ContextMenuContent>
-            {msg.content && (
-              <ContextMenuItem onClick={() => void copyMessageText(msg.content)}>
-                <Copy className="size-3.5" />
-                复制
-              </ContextMenuItem>
-            )}
-            {!isOptimistic && canContinue && sessionId && (
+          {canShowContinue && sessionId && (
+            <ContextMenuItem
+              data-continue-topic={sessionId}
+              onClick={() => actions.onContinueTopic(sessionId, msg)}
+            >
+              <MessageSquare className="size-3.5" />
+              续接话题
+            </ContextMenuItem>
+          )}
+          {canShowWithdraw && (
+            <>
+              {(msg.content || canShowContinue) && <ContextMenuSeparator />}
               <ContextMenuItem
-                data-continue-topic={sessionId}
-                onClick={() => actions.onContinueTopic(sessionId, msg)}
+                variant="destructive"
+                onClick={() => void actions.onWithdrawMessage(msg.id)}
               >
-                <MessageSquare className="size-3.5" />
-                续接话题
+                <Undo2 className="size-3.5" />
+                撤回消息
               </ContextMenuItem>
-            )}
-            {!isOptimistic && (
-              <>
-                {(msg.content || (canContinue && sessionId)) && <ContextMenuSeparator />}
-                <ContextMenuItem
-                  variant="destructive"
-                  onClick={() => void actions.onWithdrawMessage(msg.id)}
-                >
-                  <Undo2 className="size-3.5" />
-                  撤回消息
-                </ContextMenuItem>
-              </>
-            )}
-          </ContextMenuContent>
-        )}
-      </ContextMenu>
-
-      {isFailed && optimistic && (
-        <div className="flex items-center gap-1 pt-0.5">
-          <Button
-            type="button"
-            variant="ghost"
-            size="xs"
-            onClick={() => actions.onRetryOptimistic?.(optimistic.localId)}
-            className="h-6 gap-1 px-2 text-xs text-[var(--nw-type-accent)]"
-          >
-            <RotateCcw className="size-3" />
-            重试
-          </Button>
-          <Button
-            type="button"
-            variant="ghost"
-            size="xs"
-            onClick={() => actions.onDiscardOptimistic?.(optimistic.localId)}
-            className="h-6 gap-1 px-2 text-xs text-muted-foreground hover:text-destructive"
-          >
-            <X className="size-3" />
-            移除
-          </Button>
-        </div>
+            </>
+          )}
+        </ContextMenuContent>
       )}
+    </ContextMenu>
+  );
+
+  if (isSelf) {
+    return (
+      <MessagePrimitive.Root
+        data-space-seq={isOptimistic ? undefined : msg.seq}
+        data-space-optimistic={optimistic?.status}
+        data-highlighted={isHighlighted ? 'true' : undefined}
+        className={cn(
+          'group flex scroll-mt-6 flex-col items-end gap-1 transition-colors',
+          isHighlighted &&
+            '-m-2 rounded-xl bg-[var(--nw-primary-subtle)]/55 p-2 ring-2 ring-primary/50',
+        )}
+      >
+        <div className="flex max-w-[85%] flex-wrap items-center justify-end gap-1.5">
+          {replyPill}
+          {fallbackMentions.map((item) => (
+            <Badge
+              key={`${item.type}-${item.id ?? item.name}`}
+              variant="outline"
+              className="border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] font-normal text-[var(--nw-type-accent)]"
+            >
+              @{item.name}
+            </Badge>
+          ))}
+          {isSending ? (
+            <span className="inline-flex items-center gap-1 text-xs text-[var(--nw-text-tertiary)]">
+              <LoaderCircle
+                aria-hidden="true"
+                className="size-3 animate-spin text-[var(--nw-text-tertiary)] motion-reduce:animate-none"
+              />
+              我 · 发送中
+            </span>
+          ) : isFailed ? (
+            <span className="text-xs text-destructive">我 · 发送失败</span>
+          ) : (
+            <span className="text-xs text-[var(--nw-text-tertiary)] tabular-nums">
+              我 · {formatTime(msg.created_at)}
+            </span>
+          )}
+        </div>
+
+        {bubbleBody}
+
+        {isFailed && optimistic && (
+          <div className="flex items-center gap-1 pt-0.5">
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              onClick={() => actions.onRetryOptimistic?.(optimistic.localId)}
+              className="h-6 gap-1 px-2 text-xs text-[var(--nw-type-accent)]"
+            >
+              <RotateCcw className="size-3" />
+              重试
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              onClick={() => actions.onDiscardOptimistic?.(optimistic.localId)}
+              className="h-6 gap-1 px-2 text-xs text-muted-foreground hover:text-destructive"
+            >
+              <X className="size-3" />
+              移除
+            </Button>
+          </div>
+        )}
+      </MessagePrimitive.Root>
+    );
+  }
+
+  return (
+    <MessagePrimitive.Root
+      data-space-seq={msg.seq}
+      data-highlighted={isHighlighted ? 'true' : undefined}
+      className={cn(
+        'group flex scroll-mt-6 items-start gap-2.5 transition-colors',
+        isHighlighted &&
+          '-m-2 rounded-xl bg-[var(--nw-primary-subtle)]/55 p-2 ring-2 ring-primary/50',
+      )}
+    >
+      <MemberAvatar name={msg.sender_name} kind="human" size="sm" className="mt-0.5" />
+      <div className="flex min-w-0 flex-1 flex-col items-start gap-1">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-ui font-semibold text-foreground">{msg.sender_name}</span>
+          {member?.role && (
+            <Badge variant="outline" className="bg-muted font-normal text-muted-foreground">
+              {ROLE_LABELS[member.role]}
+            </Badge>
+          )}
+          {replyPill}
+          <time className="text-xs text-[var(--nw-text-tertiary)] tabular-nums">
+            {formatTime(msg.created_at)}
+          </time>
+        </div>
+
+        {bubbleBody}
+      </div>
     </MessagePrimitive.Root>
   );
 });
 
-/** 群聊时间线异构条目：在跑 AI员工实时进度、同事发言、系统回执、AI员工公开回复、敏感隔离卡片与自动任务全状态播报卡片。 */
+/** 当前用户发出的群聊气泡入口（从 assistant-ui 消息节点读取元数据）。 */
+export const SpaceUserMessage = memo(function SpaceUserMessage() {
+  const msg = useAuiState((s) => s.message.metadata.custom?.spaceMsg as SpaceMessage | undefined);
+  const optimistic = useAuiState(
+    (s) => s.message.metadata.custom?.spaceOptimistic as SpaceOptimisticMeta | undefined,
+  );
+  if (!msg) return null;
+  return <SpaceHumanMessage msg={msg} isSelf optimistic={optimistic} />;
+});
+
+/** 群聊时间线异构条目：在跑 AI员工实时进度、同事发言、系统回执、AI员工公开回复与自动任务全状态播报卡片。 */
 export const SpaceTimelineItem = memo(function SpaceTimelineItem() {
   const liveRun = useAuiState(
     (s) => s.message.metadata.custom?.spaceLiveRun as SpaceRunSummary | undefined,
   );
   const msg = useAuiState((s) => s.message.metadata.custom?.spaceMsg as SpaceMessage | undefined);
-  const actions = useContext(SpaceMessageActionsContext);
 
   if (liveRun) {
-    return <SpaceLiveRunItem run={liveRun} actions={actions} />;
+    return <SpaceLiveRunItem run={liveRun} />;
   }
   if (!msg) return null;
 
@@ -491,216 +522,116 @@ export const SpaceTimelineItem = memo(function SpaceTimelineItem() {
 
   const rawPayload = msg.payload as Record<string, unknown> | null | undefined;
   if (msg.sender_type === 'system') {
-    if (rawPayload?.kind === 'run_failed') {
-      const failedRunId =
-        (typeof rawPayload.run_id === 'string' && rawPayload.run_id) || msg.run_id || undefined;
-      return (
-        <MessagePrimitive.Root data-space-seq={msg.seq} className="scroll-mt-6">
-          <Alert
-            variant="destructive"
-            className="border-[var(--nw-error-border)] bg-[var(--nw-error-bg)]"
-          >
-            <CircleAlert />
-            <AlertTitle className="flex items-center justify-between gap-2 font-normal">
-              <span className="min-w-0 flex-1 leading-relaxed">{msg.content}</span>
-              {failedRunId && (
-                <button
-                  type="button"
-                  onClick={() => actions.onOpenTask(failedRunId, '失败任务', 'error')}
-                  className="inline-flex shrink-0 cursor-pointer items-center gap-0.5 text-xs font-medium text-[var(--nw-error)] hover:underline"
-                >
-                  查看详情
-                  <ChevronRight className="size-3.5" />
-                </button>
-              )}
-            </AlertTitle>
-          </Alert>
-        </MessagePrimitive.Root>
-      );
-    }
-    const isThreadReset = rawPayload?.kind === 'agent_thread_reset';
-    return (
-      <MessagePrimitive.Root
-        data-space-seq={msg.seq}
-        data-highlighted={actions.highlightedSeq === msg.seq ? 'true' : undefined}
-        className={cn(
-          'flex scroll-mt-6 justify-center transition-colors',
-          actions.highlightedSeq === msg.seq &&
-            'rounded-xl bg-[var(--nw-primary-subtle)]/55 py-1.5 ring-2 ring-primary/50',
-        )}
-      >
-        <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-muted/70 px-3 py-1 text-xs text-muted-foreground">
-          {isThreadReset && <RotateCcw className="size-3 shrink-0 text-primary" />}
-          <span>{msg.content}</span>
-        </span>
-      </MessagePrimitive.Root>
-    );
+    return <SpaceSystemMessage msg={msg} rawPayload={rawPayload} />;
   }
 
   if (msg.sender_type === 'automation' && rawPayload?.kind === 'automation_dispatch') {
-    const isHighlighted = actions.highlightedSeq === msg.seq;
     return (
-      <MessagePrimitive.Root
-        data-space-seq={msg.seq}
-        data-highlighted={isHighlighted ? 'true' : undefined}
-        className={cn(
-          'scroll-mt-6 transition-colors',
-          isHighlighted && 'rounded-xl ring-2 ring-primary/60',
-        )}
-      >
-        <AutomationBroadcastCard
-          msg={msg}
-          payload={rawPayload as unknown as SpaceAutomationDispatchPayload}
-          actions={actions}
-        />
-      </MessagePrimitive.Root>
+      <SpaceAutomationMessage
+        msg={msg}
+        payload={rawPayload as unknown as SpaceAutomationDispatchPayload}
+      />
     );
   }
-
-  const files = resolveFileRefs(msg.artifact_ids, actions.filesByArtifactId);
 
   if (msg.sender_type === 'user') {
-    const member =
-      msg.sender_user_id !== null && msg.sender_user_id !== undefined
-        ? actions.membersByUserId.get(msg.sender_user_id)
-        : undefined;
-    const { replied, sessionId, canContinue } = resolveTopicMeta(msg, actions);
-    const hasReplySeq = msg.reply_to_seq !== null && msg.reply_to_seq !== undefined;
-    const isHighlighted = actions.highlightedSeq === msg.seq;
-    const hasPeerContextMenu = Boolean(msg.content) || Boolean(canContinue && sessionId);
+    return <SpaceHumanMessage msg={msg} isSelf={false} />;
+  }
+
+  return <SpaceAgentMessage msg={msg} />;
+});
+
+const SpaceSystemMessage = memo(function SpaceSystemMessage({
+  msg,
+  rawPayload,
+}: {
+  msg: SpaceMessage;
+  rawPayload: Record<string, unknown> | null | undefined;
+}) {
+  const actions = useContext(SpaceMessageActionsContext);
+  const isHighlighted = useIsSpaceSeqHighlighted(msg.seq);
+
+  if (rawPayload?.kind === 'run_failed') {
+    const failedRunId =
+      (typeof rawPayload.run_id === 'string' && rawPayload.run_id) || msg.run_id || undefined;
     return (
-      <MessagePrimitive.Root
-        data-space-seq={msg.seq}
-        data-highlighted={isHighlighted ? 'true' : undefined}
-        className={cn(
-          'group flex scroll-mt-6 items-start gap-2.5 transition-colors',
-          isHighlighted &&
-            '-m-2 rounded-xl bg-[var(--nw-primary-subtle)]/55 p-2 ring-2 ring-primary/50',
-        )}
-      >
-        <MemberAvatar name={msg.sender_name} kind="human" size="sm" className="mt-0.5" />
-        <div className="flex min-w-0 flex-1 flex-col items-start gap-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-ui font-semibold text-foreground">{msg.sender_name}</span>
-            {member?.role && (
-              <Badge variant="outline" className="bg-muted font-normal text-muted-foreground">
-                {ROLE_LABELS[member.role]}
-              </Badge>
-            )}
-            {hasReplySeq && (
+      <MessagePrimitive.Root data-space-seq={msg.seq} className="scroll-mt-6">
+        <Alert
+          variant="destructive"
+          className="border-[var(--nw-error-border)] bg-[var(--nw-error-bg)]"
+        >
+          <CircleAlert />
+          <AlertTitle className="flex items-center justify-between gap-2 font-normal">
+            <span className="min-w-0 flex-1 leading-relaxed">{msg.content}</span>
+            {failedRunId && (
               <button
                 type="button"
-                onClick={() => actions.onLocateMessage(msg.reply_to_seq!)}
-                className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-border bg-muted px-2 py-0.5 text-[11px] text-muted-foreground hover:text-foreground"
+                onClick={() => actions.onOpenTask(failedRunId, '失败任务', 'error')}
+                className="inline-flex shrink-0 cursor-pointer items-center gap-0.5 text-xs font-medium text-[var(--nw-error)] hover:underline"
               >
-                <Reply className="size-3" />
-                {replied ? `回复 ${replied.sender_name}` : `引用消息 #${msg.reply_to_seq}`}
+                查看详情
+                <ChevronRight className="size-3.5" />
               </button>
             )}
-            <time className="text-xs text-[var(--nw-text-tertiary)] tabular-nums">
-              {formatTime(msg.created_at)}
-            </time>
-          </div>
-
-          <ContextMenu disabled={!hasPeerContextMenu}>
-            <ContextMenuTrigger
-              render={<div className="flex max-w-[85%] flex-col items-start gap-1.5" />}
-            >
-              {files.length > 0 && <FileChips files={files} />}
-
-              {msg.content && (
-                <div
-                  data-space-bubble="peer"
-                  className="w-fit max-w-full rounded-2xl rounded-tl-xs border border-[var(--nw-bubble-peer-border)] bg-[var(--nw-bubble-peer-bg)] px-3.5 py-2.5 text-ui leading-relaxed break-words whitespace-pre-wrap text-foreground"
-                >
-                  {msg.content}
-                </div>
-              )}
-            </ContextMenuTrigger>
-
-            {hasPeerContextMenu && (
-              <ContextMenuContent>
-                {msg.content && (
-                  <ContextMenuItem onClick={() => void copyMessageText(msg.content)}>
-                    <Copy className="size-3.5" />
-                    复制
-                  </ContextMenuItem>
-                )}
-                {canContinue && sessionId && (
-                  <ContextMenuItem
-                    data-continue-topic={sessionId}
-                    onClick={() => actions.onContinueTopic(sessionId, msg)}
-                  >
-                    <MessageSquare className="size-3.5" />
-                    续接话题
-                  </ContextMenuItem>
-                )}
-              </ContextMenuContent>
-            )}
-          </ContextMenu>
-        </div>
+          </AlertTitle>
+        </Alert>
       </MessagePrimitive.Root>
     );
   }
 
-  return <SpaceAgentMessage msg={msg} files={files} actions={actions} />;
+  const isThreadReset = rawPayload?.kind === 'agent_thread_reset';
+  return (
+    <MessagePrimitive.Root
+      data-space-seq={msg.seq}
+      data-highlighted={isHighlighted ? 'true' : undefined}
+      className={cn(
+        'flex scroll-mt-6 justify-center transition-colors',
+        isHighlighted &&
+          'rounded-xl bg-[var(--nw-primary-subtle)]/55 py-1.5 ring-2 ring-primary/50',
+      )}
+    >
+      <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-muted/70 px-3 py-1 text-xs text-muted-foreground">
+        {isThreadReset && <RotateCcw className="size-3 shrink-0 text-primary" />}
+        <span>{msg.content}</span>
+      </span>
+    </MessagePrimitive.Root>
+  );
+});
+
+const SpaceAutomationMessage = memo(function SpaceAutomationMessage({
+  msg,
+  payload,
+}: {
+  msg: SpaceMessage;
+  payload: SpaceAutomationDispatchPayload;
+}) {
+  const isHighlighted = useIsSpaceSeqHighlighted(msg.seq);
+  return (
+    <MessagePrimitive.Root
+      data-space-seq={msg.seq}
+      data-highlighted={isHighlighted ? 'true' : undefined}
+      className={cn(
+        'scroll-mt-6 transition-colors',
+        isHighlighted && 'rounded-xl ring-2 ring-primary/60',
+      )}
+    >
+      <AutomationBroadcastCard msg={msg} payload={payload} />
+    </MessagePrimitive.Root>
+  );
 });
 
 /** 活跃中的 @AI员工 实时进度条目：仅订阅单条 runId，流式更新不触发整棵时间线重渲染。 */
-const SpaceLiveRunItem = memo(function SpaceLiveRunItem({
-  run,
-  actions,
-}: {
-  run: SpaceRunSummary;
-  actions: SpaceMessageActions;
-}) {
+const SpaceLiveRunItem = memo(function SpaceLiveRunItem({ run }: { run: SpaceRunSummary }) {
+  const actions = useContext(SpaceMessageActionsContext);
   const liveEntry = useSpaceLiveRuns((s) => s.entries[run.run_id]);
+  const triggerSeq = run.trigger_message_seq;
+  const triggerMsg = useSpaceMessageBySeq(triggerSeq);
+  const aheadTotal = useSpaceQueuedAheadCount(run);
 
-  const effectiveReply = useMemo<ChatReply>(() => {
-    const fallbackStart = Date.parse(run.started_at ?? run.created_at);
-    const initialStartedAt = Number.isFinite(fallbackStart) ? fallbackStart : undefined;
-    const summaryElapsedMs = run.elapsed_ms ?? undefined;
-    if (
-      liveEntry &&
-      (liveEntry.reply.cursor > 0 || liveEntry.reply.state !== 'queued' || liveEntry.settled)
-    ) {
-      const base = liveEntry.reply;
-      const syncTerminalFromSummary =
-        terminalStates.has(run.state) && !terminalStates.has(base.state);
-      return {
-        ...base,
-        state: syncTerminalFromSummary ? run.state : base.state,
-        failureCode: syncTerminalFromSummary
-          ? (run.failure_code ?? base.failureCode)
-          : (base.failureCode ?? run.failure_code ?? null),
-        interruptKind: base.interruptKind ?? run.interrupt_kind ?? null,
-        taskList: mergeTaskList(base.taskList, run.task_list),
-        startedAt: base.startedAt ?? initialStartedAt,
-        elapsedMs: syncTerminalFromSummary
-          ? (summaryElapsedMs ?? base.elapsedMs)
-          : (base.elapsedMs ?? summaryElapsedMs),
-      };
-    }
-    return {
-      ...emptyReply(run.run_id),
-      state: run.state,
-      failureCode: run.failure_code ?? null,
-      interruptKind: run.interrupt_kind ?? null,
-      taskList: mergeTaskList(run.task_list),
-      startedAt: initialStartedAt,
-      elapsedMs: summaryElapsedMs,
-    };
-  }, [
-    liveEntry,
-    run.created_at,
-    run.elapsed_ms,
-    run.failure_code,
-    run.interrupt_kind,
-    run.run_id,
-    run.started_at,
-    run.state,
-    run.task_list,
-  ]);
+  const effectiveReply = useMemo<ChatReply>(
+    () => resolveEffectiveSpaceReply(run, liveEntry),
+    [liveEntry, run],
+  );
 
   const state = effectiveReply.state;
   const interruptKind = effectiveReply.interruptKind ?? run.interrupt_kind ?? null;
@@ -719,63 +650,16 @@ const SpaceLiveRunItem = memo(function SpaceLiveRunItem({
     processSteps(effectiveReply).length > 0 || effectiveReply.subagents.length > 0 || hasTaskList;
   const showQueued = isQueued && !hasProcess && !answerText && !needsApproval;
   const showThinking = isRunning && !isQueued && !hasProcess && !answerText && !needsApproval;
-  const queuedHint = useMemo(() => {
-    if (!isQueued) return '';
-    const createdMs = Date.parse(run.created_at);
-    let aheadTotal = 0;
-    for (const other of actions.runsById.values()) {
-      if (other.run_id === run.run_id) continue;
-      const sameScope = run.session_id
-        ? other.session_id === run.session_id
-        : run.is_space_assistant
-          ? other.is_space_assistant
-          : other.agent_id === run.agent_id;
-      if (!sameScope) continue;
-      if (other.state === 'running' || other.state === 'interrupted') {
-        aheadTotal += 1;
-      } else if (other.state === 'queued') {
-        const otherMs = Date.parse(other.created_at);
-        if (Number.isFinite(otherMs) && Number.isFinite(createdMs) && otherMs < createdMs) {
-          aheadTotal += 1;
-        }
-      }
-    }
-    if (aheadTotal === 1) {
-      return '排队等待中 · 前方有 1 项任务正在执行，完成后自动开始';
-    }
-    if (aheadTotal > 1) {
-      return `排队等待中 · 前方有 ${aheadTotal} 项任务，完成后自动开始`;
-    }
-    return '排队等待中 · 等待调度执行';
-  }, [
-    actions.runsById,
-    isQueued,
-    run.agent_id,
-    run.created_at,
-    run.is_space_assistant,
-    run.run_id,
-    run.session_id,
-  ]);
-  const taskTitle = deriveRunTitle(run, actions.messagesBySeq);
-  const triggerSeq = run.trigger_message_seq;
-  const triggerMsg =
-    triggerSeq !== null && triggerSeq !== undefined
-      ? actions.messagesBySeq.get(triggerSeq)
-      : undefined;
+  const queuedHint =
+    aheadTotal === 1
+      ? '排队等待中 · 前方有 1 项任务正在执行，完成后自动开始'
+      : aheadTotal > 1
+        ? `排队等待中 · 前方有 ${aheadTotal} 项任务，完成后自动开始`
+        : '排队等待中 · 等待调度执行';
+  const taskTitle = deriveTitleFromTrigger(run, triggerMsg);
   const triggerPayload = triggerMsg?.payload as Record<string, unknown> | null | undefined;
   const isAutoSensed = triggerPayload?.auto_sensed === true;
-  const backendFailureMessage = run.failure_message?.trim() || undefined;
-  const failure = backendFailureMessage
-    ? {
-        title: backendFailureMessage,
-        detail:
-          effectiveReply.failureMessage &&
-          effectiveReply.failureMessage !== backendFailureMessage &&
-          effectiveReply.failureMessage !== effectiveReply.failureCode
-            ? effectiveReply.failureMessage
-            : undefined,
-      }
-    : failureDisplay(effectiveReply.failureCode, effectiveReply.failureMessage);
+  const failure = resolveSpaceRunFailure(run, effectiveReply);
 
   return (
     <MessagePrimitive.Root
@@ -852,77 +736,55 @@ const SpaceLiveRunItem = memo(function SpaceLiveRunItem({
           />
         )}
 
-        {hasTaskList && effectiveReply.taskList && (
-          <PinnedTaskList taskList={effectiveReply.taskList} defaultOpen className="mx-0 mb-0" />
-        )}
-
-        <RunProcess key={run.run_id} reply={effectiveReply} />
-
-        {showQueued && (
-          <div
-            data-space-queued-banner={run.run_id}
-            role="status"
-            className="flex items-center justify-between gap-2 rounded-lg border border-dashed border-border bg-[var(--nw-surface-muted)] px-3 py-2 text-xs text-muted-foreground"
-          >
-            <span className="flex min-w-0 items-center gap-2">
-              <Timer className="size-3.5 shrink-0 text-[var(--nw-text-tertiary)]" />
-              <span className="truncate">{queuedHint}</span>
-            </span>
-            <button
-              type="button"
-              onClick={() => actions.onOpenTask(run.run_id, taskTitle, runTone)}
-              className="inline-flex shrink-0 cursor-pointer items-center gap-0.5 font-medium text-primary hover:underline"
+        <SpaceRunReplyBody
+          reply={effectiveReply}
+          runProcessKey={run.run_id}
+          answerText={answerText}
+          isRunning={isRunning}
+          isQueued={isQueued}
+          showQueued={showQueued}
+          showThinking={showThinking}
+          isFailed={isFailed}
+          failure={failure}
+          wrapMarkdown
+          queuedBanner={
+            <div
+              data-space-queued-banner={run.run_id}
+              role="status"
+              className="flex items-center justify-between gap-2 rounded-lg border border-dashed border-border bg-[var(--nw-surface-muted)] px-3 py-2 text-xs text-muted-foreground"
             >
-              编辑或查看
-              <ChevronRight className="size-3.5" />
-            </button>
-          </div>
-        )}
-
-        {showThinking && <ThinkingIndicator />}
-
-        {answerText && (
-          <div className="min-w-0 rounded-xl border border-border bg-[var(--nw-surface-muted)]/75 px-4 py-3">
-            <Markdown content={answerText} streaming={isRunning && !isQueued} />
-          </div>
-        )}
-
-        {isFailed && (
-          <Alert
-            variant="destructive"
-            className="border-[var(--nw-error-border)] bg-[var(--nw-error-bg)]"
-          >
-            <AlertCircle />
-            <AlertTitle>{failure.title}</AlertTitle>
-            {failure.detail && <AlertDescription>{failure.detail}</AlertDescription>}
-          </Alert>
-        )}
-
-        {state === 'cancelled' && <p className="text-xs text-muted-foreground">已停止生成</p>}
+              <span className="flex min-w-0 items-center gap-2">
+                <Timer className="size-3.5 shrink-0 text-[var(--nw-text-tertiary)]" />
+                <span className="truncate">{queuedHint}</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => actions.onOpenTask(run.run_id, taskTitle, runTone)}
+                className="inline-flex shrink-0 cursor-pointer items-center gap-0.5 font-medium text-primary hover:underline"
+              >
+                编辑或查看
+                <ChevronRight className="size-3.5" />
+              </button>
+            </div>
+          }
+        />
       </div>
     </MessagePrimitive.Root>
   );
 });
 
 /** 持久化 AI员工回复消息：若本会话有缓存过程则展示可折叠 RunProcess，否则展示一键跳转摘要条。 */
-const SpaceAgentMessage = memo(function SpaceAgentMessage({
-  msg,
-  files,
-  actions,
-}: {
-  msg: SpaceMessage;
-  files: FileRef[];
-  actions: SpaceMessageActions;
-}) {
+const SpaceAgentMessage = memo(function SpaceAgentMessage({ msg }: { msg: SpaceMessage }) {
+  const actions = useContext(SpaceMessageActionsContext);
   const cachedLive = useSpaceLiveRuns((s) => (msg.run_id ? s.entries[msg.run_id] : undefined));
-  const run = msg.run_id ? actions.runsById.get(msg.run_id) : undefined;
+  const run = useSpaceRunById(msg.run_id);
+  const files = useSpaceFileRefs(msg.artifact_ids);
   const needsApproval = Boolean(run && isHumanInterrupt(run.state, run.interrupt_kind));
   const runTone: SubagentTone = run ? subagentStateTone(run.state, run.interrupt_kind) : 'success';
-  const taskTitle = run ? deriveRunTitle(run, actions.messagesBySeq) : msg.sender_name;
   const replySeq = msg.reply_to_seq ?? run?.trigger_message_seq ?? null;
-  const replied =
-    replySeq !== null && replySeq !== undefined ? actions.messagesBySeq.get(replySeq) : undefined;
-  const isHighlighted = actions.highlightedSeq === msg.seq;
+  const replied = useSpaceMessageBySeq(replySeq);
+  const taskTitle = run ? deriveTitleFromTrigger(run, replied) : msg.sender_name;
+  const isHighlighted = useIsSpaceSeqHighlighted(msg.seq);
   const isAssistant = msg.sender_agent_id === null || msg.sender_agent_id === undefined;
   const msgPayload = msg.payload as Record<string, unknown> | null | undefined;
   const handoff = resolveHandoffMeta(run, msgPayload);
@@ -962,7 +824,7 @@ const SpaceAgentMessage = memo(function SpaceAgentMessage({
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-ui font-semibold text-foreground">{msg.sender_name}</span>
           {handoff && <HandoffBadge fromName={handoff.fromName} reason={handoff.reason} />}
-          <AutoSensedBadge msg={msg} actions={actions} />
+          <AutoSensedBadge msg={msg} />
           {needsApproval && run && (
             <Badge
               variant="outline"
@@ -1079,38 +941,44 @@ const SpaceAgentMessage = memo(function SpaceAgentMessage({
 function AutomationBroadcastCard({
   msg,
   payload,
-  actions,
 }: {
   msg: SpaceMessage;
   payload: SpaceAutomationDispatchPayload;
-  actions: SpaceMessageActions;
 }) {
+  const actions = useContext(SpaceMessageActionsContext);
   const automationId = payload.automation_id || msg.automation_id || '';
-  const automation = automationId ? actions.automationsById.get(automationId) : undefined;
+  const automation = useSpaceAutomationById(automationId);
   const automationName = payload.automation_name || automation?.name || msg.sender_name;
   const triggerLabel = automation?.schedule_summary || '群自动任务';
   const state = payload.state || 'completed';
   const runId = payload.run_id || msg.run_id || undefined;
-  const run = runId ? actions.runsById.get(runId) : undefined;
+  const run = useSpaceRunById(runId);
 
-  const deliverables: FileRef[] = [];
-  for (const f of payload.files ?? []) {
-    const matched = actions.filesByArtifactId.get(f.artifact_id);
-    if (matched) {
-      deliverables.push(spaceFileToRef(matched));
-    } else {
-      deliverables.push({
-        artifact_id: f.artifact_id,
-        filename: f.filename,
-        media_type: 'application/octet-stream',
-        byte_size: 0,
-        available: true,
-      });
+  const payloadArtifactIds = useMemo(
+    () => (payload.files ?? []).map((f) => f.artifact_id),
+    [payload.files],
+  );
+  const matchedPayloadFiles = useSpaceFileRefs(payloadArtifactIds);
+  const fallbackArtifactFiles = useSpaceFileRefs(
+    payloadArtifactIds.length === 0 ? msg.artifact_ids : undefined,
+  );
+
+  const deliverables = useMemo<FileRef[]>(() => {
+    if (payload.files && payload.files.length > 0) {
+      const byId = new Map(matchedPayloadFiles.map((f) => [f.artifact_id, f]));
+      return payload.files.map(
+        (f) =>
+          byId.get(f.artifact_id) ?? {
+            artifact_id: f.artifact_id,
+            filename: f.filename,
+            media_type: 'application/octet-stream',
+            byte_size: 0,
+            available: true,
+          },
+      );
     }
-  }
-  if (deliverables.length === 0 && msg.artifact_ids && msg.artifact_ids.length > 0) {
-    deliverables.push(...resolveFileRefs(msg.artifact_ids, actions.filesByArtifactId));
-  }
+    return fallbackArtifactFiles;
+  }, [fallbackArtifactFiles, matchedPayloadFiles, payload.files]);
 
   const isWaitingApproval = state === 'waiting_approval';
   const isErrorState = state === 'failed' || state === 'paused';

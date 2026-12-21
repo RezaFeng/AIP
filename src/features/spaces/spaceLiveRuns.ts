@@ -11,7 +11,7 @@ import {
   isSystemWaitInterruptEvent,
   isTerminalFrame,
   type Reply,
-} from '../reply';
+} from '@/features/chat/reply';
 import {
   createRafBatcher,
   DENIED_STATUSES,
@@ -22,8 +22,8 @@ import {
   registerLiveRunReset,
   shouldBatchFrame,
   sleepWithAbort,
-} from '../runStreamEngine';
-import { isSystemWaitInterrupt } from '../subagentStatus';
+} from '@/features/chat/runStreamEngine';
+import { isSystemWaitInterrupt } from '@/features/chat/subagentStatus';
 
 const MAX_AUTO_OBSERVED_RUNS = 2;
 const MAX_TOTAL_OBSERVED_RUNS = 4;

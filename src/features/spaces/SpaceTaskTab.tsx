@@ -1,6 +1,5 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  AlertCircle,
   ArrowLeft,
   ArrowUp,
   Bot,
@@ -25,7 +24,6 @@ import {
 } from '@/api/chat';
 import { spaceApi, type SpaceMessage, type SpaceRunSummary } from '@/api/spaces';
 import { EmptyState } from '@/components/EmptyState';
-import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
@@ -37,35 +35,26 @@ import {
 import { Skeleton } from '@/components/ui/skeleton';
 import { cn } from '@/lib/utils';
 import { formatTime } from '@/utils/format';
-import { ApprovalCard } from '../ApprovalCard';
-import { ApprovalDock } from '../ApprovalDock';
-import { EditQueuedRunDialog } from '../EditQueuedRunDialog';
-import { FileChips } from '../FileChip';
-import { HandoffBadge } from '../HandoffBadge';
-import { failureDisplay } from '../labels';
-import { Markdown } from '../Markdown';
-import { PinnedTaskList } from '../PinnedTaskList';
-import { filterUploadFiles, useUploadLimits } from '../uploadLimits';
-import {
-  answerOf,
-  applyRunState,
-  approvalFromInterrupt,
-  emptyReply,
-  mergeTaskList,
-  processSteps,
-  type Reply,
-} from '../reply';
-import { RunProcess } from '../RunProcess';
+import { ApprovalCard } from '@/features/chat/ApprovalCard';
+import { ApprovalDock } from '@/features/chat/ApprovalDock';
+import { EditQueuedRunDialog } from '@/features/chat/EditQueuedRunDialog';
+import { HandoffBadge } from '@/features/chat/HandoffBadge';
+import { filterUploadFiles, useUploadLimits } from '@/features/chat/uploadLimits';
+import { answerOf, approvalFromInterrupt, processSteps, type Reply } from '@/features/chat/reply';
 import {
   isHumanInterrupt,
   subagentStateLabel,
   subagentStateTone,
   TONE_BADGE_CLASS,
   TONE_DOT_CLASS,
-} from '../subagentStatus';
-import { resolveInterrupt, type ApprovalDecision } from '../submit';
-import { ThinkingIndicator } from '../ThinkingIndicator';
+} from '@/features/chat/subagentStatus';
+import { resolveInterrupt, type ApprovalDecision } from '@/features/chat/submit';
 import { useSpaceCache } from './queries';
+import {
+  resolveEffectiveSpaceReply,
+  resolveSpaceRunFailure,
+  SpaceRunReplyBody,
+} from './SpaceRunReplyBody';
 import {
   ensureSpaceRunObserved,
   subscribeSpaceRunCallbacks,
@@ -201,49 +190,10 @@ export function SpaceTaskTab({
   }, [cache, initialStartedAt, queryClient, runId, spaceId]);
 
   const run = runQuery.data;
-  const effectiveReply = useMemo<Reply>(() => {
-    const base = liveEntry?.reply ?? emptyReply(runId);
-    const liveHasProgress =
-      Boolean(liveEntry) && (base.cursor > 0 || base.state !== 'queued' || liveEntry!.settled);
-    const summaryElapsedMs = runSummary?.elapsed_ms ?? undefined;
-    if (!run) {
-      return {
-        ...base,
-        state: liveHasProgress ? base.state : (runSummary?.state ?? base.state),
-        failureCode: base.failureCode ?? runSummary?.failure_code ?? null,
-        interruptKind: base.interruptKind ?? runSummary?.interrupt_kind ?? null,
-        taskList: mergeTaskList(base.taskList, runSummary?.task_list),
-        startedAt: base.startedAt ?? initialStartedAt,
-        elapsedMs: base.elapsedMs ?? summaryElapsedMs,
-      };
-    }
-    if (liveHasProgress && !terminalStates.has(run.state)) {
-      return {
-        ...base,
-        failureCode: base.failureCode ?? run.failure_code ?? null,
-        taskList: mergeTaskList(base.taskList, run.task_list, runSummary?.task_list),
-        startedAt: base.startedAt ?? initialStartedAt,
-        elapsedMs: base.elapsedMs ?? summaryElapsedMs,
-      };
-    }
-    const merged = applyRunState(base, run);
-    return {
-      ...merged,
-      taskList: mergeTaskList(run.task_list, base.taskList, runSummary?.task_list),
-      startedAt: merged.startedAt ?? initialStartedAt,
-      elapsedMs: merged.elapsedMs ?? summaryElapsedMs,
-    };
-  }, [
-    initialStartedAt,
-    liveEntry,
-    run,
-    runId,
-    runSummary?.elapsed_ms,
-    runSummary?.failure_code,
-    runSummary?.interrupt_kind,
-    runSummary?.state,
-    runSummary?.task_list,
-  ]);
+  const effectiveReply = useMemo<Reply>(
+    () => resolveEffectiveSpaceReply(runSummary, liveEntry, { runId, run, initialStartedAt }),
+    [initialStartedAt, liveEntry, run, runId, runSummary],
+  );
 
   const pendingInterrupt = useMemo(
     () =>
@@ -317,23 +267,13 @@ export function SpaceTaskTab({
     runSummary?.can_current_user_approve,
   );
   const failureCode = effectiveReply.failureCode ?? run?.failure_code ?? runSummary?.failure_code;
-  const backendFailureMessage = runSummary?.failure_message?.trim() || undefined;
-  const failure = backendFailureMessage
-    ? {
-        title: backendFailureMessage,
-        detail:
-          effectiveReply.failureMessage &&
-          effectiveReply.failureMessage !== backendFailureMessage &&
-          effectiveReply.failureMessage !== failureCode
-            ? effectiveReply.failureMessage
-            : undefined,
-      }
-    : failureDisplay(failureCode, effectiveReply.failureMessage);
+  const failure = resolveSpaceRunFailure(runSummary, effectiveReply, failureCode);
   const isFailed = state === 'failed' || state === 'timed_out';
   const isQueued = state === 'queued';
-  const hasTaskList = Boolean(effectiveReply.taskList?.items?.length);
   const hasProcess =
-    processSteps(effectiveReply).length > 0 || effectiveReply.subagents.length > 0 || hasTaskList;
+    processSteps(effectiveReply).length > 0 ||
+    effectiveReply.subagents.length > 0 ||
+    Boolean(effectiveReply.taskList?.items?.length);
   const showQueued =
     isQueued && !answerText && !hasProcess && !isHumanInterrupt(state, interruptKind);
   const showThinking =
@@ -528,60 +468,42 @@ export function SpaceTaskTab({
               )}
             </div>
 
-            {hasTaskList && effectiveReply.taskList && (
-              <PinnedTaskList
-                taskList={effectiveReply.taskList}
-                defaultOpen
-                className="mx-0 mb-0"
-              />
-            )}
-
-            <RunProcess reply={effectiveReply} />
-
-            {showQueued && (
-              <div
-                data-task-queued-banner
-                role="status"
-                className="flex items-center justify-between gap-2 rounded-lg border border-dashed border-border bg-[var(--nw-surface-muted)] px-3 py-2 text-xs text-muted-foreground"
-              >
-                <span className="flex min-w-0 items-center gap-2">
-                  <Timer className="size-3.5 shrink-0 text-[var(--nw-text-tertiary)]" />
-                  <span className="truncate">排队等待中，前方任务完成后将自动开始执行</span>
-                </span>
-                {canEditQueued && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setQueuedDraft(queuedEditedText ?? triggerMessage?.content ?? '');
-                      setQueuedEditOpen(true);
-                    }}
-                    className="inline-flex shrink-0 cursor-pointer items-center gap-1 font-medium text-primary hover:underline"
-                  >
-                    <Pencil className="size-3" />
-                    编辑指令
-                  </button>
-                )}
-              </div>
-            )}
-
-            {showThinking && <ThinkingIndicator />}
-
-            {answerText && <Markdown content={answerText} streaming={isRunning && !isQueued} />}
-
-            {isFailed && (
-              <Alert
-                variant="destructive"
-                className="border-[var(--nw-error-border)] bg-[var(--nw-error-bg)]"
-              >
-                <AlertCircle />
-                <AlertTitle>{failure.title}</AlertTitle>
-                {failure.detail && <AlertDescription>{failure.detail}</AlertDescription>}
-              </Alert>
-            )}
-
-            {state === 'cancelled' && <p className="text-xs text-muted-foreground">已停止生成</p>}
-
-            {artifacts.length > 0 && <FileChips files={artifacts} />}
+            <SpaceRunReplyBody
+              reply={effectiveReply}
+              answerText={answerText}
+              isRunning={isRunning}
+              isQueued={isQueued}
+              showQueued={showQueued}
+              showThinking={showThinking}
+              isFailed={isFailed}
+              failure={failure}
+              artifacts={artifacts}
+              queuedBanner={
+                <div
+                  data-task-queued-banner
+                  role="status"
+                  className="flex items-center justify-between gap-2 rounded-lg border border-dashed border-border bg-[var(--nw-surface-muted)] px-3 py-2 text-xs text-muted-foreground"
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <Timer className="size-3.5 shrink-0 text-[var(--nw-text-tertiary)]" />
+                    <span className="truncate">排队等待中，前方任务完成后将自动开始执行</span>
+                  </span>
+                  {canEditQueued && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setQueuedDraft(queuedEditedText ?? triggerMessage?.content ?? '');
+                        setQueuedEditOpen(true);
+                      }}
+                      className="inline-flex shrink-0 cursor-pointer items-center gap-1 font-medium text-primary hover:underline"
+                    >
+                      <Pencil className="size-3" />
+                      编辑指令
+                    </button>
+                  )}
+                </div>
+              }
+            />
           </div>
 
           {steerings.map((steer) => (

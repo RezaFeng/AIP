@@ -50,29 +50,32 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { displayName, useCurrentUser } from '@/features/auth/useCurrentUser';
 import { useUiStore } from '@/layouts/uiStore';
 import { randomUuid } from '@/utils/id';
-import { ChatActionsContext, type ChatActions } from '../chatContext';
-import { ComposerStartControls } from '../Composer';
-import { downloadFile } from '../download';
+import { ChatActionsContext, type ChatActions } from '@/features/chat/chatContext';
+import { ComposerStartControls } from '@/features/chat/Composer';
+import { downloadFile } from '@/features/chat/download';
 import {
   ComposerMentionInput,
   parseMentionReferences,
   type MentionFile,
   type MentionMember,
   type MentionSpaceAssistant,
-} from '../MentionInput';
-import { ModelPicker, type ModelOption } from '../ModelPicker';
-import { useChatSkills, useSessionModels } from '../queries';
+} from '@/features/chat/MentionInput';
+import { ModelPicker, type ModelOption } from '@/features/chat/ModelPicker';
+import { useChatSkills, useSessionModels } from '@/features/chat/queries';
 import {
   modelThinkingCapabilities,
   normalizeThinkingMode,
   toRunThinkingMode,
   type ModelThinkingCapabilities,
-} from '../reasoning';
-import { ScrollToBottom } from '../ScrollToBottom';
-import { subagentStateTone, type SubagentTone } from '../subagentStatus';
-import { resolveInterrupt } from '../submit';
-import { filterUploadFiles, useUploadLimits } from '../uploadLimits';
-import { createYPointAttachmentAdapter, extractAppendPayload } from '../yPointRuntime';
+} from '@/features/chat/reasoning';
+import { ScrollToBottom } from '@/features/chat/ScrollToBottom';
+import { subagentStateTone, type SubagentTone } from '@/features/chat/subagentStatus';
+import { resolveInterrupt } from '@/features/chat/submit';
+import { filterUploadFiles, useUploadLimits } from '@/features/chat/uploadLimits';
+import {
+  createYPointAttachmentAdapter,
+  extractAppendPayload,
+} from '@/features/chat/attachmentAdapter';
 import { CreateSpaceDialog } from './CreateSpaceDialog';
 import {
   useSpace,
@@ -98,6 +101,7 @@ import {
   type SpaceMessageActions,
   type SpaceOptimisticMeta,
 } from './SpaceMessages';
+import { SpaceLookupProvider } from './spaceLookupContext';
 import { SpacePendingApprovalDock } from './SpacePendingApprovalDock';
 import { aggregateSpaceAgentTasks, cleanTopicTitle, SpaceTasksPanel } from './SpaceTasksPanel';
 import { SpaceTaskTab } from './SpaceTaskTab';
@@ -108,7 +112,7 @@ import {
   useSpaceLiveRuns,
 } from './spaceLiveRuns';
 import { SpaceWorkspace, useSpaceWorkspaceTabs } from './SpaceWorkspace';
-import { WorkspaceSplitLayout } from '../WorkspaceDrawerShell';
+import { WorkspaceSplitLayout } from '@/features/chat/WorkspaceDrawerShell';
 import { useSpaceEvents } from './useSpaceEvents';
 import { useSpaceMessageWindow } from './useSpaceMessageWindow';
 
@@ -613,12 +617,21 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
     viewportRef,
   });
 
+  const {
+    locateMessage: locateWindowMessage,
+    patchWithdrawn,
+    patchRunAutoSensed,
+    jumpToLatest,
+    handleViewportScroll,
+    loadOlder,
+  } = messageWindow;
+
   const handleSpaceEvent = useCallback(
     (event: SpaceStreamEvent) => {
       if (event.type === 'message.withdrawn') {
         const messageId =
           typeof event.payload.message_id === 'string' ? event.payload.message_id : undefined;
-        if (messageId) messageWindow.patchWithdrawn(messageId, event.seq);
+        if (messageId) patchWithdrawn(messageId, event.seq);
         return;
       }
       if (event.type === 'run.state' || event.type === 'run.snapshot') {
@@ -632,11 +645,11 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
         const sessionId =
           typeof event.payload.session_id === 'string' ? event.payload.session_id : undefined;
         if (seq !== undefined && (autoSensed || topicTitle || sessionId)) {
-          messageWindow.patchRunAutoSensed(seq, { autoSensed, topicTitle, sessionId });
+          patchRunAutoSensed(seq, { autoSensed, topicTitle, sessionId });
         }
       }
     },
-    [messageWindow],
+    [patchRunAutoSensed, patchWithdrawn],
   );
 
   const handleSpaceDeleted = useCallback(() => {
@@ -1247,25 +1260,34 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
     [cache, sessionModelList, space],
   );
 
+  const sessionsByIdRef = useRef(sessionsById);
+  const assistantNameRef = useRef<string | undefined>(assistantAgent?.name);
+  useEffect(() => {
+    sessionsByIdRef.current = sessionsById;
+  }, [sessionsById]);
+  useEffect(() => {
+    assistantNameRef.current = assistantAgent?.name;
+  }, [assistantAgent?.name]);
+
   const locateMessage = useCallback(
     (seq: number) => {
-      void messageWindow.locateMessage(seq);
+      void locateWindowMessage(seq);
     },
-    [messageWindow],
+    [locateWindowMessage],
   );
 
   const handleWithdrawMessage = useCallback(
     async (messageId: string) => {
       try {
         const updated = await spaceApi.withdrawMessage(spaceId, messageId);
-        messageWindow.patchWithdrawn(messageId, updated.seq);
+        patchWithdrawn(messageId, updated.seq);
         await Promise.all([cache.refreshMessages(spaceId), cache.refreshList()]);
         toast.success('已撤回消息');
       } catch (error) {
         toast.error(error instanceof Error ? error.message : '撤回消息失败');
       }
     },
-    [cache, messageWindow, spaceId],
+    [cache, patchWithdrawn, spaceId],
   );
 
   const handleApproveAutomation = useCallback(
@@ -1321,7 +1343,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       sourceMsg: SpaceMessage | undefined,
       options: { replaceAgents: boolean; notify: boolean },
     ) => {
-      const session = sessionId ? sessionsById.get(sessionId) : undefined;
+      const session = sessionId ? sessionsByIdRef.current.get(sessionId) : undefined;
       if (sessionId && session?.archived) return;
       const isAssistant = session
         ? session.is_space_assistant
@@ -1330,7 +1352,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       const agentName = session
         ? session.agent_name
         : isAssistant
-          ? (assistantAgent?.name ?? sourceMsg?.sender_name ?? '群助手')
+          ? (assistantNameRef.current ?? sourceMsg?.sender_name ?? '群助手')
           : (sourceMsg?.sender_name ?? 'AI员工');
 
       if (sessionId) {
@@ -1367,7 +1389,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
         insertComposerTextRef.current?.(`@${agentName} `);
       }
     },
-    [assistantAgent?.name, sessionsById],
+    [],
   );
 
   const handleContinueTopic = useCallback(
@@ -1475,14 +1497,6 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
   const messageActions = useMemo<SpaceMessageActions>(
     () => ({
       currentUserId: currentUser?.id,
-      highlightedSeq: messageWindow.highlightedSeq,
-      filesByArtifactId,
-      fallbackFilesByArtifactId,
-      membersByUserId,
-      messagesBySeq,
-      sessionsById,
-      runsById,
-      automationsById,
       onOpenTask: openTaskTab,
       onOpenAutomation: openAutomationTab,
       onLocateMessage: locateMessage,
@@ -1495,10 +1509,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       onDiscardOptimistic: handleDiscardOptimistic,
     }),
     [
-      automationsById,
       currentUser?.id,
-      fallbackFilesByArtifactId,
-      filesByArtifactId,
       handleApproveAutomation,
       handleContinueTopic,
       handleDiscardOptimistic,
@@ -1507,13 +1518,8 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       handleRetryOptimistic,
       handleWithdrawMessage,
       locateMessage,
-      membersByUserId,
-      messageWindow.highlightedSeq,
-      messagesBySeq,
       openAutomationTab,
       openTaskTab,
-      runsById,
-      sessionsById,
     ],
   );
 
@@ -1566,7 +1572,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       onClearReplyTarget: () => setReplyToSeq(null),
       onRegisterInsertText: registerInsertComposerText,
       hasNewerWindow: messageWindow.hasNewer,
-      onJumpToLatest: messageWindow.jumpToLatest,
+      onJumpToLatest: jumpToLatest,
       disabled: Boolean(space?.archived),
       spaceId,
       spaceRuns,
@@ -1589,7 +1595,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       mentionedAgentIds,
       mentionedUserIds,
       messageWindow.hasNewer,
-      messageWindow.jumpToLatest,
+      jumpToLatest,
       modelOptions,
       referencedFiles,
       registerInsertComposerText,
@@ -1668,7 +1674,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
           }
           components={SPACE_THREAD_COMPONENTS}
           viewportRef={viewportRef}
-          onViewportScroll={(e) => messageWindow.handleViewportScroll(e.currentTarget)}
+          onViewportScroll={(e) => handleViewportScroll(e.currentTarget)}
           beforeMessages={
             messageWindow.hasOlder && (
               <div className="mb-4 flex justify-center">
@@ -1677,7 +1683,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
                   variant="outline"
                   size="xs"
                   loading={messageWindow.loadingOlder}
-                  onClick={() => void messageWindow.loadOlder()}
+                  onClick={() => void loadOlder()}
                   className="h-7 rounded-full border-border bg-card px-3 text-xs shadow-xs hover:bg-muted"
                 >
                   <ArrowUp className="size-3" />
@@ -1832,21 +1838,32 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
         onChange={(e) => void handleUploadSpaceFiles(e)}
       />
       <ChatActionsContext.Provider value={chatActions}>
-        <SpaceMessageActionsContext.Provider value={messageActions}>
-          <SpaceComposerContext.Provider value={composerCtx}>
-            <WorkspaceSplitLayout
-              panelId="space-workspace"
-              open={tabs.open}
-              onCollapse={tabs.collapse}
-              width={workspaceWidth}
-              onWidthCommit={(w) => resizeChatPanel('workspace', w)}
-              sheetTitle="协作工作区"
-              sheetDescription="查看协作群任务、群文件、自动任务与成员治理"
-              main={mainPane}
-              renderDrawer={renderWorkspace}
-            />
-          </SpaceComposerContext.Provider>
-        </SpaceMessageActionsContext.Provider>
+        <SpaceLookupProvider
+          highlightedSeq={messageWindow.highlightedSeq}
+          filesByArtifactId={filesByArtifactId}
+          fallbackFilesByArtifactId={fallbackFilesByArtifactId}
+          membersByUserId={membersByUserId}
+          messagesBySeq={messagesBySeq}
+          sessionsById={sessionsById}
+          runsById={runsById}
+          automationsById={automationsById}
+        >
+          <SpaceMessageActionsContext.Provider value={messageActions}>
+            <SpaceComposerContext.Provider value={composerCtx}>
+              <WorkspaceSplitLayout
+                panelId="space-workspace"
+                open={tabs.open}
+                onCollapse={tabs.collapse}
+                width={workspaceWidth}
+                onWidthCommit={(w) => resizeChatPanel('workspace', w)}
+                sheetTitle="协作工作区"
+                sheetDescription="查看协作群任务、群文件、自动任务与成员治理"
+                main={mainPane}
+                renderDrawer={renderWorkspace}
+              />
+            </SpaceComposerContext.Provider>
+          </SpaceMessageActionsContext.Provider>
+        </SpaceLookupProvider>
       </ChatActionsContext.Provider>
     </AssistantRuntimeProvider>
   );

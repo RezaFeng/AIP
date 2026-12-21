@@ -5,13 +5,13 @@ import { FileTypeIcon } from '@/components/fileType';
 import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
-import { TONE_DOT_CLASS, type SubagentTone } from '../subagentStatus';
+import { TONE_DOT_CLASS, type SubagentTone } from '@/features/chat/subagentStatus';
 import {
   useSectionDynamicTabs,
   WorkspaceDrawerHeader,
   WorkspacePreviewPane,
   type DrawerTabItem,
-} from '../WorkspaceDrawerShell';
+} from '@/features/chat/WorkspaceDrawerShell';
 
 export type SpaceRootTab = 'tasks' | 'files' | 'automations' | 'members';
 

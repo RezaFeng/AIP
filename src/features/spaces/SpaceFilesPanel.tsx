@@ -30,7 +30,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { cn } from '@/lib/utils';
 import { formatBytes, formatTime } from '@/utils/format';
-import { useFilePrefetcher } from '../filePreviewPrefetch';
+import { useFilePrefetcher } from '@/features/chat/filePreviewPrefetch';
 import { useSpaceCache, useSpaceFilesInfinite, useSpaceFileVersions } from './queries';
 
 type FileFilter = 'all' | SpaceFileSourceType;

@@ -1,12 +1,10 @@
 import { useMutation, useQuery } from '@tanstack/react-query';
-import { AlertTriangle, ChevronDown, ChevronUp } from 'lucide-react';
+import { ChevronDown, ChevronUp } from 'lucide-react';
 import { useState } from 'react';
 import { toast } from 'sonner';
 import { modelApi, type Model, type ModelMigrationInput, type ModelReferences } from '@/api/models';
-import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { Checkbox } from '@/components/ui/checkbox';
 import {
   Dialog,
   DialogContent,
@@ -15,25 +13,22 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
-import { Label } from '@/components/ui/label';
-import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select';
-import { Skeleton } from '@/components/ui/skeleton';
 import { usePermissions } from '@/features/auth/permissions';
 import { cn } from '@/lib/utils';
 import {
-  capabilityLabels,
   capabilityOrder,
   defaultSlotLabels,
   effectiveCapabilitiesOf,
   usageFieldLabels,
 } from './labels';
+import {
+  DEFAULT_STRATEGY,
+  FOLLOW_CONVERSATION,
+  MigrationModeAndTargetSection,
+  MigrationOverrideSelect,
+  MigrationRefsStatus,
+  type MigrationMode,
+} from './MigrationStrategySection';
 import { useModelAdminCache } from './queries';
 
 export type ModelLifecycleAction = 'deactivate' | 'delete';
@@ -46,9 +41,6 @@ interface Props {
   sessionKey: number;
   onOpenChange: (open: boolean) => void;
 }
-
-const DEFAULT_STRATEGY = '__default__';
-const FOLLOW_CONVERSATION = '__follow__';
 
 export function ModelMigrationDialog({
   open,
@@ -110,7 +102,7 @@ function ModelMigrationBody({
     (m) => m.id !== model.id && m.status === 1 && m.model_kind === model.model_kind,
   );
 
-  const [mode, setMode] = useState<'replace' | 'follow_conversation'>(() =>
+  const [mode, setMode] = useState<MigrationMode>(() =>
     candidates.length > 0 ? 'replace' : 'follow_conversation',
   );
   const [targetModelId, setTargetModelId] = useState<string>(() =>
@@ -216,19 +208,12 @@ function ModelMigrationBody({
       </DialogHeader>
 
       <div className="flex max-h-[65vh] flex-col gap-4 overflow-y-auto py-1">
-        {refsQuery.isPending ? (
-          <div className="flex flex-col gap-2">
-            <Skeleton className="h-14 w-full" />
-            <Skeleton className="h-24 w-full" />
-          </div>
-        ) : refsQuery.isError ? (
-          <Alert className="border-[var(--nw-error-border)] bg-[var(--nw-error-bg)] text-foreground">
-            <AlertTriangle className="text-[var(--nw-error)]" />
-            <AlertTitle>引用盘点失败</AlertTitle>
-            <AlertDescription className="text-foreground">
-              {refsQuery.error.message}
-            </AlertDescription>
-          </Alert>
+        {refsQuery.isPending || refsQuery.isError ? (
+          <MigrationRefsStatus
+            isPending={refsQuery.isPending}
+            isError={refsQuery.isError}
+            errorMessage={refsQuery.error?.message}
+          />
         ) : !hasRefs ? (
           <p className="text-sm text-muted-foreground">
             未检测到 AI员工、默认模型配置、项目工作区、协作空间或自动化任务引用，可直接
@@ -301,116 +286,24 @@ function ModelMigrationBody({
               })}
             </div>
 
-            <div className="flex flex-col gap-3">
-              <Label>迁移策略</Label>
-              <RadioGroup
-                value={mode}
-                onValueChange={(v) => setMode(v as 'replace' | 'follow_conversation')}
-                className="flex flex-col gap-2.5"
-              >
-                <Label
-                  htmlFor="mig-mode-replace"
-                  className={cn(
-                    'flex cursor-pointer items-start gap-2.5 rounded-lg border p-3.5 font-normal transition-colors',
-                    mode === 'replace'
-                      ? 'border-primary bg-[var(--nw-primary-subtle)]'
-                      : 'border-border bg-card hover:bg-accent/40',
-                  )}
-                >
-                  <RadioGroupItem
-                    id="mig-mode-replace"
-                    value="replace"
-                    disabled={candidates.length === 0}
-                    className="mt-0.5"
-                  />
-                  <div className="flex flex-col gap-0.5">
-                    <span className="font-medium text-foreground">切换至其他模型</span>
-                    <span className="text-xs text-muted-foreground">
-                      将受影响的 AI员工与默认模型配置统一切换至同类型的可用模型。
-                    </span>
-                  </div>
-                </Label>
-
-                <Label
-                  htmlFor="mig-mode-follow"
-                  className={cn(
-                    'flex cursor-pointer items-start gap-2.5 rounded-lg border p-3.5 font-normal transition-colors',
-                    mode === 'follow_conversation'
-                      ? 'border-primary bg-[var(--nw-primary-subtle)]'
-                      : 'border-border bg-card hover:bg-accent/40',
-                  )}
-                >
-                  <RadioGroupItem
-                    id="mig-mode-follow"
-                    value="follow_conversation"
-                    className="mt-0.5"
-                  />
-                  <div className="flex flex-col gap-0.5">
-                    <span className="font-medium text-foreground">转为跟随对话模型</span>
-                    <span className="text-xs text-muted-foreground">
-                      清除受影响 AI员工的固定模型配置，运行时自动跟随当前对话所选模型。
-                    </span>
-                  </div>
-                </Label>
-              </RadioGroup>
-            </div>
-
-            {mode === 'replace' && (
-              <div className="flex flex-col gap-3 rounded-lg border border-border bg-[var(--nw-surface-muted)] p-4">
-                <div className="flex flex-col gap-1.5">
-                  <Label htmlFor="mig-target-model">目标模型</Label>
-                  <Select
-                    value={targetModelId || null}
-                    items={candidates.map((m) => ({
-                      value: String(m.id),
-                      label: `${m.display_name}（${m.external_id}）`,
-                    }))}
-                    onValueChange={(v) => v && setTargetModelId(v)}
-                  >
-                    <SelectTrigger id="mig-target-model" className="w-full bg-background">
-                      <SelectValue placeholder="请选择目标模型" />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {candidates.map((m) => (
-                        <SelectItem key={m.id} value={String(m.id)}>
-                          {m.display_name}（{m.external_id}）
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
-
-                {missingCapabilities.length > 0 && (
-                  <Alert className="border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-foreground">
-                    <AlertTriangle className="text-[var(--nw-warning)]" />
-                    <AlertTitle className="line-clamp-none">目标模型缺少部分能力</AlertTitle>
-                    <AlertDescription className="text-foreground">
-                      <div className="mt-1 flex flex-wrap items-center gap-1.5">
-                        {missingCapabilities.map((cap) => (
-                          <Badge
-                            key={cap}
-                            variant="outline"
-                            className="rounded-full border-[var(--nw-warning-border)] bg-card font-normal text-foreground"
-                          >
-                            {capabilityLabels[cap]}
-                          </Badge>
-                        ))}
-                      </div>
-                    </AlertDescription>
-                  </Alert>
-                )}
-
-                {showInheritGrants && (
-                  <Label className="w-fit cursor-pointer gap-2 font-normal text-foreground">
-                    <Checkbox
-                      checked={inheritTenantGrants}
-                      onCheckedChange={(checked) => setInheritTenantGrants(checked === true)}
-                    />
-                    <span>跨单位替换时自动继承原模型的单位授权范围</span>
-                  </Label>
-                )}
-              </div>
-            )}
+            <MigrationModeAndTargetSection
+              mode={mode}
+              onModeChange={setMode}
+              candidates={candidates}
+              targetModelId={targetModelId}
+              onTargetModelIdChange={setTargetModelId}
+              strategyLabel="迁移策略"
+              replaceOptionId="mig-mode-replace"
+              replaceDescription="将受影响的 AI员工与默认模型配置统一切换至同类型的可用模型。"
+              followOptionId="mig-mode-follow"
+              followDescription="清除受影响 AI员工的固定模型配置，运行时自动跟随当前对话所选模型。"
+              targetLabel="目标模型"
+              targetSelectId="mig-target-model"
+              missingCapabilities={missingCapabilities}
+              showInheritGrants={showInheritGrants}
+              inheritTenantGrants={inheritTenantGrants}
+              onInheritTenantGrantsChange={setInheritTenantGrants}
+            />
 
             {mode === 'replace' && agents.length > 0 && (
               <div className="flex flex-col gap-2.5">
@@ -454,37 +347,17 @@ function ModelMigrationBody({
                             ))}
                           </div>
                         </div>
-                        <Select
+                        <MigrationOverrideSelect
                           value={overrideVal}
-                          items={[
-                            { value: DEFAULT_STRATEGY, label: followGlobalLabel },
-                            { value: FOLLOW_CONVERSATION, label: '转为跟随对话模型' },
-                            ...candidates.map((m) => ({
-                              value: String(m.id),
-                              label: m.display_name,
-                            })),
-                          ]}
+                          defaultLabel={followGlobalLabel}
+                          candidates={candidates}
                           onValueChange={(v) =>
-                            v &&
                             setAgentOverrides((prev) => ({
                               ...prev,
                               [agent.agent_id]: v,
                             }))
                           }
-                        >
-                          <SelectTrigger size="sm" className="h-8 w-48 bg-background text-xs">
-                            <SelectValue />
-                          </SelectTrigger>
-                          <SelectContent align="end">
-                            <SelectItem value={DEFAULT_STRATEGY}>{followGlobalLabel}</SelectItem>
-                            <SelectItem value={FOLLOW_CONVERSATION}>转为跟随对话模型</SelectItem>
-                            {candidates.map((m) => (
-                              <SelectItem key={m.id} value={String(m.id)}>
-                                {m.display_name}
-                              </SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
+                        />
                       </li>
                     );
                   })}

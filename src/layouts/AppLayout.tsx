@@ -1,6 +1,6 @@
 import { canAccessAdminConsole } from '@/features/auth/permissions';
 import { useCurrentUser } from '@/features/auth/useCurrentUser';
-import { useGlobalSpaceNotifications } from '@/features/chat/collab/useGlobalSpaceNotifications';
+import { useGlobalSpaceNotifications } from '@/features/spaces/useGlobalSpaceNotifications';
 import { appNav } from './navigation';
 import { Shell } from './Shell';
 

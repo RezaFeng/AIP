@@ -24,25 +24,28 @@ import {
 import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
-import { ModelPicker, type ModelOption } from '../ModelPicker';
-import { useSessionModels } from '../queries';
-import { normalizeThinkingMode, reasoningLabels, routerThinkingCapabilities } from '../reasoning';
+import { ModelPicker, type ModelOption } from '@/features/chat/ModelPicker';
+import { useSessionModels } from '@/features/chat/queries';
+import {
+  normalizeThinkingMode,
+  reasoningLabels,
+  routerThinkingCapabilities,
+} from '@/features/chat/reasoning';
 import {
   SPACE_ACCESS_TIER_BOUNDARY_HINT,
   SPACE_ACCESS_TIER_SHORT_NOTE,
   SPACE_AMBIENT_TIER_LABELS,
-  SPACE_AMBIENT_TIER_OPTIONS,
   SPACE_APPROVER_POLICY_HINT,
   SPACE_DEFAULT_APPROVAL_LABELS,
   SPACE_DEFAULT_APPROVAL_OPTIONS,
   SPACE_DEFAULT_TIER_LABELS,
-  SPACE_DEFAULT_TIER_OPTIONS,
   ambientAccessTierOf,
   concreteSpaceApprovalPolicyOf,
   concreteSpaceTierOf,
 } from './spacePolicies';
 import { useSpaceCache } from './queries';
 import { ROUTER_AUTO_MODEL_LABEL, RouterModelPicker } from './RouterModelPicker';
+import { SpaceAmbientTierSelect, SpaceDefaultTierSelect } from './SpacePolicySelects';
 import { useSpaceLifecycleActions } from './useSpaceLifecycleActions';
 
 const AUTO_RESPOND_LABELS: Record<SpaceAutoRespondMode, string> = {
@@ -419,28 +422,15 @@ export function SpaceSettingsPanel({ space, onDeleted }: Props) {
               </Tooltip>
             </div>
             {canManage ? (
-              <Select
+              <SpaceAmbientTierSelect
+                size="sm"
+                align="end"
+                ariaLabel="智能感知权限"
                 value={ambientAccessTier}
                 disabled={updatingPolicy}
-                onValueChange={(val) =>
-                  val && void handleAmbientAccessTierChange(val as SpaceAmbientAccessTier)
-                }
-              >
-                <SelectTrigger
-                  size="sm"
-                  aria-label="智能感知权限"
-                  className="h-7 min-w-36 border-transparent bg-transparent px-1.5 text-xs font-medium shadow-none hover:bg-muted"
-                >
-                  <SelectValue>{SPACE_AMBIENT_TIER_LABELS[ambientAccessTier]}</SelectValue>
-                </SelectTrigger>
-                <SelectContent align="end">
-                  {SPACE_AMBIENT_TIER_OPTIONS.map((opt) => (
-                    <SelectItem key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+                onValueChange={(val) => void handleAmbientAccessTierChange(val)}
+                triggerClassName="h-7 min-w-36 border-transparent bg-transparent px-1.5 text-xs font-medium shadow-none hover:bg-muted"
+              />
             ) : (
               <span className="text-xs font-medium text-muted-foreground">
                 {SPACE_AMBIENT_TIER_LABELS[ambientAccessTier]}
@@ -593,28 +583,15 @@ export function SpaceSettingsPanel({ space, onDeleted }: Props) {
               </Tooltip>
             </div>
             {canManage ? (
-              <Select
+              <SpaceDefaultTierSelect
+                size="sm"
+                align="end"
+                ariaLabel="群默认权限"
                 value={defaultAccessTier}
                 disabled={updatingPolicy}
-                onValueChange={(val) =>
-                  val && void handleDefaultAccessTierChange(val as SpaceDefaultAccessTier)
-                }
-              >
-                <SelectTrigger
-                  size="sm"
-                  aria-label="群默认权限"
-                  className="h-7 min-w-28 border-transparent bg-transparent px-1.5 text-xs font-medium shadow-none hover:bg-muted"
-                >
-                  <SelectValue>{SPACE_DEFAULT_TIER_LABELS[defaultAccessTier]}</SelectValue>
-                </SelectTrigger>
-                <SelectContent align="end">
-                  {SPACE_DEFAULT_TIER_OPTIONS.map((opt) => (
-                    <SelectItem key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+                onValueChange={(val) => void handleDefaultAccessTierChange(val)}
+                triggerClassName="h-7 min-w-28 border-transparent bg-transparent px-1.5 text-xs font-medium shadow-none hover:bg-muted"
+              />
             ) : (
               <span className="text-xs font-medium text-muted-foreground">
                 {SPACE_DEFAULT_TIER_LABELS[defaultAccessTier]}
