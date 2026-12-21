@@ -14,9 +14,18 @@ import shutil
 import subprocess
 import sys
 import time
+from typing import Any
 from uuid import uuid4
 from app.core.settings import CodeSandboxSettings, resolve_sandbox_root
-from app.services.sandbox.compute import ComputeExecRequest, ComputeInstance, ComputeInstanceStatus, SandboxExecResult
+from app.services.sandbox.compute import (
+    ComputeExecRequest,
+    ComputeInstance,
+    ComputeInstanceStatus,
+    SandboxExecResult,
+    build_instance_status,
+    make_exec_result,
+    validate_exec_request,
+)
 import app.services.sandbox.mounts as _sm
 from app.services.sandbox.storage import LocalPosixWorkspaceStorage, WorkspacePathLockRegistry
 
@@ -48,12 +57,8 @@ def _make_rlimit_preexec(
             with suppress(OSError):
                 if e.name.isdigit() and e.stat().st_uid == uid:
                     tasks += len(os.listdir(f"/proc/{e.name}/task"))
-    lims = (
-        (resource.RLIMIT_NOFILE, max(64, max_open_files)),
-        (resource.RLIMIT_FSIZE, max(1024, max_file_bytes)),
-        (resource.RLIMIT_NPROC, tasks + max(64, max_processes)),
-        (resource.RLIMIT_CPU, max(1, timeout_s + 5)),
-    )
+    nf, fs, np, cpu = max(64, max_open_files), max(1024, max_file_bytes), tasks + max(64, max_processes), max(1, timeout_s + 5)
+    lims = ((resource.RLIMIT_NOFILE, nf), (resource.RLIMIT_FSIZE, fs), (resource.RLIMIT_NPROC, np), (resource.RLIMIT_CPU, cpu))
 
     def _apply() -> None:
         for kind, val in lims:
@@ -105,79 +110,37 @@ class LocalBwrapComputeInstance:
         return f"/workspace/{rel}", resolved
 
     def _wrap_command(self, inner: list[str], *, cwd_inside: str) -> tuple[list[str], dict[str, str]]:
-        env = {
-            "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
-            "HOME": "/tmp",
-            "TMPDIR": "/tmp",
-            "PYTHONUNBUFFERED": "1",
-            "PYTHONDONTWRITEBYTECODE": "1",
-            "LANG": "C.UTF-8",
-        }
+        env = dict(PATH=os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), HOME="/tmp", TMPDIR="/tmp", PYTHONUNBUFFERED="1")
+        env |= dict(PYTHONDONTWRITEBYTECODE="1", LANG="C.UTF-8")
         if self._bwrap_mode != "full" or not self._bwrap_bin:
             return inner, env
         st, r = self._state, self._state.root_dir
-        sk_binds = [a for n, hd in sorted(st.skill_mounts.items()) for a in ("--ro-bind", str(hd), f"/skills/{n}")]
-        return [
-            self._bwrap_bin,
-            *(_FULL_BWRAP_FLAGS if st.network_deny else _BASE_BWRAP_FLAGS),
-            *_HOST_RO_BIND_ARGS,
-            "--size",
-            str(max(16 * 1024 * 1024, int(st.rlimits[2]))),
-            "--tmpfs",
-            "/tmp",
-            "--proc",
-            "/proc",
-            "--dev",
-            "/dev",
-            "--ro-bind" if st.workspace_readonly else "--bind",
-            str(r / "workspace"),
-            "/workspace",
-            "--ro-bind",
-            str(r / "input"),
-            "/input",
-            "--ro-bind",
-            str(r / "skills"),
-            "/skills",
-            *sk_binds,
-            "--ro-bind",
-            str(r / "ctrl"),
-            "/ctrl",
-            "--chdir",
-            cwd_inside,
-            *inner,
-        ], env
+        flags = _FULL_BWRAP_FLAGS if st.network_deny else _BASE_BWRAP_FLAGS
+        sys_mounts = ("--size", str(max(16 * 1024 * 1024, int(st.rlimits[2]))), "--tmpfs", "/tmp", "--proc", "/proc", "--dev", "/dev")
+        ws_flag = "--ro-bind" if st.workspace_readonly else "--bind"
+        sk_binds = tuple(a for n, hd in sorted(st.skill_mounts.items()) for a in ("--ro-bind", str(hd), f"/skills/{n}"))
+        binds = ((ws_flag, "workspace"), ("--ro-bind", "input"), ("--ro-bind", "skills"))
+        dir_mounts = (*(a for f, n in binds for a in (f, str(r / n), f"/{n}")), *sk_binds, "--ro-bind", str(r / "ctrl"), "/ctrl")
+        return [self._bwrap_bin, *flags, *_HOST_RO_BIND_ARGS, *sys_mounts, *dir_mounts, "--chdir", cwd_inside, *inner], env
 
     async def execute(self, request: ComputeExecRequest) -> SandboxExecResult:
-        if request.timeout_seconds <= 0 or not isinstance(request.source, str) or not request.source.strip():
-            raise ValueError("执行参数或待执行代码/命令无效")
+        validate_exec_request(request)
         exec_key, started, cell_file, r, full = request.execution_id or uuid4().hex, time.perf_counter(), None, self._state.root_dir, self._bwrap_mode == "full"
         cwd_inside, host_cwd = self._safe_cwd(request.cwd)
         if request.language == "python":
-            if len(request.source.encode("utf-8")) > _sm.MAX_CODE_BYTES:
-                raise ValueError("Python 代码不能超过 64 KiB")
             cell_file = r / "ctrl" / (cell_name := f"cell-{uuid4().hex}.py")
             await asyncio.to_thread(cell_file.write_text, request.source, "utf-8")
             cmd, proc_env = self._wrap_command([sys.executable, "-B", f"/ctrl/{cell_name}" if full else str(cell_file)], cwd_inside=cwd_inside)
-        elif request.language == "bash":
-            if len(request.source.encode("utf-8")) > _sm.MAX_COMMAND_BYTES:
-                raise ValueError("Bash 命令不能超过 16 KiB")
+        else:
             cmd, proc_env = self._wrap_command(["/bin/bash", "-c", request.source], cwd_inside=cwd_inside)
             if not full:
                 proc_env.update({"WORKSPACE_DIR": str(r / "workspace"), "INPUT_DIR": str(r / "input"), "SKILLS_DIR": str(r / "skills")})
-        else:
-            raise ValueError(f"不支持的计算执行语言：{request.language}")
         if request.env:
             proc_env.update(request.env)
         try:
-            preexec = _make_rlimit_preexec(
-                request.timeout_seconds,
-                max_open_files=self._state.rlimits[0],
-                max_file_bytes=self._state.max_workspace_bytes,
-                max_processes=self._state.rlimits[1],
-            )
-            proc = await asyncio.create_subprocess_exec(
-                *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, cwd=None if full else str(host_cwd), env=proc_env, preexec_fn=preexec
-            )
+            rl, p = self._state.rlimits, asyncio.subprocess.PIPE
+            preexec = _make_rlimit_preexec(request.timeout_seconds, max_open_files=rl[0], max_file_bytes=self._state.max_workspace_bytes, max_processes=rl[1])
+            proc = await asyncio.create_subprocess_exec(*cmd, stdout=p, stderr=p, cwd=None if full else str(host_cwd), env=proc_env, preexec_fn=preexec)
             self._active_procs[exec_key] = proc
             try:
                 raw_out, raw_err = await asyncio.wait_for(proc.communicate(), timeout=request.timeout_seconds)
@@ -193,10 +156,8 @@ class LocalBwrapComputeInstance:
             if cell_file is not None:
                 with suppress(OSError):
                     await asyncio.to_thread(cell_file.unlink, missing_ok=True)
-        out_t, out_tr = _sm.truncate_text(raw_out.decode("utf-8", errors="replace"), _sm.MAX_STDOUT_BYTES)
-        err_t, err_tr = _sm.truncate_text(raw_err.decode("utf-8", errors="replace"), _sm.MAX_STDERR_BYTES)
-        return SandboxExecResult(
-            proc.returncode if proc.returncode is not None else 1, out_t, err_t, out_tr, err_tr, max(1, int((time.perf_counter() - started) * 1000))
+        return make_exec_result(
+            proc.returncode if proc.returncode is not None else 1, raw_out.decode("utf-8", "replace"), raw_err.decode("utf-8", "replace"), started
         )
 
     async def cancel(self, execution_id: str | None = None) -> bool:
@@ -210,23 +171,10 @@ class LocalBwrapComputeInstance:
         return cancelled
 
     async def inspect(self) -> ComputeInstanceStatus:
-        alive, ident, plan = (
-            (not self._destroyed and await asyncio.to_thread(self._state.root_dir.is_dir)),
-            self._state.provisioning_identity,
-            self._state.mount_plan,
-        )
-        return ComputeInstanceStatus(
-            self.instance_id,
-            "bwrap",
-            "running" if alive else "stopped",
-            self._state.workspace_readonly,
-            self._state.network_deny,
-            ident.generation if ident else None,
-            ident.creation_marker if ident else None,
-            False,
-            float(plan.resource_spec.cpus) if plan else None,
-            int(plan.resource_spec.memory_mib) if plan else None,
-            tuple(sorted((f"skill_mount:{m.name}", m.content_hash) for m in plan.skill_mounts)) if plan else None,
+        st = self._state
+        alive = not self._destroyed and await asyncio.to_thread(st.root_dir.is_dir)
+        return build_instance_status(
+            self.instance_id, "bwrap", "running" if alive else "stopped", st.workspace_readonly, st.network_deny, st.provisioning_identity, st.mount_plan
         )
 
     async def destroy(self) -> None:
@@ -281,36 +229,22 @@ class LocalBwrapBackend:
         max_b = lim.max_workspace_bytes if lim else self._settings.workspace_max_bytes
         ro = bool(contract.workspace_readonly) if contract else bool(mount_plan.workspace_mount.read_only if mount_plan else False)
         net = bool(contract.network_deny) if contract else bool(mount_plan.network_deny if mount_plan else self._settings.enable_network_deny_policy)
-        rlims = (
-            lim.max_open_files if lim else _CHILD_MAX_NOFILE,
-            lim.max_processes if lim else _CHILD_MAX_NPROC,
-            lim.tmp_max_bytes if lim else min(max(64 * 1024 * 1024, int(max_b)), 1024 * 1024 * 1024),
-        )
-        state = _BwrapMountState(
-            contract.scope_key if contract else (mount_plan.scope_key if mount_plan else sid),
-            root_dir,
-            {m.name: m.host_dir.resolve() for m in mount_plan.skill_mounts} if mount_plan else {},
-            ro,
-            net,
-            max_b,
-            lim.max_workspace_files if lim else self._settings.workspace_max_files,
-            rlims,
-            mount_plan if (identity is not None or contract is not None) else None,
-            identity,
-        )
+        dflt = (_CHILD_MAX_NOFILE, _CHILD_MAX_NPROC, min(max(64 * 1024 * 1024, int(max_b)), 1024 * 1024 * 1024))
+        rlims = (lim.max_open_files, lim.max_processes, lim.tmp_max_bytes) if lim else dflt
+        scope = contract.scope_key if contract else (mount_plan.scope_key if mount_plan else sid)
+        skills = {m.name: m.host_dir.resolve() for m in mount_plan.skill_mounts} if mount_plan else {}
+        max_f = lim.max_workspace_files if lim else self._settings.workspace_max_files
+        mp = mount_plan if (identity is not None or contract is not None) else None
+        state = _BwrapMountState(scope, root_dir, skills, ro, net, max_b, max_f, rlims, mp, identity)
         return LocalBwrapComputeInstance(sid, state, bwrap_bin=self._bwrap_bin, bwrap_mode=mode, registry=self._instances)
 
     async def provision(
         self, mount_plan: _sm.MountPlan, identity: _sm.ProvisioningIdentity | None = None, *, ttl_seconds: int = 1800
     ) -> LocalBwrapComputeInstance:
-        del ttl_seconds
         mode, sid = await self._ensure_isolation(), f"bwrap-{uuid4().hex}"
         _sm.validate_mount_plan_against_capabilities(mount_plan, self._caps(mode))
-        self._instances[sid] = (
-            inst := await asyncio.to_thread(
-                lambda: self._build_bwrap_instance(sid, self._base_root() / sid, mode=mode, mount_plan=mount_plan, identity=identity)
-            )
-        )
+        inst = await asyncio.to_thread(lambda: self._build_bwrap_instance(sid, self._base_root() / sid, mode=mode, mount_plan=mount_plan, identity=identity))
+        self._instances[sid] = inst
         return inst
 
     async def connect(
@@ -323,7 +257,7 @@ class LocalBwrapBackend:
             return inst
 
         def _connect() -> LocalBwrapComputeInstance | None:
-            base, cand = self._base_root().resolve(), self._base_root().resolve() / instance_id
+            base, cand = (r := self._base_root().resolve()), r / instance_id
             if cand.is_dir() and not cand.is_symlink() and cand.resolve().is_relative_to(base):
                 return self._build_bwrap_instance(instance_id, cand, mode=mode, mount_plan=mount_plan, contract=provisioned_contract)
             return None
@@ -340,21 +274,13 @@ class LocalBwrapBackend:
     def open_workspace_storage(
         self, instance: ComputeInstance, *, scope_key: str | None = None, lock_registry: WorkspacePathLockRegistry | None = None
     ) -> LocalPosixWorkspaceStorage:
-        st, r = (inst := self._as_bwrap(instance))._state, inst._state.root_dir
-        return LocalPosixWorkspaceStorage(
-            scope_key=scope_key or st.scope_key,
-            workspace_dir=r / "workspace",
-            inputs_dir=r / "input",
-            skills_dir=r / "skills",
-            skill_mounts=st.skill_mounts,
-            workspace_readonly=st.workspace_readonly,
-            max_workspace_bytes=st.max_workspace_bytes,
-            max_workspace_files=st.max_workspace_files,
-            lock_registry=lock_registry,
-        )
+        st, r = (s := self._as_bwrap(instance)._state), s.root_dir
+        kw: dict[str, Any] = dict(scope_key=scope_key or st.scope_key, workspace_dir=r / "workspace", inputs_dir=r / "input", skills_dir=r / "skills")
+        kw |= dict(skill_mounts=st.skill_mounts, workspace_readonly=st.workspace_readonly, max_workspace_bytes=st.max_workspace_bytes)
+        kw |= dict(max_workspace_files=st.max_workspace_files, lock_registry=lock_registry)
+        return LocalPosixWorkspaceStorage(**kw)
 
     async def renew_instance(self, instance: ComputeInstance, ttl_seconds: int) -> None:
-        del ttl_seconds
         if not await asyncio.to_thread(self._as_bwrap(instance)._state.root_dir.is_dir):
             raise FileNotFoundError(f"本地 bwrap 沙箱目录已不存在：{instance.instance_id}")
 
