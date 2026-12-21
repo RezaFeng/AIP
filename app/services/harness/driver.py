@@ -208,6 +208,9 @@ class AgentDriver:
             aliases, specs = deps.resolved_toolset.aliases, deps.resolved_toolset.tool_specs
             planned_calls, planned_actions = [], []
             for idx, tc in enumerate(last.tool_calls):
+                # SDK 会直接拒绝未知工具名，这类调用不会产生派发回执。
+                if self._agent_run.ctx.deps.tool_manager.get_tool_def(tc.tool_name) is None:
+                    continue
                 name = aliases.get(tc.tool_name, tc.tool_name)
                 spec, is_ctrl = specs.get(name) or specs.get(tc.tool_name), deps.is_control_tool(name)
                 norm_args, digest, _ = self._canonicalize_args(tc.args_as_dict())
