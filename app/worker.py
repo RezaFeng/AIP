@@ -253,11 +253,9 @@ def _build_maintenance_tasks(
             snapshot_gc = await prune_terminal_step_snapshots(
                 AsyncSessionLocal,
                 retention_days=settings.worker.snapshot_retention_days,
-                archive_to_s3=settings.worker.snapshot_archive_to_s3,
-                artifact_settings=settings.artifact,
             )
             if snapshot_gc.get("snapshots_deleted") or snapshot_gc.get("chunks_deleted"):
-                logger.info("终态步骤快照冷热清理完成：{}", snapshot_gc)
+                logger.info("终态步骤快照清理完成：{}", snapshot_gc)
 
     async def _dispatch_automations() -> None:
         dispatched = await dispatch_due_automations(AsyncSessionLocal, settings=settings)

@@ -1,20 +1,14 @@
-"""分布式集群租约选主、原子化单库步骤快照补偿/过期回收流水线与分频运维调度器。"""
+"""分布式集群租约选主、原子化步骤快照补偿/过期回收流水线与分频运维调度器。"""
 
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-import gzip
-import hashlib
-import json
 import random
-import threading
 import time
 from typing import Any, Literal
 
-import boto3
-from botocore.config import Config
 from loguru import logger
 from sqlalchemy import and_, delete, func, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
@@ -24,8 +18,6 @@ from app.core.settings import ArtifactStorageSettings, WorkerSettings
 from app.core.tenant import system_cross_tenant_scope, tenant_scope
 from app.models.base import Base, shanghai_now
 from app.models.run import AgentRun, DistributedLease, RunStepSnapshot, ThreadMessageChunk
-from app.services.harness.state import serialize_messages
-from app.services.runtime.steps import load_snapshot_messages
 from app.services.runtime.attempts import build_orphaned_run_candidates_query
 from app.services.runtime.lifecycle import (
     TERMINAL_STATES,
@@ -41,7 +33,6 @@ SNAPSHOT_GC_CURSOR_KEY = "maint:cursor:snapshot_gc"
 _CURSOR_KEY_PREFIX = "maint:cursor:"
 _GC_IN_BATCH_SIZE = 400
 _SNAPSHOT_GC_DEFAULT_TIME_BUDGET_SECONDS = 20.0
-_SNAPSHOT_GC_DEFAULT_ARCHIVE_TIMEOUT_SECONDS = 15.0
 
 
 async def try_acquire_or_renew_lease(
@@ -252,104 +243,6 @@ async def reconcile_and_recover_expired_runs(
     return 0, recovered
 
 
-_S3_ARCHIVE_CLIENTS: dict[tuple[str | None, str | None, str | None, str | None], Any] = {}
-_S3_ARCHIVE_CLIENTS_LOCK = threading.Lock()
-_S3_ARCHIVE_CLIENTS_MAX = 16
-
-
-def _get_archive_s3_client(settings: ArtifactStorageSettings) -> Any:
-    """按 (endpoint, region, access_key, secret_key) 缓存复用 boto3 S3 客户端连接池。"""
-    cache_key = (
-        settings.s3_endpoint_url or None,
-        settings.s3_region or None,
-        settings.s3_access_key_id or None,
-        settings.s3_secret_access_key or None,
-    )
-    with _S3_ARCHIVE_CLIENTS_LOCK:
-        cached = _S3_ARCHIVE_CLIENTS.get(cache_key)
-        if cached is not None:
-            return cached
-        options: dict[str, Any] = {
-            "endpoint_url": cache_key[0],
-            "region_name": cache_key[1],
-            "config": Config(connect_timeout=5, read_timeout=30),
-        }
-        if cache_key[2]:
-            options["aws_access_key_id"] = cache_key[2]
-            options["aws_secret_access_key"] = settings.s3_secret_access_key
-        client = boto3.client("s3", **options)
-        if len(_S3_ARCHIVE_CLIENTS) >= _S3_ARCHIVE_CLIENTS_MAX:
-            oldest_key = next(iter(_S3_ARCHIVE_CLIENTS))
-            _S3_ARCHIVE_CLIENTS.pop(oldest_key, None)
-        _S3_ARCHIVE_CLIENTS[cache_key] = client
-        return client
-
-
-def _put_run_archive_object_sync(
-    settings: ArtifactStorageSettings,
-    *,
-    object_key: str,
-    body: bytes,
-) -> None:
-    if not settings.s3_bucket:
-        raise ValueError("未配置对象存储桶")
-    client = _get_archive_s3_client(settings)
-    client.put_object(
-        Bucket=settings.s3_bucket,
-        Key=object_key,
-        Body=body,
-        ContentType="application/gzip",
-        ContentEncoding="gzip",
-    )
-
-
-def _compress_archive_payload_sync(payload: dict[str, Any]) -> bytes:
-    return gzip.compress(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
-
-
-def _serialize_archive_messages_sync(msgs: Sequence[Any]) -> list[Any]:
-    return json.loads(serialize_messages(msgs)) if msgs else []
-
-
-def _snapshot_archive_object_key(tenant_id: int, run_id: str) -> str:
-    return f"run-archives/{tenant_id}/{run_id}.json.gz"
-
-
-def _candidate_version_digest(candidates: Sequence[RunStepSnapshot]) -> str:
-    tokens = [
-        f"{snap.id}:{int(snap.step_index)}:{snap.update_time.isoformat() if snap.update_time is not None else ''}"
-        for snap in candidates
-    ]
-    return hashlib.sha256("|".join(tokens).encode("utf-8")).hexdigest()[:24]
-
-
-async def _archive_prunable_snapshots_to_s3(
-    artifact_settings: ArtifactStorageSettings | None,
-    *,
-    tenant_id: int,
-    run_id: str,
-    thread_id: str,
-    entries: Sequence[dict[str, Any]],
-    candidate_version: str = "",
-    object_key: str | None = None,
-) -> str:
-    active = artifact_settings if artifact_settings is not None else ArtifactStorageSettings()
-    resolved_key = object_key or _snapshot_archive_object_key(tenant_id, run_id)
-    payload = {
-        "version": 1,
-        "tenant_id": tenant_id,
-        "run_id": run_id,
-        "thread_id": thread_id,
-        "object_key": resolved_key,
-        "candidate_version": candidate_version,
-        "archived_at": shanghai_now().isoformat(),
-        "snapshots": list(entries),
-    }
-    compressed = await asyncio.to_thread(_compress_archive_payload_sync, payload)
-    await asyncio.to_thread(_put_run_archive_object_sync, active, object_key=resolved_key, body=compressed)
-    return resolved_key
-
-
 async def _compute_prunable_snapshots(
     db: AsyncSession,
     *,
@@ -435,12 +328,9 @@ async def prune_terminal_step_snapshots(
     scan_limit: int | None = None,
     delete_limit: int | None = None,
     time_budget_seconds: float | None = _SNAPSHOT_GC_DEFAULT_TIME_BUDGET_SECONDS,
-    archive_to_s3: bool = False,
-    archive_timeout_seconds: float = _SNAPSHOT_GC_DEFAULT_ARCHIVE_TIMEOUT_SECONDS,
-    artifact_settings: ArtifactStorageSettings | None = None,
     cursor_key: str = SNAPSHOT_GC_CURSOR_KEY,
 ) -> dict[str, int]:
-    """终态冷热分层 GC：分离扫描上限、删除上限与时间预算，按 (sort_ts, id) 持久化推进游标并回绕，归档无锁外置且删除前短事务统一锁序复核。"""
+    """终态中间快照 GC：按 (sort_ts, id) 持久化推进游标并回绕，删除前短事务锁定 AgentRun 复核终态/恢复点/分叉与版本，并安全回收孤儿分块。"""
     if retention_days < 0:
         raise ValueError("保留天数不能为负数")
     if not 1 <= limit <= 1000:
@@ -454,7 +344,6 @@ async def prune_terminal_step_snapshots(
     page_size = limit if batch_size is None else int(batch_size)
     if not 1 <= page_size <= 1000:
         raise ValueError("无效的终态快照分页大小")
-    archive_timeout = max(0.05, float(archive_timeout_seconds))
     deadline = (time.monotonic() + max(0.001, float(time_budget_seconds))) if time_budget_seconds is not None else None
 
     cutoff = shanghai_now(naive=True) - timedelta(days=retention_days)
@@ -462,10 +351,8 @@ async def prune_terminal_step_snapshots(
         "runs_scanned": 0,
         "runs_processed": 0,
         "runs_skipped_protected": 0,
-        "runs_archive_failed": 0,
         "snapshots_deleted": 0,
         "chunks_deleted": 0,
-        "archived_runs": 0,
         "wrapped": 0,
     }
     session_table = Base.metadata.tables.get("yp_agent_session")
@@ -542,11 +429,6 @@ async def prune_terminal_step_snapshots(
             stats["runs_scanned"] += 1
 
             with tenant_scope(tid):
-                archive_entries: list[dict[str, Any]] = []
-                candidate_versions: dict[str, datetime | None] = {}
-                candidate_version = ""
-                object_key = _snapshot_archive_object_key(tid, run_id)
-
                 async with sessions() as db:
                     prunable = await _compute_prunable_snapshots(
                         db,
@@ -560,49 +442,6 @@ async def prune_terminal_step_snapshots(
                         stats["runs_skipped_protected"] += 1
                         continue
                     candidate_versions = {s.id: s.update_time for s in prunable}
-                    candidate_version = _candidate_version_digest(prunable)
-                    if archive_to_s3:
-                        for snap in prunable:
-                            msgs = await load_snapshot_messages(db, snap)
-                            serialized_msgs = await asyncio.to_thread(_serialize_archive_messages_sync, msgs)
-                            archive_entries.append(
-                                {
-                                    "id": snap.id,
-                                    "step_index": int(snap.step_index),
-                                    "node_name": snap.node_name,
-                                    "parent_checkpoint_id": snap.parent_checkpoint_id,
-                                    "messages": serialized_msgs,
-                                    "state_json": snap.state_json,
-                                    "metadata_json": snap.metadata_json,
-                                }
-                            )
-
-                # 归档上传在任何数据库行锁之外执行；超时或失败保留源数据并在下轮以同一 object_key 重试
-                if archive_to_s3:
-                    try:
-                        await asyncio.wait_for(
-                            _archive_prunable_snapshots_to_s3(
-                                artifact_settings,
-                                tenant_id=tid,
-                                run_id=run_id,
-                                thread_id=thread_id,
-                                entries=archive_entries,
-                                candidate_version=candidate_version,
-                                object_key=object_key,
-                            ),
-                            timeout=archive_timeout,
-                        )
-                        stats["archived_runs"] += 1
-                    except Exception as exc:
-                        stats["runs_archive_failed"] += 1
-                        logger.warning(
-                            "运行 {} 中间快照归档 S3 失败（key={} version={}），保留源数据等待重试：{}",
-                            run_id,
-                            object_key,
-                            candidate_version,
-                            type(exc).__name__,
-                        )
-                        continue
 
                 # 删除前短事务内按与 fork_checkpoint_state 一致的锁序锁定 AgentRun 并全量复核终态/恢复点/分叉/版本
                 deleted_snaps = 0

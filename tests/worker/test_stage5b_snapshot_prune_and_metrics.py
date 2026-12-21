@@ -1,6 +1,5 @@
 """Stage 5B：快照游标推进回收、分叉/归档保护边界、以及 10/100/1000 步快照累计成本实测。"""
 
-import asyncio
 from datetime import timedelta
 import json
 from pathlib import Path
@@ -20,7 +19,6 @@ from pydantic_ai.messages import (
 from sqlalchemy import delete, func, select
 
 from app.core.enums.run import RunState
-from app.core.settings import ArtifactStorageSettings
 from app.core.tenant import tenant_scope
 from app.models.base import shanghai_now
 from app.models.run import RunStepSnapshot, ThreadMessageChunk
@@ -203,48 +201,54 @@ async def test_prune_batch_size_one_advances_past_protected_and_wraps_around(tmp
 
 
 @pytest.mark.anyio
-async def test_prune_mid_scan_fork_protection_archive_timeout_and_recovery_parity(
+async def test_prune_mid_scan_fork_protection_and_recovery_parity(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """覆盖扫描/归档途中并发创建分叉、归档超时重试使用同一对象身份，以及回收后消息与工具调用逐条一致。"""
+    """覆盖扫描与删除事务之间并发创建分叉的保护复核，以及回收后消息与工具调用逐条一致。"""
     async with v2_test_env(tmp_path, db_name="stage5b_safety.db", seed_default_model=True, seed_default_agent=True) as env:
         old_ts = shanghai_now(naive=True) - timedelta(days=12)
         r_fork_id, r_fork_tid, r_fork_snaps = await _seed_terminal_run_with_steps(
             env.sessions, request_key="r-midfork", finished_at=old_ts, step_count=3, include_tool_call=True
         )
-        r_retry_id, _r_retry_tid, r_retry_snaps = await _seed_terminal_run_with_steps(
-            env.sessions, request_key="r-timeout", finished_at=old_ts + timedelta(minutes=1), step_count=3, include_tool_call=True
+        _r_clean_id, _r_clean_tid, r_clean_snaps = await _seed_terminal_run_with_steps(
+            env.sessions, request_key="r-clean", finished_at=old_ts + timedelta(minutes=1), step_count=3, include_tool_call=True
         )
 
         # 记录终态快照的原始完整消息和工具调用供恢复比对
         async with env.sessions() as db:
-            orig_retry_final = await db.get(RunStepSnapshot, r_retry_snaps[-1])
-            assert orig_retry_final is not None
-            expected_msgs = await load_snapshot_messages(db, orig_retry_final)
+            orig_clean_final = await db.get(RunStepSnapshot, r_clean_snaps[-1])
+            assert orig_clean_final is not None
+            expected_msgs = await load_snapshot_messages(db, orig_clean_final)
 
-        upload_attempts: list[tuple[str, str]] = []
-        fail_first_retry_run = {"should_timeout": True}
+        original_compute = maint_module._compute_prunable_snapshots
+        injected_fork = False
 
-        async def _fake_archive(
-            artifact_settings: Any,
+        async def _compute_with_mid_scan_fork(
+            db: Any,
             *,
-            tenant_id: int,
+            tid: int,
             run_id: str,
             thread_id: str,
-            entries: Any,
-            candidate_version: str = "",
-            object_key: str | None = None,
-        ) -> str:
-            del artifact_settings, tenant_id, thread_id, entries
-            resolved = object_key or f"run-archives/1/{run_id}.json.gz"
-            upload_attempts.append((resolved, candidate_version))
-            if run_id == r_fork_id:
-                # 模拟归档上传期间（无 DB 行锁）并发分叉了 r_fork_snaps[0]
-                async with env.sessions.begin() as db:
+            run_cp_id: str | None,
+            session_table: Any,
+        ) -> list[RunStepSnapshot]:
+            nonlocal injected_fork
+            result = await original_compute(
+                db,
+                tid=tid,
+                run_id=run_id,
+                thread_id=thread_id,
+                run_cp_id=run_cp_id,
+                session_table=session_table,
+            )
+            if run_id == r_fork_id and not injected_fork:
+                injected_fork = True
+                # 模拟 Phase 1 扫描完成后、Phase 2 锁定删除前并发分叉了 r_fork_snaps[0]
+                async with env.sessions.begin() as fork_db:
                     with tenant_scope(1):
                         await fork_checkpoint_state(
-                            db,
+                            fork_db,
                             r_fork_tid,
                             r_fork_snaps[0],
                             "mid-scan-fork-thread",
@@ -252,54 +256,34 @@ async def test_prune_mid_scan_fork_protection_archive_timeout_and_recovery_parit
                             expected_run_id=r_fork_id,
                             allow_intermediate=True,
                         )
-                return resolved
-            if run_id == r_retry_id and fail_first_retry_run["should_timeout"]:
-                fail_first_retry_run["should_timeout"] = False
-                await asyncio.sleep(0.5)  # 触发 archive_timeout_seconds 超时
-            return resolved
+            return result
 
-        monkeypatch.setattr(maint_module, "_archive_prunable_snapshots_to_s3", _fake_archive)
+        monkeypatch.setattr(maint_module, "_compute_prunable_snapshots", _compute_with_mid_scan_fork)
 
-        # 第 1 轮：r_fork 在归档期间被分叉，r_retry 归档超时
-        stats1 = await prune_terminal_step_snapshots(
+        stats = await prune_terminal_step_snapshots(
             env.sessions,
             retention_days=7,
             limit=10,
-            archive_to_s3=True,
-            archive_timeout_seconds=0.08,
-            artifact_settings=ArtifactStorageSettings(),
         )
-        # r_fork_snaps[0] 被短事务复核保活，r_fork_snaps[1] 未被分叉可安全删除
-        assert stats1["runs_processed"] == 1
-        assert stats1["runs_archive_failed"] == 1
-        assert stats1["snapshots_deleted"] == 1
+        # r_fork_snaps[0] 被短事务复核保活，r_fork_snaps[1] 与 r_clean 的 2 条中间快照安全删除
+        assert stats["runs_processed"] == 2
+        assert stats["snapshots_deleted"] == 3
+        assert set(stats) == {
+            "runs_scanned",
+            "runs_processed",
+            "runs_skipped_protected",
+            "snapshots_deleted",
+            "chunks_deleted",
+            "wrapped",
+        }
 
         async with env.sessions() as db:
             assert await db.get(RunStepSnapshot, r_fork_snaps[0]) is not None  # 并发分叉点受保护！
             assert await db.get(RunStepSnapshot, r_fork_snaps[1]) is None
             assert await db.get(RunStepSnapshot, r_fork_snaps[2]) is not None
-            # r_retry 因超时保留全部源快照
-            for sid in r_retry_snaps:
-                assert await db.get(RunStepSnapshot, sid) is not None
-
-        # 第 2 轮：r_retry 重试使用完全相同的 object_key 与 candidate_version，成功回收中间快照
-        stats2 = await prune_terminal_step_snapshots(
-            env.sessions,
-            retention_days=7,
-            limit=10,
-            archive_to_s3=True,
-            archive_timeout_seconds=1.0,
-            artifact_settings=ArtifactStorageSettings(),
-        )
-        assert stats2["runs_processed"] == 1
-        assert stats2["snapshots_deleted"] == 2
-        retry_uploads = [item for item in upload_attempts if r_retry_id in item[0]]
-        assert len(retry_uploads) == 2
-        assert retry_uploads[0] == retry_uploads[1]  # 重试对象身份与候选版本完全一致
-
-        # 逐条比对回收后终态快照恢复出的消息与工具调用
-        async with env.sessions() as db:
-            kept_final = await db.get(RunStepSnapshot, r_retry_snaps[-1])
+            assert await db.get(RunStepSnapshot, r_clean_snaps[0]) is None
+            assert await db.get(RunStepSnapshot, r_clean_snaps[1]) is None
+            kept_final = await db.get(RunStepSnapshot, r_clean_snaps[-1])
             assert kept_final is not None
             recovered_msgs = await load_snapshot_messages(db, kept_final)
             assert recovered_msgs == expected_msgs
