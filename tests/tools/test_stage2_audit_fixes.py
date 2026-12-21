@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from app.core.config import get_config
 from app.core.enums.common import UserRole
 from app.core.enums.mcp import McpAuthType, McpTransport
-from app.core.enums.run import InterruptDecision, InterruptKind, InterruptState, RunState, ToolActionState
+from app.core.enums.run import RunState, ToolActionState
 from app.core.enums.tool import RecoveryPolicy, SessionApprovalScope, ToolEffect
 from app.core.security import build_execution_principal_from_run
 from app.core.settings import AppSettings, CodeSandboxSettings, RunRuntimeSettings
@@ -36,14 +36,12 @@ from app.services.runtime.steps import (
 )
 from app.services.runtime.steps import save_step_snapshot
 from app.services.mcp.tool_source import build_mcp_credential_ref, mcp_session_grant_token
-from app.services.runtime.interrupts import resolve_interrupt
 from app.services.runtime.attempts import claim_run, load_root_budget_tracker
 from tests.support.v2 import initialize_root_budget
 from app.services.runtime.lifecycle import (
     RunConflictError,
     attempt_from_run,
     create_run,
-    request_cancel,
 )
 from app.services.runtime.steps import commit_run_step
 from app.services.tools.invocation import (
@@ -108,122 +106,17 @@ async def test_2_p1_01_live_timeout_enters_tool_reconciliation_blocks_duplicate_
             ]
         )
 
-        paused = await execute_text_run(sessions, run_id, model, resolve_tools=resolve_tools)
-        assert paused.state == RunState.INTERRUPTED
+        # Wave-2：受控写工具超时不再挂起 TOOL_RECONCILIATION，而是落 UNKNOWN 并阻断同参数重发，允许模型说明后收敛
+        done = await execute_text_run(sessions, run_id, model, resolve_tools=resolve_tools)
+        assert done.state == RunState.COMPLETED
         assert executed_payloads == ["ord-1"]
 
         async with sessions() as db:
             unresolved = await list_run_unresolved_actions(db, tenant_id=1, run_id=run_id)
             assert len(unresolved) == 1
             assert unresolved[0].state == ToolActionState.UNKNOWN.value
-            action_id = unresolved[0].id
-            intr = await db.scalar(
-                select(RunInterrupt).where(RunInterrupt.run_id == run_id, RunInterrupt.state == InterruptState.PENDING)
-            )
-            assert intr is not None
-            assert intr.kind == InterruptKind.TOOL_RECONCILIATION
-            interrupt_id = intr.id
-
-        # 人工核对决议：确认远端已生效（confirm_succeeded）-> 恢复后不得再次执行写工具，直接完成
-        async with sessions.begin() as db:
-            await resolve_interrupt(
-                db,
-                run_id,
-                1,
-                InterruptDecision.RESOLVE,
-                expected_interrupt_id=interrupt_id,
-                answer={
-                    "reconciliations": [
-                        {"action_id": action_id, "outcome": "confirm_succeeded", "evidence": {"receipt": "ord-1-ok"}}
-                    ]
-                },
-            )
-
-        resume_model = ScriptedChatModel(responses=[ModelResponse(parts=[TextPart(content="经核对远端已生效，任务完成。")])])
-        completed = await execute_text_run(sessions, run_id, resume_model, resolve_tools=resolve_tools, resume=True)
-        assert completed.state == RunState.COMPLETED
-        assert executed_payloads == ["ord-1"]
-
-        # 另测 close_unresolved + 取消竞争：close_unresolved 后 list_run_unresolved_actions 不再阻塞
-        async with sessions.begin() as db:
-            run2 = await create_run(db, 1, input_text="核对后关闭未决")
-            run2_id = run2.id
-        executed_payloads.clear()
-        paused2 = await execute_text_run(
-            sessions,
-            run2_id,
-            ScriptedChatModel(responses=[ModelResponse(parts=[ToolCallPart(tool_name="send_order", args={"payload": "ord-2"}, tool_call_id="c2")])]),
-            resolve_tools=resolve_tools,
-        )
-        assert paused2.state == RunState.INTERRUPTED
-        async with sessions.begin() as db:
-            intr2 = await db.scalar(select(RunInterrupt).where(RunInterrupt.run_id == run2_id, RunInterrupt.state == InterruptState.PENDING))
-            assert intr2 is not None
-            act2 = (await list_run_unresolved_actions(db, tenant_id=1, run_id=run2_id))[0]
-            await resolve_interrupt(
-                db,
-                run2_id,
-                1,
-                InterruptDecision.RESOLVE,
-                expected_interrupt_id=intr2.id,
-                answer={
-                    "reconciliations": [
-                        {"action_id": act2.id, "outcome": "close_unresolved", "evidence": {"note": "停止重试"}}
-                    ]
-                },
-            )
-            assert await list_run_unresolved_actions(db, tenant_id=1, run_id=run2_id) == []
-
-        # R2：close_unresolved 后若模型换新 call_id 再次企图重发同一写工具，必须持续阻断真实执行，
-        # 且绝不产生第 2 条 UNKNOWN 或再次进入核对，允许模型说明未决结果后正常完成
-        done2 = await execute_text_run(
-            sessions,
-            run2_id,
-            ScriptedChatModel(
-                responses=[
-                    ModelResponse(parts=[ToolCallPart(tool_name="send_order", args={"payload": "ord-2"}, tool_call_id="c2-dup-after-close")]),
-                    ModelResponse(parts=[TextPart(content="已按人工决议终止未决写入，未重复下单。")]),
-                ]
-            ),
-            resolve_tools=resolve_tools,
-            resume=True,
-        )
-        assert done2.state == RunState.COMPLETED
-        assert executed_payloads == ["ord-2"]
-        async with sessions() as db:
-            all_run2_actions = list(
-                (await db.scalars(select(RunToolAction).where(RunToolAction.run_id == run2_id))).all()
-            )
-            unknown_rows = [a for a in all_run2_actions if a.state == ToolActionState.UNKNOWN.value]
-            rejected_rows = [a for a in all_run2_actions if a.state == ToolActionState.REJECTED.value]
-            assert len(unknown_rows) == 1
-            assert len(rejected_rows) == 1
-            pending_intrs = list(
-                (
-                    await db.scalars(
-                        select(RunInterrupt).where(
-                            RunInterrupt.run_id == run2_id,
-                            RunInterrupt.state == InterruptState.PENDING,
-                        )
-                    )
-                ).all()
-            )
+            pending_intrs = list((await db.scalars(select(RunInterrupt).where(RunInterrupt.run_id == run_id))).all())
             assert pending_intrs == []
-
-        # 取消竞争：在 TOOL_RECONCILIATION 挂起态收到取消请求 -> 终态直接收敛为 CANCELLED
-        async with sessions.begin() as db:
-            run3 = await create_run(db, 1, input_text="未知态取消")
-            run3_id = run3.id
-        paused3 = await execute_text_run(
-            sessions,
-            run3_id,
-            ScriptedChatModel(responses=[ModelResponse(parts=[ToolCallPart(tool_name="send_order", args={"payload": "ord-3"}, tool_call_id="c3")])]),
-            resolve_tools=resolve_tools,
-        )
-        assert paused3.state == RunState.INTERRUPTED
-        async with sessions.begin() as db:
-            cancelled3 = await request_cancel(db, run3_id, 1)
-            assert cancelled3.state == RunState.CANCELLED
     finally:
         await engine.dispose()
 
@@ -331,22 +224,33 @@ async def test_2_p1_02_write_mode_execute_python_is_manual_and_failover_never_do
             with ws_file.open("a", encoding="utf-8") as fh:
                 fh.write("line-2\n")
             await db.execute(
-                update(AgentRun)
-                .where(AgentRun.id == run_id)
-                .values(state=RunState.QUEUED, lease_token=None, worker_id=None, lease_expires_at=None)
+                update(AgentRun).where(AgentRun.id == run_id).values(state=RunState.QUEUED, lease_token=None, worker_id=None, lease_expires_at=None)
             )
+
+        seen_disconnected = []
+
+        def _on_recovery_model(messages, _ms, _p):
+            for msg in messages:
+                for part in getattr(msg, "parts", ()):
+                    meta = getattr(part, "metadata", None)
+                    if isinstance(meta, dict) and meta.get("disconnected_mid_write") and meta.get("failover_recovery"):
+                        seen_disconnected.append(meta)
+            return ModelResponse(parts=[TextPart(content="检测到中断写入，已停止重复执行")])
 
         recovered = await execute_text_run(
             sessions,
             run_id,
-            ScriptedChatModel(responses=[ModelResponse(parts=[TextPart(content="不应到达")])]),
+            ScriptedChatModel(handler=_on_recovery_model),
             resolve_tools=resolve_tools,
         )
-        assert recovered.state == RunState.INTERRUPTED
+        assert recovered.state == RunState.COMPLETED
         assert ws_file.read_text(encoding="utf-8") == "line-1\nline-2\n"
+        assert seen_disconnected
         async with sessions() as db:
-            intr = await db.scalar(select(RunInterrupt).where(RunInterrupt.run_id == run_id, RunInterrupt.state == InterruptState.PENDING))
-            assert intr is not None and intr.kind == InterruptKind.TOOL_RECONCILIATION
+            unresolved = await list_run_unresolved_actions(db, tenant_id=1, run_id=run_id)
+            assert len(unresolved) == 1 and unresolved[0].state == ToolActionState.UNKNOWN.value
+            intr = await db.scalar(select(RunInterrupt).where(RunInterrupt.run_id == run_id))
+            assert intr is None
     finally:
         await engine.dispose()
 
@@ -495,8 +399,12 @@ async def test_pg16_r1_acquire_action_dispatch_blocks_concurrent_cancel_and_take
         pytest.skip("当前环境未配置 PostgreSQL 连接，跳过 PG16 双连接交错验证")
     admin_url, test_url = urls
     admin_engine = create_async_engine(admin_url, isolation_level="AUTOCOMMIT")
-    async with admin_engine.connect() as conn:
-        await conn.execute(text(f"CREATE DATABASE \"{db_name}\" TEMPLATE template0 ENCODING 'UTF8'"))
+    try:
+        async with admin_engine.connect() as conn:
+            await conn.execute(text(f"CREATE DATABASE \"{db_name}\" TEMPLATE template0 ENCODING 'UTF8'"))
+    except Exception as exc:
+        await admin_engine.dispose()
+        pytest.skip(f"PostgreSQL 不可达或认证失败，跳过 PG16 双连接交错验证: {exc}")
     test_engine = create_async_engine(test_url)
     sessions = async_sessionmaker(test_engine, expire_on_commit=False, class_=AsyncSession)
     try:
@@ -637,10 +545,7 @@ async def test_pg16_r1_acquire_action_dispatch_blocks_concurrent_cancel_and_take
         await test_engine.dispose()
         async with admin_engine.connect() as conn:
             await conn.execute(
-                text(
-                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
-                    "WHERE datname = :db_name AND pid <> pg_backend_pid()"
-                ),
+                text("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = :db_name AND pid <> pg_backend_pid()"),
                 {"db_name": db_name},
             )
             await conn.execute(text(f'DROP DATABASE IF EXISTS "{db_name}"'))
