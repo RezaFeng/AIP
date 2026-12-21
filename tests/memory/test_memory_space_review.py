@@ -17,18 +17,18 @@ from app.models.run import AgentRun
 from app.models.space import CollabSpaceMember
 from app.schemas.memory import MemoryCreateIn, MemoryReviewIn, MemoryReviseIn, MemoryScopeTargetIn
 import app.services.memory.policy as memory_policy
+from app.services.memory.jobs import drain_memory_jobs
+from app.services.memory.recall import recall_for_run
 from app.services.memory.service import (
     MemoryActor,
-    MemoryWriteCommand,
     create_memory_item,
-    drain_memory_jobs,
     get_memory_item,
     list_memory_items,
-    recall_for_run,
     review_memory_proposal,
     revise_memory_item,
     save_memory_from_run,
 )
+from app.services.memory.store_pg import MemoryWriteCommand
 from tests.memory.support import MEMBER, OWNER, PEER, SPACE_1, memory_test_env, item_of
 
 SPACE = MemoryScopeTargetIn(kind=MemoryScopeKind.SPACE, space_id=SPACE_1)

@@ -17,19 +17,18 @@ from app.core.tenant import system_cross_tenant_scope, tenant_scope
 from app.models.base import Base
 from app.models.memory import MemoryItem, MemoryScope
 from app.services.memory.index_pg import RRF_K, MemoryIndexDeps, PgHybridMemoryIndex
-from app.services.memory.protocols import ScopedSearchQuery
-from app.services.memory.service import (
+from app.services.memory.jobs import drain_memory_jobs
+from app.services.memory.policy import write_memory
+from app.services.memory.protocols import MemoryRuntimeSettings, ScopedSearchQuery
+from app.services.memory.recall import recall_in_scopes
+from app.services.memory.store_pg import (
     EvidenceRef,
     MemoryDeps,
-    MemoryRuntimeSettings,
     MemoryWriteCommand,
     ScopeKey,
-    drain_memory_jobs,
+    encode_embedding,
     get_or_create_scope,
-    recall_in_scopes,
-    write_memory,
 )
-from app.services.memory.store_pg import encode_embedding
 from tests.memory.support import StubEmbedder, StubResolver, item_of
 
 PG_URL = os.environ.get("YPOINT_MEMORY_PG_URL")

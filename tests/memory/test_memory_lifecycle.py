@@ -32,27 +32,26 @@ from app.services.memory.hooks import (
     load_run_steering_sources,
     register_memory_plugins,
 )
-from app.services.memory.protocols import MemoryProposalDraft
-from app.services.memory.service import (
-    MemoryActor,
-    MemoryWriteCommand,
-    ScopeKey,
+from app.services.memory.jobs import (
     claim_memory_extract_job,
     claim_memory_index_job,
-    create_memory_item,
-    decide_write_state,
     drain_memory_jobs,
     execute_memory_extract_job,
-    forget_memory_item,
-    invalidate_memory_sources,
-    load_scopes,
-    recall_for_run,
     register_run_sources_for_extraction,
+)
+from app.services.memory.policy import decide_write_state
+from app.services.memory.protocols import MemoryProposalDraft
+from app.services.memory.recall import recall_for_run
+from app.services.memory.service import (
+    MemoryActor,
+    create_memory_item,
+    forget_memory_item,
     review_memory_proposal,
     revise_memory_item,
     save_memory_from_run,
 )
-from app.services.runtime.contracts import iter_run_completion_hooks, iter_run_source_extraction_listeners
+from app.services.memory.store_pg import MemoryWriteCommand, ScopeKey, invalidate_memory_sources, load_scopes
+from app.services.runtime.contracts import RunSourceRecord, iter_run_completion_hooks, iter_run_source_extraction_listeners
 from tests.memory.support import OWNER, PROJECT_1, SPACE_1, StubEmbedder, StubExtractor, item_of, memory_test_env
 
 ACTOR = MemoryActor(tenant_id=1, user_id=OWNER)
@@ -435,7 +434,7 @@ async def test_single_enqueue_dedupe_and_strongly_typed_source_loaders(tmp_path:
 
                 # 1) 同一运行用户提问通过 listener 与 register_run_sources_for_extraction 只会产生 1 条 EXTRACT 任务
                 for listener in iter_run_source_extraction_listeners():
-                    await listener(db, run, [{"source_kind": "user_prompt", "source_id": run_id}])
+                    await listener(db, run, [RunSourceRecord(source_type="user_prompt", source_id=str(msg_id), run_id=run_id)])
                 assert not await register_run_sources_for_extraction(db, run, settings=m.deps.settings)
                 extract_jobs = (await db.scalars(select(MemoryJob).where(MemoryJob.kind == MemoryJobKind.EXTRACT.value))).all()
                 assert len(extract_jobs) == 1
@@ -449,8 +448,8 @@ async def test_single_enqueue_dedupe_and_strongly_typed_source_loaders(tmp_path:
                         db,
                         run,
                         [
-                            {"source_kind": "user_steering", "source_id": steer_uuid},
-                            {"source_kind": "ask_user_answer", "source_id": ask_intr.id},
+                            RunSourceRecord(source_type="user_steering", source_id=steer_uuid, run_id=run_id),
+                            RunSourceRecord(source_type="ask_user_answer", source_id=ask_intr.id, run_id=run_id),
                         ],
                     )
                 all_jobs = (await db.scalars(select(MemoryJob).where(MemoryJob.kind == MemoryJobKind.EXTRACT.value).order_by(MemoryJob.id.asc()))).all()

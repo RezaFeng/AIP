@@ -41,18 +41,11 @@ from app.services.memory.protocols import (
     unregister_memory_index_backend,
     unregister_write_policy_plugin,
 )
-from app.services.memory.service import (
-    EvidenceRef,
-    MemoryWriteCommand,
-    ScopeKey,
-    archive_container_scopes,
-    configure_memory_runtime,
-    drain_memory_jobs,
-    get_or_create_scope,
-    rebuild_memory_index,
-    recall_for_run,
-    write_memory,
-)
+from app.services.memory.jobs import drain_memory_jobs, rebuild_memory_index
+from app.services.memory.policy import write_memory
+from app.services.memory.recall import recall_for_run
+from app.services.memory.service import configure_memory_runtime
+from app.services.memory.store_pg import EvidenceRef, MemoryWriteCommand, ScopeKey, archive_container_scopes, get_or_create_scope
 from tests.memory.support import OWNER, PEER, PROJECT_1, PROJECT_2, StubEmbedder, StubExtractor, memory_test_env
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
