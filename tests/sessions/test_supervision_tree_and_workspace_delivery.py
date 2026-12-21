@@ -216,21 +216,23 @@ async def test_dispatch_workspace_task_cross_session_cancel_epoch_and_idempotenc
         )
         run2_id = res_2["run_id"]
 
-        # 发起会话在派发后点击停止（origin.cancel_epoch: 2 -> 3），独立目标会话的任务 #2 不被误杀
+        # 发起会话在派发后点击停止（origin.cancel_epoch: 2 -> 3）：
+        # 按 P1-15 契约，delivery_target_session_id 指向发起会话的跨会话工作区任务联动取消，且迟到终态回调不投递收件箱
         async with env.sessions.begin() as db:
             origin_sess = await db.get(AgentSession, origin_sid)
             assert origin_sess is not None
             cancel_out = await cancel_session_supervision_tree(db, origin_sess, actor_id=2)
             assert cancel_out.cancel_epoch == 3
+            assert run2_id in cancel_out.cancelled_main_run_ids or run2_id in cancel_out.cancelled_subagent_run_ids
             r2_check = await db.get(AgentRun, run2_id)
             assert r2_check is not None
-            assert r2_check.state == RunState.QUEUED
-
-        # 任务 #2 迟到完成：尽管 target.cancel_epoch=5 > 3，但绑定的是派发时刻 origin_cancel_epoch=2 < 3，必须严格拦截！
-        async with env.sessions.begin() as db:
-            r2_c = await claim_run(db, run2_id)
-            assert r2_c.lease_token is not None
-            await complete_run(db, run2_id, attempt_from_run(r2_c), final_text="迟到结果")
+            assert r2_check.state == RunState.CANCELLED
+            await on_workspace_task_run_state_changed(
+                db,
+                r2_check,
+                RunState.COMPLETED.value,
+                r2_check.update_time or r2_check.create_time,
+            )
 
         async with env.sessions() as db:
             late_events = list(
@@ -286,7 +288,7 @@ async def test_delegation_specs_principal_and_cancel_effect_and_deferred_receipt
 
         by_name = {s.name: s for s in del_specs}
         assert by_name["cancel_subagent"].effect == ToolEffect.WRITE
-        assert by_name["delegate_to_agent"].effect == ToolEffect.READ
+        assert by_name["delegate_to_agent"].effect == ToolEffect.WRITE
         for tool_name in ("delegate_to_agent", "await_subagents", "send_message_to_subagent", "cancel_subagent"):
             assert by_name[tool_name].decision.is_allowed
 

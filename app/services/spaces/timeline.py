@@ -6,6 +6,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from decimal import Decimal
 import hashlib
 from typing import Any, Protocol
 from uuid import uuid4
@@ -964,6 +965,59 @@ async def launch_space_task_run(
     active_run_settings = run_settings or RunRuntimeSettings()
     model = target.model
     is_ambient = trigger_source == RunTriggerSource.AMBIENT.value
+    def _render_prompt(raw: str, name: str, enabled_vars: Any) -> str:
+        return render_agent_prompt(raw, agent_name=name, user_name=actor_display_name, enabled_variables=enabled_vars) if enabled_vars else raw
+
+    async def _spawn_run(
+        *,
+        run_agent_id: int | None,
+        display_name: str,
+        cfg_ver: int,
+        prompt_text: str,
+        temperature: Decimal | None,
+        max_output_tokens: int | None,
+        thinking_mode: str,
+        builtin_caps: list[str],
+        workspace_mode: str,
+        model_timeout: int | None,
+        tool_timeout: int | None,
+        cred_actor_id: int | None,
+    ) -> AgentRun:
+        return await create_run(
+            db,
+            actor_id,
+            agent_id=run_agent_id,
+            session_id=topic_session.id,
+            model_id=model.id,
+            thread_id=topic_session.thread_id,
+            trigger_source=trigger_source,
+            handoff_from_run_id=handoff_from_run_id,
+            handoff_reason=handoff_reason,
+            display_name=display_name[:128],
+            agent_config_version=cfg_ver,
+            agent_system_prompt=prompt_text,
+            agent_temperature=temperature,
+            agent_max_output_tokens=max_output_tokens,
+            agent_thinking_mode=thinking_mode,
+            agent_builtin_capabilities=builtin_caps,
+            workspace_mode=workspace_mode,
+            request_key=request_key,
+            input_text=input_text,
+            model_timeout_seconds=model_timeout,
+            tool_timeout_seconds=tool_timeout,
+            require_mcp_approval=require_mcp_approval,
+            automation_id=automation_id,
+            automation_approval_policy=automation_approval_policy,
+            space_id=space.id,
+            triggered_by_user_id=actor_id,
+            credential_actor_id=cred_actor_id,
+            trigger_message_seq=trigger_message_seq,
+            cancel_epoch=int(getattr(topic_session, "cancel_epoch", 0) or 0),
+            delivery_target_session_id=delivery_target_session_id,
+            allow_thread_queue=allow_thread_queue,
+            run_settings=active_run_settings,
+        )
+
     if target.agent_id is None or target.space_agent is None:
         assistant_ag = target.agent or await ensure_space_assistant_agent(db, space)
         eff_cred_actor_id: int | None = None
@@ -984,54 +1038,28 @@ async def launch_space_task_run(
             if delegator_ok is not None:
                 eff_cred_actor_id = int(space.assistant_delegated_by_user_id)
 
-        raw_prompt = (assistant_ag.system_prompt or "").strip() or SPACE_ASSISTANT_SYSTEM_PROMPT
-        frozen_prompt = (
-            render_agent_prompt(
-                raw_prompt,
-                agent_name=SPACE_ASSISTANT_NAME,
-                user_name=actor_display_name,
-                enabled_variables=assistant_ag.prompt_variables,
-            )
-            if assistant_ag.prompt_variables
-            else raw_prompt
+        frozen_prompt = _render_prompt(
+            (assistant_ag.system_prompt or "").strip() or SPACE_ASSISTANT_SYSTEM_PROMPT,
+            SPACE_ASSISTANT_NAME,
+            assistant_ag.prompt_variables,
         )
-        run = await create_run(
-            db,
-            actor_id,
-            agent_id=None,
-            session_id=topic_session.id,
-            model_id=model.id,
-            thread_id=topic_session.thread_id,
-            trigger_source=trigger_source,
-            handoff_from_run_id=handoff_from_run_id,
-            handoff_reason=handoff_reason,
-            display_name=(display_name_override or target.display_name)[:128],
-            agent_config_version=assistant_ag.version,
-            agent_system_prompt=frozen_prompt,
-            agent_temperature=assistant_ag.temperature,
-            agent_max_output_tokens=assistant_ag.max_output_tokens,
-            agent_thinking_mode=(
+        run = await _spawn_run(
+            run_agent_id=None,
+            display_name=display_name_override or target.display_name,
+            cfg_ver=assistant_ag.version,
+            prompt_text=frozen_prompt,
+            temperature=assistant_ag.temperature,
+            max_output_tokens=assistant_ag.max_output_tokens,
+            thinking_mode=(
                 ModelThinkingMode(thinking_mode_override).value
                 if thinking_mode_override is not None
                 else (assistant_ag.thinking_mode or ModelThinkingMode.AUTO)
             ),
-            agent_builtin_capabilities=list(SPACE_ASSISTANT_BUILTIN_CAPABILITIES),
+            builtin_caps=list(SPACE_ASSISTANT_BUILTIN_CAPABILITIES),
             workspace_mode="isolated",
-            request_key=request_key,
-            input_text=input_text,
-            model_timeout_seconds=assistant_ag.model_timeout_seconds,
-            tool_timeout_seconds=assistant_ag.tool_timeout_seconds,
-            require_mcp_approval=require_mcp_approval,
-            automation_id=automation_id,
-            automation_approval_policy=automation_approval_policy,
-            space_id=space.id,
-            triggered_by_user_id=actor_id,
-            credential_actor_id=eff_cred_actor_id,
-            trigger_message_seq=trigger_message_seq,
-            cancel_epoch=int(getattr(topic_session, "cancel_epoch", 0) or 0),
-            delivery_target_session_id=delivery_target_session_id,
-            allow_thread_queue=allow_thread_queue,
-            run_settings=active_run_settings,
+            model_timeout=assistant_ag.model_timeout_seconds,
+            tool_timeout=assistant_ag.tool_timeout_seconds,
+            cred_actor_id=eff_cred_actor_id,
         )
         skill_owner_actor = eff_cred_actor_id if eff_cred_actor_id is not None else actor_id
         await snapshot_run_skills(
@@ -1065,53 +1093,19 @@ async def launch_space_task_run(
         assert target.agent is not None
         sa, ag = target.space_agent, target.agent
         cred_actor_id = int(sa.delegated_by_user_id)
-        frozen_prompt = (
-            render_agent_prompt(
-                ag.system_prompt or "",
-                agent_name=ag.name,
-                user_name=actor_display_name,
-                enabled_variables=ag.prompt_variables,
-            )
-            if ag.prompt_variables
-            else (ag.system_prompt or "")
-        )
-        run = await create_run(
-            db,
-            actor_id,
-            agent_id=ag.id,
-            session_id=topic_session.id,
-            model_id=model.id,
-            thread_id=topic_session.thread_id,
-            trigger_source=trigger_source,
-            handoff_from_run_id=handoff_from_run_id,
-            handoff_reason=handoff_reason,
-            display_name=(display_name_override or ag.name)[:128],
-            agent_config_version=ag.version,
-            agent_system_prompt=frozen_prompt,
-            agent_temperature=ag.temperature,
-            agent_max_output_tokens=ag.max_output_tokens,
-            agent_thinking_mode=(
-                ModelThinkingMode(thinking_mode_override).value
-                if thinking_mode_override is not None
-                else ag.thinking_mode
-            ),
-            agent_builtin_capabilities=list(ag.builtin_capabilities or ()),
-            workspace_mode=("readonly" if sa.workspace_mode == "readonly" else "isolated"),
-            request_key=request_key,
-            input_text=input_text,
-            model_timeout_seconds=ag.model_timeout_seconds,
-            tool_timeout_seconds=ag.tool_timeout_seconds,
-            require_mcp_approval=require_mcp_approval,
-            automation_id=automation_id,
-            automation_approval_policy=automation_approval_policy,
-            space_id=space.id,
-            triggered_by_user_id=actor_id,
-            credential_actor_id=cred_actor_id,
-            trigger_message_seq=trigger_message_seq,
-            cancel_epoch=int(getattr(topic_session, "cancel_epoch", 0) or 0),
-            delivery_target_session_id=delivery_target_session_id,
-            allow_thread_queue=allow_thread_queue,
-            run_settings=active_run_settings,
+        run = await _spawn_run(
+            run_agent_id=ag.id,
+            display_name=display_name_override or ag.name,
+            cfg_ver=ag.version,
+            prompt_text=_render_prompt(ag.system_prompt or "", ag.name, ag.prompt_variables),
+            temperature=ag.temperature,
+            max_output_tokens=ag.max_output_tokens,
+            thinking_mode=ModelThinkingMode(thinking_mode_override).value if thinking_mode_override is not None else ag.thinking_mode,
+            builtin_caps=list(ag.builtin_capabilities or ()),
+            workspace_mode="readonly" if sa.workspace_mode == "readonly" else "isolated",
+            model_timeout=ag.model_timeout_seconds,
+            tool_timeout=ag.tool_timeout_seconds,
+            cred_actor_id=cred_actor_id,
         )
         is_shared_sp = ag.owner_id != cred_actor_id
         pub_skill_ids = extract_published_agent_skill_ids(ag) if is_shared_sp else None
@@ -1618,16 +1612,18 @@ async def post_space_message(
         raise CustomException(status_code=409, custom_code=10005, detail="协作空间已归档，无法发送消息")
 
     # 基于唯一部分索引 uq_yp_collab_message_idem 的幂等重放检查与载荷冲突校验
-    prev = await db.scalar(
-        select(CollabMessage).where(
-            CollabMessage.space_id == space_id,
-            CollabMessage.sender_user_id == actor.id,
-            CollabMessage.idempotency_key == idempotency_key,
-            CollabMessage.is_deleted == 0,
+    async def _replay_if_idempotent() -> SpaceMessageCreateOut | None:
+        existing = await db.scalar(
+            select(CollabMessage).where(
+                CollabMessage.space_id == space_id,
+                CollabMessage.sender_user_id == actor.id,
+                CollabMessage.idempotency_key == idempotency_key,
+                CollabMessage.is_deleted == 0,
+            )
         )
-    )
-    if prev is not None:
-        if prev.content != body.content:
+        if existing is None:
+            return None
+        if existing.content != body.content:
             raise CustomException(status_code=409, error_code="IDEMPOTENCY_CONFLICT", detail="相同幂等键提交了不同的消息内容")
         prior_runs = list(
             (
@@ -1635,7 +1631,7 @@ async def post_space_message(
                     select(AgentRun)
                     .where(
                         AgentRun.space_id == space_id,
-                        AgentRun.trigger_message_seq == prev.seq,
+                        AgentRun.trigger_message_seq == existing.seq,
                         AgentRun.parent_run_id.is_(None),
                         AgentRun.is_deleted == 0,
                     )
@@ -1644,9 +1640,12 @@ async def post_space_message(
             ).all()
         )
         return SpaceMessageCreateOut(
-            message=(await serialize_space_messages(db, [prev]))[0],
+            message=(await serialize_space_messages(db, [existing]))[0],
             runs=await _serialize_space_runs(db, space, member, prior_runs),
         )
+
+    if (replayed := await _replay_if_idempotent()) is not None:
+        return replayed
 
     replied_msg: CollabMessage | None = None
     if body.reply_to_seq is not None:
@@ -1711,36 +1710,9 @@ async def post_space_message(
         await db.flush()
     except IntegrityError:
         await db.rollback()
-        existing = await db.scalar(
-            select(CollabMessage).where(
-                CollabMessage.space_id == space_id,
-                CollabMessage.sender_user_id == actor.id,
-                CollabMessage.idempotency_key == idempotency_key,
-                CollabMessage.is_deleted == 0,
-            )
-        )
-        if existing is None:
-            raise
-        if existing.content != body.content:
-            raise CustomException(status_code=409, error_code="IDEMPOTENCY_CONFLICT", detail="相同幂等键提交了不同的消息内容") from None
-        prior_runs = list(
-            (
-                await db.scalars(
-                    select(AgentRun)
-                    .where(
-                        AgentRun.space_id == space_id,
-                        AgentRun.trigger_message_seq == existing.seq,
-                        AgentRun.parent_run_id.is_(None),
-                        AgentRun.is_deleted == 0,
-                    )
-                    .order_by(AgentRun.create_time.asc(), AgentRun.id.asc())
-                )
-            ).all()
-        )
-        return SpaceMessageCreateOut(
-            message=(await serialize_space_messages(db, [existing]))[0],
-            runs=await _serialize_space_runs(db, space, member, prior_runs),
-        )
+        if (replayed := await _replay_if_idempotent()) is not None:
+            return replayed
+        raise
 
     await update_space_last_message_metadata(db, space_id, seq=msg_seq, preview=body.content, message_at=now)
     if valid_mentioned_user_ids:

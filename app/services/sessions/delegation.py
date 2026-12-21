@@ -2800,6 +2800,30 @@ def get_space_workspace_adapter() -> SpaceWorkspaceAdapter | None:
     return _SPACE_WORKSPACE_ADAPTER.get()
 
 
+async def _merge_workspace_delivery_meta(
+    db: AsyncSession,
+    spawned_run_id: str,
+    updates: dict[str, Any],
+) -> None:
+    initial_event = await db.scalar(
+        select(AgentRunEvent)
+        .where(
+            AgentRunEvent.run_id == spawned_run_id,
+            AgentRunEvent.sequence == 1,
+            AgentRunEvent.event_type == RunEventType.STATE,
+        )
+        .limit(1)
+    )
+    if initial_event is not None:
+        details = dict(initial_event.details or {})
+        raw_existing = details.get(_WORKSPACE_DELIVERY_META_KEY)
+        meta = dict(raw_existing) if isinstance(raw_existing, dict) else {}
+        meta.update(updates)
+        details[_WORKSPACE_DELIVERY_META_KEY] = meta
+        initial_event.details = details
+        await db.flush()
+
+
 async def _bind_workspace_task_delivery_credential(
     db: AsyncSession,
     *,
@@ -2816,24 +2840,15 @@ async def _bind_workspace_task_delivery_credential(
         delivery_target_session_id=origin_session_id,
         request_key=request_key,
     )
-    initial_event = await db.scalar(
-        select(AgentRunEvent)
-        .where(
-            AgentRunEvent.run_id == spawned_run_id,
-            AgentRunEvent.sequence == 1,
-            AgentRunEvent.event_type == RunEventType.STATE,
-        )
-        .limit(1)
-    )
-    if initial_event is not None:
-        details = dict(initial_event.details or {})
-        details[_WORKSPACE_DELIVERY_META_KEY] = {
+    await _merge_workspace_delivery_meta(
+        db,
+        spawned_run_id,
+        {
             "origin_session_id": origin_session_id,
             "origin_cancel_epoch": max(0, int(origin_cancel_epoch)),
             "dispatched_by_run_id": dispatched_by_run_id,
-        }
-        initial_event.details = details
-        await db.flush()
+        },
+    )
 
 
 async def _record_workspace_task_dispatch_meta(
@@ -2842,22 +2857,7 @@ async def _record_workspace_task_dispatch_meta(
     spawned_run_id: str,
     dispatched_by_run_id: str,
 ) -> None:
-    initial_event = await db.scalar(
-        select(AgentRunEvent)
-        .where(
-            AgentRunEvent.run_id == spawned_run_id,
-            AgentRunEvent.sequence == 1,
-            AgentRunEvent.event_type == RunEventType.STATE,
-        )
-        .limit(1)
-    )
-    if initial_event is not None:
-        details = dict(initial_event.details or {})
-        existing = dict(details.get(_WORKSPACE_DELIVERY_META_KEY) or {}) if isinstance(details.get(_WORKSPACE_DELIVERY_META_KEY), dict) else {}
-        existing["dispatched_by_run_id"] = dispatched_by_run_id
-        details[_WORKSPACE_DELIVERY_META_KEY] = existing
-        initial_event.details = details
-        await db.flush()
+    await _merge_workspace_delivery_meta(db, spawned_run_id, {"dispatched_by_run_id": dispatched_by_run_id})
 
 
 async def _load_workspace_task_delivery_meta(db: AsyncSession, run_id: str) -> dict[str, Any] | None:

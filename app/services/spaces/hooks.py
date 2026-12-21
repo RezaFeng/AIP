@@ -32,7 +32,7 @@ from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog
-from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage, RunInterrupt
+from app.models.run import AgentRun, AgentRunMessage, RunInterrupt
 from app.models.space import CollabMessage, CollabSpace, CollabSpaceAgent, CollabSpaceMember
 from app.schemas.blackboard import (
     BlackboardSharedFileOut,
@@ -50,7 +50,6 @@ from app.services.artifacts.access import (
     register_artifact_access_provider,
     register_run_artifact_access_provider,
     register_scoped_artifact_ids_provider,
-    safe_input_filename,
     select_scoped_items_within_budget,
 )
 from app.services.artifacts.context import filter_vision_context_ids
@@ -72,7 +71,6 @@ from app.services.automations.dispatcher import (
 )
 from app.services.automations.service import pause_space_automations_by_agents, register_space_automation_context_provider
 from app.services.automations.tool_source import register_space_automation_tool_bridge
-from app.services.mcp.bindings import list_authorized_agent_mcp_summaries
 from app.services.providers.availability import effective_capabilities
 from app.services.runtime.contracts import (
     ContextDocumentItem,
@@ -97,6 +95,12 @@ from app.services.runtime.lifecycle import (
     request_cancel_by_system,
 )
 from app.services.runtime.supervision import bind_run_delivery_target, list_child_runs
+from app.services.sessions.blackboard import (
+    build_mounted_sandbox_paths,
+    load_agent_names_map,
+    load_run_explicit_attachment_rows,
+    load_user_names_map,
+)
 from app.services.sessions.delegation import (
     SpaceDelegationTarget,
     register_space_delegation_provider,
@@ -104,7 +108,6 @@ from app.services.sessions.delegation import (
 )
 from app.services.sessions.inbox import InboxTargetContext, register_space_inbox_access_verifier
 from app.services.sessions.service import create_space_topic_session, get_space_topic_session
-from app.services.skills.bindings import list_authorized_agent_skill_summaries
 from app.services.spaces.automations import (
     SpaceAutomationToolBridgeImpl,
     launch_space_automation_run,
@@ -113,6 +116,7 @@ from app.services.spaces.automations import (
 from app.services.spaces.blackboard import (
     build_peer_in_flight_blackboard_lines,
     build_space_run_blackboard_documents,
+    resolve_space_file_producer_names,
 )
 from app.services.spaces.files import (
     archive_artifact_to_space,
@@ -133,6 +137,7 @@ from app.services.spaces.service import (
     diagnose_space_specialist_unavailability,
     get_runnable_space_specialist,
     load_runnable_space_specialists,
+    load_space_assistant_capability_summary,
     load_space_specialist_capability_summaries,
     resolve_space_target_access_tier,
     update_space_last_message_metadata,
@@ -339,14 +344,8 @@ async def _load_space_timeline_lines(
         if not batch:
             break
 
-        new_uids = sorted({int(m.sender_user_id) for m in batch if m.sender_user_id is not None and int(m.sender_user_id) not in user_names})
-        new_aids = sorted({int(m.sender_agent_id) for m in batch if m.sender_agent_id is not None and int(m.sender_agent_id) not in agent_names})
-        if new_uids:
-            for uid, nick, uname in (await db.execute(select(Admin.id, Admin.nickname, Admin.username).where(Admin.id.in_(new_uids)))).all():
-                user_names[int(uid)] = (nick or uname or f"用户#{uid}").strip()
-        if new_aids:
-            for aid, name in (await db.execute(select(AgentConfig.id, AgentConfig.name).where(AgentConfig.id.in_(new_aids)))).all():
-                agent_names[int(aid)] = name
+        user_names = await load_user_names_map(db, [m.sender_user_id for m in batch], seed=user_names)
+        agent_names = await load_agent_names_map(db, [m.sender_agent_id for m in batch], seed=agent_names)
 
         for msg in batch:
             if msg.sender_type == SpaceSenderType.USER.value and msg.sender_user_id is not None:
@@ -376,68 +375,46 @@ async def _format_space_file_lines(
 ) -> list[str]:
     if not visible_files:
         return []
-    explicit_rows = (
-        await db.execute(
-            select(AgentMessageAttachment.artifact_id, AgentMessageAttachment.filename)
-            .join(AgentRunMessage, AgentRunMessage.id == AgentMessageAttachment.message_id)
-            .where(AgentRunMessage.run_id == run.id)
-            .order_by(AgentMessageAttachment.position)
-        )
-    ).all()
-    used_names: set[str] = set()
-    mounted_path_by_artifact: dict[str, str] = {}
-    for art_id, fname in explicit_rows:
-        if art_id not in mounted_path_by_artifact:
-            mounted_path_by_artifact[str(art_id)] = f"/input/{safe_input_filename(str(fname), used_names)}"
-    for fitem in visible_files:
-        if fitem.artifact_id not in mounted_path_by_artifact:
-            mounted_path_by_artifact[fitem.artifact_id] = f"/input/{safe_input_filename(fitem.filename, used_names)}"
-
-    file_user_ids = sorted({f.producer_user_id for f in visible_files if f.producer_user_id is not None})
-    file_agent_ids = sorted({f.producer_agent_id for f in visible_files if f.producer_agent_id is not None})
-    f_user_names = (
-        {
-            int(uid): (nick or uname or f"用户#{uid}").strip()
-            for uid, nick, uname in (await db.execute(select(Admin.id, Admin.nickname, Admin.username).where(Admin.id.in_(file_user_ids)))).all()
-        }
-        if file_user_ids
-        else {}
-    )
-    f_agent_names = (
-        {int(aid): name for aid, name in (await db.execute(select(AgentConfig.id, AgentConfig.name).where(AgentConfig.id.in_(file_agent_ids)))).all()}
-        if file_agent_ids
-        else {}
-    )
+    explicit_rows = await load_run_explicit_attachment_rows(db, run.id)
+    mounted = build_mounted_sandbox_paths([(f.artifact_id, f.filename) for f in visible_files], explicit_rows=explicit_rows)
+    producer_map = await resolve_space_file_producer_names(db, visible_files)
     now = shanghai_now(naive=True)
-    all_lines: list[str] = []
-    for fitem in visible_files:
-        if fitem.producer_agent_id is not None:
-            producer = f_agent_names.get(fitem.producer_agent_id, f"智能体#{fitem.producer_agent_id}")
-        elif fitem.source_type in (SpaceFileSource.AGENT_GENERATED.value, SpaceFileSource.AUTOMATION_GENERATED.value):
-            producer = SPACE_ASSISTANT_NAME
-        elif fitem.producer_user_id is not None:
-            producer = f_user_names.get(fitem.producer_user_id, f"用户#{fitem.producer_user_id}")
-        else:
-            producer = "系统"
-        mount_path = mounted_path_by_artifact[fitem.artifact_id]
-        all_lines.append(
-            format_blackboard_file_line(
-                BlackboardSharedFileOut(
-                    artifact_id=fitem.artifact_id,
-                    filename=fitem.filename,
-                    sandbox_path=mount_path,
-                    version_no=max(1, int(fitem.version_no or 1)),
-                    producer_name=producer,
-                    producer_thread_id=None,
-                    media_type=fitem.media_type,
-                    byte_size=max(0, int(fitem.byte_size or 0)),
-                    change_summary=fitem.change_summary,
-                    note=None,
-                    updated_at=fitem.update_time or fitem.create_time or now,
-                )
+    return [
+        format_blackboard_file_line(
+            BlackboardSharedFileOut(
+                artifact_id=fitem.artifact_id,
+                filename=fitem.filename,
+                sandbox_path=mounted[fitem.artifact_id],
+                version_no=max(1, int(fitem.version_no or 1)),
+                producer_name=producer_map[fitem.artifact_id],
+                producer_thread_id=None,
+                media_type=fitem.media_type,
+                byte_size=max(0, int(fitem.byte_size or 0)),
+                change_summary=fitem.change_summary,
+                note=None,
+                updated_at=fitem.update_time or fitem.create_time or now,
             )
         )
-    return all_lines
+        for fitem in visible_files
+    ]
+
+
+async def _partition_run_space_files(db: AsyncSession, run: AgentRun) -> tuple[int, list[Any], list[Any], list[Any]]:
+    """按当前沙箱挂载字节上限划分群共享文件为 (max_input_bytes, all_visible, mounted, unmounted)。"""
+    all_visible = await list_run_visible_space_files(db, run, limit=500)
+    max_input_bytes = get_space_max_input_bytes()
+    if not all_visible:
+        return max_input_bytes, [], [], []
+    mandatory_bytes, mandatory_ids = await load_run_mandatory_mount_state(db, run, max_input_bytes=max_input_bytes)
+    mounted, unmounted = select_scoped_items_within_budget(
+        all_visible,
+        max_input_bytes=max_input_bytes,
+        reserved_bytes=mandatory_bytes,
+        already_mounted_ids=mandatory_ids,
+        id_getter=lambda fitem: fitem.artifact_id,
+        size_getter=lambda fitem: max(0, int(fitem.byte_size or 0)),
+    )
+    return max_input_bytes, all_visible, mounted, unmounted
 
 
 async def _space_run_context_provider(
@@ -486,21 +463,7 @@ async def _space_run_context_provider(
                 )
             )
 
-        all_visible_files = await list_run_visible_space_files(db, run, limit=500)
-        max_input_bytes = get_space_max_input_bytes()
-        mandatory_bytes, mandatory_ids = await load_run_mandatory_mount_state(
-            db,
-            run,
-            max_input_bytes=max_input_bytes,
-        )
-        mounted_space_files, unmounted_space_files = select_scoped_items_within_budget(
-            all_visible_files,
-            max_input_bytes=max_input_bytes,
-            reserved_bytes=mandatory_bytes,
-            already_mounted_ids=mandatory_ids,
-            id_getter=lambda fitem: fitem.artifact_id,
-            size_getter=lambda fitem: max(0, int(fitem.byte_size or 0)),
-        )
+        max_input_bytes, all_visible_files, mounted_space_files, unmounted_space_files = await _partition_run_space_files(db, run)
         mounted_space_ids = {fitem.artifact_id for fitem in mounted_space_files}
         since_ts = run.create_time
         delta_files = [
@@ -678,40 +641,25 @@ async def _space_run_context_provider(
         )
     )
 
-    all_visible_space_files = await list_run_visible_space_files(db, run, limit=500)
-    if all_visible_space_files:
-        max_input_bytes = get_space_max_input_bytes()
-        mandatory_bytes, mandatory_ids = await load_run_mandatory_mount_state(
-            db,
-            run,
-            max_input_bytes=max_input_bytes,
+    max_input_bytes, all_visible_space_files, _mounted, unmounted_space_files = await _partition_run_space_files(db, run)
+    if all_visible_space_files and unmounted_space_files:
+        unmounted_content = "\n".join(
+            f"- {fitem.filename}（file_id={fitem.artifact_id}，{max(0, int(fitem.byte_size or 0))} B，"
+            f"未挂载至 /input：群共享文件总大小超出沙箱挂载上限（上限 {max_input_bytes} B））"
+            for fitem in unmounted_space_files
         )
-        _, unmounted_space_files = select_scoped_items_within_budget(
-            all_visible_space_files,
-            max_input_bytes=max_input_bytes,
-            reserved_bytes=mandatory_bytes,
-            already_mounted_ids=mandatory_ids,
-            id_getter=lambda fitem: fitem.artifact_id,
-            size_getter=lambda fitem: max(0, int(fitem.byte_size or 0)),
+        docs.append(
+            ContextDocumentItem(
+                source="collab_space_files_unmounted",
+                title="协作空间中因超出沙箱挂载预算而未挂载至 /input 的文件（请勿假定它们存在于 /input 目录）",
+                content=unmounted_content,
+                fragment_id=f"space:{space.id}:files_unmounted:{run.id}",
+                source_version=f"unmounted:{len(unmounted_space_files)}",
+                visibility_scope=vis_scope,
+                layer="L4",
+                estimated_tokens=estimate_tokens(unmounted_content),
+            )
         )
-        if unmounted_space_files:
-            unmounted_content = "\n".join(
-                f"- {fitem.filename}（file_id={fitem.artifact_id}，{max(0, int(fitem.byte_size or 0))} B，"
-                f"未挂载至 /input：群共享文件总大小超出沙箱挂载上限（上限 {max_input_bytes} B））"
-                for fitem in unmounted_space_files
-            )
-            docs.append(
-                ContextDocumentItem(
-                    source="collab_space_files_unmounted",
-                    title="协作空间中因超出沙箱挂载预算而未挂载至 /input 的文件（请勿假定它们存在于 /input 目录）",
-                    content=unmounted_content,
-                    fragment_id=f"space:{space.id}:files_unmounted:{run.id}",
-                    source_version=f"unmounted:{len(unmounted_space_files)}",
-                    visibility_scope=vis_scope,
-                    layer="L4",
-                    estimated_tokens=estimate_tokens(unmounted_content),
-                )
-            )
 
     timeline_lines = await _load_space_timeline_lines(db, conds)
     if timeline_lines:
@@ -1042,26 +990,7 @@ async def _space_queued_run_updated_listener(db: AsyncSession, run: AgentRun) ->
     )
 
 
-async def _space_interrupt_persisted_listener(db: AsyncSession, interrupt: RunInterrupt) -> None:
-    run = await db.get(AgentRun, interrupt.run_id)
-    if run is None or run.space_id is None or interrupt.kind == InterruptKind.DELEGATION:
-        return
-    queue_space_event(
-        db,
-        run.space_id,
-        "run.interrupt",
-        payload={
-            "run_id": run.id,
-            "parent_run_id": run.parent_run_id,
-            "interrupt_id": interrupt.id,
-            "kind": str(interrupt.kind),
-            "state": str(interrupt.state),
-        },
-        redis_enabled=_is_space_redis_enabled(),
-    )
-
-
-async def _space_interrupt_resolved_listener(db: AsyncSession, run: AgentRun, interrupt: RunInterrupt) -> None:
+def _queue_space_interrupt_event(db: AsyncSession, run: AgentRun, interrupt: RunInterrupt) -> None:
     if run.space_id is None or interrupt.kind == InterruptKind.DELEGATION:
         return
     queue_space_event(
@@ -1079,40 +1008,65 @@ async def _space_interrupt_resolved_listener(db: AsyncSession, run: AgentRun, in
     )
 
 
+async def _space_interrupt_persisted_listener(db: AsyncSession, interrupt: RunInterrupt) -> None:
+    run = await db.get(AgentRun, interrupt.run_id)
+    if run is not None:
+        _queue_space_interrupt_event(db, run, interrupt)
+
+
+async def _space_interrupt_resolved_listener(db: AsyncSession, run: AgentRun, interrupt: RunInterrupt) -> None:
+    _queue_space_interrupt_event(db, run, interrupt)
+
+
+async def _build_specialist_roster_entries(
+    db: AsyncSession,
+    space_id: str,
+    *,
+    exclude_agent_id: int | None,
+    caller_actor_id: int,
+    for_handoff: bool = False,
+) -> list[dict[str, Any]]:
+    rows = await load_runnable_space_specialists(db, space_id)
+    filtered = [(sa, ag) for sa, ag in rows if ag.id != exclude_agent_id]
+    if not filtered:
+        return []
+    skill_summaries, mcp_summaries = await load_space_specialist_capability_summaries(
+        db,
+        filtered,
+        caller_actor_id=caller_actor_id,
+        space_id=space_id if not for_handoff else None,
+    )
+    entries: list[dict[str, Any]] = []
+    for sa, ag in filtered:
+        card = normalize_delegation_card(ag.delegation_card)
+        card["workspace_mode"] = sa.workspace_mode
+        entry: dict[str, Any] = {
+            "name": ag.name,
+            "description": ag.description,
+            "delegation_card": card,
+            "skills": skill_summaries.get(ag.id, []),
+            "mcp_tools": mcp_summaries.get(ag.id, []),
+        }
+        if for_handoff:
+            entry.update({"target": f"agent:{ag.id}", "agent_id": ag.id, "tools": ()})
+        else:
+            entry["id"] = ag.id
+        entries.append(entry)
+    return entries
+
+
 async def _space_delegation_roster_provider(db: AsyncSession, parent: AgentRun) -> list[dict] | None:
     """将空间内具备委派能力 Agent 的可委派名册收敛为本空间已启用的入驻专职智能体，并按各自委托人汇总技能与 MCP。"""
     if parent.space_id is None:
         return None
     if BuiltinCapability.SUBAGENT_DELEGATION.value not in (parent.agent_builtin_capabilities or ()):
         return []
-    rows = await load_runnable_space_specialists(db, parent.space_id)
-    filtered = [(sa, ag) for sa, ag in rows if ag.id != parent.agent_id]
-    if not filtered:
-        return []
-
-    caller_actor_id = int(parent.triggered_by_user_id or parent.owner_id)
-    skill_summaries, mcp_summaries = await load_space_specialist_capability_summaries(
+    return await _build_specialist_roster_entries(
         db,
-        filtered,
-        caller_actor_id=caller_actor_id,
-        space_id=parent.space_id,
+        parent.space_id,
+        exclude_agent_id=parent.agent_id,
+        caller_actor_id=int(parent.triggered_by_user_id or parent.owner_id),
     )
-
-    roster: list[dict] = []
-    for sa, ag in filtered:
-        card = normalize_delegation_card(ag.delegation_card)
-        card["workspace_mode"] = sa.workspace_mode
-        roster.append(
-            {
-                "id": ag.id,
-                "name": ag.name,
-                "description": ag.description,
-                "delegation_card": card,
-                "skills": skill_summaries.get(ag.id, []),
-                "mcp_tools": mcp_summaries.get(ag.id, []),
-            }
-        )
-    return roster
 
 
 async def _space_delegation_target_resolver(db: AsyncSession, parent: AgentRun, target_agent_id: int) -> SpaceDelegationTarget | None:
@@ -1466,25 +1420,12 @@ class _SpaceWorkspaceAdapterImpl:
             return []
 
         if exclude_agent_id is not None:
-            assistant_ag = await db.scalar(
-                select(AgentConfig).where(AgentConfig.space_id == space_id, AgentConfig.is_deleted == 0).order_by(AgentConfig.id.asc()).limit(1)
+            assistant_ag, asst_skills, asst_mcps = await load_space_assistant_capability_summary(
+                db,
+                space_row,
+                space_id,
+                caller_actor_id=caller_actor_id,
             )
-            asst_skills: list[str] = []
-            asst_mcps: list[str] = []
-            if assistant_ag is not None:
-                summary_actor = (
-                    int(space_row.assistant_delegated_by_user_id) if space_row.assistant_delegated_by_user_id is not None else int(assistant_ag.owner_id)
-                )
-                asst_skills = (await list_authorized_agent_skill_summaries(db, [assistant_ag.id], summary_actor, limit_per_agent=8)).get(assistant_ag.id, [])
-                asst_mcps = (
-                    await list_authorized_agent_mcp_summaries(
-                        db,
-                        [assistant_ag.id],
-                        summary_actor,
-                        caller_actor_id=caller_actor_id,
-                        limit_per_agent=8,
-                    )
-                ).get(assistant_ag.id, [])
             targets.append(
                 {
                     "target": "coordinator",
@@ -1502,29 +1443,15 @@ class _SpaceWorkspaceAdapterImpl:
                 }
             )
 
-        rows = await load_runnable_space_specialists(db, space_id)
-        filtered = [(sa, ag) for sa, ag in rows if ag.id != exclude_agent_id]
-        if filtered:
-            skill_summaries, mcp_summaries = await load_space_specialist_capability_summaries(
+        targets.extend(
+            await _build_specialist_roster_entries(
                 db,
-                filtered,
+                space_id,
+                exclude_agent_id=exclude_agent_id,
                 caller_actor_id=caller_actor_id,
+                for_handoff=True,
             )
-            for sa, ag in filtered:
-                card = normalize_delegation_card(ag.delegation_card)
-                card["workspace_mode"] = sa.workspace_mode
-                targets.append(
-                    {
-                        "target": f"agent:{ag.id}",
-                        "agent_id": ag.id,
-                        "name": ag.name,
-                        "description": ag.description,
-                        "delegation_card": card,
-                        "skills": skill_summaries.get(ag.id, []),
-                        "mcp_tools": mcp_summaries.get(ag.id, []),
-                        "tools": (),
-                    }
-                )
+        )
         return targets
 
 
@@ -1665,32 +1592,17 @@ async def _on_tenant_member_deactivated(db: AsyncSession, tenant_id: int, user_i
         if was_owner:
             # 先落盘 removed_at 以满足单活群主部分唯一索引，再顺位交接给最早的活跃管理员或成员，无人则归档空间
             await db.flush()
-            replacement = await db.scalar(
-                select(CollabSpaceMember)
-                .where(
-                    CollabSpaceMember.tenant_id == tenant_id,
-                    CollabSpaceMember.space_id == space_id,
-                    CollabSpaceMember.user_id != user_id,
-                    CollabSpaceMember.role == SpaceMemberRole.ADMIN.value,
-                    CollabSpaceMember.removed_at.is_(None),
-                    CollabSpaceMember.is_deleted == 0,
-                )
-                .order_by(CollabSpaceMember.joined_at.asc(), CollabSpaceMember.id.asc())
-                .limit(1)
+            base_conds = (
+                CollabSpaceMember.tenant_id == tenant_id,
+                CollabSpaceMember.space_id == space_id,
+                CollabSpaceMember.user_id != user_id,
+                CollabSpaceMember.removed_at.is_(None),
+                CollabSpaceMember.is_deleted == 0,
             )
-            if replacement is None:
-                replacement = await db.scalar(
-                    select(CollabSpaceMember)
-                    .where(
-                        CollabSpaceMember.tenant_id == tenant_id,
-                        CollabSpaceMember.space_id == space_id,
-                        CollabSpaceMember.user_id != user_id,
-                        CollabSpaceMember.removed_at.is_(None),
-                        CollabSpaceMember.is_deleted == 0,
-                    )
-                    .order_by(CollabSpaceMember.joined_at.asc(), CollabSpaceMember.id.asc())
-                    .limit(1)
-                )
+            order = (CollabSpaceMember.joined_at.asc(), CollabSpaceMember.id.asc())
+            replacement = await db.scalar(
+                select(CollabSpaceMember).where(*base_conds, CollabSpaceMember.role == SpaceMemberRole.ADMIN.value).order_by(*order).limit(1)
+            ) or await db.scalar(select(CollabSpaceMember).where(*base_conds).order_by(*order).limit(1))
             if replacement is not None:
                 replacement.role = SpaceMemberRole.OWNER.value
                 if space is not None:

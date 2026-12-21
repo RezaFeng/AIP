@@ -213,6 +213,25 @@ def is_human_waiting_interrupt(active_interrupt_kind: InterruptKind | str | None
     return not kind_val or kind_val in HUMAN_WAIT_INTERRUPT_KINDS
 
 
+_TERMINAL_STATUS_MAP: dict[str, tuple[BlackboardStatusKind, str]] = {
+    RunState.QUEUED.value: ("queued", "排队中"),
+    RunState.COMPLETED.value: ("completed", "已完成"),
+    RunState.TIMED_OUT.value: ("failed", "执行超时"),
+    RunState.CANCELLED.value: ("failed", "已取消"),
+    RunState.FAILED.value: ("failed", "执行失败"),
+}
+_PHASE_STATUS_MAP: dict[str, tuple[BlackboardStatusKind, str]] = {
+    RunExecutionPhase.TOOL_EXECUTING.value: ("running", "执行工具中"),
+    RunExecutionPhase.COMPACTING.value: ("running", "整理上下文中"),
+    RunExecutionPhase.PREPARING.value: ("running", "准备上下文中"),
+    RunExecutionPhase.FINISHING.value: ("running", "收尾交付中"),
+    RunExecutionPhase.WAITING_SUBAGENTS.value: ("coordinating_subagents", "协同子任务中"),
+    RunExecutionPhase.WAITING_HUMAN.value: ("waiting_human", "等待人工确认"),
+    RunExecutionPhase.SLEEPING.value: ("sleeping", "休眠等待唤醒"),
+    RunExecutionPhase.QUEUED.value: ("queued", "排队中"),
+}
+
+
 def classify_blackboard_task_status(
     state: RunState | str,
     execution_phase: str | None = None,
@@ -220,54 +239,16 @@ def classify_blackboard_task_status(
 ) -> tuple[BlackboardStatusKind, str]:
     """将运行状态、细粒度执行阶段与中断类型统一投影为黑板态势键与中文文案（唯一真相源）。"""
     state_val = state.value if isinstance(state, RunState) else str(state)
-    phase_val = str(execution_phase or "").strip()
-    intr_val = interrupt_kind.value if isinstance(interrupt_kind, InterruptKind) else (str(interrupt_kind).strip() if interrupt_kind else None)
-
-    if state_val == RunState.QUEUED.value:
-        return "queued", "排队中"
-    if state_val == RunState.COMPLETED.value:
-        return "completed", "已完成"
-    if state_val == RunState.TIMED_OUT.value:
-        return "failed", "执行超时"
-    if state_val == RunState.CANCELLED.value:
-        return "failed", "已取消"
-    if state_val == RunState.FAILED.value:
-        return "failed", "执行失败"
+    if (mapped := _TERMINAL_STATUS_MAP.get(state_val)) is not None:
+        return mapped
     if state_val == RunState.INTERRUPTED.value:
+        intr_val = interrupt_kind.value if isinstance(interrupt_kind, InterruptKind) else (str(interrupt_kind).strip() if interrupt_kind else None)
         if intr_val == InterruptKind.DELEGATION.value:
             return "coordinating_subagents", "协同子任务中"
         if intr_val in SLEEP_INTERRUPT_KINDS:
             return "sleeping", "休眠等待唤醒"
-        if intr_val in HUMAN_WAIT_INTERRUPT_KINDS or intr_val is None:
-            return "waiting_human", "等待人工确认"
         return "waiting_human", "等待人工确认"
-
-    if phase_val == RunExecutionPhase.TOOL_EXECUTING.value:
-        return "running", "执行工具中"
-    if phase_val == RunExecutionPhase.COMPACTING.value:
-        return "running", "整理上下文中"
-    if phase_val == RunExecutionPhase.PREPARING.value:
-        return "running", "准备上下文中"
-    if phase_val == RunExecutionPhase.FINISHING.value:
-        return "running", "收尾交付中"
-    if phase_val == RunExecutionPhase.WAITING_SUBAGENTS.value:
-        return "coordinating_subagents", "协同子任务中"
-    if phase_val == RunExecutionPhase.WAITING_HUMAN.value:
-        return "waiting_human", "等待人工确认"
-    if phase_val == RunExecutionPhase.SLEEPING.value:
-        return "sleeping", "休眠等待唤醒"
-    if phase_val == RunExecutionPhase.QUEUED.value:
-        return "queued", "排队中"
-    return "running", "思考生成中"
-
-
-def classify_run_blackboard_status(
-    state: RunState | str,
-    execution_phase: str | None = None,
-    interrupt_kind: InterruptKind | str | None = None,
-) -> tuple[BlackboardStatusKind, str]:
-    """兼容别名：转调 classify_blackboard_task_status。"""
-    return classify_blackboard_task_status(state, execution_phase, interrupt_kind)
+    return _PHASE_STATUS_MAP.get(str(execution_phase or "").strip(), ("running", "思考生成中"))
 
 
 def format_interrupted_prompt_state(
@@ -281,26 +262,14 @@ def format_interrupted_prompt_state(
         if isinstance(active_interrupt_kind, InterruptKind)
         else (str(active_interrupt_kind).strip() if active_interrupt_kind else None)
     )
-    queue_suffix = f"，+{extra_queued}排队" if extra_queued > 0 else ""
+    suffix = f"，+{extra_queued}排队" if extra_queued > 0 else ""
     if kind_val in HUMAN_WAIT_INTERRUPT_KINDS:
-        return (
-            RunState.INTERRUPTED.value,
-            f"waiting_human(等待人工确认，不可直接续接{queue_suffix})",
-        )
+        return RunState.INTERRUPTED.value, f"waiting_human(等待人工确认，不可直接续接{suffix})"
     if kind_val == InterruptKind.DELEGATION.value:
-        return (
-            "coordinating_subagents",
-            f"coordinating_subagents(正在协同汇总子代理，可排队续接{queue_suffix})",
-        )
+        return "coordinating_subagents", f"coordinating_subagents(正在协同汇总子代理，可排队续接{suffix})"
     if kind_val in SLEEP_INTERRUPT_KINDS:
-        return (
-            "sleeping",
-            f"sleeping(休眠等待触发{queue_suffix})",
-        )
-    return (
-        RunState.INTERRUPTED.value,
-        f"waiting_approval(等待人工审批，不可直接续接{queue_suffix})",
-    )
+        return "sleeping", f"sleeping(休眠等待触发{suffix})"
+    return RunState.INTERRUPTED.value, f"waiting_approval(等待人工审批，不可直接续接{suffix})"
 
 
 def format_blackboard_prompt_run_state(
@@ -370,20 +339,6 @@ def normalize_topic_digest(
     return None
 
 
-def parse_blackboard_topic_digest(
-    raw: dict[str, Any] | None,
-    *,
-    fallback_preview: str | None = None,
-    fallback_updated_at: datetime | None = None,
-) -> BlackboardTopicDigestOut | None:
-    """兼容别名：转调 normalize_topic_digest。"""
-    return normalize_topic_digest(
-        raw,
-        fallback_preview=fallback_preview,
-        fallback_updated_at=fallback_updated_at,
-    )
-
-
 def format_topic_digest_snippet(
     raw: BlackboardTopicDigestOut | dict[str, Any] | None,
     *,
@@ -445,18 +400,33 @@ def format_blackboard_file_line(fitem: BlackboardSharedFileOut) -> str:
     return line
 
 
+def _render_blackboard_section(
+    heading: str,
+    lines: Sequence[str],
+    *,
+    overflow_count: int = 0,
+    overflow_unit: str = "",
+) -> str:
+    if not lines and overflow_count <= 0:
+        return ""
+    body = list(lines)
+    if overflow_count > 0:
+        body.append(f"… 另有 {overflow_count} 个{overflow_unit}未展开")
+    return f"### {heading}\n" + "\n".join(body)
+
+
 def render_blackboard_tasks_markdown(
     tasks: Sequence[BlackboardTaskItemOut],
     *,
     overflow_count: int = 0,
 ) -> str:
     """将在途与待同步协同任务列表渲染为统一 Markdown 分节；无任务时返回空字符串。"""
-    if not tasks and overflow_count <= 0:
-        return ""
-    lines = [format_blackboard_task_line(task) for task in tasks]
-    if overflow_count > 0:
-        lines.append(f"… 另有 {overflow_count} 个在途/排队任务未展开")
-    return "### 在途与待同步任务\n" + "\n".join(lines)
+    return _render_blackboard_section(
+        "在途与待同步任务",
+        [format_blackboard_task_line(task) for task in tasks],
+        overflow_count=overflow_count,
+        overflow_unit="在途/排队任务",
+    )
 
 
 def render_blackboard_signals_markdown(
@@ -467,8 +437,10 @@ def render_blackboard_signals_markdown(
     """将异步事件信号列表渲染为统一 Markdown 分节；无信号时返回空字符串。"""
     if not signals:
         return ""
-    sig_lines = [f"- [{sig.state}] {sig.summary}" for sig in signals]
-    return f"### 异步事件信号（待消费 {pending_count}）\n" + "\n".join(sig_lines)
+    return _render_blackboard_section(
+        f"异步事件信号（待消费 {pending_count}）",
+        [f"- [{sig.state}] {sig.summary}" for sig in signals],
+    )
 
 
 def render_blackboard_topics_markdown(
@@ -477,12 +449,12 @@ def render_blackboard_topics_markdown(
     overflow_count: int = 0,
 ) -> str:
     """将关联开放话题列表渲染为统一 Markdown 分节；无话题时返回空字符串。"""
-    if not topics and overflow_count <= 0:
-        return ""
-    topic_lines = [format_blackboard_topic_line(topic) for topic in topics]
-    if overflow_count > 0:
-        topic_lines.append(f"… 另有 {overflow_count} 个关联话题未展开")
-    return "### 关联开放话题\n" + "\n".join(topic_lines)
+    return _render_blackboard_section(
+        "关联开放话题",
+        [format_blackboard_topic_line(topic) for topic in topics],
+        overflow_count=overflow_count,
+        overflow_unit="关联话题",
+    )
 
 
 def render_blackboard_files_markdown(
@@ -491,12 +463,12 @@ def render_blackboard_files_markdown(
     overflow_count: int = 0,
 ) -> str:
     """将共享文件与交付物列表渲染为统一 Markdown 分节；无文件时返回空字符串。"""
-    if not files and overflow_count <= 0:
-        return ""
-    file_lines = [format_blackboard_file_line(fitem) for fitem in files]
-    if overflow_count > 0:
-        file_lines.append(f"… 另有 {overflow_count} 个共享文件未展开")
-    return "### 共享文件与交付物\n" + "\n".join(file_lines)
+    return _render_blackboard_section(
+        "共享文件与交付物",
+        [format_blackboard_file_line(fitem) for fitem in files],
+        overflow_count=overflow_count,
+        overflow_unit="共享文件",
+    )
 
 
 def render_blackboard_prompt_markdown(snapshot: BlackboardSnapshotOut) -> str:

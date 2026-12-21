@@ -650,10 +650,8 @@ async def _admit_serialized_automation_dispatch(
     # 2) Webhook 限额校验置于串行锁内，防止并发请求同时越过每分钟上限
     if trigger_source == AutomationDispatchSource.WEBHOOK:
         await _check_webhook_rate_limit(
-            db,
             automation.id,
             max_per_minute=auto_cfg.webhook_max_per_minute,
-            redis_enabled=settings.run.redis_enabled,
         )
 
     # 3) 权威重读当前在途运行数并执行重叠/并发准入规则
@@ -1091,37 +1089,18 @@ async def trigger_space_automation_manual(
 
 
 async def _check_webhook_rate_limit(
-    db: AsyncSession,
     automation_id: str,
     *,
     max_per_minute: int,
-    redis_enabled: bool,
 ) -> None:
-    if redis_enabled:
-        try:
-            client = await get_redis_pool()
-            if client is not None:
-                bucket = int(shanghai_now(naive=False).timestamp() // 60)
-                key = f"yp:auto:wh:rl:{automation_id}:{bucket}"
-                current = await client.incr(key)
-                if current == 1:
-                    await client.expire(key, 65)
-                if current > max_per_minute:
-                    raise CustomException(status_code=429, error_code="WEBHOOK_RATE_LIMITED", detail="Webhook 触发频率超过每分钟上限")
-                return
-        except CustomException:
-            raise
-        except Exception:
-            pass
-    cutoff = shanghai_now(naive=True) - timedelta(seconds=60)
-    recent = await db.scalar(
-        select(func.count(AutomationDispatch.id)).where(
-            AutomationDispatch.automation_id == automation_id,
-            AutomationDispatch.trigger_source == AutomationDispatchSource.WEBHOOK.value,
-            AutomationDispatch.triggered_at >= cutoff,
-        )
-    )
-    if int(recent or 0) >= max_per_minute:
+    """使用必选 Redis 原子计数实施每分钟 Webhook 限流（移除本地 DB 降级分支）。"""
+    client = await get_redis_pool()
+    bucket = int(shanghai_now(naive=False).timestamp() // 60)
+    key = f"yp:auto:wh:rl:{automation_id}:{bucket}"
+    current = int(await client.incr(key))
+    if current == 1:
+        await client.expire(key, 65)
+    if current > max_per_minute:
         raise CustomException(status_code=429, error_code="WEBHOOK_RATE_LIMITED", detail="Webhook 触发频率超过每分钟上限")
 
 
