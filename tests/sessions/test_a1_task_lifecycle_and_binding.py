@@ -232,11 +232,7 @@ async def test_task01_end_to_end_cancel_isolation_start_new_task_resume_and_rewi
         assert fin_b.state == RunState.COMPLETED
         # 确认发送给模型 B 的首轮请求中既无 <task_progress_ledger> 锚点，也无旧计划残留（plan_reminder 为 No plan yet.）
         first_wire_b = "\n".join(
-            str(part.content)
-            for msg in model_b.seen_messages[0]
-            if isinstance(msg, ModelRequest)
-            for part in msg.parts
-            if isinstance(part, UserPromptPart)
+            str(part.content) for msg in model_b.seen_messages[0] if isinstance(msg, ModelRequest) for part in msg.parts if isinstance(part, UserPromptPart)
         )
         assert "<task_progress_ledger>" not in first_wire_b
         assert "No plan yet." in first_wire_b
@@ -270,11 +266,7 @@ async def test_task01_end_to_end_cancel_isolation_start_new_task_resume_and_rewi
         fin_c = await execute_text_run(env.sessions, run_c_id, model_c, resolve_tools=resolver)
         assert fin_c.state == RunState.COMPLETED
         wire_c = "\n".join(
-            str(part.content)
-            for msg in model_c.seen_messages[0]
-            if isinstance(msg, ModelRequest)
-            for part in msg.parts
-            if isinstance(part, UserPromptPart)
+            str(part.content) for msg in model_c.seen_messages[0] if isinstance(msg, ModelRequest) for part in msg.parts if isinstance(part, UserPromptPart)
         )
         assert "<task_progress_ledger>" not in wire_c
         assert "No plan yet." in wire_c
@@ -312,11 +304,7 @@ async def test_task01_end_to_end_cancel_isolation_start_new_task_resume_and_rewi
         fin_d = await execute_text_run(env.sessions, run_d_id, model_d, resolve_tools=resolver)
         assert fin_d.state == RunState.COMPLETED
         wire_d = "\n".join(
-            str(part.content)
-            for msg in model_d.seen_messages[0]
-            if isinstance(msg, ModelRequest)
-            for part in msg.parts
-            if isinstance(part, UserPromptPart)
+            str(part.content) for msg in model_d.seen_messages[0] if isinstance(msg, ModelRequest) for part in msg.parts if isinstance(part, UserPromptPart)
         )
         # 会话级 task_ledger_json L2 锚点注入已下线：恢复后的单次运行通过 AgentRun.task_list 持有完整任务快照
         assert "<task_progress_ledger>" not in wire_d

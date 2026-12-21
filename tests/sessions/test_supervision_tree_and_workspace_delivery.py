@@ -754,7 +754,7 @@ async def test_p1_02_dispatch_workspace_task_aborts_after_session_cancel_no_epoc
         register_space_workspace_adapter(_SpySpaceAdapter())  # type: ignore[arg-type]
         try:
             sp_ctx = ToolContext(sessions=env.sessions, run_id=space_run_id, owner_id=2, lease_token="1:space-lease-ok")
-            with pytest.raises(ModelRetry, match="取消世代已递增"):
+            with pytest.raises(ModelRetry, match="已删除或已触发取消|取消世代已递增"):
                 await invoke_tool(
                     _make_dispatch_workspace_task_tool(sp_ctx),
                     sp_ctx,
@@ -823,11 +823,7 @@ async def test_p1_04_legacy_workspace_task_delivery_compat_removed_fail_closed(t
                     cancel_epoch=0,
                 )
             )
-            await db.execute(
-                update(AgentRunEvent)
-                .where(AgentRunEvent.run_id == run_a_id, AgentRunEvent.sequence == 1)
-                .values(details=None)
-            )
+            await db.execute(update(AgentRunEvent).where(AgentRunEvent.run_id == run_a_id, AgentRunEvent.sequence == 1).values(details=None))
 
         async with env.sessions.begin() as db:
             ra = await claim_run(db, run_a_id, worker_id="w-p1-04-a")

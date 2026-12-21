@@ -61,11 +61,14 @@ def test_tool_preview_redaction_truncation_and_human_summary() -> None:
 
     assert summarize_tool_call_activity("read_file", "读取文件", {"path": "/workspace/q4.xlsx"}) == "读取文件 q4.xlsx"
     assert summarize_tool_call_activity("run_command", "运行命令", {"command": "pytest -q\necho done"}) == "执行命令「pytest -q」"
-    assert summarize_tool_call_activity(
-        "delegate_to_agent",
-        "委派子代理",
-        {"tasks": [{"task": "核查违约金"}, {"task": "整理风险表"}]},
-    ) == "委派 2 个子代理：核查违约金、整理风险表"
+    assert (
+        summarize_tool_call_activity(
+            "delegate_to_agent",
+            "委派子代理",
+            {"tasks": [{"task": "核查违约金"}, {"task": "整理风险表"}]},
+        )
+        == "委派 2 个子代理：核查违约金、整理风险表"
+    )
 
 
 @pytest.mark.anyio
@@ -609,9 +612,7 @@ async def test_subagent_delta_context_persists_lossless_deliverable_when_over_16
                 expected_name = f"subagent-output-{child2_id[:8]}.md"
                 assert expected_name in doc.content
 
-                art = await db.scalar(
-                    select(Artifact).where(Artifact.run_id == child2_id, Artifact.filename == expected_name)
-                )
+                art = await db.scalar(select(Artifact).where(Artifact.run_id == child2_id, Artifact.filename == expected_name))
                 assert art is not None
                 assert art.state == ArtifactState.READY
                 assert art.visibility == ArtifactVisibility.DELIVERABLE.value

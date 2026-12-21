@@ -77,19 +77,12 @@ async def test_v2_session_run_emits_schema_valid_ag_ui_1_0_frames(tmp_path: Path
         assert types[-1] == "RUN_FINISHED"
         assert events[-1]["outcome"] == {"type": "success"}
         assert not any(ev["type"] == "ACTIVITY_SNAPSHOT" for ev in events)
-        assert any(
-            ev["type"] == "TEXT_MESSAGE_CONTENT" and "你好，AG-UI！" in ev.get("delta", "")
-            for ev in events
-        )
+        assert any(ev["type"] == "TEXT_MESSAGE_CONTENT" and "你好，AG-UI！" in ev.get("delta", "") for ev in events)
 
         # 4. GET /api/v2/runs/{run_id}/stream 线输出的标准协议帧同样通过官方 Schema 校验
         stream_resp = await client.get(f"/api/v2/runs/{run_id}/stream", headers=headers)
         assert stream_resp.status_code == 200
-        proto_events = [
-            json.loads(line[6:])
-            for line in stream_resp.text.splitlines()
-            if line.startswith("data: ")
-        ]
+        proto_events = [json.loads(line[6:]) for line in stream_resp.text.splitlines() if line.startswith("data: ")]
         ag_ui_only = [ev for ev in proto_events if isinstance(ev, dict) and "type" in ev]
         assert ag_ui_only
         for ev in ag_ui_only:
@@ -339,18 +332,11 @@ async def test_build_ag_ui_interrupt_and_sse_emit_allowed_scopes(tmp_path: Path)
 
         stream_resp = await client.get(f"/api/v2/runs/{run_id}/stream", headers=headers)
         assert stream_resp.status_code == 200
-        ag_ui_events = [
-            json.loads(line[6:])
-            for line in stream_resp.text.splitlines()
-            if line.startswith("data: ")
-        ]
+        ag_ui_events = [json.loads(line[6:]) for line in stream_resp.text.splitlines() if line.startswith("data: ")]
         interrupt_finished = [
             ev
             for ev in ag_ui_events
-            if isinstance(ev, dict)
-            and ev.get("type") == "RUN_FINISHED"
-            and isinstance(ev.get("outcome"), dict)
-            and ev["outcome"].get("type") == "interrupt"
+            if isinstance(ev, dict) and ev.get("type") == "RUN_FINISHED" and isinstance(ev.get("outcome"), dict) and ev["outcome"].get("type") == "interrupt"
         ]
         assert interrupt_finished
         VALIDATOR.validate(interrupt_finished[0])

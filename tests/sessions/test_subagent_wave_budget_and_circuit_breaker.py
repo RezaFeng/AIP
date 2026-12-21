@@ -87,12 +87,7 @@ _USERS = (
 def test_schema_caps_and_prompt_wave_guidance() -> None:
     # DelegateToAgentIn 封顶 16，超 16 触发 Schema 校验失败
     with pytest.raises(ValidationError):
-        DelegateToAgentIn(
-            tasks=[
-                {"role": f"w{i}", "task": f"t{i}", "instruction": f"do {i}"}
-                for i in range(17)
-            ]
-        )
+        DelegateToAgentIn(tasks=[{"role": f"w{i}", "task": f"t{i}", "instruction": f"do {i}"} for i in range(17)])
 
     # Prompt 协议包含波次门控与专职/临时双模板，不再出现“不设硬上限”或已下线 map_subagents 诱导文案
     frag = build_delegation_prompt_fragment([], allow_ad_hoc=True, max_wave_size=4)
@@ -113,31 +108,13 @@ def test_default_workspace_mode_personal_shared_vs_space_isolated() -> None:
     # 个人/项目会话默认安全隔离：写任务（enable_code_execution=True）默认 isolated，分析型默认 readonly，仅显式请求才 shared
     assert _resolve_child_workspace_mode(is_specialist=False, enable_code_execution=True) == AgentWorkspaceMode.ISOLATED.value
     assert _resolve_child_workspace_mode(is_specialist=False, enable_code_execution=False) == AgentWorkspaceMode.READONLY.value
-    assert (
-        _resolve_child_workspace_mode(is_specialist=False, requested_mode=AgentWorkspaceMode.SHARED)
-        == AgentWorkspaceMode.SHARED.value
-    )
-    assert (
-        _resolve_child_workspace_mode(is_specialist=False, requested_mode=AgentWorkspaceMode.READONLY)
-        == AgentWorkspaceMode.READONLY.value
-    )
-    assert (
-        _resolve_child_workspace_mode(is_specialist=False, requested_mode=AgentWorkspaceMode.ISOLATED)
-        == AgentWorkspaceMode.ISOLATED.value
-    )
+    assert _resolve_child_workspace_mode(is_specialist=False, requested_mode=AgentWorkspaceMode.SHARED) == AgentWorkspaceMode.SHARED.value
+    assert _resolve_child_workspace_mode(is_specialist=False, requested_mode=AgentWorkspaceMode.READONLY) == AgentWorkspaceMode.READONLY.value
+    assert _resolve_child_workspace_mode(is_specialist=False, requested_mode=AgentWorkspaceMode.ISOLATED) == AgentWorkspaceMode.ISOLATED.value
     # 专职子代理：缺省名片模式默认 isolated，显式名片 shared 在非空间允许，readonly 禁止提权
-    assert (
-        _resolve_child_workspace_mode(is_specialist=True, card_workspace_mode=None)
-        == AgentWorkspaceMode.ISOLATED.value
-    )
-    assert (
-        _resolve_child_workspace_mode(is_specialist=True, card_workspace_mode=AgentWorkspaceMode.SHARED.value)
-        == AgentWorkspaceMode.SHARED.value
-    )
-    assert (
-        _resolve_child_workspace_mode(is_specialist=True, card_workspace_mode=AgentWorkspaceMode.ISOLATED.value)
-        == AgentWorkspaceMode.ISOLATED.value
-    )
+    assert _resolve_child_workspace_mode(is_specialist=True, card_workspace_mode=None) == AgentWorkspaceMode.ISOLATED.value
+    assert _resolve_child_workspace_mode(is_specialist=True, card_workspace_mode=AgentWorkspaceMode.SHARED.value) == AgentWorkspaceMode.SHARED.value
+    assert _resolve_child_workspace_mode(is_specialist=True, card_workspace_mode=AgentWorkspaceMode.ISOLATED.value) == AgentWorkspaceMode.ISOLATED.value
     with pytest.raises(ModelRetry, match="禁止提权"):
         _resolve_child_workspace_mode(
             is_specialist=True,
@@ -146,14 +123,8 @@ def test_default_workspace_mode_personal_shared_vs_space_isolated() -> None:
             requested_mode=AgentWorkspaceMode.SHARED,
         )
     # 协作空间维持安全隔离：不允许 shared
-    assert (
-        _resolve_child_workspace_mode(is_specialist=False, enable_code_execution=True, is_space=True)
-        == AgentWorkspaceMode.ISOLATED.value
-    )
-    assert (
-        _resolve_child_workspace_mode(is_specialist=False, enable_code_execution=False, is_space=True)
-        == AgentWorkspaceMode.READONLY.value
-    )
+    assert _resolve_child_workspace_mode(is_specialist=False, enable_code_execution=True, is_space=True) == AgentWorkspaceMode.ISOLATED.value
+    assert _resolve_child_workspace_mode(is_specialist=False, enable_code_execution=False, is_space=True) == AgentWorkspaceMode.READONLY.value
     assert (
         _resolve_child_workspace_mode(
             is_specialist=True,
@@ -222,10 +193,7 @@ async def test_wave_hard_gate_quotas_and_lightweight_map_subagents(tmp_path: Pat
                 ctx,
                 {
                     "background": True,
-                    "tasks": [
-                        {"role": f"writer_{i}", "task": f"ch{i}", "instruction": f"write chapter {i}"}
-                        for i in range(16)
-                    ],
+                    "tasks": [{"role": f"writer_{i}", "task": f"ch{i}", "instruction": f"write chapter {i}"} for i in range(16)],
                 },
             )
         async with env.sessions() as db:
@@ -336,10 +304,7 @@ async def test_per_wave_tier_model_cache_reduces_catalog_queries(tmp_path: Path,
             ctx,
             {
                 "background": True,
-                "tasks": [
-                    {"role": f"fast_{i}", "task": f"t{i}", "instruction": f"do {i}", "model_tier": "fast"}
-                    for i in range(4)
-                ],
+                "tasks": [{"role": f"fast_{i}", "task": f"t{i}", "instruction": f"do {i}", "model_tier": "fast"} for i in range(4)],
             },
         )
         # 4 个同档子代理在单波次内只查 1 次模型目录
@@ -423,9 +388,7 @@ async def test_unified_container_slot_and_interrupted_accounting(tmp_path: Path)
                 assert c4_row is not None
                 with pytest.raises(RunConflictError, match="执行槽位已满"):
                     await guard_subagent_claim_slot(db, c4_row)
-                blocked_ids = set(
-                    (await db.scalars(select(AgentRun.id).where(AgentRun.id == c4_id, subagent_dispatch_blocked_predicate()))).all()
-                )
+                blocked_ids = set((await db.scalars(select(AgentRun.id).where(AgentRun.id == c4_id, subagent_dispatch_blocked_predicate()))).all())
                 assert c4_id in blocked_ids
 
                 # 批准 c2 的中断，但在 c1 + c3 均 RUNNING（满 2 槽）时，c2/c4 均须等待空槽

@@ -257,13 +257,7 @@ async def test_p0_2_space_inbox_wakeup_uses_delegator_credentials_preserves_trig
         assert wakeup_run.credential_actor_id == 1
         assert wakeup_run.workspace_mode == AgentWorkspaceMode.READONLY.value
         async with env.sessions() as db:
-            snap_skills = list(
-                (
-                    await db.scalars(
-                        select(RunSkill).where(RunSkill.run_id == wakeup_run.id, RunSkill.is_deleted == 0)
-                    )
-                ).all()
-            )
+            snap_skills = list((await db.scalars(select(RunSkill).where(RunSkill.run_id == wakeup_run.id, RunSkill.is_deleted == 0))).all())
             assert [s.skill_id for s in snap_skills] == [private_skill_id]
 
         # 结束首次唤醒运行，停用空间入驻专职 -> 必须 fail-closed 置 EXPIRED 且严禁回退默认 Agent
@@ -461,8 +455,8 @@ async def test_p0_2_automation_reuse_session_inbox_wakeup_restores_policy_and_ex
             assert ev2_after.state == INBOX_STATE_EXPIRED
 
 
-def test_p1_14_context_l4_dedup_keeps_newest_version_across_turns_and_extra_fragments() -> None:
-    """P1-14: 相同 fragment_id 的 L4 上下文片段必须采用 newest-wins，避免多轮项目文件清单锁死首轮旧版。"""
+def test_p1_14_context_assembly_is_append_only_for_kv_cache() -> None:
+    """P1-14: assemble_model_request_context 严格仅追加尾部，绝不修改或删除中间历史轮次以保护 KV Cache。"""
     turn1_files = ModelRequest(
         parts=[UserPromptPart(content="项目文件清单：old_v1.md")],
         metadata={
@@ -495,12 +489,15 @@ def test_p1_14_context_l4_dedup_keeps_newest_version_across_turns_and_extra_frag
         visibility_scope=ContextVisibilityScope(tenant_id=1, project_id="p1"),
         enforce_window=True,
     )
+    # 严格保留全部历史消息顺序与内容（绝不删改中间轮次）
+    assert assembled_turns.messages == base_messages
     sent_turns = extract_all_text(assembled_turns.messages)
+    assert "old_v1.md" in sent_turns
     assert "new_v2.md" in sent_turns
-    assert "项目文件清单：old_v1.md\n" not in sent_turns
-    assert assembled_turns.report.duplicate_count == 1
+    assert assembled_turns.report.duplicate_count == 0
 
-    # 当 extra_fragments 携带更新版本时，同样覆盖历史 base_messages 中的旧版本
+    # extra_fragments 以尾部追加方式进入，同时 existing_msg_ids 命中的重复片段会被过滤
+    base_extra = [turn1_files, ModelRequest(parts=[UserPromptPart(content="第三轮问题")])]
     fresh_v3 = ContextFragment(
         fragment_id="project:p1:files",
         layer=ContextLayer.L4,
@@ -510,17 +507,30 @@ def test_p1_14_context_l4_dedup_keeps_newest_version_across_turns_and_extra_frag
         source_version="v3",
     )
     assembled_extra = assemble_model_request_context(
-        base_messages=[turn1_files, ModelRequest(parts=[UserPromptPart(content="第三轮问题")])],
+        base_messages=base_extra,
         system_prompt="系统约束",
         extra_fragments=[fresh_v3],
         context_window=8192,
         visibility_scope=ContextVisibilityScope(tenant_id=1, project_id="p1"),
         enforce_window=True,
     )
+    assert assembled_extra.messages[:2] == base_extra
+    assert len(assembled_extra.messages) == 3
     sent_extra = extract_all_text(assembled_extra.messages)
+    assert "old_v1.md" in sent_extra
     assert "fresh_v3.md" in sent_extra
-    assert "old_v1.md" not in sent_extra
-    assert assembled_extra.report.duplicate_count == 1
+
+    dedup_extra = assemble_model_request_context(
+        base_messages=base_extra,
+        system_prompt="系统约束",
+        extra_fragments=[fresh_v3],
+        context_window=8192,
+        visibility_scope=ContextVisibilityScope(tenant_id=1, project_id="p1"),
+        existing_msg_ids=frozenset({"project:p1:files"}),
+        enforce_window=True,
+    )
+    assert dedup_extra.messages == base_extra
+    assert dedup_extra.report.duplicate_count == 1
 
 
 @pytest.mark.anyio

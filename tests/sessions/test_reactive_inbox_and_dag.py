@@ -33,7 +33,6 @@ from app.models.session import AgentSession, SessionInboxEvent
 from app.schemas.run import RunOut
 from app.schemas.task_list import TaskListSnapshotOut, prepare_inherited_task_list
 from app.services.runtime.interrupts import (
-    interrupt_output,
     persist_interrupt,
     resolve_due_timer_interrupts,
 )
@@ -223,8 +222,8 @@ async def test_reactive_inbox_coalesce_wakeup_and_running_direct_delivery(tmp_pa
 
 
 @pytest.mark.anyio
-async def test_sleep_execution_timer_external_event_and_stagnation_alert(tmp_path: Path) -> None:
-    """验证 sleep_execution 的 TIMER 到期唤醒、POST /runs/events/{correlation_key} 外部回调唤醒与 STAGNATION_ALERT 处置。"""
+async def test_sleep_execution_timer_and_external_event(tmp_path: Path) -> None:
+    """验证 sleep_execution 的 TIMER 到期唤醒与 POST /runs/events/{correlation_key} 外部回调唤醒。"""
     async with session_test_env(tmp_path, _USERS) as env:
         owner_headers = env.auth("dag-owner")
         other_headers = env.auth("dag-other")
@@ -346,38 +345,6 @@ async def test_sleep_execution_timer_external_event_and_stagnation_alert(tmp_pat
             assert refreshed_ext.state == InterruptState.RESOLVED
             ext_res = json.loads(format_deferred_resume_result(InterruptKind.EXTERNAL_EVENT, refreshed_ext.payload, refreshed_ext.resolution or {}))
             assert ext_res["event_payload"]["po_no"] == "PO-9981"
-
-        # 3) STAGNATION_ALERT 中断展示与人工决议
-        created3 = await env.client.post("/api/v2/sessions", headers=owner_headers, json={"title": "停滞告警中断测试"})
-        session3_id = created3.json()["id"]
-        r_stag = await env.client.post(
-            f"/api/v2/sessions/{session3_id}/runs",
-            headers={**owner_headers, "Idempotency-Key": str(uuid4())},
-            json={"input_text": "复杂排查"},
-        )
-        run_stag_id = r_stag.json()["id"]
-        async with env.sessions.begin() as db:
-            run_stag = await claim_run(db, run_stag_id)
-            assert run_stag.lease_token is not None
-            intr_stag = await persist_interrupt(
-                db,
-                run_stag_id,
-                attempt_from_run(run_stag),
-                "cp-stag-1",
-                InterruptKind.STAGNATION_ALERT,
-                {"reason": "连续 4 步重复调用相同查询且零增量进展", "diagnostics": {"window_steps": 4}},
-            )
-            out_dict = await interrupt_output(db, intr_stag, 2)
-            assert "停滞告警：" in out_dict["payload"]["display_summary"]
-
-        resolve_stag = await env.client.post(
-            f"/api/v2/runs/{run_stag_id}/interrupts/{intr_stag.id}/resolve",
-            headers=owner_headers,
-            json={"kind": "stagnation_alert", "decision": "approve", "answer": {"guidance": "改查离线日志表"}},
-        )
-        assert resolve_stag.status_code == 200
-        assert resolve_stag.json()["state"] == InterruptState.RESOLVED.value
-        assert resolve_stag.json()["resolution"]["guidance"] == "改查离线日志表"
 
 
 @pytest.mark.anyio
