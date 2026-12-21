@@ -175,7 +175,7 @@ export function SpaceFilesPanel({
       </Tabs>
 
       <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
-        {filesQuery.isPending ? (
+        {!usePrefetched && filesQuery.isPending ? (
           <div className="flex flex-col gap-3 p-4">
             {Array.from({ length: 5 }, (_, idx) => (
               <Skeleton key={idx} className="h-12 w-full rounded-lg" />
